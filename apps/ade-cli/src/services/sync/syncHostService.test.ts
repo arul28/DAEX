@@ -6322,6 +6322,11 @@ describe("CTO-gated Linear sync commands", () => {
         "laneShare.updateRights",
         "laneShare.revoke",
         "laneShare.resendInvite",
+        "laneShare.createLink",
+        "laneShare.revokeLink",
+        "laneShare.approveRequest",
+        "laneShare.denyRequest",
+        "laneShare.setLaneSettings",
         // Making, waking, resizing or deleting a cloud machine spends or
         // deletes: the phone's controller only, never a read-only viewer.
         "cloud.write",
@@ -6357,6 +6362,11 @@ describe("CTO-gated Linear sync commands", () => {
         "laneShare.updateRights",
         "laneShare.revoke",
         "laneShare.resendInvite",
+        "laneShare.createLink",
+        "laneShare.revokeLink",
+        "laneShare.approveRequest",
+        "laneShare.denyRequest",
+        "laneShare.setLaneSettings",
         "work.runShellBlock",
         "machine.updateImpact",
         "machine.updateAndRestart",

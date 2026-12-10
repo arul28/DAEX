@@ -111,13 +111,20 @@ const MEANINGFUL_ACTIONS = new Set([
   "lanes.rebasePush",
   // Lane sharing decisions, from the `lane_share` runtime actions
   // (`usageActionFromRpcDomain`): share, change rights, end, leave, and the
-  // two consents of moving a chat to the other person. No email, name or id.
+  // two consents of moving a chat to the other person; a share link made or
+  // turned off, a request approved or denied, the guest-wake setting. No
+  // email, name, token or id.
   "lanes.share",
   "lanes.shareEditRights",
   "lanes.shareRevoke",
   "lanes.shareLeave",
   "lanes.shareMoveChat",
   "lanes.shareMoveRespond",
+  "lanes.shareLink",
+  "lanes.shareLinkOff",
+  "lanes.shareApprove",
+  "lanes.shareDeny",
+  "lanes.shareWakeSettings",
   "files.writeTextAtomic",
   "files.writeText",
   "files.createFile",
@@ -226,6 +233,11 @@ export function usageActionFromRpcDomain(domain: string, action: string): string
       leave: "shareLeave",
       moveStart: "shareMoveChat",
       moveRespond: "shareMoveRespond",
+      createLink: "shareLink",
+      revokeLink: "shareLinkOff",
+      approveRequest: "shareApprove",
+      denyRequest: "shareDeny",
+      setLaneSettings: "shareWakeSettings",
     };
     // Reads, invite re-sends and the transfer steps of a move are not decisions.
     return aliases[action] ? `lanes.${aliases[action]}` : `lane_share.${action}`;

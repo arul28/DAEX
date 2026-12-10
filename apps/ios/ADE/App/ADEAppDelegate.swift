@@ -73,13 +73,36 @@ final class ADEAppDelegate: NSObject, UIApplicationDelegate {
             intentIdentifiers: [],
             options: []
         )
-        UNUserNotificationCenter.current().setNotificationCategories([category])
+        // A lane share request (someone asks to join, for more access, or to
+        // wake a cloud computer): answered on the lane's computer, so it works
+        // only while that computer is online. The brain stamps
+        // `aps.category = "ADE_LANE_SHARE_REQUEST"` and the request id as `itemId`.
+        let letIn = UNNotificationAction(
+            identifier: ADEAppDelegate.laneShareApproveActionIdentifier,
+            title: "Approve",
+            options: [.authenticationRequired]
+        )
+        let refuse = UNNotificationAction(
+            identifier: ADEAppDelegate.laneShareDenyActionIdentifier,
+            title: "Deny",
+            options: [.authenticationRequired, .destructive]
+        )
+        let laneShareRequest = UNNotificationCategory(
+            identifier: ADEAppDelegate.laneShareRequestCategoryIdentifier,
+            actions: [letIn, refuse],
+            intentIdentifiers: [],
+            options: []
+        )
+        UNUserNotificationCenter.current().setNotificationCategories([category, laneShareRequest])
     }
 
     // Identifiers shared with the brain's APNs payload contract.
     static let approvalCategoryIdentifier = "ADE_APPROVAL"
     static let approveActionIdentifier = "ADE_APPROVE"
     static let denyActionIdentifier = "ADE_DENY"
+    static let laneShareRequestCategoryIdentifier = "ADE_LANE_SHARE_REQUEST"
+    static let laneShareApproveActionIdentifier = "ADE_LANE_SHARE_APPROVE"
+    static let laneShareDenyActionIdentifier = "ADE_LANE_SHARE_DENY"
 
     // MARK: - Background refresh
 
@@ -276,6 +299,24 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
                 .denySession,
                 payload: Self.approvalPayload(sessionId: sessionId, itemId: itemId, userInfo: userInfo)
             )
+        case ADEAppDelegate.laneShareApproveActionIdentifier where !itemId.isEmpty,
+             ADEAppDelegate.laneShareDenyActionIdentifier where !itemId.isEmpty:
+            let approve = response.actionIdentifier == ADEAppDelegate.laneShareApproveActionIdentifier
+            await MainActor.run {
+                PushNotificationService.shared.notePushReceived()
+                ProductAnalytics.shared.captureFeature(
+                    .pushAction,
+                    outcome: approve ? .approved : .denied,
+                    source: approve ? .notificationApprove : .notificationDeny
+                )
+            }
+            var payload: [String: Any] = ["itemId": itemId]
+            if let machineKey = (userInfo["accountMachineKey"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !machineKey.isEmpty {
+                payload["accountMachineKey"] = machineKey
+            }
+            await ADEIntentCommandRegistry.dispatch(approve ? .approveLaneShareRequest : .denyLaneShareRequest, payload: payload)
         default:
             // Default tap (and any action we don't handle) routes through the
             // existing deep-link navigation, which knows the payload keys.

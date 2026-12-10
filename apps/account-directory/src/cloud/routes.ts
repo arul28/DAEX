@@ -736,7 +736,7 @@ async function recordStatus(env: CloudEnv, computer: ComputerRow, status: string
  * restarts the idle cleanup's clock. Linux and Mac alike: the provider sends
  * a Mac's start to NoMac, and refuses a Mac the Mac switch hides.
  */
-async function eventWakeComputer(env: CloudEnv, computer: ComputerRow, now: number, reason: "event_wake" | "pr_wake" | "timed_wake" = "event_wake"): Promise<EventWakeOutcome> {
+async function eventWakeComputer(env: CloudEnv, computer: ComputerRow, now: number, reason: "event_wake" | "pr_wake" | "timed_wake" | "lane_share_wake" = "event_wake"): Promise<EventWakeOutcome> {
   const provider = providerFor(env);
   if (!provider) return "failed";
   if (await isCloudBlocked(env, computer.user_id)) return "refused:account_blocked";
@@ -763,7 +763,7 @@ async function wakeRestingComputer(
   userId: string,
   instanceId: string,
   now: number,
-  reason: "pr_wake" | "timed_wake",
+  reason: "pr_wake" | "timed_wake" | "lane_share_wake",
   options: { requireMac?: boolean } = {},
 ): Promise<EventWakeOutcome | "gone"> {
   const computer = await ownedComputer(env, userId, instanceId);
@@ -782,6 +782,16 @@ async function wakeRestingComputer(
 /** The pull request wakes' wake (`runCloudPrWakes`): Linux or Mac, under `pr_wake`. */
 export function prWakeComputer(env: CloudEnv): RestingComputerWake {
   return (row, now) => wakeRestingComputer(env, row.user_id, row.instance_id, now, "pr_wake");
+}
+
+/**
+ * A lane share guest's wake of the owner's resting computer
+ * (`laneShares/links.ts`), under `lane_share_wake`: the same checks as any
+ * server-made wake (block, credits, the awake cap). The guest wake allowance
+ * was checked before this is called.
+ */
+export function laneShareGuestWake(env: CloudEnv): (giverUserId: string, instanceId: string, now: number) => Promise<string> {
+  return (giverUserId, instanceId, now) => wakeRestingComputer(env, giverUserId, instanceId, now, "lane_share_wake");
 }
 
 /** A Mac's timed wake (`runCloudWakes`), under `timed_wake`. */

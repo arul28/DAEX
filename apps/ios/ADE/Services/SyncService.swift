@@ -29221,6 +29221,9 @@ enum RemoteCommandKind: String, Sendable {
   case denySession
   case restartSession
   case retryPrChecks
+  /// Answer a lane share request (`laneShare.approveRequest` / `denyRequest`).
+  case approveLaneShareRequest
+  case denyLaneShareRequest
   /// Ask the paired desktop to open an `ade://...` deep link locally.
   /// Used when iOS encounters a link it can't render itself (lane, repo
   /// branch, owner/repo PR) and the user wants to bounce it to their Mac.
@@ -29272,6 +29275,8 @@ extension SyncService {
     case .denySession: action = "chat.approve"
     case .restartSession: action = "chat.restart"
     case .retryPrChecks: action = "prs.rerunChecks"
+    case .approveLaneShareRequest: action = "laneShare.approveRequest"
+    case .denyLaneShareRequest: action = "laneShare.denyRequest"
     case .openDeeplink: action = "deeplinks.open"
     }
 
@@ -29299,6 +29304,12 @@ extension SyncService {
       } else if let prString = payload["prNumber"] as? String, let pr = Int(prString) {
         args["prNumber"] = pr
       }
+    case .approveLaneShareRequest, .denyLaneShareRequest:
+      // The push's `itemId` is the request id. Approving without a role uses the one they asked for.
+      guard let requestId = (payload["itemId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !requestId.isEmpty else {
+        return .dropped("This request is no longer open.")
+      }
+      args["requestId"] = requestId
     case .openDeeplink:
       // Desktop `deeplinks.open` expects a `url` arg — the same `ade://...`
       // string the user tapped on iOS. We pass it through verbatim so the

@@ -358,6 +358,9 @@ Lanes
                                                     More rights: the share sheet in the DAEX app
     $ daex lanes share --lane <lane> --remove <email|grant id>
                                                     Stop a share of this lane
+    $ daex lanes share --lane <lane> --requests --text
+                                                    Open asks to join, for more access or to wake (read only)
+    $ daex lanes share --lane <lane> --link --text  The lane's share link, when it has one (read only)
     $ daex lanes actions --text                     List callable lane service methods
 
 ## daex git --help

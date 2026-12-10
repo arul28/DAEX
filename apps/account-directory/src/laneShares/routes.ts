@@ -21,6 +21,7 @@ import {
   deleteClerkAccountCache,
   effectiveClosedAt,
   effectiveState,
+  GITHUB_RECEIVER_PREFIX,
   giverView,
   isUniqueViolation,
   LANE_SHARE_CLERK_VERIFY_TTL_MS,
@@ -48,6 +49,18 @@ import {
   alreadyShared,
   handleInvite,
 } from "./invites";
+import { budgetedClerkProfile } from "./clerkProfile";
+import {
+  cleanupLaneShareLinks,
+  closeLaneShareLinksForAccount,
+  handleGrantKnock,
+  handleGrantWake,
+  isLaneShareLinkPath,
+  laneShareLinkMethods,
+  laneShareLinkMoveStatements,
+  routeLaneShareLinkRequest,
+  type LaneShareLinkOptions,
+} from "./links";
 import {
   handleConnect,
   handleHostRead,
@@ -89,12 +102,17 @@ type Route =
   | { kind: "host" }
   | { kind: "redeem" }
   | { kind: "grant"; id: string }
-  | { kind: "action"; id: string; action: LaneShareAction };
+  | { kind: "action"; id: string; action: LaneShareAction }
+  | { kind: "links"; path: string; methods: string[] };
 
-type LaneShareAction = "accept" | "revoke" | "leave" | "move" | "connect";
-const ACTIONS = new Set<string>(["accept", "revoke", "leave", "move", "connect"]);
+type LaneShareAction = "accept" | "revoke" | "leave" | "move" | "connect" | "knock" | "wake";
+const ACTIONS = new Set<string>(["accept", "revoke", "leave", "move", "connect", "knock", "wake"]);
 
 function matchRoute(path: string): Route | null {
+  if (isLaneShareLinkPath(path)) {
+    const methods = laneShareLinkMethods(path);
+    return methods ? { kind: "links", path, methods } : null;
+  }
   if (path === PREFIX) return { kind: "invite" };
   if (path === LANE_SHARE_PATHS.given) return { kind: "given" };
   if (path === LANE_SHARE_PATHS.received) return { kind: "received" };
@@ -113,6 +131,8 @@ function methodsFor(route: Route): string[] {
       return ["GET"];
     case "grant":
       return ["GET", "PATCH"];
+    case "links":
+      return route.methods;
     default:
       return ["POST"];
   }
@@ -133,7 +153,7 @@ const ALLOWED_REQUEST_HEADERS = new Set(["authorization", "content-type", "x-ade
  * and the ticket redeem are for machines only, so no browser origin may call
  * them. A refused origin is answered before the token or D1 is touched.
  */
-export async function handleLaneShareRequest(request: Request, env: LaneShareEnv): Promise<Response> {
+export async function handleLaneShareRequest(request: Request, env: LaneShareEnv, options: LaneShareLinkOptions = {}): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
   const route = matchRoute(path);
@@ -167,11 +187,11 @@ export async function handleLaneShareRequest(request: Request, env: LaneShareEnv
   }
   if (requestOrigin && !corsOrigin) return fail("origin_not_allowed", "This origin can't call DAEX lane sharing.", 403);
 
-  const response = await routeRequest(request, env, route);
+  const response = await routeRequest(request, env, route, options);
   return corsOrigin ? withCors(response, corsOrigin) : response;
 }
 
-async function routeRequest(request: Request, env: LaneShareEnv, route: Route | null): Promise<Response> {
+async function routeRequest(request: Request, env: LaneShareEnv, route: Route | null, options: LaneShareLinkOptions): Promise<Response> {
   if (!route || !methodsFor(route).includes(request.method)) return notFound();
   const caller = await authenticate(request, env);
   if (!caller.ok) {
@@ -194,6 +214,8 @@ async function routeRequest(request: Request, env: LaneShareEnv, route: Route | 
       return handleHostRead(request, env, userId, now);
     case "redeem":
       return handleRedeem(request, env, userId, now);
+    case "links":
+      return routeLaneShareLinkRequest(request, env, userId, route.path, now, options);
     case "grant":
       return request.method === "GET" ? handleOpen(env, userId, route.id, now) : handleEdit(request, env, userId, route.id, now);
     case "action":
@@ -201,6 +223,8 @@ async function routeRequest(request: Request, env: LaneShareEnv, route: Route | 
       if (route.action === "revoke") return handleRevoke(env, userId, route.id, now);
       if (route.action === "leave") return handleLeave(env, userId, route.id, now);
       if (route.action === "connect") return handleConnect(request, env, userId, route.id, now);
+      if (route.action === "knock") return handleGrantKnock(request, env, userId, route.id, now);
+      if (route.action === "wake") return handleGrantWake(env, userId, route.id, now, options);
       return handleMove(request, env, userId, route.id, now);
   }
 }
@@ -249,13 +273,51 @@ async function handleReceived(env: LaneShareEnv, userId: string, now: number): P
       if (effectiveState(row, now) === "pending") grants.push(receiverView(row, now));
     }
   }
-  const response: LaneShareReceivedResponse = { grants, pendingInvitesUnavailable: account === null };
+  // GitHub-bound invites: read the caller's verified GitHub ids only while any such invite is open.
+  const anyGithub = await env.DB.prepare(`
+    select 1 as found from lane_shares
+    where receiver_email >= '${GITHUB_RECEIVER_PREFIX}' and receiver_email < 'github;' and state = 'pending' and invite_expires_at > ? limit 1
+  `).bind(now).first<{ found: number }>();
+  let githubUnavailable = false;
+  if (anyGithub && lookup !== "over_budget") {
+    const profile = await budgetedClerkProfile(env, userId, now);
+    // No profile read: GitHub-bound invites can't be matched, so the list says so rather than looking empty.
+    githubUnavailable = profile === null || profile === "over_budget";
+    const ids = profile && profile !== "over_budget" ? profile.githubIds.slice(0, MAX_EMAILS_PER_LOOKUP) : [];
+    if (ids.length) {
+      const pending = await env.DB.prepare(`
+        select ${COLUMNS} from lane_shares
+        where receiver_email in (${ids.map(() => "?").join(", ")})
+          and state = 'pending' and receiver_user_id is null and giver_user_id <> ? and invite_expires_at > ?
+        order by created_at desc limit ?
+      `).bind(...ids.map((id) => `${GITHUB_RECEIVER_PREFIX}${id}`), userId, now, LIST_LIMIT).all<ShareRow>();
+      for (const row of pending.results ?? []) {
+        if (effectiveState(row, now) === "pending") grants.push(receiverView(row, now));
+      }
+    }
+  }
+  const response: LaneShareReceivedResponse = { grants, pendingInvitesUnavailable: account === null || githubUnavailable };
   return json(response);
 }
 
 /** Whether a verified address of `account` is the one a pending, unclaimed invite went to. */
 const isInvitee = (row: ShareRow, account: ClerkAccount, userId: string): boolean =>
   row.receiver_user_id === null && row.giver_user_id !== userId && account.verifiedEmails.includes(row.receiver_email);
+
+/**
+ * `isInvitee`, plus an invite bound to a GitHub account: the caller is the
+ * invitee when Clerk VERIFIED that GitHub id for it (a second Clerk read, made
+ * only for such an invite). A Response when Clerk could not be asked.
+ */
+async function isInviteeOf(env: LaneShareEnv, row: ShareRow | null, account: ClerkAccount, userId: string, now: number): Promise<boolean | Response> {
+  if (!row) return false;
+  if (isInvitee(row, account, userId)) return true;
+  if (row.receiver_user_id !== null || row.giver_user_id === userId || !row.receiver_email.startsWith(GITHUB_RECEIVER_PREFIX)) return false;
+  const profile = await budgetedClerkProfile(env, userId, now);
+  if (profile === "over_budget") return clerkBudgetSpent();
+  if (!profile) return clerkUnavailable();
+  return profile.githubIds.includes(row.receiver_email.slice(GITHUB_RECEIVER_PREFIX.length));
+}
 
 async function handleOpen(env: LaneShareEnv, userId: string, id: string, now: number): Promise<Response> {
   const row = await loadRow(env, id);
@@ -272,7 +334,9 @@ async function handleOpen(env: LaneShareEnv, userId: string, id: string, now: nu
   });
   if (account === "over_budget") return clerkBudgetSpent();
   if (!account) return clerkUnavailable();
-  if (!row || !isInvitee(row, account, userId)) return notFound();
+  const invitee = await isInviteeOf(env, row, account, userId, now);
+  if (invitee instanceof Response) return invitee;
+  if (!row || !invitee) return notFound();
   return json({ role: "invitee", grant: receiverView(row, now) } satisfies LaneShareOpenResponse);
 }
 
@@ -288,7 +352,9 @@ async function handleAccept(env: LaneShareEnv, userId: string, id: string, now: 
   });
   if (account === "over_budget") return clerkBudgetSpent();
   if (!account) return clerkUnavailable();
-  if (!row || (!directlyBound && !isInvitee(row, account, userId))) {
+  const invitee = directlyBound || (await isInviteeOf(env, row, account, userId, now));
+  if (invitee instanceof Response) return invitee;
+  if (!row || !invitee) {
     logLaneShare({ event: "lane_share.refused", userId, code: "accept_not_found" });
     return notFound();
   }
@@ -347,7 +413,9 @@ async function handleLeave(env: LaneShareEnv, userId: string, id: string, now: n
   const account = await budgetedClerkAccount(env, userId, now);
   if (account === "over_budget") return clerkBudgetSpent();
   if (!account) return clerkUnavailable();
-  if (!row || !isInvitee(row, account, userId)) return notFound();
+  const invitee = await isInviteeOf(env, row, account, userId, now);
+  if (invitee instanceof Response) return invitee;
+  if (!row || !invitee) return notFound();
   // Declining an invite: same final state as leaving.
   const result = await env.DB.prepare(`
     update lane_shares set state = 'left', closed_at = ?, updated_at = ?, version = version + 1
@@ -402,10 +470,14 @@ async function handleMove(request: Request, env: LaneShareEnv, userId: string, i
   const state = effectiveState(row, now);
   if (state !== "pending" && state !== "active") return shareClosed();
   await settleLane(env, userId, row.lane_id, now);
-  const result = await env.DB.prepare(`
-    update lane_shares set machine_key = ?, updated_at = ?, version = version + 1
-    where giver_user_id = ? and lane_id = ? and state in ${LIVE_STATES} and machine_key <> ?
-  `).bind(machineKey, now, userId, row.lane_id, machineKey).run();
+  // One batch: the lane's grants, links and requests never point at two machines.
+  const [result] = await env.DB.batch([
+    env.DB.prepare(`
+      update lane_shares set machine_key = ?, updated_at = ?, version = version + 1
+      where giver_user_id = ? and lane_id = ? and state in ${LIVE_STATES} and machine_key <> ?
+    `).bind(machineKey, now, userId, row.lane_id, machineKey),
+    ...laneShareLinkMoveStatements(env, userId, row.lane_id, machineKey, now),
+  ]);
   logLaneShare({ event: "lane_share.moved", userId, grantId: id });
   return json({ grant: giverView(await reload(env, id), now), moved: result.meta?.changes ?? 0 });
 }
@@ -428,6 +500,7 @@ async function handleMove(request: Request, env: LaneShareEnv, userId: string, i
  */
 export async function closeLaneSharesForAccount(env: { DB: D1Database }, userId: string, now: number = Date.now()): Promise<void> {
   await deleteClerkAccountCache(env.DB, userId);
+  await closeLaneShareLinksForAccount(env, userId, now);
   await env.DB.batch([
     env.DB.prepare(`
       delete from lane_shares
@@ -457,6 +530,7 @@ const KEEP_BUDGET_DAYS = 7;
  * the mint cap's hour (a ticket lives two minutes). Bounded per tick.
  */
 export async function cleanupLaneShares(env: { DB: D1Database }, now: number = Date.now()): Promise<void> {
+  await cleanupLaneShareLinks(env, now);
   await env.DB.batch([
     env.DB.prepare(`
       update lane_shares set state = 'ended', closed_at = ends_at, updated_at = ?, version = version + 1

@@ -42,6 +42,9 @@ import type { LaneShareCloseResult } from "./syncHostService";
 import { carryExpected, markExpected } from "../../../../desktop/src/shared/expectedError";
 import { markFeatureFound } from "../../../../desktop/src/main/services/onboarding/featureFound";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { createLaneShareHostLinks } from "./laneShareHostLinks";
+import type { LaneShareGiverRequestView } from "../../../../desktop/src/shared/types/laneShare";
+import type { LaneShareGrantSnapshot } from "./laneShareGrantService";
 
 /**
  * The owner's side of lane sharing on the machine that holds the lane: make
@@ -75,6 +78,8 @@ const MAX_EMAIL_CHARS = 320;
 /** Shares an agent may make on this machine in one hour, on top of the directory's own limits. */
 export const AGENT_SHARES_PER_HOUR = 5;
 const HOUR_MS = 60 * 60 * 1000;
+/** How often shares set to end on a PR merge look at the lane's PR row. */
+const PR_MERGE_CHECK_MS = 2 * 60 * 1000;
 
 /** The agent share counter of one brain process: every project's host service takes from the same one. */
 export type LaneShareAgentRate = {
@@ -186,6 +191,16 @@ function cleanEmail(value: unknown): string | null {
   return email;
 }
 
+/** A GitHub account the owner picked from the repository's collaborators: numeric id and login. */
+function cleanGithubReceiver(value: unknown): { id: string; login: string } | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { id, login } = value as { id?: unknown; login?: unknown };
+  const cleanId = typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? String(id) : typeof id === "string" ? id.trim() : "";
+  if (!/^[1-9][0-9]{0,19}$/.test(cleanId)) return null;
+  if (typeof login !== "string" || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(login)) return null;
+  return { id: cleanId, login };
+}
+
 function cleanGrantId(value: unknown): string {
   const id = typeof value === "string" ? value.trim() : "";
   if (!GRANT_ID.test(id)) throw new LaneShareHostError("invalid_args", "That lane share id is not valid.");
@@ -264,8 +279,23 @@ export function createLaneShareHostService(options: {
   isOwnRepoKey?: (key: string) => boolean;
   getProjectLabel: () => string | null;
   getLaneLabel: (laneId: string) => string | null;
-  /** True on an ADE Cloud computer: its lanes cannot be shared yet (a guest would wake it on the owner's hours). */
+  /**
+   * True on a DAEX Cloud computer. Its lanes can be shared: a guest reaches
+   * the lane only while the computer is awake, and wakes it only when the
+   * owner allowed it, within the owner's daily cap (the account directory's
+   * `POST /lane-shares/:id/wake`).
+   */
   isCloudComputer?: () => boolean;
+  /** Every good grant read (`LaneShareGrantSource.subscribe`): grants claimed through a one-use link get its rights. */
+  subscribeGrants?: (listener: (snapshot: LaneShareGrantSnapshot) => void) => () => void;
+  /** A new request for a lane of this machine: the phone's push (`handleSessionNotice`). */
+  notifyRequest?: (request: LaneShareGiverRequestView) => void;
+  /**
+   * Whether the lane's pull request merged, from this machine's PR rows (they
+   * follow its PR checks). Null: no PR known. Shares set to end on merge stop
+   * at the first check that sees it merged.
+   */
+  prMergedForLane?: (laneId: string) => boolean | null;
   /** A fresh grant read, so a new or changed share reaches the host gates now. */
   refreshGrants?: () => Promise<unknown>;
   /** A share of this machine changed; the owner's lists read it again. */
@@ -278,6 +308,8 @@ export function createLaneShareHostService(options: {
    * `laneShare.defaultRights`), raw. Throws when they cannot be read.
    */
   readDefaultRights: () => unknown;
+  /** The model a Collaborate share made from a link or a request allows (`LaneShareHostLinksDeps.defaultModels`). */
+  defaultModels?: () => Promise<string[]>;
   /** This machine's `process.platform`: it decides whether a guest may type into a CLI here. */
   platform?: NodeJS.Platform;
   logger?: { info(event: string, fields?: Record<string, unknown>): void; warn(event: string, fields?: Record<string, unknown>): void };
@@ -287,7 +319,7 @@ export function createLaneShareHostService(options: {
   /** Stored rights as this machine enforces them (a share stored before, or on another build, may still hold CLI typing). */
   const enforced = (rights: LaneShareRights): LaneShareRights => laneShareRightsForHost(rights, cliTyping);
 
-  const request = async (method: "GET" | "POST" | "PATCH", path: string, body?: Record<string, unknown>): Promise<unknown> => {
+  const request = async (method: "GET" | "POST" | "PATCH" | "PUT", path: string, body?: Record<string, unknown>): Promise<unknown> => {
     let answer: { status: number; body: unknown };
     try {
       answer = await sendLaneShareDirectoryRequest(options.access, resolveLaneShareDirectoryBase(options.access), { method, path, body });
@@ -321,7 +353,7 @@ export function createLaneShareHostService(options: {
 
   const invite = async (
     laneId: string,
-    receiverEmail: string | null,
+    receiver: string | { id: string; login: string } | null,
     rights: LaneShareRights,
     risk: LaneShareRiskLevel,
     endsAt: number | null | undefined,
@@ -332,7 +364,7 @@ export function createLaneShareHostService(options: {
     const machineKey = options.getMachineKey().trim();
     if (!machineKey) throw new LaneShareHostError("unavailable", "This computer has no machine key yet.");
     const body = await request("POST", "/lane-shares", {
-      ...(receiverEmail ? { receiverEmail } : {}),
+      ...(typeof receiver === "string" ? { receiverEmail: receiver } : receiver ? { receiverGithub: receiver } : {}),
       repoKey,
       machineKey,
       laneId,
@@ -424,7 +456,90 @@ export function createLaneShareHostService(options: {
     return { laneId, receiverEmail: typeof grant.receiverEmail === "string" ? grant.receiverEmail : null };
   };
 
-  return {
+
+  /** Throws unless `laneId` is an active worktree lane of this computer: the main checkout is never shared. */
+  const assertShareableLane = (laneId: string): void => {
+    const laneState = options.store.laneState(laneId);
+    if (laneState === "archived") {
+      throw new LaneShareHostError("invalid_args", "This lane is archived. Unarchive it to share it.");
+    }
+    if (laneState !== "active") {
+      throw new LaneShareHostError("invalid_args", "No lane with that id on this computer. Use the lane id from `daex lanes list`.");
+    }
+    // An active lane whose row cannot be read is refused: the main-checkout check must not pass by default.
+    const laneInfo = options.store.laneInfo(laneId);
+    if (!laneInfo) {
+      options.logger?.warn("lane_share.host_lane_unreadable", { laneId });
+      throw new LaneShareHostError("unavailable", `${BRAND.NAME} couldn't read this lane right now. Try again.`);
+    }
+    if (laneInfo.type === "primary") {
+      throw new LaneShareHostError("invalid_args", "The main checkout can't be shared. Share a lane instead.");
+    }
+  };
+
+  const links = createLaneShareHostLinks({
+    request,
+    store: options.store,
+    getMachineKey: options.getMachineKey,
+    getRepoKey: options.getRepoKey,
+    ownsRepoKey,
+    getProjectLabel: options.getProjectLabel,
+    getLaneLabel: options.getLaneLabel,
+    assertShareableLane,
+    checkRights: (rights, confirmHighRisk, caller) => checkedRights(rights, confirmHighRisk, cliTyping, caller),
+    cliTyping,
+    defaultPrivacy: () => {
+      try {
+        const value = options.readDefaultRights();
+        const rights = value && typeof value === "object" ? (value as { rights?: unknown }).rights : undefined;
+        return rights && typeof rights === "object" ? parseLaneShareRights(rights).privacy : { hideMachines: false, hideModels: false };
+      } catch {
+        return HIDE_BOTH;
+      }
+    },
+    defaultModels: options.defaultModels,
+    applyRights: (grantId) => {
+      options.getHost()?.applyLaneShareRights(grantId);
+    },
+    refresh,
+    onEvent: options.onEvent,
+    notifyRequest: options.notifyRequest,
+    fail: (code, message) => new LaneShareHostError(code as LaneShareHostErrorCode, message),
+    now,
+    logger: options.logger,
+  });
+  const unsubscribeGrants = options.subscribeGrants?.((snapshot) => links.adoptLinkGrants(snapshot.grants));
+  links.startRequestWatch();
+  // "End when the pull request merges": a quiet check on this machine's own
+  // PR rows; the revoke is the owner's own setting at work.
+  let prMergeCheckRunning = false;
+  const checkPrMerges = async (): Promise<void> => {
+    if (prMergeCheckRunning || !options.prMergedForLane) return;
+    prMergeCheckRunning = true;
+    try {
+      for (const record of options.store.listEndingOnPrMerge()) {
+        if (options.prMergedForLane(record.laneId) !== true) continue;
+        options.logger?.info("lane_share.host_pr_merged_end", { grantId: record.grantId, laneId: record.laneId });
+        try {
+          await service.revoke({ grantId: record.grantId }, "person");
+        } catch (error) {
+          options.logger?.warn("lane_share.host_pr_merged_end_failed", { grantId: record.grantId, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+    } finally {
+      prMergeCheckRunning = false;
+    }
+  };
+  const prMergeTimer = options.prMergedForLane ? setInterval(() => { void checkPrMerges(); }, PR_MERGE_CHECK_MS) : null;
+  (prMergeTimer as { unref?: () => void } | null)?.unref?.();
+  const service = {
+    ...links,
+    /** The project closed: its request watch, PR-merge check and grant listener stop, so nothing reads its old store. */
+    dispose(): void {
+      links.stopRequestWatch();
+      if (prMergeTimer) clearInterval(prMergeTimer);
+      unsubscribeGrants?.();
+    },
     /**
      * A new share: the directory invite first (it also emails the guest),
      * then the rights on this machine. A refused invite stores nothing. An
@@ -432,7 +547,7 @@ export function createLaneShareHostService(options: {
      * back of a move, and at most `AGENT_SHARES_PER_HOUR` an hour.
      */
     async create(
-      args: { laneId: unknown; receiverEmail: unknown; rights?: unknown; endsAt?: unknown; confirmHighRisk?: unknown; shareBackOf?: unknown },
+      args: { laneId: unknown; receiverEmail?: unknown; receiverGithub?: unknown; rights?: unknown; endsAt?: unknown; confirmHighRisk?: unknown; shareBackOf?: unknown },
       caller: LaneShareCaller,
     ) {
       const createdBy = caller === "person" ? "person" : "agent";
@@ -445,8 +560,11 @@ export function createLaneShareHostService(options: {
       if (laneState !== "active") {
         throw new LaneShareHostError("invalid_args", "No lane with that id on this computer. Use the lane id from `daex lanes list`.");
       }
-      if (options.isCloudComputer?.()) {
-        throw new LaneShareHostError("invalid_args", `Lanes on ${BRAND.CLOUD_NAME} can't be shared yet.`);
+      assertShareableLane(laneId);
+      const github = cleanGithubReceiver(args.receiverGithub);
+      if (args.receiverGithub !== undefined && args.receiverGithub !== null && (!github || caller !== "person")) {
+        if (caller !== "person") requirePerson(caller);
+        throw new LaneShareHostError("invalid_args", "That GitHub account isn't valid.");
       }
       // An active lane whose row cannot be read is refused: the main-checkout check must not pass by default.
       const laneInfo = options.store.laneInfo(laneId);
@@ -459,7 +577,7 @@ export function createLaneShareHostService(options: {
       }
       if (createdBy === "agent" && args.shareBackOf !== undefined) requirePerson(caller);
       const shareBackOf = args.shareBackOf === undefined ? null : cleanGrantId(args.shareBackOf);
-      const receiverEmail = cleanEmail(args.receiverEmail);
+      const receiverEmail = github ? `github:${github.id}` : cleanEmail(args.receiverEmail);
       // Share-back resolves the other party on the directory from `shareBackOf`
       // without needing (or probing) the other person's email address.
       if (!receiverEmail && !shareBackOf) throw new LaneShareHostError("invalid_args", "That email address isn't valid.");
@@ -491,14 +609,14 @@ export function createLaneShareHostService(options: {
               && typeof grant.receiverEmail === "string" && grant.receiverEmail.toLowerCase() === address);
             if (live) throw new LaneShareHostError("invalid_args", AGENT_SHARE_EXISTS_MESSAGE);
           }
-          made = await invite(laneId, receiverEmail, rights, risk.level, endsAt, shareBackOf);
+          made = await invite(laneId, github ?? receiverEmail, rights, risk.level, endsAt, shareBackOf);
         } catch (error) {
           releaseSlot?.();
           throw error;
         }
         const { grantId, body } = made;
         const storedEmail = receiverEmail ?? str((body as { grant?: Record<string, unknown> } | null)?.grant?.receiverEmail);
-        const record = options.store.put({ grantId, laneId, receiverEmail: storedEmail || null, rights, createdBy });
+        const record = options.store.put({ grantId, laneId, receiverEmail: github ? null : storedEmail || null, rights, createdBy });
         options.logger?.info("lane_share.host_created", { grantId, risk: risk.level, createdBy });
         markFeatureFound("share-lane");
         refresh();
@@ -515,12 +633,26 @@ export function createLaneShareHostService(options: {
      * account gave, on any machine; only the rows of this machine and project
      * carry rights, usage and connections (`local: true`).
      */
-    async list(args: { scope?: unknown } = {}): Promise<LaneShareListResult & { cliTyping: LaneShareCliTyping }> {
+    async list(args: { scope?: unknown; laneId?: unknown } = {}): Promise<LaneShareListResult & { cliTyping: LaneShareCliTyping }> {
+      // One lane of this computer: a wrong id is refused, never read as "no shares".
+      const onlyLane = typeof args.laneId === "string" && args.laneId.trim() ? args.laneId.trim() : null;
+      if (onlyLane && options.store.laneState(onlyLane) === "missing") {
+        throw new LaneShareHostError("not_found", "No lane with that id on this computer. Use the lane id from `daex lanes list`.");
+      }
       const machineKey = options.getMachineKey().trim();
       const repoKey = options.getRepoKey();
-      const grants = args.scope === "account"
+      const grants = (args.scope === "account"
         ? await accountGrants()
-        : (await accountGrants()).filter((grant) => isOwnGrant(grant, machineKey, repoKey));
+        : (await accountGrants()).filter((grant) => isOwnGrant(grant, machineKey, repoKey)))
+        .filter((grant) => !onlyLane || grant.laneId === onlyLane);
+      // A one-use link claimed since the last grant read: its rights were
+      // stored when the link was made, so read the grants once to adopt them
+      // (`adoptLinkGrants`) instead of showing the share as needing rights.
+      const unadoptedLinkGrant = grants.some((grant) => grant.origin === "link"
+        && grant.state === "active"
+        && isOwnGrant(grant, machineKey, repoKey)
+        && !options.store.get(grant.id as string));
+      if (unadoptedLinkGrant) await options.refreshGrants?.().catch(() => undefined);
       const host = options.getHost();
       const shares: LaneShareGivenEntry[] = [];
       for (const grant of grants) {
@@ -532,7 +664,6 @@ export function createLaneShareHostService(options: {
           grantId,
           laneId,
           receiverEmail: str(grant.receiverEmail),
-          receiverLabel: str(grant.receiverLabel),
           state,
           endsAt: num(grant.endsAt),
           createdAt: num(grant.createdAt),
@@ -545,6 +676,9 @@ export function createLaneShareHostService(options: {
           preset: str(grant.preset),
           directoryRisk: riskLabel(grant.risk),
           machineKey: str(grant.machineKey),
+          receiverLabel: str(grant.receiverLabel),
+          receiverGithubLogin: str(grant.receiverGithubLogin),
+          origin: str(grant.origin),
         };
         if (!isOwnGrant(grant, machineKey, repoKey)) {
           shares.push({
@@ -581,6 +715,8 @@ export function createLaneShareHostService(options: {
           connectedDevices: live ? host?.laneShareConnectedDevices(grantId) ?? 0 : 0,
           laneState: laneId ? options.store.laneState(laneId) : "unknown",
           createdBy: live && record ? record.createdBy : null,
+          lastSeenAt: record?.lastSeenAt ?? null,
+          endsWhenPrMerges: record?.endsOnPrMerge === true,
         });
       }
       return { shares, cliTyping };
@@ -609,7 +745,7 @@ export function createLaneShareHostService(options: {
      * rights") gets these as its first rights. Only a person changes rights;
      * a share an agent made keeps that label when a person raises it.
      */
-    async updateRights(args: { grantId: unknown; rights: unknown; endsAt?: unknown; confirmHighRisk?: unknown }, caller: LaneShareCaller) {
+    async updateRights(args: { grantId: unknown; rights: unknown; endsAt?: unknown; confirmHighRisk?: unknown; endsWhenPrMerges?: unknown }, caller: LaneShareCaller) {
       requirePerson(caller);
       const grantId = cleanGrantId(args.grantId);
       const { rights: asked, risk } = checkedRights(args.rights, args.confirmHighRisk, cliTyping, caller);
@@ -628,6 +764,7 @@ export function createLaneShareHostService(options: {
         if (!grant) throw new LaneShareHostError("not_found", "This computer has no live lane share with that id.");
         record = options.store.put({ grantId, laneId: grant.laneId, receiverEmail: grant.receiverEmail, rights });
       }
+      if (typeof args.endsWhenPrMerges === "boolean") options.store.setEndsOnPrMerge(grantId, args.endsWhenPrMerges);
       const appliedConnections = options.getHost()?.applyLaneShareRights(grantId) ?? 0;
       let directorySynced = true;
       let directoryMessage: string | null = null;
@@ -793,4 +930,5 @@ export function createLaneShareHostService(options: {
       return ended;
     },
   };
+  return service;
 }

@@ -30,7 +30,19 @@ import type { LaneComputer, LaneFollowResult, LaneMovedEvent } from "../shared/l
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../shared/types/deviceSources";
 import type {
   LaneShareAcceptResult,
+  LaneShareApproveResult,
   LaneShareConnectTicket,
+  LaneShareCreateLinkResult,
+  LaneShareGiverRequestView,
+  LaneShareJoinLinkResult,
+  LaneShareLaneSettings,
+  LaneShareLinkKind,
+  LaneShareLinkView,
+  LaneShareLinkVisitResponse,
+  LaneShareLinksResult,
+  LaneShareRequestView,
+  LaneShareRequestsResult,
+  LaneShareWakeResponse,
   LaneShareOpenResult,
   LaneShareCreateArgs,
   LaneShareCreateResult,
@@ -17515,6 +17527,28 @@ const adeBridge = {
       callLaneShareAction<LaneShareReceivedResult>("listReceived", {}, pin),
     leave: (args: { grantId: string }, pin?: OpenProjectBinding | null): Promise<LaneShareLeaveResult> =>
       callLaneShareAction<LaneShareLeaveResult>("leave", { grantId: args.grantId }, pin),
+    links: (args: { laneId: string }, pin?: OpenProjectBinding | null): Promise<LaneShareLinksResult> =>
+      callLaneShareAction<LaneShareLinksResult>("links", { laneId: args.laneId }, pin),
+    createLink: (
+      args: { laneId: string; kind: LaneShareLinkKind; preset?: string; endsAt?: number | null; reset?: boolean },
+      pin?: OpenProjectBinding | null,
+    ): Promise<LaneShareCreateLinkResult> => callLaneShareAction<LaneShareCreateLinkResult>("createLink", { ...args }, pin),
+    revokeLink: (args: { linkId: string }, pin?: OpenProjectBinding | null): Promise<{ link: LaneShareLinkView | null }> =>
+      callLaneShareAction<{ link: LaneShareLinkView | null }>("revokeLink", { linkId: args.linkId }, pin),
+    listRequests: (pin?: OpenProjectBinding | null): Promise<LaneShareRequestsResult> =>
+      callLaneShareAction<LaneShareRequestsResult>("listRequests", {}, pin),
+    approveRequest: (
+      args: { requestId: string; preset?: string; rights?: unknown; endsAt?: number | null; confirmHighRisk?: boolean },
+      pin?: OpenProjectBinding | null,
+    ): Promise<LaneShareApproveResult> => callLaneShareAction<LaneShareApproveResult>("approveRequest", { ...args }, pin),
+    denyRequest: (args: { requestId: string }, pin?: OpenProjectBinding | null): Promise<{ requestId: string }> =>
+      callLaneShareAction<{ requestId: string }>("denyRequest", { requestId: args.requestId }, pin),
+    laneSettings: (args: { laneId: string }, pin?: OpenProjectBinding | null): Promise<LaneShareLaneSettings> =>
+      callLaneShareAction<LaneShareLaneSettings>("laneSettings", { laneId: args.laneId }, pin),
+    setLaneSettings: (
+      args: { laneId: string; guestWake: boolean; guestWakeMinutes?: number },
+      pin?: OpenProjectBinding | null,
+    ): Promise<LaneShareLaneSettings> => callLaneShareAction<LaneShareLaneSettings>("setLaneSettings", { ...args }, pin),
     move: <T = unknown>(action: LaneShareMoveAction, args: Record<string, unknown>, pin?: OpenProjectBinding | null): Promise<T> =>
       callLaneShareAction<T>(action, { ...args }, pin),
     onEvent: (cb: (event: LaneShareEvent) => void, pin?: OpenProjectBinding | null): (() => void) => {
@@ -17544,6 +17578,18 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.laneShareGuestLeave, { grantId: args.grantId }),
     connect: (args: { grantId: string; dpopThumbprint: string }): Promise<LaneShareConnectTicket> =>
       ipcRenderer.invoke(IPC.laneShareGuestConnect, { grantId: args.grantId, dpopThumbprint: args.dpopThumbprint }),
+    openLink: (args: { token: string }): Promise<LaneShareLinkVisitResponse> =>
+      ipcRenderer.invoke(IPC.laneShareGuestOpenLink, { token: args.token }),
+    joinLink: (args: { token: string; note?: string | null }): Promise<LaneShareJoinLinkResult> =>
+      ipcRenderer.invoke(IPC.laneShareGuestJoinLink, { token: args.token, note: args.note ?? null }),
+    knock: (args: { grantId: string; wantedPreset?: string | null; note?: string | null }): Promise<{ request: LaneShareRequestView }> =>
+      ipcRenderer.invoke(IPC.laneShareGuestKnock, { grantId: args.grantId, wantedPreset: args.wantedPreset ?? null, note: args.note ?? null }),
+    myRequests: (): Promise<LaneShareRequestView[]> => ipcRenderer.invoke(IPC.laneShareGuestMyRequests),
+    withdrawRequest: (args: { requestId: string }): Promise<{ request: LaneShareRequestView }> =>
+      ipcRenderer.invoke(IPC.laneShareGuestWithdrawRequest, { requestId: args.requestId }),
+    givenRequests: (): Promise<LaneShareGiverRequestView[]> => ipcRenderer.invoke(IPC.laneShareGuestGivenRequests),
+    wake: (args: { grantId: string }): Promise<LaneShareWakeResponse> =>
+      ipcRenderer.invoke(IPC.laneShareGuestWake, { grantId: args.grantId }),
   },
   // ADE MCP is a "This computer" section like keep-awake: no pin means
   // this machine's own brain (through main), a pin means that machine's brain.

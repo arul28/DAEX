@@ -509,6 +509,17 @@ export function laneShareRightsEnded(rights: Pick<LaneShareRights, "limits">, no
   return rights.limits.endsAt != null && nowMs >= rights.limits.endsAt;
 }
 
+/**
+ * The names people see for each preset; the Share popover's roles (View,
+ * Feedback, Collaborate) and the phone's request push use the same words.
+ */
+export const LANE_SHARE_PRESET_LABELS: Record<string, string> = {
+  watch: "View",
+  comment: "Comment",
+  suggest: "Feedback",
+  collaborate: "Collaborate",
+};
+
 export function laneSharePresetLabel(rights: LaneShareRights): LaneSharePresetName {
   for (const name of [...LANE_SHARE_PRESET_NAMES].reverse()) {
     if (covers(rights, laneSharePresetRights(name))) return name;

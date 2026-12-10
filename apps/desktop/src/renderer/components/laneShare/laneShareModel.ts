@@ -1,5 +1,5 @@
 import { parseCodedErrorMessage, isUnsupportedAdeActionError } from "../../../shared/codedError";
-import { laneSharePresetLabel, laneSharePresetRights, type LaneSharePresetName, type LaneShareRights, type LaneShareRiskLevel } from "../../../shared/laneShareRights";
+import { LANE_SHARE_PRESET_LABELS, laneSharePresetLabel, laneSharePresetRights, type LaneSharePresetName, type LaneShareRights, type LaneShareRiskLevel } from "../../../shared/laneShareRights";
 import type { LaneShareGivenEntry } from "../../../shared/types/laneShare";
 import { LANE_SHARING_UNAVAILABLE, LANE_SHARING_UNAVAILABLE_MESSAGE } from "../../../shared/laneShareDirectory";
 import type { OpenProjectBinding } from "../../../shared/types";
@@ -146,12 +146,7 @@ export function laneShareUsageText(entry: LaneShareGivenEntry): string | null {
   return `${usage.total} message${usage.total === 1 ? "" : "s"}`;
 }
 
-export const LANE_SHARE_PRESET_LABELS: Record<string, string> = {
-  watch: "Watch",
-  comment: "Comment",
-  suggest: "Suggest",
-  collaborate: "Collaborate",
-};
+export { LANE_SHARE_PRESET_LABELS };
 
 export function laneSharePresetText(preset: string | null | undefined): string {
   return (preset && LANE_SHARE_PRESET_LABELS[preset]) || "Custom";
@@ -249,10 +244,11 @@ export function laneShareEmailNote(directory: { emailSent?: boolean; emailNotSen
 
 /** A guest's display label when the owner views a share: name first, else email, else fallback. */
 export function laneShareGuestLabel(
-  entry: Pick<LaneShareGivenEntry, "receiverLabel" | "receiverEmail"> | null | undefined,
+  entry: (Pick<LaneShareGivenEntry, "receiverLabel" | "receiverEmail"> & { receiverGithubLogin?: string | null }) | null | undefined,
   fallback = "Guest",
 ): string {
-  return entry?.receiverLabel?.trim() || entry?.receiverEmail?.trim() || fallback;
+  const github = entry?.receiverGithubLogin?.trim();
+  return entry?.receiverLabel?.trim() || entry?.receiverEmail?.trim() || (github ? `@${github}` : "") || fallback;
 }
 
 /** Seeds `run.models` with `defaultModels` when `startChats` is on and no models are picked yet. */

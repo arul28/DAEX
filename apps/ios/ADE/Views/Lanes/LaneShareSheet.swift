@@ -1,14 +1,17 @@
 import SwiftUI
 import UIKit
 
-// The owner's share sheet on the phone, the desktop's `LaneShareSheet.tsx`
-// in content: invite by email with an access level and its risk, the people
-// with access (state, here now, end date, messages left today) with change
-// access, resend and stop, and "More options" (end date, Hide my machines,
-// Hide my models, every single right). A system sheet over one
-// NavigationStack of inset-grouped lists, so it moves off the fold and keeps
-// its bars right in every pose on its own. Every call goes to the lane's own
-// machine (`LaneShareTarget.machine`).
+// The owner's Share sheet on the phone, the computer's Share menu
+// (`LaneSharePanel.tsx`) in content: add people by email with a role (View,
+// Feedback, Collaborate) and its risk; people asking to join, for more access
+// or to wake the computer, answered here; the people with access (here now,
+// last seen, an invite's time left) with their own screen for every right;
+// and the lane's link (anyone signed in can ask; one-time links; reset; off).
+// One NavigationStack of inset-grouped lists. `laneShareSheetHost()` shows it
+// as an inspector: a pane on the right on iPad and the Duo's inner screen, a
+// sheet from the bottom on a phone and the Duo's outer screen, switching by
+// itself when the Duo folds. Every call goes to the lane's own machine
+// (`LaneShareTarget.machine`).
 
 // MARK: - Model
 
@@ -24,7 +27,15 @@ final class LaneShareSheetModel {
   private(set) var busy: String?
   var toast: ADEToastMessage?
   var email = ""
-  var newRights = LaneSharePreset.watch.rights
+  var newRights = LaneSharePreset.suggest.rights
+  /// Open requests for this lane (join, more access, wake), newest first.
+  private(set) var requests: [LaneShareRequest] = []
+  /// The lane's knock link and open one-time links.
+  private(set) var links: LaneShareLinks?
+  /// The machine has links and requests (a newer host).
+  private(set) var linksSupported = false
+  /// The last read of the link or the requests failed: the sheet keeps what it had and says so.
+  private(set) var linksReadFailed = false
   /// Unsaved changes per person.
   private(set) var edits: [String: Edit] = [:]
   /// A high-risk invite or change waiting for "I trust them".
@@ -49,11 +60,24 @@ final class LaneShareSheetModel {
     let run: () -> Void
   }
 
-  init(target: LaneShareTarget, sync: SyncService, list: LaneShareListResult? = nil, frozen: Bool = false) {
+  init(
+    target: LaneShareTarget,
+    sync: SyncService,
+    list: LaneShareListResult? = nil,
+    requests: [LaneShareRequest] = [],
+    links: LaneShareLinks? = nil,
+    frozen: Bool = false
+  ) {
     self.target = target
     self.frozen = frozen
     self.list = list ?? LaneShareStatusStore.shared.list(for: target.machine, sync: sync)
+    self.requests = requests
+    self.links = links
+    self.linksSupported = frozen ? links != nil : false
   }
+
+  /// The role a new person gets, or nil when set by hand in More options.
+  var newRole: LaneShareRole? { LaneShareRole(preset: newRights.matchingPreset?.rawValue) }
 
   var cliTyping: LaneShareCliTyping? { list?.cliTyping }
   var shares: [LaneShareGivenEntry] { laneShareRows(list?.shares ?? [], laneId: target.laneId) }
@@ -138,6 +162,7 @@ final class LaneShareSheetModel {
       // A person who left the list (stopped elsewhere, ended) drops their edit.
       let ids = Set(shares.map(\.grantId))
       edits = edits.filter { ids.contains($0.key) }
+      await loadLinksAndRequests(sync: sync, generation: generation)
     } catch let failure as LaneShareFailure {
       guard generation == loadGeneration else { return }
       problem = failure
@@ -195,7 +220,11 @@ final class LaneShareSheetModel {
         detail: detail.isEmpty ? nil : detail
       )
       email = ""
-      newRights = LaneSharePreset.watch.rights
+      // The next person starts fresh: the same role, no end date or privacy left from this invite.
+      var next = newRights.withPreset((newRole ?? .feedback).preset)
+      next.limits.endsAt = nil
+      next.privacy = LaneSharePreset.suggest.rights.privacy
+      newRights = next
       await load(sync: sync)
     } catch {
       fail(error)
@@ -301,6 +330,121 @@ final class LaneShareSheetModel {
     }
   }
 
+  // MARK: Links and requests
+
+  /// The link and the open requests: a newer host's, read beside the list. A
+  /// failure here leaves the sheet as it was (the list is what matters).
+  private func loadLinksAndRequests(sync: SyncService, generation: Int) async {
+    guard sync.supportsLaneShareLinks(on: target.machine) else {
+      linksSupported = false
+      return
+    }
+    async let readLinks = try? sync.laneShareLinks(laneId: target.laneId, on: target.machine)
+    async let readRequests = try? sync.laneShareRequests(on: target.machine)
+    let (nextLinks, nextRequests) = await (readLinks, readRequests)
+    guard generation == loadGeneration else { return }
+    linksSupported = true
+    linksReadFailed = nextLinks == nil || nextRequests == nil
+    if let nextLinks { links = nextLinks }
+    if let nextRequests {
+      requests = nextRequests
+        .filter { $0.laneId == target.laneId && $0.state == "pending" }
+        .sorted { ($0.createdAt ?? 0) > ($1.createdAt ?? 0) }
+    }
+  }
+
+  /// Lets them in (a join, with the role picked here), gives the upgrade, wakes the computer, or says no.
+  func decide(_ request: LaneShareRequest, approve: Bool, role: LaneShareRole?, sync: SyncService) async {
+    guard !isBusy, !blocked, scopeIsCurrent(sync) else { return }
+    busy = "request:\(request.id)"
+    formError = nil
+    defer { busy = nil }
+    do {
+      var wake: String?
+      if approve {
+        wake = try await sync.approveLaneShareRequest(request.id, role: role, on: target.machine)
+      } else {
+        try await sync.denyLaneShareRequest(request.id, on: target.machine)
+      }
+      ADEHaptics.success()
+      // A refused wake stays open on the directory, to approve again.
+      if wake != "refused" { requests.removeAll { $0.id == request.id } }
+      toast = laneShareDecisionToast(request, approve: approve, wake: wake)
+      await load(sync: sync)
+    } catch {
+      fail(error)
+    }
+  }
+
+  /// Copies the knock link, making it the first time.
+  func copyLink(sync: SyncService) async {
+    if let url = links?.knock?.url {
+      UIPasteboard.general.string = url
+      ADEHaptics.success()
+      toast = ADEToastMessage(text: "Link copied", kind: .success, detail: "Anyone signed in who opens it can ask to join. You approve each person.")
+      return
+    }
+    await makeKnockLink(reset: false, sync: sync)
+  }
+
+  /// A new knock link; the old address stops working.
+  func resetLink(sync: SyncService) async {
+    await makeKnockLink(reset: true, sync: sync)
+  }
+
+  private func makeKnockLink(reset: Bool, sync: SyncService) async {
+    guard !isBusy, !blocked, scopeIsCurrent(sync) else { return }
+    busy = "link"
+    formError = nil
+    defer { busy = nil }
+    do {
+      let result = try await sync.createLaneShareLink(laneId: target.laneId, kind: "knock", role: newRole ?? .feedback, reset: reset, on: target.machine)
+      var link = result.link
+      if link.url == nil { link.url = result.url }
+      links = LaneShareLinks(knock: link, once: links?.once ?? [])
+      UIPasteboard.general.string = result.url
+      ADEHaptics.success()
+      toast = reset
+        ? ADEToastMessage(text: "New link copied", kind: .success, detail: "The old link stops working.")
+        : ADEToastMessage(text: "Link copied", kind: .success, detail: "Anyone signed in who opens it can ask to join. You approve each person.")
+    } catch {
+      fail(error)
+    }
+  }
+
+  /// A link that lets in the first account to open it, within 24 hours. Its address is shown only now.
+  func copyOnceLink(sync: SyncService) async {
+    guard !isBusy, !blocked, scopeIsCurrent(sync) else { return }
+    busy = "link"
+    formError = nil
+    defer { busy = nil }
+    let role = newRole ?? .feedback
+    do {
+      let result = try await sync.createLaneShareLink(laneId: target.laneId, kind: "once", role: role, on: target.machine)
+      links = LaneShareLinks(knock: links?.knock, once: (links?.once ?? []) + [result.link])
+      UIPasteboard.general.string = result.url
+      ADEHaptics.success()
+      toast = ADEToastMessage(text: "One-time link copied", kind: .success, detail: "It lets in the first account that opens it, as \(role.title), within 24 hours.")
+    } catch {
+      fail(error)
+    }
+  }
+
+  func turnOffLink(sync: SyncService) async {
+    guard let linkId = links?.knock?.id, !isBusy, !blocked, scopeIsCurrent(sync) else { return }
+    busy = "link"
+    formError = nil
+    defer { busy = nil }
+    do {
+      try await sync.revokeLaneShareLink(linkId: linkId, on: target.machine)
+      links = LaneShareLinks(knock: nil, once: links?.once ?? [])
+      ADEHaptics.success()
+      toast = ADEToastMessage(text: "Link turned off", kind: .info, detail: "Whoever has it can no longer ask to join.")
+    } catch {
+      fail(error)
+    }
+  }
+
   private func fail(_ error: Error) {
     ADEHaptics.error()
     if let failure = error as? LaneShareFailure {
@@ -320,9 +464,12 @@ struct LaneShareSheet: View {
   private var syncService: SyncService { syncPublishes.service }
   @State private var model: LaneShareSheetModel
   @FocusState private var emailFocused: Bool
+  /// How the sheet closes when a host presents it (an inspector closes through its presenter).
+  private let onClose: (() -> Void)?
 
-  init(target: LaneShareTarget, model: LaneShareSheetModel? = nil) {
+  init(target: LaneShareTarget, model: LaneShareSheetModel? = nil, onClose: (() -> Void)? = nil) {
     _model = State(initialValue: model ?? LaneShareSheetModel(target: target, sync: SyncMenuSafePublisher.shared.service))
+    self.onClose = onClose
   }
 
   var body: some View {
@@ -340,8 +487,11 @@ struct LaneShareSheet: View {
             .listRowInsets(EdgeInsets())
           }
         }
+        // Requests first: they wait on the owner, and the half-height sheet shows them at once.
+        requestsSection
         inviteSection
         peopleSection
+        linkSection
       }
       .adeSettingsList()
       .refreshable { await model.load(sync: syncService) }
@@ -350,7 +500,8 @@ struct LaneShareSheet: View {
       .navigationSubtitleIfAvailable("On \(model.target.machine.name)")
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
-          Button("Close") { dismiss() }
+          // The system's × close button: compact in the sheet and in the side pane.
+          Button(role: .close) { close() }
         }
       }
       .navigationDestination(for: LaneSharePersonRoute.self) { route in
@@ -361,40 +512,53 @@ struct LaneShareSheet: View {
     // The focused computer or the open project changed under a sheet of the
     // focused computer's lane: close it rather than act on the new focus.
     .onChange(of: syncService.laneShareFocusScope) { _, _ in
-      if !syncService.laneShareTargetIsCurrent(model.target) { dismiss() }
+      if !syncService.laneShareTargetIsCurrent(model.target) { close() }
     }
     .laneShareHighRiskAlert(model: model)
     .laneShareRevokeConfirmation($model.pendingRevoke, model: model, sync: syncService)
     .adeToast($model.toast)
   }
 
+  private func close() {
+    if let onClose { onClose() } else { dismiss() }
+  }
+
   // MARK: Invite
 
+  /// One row, the address and the role, like the computer's Share menu. The
+  /// risk, "More options" and Send show once there is someone to invite, so
+  /// requests and people stay in view at half height.
   @ViewBuilder
   private var inviteSection: some View {
+    let typing = !model.email.trimmingCharacters(in: .whitespaces).isEmpty
     Section {
-      TextField(
-        model.atLimit ? "\(laneShareMaxGuests) people have access, the most a lane can have" : "Email address",
-        text: $model.email
-      )
-      .keyboardType(.emailAddress)
-      .textContentType(.emailAddress)
-      .textInputAutocapitalization(.never)
-      .autocorrectionDisabled()
-      .submitLabel(.send)
-      .focused($emailFocused)
-      .onSubmit { model.invite(sync: syncService) }
-      .onChange(of: model.email) { _, _ in model.formError = nil }
-      .disabled(inviteDisabled || model.atLimit)
-      .accessibilityLabel("Email address to invite")
+      HStack(spacing: 10) {
+        TextField(
+          model.atLimit ? "\(laneShareMaxGuests) people have access, the most a lane can have" : "Email address",
+          text: $model.email
+        )
+        .keyboardType(.emailAddress)
+        .textContentType(.emailAddress)
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .submitLabel(.send)
+        .focused($emailFocused)
+        .onSubmit { model.invite(sync: syncService) }
+        .onChange(of: model.email) { _, _ in model.formError = nil }
+        .disabled(inviteDisabled || model.atLimit)
+        .accessibilityLabel("Email address to invite")
+        LaneShareRoleMenu(role: model.newRole, disabled: inviteDisabled) { role in
+          model.newRights = model.newRights.withPreset(role.preset)
+        }
+      }
       .adeSettingsListRow()
 
-      LaneShareAccessPicker(rights: $model.newRights, disabled: inviteDisabled)
-        .adeSettingsListRow()
-      LaneShareRiskLine(rights: model.newRights.forHost(model.cliTyping))
-        .adeSettingsListRow()
-      LaneShareMoreOptionsLink(rights: $model.newRights, cliTyping: model.cliTyping, disabled: inviteDisabled)
-        .adeSettingsListRow()
+      if typing || model.newRole == nil {
+        LaneShareRiskLine(rights: model.newRights.forHost(model.cliTyping))
+          .adeSettingsListRow()
+        LaneShareMoreOptionsLink(rights: $model.newRights, cliTyping: model.cliTyping, disabled: inviteDisabled)
+          .adeSettingsListRow()
+      }
 
       if let formError = model.formError, !model.blocked {
         Label(formError, systemImage: "exclamationmark.triangle.fill")
@@ -404,29 +568,66 @@ struct LaneShareSheet: View {
           .adeSettingsListRow()
       }
     } header: {
-      ADESettingsHeader("Invite a person", hint: "They get an email with a link. Your lane, chats and sign-ins stay on \(model.target.machine.name).")
+      ADESettingsHeader("Add people", hint: "They get an email with a link. Your lane, chats and sign-ins stay on \(model.target.machine.name).")
     }
 
-    // Its own section, so the card above closes with its rounded corners.
-    Section {
-      Button {
-        emailFocused = false
-        model.invite(sync: syncService)
-      } label: {
-        HStack(spacing: 8) {
-          if model.busy == "invite" { ProgressView().controlSize(.small).tint(.white) }
-          Text("Send invite")
+    if typing {
+      // Its own section, so the card above closes with its rounded corners.
+      Section {
+        Button {
+          emailFocused = false
+          model.invite(sync: syncService)
+        } label: {
+          HStack(spacing: 8) {
+            if model.busy == "invite" { ProgressView().controlSize(.small).tint(.white) }
+            Text("Send invite")
+          }
         }
+        .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+        .disabled(inviteDisabled || model.atLimit)
+        .listRowBackground(Color.clear)
+        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
       }
-      .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
-      .disabled(inviteDisabled || model.atLimit || model.email.trimmingCharacters(in: .whitespaces).isEmpty)
-      .listRowBackground(Color.clear)
-      .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
     }
   }
 
   private var inviteDisabled: Bool {
     model.blocked || model.isBusy || (model.loading && model.list == nil)
+  }
+
+  // MARK: Requests
+
+  @ViewBuilder
+  private var requestsSection: some View {
+    if !model.requests.isEmpty || model.linksReadFailed {
+      Section {
+        if model.linksReadFailed {
+          // The last read of requests or the link failed: what shows may be old.
+          Button {
+            Task { await model.load(sync: syncService) }
+          } label: {
+            Label("Couldn’t read requests and the link. Tap to try again.", systemImage: "exclamationmark.triangle")
+              .font(.subheadline)
+              .foregroundStyle(ADEColor.warning)
+          }
+          .buttonStyle(.plain)
+          .disabled(model.isBusy)
+          .adeSettingsListRow()
+        }
+        ForEach(model.requests) { request in
+          LaneShareRequestRow(
+            request: request,
+            busy: model.busy == "request:\(request.id)",
+            disabled: model.blocked || model.isBusy,
+            onApprove: { role in Task { await model.decide(request, approve: true, role: role, sync: syncService) } },
+            onDeny: { Task { await model.decide(request, approve: false, role: nil, sync: syncService) } }
+          )
+          .adeSettingsListRow()
+        }
+      } header: {
+        ADESettingsHeader("Requests", hint: "Nothing changes until you say so.")
+      }
+    }
   }
 
   // MARK: People
@@ -446,9 +647,10 @@ struct LaneShareSheet: View {
         // The first read failed: the notice above says why, with Try again.
         EmptyView()
       } else if model.shares.isEmpty {
-        Text("Nobody else has access to this lane yet.")
+        Text("Only you can see this lane. Add someone above, or send them the link below.")
           .font(.subheadline)
           .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
           .adeSettingsListRow()
       } else {
         ForEach(model.shares) { entry in
@@ -465,7 +667,7 @@ struct LaneShareSheet: View {
               Button(role: .destructive) {
                 model.pendingRevoke = entry
               } label: {
-                Label(model.isRevokePending(entry) ? "Stop again" : "Stop sharing", systemImage: "person.crop.circle.badge.xmark")
+                Label(model.isRevokePending(entry) ? "Remove again" : "Remove", systemImage: "person.crop.circle.badge.xmark")
               }
             }
           }
@@ -475,323 +677,108 @@ struct LaneShareSheet: View {
       ADESettingsHeader("People with access")
     }
   }
-}
 
-struct LaneSharePersonRoute: Hashable {
-  let grantId: String
-}
+  // MARK: Link
 
-// MARK: - Rows and lines
-
-/// One person with access: the address, then state, access level, end date
-/// and messages left today on one quiet line.
-struct LaneSharePersonRow: View {
-  let entry: LaneShareGivenEntry
-  let access: String
-  /// Stopped on the machine; the account directory has not recorded it yet.
-  var revokePending = false
-
-  var body: some View {
-    let state = revokePending ? (text: "Removed here", tone: LaneShareTone.warn) : entry.stateLabel()
-    HStack(spacing: 12) {
-      Image(systemName: entry.isHereNow ? "person.crop.circle.fill" : "person.crop.circle")
-        .font(.system(size: 22))
-        .foregroundStyle(entry.isHereNow ? ADEColor.success : ADEColor.textMuted)
-        .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: 3) {
-        Text(entry.guestLabel())
-          .font(.system(size: 15))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
-          .truncationMode(.middle)
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-          ADESettingsStatus(text: state.text, tone: state.tone.kitTone)
-          Text(metaLine)
-            .font(.system(size: 12.5))
-            .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(3)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-      }
-      Spacer(minLength: 0)
-    }
-    .accessibilityElement(children: .combine)
-  }
-
-  private var metaLine: String {
-    var parts = [access]
-    if entry.endsAt != nil { parts.append(laneShareEndText(entry.endsAt)) }
-    if let left = entry.messagesLeftTodayText { parts.append(left) }
-    if entry.createdBy == "agent" { parts.append("Made by an agent") }
-    return parts.joined(separator: ", ")
-  }
-}
-
-extension LaneShareTone {
-  var kitTone: ADEKitTone {
-    switch self {
-    case .neutral: return .neutral
-    case .ok: return .ok
-    case .warn: return .warn
-    case .crit: return .crit
-    }
-  }
-}
-
-/// Watch, Comment, Suggest, Collaborate. Rights that match none read as Custom.
-struct LaneShareAccessPicker: View {
-  @Binding var rights: LaneShareRights
-  var disabled = false
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Text("Access")
-        .font(.system(size: 12.5, weight: .medium))
-        .foregroundStyle(ADEColor.textSecondary)
-      ADEKitSegmented(
-        selection: Binding(
-          get: { rights.matchingPreset?.rawValue ?? "custom" },
-          set: { value in
-            guard let preset = LaneSharePreset(rawValue: value) else { return }
-            rights = rights.withPreset(preset)
+  @ViewBuilder
+  private var linkSection: some View {
+    if model.linksSupported {
+      let knock = model.links?.knock
+      Section {
+        // One line when the pane is wide enough; on a narrow sheet the
+        // buttons drop under the words instead of squeezing them.
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 12) {
+            linkSummary(knock: knock, oneLine: true)
+            Spacer(minLength: 4)
+            linkActions(knock: knock)
           }
-        ),
-        options: LaneSharePreset.allCases.map { (value: $0.rawValue, title: $0.title) }
-      )
-      .disabled(disabled)
-      .accessibilityLabel("Access level")
-      if rights.matchingPreset == nil {
-        Text("Custom access, set in More options. Pick a level to start over from it.")
-          .font(.system(size: 12.5))
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-    }
-  }
-}
-
-/// The risk of a rights object as one line: a dot, the level, and what it means.
-struct LaneShareRiskLine: View {
-  let rights: LaneShareRights
-
-  var body: some View {
-    let risk = rights.risk
-    let tone: ADEKitTone = risk.level == .high ? .crit : risk.level == .medium ? .warn : .ok
-    HStack(alignment: .firstTextBaseline, spacing: 8) {
-      Circle()
-        .fill(tone.color)
-        .frame(width: 7, height: 7)
-        .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
-        .accessibilityHidden(true)
-      let title = Text(risk.level.title).font(.system(size: 13, weight: .semibold)).foregroundColor(tone.color)
-      let detail = Text(rights.riskDetail).font(.system(size: 13)).foregroundColor(ADEColor.textSecondary)
-      Text("\(title)  \(detail)")
-        .fixedSize(horizontal: false, vertical: true)
-    }
-    .accessibilityElement(children: .combine)
-  }
-}
-
-/// "More options", with what is set there today.
-struct LaneShareMoreOptionsLink: View {
-  @Binding var rights: LaneShareRights
-  let cliTyping: LaneShareCliTyping?
-  var disabled = false
-
-  var body: some View {
-    NavigationLink {
-      LaneShareRightsEditor(rights: $rights, cliTyping: cliTyping, disabled: disabled)
-    } label: {
-      VStack(alignment: .leading, spacing: 2) {
-        Text("More options")
-          .font(.system(size: 15))
-          .foregroundStyle(ADEColor.textPrimary)
-        Text(summary)
-          .font(.system(size: 12.5))
-          .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(2)
-      }
-    }
-  }
-
-  private var summary: String {
-    [
-      laneShareEndText(rights.limits.endsAt),
-      rights.privacy.hideMachines ? "machines hidden" : nil,
-      rights.privacy.hideModels ? "models hidden" : nil,
-      "every right",
-    ].compactMap { $0 }.joined(separator: ", ")
-  }
-}
-
-// MARK: - One person
-
-struct LaneSharePersonScreen: View {
-  @Bindable var model: LaneShareSheetModel
-  @State private var currentGrantId: String
-  @Environment(\.dismiss) private var dismiss
-  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  private var syncService: SyncService { syncPublishes.service }
-  /// This screen's own "Stop sharing?", apart from the list's swipe.
-  @State private var pendingRevoke: LaneShareGivenEntry?
-
-  init(model: LaneShareSheetModel, grantId: String) {
-    self.model = model
-    _currentGrantId = State(initialValue: grantId)
-  }
-
-  var body: some View {
-    Group {
-      if let entry = model.share(currentGrantId) {
-        content(entry)
-      } else {
-        ADEEmptyStateView(symbol: "person.crop.circle.badge.xmark", title: "No longer shared", message: "This person has no access to the lane now.")
-      }
-    }
-    .navigationTitle(model.share(currentGrantId)?.guestLabel() ?? "Guest")
-    .navigationBarTitleDisplayMode(.inline)
-    .laneShareRevokeConfirmation($pendingRevoke, model: model, sync: syncService, onRevoked: { dismiss() })
-  }
-
-  private func binding(_ entry: LaneShareGivenEntry) -> Binding<LaneShareRights> {
-    Binding(
-      get: { model.shownRights(entry) },
-      set: { model.setEdit($0, for: entry) }
-    )
-  }
-
-  private func content(_ entry: LaneShareGivenEntry) -> some View {
-    let editable = model.canEdit(entry)
-    let pending = model.isRevokePending(entry)
-    let disabled = !editable || model.isBusy
-    let rights = binding(entry)
-    return List {
-      Section {
-        factsRow(entry)
-        if let note = note(entry, editable: editable) {
-          Text(note)
-            .font(.system(size: 13))
-            .foregroundStyle(ADEColor.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-            .adeSettingsListRow()
-        }
-      }
-
-      Section {
-        LaneShareAccessPicker(rights: rights, disabled: disabled)
-          .adeSettingsListRow()
-        LaneShareRiskLine(rights: rights.wrappedValue)
-          .adeSettingsListRow()
-        LaneShareMoreOptionsLink(rights: rights, cliTyping: model.cliTyping, disabled: disabled)
-          .adeSettingsListRow()
-        if let formError = model.formError {
-          Label(formError, systemImage: "exclamationmark.triangle.fill")
-            .font(.system(size: 13))
-            .foregroundStyle(ADEColor.warning)
-            .fixedSize(horizontal: false, vertical: true)
-            .adeSettingsListRow()
-        }
-      } header: {
-        ADESettingsHeader("Change access")
-      }
-
-      if editable {
-        Section {
-          Button {
-            model.save(entry, sync: syncService)
-          } label: {
+          VStack(alignment: .leading, spacing: 10) {
+            linkSummary(knock: knock, oneLine: false)
             HStack(spacing: 8) {
-              if model.busy == "save" { ProgressView().controlSize(.small).tint(.white) }
-              Text("Save changes")
+              Spacer(minLength: 0)
+              linkActions(knock: knock)
             }
           }
-          .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
-          .disabled(!model.isDirty(entry) || model.isBusy)
-          .listRowBackground(Color.clear)
-          .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
         }
-      }
-
-      Section {
-        if entry.local && !pending && (entry.state == "pending" || entry.inviteExpired()) {
-          ADESettingsActionRow(title: "Resend invite", symbol: "envelope.arrow.triangle.branch", disabled: model.isBusy || model.blocked) {
-            Task {
-              if let sentGrantId = await model.resend(entry, sync: syncService) {
-                currentGrantId = sentGrantId
-              }
-            }
-          }
-          .adeSettingsListRow(insets: EdgeInsets())
-        }
-        if let link = entry.link, entry.isLive {
-          ADESettingsActionRow(title: "Copy invite link", symbol: "link") {
-            UIPasteboard.general.string = link
-            model.toast = ADEToastMessage(text: "Invite link copied", kind: .success)
-          }
-          .adeSettingsListRow(insets: EdgeInsets())
-        }
-        if entry.isLive && entry.local {
-          ADESettingsActionRow(title: pending ? "Stop sharing again" : "Stop sharing", symbol: "person.crop.circle.badge.xmark", destructive: true, disabled: model.isBusy || model.blocked) {
-            pendingRevoke = entry
-          }
-          .adeSettingsListRow(insets: EdgeInsets())
+        .adeSettingsListRow()
+      } footer: {
+        if let count = model.links?.once.count, count > 0 {
+          Text("\(count) one-time link\(count == 1 ? "" : "s") open. Each lets in the first account that opens it, within 24 hours.")
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textSecondary)
         }
       }
     }
-    .adeSettingsList()
-    .refreshable { await model.load(sync: syncService) }
   }
+}
 
-  /// State (here now), access, end date and messages left today. The
-  /// email is the screen's title.
-  private func factsRow(_ entry: LaneShareGivenEntry) -> some View {
-    let state = model.isRevokePending(entry) ? (text: "Removed here", tone: LaneShareTone.warn) : entry.stateLabel()
-    return VStack(alignment: .leading, spacing: 8) {
-      HStack {
-        Text("State")
-          .font(.system(size: 13))
-          .foregroundStyle(ADEColor.textSecondary)
-        Spacer(minLength: 8)
-        ADESettingsStatus(text: state.text, tone: state.tone.kitTone)
-      }
-      .accessibilityElement(children: .combine)
-      VStack(alignment: .leading, spacing: 6) {
-        fact("Access", entry.accessTitle)
-        fact("Ends", entry.endsAt == nil ? "No end date" : laneShareEndText(entry.endsAt).replacingOccurrences(of: "Ends ", with: ""))
-        if let usage = entry.usageText { fact("Messages", usage) }
-        if let left = entry.usage?.messagesLeftToday { fact("Left today", "\(left)") }
-        if entry.createdBy == "agent" { fact("Made by", "An agent (a Watch share)") }
-      }
-    }
-    .adeSettingsListRow()
-  }
-
-  private func fact(_ title: String, _ value: String) -> some View {
-    HStack {
-      Text(title)
-        .font(.system(size: 13))
+extension LaneShareSheet {
+  fileprivate func linkSummary(knock: LaneShareLink?, oneLine: Bool) -> some View {
+    HStack(spacing: 12) {
+      Image(systemName: "link")
+        .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(ADEColor.textSecondary)
-      Spacer(minLength: 8)
-      Text(value)
-        .font(.system(size: 13))
-        .foregroundStyle(ADEColor.textPrimary)
-        .multilineTextAlignment(.trailing)
+        .frame(width: 32, height: 32)
+        .background(Circle().fill(ADEColor.textPrimary.opacity(0.06)))
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(knock != nil ? "Anyone with the link can ask to join" : "Share with a link")
+          .font(.system(size: 14.5, weight: .medium))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(oneLine ? 1 : nil)
+          .fixedSize(horizontal: oneLine, vertical: !oneLine)
+        Text(knock.map { "People who open it ask for \((LaneShareRole(preset: $0.preset) ?? .feedback).title). You approve each person." } ?? "People who open it ask you first.")
+          .font(.system(size: 12.5))
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(oneLine ? 1 : nil)
+          .fixedSize(horizontal: oneLine, vertical: !oneLine)
+      }
     }
-    .accessibilityElement(children: .combine)
   }
 
-  /// One plain line about the share's state, when it needs saying (`selectedNoteText`).
-  private func note(_ entry: LaneShareGivenEntry, editable: Bool) -> String? {
-    if model.isRevokePending(entry) {
-      return "Removed on \(model.target.machine.name), but the account directory has not recorded it yet. Stop sharing again to finish."
+  fileprivate func linkActions(knock: LaneShareLink?) -> some View {
+    HStack(spacing: 4) {
+      Button(model.busy == "link" ? "Copying…" : "Copy link") {
+        Task { await model.copyLink(sync: syncService) }
+      }
+      .buttonStyle(ADEKitButtonStyle())
+      .fixedSize()
+      .disabled(model.blocked || model.isBusy)
+      ADEMenu {
+        if let url = knock?.url.flatMap(URL.init(string:)) {
+          ShareLink(item: url) { Label("Share…", systemImage: "square.and.arrow.up") }
+        }
+        Button {
+          Task { await model.copyOnceLink(sync: syncService) }
+        } label: {
+          Label("Copy a one-time link (\((model.newRole ?? .feedback).title))", systemImage: "1.circle")
+        }
+        if knock != nil {
+          Divider()
+          Button {
+            Task { await model.resetLink(sync: syncService) }
+          } label: {
+            Label("Reset link", systemImage: "arrow.clockwise")
+          }
+          Button(role: .destructive) {
+            Task { await model.turnOffLink(sync: syncService) }
+          } label: {
+            Label("Turn off link", systemImage: "xmark.circle")
+          }
+        }
+      } label: {
+        Image(systemName: "ellipsis")
+          .font(.system(size: 14, weight: .semibold))
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(width: 34, height: 34)
+          .background(Circle().fill(ADEColor.textPrimary.opacity(0.06)))
+          .frame(width: 44, height: 44)
+          .contentShape(Rectangle())
+      }
+      .accessibilityLabel("More link options")
+      .disabled(model.blocked || model.isBusy)
     }
-    if entry.laneState == "missing" { return "The lane was deleted, so the share ended." }
-    if !entry.local { return "This share was made on another computer. Change it there." }
-    if entry.needsRights { return "\(model.target.machine.name) holds no rights for this share, so they get nothing. Save access here, or stop sharing." }
-    if entry.laneState == "archived" { return "The lane is archived, so the share is paused. Unarchive the lane to resume it." }
-    if editable && model.editIsStale(entry) { return "Access changed elsewhere. Only your changes are saved on top of it." }
-    if entry.isHereNow && editable { return "Here now. A change applies to their next action." }
-    return nil
   }
 }
 

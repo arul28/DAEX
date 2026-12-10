@@ -65,9 +65,10 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     write: ["setEnabled", "setMachineIncluded", "createToken", "updateConnection", "setConnectionWebhook", "removeConnection"],
   },
   lane_share: {
-    read: ["list", "listReceived", "moveList", "moveReceiveStatus", "movePackStatus"],
+    read: ["list", "listReceived", "links", "listRequests", "laneSettings", "moveList", "moveReceiveStatus", "movePackStatus"],
     write: [
       "create", "updateRights", "revoke", "resendInvite", "leave",
+      "createLink", "revokeLink", "approveRequest", "denyRequest", "setLaneSettings",
       "moveStart", "moveRespond", "moveCancel", "moveReceivePrepare", "moveReceiveBegin", "moveReceiveChunk", "moveReceiveLand", "moveReceiveCancel", "movePackStart", "movePackChunk", "movePackRelease",
     ],
   },

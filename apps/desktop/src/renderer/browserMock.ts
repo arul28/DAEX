@@ -220,6 +220,7 @@ import { applyBrowserMockComputerSignIns } from "./browserMockComputerSignIns";
 import { browserMockCtoSpawnEvents } from "./browserMockCtoSpawns";
 import { browserMockScoutChatPolishEvents, browserMockScoutNotesEvents, browserMockScoutStallEvents } from "./browserMockScoutChatPolish";
 import { browserMockTeamBoard, browserMockTeamStartEvents } from "./browserMockTeamBoard";
+import { browserMockLaneShareEnabled, createBrowserMockLaneShare } from "./browserMockLaneShare";
 import type { TeamBoardArgs } from "../shared/types/teamBoard";
 
 import type { AdeAccountMachine, AdeAccountMachineWipe } from "../shared/types/account";
@@ -13624,6 +13625,14 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       listReceived: async () => ({ shares: [], pendingInvitesUnavailable: false }),
       leave: async () => { throw new Error("Lane sharing isn't available in the browser preview."); },
       move: async () => { throw new Error("Lane sharing isn't available in the browser preview."); },
+      links: async () => ({ knock: null, once: [] }),
+      createLink: async () => { throw new Error("Lane sharing isn't available in the browser preview."); },
+      revokeLink: async () => ({ link: null }),
+      listRequests: async () => ({ requests: [] }),
+      approveRequest: async () => { throw new Error("Lane sharing isn't available in the browser preview."); },
+      denyRequest: async ({ requestId }: { requestId: string }) => ({ requestId }),
+      laneSettings: async ({ laneId }: { laneId: string }) => ({ laneId, guestWake: false, guestWakeMinutes: 120, usedMinutesToday: 0 }),
+      setLaneSettings: async (args: { laneId: string; guestWake: boolean; guestWakeMinutes?: number }) => ({ laneId: args.laneId, guestWake: args.guestWake, guestWakeMinutes: args.guestWakeMinutes ?? 120, usedMinutesToday: 0 }),
       onEvent: () => () => {},
     },
     laneShareGuest: {
@@ -13634,7 +13643,16 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       accept: async () => { throw new Error("Lane sharing isn't available in the browser preview."); },
       leave: async () => { throw new Error("Lane sharing isn't available in the browser preview."); },
       connect: async () => { throw new Error("Lane sharing isn't available in the browser preview."); },
+      openLink: async () => { throw new Error("Lane sharing isn't available in the browser preview."); },
+      joinLink: async () => { throw new Error("Lane sharing isn't available in the browser preview."); },
+      knock: async () => { throw new Error("Lane sharing isn't available in the browser preview."); },
+      myRequests: async () => [],
+      withdrawRequest: async () => { throw new Error("Lane sharing isn't available in the browser preview."); },
+      givenRequests: async () => [],
+      wake: async () => { throw new Error("Lane sharing isn't available in the browser preview."); },
     },
+    // `?mockLaneShare=1`: a shared lane with people, a request and a link (browserMockLaneShare.ts).
+    ...(browserMockLaneShareEnabled() ? createBrowserMockLaneShare(MOCK_LANES) : {}),
     remoteMcpCall: async <T,>(action: RemoteMcpAction, args?: Record<string, unknown>): Promise<T> =>
       (await browserMockRemoteMcp(action, args)) as T,
     keepAwakeGet: resolved(MOCK_KEEP_AWAKE_SNAPSHOT),

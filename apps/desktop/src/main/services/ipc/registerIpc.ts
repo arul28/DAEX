@@ -14477,6 +14477,24 @@ export function registerIpc({
       grantId: String(arg?.grantId ?? ""),
       dpopThumbprint: String(arg?.dpopThumbprint ?? ""),
     }));
+  // Share links and requests: the visitor's and requester's calls, and the
+  // owner's account-wide list of open requests (no computer needs to be on).
+  handle(IPC.laneShareGuestOpenLink, async (_event, arg: { token?: unknown }) =>
+    accountBridge.laneShareGuest().openLink({ token: String(arg?.token ?? "") }));
+  handle(IPC.laneShareGuestJoinLink, async (_event, arg: { token?: unknown; note?: unknown }) =>
+    accountBridge.laneShareGuest().joinLink({ token: String(arg?.token ?? ""), note: typeof arg?.note === "string" ? arg.note : null }));
+  handle(IPC.laneShareGuestKnock, async (_event, arg: { grantId?: unknown; wantedPreset?: unknown; note?: unknown }) =>
+    accountBridge.laneShareGuest().knock({
+      grantId: String(arg?.grantId ?? ""),
+      wantedPreset: typeof arg?.wantedPreset === "string" ? arg.wantedPreset : null,
+      note: typeof arg?.note === "string" ? arg.note : null,
+    }));
+  handle(IPC.laneShareGuestMyRequests, async () => accountBridge.laneShareGuest().myRequests());
+  handle(IPC.laneShareGuestWithdrawRequest, async (_event, arg: { requestId?: unknown }) =>
+    accountBridge.laneShareGuest().withdrawRequest({ requestId: String(arg?.requestId ?? "") }));
+  handle(IPC.laneShareGuestGivenRequests, async () => accountBridge.laneShareGuest().givenRequests());
+  handle(IPC.laneShareGuestWake, async (_event, arg: { grantId?: unknown }) =>
+    accountBridge.laneShareGuest().wake({ grantId: String(arg?.grantId ?? "") }));
 
   handle(
     IPC.accountGetMachineInventory,

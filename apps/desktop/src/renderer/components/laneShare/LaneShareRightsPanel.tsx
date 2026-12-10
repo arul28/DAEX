@@ -5,7 +5,6 @@ import { resolveModelDescriptor } from "../../../shared/modelRegistry";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import {
   LANE_SHARE_GUEST_UI_TOOL_DOMAINS,
-  LANE_SHARE_PRESET_NAMES,
   LANE_SHARE_TOOL_DOMAINS,
   LANE_SHARE_TOOL_READS,
   laneShareLowRiskSummary,
@@ -26,6 +25,7 @@ import {
   laneShareQuickEnds,
 } from "./laneShareModel";
 import { LANE_SHARE_MODE_TITLES, LANE_SHARE_REASONING_TITLES } from "./laneShareUi";
+import { LANE_SHARE_ROLES } from "./laneShareIdentity";
 import "./laneShare.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -81,22 +81,23 @@ export function LaneSharePresetPicker({
 }) {
   return (
     <div className="kit-seg ade-ls-preset" data-case="sentence" role="group" aria-label={label} data-testid="lane-share-preset">
-      {LANE_SHARE_PRESET_NAMES.map((name) => (
+      {LANE_SHARE_ROLES.map((role) => (
         <button
-          key={name}
+          key={role.preset}
           type="button"
-          aria-pressed={value === name}
+          aria-pressed={value === role.preset}
+          title={role.hint}
           disabled={disabled}
-          onClick={() => onChange(name)}
+          onClick={() => onChange(role.preset)}
         >
-          {LANE_SHARE_PRESET_LABELS[name]}
+          {role.label}
         </button>
       ))}
-      {value === "custom" ? (
+      {LANE_SHARE_ROLES.some((role) => role.preset === value) ? null : (
         <button type="button" aria-pressed disabled>
-          Custom
+          {value === "custom" ? "Custom" : LANE_SHARE_PRESET_LABELS[value] ?? "Custom"}
         </button>
-      ) : null}
+      )}
     </div>
   );
 }
@@ -238,6 +239,7 @@ export function LaneShareRightsPanel({
   detailsOpen: detailsOpenInitial = false,
   folded = false,
   runtimePin = null,
+  afterEnd = null,
 }: {
   rights: LaneShareRights;
   endsAt: number | null;
@@ -262,6 +264,8 @@ export function LaneShareRightsPanel({
   folded?: boolean;
   /** The lane's machine, whose models the Models picker lists. Null: this window's machine (the saved defaults). */
   runtimePin?: OpenProjectBinding | null;
+  /** A row right under "Ends": another way the share ends (a share's own). */
+  afterEnd?: React.ReactNode;
 }) {
   const set = <G extends "see" | "speak" | "run" | "decide" | "privacy">(group: G, patch: Partial<LaneShareRights[G]>) =>
     onChange({ ...rights, [group]: { ...rights[group], ...patch } });
@@ -323,12 +327,13 @@ export function LaneShareRightsPanel({
             )}
           />
         ) : null}
+        {showEnd ? afterEnd : null}
         <ToggleRow
           title="Hide my machines"
           hint="They see no machine name or kind." checked={rights.privacy.hideMachines} disabled={disabled} onChange={(hideMachines) => set("privacy", { hideMachines })} />
         <ToggleRow
           title="Hide my models"
-          hint="They see only the models you allow." checked={rights.privacy.hideModels} disabled={disabled} onChange={(hideModels) => set("privacy", { hideModels })} />
+          hint="They don't see which models run." checked={rights.privacy.hideModels} disabled={disabled} onChange={(hideModels) => set("privacy", { hideModels })} />
       </ModernRows>
 
       {folded ? null : disclosure("All rights", "lane-share-all-rights")}

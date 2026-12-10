@@ -264,6 +264,18 @@ final class DeepLinkRouter {
       let botId = pathComponents.first
       let target: BotsStore.OpenTarget = SyncService.shared?.activeProjectId != nil ? .projectTab : .hub
       BotsStore.shared.requestOpen(botId: botId, target: target)
+    case "lane-share-request":
+      // `daex://lane-share-request/<id>`: a tap on a request's push (Approve
+      // and Deny are its actions). Settings › Sharing lists the open requests.
+      guard let requestId = pathComponents.first,
+            ADEDeepLinkURLParsing.isValidOpaqueId(requestId) else { return landOnBrokenLink() }
+      routedCount += 1
+      SyncService.shared?.presentSettings(.sharing, anchor: "sharing-requests")
+    case "lane-share-link":
+      // `daex://lane-share-link/<token>`: someone's link to ask to join their
+      // lane. Joining opens the lane, which happens on a computer.
+      guard let token = pathComponents.first, !token.isEmpty, token.count <= 64 else { return landOnBrokenLink() }
+      postSendToMac(url: url)
     case "settings":
       // `ade://settings/<entryId>`: opens the matching Settings page in this
       // app and scrolls directly to the named card when one exists (e.g.
@@ -523,6 +535,10 @@ final class DeepLinkRouter {
             ADEDeepLinkURLParsing.isValidBranch(query["branch"] ?? "main")
               || query["branch"] == nil else { return true }
       routeLinearIssue(identifier: identifier, url: url)
+    case "lane-share-link":
+      // A link to ask to join someone's lane: joining happens on a computer.
+      guard let token = query["id"], !token.isEmpty, token.count <= 64 else { return true }
+      postSendToMac(url: url)
     default:
       break
     }

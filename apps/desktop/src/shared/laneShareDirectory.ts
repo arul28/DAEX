@@ -17,6 +17,15 @@ import { BRAND } from "./brand";
 
 /** A grant id: `ls_` and 32 hex characters. */
 export const LANE_SHARE_GRANT_ID_PATTERN = /^ls_[0-9a-f]{32}$/;
+
+/** A share link's token: a knock link's id (`lk_`) or a one-time link's secret (`lo_`). See `linksContract.ts`. */
+export const LANE_SHARE_LINK_TOKEN_PATTERN = /^(?:lk_[0-9a-f]{32}|lo_[A-Za-z0-9_-]{43})$/;
+
+/** A share link's token when `value` is one (deeplinks and the `/shared?link=` page), else null. */
+export function laneShareLinkTokenOf(value: unknown): string | null {
+  const token = typeof value === "string" ? value.trim() : "";
+  return LANE_SHARE_LINK_TOKEN_PATTERN.test(token) ? token : null;
+}
 /** A ticket and an RFC 7638 thumbprint: 43 base64url characters. */
 export const LANE_SHARE_TICKET_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 /** Most guests (pending and active) one lane may have. The type fails the build when the contract's value changes. */

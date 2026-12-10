@@ -3619,11 +3619,15 @@ describe("adeRpcServer", () => {
       expect(await callerOf(cli, "list")).not.toBe("refused");
       expect(await callerOf(cli, "updateRights")).toBe("refused");
       expect(await callerOf(cli, "moveStart")).toBe("refused");
+      // Links and requests: an agent reads them, never answers or changes them.
+      for (const action of ["approveRequest", "denyRequest", "createLink", "revokeLink", "setLaneSettings"]) {
+        expect(await callerOf(cli, action)).toBe("refused");
+      }
       // Positional arguments would skip the stamp.
       expect(await callerOf(cli, "create", { argsList: [forged] })).toBe("refused");
       const listed = await callTool(cli, "list_ade_actions", { domain: "lane_share" });
       const names = (listed.structuredContent?.actions ?? listed.actions ?? []).map((entry: any) => entry.action);
-      expect(names.sort()).toEqual(["create", "list", "revoke"]);
+      expect(names.sort()).toEqual(["create", "laneSettings", "links", "list", "listRequests", "revoke"]);
       // A person's default rights for a new share stay the person's.
       const defaults = await callTool(cli, "run_ade_action", {
         domain: "account_settings",

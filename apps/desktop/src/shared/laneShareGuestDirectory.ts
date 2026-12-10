@@ -5,6 +5,7 @@ import {
   directoryString as str,
   isLaneShareGrantRecord as isGrantRecord,
   LANE_SHARE_GRANT_ID_PATTERN,
+  LANE_SHARE_LINK_TOKEN_PATTERN,
   LANE_SHARE_TICKET_PATTERN as TICKET_PATTERN,
   laneShareDirectoryError as directoryError,
 } from "./laneShareDirectory";
@@ -12,8 +13,13 @@ import { trustedAccountRelayBaseUrls } from "./accountDirectory";
 import type {
   LaneShareAcceptResult,
   LaneShareConnectTicket,
+  LaneShareGiverRequestView,
   LaneShareGivenEntry,
   LaneShareGuestBridge,
+  LaneShareJoinLinkResult,
+  LaneShareLinkVisitResponse,
+  LaneShareRequestView,
+  LaneShareWakeResponse,
   LaneShareLeaveResult,
   LaneShareOpenResult,
   LaneShareReceivedEntry,
@@ -35,6 +41,11 @@ import { BRAND } from "./brand";
  */
 
 const RELAY_CONNECT_PATH = /^\/connect\/[A-Za-z0-9._:-]{1,256}$/;
+
+/** A knock link's id or a one-use link's secret (`linksContract.ts`). */
+const LINK_TOKEN = LANE_SHARE_LINK_TOKEN_PATTERN;
+const REQUEST_ID = /^lr_[0-9a-f]{32}$/;
+const PRESETS = new Set(["watch", "comment", "suggest", "collaborate"]);
 
 type LaneShareDirectorySend = (request: {
   method: "GET" | "POST";
@@ -71,7 +82,6 @@ function laneShareGivenEntry(grant: Record<string, unknown>): LaneShareGivenEntr
     grantId: grant.id as string,
     laneId: str(grant.laneId) ?? "",
     receiverEmail: str(grant.receiverEmail),
-    receiverLabel: str(grant.receiverLabel),
     state: str(grant.state) ?? "unknown",
     endsAt: num(grant.endsAt),
     createdAt: num(grant.createdAt),
@@ -84,6 +94,9 @@ function laneShareGivenEntry(grant: Record<string, unknown>): LaneShareGivenEntr
     preset: str(grant.preset),
     directoryRisk: directoryRisk(grant.risk),
     machineKey: str(grant.machineKey),
+    receiverLabel: str(grant.receiverLabel),
+    receiverGithubLogin: str(grant.receiverGithubLogin),
+    origin: str(grant.origin),
     local: false,
     rights: null,
     needsRights: false,
@@ -140,6 +153,30 @@ function trustedLaneShareRelayUrl(raw: unknown, trustedBases: readonly string[])
     return RELAY_CONNECT_PATH.test(url.pathname.slice(prefix.length));
   });
   return trusted ? `${url.origin}${url.pathname}` : null;
+}
+
+function cleanLinkToken(value: unknown): string {
+  const token = typeof value === "string" ? value.trim() : "";
+  if (!LINK_TOKEN.test(token)) throw new Error(encodeCodedErrorMessage("invalid_args", "That share link is not valid."));
+  return token;
+}
+
+function cleanRequestId(value: unknown): string {
+  const id = typeof value === "string" ? value.trim() : "";
+  if (!REQUEST_ID.test(id)) throw new Error(encodeCodedErrorMessage("invalid_args", "That request is not valid."));
+  return id;
+}
+
+/** A request as the directory answered it: kept only with a valid id. Display fields stay untrusted text. */
+function requestOf(value: unknown): LaneShareRequestView | null {
+  const record = value && typeof value === "object" ? value as Record<string, unknown> : null;
+  return record && typeof record.id === "string" && REQUEST_ID.test(record.id) ? record as unknown as LaneShareRequestView : null;
+}
+
+function cleanNote(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const note = value.trim().slice(0, 280);
+  return note || null;
 }
 
 function cleanGrantId(value: unknown): string {
@@ -213,6 +250,85 @@ export function createLaneShareGuestDirectory(options: {
       const grantId = cleanGrantId(args.grantId);
       const grant = grantOf(await request("POST", `/lane-shares/${encodeURIComponent(grantId)}/leave`));
       return { grantId, state: str(grant?.state) ?? "left" };
+    },
+
+    async openLink(args): Promise<LaneShareLinkVisitResponse> {
+      const token = cleanLinkToken(args.token);
+      const body = await request("GET", `/lane-shares/links/${encodeURIComponent(token)}`);
+      const record = body && typeof body === "object" ? body as Record<string, unknown> : null;
+      if (!record || (record.kind !== "knock" && record.kind !== "once")) {
+        throw new Error(encodeCodedErrorMessage("unavailable", "The account directory answer could not be read."));
+      }
+      return {
+        ...(record as unknown as LaneShareLinkVisitResponse),
+        request: requestOf(record.request),
+        grantId: typeof record.grantId === "string" && LANE_SHARE_GRANT_ID_PATTERN.test(record.grantId) ? record.grantId : null,
+      };
+    },
+
+    async joinLink(args): Promise<LaneShareJoinLinkResult> {
+      const token = cleanLinkToken(args.token);
+      const body = await request("POST", `/lane-shares/links/${encodeURIComponent(token)}/join`, { note: cleanNote(args.note) });
+      const record = body && typeof body === "object" ? body as Record<string, unknown> : {};
+      if (record.outcome === "requested") {
+        const made = requestOf(record.request);
+        if (made) return { outcome: "requested", request: made };
+      }
+      if (record.outcome === "joined") {
+        const grant = grantOf(body);
+        if (grant) return { outcome: "joined", grant: laneShareReceivedEntry(grant) };
+      }
+      if (record.outcome === "already_shared" && typeof record.grantId === "string" && LANE_SHARE_GRANT_ID_PATTERN.test(record.grantId)) {
+        return { outcome: "already_shared", grantId: record.grantId };
+      }
+      throw new Error(encodeCodedErrorMessage("unavailable", "The account directory answer could not be read."));
+    },
+
+    async knock(args): Promise<{ request: LaneShareRequestView }> {
+      const grantId = cleanGrantId(args.grantId);
+      const wanted = typeof args.wantedPreset === "string" && PRESETS.has(args.wantedPreset) ? args.wantedPreset : null;
+      const body = await request("POST", `/lane-shares/${encodeURIComponent(grantId)}/knock`, {
+        ...(wanted ? { wantedPreset: wanted } : {}),
+        note: cleanNote(args.note),
+      });
+      const made = requestOf(body && typeof body === "object" ? (body as { request?: unknown }).request : null);
+      if (!made) throw new Error(encodeCodedErrorMessage("unavailable", "The account directory answer could not be read."));
+      return { request: made };
+    },
+
+    async myRequests(): Promise<LaneShareRequestView[]> {
+      const body = await request("GET", "/lane-shares/requests?mine=1");
+      const list = body && typeof body === "object" ? (body as { requests?: unknown }).requests : null;
+      return Array.isArray(list) ? list.map(requestOf).filter((entry): entry is LaneShareRequestView => Boolean(entry)) : [];
+    },
+
+    async withdrawRequest(args): Promise<{ request: LaneShareRequestView }> {
+      const id = cleanRequestId(args.requestId);
+      const body = await request("POST", `/lane-shares/requests/${id}/withdraw`);
+      const made = requestOf(body && typeof body === "object" ? (body as { request?: unknown }).request : null);
+      if (!made) throw new Error(encodeCodedErrorMessage("unavailable", "The account directory answer could not be read."));
+      return { request: made };
+    },
+
+    async givenRequests(): Promise<LaneShareGiverRequestView[]> {
+      const body = await request("GET", "/lane-shares/requests");
+      const list = body && typeof body === "object" ? (body as { requests?: unknown }).requests : null;
+      return Array.isArray(list)
+        ? list.filter((entry) => Boolean(requestOf(entry))) as LaneShareGiverRequestView[]
+        : [];
+    },
+
+    async wake(args): Promise<LaneShareWakeResponse> {
+      const grantId = cleanGrantId(args.grantId);
+      const body = await request("POST", `/lane-shares/${encodeURIComponent(grantId)}/wake`);
+      const record = body && typeof body === "object" ? body as Record<string, unknown> : {};
+      const outcome = typeof record.outcome === "string" ? record.outcome : "refused";
+      return {
+        outcome: (["woken", "awake", "asked", "not_cloud", "refused"].includes(outcome) ? outcome : "refused") as LaneShareWakeResponse["outcome"],
+        message: typeof record.message === "string" ? record.message.slice(0, 300) : "",
+        request: requestOf(record.request),
+        minutesLeftToday: num(record.minutesLeftToday),
+      };
     },
 
     async connect(args): Promise<LaneShareConnectTicket> {

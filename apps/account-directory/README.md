@@ -1335,6 +1335,46 @@ the owner, so the host turns off each interpretation it does for the owner:
 - The cron writes the clock-derived states, deletes rows closed 90 days ago,
   budget rows older than a week and tickets older than an hour.
 
+### Share links, join requests and guest wakes
+
+Routes and shapes: `src/laneShares/linksContract.ts` (migration 0114);
+handlers: `src/laneShares/links.ts`.
+
+- **No grant without the owner.** A knock link (`lk_` + 32 hex, one per lane,
+  reusable; a reset makes a new id and the old one stops) only lets a signed-in
+  account ask to join. A one-use link (`lo_` + 43 base64url, only its SHA-256
+  kept, shown once, 24 h, at most 5 live per lane) gives its preset to the
+  first account that opens it; its rights were stored on the owner's machine
+  when it was made. Visiting a link shows the owner's name, the lane label and
+  the role, never the machine or the rights.
+- **Requests** (`lr_` + 32 hex) are `join`, `upgrade` (a guest asks for a
+  bigger role, through its grant) or `wake`. 20 asks per account per UTC day,
+  20 open per lane, a 280-character note, a 24 h wait after a deny for the
+  same ask, and an unanswered request closes after 7 days. The owner sees the
+  requester's name, verified address and GitHub login from Clerk.
+- **Approve** goes through the lane's machine (`approve` needs the caller's
+  `machineKey`): that machine stores the rights first, then the directory makes
+  or changes the grant (`origin: "request"`, also for an ask made through a
+  knock link). `origin: "link"` is a one-time link claimed with no approve. An
+  upgrade that finds the guest gone, or a wake for a guest who left, answers
+  `410`; a wake the cloud refused stays open to approve again. A `wake` stores no
+  rights and its lane's computer is the one asleep: `?machineKey=` lists every
+  wake ask of the account, and any machine of the owner may approve one.
+  Deny needs no machine.
+- **GitHub-bound invites** (`receiverGithub: { id, login }` on
+  `POST /lane-shares`, no `receiverEmail`): stored as `github:<id>`. Only an
+  account Clerk VERIFIED for that GitHub id can open or accept it; no email is
+  sent (the owner sends the link). Grants bound to an account with no address
+  to show (`account:<userId>`, from a link, a request or a share-back) show
+  `receiverEmail: ""`.
+- **Guest wake** (`POST /lane-shares/:grantId/wake`): only for a lane on a
+  DAEX Cloud computer whose owner turned on "Guests can wake" (lane settings,
+  default 120 minutes a UTC day, at most 12 h, at most 12 wakes a day per
+  lane). Otherwise it files a `wake` request for the owner. A lane on a
+  personal computer answers `not_cloud`.
+- **Account deletion** closes the account's links and open requests with its
+  grants.
+
 ### Moving a chat to the other person
 
 The owner, or a guest with Collaborate, can move a chat of the shared lane,

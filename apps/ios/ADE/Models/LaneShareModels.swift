@@ -53,7 +53,8 @@ let laneShareReasoningTitles: [String: String] = [
 /// The most guests one lane can have (`LANE_SHARE_MAX_GUESTS_PER_LANE`).
 let laneShareMaxGuests = 5
 
-private struct LaneShareKey: CodingKey {
+/// A coding key by name, for the lossy decoders here and in `LaneShareLinkModels.swift`.
+struct LaneShareKey: CodingKey {
   var stringValue: String
   var intValue: Int? { nil }
   init(_ string: String) { stringValue = string }
@@ -245,9 +246,10 @@ enum LaneSharePreset: String, CaseIterable, Identifiable {
 
   var title: String {
     switch self {
-    case .watch: return "Watch"
+    // The words people see, the same on the computer: View, Feedback, Collaborate.
+    case .watch: return "View"
     case .comment: return "Comment"
-    case .suggest: return "Suggest"
+    case .suggest: return "Feedback"
     case .collaborate: return "Collaborate"
     }
   }
@@ -493,7 +495,12 @@ struct LaneShareGivenEntry: Decodable, Equatable, Identifiable {
   var grantId: String
   var laneId: String
   var receiverEmail: String?
-  var receiverLabel: String?
+  /// Their account name, once they accepted (the directory's).
+  var receiverLabel: String? = nil
+  /// A GitHub-bound invite's handle.
+  var receiverGithubLogin: String? = nil
+  /// When they were last connected (ms), for "Last seen".
+  var lastSeenAt: Double? = nil
   /// `pending`, `active`, `revoked`, `left`, `expired`, `ended`.
   var state: String
   var endsAt: Double?
@@ -520,10 +527,11 @@ struct LaneShareGivenEntry: Decodable, Equatable, Identifiable {
 
   var id: String { grantId }
 
-  /// Display name first, else email, else `fallback` (`laneShareGuestLabel`).
+  /// Display name first, else email, else GitHub handle, else `fallback` (`laneShareGuestLabel`).
   func guestLabel(fallback: String = "Guest") -> String {
     if let label = receiverLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty { return label }
     if let email = receiverEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty { return email }
+    if let login = receiverGithubLogin?.trimmingCharacters(in: .whitespacesAndNewlines), !login.isEmpty { return "@\(login)" }
     return fallback
   }
 
@@ -576,6 +584,8 @@ struct LaneShareGivenEntry: Decodable, Equatable, Identifiable {
     laneId = string("laneId") ?? ""
     receiverEmail = string("receiverEmail")
     receiverLabel = string("receiverLabel")
+    receiverGithubLogin = string("receiverGithubLogin")
+    lastSeenAt = number("lastSeenAt")
     state = string("state") ?? "unknown"
     endsAt = number("endsAt")
     createdAt = number("createdAt")

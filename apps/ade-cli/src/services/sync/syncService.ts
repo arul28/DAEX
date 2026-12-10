@@ -1,3 +1,4 @@
+import type { LaneShareGiverRequestView } from "../../../../desktop/src/shared/types/laneShare";
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
 import type { SessionToolUseRecord } from "../../../../desktop/src/main/services/sessions/sessionToolUseRecord";
 import fs from "node:fs";
@@ -118,7 +119,7 @@ import {
   type AccountAttestationConfig,
 } from "../account/sharedAccountAuthService";
 import { createLaneShareGrantService } from "./laneShareGrantService";
-import { createLaneShareAgentRate, createLaneShareHostService } from "./laneShareHostService";
+import { createLaneShareAgentRate, createLaneShareHostService, type LaneShareHostService } from "./laneShareHostService";
 import { createLaneShareMoveService } from "./laneShareMoveService";
 import { createLaneShareRightsStore } from "../../../../desktop/src/main/services/lanes/laneShareRightsStore";
 import { ACCOUNT_SCOPE_ALL, accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
@@ -277,6 +278,14 @@ type SyncServiceArgs = {
   onRemoteUse?: (use: { action: string; args: unknown } | "terminal_input") => void;
   /** Lane sharing events for the owner's app (a guest turn still running after a revoke). */
   onLaneShareEvent?: (event: LaneShareHostEvent) => void;
+  /** A new request (join, more access, wake) for a lane this machine holds: the phone's push. */
+  notifyLaneShareRequest?: (request: LaneShareGiverRequestView) => void;
+  /**
+   * The lane sharing of this brain's other open projects. The phone's
+   * Approve on a request push reaches the project the phone has open; a
+   * request for another project's lane is answered there.
+   */
+  otherLaneShareServices?: () => Promise<LaneShareHostService[]>;
   rosterProvider?: SyncRosterProvider;
   foreignChatProvider?: SyncForeignChatTranscriptResolver;
   remoteCommandExecutor?: SyncHostRemoteCommandExecutor;
@@ -756,12 +765,36 @@ export function createSyncService(args: SyncServiceArgs) {
     getProjectLabel: () => path.basename(args.projectRoot) || null,
     getLaneLabel: (laneId) => args.laneService.findLaneIdentity(laneId)?.name ?? null,
     refreshGrants: () => laneShareGrants.refresh(),
+    subscribeGrants: (listener) => laneShareGrants.subscribe(listener),
+    notifyRequest: args.notifyLaneShareRequest,
+    prMergedForLane: (laneId) => {
+      const pr = args.prService.getForLane(laneId);
+      return pr ? pr.state === "merged" : null;
+    },
     onEvent: (event) => args.onLaneShareEvent?.(event),
     agentRate: brainLaneShareAgentRate,
     readDefaultRights: () => {
       const settings = args.accountSettingsStore;
       if (!settings) throw new Error("Account settings are not available on this runtime.");
       return settings.get(ACCOUNT_SCOPE_ALL, LANE_SHARE_DEFAULT_RIGHTS_KEY);
+    },
+    // The desktop's Share popover picks the same one (`useLaneShareDefaultModels`).
+    defaultModels: async () => {
+      const catalog = await args.agentChatService?.getModelCatalog();
+      let first: string | null = null;
+      for (const group of catalog?.groups ?? []) {
+        for (const provider of group.providers ?? []) {
+          for (const subsection of provider.subsections ?? []) {
+            for (const model of subsection.models ?? []) {
+              const id = model.isAvailable ? model.id?.trim() : "";
+              if (!id) continue;
+              if (model.isDefault) return [id];
+              first ??= id;
+            }
+          }
+        }
+      }
+      return first ? [first] : [];
     },
     logger: args.logger,
   });
@@ -1142,6 +1175,7 @@ export function createSyncService(args: SyncServiceArgs) {
     cloudActions: args.cloudActions,
     cloudPhoneActions: args.cloudPhoneActions,
     laneShareService,
+    otherLaneShareServices: args.otherLaneShareServices,
     cloudAgentsService: args.cloudAgentsService,
     personalChatScope: args.personalChatScope,
     pushPublisherService: args.pushPublisherService,
@@ -1389,7 +1423,17 @@ export function createSyncService(args: SyncServiceArgs) {
     getLaneShareRepoKey: readLaneShareRepoKey,
     isLaneShareRepoKey,
     laneShareMoves,
-    onLaneShareEvent: args.onLaneShareEvent,
+    onLaneShareEvent: (event) => {
+      // The owner's "seen" time: a guest device connected or left.
+      if (event.type === "lane_share_presence_changed") {
+        try {
+          laneShareRights.touchSeen(event.grantId);
+        } catch {
+          // A "seen" time is display only.
+        }
+      }
+      args.onLaneShareEvent?.(event);
+    },
     getAccountAttestationConfig: args.getAccountAttestationConfig ?? (() =>
       getSharedAccountAttestationConfig({ projectRoots: () => [args.projectRoot] })),
     runtimeNameStore,
@@ -2629,6 +2673,7 @@ export function createSyncService(args: SyncServiceArgs) {
       appControlSyncStream?.dispose();
       // Temp bundles of unfinished moves go with the runtime.
       laneShareMoves.dispose();
+      laneShareService.dispose();
       await syncPeerService.dispose();
     },
   };

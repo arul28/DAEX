@@ -1,133 +1,109 @@
 import React from "react";
-import { ArrowSquareOut, UsersThree } from "@phosphor-icons/react";
+import * as Popover from "@radix-ui/react-popover";
+import { UsersThree } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types";
-import type { LaneShareGivenEntry } from "../../../shared/types/laneShare";
-import { NoticePopover } from "../ui/notice/NoticePopover";
-import { WORK_HEADER_ICON_BUTTON_CLASS } from "../work/WorkHeaderPaneToggles";
+import { useAppStore } from "../../state/appStore";
+import { usePortalContainer } from "../ui/portalContainer";
+import { Z_LAYERS } from "../ui/zLayers";
+import { POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { cn } from "../ui/cn";
-import { formatLaneShareEnd, isLiveLaneShare, laneShareAccessText, laneShareGuestLabel } from "./laneShareModel";
-import { laneShareGuestShortName, startLaneShareMove } from "./LaneShareOwnerMove";
-import { openLaneShareSheet, useLaneShareList } from "./laneShareStore";
-import { LaneShareState } from "./laneShareUi";
+import { isLiveLaneShare } from "./laneShareModel";
+import { useLaneShareList, useLaneShareRequests, useLaneShareStore } from "./laneShareStore";
+import { LaneShareFaces, laneSharePerson } from "./laneShareIdentity";
+import { LaneSharePanel } from "./LaneSharePanel";
+import "./laneShare.css";
+
+/** The Share panel's width; it never grows past the window less 24 px. */
+export const LANE_SHARE_PANEL_WIDTH = 392;
 
 /**
- * The owner's share icon in a shared lane's chat header. It shows only while
- * the lane has a pending or active share, and is filled while a guest is
- * connected. It opens a small panel: who has access, what they can do, and
- * "Manage sharing". It reads the lane machine's cached share list (the
- * chat's pin), so a chat in an unshared lane renders nothing.
+ * The Share button of a lane: in the chat header and the lane header, on
+ * every lane that can be shared (not the main checkout). Unshared it says
+ * "Share"; shared it shows the people's faces (a ring on whoever is here
+ * now) and a dot with the count of open requests. It opens the Share panel
+ * in a popover under it. It reads the lane machine's cached share list, so
+ * it costs no call of its own.
  */
 export const LaneShareHeaderButton = React.memo(function LaneShareHeaderButton({
   pin,
   laneId,
   laneName,
   sessionId = null,
+  variant = "chat",
 }: {
   pin: OpenProjectBinding | null;
   laneId: string | null;
   laneName: string | null;
-  /** The open chat: an accepted guest's row offers to move it to them. */
+  /** The open chat: an accepted guest's menu offers to move it to them. */
   sessionId?: string | null;
+  /** `lane`: the lane header's slightly larger button. */
+  variant?: "chat" | "lane";
 }) {
-  const { key, entry, pin: listPin } = useLaneShareList(pin, { enabled: Boolean(laneId) });
+  const laneType = useAppStore((s) => (laneId ? s.lanes.find((lane) => lane.id === laneId)?.laneType ?? null : null));
+  const shareable = Boolean(laneId) && laneType !== "primary";
+  const { key, entry, pin: listPin } = useLaneShareList(pin, { enabled: shareable });
+  const requests = useLaneShareRequests(key);
+  const removing = useLaneShareStore((s) => s.removing);
   const [open, setOpen] = React.useState(false);
+  const portalContainer = usePortalContainer();
   const shares = entry?.shares;
   const live = React.useMemo(
-    () => (laneId ? (shares ?? []).filter((share) => share.laneId === laneId && isLiveLaneShare(share)) : []),
-    [laneId, shares],
+    () => (laneId ? (shares ?? []).filter((share) => share.laneId === laneId && isLiveLaneShare(share) && !removing[share.grantId]) : []),
+    [laneId, removing, shares],
   );
-  if (!laneId || !key || live.length === 0) return null;
-  const here = live.some((share) => share.connectedDevices > 0);
+  const asks = laneId ? requests.filter((request) => request.laneId === laneId).length : 0;
+  if (!shareable || !laneId || !key) return null;
+  const here = live.filter((share) => share.state === "active" && share.connectedDevices > 0).length;
   const name = laneName?.trim() || "this lane";
-  const title = live.length === 1
-    ? `Shared with ${laneShareGuestLabel(live[0], "a guest")}`
-    : `Shared with ${live.length} people`;
-  const manage = (grantId: string | null) => {
-    setOpen(false);
-    openLaneShareSheet({
-      listKey: key,
-      laneId,
-      laneName: name,
-      pin: listPin,
-      machineName: pin?.kind === "remote" ? pin.runtimeName : null,
-      grantId,
-    });
-  };
-  return (
-    <NoticePopover
-      open={open}
-      onOpenChange={setOpen}
-      width={300}
-      cardProps={{ "data-testid": "lane-share-header-panel" }}
-      trigger={(
-        <button
-          type="button"
-          className={cn(WORK_HEADER_ICON_BUTTON_CLASS, "relative")}
-          title={here ? `${title}. Connected now.` : title}
-          aria-label={title}
-          data-testid="lane-share-header-button"
-        >
-          <UsersThree size={16} weight={here ? "fill" : "bold"} />
-          {here ? <span aria-hidden className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[color:var(--kit-ok)]" /> : null}
-        </button>
-      )}
-    >
-      <div className="flex min-w-0 items-baseline justify-between gap-2">
-        <span className="truncate text-[12.5px] font-medium text-fg">Shared lane</span>
-        <span className="shrink-0 text-[11px] text-fg/45">{live.length === 1 ? "1 person" : `${live.length} people`}</span>
-      </div>
-      <ul className="flex min-w-0 flex-col gap-2">
-        {live.map((share) => (
-          <SharePersonRow
-            key={share.grantId}
-            share={share}
-            onManage={() => manage(share.grantId)}
-            onMove={sessionId && share.state === "active" && share.local && share.rights
-              ? () => {
-                  setOpen(false);
-                  void startLaneShareMove({ pin: listPin, share, sessionId });
-                }
-              : null}
-          />
-        ))}
-      </ul>
-      <button
-        type="button"
-        className="kit-btn mt-1 w-full justify-center"
-        onClick={() => manage(live[0]?.grantId ?? null)}
-      >
-        Manage sharing
-      </button>
-    </NoticePopover>
-  );
-});
-
-function SharePersonRow({ share, onManage, onMove }: { share: LaneShareGivenEntry; onManage: () => void; onMove: (() => void) | null }) {
-  const who = laneShareGuestLabel(share, "A guest");
-  const left = share.usage?.messagesLeftToday;
-  const facts = [
-    share.state === "pending" ? "Invited, not accepted yet" : laneShareAccessText(share),
-    left != null ? `${left} messages left today` : null,
-    share.endsAt ? formatLaneShareEnd(share.endsAt) : null,
+  const label = [
+    live.length === 0 ? `Share ${name}` : `Shared with ${live.length === 1 ? laneSharePerson(live[0]!).name : `${live.length} people`}`,
+    here > 0 ? `${here} here now` : null,
+    asks > 0 ? `${asks} asking to join` : null,
   ].filter(Boolean).join(". ");
   return (
-    <li className="flex min-w-0 flex-col gap-1 rounded-lg px-2 py-1.5 hover:bg-fg/[0.04]">
-      <button type="button" className="flex min-w-0 items-center justify-between gap-2 text-left" onClick={onManage} title={share.receiverEmail ? `Manage ${who} (${share.receiverEmail})` : `Manage ${who}'s access`}>
-        <span className="min-w-0 truncate text-[12.5px] text-fg">{who}</span>
-        {share.connectedDevices > 0 ? <LaneShareState label="Here now" tone="ok" /> : null}
-      </button>
-      <span className="text-[11.5px] leading-snug text-fg/55">{facts}</span>
-      {onMove ? (
+    <Popover.Root open={open} onOpenChange={setOpen}>
+      <Popover.Trigger asChild>
         <button
           type="button"
-          className="inline-flex w-fit items-center gap-1 text-[11.5px] text-fg/60 hover:text-fg"
-          title={`${share.receiverLabel?.trim() || laneShareGuestShortName(share.receiverEmail)} picks one of their computers and accepts within 15 minutes. Nothing moves before that.`}
-          onClick={onMove}
+          className={cn("ade-ls-share-btn", variant === "lane" && "ade-ls-share-btn-lane")}
+          data-shared={live.length > 0 || undefined}
+          title={label}
+          aria-label={label}
+          data-testid="lane-share-header-button"
         >
-          <ArrowSquareOut size={12} />
-          Move this chat to them…
+          {live.length > 0 ? (
+            <LaneShareFaces people={live.map((share) => ({ person: laneSharePerson(share), here: share.state === "active" && share.connectedDevices > 0 }))} />
+          ) : (
+            <UsersThree size={15} weight="bold" aria-hidden />
+          )}
+          <span className="ade-ls-share-word">Share</span>
+          {asks > 0 ? <span className="ade-ls-share-dot" aria-hidden>{asks > 9 ? "9+" : asks}</span> : null}
         </button>
-      ) : null}
-    </li>
+      </Popover.Trigger>
+      <Popover.Portal container={portalContainer ?? undefined}>
+        <Popover.Content
+          side="bottom"
+          align="end"
+          sideOffset={6}
+          collisionPadding={8}
+          avoidCollisions
+          className="outline-none"
+          style={{ zIndex: Z_LAYERS.popover }}
+          data-testid="lane-share-header-panel"
+        >
+          <div className={cn(POPOVER_SURFACE_CLASS, "ade-ls-popover")} style={{ width: LANE_SHARE_PANEL_WIDTH }}>
+            <LaneSharePanel
+              laneId={laneId}
+              laneName={name}
+              pin={listPin}
+              listKey={key}
+              machineName={pin?.kind === "remote" ? pin.runtimeName : null}
+              sessionId={sessionId}
+              onClose={() => setOpen(false)}
+            />
+          </div>
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
   );
-}
+});

@@ -109,6 +109,7 @@ async function hostGrantList(env: LaneShareEnv, userId: string, machineKey: stri
         receiverName: state === "active" ? personName(row.receiver_label) : null,
         createdAt: row.created_at,
         acceptedAt: state === "active" ? row.accepted_at : null,
+        ...(row.origin === "link" && row.link_id ? { origin: "link" as const, linkId: row.link_id } : {}),
       });
     } else {
       const closedAt = effectiveClosedAt(row, now);

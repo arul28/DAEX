@@ -5,11 +5,12 @@ import {
   laneSharePresetRights,
   type LaneSharePresetName,
 } from "../../../shared/laneShareRights";
-import type { LaneShareGivenEntry, LaneShareReceivedEntry } from "../../../shared/types/laneShare";
+import type { LaneShareGivenEntry, LaneShareGiverRequestView, LaneShareReceivedEntry } from "../../../shared/types/laneShare";
 import type { OpenProjectBinding } from "../../../shared/types";
+import { BRAND } from "../../../shared/brand";
 import { LANE_SHARING_UNAVAILABLE } from "../../../shared/laneShareDirectory";
 import { useAppStore, useRootAppStore } from "../../state/appStore";
-import { useActiveRepositoryReader } from "../../state/repositoryScope";
+import { requirePin, useActiveRepositoryReader } from "../../state/repositoryScope";
 import { ModernPage, ModernRows, ModernSection } from "../settings/primitives";
 import { ContextMenu, type ContextMenuEntry, type ContextMenuState } from "../ui/ContextMenu";
 import { Banner } from "../ui/notice";
@@ -35,7 +36,9 @@ import {
   sameLaneShareRights,
   type LaneShareProblem,
 } from "./laneShareModel";
-import { laneShareListKey, openLaneShareSheet, useLaneShareStore } from "./laneShareStore";
+import { forgetLaneShareRequest, laneShareListKey, openLaneShareSheet, useLaneShareStore } from "./laneShareStore";
+import { RequestRow } from "./LaneSharePanel";
+import { LANE_SHARE_ROLES, laneSharePerson, laneShareRequester, type LaneShareRole } from "./laneShareIdentity";
 import {
   acceptLaneShare,
   laneShareGuestProblem,
@@ -48,8 +51,9 @@ import { openLaneShare } from "./guest/laneShareOpen";
 import "./sharingSettings.css";
 
 /**
- * Settings › Sharing (account level), three sections on one page:
+ * Settings › Sharing (account level), one page:
  *
+ * - "Requests": open asks for your lanes (to join, for more access, to wake), shown only when there are some.
  * - "Lanes you shared": every share the account gave, on any machine, grouped
  *   by project, one row per person. Rows of the machine and project this
  *   window is bound to carry rights and usage and can be changed; a share on
@@ -289,7 +293,7 @@ function LanesYouShared() {
       <EmptyList
         icon={<UsersThree size={16} weight="duotone" />}
         title="You haven't shared a lane"
-        hint="Right-click a lane and choose Share lane."
+        hint="Press Share in a lane or chat header to invite someone."
       />
     );
   } else if (groups.length > 0) {
@@ -376,11 +380,11 @@ function SharedByMeRow({ entry, revokePending, onMenu }: {
     : { ...laneShareStateLabel(entry), title: undefined };
   const risk = entry.risk?.level ?? entry.directoryRisk;
   const usage = laneShareUsageText(entry);
-  const who = laneShareGuestLabel(entry);
+  const who = laneSharePerson(entry).name;
   return (
     <div className="ade-shr-row" data-list="by-me">
       <div className="ade-shr-cell ade-shr-main">
-        <span className="ade-shr-title" title={entry.receiverEmail ?? undefined}>{who}</span>
+        <span className="ade-shr-title" title={entry.receiverEmail ?? entry.receiverGithubLogin ?? undefined}>{who}</span>
         {entry.createdBy === "agent" ? (
           <span className="ade-shr-sub" data-testid="lane-share-made-by-agent">
             <Robot size={11} aria-hidden />
@@ -526,7 +530,7 @@ function LanesSharedWithYou() {
           />
         ) : null}
         {pendingInvitesUnavailable ? (
-          <p className="ade-modern-muted">Invites can't be loaded right now. Lanes you already accepted still show.</p>
+          <p className="ade-modern-muted">Some invites may be missing right now. Lanes you already accepted still show.</p>
         ) : null}
         {body}
       </div>
@@ -652,10 +656,121 @@ function DefaultAccess() {
   );
 }
 
+/**
+ * People asking for a lane of yours (a knock link, an upgrade, a wake), on
+ * any computer: the account directory's list. A request this window's
+ * computer holds can be answered here; another computer's says where to go.
+ */
+function RequestsForYou() {
+  const { boundKey, active, pin } = useBoundRuntimeReady();
+  const pinKey = pin?.key ?? null;
+  const pinRef = React.useRef(pin);
+  pinRef.current = pin;
+  const [requests, setRequests] = React.useState<LaneShareGiverRequestView[] | null>(null);
+  const [answerable, setAnswerable] = React.useState<ReadonlySet<string>>(() => new Set());
+  const [busy, setBusy] = React.useState<string | null>(null);
+  const [line, setLine] = React.useState<{ text: string; tone: "ok" | "crit" | null } | null>(null);
+
+  const loadSeq = React.useRef(0);
+  const load = React.useCallback(async () => {
+    const seq = ++loadSeq.current;
+    const listPin = active ? pinRef.current : null;
+    const [account, runtime] = await Promise.allSettled([
+      window.ade.laneShareGuest.givenRequests(),
+      listPin ? window.ade.laneShare.listRequests(listPin) : Promise.resolve(null),
+    ]);
+    if (seq !== loadSeq.current) return;
+    if (account.status === "rejected") {
+      logRendererDebugEvent("lane_share.requests_account_list_failed", { error: account.reason instanceof Error ? account.reason.message : String(account.reason) });
+    }
+    const local = runtime.status === "fulfilled" && runtime.value ? runtime.value.requests : [];
+    const byId = new Map<string, LaneShareGiverRequestView>();
+    for (const request of account.status === "fulfilled" ? account.value : []) byId.set(request.id, request);
+    for (const request of local) byId.set(request.id, request);
+    setAnswerable(new Set(local.map((request) => request.id)));
+    setRequests([...byId.values()].filter((request) => request.state === "pending").sort((a, b) => b.createdAt - a.createdAt));
+    // `pinKey` carries the pin's identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, pinKey]);
+
+  React.useEffect(() => {
+    void load();
+    const subscribedPin = active ? pinRef.current : null;
+    if (!subscribedPin) return () => { loadSeq.current += 1; };
+    const off = window.ade.laneShare.onEvent((event) => {
+      if (event.type === "lane_share_requests_changed") void load();
+    }, subscribedPin);
+    return () => {
+      loadSeq.current += 1;
+      off();
+    };
+  }, [active, boundKey, load]);
+
+  const decide = async (request: LaneShareGiverRequestView, approve: boolean, role?: LaneShareRole) => {
+    setBusy(request.id);
+    setLine(null);
+    try {
+      const p = requirePin(pinRef.current, "Open this lane's project to answer.");
+      let wake: string | null = null;
+      if (approve) {
+        const preset = role ? LANE_SHARE_ROLES.find((entry) => entry.role === role)?.preset : request.wantedPreset ?? undefined;
+        wake = (await window.ade.laneShare.approveRequest({ requestId: request.id, ...(preset ? { preset } : {}) }, p)).wake ?? null;
+      } else {
+        await window.ade.laneShare.denyRequest({ requestId: request.id }, p);
+      }
+      forgetLaneShareRequest(laneShareListKey(pinRef.current, boundKey), request.id);
+      setRequests((current) => (current ?? []).filter((entry) => entry.id !== request.id));
+      const who = laneShareRequester(request).name;
+      if (approve && wake === "refused") {
+        // The cloud said no (credits, the awake limit): the ask stays open to approve again.
+        setLine({ text: `${BRAND.CLOUD_NAME} refused the wake (credits or the awake limit). The request stays open.`, tone: "crit" });
+        void load();
+      } else {
+        setLine(approve ? { text: request.kind === "wake" ? `Waking the computer for ${who}.` : `${who} is in.`, tone: "ok" } : { text: `Denied. ${who} can ask again tomorrow.`, tone: null });
+      }
+    } catch (error) {
+      setLine({ text: laneShareProblem(error).message, tone: "crit" });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  if (!requests || requests.length === 0) return null;
+  return (
+    <ModernSection
+      group="Sharing"
+      anchor="sharing-requests"
+      title="Requests"
+      hint="People asking to join one of your lanes, or for more access. Nothing changes until you say so."
+    >
+      <div className="ade-modern-stack" data-testid="sharing-requests">
+        {line ? <div className="ade-ls-line" data-tone={line.tone ?? undefined} role={line.tone === "crit" ? "alert" : "status"}>{line.text}</div> : null}
+        <ModernRows>
+          <ul className="ade-ls-rows ade-shr-requests">
+            {requests.map((request) => (
+              <RequestRow
+                key={request.id}
+                request={request}
+                disabled={busy != null}
+                busy={busy === request.id}
+                context={`${request.laneLabel ?? "A lane"}${request.projectLabel ? ` in ${request.projectLabel}` : ""}`}
+                elsewhere={answerable.has(request.id) ? null : "This lane is on another computer. Answer there, or on your phone."}
+                onApprove={(role) => { void decide(request, true, role); }}
+                onDeny={() => { void decide(request, false); }}
+              />
+            ))}
+          </ul>
+        </ModernRows>
+      </div>
+    </ModernSection>
+  );
+}
+
 export function SharingSettingsPage() {
   // Each section carries its own anchor, so search and links (`#sharing-with-me`) land on it.
   return (
     <ModernPage>
+      <RequestsForYou />
       <LanesYouShared />
       <LanesSharedWithYou />
       <DefaultAccess />

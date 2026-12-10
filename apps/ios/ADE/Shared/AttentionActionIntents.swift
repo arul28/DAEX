@@ -15,6 +15,9 @@ public enum ADEIntentCommandKind: String, Codable, Sendable {
     case denySession
     case restartSession
     case retryPrChecks
+    /// A lane share request's push: let the person in, or say no.
+    case approveLaneShareRequest
+    case denyLaneShareRequest
 }
 
 struct ADEPendingIntentCommand: Codable, Equatable, Identifiable, Sendable {

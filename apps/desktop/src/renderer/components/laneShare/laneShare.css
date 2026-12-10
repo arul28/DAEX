@@ -94,6 +94,7 @@
 .ade-ls-access-actions { display: flex; flex: none; gap: 6px; margin-left: auto; }
 .ade-ls-line { font-size: 12px; line-height: 1.45; color: var(--kit-text-2); }
 .ade-ls-line[data-tone="crit"] { color: var(--kit-crit); }
+.ade-ls-line[data-tone="ok"] { color: var(--kit-ok); }
 
 /* ── Guest view ───────────────────────────────────────────────────────────── */
 /* A connection state as a dot and a word, never a pill. */
@@ -137,3 +138,286 @@
 @media (max-width: 560px) {
   .ade-ls-invite-strip { flex-direction: column; align-items: stretch; }
 }
+
+/* ── Share button and panel ───────────────────────────────────────────────
+ * The one memorable piece is the person: an initials avatar on a hue drawn
+ * from their identity (the same colour everywhere they appear), with a
+ * ring when they are connected now. Everything around it stays quiet: flat
+ * rows, sentence-case section titles, the kit's buttons.
+ */
+.ade-ls-avatar {
+  --ls-avatar-bg: oklch(0.40 0.085 var(--ls-hue));
+  --ls-avatar-fg: oklch(0.93 0.045 var(--ls-hue));
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: var(--ls-avatar-bg);
+  color: var(--ls-avatar-fg);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1;
+  user-select: none;
+}
+[data-theme="light"] .ade-ls-avatar {
+  --ls-avatar-bg: oklch(0.90 0.05 var(--ls-hue));
+  --ls-avatar-fg: oklch(0.38 0.11 var(--ls-hue));
+}
+/* An invite not accepted yet: a dashed outline, as on the phone. */
+.ade-ls-avatar[data-pending] {
+  box-sizing: border-box;
+  background: transparent;
+  color: var(--kit-text-2);
+  border: 1px dashed color-mix(in srgb, var(--color-fg) 38%, transparent);
+}
+.ade-ls-avatar[data-here] {
+  box-shadow: 0 0 0 2px var(--work-popover-bg, var(--color-bg)), 0 0 0 3.5px var(--kit-ok);
+}
+.ade-ls-avatar-img { flex: none; border-radius: 999px; }
+
+.ade-ls-faces { display: inline-flex; align-items: center; }
+.ade-ls-faces > .ade-ls-avatar { box-shadow: 0 0 0 1.5px var(--color-bg); }
+.ade-ls-faces > .ade-ls-avatar[data-here] { box-shadow: 0 0 0 1.5px var(--color-bg), 0 0 0 2.75px var(--kit-ok); }
+.ade-ls-faces > * + * { margin-left: -5px; }
+.ade-ls-faces-more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--kit-active);
+  color: var(--kit-text-2);
+  font-size: 9.5px;
+  font-weight: 600;
+  box-shadow: 0 0 0 1.5px var(--color-bg);
+}
+
+.ade-ls-share-btn {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px 0 7px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 10%, transparent);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--kit-text-2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.ade-ls-share-btn:hover { background: var(--kit-hover); color: var(--color-fg); }
+.ade-ls-share-btn[data-state="open"] { background: var(--kit-active); color: var(--color-fg); }
+.ade-ls-share-btn:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
+.ade-ls-share-btn[data-shared] { padding-left: 4px; color: var(--color-fg); }
+.ade-ls-share-btn-lane { height: 28px; }
+.ade-ls-share-dot {
+  position: absolute;
+  top: -3px;
+  right: -4px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--color-accent);
+  color: var(--color-accent-fg, #fff);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+  box-shadow: 0 0 0 2px var(--color-bg);
+}
+@media (max-width: 720px) { .ade-ls-share-word { display: none; } }
+
+.ade-ls-popover { overflow: hidden; max-width: calc(100vw - 24px); }
+.ade-ls-panel { display: flex; min-width: 0; max-height: min(78vh, 640px); flex-direction: column; gap: 12px; padding: 14px 14px 0; overflow-y: auto; overscroll-behavior: contain; }
+.ade-ls-panel-head { display: flex; min-width: 0; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.ade-ls-panel-title { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; letter-spacing: -0.005em; color: var(--color-fg); }
+.ade-ls-panel-sub { margin: 2px 0 0; font-size: 11.5px; color: var(--kit-text-3); }
+.ade-ls-icon-btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--kit-text-3);
+  cursor: pointer;
+}
+.ade-ls-icon-btn:hover, .ade-ls-icon-btn[data-state="open"] { background: var(--kit-hover); color: var(--color-fg); }
+.ade-ls-icon-btn:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -1px; }
+
+/* Add people: the field and its role read as one control. */
+.ade-ls-add { position: relative; display: flex; min-width: 0; flex-direction: column; }
+.ade-ls-add-row { display: flex; min-width: 0; align-items: center; gap: 6px; }
+.ade-ls-add-field {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: center;
+  height: 32px;
+  padding: 0 3px 0 10px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 12%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--color-fg) 3%, transparent);
+}
+.ade-ls-add-field:focus-within { border-color: color-mix(in srgb, var(--color-accent) 70%, transparent); }
+.ade-ls-add-input { flex: 1 1 auto; min-width: 0; height: 100%; border: 0; background: transparent; color: var(--color-fg); font-size: 12.5px; outline: none; }
+.ade-ls-add-input::placeholder { color: var(--kit-text-3); }
+.ade-ls-add-btn { height: 32px; }
+.ade-ls-suggest {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 2;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 9%, transparent);
+  border-radius: 10px;
+  background: var(--color-popup-bg, var(--work-popover-bg));
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+}
+.ade-ls-suggest-item { display: flex; width: 100%; min-width: 0; align-items: center; gap: 9px; padding: 6px 7px; border: 0; border-radius: 7px; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.ade-ls-suggest-item[data-active] { background: var(--kit-active); }
+.ade-ls-suggest-text { display: flex; flex: 1 1 auto; min-width: 0; flex-direction: column; }
+.ade-ls-suggest-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--color-fg); }
+.ade-ls-suggest-hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--kit-text-3); }
+.ade-ls-suggest-glyph { flex: none; color: var(--kit-text-3); }
+
+/* A role: the word and a caret, quiet until hovered. */
+.ade-ls-role {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--kit-text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.ade-ls-role:hover:not(:disabled), .ade-ls-role[data-state="open"] { background: var(--kit-hover); color: var(--color-fg); }
+.ade-ls-role:disabled { opacity: 0.5; cursor: default; }
+.ade-ls-role[data-busy] { opacity: 0.6; }
+.ade-ls-role:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -1px; }
+.ade-ls-role-compact { height: 24px; }
+.ade-ls-role-static { flex: none; padding: 0 8px; font-size: 12px; color: var(--kit-text-3); }
+.ade-ls-role-menu { width: 260px; }
+.ade-ls-role-check { display: inline-flex; width: 12px; flex: none; padding-top: 2px; color: var(--color-fg); }
+
+/* Sections and rows. */
+.ade-ls-section { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
+.ade-ls-section-title { display: flex; align-items: center; gap: 6px; margin: 0 0 2px; font-size: 12px; font-weight: 500; color: var(--kit-text-2); }
+.ade-ls-count {
+  display: inline-flex;
+  min-width: 16px;
+  height: 16px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-accent) 22%, transparent);
+  color: var(--color-fg);
+  font-size: 10px;
+  font-weight: 600;
+}
+.ade-ls-rows { display: flex; min-width: 0; flex-direction: column; gap: 1px; margin: 0 -6px; padding: 0; list-style: none; }
+.ade-ls-row { display: flex; min-width: 0; align-items: center; gap: 10px; padding: 6px; border-radius: 8px; }
+.ade-ls-row:hover { background: color-mix(in srgb, var(--color-fg) 3.5%, transparent); }
+.ade-ls-row-text { display: flex; flex: 1 1 auto; min-width: 0; flex-direction: column; gap: 1px; }
+.ade-ls-row-name { display: flex; min-width: 0; align-items: baseline; gap: 6px; overflow: hidden; white-space: nowrap; font-size: 12.5px; font-weight: 500; color: var(--color-fg); }
+.ade-ls-row-handle { overflow: hidden; text-overflow: ellipsis; font-size: 11.5px; font-weight: 400; color: var(--kit-text-3); }
+.ade-ls-row-sub { display: flex; min-width: 0; align-items: center; gap: 8px; overflow: hidden; white-space: nowrap; font-size: 11.5px; color: var(--kit-text-3); }
+.ade-ls-row-sub[data-here] { color: var(--kit-ok); }
+.ade-ls-row-context { display: block; overflow: hidden; text-overflow: ellipsis; color: var(--kit-text-2); }
+.ade-ls-row-sub[data-tone="warn"] { color: var(--kit-warn); }
+.ade-ls-row-flag { color: var(--kit-text-3); }
+.ade-ls-row-flag::before { content: ""; display: inline-block; width: 3px; height: 3px; margin: 0 6px 2px 0; border-radius: 999px; background: currentColor; opacity: 0.6; vertical-align: middle; }
+
+/* A request: the ask, its note, then the answer under it on a narrow panel. */
+.ade-ls-request { flex-wrap: wrap; align-items: flex-start; background: color-mix(in srgb, var(--color-accent) 6%, transparent); }
+.ade-ls-request:hover { background: color-mix(in srgb, var(--color-accent) 9%, transparent); }
+.ade-ls-request-note { display: block; margin-top: 3px; font-size: 12px; line-height: 1.4; color: var(--kit-text-2); quotes: "\201C" "\201D"; }
+.ade-ls-request-actions { display: flex; flex: 1 1 100%; align-items: center; justify-content: flex-end; gap: 6px; padding-left: 36px; }
+/* One button with a menu on its end: joined, a hairline between. */
+.ade-ls-split { display: inline-flex; flex: none; align-items: center; }
+.ade-ls-split > .kit-btn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.ade-ls-split > .kit-btn.ade-ls-split-caret { width: 24px; margin-left: -1px; padding: 0; border-top-left-radius: 0; border-bottom-left-radius: 0; color: var(--kit-text-2); }
+.ade-ls-split > .kit-btn.ade-ls-split-caret:hover { color: var(--color-fg); }
+.ade-ls-empty-state { padding: 8px 0 2px; font-size: 12px; line-height: 1.45; color: var(--kit-text-3); }
+
+/* The link: the panel's floor, one line and its two buttons. */
+.ade-ls-link { display: flex; min-width: 0; flex-direction: column; gap: 8px; margin: 2px -14px 0; padding: 11px 14px 12px; border-top: 1px solid var(--kit-rule); background: color-mix(in srgb, var(--color-fg) 2%, transparent); }
+.ade-ls-link-row { display: flex; min-width: 0; align-items: center; gap: 10px; }
+.ade-ls-link-glyph { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 999px; background: var(--kit-active); color: var(--kit-text-2); }
+.ade-ls-link-text { display: flex; flex: 1 1 auto; min-width: 0; flex-direction: column; gap: 1px; }
+.ade-ls-link-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 500; color: var(--color-fg); }
+.ade-ls-link-hint { font-size: 11px; line-height: 1.35; color: var(--kit-text-3); }
+.ade-ls-note { display: flex; flex-direction: column; gap: 6px; }
+.ade-ls-note-input { width: 100%; resize: none; font-size: 12px; line-height: 1.4; padding: 6px 8px; }
+.ade-ls-note-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.ade-ls-wake { display: flex; min-width: 0; align-items: center; gap: 12px; margin: 0 -14px; padding: 10px 14px 12px; border-top: 1px solid var(--kit-rule); }
+.ade-ls-line[data-tone="warn"] { color: var(--kit-warn); }
+
+/* Customize: slides over the list from the right. */
+.ade-ls-custom { animation: ade-ls-slide-in 180ms cubic-bezier(0.2, 0.7, 0.2, 1); padding-bottom: 0; }
+.ade-ls-custom-head { position: sticky; top: -14px; z-index: 1; display: flex; min-width: 0; align-items: center; gap: 10px; margin: -14px -14px 0; padding: 14px 14px 10px; background: linear-gradient(var(--work-popover-bg), var(--work-popover-bg)), var(--color-bg); }
+.ade-ls-custom-scroll { display: flex; min-width: 0; flex-direction: column; }
+.ade-ls-custom-foot { box-shadow: 0 -6px 12px -8px rgb(0 0 0 / 0.35); position: sticky; bottom: 0; display: flex; justify-content: flex-end; gap: 6px; margin: 0 -14px; padding: 10px 14px 12px; border-top: 1px solid var(--kit-rule); background: linear-gradient(var(--work-popover-bg), var(--work-popover-bg)), var(--color-bg); }
+@keyframes ade-ls-slide-in { from { transform: translateX(18px); opacity: 0; } to { transform: none; opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .ade-ls-custom { animation: none; } }
+
+/* ── Share link landing (`/shared?link=`) ────────────────────────────────── */
+.ade-ls-landing { display: flex; justify-content: center; padding: max(56px, 14vh) 20px 24px; }
+.ade-ls-landing-card { display: flex; width: 100%; max-width: 460px; flex-direction: column; gap: 16px; padding: 22px 22px 18px; border: 1px solid var(--kit-rule); border-radius: 14px; background: var(--color-card, transparent); }
+.ade-ls-landing-who { display: flex; min-width: 0; align-items: center; gap: 14px; }
+.ade-ls-landing-title { margin: 0; font-size: 17px; font-weight: 400; line-height: 1.35; letter-spacing: -0.01em; color: var(--kit-text-2); }
+.ade-ls-landing-lane { font-weight: 600; color: var(--color-fg); }
+.ade-ls-landing-sub { margin: 2px 0 0; font-size: 12.5px; line-height: 1.45; color: var(--kit-text-3); }
+.ade-ls-landing-role { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: 10px; background: color-mix(in srgb, var(--color-accent) 7%, transparent); }
+.ade-ls-landing-role-name { font-size: 13px; font-weight: 600; color: var(--color-fg); }
+.ade-ls-landing-role-hint { font-size: 12px; color: var(--kit-text-2); }
+.ade-ls-landing-note { display: flex; flex-direction: column; gap: 6px; }
+.ade-ls-landing-note textarea { width: 100%; resize: none; font-size: 12.5px; line-height: 1.45; padding: 8px 10px; }
+.ade-ls-landing-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+.ade-ls-landing-actions .ade-ls-landing-sub { margin: 0 auto 0 0; }
+.ade-ls-landing-asked { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: 10px; background: color-mix(in srgb, var(--color-fg) 3.5%, transparent); color: var(--color-fg); }
+.ade-ls-landing-asked-title { font-size: 13px; font-weight: 500; }
+
+/* The guest's welcome: who shared it, the access, what it lets them do. */
+.ade-ls-welcome { display: flex; min-width: 0; align-items: flex-start; gap: 12px; padding: 14px 14px 14px 16px; border: 1px solid var(--kit-rule); border-radius: 12px; background: color-mix(in srgb, var(--color-accent) 5%, transparent); }
+.ade-ls-welcome-body { display: flex; flex: 1 1 auto; min-width: 0; flex-direction: column; gap: 4px; }
+.ade-ls-welcome-title { margin: 0; font-size: 13.5px; font-weight: 600; line-height: 1.35; color: var(--color-fg); }
+.ade-ls-welcome-sub { margin: 0; font-size: 12px; line-height: 1.45; color: var(--kit-text-2); }
+.ade-ls-welcome-list { display: flex; flex-direction: column; gap: 3px; margin: 6px 0 0; padding: 0; list-style: none; font-size: 12px; color: var(--kit-text-2); }
+.ade-ls-welcome-list li { display: flex; align-items: center; gap: 7px; }
+.ade-ls-welcome-list svg { flex: none; color: var(--kit-ok); }
+.ade-ls-asked-chip { display: inline-flex; flex: none; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border-radius: 999px; background: var(--kit-active); font-size: 11.5px; color: var(--kit-text-2); }
+
+/* A share removed a moment ago: Undo in place, and a bar that runs out with the undo window. */
+.ade-ls-undo { position: relative; overflow: hidden; align-items: center; gap: 8px; }
+.ade-ls-undo-bar {
+  position: absolute; left: 0; bottom: 0; height: 2px; width: 100%;
+  background: var(--kit-warn, var(--color-accent));
+  transform-origin: left center;
+  animation-name: ade-ls-undo-run; animation-timing-function: linear; animation-fill-mode: forwards;
+}
+@keyframes ade-ls-undo-run { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+@media (prefers-reduced-motion: reduce) { .ade-ls-undo-bar { animation: none; opacity: 0.5; } }
+
+/* What Collaborate lets someone do, under a request for it. */
+/* The words take the room beside the face; a long line wraps there instead of dropping under it. */
+.ade-ls-request > .ade-ls-row-text { flex: 1 1 0; }
+.ade-ls-request-risk { display: block; margin-top: 3px; white-space: normal; line-height: 1.35; color: var(--kit-warn); }

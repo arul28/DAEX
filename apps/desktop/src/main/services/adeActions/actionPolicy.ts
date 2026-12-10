@@ -163,7 +163,9 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   // only the owner decides, from their own client (also user-only, below).
   // An agent may list, make a Watch share and stop a share: the host service
   // holds it to that (`laneShareHostService.ts`, docs/features/lanes/lane-sharing.md).
-  lane_share: { allExcept: ["list", "create", "revoke"] },
+  // It may also read the lane's links, its open requests and its wake setting;
+  // approving, denying, one-use links and the wake setting stay the person's.
+  lane_share: { allExcept: ["list", "create", "revoke", "links", "listRequests", "laneSettings"] },
   linear_credentials: {
     only: [
       "setToken",
@@ -512,6 +514,7 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   work_tools: ["readBrowserTabFrame", "sendBrowserTabInput", "takeOver", "handBack"],
   lane_share: [
     "updateRights", "resendInvite", "listReceived", "leave",
+    "createLink", "revokeLink", "approveRequest", "denyRequest", "setLaneSettings",
     "moveStart", "moveRespond", "moveCancel", "moveList", "moveReceivePrepare", "moveReceiveBegin", "moveReceiveChunk", "moveReceiveLand", "moveReceiveStatus", "moveReceiveCancel", "movePackStart", "movePackStatus", "movePackChunk", "movePackRelease",
   ],
 };
@@ -852,6 +855,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   keep_awake: ["getSnapshot", "setLevel", "migrateLegacyPreference", "fixSystemSleep"],
   lane_share: [
     "create", "list", "updateRights", "revoke", "resendInvite", "listReceived", "leave",
+    "links", "createLink", "revokeLink", "listRequests", "approveRequest", "denyRequest", "laneSettings", "setLaneSettings",
     "moveStart", "moveRespond", "moveCancel", "moveList", "moveReceivePrepare", "moveReceiveBegin", "moveReceiveChunk", "moveReceiveLand", "moveReceiveStatus", "moveReceiveCancel", "movePackStart", "movePackStatus", "movePackChunk", "movePackRelease",
   ],
   remote_mcp: [
