@@ -227,6 +227,8 @@ enum CtoPreviewData {
           AgentChatFallbackStep(modelId: "openai/gpt-5.5", provider: "codex", reasoningEffort: "high"),
           AgentChatFallbackStep(modelId: "anthropic/claude-opus-5", provider: "claude", account: .mostRoom),
           AgentChatFallbackStep(modelId: "cursor/composer-2", provider: "cursor"),
+          // The same model on a named account: its rule shows taken on the row above.
+          AgentChatFallbackStep(modelId: "anthropic/claude-opus-5", provider: "claude", account: .account(instanceId: "work"), accountLabel: "Work"),
         ],
         end: "wait",
         returnWhenReset: true,

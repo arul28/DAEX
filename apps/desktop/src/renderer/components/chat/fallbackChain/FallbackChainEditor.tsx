@@ -437,7 +437,8 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
             model={{ id: "fallback-chain-unsupported", tone: "info", title: "This chat can't have a fallback chain", detail: fallbackChainRefusalText(view?.unsupportedReason) ?? undefined, report: false }}
           />
         ) : (
-          <div className="fc-chain">
+          // While a save runs the draft is fixed: an edit now would be lost when the save closes the editor.
+          <fieldset className="fc-chain m-0 min-w-0 border-0 p-0" disabled={Boolean(saving)}>
             <p className="fc-lede">When a model runs out, this chat moves down the line and keeps going.</p>
             <ol className="fc-rail">
               {/* The chat's own model: the top of the chain, fixed. */}
@@ -482,7 +483,31 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
                 const missingEmail = missingAccountEmail(step);
                 // A step that already names an account keeps its picker, so a rule
                 // left with fewer than two usable accounts (one signed out) still shows.
-                const showAccounts = providerAccounts.length >= 2 || step.account != null || missingEmail != null;
+                // So does one usable account that is not the default: with the
+                // default signed out, it is the only account the step can run on.
+                const showAccounts = providerAccounts.some((instance) => !instance.isDefault)
+                  || step.account != null
+                  || missingEmail != null;
+                // The host refuses a step that repeats another's model (by its
+                // resolved id, as the host keys it) and account rule: such a
+                // choice shows greyed, naming the backup that has it.
+                const stepModelKey = (modelId: string) => resolveModelDescriptorWithRuntimeCatalog(modelId, pinKey)?.id ?? modelId;
+                const ruleTakenBy = (value: string): number | null => {
+                  if (value === accountRuleValue(step.account)) return null;
+                  const own = stepModelKey(step.modelId);
+                  const other = steps.findIndex((candidate) => candidate.key !== step.key
+                    && stepModelKey(candidate.modelId) === own
+                    && accountRuleValue(candidate.account) === value);
+                  return other >= 0 ? other + 1 : null;
+                };
+                const accountOption = (value: string, label: string) => {
+                  const takenBy = ruleTakenBy(value);
+                  return (
+                    <option key={value || "default"} value={value} disabled={takenBy != null}>
+                      {takenBy != null ? `${label} (backup ${takenBy} uses it)` : label}
+                    </option>
+                  );
+                };
                 const hasTiers = (resolveModelDescriptorWithRuntimeCatalog(step.modelId, pinKey)?.reasoningTiers?.length ?? 0) > 0;
                 const cannotContinue = Boolean(step.modelId && provider && !providerReportsUsageLimit(provider));
                 const nodeState: NodeState = step.key === activeStepKey ? "current" : spentKeys.has(step.key) ? "spent" : "waiting";
@@ -611,11 +636,9 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
                           onChange={(event) => updateStep(step.key, { account: accountRuleFromValue(event.target.value), accountLabel: null })}
                           data-testid="fallback-chain-step-account"
                         >
-                          <option value={DEFAULT_ACCOUNT_VALUE}>Default account</option>
-                          {providerAccounts.length >= 2 || step.account?.kind === "most_room" ? <option value={MOST_ROOM_VALUE}>Most room left</option> : null}
-                          {providerAccounts.map((instance) => (
-                            <option key={instance.id} value={instance.id}>{providerAccountDisplayName(instance)}</option>
-                          ))}
+                          {accountOption(DEFAULT_ACCOUNT_VALUE, "Default account")}
+                          {providerAccounts.length >= 2 || step.account?.kind === "most_room" ? accountOption(MOST_ROOM_VALUE, "Most room left") : null}
+                          {providerAccounts.map((instance) => accountOption(instance.id, providerAccountDisplayName(instance)))}
                           {namedAccount && !providerAccounts.some((instance) => instance.id === namedAccount) ? (
                             <option value={namedAccount}>
                               {missingEmail
@@ -735,7 +758,7 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
                 <Banner layout="inline" model={{ id: "fallback-chain-save", tone: "error", title: "The chain was not saved", detail: saveError, report: false }} />
               </div>
             ) : null}
-          </div>
+          </fieldset>
         )}
       </div>
     </Dialog>
