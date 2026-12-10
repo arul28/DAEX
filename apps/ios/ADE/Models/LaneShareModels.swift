@@ -956,6 +956,9 @@ struct LaneShareRequest: Decodable, Equatable, Identifiable {
     return requesterEmail ?? "Someone"
   }
 
+  /// The seed of their monogram's colour (the same on the computer).
+  var monogramSeed: String { (requesterEmail ?? requesterGithubLogin ?? id).lowercased() }
+
   /// A second line under the name: the address or handle, when the name is not it.
   var handle: String? {
     let other = requesterEmail ?? requesterGithubLogin.map { "@\($0)" }

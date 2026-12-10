@@ -1,8 +1,10 @@
 import SwiftUI
 
-/// Settings › Sharing on the phone: the lanes of the open project this
-/// account shares, read from every live computer with the project (each
-/// computer answers for its own lanes, `laneShare.list`), grouped by lane.
+/// Settings › Sharing on the phone: who is asking to join (every lane, newest
+/// first; the request push's Approve and its tap land here), then the lanes
+/// of the open project this account shares, read from every live computer
+/// with the project (each computer answers for its own lanes,
+/// `laneShare.list` and `laneShare.listRequests`), grouped by lane.
 /// A lane opens its share sheet (change access, resend, More options); a
 /// person's swipe stops sharing with them. Every action goes to the lane's
 /// own computer. A computer that is not live is left out, so opening the
@@ -29,8 +31,28 @@ struct SettingsSharingPage: View {
     }
   }
 
+  /// The request push's anchor (`daex://lane-share-request/<id>`).
+  static let requestsAnchor = "sharing-requests"
+
   var body: some View {
+    ScrollViewReader { proxy in
+      page
+        .task(id: "\(refreshToken)|\(machines.map(\.id).joined(separator: ","))") {
+          await store.loadRequests(machines: machines, sync: syncService)
+          scrollToRequestsIfAsked(proxy)
+        }
+        .onChange(of: syncService.settingsRequestedAnchor) { _, _ in
+          Task {
+            await store.loadRequests(machines: machines, sync: syncService)
+            scrollToRequestsIfAsked(proxy)
+          }
+        }
+    }
+  }
+
+  private var page: some View {
     List {
+      requests
       EveryMachineStatusRows(
         reads: store.reads,
         syncService: syncService,
@@ -68,6 +90,36 @@ struct SettingsSharingPage: View {
       Text("They lose access to this lane now. A turn they started keeps running.")
     }
     .adeToast($store.toast)
+  }
+
+  /// Requests to every lane, answered on the lane's own computer.
+  @ViewBuilder
+  private var requests: some View {
+    if !store.requests.isEmpty {
+      Section {
+        ForEach(store.requests) { row in
+          LaneShareRequestRow(
+            request: row.request,
+            context: [row.request.laneLabel ?? "A lane", row.machine.name].joined(separator: " on "),
+            busy: store.running == row.id,
+            disabled: store.running != nil,
+            onApprove: { role in Task { await store.decide(row, approve: true, role: role, sync: syncService) } },
+            onDeny: { Task { await store.decide(row, approve: false, role: nil, sync: syncService) } }
+          )
+          .adeSettingsListRow()
+        }
+      } header: {
+        ADESettingsHeader("Asking to join", hint: "Nobody gets in until you say so.")
+      }
+      .id(Self.requestsAnchor)
+    }
+  }
+
+  private func scrollToRequestsIfAsked(_ proxy: ScrollViewProxy) {
+    guard syncService.settingsRequestedAnchor == Self.requestsAnchor else { return }
+    syncService.settingsRequestedAnchor = nil
+    guard !store.requests.isEmpty else { return }
+    withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo(Self.requestsAnchor, anchor: .top) }
   }
 
   @ViewBuilder
@@ -157,6 +209,13 @@ final class SharingEverywhereStore {
     var id: String { "\(machine.id)\n\(entry.grantId)" }
   }
 
+  /// Someone asking about a lane of `machine`.
+  struct RequestRow: Identifiable, Equatable {
+    let machine: ProjectCopyMachine
+    let request: LaneShareRequest
+    var id: String { "\(machine.id)\n\(request.id)" }
+  }
+
   struct LaneGroup: Identifiable, Equatable {
     let machine: ProjectCopyMachine
     let laneId: String
@@ -176,13 +235,18 @@ final class SharingEverywhereStore {
 
   let reads: EveryMachineReads<LaneShareListResult>
   private(set) var groups: [LaneGroup] = []
+  private(set) var requests: [RequestRow] = []
   var running: String?
+  /// A preview's requests stay as given.
+  @ObservationIgnored private let requestsFrozen: Bool
   var toast: ADEToastMessage?
   /// The computer whose lane's sheet opened last, read again when it closes.
   @ObservationIgnored var lastOpenedMachineId: String?
 
-  init(machines: [ProjectCopyMachine] = [], reads: [String: Read] = [:], frozen: Bool = false) {
+  init(machines: [ProjectCopyMachine] = [], reads: [String: Read] = [:], requests: [RequestRow] = [], frozen: Bool = false) {
     self.reads = EveryMachineReads(machines: machines, reads: reads, frozen: frozen, fetch: Self.fetch)
+    self.requests = requests
+    requestsFrozen = frozen
     rebuild()
     self.reads.onChange = { [weak self] in self?.rebuild() }
   }
@@ -224,6 +288,48 @@ final class SharingEverywhereStore {
       }
     }
     if next != groups { groups = next }
+  }
+
+  /// Open requests from every live computer that answers them, newest first.
+  /// A computer that fails keeps the rows it had.
+  func loadRequests(machines: [ProjectCopyMachine], sync: SyncService) async {
+    guard !requestsFrozen else { return }
+    var next: [RequestRow] = []
+    for machine in machines where sync.supportsLaneShareLinks(on: machine) {
+      do {
+        let list = try await sync.laneShareRequests(on: machine)
+        next += list.filter { $0.state == "pending" }.map { RequestRow(machine: machine, request: $0) }
+      } catch {
+        next += requests.filter { $0.machine.id == machine.id }
+      }
+    }
+    next.sort { ($0.request.createdAt ?? 0) > ($1.request.createdAt ?? 0) }
+    if next != requests { requests = next }
+  }
+
+  /// Lets them in (as `role`), gives the upgrade or wakes the lane; or says no.
+  func decide(_ row: RequestRow, approve: Bool, role: LaneShareRole?, sync: SyncService) async {
+    guard running == nil else { return }
+    running = row.id
+    defer { running = nil }
+    let who = row.request.who
+    do {
+      if approve {
+        try await sync.approveLaneShareRequest(row.request.id, role: role, on: row.machine)
+      } else {
+        try await sync.denyLaneShareRequest(row.request.id, on: row.machine)
+      }
+      ADEHaptics.success()
+      requests.removeAll { $0.id == row.id }
+      toast = approve
+        ? ADEToastMessage(text: row.request.kind == "wake" ? "Waking it for \(who)" : "\(who) is in", kind: .success)
+        : ADEToastMessage(text: "Denied", kind: .info, detail: "\(who) can ask again tomorrow.")
+      reads.reload(row.machine.id, sync: sync)
+    } catch {
+      ADEHaptics.error()
+      let message = (error as? LaneShareFailure)?.message ?? SyncUserFacingError.message(for: error)
+      toast = ADEToastMessage(text: "Couldn’t answer \(who)", kind: .failure, detail: message)
+    }
   }
 
   /// Stops a share on its computer. The row goes only once the account

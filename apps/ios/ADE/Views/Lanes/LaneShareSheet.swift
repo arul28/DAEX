@@ -772,14 +772,24 @@ struct LaneShareRoleMenu: View {
 /// Someone asking: who, what they ask for, their note, and the answer.
 struct LaneShareRequestRow: View {
   let request: LaneShareRequest
+  /// Which lane and computer, where the list spans lanes (Settings › Sharing).
+  var context: String? = nil
   let busy: Bool
   let disabled: Bool
   let onApprove: (LaneShareRole?) -> Void
   let onDeny: () -> Void
   @State private var role: LaneShareRole
 
-  init(request: LaneShareRequest, busy: Bool, disabled: Bool, onApprove: @escaping (LaneShareRole?) -> Void, onDeny: @escaping () -> Void) {
+  init(
+    request: LaneShareRequest,
+    context: String? = nil,
+    busy: Bool,
+    disabled: Bool,
+    onApprove: @escaping (LaneShareRole?) -> Void,
+    onDeny: @escaping () -> Void
+  ) {
     self.request = request
+    self.context = context
     self.busy = busy
     self.disabled = disabled
     self.onApprove = onApprove
@@ -790,7 +800,7 @@ struct LaneShareRequestRow: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack(alignment: .top, spacing: 12) {
-        LaneShareMonogramView(name: request.who, seed: request.requesterGithubLogin ?? request.requesterEmail ?? request.id)
+        LaneShareMonogramView(name: request.who, seed: request.monogramSeed)
         VStack(alignment: .leading, spacing: 2) {
           Text(request.who)
             .font(.system(size: 15, weight: .medium))
@@ -806,6 +816,14 @@ struct LaneShareRequestRow: View {
           Text(request.ask)
             .font(.system(size: 12.5))
             .foregroundStyle(ADEColor.textSecondary)
+          if let context {
+            Label(context, systemImage: "arrow.triangle.branch")
+              .labelStyle(.titleAndIcon)
+              .font(.system(size: 12.5))
+              .foregroundStyle(ADEColor.textSecondary)
+              .lineLimit(1)
+              .truncationMode(.middle)
+          }
           if let note = request.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
             Text("“\(note)”")
               .font(.system(size: 13.5))

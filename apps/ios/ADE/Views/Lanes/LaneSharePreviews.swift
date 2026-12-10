@@ -78,6 +78,12 @@ enum LaneSharePreviewFixtures {
         "": .init(value: LaneShareListResult(shares: studioShares), done: true),
         "fleet-laptop": .init(value: LaneShareListResult(shares: [laptopShare]), done: true),
       ],
+      requests: requests.map { .init(machine: studio, request: $0) } + [
+        .init(machine: laptop, request: LaneShareRequest(
+          id: "lr_00000000000000000000000000000002", kind: "upgrade", laneId: "lane-9", laneLabel: "perf-pass",
+          wantedPreset: "collaborate", createdAt: now - 52 * 60_000, requesterLabel: "Jo Park", requesterEmail: "jo@example.com"
+        )),
+      ],
       frozen: true
     )
     return (store, [studio, laptop])
