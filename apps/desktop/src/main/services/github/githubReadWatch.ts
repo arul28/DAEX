@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { callerBackgroundCheck, callerSignal, callerStoppedWaitingError, currentCallerScope, isCallerStoppedWaiting, runInCallerScope } from "../runtime/callerScope";
 import type { GithubCredentialKeys } from "./githubCredentialHealth";
 import type { GitHubRateLimitError } from "./githubRateLimit";
 
@@ -75,6 +76,84 @@ export function passGithubReadSeen(seen: GithubReadSeen): void {
 }
 
 /**
+ * Everyone waiting on one shared read. The read runs under its own caller
+ * scope (`callerScope.ts`), not the scope of whoever happened to start it:
+ *
+ * - it is cancelled only when every caller waiting on it has stopped waiting
+ *   (one window closing must not fail the same read for another window), and
+ *   never while a caller with no way to cancel waits;
+ * - it is background work only while nobody but background work waits on it,
+ *   so a person who opens a PR a poller is reading lifts the read out of the
+ *   background ceiling at its next request.
+ */
+type SharedReadCallers = {
+  controller: AbortController;
+  /** Callers still waiting that can stop waiting. */
+  cancellable: number;
+  /** A caller with no signal waits: the read is never cancelled. */
+  pinned: boolean;
+  /**
+   * Whether each waiting caller is background work, asked at each request:
+   * a nested shared read's caller is its parent read, which a person may
+   * join after the nested one started.
+   */
+  waiting: Set<() => boolean>;
+};
+
+/** By the promise every caller of one shared read is handed. */
+const sharedReadCallers = new WeakMap<Promise<unknown>, SharedReadCallers>();
+
+function startSharedRead<T>(read: () => Promise<T>): { callers: SharedReadCallers; run: () => Promise<GithubWatchedRead<T>> } {
+  const callers: SharedReadCallers = { controller: new AbortController(), cancellable: 0, pinned: false, waiting: new Set() };
+  return {
+    callers,
+    run: async () => {
+      const watched = await runInCallerScope(
+        { signal: callers.controller.signal, background: () => [...callers.waiting].every((background) => background()) },
+        () => watchGithubRead(read),
+      );
+      // Every caller left mid-read: an inner helper may have turned the abort
+      // into a partial answer (no required checks), which must not be kept.
+      if (callers.controller.signal.aborted) throw callerStoppedWaitingError(callers.controller.signal.reason);
+      return watched;
+    },
+  };
+}
+
+/** Counts the current caller in; returns how it leaves once it has its answer. */
+function joinSharedReadCallers(callers: SharedReadCallers): () => void {
+  const signal = currentCallerScope()?.signal ?? null;
+  const background = callerBackgroundCheck();
+  let present = true;
+  callers.waiting.add(background);
+  const leave = (): void => {
+    if (!present) return;
+    present = false;
+    callers.waiting.delete(background);
+  };
+  if (!signal) {
+    callers.pinned = true;
+    return leave;
+  }
+  callers.cancellable += 1;
+  const onAbort = (): void => {
+    leave();
+    callers.cancellable -= 1;
+    if (callers.cancellable === 0 && !callers.pinned) callers.controller.abort(signal.reason);
+  };
+  if (signal.aborted) {
+    onAbort();
+    return () => {};
+  }
+  signal.addEventListener("abort", onAbort, { once: true });
+  return () => {
+    signal.removeEventListener("abort", onAbort);
+    if (present) callers.cancellable -= 1;
+    leave();
+  };
+}
+
+/**
  * One caller's turn at a read that may be shared. `share` either starts the
  * read (`start` runs `read` inside its own watch) or returns the watched read
  * already in flight or kept; either way this caller is handed what it saw, or
@@ -85,15 +164,45 @@ export async function joinGithubRead<T>(
   read: () => Promise<T>,
 ): Promise<T> {
   let watched: GithubWatchedRead<T>;
+  let started = null as SharedReadCallers | null;
+  let leave: () => void = () => {};
   try {
-    watched = await share(() => watchGithubRead(read));
+    const shared = share(() => {
+      const start = startSharedRead(read);
+      started = start.callers;
+      // Counted before the read runs: it may start a nested shared read
+      // before its first await, and that one must see a person waiting.
+      leave = joinSharedReadCallers(start.callers);
+      return start.run();
+    });
+    let pending = shared;
+    if (started) sharedReadCallers.set(shared, started);
+    else {
+      const callers = sharedReadCallers.get(shared);
+      if (callers) leave = joinSharedReadCallers(callers);
+      if (callers?.controller.signal.aborted) {
+        // Its last caller left and it was cancelled, but it has not unwound
+        // out of the cache yet, so it fails as cancelled: this caller (still
+        // waiting) reads on its own instead of inheriting that abort.
+        pending = shared.catch((error: unknown) => {
+          if (!isCallerStoppedWaiting(error) || callerSignal()?.aborted) throw error;
+          leave();
+          const own = startSharedRead(read);
+          leave = joinSharedReadCallers(own.callers);
+          return own.run();
+        });
+      }
+    }
+    watched = await pending;
   } catch (error) {
+    leave();
     // Only a `GitHubRateLimitError` was noted (`noteGithubRefusal`).
     if (error !== null && typeof error === "object" && refusedByOfRefusal.has(error)) {
       passGithubReadSeen({ refusals: [error as GitHubRateLimitError], answeredBy: [], refusedBy: [...githubRefusedBy(error)] });
     }
     throw error;
   }
+  leave();
   passGithubReadSeen(watched.seen);
   return watched.value;
 }

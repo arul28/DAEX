@@ -4346,6 +4346,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           <LanePrBadge
             pr={primaryPr}
             prs={lanePrs}
+            pin={row.binding ?? undefined}
             onOpen={(target) => openLanePr(target, { foreign: true, navigate })}
           />
         ) : null}

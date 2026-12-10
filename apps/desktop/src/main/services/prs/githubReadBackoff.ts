@@ -1,3 +1,5 @@
+import { isCallerStoppedWaiting } from "../runtime/callerScope";
+
 /**
  * Failure backoff for GitHub reads.
  *
@@ -38,6 +40,8 @@ const GITHUB_REQUEST_ERROR = Symbol.for("ade.prs.githubRequestError");
  * for minutes and replay a local error to the UI as though the API had failed.
  */
 export function markGithubRequestError<T>(error: T): T {
+  // A caller that stopped waiting is not GitHub saying no (`callerScope.ts`).
+  if (isCallerStoppedWaiting(error)) return error;
   if (error && (typeof error === "object" || typeof error === "function")) {
     try {
       Object.defineProperty(error, GITHUB_REQUEST_ERROR, {
@@ -103,6 +107,8 @@ export function createGithubReadBackoff(): GithubReadBackoff {
     isBackedOff: (key, nowMs = Date.now()) => read(key, nowMs) !== null,
     lastError: (key, nowMs = Date.now()) => read(key, nowMs)?.error ?? null,
     record: (key, error, successTtlMs, nowMs = Date.now()) => {
+      // A caller that stopped waiting says nothing about GitHub: never arm the ladder for it.
+      if (isCallerStoppedWaiting(error)) return { attempts: entries.get(key)?.attempts ?? 0, cooldownMs: 0 };
       // Keys are per repo and per branch, so a long-lived process accumulates
       // one entry per branch it ever failed on. Expired entries are only
       // dropped when something asks about that exact key again, which never

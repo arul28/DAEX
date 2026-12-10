@@ -1,4 +1,5 @@
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
+import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
 import { registerBotRemoteCommands, type BotsSyncHost } from "./botRemoteCommands";
 import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
 import { chatRowsHiddenAfterFailedRead, fallbackUnprojectedChatSession, listSessionsWithChatProjection } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
@@ -9984,7 +9985,14 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
         scope: handler.descriptor.scope,
         policy: handler.descriptor.policy,
       });
-      const run = () => handler.handler(commandArgs, context);
+      // A read stops its GitHub requests when the peer stops waiting (its
+      // budget lapsed, it disconnected): `callerScope.ts`. A write never
+      // takes the signal, so it runs to its real outcome. Either way a
+      // person's command is not background work.
+      const run = () => runClientRequest(
+        handler.observesAbort ? context.signal ?? null : null,
+        () => handler.handler(commandArgs, context),
+      );
       const result = handler.observesAbort
         ? await runWithAbortSignal(
             run,

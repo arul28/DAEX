@@ -245,6 +245,7 @@ import {
 } from "./prCommentMutations";
 import { redactGitOutput } from "../../utils/redaction";
 import { BRAND } from "../../../shared/brand";
+import { runWithCaller } from "../runtime/callerScope";
 
 type CreatePrFromLaneInternalArgs = CreatePrFromLaneArgs & {
   skipBranchPush?: boolean;
@@ -1937,7 +1938,9 @@ export function createPrService({
   // reconcile-on-focus throttle + single-flight state. IN-MEMORY on the service
   // instance (NOT the db) so it dies with the context on eviction and never
   // crosses into the CRR-replicated kv table (which would contaminate peers).
-  let reconcileRunning = false;
+  let reconcileInFlight: Promise<{ open: number; healed: number; closedSwept: boolean }> | null = null;
+  /** A person pressed "Reconcile now" during a catch-up: it is no longer background work. */
+  let reconcilePersonWaiting = false;
   let lastReconcileAtMs = 0;
   let lastClosedSweepAtMs = 0;
 
@@ -11852,19 +11855,53 @@ export function createPrService({
   // TTL-cached + single-flighted primitives; every phase is wrapped so a
   // failure never throws out of reconcile.
   // -------------------------------------------------------------------------
+  /**
+   * A focus catch-up is background work: nobody pressed anything, and it can
+   * refresh up to 25 PRs (about 150 requests). It waits out the quota reserve
+   * like the poller (`getBackgroundRequestPauseUntilMs`) and spends under the
+   * background ceiling (`githubRequestGate.ts`). `force` is the person's
+   * "Reconcile now", which is exempt from both; pressed during a catch-up, it
+   * waits for that one and lifts it out of the ceiling.
+   */
+  const reconcileZero = () => ({ open: 0, healed: 0, closedSwept: false });
   const reconcileOnFocus = async (
     opts: { force?: boolean } = {},
   ): Promise<{ open: number; healed: number; closedSwept: boolean }> => {
-    const zero = { open: 0, healed: 0, closedSwept: false };
     const force = opts?.force === true;
-    // Single-flight: a reconcile already in progress wins.
-    if (reconcileRunning) return zero;
+    const zero = reconcileZero();
+    // Single-flight. A person joining a catch-up gets its result (which may
+    // skip the closed sweep if that ran recently) and lifts its next reads
+    // out of the background ceiling.
+    const joinRunning = async (running: NonNullable<typeof reconcileInFlight>) => {
+      if (!force) return zero;
+      reconcilePersonWaiting = true;
+      return await running;
+    };
+    if (reconcileInFlight) return await joinRunning(reconcileInFlight);
+    if (!force && (await githubService.getBackgroundRequestPauseUntilMs?.() ?? 0) > Date.now()) {
+      return zero;
+    }
+    // Another call may have started one while this one read the pause.
+    if (reconcileInFlight) return await joinRunning(reconcileInFlight);
+    reconcilePersonWaiting = force;
+    const run = runWithCaller({ background: () => !reconcilePersonWaiting }, () => reconcileOnFocusRun(force));
+    reconcileInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (reconcileInFlight === run) reconcileInFlight = null;
+    }
+  };
+
+  const reconcileOnFocusRun = async (
+    force: boolean,
+  ): Promise<{ open: number; healed: number; closedSwept: boolean }> => {
+    const zero = reconcileZero();
     const startedMs = Date.now();
     // Throttle: collapse a burst of focus events into one catch-up per window.
     if (!force && startedMs - lastReconcileAtMs < RECONCILE_MIN_INTERVAL_MS) {
       return zero;
     }
-    reconcileRunning = true;
     const polledAt = nowIso();
     try {
       emitPrEvent?.({ type: "pr-reconcile", state: "running", polledAt });
@@ -11931,7 +11968,6 @@ export function createPrService({
       lastReconcileAtMs = Date.now();
       return { open, healed, closedSwept };
     } finally {
-      reconcileRunning = false;
       try {
         emitPrEvent?.({ type: "pr-reconcile", state: "idle", polledAt });
       } catch {

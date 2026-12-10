@@ -38,6 +38,8 @@ struct PRsTabView: View, Equatable {
   // requests.
   @State private var isLoadingExternalHistory = false
   @State private var errorMessage: String?
+  /// GitHub rate limited: the brain shows what it read last (`watchGitHubRateLimitNotice`).
+  @State private var githubRateLimitNotice: String?
   @State private var createPresented = false
   @State private var createInitialLaneId: String?
   @State private var refreshFeedbackToken = 0
@@ -334,6 +336,14 @@ struct PRsTabView: View, Equatable {
     .task(id: prNavigationRequestKey) {
       guard prNavigationRequestKey != nil else { return }
       await handleRequestedPrNavigation()
+    }
+    // Only while the list itself is showing: a pushed PR reads its own.
+    .task(id: isLive && path.isEmpty ? syncService.activeProjectId : nil) {
+      guard isLive, path.isEmpty else {
+        githubRateLimitNotice = nil
+        return
+      }
+      await watchGitHubRateLimitNotice(syncService) { githubRateLimitNotice = $0 }
     }
     .task(id: remotePrsPollKey) {
       guard remotePrsPollKey != nil else { return }
@@ -703,8 +713,13 @@ struct PRsTabView: View, Equatable {
       && !syncService.shouldSuppressDomainHydrationNotices)
       ? prsStatus.inlineHydrationFailureNotice(for: .prs) : nil
     let viewError = (prsStatus.phase == .ready && !syncService.connectionState.isHostUnreachable) ? errorMessage : nil
-    if hydrationNotice != nil || viewError != nil || rootActionInFlightLabel != nil || laneContextLaneId != nil {
+    let rateLimitNotice = isLive ? githubRateLimitNotice : nil
+    if hydrationNotice != nil || viewError != nil || rateLimitNotice != nil || rootActionInFlightLabel != nil || laneContextLaneId != nil {
       Section {
+        if let rateLimitNotice {
+          ADEFlatInlineNotice(message: rateLimitNotice)
+            .adeFlatRow(separator: .hidden)
+        }
         if let hydrationNotice {
           ADEFlatInlineNotice(message: hydrationNotice.title, retry: { Task { await reload(refreshRemote: true) } })
             .adeFlatRow(separator: .hidden)

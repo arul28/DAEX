@@ -16,6 +16,7 @@ import { isCliMainArgv } from "./lib/cliDelegation";
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage/usageTrackingService";
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
+import { REQUEST_CANCEL_METHOD } from "../../desktop/src/shared/runningRequests";
 import { DELETED_LANE_KEEP_DAYS } from "../../desktop/src/shared/laneCleanup";
 import { normalizeLaneCreator } from "../../desktop/src/shared/laneCreator";
 import { sideChatBehindLabel } from "../../desktop/src/shared/sideChat";
@@ -222,6 +223,8 @@ import {
 import { projectRegistryDiagnosticAttachment } from "./services/projects/projectRegistryJournal";
 import { initBrainSentry } from "./sentry/initBrain";
 import { startBrainClientUpdateCheck } from "./services/runtime/brainClientUpdateCheck";
+import { callerSignal, treatUnscopedWorkAsBackground } from "../../desktop/src/main/services/runtime/callerScope";
+import { keepGithubConditionalRequestsIn } from "../../desktop/src/main/services/github/githubConditionalRequestStore";
 import { cloudChatSessionUpdate, type ApplyChatSettings } from "./services/cloudChats/queuedChatSettings";
 import { brainReportsAsRelease } from "./sentry/brainBuild";
 import { setSentryEventMirror, setSentryUserResolver } from "../../desktop/src/shared/sentry/eventFilter";
@@ -28757,7 +28760,11 @@ class SocketJsonRpcClient {
   }
 
   /** `requestOptions.timeoutMs` overrides the connection's wait for this one call. */
-  request(method: string, params?: unknown, requestOptions?: { timeoutMs?: number }): Promise<unknown> {
+  /**
+   * `requestOptions.signal`: the caller stopped waiting (the stdio bridge's
+   * own client sent `ade/requests/cancel`): the brain is told to stop too.
+   */
+  request(method: string, params?: unknown, requestOptions?: { timeoutMs?: number; signal?: AbortSignal | null }): Promise<unknown> {
     if (this.closedError) return Promise.reject(this.closedError);
     const id = this.nextId;
     this.nextId += 1;
@@ -28771,11 +28778,37 @@ class SocketJsonRpcClient {
     const body = `${JSON.stringify(payload)}\n`;
     return new Promise((resolve, reject) => {
       const pendingKey = String(id);
-      const timer = setTimeout(() => {
-        this.pending.delete(pendingKey);
-        reject(new Error(`Timed out waiting for ${method}.`));
-      }, requestOptions?.timeoutMs ?? this.timeoutMs);
-      this.pending.set(pendingKey, { resolve, reject, timer });
+      const signal = requestOptions?.signal ?? null;
+      // The brain stops the GitHub reads this call started (`shared/runningRequests.ts`).
+      const giveUp = (error: unknown): void => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        if (!this.pending.delete(pendingKey)) return;
+        try {
+          this.notify(REQUEST_CANCEL_METHOD, { ids: [id] });
+        } catch {
+          // The connection is failing; its close stops the call on the brain.
+        }
+        reject(error);
+      };
+      const onAbort = (): void => giveUp(signal?.reason ?? new Error(`Stopped waiting for ${method}.`));
+      const timer = setTimeout(
+        () => giveUp(new Error(`Timed out waiting for ${method}.`)),
+        requestOptions?.timeoutMs ?? this.timeoutMs,
+      );
+      this.pending.set(pendingKey, {
+        resolve: (value: unknown) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        reject: (error: unknown) => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+        timer,
+      });
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
       this.socket.write(body, "utf8", (error) => {
         if (!error) return;
         clearTimeout(timer);
@@ -32705,7 +32738,8 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
         throw new Error(`${BRAND.NAME} runtime is not connected.`);
       }
       try {
-        const result = await client.request(method, request.params);
+        // A cancel from the bridge's own client reaches the brain too.
+        const result = await client.request(method, request.params, { signal: callerSignal() });
         if (method === "ade/initialize" && isRecord(result) && isRecord(result.runtimeInfo)) {
           const pid = result.runtimeInfo.pid;
           if (typeof pid === "number" && Number.isInteger(pid) && pid > 0) brainPid = pid;
@@ -32740,8 +32774,13 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
         void (stop?.waitForIdle() ?? Promise.resolve()).finally(finish);
       };
       client?.onClose(finishAfterActiveDispatches);
+      // Input ending is a half-close: a piped client still reads the answers.
       process.stdin.once("end", finishAfterActiveDispatches);
       process.stdin.once("close", finishAfterActiveDispatches);
+      // Output gone means nobody reads them: finish now, and closing the
+      // brain connection below cancels the reads still running for it.
+      process.stdout.once("error", finish);
+      process.stdout.once("close", finish);
     });
   } finally {
     unsubscribeNotifications?.();
@@ -32874,6 +32913,19 @@ async function runServe(
   // A brain starts with the desktop app on a cold launch: its background
   // provider CLI work waits out the launch (`launchQuiet.ts`).
   armLaunchQuiet();
+  // Work outside any client's request is the brain's own (pollers, timers):
+  // its GitHub requests share the background ceiling (`githubRequestGate.ts`).
+  treatUnscopedWorkAsBackground();
+  // ETags outlive a brain start, so its first reads are free 304s, not a
+  // counted re-read of everything (`githubConditionalRequestStore.ts`).
+  keepGithubConditionalRequestsIn(path.join(resolveMachineAdeLayout().adeDir, "cache"), {
+    warn: (event, meta) => {
+      try {
+        process.stderr.write(`${event} ${JSON.stringify(meta ?? {})}
+`);
+      } catch {}
+    },
+  });
   // Below the owner's minimum: one stderr line, and no Sentry errors from
   // this build. Never blocks the brain (a cloud computer's account updates it).
   startBrainClientUpdateCheck({ version: BUNDLED_VERSION || null });
