@@ -909,12 +909,18 @@ export function ProjectWelcomePage() {
 
       if (target.kind === "local-folder") {
         try {
-          if (project?.rootPath && arePathsEqual(project.rootPath, target.rootPath)) {
+          const inspection = await window.ade.project.inspectPath(target.rootPath).catch(() => null);
+          const resolvedRootPath = inspection?.kind === "ade-managed-worktree" && inspection.parent?.rootPath
+            ? inspection.parent.rootPath
+            : inspection?.kind === "repo-root" && inspection.worktreeRoot
+              ? inspection.worktreeRoot
+              : target.rootPath;
+          if (project?.rootPath && arePathsEqual(project.rootPath, resolvedRootPath)) {
             cancelNewTab();
           } else {
-            await switchProjectToPath(target.rootPath);
+            await switchProjectToPath(resolvedRootPath);
           }
-          return finishLocalOpen(target.rootPath);
+          return finishLocalOpen(resolvedRootPath);
         } catch (error) {
           setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open that folder.`));
           return false;
