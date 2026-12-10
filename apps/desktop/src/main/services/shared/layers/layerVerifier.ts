@@ -598,7 +598,11 @@ function isPathStrictlyUnderRoot(candidatePath: string, canonicalRoot: string): 
  * and verifies `fstat` inode/device identity plus post-open ancestor/root
  * containment before reading and returning its Buffer.
  */
-function readFileNoSymlinkNoToctou(rootDir: string, normalizedRelPath: string): Buffer {
+function readFileNoSymlinkNoToctou(
+  rootDir: string,
+  normalizedRelPath: string,
+  maxBytes?: number,
+): Buffer {
   let rootBeforeStat: fs.Stats;
   try {
     rootBeforeStat = fs.lstatSync(rootDir);
@@ -690,6 +694,35 @@ function readFileNoSymlinkNoToctou(rootDir: string, normalizedRelPath: string): 
     if (!isPathStrictlyUnderRoot(resolvedRealPath, rootDir)) {
       throw new LayerVerificationError("path_traversal_refused", `Layer file escaped root boundary: ${normalizedRelPath}`);
     }
+    if (typeof maxBytes === "number" && Number.isFinite(maxBytes) && maxBytes >= 0) {
+      if (fdStat.size > maxBytes) {
+        throw new LayerVerificationError(
+          "file_size_mismatch",
+          `Layer file ${normalizedRelPath} exceeds maximum allowed size (${maxBytes} bytes).`,
+        );
+      }
+      // Bounded descriptor read: allocate at most `maxBytes + 1` bytes so a
+      // large or growing file can never consume unbounded memory before rejection.
+      const limit = Math.trunc(maxBytes) + 1;
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const chunkSize = Math.min(64 * 1024, Math.max(1, limit));
+      while (total < limit) {
+        const toRead = Math.min(chunkSize, limit - total);
+        const buf = Buffer.allocUnsafe(toRead);
+        const bytesRead = fs.readSync(fd, buf, 0, toRead, null);
+        if (bytesRead <= 0) break;
+        chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
+        total += bytesRead;
+      }
+      if (total > maxBytes) {
+        throw new LayerVerificationError(
+          "file_size_mismatch",
+          `Layer file ${normalizedRelPath} grew past maximum allowed size (${maxBytes} bytes).`,
+        );
+      }
+      return total === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total);
+    }
     return fs.readFileSync(fd);
   } catch (error) {
     if (error instanceof LayerVerificationError) throw error;
@@ -751,7 +784,20 @@ export function openVerifiedReader(
     if (!entry) {
       throw new LayerVerificationError("file_not_in_manifest", `File is not declared in signed layer manifest: ${normalized}`);
     }
-    const buffer = readFileNoSymlinkNoToctou(canonicalDir, normalized);
+    let buffer: Buffer;
+    try {
+      buffer = readFileNoSymlinkNoToctou(canonicalDir, normalized, entry.size);
+    } catch (error) {
+      if (error instanceof LayerVerificationError && error.reason === "file_size_mismatch") {
+        options.onEvent?.({
+          kind: "hash_mismatch",
+          component: manifest.component,
+          layerId: manifest.id,
+          reason: "file_size_mismatch",
+        });
+      }
+      throw error;
+    }
     if (entry.size !== undefined && buffer.length !== entry.size) {
       options.onEvent?.({
         kind: "hash_mismatch",
@@ -905,12 +951,16 @@ export function verifyLayerDirectory(input: VerifyLayerDirectoryInput): LayerDir
 
   let manifestBytes: Buffer;
   try {
-    manifestBytes = readFileNoSymlinkNoToctou(canonicalDir, LAYER_MANIFEST_FILENAME);
+    manifestBytes = readFileNoSymlinkNoToctou(canonicalDir, LAYER_MANIFEST_FILENAME, MAX_MANIFEST_BYTES);
   } catch (error) {
     if (error instanceof LayerVerificationError) {
       return {
         ok: false,
-        reason: error.reason === "file_missing" ? "manifest_missing" : error.reason,
+        reason: error.reason === "file_missing"
+          ? "manifest_missing"
+          : error.reason === "file_size_mismatch"
+            ? "invalid_manifest"
+            : error.reason,
         detail: error.message,
       };
     }
@@ -919,12 +969,16 @@ export function verifyLayerDirectory(input: VerifyLayerDirectoryInput): LayerDir
 
   let signatureBytes: Buffer;
   try {
-    signatureBytes = readFileNoSymlinkNoToctou(canonicalDir, LAYER_SIGNATURE_FILENAME);
+    signatureBytes = readFileNoSymlinkNoToctou(canonicalDir, LAYER_SIGNATURE_FILENAME, MAX_SIGNATURE_BYTES);
   } catch (error) {
     if (error instanceof LayerVerificationError) {
       return {
         ok: false,
-        reason: error.reason === "file_missing" ? "signature_missing" : error.reason,
+        reason: error.reason === "file_missing"
+          ? "signature_missing"
+          : error.reason === "file_size_mismatch"
+            ? "invalid_signature"
+            : error.reason,
         detail: error.message,
       };
     }

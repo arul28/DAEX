@@ -778,7 +778,7 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
       strikes = outcome.strikes;
       quarantined = outcome.quarantined;
       nextCurrent = outcome.nextCurrent;
-      strikeSaved = true;
+      strikeSaved = outcome.persisted;
     } catch {
       // Preserve the original entry error and still relaunch; leave
       // `strikeRecorded: false` on the marker so the next launch's Step 1
@@ -922,6 +922,16 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
       // transaction and read the committed crash-signature count from that
       // exact state (no second lock acquisition that could time out).
       const saved = store.quarantine(layerId, "native_crash", { crashSignature });
+      // If quarantine could not be persisted (e.g. corrupt primary + backup
+      // state), never suppress shell rollback under the false claim that the
+      // layer was quarantined.
+      if (!saved.quarantined[layerId]) {
+        return {
+          quarantinedLayerId: null,
+          escalateToShellRollback: true,
+          reason: "layer_quarantine_not_persisted",
+        };
+      }
       const normalizedSig = crashSignature?.trim();
       if (normalizedSig) {
         const distinctLayerCount = saved.nativeCrashSignatures[normalizedSig]?.length ?? 0;

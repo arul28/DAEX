@@ -22,6 +22,7 @@ import {
   type CrashRefereeTelemetryEvent,
   type DesktopCrashReferee,
 } from "./services/updates/desktopCrashReferee";
+import { recordWentBackInUpdatePolicy } from "./services/startupRecovery/updatePolicyFile";
 
 export type DesktopBootHandle = DaexBootHandle & {
   /**
@@ -235,6 +236,20 @@ export function bootDesktop(options: {
               crashSignature,
               distinctLayerCount,
             });
+            try {
+              recordWentBackInUpdatePolicy({
+                fromVersion: desktopHandle.shellVersion,
+                toVersion: args.previousVersion ?? desktopHandle.shellVersion,
+                reason: "matching_native_crash_across_layers",
+                env: process.env,
+                logger: args.logger,
+              });
+            } catch (policyError) {
+              args.logger.error("bootShim.prior_quarantined_shell_quarantine_write_failed", {
+                version: desktopHandle.shellVersion,
+                error: scrubFreeTextThenCut(policyError instanceof Error ? policyError.message : String(policyError), 200),
+              });
+            }
             const rollbackResult = await desktopReferee.externalRescue.executeRollback({
               brokenVersion: desktopHandle.shellVersion,
               fallbackVersion: args.previousVersion,

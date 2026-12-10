@@ -160,12 +160,30 @@ function verifySkillsLayerIfManaged(
   candidateRoot: string,
   env?: NodeJS.ProcessEnv,
 ): { managed: false } | { managed: true; reader: VerifiedLayerReader | null } {
-  const skillsLayersDir = resolveSkillsLayersDir(env);
+  const effectiveEnv = env ?? process.env;
+  const adeHome = resolveMachineAdeDir(effectiveEnv);
+  const lexicalSkillsLayersDir = path.resolve(path.join(resolveLayersRootDir(adeHome), "skills"));
+  const lexicalCandidate = path.resolve(candidateRoot);
+  const skillsLayersDir = resolveSkillsLayersDir(effectiveEnv);
   const realRoot = realpathOrNull(candidateRoot);
-  if (!skillsLayersDir || !realRoot || !isInside(skillsLayersDir, realRoot) || canonicalRootKey(realRoot) === canonicalRootKey(skillsLayersDir)) {
+
+  // Classify lexical managed locations BEFORE resolving symlinks so a symlink
+  // planted at `<adeHome>/layers/skills/<id>` pointing outside cannot escape
+  // into the unmanaged filesystem reader.
+  const isLexicallyManaged = isInside(lexicalSkillsLayersDir, lexicalCandidate)
+    && canonicalRootKey(lexicalCandidate) !== canonicalRootKey(lexicalSkillsLayersDir);
+  const isCanonicallyManaged = Boolean(
+    skillsLayersDir
+    && realRoot
+    && isInside(skillsLayersDir, realRoot)
+    && canonicalRootKey(realRoot) !== canonicalRootKey(skillsLayersDir),
+  );
+  if (!isLexicallyManaged && !isCanonicallyManaged) {
     return { managed: false };
   }
-  const effectiveEnv = env ?? process.env;
+  if (!skillsLayersDir || !realRoot || !isCanonicallyManaged) {
+    return { managed: true, reader: null };
+  }
   const signingConfig = resolveLayerSigningConfig({
     isPackaged: isPackagedSkillsCatalogRuntime(),
     env: effectiveEnv,
@@ -173,7 +191,6 @@ function verifySkillsLayerIfManaged(
   const shellVersion = typeof __ADE_VERSION__ === "string" && __ADE_VERSION__.trim()
     ? __ADE_VERSION__.trim()
     : (effectiveEnv.ADE_APP_VERSION?.trim() || "0.0.0");
-  const adeHome = resolveMachineAdeDir(effectiveEnv);
   const store = createLayerStore({
     layersRootDir: resolveLayersRootDir(adeHome),
     component: "skills",

@@ -4796,6 +4796,7 @@ app.whenReady().then(async () => {
     prepareWatchdogMs: process.platform === "win32" ? WINDOWS_PREPARE_WATCHDOG_MS : undefined,
     logger: updateLogger,
     currentVersion: runningAppVersion,
+    shellVersion: app.getVersion(),
     globalStatePath,
     manualInstallOnly: linuxManualUpdate,
     checkManualRelease: linuxManualUpdate && hasReleaseChannel ? async () => {

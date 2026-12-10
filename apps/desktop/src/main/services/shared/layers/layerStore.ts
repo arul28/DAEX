@@ -484,14 +484,24 @@ function parseLayerState(raw: string, expectedComponent: LayerComponent, nowMs: 
     }
   }
 
-  const floor = typeof parsed.floor === "number" && Number.isSafeInteger(parsed.floor) && parsed.floor >= 0
-    ? parsed.floor
-    : 0;
-  const newestAcceptedMinSeq = typeof parsed.newestAcceptedMinSeq === "number"
-    && Number.isSafeInteger(parsed.newestAcceptedMinSeq)
-    && parsed.newestAcceptedMinSeq >= 0
-    ? parsed.newestAcceptedMinSeq
-    : 0;
+  // Require valid non-negative integer floor / newestAcceptedMinSeq and plain
+  // object quarantine map; otherwise treat the primary state file as corrupt so
+  // `readStateWithStatus` recovers safety limits from `.lkg` instead of resetting to 0.
+  if (typeof parsed.floor !== "number" || !Number.isSafeInteger(parsed.floor) || parsed.floor < 0) {
+    return null;
+  }
+  if (
+    typeof parsed.newestAcceptedMinSeq !== "number"
+    || !Number.isSafeInteger(parsed.newestAcceptedMinSeq)
+    || parsed.newestAcceptedMinSeq < 0
+  ) {
+    return null;
+  }
+  if (!isPlainObject(parsed.quarantined)) {
+    return null;
+  }
+  const floor = parsed.floor;
+  const newestAcceptedMinSeq = parsed.newestAcceptedMinSeq;
 
   return {
     schema: LAYER_STATE_SCHEMA_VERSION,
@@ -596,7 +606,7 @@ export type LayerStore = {
     layerId: string,
     reason: string,
     options?: { strikeThreshold?: number; crashSignature?: string | null; launchId?: string | null },
-  ) => { strikes: number; quarantined: boolean; nextCurrent: string | null; state: LayerState };
+  ) => { strikes: number; quarantined: boolean; persisted: boolean; nextCurrent: string | null; state: LayerState };
   quarantine: (layerId: string, reason: string, options?: { strikeCount?: number; crashSignature?: string | null }) => LayerState;
   recordNativeCrashSignature: (signature: string, layerId: string) => { distinctLayerCount: number; state: LayerState };
   previousGood: () => string[];
@@ -644,10 +654,22 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       try {
         fd = fs.openSync(stateLockPath, "wx", 0o600);
         createdClaim = true;
-        fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n${token}\n`, "utf8");
+        fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n${token}\n${PROCESS_REAP_NONCE}\n`, "utf8");
         fs.closeSync(fd);
         fd = null;
-        return { token, reapedStale };
+        // Verify our claim was not reaped as an empty file during a pause
+        // between `openSync("wx")` and `writeFileSync` before entering the
+        // critical section.
+        let confirmed = false;
+        try {
+          confirmed = fs.readFileSync(stateLockPath, "utf8").includes(`\n${token}\n`);
+        } catch {
+          confirmed = false;
+        }
+        if (confirmed) {
+          return { token, reapedStale };
+        }
+        continue;
       } catch (error) {
         if (fd !== null) {
           try {
@@ -678,6 +700,21 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
         }
         if (code === "EEXIST") {
           options.onStateLockContended?.();
+          // If a previous `releaseStateLock` in THIS exact process failed to
+          // unlink `.state.lock` due to a transient Windows sharing error
+          // while `stateLockDepth === 0`, safely reclaim our own orphaned file.
+          try {
+            const existingRaw = fs.readFileSync(stateLockPath, "utf8");
+            if (
+              existingRaw.startsWith(`${process.pid}\n`)
+              && existingRaw.includes(`\n${PROCESS_REAP_NONCE}\n`)
+            ) {
+              retryWindowsSyncLock(() => fs.unlinkSync(stateLockPath));
+              continue;
+            }
+          } catch {
+            // Fall through to standard stale-lock check.
+          }
           if (tryReapStaleLock(componentDir, stateLockPath, Date.now())) {
             reapedStale = true;
             continue;
@@ -1005,6 +1042,16 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       onEvent: options.onEvent,
     });
     if (!verified.ok) return verified;
+    const expectedDirName = isSafeLayerDirName(verified.manifest.id)
+      ? verified.manifest.id
+      : layerDirectoryName(verified.manifest.seq, verified.manifestSha256);
+    if (expectedDirName !== layerId) {
+      return {
+        ok: false,
+        reason: "invalid_manifest",
+        detail: `Signed manifest id "${verified.manifest.id}" does not match layer directory "${layerId}".`,
+      };
+    }
 
     const nextPreviousGood = [
       ...(state.current && state.current !== layerId && !state.quarantined[state.current] ? [state.current] : []),
@@ -1031,6 +1078,11 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     const { state, safetyLimitsLost } = readStateWithStatus();
     if (safetyLimitsLost) {
       // Refuse to overwrite corrupt primary+backup with an empty placeholder.
+      return state;
+    }
+    // Never advance anti-downgrade floors for a layer that has already been
+    // quarantined under the lock (could lock out the promoted `previousGood`).
+    if (state.quarantined[layerId]) {
       return state;
     }
     const hadStrikes = Boolean(state.strikes[layerId]);
@@ -1110,11 +1162,11 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     layerId: string,
     reason: string,
     opts: { strikeThreshold?: number; crashSignature?: string | null; launchId?: string | null } = {},
-  ): { strikes: number; quarantined: boolean; nextCurrent: string | null; state: LayerState } => withStateLock(() => {
+  ): { strikes: number; quarantined: boolean; persisted: boolean; nextCurrent: string | null; state: LayerState } => withStateLock(() => {
     const threshold = Math.max(1, Math.trunc(opts.strikeThreshold ?? DEFAULT_LAYER_STRIKE_THRESHOLD));
     const { state, safetyLimitsLost } = readStateWithStatus();
     if (safetyLimitsLost || !isSafeLayerDirName(layerId)) {
-      return { strikes: 0, quarantined: false, nextCurrent: state.current, state };
+      return { strikes: 0, quarantined: false, persisted: false, nextCurrent: state.current, state };
     }
     const launchId = typeof opts.launchId === "string" && opts.launchId.trim() ? opts.launchId.trim() : undefined;
     const existingStrike = state.strikes[layerId];
@@ -1125,6 +1177,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       return {
         strikes: existingStrike.count,
         quarantined: Boolean(state.quarantined[layerId]),
+        persisted: true,
         nextCurrent: state.current,
         state,
       };
@@ -1133,6 +1186,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       return {
         strikes: state.quarantined[layerId]!.strikeCount,
         quarantined: true,
+        persisted: true,
         nextCurrent: state.current,
         state,
       };
@@ -1145,7 +1199,8 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       });
       return {
         strikes: nextCount,
-        quarantined: true,
+        quarantined: Boolean(quarantinedState.quarantined[layerId]),
+        persisted: Boolean(quarantinedState.quarantined[layerId]),
         nextCurrent: quarantinedState.current,
         state: quarantinedState,
       };
@@ -1173,6 +1228,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     return {
       strikes: nextCount,
       quarantined: false,
+      persisted: true,
       nextCurrent: nextState.current,
       state: nextState,
     };

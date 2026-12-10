@@ -367,6 +367,14 @@ export function createDesktopCrashReferee(args: {
     updatePolicyPath: updatePolicyFilePath(env),
     crashEvidenceScanner: scanner,
     rollbackRunner,
+    // Compare composite layer boot keys (`shellVersion#layerId`) as opaque
+    // identities so `1.2.100#layerA` never compares equal to builtin `1.2.100`.
+    versionsEqual: (left, right) => {
+      if (left.includes("#") || right.includes("#")) {
+        return left.trim() === right.trim();
+      }
+      return left.trim().replace(/^v/i, "") === right.trim().replace(/^v/i, "");
+    },
     quarantineWriter: {
       quarantineVersion: ({ version, fallbackVersion, strikeCount, reason }) => {
         try {

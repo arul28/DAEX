@@ -379,6 +379,8 @@ function lazyElectronAutoUpdater(
 type CreateAutoUpdateServiceArgs = {
   logger: Logger;
   currentVersion: string;
+  /** Immutable shell binary version (used for rollback `fromVersion` metadata when a JS layer is active). */
+  shellVersion?: string;
   globalStatePath: string;
   updater?: AutoUpdaterLike;
   /**
@@ -960,6 +962,7 @@ function applyUpdateInfo(
 export function createAutoUpdateService({
   logger,
   currentVersion,
+  shellVersion,
   globalStatePath,
   updater: injectedUpdater,
   beforeQuitAndInstall,
@@ -3486,10 +3489,11 @@ export function createAutoUpdateService({
         });
       }
       const isAutomaticInstall = options.automaticInstall === true || options.closeAfterInstall === true;
+      const rollbackFromVersion = shellVersion?.trim() || currentVersion;
       writeGlobalState(globalStatePath, {
         ...stateBeforeInstall,
         pendingInstallUpdate: {
-          fromVersion: currentVersion,
+          fromVersion: rollbackFromVersion,
           targetVersion: snapshot.version ?? installVersion,
           releaseNotesUrl: snapshot.releaseNotesUrl,
           requestedAt: now(),
