@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
+  ArrowUUpLeft,
   Bug,
   Check,
   CheckCircle,
@@ -537,12 +538,14 @@ export function WorkGroupHeaderContextMenu({
   onClose,
   onEdit,
   onSettleGroup,
+  onUnsettleGroup,
   onDissolve,
 }: {
-  menu: { group: SessionWorkGroup; x: number; y: number; activeCount: number } | null;
+  menu: { group: SessionWorkGroup; x: number; y: number; activeCount: number; settledCount?: number } | null;
   onClose: () => void;
   onEdit: (group: SessionWorkGroup) => void;
   onSettleGroup: (group: SessionWorkGroup) => void;
+  onUnsettleGroup?: (group: SessionWorkGroup) => void;
   onDissolve: (group: SessionWorkGroup) => void;
 }) {
   const entries = useMemo<ContextMenuEntry[]>(() => {
@@ -564,6 +567,14 @@ export function WorkGroupHeaderContextMenu({
         icon: CheckCircle,
         onSelect: () => onSettleGroup(menu.group),
       });
+    } else if ((menu.settledCount ?? 0) > 0 && onUnsettleGroup) {
+      list.push({
+        kind: "item",
+        key: "unsettle-group",
+        label: `Unsettle group (${menu.settledCount})`,
+        icon: ArrowUUpLeft,
+        onSelect: () => onUnsettleGroup(menu.group),
+      });
     }
     list.push(
       { kind: "separator", key: "sep-dissolve" },
@@ -577,7 +588,7 @@ export function WorkGroupHeaderContextMenu({
       },
     );
     return list;
-  }, [menu, onDissolve, onEdit, onSettleGroup]);
+  }, [menu, onDissolve, onEdit, onSettleGroup, onUnsettleGroup]);
 
   return (
     <ContextMenu

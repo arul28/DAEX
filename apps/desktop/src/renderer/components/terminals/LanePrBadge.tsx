@@ -1,5 +1,5 @@
 import React from "react";
-import { CaretDown } from "@phosphor-icons/react";
+import { CaretDown, GitMerge, GitPullRequest } from "@phosphor-icons/react";
 import type { PrSummary } from "../../../shared/types";
 import {
   lanePrAggregateAttention,
@@ -49,10 +49,24 @@ function reviewStatusLabel(status: PrSummary["reviewStatus"]): string {
   }
 }
 
+function PrStateGlyph({
+  state,
+  color,
+  size = 11,
+}: {
+  state: PrSummary["state"];
+  color: string;
+  size?: number;
+}) {
+  const Icon = state === "merged" ? GitMerge : GitPullRequest;
+  return <Icon size={size} weight="bold" className="shrink-0" style={{ color }} aria-hidden />;
+}
+
 /**
- * Compact lane PR cluster. The one-PR branch intentionally keeps the existing
- * chip shape; the multi-PR branch adds only a caret inside the same pill and a
- * hover list, so a lane that has never needed history still reads as before.
+ * Compact lane PR indicator. Bare icon + number + status at the same 11px
+ * scale as the row's live status label so all right-aligned row metadata shares
+ * a single vertical edge; the hover fill uses a negative right margin so the
+ * text never shifts or indents at rest.
  */
 export function LanePrBadge({
   pr,
@@ -106,10 +120,10 @@ export function LanePrBadge({
             openPill(event);
           }
         }}
-        className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-fg/10 bg-fg/[0.04] px-1.5 py-px text-[10px] font-medium leading-none text-muted-fg/70 transition-colors hover:border-fg/25 hover:bg-fg/[0.10] hover:text-fg"
+        className="-mr-1 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-[11px] font-medium leading-none text-muted-fg/75 transition-colors hover:bg-fg/[0.08] hover:text-fg"
         aria-label={`Pull request #${primaryPr.githubPrNumber}, ${label}${stackDescription}`}
       >
-        <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: color }} />
+        <PrStateGlyph state={primaryPr.state} color={color} />
         <span className="tabular-nums">#{primaryPr.githubPrNumber}</span>
         <GitHubStackBadge stack={primaryPr.stack} compact bare />
         <span style={{ color }}>{label}</span>
@@ -210,11 +224,11 @@ export function LanePrBadge({
               openPill(event);
             }
           }}
-          className="inline-flex shrink-0 items-center gap-1 rounded-full border border-fg/10 bg-fg/[0.04] py-px pl-1.5 pr-1 text-[10px] font-medium leading-none text-muted-fg/70 transition-colors hover:bg-fg/[0.09]"
+          className="-mr-1 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-[11px] font-medium leading-none text-muted-fg/75 transition-colors hover:bg-fg/[0.08] hover:text-fg"
           aria-label={`${prTitle(primaryPr)}; ${allPrs.length - 1} other pull requests on this lane`}
           aria-haspopup="dialog"
         >
-          <StatusDot color={aggregateColor} title={`${aggregate} attention`} />
+          <PrStateGlyph state={primaryPr.state} color={aggregateColor} />
           <span className="tabular-nums">#{primaryPr.githubPrNumber}</span>
           <GitHubStackBadge stack={primaryPr.stack} compact bare />
           <span style={{ color: lanePrStateColor(primaryPr.state) }}>{lanePrStateLabel(primaryPr.state)}</span>

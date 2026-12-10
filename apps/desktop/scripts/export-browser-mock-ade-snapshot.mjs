@@ -609,6 +609,11 @@ function buildSessions(projectId) {
     resumeCommand: row.resume_command ?? null,
     resumeMetadata: safeJson(row.resume_metadata_json, null),
     chatSessionId: row.chat_session_id ?? null,
+    workGroup: safeJson(row.work_group_json, null),
+    settledAt: row.settled_at ?? null,
+    snoozedUntil: row.snoozed_until ?? null,
+    statusNote: row.status_note ?? null,
+    lastActivityAt: row.last_output_at ?? row.ended_at ?? row.started_at ?? null,
   }));
 }
 

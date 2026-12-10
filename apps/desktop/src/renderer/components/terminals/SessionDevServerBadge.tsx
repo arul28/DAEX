@@ -1,5 +1,5 @@
 import React from "react";
-import { ArrowSquareOut, Globe } from "@phosphor-icons/react";
+import { ArrowSquareOut, HardDrives } from "@phosphor-icons/react";
 import type { DevServerRecord, OpenProjectBinding } from "../../../shared/types";
 import { useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
 import { refreshDevServersForMachine, useSessionDevServers } from "../../lib/laneDevServers";
@@ -131,7 +131,7 @@ export function SessionDevServerBadge({
         }}
         onContextMenu={keepFromRow}
       >
-        <Globe size={size} weight="bold" style={color ? { color } : undefined} aria-hidden />
+        <HardDrives size={size} weight="bold" style={color ? { color } : undefined} aria-hidden />
         <span
           aria-hidden
           className="pointer-events-none absolute -right-[2px] -top-[2px] h-[5px] w-[5px] rounded-full bg-emerald-400 ring-1 ring-black/40"

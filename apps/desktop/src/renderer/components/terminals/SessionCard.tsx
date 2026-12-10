@@ -85,8 +85,6 @@ import {
 } from "./SessionHoverCard";
 import {
   buildSessionLivingBrief,
-  classifyMergedPrFollowUp,
-  isLaneStatusDirty,
   workGroupKey,
 } from "../../../shared/workGroups";
 import {
@@ -1832,7 +1830,7 @@ function SessionCardInner({
           {statusSlot}
         </div>
       ) : (
-        <div className={cn("h-[4.875rem] py-2", SESSION_ROW_INNER_PADDING_CLASS)}>
+        <div className={cn("h-[4.875rem] py-1.5", SESSION_ROW_INNER_PADDING_CLASS)}>
           {/* Line 1 — where this work lives, then the status slot. */}
           <div className="flex h-5 min-w-0 items-center gap-1.5">
             {/* Never empty — the model floor guarantees at least one part, and
@@ -1853,13 +1851,13 @@ function SessionCardInner({
 
           {/* Line 2 — the title, plus the singleton lane's PR directly beneath
               the status. The title is elastic; the navigable PR number is not. */}
-          <div className="mt-1 flex min-w-0 items-center gap-2">
+          <div className="mt-0.5 flex h-5 min-w-0 items-center gap-2">
             {titleNode}
             {singletonPrBadge}
           </div>
 
           {/* Line 3 — what it is doing, then the quiet meta. */}
-          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[12px] text-muted-fg/65">
+          <div className="mt-1 flex h-5 min-w-0 items-center gap-1.5 text-[12px] text-muted-fg/65">
             {launchPending ? (
               <span
                 className={cn(
@@ -1905,40 +1903,6 @@ function SessionCardInner({
             )}
 
             {!launchPending ? <SessionBackgroundSetup sessionId={session.id} /> : null}
-            {!settled && lanePr?.state === "merged" ? (() => {
-              const fu = classifyMergedPrFollowUp({
-                prState: lanePr.state,
-                prNumber: lanePr.githubPrNumber,
-                laneIsDirty: isLaneStatusDirty(lane),
-                hasActiveWork: canonicalPhase === "running" || subagentBusy || Boolean(session.activePrWatch),
-                attentionRequestedAt: session.attentionRequestedAt ?? null,
-                attentionMessage: session.attentionMessage ?? null,
-                statusNote: session.statusNote ?? null,
-                lastOutputPreview: session.lastOutputPreview ?? null,
-                jevVerdict: session.prFollowUpVerdict ?? null,
-              });
-              if (fu.kind === "optional_followup") {
-                return (
-                  <span
-                    className="shrink-0 rounded px-1 py-px text-[9.5px] font-medium text-[var(--color-accent)] bg-[color-mix(in_srgb,var(--color-accent)_10%,transparent)]"
-                    title={fu.label ?? "Optional follow-up detected after PR merge"}
-                  >
-                    follow-up?
-                  </span>
-                );
-              }
-              if (fu.kind === "required_followup") {
-                return (
-                  <span
-                    className="shrink-0 rounded px-1 py-px text-[9.5px] font-medium text-amber-400/90 bg-amber-400/10"
-                    title={fu.label ?? "Post-merge step pending"}
-                  >
-                    post-merge
-                  </span>
-                );
-              }
-              return null;
-            })() : null}
 
             {showClaudeCacheTimer ? (
               <ClaudeCacheTtlBadge idleSinceAt={session.chatIdleSinceAt} cache={session.chatPromptCache} />
@@ -1973,7 +1937,7 @@ function SessionCardInner({
                 Un-settle. Nothing on this line moves on hover. */}
             {subagentMarkButton}
             {cursorCloudLink}
-            <SessionProviderLogoStack session={session} size={20} />
+            <SessionProviderLogoStack session={session} size={16} />
           </div>
         </div>
       )}

@@ -11668,6 +11668,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       onShowRequest: noop,
       acknowledgeShow: resolvedArg({ ok: false }),
       listHolds: resolvedArg({ holds: [] }),
+      listDevServers: async () => ({
+        servers: Array.isArray(ADE_DB_SNAPSHOT?.devServers) ? ADE_DB_SNAPSHOT.devServers : [],
+      }),
       takeOver: resolvedArg(null),
       handBack: resolvedArg({ ended: null }),
       onHoldChanged: noop,
