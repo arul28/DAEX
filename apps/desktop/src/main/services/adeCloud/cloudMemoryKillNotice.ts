@@ -65,7 +65,7 @@ const totalText = (totalMb: number) => `${Math.max(1, Math.round(totalMb / 1024)
 
 /** The chat notice: what was stopped, why, and how to get more memory. */
 export function formatCloudMemoryKillNotice(kill: CloudMemoryKillReport): string {
-  return `This ${BRAND.CLOUD_NAME} computer ran out of memory (${totalText(kill.totalMb)}, no swap), so ${BRAND.NAME} stopped its biggest process, "${cloudMemoryKillCommandLabel(kill.command)}" (${memoryText(kill.rssMb)}), before the computer had to restart. `
+  return `This ${BRAND.CLOUD_NAME} computer ran out of memory (${totalText(kill.totalMb)}), so ${BRAND.NAME} stopped its biggest process, "${cloudMemoryKillCommandLabel(kill.command)}" (${memoryText(kill.rssMb)}), before the computer had to restart. `
     + "For more memory, move the lane to a bigger size: the agent can ask you for one.";
 }
 
@@ -95,13 +95,13 @@ export function shellOutputLooksMemoryKilled(output: string): boolean {
 /** What an agent reads mid-turn when one of its shell commands was killed for memory (the Claude tool hook). */
 export function buildCloudMemoryKillToolContext(totalGb: number, thisCommand: boolean): string {
   const what = thisCommand ? "this command" : "a process of this chat";
-  return `${BRAND.NAME}: ${what} ran out of memory on this ${BRAND.CLOUD_NAME} computer (${Math.max(1, Math.round(totalGb))} GB, no swap) and was killed. ${cloudMemoryKillResizeHint(totalGb)}`;
+  return `${BRAND.NAME}: ${what} ran out of memory on this ${BRAND.CLOUD_NAME} computer (${Math.max(1, Math.round(totalGb))} GB) and was killed. ${cloudMemoryKillResizeHint(totalGb)}`;
 }
 
 /** The agent's one-time note ahead of its next turn. */
 export function buildCloudMemoryKillNote(kill: CloudMemoryKillReport): string {
   return [
-    `This ${BRAND.CLOUD_NAME} computer (${totalText(kill.totalMb)} memory, no swap) ran out of memory, so ${BRAND.NAME}'s memory guard killed its biggest process, "${cloudMemoryKillCommandLabel(kill.command)}" (pid ${kill.pid}, ${memoryText(kill.rssMb)}).`,
+    `This ${BRAND.CLOUD_NAME} computer (${totalText(kill.totalMb)} memory) ran out of memory, so ${BRAND.NAME}'s memory guard killed its biggest process, "${cloudMemoryKillCommandLabel(kill.command)}" (pid ${kill.pid}, ${memoryText(kill.rssMb)}).`,
     kill.sessionId ? "It was started from this chat; a command that ended with \"Killed\" was stopped this way." : "A command of yours that ended with \"Killed\" was stopped this way.",
     cloudMemoryKillResizeHint(kill.totalMb / 1024),
   ].join(" ");

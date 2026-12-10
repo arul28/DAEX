@@ -6177,14 +6177,19 @@ export function createPrService({
       if (!isGithubRateLimitFailure(restError)) throw restError;
       try {
         const pullRequestId = await fetchPullRequestNodeId(target);
+        // Name only the fields being changed: a title-only edit must never
+        // reach GitHub as `body: null`, which would clear the description.
+        const changed = (["title", "body"] as const).filter((key) => fields[key] !== undefined);
+        if (changed.length === 0) return;
+        const variableDecls = changed.map((key) => `$${key}: String!`).join(", ");
+        const inputFields = changed.map((key) => `${key}: $${key}`).join(", ");
         await graphqlRequest(
-          `mutation AdeUpdatePullRequestText($id: ID!, $title: String, $body: String) {
-            updatePullRequest(input: { pullRequestId: $id, title: $title, body: $body }) { pullRequest { id } }
+          `mutation AdeUpdatePullRequestText($id: ID!, ${variableDecls}) {
+            updatePullRequest(input: { pullRequestId: $id, ${inputFields} }) { pullRequest { id } }
           }`,
           {
             id: pullRequestId,
-            ...(fields.title !== undefined ? { title: fields.title } : {}),
-            ...(fields.body !== undefined ? { body: fields.body } : {}),
+            ...Object.fromEntries(changed.map((key) => [key, fields[key]])),
           },
           { repo: target.repo },
         );
@@ -6196,6 +6201,21 @@ export function createPrService({
         }
         throw restError;
       }
+    }
+  };
+
+  /**
+   * The edit is already saved on GitHub. A follow-up read that fails (REST can
+   * still be rate-limited after a GraphQL fallback) must not report it as failed.
+   */
+  const refreshAfterSavedTextEdit = async (target: { repo: GitHubRepoRef; prNumber: number; row: PullRequestRow | null }): Promise<void> => {
+    try {
+      await refreshAfterMutation(target, { hot: false });
+    } catch (error) {
+      logger.warn("prs.text_update_refresh_failed", {
+        prNumber: target.prNumber,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   };
 
@@ -13448,13 +13468,13 @@ export function createPrService({
     async updateTitle(args: UpdatePrTitleArgs): Promise<void> {
       const target = resolvePrTarget(args.prId);
       await patchPullRequestText(target, { title: args.title });
-      await refreshAfterMutation(target, { hot: false });
+      await refreshAfterSavedTextEdit(target);
     },
 
     async updateBody(args: UpdatePrBodyArgs): Promise<void> {
       const target = resolvePrTarget(args.prId);
       await patchPullRequestText(target, { body: args.body });
-      await refreshAfterMutation(target, { hot: false });
+      await refreshAfterSavedTextEdit(target);
     },
 
     async setLabels(args: SetPrLabelsArgs): Promise<void> {

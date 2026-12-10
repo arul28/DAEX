@@ -216,6 +216,26 @@ function withFailure(prev: Reads, key: ReadKey, label: string): Reads {
   return { ...prev, status: { ...prev.status, [key]: "failed" }, failed: { ...prev.failed, [key]: label } };
 }
 
+/** Reads that belong to one computer's copy: a new copy starts them over as pending. */
+const READS_BY_PIN = {
+  project: ["report"],
+  connections: ["github", "linear", "jira"],
+  providers: ["ai", "projectConfig", "providerAccounts"],
+} as const satisfies Record<string, readonly ReadKey[]>;
+
+function withPendingReads(prev: Reads, keys: readonly ReadKey[]): Reads {
+  if (keys.length === 0) return prev;
+  const values = { ...prev.values };
+  const status = { ...prev.status };
+  const failed = { ...prev.failed };
+  for (const key of keys) {
+    (values as Record<ReadKey, unknown>)[key] = null;
+    status[key] = "pending";
+    delete failed[key];
+  }
+  return { values, status, failed };
+}
+
 function readFailureItem(failed: string[], recheck: () => Promise<void>): AttentionItem[] {
   if (failed.length === 0) return [];
   const names = failed.length === 1 ? failed[0]! : `${failed.slice(0, -1).join(", ")} and ${failed[failed.length - 1]}`;
@@ -727,6 +747,8 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
   const [loading, setLoading] = React.useState(true);
   const [checking, setChecking] = React.useState(false);
   const request = React.useRef(0);
+  /** The copy each pinned read came from on the last load. */
+  const lastPinKeys = React.useRef<{ project: string | null; connections: string | null; providers: string | null } | null>(null);
   /** The "still running" timers of the reads out now, cleared when the page closes. */
   const slowTimers = React.useRef(new Set<number>());
 
@@ -738,6 +760,17 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
     if (opts.force) setChecking(true);
     const ade = window.ade;
     const { projectPin: reportPin, connectionsPin: githubPin, providersPin: aiPin } = pinsRef.current;
+    // A different computer's copy: its answers never show under the new one,
+    // and a failure there never keeps the old copy's answer.
+    const pinKeys = { project: reportPin?.key ?? null, connections: githubPin?.key ?? null, providers: aiPin?.key ?? null };
+    const previousPins = lastPinKeys.current;
+    lastPinKeys.current = pinKeys;
+    if (previousPins) {
+      const stale = (Object.keys(READS_BY_PIN) as Array<keyof typeof READS_BY_PIN>)
+        .filter((pin) => previousPins[pin] !== pinKeys[pin])
+        .flatMap((pin) => READS_BY_PIN[pin]);
+      if (stale.length > 0) setReads((prev) => withPendingReads(prev, stale));
+    }
     setCopyKey(githubPin?.key ?? null);
     const got: Partial<ReadValues> = {};
     // Each read lands on its own, so a card fills the moment its read answers.

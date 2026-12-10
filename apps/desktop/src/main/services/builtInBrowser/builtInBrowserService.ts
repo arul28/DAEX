@@ -7482,7 +7482,15 @@ function createBuiltInBrowserWindowService(args: {
       }
     }
     try {
-      return await capturePagePixels(wc);
+      const pixels = await capturePagePixels(wc);
+      if (!emulatedCaptureError) return pixels;
+      // The emulated render failed: this image is the pane's surface, not the
+      // device at its emulated size and scale, so say so instead of passing it off.
+      const scale = tab.emulation?.deviceScaleFactor;
+      const warning = `The emulated device render failed, so this image is the pane at screen size${
+        typeof scale === "number" && scale !== 1 ? `, not ${scale}x` : ""
+      }. Capture again for the emulated size.`;
+      return { ...pixels, shot: { ...pixels.shot, warning } };
     } catch (error) {
       logger()?.debug("built_in_browser.capture_page_failed", {
         err: error instanceof Error ? error.message : String(error),

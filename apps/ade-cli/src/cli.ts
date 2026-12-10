@@ -18322,7 +18322,11 @@ async function chatNotFoundHintNamingMachine(
  */
 async function otherSystemRefusalHint(message: string, refusedOn: string | null): Promise<string | null> {
   try {
-    return await otherMachinesForRefusalHint(message, parseCliArgs(process.argv.slice(2)).options, refusedOn);
+    const { options } = parseCliArgs(process.argv.slice(2));
+    // A wrapped failure (`CliExecutionError`) loses which machine refused; the
+    // command's own `--machine` names it, so this computer still counts.
+    const target = options.machine?.trim() || null;
+    return await otherMachinesForRefusalHint(message, options, refusedOn ?? (options.allMachines ? null : target));
   } catch {
     return null;
   }
