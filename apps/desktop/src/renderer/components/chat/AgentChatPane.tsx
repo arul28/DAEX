@@ -548,6 +548,7 @@ import { CHAT_AUTH_RECOVERED_EVENT, CHAT_AUTH_RETRY_REJECTED_EVENT, CHAT_RETRY_A
 import { rootAppStoreApi, selectActiveProjectRoot, selectActiveProjectStateKey, useAppStore, useRootAppStore, type WorkDraftCloudTarget } from "../../state/appStore";
 import { useWorkDraftLaneRequest } from "./useWorkDraftLaneRequest";
 import { useHomePromptHandoff } from "./useHomePromptHandoff";
+import { matchesHomePromptProjectTarget, peekHomePromptHandoff } from "../../lib/homePromptHandoff";
 import { cancelWorkDraftLaneRequest, type WorkDraftModelRequest } from "../../lib/workDraft";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget, type HarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { isDefaultProviderInstanceId } from "../../../shared/types/providerInstances";
@@ -19482,7 +19483,9 @@ export function AgentChatPane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [usageLimitSwitch]);
 
+  const homeHandoffSubmitSeqRef = useRef(0);
   const submit = useCallback(async (activeTurnDispatchMode?: AgentChatDispatchSteerMode) => {
+    homeHandoffSubmitSeqRef.current += 1;
     // Logged only for a plain send to a chat (`chatSendTiming.ts`); other branches drop it.
     const sendTiming = beginChatSendTiming();
     if (queueSendUntilProjectOpens(activeTurnDispatchMode)) return;
@@ -24055,6 +24058,34 @@ export function AgentChatPane({
   const hasComposerSurface = Boolean(laneId || chatScope || (forceDraftMode && adeCloudTabDraft && adeCloud.available));
   const homeHandoffPersonal = hasComposerSurface && chatScope?.kind === "personal" && selectedSessionId == null && !lockSessionId;
   const homeHandoffWork = hasComposerSurface && isWorkDraftComposer && selectedSessionId == null;
+  // When a Home handoff targets this tab's bound machine, align the Work draft's
+  // execution machine to it before claiming (so a previously chosen "Start on"
+  // remote copy cannot hijack a send targeted at this computer, or vice versa).
+  useEffect(() => {
+    if (!homeHandoffWork || !projectBinding || adeCloudMode || !draftMachineSelectionReconciled) return;
+    const pending = peekHomePromptHandoff();
+    if (!pending) return;
+    const targetsTabBinding = matchesHomePromptProjectTarget(pending.target, {
+      rootPath: projectRoot,
+      bindingKey: projectBinding.key,
+      accountProjectId: isAdeCloudBinding(projectBinding) ? projectBinding.projectId : null,
+    });
+    if (targetsTabBinding && draftExecutionBinding?.key !== projectBinding.key) {
+      handleDraftShelfMachineChange(boundLaneMachineId);
+    }
+  }, [
+    adeCloudMode,
+    boundLaneMachineId,
+    draftExecutionBinding?.key,
+    draftMachineSelectionReconciled,
+    handleDraftShelfMachineChange,
+    homeHandoffWork,
+    projectBinding,
+    projectRoot,
+  ]);
+  const homeHandoffExecutionBinding = homeHandoffWork
+    ? (adeCloudMode && isAdeCloudBinding(projectBinding) ? projectBinding : draftExecutionBinding)
+    : projectBinding;
   const homeHandoffSendBlockedReason = sendBlockedReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null;
   const homeHandoffReady = hasComposerSurface
     && preferencesReady
@@ -24064,19 +24095,22 @@ export function AgentChatPane({
     && (!homeHandoffWork || (
       hydratedComposerDraftStorageKey === composerDraftStorageKeyValue
       && draftMachineSelectionReconciled
+      && (adeCloudMode || draftExecutionBinding != null)
     ))
     && (!adeCloudMode || adeCloud.account != null || adeCloud.doBlock != null);
   useHomePromptHandoff({
     enabled: homeHandoffWork || homeHandoffPersonal,
     ready: homeHandoffReady,
     isPersonal: homeHandoffPersonal,
-    projectRoot,
-    bindingKey: projectBinding?.key ?? null,
-    accountProjectId: isAdeCloudBinding(projectBinding) ? projectBinding.projectId : null,
+    projectRoot: homeHandoffWork ? (homeHandoffExecutionBinding?.rootPath ?? null) : projectRoot,
+    bindingKey: homeHandoffExecutionBinding?.key ?? null,
+    accountProjectId: isAdeCloudBinding(homeHandoffExecutionBinding) ? homeHandoffExecutionBinding.projectId : null,
     sendBlockedReason: homeHandoffSendBlockedReason,
     isSendBlockedExempt: sendRunsWithoutSignIn,
     busy: busy || projectTransitionBlocksChat || chatSelectionTransitioning,
     attachmentTransferPending: draftAttachmentTransferPending,
+    getDraftText: () => draftStore.get(),
+    getSubmitVersion: () => homeHandoffSubmitSeqRef.current,
     applyModel: (nextModelId) => {
       if (!nextModelId || nextModelId === modelId) return true;
       const pick = latestPickHandlersRef.current.picker;
@@ -24084,6 +24118,37 @@ export function AgentChatPane({
       return personModelChangeRef.current?.(nextModelId) ?? false;
     },
     applyDraft: (text) => {
+      // Isolate the Home payload from any previously restored Work draft so
+      // earlier unsent text, attachments, or context items never leak into the
+      // Home submission. Persist any existing unsent text/attachments to Saved
+      // Drafts when available before clearing.
+      const prevText = stripPendingAttachmentTokens(draftStore.get());
+      const prevAttachments = attachmentsRef.current;
+      const hasPrevDraft = prevText.trim().length > 0
+        || prevAttachments.length > 0
+        || contextAttachments.length > 0
+        || iosElementContextItems.length > 0
+        || appControlContextItems.length > 0
+        || builtInBrowserContextItems.length > 0;
+      if (hasPrevDraft) {
+        const draftPin = activeComposerRuntimeBinding;
+        if (
+          (prevText.trim().length > 0 || prevAttachments.length > 0)
+          && !isAccountAnsweredPin(draftPin)
+          && typeof window.ade?.agentChat?.drafts?.create === "function"
+        ) {
+          void withChatPin(draftPin, (chatPin) => window.ade.agentChat.drafts.create({
+            text: prevText,
+            ...(prevAttachments.length > 0 ? { attachments: prevAttachments } : {}),
+            modelId: modelId || undefined,
+          }, chatPin)).catch(() => undefined);
+        }
+        setAttachments([]);
+        setContextAttachments([]);
+        setIosElementContextItems([]);
+        setAppControlContextItems([]);
+        setBuiltInBrowserContextItems([]);
+      }
       setDraft(text);
       rememberDraftText(draftsPerSessionRef.current, companionStateKey, text);
     },

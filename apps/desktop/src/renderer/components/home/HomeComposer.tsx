@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ArrowUp, CircleNotch, CloudArrowUp, File as FileIcon, Image as ImageIcon, Paperclip, X } from "@phosphor-icons/react";
 import type { AccountProjectView } from "../../../shared/accountProject";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { ADE_FREE_MODELS } from "../../../shared/adeFreeModels";
 import {
   cloudChatFreeDefaultModelId,
@@ -9,12 +10,13 @@ import {
   pickFreeDefaultModelId,
 } from "../../../shared/freeModels";
 import { getAppDefaultModelDescriptor } from "../../../shared/modelRegistry";
-import type { AiSettingsStatus } from "../../../shared/types";
+import type { AiSettingsStatus, OpenProjectBinding } from "../../../shared/types";
 import { getAiStatusCached } from "../../lib/aiDiscoveryCache";
 import { noteComposerTypingActivity } from "../../lib/composerTypingActivity";
 import { isImeComposing } from "../../lib/imeComposition";
 import { useAppStore } from "../../state/appStore";
 import { useCloudAccount } from "../../state/cloudAccountStore";
+import { remoteBindingFromRecent } from "../app/projectTabGrouping";
 import { ChatComposerShell } from "../chat/ChatComposerShell";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import { fetchSharedRuntimeCatalog } from "../shared/ModelPicker/sharedCatalogFetch";
@@ -85,6 +87,10 @@ export default function HomeComposer({
   showChatWithoutProject,
   onAddedAccountProject,
   onSubmit,
+  draft: controlledDraft,
+  onDraftChange,
+  files: controlledFiles,
+  onFilesChange,
   submitting = false,
   autoFocus = false,
   className,
@@ -97,13 +103,28 @@ export default function HomeComposer({
   showChatWithoutProject: boolean;
   onAddedAccountProject: (project: AccountProjectView) => void;
   onSubmit: (payload: HomeComposerSubmitPayload) => Promise<boolean> | boolean;
+  draft?: string;
+  onDraftChange?: (next: string) => void;
+  files?: File[];
+  onFilesChange?: (updater: File[] | ((current: File[]) => File[])) => void;
   submitting?: boolean;
   autoFocus?: boolean;
   className?: string;
 }) {
   const chatFontSizePx = useAppStore((s) => s.chatFontSizePx);
-  const [draft, setDraft] = useState("");
-  const [files, setFiles] = useState<File[]>([]);
+  const [uncontrolledDraft, setUncontrolledDraft] = useState("");
+  const [uncontrolledFiles, setUncontrolledFiles] = useState<File[]>([]);
+  const draft = controlledDraft ?? uncontrolledDraft;
+  const files = controlledFiles ?? uncontrolledFiles;
+  const setDraft = useCallback((next: string) => {
+    if (onDraftChange) onDraftChange(next);
+    else setUncontrolledDraft(next);
+  }, [onDraftChange]);
+  const setFiles = useCallback((updater: File[] | ((current: File[]) => File[])) => {
+    if (onFilesChange) onFilesChange(updater);
+    else setUncontrolledFiles(updater);
+  }, [onFilesChange]);
+  const [fileLimitNotice, setFileLimitNotice] = useState<string | null>(null);
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [aiStatus, setAiStatus] = useState<AiSettingsStatus | null>(null);
   const [pickedModelId, setPickedModelId] = useState<string | null>(null);
@@ -112,36 +133,62 @@ export default function HomeComposer({
   const sendInFlightRef = useRef(false);
 
   const isCloudTarget = selected?.kind === "project" && selected.group === "cloud";
+  const destinationBinding = useMemo<OpenProjectBinding | null>(() => {
+    if (!selected || selected.kind !== "project") return null;
+    if (selected.group === "cloud") {
+      return selected.picks.find((pick) => pick.kind === "cloud")?.binding ?? null;
+    }
+    if (selected.row.rp.kind === "remote" && selected.row.rp.remote) {
+      return remoteBindingFromRecent(selected.row.rp);
+    }
+    return null;
+  }, [selected]);
+  const destinationScopeKey = destinationBinding?.key ?? DEFAULT_RUNTIME_CATALOG_SCOPE;
+  const isRemoteOrCloudDestination = destinationBinding != null || isCloudTarget;
   const cloudAccount = useCloudAccount(!webMode || isCloudTarget);
   const { recents, recordRecent } = useModelRecents();
 
+  // Reset manual model choice when switching to a destination with a different catalog scope.
   useEffect(() => {
-    if (webMode) return undefined;
+    setPickedModelId(null);
+  }, [destinationScopeKey]);
+
+  useEffect(() => {
+    if (webMode || isCloudTarget || isAdeCloudBinding(destinationBinding)) {
+      setAiStatus(null);
+      return undefined;
+    }
     let cancelled = false;
-    void getAiStatusCached({ projectRoot: null })
+    void getAiStatusCached({
+      projectRoot: destinationBinding?.rootPath ?? null,
+      pin: destinationBinding,
+    })
       .then((status) => {
         if (!cancelled) setAiStatus(status);
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!cancelled) setAiStatus(null);
+      });
     return () => {
       cancelled = true;
     };
-  }, [webMode]);
+  }, [destinationBinding, isCloudTarget, webMode]);
 
   // If no CLI provider is signed in on desktop and OpenCode is installed, warm
   // the free models catalog once so OpenCode Zen / DAEX Free Models are listed.
-  const catalogWarmedRef = useRef(false);
+  const catalogWarmedScopesRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    if (webMode || catalogWarmedRef.current) return;
+    if (webMode || isCloudTarget || catalogWarmedScopesRef.current.has(destinationScopeKey)) return;
     if (aiStatus?.freeModels?.nothingSignedIn && aiStatus.opencodeBinaryInstalled) {
-      catalogWarmedRef.current = true;
+      catalogWarmedScopesRef.current.add(destinationScopeKey);
       void fetchSharedRuntimeCatalog({
-        scopeKey: DEFAULT_RUNTIME_CATALOG_SCOPE,
+        scopeKey: destinationScopeKey,
+        pin: destinationBinding,
         mode: "refresh-stale",
         refreshProvider: "opencode",
       }).catch(() => undefined);
     }
-  }, [aiStatus, webMode]);
+  }, [aiStatus, destinationBinding, destinationScopeKey, isCloudTarget, webMode]);
 
   useEffect(() => {
     if (autoFocus) textareaRef.current?.focus();
@@ -171,22 +218,33 @@ export default function HomeComposer({
 
   const addFiles = useCallback((incoming: readonly File[]) => {
     if (incoming.length === 0) return;
+    let droppedCount = 0;
     setFiles((current) => {
       const next = [...current];
       for (const file of incoming) {
-        if (next.length >= MAX_HOME_ATTACHMENTS) break;
         const dup = next.some(
           (existing) => existing.name === file.name && existing.size === file.size && existing.lastModified === file.lastModified,
         );
-        if (!dup) next.push(file);
+        if (dup) continue;
+        if (next.length >= MAX_HOME_ATTACHMENTS) {
+          droppedCount += 1;
+          continue;
+        }
+        next.push(file);
       }
       return next;
     });
-  }, []);
+    setFileLimitNotice(
+      droppedCount > 0
+        ? `You can attach up to ${MAX_HOME_ATTACHMENTS} files at once (${droppedCount} not added).`
+        : null,
+    );
+  }, [setFiles]);
 
   const removeFileAt = useCallback((index: number) => {
+    setFileLimitNotice(null);
     setFiles((current) => current.filter((_, i) => i !== index));
-  }, []);
+  }, [setFiles]);
 
   const hasContent = draft.trim().length > 0 || files.length > 0;
 
@@ -201,21 +259,40 @@ export default function HomeComposer({
     try {
       const text = draft;
       const attachedFiles = files;
+      // For remote/cloud destinations where the user did not explicitly pick a
+      // model on Home, let the destination choose its own catalog default.
+      const submittedModelId = pickedModelId
+        ?? (!isRemoteOrCloudDestination || aiStatus != null ? (effectiveModelId || null) : null);
       const ok = await onSubmit({
         text,
-        modelId: effectiveModelId || null,
+        modelId: submittedModelId,
         files: attachedFiles,
         target: selected,
       });
       if (ok) {
-        if (effectiveModelId) recordRecent(effectiveModelId);
+        if (submittedModelId) recordRecent(submittedModelId);
+        setFileLimitNotice(null);
         setDraft("");
         setFiles([]);
       }
     } finally {
       sendInFlightRef.current = false;
     }
-  }, [draft, effectiveModelId, files, hasContent, onSubmit, recordRecent, selected, submitting]);
+  }, [
+    aiStatus,
+    draft,
+    effectiveModelId,
+    files,
+    hasContent,
+    isRemoteOrCloudDestination,
+    onSubmit,
+    pickedModelId,
+    recordRecent,
+    selected,
+    setDraft,
+    setFiles,
+    submitting,
+  ]);
 
   const placeholder = selected == null
     ? (webMode && !hasOwnComputer ? "Ask anything — pick a GitHub repo to start…" : "Ask anything — pick a project to start…")
@@ -223,28 +300,37 @@ export default function HomeComposer({
       ? "Ask anything…"
       : `Ask anything about ${selected.displayName}…`;
 
-  const trays = files.length > 0 ? (
-    <div className="flex flex-wrap items-center gap-1.5 px-3 py-2">
-      {files.map((file, index) => {
-        const isImage = file.type.startsWith("image/");
-        return (
-          <span
-            key={`${file.name}-${file.size}-${file.lastModified}-${index}`}
-            className="inline-flex max-w-[200px] items-center gap-1.5 rounded-md border border-fg/[0.1] bg-fg/[0.05] py-0.5 pl-2 pr-1 text-[11px] text-fg/85"
-          >
-            {isImage ? <ImageIcon size={12} className="shrink-0 text-muted-fg" aria-hidden /> : <FileIcon size={12} className="shrink-0 text-muted-fg" aria-hidden />}
-            <span className="min-w-0 truncate">{file.name}</span>
-            <button
-              type="button"
-              aria-label={`Remove ${file.name}`}
-              className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted-fg transition-colors hover:bg-fg/[0.08] hover:text-fg"
-              onClick={() => removeFileAt(index)}
-            >
-              <X size={10} weight="bold" />
-            </button>
-          </span>
-        );
-      })}
+  const trays = files.length > 0 || fileLimitNotice ? (
+    <div className="flex flex-col gap-1 px-3 py-2">
+      {files.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {files.map((file, index) => {
+            const isImage = file.type.startsWith("image/");
+            return (
+              <span
+                key={`${file.name}-${file.size}-${file.lastModified}-${index}`}
+                className="inline-flex max-w-[200px] items-center gap-1.5 rounded-md border border-fg/[0.1] bg-fg/[0.05] py-0.5 pl-2 pr-1 text-[11px] text-fg/85"
+              >
+                {isImage ? <ImageIcon size={12} className="shrink-0 text-muted-fg" aria-hidden /> : <FileIcon size={12} className="shrink-0 text-muted-fg" aria-hidden />}
+                <span className="min-w-0 truncate">{file.name}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${file.name}`}
+                  className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted-fg transition-colors hover:bg-fg/[0.08] hover:text-fg"
+                  onClick={() => removeFileAt(index)}
+                >
+                  <X size={10} weight="bold" />
+                </button>
+              </span>
+            );
+          })}
+        </div>
+      ) : null}
+      {fileLimitNotice ? (
+        <p className="text-[11px] text-muted-fg" role="status">
+          {fileLimitNotice}
+        </p>
+      ) : null}
     </div>
   ) : undefined;
 
@@ -314,7 +400,8 @@ export default function HomeComposer({
                 availableModelIds={aiStatus?.availableModelIds}
                 providerAuthStatus={providerAuthStatus}
                 providerRuntimeMissing={providerRuntimeMissing}
-                catalogScopeKey={DEFAULT_RUNTIME_CATALOG_SCOPE}
+                runtimePin={destinationBinding}
+                catalogScopeKey={destinationScopeKey}
               />
             </div>
             <SmartTooltip

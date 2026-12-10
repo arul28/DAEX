@@ -24,6 +24,13 @@ function matchesCurrentDestination(
   });
 }
 
+export function stripHomeHandoffAttachmentChips(text: string): string {
+  return text
+    .replace(/\[\[daex-pending-attachment:[A-Za-z0-9._:-]{1,160}\]\] ?/g, "")
+    .replace(/\[(?:Image #\d+|File #\d+: [^\]]+)\]/g, "")
+    .trim();
+}
+
 /**
  * Claims and submits a prompt handed off from the Home composer once the
  * destination draft pane (Work tab or Personal Chats) is ready.
@@ -43,6 +50,8 @@ export function useHomePromptHandoff(args: {
   isSendBlockedExempt: (text: string) => boolean;
   busy: boolean;
   attachmentTransferPending: boolean;
+  getDraftText: () => string;
+  getSubmitVersion: () => number;
   applyModel: (modelId: string) => boolean | "pending";
   applyDraft: (text: string) => void;
   attachFiles: (files: readonly File[]) => Promise<boolean>;
@@ -55,6 +64,8 @@ export function useHomePromptHandoff(args: {
   const [eventTick, setEventTick] = useState(0);
   const [pendingSubmit, setPendingSubmit] = useState<{
     text: string;
+    expectedCleanText: string;
+    submitVersion: number;
     target: HomePromptHandoffTarget;
   } | null>(null);
   const stagingEpochRef = useRef(0);
@@ -80,7 +91,11 @@ export function useHomePromptHandoff(args: {
     if (!handoff) return;
 
     const modelResult = handoff.modelId ? current.applyModel(handoff.modelId) : true;
-    if (handoff.text) current.applyDraft(handoff.text);
+    // Always apply the Home draft (even empty text for file-only sends) so
+    // restored unsent Work drafts and attachments are isolated before submit.
+    current.applyDraft(handoff.text);
+    const expectedCleanText = stripHomeHandoffAttachmentChips(handoff.text);
+    const claimedSubmitVersion = current.getSubmitVersion();
 
     const canAutoSubmit = modelResult === true
       && (current.sendBlockedReason == null || current.isSendBlockedExempt(handoff.text));
@@ -92,6 +107,13 @@ export function useHomePromptHandoff(args: {
           if (stagingEpochRef.current !== epoch) return;
           const latest = argsRef.current;
           if (!latest.enabled || !matchesCurrentDestination(handoff.target, latest)) return;
+          // Cancel auto-submit if the user edited the draft or sent explicitly while files staged.
+          if (
+            latest.getSubmitVersion() !== claimedSubmitVersion
+            || stripHomeHandoffAttachmentChips(latest.getDraftText()) !== expectedCleanText
+          ) {
+            return;
+          }
           if (
             !staged
             || !canAutoSubmit
@@ -100,7 +122,12 @@ export function useHomePromptHandoff(args: {
             latest.focusComposer();
             return;
           }
-          setPendingSubmit({ text: handoff.text, target: handoff.target });
+          setPendingSubmit({
+            text: handoff.text,
+            expectedCleanText,
+            submitVersion: claimedSubmitVersion,
+            target: handoff.target,
+          });
         })
         .catch(() => {
           if (stagingEpochRef.current !== epoch) return;
@@ -116,7 +143,12 @@ export function useHomePromptHandoff(args: {
       return;
     }
 
-    setPendingSubmit({ text: handoff.text, target: handoff.target });
+    setPendingSubmit({
+      text: handoff.text,
+      expectedCleanText,
+      submitVersion: claimedSubmitVersion,
+      target: handoff.target,
+    });
   }, [
     args.enabled,
     args.ready,
@@ -130,7 +162,11 @@ export function useHomePromptHandoff(args: {
   useEffect(() => {
     if (pendingSubmit == null) return undefined;
     const current = argsRef.current;
-    if (!matchesCurrentDestination(pendingSubmit.target, current)) {
+    if (
+      !matchesCurrentDestination(pendingSubmit.target, current)
+      || current.getSubmitVersion() !== pendingSubmit.submitVersion
+      || stripHomeHandoffAttachmentChips(current.getDraftText()) !== pendingSubmit.expectedCleanText
+    ) {
       setPendingSubmit(null);
       return undefined;
     }
@@ -140,14 +176,18 @@ export function useHomePromptHandoff(args: {
       current.focusComposer();
       return undefined;
     }
-    const { text: textToSend, target } = pendingSubmit;
+    const { text: textToSend, expectedCleanText, submitVersion, target } = pendingSubmit;
     // Wait two frames so React commits the applied model + draft before submit reads them.
     let frameA = 0;
     let frameB = 0;
     frameA = requestAnimationFrame(() => {
       frameB = requestAnimationFrame(() => {
         const latest = argsRef.current;
-        if (!matchesCurrentDestination(target, latest)) {
+        if (
+          !matchesCurrentDestination(target, latest)
+          || latest.getSubmitVersion() !== submitVersion
+          || stripHomeHandoffAttachmentChips(latest.getDraftText()) !== expectedCleanText
+        ) {
           setPendingSubmit(null);
           return;
         }

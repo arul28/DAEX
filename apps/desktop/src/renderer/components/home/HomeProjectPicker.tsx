@@ -87,9 +87,14 @@ function InlineGithubRepoPicker({
   const [adding, setAdding] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const activeRef = useRef(true);
 
   useEffect(() => {
+    activeRef.current = true;
     inputRef.current?.focus();
+    return () => {
+      activeRef.current = false;
+    };
   }, []);
 
   const expandedUrl = useMemo(() => expandRepoInput(query.trim()), [query]);
@@ -116,11 +121,12 @@ function InlineGithubRepoPicker({
         return;
       }
       noteAccountProjectChange({ added: answer.project });
-      onAdded(answer.project);
+      // Only auto-select and close if this add subview still owns the picker interaction.
+      if (activeRef.current) onAdded(answer.project);
     } catch (cause) {
-      setError(extractError(cause));
+      if (activeRef.current) setError(extractError(cause));
     } finally {
-      setAdding(null);
+      if (activeRef.current) setAdding(null);
     }
   }, [adding, onAdded]);
 

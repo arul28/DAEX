@@ -131,3 +131,27 @@ export function peekFirstRunPreferredProject(): string | null {
 export function clearFirstRunPreferredProject(): void {
   firstRunPreferredProjectRoot = null;
 }
+
+export type PendingWorktreeHomeSend = {
+  parentRoot: string | null;
+  worktreeRoot: string | null;
+  text: string;
+  modelId: string | null;
+  files: readonly File[];
+  onConsumed?: () => void;
+};
+
+let pendingWorktreeHomeSend: PendingWorktreeHomeSend | null = null;
+
+export function setPendingWorktreeHomeSend(entry: PendingWorktreeHomeSend | null): void {
+  pendingWorktreeHomeSend = entry;
+}
+
+export function consumePendingWorktreeHomeSend(activeRootPath: string | null): PendingWorktreeHomeSend | null {
+  const pending = pendingWorktreeHomeSend;
+  pendingWorktreeHomeSend = null;
+  if (!pending || !activeRootPath) return null;
+  const matchesParent = Boolean(pending.parentRoot && arePathsEqual(activeRootPath, pending.parentRoot));
+  const matchesWorktree = Boolean(pending.worktreeRoot && arePathsEqual(activeRootPath, pending.worktreeRoot));
+  return matchesParent || matchesWorktree ? pending : null;
+}

@@ -33,7 +33,7 @@ import type { ProjectIconDialogTarget } from "./ProjectIconDialog";
 import type { CloneLocallyTarget } from "./CloneLocallyDialog";
 import { openProjectCopy } from "./AddProjectForm";
 import { useAddProjectRequest } from "../../state/addProjectRequest";
-import { useAppStore } from "../../state/appStore";
+import { isSupersededRemoteOpenError, useAppStore } from "../../state/appStore";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
 import { COLORS } from "../lanes/laneDesignTokens";
@@ -71,6 +71,7 @@ import {
   FIRST_RUN_PREFERRED_PROJECT_EVENT,
   peekFirstRunPreferredProject,
   queueHomePromptHandoff,
+  setPendingWorktreeHomeSend,
 } from "../../lib/homePromptHandoff";
 import { openStartChatDraft } from "../../lib/workDraft";
 import { arePathsEqual } from "../../lib/pathUtils";
@@ -764,10 +765,35 @@ export function ProjectWelcomePage() {
     return () => window.removeEventListener(FIRST_RUN_PREFERRED_PROJECT_EVENT, syncPreferred);
   }, []);
   const [manualSelection, setManualSelection] = useState<HomePickerSelection | null>(null);
+  const [pendingAddedSelection, setPendingAddedSelection] = useState<HomePickerProjectItem | null>(null);
+  const [composerDraft, setComposerDraft] = useState("");
+  const [composerFiles, setComposerFiles] = useState<File[]>([]);
   const [composerSubmitting, setComposerSubmitting] = useState(false);
   const composerSubmittingRef = useRef(false);
 
+  // Clear optimistic just-added Cloud selection once the account list includes it
+  // (or when the signed-in account changes), so a later removal invalidates it.
+  useEffect(() => {
+    setPendingAddedSelection(null);
+  }, [accountStatus.userId]);
+  useEffect(() => {
+    if (!pendingAddedSelection) return;
+    const match = pickerGroups.allProjectItems.find((item) => item.id === pendingAddedSelection.id);
+    if (match) {
+      setPendingAddedSelection(null);
+      setManualSelection(match);
+    }
+  }, [pendingAddedSelection, pickerGroups.allProjectItems]);
+
+  const handleSelectComposerTarget = useCallback((next: HomePickerSelection) => {
+    setPendingAddedSelection(null);
+    setManualSelection(next);
+  }, []);
+
   const selectedComposerTarget = useMemo<HomePickerSelection | null>(() => {
+    if (pendingAddedSelection) {
+      return pickerGroups.allProjectItems.find((item) => item.id === pendingAddedSelection.id) ?? pendingAddedSelection;
+    }
     if (manualSelection) {
       if (manualSelection.kind === "personal") {
         return showChatWithoutProject ? manualSelection : null;
@@ -777,14 +803,12 @@ export function ProjectWelcomePage() {
       }
       const updated = pickerGroups.allProjectItems.find((item) => item.id === manualSelection.id);
       if (updated) return updated;
-      // Keep a just-added account repo selected while the account project list updates.
-      if (manualSelection.group === "cloud") return manualSelection;
     }
     return defaultHomePickerSelection({
       allProjectItems: pickerGroups.allProjectItems,
       preferredRootPath: preferredFirstRunRoot,
     });
-  }, [manualSelection, pickerGroups.allProjectItems, preferredFirstRunRoot, showChatWithoutProject]);
+  }, [manualSelection, pendingAddedSelection, pickerGroups.allProjectItems, preferredFirstRunRoot, showChatWithoutProject]);
 
   useEffect(() => {
     if (!preferredFirstRunRoot || !selectedComposerTarget || selectedComposerTarget.kind !== "project") return;
@@ -854,6 +878,7 @@ export function ProjectWelcomePage() {
         },
       },
     };
+    setPendingAddedSelection(addedItem);
     setManualSelection(addedItem);
   }, []);
 
@@ -920,7 +945,24 @@ export function ProjectWelcomePage() {
           } else {
             await switchProjectToPath(resolvedRootPath);
           }
-          return finishLocalOpen(resolvedRootPath);
+          const opened = finishLocalOpen(resolvedRootPath);
+          if (!opened) {
+            const wtPrompt = useAppStore.getState().worktreeOpenPrompt;
+            if (wtPrompt) {
+              setPendingWorktreeHomeSend({
+                parentRoot: wtPrompt.inspection.parent?.rootPath ?? null,
+                worktreeRoot: wtPrompt.inspection.worktreeRoot ?? resolvedRootPath,
+                text,
+                modelId,
+                files,
+                onConsumed: () => {
+                  setComposerDraft("");
+                  setComposerFiles([]);
+                },
+              });
+            }
+          }
+          return opened;
         } catch (error) {
           setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open that folder.`));
           return false;
@@ -1056,6 +1098,7 @@ export function ProjectWelcomePage() {
           await switchRemoteProject(targetId, projectId);
           return finishRemoteOpen(targetId);
         } catch (error) {
+          if (isSupersededRemoteOpenError(error)) return false;
           return await fallbackToCloud(plainErrorText(error, `${BRAND.NAME} couldn't open ${target.displayName}.`));
         }
       }
@@ -1067,7 +1110,24 @@ export function ProjectWelcomePage() {
         } else {
           await switchProjectToPath(rp.rootPath);
         }
-        return finishLocalOpen(rp.rootPath);
+        const opened = finishLocalOpen(rp.rootPath);
+        if (!opened) {
+          const wtPrompt = useAppStore.getState().worktreeOpenPrompt;
+          if (wtPrompt) {
+            setPendingWorktreeHomeSend({
+              parentRoot: wtPrompt.inspection.parent?.rootPath ?? null,
+              worktreeRoot: wtPrompt.inspection.worktreeRoot ?? rp.rootPath,
+              text,
+              modelId,
+              files,
+              onConsumed: () => {
+                setComposerDraft("");
+                setComposerFiles([]);
+              },
+            });
+          }
+        }
+        return opened;
       } catch (error) {
         setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open ${target.displayName}.`));
         return false;
@@ -1386,12 +1446,16 @@ export function ProjectWelcomePage() {
                   <HomeComposer
                     groups={pickerGroups}
                     selected={selectedComposerTarget}
-                    onSelectTarget={setManualSelection}
+                    onSelectTarget={handleSelectComposerTarget}
                     webMode={webMode}
                     hasOwnComputer={hasOwnComputer}
                     showChatWithoutProject={showChatWithoutProject}
                     onAddedAccountProject={handleAddedAccountProject}
                     onSubmit={handleHomeComposerSubmit}
+                    draft={composerDraft}
+                    onDraftChange={setComposerDraft}
+                    files={composerFiles}
+                    onFilesChange={setComposerFiles}
                     submitting={composerSubmitting}
                     autoFocus
                   />
@@ -1582,12 +1646,16 @@ export function ProjectWelcomePage() {
                   <HomeComposer
                     groups={pickerGroups}
                     selected={selectedComposerTarget}
-                    onSelectTarget={setManualSelection}
+                    onSelectTarget={handleSelectComposerTarget}
                     webMode={webMode}
                     hasOwnComputer={hasOwnComputer}
                     showChatWithoutProject={showChatWithoutProject}
                     onAddedAccountProject={handleAddedAccountProject}
                     onSubmit={handleHomeComposerSubmit}
+                    draft={composerDraft}
+                    onDraftChange={setComposerDraft}
+                    files={composerFiles}
+                    onFilesChange={setComposerFiles}
                     submitting={composerSubmitting}
                   />
                 </Suspense>
