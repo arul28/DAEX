@@ -67,7 +67,7 @@ type Sources = ReturnType<typeof useNeedsAttention>["sources"];
 
 /** In place of a line's dot while its read is still out. */
 function Pending() {
-  return <CircleNotch size={10} className="animate-spin ade-gen-pending" aria-hidden />;
+  return <CircleNotch size={10} className="motion-safe:animate-spin ade-gen-pending" aria-hidden />;
 }
 
 function CardHead({ icon, title, action, onAction }: { icon: React.ReactNode; title: string; action: string; onAction: () => void }) {
@@ -99,6 +99,8 @@ function YouCard({ sources, onOpen }: { sources: Sources; onOpen: () => void }) 
   }, [daily]);
   const providersRead = sources.status.ai;
   const usageRead = sources.status.usage;
+  // A failed read says so; its last answer is not shown as current.
+  const shownWeek = usageRead === "failed" ? null : week;
   const detected = sources.providers.filter((provider) => provider.runtimeDetected);
   const signedIn = detected.filter((provider) => provider.runtimeAvailable).length;
   const needSignIn = detected.length - signedIn;
@@ -132,10 +134,14 @@ function YouCard({ sources, onOpen }: { sources: Sources; onOpen: () => void }) 
         <div className="ade-gen-meter">
           <div className="ade-gen-meter-label">
             <span>This week</span>
-            <span className="kit-num">{week ? `${formatTokens(week.sum)} tokens` : usageRead === "pending" ? <Pending /> : "—"}</span>
+            <span className="kit-num">
+              {shownWeek
+                ? `${formatTokens(shownWeek.sum)} tokens`
+                : usageRead === "pending" ? <><Pending /> Checking usage…</> : usageRead === "failed" ? "Couldn't check" : "—"}
+            </span>
           </div>
-          {week && week.totals.length >= 2 ? (
-            <UsageSparkline values={week.totals} height={26} label={`Tokens per day this week, ${formatTokens(week.sum)} in all`} />
+          {shownWeek && shownWeek.totals.length >= 2 ? (
+            <UsageSparkline values={shownWeek.totals} height={26} label={`Tokens per day this week, ${formatTokens(shownWeek.sum)} in all`} />
           ) : null}
         </div>
       </div>
@@ -153,8 +159,10 @@ function ThisMachineCard({ sources, onOpen }: { sources: Sources; onOpen: () => 
   const facts = useMachineFacts(thisMachine ? [thisMachine] : [], update.currentVersion || null);
   const name = thisMachineName ?? THIS_MACHINE_NAME;
   const runtime = info?.localRuntime ?? null;
-  const serviceOk = runtime ? runtime.connectionState === "connected" && runtime.runtimeMode === "primary" : null;
-  const level = pressure ? freeSpaceLevel(pressure.freeBytes, pressure.totalBytes) : undefined;
+  // A failed read says so; its last answer is not shown as current.
+  const serviceOk = runtime && infoRead !== "failed" ? runtime.connectionState === "connected" && runtime.runtimeMode === "primary" : null;
+  const shownPressure = diskRead === "failed" ? null : pressure;
+  const level = shownPressure ? freeSpaceLevel(shownPressure.freeBytes, shownPressure.totalBytes) : undefined;
   const fact = thisMachine ? facts.get(thisMachine.machineId) : undefined;
   return (
     <section className="kit-card ade-gen-card">
@@ -185,19 +193,19 @@ function ThisMachineCard({ sources, onOpen }: { sources: Sources; onOpen: () => 
               : infoRead === "pending" ? "Checking service…" : infoRead === "failed" ? "Couldn't check service" : "Background service"}
           </span>
         </div>
-        {pressure && pressure.totalBytes > 0 ? (
+        {shownPressure && shownPressure.totalBytes > 0 ? (
           <div className="ade-gen-meter">
             <div className="ade-gen-meter-label">
               <span>Disk</span>
-              <span className="kit-num">{formatStorageBytes(pressure.freeBytes, info?.platform)} free</span>
+              <span className="kit-num">{formatStorageBytes(shownPressure.freeBytes, info?.platform)} free</span>
             </div>
-            <FreeSpaceMeter freeBytes={pressure.freeBytes} totalBytes={pressure.totalBytes} level={level} />
+            <FreeSpaceMeter freeBytes={shownPressure.freeBytes} totalBytes={shownPressure.totalBytes} level={level} />
           </div>
         ) : diskRead !== "ready" ? (
           <div className="ade-gen-meter">
             <div className="ade-gen-meter-label">
               <span>Disk</span>
-              <span className="kit-num">{diskRead === "pending" ? <Pending /> : "Couldn't check"}</span>
+              <span className="kit-num">{diskRead === "pending" ? <><Pending /> Checking disk…</> : "Couldn't check"}</span>
             </div>
           </div>
         ) : null}

@@ -46519,7 +46519,11 @@ function summarizeProofFiling(
   const title = asString(artifacts[0]?.title) ?? "untitled";
   // The broker's own notes, e.g. a video recorded before this request. The
   // agent has to repeat these to the user, so they travel with the result.
-  const warnings = readProofWarnings(record);
+  const observed = unwrapActionEnvelope(values.observation);
+  // `browser proof` of a capture that came back flat (a hidden tab that drew
+  // nothing): filed as asked, but the caller is told to capture again.
+  const screenshotWarning = isRecord(observed) ? asString(observed.screenshotWarning) : null;
+  const warnings = [...readProofWarnings(record), ...(screenshotWarning ? [screenshotWarning] : [])];
   // `proof capture` / `proof record` name the lane display they used, so the
   // caller can see it was the lane's screen and not the user's.
   const source = isRecord(record.capturedFrom) ? record.capturedFrom : null;
@@ -46532,7 +46536,6 @@ function summarizeProofFiling(
       ].filter(Boolean).join(" ")
     : null;
   // Proof of a page in the user's own browser says so, like every command there.
-  const observed = unwrapActionEnvelope(values.observation);
   const userBrowserTarget = isRecord(observed) ? asString(observed.userBrowserTarget) : null;
   const owner = [
     `lane ${laneId ? shortProofOwnerId(laneId) : "none"}`,

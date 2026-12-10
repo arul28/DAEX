@@ -67,7 +67,12 @@ export type AttentionItem = {
   /** The settings page that holds it. */
   route: string;
   /** ADE's own fix, when there is one. */
-  fix?: { label: string; run: () => Promise<void>; confirm?: string };
+  /**
+   * `refreshes`: the fix is the check itself, so the list is fresh once it
+   * ends; nothing reloads after it. Its run answers "superseded" when a newer
+   * check took over (the copy changed), and throws when the check still failed.
+   */
+  fix?: { label: string; run: () => Promise<void | "superseded">; confirm?: string; refreshes?: boolean };
   /** The project check behind the row, when it is one. */
   projectIssue?: ProjectHealthIssue;
   /**
@@ -236,9 +241,16 @@ function withPendingReads(prev: Reads, keys: readonly ReadKey[]): Reads {
   return { values, status, failed };
 }
 
-function readFailureItem(failed: string[], recheck: () => Promise<void>): AttentionItem[] {
+/** What one load ended with: whether it is still the newest, and the reads that failed in it. */
+export type LoadOutcome = { current: boolean; failed: string[] };
+
+function joinNames(failed: readonly string[]): string {
+  return failed.length === 1 ? failed[0]! : `${failed.slice(0, -1).join(", ")} and ${failed[failed.length - 1]}`;
+}
+
+function readFailureItem(failed: string[], recheck: () => Promise<LoadOutcome>): AttentionItem[] {
   if (failed.length === 0) return [];
-  const names = failed.length === 1 ? failed[0]! : `${failed.slice(0, -1).join(", ")} and ${failed[failed.length - 1]}`;
+  const names = joinNames(failed);
   return [{
     id: "overview-read-failed",
     severity: "warning",
@@ -246,7 +258,15 @@ function readFailureItem(failed: string[], recheck: () => Promise<void>): Attent
     detail: `Couldn't read ${names}, so this list may be missing something.`,
     where: "General",
     route: settingsRouteFor("overview.attention"),
-    fix: { label: "Check again", run: recheck },
+    fix: {
+      label: "Check again",
+      refreshes: true,
+      run: async () => {
+        const outcome = await recheck();
+        if (!outcome.current) return "superseded";
+        if (outcome.failed.length > 0) throw new Error(`Still couldn't check ${joinNames(outcome.failed)}.`);
+      },
+    },
   }];
 }
 
@@ -752,7 +772,7 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
   /** The "still running" timers of the reads out now, cleared when the page closes. */
   const slowTimers = React.useRef(new Set<number>());
 
-  const load = React.useCallback(async (opts: { force?: boolean } = {}) => {
+  const load = React.useCallback(async (opts: { force?: boolean } = {}): Promise<LoadOutcome> => {
     const current = ++request.current;
     const live = () => current === request.current;
     for (const timer of slowTimers.current) window.clearTimeout(timer);
@@ -772,7 +792,8 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
       if (stale.length > 0) setReads((prev) => withPendingReads(prev, stale));
     }
     setCopyKey(githubPin?.key ?? null);
-    const got: Partial<ReadValues> = {};
+    /** The reads that failed or ran out of time in this load; a late answer takes its read back off. */
+    const failedNow = new Map<ReadKey, string>();
     // Each read lands on its own, so a card fills the moment its read answers.
     // Resolves when the read answers, fails, or runs past READ_SLOW_MS; a late
     // answer still lands and clears its "couldn't check".
@@ -785,6 +806,7 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
       return new Promise<void>((done) => {
         const timer = window.setTimeout(() => {
           slowTimers.current.delete(timer);
+          failedNow.set(key, label);
           if (live()) {
             console.warn(`[needs-attention] ${key} read still running after ${READ_SLOW_MS / 1000}s`);
             setReads((prev) => withFailure(prev, key, label));
@@ -795,10 +817,11 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
           .then(read)
           .then(
             (value) => {
-              got[key] = value;
+              failedNow.delete(key);
               if (live()) setReads((prev) => withRead(prev, key, value));
             },
             () => {
+              failedNow.set(key, label);
               if (live()) setReads((prev) => withFailure(prev, key, label));
             },
           )
@@ -843,29 +866,23 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
         ? () => ade.providerInstances.list(undefined, aiPin)
         : null),
     ]);
-    if (!live()) return;
+    if (!live()) return { current: false, failed: [] };
     setLoading(false);
-    setResting(new Set());
-    setBehind(undefined);
     // "Check again" spins until the project check is back too (or out of time).
     void reportRead.then(() => {
       if (live()) setChecking(false);
     });
     // The slow ones, after the list is on screen: they reach the network or
     // spawn a process, and each lands on its own.
-    const machines = got.machines ?? null;
-    void restingCloudItemIds(machines).then((ids) => {
-      if (live() && ids.size > 0) setResting(ids);
-    });
-    // A cloud computer that updates itself never counts as behind.
-    void machinesBehindWithCloud(machines, got.update ?? null).then((item) => {
-      if (live() && item !== undefined) setBehind(item);
-    });
-    void track("mcp", "MCP servers", mcpItems);
-    void track("linear", "Linear", githubPin && window.ade.cto?.getLinearConnectionStatus
-      ? () => window.ade.cto!.getLinearConnectionStatus(githubPin)
-      : null);
-    void track("jira", "Jira", githubPin ? () => window.ade.jira.getConnectionStatus(githubPin) : null);
+    await Promise.all([
+      reportRead,
+      track("mcp", "MCP servers", mcpItems),
+      track("linear", "Linear", githubPin && window.ade.cto?.getLinearConnectionStatus
+        ? () => window.ade.cto!.getLinearConnectionStatus(githubPin)
+        : null),
+      track("jira", "Jira", githubPin ? () => window.ade.jira.getConnectionStatus(githubPin) : null),
+    ]);
+    return { current: live(), failed: [...failedNow.values()] };
     // The pins are read from the ref; the keys restart the read when a copy changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasProject, projectKey, connectionsKey, providersKey]);
@@ -873,6 +890,27 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
   React.useEffect(() => {
     void load();
   }, [load]);
+
+  // The cloud follow-ups read the machine snapshot on screen, again whenever
+  // it (or the update state) changes, also when it lands late; an answer for
+  // a snapshot that has since changed is dropped.
+  const machinesSnapshot = reads.status.machines === "failed" ? null : reads.values.machines;
+  const updateSnapshot = reads.status.update === "failed" ? null : reads.values.update;
+  React.useEffect(() => {
+    let stale = false;
+    setResting(new Set());
+    setBehind(undefined);
+    void restingCloudItemIds(machinesSnapshot).then((ids) => {
+      if (!stale && ids.size > 0) setResting(ids);
+    });
+    // A cloud computer that updates itself never counts as behind.
+    void machinesBehindWithCloud(machinesSnapshot, updateSnapshot).then((item) => {
+      if (!stale && item !== undefined) setBehind(item);
+    });
+    return () => {
+      stale = true;
+    };
+  }, [machinesSnapshot, updateSnapshot]);
 
   // Closing the page: answers still on their way are dropped, and no timer outlives it.
   React.useEffect(() => {
@@ -900,7 +938,11 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
   }), [reads]);
 
   const all = React.useMemo(() => {
-    const { values, status } = reads;
+    const { status } = reads;
+    // A read that failed this time keeps its last answer for the cards, but
+    // the list goes only by what the current check confirmed (or is still
+    // re-reading), and says it couldn't check the rest.
+    const values = Object.fromEntries(READ_KEYS.map((key) => [key, status[key] === "failed" ? null : reads.values[key]])) as ReadValues;
     const scoped = (rows: AttentionItem[]) => rows.map((item) => (copyKey && SCOPED_TO_COPY.has(item.id) ? { ...item, hideScope: copyKey } : item));
     // A provider row reads four answers together; one alone could list a provider you switched off.
     const providerReads: ReadKey[] = ["ai", "projectConfig", "usage", "providerAccounts"];
@@ -911,7 +953,7 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
       ...updateItems(values.update),
       ...pressureItems(values.pressure),
       ...cliItems(values.cli),
-      ...(providersIn ? providerItems(sources.providers, values.projectConfig?.effective.ai, values.usage, values.providerAccounts ?? []) : []),
+      ...(providersIn ? providerItems(connectedProviders(values.ai), values.projectConfig?.effective.ai, values.usage, values.providerAccounts ?? []) : []),
       ...usageItems(values.usage),
       ...scoped(githubItems(values.github)),
       ...machineItems(values.machines, values.update).filter((item) => !resting.has(item.id)),
@@ -924,7 +966,7 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
       : [...rows.filter((item) => item.id !== MACHINES_BEHIND_ITEM_ID), ...(behind ? [behind] : [])];
     const failed = READ_KEYS.flatMap((key) => (reads.failed[key] ? [reads.failed[key]!] : []));
     return sortAttention([...withBehind, ...readFailureItem(failed, () => load({ force: true }))]);
-  }, [behind, copyKey, load, reads, resting, sources.providers]);
+  }, [behind, copyKey, load, reads, resting]);
 
   const [hidden, setHidden] = React.useState<HiddenAttention[]>(readHidden);
   // A hidden row that now reads differently shows again, and its entry goes.
@@ -968,5 +1010,8 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
     return hidden.filter((entry) => present.has(entry.id));
   }, [all, hidden]);
 
-  return { items: visible, hidden: hiddenNow, hide, unhide, sources, loading, checking, reload: load, setReport, projectPin };
+  // Any read still out: an empty list then isn't "nothing needs attention" yet.
+  const pending = READ_KEYS.some((key) => reads.status[key] === "pending");
+
+  return { items: visible, hidden: hiddenNow, hide, unhide, sources, loading, checking, pending, reload: load, setReport, projectPin };
 }

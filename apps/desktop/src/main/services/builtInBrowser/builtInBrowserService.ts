@@ -402,24 +402,32 @@ type ScrollProbeAnswer = {
  * One step of `scroll`'s check, run in the top frame's isolated world.
  *
  * `begin` picks the container a wheel at the point would scroll, the way
- * Chromium chains it: the element under the point, then each ancestor (across
- * shadow roots), the first that can still scroll in the asked direction, and
- * the document last. `check` reports how far it has moved since. `script`
- * scrolls it directly: the fallback for a wheel that moved nothing, which is
- * what a tab with no compositor frames (hidden, never shown) does with it.
+ * Chromium chains it: the element under the point (inside open shadow roots),
+ * then each ancestor in the flat tree (slots, shadow hosts), the first that
+ * can still scroll in the asked direction, and the document last. `check`
+ * reports how far it has moved since. `script` scrolls it directly: the
+ * fallback for a wheel that cannot move it (a tab off screen). `end` forgets
+ * it. Each scroll keys its container by its own `id`, so two scrolls of one
+ * tab that overlap never move each other's container.
  */
-function scrollProbeSource(phase: "begin" | "check" | "script", args: { x: number; y: number; dx: number; dy: number }): string {
+function scrollProbeSource(
+  phase: "begin" | "check" | "script" | "end",
+  args: { id: string; x: number; y: number; dx: number; dy: number },
+): string {
   return `(() => {
   const a = ${JSON.stringify({ phase, ...args })};
-  const g = globalThis;
+  const probes = globalThis.__daexScrollProbes || (globalThis.__daexScrollProbes = new Map());
+  if (a.phase === "end") { probes.delete(a.id); return null; }
   const root = document.scrollingElement || document.documentElement;
   const answer = (found, el) => {
-    const p = g.__daexScrollProbe;
+    const p = probes.get(a.id);
     const label = !el ? null : el === root ? "document"
-      : el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\\s+/)[0] : "");
+      : el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\s+/)[0] : "");
     return { found, label, movedX: el && p ? el.scrollLeft - p.left : 0, movedY: el && p ? el.scrollTop - p.top : 0 };
   };
   if (a.phase === "begin") {
+    // A scroll whose 'end' never ran (its page call failed) must not pile up.
+    if (probes.size > 16) probes.clear();
     const roomY = (el, h) => (a.dy > 0 && el.scrollTop + h < el.scrollHeight - 1) || (a.dy < 0 && el.scrollTop > 0);
     const roomX = (el, w) => (a.dx > 0 && el.scrollLeft + w < el.scrollWidth - 1) || (a.dx < 0 && el.scrollLeft > 0);
     const canScroll = (el) => {
@@ -429,24 +437,31 @@ function scrollProbeSource(phase: "begin" | "check" | "script", args: { x: numbe
         || (/(auto|scroll|overlay)/.test(s.overflowX) && roomX(el, el.clientWidth));
     };
     let target = null;
-    const hit = document.elementFromPoint(a.x, a.y);
+    let hit = document.elementFromPoint(a.x, a.y);
+    // The document answers with the shadow host; the panel under the point
+    // may be inside its (open) shadow root, or one nested in it.
+    for (let depth = 0; hit && hit.shadowRoot && depth < 32; depth += 1) {
+      const inner = hit.shadowRoot.elementFromPoint(a.x, a.y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
     // Over an embedded frame the wheel scrolls inside it, which this document
     // cannot see: report nothing to scroll here, so no fallback moves the outer page.
     if (hit && /^(IFRAME|FRAME|EMBED|OBJECT)$/.test(hit.tagName)) {
-      g.__daexScrollProbe = null;
+      probes.delete(a.id);
       return answer(false, null);
     }
     for (let n = hit; n && n !== document.body && n !== document.documentElement;) {
       if (canScroll(n)) { target = n; break; }
-      const parent = n.parentElement;
       const rootNode = n.getRootNode && n.getRootNode();
-      n = parent || (rootNode && rootNode.host) || null;
+      n = n.assignedSlot || n.parentElement || (rootNode && rootNode.host) || null;
     }
     if (!target && canScroll(root)) target = root;
-    g.__daexScrollProbe = target ? { el: target, top: target.scrollTop, left: target.scrollLeft } : null;
+    if (target) probes.set(a.id, { el: target, top: target.scrollTop, left: target.scrollLeft });
+    else probes.delete(a.id);
     return answer(Boolean(target), target);
   }
-  const p = g.__daexScrollProbe;
+  const p = probes.get(a.id);
   if (!p || !p.el.isConnected) return answer(false, null);
   if (a.phase === "script") p.el.scrollBy({ left: a.dx, top: a.dy, behavior: "instant" });
   return answer(true, p.el);
@@ -7733,55 +7748,70 @@ function createBuiltInBrowserWindowService(args: {
       await noteDemoAction(tab, input, "scroll", {
         point: scrollX != null && scrollY != null ? point : null,
       });
-      const probeArgs = { ...point, dx: deltaX, dy: deltaY };
-      const probe = await runScrollProbe(tab, "begin", probeArgs);
-      // A wheel scrolls on the compositor, and a tab that is not on screen in
-      // the pane (parked for this action, or hidden until it) drops it: the
-      // input is delivered and nothing moves (measured: wheel events reached
-      // the page, the panel moved 0 px). Such a tab with a container to
-      // scroll goes straight to scrolling it directly; a wheel there would
-      // only cost the settle wait.
-      const wheelCanScroll = tabIsAttendedOnScreen(tab.id);
-      if (wheelCanScroll || !probe?.found) {
-        await withTemporaryDebugger(tab.webContents, async () => {
-          await dispatchPageMouseEvent(tab, {
-            type: "mouseWheel",
-            ...point,
-            deltaX,
-            deltaY,
-            button: "none",
-          });
-        });
+      const probeArgs = { id: randomUUID(), ...point, dx: deltaX, dy: deltaY };
+      try {
+        await scrollWithProbe(tab, point, probeArgs);
+      } finally {
+        void runScrollProbe(tab, "end", probeArgs);
       }
-      let outcome = probe;
-      if (probe?.found && !wheelCanScroll) {
-        outcome = await runScrollProbe(tab, "script", probeArgs);
-      } else if (probe?.found) {
-        // Give the wheel a moment to start moving (smooth scrolling
-        // animates), then scroll the same container directly.
-        const deadline = Date.now() + SCROLL_WHEEL_SETTLE_MS;
-        do {
-          outcome = await runScrollProbe(tab, "check", probeArgs);
-          if (!outcome?.found || outcome.movedX !== 0 || outcome.movedY !== 0) break;
-          await delay(SCROLL_WHEEL_POLL_MS);
-        } while (Date.now() < deadline);
-        if (outcome?.found && outcome.movedX === 0 && outcome.movedY === 0) {
-          logger()?.debug("built_in_browser.scroll_wheel_fallback", { tabId: tab.id, container: outcome.label });
-          outcome = await runScrollProbe(tab, "script", probeArgs);
-        }
-      }
-      const effectEntry = actionEffectTrackers.get(tab);
-      if (effectEntry && probe) effectEntry.scroll = { ...(outcome ?? probe), found: probe.found };
       emitStatus();
       return actionResult(tab, input);
     });
   }
 
+  /** The wheel and its container check for one `scroll` (`scrollProbeSource`). */
+  const scrollWithProbe = async (
+    tab: BrowserTabState,
+    point: { x: number; y: number },
+    probeArgs: { id: string; x: number; y: number; dx: number; dy: number },
+  ): Promise<void> => {
+    const deltaX = probeArgs.dx;
+    const deltaY = probeArgs.dy;
+    const probe = await runScrollProbe(tab, "begin", probeArgs);
+    // A wheel scrolls on the compositor, and a tab that is not on screen in
+    // the pane (parked for this action, or hidden until it) drops it: the
+    // input is delivered and nothing moves (measured: wheel events reached
+    // the page, the panel moved 0 px). Such a tab with a container to
+    // scroll goes straight to scrolling it directly; a wheel there would
+    // only cost the settle wait.
+    const wheelCanScroll = tabIsAttendedOnScreen(tab.id);
+    if (wheelCanScroll || !probe?.found) {
+      await withTemporaryDebugger(tab.webContents, async () => {
+        await dispatchPageMouseEvent(tab, {
+          type: "mouseWheel",
+          ...point,
+          deltaX,
+          deltaY,
+          button: "none",
+        });
+      });
+    }
+    let outcome = probe;
+    if (probe?.found && !wheelCanScroll) {
+      outcome = await runScrollProbe(tab, "script", probeArgs);
+    } else if (probe?.found) {
+      // Give the wheel a moment to start moving (smooth scrolling
+      // animates), then scroll the same container directly.
+      const deadline = Date.now() + SCROLL_WHEEL_SETTLE_MS;
+      do {
+        outcome = await runScrollProbe(tab, "check", probeArgs);
+        if (!outcome?.found || outcome.movedX !== 0 || outcome.movedY !== 0) break;
+        await delay(SCROLL_WHEEL_POLL_MS);
+      } while (Date.now() < deadline);
+      if (outcome?.found && outcome.movedX === 0 && outcome.movedY === 0) {
+        logger()?.debug("built_in_browser.scroll_wheel_fallback", { tabId: tab.id, container: outcome.label });
+        outcome = await runScrollProbe(tab, "script", probeArgs);
+      }
+    }
+    const effectEntry = actionEffectTrackers.get(tab);
+    if (effectEntry && probe) effectEntry.scroll = { ...(outcome ?? probe), found: probe.found };
+  };
+
   /** One step of `scroll`'s container check; null when the page could not run it (mid-navigation, crashed). */
   const runScrollProbe = async (
     tab: BrowserTabState,
-    phase: "begin" | "check" | "script",
-    args: { x: number; y: number; dx: number; dy: number },
+    phase: "begin" | "check" | "script" | "end",
+    args: { id: string; x: number; y: number; dx: number; dy: number },
   ): Promise<ScrollProbeAnswer | null> => {
     if (tab.webContents.isDestroyed()) return null;
     try {

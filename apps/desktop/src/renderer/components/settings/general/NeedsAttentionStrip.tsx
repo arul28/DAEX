@@ -180,9 +180,13 @@ export function NeedsAttentionStrip({
     }
     setFixingId(item.id);
     try {
-      await fix.run();
+      const outcome = await fix.run();
+      // A newer check took over (the copy changed): it reports for itself.
+      if (outcome === "superseded") return;
       showToast({ tone: "success", title: `${fix.label}: done` });
-      void attention.reload();
+      // A check that is itself the refresh leaves nothing to reload; a reload
+      // here would supersede its forced reads before they land.
+      if (!fix.refreshes) void attention.reload();
     } catch (err) {
       showToast({ tone: "error", title: `Couldn't ${fix.label.toLowerCase()}`, message: plainErrorText(err, `${BRAND.NAME} couldn't finish that fix.`) });
     } finally {
@@ -190,13 +194,14 @@ export function NeedsAttentionStrip({
     }
   };
 
-  // The project check lands on its own: until it does, an empty list isn't "nothing".
-  const projectChecking = hasProject && attention.sources.status.report === "pending";
-  const spinning = loading || (projectChecking && items.length === 0);
-  const title = loading
+  // Reads land on their own: while any is out, an empty list isn't "nothing"
+  // (what was found so far still shows).
+  const stillChecking = attention.pending && items.length === 0;
+  const spinning = loading || stillChecking;
+  const title = loading || stillChecking
     ? "Checking…"
     : items.length === 0
-      ? projectChecking ? "Checking this project…" : "Nothing needs attention"
+      ? "Nothing needs attention"
       : needs.length > 0
         ? `${pluralCount(needs.length, "thing needs", "things need")} attention`
         : pluralCount(notes.length, "note");
@@ -240,7 +245,7 @@ export function NeedsAttentionStrip({
           disabled={!expandable}
           onClick={() => setOpen((value) => !value)}
         >
-          {spinning ? <CircleNotch size={13} className="animate-spin" aria-hidden /> : <span className="kit-dot" data-state={worst === "note" ? undefined : worst} aria-hidden />}
+          {spinning ? <CircleNotch size={13} className="motion-safe:animate-spin" aria-hidden /> : <span className="kit-dot" data-state={worst === "note" ? undefined : worst} aria-hidden />}
           <span className="ade-gen-attn-title">{title}</span>
           {subtitle ? <span className="ade-gen-attn-sub">· {subtitle}</span> : null}
           {expandable && !open ? (

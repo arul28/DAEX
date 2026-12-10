@@ -77,19 +77,36 @@ export function formatCloudMemoryKillNotice(kill: CloudMemoryKillReport): string
  */
 export function cloudMemoryKillResizeHint(totalGb: number): string {
   const size = cloudTierWithMoreMemory(totalGb);
-  if (!size) return "This is already the biggest size: use less memory (fewer parallel jobs), and tell the person if the check still can't run.";
+  if (!size) return "This is already the biggest size: use less memory (fewer parallel jobs) and tell the person.";
   return `Don't narrow the check or work around it: run \`${BRAND.CLI} cloud resize --request --size ${size} --reason "<what ran out of memory>"\` so the person can choose a bigger size.`;
 }
 
+const SIGKILL_TEXT = [/\b(?:exit(?:ed with)? (?:code|status)|code)[\s:=]*137\b/i, /^Killed\s*$|\s\d+\s+Killed\s/m];
+
 /**
- * Whether a shell command's output says the command was SIGKILLed: exit code
- * 137 (128 + 9), or the shell's "Killed" job line. On a cloud computer that
- * is the memory guard or the kernel's out-of-memory killer.
+ * Whether a shell tool result shows its command was SIGKILLed: exit code 137
+ * (128 + 9) or the shell's "Killed" job line in its own stdout or stderr,
+ * read before any JSON encoding (which would escape the line breaks). Only a
+ * failed result counts (`failed`: the tool call failed; or a non-zero exit or
+ * failed status in the result), so a command that merely prints such text
+ * never matches. Not proof of memory: a timeout SIGKILLs too, so callers also
+ * need the memory guard's report.
  */
-export function shellOutputLooksMemoryKilled(output: string): boolean {
-  if (!output) return false;
-  return /\b(?:exit(?:ed with)? (?:code|status)|code)[\s:=]*137\b/i.test(output)
-    || /^Killed\s*$|\s\d+\s+Killed\s/m.test(output);
+export function shellResultLooksKilled(result: unknown, failed: boolean): boolean {
+  const texts: string[] = [];
+  let failedHere = failed;
+  if (typeof result === "string") {
+    texts.push(result);
+  } else if (result && typeof result === "object") {
+    const fields = result as Record<string, unknown>;
+    for (const key of ["stderr", "stdout", "output", "error"]) {
+      const value = fields[key];
+      if (typeof value === "string") texts.push(value);
+    }
+    const code = fields.exitCode ?? fields.exit_code;
+    if ((typeof code === "number" && code !== 0) || fields.status === "failed" || fields.status === "killed") failedHere = true;
+  }
+  return failedHere && texts.some((text) => SIGKILL_TEXT.some((pattern) => pattern.test(text)));
 }
 
 /** What an agent reads mid-turn when one of its shell commands was killed for memory (the Claude tool hook). */

@@ -206,6 +206,17 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["sed '1a text' a.ts", false],
     ["sed ':a;N;ba' a.ts", false],
     ["sed", false],
+    // POSIXLY_CORRECT makes the first operand the script: `w out` runs, not the `-e p` after it.
+    ["sed 'w out' -e p in", false],
+    ["sed '1p' -n in", false],
+    ["sed -n '1p' in other", true],
+    // GNU strings expands `@file` into arguments; Sysinternals `-s` recurses into folders.
+    ["strings @args.txt", false],
+    ["strings -- @.daex/secrets/args", false],
+    ["strings -s .", false],
+    ["strings -as .", false],
+    ["strings /s .", false],
+    ["strings -n 8 build/app.bin", true],
     ["echo \"unterminated", false],
     ["", false],
   ])("%j is read-only: %s", (command, readOnly) => {

@@ -679,12 +679,29 @@ function sedScriptIsReadOnly(script: string): boolean {
   return true;
 }
 
+/**
+ * `strings` reads the files it is given, but GNU's reads `@file` as more
+ * arguments (a path into the data folder the literal-path guard never sees),
+ * and Sysinternals' `-s` (Windows) walks every folder under the one named, the
+ * data folder among them: both are refused, `-s` in any short cluster (`-as`)
+ * or as `/s`.
+ */
+function stringsCommandIsReadOnly(args: string[]): boolean {
+  return !args.some((word) => word.startsWith("@")
+    || (/^-[^-]/.test(word) && /s/i.test(word.slice(1)))
+    || /^\/s$/i.test(word));
+}
+
 /** sed with only reading options and a script that only reads (`sed -n '1,50p' file`). */
 function sedCommandIsReadOnly(args: string[]): boolean {
   const scripts: string[] = [];
   const positionals: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const word = args[index]!;
+    // GNU sed moves options after a file to the front, but under POSIXLY_CORRECT the first
+    // word that is not an option is the script (`sed 'w out' -e p in` runs `w out`): with an
+    // option after it, which word is the script depends on that setting, so it is refused.
+    if (positionals.length > 0 && word.startsWith("-") && word.length > 1) return false;
     if (word === "--") {
       positionals.push(...args.slice(index + 1));
       break;
@@ -779,6 +796,7 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   if (program === "uniq") return args.filter((word) => !word.startsWith("-")).length <= 1;
   if (program === "sort") return !args.some((word) => SORT_WRITING_OPTIONS.test(word));
   if (program === "sed") return sedCommandIsReadOnly(args);
+  if (program === "strings") return stringsCommandIsReadOnly(args);
   if (READ_ONLY_PROGRAMS.has(program)) return true;
   return dialect === "powershell" && POWERSHELL_READ_ONLY_PROGRAMS.has(program);
 }

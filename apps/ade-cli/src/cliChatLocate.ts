@@ -130,13 +130,9 @@ export function chatIdForLookup(parsed: ParsedCli): string | null {
  * caller is a terminal, which takes no message: refused, naming why.
  */
 export function routedFromForeignChatId(parsed: ParsedCli): ParsedCli {
-  const typed = parsed.command[0]?.toLowerCase() ?? "";
-  if ((CLI_COMMAND_ALIASES[typed] ?? typed) !== "chat") return parsed;
-  const args = parsed.command.slice(1);
-  const sub = firstPositional(args)?.toLowerCase() ?? "";
-  if (!CHAT_ID_SUBCOMMANDS.has(sub)) return parsed;
-  const raw = readValue(args, ["--session", "--session-id"]) ?? firstStandalonePositional(args);
-  if (!raw?.startsWith("remote:")) return parsed;
+  const target = chatTargetArgument(parsed);
+  if (!target?.value.startsWith("remote:")) return parsed;
+  const raw = target.value;
   const foreign = parseForeignCallerSessionId(raw);
   if (!foreign) {
     throw new CliUsageError(`"${raw}" is not a chat id. A chat on another machine is remote:<machine>:<chat id>, or pass the chat id with --machine <name>.`);
@@ -149,15 +145,55 @@ export function routedFromForeignChatId(parsed: ParsedCli): ParsedCli {
   if (machine && machine !== foreign.peerDeviceId) {
     throw new CliUsageError(`${raw} is on machine ${foreign.peerDeviceId}, but --machine names ${machine}. Drop one.`);
   }
-  const bare = foreign.chatSessionId;
-  const command = parsed.command.map((token) => {
-    if (token === raw) return bare;
-    const eq = token.indexOf("=");
-    return eq > 0 && token.slice(eq + 1) === raw && /^--session(-id)?$/.test(token.slice(0, eq))
-      ? `${token.slice(0, eq)}=${bare}`
-      : token;
-  });
+  // Only the argument that names the chat: a message text equal to the id
+  // stays the message.
+  const command = [...parsed.command];
+  command[target.index] = `${target.prefix}${foreign.chatSessionId}`;
   return { command, options: { ...parsed.options, machine: foreign.peerDeviceId } };
+}
+
+/**
+ * Where a chat command's session id is in `parsed.command`, found the way
+ * `buildChatPlan` reads it (the subcommand, then `--session`/`--session-id`,
+ * else the first standalone positional) but by index: `prefix` is
+ * `--session=` for that form, else empty.
+ */
+function chatTargetArgument(parsed: ParsedCli): { index: number; value: string; prefix: string } | null {
+  const typed = parsed.command[0]?.toLowerCase() ?? "";
+  if ((CLI_COMMAND_ALIASES[typed] ?? typed) !== "chat") return null;
+  const rest = parsed.command.slice(1).map((token, at) => ({ token, index: at + 1 }));
+  // `firstPositional`: the subcommand.
+  const subAt = rest.findIndex(({ token }) => token !== "--" && !token.startsWith("-"));
+  if (subAt < 0 || !CHAT_ID_SUBCOMMANDS.has(rest[subAt]!.token.toLowerCase())) return null;
+  rest.splice(subAt, 1);
+  // `readValue(["--session", "--session-id"])`.
+  const names = ["--session", "--session-id"];
+  const flagAt = rest.findIndex(({ token }) => names.some((name) => token === name || token.startsWith(`${name}=`)));
+  if (flagAt >= 0) {
+    const flag = rest[flagAt]!;
+    if (flag.token.includes("=")) {
+      const eq = flag.token.indexOf("=");
+      return { index: flag.index, value: flag.token.slice(eq + 1), prefix: flag.token.slice(0, eq + 1) };
+    }
+    const value = rest[flagAt + 1];
+    return value ? { index: value.index, value: value.token, prefix: "" } : null;
+  }
+  // `firstStandalonePositional`.
+  let skipValue = false;
+  for (const entry of rest) {
+    if (entry.token === "--") return null;
+    if (skipValue) {
+      skipValue = false;
+      continue;
+    }
+    if (entry.token.startsWith("-")) {
+      const flagName = entry.token.includes("=") ? entry.token.slice(0, entry.token.indexOf("=")) : entry.token;
+      skipValue = !entry.token.includes("=") && VALUE_CARRIER_FLAGS.has(flagName);
+      continue;
+    }
+    return { index: entry.index, value: entry.token, prefix: "" };
+  }
+  return null;
 }
 
 type CacheEntry = { machineKey: string; machineName: string; at: number };

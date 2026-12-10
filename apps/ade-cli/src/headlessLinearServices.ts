@@ -1801,10 +1801,11 @@ export function createHeadlessGitHubService(
           message,
           headers: response.headers,
         });
-        // A refusal names the bucket the request spent, even when GitHub's
-        // headers did not, so it does not park the credential's other bucket.
+        // A primary refusal names the bucket the request spent, even when
+        // GitHub's headers did not, so it does not park the credential's other
+        // bucket. A secondary one stays shared (withGithubRateLimitResource).
         const failure = classified.authFailure.kind === "rate_limited"
-          ? { ...classified, rateLimit: withGithubRateLimitResource(classified.rateLimit, rateLimitResource) }
+          ? { ...classified, rateLimit: withGithubRateLimitResource(classified.rateLimit, rateLimitResource, classified.authFailure.message) }
           : classified;
         const { repositoryNotFound, ambiguousRepositoryNotFound } =
           repositoryFallback.classifyFailure(candidate, response.status);
@@ -1856,7 +1857,7 @@ export function createHeadlessGitHubService(
         ? classifyGitHubGraphqlCredentialFailure(data, response.headers)
         : null;
       const graphqlFailure = graphqlClassified?.authFailure.kind === "rate_limited"
-        ? { ...graphqlClassified, rateLimit: withGithubRateLimitResource(graphqlClassified.rateLimit, rateLimitResource) }
+        ? { ...graphqlClassified, rateLimit: withGithubRateLimitResource(graphqlClassified.rateLimit, rateLimitResource, graphqlClassified.message) }
         : graphqlClassified;
       if (graphqlFailure) {
         const { repositoryNotFound } = repositoryFallback.classifyFailure(

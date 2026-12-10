@@ -37,7 +37,7 @@ import { filesMentioningPath, installCommandFor, lockfileKind, timeMachineBacksU
 import { pathKey } from "../../../../../desktop/src/main/services/shared/pathCompare";
 import { readMoveVolume } from "../projectMove/moveVolumes";
 import { BRAND } from "../../../../../desktop/src/shared/brand";
-import { resolveProjectAdeDir } from "../../../../../desktop/src/shared/adeDirNames";
+import { ADE_DIR_NAMES, resolveProjectAdeDir } from "../../../../../desktop/src/shared/adeDirNames";
 
 /**
  * Project health: everything ADE knows can go wrong with a project, checked in
@@ -138,13 +138,12 @@ export function createProjectHealthTurnStateReader(
   };
 }
 
-/** A report this young is the answer to a plain read: no scan. */
-const REPORT_FRESH_MS = 4 * 60_000;
 /**
- * Older than fresh but younger than this, a plain read answers with it and
- * scans again in the background; older still, a plain read waits for a scan.
+ * A report this young is the answer to a plain read: no scan. Older, a plain
+ * read waits for a scan (joining one that is running), so no reader is left
+ * holding an old report while a newer one lands somewhere it never hears of.
  */
-const REPORT_STALE_MAX_MS = 30 * 60_000;
+const REPORT_FRESH_MS = 4 * 60_000;
 /** How long the link check may walk the project before it says it couldn't finish. */
 const HEALTH_SYMLINK_SCAN_MS = 10_000;
 /** The whole budget of the old-path search across the project and its lanes. */
@@ -155,7 +154,7 @@ const HEALTH_MENTIONS_BUDGET_MS = 15_000;
  * still walks them all.
  */
 const HEALTH_SYMLINK_PRUNE = [
-  "node_modules", ".git", ".ade", "dist", "build", "out", "DerivedData", ".next", ".turbo", "target", "Pods", ".gradle",
+  "node_modules", ".git", ...ADE_DIR_NAMES, "dist", "build", "out", "DerivedData", ".next", ".turbo", "target", "Pods", ".gradle",
 ];
 const DAY_MS = 24 * 60 * 60_000;
 /** A git lock file older than this with no git running is a leftover from a crash. */
@@ -550,6 +549,16 @@ function gitOutput(cwd: string, args: string[]): Promise<string | null> {
   });
 }
 
+/** The symlinks git tracks in a checkout (mode 120000), as absolute paths. A checkout git can't read lists none. */
+async function trackedSymlinks(checkoutRoot: string): Promise<string[]> {
+  const out = await gitOutput(checkoutRoot, ["ls-files", "-s", "-z"]);
+  if (!out) return [];
+  return out.split("\0").flatMap((entry) => {
+    const tab = entry.indexOf("\t");
+    return tab > 0 && entry.startsWith("120000 ") ? [path.join(checkoutRoot, entry.slice(tab + 1))] : [];
+  });
+}
+
 async function mapLimit<T, R>(items: T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
   const results: R[] = new Array(items.length);
   let next = 0;
@@ -638,9 +647,11 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
     }
   };
   /** The last finished report, stamped when it finished. */
-  let last: { at: number; report: ProjectHealthReport } | null = null;
-  /** The scan running now. Every read joins it rather than starting another. */
+  let last: { at: number; startedAt: number; report: ProjectHealthReport } | null = null;
+  /** The scan running now. A plain read joins it rather than starting another. */
   let inFlight: { generation: number; report: Promise<ProjectHealthReport> } | null = null;
+  /** The scan forced reads wait for: it starts when the one running now ends. */
+  let queued: Promise<ProjectHealthReport> | null = null;
   /** Bumped by every change (fix, ignore): a scan started before it is not joined or kept. */
   let generation = 0;
   /** This copy of the project: this computer and this folder. A line hide belongs to one copy. */
@@ -727,11 +738,17 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
 
   async function symlinksNamingOldRoot(ctx: Context): Promise<string[]> {
     if (!ctx.previousSpellings.length) return [];
-    const links = await listSymlinks(projectRoot, { prune: HEALTH_SYMLINK_PRUNE, timeoutMs: HEALTH_SYMLINK_SCAN_MS }).catch((error: unknown) => {
-      // Too big to walk in time: the check says it couldn't finish rather than "no links".
-      if (isSymlinkListTimeout(error)) throw new Error(`Stopped after ${HEALTH_SYMLINK_SCAN_MS / 1000} s: too many files to look through.`);
-      return [] as string[];
-    });
+    const [walked, tracked] = await Promise.all([
+      listSymlinks(projectRoot, { prune: HEALTH_SYMLINK_PRUNE, timeoutMs: HEALTH_SYMLINK_SCAN_MS }).catch((error: unknown) => {
+        // Too big to walk in time: the check says it couldn't finish rather than "no links".
+        if (isSymlinkListTimeout(error)) throw new Error(`Stopped after ${HEALTH_SYMLINK_SCAN_MS / 1000} s: too many files to look through.`);
+        return [] as string[];
+      }),
+      // The walk skips folders by name; a link git tracks there (and restored
+      // with its old target) is found from git's own list instead.
+      Promise.all(ctx.checkouts.map((checkout) => trackedSymlinks(checkout.root))).then((lists) => lists.flat()),
+    ]);
+    const links = [...new Set([...walked, ...tracked])];
     return links.filter((link) => {
       try {
         const target = fs.readlinkSync(link);
@@ -1322,13 +1339,13 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
     last = null;
   }
 
-  /** The scan running now if it started after the last change, else a new one. */
-  function scan(): Promise<ProjectHealthReport> {
-    if (inFlight && inFlight.generation === generation) return inFlight.report;
+  function startScan(): Promise<ProjectHealthReport> {
     const startedIn = generation;
+    const startedAt = Date.now();
     const report = buildReport().then((built) => {
-      // Stamped when it finished, so a long scan is not already stale on arrival.
-      if (startedIn === generation) last = { at: Date.now(), report: built };
+      // Stamped when it finished, so a long scan is not already stale on arrival;
+      // an older scan finishing late never replaces a newer one's report.
+      if (startedIn === generation && (!last || startedAt >= last.startedAt)) last = { at: Date.now(), startedAt, report: built };
       return built;
     });
     const entry = { generation: startedIn, report };
@@ -1340,21 +1357,39 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
     return report;
   }
 
+  /** For a plain read: the scan running now if it started after the last change, else a new one. */
+  function scan(): Promise<ProjectHealthReport> {
+    if (queued) return queued;
+    if (inFlight && inFlight.generation === generation) return inFlight.report;
+    return startScan();
+  }
+
   /**
-   * A plain read answers with the last report while it is fresh, and with an
-   * older one (scanning again in the background) up to REPORT_STALE_MAX_MS.
-   * "Check again" (`forceRefresh`) waits for a scan, joining one that is
-   * already running instead of starting a second.
+   * For "Check again" and callers that act on the answer (bulk archive reads
+   * unpushed commits): a scan that starts after this call. One already running
+   * may predate a commit the caller cares about, so it is not joined; the
+   * next scan starts when it ends, and every forced read meanwhile shares that
+   * one, so two at once still cost one scan.
+   */
+  function freshScan(): Promise<ProjectHealthReport> {
+    if (queued) return queued;
+    if (!inFlight || inFlight.generation !== generation) return startScan();
+    const next = inFlight.report.then(() => undefined, () => undefined).then(() => {
+      queued = null;
+      return startScan();
+    });
+    queued = next;
+    return next;
+  }
+
+  /**
+   * A plain read answers with the last report while it is fresh, else waits
+   * for a scan. `forceRefresh` always gets a scan that started after it.
    */
   async function getReport(args: { forceRefresh?: boolean } = {}): Promise<ProjectHealthReport> {
-    if (args.forceRefresh || !last) return scan();
-    const age = Date.now() - last.at;
-    if (age < REPORT_FRESH_MS) return last.report;
-    if (age >= REPORT_STALE_MAX_MS) return scan();
-    scan().catch((error: unknown) => {
-      deps.logger.warn("project_health.background_scan_failed", { error: error instanceof Error ? error.message : String(error) });
-    });
-    return last.report;
+    if (args.forceRefresh) return freshScan();
+    if (last && Date.now() - last.at < REPORT_FRESH_MS) return last.report;
+    return scan();
   }
 
   async function fix(args: { fixId: string }): Promise<ProjectHealthFixResult> {

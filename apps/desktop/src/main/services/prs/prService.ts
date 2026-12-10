@@ -171,7 +171,7 @@ import { isGithubServiceUnavailable } from "../../../shared/githubServiceHealth"
 import { AdeExpectedError, carryExpected, markExpected } from "../../../shared/expectedError";
 import { GITHUB_ORIGIN_UNKNOWN_MESSAGE } from "../../../shared/githubRemote";
 import { isOfflineFetchError } from "../../../shared/sentry/expectedFailure";
-import { githubAuthFailureKindOf, isTransientGithubProbeFailure } from "../github/githubRateLimit";
+import { githubAuthFailureKindOf, isGithubPrimaryRateLimitError, isTransientGithubProbeFailure } from "../github/githubRateLimit";
 import { joinGithubRead, type GithubWatchedRead } from "../github/githubReadWatch";
 import { formatMergeError as formatMergeErrorMessage, shouldAttemptAdminMergeForRestError } from "./resolverUtils";
 import { createPrHeadChangeDetector, formatHeadChangeMessage } from "./prHeadChange";
@@ -6158,7 +6158,7 @@ export function createPrService({
 
   /**
    * Sets a PR's title or text over REST, and over GraphQL `updatePullRequest`
-   * when the REST quota is spent: the two are separate GitHub buckets, so one
+   * when the primary REST quota is spent: the two are separate buckets, so one
    * running out need not block the edit. When the fallback fails as well, the
    * error carries both answers (each names its bucket and reset).
    */
@@ -6174,7 +6174,9 @@ export function createPrService({
       });
       return;
     } catch (restError) {
-      if (!isGithubRateLimitFailure(restError)) throw restError;
+      // Only a spent PRIMARY REST quota: a secondary limit is shared with
+      // GraphQL, so another request there would only be refused too.
+      if (!isGithubRateLimitFailure(restError) || !isGithubPrimaryRateLimitError(restError)) throw restError;
       try {
         const pullRequestId = await fetchPullRequestNodeId(target);
         // Name only the fields being changed: a title-only edit must never

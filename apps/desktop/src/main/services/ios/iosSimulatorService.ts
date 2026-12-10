@@ -751,7 +751,7 @@ const COMPILER_ERROR_LOG_MAX_BYTES = 16 * 1024 * 1024;
  * whole on the brain's loop) and the scan stops at the fifth error; the
  * output kept in memory, only its tail, is the fallback.
  */
-async function firstCompilerErrors(output: string, logPath: string | null): Promise<string[]> {
+async function firstCompilerErrors(output: string, logPath: string | null, logger?: Pick<Logger, "warn">): Promise<string[]> {
   const seen = new Set<string>();
   const errors: string[] = [];
   // True once enough errors are found.
@@ -764,19 +764,25 @@ async function firstCompilerErrors(output: string, logPath: string | null): Prom
   };
   if (logPath) {
     let stream: fs.ReadStream | null = null;
+    let readError: unknown = null;
     try {
       stream = fs.createReadStream(logPath, { encoding: "utf8", end: COMPILER_ERROR_LOG_MAX_BYTES - 1, highWaterMark: 256 * 1024 });
       const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
       // A read error ends the scan with what was found.
-      stream.once("error", () => lines.close());
+      stream.once("error", (error) => {
+        readError ??= error;
+        lines.close();
+      });
       for await (const line of lines) {
         if (take(line)) break;
       }
-    } catch {
-      // The kept output instead.
+    } catch (error) {
+      readError ??= error;
     } finally {
       stream?.destroy();
     }
+    // The kept output is searched instead.
+    if (readError) logger?.warn("ios_simulator.build_log_read_failed", { logPath, error: getErrorMessage(readError) });
     if (errors.length) return errors;
   }
   for (let at = 0; at < output.length;) {
@@ -809,7 +815,7 @@ function xcodebuildLogPath(derivedDataPath: string): string {
   return path.join(dir, `xcodebuild-${new Date().toISOString().replace(/[:.]/g, "-")}.log`);
 }
 
-async function formatXcodeBuildFailure(error: unknown, context: { projectPath: string; scheme: string; deviceName: string }): Promise<Error> {
+async function formatXcodeBuildFailure(error: unknown, context: { projectPath: string; scheme: string; deviceName: string; logger?: Pick<Logger, "warn"> }): Promise<Error> {
   const output = commandFailureOutput(error);
   // Stopped as stuck, not failed: the tail of its output is whatever step was
   // running (often CodeSign), which reads like an error when it is not.
@@ -827,7 +833,7 @@ async function formatXcodeBuildFailure(error: unknown, context: { projectPath: s
     ].filter(Boolean).join("\n"));
   }
   const summary = buildFailureSummary(output);
-  const compilerErrors = await firstCompilerErrors(output, logPath);
+  const compilerErrors = await firstCompilerErrors(output, logPath, context.logger);
   const resultBundle = /Writing error result bundle to\s+([^\n]+\.xcresult)/i.exec(output)?.[1]?.trim() ?? null;
   const schemeMissing = /does not contain a scheme named/i.test(output);
   const nextAction = schemeMissing
@@ -4312,18 +4318,23 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * device was deleted. Read from the full list, unavailable devices
    * included; null when that read fails too.
    */
-  const explainUnavailableDevice = async (udid: string): Promise<string | null> => {
+  const explainUnavailableDevice = async (udid: string, laneOwned = false): Promise<string | null> => {
     if (process.platform !== "darwin" || !cachedCommandExists("xcrun")) return null;
+    // A lane's kept device blocks device-create until it is let go of, so that comes first.
+    const replace = laneOwned
+      ? `run \`${BRAND.CLI} apple device-delete\` (or device-detach) first, then device-create on an installed runtime`
+      : `run \`${BRAND.CLI} apple devices\` and pick or create another`;
     try {
       const { stdout } = await run("xcrun", ["simctl", "list", "devices", "--json"], { timeoutMs: 15_000 });
       const listed = parseSimctlDevices(stdout).get(udid);
-      if (!listed) return `simctl no longer lists it (deleted). Run \`${BRAND.CLI} apple devices\` and pick or create another.`;
+      if (!listed) return `simctl no longer lists it (deleted). To replace it, ${replace}.`;
       if (listed.isAvailable) return null;
       const why = listed.availabilityError ?? "simctl marks it unavailable";
       return /runtime/i.test(why)
-        ? `Its ${listed.runtime} runtime is missing or unavailable (simctl: ${why}). Reinstall that runtime in Xcode > Settings > Components, or create a device on an installed runtime (\`${BRAND.CLI} apple devices\`).`
-        : `simctl: ${why}. Run \`${BRAND.CLI} apple devices\` and pick or create another.`;
-    } catch {
+        ? `Its ${listed.runtime} runtime is missing or unavailable (simctl: ${why}). Reinstall that runtime in Xcode > Settings > Components, or ${replace}.`
+        : `simctl: ${why}. To replace it, ${replace}.`;
+    } catch (error) {
+      args.logger.warn("apple.device_availability_read_failed", { udid, error: getErrorMessage(error) });
       return null;
     }
   };
@@ -4340,7 +4351,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (laneDevice) {
       const owned = devices.find((device) => device.udid === laneDevice.udid);
       if (owned) return owned;
-      const why = await explainUnavailableDevice(laneDevice.udid);
+      const why = await explainUnavailableDevice(laneDevice.udid, true);
       throw markExpected(new Error(why
         ? `Lane ${runtime?.key ?? ""} owns simulator ${laneDevice.name} (${laneDevice.udid}), which is no longer available. ${why}`
         : `Lane ${runtime?.key ?? ""} owns simulator ${laneDevice.name} (${laneDevice.udid}), which is no longer available. Run device-delete and create one again.`), "environment");
@@ -5293,6 +5304,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           projectPath: relativeProjectPath,
           scheme: target.scheme,
           deviceName: device.name,
+          logger: args.logger,
         });
         args.logger.warn("ios_simulator.build.failed", {
           projectPath: relativeProjectPath,

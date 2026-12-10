@@ -1447,7 +1447,7 @@ import { isLaunchProfile, isTrackedCliPermissionMode, piSdkToolPolicyForPermissi
 import { tidyGeneratedTitle } from "../../../shared/titleDelimiters";
 import { codexAppServerApprovalPolicy } from "../../../shared/codexApprovalPolicy";
 import { describeAdeCloudComputer, isAdeCloudComputer, isAdeCloudMac, laneWriteScopeSentence } from "../adeCloud/cloudComputerRules";
-import { buildCloudMemoryKillNote, buildCloudMemoryKillToolContext, formatCloudMemoryKillNotice, shellOutputLooksMemoryKilled, type CloudMemoryKillAnswer, type CloudMemoryKillReport } from "../adeCloud/cloudMemoryKillNotice";
+import { buildCloudMemoryKillNote, buildCloudMemoryKillToolContext, formatCloudMemoryKillNotice, shellResultLooksKilled, type CloudMemoryKillAnswer, type CloudMemoryKillReport } from "../adeCloud/cloudMemoryKillNotice";
 import {
   claudeCodeRefusesBypassHere,
   claudeRootRuleApplies,
@@ -57127,24 +57127,37 @@ export function createAgentChatService(args: {
   const CLOUD_MEMORY_TOOL_HINT_MS = 2 * 60_000;
   const cloudMemoryKillToolHintAt = new Map<string, number>();
 
+  /** How long a killed shell command waits for the memory guard's report, which can land just after the tool result. */
+  const CLOUD_MEMORY_REPORT_WAIT_MS = 1_500;
+
   /**
    * The mid-turn line for a Claude shell tool result on a Linux ADE Cloud
-   * computer whose command was killed for memory: its output says so (exit
-   * 137, "Killed"), or the guard reported a kill for this chat just now.
-   * Null anywhere else, so other computers never see it.
+   * computer when the memory guard reported a kill for this chat just now.
+   * A failed result that shows a SIGKILL (`shellResultLooksKilled`) waits a
+   * moment for that report, since a timeout SIGKILLs too and only the report
+   * says memory. Null anywhere else, so other computers never see it.
    */
-  const takeCloudMemoryKillToolContext = (managed: ManagedChatSession, toolName: string | undefined, output: () => string): string | null => {
+  const takeCloudMemoryKillToolContext = async (
+    managed: ManagedChatSession,
+    toolName: string | undefined,
+    result: unknown,
+    failed: boolean,
+  ): Promise<string | null> => {
     if (toolName !== "Bash" && toolName !== "BashOutput") return null;
     if (!isAdeCloudComputer() || isAdeCloudMac()) return null;
     const sessionId = managed.session.id;
-    const reportedAt = cloudMemoryKillToolHintAt.get(sessionId);
-    const reported = reportedAt != null && Date.now() - reportedAt < CLOUD_MEMORY_TOOL_HINT_MS;
-    // Read only past the cheap guards: every other tool call, and every call
-    // off a Linux cloud computer, never stringifies its output again.
-    const killedHere = shellOutputLooksMemoryKilled(output());
-    if (!reported && !killedHere) return null;
+    const reported = () => {
+      const at = cloudMemoryKillToolHintAt.get(sessionId);
+      return at != null && Date.now() - at < CLOUD_MEMORY_TOOL_HINT_MS;
+    };
+    const killedHere = shellResultLooksKilled(result, failed);
+    if (!reported() && killedHere) {
+      const until = Date.now() + CLOUD_MEMORY_REPORT_WAIT_MS;
+      while (!reported() && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    if (!reported()) return null;
     cloudMemoryKillToolHintAt.delete(sessionId);
-    logger.info("agent_chat.cloud_memory_kill_tool_hint", { sessionId, toolName, guardReported: reported, killedHere });
+    logger.info("agent_chat.cloud_memory_kill_tool_hint", { sessionId, toolName, killedHere });
     return buildCloudMemoryKillToolContext(os.totalmem() / 2 ** 30, killedHere);
   };
 
@@ -57337,7 +57350,7 @@ export function createAgentChatService(args: {
               });
             }
             const memoryKill = input.hook_event_name === "PostToolUse"
-              ? takeCloudMemoryKillToolContext(managed, input.tool_name, () => stringifyClaudeToolOutput(input.tool_response))
+              ? await takeCloudMemoryKillToolContext(managed, input.tool_name, input.tool_response, false)
               : null;
             if (!trimmed && !relay && !memoryKill) return { continue: true };
             return {
@@ -57374,7 +57387,7 @@ export function createAgentChatService(args: {
                 turnId: runtime.activeTurnId ?? undefined,
                 status: input.is_interrupt ? "interrupted" : "failed",
               });
-              const memoryKill = input.is_interrupt ? null : takeCloudMemoryKillToolContext(managed, input.tool_name, () => input.error ?? "");
+              const memoryKill = input.is_interrupt ? null : await takeCloudMemoryKillToolContext(managed, input.tool_name, input.error ?? "", true);
               if (memoryKill) {
                 return {
                   continue: true,

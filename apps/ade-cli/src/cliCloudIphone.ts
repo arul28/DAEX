@@ -595,8 +595,12 @@ export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]
   // that then refuses them: asked first with a status read, which never starts one.
   const controlAction = call.action === "control" ? asString(call.args.action) : null;
   if (controlAction && (CLOUD_PHONE_STATE_ACTIONS as readonly string[]).includes(controlAction)) {
-    const status = await readCloudPhoneStatus(parsed);
-    if (isRecord(status) && status.access === "on" && !brainKnowsControl(status, controlAction)) {
+    // Unread (a dropped link, a slow brain): refused too, since sending it could start a phone an older brain can't use.
+    const status = await readCloudPhoneStatus(parsed).catch(() => null);
+    if (!isRecord(status)) {
+      throw new CliToolError(`Couldn't check this computer's ${BRAND.NAME}, so no phone was started. Try again.`, { verb });
+    }
+    if (status.access === "on" && !brainKnowsControl(status, controlAction)) {
       throw new CliToolError(`This computer runs an older ${BRAND.NAME} that can't keep cloud iPhone states, so no phone was started. Update ${BRAND.NAME}, then try again.`, { verb });
     }
   }
@@ -617,7 +621,7 @@ export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]
   return { output: `${textOf(call, value)}${filed ? `${filed}\n` : ""}`, exitCode: failed ? 1 : 0 };
 }
 
-/** The brain's `cloud_phone.getStatus` (never starts a phone); null when it can't be read. */
+/** The brain's `cloud_phone.getStatus` (never starts a phone); rejects when it can't be read. */
 async function readCloudPhoneStatus(parsed: ParsedCli): Promise<unknown> {
   const options: GlobalOptions = { ...parsed.options, machine: null, allMachines: false, machineProject: null, machineWorkCopy: null, timeoutMs: 20_000 };
   const plan: CliPlan & { kind: "execute" } = {
@@ -627,7 +631,7 @@ async function readCloudPhoneStatus(parsed: ParsedCli): Promise<unknown> {
     needsLiveRuntime: `the ${BRAND.CLOUD_NAME} iPhone`,
     shapeResult: (values) => values.result,
   };
-  return executePlan(plan, options).then(unwrapActionEnvelope).catch(() => null);
+  return executePlan(plan, options).then(unwrapActionEnvelope);
 }
 
 /**
@@ -647,7 +651,8 @@ function brainKnowsControl(status: Record<string, unknown>, action: string): boo
  */
 export async function cloudIphoneHelpTail(parsed: ParsedCli): Promise<string> {
   const verbs = `On the ${BRAND.CLOUD_NAME} iPhone (this chat's device), daex apple takes: ${[...Object.keys(VERBS), SHOW_VERB].join(", ")}.\n`;
-  const status = await readCloudPhoneStatus(parsed);
+  // Help never fails on a status it can't read: it leaves the abilities out.
+  const status = await readCloudPhoneStatus(parsed).catch(() => null);
   const running = isRecord(status) && isRecord(status.phone) && status.phone.state !== "ended";
   return `\n${verbs}${isRecord(status) && status.access === "on" ? cloudPhoneAbilityLines(status, running) : ""}`;
 }
