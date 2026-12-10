@@ -8,7 +8,13 @@ const { ipcHandlers, ipcListeners, removedChannels, removedListeners, windowPlan
   ipcListeners: new Map<string, Set<(event: unknown, payload?: unknown) => void>>(),
   removedChannels: [] as string[],
   removedListeners: [] as string[],
-  windowPlans: [] as Array<(ctx: { webContentsId: number; runId: string; mode: string; url: string }) => Promise<void>>,
+  windowPlans: [] as Array<(ctx: {
+    webContentsId: number;
+    runId: string;
+    mode: string;
+    url: string;
+    webPreferences?: Record<string, unknown>;
+  }) => Promise<void>>,
 }));
 
 vi.mock("electron", () => {
@@ -22,9 +28,11 @@ vi.mock("electron", () => {
     };
     private destroyed = false;
     private readonly args: string[];
+    private readonly webPreferences: Record<string, unknown>;
 
-    constructor(opts: { webPreferences?: { additionalArguments?: string[] } } = {}) {
+    constructor(opts: { webPreferences?: Record<string, unknown> & { additionalArguments?: string[] } } = {}) {
       const id = nextWebContentsId++;
+      this.webPreferences = opts.webPreferences ?? {};
       this.args = opts.webPreferences?.additionalArguments ?? [];
       this.webContents = {
         id,
@@ -44,6 +52,7 @@ vi.mock("electron", () => {
           mode: modeArg.split("=")[1] ?? "",
           runId: runArg.split("=")[1] ?? "",
           url,
+          webPreferences: this.webPreferences,
         });
       }
     }
@@ -265,8 +274,18 @@ describe("executeElectronOriginStorageTransfer", () => {
     let rejectedUnauthorized = false;
 
     windowPlans.push(
-      async ({ webContentsId, runId, mode }) => {
+      async ({ webContentsId, runId, mode, webPreferences }) => {
         expect(mode).toBe("export");
+        // Required so legacy `file://` localStorage stays readable with
+        // `GrantFileProtocolExtraPrivileges: false` while keeping sandbox/isolation locked.
+        expect(webPreferences).toMatchObject({
+          contextIsolation: true,
+          sandbox: true,
+          nodeIntegration: false,
+          webSecurity: false,
+          allowRunningInsecureContent: false,
+          webviewTag: false,
+        });
         const ch = originMigrateChannels(runId);
         // Any foreign webContents.id must be refused on migration IPC channels.
         try {
@@ -293,8 +312,16 @@ describe("executeElectronOriginStorageTransfer", () => {
           indexedDbRecords: 1,
         });
       },
-      async ({ webContentsId, runId, mode }) => {
+      async ({ webContentsId, runId, mode, webPreferences }) => {
         expect(mode).toBe("import");
+        expect(webPreferences).toMatchObject({
+          contextIsolation: true,
+          sandbox: true,
+          nodeIntegration: false,
+          webSecurity: true,
+          allowRunningInsecureContent: false,
+          webviewTag: false,
+        });
         const ch = originMigrateChannels(runId);
         const authorized = { sender: { id: webContentsId } };
         received.plan = ipcHandlers.get(ch.importGetPlan)?.(authorized) as OriginMigrateImportPlan;

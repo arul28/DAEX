@@ -544,10 +544,11 @@ function resolveElectronFuseTargetPath(context, platform, appBundlePath) {
  *   seal the immutable shell (`app.asar`) against tampering.
  * - `EnableNodeOptionsEnvironmentVariable: false` + `EnableNodeCliInspectArguments: false`
  *   block `NODE_OPTIONS` and `--inspect` injection into packaged Electron binaries.
- * - `GrantFileProtocolExtraPrivileges: false` locks down `file://` now that
- *   `daex-ui://app/` is live; the hidden `file://.../origin-migrate.html`
- *   migration window operates strictly on its own origin with zero extra
- *   `file://` privileges needed.
+ * - `GrantFileProtocolExtraPrivileges: false` locks down `file://` globally now
+ *   that `daex-ui://app/` is live; the short-lived, hidden, sandboxed
+ *   `file://.../origin-migrate.html` export window (`Content-Security-Policy:
+ *   default-src 'none'`) uses `webSecurity: false` strictly during one-time
+ *   legacy storage export so Chromium keeps `file://` `localStorage` readable.
  * - `resetAdHocDarwinSignature: false` leaves macOS signing/notarization to
  *   electron-builder and `after-sign-notarize.cjs`.
  */

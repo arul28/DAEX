@@ -218,10 +218,13 @@ Beta is an update track of the normal install, not a separate app: same
     `DAEX Brain`), `EnableEmbeddedAsarIntegrityValidation: true`,
     `OnlyLoadAppFromAsar: true`, `EnableNodeOptionsEnvironmentVariable: false`,
     `EnableNodeCliInspectArguments: false`, and
-    `GrantFileProtocolExtraPrivileges: false` (locked down now that
-    `daex-ui://app/` is live; the hidden `file://.../origin-migrate.html`
-    window operates strictly on its own origin with zero extra `file://`
-    privileges).
+    `GrantFileProtocolExtraPrivileges: false` (locked down globally now that
+    `daex-ui://app/` is live; `legacyOriginMigration.ts`'s short-lived, hidden,
+    sandboxed `file://.../origin-migrate.html` export window — static HTML with
+    `Content-Security-Policy: default-src 'none'` — uses `webSecurity: false`
+    solely for one-time legacy `localStorage`/IndexedDB export while the
+    `daex-ui://app/` import window and every other window keep
+    `webSecurity: true`).
   - **App-agnostic signed-layer SDK core**
     (`apps/desktop/src/main/services/shared/layers/`, Node built-ins only):
     - `layerVerifier.ts`: verifies detached Ed25519 signatures over raw

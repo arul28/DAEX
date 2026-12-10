@@ -290,6 +290,14 @@ function createMigrationHiddenWindow(args: {
   runId: string;
   allowedUrl: string;
 }): BrowserWindow {
+  // With the `GrantFileProtocolExtraPrivileges` Electron fuse disabled, Chromium
+  // treats `file://` pages as an opaque ("null") origin under `webSecurity: true`,
+  // causing `window.localStorage` to throw `SecurityError` during one-time legacy
+  // export. Disable `webSecurity` strictly on the short-lived, hidden, sandboxed
+  // `file://.../origin-migrate.html` export window (static HTML with
+  // `Content-Security-Policy: default-src 'none'`, navigation locked to
+  // `allowedUrl`, popups and webviews denied) so it can read legacy `file://`
+  // `localStorage` + IndexedDB; keep `webSecurity: true` for `daex-ui://app/`.
   const win = new BrowserWindow({
     width: 1,
     height: 1,
@@ -302,6 +310,8 @@ function createMigrationHiddenWindow(args: {
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
+      webSecurity: args.mode !== "export",
+      allowRunningInsecureContent: false,
       webviewTag: false,
       spellcheck: false,
       backgroundThrottling: false,
