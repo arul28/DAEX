@@ -43,15 +43,6 @@ function readHeadWithinRoot(rootPath: string, filePath: string): Buffer | null {
 }
 
 /**
- * The attachments OpenCode gets as file parts, which its server reads and
- * sends to the model, and the path hints for the media it does not get. A
- * media file goes as a file part only when the model lists its kind in
- * `mediaInput` (absent: OpenCode was never asked, so OpenCode decides), it
- * fits the per-file and per-message limits, and its first bytes are that kind.
- * Audio and video never go as a file part (`OPENCODE_DROPS_MEDIA`).
- * A reference-only attachment gets no file part; its path hint is the caller's.
- */
-/**
  * OpenCode's server drops an audio or video file part before the request,
  * with no note to the model, whatever the model lists: checked on the pinned
  * 2.4.3 on 2026-12-10 through `session.prompt` for the openai-compatible,
@@ -60,6 +51,15 @@ function readHeadWithinRoot(rootPath: string, filePath: string): Buffer | null {
  */
 const OPENCODE_DROPS_MEDIA: ReadonlySet<AttachmentMediaKind> = new Set(["audio", "video"]);
 
+/**
+ * The attachments OpenCode gets as file parts, which its server reads and
+ * sends to the model, and the path hints for the media it does not get. A
+ * media file goes as a file part only when the model lists its kind in
+ * `mediaInput` (absent: OpenCode was never asked, so OpenCode decides), it
+ * fits the per-file and per-message limits, and its first bytes are that kind.
+ * Audio and video never go as a file part (`OPENCODE_DROPS_MEDIA`).
+ * A reference-only attachment gets no file part; its path hint is the caller's.
+ */
 export function openCodeMediaFiles(args: {
   attachments: readonly RoutedAttachment[];
   mediaInput: readonly AttachmentMediaKind[] | undefined;

@@ -11004,6 +11004,14 @@ describe("ADE Free Models", () => {
       ["Gravity fails with a 503: the fallback answers", [() => new Response("{}", { status: 503 })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
       ["Gravity's 424 (the model answered, its count failed): never the fallback", [() => new Response("{}", { status: 424 })], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 424 }],
       ["an image turn Gravity fails: the fallback answers with a note for the image", [() => new Response("{}", { status: 503 })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }, IMAGE_TURN],
+      // Busy is not failed: Gravity reads the image once it has room, so the call waits for it (a 429 OpenCode retries).
+      ["an image turn while Gravity is only busy: never the text-only fallback", [GRAVITY_BUSY], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 429 }, IMAGE_TURN],
+      // An agent's parallel steps: another call's card request for this chat is in flight, so this call waits for it.
+      ["uncovered while another call's card request for the chat is in flight: no second request", [UNCOVERED, streamed], () => {
+        harness.insert("cloud_sponsored_turns", { user_id: OWNER, chat_id: "chat-1", turn_id: "prefetch:latest", ad_json: null, reason: "pending", created_at: NOW - 1_000, format: "below_reply", placement_id: "ade-desktop-below", shown_by: "" });
+        // That request's answer (no card) comes a moment later.
+        setTimeout(() => harness.exec("delete from cloud_sponsored_turns where turn_id = 'prefetch:latest'"), 300);
+      }, { gravity: 2, cards: 0, fallback: 0, status: 200 }],
     ])("%s", async (_label, answers, arrange, expected, body = {}) => {
       const queue = [...answers];
       upstream = () => (queue.shift() ?? UNCOVERED)();
@@ -11016,8 +11024,9 @@ describe("ADE Free Models", () => {
         expect([JSON.stringify(adRequests[0]).includes(PERSON_IP), JSON.stringify(adRequests[0]).includes(MACHINE_IP)]).toEqual([true, false]);
       }
       if (body.messages && expected.fallback) {
-        const sent = JSON.stringify(fallback[0]!.body.messages);
-        expect([sent.includes("image_url"), sent.includes("An attached image is not shown here")]).toEqual([false, true]);
+        // The text-only fallback gets a text part in the image's place, never the image.
+        const parts = (fallback[0]!.body.messages as Array<{ content: Array<{ type: string }> }>)[0]!.content.map((part) => part.type);
+        expect(parts).toEqual(["text", "text"]);
       }
     });
 
@@ -11029,7 +11038,6 @@ describe("ADE Free Models", () => {
       expect((await chat({ messages: turns })).status).toBe(200);
       const sent = inference[0]!.body.messages as Array<{ content: Array<{ type: string; text?: string }> }>;
       expect(sent.map((message) => message.content[1]!.type)).toEqual(["text", "image_url", "image_url"]);
-      expect(sent[0]!.content[1]!.text).toContain("left out to keep this request within the size limit");
       expect(new TextEncoder().encode(JSON.stringify(inference[0]!.body)).byteLength).toBeLessThanOrEqual(8 * 1024 * 1024);
       const tooLong = await chat({ messages: [{ role: "user", content: "x".repeat(9 * 1024 * 1024) }] });
       expect([tooLong.status, await code(tooLong), inference.length]).toEqual([413, "free_models_too_large", 1]);

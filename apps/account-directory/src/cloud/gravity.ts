@@ -464,6 +464,8 @@ export function readDevice(value: unknown): CloudSponsoredDevice | null {
 }
 
 const IOS_APP_USER_AGENT = new RegExp(String.raw`^${PRODUCT_NAME_PATTERN}-iOS\/`);
+/** A DAEX desktop app's own user agent (`DAEX/1.2.3`, `ADE/` before the rename). */
+const DESKTOP_APP_USER_AGENT = new RegExp(String.raw`^(?:${PRODUCT_NAME_PATTERN})\/`);
 
 /**
  * The account's hashed email for Gravity, when this device may send it. The
@@ -1620,15 +1622,18 @@ export type GravityAsk = {
   /**
    * Which request this is, for the owner's counts, each in its own columns so the reply's fill rates and the
    * formats' A/B test hold only the turn's first requests: `reply`, a turn's first; `retry`, its second
-   * (`claimRetry`); `card`, a timed or routed card (its request counted as `card_request` when reserved).
+   * (`claimRetry`); `card`, a timed or routed card (its request counted as `card_request` when reserved);
+   * `cover`, the server's own request for an uncovered DAEX Free Models call (`askFreeModelCoverage`).
    */
-  kind: "reply" | "retry" | "card";
+  kind: "reply" | "retry" | "card" | "cover";
 };
 
 /** The owner's counts when a request goes (`request`) and when it got a card (`fill`). */
 function askCounts(ask: Pick<GravityAsk, "kind" | "format" | "freeModel">): { request: string[]; fill: string[] } {
   const { kind, format, freeModel } = ask;
   if (kind === "card") return { request: [], fill: ["card_fill"] };
+  // A DAEX Free Models cover request (`askFreeModelCoverage`) has its own counts.
+  if (kind === "cover") return { request: [], fill: [] };
   if (kind === "retry") return { request: [`ad_retry:${format}`], fill: ["ad_retry_fill", `ad_retry_fill:${format}`] };
   return { request: [`ad_request:${format}`], fill: ["ad_fill", `ad_fill:${format}`, ...(freeModel ? ["fm_ad_fill"] : [])] };
 }
@@ -1714,17 +1719,26 @@ async function askGravity(env: GravityEnv, request: Request, ask: GravityAsk, no
 /** The day's own count of the server's coverage requests (`askFreeModelCoverage`): never a reply's. */
 const FREE_MODEL_COVER_DAILY: DailyRequest = { kind: "fm_cover_request", limit: ACCOUNT_DAILY_FREE_MODEL_ADS / 2 };
 
-/** The person watching a DAEX Free Models chat, as `/cloud/free-models/seen` last recorded them. */
-export type FreeModelWatcher = { ip: string; ua: string | null; os: string | null; tracking: string | null };
+/** The person watching a DAEX Free Models chat, as `/cloud/free-models/seen` (or a launch) last recorded them. */
+type FreeModelWatcher = { ip: string; ua: string | null; os: string | null; tracking: string | null };
+
+/**
+ * A user agent Gravity may see for the watcher: a browser's, or a DAEX app's. A launch's stand-in record
+ * holds the launching process's own (`node`), which reads as a bot: none is sent then.
+ */
+const watcherUa = (ua: string | null): string | null =>
+  ua && (/Mozilla\//.test(ua) || IOS_APP_USER_AGENT.test(ua) || DESKTOP_APP_USER_AGENT.test(ua)) ? ua : null;
 
 /**
  * A DAEX Free Models call that Gravity refused as uncovered (`gravity_turn_uncovered`): no recent card request
  * in the chat's session covers it. This happens to a turn that no app asked a card for: a launch's first
  * message, a message from the CLI, an agent or a schedule, or a run longer than one card request covers. The
  * server then asks Gravity for a card itself, under the chat's session, with the address and device of the
- * person who watches the chat. A card it gets is kept as the chat's `prefetch:latest`, so the next reply's
- * end shows it. This never starts the no-cards meter over: only a person's app does that. True when Gravity
- * answered the request (a card or none), which covers the call.
+ * person who watches the chat. A card it gets waits as the chat's `prefetch:latest`, so the next reply's end
+ * shows it, backing what that reply's own request verifies. This never starts the no-cards meter over: only a
+ * person's app does that. The waiting card's claim is the chat's lock: a call that finds another request's
+ * claim in flight (an agent's parallel steps) waits for that request instead of asking again. True when
+ * Gravity answered a request for the chat (a card or none), which covers the call.
  */
 export async function askFreeModelCoverage(
   env: GravityEnv,
@@ -1733,45 +1747,64 @@ export async function askFreeModelCoverage(
   waitUntil?: CloudWaitUntil,
 ): Promise<boolean> {
   const { userId, chatId, watcher, live } = input;
-  if (!(await reserveRequest(env, now, userId, FREE_MODEL_COVER_DAILY, live))) return false;
   const os = CLOUD_SPONSORED_OSES.find((entry) => entry === watcher.os) ?? "other";
   const device: CloudSponsoredDevice = {
     type: os === "ios" || os === "android" ? "mobile" : "desktop",
     os,
     osVersion: null,
-    ua: watcher.ua,
+    ua: watcherUa(watcher.ua),
     tracking: CLOUD_SPONSORED_TRACKING.find((entry) => entry === watcher.tracking) ?? null,
   };
   const format = await sponsoredFormatOf(env, userId, input.settings, now, false);
   const surface = surfaceOf(null, device);
   const placementId = `ade-${surface}-${PLACEMENTS[format].slug}`;
-  // The watcher's address and user agent, as `askGravity` reads them from a person's own request.
-  const asWatcher = new Request("https://free-models.invalid/", { headers: { "cf-connecting-ip": watcher.ip, ...(watcher.ua ? { "user-agent": watcher.ua } : {}) } });
-  const messages: CloudSponsoredMessage[] = input.text.trim() ? [{ role: "user", content: input.text.trim().slice(0, CLOUD_SPONSORED_MESSAGE_MAX_CHARS) }] : [];
-  // Only one waiting card a chat: a card already kept there stays, and this request keeps nothing.
-  const claimed = await claimTurn(env, userId, chatId, PREFETCH_LATEST_TURN_ID, format, placementId, now);
-  const answer = await askGravity(env, asWatcher, {
-    userId,
-    sessionChatId: chatId,
-    device,
-    emailHash: input.emailHash,
-    messages,
-    format,
-    placementId,
-    renderer: surface === "ios" ? "psp1" : "web1",
-    live,
-    freeModel: true,
-    usage: null,
-    kind: "card",
-  }, now, waitUntil);
-  if (claimed) {
-    const kept = answer?.ad
-      ? await saveTurn(env, userId, chatId, PREFETCH_LATEST_TURN_ID, now, answer, { fromPrefetch: true, prefetchTargets: { instanceId: null, phoneId: null, free: true } })
-      : false;
-    if (!kept) await releaseTurn(env, userId, chatId, PREFETCH_LATEST_TURN_ID, now);
+  // Cut by characters, never inside one.
+  const text = Array.from(input.text.trim()).slice(0, CLOUD_SPONSORED_MESSAGE_MAX_CHARS).join("");
+  // Only a request with the person's text may keep a card (Ads invariant 5); one without still covers the call.
+  const claimed = text ? await claimTurn(env, userId, chatId, PREFETCH_LATEST_TURN_ID, format, placementId, now) : false;
+  if (text && !claimed) {
+    const found = await readTurn(env, userId, chatId, PREFETCH_LATEST_TURN_ID, placementId, format, now);
+    if (found?.state === "pending" && now - found.claimedAt < STALE_CLAIM_MS) {
+      // Covered once that request is answered. Its no-card answer and its failure both let the row go, so the
+      // two look the same here: a failed one costs this call one refused Gravity call before the fallback.
+      await turnWhenAnswered(env, userId, chatId, PREFETCH_LATEST_TURN_ID, placementId, format, now, now + ANSWER_BY_MS);
+      return true;
+    }
   }
-  await countLater(env, now, userId, answer ? ["fm_cover_answered", ...(answer.ad ? ["fm_cover_fill"] : [])] : ["fm_cover_failed"], waitUntil);
-  return answer !== null;
+  let kept = false;
+  try {
+    if (!(await reserveRequest(env, now, userId, FREE_MODEL_COVER_DAILY, live))) return false;
+    // The watcher's address and user agent, as `askGravity` reads them from a person's own request.
+    const asWatcher = new Request("https://free-models.invalid/", { headers: { "cf-connecting-ip": watcher.ip, ...(device.ua ? { "user-agent": device.ua } : {}) } });
+    const answer = await askGravity(env, asWatcher, {
+      userId,
+      sessionChatId: chatId,
+      device,
+      emailHash: input.emailHash,
+      messages: text ? [{ role: "user", content: text }] : [],
+      format,
+      placementId,
+      // Gravity's design only where the apps draw it: never for an inline card.
+      renderer: format === "inline" ? null : surface === "ios" ? "psp1" : "web1",
+      live,
+      freeModel: true,
+      usage: null,
+      kind: "cover",
+    }, now, waitUntil);
+    // No targets kept with it: the reply that shows it backs what its own request verifies (`backCard`).
+    if (claimed && answer?.ad) kept = await saveTurn(env, userId, chatId, PREFETCH_LATEST_TURN_ID, now, answer, { fromPrefetch: true }).catch(keepFailed);
+    await countLater(env, now, userId, answer ? ["fm_cover_answered", ...(answer.ad ? ["fm_cover_fill"] : [])] : ["fm_cover_failed"], waitUntil);
+    return answer !== null;
+  } finally {
+    // A claim that kept no card goes, whatever happened, so no later call waits on it.
+    if (claimed && !kept) await releaseTurn(env, userId, chatId, PREFETCH_LATEST_TURN_ID, now).catch(keepFailed);
+  }
+}
+
+/** A waiting card that couldn't be kept or let go: the call is still covered; the owner hears of it. */
+function keepFailed(error: unknown): false {
+  reportCloudFailure("cloud.free_models.cover_keep_failed", { message: error instanceof Error ? error.message : "unknown" });
+  return false;
 }
 
 /**

@@ -1395,8 +1395,13 @@ the only caller of `inference.trygravity.ai`.
   asks Gravity for a card itself, under the chat's session, with the address
   and device of the person who watches the chat (`cloud_free_model_viewers`),
   and sends the call to Gravity once more. A card it gets is kept as the
-  chat's `prefetch:latest`, so the next reply's end shows it. These requests
-  never start the no-cards meter over, have their own minute
+  chat's `prefetch:latest`, so the next reply's end shows it and backs what
+  that reply's own request verifies. The claim on that row is the chat's
+  lock: a call that finds another call's request in flight (an agent's
+  parallel steps) waits for it instead of asking again. Only the person's
+  own text goes (the first text part of the last user message, never what
+  the agent added), and a launch's stand-in user agent (`node`) never goes.
+  These requests never start the no-cards meter over, have their own minute
   (`free_models_cover`, 6 an account) and day (`fm_cover_request`, 200 an
   account), and count `fm_cover_answered`, `fm_cover_fill` and
   `fm_cover_failed`.
@@ -1407,7 +1412,7 @@ the only caller of `inference.trygravity.ai`.
   to the agent as a path (`mediaInput` in `adeFreeModels.ts`,
   `OPENCODE_DROPS_MEDIA`). OpenCode sends every earlier attachment again with
   each call: a call past Gravity's 8 MiB loses its oldest attachments first,
-  each as a short note (`fitToGravity`); text alone past it is
+  each as a short note (`fitAttachments`); text alone past it is
   `free_models_too_large`. The server reads up to 16 MiB, the desktop relay's
   limit.
 - **Paid fallback** (`freeModelsFallback.ts`, migration `0090`): a call
@@ -1445,9 +1450,10 @@ the only caller of `inference.trygravity.ai`.
   `provider.data_collection: "deny"` (no host that keeps or trains on
   prompts) and a price ceiling per million tokens (`provider.max_price`).
   Only the listed request fields pass (no account identity, no Gravity
-  field); the output limit is the alias's and always sent; text only (tried
-  first, a call with an image or a PDF goes to Gravity; after Gravity, each
-  such part goes as a short text note); at most
+  field); the output limit is the alias's and always sent; text only (a call
+  with an image or a PDF waits for Gravity when tried first or when Gravity
+  is only busy; after Gravity failed it, each such part goes as a short text
+  note); at most
   1 MiB sent. Money, per UTC day in integer micros (`cloud_free_model_spend`):
   every account together (`free_models_fallback_daily_usd`, default $20) and
   one account (`free_models_fallback_account_daily_usd`, default $5). One
