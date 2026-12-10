@@ -394,6 +394,7 @@ import {
 import { buildAiSettingsStatus, getUnavailableAiStatus, isDatabaseClosedError } from "../../../../desktop/src/main/services/ai/aiSettingsStatus";
 import type { createAiIntegrationService } from "../../../../desktop/src/main/services/ai/aiIntegrationService";
 import type { createAgentChatService } from "../../../../desktop/src/main/services/chat/agentChatService";
+import { redactOutgoingChatText } from "../../../../desktop/src/main/utils/redaction";
 import type { createCursorCloudFleetService } from "../../../../desktop/src/main/services/chat/cursorCloudFleetService";
 import type { CloudAgentsService } from "../../../../desktop/src/main/services/chat/cloudAgentsService";
 import { resolveSmartLinkImage, resolveSmartLinkPreview } from "../../../../desktop/src/main/services/chat/smartLinkPreviewService";
@@ -6105,6 +6106,13 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       ? agentChatService.getSubagentTranscript(parsed, context.signal)
       : agentChatService.getSubagentTranscript(parsed);
   });
+  // A chat's team board (`shared/types/teamBoard.ts`): read-only, and what the
+  // agents wrote is masked on the way out as the action registry does.
+  register("chat.getTeamBoard", { viewerAllowed: true, queueable: false }, async (payload) =>
+    redactOutgoingChatText(await requireService(args.agentChatService, "Agent chat service not available.").getTeamBoard({
+      sessionId: requireString(payload.sessionId, "chat.getTeamBoard requires sessionId."),
+      cursor: typeof payload.cursor === "string" ? payload.cursor : null,
+    })));
   register("chat.getMainTranscript", { viewerAllowed: true, queueable: false, observesAbort: true }, async (payload) =>
     requireService(args.agentChatService, "Agent chat service not available.").getMainTranscript(
       parseAgentChatMainTranscriptArgs(payload),

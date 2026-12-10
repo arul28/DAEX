@@ -20,6 +20,9 @@ capabilities were checked on 2026-12-09. Re-verify when the pin moves.
 | `…/acpDialects/antigravityWorkflowParser.ts` | Read-only protobuf and SQLite parser for `run_workflow` steps and logs. |
 | `…/acpDialects/antigravityWorkflowWork.ts` | Dynamic workflows (`run_workflow`) projected into `local_workflow` / `AgentChatWorkflowProgress`. |
 | `…/acpDialects/antigravitySubagentTranscript.ts` | A subagent's or workflow child's transcript (thinking, replies, tools) from its own log. |
+| `…/acpDialects/antigravitySwarmBoard.ts` | The chat's `/swarm` (board, roster, plan) for the team board (`chat.getTeamBoard`). |
+| `apps/desktop/src/main/services/chat/teamBoard/` | The team board's shared tail reader and the Claude agent team reader. |
+| `apps/desktop/src/renderer/components/chat/teamBoard/`, `apps/ios/ADE/Views/Work/WorkTeamBoardView.swift` | The team board on desktop, web and iPhone. |
 | `apps/desktop/src/main/services/chat/acpHost/fixtures/antigravity.initialize.json` | Captured `initialize` (1.5.20). |
 | `apps/desktop/src/main/services/chat/acpHost/acpScratchDirs.ts` | Per-launch temp dirs. |
 | `apps/desktop/src/main/services/externalSessions/discoverAntigravity.ts`, `externalSessions/events/antigravity.ts` | Import of past agy conversations. |
@@ -400,6 +403,67 @@ So DAEX reads the logs for subagent cards only (`dialect.backgroundWork`,
   `session/cancel`), 12 interrupted (read as cancelled), 7 failed/denied
   (a refusal names itself in `error_details`), 9 awaiting approval, else
   running.
+
+### Swarm (team board)
+
+`agy acp` carries nothing of a `/swarm`. agy keeps the whole swarm in the
+coordinator's conversation folder, and its own Swarm UI (the `swarm_board`
+sidecar) reads the same files (verified 1.5.22 and 1.5.27):
+`<cliDir>/brain/<coordinator id>/.system_generated/swarm/`.
+
+- `board.jsonl`: one `{seq, agent, text, time, channel?, control?}` per line,
+  append-only. `time` is local `YYYY-MM-DD HH:MM:SS`. An empty or absent
+  `channel` is main. A line with `control` is a channel change, not a post.
+- `members.json`: `{title, members: {name: {conversation_id, model, role,
+  wake_mode, wait_since, last_read_seq, killed, ...}}}`. The coordinator is a
+  member (role `coordinator`, its id is the chat's).
+- `plan.json` (optional): `{goal: {title, line}, tasks: {name: text},
+  threads: [{id, title, goal, tasks}]}`.
+
+`chat.getTeamBoard` reads these on the chat's machine
+(`antigravitySwarmBoard.ts`). The first read returns the newest 256 KB of the
+board; each later read passes the cursor back and gets only the bytes the board
+gained (`teamBoard/teamBoardTail.ts`). A member is retired when `killed` (or a
+remote board's `desired_state`/`phase` says KILLED). Otherwise its own log's
+newest steps say whether its run stopped (a closing reply, or a turn that ended
+in `swarm_wait`); with no log, `wake_mode` `mentions`/`anything` means it waits.
+Mentions follow agy's `board/mentions.go`. A plan task counts as done once its
+owner posted agy's `[done]` tag on the board; the reader keeps who posted it per
+board file, read on from where it stopped, so a `[done]` older than the posts a
+view holds still counts. A retired owner alone does not make a task done. The
+cursor holds a hash of the team it was read for (no team name, so the redaction
+of outgoing text never changes it) and, per feed, the byte offset and a hash of
+the file's first line. A cursor from another team is ignored and the new team is
+read fresh; a board rewritten since the last read (shorter, or with another
+first line) is read fresh with `reset`. A Claude team's post names its
+recipient and every member its text names with `@`, as on agy's board.
+
+The desktop reads only while the team board or the chat actions pane is open,
+every 2 s; the iPhone reads only while its board is on screen. On the web client, a chat whose computer runs a DAEX with no
+`chat.getTeamBoard` shows a line asking for an update there instead of the board. A worker's
+transcript opens through `chat.getSubagentTranscript`: an id on the chat's swarm
+roster is checked first, and the dialect reads the worker's log once it finds
+the worker on the coordinator's roster (`readAntigravitySwarmRoster`). The coordinator's
+`[Open the Swarm UI](sidecar://swarm/swarm_board/...)` link opens DAEX's board,
+on desktop, web and iPhone. The call that starts the team (agy's
+`manage_swarm`, Claude's `TeamCreate`, or a Claude `Agent` call with a
+`team_name`) gets one "Open team board" card in the transcript
+(`teamBoardModel.readTeamStart`); on iPhone, the first such call's tool
+card has the button (`workTeamStartProvider`). Every way in is hidden where no
+board can be read: a chat whose API has no `getTeamBoard` (personal, scout and
+shared-lane chats; `TeamBoardAvailableContext` on desktop) and, on iPhone, a
+host that does not serve `chat.getTeamBoard` (`workTeamBoardServed`).
+"Open in Antigravity CLI" starts `agy --conversation <coordinator id>` in a
+lane terminal, where the person can message one worker (`@worker ...`).
+
+The same board shows a Claude agent team (`teamBoard/claudeTeamBoard.ts`):
+teammates' transcripts and `.meta.json` files under the lead session's
+`subagents/` folder, `teams/<team>/config.json` for the live roster, and
+`tasks/<team>/` for the task list. Each `SendMessage` call is a post. A
+team's `config.json` counts as its live roster only when its `leadSessionId`
+is this chat's Claude session: Claude Code leaves old team folders behind, and
+a name can repeat. The lead's transcript holds every team the chat ran, so its
+messages from before the newest team's first teammate joined are left out.
 
 ### Session log
 

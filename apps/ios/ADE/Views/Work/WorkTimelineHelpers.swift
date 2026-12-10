@@ -131,7 +131,8 @@ func makeWorkChatTimelineSnapshot(
     latestMessageAssistantItemId: latestAssistantTail?.itemId,
     latestTurnEndTurnId: workLatestTurnEndTurnId(in: timeline),
     liveTurnEntryIds: workEntryIdsAfterLatestTurnEnd(in: timeline),
-    timeline: timeline
+    timeline: timeline,
+    firstTeamStartToolCardId: toolCards.first(where: { workTeamStartProvider($0) != nil })?.id
   )
 }
 
@@ -2542,7 +2543,7 @@ private func workTurnFoldNoticeRole(_ card: WorkEventCardModel) -> WorkTurnFoldR
   }
 }
 
-private func workTurnFoldRow(for entry: WorkTimelineEntry) -> WorkTurnFoldFacts {
+private func workTurnFoldRow(for entry: WorkTimelineEntry, teamStartCardId: String?) -> WorkTurnFoldFacts {
   let turnId = normalizedWorkTurnId(entry.turnId)
   switch entry.payload {
   case .message(let message):
@@ -2558,6 +2559,9 @@ private func workTurnFoldRow(for entry: WorkTimelineEntry) -> WorkTurnFoldFacts 
     return WorkTurnFoldFacts(role: .turnEnd, turnId: turnId, trivial: true)
   case .toolGroup(let group) where !group.scoutAsks.isEmpty:
     // A scout's answer lands after its turn: the handoff card stays (desktop `keepVisible`).
+    return WorkTurnFoldFacts(role: .keep, turnId: turnId, trivial: false)
+  case .toolCard(let card) where card.id == teamStartCardId:
+    // The team's start card carries the team board button: it stays after its turn.
     return WorkTurnFoldFacts(role: .keep, turnId: turnId, trivial: false)
   case .toolCard, .commandCard, .fileChangeCard, .toolGroup, .changedFiles:
     return WorkTurnFoldFacts(role: .history, turnId: turnId, trivial: false)
@@ -2871,7 +2875,13 @@ func workApplyingTurnFolds(
   expandedTurnIds: Set<String> = [],
   toolActivity: WorkTurnToolActivityIndex? = nil
 ) -> [WorkTimelineEntry] {
-  let rows = entries.map(workTurnFoldRow(for:))
+  // The one card with the team board button (the first call that started a
+  // team, as `firstTeamStartToolCardId` picks it); later team calls fold.
+  let teamStartCardId: String? = entries.lazy.compactMap { entry -> String? in
+    guard case .toolCard(let card) = entry.payload, workTeamStartProvider(card) != nil else { return nil }
+    return card.id
+  }.first
+  let rows = entries.map { workTurnFoldRow(for: $0, teamStartCardId: teamStartCardId) }
   var plans: [WorkTurnFoldPlan] = []
   var foldedTurnIds = Set<String>()
   var endedTurnIds = Set<String>()
@@ -3213,7 +3223,12 @@ func collapseConsecutiveWorkToolEntries(_ entries: [WorkTimelineEntry]) -> [Work
   }
 
   for entry in entries {
-    if workToolGroupMember(from: entry) != nil {
+    if case .toolCard(let card) = entry.payload, workTeamStartProvider(card) != nil {
+      // A team's start stays its own card: that card carries the team board's
+      // button (`firstTeamStartToolCardId`), which a group's panel never draws.
+      flushCluster()
+      result.append(entry)
+    } else if workToolGroupMember(from: entry) != nil {
       // If we had buffered soft-break events between the previous cluster and
       // this new tool entry, flush them now so they land before the new group
       // rather than being absorbed into it.

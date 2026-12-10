@@ -249,7 +249,8 @@ import {
 import { renderSubagentTimelineRow, type SpawnedChatProviderProps } from "./chatSubagentTimelineRenderer";
 import { SpawnWakeChildButton, SpawnWakeGroupDivider } from "./SpawnWakeDivider";
 import { WorkflowScriptRow } from "./WorkflowScriptRow";
-import type { WorkflowScriptRenderEvent } from "./chatTranscriptRows";
+import { TeamStartRow } from "./teamBoard/TeamStartRow";
+import type { TeamStartRenderEvent, WorkflowScriptRenderEvent } from "./chatTranscriptRows";
 import { SUBAGENT_RUN_HEADER_MIN } from "./SubagentActivityCards";
 import { workflowRunShape } from "./SubagentWorkflowRunView";
 import { PrWatchWakeLine } from "./PrWatchWakeLine";
@@ -1370,7 +1371,8 @@ type RenderEnvelope = {
   | TurnDetailsRenderEvent
   | TurnHealthCardRenderEvent
   | TaskListRenderEvent
-  | WorkflowScriptRenderEvent;
+  | WorkflowScriptRenderEvent
+  | TeamStartRenderEvent;
   /** Folded-row count from the transcript collapse; see ChatTranscriptRenderEnvelope. */
   repeatCount?: number;
   /** Image views folded into this row by adjacency; see ChatTranscriptRenderEnvelope. */
@@ -4004,6 +4006,11 @@ function renderEvent(
     return <WorkflowScriptRow event={event} />;
   }
 
+  /* ── The chat starts a team: the way into its team board ── */
+  if (event.type === "team_start") {
+    return <TeamStartRow event={event} />;
+  }
+
   /* ── Subagent cards: running (spawn) and settled (result), which is the
         same row converted in place. A lone card and a `subagent_card_grid`
         run render through the same grid, so a card joining a lone one keeps
@@ -6512,6 +6519,8 @@ export function estimateTranscriptRowHeight(
     case "workflow_script":
       // One compact line; the script opens inline only on a click.
       return 26;
+    case "team_start":
+      return 56;
     case "subagent_card_grid": {
       const workflow = workflowRunShape(event.members);
       if (workflow) {

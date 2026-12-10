@@ -49,8 +49,8 @@ import { hasTable, openReadOnlyDatabase } from "../../../projects/readOnlySqlite
 import { antigravityCliDir } from "../../../ai/antigravityAuth";
 import { getMachineMainLogger } from "../../../logging/machineLogger";
 import { pathKey } from "../../../shared/pathCompare";
+import { isAgentConversationId } from "../../../../../shared/types/teamBoard";
 
-const CONVERSATION_ID = /^[\w-]+$/;
 /** One step's payload is read up to this many bytes. */
 const MAX_PAYLOAD_BYTES = 256 * 1024;
 /** The longest text read from one field; a longer one is cut here. */
@@ -107,8 +107,19 @@ export function antigravityConversationsDir(cliDir = antigravityCliDir()): strin
 }
 
 export function antigravityConversationFile(conversationId: string, cliDir?: string): string | null {
-  if (!CONVERSATION_ID.test(conversationId)) return null;
+  if (!isAgentConversationId(conversationId)) return null;
   return path.join(antigravityConversationsDir(cliDir), `${conversationId}.db`);
+}
+
+/**
+ * Size and mtime of a log and its WAL: a cheap "did agy write to it" key,
+ * read without blocking (the team board asks every 2 s). Null when neither
+ * file is there.
+ */
+export async function antigravityLogSignature(file: string): Promise<string | null> {
+  const part = (target: string) => fs.promises.stat(target).then((stat) => `${stat.size}:${stat.mtimeMs}`, () => null);
+  const [log, wal] = await Promise.all([part(file), part(`${file}-wal`)]);
+  return log == null && wal == null ? null : `${log ?? "-"}|${wal ?? "-"}`;
 }
 
 /** Max bytes read from a swarm `members.json` roster file. */
@@ -139,7 +150,7 @@ function plainRecord(value: unknown): Record<string, unknown> | null {
  * `<cliDir>/brain/<conversationId>/.system_generated/swarm/members.json`.
  */
 export function antigravitySwarmMembersFile(sessionId: string, cliDir = antigravityCliDir()): string | null {
-  if (!CONVERSATION_ID.test(sessionId)) return null;
+  if (!isAgentConversationId(sessionId)) return null;
   return path.join(cliDir, "brain", sessionId, ".system_generated", "swarm", "members.json");
 }
 
@@ -189,7 +200,7 @@ export function readAntigravitySwarmRoster(sessionId: string, cliDir?: string): 
     const item = plainRecord(entry);
     if (!item) continue;
     const conversationId = typeof item.conversation_id === "string" ? item.conversation_id.trim() : "";
-    if (!conversationId || !CONVERSATION_ID.test(conversationId) || conversationId === sessionId) continue;
+    if (!conversationId || !isAgentConversationId(conversationId) || conversationId === sessionId) continue;
     const role = typeof item.role === "string" && item.role.trim() ? item.role.trim() : "worker";
     if (role.toLowerCase() === "coordinator") continue;
     members.push({

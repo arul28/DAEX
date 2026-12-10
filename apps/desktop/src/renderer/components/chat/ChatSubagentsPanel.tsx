@@ -1457,6 +1457,7 @@ export function ChatSubagentsPanel({
   childChatStatuses,
   waitingSubagentKeys,
   workflowPlans,
+  teamCard,
   shells = [],
   shellsPin = null,
   shellsLoadFailure = null,
@@ -1556,6 +1557,8 @@ export function ChatSubagentsPanel({
    * provider publishes no live `workflow_progress`.
    */
   workflowPlans?: ReadonlyMap<string, ChatWorkflowScriptPlan>;
+  /** The team the chat runs (an Antigravity swarm or a Claude agent team), shown above its workflows. */
+  teamCard?: ReactNode;
   /**
    * Terminals attached to this chat, newest first. The Work list no longer
    * files these under their parent, so this section is where a chat's shells
@@ -2008,7 +2011,7 @@ export function ChatSubagentsPanel({
   const hasScheduled = scheduleItems.length > 0;
   const hasWatches = terminalWatches.length > 0;
   const hasTerminalsReadFailure = Boolean(shellsLoadFailure || terminalWatchesLoadFailure);
-  const hasAnything = hasGoal || hasTasks || hasSubagents || hasWorkflowRuns || shells.length > 0
+  const hasAnything = Boolean(teamCard) || hasGoal || hasTasks || hasSubagents || hasWorkflowRuns || shells.length > 0
     || hasTerminalsReadFailure || hasWatches || hasBackground || hasScheduled;
   const retryTerminalsRead = () => {
     if (shellsLoadFailure) onRetryShells?.();
@@ -2053,6 +2056,7 @@ export function ChatSubagentsPanel({
 
   const body = (
     <div className="flex flex-col font-sans">
+      {teamCard}
       <ChatWorkflowActiveCard
         snapshots={healedSnapshots}
         plans={workflowPlans}

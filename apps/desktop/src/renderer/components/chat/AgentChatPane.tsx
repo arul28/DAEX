@@ -431,6 +431,13 @@ import { appleEventAddresses } from "../apple/appleDeviceState";
 const ChatSubagentsPanel = lazy(() =>
   import("./ChatSubagentsPanel").then((m) => ({ default: m.ChatSubagentsPanel })),
 );
+const TeamBoardView = lazy(() =>
+  import("./teamBoard/TeamBoardView").then((m) => ({ default: m.TeamBoardView })),
+);
+import { ChatTeamActiveCard } from "./teamBoard/ChatTeamActiveCard";
+import { useChatTeamBoard } from "./teamBoard/useChatTeamBoard";
+import { TeamBoardAvailableContext } from "./teamBoard/teamBoardContext";
+import type { TeamBoardArgs } from "../../../shared/types/teamBoard";
 import { useChatTerminalWatches } from "./ChatTerminalWatches";
 import type { RewindFilesConfirmDialogState } from "./RewindFilesConfirmDialog";
 import { buildRewindPreviewFiles, deriveRewindDiffSummaries } from "./rewindFilesPreview";
@@ -6062,6 +6069,8 @@ export function AgentChatPane({
     agentType: string | null;
     status: "running" | "completed" | "failed" | "stopped";
     background: boolean;
+    /** Opened from the team board: a team member, which need not be one of the chat's subagents. */
+    teamMember?: { name: string } | null;
   } | null>(null);
   const [rewindConfirmDialog, setRewindConfirmDialog] = useState<RewindFilesConfirmDialogState | null>(null);
   /** One cloud launch at a time: lane creation and the remote push are not idempotent. */
@@ -7937,7 +7946,7 @@ export function AgentChatPane({
   // Auto-clear the subagent view when the underlying snapshot disappears
   // (e.g. session switch). Updating status is fine and stays in view.
   useEffect(() => {
-    if (subagentView && !subagentViewSnapshot) {
+    if (subagentView && !subagentViewSnapshot && !subagentView.teamMember) {
       setSubagentView(null);
     }
   }, [subagentView, subagentViewSnapshot]);
@@ -7964,6 +7973,7 @@ export function AgentChatPane({
       ?? subagentMetadata?.agentNickname
       ?? subagentMetadata?.agentRole
       ?? subagentMetadata?.name
+      ?? subagentView.teamMember?.name
       ?? subagentView.agentType
       ?? subagentViewSnapshot?.description
       ?? subagentView.agentId
@@ -8015,7 +8025,12 @@ export function AgentChatPane({
 
     let cancelled = false;
     let tickInFlight = false;
-    const isRunning = subagentViewSnapshot?.status === "running";
+    // A team member's transcript keeps reading while it is open: a member
+    // standing by can wake at any time, and nothing else tells this view. The
+    // backoff below slows the reads while nothing changes. A retired member
+    // cannot write again, so its transcript is read once.
+    const isRunning = subagentViewSnapshot?.status === "running"
+      || (subagentView.teamMember != null && subagentView.status !== "stopped");
     // The transcript is append-only, so its last message plus its length says
     // whether a re-read brought anything new. Unchanged reads back the poll off.
     let lastSignature: string | null = null;
@@ -8100,10 +8115,51 @@ export function AgentChatPane({
   }, [subagentView, subagentViewSnapshot?.status, selectedSessionId]);
 
   useEffect(() => {
-    if (subagentView && !chatActionsOpen) {
+    if (subagentView && !chatActionsOpen && !subagentView.teamMember) {
       setSubagentView(null);
     }
   }, [chatActionsOpen, subagentView]);
+
+  // The chat's team (an Antigravity swarm or a Claude agent team): its board
+  // over the transcript, read only while it or the actions pane is open. A
+  // chat API without a team board (personal, scout, shared lane) has none.
+  const hasTeamBoardApi = typeof agentChatApiRef.current?.getTeamBoard === "function"
+    // A layout with no pane header has no way back from the board.
+    && !((embeddedWorkLayout && forceDraft) || layoutVariant === "grid-tile" || hideSurfaceHeader);
+  const fetchTeamBoard = useCallback(
+    (args: TeamBoardArgs) => withChatPin(chatRuntimePinRef.current, (chatPin) => agentChatApiRef.current.getTeamBoard(args, chatPin)),
+    [],
+  );
+  const teamBoard = useChatTeamBoard({
+    sessionId: selectedSessionId,
+    provider: selectedSession?.provider,
+    fetchBoard: hasTeamBoardApi ? fetchTeamBoard : null,
+    chatActionsOpen,
+    cli: {
+      laneId: selectedSession?.laneId ?? laneId ?? null,
+      model: selectedSession?.model ?? null,
+      reasoningEffort: selectedSession?.reasoningEffort ?? null,
+      permissionMode: selectedSession?.permissionMode ?? null,
+      pin: () => chatRuntimePinRef.current,
+    },
+    onShow: () => setSubagentView(null),
+    onShowMember: setSubagentView,
+    onLeaveChat: () => setSubagentView((view) => (view?.teamMember ? null : view)),
+    onError: (cliError) => setError(plainErrorText(cliError, `${BRAND.NAME} couldn't open the Antigravity CLI.`)),
+  });
+  // While the board covers the transcript, the transcript under it takes no
+  // focus and is hidden from screen readers; it stays mounted (and scrolled).
+  const transcriptAreaRef = useRef<HTMLDivElement | null>(null);
+  const teamBoardCovers = teamBoard.open && !subagentView;
+  useEffect(() => {
+    const area = transcriptAreaRef.current;
+    if (!teamBoardCovers || !area) return;
+    const covered = [...area.children].filter((child) => !child.matches("[data-testid='team-board-view']"));
+    for (const child of covered) child.setAttribute("inert", "");
+    return () => {
+      for (const child of covered) child.removeAttribute("inert");
+    };
+  }, [teamBoardCovers]);
 
 
   useEffect(() => {
@@ -24029,6 +24085,9 @@ export function AgentChatPane({
       sessionId={selectedSessionId}
       snapshots={selectedSubagentSnapshots}
       workflowPlans={selectedWorkflowPlans}
+      teamCard={teamBoard.available && teamBoard.state.board ? (
+        <ChatTeamActiveCard board={teamBoard.state.board} onOpen={teamBoard.openBoard} />
+      ) : null}
       shells={attachedShells}
       shellsPin={chatRuntimePin}
       shellsLoadFailure={shellsLoadFailure}
@@ -24934,19 +24993,26 @@ export function AgentChatPane({
       ) : null}
     </>
   ));
-  // One way back from any subagent on screen: a runtime subagent's view
-  // closes back to this chat; a spawned chat goes to the chat that started it.
-  const headerBack = subagentView
-    ? { label: "Back to main thread", title: "Back to this chat's main thread", onBack: () => setSubagentView(null) }
-    : backToSpawnParent && spawnLineage
-      ? {
-        label: `Back to ${spawnLineage.parentTitle ?? "parent chat"}`,
-        title: spawnLineage.parentTitle ? `Back to "${spawnLineage.parentTitle}"` : "Back to the parent chat",
-        onBack: backToSpawnParent,
-      }
-      : null;
+  // One way back from what covers the chat: a member's transcript goes back to
+  // the team board it came from, a subagent's or the board itself to this
+  // chat, and a spawned chat to the chat that started it.
+  const headerBack = ((): { label: string; title: string; onBack: () => void } | null => {
+    const toMainThread = { label: "Back to main thread", title: "Back to this chat's main thread" };
+    if (subagentView?.teamMember && teamBoard.open) {
+      return { label: "Back to team board", title: "Back to this chat's team board", onBack: () => setSubagentView(null) };
+    }
+    if (subagentView) return { ...toMainThread, onBack: () => setSubagentView(null) };
+    if (teamBoard.open) return { ...toMainThread, onBack: teamBoard.closeBoard };
+    if (!backToSpawnParent || !spawnLineage) return null;
+    return {
+      label: `Back to ${spawnLineage.parentTitle ?? "parent chat"}`,
+      title: spawnLineage.parentTitle ? `Back to "${spawnLineage.parentTitle}"` : "Back to the parent chat",
+      onBack: backToSpawnParent,
+    };
+  })();
   const headerBackAction = cachedForRender(headerSlotCacheRef.current, "leading", [
     subagentView,
+    teamBoard.open,
     spawnLineage,
     chatActionsOpen,
     chatRuntimePin,
@@ -25758,6 +25824,7 @@ export function AgentChatPane({
             inputLockMessage={subagentView && !selectedSubagentCapability.canMessage
               ? `Viewing ${subagentMetadata?.label
               ?? subagentMetadata?.agentNickname
+              ?? subagentView.teamMember?.name
               ?? subagentView.agentType
               ?? subagentViewSnapshot?.description
               ?? subagentView.agentId
@@ -26713,6 +26780,8 @@ export function AgentChatPane({
                         `ade:chat:open-info`, so transcript affordances that open it
                         may render here. PersonalChatsPage provides no such context. */}
                     {!cloudConversationPending && !(cloudHydrateFailed && !chatHasMessages) ? (
+                    <div ref={transcriptAreaRef} className="relative flex min-h-0 flex-1 flex-col">
+                    <TeamBoardAvailableContext.Provider value={teamBoard.available && !subagentView}>
                     <ChatInfoHostContext.Provider value={true}>
                     <ThreadEntityProvider skillNames={threadEntitySkillNames}>
                       <SceneReplyContext.Provider value={subagentView ? null : handleSceneReply}>
@@ -26872,6 +26941,21 @@ export function AgentChatPane({
                       </SceneReplyContext.Provider>
                     </ThreadEntityProvider>
                     </ChatInfoHostContext.Provider>
+                    </TeamBoardAvailableContext.Provider>
+                    {/* The team board covers the transcript only: the list
+                        stays mounted under it (its scroll is kept) and the
+                        composer below stays usable. */}
+                    {teamBoard.open && !subagentView ? (
+                      <Suspense fallback={null}>
+                        <TeamBoardView
+                          className="absolute inset-0 z-20"
+                          state={teamBoard.state}
+                          onOpenMember={teamBoard.openMember}
+                          onOpenInCli={teamBoard.openInCli}
+                        />
+                      </Suspense>
+                    ) : null}
+                    </div>
                     ) : null}
                     {appPanelOpen ? (
                       <div className="shrink-0 border-t border-fg/[0.06]">

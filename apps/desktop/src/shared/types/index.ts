@@ -15,6 +15,7 @@ export * from "./sessions";
 export * from "./chat";
 export * from "./chatMentions";
 export * from "./chatLaunch";
+export * from "./teamBoard";
 export * from "./cto";
 export * from "./bots";
 export * from "./computerUseArtifacts";

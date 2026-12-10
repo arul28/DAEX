@@ -219,6 +219,8 @@ import { applyBrowserMockProviderLogins } from "./browserMockProviderLogins";
 import { applyBrowserMockComputerSignIns } from "./browserMockComputerSignIns";
 import { browserMockCtoSpawnEvents } from "./browserMockCtoSpawns";
 import { browserMockScoutChatPolishEvents, browserMockScoutNotesEvents, browserMockScoutStallEvents } from "./browserMockScoutChatPolish";
+import { browserMockTeamBoard, browserMockTeamStartEvents } from "./browserMockTeamBoard";
+import type { TeamBoardArgs } from "../shared/types/teamBoard";
 
 import type { AdeAccountMachine, AdeAccountMachineWipe } from "../shared/types/account";
 
@@ -4343,6 +4345,7 @@ function getMockChatTranscriptEvents(sessionId: string): any[] {
     ...browserMockHandoffEvents(sessionId),
     ...browserMockScoutPrLinkEvents(sessionId),
     ...browserMockScoutChildEvents(sessionId),
+    ...browserMockTeamStartEvents(sessionId, base.at(-1)?.timestamp ?? null),
     ...(browserMockSentEvents.get(sessionId) ?? []),
   ];
 }
@@ -11419,6 +11422,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       getClaudeSessionMessages: resolvedArg([]),
       getMainTranscript: resolvedArg(null),
       getSubagentTranscript: resolvedArg(null),
+      getTeamBoard: async (args: TeamBoardArgs) => browserMockTeamBoard(args),
       getContextUsage: resolvedArg(null),
       getClaudeUsage: async (args: { skipBehaviors?: boolean }) => ({
         session: {

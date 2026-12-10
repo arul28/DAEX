@@ -580,6 +580,9 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // widget's settings; once a day per value.
   "project_page_layout",
   "project_widget_added",
+  // A chat's team board (feature "work") was opened, by the kind of team.
+  // Never the team, the chat, a member, or a post; once a day per kind.
+  "team_board_opened",
   // The composer's model hint: what the user did with a chip, by the kind of
   // suggestion. Never the prompt, the models, or the efforts. `hint_newer_version`
   // is the "A newer version is out" strip (ADE-300): Switch or ×.
@@ -1007,6 +1010,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // be confused with the home widgets. Closed to `PROJECT_WIDGET_TYPES` in
     // `renderer/components/projectDashboard/projectDashboardLayout.ts`.
     "layout_focus", "layout_top", "layout_bottom",
+    // The kind of team whose board was opened (action "team_board_opened").
+    "team_antigravity", "team_claude",
     "pw_working_now", "pw_lanes", "pw_issues", "pw_needs_review", "pw_pull_requests", "pw_ci_health", "pw_scouts",
     "pw_running_here", "pw_machine_health", "pw_latest_proof", "pw_feed", "pw_activity_usage", "pw_shipped_week",
     "pw_contributions",

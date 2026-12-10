@@ -7,6 +7,8 @@ import {
   type ActivityPhaseMergeMeta,
 } from "../../../shared/chatActivityPhase";
 import type { AgentChatEvent, AgentChatEventEnvelope, AgentChatScheduledWorkStatus, AgentChatSpawnKind, AgentChatStopSource, AgentChatWorkflowProgress, CodexWebSearchResult } from "../../../shared/types";
+import type { TeamBoardProvider } from "../../../shared/types/teamBoard";
+import { readTeamStart } from "./teamBoard/teamBoardModel";
 import {
   deriveSubagentCardName,
   isAgentChatWorkflowProgress,
@@ -291,6 +293,19 @@ export type WorkflowScriptRenderEvent = {
   lines: number;
   script: string;
   /** The Workflow tool call this script came from. */
+  itemId: string | null;
+};
+
+/**
+ * One card in the transcript where the chat starts a team (an Antigravity
+ * `/swarm`, a Claude agent team): the way into the team board. Shown once per
+ * chat, at the first call that starts or joins the team.
+ */
+export type TeamStartRenderEvent = {
+  type: "team_start";
+  provider: TeamBoardProvider;
+  /** The team's name, when the call names it (Claude `team_name`). */
+  teamName: string | null;
   itemId: string | null;
 };
 
@@ -714,6 +729,7 @@ export type ChatTranscriptRenderEvent =
   | SubagentSpawnAnchorRenderEvent
   | SubagentResultCardRenderEvent
   | WorkflowScriptRenderEvent
+  | TeamStartRenderEvent
   | BackgroundJobLineRenderEvent
   | ScheduledWakeDividerRenderEvent
   | SpawnWakeDividerRenderEvent
@@ -939,6 +955,8 @@ type CollapseTranscriptContext = {
    * the call and its result do not also render as generic tool rows.
    */
   workflowScriptItemIds: Set<string>;
+  /** The chat's team card (`team_start`) is already in the rows: it shows once. */
+  teamStartShown: boolean;
   /**
    * Item ids of quiet `daex ledger` tool calls hidden from the visible
    * transcript so background ledger writes never clutter the conversation.
@@ -1124,6 +1142,7 @@ export function createCollapseTranscriptContext(
     subagentAnchors: new Map(),
     errorKeysByTurn: new Set(),
     workflowScriptItemIds: new Set(),
+    teamStartShown: false,
     hiddenLedgerItemIds: new Set(),
     userMessageRowIndexBySteer: new Map(),
     unmatchedUserMessageResolutionsBySteer: new Map(),
@@ -1169,6 +1188,7 @@ function cloneCollapseTranscriptContext(context: CollapseTranscriptContext): Col
     subagentAnchors,
     errorKeysByTurn: new Set(context.errorKeysByTurn),
     workflowScriptItemIds: new Set(context.workflowScriptItemIds),
+    teamStartShown: context.teamStartShown,
     hiddenLedgerItemIds: new Set(context.hiddenLedgerItemIds),
     userMessageRowIndexBySteer: new Map(context.userMessageRowIndexBySteer),
     unmatchedUserMessageResolutionsBySteer: new Map(context.unmatchedUserMessageResolutionsBySteer),
@@ -4457,6 +4477,16 @@ export function appendCollapsedChatTranscriptEvent(
         event: { type: "workflow_script", ...workflowScript, itemId: event.itemId },
       });
       return;
+    }
+    // The call that starts a team gets the team card once, above its own row.
+    const teamStart = event.type === "tool_call" ? readTeamStart(event.tool ?? "", event.args) : null;
+    if (teamStart && !(context ? context.teamStartShown : rows.some((row) => row.event.type === "team_start"))) {
+      if (context) context.teamStartShown = true;
+      rows.push({
+        key: `team-start:${rowKey}`,
+        timestamp: envelope.timestamp,
+        event: { type: "team_start", ...teamStart, itemId: event.itemId },
+      });
     }
     if (event.type === "tool_result") {
       // With a context, the set answers, and it is the only source consulted:

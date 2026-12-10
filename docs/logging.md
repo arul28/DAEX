@@ -295,6 +295,14 @@ with `pw_<widget type>` (closed to `PROJECT_WIDGET_TYPES`). Never a project,
 machine, lane or widget setting. A per-value 24-hour dedupe holds it to at most
 17 a day per installation, under the existing `ade_feature_used` budget.
 
+**Team board.** Opening a chat's team board (an Antigravity swarm or a Claude
+agent team) records `ade_feature_used` with `feature: "work"`, `action:
+"team_board_opened"` and the kind of team as `outcome` (`team_antigravity`,
+`team_claude`), from the renderer
+(`renderer/components/chat/teamBoard/teamBoardAnalytics.ts`). Never the team,
+the chat, a member or a post. A per-kind 24-hour dedupe holds it to at most 2 a
+day per installation, under the existing `ade_feature_used` budget.
+
 **Scouts.** The brain records two content-free facts as `ade_feature_used`
 with `feature: "cto"` (`ctoHomeProductAnalytics.ts`): `scout_hosted`
 (`started`, `mode: "automatic"`) when its bots scope makes a scout's chat ready
