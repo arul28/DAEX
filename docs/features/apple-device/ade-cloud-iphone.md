@@ -134,7 +134,10 @@ credits when that switch is on. Out of credits with extra off, a start answers
   (`phone_chat`, 60 a minute; 429 past it). `GET /cloud/phone?chat=<id>`
   answers `chatUse`: every phone of the period that chat drove, not only
   those `recent` lists, so it is the same on every machine and after a brain
-  restarts. The period's turn removes the links of the phones before it
+  restarts. The iPhone app's sheet names its chat on `cloudPhone.status`
+  (`chatSessionId`, or `sessionId`), which the brain passes to `getStatus` so
+  its In this chat tile has a `chatUse`; a caller naming none gets the
+  account's status alone. The period's turn removes the links of the phones before it
   (`startFreshPeriod`), and deletion removes them all (`accountDeletion.ts`).
   A brain reads its own count from `recent` while the server holds none of
   the chat's phones (a link on its way, or a server from before).

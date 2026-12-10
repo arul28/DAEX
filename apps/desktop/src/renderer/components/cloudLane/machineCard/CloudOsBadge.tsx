@@ -1,14 +1,37 @@
 import { LinuxLogo } from "@phosphor-icons/react";
 import { BrandMark } from "../../terminals/workToolBrandMarks";
 import type { CloudPhoneDevice } from "../../../../shared/cloudPhone";
+// The classic full-colour Tux: the Tux SVG by Larry Ewing, Simon Budig and
+// Anja Gerwinski, made with The GIMP (credited in `NOTICE`). The same render
+// the iPhone app's `LinuxTux` badge uses.
+import tuxArt from "../../../assets/os-marks/tux.webp";
 
 /**
- * The Dusk machine card's OS marks: static SVG, no animation, all in
- * `currentColor` so the header band and the pill tint them.
+ * The Dusk machine card's OS marks: static, no animation, in `currentColor`
+ * so the header band and the pill tint them (Linux's hero badge excepted).
  */
 
-/** Linux's own mark (Tux, from the app's icon set), for a DAEX Cloud Linux computer. */
+/** Below this, Tux's colours blur: a pill gets the crisp one-colour mark (as on the iPhone). */
+const FULL_COLOUR_TUX_MIN_SIZE = 20;
+
+/**
+ * Linux's own mark for a DAEX Cloud Linux computer: the full-colour Tux at
+ * badge size, the one-colour Linux mark in `currentColor` below 20px.
+ */
 export function LinuxGlyph({ size = 14 }: { size?: number }) {
+  if (size >= FULL_COLOUR_TUX_MIN_SIZE) {
+    return (
+      <img
+        src={tuxArt}
+        width={size}
+        height={size}
+        alt=""
+        aria-hidden="true"
+        draggable={false}
+        style={{ display: "block", flexShrink: 0, objectFit: "contain" }}
+      />
+    );
+  }
   return <LinuxLogo size={size} weight="fill" aria-hidden="true" focusable="false" style={{ display: "block", flexShrink: 0 }} />;
 }
 

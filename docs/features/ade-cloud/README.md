@@ -370,7 +370,10 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   words and the one status poll (every 12 s, only while a card is open, the
   app is in front and the computer is on) are in `CloudMachineTelemetry.swift`.
   Clear caches and Free computer run through `CloudComputerActions.swift`
-  (one action per computer across both screens). A Mac's View screen
+  (one action per computer across both screens). On every client a Linux
+  card's hero badge is the classic full-colour Tux (`CloudOsBadge.tsx`,
+  `CloudTuxBadge`); below 20 px/pt, as in the header pill, it is the
+  one-colour Linux mark. A Mac's View screen
   (`CloudMacScreenSheet.swift`) is watch-only; taking control stays in the
   lane's Tools viewer, which holds the control lease. Grow disk on the phone
   offers whole disk steps up to the size's maximum and runs the server's
