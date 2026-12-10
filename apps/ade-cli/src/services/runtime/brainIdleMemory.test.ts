@@ -1,7 +1,7 @@
 import type { AdeRuntime } from "../../bootstrap";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { noteProjectsOpenedWithoutClient, noteUserClientClosed, noteUserClientOpened } from "./brainIdleMemory";
+import { holdIdleReleaseAfterWake, noteProjectsOpenedWithoutClient, noteUserClientClosed, noteUserClientOpened } from "./brainIdleMemory";
 
 /**
  * The brain's unattended release (`brainIdleMemory.ts`): while no desktop
@@ -116,6 +116,48 @@ describe("unattended agent release", () => {
     expect(releaseMemory).toHaveBeenCalledTimes(1);
     expect(releaseIdleStateCaches).toHaveBeenCalledTimes(1);
     expect(releaseIdleCaches).toHaveBeenCalledTimes(1);
+
+    noteUserClientOpened("desktop");
+    noteUserClientClosed("desktop", null);
+  });
+
+  it("gives nothing back for two minutes after a cloud computer wakes, then releases as usual", async () => {
+    vi.useFakeTimers();
+    const releaseQuietChatHistory = vi.fn();
+    const releaseMemory = vi.fn();
+    const releaseAllDraftWarmups = vi.fn();
+    const releaseUnattendedRuntimes = vi.fn(() => ({ released: 1, kept: 0 }));
+    const runtime = {
+      agentChatService: {
+        hasActiveWorkloads: () => false,
+        releaseQuietChatHistory,
+        releaseIdleStateCaches: vi.fn(),
+        releaseAllDraftWarmups,
+        releaseUnattendedRuntimes,
+      },
+      ptyService: { list: () => [] },
+      eventBuffer: { releaseRetained: vi.fn() },
+      db: { releaseMemory },
+      fileService: { releaseIdleCaches: vi.fn() },
+    } as unknown as AdeRuntime;
+    const sources = { listRuntimes: vi.fn(() => [runtime]) };
+
+    // A wake: the person's links from before the sleep close as dead. Their
+    // queued message is on its way, and its agent must still be there for it.
+    noteUserClientOpened("desktop");
+    holdIdleReleaseAfterWake();
+    noteUserClientClosed("desktop", sources);
+    await vi.advanceTimersByTimeAsync(110_000);
+    expect(releaseAllDraftWarmups).not.toHaveBeenCalled();
+    expect(releaseUnattendedRuntimes).not.toHaveBeenCalled();
+    expect(releaseQuietChatHistory).not.toHaveBeenCalled();
+    expect(releaseMemory).not.toHaveBeenCalled();
+
+    // Nobody came back: once the hold ends, every release runs as it would have.
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(releaseUnattendedRuntimes).toHaveBeenLastCalledWith(30_000);
+    expect(releaseQuietChatHistory).toHaveBeenCalledTimes(1);
+    expect(releaseMemory).toHaveBeenCalledTimes(1);
 
     noteUserClientOpened("desktop");
     noteUserClientClosed("desktop", null);

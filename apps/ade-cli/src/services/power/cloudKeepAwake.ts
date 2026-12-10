@@ -137,12 +137,13 @@ export const CLOUD_MAC_IDLE_STOP_FREEZE_LIMIT_MS = 5 * 60_000;
  * computer slept (`readSleepState`):
  * - a late look: the monotonic clock moved more than {@link FREEZE_WATCH_MS}
  *   plus {@link FREEZE_WAKE_DRIFT_MS} since the last one. The DAEX Cloud Linux
- *   provider pauses the VM with its clocks still counting: measured live
+ *   provider has paused the VM with its clocks still counting: measured live
  *   (2026-11-29, a dev computer), a 34 s sleep read wallStep 33.964 s and
  *   monoStep 33.964 s, and a 92 s sleep wallStep 91.628 s and monoStep
- *   91.628 s. So the wall clock never runs ahead of the monotonic one at a
- *   real wake there; the late look is what shows it. A long stall of the
- *   event loop is late too, and costs one server read, never a lift into a stop.
+ *   91.628 s. Then the late look is what shows the wake. It has also stopped
+ *   the monotonic clock (2026-12-10: wallStep 170 s, monoStep 17 s); then the
+ *   drift below shows it. A long stall of the event loop is late too, and
+ *   costs one server read, never a lift into a stop.
  * - a drift: the wall clock ran ahead of the monotonic one by more than
  *   {@link FREEZE_WAKE_DRIFT_MS}, as a sleep that stops the monotonic clock
  *   or a step of the wall clock (a time correction) does.
@@ -168,7 +169,7 @@ const FREEZE_RECHECK_MS = 30_000;
 const FREEZE_BACKSTOP_SLACK_MS = 60_000;
 /** The longest the ask may stay open (the account client's lifecycle timeout): the backstop waits for its answer. */
 const FREEZE_ASK_TIMEOUT_MS = 3 * 60_000;
-/** The monotonic clock, in milliseconds. It moves while a DAEX Cloud Linux computer sleeps (see {@link FREEZE_WATCH_MS}). */
+/** The monotonic clock, in milliseconds. A DAEX Cloud Linux computer's sleep may or may not stop it (see {@link FREEZE_WATCH_MS}). */
 const monotonicNow = (): number => performance.now();
 /**
  * A DAEX Cloud Mac's idle stop ends its session, and with it a chat's live

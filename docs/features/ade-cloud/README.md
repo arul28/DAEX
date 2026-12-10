@@ -2426,8 +2426,10 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   drains (held). The freeze ends when the server refuses or the ask fails (at
   once), at the wake, and with the brain (memory only). A wake is a late
   look (the 2 s watch ran over 4 s late by the monotonic clock: the Linux
-  provider pauses the VM with both clocks counting, measured 33.964 s wall =
-  33.964 s monotonic over a 34 s sleep) or the wall clock running ahead of the
+  provider has paused the VM with both clocks counting, measured 33.964 s wall =
+  33.964 s monotonic over a 34 s sleep on 2026-11-29, and with the monotonic
+  clock stopped, 170 s wall and 17 s monotonic on 2026-12-10) or the wall
+  clock running ahead of the
   monotonic one by over 2 s, each confirmed by the server's read after 10 s
   awake since its yes: a stalled event loop or a step of the wall clock alone
   (a time correction) reads `sleeping` and the freeze holds. A desktop's
