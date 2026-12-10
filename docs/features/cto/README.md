@@ -371,8 +371,8 @@ Continue on <account>). The CTO is never handed off as a new chat
   thread on a step where it is. A new main model in settings is a model change
   and removes the chain, as on any chat (settings asks first); a thinking-level
   change keeps it, and on a step it is saved for the return.
-- **Migration** (`adoptCtoFallbackChain`, on every CTO ensure and before each
-  CTO send): a chain waiting in the sidecar becomes the CTO chat's chain once,
+- **Migration** (`adoptCtoFallbackChain`, on every CTO ensure, before each
+  CTO send and before a person's chain save, so that save is the last word): a chain waiting in the sidecar becomes the CTO chat's chain once,
   then leaves the sidecar (`clearPendingFallbackChain`), so a second load does
   nothing. Sources: `fallbackModels` (an older build's list: same order, effort
   and account, `end: "wait"`, `returnWhenReset: true` and every trigger on,
@@ -387,6 +387,10 @@ Continue on <account>). The CTO is never handed off as a new chat
 - **Home moves:** the account copy carries the chain (`CtoAccountCopy.fallbackChain`,
   named accounts by email, most room as `auto`; no steps clears the new home's).
   The new home stores it as `pendingFallbackChain` and the CTO chat adopts it.
+  A chain save on a machine the CTO left is refused before the write
+  (`chat.setFallbackChain` checks the account's home record, `homeIsHereNow`,
+  and the chat's move lock), and a save on the home writes the account copy at
+  once, so a move right after it carries it.
   A copy from an older build carries `identity.fallbackModels`, which goes the
   same way.
 - **What changed from the old backups:** the failures it moves on are the

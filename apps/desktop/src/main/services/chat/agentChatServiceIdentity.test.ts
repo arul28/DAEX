@@ -1086,6 +1086,46 @@ describe("createAgentChatService", () => {
       db.close();
     });
 
+    // Data-loss path: a chain saved on a machine the CTO moved away from never
+    // reaches its new home, and a chain a move left waiting must not replace
+    // the person's save when the account copy is written right after it.
+    it("refuses a CTO chain save on an old home, and a save here wins over a chain a move left waiting", async () => {
+      const { db, ctoStateService, ctoMemoryService } = await createCtoServices();
+      ctoStateService.updateIdentity({
+        modelPreferences: { provider: "claude", model: "claude-sonnet-5", modelId: "anthropic/claude-sonnet-5" },
+      });
+      const { service } = createService({ ctoStateService, ctoMemoryService });
+      const session = await service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1" });
+      let homeIsHere = false;
+      const save = vi.fn(async (_reason: string) => undefined);
+      service.setCtoAccountCopyHooks({
+        homeGate: async () => ({ ok: true }),
+        routineHoldReason: () => null,
+        carriedTail: () => null,
+        dropCarriedTail: () => undefined,
+        applyCarriedRoutines: async () => undefined,
+        save,
+        homeIsHereNow: () => homeIsHere,
+      });
+      const personChain = { steps: [{ modelId: "openai/gpt-5.5" }], end: "wait" as const };
+
+      expect(() => service.setFallbackChain({ sessionId: session.id, chain: personChain })).toThrow(/lives on another computer/);
+      expect(service.getFallbackChain({ sessionId: session.id }).fallbackChain).toBeNull();
+      expect(save).not.toHaveBeenCalled();
+
+      homeIsHere = true;
+      ctoStateService.setPendingFallbackChain({ steps: [{ modelId: "openai/gpt-5.5", reasoningEffort: "high" }], end: "stop" });
+      service.setFallbackChain({ sessionId: session.id, chain: personChain });
+      expect(service.getFallbackChain({ sessionId: session.id }).fallbackChain).toMatchObject({
+        end: "wait",
+        steps: [{ modelId: "openai/gpt-5.5", provider: "codex" }],
+      });
+      expect(ctoStateService.readPendingFallbackChain()).toBeNull();
+      expect(save).toHaveBeenCalledWith("fallback_chain_set");
+
+      db.close();
+    });
+
     // Data-loss path: an older build had the CTO on one of its backups at the
     // upgrade. The list becomes the chain after the main model (not after the
     // backup it runs on), the thread stays on that backup as the chain's
