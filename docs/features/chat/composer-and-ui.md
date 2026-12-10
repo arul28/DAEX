@@ -32,6 +32,7 @@ Unqualified files are in `apps/desktop/src/renderer/components/chat/`.
 | `ChatAttachmentTray.tsx`, `chatAttachmentStaging.ts`, `heldChatAttachments.ts`, `deviceHeldSend.ts`, `renderer/lib/attachmentImage.ts`, `shared/attachmentLabels.ts`, `shared/chatAttachmentLimits.ts`, `shared/chatAttachmentStagingFs.ts`, `shared/pastedTextAttachment.ts` | Attachments end to end. |
 | `ChatAttachmentPreviewModal.tsx`, `ImageAnnotator.tsx`, `ImageAnnotatorMarks.tsx`, `imageAnnotationEngine.ts`, `imageAnnotationRaster.ts`, `chatAttachmentAnnotationTypes.ts`, `draftAttachmentAnnotation.ts`, `draftAttachmentSources.ts`, `composerPendingAttachmentChip.ts` | Image preview popup and the lazy-loaded annotator: marks and hit-testing (engine), redaction and the flattened PNG (raster), staging the result to the chat's machine, kept originals for **Revert to original**, stable-ID composer chips. |
 | `components/shared/ModelPicker/`, `components/shared/PermissionModePicker.tsx`, `components/shared/BlockedAction.tsx` | Model picker, permission pill, blocked-action reasons. |
+| `shared/composerMessageActions.ts`, `components/shared/ModelPicker/MessageActionChips.tsx`, `apps/desktop/scripts/generate-ios-message-actions.mjs` | Message actions under the effort levels (Swarm, Workflow, Review, Goal…) and the iPhone's generated copy. |
 | `AskQuestionComposer.tsx`, `QuestionReceipts.tsx`, `PendingInputStack.tsx`, `ApprovalText.tsx`, `shared/approvalText.ts`, `shared/pendingInputAnswers.ts`, `pendingInput.ts` | Pending input and visible hidden-Unicode rendering on approval cards. `pendingInput.ts` is the **only** pending-input derivation. |
 | `ChatSubagentsPanel.tsx`, `ChatActionsDrawerPanel.tsx`, `ChatSourcesPanel.tsx`, `ChatTaskListCard.tsx`, `shared/chatScheduledWork.ts` | Chat Info, actions drawer, sources, task list, schedules. |
 | `ChatFileChangesPanel.tsx`, `RewindFilesConfirmDialog.tsx`, `rewindFilesPreview.ts` | File changes and rewind. |
@@ -374,6 +375,33 @@ form). See [drafts-and-scheduled-send.md](drafts-and-scheduled-send.md).
 - **Reasoning effort:** `ReasoningEffortPicker` (one bar per tier); last effort
   per family (`useReasoningByFamily`). A chat's saved level always shows, read
   only, when the visible ladder lacks it.
+- **Message actions** sit under the levels in the same box ("For this
+  message"). They are the agent's own features that DAEX has screens for,
+  started the way the agent starts them: Antigravity Swarm, Boost, Teamwork
+  and Workflow (`/swarm`, `/boost`, `/teamwork`, `/run-workflow`), Claude
+  Workflow (the keyword `ultracode`) and Batch (`/batch`), Codex Review
+  (`/review`), and Goal (`/goal`) for every agent. A goal agent with no goals
+  shows Goal greyed with the reason. Claude's Ultrathink is the first chip.
+  - Each action is text in the draft, so the draft is the only state. Typing
+    the command turns its chip on, and sending clears it with the draft. A
+    command starts the message and replaces another action's command. A
+    keyword goes first, or at the end when a command starts the message.
+  - The table is `shared/composerMessageActions.ts`. The rich editor edits its
+    own text nodes (`setMessageActionInEditor`, `composerChipDom.ts`), so
+    chips and links survive. A keyword inside a link chip does not count.
+  - Claude's Workflow chip stays on and locked while the effort is Ultracode
+    (`MESSAGE_ACTION_EFFORT_LOCKS`). A side chat shows only Ultrathink; a
+    lane-share guest gets only the keyword actions.
+  - The trigger names the action that is on ("High · Swarm"). A model with no
+    levels (Antigravity) gets an "Actions" button with the same box. Copilot
+    Auto's Fusion box shows the chips too.
+  - A Cursor `/goal` goes through DAEX's goal path (`controlGoal`), with the
+    message's attachments. A refused send drops the goal it would have set.
+  - iPhone: the model picker's footer has an Actions menu beside effort and
+    Fast (`WorkComposerMessageActions.swift`), for an open chat and a new
+    chat's first message. It reads `WorkMessageActionsCatalog.swift`, which
+    `apps/desktop/scripts/generate-ios-message-actions.mjs` writes from the
+    desktop table; CI runs it with `--check`.
 - **Codex Daybreak** sits under the levels when `model/list` offers a cyber
   program for the account (`shared/codexDaybreak.ts`). Codex 0.172's
   `daybreakAvailability` also shows it off and locked: `enrollmentRequired`
@@ -588,6 +616,7 @@ The brain-side record is [Machine launch defaults](agent-routing.md#machine-laun
 | `useAuthOnlyFilter.ts` | "Only models I can use" (off by default). |
 | `useModelFavorites.ts` | Favorites per account on the account server (`/account/model-favorites`); `localStorage` holds a copy and unconfirmed `{add, remove}` changes; a change queued under another account is refused (`account_changed`). |
 | `useModelRecents.ts`, `useReasoningByFamily.ts` | Recents per client; last effort per family. |
+| `ReasoningEffortPicker.tsx`, `MessageActionChips.tsx` | Effort levels, Copilot Fusion profiles, and the message action chips in the same box. |
 
 A caller passing `providerAuthStatus` must itself listen for
 `ade:ai-status-cache-updated` / `invalidated`, or Settings shows Connected while

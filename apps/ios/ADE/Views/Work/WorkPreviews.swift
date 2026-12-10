@@ -1803,6 +1803,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// The real model picker with fixture Custom harnesses. See
   /// `WorkModelPickerPreviewHost`.
   case modelPicker = "model-picker"
+  /// The picker from a Claude chat: its footer's actions control, Workflow on.
+  case modelPickerActions = "model-picker-actions"
   /// A Copilot chat on Auto with the account's reported tiers (`copilotAutoTiers`).
   case modelPickerCopilot = "model-picker-copilot"
   /// The picker on a machine with nothing signed in: it opens on the Free
@@ -2375,6 +2377,8 @@ struct ADEPreviewScreenHost: View {
       }
     case .modelPicker:
       WorkModelPickerPreviewHost()
+    case .modelPickerActions:
+      WorkModelPickerActionsPreviewHost()
     case .modelPickerCopilot:
       WorkCopilotAutoPickerPreviewHost()
     case .modelPickerFree:
@@ -2889,6 +2893,28 @@ private struct WorkModelPickerPreviewHost: View {
         harnessPresets: WorkModelPickerPreviewData.presets,
         isBusy: false,
         onSelectPreset: { _ in },
+        onSelect: { _, _, _, _ in }
+      )
+      .environmentObject(WorkPreviewData.syncService)
+    }
+  }
+}
+
+private struct WorkModelPickerActionsPreviewHost: View {
+  @StateObject private var draft: WorkChatComposerDraftState = {
+    let state = WorkChatComposerDraftState()
+    state.text = "ultracode Build the pricing page"
+    return state
+  }()
+
+  var body: some View {
+    NavigationStack {
+      WorkModelPickerSheet(
+        currentModelId: "",
+        currentProvider: "claude",
+        messageActions: AnyView(WorkMessageActionsMenuButton(provider: "claude", effort: "high", draftState: draft)),
+        currentReasoningEffort: "high",
+        isBusy: false,
         onSelect: { _, _, _, _ in }
       )
       .environmentObject(WorkPreviewData.syncService)

@@ -603,6 +603,9 @@ struct WorkChatSummaryRenderContext: Equatable {
   /// provider, so the composer shows no access controls and its model picker
   /// offers only that provider's models.
   var isSideChat = false
+  /// The chat runs a custom harness (`presetId`): it reads "ultrathink" only
+  /// when its source model is a Claude one (desktop `sourceReadsUltrathink`).
+  var runsHarness = false
   /// A side chat whose model is fixed: it answers through the main chat's own
   /// session (Copilot opened mid-turn), or runs on a Custom provider, which
   /// picks the model. Desktop `sideChatModelFixed`.
@@ -708,6 +711,7 @@ struct WorkChatSummaryRenderContext: Equatable {
       .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     self.sideChatModelFixed = self.isSideChat
       && (summary.sideChatAsksMain == true || summary.presetId?.isEmpty == false)
+    self.runsHarness = summary.presetId?.isEmpty == false
     self.remoteDevices = workRemoteWorkDevices(summary.remoteWork)
   }
 
@@ -1330,6 +1334,9 @@ struct WorkChatSessionView: View {
   @State var proofDrawerFocus: WorkProofDrawerFocus?
   @StateObject var handoffSendGate = WorkHandoffSendGate()
   @State var steerEditDrafts: [String: String] = [:]
+  /// The composer's draft, held without watching it (typing must not redraw
+  /// this screen); the model picker's actions control watches it itself.
+  @State var composerDraftRef = WorkComposerDraftRef()
   @State var modelPickerPresented = false
   /// The Copilot tiers the picker reported for the selection in progress.
   @State var pickedCopilotTiers: (String, String?)? = nil
@@ -3120,6 +3127,7 @@ struct WorkChatSessionView: View {
             .transition(.opacity)
           }
           WorkChatComposerCard(
+            draftRef: composerDraftRef,
             chatSummary: chatSummaryContext,
             contextMeter: composerContextMeter,
             compactFirstOffer: composerCompactFirstOffer,
@@ -4015,6 +4023,21 @@ struct WorkChatSessionView: View {
           WorkModelPickerSheet(
             currentModelId: currentModelId,
             currentProvider: chatSummaryContext.provider,
+            // The chat's own agent and effort: a model picked here but not
+            // yet taken by the chat does not change them.
+            messageActions: composerDraftRef.state.map { draft in
+              AnyView(WorkMessageActionsMenuButton(
+                provider: chatSummaryContext.provider,
+                effort: chatSummaryContext.reasoningEffort,
+                // A side chat is a read-only helper: Ultrathink only (as on desktop).
+                ultrathinkOnly: chatSummaryContext.isSideChat,
+                readsUltrathink: workModelReadsUltrathink(
+                  runsHarness: chatSummaryContext.runsHarness,
+                  modelId: chatSummaryContext.currentModelId
+                ),
+                draftState: draft
+              ))
+            },
             currentReasoningEffort: chatSummaryContext.reasoningEffort,
             currentCodexFastMode: chatSummaryContext.effectiveFastMode,
             fastModeAllowed: chatSummaryContext.fastModeAllowed,
@@ -4385,6 +4408,7 @@ func workChatActiveSendCapability(
 }
 
 private struct WorkChatComposerCard: View {
+  let draftRef: WorkComposerDraftRef
   let chatSummary: WorkChatSummaryRenderContext
   /// The context meter rides the composer, as on desktop.
   let contextMeter: WorkComposerContextMeterModel?
@@ -4437,6 +4461,7 @@ private struct WorkChatComposerCard: View {
 
   var body: some View {
     WorkChatComposerDraftInput(
+      draftRef: draftRef,
       chatSummary: chatSummary,
       contextMeter: contextMeter,
       compactFirstOffer: compactFirstOffer,
@@ -4483,6 +4508,7 @@ private struct WorkChatComposerDraftInput: View {
   @Environment(\.workChatComposerMachineName) private var machineName
   @Environment(\.workChatComposerLaneMove) private var laneMove
   @Environment(\.verticalSizeClass) private var verticalSizeClass
+  let draftRef: WorkComposerDraftRef
   let chatSummary: WorkChatSummaryRenderContext
   let contextMeter: WorkComposerContextMeterModel?
   var compactFirstOffer: WorkCompactFirstOffer? = nil
@@ -5025,6 +5051,7 @@ private struct WorkChatComposerDraftInput: View {
     }
     .onAppear {
       configureSuggestionController()
+      draftRef.state = draftState
     }
     #if DEBUG
     // Scroll-bench fixture: `-adeBenchFocusComposer` raises the keyboard once
@@ -5814,6 +5841,11 @@ struct WorkChatComposerPendingSend: Equatable {
   let token: UUID?
   let key: String
   let text: String
+}
+
+/// A plain (not observed) handle on the composer's draft object.
+final class WorkComposerDraftRef {
+  weak var state: WorkChatComposerDraftState?
 }
 
 final class WorkChatComposerDraftState: ObservableObject {

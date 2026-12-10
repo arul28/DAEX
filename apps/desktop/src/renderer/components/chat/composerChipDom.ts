@@ -1,10 +1,13 @@
-// Serializing the composer's contentEditable DOM back to draft text.
+// Serializing the composer's contentEditable DOM back to draft text, and
+// editing its text in place (message actions) without losing chips.
 //
 // One walker, used by two callers that must never disagree: `serializeRichEditor`
 // (what gets sent) and the clipboard writer (what gets copied). They were two
 // copies of the same traversal, and the copy had ALREADY lost the chat-context
 // placeholder handling below — so copying a selection containing a chat-context
 // chip produced different text than sending the same draft.
+
+import { draftHasMessageAction, setMessageActionInDraft, type ComposerMessageAction } from "../../../shared/composerMessageActions";
 
 /** Chip kind whose text is stashed behind a placeholder across whitespace collapsing. */
 const CHAT_CONTEXT_CHIP = "chat-context";
@@ -426,4 +429,101 @@ export function hydrateTokenChipsInEditor<Match extends { start: number; end: nu
     changed = true;
   }
   return changed;
+}
+
+// ── Message actions in the rich editor ──────────────────────────────────────
+
+/** The editor's text a person can edit: every text node outside a chip. */
+export function editableTextNodes(root: HTMLElement): Text[] {
+  const texts: Text[] = [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const text = node as Text;
+    if (!text.parentElement?.closest("[contenteditable='false']")) texts.push(text);
+  }
+  return texts;
+}
+
+/**
+ * Whether the editor's own text carries a keyword action. A chip's text (a
+ * link to `…/ultracode`) does not count: the person cannot edit it, so its
+ * switch could never turn the action off.
+ */
+export function editorHasKeywordAction(root: HTMLElement, action: Pick<ComposerMessageAction, "trigger">): boolean {
+  return action.trigger.kind === "keyword" && editableTextNodes(root).some((text) => draftHasMessageAction(text.data, action));
+}
+
+/** What starts the message: the first text with content, or a chip; null for an empty editor. */
+function leadingContent(root: HTMLElement): Text | HTMLElement | null {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      if ((node as Text).data.trim()) return node as Text;
+      continue;
+    }
+    if ((node as HTMLElement).contentEditable === "false") return node as HTMLElement;
+  }
+  return null;
+}
+
+/** Removes a chip and the one space typed after it. */
+function removeChip(chip: HTMLElement): void {
+  const next = chip.nextSibling;
+  if (next?.nodeType === Node.TEXT_NODE) (next as Text).data = (next as Text).data.replace(/^ /, "");
+  chip.remove();
+}
+
+/**
+ * Adds or removes one message action (`shared/composerMessageActions.ts`) in
+ * the rich editor. It edits the editor's own nodes, so chips and links
+ * survive: a command starts the message, as text or as the command chip the
+ * slash menu inserts; a keyword goes first, or at the end when a command
+ * starts the message. The caller serializes the editor afterwards.
+ */
+export function setMessageActionInEditor(
+  root: HTMLElement,
+  action: Pick<ComposerMessageAction, "trigger">,
+  enabled: boolean,
+  allActions: readonly Pick<ComposerMessageAction, "trigger">[],
+  serialized: string,
+): void {
+  const { trigger } = action;
+  // Typing and pasting can split one word over several text nodes.
+  root.normalize();
+  if (trigger.kind === "keyword") {
+    if (!enabled) {
+      for (const text of editableTextNodes(root)) {
+        const next = setMessageActionInDraft(text.data, action, false, allActions);
+        if (next !== text.data) text.data = next;
+      }
+      return;
+    }
+    if (editorHasKeywordAction(root, action)) return;
+    if (serialized.trimStart().startsWith("/")) {
+      root.append(document.createTextNode(/\s$/.test(serialized) ? trigger.keyword : ` ${trigger.keyword}`));
+    } else {
+      root.insertBefore(document.createTextNode(`${trigger.keyword} `), root.firstChild);
+    }
+    return;
+  }
+  let lead = leadingContent(root);
+  if (lead instanceof HTMLElement) {
+    const chipCommand = lead.dataset.composerChip === "command" ? lead.dataset.composerChipText?.trim().toLowerCase() ?? null : null;
+    if (chipCommand === trigger.command.toLowerCase()) {
+      if (!enabled) removeChip(lead);
+      return;
+    }
+    const isActionCommand = allActions.some((other) => other.trigger.kind === "command" && other.trigger.command.toLowerCase() === chipCommand);
+    if (!enabled || !isActionCommand) {
+      if (enabled) root.insertBefore(document.createTextNode(`${trigger.command} `), root.firstChild);
+      return;
+    }
+    removeChip(lead);
+    lead = leadingContent(root);
+  }
+  if (lead instanceof Text) {
+    lead.data = setMessageActionInDraft(lead.data, action, enabled, allActions);
+  } else if (enabled) {
+    root.insertBefore(document.createTextNode(`${trigger.command} `), root.firstChild);
+  }
 }

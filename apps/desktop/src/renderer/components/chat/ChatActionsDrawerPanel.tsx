@@ -1,4 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { CaretRight } from "@phosphor-icons/react";
 import { cn } from "../ui/cn";
 
 export type ChatActionsDrawerSection = {
@@ -26,7 +27,6 @@ export function ChatActionsFooterRow({
   icon,
   label,
   status,
-  trailing,
   title,
   testId,
   onClick,
@@ -34,8 +34,6 @@ export function ChatActionsFooterRow({
   icon: ReactNode;
   label: string;
   status: ReactNode;
-  /** After the status (a chevron). */
-  trailing?: ReactNode;
   title: string;
   testId: string;
   onClick: () => void;
@@ -51,7 +49,8 @@ export function ChatActionsFooterRow({
       {icon}
       <span className="min-w-0 flex-1 truncate text-fg/75">{label}</span>
       <span className="shrink-0 truncate text-fg/45 group-hover:text-fg/70">{status}</span>
-      {trailing}
+      {/* Every row opens something: one chevron in one place, so the rows line up. */}
+      <CaretRight size={10} weight="bold" className="shrink-0 text-fg/30 group-hover:text-fg/60" aria-hidden />
     </button>
   );
 }

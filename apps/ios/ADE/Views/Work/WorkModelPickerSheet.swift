@@ -85,10 +85,15 @@ struct WorkModelPickerSheet: View {
   /// runs an ADE Free Model: their rows stay listed, greyed with the lock and
   /// the reason, and a tap only says why.
   let adeFreeModelsBlockedInChat: Bool
+  /// The footer's per-message actions (`WorkMessageActionsMenuButton`), built
+  /// by the caller for its chat's agent, effort and draft. Nil where there is
+  /// no message to change (a handoff).
+  let messageActions: AnyView?
 
   init(
     currentModelId: String,
     currentProvider: String,
+    messageActions: AnyView? = nil,
     currentReasoningEffort: String = "",
     currentCodexFastMode: Bool = false,
     fastModeAllowed: Bool = true,
@@ -113,6 +118,7 @@ struct WorkModelPickerSheet: View {
     adeFreeModelsBlockedInChat: Bool = false,
     onSelect: @escaping (WorkModelOption, String?, String, Bool) -> Void
   ) {
+    self.messageActions = messageActions
     self.cloudCatalog = cloudCatalog
     self.freeModelsMachine = freeModelsMachine
     self.catalogMachine = catalogMachine
@@ -836,7 +842,8 @@ struct WorkModelPickerSheet: View {
       model: selectedModel,
       provider: selectedModel.map(runtimeProvider(for:)) ?? selectedRuntimeProvider,
       reasoningEffort: selectedReasoningEffort,
-      fastModeEnabled: selectedCodexFastMode
+      fastModeEnabled: selectedCodexFastMode,
+      messageActions: messageActions
     )
     .padding(.horizontal, 14)
     .padding(.vertical, 10)
@@ -2424,6 +2431,7 @@ struct ModelPickerCurrentModelBar: View {
   let provider: String
   let reasoningEffort: String
   let fastModeEnabled: Bool
+  var messageActions: AnyView? = nil
 
   private var logoProvider: String {
     model?.provider ?? provider
@@ -2435,6 +2443,13 @@ struct ModelPickerCurrentModelBar: View {
   }
 
   var body: some View {
+    HStack(spacing: 8) {
+      info
+      if let messageActions { messageActions }
+    }
+  }
+
+  private var info: some View {
     HStack(spacing: 9) {
       WorkProviderBareLogo(
         provider: logoProvider,

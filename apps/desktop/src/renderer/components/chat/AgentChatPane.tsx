@@ -26084,6 +26084,7 @@ export function AgentChatPane({
               return sent;
             }}
             parallelChatMode={parallelChatMode}
+            messageActionScope={selectedSession?.sideChatParentSessionId ? "none" : chatScope?.kind === "lane_share_guest" ? "keywords" : "all"}
             onParallelChatModeChange={(enabled) => {
               if (enabled && attachments.length > PARALLEL_CHAT_MAX_ATTACHMENTS) {
                 setError({ message: `Parallel mode supports up to ${PARALLEL_CHAT_MAX_ATTACHMENTS} attachments. ${attachments.length - PARALLEL_CHAT_MAX_ATTACHMENTS} attachment(s) were removed.`, kind: "hint" });
