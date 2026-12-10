@@ -321,6 +321,7 @@ export function useNativeBrowserViewBounds({
   const underlayCaptureRef = useRef<Promise<void> | null>(null);
   const underlayFadeTimerRef = useRef<number | null>(null);
   const underlayRestoreTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
   const latestSetBoundsPromiseRef = useRef<Promise<void>>(Promise.resolve());
   const lastReassertAtRef = useRef(0);
   const lastReportedVisibleRef = useRef<boolean | null>(null);
@@ -541,17 +542,22 @@ export function useNativeBrowserViewBounds({
     // Keep the frozen frame painted underneath until `setBounds(visible: true)`
     // settles and Chromium has painted the returning native WebContentsView.
     void latestSetBoundsPromiseRef.current.finally(() => {
-      if (browserInputSuppressedRef.current || browserOverlayOccludedRef.current) return;
+      if (!mountedRef.current || browserInputSuppressedRef.current || browserOverlayOccludedRef.current) return;
       underlayRestoreTimerRef.current = window.setTimeout(() => {
         underlayRestoreTimerRef.current = null;
+        if (!mountedRef.current) return;
         startFade();
       }, UNDERLAY_RESTORE_HOLD_MS);
     });
   }, []);
 
-  useEffect(() => () => {
-    if (underlayRestoreTimerRef.current != null) window.clearTimeout(underlayRestoreTimerRef.current);
-    if (underlayFadeTimerRef.current != null) window.clearTimeout(underlayFadeTimerRef.current);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (underlayRestoreTimerRef.current != null) window.clearTimeout(underlayRestoreTimerRef.current);
+      if (underlayFadeTimerRef.current != null) window.clearTimeout(underlayFadeTimerRef.current);
+    };
   }, []);
 
   useEffect(() => {
