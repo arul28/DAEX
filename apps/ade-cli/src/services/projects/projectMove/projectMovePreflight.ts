@@ -91,7 +91,7 @@ export async function filesMentioningPath(
   checkouts: string[],
   sourceRoot: string,
   oldSpellings: string[],
-  options: { budgetMs?: number } = {},
+  options: { budgetMs?: number; onIncomplete?: () => void } = {},
 ): Promise<string[]> {
   const deadline = options.budgetMs ? Date.now() + options.budgetMs : null;
   const found = new Set<string>();
@@ -103,7 +103,11 @@ export async function filesMentioningPath(
   for (const checkout of ordered) {
     if (found.size >= MAX_MENTIONS) break;
     const left = deadline === null ? GIT_GREP_TIMEOUT_MS : Math.min(GIT_GREP_TIMEOUT_MS, deadline - Date.now());
-    if (left <= 0) break;
+    if (left <= 0) {
+      // Checkouts left unsearched: the list is partial, not clean.
+      options.onIncomplete?.();
+      break;
+    }
     const isMain = path.resolve(checkout) === path.resolve(sourceRoot);
     try {
       const { stdout } = await execFileAsync(
@@ -118,8 +122,11 @@ export async function filesMentioningPath(
         else if (mainMentioned.has(file)) continue;
         found.add(path.relative(sourceRoot, path.join(checkout, file)));
       }
-    } catch {
-      // exit 1: no match; anything else: not a git checkout or git busy
+    } catch (error) {
+      // exit 1: no match; anything else: not a git checkout or git busy.
+      // A grep stopped by its time limit never finished this checkout.
+      const stopped = error as { killed?: boolean; signal?: string | null } | null;
+      if (stopped?.killed || stopped?.signal) options.onIncomplete?.();
     }
     for (const name of UNTRACKED_CONFIG_FILES) {
       const gitName = name.split(path.sep).join("/");

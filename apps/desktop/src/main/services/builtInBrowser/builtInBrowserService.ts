@@ -429,7 +429,14 @@ function scrollProbeSource(phase: "begin" | "check" | "script", args: { x: numbe
         || (/(auto|scroll|overlay)/.test(s.overflowX) && roomX(el, el.clientWidth));
     };
     let target = null;
-    for (let n = document.elementFromPoint(a.x, a.y); n && n !== document.body && n !== document.documentElement;) {
+    const hit = document.elementFromPoint(a.x, a.y);
+    // Over an embedded frame the wheel scrolls inside it, which this document
+    // cannot see: report nothing to scroll here, so no fallback moves the outer page.
+    if (hit && /^(IFRAME|FRAME|EMBED|OBJECT)$/.test(hit.tagName)) {
+      g.__daexScrollProbe = null;
+      return answer(false, null);
+    }
+    for (let n = hit; n && n !== document.body && n !== document.documentElement;) {
       if (canScroll(n)) { target = n; break; }
       const parent = n.parentElement;
       const rootNode = n.getRootNode && n.getRootNode();

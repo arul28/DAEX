@@ -1115,14 +1115,22 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
       }),
       run("mentions", "Files don't name the old folder", async () => {
         if (!moved) return [];
-        const files = await filesMentioningPath(ctx.checkouts.map((checkout) => checkout.root), projectRoot, ctx.previousSpellings, { budgetMs: HEALTH_MENTIONS_BUDGET_MS });
+        let incomplete = false;
+        const files = await filesMentioningPath(ctx.checkouts.map((checkout) => checkout.root), projectRoot, ctx.previousSpellings, {
+          budgetMs: HEALTH_MENTIONS_BUDGET_MS,
+          onIncomplete: () => { incomplete = true; },
+        });
+        // An unfinished search with nothing found is "couldn't check", never a pass.
+        if (incomplete && !files.length) throw new Error(`Stopped after ${HEALTH_MENTIONS_BUDGET_MS / 1000} s before every lane was searched.`);
         if (!files.length) return [];
         return [{
           id: "mentions",
           area: "location",
           severity: "info",
           title: `${plural(files.length, "file")} name${files.length === 1 ? "s" : ""} the old folder`,
-          detail: `Scripts and settings with the old path run in the wrong place or fail. ${BRAND.NAME} doesn't edit your files; an agent can go through them with you.`,
+          detail: `Scripts and settings with the old path run in the wrong place or fail. ${BRAND.NAME} doesn't edit your files; an agent can go through them with you.${
+            incomplete ? " The search stopped before every lane, so there may be more." : ""
+          }`,
           items: files,
         }];
       }),
