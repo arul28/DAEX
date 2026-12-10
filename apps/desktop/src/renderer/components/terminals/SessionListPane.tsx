@@ -165,10 +165,8 @@ import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 import {
   UNGROUPED_WORK_GROUP_KEY,
-  classifyMergedPrFollowUp,
   collectWorkGroups,
   evaluateWorkGroupFocus,
-  isLaneStatusDirty,
   resolveWorkGroupAccentColor,
   sameWorkGroup,
   workGroupCanonicalKey,
@@ -5008,44 +5006,6 @@ export const SessionListPane = React.memo(function SessionListPane({
     workGroupBuckets.workingList,
   ]);
 
-  // Clean-merged PR sessions still sitting in Active (deterministic zero-LLM check).
-  const cleanMergedActiveSessions = useMemo(() => {
-    const clean: TerminalSessionSummary[] = [];
-    for (const lane of mainLanes) {
-      const list = sessionsGroupedByLane?.get(lane.id) ?? [];
-      const lanePrs = boundMachineLanePrs(prsByLaneId, lane.id);
-      const primaryPr = selectPrimaryLanePr(lane, lanePrs);
-      if (primaryPr?.state !== "merged") continue;
-      const laneIsDirty = isLaneStatusDirty(lane);
-      for (const session of list) {
-        if (workNesting.excludedTopLevelIds.has(session.id)) continue;
-        if (unfilteredQuietBuckets.settled.has(session.id) || unfilteredQuietBuckets.snoozed.has(session.id)) continue;
-        const bucket = sessionStatusBucket(session);
-        const fu = classifyMergedPrFollowUp({
-          prState: primaryPr.state,
-          prNumber: primaryPr.githubPrNumber,
-          laneIsDirty,
-          hasActiveWork: bucket === "running" || busySubagentParentIds.has(session.id) || Boolean(session.activePrWatch),
-          attentionRequestedAt: session.attentionRequestedAt ?? null,
-          attentionMessage: session.attentionMessage ?? null,
-          statusNote: session.statusNote ?? null,
-          lastOutputPreview: session.lastOutputPreview ?? null,
-          jevVerdict: session.prFollowUpVerdict ?? null,
-        });
-        if (fu.kind === "clean_done") clean.push(session);
-      }
-    }
-    return clean;
-  }, [
-    busySubagentParentIds,
-    mainLanes,
-    prsByLaneId,
-    sessionsGroupedByLane,
-    unfilteredQuietBuckets.settled,
-    unfilteredQuietBuckets.snoozed,
-    workNesting.excludedTopLevelIds,
-  ]);
-
   const assignWorkGroupTargets = useCallback(
     (sessionIds: readonly string[], targetGroup: SessionWorkGroup | null) => {
       const routable: Array<{ sessionId: string; binding: OpenProjectBinding | null }> = [];
@@ -5517,25 +5477,6 @@ export const SessionListPane = React.memo(function SessionListPane({
           GROUP_STACK_CLASS,
         )}
       </div>
-      {cleanMergedActiveSessions.length > 0 ? (
-        <Banner
-          layout="inline"
-          testId="work-clean-merged-sweep"
-          style={{ margin: "0 4px" }}
-          model={{
-            id: "work-clean-merged-sweep",
-            tone: "success",
-            title: `${cleanMergedActiveSessions.length} merged ${cleanMergedActiveSessions.length === 1 ? "PR" : "PRs"} ready to settle`,
-            actions: [
-              {
-                label: "Settle clean",
-                onClick: () => void settleSessions(cleanMergedActiveSessions),
-              },
-            ],
-            dismiss: false,
-          }}
-        />
-      ) : null}
       {orphanLaneGroups.map(([laneId, list]) => {
         const laneHandoffJobs = handoffJobsByLaneId.get(laneId) ?? [];
         const collapsed = workCollapsedLaneIds.includes(laneId);
