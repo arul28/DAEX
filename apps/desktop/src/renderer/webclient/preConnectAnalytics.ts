@@ -262,7 +262,13 @@ let humanWatchInstalled = false;
 let pointerMoves = 0;
 let lastPointer = "";
 let currentUserId: string | null = null;
+let identityGeneration = 0;
+const pendingIdentifyPairs = new Set<string>();
 const stateListeners = new Set<() => void>();
+
+function identifyPairKey(userHash: string, anonId: string): string {
+  return `${userHash}:${anonId}`;
+}
 
 function notifyStateListeners(): void {
   for (const listener of [...stateListeners]) {
@@ -375,7 +381,28 @@ function flush(): void {
   const token = projectToken();
   const batch = queue;
   queue = [];
-  if (!url || !token || batch.length === 0 || !allowed() || !humanVerified) return;
+  const identifyPairs: Array<{ userHash: string; anonId: string }> = [];
+  for (const item of batch) {
+    if (
+      item.event === "$identify"
+      && typeof item.properties.distinct_id === "string"
+      && typeof item.properties.$anon_distinct_id === "string"
+    ) {
+      identifyPairs.push({
+        userHash: item.properties.distinct_id,
+        anonId: item.properties.$anon_distinct_id,
+      });
+    }
+  }
+  const clearPendingIdentify = () => {
+    for (const pair of identifyPairs) {
+      pendingIdentifyPairs.delete(identifyPairKey(pair.userHash, pair.anonId));
+    }
+  };
+  if (!url || !token || batch.length === 0 || !allowed() || !humanVerified) {
+    clearPendingIdentify();
+    return;
+  }
   try {
     void fetch(url, {
       method: "POST",
@@ -384,9 +411,24 @@ function flush(): void {
       credentials: "omit",
       keepalive: true,
       referrerPolicy: "no-referrer",
-    }).catch(() => undefined);
+    }).then((response) => {
+      clearPendingIdentify();
+      if (!response?.ok || identifyPairs.length === 0) return;
+      const store = storage();
+      if (!store) return;
+      const identified = readIdentifiedPairs(store);
+      for (const { userHash, anonId } of identifyPairs) {
+        const known = new Set(identified[userHash] ?? []);
+        known.add(anonId);
+        identified[userHash] = [...known].slice(-5);
+      }
+      writeIdentifiedPairs(store, identified);
+    }).catch(() => {
+      clearPendingIdentify();
+    });
   } catch {
     // A capture never breaks the page.
+    clearPendingIdentify();
   }
 }
 
@@ -508,6 +550,7 @@ function writeIdentifiedPairs(store: Storage, pairs: Record<string, string[]>): 
 export function identifyWebClientAccount(userId: string | null): Promise<void> {
   const normalized = userId?.trim() || null;
   if (normalized !== currentUserId) {
+    identityGeneration += 1;
     currentUserId = normalized;
     notifyStateListeners();
   }
@@ -516,19 +559,26 @@ export function identifyWebClientAccount(userId: string | null): Promise<void> {
   if (!captureUrl() || !projectToken() || !allowed()) return Promise.resolve();
   const store = storage();
   if (!store) return Promise.resolve();
+  // Capture the generation and candidate anonymous IDs synchronously before
+  // awaiting `hashAccount` so a concurrent sign-out/rotation can never link
+  // newly created anonymous activity to the previous account.
+  const generation = identityGeneration;
+  const candidates = new Set<string>();
+  const localAnon = store.getItem(ID_KEY);
+  if (isValidAnonId(localAnon)) candidates.add(localAnon);
+  const marketingAnon = store.getItem(MARKETING_ANON_ID_KEY);
+  if (isValidAnonId(marketingAnon)) candidates.add(marketingAnon);
+  if (candidates.size === 0) return Promise.resolve();
+
   return (async () => {
     const userHash = await hashAccount(normalized);
-    if (!userHash || !allowed()) return;
-    const candidates = new Set<string>();
-    const localAnon = store.getItem(ID_KEY);
-    if (isValidAnonId(localAnon)) candidates.add(localAnon);
-    const marketingAnon = store.getItem(MARKETING_ANON_ID_KEY);
-    if (isValidAnonId(marketingAnon)) candidates.add(marketingAnon);
-    if (candidates.size === 0) return;
+    if (!userHash || !allowed() || identityGeneration !== generation || currentUserId !== normalized) return;
 
     const identified = readIdentifiedPairs(store);
     const known = new Set(identified[userHash] ?? []);
-    const unstitched = [...candidates].filter((id) => !known.has(id));
+    const unstitched = [...candidates].filter(
+      (id) => !known.has(id) && !pendingIdentifyPairs.has(identifyPairKey(userHash, id)),
+    );
     if (unstitched.length === 0) return;
 
     const version = webClientVersion();
@@ -536,7 +586,8 @@ export function identifyWebClientAccount(userId: string | null): Promise<void> {
     const nowIso = new Date().toISOString();
     let sentAny = false;
     for (const anonId of unstitched) {
-      if (!reserve(`identify:${userHash}:${anonId}`, 24 * 60 * 60_000, Date.now())) continue;
+      if (!reserve(`identify:${userHash}:${anonId}`, 60_000, Date.now())) continue;
+      pendingIdentifyPairs.add(identifyPairKey(userHash, anonId));
       queue.push({
         event: "$identify",
         uuid: crypto.randomUUID(),
@@ -563,12 +614,9 @@ export function identifyWebClientAccount(userId: string | null): Promise<void> {
           $geoip_disable: true,
         },
       });
-      known.add(anonId);
       sentAny = true;
     }
     if (sentAny) {
-      identified[userHash] = [...known].slice(-5);
-      writeIdentifiedPairs(store, identified);
       scheduleFlush();
     }
   })().catch(() => undefined);
@@ -576,8 +624,11 @@ export function identifyWebClientAccount(userId: string | null): Promise<void> {
 
 /** Rotates anonymous ids on web sign-out so a later account cannot merge with the previous one. */
 export function resetWebClientAnalyticsIdentity(): void {
+  identityGeneration += 1;
   currentUserId = null;
   accountHash = null;
+  pendingIdentifyPairs.clear();
+  queue = queue.filter((item) => item.event !== "$identify");
   try {
     const store = storage();
     store?.removeItem(ID_KEY);
