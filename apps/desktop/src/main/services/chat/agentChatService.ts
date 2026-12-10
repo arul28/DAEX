@@ -3026,10 +3026,12 @@ function persistedCopilotSessionId(
  * a usage-limit resume, `orchestrationOrigin`, `spawnDispatch`, and any
  * `sentBy`: the CTO's, another scout's or a chat's ask). On top of that: not
  * a lane-share guest's, not an outside app's through DAEX MCP (`remoteMcp`),
- * and not a recovery prompt.
+ * not a recovery prompt, and not a card's answer sent as a message
+ * (`pendingInputAnswer`): the turn it starts goes on with the card's work.
  */
 const isPersonTypedMessage = (metadata: AgentChatEventMetadata | null | undefined): boolean =>
   isPersonAuthoredUserMessage(metadata)
+  && !metadata?.pendingInputAnswer
   && !metadata?.laneShareGuestSend
   && metadata?.author?.kind !== "guest"
   && !metadata?.remoteMcp
@@ -32521,14 +32523,17 @@ export function createAgentChatService(args: {
       // notice; a chat that does not report back (`peer`) only closes its card.
       // Causality and dedupe are derived from persisted
       // transcript metadata, so process restarts do not sever the channel.
-      // A turn a restart closed while it waited on the person reports nothing:
-      // the parent already heard that the child waits on the user, and it
-      // goes on when the person answers.
+      // A turn a restart closed while it waited on the person reports nothing
+      // yet: the person's answer continues it, and that turn reports. An
+      // answer that continues nothing reports the stop then
+      // (`settleUnclaimedPendingInput`).
       if (normalizedEvent.waitedOnPerson !== true) {
         reportChildSpawnEnded(managed.session.id, normalizedEvent.status, "done", normalizedEvent.turnId);
       }
       managed.lastTurnInterrupted = normalizedEvent.status === "interrupted";
-      if (managed.session.sideChatParentSessionId && doneFinishedWork(normalizedEvent)) {
+      // Also for a turn that waited on the person: its lines are not
+      // forwarded again later (keyed by turn), and the answer runs a new turn.
+      if (managed.session.sideChatParentSessionId && normalizedEvent.status === "completed") {
         forwardSideChatSendsToMain(managed, normalizedEvent.turnId);
       }
       // A main chat's finished turn is one its side chat (or the one being
@@ -92542,6 +92547,7 @@ export function createAgentChatService(args: {
       // re-send the same answer as a message either.
       logger.info("agent_chat.pending_input_already_answered", { sessionId, itemId, decision });
       endLoadedWait(managed, itemId);
+      persistChatState(managed);
       return;
     }
     const accepted = decision === "accept" || decision === "accept_for_session";
@@ -92676,10 +92682,8 @@ export function createAgentChatService(args: {
     // A plan card a restart cut off (Claude keeps its plan waiter in memory
     // only). Its answer changes the chat's mode, so DAEX does not guess it
     // from a message: it says how to go on.
-    const planCutByRestart = managed.awaitingInputAtLoad === true
-      && resolvedAs === null
-      && latestWork
-      && request?.kind === "plan_approval";
+    const waitedTurnCut = managed.awaitingInputAtLoad === true && resolvedAs === null && latestWork;
+    const planCutByRestart = waitedTurnCut && request?.kind === "plan_approval";
     settleDeadPendingInput(
       managed,
       itemId,
@@ -92696,6 +92700,10 @@ export function createAgentChatService(args: {
               ? `The agent that asked to add the MCP server ${mcpServerCard.server.name} stopped waiting, so ${BRAND.NAME} did not add it. Add it in Settings › Integrations › MCP servers, or ask the agent again.`
               : undefined,
     );
+    // The turn that waited on this card ended at the restart without a report
+    // (`done.waitedOnPerson`), and this answer continues nothing: a parent
+    // chat hears that it stopped (deduped by turn).
+    if (waitedTurnCut) reportChildSpawnEnded(sessionId, "interrupted", "done", request?.turnId ?? undefined);
   };
 
   /**

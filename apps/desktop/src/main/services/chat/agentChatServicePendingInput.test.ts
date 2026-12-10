@@ -18,13 +18,6 @@ import {
   LIVE_QUESTION_DECLINED_MODEL_MESSAGE,
   QUESTION_DECLINED_MODEL_MESSAGE,
 } from "../../../shared/pendingInputAnswers";
-import { isRestartInterruptedNotice } from "../../../shared/chatAutoResume";
-
-/** Notices about the card or the restart: what the person must not see after answering. */
-const cardOrRestartNotices = (events: AgentChatEventEnvelope[]) => events.filter((envelope) =>
-  envelope.event.type === "system_notice"
-  && (isRestartInterruptedNotice(envelope.event.message)
-    || /request|answer|restarted/i.test(envelope.event.message)));
 
 describe("createAgentChatService", () => {
   describe("pending input", () => {
@@ -757,7 +750,7 @@ describe("createAgentChatService", () => {
       expect(after).toContainEqual(expect.objectContaining({
         event: expect.objectContaining({ type: "pending_input_resolved", itemId: "cut-off-approval", resolution }),
       }));
-      expect(cardOrRestartNotices(after)).toEqual([]);
+      expect(after.filter((event) => event.event.type === "system_notice")).toEqual([]);
       // The turn that waited on the person ends as done, not "Interrupted", and without a chime.
       expect(after).toContainEqual(expect.objectContaining({
         event: expect.objectContaining({ type: "done", turnId: "turn-1", status: "completed", waitedOnPerson: true }),
@@ -821,7 +814,7 @@ describe("createAgentChatService", () => {
       expect(after).toContainEqual(expect.objectContaining({
         event: expect.objectContaining({ type: "pending_input_resolved", itemId: card.event.itemId, resolution: "accepted" }),
       }));
-      expect(cardOrRestartNotices(after)).toEqual([]);
+      expect(after.filter((event) => event.event.type === "system_notice")).toEqual([]);
       // Answered: the chat no longer waits on the person.
       await expect(restarted.getSessionSummary(session.id)).resolves.not.toMatchObject({ awaitingInput: true });
       restarted.forceDisposeAll();
