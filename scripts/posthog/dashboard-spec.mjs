@@ -91,6 +91,8 @@ export const PROPERTIES = Object.freeze({
   ACTION: "action",
   OUTCOME: "outcome",
   APP_VERSION: "app_version",
+  SHELL_VERSION: "shell_version",
+  LAYER_APPLIED: "layer_applied",
   RUNTIME_MODE: "runtime_mode",
   PROVIDER: "provider",
   MODEL_FAMILY: "model_family",

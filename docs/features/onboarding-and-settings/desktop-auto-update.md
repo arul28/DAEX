@@ -24,10 +24,18 @@ Paths are relative to `apps/desktop/src/` unless they start with `apps/`.
   `apps/ade-cli/src/services/runtime/updatePolicyStore.ts`: Stable, Beta,
   Traffic Cop rollout rings/kill switch, and the shared machine deny-list
   (`~/.ade/update-policy.json`).
-- `crashReferee.ts`, `externalCrashRescue.ts`, `desktopCrashReferee.ts`:
-  evidenced pre-window crash referee and external fallback payload rescue cache
-  (stored outside the app bundle under `~/.ade/rescue/` /
-  `%LOCALAPPDATA%\ADE\rescue\`).
+- `crashReferee.ts`, `externalCrashRescue.ts`, `desktopCrashReferee.ts`,
+  `effectiveAppVersion.ts`, `layerTelemetry.ts`, `main/bootShimEntry.ts`,
+  `apps/desktop/electron.cjs`, `apps/desktop/src/shared/layerSigningKeys.ts`,
+  `apps/desktop/src/main/services/shared/layers/` (`layerVerifier.ts`,
+  `layerStore.ts`, `bootShim.ts`, `execStub.ts`, `activeLayers.ts`),
+  `apps/ade-cli/src/brainStubEntry.ts`, `apps/ade-cli/src/layerExecEntry.ts`:
+  locked front-door shell (Electron fuses), permanent Brain stub (`cli.cjs` →
+  `cli-impl.cjs`), app-agnostic Ed25519 signed-layer SDK core (dormant/OFF by
+  default when signing keys are empty), evidenced pre-window crash referee and
+  external fallback payload rescue cache (stored outside the app bundle under
+  `~/.ade/rescue/` / `%LOCALAPPDATA%\ADE\rescue\`), unified boot-shim +
+  crash-referee ownership, and `effectiveAppVersion()`.
 - `main/services/uiProtocol/daexUiProtocol.ts`,
   `main/services/uiProtocol/legacyOriginMigration.ts`,
   `shared/originStorageCodec.ts`, `preload/originMigratePreload.ts`,
@@ -196,12 +204,60 @@ Beta is an update track of the normal install, not a separate app: same
 - **Database copies**: before a new version first opens a database, DAEX copies
   it to `<db>.pre-<version>-from-<previous>.bak` (SQLite online backup; Scouts
   database included). Settings › Advanced › Database copies lists them.
-- **Pre-window crash referee**: `desktopCrashReferee.ts` writes a launch marker
-  on boot and marks it healthy once the first BrowserWindow renders. After two
+- **Locked front-door shell, permanent Brain stub, and signed-layer SDK core**
+  (dormant/OFF until Wave 3 signing keys are provisioned):
+  - **Electron tamper fuses** (`apps/desktop/scripts/after-pack-runtime-fixes.cjs`):
+    flipped at the very end of `afterPack` (before code signing, with
+    `resetAdHocDarwinSignature: false` on macOS so `electron-builder` and
+    `after-sign-notarize.cjs` sign cleanly): `RunAsNode: true` (required for
+    `DAEX Brain`), `EnableEmbeddedAsarIntegrityValidation: true`,
+    `OnlyLoadAppFromAsar: true`, `EnableNodeOptionsEnvironmentVariable: false`,
+    `EnableNodeCliInspectArguments: false`, and
+    `GrantFileProtocolExtraPrivileges: true` (until `daex-ui://` replaces
+    `file://`).
+  - **App-agnostic signed-layer SDK core**
+    (`apps/desktop/src/main/services/shared/layers/`, Node built-ins only):
+    - `layerVerifier.ts`: verifies detached Ed25519 signatures over raw
+      `layer.json` bytes with dual-key rotation (`active`, `next`), failing
+      closed whenever no valid keys are configured; enforces monotonic
+      anti-downgrade `effectiveFloor = max(bakedFloor, storedFloor,
+      newestAcceptedMinSeq)` and `shellCompat` (`minShellVersion`,
+      `shellNativeHash`, `abiHash`, and `layer.version > shellVersion`);
+      `openVerifiedReader` eliminates TOCTOU by hashing and returning the exact
+      in-memory `Buffer` while rejecting symlinks and path traversal.
+    - `layerStore.ts`: atomic `<adeHome>/layers/<component>/` store
+      (`desktop` | `brain` | `skills`) with temp-write + fsync + rename,
+      Windows lock retry backoff, `.lkg` recovery, `quarantine`, `previousGood`,
+      and `gc(keep = 2)`.
+    - `bootShim.ts` + `main/bootShimEntry.ts`: runs from immutable
+      `apps/desktop/electron.cjs` inside `app.asar`, owns 2-strike pre-window JS
+      layer health via one unified launch marker keyed by
+      `shellVersion#layerId` (no native crash dump required for JS layers;
+      compiles verified bytes from memory with `m.paths` strictly locked to
+      `app.asar/node_modules`; never falls back in-process on error — relaunches
+      cleanly). Native crashes on a non-built-in layer quarantine the layer
+      first before escalating to full-shell `externalCrashRescue` rollback.
+      Exposes `globalThis.__daexBoot` (`markHealthy`, `reportCleanQuit`,
+      `effectiveAppVersion()`).
+  - **Permanent Brain stub and zero service-file churn**: packaged
+    `Resources/ade-cli/cli.cjs` is a small permanent boot stub
+    (`apps/ade-cli/src/brainStubEntry.ts`) beside `cli-impl.cjs` and
+    `layer-exec.cjs`. Generated macOS launchd plists and Windows startup
+    launchers no longer embed `ADE_RUNTIME_BUILD_HASH` /
+    `DAEX_RUNTIME_BUILD_HASH` (stopping service-file churn); the stub sets
+    `ADE_RUNTIME_BUILD_HASH` (active `layerId` or `cli-impl.cjs` digest) and
+    `ADE_AGENT_SKILLS_DIRS` (active verified `skills` layer root unless
+    explicitly set) in-process. Desktop (`localRuntimeConnectionPool.ts` and
+    `adeCliService.ts`) resolves active `brain` and `skills` layers through the
+    same shared helpers.
+- **Pre-window crash referee**: `bootShimEntry.ts` and `desktopCrashReferee.ts`
+  coordinate one unified launch marker on boot and mark it healthy once the
+  first BrowserWindow renders (`globalThis.__daexBoot.markHealthy()`). After two
   consecutive evidenced pre-window crashes (Crashpad `.dmp` or macOS `.ips`
   newer than the marker and within the same OS boot, ignoring force-quits and
   OS reboots), DAEX quarantines the version into `skippedVersions` and rolls
-  back atomically from the external rescue cache outside the app bundle.
+  back atomically from the external rescue cache outside the app bundle (or
+  quarantines the failing JS layer first before escalating).
 - **Privileged `daex-ui://app/` renderer origin & mount health ping**: packaged
   builds register `daex-ui` as a standard secure scheme (`daexUiProtocol.ts`),
   serve renderer assets exclusively for host `app` (from a verified in-memory

@@ -515,6 +515,70 @@ function pruneForeignDarwinArchPackages(runtimeRoot, context, platform) {
   }
 }
 
+function resolveElectronFuseTargetPath(context, platform, appBundlePath) {
+  if (platform === "darwin" && appBundlePath) {
+    return appBundlePath;
+  }
+  const appOutDir = String(context?.appOutDir || "");
+  if (platform === "win32") {
+    const productFilename = context?.packager?.appInfo?.productFilename || "ADE";
+    return path.join(appOutDir, `${productFilename}.exe`);
+  }
+  if (platform === "linux") {
+    const executable = context?.packager?.executableName || context?.packager?.appInfo?.productFilename || "ade-desktop";
+    const baseExecutablePath = path.join(appOutDir, executable);
+    const appImageRealBinary = `${baseExecutablePath}.bin`;
+    if (process.env.ADE_LINUX_APPIMAGE_BUILD === "1" || fs.existsSync(appImageRealBinary)) {
+      return appImageRealBinary;
+    }
+    return baseExecutablePath;
+  }
+  return null;
+}
+
+/**
+ * Locked front-door shell Electron Fuse configuration (Chapter 3 Wave 2A).
+ *
+ * - `RunAsNode: true` is REQUIRED for `DAEX Brain` (`ELECTRON_RUN_AS_NODE=1`).
+ * - `EnableEmbeddedAsarIntegrityValidation: true` + `OnlyLoadAppFromAsar: true`
+ *   seal the immutable shell (`app.asar`) against tampering.
+ * - `EnableNodeOptionsEnvironmentVariable: false` + `EnableNodeCliInspectArguments: false`
+ *   block `NODE_OPTIONS` and `--inspect` injection into packaged Electron binaries.
+ * - `GrantFileProtocolExtraPrivileges: true` stays enabled in Lane 2A; sibling
+ *   Lane 2B flips it to `false` once `daex-ui://app/` replaces `file://`.
+ * - `resetAdHocDarwinSignature: false` leaves macOS signing/notarization to
+ *   electron-builder and `after-sign-notarize.cjs`.
+ */
+function buildElectronFuseConfig(FuseVersion, FuseV1Options) {
+  return {
+    version: FuseVersion.V1,
+    resetAdHocDarwinSignature: false,
+    [FuseV1Options.RunAsNode]: true,
+    [FuseV1Options.EnableEmbeddedAsarIntegrityValidation]: true,
+    [FuseV1Options.OnlyLoadAppFromAsar]: true,
+    [FuseV1Options.EnableNodeOptionsEnvironmentVariable]: false,
+    [FuseV1Options.EnableNodeCliInspectArguments]: false,
+    [FuseV1Options.GrantFileProtocolExtraPrivileges]: true,
+  };
+}
+
+async function applyElectronFuses(context, platform, appBundlePath, deps = {}) {
+  const targetPath = resolveElectronFuseTargetPath(context, platform, appBundlePath);
+  if (!targetPath) {
+    throw new Error(`[afterPack] Unable to resolve Electron binary target for fuse flipping on platform "${platform}".`);
+  }
+  requireFile(targetPath, `Electron binary for fuse flipping (${platform})`);
+  const fusesModule = deps.fusesModule ?? await import("@electron/fuses");
+  const fuseConfig = buildElectronFuseConfig(fusesModule.FuseVersion, fusesModule.FuseV1Options);
+  const flipFusesImpl = deps.flipFuses ?? fusesModule.flipFuses;
+  const sentinelCount = await flipFusesImpl(targetPath, fuseConfig);
+  console.log(
+    `[afterPack] Flipped Electron tamper fuses on ${path.basename(targetPath)} `
+    + `(platform=${platform}, slices=${sentinelCount})`,
+  );
+  return { targetPath, fuseConfig, sentinelCount };
+}
+
 module.exports = async function afterPack(context) {
   const platform = context?.electronPlatformName;
   const packageChannel = resolvePackageChannel(context);
@@ -648,12 +712,22 @@ module.exports = async function afterPack(context) {
       throw new Error(`[afterPack] Missing unpacked runtime entry: ${scriptPath}`);
     }
   }
+
+  // Flip Electron tamper fuses LAST — strictly after all `app.asar` /
+  // `app.asar.unpacked` / `Info.plist` / `createBrainCopy` mutations and BEFORE
+  // electron-builder runs macOS/Windows code signing. On macOS `@electron/fuses`
+  // patches `Contents/Frameworks/Electron Framework.framework/Electron Framework`,
+  // which both `Contents/MacOS/ADE` and `Contents/MacOS/DAEX Brain` link against.
+  await applyElectronFuses(context, platform, appBundlePath);
 };
 
 // Exported for after-pack-runtime-fixes.test.mjs. The gate is the whole point of
 // this hook, and the regression it guards against (a package landing inside
 // app.asar) cannot be reproduced by planting a directory in the unpacked tree,
 // so it needs to be reachable without running electron-builder.
+module.exports.applyElectronFuses = applyElectronFuses;
 module.exports.assertNoRuntimeFetchedToolPackages = assertNoRuntimeFetchedToolPackages;
 module.exports.assertPackagedRuntimeTargets = assertPackagedRuntimeTargets;
+module.exports.buildElectronFuseConfig = buildElectronFuseConfig;
 module.exports.packagedRuntimeTargetsForContext = packagedRuntimeTargetsForContext;
+module.exports.resolveElectronFuseTargetPath = resolveElectronFuseTargetPath;

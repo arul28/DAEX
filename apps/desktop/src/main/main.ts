@@ -554,10 +554,9 @@ import {
   blockPackagedLaunchForCrossChannelSyncConflict,
   startCrossChannelSyncHostConflictCheck,
 } from "./services/sync/packagedSyncHostLaunchGate";
-import {
-  createDesktopCrashReferee,
-  type CrashRefereeTelemetryEvent,
-  type DesktopCrashReferee,
+import type {
+  CrashRefereeTelemetryEvent,
+  DesktopCrashReferee,
 } from "./services/updates/desktopCrashReferee";
 import {
   DAEX_UI_INDEX_URL,
@@ -571,6 +570,13 @@ import {
   runLegacyOriginMigration,
   type OriginMigrationAnalyticsOutcome,
 } from "./services/uiProtocol/legacyOriginMigration";
+import type { DesktopBootHandle } from "./bootShimEntry";
+import {
+  effectiveAppVersion,
+  isLayerApplied,
+  shellAppVersion,
+} from "./services/updates/effectiveAppVersion";
+import { flushLayerBootTelemetry } from "./services/updates/layerTelemetry";
 import { createAutoUpdateService, shouldShowInstalledNotice, WINDOWS_PREPARE_WATCHDOG_MS } from "./services/updates/autoUpdateService";
 import {
   createRecentInteractionBlocker,
@@ -2220,12 +2226,16 @@ app.whenReady().then(async () => {
       });
     }
   });
-  // Pre-window crash referee (PR #3166): evaluates evidenced pre-window crashes
-  // before creating any BrowserWindow. Rolls back cleanly to the verified external
-  // rescue fallback payload on 2 consecutive evidenced crashes of the same build.
+  // Unified pre-window crash referee (owned by bootShimEntry.ts on globalThis.__daexBoot):
+  // evaluates evidenced pre-window crashes before creating any BrowserWindow, with
+  // zero double-counting between JS layer strikes and native shell rollback.
+  const bootHandle = globalThis.__daexBoot as DesktopBootHandle | undefined;
+  const runningAppVersion = effectiveAppVersion(app.getVersion());
+  const runningShellVersion = shellAppVersion(app.getVersion());
+  const runningLayerApplied = isLayerApplied();
   const pendingCrashRefereeTelemetry: CrashRefereeTelemetryEvent[] = [];
   let desktopCrashReferee: DesktopCrashReferee | null = null;
-  if (app.isPackaged && !normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL)) {
+  if (app.isPackaged && !normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL) && bootHandle?.beginUnifiedCrashReferee) {
     const bootLogger = getMachineMainLogger();
     const earlyGlobalStatePath = path.join(app.getPath("userData"), "ade-state.json");
     let previousVersionForReferee: string | null = null;
@@ -2246,12 +2256,8 @@ app.whenReady().then(async () => {
       crashDumpsDir = null;
     }
     try {
-      desktopCrashReferee = createDesktopCrashReferee({
-        version: app.getVersion(),
+      const bootDecision = await bootHandle.beginUnifiedCrashReferee({
         previousVersion: previousVersionForReferee,
-        adeHome: resolveMachineAdeDir(),
-        channel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL),
-        execPath: process.execPath,
         crashDumpsDir,
         logger: bootLogger,
         stopService: async () => {
@@ -2262,18 +2268,16 @@ app.whenReady().then(async () => {
           pendingCrashRefereeTelemetry.push(event);
         },
       });
-      if (desktopCrashReferee) {
-        const bootDecision = await desktopCrashReferee.beginBoot(process.pid);
-        if (bootDecision.action === "rolled_back") {
-          bootLogger.warn("crashReferee.exiting_after_rollback", {
-            brokenVersion: app.getVersion(),
-            restoredVersion: bootDecision.rollbackResult?.restoredVersion ?? null,
-          });
-          await flushSentry(1_500).catch(() => undefined);
-          bootLogger.flushSync?.();
-          app.exit(0);
-          return;
-        }
+      desktopCrashReferee = bootHandle.desktopCrashReferee ?? null;
+      if (bootDecision?.action === "rolled_back") {
+        bootLogger.warn("crashReferee.exiting_after_rollback", {
+          brokenVersion: runningAppVersion,
+          restoredVersion: bootDecision.rollbackResult?.restoredVersion ?? null,
+        });
+        await flushSentry(1_500).catch(() => undefined);
+        bootLogger.flushSync?.();
+        app.exit(0);
+        return;
       }
     } catch (error) {
       bootLogger.warn("crashReferee.begin_boot_failed", {
@@ -3359,18 +3363,27 @@ app.whenReady().then(async () => {
   };
   const productAnalyticsStateFile = defaultProductAnalyticsStateFile(machineAdeLayout.adeDir);
   // As Sentry decides it: a package that did not come from a release workflow is `development`.
-  const analyticsReleaseChannel = resolveReleaseChannel({ env: process.env, packaged: reportsAsPackagedRelease(app.isPackaged), version: app.getVersion() });
+  const analyticsReleaseChannel = resolveReleaseChannel({ env: process.env, packaged: reportsAsPackagedRelease(app.isPackaged), version: runningAppVersion });
   const productAnalyticsService = getSharedProductAnalyticsService(productAnalyticsStateFile, () =>
     createProductAnalyticsService({
       stateFilePath: productAnalyticsStateFile,
       logger: localRuntimeLogger,
-      appVersion: app.getVersion(),
+      appVersion: runningAppVersion,
+      shellVersion: runningShellVersion,
+      layerApplied: runningLayerApplied,
       runtimeMode: app.isPackaged ? "desktop_packaged" : "desktop_development",
       releaseChannel: analyticsReleaseChannel,
       machineId: machineTelemetryIdReader(telemetryAdeDir),
     }));
   setSentryUserResolver(() => productAnalyticsService.getDistinctId());
   setSentryEventMirror(createExceptionAnalyticsMirror({ analytics: productAnalyticsService, surface: "desktop" }));
+  if (bootHandle) {
+    flushLayerBootTelemetry({
+      events: bootHandle.drainBootEvents(),
+      analytics: productAnalyticsService,
+      surface: "desktop",
+    });
+  }
   // Flush any pre-window crash referee telemetry recorded during early boot
   // (plus the most recent durable rollback audit so an immediate-exit rollback
   // reports on the very next launch without losing its PostHog event).
@@ -3501,7 +3514,7 @@ app.whenReady().then(async () => {
   // Set once the diagnostics service exists, which is created after the pool.
   let reportAppFallback: ((reason: string) => void) | null = null;
   let reportedAppFallbackSince: string | null = null;
-  const localRuntimePool = new LocalRuntimeConnectionPool(app.getVersion(), localRuntimeLogger, {
+  const localRuntimePool = new LocalRuntimeConnectionPool(runningAppVersion, localRuntimeLogger, {
     // A dev app's brain must never compete for the machine-wide sync host
     // lease: on 2026-09-21 a lane dev brain on a custom socket took the lease
     // from the installed ADE twice, and the agents running under that brain
@@ -4782,7 +4795,7 @@ app.whenReady().then(async () => {
   const autoUpdateService = createAutoUpdateService({
     prepareWatchdogMs: process.platform === "win32" ? WINDOWS_PREPARE_WATCHDOG_MS : undefined,
     logger: updateLogger,
-    currentVersion: app.getVersion(),
+    currentVersion: runningAppVersion,
     globalStatePath,
     manualInstallOnly: linuxManualUpdate,
     checkManualRelease: linuxManualUpdate && hasReleaseChannel ? async () => {
@@ -4827,7 +4840,7 @@ app.whenReady().then(async () => {
             syncAccountTrackPolicy({
               policy,
               auth,
-              runningVersion: app.getVersion(),
+              runningVersion: runningAppVersion,
               trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl(),
               readSavedTrack: () => readSavedUpdateTrack(),
               writeSavedTrack: (track) => writeSavedUpdateTrack(track),
@@ -4937,7 +4950,7 @@ app.whenReady().then(async () => {
   markMainBoot("updateServiceMs");
   startupRecovery = createDesktopStartupRecovery({
     logger: getMachineMainLogger(),
-    runningVersion: app.getVersion(),
+    runningVersion: runningAppVersion,
     globalStatePath,
     releaseRepository: packagedReleaseRepository,
     install: !app.isPackaged ? "dev_build" : hasUpdateFeed ? "supported" : "unsupported",
@@ -4966,8 +4979,10 @@ app.whenReady().then(async () => {
   // Once per launch, to Sentry Logs: how many machines run a build is what
   // the beta gate reads before a beta becomes stable.
   updateLogger.info("app.started", {
-    version: app.getVersion(),
-    runningTrack: updateTrackOfVersion(app.getVersion()),
+    version: runningAppVersion,
+    shellVersion: runningShellVersion,
+    layerApplied: runningLayerApplied,
+    runningTrack: updateTrackOfVersion(runningAppVersion),
     selectedTrack: hasUpdateFeed ? readSavedUpdateTrack()?.track ?? null : null,
     packageChannel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL) ?? "stable",
     platform: process.platform,
@@ -5657,6 +5672,7 @@ app.whenReady().then(async () => {
       resourcesPath: process.resourcesPath,
       userDataPath: app.getPath("userData"),
       appExecutablePath: process.execPath,
+      shellVersion: runningShellVersion,
       logger,
     });
     adeCliService.applyToProcessEnv();
@@ -8733,6 +8749,7 @@ app.whenReady().then(async () => {
       resourcesPath: process.resourcesPath,
       userDataPath: app.getPath("userData"),
       appExecutablePath: process.execPath,
+      shellVersion: runningShellVersion,
       logger,
     });
     adeCliService.applyToProcessEnv();
@@ -13473,9 +13490,10 @@ app.whenReady().then(async () => {
   });
   const initialWindow = await initialWindowLoad;
   markMainBoot("firstPageLoadedMs");
-  // Boot health (`markDaexBootHealthy` + external crash rescue GC) is deferred
-  // until the renderer sends `daex:layer-healthy` after React mounts cleanly,
-  // so a broken bundle that loads a blank window never counts as healthy.
+  // Boot health (`markDaexBootHealthy` -> `globalThis.__daexBoot.markHealthy()`
+  // + `desktopCrashReferee.markBootHealthy` + external crash rescue GC) is
+  // deferred until the renderer sends `daex:layer-healthy` after React mounts
+  // cleanly, so a broken bundle that loads a blank window never counts as healthy.
   getMachineMainLogger().info("startup.main_boot", { ...mainBootMarks });
   setTimeout(() => {
     const startedAt = Date.now();
@@ -13645,6 +13663,7 @@ app.whenReady().then(async () => {
   });
 
   app.on("before-quit", (event) => {
+    bootHandle?.reportCleanQuit();
     if (shutdownFinalized) return;
     if (autoUpdateService.isInstallQuitArmed()) {
       // This quit goes ahead with no shutdown flow; a quit the user can still

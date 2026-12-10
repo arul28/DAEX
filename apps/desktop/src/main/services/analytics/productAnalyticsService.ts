@@ -141,6 +141,10 @@ type ProductAnalyticsServiceArgs = {
   stateFilePath: string;
   logger: Pick<Logger, "debug" | "warn">;
   appVersion?: string | null;
+  /** Immutable shell binary version (`app.getVersion()`), distinct from `appVersion` when a layer is active. */
+  shellVersion?: string | null;
+  /** Whether a verified signed JS layer is active in this process. */
+  layerApplied?: boolean;
   runtimeMode: string;
   /** `resolveReleaseChannel` for this process; `unknown` when a caller has none. */
   releaseChannel?: ReleaseChannel | null;
@@ -685,6 +689,8 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
   const token = normalizeProjectToken(args.projectToken?.trim() || bundledProjectToken());
   const host = normalizeHost(args.host ?? bundledHost());
   const appVersion = safeProductAnalyticsString(args.appVersion?.trim() ?? "") ?? "unknown";
+  const shellVersion = safeProductAnalyticsString(args.shellVersion?.trim() ?? "") ?? appVersion;
+  const layerApplied = args.layerApplied === true;
   const releaseChannel: ReleaseChannel | "unknown" = args.releaseChannel ?? "unknown";
   const currentMachineId = (): string | null => {
     try {
@@ -889,6 +895,8 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
           dropped_count: summary.droppedCount,
           drop_reason: summary.dropReason,
           app_version: appVersion,
+          shell_version: shellVersion,
+          layer_applied: layerApplied,
           runtime_mode: safeProductAnalyticsString(args.runtimeMode) ?? "unknown",
           platform: process.platform,
           arch: process.arch,
@@ -1194,6 +1202,8 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
         ...telemetryProperties(),
         ...machineProperty(state),
         app_version: appVersion,
+        shell_version: shellVersion,
+        layer_applied: layerApplied,
         runtime_mode: safeProductAnalyticsString(args.runtimeMode) ?? "unknown",
         platform: process.platform,
         arch: process.arch,

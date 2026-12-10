@@ -57,10 +57,16 @@ import type {
 import { isBackgroundItemBlocked } from "../../../shared/types/core";
 import { APP_FALLBACK_REFUSED_FAILURES, appFallbackReason, type AppFallbackReason } from "./appFallbackPolicy";
 import {
+  resolveMachineAdeDir,
   resolveMachineAdeLayout,
   resolveMachineEndpointNames,
   resolveReachableMachineRuntimeSocketPath,
 } from "../../../../../ade-cli/src/services/projects/machineLayout";
+import {
+  resolveActiveBrainLayer,
+  resolveLayersRootDir,
+  resolveLayerSigningConfig,
+} from "../shared/layers";
 import { resolveMovedProjectRoot } from "../../../../../ade-cli/src/services/projects/projectMove/moveJournal";
 import { requestAdeRuntimeShutdown } from "../../../../../ade-cli/src/serviceManager/runtimeShutdownRequest";
 import {
@@ -1038,9 +1044,38 @@ function isRuntimePidAlive(pid: number | null): boolean {
   }
 }
 
-export function computeLocalRuntimeBuildHash(cliPath = resolveCliScriptPath()): string | null {
+function resolveActiveBrainLayerIdentity(): { layerId: string; version: string } | null {
   try {
-    const content = fs.readFileSync(cliPath);
+    const isPackaged = Boolean(app?.isPackaged);
+    const shellVersion = typeof app?.getVersion === "function" ? app.getVersion() : "0.0.0";
+    const signingConfig = resolveLayerSigningConfig({ isPackaged, env: process.env });
+    const adeHome = resolveMachineAdeDir(process.env);
+    const active = resolveActiveBrainLayer({
+      layersRootDir: resolveLayersRootDir(adeHome),
+      keySet: signingConfig.keySet,
+      runtimeEnv: {
+        shellVersion,
+        bakedFloor: signingConfig.bakedFloor,
+      },
+    });
+    return active ? { layerId: active.layerId, version: active.version } : null;
+  } catch {
+    return null;
+  }
+}
+
+export function computeLocalRuntimeBuildHash(cliPath = resolveCliScriptPath()): string | null {
+  const activeBrain = resolveActiveBrainLayerIdentity();
+  if (activeBrain) return activeBrain.layerId;
+  // Packaged installs ship a permanent `cli.cjs` stub beside `cli-impl.cjs`;
+  // hash `cli-impl.cjs` when present so Desktop agrees with the in-process
+  // `ADE_RUNTIME_BUILD_HASH` set by `brainStubEntry.ts` and detects shell swaps.
+  const implCandidate = path.basename(cliPath).toLowerCase() === "cli.cjs"
+    ? path.join(path.dirname(cliPath), "cli-impl.cjs")
+    : null;
+  const targetPath = implCandidate && fs.existsSync(implCandidate) ? implCandidate : cliPath;
+  try {
+    const content = fs.readFileSync(targetPath);
     return createHash("sha256").update(content).digest("hex");
   } catch {
     return null;
@@ -1052,9 +1087,18 @@ function isCompatibleRuntimeVersion(args: {
   appVersion: string;
   runtimeBuildHash: string | null;
   expectedBuildHash: string | null;
+  protocolCompatible?: boolean;
+  activeBrainLayer?: { layerId: string; version: string } | null;
 }): boolean {
   if (!args.runtimeVersion) return true;
   if (args.runtimeVersion === args.appVersion) return true;
+  if (
+    args.activeBrainLayer
+    && args.protocolCompatible === true
+    && args.runtimeBuildHash === args.activeBrainLayer.layerId
+  ) {
+    return true;
+  }
   return (
     args.runtimeVersion === PLACEHOLDER_RUNTIME_VERSION &&
     args.expectedBuildHash != null &&
@@ -3539,13 +3583,17 @@ export class LocalRuntimeConnectionPool {
     socketPath: string,
     runtimeInfo: ReturnType<typeof readLocalRuntimeInfo>,
   ): LocalRuntimeCompatibilityError | null {
-    const expectedBuildHash = computeLocalRuntimeBuildHash();
+    const activeBrainLayer = resolveActiveBrainLayerIdentity();
+    const expectedBuildHash = activeBrainLayer?.layerId ?? computeLocalRuntimeBuildHash();
+    const protocolCompatible = isRuntimeProtocolCompatible(runtimeInfo);
     let acceptedNewerRuntime = false;
     if (!isCompatibleRuntimeVersion({
       runtimeVersion: runtimeInfo.version,
       appVersion: this.appVersion,
       runtimeBuildHash: runtimeInfo.buildHash,
       expectedBuildHash,
+      protocolCompatible,
+      activeBrainLayer,
     })) {
       this.logger.info("local_runtime.version_mismatch_detected", {
         socketPath,

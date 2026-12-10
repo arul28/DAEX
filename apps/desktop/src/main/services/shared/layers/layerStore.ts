@@ -1,0 +1,904 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+import {
+  hasConfiguredPublicKeys,
+  normalizeSafeLayerRelativePath,
+  parseAndVerifyLayerManifest,
+  verifyLayerDirectory,
+} from "./layerVerifier";
+import {
+  DEFAULT_LAYER_GC_KEEP,
+  DEFAULT_LAYER_STRIKE_THRESHOLD,
+  LAYER_MANIFEST_FILENAME,
+  LAYER_SIGNATURE_FILENAME,
+  LAYER_STATE_FILENAME,
+  LAYER_STATE_SCHEMA_VERSION,
+  type LayerComponent,
+  type LayerEventSink,
+  type LayerManifest,
+  type LayerPublicKeySet,
+  type LayerQuarantineRecord,
+  type LayerRuntimeEnv,
+  type LayerState,
+  type LayerStrikeRecord,
+  type LayerVerificationFailureReason,
+  type VerifiedLayerReader,
+} from "./types";
+
+/**
+ * Atomic on-disk store for signed JS/skills layers under `<adeHome>/layers/<component>/`.
+ *
+ * Pure Node built-ins only (`node:crypto`, `node:fs`, `node:path`) — zero
+ * Electron or product-specific imports. Uses temp-write + fsync + atomic rename
+ * with Windows transient file-lock retries (`EPERM`/`EACCES`/`EBUSY`) and `.lkg`
+ * recovery so a crash or corrupt `state.json` fails closed to the built-in bundle.
+ */
+
+const STAGING_DIR_NAME = "staging";
+const SAFE_DIR_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const WINDOWS_TRANSIENT_LOCK_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const WINDOWS_LOCK_RETRY_WAITS_MS = [0, 1, 2, 4, 8, 16, 32] as const;
+const MAX_PREVIOUS_GOOD = 8;
+
+function errorCodeOf(error: unknown): string {
+  if (!error || typeof error !== "object") return "";
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" ? code.toUpperCase() : "";
+}
+
+function retryWindowsSyncLock<T>(operation: () => T): T {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return operation();
+    } catch (error) {
+      const waitMs = WINDOWS_LOCK_RETRY_WAITS_MS[attempt];
+      if (
+        process.platform !== "win32"
+        || !WINDOWS_TRANSIENT_LOCK_CODES.has(errorCodeOf(error))
+        || waitMs === undefined
+      ) {
+        throw error;
+      }
+      if (waitMs > 0) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+      }
+    }
+  }
+}
+
+function writeFileFsyncSync(filePath: string, data: Buffer | string, mode = 0o600): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, "wx", mode);
+    if (typeof data === "string") {
+      fs.writeFileSync(fd, data, "utf8");
+    } else {
+      fs.writeFileSync(fd, data);
+    }
+    try {
+      fs.fsyncSync(fd);
+    } catch {
+      // Best-effort fsync on filesystems that don't support it.
+    }
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error on cleanup.
+      }
+    }
+  }
+}
+
+export function writeFileAtomicDurableSync(filePath: string, data: Buffer | string, mode = 0o600): void {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tempPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`,
+  );
+  try {
+    writeFileFsyncSync(tempPath, data, mode);
+    retryWindowsSyncLock(() => fs.renameSync(tempPath, filePath));
+    if (process.platform !== "win32") {
+      let dirFd: number | null = null;
+      try {
+        dirFd = fs.openSync(dir, "r");
+        fs.fsyncSync(dirFd);
+      } catch {
+        // Best-effort directory fsync.
+      } finally {
+        if (dirFd !== null) {
+          try {
+            fs.closeSync(dirFd);
+          } catch {
+            // Best-effort close.
+          }
+        }
+      }
+    }
+  } catch (error) {
+    try {
+      fs.unlinkSync(tempPath);
+    } catch {
+      // Preserve original error.
+    }
+    throw error;
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function emptyLayerState(component: LayerComponent, nowMs: number): LayerState {
+  return {
+    schema: LAYER_STATE_SCHEMA_VERSION,
+    component,
+    current: null,
+    previousGood: [],
+    strikes: {},
+    floor: 0,
+    newestAcceptedMinSeq: 0,
+    quarantined: {},
+    nativeCrashSignatures: {},
+    updatedAtMs: nowMs,
+  };
+}
+
+function isSafeLayerDirName(id: string): boolean {
+  return SAFE_DIR_NAME_RE.test(id) && id !== "." && id !== ".." && id !== STAGING_DIR_NAME;
+}
+
+function parseLayerState(raw: string, expectedComponent: LayerComponent, nowMs: number): LayerState | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed) || parsed.schema !== LAYER_STATE_SCHEMA_VERSION) return null;
+  if (parsed.component !== expectedComponent) return null;
+
+  const current = typeof parsed.current === "string" && isSafeLayerDirName(parsed.current)
+    ? parsed.current
+    : parsed.current === null
+      ? null
+      : null;
+
+  const previousGood: string[] = [];
+  if (Array.isArray(parsed.previousGood)) {
+    const seen = new Set<string>();
+    for (const item of parsed.previousGood) {
+      if (typeof item === "string" && isSafeLayerDirName(item) && !seen.has(item)) {
+        seen.add(item);
+        previousGood.push(item);
+      }
+    }
+  }
+
+  const strikes: Record<string, LayerStrikeRecord> = {};
+  if (isPlainObject(parsed.strikes)) {
+    for (const [layerId, entry] of Object.entries(parsed.strikes)) {
+      if (!isSafeLayerDirName(layerId) || !isPlainObject(entry)) continue;
+      if (
+        typeof entry.count === "number"
+        && Number.isInteger(entry.count)
+        && entry.count >= 0
+        && typeof entry.lastStrikeAtMs === "number"
+        && Number.isFinite(entry.lastStrikeAtMs)
+      ) {
+        strikes[layerId] = {
+          count: entry.count,
+          lastStrikeAtMs: entry.lastStrikeAtMs,
+          lastReason: typeof entry.lastReason === "string" ? entry.lastReason : "unknown",
+        };
+      }
+    }
+  }
+
+  const quarantined: Record<string, LayerQuarantineRecord> = {};
+  if (isPlainObject(parsed.quarantined)) {
+    for (const [layerId, entry] of Object.entries(parsed.quarantined)) {
+      if (!isSafeLayerDirName(layerId) || !isPlainObject(entry)) continue;
+      if (
+        typeof entry.quarantinedAtMs === "number"
+        && Number.isFinite(entry.quarantinedAtMs)
+        && typeof entry.strikeCount === "number"
+        && Number.isInteger(entry.strikeCount)
+      ) {
+        quarantined[layerId] = {
+          quarantinedAtMs: entry.quarantinedAtMs,
+          reason: typeof entry.reason === "string" ? entry.reason : "quarantined",
+          strikeCount: entry.strikeCount,
+          ...(typeof entry.crashSignature === "string" ? { crashSignature: entry.crashSignature } : {}),
+        };
+      }
+    }
+  }
+
+  const nativeCrashSignatures: Record<string, string[]> = {};
+  if (isPlainObject(parsed.nativeCrashSignatures)) {
+    for (const [sig, list] of Object.entries(parsed.nativeCrashSignatures)) {
+      if (!sig.trim() || !Array.isArray(list)) continue;
+      const validIds = list.filter((item): item is string => typeof item === "string" && isSafeLayerDirName(item));
+      if (validIds.length > 0) nativeCrashSignatures[sig] = [...new Set(validIds)].slice(-16);
+    }
+  }
+
+  const floor = typeof parsed.floor === "number" && Number.isSafeInteger(parsed.floor) && parsed.floor >= 0
+    ? parsed.floor
+    : 0;
+  const newestAcceptedMinSeq = typeof parsed.newestAcceptedMinSeq === "number"
+    && Number.isSafeInteger(parsed.newestAcceptedMinSeq)
+    && parsed.newestAcceptedMinSeq >= 0
+    ? parsed.newestAcceptedMinSeq
+    : 0;
+
+  return {
+    schema: LAYER_STATE_SCHEMA_VERSION,
+    component: expectedComponent,
+    current,
+    previousGood: previousGood.slice(0, MAX_PREVIOUS_GOOD),
+    strikes,
+    floor,
+    newestAcceptedMinSeq,
+    quarantined,
+    nativeCrashSignatures,
+    updatedAtMs: typeof parsed.updatedAtMs === "number" && Number.isFinite(parsed.updatedAtMs)
+      ? parsed.updatedAtMs
+      : nowMs,
+  };
+}
+
+/** Canonical directory name `<seq>-<sha12>` for a staged layer. */
+export function layerDirectoryName(seq: number, manifestSha256: string): string {
+  return `${Math.trunc(seq)}-${manifestSha256.slice(0, 12).toLowerCase()}`;
+}
+
+export type StageLayerInput = {
+  manifestBytes: Buffer;
+  signatureBytes: Buffer;
+  /** Map of manifest relative paths -> file Buffers (or writer callback into staging dir). */
+  files: Readonly<Record<string, Buffer>> | ((stagingDir: string, manifest: LayerManifest) => void);
+  keySet: LayerPublicKeySet | null | undefined;
+  runtimeEnv: LayerRuntimeEnv;
+};
+
+export type StageLayerResult =
+  | {
+    ok: true;
+    layerId: string;
+    dir: string;
+    manifest: LayerManifest;
+    manifestSha256: string;
+  }
+  | {
+    ok: false;
+    reason: LayerVerificationFailureReason | "stage_failed";
+    detail: string;
+  };
+
+export type ActivateLayerResult =
+  | {
+    ok: true;
+    layerId: string;
+    manifest: LayerManifest;
+    state: LayerState;
+  }
+  | {
+    ok: false;
+    reason: LayerVerificationFailureReason | "layer_not_found";
+    detail: string;
+  };
+
+export type ResolveActiveLayerResult =
+  | {
+    kind: "layer";
+    layerId: string;
+    dir: string;
+    manifest: LayerManifest;
+    reader: VerifiedLayerReader;
+    source: "current" | "previous_good";
+    fallbackFrom: string | null;
+  }
+  | {
+    kind: "builtin";
+    reason: string;
+    fallbackFrom: string | null;
+  };
+
+export type LayerGcResult = {
+  removedLayerDirs: string[];
+  removedStagingEntries: string[];
+  keptLayerDirs: string[];
+};
+
+export type LayerStoreOptions = {
+  /** Root directory for layers (e.g. `<adeHome>/layers`). */
+  layersRootDir: string;
+  component: LayerComponent;
+  nowMs?: () => number;
+  onEvent?: LayerEventSink;
+};
+
+export type LayerStore = {
+  readonly component: LayerComponent;
+  readonly componentDir: string;
+  readonly stagingDir: string;
+  readonly statePath: string;
+  readState: () => LayerState;
+  layerDirFor: (layerId: string) => string;
+  stage: (input: StageLayerInput) => StageLayerResult;
+  activate: (layerId: string, options: { keySet: LayerPublicKeySet | null | undefined; runtimeEnv: LayerRuntimeEnv }) => ActivateLayerResult;
+  markHealthy: (layerId: string, seq: number) => LayerState;
+  recordStrike: (
+    layerId: string,
+    reason: string,
+    options?: { strikeThreshold?: number; crashSignature?: string | null },
+  ) => { strikes: number; quarantined: boolean; nextCurrent: string | null; state: LayerState };
+  quarantine: (layerId: string, reason: string, options?: { strikeCount?: number; crashSignature?: string | null }) => LayerState;
+  recordNativeCrashSignature: (signature: string, layerId: string) => { distinctLayerCount: number; state: LayerState };
+  previousGood: () => string[];
+  resolveActive: (options: {
+    keySet: LayerPublicKeySet | null | undefined;
+    runtimeEnv: LayerRuntimeEnv;
+    verifyAllFiles?: boolean;
+  }) => ResolveActiveLayerResult;
+  gc: (keep?: number) => LayerGcResult;
+};
+
+/** Resolve the canonical layers root `<adeHome>/layers`. */
+export function resolveLayersRootDir(adeHome: string): string {
+  return path.join(adeHome, "layers");
+}
+
+export function createLayerStore(options: LayerStoreOptions): LayerStore {
+  const { component } = options;
+  const nowMs = options.nowMs ?? Date.now;
+  const componentDir = path.join(options.layersRootDir, component);
+  const stagingDir = path.join(componentDir, STAGING_DIR_NAME);
+  const statePath = path.join(componentDir, LAYER_STATE_FILENAME);
+  const lkgStatePath = `${statePath}.lkg`;
+
+  const readStateWithStatus = (): { state: LayerState; recoveredFromCorrupt: boolean } => {
+    const tryParseFile = (filePath: string): { exists: boolean; state: LayerState | null } => {
+      try {
+        const raw = fs.readFileSync(filePath, "utf8");
+        return { exists: true, state: parseLayerState(raw, component, nowMs()) };
+      } catch (error) {
+        if (errorCodeOf(error) === "ENOENT") return { exists: false, state: null };
+        return { exists: true, state: null };
+      }
+    };
+
+    const primary = tryParseFile(statePath);
+    if (primary.state) return { state: primary.state, recoveredFromCorrupt: false };
+
+    if (primary.exists) {
+      options.onEvent?.({
+        kind: "store_corrupt",
+        component,
+        reason: "state_json_corrupt",
+      });
+      const backup = tryParseFile(lkgStatePath);
+      if (backup.state) {
+        // Fail-closed on corrupt primary: preserve floor/quarantine from .lkg, clear active pointer if unsafe.
+        return { state: backup.state, recoveredFromCorrupt: true };
+      }
+      return { state: emptyLayerState(component, nowMs()), recoveredFromCorrupt: true };
+    }
+
+    return { state: emptyLayerState(component, nowMs()), recoveredFromCorrupt: false };
+  };
+
+  const readState = (): LayerState => readStateWithStatus().state;
+
+  const writeState = (next: LayerState): LayerState => {
+    const stamped: LayerState = {
+      ...next,
+      schema: LAYER_STATE_SCHEMA_VERSION,
+      component,
+      updatedAtMs: nowMs(),
+    };
+    fs.mkdirSync(componentDir, { recursive: true });
+    // Rotate existing valid primary into `.lkg` before updating primary.
+    try {
+      const existingRaw = fs.readFileSync(statePath, "utf8");
+      if (parseLayerState(existingRaw, component, stamped.updatedAtMs) !== null) {
+        writeFileAtomicDurableSync(lkgStatePath, existingRaw);
+      }
+    } catch {
+      // Missing or corrupt primary does not overwrite a good `.lkg`.
+    }
+    writeFileAtomicDurableSync(statePath, `${JSON.stringify(stamped, null, 2)}\n`);
+    return stamped;
+  };
+
+  const layerDirFor = (layerId: string): string => {
+    if (!isSafeLayerDirName(layerId)) {
+      throw new Error(`Unsafe layer identifier: ${layerId}`);
+    }
+    return path.join(componentDir, layerId);
+  };
+
+  const stage = (input: StageLayerInput): StageLayerResult => {
+    const state = readState();
+    const verified = parseAndVerifyLayerManifest({
+      manifestBytes: input.manifestBytes,
+      signatureBytes: input.signatureBytes,
+      keySet: input.keySet,
+      runtimeEnv: input.runtimeEnv,
+      expectedComponent: component,
+      storedFloor: state.floor,
+      newestAcceptedMinSeq: state.newestAcceptedMinSeq,
+      revokedIds: Object.keys(state.quarantined),
+      onEvent: options.onEvent,
+    });
+    if (!verified.ok) return verified;
+
+    const dirName = isSafeLayerDirName(verified.manifest.id)
+      ? verified.manifest.id
+      : layerDirectoryName(verified.manifest.seq, verified.manifestSha256);
+    const finalDir = path.join(componentDir, dirName);
+    const tmpDir = path.join(
+      stagingDir,
+      `${dirName}-${process.pid}-${crypto.randomBytes(6).toString("hex")}.tmp`,
+    );
+
+    try {
+      fs.mkdirSync(tmpDir, { recursive: true });
+      writeFileFsyncSync(path.join(tmpDir, LAYER_MANIFEST_FILENAME), input.manifestBytes);
+      writeFileFsyncSync(path.join(tmpDir, LAYER_SIGNATURE_FILENAME), input.signatureBytes);
+
+      if (typeof input.files === "function") {
+        input.files(tmpDir, verified.manifest);
+      } else {
+        for (const entry of verified.manifest.files) {
+          const normalized = normalizeSafeLayerRelativePath(entry.path);
+          if (!normalized) {
+            return { ok: false, reason: "path_traversal_refused", detail: "Manifest contains unsafe file path." };
+          }
+          const buf = input.files[normalized] ?? input.files[entry.path];
+          if (!Buffer.isBuffer(buf)) {
+            return { ok: false, reason: "file_missing", detail: `Missing file buffer for ${normalized}.` };
+          }
+          const destPath = path.join(tmpDir, ...normalized.split("/"));
+          writeFileFsyncSync(destPath, buf);
+        }
+      }
+
+      // Verify every staged file on disk against the signed manifest before atomic rename.
+      const stagedCheck = verifyLayerDirectory({
+        dir: tmpDir,
+        keySet: input.keySet,
+        runtimeEnv: input.runtimeEnv,
+        expectedComponent: component,
+        storedFloor: state.floor,
+        newestAcceptedMinSeq: state.newestAcceptedMinSeq,
+        revokedIds: Object.keys(state.quarantined),
+        verifyAllFiles: true,
+        onEvent: options.onEvent,
+      });
+      if (!stagedCheck.ok) {
+        return stagedCheck;
+      }
+
+      if (fs.existsSync(finalDir)) {
+        // Idempotent stage: if an already-verified copy exists at finalDir, keep it and clean up tmpDir.
+        const existingCheck = verifyLayerDirectory({
+          dir: finalDir,
+          keySet: input.keySet,
+          runtimeEnv: input.runtimeEnv,
+          expectedComponent: component,
+          storedFloor: state.floor,
+          newestAcceptedMinSeq: state.newestAcceptedMinSeq,
+          revokedIds: Object.keys(state.quarantined),
+          verifyAllFiles: true,
+        });
+        if (existingCheck.ok) {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+          return {
+            ok: true,
+            layerId: dirName,
+            dir: existingCheck.dir,
+            manifest: existingCheck.manifest,
+            manifestSha256: existingCheck.manifestSha256,
+          };
+        }
+        // Replace broken/partial pre-existing directory atomically.
+        const staleDir = path.join(stagingDir, `.replaced-${dirName}-${crypto.randomBytes(4).toString("hex")}`);
+        retryWindowsSyncLock(() => fs.renameSync(finalDir, staleDir));
+        try {
+          retryWindowsSyncLock(() => fs.rmSync(staleDir, { recursive: true, force: true }));
+        } catch {
+          // Cleaned up on next GC.
+        }
+      }
+
+      retryWindowsSyncLock(() => fs.renameSync(tmpDir, finalDir));
+      return {
+        ok: true,
+        layerId: dirName,
+        dir: fs.realpathSync(finalDir),
+        manifest: verified.manifest,
+        manifestSha256: verified.manifestSha256,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        reason: "stage_failed",
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      if (fs.existsSync(tmpDir)) {
+        try {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        } catch {
+          // Cleaned up on next GC.
+        }
+      }
+    }
+  };
+
+  const activate = (
+    layerId: string,
+    opts: { keySet: LayerPublicKeySet | null | undefined; runtimeEnv: LayerRuntimeEnv },
+  ): ActivateLayerResult => {
+    if (!isSafeLayerDirName(layerId)) {
+      return { ok: false, reason: "path_traversal_refused", detail: "Invalid layer id." };
+    }
+    const dir = path.join(componentDir, layerId);
+    if (!fs.existsSync(dir)) {
+      return { ok: false, reason: "layer_not_found", detail: `Layer directory not found: ${layerId}` };
+    }
+    const state = readState();
+    const verified = verifyLayerDirectory({
+      dir,
+      keySet: opts.keySet,
+      runtimeEnv: opts.runtimeEnv,
+      expectedComponent: component,
+      storedFloor: state.floor,
+      newestAcceptedMinSeq: state.newestAcceptedMinSeq,
+      revokedIds: Object.keys(state.quarantined),
+      verifyAllFiles: true,
+      onEvent: options.onEvent,
+    });
+    if (!verified.ok) return verified;
+
+    const nextPreviousGood = [
+      ...(state.current && state.current !== layerId && !state.quarantined[state.current] ? [state.current] : []),
+      ...state.previousGood.filter((id) => id !== layerId && id !== state.current && !state.quarantined[id]),
+    ].slice(0, MAX_PREVIOUS_GOOD);
+
+    const nextStrikes = { ...state.strikes };
+    delete nextStrikes[layerId];
+
+    const saved = writeState({
+      ...state,
+      current: layerId,
+      previousGood: nextPreviousGood,
+      strikes: nextStrikes,
+      // Advance newestAcceptedMinSeq immediately from the signed manifest; `floor`
+      // advances once this layer boots healthy so local fallback to `previousGood`
+      // remains permitted if the new layer crashes before healthy.
+      newestAcceptedMinSeq: Math.max(state.newestAcceptedMinSeq, verified.manifest.minSeq ?? 0),
+    });
+
+    return { ok: true, layerId, manifest: verified.manifest, state: saved };
+  };
+
+  const markHealthy = (layerId: string, seq: number): LayerState => {
+    const state = readState();
+    const nextStrikes = { ...state.strikes };
+    delete nextStrikes[layerId];
+    const nextFloor = Number.isSafeInteger(seq) && seq > state.floor ? seq : state.floor;
+    return writeState({
+      ...state,
+      strikes: nextStrikes,
+      floor: nextFloor,
+    });
+  };
+
+  const quarantine = (
+    layerId: string,
+    reason: string,
+    opts: { strikeCount?: number; crashSignature?: string | null } = {},
+  ): LayerState => {
+    const state = readState();
+    if (!isSafeLayerDirName(layerId)) return state;
+    const prevStrikes = state.strikes[layerId]?.count ?? 0;
+    const strikeCount = opts.strikeCount ?? Math.max(1, prevStrikes);
+    const nextQuarantined: Record<string, LayerQuarantineRecord> = {
+      ...state.quarantined,
+      [layerId]: {
+        quarantinedAtMs: nowMs(),
+        reason,
+        strikeCount,
+        ...(opts.crashSignature ? { crashSignature: opts.crashSignature } : {}),
+      },
+    };
+    const nextPreviousGood = state.previousGood.filter((id) => id !== layerId && !nextQuarantined[id]);
+    let nextCurrent = state.current;
+    if (nextCurrent === layerId) {
+      nextCurrent = nextPreviousGood.shift() ?? null;
+    }
+    const nextStrikes = { ...state.strikes };
+    delete nextStrikes[layerId];
+
+    const nextSignatures = { ...state.nativeCrashSignatures };
+    if (opts.crashSignature?.trim()) {
+      const sig = opts.crashSignature.trim();
+      const existing = nextSignatures[sig] ?? [];
+      nextSignatures[sig] = existing.includes(layerId) ? existing : [...existing, layerId].slice(-16);
+    }
+
+    const saved = writeState({
+      ...state,
+      current: nextCurrent,
+      previousGood: nextPreviousGood,
+      strikes: nextStrikes,
+      quarantined: nextQuarantined,
+      nativeCrashSignatures: nextSignatures,
+    });
+
+    options.onEvent?.({
+      kind: "layer_quarantined",
+      component,
+      layerId,
+      reason,
+      strikes: strikeCount,
+      fallbackTarget: nextCurrent ? "previous_good" : "builtin",
+    });
+
+    return saved;
+  };
+
+  const recordStrike = (
+    layerId: string,
+    reason: string,
+    opts: { strikeThreshold?: number; crashSignature?: string | null } = {},
+  ): { strikes: number; quarantined: boolean; nextCurrent: string | null; state: LayerState } => {
+    const threshold = Math.max(1, Math.trunc(opts.strikeThreshold ?? DEFAULT_LAYER_STRIKE_THRESHOLD));
+    const state = readState();
+    if (!isSafeLayerDirName(layerId)) {
+      return { strikes: 0, quarantined: false, nextCurrent: state.current, state };
+    }
+    const nextCount = (state.strikes[layerId]?.count ?? 0) + 1;
+    if (nextCount >= threshold) {
+      const quarantinedState = quarantine(layerId, reason, {
+        strikeCount: nextCount,
+        crashSignature: opts.crashSignature,
+      });
+      return {
+        strikes: nextCount,
+        quarantined: true,
+        nextCurrent: quarantinedState.current,
+        state: quarantinedState,
+      };
+    }
+
+    const nextState = writeState({
+      ...state,
+      strikes: {
+        ...state.strikes,
+        [layerId]: {
+          count: nextCount,
+          lastStrikeAtMs: nowMs(),
+          lastReason: reason,
+        },
+      },
+    });
+    options.onEvent?.({
+      kind: "layer_strike",
+      component,
+      layerId,
+      reason,
+      strikes: nextCount,
+    });
+    return {
+      strikes: nextCount,
+      quarantined: false,
+      nextCurrent: nextState.current,
+      state: nextState,
+    };
+  };
+
+  const recordNativeCrashSignature = (
+    signature: string,
+    layerId: string,
+  ): { distinctLayerCount: number; state: LayerState } => {
+    const normalizedSig = signature.trim();
+    const state = readState();
+    if (!normalizedSig || !isSafeLayerDirName(layerId)) {
+      return { distinctLayerCount: 0, state };
+    }
+    const existing = state.nativeCrashSignatures[normalizedSig] ?? [];
+    const updated = existing.includes(layerId) ? existing : [...existing, layerId].slice(-16);
+    const saved = writeState({
+      ...state,
+      nativeCrashSignatures: {
+        ...state.nativeCrashSignatures,
+        [normalizedSig]: updated,
+      },
+    });
+    return { distinctLayerCount: updated.length, state: saved };
+  };
+
+  const previousGood = (): string[] => {
+    const state = readState();
+    return state.previousGood.filter((id) => !state.quarantined[id]);
+  };
+
+  const resolveActive = (opts: {
+    keySet: LayerPublicKeySet | null | undefined;
+    runtimeEnv: LayerRuntimeEnv;
+    verifyAllFiles?: boolean;
+  }): ResolveActiveLayerResult => {
+    // Fast-path fail-closed when keys are unconfigured (Wave 2 dormant state).
+    if (!hasConfiguredPublicKeys(opts.keySet)) {
+      return { kind: "builtin", reason: "no_keys_configured", fallbackFrom: null };
+    }
+
+    const { state, recoveredFromCorrupt } = readStateWithStatus();
+    if (recoveredFromCorrupt && state.current === null && state.previousGood.length === 0) {
+      return { kind: "builtin", reason: "store_corrupt", fallbackFrom: null };
+    }
+
+    const revokedIds = new Set(Object.keys(state.quarantined));
+    const candidates: Array<{ id: string; source: "current" | "previous_good" }> = [];
+    if (state.current && !revokedIds.has(state.current)) {
+      candidates.push({ id: state.current, source: "current" });
+    }
+    for (const id of state.previousGood) {
+      if (id !== state.current && !revokedIds.has(id)) {
+        candidates.push({ id, source: "previous_good" });
+      }
+    }
+
+    if (candidates.length === 0) {
+      return { kind: "builtin", reason: "no_active_layer", fallbackFrom: null };
+    }
+
+    let firstFailedId: string | null = null;
+    let firstFailureReason = "no_active_layer";
+
+    for (const candidate of candidates) {
+      const dir = path.join(componentDir, candidate.id);
+      const verified = verifyLayerDirectory({
+        dir,
+        keySet: opts.keySet,
+        runtimeEnv: opts.runtimeEnv,
+        expectedComponent: component,
+        storedFloor: state.floor,
+        newestAcceptedMinSeq: state.newestAcceptedMinSeq,
+        revokedIds,
+        verifyAllFiles: opts.verifyAllFiles,
+        onEvent: options.onEvent,
+      });
+      if (verified.ok) {
+        if (firstFailedId) {
+          options.onEvent?.({
+            kind: "layer_boot_fallback",
+            component,
+            layerId: firstFailedId,
+            reason: firstFailureReason,
+            fallbackTarget: "previous_good",
+          });
+        }
+        return {
+          kind: "layer",
+          layerId: candidate.id,
+          dir: verified.dir,
+          manifest: verified.manifest,
+          reader: verified.reader,
+          source: candidate.source,
+          fallbackFrom: firstFailedId,
+        };
+      }
+      if (!firstFailedId) {
+        firstFailedId = candidate.id;
+        firstFailureReason = verified.reason;
+      }
+    }
+
+    if (firstFailedId) {
+      options.onEvent?.({
+        kind: "layer_boot_fallback",
+        component,
+        layerId: firstFailedId,
+        reason: firstFailureReason,
+        fallbackTarget: "builtin",
+      });
+    }
+    return {
+      kind: "builtin",
+      reason: firstFailureReason,
+      fallbackFrom: firstFailedId,
+    };
+  };
+
+  const gc = (keep = DEFAULT_LAYER_GC_KEEP): LayerGcResult => {
+    const keepCount = Math.max(0, Math.trunc(keep));
+    const state = readState();
+    const keptSet = new Set<string>();
+    if (state.current && !state.quarantined[state.current]) {
+      keptSet.add(state.current);
+    }
+    for (const id of state.previousGood) {
+      if (keptSet.size >= (state.current ? 1 : 0) + keepCount) break;
+      if (!state.quarantined[id]) keptSet.add(id);
+    }
+
+    const removedLayerDirs: string[] = [];
+    const removedStagingEntries: string[] = [];
+
+    // Clean stale staging entries.
+    if (fs.existsSync(stagingDir)) {
+      let stagingEntries: fs.Dirent[] = [];
+      try {
+        stagingEntries = fs.readdirSync(stagingDir, { withFileTypes: true });
+      } catch {
+        stagingEntries = [];
+      }
+      for (const entry of stagingEntries) {
+        const target = path.join(stagingDir, entry.name);
+        try {
+          retryWindowsSyncLock(() => fs.rmSync(target, { recursive: true, force: true }));
+          removedStagingEntries.push(entry.name);
+        } catch {
+          // Locked on Windows; retry on next GC.
+        }
+      }
+    }
+
+    // Remove unreferenced layer directories.
+    if (fs.existsSync(componentDir)) {
+      let entries: fs.Dirent[] = [];
+      try {
+        entries = fs.readdirSync(componentDir, { withFileTypes: true });
+      } catch {
+        entries = [];
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name === STAGING_DIR_NAME) continue;
+        if (keptSet.has(entry.name)) continue;
+        const target = path.join(componentDir, entry.name);
+        try {
+          retryWindowsSyncLock(() => fs.rmSync(target, { recursive: true, force: true }));
+          removedLayerDirs.push(entry.name);
+        } catch {
+          // Locked on Windows; retry on next GC.
+        }
+      }
+    }
+
+    return {
+      removedLayerDirs,
+      removedStagingEntries,
+      keptLayerDirs: [...keptSet],
+    };
+  };
+
+  return {
+    component,
+    componentDir,
+    stagingDir,
+    statePath,
+    readState,
+    layerDirFor,
+    stage,
+    activate,
+    markHealthy,
+    recordStrike,
+    quarantine,
+    recordNativeCrashSignature,
+    previousGood,
+    resolveActive,
+    gc,
+  };
+}

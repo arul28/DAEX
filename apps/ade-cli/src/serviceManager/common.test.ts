@@ -73,7 +73,7 @@ import {
   watchdogCommand,
   watchdogLaunchAgentPath,
 } from "./installLaunchdWatchdog";
-import { isWindowsTaskStateRunning } from "./installWindows";
+import { isWindowsTaskStateRunning, renderWindowsServiceLauncher } from "./installWindows";
 import { serviceBrainPidBesideHandRunBrain } from "./index";
 
 const originalArgv = [...process.argv];
@@ -190,11 +190,14 @@ describe("resolveAdeServeCommand", () => {
     electronProcess.resourcesPath = resources;
     delete process.env.ADE_CLI_JS;
     try {
-      expect(resolveAdeServeCommand()).toMatchObject({
+      const command = resolveAdeServeCommand();
+      expect(command).toMatchObject({
         command: process.execPath,
         args: [packagedCli, "serve"],
-        env: { ADE_RUNTIME_BUILD_HASH: fileSha256(packagedCli) },
       });
+      // Zero service-file churn: build hash is resolved in-process by the permanent cli.cjs stub.
+      expect(command.env?.ADE_RUNTIME_BUILD_HASH).toBeUndefined();
+      expect(command.env?.DAEX_RUNTIME_BUILD_HASH).toBeUndefined();
       // The override the desktop's own brain spawn honors comes first here too.
       process.env.ADE_CLI_JS = path.join(resources, "override", "cli.cjs");
       expect(resolveAdeServeCommand().args).toEqual([path.join(resources, "override", "cli.cjs"), "serve"]);
@@ -260,34 +263,52 @@ describe("resolveAdeServeCommand", () => {
     });
   });
 
-  it("sets the runtime build hash from the CLI script", () => {
-    const tempDir = makeTempHome("ade-service-command-");
+  it("omits ADE_RUNTIME_BUILD_HASH and DAEX_RUNTIME_BUILD_HASH from service commands, launchd plists, and Windows launchers to prevent service-file churn", () => {
+    const tempDir = makeTempHome("ade-service-no-hash-churn-");
     const scriptPath = path.join(tempDir, "cli.cjs");
-    fs.writeFileSync(scriptPath, "console.log('ade runtime')\n", "utf8");
+    fs.writeFileSync(scriptPath, "console.log('ade runtime v1')\n", "utf8");
     process.argv[1] = scriptPath;
 
-    expect(resolveAdeServeCommand()).toMatchObject({
+    const commandV1 = resolveAdeServeCommand();
+    expect(commandV1).toMatchObject({
       command: process.execPath,
       args: [scriptPath, "serve"],
-      env: {
-        ADE_RUNTIME_BUILD_HASH: fileSha256(scriptPath),
-      },
     });
+    expect(commandV1.env?.ADE_RUNTIME_BUILD_HASH).toBeUndefined();
+    expect(commandV1.env?.DAEX_RUNTIME_BUILD_HASH).toBeUndefined();
+
+    const plistV1 = renderLaunchdPlist(commandV1, tempDir);
+    expect(plistV1).not.toContain("ADE_RUNTIME_BUILD_HASH");
+    expect(plistV1).not.toContain("DAEX_RUNTIME_BUILD_HASH");
+
+    const launcherV1 = renderWindowsServiceLauncher(commandV1, {
+      pidPath: "C:\\Users\\example\\.daex\\runtime\\brain-service-abc.ps1.pid.json",
+    });
+    expect(launcherV1).not.toContain("ADE_RUNTIME_BUILD_HASH");
+    expect(launcherV1).not.toContain("DAEX_RUNTIME_BUILD_HASH");
+
+    // Mutating the script content leaves the generated plist & Windows launcher byte-identical!
+    fs.writeFileSync(scriptPath, "console.log('ade runtime v2 - updated bytes')\n", "utf8");
+    const commandV2 = resolveAdeServeCommand();
+    expect(renderLaunchdPlist(commandV2, tempDir)).toBe(plistV1);
+    expect(renderWindowsServiceLauncher(commandV2, {
+      pidPath: "C:\\Users\\example\\.daex\\runtime\\brain-service-abc.ps1.pid.json",
+    })).toBe(launcherV1);
   });
 
-  it("sets the runtime build hash from a standalone executable entrypoint", () => {
+  it("resolves a standalone executable entrypoint without embedding build hashes", () => {
     const tempDir = makeTempHome("ade-service-command-bin-");
     const binaryPath = path.join(tempDir, "ade");
     fs.writeFileSync(binaryPath, "ade runtime binary\n", "utf8");
     process.argv[1] = binaryPath;
 
-    expect(resolveAdeServeCommand()).toMatchObject({
+    const command = resolveAdeServeCommand();
+    expect(command).toMatchObject({
       command: binaryPath,
       args: ["serve"],
-      env: {
-        ADE_RUNTIME_BUILD_HASH: fileSha256(binaryPath),
-      },
     });
+    expect(command.env?.ADE_RUNTIME_BUILD_HASH).toBeUndefined();
+    expect(command.env?.DAEX_RUNTIME_BUILD_HASH).toBeUndefined();
   });
 
   it("does not hash node when the node serve fallback has no dist CLI", () => {
@@ -301,27 +322,6 @@ describe("resolveAdeServeCommand", () => {
       args: ["serve"],
     });
     expect(command.env?.ADE_RUNTIME_BUILD_HASH).toBeUndefined();
-  });
-
-  it("sets the runtime build hash from dist cli for the node serve fallback", () => {
-    const tempDir = makeTempHome("ade-service-command-dist-");
-    const srcDir = path.join(tempDir, "src");
-    const distDir = path.join(tempDir, "dist");
-    fs.mkdirSync(srcDir, { recursive: true });
-    fs.mkdirSync(distDir, { recursive: true });
-    fs.writeFileSync(path.join(tempDir, "package.json"), "{\"name\":\"ade-cli\"}\n", "utf8");
-    fs.writeFileSync(path.join(srcDir, "cli.ts"), "export {}\n", "utf8");
-    const distPath = path.join(distDir, "cli.cjs");
-    fs.writeFileSync(distPath, "console.log('dist runtime')\n", "utf8");
-    process.argv[1] = path.join(tempDir, "missing-cli.cjs");
-
-    expect(resolveAdeServeCommand()).toMatchObject({
-      command: process.execPath,
-      args: ["serve"],
-      env: {
-        ADE_RUNTIME_BUILD_HASH: fileSha256(distPath),
-      },
-    });
   });
 });
 
