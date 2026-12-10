@@ -21180,8 +21180,19 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     unsettled: UnsettledParentTurn,
     modelPayload: { model: string; modelId?: string },
+    options?: {
+      /**
+       * The turn ended by asking the person (an open card), and the restart
+       * only took the process that waited for the answer. The work up to the
+       * card was done, so it closes as completed (`done.waitedOnPerson`, no
+       * chime): not "Stopped" or "Interrupted" over a chat that only waits
+       * for the person.
+       */
+      waitedOnPerson?: boolean;
+    },
   ): "completed" | "interrupted" | "failed" => {
-    const status = unsettled.terminalStatus ?? unsettled.doneStatus ?? "interrupted";
+    const status = unsettled.terminalStatus ?? unsettled.doneStatus ?? (options?.waitedOnPerson ? "completed" : "interrupted");
+    const waitedOnPerson = options?.waitedOnPerson === true && status === "completed";
     if (!unsettled.terminalStatus) {
       emitChatEvent(managed, {
         type: "status",
@@ -21195,6 +21206,7 @@ export function createAgentChatService(args: {
         turnId: unsettled.turnId,
         status,
         ...modelPayload,
+        ...(waitedOnPerson ? { waitedOnPerson: true as const } : {}),
       });
     }
     return status;
@@ -28725,17 +28737,22 @@ export function createAgentChatService(args: {
       const cancelledLine = cancelled.length
         ? ` ${cancelled.length === 1 ? "1 background job was" : `${cancelled.length} background jobs were`} stopped; the agent is told which.`
         : "";
-      emitChatEvent(managed, {
-        type: "system_notice",
-        noticeKind: "info",
-        message: restartInterruptedNotice({ announceThisTurn, hold, cancelledLine }),
-        turnId: unsettled.turnId,
-      });
+      // A turn that waited on the person says nothing: its card still takes
+      // the answer, and the answer goes on (`settleUnclaimedPendingInput`).
+      const notice = restartInterruptedNotice({ announceThisTurn, hold, cancelledLine });
+      if (notice) {
+        emitChatEvent(managed, {
+          type: "system_notice",
+          noticeKind: "info",
+          message: notice,
+          turnId: unsettled.turnId,
+        });
+      }
       if (willContinue) managed.restartContinuingTurnId = unsettled.turnId;
       const status = emitMissingTurnTerminalPair(managed, unsettled, {
         model: managed.session.model,
         ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
-      });
+      }, { waitedOnPerson: hold === "awaiting_user" });
       logger.warn("agent_chat.restart_orphan_turn_terminalized", {
         sessionId: managed.session.id,
         provider: managed.session.provider,
@@ -92412,9 +92429,6 @@ export function createAgentChatService(args: {
     persistChatState(managed);
   };
 
-  const PENDING_INPUT_ANSWER_REROUTED_MESSAGE =
-    `That request had already closed, so ${BRAND.NAME} sent your answer as a message instead.`;
-
   /**
    * Deliver an answer whose waiter is gone, or refuse to lose it.
    *
@@ -92432,7 +92446,10 @@ export function createAgentChatService(args: {
    * user message — the exact move that unblocked the reporter by hand, and the
    * same mechanism `responseMode: "message"` already uses for Codex async
    * questions. The receipt then says `accepted`, because the answer really did
-   * reach the agent.
+   * reach the agent. The message carries `pendingInputAnswer`, so no client
+   * draws it as a bubble and no notice is written: the answered card is the
+   * whole record, the same as an answer a live card takes (a cloud computer
+   * that slept while the card waited is the common case).
    *
    * If even that fails, this THROWS rather than settling: a throw leaves the
    * card open and makes the composer put the typed answer back, which is a
@@ -92492,11 +92509,16 @@ export function createAgentChatService(args: {
       const normalizedAnswers = normalizePendingInputAnswers(request, answer?.answers, answer?.responseText);
       const messageText = formatPendingInputAnswersAsMessage(request, normalizedAnswers);
       if (messageText.trim().length) {
+        // The chat's wait is over once the answer is on its way; a failure below puts it back.
+        const awaitingAtLoad = managed.awaitingInputAtLoad;
+        managed.awaitingInputAtLoad = false;
         try {
           // `kind: "auto"` steers into a live turn and starts one when there is
           // none, so this works whether the runtime died or merely moved on.
-          await messageSession({ sessionId, text: messageText, kind: "auto" });
+          // The answered card shows the answer, so the message has no bubble.
+          await messageSession({ sessionId, text: messageText, kind: "auto", metadata: { pendingInputAnswer: { itemId } } });
         } catch (error) {
+          managed.awaitingInputAtLoad = awaitingAtLoad;
           const reason = error instanceof Error ? error.message : String(error);
           logger.warn("agent_chat.pending_input_answer_reroute_failed", { sessionId, itemId, error: reason });
           emitChatEvent(managed, {
@@ -92517,11 +92539,7 @@ export function createAgentChatService(args: {
           ...(answer?.responseText !== undefined ? { responseText: answer.responseText } : {}),
           questions: request.questions ?? [],
         });
-        emitChatEvent(managed, {
-          type: "system_notice",
-          noticeKind: "info",
-          message: PENDING_INPUT_ANSWER_REROUTED_MESSAGE,
-        });
+        // No notice: to the person this is an answer like any other.
         persistChatState(managed);
         return;
       }
@@ -92562,6 +92580,8 @@ export function createAgentChatService(args: {
         sessionId,
         text: answerAfterRestartMessage(request, outcome),
         kind: "auto",
+        // The answered card is the record; the message has no bubble.
+        metadata: { pendingInputAnswer: { itemId } },
       }).then(() => true, (error: unknown) => {
         managed.awaitingInputAtLoad = true;
         logger.warn("agent_chat.answer_continue_failed", { sessionId, itemId, error: error instanceof Error ? error.message : String(error) });
@@ -92574,23 +92594,21 @@ export function createAgentChatService(args: {
       logger.info("agent_chat.answer_continued_after_restart", { sessionId, itemId, outcome, provider: managed.session.provider });
       emitPendingInputResolved(managed, {
         itemId,
-        // An acceptance nothing acted on is not recorded as one: an allowed
-        // tool never ran (the request ended with the restart), and a key that
-        // was not saved is not an answer. Only a sign-in that really finished
-        // keeps its accept.
-        decision: outcome === "declined" ? "decline" : outcome === "signed_in" ? decision : "cancel",
+        // The card keeps the person's choice: an allow the agent now runs
+        // again, a no, a finished sign-in. A key that was not saved is not an
+        // answer, so that card reads cancelled, with the one notice below.
+        decision: outcome === "declined" ? "decline" : outcome === "not_saved" ? "cancel" : decision,
         turnId: request.turnId ?? null,
         questions: [],
       });
-      emitChatEvent(managed, {
-        type: "system_notice",
-        noticeKind: "info",
-        message: outcome === "not_saved"
-          ? `${AGENT_CARD_LABELS.endedOnRestart}, so nothing was saved. ${BRAND.NAME} told the agent to ask again.`
-          : outcome === "allowed"
-            ? `${AGENT_CARD_LABELS.endedOnRestart}, so it never ran. ${BRAND.NAME} told the agent you allowed it, so it can run it again.`
-            : `${AGENT_CARD_LABELS.endedOnRestart}. ${BRAND.NAME} told the agent your answer so it can go on.`,
-      });
+      // Every other outcome goes on as if nothing stopped: no notice.
+      if (outcome === "not_saved") {
+        emitChatEvent(managed, {
+          type: "system_notice",
+          noticeKind: "info",
+          message: `${AGENT_CARD_LABELS.endedOnRestart}, so nothing was saved. ${BRAND.NAME} told the agent to ask again.`,
+        });
+      }
       persistChatState(managed);
       return;
     }
@@ -92667,9 +92685,10 @@ export function createAgentChatService(args: {
       // would lose the only recoverable answer in that case.
       managed.asyncQuestions.set(itemId, { ...asyncQuestion, responding: true });
       // `kind: "auto"` is the session's normal send path: it steers into the
-      // active turn when one is running and starts a turn when none is.
+      // active turn when one is running and starts a turn when none is. The
+      // answered card shows the answer, so the message has no bubble.
       try {
-        await messageSession({ sessionId, text: messageText, kind: "auto" });
+        await messageSession({ sessionId, text: messageText, kind: "auto", metadata: { pendingInputAnswer: { itemId } } });
       } catch (error) {
         managed.asyncQuestions.set(itemId, asyncQuestion);
         persistChatState(managed);

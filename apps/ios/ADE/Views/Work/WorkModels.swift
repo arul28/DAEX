@@ -2788,6 +2788,9 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   /// True for the message that continues a chat after ADE restarted
   /// (`workIsRestartResumeScheduleId`). Never a bubble.
   var userMessageIsRestartResume = false
+  /// The person's answer to a card, sent as a message
+  /// (`metadata.pendingInputAnswer`). Never a bubble: the card shows it.
+  var userMessageIsCardAnswer = false
   /// A scheduled wake's row line (`AgentChatEventEnvelope.userMessageScheduledWakeLine`).
   var userMessageScheduledWakeLine: String? = nil
   /// The send id of the send that wrote this user message

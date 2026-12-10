@@ -91,6 +91,8 @@ export function isReaderAuthoredMessage(metadata: AgentChatEventMetadata | null 
     || metadata.hostContinuation
     || metadata.usageLimitResume
     || metadata.automationRun
+    // The person's answer to a card: the card shows it, so there is no row to point at.
+    || metadata.pendingInputAnswer
   );
 }
 

@@ -157,6 +157,17 @@ function textFromContent(content: unknown): string {
     .join("\n");
 }
 
+/**
+ * OpenCode's `question` tool. Its question reaches the person as a form
+ * (`onOpenCodeFormCreated`), drawn as the question card, and the card keeps
+ * the answer. So the live turn draws no tool row for it: a raw "Ask User"
+ * call with its JSON beside the card was the same question twice. History
+ * read back from OpenCode has no card, so that path still draws the row.
+ */
+function isOpenCodeQuestionTool(name: string | undefined): boolean {
+  return name === "question";
+}
+
 export function createOpenCodeTurnMapper(args: {
   turnId: string;
   deps: OpenCodeMapperDeps;
@@ -265,12 +276,14 @@ export function createOpenCodeTurnMapper(args: {
       case "session.tool.input.started": {
         const data = event.data;
         toolNames.set(data.id, data.name);
+        if (isOpenCodeQuestionTool(data.name)) return [];
         const next = deps.activityForToolName(data.name);
         return [activity(next.activity, next.detail), toolCall(data.id)];
       }
       case "session.tool.called": {
         const data = event.data;
         toolInputs.set(data.id, data.input);
+        if (isOpenCodeQuestionTool(toolNames.get(data.id))) return [];
         return [toolCall(data.id)];
       }
       case "session.tool.progress": {
@@ -287,6 +300,7 @@ export function createOpenCodeTurnMapper(args: {
         if (toolFinished.has(data.id)) return [];
         toolFinished.add(data.id);
         const tool = toolNames.get(data.id) ?? "tool";
+        if (isOpenCodeQuestionTool(tool)) return [];
         const output = textFromContent(data.content);
         const sources = openCodeWebToolSourceRefs(tool, toolInputs.get(data.id), output, null);
         const images: OpenCodeMappedEvent[] = openCodeToolImageEvents({
@@ -318,6 +332,7 @@ export function createOpenCodeTurnMapper(args: {
         if (toolFinished.has(data.id)) return [];
         toolFinished.add(data.id);
         const tool = toolNames.get(data.id) ?? "tool";
+        if (isOpenCodeQuestionTool(tool)) return [];
         const message = data.error?.message ?? "Tool failed";
         // The failed tool row is the whole report. A failed tool call does not
         // end the turn — the model reads the error and carries on — so a

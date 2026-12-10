@@ -45,6 +45,8 @@ const CROSS_MACHINE_HELD_MESSAGES_MAX_BYTES = 256 * 1024;
 const NOT_THE_PERSONS_MESSAGE_KEYS = [
   "laneShareGuestSend", "remoteMcp", "sentBy", "botReply", "spawnDispatch", "usageLimitResume",
   "boardMove", "ctoMidTask", "ctoResend", "ctoReactionAction", "sideChat",
+  // A card's answer: carried as plain text it would show as a bubble.
+  "pendingInputAnswer",
 ] as const;
 
 /**

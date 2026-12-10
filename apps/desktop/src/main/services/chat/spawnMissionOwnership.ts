@@ -31,6 +31,8 @@ export const isHumanChildMessage = (
   // that parent, which must not read its own words as the user's.
   if (metadata.spawnDispatch || metadata.sentBy) return false;
   if (NON_DIRECTIVE_METADATA_KEYS.some((key) => metadata[key])) return false;
+  // An answer to the child's own card, as one a live card takes: not a new instruction.
+  if (metadata.pendingInputAnswer) return false;
   if (metadata.kind === "continuity_recovery") return false;
   if (metadata.orchestrationOrigin) return false;
   return true;
@@ -126,6 +128,9 @@ export const HOST_AUTHORED_MESSAGE_PROVENANCE_KEYS = [
   // relay delivers it (`botAskRelay`). A caller asserting one would draw its
   // own words with a scout's name and look, as that scout's reply.
   "botReply",
+  // A card's answer sent as a message: stamped in-process when the answer is
+  // delivered. A caller asserting one would hide its own words from the person.
+  "pendingInputAnswer",
   ...NON_DIRECTIVE_METADATA_KEYS,
   // Host-only dispatch markers are host-authored provenance too, and they are
   // the load-bearing kind: each one exempts its message from the auto-resume

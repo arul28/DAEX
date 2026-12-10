@@ -1757,6 +1757,14 @@ export type AgentChatEventMetadata = Record<string, unknown> & {
   /** Marks a terminal watch wake. Renders as its card, never as a user bubble. */
   terminalWatchWake?: AgentChatTerminalWatchWakeMetadata;
   /**
+   * Set only by the host: the person's answer to a card (`itemId`), sent to
+   * the agent as a message because nothing waited on the card any more (its
+   * computer slept, or the brain restarted) or because the card is answered
+   * by sending (Codex async questions). The answered card already shows the
+   * answer, so no client draws this as a bubble.
+   */
+  pendingInputAnswer?: { itemId: string };
+  /**
    * Set only by the host: a person's message the CTO got while a turn was
    * running. The model was told to answer it now with `replyNow` if it asks
    * something; the bubble shows what the person typed (`displayText`).
@@ -2345,6 +2353,12 @@ export type AgentChatEvent =
        * person has it open.
        */
       subagent?: true;
+      /**
+       * Stamped by the brain on the end it writes after a restart for a turn
+       * that waited on the person's answer (an open card). Nothing finished
+       * just then, so the completion chime stays silent.
+       */
+      waitedOnPerson?: true;
     }
   | {
       type: "activity";

@@ -704,12 +704,13 @@ describe("createAgentChatService", () => {
       },
     );
 
-    // The card outlives the process, its waiter does not: a DAEX Cloud Mac stops
-    // while an approval waits, and a brain can crash on any computer. The
-    // allowed command never ran, so its receipt is honest: the request ended
-    // (cancelled), never an "accepted" for something that did not happen.
+    // The card outlives the process, its waiter does not: a DAEX Cloud computer
+    // sleeps while an approval waits, and a brain can crash on any computer.
+    // To the person nothing stopped: the card keeps their choice, the agent
+    // hears it in a message no client draws (`pendingInputAnswer`), and no
+    // restart notice or "Interrupted" turn shows.
     it.each([
-      { decision: "accept" as const, resolution: "cancelled" },
+      { decision: "accept" as const, resolution: "accepted" },
       { decision: "decline" as const, resolution: "declined" },
     ])("continues a chat whose card a restart cut off, once, on $decision", async ({ decision, resolution }) => {
       const events: AgentChatEventEnvelope[] = [];
@@ -728,7 +729,9 @@ describe("createAgentChatService", () => {
       await flushAllQueuedTranscriptWrites();
       installRealTranscriptParser();
 
-      // A second service over the same files, with no clean shutdown of the first.
+      // A second service over the same files, with no clean shutdown of the
+      // first: the restart's rescan closed the dead owner's row.
+      first.sessionService.end({ sessionId: session.id, status: "detached" });
       const after: AgentChatEventEnvelope[] = [];
       const restarted = createService({
         laneService: first.laneService,
@@ -743,11 +746,65 @@ describe("createAgentChatService", () => {
       });
       await answer();
       expect(sent()).toHaveLength(1);
+      expect(sent()[0]?.event).toMatchObject({ metadata: { pendingInputAnswer: { itemId: "cut-off-approval" } } });
       expect(after).toContainEqual(expect.objectContaining({
         event: expect.objectContaining({ type: "pending_input_resolved", itemId: "cut-off-approval", resolution }),
       }));
+      expect(after.filter((event) => event.event.type === "system_notice")).toEqual([]);
+      // The turn that waited on the person ends as done, not "Interrupted", and without a chime.
+      expect(after).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({ type: "done", turnId: "turn-1", status: "completed", waitedOnPerson: true }),
+      }));
       await answer();
       expect(sent()).toHaveLength(1);
+      restarted.forceDisposeAll();
+      first.service.forceDisposeAll();
+    });
+
+    // The reported case: a question waits, the cloud computer sleeps, and the
+    // person answers after it wakes. The answer reaches the agent as a message
+    // that no client draws, with no notice: the answered card is the record.
+    it("sends a question's answer after a restart as a hidden message, with no notice", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const first = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const session = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      await first.service.sendMessage({ sessionId: session.id, text: "Find the missing usage row." }, { awaitDispatch: true });
+      await waitForEvent(events, (event): event is AgentChatEventEnvelope =>
+        event.event.type === "status" && event.event.turnStatus === "started" && event.event.turnId === "turn-1");
+      void first.service.requestChatInput({
+        chatSessionId: session.id,
+        title: "Sign-in",
+        body: "How did you sign in?",
+        questions: [{ id: "how", header: "Sign-in", question: "How did you sign in?", allowsFreeform: true }],
+      }).catch(() => {});
+      const card = await waitForEvent(events, (event): event is AgentChatEventEnvelope & {
+        event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+      } => event.event.type === "approval_request");
+      await flushAllQueuedTranscriptWrites();
+      installRealTranscriptParser();
+
+      const after: AgentChatEventEnvelope[] = [];
+      const restarted = createService({
+        laneService: first.laneService,
+        sessionService: first.sessionService,
+        onEvent: (event: AgentChatEventEnvelope) => after.push(event),
+      }).service;
+      await restarted.respondToInput({
+        sessionId: session.id,
+        itemId: card.event.itemId,
+        decision: "accept",
+        answers: { how: "Inside DAEX" },
+      });
+      const sent = after.filter((event) => event.event.type === "user_message");
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.event).toMatchObject({
+        text: expect.stringContaining("Inside DAEX"),
+        metadata: { pendingInputAnswer: { itemId: card.event.itemId } },
+      });
+      expect(after).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({ type: "pending_input_resolved", itemId: card.event.itemId, resolution: "accepted" }),
+      }));
+      expect(after.filter((event) => event.event.type === "system_notice")).toEqual([]);
       restarted.forceDisposeAll();
       first.service.forceDisposeAll();
     });

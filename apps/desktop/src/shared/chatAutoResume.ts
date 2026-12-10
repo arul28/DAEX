@@ -687,21 +687,29 @@ export function isRestartInterruptedNotice(message: string | null | undefined): 
   return typeof message === "string" && (message.startsWith(RESTART_INTERRUPTED_NOTICE_PREFIX) || message.startsWith(LEGACY_RESTART_INTERRUPTED_NOTICE_PREFIX));
 }
 
-/** The notice for a turn a restart cut short, by what happens next. */
-export function restartInterruptedNotice(args: {
+/**
+ * The notice for a turn a restart cut short, by what happens next. Null for a
+ * turn that waited on the person: its card still takes the answer and the
+ * answer continues the chat, so there is nothing to tell them (a cloud
+ * computer that slept while the card waited is the common case).
+ */
+type RestartInterruptedNoticeArgs = {
   announceThisTurn: boolean;
   hold: RestartResumeHold | null;
   cancelledLine: string;
-}): string {
+};
+export function restartInterruptedNotice(
+  args: RestartInterruptedNoticeArgs & { hold: Exclude<RestartResumeHold, "awaiting_user"> | null },
+): string;
+export function restartInterruptedNotice(args: RestartInterruptedNoticeArgs): string | null;
+export function restartInterruptedNotice(args: RestartInterruptedNoticeArgs): string | null {
   const { hold, cancelledLine } = args;
+  if (hold === "awaiting_user") return null;
   if (args.announceThisTurn) {
     return `${BRAND.NAME} restarted while this response was running. The interrupted turn was closed; the agent is told on this turn.${cancelledLine}`;
   }
   if (hold === null) {
     return `${BRAND.NAME} restarted while this response was running. The agent picks up where it stopped.${cancelledLine}`;
-  }
-  if (hold === "awaiting_user") {
-    return `${BRAND.NAME} restarted while this chat was waiting for your answer, so it doesn't continue on its own. Send your answer as a message to continue.${cancelledLine}`;
   }
   if (hold === "capped") {
     return `${BRAND.NAME} restarted while this response was running, again. It already continued this chat ${MAX_CONSECUTIVE_RESTART_RESUMES} times in a row, so it waits for you now. Send a message to continue.${cancelledLine}`;
