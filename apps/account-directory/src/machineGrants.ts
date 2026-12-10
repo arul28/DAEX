@@ -851,6 +851,23 @@ async function readClerkSession(env: MachineGrantRevokeEnv, sessionId: string): 
   }
 }
 
+/** Does the Clerk user still exist? `null` when Clerk did not answer. */
+async function clerkUserExists(env: MachineGrantRevokeEnv, userId: string): Promise<boolean | null> {
+  const secretKey = env.CLERK_SECRET_KEY?.trim();
+  if (!secretKey) return null;
+  try {
+    const response = await fetch(`${CLERK_BACKEND_API_URL}/users/${encodeURIComponent(userId)}`, {
+      headers: { authorization: `Bearer ${secretKey}` },
+      signal: AbortSignal.timeout(CLERK_TIMEOUT_MS),
+    });
+    await response.body?.cancel().catch(() => {});
+    if (response.ok) return true;
+    return response.status === 404 ? false : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The webhook's outcome without the webhook: ask Clerk about each session a
  * live kept grant was made through, and end that session's grants when Clerk
@@ -917,19 +934,31 @@ export async function checkGrantSessions(
       }
       return;
     }
+    let status = read.kind === "found" ? read.status : "missing";
     if (read.kind === "missing") {
-      // A deleted user's sessions read this way. Every session reading this way is a key for the wrong Clerk instance.
-      await finish(row);
-      logCloud("directory.session_check_missing", {});
-      return;
+      // Gone from Clerk. A deleted user's sessions read this way, and Clerk
+      // already refuses that user's grants; so does every session when the key
+      // is for another Clerk instance, which must not sign every computer out.
+      // A user who still exists has lost the session: its grants end.
+      const userExists = await clerkUserExists(env, row.user_id);
+      logCloud("directory.session_check_missing", { userExists });
+      if (userExists === null) {
+        await reschedule(row, nowMs + SESSION_CHECK_RETRY_MS, "unavailable");
+        return;
+      }
+      if (!userExists) {
+        await finish(row);
+        return;
+      }
+      status = "removed";
     }
-    if (read.userId !== null && read.userId !== row.user_id) {
+    if (read.kind === "found" && read.userId !== null && read.userId !== row.user_id) {
       // Never expected: the session was recorded from a verified id_token of this account.
       await finish(row);
       reportCloudFailure("directory.session_check_account_mismatch", { userId: row.user_id }, "directory");
       return;
     }
-    if (ENDING_SESSION_STATUSES.has(read.status)) {
+    if (ENDING_SESSION_STATUSES.has(status)) {
       // Throws before the row goes when any write fails, so the lease brings it back.
       // The grant, device sign-in and relay retries after it belong to `runMachineGrantRevokes`.
       const result = await revokeSessionGrants(env, {
@@ -940,18 +969,18 @@ export async function checkGrantSessions(
       });
       await finish(row);
       logCloud("directory.session_check_ended_grants", {
-        status: read.status,
+        status,
         grantsRevoked: result.revoked,
         grantsPending: result.pending,
         machinesSignedOut: result.signedOutMachineKeys.length,
       });
       return;
     }
-    if (FINAL_SESSION_STATUSES.has(read.status)) {
+    if (FINAL_SESSION_STATUSES.has(status)) {
       await finish(row);
       return;
     }
-    await reschedule(row, nowMs + SESSION_CHECK_INTERVAL_MS, read.status);
+    await reschedule(row, nowMs + SESSION_CHECK_INTERVAL_MS, status);
   };
 
   for (let index = 0; index < due.length; index += SESSION_CHECK_PARALLEL) {

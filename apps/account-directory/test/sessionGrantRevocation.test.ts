@@ -393,7 +393,7 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
     expect(db.rows("select * from revoked_sessions")).toEqual([]);
   });
 
-  it("ends a device's grant on the session check once Clerk reports its session revoked, and leaves grants of open or ended sessions alone", async () => {
+  it("ends a device's grant on the session check once Clerk reports its session revoked, and also when Clerk no longer has the session of a live user, and leaves grants of open or ended sessions alone", async () => {
     const { db, env } = makeEnv();
     const now = Date.now();
     const accessToken = await mintToken({ sub: "user_1", audience: OAUTH_CLIENT_ID });
@@ -407,6 +407,7 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
     await signIn("machine-gone", "sess_gone", "rt_gone");
     await signIn("machine-open", "sess_open", "rt_open");
     await signIn("machine-ended", "sess_ended", "rt_ended");
+    await signIn("machine-lost", "sess_lost", "rt_lost");
 
     const sessionStatus: Record<string, string> = { sess_gone: "revoked", sess_open: "active", sess_ended: "ended" };
     const sessionReads: string[] = [];
@@ -416,8 +417,10 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
       const session = url.match(/\/v1\/sessions\/([^/?]+)$/)?.[1];
       if (session) {
         sessionReads.push(session);
-        return Response.json({ id: session, user_id: "user_1", status: sessionStatus[session] });
+        const status = sessionStatus[session];
+        return status ? Response.json({ id: session, user_id: "user_1", status }) : new Response("{}", { status: 404 });
       }
+      if (url.endsWith("/v1/users/user_1")) return Response.json({ id: "user_1" });
       if (url.includes("/oauth_applications/oa_test_app/revoke_token")) {
         revokedAtClerk.push((JSON.parse(String(init?.body)) as { token: string }).token);
         return new Response(null, { status: 204 });
@@ -426,8 +429,8 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
     }));
 
     await checkGrantSessions(env, now + 60_000);
-    expect(sessionReads.sort()).toEqual(["sess_ended", "sess_gone", "sess_open"]);
-    expect(revokedAtClerk).toEqual(["rt_gone"]);
+    expect(sessionReads.sort()).toEqual(["sess_ended", "sess_gone", "sess_lost", "sess_open"]);
+    expect(revokedAtClerk.sort()).toEqual(["rt_gone", "rt_lost"]);
     expect(db.rows("select machine_key from machine_grants order by machine_key")).toEqual([
       { machine_key: "machine-ended" },
       { machine_key: "machine-open" },
@@ -446,7 +449,7 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
       env,
     );
     expect(late.status).toBe(200);
-    expect(revokedAtClerk).toEqual(["rt_gone"]);
+    expect(revokedAtClerk).toEqual(["rt_gone", "rt_lost"]);
 
     // Within the interval nothing is read again; after it only the open session is.
     sessionReads.length = 0;
@@ -455,7 +458,7 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
     sessionStatus.sess_open = "revoked";
     await checkGrantSessions(env, now + 60_000 + SESSION_CHECK_INTERVAL_MS + 1);
     expect(sessionReads).toEqual(["sess_open"]);
-    expect(revokedAtClerk).toEqual(["rt_gone", "rt_open"]);
+    expect(revokedAtClerk).toEqual(["rt_gone", "rt_lost", "rt_open"]);
     expect(db.rows("select machine_key from machine_grants")).toEqual([{ machine_key: "machine-ended" }]);
   });
 

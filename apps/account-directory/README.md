@@ -1513,7 +1513,8 @@ with the secret `CLERK_WEBHOOK_SIGNING_SECRET`). `user.created` and
 device OAuth grants associated with that Clerk session. The minute cron also
 reads each such session from Clerk's Backend API (`GET /v1/sessions/:id`,
 `CLERK_SECRET_KEY`) every 6 hours while it is open, and a revoked or removed
-session gets the same cleanup, so the result does not depend on the delivery
+session (or one Clerk no longer has, for a user that still exists) gets the
+same cleanup, so the result does not depend on the delivery
 (`clerk_session_checks`, migration 0115). An ended or expired session leaves
 the grant alone. Subscribe the Clerk webhook endpoint to all five event types.
 The event uuid comes from the Clerk
