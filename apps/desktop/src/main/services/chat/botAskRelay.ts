@@ -94,6 +94,8 @@ export type BotAskRelay = {
   noteAsk(sessionId: string, ask: BotAskArgs): boolean;
   /** Takes back an ask `noteAsk` kept, when the chat could not keep its turn after all. */
   forgetAsk(sessionId: string, requestId: string): void;
+  /** Drops every pending ask queued for a chat that was deleted. */
+  forgetSession(sessionId: string): void;
   /**
    * The scout's turn settled. `requestId` names the ask the turn answered
    * (its `sentBy.requestId`); without it, the oldest pending ask of the session.
@@ -348,6 +350,13 @@ export function createBotAskRelay(deps: BotAskRelayDeps): BotAskRelay {
     save();
   };
 
+  const forgetSession: BotAskRelay["forgetSession"] = (sessionId) => {
+    const left = state.pending.filter((entry) => entry.sessionId !== sessionId);
+    if (left.length === state.pending.length) return;
+    state.pending = left;
+    save();
+  };
+
   const buildWake = (ask: BotAskArgs, parentSessionId: string, finalText: string | null, outcome: BotAskOutcome): ExternalParentWake => {
     const childSessionId = botAskChildSessionId(ask.botId, ask.requestId);
     const name = deps.botName(ask.botId).trim() || "Scout";
@@ -432,6 +441,7 @@ export function createBotAskRelay(deps: BotAskRelayDeps): BotAskRelay {
     admit,
     noteAsk,
     forgetAsk,
+    forgetSession,
     onTurnSettled,
     pendingFor: (sessionId) => state.pending.filter((entry) => entry.sessionId === sessionId).map((entry) => entry.ask),
     dispose: () => {

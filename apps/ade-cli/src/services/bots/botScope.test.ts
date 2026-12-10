@@ -2,8 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BotsScope, type BotsScopeOptions } from "./botScope";
-import { botSettingKey } from "../../../../desktop/src/shared/botRegistry";
+import { BotsScope, purgeBotVaultCopy, type BotsScopeOptions } from "./botScope";
+import { botCopyRef, botSettingKey } from "../../../../desktop/src/shared/botRegistry";
 import type { BotId, BotSummary } from "../../../../desktop/src/shared/types/bots";
 
 const DELETED = "bot_dddddddddddddddddddddddddd" as BotId;
@@ -117,5 +117,28 @@ describe("a computer's bots scope", () => {
     expect(bots.hostsScoutNow(WANTED)).toBe(false);
     await expect(bots.hostScout(WANTED)).rejects.toThrow(/stopped/);
     expect(createRuntime).toHaveBeenCalledTimes(1);
+  });
+
+  it("purges a deleted scout's cto_copy and archive chunks from the vault without touching other scouts", () => {
+    const items = [
+      { scope: "all", kind: "cto_copy", key: `bot.${DELETED}`, revision: "1", deleted: false },
+      { scope: "all", kind: "cto_copy", key: `bot.${DELETED}.archive`, revision: "2", deleted: false },
+      { scope: "all", kind: "cto_copy", key: `bot.${DELETED}.archive:abc`, revision: "3", deleted: false },
+      { scope: "all", kind: "cto_copy", key: `bot.${MOVED}`, revision: "4", deleted: false },
+      { scope: "all", kind: "cto_copy", key: "about-you", revision: "5", deleted: false },
+    ];
+    const tryRemove = vi.fn(() => "queued" as const);
+    const sync = vi.fn(async () => "ready");
+    const removed = purgeBotVaultCopy(
+      { list: () => items, tryRemove, sync } as never,
+      botCopyRef({ id: DELETED, kind: "bot" }, null),
+    );
+    expect(removed).toBe(3);
+    expect(tryRemove.mock.calls).toEqual([
+      ["all", "cto_copy", `bot.${DELETED}`],
+      ["all", "cto_copy", `bot.${DELETED}.archive`],
+      ["all", "cto_copy", `bot.${DELETED}.archive:abc`],
+    ]);
+    expect(sync).toHaveBeenCalledTimes(1);
   });
 });

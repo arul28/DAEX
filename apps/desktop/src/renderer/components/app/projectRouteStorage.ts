@@ -55,6 +55,17 @@ export function readStoredProjectSettingsRoute(bindingKey: string): string | nul
   return pathname === "/settings" ? route : null;
 }
 
+const routeWriteListeners = new Set<(bindingKey: string, route: string) => void>();
+
+export function onStoredProjectRouteWrite(
+  listener: (bindingKey: string, route: string) => void,
+): () => void {
+  routeWriteListeners.add(listener);
+  return () => {
+    routeWriteListeners.delete(listener);
+  };
+}
+
 export function writeStoredProjectRoute(bindingKey: string, route: string): void {
   // A machine page is not the project's start page, so the project keeps the one it had.
   if (isMachineScopedSettingsRoute(route)) return;
@@ -63,6 +74,7 @@ export function writeStoredProjectRoute(bindingKey: string, route: string): void
   } catch {
     // localStorage can be unavailable in private/test environments.
   }
+  for (const listener of routeWriteListeners) listener(bindingKey, route);
 }
 
 export function removeStoredProjectRoute(bindingKey: string): void {

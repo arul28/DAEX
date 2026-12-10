@@ -493,7 +493,9 @@ import {
 import { skillShelfView } from "../../desktop/src/main/services/cto/skillShelf";
 import type { BotHostPort } from "../../desktop/src/main/services/chat/botHostPort";
 import type { BotId } from "../../desktop/src/shared/types/bots";
-import { ctoBotScopeFor } from "../../desktop/src/shared/botRegistry";
+import { BOT_SETTING_SCOPE, botSettingKey, ctoBotIdFor, ctoBotScopeFor } from "../../desktop/src/shared/botRegistry";
+import { purgeBotVaultCopy } from "./services/bots/botScope";
+import { CTO_ACCOUNT_COPY_VAULT_KEY, CTO_ACCOUNT_COPY_VAULT_KIND } from "../../desktop/src/shared/ctoAccountCopy";
 import { projectCtoBotId, runProjectSkillMigration, writeProjectCtoRows } from "./services/bots/botMigration";
 import { settleCtoHome } from "../../desktop/src/main/services/cto/ctoHomeAcrossAddresses";
 import { githubRepoIdentityFromOrigin } from "../../desktop/src/shared/accountProject";
@@ -4238,7 +4240,7 @@ export async function createAdeRuntime(args: {
         })
       : null;
     if (ctoAccountCopy && chatServiceForCtoCopy) {
-      // Its chat and memory stay in the project's files, but a CTO the person deleted runs nothing.
+      // A CTO the person deleted runs nothing and its local state is purged below.
       const ctoDeleted = (): string | null => (projectScoutId && readScoutsLink()?.registry.isDeleted(projectScoutId)
         ? `You deleted this project's CTO. Add a ${BRAND.BOT_NOUN} in ${BRAND.BOTS_TAB_LABEL} to have a new one.`
         : null);
@@ -4312,10 +4314,31 @@ export async function createAdeRuntime(args: {
           const keys = scoutProjectScope?.startsWith("repo:") && accountAuthService.getStatus().userId
             ? repositoryKeysOnThisComputer(scoutProjectScope, accountAuthService.getStatus().userId ?? null)
             : null;
+          const hasExistingCto = async (): Promise<boolean> => {
+            if ((await chatForScouts.listBotSessions(null)).length > 0) return true;
+            const ctoDir = path.join(paths.adeDir, "cto");
+            for (const name of ["MEMORY.md", "RULES.md", "story.json", "open-work.json", "preferences.json", "archive.db"]) {
+              if (fs.existsSync(path.join(ctoDir, name))) return true;
+            }
+            try {
+              const skillsDir = path.join(ctoDir, "skills");
+              if (fs.existsSync(skillsDir) && fs.readdirSync(skillsDir).some((entry) => !entry.startsWith("."))) return true;
+            } catch {
+              // Unreadable skills dir: treat as absent.
+            }
+            if (accountVaultStore) {
+              const scopes = keys?.read.length ? keys.read : scoutProjectScope ? [scoutProjectScope] : [];
+              for (const scope of scopes) {
+                if (accountVaultStore.get(scope, "cto_copy", "cto")) return true;
+              }
+            }
+            return false;
+          };
           const rows = await writeProjectCtoRows({
             keys,
             // Only GitHub addresses are ever looked up: another host has nothing to wait for.
             waitForAddresses: waitForAddresses && githubRepoIdentityFromOrigin(scoutProjectOrigin) !== null,
+            hasExistingCto,
             registry: link.registry,
             project: { projectId: scoutRegistryProjectId, displayName: project.displayName, origin: scoutProjectOrigin, deviceId: scoutDeviceId },
             identity: () => {
@@ -4329,7 +4352,11 @@ export async function createAdeRuntime(args: {
           });
           accountUnread = rows.outcome === "unavailable" && rows.reason === "account_unread";
           if (accountUnread || (rows.outcome === "unavailable" && rows.reason === "addresses_unknown")) return;
-          if (rows.outcome === "deleted") return;
+          if (rows.outcome === "deleted") {
+            await purgeDeletedProjectCto();
+            return;
+          }
+          if (rows.outcome === "uncreated") return;
           if (keys?.aliasesKnown && keys.read.length > 1 && accountSettingsStore && rows.outcome !== "unavailable") {
             settleCtoHome(accountSettingsStore, keys);
           }
@@ -4349,16 +4376,79 @@ export async function createAdeRuntime(args: {
             logger,
           });
         };
+        let ctoPurged = false;
+        const hasProjectCtoTombstone = (): boolean => {
+          const scopes = ctoRepoKeys()?.read ?? (scoutProjectScope ? [scoutProjectScope] : []);
+          const ids = new Set<BotId>([
+            ...(projectScoutId ? [projectScoutId] : []),
+            ...scopes.map(ctoBotIdFor),
+          ]);
+          for (const id of ids) {
+            if (link.registry.readSetting(BOT_SETTING_SCOPE, botSettingKey("deleted", id)) !== undefined) return true;
+          }
+          return false;
+        };
+        const purgeDeletedProjectCto = async (): Promise<void> => {
+          if (ctoPurged || ctoClosed || !hasProjectCtoTombstone()) return;
+          ctoPurged = true;
+          try {
+            if (projectScoutId) botServices?.remove(projectScoutId);
+            ctoBrainNoteRef.current = null;
+            brain.stop();
+            ctoAccountCopy?.dispose();
+            if (await chatForScouts.isCtoThreadBusy(null)) {
+              const session = (await chatForScouts.listBotSessions(null))[0];
+              if (session) await chatForScouts.interrupt({ sessionId: session.sessionId }).catch(() => undefined);
+            }
+            const chats = await chatForScouts.deleteProjectCtoChats();
+            try {
+              db.run("delete from cto_identity_state where project_id = ?", [projectId]);
+            } catch (error) {
+              logger.warn("bots.project_cto_purge_db_failed", { error: error instanceof Error ? error.message : String(error) });
+            }
+            await fs.promises
+              .rm(path.join(paths.adeDir, "cto"), { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+              .catch((error: unknown) => {
+                logger.warn("bots.project_cto_purge_dir_failed", { error: error instanceof Error ? error.message : String(error) });
+              });
+            if (accountVaultStore) {
+              const scopes = ctoRepoKeys()?.read ?? (scoutProjectScope ? [scoutProjectScope] : []);
+              for (const scope of scopes) {
+                purgeBotVaultCopy(accountVaultStore, {
+                  scope,
+                  kind: CTO_ACCOUNT_COPY_VAULT_KIND,
+                  key: CTO_ACCOUNT_COPY_VAULT_KEY,
+                  archiveIndexKey: "archive",
+                  archiveChunkPrefix: "archive:",
+                });
+              }
+            }
+            logger.info("bots.project_cto_purged", { botId: projectScoutId, chats });
+          } catch (error) {
+            ctoPurged = false;
+            logger.warn("bots.project_cto_purge_failed", { botId: projectScoutId, error: error instanceof Error ? error.message : String(error) });
+          }
+        };
         // One run at a time: two would each make the CTO's missing rows.
         let accountUnread = false;
         let carrying: Promise<void> = Promise.resolve();
         const startCarryOver = (waitForAddresses: boolean): void => {
-          carrying = carrying.then(() => carryOver(waitForAddresses)).catch((error: unknown) => {
+          carrying = carrying.then(async () => {
+            if (hasProjectCtoTombstone()) {
+              await purgeDeletedProjectCto();
+              return;
+            }
+            await carryOver(waitForAddresses);
+          }).catch((error: unknown) => {
             logger.warn("bots.project_migration_failed", { error: error instanceof Error ? error.message : String(error) });
           });
         };
         startCarryOver(true);
         teardown.push(link.registry.onChange(() => {
+          if (hasProjectCtoTombstone()) {
+            void purgeDeletedProjectCto();
+            return;
+          }
           followScoutId();
           mirrorLook();
           if (accountUnread) startCarryOver(true);

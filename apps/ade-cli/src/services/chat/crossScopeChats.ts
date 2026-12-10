@@ -43,6 +43,7 @@ import {
   sameExternalChatScope,
   spawnDeliveryKey,
   type ExternalChatScope,
+  type ExternalChildPendingInputEvent,
   type ExternalParentRouter,
   type ExternalParentWake,
   type ExternalParentWakePayload,
@@ -1214,6 +1215,43 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       return true;
     },
     recordMovedParentGrant,
+    mirrorChildPendingInput(event: ExternalChildPendingInputEvent) {
+      const context = externalChatContext(event.parentSessionId);
+      const scope = context?.scope ?? null;
+      if (!scope || parseForeignCallerSessionId(event.parentSessionId)) return;
+      const runtimePromise: Promise<AdeRuntime | null> | null =
+        scope.kind === "bots"
+          ? deps.botsScope?.peekRuntime() ?? null
+          : scope.kind === "project"
+            ? (deps.scopeRegistry.getIfBooted(scope.projectId)?.then((found) => found.runtime) ?? null)
+            : null;
+      if (!runtimePromise) return;
+      void runtimePromise
+        .then((runtime) => {
+          runtime?.agentChatService?.receiveExternalChildPendingInput?.(event);
+        })
+        .catch(() => undefined);
+    },
+    async respondToExternalChildPendingInput(args) {
+      const located = await locateChat(args.childSessionId, {
+        boot: false,
+        hint: scopeOfProjectRoot(args.childProjectRoot),
+      });
+      if (!located?.runtime.agentChatService) {
+        throw new Error("That child chat's request is no longer waiting.");
+      }
+      if (args.unattributed && located.runtime.agentChatService.isUserOnlyPendingInput?.({
+        sessionId: args.childSessionId,
+        itemId: args.childItemId,
+      })) {
+        throw new Error("Only the person can answer this request.");
+      }
+      await located.runtime.agentChatService.respondToInput({
+        ...args.response,
+        sessionId: args.childSessionId,
+        itemId: args.childItemId,
+      });
+    },
   };
 
   /**

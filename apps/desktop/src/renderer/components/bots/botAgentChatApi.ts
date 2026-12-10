@@ -13,6 +13,7 @@ import type {
   AgentChatRespondToInputArgs,
   AgentChatSession,
   AgentChatSessionSummary,
+  PendingInputRequest,
 } from "../../../shared/types";
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import { BRAND } from "../../../shared/brand";
@@ -904,6 +905,9 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
       ? Promise.resolve<AgentChatResolveUnprocessedMessageResult>({ steerId: args.steerId, action: args.action, status: "already_completed" })
       : call<AgentChatResolveUnprocessedMessageResult>("resolveUnprocessedMessage", args)),
     dismissPendingInput: (args: unknown) => (home.resting ? Promise.resolve(undefined) : call("dismissPendingInput", args)),
+    listPendingInputs: () => (home.resting
+      ? Promise.resolve<{ requests: PendingInputRequest[] }>({ requests: [] })
+      : call<{ requests: PendingInputRequest[] }>("pendingInputs")),
     respondToInput: (args: AgentChatRespondToInputArgs) => args.planAction === "new_chat"
       ? boundChatRefusal("Implementing a plan in a new chat", where())()
       : acting((input: AgentChatRespondToInputArgs) => call<void>("respondToInput", input))(args),

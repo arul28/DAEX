@@ -246,7 +246,7 @@ import {
 import { createCtoFallbackChainAdopt, type LegacyCtoFallbackPlace } from "./ctoFallbackChainAdopt";
 import { createCtoHistoryReader } from "../cto/ctoHistoryReader";
 import type { BotServiceRegistry } from "../cto/botServices";
-import { createBotAskRelay, parseBotAskChildSessionId, type BotAskOutcome, type BotAskRelay } from "./botAskRelay";
+import { botAskChildSessionId, createBotAskRelay, foreignMachineSegment, parseBotAskChildSessionId, type BotAskOutcome, type BotAskRelay } from "./botAskRelay";
 import {
   BOT_ASK_MAX_HOPS,
   BOT_ASK_MAX_TEXT_CHARS,
@@ -542,6 +542,7 @@ import {
   movedChatOfDeletedCopy,
   routePastDeletedCopy,
   spawnDeliveryKey,
+  type ExternalChildPendingInputEvent,
   type ExternalParentWake,
   type ExternalWakeDeliveryResult,
   type ExternalWakeUndeliveredReason,
@@ -3097,12 +3098,59 @@ function normalizeBotLastReply(value: unknown): BotLastReply | null {
   return { seq: Math.floor(record.seq), at: record.at };
 }
 
-function normalizeBotAskInFlight(value: unknown): { requestId: string; startedAtMs: number } | null {
+const CHILD_MIRRORED_CARD_PREFIX = "child_card:";
+
+/** Composite itemId for a child chat's pending card mirrored into its parent scout chat. */
+function mirroredChildCardItemId(childSessionId: string, childItemId: string): string {
+  return `${CHILD_MIRRORED_CARD_PREFIX}${encodeURIComponent(childSessionId)}:${childItemId}`;
+}
+
+function parseMirroredChildCardItemId(itemId: string): { childSessionId: string; childItemId: string } | null {
+  if (!itemId.startsWith(CHILD_MIRRORED_CARD_PREFIX)) return null;
+  const rest = itemId.slice(CHILD_MIRRORED_CARD_PREFIX.length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0 || sep >= rest.length - 1) return null;
+  try {
+    const childSessionId = decodeURIComponent(rest.slice(0, sep)).trim();
+    const childItemId = rest.slice(sep + 1).trim();
+    if (!childSessionId || !childItemId) return null;
+    return { childSessionId, childItemId };
+  } catch {
+    return null;
+  }
+}
+
+type BotAskInFlight = {
+  requestId: string;
+  startedAtMs: number;
+  /** Child sessions or onward bot-asks started while answering this ask. */
+  waitingChildren?: string[];
+  /** Last completed reply text while waiting on children, kept as fallback. */
+  lastReplyText?: string | null;
+};
+
+function normalizeBotAskInFlight(value: unknown): BotAskInFlight | null {
   if (!value || typeof value !== "object") return null;
-  const record = value as { requestId?: unknown; startedAtMs?: unknown };
+  const record = value as {
+    requestId?: unknown;
+    startedAtMs?: unknown;
+    waitingChildren?: unknown;
+    lastReplyText?: unknown;
+  };
   if (typeof record.requestId !== "string" || !record.requestId.trim()) return null;
   if (typeof record.startedAtMs !== "number" || !Number.isFinite(record.startedAtMs)) return null;
-  return { requestId: record.requestId, startedAtMs: record.startedAtMs };
+  const waitingChildren = Array.isArray(record.waitingChildren)
+    ? [...new Set(record.waitingChildren.filter((item): item is string => typeof item === "string" && item.trim().length > 0))]
+    : [];
+  const lastReplyText = typeof record.lastReplyText === "string" && record.lastReplyText.trim().length > 0
+    ? record.lastReplyText
+    : null;
+  return {
+    requestId: record.requestId,
+    startedAtMs: record.startedAtMs,
+    ...(waitingChildren.length ? { waitingChildren } : {}),
+    ...(lastReplyText ? { lastReplyText } : {}),
+  };
 }
 
 function normalizePendingBotAsks(value: unknown): PendingBotAsk[] {
@@ -3221,7 +3269,7 @@ type PersistedChatState = {
   /** Asks waiting for the scout's current turn to end (`acceptBotAsk`), oldest first. */
   pendingBotAsks?: PendingBotAsk[];
   /** The ask whose turn was running (`ManagedChatSession.botAskInFlight`). */
-  botAskInFlight?: { requestId: string; startedAtMs: number } | null;
+  botAskInFlight?: BotAskInFlight | null;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
   automationId?: string | null;
@@ -7175,7 +7223,7 @@ type ManagedChatSession = {
    * asker when the turn ends (`settleBotAskTurn`). Saved, so a turn continued
    * after a restart still answers it.
    */
-  botAskInFlight?: { requestId: string; startedAtMs: number } | null;
+  botAskInFlight?: BotAskInFlight | null;
   /** Scout only: the newest reply (`PersistedChatState.botLastReply`). */
   botLastReply?: BotLastReply | null;
   /** Scout only, not saved: its running step's words, for `BotStatus.activity`; null between turns. */
@@ -13905,6 +13953,7 @@ type AgentChatAutomationService = {
   triggerManually: (args: any) => Promise<any>;
   listRuns: (args?: any) => any[];
   cancelRunForDeletedChat: (args: { sessionId: string; runId?: string | null }) => void;
+  deleteRulesBoundToChat?: (chatSessionId: string) => number;
   /**
    * Rule lifecycle, optional so narrow runtime doubles keep compiling. The CTO
    * tools that use them answer "not available" when a host wires only the
@@ -20805,6 +20854,38 @@ export function createAgentChatService(args: {
       tailEndOffset: transcriptHistory.endOffset,
       ...(historyGeneration != null ? { historyGeneration } : {}),
     };
+    const withLiveMirroredChildCards = (
+      snap: AgentChatEventHistorySnapshot,
+    ): AgentChatEventHistorySnapshot => {
+      const managed = managedSessions.get(trimmedId);
+      if (!managed || managed.session.identityKey !== "cto" || managed.deleted) return snap;
+      const mirrored = collectMirroredChildPendingInputsForScout(managed);
+      if (!mirrored.length) return snap;
+      const existing = new Set<string>();
+      for (const env of [...(snap.pinnedEvents ?? []), ...snap.events]) {
+        if (env.event.type === "approval_request") existing.add(env.event.itemId);
+      }
+      const extra: AgentChatEventEnvelope[] = [];
+      const at = nowIso();
+      for (const request of mirrored) {
+        const itemId = request.itemId ?? request.requestId;
+        if (!itemId || existing.has(itemId)) continue;
+        extra.push({
+          sessionId: trimmedId,
+          timestamp: at,
+          event: {
+            type: "approval_request",
+            itemId,
+            kind: "tool_call",
+            requestKind: request.kind,
+            description: request.description || request.title || "Waiting on your input",
+            detail: { request },
+          },
+        });
+      }
+      if (!extra.length) return snap;
+      return { ...snap, events: [...snap.events, ...extra] };
+    };
     const afterOffset = options?.afterOffset;
     if (
       afterOffset == null
@@ -20814,7 +20895,7 @@ export function createAgentChatService(args: {
       || historyGeneration == null
       || options?.historyGeneration !== historyGeneration
     ) {
-      return withCursor;
+      return withLiveMirroredChildCards(withCursor);
     }
     // The client holds everything up to `afterOffset`. Send the last event that
     // starts before it (the seam it joins on) and all that follows; when that
@@ -20830,12 +20911,12 @@ export function createAgentChatService(args: {
       }
     }
     const seam = seamEvent ? snapshot.events.indexOf(seamEvent) : -1;
-    if (seam < 0) return withCursor;
-    return {
+    if (seam < 0) return withLiveMirroredChildCards(withCursor);
+    return withLiveMirroredChildCards({
       ...withCursor,
       events: snapshot.events.slice(seam),
       resumedFromOffset: afterOffset,
-    };
+    });
   };
 
   /**
@@ -32181,9 +32262,19 @@ export function createAgentChatService(args: {
     if (event.type === "approval_request") {
       try {
         relayChildQuestionToParent(managed, event);
+        mirrorChildPendingInputToScout(managed, event);
       } catch (error) {
         // Parent-side relay; never fail the child's question over it.
         logger.warn("agent_chat.subagent_question_relay_failed", {
+          sessionId: managed.session.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    } else if (event.type === "pending_input_resolved") {
+      try {
+        resolveMirroredChildPendingInputOnScout(managed, event);
+      } catch (error) {
+        logger.warn("agent_chat.subagent_card_resolve_mirror_failed", {
           sessionId: managed.session.id,
           error: error instanceof Error ? error.message : String(error),
         });
@@ -61669,6 +61760,9 @@ export function createAgentChatService(args: {
             return;
           }
           if (parent.deleted) throw new Error("Parent session was deleted.");
+          if (!childTurnId.startsWith("awaiting-user:")) {
+            noteBotAskChildSettled(parentSessionId, childSessionId);
+          }
           const botAsk = parseBotAskChildSessionId(childSessionId);
           const moveLock = getCrossMachineMoveLock(parentSessionId, "subagent_report");
           if (moveLock) {
@@ -61921,6 +62015,248 @@ export function createAgentChatService(args: {
    * is not a chat here (a CLI terminal, another project or machine) has no
    * agent this service can message a question to.
    */
+  /** Live mirrored child cards (`childSessionId` -> set of child `itemId`s) currently shown in a parent scout chat. */
+  const mirroredChildCardIdsByChild = new Map<string, Set<string>>();
+  /** Mirrored child cards received from a child living in another local scope (e.g. project lane -> bots scope). */
+  const externalMirroredChildCards = new Map<
+    string,
+    {
+      parentSessionId: string;
+      childSessionId: string;
+      childProjectRoot: string;
+      childItemId: string;
+      request: PendingInputRequest;
+    }
+  >();
+
+  const scoutParentOfChild = (child: ManagedChatSession): ManagedChatSession | null => {
+    if (child.session.spawnKind !== "subagent") return null;
+    const parentId = child.session.orchestrationParentSessionId?.trim();
+    if (!parentId || parentId === child.session.id) return null;
+    const parent = managedSessions.get(parentId) ?? null;
+    if (!parent || parent.deleted || parent.session.identityKey !== "cto") return null;
+    return parent;
+  };
+
+  const buildMirroredChildCardRequest = (
+    child: ManagedChatSession,
+    request: PendingInputRequest,
+  ): PendingInputRequest => {
+    const childItemId = request.itemId?.trim() || request.requestId?.trim() || "";
+    const mirroredId = mirroredChildCardItemId(child.session.id, childItemId);
+    const childTitle = sessionService.get(child.session.id)?.title?.trim()
+      || defaultChatSessionTitle(child.session.provider);
+    return {
+      ...request,
+      itemId: mirroredId,
+      requestId: mirroredId,
+      // Decoupled from the parent scout's own turn so a scout `done` event
+      // never sweeps an unrelated child's still-open card.
+      turnId: null,
+      subagent: {
+        key: child.session.id,
+        name: childTitle,
+        background: true,
+      },
+    };
+  };
+
+  const mirrorChildPendingInputToScout = (
+    child: ManagedChatSession,
+    event: Extract<AgentChatEvent, { type: "approval_request" }>,
+  ): void => {
+    if (child.session.spawnKind !== "subagent") return;
+    const parentId = child.session.orchestrationParentSessionId?.trim();
+    if (!parentId || parentId === child.session.id) return;
+    const detail = event.detail && typeof event.detail === "object" && !Array.isArray(event.detail)
+      ? event.detail as Record<string, unknown>
+      : null;
+    const request = detail?.request as PendingInputRequest | undefined;
+    if (!request || typeof request !== "object" || request.blocking === false || !pendingInputIsAnswerable(request)) return;
+    const childItemId = event.itemId?.trim() || pendingInputRequestItemId(request);
+    if (!childItemId) return;
+    const mirroredId = mirroredChildCardItemId(child.session.id, childItemId);
+    const mirroredRequest = buildMirroredChildCardRequest(child, { ...request, itemId: childItemId });
+    const parent = scoutParentOfChild(child);
+    if (parent) {
+      let tracked = mirroredChildCardIdsByChild.get(child.session.id);
+      if (!tracked) {
+        tracked = new Set<string>();
+        mirroredChildCardIdsByChild.set(child.session.id, tracked);
+      }
+      tracked.add(childItemId);
+      emitTransientChatEnvelope(parent.session.id, {
+        type: "approval_request",
+        itemId: mirroredId,
+        kind: event.kind,
+        ...(event.requestKind ? { requestKind: event.requestKind } : {}),
+        description: event.description,
+        detail: {
+          ...(detail ?? {}),
+          request: mirroredRequest,
+        },
+      });
+      scheduleBotStatus(parent);
+      return;
+    }
+    const router = getExternalParentRouter();
+    if (!router?.mirrorChildPendingInput) return;
+    let tracked = mirroredChildCardIdsByChild.get(child.session.id);
+    if (!tracked) {
+      tracked = new Set<string>();
+      mirroredChildCardIdsByChild.set(child.session.id, tracked);
+    }
+    tracked.add(childItemId);
+    router.mirrorChildPendingInput({
+      kind: "open",
+      parentSessionId: parentId,
+      childSessionId: child.session.id,
+      childProjectRoot: projectRoot,
+      childItemId,
+      eventKind: event.kind,
+      ...(event.requestKind ? { requestKind: event.requestKind } : {}),
+      description: event.description,
+      detail,
+      request: mirroredRequest,
+    });
+  };
+
+  const resolveMirroredChildPendingInputOnScout = (
+    child: ManagedChatSession,
+    event: Extract<AgentChatEvent, { type: "pending_input_resolved" }>,
+  ): void => {
+    const tracked = mirroredChildCardIdsByChild.get(child.session.id);
+    if (!tracked?.has(event.itemId)) return;
+    tracked.delete(event.itemId);
+    if (!tracked.size) mirroredChildCardIdsByChild.delete(child.session.id);
+    const parent = scoutParentOfChild(child);
+    if (parent) {
+      emitTransientChatEnvelope(parent.session.id, {
+        type: "pending_input_resolved",
+        itemId: mirroredChildCardItemId(child.session.id, event.itemId),
+        resolution: event.resolution,
+        ...(event.answers ? { answers: event.answers } : {}),
+      });
+      scheduleBotStatus(parent);
+      return;
+    }
+    const parentId = child.session.orchestrationParentSessionId?.trim();
+    if (!parentId) return;
+    getExternalParentRouter()?.mirrorChildPendingInput?.({
+      kind: "resolved",
+      parentSessionId: parentId,
+      childSessionId: child.session.id,
+      childItemId: event.itemId,
+      resolution: event.resolution,
+      ...(event.answers ? { answers: event.answers } : {}),
+    });
+  };
+
+  const clearMirroredChildCardsOnDelete = (childSessionId: string, parentSessionId: string | null): void => {
+    const tracked = mirroredChildCardIdsByChild.get(childSessionId);
+    if (!tracked?.size) return;
+    mirroredChildCardIdsByChild.delete(childSessionId);
+    const parent = parentSessionId ? managedSessions.get(parentSessionId) ?? null : null;
+    if (parent && !parent.deleted && parent.session.identityKey === "cto") {
+      for (const childItemId of tracked) {
+        emitTransientChatEnvelope(parent.session.id, {
+          type: "pending_input_resolved",
+          itemId: mirroredChildCardItemId(childSessionId, childItemId),
+          resolution: "cancelled",
+        });
+      }
+      scheduleBotStatus(parent);
+      return;
+    }
+    if (!parentSessionId) return;
+    const router = getExternalParentRouter();
+    if (!router?.mirrorChildPendingInput) return;
+    for (const childItemId of tracked) {
+      router.mirrorChildPendingInput({
+        kind: "resolved",
+        parentSessionId,
+        childSessionId,
+        childItemId,
+        resolution: "cancelled",
+      });
+    }
+  };
+
+  /** Receives a mirrored child card (or its resolution) from a child in another local scope. */
+  const receiveExternalChildPendingInput = (event: ExternalChildPendingInputEvent): void => {
+    const parent = managedSessions.get(event.parentSessionId.trim()) ?? null;
+    if (!parent || parent.deleted || parent.session.identityKey !== "cto") return;
+    const mirroredId = mirroredChildCardItemId(event.childSessionId, event.childItemId);
+    if (event.kind === "open") {
+      externalMirroredChildCards.set(mirroredId, {
+        parentSessionId: parent.session.id,
+        childSessionId: event.childSessionId,
+        childProjectRoot: event.childProjectRoot,
+        childItemId: event.childItemId,
+        request: event.request,
+      });
+      emitTransientChatEnvelope(parent.session.id, {
+        type: "approval_request",
+        itemId: mirroredId,
+        kind: event.eventKind,
+        ...(event.requestKind ? { requestKind: event.requestKind } : {}),
+        description: event.description,
+        detail: {
+          ...(event.detail ?? {}),
+          request: event.request,
+        },
+      });
+      scheduleBotStatus(parent);
+      return;
+    }
+    if (!externalMirroredChildCards.delete(mirroredId)) return;
+    emitTransientChatEnvelope(parent.session.id, {
+      type: "pending_input_resolved",
+      itemId: mirroredId,
+      resolution: event.resolution,
+      ...(event.answers ? { answers: event.answers } : {}),
+    });
+    scheduleBotStatus(parent);
+  };
+
+  const collectMirroredChildPendingInputsForScout = (parent: ManagedChatSession): PendingInputRequest[] => {
+    if (parent.session.identityKey !== "cto" || parent.deleted) return [];
+    const mirrored: PendingInputRequest[] = [];
+    const seen = new Set<string>();
+    for (const child of managedSessions.values()) {
+      if (child.deleted || child.session.spawnKind !== "subagent") continue;
+      if (child.session.orchestrationParentSessionId?.trim() !== parent.session.id) continue;
+      for (const req of collectPendingInputRequests(child)) {
+        if (req.blocking === false || !pendingInputIsAnswerable(req)) continue;
+        const built = buildMirroredChildCardRequest(child, req);
+        const key = built.itemId ?? built.requestId;
+        if (key && !seen.has(key)) {
+          seen.add(key);
+          mirrored.push(built);
+        }
+      }
+    }
+    for (const [key, entry] of externalMirroredChildCards) {
+      if (entry.parentSessionId !== parent.session.id || seen.has(key)) continue;
+      seen.add(key);
+      mirrored.push(entry.request);
+    }
+    return mirrored;
+  };
+
+  const hasMirroredChildPendingInput = (parent: ManagedChatSession): boolean => {
+    if (parent.session.identityKey !== "cto" || parent.deleted) return false;
+    for (const child of managedSessions.values()) {
+      if (child.deleted || child.session.spawnKind !== "subagent") continue;
+      if (child.session.orchestrationParentSessionId?.trim() !== parent.session.id) continue;
+      if (hasLivePendingInput(child)) return true;
+    }
+    for (const entry of externalMirroredChildCards.values()) {
+      if (entry.parentSessionId === parent.session.id) return true;
+    }
+    return false;
+  };
+
   const relayedChildQuestionKeys = new Set<string>();
   const relayChildQuestionToParent = (
     child: ManagedChatSession,
@@ -62342,7 +62678,10 @@ export function createAgentChatService(args: {
       ...wake,
       spawnKind,
       ctoPrNumber,
-      onParentGone: (reason) => noteUnreachableParent(child, deliveryParentSessionId, reason),
+      onParentGone: (reason) => {
+        if (child.deleted) return;
+        noteUnreachableParent(child, deliveryParentSessionId, reason);
+      },
       onDeliveryFailed: (lastError) => {
         if (child.deleted || childHasDeliveryFailureNotice(child, resolvedTurnId)) return;
         emitChatEvent(child, {
@@ -64033,6 +64372,9 @@ export function createAgentChatService(args: {
 
     try {
       notifyParentSessionOfSpawn(managed, initialTitle);
+      if (managed.session.spawnKind === "subagent" && managed.session.orchestrationParentSessionId) {
+        noteBotAskChildSpawned(managed.session.orchestrationParentSessionId, managed.session.id);
+      }
     } catch (spawnNoticeError) {
       // Parent-side notification is best-effort chrome; never fail the
       // freshly created child session over it.
@@ -87622,6 +87964,7 @@ export function createAgentChatService(args: {
     await ctoKitOfCtoSession(needArgs.ctoSessionId).host.setCtoNeed(needArgs);
   const noteCtoRemoteChild: CtoStallJudgeHost["noteRemoteChild"] = (child) => {
     ctoKitFor(ctoKitKeyOfCtoSession(child.ctoSessionId))?.host.noteRemoteChild(child);
+    noteBotAskChildSpawned(child.ctoSessionId, child.childSessionId);
   };
 
   /** `followChat`'s deps for one CTO thread; hoisted, so a tool map built at any time is safe. */
@@ -90189,6 +90532,45 @@ export function createAgentChatService(args: {
       deleted += 1;
     }
     for (const session of await listBotSessions(botId)) {
+      getAutomationService?.()?.deleteRulesBoundToChat?.(session.sessionId);
+      getBotAskRelay()?.forgetSession(session.sessionId);
+      await deleteSession({ sessionId: session.sessionId }, { remember: false });
+      deleted += 1;
+    }
+    return deleted;
+  };
+
+  /**
+   * Permanently deletes a project runtime's own CTO chat (and any local helper
+   * children, bound event triggers, and pending asks) when its `cto_*` scout
+   * has a confirmed delete tombstone. Idempotent.
+   */
+  const deleteProjectCtoChats = async (): Promise<number> => {
+    const ctoSessions = await listBotSessions(null);
+    if (!ctoSessions.length) return 0;
+    const ctoIds = new Set(ctoSessions.map((entry) => entry.sessionId));
+    const allSessions = await listSessions(undefined, { includeIdentity: true, includeArchived: true });
+    const parentOf = (sessionId: string): string | null =>
+      (managedSessions.get(sessionId)?.session ?? readPersistedState(sessionId))?.orchestrationParentSessionId?.trim() || null;
+    const ownedByCto = (sessionId: string): boolean => {
+      const seen = new Set<string>();
+      let cursor = parentOf(sessionId);
+      while (cursor && !seen.has(cursor)) {
+        if (ctoIds.has(cursor)) return true;
+        seen.add(cursor);
+        cursor = parentOf(cursor);
+      }
+      return false;
+    };
+    let deleted = 0;
+    for (const entry of allSessions) {
+      if (entry.identityKey === "cto" || !ownedByCto(entry.sessionId)) continue;
+      await deleteSession({ sessionId: entry.sessionId }, { remember: false });
+      deleted += 1;
+    }
+    for (const session of ctoSessions) {
+      getAutomationService?.()?.deleteRulesBoundToChat?.(session.sessionId);
+      getBotAskRelay()?.forgetSession(session.sessionId);
       await deleteSession({ sessionId: session.sessionId }, { remember: false });
       deleted += 1;
     }
@@ -90374,7 +90756,53 @@ export function createAgentChatService(args: {
 
   /** How long an ask that started but never saw its turn end may hold the next one. */
   const BOT_ASK_STALE_IN_FLIGHT_MS = 10 * 60_000;
+  /** How long an ask waiting on spawned child chats / onward asks may stay open before falling back. */
+  const BOT_ASK_WAITING_CHILDREN_MAX_MS = 60 * 60_000;
   const botAskDrainTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  /** Tracks a child chat or onward scout ask started while this scout is answering an ask. */
+  const noteBotAskChildSpawned = (parentSessionId: string, childSessionId: string): void => {
+    const parentId = parentSessionId.trim();
+    const childId = childSessionId.trim();
+    if (!parentId || !childId) return;
+    const parent = managedSessions.get(parentId);
+    if (!parent || parent.session.identityKey !== "cto" || !parent.botAskInFlight) return;
+    const existing = parent.botAskInFlight.waitingChildren ?? [];
+    if (existing.includes(childId)) return;
+    parent.botAskInFlight = {
+      ...parent.botAskInFlight,
+      waitingChildren: [...existing, childId],
+    };
+    persistChatState(parent);
+  };
+
+  /** Marks one child chat or onward scout ask as settled for an in-flight ask. */
+  const noteBotAskChildSettled = (parentSessionId: string, childSessionId: string): void => {
+    const parentId = parentSessionId.trim();
+    const childId = childSessionId.trim();
+    if (!parentId || !childId) return;
+    const parent = managedSessions.get(parentId);
+    if (!parent?.botAskInFlight?.waitingChildren?.includes(childId)) return;
+    const remaining = parent.botAskInFlight.waitingChildren.filter((id) => id !== childId);
+    parent.botAskInFlight = {
+      ...parent.botAskInFlight,
+      ...(remaining.length ? { waitingChildren: remaining } : { waitingChildren: undefined }),
+    };
+    persistChatState(parent);
+  };
+
+  const pruneDeletedBotAskChildren = (managed: ManagedChatSession): string[] => {
+    const waiting = managed.botAskInFlight?.waitingChildren;
+    if (!waiting?.length) return [];
+    const remaining = waiting.filter((childId) => managedSessions.get(childId)?.deleted !== true);
+    if (remaining.length !== waiting.length && managed.botAskInFlight) {
+      managed.botAskInFlight = {
+        ...managed.botAskInFlight,
+        ...(remaining.length ? { waitingChildren: remaining } : { waitingChildren: undefined }),
+      };
+    }
+    return remaining;
+  };
 
   /**
    * Start the oldest waiting ask as a turn of its own, when the scout's chat
@@ -90393,8 +90821,11 @@ export function createAgentChatService(args: {
     if (managed.botAskInFlight) {
       // A turn that started for an ask and ended with no `done` (a stop while
       // it was opening) must not hold every later ask for good.
-      if (botAskCanStart(managed) && Date.now() - managed.botAskInFlight.startedAtMs > BOT_ASK_STALE_IN_FLIGHT_MS) {
-        settleBotAskTurn(managed, null, "failed");
+      const waiting = pruneDeletedBotAskChildren(managed);
+      const staleLimit = waiting.length > 0 ? BOT_ASK_WAITING_CHILDREN_MAX_MS : BOT_ASK_STALE_IN_FLIGHT_MS;
+      if (botAskCanStart(managed) && Date.now() - managed.botAskInFlight.startedAtMs > staleLimit) {
+        const fallback = managed.botAskInFlight.lastReplyText ?? null;
+        settleBotAskTurn(managed, fallback, fallback ? "answered" : "failed");
       } else {
         return;
       }
@@ -90485,11 +90916,25 @@ export function createAgentChatService(args: {
       managed.botLastReply = { seq: managed.eventSequence + 1, at: nowIso() };
     }
     if (managed.botAskInFlight) {
-      settleBotAskTurn(
-        managed,
-        finalText,
-        done.status === "completed" ? (finalText ? "answered" : "no_reply") : "failed",
-      );
+      const waiting = pruneDeletedBotAskChildren(managed);
+      if (done.status === "completed" && waiting.length > 0) {
+        // The scout spawned child work (lanes or onward asks) while handling
+        // this ask: hold the reply until those children settle and wake the
+        // scout for its rollup turn.
+        managed.botAskInFlight = {
+          ...managed.botAskInFlight,
+          ...(finalText ? { lastReplyText: finalText } : {}),
+        };
+        persistChatState(managed);
+        scheduleBotStatus(managed);
+      } else {
+        const replyText = finalText ?? managed.botAskInFlight.lastReplyText ?? null;
+        settleBotAskTurn(
+          managed,
+          replyText,
+          done.status === "completed" ? (replyText ? "answered" : "no_reply") : "failed",
+        );
+      }
     }
     if (finalText || managed.pendingBotAsks?.length) persistChatState(managed);
     // The done can land after the idle mark: the next ask waits for both.
@@ -90654,9 +91099,13 @@ export function createAgentChatService(args: {
     if (!botId) return;
     const sessionId = managed.session.id;
     const silentWake = Boolean(managed.ctoTurn?.silentWake);
-    const working = !silentWake && (managed.session.status === "active" || runtimeMidTurn(managed) || Boolean(managed.botAskInFlight));
+    const working = !silentWake && (
+      managed.session.status === "active"
+      || runtimeMidTurn(managed)
+      || Boolean(managed.botAskInFlight && !managed.botAskInFlight.waitingChildren?.length)
+    );
     const handRaisedAt = sessionService.get(sessionId)?.attentionRequestedAt ?? null;
-    const needsYou = hasLivePendingInput(managed) || Boolean(handRaisedAt);
+    const needsYou = hasLivePendingInput(managed) || hasMirroredChildPendingInput(managed) || Boolean(handRaisedAt);
     const reply = managed.botLastReply ?? null;
     const activity = working ? managed.botActivity ?? null : null;
     const key = `${botId}|${working ? 1 : 0}|${needsYou ? 1 : 0}|${reply?.seq ?? 0}|${activity ?? ""}`;
@@ -90805,10 +91254,11 @@ export function createAgentChatService(args: {
       const title = self ? scoutName(self) : sessionService.get(sessionId)?.title?.trim() || undefined;
       // The brain records who waits for the answer under this token before
       // the ask leaves (`BotHostPort.ask`); only that record accepts it here.
-      return await host.ask({
+      const requestId = randomUUID();
+      const result = await host.ask({
         botId,
         text,
-        requestId: randomUUID(),
+        requestId,
         hops: managed?.turnAskHops ?? 0,
         from: {
           kind: self ? "bot" : "chat",
@@ -90819,6 +91269,10 @@ export function createAgentChatService(args: {
         },
         replyTo: { machineKey, sessionId, wakeToken: randomBytes(24).toString("base64url") },
       });
+      if (result.accepted) {
+        noteBotAskChildSpawned(sessionId, botAskChildSessionId(botId, requestId));
+      }
+      return result;
     },
     // Only a turn the person typed in this chat (`turnPersonTyped`).
     personAskedThisTurn: () => managedSessions.get(sessionId)?.turnPersonTyped === true,
@@ -92633,6 +93087,36 @@ export function createAgentChatService(args: {
   };
 
   const respondToInput = async (args: AgentChatRespondToInputArgs, delivery?: { unattributed?: boolean }): Promise<{ implementationSessionId: string } | void> => {
+    const trimmedItem = args.itemId.trim();
+    const externalEntry = externalMirroredChildCards.get(trimmedItem);
+    if (externalEntry) {
+      if (externalEntry.parentSessionId !== args.sessionId.trim()) {
+        throw new Error("That child chat's request is no longer waiting.");
+      }
+      const router = getExternalParentRouter();
+      if (!router?.respondToExternalChildPendingInput) {
+        throw new Error("That child chat's request is no longer waiting.");
+      }
+      await router.respondToExternalChildPendingInput({
+        childProjectRoot: externalEntry.childProjectRoot,
+        childSessionId: externalEntry.childSessionId,
+        childItemId: externalEntry.childItemId,
+        response: args,
+        ...(delivery?.unattributed ? { unattributed: true } : {}),
+      });
+      return;
+    }
+    const mirrored = parseMirroredChildCardItemId(trimmedItem);
+    if (mirrored) {
+      const child = managedSessions.get(mirrored.childSessionId);
+      if (!child || child.deleted || child.session.orchestrationParentSessionId?.trim() !== args.sessionId.trim()) {
+        throw new Error("That child chat's request is no longer waiting.");
+      }
+      return await respondToInput(
+        { ...args, sessionId: mirrored.childSessionId, itemId: mirrored.childItemId },
+        delivery,
+      );
+    }
     assertChatRuntimeOwnedHere(args.sessionId, "answer input for");
     assertChatNotMovedAway(args.sessionId, "respond_to_input");
     // Only a person starts an implementation chat: it is a new conversation
@@ -92787,8 +93271,19 @@ export function createAgentChatService(args: {
    * this before they let an agent caller answer a card.
    */
   const isUserOnlyPendingInput = ({ sessionId, itemId }: { sessionId: string; itemId: string }): boolean => {
-    const managed = managedSessions.get(sessionId.trim());
     const trimmedItemId = itemId.trim();
+    const externalEntry = externalMirroredChildCards.get(trimmedItemId);
+    if (externalEntry) {
+      return externalEntry.parentSessionId === sessionId.trim()
+        && isUserOnlyConsentCard(externalEntry.request.providerMetadata ?? null);
+    }
+    const mirrored = parseMirroredChildCardItemId(trimmedItemId);
+    if (mirrored) {
+      const child = managedSessions.get(mirrored.childSessionId);
+      if (!child || child.deleted || child.session.orchestrationParentSessionId?.trim() !== sessionId.trim()) return false;
+      return isUserOnlyPendingInput({ sessionId: mirrored.childSessionId, itemId: mirrored.childItemId });
+    }
+    const managed = managedSessions.get(sessionId.trim());
     if (!managed) {
       // A tracked CLI's cards live in `cliCardInputs`, not in a chat; the
       // same consent rule holds for them, so an agent cannot answer its own.
@@ -92850,9 +93345,15 @@ export function createAgentChatService(args: {
    */
   const listPendingInputs = (
     { sessionId }: { sessionId: string },
-  ): { requests: PendingInputRequest[] } => ({
-    requests: collectPendingInputRequests(ensureManagedSession(sessionId)),
-  });
+  ): { requests: PendingInputRequest[] } => {
+    const managed = ensureManagedSession(sessionId);
+    return {
+      requests: [
+        ...collectPendingInputRequests(managed),
+        ...collectMirroredChildPendingInputsForScout(managed),
+      ],
+    };
+  };
 
   const availableModelsRequests = new Map<string, Promise<{ models: AgentChatModelInfo[]; copilotLive: boolean }>>();
   const modelCatalogRequests = new Map<string, Promise<AgentChatModelCatalog>>();
@@ -94385,6 +94886,10 @@ export function createAgentChatService(args: {
         ?.orchestrationParentSessionId?.trim() || null,
     };
 
+    if (deletedChat.parentSessionId) {
+      noteBotAskChildSettled(deletedChat.parentSessionId, trimmedSessionId);
+    }
+    clearMirroredChildCardsOnDelete(trimmedSessionId, deletedChat.parentSessionId);
     const automationRunId = managedSessions.get(trimmedSessionId)?.session.automationRunId
       ?? (await getSessionSummary(trimmedSessionId))?.automationRunId
       ?? null;
@@ -103886,6 +104391,7 @@ ${schedule.prompt}`
     getBotAttention,
     listBotSessions,
     deleteBotChats,
+    deleteProjectCtoChats,
     ctoScoutToolDeps,
     acceptBotAsk,
     onBotStatusChange,
@@ -104102,6 +104608,7 @@ ${schedule.prompt}`
         reason: input.reason,
       });
     },
+    receiveExternalChildPendingInput,
     /**
      * The brain's wake router could not reach this child's parent elsewhere:
      * it is gone, or every retry for a day failed. Leaves the same notice the

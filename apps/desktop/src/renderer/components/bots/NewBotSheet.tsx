@@ -95,9 +95,9 @@ export function NewBotSheet({ onClose, onMade, adopt = null }: { onClose: () => 
     : null;
   const projectChoices = useBotProjectOptions(localDeviceId);
   const project = projectChoices.find((option) => option.key === projectKey)?.note ?? null;
-  // A project left with no main scout (its CTO was deleted) gets this one unless the person says no.
+  // A project with no main scout yet (never created, or its CTO was deleted) gets this one unless the person says no.
   const projectMain = useProjectMainScout(project);
-  const main = pickedMain ?? projectMain.none;
+  const main = pickedMain ?? !projectMain.scout;
   const full = count >= BOTS_MAX_PER_ACCOUNT;
   const cleanName = normalizeBotName(name);
   // A scout on DAEX Cloud gets a computer of its own: say how many of the

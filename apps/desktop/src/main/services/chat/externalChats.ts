@@ -23,7 +23,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { readPermissionLevel, type PermissionLevel } from "../../../shared/permissionLadder";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
-import type { AgentChatHostContinuationReason, AgentChatSpawnCompletion } from "../../../shared/types/chat";
+import type { AgentChatHostContinuationReason, AgentChatRespondToInputArgs, AgentChatSpawnCompletion, PendingInputKind, PendingInputRequest } from "../../../shared/types/chat";
 import { setAsideCorruptFile, writeFileAtomic } from "../state/durableFile";
 import { withSyncFileLock } from "../state/syncFileLock";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
@@ -823,6 +823,28 @@ export function readExternalParentWake(
   };
 }
 
+export type ExternalChildPendingInputEvent =
+  | {
+      kind: "open";
+      parentSessionId: string;
+      childSessionId: string;
+      childProjectRoot: string;
+      childItemId: string;
+      eventKind: "command" | "tool_call" | "file_change";
+      requestKind?: PendingInputKind;
+      description: string;
+      detail?: Record<string, unknown> | null;
+      request: PendingInputRequest;
+    }
+  | {
+      kind: "resolved";
+      parentSessionId: string;
+      childSessionId: string;
+      childItemId: string;
+      resolution: "accepted" | "declined" | "cancelled";
+      answers?: Record<string, string | string[]>;
+    };
+
 export type ExternalParentRouter = {
   /**
    * Take a completion whose parent is not in the reporting chat service.
@@ -848,6 +870,23 @@ export type ExternalParentRouter = {
    * False when the grant was not stored (a field was empty, or the write failed).
    */
   recordMovedParentGrant?(grant: MovedParentGrant): boolean;
+  /**
+   * Mirrors a child chat's blocking pending card (or its resolution) into a
+   * parent scout chat living in another local scope (e.g. project lane ->
+   * `bots` scope). Best-effort; never boots an idle scope.
+   */
+  mirrorChildPendingInput?(event: ExternalChildPendingInputEvent): void;
+  /**
+   * Routes a person's answer on a mirrored child card back to the child chat's
+   * owning local scope.
+   */
+  respondToExternalChildPendingInput?(args: {
+    childProjectRoot: string;
+    childSessionId: string;
+    childItemId: string;
+    response: AgentChatRespondToInputArgs;
+    unattributed?: boolean;
+  }): Promise<void>;
 };
 
 /**

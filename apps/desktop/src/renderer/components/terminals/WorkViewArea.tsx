@@ -1579,9 +1579,10 @@ export function WorkViewArea({
               mode={draftKind}
               visible={pageActive}
               onPickDraft={onShowDraftKind}
-              onPickScout={(route) => {
-                // Another main scout lives on the Scouts tab, which has no prompt box to glide to.
-                if (route !== "/cto") navigate(route);
+              onPickScout={(route, hasScout) => {
+                // Only glide the composer when opening an existing project CTO chat;
+                // a separate scout on `/bots` or the uncreated setup view navigates directly.
+                if (route !== "/cto" || !hasScout) navigate(route);
                 else switchStartModePage(projectKey, "scout", draftRootRef.current, draftBoxRef.current, () => navigate(route));
               }}
             />

@@ -28,6 +28,8 @@ function fakeRuntime(ids: string[], deliver: () => Promise<string> = async () =>
     deliverExternalChildCompletion: vi.fn(deliver),
     noteExternalParentUnreachable: vi.fn(),
     noteForwardUndelivered: vi.fn(),
+    receiveExternalChildPendingInput: vi.fn(),
+    respondToInput: vi.fn(async () => undefined),
   };
   const runtime = {
     agentChatService: {
@@ -941,5 +943,72 @@ describe("cross-scope chat wakes", () => {
       stored.deletedMovedCopies!["old-copy-2"] = { movedChatId: "remote:box:moved-2", machineKey: "box", machineName: "Box", wakeToken: "tok-move-2", projectRoot: "/projects/b", usedAt: Date.now() };
     });
     expect(movedChatOfDeletedCopy("old-copy-2")).toMatchObject({ movedChatId: "remote:box:moved-2" });
+  });
+
+  it("mirrors a project child's pending card into a parent scout in botsScope and routes answers back to the child", async () => {
+    const bots = fakeRuntime(["scout-session-1"]);
+    const project = fakeRuntime(["child-lane-1"]);
+    const { service } = setup({ bots, project });
+    rememberExternalChat("scout-session-1", {
+      scope: { kind: "bots" },
+      machineKey: null,
+      machineName: null,
+      permissionLevel: "full-auto",
+    });
+
+    const mirroredRequest = {
+      requestId: "child_card:child-lane-1:item-9",
+      itemId: "child_card:child-lane-1:item-9",
+      source: "ade" as const,
+      kind: "question" as const,
+      title: "Pick a database",
+      description: "Pick a database",
+      questions: [{ id: "q1", header: "DB", question: "Postgres or SQLite?", allowsFreeform: true }],
+      allowsFreeform: true,
+      blocking: true,
+      canProceedWithoutAnswer: false,
+      turnId: null,
+      subagent: { key: "child-lane-1", name: "Backend lane", background: true },
+    };
+
+    service.router.mirrorChildPendingInput?.({
+      kind: "open",
+      parentSessionId: "scout-session-1",
+      childSessionId: "child-lane-1",
+      childProjectRoot: "/projects/a",
+      childItemId: "item-9",
+      eventKind: "tool_call",
+      requestKind: "question",
+      description: "Pick a database",
+      detail: null,
+      request: mirroredRequest,
+    });
+    await vi.waitFor(() => expect(bots.chats.receiveExternalChildPendingInput).toHaveBeenCalledTimes(1));
+    expect(bots.chats.receiveExternalChildPendingInput).toHaveBeenCalledWith(expect.objectContaining({
+      kind: "open",
+      parentSessionId: "scout-session-1",
+      childSessionId: "child-lane-1",
+      childItemId: "item-9",
+    }));
+
+    await service.router.respondToExternalChildPendingInput?.({
+      childProjectRoot: "/projects/a",
+      childSessionId: "child-lane-1",
+      childItemId: "item-9",
+      response: {
+        sessionId: "scout-session-1",
+        itemId: "child_card:child-lane-1:item-9",
+        decision: "accept",
+        responseText: "Postgres",
+      },
+    });
+    expect(project.chats.respondToInput).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: "child-lane-1",
+        itemId: "item-9",
+        decision: "accept",
+        responseText: "Postgres",
+      }),
+    );
   });
 });

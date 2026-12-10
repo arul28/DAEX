@@ -60,6 +60,7 @@ export function projectCtoBotId(project: { origin: string | null; deviceId: stri
 export type ProjectCtoRowsOutcome =
   | { outcome: "written"; botId: BotId; rows: BotRegistryWrite["part"][] }
   | { outcome: "present"; botId: BotId }
+  | { outcome: "uncreated"; botId: BotId }
   | { outcome: "deleted"; botId: BotId }
   | { outcome: "unavailable"; botId: BotId | null; reason: "no_account" | "no_scope" | "refused" | "addresses_unknown" | "account_unread"; message?: string };
 
@@ -84,6 +85,13 @@ export async function writeProjectCtoRows(args: {
   keys?: RepositoryKeys | null;
   /** False: make a CTO even when the addresses are still unknown (they were waited for). */
   waitForAddresses?: boolean;
+  /**
+   * When provided, a project whose CTO is not yet in the registry is only
+   * carried over if this returns true (or the account already holds a legacy
+   * `cto.homeMachine` record). Unused projects stay uncreated until the person
+   * sets up a scout for them.
+   */
+  hasExistingCto?: () => Promise<boolean> | boolean;
   now?: () => Date;
   logger?: BotServicesLogger | null;
 }): Promise<ProjectCtoRowsOutcome> {
@@ -106,6 +114,19 @@ export async function writeProjectCtoRows(args: {
   }
   const missing = (part: BotRegistryWrite["part"]): boolean =>
     args.registry.readSetting(BOT_SETTING_SCOPE, botSettingKey(part, botId)) === undefined;
+  const repoScope = accountRepoScopeKey(args.project.origin);
+  const legacyHome = (addresses.length ? addresses : repoScope ? [repoScope] : [])
+    .map((scope) => args.registry.readSetting(scope, CTO_HOME_SETTING_KEY))
+    .find(isCtoHomeMachineRecord);
+  if (missing("bot") && args.hasExistingCto && !legacyHome) {
+    let existing = false;
+    try {
+      existing = Boolean(await args.hasExistingCto());
+    } catch {
+      existing = false;
+    }
+    if (!existing) return { outcome: "uncreated", botId };
+  }
   const writes: BotRegistryWrite[] = [];
   if (missing("bot")) {
     let identity: ReturnType<typeof args.identity> = null;
@@ -146,11 +167,7 @@ export async function writeProjectCtoRows(args: {
     }
   }
   if (missing("home")) {
-    const repoScope = accountRepoScopeKey(args.project.origin);
-    const legacy = (addresses.length ? addresses : repoScope ? [repoScope] : [])
-      .map((scope) => args.registry.readSetting(scope, CTO_HOME_SETTING_KEY))
-      .find(isCtoHomeMachineRecord);
-    const home = legacy ? ctoHomeRecordToBotHome(legacy) : null;
+    const home = legacyHome ? ctoHomeRecordToBotHome(legacyHome) : null;
     const deviceId = args.thisMachine?.deviceId?.trim() || null;
     if (home) {
       writes.push({ part: "home", botId, value: home });

@@ -1,7 +1,7 @@
 import React from "react";
 import type { Location, NavigateFunction } from "react-router-dom";
 import { isMachineScopedSettingsRoute } from "../settings/settingsManifest";
-import { readStoredProjectRoute, writeStoredProjectRoute } from "./projectRouteStorage";
+import { onStoredProjectRouteWrite, readStoredProjectRoute, writeStoredProjectRoute } from "./projectRouteStorage";
 import { setBounded } from "../../../shared/boundedMap";
 
 /** The project route of a location (`/lanes/<id>`, `/prs?pr=…`, a file, a chat), or null for a page that is not a project's. */
@@ -141,6 +141,10 @@ export function useProjectRouteOwnership(args: {
     writeStoredProjectRoute(surfaceKey, route);
     setRoutesBySurfaceKey((prev) => (prev[surfaceKey] === route ? prev : { ...prev, [surfaceKey]: route }));
   }, []);
+
+  React.useEffect(() => onStoredProjectRouteWrite((surfaceKey, route) => {
+    setRoutesBySurfaceKey((prev) => (prev[surfaceKey] === route ? prev : { ...prev, [surfaceKey]: route }));
+  }), []);
 
   // A switch: store the leaving project's route, restore the incoming one's.
   React.useEffect(() => {

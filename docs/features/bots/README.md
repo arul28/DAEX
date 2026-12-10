@@ -2,10 +2,11 @@
 
 A scout is a helper the person keeps. Each one has a name, an animal face, one
 home computer (one of the person's computers or DAEX Cloud), an optional
-project, and one long chat with its own memory. Every project gets one
-automatically, named "<Project> CTO": it is the [CTO](../cto/README.md) with
-its chat, memory and routines carried over. People make more with **+**, and a
-scout can make one when the person asks it to in that chat.
+project, and one long chat with its own memory. Existing project CTOs carry
+over automatically with their chat, memory and routines; new or unused projects
+stay clean until the person opens the project's Scout tab (or ties a new scout
+to the project from **+**). People make more with **+**, and a scout can make
+one when the person asks it to in that chat.
 
 A scout is not a lane or a subagent. Those are throwaway work for one task; a
 scout stays until the person deletes it, and only the person can.
@@ -85,15 +86,18 @@ can still work in any project it is asked to.
 A delete takes the scout's data with it on every computer that has some.
 Each brain's bots scope (`botScope.ts`, `purgeDeleted`) follows the registry
 and, only for a scout with a `bots.deleted.<id>` tombstone, deletes its chat
-through the chat service's own delete (row, transcript, cache; not kept in
-Recently deleted), then its memory folder and its working folder. A scout
-that moved away has no tombstone and keeps its old chat readable there; a
+and local child chats through the chat service's own delete (row, transcript,
+cache, bound event triggers, pending asks; not kept in Recently deleted),
+removes its synced `cto_copy` and archive chunks from the account vault
+(`purgeBotVaultCopy`), and removes its memory folder and its working folder. A
+scout that moved away has no tombstone and keeps its old chat readable there; a
 registry that could not be read names no tombstone. The chats need that
 computer's bots scope up: a scout deleted while that brain was off still has
 its folders there, so the brain boots the scope once to purge it; a computer
-that never held the scout never boots for it. A project's CTO kept in its
-project runtime is not purged there: its chat and memory stay in the
-project's own `.ade/`.
+that never held the scout never boots for it. A tombstoned project CTO
+(`cto_*`) is purged in its project runtime too (`bootstrap.ts`,
+`deleteProjectCtoChats`, `.ade/cto/`, `cto_identity_state`, and its repo
+`cto_copy` vault items).
 
 A deleted scout's own DAEX Cloud computer is freed by the account server, not
 by any app (`apps/account-directory/src/cloud/botComputerRelease.ts`, on the

@@ -1752,4 +1752,269 @@ describe("createAgentChatService", () => {
       service.forceDisposeAll();
     });
   });
+
+  describe("scout cleanup, askBot child-settle hold, and mirrored child cards", () => {
+    it("deleteProjectCtoChats deletes the CTO chat, its local child chats, bound automation rules, and pending asks", async () => {
+      const deleteRulesBoundToChat = vi.fn(() => 1);
+      const forgetSession = vi.fn();
+      const { service, sessionService } = createService({
+        getAutomationService: () => ({
+          list: () => [],
+          triggerManually: vi.fn(),
+          listRuns: () => [],
+          cancelRunForDeletedChat: vi.fn(),
+          deleteRulesBoundToChat,
+        }),
+        botAskRelay: {
+          admit: () => null,
+          noteAsk: () => true,
+          forgetAsk: vi.fn(),
+          forgetSession,
+          onTurnSettled: vi.fn(),
+          pendingFor: () => [],
+          dispose: vi.fn(),
+        },
+      });
+      const cto = await service.ensureIdentitySession({
+        identityKey: "cto",
+        laneId: "lane-1",
+        modelId: "claude-sonnet-4-6",
+      }, { skipIntro: true });
+      const child = await service.createSession({
+        laneId: "lane-1",
+        provider: "claude",
+        model: "claude-sonnet-4-6",
+        orchestrationParentSessionId: cto.id,
+        spawnKind: "subagent",
+      });
+      const unrelated = await service.createSession({
+        laneId: "lane-1",
+        provider: "claude",
+        model: "claude-sonnet-4-6",
+      });
+
+      const deletedCount = await service.deleteProjectCtoChats();
+      expect(deletedCount).toBe(2);
+      expect(sessionService.get(cto.id)).toBeNull();
+      expect(sessionService.get(child.id)).toBeNull();
+      expect(sessionService.get(unrelated.id)).not.toBeNull();
+      expect(deleteRulesBoundToChat).toHaveBeenCalledWith(cto.id);
+      expect(forgetSession).toHaveBeenCalledWith(cto.id);
+      service.forceDisposeAll();
+    });
+
+    it("mirrors a child subagent's blocking card into the parent scout's history/pending inputs and forwards answers back", async () => {
+      const events: Array<{ sessionId: string; type: string; itemId?: string; subagentName?: string }> = [];
+      installClaudeResponseFixture({ sdkSessionId: "sdk-mirror-card", responseText: "Noted." });
+      const { service } = createService({
+        onEvent: (envelope: { sessionId: string; event: { type: string; itemId?: string; detail?: unknown } }) => {
+          const ev = envelope.event;
+          if (ev.type === "approval_request") {
+            const detail = ev.detail as { request?: { subagent?: { name?: string } } } | undefined;
+            events.push({ sessionId: envelope.sessionId, type: ev.type, itemId: ev.itemId, subagentName: detail?.request?.subagent?.name });
+          } else if (ev.type === "pending_input_resolved") {
+            events.push({ sessionId: envelope.sessionId, type: ev.type, itemId: ev.itemId });
+          }
+        },
+      });
+      const scout = await service.createSession({
+        laneId: "lane-1",
+        provider: "claude",
+        model: "sonnet",
+        identityKey: "cto",
+      });
+      const child = await service.createSession({
+        laneId: "lane-1",
+        provider: "claude",
+        model: "claude-sonnet-4-6",
+        title: "Database lane",
+        orchestrationParentSessionId: scout.id,
+        spawnKind: "subagent",
+      });
+
+      const responsePromise = service.requestChatInput({
+        chatSessionId: child.id,
+        title: "Approve cloud launch",
+        body: "Start a DAEX Cloud computer?",
+        providerMetadata: { adeCloudApproval: true },
+      });
+
+      let mirroredItemId = "";
+      await vi.waitFor(() => {
+        const pending = service.listPendingInputs({ sessionId: scout.id }).requests;
+        expect(pending.length).toBe(1);
+        expect(pending[0]?.subagent).toMatchObject({ key: child.id, name: "Database lane" });
+        mirroredItemId = pending[0]!.itemId ?? pending[0]!.requestId;
+      });
+
+      // Opening the scout page after the child asked still shows the live card via getChatEventHistory.
+      const history = await service.getChatEventHistory(scout.id);
+      expect(history.events.some((env) => env.event.type === "approval_request" && env.event.itemId === mirroredItemId)).toBe(true);
+      // User-only consent protection is preserved on the mirrored card.
+      expect(service.isUserOnlyPendingInput({ sessionId: scout.id, itemId: mirroredItemId })).toBe(true);
+      await expect(service.approveToolUseAsAgent({
+        sessionId: scout.id,
+        itemId: mirroredItemId,
+        decision: "accept",
+      })).rejects.toThrow();
+
+      // Answering from the scout composer resolves the child's waiter and clears the card from both sessions.
+      await service.respondToInput({
+        sessionId: scout.id,
+        itemId: mirroredItemId,
+        decision: "accept",
+        responseText: "Run it",
+      });
+      const resolved = await responsePromise;
+      expect(resolved.decision).toBe("accept");
+      expect(resolved.responseText).toBe("Run it");
+      await vi.waitFor(() => {
+        expect(service.listPendingInputs({ sessionId: scout.id }).requests).toEqual([]);
+      });
+      expect(events.some((entry) => entry.sessionId === scout.id && entry.type === "pending_input_resolved" && entry.itemId === mirroredItemId)).toBe(true);
+      service.forceDisposeAll();
+    });
+
+    it("holds a scout's askBot relay reply until spawned child subagents finish and wake the scout", async () => {
+      const scoutBotId = "cto_aaaaaaaaaaaaaaaaaaaa";
+      const onTurnSettled = vi.fn();
+      const { service } = createService({
+        botServices: {
+          get: (id: string) => (id === scoutBotId
+            ? {
+                botId: scoutBotId,
+                host: { kind: "project" as const, projectId: "proj-1", origin: null },
+                state: null,
+                memory: null,
+                accountCopy: null,
+              } as never
+            : null),
+          list: () => [{
+            botId: scoutBotId,
+            host: { kind: "project" as const, projectId: "proj-1", origin: null },
+            state: null,
+            memory: null,
+            accountCopy: null,
+          } as never],
+          sessionBotId: () => null,
+        },
+        botAskRelay: {
+          admit: () => null,
+          noteAsk: () => true,
+          forgetAsk: vi.fn(),
+          forgetSession: vi.fn(),
+          onTurnSettled,
+          pendingFor: () => [],
+          dispose: vi.fn(),
+        },
+      });
+      let childId = "";
+      let completedTurns = 0;
+      let scoutId = "";
+      installClaudeResponseFixture({
+        sdkSessionId: "sdk-bot-ask-hold",
+        responseText: async (turn) => {
+          completedTurns = turn;
+          if (turn === 1) {
+            const child = await service.createSession({
+              laneId: "lane-1",
+              provider: "codex",
+              model: "gpt-5.4",
+              title: "Worker lane",
+              orchestrationParentSessionId: scoutId,
+              spawnKind: "subagent",
+            });
+            childId = child.id;
+            return "On it, spun up Worker lane!";
+          }
+          if (turn === 2) {
+            return "Still waiting on the user to unblock Worker lane.";
+          }
+          return "All done — PR #42 is ready.";
+        },
+      });
+
+      const scout = await service.createSession({
+        laneId: "lane-1",
+        provider: "claude",
+        model: "sonnet",
+        identityKey: "cto",
+      });
+      scoutId = scout.id;
+
+      const accepted = await service.acceptBotAsk({
+        botId: scoutBotId,
+        requestId: "req-hold-1",
+        text: "Build feature X",
+        hops: 0,
+        from: { kind: "bot", botId: "bot_bbbbbbbbbbbbbbbbbbbbbbbbbb", sessionId: "asker-1", machineKey: "m-1", title: "Lead" },
+        replyTo: { machineKey: "m-1", sessionId: "asker-1", wakeToken: "tok-1" },
+      });
+      expect(accepted).toEqual({ accepted: true, requestId: "req-hold-1", delivery: "live" });
+
+      // Wait for turn 1 to finish and settle to idle, then verify the relay did NOT fire prematurely with "On it!".
+      await vi.waitFor(async () => {
+        expect(childId).not.toBe("");
+        expect(completedTurns).toBe(1);
+        expect((await service.getSessionSummary(scout.id))?.status).toBe("idle");
+      });
+      expect(onTurnSettled).not.toHaveBeenCalled();
+
+      // An awaiting-user notice from the child must NOT settle the ask.
+      await service.deliverExternalChildCompletion({
+        parentSessionId: scout.id,
+        childSessionId: childId,
+        childTitle: "Worker lane",
+        childProvider: "claude",
+        spawnKind: "subagent",
+        resultStatus: "completed",
+        summary: "Waiting on user",
+        wakeText: "Waiting on user",
+        spawnCompletion: {
+          childSessionId: childId,
+          childTitle: "Worker lane",
+          spawnKind: "subagent",
+          status: "completed",
+          childTurnId: "awaiting-user:item-1",
+          summary: "Waiting on user",
+        },
+      });
+      await vi.waitFor(async () => {
+        expect(completedTurns).toBe(2);
+        expect((await service.getSessionSummary(scout.id))?.status).toBe("idle");
+      });
+      expect(onTurnSettled).not.toHaveBeenCalled();
+
+      // Now the child actually finishes: it wakes Scout B for turn 3, and Scout B's final rollup settles the relay!
+      await service.deliverExternalChildCompletion({
+        parentSessionId: scout.id,
+        childSessionId: childId,
+        childTitle: "Worker lane",
+        childProvider: "claude",
+        spawnKind: "subagent",
+        resultStatus: "completed",
+        summary: "PR #42 opened",
+        wakeText: "Worker lane finished: PR #42 opened",
+        spawnCompletion: {
+          childSessionId: childId,
+          childTitle: "Worker lane",
+          spawnKind: "subagent",
+          status: "completed",
+          childTurnId: "child-turn-final",
+          summary: "PR #42 opened",
+        },
+      });
+
+      await vi.waitFor(() => {
+        expect(onTurnSettled).toHaveBeenCalledTimes(1);
+      });
+      expect(onTurnSettled).toHaveBeenCalledWith(
+        scout.id,
+        "All done — PR #42 is ready.",
+        "answered",
+        "req-hold-1",
+      );
+      service.forceDisposeAll();
+    });
+  });
 });

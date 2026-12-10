@@ -1755,10 +1755,13 @@ function browserMockBotRows(): BotRegistryRowInput[] {
     });
   const { cto, release, inbox, research } = BROWSER_MOCK_BOT_IDS;
   const projectLabel = BROWSER_MOCK_DEMO ? MOCK_PROJECT.name : "ADE";
-  bot(cto, "cto", BROWSER_MOCK_DEMO ? "Build Scout" : "ADE CTO", { animal: "owl", color: "indigo" }, 60 * 24 * 30);
-  add("project", cto, { origin: BUILTIN_MOCK_PROJECT.gitRemoteUrl, name: projectLabel });
-  add("home", cto, { kind: "machine", deviceId: "browser-mock-device", name: THIS_MACHINE_NAME, chosenAt: at(60 * 24 * 30) });
-  status(cto, "browser-mock-device", { working: true, activity: "Started a lane for the login fix" });
+  // `?mockNoProjectScout`: a project opened without a CTO yet (lazy project scout setup flow).
+  if (!browserMockFlag("mockNoProjectScout")) {
+    bot(cto, "cto", BROWSER_MOCK_DEMO ? "Build Scout" : "ADE CTO", { animal: "owl", color: "indigo" }, 60 * 24 * 30);
+    add("project", cto, { origin: BUILTIN_MOCK_PROJECT.gitRemoteUrl, name: projectLabel });
+    add("home", cto, { kind: "machine", deviceId: "browser-mock-device", name: THIS_MACHINE_NAME, chosenAt: at(60 * 24 * 30) });
+    status(cto, "browser-mock-device", { working: true, activity: "Started a lane for the login fix" });
+  }
   // `?mockNoScouts`: only the project's CTO, so the DAEX Scouts icon shows its fixed trio.
   if (browserMockFlag("mockNoScouts")) return rows;
 

@@ -28,6 +28,7 @@ import {
   botHomeToCtoHomeRecord,
   botSettingKey,
   ctoBotScopeFor,
+  type BotCopyRef,
 } from "../../../../desktop/src/shared/botRegistry";
 import { isBotId, type BotId, type BotSummary } from "../../../../desktop/src/shared/types/bots";
 import type { RuntimeActivityCounts } from "../../../../desktop/src/shared/types";
@@ -65,6 +66,30 @@ type Logger = {
 };
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/**
+ * Removes a deleted scout's synced `cto_copy` vault entry and any archive
+ * index/chunk entries from the account vault. Idempotent and safe when the
+ * vault is unavailable or already tombstoned.
+ */
+export function purgeBotVaultCopy(
+  vault: Pick<AccountVaultStore, "list" | "tryRemove" | "sync"> | null | undefined,
+  ref: BotCopyRef | null | undefined,
+): number {
+  if (!vault || !ref) return 0;
+  let removed = 0;
+  try {
+    for (const item of vault.list(ref.scope)) {
+      if (item.deleted || item.kind !== ref.kind) continue;
+      if (item.key !== ref.key && item.key !== ref.archiveIndexKey && !item.key.startsWith(ref.archiveChunkPrefix)) continue;
+      if (vault.tryRemove(ref.scope, ref.kind, item.key) === "queued") removed += 1;
+    }
+    if (removed > 0) void vault.sync().catch(() => undefined);
+  } catch {
+    // Vault unavailable: next reconcile retries.
+  }
+  return removed;
+}
 
 export type BotsScopeOptions = {
   registry: BotRegistryStore;
@@ -269,6 +294,10 @@ export class BotsScope implements BotsScopeHandle {
         }
       }
       if (foldersGone) this.foldersPurged.add(botId);
+      const vault = this.options.accountStores()?.vault ?? null;
+      if (vault && botId.startsWith("bot_")) {
+        purgeBotVaultCopy(vault, botCopyRef({ id: botId, kind: "bot" }, null));
+      }
       if (complete && foldersGone) {
         this.purged.add(botId);
         this.options.logger.info("bots.scope_purged", { botId, chats });

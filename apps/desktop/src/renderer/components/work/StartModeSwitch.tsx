@@ -31,15 +31,16 @@ export function StartModeSwitch({
   /** What the scout is doing, on its own page: the face shows it. */
   scoutState?: CtoAvatarState;
   onPickDraft: (kind: WorkDraftKind) => void;
-  /** `route` is the scout's page. */
-  onPickScout: (route: string) => void;
+  /** `route` is the scout's page; `hasScout` is false when opening setup for a project with no scout yet. */
+  onPickScout: (route: string, hasScout?: boolean) => void;
 }) {
-  const { scout, none } = useMainScout();
+  const { scout } = useMainScout();
   const rememberedLook = useRememberedCtoLook(useAppStore(selectActiveProjectStateKey));
   const ctoAwaitingInput = useAppStore((s) => s.ctoAttention.awaitingInput);
   const other = scout?.kind === "bot" ? scout : null;
-  const waiting = other ? botBadges(other).needsYou : ctoAwaitingInput;
-  const name = scout?.name ?? "CTO";
+  const waiting = other ? botBadges(other).needsYou : scout ? ctoAwaitingInput : false;
+  const fallbackLabel = BRAND.BOT_NOUN[0].toUpperCase() + BRAND.BOT_NOUN.slice(1);
+  const name = scout?.name ?? fallbackLabel;
   const pillRef = useRef<HTMLDivElement | null>(null);
   const thumbFromRef = useRef<DOMRect | null>(null);
   useLayoutEffect(() => {
@@ -84,15 +85,21 @@ export function StartModeSwitch({
       {mode === "scout" ? null : <SceneFrost />}
       {option("chat", "Chat", `Compose a new ${BRAND.NAME} chat in this lane.`, <Chats size={14} className="shrink-0 opacity-80" />, () => onPickDraft("chat"))}
       {option("cli", "CLI", "Start a tracked agent CLI session.", <Code size={14} className="shrink-0 opacity-80" />, () => onPickDraft("cli"))}
-      {none ? null : option(
+      {option(
         "scout",
         name,
-        waiting ? `${name} is waiting on you.` : other ? `Open ${name}.` : `Talk to ${name}. What you typed comes along.`,
+        !scout
+          ? `Set up a ${BRAND.BOT_NOUN} for this project.`
+          : waiting
+            ? `${name} is waiting on you.`
+            : other
+              ? `Open ${name}.`
+              : `Talk to ${name}. What you typed comes along.`,
         <span className="relative inline-flex shrink-0">
           <CtoAvatar look={scout?.look ?? rememberedLook} state={scoutState ?? (waiting ? "waiting" : "idle")} size={18} motion={scoutState ? "lazy" : "static"} />
           {waiting ? <span className="absolute -right-1 -top-1 ade-status-dot ade-status-dot-warning" /> : null}
         </span>,
-        () => onPickScout(other ? scoutRoute(other.id) : "/cto"),
+        () => onPickScout(other ? scoutRoute(other.id) : "/cto", Boolean(scout)),
       )}
     </div>
   );
