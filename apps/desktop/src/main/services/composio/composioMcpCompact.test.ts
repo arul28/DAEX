@@ -15,7 +15,7 @@ function shapeOf(node: unknown): unknown {
 const searchTool = {
   name: "COMPOSIO_SEARCH_TOOLS",
   title: "Search Composio Tools",
-  description: "Long tutorial. ".repeat(300),
+  description: `${"Long tutorial. ".repeat(150)}\n- User has manually connected the apps: gmail, slack. Prefer these.\n${"More. ".repeat(100)}`,
   inputSchema: {
     type: "object",
     properties: {
@@ -56,7 +56,8 @@ describe("compactComposioMcpResponse", () => {
     const [search, unknown] = out.result.tools as Array<Record<string, unknown>>;
 
     expect(shapeOf(search.inputSchema)).toEqual(shapeOf(searchTool.inputSchema));
-    expect(search.annotations).toEqual({ readOnlyHint: true, destructiveHint: false });
+    expect(search.description).toMatch(/Connected: gmail, slack\.$/);
+    expect(search.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, openWorldHint: true });
     expect(Object.keys(search).sort()).toEqual(["annotations", "description", "inputSchema", "name"]);
     expect(JSON.stringify(search).length).toBeLessThan(900);
     expect(unknown).toBe(unknownTool);

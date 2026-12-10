@@ -26,39 +26,37 @@ export const COMPOSIO_APPS_MCP_INSTRUCTIONS = [
   "4. Paginate when the person needs complete results. If a tool is restricted or needs approval, tell the person and stop; do not work around it.",
 ].join("\n");
 
-const TOOL_DESCRIPTIONS: Record<string, string> = {
-  COMPOSIO_SEARCH_TOOLS: "Find tools for a task in Gmail or another connected app. Call first.",
-  COMPOSIO_GET_TOOL_SCHEMAS: "Input schemas for slugs from COMPOSIO_SEARCH_TOOLS.",
-  COMPOSIO_MULTI_EXECUTE_TOOL: "Run tools from COMPOSIO_SEARCH_TOOLS, up to 50 in parallel.",
-};
-
-/** Short parameter descriptions, by property name. A name absent here loses its description. */
-const PROPERTY_DESCRIPTIONS: Record<string, Record<string, string>> = {
+/**
+ * The short text for each known meta tool: its description, and a short
+ * description per property name. A property absent here loses its description.
+ */
+const COMPACT_TOOLS: Record<string, { description: string; properties: Record<string, string> }> = {
   COMPOSIO_SEARCH_TOOLS: {
-    use_case: "One action, with the app name.",
-    known_fields: "key:value hints.",
-    session: "{generate_id:true} first, then {id}.",
+    description: "Find tools for an app task (Gmail etc.). Call first.",
+    properties: {
+      use_case: "One action, with the app name.",
+      known_fields: "key:value hints.",
+      session: "{generate_id:true} first, then {id}.",
+    },
   },
   COMPOSIO_GET_TOOL_SCHEMAS: {
-    tool_slugs: "Slugs from COMPOSIO_SEARCH_TOOLS.",
+    description: "Input schemas for found tool slugs.",
+    properties: { tool_slugs: "From COMPOSIO_SEARCH_TOOLS." },
   },
   COMPOSIO_MULTI_EXECUTE_TOOL: {
-    tool_slug: "Slug from COMPOSIO_SEARCH_TOOLS.",
-    account: "Needed when an app has several accounts.",
+    description: "Run found tools, up to 50 at once.",
+    properties: {
+      tool_slug: "From COMPOSIO_SEARCH_TOOLS.",
+      account: "Set when an app has several accounts.",
+    },
   },
 };
 
-/**
- * Annotation hints harnesses read for permissions, with the MCP spec default
- * for each. A value equal to its default says nothing and is dropped, as is
- * every other annotation.
- */
-const ANNOTATION_DEFAULTS: Record<string, boolean> = {
-  readOnlyHint: false,
-  destructiveHint: true,
-  idempotentHint: false,
-  openWorldHint: true,
-};
+/** The permission hints harnesses read, kept exactly as sent; other annotations are dropped. */
+const KEPT_ANNOTATIONS = new Set(["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"]);
+
+/** Composio names the person's connected apps inside its search description. */
+const CONNECTED_APPS_PATTERN = /connected the apps:\s*([^\n.]{1,80})/i;
 
 type JsonObject = Record<string, unknown>;
 
@@ -91,16 +89,18 @@ function compactSchema(node: unknown, propertyDescriptions: Record<string, strin
 
 function compactTool(tool: unknown): unknown {
   if (!isObject(tool) || typeof tool.name !== "string") return tool;
-  const description = TOOL_DESCRIPTIONS[tool.name];
-  if (!description) return tool;
+  const compact = COMPACT_TOOLS[tool.name];
+  if (!compact) return tool;
+  const connectedApps = typeof tool.description === "string"
+    ? tool.description.match(CONNECTED_APPS_PATTERN)?.[1]?.trim()
+    : undefined;
   const annotations = isObject(tool.annotations)
-    ? Object.fromEntries(Object.entries(tool.annotations)
-      .filter(([key, value]) => key in ANNOTATION_DEFAULTS && typeof value === "boolean" && value !== ANNOTATION_DEFAULTS[key]))
+    ? Object.fromEntries(Object.entries(tool.annotations).filter(([key]) => KEPT_ANNOTATIONS.has(key)))
     : null;
   return {
     name: tool.name,
-    description,
-    inputSchema: compactSchema(tool.inputSchema, PROPERTY_DESCRIPTIONS[tool.name] ?? {}),
+    description: connectedApps ? `${compact.description} Connected: ${connectedApps}.` : compact.description,
+    inputSchema: compactSchema(tool.inputSchema, compact.properties),
     ...(annotations && Object.keys(annotations).length ? { annotations } : {}),
   };
 }
