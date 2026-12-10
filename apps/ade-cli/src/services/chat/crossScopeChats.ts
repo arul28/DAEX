@@ -1320,7 +1320,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       })) {
         throw new Error("Only the person can answer this request.");
       }
-      await located.runtime.agentChatService.respondToInput({
+      return await located.runtime.agentChatService.respondToInput({
         ...args.response,
         sessionId: args.childSessionId,
         itemId: args.childItemId,

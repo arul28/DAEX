@@ -13940,7 +13940,7 @@ type AgentChatAutomationService = {
   triggerManually: (args: any) => Promise<any>;
   listRuns: (args?: any) => any[];
   cancelRunForDeletedChat: (args: { sessionId: string; runId?: string | null }) => void;
-  deleteRulesBoundToChat?: (chatSessionId: string) => number;
+  deleteRulesBoundToChat?: (chatSessionId: string) => { deleted: number; ok: boolean };
   /**
    * Rule lifecycle, optional so narrow runtime doubles keep compiling. The CTO
    * tools that use them answer "not available" when a host wires only the
@@ -62061,6 +62061,15 @@ export function createAgentChatService(args: {
     return buildMirroredChildPendingRequest(child.session.id, childTitle, request);
   };
 
+  const isMirrorableChildPendingInput = (
+    request: PendingInputRequest | null | undefined,
+  ): request is PendingInputRequest => Boolean(
+    request
+    && typeof request === "object"
+    && request.blocking !== false
+    && (pendingInputIsAnswerable(request) || request.kind === "approval" || request.kind === "plan_approval"),
+  );
+
   const mirrorChildPendingInputToScout = (
     child: ManagedChatSession,
     event: Extract<AgentChatEvent, { type: "approval_request" }>,
@@ -62072,7 +62081,7 @@ export function createAgentChatService(args: {
       ? event.detail as Record<string, unknown>
       : null;
     const request = detail?.request as PendingInputRequest | undefined;
-    if (!request || typeof request !== "object" || request.blocking === false || !pendingInputIsAnswerable(request)) return;
+    if (!isMirrorableChildPendingInput(request)) return;
     const childItemId = event.itemId?.trim() || pendingInputRequestItemId(request);
     if (!childItemId) return;
     const mirroredId = mirroredChildCardItemId(child.session.id, childItemId);
@@ -62219,7 +62228,7 @@ export function createAgentChatService(args: {
       if (child.deleted || child.session.spawnKind !== "subagent") continue;
       if (child.session.orchestrationParentSessionId?.trim() !== parent.session.id) continue;
       for (const req of collectPendingInputRequests(child)) {
-        if (req.blocking === false || !pendingInputIsAnswerable(req)) continue;
+        if (!isMirrorableChildPendingInput(req)) continue;
         const built = buildMirroredChildCardRequest(child, req);
         const key = built.itemId ?? built.requestId;
         if (key && !seen.has(key)) {
@@ -62250,7 +62259,7 @@ export function createAgentChatService(args: {
     for (const child of managedSessions.values()) {
       if (child.deleted || child.session.spawnKind !== "subagent") continue;
       if (child.session.orchestrationParentSessionId?.trim() !== parent.session.id) continue;
-      if (hasLivePendingInput(child)) return true;
+      if (collectPendingInputRequests(child).some(isMirrorableChildPendingInput)) return true;
     }
     for (const entry of externalMirroredChildCards.values()) {
       if (entry.parentSessionId === parent.session.id) return true;
@@ -90555,8 +90564,13 @@ export function createAgentChatService(args: {
       (entry) => entry.identityKey === "cto" && scoutKey(entry.botId) === key,
     );
     for (const session of scoutSessions) {
-      getAutomationService?.()?.deleteRulesBoundToChat?.(session.sessionId);
-      getBotAskRelay()?.forgetSession(session.sessionId);
+      const rulesResult = getAutomationService?.()?.deleteRulesBoundToChat?.(session.sessionId);
+      if (rulesResult && !rulesResult.ok) {
+        throw new Error(`Failed to remove local triggers bound to chat '${session.sessionId}'.`);
+      }
+      if (getBotAskRelay()?.forgetSession(session.sessionId) === false) {
+        throw new Error(`Failed to clear pending asks for chat '${session.sessionId}'.`);
+      }
       await deleteSession({ sessionId: session.sessionId }, { remember: false });
       deleted += 1;
     }
@@ -90575,8 +90589,13 @@ export function createAgentChatService(args: {
     if (!ctoSessions.length) return 0;
     let deleted = 0;
     for (const session of ctoSessions) {
-      getAutomationService?.()?.deleteRulesBoundToChat?.(session.sessionId);
-      getBotAskRelay()?.forgetSession(session.sessionId);
+      const rulesResult = getAutomationService?.()?.deleteRulesBoundToChat?.(session.sessionId);
+      if (rulesResult && !rulesResult.ok) {
+        throw new Error(`Failed to remove local triggers bound to chat '${session.sessionId}'.`);
+      }
+      if (getBotAskRelay()?.forgetSession(session.sessionId) === false) {
+        throw new Error(`Failed to clear pending asks for chat '${session.sessionId}'.`);
+      }
       await deleteSession({ sessionId: session.sessionId }, { remember: false });
       deleted += 1;
     }
@@ -90765,6 +90784,11 @@ export function createAgentChatService(args: {
   /** How long an ask waiting on spawned child chats / onward asks may stay open before falling back. */
   const BOT_ASK_WAITING_CHILDREN_MAX_MS = 60 * 60_000;
   const botAskDrainTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * Child ids whose completion arrived for an in-flight ask before a late
+   * remote `notifyRemoteChildSpawned` call arrived, keyed by `${parentId}\0${requestId}`.
+   */
+  const botAskSettledEarly = new Map<string, Set<string>>();
 
   /** Tracks a child chat or onward scout ask started while this scout is answering an ask. */
   const noteBotAskChildSpawned = (parentSessionId: string, childSessionId: string): void => {
@@ -90773,6 +90797,8 @@ export function createAgentChatService(args: {
     if (!parentId || !childId) return;
     const parent = managedSessions.get(parentId);
     if (!parent || parent.session.identityKey !== "cto" || !parent.botAskInFlight || parent.turnPersonTyped) return;
+    const settledKey = `${parentId}\0${parent.botAskInFlight.requestId}`;
+    if (botAskSettledEarly.get(settledKey)?.has(childId)) return;
     const existing = parent.botAskInFlight.waitingChildren ?? [];
     if (existing.includes(childId)) return;
     parent.botAskInFlight = {
@@ -90788,7 +90814,17 @@ export function createAgentChatService(args: {
     const childId = childSessionId.trim();
     if (!parentId || !childId) return;
     const parent = managedSessions.get(parentId);
-    if (!parent?.botAskInFlight?.waitingChildren?.includes(childId)) return;
+    if (!parent?.botAskInFlight) return;
+    if (!parent.botAskInFlight.waitingChildren?.includes(childId)) {
+      const settledKey = `${parentId}\0${parent.botAskInFlight.requestId}`;
+      let seen = botAskSettledEarly.get(settledKey);
+      if (!seen) {
+        seen = new Set<string>();
+        botAskSettledEarly.set(settledKey, seen);
+      }
+      seen.add(childId);
+      return;
+    }
     const remaining = parent.botAskInFlight.waitingChildren.filter((id) => id !== childId);
     parent.botAskInFlight = {
       ...parent.botAskInFlight,
@@ -90927,6 +90963,7 @@ export function createAgentChatService(args: {
     const inFlight = managed.botAskInFlight;
     if (!inFlight) return;
     managed.botAskInFlight = null;
+    botAskSettledEarly.delete(`${managed.session.id}\0${inFlight.requestId}`);
     try {
       getBotAskRelay()?.onTurnSettled(managed.session.id, finalText, outcome, inFlight.requestId);
     } catch (error) {
@@ -90964,11 +91001,15 @@ export function createAgentChatService(args: {
     }
     if (managed.botAskInFlight) {
       const waiting = pruneDeletedBotAskChildren(managed);
-      // An unrelated side-turn typed by the person while the scout is waiting
-      // on spawned children must neither hijack the held ask's reply nor fail it.
-      const unrelatedPersonSideTurn = options?.personTyped === true
-        && (waiting.length > 0 || managed.botAskInFlight.lastReplyText != null);
-      if (!unrelatedPersonSideTurn) {
+      // A turn typed by the person in this scout's chat must NEVER answer or
+      // fail a held bot ask with the person's private reply. If all waiting
+      // children finished/deleted while the person's turn was running, settle
+      // after idle using only the ask's own fallback text.
+      if (options?.personTyped === true) {
+        if (waiting.length === 0 && managed.botAskInFlight.pendingRollupWake !== true) {
+          setTimeout(() => settleHeldBotAskIfIdle(managed), 0);
+        }
+      } else {
         const waitingOnRollup = managed.botAskInFlight.pendingRollupWake === true;
         if (done.status === "completed" && (waiting.length > 0 || waitingOnRollup)) {
           // The scout spawned child work (lanes or onward asks) while handling
@@ -93158,12 +93199,13 @@ export function createAgentChatService(args: {
 
   const respondToInput = async (args: AgentChatRespondToInputArgs, delivery?: { unattributed?: boolean }): Promise<{ implementationSessionId: string } | void> => {
     const trimmedItem = args.itemId.trim();
+    const isUnattributed = delivery?.unattributed === true || args.unattributed === true;
     const externalEntry = resolveExternalMirroredChildCard(args.sessionId, trimmedItem);
     if (externalEntry) {
       // Mirrored child cards are drawn in the scout's composer strictly for the
       // person — never let an agent/scout approve a child's tool or command card
       // through the parent scout's mirrored item id.
-      if (delivery?.unattributed === true) {
+      if (isUnattributed) {
         throw new Error(USER_ONLY_CONSENT_CARD_REFUSAL);
       }
       if (externalEntry.parentSessionId !== args.sessionId.trim()) {
@@ -93185,12 +93227,12 @@ export function createAgentChatService(args: {
         throw new Error("That child chat's request is no longer waiting.");
       }
       try {
-        await router.respondToExternalChildPendingInput({
+        return await router.respondToExternalChildPendingInput({
           childProjectRoot: externalEntry.childProjectRoot,
           childSessionId: externalEntry.childSessionId,
           childItemId: externalEntry.childItemId,
           response: args,
-          ...(delivery?.unattributed ? { unattributed: true } : {}),
+          ...(isUnattributed ? { unattributed: true } : {}),
         });
       } catch (error) {
         if (error instanceof Error && /no longer waiting/i.test(error.message)) {
@@ -93198,11 +93240,10 @@ export function createAgentChatService(args: {
         }
         throw error;
       }
-      return;
     }
     const mirrored = parseMirroredChildCardItemId(trimmedItem);
     if (mirrored) {
-      if (delivery?.unattributed === true) {
+      if (isUnattributed) {
         throw new Error(USER_ONLY_CONSENT_CARD_REFUSAL);
       }
       const child = managedSessions.get(mirrored.childSessionId);
@@ -95407,6 +95448,7 @@ export function createAgentChatService(args: {
     ctoHeldChildReports.clear();
     externalMirroredChildCards.clear();
     mirroredChildCardIdsByChild.clear();
+    botAskSettledEarly.clear();
   };
 
   /**
@@ -104703,6 +104745,9 @@ ${schedule.prompt}`
         readOnly: input.readOnly,
         machineName: input.machineName,
       });
+      if (input.spawnKind === "subagent") {
+        noteBotAskChildSpawned(parentId, childId);
+      }
       return true;
     },
     deliverExternalChildCompletion,

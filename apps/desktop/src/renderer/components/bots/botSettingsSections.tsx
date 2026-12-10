@@ -249,8 +249,8 @@ function DeleteSection({ bot, onDeleted }: { bot: BotSummary; onDeleted: () => v
     const confirmed = await confirmDialog({
       title: `Delete ${bot.name}?`,
       message: bot.kind === "cto"
-        ? `Its chat, memory, routines and triggers go for good on every computer. You can set up a new ${BRAND.BOT_NOUN} for this project anytime.`
-        : `Its chat, memory, routines and triggers go for good, on every computer.`,
+        ? `Its chat, memory, routines and local triggers go for good on every computer. You can set up a new ${BRAND.BOT_NOUN} for this project anytime.`
+        : `Its chat, memory, routines and local triggers go for good, on every computer.`,
       confirmLabel: "Delete",
       cancelLabel: "Keep it",
       destructive: true,

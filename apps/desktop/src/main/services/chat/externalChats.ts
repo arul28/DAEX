@@ -886,7 +886,7 @@ export type ExternalParentRouter = {
     childItemId: string;
     response: AgentChatRespondToInputArgs;
     unattributed?: boolean;
-  }): Promise<void>;
+  }): Promise<{ implementationSessionId: string } | void>;
   /**
    * Returns live mirrored child cards currently open for `parentSessionId` from
    * other local scopes, so a restarted parent runtime rebuilds its queue and

@@ -81,10 +81,11 @@ export async function purgeBotVaultCopy(
   let removed = 0;
   let ok = true;
   try {
-    // Pull latest vault state first so copies/archive chunks uploaded from
-    // another computer right before deletion are visible before declaring
-    // cleanup complete.
-    const pull = await vault.sync();
+    // `vault.sync()` is single-flight and joins an already-in-flight pull whose
+    // snapshot may predate the delete; running a second sync after the first
+    // completes guarantees a fresh pull started after the purge began.
+    const firstPull = await vault.sync();
+    const pull = firstPull === "ready" ? await vault.sync() : firstPull;
     if (pull !== "ready") ok = false;
     for (const item of vault.list(ref.scope)) {
       if (item.deleted || item.kind !== ref.kind) continue;
@@ -144,6 +145,8 @@ export class BotsScope implements BotsScopeHandle {
   private readonly purged = new Set<BotId>();
   /** Deleted scouts whose folders here are gone; their chats may still wait for a boot. */
   private readonly foldersPurged = new Set<BotId>();
+  /** Deleted scouts whose synced account vault copy has been purged. */
+  private readonly vaultPurged = new Set<BotId>();
   /** The scope booted once to purge a deleted scout's chat (`purgeDeleted`); never again if it failed. */
   private purgeBootTried = false;
   private disposed = false;
@@ -285,8 +288,10 @@ export class BotsScope implements BotsScopeHandle {
     }
     for (const botId of ids) {
       if (this.disposed) return;
-      // Status rows change every few seconds: nothing to do until a boot.
-      if (!chat && this.foldersPurged.has(botId)) continue;
+      const needsVaultPurge = botId.startsWith("bot_") && !this.vaultPurged.has(botId);
+      // Status rows change every few seconds: nothing to do until a boot once
+      // both folders and vault copies are gone.
+      if (!chat && this.foldersPurged.has(botId) && !needsVaultPurge) continue;
       let complete = Boolean(chat);
       let chats = 0;
       if (chat) {
@@ -297,20 +302,25 @@ export class BotsScope implements BotsScopeHandle {
           this.options.logger.warn("bots.scope_purge_chat_failed", { botId, error: errorText(error) });
         }
       }
-      let foldersGone = true;
-      for (const folder of foldersOf(botId)) {
-        try {
-          await fs.promises.rm(folder, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
-        } catch (error) {
-          foldersGone = false;
-          this.options.logger.warn("bots.scope_purge_folder_failed", { botId, folder, error: errorText(error) });
+      let foldersGone = this.foldersPurged.has(botId);
+      if (!foldersGone) {
+        foldersGone = true;
+        for (const folder of foldersOf(botId)) {
+          try {
+            await fs.promises.rm(folder, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+          } catch (error) {
+            foldersGone = false;
+            this.options.logger.warn("bots.scope_purge_folder_failed", { botId, folder, error: errorText(error) });
+          }
         }
+        if (foldersGone) this.foldersPurged.add(botId);
       }
-      if (foldersGone) this.foldersPurged.add(botId);
       const vault = this.options.accountStores()?.vault ?? null;
-      const vaultPurgeOk = !botId.startsWith("bot_")
-        || !vault
-        || (await purgeBotVaultCopy(vault, botCopyRef({ id: botId, kind: "bot" }, null), this.options.logger)).ok;
+      let vaultPurgeOk = true;
+      if (needsVaultPurge && vault) {
+        vaultPurgeOk = (await purgeBotVaultCopy(vault, botCopyRef({ id: botId, kind: "bot" }, null), this.options.logger)).ok;
+        if (vaultPurgeOk) this.vaultPurged.add(botId);
+      }
       if (complete && foldersGone && vaultPurgeOk) {
         this.purged.add(botId);
         this.options.logger.info("bots.scope_purged", { botId, chats });

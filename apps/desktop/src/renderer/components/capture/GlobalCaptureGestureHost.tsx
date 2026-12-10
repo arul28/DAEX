@@ -24,7 +24,7 @@ import {
 import { CaptureFlyIn } from "./CaptureFlyIn";
 import { currentBotCaptureTarget, type BotCaptureTarget } from "../bots/botCaptureTarget";
 import { scoutRoute, useMainScout } from "../bots/useMainScout";
-import { botsSnapshot } from "../../state/botsStore";
+import { botsSnapshot, subscribeBots } from "../../state/botsStore";
 import { isBotsTabRoute } from "../../lib/botsRoute";
 import { BRAND } from "../../../shared/brand";
 
@@ -114,6 +114,26 @@ export function GlobalCaptureGestureHost() {
       await deliverToScout(shot, scout);
       return;
     }
+    let botsLoad = botsSnapshot().load;
+    if (botsLoad === "idle" || botsLoad === "loading") {
+      botsLoad = await new Promise<ReturnType<typeof botsSnapshot>["load"]>((resolve) => {
+        let settled = false;
+        const finish = (next: ReturnType<typeof botsSnapshot>["load"]) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          unsub();
+          resolve(next);
+        };
+        const unsub = subscribeBots(() => {
+          const load = botsSnapshot().load;
+          if (load !== "idle" && load !== "loading") finish(load);
+        });
+        const timer = setTimeout(() => finish(botsSnapshot().load), 2_000);
+        const nowLoad = botsSnapshot().load;
+        if (nowLoad !== "idle" && nowLoad !== "loading") finish(nowLoad);
+      });
+    }
     const main = mainScoutRef.current;
     if (main.scout?.kind === "bot") {
       const targetRoute = scoutRoute(main.scout.id);
@@ -121,7 +141,7 @@ export function GlobalCaptureGestureHost() {
       setNotice(`Opened ${main.scout.name}. Capture again to attach it there.`);
       return;
     }
-    if (main.ctoDeleted || (botsSnapshot().load === "ready" && !main.scout)) {
+    if (main.ctoDeleted || (botsLoad === "ready" && !main.scout)) {
       if (locationRef.current.pathname !== "/cto") navigate("/cto");
       setNotice(`Set up a ${BRAND.BOT_NOUN} for this project first, or open a ${BRAND.BOT_NOUN} and capture there.`);
       return;

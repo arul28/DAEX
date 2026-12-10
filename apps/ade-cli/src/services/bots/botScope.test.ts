@@ -139,8 +139,8 @@ describe("a computer's bots scope", () => {
       ["all", "cto_copy", `bot.${DELETED}.archive`],
       ["all", "cto_copy", `bot.${DELETED}.archive:abc`],
     ]);
-    // Pulls latest state before listing and pushes the queued removals afterward.
-    expect(sync).toHaveBeenCalledTimes(2);
+    // Pulls fresh state (guaranteed post-purge) before listing and pushes the queued removals afterward.
+    expect(sync).toHaveBeenCalledTimes(3);
 
     // Offline/unavailable pull must not mark cleanup complete so a later pull retries.
     const offline = await purgeBotVaultCopy(

@@ -66,7 +66,12 @@ struct NewBotSheet: View {
     guard let scope = BotRegistry.accountRepoScopeKey(projects.first { $0.id == projectId }?.origin) else { return (nil, false) }
     return BotRegistry.mainScout(ofProject: scope, in: store.registry)
   }
-  private var isMain: Bool { pickedMain ?? (store.loaded && projectMain.scout == nil) }
+  private var isMain: Bool {
+    pickedMain ?? (store.loaded && (projectMain.scout == nil || projectMain.scout?.id == pendingId))
+  }
+  private var waitingProjectMain: Bool {
+    projectId != nil && pickedMain == nil && !store.loaded
+  }
 
   /// The pick for the home picked now, if any.
   private var brain: (modelId: String, provider: String, reasoningEffort: String?)? {
@@ -84,7 +89,7 @@ struct NewBotSheet: View {
   private var cleanName: String? { BotRegistry.normalizeName(name) }
   private var full: Bool { store.bots.count >= BotRegistry.maxPerAccount }
   private var canMake: Bool {
-    cleanName != nil && selectedHome != nil && selectedHome?.refusal == nil && !busy && !full
+    cleanName != nil && selectedHome != nil && selectedHome?.refusal == nil && !busy && !full && !waitingProjectMain
   }
 
   var body: some View {

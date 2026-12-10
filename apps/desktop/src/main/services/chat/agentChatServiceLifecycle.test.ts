@@ -1755,8 +1755,8 @@ describe("createAgentChatService", () => {
 
   describe("scout cleanup, askBot child-settle hold, and mirrored child cards", () => {
     it("deleteProjectCtoChats deletes the CTO chat, bound automation rules, and pending asks while preserving project work chats", async () => {
-      const deleteRulesBoundToChat = vi.fn(() => 1);
-      const forgetSession = vi.fn();
+      const deleteRulesBoundToChat = vi.fn(() => ({ deleted: 1, ok: true }));
+      const forgetSession = vi.fn(() => true);
       const { service, sessionService } = createService({
         getAutomationService: () => ({
           list: () => [],
@@ -1903,7 +1903,7 @@ describe("createAgentChatService", () => {
           admit: () => null,
           noteAsk: () => true,
           forgetAsk: vi.fn(),
-          forgetSession: vi.fn(),
+          forgetSession: vi.fn(() => true),
           onTurnSettled,
           pendingFor: () => [],
           dispose: vi.fn(),

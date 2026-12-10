@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { BRAND } from "../../../shared/brand";
 import { normalizeBotName } from "../../../shared/botRegistry";
@@ -38,6 +38,10 @@ export function ProjectScoutSetup({ active, ctoDeleted }: { active: boolean; cto
   const name = editedName ?? initialName;
 
   const form = useScoutSetupForm({ name });
+  const leftSetupRef = useRef(false);
+  useEffect(() => () => {
+    leftSetupRef.current = true;
+  }, []);
   const blocked = !form.cleanName || !projectNote || form.busy || form.full || form.homeBlocked;
 
   const make = async () => {
@@ -47,7 +51,10 @@ export function ProjectScoutSetup({ active, ctoDeleted }: { active: boolean; cto
     // Reset the project's remembered route off `/cto` so clicking the project
     // tab back from `/bots/<id>` lands on `/work` instead of bouncing back here.
     writeStoredProjectRouteForProject(routeBindingKey, projectRootPath, "/work");
-    navigate(scoutRoute(summary.id), { replace: true });
+    // Respect a Chat/CLI/Scouts navigation the person made while creation was in flight.
+    if (!leftSetupRef.current) {
+      navigate(scoutRoute(summary.id), { replace: true });
+    }
   };
 
   const tint = botLookTintVar(form.look);
@@ -68,6 +75,7 @@ export function ProjectScoutSetup({ active, ctoDeleted }: { active: boolean; cto
               onPickScout={() => {}}
               onPickDraft={(kind) => {
                 if (!scopeKey) return;
+                leftSetupRef.current = true;
                 openWorkDraftFromScout(scopeKey, kind, setWorkViewState, navigate);
               }}
             />
@@ -139,7 +147,10 @@ export function ProjectScoutSetup({ active, ctoDeleted }: { active: boolean; cto
                     type="button"
                     className="kit-btn kit-btn-ghost"
                     disabled={form.busy}
-                    onClick={() => navigate("/bots")}
+                    onClick={() => {
+                      leftSetupRef.current = true;
+                      navigate("/bots");
+                    }}
                   >
                     {`Open ${BRAND.BOTS_TAB_LABEL}`}
                   </button>

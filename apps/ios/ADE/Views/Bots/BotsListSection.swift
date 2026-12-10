@@ -495,8 +495,8 @@ extension View {
         Button("Keep it", role: .cancel) {}
       } message: { target in
         Text(target.kind == .cto
-          ? "Its chat, memory, routines and triggers go for good on every computer. You can set up a new \(Brand.botNoun) for this project anytime."
-          : "Its chat, memory, routines and triggers go for good, on every computer.")
+          ? "Its chat, memory, routines and local triggers go for good on every computer. You can set up a new \(Brand.botNoun) for this project anytime."
+          : "Its chat, memory, routines and local triggers go for good, on every computer.")
       }
       .alert(
         "Couldn't delete",

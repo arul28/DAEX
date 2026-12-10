@@ -14,6 +14,7 @@ import { botsSnapshot, noteBotMade, refreshBots, useBotIds } from "../../state/b
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { retryCloudAccountRead, useCloudAccount, useCloudAccountReadFailed } from "../../state/cloudAccountStore";
 import { cn } from "../ui/cn";
+import { Banner } from "../ui/notice/Banner";
 import { BotBrainPicker, useBotHomeModelOptions } from "./BotBrainPicker";
 import { useBotWhereOptions, type BotWhereOption } from "./botWhereOptions";
 
@@ -120,6 +121,7 @@ export function useScoutSetupForm({
   const [brainPick, setBrainPick] = useState<BrainPick | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pendingId, setPendingId] = useState<BotId | null>(null);
   const pendingIdRef = useRef<BotId | null>(null);
 
   const takenLooks = useMemo(() => [...botsSnapshot().byId.values()].map((bot) => bot.look), []);
@@ -155,6 +157,7 @@ export function useScoutSetupForm({
     const isRetry = Boolean(pendingIdRef.current);
     const id = pendingIdRef.current ?? newBotId();
     pendingIdRef.current = id;
+    setPendingId(id);
     try {
       const summary = await createScoutInRegistry({
         id,
@@ -166,6 +169,7 @@ export function useScoutSetupForm({
         brain,
       });
       pendingIdRef.current = null;
+      setPendingId(null);
       return summary;
     } catch (err) {
       setError(err instanceof Error ? err.message : `Couldn't make the ${BRAND.BOT_NOUN}.`);
@@ -195,6 +199,7 @@ export function useScoutSetupForm({
     setBusy,
     error,
     setError,
+    pendingId,
     createScout,
   };
 }
@@ -267,14 +272,21 @@ export function ScoutWhereAndBrainFields({
             {`Reading your ${BRAND.CLOUD_NAME} plan…`}
           </div>
         ) : cloudState === "failed" || cloudState === "off" ? (
-          <div className="ade-bot-cloud-note ade-bot-cloud-note--crit" role="status" data-testid={tid("cloud-failed")}>
-            <span className="min-w-0 flex-1">
-              {cloudState === "off" ? `${BRAND.CLOUD_NAME} isn't available in this window.` : `Couldn't read your ${BRAND.CLOUD_NAME} plan.`}
-            </span>
-            {cloudState === "failed" ? (
-              <button type="button" className="ade-bot-inline-btn" onClick={retryCloudAccountRead}>Retry</button>
-            ) : null}
-          </div>
+          <Banner
+            layout="inline"
+            testId={tid("cloud-failed")}
+            model={{
+              id: `${testIdPrefix ?? "scout"}-cloud-plan-error`,
+              tone: "error",
+              title: cloudState === "off"
+                ? `${BRAND.CLOUD_NAME} isn't available in this window.`
+                : `Couldn't read your ${BRAND.CLOUD_NAME} plan.`,
+              ...(cloudState === "failed"
+                ? { actions: [{ label: "Retry", onClick: retryCloudAccountRead }] }
+                : {}),
+              report: cloudState === "off" ? false : undefined,
+            }}
+          />
         ) : null}
         {cloudLine ? (
           <div className={cn("ade-bot-cloud-note", cloudFull && "ade-bot-cloud-note--warn")} data-testid={tid("cloud-line")}>

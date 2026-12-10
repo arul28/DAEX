@@ -14,6 +14,7 @@ import { refreshBots, useBotsLoad, useProjectMainScout } from "../../state/botsS
 import { ADE_CLOUD_PLAN_ANCHOR, adeCloudSettingsRoute } from "../settings/settingsHash";
 import { SettingsToggle } from "../settings/primitives";
 import { Dialog } from "../ui/dialog";
+import { Banner } from "../ui/notice/Banner";
 import { cn } from "../ui/cn";
 import { BotLookEditor } from "./avatar/BotLookPicker";
 import { botLookTintVar } from "./botTheme";
@@ -58,11 +59,13 @@ export function NewBotSheet({ onClose, onMade, adopt = null }: { onClose: () => 
   const projectChoices = useBotProjectOptions(form.localDeviceId);
   const project = projectChoices.find((option) => option.key === projectKey)?.note ?? null;
   // A project with no main scout yet (never created, or its CTO was deleted) gets this one unless the person says no.
-  // Wait until the registry has finished loading so we never default ON over an existing main scout.
+  // Wait until the registry has finished loading before submitting the implicit default, and keep main on retry
+  // if a previous attempt already wrote this same `pendingId` as the project's main scout.
   const { load: botsLoad } = useBotsLoad();
   const projectMain = useProjectMainScout(project);
-  const main = pickedMain ?? (botsLoad === "ready" && !projectMain.scout);
-  const blocked = !form.cleanName || form.busy || form.full || form.homeBlocked;
+  const waitingProjectMain = Boolean(project) && pickedMain === null && botsLoad !== "ready";
+  const main = pickedMain ?? (botsLoad === "ready" && (!projectMain.scout || projectMain.scout.id === form.pendingId));
+  const blocked = !form.cleanName || form.busy || form.full || form.homeBlocked || waitingProjectMain;
 
   const adoptChat = async (from: NewBotAdopt, botName: string) => {
     const missing = `Needs an update on ${from.machineId === THIS_MACHINE_ID ? "this computer" : from.machineName}.`;
@@ -199,7 +202,18 @@ export function NewBotSheet({ onClose, onMade, adopt = null }: { onClose: () => 
               {`An account can have ${BOTS_MAX_PER_ACCOUNT} ${BRAND.BOTS_NOUN}. Delete one to make another.`}
             </p>
           ) : null}
-          {form.error ? <p className="ade-bot-cloud-note ade-bot-cloud-note--crit" role="alert">{form.error}</p> : null}
+          {form.error ? (
+            <Banner
+              layout="inline"
+              model={{
+                id: "new-bot-create-error",
+                tone: "error",
+                title: `Couldn't make the ${BRAND.BOT_NOUN}`,
+                detail: form.error,
+                dismiss: { onDismiss: () => form.setError(null) },
+              }}
+            />
+          ) : null}
         </div>
       </div>
     </Dialog>
