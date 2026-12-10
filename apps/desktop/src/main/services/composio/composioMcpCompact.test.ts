@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+// Composio's real `tools/list` for the three meta tools, captured 2026-12-09.
+import COMPOSIO_META_TOOLS from "./__fixtures__/composioMetaTools.json";
 import { COMPOSIO_APPS_MCP_INSTRUCTIONS, compactComposioMcpResponse } from "./composioMcpCompact";
 
 /** A schema with every `description` and `$schema` removed: the shape agents must still call with. */
@@ -12,55 +14,29 @@ function shapeOf(node: unknown): unknown {
       : shapeOf(value)]));
 }
 
-const searchTool = {
-  name: "COMPOSIO_SEARCH_TOOLS",
-  title: "Search Composio Tools",
-  description: `${"Long tutorial. ".repeat(150)}\n- User has manually connected the apps: gmail, slack. Prefer these.\n${"More. ".repeat(100)}`,
-  inputSchema: {
-    type: "object",
-    properties: {
-      queries: {
-        type: "array",
-        items: {
-          type: "object",
-          properties: {
-            use_case: { type: "string", maxLength: 1024, description: "Long. ".repeat(40) },
-            known_fields: { type: "string", description: "Long. ".repeat(40) },
-          },
-          required: ["use_case"],
-          additionalProperties: false,
-        },
-        minItems: 1,
-        description: "Long. ".repeat(20),
-      },
-      session: {
-        type: "object",
-        properties: { id: { type: "string" }, generate_id: { type: "boolean", description: "Long. ".repeat(20) } },
-        additionalProperties: false,
-      },
-      search_strategy: { type: "string", enum: ["auto", "tool_search"], default: "auto", description: "Long." },
-    },
-    required: ["queries"],
-    additionalProperties: false,
-    $schema: "http://json-schema.org/draft-07/schema#",
-  },
-  annotations: { scopes: [], readOnlyHint: true, destructiveHint: false, openWorldHint: true, updateHint: false },
-  execution: { taskSupport: "forbidden" },
-};
-const unknownTool = { name: "COMPOSIO_NEW_TOOL", description: "Kept as is. ".repeat(50), inputSchema: { type: "object" } };
+const PERMISSION_HINTS = ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"];
 
 describe("compactComposioMcpResponse", () => {
-  it("shrinks known meta tools without changing their parameter shape, and leaves unknown tools alone", () => {
-    const payload = { jsonrpc: "2.0", id: 2, result: { tools: [searchTool, unknownTool] } };
+  // Antigravity keeps eager tools smallest first, and scouts' `daex-cto` fills the
+  // budget at about 990 B per tool: a meta tool over that silently disappears.
+  it("keeps every meta tool's parameter shape and permission hints while fitting under 950 B", () => {
+    const unknownTool = { name: "COMPOSIO_NEW_TOOL", description: "Kept as is. ".repeat(50), inputSchema: { type: "object" } };
+    const payload = { jsonrpc: "2.0", id: 2, result: { tools: [...COMPOSIO_META_TOOLS, unknownTool] } };
     const out = compactComposioMcpResponse("tools/list", payload) as typeof payload;
-    const [search, unknown] = out.result.tools as Array<Record<string, unknown>>;
+    const tools = out.result.tools as Array<Record<string, unknown>>;
 
-    expect(shapeOf(search.inputSchema)).toEqual(shapeOf(searchTool.inputSchema));
-    expect(search.description).toMatch(/Connected: gmail, slack\.$/);
-    expect(search.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, openWorldHint: true });
-    expect(Object.keys(search).sort()).toEqual(["annotations", "description", "inputSchema", "name"]);
-    expect(JSON.stringify(search).length).toBeLessThan(900);
-    expect(unknown).toBe(unknownTool);
+    expect(tools.map((tool) => tool.name)).toEqual([...COMPOSIO_META_TOOLS.map((tool) => tool.name), unknownTool.name]);
+    COMPOSIO_META_TOOLS.forEach((original, index) => {
+      const compacted = tools[index];
+      expect(shapeOf(compacted.inputSchema)).toEqual(shapeOf(original.inputSchema));
+      expect(compacted.annotations).toEqual(Object.fromEntries(
+        Object.entries(original.annotations).filter(([key]) => PERMISSION_HINTS.includes(key)),
+      ));
+      expect(JSON.stringify(compacted).length).toBeLessThan(950);
+    });
+    expect(tools[0].description).not.toBe(COMPOSIO_META_TOOLS[0].description);
+    expect(tools.find((tool) => tool.name === "COMPOSIO_SEARCH_TOOLS")?.description).toMatch(/Connected: gmail\.$/);
+    expect(tools.at(-1)).toBe(unknownTool);
   });
 
   it("adds the usage guidance to initialize, after any upstream instructions, and passes errors through", () => {
