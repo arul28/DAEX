@@ -30,6 +30,13 @@ import type { CloudSavedChatDeleteArgs, CloudSavedChatList, CloudSavedChatPage, 
 import type { RemoteWorkCopyListing } from "../shared/types/remoteWork";
 import type {
   LaneShareGuestBridge,
+  LaneShareApproveResult,
+  LaneShareCreateLinkResult,
+  LaneShareLaneSettings,
+  LaneShareLinkKind,
+  LaneShareLinkView,
+  LaneShareLinksResult,
+  LaneShareRequestsResult,
   LaneShareCreateArgs,
   LaneShareCreateResult,
   LaneShareEvent,
@@ -6380,6 +6387,27 @@ declare global {
         resendInvite: (args: { grantId: string }, pin: OpenProjectBinding) => Promise<LaneShareResendResult>;
         listReceived: (pin: OpenProjectBinding) => Promise<LaneShareReceivedResult>;
         leave: (args: { grantId: string }, pin: OpenProjectBinding) => Promise<LaneShareLeaveResult>;
+        /** The lane's knock link and live one-use links. */
+        links: (args: { laneId: string }, pin: OpenProjectBinding) => Promise<LaneShareLinksResult>;
+        /** Makes (or resets) the knock link, or makes a one-use link whose address is shown only now. Person only. */
+        createLink: (
+          args: { laneId: string; kind: LaneShareLinkKind; preset?: string; endsAt?: number | null; reset?: boolean },
+          pin: OpenProjectBinding,
+        ) => Promise<LaneShareCreateLinkResult>;
+        revokeLink: (args: { linkId: string }, pin: OpenProjectBinding) => Promise<{ link: LaneShareLinkView | null }>;
+        /** Open join, more-access and wake requests for this machine's lanes. */
+        listRequests: (pin: OpenProjectBinding) => Promise<LaneShareRequestsResult>;
+        /** Person only. The machine stores the rights, then the directory approves. */
+        approveRequest: (
+          args: { requestId: string; preset?: string; rights?: unknown; endsAt?: number | null; confirmHighRisk?: boolean },
+          pin: OpenProjectBinding,
+        ) => Promise<LaneShareApproveResult>;
+        denyRequest: (args: { requestId: string }, pin: OpenProjectBinding) => Promise<{ requestId: string }>;
+        laneSettings: (args: { laneId: string }, pin: OpenProjectBinding) => Promise<LaneShareLaneSettings>;
+        setLaneSettings: (
+          args: { laneId: string; guestWake: boolean; guestWakeMinutes?: number },
+          pin: OpenProjectBinding,
+        ) => Promise<LaneShareLaneSettings>;
         /** A step of a chat move (`LaneShareMoveAction`), on the pinned machine. */
         move: <T = unknown>(action: LaneShareMoveAction, args: Record<string, unknown>, pin: OpenProjectBinding) => Promise<T>;
         /** `lane_share_event` from the pinned machine, else the bound one. */

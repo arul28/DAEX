@@ -31,6 +31,16 @@ export const LANE_SHARE_RIGHTS_TABLE = "lane_share_rights";
  * stored author is a synced column and never proof of who wrote it.
  */
 export const LANE_SHARE_GUEST_ITEMS_TABLE = "lane_share_guest_items";
+/**
+ * The rights a one-use share link gives (`lane_share_links` in the account
+ * directory), stored here when the owner makes the link. The directory names
+ * only the link's preset; when a grant made from the link arrives in the
+ * host's grant list, its rights come from this row, so this machine stays the
+ * only authority over what the guest may do. Local only, never synced.
+ */
+export const LANE_SHARE_LINK_RIGHTS_TABLE = "lane_share_link_rights";
+/** A one-use link lives a day; its row is forgotten after this. */
+export const LANE_SHARE_LINK_RIGHTS_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 
 /** `chat`: a chat the guest created, whose settings it may change. */
 export type LaneShareGuestItemKind = "draft" | "comment" | "steer" | "turn" | "chat";
@@ -71,7 +81,18 @@ export function ensureLaneShareRightsSchema(db: Pick<AdeDb, "run" | "all">): voi
   if (!columns.some((column) => column.name === "created_by")) {
     db.run(`alter table ${LANE_SHARE_RIGHTS_TABLE} add column created_by text`);
   }
+  if (!columns.some((column) => column.name === "last_seen_at")) {
+    db.run(`alter table ${LANE_SHARE_RIGHTS_TABLE} add column last_seen_at integer`);
+  }
   db.run(`create index if not exists idx_${LANE_SHARE_RIGHTS_TABLE}_lane on ${LANE_SHARE_RIGHTS_TABLE}(lane_id)`);
+  db.run(`
+    create table if not exists ${LANE_SHARE_LINK_RIGHTS_TABLE} (
+      link_id text primary key,
+      lane_id text not null,
+      rights_json text not null,
+      created_at integer not null
+    )
+  `);
   db.run(`
     create table if not exists ${LANE_SHARE_GUEST_ITEMS_TABLE} (
       grant_id text not null,
@@ -96,6 +117,7 @@ type RightsRow = {
   updated_at: number;
   missing_since: number | null;
   created_by: string | null;
+  last_seen_at?: number | null;
 };
 
 export type LaneShareRightsRecord = {
@@ -109,6 +131,8 @@ export type LaneShareRightsRecord = {
   usage: { total: number; dayKey: string | null; dayCount: number };
   createdAt: number;
   updatedAt: number;
+  /** When a device of the guest last connected or left. Null: never connected. */
+  lastSeenAt: number | null;
 };
 
 export type LaneShareMessageClaim = { grantId: string; dayKey: string };
@@ -174,6 +198,7 @@ function toRecord(row: RightsRow): LaneShareRightsRecord {
     usage: { total: Number(row.total_count) || 0, dayKey: row.day_key, dayCount: Number(row.day_count) || 0 },
     createdAt: Number(row.created_at) || 0,
     updatedAt: Number(row.updated_at) || 0,
+    lastSeenAt: row.last_seen_at == null ? null : Number(row.last_seen_at) || null,
   };
 }
 
@@ -262,6 +287,48 @@ export function createLaneShareRightsStore(options: {
       const record = toRecord(row(args.grantId)!);
       cacheRecord(args.grantId, record);
       return record;
+    },
+
+    /** A device of the guest connected or left: the owner's "seen" time. */
+    touchSeen(grantId: string): void {
+      db.run(`update ${LANE_SHARE_RIGHTS_TABLE} set last_seen_at = ? where grant_id = ?`, [now(), grantId]);
+    },
+
+    /** The rights a one-use link gives, stored when the owner makes it. */
+    putLinkRights(args: { linkId: string; laneId: string; rights: LaneShareRights }): void {
+      const at = now();
+      db.run(`delete from ${LANE_SHARE_LINK_RIGHTS_TABLE} where created_at < ?`, [at - LANE_SHARE_LINK_RIGHTS_MAX_AGE_MS]);
+      db.run(
+        `insert into ${LANE_SHARE_LINK_RIGHTS_TABLE} (link_id, lane_id, rights_json, created_at) values (?, ?, ?, ?)
+         on conflict(link_id) do update set lane_id = excluded.lane_id, rights_json = excluded.rights_json`,
+        [args.linkId, args.laneId, JSON.stringify(parseLaneShareRights(args.rights)), at],
+      );
+    },
+
+    /**
+     * A grant made from a one-use link arrived: it gets that link's rights,
+     * once. Nothing when this machine holds no row for the link, a row of
+     * another lane, or rights for the grant already.
+     */
+    adoptLinkRights(args: { linkId: string; grantId: string; laneId: string; receiverEmail?: string | null }): LaneShareRightsRecord | null {
+      if (row(args.grantId)) return null;
+      const link = db.get<{ lane_id: string; rights_json: string; created_at: number }>(
+        `select lane_id, rights_json, created_at from ${LANE_SHARE_LINK_RIGHTS_TABLE} where link_id = ?`,
+        [args.linkId],
+      );
+      if (!link || link.lane_id !== args.laneId || now() - Number(link.created_at) > LANE_SHARE_LINK_RIGHTS_MAX_AGE_MS) return null;
+      db.run(`delete from ${LANE_SHARE_LINK_RIGHTS_TABLE} where link_id = ?`, [args.linkId]);
+      const at = now();
+      db.run(
+        `insert into ${LANE_SHARE_RIGHTS_TABLE} (grant_id, lane_id, receiver_email, rights_json, created_at, updated_at, created_by)
+         values (?, ?, ?, ?, ?, ?, 'person') on conflict(grant_id) do nothing`,
+        [args.grantId, args.laneId, args.receiverEmail ?? null, link.rights_json, at, at],
+      );
+      return toRecord(row(args.grantId)!);
+    },
+
+    deleteLinkRights(linkId: string): void {
+      db.run(`delete from ${LANE_SHARE_LINK_RIGHTS_TABLE} where link_id = ?`, [linkId]);
     },
 
     /** New rights for a share this host holds. Null when it holds none. */

@@ -1,4 +1,23 @@
 import type { LaneShareCliTyping, LaneShareCreatedBy, LaneShareRights, LaneShareRiskLevel } from "../laneShareRights";
+import type {
+  LaneShareGiverRequestView,
+  LaneShareLaneSettings,
+  LaneShareLinkKind,
+  LaneShareLinkView,
+  LaneShareLinkVisitResponse,
+  LaneShareRequestView,
+  LaneShareWakeResponse,
+} from "../../../../account-directory/src/laneShares/linksContract";
+
+export type {
+  LaneShareGiverRequestView,
+  LaneShareLaneSettings,
+  LaneShareLinkKind,
+  LaneShareLinkView,
+  LaneShareLinkVisitResponse,
+  LaneShareRequestView,
+  LaneShareWakeResponse,
+};
 
 /**
  * The owner's lane sharing contract between the renderer and the machine that
@@ -17,7 +36,15 @@ export type LaneShareAction =
   | "revoke"
   | "resendInvite"
   | "listReceived"
-  | "leave";
+  | "leave"
+  | "links"
+  | "createLink"
+  | "revokeLink"
+  | "listRequests"
+  | "approveRequest"
+  | "denyRequest"
+  | "laneSettings"
+  | "setLaneSettings";
 
 /** Usage counters of one share, on the host's clock. */
 export type LaneShareUsageView = {
@@ -80,6 +107,12 @@ export type LaneShareGivenEntry = {
    * runtime holds no rights for. Absent from an older host.
    */
   createdBy?: LaneShareCreatedBy | null;
+  /** A GitHub-bound invite: the login the owner picked. */
+  receiverGithubLogin?: string | null;
+  /** How the share was made: `email`, `github`, `link` (a one-use link) or `request` (an approved ask). */
+  origin?: string | null;
+  /** When a device of the guest last connected to or left this machine (host clock). Null: never here. */
+  lastSeenAt?: number | null;
 };
 
 export type LaneShareListArgs = {
@@ -99,7 +132,10 @@ export type LaneShareListResult = {
 
 export type LaneShareCreateArgs = {
   laneId: string;
-  receiverEmail: string;
+  /** An address, or leave it empty and name `receiverGithub`. */
+  receiverEmail?: string;
+  /** An invite bound to a GitHub account (a repository collaborator): its numeric id and login. */
+  receiverGithub?: { id: string; login: string };
   rights: LaneShareRights;
   endsAt?: number | null;
   confirmHighRisk?: boolean;
@@ -250,6 +286,46 @@ export type LaneShareGuestBridge = {
   accept: (args: { grantId: string }) => Promise<LaneShareAcceptResult>;
   leave: (args: { grantId: string }) => Promise<LaneShareLeaveResult>;
   connect: (args: { grantId: string; dpopThumbprint: string }) => Promise<LaneShareConnectTicket>;
+  /** What a share link is (`GET /lane-shares/links/:token`): no machine, no rights. */
+  openLink: (args: { token: string }) => Promise<LaneShareLinkVisitResponse>;
+  /** Ask to join through a knock link, or take a one-use link. */
+  joinLink: (args: { token: string; note?: string | null }) => Promise<LaneShareJoinLinkResult>;
+  /** Ask the owner: to join through an invite opened by another account, or (the guest) for more access. */
+  knock: (args: { grantId: string; wantedPreset?: string | null; note?: string | null }) => Promise<{ request: LaneShareRequestView }>;
+  /** This account's own asks, newest first. */
+  myRequests: () => Promise<LaneShareRequestView[]>;
+  withdrawRequest: (args: { requestId: string }) => Promise<{ request: LaneShareRequestView }>;
+  /** The owner's open requests on every computer (no computer needs to be online). */
+  givenRequests: () => Promise<LaneShareGiverRequestView[]>;
+  /** The guest: wake the lane's sleeping cloud computer, or ask the owner to. */
+  wake: (args: { grantId: string }) => Promise<LaneShareWakeResponse>;
+};
+
+export type LaneShareJoinLinkResult =
+  | { outcome: "requested"; request: LaneShareRequestView }
+  | { outcome: "joined"; grant: LaneShareReceivedEntry }
+  | { outcome: "already_shared"; grantId: string };
+
+/** A lane's share links on its machine (`lane_share.links`). */
+export type LaneShareLinksResult = {
+  knock: LaneShareLinkView | null;
+  once: LaneShareLinkView[];
+};
+
+/** `lane_share.createLink`: the link and the address to copy (a one-use link's is shown only here). */
+export type LaneShareCreateLinkResult = { link: LaneShareLinkView; url: string };
+
+/** `lane_share.listRequests`: open requests for this machine's lanes of this project. */
+export type LaneShareRequestsResult = { requests: LaneShareGiverRequestView[] };
+
+/** `lane_share.approveRequest`. */
+export type LaneShareApproveResult = {
+  request: LaneShareGiverRequestView;
+  /** The grant a join made or an upgrade changed. */
+  grantId: string | null;
+  risk: { level: LaneShareRiskLevel; reasons: string[] } | null;
+  /** A wake request's outcome. */
+  wake: string | null;
 };
 
 /** What the host pushes on its runtime event stream (`lane_share_event`). */
@@ -266,6 +342,12 @@ export type LaneShareEvent =
       type: "lane_share_changed";
       grantId: string | null;
       laneId: string | null;
+    }
+  | {
+      /** New or answered requests (join, more access, wake) for lanes of this machine. */
+      type: "lane_share_requests_changed";
+      laneId: string | null;
+      requestIds: string[];
     }
   | {
       /** A guest device connected to or left this machine. */

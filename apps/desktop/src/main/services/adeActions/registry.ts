@@ -890,6 +890,7 @@ function buildLaneShareDomainService(runtime: AdeRuntime): OpaqueService | null 
     create: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.create({
       laneId: args?.laneId,
       receiverEmail: args?.receiverEmail,
+      receiverGithub: args?.receiverGithub,
       rights: args?.rights,
       endsAt: args?.endsAt,
       confirmHighRisk: args?.confirmHighRisk,
@@ -909,6 +910,32 @@ function buildLaneShareDomainService(runtime: AdeRuntime): OpaqueService | null 
     resendInvite: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.resendInvite({ grantId: args?.grantId }, laneShareCallerOf(args))),
     listReceived: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.listReceived(laneShareCallerOf(args))),
     leave: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.leave({ grantId: args?.grantId }, laneShareCallerOf(args))),
+    // Share links and requests (`laneShareHostLinks.ts`). The host refuses an
+    // agent everything but the reads.
+    links: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.links({ laneId: args?.laneId })),
+    createLink: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.createLink({
+      laneId: args?.laneId,
+      kind: args?.kind,
+      preset: args?.preset,
+      endsAt: args?.endsAt,
+      reset: args?.reset,
+    }, laneShareCallerOf(args))),
+    revokeLink: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.revokeLink({ linkId: args?.linkId }, laneShareCallerOf(args))),
+    listRequests: () => withLaneShareErrorCode(() => service.listRequests()),
+    approveRequest: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.approveRequest({
+      requestId: args?.requestId,
+      rights: args?.rights,
+      preset: args?.preset,
+      endsAt: args?.endsAt,
+      confirmHighRisk: args?.confirmHighRisk,
+    }, laneShareCallerOf(args))),
+    denyRequest: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.denyRequest({ requestId: args?.requestId }, laneShareCallerOf(args))),
+    laneSettings: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.laneSettings({ laneId: args?.laneId })),
+    setLaneSettings: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.setLaneSettings({
+      laneId: args?.laneId,
+      guestWake: args?.guestWake,
+      guestWakeMinutes: args?.guestWakeMinutes,
+    }, laneShareCallerOf(args))),
     ...buildLaneShareMoveActions(sync),
   };
 }

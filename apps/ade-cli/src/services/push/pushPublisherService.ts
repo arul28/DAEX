@@ -102,6 +102,8 @@ export function resolvePushRelayStateFile(secretsDir: string): string {
 }
 /** UNNotificationCategory id iOS binds Approve/Deny actions to. */
 export const APPROVAL_NOTIFICATION_CATEGORY = "ADE_APPROVAL";
+/** A lane share request's push: Approve (at the asked access) / Deny on the lock screen (`ADEAppDelegate`). */
+export const LANE_SHARE_REQUEST_NOTIFICATION_CATEGORY = "ADE_LANE_SHARE_REQUEST";
 
 /**
  * Does a tracked CLI exit code describe a user-chosen stop rather than a
@@ -2965,6 +2967,10 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       title: string;
       body: string | null;
       deepLink?: string | null;
+      /** Rides the payload so an actionable notification can act without opening the app. */
+      itemId?: string | null;
+      /** A registered iOS notification category (inline buttons), e.g. a lane share request's Approve/Deny. */
+      category?: string | null;
     }): void {
       const sessionId = notice.sessionId?.trim() || null;
       if (disposed || (!sessionId && !notice.deepLink)) return;
@@ -2975,8 +2981,10 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
         deepLink: notice.deepLink ?? `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://session/${sessionId}`,
         threadId: sessionId,
         phase: "terminal",
-        interruptionLevel: "active",
+        interruptionLevel: notice.category ? "time-sensitive" : "active",
         standalone: true,
+        ...(notice.itemId ? { itemId: notice.itemId } : {}),
+        ...(notice.category ? { category: notice.category } : {}),
       });
       scheduleFlush(true, false);
     },

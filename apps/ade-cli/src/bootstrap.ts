@@ -424,7 +424,7 @@ import type { AccountVaultStore } from "./services/account/accountVaultStore";
 import { MCP_SECRET_VAULT_KIND } from "../../desktop/src/shared/mcpRegistry";
 import { setTrackedCliRegistrySecretReader } from "../../desktop/src/main/services/mcp/trackedCliUserMcp";
 import { createMcpRegistryAuthTokenResolver } from "../../desktop/src/main/services/mcp/mcpRegistryService";
-import { getSharedPushPublisherService, resolvePushRelayStateFile, type PushPrNotification, type PushPublisherDeps, type PushPublisherService } from "./services/push/pushPublisherService";
+import { getSharedPushPublisherService, LANE_SHARE_REQUEST_NOTIFICATION_CATEGORY, resolvePushRelayStateFile, type PushPrNotification, type PushPublisherDeps, type PushPublisherService } from "./services/push/pushPublisherService";
 import type { createFileService } from "../../desktop/src/main/services/files/fileService";
 import type { AppNavigationRequest, AppNavigationResult, PortLease, SyncRoleSnapshot, PrSummary } from "../../desktop/src/shared/types";
 import type { PrEventPayload } from "../../desktop/src/shared/types/prs";
@@ -5648,6 +5648,24 @@ export async function createAdeRuntime(args: {
         onRemoteFileWrite: syncRuntimeOptions.onRemoteFileWrite,
         onRemoteUse: syncRuntimeOptions.onRemoteUse,
         onLaneShareEvent: (event) => pushEvent("runtime", { type: "lane_share_event", event }),
+        // A request for a lane of this machine: the phone's push with Approve/Deny.
+        // Names come from the account directory (Clerk), never the requester's note.
+        notifyLaneShareRequest: (request) => {
+          const who = request.requesterLabel?.trim() || request.requesterGithubLogin?.trim() || "Someone";
+          const lane = request.laneLabel?.trim() || "a lane";
+          const title = request.kind === "wake"
+            ? `${who} asks you to wake your cloud computer`
+            : request.kind === "upgrade" ? `${who} asks for more access` : `${who} asks to join ${lane}`;
+          pushPublisherForPtySignals?.handleSessionNotice({
+            sessionId: null,
+            dedupeKey: `lane-share-request:${request.id}`,
+            title,
+            body: request.kind === "join" ? "Approve or deny it." : lane,
+            deepLink: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://lane-share-request/${request.id}`,
+            itemId: request.id,
+            category: LANE_SHARE_REQUEST_NOTIFICATION_CATEGORY,
+          });
+        },
         rosterProvider: syncRuntimeOptions.rosterProvider,
         foreignChatProvider: syncRuntimeOptions.foreignChatProvider,
         personalChatScope: syncRuntimeOptions.personalChatScope,

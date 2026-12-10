@@ -1,3 +1,4 @@
+import type { LaneShareGiverRequestView } from "../../../../desktop/src/shared/types/laneShare";
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
 import type { SessionToolUseRecord } from "../../../../desktop/src/main/services/sessions/sessionToolUseRecord";
 import fs from "node:fs";
@@ -277,6 +278,8 @@ type SyncServiceArgs = {
   onRemoteUse?: (use: { action: string; args: unknown } | "terminal_input") => void;
   /** Lane sharing events for the owner's app (a guest turn still running after a revoke). */
   onLaneShareEvent?: (event: LaneShareHostEvent) => void;
+  /** A new request (join, more access, wake) for a lane this machine holds: the phone's push. */
+  notifyLaneShareRequest?: (request: LaneShareGiverRequestView) => void;
   rosterProvider?: SyncRosterProvider;
   foreignChatProvider?: SyncForeignChatTranscriptResolver;
   remoteCommandExecutor?: SyncHostRemoteCommandExecutor;
@@ -756,6 +759,8 @@ export function createSyncService(args: SyncServiceArgs) {
     getProjectLabel: () => path.basename(args.projectRoot) || null,
     getLaneLabel: (laneId) => args.laneService.findLaneIdentity(laneId)?.name ?? null,
     refreshGrants: () => laneShareGrants.refresh(),
+    subscribeGrants: (listener) => laneShareGrants.subscribe(listener),
+    notifyRequest: args.notifyLaneShareRequest,
     onEvent: (event) => args.onLaneShareEvent?.(event),
     agentRate: brainLaneShareAgentRate,
     readDefaultRights: () => {
@@ -1389,7 +1394,17 @@ export function createSyncService(args: SyncServiceArgs) {
     getLaneShareRepoKey: readLaneShareRepoKey,
     isLaneShareRepoKey,
     laneShareMoves,
-    onLaneShareEvent: args.onLaneShareEvent,
+    onLaneShareEvent: (event) => {
+      // The owner's "seen" time: a guest device connected or left.
+      if (event.type === "lane_share_presence_changed") {
+        try {
+          laneShareRights.touchSeen(event.grantId);
+        } catch {
+          // A "seen" time is display only.
+        }
+      }
+      args.onLaneShareEvent?.(event);
+    },
     getAccountAttestationConfig: args.getAccountAttestationConfig ?? (() =>
       getSharedAccountAttestationConfig({ projectRoots: () => [args.projectRoot] })),
     runtimeNameStore,

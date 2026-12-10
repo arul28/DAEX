@@ -9648,6 +9648,40 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
     }, "person")));
   register("laneShare.resendInvite", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
     await laneShareCall((service) => service.resendInvite({ grantId: payload.grantId }, "person")));
+  // Share links and requests: the phone's Copy link, its Requests list and the
+  // Approve/Deny of a request push. An approve stores the rights on this
+  // machine first, so it works only while this computer is online.
+  register("laneShare.links", { viewerAllowed: true }, async (payload) =>
+    await laneShareCall((service) => service.links({ laneId: payload.laneId })));
+  register("laneShare.createLink", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
+    await laneShareCall((service) => service.createLink({
+      laneId: payload.laneId,
+      kind: payload.kind,
+      preset: payload.preset,
+      endsAt: payload.endsAt,
+      reset: payload.reset,
+    }, "person")));
+  register("laneShare.revokeLink", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
+    await laneShareCall((service) => service.revokeLink({ linkId: payload.linkId }, "person")));
+  register("laneShare.listRequests", { viewerAllowed: true }, async () =>
+    await laneShareCall((service) => service.listRequests()));
+  register("laneShare.approveRequest", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
+    await laneShareCall((service) => service.approveRequest({
+      requestId: payload.requestId,
+      preset: payload.preset,
+      endsAt: payload.endsAt,
+      confirmHighRisk: payload.confirmHighRisk,
+    }, "person")));
+  register("laneShare.denyRequest", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
+    await laneShareCall((service) => service.denyRequest({ requestId: payload.requestId }, "person")));
+  register("laneShare.laneSettings", { viewerAllowed: true }, async (payload) =>
+    await laneShareCall((service) => service.laneSettings({ laneId: payload.laneId })));
+  register("laneShare.setLaneSettings", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
+    await laneShareCall((service) => service.setLaneSettings({
+      laneId: payload.laneId,
+      guestWake: payload.guestWake,
+      guestWakeMinutes: payload.guestWakeMinutes,
+    }, "person")));
 
   register("account.getMachineInventory", { viewerAllowed: true }, async (payload) => {
     const machineKey = asTrimmedString(payload.machineKey);

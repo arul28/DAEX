@@ -26,7 +26,7 @@ import {
 } from "./crsqlExport";
 import { stripCrrUnsupportedTableConstraints } from "./sqliteDdl";
 import { noteDbClosed, noteDbOpened, noteDbWrite } from "./dbActivity";
-import { ensureLaneShareRightsSchema, LANE_SHARE_GUEST_ITEMS_TABLE, LANE_SHARE_RIGHTS_TABLE } from "../lanes/laneShareRightsStore";
+import { ensureLaneShareRightsSchema, LANE_SHARE_GUEST_ITEMS_TABLE, LANE_SHARE_LINK_RIGHTS_TABLE, LANE_SHARE_RIGHTS_TABLE } from "../lanes/laneShareRightsStore";
 import {
   EVENT_LOG_RETENTION_DAYS,
   INGRESS_EVENT_RETENTION_MS,
@@ -1464,6 +1464,7 @@ const LOCAL_ONLY_CRR_EXCLUDED_TABLES = new Set([
   // would let another replica widen what a guest may do.
   LANE_SHARE_RIGHTS_TABLE,
   LANE_SHARE_GUEST_ITEMS_TABLE,
+  LANE_SHARE_LINK_RIGHTS_TABLE,
   // Compact local interaction ledger used by Stats. Phones and browsers read
   // its aggregation over the runtime command surface; shipping every raw click
   // as a CRR row would add sync churn without giving controllers useful data.

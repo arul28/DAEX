@@ -69,6 +69,8 @@ export type LaneShareHostGrantRecord = {
   /** When the grant was made (directory clock). Null from a directory older than this field. */
   createdAt: number | null;
   acceptedAt: number | null;
+  /** A grant claimed through a one-use link: the link's id. Its rights come from what this machine stored for the link. */
+  linkId?: string | null;
 };
 
 export type LaneShareGrantSnapshot = {
@@ -189,6 +191,7 @@ function parseGrant(value: unknown): LaneShareHostGrantRecord | null {
     receiverName: state === "active" && typeof record.receiverName === "string" ? laneShareDisplayName(record.receiverName) : null,
     createdAt: time(record.createdAt),
     acceptedAt: state === "active" ? time(record.acceptedAt) : null,
+    linkId: record.origin === "link" && typeof record.linkId === "string" && /^lk_[0-9a-f]{32}$/.test(record.linkId) ? record.linkId : null,
   };
 }
 
@@ -270,7 +273,7 @@ export function resolveLaneShareDirectoryBase(access: Pick<LaneShareDirectoryAcc
 export async function sendLaneShareDirectoryRequest(
   access: LaneShareDirectoryAccess,
   baseUrl: string,
-  request: { method: "GET" | "POST" | "PATCH"; path: string; body?: Record<string, unknown> },
+  request: { method: "GET" | "POST" | "PATCH" | "PUT"; path: string; body?: Record<string, unknown> },
 ): Promise<{ status: number; body: unknown }> {
   let token: string | null;
   try {
