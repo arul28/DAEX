@@ -75,7 +75,7 @@ const { registerHomeWidgetsIpc, getNowPlayingService } = await import("./registe
 const { createNowPlayingService } = await import("./nowPlayingService");
 const { createBrowserMediaSessions } = await import("./browserMediaSessions");
 
-const TRUSTED_URL = "file:///C:/Program%20Files/ADE/resources/app.asar/dist/renderer/index.html";
+const TRUSTED_URL = "daex-ui://app/index.html";
 
 /** A renderer: in an ADE window loading ADE's renderer, or not. */
 function sender(id: number, options: { url?: string; window?: boolean } = {}) {
