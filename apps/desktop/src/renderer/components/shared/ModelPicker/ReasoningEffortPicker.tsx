@@ -631,13 +631,13 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
       >
             <div
               data-copilot-fusion-picker-content="true"
-              className={cn("ade-reasoning-effort-content w-[288px]", PICKER_BOX_CLASS)}
+              className={cn("ade-reasoning-effort-content", PICKER_BOX_CLASS, messageActions?.items.length ? "w-[328px]" : "w-[288px]")}
               role="radiogroup"
               aria-label="Copilot Fusion profile"
               style={{ "--reasoning-fill-rgb": copilotTone.rgb } as React.CSSProperties}
             >
               <div className="flex items-center justify-between gap-3 px-1 pb-2.5 pt-0.5">
-                <div className="flex min-w-0 items-center gap-2 font-sans text-[12px] leading-none text-muted-fg/72">
+                <div className="flex min-w-0 items-center gap-2 whitespace-nowrap font-sans text-[12px] leading-none text-muted-fg/72">
                   <EffortMeter tiers={optionTiers} activeIndex={selectedIndex} color={copilotTone.color} />
                   <span>Copilot Fusion</span>
                   <span className="font-semibold" style={{ color: toneText(copilotTone.color) }}>{selectedLabel}</span>
