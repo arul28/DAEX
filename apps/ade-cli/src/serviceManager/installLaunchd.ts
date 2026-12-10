@@ -657,7 +657,7 @@ export async function installLaunchdService(
   if (!plistUnchanged) {
     fs.writeFileSync(servicePath, plist, "utf8");
   }
-  const reapStaleSiblings = async (): Promise<void> => {
+  const reapStaleSiblings = async (extraExcludePids: readonly number[] = []): Promise<void> => {
     // Scanned again rather than reusing the list above: a POSIX kill has no
     // identity check, and a pid from before the stops may name another process
     // by now. A failed scan is not "nothing to reap"; on macOS `ps` is part of
@@ -665,7 +665,10 @@ export async function installLaunchdService(
     // install cannot repair. Reaping nothing preserves the pre-existing behaviour.
     // This scan ran after the refusal, so a brain it finds that the refusal did
     // not see (the first scan failed, or the brain started since) is checked here.
-    const staleScan = listStaleChannelServePids(run, staleMatch, "darwin");
+    const scanMatch = extraExcludePids.length > 0
+      ? { ...staleMatch, excludePids: [...staleMatch.excludePids, ...extraExcludePids] }
+      : staleMatch;
+    const staleScan = listStaleChannelServePids(run, scanMatch, "darwin");
     const reapable = withoutOwnAncestors(staleScan.ok ? staleScan.pids : [], {
       env,
       run,
@@ -688,17 +691,19 @@ export async function installLaunchdService(
     // 1. Stop the previous service child gracefully FIRST (`SIGTERM` -> grace
     //    -> `SIGKILL`) so an active Brain runs its planned-stop hook (chat
     //    recovery / DB flush) and a wedged child cannot keep the socket hostage.
-    // 2. Reap any stale siblings.
+    // 2. Check whether launchd KeepAlive already spawned a distinct replacement
+    //    PID BEFORE reaping stale siblings so we exclude that replacement PID
+    //    from the stale scan instead of killing it again.
     // 3. If launchd KeepAlive did not already spawn a distinct replacement PID
     //    (e.g. launchd is holding its 10s `ThrottleInterval` cooldown or the
     //    job was stopped), call `launchctl kickstart -k` to bypass the cooldown
     //    immediately without unload/bootstrap churn.
     await terminatePidGracefullyAsync(loaded.pid ?? null, launchdTerminateDeps(deps.terminateDeps, socketPath));
-    await reapStaleSiblings();
     const afterStop = getLoadedLaunchdState(run);
     const alreadyRespawned = afterStop?.running === true
       && afterStop.pid != null
       && afterStop.pid !== loaded.pid;
+    await reapStaleSiblings(alreadyRespawned && afterStop.pid != null ? [afterStop.pid] : []);
     if (alreadyRespawned) {
       usedFastKickstartRestart = true;
     } else {
