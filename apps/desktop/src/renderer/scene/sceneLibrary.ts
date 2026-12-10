@@ -35,29 +35,23 @@ export type BundledScene = {
 export type SceneCopy = { src: string; width: number; height: number };
 
 function scene(file: string, name: string, width: number, height: number, position = "50% 50%"): BundledScene {
-  return { id: `ade:${file}`, name, src: `./scenes/${file}.jpg`, thumb: `./scenes/thumbs/${file}.jpg`, position, width, height };
+  return { id: `ade:${file}`, name, src: `./scenes/${file}.webp`, thumb: `./scenes/thumbs/${file}.webp`, position, width, height };
 }
 
 /**
- * The copies of a 16:10 picture, each the smallest that covers a group of
- * common screens without stretching (device pixels):
- * - 1920×1200: 1080p and 1920×1200 screens.
- * - 2560×1600: 1440p screens, and 2560×1600 laptops.
- * - 3200×2000: MacBook Air 13" and 15" (2560×1664, 2880×1864) and MacBook
- *   Pro 14" (3024×1964). 3072×1920 would miss the 14" by 44 rows.
- * Larger screens (MacBook Pro 16", 4K, 5K) load the full 3840×2400 file.
+ * The smaller copy of a 16:10 picture for 1080p / 1920×1200 screens (device
+ * pixels). Larger screens (1440p, Retina laptops, 4K, 5K) load the full
+ * 3840×2400 WebP master.
  */
 const STANDARD_COPY_SIZES = [
   [1920, 1200],
-  [2560, 1600],
-  [3200, 2000],
 ] as const;
 
 function withCopies(picture: BundledScene): BundledScene {
   const file = picture.id.slice("ade:".length);
   return {
     ...picture,
-    copies: STANDARD_COPY_SIZES.map(([width, height]) => ({ src: `./scenes/${width}/${file}.jpg`, width, height })),
+    copies: STANDARD_COPY_SIZES.map(([width, height]) => ({ src: `./scenes/${width}/${file}.webp`, width, height })),
   };
 }
 
