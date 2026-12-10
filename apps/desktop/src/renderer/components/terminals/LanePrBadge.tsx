@@ -49,6 +49,19 @@ function reviewStatusLabel(status: PrSummary["reviewStatus"]): string {
   }
 }
 
+const BADGE_TRIGGER_CLASS =
+  "-mr-1 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-[11px] font-medium leading-none text-muted-fg/75 transition-colors hover:bg-fg/[0.08] hover:text-fg";
+
+function handleActivateKeyDown(
+  event: React.KeyboardEvent,
+  onActivate: (event: React.SyntheticEvent) => void,
+) {
+  if (event.key === "Enter" || event.key === " ") {
+    event.preventDefault();
+    onActivate(event);
+  }
+}
+
 function PrStateGlyph({
   state,
   color,
@@ -62,6 +75,28 @@ function PrStateGlyph({
   return <Icon size={size} weight="bold" className="shrink-0" style={{ color }} aria-hidden />;
 }
 
+function PrBadgeContent({
+  pr,
+  iconColor,
+  labelColor,
+  trailing,
+}: {
+  pr: PrSummary;
+  iconColor: string;
+  labelColor: string;
+  trailing?: React.ReactNode;
+}) {
+  return (
+    <>
+      <PrStateGlyph state={pr.state} color={iconColor} />
+      <span className="tabular-nums">#{pr.githubPrNumber}</span>
+      <GitHubStackBadge stack={pr.stack} compact bare />
+      <span style={{ color: labelColor }}>{lanePrStateLabel(pr.state)}</span>
+      {trailing}
+    </>
+  );
+}
+
 /**
  * Compact lane PR indicator. Bare icon + number + status at the same 11px
  * scale as the row's live status label so all right-aligned row metadata shares
@@ -70,7 +105,7 @@ function PrStateGlyph({
  */
 export function LanePrBadge({
   pr,
-  prs = [pr],
+  prs,
   onOpen,
   onOpenPill,
   onOpenList,
@@ -80,14 +115,14 @@ export function LanePrBadge({
   /** A PR row in the hover list. Opens the PRs tab. */
   onOpen: (pr: PrSummary) => void;
   /**
-   * The pill itself. Opens the PR in a chat's PR tool when the caller has a
-   * chat to open it in; falls back to `onOpen` otherwise.
+   * The primary PR trigger. Opens the PR in a chat's PR tool when the caller
+   * has a chat to open it in; falls back to `onOpen` otherwise.
    */
   onOpenPill?: (pr: PrSummary) => void;
   /** Opens the PRs tab with this lane selected. The hover list's last row. */
   onOpenList?: () => void;
 }) {
-  const allPrs = prs.length > 0 ? prs : [pr];
+  const allPrs = prs && prs.length > 0 ? prs : [pr];
   const primaryPr = pickPrimaryPr(allPrs) ?? pr;
   const stackDescription = primaryPr.stack
     ? `, position ${primaryPr.stack.position} of ${primaryPr.stack.size} in GitHub Stack #${primaryPr.stack.number}`
@@ -107,26 +142,18 @@ export function LanePrBadge({
     const label = lanePrStateLabel(primaryPr.state);
     return (
       // Its own one-line tooltip, and the row's detail card stays away while
-      // the pointer is here: the chip opens the PR, not the chat.
-      <PaneTooltip label={`Open PR #${primaryPr.githubPrNumber}`} side="bottom">
+      // the pointer is here: this trigger opens the PR, not the chat.
+      <PaneTooltip label={`Open PR #${primaryPr.githubPrNumber}`} side="bottom" className="shrink-0">
       <span
         {...rowHoverSuppressProps}
         role="button"
         tabIndex={0}
         onClick={openPill}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            openPill(event);
-          }
-        }}
-        className="-mr-1 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-[11px] font-medium leading-none text-muted-fg/75 transition-colors hover:bg-fg/[0.08] hover:text-fg"
+        onKeyDown={(event) => handleActivateKeyDown(event, openPill)}
+        className={BADGE_TRIGGER_CLASS}
         aria-label={`Pull request #${primaryPr.githubPrNumber}, ${label}${stackDescription}`}
       >
-        <PrStateGlyph state={primaryPr.state} color={color} />
-        <span className="tabular-nums">#{primaryPr.githubPrNumber}</span>
-        <GitHubStackBadge stack={primaryPr.stack} compact bare />
-        <span style={{ color }}>{label}</span>
+        <PrBadgeContent pr={primaryPr} iconColor={color} labelColor={color} />
       </span>
       </PaneTooltip>
     );
@@ -158,12 +185,7 @@ export function LanePrBadge({
                 tabIndex={0}
                 className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.06]"
                 onClick={(event) => open(event, candidate)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    open(event, candidate);
-                  }
-                }}
+                onKeyDown={(event) => handleActivateKeyDown(event, (e) => open(e, candidate))}
                 title={prTitle(candidate)}
               >
                 <StatusDot color={lanePrAttentionColor(attention)} title={`${attention} attention`} />
@@ -200,13 +222,10 @@ export function LanePrBadge({
                 event.stopPropagation();
                 onOpenList?.();
               }}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  onOpenList?.();
-                }
-              }}
+              onKeyDown={(event) => handleActivateKeyDown(event, (e) => {
+                e.stopPropagation();
+                onOpenList?.();
+              })}
             >
               Show all in Pull requests
             </span>
@@ -218,21 +237,17 @@ export function LanePrBadge({
           role="button"
           tabIndex={0}
           onClick={openPill}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" || event.key === " ") {
-              event.preventDefault();
-              openPill(event);
-            }
-          }}
-          className="-mr-1 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-[11px] font-medium leading-none text-muted-fg/75 transition-colors hover:bg-fg/[0.08] hover:text-fg"
+          onKeyDown={(event) => handleActivateKeyDown(event, openPill)}
+          className={BADGE_TRIGGER_CLASS}
           aria-label={`${prTitle(primaryPr)}; ${allPrs.length - 1} other pull requests on this lane`}
           aria-haspopup="dialog"
         >
-          <PrStateGlyph state={primaryPr.state} color={aggregateColor} />
-          <span className="tabular-nums">#{primaryPr.githubPrNumber}</span>
-          <GitHubStackBadge stack={primaryPr.stack} compact bare />
-          <span style={{ color: lanePrStateColor(primaryPr.state) }}>{lanePrStateLabel(primaryPr.state)}</span>
-          <CaretDown size={8} weight="bold" className="shrink-0 opacity-60" aria-hidden data-testid="lane-pr-badge-caret" />
+          <PrBadgeContent
+            pr={primaryPr}
+            iconColor={aggregateColor}
+            labelColor={lanePrStateColor(primaryPr.state)}
+            trailing={<CaretDown size={8} weight="bold" className="shrink-0 opacity-60" aria-hidden data-testid="lane-pr-badge-caret" />}
+          />
         </span>
       </HoverCard>
     </span>

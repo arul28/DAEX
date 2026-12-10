@@ -123,7 +123,7 @@ export function SessionDevServerBadge({
         aria-label={title}
         title={title}
         disabled={disabled}
-        className="relative inline-flex shrink-0 items-center justify-center rounded-sm transition-opacity hover:opacity-100 disabled:opacity-40"
+        className="relative inline-flex shrink-0 items-center justify-center rounded-sm transition-opacity disabled:opacity-40"
         onClick={(event) => {
           event.preventDefault();
           event.stopPropagation();
@@ -153,8 +153,8 @@ export function SessionDevServerBadge({
         onContextMenu={keepFromRow}
         onDoubleClick={keepFromRow}
       >
-        {/* The globe's tooltip already says who started these; a heading is
-            only worth its row when the servers are on another machine. */}
+        {/* The server icon's tooltip already says who started these; a heading
+            is only worth its row when the servers are on another machine. */}
         {!runsOnTab ? <div className={MENU_LABEL_CLASS}>{`On ${machine}`}</div> : null}
         {servers.map((server) => {
           const label = devServerLabel(server);

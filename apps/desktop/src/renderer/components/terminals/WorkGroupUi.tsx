@@ -80,10 +80,6 @@ function subscribeActiveWorkGroupDrag(listener: () => void): () => void {
   };
 }
 
-function getNullServerSnapshot(): null {
-  return null;
-}
-
 function getHasDraggedGroupedSession(): boolean {
   return activeWorkGroupDrag?.currentGroupId != null;
 }
@@ -136,14 +132,6 @@ export function getActiveWorkGroupDrag(): ActiveWorkGroupDrag | null {
   return activeWorkGroupDrag;
 }
 
-export function useActiveWorkGroupDrag(): ActiveWorkGroupDrag | null {
-  return useSyncExternalStore(
-    subscribeActiveWorkGroupDrag,
-    getActiveWorkGroupDrag,
-    getNullServerSnapshot,
-  );
-}
-
 /** True only while a session or lane that already belongs to a group is being dragged. */
 export function useHasDraggedGroupedSession(): boolean {
   return useSyncExternalStore(
@@ -182,11 +170,14 @@ export function readWorkGroupDropPayload(dt: DataTransfer): ActiveWorkGroupDrag 
   if (laneRaw) {
     try {
       const parsed = JSON.parse(laneRaw) as WorkGroupLaneDragPayload;
-      if (Array.isArray(parsed?.sessionIds) && parsed.sessionIds.length > 0) {
-        return {
-          sessionIds: parsed.sessionIds.filter((id): id is string => typeof id === "string" && id.length > 0),
-          currentGroupId: parsed.currentGroupId ?? null,
-        };
+      if (Array.isArray(parsed?.sessionIds)) {
+        const sessionIds = parsed.sessionIds.filter((id): id is string => typeof id === "string" && id.length > 0);
+        if (sessionIds.length > 0) {
+          return {
+            sessionIds,
+            currentGroupId: parsed.currentGroupId ?? null,
+          };
+        }
       }
     } catch {
       // Ignore malformed external drag payload.

@@ -646,13 +646,6 @@ type SessionCardProps = {
     tone: "running" | "needs_you" | "done" | "muted";
     note?: string | null;
   }> | undefined;
-  /** Optional nested subagent summaries for the Living Brief canvas hover card. */
-  nestedSubagents?: ReadonlyArray<{
-    id: string;
-    title: string;
-    tone: "running" | "needs_you" | "done" | "muted";
-    note?: string | null;
-  }>;
   /** Quick triage callback offered inside the Living Brief hover card on clean merged PRs. */
   onQuickSettle?: () => void;
   /** Drop handler for grouping a dragged session/lane directly onto this row. */
@@ -752,7 +745,6 @@ function SessionCardInner({
   laneNote = null,
   laneNoteTitle = null,
   getNestedSubagents,
-  nestedSubagents,
   onQuickSettle,
   onWorkGroupDrop,
   activeProjectRoot,
@@ -1320,8 +1312,7 @@ function SessionCardInner({
   });
   if (lanePr) {
     /* Same two helpers `LanePrBadge` reads, so the state vocabulary and its
-       colour cannot drift between the badge and this row. The badge's own dot
-       is dropped: here the icon column already carries the state colour. */
+       colour cannot drift between the badge and this row. */
     hoverRows.push({
       id: "pr",
       icon: <GitPullRequest size={13} style={{ color: lanePrStateColor(lanePr.state) }} />,
@@ -1559,9 +1550,9 @@ function SessionCardInner({
     </span>
   ) : null;
   /* Draft / outbox marks sit in the same fixed-width glyph cluster as the grid
-     and machine marks: identity-adjacent state that never spends a status hue
-     and never competes with the status slot for the eye. Glyph-only, with the
-     sentence in the title and the hover card — the existing vocabulary. */
+     mark: identity-adjacent state that never spends a status hue and never
+     competes with the status slot for the eye. Glyph-only, with the sentence
+     in the title and the hover card — the existing vocabulary. */
   // A chat working toward a goal says so, in the same quiet glyph cluster.
   const activeGoal = session.activeGoal ?? null;
   const goalTitle = activeGoal ? sessionGoalTitle(activeGoal) : null;
@@ -2089,7 +2080,7 @@ function SessionCardInner({
           session,
           lane,
           primaryPr: lanePr,
-          nestedSubagents: getNestedSubagents ? getNestedSubagents() : nestedSubagents,
+          nestedSubagents: getNestedSubagents ? getNestedSubagents() : undefined,
           hasActiveWork: canonicalPhase === "running" || subagentBusy || Boolean(session.activePrWatch),
         });
         const hoverBrief: SessionHoverCardBrief = {
