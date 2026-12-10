@@ -1311,7 +1311,7 @@ export function parseRuntimeServiceManagerOutput(output: string): RuntimeService
     starting: record.starting === true,
     restarted: record.restarted === true,
     failureStep: typeof record.failureStep === "string" && record.failureStep.trim() ? record.failureStep.trim() : null,
-    kickstartMode,
+    ...(kickstartMode ? { kickstartMode } : {}),
   };
 }
 
