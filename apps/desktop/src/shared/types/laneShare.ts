@@ -36,6 +36,8 @@ export type LaneShareGivenEntry = {
   grantId: string;
   laneId: string;
   receiverEmail: string | null;
+  /** Display name captured by the directory when the guest accepts (or null while pending). */
+  receiverLabel?: string | null;
   /** `pending`, `active`, `revoked`, `left`, `expired`, `ended` (directory states). */
   state: string;
   endsAt: number | null;

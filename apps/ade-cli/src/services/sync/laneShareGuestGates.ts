@@ -17,6 +17,7 @@ import {
   laneShareRightsForHost,
   type LaneShareGuestPresence,
   type LaneShareGuestState,
+  type LaneShareRights,
 } from "../../../../desktop/src/shared/laneShareRights";
 import {
   evaluateLaneShareGuestCommand,
@@ -93,6 +94,47 @@ export type LaneShareGuestGatesDeps = LaneShareGuestSyncHostDeps & {
 /** How often a guest's counted messages refresh the owner's usage line at most. */
 const LANE_SHARE_USAGE_NOTICE_MS = 5_000;
 
+/** Outbound envelope types that can never contain owner-only consent cards. */
+const CARD_FREE_ENVELOPE_TYPES = new Set([
+  "heartbeat",
+  "terminal_data",
+  "terminal_snapshot",
+  "terminal_history",
+  "terminal_exit",
+  "terminal_input_ack",
+  "lane_share_guest_changed",
+  "file_response",
+]);
+
+/** Streamed `chat_event.event.type` leaves that can never wrap a consent card. */
+const CARD_FREE_CHAT_EVENT_TYPES = new Set([
+  "text",
+  "reasoning",
+  "done",
+  "status",
+  "token_usage",
+  "usage",
+]);
+
+function envelopeMayContainOwnerCard(type: string, payload: unknown): boolean {
+  if (CARD_FREE_ENVELOPE_TYPES.has(type)) return false;
+  if (type === "chat_event" && payload && typeof payload === "object") {
+    const eventType = (payload as { event?: { type?: unknown } }).event?.type;
+    if (typeof eventType === "string" && CARD_FREE_CHAT_EVENT_TYPES.has(eventType)) return false;
+  }
+  return true;
+}
+
+const allowedModelsCache = new WeakMap<LaneShareRights, ReadonlySet<string>>();
+function allowedModelsFor(rights: LaneShareRights): ReadonlySet<string> {
+  let cached = allowedModelsCache.get(rights);
+  if (!cached) {
+    cached = new Set(rights.run.models);
+    allowedModelsCache.set(rights, cached);
+  }
+  return cached;
+}
+
 export function createLaneShareGuestGates(deps: LaneShareGuestGatesDeps) {
   const {
     args,
@@ -153,12 +195,15 @@ export function createLaneShareGuestGates(deps: LaneShareGuestGatesDeps) {
     // switch off meanwhile gets no answer sent.
     if (type === "file_response" && !role.rights.tools.file) return blocked();
     const out = (value: TPayload) => {
-      const scrubbed = laneShareHideModels(
-        laneShareScrubOwnerOnlyCards(type === "file_response" ? laneShareScrubFileResponse(value) : value),
-        role.rights,
-      );
+      const fileScrubbed = type === "file_response" ? laneShareScrubFileResponse(value) : value;
+      const cardScrubbed = envelopeMayContainOwnerCard(type, fileScrubbed)
+        ? laneShareScrubOwnerOnlyCards(fileScrubbed)
+        : fileScrubbed;
+      const scrubbed = role.rights.privacy.hideModels
+        ? laneShareHideModels(cardScrubbed, role.rights, allowedModelsFor(role.rights))
+        : cardScrubbed;
       // The hello reply carries the id made for this share (`laneShareOpaqueHostId`).
-      return { payload: type === "hello_ok" ? scrubbed : laneShareHideMachines(scrubbed, role.rights) };
+      return { payload: type === "hello_ok" || !role.rights.privacy.hideMachines ? scrubbed : laneShareHideMachines(scrubbed, role.rights) };
     };
     const cutoff = laneShareHistoryCutoffFor(role);
     if (cutoff == null) return out(payload);
@@ -542,7 +587,7 @@ export function createLaneShareGuestGates(deps: LaneShareGuestGatesDeps) {
         dailyResetAt: usage?.dailyResetAt ?? null,
       },
       machine: hide ? null : { name: brain.deviceName, platform: String(brain.platform ?? "") },
-      cliTyping,
+      cliTyping: hide && !cliTyping.available ? { available: false, reason: "unavailable" } : cliTyping,
       present,
       move: args.laneShareMoves?.guestView({ grantId: role.grantId }) ?? null,
     };

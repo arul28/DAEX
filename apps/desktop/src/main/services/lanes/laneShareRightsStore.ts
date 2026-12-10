@@ -134,13 +134,25 @@ export type LaneShareLaneState = "active" | "archived" | "missing";
 
 export type LaneShareRightsStore = ReturnType<typeof createLaneShareRightsStore>;
 
+const PARSED_RIGHTS_CACHE_MAX = 128;
+const parsedRightsCache = new Map<string, LaneShareRights>();
+
 function readRights(json: string): LaneShareRights {
+  const cached = parsedRightsCache.get(json);
+  if (cached) return cached;
+  let parsed: LaneShareRights;
   try {
-    return parseLaneShareRights(JSON.parse(json));
+    parsed = parseLaneShareRights(JSON.parse(json));
   } catch {
     // Unreadable: every right off, never a guess.
-    return parseLaneShareRights(null);
+    parsed = parseLaneShareRights(null);
   }
+  if (parsedRightsCache.size >= PARSED_RIGHTS_CACHE_MAX) {
+    const oldest = parsedRightsCache.keys().next().value;
+    if (oldest !== undefined) parsedRightsCache.delete(oldest);
+  }
+  parsedRightsCache.set(json, parsed);
+  return parsed;
 }
 
 function toRecord(row: RightsRow): LaneShareRightsRecord {
@@ -165,9 +177,14 @@ export function createLaneShareRightsStore(options: {
   const { db } = options;
   const now = options.now ?? Date.now;
   const timeZone = options.timeZone;
+  const recordCache = new Map<string, LaneShareRightsRecord | null>();
 
   const row = (grantId: string): RightsRow | null =>
     db.get<RightsRow>(`select * from ${LANE_SHARE_RIGHTS_TABLE} where grant_id = ?`, [grantId]);
+
+  const invalidate = (grantId: string): void => {
+    recordCache.delete(grantId);
+  };
 
   /** The day the stored count belongs to at `atMs`: today, unless the clock went back past it. */
   const effectiveDay = (stored: RightsRow, atMs: number): { dayKey: string; dayCount: number } => {
@@ -188,8 +205,11 @@ export function createLaneShareRightsStore(options: {
 
   return {
     get(grantId: string): LaneShareRightsRecord | null {
+      if (recordCache.has(grantId)) return recordCache.get(grantId) ?? null;
       const found = row(grantId);
-      return found ? toRecord(found) : null;
+      const record = found ? toRecord(found) : null;
+      recordCache.set(grantId, record);
+      return record;
     },
 
     list(): LaneShareRightsRecord[] {
@@ -220,17 +240,24 @@ export function createLaneShareRightsStore(options: {
            updated_at = excluded.updated_at`,
         [args.grantId, args.laneId, args.receiverEmail ?? null, rightsJson, at, at, args.createdBy === "agent" ? "agent" : "person"],
       );
-      return toRecord(row(args.grantId)!);
+      const record = toRecord(row(args.grantId)!);
+      recordCache.set(args.grantId, record);
+      return record;
     },
 
     /** New rights for a share this host holds. Null when it holds none. */
     updateRights(grantId: string, rights: LaneShareRights): LaneShareRightsRecord | null {
-      if (!row(grantId)) return null;
+      if (!row(grantId)) {
+        invalidate(grantId);
+        return null;
+      }
       db.run(
         `update ${LANE_SHARE_RIGHTS_TABLE} set rights_json = ?, updated_at = ? where grant_id = ?`,
         [JSON.stringify(parseLaneShareRights(rights)), now(), grantId],
       );
-      return toRecord(row(grantId)!);
+      const record = toRecord(row(grantId)!);
+      recordCache.set(grantId, record);
+      return record;
     },
 
     /**
@@ -257,6 +284,7 @@ export function createLaneShareRightsStore(options: {
         if (at - Number(stored.missing_since) < LANE_SHARE_ORPHAN_ROW_MAX_AGE_MS) continue;
         db.run(`delete from ${LANE_SHARE_RIGHTS_TABLE} where grant_id = ?`, [stored.grant_id]);
         db.run(`delete from ${LANE_SHARE_GUEST_ITEMS_TABLE} where grant_id = ?`, [stored.grant_id]);
+        invalidate(stored.grant_id);
         removed.push(stored.grant_id);
       }
       return removed;
@@ -268,12 +296,14 @@ export function createLaneShareRightsStore(options: {
      */
     deleteRights(grantId: string): void {
       db.run(`delete from ${LANE_SHARE_RIGHTS_TABLE} where grant_id = ?`, [grantId]);
+      invalidate(grantId);
     },
 
     /** The share's row and everything recorded for it. */
     delete(grantId: string): void {
       db.run(`delete from ${LANE_SHARE_RIGHTS_TABLE} where grant_id = ?`, [grantId]);
       db.run(`delete from ${LANE_SHARE_GUEST_ITEMS_TABLE} where grant_id = ?`, [grantId]);
+      invalidate(grantId);
     },
 
     /** Records one item the guest of `grantId` wrote or queued. */
@@ -409,6 +439,7 @@ export function createLaneShareRightsStore(options: {
         `update ${LANE_SHARE_RIGHTS_TABLE} set total_count = ?, day_key = ?, day_count = ?, updated_at = ? where grant_id = ?`,
         [total + 1, day.dayKey, day.dayCount + 1, at, grantId],
       );
+      invalidate(grantId);
       return { ok: true, claim: { grantId, dayKey: day.dayKey } };
     },
 
@@ -424,6 +455,7 @@ export function createLaneShareRightsStore(options: {
         `update ${LANE_SHARE_RIGHTS_TABLE} set total_count = ?, day_count = ? where grant_id = ?`,
         [total, dayCount, claim.grantId],
       );
+      invalidate(claim.grantId);
     },
 
     /** Messages left and the next daily reset, for the guest's composer and the owner's list. */

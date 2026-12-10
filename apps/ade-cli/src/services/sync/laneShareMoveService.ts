@@ -563,7 +563,7 @@ export function createLaneShareMoveService(options: {
   const landLocally = async (
     record: MoveRecord,
     fromName: string | null,
-    shareBack: { receiverEmail: string; rights: LaneShareRights; endsAt: number | null } | null,
+    shareBack: { receiverEmail: string | null; rights: LaneShareRights; endsAt: number | null } | null,
   ): Promise<void> => {
     const payload = record.payload!;
     try {
@@ -656,10 +656,11 @@ export function createLaneShareMoveService(options: {
         return { grantId: null, note: `${failed} The share is not with the same person any more.` };
       }
       const receiverEmail = input.role === "giver" ? party.email : input.receiverEmail;
-      if (!receiverEmail) return { grantId: null, note: failed };
+      // The directory resolves the other party directly from `shareBackOf`,
+      // so `receiverEmail` is optional (still forwarded when available for older directories).
       const made = await share.create({
         laneId,
-        receiverEmail,
+        receiverEmail: receiverEmail ?? undefined,
         rights: input.rights,
         endsAt: input.endsAt,
         confirmHighRisk: true,
@@ -922,15 +923,15 @@ export function createLaneShareMoveService(options: {
     receiveLand(args: { moveId: unknown; grantId: unknown; fromName?: unknown; shareBack?: unknown }): { stage: LaneShareMoveStage } {
       const record = localDestination(args.moveId, args.grantId);
       if (!record.payload) throw new LaneShareMoveError("lane_share_move_no_consent", "This move has not started on this computer.");
-      let shareBack: { receiverEmail: string; rights: LaneShareRights; endsAt: number | null } | null = null;
+      let shareBack: { receiverEmail: string | null; rights: LaneShareRights; endsAt: number | null } | null = null;
       if (args.shareBack && typeof args.shareBack === "object") {
         const raw = args.shareBack as { receiverEmail?: unknown; rights?: unknown; confirmHighRisk?: unknown; endsAt?: unknown };
         const email = typeof raw.receiverEmail === "string" ? raw.receiverEmail.trim() : "";
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 320) {
+        if (email && (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 320)) {
           throw new LaneShareMoveError("invalid_args", "The share back address is not valid.");
         }
         shareBack = {
-          receiverEmail: email,
+          receiverEmail: email || null,
           rights: checkedShareBackRights(raw.rights, raw.confirmHighRisk),
           endsAt: cleanEndsAt(raw.endsAt, now()),
         };

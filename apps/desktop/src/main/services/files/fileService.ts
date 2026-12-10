@@ -407,9 +407,10 @@ async function runGitCheckIgnoreBatch(args: {
   paths: string[];
   timeoutMs?: number;
   submodulesLeft?: number;
+  noIndex?: boolean;
 }): Promise<Set<string> | null> {
   if (args.paths.length === 0) return new Set<string>();
-  const result = await runGit(["check-ignore", "--stdin"], {
+  const result = await runGit(["check-ignore", ...(args.noIndex ? ["--no-index"] : []), "--stdin"], {
     cwd: args.cwd,
     timeoutMs: args.timeoutMs ?? 7_000,
     stdin: `${args.paths.join("\n")}\n`,
@@ -1124,6 +1125,23 @@ export function createFileService({
     if (!ignored || [...candidates].some((rel) => ignored.has(normalizeRelative(rel)))) refuse();
   };
 
+  /**
+   * Filters search/quick-open results for a lane-sharing guest (`refuseIgnored`):
+   * drops `.ade/` paths and asks git fresh so tracked-but-gitignored files
+   * (returned by `git grep`) never leak. Fails closed if git cannot answer.
+   */
+  const filterSharedVisibleItems = async <T extends { path: string }>(rootPath: string, items: T[]): Promise<T[]> => {
+    const nonAde = items.filter((item) => {
+      const rel = normalizeRelative(item.path);
+      return Boolean(rel) && !isAdeDirName(rel.split("/")[0] ?? "");
+    });
+    if (nonAde.length === 0) return [];
+    const uniquePaths = [...new Set(nonAde.map((item) => normalizeRelative(item.path)))];
+    const ignored = await runGitCheckIgnoreBatch({ cwd: rootPath, paths: uniquePaths, noIndex: true });
+    if (!ignored) return [];
+    return nonAde.filter((item) => !ignored.has(normalizeRelative(item.path)));
+  };
+
   const isIgnoredPath = async (rootPath: string, relPath: string, includeIgnored: boolean): Promise<boolean> => {
     const normalized = normalizeRelative(relPath);
     if (!normalized) return false;
@@ -1801,16 +1819,17 @@ export function createFileService({
       const query = args.query.trim();
       const limit = typeof args.limit === "number" ? Math.max(1, Math.min(500, args.limit)) : 120;
       if (args.refreshIndex) indexService.invalidateWorkspace(args.workspaceId);
-      return await indexService.quickOpen({
+      const items = await indexService.quickOpen({
         workspaceId: args.workspaceId,
         rootPath: workspace.rootPath,
         query,
         limit,
-        includeIgnored: Boolean(args.includeIgnored),
+        includeIgnored: args.refuseIgnored ? false : Boolean(args.includeIgnored),
         allowComposerPrefixFallback: Boolean(args.allowComposerPrefixFallback),
         includeDirectories: Boolean(args.includeDirectories),
         ...indexIgnoreOptions(workspace.rootPath),
       });
+      return args.refuseIgnored ? await filterSharedVisibleItems(workspace.rootPath, items) : items;
     },
 
     /**
@@ -1852,14 +1871,15 @@ export function createFileService({
       const query = args.query.trim();
       if (!query) return [];
       const limit = typeof args.limit === "number" ? Math.max(1, Math.min(5000, args.limit)) : 250;
-      return await indexService.searchText({
+      const matches = await indexService.searchText({
         workspaceId: args.workspaceId,
         rootPath: workspace.rootPath,
         query,
         limit,
-        includeIgnored: Boolean(args.includeIgnored),
+        includeIgnored: args.refuseIgnored ? false : Boolean(args.includeIgnored),
         ...indexIgnoreOptions(workspace.rootPath),
       });
+      return args.refuseIgnored ? await filterSharedVisibleItems(workspace.rootPath, matches) : matches;
     },
 
     releaseIdleCaches,

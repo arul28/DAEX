@@ -36,6 +36,8 @@ export type LaneShareEnv = CallerTokenEnv & ClerkAccountEnv & CloudEmailEnv & {
   DB: D1Database;
   WEB_CLIENT_ORIGIN?: string;
   WEB_CLIENT_EXTRA_ORIGINS?: string;
+  /** Shared secret with `ade-tunnel-relay` for sealing opaque `/guest/<token>` relay URLs. */
+  GUEST_RELAY_ADMISSION_SECRET?: string;
 };
 
 export const PREFIX = LANE_SHARE_PATHS.root;
@@ -136,8 +138,9 @@ function commonView(row: ShareRow, now: number) {
 export function giverView(row: ShareRow, now: number): LaneShareGiverView {
   return {
     ...commonView(row, now),
-    receiverEmail: row.receiver_email,
+    receiverEmail: row.receiver_email.startsWith("account:") ? "" : row.receiver_email,
     receiverUserId: row.receiver_user_id,
+    receiverLabel: row.receiver_label,
     machineKey: row.machine_key,
     updatedAt: row.updated_at,
     link: laneShareInviteLink(row.id),
@@ -300,12 +303,82 @@ export const recipientSubject = async (email: string) => `to:${(await sha256Hex(
 /** One account's Clerk reads in one UTC hour, kept in the day's budget table. */
 const clerkSubject = (userId: string, now: number) => `clerk:${new Date(now).toISOString().slice(11, 13)}:${userId}`;
 
+/** Default TTL for cached Clerk verified emails / display name in D1 (invalidated immediately by `user.updated` webhook). */
+export const LANE_SHARE_CLERK_CACHE_TTL_MS = 5 * 60_000;
+/** Tighter TTL for invite open/accept paths; a cache miss on `isInvitee` still retries live once. */
+export const LANE_SHARE_CLERK_VERIFY_TTL_MS = 60_000;
+
+export async function upsertClerkAccountCache(
+  db: D1Database,
+  userId: string,
+  account: ClerkAccount,
+  now: number = Date.now(),
+): Promise<void> {
+  try {
+    await db.prepare(`
+      insert into lane_share_clerk_cache (user_id, verified_emails_json, display_name, updated_at)
+      values (?, ?, ?, ?)
+      on conflict(user_id) do update set
+        verified_emails_json = excluded.verified_emails_json,
+        display_name = excluded.display_name,
+        updated_at = excluded.updated_at
+    `).bind(userId, JSON.stringify(account.verifiedEmails), account.displayName, now).run();
+  } catch {
+    // Migration 0113 may not be present in older test DBs; live fallback still works.
+  }
+}
+
+export async function deleteClerkAccountCache(db: D1Database, userId: string): Promise<void> {
+  try {
+    await db.prepare("delete from lane_share_clerk_cache where user_id = ?").bind(userId).run();
+  } catch {
+    // Best-effort cleanup when migration 0113 is absent.
+  }
+}
+
+async function readClerkAccountCache(
+  db: D1Database,
+  userId: string,
+  now: number,
+  maxAgeMs: number,
+): Promise<ClerkAccount | null> {
+  if (maxAgeMs <= 0) return null;
+  try {
+    const row = await db.prepare(
+      "select verified_emails_json, display_name, updated_at from lane_share_clerk_cache where user_id = ?",
+    ).bind(userId).first<{ verified_emails_json: string; display_name: string | null; updated_at: number }>();
+    if (!row || now - row.updated_at > maxAgeMs) return null;
+    const emails = JSON.parse(row.verified_emails_json) as unknown;
+    if (!Array.isArray(emails) || !emails.every((entry) => typeof entry === "string")) return null;
+    return { verifiedEmails: emails, displayName: row.display_name ?? null };
+  } catch {
+    return null;
+  }
+}
+
+/** Extracts verified emails and display name from a Clerk user webhook payload. */
+export function clerkAccountFromUserData(data: Record<string, unknown> | undefined): ClerkAccount | null {
+  if (!data || !Array.isArray(data.email_addresses)) return null;
+  const verifiedEmails: string[] = [];
+  for (const entry of data.email_addresses as unknown[]) {
+    const address = entry && typeof entry === "object" ? entry as Record<string, unknown> : null;
+    const verification = address?.verification && typeof address.verification === "object"
+      ? address.verification as Record<string, unknown>
+      : null;
+    if (typeof address?.email_address === "string" && verification?.status === "verified") {
+      verifiedEmails.push(normalizeEmail(address.email_address));
+    }
+  }
+  const name = [data.first_name, data.last_name].filter((part): part is string => typeof part === "string" && part.trim() !== "").join(" ");
+  const displayName = name || (typeof data.username === "string" && data.username.trim() ? data.username : null);
+  return { verifiedEmails, displayName };
+}
+
 /**
- * `clerkAccount` behind a per-account hourly budget, so one account cannot
- * spend the Worker's Clerk Backend API allowance. `"over_budget"` when the
- * budget is spent (the caller answers 429), null when Clerk could not be
- * asked. The claim does not depend on the row, so a 429 says nothing about
- * whether an id exists.
+ * `clerkAccount` behind a D1 cache (updated by Clerk `user.updated` webhooks)
+ * and a per-account hourly budget, so one account cannot spend the Worker's
+ * Clerk Backend API allowance. `"over_budget"` when the budget is spent (the
+ * caller answers 429), null when Clerk could not be asked.
  */
 export async function budgetedClerkAccount(
   env: LaneShareEnv,
@@ -313,11 +386,19 @@ export async function budgetedClerkAccount(
   now: number,
   /** Whose account to read; the caller's by default. The read counts against the caller. */
   accountUserId: string = userId,
-): Promise<ClerkAccount | null | "over_budget"> {
+  options: { cacheTtlMs?: number; bypassCache?: boolean } = {},
+): Promise<(ClerkAccount & { fromCache?: boolean }) | null | "over_budget"> {
   if (!env.CLERK_SECRET_KEY?.trim()) return null;
+  const cacheTtlMs = options.bypassCache ? 0 : (options.cacheTtlMs ?? LANE_SHARE_CLERK_CACHE_TTL_MS);
+  if (cacheTtlMs > 0) {
+    const cached = await readClerkAccountCache(env.DB, accountUserId, now, cacheTtlMs);
+    if (cached) return { ...cached, fromCache: true };
+  }
   if (!(await claimDay(env, utcDayKey(now), clerkSubject(userId, now), LANE_SHARE_HOURLY_CLERK_READS_PER_USER))) {
     logLaneShare({ event: "lane_share.refused", userId, code: "clerk_budget" });
     return "over_budget";
   }
-  return clerkAccount(env, accountUserId);
+  const fresh = await clerkAccount(env, accountUserId);
+  if (fresh) await upsertClerkAccountCache(env.DB, accountUserId, fresh, now);
+  return fresh;
 }

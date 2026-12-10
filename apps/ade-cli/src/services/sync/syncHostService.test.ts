@@ -4546,6 +4546,55 @@ describe("sync host account authentication", () => {
           await env.close(guests.map((entry) => entry.client));
         }
       });
+
+      it("hardens work.startCliSession initialInput and model checks, and hides host OS on cliTyping when hideMachines is on", async () => {
+        const rights = laneSharePresetRights("collaborate");
+        rights.run.startCliSessions = true;
+        rights.run.typeInCliSessions = true;
+        rights.run.models = ["claude-sonnet", "nonexistent-model"];
+        rights.privacy.hideMachines = true;
+        const directory = fakeDirectory(grantsBody([grant()]));
+        const env = await startGuestHost(directory, { rights, platform: "darwin" });
+        let guest: Awaited<ReturnType<typeof connectGuest>> | null = null;
+        try {
+          guest = await connectGuest(env.port, env.proof, directory);
+          // Control chars (Ctrl-C, ESC) and multi-line initialInput are refused.
+          for (const badInput of ["hello\x03world", "hello\x1b[31m", "line1\nline2"]) {
+            const refused = await runCommand(guest.client, `bad-${badInput.length}`, "work.startCliSession", {
+              laneId: sharedLane,
+              provider: "claude",
+              modelId: "claude-sonnet",
+              permissionMode: "default",
+              initialInput: badInput,
+            });
+            expect(refused).toMatchObject({ ok: false, error: { code: "lane_share_invalid_line" } });
+          }
+          // Model not actually available on host is refused.
+          const badModel = await runCommand(guest.client, "bad-model", "work.startCliSession", {
+            laneId: sharedLane,
+            provider: "claude",
+            modelId: "nonexistent-model",
+            permissionMode: "default",
+          });
+          expect(badModel).toMatchObject({ ok: false, error: { code: "lane_share_model_unavailable" } });
+        } finally {
+          await env.close([guest?.client ?? null]);
+        }
+
+        // On Windows with hideMachines: true, cliTyping.reason must not reveal "windows_host".
+        const winEnv = await startGuestHost(directory, { rights, platform: "win32" });
+        let winGuest: Awaited<ReturnType<typeof connectGuest>> | null = null;
+        try {
+          winGuest = await connectGuest(winEnv.port, winEnv.proof, directory);
+          const state = await runCommand(winGuest.client, "win-state", "laneShare.getGuestState", {});
+          expect(state).toMatchObject({
+            ok: true,
+            result: { machine: null, cliTyping: { available: false, reason: "unavailable" } },
+          });
+        } finally {
+          await winEnv.close([winGuest?.client ?? null]);
+        }
+      });
     });
   });
 

@@ -23,6 +23,7 @@ import { useLaneShareDefaults, writeLaneShareDefaults, type LaneShareDefaults } 
 import {
   formatLaneShareEnd,
   laneShareAccessText,
+  laneShareGuestLabel,
   isLiveLaneShare,
   laneSharePresetText,
   laneShareGrantStateLabel,
@@ -133,33 +134,33 @@ function LanesYouShared() {
   const [menu, setMenu] = React.useState<{ point: ContextMenuState; entry: LaneShareGivenEntry } | null>(null);
   const [busyGroup, setBusyGroup] = React.useState<string | null>(null);
 
-  // The list is the account's: read straight from the account directory, so
-  // it shows with every computer off. A copy of the open project that is
-  // online adds what only the lane's computer knows (rights, usage,
-  // connections) to its own rows.
-  // Each read takes a number; an answer that a newer read (or an unmount) replaced is dropped.
+  // Prefer the online runtime's account-scoped list (it already reads
+  // `GET /lane-shares/given` and enriches local rows in one call). Fall back
+  // to the direct account call only when no runtime is bound or it fails.
   const loadSeq = React.useRef(0);
   const load = React.useCallback(async () => {
     const seq = ++loadSeq.current;
     const listPin = active ? pinRef.current : null;
-    const [account, runtime] = await Promise.allSettled([
-      window.ade.laneShareGuest.listGiven(),
-      listPin ? window.ade.laneShare.list({ scope: "account" }, listPin) : Promise.resolve(null),
-    ]);
-    if (seq !== loadSeq.current) return;
-    if (account.status === "rejected" && (runtime.status === "rejected" || runtime.value == null)) {
-      setState((current) => ({ status: "error", data: current.data, problem: laneShareProblem(account.reason) }));
-      return;
+    if (listPin) {
+      try {
+        const result = await window.ade.laneShare.list({ scope: "account" }, listPin);
+        if (seq !== loadSeq.current) return;
+        setState({ status: "ready", data: result?.shares ?? [], problem: null });
+        return;
+      } catch (error) {
+        if (seq !== loadSeq.current) return;
+        // Fall back to the account directory directly (rows still show without local rights/usage).
+        logRendererDebugEvent("lane_share.by_me_runtime_list_failed", { error: error instanceof Error ? error.message : String(error) });
+      }
     }
-    if (runtime.status === "rejected") {
-      // The rows still show from the account, without rights, usage or connections.
-      logRendererDebugEvent("lane_share.by_me_runtime_list_failed", { error: runtime.reason instanceof Error ? runtime.reason.message : String(runtime.reason) });
+    try {
+      const account = await window.ade.laneShareGuest.listGiven();
+      if (seq !== loadSeq.current) return;
+      setState({ status: "ready", data: account, problem: null });
+    } catch (error) {
+      if (seq !== loadSeq.current) return;
+      setState((current) => ({ status: "error", data: current.data, problem: laneShareProblem(error) }));
     }
-    const enriched = runtime.status === "fulfilled" && runtime.value ? runtime.value.shares ?? [] : [];
-    const byId = new Map<string, LaneShareGivenEntry>();
-    for (const entry of account.status === "fulfilled" ? account.value : []) byId.set(entry.grantId, entry);
-    for (const entry of enriched) if (entry.local || !byId.has(entry.grantId)) byId.set(entry.grantId, entry);
-    setState({ status: "ready", data: [...byId.values()], problem: null });
     // `pinKey` carries the pin's identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, pinKey]);
@@ -235,7 +236,7 @@ function LanesYouShared() {
   const menuEntries = (entry: LaneShareGivenEntry): ContextMenuEntry[] => {
     const live = isLiveLaneShare(entry);
     const pending = revokePending[entry.grantId] === true;
-    const who = entry.receiverEmail ?? "this person";
+    const who = laneShareGuestLabel(entry, "this person");
     return [
       {
         kind: "item",
@@ -367,7 +368,7 @@ function SharedByMeRow({ entry, revokePending, onMenu }: {
     : { ...laneShareStateLabel(entry), title: undefined };
   const risk = entry.risk?.level ?? entry.directoryRisk;
   const usage = laneShareUsageText(entry);
-  const who = entry.receiverEmail ?? "Guest";
+  const who = laneShareGuestLabel(entry);
   return (
     <div className="ade-shr-row" data-list="by-me">
       <div className="ade-shr-cell ade-shr-main">

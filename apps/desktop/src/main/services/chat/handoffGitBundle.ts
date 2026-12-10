@@ -146,6 +146,19 @@ export function bundlePrerequisites(content: Buffer): string[] {
     .filter((sha) => SHA_PATTERN.test(sha));
 }
 
+/** Reads only the bundle header prefix (up to 1 MiB) when `content` is not in memory. */
+async function readBundleHeaderPrefix(bundlePath: string): Promise<Buffer> {
+  const MAX_HEADER_BYTES = 1024 * 1024;
+  const handle = await fs.promises.open(bundlePath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(MAX_HEADER_BYTES);
+    const { bytesRead } = await handle.read(buf, 0, MAX_HEADER_BYTES, 0);
+    return buf.subarray(0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
+
 /**
  * Makes sure this clone has the commits the bundle at `bundlePath` builds on:
  * a `fetch origin` first, then a fetch of each missing one by id (GitHub
@@ -153,7 +166,7 @@ export function bundlePrerequisites(content: Buffer): string[] {
  * deleted). True when the bundle verifies. `gitPrefix` carries hardening
  * options (`-c core.hooksPath=...`) onto every call.
  */
-export async function ensureBundleBase(args: { cwd: string; bundlePath: string; content: Buffer; env?: NodeJS.ProcessEnv; gitPrefix?: string[] }): Promise<boolean> {
+export async function ensureBundleBase(args: { cwd: string; bundlePath: string; content?: Buffer; env?: NodeJS.ProcessEnv; gitPrefix?: string[] }): Promise<boolean> {
   const { cwd, bundlePath } = args;
   const prefix = args.gitPrefix ?? [];
   const envOpt = args.env ? { env: args.env } : {};
@@ -163,7 +176,8 @@ export async function ensureBundleBase(args: { cwd: string; bundlePath: string; 
   if (await verified()) return true;
   await runGitWithGithubAuthFallback([...prefix, "fetch", "--quiet", "--no-recurse-submodules", "origin"], { cwd, timeoutMs: GIT_TIMEOUT_MS, ...envOpt });
   if (await verified()) return true;
-  const wanted = bundlePrerequisites(args.content);
+  const headerBytes = args.content ?? await readBundleHeaderPrefix(bundlePath);
+  const wanted = bundlePrerequisites(headerBytes);
   if (wanted.length === 0) return false;
   // On a partial clone a missing commit is fetched below in one negotiated fetch, not here one at a time with its whole history.
   const checked = await runGit(["cat-file", "--batch-check"], { cwd, timeoutMs: 30_000, stdin: `${wanted.join("\n")}\n`, env: { ...(args.env ?? {}), ...GIT_NO_LAZY_FETCH_ENV } });
@@ -471,9 +485,23 @@ export async function applyHandoffGitBundle(args: {
   if (!SHA_PATTERN.test(tip) || (snapshot !== null && !SHA_PATTERN.test(snapshot))) {
     throw new Error("The handed-off changes name an invalid commit.");
   }
-  const content = Buffer.from(bundle.contentBase64, "base64");
-  if (content.length !== bundle.bytes || content.length > HANDOFF_GIT_BUNDLE_MAX_BYTES) {
-    throw new Error("The handed-off changes arrived damaged. Hand off again.");
+  const directPath = typeof bundle.filePath === "string" && bundle.filePath.length > 0 ? bundle.filePath : null;
+  let content: Buffer | undefined;
+  if (directPath) {
+    let size = -1;
+    try {
+      size = fs.statSync(directPath).size;
+    } catch {
+      size = -1;
+    }
+    if (size !== bundle.bytes || size > HANDOFF_GIT_BUNDLE_MAX_BYTES) {
+      throw new Error("The handed-off changes arrived damaged. Hand off again.");
+    }
+  } else {
+    content = Buffer.from(bundle.contentBase64, "base64");
+    if (content.length !== bundle.bytes || content.length > HANDOFF_GIT_BUNDLE_MAX_BYTES) {
+      throw new Error("The handed-off changes arrived damaged. Hand off again.");
+    }
   }
 
   const tempRef = `${handoffRefPrefix(args.handoffId)}/head`;
@@ -500,11 +528,11 @@ export async function applyHandoffGitBundle(args: {
     }
   };
   try {
-    const bundlePath = path.join(tempDir, "handoff.bundle");
-    fs.writeFileSync(bundlePath, content);
+    const bundlePath = directPath ?? path.join(tempDir, "handoff.bundle");
+    if (!directPath && content) fs.writeFileSync(bundlePath, content);
 
     // The bundle builds on commits origin has; fetch them when missing here.
-    if (!(await ensureBundleBase({ cwd: projectRoot, bundlePath, content, gitPrefix: hardening, ...(args.fetchEnv ? { env: args.fetchEnv } : {}) }))) {
+    if (!(await ensureBundleBase({ cwd: projectRoot, bundlePath, ...(content ? { content } : {}), gitPrefix: hardening, ...(args.fetchEnv ? { env: args.fetchEnv } : {}) }))) {
       throw new Error(
         "This machine lacks the commits the handed-off changes build on, even after fetching origin. Push the branch on the source machine, then hand off again.",
       );

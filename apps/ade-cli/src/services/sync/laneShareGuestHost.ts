@@ -177,6 +177,23 @@ export function createLaneShareGuestHost(deps: LaneShareGuestHostDeps) {
   const laneShareTurnOwners = new Map<string, LaneShareTurnOwner>();
   /** Chats with a turn running now, by the chat's own status events (turn id when it has one). */
   const laneShareRunningTurns = new Map<string, string | null>();
+  /** Bounded session->lane cache for `trackLaneShareTurns` so status events don't hit SQLite per event. */
+  const sessionLaneCache = new Map<string, string>();
+  const SESSION_LANE_CACHE_MAX = 512;
+
+  function cachedSessionLaneId(sessionId: string): string | null {
+    const cached = sessionLaneCache.get(sessionId);
+    if (cached !== undefined) return cached;
+    const laneId = resolveLaneShareSession(sessionId)?.laneId ?? null;
+    if (laneId) {
+      if (sessionLaneCache.size >= SESSION_LANE_CACHE_MAX) {
+        const oldest = sessionLaneCache.keys().next().value;
+        if (oldest !== undefined) sessionLaneCache.delete(oldest);
+      }
+      sessionLaneCache.set(sessionId, laneId);
+    }
+    return laneId;
+  }
 
   function trackLaneShareTurns(envelope: AgentChatEventEnvelope): void {
     const event = envelope.event as {
@@ -193,7 +210,7 @@ export function createLaneShareGuestHost(deps: LaneShareGuestHostDeps) {
     // mode change; a turn that starts or ends): the lane's guests read their
     // sessions again, at most once per debounce. Nothing runs with no guest.
     if ((event?.type === "session_meta_updated" || event?.type === "status") && laneShareGuestPeersBySocket.size > 0) {
-      const laneId = resolveLaneShareSession(sessionId)?.laneId ?? null;
+      const laneId = cachedSessionLaneId(sessionId);
       if (laneId) notifyLaneShareLaneChanged(laneId, false);
     }
     if (event?.type === "user_message") {
@@ -690,6 +707,7 @@ export function createLaneShareGuestHost(deps: LaneShareGuestHostDeps) {
   function laneShareGuestSocketClosed(peer: LaneShareGuestPeer): void {
     if (!peer.laneShareGuest) return;
     laneShareGuestPeersBySocket.delete(peer.ws);
+    if (laneShareGuestPeersBySocket.size === 0) sessionLaneCache.clear();
     syncLaneShareRefreshTimer();
     emitLaneSharePresence(peer.laneShareGuest);
   }

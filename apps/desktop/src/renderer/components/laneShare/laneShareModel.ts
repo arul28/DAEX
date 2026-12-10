@@ -247,16 +247,44 @@ export function laneShareEmailNote(directory: { emailSent?: boolean; emailNotSen
   }
 }
 
+/** A guest's display label when the owner views a share: name first, else email, else fallback. */
+export function laneShareGuestLabel(
+  entry: Pick<LaneShareGivenEntry, "receiverLabel" | "receiverEmail">,
+  fallback = "Guest",
+): string {
+  return entry.receiverLabel?.trim() || entry.receiverEmail?.trim() || fallback;
+}
+
 /** A preset's rights on top of `rights`: a preset changes what the person may do; privacy and the end date stay. */
-export function withLaneSharePreset(rights: LaneShareRights, preset: LaneSharePresetName): LaneShareRights {
+export function withLaneSharePreset(
+  rights: LaneShareRights,
+  preset: LaneSharePresetName,
+  defaultModels?: readonly string[],
+): LaneShareRights {
   const next = laneSharePresetRights(preset);
+  if (preset === "collaborate") {
+    const models = rights.run.models.length > 0
+      ? rights.run.models
+      : defaultModels && defaultModels.length > 0
+        ? [...defaultModels]
+        : next.run.models;
+    return {
+      ...next,
+      run: { ...next.run, models },
+      privacy: rights.privacy,
+      limits: { ...next.limits, endsAt: rights.limits.endsAt },
+    };
+  }
   return { ...next, privacy: rights.privacy, limits: { ...next.limits, endsAt: rights.limits.endsAt } };
 }
 
 /** The preset a rights object matches, or "custom" (privacy and the end date are the owner's own on top of any preset). */
 export function laneShareRightsPreset(rights: LaneShareRights): LaneSharePresetName | "custom" {
   const label = laneSharePresetLabel(rights);
-  return sameLaneShareRights(rights, withLaneSharePreset(rights, label)) ? label : "custom";
+  const base = withLaneSharePreset(rights, label);
+  // Picking allowed models on Collaborate is expected so "New chat" works out of the box.
+  const expected = label === "collaborate" ? { ...base, run: { ...base.run, models: rights.run.models } } : base;
+  return sameLaneShareRights(rights, expected) ? label : "custom";
 }
 
 /** A share's access level as every row names it: from its rights when this computer has them (Custom included), else the directory's label. */

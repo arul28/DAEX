@@ -283,9 +283,10 @@ export function parseLaneShareRights(value: unknown): LaneShareRights {
 /**
  * Why a host cannot let a guest type into a CLI. `windows_host`: on Windows
  * ADE starts a CLI inside a shell without exec, the shell stays when the CLI
- * exits, and the host cannot tell which program reads the keys.
+ * exits, and the host cannot tell which program reads the keys. `unavailable`:
+ * host-agnostic form sent to guests when `privacy.hideMachines` is on.
  */
-export type LaneShareCliTypingUnavailableReason = "windows_host";
+export type LaneShareCliTypingUnavailableReason = "windows_host" | "unavailable";
 
 /** Whether the machine of a shared lane can let a guest type into a CLI (`run.typeInCliSessions`). Computed on that machine. */
 export type LaneShareCliTyping =

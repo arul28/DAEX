@@ -321,7 +321,7 @@ export function createLaneShareHostService(options: {
 
   const invite = async (
     laneId: string,
-    receiverEmail: string,
+    receiverEmail: string | null,
     rights: LaneShareRights,
     risk: LaneShareRiskLevel,
     endsAt: number | null | undefined,
@@ -332,7 +332,7 @@ export function createLaneShareHostService(options: {
     const machineKey = options.getMachineKey().trim();
     if (!machineKey) throw new LaneShareHostError("unavailable", "This computer has no machine key yet.");
     const body = await request("POST", "/lane-shares", {
-      receiverEmail,
+      ...(receiverEmail ? { receiverEmail } : {}),
       repoKey,
       machineKey,
       laneId,
@@ -457,9 +457,12 @@ export function createLaneShareHostService(options: {
       if (laneInfo.type === "primary") {
         throw new LaneShareHostError("invalid_args", "The main checkout can't be shared. Share a lane instead.");
       }
-      const receiverEmail = cleanEmail(args.receiverEmail);
-      if (!receiverEmail) throw new LaneShareHostError("invalid_args", "That email address isn't valid.");
       if (createdBy === "agent" && args.shareBackOf !== undefined) requirePerson(caller);
+      const shareBackOf = args.shareBackOf === undefined ? null : cleanGrantId(args.shareBackOf);
+      const receiverEmail = cleanEmail(args.receiverEmail);
+      // Share-back resolves the other party on the directory from `shareBackOf`
+      // without needing (or probing) the other person's email address.
+      if (!receiverEmail && !shareBackOf) throw new LaneShareHostError("invalid_args", "That email address isn't valid.");
       const { rights: checked, risk } = checkedRights(args.rights, args.confirmHighRisk, cliTyping, caller);
       // An agent's share hides at least what the person's defaults hide; its
       // own switches only add hiding. Nothing else of the defaults counts.
@@ -470,8 +473,7 @@ export function createLaneShareHostService(options: {
       const endsAt = cleanEndsAt(args.endsAt, now());
       // The host enforces the end date from its own rights, as an edit keeps it.
       const rights = endsAt !== undefined ? { ...asked, limits: { ...asked.limits, endsAt } } : asked;
-      const shareBackOf = args.shareBackOf === undefined ? null : cleanGrantId(args.shareBackOf);
-      const address = receiverEmail.toLowerCase();
+      const address = receiverEmail ? receiverEmail.toLowerCase() : `share-back:${shareBackOf}`;
       const pair = `${laneId}\u0000${address}`;
       if (createdBy === "agent" && (creatingPairs.has(pair) || hasLocalShare(laneId, address))) {
         throw new LaneShareHostError("invalid_args", AGENT_SHARE_EXISTS_MESSAGE);
@@ -495,7 +497,8 @@ export function createLaneShareHostService(options: {
           throw error;
         }
         const { grantId, body } = made;
-        const record = options.store.put({ grantId, laneId, receiverEmail, rights, createdBy });
+        const storedEmail = receiverEmail ?? str((body as { grant?: Record<string, unknown> } | null)?.grant?.receiverEmail);
+        const record = options.store.put({ grantId, laneId, receiverEmail: storedEmail || null, rights, createdBy });
         options.logger?.info("lane_share.host_created", { grantId, risk: risk.level, createdBy });
         markFeatureFound("share-lane");
         refresh();
@@ -529,6 +532,7 @@ export function createLaneShareHostService(options: {
           grantId,
           laneId,
           receiverEmail: str(grant.receiverEmail),
+          receiverLabel: str(grant.receiverLabel),
           state,
           endsAt: num(grant.endsAt),
           createdAt: num(grant.createdAt),

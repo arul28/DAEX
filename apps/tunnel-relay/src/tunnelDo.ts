@@ -4,8 +4,10 @@ import {
   CONNECTION_ID_PATTERN,
   CONTROL_EPOCH_PATTERN,
   constantTimeEqual,
+  DEFAULT_MAX_GUEST_TUNNELS_PER_MACHINE,
   DEFAULT_MAX_TUNNELS_PER_MACHINE,
   generateConnectionId,
+  GUEST_ADMISSION_HEADER,
   importHmacKey,
   jsonResponse,
   MACHINE_KEY_PATTERN,
@@ -173,6 +175,8 @@ type SocketAttachment = {
   pipePath?: string;
   /** When the socket was accepted; absent on sockets that predate the field. */
   openedAt?: number;
+  /** Lane-share guest grant id (set only for edge-verified `/guest/<token>` sockets). */
+  guestGrantId?: string;
   ts: number;
 };
 
@@ -720,17 +724,13 @@ export class TunnelDurableObject implements DurableObject {
   private async handleConnect(request: Request, url: URL): Promise<Response> {
     const notWs = await this.requireWebSocket(request);
     if (notWs) return notWs;
+    const guestGrantId = request.headers.get(GUEST_ADMISSION_HEADER)?.trim() || undefined;
     const correlationId = relayCorrelationId(url);
     const readyVersion = url.searchParams.get("ready") === String(RELAY_READY_VERSION)
       ? RELAY_READY_VERSION
       : undefined;
-    // Pipe kind. The brain-side bridge dials the sync listener's root path by
-    // default; the Apple device video pipe is a second socket on that same
-    // listener at a ticketed path, so the client names the local path it wants
-    // and the brain validates it against a strict shape before dialing. The DO
-    // never interprets it — the ticket is opaque here and the bytes stay
-    // verbatim in both directions.
-    const pipeKind = url.searchParams.get("kind") === APPLE_STREAM_PIPE_KIND
+    // Pipe kind. Guests never open non-sync pipes (`apple-stream`) or park with `waitMs`.
+    const pipeKind = !guestGrantId && url.searchParams.get("kind") === APPLE_STREAM_PIPE_KIND
       ? APPLE_STREAM_PIPE_KIND
       : undefined;
     const rawPipePath = pipeKind ? url.searchParams.get("path") ?? undefined : undefined;
@@ -738,7 +738,7 @@ export class TunnelDurableObject implements DurableObject {
       return new Response("path too long", { status: 400 });
     }
     const pipePath = rawPipePath;
-    const waitForHostMs = readyVersion === RELAY_READY_VERSION
+    const waitForHostMs = !guestGrantId && readyVersion === RELAY_READY_VERSION
       ? parseWaitForHostMs(url.searchParams.get("waitMs"))
       : 0;
     const waitingHostUntil = waitForHostMs > 0 ? Date.now() + waitForHostMs : undefined;
@@ -757,13 +757,17 @@ export class TunnelDurableObject implements DurableObject {
       return this.rejectSocket({ role: "client", epoch: "offline", correlationId }, CLOSE_HOST_OFFLINE, "host offline");
     }
 
-    const activeClients = this.openSocketsForRole("client").length;
-    const maxTunnels = this.maxTunnels();
-    if (activeClients >= maxTunnels) {
+    // Separate guest tunnel quota from owner tunnels so guests can never crowd out
+    // the owner's phone or web client (`CLOSE_TOO_MANY`).
+    const allClients = this.openSocketsForRole("client");
+    const activePoolClients = allClients.filter((ws) => Boolean(this.normalizedAttachment(ws)?.guestGrantId) === Boolean(guestGrantId)).length;
+    const maxPoolTunnels = guestGrantId ? this.maxGuestTunnels() : this.maxTunnels();
+    if (activePoolClients >= maxPoolTunnels) {
       logTunnel("connect_rejected", {
         reason: "too_many",
-        activeClients,
-        maxTunnels,
+        pool: guestGrantId ? "guest" : "owner",
+        activeClients: activePoolClients,
+        maxTunnels: maxPoolTunnels,
         correlationId,
       });
       return this.rejectSocket(
@@ -796,6 +800,7 @@ export class TunnelDurableObject implements DurableObject {
       id,
       epoch: targetEpoch,
       correlationId,
+      ...(guestGrantId ? { guestGrantId } : {}),
       ...(readyVersion ? { readyVersion } : {}),
       // Preserve waitMs even when a control socket appears open: suspended cloud
       // VMs leave half-open control sockets at the edge until wake or TCP timeout.
@@ -956,6 +961,11 @@ export class TunnelDurableObject implements DurableObject {
   private maxTunnels(): number {
     const raw = Number(this.env.MAX_TUNNELS_PER_MACHINE ?? DEFAULT_MAX_TUNNELS_PER_MACHINE);
     return Number.isFinite(raw) ? Math.max(1, Math.trunc(raw)) : DEFAULT_MAX_TUNNELS_PER_MACHINE;
+  }
+
+  private maxGuestTunnels(): number {
+    const raw = Number(this.env.MAX_GUEST_TUNNELS_PER_MACHINE ?? DEFAULT_MAX_GUEST_TUNNELS_PER_MACHINE);
+    return Number.isFinite(raw) ? Math.max(1, Math.trunc(raw)) : DEFAULT_MAX_GUEST_TUNNELS_PER_MACHINE;
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {

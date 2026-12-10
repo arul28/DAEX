@@ -106,8 +106,8 @@ export const LANE_SHARE_TICKET_TTL_MS = 2 * 60 * 1000;
 export const LANE_SHARE_TICKET_MINTS_PER_HOUR = 30;
 
 export type LaneShareInviteRequest = {
-  /** Trimmed and lowercased by the server. */
-  receiverEmail: string;
+  /** Trimmed and lowercased by the server. Optional when `shareBackOf` is provided. */
+  receiverEmail?: string;
   /** `accountRepoScopeKey(origin)` from the desktop: `repo:host/owner/name`. */
   repoKey: string;
   /** The giver's machine that holds the lane. Must be a machine of the caller's account. */
@@ -122,10 +122,9 @@ export type LaneShareInviteRequest = {
   endsAt?: number | null;
   /**
    * A share back after a lane share move: the id of an ACTIVE grant between
-   * the caller and the other person. The invite is refused
-   * (`share_back_mismatch`) unless `receiverEmail` is a verified address of
-   * the other person of that grant (its receiver when the caller gave it,
-   * its giver when the caller received it), and the repository is the same.
+   * the caller and the other person for the same repository. The directory
+   * binds the new share directly to the other party's user id (never probing
+   * a caller-supplied email).
    */
   shareBackOf?: string;
 };
@@ -158,7 +157,13 @@ export type LaneShareEditRequest = {
 
 export type LaneShareMoveRequest = { machineKey: string };
 
-export type LaneShareHostRequest = { machineKey: string };
+export type LaneShareHostRequest = {
+  machineKey: string;
+  /** Optional last seen max grant version from a previous `host` read for lightweight 30s polls. */
+  sinceVersion?: number;
+  /** Optional last seen total grant + closed count matching `sinceVersion`. */
+  sinceCount?: number;
+};
 
 type LaneShareCommon = {
   id: string;
@@ -182,6 +187,8 @@ type LaneShareCommon = {
 export type LaneShareGiverView = LaneShareCommon & {
   receiverEmail: string;
   receiverUserId: string | null;
+  /** The receiver's display name from Clerk (stored on accept), or null before accept. */
+  receiverLabel: string | null;
   machineKey: string;
   updatedAt: number;
   link: string;
@@ -300,6 +307,10 @@ export type LaneShareHostGrant = {
  */
 export type LaneShareHostResponse = {
   serverTime: number;
+  /** Highest `version` across returned rows (0 when none); echoed back as `sinceVersion` on subsequent polls. */
+  maxVersion?: number;
+  /** True when nothing changed since `(sinceVersion, sinceCount)` and no grant expired lazily. */
+  notModified?: boolean;
   grants: LaneShareHostGrant[];
   closed: Array<{
     id: string;

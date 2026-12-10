@@ -47,6 +47,7 @@ import { accountDistinctId, uuidFromSeed } from "./sinkUtils";
 import { verifyWebhookSignature } from "./webhookSignature";
 import { handleClerkEmailCreated } from "./newDeviceEmail";
 import { scheduleWelcomeEmail } from "./welcomeEmail";
+import { clerkAccountFromUserData, upsertClerkAccountCache } from "./laneShares/shareRows";
 
 /** `RelayAccountPurgeEnv`: a `user.deleted` also removes the account's vault and settings on the push relay. */
 export type SignupAnalyticsEnv = RelayAccountPurgeEnv & Partial<Omit<GithubAppEnv, "DB">> & Partial<Omit<MachineGrantRevokeEnv, "DB">> & {
@@ -329,6 +330,15 @@ export async function handleSignupAnalyticsRequest(
       return json(502, { error: "session_revoke_failed" });
     }
   }
+  if (payload.type === "user.updated") {
+    const updatedUserId = typeof payload.data?.id === "string" ? payload.data.id.trim() : "";
+    if (!updatedUserId || updatedUserId.length > 512) return json(400, { error: "bad_user" });
+    if (env.DB) {
+      const account = clerkAccountFromUserData(payload.data as Record<string, unknown> | undefined);
+      if (account) await upsertClerkAccountCache(env.DB, updatedUserId, account, Date.now());
+    }
+    return json(200, { updated: true });
+  }
   if (payload.type !== "user.created" && payload.type !== "user.deleted") return json(200, { ignored: true });
   const userId = typeof payload.data?.id === "string" ? payload.data.id.trim() : "";
   if (!userId || userId.length > 512) return json(400, { error: "bad_user" });
@@ -349,6 +359,8 @@ export async function handleSignupAnalyticsRequest(
   }
   // The sign-up's address, hashed, for the daily report's burst alarm (`cloud/abuseSignals.ts`). Never fails the webhook.
   if (payload.type === "user.created" && env.DB) {
+    const account = clerkAccountFromUserData(payload.data as Record<string, unknown> | undefined);
+    if (account) await upsertClerkAccountCache(env.DB, userId, account, Date.now());
     const createdAtMs = typeof payload.data?.created_at === "number" ? payload.data.created_at : Date.now();
     // The day-2 getting-started email (`welcomeEmail.ts`). Nothing else makes
     // its row, so a failed write asks Clerk to deliver again; every step of a

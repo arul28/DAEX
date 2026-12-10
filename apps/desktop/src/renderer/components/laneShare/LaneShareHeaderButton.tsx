@@ -5,7 +5,7 @@ import type { LaneShareGivenEntry } from "../../../shared/types/laneShare";
 import { NoticePopover } from "../ui/notice/NoticePopover";
 import { WORK_HEADER_ICON_BUTTON_CLASS } from "../work/WorkHeaderPaneToggles";
 import { cn } from "../ui/cn";
-import { formatLaneShareEnd, isLiveLaneShare, laneShareAccessText } from "./laneShareModel";
+import { formatLaneShareEnd, isLiveLaneShare, laneShareAccessText, laneShareGuestLabel } from "./laneShareModel";
 import { laneShareGuestShortName, startLaneShareMove } from "./LaneShareOwnerMove";
 import { openLaneShareSheet, useLaneShareList } from "./laneShareStore";
 import { LaneShareState } from "./laneShareUi";
@@ -40,7 +40,7 @@ export const LaneShareHeaderButton = React.memo(function LaneShareHeaderButton({
   const here = live.some((share) => share.connectedDevices > 0);
   const name = laneName?.trim() || "this lane";
   const title = live.length === 1
-    ? `Shared with ${live[0]?.receiverEmail ?? "a guest"}`
+    ? `Shared with ${laneShareGuestLabel(live[0]!, "a guest")}`
     : `Shared with ${live.length} people`;
   const manage = (grantId: string | null) => {
     setOpen(false);
@@ -103,7 +103,7 @@ export const LaneShareHeaderButton = React.memo(function LaneShareHeaderButton({
 });
 
 function SharePersonRow({ share, onManage, onMove }: { share: LaneShareGivenEntry; onManage: () => void; onMove: (() => void) | null }) {
-  const email = share.receiverEmail ?? "A guest";
+  const who = laneShareGuestLabel(share, "A guest");
   const left = share.usage?.messagesLeftToday;
   const facts = [
     share.state === "pending" ? "Invited, not accepted yet" : laneShareAccessText(share),
@@ -112,8 +112,8 @@ function SharePersonRow({ share, onManage, onMove }: { share: LaneShareGivenEntr
   ].filter(Boolean).join(". ");
   return (
     <li className="flex min-w-0 flex-col gap-1 rounded-lg px-2 py-1.5 hover:bg-fg/[0.04]">
-      <button type="button" className="flex min-w-0 items-center justify-between gap-2 text-left" onClick={onManage} title={`Manage ${email}'s access`}>
-        <span className="min-w-0 truncate text-[12.5px] text-fg">{email}</span>
+      <button type="button" className="flex min-w-0 items-center justify-between gap-2 text-left" onClick={onManage} title={share.receiverEmail ? `Manage ${who} (${share.receiverEmail})` : `Manage ${who}'s access`}>
+        <span className="min-w-0 truncate text-[12.5px] text-fg">{who}</span>
         {share.connectedDevices > 0 ? <LaneShareState label="Here now" tone="ok" /> : null}
       </button>
       <span className="text-[11.5px] leading-snug text-fg/55">{facts}</span>
@@ -121,7 +121,7 @@ function SharePersonRow({ share, onManage, onMove }: { share: LaneShareGivenEntr
         <button
           type="button"
           className="inline-flex w-fit items-center gap-1 text-[11.5px] text-fg/60 hover:text-fg"
-          title={`${laneShareGuestShortName(share.receiverEmail)} picks one of their computers and accepts within 15 minutes. Nothing moves before that.`}
+          title={`${share.receiverLabel?.trim() || laneShareGuestShortName(share.receiverEmail)} picks one of their computers and accepts within 15 minutes. Nothing moves before that.`}
           onClick={onMove}
         >
           <ArrowSquareOut size={12} />

@@ -1,4 +1,5 @@
 import { TunnelDurableObject } from "./tunnelDo";
+import { openGuestRelayToken } from "./guestToken";
 import {
   cloudflareTransientKind,
   fetchDurableObject,
@@ -6,6 +7,7 @@ import {
   transientUnavailableResponse,
 } from "./cloudflareTransient";
 import {
+  GUEST_ADMISSION_HEADER,
   jsonResponse,
   logTunnel,
   MCP_ACCOUNT_FRONT_PATH,
@@ -421,6 +423,36 @@ async function routeRequest(request: Request, env: TunnelRelayEnv, ctx?: WaitUnt
 
   const route = routeTunnelPath(url.pathname) ?? routeMcpPath(url);
   if (!route) return textResponse("not found", 404);
+  // Strip any client-supplied internal guest admission header before routing.
+  if (request.headers.has(GUEST_ADMISSION_HEADER)) {
+    const headers = new Headers(request.headers);
+    headers.delete(GUEST_ADMISSION_HEADER);
+    request = new Request(request, { headers });
+  }
+  if (route.kind === "guest") {
+    const secret = env.GUEST_RELAY_ADMISSION_SECRET?.trim();
+    if (!secret) return textResponse("guest relay not configured", 503);
+    const admitted = await openGuestRelayToken(secret, route.token);
+    if (!admitted || !validKey(admitted.mk)) {
+      logTunnel("guest_token_rejected", { reason: admitted ? "invalid_machine_key" : "invalid_or_expired" });
+      return textResponse("forbidden", 403);
+    }
+    // Rewrite to `/connect/<machineKey>`, keeping only `ready` and `cid` query
+    // params (never `waitMs`, `kind`, or `path`) and tagging as guest.
+    const forwardedUrl = new URL(request.url);
+    forwardedUrl.pathname = `/connect/${encodeURIComponent(admitted.mk)}`;
+    const nextSearch = new URLSearchParams();
+    const ready = url.searchParams.get("ready");
+    if (ready) nextSearch.set("ready", ready);
+    const cid = url.searchParams.get("cid");
+    if (cid) nextSearch.set("cid", cid);
+    forwardedUrl.search = nextSearch.toString() ? `?${nextSearch.toString()}` : "";
+    const headers = new Headers(request.headers);
+    headers.set(GUEST_ADMISSION_HEADER, admitted.g);
+    const guestRequest = new Request(forwardedUrl.toString(), { method: request.method, headers });
+    const id = env.TUNNEL.idFromName(admitted.mk);
+    return await fetchDurableObject(() => env.TUNNEL.get(id), guestRequest, {});
+  }
   if (isMcpRoute(route) && request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: MCP_CORS_HEADERS });
   }

@@ -21,6 +21,7 @@ import {
   LANE_SHARE_PRESET_LABELS,
   isLiveLaneShare,
   laneShareEmailNote,
+  laneShareGuestLabel,
   laneSharePresetText,
   laneShareProblem,
   laneShareRightsPreset,
@@ -84,7 +85,7 @@ function PersonRow({
     >
       <UserCircle size={18} className="ade-ls-person-glyph" aria-hidden />
       <div className="ade-ls-person-text">
-        <div className="ade-ls-person-name" title={entry.receiverEmail ?? undefined}>{entry.receiverEmail ?? "Guest"}</div>
+        <div className="ade-ls-person-name" title={entry.receiverEmail ?? undefined}>{laneShareGuestLabel(entry)}</div>
         <LaneShareMeta
           parts={[
             <LaneShareState key="state" label={state.label} tone={state.tone} />,
@@ -131,15 +132,41 @@ export function LaneShareSheet({ request, onClose }: { request: LaneShareSheetRe
   const newTouched = React.useRef(false);
   const [edits, setEdits] = React.useState<Record<string, Draft>>({});
   const [busy, setBusy] = React.useState<string | null>(null);
+  const [defaultModels, setDefaultModels] = React.useState<string[]>([]);
   const [formError, setFormErrorState] = React.useState<{ message: string; fixable: boolean } | null>(null);
   /** A check the person can fix in the form (no report); null clears it. */
   const setFormError = (message: string | null) => setFormErrorState(message ? { message, fixable: true } : null);
   const [notice, setNotice] = React.useState<string | null>(null);
 
+  // Pick a default model from the lane's machine so selecting Collaborate
+  // enables "New chat" immediately without forcing a trip into More options.
+  const pinKey = pin?.key ?? null;
+  React.useEffect(() => {
+    const modelsApi = window.ade?.agentChat?.models;
+    if (!pin || typeof modelsApi !== "function") return;
+    let cancelled = false;
+    void modelsApi({}, pin)
+      .then((list) => {
+        if (cancelled || !Array.isArray(list) || list.length === 0) return;
+        const preferred = list.find((model) => model.isDefault) ?? list[0];
+        const id = preferred?.modelId ?? preferred?.id;
+        if (id) setDefaultModels([id]);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+    // `pinKey` carries the pin's identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pinKey]);
+
   // The saved defaults are the start value until the owner changes something.
   React.useEffect(() => {
-    if (defaultsLoaded && !newTouched.current) setNewDraft({ rights: defaults.rights, endsAt: null });
-  }, [defaults, defaultsLoaded]);
+    if (defaultsLoaded && !newTouched.current) {
+      const seeded = defaults.rights.run.startChats && defaults.rights.run.models.length === 0 && defaultModels.length > 0
+        ? { ...defaults.rights, run: { ...defaults.rights.run, models: defaultModels } }
+        : defaults.rights;
+      setNewDraft({ rights: seeded, endsAt: null });
+    }
+  }, [defaults, defaultsLoaded, defaultModels]);
 
   // A guest that left the list (revoked elsewhere, ended) drops the selection.
   React.useEffect(() => {
@@ -171,7 +198,7 @@ export function LaneShareSheet({ request, onClose }: { request: LaneShareSheetRe
     || selectedEntry.needsRights);
   const formDisabled = blocked || loading || busy != null;
   const rightsDisabled = formDisabled || (selectedEntry ? !selectedEditable : false);
-  const who = selectedEntry?.receiverEmail ?? (email.trim() || "this person");
+  const who = selectedEntry ? laneShareGuestLabel(selectedEntry, "this person") : (email.trim() || "this person");
 
   const updateDraft = (next: Draft) => {
     setFormError(null);
@@ -431,7 +458,7 @@ export function LaneShareSheet({ request, onClose }: { request: LaneShareSheetRe
             <div className="ade-ls-access-head">
               <div className="ade-ls-access-who">
                 <span className="ade-ls-access-name" title={selectedEntry?.receiverEmail ?? undefined}>
-                  {selectedEntry ? `Access for ${selectedEntry.receiverEmail ?? "this guest"}` : email.trim() ? `Access for ${email.trim()}` : "Access for new people"}
+                  {selectedEntry ? `Access for ${laneShareGuestLabel(selectedEntry, "this guest")}` : email.trim() ? `Access for ${email.trim()}` : "Access for new people"}
                 </span>
                 {selectedEntry && selectedState ? (
                   <LaneShareMeta
@@ -478,7 +505,7 @@ export function LaneShareSheet({ request, onClose }: { request: LaneShareSheetRe
               value={laneShareRightsPreset(draft.rights)}
               disabled={rightsDisabled || (!selectedEntry && atLimit)}
               label={`Access for ${who}`}
-              onChange={(preset) => updateDraft({ ...draft, rights: withLaneSharePreset(draft.rights, preset) })}
+              onChange={(preset) => updateDraft({ ...draft, rights: withLaneSharePreset(draft.rights, preset, defaultModels) })}
             />
             <LaneShareRiskSummary rights={draft.rights} />
             {formError ? <div className="ade-ls-line" data-tone="crit" role="alert">{formError.message}</div> : null}

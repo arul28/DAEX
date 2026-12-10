@@ -34,7 +34,7 @@ import { BRAND } from "./brand";
  * ticket are checked here before anything uses them.
  */
 
-const RELAY_CONNECT_PATH = /^\/connect\/[A-Za-z0-9._:-]{1,256}$/;
+const RELAY_CONNECT_PATH = /^\/(?:connect\/[A-Za-z0-9._:-]{1,256}|guest\/v1\.[A-Za-z0-9_-]{32,500})$/;
 
 type LaneShareDirectorySend = (request: {
   method: "GET" | "POST";
@@ -71,6 +71,7 @@ function laneShareGivenEntry(grant: Record<string, unknown>): LaneShareGivenEntr
     grantId: grant.id as string,
     laneId: str(grant.laneId) ?? "",
     receiverEmail: str(grant.receiverEmail),
+    receiverLabel: str(grant.receiverLabel),
     state: str(grant.state) ?? "unknown",
     endsAt: num(grant.endsAt),
     createdAt: num(grant.createdAt),
@@ -113,7 +114,7 @@ export function parseLaneShareReceivedResponse(body: unknown): LaneShareReceived
 
 /**
  * A relay address the guest may dial: `wss:` under one of ADE's trusted relays,
- * path `/connect/<key>`, no credentials, query or fragment. Null otherwise.
+ * path `/connect/<key>` or `/guest/<token>`, no credentials, query or fragment. Null otherwise.
  * The host published this address; it is another person's data until checked.
  */
 function trustedLaneShareRelayUrl(raw: unknown, trustedBases: readonly string[]): string | null {

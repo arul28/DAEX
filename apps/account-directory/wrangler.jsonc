@@ -25,6 +25,12 @@
   // removal reports 502 and re-pairing is refused.
   // Repeat the secret for `env.production` (`wrangler secret put --env production`).
   //
+  // OPTIONAL SECRET — GUEST_RELAY_ADMISSION_SECRET
+  // Shared with `ade-tunnel-relay` (`wrangler secret put GUEST_RELAY_ADMISSION_SECRET`
+  // and `--env production`). When set, `POST /lane-shares/:id/connect` seals an opaque
+  // `/guest/<token>` relay URL so guests never learn the host's raw `machineKey` and
+  // revoked guests are rejected at the relay edge before opening a host pipe.
+  //
   // OPTIONAL SECRET — CLERK_SECRET_KEY
   // The Clerk Backend API key of the Clerk instance this worker uses.
   // `/device/approve` reads it, to mint the one-time sign-in ticket for a user
