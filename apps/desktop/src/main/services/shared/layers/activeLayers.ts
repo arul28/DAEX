@@ -2,7 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { createLayerStore } from "./layerStore";
-import type { LayerEventSink, LayerPublicKeySet, LayerRuntimeEnv } from "./types";
+import type {
+  LayerEventSink,
+  LayerManifest,
+  LayerPublicKeySet,
+  LayerRuntimeEnv,
+  VerifiedLayerReader,
+} from "./types";
 
 /**
  * Pure Node built-ins resolvers for active verified `brain` and `skills` layers.
@@ -38,19 +44,20 @@ export function resolveActiveSkillsLayerRoot(options: {
   keySet: LayerPublicKeySet | null | undefined;
   runtimeEnv: LayerRuntimeEnv;
   onEvent?: LayerEventSink;
-}): { dir: string; layerId: string; version: string } | null {
+}): { dir: string; layerId: string; version: string; manifest: LayerManifest; reader: VerifiedLayerReader } | null {
   const store = createLayerStore({
     layersRootDir: options.layersRootDir,
     component: "skills",
     onEvent: options.onEvent,
   });
-  // Skills files (SKILL.md, scripts) are read directly off disk by downstream
-  // scanners rather than through `VerifiedLayerReader`, so verify all manifest
-  // file SHA-256 digests upfront before returning the root directory.
+  // Skills files (SKILL.md, scripts) are read directly by downstream consumers;
+  // verify every manifest file digest AND reject any undeclared/unsigned file
+  // present in the directory before exposing it.
   const resolved = store.resolveActive({
     keySet: options.keySet,
     runtimeEnv: options.runtimeEnv,
     verifyAllFiles: true,
+    rejectUndeclaredFiles: true,
   });
   if (resolved.kind !== "layer") return null;
   const containedDir = isStrictlyInsideBoundary(resolved.dir, store.componentDir);
@@ -59,6 +66,8 @@ export function resolveActiveSkillsLayerRoot(options: {
     dir: containedDir,
     layerId: resolved.layerId,
     version: resolved.manifest.version,
+    manifest: resolved.manifest,
+    reader: resolved.reader,
   };
 }
 

@@ -93,6 +93,21 @@ describe("layerStore", () => {
       expect(activeBefore.layerId).toBe("4-dddddddddddd");
     }
 
+    // Activating a layer with minSeq > previousGood.seq must NOT advance
+    // newestAcceptedMinSeq before markHealthy, so quarantine still falls back to previousGood!
+    const layer5 = makeSignedLayer({ id: "5-eeeeeeeeeeee", version: "1.2.105", seq: 5, minSeq: 5 }, kp.privateKey);
+    const staged5 = store.stage({ ...layer5, keySet, runtimeEnv: RUNTIME });
+    expect(staged5.ok).toBe(true);
+    if (!staged5.ok) return;
+    expect(store.activate(staged5.layerId, { keySet, runtimeEnv: RUNTIME }).ok).toBe(true);
+    expect(store.readState().newestAcceptedMinSeq).toBe(0);
+    store.quarantine("5-eeeeeeeeeeee", "crash_before_healthy");
+    const activeAfter5 = store.resolveActive({ keySet, runtimeEnv: RUNTIME });
+    expect(activeAfter5.kind).toBe("layer");
+    if (activeAfter5.kind === "layer") {
+      expect(activeAfter5.layerId).toBe("4-dddddddddddd");
+    }
+
     // Quarantine layer4 -> automatically promotes layer3 (previousGood >= floor 3)!
     store.quarantine("4-dddddddddddd", "boot_crash");
     const activeAfterQuarantine = store.resolveActive({ keySet, runtimeEnv: RUNTIME });
@@ -128,12 +143,11 @@ describe("layerStore", () => {
     expect(staged.ok).toBe(true);
     if (!staged.ok) return;
     store.activate(staged.layerId, { keySet, runtimeEnv: RUNTIME });
-    store.markHealthy(staged.layerId, 5);
-    // Write a second valid state mutation so `.lkg` captures floor=5.
+    // Single markHealthy write must mirror immediately to `.lkg` with zero lag.
     store.markHealthy(staged.layerId, 5);
 
-    // Corrupt primary state.json -> resolveActive must fail closed to builtin
-    // AND readState must preserve floor=5 from `.lkg` so corruption cannot downgrade!
+    // Corrupt primary state.json -> resolveActive must fail closed to builtin,
+    // readState must preserve floor=5 from `.lkg`, AND staging seq=4 must be refused!
     fs.writeFileSync(store.statePath, "{corrupt json!!!", "utf8");
 
     const resolved = store.resolveActive({ keySet, runtimeEnv: RUNTIME });
@@ -141,6 +155,11 @@ describe("layerStore", () => {
     expect(events.some((e) => e.kind === "store_corrupt")).toBe(true);
     expect(store.readState().floor).toBe(5);
     expect(store.readState().current).toBeNull();
+    const downgrade = makeSignedLayer({ id: "4-downgrade000", version: "1.2.102", seq: 4 }, kp.privateKey);
+    expect(store.stage({ ...downgrade, keySet, runtimeEnv: RUNTIME })).toMatchObject({
+      ok: false,
+      reason: "seq_below_floor",
+    });
   });
 
   it("refuses to run any layer when signing keys are empty (fail-closed dormant mode)", () => {

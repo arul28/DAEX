@@ -129,6 +129,7 @@ describe("bootShim", () => {
         allowedNodeModulesPaths: [allowedNodeModules],
         loadBuiltin: () => ({ loaded: "builtin" }),
         relaunchAndExit: vi.fn(),
+        isPidAlive: () => false,
         nowMs: () => clock,
         getOsBootTimeMs: () => osBootTimeMs,
         attachGlobal: false,
@@ -136,12 +137,45 @@ describe("bootShim", () => {
       });
     };
 
-    // Boot 1: runs layer-2, dies before markHealthy()
-    const b1 = bootOnce();
+    // Boot 1: runs layer-2 (pid 101), still booting (has not called markHealthy yet)
+    const b1 = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [allowedNodeModules],
+      loadBuiltin: () => ({ loaded: "builtin" }),
+      relaunchAndExit: vi.fn(),
+      pid: 101,
+      isPidAlive: () => false,
+      nowMs: () => (clock += 10_000),
+      getOsBootTimeMs: () => osBootTimeMs,
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
     expect(b1.handle.layerId).toBe("2-badlayer0002");
     expect(b1.exports).toEqual({ loaded: "layer-2" });
 
-    // Boot 2: records strike 1 for layer-2, still tries layer-2 once more, dies before markHealthy()
+    // Concurrent secondary launch (pid 202) while pid 101 is STILL alive must NOT
+    // record a false strike or clobber pid 101's launch marker!
+    const concurrentLaunch = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [allowedNodeModules],
+      loadBuiltin: () => ({ loaded: "builtin" }),
+      relaunchAndExit: vi.fn(),
+      pid: 202,
+      isPidAlive: (p) => p === 101,
+      nowMs: () => (clock += 1_000),
+      getOsBootTimeMs: () => osBootTimeMs,
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
+    expect(concurrentLaunch.handle.store.readState().strikes["2-badlayer0002"]).toBeUndefined();
+
+    // Boot 2 (pid 101 is now dead): records strike 1 for layer-2, still tries layer-2 once more, dies before markHealthy()
     const b2 = bootOnce();
     expect(b2.handle.layerId).toBe("2-badlayer0002");
     expect(b2.handle.store.readState().strikes["2-badlayer0002"]?.count).toBe(1);
@@ -261,13 +295,34 @@ describe("bootShim", () => {
         "main.cjs": `
           const helper = require("./helper");
           const legit = require("legit-shell-pkg");
+          const resolvedHelper = require.resolve("./helper");
           let evilBlocked = false;
           try {
             require("evil-planted-pkg");
           } catch (err) {
             evilBlocked = err && err.code === "MODULE_NOT_FOUND";
           }
-          module.exports = { helper, legit, evilBlocked, paths: module.paths };
+          let evilResolveBlocked = false;
+          try {
+            require.resolve("evil-planted-pkg");
+          } catch (err) {
+            evilResolveBlocked = err && err.code === "MODULE_NOT_FOUND";
+          }
+          let unsignedResolveBlocked = false;
+          try {
+            require.resolve("./unsigned.cjs");
+          } catch (err) {
+            unsignedResolveBlocked = err && err.code === "MODULE_NOT_FOUND";
+          }
+          module.exports = {
+            helper,
+            legit,
+            resolvedHelperEndsWith: resolvedHelper.endsWith("helper.cjs"),
+            evilBlocked,
+            evilResolveBlocked,
+            unsignedResolveBlocked,
+            paths: module.paths,
+          };
         `,
       },
       privateKey: kp.privateKey,
@@ -275,7 +330,8 @@ describe("bootShim", () => {
       runtimeEnv: RUNTIME,
     });
 
-    // Also plant evil package directly inside the layer directory's own node_modules!
+    // Plant both an unsigned file inside the layer dir AND an evil package in layer's own node_modules!
+    fs.writeFileSync(path.join(layerDir, "unsigned.cjs"), "module.exports = 'UNSIGNED';\n");
     fs.mkdirSync(path.join(layerDir, "node_modules", "evil-planted-pkg"), { recursive: true });
     fs.writeFileSync(
       path.join(layerDir, "node_modules", "evil-planted-pkg", "index.js"),
@@ -298,7 +354,10 @@ describe("bootShim", () => {
     expect(res.exports).toEqual({
       helper: "verified-helper",
       legit: "from-shell-asar",
+      resolvedHelperEndsWith: true,
       evilBlocked: true,
+      evilResolveBlocked: true,
+      unsignedResolveBlocked: true,
       paths: [path.resolve(shellNodeModules)],
     });
   });
@@ -506,6 +565,47 @@ describe("bootShim", () => {
       layerId: null,
       effectiveVersion: RUNTIME.shellVersion,
       exports: { source: "builtin-worker" },
+    });
+
+    // Crashing brain layer records strikes and quarantines at 2 strikes, then falls back cleanly!
+    stageAndActivate({
+      layersRootDir,
+      component: "brain",
+      id: "6-badbrain0006",
+      version: "1.2.106",
+      seq: 6,
+      entry: "cli.cjs",
+      files: { "cli.cjs": "throw new Error('brain boot crash');" },
+      privateKey: kp.privateKey,
+      keySet,
+      runtimeEnv: RUNTIME,
+    });
+    expect(() => runEntry("brain", "cli.cjs", {
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      allowedNodeModulesPaths: [shellNodeModules],
+      builtinPath: builtinWorker,
+    })).toThrow(/brain boot crash/);
+    expect(() => runEntry("brain", "cli.cjs", {
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      allowedNodeModulesPaths: [shellNodeModules],
+      builtinPath: builtinWorker,
+    })).toThrow(/brain boot crash/);
+    // After 2 strikes, badbrain0006 is quarantined -> falls back to previousGood (5-brainlayer05)!
+    const recovered = runEntry("brain", "cli.cjs", {
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      allowedNodeModulesPaths: [shellNodeModules],
+      builtinPath: builtinWorker,
+    });
+    expect(recovered).toMatchObject({
+      kind: "layer",
+      layerId: "5-brainlayer05",
+      exports: { source: "layer-cli" },
     });
   });
 });

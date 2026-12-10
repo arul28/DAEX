@@ -3,11 +3,12 @@ import path from "node:path";
 import { loadVerifiedModuleFromReader } from "./bootShim";
 import { createLayerStore } from "./layerStore";
 import { LayerVerificationError, normalizeSafeLayerRelativePath } from "./layerVerifier";
-import type {
-  LayerComponent,
-  LayerEventSink,
-  LayerPublicKeySet,
-  LayerRuntimeEnv,
+import {
+  DEFAULT_LAYER_STRIKE_THRESHOLD,
+  type LayerComponent,
+  type LayerEventSink,
+  type LayerPublicKeySet,
+  type LayerRuntimeEnv,
 } from "./types";
 
 /**
@@ -39,6 +40,8 @@ export type RunEntryOptions = {
   }) => void;
   hostRequire?: NodeRequire;
   onEvent?: LayerEventSink;
+  /** Number of entry compile/startup failures before quarantining the layer (defaults to 2). */
+  strikeThreshold?: number;
 };
 
 export type RunEntryResult = {
@@ -106,19 +109,38 @@ export function runEntry(
         effectiveVersion: resolved.manifest.version,
         layerDir: resolved.dir,
       });
-      const loaded = loadVerifiedModuleFromReader({
-        reader: resolved.reader,
-        entryRelPath: safeEntry,
-        allowedNodeModulesPaths: options.allowedNodeModulesPaths,
-        virtualBaseDir: resolved.dir,
-        hostRequire: options.hostRequire,
-      });
-      return {
-        kind: "layer",
-        layerId: resolved.layerId,
-        effectiveVersion: resolved.manifest.version,
-        exports: loaded.exports,
-      };
+      try {
+        const loaded = loadVerifiedModuleFromReader({
+          reader: resolved.reader,
+          entryRelPath: safeEntry,
+          allowedNodeModulesPaths: options.allowedNodeModulesPaths,
+          virtualBaseDir: resolved.dir,
+          hostRequire: options.hostRequire,
+        });
+        return {
+          kind: "layer",
+          layerId: resolved.layerId,
+          effectiveVersion: resolved.manifest.version,
+          exports: loaded.exports,
+        };
+      } catch (error) {
+        const strikeThreshold = Math.max(
+          1,
+          Math.trunc(options.strikeThreshold ?? DEFAULT_LAYER_STRIKE_THRESHOLD),
+        );
+        const outcome = store.recordStrike(resolved.layerId, "layer_entry_error", { strikeThreshold });
+        options.onEvent?.({
+          kind: "layer_boot_fallback",
+          component,
+          layerId: resolved.layerId,
+          reason: "layer_entry_error",
+          strikes: outcome.strikes,
+          fallbackTarget: outcome.quarantined
+            ? (outcome.nextCurrent ? "previous_good" : "builtin")
+            : null,
+        });
+        throw error;
+      }
     }
   }
 
