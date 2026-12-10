@@ -4,7 +4,7 @@ import type { CloudPhoneDevice } from "../../../../shared/cloudPhone";
 // The classic full-colour Tux: the Tux SVG by Larry Ewing, Simon Budig and
 // Anja Gerwinski, made with The GIMP (credited in `NOTICE`). The same render
 // the iPhone app's `LinuxTux` badge uses.
-import tuxArt from "../../../assets/os-marks/tux.png";
+import tuxArt from "../../../assets/os-marks/tux.webp";
 
 /**
  * The Dusk machine card's OS marks: static, no animation, in `currentColor`

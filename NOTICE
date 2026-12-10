@@ -302,5 +302,6 @@ License:    Permission to use and/or modify this image is granted provided you
             acknowledge Larry Ewing and The GIMP if someone asks.
 Bundled as: apps/ios/ADE/Assets.xcassets/LinuxTux.imageset (PNG renders of the
             SVG, not modified), the DAEX Cloud Linux badge in the iPhone app;
-            apps/desktop/src/renderer/assets/os-marks/tux.png (the same
-            render), the DAEX Cloud Linux badge in the desktop and web apps.
+            apps/desktop/src/renderer/assets/os-marks/tux.webp (the same
+            render, lossless WebP), the DAEX Cloud Linux badge in the desktop
+            and web apps.
