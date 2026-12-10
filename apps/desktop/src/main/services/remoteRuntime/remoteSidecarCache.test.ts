@@ -4,7 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReleaseAssetDownloadError } from "../../../../../ade-cli/src/lib/releaseAssets";
-import { resolveBootstrapRuntimeSidecars } from "./remoteBootstrap";
+import { expectedErrorKind } from "../../../shared/expectedError";
+import { connectSentry, type SentryApi } from "../../../shared/sentry/capture";
+import {
+  bundledAgentSkillsPath,
+  bundledNativeDepsPath,
+  bundledNativeHelperPath,
+  bundledPtyHostWorkerPath,
+  bundledRuntimePath,
+  resolveBootstrapRuntimeSidecars,
+} from "./remoteBootstrap";
 import {
   RemoteSidecarFetchError,
   releaseTagForAppVersion,
@@ -313,32 +322,89 @@ describe("resolveBootstrapRuntimeSidecars", () => {
     expect(warn).toHaveBeenCalledWith("remote_runtime.sidecar_fetch_failed", expect.objectContaining({ kind: "network" }));
   });
 
-  it("fails the bootstrap when a first-time install cannot reach the release", async () => {
+  it("fails the bootstrap with a clear offline message marked expected when a first-time install cannot reach the release", async () => {
     const downloadFile = vi.fn(async () => {
       throw new Error("socket hang up");
     });
 
-    await expect(resolveBootstrapRuntimeSidecars({
+    const error = await resolveBootstrapRuntimeSidecars({
       resourcesPath: bundleDir,
       archLabel: ARCH,
       appVersion: "1.2.33",
       remoteRuntimeVersion: null,
       bundledBinary: null,
       sidecarDeps: { cacheRoot, downloadFile, log: () => {} },
-    })).rejects.toThrow(/could not download the linux-arm64 runtime/);
+    }).catch((thrown: unknown) => thrown);
+
+    expect(error).toBeInstanceOf(RemoteSidecarFetchError);
+    expect((error as Error).message).toContain("First-time remote setup requires an internet connection");
+    expect((error as Error).message).toContain("could not download the linux-arm64 runtime");
+    expect(expectedErrorKind(error)).toBe("network");
   });
 
-  it("refuses a checksum mismatch even when the remote could have kept its old runtime", async () => {
-    const downloadFile = releaseTransport({ checksums: checksumsFile({ native: sha256("tampered") }) });
+  it("refuses a checksum mismatch and captures a scrubbed Sentry error even when the remote could have kept its old runtime", async () => {
+    const captureException = vi.fn(() => "evt-checksum");
+    const setFingerprint = vi.fn();
+    const fakeSentry: SentryApi = {
+      withScope: (cb) => cb({ setTag: vi.fn(), setExtras: vi.fn(), setFingerprint, setLevel: vi.fn() }),
+      captureException,
+      addBreadcrumb: vi.fn(),
+      logger: { warn: vi.fn(), error: vi.fn() },
+    };
+    connectSentry(fakeSentry);
+    try {
+      const downloadFile = releaseTransport({ checksums: checksumsFile({ native: sha256("tampered") }) });
 
-    await expect(resolveBootstrapRuntimeSidecars({
-      resourcesPath: bundleDir,
-      archLabel: ARCH,
-      appVersion: "1.2.33",
-      remoteRuntimeVersion: "1.2.30",
-      bundledBinary: null,
-      sidecarDeps: { cacheRoot, downloadFile, log: () => {} },
-    })).rejects.toThrow(/does not match its published checksum/);
+      await expect(resolveBootstrapRuntimeSidecars({
+        resourcesPath: bundleDir,
+        archLabel: ARCH,
+        appVersion: "1.2.33",
+        remoteRuntimeVersion: "1.2.30",
+        bundledBinary: null,
+        sidecarDeps: { cacheRoot, downloadFile, log: () => {} },
+      })).rejects.toThrow(/does not match its published checksum/);
+
+      expect(captureException).toHaveBeenCalledTimes(1);
+      expect(setFingerprint).toHaveBeenCalledWith(["remote_runtime", "sidecar_checksum_mismatch"]);
+    } finally {
+      connectSentry(null as unknown as SentryApi);
+    }
+  });
+
+  it("resolves ptyHostWorker, native helpers, and agent-skills directly from resourcesPath without Resources/runtime", () => {
+    const ptyPath = path.join(bundleDir, "ade-cli", "ptyHostWorker.cjs");
+    const helperPath = path.join(bundleDir, "native", "ade-desktop-driver");
+    const skillsDir = path.join(bundleDir, "agent-skills");
+    fs.mkdirSync(path.dirname(ptyPath), { recursive: true });
+    fs.mkdirSync(path.dirname(helperPath), { recursive: true });
+    fs.mkdirSync(skillsDir, { recursive: true });
+    fs.writeFileSync(ptyPath, "worker");
+    fs.writeFileSync(helperPath, "helper");
+
+    expect(bundledRuntimePath(bundleDir, ARCH)).toBeNull();
+    expect(bundledNativeDepsPath(bundleDir, ARCH)).toBeNull();
+    expect(bundledPtyHostWorkerPath(bundleDir, null)).toBe(ptyPath);
+    expect(bundledNativeHelperPath(bundleDir, null, "ade-desktop-driver")).toBe(helperPath);
+    expect(bundledAgentSkillsPath(bundleDir, null)).toBe(skillsDir);
+  });
+
+  it("keeps process.cwd()/resources/runtime working for local dev builds", () => {
+    const devCwd = fs.mkdtempSync(path.join(os.tmpdir(), "ade-dev-cwd-"));
+    const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(devCwd);
+    try {
+      const devRuntimeDir = path.join(devCwd, "resources", "runtime");
+      fs.mkdirSync(devRuntimeDir, { recursive: true });
+      const devBinary = path.join(devRuntimeDir, BINARY_ASSET);
+      const devNative = path.join(devRuntimeDir, NATIVE_ASSET);
+      fs.writeFileSync(devBinary, BINARY_BYTES);
+      fs.writeFileSync(devNative, NATIVE_BYTES);
+
+      expect(bundledRuntimePath(bundleDir, ARCH)).toBe(devBinary);
+      expect(bundledNativeDepsPath(bundleDir, ARCH)).toBe(devNative);
+    } finally {
+      cwdSpy.mockRestore();
+      fs.rmSync(devCwd, { recursive: true, force: true });
+    }
   });
 });
 

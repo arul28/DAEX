@@ -320,12 +320,14 @@ domains such as `lane_share` admit only a desktop client with no agent identity
 (`mayUseUserOnlyActions`). Account settings use `account_settings`; vault
 values use `account_vault`, which is host/CTO policy-gated.
 
-**Bundled runtime artifacts.** Per-platform `ade-<platform-arch>` binaries and
-their native tarballs live under `apps/desktop/resources/runtime/`. A desktop
-package bundles only its own target
-(`apps/desktop/scripts/runtime-resource-targets.cjs`, `ADE_RUNTIME_TARGET`).
-`remoteSidecarCache.ts` fetches another target's pair from the desktop's exact
-release tag, checks it against `SHA256SUMS`, and caches it under
+**Standalone runtime artifacts.** Per-platform `ade-<platform-arch>` binaries
+and their native tarballs are published as standalone GitHub release assets
+(`daex-<platform-arch>` / `ade-<platform-arch>`). macOS, Windows, and Linux
+`.deb` desktop installers do not bundle `Resources/runtime/`; only the Linux
+AppImage stages its host runtime from `apps/desktop/resources/runtime/` in
+`afterPack` (`ADE_RUNTIME_TARGET` in `build-linux-release`). For remote SSH
+bootstrap, `remoteSidecarCache.ts` fetches the target's pair from the desktop's
+exact release tag on demand, checks it against `SHA256SUMS`, and caches it under
 `<home>/runtime-sidecars/<tag>/<target>/`, so any desktop can bootstrap macOS,
 Linux and Windows x64 machines over SSH. Windows bootstrap needs OpenSSH
 Server, PowerShell 5.1+ and `tar.exe`.

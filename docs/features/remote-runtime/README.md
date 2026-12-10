@@ -383,18 +383,24 @@ channel home is also a warning.
 
 ## Runtime artifact layout
 
-A desktop package carries only its own target's `ade-<platform-arch>` binary
-and `.native.tar.gz` in `apps/desktop/resources/runtime/` (all five would push
-the macOS update ZIP past the Squirrel.Mac limit).
-`runtime-resource-targets.cjs` is the one list (`darwin-arm64`, `darwin-x64`,
-`linux-arm64`, `linux-x64`, `win32-x64`) and modes: `ADE_RUNTIME_TARGET=<target>`
-(exclusive; release jobs), `ADE_RUNTIME_RESOURCES_ALLOW_HOST_ONLY=1` (local), or
-full. Three stages enforce target mode: `assert-runtime-resource-target.mjs`,
-`validate-runtime-resources.mjs` and electron-builder `afterPack`. Packages also
-carry `apps/desktop/resources/agent-skills/`, which SSH bootstrap copies into the
+macOS, Windows, and Linux `.deb` desktop installers do **not** bundle
+`Resources/runtime/` (`ade-<platform-arch>` + `.native.tar.gz`) — local desktop
+runs execute `DAEX Brain` / `ADE.exe` with `Resources/ade-cli/cli.cjs`, and
+remote SSH setup downloads the matching target's standalone release assets on
+demand. Only the **Linux AppImage** still bundles its host runtime sidecar
+(`appImageRuntime.ts` materializes it because AppImage mounts are temporary),
+staged in `afterPack` when `ADE_LINUX_APPIMAGE_BUILD=1`.
+`runtime-resource-targets.cjs` is the one target list (`darwin-arm64`,
+`darwin-x64`, `linux-arm64`, `linux-x64`, `win32-x64`) and modes:
+`ADE_RUNTIME_TARGET=<target>` (exclusive; `build-linux-release`),
+`ADE_RUNTIME_RESOURCES_ALLOW_HOST_ONLY=1` (local Linux packaging), or full.
+`afterPack`, `validate-mac-artifacts.mjs`, `validate-win-artifacts.mjs`, and
+`validate-linux-artifacts.mjs` reject any `Resources/runtime/` payload in macOS,
+Windows, and Linux `.deb` packages. Packages also carry
+`apps/desktop/resources/agent-skills/`, which SSH bootstrap copies into the
 remote DAEX home.
 
-Local same-platform packaging:
+Local dev packaging (for testing SSH bootstrap from an unpublished dev build):
 
 ```bash
 npm --prefix apps/ade-cli run build:static -- --target <target> --out-dir ../desktop/resources/runtime
@@ -402,13 +408,16 @@ npm --prefix apps/ade-cli run build:static -- --target <target> --out-dir ../des
 
 ### Sidecar fetch fallback
 
-A desktop provisioning another platform downloads the missing sidecar
-(`remoteSidecarCache.ts`, entry point `resolveBootstrapRuntimeSidecars`):
-bundled → cache → release, at **this desktop's exact version** (a dev build is
-`unavailable`). Assets are checked against the release's `SHA256SUMS`, staged,
-and published atomically to `<ade home>/runtime-sidecars/<tag>/<target>/`.
-`unavailable` is never fatal; `network` is fatal only for a first install;
-`checksum` is always fatal.
+A packaged desktop provisioning any remote machine downloads the target's
+runtime sidecar (`remoteSidecarCache.ts`, entry point
+`resolveBootstrapRuntimeSidecars`): bundled (Linux AppImage or local dev
+`resources/runtime/`) → cache → release, at **this desktop's exact version** (a
+dev build is `unavailable`). Assets are checked against the release's
+`SHA256SUMS`, staged, and published atomically to
+`<ade home>/runtime-sidecars/<tag>/<target>/`. `unavailable` is never fatal;
+`network` is fatal only for a first-time install (surfacing a clear offline
+error, while already-installed remotes reconnect offline); `checksum` is always
+fatal.
 
 ## Standalone runtime install
 

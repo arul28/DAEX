@@ -204,12 +204,20 @@ Beta builds come from `.github/workflows/beta.yml`.
 ## Size and space
 
 - **Artifact limits** (`artifact-size-budget.cjs`, `npm run
-  assert:artifact-size`): 800 MiB per macOS ZIP, 900 MiB per Windows installer.
-  Squirrel.Mac buffers the whole ZIP and crashes the app past 1 GiB, so the
-  runtime refuses a darwin download over 800 MiB (`artifact_too_large`,
-  `exceedsMacUpdateArtifactLimit`). Missing size metadata is allowed through.
-  Each packaging job pins `ADE_RUNTIME_TARGET` so the bundle carries one
-  runtime target.
+  assert:artifact-size`): 720 MiB per macOS ZIP, 820 MiB per Windows installer,
+  900 MiB per Linux AppImage, and 820 MiB per Linux `.deb`. Squirrel.Mac buffers
+  the whole ZIP and crashes the app past 1 GiB, so the runtime refuses a darwin
+  download over 800 MiB (`artifact_too_large`, `exceedsMacUpdateArtifactLimit`).
+  Missing size metadata is allowed through. macOS, Windows, and Linux `.deb`
+  installers do not bundle `Resources/runtime/` (remote SSH setup fetches
+  standalone release assets on demand); only Linux AppImage bundles its own host
+  runtime (`ADE_RUNTIME_TARGET` in `build-linux-release`).
+- **Compile-cache bounds** (`apps/ade-cli/src/services/runtime/compileCachePrune.ts`):
+  shared by Electron (`compile-cache`) and the Brain (`node-compile`). On a
+  deferred post-startup timer, prunes stale sibling Node-build tag directories
+  AND active-directory entries older than 14 days (`mtimeMs`), then evicts
+  oldest-`mtimeMs` entries until the active cache directory is at or below
+  128 MiB.
 - **Required space**: download `2 × archive + 512 MiB`; install `5 × archive +
   512 MiB`; 512 MiB assumed without metadata.
 
