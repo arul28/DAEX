@@ -15,7 +15,7 @@ import {
   REQUEST_STATUS_METHOD,
   type RequestStatusReply,
 } from "../../desktop/src/shared/runningRequests";
-import { runInCallerScope } from "../../desktop/src/main/services/runtime/callerScope";
+import { callerStoppedWaitingError, runInCallerScope } from "../../desktop/src/main/services/runtime/callerScope";
 
 export type JsonRpcId = string | number | null;
 
@@ -700,13 +700,6 @@ class InFlightRequests {
   }
 }
 
-/** Why a request's caller signal aborted: the reads it started fail with this. */
-function callerGoneError(message: string): Error {
-  const error = new Error(message);
-  error.name = "AbortError";
-  return error;
-}
-
 /**
  * `ade/requests/cancel` (`shared/runningRequests.ts`): the client stopped
  * waiting on these ids. Answered here, beside the status check, so it reaches
@@ -719,7 +712,7 @@ function requestCancelResponse(message: unknown, inFlight: InFlightRequests): { 
   if (request.method !== REQUEST_CANCEL_METHOD) return null;
   const cancelled = inFlight.cancel(
     readRequestStatusIds(request.params),
-    callerGoneError("The caller stopped waiting for this request."),
+    callerStoppedWaitingError(null),
   );
   if (typeof request.id !== "string" && typeof request.id !== "number") return { response: null };
   return { response: { jsonrpc: "2.0", id: request.id, result: { cancelled } } };
@@ -1026,7 +1019,7 @@ export function startJsonRpcServer(handler: JsonRpcHandler, transport: JsonRpcTr
     skippedDroppable.clear();
     activeDispatches.clear();
     // The client is gone: the reads its requests started have nobody to answer.
-    inFlight.abortAll(callerGoneError("The connection that sent this request closed."));
+    inFlight.abortAll(callerStoppedWaitingError(new Error("The connection that sent this request closed.")));
     inFlight.clear();
     resolveIdleWaiters();
     closeTransport();

@@ -1,7 +1,7 @@
 import type { OpenProjectBinding } from "../../../../shared/types";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useGatedReadEffect } from "../../app/pageReadGate";
-import { publishGithubRequestBudget } from "../shared/GithubRateLimitNotice";
+import { publishGithubRequestBudget } from "./githubRequestBudgetStore";
 import {
   applyGithubRequestBudget,
   githubPollPeriodMs,

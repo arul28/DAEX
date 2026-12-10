@@ -165,12 +165,23 @@ export async function joinGithubRead<T>(
       leave = joinSharedReadCallers(start.callers);
       return start.run();
     });
+    let pending = shared;
     if (started) sharedReadCallers.set(shared, started);
     else {
       const callers = sharedReadCallers.get(shared);
-      if (callers) leave = joinSharedReadCallers(callers);
+      if (callers?.controller.signal.aborted) {
+        // Its last caller left and it was cancelled, but it has not unwound
+        // out of the cache yet: this caller still wants an answer, so it
+        // reads on its own instead of inheriting someone else's abort.
+        shared.catch(() => {});
+        const own = startSharedRead(read);
+        leave = joinSharedReadCallers(own.callers);
+        pending = own.run();
+      } else if (callers) {
+        leave = joinSharedReadCallers(callers);
+      }
     }
-    watched = await shared;
+    watched = await pending;
   } catch (error) {
     leave();
     // Only a `GitHubRateLimitError` was noted (`noteGithubRefusal`).

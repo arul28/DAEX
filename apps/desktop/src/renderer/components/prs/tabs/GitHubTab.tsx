@@ -56,7 +56,7 @@ import {
 } from "./GitHubTabCreateLaneDialog";
 import { useCreateLaneFromPrBranch } from "./useCreateLaneFromPrBranch";
 import { GitHubTabView } from "./GitHubTabView";
-import { useGithubRateLimitNotice } from "../shared/GithubRateLimitNotice";
+import { useGithubRateLimitNotice } from "../state/githubRequestBudgetStore";
 import { normalizeGitHubTabSort, type GitHubTabSort } from "./prBlockedSort";
 import { useGitHubTabListModel } from "./useGitHubTabListModel";
 import { useGitHubTabListFilters } from "./useGitHubTabListFilters";

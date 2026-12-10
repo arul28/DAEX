@@ -200,6 +200,12 @@ export function createGithubConditionalRequestCache(
         },
       };
     },
+    /** Tests and benches: forget memory, keep the backing store, as a new process would. */
+    forgetMemory(): void {
+      entries.clear();
+      latestByResource.clear();
+      totalBytes = 0;
+    },
     /** Drops every entry whose resource contains `fragment`, here and in the backing store. */
     deleteContaining(fragment: string): void {
       for (const [key, stored] of [...entries]) {

@@ -19,7 +19,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
  * Writes never read it: a write the person asked for runs to its real outcome.
  *
  * `background`: the work is not something a person is waiting on (a timer in
- * the brain, a client's own poll). Background GitHub requests share a
+ * the brain, a focus catch-up). A client's call is a person's. Background GitHub requests share a
  * per-minute ceiling (`githubRequestGate.ts`); everything else is exempt.
  *
  * Work with no scope at all, in the brain, comes from the brain itself (its
@@ -52,17 +52,25 @@ export function runInCallerScope<T>(scope: CallerScope, run: () => T): T {
   return scopes.run(scope, run);
 }
 
-/** Runs `run` with the given signal and/or background flag, keeping the rest of the current scope. */
+/**
+ * Runs `run` with the given signal and/or background flag, keeping the rest of
+ * the current scope, including when it ends (`live`): a timer armed inside
+ * `run` must not stay a person's work after the request is answered. `live`
+ * opens a scope that ends on its own (a sync command with no RPC scope).
+ */
 export function runWithCaller<T>(
-  options: { signal?: AbortSignal | null; background?: boolean },
+  options: { signal?: AbortSignal | null; background?: boolean | (() => boolean); live?: () => boolean },
   run: () => T,
 ): T {
-  const current = scopes.getStore();
+  const stored = scopes.getStore();
+  const current = liveScope(stored);
   const background = options.background;
-  const live = current ? liveScope(current) : null;
   return scopes.run({
-    signal: options.signal !== undefined ? options.signal : live?.signal ?? null,
-    background: background !== undefined ? () => background : live?.background ?? (() => unscopedIsBackground),
+    signal: options.signal !== undefined ? options.signal : current?.signal ?? null,
+    background: typeof background === "function"
+      ? background
+      : background !== undefined ? () => background : current?.background ?? (() => unscopedIsBackground),
+    live: options.live ?? stored?.live,
   }, run);
 }
 

@@ -1,4 +1,4 @@
-import { callerIsBackground, callerSignal } from "../runtime/callerScope";
+import { callerIsBackground, callerSignal, callerStoppedWaitingError } from "../runtime/callerScope";
 
 /**
  * How many GitHub requests one process sends at once, and how many of them
@@ -18,7 +18,7 @@ import { callerIsBackground, callerSignal } from "../runtime/callerScope";
 export const GITHUB_MAX_REQUESTS_IN_FLIGHT = 6;
 
 /**
- * Background work (the brain's own pollers, a client's timed refresh: see
+ * Background work (the brain's own pollers and timers, focus catch-up: see
  * `callerScope.ts`) may spend at most this many counted requests in any
  * minute. A `304` is free on GitHub and gives its place back. The account has
  * 5,000 an hour (about 83 a minute) for everything: this keeps at most 1,800
@@ -56,21 +56,14 @@ function pruneBackgroundSends(at: number): void {
   if (drop > 0) backgroundSends = backgroundSends.slice(drop);
 }
 
-function abortReason(signal: AbortSignal): unknown {
-  return signal.reason;
-}
-
 /**
  * Waits until background work may send one more request (or the work is no
  * longer background). Resolves with the send's place in the window, or null
  * when it took none.
  */
-function awaitBackgroundPlace(
-  signal: AbortSignal | null | undefined,
-  background: () => boolean,
-): Promise<{ at: number } | null> {
+function awaitBackgroundPlace(signal: AbortSignal | null | undefined): Promise<{ at: number } | null> {
   const tryTake = (): { at: number } | null | false => {
-    if (!background()) return null;
+    if (!callerIsBackground()) return null;
     const at = now();
     pruneBackgroundSends(at);
     if (backgroundSends.length >= GITHUB_BACKGROUND_COUNTED_PER_MINUTE) return false;
@@ -84,7 +77,7 @@ function awaitBackgroundPlace(
     let timer: ReturnType<typeof setTimeout> | null = null;
     const onAbort = (): void => {
       if (timer) clearTimeout(timer);
-      reject(abortReason(signal!));
+      reject(signal!.reason);
     };
     const wait = (): void => {
       const oldest = backgroundSends[0];
@@ -108,18 +101,14 @@ function awaitBackgroundPlace(
 
 /**
  * Resolves with a release function once the request may be sent: a place
- * under the background ceiling (background work only), then one of the six
- * slots. A caller whose `signal` aborts while it waits leaves the line and
- * rejects with the signal's reason, as `fetch` would.
- *
- * `background` defaults to the caller's scope (`callerIsBackground`).
+ * under the background ceiling (background work only, per the caller's scope:
+ * `callerIsBackground`), then one of the six slots. A caller whose `signal`
+ * aborts while it waits leaves the line and rejects with the signal's reason,
+ * as `fetch` would.
  */
-export async function acquireGithubRequestSlot(
-  signal?: AbortSignal | null,
-  options: { background?: () => boolean } = {},
-): Promise<GithubRequestSlotRelease> {
-  if (signal?.aborted) throw abortReason(signal);
-  const place = await awaitBackgroundPlace(signal, options.background ?? callerIsBackground);
+export async function acquireGithubRequestSlot(signal?: AbortSignal | null): Promise<GithubRequestSlotRelease> {
+  if (signal?.aborted) throw signal.reason;
+  const place = await awaitBackgroundPlace(signal);
   const givePlaceBack = (): void => {
     if (!place) return;
     const index = backgroundSends.indexOf(place.at);
@@ -139,7 +128,7 @@ export async function acquireGithubRequestSlot(
   };
   if (signal?.aborted) {
     givePlaceBack();
-    throw abortReason(signal);
+    throw signal.reason;
   }
   if (inFlight < GITHUB_MAX_REQUESTS_IN_FLIGHT) return grant();
   return await new Promise<GithubRequestSlotRelease>((resolve, reject) => {
@@ -147,7 +136,7 @@ export async function acquireGithubRequestSlot(
       const index = waiting.indexOf(admit);
       if (index >= 0) waiting.splice(index, 1);
       givePlaceBack();
-      reject(abortReason(signal!));
+      reject(signal!.reason);
     };
     const admit = (): void => {
       signal?.removeEventListener("abort", onAbort);
@@ -173,7 +162,8 @@ function isGithubRead(input: string | URL, init: RequestInit): boolean {
   } catch {
     return false;
   }
-  if (pathname !== "/graphql" || typeof init.body !== "string") return false;
+  // `/graphql` on github.com, `/api/graphql` on GitHub Enterprise Server.
+  if (!pathname.endsWith("/graphql") || typeof init.body !== "string") return false;
   try {
     const query = (JSON.parse(init.body) as { query?: unknown }).query;
     return typeof query === "string" && !/^\s*mutation/.test(query);
@@ -193,6 +183,41 @@ export function githubRequestSignal(input: string | URL, init: RequestInit): Abo
   if (!caller) return own;
   if (!own) return caller;
   return AbortSignal.any([own, caller]);
+}
+
+/** A request the gate let through: see `admitGithubRequest`. */
+export type GithubRequestAdmission = {
+  /** What the request runs under: its own signal, joined by its caller's for a read. */
+  signal: AbortSignal | null;
+  /** GitHub answered with `status`; a `304` is free and gives its place back. */
+  answered(status: number): void;
+  /** No answer (a transport failure, an abort, or nothing was sent): GitHub did not charge it. */
+  unanswered(): void;
+  /** When the caller stopped waiting, the error the request fails with; else null. */
+  callerGone(): Error | null;
+};
+
+/**
+ * The gate as each GitHub service's `fetchGitHub` goes through it (the
+ * desktop's `githubService.ts` and the brain's `headlessLinearServices.ts`):
+ * the request's signal, its slot, and what GitHub charged for it. Rejects
+ * with `callerStoppedWaitingError` when the caller left while it waited.
+ */
+export async function admitGithubRequest(input: string | URL, init: RequestInit): Promise<GithubRequestAdmission> {
+  const signal = githubRequestSignal(input, init);
+  const callerGone = (): Error | null => (signal?.aborted ? callerStoppedWaitingError(signal.reason) : null);
+  let release: GithubRequestSlotRelease;
+  try {
+    release = await acquireGithubRequestSlot(signal);
+  } catch (error) {
+    throw callerGone() ?? error;
+  }
+  return {
+    signal,
+    answered: (status) => release({ uncounted: status === 304 }),
+    unanswered: () => release({ uncounted: true }),
+    callerGone,
+  };
 }
 
 /** What the gate holds right now, for the request budget and the bench. */
