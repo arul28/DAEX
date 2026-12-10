@@ -2446,6 +2446,8 @@ app.whenReady().then(async () => {
     } else if (originMigrationResult.outcome === "marker_write_failed") {
       originMigrationPending = true;
       pendingOriginMigrationOutcome = "failed";
+    } else if (originMigrationResult.outcome === "retry_cap_reached") {
+      originMigrationPending = true;
     } else if (
       originMigrationResult.outcome === "migrated"
       || originMigrationResult.outcome === "fresh_profile"
