@@ -335,7 +335,7 @@ export type LayerStore = {
   layerDirFor: (layerId: string) => string;
   stage: (input: StageLayerInput) => StageLayerResult;
   activate: (layerId: string, options: { keySet: LayerPublicKeySet | null | undefined; runtimeEnv: LayerRuntimeEnv }) => ActivateLayerResult;
-  markHealthy: (layerId: string, seq: number) => LayerState;
+  markHealthy: (layerId: string, seq: number, minSeq?: number) => LayerState;
   recordStrike: (
     layerId: string,
     reason: string,
@@ -348,6 +348,7 @@ export type LayerStore = {
     keySet: LayerPublicKeySet | null | undefined;
     runtimeEnv: LayerRuntimeEnv;
     verifyAllFiles?: boolean;
+    rejectUndeclaredFiles?: boolean;
   }) => ResolveActiveLayerResult;
   gc: (keep?: number) => LayerGcResult;
 };
@@ -365,7 +366,11 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
   const statePath = path.join(componentDir, LAYER_STATE_FILENAME);
   const lkgStatePath = `${statePath}.lkg`;
 
-  const readStateWithStatus = (): { state: LayerState; recoveredFromCorrupt: boolean } => {
+  const readStateWithStatus = (): {
+    state: LayerState;
+    recoveredFromCorrupt: boolean;
+    safetyLimitsLost: boolean;
+  } => {
     const tryParseFile = (filePath: string): { exists: boolean; state: LayerState | null } => {
       try {
         const raw = fs.readFileSync(filePath, "utf8");
@@ -377,7 +382,9 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     };
 
     const primary = tryParseFile(statePath);
-    if (primary.state) return { state: primary.state, recoveredFromCorrupt: false };
+    if (primary.state) {
+      return { state: primary.state, recoveredFromCorrupt: false, safetyLimitsLost: false };
+    }
 
     if (primary.exists) {
       options.onEvent?.({
@@ -394,12 +401,21 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
         return {
           state: { ...backup.state, current: null },
           recoveredFromCorrupt: true,
+          safetyLimitsLost: false,
         };
       }
-      return { state: emptyLayerState(component, nowMs()), recoveredFromCorrupt: true };
+      return {
+        state: emptyLayerState(component, nowMs()),
+        recoveredFromCorrupt: true,
+        safetyLimitsLost: true,
+      };
     }
 
-    return { state: emptyLayerState(component, nowMs()), recoveredFromCorrupt: false };
+    return {
+      state: emptyLayerState(component, nowMs()),
+      recoveredFromCorrupt: false,
+      safetyLimitsLost: false,
+    };
   };
 
   const readState = (): LayerState => readStateWithStatus().state;
@@ -411,17 +427,17 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       component,
       updatedAtMs: nowMs(),
     };
+    const serialized = `${JSON.stringify(stamped, null, 2)}\n`;
     fs.mkdirSync(componentDir, { recursive: true });
-    // Rotate existing valid primary into `.lkg` before updating primary.
+    // Two-copy durable write: atomically update primary `state.json` first,
+    // then immediately mirror the exact same latest state into `state.json.lkg`
+    // so recovery never lags one write behind on floor or quarantine limits.
+    writeFileAtomicDurableSync(statePath, serialized);
     try {
-      const existingRaw = fs.readFileSync(statePath, "utf8");
-      if (parseLayerState(existingRaw, component, stamped.updatedAtMs) !== null) {
-        writeFileAtomicDurableSync(lkgStatePath, existingRaw);
-      }
+      writeFileAtomicDurableSync(lkgStatePath, serialized);
     } catch {
-      // Missing or corrupt primary does not overwrite a good `.lkg`.
+      // Best-effort mirror; primary already persisted durably.
     }
-    writeFileAtomicDurableSync(statePath, `${JSON.stringify(stamped, null, 2)}\n`);
     return stamped;
   };
 
@@ -433,7 +449,14 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
   };
 
   const stage = (input: StageLayerInput): StageLayerResult => {
-    const state = readState();
+    const { state, safetyLimitsLost } = readStateWithStatus();
+    if (safetyLimitsLost) {
+      return {
+        ok: false,
+        reason: "store_corrupt",
+        detail: "Layer state and backup are both corrupt; refusing to stage until recovered.",
+      };
+    }
     const verified = parseAndVerifyLayerManifest({
       manifestBytes: input.manifestBytes,
       signatureBytes: input.signatureBytes,
@@ -478,7 +501,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
         }
       }
 
-      // Verify every staged file on disk against the signed manifest before atomic rename.
+      // Verify every staged file on disk (and zero undeclared files) before atomic rename.
       const stagedCheck = verifyLayerDirectory({
         dir: tmpDir,
         keySet: input.keySet,
@@ -488,6 +511,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
         newestAcceptedMinSeq: state.newestAcceptedMinSeq,
         revokedIds: Object.keys(state.quarantined),
         verifyAllFiles: true,
+        rejectUndeclaredFiles: true,
         onEvent: options.onEvent,
       });
       if (!stagedCheck.ok) {
@@ -562,7 +586,14 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     if (!fs.existsSync(dir)) {
       return { ok: false, reason: "layer_not_found", detail: `Layer directory not found: ${layerId}` };
     }
-    const state = readState();
+    const { state, safetyLimitsLost } = readStateWithStatus();
+    if (safetyLimitsLost) {
+      return {
+        ok: false,
+        reason: "store_corrupt",
+        detail: "Layer state and backup are both corrupt; refusing to activate because safety floor cannot be established.",
+      };
+    }
     const verified = verifyLayerDirectory({
       dir,
       keySet: opts.keySet,
@@ -572,6 +603,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       newestAcceptedMinSeq: state.newestAcceptedMinSeq,
       revokedIds: Object.keys(state.quarantined),
       verifyAllFiles: true,
+      rejectUndeclaredFiles: true,
       onEvent: options.onEvent,
     });
     if (!verified.ok) return verified;
@@ -584,29 +616,32 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     const nextStrikes = { ...state.strikes };
     delete nextStrikes[layerId];
 
+    // Do NOT advance `floor` or `newestAcceptedMinSeq` until this layer boots
+    // healthy (`markHealthy`), so a crashing new layer can never lock out local
+    // fallback to `previousGood`.
     const saved = writeState({
       ...state,
       current: layerId,
       previousGood: nextPreviousGood,
       strikes: nextStrikes,
-      // Advance newestAcceptedMinSeq immediately from the signed manifest; `floor`
-      // advances once this layer boots healthy so local fallback to `previousGood`
-      // remains permitted if the new layer crashes before healthy.
-      newestAcceptedMinSeq: Math.max(state.newestAcceptedMinSeq, verified.manifest.minSeq ?? 0),
     });
 
     return { ok: true, layerId, manifest: verified.manifest, state: saved };
   };
 
-  const markHealthy = (layerId: string, seq: number): LayerState => {
+  const markHealthy = (layerId: string, seq: number, minSeq?: number): LayerState => {
     const state = readState();
     const nextStrikes = { ...state.strikes };
     delete nextStrikes[layerId];
     const nextFloor = Number.isSafeInteger(seq) && seq > state.floor ? seq : state.floor;
+    const nextAcceptedMinSeq = typeof minSeq === "number" && Number.isSafeInteger(minSeq) && minSeq > state.newestAcceptedMinSeq
+      ? minSeq
+      : state.newestAcceptedMinSeq;
     return writeState({
       ...state,
       strikes: nextStrikes,
       floor: nextFloor,
+      newestAcceptedMinSeq: nextAcceptedMinSeq,
     });
   };
 
@@ -744,6 +779,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     keySet: LayerPublicKeySet | null | undefined;
     runtimeEnv: LayerRuntimeEnv;
     verifyAllFiles?: boolean;
+    rejectUndeclaredFiles?: boolean;
   }): ResolveActiveLayerResult => {
     // Fast-path fail-closed when keys are unconfigured (Wave 2 dormant state).
     if (!hasConfiguredPublicKeys(opts.keySet)) {
@@ -801,6 +837,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
         newestAcceptedMinSeq: state.newestAcceptedMinSeq,
         revokedIds,
         verifyAllFiles: opts.verifyAllFiles,
+        rejectUndeclaredFiles: opts.rejectUndeclaredFiles,
         onEvent: options.onEvent,
       });
       if (verified.ok) {

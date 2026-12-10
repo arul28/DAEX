@@ -137,6 +137,11 @@ import {
 } from "../../desktop/src/main/services/chat/sdkWorkerProcess";
 import { PROXY_HEALTH_PROBE_COMMAND, probeProxyHealthOnce } from "./services/proxy/cliProxyApiSupervisor";
 import { computeRuntimeBuildHash, computeRuntimeBuildStamp } from "./services/runtime/runtimeBuildIdentity";
+import {
+  resolveActiveBrainLayer,
+  resolveLayersRootDir,
+  resolveLayerSigningConfig,
+} from "../../desktop/src/main/services/shared/layers";
 import YAML from "yaml";
 import {
   CURSOR_CLOUD_HELP,
@@ -30944,6 +30949,36 @@ function isMachineDefaultRuntimeSocket(socketPath: string): boolean {
   return isMachineEndpointName(candidate, resolveMachineEndpointNames().runtime);
 }
 
+function isPackagedCliScriptPath(filePath: string | null): boolean {
+  if (!filePath) return false;
+  const dir = path.dirname(path.resolve(filePath));
+  if (path.basename(dir).toLowerCase() !== "ade-cli") return false;
+  const resourcesDir = path.dirname(dir);
+  return (
+    fs.existsSync(path.join(resourcesDir, "app.asar"))
+    || fs.existsSync(path.join(resourcesDir, "app-arm64.asar"))
+    || fs.existsSync(path.join(resourcesDir, "app-x64.asar"))
+  );
+}
+
+function resolveActiveBrainLayerHashForCli(cliFilePath: string | null): string | null {
+  try {
+    const packaged = isPackagedCliScriptPath(cliFilePath);
+    const signingConfig = resolveLayerSigningConfig({ isPackaged: packaged, env: process.env });
+    const active = resolveActiveBrainLayer({
+      layersRootDir: resolveLayersRootDir(resolveMachineAdeDir(process.env)),
+      keySet: signingConfig.keySet,
+      runtimeEnv: {
+        shellVersion: BUNDLED_VERSION || VERSION,
+        bakedFloor: signingConfig.bakedFloor,
+      },
+    });
+    return active?.layerId ?? null;
+  } catch {
+    return null;
+  }
+}
+
 function prepareMachineRuntimeDaemonCommand(serviceCommand: AdeServiceCommand): {
   args: string[];
   buildHash: string | null;
@@ -30962,10 +30997,10 @@ function prepareMachineRuntimeDaemonCommand(serviceCommand: AdeServiceCommand): 
   ) {
     args.splice(0, 1, CLI_DIST_PATH, "serve");
     filePath = CLI_DIST_PATH;
-    buildHash = computeRuntimeBuildHash(filePath);
+    buildHash = resolveActiveBrainLayerHashForCli(filePath) ?? computeRuntimeBuildHash(filePath);
   } else if (runsThisNode && args[0]) {
     filePath = path.resolve(args[0]);
-    buildHash = computeRuntimeBuildHash(filePath);
+    buildHash = resolveActiveBrainLayerHashForCli(filePath) ?? computeRuntimeBuildHash(filePath);
   } else if (fs.existsSync(serviceCommand.command)) {
     filePath = path.resolve(serviceCommand.command);
     buildHash = computeRuntimeBuildHash(filePath);

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import Module from "node:module";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 
 import {
   createLayerStore,
@@ -152,6 +153,26 @@ function defaultOsBootTimeMs(nowMs: () => number): number {
   const uptime = os.uptime();
   if (!Number.isFinite(now) || !Number.isFinite(uptime) || uptime < 0) return 0;
   return Math.floor(now - uptime * 1000);
+}
+
+function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    return code === "EPERM";
+  }
+}
+
+function stripShebangAndBom(content: string): string {
+  let code = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
+  if (code.startsWith("#!")) {
+    const nl = code.indexOf("\n");
+    code = nl === -1 ? "" : code.slice(nl);
+  }
+  return code;
 }
 
 type NodeModuleInternals = {
@@ -381,9 +402,31 @@ export function loadVerifiedModuleFromReader(options: LoadVerifiedModuleOptions)
     mod.require = lockedRequire;
     moduleCache.set(safeRel, mod);
 
-    const compileFn = (mod as unknown as { _compile: (code: string, filename: string) => void })._compile;
+    // Compile strictly via `vm.runInThisContext(Module.wrap(...))` and pass our
+    // exact `lockedRequire` directly — `Module.prototype._compile` constructs a
+    // fresh `makeRequireFunction(mod)` whose `require.resolve` bypasses
+    // `mod.require.resolve` and hits the filesystem directly.
+    const wrappedSource = Module.wrap(stripShebangAndBom(verifiedBuf.toString("utf8")));
     try {
-      compileFn.call(mod, verifiedBuf.toString("utf8"), virtualFilename);
+      const compiledWrapper = vm.runInThisContext(wrappedSource, {
+        filename: virtualFilename,
+        lineOffset: 0,
+        displayErrors: true,
+      }) as (
+        exports: unknown,
+        require: NodeRequire,
+        module: NodeModule,
+        __filename: string,
+        __dirname: string,
+      ) => void;
+      compiledWrapper.call(
+        mod.exports,
+        mod.exports,
+        lockedRequire,
+        mod,
+        virtualFilename,
+        path.dirname(virtualFilename),
+      );
       mod.loaded = true;
     } catch (error) {
       moduleCache.delete(safeRel);
@@ -415,6 +458,7 @@ export type RunBootShimOptions = {
   relaunchAndExit: (info: { layerId: string; strikes: number; quarantined: boolean; error: unknown }) => void;
   strikeThreshold?: number;
   pid?: number;
+  isPidAlive?: (pid: number) => boolean;
   nowMs?: () => number;
   getOsBootTimeMs?: () => number;
   hostRequire?: NodeRequire;
@@ -446,6 +490,7 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
   const nowMs = options.nowMs ?? Date.now;
   const getOsBootTimeMs = options.getOsBootTimeMs ?? (() => defaultOsBootTimeMs(nowMs));
   const pid = options.pid ?? process.pid;
+  const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
   const strikeThreshold = Math.max(1, Math.trunc(options.strikeThreshold ?? DEFAULT_LAYER_STRIKE_THRESHOLD));
 
   const bootEvents: LayerTelemetryEvent[] = [];
@@ -465,11 +510,23 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
   const currentOsBootTimeMs = getOsBootTimeMs();
 
   // Step 1: Evaluate prior launch marker for pre-window JS layer crash (no native dump required!).
+  // Guard against secondary launches (double-click, deeplink) while a primary instance is still
+  // alive: if `priorMarker.pid` is another still-running process on the same OS boot, do NOT
+  // record a false strike and do NOT overwrite or clobber the primary's launch marker.
   let priorBootFallbackFrom: string | null = null;
   let priorBootFallbackReason: string | null = null;
   const priorMarker = readLayerLaunchMarker(markerPath);
-  if (
+  const priorProcessStillAlive = Boolean(
     priorMarker
+    && priorMarker.pid !== pid
+    && Number.isFinite(currentOsBootTimeMs)
+    && priorMarker.startedAtMs >= currentOsBootTimeMs
+    && isPidAlive(priorMarker.pid),
+  );
+  const ownsLaunchMarker = !priorProcessStillAlive;
+  if (
+    ownsLaunchMarker
+    && priorMarker
     && priorMarker.layerId !== null
     && priorMarker.shellVersion === options.runtimeEnv.shellVersion
     && !priorMarker.healthy
@@ -503,13 +560,15 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
 
   const activeLayerId = resolved.kind === "layer" ? resolved.layerId : null;
   const activeLayerSeq = resolved.kind === "layer" ? resolved.manifest.seq : null;
+  const activeLayerMinSeq = resolved.kind === "layer" ? resolved.manifest.minSeq : undefined;
   const effectiveVersion = resolved.kind === "layer"
     ? resolved.manifest.version
     : options.runtimeEnv.shellVersion;
   const verifiedReader = resolved.kind === "layer" ? resolved.reader : null;
   const markerKey = bootMarkerKey(options.runtimeEnv.shellVersion, activeLayerId);
 
-  // Step 3: Write unified launch marker atomically before loading any JS bundle.
+  // Step 3: Write unified launch marker atomically before loading any JS bundle
+  // (skipped when another live instance already owns the launch marker).
   let currentMarker: LayerLaunchMarker = {
     schema: LAYER_MARKER_SCHEMA_VERSION,
     key: markerKey,
@@ -524,10 +583,12 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
     cleanQuit: false,
     strikeRecorded: false,
   };
-  try {
-    writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
-  } catch {
-    // Non-fatal: failing to persist a marker must never brick launch.
+  if (ownsLaunchMarker) {
+    try {
+      writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
+    } catch {
+      // Non-fatal: failing to persist a marker must never brick launch.
+    }
   }
 
   let runtimeHooks: BootRuntimeHooks = {};
@@ -553,10 +614,12 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
       ...currentMarker,
       strikeRecorded: true,
     };
-    try {
-      writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
-    } catch {
-      // Best-effort marker update before exit.
+    if (ownsLaunchMarker) {
+      try {
+        writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
+      } catch {
+        // Best-effort marker update before exit.
+      }
     }
     emitEvent({
       kind: "shim_relaunch",
@@ -599,14 +662,16 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
         healthy: true,
         healthyAtMs: nowMs(),
       };
-      try {
-        writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
-      } catch {
-        // Best-effort marker update.
+      if (ownsLaunchMarker) {
+        try {
+          writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
+        } catch {
+          // Best-effort marker update.
+        }
       }
       if (activeLayerId !== null && activeLayerSeq !== null) {
         try {
-          store.markHealthy(activeLayerId, activeLayerSeq);
+          store.markHealthy(activeLayerId, activeLayerSeq, activeLayerMinSeq);
         } catch {
           // Best-effort floor ratchet.
         }
@@ -624,10 +689,12 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
         ...currentMarker,
         cleanQuit: true,
       };
-      try {
-        writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
-      } catch {
-        // Best-effort clean-quit mark.
+      if (ownsLaunchMarker) {
+        try {
+          writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
+        } catch {
+          // Best-effort clean-quit mark.
+        }
       }
       try {
         runtimeHooks.onCleanQuit?.();

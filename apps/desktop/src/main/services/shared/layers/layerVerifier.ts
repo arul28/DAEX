@@ -741,8 +741,57 @@ export type VerifyLayerDirectoryInput = {
   newestAcceptedMinSeq?: number;
   revokedIds?: ReadonlySet<string> | readonly string[];
   verifyAllFiles?: boolean;
+  /** When true, rejects any file or symlink inside `dir` not declared in `manifest.files[]` (plus `layer.json` & `layer.json.sig`). */
+  rejectUndeclaredFiles?: boolean;
   onEvent?: LayerEventSink;
 };
+
+/**
+ * Walks `canonicalDir` recursively without following symlinks and verifies that
+ * every regular file is declared in `allowedRelPaths` (and no symlinks exist).
+ */
+function verifyNoUndeclaredFiles(
+  canonicalDir: string,
+  declaredPaths: ReadonlySet<string>,
+): { ok: true } | { ok: false; reason: "symlink_refused" | "undeclared_file_present" | "io_error"; detail: string } {
+  const stack: Array<{ absDir: string; relPrefix: string }> = [{ absDir: canonicalDir, relPrefix: "" }];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current.absDir, { withFileTypes: true });
+    } catch {
+      return { ok: false, reason: "io_error", detail: "Unable to scan layer directory for undeclared files." };
+    }
+    for (const entry of entries) {
+      const relPath = current.relPrefix ? `${current.relPrefix}/${entry.name}` : entry.name;
+      const absPath = path.join(current.absDir, entry.name);
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(absPath);
+      } catch {
+        return { ok: false, reason: "io_error", detail: `Unable to stat layer entry: ${relPath}` };
+      }
+      if (stat.isSymbolicLink()) {
+        return { ok: false, reason: "symlink_refused", detail: `Symlink refused in layer directory: ${relPath}` };
+      }
+      if (stat.isDirectory()) {
+        stack.push({ absDir: absPath, relPrefix: relPath });
+        continue;
+      }
+      if (!stat.isFile()) {
+        return { ok: false, reason: "undeclared_file_present", detail: `Unsupported file type in layer directory: ${relPath}` };
+      }
+      if (relPath === LAYER_MANIFEST_FILENAME || relPath === LAYER_SIGNATURE_FILENAME) {
+        continue;
+      }
+      if (!declaredPaths.has(relPath)) {
+        return { ok: false, reason: "undeclared_file_present", detail: `Undeclared file present in signed layer: ${relPath}` };
+      }
+    }
+  }
+  return { ok: true };
+}
 
 /**
  * Verifies an on-disk layer directory (`layer.json` + `layer.json.sig`), refusing
@@ -824,6 +873,20 @@ export function verifyLayerDirectory(input: VerifyLayerDirectoryInput): LayerDir
     const allOk = reader.verifyAllFiles();
     if (!allOk.ok) {
       return { ok: false, reason: allOk.reason, detail: allOk.detail };
+    }
+  }
+
+  if (input.rejectUndeclaredFiles) {
+    const declaredSet = new Set(reader.listFiles());
+    const cleanTree = verifyNoUndeclaredFiles(canonicalDir, declaredSet);
+    if (!cleanTree.ok) {
+      input.onEvent?.({
+        kind: "verification_failed",
+        component: verified.manifest.component,
+        layerId: verified.manifest.id,
+        reason: cleanTree.reason,
+      });
+      return { ok: false, reason: cleanTree.reason, detail: cleanTree.detail };
     }
   }
 

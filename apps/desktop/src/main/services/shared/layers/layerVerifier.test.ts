@@ -277,6 +277,15 @@ describe("layerVerifier", () => {
     fs.writeFileSync(path.join(layerDir, LAYER_MANIFEST_FILENAME), manifestBytes);
     fs.writeFileSync(path.join(layerDir, LAYER_SIGNATURE_FILENAME), signatureBytes);
 
+    const rejectedExtra = verifyLayerDirectory({
+      dir: layerDir,
+      keySet: { active: kp.publicPem },
+      runtimeEnv: DEFAULT_RUNTIME,
+      verifyAllFiles: true,
+      rejectUndeclaredFiles: true,
+    });
+    expect(rejectedExtra).toMatchObject({ ok: false, reason: "undeclared_file_present" });
+
     const verified = verifyLayerDirectory({
       dir: layerDir,
       keySet: { active: kp.publicPem },

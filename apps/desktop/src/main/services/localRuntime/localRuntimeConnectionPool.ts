@@ -1094,12 +1094,20 @@ function isCompatibleRuntimeVersion(args: {
 }): boolean {
   if (!args.runtimeVersion) return true;
   if (args.runtimeVersion === args.appVersion) return true;
-  if (
-    args.activeBrainLayer
-    && args.protocolCompatible === true
-    && args.runtimeBuildHash === args.activeBrainLayer.layerId
-  ) {
-    return true;
+  if (args.protocolCompatible === true) {
+    if (args.activeBrainLayer && args.runtimeBuildHash === args.activeBrainLayer.layerId) {
+      return true;
+    }
+    // Desktop-only layer (effective appVersion > shellVersion) with no active
+    // brain layer: accept the bundled built-in brain when its protocol is
+    // compatible and its `cli-impl.cjs` build hash matches.
+    if (
+      !args.activeBrainLayer
+      && args.expectedBuildHash != null
+      && args.runtimeBuildHash === args.expectedBuildHash
+    ) {
+      return true;
+    }
   }
   return (
     args.runtimeVersion === PLACEHOLDER_RUNTIME_VERSION &&
