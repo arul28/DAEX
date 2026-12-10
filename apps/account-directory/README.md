@@ -1510,8 +1510,13 @@ with the secret `CLERK_WEBHOOK_SIGNING_SECRET`). `user.created` and
 `user.deleted` send one PostHog event each, `ade_signed_up` or
 `ade_account_deleted`, with the secret-free project token
 `POSTHOG_PROJECT_TOKEN`. `session.revoked` and `session.removed` clean up
-device OAuth grants associated with that Clerk session. Subscribe the Clerk
-webhook endpoint to all five event types. The event uuid comes from the Clerk
+device OAuth grants associated with that Clerk session. The minute cron also
+reads each such session from Clerk's Backend API (`GET /v1/sessions/:id`,
+`CLERK_SECRET_KEY`) every 6 hours while it is open, and a revoked or removed
+session gets the same cleanup, so the result does not depend on the delivery
+(`clerk_session_checks`, migration 0115). An ended or expired session leaves
+the grant alone. Subscribe the Clerk webhook endpoint to all five event types.
+The event uuid comes from the Clerk
 user id, so
 a retry, or the weekly backfill, never makes a second copy. An account whose
 Clerk private or public metadata holds `ade_internal: true` (tests, smoke

@@ -22,6 +22,11 @@ import { logCloud, reportCloudFailure } from "./cloud/store";
  * `X-ADE-Machine-Key`, and `refuseSignedOutMachine` answers
  * `machine_signed_out` for a key that was removed: one point read, only when
  * the header is there.
+ *
+ * A grant made by a device sign-in also keeps the Clerk session that approved
+ * it. When that session is revoked or removed its grants end the same way,
+ * from Clerk's webhook or from the minute cron's read of the session
+ * (`checkGrantSessions`), whichever comes first.
  */
 
 export const MACHINE_KEY_HEADER = "x-ade-machine-key";
@@ -50,6 +55,22 @@ const CRON_BATCH = 20;
 
 /** Revoked-session tombstones expire after 7 days (well beyond any in-flight device sign-in). */
 const REVOKED_SESSION_RETENTION_MS = 7 * DAY_MS;
+
+/** How often the cron asks Clerk about a session that a live kept grant was made through. */
+export const SESSION_CHECK_INTERVAL_MS = 6 * 60 * 60_000;
+/** The wait after a read Clerk did not answer (unreachable, rate-limited, 5xx). */
+const SESSION_CHECK_RETRY_MS = 30 * 60_000;
+/** Sessions read per minute tick. */
+const SESSION_CHECK_BATCH = 10;
+/** Session states that end the grants made through the session: the same two events the webhook takes. */
+const ENDING_SESSION_STATUSES = new Set(["revoked", "removed"]);
+/**
+ * Final states that leave the grants alone: signing out of the browser that
+ * approved a sign-in (`ended`) does not sign the computer out, as with any
+ * device sign-in. Never asked about again. Every other state (`active`,
+ * `pending`, one Clerk adds later) is asked about again later.
+ */
+const FINAL_SESSION_STATUSES = new Set(["ended", "expired", "abandoned", "replaced"]);
 
 export type MachineGrantRevokeEnv = {
   DB: D1Database;
@@ -786,4 +807,121 @@ export async function runMachineGrantRevokes(
   `)
     .bind(nowMs - REVOKED_SESSION_RETENTION_MS)
     .run();
+
+  await checkGrantSessions(env, nowMs, options);
+}
+
+type ClerkSessionRead =
+  | { kind: "found"; status: string; userId: string | null }
+  | { kind: "missing" }
+  | { kind: "unavailable"; status: number };
+
+/** One read of a Clerk session's state through the Backend API. */
+async function readClerkSession(env: MachineGrantRevokeEnv, sessionId: string): Promise<ClerkSessionRead> {
+  const secretKey = env.CLERK_SECRET_KEY?.trim();
+  if (!secretKey) return { kind: "unavailable", status: 0 };
+  try {
+    const response = await fetch(`${CLERK_BACKEND_API_URL}/sessions/${encodeURIComponent(sessionId)}`, {
+      headers: { authorization: `Bearer ${secretKey}` },
+      signal: AbortSignal.timeout(CLERK_TIMEOUT_MS),
+    });
+    if (response.status === 404) {
+      await response.body?.cancel().catch(() => {});
+      return { kind: "missing" };
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return { kind: "unavailable", status: response.status };
+    }
+    const body = await response.json().catch(() => null) as { status?: unknown; user_id?: unknown } | null;
+    const status = typeof body?.status === "string" ? body.status.trim().toLowerCase() : "";
+    if (!status) return { kind: "unavailable", status: response.status };
+    return { kind: "found", status, userId: typeof body?.user_id === "string" ? body.user_id : null };
+  } catch {
+    return { kind: "unavailable", status: 0 };
+  }
+}
+
+/**
+ * The webhook's outcome without the webhook: ask Clerk about each session a
+ * live kept grant was made through, and end that session's grants when Clerk
+ * says the session was revoked or removed (`revokeSessionGrants`, the same
+ * path the webhook takes, so a later or repeated delivery changes nothing).
+ *
+ * A session is asked about while it can still be revoked, every
+ * `SESSION_CHECK_INTERVAL_MS`; once Clerk reports a final state it is never
+ * asked again. Grants kept without a session (an upload, or a sign-in from
+ * before sessions were recorded) are not covered here; Remove from account
+ * still ends them.
+ */
+export async function checkGrantSessions(
+  env: MachineGrantRevokeEnv,
+  nowMs: number,
+  options?: { syncRelaySignOut?: (entry: PendingRelaySignOut) => Promise<boolean> },
+): Promise<void> {
+  // A check row outlives its grants only until the next tick.
+  await env.DB.prepare(`
+    delete from clerk_session_checks
+     where not exists (
+       select 1 from machine_grants g
+        where g.user_id = clerk_session_checks.user_id and g.clerk_session_id = clerk_session_checks.clerk_session_id
+     )
+  `).run();
+  if (!env.CLERK_SECRET_KEY?.trim()) return;
+
+  const due = (await env.DB.prepare(`
+    select g.user_id, g.clerk_session_id
+      from machine_grants g
+      left join clerk_session_checks c
+        on c.user_id = g.user_id and c.clerk_session_id = g.clerk_session_id
+     where g.clerk_session_id is not null and g.revoke_requested_at is null
+       and (c.user_id is null or (c.next_check_at is not null and c.next_check_at <= ?1))
+     group by g.user_id, g.clerk_session_id
+     order by coalesce(min(c.next_check_at), 0)
+     limit ?2
+  `).bind(nowMs, SESSION_CHECK_BATCH).all<{ user_id: string; clerk_session_id: string }>()).results ?? [];
+
+  const record = (row: { user_id: string; clerk_session_id: string }, nextCheckAt: number | null, status: string) =>
+    env.DB.prepare(`
+      insert into clerk_session_checks (user_id, clerk_session_id, next_check_at, last_status, checked_at)
+      values (?1, ?2, ?3, ?4, ?5)
+      on conflict (user_id, clerk_session_id) do update set
+        next_check_at = excluded.next_check_at, last_status = excluded.last_status, checked_at = excluded.checked_at
+    `).bind(row.user_id, row.clerk_session_id, nextCheckAt, status, nowMs).run();
+
+  for (const row of due) {
+    const read = await readClerkSession(env, row.clerk_session_id);
+    if (read.kind === "unavailable") {
+      await record(row, nowMs + SESSION_CHECK_RETRY_MS, "unavailable");
+      logCloud("directory.session_check_unavailable", { code: read.status === 0 ? "unreachable_or_unconfigured" : `http_${read.status}` });
+      continue;
+    }
+    if (read.kind === "missing") {
+      await record(row, null, "missing");
+      continue;
+    }
+    if (read.userId !== null && read.userId !== row.user_id) {
+      // Never expected: the session was recorded from a verified id_token of this account.
+      await record(row, null, "other_account");
+      reportCloudFailure("directory.session_check_account_mismatch", { userId: row.user_id }, "directory");
+      continue;
+    }
+    if (ENDING_SESSION_STATUSES.has(read.status)) {
+      const result = await revokeSessionGrants(env, {
+        userId: row.user_id,
+        sessionId: row.clerk_session_id,
+        nowMs,
+        ...(options?.syncRelaySignOut ? { syncRelaySignOut: options.syncRelaySignOut } : {}),
+      });
+      await record(row, result.needsRetry ? nowMs + SESSION_CHECK_RETRY_MS : null, read.status);
+      logCloud("directory.session_check_ended_grants", {
+        status: read.status,
+        grantsRevoked: result.revoked,
+        grantsPending: result.pending,
+        machinesSignedOut: result.signedOutMachineKeys.length,
+      });
+      continue;
+    }
+    await record(row, FINAL_SESSION_STATUSES.has(read.status) ? null : nowMs + SESSION_CHECK_INTERVAL_MS, read.status);
+  }
 }
