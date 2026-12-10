@@ -223,7 +223,7 @@ test("afterPack Electron tamper fuses match the locked front-door shell contract
   assert.equal(config[FuseV1Options.OnlyLoadAppFromAsar], true);
   assert.equal(config[FuseV1Options.EnableNodeOptionsEnvironmentVariable], false);
   assert.equal(config[FuseV1Options.EnableNodeCliInspectArguments], false);
-  assert.equal(config[FuseV1Options.GrantFileProtocolExtraPrivileges], true);
+  assert.equal(config[FuseV1Options.GrantFileProtocolExtraPrivileges], false);
 
   // Platform target binary resolution (macOS .app, Windows .exe, Linux deb, Linux AppImage .bin)
   assert.equal(
@@ -276,7 +276,7 @@ test("afterPack Electron tamper fuses match the locked front-door shell contract
   assert.equal(flipped[FuseV1Options.OnlyLoadAppFromAsar], FuseState.ENABLE);
   assert.equal(flipped[FuseV1Options.EnableNodeOptionsEnvironmentVariable], FuseState.DISABLE);
   assert.equal(flipped[FuseV1Options.EnableNodeCliInspectArguments], FuseState.DISABLE);
-  assert.equal(flipped[FuseV1Options.GrantFileProtocolExtraPrivileges], FuseState.ENABLE);
+  assert.equal(flipped[FuseV1Options.GrantFileProtocolExtraPrivileges], FuseState.DISABLE);
 
   // Unsigned macOS dir build (`mac.identity=null`) must reset ad-hoc Darwin signature;
   // signed macOS build leaves signing to electron-builder (`resetAdHocDarwinSignature: false`).

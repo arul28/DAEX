@@ -5,8 +5,14 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  LAYER_BAKED_FLOOR,
+  LAYER_SIGNING_KEYS,
+  resolveLayerSigningConfig,
+} from "./layerSigningKeys";
+import {
   openVerifiedReader,
   parseAndVerifyLayerManifest,
+  resolveConfiguredPublicKeys,
   verifyLayerDirectory,
 } from "./layerVerifier";
 import {
@@ -144,6 +150,46 @@ describe("layerVerifier", () => {
       keySet,
       runtimeEnv: DEFAULT_RUNTIME,
     })).toMatchObject({ ok: false, reason: "unknown_key_id" });
+  });
+
+  it("resolves both baked production Ed25519 SPKI public keys and ignores test env overrides when packaged", () => {
+    const keys = resolveConfiguredPublicKeys(LAYER_SIGNING_KEYS);
+    expect(keys.size).toBe(2);
+
+    const activeKey = keys.get("active-2026-12");
+    const nextKey = keys.get("next-2026-12");
+    expect(activeKey).toBeInstanceOf(crypto.KeyObject);
+    expect(nextKey).toBeInstanceOf(crypto.KeyObject);
+    expect(activeKey?.type).toBe("public");
+    expect(activeKey?.asymmetricKeyType).toBe("ed25519");
+    expect(nextKey?.type).toBe("public");
+    expect(nextKey?.asymmetricKeyType).toBe("ed25519");
+    expect(activeKey?.export({ type: "spki", format: "der" }).equals(
+      nextKey!.export({ type: "spki", format: "der" }),
+    )).toBe(false);
+
+    const testKp = generateKeyPair();
+    for (const bakedKeyId of ["active-2026-12", "next-2026-12"] as const) {
+      const forged = buildSignedManifest({ keyId: bakedKeyId }, testKp.privateKey);
+      expect(parseAndVerifyLayerManifest({
+        manifestBytes: forged.manifestBytes,
+        signatureBytes: forged.signatureBytes,
+        keySet: LAYER_SIGNING_KEYS,
+        runtimeEnv: DEFAULT_RUNTIME,
+      })).toMatchObject({ ok: false, reason: "invalid_signature" });
+    }
+
+    const packagedConfig = resolveLayerSigningConfig({
+      isPackaged: true,
+      env: {
+        ADE_LAYER_TEST_PUBLIC_KEY: testKp.publicPem,
+        ADE_LAYER_TEST_KEY_ID: "rogue-test-key",
+        ADE_LAYER_TEST_FLOOR: "99",
+      },
+    });
+    expect(packagedConfig.keySet).toBe(LAYER_SIGNING_KEYS);
+    expect(packagedConfig.bakedFloor).toBe(LAYER_BAKED_FLOOR);
+    expect(LAYER_BAKED_FLOOR).toBe(0);
   });
 
   it("fails closed whenever no valid public keys are configured", () => {

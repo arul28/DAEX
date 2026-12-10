@@ -1,11 +1,13 @@
 import type { LayerPublicKeySet } from "./types";
 
 /**
- * Baked-in Ed25519 signing key slots for fast signed JS layers.
+ * Baked-in Ed25519 SPKI public signing keys for fast signed JS layers.
  *
- * Wave 2 ships with empty slots (`active: null`, `next: null`) and `bakedFloor = 0`
- * so production packaged builds fail closed (100% dormant/OFF) until Wave 3
- * configures real release keys.
+ * Production keys (`active-2026-12` and `next-2026-12`) are baked into the
+ * Wave 2 shell with `LAYER_BAKED_FLOOR = 0` so shipped shells are already able
+ * to verify Wave 3's signed layers without requiring another full shell
+ * release. Fast layers still remain 100% dormant/OFF in production during
+ * Wave 2 because no CI job or Traffic Cop ring offers any layer yet.
  *
  * Unpackaged (dev/test) builds support `ADE_LAYER_TEST_PUBLIC_KEY` (and optional
  * `ADE_LAYER_TEST_KEY_ID`, `ADE_LAYER_TEST_NEXT_PUBLIC_KEY`,
@@ -13,10 +15,10 @@ import type { LayerPublicKeySet } from "./types";
  * Packaged builds NEVER read test env overrides.
  */
 export const LAYER_SIGNING_KEYS: Readonly<LayerPublicKeySet> = Object.freeze({
-  active: null,
-  activeKeyId: "active",
-  next: null,
-  nextKeyId: "next",
+  active: "MCowBQYDK2VwAyEA/Shugk3CMDxVq32kXCB+uD2qpn9uWnf3DAYTAtSXiP8=",
+  activeKeyId: "active-2026-12",
+  next: "MCowBQYDK2VwAyEAi0FqFZVwL9U4SbzPasNEyjoHSpp4aIO4wxETuqhh8D0=",
+  nextKeyId: "next-2026-12",
 });
 
 export const LAYER_BAKED_FLOOR = 0;

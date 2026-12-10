@@ -31,8 +31,10 @@ Paths are relative to `apps/desktop/src/` unless they start with `apps/`.
   `layerStore.ts`, `bootShim.ts`, `execStub.ts`, `activeLayers.ts`),
   `apps/ade-cli/src/brainStubEntry.ts`, `apps/ade-cli/src/layerExecEntry.ts`:
   locked front-door shell (Electron fuses), permanent Brain stub (`cli.cjs` →
-  `cli-impl.cjs`), app-agnostic Ed25519 signed-layer SDK core (dormant/OFF by
-  default when signing keys are empty), evidenced pre-window crash referee and
+  `cli-impl.cjs`), app-agnostic Ed25519 signed-layer SDK core (production
+  Ed25519 SPKI public keys `active-2026-12` + `next-2026-12` baked in with
+  `LAYER_BAKED_FLOOR = 0`; dormant/OFF in Wave 2 until Wave 3 CI/Traffic Cop
+  offers signed layers), evidenced pre-window crash referee and
   external fallback payload rescue cache (stored outside the app bundle under
   `~/.ade/rescue/` / `%LOCALAPPDATA%\ADE\rescue\`), unified boot-shim +
   crash-referee ownership, and `effectiveAppVersion()`.
@@ -205,7 +207,10 @@ Beta is an update track of the normal install, not a separate app: same
   it to `<db>.pre-<version>-from-<previous>.bak` (SQLite online backup; Scouts
   database included). Settings › Advanced › Database copies lists them.
 - **Locked front-door shell, permanent Brain stub, and signed-layer SDK core**
-  (dormant/OFF until Wave 3 signing keys are provisioned):
+  (production Ed25519 SPKI public keys `active-2026-12` and `next-2026-12` are
+  baked into `layerSigningKeys.ts` with `LAYER_BAKED_FLOOR = 0`; fast layers
+  remain dormant/OFF during Wave 2 until Wave 3 CI and Traffic Cop rings begin
+  offering signed layers):
   - **Electron tamper fuses** (`apps/desktop/scripts/after-pack-runtime-fixes.cjs`):
     flipped at the very end of `afterPack` (before code signing, with
     `resetAdHocDarwinSignature: false` on macOS so `electron-builder` and
@@ -213,8 +218,10 @@ Beta is an update track of the normal install, not a separate app: same
     `DAEX Brain`), `EnableEmbeddedAsarIntegrityValidation: true`,
     `OnlyLoadAppFromAsar: true`, `EnableNodeOptionsEnvironmentVariable: false`,
     `EnableNodeCliInspectArguments: false`, and
-    `GrantFileProtocolExtraPrivileges: true` (until `daex-ui://` replaces
-    `file://`).
+    `GrantFileProtocolExtraPrivileges: false` (locked down now that
+    `daex-ui://app/` is live; the hidden `file://.../origin-migrate.html`
+    window operates strictly on its own origin with zero extra `file://`
+    privileges).
   - **App-agnostic signed-layer SDK core**
     (`apps/desktop/src/main/services/shared/layers/`, Node built-ins only):
     - `layerVerifier.ts`: verifies detached Ed25519 signatures over raw
