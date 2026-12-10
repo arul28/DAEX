@@ -277,4 +277,23 @@ test("afterPack Electron tamper fuses match the locked front-door shell contract
   assert.equal(flipped[FuseV1Options.EnableNodeOptionsEnvironmentVariable], FuseState.DISABLE);
   assert.equal(flipped[FuseV1Options.EnableNodeCliInspectArguments], FuseState.DISABLE);
   assert.equal(flipped[FuseV1Options.GrantFileProtocolExtraPrivileges], FuseState.ENABLE);
+
+  // Unsigned macOS dir build (`mac.identity=null`) must reset ad-hoc Darwin signature;
+  // signed macOS build leaves signing to electron-builder (`resetAdHocDarwinSignature: false`).
+  const macAppPath = path.join(root, "ADE.app");
+  fs.mkdirSync(macAppPath, { recursive: true });
+  const unsignedMac = await applyElectronFuses(
+    { appOutDir: root, packager: { platformSpecificBuildOptions: { identity: null } } },
+    "darwin",
+    macAppPath,
+    { flipFuses: async () => 1 },
+  );
+  assert.equal(unsignedMac.fuseConfig.resetAdHocDarwinSignature, true);
+  const signedMac = await applyElectronFuses(
+    { appOutDir: root, packager: { platformSpecificBuildOptions: { identity: "Developer ID" } } },
+    "darwin",
+    macAppPath,
+    { flipFuses: async () => 1 },
+  );
+  assert.equal(signedMac.fuseConfig.resetAdHocDarwinSignature, false);
 });

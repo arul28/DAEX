@@ -4855,7 +4855,13 @@ app.whenReady().then(async () => {
     stopOwnedRuntimeCooperatively: (options) => localRuntimePool.stopOwnedRuntimeCooperatively(options),
     rollbackQuitAndInstall: rollbackAutoUpdateInstall,
     onBeforeInstallHandoff: crashRefereeForHooks
-      ? (handoff) => crashRefereeForHooks.prepareFallbackBeforeUpdate(handoff)
+      ? (handoff) => crashRefereeForHooks.prepareFallbackBeforeUpdate({
+          ...handoff,
+          // Always record the immutable shell binary's version for fallback rescue
+          // staging (not the desktop JS layer's effective version), so rescue
+          // archives match the `.app` / installer actually on disk.
+          currentVersion: app.getVersion(),
+        })
       : undefined,
     onInstallHandoff: process.platform === "win32" && app.isPackaged
       ? ({ version, installerPath, closeAfterInstall }) => startWindowsInstallProgress({

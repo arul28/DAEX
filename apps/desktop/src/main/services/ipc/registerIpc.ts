@@ -1198,7 +1198,6 @@ import { createProjectRecoveryService, ProjectRecoveryService, restartBrainForRe
 import type { ProjectDataRestoreResult, ProjectDataStatus, ProjectRecoveryDiagnosis, ProjectRepairReport } from "../../../shared/types/recovery";
 import { forgetLocalProjectDatabaseIdentity, ProjectRegistry } from "../../../../../ade-cli/src/services/projects/projectRegistry";
 import { CloudComputerAsleepError, RemoteProjectNotFoundError, registerRuntimeBridge } from "./runtimeBridge";
-import { effectiveAppVersion } from "../updates/effectiveAppVersion";
 import type { createLinearIssueTracker } from "../cto/linearIssueTracker";
 import {
   defaultLinearDisplayPreferences,
@@ -5217,7 +5216,10 @@ export function registerIpc({
   let localProjectRegistryForAuthorization: ProjectRegistry | null = null;
   const runtimeBridge = registerRuntimeBridge({
     productAnalyticsService,
-    appVersion: effectiveAppVersion(app.getVersion()),
+    // Pass the shell's version so remote runtime binary selection/verification
+    // matches bundled standalone runtime binaries; bootstrapRemoteRuntime derives
+    // desktopAppVersion = effectiveAppVersion(appVersion) for RPC handshake & pairing.
+    appVersion: app.getVersion(),
     authorizeLocalRuntimeRoot: (session, requestedRootPath) => {
       const binding = session?.binding;
       // A tab bound to another machine may hold no origin (restored from older

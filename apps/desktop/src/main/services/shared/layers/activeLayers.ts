@@ -95,6 +95,15 @@ export function resolveActiveBrainLayer(options: {
     runtimeEnv: options.runtimeEnv,
   });
   if (resolved.kind !== "layer") return null;
+  // Match `brainStubEntry.ts` / `execStub.ts`: only report the Brain layer ID
+  // when `cli.cjs` is actually present in the layer and passes SHA-256
+  // verification (otherwise the stub falls back to built-in `cli-impl.cjs`).
+  if (!resolved.reader.hasFile("cli.cjs")) return null;
+  try {
+    resolved.reader.readFile("cli.cjs");
+  } catch {
+    return null;
+  }
   return {
     layerId: resolved.layerId,
     version: resolved.manifest.version,

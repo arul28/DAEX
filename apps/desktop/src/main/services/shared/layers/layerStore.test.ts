@@ -178,11 +178,22 @@ describe("layerStore", () => {
     expect(resolved).toMatchObject({ kind: "builtin", reason: "no_keys_configured" });
   });
 
-  it("serializes overlapping cross-process recordStrike writes via state.lock and reaps dead-PID locks", async () => {
+  it("serializes overlapping cross-process recordStrike writes via .state.lock and reaps dead-PID locks", async () => {
     const root = makeTempDir("ade-layer-lock-");
     const kp = generateKeyPair();
     const keySet: LayerPublicKeySet = { active: kp.publicPem };
-    const store = createLayerStore({ layersRootDir: root, component: "desktop" });
+
+    let releaseHolder: (() => void) | null = null;
+    let observedContention = false;
+    const store = createLayerStore({
+      layersRootDir: root,
+      component: "desktop",
+      onStateLockContended: () => {
+        observedContention = true;
+        releaseHolder?.();
+        releaseHolder = null;
+      },
+    });
 
     const layer = makeSignedLayer({ id: "1-aaaaaaaaaaaa", version: "1.2.101", seq: 1 }, kp.privateKey);
     const staged = store.stage({ ...layer, keySet, runtimeEnv: RUNTIME });
@@ -190,49 +201,101 @@ describe("layerStore", () => {
     if (!staged.ok) return;
     store.activate(staged.layerId, { keySet, runtimeEnv: RUNTIME });
 
-    const lockPath = path.join(store.componentDir, "state.lock");
-    // 1. Dead-PID stale lock must be reaped cleanly without losing the mutation.
-    fs.writeFileSync(lockPath, "999999\n1000\nstale-dead-token\n", "utf8");
+    const lockPath = path.join(store.componentDir, ".state.lock");
+
+    // 1. Obtain a guaranteed-dead PID from an exited helper and write a FRESH
+    // timestamp so only the dead-PID branch (not age) can reap `.state.lock`.
+    const deadChild = spawn(process.execPath, ["-e", "process.exit(0)"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    const deadPid = deadChild.pid!;
+    await new Promise<void>((resolve, reject) => {
+      deadChild.once("error", reject);
+      deadChild.once("close", () => resolve());
+    });
+    fs.writeFileSync(lockPath, `${deadPid}\n${Date.now()}\nstale-dead-token\n`, "utf8");
     const strike1 = store.recordStrike(staged.layerId, "first_crash", { strikeThreshold: 3 });
     expect(strike1.strikes).toBe(1);
     expect(strike1.quarantined).toBe(false);
     expect(fs.existsSync(lockPath)).toBe(false);
 
-    // 2. Concurrent holder acquires state.lock, updates strike 1 -> 2 while holding the lock,
-    // then releases; parent waits on state.lock and records strike 2 -> 3 (quarantining) with ZERO lost strikes.
+    // 2. Deterministic cross-process overlap without wall-clock sleeps:
+    // helper acquires `.state.lock`, announces LOCKED, and waits for a
+    // synchronous release signal file created inside `onStateLockContended`
+    // (proven only after parent actually hits EEXIST in `acquireStateLock`).
+    // Once signaled, helper commits strike 2, releases `.state.lock`, and exits;
+    // parent then acquires `.state.lock`, reads strike 2, and commits strike 3
+    // (quarantining) with ZERO lost strikes.
+    const releaseSignalPath = path.join(root, "release-lock.signal");
     const helperScript = `
       const fs = require("node:fs");
       const lockPath = process.argv[1];
       const statePath = process.argv[2];
       const layerId = process.argv[3];
+      const releasePath = process.argv[4];
       const fd = fs.openSync(lockPath, "wx", 0o600);
       fs.writeFileSync(fd, process.pid + "\\n" + Date.now() + "\\nchild-token\\n");
       fs.closeSync(fd);
       process.stdout.write("LOCKED\\n");
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+      const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+      while (!fs.existsSync(releasePath)) {
+        Atomics.wait(waitBuf, 0, 0, 5);
+      }
       const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
       state.strikes[layerId] = { count: 2, lastStrikeAtMs: Date.now(), lastReason: "child_crash" };
       fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + "\\n");
       fs.unlinkSync(lockPath);
+      process.exit(0);
     `;
-    const child = spawn(process.execPath, ["-e", helperScript, lockPath, store.statePath, staged.layerId], {
-      stdio: ["ignore", "pipe", "pipe"],
+    const child = spawn(
+      process.execPath,
+      ["-e", helperScript, lockPath, store.statePath, staged.layerId, releaseSignalPath],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      },
+    );
+
+    let out = "";
+    let err = "";
+    let resolveLocked!: () => void;
+    let rejectLocked!: (error: Error) => void;
+    const lockedReady = new Promise<void>((resolve, reject) => {
+      resolveLocked = resolve;
+      rejectLocked = reject;
     });
-    await new Promise<void>((resolve, reject) => {
-      let out = "";
+    const childClosed = new Promise<number | null>((resolve, reject) => {
+      child.once("error", (spawnError) => {
+        rejectLocked(spawnError);
+        reject(spawnError);
+      });
       child.stdout.on("data", (chunk) => {
         out += String(chunk);
-        if (out.includes("LOCKED")) resolve();
+        if (out.includes("LOCKED")) resolveLocked();
       });
-      child.once("error", reject);
-      child.once("exit", (code) => {
-        if (!out.includes("LOCKED")) reject(new Error(`Lock helper exited early: ${code}`));
+      child.stderr.on("data", (chunk) => {
+        err += String(chunk);
+      });
+      child.once("close", (code) => {
+        if (!out.includes("LOCKED")) {
+          rejectLocked(new Error(`Lock helper closed without LOCKED (code=${code}): ${err}`));
+        }
+        resolve(code);
       });
     });
 
-    const strike3 = store.recordStrike(staged.layerId, "parent_crash", { strikeThreshold: 3 });
-    await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    await lockedReady;
+    observedContention = false;
+    releaseHolder = () => {
+      fs.writeFileSync(releaseSignalPath, "1", "utf8");
+    };
 
+    const strike3 = store.recordStrike(staged.layerId, "parent_crash", { strikeThreshold: 3 });
+    const exitCode = await childClosed;
+
+    expect(exitCode).toBe(0);
+    expect(observedContention).toBe(true);
     expect(strike3.strikes).toBe(3);
     expect(strike3.quarantined).toBe(true);
     expect(store.readState().quarantined[staged.layerId]).toBeDefined();
