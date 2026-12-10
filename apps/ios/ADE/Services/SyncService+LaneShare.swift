@@ -94,11 +94,15 @@ extension SyncService {
       : machineFleet?.connection(for: machine.id)?.commandDescriptor(for: action)
   }
 
-  /// Whether the machine can list its shares for this phone. An ADE Cloud
-  /// computer's lanes can't be shared yet, so we never query it.
+  /// Whether the machine can list its shares for this phone. A cloud
+  /// computer's lanes can be shared too (guests get in while it is awake).
   func supportsLaneShareList(on machine: ProjectCopyMachine) -> Bool {
-    guard !isCloudFleetKey(machine.isFocused ? focusedMachineKey : machine.id) else { return false }
-    return laneShareDescriptor("laneShare.list", on: machine)?.policy.allowsPhone == true
+    laneShareDescriptor("laneShare.list", on: machine)?.policy.allowsPhone == true
+  }
+
+  /// Whether the machine has share links and requests (a newer host).
+  func supportsLaneShareLinks(on machine: ProjectCopyMachine) -> Bool {
+    laneShareDescriptor("laneShare.links", on: machine)?.policy.allowsPhone == true
   }
 
   /// Whether this phone may share lanes of the machine: it answers the
@@ -215,6 +219,41 @@ extension SyncService {
     let result = try await sendLaneShareCommand("laneShare.revoke", args: ["grantId": grantId], on: machine, as: LaneShareRevokeResult.self)
     ProductAnalytics.shared.captureFeature(.laneShare, outcome: .completed)
     return result
+  }
+
+  /// The lane's knock link and its open one-time links.
+  func laneShareLinks(laneId: String, on machine: ProjectCopyMachine) async throws -> LaneShareLinks {
+    try await sendLaneShareCommand("laneShare.links", args: ["laneId": laneId], on: machine, as: LaneShareLinks.self)
+  }
+
+  /// Makes (or resets) the knock link, or makes a one-time link whose address is shown only now.
+  func createLaneShareLink(laneId: String, kind: String, role: LaneShareRole, reset: Bool = false, on machine: ProjectCopyMachine) async throws -> LaneShareCreateLinkResult {
+    var args: [String: Any] = ["laneId": laneId, "kind": kind, "preset": role.preset.rawValue]
+    if reset { args["reset"] = true }
+    return try await sendLaneShareCommand("laneShare.createLink", args: args, on: machine, as: LaneShareCreateLinkResult.self)
+  }
+
+  /// Turns a link off: whoever has it can no longer use it.
+  func revokeLaneShareLink(linkId: String, on machine: ProjectCopyMachine) async throws {
+    _ = try await sendLaneShareCommand("laneShare.revokeLink", args: ["linkId": linkId], on: machine, as: LaneShareIgnored.self)
+  }
+
+  /// The machine's open requests (every lane of the project).
+  func laneShareRequests(on machine: ProjectCopyMachine) async throws -> [LaneShareRequest] {
+    try await sendLaneShareCommand("laneShare.listRequests", args: [:], on: machine, as: LaneShareRequestsResult.self).requests
+  }
+
+  /// Lets the person in (a join with the role picked here), gives the upgrade, or wakes the computer.
+  func approveLaneShareRequest(_ requestId: String, role: LaneShareRole?, on machine: ProjectCopyMachine) async throws {
+    var args: [String: Any] = ["requestId": requestId]
+    if let role { args["preset"] = role.preset.rawValue }
+    _ = try await sendLaneShareCommand("laneShare.approveRequest", args: args, on: machine, as: LaneShareIgnored.self)
+    ProductAnalytics.shared.captureFeature(.laneShare, outcome: .completed)
+  }
+
+  /// Says no. They can ask again the next day.
+  func denyLaneShareRequest(_ requestId: String, on machine: ProjectCopyMachine) async throws {
+    _ = try await sendLaneShareCommand("laneShare.denyRequest", args: ["requestId": requestId], on: machine, as: LaneShareIgnored.self)
   }
 
   /// Sends a pending invite again (a new 24 h window, the same rights).
@@ -383,11 +422,21 @@ private struct LaneShareSheetHost: ViewModifier {
 
   func body(content: Content) -> some View {
     content
-      .sheet(item: Binding(
-        get: { presenter.target(for: id) },
-        set: { if $0 == nil { presenter.close() } }
-      )) { target in
-        LaneShareSheet(target: target)
+      // A pane on the right where the window is wide (iPad, the Duo's inner
+      // screen) and a sheet from the bottom where it is not (a phone, the
+      // Duo's outer screen). The inspector switches between the two by size
+      // class, so folding or unfolding the Duo keeps the sheet open.
+      .inspector(isPresented: Binding(
+        get: { presenter.target(for: id) != nil },
+        set: { if !$0 { presenter.close() } }
+      )) {
+        if let target = presenter.target(for: id) {
+          LaneShareSheet(target: target, onClose: { presenter.close() })
+            .id(target.id)
+            .inspectorColumnWidth(min: 340, ideal: 390, max: 460)
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
       }
       .onAppear { presenter.attach(id) }
       .onDisappear { presenter.detach(id) }
@@ -399,4 +448,9 @@ extension View {
   func laneShareSheetHost() -> some View {
     modifier(LaneShareSheetHost())
   }
+}
+
+/// A command answer whose body the phone does not read.
+struct LaneShareIgnored: Decodable {
+  init(from decoder: Decoder) throws {}
 }

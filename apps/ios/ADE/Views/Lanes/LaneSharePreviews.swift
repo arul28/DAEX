@@ -8,24 +8,39 @@ enum LaneSharePreviewFixtures {
   static var shares: [LaneShareGivenEntry] {
     var collaborate = LaneSharePreset.collaborate.rights
     collaborate.limits.endsAt = now + 6 * 86_400_000
-    return [
-      LaneShareGivenEntry(
-        grantId: "ls_00000000000000000000000000000001", laneId: "lane-1", receiverEmail: "maya@studio.dev",
-        state: "active", endsAt: collaborate.limits.endsAt, link: "https://ade-app.dev/open?type=lane-share&id=ls_1",
-        rights: collaborate, usage: LaneShareUsage(total: 31, today: 12, messagesLeftToday: 38, messagesLeftTotal: nil, dailyResetAt: nil),
-        connectedDevices: 1
-      ),
-      LaneShareGivenEntry(
-        grantId: "ls_00000000000000000000000000000002", laneId: "lane-1", receiverEmail: "sam.okafor@example.com",
-        state: "pending", inviteExpiresAt: now + 20 * 3_600_000, link: "https://ade-app.dev/open?type=lane-share&id=ls_2",
-        rights: LaneSharePreset.watch.rights, usage: LaneShareUsage(total: 0, today: 0, messagesLeftToday: nil, messagesLeftTotal: nil, dailyResetAt: nil)
-      ),
-      LaneShareGivenEntry(
-        grantId: "ls_00000000000000000000000000000003", laneId: "lane-1", receiverEmail: "ci-bot@example.com",
-        state: "active", rights: LaneSharePreset.watch.rights, createdBy: "agent"
-      ),
-    ]
+    var maya = LaneShareGivenEntry(
+      grantId: "ls_00000000000000000000000000000001", laneId: "lane-1", receiverEmail: "maya@orbit.dev",
+      state: "active", endsAt: collaborate.limits.endsAt, link: "https://ade-app.dev/open?type=lane-share&id=ls_1",
+      rights: collaborate, usage: LaneShareUsage(total: 31, today: 12, messagesLeftToday: 38, messagesLeftTotal: nil, dailyResetAt: nil),
+      connectedDevices: 1
+    )
+    maya.receiverLabel = "Maya Okafor"
+    var theo = LaneShareGivenEntry(
+      grantId: "ls_00000000000000000000000000000003", laneId: "lane-1", receiverEmail: "theo@lindqvist.io",
+      state: "active", rights: LaneSharePreset.suggest.rights
+    )
+    theo.receiverLabel = "Theo Lindqvist"
+    theo.lastSeenAt = now - 3 * 3_600_000
+    var priya = LaneShareGivenEntry(
+      grantId: "ls_00000000000000000000000000000002", laneId: "lane-1", receiverEmail: nil,
+      state: "pending", inviteExpiresAt: now + 19 * 3_600_000, link: "https://ade-app.dev/open?type=lane-share&id=ls_2",
+      rights: LaneSharePreset.watch.rights, usage: LaneShareUsage(total: 0, today: 0, messagesLeftToday: nil, messagesLeftTotal: nil, dailyResetAt: nil)
+    )
+    priya.receiverGithubLogin = "priya-r"
+    return [maya, theo, priya]
   }
+
+  static let requests: [LaneShareRequest] = [
+    LaneShareRequest(
+      id: "lr_00000000000000000000000000000001", laneId: "lane-1", laneLabel: "checkout-redesign", projectLabel: "storefront",
+      wantedPreset: "suggest", createdAt: now - 7 * 60_000, requesterLabel: "Jordan Avery", requesterEmail: "jordan@avery.studio",
+      note: "Reviewing the checkout flow before Friday's demo."
+    ),
+  ]
+
+  static let links = LaneShareLinks(
+    knock: LaneShareLink(id: "lk_00000000000000000000000000000001", kind: "knock", preset: "suggest", url: "https://ade-app.dev/open?type=lane-share-link&id=lk_00000000000000000000000000000001")
+  )
 
   static let target = LaneShareTarget(
     machine: ProjectCopyMachine(id: "", name: "Mac Studio", projectId: nil, rootPath: nil),
@@ -40,6 +55,8 @@ enum LaneSharePreviewFixtures {
       target: target,
       sync: SyncMenuSafePublisher.shared.service,
       list: LaneShareListResult(shares: shares, cliTyping: LaneShareCliTyping(available: true, reason: nil)),
+      requests: requests,
+      links: links,
       frozen: true
     )
   }
@@ -99,11 +116,29 @@ enum LaneSharePreviews {
   }
 }
 
+/// The sheet as the app shows it: an inspector over a lane, a pane on the
+/// right on a wide screen (iPad, the Duo's inner screen) and a sheet from the
+/// bottom on a narrow one (a phone, the Duo's outer screen).
 private struct LaneShareSheetFixture: View {
   @State private var model = LaneSharePreviewFixtures.model()
   var body: some View {
-    Color(.systemBackground).ignoresSafeArea().sheet(isPresented: .constant(true)) {
+    NavigationStack {
+      List {
+        Section("Chats") {
+          Label("Checkout flow polish", systemImage: "bubble.left.and.bubble.right")
+          Label("Stripe webhooks retry", systemImage: "bubble.left.and.bubble.right")
+        }
+        Section("Changes") {
+          Label("12 files changed", systemImage: "doc.on.doc")
+        }
+      }
+      .navigationTitle("checkout-redesign")
+    }
+    .inspector(isPresented: .constant(true)) {
       LaneShareSheet(target: LaneSharePreviewFixtures.target, model: model)
+        .inspectorColumnWidth(min: 340, ideal: 390, max: 460)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
   }
 }
