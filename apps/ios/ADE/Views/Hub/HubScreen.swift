@@ -274,8 +274,15 @@ struct HubScreen: View {
     .task(id: workSessionDeepLinkKey) {
       handleRequestedWorkSessionNavigation()
     }
-    .onChange(of: accountGitHub.hubCloudLaunchTrigger) { _, _ in
-      launchFreeCloudFromHub()
+    .onAppear {
+      if accountGitHub.consumePendingHubCloudLaunch() {
+        launchFreeCloudFromHub()
+      }
+    }
+    .onChange(of: accountGitHub.pendingHubCloudLaunch) { _, pending in
+      if pending, accountGitHub.consumePendingHubCloudLaunch() {
+        launchFreeCloudFromHub()
+      }
     }
   }
 
@@ -683,7 +690,8 @@ struct HubScreen: View {
     // layouts without ever overlapping controls.
     if accountGitHub.cloudLaunchReadyAfterConnect,
        accountGitHub.state.isConnected,
-       accountCloud.account.map({ cloudFreeGithubHoldLine($0) == nil }) ?? true {
+       let account = accountCloud.account,
+       cloudFreeGithubHoldLine(account) == nil {
       ADESettingsNotice(
         message: "GitHub connected — your free cloud computer is ready.",
         tone: .ok,

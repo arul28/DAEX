@@ -215,14 +215,12 @@ final class GitHubAccountConnection: ObservableObject {
   /// Bumps when the App's installations may have changed (the person came
   /// back from GitHub's install page): direct reads drop what they know.
   @Published private(set) var installationsRevision = 0
-  /// True right after GitHub finishes connecting to lift a free-plan cloud hold,
-  /// so the app can immediately confirm readiness and offer 1-tap cloud launch.
+  /// True right after GitHub finishes connecting and a fresh cloud account
+  /// read confirms the free-plan hold is lifted.
   @Published private(set) var cloudLaunchReadyAfterConnect = false
-  /// Increments when the user taps "Start your free cloud computer" from Settings
-  /// or the Cloud sheet so Hub opens the composer / project picker automatically.
-  @Published private(set) var hubCloudLaunchTrigger = 0
-
-  private var pendingCloudLaunchIntent = false
+  /// Stays true after tapping "Start free cloud computer" from Settings or the
+  /// Cloud sheet until `HubScreen` actually mounts and consumes it.
+  @Published private(set) var pendingHubCloudLaunch = false
 
   private var userId: String?
   private var record: GitHubAccountTokenRecord?
@@ -374,8 +372,8 @@ final class GitHubAccountConnection: ObservableObject {
     lastStatusAt = nil
     problem = nil
     state = .unknown
-    pendingCloudLaunchIntent = false
     cloudLaunchReadyAfterConnect = false
+    pendingHubCloudLaunch = false
     GitHubDirectClient.shared.clear()
   }
 
@@ -543,14 +541,26 @@ final class GitHubAccountConnection: ObservableObject {
 
   func dismissCloudLaunchReady() {
     cloudLaunchReadyAfterConnect = false
+    pendingHubCloudLaunch = false
   }
 
-  /// Called from Settings / Cloud dashboard after GitHub connects to land the
-  /// user back on Hub with the cloud launch drawer / project picker ready.
+  /// Called from Settings / Cloud dashboard after GitHub connects to navigate
+  /// back to Hub and keep the launch request pending until Hub consumes it.
   func requestHubCloudLaunch() {
+    pendingHubCloudLaunch = true
+    if let sync = SyncService.shared {
+      sync.settingsPresented = false
+      sync.showProjectHub()
+    }
+  }
+
+  /// Consumes a queued Hub cloud-launch request once `HubScreen` is mounted.
+  @discardableResult
+  func consumePendingHubCloudLaunch() -> Bool {
+    guard pendingHubCloudLaunch else { return false }
+    pendingHubCloudLaunch = false
     cloudLaunchReadyAfterConnect = false
-    SyncService.shared?.settingsPresented = false
-    hubCloudLaunchTrigger &+= 1
+    return true
   }
 
   /// Starts the GitHub sign-in in the web sheet and waits for its end.
@@ -559,9 +569,7 @@ final class GitHubAccountConnection: ObservableObject {
     connecting = true
     problem = nil
     let hadFreePlanHold = AccountCloudStore.shared.account?.freePlan?.github?.state == "no_github"
-    if forCloudLaunch || hadFreePlanHold {
-      pendingCloudLaunchIntent = true
-    }
+    let wantsCloudLaunch = forCloudLaunch || hadFreePlanHold
     defer { connecting = false }
     let requestedUserId = userId
     let authorizeURL: URL
@@ -594,7 +602,11 @@ final class GitHubAccountConnection: ObservableObject {
     let parsed = callback.flatMap(GitHubConnectCallback.init(url:))
     // The sheet closed. Read the sign-in once: the person may have finished
     // even when the callback did not arrive (a closed sheet after approval).
-    await finishSignIn(id: parsed?.signInId ?? startSignInId, callbackStatus: parsed?.status)
+    await finishSignIn(
+      id: parsed?.signInId ?? startSignInId,
+      callbackStatus: parsed?.status,
+      wantsCloudLaunch: wantsCloudLaunch
+    )
   }
 
   /// `ade://github/connected?signIn=…&status=…` reached the app outside the
@@ -604,7 +616,8 @@ final class GitHubAccountConnection: ObservableObject {
       await refreshStatus(force: true)
       return
     }
-    await finishSignIn(id: signInId, callbackStatus: status)
+    let hadFreePlanHold = AccountCloudStore.shared.account?.freePlan?.github?.state == "no_github"
+    await finishSignIn(id: signInId, callbackStatus: status, wantsCloudLaunch: hadFreePlanHold)
   }
 
   /// `ade://github/installed`: the person installed or updated the App on
@@ -615,7 +628,7 @@ final class GitHubAccountConnection: ObservableObject {
     await refreshStatus(force: true)
   }
 
-  private func finishSignIn(id: String, callbackStatus: String?) async {
+  private func finishSignIn(id: String, callbackStatus: String?, wantsCloudLaunch: Bool) async {
     guard GitHubConnectCallback.isSignInId(id) else {
       await refreshStatus(force: true)
       return
@@ -633,23 +646,18 @@ final class GitHubAccountConnection: ObservableObject {
         githubAccountLog.info("github_account.connected")
         ProductAnalytics.shared.captureFeature(.githubConnect, outcome: .completed)
         await refreshStatus(force: true)
-        let shouldPromptCloudLaunch = pendingCloudLaunchIntent
+        let shouldPromptCloudLaunch = wantsCloudLaunch
           || AccountCloudStore.shared.account?.freePlan?.github?.state == "no_github"
-        pendingCloudLaunchIntent = false
         await SyncService.shared?.refreshCloudServerInstances()
-        if shouldPromptCloudLaunch {
-          let holdState = AccountCloudStore.shared.account?.freePlan?.github?.state
-          let blockedByPolicy = holdState == "too_new" || holdState == "used"
-          if !blockedByPolicy {
-            cloudLaunchReadyAfterConnect = true
-          }
+        if shouldPromptCloudLaunch,
+           let freshAccount = AccountCloudStore.shared.account,
+           cloudFreeGithubHoldLine(freshAccount) == nil {
+          cloudLaunchReadyAfterConnect = true
         }
       case "failed":
-        pendingCloudLaunchIntent = false
         problem = read?.resultCode == "denied" ? nil : "GitHub did not finish the sign-in. Try again."
         ProductAnalytics.shared.captureFeature(.githubConnect, outcome: read?.resultCode == "denied" ? .cancelled : .failed)
       case "expired":
-        pendingCloudLaunchIntent = false
         problem = "The GitHub sign-in ran out of time. Try again."
       default:
         // Pending: the sheet closed before GitHub sent the person back.

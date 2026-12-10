@@ -949,6 +949,8 @@ final class AccountService: ObservableObject {
   @Published var lastError: String?
 
   private var didConfigure = false
+  private var isClerkConfigured = false
+  private var pendingOAuthCallbackURL: URL?
   private var eventTask: Task<Void, Never>?
   private var emailVerificationKind: AccountEmailVerificationKind?
   private let directory = AccountDirectoryClient()
@@ -1055,7 +1057,14 @@ final class AccountService: ObservableObject {
         )
       )
     )
+    isClerkConfigured = true
     observeAuthEvents()
+    if let pendingURL = pendingOAuthCallbackURL {
+      pendingOAuthCallbackURL = nil
+      Task { @MainActor in
+        _ = try? await Clerk.shared.handle(pendingURL)
+      }
+    }
     // A sign-out an app kill stopped finishes before anything reads the
     // account's data (SyncService's init ran it already when it could).
     finishInterruptedSignOutIfNeeded()
@@ -1541,12 +1550,17 @@ final class AccountService: ObservableObject {
 
   /// Forwards Clerk OAuth callbacks delivered via `.onOpenURL` (e.g., when
   /// GitHub auth hands off through Safari or GitHub Mobile 2FA) to ClerkKit.
+  /// Queues callbacks that arrive before `Clerk.configure(...)` completes so
+  /// cold-launch OAuth redirects are never dropped.
   func handleOAuthCallbackURL(_ url: URL) -> Bool {
     guard let scheme = url.scheme,
           scheme.caseInsensitiveCompare(Self.clerkOAuthCallbackScheme) == .orderedSame else {
       return false
     }
-    guard didConfigure else { return true }
+    guard isClerkConfigured else {
+      pendingOAuthCallbackURL = url
+      return true
+    }
     Task { @MainActor in
       _ = try? await Clerk.shared.handle(url)
     }

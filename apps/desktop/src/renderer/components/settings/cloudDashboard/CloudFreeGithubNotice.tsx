@@ -173,8 +173,8 @@ export function connectGithubForCloud(fallbackNavigate: () => void = openGithubS
   if (isWebClientMode() && typeof window.ade?.github?.startAccountAppSignIn === "function") {
     void startGithubAccountAppSignIn(() => {
       refreshCloudAccount();
-    }).then((started) => {
-      if (!started) {
+    }).then((outcome) => {
+      if (outcome === "failed") {
         clearGithubCloudConnectIntent();
         showToast({
           tone: "error",

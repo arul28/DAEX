@@ -229,9 +229,8 @@ export function GithubCloudReadyCard({
   const [addingRepo, setAddingRepo] = useState<string | null>(null);
   const recentRepos = useMemo(() => repos.repositories.slice(0, 3), [repos.repositories]);
 
-  // Only show once GitHub is connected and no policy hold (too_new / used) blocks free credits.
-  if (!ready || !githubDone) return null;
-  if (hold && hold.reason !== "no_github" && hold.reason !== "checking") return null;
+  // Only show once GitHub is connected and a fresh cloud account confirms no policy hold blocks free credits.
+  if (!ready || !githubDone || !account || hold != null) return null;
 
   const firstProject = projects[0] ?? null;
 

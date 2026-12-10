@@ -124,6 +124,26 @@ export function refreshCloudAccount(): void {
   void import("../components/remoteTargets/useCloudMachines").then(({ refreshCloudMachines }) => refreshCloudMachines());
 }
 
+/**
+ * Fetches a fresh cloud account snapshot directly from the server, updates
+ * this store, and returns it (or null if unavailable, signed out, or the
+ * account changed mid-request).
+ */
+export async function refreshCloudAccountNow(): Promise<CloudAccountState | null> {
+  const listMachines = window.ade?.cloud?.listMachines;
+  if (!listMachines) return null;
+  const current = generation;
+  try {
+    const result = await listMachines();
+    if (current !== generation) return null;
+    take(result);
+    refreshCloudAccount();
+    return result?.state === "ok" && hasCloudAccountHours(result.account) ? result.account : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function setCloudSponsoredConsent(consent: CloudSponsoredChoice, confirmed = false, since = generation, noticeSeen = false): Promise<void> {
   const set = window.ade?.cloud?.setSponsoredConsent;
   if (!set) throw new Error(`${BRAND.NAME} can't save that here.`);

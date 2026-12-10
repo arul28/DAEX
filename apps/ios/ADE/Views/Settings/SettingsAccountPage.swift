@@ -399,7 +399,10 @@ struct SettingsAccountPage: View {
       ) {
         ADESettingsRows {
           githubAccountRow
-          if github.cloudLaunchReadyAfterConnect, github.state.isConnected {
+          if github.cloudLaunchReadyAfterConnect,
+             github.state.isConnected,
+             let cloudAccount = cloudStore.account,
+             cloudFreeGithubHoldLine(cloudAccount) == nil {
             SettingsInlineNotice(
               message: "GitHub connected — your free cloud computer is ready.",
               tone: .ok,

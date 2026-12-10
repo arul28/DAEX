@@ -187,6 +187,7 @@ function toastGroupKey(title: string): string {
  */
 export function showToast(input: ToastInput): string {
   const id = input.id ?? generateId();
+  if (input.tone === "error") recordStarPillRecentError();
   // An error the user is shown is an error ADE should hear about, as a Sentry
   // Log and a breadcrumb on the next issue. Not an issue of its own: the
   // failure behind it (an IPC call, a render crash) already opened one, with a
@@ -194,7 +195,6 @@ export function showToast(input: ToastInput): string {
   // only when it is plain text (a rendered node can hold anything).
   // `report: false` is an error the person fixes (a field left empty): not ADE's to hear about.
   if (input.report !== false && (input.tone === "error" || input.report)) {
-    if (input.tone === "error") recordStarPillRecentError();
     const group = input.report ? input.report.surface : toastGroupKey(input.title);
     // Toast text is UI copy plus an error message, but an error message can
     // quote what it failed on; a short prefix is enough to recognise it.

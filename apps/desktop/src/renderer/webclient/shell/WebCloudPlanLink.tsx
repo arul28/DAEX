@@ -59,8 +59,7 @@ async function finishGithubReturn(returned: GithubOAuthReturn, billing: WebCloud
     refreshCloudAccount();
     if (hadCloudIntent) {
       const account = await billing.readAccount().catch(() => null);
-      const hold = freePlanGithubHold(account);
-      if (!hold || hold.reason === "no_github" || hold.reason === "checking") {
+      if (account && freePlanGithubHold(account) == null) {
         setGithubCloudReady(true);
         showToast({
           tone: "success",

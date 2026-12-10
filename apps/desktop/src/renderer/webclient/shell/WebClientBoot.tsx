@@ -12,7 +12,7 @@ import type { ClerkSignInSetup } from "../account/useClerkSignIn";
 import { createAccountNamespace } from "../adapter/account";
 import { captureWebClientOpened, captureWebPreConnectStep, webSignupAttribution, webSignupEntry, webSignupSource } from "../preConnectAnalytics";
 import { cloudLinkFromSearch, peekCloudLink, stashCloudLink, stripCloudLinkParams } from "./cloudPlanLink";
-import { githubReturnFromSearch, stashGithubReturn, stripGithubReturnParams } from "../../lib/githubCloudReturn";
+import { githubReturnFromSearch, stashGithubReturn, stripGithubReturnParams } from "./githubCloudLink";
 import { readPendingTarget, stashPendingTarget } from "./pendingTarget";
 import { ProgressScreen, ScreenShell } from "./ScreenShell";
 import { primaryButton } from "./shellTokens";

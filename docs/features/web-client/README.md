@@ -42,8 +42,8 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   or the full cloud contract.
 - `shell/webRoutes.ts`, `pendingTarget.ts`, `linkStash.ts`,
   `ownedLinkResolution.ts`, `WebOwnedLinkBanner.tsx`, `cloudPlanLink.ts`,
-  `WebCloudPlanLink.tsx`, `../../lib/githubCloudReturn.ts`: deeplinks and
-  post-OAuth GitHub-to-cloud return state.
+  `githubCloudLink.ts`, `WebCloudPlanLink.tsx`: deeplinks and post-OAuth
+  GitHub-to-cloud return state.
 - `shell/ScreenShell.tsx`, `sessionLifecycleChrome.ts`: the startup/error frame
   and touch styling.
 - `webclient.html`, `gate.css`, `apps/desktop/tailwind.gate.config.cjs`: the

@@ -18,12 +18,25 @@ export function recordNudgeMessageSent(): void {
   recordInvitePillMessageSent();
 }
 
+const MAX_SEEN_STAR_TURN_KEYS = 64;
+const seenStarPillTurnKeys = new Set<string>();
+
 /**
  * An agent turn completed successfully on this desktop app: advances the star
  * pill's completed-turn and active-day counters while they can still matter.
+ * Deduplicates by `turnKey` so multiple mounted chat panes subscribed to the
+ * same session event stream never double-count a single turn.
  */
-export function recordStarPillTurnCompleted(now = Date.now()): void {
+export function recordStarPillTurnCompleted(turnKey?: string, now = Date.now()): void {
   if (typeof window === "undefined" || isWebClientMode()) return;
+  if (turnKey) {
+    if (seenStarPillTurnKeys.has(turnKey)) return;
+    if (seenStarPillTurnKeys.size >= MAX_SEEN_STAR_TURN_KEYS) {
+      const oldest = seenStarPillTurnKeys.values().next().value;
+      if (oldest !== undefined) seenStarPillTurnKeys.delete(oldest);
+    }
+    seenStarPillTurnKeys.add(turnKey);
+  }
   const state = rootAppStoreApi.getState();
   if (starPillCountsMessages(state.starPill, now)) {
     state.updateStarPill((prev) => starPillRecordTurnCompleted(prev, now));

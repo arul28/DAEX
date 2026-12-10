@@ -632,7 +632,8 @@ struct CloudNotices: View {
     VStack(spacing: 8) {
       if github.cloudLaunchReadyAfterConnect,
          github.state.isConnected,
-         store.account.map({ cloudFreeGithubHoldLine($0) == nil }) ?? true {
+         let account = store.account,
+         cloudFreeGithubHoldLine(account) == nil {
         ADESettingsNotice(
           message: "GitHub connected — your free cloud computer is ready.",
           tone: .ok,

@@ -13526,7 +13526,7 @@ export function AgentChatPane({
       noteCardAnswerChatEvent(envelope.sessionId, envelope.event.type);
       if (envelope.event.type === "done") {
         if (envelope.event.status === "completed") {
-          recordStarPillTurnCompleted();
+          recordStarPillTurnCompleted(`${envelope.sessionId}:${envelope.event.turnId}`);
         } else if (envelope.event.status === "failed") {
           recordStarPillError();
         }
