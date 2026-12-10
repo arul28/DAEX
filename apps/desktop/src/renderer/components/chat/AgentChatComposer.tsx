@@ -124,7 +124,7 @@ import {
   shouldFoldPastedText,
 } from "../../../shared/composerPasteFolding";
 import { chipDisplayLabel, chipFromPath, chipFromSmartLink, chipGlyph } from "../../../shared/chips";
-import { composerCursorOffsetAt, composerPointAtCursorOffset, editableTextNodes, serializeComposerDom, serializedComposerOffsetAt, setMessageActionInEditor } from "./composerChipDom";
+import { composerCursorOffsetAt, composerPointAtCursorOffset, editableTextNodes, editorHasKeywordAction, serializeComposerDom, serializedComposerOffsetAt, setMessageActionInEditor } from "./composerChipDom";
 import type { MessageActionChipId, PickerMessageAction } from "../shared/ModelPicker/MessageActionChips";
 import {
   composerModelInfo,
@@ -5205,10 +5205,21 @@ function AgentChatComposerImpl({
     const actions = composerMessageActionsFor(sessionProvider, { effort: reasoningEffort });
     return messageActionScope === "keywords" ? actions.filter((action) => action.trigger.kind === "keyword") : actions;
   }, [messageActionScope, parallelChatMode, reasoningEffort, sessionProvider]);
+  // In the rich editor a keyword counts only in text the person can edit, as
+  // Ultrathink's does: a link chip that contains it is not the action.
+  const [richKeywordActionKey, setRichKeywordActionKey] = useState("");
+  useLayoutEffect(() => {
+    const editor = useRichComposer ? richEditorRef.current : null;
+    setRichKeywordActionKey(editor
+      ? messageActionDefs.filter((action) => editorHasKeywordAction(editor, action)).map((action) => action.id).join(",")
+      : "");
+  }, [draft, messageActionDefs, useRichComposer]);
   // Keyed on which actions are on, not on the draft: typing that changes
   // neither leaves the toolbar alone.
   const activeMessageActionKey = messageActionDefs
-    .filter((action) => draftHasMessageAction(draft, action))
+    .filter((action) => (useRichComposer && action.trigger.kind === "keyword"
+      ? richKeywordActionKey.split(",").includes(action.id)
+      : draftHasMessageAction(draft, action)))
     .map((action) => action.id)
     .join(",");
   const messageActionItems = useMemo((): PickerMessageAction[] => {

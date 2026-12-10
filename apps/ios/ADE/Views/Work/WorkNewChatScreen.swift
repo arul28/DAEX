@@ -693,6 +693,8 @@ struct WorkNewChatScreen: View {
   @State private var machineModelHint: String?
   @State var provider: String = "claude"
   @State var modelId: String = "claude-sonnet-5"
+  /// The first message, kept here so the model picker's actions edit it.
+  @StateObject private var firstMessage = WorkNewChatFirstMessage()
   @State var busy: Bool = false
   @State var errorMessage: String?
   @State private var modelPickerPresented = false
@@ -1334,6 +1336,12 @@ struct WorkNewChatScreen: View {
       WorkModelPickerSheet(
         currentModelId: modelId,
         currentProvider: provider,
+        messageActions: AnyView(WorkMessageActionsMenuButton(
+          provider: provider,
+          effort: reasoningEffort,
+          readsUltrathink: workModelReadsUltrathink(runsHarness: selectedPreset != nil, modelId: modelId),
+          draftState: firstMessage
+        )),
         currentReasoningEffort: reasoningEffort,
         currentCodexFastMode: codexFastMode,
         // On ADE Cloud the catalog's flag decides at the start, not this computer's setting.
@@ -2323,6 +2331,7 @@ struct WorkNewChatScreen: View {
   @ViewBuilder
   private var composerBar: some View {
     WorkNewChatComposerBar(
+      firstMessage: firstMessage,
       draftScopeProjectId: activeProjectId,
       draftScopeProjectRootPath: activeProjectRootPath,
       sessionMode: sessionMode,
@@ -2440,6 +2449,8 @@ struct WorkNewChatScreen: View {
 }
 
 private struct WorkNewChatComposerBar: View {
+  /// The first message (the start screen keeps it for the model picker's actions).
+  @ObservedObject var firstMessage: WorkNewChatFirstMessage
   /// The project the drafts this composer opens belong to, so a draft listed
   /// or scheduled here targets the project the user is looking at.
   let draftScopeProjectId: String?
@@ -2473,7 +2484,10 @@ private struct WorkNewChatComposerBar: View {
 
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
-  @State private var draft: String = ""
+  private var draft: String {
+    get { firstMessage.text }
+    nonmutating set { firstMessage.text = newValue }
+  }
   @State private var attachments: [WorkChatInputAttachment] = []
   /// Set by a tap on an image or file pill; the tray opens that preview.
   @State private var attachmentPreviewRequest: UUID?
@@ -2525,7 +2539,7 @@ private struct WorkNewChatComposerBar: View {
 
   var body: some View {
     ADEPlainGlassComposer(
-      text: $draft,
+      text: $firstMessage.text,
       isFocused: $composerFocused,
       attachments: $attachments,
       placeholder: placeholder,
@@ -2537,7 +2551,7 @@ private struct WorkNewChatComposerBar: View {
       menu: { startDictation in
         WorkComposerOverflowButton(
           presentedPicker: $presentedPicker,
-          draft: $draft,
+          draft: $firstMessage.text,
           attachments: $attachments,
           canCompose: !busy,
           attachmentsAvailable: attachmentsAvailable,
@@ -2579,7 +2593,7 @@ private struct WorkNewChatComposerBar: View {
       attachments: $attachments,
       onDismiss: { composerFocused = true }
     )
-    .workPersistedDraft($draft, key: WorkComposerDraftStore.workNewChatKey)
+    .workPersistedDraft($firstMessage.text, key: WorkComposerDraftStore.workNewChatKey)
     .workPersistedDraftAttachments($attachments, key: WorkComposerDraftStore.workNewChatKey)
     .workChatFileAttachmentPickers(
       presentedPicker: $presentedPicker,

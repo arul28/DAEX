@@ -2912,7 +2912,7 @@ private struct WorkModelPickerActionsPreviewHost: View {
       WorkModelPickerSheet(
         currentModelId: "",
         currentProvider: "claude",
-        messageActionsDraft: draft,
+        messageActions: AnyView(WorkMessageActionsMenuButton(provider: "claude", effort: "high", draftState: draft)),
         currentReasoningEffort: "high",
         isBusy: false,
         onSelect: { _, _, _, _ in }

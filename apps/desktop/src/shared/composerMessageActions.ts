@@ -139,7 +139,7 @@ export function setMessageActionInDraft(
   const { trigger } = action;
   if (trigger.kind === "command") {
     const own = leadingCommandPattern(trigger.command);
-    if (!enabled) return draft.replace(own, "").replace(/^[ \t]*\n?/, "");
+    if (!enabled) return own.test(draft) ? draft.replace(own, "").replace(/^[ \t]*\n?/, "") : draft;
     if (own.test(draft)) return draft;
     let rest = draft;
     for (const other of allActions) {

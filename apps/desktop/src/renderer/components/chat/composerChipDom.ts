@@ -444,6 +444,15 @@ export function editableTextNodes(root: HTMLElement): Text[] {
   return texts;
 }
 
+/**
+ * Whether the editor's own text carries a keyword action. A chip's text (a
+ * link to `…/ultracode`) does not count: the person cannot edit it, so its
+ * switch could never turn the action off.
+ */
+export function editorHasKeywordAction(root: HTMLElement, action: Pick<ComposerMessageAction, "trigger">): boolean {
+  return action.trigger.kind === "keyword" && editableTextNodes(root).some((text) => draftHasMessageAction(text.data, action));
+}
+
 /** What starts the message: the first text with content, or a chip; null for an empty editor. */
 function leadingContent(root: HTMLElement): Text | HTMLElement | null {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
@@ -479,6 +488,8 @@ export function setMessageActionInEditor(
   serialized: string,
 ): void {
   const { trigger } = action;
+  // Typing and pasting can split one word over several text nodes.
+  root.normalize();
   if (trigger.kind === "keyword") {
     if (!enabled) {
       for (const text of editableTextNodes(root)) {
@@ -487,7 +498,7 @@ export function setMessageActionInEditor(
       }
       return;
     }
-    if (draftHasMessageAction(serialized, action)) return;
+    if (editorHasKeywordAction(root, action)) return;
     if (serialized.trimStart().startsWith("/")) {
       root.append(document.createTextNode(/\s$/.test(serialized) ? trigger.keyword : ` ${trigger.keyword}`));
     } else {

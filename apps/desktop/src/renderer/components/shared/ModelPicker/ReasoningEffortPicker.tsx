@@ -565,6 +565,8 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
     [activeIndex, commitEffort, disabled, tiers],
   );
 
+  const usableActions = Boolean(messageActions?.items.some((item) => !item.unavailableReason));
+  const namedAction = namedMessageAction(messageActions);
   const copilotAuto = descriptor?.family === "github-copilot" && descriptor.providerModelId === "auto";
   if (copilotAuto && onCopilotAutoTierChange) {
     // The account's tiers when its machine reported them; else Standard. A
@@ -620,6 +622,7 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
             open={open}
             ultra={false}
             squeezed={squeezed}
+            action={namedAction}
             className={cn(triggerClassName, className)}
             aria-label="Copilot Fusion profile"
             title={selectedMultiPass ? "Several passes per message; each counts toward your Copilot usage." : "Copilot Fusion profile"}
@@ -699,6 +702,7 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
                   Applies from the next message
                 </p>
               ) : null}
+              {messageActions?.items.length ? <MessageActionChips actions={messageActions} disabled={disabled} /> : null}
             </div>
       </PickerPopover>
     );
@@ -706,8 +710,6 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
   // A model with no levels (Antigravity puts effort in the model's name)
   // still gets its agent's actions: the same box, without the levels. Only
   // when one of them can be used: a lone greyed Goal is not worth a button.
-  const usableActions = Boolean(messageActions?.items.some((item) => !item.unavailableReason));
-  const namedAction = namedMessageAction(messageActions);
   if (tiers.length === 0 && messageActions && usableActions && !(savedEffortOffLadder && ladderUnknown)) {
     const ActionIcon = namedAction ? MESSAGE_ACTION_ICONS[namedAction.id] : Lightning;
     return (

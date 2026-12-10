@@ -6926,6 +6926,12 @@ type ManagedChatSession = {
    * answers it (`applyCursorSdkGoal`). In memory only.
    */
   goalPromptPending?: ChatGoalOp | null;
+  /**
+   * Sends that passed every refusal (disk, sign-in, spend cap) and reached
+   * the agent. A caller that must undo its own state on a refused send
+   * compares it before and after. In memory only.
+   */
+  acceptedSends?: number;
   /** See PersistedChatState.contextHealth. */
   contextHealth: AgentChatSessionContextHealth | null;
   /**
@@ -14106,9 +14112,13 @@ const OPENCODE_LAUNCH_REFRESH_FLOOR_MS = 30_000;
  * `/goal …` for an agent with no `/goal` command (`goals.askModel`, Cursor:
  * its model owns the goal): DAEX sends it as a goal change, not as text.
  */
-function askModelGoalCommand(provider: string | null | undefined, text: string) {
+function askModelGoalCommand(
+  provider: string | null | undefined,
+  args: Pick<AgentChatSendArgs, "text" | "metadata">,
+) {
   const goals = chatProfileFor(provider).goals;
-  return goals.level !== "none" && goals.askModel ? parseGoalCommand(text) : null;
+  if (goals.level === "none" || !goals.askModel || isPlainPromptMessage(args.metadata)) return null;
+  return parseGoalCommand(args.text);
 }
 
 export function createAgentChatService(args: {
@@ -79451,13 +79461,18 @@ export function createAgentChatService(args: {
     // `/goal …` to an agent with no `/goal` command (Cursor: its model owns
     // the goal, `goals.askModel`) goes through DAEX's goal path, which asks
     // the model in words. Typed, or added by the composer's Goal chip.
-    const goalCommand = !options?.preparedMessage && !isPlainPromptMessage(args.metadata)
-      && !args.attachments?.length && !args.contextAttachments?.length
-      ? askModelGoalCommand(managed.session.provider, args.text)
-      : null;
+    // Attachments go with the goal prompt.
+    const goalCommand = !options?.preparedMessage ? askModelGoalCommand(managed.session.provider, args) : null;
     const goalOp = goalCommand ? goalOpForCommand(goalCommand, managed.session.chatGoal) : null;
     if (goalCommand && goalOp) {
-      await controlGoal(goalOp, { sessionId: args.sessionId, ...(goalCommand.kind === "set" ? { objective: goalCommand.objective } : {}) });
+      await controlGoal(
+        goalOp,
+        { sessionId: args.sessionId, ...(goalCommand.kind === "set" ? { objective: goalCommand.objective } : {}) },
+        {
+          ...(args.attachments?.length ? { attachments: args.attachments } : {}),
+          ...(args.contextAttachments?.length ? { contextAttachments: args.contextAttachments } : {}),
+        },
+      );
       return;
     }
     args = withSideChatRole(managed, args);
@@ -79961,6 +79976,7 @@ export function createAgentChatService(args: {
     const prepared = options?.preparedMessage
       ?? prepareSendMessage({ ...args, ...(options?.rerunToken ? { rerunToken: options.rerunToken } : {}) });
     if (!prepared) return;
+    prepared.managed.acceptedSends = (prepared.managed.acceptedSends ?? 0) + 1;
     clearUserTurnMarkers();
     prepared.managed.lastActivityTimestamp = Date.now();
     let rejectDispatch: ((error: Error) => void) | null = null;
@@ -80241,7 +80257,7 @@ export function createAgentChatService(args: {
     // A goal change for an agent whose model owns the goal (Cursor) is a
     // prompt DAEX sends between turns; as a steer the model would get the
     // bare `/goal …` text it has no command for.
-    const steeredGoal = askModelGoalCommand(managedSessions.get(steerArgs.sessionId)?.session.provider, steerArgs.text);
+    const steeredGoal = askModelGoalCommand(managedSessions.get(steerArgs.sessionId)?.session.provider, steerArgs);
     if (steeredGoal && steeredGoal.kind !== "show") {
       const label = providerDisplayLabel(managedSessions.get(steerArgs.sessionId)?.session.provider ?? "", "This agent");
       throw new AdeExpectedError(`${label} takes goal changes between turns. Send the goal when this turn ends.`, "user");
@@ -101802,7 +101818,12 @@ export function createAgentChatService(args: {
     resume: "resumed",
     clear: "cleared",
   };
-  const controlGoal = async (op: ChatGoalOp, args: AgentChatGoalArgs): Promise<ChatGoal | null> => {
+  const controlGoal = async (
+    op: ChatGoalOp,
+    args: AgentChatGoalArgs,
+    /** A typed `/goal` message's own attachments, for an agent that is asked in words (Cursor). */
+    sent: Pick<AgentChatSendArgs, "attachments" | "contextAttachments"> = {},
+  ): Promise<ChatGoal | null> => {
     const sessionId = typeof args?.sessionId === "string" ? args.sessionId.trim() : "";
     if (!sessionId) throw new Error(`Goal ${op} requires a sessionId.`);
     const managed = ensureManagedSession(sessionId);
@@ -101933,13 +101954,20 @@ export function createAgentChatService(args: {
       if (promptOp === "set" || promptOp === "edit") {
         applyChatGoal(managed, { objective, status: "active", updatedAt: Date.now(), statusReported: false });
       }
-      try {
-        await sendMessage({ sessionId, text: goalRequestPrompt(promptOp, objective) });
-      } catch (error) {
+      const undo = () => {
         managed.goalPromptPending = null;
         applyChatGoal(managed, current);
+      };
+      const acceptedBefore = managed.acceptedSends ?? 0;
+      try {
+        await sendMessage({ sessionId, text: goalRequestPrompt(promptOp, objective), ...sent });
+      } catch (error) {
+        undo();
         throw error;
       }
+      // A refused send (disk full, signed out, spend cap) shows its own
+      // notice and returns; the goal it carried was never asked for.
+      if ((managed.acceptedSends ?? 0) === acceptedBefore) undo();
       return recorded();
     }
     await sendMessage({ sessionId, text: goalCommandText(op, objective) });

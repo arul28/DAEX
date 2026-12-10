@@ -4023,11 +4023,21 @@ struct WorkChatSessionView: View {
           WorkModelPickerSheet(
             currentModelId: currentModelId,
             currentProvider: chatSummaryContext.provider,
-            messageActionsDraft: composerDraftRef.state,
-            // A side chat is a read-only helper: Ultrathink only (as on desktop).
-            messageActionsUltrathinkOnly: chatSummaryContext.isSideChat,
-            messageActionsReadsUltrathink: !chatSummaryContext.runsHarness
-              || chatSummaryContext.currentModelId.range(of: "(^|[/\\s_-])claude($|[/\\s_.-])", options: [.regularExpression, .caseInsensitive]) != nil,
+            // The chat's own agent and effort: a model picked here but not
+            // yet taken by the chat does not change them.
+            messageActions: composerDraftRef.state.map { draft in
+              AnyView(WorkMessageActionsMenuButton(
+                provider: chatSummaryContext.provider,
+                effort: chatSummaryContext.reasoningEffort,
+                // A side chat is a read-only helper: Ultrathink only (as on desktop).
+                ultrathinkOnly: chatSummaryContext.isSideChat,
+                readsUltrathink: workModelReadsUltrathink(
+                  runsHarness: chatSummaryContext.runsHarness,
+                  modelId: chatSummaryContext.currentModelId
+                ),
+                draftState: draft
+              ))
+            },
             currentReasoningEffort: chatSummaryContext.reasoningEffort,
             currentCodexFastMode: chatSummaryContext.effectiveFastMode,
             fastModeAllowed: chatSummaryContext.fastModeAllowed,

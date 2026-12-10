@@ -74,9 +74,19 @@ private func workLeadingCommandRange(_ command: String, in draft: String) -> Ran
   return draft.range(of: pattern, options: [.regularExpression, .caseInsensitive])
 }
 
-/// The keyword as a word of its own: never inside `ultracode-style` or `xultracode`.
+/// The keyword as a word of its own: never inside `ultracode-style` or
+/// `xultracode`. "ultrathink" keeps Claude Code's own rule (a plain word
+/// boundary), the same as the desktop's Ultrathink switch.
 private func workKeywordPattern(_ keyword: String) -> String {
-  "(?<![\\w-])" + NSRegularExpression.escapedPattern(for: keyword) + "(?![\\w-])"
+  let escaped = NSRegularExpression.escapedPattern(for: keyword)
+  return keyword == "ultrathink" ? "\\b" + escaped + "\\b" : "(?<![\\w-])" + escaped + "(?![\\w-])"
+}
+
+/// Whether a chat's model reads "ultrathink": any chat but a custom harness,
+/// and a harness that runs a Claude (Anthropic) model.
+func workModelReadsUltrathink(runsHarness: Bool, modelId: String) -> Bool {
+  !runsHarness
+    || modelId.range(of: "(^|[/\\s_-])(claude|anthropic)($|[/\\s_.-])", options: [.regularExpression, .caseInsensitive]) != nil
 }
 
 /// Whether the draft already carries the action (typed or added by its toggle).
@@ -127,16 +137,31 @@ func workSetMessageAction(_ draft: String, _ action: WorkMessageAction, enabled:
 
 // MARK: - The model picker footer's control
 
+/// A composer's draft the actions edit: an open chat's composer, or a new
+/// chat's first message.
+protocol WorkMessageActionsDraft: ObservableObject {
+  var text: String { get set }
+}
+
+extension WorkChatComposerDraftState: WorkMessageActionsDraft {}
+
+/// A new chat's first message. The start screen keeps it, so the model
+/// picker's actions and the composer edit the same text.
+final class WorkNewChatFirstMessage: ObservableObject, WorkMessageActionsDraft {
+  @Published var text = ""
+}
+
 /// Beside effort and Fast in the model picker's footer: it names the action
-/// that is on, in its colour, and opens the actions as toggles.
-struct WorkMessageActionsMenuButton: View {
+/// that is on, in its colour, and opens the actions as toggles. The caller
+/// passes the chat's own agent and effort, not the picker's unsaved choice.
+struct WorkMessageActionsMenuButton<Draft: WorkMessageActionsDraft>: View {
   let provider: String
   let effort: String
   /// A side chat (a read-only helper) offers Ultrathink only.
   var ultrathinkOnly = false
   /// False when the chat's harness runs a model that does not read "ultrathink".
   var readsUltrathink = true
-  @ObservedObject var draftState: WorkChatComposerDraftState
+  @ObservedObject var draftState: Draft
 
   var body: some View {
     let actions = workMessageActions(provider: provider, effort: effort).filter {
@@ -144,7 +169,7 @@ struct WorkMessageActionsMenuButton: View {
     }
     if actions.contains(where: { $0.unavailableReason == nil }) {
       let named = actions.first { $0.lockedReason == nil && $0.id != "ultrathink" && workDraftHasMessageAction(draftState.text, $0) }
-      Menu {
+      ADEMenu {
         Section("For this message") {
           ForEach(actions) { action in
             Toggle(isOn: Binding(
