@@ -24,8 +24,8 @@ declare const __ADE_VERSION__: string | undefined;
 const VALID_COMPONENTS = new Set<LayerComponent>(["desktop", "brain", "skills"]);
 
 function isPackagedResourcesDir(cliDir: string): boolean {
-  if (process.env.ADE_LAYER_ASSUME_PACKAGED === "1") return true;
-  if (process.env.ADE_LAYER_ASSUME_PACKAGED === "0") return false;
+  // Never allow an env var to downgrade packaged detection (would expose
+  // unpackaged-only `ADE_LAYER_TEST_PUBLIC_KEY` inside a signed app bundle).
   if (path.basename(cliDir).toLowerCase() !== "ade-cli") return false;
   const resourcesDir = path.dirname(cliDir);
   return (

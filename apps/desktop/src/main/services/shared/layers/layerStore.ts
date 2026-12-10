@@ -387,8 +387,14 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       });
       const backup = tryParseFile(lkgStatePath);
       if (backup.state) {
-        // Fail-closed on corrupt primary: preserve floor/quarantine from .lkg, clear active pointer if unsafe.
-        return { state: backup.state, recoveredFromCorrupt: true };
+        // Fail-closed on corrupt primary: preserve anti-downgrade floor and
+        // quarantine records from `.lkg` so corruption can never downgrade or
+        // un-quarantine a layer, while clearing `current` so active resolution
+        // falls back safely to the built-in bundle.
+        return {
+          state: { ...backup.state, current: null },
+          recoveredFromCorrupt: true,
+        };
       }
       return { state: emptyLayerState(component, nowMs()), recoveredFromCorrupt: true };
     }
@@ -744,8 +750,25 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       return { kind: "builtin", reason: "no_keys_configured", fallbackFrom: null };
     }
 
+    // Refuse a symlinked component directory before reading state or layers.
+    try {
+      const compStat = fs.lstatSync(componentDir);
+      if (compStat.isSymbolicLink() || !compStat.isDirectory()) {
+        options.onEvent?.({
+          kind: "verification_failed",
+          component,
+          reason: "symlink_refused",
+        });
+        return { kind: "builtin", reason: "symlink_refused", fallbackFrom: null };
+      }
+    } catch (error) {
+      if (errorCodeOf(error) !== "ENOENT") {
+        return { kind: "builtin", reason: "io_error", fallbackFrom: null };
+      }
+    }
+
     const { state, recoveredFromCorrupt } = readStateWithStatus();
-    if (recoveredFromCorrupt && state.current === null && state.previousGood.length === 0) {
+    if (recoveredFromCorrupt) {
       return { kind: "builtin", reason: "store_corrupt", fallbackFrom: null };
     }
 

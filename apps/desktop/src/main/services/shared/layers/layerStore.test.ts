@@ -112,7 +112,7 @@ describe("layerStore", () => {
     expect(gcResult.keptLayerDirs).toContain("2-bbbbbbbbbbbb");
   });
 
-  it("recovers fail-closed when state.json is corrupt", () => {
+  it("recovers fail-closed when state.json is corrupt while preserving anti-downgrade floor from .lkg", () => {
     const root = makeTempDir("ade-layer-corrupt-");
     const kp = generateKeyPair();
     const keySet: LayerPublicKeySet = { active: kp.publicPem };
@@ -123,12 +123,24 @@ describe("layerStore", () => {
       onEvent: (event) => events.push(event),
     });
 
-    fs.mkdirSync(store.componentDir, { recursive: true });
+    const layer1 = makeSignedLayer({ id: "1-aaaaaaaaaaaa", version: "1.2.101", seq: 5 }, kp.privateKey);
+    const staged = store.stage({ ...layer1, keySet, runtimeEnv: RUNTIME });
+    expect(staged.ok).toBe(true);
+    if (!staged.ok) return;
+    store.activate(staged.layerId, { keySet, runtimeEnv: RUNTIME });
+    store.markHealthy(staged.layerId, 5);
+    // Write a second valid state mutation so `.lkg` captures floor=5.
+    store.markHealthy(staged.layerId, 5);
+
+    // Corrupt primary state.json -> resolveActive must fail closed to builtin
+    // AND readState must preserve floor=5 from `.lkg` so corruption cannot downgrade!
     fs.writeFileSync(store.statePath, "{corrupt json!!!", "utf8");
 
     const resolved = store.resolveActive({ keySet, runtimeEnv: RUNTIME });
     expect(resolved).toMatchObject({ kind: "builtin", reason: "store_corrupt" });
     expect(events.some((e) => e.kind === "store_corrupt")).toBe(true);
+    expect(store.readState().floor).toBe(5);
+    expect(store.readState().current).toBeNull();
   });
 
   it("refuses to run any layer when signing keys are empty (fail-closed dormant mode)", () => {

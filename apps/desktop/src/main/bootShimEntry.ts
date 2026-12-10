@@ -19,7 +19,6 @@ import {
   type CrashRefereeTelemetryEvent,
   type DesktopCrashReferee,
 } from "./services/updates/desktopCrashReferee";
-import { reportLayerTelemetryToSentry } from "./services/updates/layerTelemetry";
 
 export type DesktopBootHandle = DaexBootHandle & {
   /**
@@ -107,17 +106,6 @@ export function bootDesktop(options: {
       app.exit(1);
     },
     getOsBootTimeMs: () => resolveOsBootTimeMs(),
-    onEvent: (event) => {
-      // Buffered on handle.drainBootEvents() for PostHog + Sentry once main initializes;
-      // also emit immediately to Sentry if already initialized.
-      if (event.kind === "shim_relaunch") {
-        try {
-          reportLayerTelemetryToSentry(event);
-        } catch {
-          // Best-effort early capture.
-        }
-      }
-    },
   });
 
   if (result.relaunched) return;
@@ -201,6 +189,8 @@ export function bootDesktop(options: {
 
     const decision = await desktopReferee.beginBoot(process.pid);
     if (decision.action === "rolled_back" && decision.rollbackResult?.reason === "layer_quarantined_relaunch") {
+      desktopHandle.reportCleanQuit();
+      args.logger.flushSync?.();
       try {
         app.relaunch();
       } catch {

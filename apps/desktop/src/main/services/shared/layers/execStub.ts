@@ -2,7 +2,7 @@ import path from "node:path";
 
 import { loadVerifiedModuleFromReader } from "./bootShim";
 import { createLayerStore } from "./layerStore";
-import { normalizeSafeLayerRelativePath } from "./layerVerifier";
+import { LayerVerificationError, normalizeSafeLayerRelativePath } from "./layerVerifier";
 import type {
   LayerComponent,
   LayerEventSink,
@@ -83,25 +83,43 @@ export function runEntry(
   });
 
   if (resolved.kind === "layer" && resolved.reader.hasFile(safeEntry)) {
-    options.onResolved?.({
-      kind: "layer",
-      layerId: resolved.layerId,
-      effectiveVersion: resolved.manifest.version,
-      layerDir: resolved.dir,
-    });
-    const loaded = loadVerifiedModuleFromReader({
-      reader: resolved.reader,
-      entryRelPath: safeEntry,
-      allowedNodeModulesPaths: options.allowedNodeModulesPaths,
-      virtualBaseDir: resolved.dir,
-      hostRequire: options.hostRequire,
-    });
-    return {
-      kind: "layer",
-      layerId: resolved.layerId,
-      effectiveVersion: resolved.manifest.version,
-      exports: loaded.exports,
-    };
+    // Pre-verify entry buffer before emitting `onResolved` or compiling any layer
+    // JS so a tampered entry file falls back cleanly to the immutable built-in.
+    let entryVerified = false;
+    try {
+      resolved.reader.readFile(safeEntry);
+      entryVerified = true;
+    } catch (error) {
+      const reason = error instanceof LayerVerificationError ? error.reason : "entry_read_failed";
+      options.onEvent?.({
+        kind: "layer_boot_fallback",
+        component,
+        layerId: resolved.layerId,
+        reason,
+        fallbackTarget: "builtin",
+      });
+    }
+    if (entryVerified) {
+      options.onResolved?.({
+        kind: "layer",
+        layerId: resolved.layerId,
+        effectiveVersion: resolved.manifest.version,
+        layerDir: resolved.dir,
+      });
+      const loaded = loadVerifiedModuleFromReader({
+        reader: resolved.reader,
+        entryRelPath: safeEntry,
+        allowedNodeModulesPaths: options.allowedNodeModulesPaths,
+        virtualBaseDir: resolved.dir,
+        hostRequire: options.hostRequire,
+      });
+      return {
+        kind: "layer",
+        layerId: resolved.layerId,
+        effectiveVersion: resolved.manifest.version,
+        exports: loaded.exports,
+      };
+    }
   }
 
   options.onResolved?.({

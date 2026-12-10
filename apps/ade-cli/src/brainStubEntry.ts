@@ -31,8 +31,8 @@ declare const __ADE_VERSION__: string | undefined;
  */
 
 function isPackagedCliDir(stubDir: string): boolean {
-  if (process.env.ADE_LAYER_ASSUME_PACKAGED === "1") return true;
-  if (process.env.ADE_LAYER_ASSUME_PACKAGED === "0") return false;
+  // Never allow an env var to downgrade packaged detection (would expose
+  // unpackaged-only `ADE_LAYER_TEST_PUBLIC_KEY` inside a signed app bundle).
   if (path.basename(stubDir).toLowerCase() !== "ade-cli") return false;
   const resourcesDir = path.dirname(stubDir);
   return (

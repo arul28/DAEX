@@ -11,13 +11,21 @@ import type { LayerEventSink, LayerPublicKeySet, LayerRuntimeEnv } from "./types
  * with strict directory containment and fail-closed verification.
  */
 
+function normalizeCase(filePath: string): string {
+  return process.platform === "win32" || process.platform === "darwin"
+    ? filePath.toLowerCase()
+    : filePath;
+}
+
 function isStrictlyInsideBoundary(candidatePath: string, boundaryDir: string): string | null {
   try {
+    const boundaryStat = fs.lstatSync(boundaryDir);
+    if (boundaryStat.isSymbolicLink() || !boundaryStat.isDirectory()) return null;
     const stat = fs.lstatSync(candidatePath);
     if (stat.isSymbolicLink() || !stat.isDirectory()) return null;
     const canonicalCandidate = fs.realpathSync(candidatePath);
     const canonicalBoundary = fs.realpathSync(boundaryDir);
-    const rel = path.relative(canonicalBoundary, canonicalCandidate);
+    const rel = path.relative(normalizeCase(canonicalBoundary), normalizeCase(canonicalCandidate));
     if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
     return canonicalCandidate;
   } catch {
@@ -36,9 +44,13 @@ export function resolveActiveSkillsLayerRoot(options: {
     component: "skills",
     onEvent: options.onEvent,
   });
+  // Skills files (SKILL.md, scripts) are read directly off disk by downstream
+  // scanners rather than through `VerifiedLayerReader`, so verify all manifest
+  // file SHA-256 digests upfront before returning the root directory.
   const resolved = store.resolveActive({
     keySet: options.keySet,
     runtimeEnv: options.runtimeEnv,
+    verifyAllFiles: true,
   });
   if (resolved.kind !== "layer") return null;
   const containedDir = isStrictlyInsideBoundary(resolved.dir, store.componentDir);
