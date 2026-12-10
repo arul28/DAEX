@@ -1,0 +1,134 @@
+import fs from "node:fs";
+import path from "node:path";
+
+import type { LayerComponent } from "./types";
+
+/**
+ * Runtime metadata exposed by the permanent Brain boot stub
+ * (`Resources/ade-cli/cli.cjs`) so forked worker helpers can route through
+ * the immutable verified runner (`Resources/ade-cli/layer-exec.cjs`) instead
+ * of executing writable sibling files inside an active layer directory.
+ */
+export type DaexBrainBootHandle = {
+  readonly component?: LayerComponent;
+  readonly layerId: string | null;
+  readonly layerExecPath?: string | null;
+  readonly builtinWorkerDirs?: readonly string[];
+  markHealthy: () => void;
+  recordFailure: (reason: string) => void;
+};
+
+export type VerifiedWorkerForkTarget = {
+  modulePath: string;
+  args: string[];
+  routedThroughLayerExec: boolean;
+};
+
+type BootContextCandidate = {
+  component: LayerComponent;
+  layerId: string | null;
+  layerExecPath: string | null;
+  builtinWorkerDirs: readonly string[];
+};
+
+function readActiveBootContext(): BootContextCandidate | null {
+  const g = globalThis as {
+    __daexBrainBoot?: DaexBrainBootHandle;
+    __daexBoot?: {
+      component?: LayerComponent;
+      layerId?: string | null;
+      isBuiltin?: boolean;
+      layerExecPath?: string | null;
+      builtinWorkerDirs?: readonly string[];
+    };
+  };
+
+  if (g.__daexBrainBoot && g.__daexBrainBoot.layerId) {
+    return {
+      component: g.__daexBrainBoot.component ?? "brain",
+      layerId: g.__daexBrainBoot.layerId,
+      layerExecPath: g.__daexBrainBoot.layerExecPath ?? null,
+      builtinWorkerDirs: g.__daexBrainBoot.builtinWorkerDirs ?? [],
+    };
+  }
+
+  if (g.__daexBoot && !g.__daexBoot.isBuiltin && g.__daexBoot.layerId) {
+    return {
+      component: g.__daexBoot.component ?? "desktop",
+      layerId: g.__daexBoot.layerId,
+      layerExecPath: g.__daexBoot.layerExecPath ?? null,
+      builtinWorkerDirs: g.__daexBoot.builtinWorkerDirs ?? [],
+    };
+  }
+
+  return null;
+}
+
+function resolveImmutableBuiltinWorkerPath(
+  entryName: string,
+  builtinWorkerDirs: readonly string[],
+  fallbackWorkerPath: string,
+): string {
+  for (const dir of builtinWorkerDirs) {
+    if (!dir) continue;
+    const candidate = path.join(dir, entryName);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  const firstDir = builtinWorkerDirs.find((dir) => Boolean(dir));
+  if (firstDir) return path.join(firstDir, entryName);
+  return fallbackWorkerPath;
+}
+
+/**
+ * Resolves the module path and argv for `child_process.fork()` when launching
+ * a worker (`ptyHostWorker.cjs`, `droidSdkWorker.cjs`, etc.).
+ *
+ * - When running the built-in shell/CLI (no active layer): returns the direct
+ *   `fallbackWorkerPath` unchanged with zero overhead.
+ * - When running inside a verified signed layer: NEVER forks a writable sibling
+ *   file from the layer directory (which would bypass SHA-256 verification and
+ *   let unsigned code run if modified after activation). Instead routes through
+ *   the immutable `layer-exec.cjs` runner with an immutable built-in fallback
+ *   worker path.
+ */
+export function resolveVerifiedWorkerForkTarget(options: {
+  entryName: string;
+  fallbackWorkerPath: string;
+  workerArgs?: readonly string[];
+  /** Test seam to inject boot context without mutating globalThis. */
+  bootContext?: BootContextCandidate | null;
+}): VerifiedWorkerForkTarget {
+  const workerArgs = [...(options.workerArgs ?? [])];
+  const ctx = options.bootContext !== undefined ? options.bootContext : readActiveBootContext();
+  if (!ctx || !ctx.layerId) {
+    return {
+      modulePath: options.fallbackWorkerPath,
+      args: workerArgs,
+      routedThroughLayerExec: false,
+    };
+  }
+
+  const builtinPath = resolveImmutableBuiltinWorkerPath(
+    options.entryName,
+    ctx.builtinWorkerDirs,
+    options.fallbackWorkerPath,
+  );
+  const layerExecPath = ctx.layerExecPath?.trim() || null;
+
+  if (layerExecPath && fs.existsSync(layerExecPath)) {
+    return {
+      modulePath: layerExecPath,
+      args: [ctx.component, options.entryName, builtinPath, ...workerArgs],
+      routedThroughLayerExec: true,
+    };
+  }
+
+  // Fail closed when layer-exec.cjs is unavailable (e.g. unpackaged dev build):
+  // execute the immutable built-in worker rather than an unverified file in the
+  // writable layer directory.
+  return {
+    modulePath: builtinPath,
+    args: workerArgs,
+    routedThroughLayerExec: false,
+  };
+}

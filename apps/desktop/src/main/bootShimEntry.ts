@@ -1,5 +1,4 @@
 import { app } from "electron";
-import os from "node:os";
 import path from "node:path";
 
 import {
@@ -8,7 +7,7 @@ import {
   runBootShim,
   type DaexBootHandle,
 } from "./services/shared/layers";
-import { resolveDefaultAdeHome } from "../shared/adeDirNames";
+import { resolveDesktopBootAdeHome } from "./services/runtime/desktopBootHome";
 import { captureError } from "../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../shared/sentry/scrub";
 import type { Logger } from "./services/logging/logger";
@@ -44,25 +43,33 @@ function computeLockedNodeModulesPaths(appDir: string): string[] {
   return [path.join(appDir, "node_modules")];
 }
 
-function resolveDesktopAdeHome(env: NodeJS.ProcessEnv = process.env): string {
-  const explicit = env.ADE_HOME?.trim() || env.DAEX_HOME?.trim();
-  if (explicit) return path.resolve(explicit);
-  const rawChannel = env.ADE_PACKAGE_CHANNEL?.trim().toLowerCase() ?? "";
-  const channel = rawChannel === "alpha" ? "alpha" : null;
-  return resolveDefaultAdeHome(channel, os.homedir());
-}
-
 export function bootDesktop(options: {
   appDir: string;
   builtinMainPath: string;
 }): void {
   const shellVersion = app.getVersion();
-  const adeHome = resolveDesktopAdeHome(process.env);
+  const { adeHome, channel: bootChannel } = resolveDesktopBootAdeHome({
+    appDir: options.appDir,
+    appName: app.getName(),
+    env: process.env,
+  });
   const signingConfig = resolveLayerSigningConfig({
     isPackaged: app.isPackaged,
     env: process.env,
   });
   const allowedNodeModulesPaths = computeLockedNodeModulesPaths(options.appDir);
+  const layerExecPath = app.isPackaged && process.resourcesPath
+    ? path.join(process.resourcesPath, "ade-cli", "layer-exec.cjs")
+    : null;
+  const builtinWorkerDirs = [
+    path.dirname(options.builtinMainPath),
+    ...(app.isPackaged && process.resourcesPath
+      ? [
+          path.join(process.resourcesPath, "app.asar.unpacked", "dist", "main"),
+          path.join(process.resourcesPath, "ade-cli"),
+        ]
+      : []),
+  ];
 
   const result = runBootShim({
     component: "desktop",
@@ -74,6 +81,8 @@ export function bootDesktop(options: {
     },
     defaultEntryRelPath: "main.cjs",
     allowedNodeModulesPaths,
+    layerExecPath,
+    builtinWorkerDirs,
     loadBuiltin: () => require(options.builtinMainPath),
     relaunchAndExit: ({ layerId, strikes, quarantined, error }) => {
       try {
@@ -124,7 +133,7 @@ export function bootDesktop(options: {
     desktopHandle.setRuntimeHooks({ stopService: args.stopService });
 
     const rawChannel = process.env.ADE_PACKAGE_CHANNEL?.trim().toLowerCase() ?? "";
-    const channel = rawChannel === "alpha" ? "alpha" : null;
+    const channel = rawChannel === "alpha" ? "alpha" : bootChannel;
     if (!app.isPackaged || channel) return null;
 
     // Key the native crash referee by `shellVersion#layerId` when running on a

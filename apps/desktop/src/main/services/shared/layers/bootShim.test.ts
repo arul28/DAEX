@@ -7,6 +7,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { runBootShim } from "./bootShim";
 import { runEntry } from "./execStub";
 import { createLayerStore } from "./layerStore";
+import { resolveVerifiedWorkerForkTarget } from "./workerFork";
+import { resolveDesktopBootAdeHome } from "../../runtime/desktopBootHome";
+import { resolveDefaultAdeHome } from "../../../../shared/adeDirNames";
 import type { LayerManifest, LayerPublicKeySet, LayerRuntimeEnv } from "./types";
 
 const tempDirs: string[] = [];
@@ -627,5 +630,105 @@ describe("bootShim", () => {
       layerId: "5-brainlayer05",
       exports: { source: "layer-cli" },
     });
+  });
+
+  it("routes worker forks through layer-exec.cjs with immutable built-in fallback when running in a layer", () => {
+    const root = makeTempDir("ade-worker-fork-");
+    const resourcesCliDir = path.join(root, "Resources", "ade-cli");
+    const layerDir = path.join(root, "layers", "brain", "5-brainlayer05");
+    fs.mkdirSync(resourcesCliDir, { recursive: true });
+    fs.mkdirSync(layerDir, { recursive: true });
+
+    const layerExecPath = path.join(resourcesCliDir, "layer-exec.cjs");
+    const builtinDroid = path.join(resourcesCliDir, "droidSdkWorker.cjs");
+    const writableLayerDroid = path.join(layerDir, "droidSdkWorker.cjs");
+    fs.writeFileSync(layerExecPath, "// immutable layer-exec", "utf8");
+    fs.writeFileSync(builtinDroid, "// immutable builtin droid", "utf8");
+    fs.writeFileSync(writableLayerDroid, "// tampered unsigned sibling", "utf8");
+
+    // Built-in mode: direct fork unchanged.
+    const builtinTarget = resolveVerifiedWorkerForkTarget({
+      entryName: "droidSdkWorker.cjs",
+      fallbackWorkerPath: builtinDroid,
+      workerArgs: ["--owner", "123"],
+      bootContext: null,
+    });
+    expect(builtinTarget).toEqual({
+      modulePath: builtinDroid,
+      args: ["--owner", "123"],
+      routedThroughLayerExec: false,
+    });
+
+    // Active verified brain layer: NEVER forks the writable layer sibling; routes through layer-exec.cjs
+    // with the immutable built-in fallback path.
+    const layerTarget = resolveVerifiedWorkerForkTarget({
+      entryName: "droidSdkWorker.cjs",
+      fallbackWorkerPath: writableLayerDroid,
+      workerArgs: ["--owner", "123"],
+      bootContext: {
+        component: "brain",
+        layerId: "5-brainlayer05",
+        layerExecPath,
+        builtinWorkerDirs: [resourcesCliDir],
+      },
+    });
+    expect(layerTarget).toEqual({
+      modulePath: layerExecPath,
+      args: ["brain", "droidSdkWorker.cjs", builtinDroid, "--owner", "123"],
+      routedThroughLayerExec: true,
+    });
+
+    // Missing layer-exec.cjs: fails closed to immutable built-in (never writable layer sibling).
+    const failClosedTarget = resolveVerifiedWorkerForkTarget({
+      entryName: "droidSdkWorker.cjs",
+      fallbackWorkerPath: writableLayerDroid,
+      workerArgs: [],
+      bootContext: {
+        component: "brain",
+        layerId: "5-brainlayer05",
+        layerExecPath: path.join(root, "missing-layer-exec.cjs"),
+        builtinWorkerDirs: [resourcesCliDir],
+      },
+    });
+    expect(failClosedTarget).toEqual({
+      modulePath: builtinDroid,
+      args: [],
+      routedThroughLayerExec: false,
+    });
+  });
+
+  it("resolves Alpha boot home from packaged metadata before main.ts applies channel defaults", () => {
+    const homeDir = makeTempDir("ade-home-");
+    const alphaAppDir = makeTempDir("ade-alpha-app-");
+    const stableAppDir = makeTempDir("ade-stable-app-");
+    fs.writeFileSync(
+      path.join(alphaAppDir, "package.json"),
+      JSON.stringify({ name: "ade-desktop", productName: "DAEX Alpha", adePackageChannel: "alpha" }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(stableAppDir, "package.json"),
+      JSON.stringify({ name: "ade-desktop", productName: "DAEX" }),
+      "utf8",
+    );
+
+    const alphaResult = resolveDesktopBootAdeHome({
+      appDir: alphaAppDir,
+      appName: "ADE",
+      env: {},
+      homeDir,
+    });
+    expect(alphaResult.channel).toBe("alpha");
+    expect(alphaResult.adeHome).toBe(resolveDefaultAdeHome("alpha", homeDir));
+
+    const stableResult = resolveDesktopBootAdeHome({
+      appDir: stableAppDir,
+      appName: "ADE",
+      env: {},
+      homeDir,
+    });
+    expect(stableResult.channel).toBeNull();
+    expect(stableResult.adeHome).toBe(resolveDefaultAdeHome(null, homeDir));
+    expect(alphaResult.adeHome).not.toBe(stableResult.adeHome);
   });
 });

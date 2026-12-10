@@ -5,3 +5,4 @@ export * from "./layerSigningKeys";
 export * from "./bootShim";
 export * from "./execStub";
 export * from "./activeLayers";
+export * from "./workerFork";

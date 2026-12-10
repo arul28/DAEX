@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -175,5 +176,66 @@ describe("layerStore", () => {
     // Resolving with empty keys returns builtin immediately.
     const resolved = store.resolveActive({ keySet: { active: null, next: null }, runtimeEnv: RUNTIME });
     expect(resolved).toMatchObject({ kind: "builtin", reason: "no_keys_configured" });
+  });
+
+  it("serializes overlapping cross-process recordStrike writes via state.lock and reaps dead-PID locks", async () => {
+    const root = makeTempDir("ade-layer-lock-");
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem };
+    const store = createLayerStore({ layersRootDir: root, component: "desktop" });
+
+    const layer = makeSignedLayer({ id: "1-aaaaaaaaaaaa", version: "1.2.101", seq: 1 }, kp.privateKey);
+    const staged = store.stage({ ...layer, keySet, runtimeEnv: RUNTIME });
+    expect(staged.ok).toBe(true);
+    if (!staged.ok) return;
+    store.activate(staged.layerId, { keySet, runtimeEnv: RUNTIME });
+
+    const lockPath = path.join(store.componentDir, "state.lock");
+    // 1. Dead-PID stale lock must be reaped cleanly without losing the mutation.
+    fs.writeFileSync(lockPath, "999999\n1000\nstale-dead-token\n", "utf8");
+    const strike1 = store.recordStrike(staged.layerId, "first_crash", { strikeThreshold: 3 });
+    expect(strike1.strikes).toBe(1);
+    expect(strike1.quarantined).toBe(false);
+    expect(fs.existsSync(lockPath)).toBe(false);
+
+    // 2. Concurrent holder acquires state.lock, updates strike 1 -> 2 while holding the lock,
+    // then releases; parent waits on state.lock and records strike 2 -> 3 (quarantining) with ZERO lost strikes.
+    const helperScript = `
+      const fs = require("node:fs");
+      const lockPath = process.argv[1];
+      const statePath = process.argv[2];
+      const layerId = process.argv[3];
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      fs.writeFileSync(fd, process.pid + "\\n" + Date.now() + "\\nchild-token\\n");
+      fs.closeSync(fd);
+      process.stdout.write("LOCKED\\n");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+      const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      state.strikes[layerId] = { count: 2, lastStrikeAtMs: Date.now(), lastReason: "child_crash" };
+      fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + "\\n");
+      fs.unlinkSync(lockPath);
+    `;
+    const child = spawn(process.execPath, ["-e", helperScript, lockPath, store.statePath, staged.layerId], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    await new Promise<void>((resolve, reject) => {
+      let out = "";
+      child.stdout.on("data", (chunk) => {
+        out += String(chunk);
+        if (out.includes("LOCKED")) resolve();
+      });
+      child.once("error", reject);
+      child.once("exit", (code) => {
+        if (!out.includes("LOCKED")) reject(new Error(`Lock helper exited early: ${code}`));
+      });
+    });
+
+    const strike3 = store.recordStrike(staged.layerId, "parent_crash", { strikeThreshold: 3 });
+    await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+
+    expect(strike3.strikes).toBe(3);
+    expect(strike3.quarantined).toBe(true);
+    expect(store.readState().quarantined[staged.layerId]).toBeDefined();
+    expect(fs.existsSync(lockPath)).toBe(false);
   });
 });

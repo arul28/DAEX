@@ -100,12 +100,18 @@ function runBrainStub(): void {
       // and usage errors).
       (globalThis as {
         __daexBrainBoot?: {
+          component: "brain";
           layerId: string | null;
+          layerExecPath: string;
+          builtinWorkerDirs: readonly string[];
           markHealthy: () => void;
           recordFailure: (reason: string) => void;
         };
       }).__daexBrainBoot = {
+        component: "brain",
         layerId,
+        layerExecPath: path.join(stubDir, "layer-exec.cjs"),
+        builtinWorkerDirs: [stubDir],
         markHealthy,
         recordFailure,
       };

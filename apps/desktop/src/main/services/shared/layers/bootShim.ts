@@ -70,6 +70,10 @@ export type DaexBootHandle = {
   crashReferee: unknown;
   /** Attached by the Desktop boot-shim adapter (`bootShimEntry.ts`) for external rescue rollback. */
   externalRescue: unknown;
+  /** Immutable `layer-exec.cjs` path for routing worker forks through signature verification. */
+  layerExecPath?: string | null;
+  /** Immutable built-in worker directories (outside any writable layer dir) for fallback execution. */
+  builtinWorkerDirs?: readonly string[];
   /**
    * Handles a native crash recorded on the active boot key.
    * Quarantines a non-built-in layer first; returns `{ escalateToShellRollback: true }`
@@ -543,6 +547,10 @@ export type RunBootShimOptions = {
   attachGlobal?: boolean;
   /** Install pre-healthy `process.on("uncaughtException")` guard (default true). */
   registerUncaughtGuard?: boolean;
+  /** Immutable `layer-exec.cjs` path for routing worker forks through signature verification. */
+  layerExecPath?: string | null;
+  /** Immutable built-in worker directories (outside any writable layer dir) for fallback execution. */
+  builtinWorkerDirs?: readonly string[];
 };
 
 export type RunBootShimResult = {
@@ -729,6 +737,8 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
     store,
     crashReferee: null,
     externalRescue: null,
+    layerExecPath: options.layerExecPath ?? null,
+    builtinWorkerDirs: options.builtinWorkerDirs ?? [],
     markHealthy(): void {
       if (isHealthy) return;
       isHealthy = true;

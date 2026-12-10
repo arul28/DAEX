@@ -37,10 +37,79 @@ import {
  */
 
 const STAGING_DIR_NAME = "staging";
+const STATE_LOCK_FILENAME = "state.lock";
+const STATE_LOCK_STALE_MS = 15_000;
+const STATE_LOCK_EMPTY_STALE_MS = 2_000;
+const STATE_LOCK_TIMEOUT_MS = 5_000;
+const STATE_LOCK_POLL_WAITS_MS = [2, 5, 10, 20, 35, 50] as const;
 const SAFE_DIR_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const WINDOWS_TRANSIENT_LOCK_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 const WINDOWS_LOCK_RETRY_WAITS_MS = [0, 1, 2, 4, 8, 16, 32] as const;
 const MAX_PREVIOUS_GOOD = 8;
+const SYNC_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function syncSleepMs(ms: number): void {
+  if (ms <= 0) return;
+  Atomics.wait(SYNC_SLEEP_BUFFER, 0, 0, ms);
+}
+
+function isLockHolderPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return errorCodeOf(error) !== "ESRCH";
+  }
+}
+
+function tryReapStaleLock(lockPath: string, currentRealMs: number): boolean {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(lockPath);
+  } catch (error) {
+    // Already unlinked by the holder.
+    return errorCodeOf(error) === "ENOENT";
+  }
+  const ageMs = Math.max(0, currentRealMs - stat.mtimeMs);
+  let holderPid = 0;
+  let stampedMs = 0;
+  let hasContent = false;
+  try {
+    const raw = fs.readFileSync(lockPath, "utf8").trim();
+    if (raw.length > 0) {
+      hasContent = true;
+      const lines = raw.split(/\r?\n/);
+      holderPid = Number(lines[0]);
+      stampedMs = Number(lines[1]);
+    }
+  } catch (error) {
+    if (errorCodeOf(error) === "ENOENT") return true;
+  }
+
+  const effectiveAgeMs = Number.isFinite(stampedMs) && stampedMs > 0
+    ? Math.max(0, currentRealMs - stampedMs)
+    : ageMs;
+
+  const isDeadHolder = hasContent
+    && Number.isInteger(holderPid)
+    && holderPid > 0
+    && holderPid !== process.pid
+    && !isLockHolderPidAlive(holderPid);
+  const isTooOld = effectiveAgeMs > STATE_LOCK_STALE_MS
+    || (!hasContent && ageMs > STATE_LOCK_EMPTY_STALE_MS);
+
+  if (!isDeadHolder && !isTooOld) {
+    return false;
+  }
+
+  try {
+    retryWindowsSyncLock(() => fs.unlinkSync(lockPath));
+    return true;
+  } catch (error) {
+    return errorCodeOf(error) === "ENOENT";
+  }
+}
 
 function errorCodeOf(error: unknown): string {
   if (!error || typeof error !== "object") return "";
@@ -365,6 +434,84 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
   const stagingDir = path.join(componentDir, STAGING_DIR_NAME);
   const statePath = path.join(componentDir, LAYER_STATE_FILENAME);
   const lkgStatePath = `${statePath}.lkg`;
+  const stateLockPath = path.join(componentDir, STATE_LOCK_FILENAME);
+  let stateLockDepth = 0;
+
+  const acquireStateLock = (): string => {
+    const token = crypto.randomBytes(8).toString("hex");
+    const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS;
+    fs.mkdirSync(componentDir, { recursive: true });
+    for (let attempt = 0; ; attempt += 1) {
+      let fd: number | null = null;
+      try {
+        fd = fs.openSync(stateLockPath, "wx", 0o600);
+        fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n${token}\n`, "utf8");
+        fs.closeSync(fd);
+        fd = null;
+        return token;
+      } catch (error) {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            // Ignore close error on cleanup.
+          }
+          fd = null;
+        }
+        const code = errorCodeOf(error);
+        if (code === "ENOENT") {
+          fs.mkdirSync(componentDir, { recursive: true });
+          continue;
+        }
+        if (code === "EEXIST") {
+          if (tryReapStaleLock(stateLockPath, Date.now())) {
+            continue;
+          }
+        } else if (!WINDOWS_TRANSIENT_LOCK_CODES.has(code)) {
+          throw error;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out acquiring layer state lock for ${component}.`);
+        }
+        const waitMs = STATE_LOCK_POLL_WAITS_MS[
+          Math.min(attempt, STATE_LOCK_POLL_WAITS_MS.length - 1)
+        ]!;
+        syncSleepMs(waitMs);
+      }
+    }
+  };
+
+  const releaseStateLock = (token: string): void => {
+    try {
+      const raw = fs.readFileSync(stateLockPath, "utf8");
+      if (!raw.includes(token)) {
+        // Lock was already reaped and re-acquired by another process; do not unlink theirs.
+        return;
+      }
+      retryWindowsSyncLock(() => fs.unlinkSync(stateLockPath));
+    } catch {
+      // Already removed or transient error.
+    }
+  };
+
+  const withStateLock = <T>(fn: () => T): T => {
+    if (stateLockDepth > 0) {
+      stateLockDepth += 1;
+      try {
+        return fn();
+      } finally {
+        stateLockDepth -= 1;
+      }
+    }
+    const token = acquireStateLock();
+    stateLockDepth = 1;
+    try {
+      return fn();
+    } finally {
+      stateLockDepth = 0;
+      releaseStateLock(token);
+    }
+  };
 
   const readStateWithStatus = (): {
     state: LayerState;
@@ -518,46 +665,71 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
         return stagedCheck;
       }
 
-      if (fs.existsSync(finalDir)) {
-        // Idempotent stage: if an already-verified copy exists at finalDir, keep it and clean up tmpDir.
-        const existingCheck = verifyLayerDirectory({
-          dir: finalDir,
+      return withStateLock((): StageLayerResult => {
+        const latest = readStateWithStatus();
+        if (latest.safetyLimitsLost) {
+          return {
+            ok: false,
+            reason: "store_corrupt",
+            detail: "Layer state and backup are both corrupt; refusing to stage until recovered.",
+          };
+        }
+        const latestCheck = verifyLayerDirectory({
+          dir: tmpDir,
           keySet: input.keySet,
           runtimeEnv: input.runtimeEnv,
           expectedComponent: component,
-          storedFloor: state.floor,
-          newestAcceptedMinSeq: state.newestAcceptedMinSeq,
-          revokedIds: Object.keys(state.quarantined),
-          verifyAllFiles: true,
+          storedFloor: latest.state.floor,
+          newestAcceptedMinSeq: latest.state.newestAcceptedMinSeq,
+          revokedIds: Object.keys(latest.state.quarantined),
+          verifyAllFiles: false,
+          onEvent: options.onEvent,
         });
-        if (existingCheck.ok) {
-          fs.rmSync(tmpDir, { recursive: true, force: true });
-          return {
-            ok: true,
-            layerId: dirName,
-            dir: existingCheck.dir,
-            manifest: existingCheck.manifest,
-            manifestSha256: existingCheck.manifestSha256,
-          };
+        if (!latestCheck.ok) {
+          return latestCheck;
         }
-        // Replace broken/partial pre-existing directory atomically.
-        const staleDir = path.join(stagingDir, `.replaced-${dirName}-${crypto.randomBytes(4).toString("hex")}`);
-        retryWindowsSyncLock(() => fs.renameSync(finalDir, staleDir));
-        try {
-          retryWindowsSyncLock(() => fs.rmSync(staleDir, { recursive: true, force: true }));
-        } catch {
-          // Cleaned up on next GC.
-        }
-      }
 
-      retryWindowsSyncLock(() => fs.renameSync(tmpDir, finalDir));
-      return {
-        ok: true,
-        layerId: dirName,
-        dir: fs.realpathSync(finalDir),
-        manifest: verified.manifest,
-        manifestSha256: verified.manifestSha256,
-      };
+        if (fs.existsSync(finalDir)) {
+          // Idempotent stage: if an already-verified copy exists at finalDir, keep it and clean up tmpDir.
+          const existingCheck = verifyLayerDirectory({
+            dir: finalDir,
+            keySet: input.keySet,
+            runtimeEnv: input.runtimeEnv,
+            expectedComponent: component,
+            storedFloor: latest.state.floor,
+            newestAcceptedMinSeq: latest.state.newestAcceptedMinSeq,
+            revokedIds: Object.keys(latest.state.quarantined),
+            verifyAllFiles: true,
+          });
+          if (existingCheck.ok) {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+            return {
+              ok: true,
+              layerId: dirName,
+              dir: existingCheck.dir,
+              manifest: existingCheck.manifest,
+              manifestSha256: existingCheck.manifestSha256,
+            };
+          }
+          // Replace broken/partial pre-existing directory atomically.
+          const staleDir = path.join(stagingDir, `.replaced-${dirName}-${crypto.randomBytes(4).toString("hex")}`);
+          retryWindowsSyncLock(() => fs.renameSync(finalDir, staleDir));
+          try {
+            retryWindowsSyncLock(() => fs.rmSync(staleDir, { recursive: true, force: true }));
+          } catch {
+            // Cleaned up on next GC.
+          }
+        }
+
+        retryWindowsSyncLock(() => fs.renameSync(tmpDir, finalDir));
+        return {
+          ok: true,
+          layerId: dirName,
+          dir: fs.realpathSync(finalDir),
+          manifest: verified.manifest,
+          manifestSha256: verified.manifestSha256,
+        };
+      });
     } catch (error) {
       return {
         ok: false,
@@ -578,7 +750,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
   const activate = (
     layerId: string,
     opts: { keySet: LayerPublicKeySet | null | undefined; runtimeEnv: LayerRuntimeEnv },
-  ): ActivateLayerResult => {
+  ): ActivateLayerResult => withStateLock(() => {
     if (!isSafeLayerDirName(layerId)) {
       return { ok: false, reason: "path_traversal_refused", detail: "Invalid layer id." };
     }
@@ -627,9 +799,9 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     });
 
     return { ok: true, layerId, manifest: verified.manifest, state: saved };
-  };
+  });
 
-  const markHealthy = (layerId: string, seq: number, minSeq?: number): LayerState => {
+  const markHealthy = (layerId: string, seq: number, minSeq?: number): LayerState => withStateLock(() => {
     const state = readState();
     const hadStrikes = Boolean(state.strikes[layerId]);
     const nextFloor = Number.isSafeInteger(seq) && seq > state.floor ? seq : state.floor;
@@ -648,13 +820,13 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       floor: nextFloor,
       newestAcceptedMinSeq: nextAcceptedMinSeq,
     });
-  };
+  });
 
   const quarantine = (
     layerId: string,
     reason: string,
     opts: { strikeCount?: number; crashSignature?: string | null } = {},
-  ): LayerState => {
+  ): LayerState => withStateLock(() => {
     const state = readState();
     if (!isSafeLayerDirName(layerId)) return state;
     const prevStrikes = state.strikes[layerId]?.count ?? 0;
@@ -702,13 +874,13 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     });
 
     return saved;
-  };
+  });
 
   const recordStrike = (
     layerId: string,
     reason: string,
     opts: { strikeThreshold?: number; crashSignature?: string | null } = {},
-  ): { strikes: number; quarantined: boolean; nextCurrent: string | null; state: LayerState } => {
+  ): { strikes: number; quarantined: boolean; nextCurrent: string | null; state: LayerState } => withStateLock(() => {
     const threshold = Math.max(1, Math.trunc(opts.strikeThreshold ?? DEFAULT_LAYER_STRIKE_THRESHOLD));
     const state = readState();
     if (!isSafeLayerDirName(layerId)) {
@@ -752,12 +924,12 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       nextCurrent: nextState.current,
       state: nextState,
     };
-  };
+  });
 
   const recordNativeCrashSignature = (
     signature: string,
     layerId: string,
-  ): { distinctLayerCount: number; state: LayerState } => {
+  ): { distinctLayerCount: number; state: LayerState } => withStateLock(() => {
     const normalizedSig = signature.trim();
     const state = readState();
     if (!normalizedSig || !isSafeLayerDirName(layerId)) {
@@ -773,7 +945,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       },
     });
     return { distinctLayerCount: updated.length, state: saved };
-  };
+  });
 
   const previousGood = (): string[] => {
     const state = readState();
@@ -887,7 +1059,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     };
   };
 
-  const gc = (keep = DEFAULT_LAYER_GC_KEEP): LayerGcResult => {
+  const gc = (keep = DEFAULT_LAYER_GC_KEEP): LayerGcResult => withStateLock(() => {
     const keepCount = Math.max(0, Math.trunc(keep));
     const state = readState();
     const keptSet = new Set<string>();
@@ -947,7 +1119,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       removedStagingEntries,
       keptLayerDirs: [...keptSet],
     };
-  };
+  });
 
   return {
     component,

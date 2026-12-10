@@ -1,5 +1,6 @@
 import { fork, spawn, type ChildProcess, type ForkOptions } from "node:child_process";
 import net from "node:net";
+import { resolveVerifiedWorkerForkTarget } from "../shared/layers/workerFork";
 import { isEmbeddedAdeRuntime } from "../shared/processExecution";
 
 /**
@@ -15,6 +16,13 @@ export const SDK_WORKER_COMMANDS = {
   cursor: "__ade-cursor-sdk-worker",
   droid: "__ade-droid-sdk-worker",
   pi: "__ade-pi-sdk-worker",
+} as const;
+
+const SDK_WORKER_ENTRY_NAMES = {
+  copilot: "copilotSdkWorker.cjs",
+  cursor: "cursorSdkWorker.cjs",
+  droid: "droidSdkWorker.cjs",
+  pi: "piSdkWorker.cjs",
 } as const;
 
 export type SdkWorkerName = keyof typeof SDK_WORKER_COMMANDS;
@@ -89,9 +97,14 @@ export function startSdkWorker(args: {
   if (isEmbeddedAdeRuntime()) {
     return spawn(process.execPath, [SDK_WORKER_COMMANDS[args.worker], ...args.argv], { ...options, stdio: [...options.stdio] });
   }
+  const target = resolveVerifiedWorkerForkTarget({
+    entryName: SDK_WORKER_ENTRY_NAMES[args.worker],
+    fallbackWorkerPath: args.workerPath(),
+    workerArgs: args.argv,
+  });
   // fork() forwards its options to spawn(), which supports windowsHide, but
   // the installed @types/node ForkOptions declaration omits that property.
-  return fork(args.workerPath(), args.argv, {
+  return fork(target.modulePath, target.args, {
     ...options,
     stdio: [...options.stdio],
     execArgv: sdkWorkerExecArgv(process.execArgv, args.env.NODE_OPTIONS),
