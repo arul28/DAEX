@@ -126,7 +126,7 @@ export default function HomeComposer({
   }, [onFilesChange]);
   const [fileLimitNotice, setFileLimitNotice] = useState<string | null>(null);
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
-  const [aiStatus, setAiStatus] = useState<AiSettingsStatus | null>(null);
+  const [aiStatusEntry, setAiStatusEntry] = useState<{ scopeKey: string; status: AiSettingsStatus } | null>(null);
   const [pickedModelId, setPickedModelId] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -145,6 +145,8 @@ export default function HomeComposer({
   }, [selected]);
   const destinationScopeKey = destinationBinding?.key ?? DEFAULT_RUNTIME_CATALOG_SCOPE;
   const isRemoteOrCloudDestination = destinationBinding != null || isCloudTarget;
+  // Ignore status belonging to a previous destination while the new machine loads.
+  const aiStatus = aiStatusEntry?.scopeKey === destinationScopeKey ? aiStatusEntry.status : null;
   const cloudAccount = useCloudAccount(!webMode || isCloudTarget);
   const { recents, recordRecent } = useModelRecents();
 
@@ -155,24 +157,27 @@ export default function HomeComposer({
 
   useEffect(() => {
     if (webMode || isCloudTarget || isAdeCloudBinding(destinationBinding)) {
-      setAiStatus(null);
+      setAiStatusEntry(null);
       return undefined;
     }
     let cancelled = false;
+    const requestedScopeKey = destinationScopeKey;
     void getAiStatusCached({
       projectRoot: destinationBinding?.rootPath ?? null,
       pin: destinationBinding,
     })
       .then((status) => {
-        if (!cancelled) setAiStatus(status);
+        if (!cancelled) setAiStatusEntry({ scopeKey: requestedScopeKey, status });
       })
       .catch(() => {
-        if (!cancelled) setAiStatus(null);
+        if (!cancelled) {
+          setAiStatusEntry((current) => (current?.scopeKey === requestedScopeKey ? null : current));
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [destinationBinding, isCloudTarget, webMode]);
+  }, [destinationBinding, destinationScopeKey, isCloudTarget, webMode]);
 
   // If no CLI provider is signed in on desktop and OpenCode is installed, warm
   // the free models catalog once so OpenCode Zen / DAEX Free Models are listed.
