@@ -749,7 +749,12 @@ private struct SettingsUsageTopSessionDetail: Identifiable {
 
 struct SettingsUsageTopSessionRowView: View {
   let row: MobileAdeTurnUsageSummaryRow
-  @State private var expanded = false
+  @State private var expanded: Bool
+
+  init(row: MobileAdeTurnUsageSummaryRow, expanded: Bool = false) {
+    self.row = row
+    _expanded = State(initialValue: expanded)
+  }
 
   /// Mirrors desktop `turnUsageRowDetails`: the row's story in words.
   private var details: [SettingsUsageTopSessionDetail] {
@@ -1237,3 +1242,49 @@ struct SettingsUsageModelDetailScreen: View {
     }
   }
 }
+
+#if DEBUG
+/// `-adePreviewScreen settings-usage-top-sessions`: the Top sessions card with
+/// a scout (opened), a subagent from another project and an automation, from
+/// fixtures, so the rows can be checked on a bare simulator.
+struct SettingsUsageTopSessionsPreviewHost: View {
+  private static let fixtureJSON = """
+  [
+    {"provider":"codex","model":"openai/gpt-5.4","turns":28,"inputTokens":1600000,"outputTokens":42000,
+     "cacheReadTokens":16800000,"apiEquivalentUsd":18.42,"pricedTurns":28,"sessionId":"s-cto","sessionTitle":"ADE CTO",
+     "identityKey":"cto","longContextTurns":19,"shareOfUsd":0.58,"projectName":"ADE","projectKind":"scouts",
+     "botId":"cto","role":"scout","helperCalls":6,"helperUsd":0.41,"link":"daex://bot/cto"},
+    {"provider":"claude","model":"anthropic/claude-opus-5-5","turns":14,"inputTokens":610000,"outputTokens":18000,
+     "cacheReadTokens":5200000,"apiEquivalentUsd":8.15,"pricedTurns":14,"sessionId":"s-sub","sessionTitle":"Fix weekly quota brake",
+     "isSubagent":true,"shareOfUsd":0.25,"projectName":"acme-web","projectKind":"project","role":"subagent",
+     "rootSessionId":"s-root","rootSessionTitle":"Usage limits follow-up","link":"daex://session/s-sub"},
+    {"provider":"claude","model":"anthropic/claude-sonnet-5-5","turns":9,"inputTokens":240000,"outputTokens":9000,
+     "cacheReadTokens":2100000,"apiEquivalentUsd":5.44,"pricedTurns":9,"sessionId":"s-auto","sessionTitle":"PR review watcher",
+     "surface":"automation","shareOfUsd":0.17,"projectName":"ADE","projectKind":"project","role":"automation",
+     "link":"daex://session/s-auto"}
+  ]
+  """
+
+  private var rows: [MobileAdeTurnUsageSummaryRow] {
+    (try? JSONDecoder().decode([MobileAdeTurnUsageSummaryRow].self, from: Data(Self.fixtureJSON.utf8))) ?? []
+  }
+
+  var body: some View {
+    ScrollView {
+      ADEKitCard(
+        title: "Top sessions",
+        symbol: "flame",
+        hint: "Chats, scouts, subagents and automations on Mac Studio"
+      ) {
+        VStack(spacing: 0) {
+          ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+            SettingsUsageTopSessionRowView(row: row, expanded: index == 0)
+          }
+        }
+      }
+      .padding(16)
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
+  }
+}
+#endif
