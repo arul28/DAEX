@@ -98,7 +98,8 @@ export type LinearAgentServiceDeps = {
   fetchIssue: (issueId: string) => Promise<NormalizedLinearIssue | null>;
 };
 
-const SESSIONS_KV_KEY = "linear.agent.sessions.v1";
+export const LINEAR_AGENT_SESSIONS_KV_KEY = "linear.agent.sessions.v1";
+const SESSIONS_KV_KEY = LINEAR_AGENT_SESSIONS_KV_KEY;
 const MAX_REMEMBERED_SESSIONS = 200;
 /** A machine with no matching rule waits this long before it answers "no rule" itself. */
 const NO_RULE_CLAIM_DELAY_MS = 20_000;

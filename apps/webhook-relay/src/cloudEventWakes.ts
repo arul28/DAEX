@@ -70,8 +70,8 @@ const MAX_FACTS = 4;
 
 function factsBody(facts: RoutineEventFacts | RoutineEventFacts[] | null | undefined): RoutineEventFacts | RoutineEventFacts[] | undefined {
   if (!facts) return undefined;
-  const list = (Array.isArray(facts) ? facts : [facts]).map((entry) => clipRoutineEventFacts(entry));
-  if (!list.length || list.length > MAX_FACTS) return undefined;
+  const list = (Array.isArray(facts) ? facts : [facts]).slice(0, MAX_FACTS).map((entry) => clipRoutineEventFacts(entry));
+  if (!list.length) return undefined;
   return list.length === 1 ? list[0] : list;
 }
 

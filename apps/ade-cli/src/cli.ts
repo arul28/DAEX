@@ -32951,7 +32951,6 @@ async function runServe(
       readMachineRuntimeActivitySummary,
       readMachineBusyFacts,
       readMachineNextScheduledWakeAt,
-      readMachineActivePrWatches,
       readMachineUpdateImpact,
       rearmMachineTimersAfterWake,
     },
@@ -33624,6 +33623,21 @@ async function runServe(
         path: os.homedir(),
         // The storage guard's refusal reads what it writes there (`cloudDiskGuardOptions` in bootstrap).
         adeHome: layout.adeDir,
+        // Safe package/build cache cleanup before requesting a restart-grow (Linux only).
+        clearCaches: isAdeCloudMac()
+          ? undefined
+          : async () => {
+              const { clearCloudDiskCaches, cloudDiskReporter } = await import("../../desktop/src/main/services/adeCloud/cloudDiskUsage");
+              const result = await clearCloudDiskCaches();
+              if (result.freedGb > 0) {
+                void cloudDiskReporter()?.reportNow().catch((error: unknown) => {
+                  headlessProjectLogger.warn("cloud.disk_report_after_clear_failed", {
+                    error: error instanceof Error ? error.message : String(error),
+                  });
+                });
+              }
+              return result;
+            },
         logger: headlessProjectLogger,
       })
     : null;
@@ -34167,7 +34181,6 @@ async function runServe(
   const syncTunnelModule = cloudKeepAwakeModule && readCloudBusy ? await import("./services/sync/syncTunnelClientService") : null;
   // Whether the last rest save's PR wake step left the PRs to the server (`cloudRestSave.ts`); false before it, or while a save runs.
   let cloudPrWakesServerWatched = false;
-  const cloudRestWakeModule = cloudKeepAwakeModule && readCloudBusy ? await import("./services/power/cloudRestWake") : null;
   const readyProjectScopes: Pick<InstanceType<typeof ProjectScopeRegistry>, "getIfBooted"> = {
     getIfBooted: (projectId) => {
       const scope = scopeRegistry.getIfReady(projectId);
@@ -34196,33 +34209,18 @@ async function runServe(
         },
         // A DAEX Cloud Mac's drive has one size: it never grows.
         growDiskIfNeeded: async (stillIdle) => (isAdeCloudMac() ? false : await cloudDiskGrower?.growIfNeeded(stillIdle) ?? false),
-        diskGrowDueNow: () => (isAdeCloudMac() ? false : cloudDiskGrower?.growDueNow() ?? false),
+        diskGrowUrgency: () => (isAdeCloudMac() ? "none" : cloudDiskGrower?.growUrgency() ?? "none"),
+        pruneDiskCachesIfNeeded: async () => (isAdeCloudMac() ? false : await cloudDiskGrower?.pruneCachesIfNeeded() ?? false),
         reportUse: async (lastWorkAt, stillIdle) => await cloudDiskUsageReporter?.report(lastWorkAt, stillIdle),
         // Copies and Git summaries before the sleep: the lane reads the same with no computer awake.
         saveForRest: async (stillIdle: () => boolean): Promise<string | null> => {
           cloudPrWakesServerWatched = false;
           return cloudRest ? await cloudRest.saveAtIdle(stillIdle) : null;
         },
-        // PR watches the server can't watch (no GitHub App sign-in, an older server, a failed
-        // send) and remote child wakes that couldn't be handed to the account queue (e.g. an
-        // offline laptop): wake the computer to check/retry instead of dropping them after 24 h asleep.
-        restWakeAfterMs: async () => {
-          const onMac = isAdeCloudMac();
-          const prWatches = await readMachineActivePrWatches({ projectRegistry, scopeRegistry: readyProjectScopes });
-          const prWake = cloudRestWakeModule?.prWatchRestWakeAfterMs({
-            watches: prWatches.watches,
-            readFailed: prWatches.failed,
-            serverWatched: cloudPrWakesServerWatched,
-            onMac,
-          }) ?? null;
-          const outboxWake = cloudRestWakeModule?.outboxRestWakeAfterMs({
-            nextRetryAt: crossScopeChatsForPower?.nextRemoteRetryAt() ?? null,
-            onMac,
-          }) ?? null;
-          if (prWake == null) return outboxWake;
-          if (outboxWake == null) return prWake;
-          return Math.min(prWake, outboxWake);
-        },
+        // Blind resting self-wake polling for PR watches and offline-laptop outbox
+        // retries is disabled (server-side ETag PR watches wake only on real GitHub
+        // changes; offline recipients sync on next live connection).
+        restWakeAfterMs: async () => null,
         // The relay link closes for the idle sleep's freeze, and opens again when it lifts (`syncTunnelClientService.ts`).
         // The machine-wide link, whichever runtime made it (keyed by its config path, as at shutdown).
         relayLink: {
@@ -34316,11 +34314,20 @@ async function runServe(
   // goes only when the last of them ends.
   const cloudWorkRunning = new Map<string, number>();
   const holdCloudWork = cloudKeepAwake && cloudKeepAwakeModule
-    ? async <T>(reason: string, ttlMs: number, run: () => Promise<T>): Promise<T> => {
+    ? async <T>(
+        reason: string,
+        ttlMs: number,
+        run: () => Promise<T>,
+        options?: { noteUse?: boolean | ((result: T) => boolean) },
+      ): Promise<T> => {
         const release = cloudKeepAwakeModule.holdCloudBusy(layout.adeDir, reason, ttlMs);
         cloudWorkRunning.set(reason, (cloudWorkRunning.get(reason) ?? 0) + 1);
+        let ranOk = false;
+        let outcome: T;
         try {
-          return await run();
+          outcome = await run();
+          ranOk = true;
+          return outcome;
         } finally {
           const left = (cloudWorkRunning.get(reason) ?? 1) - 1;
           if (left > 0) cloudWorkRunning.set(reason, left);
@@ -34328,9 +34335,16 @@ async function runServe(
             cloudWorkRunning.delete(reason);
             release();
           }
-          void cloudKeepAwake.noteUse().catch((error: unknown) => {
-            headlessProjectLogger.warn("cloud.keep_awake_note_use_failed", { error: error instanceof Error ? error.message : String(error) });
-          });
+          const shouldNoteUse = options?.noteUse === undefined
+            ? true
+            : typeof options.noteUse === "function"
+              ? (ranOk ? options.noteUse(outcome!) : false)
+              : options.noteUse;
+          if (shouldNoteUse) {
+            void cloudKeepAwake.noteUse().catch((error: unknown) => {
+              headlessProjectLogger.warn("cloud.keep_awake_note_use_failed", { error: error instanceof Error ? error.message : String(error) });
+            });
+          }
         }
       }
     : null;
@@ -36806,7 +36820,7 @@ async function runServe(
         : null;
       const deliverWakeInner = deliverWakePayload && isRecord(deliverWakePayload.wake) ? deliverWakePayload.wake : null;
       const deliverWakeWakesParent = request.method === "machines.deliverWake"
-        && !(deliverWakeInner?.spawnKind === "peer" || deliverWakeInner?.routeQuietly === true);
+        && !(deliverWakeInner?.spawnKind === "peer" || deliverWakeInner?.routeQuietly === true || deliverWakeInner?.notice === "awaiting_user");
       // A personal chat's turn or terminal (`personalChats.call`), a scout write
       // (`bots.call`), or a waking child completion (`machines.deliverWake`) is
       // work by the same rule (`cloudRemoteUseKind`).
@@ -36874,13 +36888,18 @@ async function runServe(
             const { pushCloudComputerWork } = await import("./services/power/cloudPushWork");
             // The idle cleanup starts with this push: a person's send in the next minutes is use (`/use`).
             if (!check) cloudRest?.noteCleanupStarted();
-            return await holdCloudWork("push_work", 10 * 60_000, () => pushCloudComputerWork({
-              check,
-              message,
-              ...(cloudGitIdentity ? { ensureIdentity: cloudGitIdentity.ensure } : {}),
-              projects: projectRegistry.list().map((record) => async () => (await scopeRegistry.get(record.projectId)).runtime),
-              logger: headlessProjectLogger,
-            }));
+            return await holdCloudWork(
+              "push_work",
+              10 * 60_000,
+              () => pushCloudComputerWork({
+                check,
+                message,
+                ...(cloudGitIdentity ? { ensureIdentity: cloudGitIdentity.ensure } : {}),
+                projects: projectRegistry.list().map((record) => async () => (await scopeRegistry.get(record.projectId)).runtime),
+                logger: headlessProjectLogger,
+              }),
+              { noteUse: !check },
+            );
           }
         : null,
       saveCloudForRest: holdCloudWork && cloudRest

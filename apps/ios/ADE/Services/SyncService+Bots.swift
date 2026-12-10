@@ -1080,17 +1080,41 @@ extension SyncService {
 
   // MARK: bots.call
 
+  /// Read-only or non-waking `bots.call` methods that must NEVER wake a resting
+  /// DAEX Cloud scout computer (mirrors desktop `BOTS_CALL_NON_WAKING_METHODS`).
+  private static let nonWakingBotCallMethods: Set<String> = [
+    "getState", "getIdentity", "getMemory", "getSkill", "searchMemoryArchive",
+    "getNeeds", "getAttention", "computerView", "previewSystemPrompt",
+    "listEventTriggers", "listRoutines", "getActivity", "ensureSession",
+    "chat.list", "chat.getSummary", "chat.read", "chat.getTranscript",
+    "chat.getEventHistory", "chat.getEventHistoryPage", "chat.pendingInputs",
+    "chat.models", "chat.modelCatalog", "chat.slashCommands", "chat.streamEvents",
+    "chat.listScheduledWork", "chat.getFallbackChain", "chat.listChildren",
+    "chat.getImageDataUrl", "chat.getContextUsage", "chat.listOutputs",
+    "chat.listProof", "chat.readProof",
+    "chat.interrupt", "chat.dismissPendingInput", "chat.cancelStart",
+    "chat.heldStart", "chat.saveTempAttachment", "chat.terminalResize",
+    "chat.terminalDispose", "chat.warmupModel", "chat.prewarmDraft",
+  ]
+
   /// Sends one `bots.call` to the scout's home and answers what it answered.
   ///
   /// - Its own computer, connected: runtime-scoped sync to that machine (the
   ///   focused one, or another machine's live link). Not connected: "<name>
   ///   is offline", never a call somewhere else.
   /// - DAEX Cloud: a plain-text `chat.send` to a resting computer goes to the
-  ///   account's queue (it wakes the computer); anything else wakes it, waits
-  ///   for its link, then goes there. A cloud home never reads as offline.
+  ///   account's queue (it wakes the computer); read-only/non-waking methods
+  ///   never wake a resting computer unless `allowWake: true` is explicitly
+  ///   passed; explicit writes wake it, wait for its link, then go there.
   /// - A new cloud scout with no computer yet: only `chat.startScout`, which
   ///   any live brain takes (it queues the message and starts the computer).
-  func botsCall(_ bot: BotSummary, method: String, args: [String: Any] = [:], timeoutNanoseconds: UInt64? = nil) async throws -> Any {
+  func botsCall(
+    _ bot: BotSummary,
+    method: String,
+    args: [String: Any] = [:],
+    timeoutNanoseconds: UInt64? = nil,
+    allowWake: Bool? = nil
+  ) async throws -> Any {
     let payload: [String: Any] = ["botId": bot.id, "method": method, "args": args]
     let view = botHomeView(bot)
     switch view.kind {
@@ -1106,14 +1130,13 @@ extension SyncService {
       if method == "chat.send", let queued = try await queueBotCloudSend(bot, view: view, args: args) {
         return queued
       }
+      let mayWake = allowWake ?? !Self.nonWakingBotCallMethods.contains(method)
       if let fleetKey = view.fleetKey {
-        // Wakes it and waits: a cloud home answers, it is never "offline".
-        let connected: Bool
-        if fleetKey == focusedMachineKey {
-          connected = await wakeFocusedCloudMachineIfAsleep()
-        } else {
-          connected = await machineFleet?.connect(machineKey: fleetKey, timeout: cloudWakeWait(fleetKey: fleetKey)) ?? false
+        guard mayWake else {
+          throw BotRegistryRefusal(message: "\(bot.name)'s \(Brand.cloudName) computer is resting.")
         }
+        let reason: CloudWakeReason = method.hasPrefix("chat.") ? .userMessage : .userCommand
+        let connected = await wakeCloudComputer(fleetKey: fleetKey, reason: reason)
         if connected || botFleetKeyIsLive(fleetKey) {
           return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds)
         }

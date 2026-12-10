@@ -850,7 +850,7 @@ extension WorkRootListScreen {
       return
     }
     // The saved copy of an ADE Cloud CLI or shell: read-only, never a terminal.
-    if let copy = CloudAtRestStore.shared.session(rowId: session.id) {
+    if let copy = restingCloudSessionCopyRow(session: session, sessionId: session.id, laneId: session.laneId) {
       cloudSessionCopyRow = copy
       return
     }
@@ -931,8 +931,16 @@ extension WorkRootListScreen {
     // The request decides whether its session id may be used that way — this
     // handler also runs for the cold-launch restore, where resolving an owner
     // would turn a plain relaunch into a machine transition.
-    guard await syncService.ensureAccountMachineForNavigation(for: request),
-    syncService.requestedWorkSessionNavigation?.id == request.id else { return }
+    // A resting DAEX Cloud chat opens directly from its saved copy without
+    // prompting or waking its computer.
+    let restingCloud = syncService.navigationMachineKey(
+      rawMachineKey: request.accountMachineKey,
+      sessionId: request.ownerResolutionSessionId
+    ).map { syncService.isCloudMachineResting(accountMachineKey: $0) } ?? false
+    if !restingCloud {
+      guard await syncService.ensureAccountMachineForNavigation(for: request),
+      syncService.requestedWorkSessionNavigation?.id == request.id else { return }
+    }
     // Scoped links are machine-wide identities, not requests against whichever
     // project happens to own this mounted Work view. Leave the request intact
     // and hand it to Hub's roster resolver, including on a cold app launch
@@ -953,6 +961,10 @@ extension WorkRootListScreen {
         syncService.requestedWorkSessionNavigation = nil
         navigationMutationPending = false
         let session = row ?? rosterChat?.asTerminalSessionSummary(laneName: "")
+        if let copy = restingCloudSessionCopyRow(session: session, sessionId: request.sessionId, laneId: laneId) {
+          cloudSessionCopyRow = copy
+          return
+        }
         guard let remote = remoteTerminalContextOrOpen(
           session: session,
           sessionId: request.sessionId,
@@ -1068,9 +1080,48 @@ extension WorkRootListScreen {
     )
   }
 
+  /// The saved CLI/shell row for a resting DAEX Cloud computer, or nil when
+  /// the session is on a live computer (or non-cloud machine). Never wakes a
+  /// sleeping cloud computer just to view a cached CLI/shell row.
+  func restingCloudSessionCopyRow(
+    session: TerminalSessionSummary?,
+    sessionId: String,
+    laneId: String
+  ) -> CloudSessionRow? {
+    if let copy = CloudAtRestStore.shared.session(rowId: sessionId) {
+      return copy
+    }
+    guard let parsed = workParseRemoteLaneId(laneId),
+          syncService.isCloudFleetMachineResting(parsed.machineKey)
+    else { return nil }
+    // Only CLI / shell rows (chats open their saved transcript directly).
+    if let session, isChatSession(session) { return nil }
+    guard let accountKey = syncService.cloudAccountMachineKey(fleetKey: parsed.machineKey) else { return nil }
+    if let cached = CloudAtRestStore.shared.sessions(machineKey: accountKey).first(where: { $0.sessionId == sessionId }) {
+      return cached
+    }
+    let toolType = session?.toolType
+    return CloudSessionRow(
+      machineKey: accountKey,
+      sessionId: sessionId,
+      kind: toolType == "shell" ? "shell" : "cli",
+      title: session?.title,
+      laneId: parsed.laneId,
+      laneName: session?.laneName,
+      toolType: toolType,
+      projectKey: syncService.cloudProjectOrigin,
+      parentChatId: nil,
+      status: "exited",
+      lastActivityAt: session?.lastActivityAt,
+      lineCount: 0,
+      updatedAt: Date().timeIntervalSince1970 * 1000
+    )
+  }
+
   /// The light-link context of another machine's CLI or shell row. When the
   /// link cannot stream it, this starts the focus-and-open fallback instead and
-  /// returns nil, so the caller returns.
+  /// returns nil, so the caller returns. A resting DAEX Cloud computer never
+  /// wakes here: it opens its saved read-only copy instead.
   func remoteTerminalContextOrOpen(
     session: TerminalSessionSummary?,
     sessionId: String,
@@ -1078,6 +1129,10 @@ extension WorkRootListScreen {
   ) -> WorkRemoteTerminalContext? {
     if let session, let remote = remoteTerminalContext(for: session, laneId: laneId) {
       return remote
+    }
+    if let copy = restingCloudSessionCopyRow(session: session, sessionId: sessionId, laneId: laneId) {
+      cloudSessionCopyRow = copy
+      return nil
     }
     openRemoteMachineTerminal(sessionId: sessionId, laneId: laneId)
     return nil

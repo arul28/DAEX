@@ -424,6 +424,8 @@ export type RemoteRuntimeConnectionStatus = {
   slowLink?: SlowLinkStatus;
   /** Live: set and cleared by the machine's status pushes while connected. */
   hostStorageWait?: RemoteRuntimeHostStorageWait | null;
+  /** True while this target is a known resting/asleep DAEX Cloud computer. */
+  cloudResting?: true;
   /** Live: the machine said it is stopping to install an update. */
   hostUpdating?: RemoteRuntimeHostUpdating | null;
   /**

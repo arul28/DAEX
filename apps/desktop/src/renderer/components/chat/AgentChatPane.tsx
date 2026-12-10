@@ -629,7 +629,7 @@ import { chatNoticeReducer, noticeForChat, shownChatNotice, type ChatNotice } fr
 import { chatQueueMachineKey, isCloudChatPin, isCloudPin, noteQueuedChatPicksSent, queuedSendSettings, savedChatComputerGone, savedChatLocation } from "../../state/cloudSavedChats";
 import { isCloudMacInstanceId } from "../../../shared/cloudMac";
 import { wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
-import { isHeldAttachmentPath, releaseHeldAttachments, releaseSentHeldAttachments } from "./heldChatAttachments";
+import { holdAttachmentBytes, isHeldAttachmentPath, releaseHeldAttachments, releaseSentHeldAttachments } from "./heldChatAttachments";
 import {
   buildAttachmentOrdinalIds,
   normalizeAttachmentOrdinalIds,
@@ -14082,10 +14082,21 @@ export function AgentChatPane({
       return { path: null, cancelled: true };
     }
     try {
-      const saved = await withChatPin(chatApiPin(attachmentOwnerBinding, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.saveTempAttachment({
-        data: stripDataUrlPrefix(args.dataUrl),
-        filename: args.filename,
-      }, chatPin));
+      const apiPin = chatApiPin(attachmentOwnerBinding, isBoundScopePaneRef.current);
+      const isRestingOrOffline = isAccountAnsweredPin(apiPin) || chatComputerRestingRef.current;
+      const rawBase64 = stripDataUrlPrefix(args.dataUrl);
+      const heldPath = isRestingOrOffline
+        ? holdAttachmentBytes({ data: rawBase64, filename: args.filename, mimeType: "image/png" })
+        : null;
+      if (isRestingOrOffline && !heldPath) {
+        throw new Error("This screenshot is too large to attach while the computer is asleep.");
+      }
+      const saved = heldPath
+        ? { path: heldPath }
+        : await withChatPin(apiPin, (chatPin) => agentChatApiRef.current.saveTempAttachment({
+            data: rawBase64,
+            filename: args.filename,
+          }, chatPin));
       const currentBinding = selectedSessionIdRef.current
         ? chatRuntimePinRef.current
         : draftExecutionBindingRef.current;

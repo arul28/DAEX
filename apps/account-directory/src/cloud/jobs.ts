@@ -1,4 +1,4 @@
-import type { CloudProvider } from "./provider";
+import { CloudProviderError, type CloudProvider } from "./provider";
 import type { CreateComputerExtras, CreateComputerOutcome } from "./createOutcome";
 import { logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 
@@ -378,4 +378,26 @@ export function nudgeJob(env: CloudEnv, job: JobRow, deps: CloudJobDeps, waitUnt
 export async function requestJobCancel(env: CloudEnv, jobId: string, now: number): Promise<void> {
   await env.DB.prepare("update cloud_jobs set cancel_requested_at = ?, next_at = min(next_at, ?) where job_id = ? and state not in ('done', 'failed', 'cancelled')")
     .bind(now, now, jobId).run();
+}
+
+/** Runs a best-effort cleanup command only when the box is currently running, so releasing an expiring hold never wakes a sleeping box. */
+export async function tryExecIfRunning(
+  ctx: JobContext,
+  instanceId: string,
+  command: string,
+  timeoutMs: number,
+  logEvent: string,
+): Promise<{ exitCode: number; stdout: string } | null> {
+  try {
+    const live = await ctx.provider.getInstance(instanceId);
+    if (live.status !== "running") return null;
+  } catch {
+    return null;
+  }
+  try {
+    return await ctx.provider.exec(instanceId, command, timeoutMs);
+  } catch (error) {
+    logCloud(logEvent, { instanceId, code: error instanceof CloudProviderError ? error.code : "unknown" });
+    return null;
+  }
 }

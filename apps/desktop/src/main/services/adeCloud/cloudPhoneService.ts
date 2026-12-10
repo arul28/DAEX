@@ -285,6 +285,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   const stoppedHere = new Set<string>();
   /** `keepsComputerAwake`'s last read of the live run's phone: one read a minute at most, however often the busy list asks. */
   let awakeRead: { phoneId: string; at: number; awake: boolean } | null = null;
+  /** First unreadable `keepsComputerAwake` read for a live phone; caps unreadable hold to 5 min instead of `CLOUD_PHONE_MAX_MINUTES`. */
+  let awakeUnreadableSince: { phoneId: string; at: number } | null = null;
 
   const accountOf = (client: CloudProvider | null): string | null => client?.account ?? null;
 
@@ -1228,8 +1230,17 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       if (read?.state === "ended") announceEnd(run, read.end);
       else if (read?.state === "gone") announceEnd(run, { why: null, at: null });
       const live = read?.state === "starting" || read?.state === "ready";
+      const unreadable = read == null || read.state === "unreadable";
+      if (unreadable) {
+        if (awakeUnreadableSince?.phoneId !== run.phoneId) {
+          awakeUnreadableSince = { phoneId: run.phoneId, at: now };
+        }
+      } else {
+        awakeUnreadableSince = null;
+      }
       const withinLimit = now - (run.readyAt ?? run.heldAt) < CLOUD_PHONE_MAX_MINUTES * 60_000;
-      const awake = live || ((read == null || read.state === "unreadable") && withinLimit);
+      const withinUnreadableGrace = awakeUnreadableSince != null && now - awakeUnreadableSince.at < 5 * 60_000;
+      const awake = live || (unreadable && withinLimit && withinUnreadableGrace);
       awakeRead = { phoneId: run.phoneId, at: now, awake };
       return awake;
     },

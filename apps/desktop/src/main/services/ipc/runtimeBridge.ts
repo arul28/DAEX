@@ -4,6 +4,7 @@ import { app, BrowserWindow, powerMonitor, webContents, type WebContents } from 
 import { createTrustedIpcHandle } from "./trustedRendererSender";
 import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
 import { cloudAsleepForUse, cloudRestChanged, cloudUpdateBlocker, cloudWakeForUse } from "../adeCloud/cloudWakeHook";
+import type { CloudWakeReason } from "../../../shared/adeCloud/wakeReason";
 import { normalizeUpdateTrack } from "../../../shared/updateTrack";
 import { failedCheckResult } from "../../../../../ade-cli/src/services/runtime/machineUpdateAndRestart";
 import { isPeerMissingMethodMessage } from "../../../shared/sentry/expectedFailure";
@@ -155,7 +156,7 @@ import {
 } from "../appControl/appControlFrameSubscriptions";
 import { createRemoteAppControlFramePump } from "../remoteRuntime/remoteAppControlFrames";
 import type { AppControlScreencastFrame } from "../../../shared/types/appControl";
-import { adeActionAccess, isBackgroundAdeWrite } from "../../../shared/adeActionAccess";
+import { actionWakesCloudComputer, adeActionAccess } from "../../../shared/adeActionAccess";
 import { goneTargetMachineKey, noteGoneTarget, reachGoneTarget } from "../machines/goneTargets";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { appControlFrameEventLaneId } from "../../../shared/appControlFrameDemand";
@@ -710,7 +711,7 @@ export type RuntimeBridgeRegistration = {
      * from an older brain); throws otherwise. `background`: no person asked,
      * so it neither wakes the computer nor starts its brain.
      */
-    connect(targetId: string, options?: { background?: boolean; forceReconnect?: boolean }): Promise<{ chatLaunchKinds: string[] }>;
+    connect(targetId: string, options?: { background?: boolean; forceReconnect?: boolean; wake?: boolean; wakeReason?: CloudWakeReason }): Promise<{ chatLaunchKinds: string[] }>;
     projects(targetId: string): Promise<RemoteRuntimeProjectRecord[]>;
     defaultParentDir(targetId: string): Promise<string>;
     /** Clones with the computer's own Git sign-in; no credential from here goes with it. */
@@ -917,7 +918,7 @@ export function registerRuntimeBridge({
    * window reads the chat's saved copy instead.
    */
   const targetForAction = async (id: string, domain: string, action: string): Promise<RemoteRuntimeTarget> => {
-    if (!savedOrGoneTarget(id) && adeActionAccess(domain, action) === "write" && !isBackgroundAdeWrite(domain, action)) {
+    if (!savedOrGoneTarget(id) && actionWakesCloudComputer(domain, action) !== null) {
       const reached = await reachGoneTarget(id, { domain, action });
       // The machine's own reason (off the account, out of hours, unreachable), not "not found".
       if (reached && !reached.ok) throw new AdeExpectedError(reached.message, "user");
@@ -1120,6 +1121,8 @@ export function registerRuntimeBridge({
         const connected = await remoteConnectionService.connect(id, {
           explicit: true,
           background: options?.background === true,
+          ...(options?.wake !== undefined ? { wake: options.wake } : {}),
+          ...(options?.wakeReason !== undefined ? { wakeReason: options.wakeReason } : {}),
         });
         return { chatLaunchKinds: connected.capabilities?.chatLaunchKinds ?? [] };
       },
@@ -2143,12 +2146,13 @@ export function registerRuntimeBridge({
         { ...request!, domain, action },
         event.sender.id,
       );
-      // A window's call: a wake it causes is the person's own start.
+      // Only stamp `wakeCause: "user"` when this action is allowed to wake a sleeping cloud computer.
+      const mayWake = actionWakesCloudComputer(domain, action) !== null;
       const result = await remoteConnectionService.callAction(
         target.id,
         projectId,
         actionRequest,
-        { projectRootPath, wakeCause: "user" },
+        { projectRootPath, ...(mayWake ? { wakeCause: "user" as const } : {}) },
       );
       // A click or a key on that machine's app: read its picture now.
       if (domain === "app_control" && adeActionAccess(domain, action) === "write") {
@@ -2157,7 +2161,9 @@ export function registerRuntimeBridge({
         remoteAppControlFrames.kick(target.id, projectId, projectRootPath);
       }
       trackPageFileWatch(event.sender, remoteFileWatchRuntimeKey(target.id, projectId), actionRequest, (fileRequest) =>
-        remoteConnectionService.callAction(target.id, projectId, fileRequest, { projectRootPath }));
+        remoteConnectionService.isConnected(target.id)
+          ? remoteConnectionService.callAction(target.id, projectId, fileRequest, { projectRootPath })
+          : Promise.resolve(undefined));
       return result;
     },
   );

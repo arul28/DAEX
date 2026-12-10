@@ -328,7 +328,7 @@ async function copyHere(
   progress("creating", `Copying ${source.name ?? source.id} on ${BRAND.CLOUD_NAME}…`);
   // A running source must not fall asleep mid-copy.
   if (source.status === "running") {
-    await client.exec(source.id, cloudHoldCommand("copy", COPY_HOLD_MS), { timeoutMs: 30_000 })
+    await client.exec(source.id, cloudHoldCommand("copy", COPY_HOLD_MS), { timeoutMs: 30_000, onlyIfRunning: true })
       .catch((error: unknown) => logger.warn?.("cloud.machine_copy_hold_failed", { error: getErrorMessage(error) }));
   }
   const forkStarted = Date.now();
@@ -371,7 +371,7 @@ async function copyHere(
     // The source's hold ends with the fork, worked or not; its time-out only
     // covers an ADE that quit mid-copy.
     if (source.status === "running") {
-      await client.exec(source.id, cloudReleaseHoldCommand("copy"), { timeoutMs: 30_000 })
+      await client.exec(source.id, cloudReleaseHoldCommand("copy"), { timeoutMs: 30_000, onlyIfRunning: true })
         .catch((error: unknown) => logger.warn?.("cloud.machine_copy_release_failed", { error: getErrorMessage(error) }));
     }
   }

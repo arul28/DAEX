@@ -7,6 +7,8 @@ import type {
   AgentChatModelCatalog,
   AgentChatReactToMessageArgs,
   AgentChatReactToMessageResult,
+  AgentChatResolveUnprocessedMessageArgs,
+  AgentChatResolveUnprocessedMessageResult,
   AgentChatScheduledWorkItem,
   AgentChatRespondToInputArgs,
   AgentChatSession,
@@ -898,8 +900,10 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     backgroundCommand: acting((args: unknown) => call("backgroundCommand", args)),
     restoreCancelledQueue: (args: unknown) => call("restoreCancelledQueue", args),
     recoverTurn: acting((args: unknown) => call("recoverTurn", args)),
-    resolveUnprocessedMessage: (args: unknown) => call("resolveUnprocessedMessage", args),
-    dismissPendingInput: (args: unknown) => call("dismissPendingInput", args),
+    resolveUnprocessedMessage: (args: AgentChatResolveUnprocessedMessageArgs) => (home.resting
+      ? Promise.resolve<AgentChatResolveUnprocessedMessageResult>({ steerId: args.steerId, action: args.action, status: "already_completed" })
+      : call<AgentChatResolveUnprocessedMessageResult>("resolveUnprocessedMessage", args)),
+    dismissPendingInput: (args: unknown) => (home.resting ? Promise.resolve(undefined) : call("dismissPendingInput", args)),
     respondToInput: (args: AgentChatRespondToInputArgs) => args.planAction === "new_chat"
       ? boundChatRefusal("Implementing a plan in a new chat", where())()
       : acting((input: AgentChatRespondToInputArgs) => call<void>("respondToInput", input))(args),
@@ -915,8 +919,9 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     archive: boundChatRefusal("Archiving", where()),
     unarchive: boundChatRefusal("Unarchiving", where()),
     delete: boundChatRefusal(`Deleting a ${BRAND.BOT_NOUN}'s chat (delete the ${BRAND.BOT_NOUN} in its settings)`, where()),
-    listScheduledWork: (args?: AgentChatListScheduledWorkArgs) =>
-      call<AgentChatScheduledWorkItem[]>("listScheduledWork", { includeTerminal: args?.includeTerminal === true }),
+    listScheduledWork: (args?: AgentChatListScheduledWorkArgs) => (home.resting
+      ? Promise.resolve<AgentChatScheduledWorkItem[]>([])
+      : call<AgentChatScheduledWorkItem[]>("listScheduledWork", { includeTerminal: args?.includeTerminal === true })),
     reactToMessage: acting((args: AgentChatReactToMessageArgs) =>
       call<AgentChatReactToMessageResult>("reactToMessage", {
         targetKey: args.targetKey,
@@ -997,9 +1002,15 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
       return await call<AgentChatEventHistoryPage>("getEventHistoryPage", args);
     },
     getAttachmentStagingMode: async () => CONSERVATIVE_ATTACHMENT_STAGING_MODE,
-    saveTempAttachment: (args: { data: string; filename: string }) =>
-      call<{ path: string }>("saveTempAttachment", { base64: args.data, filename: args.filename }),
-    getImageDataUrl: (path: string) => call<{ dataUrl: string }>("getImageDataUrl", { path }),
+    saveTempAttachment: (args: { data: string; filename: string }) => {
+      if (home.resting) {
+        return Promise.reject(new Error(`This ${BRAND.BOT_NOUN}'s ${BRAND.CLOUD_NAME} computer is asleep. Wake it before uploading large attachments.`));
+      }
+      return call<{ path: string }>("saveTempAttachment", { base64: args.data, filename: args.filename });
+    },
+    getImageDataUrl: (path: string) => (home.resting
+      ? Promise.resolve({ dataUrl: "" })
+      : call<{ dataUrl: string }>("getImageDataUrl", { path })),
     // A resting cloud home is never read live: its stream would wake it.
     onEvent: (listener: (event: AgentChatEventEnvelope) => void) => {
       if (home.resting || !home.target) {

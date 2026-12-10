@@ -474,4 +474,85 @@ describe("createCloudRestSave PR wakes", () => {
     expect(api.setPrWakes).toHaveBeenCalledTimes(8);
     expect(statuses.at(-1)).toBe(false);
   });
+
+  // Event-wake subscriptions: only enabled rules that run on THIS computer
+  // subscribe, with trigger filters attached (linked Linear lanes alone and
+  // foreign-homed rules never subscribe and never wake this cloud computer).
+  it("registers event wakes only for enabled local Linear/webhook routines with filters, never linked lanes or foreign-homed rules", async () => {
+    const sent: Array<{ topics: string[]; filters?: Record<string, unknown> }> = [];
+    let savedAgentSessions: Array<{ chatSessionId?: string | null }> = [];
+    let rules: Array<Record<string, unknown>> = [
+      // Foreign-homed rule (runsHere: false): must be ignored.
+      { id: "r-foreign", enabled: true, runsHere: false, triggers: [{ type: "linear.issue_assigned", team: "ENG" }] },
+      // Disabled local rule: must be ignored.
+      { id: "r-disabled", enabled: false, runsHere: true, triggers: [{ type: "linear.issue_assigned", team: "ENG" }] },
+    ];
+    const runtime = {
+      projectId: "project-1",
+      projectRoot: fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-events-")),
+      sessionService: { list: () => [] },
+      laneService: {
+        // Linked Linear lane alone must NOT subscribe to linear-org.
+        list: async () => [{ id: "lane-1", linearIssueId: "ISS-1", linearOrgId: "org-1" }],
+      },
+      linearIngressService: { getStatus: () => ({ organizationId: "org-1" }) },
+      linearAgentRuntime: {},
+      db: {
+        all: () => [{ hook_id: "hook-1" }],
+        getJson: (key: string) => (key === "linear.agent.sessions.v1" ? savedAgentSessions : null),
+      },
+      automationService: {
+        listRules: () => rules,
+      },
+    } as unknown as AdeRuntime;
+    const api = {
+      putGitSummary: async () => ({ kept: false }),
+      setPrWakes: async () => ({ watches: 0, serverWatched: true }),
+      putEventWakes: vi.fn(async (_instance: string, topics: string[], filters?: Record<string, unknown>) => {
+        sent.push({ topics, filters });
+        return { topics: topics.length };
+      }),
+    } as unknown as CloudApiClient;
+    const saver = createCloudRestSave({
+      adeHome: fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-save-events-")),
+      instanceId: "instance-ev",
+      logger: { info: () => {}, warn: () => {} },
+      api: async () => api,
+      machineKey: () => "machine-ev",
+      openRuntimes: async () => [{ projectId: "project-1", runtime }],
+      flushChats: async () => ({}) as CloudChatUploadPendingResult,
+      accountUserId: () => "user-1",
+    });
+
+    await saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
+    expect(sent).toEqual([{ topics: [], filters: {} }]);
+
+    // Now add enabled local rules: Linear org trigger, Linear agent mention, and relay webhook.
+    rules = [
+      ...rules,
+      { id: "r-lin", enabled: true, runsHere: true, triggers: [{ type: "linear.issue_assigned", team: "ENG" }] },
+      { id: "r-agent", enabled: true, runsHere: true, triggers: [{ type: "linear.agent_mentioned" }] },
+      { id: "r-hook", enabled: true, runsHere: true, triggers: [{ type: "webhook", webhook: { hookId: "hook-1" } }] },
+    ];
+    await saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.topics).toEqual(["hooks-account:user-1", "linear-account:user-1", "linear-org:org-1"]);
+    // `linear-org:` and `hooks-account:` carry trigger filters; `linear-account:` stays unfiltered.
+    expect(sent[1]!.filters?.["linear-org:org-1"]).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: "linear.issue_assigned" })]),
+    );
+    expect(sent[1]!.filters?.["hooks-account:user-1"]).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: "webhook", webhook: expect.objectContaining({ hookId: "hook-1" }) })]),
+    );
+    expect(sent[1]!.filters?.["linear-account:user-1"]).toBeUndefined();
+
+    // Disabling all linear.agent_* rules still keeps linear-account subscribed while
+    // existing Linear agent sessions remain able to receive prompted replies/approvals.
+    rules = [{ id: "r-lin", enabled: true, runsHere: true, triggers: [{ type: "linear.issue_assigned", team: "ENG" }] }];
+    savedAgentSessions = [{ chatSessionId: "chat-linear-1" }];
+    await saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
+    expect(sent).toHaveLength(3);
+    expect(sent[2]!.topics).toEqual(["linear-account:user-1", "linear-org:org-1"]);
+    expect(sent[2]!.filters?.["linear-account:user-1"]).toBeUndefined();
+  });
 });

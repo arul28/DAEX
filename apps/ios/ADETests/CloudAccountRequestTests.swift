@@ -892,4 +892,23 @@ extension CloudAccountRequestTests {
     XCTAssertEqual(newerPhone.chatUse?.phones, 1)
     XCTAssertEqual(newerPhone.recent.map(\.minutes), [14], "odd entries drop alone; the valid run stays")
   }
+
+  /// Contract: a chat link or push notification for a resting (asleep/stopped)
+  /// DAEX Cloud computer opens the saved copy directly without prompting to wake.
+  func testRestingCloudChatLinkOpensSavedCopyWithoutWaking() throws {
+    let saved = try JSONDecoder().decode(
+      CloudSavedChatRow.self,
+      from: Data(#"{"machineKey":"mk-cloud-1","chatId":"chat-1","laneId":"lane-1","laneName":"Fix wake","projectId":"proj-1","projectKey":"github.com/acme/app","title":"Fix wake","provider":"claude","toolType":"claude-chat","status":"idle","updatedAt":1700000000000}"#.utf8)
+    )
+    let lookup = CloudSavedChatLookup(copy: saved, computerDeleted: false, failed: false)
+    XCTAssertEqual(
+      ownedLinkSavedChatAnswer(lookup, copyLaneId: "lane-1", stage: .notConnected, computerResting: true),
+      .openCopy
+    )
+    // Non-resting unconnected machine still carries on to pair/connect.
+    XCTAssertEqual(
+      ownedLinkSavedChatAnswer(lookup, copyLaneId: "lane-1", stage: .notConnected, computerResting: false),
+      .carryOn
+    )
+  }
 }

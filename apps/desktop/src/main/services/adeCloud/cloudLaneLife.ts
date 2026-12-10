@@ -360,7 +360,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     const client = await deps.client();
     const instance = await client.getInstance(job.instanceId);
     if (instance.status === "running") {
-      const ran = await client.exec(job.instanceId, prepareStopCommand(cloudLaneJobGrowsDiskOnly(job) ? { gb: job.diskGb, jobId: job.jobId } : null), { timeoutMs: 90_000 }).catch((error: unknown) => {
+      const ran = await client.exec(job.instanceId, prepareStopCommand(cloudLaneJobGrowsDiskOnly(job) ? { gb: job.diskGb, jobId: job.jobId } : null), { timeoutMs: 90_000, onlyIfRunning: true }).catch((error: unknown) => {
         logger.warn?.("cloud.lane_job_prepare_stop_failed", { jobId: job.jobId, error: getErrorMessage(error) });
         return null;
       });
@@ -611,7 +611,11 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
   const clearGrowNote = async (record: JobRecord): Promise<void> => {
     const job = record.job;
     if (!cloudLaneJobGrowsDiskOnly(job) || finished(stageOf(record, "resize")) || stageOf(record, "save")?.status === "pending") return;
-    await deps.client().then((client) => client.exec(job.instanceId, clearGrowNoteCommand(job.jobId), { timeoutMs: 20_000 })).catch((error: unknown) => {
+    await deps.client().then(async (client) => {
+      const current = await client.getInstance(job.instanceId).catch(() => null);
+      if (current?.status !== "running") return;
+      await client.exec(job.instanceId, clearGrowNoteCommand(job.jobId), { timeoutMs: 20_000, onlyIfRunning: true });
+    }).catch((error: unknown) => {
       logger.warn?.("cloud.lane_job_grow_note_left", { jobId: job.jobId, error: getErrorMessage(error) });
     });
     // The save wrote the note; without it that save no longer counts. A Retry

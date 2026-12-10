@@ -180,7 +180,10 @@ export async function readCloudBoxSignedIn(
 ): Promise<boolean | "unknown"> {
   let auth: Awaited<ReturnType<CloudProvider["exec"]>>;
   try {
-    auth = await client.exec(instanceId, "timeout 20 ade auth status --json 2>/dev/null", { timeoutMs: 40_000 });
+    auth = await client.exec(instanceId, "timeout 20 ade auth status --json 2>/dev/null", {
+      timeoutMs: 40_000,
+      onlyIfRunning: true,
+    });
   } catch (error) {
     logger.warn?.("cloud.half_made_box_auth_read_failed", { instanceId, error: errorText(error) });
     return "unknown";
@@ -248,9 +251,12 @@ export async function reconcileCloudPendingCreate(
       result.gone.push(id);
       continue;
     }
-    // Delete only on a clear "signed out". A box that is asleep or cannot be
-    // asked may be a real machine: keep it, and its record, for the next start.
-    const signedIn = deps.isSignedIn ? await deps.isSignedIn(id) : false;
+    // Delete only on a clear "signed out". A box that is not running (asleep,
+    // stopped, starting) must never be woken by the startup sweep: keep it and
+    // its record until it is running again.
+    const signedIn = deps.isSignedIn
+      ? (known.status === "running" ? await deps.isSignedIn(id) : "unknown")
+      : false;
     if (signedIn === true) {
       result.kept.push(id);
       continue;

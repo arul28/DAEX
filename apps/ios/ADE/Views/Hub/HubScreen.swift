@@ -782,7 +782,12 @@ struct HubScreen: View {
       },
       onOpenFolder: { folder in
         if let machineKey = folder.machineKey {
-          openFleetCopy(folder.project, onMachine: machineKey)
+          let owner = HubRemoteOwner(machineKey: machineKey, project: folder.project, lane: nil)
+          if cloudCopyIsAsleep(owner) {
+            openSleepingCloudProject(project, fallbackOwner: owner)
+          } else {
+            openFleetCopy(folder.project, onMachine: machineKey)
+          }
         } else {
           openHubProject(folder.project)
         }
@@ -839,8 +844,12 @@ struct HubScreen: View {
           syncService.openAccountProjectScope(accountId)
           return
         }
-        if let copy = others.first {
+        if let copy = others.first(where: { !cloudCopyIsAsleep($0) }) {
           openFleetCopy(copy.project, onMachine: copy.machineKey, cardId: project.id)
+          return
+        }
+        if let sleeping = others.first {
+          openSleepingCloudProject(project, fallbackOwner: sleeping)
           return
         }
       }
@@ -858,9 +867,9 @@ struct HubScreen: View {
       return
     }
     // Every copy is on a sleeping ADE Cloud computer: open the project's
-    // account view, whose chats read their saved copies. Focusing the
-    // computer would connect to it, which wakes it and costs credits just for
-    // looking; a message sent from a chat still wakes it.
+    // account view (or resting cloud fallback when the account list has not
+    // matched this card yet), whose chats read their saved copies. Focusing
+    // the computer would connect/wake it and spend credits just for looking.
     if cloudCopyIsAsleep(owner) {
       // A connected computer's copy serves it without waking anything.
       let others = (fleetMerge.projectLocations[project.id] ?? []).filter { $0.machineKey != owner.machineKey }
@@ -868,10 +877,8 @@ struct HubScreen: View {
         openFleetCopy(live.project, onMachine: live.machineKey, cardId: project.id)
         return
       }
-      if let accountId = accountJoin.accountIdByCardId[project.id] {
-        syncService.openAccountProjectScope(accountId)
-        return
-      }
+      openSleepingCloudProject(project, fallbackOwner: owner)
+      return
     }
     // Lives only on another machine: focus that machine, then open it there.
     switch hubCardOpenAvoidingGoneComputers(
@@ -882,7 +889,11 @@ struct HubScreen: View {
       isLive: { machineFleet.machine(for: $0)?.state == .live }
     ) {
     case .copy(let copy):
-      openFleetCopy(copy.project, onMachine: copy.machineKey, cardId: project.id)
+      if cloudCopyIsAsleep(copy) {
+        openSleepingCloudProject(project, fallbackOwner: copy)
+      } else {
+        openFleetCopy(copy.project, onMachine: copy.machineKey, cardId: project.id)
+      }
     case .accountProject(let accountId):
       syncService.openAccountProjectScope(accountId)
     case .unavailable:
@@ -892,6 +903,31 @@ struct HubScreen: View {
         detail: "Its \(Brand.cloudName) computers were deleted, and this account doesn't list the project. Its chats are still in Activity, saved."
       )
     }
+  }
+
+  /// Opens a project whose copies are all on resting DAEX Cloud computers
+  /// without ever waking a cloud computer. Prefers the matched account project
+  /// scope; when `accountJoin.accountIdByCardId` has no entry yet (cold start
+  /// before `AccountProjectStore` loads, or non-GitHub origin), opens a
+  /// resting-cloud fallback scope that still lists saved chats and lanes.
+  private func openSleepingCloudProject(_ project: MobileProjectSummary, fallbackOwner: HubRemoteOwner) {
+    if let accountId = accountJoin.accountIdByCardId[project.id] {
+      syncService.openAccountProjectScope(accountId)
+      return
+    }
+    let ownerOrigin = machineFleet.listedMachines
+      .first(where: { $0.machineKey == fallbackOwner.machineKey })?
+      .projects.first(where: { $0.projectId == fallbackOwner.project.id })?
+      .repoOriginUrl
+    let identity = gitHubIdentityByCard[project.id]
+      ?? workRepoIdentity(owner: project.repoOwner, name: project.repoName)
+      ?? workRepoIdentity(originUrl: ownerOrigin)
+    if let identity,
+       let matched = AccountProjectStore.shared.liveProjects.first(where: { accountProjectGitHubIdentities($0).contains(identity) }) {
+      syncService.openAccountProjectScope(matched.id)
+      return
+    }
+    syncService.openRestingCloudProjectScope(fallbackOwner.project, origin: ownerOrigin)
   }
 
   /// An ADE Cloud copy whose computer is asleep (not running and not waking): opening it on that computer would wake it.
@@ -1003,7 +1039,9 @@ struct HubScreen: View {
     let state = machineFleet.machine(for: owner.machineKey)?.state
     // An ADE Cloud chat opens at once, also while its computer is asleep or
     // deleted: it reads its saved copy, and reading never wakes the computer.
-    if state == .live || state == .connecting || syncService.isCloudFleetKey(owner.machineKey) {
+    if state == .live || state == .connecting
+        || syncService.isCloudFleetKey(owner.machineKey)
+        || syncService.cloudServerInstance(fleetKey: owner.machineKey) != nil {
       openChatTarget = HubChatTarget(project: owner.project, lane: owner.lane, chat: ownChat, machineKey: owner.machineKey)
       return
     }

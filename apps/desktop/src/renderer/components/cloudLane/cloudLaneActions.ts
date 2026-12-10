@@ -94,8 +94,8 @@ export function cloudLaneGrowDiskOffered(input: {
 }
 
 /** Whether the computer holds work that isn't on GitHub (null: the check couldn't run). */
-export async function cloudLaneWorkState(instanceId: string): Promise<CloudLaneWorkState> {
-  return await call("workState", { instanceId });
+export async function cloudLaneWorkState(instanceId: string, options?: { wake?: boolean }): Promise<CloudLaneWorkState> {
+  return await call("workState", { instanceId, ...(options?.wake === true ? { wake: true } : {}) });
 }
 
 export async function deleteCloudLane(instanceId: string, options: CloudLaneDeleteOptions & { skipCheck: boolean }): Promise<CloudLaneDeleteResult> {

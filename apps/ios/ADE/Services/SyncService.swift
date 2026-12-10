@@ -4608,6 +4608,12 @@ final class SyncService: ObservableObject {
   @Published private(set) var activeAccountProjectId: String? =
     UserDefaults.standard.string(forKey: SyncService.activeAccountProjectIdKey)
   static let activeAccountProjectIdKey = "ade.sync.activeAccountProjectId"
+  /// Resting-cloud fallback scope opened when a Hub card's only copies live on
+  /// sleeping DAEX Cloud computers and the card has no matched `AccountProject`
+  /// id yet (cold launch before account projects load, or non-GitHub origin).
+  /// Never wakes a cloud computer.
+  @Published private(set) var activeRestingCloudProjectSummary: MobileProjectSummary?
+  @Published private(set) var activeRestingCloudProjectOrigin: String?
   @Published private(set) var activeProjectRootPath: String?
   /// Published so per-project UI state can be scoped by host: the same project
   /// id can exist on two paired machines and each deserves its own view.
@@ -5807,23 +5813,25 @@ final class SyncService: ObservableObject {
   /// as a summary with no folder. Its owner and name match every machine's
   /// copy, ADE Cloud lanes included. Nil once the project left the account.
   var activeAccountProjectSummary: MobileProjectSummary? {
-    guard activeProjectId == nil, let id = activeAccountProjectId,
-          let project = AccountProjectStore.shared.liveProjects.first(where: { $0.id == id })
-    else { return nil }
-    var summary = MobileProjectSummary(
-      id: "account:\(project.id)",
-      displayName: project.name,
-      rootPath: nil,
-      repoOwner: project.owner,
-      repoName: project.name,
-      defaultBaseRef: project.defaultBranch,
-      laneCount: 0,
-      isAvailable: true,
-      isCached: true
-    )
-    summary.accountProjectId = project.id
-    summary.githubRepoId = project.repoId
-    return summary
+    guard activeProjectId == nil else { return nil }
+    if let id = activeAccountProjectId,
+       let project = AccountProjectStore.shared.liveProjects.first(where: { $0.id == id }) {
+      var summary = MobileProjectSummary(
+        id: "account:\(project.id)",
+        displayName: project.name,
+        rootPath: nil,
+        repoOwner: project.owner,
+        repoName: project.name,
+        defaultBaseRef: project.defaultBranch,
+        laneCount: 0,
+        isAvailable: true,
+        isCached: true
+      )
+      summary.accountProjectId = project.id
+      summary.githubRepoId = project.repoId
+      return summary
+    }
+    return activeRestingCloudProjectSummary
   }
 
   /// True while the tabs show an account project with no computer's copy.
@@ -5846,11 +5854,44 @@ final class SyncService: ObservableObject {
   /// usual project route.
   func openAccountProjectScope(_ accountProjectId: String) {
     if activeProjectId != nil { setActiveProjectId(nil) }
+    activeRestingCloudProjectSummary = nil
+    activeRestingCloudProjectOrigin = nil
     activeAccountProjectId = accountProjectId
     UserDefaults.standard.set(accountProjectId, forKey: Self.activeAccountProjectIdKey)
     projectHubPresented = false
     machineFleet?.scheduleProjectMachinesUpdate()
     refreshCloudServerIfStale()
+  }
+
+  /// Opens a project whose copies are all on resting DAEX Cloud computers when
+  /// no `AccountProject` id matched yet (e.g. cold launch before the account
+  /// list loaded, or a non-GitHub origin). Shows its saved chats and resting
+  /// cloud lanes without waking any cloud computer.
+  func openRestingCloudProjectScope(_ project: MobileProjectSummary, origin: String? = nil) {
+    if activeProjectId != nil { setActiveProjectId(nil) }
+    if activeAccountProjectId != nil {
+      activeAccountProjectId = nil
+      UserDefaults.standard.removeObject(forKey: Self.activeAccountProjectIdKey)
+    }
+    var summary = MobileProjectSummary(
+      id: "resting-cloud:\(project.id)",
+      displayName: project.displayName,
+      rootPath: nil,
+      repoOwner: project.repoOwner,
+      repoName: project.repoName,
+      defaultBaseRef: project.defaultBaseRef,
+      laneCount: 0,
+      isAvailable: true,
+      isCached: true
+    )
+    summary.accountProjectId = project.accountProjectId
+    summary.githubRepoId = project.githubRepoId
+    activeRestingCloudProjectSummary = summary
+    activeRestingCloudProjectOrigin = origin.flatMap { nonEmptyTrimmed($0)?.lowercased() }
+    projectHubPresented = false
+    machineFleet?.scheduleProjectMachinesUpdate()
+    refreshCloudServerIfStale()
+    Task { await AccountProjectStore.shared.refresh() }
   }
 
   /// The account project the Hub matched the last opened computer project to
@@ -5878,6 +5919,8 @@ final class SyncService: ObservableObject {
 
   /// Leaves the account project scope (a computer's project opened, sign-out).
   func clearAccountProjectScope() {
+    activeRestingCloudProjectSummary = nil
+    activeRestingCloudProjectOrigin = nil
     guard activeAccountProjectId != nil else { return }
     activeAccountProjectId = nil
     UserDefaults.standard.removeObject(forKey: Self.activeAccountProjectIdKey)
@@ -10656,7 +10699,8 @@ final class SyncService: ObservableObject {
   func ensureAccountMachineForNavigation(
     _ rawMachineKey: String?,
     sessionId: String? = nil,
-    promptToWake: Bool = true
+    promptToWake: Bool = true,
+    allowCloudWake: Bool = false
   ) async -> Bool {
     // "The link named no machine" is not "the current machine is fine". It used
     // to be, and that is how a lock-screen tap opened a MacBook chat against a
@@ -10680,7 +10724,11 @@ final class SyncService: ObservableObject {
     let id = UUID()
     let task = Task { @MainActor [weak self] in
       guard let self else { return false }
-      return await self.performAccountMachineNavigation(machineKey, promptToWake: promptToWake)
+      return await self.performAccountMachineNavigation(
+        machineKey,
+        promptToWake: promptToWake,
+        allowCloudWake: allowCloudWake
+      )
     }
     accountNavigationInFlight = (id, machineKey, task)
     let result = await task.value
@@ -10702,7 +10750,8 @@ final class SyncService: ObservableObject {
 
   private func performAccountMachineNavigation(
     _ machineKey: String,
-    promptToWake: Bool
+    promptToWake: Bool,
+    allowCloudWake: Bool = false
   ) async -> Bool {
     var machine = syncAccountMachineNavigationTarget(
       rawMachineKey: machineKey,
@@ -10743,6 +10792,15 @@ final class SyncService: ObservableObject {
       return false
     }
 
+    // A resting DAEX Cloud computer never wakes for navigation (saved copies
+    // serve reads). Only an explicit user command (e.g. Approve/Deny from a
+    // notification with `allowCloudWake: true`) wakes it.
+    if isCloudMachineResting(accountMachineKey: machine.machineKey) {
+      guard allowCloudWake else { return false }
+      _ = await wakeCloudMachineIfNeeded(machineKey: machine.machineKey, name: machine.displayName, reason: .userMessage)
+      return await pairAccountMachineKeepingPrevious(machine, authorization: authorization)
+    }
+
     // A machine that is asleep or out of reach gets one confirm, not an error.
     // Dialling it is what wakes it, so "Wake & open" is a literal description
     // of the button rather than a promise the transport can't keep.
@@ -10767,9 +10825,7 @@ final class SyncService: ObservableObject {
         stage: stage
       )
       guard wake else { return false }
-      // a cloud box asleep is woken through the machine the phone is on;
-      // its ADE answers a few seconds later, which the pairing waits out.
-      _ = await wakeCloudMachineIfNeeded(machineKey: machine.machineKey, name: machine.displayName)
+      _ = await wakeCloudMachineIfNeeded(machineKey: machine.machineKey, name: machine.displayName, reason: .userButton)
       if await pairAccountMachineKeepingPrevious(machine, authorization: authorization) {
         pendingMachineWake = nil
         return true
@@ -18735,7 +18791,7 @@ final class SyncService: ObservableObject {
       case .refused(let message), .failed(let message):
         throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: message])
       case .routeMissing:
-        await wakeSavedCloudChatComputer(key)
+        await wakeSavedCloudChatComputer(key, reason: .userMessage)
         try await applyCloudChatPicksAfterWake(sessionId: sessionId, key: key, picks: cloudPicks)
         // An older computer with no queue: the caller uploads the files over
         // its now-live link and sends again.
@@ -18743,7 +18799,7 @@ final class SyncService: ObservableObject {
       }
     } else if let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil {
       // Files and thread comments ride a live link only: wake the computer first.
-      await wakeSavedCloudChatComputer(key)
+      await wakeSavedCloudChatComputer(key, reason: .userMessage)
       // Still no link (a wake ADE Cloud refused, or one that timed out): say
       // why and keep the draft, never fall into this phone's own queue, which
       // neither wakes the computer nor carries the comments there.
@@ -18835,7 +18891,7 @@ final class SyncService: ObservableObject {
   /// keystroke instead of under the person. The signal is `chat.warmupModel`
   /// with `sdkOnly` (the desktop's keystroke warmup): a background write, so
   /// it never wakes a sleeping computer and never waits in this phone's
-  /// offline queue. The computer counts it only within 20 minutes of its last
+  /// offline queue. The computer counts it only within 5 minutes of its last
   /// real work (`cloudKeepAwake.noteTyping`).
   func noteChatTyping(sessionId: String, modelId: String) {
     let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -19891,7 +19947,7 @@ final class SyncService: ObservableObject {
   /// kept the card, so it wakes first, as on desktop. A live chat waits for nothing.
   private func wakeCloudComputerForChatAnswer(sessionId: String) async throws {
     guard let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil else { return }
-    await wakeSavedCloudChatComputer(key)
+    await wakeSavedCloudChatComputer(key, reason: .userMessage)
     guard savedCloudChatAccountKey(forThreadKey: key) != nil else { return }
     throw NSError(domain: "ADE", code: 47, userInfo: [
       NSLocalizedDescriptionKey: cloudWakeFailure(fleetKey: key.machineKey)
@@ -23903,9 +23959,17 @@ final class SyncService: ObservableObject {
     return closeCodeRawValue == 4001 ? max(1_500_000_000, jittered) : jittered
   }
 
+  /// Whether the focused machine is a resting DAEX Cloud computer that is not
+  /// waking right now. Background reconnect heartbeats stay quiet while it rests.
+  private var isFocusedCloudComputerResting: Bool {
+    guard let focusedKey = focusedMachineKey else { return false }
+    return isCloudFleetMachineResting(focusedKey)
+  }
+
   private func scheduleReconnectIfNeeded(after delayNanoseconds: UInt64) {
     let profile = loadProfile()
     guard allowAutoReconnect, !autoReconnectPausedByUser, profile != nil, tokenForProfile(profile) != nil else { return }
+    if isFocusedCloudComputerResting { return }
     // Once the fast attempt budget is spent, surface the "can't reach this
     // machine" state but keep a quiet slow heartbeat trying in the background.
     // A paired machine routinely comes back well after the first minute — a
@@ -23931,6 +23995,7 @@ final class SyncService: ObservableObject {
   /// scheduleReconnectIfNeeded, while an attempt that found no route yet
   /// (waiting on live discovery) reschedules itself here.
   private func scheduleSlowReconnectHeartbeat() {
+    if isFocusedCloudComputerResting { return }
     reconnectTask?.cancel()
     reconnectTask = Task { @MainActor in
       let jitter = UInt64.random(in: 0...10_000_000_000)
@@ -31906,21 +31971,21 @@ extension SyncService: ChatThreadTransport {
   }
 
   /// Wakes the chat's own computer (a saved video's "Wake to play").
-  func wakeSavedCloudChatComputer(sessionId: String) async {
+  func wakeSavedCloudChatComputer(sessionId: String, reason: CloudWakeReason = .userButton) async {
     guard let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil else { return }
-    await wakeSavedCloudChatComputer(key)
+    await wakeSavedCloudChatComputer(key, reason: reason)
   }
 
   /// A send to a cloud chat with no live link that can't go through the
   /// server's queue (an older server, or files): wake the chat's own
   /// computer and wait for it. The focused computer wakes through its own
   /// link; the fleet never dials it.
-  func wakeSavedCloudChatComputer(_ key: ChatThreadKey) async {
-    if key.machineKey == focusedMachineKey {
-      _ = await wakeFocusedCloudMachineIfAsleep()
-    } else {
-      _ = await machineFleet?.connect(machineKey: key.machineKey, timeout: cloudWakeWait(fleetKey: key.machineKey))
-    }
+  func wakeSavedCloudChatComputer(_ key: ChatThreadKey, reason: CloudWakeReason) async {
+    _ = await wakeCloudComputer(
+      fleetKey: key.machineKey,
+      reason: reason,
+      notePersonStart: reason == .userButton
+    )
   }
 
   /// A send that woke the chat's computer and goes over its live link: the
@@ -32727,29 +32792,46 @@ extension SyncService {
 
   /// Make another machine primary; the previous primary stays connected as a
   /// fleet machine when it was live. One that was not live stays off.
+  ///
+  /// `wakeReason` defaults to `nil`: switching focus alone NEVER wakes a
+  /// sleeping DAEX Cloud computer. Pass a `CloudWakeReason` only for real wake
+  /// intent (explicit Connect/Wake button or sending a message there).
   @discardableResult
-  func switchFocusKeepingPrevious(toMachineKey machineKey: String) async -> Bool {
-    // An ADE Cloud computer that is asleep: wake it and wait until it answers
-    // next to the others, so the focus switch dials an awake computer. A
-    // user's disconnect or newer pick during that wait wins over this
-    // request; a background retry of the focused computer does not.
+  func switchFocusKeepingPrevious(
+    toMachineKey machineKey: String,
+    wakeReason: CloudWakeReason? = nil
+  ) async -> Bool {
+    // An ADE Cloud computer that is asleep wakes only when the caller passed
+    // an explicit wake reason. Already-running cloud computers still focus and
+    // attach without requiring a wake reason.
     if cloudMachineFleetKeys.contains(machineKey), focusedMachineKey == machineKey,
        connectionState != .connected {
-      // Still the focused computer (the user disconnected it). The fleet never
-      // dials the focused computer, so wake and reconnect it here. This
-      // Connect is the user's choice: it ends their earlier Disconnect.
+      if wakeReason == nil, isFocusedCloudComputerResting { return false }
+      // Still the focused computer (the user disconnected it, or it is already
+      // running on the server). The fleet never dials the focused computer, so
+      // wake (when requested) and reconnect it here.
       setAutoReconnectPausedByUser(false)
       allowAutoReconnect = true
-      if await wakeFocusedCloudMachineIfAsleep() { return true }
-      if cloudWakeFailure(fleetKey: machineKey) != nil { return false }
+      if let wakeReason {
+        if await wakeFocusedCloudMachineIfAsleep(reason: wakeReason) { return true }
+        if cloudWakeFailure(fleetKey: machineKey) != nil { return false }
+      }
       await reconnectForUserConnectionChange()
       return connectionState == .connected
     }
-    if cloudMachineFleetKeys.contains(machineKey), !isFocusedAndLive(machineKey), let machineFleet {
+    if cloudMachineFleetKeys.contains(machineKey),
+       !isFocusedAndLive(machineKey),
+       let machineFleet,
+       !machineFleet.isLive(machineKey) {
+      if wakeReason == nil, isCloudFleetMachineResting(machineKey) { return false }
       userConnectionChoiceGeneration &+= 1
       let choiceBefore = userConnectionChoiceGeneration
       let pausedBefore = autoReconnectPausedByUser
-      _ = await machineFleet.connect(machineKey: machineKey)
+      _ = await machineFleet.connect(
+        machineKey: machineKey,
+        wake: wakeReason != nil,
+        wakeReason: wakeReason
+      )
       // A Disconnect of this computer in Settings during the wait changes only
       // the fleet's choice, so check it here too.
       guard choiceBefore == userConnectionChoiceGeneration,
@@ -33605,12 +33687,13 @@ extension SyncService {
   /// before it dials, through a machine it is connected to, and marks it
   /// waking until `endCloudWake`. False for any other machine, or when no
   /// connected machine can send the wake; the caller then dials as usual.
-  func beginCloudWakeIfAsleep(fleetKey: String) async -> Bool {
+  func beginCloudWakeIfAsleep(fleetKey: String, reason: CloudWakeReason) async -> Bool {
     guard cloudMachineFleetKeys.contains(fleetKey),
           machineFleet?.isLive(fleetKey) != true,
           !isFocusedAndLive(fleetKey),
           let accountKey = AccountService.shared.machine(forFleetKey: fleetKey)?.machineKey
     else { return false }
+    syncConnectLog.notice("ADE_SYNC_TRACE cloud_wake begin reason=\(reason.rawValue, privacy: .public)")
     cloudWakeWaiters[fleetKey, default: 0] += 1
     // A wake of this computer is already on its way: this open waits for
     // the same one. A cloud wake costs money, so it is never sent twice.
@@ -33628,7 +33711,7 @@ extension SyncService {
       let requestId = UUID()
       request = Task { @MainActor [weak self] in
         guard let self else { return false }
-        let result = await self.wakeCloudMachineIfNeeded(machineKey: accountKey, name: name)
+        let result = await self.wakeCloudMachineIfNeeded(machineKey: accountKey, name: name, reason: reason)
         // Only this request's own entry: an account change may have removed
         // it, and a new account's wake may hold the key now.
         if self.cloudWakeRequests[fleetKey]?.id == requestId { self.cloudWakeRequests[fleetKey] = nil }
@@ -33699,23 +33782,23 @@ extension SyncService {
   /// The person's own Wake, Start Mac or Try again on the focused ADE Cloud
   /// computer: like Connect, it ends their earlier Disconnect, then wakes it.
   /// Passive reconnects never come here and stay paused.
-  func wakeFocusedCloudMachineForPerson() async -> Bool {
+  func wakeFocusedCloudMachineForPerson(reason: CloudWakeReason = .userButton) async -> Bool {
     if let key = focusedMachineKey, cloudMachineFleetKeys.contains(key), connectionState != .connected {
       setAutoReconnectPausedByUser(false)
       allowAutoReconnect = true
     }
-    return await wakeFocusedCloudMachineIfAsleep()
+    return await wakeFocusedCloudMachineIfAsleep(reason: reason)
   }
 
   /// The focused computer is an ADE Cloud computer that is asleep: wake it
   /// through another connected computer, then wait for the focused link to
   /// answer. False when it is not one, the wake could not be sent, the user
   /// disconnected it, or the focus moved.
-  func wakeFocusedCloudMachineIfAsleep() async -> Bool {
+  func wakeFocusedCloudMachineIfAsleep(reason: CloudWakeReason) async -> Bool {
     let choiceBefore = userConnectionChoiceGeneration
     guard let key = focusedMachineKey, cloudMachineFleetKeys.contains(key),
           connectionState != .connected, !autoReconnectPausedByUser,
-          await beginCloudWakeIfAsleep(fleetKey: key)
+          await beginCloudWakeIfAsleep(fleetKey: key, reason: reason)
     else { return false }
     defer { endCloudWake(fleetKey: key) }
     // A computer the user picked during the wake wins: this older wake does

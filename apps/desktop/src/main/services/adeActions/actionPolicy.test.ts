@@ -14,7 +14,7 @@ import {
 } from "./actionPolicy";
 import { settingsEntryById } from "../../../shared/settingsManifest";
 import type { AdeActionDomain } from "./domains";
-import { ADE_ACTION_ACCESS, isReplaySafeAdeAction, thisDesktopOnlyRefusal } from "../../../shared/adeActionAccess";
+import { ADE_ACTION_ACCESS, actionWakesCloudComputer, isReplaySafeAdeAction, thisDesktopOnlyRefusal } from "../../../shared/adeActionAccess";
 import { NON_CONDITIONAL_ACTIONS, NON_CONDITIONAL_DOMAINS } from "../../../shared/conditionalActionResult";
 
 /**
@@ -350,6 +350,39 @@ describe("ADE_ACTION_ACCESS", () => {
     ["lane", "getaway", false],
   ])("replays %s.%s after a dropped connection: %s", (domain, action, replayable) => {
     expect(isReplaySafeAdeAction(domain, action)).toBe(replayable);
+  });
+
+  // Billing/lifecycle contract: reads and UI/focus/watch/settle/cleanup writes
+  // never wake a resting DAEX Cloud computer; only user messages and commands do.
+  it.each([
+    ["lane", "list", null],
+    ["file", "readFile", null],
+    ["file", "stopWatching", null],
+    ["chat", "getChatEventHistory", null],
+    ["chat", "updateSession", null],
+    ["chat", "warmupModel", null],
+    ["chat", "prewarmDraft", null],
+    ["chat", "saveTempAttachment", null],
+    ["chat", "dismissPendingInput", null],
+    ["session", "settleSession", null],
+    ["session", "pinSession", null],
+    ["attention", "reportPresence", null],
+    ["work_tools", "noteWatching", null],
+    ["cloud_phone", "stop", null],
+    ["built_in_browser", "switchTab", null],
+    ["layout", "set", null],
+    ["cloud", "sleep", null],
+    ["cloud", "clear_caches", "user_command"],
+    ["cloud", "grow_disk", "user_command"],
+    ["chat", "sendMessage", "user_message"],
+    ["chat", "createSessionAndSend", "user_message"],
+    ["chat", "respondToInput", "user_message"],
+    ["chat", "approveToolUse", "user_message"],
+    ["chat", "updateDraft", "user_command"],
+    ["lane", "create", "user_command"],
+    ["git", "push", "user_command"],
+  ] as const)("actionWakesCloudComputer(%s, %s) -> %s", (domain, action, expected) => {
+    expect(actionWakesCloudComputer(domain, action)).toBe(expected);
   });
 });
 

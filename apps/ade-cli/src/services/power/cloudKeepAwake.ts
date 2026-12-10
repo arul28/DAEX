@@ -27,13 +27,39 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isAdeCloudComputer, isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
-import { BOTS_CALL_READ_METHODS } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
-import { adeActionAccess, isBackgroundAdeWrite } from "../../../../desktop/src/shared/adeActionAccess";
+import { BOTS_CALL_NON_WAKING_METHODS } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
+import { actionWakesCloudComputer } from "../../../../desktop/src/shared/adeActionAccess";
 import { CLOUD_MAC_WAKE_LEAD_MS, CLOUD_WAKE_LEAD_MS } from "../../../../account-directory/src/cloud/contract";
 import { cloudFreezeRefusal, freezeCloudComputerForIdleSleep, liftCloudIdleSleepFreeze } from "./cloudDeleteFreeze";
 
 /** Busy reason while the cross-scope outbox is actively delivering a child or scout completion. */
 export const CLOUD_OUTBOX_DELIVERY_BUSY_REASON = "outbox_delivery";
+
+/**
+ * Reasons that cleanly resume across a `disk_grow` restart (`chatAutoResume.ts`),
+ * plus passive `in_use` / `chat_messages` so a user messaging an exhausted box
+ * does not starve its own recovery grow. Un-resumable work (interactive terminals,
+ * lane setups, moves/copies, or chats waiting on a person's approval card) still
+ * blocks an automatic restart.
+ */
+const RESUMABLE_ON_EXHAUSTED_DISK_GROW: ReadonlySet<string> = new Set([
+  "chat",
+  "agent_cli",
+  "in_use",
+  "chat_messages",
+  "disk_grow_command",
+]);
+
+const CACHE_PRUNE_BLOCKING_REASONS: ReadonlySet<string> = new Set([
+  "terminal",
+  "shell_agent_cli",
+  "setup",
+  "lane_setup",
+  "move",
+  "copy",
+  "first_clone",
+  "lane_launch",
+]);
 
 /** One ping a minute: a 5-minute timeout (the provider's shortest) survives four missed pings. */
 export const CLOUD_KEEP_AWAKE_INTERVAL_MS = 60_000;
@@ -50,7 +76,12 @@ export const CLOUD_KEEP_AWAKE_SCHEDULE_WINDOW_MS = 5 * 60_000;
  * Mac never stops just before a timer only to start again for it.
  */
 export const CLOUD_MAC_KEEP_AWAKE_SCHEDULE_WINDOW_MS = CLOUD_MAC_WAKE_LEAD_MS + 2 * 60_000;
-export const CLOUD_KEEP_AWAKE_UNSENT_SCHEDULE_WINDOW_MS = 60 * 60_000;
+export const CLOUD_KEEP_AWAKE_UNSENT_SCHEDULE_WINDOW_MS = 10 * 60_000;
+/**
+ * Consecutive `readBusy()` failures before the keep-awake stops treating an
+ * unreadable state as busy (so a broken busy reader cannot bill forever).
+ */
+export const CLOUD_READ_BUSY_MAX_CONSECUTIVE_ERRORS = 3;
 /**
  * A timer this far past due is stuck (a send that keeps retrying, a wait on
  * a chat that moved away), not about to fire: it holds the machine awake no
@@ -73,7 +104,7 @@ export const CLOUD_IDLE_SLEEP_AFTER_MS = 3 * 60_000;
  * (a send, a turn, a command). A client that keeps sending typing pings (a
  * stuck key, a bug) can't hold a machine awake past it.
  */
-export const CLOUD_TYPING_KEEPS_AWAKE_MS = 20 * 60_000;
+export const CLOUD_TYPING_KEEPS_AWAKE_MS = 5 * 60_000;
 /** A command or turn this silent, with nothing typed, counts as idle. */
 export const CLOUD_UNTOUCHED_IDLE_MS = 60 * 60_000;
 /**
@@ -217,6 +248,17 @@ const PERSONAL_CHAT_WORK: ReadonlySet<string> = new Set([
   "createScheduledWork", "terminalCreate", "terminalWrite",
 ]);
 
+/**
+ * Tools whose live interactive screen/preview stream keeps an already-awake
+ * cloud computer awake while the person is actively driving it. Static/read
+ * tools (`files`, `git`, `terminal`, `side-chat`, or unnamed tools) never hold
+ * a cloud computer awake.
+ */
+export const LIVE_INTERACTIVE_WATCH_TOOLS: ReadonlySet<string> = new Set([
+  "mac-desktop", "windows-desktop", "linux-desktop", "desktop",
+  "android", "ios", "app-control", "browser",
+]);
+
 /** "Still watching": `work_tools` from a desktop, `workTools` from the phone or DAEX on the web. */
 export function isStillWatchingCall(domain: unknown, action: unknown): boolean {
   return (domain === "work_tools" || domain === "workTools") && action === "noteWatching";
@@ -240,10 +282,17 @@ export function cloudRemoteUseKind(domain: string | null | undefined, action: st
     const method = args && typeof args === "object" && typeof (args as { method?: unknown }).method === "string"
       ? (args as { method: string }).method.trim()
       : "";
-    return method && !(BOTS_CALL_READ_METHODS as readonly string[]).includes(method) ? "work" : null;
+    if (!method || BOTS_CALL_NON_WAKING_METHODS.has(method)) return null;
+    return "work";
   }
-  // A person watching a tool (Linux Desktop, a preview) keeps an awake computer awake.
-  if (isStillWatchingCall(domain, action)) return "work";
+  // Only active interaction inside a live interactive stream keeps an awake computer awake.
+  if (isStillWatchingCall(domain, action)) {
+    const tool = args && typeof args === "object" && typeof (args as { tool?: unknown }).tool === "string"
+      ? (args as { tool: string }).tool.trim()
+      : "";
+    if (tool === "ios" && process.platform !== "darwin") return null;
+    return LIVE_INTERACTIVE_WATCH_TOOLS.has(tool) ? "work" : null;
+  }
   // A draft's keystrokes (`prewarmDraft`), or a keystroke in an open chat
   // (`warmupModel` with `sdkOnly`, which a composer repeats while the person
   // types). Any other warmup (Cursor's, when its tile is only viewed) is not use.
@@ -251,7 +300,7 @@ export function cloudRemoteUseKind(domain: string | null | undefined, action: st
   if (domain === "chat" && action === "warmupModel") {
     return args && typeof args === "object" && (args as { sdkOnly?: unknown }).sdkOnly === true ? "typing" : null;
   }
-  return adeActionAccess(domain, action) === "write" && !isBackgroundAdeWrite(domain, action) ? "work" : null;
+  return actionWakesCloudComputer(domain, action) !== null ? "work" : null;
 }
 
 /** Names an agent CLI runs under when someone starts it by hand in a shell. */
@@ -368,6 +417,21 @@ export type CloudKeepAwakeOptions = {
    * the restart back.
    */
   diskGrowDueNow?: () => boolean;
+  /**
+   * Finer urgency signal for `growDiskEarlyIfDue`:
+   * - `"exhausted"`: at/below the storage guard's stop line (<= 5% free). Grow
+   *   immediately even when auto-resumable chat turns (`chat`, `agent_cli`,
+   *   `in_use`, `chat_messages`) are active — DAEX resumes chats after a
+   *   `disk_grow` restart, avoiding a permanent disk-full deadlock while busy.
+   * - `"critical"`: near the stop line (<= 10% free). Grow once quiet.
+   */
+  diskGrowUrgency?: () => "none" | "critical" | "exhausted";
+  /**
+   * Non-disruptive safe cache cleanup run proactively under disk pressure when
+   * no setup/install/move is running, freeing rebuildable package/build caches
+   * before a restart-grow is needed.
+   */
+  pruneDiskCachesIfNeeded?: () => Promise<boolean>;
   /**
    * Moves the machine to its channel's newer image when the server says it is
    * behind (it restarts the machine). True when an update started, so sleep
@@ -554,6 +618,8 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   let lastBusyReportAt: number | null = null;
   /** A Mac: when the current wait on the person began (null while none, or once real work ran since). */
   let waitingOnPersonSince: number | null = null;
+  /** Consecutive `readBusy` failures; capped so a permanently broken reader cannot keep a box billing forever. */
+  let consecutiveReadBusyErrors = 0;
   /** The idle sleep's freeze, while this brain holds it: when the ask went out (null before it), and its watch. */
   let freeze: {
     askedAt: number | null;
@@ -1040,33 +1106,44 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   };
 
   /**
-   * The early grow (`diskGrowDueNow`): only when nothing but someone's use
-   * keeps the machine busy, nobody used it in the last
-   * {@link CLOUD_EARLY_GROW_QUIET_MS}, and no chat waits on the person (a
-   * restart would lose their approval card or their shell), checked again
-   * right before the grow. True when a grow started (the machine restarts).
+   * The early grow (`diskGrowUrgency` / `diskGrowDueNow`):
+   * - At `"critical"` (<= 10% free): grows once only idle/`in_use` holds and
+   *   nobody interacted in the last {@link CLOUD_EARLY_GROW_QUIET_MS}.
+   * - At `"exhausted"` (<= 5% free, where turns are blocked or ENOSPC is imminent):
+   *   grows even while auto-resumable chats/agent CLIs or active typing are present
+   *   so a busy agent never deadlocks waiting for "nothing running".
+   * True when a grow started (the machine restarts).
    */
   const growDiskEarlyIfDue = async (state: CloudKeepAwakeBusy): Promise<boolean> => {
-    if (!options.growDiskIfNeeded || !options.diskGrowDueNow?.()) return false;
-    if (!state.reasons.every((reason) => reason === "in_use")) return false;
+    if (!options.growDiskIfNeeded) return false;
+    const urgency = options.diskGrowUrgency?.() ?? (options.diskGrowDueNow?.() ? "critical" : "none");
+    if (urgency === "none") return false;
+    const exhausted = urgency === "exhausted";
+    if (state.waitingOnPerson) return false;
     const quiet = (): boolean => lastUseAt == null || now() - lastUseAt >= CLOUD_EARLY_GROW_QUIET_MS;
-    if (state.waitingOnPerson || !quiet()) return false;
-    const nothingRuns = async (): Promise<boolean> => {
-      if (usedSinceTick || !quiet()) return false;
+    if (exhausted) {
+      if (!state.reasons.every((reason) => RESUMABLE_ON_EXHAUSTED_DISK_GROW.has(reason))) return false;
+    } else {
+      if (!state.reasons.every((reason) => reason === "in_use") || !quiet()) return false;
+    }
+    const stillSafeToGrow = async (): Promise<boolean> => {
+      if (!exhausted && (usedSinceTick || !quiet())) return false;
       try {
         const busy = await options.readBusy();
-        return !busy.busy && !busy.waitingOnPerson;
+        if (busy.waitingOnPerson) return false;
+        if (exhausted) return busy.reasons.every((reason) => RESUMABLE_ON_EXHAUSTED_DISK_GROW.has(reason));
+        return !busy.busy;
       } catch (error) {
         options.logger?.warn("cloud.disk_grow_early_busy_read_failed", { error: error instanceof Error ? error.message : String(error) });
         return false;
       }
     };
     try {
-      const grew = await options.growDiskIfNeeded(nothingRuns);
-      if (grew) options.logger?.info("cloud.disk_grow_early", { reasons: state.reasons });
+      const grew = await options.growDiskIfNeeded(stillSafeToGrow);
+      if (grew) options.logger?.info("cloud.disk_grow_early", { reasons: state.reasons, urgency });
       return grew;
     } catch (error) {
-      options.logger?.warn("cloud.disk_grow_early_failed", { error: error instanceof Error ? error.message : String(error) });
+      options.logger?.warn("cloud.disk_grow_early_failed", { error: error instanceof Error ? error.message : String(error), urgency });
       return false;
     }
   };
@@ -1083,10 +1160,18 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       let state: CloudKeepAwakeBusy;
       try {
         state = await options.readBusy();
+        consecutiveReadBusyErrors = 0;
       } catch (error) {
-        // Unknown is busy: a failed read must never let the machine sleep under its work.
-        options.logger?.warn("cloud.keep_awake_read_failed", { error: error instanceof Error ? error.message : String(error) });
-        state = { busy: true, reasons: ["unknown"] };
+        consecutiveReadBusyErrors += 1;
+        // Transient read errors count as busy so real work isn't slept under,
+        // but after CLOUD_READ_BUSY_MAX_CONSECUTIVE_ERRORS stop holding the box awake forever.
+        const holdAsUnknown = consecutiveReadBusyErrors < CLOUD_READ_BUSY_MAX_CONSECUTIVE_ERRORS;
+        options.logger?.warn("cloud.keep_awake_read_failed", {
+          error: error instanceof Error ? error.message : String(error),
+          consecutiveErrors: consecutiveReadBusyErrors,
+          holdAsUnknown,
+        });
+        state = holdAsUnknown ? { busy: true, reasons: ["unknown"] } : { busy: false, reasons: [] };
       }
       // Used since the last check: the machine sleeps three minutes after the last use.
       if (usedSinceTick && !state.reasons.includes("in_use")) {
@@ -1173,6 +1258,16 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         }
       }
       emitIdleFacts();
+      const pruneUrgency = options.diskGrowUrgency?.() ?? (options.diskGrowDueNow?.() ? "critical" : "none");
+      const canPruneDiskCaches = !state.reasons.some((reason) =>
+        CACHE_PRUNE_BLOCKING_REASONS.has(reason)
+        || (pruneUrgency !== "exhausted" && (reason === "chat" || reason === "agent_cli")),
+      );
+      if (!freeze && options.pruneDiskCachesIfNeeded && canPruneDiskCaches) {
+        await options.pruneDiskCachesIfNeeded().catch((error: unknown) => {
+          options.logger?.warn("cloud.disk_cache_prune_failed", { error: error instanceof Error ? error.message : String(error) });
+        });
+      }
       if (!freeze && await growDiskEarlyIfDue(state)) {
         lastBusyAt = now();
         emitIdleFacts();

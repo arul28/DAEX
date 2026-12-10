@@ -105,7 +105,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
    * that isn't on is never started for it (`cloudRestingWorkState`); any
    * other computer runs the check there (a resting one wakes for it).
    */
-  const workState = async (args: { instanceId: string; instance?: CloudInstance | null }): Promise<CloudLaneWorkState> => {
+  const workState = async (args: { instanceId: string; instance?: CloudInstance | null; wake?: boolean }): Promise<CloudLaneWorkState> => {
     const instance = args.instance !== undefined ? args.instance : await readInstance(args.instanceId).catch((error: unknown) => {
       logger.warn?.("cloud.lane_work_instance_read_failed", { instanceId: args.instanceId, error: getErrorMessage(error) });
       return null;
@@ -113,10 +113,12 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
     // Read here and not known (the read failed, or it is gone): unknown, with no machine call, which could start it.
     // A caller's explicit null (a check right after a push, on the computer that ran it) asks the computer.
     if (args.instance === undefined && !instance) return { unpushed: null, unpushedLanes: [], message: CLOUD_WORK_UNREAD_MESSAGE };
-    const resting = await cloudRestingWorkState(instance, instance?.metadata[CLOUD_MACHINE_KEY_METADATA] ?? null, deps.laneBackups ?? null, (error) => {
-      logger.warn?.("cloud.lane_work_backups_read_failed", { instanceId: args.instanceId, error: getErrorMessage(error) });
-    });
-    if (resting) return resting;
+    if (args.wake !== true) {
+      const resting = await cloudRestingWorkState(instance, instance?.metadata[CLOUD_MACHINE_KEY_METADATA] ?? null, deps.laneBackups ?? null, (error) => {
+        logger.warn?.("cloud.lane_work_backups_read_failed", { instanceId: args.instanceId, error: getErrorMessage(error) });
+      });
+      if (resting) return resting;
+    }
     const ran = await deps.machines.runPushWork(args.instanceId, { check: true });
     if (!ran.tally) return { unpushed: null, unpushedLanes: [], message: ran.error ?? `${BRAND.NAME} couldn't read this computer's work.` };
     // An older computer answers counts without the lane list: it can't say, so the caller warns.
@@ -137,7 +139,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
     const client = await deps.client();
     const instance = await client.getInstance(instanceId);
     if (instance.status !== "running") return "idle";
-    const read = await client.exec(instanceId, KEEP_AWAKE_STATE_COMMAND, { timeoutMs: 30_000 }).catch((error: unknown) => {
+    const read = await client.exec(instanceId, KEEP_AWAKE_STATE_COMMAND, { timeoutMs: 30_000, onlyIfRunning: true }).catch((error: unknown) => {
       logger.warn?.("cloud.lane_keep_awake_read_failed", { instanceId, error: getErrorMessage(error) });
       return null;
     });

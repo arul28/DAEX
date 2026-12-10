@@ -673,8 +673,8 @@ describe("cross-scope chat wakes", () => {
     expect(handedToQueue[0]!.parentChatSessionId).toBe("parent-c");
     // Peer notices are never handed to the waking cloud queue.
     expect(handedToQueue.some((entry) => (entry.payload as { wake?: { childSessionId?: string } }).wake?.childSessionId === "child-peer")).toBe(false);
-    // Remaining non-cloud target still schedules a rest wake so it doesn't silently drop after 24 h asleep.
-    expect(outboxRestWakeAfterMs({ nextRetryAt: service.nextRemoteRetryAt(), onMac: false, now: 1_000_000 })).toBe(5 * 60_000);
+    // Remaining non-cloud target does not schedule a polling self-wake on a resting cloud box.
+    expect(outboxRestWakeAfterMs({ nextRetryAt: service.nextRemoteRetryAt(), onMac: false, now: 1_000_000 })).toBeNull();
 
     // Receiving cloud computer drains `origin: "wake"` via `cloudChatMessageQueue` into `acceptRemoteWake`.
     const queueHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-wake-queue-"));

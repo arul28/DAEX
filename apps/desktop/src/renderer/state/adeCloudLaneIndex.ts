@@ -173,6 +173,17 @@ export function isForgottenAdeCloudComputer(machine: { hostname?: string | null;
   return (host !== "" && forgotten.has(host)) || (key !== "" && forgotten.has(key));
 }
 
+/** Whether a machine key refers to a DAEX Cloud computer that is currently resting (asleep/stopped/offline). */
+export function isRestingAdeCloudMachine(machineKey: string | null | undefined, offline: boolean): boolean {
+  const key = machineKey?.trim();
+  if (!key) return false;
+  const cloudLane = adeCloudLaneComputerForMachine({ machineKey: key });
+  return Boolean(
+    (cloudLane && cloudLane.state !== "running")
+    || (offline && isAdeCloudComputer({ machineKey: key })),
+  );
+}
+
 /**
  * Drops one lane computer at once, after this window freed or deleted it, so a
  * chat's chip and the machine lists stop naming it before the next read.

@@ -99,7 +99,12 @@ export type CloudChatQueueDeps = {
    */
   acceptRemoteWake?: (payload: unknown) => Promise<ExternalWakeDeliveryResult>;
   /** Holds the computer awake for one named step, up to `ttlMs`. */
-  holdFor?: <T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>;
+  holdFor?: <T>(
+    reason: string,
+    ttlMs: number,
+    run: () => Promise<T>,
+    options?: { noteUse?: boolean | ((result: T) => boolean) },
+  ) => Promise<T>;
   sleep?: (ms: number) => Promise<void>;
   /** The clock a queued wake's give-up time is read against. */
   now?: () => number;
@@ -482,8 +487,11 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
       let result: CloudChatQueueDrainResult;
       do {
         again = false;
-        // Held awake through the round; a sign-in wait holds on its own.
-        result = await holdFor("chat_messages", 10 * 60_000, () => round(reason));
+        // Held awake through the round; only count as use when messages were
+        // actually present, so empty start/wake/retry drains never reset idle.
+        result = await holdFor("chat_messages", 10 * 60_000, () => round(reason), {
+          noteUse: (outcome) => outcome.listed > 0,
+        });
       } while (again);
       return result;
     })().finally(() => {

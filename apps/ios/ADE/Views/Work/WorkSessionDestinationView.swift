@@ -2811,7 +2811,8 @@ struct WorkSessionDestinationView: View {
          AccountService.shared.phase == .signedIn,
          syncService.connectionState != .connecting,
          let ownerKey = syncService.navigationMachineKey(rawMachineKey: nil, sessionId: sessionId),
-         !syncService.accountMachineIsFocused(ownerKey) {
+         !syncService.accountMachineIsFocused(ownerKey),
+         !syncService.isCloudMachineResting(accountMachineKey: ownerKey) {
         ownerResolved = true
         _ = await syncService.ensureAccountMachineForNavigation(ownerKey, sessionId: sessionId)
         if Task.isCancelled { return }
