@@ -119,7 +119,7 @@ describe("a computer's bots scope", () => {
     expect(createRuntime).toHaveBeenCalledTimes(1);
   });
 
-  it("purges a deleted scout's cto_copy and archive chunks from the vault without touching other scouts", () => {
+  it("purges a deleted scout's cto_copy and archive chunks from the vault without touching other scouts", async () => {
     const items = [
       { scope: "all", kind: "cto_copy", key: `bot.${DELETED}`, revision: "1", deleted: false },
       { scope: "all", kind: "cto_copy", key: `bot.${DELETED}.archive`, revision: "2", deleted: false },
@@ -128,8 +128,8 @@ describe("a computer's bots scope", () => {
       { scope: "all", kind: "cto_copy", key: "about-you", revision: "5", deleted: false },
     ];
     const tryRemove = vi.fn(() => "queued" as const);
-    const sync = vi.fn(async () => "ready");
-    const result = purgeBotVaultCopy(
+    const sync = vi.fn(async () => "ready" as const);
+    const result = await purgeBotVaultCopy(
       { list: () => items, tryRemove, sync } as never,
       botCopyRef({ id: DELETED, kind: "bot" }, null),
     );
@@ -139,6 +139,14 @@ describe("a computer's bots scope", () => {
       ["all", "cto_copy", `bot.${DELETED}.archive`],
       ["all", "cto_copy", `bot.${DELETED}.archive:abc`],
     ]);
-    expect(sync).toHaveBeenCalledTimes(1);
+    // Pulls latest state before listing and pushes the queued removals afterward.
+    expect(sync).toHaveBeenCalledTimes(2);
+
+    // Offline/unavailable pull must not mark cleanup complete so a later pull retries.
+    const offline = await purgeBotVaultCopy(
+      { list: () => [], tryRemove: vi.fn(), sync: vi.fn(async () => "unavailable" as const) } as never,
+      botCopyRef({ id: DELETED, kind: "bot" }, null),
+    );
+    expect(offline).toEqual({ removed: 0, ok: false });
   });
 });

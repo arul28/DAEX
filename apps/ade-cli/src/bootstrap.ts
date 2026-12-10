@@ -4435,7 +4435,7 @@ export async function createAdeRuntime(args: {
               });
             if (accountVaultStore) {
               for (const scope of resolvedProjectCtoScopes()) {
-                const vaultResult = purgeBotVaultCopy(accountVaultStore, ctoCopyRefForScope(scope), logger);
+                const vaultResult = await purgeBotVaultCopy(accountVaultStore, ctoCopyRefForScope(scope), logger);
                 if (!vaultResult.ok) complete = false;
               }
             }

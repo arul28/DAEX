@@ -72,15 +72,20 @@ const errorText = (error: unknown): string => (error instanceof Error ? error.me
  * index/chunk entries from the account vault. Idempotent and safe when the
  * vault is unavailable or already tombstoned.
  */
-export function purgeBotVaultCopy(
+export async function purgeBotVaultCopy(
   vault: Pick<AccountVaultStore, "list" | "tryRemove" | "sync"> | null | undefined,
   ref: BotCopyRef | null | undefined,
   logger?: Pick<Logger, "warn"> | null,
-): { removed: number; ok: boolean } {
+): Promise<{ removed: number; ok: boolean }> {
   if (!vault || !ref) return { removed: 0, ok: false };
   let removed = 0;
   let ok = true;
   try {
+    // Pull latest vault state first so copies/archive chunks uploaded from
+    // another computer right before deletion are visible before declaring
+    // cleanup complete.
+    const pull = await vault.sync();
+    if (pull !== "ready") ok = false;
     for (const item of vault.list(ref.scope)) {
       if (item.deleted || item.kind !== ref.kind) continue;
       if (item.key !== ref.key && item.key !== ref.archiveIndexKey && !item.key.startsWith(ref.archiveChunkPrefix)) continue;
@@ -89,9 +94,8 @@ export function purgeBotVaultCopy(
       else ok = false;
     }
     if (removed > 0) {
-      void vault.sync().catch((error: unknown) => {
-        logger?.warn("bots.vault_purge_sync_failed", { scope: ref.scope, key: ref.key, error: errorText(error) });
-      });
+      const push = await vault.sync();
+      if (push !== "ready") ok = false;
     }
   } catch (error) {
     ok = false;
@@ -306,7 +310,7 @@ export class BotsScope implements BotsScopeHandle {
       const vault = this.options.accountStores()?.vault ?? null;
       const vaultPurgeOk = !botId.startsWith("bot_")
         || !vault
-        || purgeBotVaultCopy(vault, botCopyRef({ id: botId, kind: "bot" }, null), this.options.logger).ok;
+        || (await purgeBotVaultCopy(vault, botCopyRef({ id: botId, kind: "bot" }, null), this.options.logger)).ok;
       if (complete && foldersGone && vaultPurgeOk) {
         this.purged.add(botId);
         this.options.logger.info("bots.scope_purged", { botId, chats });
