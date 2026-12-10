@@ -2177,7 +2177,8 @@ written after, since the notice is the dedupe anchor.
   `external-chats.json` are shared by every brain on the home. Each write
   merges the file first under a `<file>.lock` (`withSyncFileLock`, strict: a
   lock it can't take, or a file it can't read, leaves the file as it is and the
-  save reports failure). A wake no record here accepts reads the first two
+  save reports failure). One that reads but does not parse is kept as
+  `<file>.corrupt-<ms>` and this brain's records are written fresh. A wake no record here accepts reads the first two
   again; an `external-chats.json` lookup that misses reads it again at most
   every 5 s, and a deleted copy's route whenever the file changed.
 - **Changing the parent:** `chat.setParent` (`daex chat set-parent <session>
@@ -2237,7 +2238,8 @@ is rejected. An `agentRelay` message reaches the model with one line naming the
 sending agent and chat (`agentRelaySenderNote`, `chat/agentRelayNote.ts`);
 slash commands get no note. The transcript never shows that note: it strips
 the note (`withoutMessageSourceNote`, `shared/messageSourceNote.ts`, only on
-a message whose metadata names another sender: `hasMessageSource`) and
+a message whose metadata names another sender, or one DAEX passed on to a
+moved chat, whose note travels in its text: `hasMessageSource`) and
 names the sender on the message's own row from the metadata instead (see the scouts
 doc, "Handoff rows and who sent a message"). `messageClearsAttentionMarkers(metadata)` is the one
 predicate for whether a send clears attention markers. iOS mirrors the key list

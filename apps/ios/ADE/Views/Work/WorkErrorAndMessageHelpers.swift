@@ -313,9 +313,13 @@ struct WorkChatMessageFold {
       // read; the person sees the sender on the row (desktop `foldedMessage`).
       // Only a message the host marked as another sender's has one, so a
       // person's own text that starts the same way stays whole.
+      // A message passed on to a chat that moved to another machine carries
+      // its sender's note in the text (desktop `hasMessageSource`).
       let fromSender = envelope.userMessageProvenance != nil
         || envelope.userMessageBotAuthor != nil
         || envelope.userMessageSentThroughMcp
+        || envelope.userMessageAdeReason == "chat_wait"
+        || envelope.userMessageAdeReason == "automation_message"
       let text = fromSender ? workWithoutMessageSourceNote(rawText) : rawText
       previousEnvelopeWasAssistantText = false
       // Queued steers render as inline cards above the composer and do not end an in-flight turn.

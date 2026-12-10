@@ -381,13 +381,6 @@ export async function writeFileAtomicAsync(
 }
 
 /**
- * Create `filePath` with `data` only if it does not exist, never exposing a
- * partial file: the bytes go to a sibling temp file, and a hard link puts it in
- * place (EEXIST when the name is taken). A filesystem without hard links (FAT,
- * some network shares) falls back to an exclusive create in place; any other
- * link failure propagates.
- */
-/**
  * Moves a file that reads but no longer parses to `<file>.corrupt-<ms>` beside
  * it, so the caller can write a fresh one and nothing is deleted. Written by
  * atomic rename, such a file is damaged for good (a power loss without fsync,
@@ -404,6 +397,13 @@ export function setAsideCorruptFile(filePath: string, nowMs: number = Date.now()
   }
 }
 
+/**
+ * Create `filePath` with `data` only if it does not exist, never exposing a
+ * partial file: the bytes go to a sibling temp file, and a hard link puts it in
+ * place (EEXIST when the name is taken). A filesystem without hard links (FAT,
+ * some network shares) falls back to an exclusive create in place; any other
+ * link failure propagates.
+ */
 export function createFileExclusive(
   filePath: string,
   data: string | Buffer,

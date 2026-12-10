@@ -513,7 +513,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   const forgetEntry = (key: string): void => {
     outbox = outbox.filter((candidate) => candidate.key !== key);
   };
-  /** Over the cap, the oldest entries no caller still holds a copy of go first; a durable one never. */
+  /** Over the cap, the oldest non-durable entries go first; a durable one (its caller let go of its copy) never. */
   const trimOutbox = (): void => {
     while (outbox.length > MAX_OUTBOX) {
       const index = outbox.findIndex((entry) => !entry.durable);
@@ -532,23 +532,26 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    * it, logged) and counts as empty, so this brain's records are written
    * fresh: left in place, it would refuse every brain's save for good.
    */
-  const sharedRecordsOnDisk = (filePath: string, label: string): unknown[] | null => {
+  const sharedRecordsOnDisk = (filePath: string, label: string, setAside: boolean): unknown[] | null => {
     const onDisk = readSharedJsonArray(filePath);
     if (onDisk === "unreadable") return null;
     if (onDisk !== "corrupt") return onDisk;
+    // Only under the file's lock (a save): read without it, another brain may
+    // have just written the file fresh, and this one would move that aside.
+    if (!setAside) return null;
     const aside = setAsideCorruptFile(filePath, now());
     logger?.warn(`cross_scope_chats.${label}_file_corrupt`, { setAside: aside !== null });
     return aside ? [] : null;
   };
   /** False, merging nothing, when the file is there but could not be read. */
-  const mergeChildrenFromDisk = (): boolean => {
-    const onDisk = sharedRecordsOnDisk(childrenPath, "children");
+  const mergeChildrenFromDisk = (options?: { setAside?: boolean }): boolean => {
+    const onDisk = sharedRecordsOnDisk(childrenPath, "children", options?.setAside === true);
     if (!onDisk) return false;
     remoteChildren = mergeUsedRecords(remoteChildren, onDisk.flatMap((entry) => readRemoteChild(entry) ?? []), childKey, now());
     return true;
   };
-  const mergeGrantsFromDisk = (): boolean => {
-    const onDisk = sharedRecordsOnDisk(movedParentsPath, "moved_parents");
+  const mergeGrantsFromDisk = (options?: { setAside?: boolean }): boolean => {
+    const onDisk = sharedRecordsOnDisk(movedParentsPath, "moved_parents", options?.setAside === true);
     if (!onDisk) return false;
     movedParentGrants = mergeUsedRecords(movedParentGrants, onDisk.flatMap((entry) => readMovedParentGrant(entry) ?? []), grantKey, now());
     return true;
@@ -581,11 +584,11 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
   };
   const saveChildren = (): void => {
-    lockedSave(childrenPath, mergeChildrenFromDisk, () => remoteChildren, "children");
+    lockedSave(childrenPath, () => mergeChildrenFromDisk({ setAside: true }), () => remoteChildren, "children");
   };
   /** False when it was not saved (logged; `lockedSave`). */
   const saveMovedParentGrants = (): boolean =>
-    lockedSave(movedParentsPath, mergeGrantsFromDisk, () => movedParentGrants, "moved_parents");
+    lockedSave(movedParentsPath, () => mergeGrantsFromDisk({ setAside: true }), () => movedParentGrants, "moved_parents");
 
   const hasChat = (runtime: AdeRuntime, sessionId: string): boolean =>
     runtime.agentChatService?.permissionLevelOf(sessionId) != null;

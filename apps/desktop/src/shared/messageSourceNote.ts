@@ -27,7 +27,14 @@ const NOTE_PREFIXES: readonly string[] = [...Object.values(MESSAGE_SOURCE_NOTE),
 export function hasMessageSource(metadata: unknown): boolean {
   if (!metadata || typeof metadata !== "object") return false;
   const fields = metadata as Record<string, unknown>;
-  return Boolean(fields.agentRelay || fields.remoteMcp || fields.sentBy || fields.botReply);
+  if (fields.agentRelay || fields.remoteMcp || fields.sentBy || fields.botReply) return true;
+  // A message DAEX passed on to a chat that moved to another machine carries
+  // its sender's note in the text, since the metadata naming them stayed on
+  // the copy it left.
+  const continuation = fields.hostContinuation && typeof fields.hostContinuation === "object"
+    ? fields.hostContinuation as Record<string, unknown>
+    : null;
+  return continuation?.reason === "chat_wait" || continuation?.reason === "automation_message";
 }
 
 /**
