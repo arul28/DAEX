@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const { ipcHandlers, ipcListeners, removedChannels, removedListeners, windowPlans } = vi.hoisted(() => ({
@@ -109,6 +110,8 @@ import {
 import {
   executeElectronOriginStorageTransfer,
   hasLegacyOriginStorageOnDisk,
+  ORIGIN_MIGRATE_STAGED_PAGE_PREFIX,
+  originMigrationAttemptsPath,
   originMigrationMarkerPath,
   readOriginMigrationAttempts,
   readOriginMigrationMarker,
@@ -122,6 +125,19 @@ function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+const ORIGIN_MIGRATE_HTML = "<!doctype html><title>DAEX Storage Migration</title>";
+
+/** A renderer root holding the bundled export page, like `dist/renderer` in `app.asar`. */
+function makeRendererRoot(): string {
+  const dir = makeTempDir("daex-origin-renderer-");
+  fs.writeFileSync(path.join(dir, "origin-migrate.html"), ORIGIN_MIGRATE_HTML);
+  return dir;
+}
+
+function stagedPages(userDataDir: string): string[] {
+  return fs.readdirSync(userDataDir).filter((name) => name.startsWith(ORIGIN_MIGRATE_STAGED_PAGE_PREFIX));
 }
 
 function seedLegacyUserData(userDataDir: string): { localStorageFile: string; idbFile: string } {
@@ -434,7 +450,7 @@ describe("runLegacyOriginMigration", () => {
 
     const result = await runLegacyOriginMigration({
       userDataDir,
-      rendererRoot: userDataDir,
+      rendererRoot: makeRendererRoot(),
       preloadPath: path.join(userDataDir, "originMigrate.cjs"),
       appVersion: "1.2.145",
       transferRunner,
@@ -459,6 +475,7 @@ describe("runLegacyOriginMigration", () => {
   it("leaves the done marker unwritten on failure/timeout and caps retries cleanly", async () => {
     const userDataDir = makeTempDir("daex-origin-migrate-fail-");
     const { localStorageFile } = seedLegacyUserData(userDataDir);
+    const rendererRoot = makeRendererRoot();
 
     const timeoutError = Object.assign(new Error("timed out"), { timedOut: true });
     const failingRunner = vi.fn()
@@ -468,7 +485,7 @@ describe("runLegacyOriginMigration", () => {
 
     const r1 = await runLegacyOriginMigration({
       userDataDir,
-      rendererRoot: userDataDir,
+      rendererRoot,
       preloadPath: path.join(userDataDir, "originMigrate.cjs"),
       appVersion: "1.2.145",
       maxAttempts: 3,
@@ -480,7 +497,7 @@ describe("runLegacyOriginMigration", () => {
 
     const r2 = await runLegacyOriginMigration({
       userDataDir,
-      rendererRoot: userDataDir,
+      rendererRoot,
       preloadPath: path.join(userDataDir, "originMigrate.cjs"),
       appVersion: "1.2.145",
       maxAttempts: 3,
@@ -492,7 +509,7 @@ describe("runLegacyOriginMigration", () => {
 
     const r3 = await runLegacyOriginMigration({
       userDataDir,
-      rendererRoot: userDataDir,
+      rendererRoot,
       preloadPath: path.join(userDataDir, "originMigrate.cjs"),
       appVersion: "1.2.145",
       maxAttempts: 3,
@@ -505,7 +522,7 @@ describe("runLegacyOriginMigration", () => {
     // 4th launch stops retrying immediately so startup never hangs forever.
     const r4 = await runLegacyOriginMigration({
       userDataDir,
-      rendererRoot: userDataDir,
+      rendererRoot,
       preloadPath: path.join(userDataDir, "originMigrate.cjs"),
       appVersion: "1.2.145",
       maxAttempts: 3,
@@ -523,7 +540,7 @@ describe("runLegacyOriginMigration", () => {
     }));
     const r5 = await runLegacyOriginMigration({
       userDataDir,
-      rendererRoot: userDataDir,
+      rendererRoot,
       preloadPath: path.join(userDataDir, "originMigrate.cjs"),
       appVersion: "1.2.145",
       maxAttempts: 3,
@@ -533,6 +550,107 @@ describe("runLegacyOriginMigration", () => {
     expect(r5.outcome).toBe("migrated");
     expect(recoveryRunner).toHaveBeenCalledTimes(1);
     expect(readOriginMigrationMarker(userDataDir)?.status).toBe("migrated");
+  });
+
+  it("exports from a real-file copy of the bundled page in userData, sweeps stale copies, and removes its copy on success and failure", async () => {
+    // A fused build (`GrantFileProtocolExtraPrivileges: false`) cannot load a
+    // `file://` URL inside `app.asar` (`ERR_FILE_NOT_FOUND`), so the export page
+    // must be a real file outside the renderer root.
+    const userDataDir = makeTempDir("daex-origin-staged-");
+    seedLegacyUserData(userDataDir);
+    const rendererRoot = makeRendererRoot();
+    const stale = path.join(userDataDir, `${ORIGIN_MIGRATE_STAGED_PAGE_PREFIX}deadbeefdeadbeef.html`);
+    fs.writeFileSync(stale, "left by a crashed run");
+
+    const seen: Array<{ url: string; html: string; staleExists: boolean; mode: number }> = [];
+    const inspectStagedPage = (legacyPageUrl: string) => {
+      const filePath = fileURLToPath(legacyPageUrl);
+      expect(path.dirname(filePath)).toBe(userDataDir);
+      seen.push({
+        url: legacyPageUrl,
+        html: fs.readFileSync(filePath, "utf8"),
+        staleExists: fs.existsSync(stale),
+        mode: fs.statSync(filePath).mode & 0o777,
+      });
+    };
+
+    const failing = await runLegacyOriginMigration({
+      userDataDir,
+      rendererRoot,
+      preloadPath: path.join(userDataDir, "originMigrate.cjs"),
+      appVersion: "1.2.145",
+      transferRunner: async ({ legacyPageUrl }) => {
+        inspectStagedPage(legacyPageUrl);
+        throw new Error("export failed");
+      },
+    });
+    expect(failing.outcome).toBe("failed");
+    expect(stagedPages(userDataDir)).toEqual([]);
+
+    const ok = await runLegacyOriginMigration({
+      userDataDir,
+      rendererRoot,
+      preloadPath: path.join(userDataDir, "originMigrate.cjs"),
+      appVersion: "1.2.145",
+      transferRunner: async ({ legacyPageUrl }) => {
+        inspectStagedPage(legacyPageUrl);
+        return { localStorageKeys: 1, indexedDbDatabases: 0, indexedDbRecords: 0 };
+      },
+    });
+    expect(ok.outcome).toBe("migrated");
+    expect(stagedPages(userDataDir)).toEqual([]);
+
+    expect(seen).toHaveLength(2);
+    expect(seen[0]!.url).not.toBe(seen[1]!.url);
+    for (const run of seen) {
+      expect(run.url.startsWith("file://")).toBe(true);
+      expect(run.html).toBe(ORIGIN_MIGRATE_HTML);
+      expect(run.staleExists).toBe(false);
+      if (process.platform !== "win32") expect(run.mode).toBe(0o600);
+    }
+  });
+
+  it("fails as a counted attempt, without a transfer or a leftover copy, when the bundled page cannot be staged", async () => {
+    const userDataDir = makeTempDir("daex-origin-stage-fail-");
+    seedLegacyUserData(userDataDir);
+    const transferRunner = vi.fn();
+
+    const result = await runLegacyOriginMigration({
+      userDataDir,
+      rendererRoot: makeTempDir("daex-origin-renderer-empty-"),
+      preloadPath: path.join(userDataDir, "originMigrate.cjs"),
+      appVersion: "1.2.145",
+      transferRunner,
+    });
+
+    expect(result).toEqual({ outcome: "failed", attempts: 1, errorKind: "OriginMigrationPageStageError" });
+    expect(transferRunner).not.toHaveBeenCalled();
+    expect(readOriginMigrationMarker(userDataDir)).toBeNull();
+    expect(stagedPages(userDataDir)).toEqual([]);
+  });
+
+  it("gives profiles capped by the beta.4 schema-1 attempt counter a fresh retry budget", async () => {
+    const userDataDir = makeTempDir("daex-origin-beta4-cap-");
+    seedLegacyUserData(userDataDir);
+    fs.writeFileSync(
+      originMigrationAttemptsPath(userDataDir),
+      JSON.stringify({ schema: 1, attempts: 3, lastAttemptAt: "2026-12-09T10:00:00.000Z", lastOutcome: "failed" }),
+    );
+    expect(readOriginMigrationAttempts(userDataDir)).toBeNull();
+
+    const failingRunner = vi.fn().mockRejectedValue(new Error("export failed"));
+    const retried = await runLegacyOriginMigration({
+      userDataDir,
+      rendererRoot: makeRendererRoot(),
+      preloadPath: path.join(userDataDir, "originMigrate.cjs"),
+      appVersion: "1.2.145",
+      maxAttempts: 3,
+      transferRunner: failingRunner,
+    });
+
+    expect(failingRunner).toHaveBeenCalledTimes(1);
+    expect(retried).toMatchObject({ outcome: "failed", attempts: 1 });
+    expect(readOriginMigrationAttempts(userDataDir)).toMatchObject({ schema: 2, attempts: 1, lastOutcome: "failed" });
   });
 
   it("surfaces marker_write_failed when the atomic marker cannot be persisted", async () => {

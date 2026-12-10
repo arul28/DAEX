@@ -24,6 +24,21 @@ export const DEFAULT_ORIGIN_MIGRATION_TIMEOUT_MS = 15_000;
 /** Hard wall-clock cap for actively streaming large profiles (scales on retry). */
 export const DEFAULT_ORIGIN_MIGRATION_MAX_TOTAL_MS = 60_000;
 export const MAX_ORIGIN_MIGRATION_ATTEMPTS = 3;
+/**
+ * Schema of `daex-ui-origin-migration-attempts.json`. Schema 1 counted the
+ * v1.2.144-beta.4 runs that could never load the export page from inside the
+ * fused `app.asar`; those records are superseded, so every such profile gets a
+ * fresh set of `MAX_ORIGIN_MIGRATION_ATTEMPTS` with the fixed export page.
+ */
+export const ORIGIN_MIGRATION_ATTEMPTS_SCHEMA = 2;
+/**
+ * Name prefix of the short-lived real-file copy of `origin-migrate.html` in
+ * `userData`. A fused build (`GrantFileProtocolExtraPrivileges: false`) can
+ * not load a `file://` URL inside `app.asar` (`ERR_FILE_NOT_FOUND`), but it
+ * loads a real file, and every `file://` URL shares the one legacy origin.
+ */
+export const ORIGIN_MIGRATE_STAGED_PAGE_PREFIX = ".daex-origin-migrate-";
+const ORIGIN_MIGRATE_STAGED_PAGE_SUFFIX = ".html";
 
 let activeOriginMigrationCount = 0;
 
@@ -53,7 +68,7 @@ export type OriginMigrationMarker = {
 };
 
 export type OriginMigrationAttemptsRecord = {
-  schema: 1;
+  schema: typeof ORIGIN_MIGRATION_ATTEMPTS_SCHEMA;
   attempts: number;
   lastAttemptAt: string;
   lastOutcome: "failed" | "timed_out";
@@ -159,16 +174,17 @@ export function writeOriginMigrationMarkerAtomic(
 export function readOriginMigrationAttempts(userDataDir: string): OriginMigrationAttemptsRecord | null {
   try {
     const raw = fs.readFileSync(originMigrationAttemptsPath(userDataDir), "utf8");
-    const parsed = JSON.parse(raw) as Partial<OriginMigrationAttemptsRecord>;
+    const parsed = JSON.parse(raw) as { schema?: unknown } & Partial<Omit<OriginMigrationAttemptsRecord, "schema">>;
+    // Older schemas (beta.4's unloadable export page) are superseded: no record.
     if (
       parsed
-      && parsed.schema === 1
+      && parsed.schema === ORIGIN_MIGRATION_ATTEMPTS_SCHEMA
       && typeof parsed.attempts === "number"
       && Number.isFinite(parsed.attempts)
       && parsed.attempts >= 0
     ) {
       return {
-        schema: 1,
+        schema: ORIGIN_MIGRATION_ATTEMPTS_SCHEMA,
         attempts: Math.floor(parsed.attempts),
         lastAttemptAt: typeof parsed.lastAttemptAt === "string" ? parsed.lastAttemptAt : "",
         lastOutcome: parsed.lastOutcome === "timed_out" ? "timed_out" : "failed",
@@ -187,7 +203,7 @@ export function recordOriginMigrationFailureAttempt(
 ): OriginMigrationAttemptsRecord {
   const existing = readOriginMigrationAttempts(userDataDir);
   const next: OriginMigrationAttemptsRecord = {
-    schema: 1,
+    schema: ORIGIN_MIGRATION_ATTEMPTS_SCHEMA,
     attempts: (existing?.attempts ?? 0) + 1,
     lastAttemptAt: nowIso,
     lastOutcome: outcome,
@@ -202,6 +218,96 @@ export function clearOriginMigrationAttempts(userDataDir: string): void {
   } catch {
     // Best-effort cleanup of retry counter after successful migration.
   }
+}
+
+class OriginMigrationPageStageError extends Error {
+  constructor(code: string) {
+    // Only the errno code: the message never carries a user path.
+    super(`Origin migration export page staging failed (${code})`);
+    this.name = "OriginMigrationPageStageError";
+  }
+}
+
+function errnoCode(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  return typeof code === "string" && code ? code : "unknown";
+}
+
+function isStagedOriginMigratePageName(name: string): boolean {
+  return name.startsWith(ORIGIN_MIGRATE_STAGED_PAGE_PREFIX) && name.endsWith(ORIGIN_MIGRATE_STAGED_PAGE_SUFFIX);
+}
+
+function reportStagedPageCleanupFailure(
+  error: unknown,
+  logger: Pick<Logger, "info" | "warn"> | undefined,
+): void {
+  const code = errnoCode(error);
+  logger?.warn("ui_protocol.origin_migration_page_cleanup_failed", { code });
+  captureProblem("Origin migration staged export page cleanup failed", {
+    level: "warning",
+    tags: { area: "ui_protocol", step: "origin_migration_page_cleanup", code },
+    fingerprint: ["ui_protocol", "origin_migration_page_cleanup_failed"],
+  });
+}
+
+function removeStagedOriginMigratePage(
+  filePath: string,
+  logger: Pick<Logger, "info" | "warn"> | undefined,
+): void {
+  try {
+    // `recursive` enables `maxRetries`, which rides out a short Windows lock
+    // while the destroyed export renderer still holds the file.
+    fs.rmSync(filePath, { force: true, recursive: true, maxRetries: 3, retryDelay: 50 });
+  } catch (error) {
+    reportStagedPageCleanupFailure(error, logger);
+  }
+}
+
+/**
+ * Removes `.daex-origin-migrate-*.html` copies left in `userData` by a run that
+ * crashed or was killed before its own cleanup. Never throws.
+ */
+export function removeStaleStagedOriginMigratePages(
+  userDataDir: string,
+  logger?: Pick<Logger, "info" | "warn">,
+): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(userDataDir);
+  } catch (error) {
+    if (!isMissingPathError(error)) reportStagedPageCleanupFailure(error, logger);
+    return;
+  }
+  for (const name of names) {
+    if (isStagedOriginMigratePageName(name)) {
+      removeStagedOriginMigratePage(path.join(userDataDir, name), logger);
+    }
+  }
+}
+
+/**
+ * Copies the bundled `origin-migrate.html` (Node's `fs` reads it through
+ * `app.asar`) to a new owner-only real file in `userData`, and returns its path.
+ */
+export function stageOriginMigratePage(args: { rendererRoot: string; userDataDir: string }): string {
+  const sourcePath = path.join(args.rendererRoot, "origin-migrate.html");
+  const stagedPath = path.join(
+    args.userDataDir,
+    `${ORIGIN_MIGRATE_STAGED_PAGE_PREFIX}${crypto.randomBytes(8).toString("hex")}${ORIGIN_MIGRATE_STAGED_PAGE_SUFFIX}`,
+  );
+  try {
+    const html = fs.readFileSync(sourcePath);
+    fs.mkdirSync(args.userDataDir, { recursive: true });
+    fs.writeFileSync(stagedPath, html, { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    try {
+      fs.rmSync(stagedPath, { force: true });
+    } catch {
+      // A partial copy is swept by the next run's stale-page cleanup.
+    }
+    throw new OriginMigrationPageStageError(errnoCode(error));
+  }
+  return stagedPath;
 }
 
 export type LegacyOriginStoragePresence = "present" | "absent" | "unknown";
@@ -294,7 +400,7 @@ function createMigrationHiddenWindow(args: {
   // treats `file://` pages as an opaque ("null") origin under `webSecurity: true`,
   // causing `window.localStorage` to throw `SecurityError` during one-time legacy
   // export. Disable `webSecurity` strictly on the short-lived, hidden, sandboxed
-  // `file://.../origin-migrate.html` export window (static HTML with
+  // `file://` export window (the staged real-file copy of `origin-migrate.html`, with
   // `Content-Security-Policy: default-src 'none'`, navigation locked to
   // `allowedUrl`, popups and webviews denied) so it can read legacy `file://`
   // `localStorage` + IndexedDB; keep `webSecurity: true` for `daex-ui://app/`.
@@ -341,8 +447,8 @@ function destroyWindowSafely(win: BrowserWindow | null): void {
 }
 
 /**
- * Default Electron implementation: runs a hidden sandboxed window on
- * `file:///.../origin-migrate.html` to export `localStorage` + IndexedDB over
+ * Default Electron implementation: runs a hidden sandboxed window on the
+ * staged real-file `file:///<userData>/.daex-origin-migrate-<id>.html` to export `localStorage` + IndexedDB over
  * ephemeral `webContents.id`-scoped IPC channels, closes it, then opens a hidden
  * sandboxed window on `daex-ui://app/origin-migrate.html` to import and verify
  * every entry before returning.
@@ -729,8 +835,6 @@ export async function runLegacyOriginMigration(
     return { outcome: "fresh_profile", marker };
   }
 
-  const legacyPagePath = path.join(options.rendererRoot, "origin-migrate.html");
-  const legacyPageUrl = pathToFileURL(legacyPagePath).toString();
   const transferRunner = options.transferRunner ?? executeElectronOriginStorageTransfer;
 
   // Scale both stall and hard-total budgets on retry attempts so large profiles
@@ -740,9 +844,15 @@ export async function runLegacyOriginMigration(
   const effectiveMaxTotalMs = Math.max(effectiveTimeoutMs * 2, DEFAULT_ORIGIN_MIGRATION_MAX_TOTAL_MS * retryScale);
 
   activeOriginMigrationCount += 1;
+  let stagedPagePath: string | null = null;
   try {
+    removeStaleStagedOriginMigratePages(options.userDataDir, options.logger);
+    stagedPagePath = stageOriginMigratePage({
+      rendererRoot: options.rendererRoot,
+      userDataDir: options.userDataDir,
+    });
     const stats = await transferRunner({
-      legacyPageUrl,
+      legacyPageUrl: pathToFileURL(stagedPagePath).toString(),
       targetPageUrl: DAEX_UI_ORIGIN_MIGRATE_URL,
       preloadPath: options.preloadPath,
       timeoutMs: effectiveTimeoutMs,
@@ -787,6 +897,7 @@ export async function runLegacyOriginMigration(
       error instanceof OriginMigrationTimeoutError
       || (error instanceof Error && (error as { timedOut?: boolean }).timedOut === true);
     const outcome: "timed_out" | "failed" = isTimeout ? "timed_out" : "failed";
+    const isPageStageError = error instanceof OriginMigrationPageStageError;
     let attempts = (previousAttempts?.attempts ?? 0) + 1;
     try {
       const recorded = recordOriginMigrationFailureAttempt(options.userDataDir, outcome, now().toISOString());
@@ -816,8 +927,8 @@ export async function runLegacyOriginMigration(
     captureError(error, {
       handled: true,
       level: "warning",
-      tags: { area: "ui_protocol", step: "origin_migration", outcome },
-      fingerprint: ["ui_protocol", "origin_migration_failed"],
+      tags: { area: "ui_protocol", step: isPageStageError ? "origin_migration_page_stage" : "origin_migration", outcome },
+      fingerprint: ["ui_protocol", isPageStageError ? "origin_migration_page_stage_failed" : "origin_migration_failed"],
       extra: { outcome, attempts, maxAttempts },
     });
 
@@ -830,6 +941,7 @@ export async function runLegacyOriginMigration(
       errorKind: error instanceof Error ? error.name : "Error",
     };
   } finally {
+    if (stagedPagePath) removeStagedOriginMigratePage(stagedPagePath, options.logger);
     // Allow any queued `window-all-closed` event from destroying the hidden
     // migration windows to fire before releasing the guard on Windows/Linux.
     await new Promise<void>((resolve) => setImmediate(resolve));

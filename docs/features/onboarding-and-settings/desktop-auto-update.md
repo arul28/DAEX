@@ -220,7 +220,7 @@ Beta is an update track of the normal install, not a separate app: same
     `EnableNodeCliInspectArguments: false`, and
     `GrantFileProtocolExtraPrivileges: false` (locked down globally now that
     `daex-ui://app/` is live; `legacyOriginMigration.ts`'s short-lived, hidden,
-    sandboxed `file://.../origin-migrate.html` export window — static HTML with
+    sandboxed `file://` export window — static HTML with
     `Content-Security-Policy: default-src 'none'` — uses `webSecurity: false`
     solely for one-time legacy `localStorage`/IndexedDB export while the
     `daex-ui://app/` import window and every other window keep
@@ -281,7 +281,16 @@ Beta is an update track of the normal install, not a separate app: same
   and binary payloads via `originStorageCodec.ts`) over ephemeral
   `webContents.id`-scoped IPC channels, writing `<userData>/daex-ui-origin-migrated.json`
   atomically only after verification (and fast-skipping fresh profiles with no
-  legacy storage). After React mounts without hitting `RendererErrorBoundary`,
+  legacy storage). The fused shell can not load a `file://` URL inside
+  `app.asar` (`ERR_FILE_NOT_FOUND`), so the export window loads an owner-only
+  real-file copy of `origin-migrate.html` at
+  `<userData>/.daex-origin-migrate-<id>.html` (every `file://` URL shares the one
+  legacy origin). The run removes its copy and sweeps copies that a crashed run
+  left. The import never overwrites a `daex-ui://app/` key or record that
+  already exists. Failed runs count in
+  `<userData>/daex-ui-origin-migration-attempts.json` (schema 2, three
+  attempts); v1.2.144-beta.4 wrote schema 1 records for its unloadable export
+  page, and those no longer count, so each such profile retries. After React mounts without hitting `RendererErrorBoundary`,
   `rendererBoot.tsx` sends one trusted `daex:layer-healthy` IPC round-trip so
   the boot shim (`__daexBoot?.markHealthy?.()`) and crash referee confirm the UI
   actually rendered.
