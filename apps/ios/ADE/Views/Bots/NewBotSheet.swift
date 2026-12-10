@@ -61,12 +61,12 @@ struct NewBotSheet: View {
     return homes.first { !$0.isCloud } ?? homes.first { $0.refusal == nil }
   }
 
-  /// The picked project's main scout; a project left with none gets this one unless the person says no.
+  /// The picked project's main scout; a project without one yet gets this one unless the person says no.
   private var projectMain: (scout: BotSummary?, none: Bool) {
     guard let scope = BotRegistry.accountRepoScopeKey(projects.first { $0.id == projectId }?.origin) else { return (nil, false) }
     return BotRegistry.mainScout(ofProject: scope, in: store.registry)
   }
-  private var isMain: Bool { pickedMain ?? projectMain.none }
+  private var isMain: Bool { pickedMain ?? (store.loaded && projectMain.scout == nil) }
 
   /// The pick for the home picked now, if any.
   private var brain: (modelId: String, provider: String, reasoningEffort: String?)? {

@@ -13,9 +13,8 @@ import type {
 import { captureError } from "../../../shared/sentry/capture";
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import { AgentChatPane, type AgentChatPaneComposerHandle } from "../chat/AgentChatPane";
-import { StartModeSwitch } from "../work/StartModeSwitch";
+import { openWorkDraftFromScout, StartModeSwitch } from "../work/StartModeSwitch";
 import { switchStartModePage, useStartModeArrival } from "../work/startModeCarry";
-import { noteNewDraftRequested } from "../../lib/draftLaunchJobs";
 import type { ComposerMachineChipAction } from "../chat/AgentChatComposer";
 import { useChatMachineLanes } from "../chat/ChatRuntimeScope";
 import { selectActiveProjectStateKey, useAppStore } from "../../state/appStore";
@@ -26,7 +25,7 @@ import { useStableBinding } from "../../state/laneMachineRouting";
 import { usePinTargetsTab } from "../../state/crossMachineLanes";
 import { Dialog } from "../ui/dialog";
 import { TechnicalDetailsFold } from "../app/errorSurfaceKit";
-import { writeStoredProjectRoute } from "../app/projectRouteStorage";
+import { writeStoredProjectRouteForProject } from "../app/projectRouteStorage";
 import { CtoHomeChooser } from "./CtoHomeChooser";
 import { ctoHomeCandidates } from "./ctoHomeMachine";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
@@ -105,7 +104,7 @@ export function CtoPage({ active = true, warm = false }: { active?: boolean; war
   if (scout?.kind === "bot") return <MainBotRedirect scout={scout} active={active} />;
   if (scout?.kind === "cto") return <CtoThreadPage active={active} warm={warm} />;
   // Signed out or a build without account scouts: fall back to the local project CTO.
-  if (load === "unavailable") return <CtoThreadPage active={active} warm={warm} />;
+  if (load === "unavailable" || !window.ade?.bots) return <CtoThreadPage active={active} warm={warm} />;
   if (load === "ready") return <ProjectScoutSetup key={scopeKey ?? ""} active={active} ctoDeleted={ctoDeleted} />;
   // Registry still loading: never warm-mount the legacy CTO session prematurely.
   if (!active) return null;
@@ -119,8 +118,7 @@ function MainBotRedirect({ scout, active }: { scout: BotSummary; active: boolean
   const projectRootPath = useAppStore((state) => state.project?.rootPath ?? null);
   useEffect(() => {
     if (!active) return;
-    if (routeBindingKey) writeStoredProjectRoute(routeBindingKey, "/work");
-    if (projectRootPath && projectRootPath !== routeBindingKey) writeStoredProjectRoute(projectRootPath, "/work");
+    writeStoredProjectRouteForProject(routeBindingKey, projectRootPath, "/work");
     navigate(scoutRoute(scout.id), { replace: true });
   }, [active, navigate, projectRootPath, routeBindingKey, scout.id]);
   if (!active) return null;
@@ -1023,9 +1021,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
             onPickDraft={(kind) => {
               if (!scopeKey) return;
               switchStartModePage(scopeKey, "draft", pageRootRef.current, boxRef.current, () => {
-                noteNewDraftRequested(scopeKey);
-                setWorkViewState(scopeKey, (prev) => ({ ...prev, draftKind: kind, activeItemId: null, selectedItemId: null, workSidebarOpen: false, workViewMode: "list", workFocusGrid: false }));
-                navigate("/work");
+                openWorkDraftFromScout(scopeKey, kind, setWorkViewState, navigate);
               });
             }}
           />

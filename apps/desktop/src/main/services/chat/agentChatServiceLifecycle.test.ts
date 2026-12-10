@@ -1754,7 +1754,7 @@ describe("createAgentChatService", () => {
   });
 
   describe("scout cleanup, askBot child-settle hold, and mirrored child cards", () => {
-    it("deleteProjectCtoChats deletes the CTO chat, its local child chats, bound automation rules, and pending asks", async () => {
+    it("deleteProjectCtoChats deletes the CTO chat, bound automation rules, and pending asks while preserving project work chats", async () => {
       const deleteRulesBoundToChat = vi.fn(() => 1);
       const forgetSession = vi.fn();
       const { service, sessionService } = createService({
@@ -1794,9 +1794,10 @@ describe("createAgentChatService", () => {
       });
 
       const deletedCount = await service.deleteProjectCtoChats();
-      expect(deletedCount).toBe(2);
+      expect(deletedCount).toBe(1);
       expect(sessionService.get(cto.id)).toBeNull();
-      expect(sessionService.get(child.id)).toBeNull();
+      // Project work-lane chats started by the CTO belong to the project and stay intact.
+      expect(sessionService.get(child.id)).not.toBeNull();
       expect(sessionService.get(unrelated.id)).not.toBeNull();
       expect(deleteRulesBoundToChat).toHaveBeenCalledWith(cto.id);
       expect(forgetSession).toHaveBeenCalledWith(cto.id);

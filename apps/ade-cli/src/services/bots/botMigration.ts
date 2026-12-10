@@ -122,7 +122,11 @@ export async function writeProjectCtoRows(args: {
     let existing = false;
     try {
       existing = Boolean(await args.hasExistingCto());
-    } catch {
+    } catch (error) {
+      args.logger?.warn("bots.migration_existing_cto_check_failed", {
+        botId,
+        error: error instanceof Error ? error.message : String(error),
+      });
       existing = false;
     }
     if (!existing) return { outcome: "uncreated", botId };

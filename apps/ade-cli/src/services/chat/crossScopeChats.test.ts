@@ -990,11 +990,14 @@ describe("cross-scope chat wakes", () => {
       childSessionId: "child-lane-1",
       childItemId: "item-9",
     }));
+    // Still-open cards can be replayed synchronously if the parent runtime restarts.
+    expect(service.router.collectExternalChildPendingInputs?.("scout-session-1")).toHaveLength(1);
 
     await service.router.respondToExternalChildPendingInput?.({
       childProjectRoot: "/projects/a",
       childSessionId: "child-lane-1",
       childItemId: "item-9",
+      unattributed: true,
       response: {
         sessionId: "scout-session-1",
         itemId: "child_card:child-lane-1:item-9",
@@ -1008,7 +1011,17 @@ describe("cross-scope chat wakes", () => {
         itemId: "item-9",
         decision: "accept",
         responseText: "Postgres",
+        unattributed: true,
       }),
     );
+
+    service.router.mirrorChildPendingInput?.({
+      kind: "resolved",
+      parentSessionId: "scout-session-1",
+      childSessionId: "child-lane-1",
+      childItemId: "item-9",
+      resolution: "accepted",
+    });
+    expect(service.router.collectExternalChildPendingInputs?.("scout-session-1")).toEqual([]);
   });
 });

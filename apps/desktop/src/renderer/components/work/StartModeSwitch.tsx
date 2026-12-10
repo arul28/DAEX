@@ -3,7 +3,8 @@ import { Chats, Code } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import type { CtoAvatarState } from "../../../shared/types";
 import { botBadges } from "../../../shared/botRegistry";
-import { selectActiveProjectStateKey, useAppStore, type WorkDraftKind } from "../../state/appStore";
+import { selectActiveProjectStateKey, useAppStore, type WorkDraftKind, type WorkProjectViewState } from "../../state/appStore";
+import { noteNewDraftRequested } from "../../lib/draftLaunchJobs";
 import { SceneFrost } from "../../scene/SceneFrost";
 import { scoutRoute, useMainScout } from "../bots/useMainScout";
 import { CtoAvatar } from "../cto/avatar/CtoAvatar";
@@ -14,6 +15,38 @@ import { pressActivation } from "../../lib/pressActivation";
 import { slideStartModeThumb } from "./startModeThumb";
 
 export type StartMode = WorkDraftKind | "scout";
+
+/** Switches from a scout or scout-setup view back to a clean Chat/CLI draft on `/work`. */
+export function openWorkDraftFromScout(
+  scopeKey: string,
+  kind: WorkDraftKind,
+  setWorkViewState: (key: string, updater: (prev: WorkProjectViewState) => WorkProjectViewState) => void,
+  navigate: (to: string) => void,
+): void {
+  noteNewDraftRequested(scopeKey);
+  setWorkViewState(scopeKey, (prev) => ({
+    ...prev,
+    draftKind: kind,
+    activeItemId: null,
+    selectedItemId: null,
+    workSidebarOpen: false,
+    workViewMode: "list",
+    workFocusGrid: false,
+  }));
+  navigate("/work");
+}
+
+function scoutStartDescription(args: {
+  hasScout: boolean;
+  waiting: boolean;
+  isStandaloneBot: boolean;
+  name: string;
+}): string {
+  if (!args.hasScout) return `Set up a ${BRAND.BOT_NOUN} for this project.`;
+  if (args.waiting) return `${args.name} is waiting on you.`;
+  if (args.isStandaloneBot) return `Open ${args.name}.`;
+  return `Talk to ${args.name}. What you typed comes along.`;
+}
 
 /**
  * What the new-chat page starts: a chat, a CLI, or a word with the project's
@@ -32,7 +65,7 @@ export function StartModeSwitch({
   scoutState?: CtoAvatarState;
   onPickDraft: (kind: WorkDraftKind) => void;
   /** `route` is the scout's page; `hasScout` is false when opening setup for a project with no scout yet. */
-  onPickScout: (route: string, hasScout?: boolean) => void;
+  onPickScout: (route: string, hasScout: boolean) => void;
 }) {
   const { scout } = useMainScout();
   const rememberedLook = useRememberedCtoLook(useAppStore(selectActiveProjectStateKey));
@@ -88,13 +121,7 @@ export function StartModeSwitch({
       {option(
         "scout",
         name,
-        !scout
-          ? `Set up a ${BRAND.BOT_NOUN} for this project.`
-          : waiting
-            ? `${name} is waiting on you.`
-            : other
-              ? `Open ${name}.`
-              : `Talk to ${name}. What you typed comes along.`,
+        scoutStartDescription({ hasScout: Boolean(scout), waiting, isStandaloneBot: Boolean(other), name }),
         <span className="relative inline-flex shrink-0">
           <CtoAvatar look={scout?.look ?? rememberedLook} state={scoutState ?? (waiting ? "waiting" : "idle")} size={18} motion={scoutState ? "lazy" : "static"} />
           {waiting ? <span className="absolute -right-1 -top-1 ade-status-dot ade-status-dot-warning" /> : null}

@@ -77,6 +77,16 @@ export function writeStoredProjectRoute(bindingKey: string, route: string): void
   for (const listener of routeWriteListeners) listener(bindingKey, route);
 }
 
+/** Writes the remembered route under both the active binding key and raw root path when distinct. */
+export function writeStoredProjectRouteForProject(
+  bindingKey: string | null | undefined,
+  rootPath: string | null | undefined,
+  route: string,
+): void {
+  if (bindingKey) writeStoredProjectRoute(bindingKey, route);
+  if (rootPath && rootPath !== bindingKey) writeStoredProjectRoute(rootPath, route);
+}
+
 export function removeStoredProjectRoute(bindingKey: string): void {
   try {
     window.localStorage.removeItem(projectRouteStorageKey(bindingKey));

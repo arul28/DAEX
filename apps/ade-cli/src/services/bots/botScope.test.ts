@@ -129,11 +129,11 @@ describe("a computer's bots scope", () => {
     ];
     const tryRemove = vi.fn(() => "queued" as const);
     const sync = vi.fn(async () => "ready");
-    const removed = purgeBotVaultCopy(
+    const result = purgeBotVaultCopy(
       { list: () => items, tryRemove, sync } as never,
       botCopyRef({ id: DELETED, kind: "bot" }, null),
     );
-    expect(removed).toBe(3);
+    expect(result).toEqual({ removed: 3, ok: true });
     expect(tryRemove.mock.calls).toEqual([
       ["all", "cto_copy", `bot.${DELETED}`],
       ["all", "cto_copy", `bot.${DELETED}.archive`],

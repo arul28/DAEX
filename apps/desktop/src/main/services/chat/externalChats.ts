@@ -887,6 +887,28 @@ export type ExternalParentRouter = {
     response: AgentChatRespondToInputArgs;
     unattributed?: boolean;
   }): Promise<void>;
+  /**
+   * Returns live mirrored child cards currently open for `parentSessionId` from
+   * other local scopes, so a restarted parent runtime rebuilds its queue and
+   * "Needs you" badge immediately.
+   */
+  collectExternalChildPendingInputs?(parentSessionId: string): Array<{
+    parentSessionId: string;
+    childSessionId: string;
+    childProjectRoot: string;
+    childItemId: string;
+    request: PendingInputRequest;
+  }>;
+  /**
+   * Notifies a parent scout living in another local scope that a child subagent
+   * was spawned for it, so any in-flight `askBot` holds until the child finishes.
+   */
+  noteExternalChildSpawned?(args: { parentSessionId: string; childSessionId: string }): void;
+  /**
+   * Notifies a parent scout living in another local scope that a child subagent
+   * was deleted before finishing, so a held `askBot` does not stay wedged.
+   */
+  noteExternalChildSettled?(args: { parentSessionId: string; childSessionId: string }): void;
 };
 
 /**

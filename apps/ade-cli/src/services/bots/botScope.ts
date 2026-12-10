@@ -75,20 +75,29 @@ const errorText = (error: unknown): string => (error instanceof Error ? error.me
 export function purgeBotVaultCopy(
   vault: Pick<AccountVaultStore, "list" | "tryRemove" | "sync"> | null | undefined,
   ref: BotCopyRef | null | undefined,
-): number {
-  if (!vault || !ref) return 0;
+  logger?: Pick<Logger, "warn"> | null,
+): { removed: number; ok: boolean } {
+  if (!vault || !ref) return { removed: 0, ok: false };
   let removed = 0;
+  let ok = true;
   try {
     for (const item of vault.list(ref.scope)) {
       if (item.deleted || item.kind !== ref.kind) continue;
       if (item.key !== ref.key && item.key !== ref.archiveIndexKey && !item.key.startsWith(ref.archiveChunkPrefix)) continue;
-      if (vault.tryRemove(ref.scope, ref.kind, item.key) === "queued") removed += 1;
+      const result = vault.tryRemove(ref.scope, ref.kind, item.key);
+      if (result === "queued") removed += 1;
+      else ok = false;
     }
-    if (removed > 0) void vault.sync().catch(() => undefined);
-  } catch {
-    // Vault unavailable: next reconcile retries.
+    if (removed > 0) {
+      void vault.sync().catch((error: unknown) => {
+        logger?.warn("bots.vault_purge_sync_failed", { scope: ref.scope, key: ref.key, error: errorText(error) });
+      });
+    }
+  } catch (error) {
+    ok = false;
+    logger?.warn("bots.vault_purge_failed", { scope: ref.scope, key: ref.key, error: errorText(error) });
   }
-  return removed;
+  return { removed, ok };
 }
 
 export type BotsScopeOptions = {
@@ -295,10 +304,10 @@ export class BotsScope implements BotsScopeHandle {
       }
       if (foldersGone) this.foldersPurged.add(botId);
       const vault = this.options.accountStores()?.vault ?? null;
-      if (vault && botId.startsWith("bot_")) {
-        purgeBotVaultCopy(vault, botCopyRef({ id: botId, kind: "bot" }, null));
-      }
-      if (complete && foldersGone) {
+      const vaultPurgeOk = !botId.startsWith("bot_")
+        || !vault
+        || purgeBotVaultCopy(vault, botCopyRef({ id: botId, kind: "bot" }, null), this.options.logger).ok;
+      if (complete && foldersGone && vaultPurgeOk) {
         this.purged.add(botId);
         this.options.logger.info("bots.scope_purged", { botId, chats });
       }
