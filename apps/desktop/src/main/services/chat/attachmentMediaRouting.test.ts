@@ -2,14 +2,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { droidPdfDocuments } from "./attachmentMediaRouting";
+import { droidPdfDocuments, openCodeMediaFiles } from "./attachmentMediaRouting";
 import { retainedBytesForInline } from "./claudeInlineDocument";
 import { materializeWorkerPdfDocuments } from "./workerAttachmentDocuments";
 
 /**
  * Droid PDFs: the main process decides which PDFs go as native documents
  * (the chat's retained-media budget), and the worker reads them (the inline
- * limits). A PDF never silently disappears: it goes inline or as a path hint.
+ * limits). OpenCode gets file parts for what its server passes on. An
+ * attachment never silently disappears: it goes inline or as a path hint.
  */
 
 const tempDirs: string[] = [];
@@ -112,5 +113,32 @@ describe("materializeWorkerPdfDocuments", () => {
     expect(result.omittedHints[1]).toContain("inline limit");
     expect(result.omittedHints[2]).toContain(`[File attached (application/pdf): ${changed}] Not sent inline: it changed after it was checked.`);
     expect(result.failures).toEqual([]);
+  });
+});
+
+describe("openCodeMediaFiles", () => {
+  it("never hands OpenCode an audio or video file part, which its server drops: each goes as a path hint", () => {
+    const root = makeTempDir();
+    const pdf = path.join(root, "spec.pdf");
+    const image = path.join(root, "shot.png");
+    const video = path.join(root, "clip.mp4");
+    const audio = path.join(root, "voice.mp3");
+    writePdf(pdf, 1);
+    fs.writeFileSync(image, Buffer.alloc(3000, 1));
+    fs.writeFileSync(video, Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypisom"), Buffer.alloc(64)]));
+    fs.writeFileSync(audio, Buffer.concat([Buffer.from("ID3"), Buffer.alloc(64)]));
+    const attachment = (file: string) => ({ type: "file" as const, path: file, _resolvedPath: file, _rootPath: root });
+
+    // The model lists every kind (a catalog that says it reads audio and video): OpenCode still drops them.
+    const routed = openCodeMediaFiles({
+      attachments: [attachment(pdf), { ...attachment(image), type: "image" as const }, attachment(video), attachment(audio)],
+      mediaInput: ["audio", "video", "pdf"],
+      byteSize: (entry) => fs.statSync(entry._resolvedPath).size,
+    });
+
+    expect(routed.filePaths).toEqual([pdf, image]);
+    expect(routed.hints).toHaveLength(2);
+    expect(routed.hints[0]).toContain(video);
+    expect(routed.hints[1]).toContain(audio);
   });
 });

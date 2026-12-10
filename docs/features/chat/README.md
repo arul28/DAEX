@@ -1197,7 +1197,7 @@ An inline audio block also carries its path. A media file is never dropped.
 | ACP (Qwen, any agent with `promptCapabilities.audio`) | path | `audio` block | path |
 | Droid on a Claude model | native `files` document | path | path |
 | Copilot | Copilot's own file attachment | path | path |
-| OpenCode | file part when the model lists `pdf` (or OpenCode never reported its inputs) | same, for `audio` | same, for `video` |
+| OpenCode | file part when the model lists `pdf` (or OpenCode never reported its inputs) | path hint (`OPENCODE_DROPS_MEDIA`: OpenCode 2.4.3 drops audio file parts for every provider, checked 2026-12-10) | path hint (the same, for video) |
 | Muse | path | path | `media/upload` (MP4, MOV) |
 | Codex, Cursor, Pi, other ACP agents | path | path | path |
 

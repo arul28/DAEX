@@ -447,6 +447,11 @@ const REQUESTS_PER_MINUTE = {
   free_models: 50,
   /** Every account's ADE Free Models calls together (counted under `*`): under the partner's limit for DAEX. */
   free_models_all: 550,
+  /**
+   * The server's own card requests for DAEX Free Models calls Gravity refused as uncovered
+   * (`askFreeModelCoverage`), per account: one renews a chat's cover, so this only stops a loop.
+   */
+  free_models_cover: 6,
   /** A slowed account's ADE Free Models calls (`freeModelsMeter.ts`): no cards asked for in too long. */
   free_models_slowed: 2,
   /** ADE Free Models' answer and "this chat is open" notes: a few per open chat and minute. */

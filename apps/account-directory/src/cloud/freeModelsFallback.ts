@@ -6,14 +6,17 @@ import { utcDay } from "./plans";
 import { heldUnder, isCloudSettingValue, readCloudSettings, type CloudSettingValue, type CloudSettings } from "./settings";
 import { logCloud, readTimeSetting, reportCloudFailure, writeSetting } from "./store";
 import { fallbackStream, readRefusal, relayHeaders, relayPlain, tokenCount, type UpstreamRefusal } from "./freeModelsStream";
+import { textOnly, withAttachmentNotes } from "./freeModelsContent";
 
 /**
  * DAEX Free Models' paid fallback: a second upstream (OpenRouter's
  * OpenAI-compatible API) behind the same aliases, for a call that passed
- * every rule of `freeModels.ts` and that Gravity's capacity then refused
- * (Gravity's retry-safe `provider_rate_limited`, or DAEX's own minute for
- * every account together), or first (the switch at `only`, or a chat inside
- * its stretch here). The person sees the same model name and the same ads;
+ * every rule of `freeModels.ts` and that Gravity then couldn't answer
+ * (Gravity's retry-safe `provider_rate_limited`, DAEX's own minute for every
+ * account together, a call still uncovered after the server's card request,
+ * Gravity unreachable or a 5xx), or first (the switch at `only`, or a chat
+ * inside its stretch here). It reads text only: after Gravity, a chat's
+ * images and PDFs go as short notes. The person sees the same model name and the same ads;
  * a call the fallback answered counts in the meter and the account's counts
  * as any other.
  *
@@ -54,7 +57,7 @@ const FALLBACK_MAX_REQUEST_BYTES = 1024 * 1024;
  * A chat the fallback served stays on it this long from the start of its
  * present stretch (its first fallback call since the last stretch ended),
  * while there is room; then its next call tries Gravity first, and only a new
- * refusal of Gravity's capacity starts a new stretch.
+ * call Gravity can't answer starts a new stretch.
  */
 export const FALLBACK_STICKY_MS = 10 * 60_000;
 /** After the upstream refused DAEX's key or its credit, calls skip the fallback this long. */
@@ -171,7 +174,7 @@ async function alertSpend(env: GravityEnv, day: string, micros: number, limitMic
       ? "DAEX Free Models: the paid fallback has no room left today"
       : "DAEX Free Models: the paid fallback passed half of today's limit",
     reason: percent === 100
-      ? "Today's limit for every account together has no room for the next call on the paid fallback. Calls Gravity's capacity refuses wait for Gravity again until midnight UTC (or a higher `free_models_fallback_daily_usd`)."
+      ? "Today's limit for every account together has no room for the next call on the paid fallback. Calls Gravity can't answer get Gravity's answer again until midnight UTC (or a higher `free_models_fallback_daily_usd`)."
       : "The paid fallback for DAEX Free Models has spent half of today's limit for every account together.",
     counts: { Day: day, Spent: dollars(micros), Limit: dollars(limitMicros) },
   }, now, waitUntil);
@@ -191,35 +194,27 @@ async function noteFallbackRefused(env: GravityEnv, status: number, code: string
     subject: status === 402
       ? "DAEX Free Models: the paid fallback is out of credit"
       : "DAEX Free Models: the paid fallback's key was refused",
-    reason: `OpenRouter answered ${status}${code ? ` (${code})` : ""} to DAEX's key. Calls Gravity's capacity refuses wait for Gravity again; the fallback is tried again after ${KEY_REFUSED_PAUSE_MS / 60_000} minutes.`,
+    reason: `OpenRouter answered ${status}${code ? ` (${code})` : ""} to DAEX's key. Calls Gravity can't answer get Gravity's answer again; the fallback is tried again after ${KEY_REFUSED_PAUSE_MS / 60_000} minutes.`,
     counts: { Status: status },
   }, now, waitUntil);
 }
 
-/** Whether every message is text only: the aliases take no images, audio or files on either upstream. */
-function textOnly(messages: unknown): boolean {
-  if (!Array.isArray(messages)) return false;
-  return messages.every((message) => {
-    if (!message || typeof message !== "object") return false;
-    const content = (message as Record<string, unknown>).content;
-    if (content == null || typeof content === "string") return true;
-    return Array.isArray(content) && content.every((part) => part && typeof part === "object" && (part as Record<string, unknown>).type === "text");
-  });
-}
-
 /**
  * The call as the fallback takes it, or null when the fallback can't take
- * it (an alias it doesn't serve, content that isn't text, a request past
+ * it (an alias it doesn't serve, content that isn't text unless Gravity failed the call, a request past
  * `FALLBACK_MAX_REQUEST_BYTES`). Only the listed fields pass; the output limit
  * is held to the alias's and always sent; hosts that keep or train on
  * prompts are refused, and no host above the price ceiling is used. Nothing
  * of the account or the person goes. A stream asks for its usage
  * (`stream_options.include_usage`), as Gravity's does.
  */
-function fallbackRequest(body: Record<string, unknown>, model: AdeFreeModel, prices: FallbackPrices): { json: string; bytes: number; stream: boolean; maxTokens: number } | null {
-  if (!textOnly(body.messages)) return null;
+function fallbackRequest(body: Record<string, unknown>, model: AdeFreeModel, prices: FallbackPrices, attachmentsAsNotes: boolean): { json: string; bytes: number; stream: boolean; maxTokens: number } | null {
+  // The fallback reads text only. A call with an attachment waits for Gravity, which reads it, unless Gravity failed.
+  const messages = textOnly(body.messages) ? body.messages : attachmentsAsNotes ? withAttachmentNotes(body.messages) : null;
+  if (!messages) return null;
   const out: Record<string, unknown> = {};
   for (const field of PASSED_FIELDS) if (body[field] !== undefined) out[field] = body[field];
+  out.messages = messages;
   const reasoning = body.reasoning && typeof body.reasoning === "object" ? (body.reasoning as Record<string, unknown>).effort : undefined;
   if (typeof reasoning === "string") out.reasoning = { effort: reasoning };
   const asked = [body.max_completion_tokens, body.max_tokens].find((value) => typeof value === "number" && Number.isFinite(value)) as number | undefined;
@@ -306,10 +301,12 @@ export type FallbackCall = {
   /** The person's request: stopping it stops the call. */
   signal: AbortSignal | undefined;
   /**
-   * `first`: tried before Gravity (the switch at `only`, or a chat inside its
-   * stretch). `after_gravity`: Gravity's capacity already refused the call.
+   * What Gravity did with the call, which the model never got. `untried`: the fallback goes first (the switch
+   * at `only`, or a chat inside its stretch). `busy`: Gravity's capacity or DAEX's minute for it; a call with
+   * an attachment waits for Gravity, which reads it. `failed`: still uncovered, unreachable, or a 5xx; its
+   * attachments go as notes.
    */
-  tried: "first" | "after_gravity";
+  gravity: "untried" | "busy" | "failed";
   /** Counts the call (meter, days, the chat's row), once the fallback answered; a no-op when Gravity counted it. */
   count: () => Promise<void>;
   /** The call's tokens, counted as any call's. */
@@ -321,7 +318,7 @@ export type FallbackCall = {
 /**
  * What the fallback did with a call: its answer; the person stopped it
  * (`cancelled`); its plain answer was lost after the call was counted
- * (`unavailable`); or, after Gravity's capacity refused the call, a refusal
+ * (`unavailable`); or, after Gravity couldn't answer the call, a refusal
  * of the request itself (400, 413, 422) for the person. Null: it couldn't
  * take the call.
  */
@@ -337,7 +334,7 @@ export type FallbackResult =
  * take it (an alias it doesn't serve, a call it doesn't take, no room, its
  * key refused, its upstream busy, down, or refusing the call), which leaves
  * the call the answer it gets without the fallback. Tried first, any refusal
- * is null, so the call goes on to Gravity. After Gravity's capacity refused
+ * is null, so the call goes on to Gravity. After Gravity couldn't answer
  * it, only a refusal of the request itself (400, 413, 422) is the person's
  * answer. A call that wasn't answered is never counted. Its reservation
  * goes back when no work was done (a refusal, or a stream that broke before
@@ -351,7 +348,7 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     void call.keep(work);
   };
   const prices = FALLBACK_MODELS[model.alias];
-  const sent = prices ? fallbackRequest(call.body, model, prices) : null;
+  const sent = prices ? fallbackRequest(call.body, model, prices, call.gravity === "failed") : null;
   if (!prices || !sent) return null;
   const reservation = await reserveFallback(env, call.userId, worstCaseMicros(prices, sent), call.limits, now, defer);
   if (!reservation) {
@@ -373,13 +370,13 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     // Refused before any work: nothing was spent.
     await call.keep(giveBackFallback(env, reservation));
     const refused = await readRefusal(answer);
-    logFallback("refused", { status: refused.status, code: refused.code, tried: call.tried });
+    logFallback("refused", { status: refused.status, code: refused.code, gravity: call.gravity });
     // DAEX's key or credit refused: the owner's to fix, never the end of the person's turn.
     if (keyRefused(refused.status, answer.headers)) {
       await call.keep(noteFallbackRefused(env, refused.status, refused.code, now, defer));
       return null;
     }
-    if (call.tried === "after_gravity" && (refused.status === 400 || refused.status === 413 || refused.status === 422)) return { kind: "refused", refusal: refused };
+    if (call.gravity !== "untried" && (refused.status === 400 || refused.status === 413 || refused.status === 422)) return { kind: "refused", refusal: refused };
     return null;
   }
   try {
