@@ -136,6 +136,12 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
   const announced = new Set<string>();
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
+  /**
+   * Approvals run one at a time on this computer: a second answer to the same
+   * request (the phone and the desktop at once) then finds it already
+   * answered before it changes any rights here.
+   */
+  let approvals: Promise<unknown> = Promise.resolve();
 
   /** Rights of a preset as this machine enforces them, with the owner's default privacy. */
   const presetRights = async (preset: LaneSharePresetName, endsAt: number | null | undefined): Promise<LaneShareRights> => {
@@ -216,6 +222,82 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
         .finally(schedule);
     }, delayMs ?? (busy ? LANE_SHARE_REQUEST_POLL_MS : LANE_SHARE_REQUEST_IDLE_POLL_MS));
     pollTimer.unref?.();
+  };
+
+  /** One approve (`approveRequest` queues them). */
+  const approveOne = async (
+    args: { requestId: unknown; rights?: unknown; preset?: unknown; endsAt?: unknown; confirmHighRisk?: unknown },
+    caller: LaneShareCaller,
+  ): Promise<LaneShareApproveResult> => {
+    const requestId = typeof args.requestId === "string" && REQUEST_ID.test(args.requestId) ? args.requestId : null;
+    if (!requestId) throw fail("invalid_args", "That request id is not valid.");
+    const request = (await ownRequests()).find((entry) => entry.id === requestId);
+    if (!request) throw fail("not_found", "That request was already answered, or it isn't for a lane of this computer.");
+    const endsAt = args.endsAt === undefined
+      ? undefined
+      : args.endsAt === null ? null
+        : typeof args.endsAt === "number" && Number.isSafeInteger(args.endsAt) && args.endsAt > deps.now() ? args.endsAt : false;
+    if (endsAt === false) throw fail("invalid_args", "The end date must be in the future.");
+
+    if (request.kind === "wake") {
+      const body = asRecord(await deps.request("POST", `/lane-shares/requests/${requestId}/approve`, { machineKey: machineKey() }));
+      emit({ type: "lane_share_requests_changed", laneId: request.laneId, requestIds: [requestId] });
+      return { request: { ...request, ...asRecord(body.request) } as LaneShareGiverRequestView, grantId: null, risk: null, wake: typeof body.wake === "string" ? body.wake : null };
+    }
+
+    deps.assertShareableLane(request.laneId);
+    const current = request.kind === "upgrade" && request.grantId ? deps.store.get(request.grantId) : null;
+    if (request.kind === "upgrade" && !current) {
+      throw fail("not_found", "This computer holds no access for that guest. Change their access from Share instead.");
+    }
+    const asked = args.rights !== undefined && args.rights !== null
+      ? parseLaneShareRights(args.rights)
+      : await (async () => {
+          const preset = cleanPreset(args.preset, request.wantedPreset ?? "watch", fail);
+          const next = await presetRights(preset, endsAt === undefined ? current?.rights.limits.endsAt ?? null : endsAt);
+          // An upgrade keeps the guest's privacy switches.
+          return current ? { ...next, privacy: current.rights.privacy } : next;
+        })();
+    const withEnd = endsAt !== undefined ? { ...asked, limits: { ...asked.limits, endsAt } } : asked;
+    const { rights, risk } = deps.checkRights(withEnd, args.confirmHighRisk, caller);
+
+    if (request.kind === "upgrade" && current) {
+      // Local first: the guest's next action already sees the new rights.
+      deps.store.updateRights(current.grantId, rights);
+      deps.applyRights(current.grantId);
+    }
+    let body: Record<string, unknown>;
+    try {
+      body = asRecord(await deps.request("POST", `/lane-shares/requests/${requestId}/approve`, {
+        machineKey: machineKey(),
+        preset: laneSharePresetLabel(rights),
+        risk: risk.level,
+        ...(endsAt !== undefined ? { endsAt } : {}),
+      }));
+    } catch (error) {
+      // Not approved (answered elsewhere, expired, offline): the guest goes back to what they had.
+      // Only while the rights are still the ones this approve wrote: a change
+      // made in Share meanwhile stays.
+      const now = request.kind === "upgrade" && current ? deps.store.get(current.grantId) : null;
+      if (current && now && JSON.stringify(now.rights) === JSON.stringify(rights)) {
+        deps.store.updateRights(current.grantId, current.rights);
+        deps.applyRights(current.grantId);
+        deps.logger?.warn("lane_share.upgrade_rolled_back", { code: (error as { code?: unknown })?.code ?? null });
+      }
+      throw error;
+    }
+    const grant = asRecord(body.grant);
+    const grantId = typeof grant.id === "string" ? grant.id : null;
+    if (request.kind === "join") {
+      if (!grantId) throw fail("unavailable", "The account directory answer could not be read.");
+      deps.store.put({ grantId, laneId: request.laneId, receiverEmail: request.requesterEmail, rights, createdBy: "person" });
+      deps.applyRights(grantId);
+    }
+    deps.logger?.info("lane_share.request_approved", { kind: request.kind, risk: risk.level });
+    deps.refresh();
+    emit({ type: "lane_share_changed", grantId, laneId: request.laneId });
+    emit({ type: "lane_share_requests_changed", laneId: request.laneId, requestIds: [requestId] });
+    return { request: { ...request, ...asRecord(body.request) } as LaneShareGiverRequestView, grantId, risk, wake: null };
   };
 
   const startRequestWatch = (): void => {
@@ -337,72 +419,9 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
       caller: LaneShareCaller,
     ): Promise<LaneShareApproveResult> {
       requirePerson(caller, fail);
-      const requestId = typeof args.requestId === "string" && REQUEST_ID.test(args.requestId) ? args.requestId : null;
-      if (!requestId) throw fail("invalid_args", "That request id is not valid.");
-      const request = (await ownRequests()).find((entry) => entry.id === requestId);
-      if (!request) throw fail("not_found", "That request was already answered, or it isn't for a lane of this computer.");
-      const endsAt = args.endsAt === undefined
-        ? undefined
-        : args.endsAt === null ? null
-          : typeof args.endsAt === "number" && Number.isSafeInteger(args.endsAt) && args.endsAt > deps.now() ? args.endsAt : false;
-      if (endsAt === false) throw fail("invalid_args", "The end date must be in the future.");
-
-      if (request.kind === "wake") {
-        const body = asRecord(await deps.request("POST", `/lane-shares/requests/${requestId}/approve`, { machineKey: machineKey() }));
-        emit({ type: "lane_share_requests_changed", laneId: request.laneId, requestIds: [requestId] });
-        return { request: { ...request, ...asRecord(body.request) } as LaneShareGiverRequestView, grantId: null, risk: null, wake: typeof body.wake === "string" ? body.wake : null };
-      }
-
-      deps.assertShareableLane(request.laneId);
-      const current = request.kind === "upgrade" && request.grantId ? deps.store.get(request.grantId) : null;
-      if (request.kind === "upgrade" && !current) {
-        throw fail("not_found", "This computer holds no access for that guest. Change their access from Share instead.");
-      }
-      const asked = args.rights !== undefined && args.rights !== null
-        ? parseLaneShareRights(args.rights)
-        : await (async () => {
-            const preset = cleanPreset(args.preset, request.wantedPreset ?? "watch", fail);
-            const next = await presetRights(preset, endsAt === undefined ? current?.rights.limits.endsAt ?? null : endsAt);
-            // An upgrade keeps the guest's privacy switches.
-            return current ? { ...next, privacy: current.rights.privacy } : next;
-          })();
-      const withEnd = endsAt !== undefined ? { ...asked, limits: { ...asked.limits, endsAt } } : asked;
-      const { rights, risk } = deps.checkRights(withEnd, args.confirmHighRisk, caller);
-
-      if (request.kind === "upgrade" && current) {
-        // Local first: the guest's next action already sees the new rights.
-        deps.store.updateRights(current.grantId, rights);
-        deps.applyRights(current.grantId);
-      }
-      let body: Record<string, unknown>;
-      try {
-        body = asRecord(await deps.request("POST", `/lane-shares/requests/${requestId}/approve`, {
-          machineKey: machineKey(),
-          preset: laneSharePresetLabel(rights),
-          risk: risk.level,
-          ...(endsAt !== undefined ? { endsAt } : {}),
-        }));
-      } catch (error) {
-        // Not approved (answered elsewhere, expired, offline): the guest goes back to what they had.
-        if (request.kind === "upgrade" && current) {
-          deps.store.updateRights(current.grantId, current.rights);
-          deps.applyRights(current.grantId);
-          deps.logger?.warn("lane_share.upgrade_rolled_back", { code: (error as { code?: unknown })?.code ?? null });
-        }
-        throw error;
-      }
-      const grant = asRecord(body.grant);
-      const grantId = typeof grant.id === "string" ? grant.id : null;
-      if (request.kind === "join") {
-        if (!grantId) throw fail("unavailable", "The account directory answer could not be read.");
-        deps.store.put({ grantId, laneId: request.laneId, receiverEmail: request.requesterEmail, rights, createdBy: "person" });
-        deps.applyRights(grantId);
-      }
-      deps.logger?.info("lane_share.request_approved", { kind: request.kind, risk: risk.level });
-      deps.refresh();
-      emit({ type: "lane_share_changed", grantId, laneId: request.laneId });
-      emit({ type: "lane_share_requests_changed", laneId: request.laneId, requestIds: [requestId] });
-      return { request: { ...request, ...asRecord(body.request) } as LaneShareGiverRequestView, grantId, risk, wake: null };
+      const run = approvals.then(() => approveOne(args, caller), () => approveOne(args, caller));
+      approvals = run.catch(() => undefined);
+      return run;
     },
 
     async denyRequest(args: { requestId: unknown }, caller: LaneShareCaller): Promise<{ requestId: string }> {

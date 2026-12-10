@@ -650,10 +650,11 @@ async function openRequest(
     select max(decided_at) as at from lane_share_requests
     where giver_user_id = ? and lane_id = ? and requester_user_id = ? and kind = ? and state = 'denied'
   `).bind(source.giver_user_id, source.lane_id, userId, ask.kind).first<{ at: number | null }>();
-  if (denied?.at != null && now - denied.at < LANE_SHARE_REQUEST_COOLDOWN_MS) {
+  const cooldown = () => {
     logLaneShare({ event: "lane_share.refused", userId, code: "request_cooldown" });
     return fail("rate_limited", "The owner said no to this recently. You can ask again tomorrow.", 429);
-  }
+  };
+  if (denied?.at != null && now - denied.at < LANE_SHARE_REQUEST_COOLDOWN_MS) return cooldown();
   const requestsFull = () => {
     logLaneShare({ event: "lane_share.refused", userId, code: "requests_full" });
     return fail("rate_limited", "This lane has too many open requests right now. Try again later.", 429);
@@ -681,11 +682,18 @@ async function openRequest(
         created_at, updated_at)
       select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?
       where (select count(*) from lane_share_requests where giver_user_id = ? and lane_id = ? and state = 'pending' and created_at > ?) < ?
+        and not exists (select 1 from lane_share_requests where giver_user_id = ? and lane_id = ? and requester_user_id = ? and kind = ?
+          and state = 'denied' and decided_at > ?)
+        and (? is null or exists (select 1 from lane_share_requests where id = ? and state = 'withdrawn' and decided_at = ?))
     `).bind(
       id, ask.kind, source.giver_user_id, source.machine_key, source.repo_key, source.lane_id, source.giver_label, source.project_label,
       source.lane_label, ask.linkId, ask.grantId, userId, boundedDisplayText(profile.displayName, MAX_GIVER_LABEL), profile.email,
       profile.githubLogin, ask.wantedPreset, ask.note ?? (replaces ? open?.note ?? null : null), now, now,
       source.giver_user_id, source.lane_id, now - LANE_SHARE_REQUEST_TTL_MS, LANE_SHARE_MAX_OPEN_REQUESTS_PER_LANE,
+      // A no that landed after the checks above (while the profile was read) still holds, and a
+      // replacement needs the open ask it replaces to have been withdrawn by this same write.
+      source.giver_user_id, source.lane_id, userId, ask.kind, now - LANE_SHARE_REQUEST_COOLDOWN_MS,
+      replaces, replaces, now,
     );
     // Replacing an open ask: the old one closes in the same write, and stays open if the new one isn't made.
     const results = replaces
@@ -695,7 +703,15 @@ async function openRequest(
           insert,
         ])
       : [await insert.run()];
-    if ((results[results.length - 1]?.meta?.changes ?? 0) !== 1) return requestsFull();
+    if ((results[results.length - 1]?.meta?.changes ?? 0) !== 1) {
+      const last = await env.DB.prepare(`
+        select state from lane_share_requests where giver_user_id = ? and lane_id = ? and requester_user_id = ? and kind = ?
+        order by coalesce(decided_at, created_at) desc limit 1
+      `).bind(source.giver_user_id, source.lane_id, userId, ask.kind).first<{ state: string }>();
+      if (last?.state === "denied") return cooldown();
+      if (replaces && last?.state === "approved") return fail("share_closed", "The owner already answered your request.", 410);
+      return requestsFull();
+    }
     saved = true;
     logLaneShare({ event: "lane_share.requested", userId, code: ask.kind });
     return reloadRequest(env, id);

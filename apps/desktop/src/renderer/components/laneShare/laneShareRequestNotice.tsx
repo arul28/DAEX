@@ -31,9 +31,18 @@ function showRequestNotice(request: LaneShareGiverRequestView, listKey: string, 
       ? window.ade.laneShare.approveRequest({ requestId: request.id }, pin)
       : window.ade.laneShare.denyRequest({ requestId: request.id }, pin);
     void call.then(
-      () => {
+      (result: { wake?: string | null }) => {
         forgetLaneShareRequest(listKey, request.id);
         dismissToast(id);
+        // The cloud can still say no (credits, the awake cap): the computer stays asleep, so say so.
+        if (approve && result.wake === "refused") {
+          showToast({
+            tone: "warning",
+            title: "The computer didn't wake",
+            message: "DAEX Cloud refused the wake (credits or the awake limit). Wake it from the DAEX Cloud page.",
+            report: false,
+          });
+        }
       },
       (error: unknown) => showToast({
         tone: "error",
