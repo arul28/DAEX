@@ -5729,7 +5729,9 @@ export const SessionListPane = React.memo(function SessionListPane({
   const effectiveWorkingShelfCount = useMemo(() => {
     let count = shelfThreadCount(workingShelfLanes, workingShelfForeignRows, workGroupBuckets.groupedSessionIds);
     for (const bucket of workGroupBuckets.workingList) {
-      count += bucket.members.length;
+      count += bucket.members.length > 0
+        ? bucket.members.length
+        : bucket.snoozedMembers.length + bucket.settledMembers.length;
     }
     return count;
   }, [
