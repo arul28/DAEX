@@ -59,7 +59,8 @@ export const LIVE_STATES = "('pending', 'active')";
 
 export const COLUMNS = `id, giver_user_id, receiver_user_id, receiver_email, repo_key, machine_key, lane_id,
   giver_label, project_label, lane_label, preset, risk, state, closed_reason, invite_expires_at, ends_at,
-  version, invite_email_count, last_invite_email_at, created_at, updated_at, accepted_at, closed_at, receiver_label`;
+  version, invite_email_count, last_invite_email_at, created_at, updated_at, accepted_at, closed_at, receiver_label,
+  origin, link_id, receiver_github_login`;
 
 export type ShareRow = {
   id: string;
@@ -86,7 +87,25 @@ export type ShareRow = {
   accepted_at: number | null;
   closed_at: number | null;
   receiver_label: string | null;
+  /** How the grant was made (migration 0114): null for an email invite. */
+  origin: string | null;
+  link_id: string | null;
+  /** A GitHub-bound invite: the login the owner picked (display only). */
+  receiver_github_login: string | null;
 };
+
+/** `receiver_email` of an invite bound to a GitHub account: `github:<user id>`. */
+export const GITHUB_RECEIVER_PREFIX = "github:";
+/** `receiver_email` of a grant bound to an account with no address to show: `account:<user id>`. */
+export const ACCOUNT_RECEIVER_PREFIX = "account:";
+
+/** The address to show, or "" for a grant bound to an account or a GitHub id. */
+export const shownReceiverEmail = (row: Pick<ShareRow, "receiver_email">): string =>
+  row.receiver_email.startsWith(GITHUB_RECEIVER_PREFIX) || row.receiver_email.startsWith(ACCOUNT_RECEIVER_PREFIX) ? "" : row.receiver_email;
+
+const grantOrigin = (row: ShareRow): "email" | "github" | "link" | "request" =>
+  row.origin === "link" || row.origin === "request" ? row.origin
+    : row.receiver_email.startsWith(GITHUB_RECEIVER_PREFIX) ? "github" : "email";
 
 const NOT_FOUND_MESSAGE = "That lane share was not found. If it was sent to you, sign in with the email address it went to.";
 export const notFound = () => fail("not_found", NOT_FOUND_MESSAGE, 404);
@@ -135,20 +154,21 @@ function commonView(row: ShareRow, now: number) {
     acceptedAt: row.accepted_at,
     closedAt: effectiveClosedAt(row, now),
     closedReason: closedReason(row),
+    origin: grantOrigin(row),
   };
 }
 
-const SYNTHETIC_ACCOUNT_PREFIX = "account:";
-export const syntheticAccountEmail = (userId: string): string => `${SYNTHETIC_ACCOUNT_PREFIX}${userId}`;
-export const isSyntheticAccountEmail = (email: string): boolean => email.startsWith(SYNTHETIC_ACCOUNT_PREFIX);
-export const publicReceiverEmail = (email: string): string => (isSyntheticAccountEmail(email) ? "" : email);
+export const syntheticAccountEmail = (userId: string): string => `${ACCOUNT_RECEIVER_PREFIX}${userId}`;
+export const isSyntheticAccountEmail = (email: string): boolean => email.startsWith(ACCOUNT_RECEIVER_PREFIX);
+export const publicReceiverEmail = (email: string): string => shownReceiverEmail({ receiver_email: email });
 
 export function giverView(row: ShareRow, now: number): LaneShareGiverView {
   return {
     ...commonView(row, now),
-    receiverEmail: publicReceiverEmail(row.receiver_email),
+    receiverEmail: shownReceiverEmail(row),
     receiverUserId: row.receiver_user_id,
     receiverLabel: row.receiver_label,
+    receiverGithubLogin: row.receiver_github_login,
     machineKey: row.machine_key,
     updatedAt: row.updated_at,
     link: laneShareInviteLink(row.id),
@@ -160,7 +180,7 @@ export function receiverView(row: ShareRow, now: number): LaneShareReceiverView 
     ...commonView(row, now),
     giverUserId: row.giver_user_id,
     giverLabel: row.giver_label,
-    receiverEmail: publicReceiverEmail(row.receiver_email),
+    receiverEmail: shownReceiverEmail(row),
   };
 }
 

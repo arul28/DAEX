@@ -54,7 +54,7 @@ export const LANE_SHARE_GRANT_ID_PATTERN = /^ls_[0-9a-f]{32}$/;
 export const LANE_SHARE_TICKET_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 /** `/lane-shares/:id` and its actions. */
-export const laneSharePath = (id: string, action?: "accept" | "revoke" | "leave" | "move" | "connect"): string =>
+export const laneSharePath = (id: string, action?: "accept" | "revoke" | "leave" | "move" | "connect" | "knock" | "wake"): string =>
   `${LANE_SHARE_PATHS.root}/${encodeURIComponent(id)}${action ? `/${action}` : ""}`;
 
 /** The link in the invite email. An address only: it gives no access. */
@@ -106,8 +106,14 @@ export const LANE_SHARE_TICKET_TTL_MS = 2 * 60 * 1000;
 export const LANE_SHARE_TICKET_MINTS_PER_HOUR = 30;
 
 export type LaneShareInviteRequest = {
-  /** Trimmed and lowercased by the server. Optional when `shareBackOf` is provided. */
+  /** Trimmed and lowercased by the server. Leave out for a GitHub-bound invite or when `shareBackOf` is provided. */
   receiverEmail?: string;
+  /**
+   * An invite bound to a GitHub account instead of an address
+   * (`linksContract.ts`). Only an account Clerk verified for that GitHub id
+   * can open or accept it, and no email is sent: the owner sends the link.
+   */
+  receiverGithub?: { id: string; login: string };
   /** `accountRepoScopeKey(origin)` from the desktop: `repo:host/owner/name`. */
   repoKey: string;
   /** The giver's machine that holds the lane. Must be a machine of the caller's account. */
@@ -135,7 +141,9 @@ export type LaneShareEmailNotSentReason =
   /** A re-send inside `LANE_SHARE_RESEND_INTERVAL_MS`, or a daily or per-invite cap. */
   | "rate_limited"
   /** The sender refused or did not answer. */
-  | "failed";
+  | "failed"
+  /** A GitHub-bound invite: there is no address to send to. The owner sends the link. */
+  | "no_address";
 
 export type LaneShareInviteResponse = {
   grant: LaneShareGiverView;
@@ -179,14 +187,21 @@ type LaneShareCommon = {
   acceptedAt: number | null;
   closedAt: number | null;
   closedReason: LaneShareClosedReason;
+  /** How the grant was made: an email invite, a GitHub-bound invite, a one-use link, or an approved request. */
+  origin: LaneShareOrigin;
 };
+
+export type LaneShareOrigin = "email" | "github" | "link" | "request";
 
 /** What the giver sees. */
 export type LaneShareGiverView = LaneShareCommon & {
+  /** "" for a grant bound to an account or a GitHub id. */
   receiverEmail: string;
   receiverUserId: string | null;
-  /** The receiver's display name from Clerk (stored on accept), or null before accept. */
+  /** The receiver's name from Clerk (stored on accept), or null before accept. */
   receiverLabel: string | null;
+  /** A GitHub-bound invite: the login the owner picked. */
+  receiverGithubLogin: string | null;
   machineKey: string;
   updatedAt: number;
   link: string;
@@ -294,6 +309,13 @@ export type LaneShareHostGrant = {
   createdAt: number;
   /** Null for a pending grant. */
   acceptedAt: number | null;
+  /**
+   * `link`: claimed through a one-use link (`linkId`). The host gives such a
+   * grant the rights it stored for that link when it made it, and nothing
+   * when it holds none. Absent from older directories.
+   */
+  origin?: LaneShareOrigin;
+  linkId?: string | null;
 };
 
 /**

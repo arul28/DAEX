@@ -18,6 +18,7 @@ import {
   type LaneSharePreset,
   type LaneShareRisk,
 } from "./contract";
+import { budgetedClerkProfile } from "./clerkProfile";
 import {
   badRequest,
   budgetedClerkAccount,
@@ -27,6 +28,7 @@ import {
   COLUMNS,
   effectiveState,
   giverSubject,
+  GITHUB_RECEIVER_PREFIX,
   giverView,
   GLOBAL_EMAIL_SUBJECT,
   isSyntheticAccountEmail,
@@ -74,6 +76,8 @@ async function deliverInvite(
 ): Promise<{ sent: boolean; reason: LaneShareEmailNotSentReason | null }> {
   // Synthetic account-bound share-back invites carry no email address and are accepted by grant id.
   if (isSyntheticAccountEmail(row.receiver_email)) return { sent: false, reason: null };
+  // A GitHub-bound invite has no address: the owner sends its link.
+  if (row.receiver_email.startsWith(GITHUB_RECEIVER_PREFIX)) return { sent: false, reason: "no_address" };
   // No sender: nothing is claimed, and the invite works by its link.
   if (!env.RESEND_API_KEY?.trim()) return { sent: false, reason: "not_configured" };
   const day = utcDayKey(now);
@@ -132,12 +136,26 @@ async function deliverInvite(
   return { sent: false, reason: outcome === "not_configured" ? "not_configured" : "failed" };
 }
 
+/** A GitHub account the owner picked: GitHub's numeric id and a login (display only). */
+function parseGithubReceiver(value: unknown): { id: string; login: string } | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { id, login } = value as { id?: unknown; login?: unknown };
+  const cleanId = typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? String(id) : typeof id === "string" ? id.trim() : "";
+  if (!/^[1-9][0-9]{0,19}$/.test(cleanId)) return null;
+  if (typeof login !== "string" || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(login)) return null;
+  return { id: cleanId, login };
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 
 export async function handleInvite(request: Request, env: LaneShareEnv, userId: string, now: number): Promise<Response> {
   const body = await readJsonBody(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
+  const github = body.receiverGithub === undefined ? null : parseGithubReceiver(body.receiverGithub);
+  if (body.receiverGithub !== undefined && (!github || body.receiverEmail !== undefined || body.shareBackOf != null)) {
+    return badRequest("That GitHub account isn't valid.");
+  }
   const repoKey = parseRepoKey(body.repoKey);
   if (!repoKey) return badRequest("That project can't be shared: it needs a Git remote.");
   const machineKey = parseMachineKey(body.machineKey);
@@ -164,14 +182,20 @@ export async function handleInvite(request: Request, env: LaneShareEnv, userId: 
     shareBackOf = checked.grantId;
     boundReceiverUserId = checked.otherUserId;
     receiverEmail = checked.receiverEmail;
+  } else if (github) {
+    receiverEmail = `${GITHUB_RECEIVER_PREFIX}${github.id}`;
   } else {
     receiverEmail = parseEmail(body.receiverEmail);
     if (!receiverEmail) return badRequest("That email address isn't valid.");
   }
 
-  const giver = await budgetedClerkAccount(env, userId, now);
+  const giver = github ? await budgetedClerkProfile(env, userId, now) : await budgetedClerkAccount(env, userId, now);
   if (giver === "over_budget") return clerkBudgetSpent();
   if (!giver) return clerkUnavailable();
+  if (github && "githubIds" in giver && (giver.githubIds as string[]).includes(github.id)) {
+    logLaneShare({ event: "lane_share.refused", userId, code: "self_invite" });
+    return fail("self_invite", "That's your own GitHub account. Invite someone else.", 400);
+  }
   if (!boundReceiverUserId && giver.verifiedEmails.includes(receiverEmail)) {
     logLaneShare({ event: "lane_share.refused", userId, code: "self_invite" });
     return fail("self_invite", "That's your own email address. Invite someone else.", 400);
@@ -181,7 +205,7 @@ export async function handleInvite(request: Request, env: LaneShareEnv, userId: 
     return fail("unknown_machine", "That computer isn't on your DAEX account.", 400);
   }
   const giverLabel = boundedDisplayText(giver.displayName, MAX_GIVER_LABEL);
-  const fields = { receiverEmail, repoKey, machineKey, laneId, preset, risk, endsAt: endsAt ?? null, projectLabel, laneLabel, giverLabel };
+  const fields = { receiverEmail, repoKey, machineKey, laneId, preset, risk, endsAt: endsAt ?? null, projectLabel, laneLabel, giverLabel, githubLogin: github?.login ?? null };
 
   await settleLane(env, userId, laneId, now);
   const existing = (await existingForAddress(env, userId, laneId, receiverEmail))
@@ -200,12 +224,13 @@ export async function handleInvite(request: Request, env: LaneShareEnv, userId: 
     // The guest count and the insert are one statement, so two invites at once cannot make a sixth guest.
     const result = await env.DB.prepare(`
       insert into lane_shares (id, giver_user_id, receiver_user_id, receiver_email, repo_key, machine_key, lane_id, giver_label,
-        project_label, lane_label, preset, risk, state, invite_expires_at, ends_at, version, created_at, updated_at)
-      select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 1, ?, ?
+        project_label, lane_label, preset, risk, state, invite_expires_at, ends_at, version, created_at, updated_at,
+        origin, receiver_github_login)
+      select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 1, ?, ?, ?, ?
       where (select count(*) from lane_shares where giver_user_id = ? and lane_id = ? and state in ${LIVE_STATES}) < ?
     `).bind(
       id, userId, boundReceiverUserId, receiverEmail, repoKey, machineKey, laneId, giverLabel, projectLabel, laneLabel, preset, risk,
-      now + LANE_SHARE_INVITE_TTL_MS, endsAt ?? null, now, now,
+      now + LANE_SHARE_INVITE_TTL_MS, endsAt ?? null, now, now, github ? "github" : null, github?.login ?? null,
       userId, laneId, LANE_SHARE_MAX_GUESTS_PER_LANE,
     ).run();
     inserted = result.meta?.changes ?? 0;
@@ -266,6 +291,7 @@ async function checkShareBack(
 
 type InviteFields = {
   receiverEmail: string;
+  githubLogin: string | null;
   repoKey: string;
   machineKey: string;
   laneId: string;
@@ -318,12 +344,12 @@ async function refreshInvite(
     update lane_shares set invite_expires_at = ?, preset = ?, risk = ?, ends_at = ?,
       receiver_user_id = coalesce(?, receiver_user_id),
       project_label = coalesce(?, project_label), lane_label = coalesce(?, lane_label), giver_label = coalesce(?, giver_label),
-      updated_at = ?, version = version + 1
+      receiver_github_login = coalesce(?, receiver_github_login), updated_at = ?, version = version + 1
     where id = ? and giver_user_id = ? and state = 'pending'
   `).bind(
     now + LANE_SHARE_INVITE_TTL_MS, fields.preset, fields.risk, fields.endsAt,
     boundReceiverUserId,
-    fields.projectLabel, fields.laneLabel, fields.giverLabel, now, row.id, userId,
+    fields.projectLabel, fields.laneLabel, fields.giverLabel, fields.githubLogin, now, row.id, userId,
   ).run();
   if ((result.meta?.changes ?? 0) !== 1) {
     // Accepted, revoked or declined between the read and this write.
