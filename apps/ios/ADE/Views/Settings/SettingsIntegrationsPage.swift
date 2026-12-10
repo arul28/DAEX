@@ -13,6 +13,7 @@ struct SettingsIntegrationsPage: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var accountGitHub = GitHubAccountConnection.shared
   @ObservedObject private var accountProjects = AccountProjectStore.shared
+  @ObservedObject private var cloudStore = AccountCloudStore.shared
   @StateObject private var composioStore: ComposioAppsStore
   @StateObject private var mcpStore: McpRegistryStore
   @State private var localRequestedAnchor: String?
@@ -266,6 +267,19 @@ struct SettingsIntegrationsPage: View {
           symbol: "checkmark.circle",
           tint: .green
         )
+        if accountGitHub.cloudLaunchReadyAfterConnect,
+           let cloudAccount = cloudStore.account,
+           cloudFreeGithubHoldLine(cloudAccount) == nil {
+          ADESettingsNotice(
+            message: "GitHub connected — your free cloud computer is ready.",
+            tone: .ok,
+            actionTitle: "Start free cloud computer",
+            action: { accountGitHub.requestHubCloudLaunch() },
+            dismiss: { accountGitHub.dismissCloudLaunchReady() }
+          )
+          .padding(.horizontal, ADEKit.inset)
+          .padding(.vertical, 8)
+        }
       case .notConnected, .needsReauth:
         // The account's GitHub sign-in serves every cloud computer and phone directly.
         ADESettingsRow(

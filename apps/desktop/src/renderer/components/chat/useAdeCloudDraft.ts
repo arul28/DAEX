@@ -32,7 +32,7 @@ import { settingsRouteFor } from "../settings/settingsManifest";
 import { ADE_CLOUD_FREE_SPACE_ANCHOR, ADE_CLOUD_PLAN_ANCHOR, adeCloudSettingsRoute } from "../settings/settingsHash";
 import { isAutoCreateLaneOptionId } from "../terminals/LaneCombobox";
 import { AUTO_CREATE_DRAFT_LANE_OPTION as AUTO_CREATE_LANE_OPTION, type RoutedDraftLane } from "./useDraftMachineRouting";
-import { freePlanGithubHold, type CloudFreeGithubHoldFacts } from "../settings/cloudDashboard/CloudFreeGithubNotice";
+import { connectGithubForCloud, freePlanGithubHold, type CloudFreeGithubHoldFacts } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 
 const NO_MACHINES: readonly CloudMachine[] = [];
 
@@ -128,6 +128,10 @@ export function runAdeCloudTrayAction(action: AdeCloudTrayAction, navigate: (rou
     // The Settings switch's yes: its "Turn on ads?" confirm when the server asks for one, and `noticeSeen`.
     // The account read that follows lifts the block, so Send works.
     void setCloudAdsOn(true, cloudAccountNow() ?? {}).catch((error: unknown) => showCloudAdsAnswerFailure(error, "Couldn't turn on ads"));
+    return;
+  }
+  if (action === "github") {
+    connectGithubForCloud(() => navigate(adeCloudTrayActionRoute("github")));
     return;
   }
   navigate(adeCloudTrayActionRoute(action));

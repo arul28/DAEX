@@ -14,6 +14,9 @@ import { settingsRouteFor } from "../../../../shared/settingsManifest";
 import { ipcErrorMessage } from "../../../lib/format";
 import { navigateToAppTarget } from "../../../lib/openExternal";
 import { refreshCloudAccount } from "../../../state/cloudAccountStore";
+import { clearGithubCloudConnectIntent, markGithubCloudConnectIntent } from "../../../lib/githubCloudReturn";
+import { startGithubAccountAppSignIn } from "../../../lib/useGithubAccountApp";
+import { isWebClientMode } from "../../../lib/webClientMode";
 import { showToast } from "../../app/toast/toastStore";
 import { Banner, type NoticeAction } from "../../ui/notice";
 import { BRAND } from "../../../../shared/brand";
@@ -158,6 +161,33 @@ export function openGithubSettings(): void {
   navigateToAppTarget({ kind: "settings", entryId: "integrations.github", machineId: null });
 }
 
+/**
+ * Connects GitHub with the user's cloud-launch intent preserved across the
+ * OAuth round-trip. On web, launches GitHub App OAuth directly (returning to
+ * Home's cloud-launch card instead of detouring through Settings); on desktop,
+ * navigates to GitHub Settings with the intent marked so completion refreshes
+ * cloud state and confirms readiness.
+ */
+export function connectGithubForCloud(fallbackNavigate: () => void = openGithubSettings): void {
+  markGithubCloudConnectIntent();
+  if (isWebClientMode() && typeof window.ade?.github?.startAccountAppSignIn === "function") {
+    void startGithubAccountAppSignIn(() => {
+      refreshCloudAccount();
+    }).then((outcome) => {
+      if (outcome === "failed") {
+        clearGithubCloudConnectIntent();
+        showToast({
+          tone: "error",
+          title: "Couldn't start GitHub sign-in",
+          message: "Check your connection and try again, or connect GitHub in Settings.",
+        });
+      }
+    });
+    return;
+  }
+  fallbackNavigate();
+}
+
 export type CloudFreeUnlockOutcome = "unlocked" | "opened" | "failed";
 
 /**
@@ -247,7 +277,7 @@ export function CloudFreeGithubNotice({ account, onChanged }: { account: CloudAc
       actions={cloudFreeCreditsHoldActions(hold, {
         addCard: () => void addCard(),
         cardBusy: busy,
-        connectGithub: () => navigate(GITHUB_SETTINGS_ROUTE),
+        connectGithub: () => connectGithubForCloud(() => navigate(GITHUB_SETTINGS_ROUTE)),
         seePlans: toPlans,
         checkAgain: onChanged,
       })}

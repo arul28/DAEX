@@ -7,6 +7,7 @@ import type {
   GitHubStatus,
 } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
+import { hasGithubCloudConnectIntent } from "../../lib/githubCloudReturn";
 
 /**
  * What the standalone web client answers for GitHub.
@@ -200,7 +201,11 @@ export function createGithubAccountAppWebMethods(
     },
     startAccountAppSignIn: async (): Promise<GitHubAccountAppSignInStartResult> => {
       try {
-        const returnTo = `${window.location.origin}${window.location.pathname}${window.location.search}`;
+        // When connecting GitHub to unlock a free cloud computer, return directly
+        // to Home (the cloud-launch card) instead of dropping the user in Settings.
+        const returnTo = hasGithubCloudConnectIntent()
+          ? `${window.location.origin}/`
+          : `${window.location.origin}${window.location.pathname}${window.location.search}`;
         const answer = await send({ method: "POST", path: "/github/app/sign-in", body: { client: "web", returnTo } });
         const body = record(answer.body);
         const signInId = text(body.signInId);

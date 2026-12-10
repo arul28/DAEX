@@ -67,8 +67,10 @@ const RUN_MINUTE = 7;
 const CRON_BATCH = 20;
 const CRON_TICK_MAX = 40;
 const OWNER_MAX_USERS = 50;
-/** An `owner_all` send's spacing between emails: under Resend's default 2 requests a second. */
-const OWNER_ALL_SEND_GAP_MS = 550;
+/** Spacing between outbound Resend requests: under Resend's default 2 requests a second. */
+const RESEND_SEND_GAP_MS = 550;
+/** Bounded backoff when Resend answers 429 on a single send retry. */
+const RESEND_RATE_LIMIT_MAX_RETRY_MS = 2_000;
 export const OWNER_LIFECYCLE_PATH = "/cloud/owner/lifecycle";
 
 export type RecipientResult = {
@@ -197,6 +199,21 @@ async function captureOutcome(env: LifecycleEmailEnv, campaign: LifecycleCampaig
   }
 }
 
+type SendPacer = { wait(): Promise<void>; noteSend(): void };
+
+function createSendPacer(): SendPacer {
+  let lastSendAt = 0;
+  return {
+    async wait(): Promise<void> {
+      const wait = lastSendAt > 0 ? lastSendAt + RESEND_SEND_GAP_MS - Date.now() : 0;
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    },
+    noteSend(): void {
+      lastSendAt = Date.now();
+    },
+  };
+}
+
 /**
  * One account through every guard, then the email (or, in a dry run, what
  * would happen: no write, no email, no event). `sender` is null in a dry run
@@ -207,7 +224,7 @@ export async function processRecipient(
   db: D1Database,
   campaign: LifecycleCampaign,
   candidate: LifecycleCandidate,
-  options: { dryRun: boolean; sender: Sender | null; now: number; phLink?: string | null },
+  options: { dryRun: boolean; sender: Sender | null; now: number; phLink?: string | null; pacer?: SendPacer },
 ): Promise<RecipientResult> {
   const { dryRun, now } = options;
   const userId = candidate.userId;
@@ -279,30 +296,46 @@ export async function processRecipient(
     await finishRow(db, campaign, candidate, "failed", Date.now());
     return { userId, result: "failed", reason: code };
   };
+  const idempotencyKey = await campaign.idempotencyKey(userId, candidate.occurrence);
+  const payload = JSON.stringify({
+    from: campaign.from,
+    to: [user.email],
+    subject: email.subject,
+    text: email.text,
+    html: email.html,
+    headers: {
+      "List-Unsubscribe": `<${unsubscribe}>`,
+      "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+    },
+    tags: [{ name: "kind", value: campaign.id }, { name: "category", value: campaign.category }],
+  });
+  const sendOnce = () => fetch(RESEND_URL, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${sender.resendKey}`,
+      "content-type": "application/json",
+      "idempotency-key": idempotencyKey,
+    },
+    body: payload,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
   let response: Response;
   try {
-    response = await fetch(RESEND_URL, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${sender.resendKey}`,
-        "content-type": "application/json",
-        "idempotency-key": await campaign.idempotencyKey(userId, candidate.occurrence),
-      },
-      body: JSON.stringify({
-        from: campaign.from,
-        to: [user.email],
-        subject: email.subject,
-        text: email.text,
-        html: email.html,
-        headers: {
-          "List-Unsubscribe": `<${unsubscribe}>`,
-          "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
-        },
-        tags: [{ name: "kind", value: campaign.id }, { name: "category", value: campaign.category }],
-      }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
+    await options.pacer?.wait();
+    response = await sendOnce();
+    options.pacer?.noteSend();
+    // One short retry on a transient 429 rate-limit response under the same idempotency key.
+    if (response.status === 429) {
+      const retryAfterSec = Number(response.headers.get("retry-after"));
+      const delayMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+        ? Math.min(Math.ceil(retryAfterSec * 1_000), RESEND_RATE_LIMIT_MAX_RETRY_MS)
+        : 1_000;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      response = await sendOnce();
+      options.pacer?.noteSend();
+    }
   } catch {
+    options.pacer?.noteSend();
     return failed("resend_unreachable");
   }
   // 409: an earlier try under the same idempotency key reached Resend; that email is the one that went.
@@ -334,13 +367,16 @@ export async function runLifecycleEmails(env: LifecycleEmailEnv, scheduledMs: nu
     return;
   }
   let budget = CRON_TICK_MAX;
+  // Space outbound Resend sends under Resend's 2 req/sec default limit so
+  // cron batches (e.g., Monday `weekly_digest`) don't fail with 429s.
+  const pacer = createSendPacer();
   for (const campaign of due) {
     if (budget <= 0) break;
     const now = Date.now();
     const candidates = await campaign.candidates!(env.DB, now, Math.min(CRON_BATCH, budget));
     for (const candidate of candidates) {
       budget -= 1;
-      await processRecipient(env, env.DB, campaign, candidate, { dryRun: false, sender: settings.sender, now: Date.now() });
+      await processRecipient(env, env.DB, campaign, candidate, { dryRun: false, sender: settings.sender, now: Date.now(), pacer });
     }
   }
 }
@@ -495,13 +531,9 @@ export async function handleOwnerLifecycleRequest(request: Request, env: Lifecyc
   }
   const sender = settings.kind === "ready" ? settings.sender : null;
   const recipients: RecipientResult[] = [];
-  const paced = !dryRun && campaign.trigger === "owner_all";
-  let lastSendAt = 0;
+  const pacer = dryRun ? undefined : createSendPacer();
   for (const userId of ids) {
-    const wait = paced ? lastSendAt + OWNER_ALL_SEND_GAP_MS - Date.now() : 0;
-    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-    const result = await processRecipient(env, db, campaign, { userId, occurrence: "" }, { dryRun, sender, now: Date.now(), phLink });
-    if (result.result === "sent" || result.result === "failed") lastSendAt = Date.now();
+    const result = await processRecipient(env, db, campaign, { userId, occurrence: "" }, { dryRun, sender, now: Date.now(), phLink, pacer });
     recipients.push(result);
   }
   const summary: Record<string, number> = {};

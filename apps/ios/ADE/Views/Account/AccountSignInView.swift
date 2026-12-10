@@ -1,3 +1,4 @@
+import AuthenticationServices
 import ClerkKit
 import SwiftUI
 
@@ -407,15 +408,49 @@ struct AccountSignInView: View {
       try await operation()
       ADEHaptics.success()
     } catch {
-      showError(error)
+      if Self.isUserCancellation(error) {
+        // User dismissed Apple or the OAuth sheet; don't flash a red error banner.
+      } else {
+        showError(error, for: kind)
+      }
     }
     busy = nil
   }
 
-  private func showError(_ error: Error) {
-    let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+  private static func isUserCancellation(_ error: Error) -> Bool {
+    if error is CancellationError { return true }
+    let nsError = error as NSError
+    if nsError.domain == ASAuthorizationError.errorDomain,
+       nsError.code == ASAuthorizationError.canceled.rawValue {
+      return true
+    }
+    if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin
+      || (nsError.domain == ASWebAuthenticationSessionError.errorDomain
+        && nsError.code == ASWebAuthenticationSessionError.Code.canceledLogin.rawValue) {
+      return true
+    }
+    return false
+  }
+
+  private func showError(_ error: Error, for kind: BusyKind? = nil) {
+    let nsError = error as NSError
+    let message: String
+    if kind == .apple,
+       nsError.domain == ASAuthorizationError.errorDomain,
+       nsError.code == ASAuthorizationError.unknown.rawValue {
+      message = "Sign in with Apple isn't available on this device. Enter your email above to sign in with a 6-digit code."
+      focusedField = .email
+    } else if kind == .github {
+      let detail = (error as? LocalizedError)?.errorDescription ?? ""
+      message = detail.isEmpty
+        ? "GitHub sign-in didn't finish. Try again, or enter your email above to sign in with a 6-digit code."
+        : "\(detail) You can also enter your email above to sign in with a 6-digit code."
+    } else {
+      let raw = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+      message = raw.isEmpty ? "Something went wrong. Try again." : raw
+    }
     withAnimation(ADEMotion.standard(reduceMotion: reduceMotion)) {
-      errorText = message.isEmpty ? "Something went wrong. Try again." : message
+      errorText = message
     }
     ADEHaptics.error()
   }

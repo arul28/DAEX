@@ -37,6 +37,13 @@ import {
   takeCloudLink,
 } from "./cloudPlanLink";
 import {
+  githubReturnFromSearch,
+  hasGithubCloudConnectIntent,
+  peekGithubReturn,
+  stashGithubReturn,
+  stripGithubReturnParams,
+} from "../../lib/githubCloudReturn";
+import {
   findOwnerMachine,
   isOwnedOrAccountLink,
   matchOwnedProject,
@@ -792,6 +799,9 @@ export function WebClientRoot({
         const cloudLinkInUrl = cloudLinkFromSearch(window.location.search);
         if (cloudLinkInUrl) stashCloudLink(cloudLinkInUrl);
         stripCloudLinkParams();
+        const githubReturnInUrl = githubReturnFromSearch(window.location.search);
+        if (githubReturnInUrl) stashGithubReturn(githubReturnInUrl);
+        stripGithubReturnParams();
         if (LEGACY_PATHS.has(window.location.pathname)) {
           window.history.replaceState(null, "", "/");
         }
@@ -932,7 +942,14 @@ export function WebClientRoot({
       // A chat, lane or PR link goes first: a plan link waiting beside it would start a checkout away from it.
       if (ownedLinkTarget) takeCloudLink();
       const cloudLink = ownedLinkTarget ? null : peekCloudLink();
-      if (ownedLinkTarget) {
+      const githubReturn = peekGithubReturn();
+      const githubCloudReturn = githubReturn?.status === "ok" && hasGithubCloudConnectIntent();
+      if (githubCloudReturn) {
+        // Returning from GitHub App OAuth after a free-plan cloud hold: land
+        // directly on Home's cloud-launch surface rather than staying in Settings.
+        clearPendingTarget();
+        initialPath = WELCOME_PATH;
+      } else if (ownedLinkTarget) {
         // A chat, lane or PR link names its machine and project: go there, not
         // to whatever this browser had open last.
         const runId = ++ownedLinkRunRef.current;

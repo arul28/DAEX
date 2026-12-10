@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { GitHubAccountAppAccountStatus } from "../../shared/types";
+import { cloudFreePlanOf } from "../../shared/adeCloud";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
+import { refreshCloudAccount, refreshCloudAccountNow } from "../state/cloudAccountStore";
+import { clearGithubCloudConnectIntent, hasGithubCloudConnectIntent, setGithubCloudReady } from "./githubCloudReturn";
+import { showToast } from "../components/app/toast/toastStore";
 import { BRAND } from "../../shared/brand";
 
 /**
@@ -181,6 +185,28 @@ function schedulePoll(signInId: string, until: number, onDone: () => void): void
       const generation = store.generation;
       await refreshGithubAccountApp();
       if (store.generation !== generation) return;
+      if (hasGithubCloudConnectIntent()) {
+        clearGithubCloudConnectIntent();
+        const freshAccount = await refreshCloudAccountNow();
+        if (store.generation !== generation) return;
+        const githubHold = freshAccount?.rules === "free" ? cloudFreePlanOf(freshAccount).github : null;
+        if (freshAccount != null && (!githubHold || githubHold.state === "ok")) {
+          setGithubCloudReady(true);
+          showToast({
+            tone: "success",
+            title: "GitHub connected — your free cloud computer is ready",
+            message: `Open any project to start your free ${BRAND.CLOUD_NAME} computer.`,
+          });
+        } else {
+          showToast({
+            tone: "success",
+            title: "GitHub connected",
+            message: `Your ${BRAND.NAME} account is now linked to GitHub.`,
+          });
+        }
+      } else {
+        refreshCloudAccount();
+      }
       onDone();
       return;
     }
@@ -206,24 +232,28 @@ function schedulePoll(signInId: string, until: number, onDone: () => void): void
   }, SIGN_IN_POLL_MS);
 }
 
+export type GithubAccountAppSignInStartOutcome = "started" | "in_progress" | "failed";
+
 /** Opens GitHub's sign-in in the browser and follows it until it ends. */
-export async function startGithubAccountAppSignIn(onDone: () => void): Promise<void> {
+export async function startGithubAccountAppSignIn(onDone: () => void): Promise<GithubAccountAppSignInStartOutcome> {
   const api = accountAppApi();
-  if (!api || store.phase.kind === "starting" || store.phase.kind === "waiting") return;
+  if (store.phase.kind === "starting" || store.phase.kind === "waiting") return "in_progress";
+  if (!api) return "failed";
   const generation = store.generation;
   setPhase({ kind: "starting" });
   const result = await api.start().catch(() => ({ ok: false as const, error: "unavailable", message: null }));
-  if (store.generation !== generation) return;
+  if (store.generation !== generation) return "failed";
   if (!result.ok) {
     const reason = result.error === "unsupported" || result.error === "signed_out" || result.error === "rate_limited"
       ? result.error
       : "error";
     setPhase({ kind: "failed", reason, message: result.message });
-    return;
+    return "failed";
   }
   const until = Date.now() + SIGN_IN_MAX_MS;
   setPhase({ kind: "waiting", signInId: result.signInId, until });
   schedulePoll(result.signInId, until, onDone);
+  return "started";
 }
 
 /** Stops following a sign-in (the person closed the browser tab and gave up). */

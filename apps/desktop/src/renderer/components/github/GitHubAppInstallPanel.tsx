@@ -39,6 +39,9 @@ import {
   useGithubAccountApp,
   type GithubAccountAppSignInPhase,
 } from "../../lib/useGithubAccountApp";
+import { markGithubCloudConnectIntent } from "../../lib/githubCloudReturn";
+import { cloudAccountNow } from "../../state/cloudAccountStore";
+import { freePlanGithubHold } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { isGithubServiceUnavailable } from "../../../shared/githubServiceHealth";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
@@ -366,6 +369,9 @@ export function GitHubAppInstallPanel({
   const startAccountSignIn = useCallback(() => {
     setDeviceMessage(null);
     setDeviceError(null);
+    if (freePlanGithubHold(cloudAccountNow())?.reason === "no_github") {
+      markGithubCloudConnectIntent();
+    }
     void startGithubAccountAppSignIn(accountSignInDone);
   }, [accountSignInDone]);
 
