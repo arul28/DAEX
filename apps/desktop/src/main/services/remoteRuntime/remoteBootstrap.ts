@@ -2510,11 +2510,12 @@ async function readWindowsRuntimeIdentity(
 
 async function bootstrapWindowsRemoteRuntime(args: {
   request: Parameters<typeof bootstrapRemoteRuntime>[0];
+  desktopAppVersion: string;
   ssh: Client;
   connectedRoute: ConnectedSshRoute;
   platform: WindowsRemotePlatform;
 }): Promise<{ client: RuntimeRpcClient; result: RemoteRuntimeConnectResult; ssh: Client }> {
-  const { request, ssh, connectedRoute, platform } = args;
+  const { request, desktopAppVersion, ssh, connectedRoute, platform } = args;
   const preferredLayout = resolveWindowsRemoteRuntimeLayout(platform.userProfile, process.env, platform.homeKinds);
   let layout = preferredLayout;
   let identity = await readWindowsRuntimeIdentity(ssh, layout);
@@ -2684,7 +2685,7 @@ async function bootstrapWindowsRemoteRuntime(args: {
     opened = await openValidatedRuntimeClient({
       ssh,
       command: runtimeCommand,
-      appVersion: request.appVersion,
+      appVersion: desktopAppVersion,
       expectedVersion: localBinary ? request.appVersion : null,
       expectedLayout: layout.channelLayout,
     });
@@ -2712,7 +2713,7 @@ async function bootstrapWindowsRemoteRuntime(args: {
         runtimeEnvPrefix: "",
         binaryExpr: "",
         commandOverride: windowsRuntimeRpcCommand({ layout, nativeDepsReady, ptyHostWorkerReady, pairDevice: true }),
-        appVersion: request.appVersion,
+        appVersion: desktopAppVersion,
         connectedRoute,
         store: request.pairedStore,
       });
@@ -2768,7 +2769,11 @@ export async function bootstrapRemoteRuntime(rawArgs: {
    */
   connect: RemoteConnectIntent;
 }): Promise<{ client: RuntimeRpcClient; result: RemoteRuntimeConnectResult; ssh: Client }> {
-  const args = { ...rawArgs, appVersion: effectiveAppVersion(rawArgs.appVersion) };
+  // Keep standalone runtime binary selection/verification tied to the shell's
+  // bundled runtime version (`rawArgs.appVersion`) while reporting the desktop's
+  // effective layer version (`desktopAppVersion`) in RPC handshake & pairing.
+  const args = rawArgs;
+  const desktopAppVersion = effectiveAppVersion(rawArgs.appVersion);
   const {
     client: ssh,
     route: connectedRoute,
@@ -2784,7 +2789,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
     const arch = await detectRemotePlatform(ssh);
     if (arch.platform === "win32") {
       step = `setting up ${BRAND.NAME} on Windows`;
-      return await bootstrapWindowsRemoteRuntime({ request: args, ssh, connectedRoute, platform: arch });
+      return await bootstrapWindowsRemoteRuntime({ request: args, desktopAppVersion, ssh, connectedRoute, platform: arch });
     }
     step = `checking which ${BRAND.NAME} is installed`;
     const preferredLayout = resolveRemoteRuntimeLayout();
@@ -3078,7 +3083,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
     const openRuntime = () => openValidatedRuntimeClient({
       ssh,
       command,
-      appVersion: args.appVersion,
+      appVersion: desktopAppVersion,
       expectedVersion,
       expectedLayout: layout,
     });
@@ -3137,7 +3142,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
           openedRuntime = await openValidatedRuntimeClient({
             ssh,
             command: candidateCommand,
-            appVersion: args.appVersion,
+            appVersion: desktopAppVersion,
             expectedVersion: null,
             expectedLayout: candidateLayout,
           });
@@ -3212,7 +3217,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
           layout,
           runtimeEnvPrefix,
           binaryExpr: layout.binaryExpr,
-          appVersion: args.appVersion,
+          appVersion: desktopAppVersion,
           connectedRoute,
           store: args.pairedStore,
         });
