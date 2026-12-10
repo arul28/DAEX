@@ -37,6 +37,15 @@ export type RunEntryOptions = {
     layerId: string | null;
     effectiveVersion: string;
     layerDir: string | null;
+    /**
+     * Explicit readiness callback for long-lived services (e.g. `daex serve`
+     * after binding its RPC socket). Clears startup strikes and ratchets
+     * `floor`/`newestAcceptedMinSeq`; never invoked automatically for helper
+     * invocations (`--help`, workers) so unrelated helpers cannot mask crashes.
+     */
+    markHealthy: () => void;
+    /** Records an asynchronous startup failure before `markHealthy()` (e.g. `daex serve` exiting non-zero before binding its socket). */
+    recordFailure: (reason: string) => void;
   }) => void;
   hostRequire?: NodeRequire;
   onEvent?: LayerEventSink;
@@ -49,6 +58,8 @@ export type RunEntryResult = {
   layerId: string | null;
   effectiveVersion: string;
   exports: unknown;
+  /** Explicit readiness callback; call only when a Brain daemon is actually ready to serve. */
+  markHealthy: () => void;
 };
 
 export function runEntry(
@@ -59,18 +70,24 @@ export function runEntry(
   const safeEntry = normalizeSafeLayerRelativePath(entryName);
   const loadBuiltin = options.loadBuiltin ?? ((targetPath: string) => require(targetPath));
 
+  const noopMarkHealthy = (): void => {};
+  const noopRecordFailure = (): void => {};
+
   if (!safeEntry) {
     options.onResolved?.({
       kind: "builtin",
       layerId: null,
       effectiveVersion: options.runtimeEnv.shellVersion,
       layerDir: null,
+      markHealthy: noopMarkHealthy,
+      recordFailure: noopRecordFailure,
     });
     return {
       kind: "builtin",
       layerId: null,
       effectiveVersion: options.runtimeEnv.shellVersion,
       exports: loadBuiltin(options.builtinPath),
+      markHealthy: noopMarkHealthy,
     };
   }
 
@@ -103,11 +120,47 @@ export function runEntry(
       });
     }
     if (entryVerified) {
+      let healthyMarked = false;
+      let failureRecorded = false;
+      const strikeThreshold = Math.max(
+        1,
+        Math.trunc(options.strikeThreshold ?? DEFAULT_LAYER_STRIKE_THRESHOLD),
+      );
+      const recordFailure = (reason: string): void => {
+        if (healthyMarked || failureRecorded) return;
+        failureRecorded = true;
+        try {
+          const outcome = store.recordStrike(resolved.layerId, reason, { strikeThreshold });
+          options.onEvent?.({
+            kind: "layer_boot_fallback",
+            component,
+            layerId: resolved.layerId,
+            reason,
+            strikes: outcome.strikes,
+            fallbackTarget: outcome.quarantined
+              ? (outcome.nextCurrent ? "previous_good" : "builtin")
+              : null,
+          });
+        } catch {
+          // Best-effort strike recording.
+        }
+      };
+      const markHealthy = (): void => {
+        if (healthyMarked) return;
+        healthyMarked = true;
+        try {
+          store.markHealthy(resolved.layerId, resolved.manifest.seq, resolved.manifest.minSeq);
+        } catch {
+          // Best-effort floor ratchet (e.g. read-only filesystem).
+        }
+      };
       options.onResolved?.({
         kind: "layer",
         layerId: resolved.layerId,
         effectiveVersion: resolved.manifest.version,
         layerDir: resolved.dir,
+        markHealthy,
+        recordFailure,
       });
       try {
         const loaded = loadVerifiedModuleFromReader({
@@ -117,35 +170,20 @@ export function runEntry(
           virtualBaseDir: resolved.dir,
           hostRequire: options.hostRequire,
         });
-        // Ratchet floor / newestAcceptedMinSeq once the verified entry compiles
-        // cleanly (idempotent no-op write when already up to date).
-        try {
-          store.markHealthy(resolved.layerId, resolved.manifest.seq, resolved.manifest.minSeq);
-        } catch {
-          // Best-effort floor ratchet (e.g. read-only filesystem).
-        }
+        // Do NOT automatically call `markHealthy()` here: helper CLI commands
+        // (`--help`, `status`, forked workers) returning cleanly must NEVER
+        // clear startup strikes or raise floors for a crashing `daex serve`.
+        // The Brain daemon invokes `markHealthy()` explicitly once its RPC
+        // socket is bound and ready.
         return {
           kind: "layer",
           layerId: resolved.layerId,
           effectiveVersion: resolved.manifest.version,
           exports: loaded.exports,
+          markHealthy,
         };
       } catch (error) {
-        const strikeThreshold = Math.max(
-          1,
-          Math.trunc(options.strikeThreshold ?? DEFAULT_LAYER_STRIKE_THRESHOLD),
-        );
-        const outcome = store.recordStrike(resolved.layerId, "layer_entry_error", { strikeThreshold });
-        options.onEvent?.({
-          kind: "layer_boot_fallback",
-          component,
-          layerId: resolved.layerId,
-          reason: "layer_entry_error",
-          strikes: outcome.strikes,
-          fallbackTarget: outcome.quarantined
-            ? (outcome.nextCurrent ? "previous_good" : "builtin")
-            : null,
-        });
+        recordFailure("layer_entry_error");
         throw error;
       }
     }
@@ -156,11 +194,14 @@ export function runEntry(
     layerId: null,
     effectiveVersion: options.runtimeEnv.shellVersion,
     layerDir: null,
+    markHealthy: noopMarkHealthy,
+    recordFailure: noopRecordFailure,
   });
   return {
     kind: "builtin",
     layerId: null,
     effectiveVersion: options.runtimeEnv.shellVersion,
     exports: loadBuiltin(path.resolve(options.builtinPath)),
+    markHealthy: noopMarkHealthy,
   };
 }

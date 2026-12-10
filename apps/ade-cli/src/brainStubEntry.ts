@@ -92,7 +92,21 @@ function runBrainStub(): void {
     runtimeEnv,
     allowedNodeModulesPaths: resolveLockedNodeModules(stubDir, packaged),
     builtinPath: builtinCliPath,
-    onResolved: ({ kind, layerId }) => {
+    onResolved: ({ kind, layerId, markHealthy, recordFailure }) => {
+      // Expose explicit readiness hook so `daex serve` clears strikes and
+      // ratchets floor/minSeq ONLY once the RPC socket is bound and serving
+      // (never on `--help` or unrelated CLI helper commands).
+      (globalThis as { __daexBrainBoot?: { layerId: string | null; markHealthy: () => void } }).__daexBrainBoot = {
+        layerId,
+        markHealthy,
+      };
+      if (kind === "layer" && layerId && process.argv.slice(2).includes("serve")) {
+        process.on("exit", (code) => {
+          if (code !== 0) {
+            recordFailure("serve_exit_before_ready");
+          }
+        });
+      }
       if (kind === "layer" && layerId) {
         process.env.ADE_RUNTIME_BUILD_HASH = layerId;
         delete process.env.DAEX_RUNTIME_BUILD_HASH;

@@ -37866,6 +37866,14 @@ async function runServe(
     } catch {}
   }
 
+  // Brain RPC socket is bound and ready to serve: declare the active signed
+  // `brain` layer healthy (clears startup strikes and ratchets floor/minSeq).
+  try {
+    (globalThis as { __daexBrainBoot?: { markHealthy?: () => void } }).__daexBrainBoot?.markHealthy?.();
+  } catch {
+    // Non-fatal: floor ratchet failure must not interrupt a serving Brain.
+  }
+
   /**
    * Whether this brain came back after an unplanned stop (the window's
    * restart banner), and the record of projects with a running turn that the
