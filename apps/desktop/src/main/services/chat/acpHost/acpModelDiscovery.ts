@@ -42,6 +42,7 @@ import {
   getLiveAcpModelDescriptors,
   hasLiveAcpModelCatalog,
   mergeDynamicAcpModelDescriptors,
+  modelRegistryGeneration,
   replaceDynamicAcpModelDescriptors,
   resolveAcpModelDescriptor,
   type AcpModelProviderGroup,
@@ -228,6 +229,9 @@ function signature(models: readonly ModelDescriptor[]): string {
   return JSON.stringify(models.map((model) => [model.id, model.displayName, model.reasoningTiers ?? []]));
 }
 
+/** The last report each provider's registry took, and the registry generation it left. */
+const lastRecorded = new Map<AcpModelProviderGroup, { key: string; generation: number }>();
+
 /**
  * Record what a chat session's agent reported, then persist it.
  *
@@ -244,8 +248,21 @@ export function recordAcpSessionModelCatalog(provider: AcpModelProviderGroup, de
   const saved = readFile().providers[provider];
   const partial = provider === "devin";
   const keepsAge = partial;
+  // A resumed chat replays its history, and with it the same report thousands
+  // of times in one burst; rebuilding the registry for each one froze a cloud
+  // brain for 3 s (ADE-BRAIN-B9). A report is skipped only while the registry
+  // is as this same report left it (a probe, a manifest or another chat's
+  // report changes the generation) and the saved list would not be rewritten.
+  const key = JSON.stringify(descriptors);
+  const last = lastRecorded.get(provider);
+  if (
+    last?.key === key
+    && last.generation === modelRegistryGeneration()
+    && (keepsAge || (saved && Date.now() - saved.savedAt < SESSION_REWRITE_MIN_MS))
+  ) return;
   if (partial) mergeDynamicAcpModelDescriptors(provider, descriptors);
   else replaceDynamicAcpModelDescriptors(provider, descriptors);
+  lastRecorded.set(provider, { key, generation: modelRegistryGeneration() });
   const live = getLiveAcpModelDescriptors(provider);
   // An unchanged list is not written again: within 30 minutes of the last
   // complete list, and never for an update whose age does not move.
@@ -264,6 +281,7 @@ export function markAcpModelCatalogStale(provider: AcpModelProviderGroup): void 
   signInGeneration.set(provider, currentSignInGeneration(provider) + 1);
   const saved = readFile().providers[provider];
   lastEmptyAt.delete(provider);
+  lastRecorded.delete(provider);
   failureBackoff.delete(provider);
   if (saved && saved.savedAt !== 0) persist(provider, saved.models, 0);
 }

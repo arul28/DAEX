@@ -44404,9 +44404,13 @@ export function createAgentChatService(args: {
           : {}),
       })),
     };
-    managed.session.acpConfigSnapshot = next;
-    persistChatState(managed);
-    emitChatEvent(managed, { type: "session_meta_updated", acpConfigSnapshot: next });
+    // A resumed chat replays the same report thousands of times in one burst
+    // (ADE-BRAIN-B9): one that changes nothing is not saved or sent again.
+    if (JSON.stringify(managed.session.acpConfigSnapshot) !== JSON.stringify(next)) {
+      managed.session.acpConfigSnapshot = next;
+      persistChatState(managed);
+      emitChatEvent(managed, { type: "session_meta_updated", acpConfigSnapshot: next });
+    }
 
     // Live model discovery. The agent named the models this account can reach,
     // and that list becomes the provider's picker (persisted, so a restart
