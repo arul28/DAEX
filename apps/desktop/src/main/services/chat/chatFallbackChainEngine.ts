@@ -892,8 +892,10 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     // not a new limit (Claude reports one twice); Turn on still re-arms.
     if (turnId) deps.rememberBoundedId(fallbackChainEndedTurnIds, turnId, 256);
     const end = chain.end;
-    // A failure again after the one retry ends as `stop` (below): recorded so.
-    const outcome = failure && failureRetryArmed.has(sessionId) ? "stop" : end;
+    // A failure again after the one retry ends as `stop` (below), and so does
+    // a compaction-only turn's failure (it arms no retry): recorded so.
+    const retriedAlready = failure ? failureRetryArmed.has(sessionId) : false;
+    const outcome = failure && (retriedAlready || compactOnly) ? "stop" : end;
     setState(managed, {
       ...working,
       lastMove: { at: nowIso(), outcome, from: from.label, toStepIndex: null, to: null, skipped },
@@ -905,7 +907,6 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       // FALLBACK_CHAIN_RETRY_MS, through the same resume a limit arms (it
       // honours Don't continue too). A failure again before a turn completes
       // ends as `stop`.
-      const retriedAlready = failureRetryArmed.has(sessionId);
       const stops = end === "stop" || retriedAlready;
       // A compaction-only turn arms no retry (below), so its notice promises none.
       const retries = !stops && !compactOnly && sessionAutoContinueAtUsageLimit(managed.session);

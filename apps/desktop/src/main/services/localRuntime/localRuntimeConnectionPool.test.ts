@@ -301,7 +301,7 @@ function makeTempDir(prefix: string): string {
 }
 
 function removeTempDir(dir: string): void {
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 }
 
 function restoreEnvVar(name: string, value: string | undefined): void {

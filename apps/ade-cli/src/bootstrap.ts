@@ -4257,6 +4257,7 @@ export async function createAdeRuntime(args: {
         dropCarriedTail: () => ctoAccountCopy.dropCarriedTail(),
         applyCarriedRoutines: () => ctoAccountCopy.applyCarriedRoutines(),
         save: (reason) => ctoAccountCopy.save(reason),
+        homeIsHereNow: () => ctoAccountCopy.homeIsHereNow(),
       });
       teardown.push(() => ctoAccountCopy.dispose());
     }

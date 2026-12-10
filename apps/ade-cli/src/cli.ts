@@ -138,6 +138,11 @@ import {
 } from "../../desktop/src/main/services/chat/sdkWorkerProcess";
 import { PROXY_HEALTH_PROBE_COMMAND, probeProxyHealthOnce } from "./services/proxy/cliProxyApiSupervisor";
 import { computeRuntimeBuildHash, computeRuntimeBuildStamp } from "./services/runtime/runtimeBuildIdentity";
+import {
+  resolveActiveBrainLayer,
+  resolveLayersRootDir,
+  resolveLayerSigningConfig,
+} from "../../desktop/src/main/services/shared/layers";
 import YAML from "yaml";
 import {
   CURSOR_CLOUD_HELP,
@@ -29284,6 +29289,14 @@ function installRuntimeProcessErrorBoundary(label: string): () => void {
       return;
     }
     write("fatal uncaught exception", error);
+    // Record a pre-ready startup strike for an active signed `brain` layer
+    // (automatically a no-op once the RPC socket has bound and marked healthy).
+    try {
+      (globalThis as { __daexBrainBoot?: { recordFailure?: (reason: string) => void } })
+        .__daexBrainBoot?.recordFailure?.("serve_uncaught_exception");
+    } catch {
+      // Best-effort strike recording before process exit.
+    }
     // Sentry captured this already (its handler runs first); give the report
     // a moment to leave before the process does.
     // The exit must not depend on the flush: a brain that just threw is not
@@ -30977,6 +30990,36 @@ function isMachineDefaultRuntimeSocket(socketPath: string): boolean {
   return isMachineEndpointName(candidate, resolveMachineEndpointNames().runtime);
 }
 
+function isPackagedCliScriptPath(filePath: string | null): boolean {
+  if (!filePath) return false;
+  const dir = path.dirname(path.resolve(filePath));
+  if (path.basename(dir).toLowerCase() !== "ade-cli") return false;
+  const resourcesDir = path.dirname(dir);
+  return (
+    fs.existsSync(path.join(resourcesDir, "app.asar"))
+    || fs.existsSync(path.join(resourcesDir, "app-arm64.asar"))
+    || fs.existsSync(path.join(resourcesDir, "app-x64.asar"))
+  );
+}
+
+function resolveActiveBrainLayerHashForCli(cliFilePath: string | null): string | null {
+  try {
+    const packaged = isPackagedCliScriptPath(cliFilePath);
+    const signingConfig = resolveLayerSigningConfig({ isPackaged: packaged, env: process.env });
+    const active = resolveActiveBrainLayer({
+      layersRootDir: resolveLayersRootDir(resolveMachineAdeDir(process.env)),
+      keySet: signingConfig.keySet,
+      runtimeEnv: {
+        shellVersion: BUNDLED_VERSION || VERSION,
+        bakedFloor: signingConfig.bakedFloor,
+      },
+    });
+    return active?.layerId ?? null;
+  } catch {
+    return null;
+  }
+}
+
 function prepareMachineRuntimeDaemonCommand(serviceCommand: AdeServiceCommand): {
   args: string[];
   buildHash: string | null;
@@ -30995,10 +31038,10 @@ function prepareMachineRuntimeDaemonCommand(serviceCommand: AdeServiceCommand): 
   ) {
     args.splice(0, 1, CLI_DIST_PATH, "serve");
     filePath = CLI_DIST_PATH;
-    buildHash = computeRuntimeBuildHash(filePath);
+    buildHash = resolveActiveBrainLayerHashForCli(filePath) ?? computeRuntimeBuildHash(filePath);
   } else if (runsThisNode && args[0]) {
     filePath = path.resolve(args[0]);
-    buildHash = computeRuntimeBuildHash(filePath);
+    buildHash = resolveActiveBrainLayerHashForCli(filePath) ?? computeRuntimeBuildHash(filePath);
   } else if (fs.existsSync(serviceCommand.command)) {
     filePath = path.resolve(serviceCommand.command);
     buildHash = computeRuntimeBuildHash(filePath);
@@ -38666,9 +38709,12 @@ async function runServe(
     });
     const freshnessMonitor = createBrainFreshnessMonitor({
       filePath: preparedServiceCommand.filePath,
+      // Compare matching file-byte hash identities (never a Brain layer ID
+      // against computeRuntimeBuildHashAsync(filePath), which would trigger
+      // spurious restarts after timestamp-only file changes).
       runningHash:
-        process.env.ADE_RUNTIME_BUILD_HASH?.trim()
-        || preparedServiceCommand.buildHash,
+        computeRuntimeBuildHash(preparedServiceCommand.filePath)
+        ?? preparedServiceCommand.buildHash,
       isIdle: isBrainIdle,
       logger: {
         warn: (event, fields) =>
@@ -38796,6 +38842,14 @@ async function runServe(
       },
     });
   })().catch(() => () => {});
+  // All fatal Brain startup initialization steps completed cleanly and the
+  // daemon is ready to serve: declare the active signed `brain` layer healthy
+  // (clears startup strikes and ratchets floor/minSeq).
+  try {
+    (globalThis as { __daexBrainBoot?: { markHealthy?: () => void } }).__daexBrainBoot?.markHealthy?.();
+  } catch {
+    // Non-fatal: floor ratchet failure must not interrupt a serving Brain.
+  }
   try {
     await new Promise<void>((resolve) => {
       if (done) {
@@ -49523,7 +49577,25 @@ async function runParsedCli(
           process.stderr.write(`${BRAND.NAME}: cli.daex_alias_failed ${JSON.stringify({ binaryPath: process.execPath, error: alias.error })}\n`);
         }
       }
-      const result = await runServe(plan.rest, parsed.options);
+      let result: Awaited<ReturnType<typeof runServe>>;
+      try {
+        result = await runServe(plan.rest, parsed.options);
+      } catch (error) {
+        const errorCode = (error as { code?: unknown } | null)?.code;
+        const isExpectedRefusal =
+          error instanceof CliUsageError
+          || errorCode === "socket_owned_by_other"
+          || errorCode === "EADDRINUSE";
+        if (!isExpectedRefusal) {
+          try {
+            (globalThis as { __daexBrainBoot?: { recordFailure?: (reason: string) => void } })
+              .__daexBrainBoot?.recordFailure?.("serve_startup_failed");
+          } catch {
+            // Preserve original serve startup error.
+          }
+        }
+        throw error;
+      }
       return {
         output:
           result == null ? "" : formatOutput(result, parsed.options, undefined),

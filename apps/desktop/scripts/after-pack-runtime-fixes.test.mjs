@@ -6,6 +6,7 @@ import test from "node:test";
 import { createRequire } from "node:module";
 
 import asar from "@electron/asar";
+import { FuseState, FuseV1Options, FuseVersion, getCurrentFuseWire } from "@electron/fuses";
 import {
   runtimeFetchedToolPackageNames,
   RUNTIME_FETCHED_TOOL_EXPLANATION,
@@ -13,9 +14,12 @@ import {
 
 const require = createRequire(import.meta.url);
 const {
+  applyElectronFuses,
   assertNoRuntimeFetchedToolPackages,
   assertPackagedRuntimeTargets,
+  buildElectronFuseConfig,
   packagedRuntimeTargetsForContext,
+  resolveElectronFuseTargetPath,
 } = require("./after-pack-runtime-fixes.cjs");
 
 function makeResources(t) {
@@ -208,4 +212,88 @@ test("afterPack rejects Resources/runtime on macOS, Windows, and Linux deb while
   ));
   assert.equal(fs.readFileSync(path.join(resourcesRoot, "runtime", "ade-linux-x64"), "utf8"), "elf-binary");
   assert.equal(fs.readFileSync(path.join(resourcesRoot, "runtime", "ade-linux-x64.native.tar.gz"), "utf8"), "tarball");
+});
+
+test("afterPack Electron tamper fuses match the locked front-door shell contract", async (t) => {
+  const config = buildElectronFuseConfig(FuseVersion, FuseV1Options);
+  assert.equal(config.version, FuseVersion.V1);
+  assert.equal(config.resetAdHocDarwinSignature, false);
+  assert.equal(config[FuseV1Options.RunAsNode], true);
+  assert.equal(config[FuseV1Options.EnableEmbeddedAsarIntegrityValidation], true);
+  assert.equal(config[FuseV1Options.OnlyLoadAppFromAsar], true);
+  assert.equal(config[FuseV1Options.EnableNodeOptionsEnvironmentVariable], false);
+  assert.equal(config[FuseV1Options.EnableNodeCliInspectArguments], false);
+  assert.equal(config[FuseV1Options.GrantFileProtocolExtraPrivileges], true);
+
+  // Platform target binary resolution (macOS .app, Windows .exe, Linux deb, Linux AppImage .bin)
+  assert.equal(
+    resolveElectronFuseTargetPath({ appOutDir: "/out/mac-arm64" }, "darwin", "/out/mac-arm64/ADE.app"),
+    "/out/mac-arm64/ADE.app",
+  );
+  assert.equal(
+    resolveElectronFuseTargetPath(
+      { appOutDir: "/out/win-unpacked", packager: { appInfo: { productFilename: "ADE" } } },
+      "win32",
+      null,
+    ),
+    path.join("/out/win-unpacked", "ADE.exe"),
+  );
+  assert.equal(
+    resolveElectronFuseTargetPath(
+      { appOutDir: "/out/linux-unpacked", packager: { executableName: "ade-desktop" } },
+      "linux",
+      null,
+    ),
+    path.join("/out/linux-unpacked", "ade-desktop"),
+  );
+
+  // Round-trip real @electron/fuses sentinel flipping on a synthetic binary
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-fuses-test-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const exePath = path.join(root, "ADE.exe");
+  const sentinel = Buffer.from("dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX");
+  const fuseCount = 9;
+  const initialWire = Buffer.concat([
+    Buffer.from("FAKE_PE_HEADER"),
+    sentinel,
+    Buffer.from([1, fuseCount]),
+    Buffer.alloc(fuseCount, FuseState.ENABLE),
+    Buffer.from("FAKE_PE_TRAILER"),
+  ]);
+  fs.writeFileSync(exePath, initialWire);
+
+  const result = await applyElectronFuses(
+    { appOutDir: root, packager: { appInfo: { productFilename: "ADE" } } },
+    "win32",
+    null,
+  );
+  assert.equal(result.targetPath, exePath);
+  assert.equal(result.sentinelCount, 1);
+
+  const flipped = await getCurrentFuseWire(exePath);
+  assert.equal(flipped[FuseV1Options.RunAsNode], FuseState.ENABLE);
+  assert.equal(flipped[FuseV1Options.EnableEmbeddedAsarIntegrityValidation], FuseState.ENABLE);
+  assert.equal(flipped[FuseV1Options.OnlyLoadAppFromAsar], FuseState.ENABLE);
+  assert.equal(flipped[FuseV1Options.EnableNodeOptionsEnvironmentVariable], FuseState.DISABLE);
+  assert.equal(flipped[FuseV1Options.EnableNodeCliInspectArguments], FuseState.DISABLE);
+  assert.equal(flipped[FuseV1Options.GrantFileProtocolExtraPrivileges], FuseState.ENABLE);
+
+  // Unsigned macOS dir build (`mac.identity=null`) must reset ad-hoc Darwin signature;
+  // signed macOS build leaves signing to electron-builder (`resetAdHocDarwinSignature: false`).
+  const macAppPath = path.join(root, "ADE.app");
+  fs.mkdirSync(macAppPath, { recursive: true });
+  const unsignedMac = await applyElectronFuses(
+    { appOutDir: root, packager: { platformSpecificBuildOptions: { identity: null } } },
+    "darwin",
+    macAppPath,
+    { flipFuses: async () => 1 },
+  );
+  assert.equal(unsignedMac.fuseConfig.resetAdHocDarwinSignature, true);
+  const signedMac = await applyElectronFuses(
+    { appOutDir: root, packager: { platformSpecificBuildOptions: { identity: "Developer ID" } } },
+    "darwin",
+    macAppPath,
+    { flipFuses: async () => 1 },
+  );
+  assert.equal(signedMac.fuseConfig.resetAdHocDarwinSignature, false);
 });

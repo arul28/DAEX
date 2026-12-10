@@ -172,7 +172,7 @@ export const EVENT_MINUTE_BUDGETS: Record<ProductAnalyticsEventName, number> = {
 };
 
 const STRING_PROPERTIES = new Set([
-  "screen", "feature", "action", "outcome", "app_version", "runtime_mode", "provider", "model_family",
+  "screen", "feature", "action", "outcome", "app_version", "shell_version", "runtime_mode", "provider", "model_family",
   "duration_bucket", "error_kind", "route_kind", "connection_state", "drop_reason", "source", "mode",
   "entry_point", "release_channel", "summary_kind", "reason", "last_command", "leg", "code",
   "escalation_reason", "handoff_step", "blocked_by", "install_source", "trigger", "from_version", "to_version", "user_action",
@@ -195,7 +195,7 @@ const NUMBER_PROPERTIES = new Set([
 ]);
 const BOOLEAN_PROPERTIES = new Set([
   "recoverable", "recovered", "paired", "cached_data", "is_packaged", "native_staging_completed",
-  "dev_brain_running", "replay_active",
+  "dev_brain_running", "replay_active", "layer_applied",
 ]);
 
 // Actions emitted only by daemon services (not user-mutation ledger rows) that
@@ -288,6 +288,12 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // renderer storage migration outcomes (`migrated` | `fresh_profile` |
   // `failed` | `timed_out`). Closed enums only; never keys, paths or errors.
   "ui_origin_migration",
+  // Feature "updates": Chapter 3 Wave 2A signed layer boot-shim safety
+  // outcomes (`layer_boot_fallback`: `to_previous_good` | `to_builtin` | `fallback`;
+  // `layer_quarantined`: `pre_window_boot_failure` | `boot_exception` | `native_crash` | `quarantined`).
+  // Closed enums only; never layer IDs, paths, or error messages.
+  "layer_boot_fallback",
+  "layer_quarantined",
   "scope_selected",
   // A peer settle-tuple write that had to be reconciled through the chokepoint.
   "settle_remote_write_reconciled",
@@ -937,6 +943,9 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // One-time `file://` -> `daex-ui://app/` renderer storage migration outcomes
     // (`ui_origin_migration`, feature "updates"; `failed` is in the common set above).
     "migrated", "fresh_profile", "timed_out",
+    // Signed JS layer boot-shim fallback & quarantine (`layer_boot_fallback`,
+    // `layer_quarantined`, feature "updates"). Closed values only.
+    "to_previous_good", "to_builtin", "pre_window_boot_failure", "boot_exception", "native_crash",
     // Repair ran and the credential store is readable, but nothing on this
     // computer can open what was set aside — the user has to sign in again.
     // Distinct from `failed`, which means the repair itself did not run: the

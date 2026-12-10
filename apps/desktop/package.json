@@ -121,6 +121,7 @@
   },
   "devDependencies": {
     "@electron/asar": "^3.4.1",
+    "@electron/fuses": "^2.1.3",
     "@electron/notarize": "2.5.0",
     "@electron/rebuild": "^4.0.1",
     "@floating-ui/react": "^0.27.19",
@@ -307,8 +308,16 @@
     ],
     "extraResources": [
       {
-        "from": "../ade-cli/dist/cli.cjs",
+        "from": "../ade-cli/dist/brainStub.cjs",
         "to": "ade-cli/cli.cjs"
+      },
+      {
+        "from": "../ade-cli/dist/cli.cjs",
+        "to": "ade-cli/cli-impl.cjs"
+      },
+      {
+        "from": "../ade-cli/dist/layerExec.cjs",
+        "to": "ade-cli/layer-exec.cjs"
       },
       {
         "from": "../ade-cli/dist/watchdogCheck.cjs",
