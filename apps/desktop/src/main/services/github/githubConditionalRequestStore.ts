@@ -53,6 +53,14 @@ type Logger = { warn(event: string, meta?: Record<string, unknown>): void };
 
 type ConditionalRequestStore = GithubConditionalRequestBacking & { close(): void };
 
+/** SQLite says the file is not a database it can read (`SQLITE_CORRUPT`, `SQLITE_NOTADB`). */
+function isDamagedDatabase(error: unknown): boolean {
+  const errcode = (error as { errcode?: unknown } | null)?.errcode;
+  if (errcode === 11 || errcode === 26) return true;
+  const message = error instanceof Error ? error.message : "";
+  return /malformed|not a database|file is encrypted/i.test(message);
+}
+
 function openStore(dir: string, logger: Logger | null): ConditionalRequestStore | null {
   const file = path.join(dir, STORE_FILE_NAME);
   let db: DatabaseSync;
@@ -81,18 +89,26 @@ function openStore(dir: string, logger: Logger | null): ConditionalRequestStore 
     `);
     return opened;
   };
+  const unavailable = (error: unknown): null => {
+    logger?.warn("github.conditional_request_store_unavailable", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  };
   try {
     db = open();
   } catch (error) {
+    // Locked, busy, or no permission: leave the file alone and keep memory.
+    if (!isDamagedDatabase(error)) return unavailable(error);
     // A damaged file is only a cache: start it again once.
+    logger?.warn("github.conditional_request_store_recreated", {
+      error: error instanceof Error ? error.message : String(error),
+    });
     try {
       for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(`${file}${suffix}`, { force: true });
       db = open();
-    } catch {
-      logger?.warn("github.conditional_request_store_unavailable", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return null;
+    } catch (retryError) {
+      return unavailable(retryError);
     }
   }
 
@@ -219,12 +235,7 @@ function openStore(dir: string, logger: Logger | null): ConditionalRequestStore 
 }
 
 let backing: ConditionalRequestStore | null = null;
-let memory: GithubConditionalRequestCache = createGithubConditionalRequestCache(200, undefined, () => backing);
-const shared: GithubConditionalRequestCache = {
-  begin: (key) => memory.begin(key),
-  deleteContaining: (fragment) => memory.deleteContaining(fragment),
-  store: (key, entry, text) => memory.store(key, entry, text),
-};
+const shared: GithubConditionalRequestCache = createGithubConditionalRequestCache(200, undefined, () => backing);
 
 /** The one conditional-request cache of this process. */
 export function sharedGithubConditionalRequestCache(): GithubConditionalRequestCache {
@@ -232,11 +243,11 @@ export function sharedGithubConditionalRequestCache(): GithubConditionalRequestC
 }
 
 /**
- * Benches and tests only: forget what memory holds, as a new process would,
+ * Tests and benches only: forget what memory holds, as a new process would,
  * and keep the file. What a brain restart looks like to the cache.
  */
 export function forgetGithubConditionalRequestMemory(): void {
-  memory = createGithubConditionalRequestCache(200, undefined, () => backing);
+  shared.forgetMemory();
 }
 
 /**

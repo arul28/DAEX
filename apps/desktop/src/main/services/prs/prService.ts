@@ -1939,6 +1939,9 @@ export function createPrService({
   // instance (NOT the db) so it dies with the context on eviction and never
   // crosses into the CRR-replicated kv table (which would contaminate peers).
   let reconcileRunning = false;
+  let reconcileInFlight: Promise<{ open: number; healed: number; closedSwept: boolean }> | null = null;
+  /** A person pressed "Reconcile now" during a catch-up: it is no longer background work. */
+  let reconcilePersonWaiting = false;
   let lastReconcileAtMs = 0;
   let lastClosedSweepAtMs = 0;
 
@@ -11858,16 +11861,31 @@ export function createPrService({
    * refresh up to 25 PRs (about 150 requests). It waits out the quota reserve
    * like the poller (`getBackgroundRequestPauseUntilMs`) and spends under the
    * background ceiling (`githubRequestGate.ts`). `force` is the person's
-   * "Reconcile now", which is exempt from both.
+   * "Reconcile now", which is exempt from both; pressed during a catch-up, it
+   * waits for that one and lifts it out of the ceiling.
    */
   const reconcileOnFocus = async (
     opts: { force?: boolean } = {},
   ): Promise<{ open: number; healed: number; closedSwept: boolean }> => {
     const force = opts?.force === true;
+    if (reconcileInFlight) {
+      if (!force) return { open: 0, healed: 0, closedSwept: false };
+      reconcilePersonWaiting = true;
+      return await reconcileInFlight;
+    }
     if (!force && (await githubService.getBackgroundRequestPauseUntilMs?.() ?? 0) > Date.now()) {
       return { open: 0, healed: 0, closedSwept: false };
     }
-    return await runWithCaller({ background: !force }, () => reconcileOnFocusRun(force));
+    // Another call started one while this one read the pause.
+    if (reconcileInFlight) return await reconcileOnFocus(opts);
+    reconcilePersonWaiting = force;
+    const run = runWithCaller({ background: () => !reconcilePersonWaiting }, () => reconcileOnFocusRun(force));
+    reconcileInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (reconcileInFlight === run) reconcileInFlight = null;
+    }
   };
 
   const reconcileOnFocusRun = async (

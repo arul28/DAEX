@@ -9989,17 +9989,29 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
       // budget lapsed, it disconnected): `callerScope.ts`. A write never
       // takes the signal, so it runs to its real outcome. Either way a
       // person's command is not background work.
+      // The scope ends with the command: a poller it arms is then the
+      // brain's own background work.
+      let answered = false;
       const run = () => runWithCaller(
-        { signal: handler.observesAbort ? context.signal ?? null : null, background: false },
+        {
+          signal: handler.observesAbort ? context.signal ?? null : null,
+          background: false,
+          live: () => !answered,
+        },
         () => handler.handler(commandArgs, context),
       );
-      const result = handler.observesAbort
-        ? await runWithAbortSignal(
-            run,
-            context.signal,
-            "Remote command aborted.",
-          )
-        : await run();
+      let result: unknown;
+      try {
+        result = handler.observesAbort
+          ? await runWithAbortSignal(
+              run,
+              context.signal,
+              "Remote command aborted.",
+            )
+          : await run();
+      } finally {
+        answered = true;
+      }
       // Every command is bounded here, so no handler can build a reply that
       // the transport would refuse (which used to close the connection and
       // make the client reconnect into the same command forever).

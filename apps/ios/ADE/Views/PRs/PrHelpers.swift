@@ -1299,3 +1299,49 @@ struct PrStickyActionBar<Content: View>: View {
   .frame(maxWidth: .infinity, maxHeight: .infinity)
   .background(ADEColor.pageBackground)
 }
+
+// MARK: - GitHub rate-limit notice
+
+/// The desktop's `GithubRateLimitNotice.tsx` on the phone: while GitHub refuses
+/// for a spent quota, or the brain holds background reads back to keep its last
+/// 500 requests for people, the PR screens keep showing what the brain read
+/// last. This says so, so a stale check or review state does not look current.
+/// Nil while GitHub reads go through. Pure.
+func githubRateLimitNoticeText(_ budget: SettingsGitHubBudget?, now: Date = Date()) -> String? {
+  guard let budget else { return nil }
+  func future(_ iso: String?) -> Date? {
+    guard let iso, !iso.isEmpty else { return nil }
+    prDateFormatterLock.lock()
+    let date = prIsoFormatter.date(from: iso) ?? prIsoFallbackFormatter.date(from: iso)
+    prDateFormatterLock.unlock()
+    guard let date, date > now else { return nil }
+    return date
+  }
+  let time: (Date) -> String = { $0.formatted(date: .omitted, time: .shortened) }
+  if budget.failureKind == "rate_limited" {
+    let until = future(budget.retryAt).map { " until \(time($0))" } ?? ""
+    return "GitHub is rate limited\(until). Showing what \(Brand.name) read last."
+  }
+  if let paused = future(budget.pausedUntil) {
+    return "GitHub requests are almost used up until \(time(paused)), so \(Brand.name) is not refreshing in the background. Showing what it read last."
+  }
+  return nil
+}
+
+/// Reads the brain's request budget (no GitHub request: the brain answers from
+/// its own credential health) now and once a minute while the calling view's
+/// task lives, and hands the notice to `update`. An older brain without the
+/// read never shows one.
+@MainActor
+func watchGitHubRateLimitNotice(_ syncService: SyncService, update: @MainActor (String?) -> Void) async {
+  while !Task.isCancelled {
+    if syncService.activeProjectId != nil,
+       !syncService.connectionState.isHostUnreachable,
+       syncService.supportsRemoteAction("github.getRequestBudget"),
+       let budget = try? await syncService.fetchGitHubRequestBudget() {
+      guard !Task.isCancelled else { return }
+      update(githubRateLimitNoticeText(budget))
+    }
+    try? await Task.sleep(for: .seconds(60))
+  }
+}

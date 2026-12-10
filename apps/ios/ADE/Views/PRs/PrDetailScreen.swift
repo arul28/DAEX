@@ -67,6 +67,8 @@ struct PrDetailView: View {
   @State private var reviewerInput = ""
   @State private var commentInput = ""
   @State private var errorMessage: String?
+  /// GitHub rate limited: the brain shows what it read last (`watchGitHubRateLimitNotice`).
+  @State private var githubRateLimitNotice: String?
   @State private var cleanupChoice: PrCleanupChoice = .archive
   @State private var cleanupConfirmationPresented = false
   @State private var filesWorkspaceId: String?
@@ -511,6 +513,13 @@ struct PrDetailView: View {
     .task(id: liveChecksPollKey) {
       guard liveChecksPollKey != nil else { return }
       await pollChecksWhileRunning()
+    }
+    .task(id: isLive && isOnScreen) {
+      guard isLive, isOnScreen else {
+        githubRateLimitNotice = nil
+        return
+      }
+      await watchGitHubRateLimitNotice(syncService) { githubRateLimitNotice = $0 }
     }
     // Reactions and comment edits need to know which account is "you". The
     // PRs list learns it; a PR opened straight from a link asks once.
@@ -1827,6 +1836,9 @@ struct PrDetailView: View {
     var notices: [PrDuoNotice] = []
     if let errorMessage, !syncService.connectionState.isHostUnreachable {
       notices.append(PrDuoNotice(id: "error", message: errorMessage, isError: true))
+    }
+    if isLive, let githubRateLimitNotice {
+      notices.append(PrDuoNotice(id: "github-rate-limited", message: githubRateLimitNotice, isError: false))
     }
     if !unavailableDetailParts.isEmpty {
       let parts = unavailableDetailParts.map { $0.replacingOccurrences(of: "_", with: " ") }.joined(separator: ", ")

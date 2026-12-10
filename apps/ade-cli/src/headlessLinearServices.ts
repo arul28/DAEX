@@ -1,3 +1,4 @@
+import { parseGithubResponseText } from "../../desktop/src/shared/githubConditionalRequestCache";
 import { randomUUID } from "node:crypto";
 import { createGithubIssueOps } from "../../desktop/src/main/services/github/githubIssueOps";
 import { markExpectedGithubFailure } from "../../desktop/src/main/services/github/githubExpectedFailure";
@@ -87,8 +88,8 @@ import {
   type GithubRequestAccountingContext,
   type GithubRequestTokenSource,
 } from "../../desktop/src/main/services/github/githubRequestAccounting";
-import { acquireGithubRequestSlot, githubRequestSignal } from "../../desktop/src/main/services/github/githubRequestGate";
-import { callerStoppedWaitingError, isCallerStoppedWaiting, runWithCaller } from "../../desktop/src/main/services/runtime/callerScope";
+import { admitGithubRequest } from "../../desktop/src/main/services/github/githubRequestGate";
+import { isCallerStoppedWaiting, runWithCaller } from "../../desktop/src/main/services/runtime/callerScope";
 import {
   GITHUB_REST_ISSUE_PR_LIST_MAX_PAGES,
   collectGithubRestPages,
@@ -862,6 +863,8 @@ function boundGitHubResponseBody(
         return await readText();
       } catch (error) {
         if (bodyTimedOut) throw githubTimeoutError("response body");
+        // The caller stopped waiting (`fetchGitHub` tags that abort).
+        if (isCallerStoppedWaiting(controller.signal.reason)) throw controller.signal.reason;
         throw error;
       } finally {
         clearTimeout(timer);
@@ -916,18 +919,13 @@ async function fetchGitHub(
   accounting?: GithubRequestAccountingContext,
 ): Promise<Response> {
   // A read stops when the caller waiting on it has gone (`callerScope.ts`).
-  const upstreamSignal = githubRequestSignal(input, init);
   // Waiting for a slot happens before the timeout starts: the timeout is for
   // GitHub's answer, not for ADE's own queue.
-  let releaseSlot: Awaited<ReturnType<typeof acquireGithubRequestSlot>>;
-  try {
-    releaseSlot = await acquireGithubRequestSlot(upstreamSignal);
-  } catch (error) {
-    if (upstreamSignal?.aborted) throw callerStoppedWaitingError(upstreamSignal.reason);
-    throw error;
-  }
+  const admission = await admitGithubRequest(input, init);
+  const upstreamSignal = admission.signal;
   const controller = new AbortController();
-  const abortFromUpstream = (): void => controller.abort(upstreamSignal?.reason);
+  // Tagged, so a body read cut short by the caller leaving is not a GitHub failure.
+  const abortFromUpstream = (): void => controller.abort(admission.callerGone());
   if (upstreamSignal?.aborted) abortFromUpstream();
   else upstreamSignal?.addEventListener("abort", abortFromUpstream, { once: true });
   const release = (): void => {
@@ -937,8 +935,7 @@ async function fetchGitHub(
   let response: Response;
   try {
     response = await fetchImpl(input, { ...init, signal: controller.signal });
-    // GitHub does not charge a 304: its place under the background ceiling goes back.
-    releaseSlot({ uncounted: response.status === 304 });
+    admission.answered(response.status);
     recordGithubRequestResponse({
       url: input,
       context: accounting,
@@ -947,18 +944,17 @@ async function fetchGitHub(
     });
   } catch (error) {
     release();
-    // No answer: GitHub may never have seen it, so it does not hold a place under the ceiling.
-    releaseSlot({ uncounted: true });
+    admission.unanswered();
     recordGithubRequestTransportFailure({ url: input, context: accounting });
     // The caller stopped waiting: say so, not "timed out".
-    if (upstreamSignal?.aborted) throw callerStoppedWaitingError(upstreamSignal.reason);
+    const gone = admission.callerGone();
+    if (gone) throw gone;
     if (error instanceof Error && error.name === "AbortError") {
       throw githubTimeoutError("request");
     }
     throw error;
   } finally {
     clearTimeout(timer);
-    releaseSlot();
   }
   // `release` now runs when the body settles, not here — the upstream abort has
   // to stay wired through the body phase for it to be cancellable at all.
@@ -1807,12 +1803,8 @@ export function createHeadlessGitHubService(
       // (Unlike the desktop owner, this transport arms no body timeout, so a
       // body that stalls without erroring simply never settles.)
       const text = await response.text().catch(recordTransportFailure);
-      let data: unknown = text;
-      try {
-        data = text.trim().length ? JSON.parse(text) : {};
-      } catch {
-        // Keep non-JSON response bodies for callers and error messages.
-      }
+      // Non-JSON bodies are kept as text for callers and error messages.
+      const data = parseGithubResponseText(text);
       if (!response.ok) {
         const { message, detailed } = githubApiErrorMessage(
           data,

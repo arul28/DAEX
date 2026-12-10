@@ -11401,7 +11401,7 @@ export function createAdeRpcRequestHandler(args: {
         const trustedChatSessionId = TRUSTED_CTO_CHAT_SESSION_BY_REQUEST.get(request) ?? null;
         // Only a read stops when its caller stops waiting (`callerScope.ts`);
         // a write runs to its real outcome, as it always has.
-        const result = await (isCancellableReadAction(domainAction ?? actionName)
+        const result = await (isCancellableReadAction(actionName === "run_ade_action" && domainAction ? domainAction : actionName)
           ? callAction(actionName, actionArgs, trustedChatSessionId)
           : runWithCaller({ signal: null }, () => callAction(actionName, actionArgs, trustedChatSessionId)));
         noteFileWatchAction(actionName, actionArgs, result);
@@ -11643,13 +11643,14 @@ export function createAdeRpcRequestHandler(args: {
 }
 
 /**
- * Actions that only read (`getX`, `listX`, `searchX`, a PR `refresh`): when
- * the client sends `ade/requests/cancel` or drops the connection, the GitHub
- * reads they started stop. Any other action is treated as a write and keeps
- * running to its real outcome.
+ * Actions that only read (`getX`, `listX`, `searchX`, `readX`, `preflightX`, a
+ * PR `refresh`): when the client sends `ade/requests/cancel` or drops the
+ * connection, the GitHub reads they started stop. Any other action is treated
+ * as a write and keeps running to its real outcome. `resolveX` is not here:
+ * `resolveReviewThread`, `resolveApproval` and `resolveBranchDrift` write.
  */
 function isCancellableReadAction(action: string): boolean {
-  return /^(get|list|search|read|preflight|resolve)[A-Z]/.test(action) || action === "refresh";
+  return /^(get|list|search|read|preflight)[A-Z]/.test(action) || action === "refresh";
 }
 
 export type CtoActionCaller = (

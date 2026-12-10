@@ -1,3 +1,4 @@
+import { parseGithubResponseText } from "../../../shared/githubConditionalRequestCache";
 import fs from "node:fs";
 import { createGithubIssueOps } from "./githubIssueOps";
 import { createRepeatedFailureGate } from "../logging/repeatedFailure";
@@ -87,8 +88,8 @@ import {
   type GithubRequestTokenSource,
 } from "./githubRequestAccounting";
 import { readGitTransportStatus, runGitWithGithubAuthFallback, setGitTransportTokenReader } from "../git/gitTransportAuth";
-import { acquireGithubRequestSlot, githubRequestSignal } from "./githubRequestGate";
-import { callerStoppedWaitingError, isCallerStoppedWaiting, runWithCaller } from "../runtime/callerScope";
+import { admitGithubRequest } from "./githubRequestGate";
+import { isCallerStoppedWaiting, runWithCaller } from "../runtime/callerScope";
 import { attachGitHubServiceHealth } from "./githubStatusPage";
 import {
   classifyGitHubAuthFailure,
@@ -542,26 +543,21 @@ async function fetchGitHub(
   beforeSend?: () => void,
 ): Promise<Response> {
   // A read stops when the caller waiting on it has gone (`callerScope.ts`).
-  const upstreamSignal = githubRequestSignal(input, init);
   // Waiting for a slot happens before the timeout starts: the timeout is for
   // GitHub's answer, not for ADE's own queue.
-  let releaseSlot: Awaited<ReturnType<typeof acquireGithubRequestSlot>>;
-  try {
-    releaseSlot = await acquireGithubRequestSlot(upstreamSignal);
-  } catch (error) {
-    if (upstreamSignal?.aborted) throw callerStoppedWaitingError(upstreamSignal.reason);
-    throw error;
-  }
+  const admission = await admitGithubRequest(input, init);
+  const upstreamSignal = admission.signal;
   if (beforeSend) {
     try {
       beforeSend();
     } catch (error) {
-      releaseSlot({ uncounted: true });
+      admission.unanswered();
       throw error;
     }
   }
   const controller = new AbortController();
-  const onUpstreamAbort = (): void => controller.abort(upstreamSignal?.reason);
+  // Tagged, so a body read cut short by the caller leaving is not a GitHub failure.
+  const onUpstreamAbort = (): void => controller.abort(admission.callerGone());
   if (upstreamSignal?.aborted) onUpstreamAbort();
   else upstreamSignal?.addEventListener("abort", onUpstreamAbort, { once: true });
   const cleanupUpstreamAbort = (): void => {
@@ -576,8 +572,7 @@ async function fetchGitHub(
   try {
     const response = await fetch(input, { ...init, signal: controller.signal });
     clearTimeout(timer);
-    // GitHub does not charge a 304: its place under the background ceiling goes back.
-    releaseSlot({ uncounted: response.status === 304 });
+    admission.answered(response.status);
     recordGithubRequestResponse({
       url: input,
       context: accounting,
@@ -591,13 +586,13 @@ async function fetchGitHub(
     });
   } catch (error) {
     cleanupUpstreamAbort();
-    // No answer: GitHub may never have seen it, so it does not hold a place under the ceiling.
-    releaseSlot({ uncounted: true });
+    admission.unanswered();
     recordGithubRequestTransportFailure({ url: input, context: accounting });
     if (headerTimedOut) {
       throw githubRequestTimeoutError("request");
     }
-    if (upstreamSignal?.aborted) throw callerStoppedWaitingError(upstreamSignal.reason);
+    const gone = admission.callerGone();
+    if (gone) throw gone;
     if (controller.signal.aborted && controller.signal.reason instanceof Error) {
       throw controller.signal.reason;
     }
@@ -605,7 +600,6 @@ async function fetchGitHub(
     throw error;
   } finally {
     clearTimeout(timer);
-    releaseSlot();
   }
 }
 
@@ -1862,12 +1856,8 @@ export function createGithubService({
       // The body has its own timeout, so a response that stalls mid-stream
       // fails here rather than above — same shape, same record.
       const text = await response.text().catch(recordTransportFailure);
-      let data: unknown = text;
-      try {
-        data = text.trim().length ? JSON.parse(text) : {};
-      } catch {
-        // Keep non-JSON response bodies for callers and error messages.
-      }
+      // Non-JSON bodies are kept as text for callers and error messages.
+      const data = parseGithubResponseText(text);
 
       if (!response.ok) {
         const { message, detailed } = githubApiErrorMessage(
