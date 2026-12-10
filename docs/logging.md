@@ -417,6 +417,11 @@ closed `ade_feature_used` actions under `feature: "updates"`:
   What's New overlay stayed quiet after an automatic install), `opened`
   (`mode: "manual"`, user clicked the quiet pill), or `dismissed`
   (`mode: "manual"`), one-hour dedupe.
+- `ui_origin_migration` (`mode: "automatic"`, `desktop`): `migrated`
+  (one-time `file://` → `daex-ui://app/` localStorage and IndexedDB migration
+  verified and marked done), `fresh_profile` (clean install with no legacy
+  storage skipped hidden migration windows), `failed`, or `timed_out`, 24-hour
+  dedupe.
 Never versions, URLs, ring notes, paths or raw errors.
 
 **Budgets.** Capture is lazy and batched, with a hard installation-wide budget

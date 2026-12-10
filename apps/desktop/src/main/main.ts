@@ -74,7 +74,6 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import type * as NodePty from "node-pty";
 type NodePtyType = typeof NodePty;
 import { isAdeRuntimeNamedPipePath } from "../shared/adeRuntimeIpc";
@@ -122,7 +121,7 @@ import { accountProjectOrigins, type AccountProjectView } from "../shared/accoun
 import { isAdeCloudBinding } from "../shared/adeCloud/binding";
 import { normalizeGitRemoteIdentity } from "../shared/crossMachineHandoff";
 import { sameMachineKey } from "../shared/machineAddress";
-import { isTrustedAdeRendererSender } from "./services/ipc/trustedRendererSender";
+import { createTrustedIpcHandle, isTrustedAdeRendererSender } from "./services/ipc/trustedRendererSender";
 import { connectBrowserToNowPlaying, registerHomeWidgetsIpc } from "./services/home/registerHomeWidgetsIpc";
 import { registerAppBundleOwnershipIpc } from "./services/updates/registerAppBundleOwnershipIpc";
 import { createClientUpdateGateService, registerClientUpdateGateIpc } from "./services/updates/clientUpdateGate";
@@ -558,6 +557,18 @@ import {
   type CrashRefereeTelemetryEvent,
   type DesktopCrashReferee,
 } from "./services/updates/desktopCrashReferee";
+import {
+  DAEX_UI_INDEX_URL,
+  DAEX_UI_SCHEME,
+  DAEX_UI_SCHEME_PRIVILEGES,
+  markDaexBootHealthy,
+  registerDaexUiProtocol,
+} from "./services/uiProtocol/daexUiProtocol";
+import {
+  isLegacyOriginMigrationInProgress,
+  runLegacyOriginMigration,
+  type OriginMigrationAnalyticsOutcome,
+} from "./services/uiProtocol/legacyOriginMigration";
 import { createAutoUpdateService, shouldShowInstalledNotice, WINDOWS_PREPARE_WATCHDOG_MS } from "./services/updates/autoUpdateService";
 import {
   createRecentInteractionBlocker,
@@ -1082,7 +1093,7 @@ function getRendererUrl(): string {
   if (!app.isPackaged) {
     return "http://localhost:5173";
   }
-  return pathToFileURL(path.join(__dirname, "../renderer/index.html")).toString();
+  return DAEX_UI_INDEX_URL;
 }
 
 /**
@@ -1505,7 +1516,7 @@ async function createWindow(args: {
   const toErrorMessage = (error: unknown): string =>
     error instanceof Error ? `${error.name}: ${error.message}` : String(error);
 
-  // Set CSP dynamically so it works with both http:// (dev) and file:// (production).
+  // Set CSP dynamically so it works with both http:// (dev) and daex-ui://app/ (production).
   const isDevMode = !!process.env.VITE_DEV_SERVER_URL;
   const cspPolicy = buildRendererCspPolicy(isDevMode, {
     replayConnectSources: sessionReplayConnectSources(),
@@ -1805,7 +1816,7 @@ async function createWindow(args: {
       const devBase = process.env.VITE_DEV_SERVER_URL;
       if (devBase && url.startsWith(devBase)) return;
     }
-    if (url === allowed) return;
+    if (url === allowed || url.startsWith(`${allowed}#`)) return;
     event.preventDefault();
   });
 
@@ -1936,6 +1947,10 @@ async function createWindow(args: {
 // Register custom protocol for serving local artifact files (images, videos) to the renderer.
 // Must be called before app.whenReady().
 protocol.registerSchemesAsPrivileged([
+  {
+    scheme: DAEX_UI_SCHEME,
+    privileges: DAEX_UI_SCHEME_PRIVILEGES,
+  },
   {
     scheme: "ade-artifact",
     privileges: { standard: false, supportFetchAPI: true, stream: true },
@@ -2392,6 +2407,35 @@ app.whenReady().then(async () => {
   app.on("will-quit", () => {
     void artifactMediaServer.close();
   });
+
+  // Serve the packaged renderer over the privileged `daex-ui://app/` origin
+  // (from a verified in-memory layer reader when installed, else `dist/renderer`).
+  registerDaexUiProtocol({
+    protocol,
+    rendererRoot: path.join(__dirname, "../renderer"),
+    logger: getMachineMainLogger(),
+  });
+
+  // One-time, non-destructive migration of legacy `file://` localStorage +
+  // IndexedDB into `daex-ui://app/` before opening the first main window.
+  let pendingOriginMigrationOutcome: OriginMigrationAnalyticsOutcome | null = null;
+  if (app.isPackaged) {
+    const originMigrationResult = await runLegacyOriginMigration({
+      userDataDir: app.getPath("userData"),
+      rendererRoot: path.join(__dirname, "../renderer"),
+      preloadPath: path.join(__dirname, "../preload/originMigrate.cjs"),
+      appVersion: app.getVersion(),
+      logger: getMachineMainLogger(),
+    });
+    if (
+      originMigrationResult.outcome === "migrated"
+      || originMigrationResult.outcome === "fresh_profile"
+      || originMigrationResult.outcome === "failed"
+      || originMigrationResult.outcome === "timed_out"
+    ) {
+      pendingOriginMigrationOutcome = originMigrationResult.outcome;
+    }
+  }
 
   // Handle ade-scene:// requests — serves agent-authored scenes from memory.
   // The id in `ade-scene://view/<id>` is a key into `sceneDocumentStore`, never
@@ -3034,6 +3078,19 @@ app.whenReady().then(async () => {
     const reveal = pendingWindowRevealByWebContentsId.get(event.sender.id);
     if (reveal) reveal();
   });
+  let layerHealthyReported = false;
+  const trustedLayerHealthyHandle = createTrustedIpcHandle(getMachineMainLogger());
+  trustedLayerHealthyHandle(IPC.layerHealthy, () => {
+    if (!layerHealthyReported) {
+      layerHealthyReported = true;
+      markDaexBootHealthy({
+        desktopCrashReferee,
+        pid: process.pid,
+        logger: getMachineMainLogger(),
+      });
+    }
+    return { ok: true as const };
+  });
   // Unsaved Monaco editor counts & live voice dictation reported by each
   // renderer window so `TrueIdleGate`, `quitPrompt`, and `updateImpactProbe`
   // never silently discard unsaved files or drop an active recording.
@@ -3323,6 +3380,20 @@ app.whenReady().then(async () => {
     }
   };
   flushCrashRefereeTelemetry();
+  if (pendingOriginMigrationOutcome) {
+    productAnalyticsService.captureInternal({
+      event: "ade_feature_used",
+      surface: "desktop",
+      properties: {
+        feature: "updates",
+        action: "ui_origin_migration",
+        outcome: pendingOriginMigrationOutcome,
+        mode: "automatic",
+      },
+      dedupeKey: `updates:ui_origin_migration:${pendingOriginMigrationOutcome}`,
+      minimumIntervalMs: 24 * 60 * 60_000,
+    });
+  }
   // In-app surveys: this computer's own usage days, kept only while analytics
   // is on. A launch is counted a moment after startup, and a window focus
   // records the day once (no I/O for any later focus that day).
@@ -13557,5 +13628,6 @@ app.whenReady().then(async () => {
 });
 
 app.on("window-all-closed", () => {
+  if (isLegacyOriginMigrationInProgress()) return;
   if (process.platform !== "darwin") app.quit();
 });

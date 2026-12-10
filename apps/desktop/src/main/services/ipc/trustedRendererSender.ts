@@ -3,19 +3,21 @@ import { AdeExpectedError } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
 
 /**
- * Whether a URL is ADE's own renderer: the dev server's origin when
+ * Whether a URL is DAEX's own renderer: the dev server's origin when
  * `VITE_DEV_SERVER_URL` is set, `http://localhost:5173` for an unpackaged
  * build started without it (what `main.ts` `getRendererUrl()` loads then),
- * else the packaged `renderer/index.html` on disk. A page in the built-in
- * browser or an agent-authored scene frame is none of these.
+ * else the packaged privileged `daex-ui://app/...` origin (excluding isolated
+ * helper documents like `/origin-migrate.html` and `/scene-frame.html`). A page
+ * in the built-in browser, a `file://` document, or an agent-authored scene
+ * frame is none of these.
  */
 export function isTrustedAdeRendererUrl(rawUrl: string | null | undefined): boolean {
   if (!rawUrl) return false;
   // Every trusted IPC call asks this, with the same few frame URLs. The answer
   // depends only on the URL, the dev server setting and `app.isPackaged`, so
-  // it is kept per URL and dev server setting.
+  // it is kept per URL, packaged flag, and dev server setting.
   const devServerUrl = process.env.VITE_DEV_SERVER_URL ?? "";
-  const key = `${devServerUrl}\u0000${rawUrl}`;
+  const key = `${devServerUrl}\u0000${app.isPackaged ? "1" : "0"}\u0000${rawUrl}`;
   const known = trustedUrlVerdicts.get(key);
   if (known !== undefined) return known;
   const verdict = classifyRendererUrl(rawUrl, devServerUrl);
@@ -27,13 +29,16 @@ export function isTrustedAdeRendererUrl(rawUrl: string | null | undefined): bool
 
 const TRUSTED_URL_VERDICT_LIMIT = 64;
 const trustedUrlVerdicts = new Map<string, boolean>();
+const UNTRUSTED_DAEX_UI_PATHS = new Set(["/origin-migrate.html", "/scene-frame.html"]);
 
 function classifyRendererUrl(rawUrl: string, devServerUrl: string): boolean {
   try {
     const url = new URL(rawUrl);
     if (devServerUrl) return url.origin === new URL(devServerUrl).origin;
     if (!app.isPackaged && url.origin === "http://localhost:5173") return true;
-    return url.protocol === "file:" && /\/renderer\/index\.html$/.test(decodeURIComponent(url.pathname));
+    if (url.protocol !== "daex-ui:" || url.host !== "app") return false;
+    const normalizedPath = decodeURIComponent(url.pathname).toLowerCase();
+    return !UNTRUSTED_DAEX_UI_PATHS.has(normalizedPath);
   } catch {
     return false;
   }

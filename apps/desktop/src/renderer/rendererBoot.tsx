@@ -2,7 +2,7 @@
  * The renderer's startup, loaded by `main.tsx` once `window.ade` exists (the
  * Electron preload's, or the browser mock's in a Vite-only preview).
  */
-import React, { useLayoutEffect } from "react";
+import React, { useEffect, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { MotionConfig } from "motion/react";
 import "./index.css";
@@ -191,6 +191,23 @@ try {
   // non-fatal — fall back to the persisted/default font size
 }
 
+let layerHealthyPingSent = false;
+
+/**
+ * Mounted inside `RendererErrorBoundary` as the last sibling after `<App />`.
+ * Once the React root commits cleanly without hitting the error boundary,
+ * performs one trusted IPC round-trip (`daex:layer-healthy`) so the boot shim
+ * and crash referee know the UI actually rendered.
+ */
+function LayerHealthyPing() {
+  useEffect(() => {
+    if (layerHealthyPingSent) return;
+    layerHealthyPingSent = true;
+    void window.ade?.app?.notifyLayerHealthy?.().catch(() => undefined);
+  }, []);
+  return null;
+}
+
 /**
  * Marks the end of the first commit: its layout effects run after the whole
  * app's, as the last sibling. Diagnostics only; it draws nothing.
@@ -211,6 +228,7 @@ createRoot(document.getElementById("root")!).render(
     <RootWrapper>
       <RendererErrorBoundary>
         <App />
+        <LayerHealthyPing />
       </RendererErrorBoundary>
       <BootCommitMark />
     </RootWrapper>

@@ -8485,6 +8485,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       },
       initialLaunchGateResolved: browserMockGateState() === null,
       notifyRendererReady: () => {},
+      notifyLayerHealthy: resolved({ ok: true as const }),
       getLaunchGateState: async () => ({ resolved: browserMockGateState() === null }),
       resolveLaunchGate: resolved({ resolved: true as const }),
       setWindowProjectTabs: resolved({ openProjectTabs: [MOCK_PROJECT] }),

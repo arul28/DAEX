@@ -1506,6 +1506,8 @@ declare global {
         initialLaunchGateResolved?: boolean;
         /** Tell main that the window's initial interactive surface has painted so it can show. */
         notifyRendererReady?: () => void;
+        /** Tell main once after React root mounts and IPC round-trip succeeds that the UI layer is healthy. */
+        notifyLayerHealthy?: () => Promise<{ ok: true }>;
         getLaunchGateState: () => Promise<{ resolved: boolean }>;
         resolveLaunchGate: () => Promise<{ resolved: true }>;
         setWindowProjectTabs: (

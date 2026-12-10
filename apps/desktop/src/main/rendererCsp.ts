@@ -30,7 +30,11 @@ export function shouldApplyRendererCsp(
   }
 
   if (!options.isDevMode) {
-    return url.protocol === "file:" || url.protocol === "app:";
+    return (
+      (url.protocol === "daex-ui:" && url.host === "app")
+      || url.protocol === "file:"
+      || url.protocol === "app:"
+    );
   }
 
   if (options.devServerUrl) {
@@ -87,7 +91,20 @@ function isRemoteFrameOrigin(url: string): boolean {
  * build serves renderer-framed local documents over these, so the navigation
  * door must name them even though the dev CSP does not.
  */
-export const PACKAGED_FRAME_SCHEMES = ["file:", "app:"] as const;
+export const PACKAGED_FRAME_SCHEMES = ["daex-ui:", "file:", "app:"] as const;
+
+function isAllowedPackagedFrameUrl(url: string): boolean {
+  if (!PACKAGED_FRAME_SCHEMES.some((scheme) => url.startsWith(scheme))) return false;
+  if (url.startsWith("daex-ui:")) {
+    try {
+      const parsed = new URL(url);
+      return parsed.protocol === "daex-ui:" && parsed.host === "app";
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
 
 /**
  * May a SUBFRAME navigate to this URL?
@@ -103,7 +120,7 @@ export function isRendererFrameNavigationAllowed(
   if (!url) return false;
   if (url === options.rendererUrl) return true;
   if (FRAME_SRC_EXTRA_SCHEMES.some((scheme) => url.startsWith(scheme))) return true;
-  if (PACKAGED_FRAME_SCHEMES.some((scheme) => url.startsWith(scheme))) return true;
+  if (isAllowedPackagedFrameUrl(url)) return true;
   // By parsed origin, never by prefix: `https://nomac.app.evil.example` is
   // not the viewer.
   if (isRemoteFrameOrigin(url)) return true;
@@ -156,7 +173,7 @@ export function buildRendererCspPolicy(
 ): string {
   const cspSources = isDevMode
     ? "'self' http://localhost:* http://127.0.0.1:*"
-    : "'self' file: app:";
+    : "'self' daex-ui: file: app:";
   const cspWsSources = isDevMode ? " ws://localhost:* ws://127.0.0.1:*" : "";
   // Local http carries the simulator stream helpers and the proof video media
   // server (`artifactMediaServer.ts`), which is why media-src names it.

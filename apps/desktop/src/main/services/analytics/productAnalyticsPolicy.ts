@@ -284,6 +284,10 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // What's New pill (`suppressed` | `opened` | `dismissed`). Closed enums only.
   "brain_kickstart_restart",
   "automatic_whats_new",
+  // Feature "updates": Chapter 3 Wave 2 one-time `file://` -> `daex-ui://app/`
+  // renderer storage migration outcomes (`migrated` | `fresh_profile` |
+  // `failed` | `timed_out`). Closed enums only; never keys, paths or errors.
+  "ui_origin_migration",
   "scope_selected",
   // A peer settle-tuple write that had to be reconciled through the chokepoint.
   "settle_remote_write_reconciled",
@@ -916,6 +920,9 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // macOS `launchctl kickstart -k` intentional restart fallback (`brain_kickstart_restart`)
     // and quiet automatic What's New pill suppression/dismissal (`automatic_whats_new`).
     "fallback", "suppressed", "dismissed",
+    // One-time `file://` -> `daex-ui://app/` renderer storage migration outcomes
+    // (`ui_origin_migration`, feature "updates"; `failed` is in the common set above).
+    "migrated", "fresh_profile", "timed_out",
     // Repair ran and the credential store is readable, but nothing on this
     // computer can open what was set aside — the user has to sign in again.
     // Distinct from `failed`, which means the repair itself did not run: the

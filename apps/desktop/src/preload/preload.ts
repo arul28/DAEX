@@ -6377,6 +6377,8 @@ const adeBridge = {
     notifyRendererReady: (): void => {
       ipcRenderer.send(IPC.appRendererReady);
     },
+    notifyLayerHealthy: async (): Promise<{ ok: true }> =>
+      ipcRenderer.invoke(IPC.layerHealthy),
     getLaunchGateState: async (): Promise<{ resolved: boolean }> =>
       ipcRenderer.invoke(IPC.appGetLaunchGateState),
     resolveLaunchGate: async (): Promise<{ resolved: true }> =>

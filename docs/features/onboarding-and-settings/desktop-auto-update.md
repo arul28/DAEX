@@ -28,6 +28,13 @@ Paths are relative to `apps/desktop/src/` unless they start with `apps/`.
   evidenced pre-window crash referee and external fallback payload rescue cache
   (stored outside the app bundle under `~/.ade/rescue/` /
   `%LOCALAPPDATA%\ADE\rescue\`).
+- `main/services/uiProtocol/daexUiProtocol.ts`,
+  `main/services/uiProtocol/legacyOriginMigration.ts`,
+  `shared/originStorageCodec.ts`, `preload/originMigratePreload.ts`,
+  `renderer/public/origin-migrate.html`: privileged `daex-ui://app/` renderer
+  origin, verified in-memory layer reader hook (`__daexBoot`), automatic
+  one-time `file://` → `daex-ui://app/` storage migration, and the
+  `daex:layer-healthy` renderer mount health ping.
 - `trueIdleGate.ts`, `apps/ade-cli/src/services/runtime/brainQuietAutoUpdater.ts`:
   awake true-idle gating and closed-app always-on Brain quiet auto-updates.
 - `updateTransaction.ts`, `runtimeRestartVerification.ts`: the post-update
@@ -195,6 +202,23 @@ Beta is an update track of the normal install, not a separate app: same
   newer than the marker and within the same OS boot, ignoring force-quits and
   OS reboots), DAEX quarantines the version into `skippedVersions` and rolls
   back atomically from the external rescue cache outside the app bundle.
+- **Privileged `daex-ui://app/` renderer origin & mount health ping**: packaged
+  builds register `daex-ui` as a standard secure scheme (`daexUiProtocol.ts`),
+  serve renderer assets exclusively for host `app` (from a verified in-memory
+  layer reader via `globalThis.__daexBoot?.getVerifiedReader?.("desktop")` when
+  active, else `dist/renderer/` with strict traversal/symlink containment and
+  HTTP `Range` byte serving for `.mp4` media), and enforce strict
+  `daex-ui://app` origin checks in `trustedRendererSender.ts` (dropping the
+  legacy `file:` suffix check). On first packaged launch after upgrading,
+  `legacyOriginMigration.ts` runs a bounded, non-destructive, one-time migration
+  of legacy `file://` `localStorage` and IndexedDB databases (including `Blob`
+  and binary payloads via `originStorageCodec.ts`) over ephemeral
+  `webContents.id`-scoped IPC channels, writing `<userData>/daex-ui-origin-migrated.json`
+  atomically only after verification (and fast-skipping fresh profiles with no
+  legacy storage). After React mounts without hitting `RendererErrorBoundary`,
+  `rendererBoot.tsx` sends one trusted `daex:layer-healthy` IPC round-trip so
+  the boot shim (`__daexBoot?.markHealthy?.()`) and crash referee confirm the UI
+  actually rendered.
 - **Other machines.** Remote "Update & restart"
   (`apps/ade-cli/src/services/runtime/machineUpdateAndRestart.ts`) never moves a
   machine across tracks and enforces `skippedVersions`. `GET /releases/latest`
