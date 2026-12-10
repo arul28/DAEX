@@ -116,10 +116,13 @@ export function createRemoteMcpEvents(deps: McpEventsDeps) {
   const replies = new WeakMap<McpHubEntry, Promise<ReplyRead>>();
 
   const identityOf = (entry: McpHubEntry): Promise<McpChatIdentity | null> => {
+    if (!entry.sessionId) return Promise.resolve(null);
     let pending = identities.get(entry);
     if (!pending) {
-      const source = entry.sessionId ? mcpChatSource(entry.projectId) : null;
-      pending = source && entry.sessionId ? source.identity(entry.sessionId).catch(readFailed("identity", entry.sessionId)) : Promise.resolve(null);
+      const source = mcpChatSource(entry.projectId);
+      // Project runtime not open yet (e.g. just after restart): don't poison the cache with null.
+      if (!source) return Promise.resolve(null);
+      pending = source.identity(entry.sessionId).catch(readFailed("identity", entry.sessionId));
       identities.set(entry, pending);
     }
     return pending;
@@ -131,24 +134,26 @@ export function createRemoteMcpEvents(deps: McpEventsDeps) {
   });
 
   const replyOf = (entry: McpHubEntry): Promise<ReplyRead> => {
+    const sessionId = entry.sessionId;
+    if (!sessionId) return Promise.resolve(null);
     let pending = replies.get(entry);
     if (!pending) {
       const source = mcpChatSource(entry.projectId);
-      const sessionId = entry.sessionId;
-      pending = source && sessionId
-        ? source.finalReply(sessionId, entry.turnId, entry.turnStartedAt, entry.at, entry.nextTurnStartedAt).then((reply) => {
-          if (!reply?.text.trim()) return null;
-          const text = redactOutgoingChatText(reply.text.trim());
-          return {
-            text: text.length > MAX_REPLY_CHARS ? `${text.slice(0, MAX_REPLY_CHARS - 1)}…` : text,
-            messageId: reply.messageId,
-            ...(text.length > MAX_REPLY_CHARS ? { truncated: true } : {}),
-          };
-        }).catch((error: unknown): ReplyRead => {
-          readFailed("reply", sessionId)(error);
-          return REPLY_READ_FAILED;
-        })
-        : Promise.resolve(null);
+      // Project runtime not open yet (e.g. just after restart): treat as unavailable rather than
+      // "no reply" (so quiet/scheduled turns are never hidden) and don't cache until the project opens.
+      if (!source) return Promise.resolve(REPLY_READ_FAILED);
+      pending = source.finalReply(sessionId, entry.turnId, entry.turnStartedAt, entry.at, entry.nextTurnStartedAt).then((reply) => {
+        if (!reply?.text.trim()) return null;
+        const text = redactOutgoingChatText(reply.text.trim());
+        return {
+          text: text.length > MAX_REPLY_CHARS ? `${text.slice(0, MAX_REPLY_CHARS - 1)}…` : text,
+          messageId: reply.messageId,
+          ...(text.length > MAX_REPLY_CHARS ? { truncated: true } : {}),
+        };
+      }).catch((error: unknown): ReplyRead => {
+        readFailed("reply", sessionId)(error);
+        return REPLY_READ_FAILED;
+      });
       replies.set(entry, pending);
       // Just after the turn, the reply may still be on its way to the file. A failed read is
       // not kept either: the next read of this event tries once more.

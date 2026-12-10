@@ -901,6 +901,16 @@ export async function readEnvelopesBackToSequence(args: {
       reachedSince = true;
       break;
     }
+    // Only non-imported (live) envelopes have monotonic timestamps; imported rows can carry
+    // older source timestamps appended after live events, so never stop early on them alone.
+    if (sinceAtMs !== null && page.envelopes.some((entry) => {
+      if (entry.provenance) return false;
+      const at = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
+      return Number.isFinite(at) && at < sinceAtMs;
+    })) {
+      reachedSince = true;
+      break;
+    }
     if (!page.hasMore) {
       reachedSince = true;
       break;
