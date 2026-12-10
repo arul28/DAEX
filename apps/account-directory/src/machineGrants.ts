@@ -221,7 +221,7 @@ export async function storeMachineGrant(
   const sealed = await seal(key, args.refreshToken, grantAad(args.userId, args.machineKey, grantId));
   const clerkSessionId = args.clerkSessionId?.trim() || null;
   const bypassCap = args.bypassCap === true || args.revokeOlder;
-  const result = await env.DB.prepare(`
+  const grantInsert = env.DB.prepare(`
     insert into machine_grants (user_id, machine_key, grant_id, sealed_refresh_token, oauth_client_id, created_at, revoke_requested_at, revoke_next_at, clerk_session_id)
     -- An upload that lands after Remove (?9 = 1), an explicit queue (?11 = 1),
     -- or a grant for a session already recorded in revoked_sessions goes
@@ -261,19 +261,23 @@ export async function storeMachineGrant(
     args.queueIfSignedOut ? 1 : 0,
     clerkSessionId,
     args.queueImmediately ? 1 : 0,
-  ).run();
-  if ((result.meta?.changes ?? 0) === 0) {
+  );
+  // One transaction: a kept grant with a session is never left off
+  // `checkGrantSessions`'s schedule, where it is due at once.
+  const [result] = await env.DB.batch([
+    grantInsert,
+    env.DB.prepare(`
+      insert into clerk_session_checks (user_id, clerk_session_id, next_check_at)
+      select ?1, ?2, ?3
+       where ?2 is not null
+         and exists (select 1 from machine_grants where user_id = ?1 and machine_key = ?4 and grant_id = ?5)
+      on conflict (user_id, clerk_session_id) do nothing
+    `).bind(args.userId, clerkSessionId, args.nowMs, args.machineKey, grantId),
+  ]);
+  if ((result?.meta?.changes ?? 0) === 0) {
     const kept = await env.DB.prepare("select 1 as n from machine_grants where user_id = ? and machine_key = ? and grant_id = ?")
       .bind(args.userId, args.machineKey, grantId).first<{ n: number }>();
     if (!kept) return "too_many";
-  }
-  if (clerkSessionId) {
-    // The session the grant was made through joins `checkGrantSessions`'s schedule, due at once.
-    await env.DB.prepare(`
-      insert into clerk_session_checks (user_id, clerk_session_id, next_check_at)
-      values (?1, ?2, ?3)
-      on conflict (user_id, clerk_session_id) do nothing
-    `).bind(args.userId, clerkSessionId, args.nowMs).run();
   }
   if (args.revokeOlder && args.machineKey) {
     // Queued, not sent here: the cron sends it within a minute, so the sign-in
