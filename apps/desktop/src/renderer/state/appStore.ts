@@ -1694,8 +1694,8 @@ function withDueScheduledLook(prefs: PersistedUserPreferences): PersistedUserPre
     const next = withScheduledLook(prefs, due.slot.look, readSystemColorScheme());
     if (!isOriginMigrationPending()) {
       persistUserPreferencesFrom(next);
+      markSlotApplied(due);
     }
-    markSlotApplied(due);
     return next;
   } catch (error) {
     captureError(error, { tags: { area: "appearance-schedule.launch" }, handled: true });
