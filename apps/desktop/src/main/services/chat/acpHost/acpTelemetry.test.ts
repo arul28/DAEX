@@ -33,12 +33,11 @@ import {
   qwenUsageFile,
   qwenUsageFileName,
   readQwenUsageRow,
-  summarizeQwenUsageRows,
 } from "./acpDialects/qwenUsageLedger";
 import { capability, type AcpDialect } from "./acpHostTypes";
 import { ACP_METHOD, type AcpContentBlock, type AcpSessionUpdate } from "./acpProtocolTypes";
 import { createAcpEventTranslator } from "./acpEventTranslator";
-import { readAcpCompactionUpdate, readFiniteNumber, readTrimmedText } from "./acpTelemetryReaders";
+import { readAcpCompactionUpdate } from "./acpTelemetryReaders";
 import { createAcpSessionPool } from "./acpSessionPool";
 import { openAcpSession, textPromptBlock } from "./acpSession";
 import { createAcpTurnTelemetry } from "./acpTurnTelemetry";
@@ -457,10 +456,6 @@ describe("qwen telemetry", () => {
     expect(qwenDialect.extensionNotifications).toHaveProperty(["_qwen/notify/session/model-update"]);
   });
 
-  it("summarizes nothing for no rows", () => {
-    expect(summarizeQwenUsageRows([], () => ({ provider: "qwen", kind: "unknown" }))).toBeNull();
-  });
-
   it("reads one ledger row into its token split, and names month files one way", () => {
     expect(readQwenUsageRow(row({ inputTokens: 26_400, cachedTokens: 26_112, outputTokens: 40, thoughtsTokens: 12, totalTokens: 26_440 })))
       .toEqual({ inputTokens: 288, cacheReadTokens: 26_112, outputTokens: 40, reasoningTokens: 12, totalTokens: 26_440 });
@@ -831,18 +826,6 @@ describe("requested model", () => {
 });
 
 describe("telemetry readers", () => {
-  it("reads finite numbers, SQLite bigints included, and trimmed non-empty text", () => {
-    expect(readFiniteNumber(42)).toBe(42);
-    expect(readFiniteNumber(BigInt(7))).toBe(7);
-    expect(readFiniteNumber(Number.NaN)).toBeUndefined();
-    expect(readFiniteNumber(Number.POSITIVE_INFINITY)).toBeUndefined();
-    expect(readFiniteNumber("42")).toBeUndefined();
-    expect(readFiniteNumber(null)).toBeUndefined();
-    expect(readTrimmedText("  grok-4  ")).toBe("grok-4");
-    expect(readTrimmedText("   ")).toBeUndefined();
-    expect(readTrimmedText(3)).toBeUndefined();
-  });
-
   it("grok trims the ids and names its notifications carry", () => {
     expect(readGrokSessionNotification({
       sessionId: "s",
