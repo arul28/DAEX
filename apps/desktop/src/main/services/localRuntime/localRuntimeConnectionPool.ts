@@ -67,6 +67,7 @@ import {
   resolveLayersRootDir,
   resolveLayerSigningConfig,
 } from "../shared/layers";
+import { isLayerApplied, shellAppVersion } from "../updates/effectiveAppVersion";
 import { reportLayerTelemetryToSentry } from "../updates/layerTelemetry";
 import { resolveMovedProjectRoot } from "../../../../../ade-cli/src/services/projects/projectMove/moveJournal";
 import { requestAdeRuntimeShutdown } from "../../../../../ade-cli/src/serviceManager/runtimeShutdownRequest";
@@ -1091,6 +1092,8 @@ function isCompatibleRuntimeVersion(args: {
   expectedBuildHash: string | null;
   protocolCompatible?: boolean;
   activeBrainLayer?: { layerId: string; version: string } | null;
+  desktopLayerApplied?: boolean;
+  desktopShellVersion?: string | null;
 }): boolean {
   if (!args.runtimeVersion) return true;
   if (args.runtimeVersion === args.appVersion) return true;
@@ -1099,10 +1102,13 @@ function isCompatibleRuntimeVersion(args: {
       return true;
     }
     // Desktop-only layer (effective appVersion > shellVersion) with no active
-    // brain layer: accept the bundled built-in brain when its protocol is
-    // compatible and its `cli-impl.cjs` build hash matches.
+    // brain layer: accept the bundled built-in brain when it reports the
+    // immutable shell version, matches `cli-impl.cjs`, and has a compatible protocol.
     if (
-      !args.activeBrainLayer
+      args.desktopLayerApplied === true
+      && !args.activeBrainLayer
+      && args.desktopShellVersion != null
+      && args.runtimeVersion === args.desktopShellVersion
       && args.expectedBuildHash != null
       && args.runtimeBuildHash === args.expectedBuildHash
     ) {
@@ -3604,6 +3610,8 @@ export class LocalRuntimeConnectionPool {
       expectedBuildHash,
       protocolCompatible,
       activeBrainLayer,
+      desktopLayerApplied: isLayerApplied(),
+      desktopShellVersion: shellAppVersion(this.appVersion),
     })) {
       this.logger.info("local_runtime.version_mismatch_detected", {
         socketPath,

@@ -262,7 +262,7 @@ describe("bootShim", () => {
     expect(b3.handle.store.readState().strikes["1-cleanlayer01"]).toBeUndefined();
   });
 
-  it("isolates m.paths strictly to shell node_modules (ignores planted node_modules) and verifies relative requires", () => {
+  it("isolates m.paths strictly to shell node_modules (ignores planted node_modules) and verifies relative requires", async () => {
     const root = makeTempDir("ade-boot-isolation-");
     const layersRootDir = path.join(root, "layers");
     const shellNodeModules = path.join(root, "app.asar", "node_modules");
@@ -322,6 +322,15 @@ describe("bootShim", () => {
             evilResolveBlocked,
             unsignedResolveBlocked,
             paths: module.paths,
+            dynamicImportBuiltin: async () => Boolean((await import("node:stream")).Readable),
+            dynamicImportEvilBlocked: async () => {
+              try {
+                await import("evil-planted-pkg");
+                return false;
+              } catch {
+                return true;
+              }
+            },
           };
         `,
       },
@@ -351,7 +360,11 @@ describe("bootShim", () => {
     });
 
     expect(res.relaunched).toBe(false);
-    expect(res.exports).toEqual({
+    const modExports = res.exports as Record<string, unknown> & {
+      dynamicImportBuiltin: () => Promise<boolean>;
+      dynamicImportEvilBlocked: () => Promise<boolean>;
+    };
+    expect(modExports).toMatchObject({
       helper: "verified-helper",
       legit: "from-shell-asar",
       resolvedHelperEndsWith: true,
@@ -360,6 +373,8 @@ describe("bootShim", () => {
       unsignedResolveBlocked: true,
       paths: [path.resolve(shellNodeModules)],
     });
+    expect(await modExports.dynamicImportBuiltin()).toBe(true);
+    expect(await modExports.dynamicImportEvilBlocked()).toBe(true);
   });
 
   it("relaunches and exits on _compile throw (NEVER falls back to builtin in the same process)", () => {
@@ -551,6 +566,8 @@ describe("bootShim", () => {
       effectiveVersion: "1.2.105",
       exports: { source: "layer-worker" },
     });
+    // Successful brain entry load ratchets floor so older brain layers cannot be downgraded.
+    expect(createLayerStore({ layersRootDir, component: "brain" }).readState().floor).toBe(5);
 
     // Dormant (empty keys) -> executes built-in fallback
     const fromBuiltin = runEntry("brain", "ptyHostWorker.cjs", {

@@ -631,12 +631,17 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
 
   const markHealthy = (layerId: string, seq: number, minSeq?: number): LayerState => {
     const state = readState();
-    const nextStrikes = { ...state.strikes };
-    delete nextStrikes[layerId];
+    const hadStrikes = Boolean(state.strikes[layerId]);
     const nextFloor = Number.isSafeInteger(seq) && seq > state.floor ? seq : state.floor;
     const nextAcceptedMinSeq = typeof minSeq === "number" && Number.isSafeInteger(minSeq) && minSeq > state.newestAcceptedMinSeq
       ? minSeq
       : state.newestAcceptedMinSeq;
+    // Skip redundant disk writes when already healthy and floors are already up to date.
+    if (!hadStrikes && nextFloor === state.floor && nextAcceptedMinSeq === state.newestAcceptedMinSeq) {
+      return state;
+    }
+    const nextStrikes = { ...state.strikes };
+    delete nextStrikes[layerId];
     return writeState({
       ...state,
       strikes: nextStrikes,

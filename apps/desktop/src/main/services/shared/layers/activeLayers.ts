@@ -62,6 +62,14 @@ export function resolveActiveSkillsLayerRoot(options: {
   if (resolved.kind !== "layer") return null;
   const containedDir = isStrictlyInsideBoundary(resolved.dir, store.componentDir);
   if (!containedDir) return null;
+  // Skills layers have no separate post-window health hook; ratchet floor and
+  // `newestAcceptedMinSeq` once full-tree verification succeeds (no-op write
+  // when already up to date).
+  try {
+    store.markHealthy(resolved.layerId, resolved.manifest.seq, resolved.manifest.minSeq);
+  } catch {
+    // Best-effort floor ratchet.
+  }
   return {
     dir: containedDir,
     layerId: resolved.layerId,
