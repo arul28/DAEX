@@ -603,6 +603,11 @@ export type TurnFoldRenderEvent = {
   /** Rows hidden while the fold is closed. */
   hiddenCount: number;
   subagentCount: number;
+  /**
+   * The turn shows a restart-interrupted notice: the head does not repeat
+   * "Stopped after …" beside it (`formatTurnFoldHead`).
+   */
+  restartNotice?: boolean;
   /** Background jobs in the span, and how many failed (`· 5 jobs (1 failed)`). */
   jobCount?: number;
   failedJobCount?: number;

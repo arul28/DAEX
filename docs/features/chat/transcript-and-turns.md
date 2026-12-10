@@ -403,7 +403,12 @@ are unchanged.
   (Claude): an earlier long text can be the answer with a short postscript.
 - A `done` whose turn id no window row carries is a subagent's
   (`isForeignTurnEnd`). Interrupted `status` + `done` merge
-  (`resolveTerminusParent`).
+  (`resolveTerminusParent`). An interrupted turn was cut off mid-work, so its
+  span runs past its answer to the `done`: the work it left after its last
+  prose (`reasoning`, tool groups) folds like any other history. Its
+  restart-interrupted notice is the turn's explanation and stays visible
+  (`restartNotice`); the head then drops `Stopped after <duration>` and reads as
+  the counts alone (`4 tools · 1 job`).
 - Narration folds; substance stays (`proseStaysVisible`: proof, images, ≥ 400
   code units, markdown structure).
 - Stays visible: subagent cards/grids/groups, `ade_card`, errors, sign-in and
@@ -413,7 +418,8 @@ are unchanged.
 - Liveness is a snapshot at the first `done` (`recordTurnEndSnapshot`), so live
   collapse and reload agree.
 - Jumps (deep links, ⌘K, minimap) resolve on unfolded rows and open the fold.
-  An interrupted turn reads `Stopped after <duration>`.
+  An interrupted turn reads `Stopped after <duration>`, unless its restart
+  notice is shown: then it reads as the counts alone.
 
 ### Order of the presentation passes
 

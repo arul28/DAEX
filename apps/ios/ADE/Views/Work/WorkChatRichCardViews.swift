@@ -59,6 +59,9 @@ struct WorkTurnFoldRow: View {
     let iconTint: Color
     let text: String
     var tone: Color? = nil
+    /// The "·" before this count. False only for the first count when the head
+    /// is suppressed (a restart notice already says the turn stopped).
+    var separator: Bool = true
   }
 
   private var counts: [Count] {
@@ -85,11 +88,25 @@ struct WorkTurnFoldRow: View {
     if model.sourceCount > 0 {
       result.append(Count(id: "sources", icon: "globe", iconTint: Color(red: 0.4, green: 0.91, blue: 0.98).opacity(0.7), text: workPluralCount(model.sourceCount, "source")))
     }
+    if model.head.isEmpty, !result.isEmpty { result[0].separator = false }
     return result
   }
 
   private var showsWorkLine: Bool {
     model.isExpanded && work.hasToggles
+  }
+
+  private var hasCounts: Bool {
+    model.toolCount > 0 || model.fileCount > 0 || model.subagentCount > 0
+      || model.jobCount > 0 || model.sourceCount > 0
+  }
+
+  /// The head to draw: empty when a restart notice already says the turn
+  /// stopped, but never empty with no count to carry the row (desktop
+  /// `TurnFoldRow`'s fallback).
+  private var displayHead: String {
+    if !model.head.isEmpty { return model.head }
+    return hasCounts ? "" : "Interrupted"
   }
 
   var body: some View {
@@ -98,10 +115,14 @@ struct WorkTurnFoldRow: View {
       HStack(spacing: 6) {
         Button(action: onToggle) {
           HStack(spacing: 5) {
-            Text(model.head).layoutPriority(1)
+            if !displayHead.isEmpty {
+              Text(displayHead).layoutPriority(1)
+            }
             ForEach(counts) { count in
               HStack(spacing: 3) {
-                Text("·").foregroundStyle(ADEColor.textMuted.opacity(0.5))
+                if count.separator {
+                  Text("·").foregroundStyle(ADEColor.textMuted.opacity(0.5))
+                }
                 Image(systemName: count.icon)
                   .font(.system(size: 8, weight: .bold))
                   .foregroundStyle(count.iconTint)

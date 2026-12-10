@@ -25,7 +25,10 @@
  *    A turn with no answer (tool-only, interrupted before text, error) does not
  *    fold at all.
  * 3. The span is the rows strictly between the turn's user message and the
- *    answer. Rows after the answer never fold.
+ *    answer. Rows after the answer never fold — except in an INTERRUPTED turn,
+ *    whose span runs to its `done`: work the cut-off left after the last prose
+ *    folds like any other history. A restart notice stays visible beside the
+ *    fold, and the head then drops "Stopped after …" to say it only once.
  * 4. Inside the span only HISTORY folds — including warning and info notices,
  *    which have nothing to act on, and short narration ("Now I'll scroll to
  *    the DRM section."). Rows that were still working or needing the user
@@ -49,6 +52,7 @@
  */
 
 import { isHostSleepNoticeEvent } from "./hostSleepNotice";
+import { isRestartInterruptedNotice } from "./chatAutoResume";
 import { isLegacyProviderRetryNotice, type LegacyProviderRetryNotice } from "./providerRetryPresentation";
 import { pluralCount } from "./formatting";
 import { isQuietCompactionEnd } from "./contextCompaction";
@@ -102,6 +106,12 @@ export type TurnFoldRow = {
    * only trivial rows is not drawn ({@link isTrivialTurnFoldEvent}).
    */
   trivial?: boolean;
+  /**
+   * A `system_notice` row saying a restart cut this turn short. It explains
+   * the interruption, so it stays visible and the fold head does not repeat
+   * "Stopped after …" beside it.
+   */
+  restartNotice?: boolean;
 };
 
 /** What was true at the moment a turn's `done` arrived. */
@@ -122,11 +132,22 @@ export type TurnFold = {
   /** Index of the first span row; the fold row renders in its place. */
   spanStartIndex: number;
   answerIndex: number;
+  /**
+   * One past the last row this fold may hide. A finished turn folds only the
+   * work before its answer; an interrupted turn also folds the work it left
+   * after its last prose (see {@link foldTurn}).
+   */
+  spanEndIndex: number;
   /** Span rows hidden while the fold is closed. */
   hiddenKeys: ReadonlySet<string>;
   /** Span rows that stay visible under the fold row, in order. */
   keptKeys: readonly string[];
   subagentCount: number;
+  /**
+   * The turn already shows a restart-interrupted notice: the head says the
+   * counts ("4 tools · 1 job") instead of repeating "Stopped after …".
+   */
+  restartNotice: boolean;
   /**
    * Earlier text rows of this turn whose trimmed prose is identical to the
    * answer's. A model that answers, calls a tool, then restates the same answer
@@ -148,6 +169,7 @@ type SystemNoticeProjection = {
   message?: string;
   hostSleep: boolean;
   legacyRetry: boolean;
+  restartInterrupted: boolean;
 };
 
 /** A small discriminated view of the event fields turn folding actually reads. */
@@ -277,6 +299,7 @@ function projectTurnFoldEvent(input: TurnFoldEventInput): TurnFoldEventProjectio
         message,
         hostSleep: isHostSleepNoticeEvent({ type: input.type, status: string("status"), detail: record.detail }),
         legacyRetry: typeof message === "string" && isLegacyProviderRetryNotice(record as LegacyProviderRetryNotice),
+        restartInterrupted: isRestartInterruptedNotice(message),
       };
       return notice;
     }
@@ -346,6 +369,9 @@ const KEEP_IF_LIVE_EVENT_TYPES: ReadonlySet<string> = new Set(KEEP_IF_LIVE_EVENT
 function classifySystemNotice(event: SystemNoticeProjection): TurnFoldRowRole {
   const { status, noticeKind, severity } = event;
   const detail = readRecord(event.detail);
+  // Why this turn stopped: the notice is the explanation the reader acts on,
+  // so it stays beside the fold rather than inside it.
+  if (event.restartInterrupted) return "keep";
   // Needs the user: a continuity recovery card and a spendable reset credit.
   if (detail?.kind === "continuity_recovery") return "keep";
   if (status === "reset_credit_available" || status === "claude_root_full_access") return "keep";
@@ -673,6 +699,7 @@ function foldTurn(
   turnId: string,
   snapshotFor: (turnId: string) => TurnEndSnapshot | undefined,
   deferredTurnId: string | null,
+  restartInterruptedTurnIds: ReadonlySet<string>,
 ): TurnFold | null {
   const turnEnd = rows[turnEndIndex]!;
 
@@ -691,13 +718,33 @@ function foldTurn(
     : answerBeforePostscript(rows, windowStart, lastText, turnId);
   if (answerIndex < 0) return null;
 
+  // A finished turn's span stops at its answer: rows after it never fold. An
+  // interrupted turn was cut off mid-work, so the work it left after its last
+  // prose (tool calls whose result never arrived, a loose thought row) is
+  // history to fold exactly as a finished turn folds the work before its
+  // answer. Without this the turn draws a bare "Thought" row and a separate
+  // "5 tools" chip instead of the one fold row its leading work already gets.
+  const spanEndIndex = turnEnd.status === "interrupted" ? turnEndIndex : answerIndex;
+  let restartNotice = restartInterruptedTurnIds.has(turnId);
+  if (!restartNotice) {
+    // A notice written before turn ids: it still names this interruption.
+    for (let index = windowStart; index < turnEndIndex; index += 1) {
+      const row = rows[index]!;
+      if (row.restartNotice && (!row.turnId || row.turnId === turnId)) {
+        restartNotice = true;
+        break;
+      }
+    }
+  }
+
   const snapshot = snapshotFor(turnId);
   const hiddenKeys = new Set<string>();
   const keptKeys: string[] = [];
   const answerText = rows[answerIndex]!.text?.trim() ?? "";
   const duplicateAnswerKeys = new Set<string>();
   let hidesContent = false;
-  for (let index = windowStart; index < answerIndex; index += 1) {
+  for (let index = windowStart; index < spanEndIndex; index += 1) {
+    if (index === answerIndex) continue;
     const row = rows[index]!;
     const belongsToDeferredTurn = Boolean(deferredTurnId && row.turnId === deferredTurnId);
     let folds = !belongsToDeferredTurn && rowFolds(row, turnId, snapshot);
@@ -725,9 +772,11 @@ function foldTurn(
     answerKey: rows[answerIndex]!.key,
     spanStartIndex: windowStart,
     answerIndex,
+    spanEndIndex,
     hiddenKeys,
     keptKeys,
     subagentCount: snapshot?.subagentCount ?? 0,
+    restartNotice,
     duplicateAnswerKeys,
   };
 }
@@ -757,6 +806,13 @@ export function deriveTurnFolds(
 ): TurnFold[] {
   const folds: TurnFold[] = [];
   const foldedTurnIds = new Set<string>();
+  // A restart notice can sit on either side of its turn's `done`: before it
+  // when the pair is written together, after it when only the notice was
+  // added. Scan once so both orders quiet the same fold head.
+  const restartInterruptedTurnIds = new Set<string>();
+  for (const row of rows) {
+    if (row.restartNotice && row.turnId) restartInterruptedTurnIds.add(row.turnId);
+  }
   let windowStart = 0;
   let boundaryTurnId: string | null = null;
   let windowTurnIds = new Set<string>();
@@ -789,7 +845,15 @@ export function deriveTurnFolds(
     const turnId = row.turnId
       ?? inferTurnEndTurnId(boundaryTurnId, rows.slice(windowStart, index));
     if (turnId && !foldedTurnIds.has(turnId)) {
-      const fold = foldTurn(rows, windowStart, index, turnId, snapshotFor, deferredBoundary?.turnId ?? null);
+      const fold = foldTurn(
+        rows,
+        windowStart,
+        index,
+        turnId,
+        snapshotFor,
+        deferredBoundary?.turnId ?? null,
+        restartInterruptedTurnIds,
+      );
       if (fold) {
         folds.push(fold);
         foldedTurnIds.add(fold.turnId);
@@ -816,8 +880,20 @@ export function formatTurnFoldJobCount(jobCount: number, failedJobCount = 0): st
 }
 
 /** The fold label's lead: `Worked for 4m 12s`, or `Stopped after …` for an interrupted turn. */
-export function formatTurnFoldHead(input: { duration: string | null; status: TurnEndStatus }): string {
-  if (input.status === "interrupted") return input.duration ? `Stopped after ${input.duration}` : "Stopped";
+export function formatTurnFoldHead(input: {
+  duration: string | null;
+  status: TurnEndStatus;
+  /**
+   * The turn already shows a restart-interrupted notice. That notice is the
+   * turn's one statement of why it stopped, so the head drops "Stopped after …"
+   * and the fold reads as counts only (`4 tools · 1 job`).
+   */
+  restartNoticeShown?: boolean;
+}): string {
+  if (input.status === "interrupted") {
+    if (input.restartNoticeShown) return "";
+    return input.duration ? `Stopped after ${input.duration}` : "Stopped";
+  }
   return input.duration ? `Worked for ${input.duration}` : "Worked";
 }
 
@@ -839,12 +915,18 @@ export function formatTurnFoldLabel(input: {
   failedJobCount?: number;
   /** Sources the turn drew on (`shared/chatSources.ts` byTurn). */
   sourceCount?: number;
+  /** See {@link formatTurnFoldHead}: the restart notice already says it stopped. */
+  restartNoticeShown?: boolean;
 }): string {
-  const parts = [formatTurnFoldHead(input)];
+  const head = formatTurnFoldHead(input);
+  const parts = head ? [head] : [];
   if (input.toolCount > 0) parts.push(pluralCount(input.toolCount, "tool"));
   if (input.fileCount > 0) parts.push(pluralCount(input.fileCount, "file"));
   if (input.subagentCount > 0) parts.push(pluralCount(input.subagentCount, "subagent"));
   if ((input.jobCount ?? 0) > 0) parts.push(formatTurnFoldJobCount(input.jobCount!, input.failedJobCount));
   if ((input.sourceCount ?? 0) > 0) parts.push(pluralCount(input.sourceCount!, "source"));
+  // A suppressed head with no count to carry the line (a fold over one thought
+  // row) still needs the one word that says why it is there.
+  if (parts.length === 0) parts.push("Interrupted");
   return parts.join(" · ");
 }

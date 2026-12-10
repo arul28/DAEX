@@ -1,5 +1,5 @@
 import type { AgentChatEvent } from "../../../shared/types";
-import { isUsageLimitChatError } from "../../../shared/chatAutoResume";
+import { isRestartInterruptedNotice, isUsageLimitChatError } from "../../../shared/chatAutoResume";
 import type { ChatTranscriptGroupedEnvelope } from "./chatTranscriptRows";
 
 type ErrorEvent = Extract<AgentChatEvent, { type: "error" }>;
@@ -83,6 +83,9 @@ function patchRow(row: GroupedRow, patch: RowPatch): GroupedRow {
  *   thing (the storage guard's notice next to its refusal) is dropped too.
  * - The turn-end line of a failed turn whose failure is already drawn says no
  *   second "FAILED": it reads like any other turn end (`failureShown`).
+ * - A turn a restart cut short shows a restart notice instead of an error. That
+ *   notice is its failure line: the turn-end line goes quiet the same way, so
+ *   the fact is not also said by an amber "Interrupted" footer.
  * - A turn that ended at a usage limit draws no row of its own: its turn-end
  *   line says "Usage limit" (`endedAtUsageLimit`), and the pill above the
  *   composer owns what happens next.
@@ -94,7 +97,16 @@ function patchRow(row: GroupedRow, patch: RowPatch): GroupedRow {
  *   stacks one identical prompt and failure per press.
  */
 export function foldTurnFailureRows(rows: GroupedRow[]): GroupedRow[] {
-  if (!rows.some((row) => row.event.type === "error")) return rows;
+  // A restart notice explains its turn as surely as an error row does, and a
+  // turn cut short by one usually has no error at all.
+  const restartInterruptedTurns = new Set<string>();
+  for (const row of rows) {
+    const event = row.event;
+    if (event.type !== "system_notice" || !isRestartInterruptedNotice(event.message)) continue;
+    const turnId = rowTurnId(event);
+    if (turnId) restartInterruptedTurns.add(turnId);
+  }
+  if (!rows.some((row) => row.event.type === "error") && restartInterruptedTurns.size === 0) return rows;
 
   // Each turn's error messages, so a notice of that turn that repeats one can
   // drop out whichever came first.
@@ -198,6 +210,11 @@ export function foldTurnFailureRows(rows: GroupedRow[]): GroupedRow[] {
       }
       if (open.count > 1) patchOf(row).repeatCount = open.count;
       continue;
+    }
+    if (event.type === "done" && event.status !== "completed" && restartInterruptedTurns.has(rowTurnId(event) ?? "")) {
+      // The turn's restart notice already says it was cut off: the turn-end
+      // line goes quiet instead of adding an amber "Interrupted".
+      patchOf(row).failureShown = true;
     }
     // Another turn's end: the failure before it can no longer fold with a later one.
     if (event.type === "done" && open?.turnId && rowTurnId(event) && rowTurnId(event) !== open.turnId) {

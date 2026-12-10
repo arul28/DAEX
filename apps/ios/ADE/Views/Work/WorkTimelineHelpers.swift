@@ -2731,7 +2731,8 @@ private func workTurnFoldPlan(
   turnId: String,
   deferredTurnId: String?,
   expandedTurnIds: Set<String>,
-  toolActivity: WorkTurnToolActivityIndex?
+  toolActivity: WorkTurnToolActivityIndex?,
+  restartInterruptedTurnIds: Set<String>
 ) -> WorkTurnFoldPlan? {
   // The answer: the last prose of this turn, or its last `final_answer` when
   // the provider labelled one. Commentary is never the answer. A turn with no
@@ -2755,6 +2756,24 @@ private func workTurnFoldPlan(
     )
   guard answerIndex >= 0 else { return nil }
 
+  // An interrupted turn was cut off mid-work, so its span runs past its answer
+  // to the `done`: the work it left after its last prose (tool calls whose
+  // result never arrived, a loose thought row) folds like a finished turn's
+  // leading work (desktop `foldTurn`). Its restart notice stays visible and the
+  // head drops "Stopped after …" beside it.
+  let interrupted = workTurnFoldStatus(marker.status) == "interrupted"
+  let spanEnd = interrupted ? markerIndex : answerIndex
+  var restartNotice = restartInterruptedTurnIds.contains(turnId)
+  if !restartNotice, windowStart < markerIndex {
+    for index in windowStart..<markerIndex {
+      guard case .eventCard(let card) = entries[index].payload else { continue }
+      if card.kind == "notice", workIsRestartInterruptedNotice(card.title) {
+        restartNotice = true
+        break
+      }
+    }
+  }
+
   let answerText: String = {
     guard case .message(let message) = entries[answerIndex].payload else { return "" }
     return message.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2764,7 +2783,9 @@ private func workTurnFoldPlan(
   var hidesContent = false
   var jobCount = 0
   var failedJobCount = 0
-  for index in windowStart..<answerIndex {
+  for index in windowStart..<spanEnd {
+    // The answer itself never folds; an interrupted span steps over it.
+    if index == answerIndex { continue }
     let row = rows[index]
     switch entries[index].payload {
     case .backgroundJob(let job):
@@ -2849,7 +2870,8 @@ private func workTurnFoldPlan(
       jobCount: jobCount,
       failedJobCount: failedJobCount,
       sourceCount: marker.sourceCount,
-      proofArtifactIds: marker.proofArtifacts.map(\.id)
+      proofArtifactIds: marker.proofArtifacts.map(\.id),
+      restartNotice: restartNotice
     ),
     spanStart: windowStart,
     markerIndex: markerIndex,
@@ -2868,8 +2890,9 @@ private func workTurnFoldPlan(
 /// window) starts after the previous turn. The fold row takes the place of the
 /// window's first row; a closed fold drops its hidden rows; an open fold shows
 /// the whole span in order, minus earlier rows that repeat the answer word for
-/// word. Rows after the answer never fold. Every other row keeps its entry, so
-/// row ids (and measured heights) stay put. One O(n) pass.
+/// word. Rows after the answer never fold — except in an interrupted turn,
+/// whose span runs to its `done` (desktop `spanEndIndex`). Every other row
+/// keeps its entry, so row ids (and measured heights) stay put. One O(n) pass.
 func workApplyingTurnFolds(
   _ entries: [WorkTimelineEntry],
   expandedTurnIds: Set<String> = [],
@@ -2881,6 +2904,16 @@ func workApplyingTurnFolds(
     guard case .toolCard(let card) = entry.payload, workTeamStartProvider(card) != nil else { return nil }
     return card.id
   }.first
+  // A restart notice can sit on either side of its turn's `done`: before it
+  // when the pair is written together, after it when only the notice was
+  // added. Scan once so both orders suppress the same fold head.
+  var restartInterruptedTurnIds = Set<String>()
+  for entry in entries {
+    guard case .eventCard(let card) = entry.payload, card.kind == "notice",
+          workIsRestartInterruptedNotice(card.title),
+          let turnId = normalizedWorkTurnId(entry.turnId) else { continue }
+    restartInterruptedTurnIds.insert(turnId)
+  }
   let rows = entries.map { workTurnFoldRow(for: $0, teamStartCardId: teamStartCardId) }
   var plans: [WorkTurnFoldPlan] = []
   var foldedTurnIds = Set<String>()
@@ -2932,7 +2965,8 @@ func workApplyingTurnFolds(
          turnId: turnId,
          deferredTurnId: deferredBoundary?.turnId,
          expandedTurnIds: expandedTurnIds,
-         toolActivity: toolActivity
+         toolActivity: toolActivity,
+         restartInterruptedTurnIds: restartInterruptedTurnIds
        ) {
       plans.append(plan)
       foldedTurnIds.insert(turnId)

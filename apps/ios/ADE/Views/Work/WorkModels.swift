@@ -1950,11 +1950,17 @@ struct WorkTurnFoldModel: Identifiable, Hashable {
   var sourceCount: Int = 0
   /// The proof the turn filed (the same records its turn-end line counts).
   var proofArtifactIds: [String] = []
+  /// The turn shows a restart-interrupted notice: the head says the counts
+  /// instead of repeating "Stopped after …" (desktop `TurnFold.restartNotice`).
+  var restartNotice: Bool = false
 
   /// `Worked for 4m 12s`, or `Stopped after …` for an interrupted turn
   /// (desktop `formatTurnFoldHead`).
   var head: String {
-    if status == "interrupted" { return durationLabel.map { "Stopped after \($0)" } ?? "Stopped" }
+    if status == "interrupted" {
+      if restartNotice { return "" }
+      return durationLabel.map { "Stopped after \($0)" } ?? "Stopped"
+    }
     return durationLabel.map { "Worked for \($0)" } ?? "Worked"
   }
 
@@ -1964,14 +1970,16 @@ struct WorkTurnFoldModel: Identifiable, Hashable {
     return failedJobCount > 0 ? "\(base) (\(failedJobCount) failed)" : base
   }
 
-  /// Desktop `formatTurnFoldLabel`: zero counts are omitted.
+  /// Desktop `formatTurnFoldLabel`: zero counts are omitted. A suppressed head
+  /// with no count to carry the line still names the interruption.
   var label: String {
-    var parts = [head]
+    var parts = head.isEmpty ? [] : [head]
     if toolCount > 0 { parts.append(workPluralCount(toolCount, "tool")) }
     if fileCount > 0 { parts.append(workPluralCount(fileCount, "file")) }
     if subagentCount > 0 { parts.append(workPluralCount(subagentCount, "subagent")) }
     if jobCount > 0 { parts.append(jobLabel) }
     if sourceCount > 0 { parts.append(workPluralCount(sourceCount, "source")) }
+    if parts.isEmpty { parts.append("Interrupted") }
     return parts.joined(separator: " · ")
   }
 }
