@@ -1127,6 +1127,7 @@ describe("launchd service install", () => {
     fs.writeFileSync(servicePath, plist, "utf8");
 
     const launchctlCalls: string[][] = [];
+    const killed: Array<{ pid: number; signal: NodeJS.Signals | number }> = [];
     const { spawnSync: baseSpawnSync, registered } = fakeLaunchd({ initial: "running", pid: 1234 });
     const spawnSync: ServiceManagerSpawnSync = (command, args, options) => {
       if (command === "launchctl") launchctlCalls.push([...args]);
@@ -1140,7 +1141,7 @@ describe("launchd service install", () => {
       env: { ...process.env, ADE_FORCE_RUNTIME_SERVICE_RESTART: "1" },
       currentPid: 9999,
       parentPid: () => null,
-      terminateDeps: { kill: () => {}, pidAlive: () => false },
+      terminateDeps: { kill: (pid, signal) => killed.push({ pid, signal }), pidAlive: () => false },
     });
 
     expect(result).toMatchObject({
@@ -1148,6 +1149,8 @@ describe("launchd service install", () => {
       restarted: true,
       kickstartMode: "kickstart_k",
     });
+    // Graceful SIGTERM runs before kickstart -k so the old Brain writes its planned-stop recovery record.
+    expect(killed).toContainEqual({ pid: 1234, signal: "SIGTERM" });
     expect(launchctlCalls).toContainEqual(["kickstart", "-k", currentLaunchdDomain()]);
     // Fast kickstart -k path skips unload/bootstrap churn when the plist is unchanged.
     expect(launchctlCalls.some((args) => args[0] === "unload" && args[1] === servicePath)).toBe(false);

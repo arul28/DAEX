@@ -122,6 +122,22 @@ describe("updateWorkspace multi-window and remote/SSH restart continuity", () =>
     expect(restored.windows[1]?.repositoryTabs?.activeId).toBe("repo:remote-1");
     expect(restored.localRoots).toEqual([repoA, repoB]);
     expect(restored.activeLocalRoot).toBe(repoB);
+
+    // Explicit `repositoryTabs.activeId: null` (Home/New Tab) stays active even when a project remained bound.
+    const homeWindow = buildUpdateWorkspaceWindowSnapshot({
+      windowState: { bounds: { x: 0, y: 0, width: 1280, height: 820 } },
+      focused: true,
+      repositoryTabs: {
+        tabs: [{ id: "repo:a", displayName: "repo-a", copy: { kind: "local", rootPath: repoA } }],
+        activeId: null,
+      },
+      localTabRoots: [repoA],
+      activeLocalRoot: repoA,
+      activeRemoteBinding: null,
+      normalizeProjectPath: normalize,
+    });
+    expect(homeWindow.activeTabIndex).toBeNull();
+    expect(homeWindow.repositoryTabs?.activeId).toBeNull();
   });
 
   it("drops vanished local checkouts while preserving surviving remote/SSH tabs and adjusting activeTabIndex", () => {

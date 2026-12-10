@@ -684,19 +684,32 @@ export async function installLaunchdService(
 
   if (plistUnchanged && loaded != null && (forceRestart || !loaded.running)) {
     // Intentional restart (or waking a loaded-but-stopped job) when the plist
-    // is unchanged: reap any stale siblings, then run `launchctl kickstart -k`
-    // so launchd replaces the running instance immediately without hitting the
-    // plist's 10s `ThrottleInterval` crash-loop floor. An unresponsive/wedged
-    // running brain (`!forceRestart && loaded.running`) takes the unload +
-    // graceful/SIGKILL termination path below before `kickstart -k` restarts it.
+    // is unchanged:
+    // 1. Stop the previous service child gracefully FIRST (`SIGTERM` -> grace
+    //    -> `SIGKILL`) so an active Brain runs its planned-stop hook (chat
+    //    recovery / DB flush) and a wedged child cannot keep the socket hostage.
+    // 2. Reap any stale siblings.
+    // 3. If launchd KeepAlive did not already spawn a distinct replacement PID
+    //    (e.g. launchd is holding its 10s `ThrottleInterval` cooldown or the
+    //    job was stopped), call `launchctl kickstart -k` to bypass the cooldown
+    //    immediately without unload/bootstrap churn.
+    await terminatePidGracefullyAsync(loaded.pid ?? null, launchdTerminateDeps(deps.terminateDeps, socketPath));
     await reapStaleSiblings();
-    const immediate = kickstartLaunchdServiceImmediate(run);
-    if (immediate.ok) {
+    const afterStop = getLoadedLaunchdState(run);
+    const alreadyRespawned = afterStop?.running === true
+      && afterStop.pid != null
+      && afterStop.pid !== loaded.pid;
+    if (alreadyRespawned) {
       usedFastKickstartRestart = true;
-      kickstartMode = "kickstart_k";
     } else {
-      kickstartMode = "kickstart_k_fallback";
-      captureLaunchdKickstartFallback("install_fast_restart", immediate.error);
+      const immediate = kickstartLaunchdServiceImmediate(run);
+      if (immediate.ok) {
+        usedFastKickstartRestart = true;
+        kickstartMode = "kickstart_k";
+      } else {
+        kickstartMode = "kickstart_k_fallback";
+        captureLaunchdKickstartFallback("install_fast_restart", immediate.error);
+      }
     }
   }
 

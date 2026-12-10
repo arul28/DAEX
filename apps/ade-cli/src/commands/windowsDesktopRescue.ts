@@ -234,6 +234,8 @@ export async function runWindowsDesktopRescue(
     onStep: (message: string) => Promise<void>;
     /** Allows installing a version recorded in `~/.ade/update-policy.json`'s `skippedVersions`. */
     force?: boolean;
+    /** True when applied automatically by the closed-app quiet Brain updater. */
+    automatic?: boolean;
     /** Verifies the restarted brain answers on `plan.targetVersion` cleanly. Injected in tests. */
     verifyHealth?: WindowsBrainHealthVerifier;
   },
@@ -303,6 +305,7 @@ export async function runWindowsDesktopRescue(
             source: "windows_rescue",
             verified,
             ...(verifiedAt ? { verifiedAt } : {}),
+            ...(args.automatic ? { automatic: true } : {}),
           },
           ...(verified ? { minCompatLevel: DB_COMPAT_LEVEL } : {}),
           env: args.env,
@@ -466,6 +469,7 @@ export async function applyWindowsDesktopUpdate(args: {
   stopService: () => { ok: boolean; message: string } | Promise<{ ok: boolean; message: string }>;
   writeStatus: (state: "applying" | "succeeded" | "failed", message: string, error?: string) => Promise<void>;
   force?: boolean;
+  automatic?: boolean;
   verifyHealth?: WindowsBrainHealthVerifier;
 }): Promise<
   | { finished: { ok: boolean; applied: boolean; message: string } }
@@ -544,6 +548,7 @@ export async function applyWindowsDesktopUpdate(args: {
               source: "windows_rescue",
               verified: true,
               verifiedAt,
+              ...(args.automatic || policy.recentlyInstalledUpdate?.automatic ? { automatic: true } : {}),
             },
             minCompatLevel: DB_COMPAT_LEVEL,
             env: args.env,
@@ -584,6 +589,7 @@ export async function applyWindowsDesktopUpdate(args: {
     stopService: args.stopService,
     onStep: (message) => args.writeStatus("applying", message),
     force: args.force,
+    automatic: args.automatic === true,
     verifyHealth: args.verifyHealth,
   });
   await args.writeStatus(outcome.ok ? "succeeded" : "failed", outcome.message, outcome.ok ? undefined : outcome.message);

@@ -1682,6 +1682,7 @@ async function applyStagedBrainUpdate(
         },
         writeStatus,
         force: manifest.force,
+        automatic: manifest.automatic === true,
         verifyHealth: deps.verifyHealth,
       });
       if ("runtimeOnly" in windows) {

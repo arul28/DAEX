@@ -203,7 +203,27 @@ export function buildUpdateWorkspaceWindowSnapshot(args: {
   if (sanitizedActiveRemote) pushRemote(sanitizedActiveRemote);
 
   let activeTabIndex: number | null = null;
-  if (sanitizedActiveRemote) {
+  if (args.repositoryTabs != null) {
+    // Honor the renderer's canonical active selection when present — including
+    // an explicit `activeId: null` when the user opened Home/New Tab while the
+    // previous project remained bound in main.
+    if (args.repositoryTabs.activeId != null) {
+      const byId = tabs.findIndex((entry) => entry.id === args.repositoryTabs!.activeId);
+      if (byId >= 0) {
+        activeTabIndex = byId;
+      } else if (sanitizedActiveRemote) {
+        const idx = tabs.findIndex(
+          (entry) => entry.kind === "remote" && sameRemoteBinding(entry.binding, sanitizedActiveRemote),
+        );
+        if (idx >= 0) activeTabIndex = idx;
+      } else if (normalizedActiveLocal) {
+        const idx = tabs.findIndex(
+          (entry) => entry.kind === "local" && pathsEqual(entry.rootPath, normalizedActiveLocal),
+        );
+        if (idx >= 0) activeTabIndex = idx;
+      }
+    }
+  } else if (sanitizedActiveRemote) {
     const idx = tabs.findIndex(
       (entry) => entry.kind === "remote" && sameRemoteBinding(entry.binding, sanitizedActiveRemote),
     );
@@ -212,9 +232,6 @@ export function buildUpdateWorkspaceWindowSnapshot(args: {
     const idx = tabs.findIndex(
       (entry) => entry.kind === "local" && pathsEqual(entry.rootPath, normalizedActiveLocal),
     );
-    if (idx >= 0) activeTabIndex = idx;
-  } else if (args.repositoryTabs?.activeId) {
-    const idx = tabs.findIndex((entry) => entry.id === args.repositoryTabs!.activeId);
     if (idx >= 0) activeTabIndex = idx;
   }
 

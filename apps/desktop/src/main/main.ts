@@ -13397,11 +13397,16 @@ app.whenReady().then(async () => {
     const primaryLocalCandidates = primaryRestoredWindow?.localRoots ?? [];
     const restoredLocalRoots = primaryLocalCandidates.filter((root) => projectForRoot(root) != null);
     const primaryActiveRemote = primaryRestoredWindow?.activeRemoteBinding ?? null;
+    // Only bind a local project when the saved active tab was itself local.
+    // Leaving `restoredActiveRoot` null for an active cloud tab or Home lets
+    // TopBar activate the cloud tab (or stay on Home) from `repositoryTabs`.
+    const primaryActiveLocal = primaryRestoredWindow?.activeLocalRoot ?? null;
     const restoredActiveRoot = primaryActiveRemote
       ? null
       : (
-          restoredLocalRoots.find((root) => pathsEqual(root, primaryRestoredWindow?.activeLocalRoot))
-          ?? (primaryRestoredWindow?.activeTabIndex != null ? (restoredLocalRoots[0] ?? null) : null)
+          primaryActiveLocal
+            ? (restoredLocalRoots.find((root) => pathsEqual(root, primaryActiveLocal)) ?? restoredLocalRoots[0] ?? null)
+            : null
         );
     const remoteBinding = shouldOpenStartupProject
       ? null
@@ -13461,11 +13466,14 @@ app.whenReady().then(async () => {
       if (shutdownRequested) break;
       try {
         const secondaryLocalRoots = secondary.localRoots.filter((root) => projectForRoot(root) != null);
+        // Only bind a local project when the saved active tab was itself local,
+        // leaving active cloud tabs or Home to `repositoryTabs`.
         const secondaryActiveLocal = secondary.activeRemoteBinding
           ? null
           : (
-              secondaryLocalRoots.find((root) => pathsEqual(root, secondary.activeLocalRoot))
-              ?? (secondary.activeTabIndex != null ? (secondaryLocalRoots[0] ?? null) : null)
+              secondary.activeLocalRoot
+                ? (secondaryLocalRoots.find((root) => pathsEqual(root, secondary.activeLocalRoot)) ?? secondaryLocalRoots[0] ?? null)
+                : null
             );
         await openAdeWindow({
           projectRoot: secondaryActiveLocal,
@@ -13486,8 +13494,17 @@ app.whenReady().then(async () => {
         });
       }
     }
-    if (!initialWindow.isDestroyed() && primaryRestoredWindow?.focused) {
-      initialWindow.focus();
+    if (!initialWindow.isDestroyed()) {
+      // Secondary local windows that were not pre-warmed can shift
+      // `activeProjectRoot` via `switchProjectFromDialog`; restore the primary
+      // window's project as the foreground runtime as well as OS focus.
+      const primaryBoundRoot = windowProjectRoots.get(initialWindow.id) ?? null;
+      if (primaryBoundRoot && activeProjectRoot !== normalizeProjectRoot(primaryBoundRoot)) {
+        setForegroundProject(primaryBoundRoot, { persistRecent: false });
+      }
+      if (primaryRestoredWindow?.focused) {
+        initialWindow.focus();
+      }
     }
     if (!shutdownRequested && !autoUpdateService.isInstallQuitArmed()) {
       persistUpdateWorkspace();
