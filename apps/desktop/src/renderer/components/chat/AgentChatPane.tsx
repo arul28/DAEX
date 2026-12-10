@@ -517,6 +517,8 @@ const ChatHandoffDialogs = lazy(() =>
   import("./ChatHandoffDialogs").then((m) => ({ default: m.ChatHandoffDialogs })),
 );
 import { ChatSourcesPanel } from "./ChatSourcesPanel";
+import { GoalFooterRow } from "./GoalCard";
+import { chatGoalIsLive } from "../../../shared/chatGoals";
 import { deriveChatSources } from "../../../shared/chatSources";
 import {
   CrossMachineArrivalBanner,
@@ -24218,7 +24220,8 @@ export function AgentChatPane({
       capability={selectedSubagentCapability}
       selectedTaskId={subagentView?.taskId ?? null}
       sessionModelLabel={selectedModelDesc?.displayName ?? selectedSession?.model ?? null}
-      goalCard={selectedGoalControls && selectedSessionId ? {
+      sessionProvider={selectedSession?.provider ?? sessionProvider}
+      goalCard={selectedGoalControls && selectedSessionId && chatGoalIsLive(selectedChatGoal) ? {
         goal: selectedChatGoal,
         controls: selectedGoalControls,
         providerLabel: providerDisplayLabel(selectedSession?.provider, "The agent"),
@@ -24614,9 +24617,17 @@ export function AgentChatPane({
         onOpen={openSideChatFromActions}
       />
     ) : null;
+  const goalFooterRow = selectedGoalControls && selectedSessionId && !chatGoalIsLive(selectedChatGoal) ? (
+    <GoalFooterRow
+      providerLabel={providerDisplayLabel(selectedSession?.provider, "The agent")}
+      locked={selectedGoalControls.betweenTurns && turnActive}
+      pending={selectedGoalPending}
+      onSet={(objective) => { void runGoalAction(selectedSessionId, "set", objective); }}
+    />
+  ) : null;
   const chatActionsPanelContent = (
     <ChatActionsDrawerPanel
-      footer={sideChatRow || fallbackChainRow || chatAccountNote ? <>{sideChatRow}{fallbackChainRow}{chatAccountNote}</> : null}
+      footer={goalFooterRow || sideChatRow || fallbackChainRow || chatAccountNote ? <>{goalFooterRow}{sideChatRow}{fallbackChainRow}{chatAccountNote}</> : null}
       sections={[
         spawnParentRosterContent && { key: "parent", content: spawnParentRosterContent },
         { key: "agents", content: agentsTabContent },

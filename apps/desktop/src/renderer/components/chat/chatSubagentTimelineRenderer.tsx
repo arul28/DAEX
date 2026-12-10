@@ -3,10 +3,11 @@ import {
   SUBAGENT_RUN_HEADER_MIN,
   SubagentCardGrid,
   SubagentResultCard,
-  SubagentRunHeader,
+  SubagentRunGroup,
   SubagentSpawnCard,
   SubagentStoppedGroupCard,
 } from "./SubagentActivityCards";
+import { resolveKnownSubagentProvider } from "./chatSubagentIdentity";
 import { SubagentWorkflowRun, workflowRunParent } from "./SubagentWorkflowRunView";
 import type {
   SubagentCardGridEvent,
@@ -38,12 +39,13 @@ export type SubagentTimelineRenderOptions = SpawnedChatProviderProps & {
 function subagentCardProvider(
   explicitProvider: string | null | undefined,
   childSessionId: string | null | undefined,
+  agentType: string | null | undefined,
   options?: SubagentTimelineRenderOptions,
 ): string | null {
   const declaredProvider = explicitProvider?.trim();
   if (declaredProvider) return declaredProvider;
   const childProvider = childSessionId
-    ? options?.resolveSpawnedChatProvider?.(childSessionId) ?? null
+    ? options?.resolveSpawnedChatProvider?.(childSessionId) ?? resolveKnownSubagentProvider(agentType)
     : null;
   return childProvider ?? options?.sessionProvider ?? null;
 }
@@ -61,7 +63,7 @@ function renderSubagentCard(
       <SubagentSpawnCard
         event={event}
         laneId={childLaneId}
-        provider={subagentCardProvider(event.provider, event.childSessionId, options)}
+        provider={subagentCardProvider(event.provider, event.childSessionId, event.agentType, options)}
         onOpenTranscript={openTranscript}
         onStop={event.taskId && options?.onStopSubagent
           ? (taskId) => options.onStopSubagent?.(taskId)
@@ -73,7 +75,7 @@ function renderSubagentCard(
     <SubagentResultCard
       event={event}
       laneId={childLaneId}
-      provider={subagentCardProvider(event.provider, event.childSessionId, options)}
+      provider={subagentCardProvider(event.provider, event.childSessionId, event.agentType, options)}
       onViewTranscript={openTranscript}
     />
   );
@@ -104,19 +106,15 @@ export function renderSubagentTimelineRow(
   if (workflowParent) {
     return <SubagentWorkflowRun parent={workflowParent} members={members} renderCard={renderCard} />;
   }
-  const grid = (
-    <SubagentCardGrid
-      members={members}
-      renderCard={renderCard}
-    />
-  );
-  // A long run gets the rollup line above its cards, so a fan-out reads as one
-  // group instead of a wall of cards. Shorter runs keep just the cards.
-  if (members.length < SUBAGENT_RUN_HEADER_MIN) return grid;
-  return (
-    <>
-      <SubagentRunHeader members={members} />
-      {grid}
-    </>
-  );
+  // A long run gets the collapsible status tally above its cards. Shorter runs
+  // keep just the cards.
+  if (members.length < SUBAGENT_RUN_HEADER_MIN) {
+    return (
+      <SubagentCardGrid
+        members={members}
+        renderCard={renderCard}
+      />
+    );
+  }
+  return <SubagentRunGroup members={members} renderCard={renderCard} />;
 }

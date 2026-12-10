@@ -2,7 +2,7 @@ import React from "react";
 import { Claude, Codex, Cursor, GithubCopilot, Grok, Kimi, OpenCode, Qwen } from "@lobehub/icons";
 import type { TerminalToolType } from "../../../shared/types";
 import { cn } from "../ui/cn";
-import { CodexAvatarMark, DevinLogo, DroidLogo, MuseLogo, PiLogo, ProviderLogo } from "../shared/ProviderLogos";
+import { CodexAvatarMark, DevinLogo, DevinMark, DroidLogo, MuseLogo, PiLogo, ProviderLogo } from "../shared/ProviderLogos";
 import droidMarkSrc from "../../assets/provider-logos/droid-mark.svg";
 import piMarkSrc from "../../assets/provider-logos/pi.svg";
 import museGlyphSrc from "@lobehub/icons-static-svg/icons/meta.svg";
@@ -119,8 +119,10 @@ export const MuseToolLogo: React.FC<LogoProps> = ({ size = 16, className, appear
     : <MuseLogo size={size} className={className} />
 );
 
-export const DevinToolLogo: React.FC<LogoProps> = ({ size = 16, className }) => (
-  <DevinLogo size={size} className={className} />
+export const DevinToolLogo: React.FC<LogoProps> = ({ size = 16, className, appearance }) => (
+  appearance === "provider-mark"
+    ? <DevinMark size={size} className={cn("text-[#4ADE80]", className)} />
+    : <DevinLogo size={size} className={className} />
 );
 
 const AntigravityToolLogo: React.FC<LogoProps> = ({ size = 16, className }) => (

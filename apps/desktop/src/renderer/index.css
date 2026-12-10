@@ -7177,8 +7177,41 @@ button, [role="button"] {
   animation: ade-tool-agent-dot 1.2s infinite;
 }
 
+/* Minimal one-shot entrance for newly spawned subagent cards (compositor-only). */
+@keyframes ade-subagent-card-enter {
+  0% {
+    opacity: 0;
+    transform: translateY(5px) scale(0.975);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.ade-subagent-card-enter {
+  animation: ade-subagent-card-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes ade-subagent-spawn-ring {
+  0% {
+    opacity: 0.55;
+    transform: scale(0.9);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.48);
+  }
+}
+
+.ade-subagent-spawn-ring {
+  animation: ade-subagent-spawn-ring 520ms cubic-bezier(0.16, 1, 0.3, 1) 1 forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .ade-tool-agent-dot {
+  .ade-tool-agent-dot,
+  .ade-subagent-card-enter,
+  .ade-subagent-spawn-ring {
     animation: none;
   }
 }

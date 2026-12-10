@@ -141,21 +141,25 @@ function SourceGroup({
   items,
   expanded,
   onToggle,
+  showHeading = true,
 }: {
   label: string;
   group: ChatSourceGroup;
   items: ChatSource[];
   expanded: boolean;
   onToggle: () => void;
+  showHeading?: boolean;
 }) {
   const hidden = items.length - SOURCES_GROUP_PREVIEW_ROWS;
   const visible = expanded || hidden <= 0 ? items : items.slice(0, SOURCES_GROUP_PREVIEW_ROWS);
   return (
     <div data-testid={`chat-sources-group-${group}`}>
-      <div className="mb-0.5 flex items-center gap-1.5 px-1.5 font-sans text-[10px] font-semibold uppercase tracking-[0.08em] text-fg/35">
-        <span>{label}</span>
-        <span className="font-mono font-normal text-fg/25">{items.length}</span>
-      </div>
+      {showHeading ? (
+        <div className="mb-0.5 flex items-center gap-1.5 px-1.5 font-sans text-[10px] font-semibold uppercase tracking-[0.08em] text-fg/35">
+          <span>{label}</span>
+          <span className="font-mono font-normal text-fg/25">{items.length}</span>
+        </div>
+      ) : null}
       {visible.map((source) => <SourceRow key={source.id} source={source} />)}
       {hidden > 0 ? (
         <button
@@ -212,6 +216,8 @@ export function ChatSourcesPanel({
     if (bucket) bucket.push(source);
     else grouped.set(group, [source]);
   }
+  const activeGroups = GROUP_ORDER.filter(({ group }) => (grouped.get(group)?.length ?? 0) > 0);
+  const showGroupHeadings = activeGroups.length > 1;
 
   return (
     <section ref={rootRef} className="pb-3" data-testid="chat-sources-panel">
@@ -237,9 +243,8 @@ export function ChatSourcesPanel({
       />
       {collapsed ? null : (
       <div className="mt-1 space-y-3 px-4">
-        {GROUP_ORDER.map(({ group, label }) => {
-          const items = grouped.get(group);
-          if (!items?.length) return null;
+        {activeGroups.map(({ group, label }) => {
+          const items = grouped.get(group)!;
           const key = `${viewKey}:${group}`;
           return (
             <SourceGroup
@@ -247,6 +252,7 @@ export function ChatSourcesPanel({
               label={label}
               group={group}
               items={items}
+              showHeading={showGroupHeadings}
               expanded={expanded.has(key)}
               onToggle={() => setExpanded((current) => {
                 const next = new Set(current);
