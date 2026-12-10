@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { describe, expect, it, vi } from "vitest";
 import { AdeExpectedError } from "../../desktop/src/shared/expectedError";
+import { callerSignal } from "../../desktop/src/main/services/runtime/callerScope";
 import {
   startJsonRpcServer,
   type JsonRpcHandler,
@@ -66,6 +67,34 @@ function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => voi
 }
 
 describe("startJsonRpcServer", () => {
+  it("aborts the caller signal of the requests a client cancels, and only those", async () => {
+    const transport = new MemoryTransport();
+    const release = deferred<void>();
+    const signals = new Map<string, AbortSignal | null>();
+    const handler: JsonRpcHandler = vi.fn(async (request) => {
+      signals.set(request.method ?? "", callerSignal());
+      await release.promise;
+      return { ok: true };
+    });
+    const stop = startJsonRpcServer(handler, transport, { nonFatal: true });
+
+    transport.push({ jsonrpc: "2.0", id: 1, method: "abandoned" });
+    transport.push({ jsonrpc: "2.0", id: 2, method: "waited" });
+    await waitForDrain();
+    // A notification, as the client sends it: no answer.
+    transport.push({ jsonrpc: "2.0", method: "ade/requests/cancel", params: { ids: [1, 99] } });
+    await waitForDrain();
+
+    expect(signals.get("abandoned")?.aborted).toBe(true);
+    expect(signals.get("waited")?.aborted).toBe(false);
+    expect(transport.writes).toEqual([]);
+
+    // Closing the connection stops what the closed client still had running.
+    stop();
+    expect(signals.get("waited")?.aborted).toBe(true);
+    release.resolve(undefined);
+  });
+
   it("waits for more data instead of re-entering drain on partial frames", async () => {
     const transport = new MemoryTransport();
     const onError = vi.fn();

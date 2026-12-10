@@ -16,6 +16,7 @@ import { isCliMainArgv } from "./lib/cliDelegation";
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage/usageTrackingService";
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
+import { REQUEST_CANCEL_METHOD } from "../../desktop/src/shared/runningRequests";
 import { DELETED_LANE_KEEP_DAYS } from "../../desktop/src/shared/laneCleanup";
 import { normalizeLaneCreator } from "../../desktop/src/shared/laneCreator";
 import { sideChatBehindLabel } from "../../desktop/src/shared/sideChat";
@@ -28770,6 +28771,12 @@ class SocketJsonRpcClient {
       const pendingKey = String(id);
       const timer = setTimeout(() => {
         this.pending.delete(pendingKey);
+        // The brain stops the GitHub reads this call started (`shared/runningRequests.ts`).
+        try {
+          this.notify(REQUEST_CANCEL_METHOD, { ids: [id] });
+        } catch {
+          // The connection is failing; its close stops the call on the brain.
+        }
         reject(new Error(`Timed out waiting for ${method}.`));
       }, requestOptions?.timeoutMs ?? this.timeoutMs);
       this.pending.set(pendingKey, { resolve, reject, timer });
