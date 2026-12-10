@@ -21,6 +21,8 @@ When a task has acceptance criteria, attach the Linear issue from the composer s
 
 You can also attach images directly to a message: screenshots, mockups, or diagrams the agent should match or debug.
 
+Audio, video and PDF files attach the same way. When the model can read the file type, DAEX sends the file to it directly (10 MB or less per file, 20 MB per message). Otherwise the agent gets the file's path and opens it with its own tools, so no attachment is dropped.
+
 ## The transcript and turns
 
 Everything the agent draws (messages, reasoning, tool calls, commands, file changes, plans, and questions) is one stream of events that the UI renders as the transcript. Each exchange is a **turn**: your message, the agent's work, and a final marker that records the model, token usage, and (on a lane) a per-turn diff summary.

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.143] - 2026-12-10
+
+A team board for agent swarms and teams, audio, video and PDF attachments for every agent, one-click agent features, safer and quieter updates, and DAEX Cloud computers that wake only for real work.
+
+### Desktop and web
+
+- Team board for Antigravity swarms and Claude agent teams; audio, video and PDF attachments for every agent; agent features in the effort picker; Antigravity workflows; scout handoff rows (#3173, #3171, #3190, #3172, #3153).
+- Updates: account-wide track, closed-app quiet updates, rollout rings and kill switch, instant macOS brain restart, multi-window and SSH restore, idle and unsaved-work guards, automatic rollback (#3175, #3164, #3185, #3163, #3162, #3161, #3166).
+- DAEX Cloud: wake only for real work, live CPU and memory cards with run cost, chats that moved computers get their reports, Cloud iPhone chat fix (#3170, #3156, #3159, #3158, #3178, #3155).
+- MCP push webhooks and auth failover, lazy project scouts, workstream groups across machines, lane sharing hardening, smaller download, Antigravity 1.5.27 (#3186, #3188, #3149, #3167, #3191, #3182, #3184, #3183, #2742, #3179, #3180, #3169, #3187).
+
+### iOS
+
+- One Work Tools drawer, full-screen Cloud iPhone, source switching, new cloud machine cards, Grow disk and Cloud Mac screen, and team board, attachment and Actions parity (#3165, #3177, #3173, #3171, #3190).
+
 ## [1.2.142] - 2026-12-09
 
 Workstream Groups and a redesigned board, an arrangeable project page, take over and hand back for screens and devices, steadier DAEX Cloud chats and cloud iPhones, and a new look for What's New.
@@ -3065,7 +3080,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.142...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.143...HEAD
+[1.2.143]: https://github.com/arul28/DAEX/compare/v1.2.142...v1.2.143
 [1.2.142]: https://github.com/arul28/DAEX/compare/v1.2.141...v1.2.142
 [1.2.141]: https://github.com/arul28/DAEX/compare/v1.2.140...v1.2.141
 [1.2.140]: https://github.com/arul28/DAEX/compare/v1.2.139...v1.2.140

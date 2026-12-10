@@ -1,0 +1,48 @@
+---
+title: "v1.2.143"
+description: "Release notes for DAEX v1.2.143, December 10, 2026"
+---
+
+DAEX 1.2.143 adds a team board for Antigravity swarms and Claude agent teams, sends audio, video and PDF attachments to every agent, puts each agent's own features one click away, makes updates safer and quieter, and wakes DAEX Cloud computers only when work needs them.
+
+## New
+
+- A team board shows the posts, members and plan of an Antigravity swarm or a Claude agent team, and opens each member's transcript (#3173).
+- Audio, video and PDF attachments reach every agent, sent directly when the model can read them and by path when it cannot (#3171).
+- The effort picker starts an agent's own features for the next message, such as Swarm, Workflow, Batch, Review and Goal (#3190).
+- Antigravity dynamic workflows show in the Workflows view (#3172).
+- DAEX Cloud computer cards show live CPU and memory, the last hour as a chart, and the credits of the current run (#3156, #3159).
+- The Beta or Stable choice is one setting for your whole account when you are signed in, and computers with the window closed install quiet updates by themselves (#3175).
+- MCP servers get instant push webhooks, follow without saved state, switch to another sign-in when one fails, and find skills (#3186).
+- Scouts start their project work only when needed, react to events in a chat first, and tidy their memory only after activity (#3188, #3149).
+- Chats show one-line scout handoff rows and who sent each message (#3153).
+- Workstream groups work across machines and have a quieter lifecycle (#3167, #3191).
+
+## Improved
+
+- An update restarts the brain on macOS at once, keeps every window and SSH project open, and no longer opens What's New after each quiet update (#3185).
+- Updates wait for real idle time, protect unsaved work, and roll back by themselves if the new version cannot start or its database check fails (#3163, #3162, #3161, #3166).
+- New releases can reach accounts in stages, and a bad release can be stopped at once (#3164).
+- The desktop download is smaller: the bundled SSH runtime is gone, the compile cache has a 128 MiB limit, and renderer media is 18.6 MiB smaller (#3184, #3183).
+- Antigravity is updated to 1.5.27 (#2742).
+- Shared lanes check who joins more strictly and run faster (#3182).
+
+## Fixed
+
+- DAEX Cloud computers wake only for a message, a command, a button you press or agent work, never for reading or browsing, and disk growth and memory limits work again (#3170).
+- Reports, answers and notices reach a chat that moved to another computer (#3158).
+- A Cloud iPhone "In this chat" view opens its own chat (#3178).
+- Connected apps stay available to Antigravity beside large MCP servers (#3179).
+- The sidebar no longer shows a merged-PR banner that waited for nothing (#3180).
+- An ACP settings report that changes nothing no longer reaches the chat (#3169).
+- A Cloud iPhone build makes one build per phone, and a refused config says why (#3155).
+
+## Windows
+
+- Brain service restarts use the right user on Windows as well as macOS (#3187).
+
+## iOS
+
+- Work Tools are one drawer, the Cloud iPhone opens full screen, and you switch sources in one place (#3165).
+- New cloud machine cards, Grow disk and the Cloud Mac screen (#3177).
+- The team board, the attachment tiles and the Actions pill match desktop (#3173, #3171, #3190).

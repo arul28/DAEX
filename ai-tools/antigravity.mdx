@@ -32,6 +32,12 @@ The login is agy's own, shared with `agy` in your terminal. Other Google keys in
 | **Chat** | `agy acp` on DAEX's shared ACP host. | Typed events: turns, tool calls, subagents, approvals, usage. DAEX reads agy's session log for a turn's real outcome (quota and API errors). |
 | **CLI** | The `agy` program in a DAEX terminal. | The screen only. Turn status is read from output and quiet time. |
 
+## Swarms, workflows and actions
+
+- **Team board.** When a chat runs `/swarm`, a team board opens over the transcript. It shows the posts on the board, each member and what it is doing, and the plan. Click a member to read its own transcript.
+- **Workflows.** A dynamic workflow that agy starts shows as a workflow card in the chat.
+- **Actions.** Antigravity has no effort levels, so the composer shows an **Actions** button. Its chips add Swarm, Boost, Teamwork, Workflow or Goal to the next message only.
+
 ## Permission modes
 
 | Mode | What it does | Chat | CLI |
@@ -52,7 +58,7 @@ The picker lists the models your Antigravity account offers, with reasoning effo
 
 - No rewind or edit of earlier turns.
 - MCP servers must be local (stdio). Servers in agy's own `mcp_config.json` also load.
-- PDFs are not sent to the model; other files go by path.
+- Antigravity 1.5.27 and later gets audio, video and PDF attachments directly. Older builds get each file by its path.
 - The first time agy runs in a terminal on a machine, it opens its own setup (theme, then terms and data-use consent). Finish it once; DAEX does not skip it for you.
 
 ## Troubleshooting
