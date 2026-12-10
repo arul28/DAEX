@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
 import { Check, LinkSimple } from "@phosphor-icons/react";
+import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
 import { cn } from "../ui/cn";
 
@@ -9,12 +9,7 @@ import { cn } from "../ui/cn";
  * stay the first thing the row says.
  */
 export function TurnUsageCopyLink({ link, label, className }: { link: string; label: string; className?: string }) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return undefined;
-    const timer = window.setTimeout(() => setCopied(false), 1_500);
-    return () => window.clearTimeout(timer);
-  }, [copied]);
+  const { copy, copied } = useCopyToClipboard({ timeout: 1_500, write: copyTextToClipboard });
   return (
     <button
       type="button"
@@ -27,7 +22,7 @@ export function TurnUsageCopyLink({ link, label, className }: { link: string; la
       aria-label={`Copy link to ${label}`}
       onClick={(event) => {
         event.stopPropagation();
-        void copyTextToClipboard(link).then((ok) => setCopied(ok));
+        void copy(link);
       }}
       onKeyDown={(event) => event.stopPropagation()}
     >

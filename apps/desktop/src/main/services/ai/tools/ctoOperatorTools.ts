@@ -57,6 +57,7 @@ import type {
   AgentChatSession,
   AgentChatSessionSummary,
   AutomationRuleSummary,
+  AutomationRunRequester,
   AutomationRun,
   AutomationRunListArgs,
   GitPullArgs,
@@ -169,7 +170,7 @@ export interface CtoOperatorToolDeps {
   } | null;
   automationService?: {
     list: () => AutomationRuleSummary[];
-    triggerManually: (args: { id: string; dryRun?: boolean; requestedBy?: { by: "agent"; chatSessionId?: string | null } }) => Promise<AutomationRun>;
+    triggerManually: (args: { id: string; dryRun?: boolean; requestedBy?: AutomationRunRequester }) => Promise<AutomationRun>;
     listRuns: (args?: AutomationRunListArgs) => AutomationRun[];
   } | null;
   gitService?: {

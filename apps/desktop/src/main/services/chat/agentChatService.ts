@@ -541,6 +541,9 @@ import { foldsCase } from "../../../shared/pathCase";
 import { createParentWakeBatcher } from "./parentWakeBatcher";
 import { checkAgentSpawn, createAgentSpawnBurstTracker, isLiveSpawnChild } from "./agentSpawnGuard";
 import { createPersistedRateWindow } from "../shared/persistedRateWindow";
+import { uncachedInputTokens } from "../usage/tokenSplit";
+import { setBounded } from "../../../shared/boundedMap";
+import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { createScoutWakeChain, MAX_UNATTENDED_SCOUT_WAKES } from "../cto/scoutWakeChain";
 import { boundChildReport, composeChildWakeText } from "./childReportText";
 import { createChildAncestry, relinkedReportNote, type LiveAncestor, type RelinkTarget } from "./childAncestry";
@@ -14089,13 +14092,14 @@ function provesWorkAfterTurnFailure(event: AgentChatEvent): boolean {
  * `wakeChain`: how the scout wake chain counts this message (`scoutWakeChain`):
  * `person` for a person's own act (Run now), never counted or refused;
  * `uncounted` for a recurring routine on the person's own cadence, refused
- * while the chain is paused but not counted. Absent: an automatic wake into
- * an idle scout thread counts.
+ * while the chain is paused but not counted; `housekeeping` for DAEX's own
+ * upkeep (provider schedule cleanup), never counted or refused. Absent: an
+ * automatic wake into an idle scout thread counts.
  */
 type MessageSessionHostOptions = {
   trustedSpawnCompletion?: boolean;
   sentByUser?: boolean;
-  wakeChain?: "person" | "uncounted";
+  wakeChain?: "person" | "uncounted" | "housekeeping";
 };
 
 /** An automatic wake into a scout thread past `MAX_UNATTENDED_SCOUT_WAKES`; the person's reply resumes them. */
@@ -16801,6 +16805,9 @@ export function createAgentChatService(args: {
     });
   };
 
+  /** One warning per kind every ten minutes for advisory reads and writes that fail. */
+  const helperWarnThrottle = createPerKeyThrottle(10 * 60_000);
+
   /**
    * Files one background helper call under the chat it ran for, so the usage
    * list counts what a chat's titles, suggestions and summaries cost. Never
@@ -16821,7 +16828,7 @@ export function createAgentChatService(args: {
     if (!managed || !turnUsageLedger || !call.provider) return;
     try {
       const session = managed.session;
-      turnUsageLedger.recordSideCall?.({
+      turnUsageLedger.recordSideCall({
         session: { ...session, botId: scoutIdOfSession(session) },
         task: call.task,
         provider: call.provider,
@@ -16833,8 +16840,11 @@ export function createAgentChatService(args: {
         durationMs: call.durationMs ?? null,
         projectRoot,
       });
-    } catch {
-      // Usage is advisory.
+    } catch (error) {
+      // Usage is advisory: a failed row is logged, never thrown at the chat.
+      if (helperWarnThrottle.take("helper_usage")) {
+        logger.warn("agent_chat.helper_usage_record_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
+      }
     }
   };
 
@@ -17495,7 +17505,7 @@ export function createAgentChatService(args: {
         provider: "codex",
         model: managed.session.modelId ?? managed.session.model ?? null,
         // Codex counts cached input inside its input; the ledger keeps them apart.
-        inputTokens: input != null ? Math.max(0, input - (cached ?? 0)) : null,
+        inputTokens: input != null ? uncachedInputTokens(input, cached ?? undefined, undefined) : null,
         outputTokens: outcome.usage.outputTokens,
         cacheReadTokens: cached,
       });
@@ -61296,8 +61306,6 @@ export function createAgentChatService(args: {
     timer.unref?.();
     ctoHeldChildReportTimers.set(ctoSessionId, timer);
   };
-  const ctoChildReportWakesInWindow = (ctoSessionId: string, nowMs = Date.now()): number[] =>
-    ctoChildReportWakeTimes.recent(ctoSessionId, nowMs);
   /**
    * Turns DAEX started in each scout thread on its own since the person last
    * typed there (`cto/scoutWakeChain.ts`), kept in the project kv. Every
@@ -61322,6 +61330,38 @@ export function createAgentChatService(args: {
         + "Nothing wakes this chat by itself until you reply; replying resumes it, and held child reports come with it.",
     });
   };
+  /**
+   * The scout wake chain's gate, for every path that can start a turn in a
+   * scout thread on its own: `messageSession` and an agent's `sendMessage`
+   * into a scout's chat (`botHostRouter` stamps `sentBy`). A wake or a message
+   * another agent sent (any `sentBy`) into an idle scout thread counts; past
+   * the depth it is refused until the person types there again. A person's
+   * own message (`sentByUser`, or one with no agent marks) is never gated.
+   * Throws when refused.
+   */
+  const gateScoutWake = (managed: ManagedChatSession, input: {
+    wake: boolean;
+    sentByUser?: boolean;
+    wakeChain?: MessageSessionHostOptions["wakeChain"];
+    metadata: AgentChatEventMetadata | null | undefined;
+  }): void => {
+    if (managed.session.identityKey !== "cto" || isChatBusyForWake(managed.session.id)) return;
+    if (input.sentByUser === true || input.wakeChain === "person" || input.wakeChain === "housekeeping") return;
+    const fromAgent = Boolean(input.metadata?.sentBy) && !isPersonTypedMessage(input.metadata);
+    if (!input.wake && !fromAgent) return;
+    const sessionId = managed.session.id;
+    const refused = input.wakeChain === "uncounted"
+      ? scoutWakeChain.paused(sessionId)
+      : !scoutWakeChain.admit(sessionId);
+    if (!refused) return;
+    noteScoutWakeChainPaused(managed);
+    logger.info("agent_chat.scout_wake_refused", { sessionId, depth: scoutWakeChain.depth(sessionId) });
+    if (input.metadata?.hostContinuation?.reason === "cto_child_report") {
+      // Held like a report past the hourly cap; the person's reply sends it.
+      throw new CtoChildReportDeferredError("wake_chain", new ScoutWakeChainPausedError(sessionId).message);
+    }
+    throw new ScoutWakeChainPausedError(sessionId);
+  };
   const isChatBusyForWake = (sessionId: string): boolean => {
     const chat = managedSessions.get(sessionId);
     return Boolean(chat && (chat.session.status === "active" || runtimeMidTurn(chat)));
@@ -61333,7 +61373,7 @@ export function createAgentChatService(args: {
   const ctoChildReportWakeCapped = (ctoSessionId: string): boolean =>
     !isChatBusyForWake(ctoSessionId)
     && (scoutWakeChain.paused(ctoSessionId)
-      || ctoChildReportWakesInWindow(ctoSessionId).length >= MAX_CTO_CHILD_REPORT_WAKES_PER_HOUR);
+      || ctoChildReportWakeTimes.recent(ctoSessionId).length >= MAX_CTO_CHILD_REPORT_WAKES_PER_HOUR);
   const clearHeldCtoChildReportTimer = (ctoSessionId: string): void => {
     const timer = ctoHeldChildReportTimers.get(ctoSessionId);
     if (timer !== undefined) {
@@ -61357,7 +61397,7 @@ export function createAgentChatService(args: {
     }
     // If still capped (e.g. timer fired slightly early), reschedule cleanly.
     if (ctoChildReportWakeCapped(ctoSessionId)) {
-      const oldest = ctoChildReportWakesInWindow(ctoSessionId)[0];
+      const oldest = ctoChildReportWakeTimes.recent(ctoSessionId)[0];
       const delayMs = oldest ? Math.max(1_000, oldest + CTO_CHILD_REPORT_WAKE_WINDOW_MS - Date.now() + 250) : 60_000;
       scheduleHeldCtoChildReportFlush(ctoSessionId, delayMs);
       return;
@@ -61387,7 +61427,7 @@ export function createAgentChatService(args: {
     } catch (error) {
       ctoHeldChildReportFlushing.delete(ctoSessionId);
       if (error instanceof CtoChildReportDeferredError) {
-        const oldest = ctoChildReportWakesInWindow(ctoSessionId)[0];
+        const oldest = ctoChildReportWakeTimes.recent(ctoSessionId)[0];
         const delayMs = oldest ? Math.max(1_000, oldest + CTO_CHILD_REPORT_WAKE_WINDOW_MS - Date.now() + 250) : 60_000;
         scheduleHeldCtoChildReportFlush(ctoSessionId, delayMs);
         return;
@@ -61422,7 +61462,7 @@ export function createAgentChatService(args: {
       .filter((item) => !deliveredKeys.has(`${item.childSessionId}\0${item.childTurnId ?? ""}`));
     if (remaining.length) {
       ctoHeldChildReports.set(ctoSessionId, remaining);
-      const oldest = ctoChildReportWakesInWindow(ctoSessionId)[0];
+      const oldest = ctoChildReportWakeTimes.recent(ctoSessionId)[0];
       const delayMs = oldest ? Math.max(1_000, oldest + CTO_CHILD_REPORT_WAKE_WINDOW_MS - Date.now() + 250) : CTO_CHILD_REPORT_WAKE_WINDOW_MS;
       scheduleHeldCtoChildReportFlush(ctoSessionId, delayMs);
     } else {
@@ -61472,7 +61512,7 @@ export function createAgentChatService(args: {
     ctoHeldChildReports.set(ctoSessionId, existing.slice(-MAX_HELD_CTO_CHILD_REPORTS));
     saveHeldCtoChildReports();
     if (!ctoHeldChildReportTimers.has(ctoSessionId)) {
-      const oldest = ctoChildReportWakesInWindow(ctoSessionId)[0];
+      const oldest = ctoChildReportWakeTimes.recent(ctoSessionId)[0];
       const delayMs = overrideDelayMs
         ?? (oldest ? Math.max(1_000, oldest + CTO_CHILD_REPORT_WAKE_WINDOW_MS - Date.now() + 250) : CTO_CHILD_REPORT_WAKE_WINDOW_MS);
       scheduleHeldCtoChildReportFlush(ctoSessionId, delayMs);
@@ -61508,7 +61548,7 @@ export function createAgentChatService(args: {
     }
     if (ctoChildReportCapNoticed.has(ctoSessionId)) return;
     ctoChildReportCapNoticed.add(ctoSessionId);
-    const oldest = ctoChildReportWakesInWindow(ctoSessionId)[0];
+    const oldest = ctoChildReportWakeTimes.recent(ctoSessionId)[0];
     logger.info("agent_chat.cto_child_report_wake_capped", {
       sessionId: ctoSessionId,
       wakesInHour: MAX_CTO_CHILD_REPORT_WAKES_PER_HOUR,
@@ -79846,6 +79886,8 @@ export function createAgentChatService(args: {
     releasingHeldSteer?: boolean;
     rerunToken?: symbol;
     pendingTurnStart?: PendingTurnStartHandle;
+    /** `messageSession` already passed this send through the scout wake chain (`gateScoutWake`). */
+    scoutWakeGated?: boolean;
   };
 
   type ThreadReviewIntake<T> = {
@@ -79950,6 +79992,7 @@ export function createAgentChatService(args: {
       releasingHeldSteer?: boolean;
       rerunToken?: symbol;
       pendingTurnStart?: PendingTurnStartHandle;
+      scoutWakeGated?: boolean;
     },
   ): Promise<void | AgentChatSteerResult>;
   async function sendMessage(
@@ -79966,6 +80009,7 @@ export function createAgentChatService(args: {
       /** `rerunLastTurn`'s token: lets its own resend past its lock. */
       rerunToken?: symbol;
       pendingTurnStart?: PendingTurnStartHandle;
+      scoutWakeGated?: boolean;
     },
   ): Promise<void>;
   async function sendMessage(
@@ -80059,6 +80103,13 @@ export function createAgentChatService(args: {
       if (renamed !== args.text) args = { ...args, text: renamed };
     }
     await accountSwitchesInFlight.get(args.sessionId)?.catch(() => undefined);
+    // Another agent's message into an idle scout thread counts toward its
+    // wake chain here as surely as through `messageSession`. A held steer
+    // being released was accepted when it was sent, and a rerun is the
+    // person's own act.
+    if (!options?.scoutWakeGated && !options?.releasingHeldSteer && !options?.rerunToken) {
+      gateScoutWake(managed, { wake: false, sentByUser: args.sentByUser, metadata: args.metadata });
+    }
     // The CTO has no Compact first offer: when its cache has gone cold and
     // this send would re-read a big thread at full price, it moves to a fresh
     // thread first (notes, open work and recent turns carried over).
@@ -83014,24 +83065,13 @@ export function createAgentChatService(args: {
     // The scout wake chain (`cto/scoutWakeChain.ts`): a wake or another
     // agent's message that would start a turn in an idle scout thread counts;
     // past the depth it is refused until the person types there again.
-    const automaticScoutWake = ctoIdentityTarget
-      && !activeTarget
-      && options?.wakeChain !== "person"
-      && options?.sentByUser !== true
-      && (normalizedKind === "wake" || metadata?.sentBy?.kind === "bot" || metadata?.sentBy?.kind === "chat");
-    if (automaticScoutWake) {
-      const refused = options?.wakeChain === "uncounted"
-        ? scoutWakeChain.paused(sessionId)
-        : !scoutWakeChain.admit(sessionId);
-      if (refused) {
-        noteScoutWakeChainPaused(managed);
-        logger.info("agent_chat.scout_wake_refused", { sessionId, depth: scoutWakeChain.depth(sessionId) });
-        if (metadata?.hostContinuation?.reason === "cto_child_report") {
-          // Held like a report past the hourly cap; the person's reply sends it.
-          throw new CtoChildReportDeferredError("wake_chain", new ScoutWakeChainPausedError(sessionId).message);
-        }
-        throw new ScoutWakeChainPausedError(sessionId);
-      }
+    if (ctoIdentityTarget && !activeTarget) {
+      gateScoutWake(managed, {
+        wake: normalizedKind === "wake",
+        sentByUser: options?.sentByUser,
+        wakeChain: options?.wakeChain,
+        metadata,
+      });
     }
     const wakeNeedsQueue = normalizedKind === "wake"
       && !isSpawnCompletion
@@ -83195,7 +83235,7 @@ export function createAgentChatService(args: {
             contextAttachments,
             metadata,
           },
-          { awaitBackendDispatch: true },
+          { awaitBackendDispatch: true, scoutWakeGated: true },
         );
       }
       return {
@@ -83219,7 +83259,7 @@ export function createAgentChatService(args: {
           metadata,
           ...sentByUserField,
         },
-        { awaitDispatch: false, pendingTurnStart },
+        { awaitDispatch: false, pendingTurnStart, scoutWakeGated: true },
       );
     } finally {
       if (!pendingTurnStart.handedOff) pendingTurnStart.release();
@@ -88149,13 +88189,26 @@ export function createAgentChatService(args: {
    * failed turn left unloaded included): a follow never wakes one scout for
    * another scout's turns, so two scouts cannot wake each other back and forth.
    */
+  /**
+   * Whether an unloaded chat is a scout thread, cached per chat: a chat's
+   * identity is fixed when it starts, and this runs on every MCP event, so
+   * an unloaded chat's state file is read once, not once per event.
+   */
+  const unloadedScoutThreadCache = new Map<string, boolean>();
   const isAnyScoutThread = (sessionId: string): boolean => {
     const managed = managedSessions.get(sessionId);
     if (managed) return managed.session.identityKey === "cto" || Boolean(managed.session.botId);
+    const cached = unloadedScoutThreadCache.get(sessionId);
+    if (cached !== undefined) return cached;
     try {
       const saved = readPersistedStateReadOnly(sessionId);
-      return saved?.identityKey === "cto" || Boolean(saved?.botId);
-    } catch {
+      const scout = saved?.identityKey === "cto" || Boolean(saved?.botId);
+      setBounded(unloadedScoutThreadCache, sessionId, scout, 2_000);
+      return scout;
+    } catch (error) {
+      if (helperWarnThrottle.take("scout_thread_read")) {
+        logger.warn("agent_chat.scout_thread_read_failed", { sessionId, error: getErrorMessage(error) });
+      }
       return false;
     }
   };
@@ -88242,6 +88295,7 @@ export function createAgentChatService(args: {
           metadata: { hostContinuation: { reason: "cto_follow" } },
         }, { trustedSpawnCompletion: true });
       },
+      isWakeHeld: (error) => error instanceof ScoutWakeChainPausedError,
     });
     const kit: CtoKit = { key, host, follows };
     ctoKits.set(key, kit);
@@ -89998,7 +90052,7 @@ export function createAgentChatService(args: {
         kind: "wake",
         text: instructions,
         metadata: { hostContinuation: { reason: "provider_schedule_cleanup" } },
-      });
+      }, { wakeChain: "housekeeping" });
     } catch (error) {
       if (preserveAutoPause) {
         for (const schedule of providerSchedules) pendingAutoPauseNativeCleanupIds.delete(schedule.id);
@@ -92389,9 +92443,10 @@ export function createAgentChatService(args: {
   const runScheduledWorkNow = async ({
     sessionId,
     scheduleId,
+    requestedBy,
   }: AgentChatRunScheduledWorkNowArgs): Promise<AgentChatRunScheduledWorkNowResult> => {
     const existing = await findScheduledRow(sessionId, scheduleId);
-    return scheduledWorkScheduler!.runNow(existing.id);
+    return scheduledWorkScheduler!.runNow(existing.id, { byPerson: requestedBy === "person" });
   };
 
   /**
@@ -103261,12 +103316,12 @@ export function createAgentChatService(args: {
       try {
         await messageSession({
           sessionId: schedule.sessionId,
-          // Run now is an extra run the person asked for: say so, or the agent
+          // Run now is an extra run someone asked for: say so, or the agent
           // reads a weekday-9am job firing on a Saturday as a broken schedule.
           text: context.manual
             ? `${schedule.kind === "cron"
-              ? "(Run now: an extra run the person asked for. Its schedule is unchanged.)"
-              : "(Run now: the person started this early. It will not run again.)"}
+              ? `(Run now: an extra run ${context.byPerson ? "the person" : "an agent"} asked for. Its schedule is unchanged.)`
+              : `(Run now: ${context.byPerson ? "the person" : "an agent"} started this early. It will not run again.)`}
 
 ${schedule.prompt}`
             : context.check && schedule.check
@@ -103285,15 +103340,22 @@ ${schedule.prompt}`
             },
           },
         }, {
-          // Into a scout thread: Run now is the person's own act, and a steady
-          // routine is the person's cadence; neither counts toward the wake
-          // chain, though a paused chain still holds the routine.
-          wakeChain: context.manual ? "person" : isSteadyRecurringCron(schedule) ? "uncounted" : undefined,
+          // Into a scout thread: the person's Run now is their own act, and a
+          // steady routine is the person's cadence; neither counts toward the
+          // wake chain, though a paused chain still holds the routine. An
+          // agent's Run now counts like any automatic wake.
+          wakeChain: context.manual
+            ? (context.byPerson ? "person" : undefined)
+            : isSteadyRecurringCron(schedule) ? "uncounted" : undefined,
         });
       } catch (error) {
         // The owner brain fires it at its own boundary: give the claim back.
         if (error instanceof ChatRuntimeOwnedElsewhereError) return { retry: true };
         if (isHeldForChatMove(error)) return { retry: true };
+        // A paused scout holds its wake-ups: the row pauses, with no timer,
+        // until the person's reply resets the chain and lifts it
+        // (`noteHumanActivity`). The pause is logged once (`noteScoutWakeChainPaused`).
+        if (error instanceof ScoutWakeChainPausedError) return { retry: true, holdUntilPerson: true };
         const reason = error instanceof Error ? error.message : String(error);
         logger.warn("agent_chat.scheduled_wake_refused", {
           sessionId: schedule.sessionId,

@@ -1,4 +1,4 @@
-import { useLayoutEffect, type RefObject } from "react";
+import { useLayoutEffect, useState } from "react";
 
 /**
  * How much the composer's control row gives up when it runs out of room,
@@ -54,10 +54,13 @@ function modelLabelUnreadable(row: HTMLElement): boolean {
  *
  * Every pass starts from full density and measures in the same frame, before
  * paint, so there is no flicker and no stale threshold to unwind.
+ *
+ * Returns a callback ref for the row: the row unmounts while a question card
+ * holds the footer and a new one mounts after, and each new row is observed.
  */
-export function useComposerControlsFit(rowRef: RefObject<HTMLElement | null>): void {
+export function useComposerControlsFit(): (row: HTMLElement | null) => void {
+  const [row, setRow] = useState<HTMLElement | null>(null);
   useLayoutEffect(() => {
-    const row = rowRef.current;
     if (!row || typeof ResizeObserver === "undefined") return;
     let frame = 0;
     const apply = (fit: ComposerControlsFit | null) => {
@@ -91,5 +94,6 @@ export function useComposerControlsFit(rowRef: RefObject<HTMLElement | null>): v
       mutations.disconnect();
       row.removeAttribute("data-composer-fit");
     };
-  }, [rowRef]);
+  }, [row]);
+  return setRow;
 }

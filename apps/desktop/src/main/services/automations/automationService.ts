@@ -108,6 +108,8 @@ import type { createBudgetCapService } from "../usage/budgetCapService";
 import type { BudgetCapProvider } from "../../../shared/types/usage";
 import { buildClaudeReadOnlyWorkerAllowedTools } from "../ai/tools/workerSandboxDefaults";
 import { isRecord, matchesGlob, normalizeSet, nowIso, resolvePathWithinRoot, safeJsonParse } from "../shared/utils";
+import { spawnParentOfStoredMetadata } from "../sessions/sessionService";
+import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { terminateProcessTree } from "../shared/processExecution";
 import { getAppDefaultModelDescriptor, getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
@@ -125,6 +127,7 @@ import { isChatMoveInFlightError, isHeldForChatMove } from "../../../shared/cros
 import { markFeatureFound } from "../onboarding/featureFound";
 import { CROSS_MACHINE_CALLER_FIELDS } from "../../../shared/crossMachineHandoff";
 import { BRAND } from "../../../shared/brand";
+import { AUTOMATION_START_ACTIONS } from "../../../shared/adeActionAccess";
 import { ADE_CLI_COMMAND_NAMES } from "../../../shared/cliCommandNames";
 import { ADE_DIR_NAME_PATTERN, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
 
@@ -696,6 +699,9 @@ const CLI_TURN_ADE_ACTIONS: ReadonlySet<string> = new Set(["chat.launchCli", "pt
 /** `chat` actions whose `text` can go on to a chat that moved to another machine. */
 const MOVED_CHAT_MESSAGE_ACTIONS: ReadonlySet<string> = new Set(["messageSession", "sendMessage", "steer"]);
 
+/** Steps that write into an existing chat: that chat is the run's own, so its echo event is too. */
+const CHAT_WRITE_ADE_ACTIONS: ReadonlySet<string> = new Set(["chat.sendMessage", "chat.messageSession", "chat.steer"]);
+
 /** The terminal session an action started or prompted, from its result or its arguments. */
 function cliSessionIdOfActionResult(result: unknown, args: unknown): string | null {
   const fromRecord = (value: unknown): string | null => {
@@ -948,9 +954,18 @@ export function scopeAutomationAdeActionArgs(
   resolvedArgs: unknown,
   ruleId: string,
   action?: string,
+  /** The chat this run made or works in, when it has one yet. */
+  runChatSessionId?: string | null,
 ): void {
   const candidates = Array.isArray(resolvedArgs) ? resolvedArgs : [resolvedArgs];
-  if (domain === "chat") {
+  if (domain === "automations" && AUTOMATION_START_ACTIONS.has(action ?? "")) {
+    // A step that starts a rule is an agent asking, whatever its args say: a
+    // forged `{ by: "person" }` would skip the runaway guards and limits.
+    const requestedBy: AutomationRunRequester = { by: "agent", chatSessionId: runChatSessionId?.trim() || null };
+    for (const candidate of candidates) {
+      if (isRecord(candidate)) candidate.requestedBy = requestedBy;
+    }
+  } else if (domain === "chat") {
     for (const candidate of candidates) {
       // An unattended rule is never the person and has no chat of its own: a
       // move it starts is an agent's move of an unrelated chat, so it waits
@@ -964,6 +979,8 @@ export function scopeAutomationAdeActionArgs(
       // A send wait's prompt provenance is the host's to derive; an
       // unattended rule has no agent identity, so it gets none.
       if (isRecord(candidate)) delete candidate.sendMetadata;
+      // A rule's Run now of a chat's schedule is an agent's, never the person's.
+      if (action === "runScheduledWorkNow" && isRecord(candidate)) candidate.requestedBy = "agent";
       if (isRecord(candidate) && isRecord(candidate.metadata)) {
         stripHostAuthoredMessageProvenance(candidate.metadata);
       }
@@ -3483,16 +3500,21 @@ export function createAutomationService({
   };
 
   /** The chat that started a chat, from its saved session row; null when unknown. */
+  const parentLookupWarnThrottle = createPerKeyThrottle(10 * 60_000);
   const parentSessionOf = (sessionId: string): string | null => {
     try {
       const row = db.get<{ resume_metadata_json: string | null }>(
         `select resume_metadata_json from terminal_sessions where id = ? limit 1`,
         [sessionId],
       );
-      const metadata = row?.resume_metadata_json ? safeJsonParseRecord(row.resume_metadata_json) : null;
-      const parent = metadata?.orchestrationParentSessionId ?? metadata?.launchedBySessionId;
-      return typeof parent === "string" && parent.trim() ? parent.trim() : null;
-    } catch {
+      return spawnParentOfStoredMetadata(row?.resume_metadata_json);
+    } catch (error) {
+      if (parentLookupWarnThrottle.take("parent_session")) {
+        logger.warn("automations.parent_session_lookup_failed", {
+          sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
       return null;
     }
   };
@@ -3531,19 +3553,27 @@ export function createAutomationService({
    * (a webhook replay, a cloud-homed Run now): the same own-chat check as its
    * Run now here.
    */
-  const assertAgentMayStart = (args: { ruleId: string; chatSessionId?: string | null }): void => {
+  const assertAgentMayStart = (args: { ruleId: string; requestedBy?: AutomationRunRequester | null }): void => {
+    const agentCaller = agentCallerOf(args.requestedBy);
+    if (!agentCaller) return;
     const rule = findRule(args.ruleId.trim());
     if (!rule) return;
-    const trigger: TriggerContext = {
-      triggerType: "manual",
-      agentCaller: { chatSessionId: trimToNull(args.chatSessionId ?? null) },
-    };
-    if (selfCausedReason(rule, trigger)) {
-      throw new AdeExpectedError(
-        `'${rule.name}' cannot be started from its own run's chat or a chat under it. ${BRAND.NAME} refused so an automation cannot keep restarting itself.`,
-        "user",
-      );
+    const reason = selfCausedReason(rule, { triggerType: "manual", agentCaller });
+    if (reason) throw new AdeExpectedError(agentRefusalMessage(rule, reason), "user");
+  };
+
+  /** Why an agent's start of `rule` was turned away, in words for the agent to relay. */
+  const agentRefusalMessage = (rule: AutomationRule, reason: string): string => {
+    const tail = `${BRAND.NAME} refused so an automation cannot keep restarting itself; ask the person to press Run now.`;
+    if (reason === "own-chat") return `'${rule.name}' cannot be started from its own run's chat or a chat under it. ${tail}`;
+    if (reason === "own-lane" || reason === "own-branch") {
+      return `'${rule.name}' cannot be started on a lane or branch its own run made. ${tail}`;
     }
+    if (reason === "queue-full") {
+      return `'${rule.name}' already has a run going and more waiting. ${BRAND.NAME} dropped this request instead of queueing it; try again after they finish.`;
+    }
+    if (reason === "busy") return `'${rule.name}' is still running. ${BRAND.NAME} skipped this request; try again after it finishes.`;
+    return `${BRAND.NAME} held back this run of '${rule.name}' (${reason}) so an automation cannot keep restarting itself; ask the person to press Run now.`;
   };
 
   /**
@@ -3561,9 +3591,7 @@ export function createAutomationService({
         reason: selfCaused,
         agentCaller: true,
       });
-      return selfCaused === "own-chat"
-        ? `'${rule.name}' cannot be started from its own run's chat or a chat under it. ${BRAND.NAME} refused so an automation cannot keep restarting itself; ask the person to press Run now.`
-        : `'${rule.name}' cannot be started on a lane or branch its own run made. ${BRAND.NAME} refused so an automation cannot keep restarting itself; ask the person to press Run now.`;
+      return agentRefusalMessage(rule, selfCaused);
     }
     const ceiling = checkEventRunCeiling(rule, trigger);
     if (ceiling) {
@@ -3951,7 +3979,10 @@ export function createAutomationService({
     }
 
     try {
-      scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName);
+      scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName, trigger.run?.chatSessionId ?? null);
+      if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`) && isRecord(resolvedArgs) && typeof resolvedArgs.sessionId === "string") {
+        noteRunFootprint(trigger, { sessionId: resolvedArgs.sessionId });
+      }
       const callable = fn as (...a: unknown[]) => unknown;
       const result = Array.isArray(resolvedArgs)
         ? await callable(...resolvedArgs)
@@ -5369,6 +5400,9 @@ export function createAutomationService({
     trigger.agentCaller = agentCallerOf(request.requestedBy);
     const refusal = agentStartRefusal(rule, trigger);
     if (refusal) throw new AdeExpectedError(refusal, "user");
+    // Take the ceiling slot before the first await, so concurrent requests
+    // cannot all pass the check; the run's own record reuses this slot.
+    const releaseSlot = recordEventRunSlot(rule, trigger);
     try {
       if (mode === "safe") await testRuns.createSafeTestLane(rule, trigger);
       const ruleForTest = mode === "safe" ? safeTestRule(rule) : rule;
@@ -5399,8 +5433,9 @@ export function createAutomationService({
       return await Promise.race([started, finished]);
     } catch (error) {
       // The run never started (no row), so History has no Clean up for a lane
-      // the test already made: remove it here.
+      // the test already made: remove it here, and give back its slot.
       if (!trigger.run?.id) {
+        releaseSlot();
         for (const lane of trigger.test?.lanes ?? []) {
           await laneService.delete({ laneId: lane.id, deleteBranch: true, force: true }).catch(() => undefined);
         }
@@ -5472,6 +5507,9 @@ export function createAutomationService({
     const ceiling = checkEventRunCeiling(rule, trigger);
     if (ceiling) {
       recordSuppressedRun(rule, trigger, ceiling.reason, ceiling.message);
+      // An agent's Run now that lost a race for the last slot gets the real
+      // reason, not the "changed before it could run" a null answer becomes.
+      if (trigger.triggerType === "manual") throw new AdeExpectedError(ceiling.message, "user");
       return null;
     }
     const executionKind = resolveExecutionKind(rule);
@@ -6760,10 +6798,19 @@ export function createAutomationService({
       // Run now for a rule homed on ADE Cloud: the server starts it on its own
       // computer. An agent still may not start it from the rule's own chats.
       if (isAdeCloudHome(rule.home) && !args.dryRun && cloudHome) {
-        if (args.requestedBy?.by !== "person") {
-          assertAgentMayStart({ ruleId: rule.id, chatSessionId: args.requestedBy?.chatSessionId ?? null });
+        // The same own-chat check and hourly/daily ceilings as a local Run now,
+        // reserved before the await. The cloud API takes no requester, so the
+        // slot is counted here.
+        const cloudTrigger: TriggerContext = { triggerType: "manual", agentCaller: agentCallerOf(args.requestedBy) };
+        const refusal = agentStartRefusal(rule, cloudTrigger);
+        if (refusal) throw new AdeExpectedError(refusal, "user");
+        const releaseSlot = recordEventRunSlot(rule, cloudTrigger);
+        try {
+          return await cloudHome.runNow(rule);
+        } catch (error) {
+          releaseSlot();
+          throw error;
         }
-        return await cloudHome.runNow(rule);
       }
       if (!ruleRunsHere(rule) && !args.dryRun) throw new Error(notHomeMessage(rule));
       const laneId = typeof args.laneId === "string" && args.laneId.trim().length ? args.laneId.trim() : undefined;
@@ -6783,7 +6830,13 @@ export function createAutomationService({
         const refusal = agentStartRefusal(rule, trigger);
         if (refusal) throw new AdeExpectedError(refusal, "user");
       }
-      const run = await runRule(rule, trigger, { dryRun: Boolean(args.dryRun) });
+      // A guard that turns an agent's request away says why, not "changed".
+      let suppressedReason: string | null = null;
+      const run = await runRule(rule, trigger, {
+        dryRun: Boolean(args.dryRun),
+        onSuppressed: (reason) => { suppressedReason = reason; },
+      });
+      if (!run && suppressedReason) throw new AdeExpectedError(agentRefusalMessage(rule, suppressedReason), "user");
       if (!run) throw new Error(`Automation '${id}' changed before it could run.`);
       return run;
     },

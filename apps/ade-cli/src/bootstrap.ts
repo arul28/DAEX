@@ -8,7 +8,11 @@ import type { PasswordService } from "./services/passwords/passwordService";
 import { resolveCloudUpdateTrack } from "./services/runtime/updateTrackStore";
 import { registerProviderLoginRuntime } from "../../desktop/src/main/services/providerLogins/providerLoginHooks";
 import { onAccountProjectListChanged } from "./services/projects/accountProjectListChanges";
-import { assertLocalProjectDataAvailable, ProjectRegistry, recordLocalProjectDatabaseIdentity } from "./services/projects/projectRegistry";
+import {
+  assertLocalProjectDataAvailable,
+  listMachineProjectsForReaders,
+  recordLocalProjectDatabaseIdentity,
+} from "./services/projects/projectRegistry";
 import { assertProjectRootReadable } from "./services/projects/projectRootAccess";
 import {
   reportProjectRootNotAnswering,
@@ -202,7 +206,7 @@ import { getSharedModelPickerStore } from "./services/modelPickerStore";
 import { createAutomationIngressService, createKvIngressCursorStore } from "../../desktop/src/main/services/automations/automationIngressService";
 import { createLinearAccessTokenGetter, createLinearIngressService } from "../../desktop/src/main/services/automations/linearIngressService";
 import { createLinearAgentRuntime, type LinearAgentRuntime } from "../../desktop/src/main/services/cto/linearAgentRuntime";
-import { localLinkOwnership } from "./services/projects/localLinkOwnership";
+import { accountProjectIdForCopy, localLinkOwnership } from "./services/projects/localLinkOwnership";
 import { createLinearInboxAttentionService } from "../../desktop/src/main/services/cto/linearInboxAttentionService";
 import { linearIssuePatchFromEvent } from "../../desktop/src/main/services/cto/linearLaneSync";
 import { createLinearProofPoster } from "../../desktop/src/main/services/cto/linearProofPoster";
@@ -5431,13 +5435,14 @@ export async function createAdeRuntime(args: {
           // The top chats name chats from every project this computer
           // lists, plus its scouts' and personal chats' own databases.
           turnUsageSessionDirectory: createTurnUsageSessionDirectory({
+            logger,
             listProjects: () => {
               const layout = resolveMachineAdeLayout();
               // The homes come first: the first entry for a root wins.
               return [
                 { projectId: null, rootPath: resolveBotsStateRoot(layout), name: BRAND.BOTS_NAME, kind: "scouts" as const },
                 { projectId: null, rootPath: resolvePersonalChatsStateRoot(layout), name: "Personal chats", kind: "personal" as const },
-                ...new ProjectRegistry(layout).list().map((record) => ({
+                ...listMachineProjectsForReaders(layout).map((record) => ({
                   projectId: record.projectId,
                   rootPath: record.rootPath,
                   name: record.displayName,
@@ -5446,6 +5451,7 @@ export async function createAdeRuntime(args: {
               ];
             },
           }),
+          accountProjectIdForCopy: (machineKey, linkProjectId) => accountProjectIdForCopy(machineKey, linkProjectId),
           modelRouter,
           // Provider quota is machine-wide, so balance unions every live chat
           // service on this machine, not only this project's. A host with no

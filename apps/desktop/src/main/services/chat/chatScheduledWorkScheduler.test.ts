@@ -1758,8 +1758,8 @@ describe("unattended scheduled-work runaway cap", () => {
       autoPauseReason: "unattended_cap",
       outcomeSummary: "Paused after consecutive unattended runs; resume or reply to continue",
     }));
-    // Run now is a person: it always goes through, and starts the streak over.
-    await expect(scheduler.runNow("cron-loop")).resolves.toEqual({ fired: true });
+    // The person's Run now always goes through, and starts the streak over.
+    await expect(scheduler.runNow("cron-loop", { byPerson: true })).resolves.toEqual({ fired: true });
     expect(fire).toHaveBeenCalledTimes(MAX_RAPID_UNATTENDED_SCHEDULED_FIRES + 1);
     scheduler.dispose();
 
@@ -1775,6 +1775,39 @@ describe("unattended scheduled-work runaway cap", () => {
     await vi.advanceTimersByTimeAsync(2 * 60_000);
     expect(fire).toHaveBeenCalledTimes(MAX_RAPID_UNATTENDED_SCHEDULED_FIRES + 2);
     restarted.dispose();
+  });
+
+  it("holds a paused scout's wake with no retry timer until the person writes, then delivers it", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(START);
+    let state: ChatScheduledWorkState | null = storedState([wakeup()]);
+    let held = true;
+    const fire = vi.fn(async (_schedule: ChatScheduledWorkRecord, _context: { late: boolean }) =>
+      held ? { retry: true as const, holdUntilPerson: true as const } : undefined);
+    const scheduler = createChatScheduledWorkScheduler({
+      loadState: () => cloneState(state),
+      saveState: (next) => { state = structuredClone(next); },
+      isGlobalPaused: () => false,
+      sessionState: () => "active",
+      fire,
+    });
+    await scheduler.start();
+    await vi.advanceTimersByTimeAsync(6 * 60 * 60_000);
+
+    // One refused attempt, then nothing: no busy retry spinning against the pause.
+    expect(fire).toHaveBeenCalledTimes(1);
+    expect(requireState(state).schedules[0]).toEqual(expect.objectContaining({
+      status: "paused",
+      pausedFlag: true,
+      autoPauseReason: "wake_chain",
+    }));
+
+    held = false;
+    await scheduler.noteHumanActivity("session-1");
+    expect(scheduler.list()[0]?.autoPauseReason).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fire).toHaveBeenCalledTimes(2);
+    scheduler.dispose();
   });
 
   it("keeps a steady 5-minute cron running past the general cap, as the person scheduled it", async () => {

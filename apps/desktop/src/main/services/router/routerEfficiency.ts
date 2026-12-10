@@ -23,6 +23,7 @@
  */
 import { CLAUDE_PROMPT_CACHE_TTL_MS, claudePromptCacheTtlOfWrites } from "../../../shared/claudePromptCache";
 import type { AdeTurnUsageRecord } from "../../../shared/types/turnUsage";
+import { isTurnUsageSideCall } from "../../../shared/types/turnUsage";
 import { findReferenceRoute, routeBillingFor, routeHarnessOf, type ModelRoute, type RouteBilling } from "./routeCatalog";
 import { pickRoute, quotaProviderForPlan, type PlanState, type RouterDecision, type RouterTaskKind } from "./routerCore";
 
@@ -66,7 +67,7 @@ export function segmentThreads(turns: readonly AdeTurnUsageRecord[]): ThreadSegm
   const threads = new Map<string, AdeTurnUsageRecord[]>();
   for (const turn of turns) {
     // A helper side call (`helperTask`) ran outside the chat's thread.
-    if (turn.helperTask) continue;
+    if (isTurnUsageSideCall(turn)) continue;
     const list = threads.get(turn.sessionId) ?? [];
     list.push(turn);
     threads.set(turn.sessionId, list);

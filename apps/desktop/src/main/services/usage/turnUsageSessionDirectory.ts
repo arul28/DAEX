@@ -1,11 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import type { AdeTurnUsageProjectKind } from "../../../shared/types";
+import type { AdeTurnUsageProjectKind, AdeTurnUsageRecord, AdeTurnUsageSummaryRow } from "../../../shared/types";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
+import { setBounded } from "../../../shared/boundedMap";
+import { turnUsageRowRole } from "../../../shared/turnUsagePresentation";
+import { createPerKeyThrottle } from "../device/deviceMaintenance";
+import type { Logger } from "../logging/logger";
 import { hasTable, openReadOnlyDatabase } from "../projects/readOnlySqlite";
 import { pathKey } from "../shared/pathCompare";
-import type { TurnUsageSessionDirectoryReader, TurnUsageSessionInfo } from "./turnUsageLedger";
+import { getErrorMessage } from "../shared/utils";
+import { assertStorageAnswering } from "../state/unansweringRoots";
 
 /** A place a chat can run on this computer: a listed project, the scouts' home, or personal chats. */
 export type TurnUsageKnownProject = {
@@ -15,10 +20,170 @@ export type TurnUsageKnownProject = {
   kind: AdeTurnUsageProjectKind;
 };
 
+/** A chat's facts as its project's database knows them. */
+export type TurnUsageSessionInfo = { title: string | null; laneId: string | null };
+
+/**
+ * Every project this computer lists, and what their databases say about a
+ * chat (`turnUsageSessionDirectory.ts`). Lets a usage list name another
+ * project's chat; it is the owner's own computer, so that is theirs to see.
+ */
+export type TurnUsageSessionDirectoryReader = {
+  /** The listed project (or scouts' or personal chats' home) at this root, else null. */
+  project(projectRoot: string | null): { projectId: string | null; name: string; kind: AdeTurnUsageProjectKind } | null;
+  /** The chats of the listed project at `projectRoot` that its database knows. Never throws. */
+  sessions(projectRoot: string, sessionIds: readonly string[]): Map<string, TurnUsageSessionInfo>;
+};
+
+/** What the ledger's own rows say about one chat. */
+type LedgerSessionFacts = { projectRoot: string | null; parentSessionId: string | null; botId: string | null; atMs: number };
+
+/** Each chat's newest project root, parent and scout, from the ledger rows in hand. */
+function ledgerSessionFacts(rows: readonly AdeTurnUsageRecord[]): Map<string, LedgerSessionFacts> {
+  const facts = new Map<string, LedgerSessionFacts>();
+  for (const row of rows) {
+    const atMs = Date.parse(row.at);
+    const known = facts.get(row.sessionId);
+    if (!known) {
+      facts.set(row.sessionId, {
+        projectRoot: row.projectRoot ?? null,
+        parentSessionId: row.parentSessionId ?? null,
+        botId: row.botId ?? null,
+        atMs,
+      });
+      continue;
+    }
+    if (!(atMs < known.atMs)) {
+      known.atMs = atMs;
+      if (row.projectRoot) known.projectRoot = row.projectRoot;
+    }
+    if (row.parentSessionId) known.parentSessionId = row.parentSessionId;
+    if (row.botId) known.botId = row.botId;
+  }
+  return facts;
+}
+
+/** The chat at the top of a subagent's parent chain, as far as the ledger's rows reach. */
+function rootSessionOf(sessionId: string, facts: ReadonlyMap<string, LedgerSessionFacts>): string {
+  const seen = new Set<string>([sessionId]);
+  let current = sessionId;
+  for (let depth = 0; depth < 32; depth += 1) {
+    const parent = facts.get(current)?.parentSessionId ?? null;
+    if (!parent || seen.has(parent)) break;
+    seen.add(parent);
+    current = parent;
+  }
+  return current;
+}
+
+/**
+ * Names each grouped chat: its title from its own project's database (the
+ * calling project's first, then any project this computer lists), its
+ * project, its role, its scout, and the chat at the top of a subagent's
+ * chain. A project no longer listed, or a database that cannot be read,
+ * leaves the title null; the caller shows a fallback. The ledger's summary
+ * calls it for `groupBy: "session"` rows.
+ */
+export function nameSessionRows(
+  rows: AdeTurnUsageSummaryRow[],
+  ledgerRows: readonly AdeTurnUsageRecord[],
+  options: {
+    sessionInfo?: (sessionId: string) => TurnUsageSessionInfo | null;
+    directory?: TurnUsageSessionDirectoryReader | null;
+  },
+): AdeTurnUsageSummaryRow[] {
+  const facts = ledgerSessionFacts(ledgerRows);
+  const callerInfo = new Map<string, TurnUsageSessionInfo | null>();
+  const fromCaller = (sessionId: string): TurnUsageSessionInfo | null => {
+    if (!callerInfo.has(sessionId)) {
+      let info: TurnUsageSessionInfo | null = null;
+      try {
+        info = options.sessionInfo ? options.sessionInfo(sessionId) : null;
+      } catch {
+        info = null;
+      }
+      callerInfo.set(sessionId, info);
+    }
+    return callerInfo.get(sessionId) ?? null;
+  };
+  const projectOf = (root: string | null) => {
+    try {
+      return options.directory?.project(root) ?? null;
+    } catch {
+      return null;
+    }
+  };
+  // One read per project database for every chat it is asked about.
+  const wanted = new Map<string, Set<string>>();
+  const want = (sessionId: string | null | undefined) => {
+    if (!sessionId || fromCaller(sessionId)?.title) return;
+    const root = facts.get(sessionId)?.projectRoot ?? null;
+    if (!root || !projectOf(root)) return;
+    const ids = wanted.get(root) ?? new Set<string>();
+    ids.add(sessionId);
+    wanted.set(root, ids);
+  };
+  const roots = new Map<string, string>();
+  for (const row of rows) {
+    if (!row.sessionId) continue;
+    want(row.sessionId);
+    const root = rootSessionOf(row.sessionId, facts);
+    roots.set(row.sessionId, root);
+    if (root !== row.sessionId) want(root);
+    if (row.orchestrationParentSessionId) want(row.orchestrationParentSessionId);
+  }
+  const directoryInfo = new Map<string, TurnUsageSessionInfo>();
+  for (const [root, ids] of wanted) {
+    let found: Map<string, TurnUsageSessionInfo> | null = null;
+    try {
+      found = options.directory?.sessions(root, [...ids]) ?? null;
+    } catch {
+      found = null;
+    }
+    for (const [id, info] of found ?? []) directoryInfo.set(id, info);
+  }
+  const titleOf = (sessionId: string | null | undefined): string | null => {
+    if (!sessionId) return null;
+    return fromCaller(sessionId)?.title?.trim() || directoryInfo.get(sessionId)?.title?.trim() || null;
+  };
+  return rows.map((row) => {
+    if (!row.sessionId) return row;
+    const own = facts.get(row.sessionId) ?? null;
+    const info = fromCaller(row.sessionId);
+    const project = projectOf(own?.projectRoot ?? null);
+    const rootId = roots.get(row.sessionId) ?? row.sessionId;
+    const botId = own?.botId ?? (rootId !== row.sessionId ? facts.get(rootId)?.botId ?? null : null);
+    const parentTitle = row.orchestrationParentSessionId ? titleOf(row.orchestrationParentSessionId) : null;
+    const rootTitle = rootId !== row.sessionId ? titleOf(rootId) : null;
+    const projectName = project?.name
+      ?? (own?.projectRoot ? path.basename(path.resolve(own.projectRoot)) || null : null);
+    return {
+      ...row,
+      sessionTitle: titleOf(row.sessionId),
+      laneId: row.laneId ?? info?.laneId ?? directoryInfo.get(row.sessionId)?.laneId ?? null,
+      inProject: Boolean(info),
+      ...(parentTitle ? { parentSessionTitle: parentTitle } : {}),
+      projectName,
+      projectId: project?.projectId ?? null,
+      projectKind: project?.kind ?? null,
+      botId,
+      // The same rule the clients read a row's role by.
+      role: turnUsageRowRole({
+        isSubagent: row.isSubagent,
+        identityKey: row.identityKey,
+        surface: row.surface,
+        projectKind: project?.kind ?? null,
+      }),
+      ...(rootId !== row.sessionId ? { rootSessionId: rootId, rootSessionTitle: rootTitle } : {}),
+    };
+  });
+}
+
 /** How long the project list and each chat's facts are reused before they are read again. */
 const PROJECT_LIST_TTL_MS = 30_000;
 const SESSION_INFO_TTL_MS = 60_000;
 const MAX_CACHED_SESSIONS = 2_000;
+const WARN_EVERY_MS = 10 * 60_000;
 /** SQLite caps bound parameters; ask in chunks well under it. */
 const QUERY_CHUNK = 200;
 
@@ -40,8 +205,14 @@ export function createTurnUsageSessionDirectory(args: {
   dbPathFor?: (rootPath: string) => string;
   openDatabase?: (dbPath: string) => DatabaseSync;
   nowMs?: () => number;
+  logger?: Pick<Logger, "warn"> | null;
 }): TurnUsageSessionDirectoryReader {
   const now = args.nowMs ?? Date.now;
+  /** One warning per kind every ten minutes: the list falls back, so a broken database must not flood the log. */
+  const warnThrottle = createPerKeyThrottle(WARN_EVERY_MS, now);
+  const warn = (event: string, meta: Record<string, unknown>): void => {
+    if (warnThrottle.take(event)) args.logger?.warn(event, meta);
+  };
   const dbPathFor = args.dbPathFor ?? ((rootPath: string) => resolveAdeLayout(rootPath).dbPath);
   const openDatabase = args.openDatabase ?? openReadOnlyDatabase;
   let listed: { atMs: number; byKey: Map<string, TurnUsageKnownProject> } | null = null;
@@ -57,8 +228,9 @@ export function createTurnUsageSessionDirectory(args: {
         const key = rootKey(project.rootPath);
         if (!byKey.has(key)) byKey.set(key, project);
       }
-    } catch {
+    } catch (error) {
       // No list: no project is known, so none is opened.
+      warn("usage.session_directory_list_failed", { error: getErrorMessage(error) });
     }
     listed = { atMs: nowMs, byKey };
     return byKey;
@@ -73,9 +245,12 @@ export function createTurnUsageSessionDirectory(args: {
   const readSessions = (rootPath: string, ids: readonly string[]): Map<string, TurnUsageSessionInfo> => {
     const found = new Map<string, TurnUsageSessionInfo>();
     const dbPath = dbPathFor(rootPath);
-    if (!fs.existsSync(dbPath)) return found;
     let db: DatabaseSync | null = null;
     try {
+      // A folder that stopped answering (a sleeping network drive) is never
+      // touched, not even by the exists check, which would hang this thread.
+      assertStorageAnswering(dbPath);
+      if (!fs.existsSync(dbPath)) return found;
       db = openDatabase(dbPath);
       if (!hasTable(db, "terminal_sessions")) return found;
       for (let start = 0; start < ids.length; start += QUERY_CHUNK) {
@@ -85,8 +260,9 @@ export function createTurnUsageSessionDirectory(args: {
           .all<{ id: string; title: string | null; lane_id: string | null }>(...chunk);
         for (const row of rows) found.set(row.id, { title: row.title ?? null, laneId: row.lane_id ?? null });
       }
-    } catch {
+    } catch (error) {
       // A locked, removed or older database names nothing; the list falls back.
+      warn("usage.session_directory_read_failed", { error: getErrorMessage(error) });
     } finally {
       try {
         db?.close();
@@ -119,14 +295,8 @@ export function createTurnUsageSessionDirectory(args: {
         const read = readSessions(known.rootPath, missing);
         for (const id of missing) {
           const info = read.get(id) ?? null;
-          sessionCache.delete(prefix + id);
-          sessionCache.set(prefix + id, { atMs: nowMs, info });
+          setBounded(sessionCache, prefix + id, { atMs: nowMs, info }, MAX_CACHED_SESSIONS);
           if (info) result.set(id, info);
-        }
-        while (sessionCache.size > MAX_CACHED_SESSIONS) {
-          const oldest = sessionCache.keys().next().value;
-          if (oldest === undefined) break;
-          sessionCache.delete(oldest);
         }
       }
       return result;

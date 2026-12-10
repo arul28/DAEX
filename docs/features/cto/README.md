@@ -573,10 +573,17 @@ message) counts in that thread (`cto/scoutWakeChain.ts`, kv
 `cto:wake-chain:v1`, so a restart keeps it). At `MAX_UNATTENDED_SCOUT_WAKES`
 (30) automatic wakes stop: the thread shows one notice that it paused and that
 replying resumes it, and child reports are held. The person's next typed
-message resets the count and sends the held reports. A person's Run now of a
-routine never counts; a steady recurring routine (runs at least 5 minutes
-apart) does not count but waits while the chain is paused. The hourly
-child-report wake count (`cto:child-report-wakes:v1`) is kept in the kv too.
+message resets the count and sends the held reports. Another agent's message
+counts on every path (any `sentBy`, also a send through `chat.sendMessage`);
+a person's own message never does. A person's Run now of a routine never
+counts; an agent's Run now does. A steady recurring routine (runs at least 5
+minutes apart) does not count but waits while the chain is paused, and so do
+one-shot wake-ups and other crons: they stay scheduled and go out after the
+person replies, never "Not delivered". Follow news waits the same way, and its
+wake slot is given back. DAEX's own upkeep wake (provider schedule cleanup)
+neither counts nor waits. A paused thread is never dropped from the kv for
+newer ones. The hourly child-report wake count (`cto:child-report-wakes:v1`)
+is kept in the kv too.
 - **This machine only**: the hub holds this machine's events. Reading another
   machine's would need a forwarded read on a schedule (the one `events_poll`
   makes), and the CTO's read of other machines runs only at its turn starts and

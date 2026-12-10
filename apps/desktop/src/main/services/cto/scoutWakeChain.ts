@@ -1,4 +1,4 @@
-import type { RateWindowKv } from "../shared/persistedRateWindow";
+import { createPersistedKvMap, type JsonKv } from "../shared/persistedKvMap";
 
 /**
  * How many turns DAEX may start in one scout (or CTO) thread on its own
@@ -12,7 +12,7 @@ export const MAX_UNATTENDED_SCOUT_WAKES = 30;
 
 /** kv key of the per-thread counts, so a restart or update keeps them. */
 export const SCOUT_WAKE_CHAIN_KV_KEY = "cto:wake-chain:v1";
-/** Threads kept; the least recently woken go first. */
+/** Threads kept; the least recently woken go first, paused threads last. */
 const MAX_TRACKED_THREADS = 500;
 
 type ChainEntry = { depth: number; noticed: boolean; at: number };
@@ -34,40 +34,31 @@ export type ScoutWakeChain = {
 };
 
 export function createScoutWakeChain(args: {
-  db: RateWindowKv | null | undefined;
+  db: JsonKv | null | undefined;
   maxDepth?: number;
   now?: () => number;
   onError?: (operation: "read" | "write", error: unknown) => void;
 }): ScoutWakeChain {
   const maxDepth = args.maxDepth ?? MAX_UNATTENDED_SCOUT_WAKES;
   const now = args.now ?? (() => Date.now());
-  const entries = new Map<string, ChainEntry>();
-
-  try {
-    const stored = args.db?.getJson(SCOUT_WAKE_CHAIN_KV_KEY);
-    if (stored && typeof stored === "object" && !Array.isArray(stored)) {
-      for (const [sessionId, raw] of Object.entries(stored as Record<string, unknown>)) {
-        const entry = raw as Partial<ChainEntry> | null;
-        if (!entry || typeof entry.depth !== "number" || !Number.isFinite(entry.depth) || entry.depth <= 0) continue;
-        entries.set(sessionId, {
-          depth: Math.floor(entry.depth),
-          noticed: entry.noticed === true,
-          at: typeof entry.at === "number" ? entry.at : 0,
-        });
-      }
-    }
-  } catch (error) {
-    args.onError?.("read", error);
-  }
-
-  const save = (): void => {
-    if (!args.db) return;
-    try {
-      args.db.setJson(SCOUT_WAKE_CHAIN_KV_KEY, Object.fromEntries(entries));
-    } catch (error) {
-      args.onError?.("write", error);
-    }
-  };
+  // A paused thread is never dropped for newer ones: losing its entry would
+  // silently lift the pause.
+  const entries = createPersistedKvMap<ChainEntry>({
+    db: args.db,
+    key: SCOUT_WAKE_CHAIN_KV_KEY,
+    max: MAX_TRACKED_THREADS,
+    parse: (raw) => {
+      const entry = raw as Partial<ChainEntry> | null;
+      if (!entry || typeof entry.depth !== "number" || !Number.isFinite(entry.depth) || entry.depth <= 0) return null;
+      return {
+        depth: Math.floor(entry.depth),
+        noticed: entry.noticed === true,
+        at: typeof entry.at === "number" ? entry.at : 0,
+      };
+    },
+    evictable: (entry) => entry.depth < maxDepth,
+    onError: args.onError,
+  });
 
   const depth = (sessionId: string): number => entries.get(sessionId)?.depth ?? 0;
   const paused = (sessionId: string): boolean => depth(sessionId) >= maxDepth;
@@ -78,25 +69,18 @@ export function createScoutWakeChain(args: {
     admit: (sessionId) => {
       if (paused(sessionId)) return false;
       const previous = entries.get(sessionId);
-      entries.delete(sessionId);
       entries.set(sessionId, { depth: (previous?.depth ?? 0) + 1, noticed: false, at: now() });
-      while (entries.size > MAX_TRACKED_THREADS) {
-        const oldest = entries.keys().next().value;
-        if (oldest === undefined) break;
-        entries.delete(oldest);
-      }
-      save();
       return true;
     },
     claimPauseNotice: (sessionId) => {
       const entry = entries.get(sessionId);
       if (!entry || entry.depth < maxDepth || entry.noticed) return false;
       entry.noticed = true;
-      save();
+      entries.save();
       return true;
     },
     reset: (sessionId) => {
-      if (entries.delete(sessionId)) save();
+      entries.delete(sessionId);
     },
   };
 }

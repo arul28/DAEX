@@ -6,6 +6,7 @@ import type {
 } from "../../../shared/types";
 import {
   formatTurnUsageShare,
+  SCOUT_WORD,
   turnUsageRowRole,
   turnUsageRowTokens,
   turnUsageSessionKind,
@@ -13,7 +14,6 @@ import {
   turnUsageSessionSubtitle,
   turnUsageTokenSplit,
 } from "../../../shared/turnUsagePresentation";
-import { BRAND } from "../../../shared/brand";
 import { buildDeeplink } from "../../../shared/deeplinks";
 import { focusWorkSession, openChatInWork } from "../../lib/workSessionRequests";
 import { navigateToAppTarget, openAdeDeeplink } from "../../lib/openExternal";
@@ -42,8 +42,6 @@ export function turnUsageRowNumbersTitle(row: AdeTurnUsageSummaryRow): string {
   return lines.join("\n");
 }
 
-const SCOUT_LABEL = `${BRAND.BOT_NOUN.charAt(0).toUpperCase()}${BRAND.BOT_NOUN.slice(1)}`;
-
 /** One line of a usage row's expanded detail. */
 export type TurnUsageRowDetail = { key: string; label: string; value: string; tone?: "warn" };
 
@@ -56,7 +54,7 @@ export function turnUsageRowDetails(row: AdeTurnUsageSummaryRow, target: Pick<Tu
   const role = turnUsageRowRole(row);
   const via = row.rootSessionTitle?.trim() || row.parentSessionTitle?.trim() || null;
   if (role === "subagent" && via) details.push({ key: "via", label: "Started from", value: via });
-  if (target.scoutName && (role === "subagent" || role === "chat")) details.push({ key: "scout", label: SCOUT_LABEL, value: target.scoutName });
+  if (target.scoutName && (role === "subagent" || role === "chat")) details.push({ key: "scout", label: SCOUT_WORD, value: target.scoutName });
   const longTurns = row.longContextTurns ?? 0;
   const turnsText = `${row.turns} ${row.turns === 1 ? "turn" : "turns"}`;
   details.push(longTurns > 0
@@ -89,6 +87,8 @@ export type TurnUsageRowTarget = {
   kind: string;
   /** The scout this row belongs to, when known. */
   scoutName: string | null;
+  /** Whether opening the row goes to its scout's page rather than a chat. */
+  opensScout: boolean;
   /** Null when nothing can open the row. */
   open: (() => void) | null;
   /** The shareable link, when one exists. */
@@ -133,7 +133,7 @@ export function useTurnUsageRowTargets(): (row: AdeTurnUsageSummaryRow) => TurnU
       const owned = row.link;
       open = () => openAdeDeeplink(owned);
     }
-    return { label, subtitle, kind: turnUsageSessionKind(row), scoutName, open, link };
+    return { label, subtitle, kind: turnUsageSessionKind(row), scoutName, opensScout: scoutLink != null, open, link };
   }, [bots]);
 }
 

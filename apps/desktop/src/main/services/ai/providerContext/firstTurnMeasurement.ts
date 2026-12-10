@@ -12,6 +12,7 @@ import path from "node:path";
 import readline from "node:readline";
 
 import type { AdeTurnUsageRecord } from "../../../../shared/types/turnUsage";
+import { isTurnUsageSideCall } from "../../../../shared/types/turnUsage";
 import type { ProviderContextMeasurement } from "../../../../shared/types/providerContext";
 import { pathsEqual } from "../../shared/pathCompare";
 import { MAX_FILE_READ_BYTES, MAX_LINE_BYTES, mergeTurnUsageLines, turnLedgerMonthFiles } from "../../usage/turnUsageLedger";
@@ -38,7 +39,7 @@ export function medianFirstTurnContext(
   const startedMs = (row: AdeTurnUsageRecord) => Date.parse(row.startedAt ?? row.at);
   for (const row of rows) {
     // A helper side call (`helperTask`) is not one of the chat's turns.
-    if (row.provider !== provider || row.surface === "personal" || row.helperTask) continue;
+    if (row.provider !== provider || row.surface === "personal" || isTurnUsageSideCall(row)) continue;
     const existing = first.get(row.sessionId);
     if (!existing || startedMs(row) < startedMs(existing)) first.set(row.sessionId, row);
   }

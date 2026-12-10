@@ -240,8 +240,8 @@ import {
   repriceTurnForUserPrices,
   turnUsageSummarySinceMs,
   type TurnUsageLedger,
-  type TurnUsageSessionDirectoryReader,
 } from "./turnUsageLedger";
+import type { TurnUsageSessionDirectoryReader } from "./turnUsageSessionDirectory";
 import { buildDeeplink } from "../../../shared/deeplinks";
 import type { ModelCatalogArgs, ModelRouterService, RouterPreviewArgs, RouterRoutesArgs } from "../router/modelRouterService";
 import { usageAccountId, usageAccountIdForInstance } from "./usageAccountId";
@@ -268,6 +268,7 @@ import {
 } from "./claudeResetCredits";
 import { BRAND } from "../../../shared/brand";
 import { ADE_DIR_NAMES, resolveDefaultAdeHome } from "../../../shared/adeDirNames";
+import { createPerKeyThrottle } from "../device/deviceMaintenance";
 
 // ── Constants ────────────────────────────────────────────────────
 
@@ -4525,6 +4526,12 @@ type UsageTrackingDependencies = UsageLedgerScannerOverrides & {
    */
   turnUsageSessionDirectory?: TurnUsageSessionDirectoryReader | null;
   /**
+   * The account project that has the copy `projectId` on machine
+   * `machineKey` (`localLinkOwnership.accountProjectIdForCopy`), so a chat's
+   * usage link names it like any owned link. Omitted = links leave it out.
+   */
+  accountProjectIdForCopy?: ((machineKey: string, projectId: string) => string | null) | null;
+  /**
    * The machine-wide model router (shadow mode). When present, the router
    * actions read it: `getModelRoutes`, `previewModelRoute`,
    * `getRouterShadowSummary`, `getRouterEfficiency`, `refreshModelRegistry`.
@@ -5984,27 +5991,46 @@ export function createUsageTrackingService({
     let machineKey: string | null = null;
     try {
       machineKey = readLocalMachineIdentity()?.machineKey?.trim() || null;
-    } catch {
+    } catch (error) {
       machineKey = null;
+      warnTurnUsageLinks("usage.turn_usage_link_identity_failed", error);
     }
+    // The account project each copy belongs to, read once per project per
+    // summary: the link carries it like any owned link (`localLinkOwnership`).
+    const accountProjectIds = new Map<string, string | null>();
+    const accountProjectIdOf = (key: string, projectId: string): string | null => {
+      if (!accountProjectIds.has(projectId)) {
+        accountProjectIds.set(projectId, dependencies?.accountProjectIdForCopy?.(key, projectId) ?? null);
+      }
+      return accountProjectIds.get(projectId) ?? null;
+    };
     return rows.map((row) => {
       let link: string | null = null;
+      const opensScout = Boolean(row.botId && (row.role === "scout" || row.projectKind === "scouts"));
       try {
-        if (row.botId && (row.role === "scout" || row.projectKind === "scouts")) {
+        if (opensScout && row.botId) {
           link = buildDeeplink({ kind: "bot", botId: row.botId });
         } else if (row.sessionId && row.projectKind === "project" && row.projectId && machineKey) {
+          const accountProjectId = accountProjectIdOf(machineKey, row.projectId);
           link = buildDeeplink({
             kind: "session",
             sessionId: row.sessionId,
             ...(row.laneId ? { laneId: row.laneId } : {}),
-            ownership: { accountMachineKey: machineKey, projectId: row.projectId },
+            ownership: { accountMachineKey: machineKey, projectId: row.projectId, ...(accountProjectId ? { accountProjectId } : {}) },
           });
         }
-      } catch {
+      } catch (error) {
         link = null;
+        warnTurnUsageLinks("usage.turn_usage_link_failed", error);
       }
       return { ...row, link };
     });
+  }
+
+  /** One warning per kind every ten minutes; a row without a link still shows. */
+  const turnUsageLinkWarnThrottle = createPerKeyThrottle(10 * 60_000);
+  function warnTurnUsageLinks(event: string, error: unknown): void {
+    if (turnUsageLinkWarnThrottle.take(event)) logger.warn(event, { error: getErrorMessage(error) });
   }
 
   /**

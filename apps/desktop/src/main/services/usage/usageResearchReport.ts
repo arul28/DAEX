@@ -1,4 +1,5 @@
 import type { AdeQuotaBurnRate, AdeQuotaSample, AdeTurnUsageRecord } from "../../../shared/types";
+import { isTurnUsageSideCall } from "../../../shared/types/turnUsage";
 import {
   MAX_USAGE_RESEARCH_APP_VERSION_CHARS,
   MAX_USAGE_RESEARCH_BODY_BYTES,
@@ -461,7 +462,7 @@ type ReportDraft = {
 function draftReport(input: UsageResearchReportInput): ReportDraft {
   // One fixed row order, so float sums and ties come out the same every time.
   // Helper side calls (`helperTask`) are not in the research contract.
-  const rows = input.turns.filter((row) => !row.helperTask).sort((a, b) => a.at.localeCompare(b.at) || a.key.localeCompare(b.key));
+  const rows = input.turns.filter((row) => !isTurnUsageSideCall(row)).sort((a, b) => a.at.localeCompare(b.at) || a.key.localeCompare(b.key));
   const byKey = new Map<string, GroupAccumulator>();
   let apiEquivalentUsd = 0;
   let providerCostUsd = 0;

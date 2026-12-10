@@ -1,5 +1,5 @@
 import { BRAND } from "./brand";
-import type { AdeTurnUsageSummaryRow } from "./types/turnUsage";
+import type { AdeTurnUsageSessionRole, AdeTurnUsageSummaryRow } from "./types/turnUsage";
 
 /** Every token a turn-usage summary row moved: the whole input side plus output. */
 export function turnUsageRowTokens(
@@ -43,19 +43,35 @@ type SessionRowFacts = Pick<
   | "helperCalls"
 >;
 
-const SCOUT_WORD = `${BRAND.BOT_NOUN.charAt(0).toUpperCase()}${BRAND.BOT_NOUN.slice(1)}`;
+/** The bots noun as a capitalized word ("Scout"). */
+export const SCOUT_WORD = `${BRAND.BOT_NOUN.charAt(0).toUpperCase()}${BRAND.BOT_NOUN.slice(1)}`;
 
-/** A row's role, from the brain's `role` or, on an older brain, from its marks. */
-export function turnUsageRowRole(row: SessionRowFacts): NonNullable<AdeTurnUsageSummaryRow["role"]> {
+/**
+ * A row's role, from the brain's `role` or, on an older brain, from its marks
+ * and where it ran. The ledger names rows with this same function.
+ */
+export function turnUsageRowRole(
+  row: Pick<SessionRowFacts, "role" | "isSubagent" | "identityKey" | "surface" | "projectKind">,
+): AdeTurnUsageSessionRole {
   if (row.role) return row.role;
   if (row.isSubagent) return "subagent";
-  if (row.identityKey === "cto") return "scout";
+  if (row.identityKey === "cto" || row.projectKind === "scouts") return "scout";
   if (row.surface === "automation") return "automation";
-  if (row.surface === "personal") return "personal";
+  if (row.surface === "personal" || row.projectKind === "personal") return "personal";
   return "chat";
 }
 
-function clip(text: string, max: number): string {
+/** Each role's word in a list ("Subagent") and its name for a chat with no title. */
+const ROLE_WORDS: Record<AdeTurnUsageSessionRole, { word: string; untitled: string }> = {
+  scout: { word: SCOUT_WORD, untitled: `${SCOUT_WORD} chat` },
+  subagent: { word: "Subagent", untitled: "Subagent" },
+  automation: { word: "Automation", untitled: "Automation run" },
+  personal: { word: "Personal chat", untitled: "Personal chat" },
+  chat: { word: "Chat", untitled: "Untitled chat" },
+};
+
+/** Shortens `text` to `max` characters with an ellipsis. */
+export function clipTurnUsageText(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
@@ -71,17 +87,9 @@ export function turnUsageSessionLabel(row: SessionRowFacts, scoutName?: string |
   const title = row.sessionTitle?.trim();
   if (title) return title;
   const via = row.rootSessionTitle?.trim() || row.parentSessionTitle?.trim() || null;
-  if (role === "subagent" && via) return `Subagent of ${clip(via, 48)}`;
+  if (role === "subagent" && via) return `Subagent of ${clipTurnUsageText(via, 48)}`;
   const shortId = (row.sessionId ?? "").slice(0, 8);
-  const kind = role === "scout"
-    ? `${SCOUT_WORD} chat`
-    : role === "subagent"
-      ? "Subagent"
-      : role === "automation"
-        ? "Automation run"
-        : role === "personal"
-          ? "Personal chat"
-          : "Untitled chat";
+  const kind = ROLE_WORDS[role].untitled;
   return shortId ? `${kind} · ${shortId}` : kind;
 }
 
@@ -91,12 +99,7 @@ export function turnUsageSessionLabel(row: SessionRowFacts, scoutName?: string |
  * belongs in the row's detail, not in this line.
  */
 export function turnUsageSessionKind(row: SessionRowFacts): string {
-  const role = turnUsageRowRole(row);
-  const word = role === "scout" ? SCOUT_WORD
-    : role === "subagent" ? "Subagent"
-      : role === "automation" ? "Automation"
-        : role === "personal" ? "Personal chat"
-          : "Chat";
+  const word = ROLE_WORDS[turnUsageRowRole(row)].word;
   const project = row.projectName && row.projectKind !== "scouts" ? row.projectName : null;
   return project ? `${word} · ${project}` : word;
 }
@@ -111,12 +114,11 @@ export function turnUsageSessionSubtitle(row: SessionRowFacts, scoutName?: strin
   const parts: string[] = [];
   if (row.projectName && row.projectKind !== "scouts") parts.push(row.projectName);
   if (role === "scout") parts.push(scout && turnUsageSessionLabel(row, scout) !== scout ? `${SCOUT_WORD} · ${scout}` : SCOUT_WORD);
-  else if (role === "subagent") parts.push(scout ? `Subagent of ${SCOUT_WORD.toLowerCase()} ${scout}` : "Subagent");
-  else if (role === "automation") parts.push("Automation");
-  else if (role === "personal") parts.push("Personal chat");
+  else if (role === "subagent") parts.push(scout ? `Subagent of ${BRAND.BOT_NOUN} ${scout}` : ROLE_WORDS.subagent.word);
+  else if (role !== "chat") parts.push(ROLE_WORDS[role].word);
   else if (scout) parts.push(`${SCOUT_WORD} · ${scout}`);
   const via = row.rootSessionTitle?.trim() || row.parentSessionTitle?.trim() || null;
-  if (role === "subagent" && via && row.sessionTitle?.trim()) parts.push(`via ${clip(via, 40)}`);
+  if (role === "subagent" && via && row.sessionTitle?.trim()) parts.push(`via ${clipTurnUsageText(via, 40)}`);
   const helpers = row.helperCalls ?? 0;
   if (helpers > 0) parts.push(`+${helpers} helper ${helpers === 1 ? "call" : "calls"}`);
   return parts.join(" · ");

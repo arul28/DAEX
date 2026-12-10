@@ -61,7 +61,6 @@ import {
   useTurnUsageSummary,
   type TurnUsageRowTarget,
 } from "../usage/turnUsageRows";
-import { turnUsageRowRole } from "../../../shared/turnUsagePresentation";
 import { TurnUsageCopyLink } from "../usage/TurnUsageCopyLink";
 import { Button } from "../ui/Button";
 import { cn } from "../ui/cn";
@@ -736,7 +735,7 @@ function TopSessionRow({
               {target.open ? (
                 <Button size="sm" variant="outline" casing="sentence" onClick={() => target.open?.()}>
                   <ArrowSquareOut size={12} className="mr-1.5" />
-                  {row.projectKind === "scouts" || turnUsageRowRole(row) === "scout" ? `Open ${BRAND.BOT_NOUN}` : "Open chat"}
+                  {target.opensScout ? `Open ${BRAND.BOT_NOUN}` : "Open chat"}
                 </Button>
               ) : null}
               {target.link ? <TurnUsageCopyLink link={target.link} label={target.label} className="opacity-100" /> : null}

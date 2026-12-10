@@ -21,6 +21,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AgentChatEvent, AgentChatModelInfo, AgentChatProvider } from "../../../shared/types/chat";
 import type { AdeQuotaSample, AdeTurnUsageRecord } from "../../../shared/types/turnUsage";
+import { isTurnUsageSideCall } from "../../../shared/types/turnUsage";
 import type { Logger } from "../logging/logger";
 import { isSubagentSpawnToolName } from "../chat/sessionActivityDetector";
 import { getErrorMessage } from "../shared/utils";
@@ -334,7 +335,7 @@ export function createModelRouterService(args: {
     const counts = new Map<string, number>();
     for (const turn of turns) {
       // A helper side call is not a turn the route ran.
-      if (turn.helperTask) continue;
+      if (isTurnUsageSideCall(turn)) continue;
       const harness = routeHarnessOf(turn.provider);
       const model = turn.servedModel ?? turn.requestedModel;
       if (!harness || !model) continue;

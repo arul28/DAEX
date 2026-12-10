@@ -131,7 +131,7 @@ import { runGit } from "../../desktop/src/main/services/git/git";
 import { parseDiffNameOnly, resolvePathWithinRoot } from "../../desktop/src/main/services/shared/utils";
 import { buildAdeCliInlineGuidance } from "../../desktop/src/shared/adeCliGuidance";
 import { cloudMacCliGuidance } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
-import { ctoIdentityPatchPersonOnlyFields, thisDesktopOnlyRefusal } from "../../desktop/src/shared/adeActionAccess";
+import { AUTOMATION_START_ACTIONS, ctoIdentityPatchPersonOnlyFields, thisDesktopOnlyRefusal } from "../../desktop/src/shared/adeActionAccess";
 import { isSceneParseFailure, parseSceneFence } from "../../desktop/src/shared/chatScene";
 import {
   SCENE_PREVIEW_MAX_SOURCE_BYTES,
@@ -427,9 +427,6 @@ function withoutIncludeThreadComments(args: Record<string, unknown>): Record<str
 
 /** Actions whose caller's own chat is stamped into the arguments (never taken from them). */
 const STAMP_OWN_CHAT_ACTIONS: ReadonlySet<string> = new Set(["project_secret.exec", "messages.send"]);
-
-/** Automation actions that start a rule; who asked (`requestedBy`) is stamped on them. */
-const AUTOMATION_START_ACTIONS: ReadonlySet<string> = new Set(["triggerManually", "runTest", "webhookReplayDelivery"]);
 
 /**
  * Who a Passwords use or `secrets exec` is credited to in Activity. An outside
@@ -7669,22 +7666,33 @@ async function runTool(args: {
       const { config: _ignoredDraftConfig, ...testArgs } = rawObjectArgs;
       scopedObjectArgs = testArgs;
     }
+    // Who asked, for a Run now: only a person's own client with no chat is the
+    // person; anyone else (an agent's chat, a scout, a shell) is an agent.
+    const stampRequester = (): { byPerson: boolean; chatSessionId: string | null } => {
+      const chatSessionId = stampedChatSessionIdOf(session, callerCtx) ?? asOptionalTrimmedString(trustedChatSessionId) ?? null;
+      return { byPerson: mayUseUserOnlyActions(session) && !chatSessionId, chatSessionId };
+    };
     if (domain === "automations" && AUTOMATION_START_ACTIONS.has(action)) {
-      // Who asked is stamped here, never taken from the arguments: only a
-      // person's desktop is the person, whose Run now runs unguarded. Anyone
-      // else (an agent's chat, a scout, a shell with no chat) is an agent,
-      // held to the event ceilings and refused from the rule's own chats.
+      // Stamped, never taken from the arguments: a person's Run now runs
+      // unguarded; an agent's is held to the event ceilings and refused from
+      // the rule's own chats.
       if (argsList || hasScalarArg) {
         throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `automations.${action} requires object arguments.`);
       }
       const { requestedBy: _ignoredRequester, ...startArgs } = scopedObjectArgs;
-      const chatSessionId = stampedChatSessionIdOf(session, callerCtx)
-        ?? asOptionalTrimmedString(trustedChatSessionId)
-        ?? null;
+      const requester = stampRequester();
       scopedObjectArgs = {
         ...startArgs,
-        requestedBy: mayUseUserOnlyActions(session) && !chatSessionId ? { by: "person" } : { by: "agent", chatSessionId },
+        requestedBy: requester.byPerson ? { by: "person" } : { by: "agent", chatSessionId: requester.chatSessionId },
       };
+    }
+    if (domain === "chat" && action === "runScheduledWorkNow") {
+      // A person's Run now never counts toward a scout's wake chain; an agent's does.
+      if (argsList || hasScalarArg) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "chat.runScheduledWorkNow requires object arguments.");
+      }
+      const { requestedBy: _ignoredRequester, ...runArgs } = scopedObjectArgs;
+      scopedObjectArgs = { ...runArgs, requestedBy: stampRequester().byPerson ? "person" : "agent" };
     }
     if ((domain === "cloud" && CLOUD_APPROVED_ACTIONS.has(action)) || (domain === "cloud_phone" && CLOUD_PHONE_SPEND_ACTIONS.has(action))) {
       if (argsList || hasScalarArg) {

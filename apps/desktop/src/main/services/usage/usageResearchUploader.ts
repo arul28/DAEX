@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { AdeQuotaSample, AdeTurnUsageRecord } from "../../../shared/types";
+import { isTurnUsageSideCall } from "../../../shared/types/turnUsage";
 import { resolveDiagnosticsUploadBaseUrl } from "../../../shared/diagnosticsUpload";
 import {
   USAGE_RESEARCH_DAILY_LIMIT_ERROR,
@@ -356,7 +357,7 @@ export function createUsageResearchUploader(deps: UsageResearchUploaderDeps): Us
     const consented = <T extends { at: string }>(rows: T[]): T[] => rows.filter((row) => Date.parse(row.at) >= consentSinceMs);
     // Helper side calls (`helperTask`) are not in the research contract: not
     // its turns, groups, totals or burn rates.
-    const allTurns: AdeTurnUsageRecord[] = consented(turnsRead.rows).filter((row) => !row.helperTask);
+    const allTurns: AdeTurnUsageRecord[] = consented(turnsRead.rows).filter((row) => !isTurnUsageSideCall(row));
     const allSamples: AdeQuotaSample[] = consented(samples);
 
     const sent: string[] = [];

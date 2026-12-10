@@ -153,6 +153,12 @@ export type CtoChatFollowsDeps = {
   /** Another live brain runs this CTO: that brain tells it. */
   ownedByAnotherBrain: (sessionId: string) => boolean;
   wakeCto: (ctoSessionId: string, text: string) => Promise<void>;
+  /**
+   * True when `wakeCto` threw because the wake was held before any turn
+   * started (the scout wake chain is paused): the batch is kept for later and
+   * its wake slot given back.
+   */
+  isWakeHeld?: (error: unknown) => boolean;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -233,7 +239,7 @@ export function createCtoChatFollows(deps: CtoChatFollowsDeps): CtoChatFollows {
     timer: unknown;
     flushing: boolean;
     /** Why the batch is being held past its wait, so the hold is logged once. */
-    held?: "quota" | "capped" | null;
+    held?: "quota" | "capped" | "paused" | null;
   };
   const queues = new Map<string, Queue>();
   /** When follows woke each CTO, newest last, kept for an hour in the kv. */
@@ -248,11 +254,10 @@ export function createCtoChatFollows(deps: CtoChatFollowsDeps): CtoChatFollows {
   });
   let disposed = false;
 
-  const recentWakes = (ctoSessionId: string): number[] => wakeTimes.recent(ctoSessionId);
-  const batchWait = (ctoSessionId: string): number => ctoFollowBatchWaitMs(recentWakes(ctoSessionId).length);
+  const batchWait = (ctoSessionId: string): number => ctoFollowBatchWaitMs(wakeTimes.recent(ctoSessionId).length);
 
   /** Hold the batch and look again in `ms`; logged when the hold begins. */
-  const hold = (ctoSessionId: string, queue: Queue, reason: "quota" | "capped", ms: number): void => {
+  const hold = (ctoSessionId: string, queue: Queue, reason: "quota" | "capped" | "paused", ms: number): void => {
     if (queue.held !== reason) {
       queue.held = reason;
       deps.logger.info("cto.follows.held", { ctoSessionId, reason, events: queue.entries.length, retryInMs: ms });
@@ -322,7 +327,7 @@ export function createCtoChatFollows(deps: CtoChatFollowsDeps): CtoChatFollows {
       arm(ctoSessionId, QUIET_SETTLE_MS - (now() - youngest));
       return;
     }
-    const wakes = recentWakes(ctoSessionId);
+    const wakes = wakeTimes.recent(ctoSessionId);
     if (wakes.length >= CTO_FOLLOW_WAKES_PER_HOUR) {
       // The oldest wake of the hour leaves the window first.
       hold(ctoSessionId, queue, "capped", Math.max(1_000, wakes[0]! + HOUR_MS - now()));
@@ -336,7 +341,9 @@ export function createCtoChatFollows(deps: CtoChatFollowsDeps): CtoChatFollows {
     }
     queue.held = null;
     const entries = queue.entries;
+    const unsure = queue.unsure;
     const dropped = queue.dropped;
+    let heldForPause = false;
     queue.entries = [];
     queue.unsure = new Set();
     queue.dropped = 0;
@@ -374,21 +381,36 @@ export function createCtoChatFollows(deps: CtoChatFollowsDeps): CtoChatFollows {
         ...(ended.length ? [`Stopped following ${ended.length === 1 ? "a deleted chat" : `${ended.length} deleted chats`}.`] : []),
         "Pass on only what matters to the person; otherwise end with noReply.",
       ].join("\n");
+      // Counted before the wake lands: a wake that throws midway still cost a turn.
+      const wokeAt = now();
       try {
-        // Counted before the wake lands: a wake that throws midway still cost a turn.
-        wakeTimes.note(ctoSessionId);
+        wakeTimes.note(ctoSessionId, wokeAt);
         await deps.wakeCto(ctoSessionId, text);
         deps.logger.info("cto.follows.woke", {
           ctoSessionId,
           events: lines.length,
-          wakesInLastHour: recentWakes(ctoSessionId).length,
+          wakesInLastHour: wakeTimes.recent(ctoSessionId).length,
         });
       } catch (error) {
-        deps.logger.warn("cto.follows.wake_failed", { ctoSessionId, error: getErrorMessage(error) });
+        if (deps.isWakeHeld?.(error)) {
+          // Refused before a turn started: no turn was spent, so the slot
+          // comes back, and the events wait (newest kept) for the person's
+          // reply, whose turn end sends them (`CTO_SETTLED`).
+          wakeTimes.remove(ctoSessionId, wokeAt);
+          const kept = [...entries, ...queue.entries];
+          const overflow = Math.max(0, kept.length - QUEUE_CAP);
+          queue.entries = kept.slice(overflow);
+          queue.unsure = new Set([...unsure, ...queue.unsure].filter((entry) => queue.entries.includes(entry)));
+          queue.dropped += dropped + overflow;
+          heldForPause = true;
+        } else {
+          deps.logger.warn("cto.follows.wake_failed", { ctoSessionId, error: getErrorMessage(error) });
+        }
       }
     } finally {
       queue.flushing = false;
-      if (queue.entries.length) arm(ctoSessionId, batchWait(ctoSessionId));
+      if (heldForPause) hold(ctoSessionId, queue, "paused", HOUR_MS);
+      else if (queue.entries.length) arm(ctoSessionId, batchWait(ctoSessionId));
       else if (queue.timer == null) queues.delete(ctoSessionId);
     }
   };

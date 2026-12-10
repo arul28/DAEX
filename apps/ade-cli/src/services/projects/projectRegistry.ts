@@ -388,6 +388,28 @@ function withCanonicalOrigin(record: ProjectRecord, options: { readFolder?: bool
   return { ...unlinked, gitOriginUrl };
 }
 
+let machineProjectReader: (() => ProjectRecord[]) | null = null;
+
+/**
+ * The brain's own registry list for machine-wide readers that only need each
+ * project's id, root and name (the usage list's chat titles): it skips the
+ * folders of refused projects and leaves those projects out.
+ */
+export function setMachineProjectReader(read: (() => ProjectRecord[]) | null): void {
+  machineProjectReader = read;
+}
+
+/**
+ * The projects this computer lists, for such a reader: the brain's list when
+ * it set one, else a registry that reads no project folder at all.
+ */
+export function listMachineProjectsForReaders(layout: MachineAdeLayout): ProjectRecord[] {
+  if (machineProjectReader) return machineProjectReader();
+  const registry = new ProjectRegistry(layout);
+  registry.setFolderReadSkip(() => true);
+  return registry.list();
+}
+
 export class ProjectRegistry {
   private readonly layout: MachineAdeLayout;
   private readonly legacyRecentProjectRoots: Set<string>;

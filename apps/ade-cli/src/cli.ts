@@ -465,13 +465,13 @@ import {
   isAdeTurnUsageGroupBy,
 } from "../../desktop/src/shared/types/turnUsage";
 import {
+  clipTurnUsageText,
   formatTurnUsageShare,
   turnUsageRowRole,
   turnUsageRowTokens,
   turnUsageSessionLabel,
   turnUsageTokenSplit,
 } from "../../desktop/src/shared/turnUsagePresentation";
-import type { AdeTurnUsageSummaryRow } from "../../desktop/src/shared/types/turnUsage";
 import { PERSONAL_CHAT_ACTIONS } from "../../desktop/src/shared/types/personalChats";
 import {
   isWorkToolId,
@@ -33080,7 +33080,7 @@ async function runServe(
   const removeRuntimeProcessErrorBoundary = installRuntimeProcessErrorBoundary(`${BRAND.NAME} brain`);
   const [
     { brainLogPath, resolveMachineAdeLayout, isSyncCapableAdeHome },
-    { ProjectRegistry },
+    { ProjectRegistry, setMachineProjectReader },
     { ProjectScopeRegistry, SYNC_HOST_ADOPT_TIMEOUT_MS, describeSyncHostBlocker, getSyncHostBlocker },
     {
       createMultiProjectRpcRequestHandler,
@@ -33473,6 +33473,9 @@ async function runServe(
   // `--profile` was read at the top of the function, before the identity notes.
   const projectRegistry = new ProjectRegistry(layout);
   projectRegistry.setFolderReadSkip((projectId) => projectOpenStrikes.blocked(projectId) !== null);
+  // Machine-wide readers (the usage list's chat titles) use this list, with
+  // refused projects left out, never a registry of their own.
+  setMachineProjectReader(() => projectRegistry.list().filter((record) => projectOpenStrikes.blocked(record.projectId) === null));
   // A refused project's folder is not read for account settings, nor counted
   // for this cloud computer's disk report.
   const refusedRoot = (rootPath: string): boolean => {
@@ -39562,12 +39565,15 @@ export function formatUsageCostBreakdown(value: unknown): string {
   ].join("\n");
 }
 
+/** The facts of a session row the shared usage presentation reads. */
+type TurnUsageRowFacts = Parameters<typeof turnUsageSessionLabel>[0];
+
 /** The role a `usage turns --group-by session` row ran as, with the chat a subagent works for. */
 function turnUsageRoleText(row: Record<string, unknown>): string {
-  const role = turnUsageRowRole(row as Partial<AdeTurnUsageSummaryRow> as AdeTurnUsageSummaryRow);
+  const role = turnUsageRowRole(row as TurnUsageRowFacts);
   const parts: string[] = [role === "scout" ? BRAND.BOT_NOUN : role];
   const via = asString(row.rootSessionTitle) ?? asString(row.parentSessionTitle);
-  if (role === "subagent" && via) parts.push(`via ${via.length > 32 ? `${via.slice(0, 31)}…` : via}`);
+  if (role === "subagent" && via) parts.push(`via ${clipTurnUsageText(via, 32)}`);
   const helpers = Number(row.helperCalls) || 0;
   if (helpers > 0) parts.push(`+${helpers} helper ${helpers === 1 ? "call" : "calls"}`);
   return parts.join(", ");
@@ -39606,7 +39612,7 @@ export function formatUsageTurns(value: unknown): string {
           cacheWriteTokens: Number(row.cacheWriteTokens) || 0,
         });
         return [
-          turnUsageSessionLabel(row as Partial<AdeTurnUsageSummaryRow> as AdeTurnUsageSummaryRow),
+          turnUsageSessionLabel(row as TurnUsageRowFacts),
           asString(row.projectName) ?? "-",
           turnUsageRoleText(row),
           asString(row.model) ?? "-",

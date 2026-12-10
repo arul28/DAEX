@@ -5,8 +5,6 @@ import readline from "node:readline";
 import type {
   AdeQuotaSample,
   AdeTurnUsageAmendment,
-  AdeTurnUsageProjectKind,
-  AdeTurnUsageSessionRole,
   AdeTurnUsageGroupBy,
   AdeTurnUsageLedgerSummary,
   AdeTurnUsageRecord,
@@ -15,6 +13,7 @@ import type {
   AgentChatPlanUsage,
   AgentChatSession,
   AgentChatSubagentUsage,
+  AgentChatUsageAccount,
   CodexTokenUsageBreakdown,
   GetTurnUsageSummaryArgs,
   UsageSnapshot,
@@ -26,6 +25,7 @@ import {
   ADE_TURN_USAGE_MAX_RECENT,
   DEFAULT_ADE_TURN_USAGE_GROUP_BY,
   isAdeTurnUsageGroupBy,
+  isTurnUsageSideCall,
 } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
 import { isServedModelMismatch } from "../chat/servedModelMismatch";
@@ -37,6 +37,8 @@ import { reasoningBilledSeparately, uncachedInputTokens } from "./tokenSplit";
 import { modelSupportsFastMode, resolveModelDescriptor } from "../../../shared/modelRegistry";
 import type { UsageSpeed } from "../../../shared/types/usage";
 import { usageAccountId } from "./usageAccountId";
+import { nameSessionRows, type TurnUsageSessionDirectoryReader, type TurnUsageSessionInfo } from "./turnUsageSessionDirectory";
+import { setBounded } from "../../../shared/boundedMap";
 import { OPENAI_LONG_CONTEXT_PRICING_TOKENS } from "../../../shared/compactionSettings";
 import { turnUsageRowTokens } from "../../../shared/turnUsagePresentation";
 export { turnUsageRowTokens } from "../../../shared/turnUsagePresentation";
@@ -508,6 +510,11 @@ export type TurnUsageSideCall = {
   model: string | null;
   /** The provider account it billed, when known. */
   instanceId?: string | null;
+  /**
+   * Who paid, when the caller knows. Left out, the ledger uses the chat's own
+   * account from its last turn when the helper ran on the same provider login.
+   */
+  account?: AgentChatUsageAccount | null;
   /** Uncached input, as the ledger means it. Null when the call reported none. */
   inputTokens: number | null;
   outputTokens: number | null;
@@ -556,8 +563,12 @@ export function buildSideCallRecord(call: TurnUsageSideCall, nowMs: number, id: 
     requestedModel: model,
     servedModel: null,
     reasoningEffort: null,
-    account: null,
-    accountKey: usageAccountId({ provider, instanceId: toOptionalString(call.instanceId) }),
+    account: call.account ?? null,
+    accountKey: usageAccountId({
+      provider: toOptionalString(call.account?.provider) ?? provider,
+      instanceId: call.account?.instanceId ?? toOptionalString(call.instanceId),
+      email: call.account?.email,
+    }),
     inputTokens: split.inputTokens,
     outputTokens: split.outputTokens,
     cacheReadTokens: split.cacheReadTokens,
@@ -568,6 +579,8 @@ export function buildSideCallRecord(call: TurnUsageSideCall, nowMs: number, id: 
     contextWindow: null,
     requestCount: 1,
     subagentTokens: null,
+    // A helper reports tokens, never a bill: it is priced at list price
+    // (`apiEquivalentUsd`), and `account` decides billed vs plan value.
     costUsd: null,
     costSource: null,
     speed: "standard",
@@ -1015,7 +1028,7 @@ export function summarizeTurnUsage(
       };
       groups.set(key, acc);
     }
-    const helper = Boolean(row.helperTask);
+    const helper = isTurnUsageSideCall(row);
     if (bySession) {
       // A session's newest turn names its account, lane, and role. A helper
       // call names them only until the chat's own first turn is seen.
@@ -1106,169 +1119,6 @@ export function turnUsageSummarySinceMs(args: Pick<GetTurnUsageSummaryArgs, "day
   return nowMs - days * DAY_MS;
 }
 
-/** A chat's facts as its project's database knows them. */
-export type TurnUsageSessionInfo = { title: string | null; laneId: string | null };
-
-/**
- * Every project this computer lists, and what their databases say about a
- * chat (`turnUsageSessionDirectory.ts`). Lets a usage list name another
- * project's chat; it is the owner's own computer, so that is theirs to see.
- */
-export type TurnUsageSessionDirectoryReader = {
-  /** The listed project (or scouts' or personal chats' home) at this root, else null. */
-  project(projectRoot: string | null): { projectId: string | null; name: string; kind: AdeTurnUsageProjectKind } | null;
-  /** The chats of the listed project at `projectRoot` that its database knows. Never throws. */
-  sessions(projectRoot: string, sessionIds: readonly string[]): Map<string, TurnUsageSessionInfo>;
-};
-
-/** What the ledger's own rows say about one chat. */
-type LedgerSessionFacts = { projectRoot: string | null; parentSessionId: string | null; botId: string | null; atMs: number };
-
-/** Each chat's newest project root, parent and scout, from the ledger rows in hand. */
-function ledgerSessionFacts(rows: readonly AdeTurnUsageRecord[]): Map<string, LedgerSessionFacts> {
-  const facts = new Map<string, LedgerSessionFacts>();
-  for (const row of rows) {
-    const atMs = Date.parse(row.at);
-    const known = facts.get(row.sessionId);
-    if (!known) {
-      facts.set(row.sessionId, {
-        projectRoot: row.projectRoot ?? null,
-        parentSessionId: row.parentSessionId ?? null,
-        botId: row.botId ?? null,
-        atMs,
-      });
-      continue;
-    }
-    if (!(atMs < known.atMs)) {
-      known.atMs = atMs;
-      if (row.projectRoot) known.projectRoot = row.projectRoot;
-    }
-    if (row.parentSessionId) known.parentSessionId = row.parentSessionId;
-    if (row.botId) known.botId = row.botId;
-  }
-  return facts;
-}
-
-/** The chat at the top of a subagent's parent chain, as far as the ledger's rows reach. */
-function rootSessionOf(sessionId: string, facts: ReadonlyMap<string, LedgerSessionFacts>): string {
-  const seen = new Set<string>([sessionId]);
-  let current = sessionId;
-  for (let depth = 0; depth < 32; depth += 1) {
-    const parent = facts.get(current)?.parentSessionId ?? null;
-    if (!parent || seen.has(parent)) break;
-    seen.add(parent);
-    current = parent;
-  }
-  return current;
-}
-
-function turnUsageSessionRole(
-  row: Pick<AdeTurnUsageSummaryRow, "identityKey" | "isSubagent" | "surface">,
-  projectKind: AdeTurnUsageProjectKind | null,
-): AdeTurnUsageSessionRole {
-  if (row.isSubagent) return "subagent";
-  if (row.identityKey === "cto" || projectKind === "scouts") return "scout";
-  if (row.surface === "automation") return "automation";
-  if (row.surface === "personal" || projectKind === "personal") return "personal";
-  return "chat";
-}
-
-/**
- * Names each grouped chat: its title from its own project's database (the
- * calling project's first, then any project this computer lists), its
- * project, its role, its scout, and the chat at the top of a subagent's
- * chain. A project no longer listed, or a database that cannot be read,
- * leaves the title null; the caller shows a fallback.
- */
-function withSessionInfo(
-  rows: AdeTurnUsageSummaryRow[],
-  ledgerRows: readonly AdeTurnUsageRecord[],
-  options: {
-    sessionInfo?: (sessionId: string) => TurnUsageSessionInfo | null;
-    directory?: TurnUsageSessionDirectoryReader | null;
-  },
-): AdeTurnUsageSummaryRow[] {
-  const facts = ledgerSessionFacts(ledgerRows);
-  const callerInfo = new Map<string, TurnUsageSessionInfo | null>();
-  const fromCaller = (sessionId: string): TurnUsageSessionInfo | null => {
-    if (!callerInfo.has(sessionId)) {
-      let info: TurnUsageSessionInfo | null = null;
-      try {
-        info = options.sessionInfo ? options.sessionInfo(sessionId) : null;
-      } catch {
-        info = null;
-      }
-      callerInfo.set(sessionId, info);
-    }
-    return callerInfo.get(sessionId) ?? null;
-  };
-  const projectOf = (root: string | null) => {
-    try {
-      return options.directory?.project(root) ?? null;
-    } catch {
-      return null;
-    }
-  };
-  // One read per project database for every chat it is asked about.
-  const wanted = new Map<string, Set<string>>();
-  const want = (sessionId: string | null | undefined) => {
-    if (!sessionId || fromCaller(sessionId)?.title) return;
-    const root = facts.get(sessionId)?.projectRoot ?? null;
-    if (!root || !projectOf(root)) return;
-    const ids = wanted.get(root) ?? new Set<string>();
-    ids.add(sessionId);
-    wanted.set(root, ids);
-  };
-  const roots = new Map<string, string>();
-  for (const row of rows) {
-    if (!row.sessionId) continue;
-    want(row.sessionId);
-    const root = rootSessionOf(row.sessionId, facts);
-    roots.set(row.sessionId, root);
-    if (root !== row.sessionId) want(root);
-    if (row.orchestrationParentSessionId) want(row.orchestrationParentSessionId);
-  }
-  const directoryInfo = new Map<string, TurnUsageSessionInfo>();
-  for (const [root, ids] of wanted) {
-    let found: Map<string, TurnUsageSessionInfo> | null = null;
-    try {
-      found = options.directory?.sessions(root, [...ids]) ?? null;
-    } catch {
-      found = null;
-    }
-    for (const [id, info] of found ?? []) directoryInfo.set(id, info);
-  }
-  const titleOf = (sessionId: string | null | undefined): string | null => {
-    if (!sessionId) return null;
-    return fromCaller(sessionId)?.title?.trim() || directoryInfo.get(sessionId)?.title?.trim() || null;
-  };
-  return rows.map((row) => {
-    if (!row.sessionId) return row;
-    const own = facts.get(row.sessionId) ?? null;
-    const info = fromCaller(row.sessionId);
-    const project = projectOf(own?.projectRoot ?? null);
-    const rootId = roots.get(row.sessionId) ?? row.sessionId;
-    const botId = own?.botId ?? (rootId !== row.sessionId ? facts.get(rootId)?.botId ?? null : null);
-    const parentTitle = row.orchestrationParentSessionId ? titleOf(row.orchestrationParentSessionId) : null;
-    const rootTitle = rootId !== row.sessionId ? titleOf(rootId) : null;
-    const projectName = project?.name
-      ?? (own?.projectRoot ? path.basename(path.resolve(own.projectRoot)) || null : null);
-    return {
-      ...row,
-      sessionTitle: titleOf(row.sessionId),
-      laneId: row.laneId ?? info?.laneId ?? directoryInfo.get(row.sessionId)?.laneId ?? null,
-      inProject: Boolean(info),
-      ...(parentTitle ? { parentSessionTitle: parentTitle } : {}),
-      projectName,
-      projectId: project?.projectId ?? null,
-      projectKind: project?.kind ?? null,
-      botId,
-      role: turnUsageSessionRole(row, project?.kind ?? null),
-      ...(rootId !== row.sessionId ? { rootSessionId: rootId, rootSessionTitle: rootTitle } : {}),
-    };
-  });
-}
-
 function projectRootKey(root: string | null | undefined): string | null {
   const trimmedRoot = root?.trim();
   return trimmedRoot ? pathKey(path.resolve(trimmedRoot)) : null;
@@ -1343,12 +1193,12 @@ export async function buildTurnUsageLedgerSummary(
   const grouped = withShares(summarizeTurnUsage(turns, groupBy));
   const limit = args.limit == null ? 0 : clampWhole(args.limit, 1, ADE_TURN_USAGE_MAX_LIMIT, ADE_TURN_USAGE_MAX_LIMIT);
   const kept = limit > 0 ? grouped.slice(0, limit) : grouped;
-  const rows = groupBy === "session" ? withSessionInfo(kept, allRowsRead, options) : kept;
+  const rows = groupBy === "session" ? nameSessionRows(kept, allRowsRead, options) : kept;
   return {
     ...base,
     available: true,
     // A helper side call is spend, not a turn.
-    turns: turns.reduce((count, row) => (row.helperTask ? count : count + 1), 0),
+    turns: turns.reduce((count, row) => (isTurnUsageSideCall(row) ? count : count + 1), 0),
     rows,
     ...(kept.length < grouped.length ? { omittedRows: grouped.length - kept.length } : {}),
     ...(providersInWindow.length > 0 ? { providers: providersInWindow } : {}),
@@ -1408,6 +1258,22 @@ export function createTurnUsageLedger(args: {
   const turnStarts = new Map<string, Map<string, number>>();
   let lastSamples: Map<string, AdeQuotaSample> | null = null;
   let warnedSettle = false;
+  /** Each chat's account from its last settled turn, for its helpers' rows. Least recently settled first. */
+  const chatAccounts = new Map<string, AgentChatUsageAccount>();
+
+  /**
+   * A helper call has no account of its own at this seam (it runs through the
+   * chat's provider login, outside any turn). When it ran on the provider and
+   * login the chat's last turn used, that turn's account is the one it billed.
+   */
+  const sideCallAccount = (call: TurnUsageSideCall): AgentChatUsageAccount | null => {
+    if (call.account !== undefined) return call.account;
+    const chat = chatAccounts.get(call.session.id);
+    if (!chat || chat.provider !== call.provider) return null;
+    const instanceId = toOptionalString(call.instanceId);
+    if (instanceId && toOptionalString(chat.instanceId) && toOptionalString(chat.instanceId) !== instanceId) return null;
+    return chat;
+  };
 
   const rememberTurnStart = (sessionId: string, turnId: string, startMs: number): void => {
     const starts = turnStarts.get(sessionId) ?? new Map<string, number>();
@@ -1454,6 +1320,7 @@ export function createTurnUsageLedger(args: {
         rememberTurnStart(session.id, event.turnId, observation?.firstSeenAtMs ?? nowMs);
         const record = buildTurnUsageRecord({ session, event, observation, projectRoot, nowMs });
         args.store.appendTurn(record);
+        if (record.account) setBounded(chatAccounts, session.id, record.account, MAX_TURN_START_SESSIONS);
         return record;
       } catch (error) {
         if (!warnedSettle) {
@@ -1469,7 +1336,7 @@ export function createTurnUsageLedger(args: {
     recordSideCall(call) {
       try {
         if (!toOptionalString(call.session?.id) || !toOptionalString(call.provider)) return null;
-        const record = buildSideCallRecord(call, now(), randomUUID());
+        const record = buildSideCallRecord({ ...call, account: sideCallAccount(call) }, now(), randomUUID());
         args.store.appendTurn(record);
         return record;
       } catch (error) {

@@ -10673,7 +10673,8 @@ export function registerIpc({
     IPC.agentChatRunScheduledWorkNow,
     async (_event, arg: AgentChatRunScheduledWorkNowArgs): Promise<AgentChatRunScheduledWorkNowResult> => {
       const ctx = ensureAgentChatContext();
-      return ctx.agentChatService.runScheduledWorkNow(arg);
+      // The desktop window is the person.
+      return ctx.agentChatService.runScheduledWorkNow({ sessionId: arg.sessionId, scheduleId: arg.scheduleId, requestedBy: "person" });
     },
   );
 

@@ -615,12 +615,7 @@ function buildAutomationsDomainService(runtime: AdeRuntime): AutomationsDomainSe
       // never from the rule's own chats (`automationService.assertAgentMayStart`).
       if (requestedBy?.by !== "person") {
         const ruleId = webhooks.getDelivery({ id: args.id })?.ruleId ?? null;
-        if (ruleId) {
-          automationService.assertAgentMayStart({
-            ruleId,
-            chatSessionId: requestedBy?.by === "agent" ? requestedBy.chatSessionId ?? null : null,
-          });
-        }
+        if (ruleId) automationService.assertAgentMayStart({ ruleId, requestedBy });
       }
       return await webhooks.replayDelivery({ id: args.id });
     },
@@ -1850,6 +1845,9 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       return agentChatService.runScheduledWorkNow({
         sessionId: requireNonEmptyString(record.sessionId, "sessionId"),
         scheduleId: requireNonEmptyString(record.scheduleId, "scheduleId"),
+        // Stamped by the RPC server (`adeRpcServer`) or the automation scope;
+        // anything else is an agent.
+        requestedBy: record.requestedBy === "person" ? "person" : "agent",
       });
     };
   }

@@ -91,17 +91,15 @@ export const CODEX_DEFAULT_AUTO_COMPACT_TOKENS = 240_000;
  *
  * Only Codex needs one. Left alone it compacts near 95% of the window, and on
  * a ~475k window that ran most of a long chat's tokens past 272k, every one of
- * them billed at twice the rate against the weekly quota. A window DAEX does
- * not know gets the same point, since it may well reach past the line. A
- * known window at or under the line keeps Codex's default: a limit above a
- * small window would never fire. Claude (flat pricing on its long windows,
- * and a 100k floor on the window it accepts), Copilot (per request) and
- * Pi/OpenCode (a reserve, not a point) have no cliff this can guard.
+ * them billed at twice the rate against the weekly quota. A window at or
+ * under the line, or one DAEX does not know, keeps Codex's default: a limit
+ * above a small window would never fire. Claude (flat pricing on its long
+ * windows, and a 100k floor on the window it accepts), Copilot (per request)
+ * and Pi/OpenCode (a reserve, not a point) have no cliff this can guard.
  */
 export function defaultAutoCompactAtTokens(provider: string | null | undefined, windowTokens: number | null | undefined): number | undefined {
   if (provider !== "codex") return undefined;
-  if (typeof windowTokens !== "number" || !Number.isFinite(windowTokens) || windowTokens <= 0) return CODEX_DEFAULT_AUTO_COMPACT_TOKENS;
-  if (windowTokens <= OPENAI_LONG_CONTEXT_PRICING_TOKENS) return undefined;
+  if (typeof windowTokens !== "number" || !Number.isFinite(windowTokens) || windowTokens <= OPENAI_LONG_CONTEXT_PRICING_TOKENS) return undefined;
   return CODEX_DEFAULT_AUTO_COMPACT_TOKENS;
 }
 

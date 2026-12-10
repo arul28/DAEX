@@ -1,4 +1,5 @@
 import type { AdeQuotaBurnRate, AdeQuotaSample, AdeTurnUsageRecord } from "../../../shared/types";
+import { isTurnUsageSideCall } from "../../../shared/types/turnUsage";
 import { localUsageAccountId } from "./usageAccountId";
 
 /**
@@ -173,7 +174,7 @@ export function estimateQuotaBurnRates(args: {
         // A helper side call (`helperTask`) drew on the quota, so its dollars
         // count, but it is not a turn.
         spanRows += 1;
-        if (!turn.helperTask) spanTurns += 1;
+        if (!isTurnUsageSideCall(turn)) spanTurns += 1;
         if (turn.apiEquivalentUsd != null) spanUsd += turn.apiEquivalentUsd;
         else if (turnHasTokens(turn)) spanHasUnpricedTurn = true;
       }

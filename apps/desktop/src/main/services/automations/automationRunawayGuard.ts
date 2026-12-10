@@ -3,6 +3,8 @@ import type { AutomationRule, AutomationTriggerType } from "../../../shared/type
 import type { Logger } from "../logging/logger";
 import type { AdeDb } from "../state/kvDb";
 import { spawnAncestry } from "../chat/agentSpawnGuard";
+import { createPerKeyThrottle } from "../device/deviceMaintenance";
+import { setBounded } from "../../../shared/boundedMap";
 
 /**
  * Default emergency ceilings on event-triggered automation rules (never touch
@@ -31,6 +33,11 @@ export const RUN_FOOTPRINT_RETENTION_MS = 24 * 60 * 60_000;
 /** Footprints kept per rule; the oldest go first. */
 export const RUN_FOOTPRINTS_PER_RULE = 50;
 
+/** Chats whose parent is cached for the own-chat check. */
+const PARENT_CACHE_MAX = 2_000;
+const PARENT_MISS_TTL_MS = 60_000;
+/** One warning per kind this often, so a broken row cannot flood the log. */
+const WARN_EVERY_MS = 10 * 60_000;
 const HOUR_MS = 60 * 60_000;
 const DAY_MS = 24 * HOUR_MS;
 
@@ -139,6 +146,7 @@ export function createAutomationRunawayGuard<TTrigger extends AutomationRunawayT
 }) {
   const { db, logger, projectId } = deps;
   const now = deps.now ?? (() => Date.now());
+  const warnThrottle = createPerKeyThrottle(WARN_EVERY_MS, now);
   const isEchoTriggerType = (type: AutomationTriggerType): boolean => {
     const canonical = deps.normalizeTriggerType(type);
     return canonical.startsWith("github.")
@@ -221,26 +229,45 @@ export function createAutomationRunawayGuard<TTrigger extends AutomationRunawayT
     writeKvValue(footprintsKey(ruleId), JSON.stringify(runFootprints.get(ruleId) ?? []), { automationId: ruleId });
   };
 
+  const keepFootprints = (footprints: RunFootprint[], nowMs: number): RunFootprint[] => footprints
+    .filter((footprint) => footprint.endedAt == null || nowMs - footprint.endedAt < RUN_FOOTPRINT_RETENTION_MS)
+    .slice(-RUN_FOOTPRINTS_PER_RULE);
+
   const keptFootprints = (ruleId: string): RunFootprint[] => {
     const nowMs = now();
     let stored = runFootprints.get(ruleId);
     if (!stored) {
       stored = [];
+      let closedOnLoad = false;
       const raw = readKvValue(footprintsKey(ruleId));
       if (raw) {
         try {
           const parsed = JSON.parse(raw) as unknown;
           if (Array.isArray(parsed)) {
-            stored = parsed.filter(isFootprint).map((footprint) => (footprint.endedAt == null ? { ...footprint, endedAt: nowMs } : footprint));
+            stored = parsed.filter(isFootprint).map((footprint) => {
+              if (footprint.endedAt != null) return footprint;
+              closedOnLoad = true;
+              return { ...footprint, endedAt: nowMs };
+            });
           }
-        } catch {
+        } catch (error) {
+          if (warnThrottle.take("footprints_corrupt")) {
+            logger.warn("automations.runaway_guard.footprints_corrupt", {
+              automationId: ruleId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
           stored = [];
         }
       }
+      const kept = keepFootprints(stored, nowMs);
+      runFootprints.set(ruleId, kept);
+      // A footprint a restart cut off ends now, on disk too: otherwise every
+      // launch would close it again and restart its 24h window and echo grace.
+      if (closedOnLoad) saveFootprints(ruleId);
+      return kept;
     }
-    const kept = stored
-      .filter((footprint) => footprint.endedAt == null || nowMs - footprint.endedAt < RUN_FOOTPRINT_RETENTION_MS)
-      .slice(-RUN_FOOTPRINTS_PER_RULE);
+    const kept = keepFootprints(stored, nowMs);
     runFootprints.set(ruleId, kept);
     return kept;
   };
@@ -249,20 +276,38 @@ export function createAutomationRunawayGuard<TTrigger extends AutomationRunawayT
     footprint.endedAt == null || nowMs - footprint.endedAt < RUN_ECHO_GRACE_MS;
 
   /**
+   * A chat's parent, cached: it is fixed when the chat starts, and this runs on
+   * every event. A chat with no saved row yet is asked again after a minute.
+   */
+  const parentCache = new Map<string, { parent: string | null; at: number }>();
+  const cachedParentOf = (id: string): string | null => {
+    const nowMs = now();
+    const hit = parentCache.get(id);
+    if (hit && (hit.parent !== null || nowMs - hit.at < PARENT_MISS_TTL_MS)) return hit.parent;
+    let parent: string | null = null;
+    try {
+      parent = deps.parentSessionOf?.(id) ?? null;
+    } catch (error) {
+      if (warnThrottle.take("parent_lookup_failed")) {
+        logger.warn("automations.runaway_guard.parent_lookup_failed", {
+          sessionId: id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return null;
+    }
+    setBounded(parentCache, id, { parent, at: nowMs }, PARENT_CACHE_MAX);
+    return parent;
+  };
+
+  /**
    * True when `sessionId`, or a chat it descends from, is one this rule made
    * (its handoff/run chats), or a chat one of its runs worked in: a running or
    * just-ended run, or for `wholeRetention` any run kept. A grandchild of the
    * rule's chat is the rule's own as much as the chat.
    */
   const chatIsRulesOwn = (rule: AutomationRule, sessionId: string, wholeRetention = false): boolean => {
-    const parentOf = (id: string): string | null => {
-      try {
-        return deps.parentSessionOf?.(id) ?? null;
-      } catch {
-        return null;
-      }
-    };
-    const chain = spawnAncestry(sessionId, parentOf);
+    const chain = spawnAncestry(sessionId, cachedParentOf);
     if (chain.some((id) => deps.ruleCreatedSession(rule.id, id))) return true;
     const nowMs = now();
     const recentChats = new Set(keptFootprints(rule.id)
@@ -271,6 +316,10 @@ export function createAutomationRunawayGuard<TTrigger extends AutomationRunawayT
       .filter((id): id is string => Boolean(id)));
     return chain.some((id) => recentChats.has(id));
   };
+
+  /** Triggers whose run already holds a ceiling slot (`recordEventRunSlot`). */
+  const slotByTrigger = new WeakSet<TTrigger>();
+  const noopRelease = (): void => {};
 
   const readEventRuns = (ruleId: string, nowMs: number): EventRunMark[] => {
     const raw = readKvValue(eventRunsKey(ruleId));
@@ -308,7 +357,11 @@ export function createAutomationRunawayGuard<TTrigger extends AutomationRunawayT
         entity: triggerEntityKey(trigger),
         author: normalizedAuthor(trigger.author),
         laneId: trimToNull(trigger.laneId),
-        sessionId: trimToNull(trigger.session?.sessionId) ?? trimToNull(trigger.sessionId),
+        // Only a chat the run itself made or worked in (`noteRunFootprint`). The
+        // chat a session event is about is the trigger's subject, already in
+        // `entity`; seeding it here made the next event in that same chat (a
+        // second limit hit) look like the rule's own and suppressed it.
+        sessionId: null,
         endedAt: null,
         startedAt: now(),
       };
@@ -429,12 +482,29 @@ export function createAutomationRunawayGuard<TTrigger extends AutomationRunawayT
       return null;
     },
 
-    recordEventRunSlot(rule: AutomationRule, trigger: TTrigger): void {
-      if (isAttendedOrScheduledTrigger(trigger)) return;
+    /**
+     * Counts this trigger's run toward the rule's ceilings, once per trigger:
+     * a caller that reserves the slot before an await (so concurrent requests
+     * cannot all pass the check) and the run that later records it share one
+     * mark. Returns a release for a run that never started.
+     */
+    recordEventRunSlot(rule: AutomationRule, trigger: TTrigger): () => void {
+      if (isAttendedOrScheduledTrigger(trigger) || slotByTrigger.has(trigger)) return noopRelease;
       const nowMs = now();
       const marks = readEventRuns(rule.id, nowMs);
-      const entity = triggerEntityKey(trigger);
-      writeKvValue(eventRunsKey(rule.id), JSON.stringify([...marks, { at: nowMs, entity }]), { automationId: rule.id });
+      const mark: EventRunMark = { at: nowMs, entity: triggerEntityKey(trigger) };
+      slotByTrigger.add(trigger);
+      writeKvValue(eventRunsKey(rule.id), JSON.stringify([...marks, mark]), { automationId: rule.id });
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        const current = readEventRuns(rule.id, now());
+        const index = current.findIndex((entry) => entry.at === mark.at && entry.entity === mark.entity);
+        if (index < 0) return;
+        current.splice(index, 1);
+        writeKvValue(eventRunsKey(rule.id), JSON.stringify(current), { automationId: rule.id });
+      };
     },
   };
 }

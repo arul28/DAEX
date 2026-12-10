@@ -253,6 +253,15 @@ export const ADE_TURN_USAGE_MAX_RECENT = 200;
 /** The most grouped rows one summary returns when the caller sets `limit`. */
 export const ADE_TURN_USAGE_MAX_LIMIT = 200;
 
+/**
+ * True for a side call (`helperTask`): a background helper request, real
+ * spend filed under its chat but not one of the chat's turns. Every reader
+ * that counts turns, or keeps helpers out, asks this.
+ */
+export function isTurnUsageSideCall(row: Pick<AdeTurnUsageRecord, "helperTask">): boolean {
+  return Boolean(row.helperTask);
+}
+
 export function isAdeTurnUsageGroupBy(value: unknown): value is AdeTurnUsageGroupBy {
   return typeof value === "string" && (ADE_TURN_USAGE_GROUP_BY as readonly string[]).includes(value);
 }

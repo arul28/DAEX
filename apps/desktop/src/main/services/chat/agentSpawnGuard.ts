@@ -93,18 +93,13 @@ export const AGENT_LANE_BURST_KV_KEY = "agent-lanes:burst:v1";
 
 /** `db`: the project kv; the times then survive a restart. */
 export function createAgentSpawnBurstTracker(options: { db?: RateWindowKv | null } = {}): AgentSpawnBurstTracker {
-  const spawnTimes = createPersistedRateWindow({
+  return createPersistedRateWindow({
     db: options.db,
     key: AGENT_SPAWN_BURST_KV_KEY,
     windowMs: AGENT_SPAWN_WINDOW_MS,
     maxIds: 256,
     maxPerId: MAX_AGENT_SPAWNS_PER_HOUR * 2,
   });
-  return {
-    recent: (callerSessionId, nowMs = Date.now()) => spawnTimes.recent(callerSessionId, nowMs),
-    note: (callerSessionId, nowMs = Date.now()) => spawnTimes.note(callerSessionId, nowMs),
-    clear: (callerSessionId) => spawnTimes.clear(callerSessionId),
-  };
 }
 
 /**

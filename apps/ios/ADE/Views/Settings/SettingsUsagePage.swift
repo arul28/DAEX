@@ -740,93 +740,123 @@ private func adeTurnUsageShare(_ share: Double?) -> String {
   return "\(min(100, pct))%"
 }
 
+private struct SettingsUsageTopSessionDetail: Identifiable {
+  let label: String
+  let value: String
+  var warn = false
+  var id: String { label }
+}
+
 struct SettingsUsageTopSessionRowView: View {
   let row: MobileAdeTurnUsageSummaryRow
+  @State private var expanded = false
 
-  private var detailLine: String {
-    var parts: [String] = []
-    if !row.subtitle.isEmpty { parts.append(row.subtitle) }
+  /// Mirrors desktop `turnUsageRowDetails`: the row's story in words.
+  private var details: [SettingsUsageTopSessionDetail] {
+    var lines: [SettingsUsageTopSessionDetail] = []
+    if let from = row.startedFrom { lines.append(.init(label: "Started from", value: from)) }
+    let turns = row.turns == 1 ? "1 turn" : "\(row.turns) turns"
     if row.longContextTurns > 0 {
-      parts.append("\(row.turns) turns · \(row.longContextTurns) long")
+      lines.append(.init(
+        label: "Turns",
+        value: "\(turns) · \(row.longContextTurns) ran with a context past the long-context tier, where input costs about twice as much",
+        warn: row.isLongContextHeavy
+      ))
     } else {
-      parts.append(row.turns == 1 ? "1 turn" : "\(row.turns) turns")
+      lines.append(.init(label: "Turns", value: turns))
     }
-    return parts.joined(separator: " · ")
-  }
-
-  private var tokensLine: String {
-    "\(adeUsageCompact(row.freshTokens)) fresh · \(adeUsageCompact(row.cacheReadTokens)) cached"
+    lines.append(.init(label: "Tokens", value: "\(adeUsageCompact(row.freshTokens)) new · \(adeUsageCompact(row.cacheReadTokens)) read from cache"))
+    if row.helperCalls > 0 {
+      let cost = row.helperUsd.map { " · \(adeUsageCost($0))" } ?? ""
+      lines.append(.init(label: "Helper calls", value: "\(row.helperCalls) in the background (titles, suggestions, summaries)\(cost)"))
+    }
+    if let model = row.model, !model.isEmpty { lines.append(.init(label: "Model", value: model)) }
+    return lines
   }
 
   var body: some View {
-    let content = HStack(alignment: .center, spacing: 10) {
-      if let assetName = providerAssetName(row.provider) {
-        ADEProviderMark(assetName: assetName, size: 15)
-      }
-      VStack(alignment: .leading, spacing: 3) {
-        HStack(spacing: 5) {
-          Text(row.displayTitle)
-            .font(.system(size: 14, weight: .medium))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-          if row.isLongContextHeavy {
-            ADEKitTag(text: "2× ctx", tone: .warn, keepsCase: true)
+    VStack(alignment: .leading, spacing: 8) {
+      Button {
+        withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() }
+      } label: {
+        HStack(alignment: .center, spacing: 10) {
+          if let assetName = providerAssetName(row.provider) {
+            ADEProviderMark(assetName: assetName, size: 15)
           }
-        }
-        Text(detailLine)
-          .font(.system(size: 12))
-          .foregroundStyle(ADEColor.textMuted)
-          .lineLimit(1)
-        if let model = row.model, !model.isEmpty {
-          Text(model)
-            .font(.adeMono(11))
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(1)
-        }
-      }
-      Spacer(minLength: 8)
-      VStack(alignment: .trailing, spacing: 2) {
-        HStack(spacing: 6) {
+          VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+              Text(row.displayTitle)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(ADEColor.textPrimary)
+                .lineLimit(1)
+              if row.isLongContextHeavy {
+                Circle()
+                  .fill(Color.orange.opacity(0.8))
+                  .frame(width: 6, height: 6)
+                  .accessibilityLabel("Ran past the long-context tier")
+              }
+            }
+            Text(row.kindLine)
+              .font(.system(size: 12))
+              .foregroundStyle(ADEColor.textMuted)
+              .lineLimit(1)
+          }
+          Spacer(minLength: 8)
           Text(adeTurnUsageShare(row.shareOfUsd ?? row.shareOfTokens))
             .font(.adeMono(11.5))
             .foregroundStyle(ADEColor.textMuted)
           Text(row.pricedTurns > 0 ? adeUsageCost(row.apiEquivalentUsd) : "—")
             .font(.adeMono(13, weight: .medium))
             .foregroundStyle(ADEColor.textPrimary)
+          Image(systemName: "chevron.right")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(ADEColor.textMuted)
+            .rotationEffect(.degrees(expanded ? 90 : 0))
         }
-        Text(tokensLine)
-          .font(.adeMono(11))
-          .foregroundStyle(ADEColor.textMuted)
-          .lineLimit(1)
-      }
-    }
-    .frame(minHeight: 52)
-    .contentShape(Rectangle())
-
-    if let url = row.linkURL {
-      Button {
-        DeepLinkRouter.shared.handle(url)
-      } label: {
-        content
+        .frame(minHeight: 48)
+        .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .contextMenu {
-        Button {
-          DeepLinkRouter.shared.handle(url)
-        } label: {
-          Label("Open", systemImage: "arrow.up.forward.app")
-        }
-        Button {
-          UIPasteboard.general.string = url.absoluteString
-        } label: {
-          Label("Copy link", systemImage: "link")
-        }
-      }
       .accessibilityElement(children: .combine)
-      .accessibilityHint("Opens \(row.displayTitle)")
-    } else {
-      content
-        .accessibilityElement(children: .combine)
+      .accessibilityHint(expanded ? "Hides the details" : "Shows the details")
+
+      if expanded {
+        VStack(alignment: .leading, spacing: 6) {
+          ForEach(details) { detail in
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+              Text(detail.label)
+                .font(.system(size: 12))
+                .foregroundStyle(ADEColor.textMuted)
+                .frame(width: 92, alignment: .leading)
+              Text(detail.value)
+                .font(.system(size: 12))
+                .foregroundStyle(detail.warn ? Color.orange : ADEColor.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+          if let url = row.linkURL {
+            HStack(spacing: 8) {
+              Button {
+                DeepLinkRouter.shared.handle(url)
+              } label: {
+                Label("Open", systemImage: "arrow.up.forward.app")
+                  .font(.system(size: 12, weight: .medium))
+              }
+              .buttonStyle(.bordered)
+              Button {
+                UIPasteboard.general.string = url.absoluteString
+              } label: {
+                Label("Copy link", systemImage: "link")
+                  .font(.system(size: 12, weight: .medium))
+              }
+              .buttonStyle(.bordered)
+            }
+            .padding(.top, 2)
+          }
+        }
+        .padding(.leading, 25)
+        .padding(.bottom, 4)
+      }
     }
   }
 }
