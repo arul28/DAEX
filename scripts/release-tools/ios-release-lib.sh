@@ -21,11 +21,13 @@ ade_secret() {
 #   - gives cmd the DAEX brain's environment, not this one, so the
 #     non-secret settings below are passed along on the command line;
 #   - stops cmd after at most 60 minutes, so only short steps go through it;
-#   - exits 0 whatever cmd did, so cmd's exit code is read from its report.
+#   - exits with cmd's exit code (older CLIs exit 0 whatever cmd did), so
+#     cmd's exit code is read from its report, and only a missing report means
+#     secrets exec itself could not run.
 # When every name is already in the environment, or there is no DAEX CLI,
 # cmd runs here as it is.
 with_secrets() {
-  local names=() pass=() keep=() cli listed name report missing=0
+  local names=() pass=() keep=() cli listed name report missing=0 status=0
   while [ "$1" != "--" ]; do names+=("$1"); shift; done
   shift
   for name in "${names[@]}"; do [ -n "${!name:-}" ] || missing=1; done
@@ -40,8 +42,9 @@ with_secrets() {
   for name in PATH DEVELOPER_DIR ASC_TIMEOUT ADE_IOS_ALLOW_NO_ANALYTICS POSTHOG_HOST POSTHOG_PROJECT_ID; do
     [ -n "${!name:-}" ] && keep+=("$name=${!name}")
   done
-  if ! report="$("$cli" secrets exec --timeout 60m "${pass[@]}" -- env "${keep[@]}" "$@")"; then
-    log "secrets exec could not run; running without the secrets: $*"
+  report="$("$cli" secrets exec --timeout 60m "${pass[@]}" -- env "${keep[@]}" "$@")" || status=$?
+  if ! jq -e 'type == "object" and has("timedOut")' <<< "$report" > /dev/null 2>&1; then
+    log "secrets exec could not run (exit $status); running without the secrets: $*"
     "$@"
     return
   fi

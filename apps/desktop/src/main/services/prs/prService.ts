@@ -171,7 +171,7 @@ import { isGithubServiceUnavailable } from "../../../shared/githubServiceHealth"
 import { AdeExpectedError, carryExpected, markExpected } from "../../../shared/expectedError";
 import { GITHUB_ORIGIN_UNKNOWN_MESSAGE } from "../../../shared/githubRemote";
 import { isOfflineFetchError } from "../../../shared/sentry/expectedFailure";
-import { githubAuthFailureKindOf, isTransientGithubProbeFailure } from "../github/githubRateLimit";
+import { githubAuthFailureKindOf, isGithubPrimaryRateLimitError, isTransientGithubProbeFailure } from "../github/githubRateLimit";
 import { joinGithubRead, type GithubWatchedRead } from "../github/githubReadWatch";
 import { formatMergeError as formatMergeErrorMessage, shouldAttemptAdminMergeForRestError } from "./resolverUtils";
 import { createPrHeadChangeDetector, formatHeadChangeMessage } from "./prHeadChange";
@@ -6156,6 +6156,71 @@ export function createPrService({
     return payload.data;
   };
 
+  /**
+   * Sets a PR's title or text over REST, and over GraphQL `updatePullRequest`
+   * when the primary REST quota is spent: the two are separate buckets, so one
+   * running out need not block the edit. When the fallback fails as well, the
+   * error carries both answers (each names its bucket and reset).
+   */
+  const patchPullRequestText = async (
+    target: { repo: GitHubRepoRef; prNumber: number },
+    fields: { title?: string; body?: string },
+  ): Promise<void> => {
+    try {
+      await githubService.apiRequest({
+        method: "PATCH",
+        path: `/repos/${target.repo.owner}/${target.repo.name}/pulls/${target.prNumber}`,
+        body: fields,
+      });
+      return;
+    } catch (restError) {
+      // Only a spent PRIMARY REST quota: a secondary limit is shared with
+      // GraphQL, so another request there would only be refused too.
+      if (!isGithubRateLimitFailure(restError) || !isGithubPrimaryRateLimitError(restError)) throw restError;
+      try {
+        const pullRequestId = await fetchPullRequestNodeId(target);
+        // Name only the fields being changed: a title-only edit must never
+        // reach GitHub as `body: null`, which would clear the description.
+        const changed = (["title", "body"] as const).filter((key) => fields[key] !== undefined);
+        if (changed.length === 0) return;
+        const variableDecls = changed.map((key) => `$${key}: String!`).join(", ");
+        const inputFields = changed.map((key) => `${key}: $${key}`).join(", ");
+        await graphqlRequest(
+          `mutation AdeUpdatePullRequestText($id: ID!, ${variableDecls}) {
+            updatePullRequest(input: { pullRequestId: $id, ${inputFields} }) { pullRequest { id } }
+          }`,
+          {
+            id: pullRequestId,
+            ...Object.fromEntries(changed.map((key) => [key, fields[key]])),
+          },
+          { repo: target.repo },
+        );
+        logger.info("prs.text_update_graphql_fallback", { prNumber: target.prNumber });
+        return;
+      } catch (graphqlError) {
+        if (restError instanceof Error && graphqlError instanceof Error) {
+          restError.message = `${restError.message} The GraphQL fallback failed too: ${graphqlError.message}`;
+        }
+        throw restError;
+      }
+    }
+  };
+
+  /**
+   * The edit is already saved on GitHub. A follow-up read that fails (REST can
+   * still be rate-limited after a GraphQL fallback) must not report it as failed.
+   */
+  const refreshAfterSavedTextEdit = async (target: { repo: GitHubRepoRef; prNumber: number; row: PullRequestRow | null }): Promise<void> => {
+    try {
+      await refreshAfterMutation(target, { hot: false });
+    } catch (error) {
+      logger.warn("prs.text_update_refresh_failed", {
+        prNumber: target.prNumber,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
   /** Draft and auto-merge mutations take the PR's GraphQL node id, not its number. */
   const fetchPullRequestNodeId = async (target: { repo: GitHubRepoRef; prNumber: number }): Promise<string> => {
     const data = await graphqlRequest<{ repository?: { pullRequest?: { id?: unknown } | null } | null }>(
@@ -8999,9 +9064,14 @@ export function createPrService({
         }
         created = { data: existingPr, response: null };
       } else {
-        throw new Error(
-          `Failed to create pull request for "${headBranch}" → "${baseBranch}": ${msg}`
-        );
+        const failure = `Failed to create pull request for "${headBranch}" → "${baseBranch}": ${msg}`;
+        // A spent quota keeps its type: callers read the reset time from it,
+        // and it stays an expected failure rather than a defect.
+        if (isGithubRateLimitFailure(err) && err instanceof Error) {
+          err.message = failure;
+          throw err;
+        }
+        throw new Error(failure);
       }
     }
 
@@ -13399,22 +13469,14 @@ export function createPrService({
 
     async updateTitle(args: UpdatePrTitleArgs): Promise<void> {
       const target = resolvePrTarget(args.prId);
-      await githubService.apiRequest({
-        method: "PATCH",
-        path: `/repos/${target.repo.owner}/${target.repo.name}/pulls/${target.prNumber}`,
-        body: { title: args.title }
-      });
-      await refreshAfterMutation(target, { hot: false });
+      await patchPullRequestText(target, { title: args.title });
+      await refreshAfterSavedTextEdit(target);
     },
 
     async updateBody(args: UpdatePrBodyArgs): Promise<void> {
       const target = resolvePrTarget(args.prId);
-      await githubService.apiRequest({
-        method: "PATCH",
-        path: `/repos/${target.repo.owner}/${target.repo.name}/pulls/${target.prNumber}`,
-        body: { body: args.body }
-      });
-      await refreshAfterMutation(target, { hot: false });
+      await patchPullRequestText(target, { body: args.body });
+      await refreshAfterSavedTextEdit(target);
     },
 
     async setLabels(args: SetPrLabelsArgs): Promise<void> {

@@ -43,10 +43,13 @@ import type { CloudProvider } from "./cloudProvider";
 import { CloudProviderError } from "./cloudProvider";
 import {
   CLOUD_PHONE_AGENT_ACTIONS,
+  CLOUD_PHONE_CONTROL_ACTIONS,
   CLOUD_PHONE_DEVICES,
   CLOUD_PHONE_FOLDS,
   CLOUD_PHONE_MAX_MINUTES,
   CLOUD_PHONE_MODELS,
+  CLOUD_PHONE_STATE_ACTIONS,
+  CLOUD_PHONE_STATE_NAME,
   cloudPhoneActionAbility,
   cloudPhoneControlAbility,
   isCloudPhoneDevice,
@@ -1084,7 +1087,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       // A build this brain follows on the live phone: how long it runs and what it last said.
       const running = state.phone && state.phone.state !== "ended" ? buildProgressByPhone.get(state.phone.id) : undefined;
       const build = running ? { tool: running.tool, seconds: Math.round((Date.now() - running.startedAt) / 1000), line: running.line, logLink: running.logLink } : null;
-      return { ...state, fold, phone: withoutProvider(state.phone), abilities, lacks: state.access === "on" ? lacks : [], capabilities, supported: state.access === "on", reason, lastActivityAt, chatSessionId, build, ...(chatUse ? { chatUse } : {}) };
+      return { ...state, fold, phone: withoutProvider(state.phone), abilities, lacks: state.access === "on" ? lacks : [], capabilities, controlActions: CLOUD_PHONE_CONTROL_ACTIONS, supported: state.access === "on", reason, lastActivityAt, chatSessionId, build, ...(chatUse ? { chatUse } : {}) };
     },
 
     /** Starts the account's phone (or answers the live one); `needs`: abilities it must have (`CLOUD_PHONE_ABILITIES`). */
@@ -1482,6 +1485,17 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       // A provider that takes one string reads the tokens joined.
       const value = textArg(args?.value, "value") ?? (tokens.length ? tokens.join(" ") : undefined);
       const app = textArg(args?.app, "app", 300);
+      // Refused here, before a phone starts and counts minutes: a misnamed or unnamed saved
+      // state, and with no phone up, an action this brain doesn't know (a live phone's provider may still take it).
+      if ((CLOUD_PHONE_STATE_ACTIONS as readonly string[]).includes(action)) {
+        if (action !== "list_states" && !CLOUD_PHONE_STATE_NAME.test(value ?? "")) {
+          throw new CloudPhoneError("Name the saved state: letters, digits, . _ or -, up to 64.", "bad_request");
+        }
+      } else if (!(CLOUD_PHONE_CONTROL_ACTIONS as readonly string[]).includes(action) && (/state/i.test(action) || !held)) {
+        throw new CloudPhoneError(/state/i.test(action)
+          ? `${action} isn't a saved-state action: ${CLOUD_PHONE_STATE_ACTIONS.join(", ")} (${BRAND.CLI} apple state save|restore|list|delete). No phone was started.`
+          : `${action} isn't a control ${BRAND.NAME} knows: ${CLOUD_PHONE_CONTROL_ACTIONS.join(", ")}. No phone was started.`, "bad_request");
+      }
       const need = cloudPhoneControlAbility(action, value ?? env);
       if (action === "fold" && !(CLOUD_PHONE_FOLDS as readonly string[]).includes((value ?? "").toLowerCase())) {
         throw new CloudPhoneError(`fold is ${CLOUD_PHONE_FOLDS.join(", ")} (an iPhone Duo).`, "bad_request");

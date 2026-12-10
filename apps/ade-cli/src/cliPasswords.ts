@@ -17,6 +17,7 @@ import {
   unwrapActionEnvelope,
   type CliPlan,
 } from "./cli";
+import os from "node:os";
 import { BRAND } from "../../desktop/src/shared/brand";
 
 /**
@@ -125,6 +126,29 @@ export function buildPasswordsPlan(args: string[]): CliPlan {
     formatter: "passwords",
     steps: [actionStep("result", "passwords", action, {})],
   };
+}
+
+/** The brain stops a `secrets exec` command after at most this long (MAX_EXEC_TIMEOUT_MS in secretExec.ts). */
+export const SECRETS_EXEC_MAX_TIMEOUT_MS = 60 * 60_000;
+/** `secrets exec` exits like `timeout(1)` when the brain stopped the command. */
+export const SECRETS_EXEC_TIMED_OUT_EXIT = 124;
+
+/**
+ * `ade secrets exec` exits with the wrapped command's own code, in every
+ * output mode, so `daex secrets exec -- npm test && …` and CI scripts branch on
+ * it: a timeout is 124, a signal 128+n (as a shell reports it), and a result
+ * with no code at all 1.
+ */
+export function secretsExecExitCode(value: unknown): number {
+  const result = unwrapActionEnvelope(value);
+  if (!isRecord(result)) return 1;
+  if (result.timedOut === true) return SECRETS_EXEC_TIMED_OUT_EXIT;
+  if (typeof result.exitCode === "number" && Number.isInteger(result.exitCode)) {
+    return result.exitCode >= 0 && result.exitCode <= 255 ? result.exitCode : 1;
+  }
+  const signal = asString(result.signal);
+  const signalNumber = signal ? (os.constants.signals as Record<string, number | undefined>)[signal] : undefined;
+  return typeof signalNumber === "number" ? 128 + signalNumber : 1;
 }
 
 /** `ade secrets exec` in text: the command's own output (already masked), then one status line. */

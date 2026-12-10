@@ -2702,6 +2702,28 @@ describe("formatDiagnosticError", () => {
 
 });
 
+describe("ade prs comments", () => {
+  it("says the review threads were not read instead of printing no comments", () => {
+    const output = formatOutput({
+      success: true,
+      prId: "pr-1",
+      reviewThreads: [],
+      comments: [],
+      reviewThreadsUnavailable: "API rate limit already exceeded for user ID 1.",
+      reviewThreadsRateLimited: true,
+      reviewThreadsRetryAt: "2026-12-10T12:00:00.000Z",
+    }, {
+      ...baseResolveOpts(),
+      projectRoot: null,
+      workspaceRoot: null,
+      text: true,
+    }, "pr-comments");
+    expect(output).not.toContain("(no comments)");
+    expect(output).toContain("REVIEW THREADS NOT READ");
+    expect(output).toContain("2026-12-10T12:00:00.000Z");
+  });
+});
+
 describe("ade proxy", () => {
 
   it("renders status without exposing credential fields", () => {
@@ -2847,5 +2869,29 @@ describe("daex lanes setup status|wait", () => {
     } finally {
       if (saved === undefined) delete process.env.ADE_LANE_ID; else process.env.ADE_LANE_ID = saved;
     }
+  });
+});
+
+describe("daex secrets exec exit code", () => {
+  // Release scripts and agents branch on it (scripts/release-tools/ios-release-lib.sh).
+  it("exits with the wrapped command's code in every mode, 124 on timeout, 128+n on a signal", () => {
+    for (const mode of [[], ["--json"], ["--text"]]) {
+      const plan = buildCliPlan(["secrets", "exec", ...mode, "--", "npm", "test"]);
+      if (plan.kind !== "execute" || !plan.exitCodeFromResult) throw new Error("secrets exec must derive its exit code");
+      const exit = plan.exitCodeFromResult;
+      expect(exit({ exitCode: 0, signal: null, timedOut: false })).toBe(0);
+      expect(exit({ exitCode: 3, signal: null, timedOut: false })).toBe(3);
+      expect(exit({ domain: "project_secret", action: "exec", result: { exitCode: 7, signal: null, timedOut: false } })).toBe(7);
+      expect(exit({ exitCode: null, signal: "SIGTERM", timedOut: true })).toBe(124);
+      expect(exit({ exitCode: null, signal: "SIGKILL", timedOut: false })).toBe(128 + os.constants.signals.SIGKILL);
+      expect(exit({ exitCode: null, signal: null, timedOut: false })).toBe(1);
+    }
+  });
+
+  it("caps --timeout at the brain's 60 minutes and says so", () => {
+    const capped = buildCliPlan(["secrets", "exec", "--timeout", "90m", "--", "npm", "test"]);
+    expect(capped).toMatchObject({ kind: "execute", progressNotice: expect.stringContaining("60 minutes") });
+    expect(JSON.stringify(capped.kind === "execute" ? capped.steps : null)).toContain(`"timeoutMs":${60 * 60_000}`);
+    expect(buildCliPlan(["secrets", "exec", "--timeout", "30m", "--", "npm", "test"])).not.toHaveProperty("progressNotice");
   });
 });

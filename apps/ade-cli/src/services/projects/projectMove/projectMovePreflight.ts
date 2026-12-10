@@ -75,14 +75,25 @@ const UNTRACKED_CONFIG_FILES = [
   path.join(".vscode", "settings.json"), path.join(".vscode", "launch.json"),
 ];
 const MAX_MENTIONS = 40;
+const GIT_GREP_TIMEOUT_MS = 30_000;
 
 /**
  * Files in the project and its lanes that name the old path: tracked files
  * (scripts, configs, docs) through `git grep`, which reads without locking,
  * plus the untracked config files agents and editors keep. Paths are relative
  * to the project root, one entry per file.
+ *
+ * `budgetMs` bounds the whole search for a read-only check: no checkout starts
+ * after it runs out, and each `git grep` gets only what is left (never more
+ * than its own 30 s). The move's preflight passes none and searches every lane.
  */
-export async function filesMentioningPath(checkouts: string[], sourceRoot: string, oldSpellings: string[]): Promise<string[]> {
+export async function filesMentioningPath(
+  checkouts: string[],
+  sourceRoot: string,
+  oldSpellings: string[],
+  options: { budgetMs?: number; onIncomplete?: () => void } = {},
+): Promise<string[]> {
+  const deadline = options.budgetMs ? Date.now() + options.budgetMs : null;
   const found = new Set<string>();
   // The main checkout first: a lane's tracked copy of a file the main checkout
   // already lists is the same finding once per lane, and listing it would crowd
@@ -91,12 +102,18 @@ export async function filesMentioningPath(checkouts: string[], sourceRoot: strin
   const mainMentioned = new Set<string>();
   for (const checkout of ordered) {
     if (found.size >= MAX_MENTIONS) break;
+    const left = deadline === null ? GIT_GREP_TIMEOUT_MS : Math.min(GIT_GREP_TIMEOUT_MS, deadline - Date.now());
+    if (left <= 0) {
+      // Checkouts left unsearched: the list is partial, not clean.
+      options.onIncomplete?.();
+      break;
+    }
     const isMain = path.resolve(checkout) === path.resolve(sourceRoot);
     try {
       const { stdout } = await execFileAsync(
         "git",
         ["--no-optional-locks", "-C", checkout, "grep", "-l", "-I", "-F", ...oldSpellings.flatMap((spelling) => ["-e", spelling])],
-        { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 },
+        { timeout: left, maxBuffer: 4 * 1024 * 1024 },
       );
       for (const line of stdout.split("\n")) {
         const file = line.trim();
@@ -105,8 +122,11 @@ export async function filesMentioningPath(checkouts: string[], sourceRoot: strin
         else if (mainMentioned.has(file)) continue;
         found.add(path.relative(sourceRoot, path.join(checkout, file)));
       }
-    } catch {
-      // exit 1: no match; anything else: not a git checkout or git busy
+    } catch (error) {
+      // exit 1: no match; anything else: not a git checkout or git busy.
+      // A grep stopped by its time limit never finished this checkout.
+      const stopped = error as { killed?: boolean; signal?: string | null } | null;
+      if (stopped?.killed || stopped?.signal) options.onIncomplete?.();
     }
     for (const name of UNTRACKED_CONFIG_FILES) {
       const gitName = name.split(path.sep).join("/");

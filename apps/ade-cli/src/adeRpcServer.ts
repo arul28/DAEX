@@ -37,6 +37,7 @@ import { COPILOT_SHELL_AUTH_ACTION_NAMES } from "../../desktop/src/shared/copilo
 import { COPILOT_AUTO_TIER_INPUT_VALUES } from "../../desktop/src/shared/copilotAutoTier";
 import { demoTrackRegistry } from "../../desktop/src/main/services/demoVideo/demoTrackRegistry";
 import { DIRTY_WORKTREE_PREFIX } from "../../desktop/src/main/services/prs/prService";
+import { githubAuthFailureKindOf } from "../../desktop/src/main/services/github/githubRateLimit";
 import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -1394,7 +1395,7 @@ const TOOL_SPECS: ToolSpec[] = [
       required: ["laneId"],
       additionalProperties: false,
       properties: {
-        laneId: { type: "string", minLength: 1 },
+        laneId: { type: "string", minLength: 1, description: "The lane's id, or its name as `lanes list` prints it." },
         baseBranch: { type: "string", minLength: 1 },
         title: { type: "string", minLength: 1 },
         body: { type: "string" },
@@ -2704,9 +2705,13 @@ function summarizePrReviewComments(
   reviews: Array<{ reviewer: string; reviewerAvatarUrl: string | null; state: string; body: string | null; submittedAt: string | null }>,
   checks: PrCheck[],
   reviewThreads: PrReviewThread[],
+  reviewThreadsUnavailable: string | null = null,
 ) {
   const actionableIssueComments = comments.filter(isActionablePrIssueComment);
-  const unresolvedThreads = reviewThreads.filter((thread) => !thread.isResolved && !thread.isOutdated);
+  // Outdated threads stay in: GitHub still counts an unresolved outdated
+  // thread against "all conversations resolved", so an agent must see (and
+  // resolve) every one through `ade prs`, not only the current-diff ones.
+  const unresolvedThreads = reviewThreads.filter((thread) => !thread.isResolved);
   const actionableThreadCommentCount = unresolvedThreads.reduce((acc, thread) => acc + thread.comments.length, 0);
   const pendingReviews = reviews.filter((review) => review.state === "changes_requested" || review.state === "commented");
   const checkSummary = summarizePrChecks(checks);
@@ -2716,7 +2721,12 @@ function summarizePrReviewComments(
     summary: {
       totalComments: comments.length,
       actionableComments: actionableIssueComments.length + actionableThreadCommentCount,
-      actionableReviewThreadCount: unresolvedThreads.length,
+      // Null, not 0, when the threads could not be read: an unknown count must
+      // not read as "no open threads" right before a merge decision.
+      actionableReviewThreadCount: reviewThreadsUnavailable ? null : unresolvedThreads.length,
+      outdatedReviewThreadCount: reviewThreadsUnavailable
+        ? null
+        : unresolvedThreads.filter((thread) => thread.isOutdated).length,
       reviewsRequiringChanges: pendingReviews.filter((review) => review.state === "changes_requested").length,
       checksStatus: checkSummary.overall,
     },
@@ -3852,6 +3862,31 @@ function branchNameForPrTitle(ref: string | null | undefined): string {
   value = value.replace(/^refs\/remotes\//, "");
   value = value.replace(/^origin\//, "");
   return value;
+}
+
+const LANE_ID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * A lane id, or a lane's name as `lanes list` prints it (exact, any case).
+ * An id-shaped ref skips the lane list, which runs git per lane. A name two
+ * lanes share is refused with both, and a ref that matches nothing is handed
+ * on unchanged so the service's own "Lane not found" answers it.
+ */
+async function resolveLaneRefForTool(runtime: AdeRuntime, ref: string): Promise<string> {
+  const trimmed = ref.trim();
+  if (LANE_ID_SHAPE.test(trimmed)) return trimmed;
+  const lanes = await runtime.laneService.list({ includeArchived: false, includeStatus: false }).catch(() => []);
+  if (lanes.some((lane) => lane.id === trimmed)) return trimmed;
+  const needle = trimmed.toLowerCase();
+  const named = lanes.filter((lane) => asOptionalTrimmedString(lane.name)?.toLowerCase() === needle);
+  if (named.length === 1) return named[0]!.id;
+  if (named.length > 1) {
+    throw new JsonRpcError(
+      JsonRpcErrorCode.invalidParams,
+      `${named.length} lanes are named "${trimmed}": ${named.map((lane) => `${lane.name} (${lane.id})`).join(", ")}. Pass the lane id.`,
+    );
+  }
+  return trimmed;
 }
 
 async function defaultPrTitleForLane(runtime: AdeRuntime, laneId: string, baseBranch?: string | null): Promise<string> {
@@ -10560,7 +10595,11 @@ async function runTool(args: {
   }
 
   if (name === "create_pr_from_lane") {
-    const laneId = assertNonEmptyString(toolArgs.laneId, "laneId");
+    // A lane name works like its id.
+    const laneId = await resolveLaneRefForTool(
+      runtime,
+      requireLaneIdForTool(runtime, session, toolArgs, "create_pr_from_lane"),
+    );
     const baseBranch = asOptionalTrimmedString(toolArgs.baseBranch);
     const prSvc = requirePrService(runtime);
     let title = asOptionalTrimmedString(toolArgs.title);
@@ -10667,19 +10706,30 @@ async function runTool(args: {
     // let "GitHub refused" render as "No actionable PR comments." — the same
     // failure-reads-as-empty conflation this lane removed from `getChecks`, and
     // the one an agent reads right before deciding a PR is clean.
-    let reviewThreadsUnavailable: string | null = null;
+    let threadReadError: unknown = null;
     const [comments, reviews, checks, reviewThreads] = await Promise.all([
       prSvc.getComments(prId),
       prSvc.getReviews(prId),
       prSvc.getChecks(prId),
       prSvc.getReviewThreads(prId).catch((error: unknown) => {
-        reviewThreadsUnavailable = error instanceof Error ? error.message : String(error);
+        threadReadError = error ?? new Error("unknown error");
         return [];
       }),
     ]);
+    const reviewThreadsUnavailable = threadReadError
+      ? (threadReadError instanceof Error ? threadReadError.message : String(threadReadError))
+      : null;
+    const rateLimited = threadReadError != null && githubAuthFailureKindOf(threadReadError) === "rate_limited";
+    const resetAtMs = (threadReadError as { rateLimitResetAtMs?: unknown } | null)?.rateLimitResetAtMs;
     return {
-      ...summarizePrReviewComments(prId, comments, reviews, checks, reviewThreads),
-      ...(reviewThreadsUnavailable ? { reviewThreadsUnavailable } : {}),
+      ...summarizePrReviewComments(prId, comments, reviews, checks, reviewThreads, reviewThreadsUnavailable),
+      ...(reviewThreadsUnavailable ? {
+        reviewThreadsUnavailable,
+        reviewThreadsRateLimited: rateLimited,
+        reviewThreadsRetryAt: typeof resetAtMs === "number" && Number.isFinite(resetAtMs)
+          ? new Date(resetAtMs).toISOString()
+          : null,
+      } : {}),
     };
   }
 

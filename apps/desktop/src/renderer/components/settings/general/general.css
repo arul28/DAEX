@@ -152,6 +152,11 @@
   font-size: 11.5px;
   color: var(--kit-text-3);
 }
+/* A line's read still out: a small spinner where its dot or number goes. */
+.ade-gen-pending {
+  flex-shrink: 0;
+  color: var(--kit-text-3);
+}
 
 /* ── ADE: a branded head, then how updates arrive, then every machine ─── */
 .ade-gen-ade {

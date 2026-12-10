@@ -1446,8 +1446,8 @@ import {
 import { isLaunchProfile, isTrackedCliPermissionMode, piSdkToolPolicyForPermissionMode, piThinkingLevel, type PiSdkMcpPolicy } from "../../../shared/cliLaunch";
 import { tidyGeneratedTitle } from "../../../shared/titleDelimiters";
 import { codexAppServerApprovalPolicy } from "../../../shared/codexApprovalPolicy";
-import { describeAdeCloudComputer, isAdeCloudComputer, laneWriteScopeSentence } from "../adeCloud/cloudComputerRules";
-import { buildCloudMemoryKillNote, formatCloudMemoryKillNotice, type CloudMemoryKillAnswer, type CloudMemoryKillReport } from "../adeCloud/cloudMemoryKillNotice";
+import { describeAdeCloudComputer, isAdeCloudComputer, isAdeCloudMac, laneWriteScopeSentence } from "../adeCloud/cloudComputerRules";
+import { buildCloudMemoryKillNote, buildCloudMemoryKillToolContext, formatCloudMemoryKillNotice, shellResultLooksKilled, type CloudMemoryKillAnswer, type CloudMemoryKillReport } from "../adeCloud/cloudMemoryKillNotice";
 import {
   claudeCodeRefusesBypassHere,
   claudeRootRuleApplies,
@@ -57117,6 +57117,50 @@ export function createAgentChatService(args: {
     };
   };
 
+  /**
+   * When ADE Cloud's memory guard last killed a process of each chat
+   * (`reportCloudMemoryKill`), so the next shell tool result of that chat
+   * carries the resize hint mid-turn, not only in the note ahead of the next
+   * turn: an agent that read a bare "Killed" narrowed the check instead of
+   * asking for a bigger size. Taken once.
+   */
+  const CLOUD_MEMORY_TOOL_HINT_MS = 2 * 60_000;
+  const cloudMemoryKillToolHintAt = new Map<string, number>();
+
+  /** How long a killed shell command waits for the memory guard's report, which can land just after the tool result. */
+  const CLOUD_MEMORY_REPORT_WAIT_MS = 1_500;
+
+  /**
+   * The mid-turn line for a Claude shell tool result on a Linux ADE Cloud
+   * computer when the memory guard reported a kill for this chat just now.
+   * A failed result that shows a SIGKILL (`shellResultLooksKilled`) waits a
+   * moment for that report, since a timeout SIGKILLs too and only the report
+   * says memory. Null anywhere else, so other computers never see it.
+   */
+  const takeCloudMemoryKillToolContext = async (
+    managed: ManagedChatSession,
+    toolName: string | undefined,
+    result: unknown,
+    failed: boolean,
+  ): Promise<string | null> => {
+    if (toolName !== "Bash" && toolName !== "BashOutput") return null;
+    if (!isAdeCloudComputer() || isAdeCloudMac()) return null;
+    const sessionId = managed.session.id;
+    const reported = () => {
+      const at = cloudMemoryKillToolHintAt.get(sessionId);
+      return at != null && Date.now() - at < CLOUD_MEMORY_TOOL_HINT_MS;
+    };
+    const killedHere = shellResultLooksKilled(result, failed);
+    if (!reported() && killedHere) {
+      const until = Date.now() + CLOUD_MEMORY_REPORT_WAIT_MS;
+      while (!reported() && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    if (!reported()) return null;
+    cloudMemoryKillToolHintAt.delete(sessionId);
+    logger.info("agent_chat.cloud_memory_kill_tool_hint", { sessionId, toolName, killedHere });
+    return buildCloudMemoryKillToolContext(os.totalmem() / 2 ** 30, killedHere);
+  };
+
   const buildAdeClaudeHooks = (
     managed: ManagedChatSession,
     runtime: ClaudeRuntime,
@@ -57305,13 +57349,17 @@ export function createAgentChatService(args: {
                 trimmedBytes: trimmed.trimmedBytes,
               });
             }
-            if (!trimmed && !relay) return { continue: true };
+            const memoryKill = input.hook_event_name === "PostToolUse"
+              ? await takeCloudMemoryKillToolContext(managed, input.tool_name, input.tool_response, false)
+              : null;
+            if (!trimmed && !relay && !memoryKill) return { continue: true };
             return {
               continue: true,
               hookSpecificOutput: {
                 hookEventName: "PostToolUse" as const,
                 ...(trimmed ? { updatedToolOutput: trimmed.updatedToolOutput } : {}),
                 ...(relay ? { classifierContext: relay.classifierContext } : {}),
+                ...(memoryKill ? { additionalContext: memoryKill } : {}),
               },
             };
           },
@@ -57339,6 +57387,13 @@ export function createAgentChatService(args: {
                 turnId: runtime.activeTurnId ?? undefined,
                 status: input.is_interrupt ? "interrupted" : "failed",
               });
+              const memoryKill = input.is_interrupt ? null : await takeCloudMemoryKillToolContext(managed, input.tool_name, input.error ?? "", true);
+              if (memoryKill) {
+                return {
+                  continue: true,
+                  hookSpecificOutput: { hookEventName: "PostToolUseFailure" as const, additionalContext: memoryKill },
+                };
+              }
             }
             return { continue: true };
           },
@@ -90311,6 +90366,7 @@ export function createAgentChatService(args: {
         continue;
       }
       cloudMemoryNoticeAt.set(sessionId, now);
+      cloudMemoryKillToolHintAt.set(sessionId, now);
       emitChatEvent(managed, {
         type: "system_notice",
         noticeKind: "warning",

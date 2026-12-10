@@ -1,6 +1,6 @@
 /** Shared formatting utilities for the renderer. */
 
-import { stripElectronErrorWrapper, withoutRefusalCode } from "../../shared/codedError";
+import { isUnsupportedAdeActionError, stripElectronErrorWrapper, withoutRefusalCode } from "../../shared/codedError";
 import { BRAND } from "../../shared/brand";
 
 // Lives in shared so main-process and renderer text can use the same sizes.
@@ -223,6 +223,7 @@ export function extractError(err: unknown): string {
  * fallback.
  */
 export function ipcErrorMessage(err: unknown): string {
+  if (err instanceof Error && isUnsupportedAdeActionError(err)) return OLDER_COMPUTER_TEXT;
   const text = err instanceof Error ? stripElectronErrorWrapper(err.message) : "";
   // The bridge's own timeout ("IPC handler for '…' timed out after 30000ms (callId=…)")
   // is for logs; a person reads what it means.
@@ -231,13 +232,21 @@ export function ipcErrorMessage(err: unknown): string {
 
 /**
  * An error's text as a person reads it: a refusal written for the person
- * reads as its sentence (`withoutRefusalCode`); any other error's text exactly
- * as it is (`extractError`). The code stays on the error itself, so its
+ * reads as its sentence (`withoutRefusalCode`), an action an older computer
+ * lacks as one line asking to update it; any other error's text exactly as
+ * it is (`extractError`). The code stays on the error itself, so its
  * expected-outcome classification (`isExpectedOutcome`) holds.
  */
 export function personErrorText(err: unknown): string {
+  if (isUnsupportedAdeActionError(err)) return OLDER_COMPUTER_TEXT;
   return withoutRefusalCode(extractError(err));
 }
+
+/**
+ * A remote brain's `action_not_callable` / `action_not_exposed` (it predates
+ * the action), as a person reads it instead of the raw action name.
+ */
+const OLDER_COMPUTER_TEXT = `That computer runs an older ${BRAND.NAME} — update it to do this.`;
 
 const IPC_TIMEOUT_TEXT = /^IPC handler for '[^']+' timed out after \d+ms/;
 
