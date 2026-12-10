@@ -61,7 +61,7 @@ export function NewBotSheet({ onClose, onMade, adopt = null }: { onClose: () => 
   // A project with no main scout yet (never created, or its CTO was deleted) gets this one unless the person says no.
   // Wait until the registry has finished loading before submitting the implicit default, and keep main on retry
   // if a previous attempt already wrote this same `pendingId` as the project's main scout.
-  const { load: botsLoad } = useBotsLoad();
+  const { load: botsLoad, message: botsLoadMessage } = useBotsLoad();
   const projectMain = useProjectMainScout(project);
   const waitingProjectMain = Boolean(project) && pickedMain === null && botsLoad !== "ready";
   const main = pickedMain ?? (botsLoad === "ready" && (!projectMain.scout || projectMain.scout.id === form.pendingId));
@@ -176,15 +176,29 @@ export function NewBotSheet({ onClose, onMade, adopt = null }: { onClose: () => 
                 </select>
               </label>
               {project ? (
-                <div className="ade-bot-main-toggle">
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[12px] font-medium text-fg">{`Main ${BRAND.BOT_NOUN}`}</div>
-                    <div className="text-[11px] text-[var(--kit-text-3)]">
-                      {`Shows next to Chat and CLI in ${project.name}${projectMain.scout ? `, in place of ${projectMain.scout.name}` : ""}`}
+                <>
+                  <div className="ade-bot-main-toggle">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[12px] font-medium text-fg">{`Main ${BRAND.BOT_NOUN}`}</div>
+                      <div className="text-[11px] text-[var(--kit-text-3)]">
+                        {`Shows next to Chat and CLI in ${project.name}${projectMain.scout ? `, in place of ${projectMain.scout.name}` : ""}`}
+                      </div>
                     </div>
+                    <SettingsToggle label={`Main ${BRAND.BOT_NOUN} of ${project.name}`} checked={main} onChange={setPickedMain} />
                   </div>
-                  <SettingsToggle label={`Main ${BRAND.BOT_NOUN} of ${project.name}`} checked={main} onChange={setPickedMain} />
-                </div>
+                  {waitingProjectMain && botsLoad === "unavailable" ? (
+                    <Banner
+                      layout="inline"
+                      model={{
+                        id: "new-bot-registry-load-error",
+                        tone: "error",
+                        title: `Couldn't read your ${BRAND.BOTS_NOUN}`,
+                        detail: botsLoadMessage ?? undefined,
+                        actions: [{ label: "Retry", onClick: () => { void refreshBots(); } }],
+                      }}
+                    />
+                  ) : null}
+                </>
               ) : null}
             </div>
           )}

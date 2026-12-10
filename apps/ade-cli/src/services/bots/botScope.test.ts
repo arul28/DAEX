@@ -127,7 +127,11 @@ describe("a computer's bots scope", () => {
       { scope: "all", kind: "cto_copy", key: `bot.${MOVED}`, revision: "4", deleted: false },
       { scope: "all", kind: "cto_copy", key: "about-you", revision: "5", deleted: false },
     ];
-    const tryRemove = vi.fn(() => "queued" as const);
+    const tryRemove = vi.fn((_scope: string, _kind: string, key: string) => {
+      const target = items.find((entry) => entry.key === key);
+      if (target) target.deleted = true;
+      return "queued" as const;
+    });
     const sync = vi.fn(async () => "ready" as const);
     const result = await purgeBotVaultCopy(
       { list: () => items, tryRemove, sync } as never,

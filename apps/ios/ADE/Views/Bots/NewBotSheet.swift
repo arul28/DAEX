@@ -70,7 +70,7 @@ struct NewBotSheet: View {
     pickedMain ?? (store.loaded && (projectMain.scout == nil || projectMain.scout?.id == pendingId))
   }
   private var waitingProjectMain: Bool {
-    projectId != nil && pickedMain == nil && !store.loaded
+    !projectId.isEmpty && pickedMain == nil && !store.loaded
   }
 
   /// The pick for the home picked now, if any.

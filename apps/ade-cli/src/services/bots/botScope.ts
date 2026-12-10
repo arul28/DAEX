@@ -87,16 +87,20 @@ export async function purgeBotVaultCopy(
     const firstPull = await vault.sync();
     const pull = firstPull === "ready" ? await vault.sync() : firstPull;
     if (pull !== "ready") ok = false;
+    const matchesRef = (item: { deleted?: boolean; kind: string; key: string }): boolean => (
+      !item.deleted
+      && item.kind === ref.kind
+      && (item.key === ref.key || item.key === ref.archiveIndexKey || item.key.startsWith(ref.archiveChunkPrefix))
+    );
     for (const item of vault.list(ref.scope)) {
-      if (item.deleted || item.kind !== ref.kind) continue;
-      if (item.key !== ref.key && item.key !== ref.archiveIndexKey && !item.key.startsWith(ref.archiveChunkPrefix)) continue;
+      if (!matchesRef(item)) continue;
       const result = vault.tryRemove(ref.scope, ref.kind, item.key);
       if (result === "queued") removed += 1;
       else ok = false;
     }
     if (removed > 0) {
       const push = await vault.sync();
-      if (push !== "ready") ok = false;
+      if (push !== "ready" || vault.list(ref.scope).some(matchesRef)) ok = false;
     }
   } catch (error) {
     ok = false;

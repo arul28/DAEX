@@ -90815,16 +90815,16 @@ export function createAgentChatService(args: {
     if (!parentId || !childId) return;
     const parent = managedSessions.get(parentId);
     if (!parent?.botAskInFlight) return;
-    if (!parent.botAskInFlight.waitingChildren?.includes(childId)) {
-      const settledKey = `${parentId}\0${parent.botAskInFlight.requestId}`;
-      let seen = botAskSettledEarly.get(settledKey);
-      if (!seen) {
-        seen = new Set<string>();
-        botAskSettledEarly.set(settledKey, seen);
-      }
-      seen.add(childId);
-      return;
+    // Always record settled children for this ask so a late or idempotent
+    // retry of `notifyRemoteChildSpawned` can never re-add a completed child.
+    const settledKey = `${parentId}\0${parent.botAskInFlight.requestId}`;
+    let seen = botAskSettledEarly.get(settledKey);
+    if (!seen) {
+      seen = new Set<string>();
+      botAskSettledEarly.set(settledKey, seen);
     }
+    seen.add(childId);
+    if (!parent.botAskInFlight.waitingChildren?.includes(childId)) return;
     const remaining = parent.botAskInFlight.waitingChildren.filter((id) => id !== childId);
     parent.botAskInFlight = {
       ...parent.botAskInFlight,
