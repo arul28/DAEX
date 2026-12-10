@@ -425,6 +425,7 @@ import { MCP_SECRET_VAULT_KIND } from "../../desktop/src/shared/mcpRegistry";
 import { setTrackedCliRegistrySecretReader } from "../../desktop/src/main/services/mcp/trackedCliUserMcp";
 import { createMcpRegistryAuthTokenResolver } from "../../desktop/src/main/services/mcp/mcpRegistryService";
 import { getSharedPushPublisherService, LANE_SHARE_REQUEST_NOTIFICATION_CATEGORY, resolvePushRelayStateFile, type PushPrNotification, type PushPublisherDeps, type PushPublisherService } from "./services/push/pushPublisherService";
+import { LANE_SHARE_PRESET_LABELS } from "../../desktop/src/shared/laneShareRights";
 import type { createFileService } from "../../desktop/src/main/services/files/fileService";
 import type { AppNavigationRequest, AppNavigationResult, PortLease, SyncRoleSnapshot, PrSummary } from "../../desktop/src/shared/types";
 import type { PrEventPayload } from "../../desktop/src/shared/types/prs";
@@ -5655,7 +5656,10 @@ export async function createAdeRuntime(args: {
           const lane = request.laneLabel?.trim() || "a lane";
           const title = request.kind === "wake"
             ? `${who} asks you to wake your cloud computer`
-            : request.kind === "upgrade" ? `${who} asks for more access` : `${who} asks to join ${lane}`;
+            : request.kind === "upgrade"
+              // The phone's Approve gives this role, so the push names it.
+              ? `${who} asks for ${(request.wantedPreset && LANE_SHARE_PRESET_LABELS[request.wantedPreset]) || "more access"}`
+              : `${who} asks to join ${lane}`;
           pushPublisherForPtySignals?.handleSessionNotice({
             sessionId: null,
             dedupeKey: `lane-share-request:${request.id}`,

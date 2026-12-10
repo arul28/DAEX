@@ -173,6 +173,11 @@ export type LaneShareGiverRequestView = LaneShareRequestView & {
 export type LaneShareRequestsResponse = {
   /** The owner's open requests (newest first). */
   requests: LaneShareGiverRequestView[];
+  /**
+   * With `?machineKey=`: that machine's lanes with a live link, so it keeps
+   * watching for knocks after a restart, before anyone has asked.
+   */
+  linkLaneIds?: string[];
 };
 
 export type LaneShareMyRequestsResponse = { requests: LaneShareRequestView[] };

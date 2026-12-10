@@ -626,12 +626,26 @@ export function createLaneShareHostService(options: {
      * account gave, on any machine; only the rows of this machine and project
      * carry rights, usage and connections (`local: true`).
      */
-    async list(args: { scope?: unknown } = {}): Promise<LaneShareListResult & { cliTyping: LaneShareCliTyping }> {
+    async list(args: { scope?: unknown; laneId?: unknown } = {}): Promise<LaneShareListResult & { cliTyping: LaneShareCliTyping }> {
+      // One lane of this computer: a wrong id is refused, never read as "no shares".
+      const onlyLane = typeof args.laneId === "string" && args.laneId.trim() ? args.laneId.trim() : null;
+      if (onlyLane && options.store.laneState(onlyLane) === "missing") {
+        throw new LaneShareHostError("not_found", "No lane with that id on this computer. Use the lane id from `daex lanes list`.");
+      }
       const machineKey = options.getMachineKey().trim();
       const repoKey = options.getRepoKey();
-      const grants = args.scope === "account"
+      const grants = (args.scope === "account"
         ? await accountGrants()
-        : (await accountGrants()).filter((grant) => isOwnGrant(grant, machineKey, repoKey));
+        : (await accountGrants()).filter((grant) => isOwnGrant(grant, machineKey, repoKey)))
+        .filter((grant) => !onlyLane || grant.laneId === onlyLane);
+      // A one-use link claimed since the last grant read: its rights were
+      // stored when the link was made, so read the grants once to adopt them
+      // (`adoptLinkGrants`) instead of showing the share as needing rights.
+      const unadoptedLinkGrant = grants.some((grant) => grant.origin === "link"
+        && grant.state === "active"
+        && isOwnGrant(grant, machineKey, repoKey)
+        && !options.store.get(grant.id as string));
+      if (unadoptedLinkGrant) await options.refreshGrants?.().catch(() => undefined);
       const host = options.getHost();
       const shares: LaneShareGivenEntry[] = [];
       for (const grant of grants) {

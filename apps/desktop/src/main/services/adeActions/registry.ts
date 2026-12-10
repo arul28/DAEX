@@ -895,7 +895,7 @@ function buildLaneShareDomainService(runtime: AdeRuntime): OpaqueService | null 
       endsAt: args?.endsAt,
       confirmHighRisk: args?.confirmHighRisk,
     }, laneShareCallerOf(args))),
-    list: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.list({ scope: args?.scope })),
+    list: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.list({ scope: args?.scope, laneId: args?.laneId })),
     updateRights: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.updateRights({
       grantId: args?.grantId,
       rights: args?.rights,
@@ -922,7 +922,7 @@ function buildLaneShareDomainService(runtime: AdeRuntime): OpaqueService | null 
       reset: args?.reset,
     }, laneShareCallerOf(args))),
     revokeLink: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.revokeLink({ linkId: args?.linkId }, laneShareCallerOf(args))),
-    listRequests: () => withLaneShareErrorCode(() => service.listRequests()),
+    listRequests: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.listRequests({ laneId: args?.laneId })),
     approveRequest: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.approveRequest({
       requestId: args?.requestId,
       rights: args?.rights,

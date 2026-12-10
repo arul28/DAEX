@@ -669,7 +669,15 @@ async function handleGiverRequests(env: LaneShareEnv, userId: string, url: URL, 
     where giver_user_id = ? and state = 'pending' and created_at > ? ${machine ? "and machine_key = ?" : ""}
     order by created_at desc limit ?
   `).bind(...[userId, now - LANE_SHARE_REQUEST_TTL_MS, ...(machine ? [machine] : []), LIST_LIMIT]).all<RequestRow>();
-  return json({ requests: (rows.results ?? []).map((row) => giverRequestView(row, now)) });
+  const requests = (rows.results ?? []).map((row) => giverRequestView(row, now));
+  if (!machine) return json({ requests });
+  const linked = await env.DB.prepare(`
+    select distinct lane_id from lane_share_links
+    where giver_user_id = ? and machine_key = ? and revoked_at is null
+      and (kind = 'knock' or (claimed_at is null and expires_at > ?))
+    limit ?
+  `).bind(userId, machine, now, LIST_LIMIT).all<{ lane_id: string }>();
+  return json({ requests, linkLaneIds: (linked.results ?? []).map((row) => row.lane_id) });
 }
 
 async function handleMyRequests(env: LaneShareEnv, userId: string, now: number): Promise<Response> {

@@ -46,8 +46,10 @@ const LINK_ID = /^lk_[0-9a-f]{32}$/;
 const REQUEST_ID = /^lr_[0-9a-f]{32}$/;
 /** How often the open requests are read while this machine has shares or links. */
 export const LANE_SHARE_REQUEST_POLL_MS = 60_000;
-/** How often they are read when it has none known this session (a link made before a restart). */
+/** How often they are read when it has no shares and no live links. */
 export const LANE_SHARE_REQUEST_IDLE_POLL_MS = 10 * 60_000;
+/** The first read after start: soon, so a lane's live links are known before the idle pace sets in. */
+export const LANE_SHARE_REQUEST_FIRST_POLL_MS = 20_000;
 /** A request older than this when first seen is not announced again (a restart). */
 const ANNOUNCE_WINDOW_MS = 15 * 60_000;
 
@@ -81,6 +83,15 @@ export type LaneShareHostLinksDeps = {
 function cleanLaneId(value: unknown, fail: HostLinksError): string {
   const laneId = typeof value === "string" ? value.trim() : "";
   if (!laneId) throw fail("invalid_args", "Choose a lane.");
+  return laneId;
+}
+
+/** A read names a lane of this computer (active or archived), so a wrong id is refused rather than read as "none". */
+function knownLaneId(value: unknown, store: LaneShareRightsStore, fail: HostLinksError): string {
+  const laneId = cleanLaneId(value, fail);
+  if (store.laneState(laneId) === "missing") {
+    throw fail("not_found", "No lane with that id on this computer. Use the lane id from `daex lanes list`.");
+  }
   return laneId;
 }
 
@@ -139,6 +150,11 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
 
   const ownRequests = async (): Promise<LaneShareGiverRequestView[]> => {
     const body = await deps.request("GET", `/lane-shares/requests?machineKey=${encodeURIComponent(machineKey())}`);
+    // A lane with a live link keeps the watch at the busy pace, also after a restart.
+    const linkLaneIds = asRecord(body).linkLaneIds;
+    if (Array.isArray(linkLaneIds)) {
+      for (const laneId of linkLaneIds) if (typeof laneId === "string" && deps.store.laneState(laneId) !== "missing") knownLanes.add(laneId);
+    }
     return requestsOf(body).filter((request) => deps.ownsRepoKey(request.repoKey));
   };
 
@@ -172,7 +188,7 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
     return requests;
   };
 
-  const schedule = (): void => {
+  const schedule = (delayMs?: number): void => {
     if (stopped) return;
     const busy = knownLanes.size > 0 || deps.store.list().length > 0;
     pollTimer = setTimeout(() => {
@@ -183,13 +199,13 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
           deps.logger?.info("lane_share.request_poll_failed", { code: (error as { code?: unknown })?.code ?? null });
         })
         .finally(schedule);
-    }, busy ? LANE_SHARE_REQUEST_POLL_MS : LANE_SHARE_REQUEST_IDLE_POLL_MS);
+    }, delayMs ?? (busy ? LANE_SHARE_REQUEST_POLL_MS : LANE_SHARE_REQUEST_IDLE_POLL_MS));
     pollTimer.unref?.();
   };
 
   const startRequestWatch = (): void => {
     if (pollTimer || stopped) return;
-    schedule();
+    schedule(LANE_SHARE_REQUEST_FIRST_POLL_MS);
   };
 
   return {
@@ -219,7 +235,7 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
 
     /** The lane's knock link and live one-use links. */
     async links(args: { laneId: unknown }): Promise<LaneShareLinksResult> {
-      const laneId = cleanLaneId(args.laneId, fail);
+      const laneId = knownLaneId(args.laneId, deps.store, fail);
       const body = asRecord(await deps.request("GET", `/lane-shares/links?laneId=${encodeURIComponent(laneId)}`));
       const once = Array.isArray(body.once) ? body.once.map(linkOf).filter((link): link is LaneShareLinkView => Boolean(link)) : [];
       const knock = linkOf(body.knock);
@@ -282,8 +298,11 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
       return { link: linkOf(body.link) };
     },
 
-    async listRequests(): Promise<LaneShareRequestsResult> {
-      return { requests: await poll() };
+    /** Open requests for this computer's lanes, or for one lane (`laneId`). */
+    async listRequests(args: { laneId?: unknown } = {}): Promise<LaneShareRequestsResult> {
+      const laneId = args.laneId === undefined || args.laneId === null ? null : knownLaneId(args.laneId, deps.store, fail);
+      const requests = await poll();
+      return { requests: laneId ? requests.filter((request) => request.laneId === laneId) : requests };
     },
 
     /**
@@ -365,13 +384,13 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
     },
 
     async laneSettings(args: { laneId: unknown }): Promise<LaneShareLaneSettings> {
-      const laneId = cleanLaneId(args.laneId, fail);
+      const laneId = knownLaneId(args.laneId, deps.store, fail);
       return asRecord(await deps.request("GET", `/lane-shares/lanes/${encodeURIComponent(laneId)}/settings`)) as unknown as LaneShareLaneSettings;
     },
 
     async setLaneSettings(args: { laneId: unknown; guestWake: unknown; guestWakeMinutes?: unknown }, caller: LaneShareCaller): Promise<LaneShareLaneSettings> {
       requirePerson(caller, fail);
-      const laneId = cleanLaneId(args.laneId, fail);
+      const laneId = knownLaneId(args.laneId, deps.store, fail);
       if (typeof args.guestWake !== "boolean") throw fail("invalid_args", "Say whether guests may wake the computer.");
       const minutes = args.guestWakeMinutes === undefined ? undefined : Number(args.guestWakeMinutes);
       if (minutes !== undefined && (!Number.isSafeInteger(minutes) || minutes < 15 || minutes > 720)) {

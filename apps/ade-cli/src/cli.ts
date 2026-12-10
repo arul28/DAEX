@@ -8664,7 +8664,7 @@ function buildLaneShareRequestsPlan(laneId: string): CliPlan {
   return {
     kind: "execute",
     label: "lane share requests",
-    steps: [actionStep("result", "lane_share", "listRequests", {})],
+    steps: [actionStep("result", "lane_share", "listRequests", { laneId })],
     shapeResult: (values) => {
       const result = shareObject(unwrapActionEnvelope(values.result));
       const requests = (Array.isArray(result.requests) ? result.requests : [])
@@ -8818,7 +8818,7 @@ function buildLaneSharePlan(args: string[]): CliPlan {
   return {
     kind: "execute",
     label: "lane share list",
-    steps: [actionStep("result", "lane_share", "list", {})],
+    steps: [actionStep("result", "lane_share", "list", { laneId })],
     shapeResult: (values) => {
       const result = shareObject(unwrapActionEnvelope(values.result));
       const shares = (Array.isArray(result.shares) ? result.shares : [])
