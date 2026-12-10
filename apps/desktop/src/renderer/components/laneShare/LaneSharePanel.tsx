@@ -10,11 +10,11 @@ import {
   GithubLogo,
   Link as LinkIcon,
   SlidersHorizontal,
+  X,
 } from "@phosphor-icons/react";
 import {
   laneShareRightsForHost,
   laneShareRiskLevel,
-  type LaneSharePresetName,
   type LaneShareRights,
 } from "../../../shared/laneShareRights";
 import type { LaneShareGivenEntry, LaneShareGiverRequestView, LaneShareLinksResult, LaneShareLaneSettings } from "../../../shared/types/laneShare";
@@ -43,6 +43,7 @@ import {
 } from "./laneShareModel";
 import {
   forgetLaneShareRequest,
+  reloadLaneShareRequests,
   reloadLaneShares,
   useLaneShareList,
   useLaneShareRequests,
@@ -53,9 +54,11 @@ import {
   LaneShareAvatar,
   laneSharePerson,
   laneSharePresenceText,
+  laneSharePresetOf,
   laneShareRequester,
   laneShareRoleLabel,
   laneShareRoleOf,
+  type LaneSharePerson,
   type LaneShareRole,
 } from "./laneShareIdentity";
 import { LaneShareCustomPane } from "./LaneShareCustomPane";
@@ -66,12 +69,16 @@ import { useLaneSharePeopleSuggestions, type LaneShareSuggestion } from "./laneS
 /**
  * The one Share panel of a lane: in the chat header's and the lane header's
  * popover, and in the floating card a lane menu or a request toast opens.
+ * Access comes first, so what the top says is what both the invite and the
+ * link give:
  *
- *   Share <lane>                                   [gear]
- *   [ Add people by email or GitHub ][Feedback v][Invite]
- *   Asks to join                     (requests, newest first)
- *   People with access               (avatar, name, presence, role v, ...)
- *   [link] Anyone with the link can ask to join   [Copy link][v]
+ *   Share <lane>                                  [gear]
+ *   Requests                    (only when someone asks)
+ *   [ View | Feedback | Collaborate ]
+ *   What that level lets someone do
+ *   [ Email or @github          ][Invite]
+ *   (link) Ask to join · Feedback v            [Copy link]
+ *   People                      (only when someone has access)
  *
  * Every call goes to the lane's own machine (`pin`). The per-person Customize
  * pane slides over the list, so a change of rights never leaves the panel.
@@ -79,6 +86,23 @@ import { useLaneSharePeopleSuggestions, type LaneShareSuggestion } from "./laneS
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const NO_PIN = "No computer with this lane is online.";
+/** How often the open panel reads the requests again (the event stream can miss one). */
+const REQUESTS_POLL_MS = 5_000;
+const COPIED_MS = 1_600;
+
+/** One short line per level, under the level control. */
+const ROLE_LINES: Record<LaneShareRole, string> = {
+  view: "Watch chats and terminals. No typing.",
+  feedback: "Comment and draft messages for you to send.",
+  collaborate: "Send messages and start chats, within your limits.",
+};
+
+/** A name short enough for a one-line row: the account name, else the address's local part. */
+function shortPersonName(person: LaneSharePerson): string {
+  const name = person.name;
+  if (name.startsWith("@") || !name.includes("@")) return name;
+  return name.split("@")[0] || name;
+}
 
 export type LaneSharePanelProps = {
   laneId: string;
@@ -110,7 +134,7 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
   const shares = React.useMemo(() => laneShares.filter((share) => !removing[share.grantId]), [laneShares, removing]);
   /** Removed a moment ago and still undoable: shown in place with Undo. */
   const removed = React.useMemo(() => laneShares.filter((share) => removing[share.grantId]), [laneShares, removing]);
-  const live = shares.filter(isLiveLaneShare);
+  const live = React.useMemo(() => shares.filter(isLiveLaneShare), [shares]);
   const atLimit = live.length >= LANE_SHARE_MAX_GUESTS;
   const cliTyping = entry?.cliTyping ?? null;
   const forHost = (rights: LaneShareRights) => laneShareRightsForHost(rights, cliTyping);
@@ -121,40 +145,160 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
   const [customFor, setCustomFor] = React.useState<string | null>(props.focusGrantId ?? null);
   const customEntry = customFor ? shares.find((share) => share.grantId === customFor) ?? null : null;
   const [query, setQuery] = React.useState("");
-  const [inviteRole, setInviteRole] = React.useState<LaneShareRole>(() => {
-    const role = laneShareRoleOf(defaults.preset);
-    return role === "custom" ? "feedback" : role;
+  const [role, setRole] = React.useState<LaneShareRole>(() => {
+    const preset = laneShareRoleOf(defaults.preset);
+    return preset === "custom" ? "feedback" : preset;
   });
+  /** The person picked a level here: an existing link no longer sets it. */
+  const roleChosen = React.useRef(false);
   const [busy, setBusy] = React.useState<string | null>(null);
   const [line, setLine] = React.useState<{ text: string; tone: "crit" | "ok" | null } | null>(null);
   const fail = (error: unknown) => setLine({ text: laneShareProblem(error, { pin, machineName }).message, tone: "crit" });
-  const refresh = () => reloadLaneShares(key, pin);
+  /** After any change here: the people and the requests both, so the panel shows one state. */
+  const refresh = () => Promise.all([reloadLaneShares(key, pin), reloadLaneShareRequests(key, pin)]).then(() => undefined);
 
   const [links, setLinks] = React.useState<LaneShareLinksResult | null>(null);
+  const [linksStatus, setLinksStatus] = React.useState<"loading" | "ready" | "error">("loading");
+  const linksRef = React.useRef<LaneShareLinksResult | null>(null);
+  linksRef.current = links;
+  const linksLoadRef = React.useRef<Promise<LaneShareLinksResult | null> | null>(null);
+  const desiredKnockRoleRef = React.useRef<LaneShareRole | null>(null);
+  const syncingKnockRoleRef = React.useRef(false);
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const [laneSettings, setLaneSettings] = React.useState<LaneShareLaneSettings | null>(null);
   const pinKey = pin?.key ?? null;
+
+  const flushKnockRoleSync = React.useCallback(async () => {
+    if (syncingKnockRoleRef.current || !pin) return;
+    syncingKnockRoleRef.current = true;
+    try {
+      while (mountedRef.current && desiredKnockRoleRef.current != null) {
+        const target = desiredKnockRoleRef.current;
+        desiredKnockRoleRef.current = null;
+        const currentKnock = linksRef.current?.knock ?? null;
+        if (!currentKnock) break;
+        if (laneShareRoleOf(currentKnock.preset) === target && currentKnock.preset === laneSharePresetOf(target)) continue;
+        try {
+          await window.ade.laneShare.createLink({ laneId, kind: "knock", preset: laneSharePresetOf(target) }, pin);
+          if (!mountedRef.current) return;
+          const refreshed = await window.ade.laneShare.links({ laneId }, pin);
+          if (!mountedRef.current) return;
+          linksRef.current = refreshed;
+          setLinks(refreshed);
+          setLinksStatus("ready");
+        } catch (error) {
+          if (mountedRef.current) fail(error);
+          break;
+        }
+      }
+    } finally {
+      syncingKnockRoleRef.current = false;
+    }
+    // `pin` is read through its key.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [laneId, pinKey]);
+
+  const fetchLinks = React.useCallback((): Promise<LaneShareLinksResult | null> => {
+    if (!pin) return Promise.resolve(null);
+    const run = window.ade.laneShare.links({ laneId }, pin).then(
+      (result) => {
+        if (mountedRef.current) {
+          linksRef.current = result;
+          setLinks(result);
+          setLinksStatus("ready");
+        }
+        return result;
+      },
+      () => {
+        if (mountedRef.current) setLinksStatus("error");
+        return null;
+      },
+    ).finally(() => {
+      if (linksLoadRef.current === run) linksLoadRef.current = null;
+    });
+    linksLoadRef.current = run;
+    return run;
+    // `pin` is read through its key.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [laneId, pinKey]);
+
   React.useEffect(() => {
     if (!pin || blocked) return;
-    let live = true;
-    void window.ade.laneShare.links({ laneId }, pin).then((result) => { if (live) setLinks(result); }, () => { if (live) setLinks({ knock: null, once: [] }); });
+    let current = true;
+    setLinksStatus("loading");
+    void fetchLinks().then((result) => {
+      if (!current || !result) return;
+      if (roleChosen.current && result.knock && desiredKnockRoleRef.current != null) {
+        void flushKnockRoleSync();
+      }
+    });
     if (onCloud) {
-      void window.ade.laneShare.laneSettings({ laneId }, pin).then((result) => { if (live) setLaneSettings(result); }, () => undefined);
+      void window.ade.laneShare.laneSettings({ laneId }, pin).then((result) => { if (current) setLaneSettings(result); }, () => undefined);
     }
-    return () => { live = false; };
+    return () => { current = false; };
     // `pin` is read through its key.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [laneId, pinKey, blocked, onCloud]);
 
+  // Requests show the moment the panel opens, and stay fresh while it is open:
+  // the event stream can miss one, and its fallback read is far slower.
+  React.useEffect(() => {
+    if (!key || !pin || blocked) return;
+    void reloadLaneShareRequests(key, pin);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void reloadLaneShareRequests(key, pin);
+    }, REQUESTS_POLL_MS);
+    return () => window.clearInterval(timer);
+    // `pin` is read through its key.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, pinKey, blocked]);
+
+  // A lane that already has an ask-to-join link opens on that link's level,
+  // so the level at the top is what the link gives.
+  const knockId = links?.knock?.id ?? null;
+  React.useEffect(() => {
+    if (roleChosen.current || !links?.knock) return;
+    const linkRole = laneShareRoleOf(links.knock.preset);
+    if (linkRole !== "custom") setRole(linkRole);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [knockId]);
+
+  const ensureLinks = React.useCallback(async (): Promise<LaneShareLinksResult | null> => {
+    if (linksLoadRef.current) return linksLoadRef.current;
+    if (linksStatus === "ready" && linksRef.current) return linksRef.current;
+    return fetchLinks();
+  }, [fetchLinks, linksStatus]);
+
+  const chooseRole = (next: LaneShareRole) => {
+    roleChosen.current = true;
+    setRole(next);
+    setLine(null);
+    // Queue the update so rapid clicks or clicks before `links()` resolves
+    // always leave the live knock link matching the chosen level.
+    desiredKnockRoleRef.current = next;
+    if (linksRef.current?.knock) {
+      void flushKnockRoleSync();
+    } else if (linksStatus === "error" && pin) {
+      void fetchLinks().then((result) => {
+        if (result?.knock && desiredKnockRoleRef.current != null) void flushKnockRoleSync();
+      });
+    }
+  };
+
   const suggestions = useLaneSharePeopleSuggestions({ pin, query, exclude: live });
   const defaultModels = useLaneShareDefaultModels(pin);
+  const roleRisk = laneShareRiskLevel(forHost(withLaneSharePreset(defaults.rights, laneSharePresetOf(role), defaultModels))).level;
 
   const invite = async (target: { email: string } | { github: { id: string; login: string } }) => {
     if (atLimit) {
       setLine({ text: `A lane can have ${LANE_SHARE_MAX_GUESTS} people. Remove someone to add another.`, tone: "crit" });
       return;
     }
-    const preset = LANE_SHARE_ROLES.find((role) => role.role === inviteRole)?.preset ?? "suggest";
-    const rights = forHost(withLaneSharePreset(defaults.rights, preset, defaultModels));
+    const rights = forHost(withLaneSharePreset(defaults.rights, laneSharePresetOf(role), defaultModels));
     const who = "email" in target ? target.email : `@${target.github.login}`;
     const high = laneShareRiskLevel(rights).level === "high";
     if (high && !(await confirmHighRiskShare(who, rights))) return;
@@ -169,10 +313,13 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
         ...(high ? { confirmHighRisk: true } : {}),
       }, requirePin(pin, NO_PIN));
       setQuery("");
-      const note = "github" in target
-        ? `@${target.github.login} is invited. They see it when they sign in to ${BRAND.NAME} with that GitHub account.`
-        : laneShareEmailNote(result.directory) ?? `${who} is invited. The invite works for 24 hours.`;
-      setLine({ text: note, tone: null });
+      const activated = result.directory?.grant?.state === "active";
+      const note = activated
+        ? `${who} is in.`
+        : "github" in target
+          ? `@${target.github.login} is invited. They see it when they sign in to ${BRAND.NAME} with that GitHub account.`
+          : laneShareEmailNote(result.directory) ?? `${who} is invited. The invite works for 24 hours.`;
+      setLine({ text: note, tone: activated ? "ok" : null });
       await refresh();
     } catch (error) {
       fail(error);
@@ -181,6 +328,16 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
     }
   };
 
+  const githubMatch = (text: string) => {
+    const login = text.replace(/^@/, "").toLowerCase();
+    const found = suggestions.find((item) => item.kind === "github" && item.login.toLowerCase() === login);
+    return found && found.kind === "github" ? found : null;
+  };
+  const queryValid = (() => {
+    const text = query.trim();
+    return Boolean(text) && (EMAIL_PATTERN.test(text) || githubMatch(text) != null);
+  })();
+
   const submitQuery = () => {
     const text = query.trim();
     if (!text) return;
@@ -188,8 +345,8 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
       void invite({ email: text });
       return;
     }
-    const github = suggestions.find((item) => item.kind === "github" && item.login.toLowerCase() === text.replace(/^@/, "").toLowerCase());
-    if (github && github.kind === "github") {
+    const github = githubMatch(text);
+    if (github) {
       void invite({ github: { id: github.id, login: github.login } });
       return;
     }
@@ -201,9 +358,9 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
     else void invite({ email: item.email });
   };
 
-  const changeRole = async (share: LaneShareGivenEntry, role: LaneShareRole) => {
-    const preset = LANE_SHARE_ROLES.find((entry) => entry.role === role)?.preset;
-    if (!preset || !share.local) return;
+  const changeRole = async (share: LaneShareGivenEntry, next: LaneShareRole) => {
+    if (!share.local) return;
+    const preset = laneSharePresetOf(next);
     const rights = forHost(withLaneSharePreset(share.rights ?? defaults.rights, preset, defaultModels));
     const high = laneShareRiskLevel(rights).level === "high";
     if (high && !(await confirmHighRiskShare(laneSharePerson(share).name, rights))) return;
@@ -241,13 +398,13 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
     removeLaneShareWithUndo({ entry: share, name, pin, listKey: key });
   };
 
-  const decide = async (request: LaneShareGiverRequestView, approve: boolean, role?: LaneShareRole) => {
+  const decide = async (request: LaneShareGiverRequestView, approve: boolean, chosen?: LaneShareRole) => {
     setBusy(`request:${request.id}`);
     setLine(null);
     try {
       const p = requirePin(pin, NO_PIN);
       if (approve) {
-        const preset = role ? LANE_SHARE_ROLES.find((entry) => entry.role === role)?.preset : request.wantedPreset ?? undefined;
+        const preset = chosen ? laneSharePresetOf(chosen) : request.wantedPreset ?? undefined;
         await window.ade.laneShare.approveRequest({ requestId: request.id, ...(preset ? { preset } : {}) }, p);
       } else {
         await window.ade.laneShare.denyRequest({ requestId: request.id }, p);
@@ -257,7 +414,7 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
       setLine({
         text: !approve ? `Denied. ${who} can ask again tomorrow.`
           : request.kind === "wake" ? `Waking this computer for ${who}.`
-          : request.kind === "upgrade" ? `${who} now has ${laneShareRoleLabel(role ?? laneShareRoleOf(request.wantedPreset))}.`
+          : request.kind === "upgrade" ? `${who} now has ${laneShareRoleLabel(chosen ?? laneShareRoleOf(request.wantedPreset))}.`
           : `${who} is in.`,
         tone: approve ? "ok" : null,
       });
@@ -288,17 +445,19 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
     );
   }
 
+  const where = onCloud ? "Cloud" : machineName;
+  const whereHint = onCloud ? "On a cloud computer. Guests get in while it's awake." : machineName ? `On ${machineName}` : undefined;
+  const controlsOff = blocked || loading;
+
   return (
     <div className="ade-ls-panel" data-testid="lane-share-panel">
-      <header className="ade-ls-panel-head">
-        <div className="min-w-0">
-          <h2 className="ade-ls-panel-title" title={laneName}>Share {laneName}</h2>
-          {machineName || onCloud ? (
-            <p className="ade-ls-panel-sub">{onCloud ? "On a cloud computer. Guests get in while it's awake." : `On ${machineName}`}</p>
-          ) : null}
-        </div>
-        <button type="button" className="ade-ls-icon-btn" title="Sharing settings" aria-label="Sharing settings" onClick={openSettings}>
-          <GearSix size={15} />
+      <header className="ade-ls-head">
+        <h2 className="ade-ls-title" title={`Share ${laneName}`}>
+          Share <span className="ade-ls-title-lane">{laneName}</span>
+        </h2>
+        {where ? <span className="ade-ls-tag" title={whereHint}>{where}</span> : null}
+        <button type="button" className="ade-ls-icon-btn ade-ls-head-gear" title="Sharing settings" aria-label="Sharing settings" onClick={openSettings}>
+          <GearSix size={14} />
         </button>
       </header>
 
@@ -308,10 +467,7 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
 
       {requests.length > 0 ? (
         <section className="ade-ls-section" aria-label="Requests" data-testid="lane-share-requests">
-          <h3 className="ade-ls-section-title">
-            Requests
-            <span className="ade-ls-count">{requests.length}</span>
-          </h3>
+          <h3 className="ade-ls-section-title">Requests <span className="ade-ls-count">{requests.length}</span></h3>
           <ul className="ade-ls-rows">
             {requests.map((request) => (
               <RequestRow
@@ -319,7 +475,7 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
                 request={request}
                 disabled={blocked || busy != null}
                 busy={busy === `request:${request.id}`}
-                onApprove={(role) => { void decide(request, true, role); }}
+                onApprove={(chosen) => { void decide(request, true, chosen); }}
                 onDeny={() => { void decide(request, false); }}
               />
             ))}
@@ -327,71 +483,55 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
         </section>
       ) : null}
 
+      <section className="ade-ls-level" aria-label="Access">
+        <div className="kit-seg ade-ls-level-seg" data-case="sentence" role="group" aria-label="Access for invites and the link">
+          {LANE_SHARE_ROLES.map((option) => (
+            <button
+              key={option.role}
+              type="button"
+              aria-pressed={role === option.role}
+              title={option.hint}
+              disabled={controlsOff}
+              onClick={() => chooseRole(option.role)}
+              data-testid={`lane-share-level-${option.role}`}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+        <p className="ade-ls-level-line" title={`${ROLE_LINES[role]} Applies to invites and the link.`}>
+          {roleRisk !== "low" ? <span className="kit-dot" data-state={roleRisk === "high" ? "crit" : "warn"} aria-hidden /> : null}
+          <span className="ade-ls-level-text">{ROLE_LINES[role]}</span>
+        </p>
+      </section>
+
       <AddPeople
         query={query}
         onQuery={(value) => { setLine(null); setQuery(value); }}
-        role={inviteRole}
-        onRole={setInviteRole}
+        roleLabel={laneShareRoleLabel(role)}
+        valid={queryValid}
         suggestions={suggestions}
-        disabled={blocked || loading || busy != null || atLimit}
+        disabled={controlsOff || busy != null || atLimit}
         busy={busy === "invite"}
         atLimit={atLimit}
         onSubmit={submitQuery}
         onPick={pick}
       />
 
-      {line ? <div className="ade-ls-line" data-tone={line.tone ?? undefined} role={line.tone === "crit" ? "alert" : "status"}>{line.text}</div> : null}
-
-      <section className="ade-ls-section" aria-label="People with access" data-testid="lane-share-people">
-        {loading ? (
-          <div className="ade-ls-empty">Loading…</div>
-        ) : shares.length === 0 && removed.length === 0 ? (
-          <div className="ade-ls-empty-state">
-            Only you can see this lane. Add someone above, or send them the link below.
-          </div>
-        ) : (
-          <>
-            <h3 className="ade-ls-section-title">People with access</h3>
-            <ul className="ade-ls-rows">
-              {removed.map((share) => (
-                <li key={share.grantId} className="ade-ls-row ade-ls-undo" role="status" data-testid="lane-share-undo-row">
-                  <span className="ade-ls-row-text ade-ls-row-sub">Removed {laneSharePerson(share).name}. They lose access in a moment.</span>
-                  <button type="button" className="kit-btn" data-size="sm" onClick={() => undoLaneShareRemoval(share.grantId)}>Undo</button>
-                  <span className="ade-ls-undo-bar" style={{ animationDuration: `${LANE_SHARE_UNDO_MS}ms` }} aria-hidden />
-                </li>
-              ))}
-              {shares.map((share) => (
-                <PersonRow
-                  key={share.grantId}
-                  share={share}
-                  now={now}
-                  revokePending={revokePending[share.grantId] === true}
-                  disabled={blocked || busy != null}
-                  busy={busy === `role:${share.grantId}`}
-                  role={share.rights ? laneShareRoleOf(laneShareRightsPreset(forHost(share.rights))) : laneShareRoleOf(share.preset)}
-                  onRole={(role) => { void changeRole(share, role); }}
-                  onCustomize={share.local && isLiveLaneShare(share) ? () => setCustomFor(share.grantId) : null}
-                  onResend={share.local && (share.state === "pending" || share.state === "expired") ? () => { void resend(share); } : null}
-                  onCopyInvite={share.link && share.state === "pending" ? () => { void copyLink(share.link!, "Invite link copied"); } : null}
-                  onMove={sessionId && share.state === "active" && share.local && share.rights
-                    ? () => { onClose(); void startLaneShareMove({ pin, share, sessionId }); }
-                    : null}
-                  onRemove={isLiveLaneShare(share) ? () => remove(share) : null}
-                />
-              ))}
-            </ul>
-          </>
-        )}
-      </section>
-
-      <LinkFooter
+      <LinkBar
         laneId={laneId}
         laneName={laneName}
         pin={pin}
         links={links}
-        onLinks={setLinks}
-        inviteRole={inviteRole}
-        disabled={blocked || loading}
+        onLinks={(next) => {
+          linksRef.current = next;
+          setLinks(next);
+          setLinksStatus("ready");
+        }}
+        ensureLinks={ensureLinks}
+        role={role}
+        roleChosen={roleChosen.current}
+        disabled={controlsOff}
         onError={fail}
       />
 
@@ -408,13 +548,55 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
           }}
         />
       ) : null}
+
+      {line ? <div className="ade-ls-line" data-tone={line.tone ?? undefined} role={line.tone === "crit" ? "alert" : "status"}>{line.text}</div> : null}
+
+      {loading && !blocked ? (
+        <div className="ade-ls-empty" data-testid="lane-share-people">Loading…</div>
+      ) : shares.length > 0 || removed.length > 0 ? (
+        <section className="ade-ls-section ade-ls-people-section" aria-label="People with access" data-testid="lane-share-people">
+          <h3 className="ade-ls-section-title">People <span className="ade-ls-section-meta">{live.length}</span></h3>
+          <ul className="ade-ls-rows">
+            {removed.map((share) => {
+              const person = laneSharePerson(share);
+              return (
+                <li key={share.grantId} className="ade-ls-undo" role="status" data-testid="lane-share-undo-row" title={`Removed ${person.handle ?? person.name}. They lose access in a moment.`}>
+                  <span className="ade-ls-undo-text">Removed {shortPersonName(person)}</span>
+                  <button type="button" className="kit-btn kit-btn-ghost ade-ls-undo-btn" data-size="sm" onClick={() => undoLaneShareRemoval(share.grantId)}>Undo</button>
+                  <span className="ade-ls-undo-bar" style={{ animationDuration: `${LANE_SHARE_UNDO_MS}ms` }} aria-hidden />
+                </li>
+              );
+            })}
+            {shares.map((share) => (
+              <PersonRow
+                key={share.grantId}
+                share={share}
+                now={now}
+                revokePending={revokePending[share.grantId] === true}
+                disabled={blocked || busy != null}
+                busy={busy === `role:${share.grantId}`}
+                role={share.rights ? laneShareRoleOf(laneShareRightsPreset(forHost(share.rights))) : laneShareRoleOf(share.preset)}
+                onRole={(next) => { void changeRole(share, next); }}
+                onCustomize={share.local && isLiveLaneShare(share) ? () => setCustomFor(share.grantId) : null}
+                onResend={share.local && (share.state === "pending" || share.state === "expired") ? () => { void resend(share); } : null}
+                onCopyInvite={share.link && share.state === "pending" ? () => { void copyLink(share.link!, "Invite link copied"); } : null}
+                onMove={sessionId && share.state === "active" && share.local && share.rights
+                  ? () => { onClose(); void startLaneShareMove({ pin, share, sessionId }); }
+                  : null}
+                onRemove={isLiveLaneShare(share) ? () => remove(share) : null}
+              />
+            ))}
+          </ul>
+        </section>
+      ) : null}
     </div>
   );
 }
 
-async function copyLink(url: string, title: string): Promise<boolean> {
+async function copyLink(url: string, title: string | null): Promise<boolean> {
   const copied = await copyTextToClipboard(url);
-  showToast(copied ? { tone: "success", title } : { tone: "error", title: "Couldn't copy the link", report: false });
+  if (!copied) showToast({ tone: "error", title: "Couldn't copy the link", report: false });
+  else if (title) showToast({ tone: "success", title });
   return copied;
 }
 
@@ -423,8 +605,8 @@ async function copyLink(url: string, title: string): Promise<boolean> {
 function AddPeople({
   query,
   onQuery,
-  role,
-  onRole,
+  roleLabel,
+  valid,
   suggestions,
   disabled,
   busy,
@@ -434,8 +616,10 @@ function AddPeople({
 }: {
   query: string;
   onQuery: (value: string) => void;
-  role: LaneShareRole;
-  onRole: (role: LaneShareRole) => void;
+  /** The level the invite gives (the control above). */
+  roleLabel: string;
+  /** The text is an address or a known GitHub login. */
+  valid: boolean;
   suggestions: LaneShareSuggestion[];
   disabled: boolean;
   busy: boolean;
@@ -447,42 +631,47 @@ function AddPeople({
   const [active, setActive] = React.useState(0);
   const open = focused && suggestions.length > 0;
   React.useEffect(() => setActive(0), [query]);
+  const typed = query.trim().length > 0;
   return (
     <div className="ade-ls-add">
       <div className="ade-ls-add-row">
-        <div className="ade-ls-add-field">
-          <input
-            className="ade-ls-add-input"
-            type="text"
-            inputMode="email"
-            autoComplete="off"
-            spellCheck={false}
-            placeholder={atLimit ? `${LANE_SHARE_MAX_GUESTS} people have access, the most a lane can have` : "Add people by email or GitHub"}
-            aria-label="Add people by email or GitHub"
-            aria-expanded={open}
-            aria-controls="lane-share-suggestions"
-            role="combobox"
-            value={query}
-            disabled={disabled && !busy}
-            onFocus={() => setFocused(true)}
-            onBlur={() => setTimeout(() => setFocused(false), 120)}
-            onChange={(event) => onQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (open && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
-                event.preventDefault();
-                setActive((index) => (index + (event.key === "ArrowDown" ? 1 : suggestions.length - 1)) % suggestions.length);
-              } else if (event.key === "Enter") {
-                event.preventDefault();
-                const chosen = open && query.trim() ? suggestions[active] : null;
-                if (chosen && !(chosen.kind === "email" && chosen.email === query.trim())) onPick(chosen);
-                else onSubmit();
-              }
-            }}
-            data-testid="lane-share-add-input"
-          />
-          <RolePicker value={role} onChange={(next) => { if (next !== "custom") onRole(next); }} disabled={disabled} compact />
-        </div>
-        <button type="button" className="kit-btn kit-btn-primary ade-ls-add-btn" disabled={disabled || !query.trim()} onClick={onSubmit} data-testid="lane-share-invite">
+        <input
+          className="ade-ls-add-input"
+          type="text"
+          inputMode="email"
+          autoComplete="off"
+          spellCheck={false}
+          placeholder={atLimit ? `${LANE_SHARE_MAX_GUESTS} people is the most a lane can have` : "Email or @github"}
+          aria-label={`Invite by email or GitHub, as ${roleLabel}`}
+          aria-expanded={open}
+          aria-controls="lane-share-suggestions"
+          role="combobox"
+          value={query}
+          disabled={disabled && !busy}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setTimeout(() => setFocused(false), 120)}
+          onChange={(event) => onQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (open && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+              event.preventDefault();
+              setActive((index) => (index + (event.key === "ArrowDown" ? 1 : suggestions.length - 1)) % suggestions.length);
+            } else if (event.key === "Enter") {
+              event.preventDefault();
+              const chosen = open && query.trim() ? suggestions[active] : null;
+              if (chosen && !(chosen.kind === "email" && chosen.email === query.trim())) onPick(chosen);
+              else onSubmit();
+            }
+          }}
+          data-testid="lane-share-add-input"
+        />
+        <button
+          type="button"
+          className={cn("kit-btn ade-ls-add-btn", valid && "kit-btn-primary")}
+          disabled={disabled || !typed}
+          onClick={onSubmit}
+          title={`Invite as ${roleLabel}`}
+          data-testid="lane-share-invite"
+        >
           {busy ? "Inviting…" : "Invite"}
         </button>
       </div>
@@ -499,15 +688,15 @@ function AddPeople({
                 onClick={() => onPick(item)}
               >
                 {item.kind === "github" && item.avatarUrl ? (
-                  <img className="ade-ls-avatar-img" src={item.avatarUrl} alt="" width={22} height={22} />
+                  <img className="ade-ls-avatar-img" src={item.avatarUrl} alt="" width={20} height={20} />
                 ) : (
-                  <LaneShareAvatar person={{ name: item.label, seed: item.seed }} size={22} />
+                  <LaneShareAvatar person={{ name: item.label, seed: item.seed }} size={20} />
                 )}
                 <span className="ade-ls-suggest-text">
                   <span className="ade-ls-suggest-name">{item.label}</span>
                   <span className="ade-ls-suggest-hint">{item.hint}</span>
                 </span>
-                {item.kind === "github" ? <GithubLogo size={13} className="ade-ls-suggest-glyph" aria-hidden /> : null}
+                {item.kind === "github" ? <GithubLogo size={12} className="ade-ls-suggest-glyph" aria-hidden /> : null}
               </button>
             </li>
           ))}
@@ -540,17 +729,17 @@ export function RolePicker({
       <DropdownMenu.Trigger asChild disabled={disabled}>
         <button type="button" className={cn("ade-ls-role", compact && "ade-ls-role-compact")} aria-label={`Access: ${laneShareRoleLabel(value)}`} data-busy={busy || undefined}>
           <span>{laneShareRoleLabel(value)}</span>
-          <CaretDown size={10} weight="bold" aria-hidden />
+          <CaretDown size={9} weight="bold" aria-hidden />
         </button>
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
         <DropdownMenu.Content className={cn(MENU_CONTENT_CLASS, "ade-ls-role-menu")} side="bottom" align="end" sideOffset={4} style={{ zIndex: Z_LAYERS.dialogPopover }}>
-          {LANE_SHARE_ROLES.map((role) => (
-            <DropdownMenu.Item key={role.role} className={cn(MENU_ITEM_CLASS, "items-start")} onSelect={() => onChange(role.role)}>
-              <span className="ade-ls-role-check" aria-hidden>{value === role.role ? <Check size={12} weight="bold" /> : null}</span>
+          {LANE_SHARE_ROLES.map((option) => (
+            <DropdownMenu.Item key={option.role} className={cn(MENU_ITEM_CLASS, "items-start")} onSelect={() => onChange(option.role)}>
+              <span className="ade-ls-role-check" aria-hidden>{value === option.role ? <Check size={12} weight="bold" /> : null}</span>
               <span className="flex min-w-0 flex-col gap-0.5">
-                <span className="text-[12px] text-fg">{role.label}</span>
-                <span className="text-[11px] leading-snug text-fg/50">{role.hint}</span>
+                <span className="text-[12px] text-fg">{option.label}</span>
+                <span className="text-[11px] leading-snug text-fg/50">{option.hint}</span>
               </span>
             </DropdownMenu.Item>
           ))}
@@ -604,20 +793,23 @@ function PersonRow({
   const status = revokePending ? "Removed here. Finishing at the account…"
     : share.laneState === "archived" && isLiveLaneShare(share) ? "Paused while the lane is archived"
     : share.needsRights ? "No rights on this computer yet"
+    : here ? "Live"
+    : share.state === "pending" ? "Invited"
     : laneSharePresenceText(share, now);
+  const statusTitle = share.state === "pending" ? laneSharePresenceText(share, now) : undefined;
   const editable = share.local && isLiveLaneShare(share) && !revokePending;
+  const hasMenu = Boolean(onCustomize || onMove || onResend || onCopyInvite || onRemove);
   return (
     <li className="ade-ls-row" data-testid="lane-share-guest-row" data-state={share.state}>
-      <LaneShareAvatar person={person} here={here} pending={share.state === "pending"} />
+      <LaneShareAvatar person={person} here={here} pending={share.state === "pending"} size={24} />
       <div className="ade-ls-row-text">
-        <div className="ade-ls-row-name" title={person.handle ?? person.name}>
-          {person.name}
-          {person.handle ? <span className="ade-ls-row-handle">{person.handle}</span> : null}
+        <div className="ade-ls-row-name" title={person.handle ? `${person.name} · ${person.handle}` : person.name}>
+          <span className="ade-ls-row-name-text">{person.name}</span>
         </div>
-        <div className="ade-ls-row-sub" data-here={here || undefined} data-tone={share.needsRights || revokePending ? "warn" : undefined}>
-          {status}
-          {share.createdBy === "agent" ? <span className="ade-ls-row-flag" data-testid="lane-share-made-by-agent">Shared by an agent</span> : null}
-          {!share.local ? <span className="ade-ls-row-flag">On another computer</span> : null}
+        <div className="ade-ls-row-sub" data-here={here || undefined} data-tone={share.needsRights || revokePending ? "warn" : undefined} title={statusTitle}>
+          <span className="ade-ls-row-status">{status}</span>
+          {share.createdBy === "agent" ? <span className="ade-ls-row-flag" data-testid="lane-share-made-by-agent">By an agent</span> : null}
+          {!share.local ? <span className="ade-ls-row-flag">Other computer</span> : null}
         </div>
       </div>
       {editable ? (
@@ -625,127 +817,132 @@ function PersonRow({
           value={role}
           disabled={disabled}
           busy={busy}
+          compact
           onChange={(next) => { if (next !== "custom" && next !== role) onRole(next); }}
           onCustomize={onCustomize}
         />
       ) : (
         <span className="ade-ls-role-static">{laneShareRoleLabel(role)}</span>
       )}
-      <DropdownMenu.Root modal={false}>
-        <DropdownMenu.Trigger asChild>
-          <button type="button" className="ade-ls-icon-btn" aria-label={`More for ${person.name}`} title="More">
-            <DotsThree size={16} weight="bold" />
-          </button>
-        </DropdownMenu.Trigger>
-        <DropdownMenu.Portal>
-          <DropdownMenu.Content className={MENU_CONTENT_CLASS} side="bottom" align="end" sideOffset={4} style={{ zIndex: Z_LAYERS.dialogPopover }}>
-            {onCustomize ? (
-              <DropdownMenu.Item className={MENU_ITEM_CLASS} onSelect={onCustomize}>
-                <SlidersHorizontal size={13} aria-hidden />Customize access…
-              </DropdownMenu.Item>
-            ) : null}
-            {onMove ? (
-              <DropdownMenu.Item
-                className={MENU_ITEM_CLASS}
-                onSelect={onMove}
-                title={`${laneShareGuestShortName(share.receiverEmail)} picks one of their computers and accepts within 15 minutes.`}
-              >
-                <ArrowSquareOut size={13} aria-hidden />Move this chat to them…
-              </DropdownMenu.Item>
-            ) : null}
-            {onResend ? (
-              <DropdownMenu.Item className={MENU_ITEM_CLASS} onSelect={onResend}>Send the invite again</DropdownMenu.Item>
-            ) : null}
-            {onCopyInvite ? (
-              <DropdownMenu.Item className={MENU_ITEM_CLASS} onSelect={onCopyInvite}>
-                <LinkIcon size={13} aria-hidden />Copy their invite link
-              </DropdownMenu.Item>
-            ) : null}
-            {onRemove ? (
-              <>
-                {onCustomize || onMove || onResend || onCopyInvite ? <DropdownMenu.Separator className={MENU_SEPARATOR_CLASS} /> : null}
-                <DropdownMenu.Item className={cn(MENU_ITEM_CLASS, "text-[color:var(--kit-crit)]")} onSelect={onRemove}>
-                  Remove access
+      {hasMenu ? (
+        <DropdownMenu.Root modal={false}>
+          <DropdownMenu.Trigger asChild>
+            <button type="button" className="ade-ls-icon-btn ade-ls-row-more" aria-label={`More for ${person.name}`} title="More">
+              <DotsThree size={15} weight="bold" />
+            </button>
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content className={MENU_CONTENT_CLASS} side="bottom" align="end" sideOffset={4} style={{ zIndex: Z_LAYERS.dialogPopover }}>
+              {onCustomize ? (
+                <DropdownMenu.Item className={MENU_ITEM_CLASS} onSelect={onCustomize}>
+                  <SlidersHorizontal size={13} aria-hidden />Customize…
                 </DropdownMenu.Item>
-              </>
-            ) : null}
-          </DropdownMenu.Content>
-        </DropdownMenu.Portal>
-      </DropdownMenu.Root>
+              ) : null}
+              {onMove ? (
+                <DropdownMenu.Item
+                  className={MENU_ITEM_CLASS}
+                  onSelect={onMove}
+                  title={`${laneShareGuestShortName(share.receiverEmail)} picks one of their computers and accepts within 15 minutes.`}
+                >
+                  <ArrowSquareOut size={13} aria-hidden />Move this chat to them…
+                </DropdownMenu.Item>
+              ) : null}
+              {onResend ? (
+                <DropdownMenu.Item className={MENU_ITEM_CLASS} onSelect={onResend}>Resend invite</DropdownMenu.Item>
+              ) : null}
+              {onCopyInvite ? (
+                <DropdownMenu.Item className={MENU_ITEM_CLASS} onSelect={onCopyInvite}>
+                  <LinkIcon size={13} aria-hidden />Copy invite link
+                </DropdownMenu.Item>
+              ) : null}
+              {onRemove ? (
+                <>
+                  {onCustomize || onMove || onResend || onCopyInvite ? <DropdownMenu.Separator className={MENU_SEPARATOR_CLASS} /> : null}
+                  <DropdownMenu.Item className={cn(MENU_ITEM_CLASS, "text-[color:var(--kit-crit)]")} onSelect={onRemove}>
+                    Remove access
+                  </DropdownMenu.Item>
+                </>
+              ) : null}
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
+      ) : null}
     </li>
   );
 }
 
-export function RequestRow({
+function RequestRow({
   request,
   disabled,
   busy,
   onApprove,
   onDeny,
-  context = null,
-  elsewhere = null,
 }: {
   request: LaneShareGiverRequestView;
   disabled: boolean;
   busy: boolean;
   onApprove: (role?: LaneShareRole) => void;
   onDeny: () => void;
-  /** Where the lane is, for a list of every lane's requests. */
-  context?: string | null;
-  /** Why this window can't answer it (the lane is on another computer). */
-  elsewhere?: string | null;
 }) {
   const person = laneShareRequester(request);
   const wanted = laneShareRoleOf(request.wantedPreset);
   const [role, setRole] = React.useState<LaneShareRole>(wanted === "custom" ? "feedback" : wanted);
+  const ago = formatAgo(request.createdAt, Date.now());
   const ask = request.kind === "wake" ? "Asks you to wake this computer"
-    : request.kind === "upgrade" ? `Asks for ${laneShareRoleLabel(wanted)}, ${formatAgo(request.createdAt, Date.now())}`
-    : `Asked ${formatAgo(request.createdAt, Date.now())}`;
+    : request.kind === "upgrade" ? `Asks for ${laneShareRoleLabel(wanted)} · ${ago}`
+    : `Asks to join · ${ago}`;
+  const granted = request.kind === "join" ? role : request.kind === "upgrade" ? wanted : null;
+  const approveLabel = request.kind === "join" ? "Let in"
+    : request.kind === "wake" ? "Wake it"
+    : wanted !== "custom" ? `Give ${laneShareRoleLabel(wanted)}` : "Allow";
   return (
-    <li className="ade-ls-row ade-ls-request" data-testid="lane-share-request-row">
-      <LaneShareAvatar person={person} />
+    <li className="ade-ls-row ade-ls-request" data-testid="lane-share-request-row" aria-busy={busy || undefined}>
+      <LaneShareAvatar person={person} size={24} />
       <div className="ade-ls-row-text">
-        <div className="ade-ls-row-name" title={person.handle ?? person.name}>
-          {person.name}
-          {person.handle ? <span className="ade-ls-row-handle">{person.handle}</span> : null}
+        <div className="ade-ls-row-name" title={person.handle ? `${person.name} · ${person.handle}` : person.name}>
+          <span className="ade-ls-row-name-text">{person.name}</span>
         </div>
-        {context ? <div className="ade-ls-row-sub ade-ls-row-context" title={context}>{context}</div> : null}
-        <div className="ade-ls-row-sub">{ask}</div>
-        {request.note ? <q className="ade-ls-request-note">{request.note}</q> : null}
-        {(request.kind === "join" ? role : request.kind === "upgrade" ? wanted : null) === "collaborate" ? (
-          <div className="ade-ls-row-sub ade-ls-request-risk">Collaborate can send messages to this lane's agents and start chats.</div>
-        ) : null}
+        <div className="ade-ls-row-sub"><span className="ade-ls-row-status">{ask}</span></div>
       </div>
-      {elsewhere ? <div className="ade-ls-request-actions ade-ls-row-sub">{elsewhere}</div> : (
       <div className="ade-ls-request-actions">
-        <button type="button" className="kit-btn" data-size="sm" disabled={disabled} onClick={onDeny}>Deny</button>
         {request.kind === "join" ? (
-          <>
-            <RolePicker value={role} onChange={(next) => { if (next !== "custom") setRole(next); }} disabled={disabled} compact />
-            <button type="button" className="kit-btn kit-btn-primary" data-size="sm" disabled={disabled} onClick={() => onApprove(role)} aria-label={`Let ${person.name} in as ${laneShareRoleLabel(role)}`}>
-              {busy ? "Letting in…" : "Let in"}
-            </button>
-          </>
-        ) : (
-          <button type="button" className="kit-btn kit-btn-primary" data-size="sm" disabled={disabled} onClick={() => onApprove()}>
-            {busy ? "…" : request.kind === "wake" ? "Wake it" : laneShareRoleOf(request.wantedPreset) !== "custom" ? `Give ${laneShareRoleLabel(laneShareRoleOf(request.wantedPreset))}` : "Allow"}
-          </button>
-        )}
+          <RolePicker value={role} onChange={(next) => { if (next !== "custom") setRole(next); }} disabled={disabled} compact />
+        ) : null}
+        <button
+          type="button"
+          className="kit-btn kit-btn-primary ade-ls-request-approve"
+          data-size="sm"
+          disabled={disabled}
+          onClick={() => onApprove(request.kind === "join" ? role : undefined)}
+          aria-label={request.kind === "join" ? `Let ${person.name} in as ${laneShareRoleLabel(role)}` : undefined}
+        >
+          {busy ? "…" : approveLabel}
+        </button>
+        <button type="button" className="ade-ls-icon-btn ade-ls-request-deny" disabled={disabled} onClick={onDeny} aria-label={`Deny ${person.name}`} title="Deny">
+          <X size={13} weight="bold" />
+        </button>
       </div>
-      )}
+      {request.note ? <q className="ade-ls-request-note" title={request.note}>{request.note}</q> : null}
+      {granted === "collaborate" ? (
+        <div className="ade-ls-request-risk"><span className="kit-dot" data-state="warn" aria-hidden />Can message this lane's agents and start chats.</div>
+      ) : null}
     </li>
   );
 }
 
-// ── Link footer ───────────────────────────────────────────────────────────
+// ── Link bar ──────────────────────────────────────────────────────────────
 
-function LinkFooter({
+type LinkMode = "knock" | "once";
+
+function LinkBar({
   laneId,
   laneName,
   pin,
   links,
   onLinks,
-  inviteRole,
+  ensureLinks,
+  role,
+  roleChosen,
   disabled,
   onError,
 }: {
@@ -754,14 +951,22 @@ function LinkFooter({
   pin: OpenProjectBinding | null;
   links: LaneShareLinksResult | null;
   onLinks: (links: LaneShareLinksResult) => void;
-  inviteRole: LaneShareRole;
+  ensureLinks: () => Promise<LaneShareLinksResult | null>;
+  /** The level at the top: what the link gives. */
+  role: LaneShareRole;
+  /** Whether the user explicitly changed the level here. */
+  roleChosen: boolean;
   disabled: boolean;
   onError: (error: unknown) => void;
 }) {
+  const [mode, setMode] = React.useState<LinkMode>("knock");
   const [busy, setBusy] = React.useState(false);
+  const [copied, setCopied] = React.useState(false);
   const [note, setNote] = React.useState<string | null>(null);
+  const copiedTimer = React.useRef<number | null>(null);
+  React.useEffect(() => () => { if (copiedTimer.current != null) window.clearTimeout(copiedTimer.current); }, []);
   const knock = links?.knock ?? null;
-  const presetOf = (role: LaneShareRole): LaneSharePresetName => LANE_SHARE_ROLES.find((entry) => entry.role === role)?.preset ?? "suggest";
+  const onceCount = links?.once.length ?? 0;
   const run = async <T,>(work: () => Promise<T>): Promise<T | null> => {
     setBusy(true);
     try {
@@ -774,81 +979,127 @@ function LinkFooter({
     }
   };
   const reload = async () => { if (pin) onLinks(await window.ade.laneShare.links({ laneId }, pin)); };
+  const flashCopied = () => {
+    setCopied(true);
+    if (copiedTimer.current != null) window.clearTimeout(copiedTimer.current);
+    copiedTimer.current = window.setTimeout(() => setCopied(false), COPIED_MS);
+  };
+  /** The ask-to-join link at the level shown: reads first so a quick copy never rewrites an unread existing link. */
   const knockUrl = async (reset = false): Promise<string | null> => {
-    if (knock?.url && !reset) return knock.url;
-    const made = await run(() => window.ade.laneShare.createLink({ laneId, kind: "knock", preset: presetOf(inviteRole), reset }, requirePin(pin, NO_PIN)));
+    if (!reset) {
+      const latest = await ensureLinks();
+      if (!latest && !roleChosen) {
+        onError(new Error("Could not read this lane's share link yet. Try again."));
+        return null;
+      }
+      const existing = latest?.knock ?? knock;
+      if (existing?.url && (!roleChosen || laneShareRoleOf(existing.preset) === role)) return existing.url;
+    }
+    const made = await run(() => window.ade.laneShare.createLink({ laneId, kind: "knock", preset: laneSharePresetOf(role), reset }, requirePin(pin, NO_PIN)));
     if (made) await reload().catch(() => undefined);
     return made?.url ?? null;
   };
-  const copyKnock = async () => {
-    const url = await knockUrl();
-    if (url) await copyLink(url, "Link copied. People who open it ask you to join.");
+  const onceUrl = async (): Promise<string | null> => {
+    const made = await run(() => window.ade.laneShare.createLink({ laneId, kind: "once", preset: laneSharePresetOf(role) }, requirePin(pin, NO_PIN)));
+    if (!made) return null;
+    await reload().catch(() => undefined);
+    return made.url;
   };
-  const copyOnce = async () => {
-    const made = await run(() => window.ade.laneShare.createLink({ laneId, kind: "once", preset: presetOf(inviteRole) }, requirePin(pin, NO_PIN)));
-    if (made) {
-      await copyLink(made.url, `One-time link copied. The first person to open it gets ${laneShareRoleLabel(inviteRole)} within 24 hours.`);
-      await reload().catch(() => undefined);
+  const copy = async () => {
+    if (mode === "once") {
+      const url = await onceUrl();
+      if (url && await copyLink(url, `One-time link copied. The first person to open it gets ${laneShareRoleLabel(role)}, within 24 hours.`)) flashCopied();
+      return;
     }
+    const url = await knockUrl();
+    if (url && await copyLink(url, null)) flashCopied();
   };
   const reset = async () => {
     const url = await knockUrl(true);
-    if (url) await copyLink(url, "New link copied. The old link no longer works.");
+    if (url && await copyLink(url, "New link copied. The old link no longer works.")) flashCopied();
   };
   const turnOff = async () => {
     if (!knock) return;
     const done = await run(() => window.ade.laneShare.revokeLink({ linkId: knock.id }, requirePin(pin, NO_PIN)));
-    if (done) await reload().catch(() => undefined);
+    if (done) {
+      await reload().catch(() => undefined);
+      showToast({ tone: "success", title: "Link turned off. It no longer works." });
+    }
   };
   const copyWithNote = async () => {
-    const url = await knockUrl();
-    if (!url || note == null) return;
+    if (note == null) return;
+    const url = mode === "once" ? await onceUrl() : await knockUrl();
+    if (!url) return;
     const text = note.trim() ? `${note.trim()}\n\n${url}` : url;
-    const copied = await copyTextToClipboard(text);
-    showToast(copied ? { tone: "success", title: "Link and note copied" } : { tone: "error", title: "Couldn't copy", report: false });
-    if (copied) setNote(null);
+    const done = await copyTextToClipboard(text);
+    if (!done) showToast({ tone: "error", title: "Couldn't copy", report: false });
+    else {
+      if (mode === "once") showToast({ tone: "success", title: `One-time link copied. The first person to open it gets ${laneShareRoleLabel(role)}, within 24 hours.` });
+      setNote(null);
+      flashCopied();
+    }
   };
-  const onceCount = links?.once.length ?? 0;
+  const roleLabel = laneShareRoleLabel(role);
+  const modeLabel = mode === "knock" ? "Ask to join" : "One-time";
+  const modeHint = mode === "knock"
+    ? `Anyone with the link asks for ${roleLabel}. You approve each person.${knock ? "" : " Copying makes the link."}`
+    : `The first person to open it gets ${roleLabel}, within 24 hours.`;
+  const off = disabled || busy || !pin;
   return (
-    <footer className="ade-ls-link" data-testid="lane-share-link-footer">
-      <div className="ade-ls-link-row">
-        <span className="ade-ls-link-glyph" aria-hidden><LinkIcon size={14} weight="bold" /></span>
-        <div className="ade-ls-link-text">
-          <span className="ade-ls-link-title">{knock ? "Anyone with the link can ask to join" : "Share a link"}</span>
-          <span className="ade-ls-link-hint">
-            {knock
-              ? `People who open it ask for ${laneShareRoleLabel(laneShareRoleOf(knock.preset ?? null))}. You approve each person.`
-              : "People who open it ask you first."}
-            {onceCount > 0 ? ` ${onceCount} one-time link${onceCount === 1 ? "" : "s"} open.` : ""}
-          </span>
-        </div>
-        <div className="ade-ls-split">
-          <button type="button" className="kit-btn" data-size="sm" disabled={disabled || busy || !pin} onClick={() => { void copyKnock(); }} data-testid="lane-share-copy-link">
-            Copy link
-          </button>
-          <DropdownMenu.Root modal={false}>
-            <DropdownMenu.Trigger asChild disabled={disabled || busy || !pin}>
-              <button type="button" className="kit-btn ade-ls-split-caret" data-size="sm" aria-label="More link options">
-                <CaretDown size={10} weight="bold" />
-              </button>
-            </DropdownMenu.Trigger>
-            <DropdownMenu.Portal>
-              <DropdownMenu.Content className={MENU_CONTENT_CLASS} side="top" align="end" sideOffset={4} style={{ zIndex: Z_LAYERS.dialogPopover }}>
-                <DropdownMenu.Item className={MENU_ITEM_CLASS} onSelect={() => setNote(`Join me on ${laneName} in ${BRAND.NAME}.`)}>Copy with a note…</DropdownMenu.Item>
-                <DropdownMenu.Item className={MENU_ITEM_CLASS} onSelect={() => { void copyOnce(); }}>
-                  Copy a one-time link ({laneShareRoleLabel(inviteRole)})
-                </DropdownMenu.Item>
-                {knock ? (
-                  <>
-                    <DropdownMenu.Separator className={MENU_SEPARATOR_CLASS} />
-                    <DropdownMenu.Item className={MENU_ITEM_CLASS} onSelect={() => { void reset(); }}>Reset link</DropdownMenu.Item>
-                    <DropdownMenu.Item className={MENU_ITEM_CLASS} onSelect={() => { void turnOff(); }}>Turn off link</DropdownMenu.Item>
-                  </>
-                ) : null}
-              </DropdownMenu.Content>
-            </DropdownMenu.Portal>
-          </DropdownMenu.Root>
-        </div>
+    <div className="ade-ls-linkbar" data-testid="lane-share-link-footer">
+      <div className="ade-ls-linkbar-row">
+        <LinkIcon size={14} className="ade-ls-linkbar-glyph" aria-hidden />
+        <DropdownMenu.Root modal={false}>
+          <DropdownMenu.Trigger asChild disabled={off}>
+            <button type="button" className="ade-ls-linkmode" title={`${modeHint}${onceCount > 0 ? ` ${onceCount} one-time link${onceCount === 1 ? "" : "s"} open.` : ""}`} aria-label={`Link: ${modeLabel}, ${roleLabel}. Change`}>
+              <span className="ade-ls-linkmode-text">{modeLabel}<span className="ade-ls-linkmode-sep" aria-hidden>·</span>{roleLabel}</span>
+              <CaretDown size={9} weight="bold" aria-hidden />
+            </button>
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content className={cn(MENU_CONTENT_CLASS, "ade-ls-role-menu")} side="bottom" align="start" sideOffset={4} style={{ zIndex: Z_LAYERS.dialogPopover }}>
+              <DropdownMenu.Item className={cn(MENU_ITEM_CLASS, "items-start")} onSelect={() => setMode("knock")}>
+                <span className="ade-ls-role-check" aria-hidden>{mode === "knock" ? <Check size={12} weight="bold" /> : null}</span>
+                <span className="flex min-w-0 flex-col gap-0.5">
+                  <span className="text-[12px] text-fg">Ask to join</span>
+                  <span className="text-[11px] leading-snug text-fg/50">One link for anyone. You approve each person.</span>
+                </span>
+              </DropdownMenu.Item>
+              <DropdownMenu.Item className={cn(MENU_ITEM_CLASS, "items-start")} onSelect={() => setMode("once")}>
+                <span className="ade-ls-role-check" aria-hidden>{mode === "once" ? <Check size={12} weight="bold" /> : null}</span>
+                <span className="flex min-w-0 flex-col gap-0.5">
+                  <span className="text-[12px] text-fg">One-time link</span>
+                  <span className="text-[11px] leading-snug text-fg/50">The first person to open it gets in. Works for 24 hours.</span>
+                </span>
+              </DropdownMenu.Item>
+              <DropdownMenu.Separator className={MENU_SEPARATOR_CLASS} />
+              <DropdownMenu.Item className={MENU_ITEM_CLASS} onSelect={() => setNote(`Join me on ${laneName} in ${BRAND.NAME}.`)}>
+                <span className="ade-ls-role-check" aria-hidden />Copy with a note…
+              </DropdownMenu.Item>
+              {knock ? (
+                <>
+                  <DropdownMenu.Item className={MENU_ITEM_CLASS} onSelect={() => { void reset(); }}>
+                    <span className="ade-ls-role-check" aria-hidden />Reset link
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item className={cn(MENU_ITEM_CLASS, "text-[color:var(--kit-crit)]")} onSelect={() => { void turnOff(); }}>
+                    <span className="ade-ls-role-check" aria-hidden />Turn off link
+                  </DropdownMenu.Item>
+                </>
+              ) : null}
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
+        <button
+          type="button"
+          className="kit-btn ade-ls-copy-btn"
+          data-size="sm"
+          data-copied={copied || undefined}
+          disabled={off}
+          onClick={() => { void copy(); }}
+          data-testid="lane-share-copy-link"
+        >
+          {copied ? <><Check size={12} weight="bold" aria-hidden />Copied</> : "Copy link"}
+        </button>
       </div>
       {note != null ? (
         <div className="ade-ls-note">
@@ -872,7 +1123,7 @@ function LinkFooter({
           </div>
         </div>
       ) : null}
-    </footer>
+    </div>
   );
 }
 
@@ -880,15 +1131,14 @@ function GuestWakeRow({ settings, disabled, onChange }: { settings: LaneShareLan
   const hours = settings.guestWakeMinutes / 60;
   const cap = Number.isInteger(hours) ? `${hours} h` : `${settings.guestWakeMinutes} min`;
   const used = settings.usedMinutesToday > 0 ? ` ${Math.round(settings.usedMinutesToday)} min used today.` : "";
+  const hint = settings.guestWake ? `Up to ${cap} a day of awake time they start.${used}` : "Off: they can only ask you to wake it.";
   return (
-    <div className="ade-ls-wake">
-      <span className="ade-ls-link-text">
-        <span className="ade-ls-link-title">Guests can wake this computer</span>
-        <span className="ade-ls-link-hint">
-          {settings.guestWake ? `Up to ${cap} a day of awake time they start.${used}` : "Off: they can only ask you to wake it."}
-        </span>
+    <div className="ade-ls-wake" title={hint}>
+      <span className="ade-ls-wake-text">
+        Allow guests to wake
+        {settings.guestWake ? <span className="ade-ls-wake-cap">{cap}/day</span> : null}
       </span>
-      <SettingsToggle label="Guests can wake this computer" checked={settings.guestWake} disabled={disabled} onChange={onChange} />
+      <SettingsToggle label="Allow guests to wake this computer" checked={settings.guestWake} disabled={disabled} onChange={onChange} />
     </div>
   );
 }

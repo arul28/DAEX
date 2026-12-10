@@ -11,7 +11,6 @@ import {
   laneShareRiskLevel,
   type LaneShareCliTyping,
   type LaneShareCliTypingUnavailableReason,
-  type LaneSharePresetName,
   type LaneShareRights,
   type LaneShareToolDomain,
 } from "../../../shared/laneShareRights";
@@ -19,13 +18,11 @@ import { AGENT_CHAT_PERMISSION_MODE_VALUES } from "../../../shared/types/chat";
 import { SettingsToggle } from "../settings/primitives/SettingsControls";
 import { ModernRow, ModernRows } from "../settings/primitives/SettingsModern";
 import {
-  LANE_SHARE_PRESET_LABELS,
   LANE_SHARE_RISK_LABELS,
   formatLaneShareEnd,
   laneShareQuickEnds,
 } from "./laneShareModel";
 import { LANE_SHARE_MODE_TITLES, LANE_SHARE_REASONING_TITLES } from "./laneShareUi";
-import { LANE_SHARE_ROLES } from "./laneShareIdentity";
 import "./laneShare.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -63,44 +60,6 @@ function toolDomainHint(reads: readonly string[], hasUi: boolean): string | unde
 
 /** The reasoning levels ADE's providers name. A saved level outside this list still shows. */
 const REASONING_LEVELS: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
-
-/**
- * Watch / Comment / Suggest / Collaborate as one segmented control. A rights
- * object that matches none reads as Custom (shown, not pickable).
- */
-export function LaneSharePresetPicker({
-  value,
-  disabled,
-  onChange,
-  label = "Access level",
-}: {
-  value: LaneSharePresetName | "custom";
-  disabled?: boolean;
-  onChange: (preset: LaneSharePresetName) => void;
-  label?: string;
-}) {
-  return (
-    <div className="kit-seg ade-ls-preset" data-case="sentence" role="group" aria-label={label} data-testid="lane-share-preset">
-      {LANE_SHARE_ROLES.map((role) => (
-        <button
-          key={role.preset}
-          type="button"
-          aria-pressed={value === role.preset}
-          title={role.hint}
-          disabled={disabled}
-          onClick={() => onChange(role.preset)}
-        >
-          {role.label}
-        </button>
-      ))}
-      {LANE_SHARE_ROLES.some((role) => role.preset === value) ? null : (
-        <button type="button" aria-pressed disabled>
-          {value === "custom" ? "Custom" : LANE_SHARE_PRESET_LABELS[value] ?? "Custom"}
-        </button>
-      )}
-    </div>
-  );
-}
 
 /** The risk of a rights object as one line: a status dot, the level, and what it means in plain words. */
 export function LaneShareRiskSummary({ rights }: { rights: LaneShareRights }) {

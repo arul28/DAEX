@@ -208,15 +208,16 @@ final class LaneShareSheetModel {
     do {
       let result = try await sync.createLaneShare(target, receiverEmail: address, rights: rights, confirmHighRisk: confirmed)
       ADEHaptics.success()
-      let headline = result.directory?.refreshed == true ? "Invite sent again" : "\(address) is invited"
-      let detail = [
+      let activated = result.directory?.grant?.state == "active"
+      let headline = activated ? "\(address) is in" : (result.directory?.refreshed == true ? "Invite sent again" : "\(address) is invited")
+      let detail = activated ? "" : [
         result.directory?.refreshed == true ? nil : "The invite works for 24 hours.",
         laneShareEmailNote(result.directory),
       ].compactMap { $0 }.joined(separator: " ")
       toast = ADEToastMessage(
         text: headline,
         kind: .success,
-        action: result.directory?.link.map { link in ADEToastAction(title: "Copy link") { UIPasteboard.general.string = link } },
+        action: activated ? nil : result.directory?.link.map { link in ADEToastAction(title: "Copy link") { UIPasteboard.general.string = link } },
         detail: detail.isEmpty ? nil : detail
       )
       email = ""
