@@ -7564,7 +7564,9 @@ type MovedAwayPath =
   /** The person's reaction on a CTO message (`reactToMessage`). */
   | "react"
   /** A tracked agent CLI that moved to another machine, started here again. */
-  | "cli_resume";
+  | "cli_resume"
+  /** A person's chain save (`setFallbackChain`). */
+  | "fallback_chain_set";
 
 const FORK_SAME_PROVIDER_MESSAGE =
   "Full-history fork requires the same provider on both sides. Use a brief handoff to switch providers.";
@@ -13909,6 +13911,8 @@ export type CtoAccountCopyHooks = {
   dropCarriedTail: () => void;
   applyCarriedRoutines: () => Promise<void>;
   save: (reason: string) => Promise<void>;
+  /** Whether this machine's copy of the account names it the CTO's home, read now with no sync. */
+  homeIsHereNow?: () => boolean;
   /** Why no CTO chat may start here (it lives in another folder of this repository), or null. */
   noNewChatReason?: () => string | null;
 };
@@ -88395,13 +88399,18 @@ export function createAgentChatService(args: {
     };
   };
 
-  /** A chain still waiting for the CTO chat here (it could not take it yet), as the copy carries it; null with none. */
+  /**
+   * A chain still waiting for the CTO chat here (it could not take it yet), as
+   * the copy carries it; null with none. A sidecar that could not be read
+   * throws: a copy saved now would carry "no chain" over the account's, so the
+   * save is skipped (the save loop logs it) and a later one carries the chain.
+   */
   const pendingCtoFallbackChain = (botId?: string | null): AgentChatFallbackChainInput | null => {
     try {
       return scoutServicesFor(botId).state?.readPendingFallbackChain()?.chain ?? null;
     } catch (error) {
       logger.warn("agent_chat.cto_fallback_chain_read_failed", { error: getErrorMessage(error) });
-      return null;
+      throw error;
     }
   };
 
@@ -104490,7 +104499,25 @@ ${schedule.prompt}`
       if (agentCliActions.target(fallbackArgs?.sessionId, "set the fallback chain of")) {
         throw new AdeExpectedError(FALLBACK_CHAIN_CLI_MESSAGE, "user");
       }
-      return chatFallbackChains.set(fallbackArgs);
+      const sessionId = typeof fallbackArgs?.sessionId === "string" ? fallbackArgs.sessionId.trim() : "";
+      // A chat that continues on another machine keeps its chain there.
+      if (sessionId) assertChatNotMovedAway(sessionId, "fallback_chain_set");
+      const ctoHooks = sessionId && sessionIdentityKeyNow(sessionId) === "cto"
+        ? scoutServicesForSessionId(sessionId).accountCopy
+        : null;
+      // The CTO's old home: its account copy is not the CTO's any more, so a
+      // chain saved here would never reach the new home. Refused before the
+      // write, read the way the copy's save reads it (synchronously, so no
+      // copy runs between this check and the write).
+      if (ctoHooks?.homeIsHereNow && !ctoHooks.homeIsHereNow()) {
+        const name = scoutServicesForSessionId(sessionId).state?.getIdentity().name?.trim() || "The CTO";
+        throw new AdeExpectedError(`${name} lives on another computer now. Change its fallback chain there.`, "user");
+      }
+      const view = chatFallbackChains.set(fallbackArgs);
+      // The account copy carries the chain to the next home: written now, so
+      // a move right after this save does not leave it behind.
+      if (ctoHooks) void ctoHooks.save("fallback_chain_set");
+      return view;
     },
     setScheduledWorkPaused,
     setScheduledWorkItemPaused,

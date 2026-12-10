@@ -405,11 +405,17 @@ final class CtoStore: ObservableObject {
   func loadMemory() async -> Bool {
     guard let sync else { return false }
     defer { memoryLoaded = true }
+    let generation = homeGeneration
+    let home = sync.ctoHomeMachineKey
     do {
-      memory = try await sync.fetchCtoMemory()
+      let read = try await sync.fetchCtoMemory()
+      // The old home's notes are not the new home's.
+      guard stillHome(generation, home) else { return false }
+      memory = read
       memoryError = nil
       return true
     } catch {
+      guard stillHome(generation, home) else { return false }
       memoryError = ctoShortError(error, fallback: "Couldn't read notes")
       return false
     }
@@ -446,11 +452,14 @@ final class CtoStore: ObservableObject {
       routinesLoaded = true
       return
     }
+    let generation = homeGeneration
+    let home = sync.ctoHomeMachineKey
     do {
       let items = try await sync.listScheduledWork(sessionId: sessionId, includeTerminal: includeTerminal)
-      routines = items.filter { $0.sessionId == sessionId }
+      // The old home's CTO chat is not this one's.
+      if stillHome(generation, home) { routines = items.filter { $0.sessionId == sessionId } }
     } catch {
-      errorText = ctoShortError(error, fallback: "Couldn't read routines")
+      if stillHome(generation, home) { errorText = ctoShortError(error, fallback: "Couldn't read routines") }
     }
     routinesLoaded = true
   }
@@ -937,10 +946,22 @@ final class CtoStore: ObservableObject {
     return value.isEmpty ? "CTO" : value
   }
 
-  /// Writes one identity change. The look and the name show at once; the
-  /// host's answer replaces them.
+  /// The CTO's home as sync knows it now (nil in a fixture).
+  var ctoHomeKeyNow: String? { sync?.ctoHomeMachineKey }
+
+  /// An answer to a call started at `generation` on `home` is still this
+  /// page's: neither the store's binding nor sync's home moved meanwhile.
+  private func stillHome(_ generation: Int, _ home: String?) -> Bool {
+    generation == homeGeneration && home == sync?.ctoHomeMachineKey
+  }
+
+  /// Writes one identity change on the CTO's home. The look and the name
+  /// show at once; the host's answer replaces them. A refused save puts the
+  /// identity back as it was (unless a newer answer replaced it meanwhile).
+  /// `announcesSaved: false` leaves the "Saved" to a caller with more to write.
   @discardableResult
-  func updateIdentity(_ patch: CtoIdentityPatch) async -> Bool {
+  func updateIdentity(_ patch: CtoIdentityPatch, announcesSaved: Bool = true) async -> Bool {
+    let before = snapshot
     if var identity = snapshot?.identity {
       if let avatar = patch.avatar { identity.avatar = avatar }
       if let name = patch.name { identity.name = name }
@@ -949,15 +970,26 @@ final class CtoStore: ObservableObject {
       if let preferences = patch.modelPreferences { identity.modelPreferences = preferences }
       snapshot?.identity = identity
     }
+    let optimistic = snapshot
     guard let sync else {
-      savedTick += 1
+      if announcesSaved { savedTick += 1 }
       return true
     }
+    let generation = homeGeneration
+    let home = sync.ctoHomeMachineKey
     do {
-      snapshot = try await sync.updateCtoIdentity(patch: patch)
-      savedTick += 1
+      let saved = try await sync.updateCtoIdentity(patch: patch)
+      // The old home's answer is not the new home's identity.
+      guard stillHome(generation, home) else {
+        errorText = "The CTO moved to another home while this saved. Check it there."
+        ADEHaptics.error()
+        return false
+      }
+      snapshot = saved
+      if announcesSaved { savedTick += 1 }
       return true
     } catch {
+      if snapshot == optimistic, stillHome(generation, home) { snapshot = before }
       errorText = ctoShortError(error, fallback: "Couldn't save")
       ADEHaptics.error()
       return false
@@ -966,7 +998,9 @@ final class CtoStore: ObservableObject {
 
   func reloadIdentity() async {
     guard let sync else { return }
-    if let next = try? await sync.fetchCtoState() { snapshot = next }
+    let generation = homeGeneration
+    let home = sync.ctoHomeMachineKey
+    if let next = try? await sync.fetchCtoState(), stillHome(generation, home) { snapshot = next }
   }
 
   // MARK: Fallback chain
@@ -1040,11 +1074,12 @@ final class CtoStore: ObservableObject {
     let generation = homeGeneration
     do {
       let session = try await sync.ensureCtoSession()
-      guard generation == homeGeneration else { return }
+      // A second move while this waited (B to C keeps the binding): C's own rebind owns the page.
+      guard stillHome(generation, home) else { return }
       bind(sessionId: session.sessionId, homeMachineKey: home)
       ctoSession = session
     } catch {
-      guard generation == homeGeneration else { return }
+      guard stillHome(generation, home) else { return }
       fallbackChainError = ctoShortError(error, fallback: "Couldn't reach the CTO's new home")
       return
     }
@@ -1067,17 +1102,18 @@ final class CtoStore: ObservableObject {
     fallbackChainLoading = true
     defer { fallbackChainLoading = false }
     let generation = homeGeneration
+    let home = sync.ctoHomeMachineKey
     let saves = chainSaveCount
     do {
       let id = try await ctoChatSessionId()
       let view = try await sync.getChatFallbackChain(sessionId: id)
       // An answer from the CTO's old home is not this one's, and one read
       // before a save is older than what the save answered.
-      guard generation == homeGeneration, saves == chainSaveCount else { return }
+      guard stillHome(generation, home), saves == chainSaveCount else { return }
       fallbackChainView = view
       fallbackChainError = nil
     } catch {
-      guard generation == homeGeneration else { return }
+      guard stillHome(generation, home) else { return }
       fallbackChainError = ctoShortError(error, fallback: "Couldn't read the fallback chain")
     }
   }
@@ -1110,10 +1146,13 @@ final class CtoStore: ObservableObject {
       )
     }
     let generation = homeGeneration
+    let home = sync.ctoHomeMachineKey
     do {
       let id = try await ctoChatSessionId()
       let view = try await sync.setChatFallbackChain(sessionId: id, chain: input)
-      guard generation == homeGeneration else { return "The CTO moved to another home. Open the page again." }
+      // The old home's answer: the new home has its own chain (an old home
+      // now refuses the save itself, `chat.setFallbackChain`).
+      guard stillHome(generation, home) else { return "The CTO moved to another home. Check its chain there, then save again." }
       chainSaveCount += 1
       fallbackChainView = view
       fallbackChainError = nil

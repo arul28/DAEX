@@ -239,11 +239,12 @@ struct CtoRootScreen: View {
         lanes: [],
         commandScope: .project,
         isBusy: modelPickInFlight,
-        // Only providers that can redirect a turn already in flight.
-        modelFilter: { providerSupportsLiveRedirect($0.provider) },
-        onSelect: { option, pickedReasoning, _, pickedFastMode in
+        // Only runtimes that can redirect a turn already in flight (an
+        // OpenCode route of a Claude model is OpenCode), as the host checks it.
+        modelFilter: { providerSupportsLiveRedirect(ctoRuntimeProvider(for: $0)) },
+        onSelect: { option, pickedReasoning, runtime, pickedFastMode in
           Task { @MainActor in
-            await applyModelPick(option, reasoningEffort: pickedReasoning, fastMode: pickedFastMode)
+            await applyModelPick(option, runtime: runtime, reasoningEffort: pickedReasoning, fastMode: pickedFastMode)
           }
         }
       )
@@ -261,7 +262,7 @@ struct CtoRootScreen: View {
   /// preference first (so a restarted session comes up on it), then the live
   /// session onto the exact model, then the wake hop, then the thread.
   @MainActor
-  private func applyModelPick(_ option: WorkModelOption, reasoningEffort: String?, fastMode: Bool) async {
+  private func applyModelPick(_ option: WorkModelOption, runtime: String, reasoningEffort: String?, fastMode: Bool) async {
     if modelPickInFlight { return }
     modelPickInFlight = true
     modelPickError = nil
@@ -269,10 +270,13 @@ struct CtoRootScreen: View {
 
     let pickedReasoning = (reasoningEffort?.isEmpty == false) ? reasoningEffort : nil
     var patch = CtoIdentityPatch()
+    // The runtime and the exact id: with only the logo's provider and the
+    // bare name, the host would resolve an OpenCode route to the native model.
     patch.modelPreferences = CtoModelPreferences(
-      provider: option.provider,
+      provider: nonEmptyTrimmed(runtime).map(providerFamilyKey) ?? ctoRuntimeProvider(for: option),
       model: ctoPreferenceModelName(option.id),
-      reasoningEffort: pickedReasoning
+      reasoningEffort: pickedReasoning,
+      modelId: option.id
     )
 
     do {

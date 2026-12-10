@@ -1058,6 +1058,18 @@ func providerSupportsLiveRedirect(_ provider: String) -> Bool {
   ctoLiveRedirectProviders.contains(providerFamilyKey(provider))
 }
 
+/// The runtime a catalog entry runs on, as the host launches it. An OpenCode
+/// route of a Claude model runs on OpenCode, while its `provider` (its logo)
+/// says Claude: the CTO's pickers filter, save and pick accounts by this.
+func ctoRuntimeProvider(for option: WorkModelOption) -> String {
+  ctoRuntimeProvider(modelId: option.id, provider: option.provider)
+}
+
+/// `ctoRuntimeProvider(for:)` for a saved pick (its id can be missing on an older one).
+func ctoRuntimeProvider(modelId: String?, provider: String) -> String {
+  workResolveCliProvider(for: modelId ?? "", provider: provider) ?? providerFamilyKey(provider)
+}
+
 /// Hand mirror of desktop `chatStopModes.ts`. iOS cannot import the TS table,
 /// so the two stay in step by this struct plus `testWorkChatStopCapabilityMirrorsDesktopStopMatrix`.
 struct WorkChatStopCapability: Equatable {

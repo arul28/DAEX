@@ -224,6 +224,18 @@ struct WorkModelPickerSheet: View {
     scopedFreeGroups = freeGroups(scopedMain: scoped)
   }
 
+  /// Another machine's list: back to unloaded, so the new machine's loader
+  /// (the primary machine's cache too) starts from nothing, and none of the
+  /// old machine's rows or sub-provider tab stays on screen meanwhile.
+  @MainActor
+  private func resetHostGroupsForNewMachine() {
+    rawCatalogGroups = nil
+    scopedCatalogGroups = nil
+    scopedFreeGroups = freeGroups(scopedMain: [])
+    selectedProviderTabKey = nil
+    machineCatalogError = nil
+  }
+
   /// Re-scope in place when a scoping input changes without the host catalog changing.
   @MainActor
   private func rescopeCatalog() {
@@ -531,7 +543,7 @@ struct WorkModelPickerSheet: View {
     .task(id: "\(currentModelId)\u{0}\(currentProvider)\u{0}\(cloudCatalog.map { "\($0.version ?? "")/\($0.providers.count)" } ?? "")\u{0}\(catalogMachineKey)") {
       // Another machine now (the CTO's home moved): its list replaces the old one's, never joins it.
       if loadedCatalogMachineKey != catalogMachineKey {
-        if loadedCatalogMachineKey != nil { setHostGroups([]) }
+        if loadedCatalogMachineKey != nil { resetHostGroupsForNewMachine() }
         loadedCatalogMachineKey = catalogMachineKey
       }
       await loadLiveCatalog()

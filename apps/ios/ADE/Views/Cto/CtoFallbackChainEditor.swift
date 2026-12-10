@@ -269,7 +269,7 @@ struct CtoFallbackChainEditor: View {
   private func refusal(for option: WorkModelOption) -> String? {
     let name = ctoChainModelName(option.id)
     if workModelIdsEquivalent(option.id, topModelId) {
-      guard let provider = ProviderAccountProvider(rawValue: providerFamilyKey(option.provider)) else {
+      guard let provider = ProviderAccountProvider(rawValue: ctoRuntimeProvider(for: option)) else {
         return "\(name) is the CTO's own model. The chain holds only the models after it."
       }
       if ownModelOnOtherAccount(option) != nil { return nil }
@@ -290,7 +290,7 @@ struct CtoFallbackChainEditor: View {
   /// The first usable account of the CTO's own model's provider that is not
   /// the account the CTO runs it on, nor one a step of that model already names.
   private func ownModelOnOtherAccount(_ option: WorkModelOption) -> ProviderAccount? {
-    let usable = (accounts[providerFamilyKey(option.provider)] ?? []).filter(\.canTakeChats)
+    let usable = (accounts[ctoRuntimeProvider(for: option)] ?? []).filter(\.canTakeChats)
     let ownAccountId = mainAccountId ?? usable.first(where: \.isDefault)?.id
     return usable.first { account in
       account.id != ownAccountId
@@ -333,11 +333,16 @@ struct CtoFallbackChainEditor: View {
           Section { CtoFallbackChainStatus(view: view, accent: accent) }
         }
 
-        stepsSection
-        endSection
-        if let supported = view.supportedTriggers {
-          triggersSection(supported)
+        // While a save runs the draft is fixed: an edit now would be lost
+        // when the save closes the editor. A refusal leaves it to edit again.
+        Group {
+          stepsSection
+          endSection
+          if let supported = view.supportedTriggers {
+            triggersSection(supported)
+          }
         }
+        .disabled(saving)
       }
       .listStyle(.insetGrouped)
       .scrollContentBackground(.hidden)
@@ -368,10 +373,11 @@ struct CtoFallbackChainEditor: View {
           lanes: [],
           commandScope: .project,
           isBusy: false,
-          modelFilter: { allowedProviders.contains(providerFamilyKey($0.provider)) },
+          // By the runtime the model runs on, as the host checks a step.
+          modelFilter: { allowedProviders.contains(ctoRuntimeProvider(for: $0)) },
           cloudCatalog: ctoFixtureModelCatalog(isFixture: isFixture),
           catalogMachine: ctoModelCatalogMachine(),
-          onSelect: { option, reasoning, _, _ in
+          onSelect: { option, reasoning, runtime, _ in
             // One pick adds one backup; the picker closes either way.
             adding = false
             guard rows.count < fallbackChainMaxSteps else { return }
@@ -381,7 +387,8 @@ struct CtoFallbackChainEditor: View {
               return
             }
             let effort = nonEmptyTrimmed(reasoning)
-            var step = AgentChatFallbackStep(modelId: option.id, provider: providerFamilyKey(option.provider), reasoningEffort: effort)
+            let stepProvider = nonEmptyTrimmed(runtime).map(providerFamilyKey) ?? ctoRuntimeProvider(for: option)
+            var step = AgentChatFallbackStep(modelId: option.id, provider: stepProvider, reasoningEffort: effort)
             // The CTO's own model goes in on another account (the row's menu changes it).
             if workModelIdsEquivalent(option.id, topModelId), let account = ownModelOnOtherAccount(option) {
               step.account = .account(instanceId: account.id)
@@ -406,6 +413,8 @@ struct CtoFallbackChainEditor: View {
       }
       .onMove { from, to in rows.move(fromOffsets: from, toOffset: to) }
       .onDelete { offsets in rows.remove(atOffsets: offsets) }
+      .moveDisabled(saving)
+      .deleteDisabled(saving)
 
       if rows.count < fallbackChainMaxSteps {
         Button { adding = true } label: {
@@ -540,6 +549,13 @@ struct CtoFallbackChainEditor: View {
     let ownAccountId = ownModel ? (mainAccountId ?? defaultId) : nil
     let defaultIsOwn = ownModel && (ownAccountId == nil || ownAccountId == defaultId)
     let pickable = usable.filter { $0.id != ownAccountId }
+    // The host refuses a step that repeats another's model and account rule:
+    // such a choice shows greyed, naming the backup that has it.
+    let takenBy = { (rule: AgentChatFallbackAccountRule?) -> Int? in
+      guard rule != step.account else { return nil }
+      return rows.firstIndex { $0.id != row.id && workModelIdsEquivalent($0.step.modelId, step.modelId) && $0.step.account == rule }
+        .map { $0 + 1 }
+    }
     return ADEMenu {
       if !tiers.isEmpty {
         ADEMenu {
@@ -551,14 +567,17 @@ struct CtoFallbackChainEditor: View {
           Label("Effort", systemImage: "brain")
         }
       }
-      if takesAccount && (usable.count >= 2 || step.account != nil) {
+      // Also with one usable account that is not the default: with the default
+      // signed out, it is the only account this backup can run on.
+      if takesAccount && (usable.count >= 2 || step.account != nil || usable.contains { !$0.isDefault }) {
         ADEMenu {
           if !defaultIsOwn {
-            accountButton(row: row, rule: nil, title: "Default account", checked: step.account == nil)
+            accountButton(row: row, rule: nil, title: "Default account", checked: step.account == nil, takenBy: takenBy(nil))
           }
-          accountButton(row: row, rule: .mostRoom, title: "Most room left", checked: step.account == .mostRoom)
+          accountButton(row: row, rule: .mostRoom, title: "Most room left", checked: step.account == .mostRoom, takenBy: takenBy(.mostRoom))
           ForEach(pickable) { account in
-            accountButton(row: row, rule: .account(instanceId: account.id), title: account.displayName, checked: step.account == .account(instanceId: account.id))
+            let rule = AgentChatFallbackAccountRule.account(instanceId: account.id)
+            accountButton(row: row, rule: rule, title: account.displayName, checked: step.account == rule, takenBy: takenBy(rule))
           }
         } label: {
           Label("Account", systemImage: "person.crop.circle")
@@ -589,7 +608,7 @@ struct CtoFallbackChainEditor: View {
     }
   }
 
-  private func accountButton(row: DraftStep, rule: AgentChatFallbackAccountRule?, title: String, checked: Bool) -> some View {
+  private func accountButton(row: DraftStep, rule: AgentChatFallbackAccountRule?, title: String, checked: Bool, takenBy: Int? = nil) -> some View {
     Button {
       update(row) { step in
         step.account = rule
@@ -597,8 +616,16 @@ struct CtoFallbackChainEditor: View {
         if case .account = rule { step.accountLabel = title } else { step.accountLabel = nil }
       }
     } label: {
-      if checked { Label(title, systemImage: "checkmark") } else { Text(title) }
+      if checked {
+        Label(title, systemImage: "checkmark")
+      } else if let takenBy {
+        Text(title)
+        Text("Backup \(takenBy) uses it")
+      } else {
+        Text(title)
+      }
     }
+    .disabled(takenBy != nil)
   }
 
   private func update(_ row: DraftStep, _ change: (inout AgentChatFallbackStep) -> Void) {
