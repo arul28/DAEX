@@ -3,6 +3,7 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import type { LaneShareGivenEntry } from "../../../shared/types/laneShare";
 import { laneShareDisplayName } from "../../../shared/laneShareRights";
 import { logRendererDebugEvent } from "../../lib/debugLog";
+import { useAccountStatus } from "../../lib/account";
 
 /**
  * Who the Add field suggests: people this account shared with before (any
@@ -21,15 +22,19 @@ const COLLABORATORS_TTL_MS = 10 * 60_000;
 const MAX_SHOWN = 6;
 
 type Recent = { email: string; label: string | null; at: number };
-let recentCache: { at: number; people: Recent[] } | null = null;
-let recentLoad: Promise<Recent[]> | null = null;
+/** Per account: people one account shared with never show to another signed in after it. */
+let recentCache: { account: string; at: number; people: Recent[] } | null = null;
+let recentLoad: { account: string; token: symbol; load: Promise<Recent[]> } | null = null;
 const collaboratorCache = new Map<string, { at: number; people: Array<{ id: string; login: string; avatarUrl: string | null }> }>();
 const collaboratorLoads = new Map<string, Promise<Array<{ id: string; login: string; avatarUrl: string | null }>>>();
 
-async function loadRecent(): Promise<Recent[]> {
-  if (recentCache && Date.now() - recentCache.at < RECENT_TTL_MS) return recentCache.people;
-  if (recentLoad) return recentLoad;
-  recentLoad = (async () => {
+const cachedRecent = (account: string): Recent[] => (recentCache?.account === account ? recentCache.people : []);
+
+async function loadRecent(account: string): Promise<Recent[]> {
+  if (recentCache?.account === account && Date.now() - recentCache.at < RECENT_TTL_MS) return recentCache.people;
+  if (recentLoad?.account === account) return recentLoad.load;
+  const token = Symbol("recent");
+  const load = (async () => {
     try {
       const given = await window.ade.laneShareGuest.listGiven();
       const byEmail = new Map<string, Recent>();
@@ -41,16 +46,17 @@ async function loadRecent(): Promise<Recent[]> {
         if (!known || known.at < at) byEmail.set(email, { email, label: laneShareDisplayName(entry.receiverLabel ?? null) ?? known?.label ?? null, at });
       }
       const people = [...byEmail.values()].sort((a, b) => b.at - a.at);
-      recentCache = { at: Date.now(), people };
+      recentCache = { account, at: Date.now(), people };
       return people;
     } catch (error) {
       logRendererDebugEvent("lane_share.recent_people_failed", { error: error instanceof Error ? error.message : String(error) });
-      return recentCache?.people ?? [];
+      return cachedRecent(account);
     } finally {
-      recentLoad = null;
+      if (recentLoad?.account === account && recentLoad.token === token) recentLoad = null;
     }
   })();
-  return recentLoad;
+  recentLoad = { account, token, load };
+  return load;
 }
 
 async function loadCollaborators(pin: OpenProjectBinding): Promise<Array<{ id: string; login: string; avatarUrl: string | null }>> {
@@ -88,18 +94,22 @@ export function useLaneSharePeopleSuggestions(args: {
   /** People who already have access: never suggested. */
   exclude: readonly LaneShareGivenEntry[];
 }): LaneShareSuggestion[] {
-  const [recent, setRecent] = React.useState<Recent[]>(() => recentCache?.people ?? []);
+  const { status: accountStatus } = useAccountStatus();
+  const account = accountStatus.signedIn ? accountStatus.userId : null;
+  const [recent, setRecent] = React.useState<Recent[]>(() => (account ? cachedRecent(account) : []));
   const [collaborators, setCollaborators] = React.useState<Array<{ id: string; login: string; avatarUrl: string | null }>>(
     () => (args.pin ? collaboratorCache.get(args.pin.key)?.people ?? [] : []),
   );
   const pinKey = args.pin?.key ?? null;
   React.useEffect(() => {
     let live = true;
-    void loadRecent().then((people) => { if (live) setRecent(people); });
+    // Another account signed in: the last one's people go at once.
+    setRecent(account ? cachedRecent(account) : []);
+    if (account) void loadRecent(account).then((people) => { if (live) setRecent(people); });
     if (args.pin) void loadCollaborators(args.pin).then((people) => { if (live) setCollaborators(people); });
     return () => { live = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pinKey]);
+  }, [pinKey, account]);
 
   const { query, exclude } = args;
   return React.useMemo(() => {

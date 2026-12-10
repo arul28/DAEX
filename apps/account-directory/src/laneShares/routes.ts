@@ -57,7 +57,7 @@ import {
   handleGrantWake,
   isLaneShareLinkPath,
   laneShareLinkMethods,
-  moveLaneShareLinks,
+  laneShareLinkMoveStatements,
   routeLaneShareLinkRequest,
   type LaneShareLinkOptions,
 } from "./links";
@@ -278,8 +278,11 @@ async function handleReceived(env: LaneShareEnv, userId: string, now: number): P
     select 1 as found from lane_shares
     where receiver_email >= '${GITHUB_RECEIVER_PREFIX}' and receiver_email < 'github;' and state = 'pending' and invite_expires_at > ? limit 1
   `).bind(now).first<{ found: number }>();
+  let githubUnavailable = false;
   if (anyGithub && lookup !== "over_budget") {
     const profile = await budgetedClerkProfile(env, userId, now);
+    // No profile read: GitHub-bound invites can't be matched, so the list says so rather than looking empty.
+    githubUnavailable = profile === null || profile === "over_budget";
     const ids = profile && profile !== "over_budget" ? profile.githubIds.slice(0, MAX_EMAILS_PER_LOOKUP) : [];
     if (ids.length) {
       const pending = await env.DB.prepare(`
@@ -293,7 +296,7 @@ async function handleReceived(env: LaneShareEnv, userId: string, now: number): P
       }
     }
   }
-  const response: LaneShareReceivedResponse = { grants, pendingInvitesUnavailable: account === null };
+  const response: LaneShareReceivedResponse = { grants, pendingInvitesUnavailable: account === null || githubUnavailable };
   return json(response);
 }
 
@@ -467,11 +470,14 @@ async function handleMove(request: Request, env: LaneShareEnv, userId: string, i
   const state = effectiveState(row, now);
   if (state !== "pending" && state !== "active") return shareClosed();
   await settleLane(env, userId, row.lane_id, now);
-  const result = await env.DB.prepare(`
-    update lane_shares set machine_key = ?, updated_at = ?, version = version + 1
-    where giver_user_id = ? and lane_id = ? and state in ${LIVE_STATES} and machine_key <> ?
-  `).bind(machineKey, now, userId, row.lane_id, machineKey).run();
-  await moveLaneShareLinks(env, userId, row.lane_id, machineKey, now);
+  // One batch: the lane's grants, links and requests never point at two machines.
+  const [result] = await env.DB.batch([
+    env.DB.prepare(`
+      update lane_shares set machine_key = ?, updated_at = ?, version = version + 1
+      where giver_user_id = ? and lane_id = ? and state in ${LIVE_STATES} and machine_key <> ?
+    `).bind(machineKey, now, userId, row.lane_id, machineKey),
+    ...laneShareLinkMoveStatements(env, userId, row.lane_id, machineKey, now),
+  ]);
   logLaneShare({ event: "lane_share.moved", userId, grantId: id });
   return json({ grant: giverView(await reload(env, id), now), moved: result.meta?.changes ?? 0 });
 }

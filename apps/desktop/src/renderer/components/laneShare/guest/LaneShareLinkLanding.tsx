@@ -24,6 +24,8 @@ type State =
   | { kind: "visit"; visit: LaneShareLinkVisitResponse };
 
 const NOTE_MAX = 280;
+/** How often a waiting ask is read again, to open the lane on approve or show a no. */
+const ASKED_REFRESH_MS = 15_000;
 
 export function LaneShareLinkLanding({ token }: { token: string }) {
   const navigate = useNavigate();
@@ -48,6 +50,37 @@ export function LaneShareLinkLanding({ token }: { token: string }) {
     );
     return () => { live = false; };
   }, [token]);
+
+  // While the ask waits: read the link again (every 15 s and when the window
+  // comes back), so an approve opens the lane and a no is said here.
+  const askedId = asked?.id ?? null;
+  React.useEffect(() => {
+    if (!askedId) return;
+    let live = true;
+    const check = () => {
+      void window.ade.laneShareGuest.openLink({ token }).then((visit) => {
+        if (!live) return;
+        if (visit.grantId) {
+          setState({ kind: "visit", visit });
+          return;
+        }
+        const request = visit.request;
+        if (request?.id === askedId && request.state === "pending") return;
+        setAsked(null);
+        if (request?.id === askedId && request.state === "denied") {
+          setProblem({ code: "denied", message: `${visit.giverLabel ?? "The owner"} said no for now. You can ask again tomorrow.` });
+        }
+        setState({ kind: "visit", visit });
+      }, () => undefined);
+    };
+    const timer = window.setInterval(check, ASKED_REFRESH_MS);
+    window.addEventListener("focus", check);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", check);
+    };
+  }, [askedId, token]);
 
   const openGrant = React.useCallback((grantId: string) => {
     openLaneShareTab(grantId);

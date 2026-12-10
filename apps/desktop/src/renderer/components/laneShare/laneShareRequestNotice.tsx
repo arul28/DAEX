@@ -11,7 +11,8 @@ import { laneShareRequester, laneShareRoleLabel, laneShareRoleOf } from "./laneS
  * a guest asks for more access, or asks to wake a sleeping cloud computer.
  * It stays until answered or closed (a request waits for a person). Review
  * opens the lane's Share panel; Deny answers from the toast. Approve is in
- * the panel, where the role is picked.
+ * the panel, where the role is picked; a wake has no role, so Wake it
+ * answers from the toast (its lane may be on the computer that is asleep).
  */
 
 function askText(request: LaneShareGiverRequestView): string {
@@ -24,6 +25,24 @@ function askText(request: LaneShareGiverRequestView): string {
 function showRequestNotice(request: LaneShareGiverRequestView, listKey: string, pin: OpenProjectBinding | null): void {
   const who = laneShareRequester(request);
   const id = `lane-share-request:${request.id}`;
+  const answer = (approve: boolean) => {
+    if (!pin) return;
+    const call = approve
+      ? window.ade.laneShare.approveRequest({ requestId: request.id }, pin)
+      : window.ade.laneShare.denyRequest({ requestId: request.id }, pin);
+    void call.then(
+      () => {
+        forgetLaneShareRequest(listKey, request.id);
+        dismissToast(id);
+      },
+      (error: unknown) => showToast({
+        tone: "error",
+        title: approve ? "Couldn't wake it" : "Couldn't deny the request",
+        message: laneShareProblem(error, { pin }).message,
+        report: false,
+      }),
+    );
+  };
   showToast({
     id,
     tone: "info",
@@ -33,31 +52,20 @@ function showRequestNotice(request: LaneShareGiverRequestView, listKey: string, 
     replayMask: { title: true, message: true },
     durationMs: 0,
     actions: [
-      {
-        label: "Review",
-        onClick: () => openLaneShareSheet({
-          listKey,
-          laneId: request.laneId,
-          laneName: request.laneLabel?.trim() || "this lane",
-          pin,
-          machineName: pin?.kind === "remote" ? pin.runtimeName : null,
-        }),
-      },
-      {
-        label: "Deny",
-        variant: "secondary",
-        keepOpen: true,
-        onClick: () => {
-          if (!pin) return;
-          void window.ade.laneShare.denyRequest({ requestId: request.id }, pin).then(
-            () => {
-              forgetLaneShareRequest(listKey, request.id);
-              dismissToast(id);
-            },
-            (error: unknown) => showToast({ tone: "error", title: "Couldn't deny the request", message: laneShareProblem(error, { pin }).message, report: false }),
-          );
-        },
-      },
+      request.kind === "wake"
+        // A wake has no role to pick, and its lane is often on the computer that is asleep: answer here.
+        ? { label: "Wake it", keepOpen: true, onClick: () => answer(true) }
+        : {
+            label: "Review",
+            onClick: () => openLaneShareSheet({
+              listKey,
+              laneId: request.laneId,
+              laneName: request.laneLabel?.trim() || "this lane",
+              pin,
+              machineName: pin?.kind === "remote" ? pin.runtimeName : null,
+            }),
+          },
+      { label: "Deny", variant: "secondary", keepOpen: true, onClick: () => answer(false) },
     ],
   });
 }

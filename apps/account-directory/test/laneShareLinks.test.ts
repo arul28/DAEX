@@ -210,5 +210,14 @@ describe("guest wakes", () => {
     clock = NOW + 60 * 60_000;
     const capped = await (await send(KNOCKER, "POST", `/lane-shares/${grantId}/wake`)).json() as LaneShareWakeResponse;
     expect([capped.outcome, capped.minutesLeftToday, wakes]).toEqual(["asked", 0, ["ins_1"]]);
+
+    // The lane's computer is the one asleep: the owner's laptop lists the ask and wakes it; a stranger machine can't.
+    const onLaptop = await (await send(GIVER, "GET", `/lane-shares/requests?machineKey=${LAPTOP}`)).json() as LaneShareRequestsResponse;
+    const wakeAsk = onLaptop.requests.find((request) => request.kind === "wake")!;
+    expect(wakeAsk.machineKey).toBe(MACHINE);
+    const stranger = await send(GIVER, "POST", `/lane-shares/requests/${wakeAsk.id}/approve`, { machineKey: "f".repeat(32) });
+    expect([stranger.status, wakes]).toEqual([400, ["ins_1"]]);
+    const approved = await (await send(GIVER, "POST", `/lane-shares/requests/${wakeAsk.id}/approve`, { machineKey: LAPTOP })).json() as { wake: string };
+    expect([approved.wake, wakes]).toEqual(["woken", ["ins_1", "ins_1"]]);
   });
 });

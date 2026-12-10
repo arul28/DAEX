@@ -117,13 +117,27 @@ export async function stopSharingLaneWithAll(args: {
 
 /** How long Remove can be undone before the share stops. */
 export const LANE_SHARE_UNDO_MS = 6_000;
-const pendingRemovals = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingRemovals = new Map<string, { timer: ReturnType<typeof setTimeout>; revoke: () => void }>();
+
+/**
+ * The window closes or reloads inside an Undo window: the owner already saw
+ * the person go, so the revoke is sent now (the main process finishes it).
+ */
+function flushPendingRemovals(): void {
+  for (const [grantId, pending] of [...pendingRemovals]) {
+    clearTimeout(pending.timer);
+    pendingRemovals.delete(grantId);
+    pending.revoke();
+  }
+}
+let flushOnPageHide = false;
 
 /**
  * Remove with Undo: the person leaves the list now, and the share stops when
  * the 6 seconds pass without an Undo. The guest keeps access during those
  * seconds; nothing is told to the directory until then. The timer is the
- * window's, so closing the popover does not cancel it.
+ * window's, so closing the popover does not cancel it, and a window that
+ * closes or reloads first sends the revoke on its way out (`pagehide`).
  */
 export function removeLaneShareWithUndo(args: {
   entry: Pick<LaneShareGivenEntry, "grantId" | "receiverEmail">;
@@ -135,11 +149,18 @@ export function removeLaneShareWithUndo(args: {
   if (pendingRemovals.has(entry.grantId)) return;
   markLaneShareRemoving(entry.grantId, true);
   const toastId = `lane-share-remove-${entry.grantId}`;
+  const revoke = () => {
+    void revokeLaneShares([entry], args.pin, args.listKey).finally(() => markLaneShareRemoving(entry.grantId, false));
+  };
   const timer = setTimeout(() => {
     pendingRemovals.delete(entry.grantId);
-    void revokeLaneShares([entry], args.pin, args.listKey).finally(() => markLaneShareRemoving(entry.grantId, false));
+    revoke();
   }, LANE_SHARE_UNDO_MS);
-  pendingRemovals.set(entry.grantId, timer);
+  pendingRemovals.set(entry.grantId, { timer, revoke });
+  if (!flushOnPageHide) {
+    flushOnPageHide = true;
+    window.addEventListener("pagehide", flushPendingRemovals);
+  }
   showToast({
     id: toastId,
     tone: "info",
@@ -154,7 +175,7 @@ export function removeLaneShareWithUndo(args: {
 export function undoLaneShareRemoval(grantId: string): void {
   const pending = pendingRemovals.get(grantId);
   if (!pending) return;
-  clearTimeout(pending);
+  clearTimeout(pending.timer);
   pendingRemovals.delete(grantId);
   markLaneShareRemoving(grantId, false);
   dismissToast(`lane-share-remove-${grantId}`);

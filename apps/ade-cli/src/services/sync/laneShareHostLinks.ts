@@ -70,6 +70,12 @@ export type LaneShareHostLinksDeps = {
   cliTyping: LaneShareCliTyping;
   /** The person's saved default privacy for a new share. */
   defaultPrivacy: () => LaneShareRights["privacy"];
+  /**
+   * The model a preset that starts chats (Collaborate) allows: this
+   * computer's default model when usable, else its first usable one. [] when
+   * none is, and the guest then cannot start chats until the owner picks one.
+   */
+  defaultModels?: () => Promise<string[]>;
   applyRights: (grantId: string) => void;
   refresh: () => void;
   onEvent?: (event: LaneShareEvent) => void;
@@ -132,10 +138,17 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
   let stopped = false;
 
   /** Rights of a preset as this machine enforces them, with the owner's default privacy. */
-  const presetRights = (preset: LaneSharePresetName, endsAt: number | null | undefined): LaneShareRights => {
+  const presetRights = async (preset: LaneSharePresetName, endsAt: number | null | undefined): Promise<LaneShareRights> => {
     const base = laneSharePresetRights(preset);
+    const models = base.run.startChats && base.run.models.length === 0 && deps.defaultModels
+      ? await deps.defaultModels().catch((error: unknown) => {
+          deps.logger?.warn("lane_share.default_models_failed", { error: error instanceof Error ? error.message : String(error) });
+          return [];
+        })
+      : base.run.models;
     const rights: LaneShareRights = {
       ...base,
+      run: { ...base.run, models: [...models] },
       privacy: deps.defaultPrivacy(),
       limits: { ...base.limits, ...(endsAt !== undefined ? { endsAt } : {}) },
     };
@@ -171,7 +184,9 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
     const requests = await ownRequests();
     const fresh = requests.filter((request) => !announced.has(request.id));
     for (const request of requests) {
-      knownLanes.add(request.laneId);
+      // Another computer's wake ask (its lane's computer is asleep) is
+      // announced and answered here, but does not set this computer's pace.
+      if (deps.store.laneState(request.laneId) !== "missing") knownLanes.add(request.laneId);
       announced.add(request.id);
     }
     const announce = fresh.filter((request) => deps.now() - request.createdAt < ANNOUNCE_WINDOW_MS);
@@ -264,7 +279,7 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
       if (endsAt === undefined) throw fail("invalid_args", "The end date must be in the future.");
       const repoKey = deps.getRepoKey();
       if (!repoKey) throw fail("no_repo_key", "This project can't be shared: it needs a Git remote.");
-      const rights = presetRights(preset, endsAt);
+      const rights = await presetRights(preset, endsAt);
       const risk = laneShareRiskLevel(rights);
       const body = asRecord(await deps.request("POST", "/lane-shares/links", {
         kind,
@@ -293,9 +308,13 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
       requirePerson(caller, fail);
       const linkId = typeof args.linkId === "string" && LINK_ID.test(args.linkId) ? args.linkId : null;
       if (!linkId) throw fail("invalid_args", "That link id is not valid.");
-      deps.store.deleteLinkRights(linkId);
+      // The directory first: a failed revoke leaves the link claimable, and
+      // its claim still finds the rights here. A link already claimed keeps
+      // them too, for the grant it made (`adoptLinkRights`).
       const body = asRecord(await deps.request("POST", `/lane-shares/links/${encodeURIComponent(linkId)}/revoke`));
-      return { link: linkOf(body.link) };
+      const link = linkOf(body.link);
+      if (!link?.claimedAt) deps.store.deleteLinkRights(linkId);
+      return { link };
     },
 
     /** Open requests for this computer's lanes, or for one lane (`laneId`). */
@@ -308,9 +327,10 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
     /**
      * Approve a request. A join stores the rights (given, or the asked
      * preset's) for the new grant; an upgrade changes the guest's rights here
-     * first, then the directory's label; a wake asks the cloud to wake this
-     * lane's computer (it is asleep, so the call comes from another device
-     * only through the directory; here it is a no-op answer).
+     * first (and back again when the directory refuses), then the
+     * directory's label; a wake asks the cloud to wake the lane's computer.
+     * Its lane is often on another computer of the owner (the one asleep):
+     * the directory lists wake asks to every one of them, and any may answer.
      */
     async approveRequest(
       args: { requestId: unknown; rights?: unknown; preset?: unknown; endsAt?: unknown; confirmHighRisk?: unknown },
@@ -340,9 +360,9 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
       }
       const asked = args.rights !== undefined && args.rights !== null
         ? parseLaneShareRights(args.rights)
-        : (() => {
+        : await (async () => {
             const preset = cleanPreset(args.preset, request.wantedPreset ?? "watch", fail);
-            const next = presetRights(preset, endsAt === undefined ? current?.rights.limits.endsAt ?? null : endsAt);
+            const next = await presetRights(preset, endsAt === undefined ? current?.rights.limits.endsAt ?? null : endsAt);
             // An upgrade keeps the guest's privacy switches.
             return current ? { ...next, privacy: current.rights.privacy } : next;
           })();
@@ -354,12 +374,23 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
         deps.store.updateRights(current.grantId, rights);
         deps.applyRights(current.grantId);
       }
-      const body = asRecord(await deps.request("POST", `/lane-shares/requests/${requestId}/approve`, {
-        machineKey: machineKey(),
-        preset: laneSharePresetLabel(rights),
-        risk: risk.level,
-        ...(endsAt !== undefined ? { endsAt } : {}),
-      }));
+      let body: Record<string, unknown>;
+      try {
+        body = asRecord(await deps.request("POST", `/lane-shares/requests/${requestId}/approve`, {
+          machineKey: machineKey(),
+          preset: laneSharePresetLabel(rights),
+          risk: risk.level,
+          ...(endsAt !== undefined ? { endsAt } : {}),
+        }));
+      } catch (error) {
+        // Not approved (answered elsewhere, expired, offline): the guest goes back to what they had.
+        if (request.kind === "upgrade" && current) {
+          deps.store.updateRights(current.grantId, current.rights);
+          deps.applyRights(current.grantId);
+          deps.logger?.warn("lane_share.upgrade_rolled_back", { code: (error as { code?: unknown })?.code ?? null });
+        }
+        throw error;
+      }
       const grant = asRecord(body.grant);
       const grantId = typeof grant.id === "string" ? grant.id : null;
       if (request.kind === "join") {

@@ -94,6 +94,9 @@ export function LaneShareGuestWelcome({
  * Ask the owner for a bigger role. Hidden at Collaborate (nothing bigger to
  * ask for here; a custom share asks for Collaborate).
  */
+/** How often a waiting ask for more access is read again. */
+const ASKED_REFRESH_MS = 30_000;
+
 export function LaneShareAskForMore({
   entry,
   rights,
@@ -110,21 +113,29 @@ export function LaneShareAskForMore({
   const [busy, setBusy] = React.useState(false);
   const [problem, setProblem] = React.useState<string | null>(null);
 
-  // An upgrade already waiting for the owner shows as asked.
+  // An upgrade waiting for the owner shows as asked. While one waits it is
+  // read again (and when the access changes), so the chip goes once the
+  // owner answers, yes or no.
+  const waiting = asked !== null;
   React.useEffect(() => {
     let alive = true;
-    void window.ade.laneShareGuest.myRequests().then((requests) => {
-      if (!alive) return;
-      const open = requests.find((request) => request.grantId === entry.grantId && request.kind === "upgrade" && request.state === "pending");
-      if (open) {
-        const wanted = laneShareRoleOf(open.wantedPreset);
-        setAsked({ role: wanted === "custom" ? "collaborate" : wanted });
-      }
-    }).catch((error) => {
-      logRendererDebugEvent("lane_share.guest_my_requests_failed", { error: error instanceof Error ? error.message : String(error) });
-    });
-    return () => { alive = false; };
-  }, [entry.grantId]);
+    const check = () => {
+      void window.ade.laneShareGuest.myRequests().then((requests) => {
+        if (!alive) return;
+        const open = requests.find((request) => request.grantId === entry.grantId && request.kind === "upgrade" && request.state === "pending");
+        const wanted = open ? laneShareRoleOf(open.wantedPreset) : null;
+        setAsked(wanted ? { role: wanted === "custom" ? "collaborate" : wanted } : null);
+      }).catch((error) => {
+        logRendererDebugEvent("lane_share.guest_my_requests_failed", { error: error instanceof Error ? error.message : String(error) });
+      });
+    };
+    check();
+    const timer = waiting ? window.setInterval(check, ASKED_REFRESH_MS) : null;
+    return () => {
+      alive = false;
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [entry.grantId, entry.preset, waiting]);
 
   if (above.length === 0) return null;
   if (asked) {

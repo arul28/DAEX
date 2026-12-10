@@ -35436,6 +35436,16 @@ async function runServe(
       requestAccountMachinePublish: () =>
         accountMachinePublisher?.requestPublishAfterCurrentAttempt(),
       projectCatalogProvider: machineProjectCatalogProvider,
+      // The phone's Approve on a lane share request reaches the project it has
+      // open; the request's own project answers it (only projects already open).
+      otherLaneShareServices: async () => {
+        const services = [];
+        for (const scope of scopeRegistry.listReady()) {
+          const service = scope.runtime.syncService?.getLaneShareService?.() ?? null;
+          if (service) services.push(service);
+        }
+        return services;
+      },
       // All-projects chat roster (mobile hub). Closes over `scopeRegistry`,
       // which is assigned by this very `new ProjectScopeRegistry(...)` call —
       // safe because `buildSnapshot` only runs later (on `roster_subscribe`),

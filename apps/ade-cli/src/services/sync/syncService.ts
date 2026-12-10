@@ -119,7 +119,7 @@ import {
   type AccountAttestationConfig,
 } from "../account/sharedAccountAuthService";
 import { createLaneShareGrantService } from "./laneShareGrantService";
-import { createLaneShareAgentRate, createLaneShareHostService } from "./laneShareHostService";
+import { createLaneShareAgentRate, createLaneShareHostService, type LaneShareHostService } from "./laneShareHostService";
 import { createLaneShareMoveService } from "./laneShareMoveService";
 import { createLaneShareRightsStore } from "../../../../desktop/src/main/services/lanes/laneShareRightsStore";
 import { ACCOUNT_SCOPE_ALL, accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
@@ -280,6 +280,12 @@ type SyncServiceArgs = {
   onLaneShareEvent?: (event: LaneShareHostEvent) => void;
   /** A new request (join, more access, wake) for a lane this machine holds: the phone's push. */
   notifyLaneShareRequest?: (request: LaneShareGiverRequestView) => void;
+  /**
+   * The lane sharing of this brain's other open projects. The phone's
+   * Approve on a request push reaches the project the phone has open; a
+   * request for another project's lane is answered there.
+   */
+  otherLaneShareServices?: () => Promise<LaneShareHostService[]>;
   rosterProvider?: SyncRosterProvider;
   foreignChatProvider?: SyncForeignChatTranscriptResolver;
   remoteCommandExecutor?: SyncHostRemoteCommandExecutor;
@@ -772,6 +778,24 @@ export function createSyncService(args: SyncServiceArgs) {
       if (!settings) throw new Error("Account settings are not available on this runtime.");
       return settings.get(ACCOUNT_SCOPE_ALL, LANE_SHARE_DEFAULT_RIGHTS_KEY);
     },
+    // The desktop's Share popover picks the same one (`useLaneShareDefaultModels`).
+    defaultModels: async () => {
+      const catalog = await args.agentChatService?.getModelCatalog();
+      let first: string | null = null;
+      for (const group of catalog?.groups ?? []) {
+        for (const provider of group.providers ?? []) {
+          for (const subsection of provider.subsections ?? []) {
+            for (const model of subsection.models ?? []) {
+              const id = model.isAvailable ? model.id?.trim() : "";
+              if (!id) continue;
+              if (model.isDefault) return [id];
+              first ??= id;
+            }
+          }
+        }
+      }
+      return first ? [first] : [];
+    },
     logger: args.logger,
   });
   // Moving a chat to the other person of a share (plan Part C). Uses this
@@ -1151,6 +1175,7 @@ export function createSyncService(args: SyncServiceArgs) {
     cloudActions: args.cloudActions,
     cloudPhoneActions: args.cloudPhoneActions,
     laneShareService,
+    otherLaneShareServices: args.otherLaneShareServices,
     cloudAgentsService: args.cloudAgentsService,
     personalChatScope: args.personalChatScope,
     pushPublisherService: args.pushPublisherService,
@@ -2648,6 +2673,7 @@ export function createSyncService(args: SyncServiceArgs) {
       appControlSyncStream?.dispose();
       // Temp bundles of unfinished moves go with the runtime.
       laneShareMoves.dispose();
+      laneShareService.dispose();
       await syncPeerService.dispose();
     },
   };

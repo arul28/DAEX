@@ -734,6 +734,8 @@ type SyncRemoteCommandServiceArgs = {
    * the phone's share sheet and Settings › Sharing. Null: no sync service.
    */
   laneShareService?: LaneShareHostService | null;
+  /** The lane sharing of the brain's other open projects (`SyncServiceArgs.otherLaneShareServices`). */
+  otherLaneShareServices?: () => Promise<LaneShareHostService[]>;
   cloudAgentsService?: CloudAgentsService | null;
   personalChatScope?: Pick<PersonalChatScopeContract, "call" | "streamEvents">;
   ctoStateService?: ReturnType<typeof createCtoStateService> | null;
@@ -9666,13 +9668,32 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
     await laneShareCall((service) => service.revokeLink({ linkId: payload.linkId }, "person")));
   register("laneShare.listRequests", { viewerAllowed: true }, async () =>
     await laneShareCall((service) => service.listRequests()));
-  register("laneShare.approveRequest", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
-    await laneShareCall((service) => service.approveRequest({
+  register("laneShare.approveRequest", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const approve = (service: LaneShareHostService) => service.approveRequest({
       requestId: payload.requestId,
       preset: payload.preset,
       endsAt: payload.endsAt,
       confirmHighRisk: payload.confirmHighRisk,
-    }, "person")));
+    }, "person");
+    return await laneShareCall(async (service) => {
+      try {
+        return await approve(service);
+      } catch (error) {
+        // The push's Approve reaches the project the phone has open; a
+        // request for a lane of another open project is answered there.
+        if (!(error instanceof LaneShareError) || error.code !== "not_found") throw error;
+        for (const other of (await args.otherLaneShareServices?.().catch(() => [])) ?? []) {
+          if (other === service) continue;
+          try {
+            return await approve(other);
+          } catch (otherError) {
+            if (!(otherError instanceof LaneShareError) || otherError.code !== "not_found") throw otherError;
+          }
+        }
+        throw error;
+      }
+    });
+  });
   register("laneShare.denyRequest", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
     await laneShareCall((service) => service.denyRequest({ requestId: payload.requestId }, "person")));
   register("laneShare.laneSettings", { viewerAllowed: true }, async (payload) =>

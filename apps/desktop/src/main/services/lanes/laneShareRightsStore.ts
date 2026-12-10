@@ -39,8 +39,12 @@ export const LANE_SHARE_GUEST_ITEMS_TABLE = "lane_share_guest_items";
  * only authority over what the guest may do. Local only, never synced.
  */
 export const LANE_SHARE_LINK_RIGHTS_TABLE = "lane_share_link_rights";
-/** A one-use link lives a day; its row is forgotten after this. */
-export const LANE_SHARE_LINK_RIGHTS_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
+/**
+ * A one-use link lives a day, but its claim reaches this machine only when it
+ * is on: the row waits a month, so an owner away for weeks still gives the
+ * guest who claimed in time the link's rights.
+ */
+export const LANE_SHARE_LINK_RIGHTS_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** `chat`: a chat the guest created, whose settings it may change. */
 export type LaneShareGuestItemKind = "draft" | "comment" | "steer" | "turn" | "chat";
@@ -299,6 +303,7 @@ export function createLaneShareRightsStore(options: {
     /** End the share when the lane's pull request merges, or stop doing so. */
     setEndsOnPrMerge(grantId: string, on: boolean): void {
       db.run(`update ${LANE_SHARE_RIGHTS_TABLE} set ends_on_pr_merge = ?, updated_at = ? where grant_id = ?`, [on ? 1 : 0, now(), grantId]);
+      invalidate(grantId);
     },
 
     /** Shares that end when their lane's pull request merges. */
@@ -309,6 +314,7 @@ export function createLaneShareRightsStore(options: {
     /** A device of the guest connected or left: the owner's "seen" time. */
     touchSeen(grantId: string): void {
       db.run(`update ${LANE_SHARE_RIGHTS_TABLE} set last_seen_at = ? where grant_id = ?`, [now(), grantId]);
+      invalidate(grantId);
     },
 
     /** The rights a one-use link gives, stored when the owner makes it. */

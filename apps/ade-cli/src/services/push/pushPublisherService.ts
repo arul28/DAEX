@@ -339,6 +339,8 @@ type PendingAlert = {
   itemId?: string | null;
   /** UNNotificationCategory identifier binding actionable buttons on iOS. */
   category?: string | null;
+  /** APNs collapse id: the same notice from two computers shows once. */
+  collapseId?: string | null;
   /**
    * No account Activity item carries this alert (it changes no run state), so
    * it is delivered even when the same flush published Activity.
@@ -2007,6 +2009,7 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
           sessionId: alert.sessionId ?? null,
           itemId: alert.itemId ?? null,
           category: alert.category ?? null,
+          ...(alert.collapseId ? { collapseId: alert.collapseId } : {}),
           badge: badgeCount,
         });
         alertAttempts.push({
@@ -2971,6 +2974,8 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
       itemId?: string | null;
       /** A registered iOS notification category (inline buttons), e.g. a lane share request's Approve/Deny. */
       category?: string | null;
+      /** APNs collapse id, for a notice more than one computer may send. */
+      collapseId?: string | null;
     }): void {
       const sessionId = notice.sessionId?.trim() || null;
       if (disposed || (!sessionId && !notice.deepLink)) return;
@@ -2985,6 +2990,7 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
         standalone: true,
         ...(notice.itemId ? { itemId: notice.itemId } : {}),
         ...(notice.category ? { category: notice.category } : {}),
+        ...(notice.collapseId ? { collapseId: notice.collapseId } : {}),
       });
       scheduleFlush(true, false);
     },

@@ -13,8 +13,9 @@ import type { LaneSharePreset, LaneShareReceiverView, LaneShareGiverView, LaneSh
  *   POST   /lane-shares/links/:token/join      LaneShareLinkJoinResponse       anyone signed in: ask to join (knock link)
  *                                                                              or claim (one-use link)
  *   GET    /lane-shares/requests               LaneShareRequestsResponse       giver: open requests (`?machineKey=` for one
- *                                                                              machine); `?mine=1`: the caller's own asks
- *   POST   /lane-shares/requests/:id/approve   LaneShareRequestDecision        giver (from the lane's machine)
+ *                                                                              machine, plus every wake ask: its lane's
+ *                                                                              computer is asleep); `?mine=1`: the caller's own asks
+ *   POST   /lane-shares/requests/:id/approve   LaneShareRequestDecision        giver (from the lane's machine; a wake from any of theirs)
  *   POST   /lane-shares/requests/:id/deny      LaneShareRequestDecision        giver
  *   POST   /lane-shares/requests/:id/withdraw  { request: LaneShareRequestView } the requester
  *   POST   /lane-shares/:grantId/knock         { request: LaneShareRequestView } a join ask through an invite opened by

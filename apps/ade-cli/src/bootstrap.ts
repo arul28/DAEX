@@ -613,6 +613,7 @@ export type AdeRuntimeSyncOptions = {
   localDeviceIdPath?: string;
   phonePairingStateDir?: string;
   projectCatalogProvider?: Parameters<typeof createSyncService>[0]["projectCatalogProvider"];
+  otherLaneShareServices?: Parameters<typeof createSyncService>[0]["otherLaneShareServices"];
   onRemoteFileWrite?: Parameters<typeof createSyncService>[0]["onRemoteFileWrite"];
   onRemoteUse?: Parameters<typeof createSyncService>[0]["onRemoteUse"];
   rosterProvider?: Parameters<typeof createSyncService>[0]["rosterProvider"];
@@ -5646,6 +5647,7 @@ export async function createAdeRuntime(args: {
         hostDiscoveryEnabled: syncRuntimeOptions.hostDiscoveryEnabled ?? true,
         forceHostRole: syncRuntimeOptions.forceHostRole ?? false,
         projectCatalogProvider: syncRuntimeOptions.projectCatalogProvider,
+        otherLaneShareServices: syncRuntimeOptions.otherLaneShareServices,
         onRemoteFileWrite: syncRuntimeOptions.onRemoteFileWrite,
         onRemoteUse: syncRuntimeOptions.onRemoteUse,
         onLaneShareEvent: (event) => pushEvent("runtime", { type: "lane_share_event", event }),
@@ -5654,20 +5656,23 @@ export async function createAdeRuntime(args: {
         notifyLaneShareRequest: (request) => {
           const who = request.requesterLabel?.trim() || request.requesterGithubLogin?.trim() || "Someone";
           const lane = request.laneLabel?.trim() || "a lane";
+          // The phone's Approve gives the asked role, so the push names it.
+          const role = (request.wantedPreset && LANE_SHARE_PRESET_LABELS[request.wantedPreset]) || null;
           const title = request.kind === "wake"
             ? `${who} asks you to wake your cloud computer`
             : request.kind === "upgrade"
-              // The phone's Approve gives this role, so the push names it.
-              ? `${who} asks for ${(request.wantedPreset && LANE_SHARE_PRESET_LABELS[request.wantedPreset]) || "more access"}`
+              ? `${who} asks for ${role ?? "more access"}`
               : `${who} asks to join ${lane}`;
           pushPublisherForPtySignals?.handleSessionNotice({
             sessionId: null,
             dedupeKey: `lane-share-request:${request.id}`,
             title,
-            body: request.kind === "join" ? "Approve or deny it." : lane,
+            body: request.kind === "join" ? (role ? `Approve gives ${role} access.` : "Approve or deny it.") : lane,
             deepLink: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://lane-share-request/${request.id}`,
             itemId: request.id,
             category: LANE_SHARE_REQUEST_NOTIFICATION_CATEGORY,
+            // Every computer with the lane's project announces a wake ask: one notification.
+            collapseId: `lane-share-request:${request.id}`,
           });
         },
         rosterProvider: syncRuntimeOptions.rosterProvider,

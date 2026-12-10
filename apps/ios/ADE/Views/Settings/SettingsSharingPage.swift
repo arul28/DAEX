@@ -92,7 +92,7 @@ struct SettingsSharingPage: View {
     .adeToast($store.toast)
   }
 
-  /// Requests to every lane, answered on the lane's own computer.
+  /// Requests to every lane, answered on the lane's own computer (a wake on any live one: its own is asleep).
   @ViewBuilder
   private var requests: some View {
     if !store.requests.isEmpty {
@@ -303,6 +303,9 @@ final class SharingEverywhereStore {
         next += requests.filter { $0.machine.id == machine.id }
       }
     }
+    // A wake ask comes from every live computer with the project (its own computer is asleep): once.
+    var seen = Set<String>()
+    next = next.filter { seen.insert($0.request.id).inserted }
     next.sort { ($0.request.createdAt ?? 0) > ($1.request.createdAt ?? 0) }
     if next != requests { requests = next }
   }

@@ -308,6 +308,8 @@ export function createLaneShareHostService(options: {
    * `laneShare.defaultRights`), raw. Throws when they cannot be read.
    */
   readDefaultRights: () => unknown;
+  /** The model a Collaborate share made from a link or a request allows (`LaneShareHostLinksDeps.defaultModels`). */
+  defaultModels?: () => Promise<string[]>;
   /** This machine's `process.platform`: it decides whether a guest may type into a CLI here. */
   platform?: NodeJS.Platform;
   logger?: { info(event: string, fields?: Record<string, unknown>): void; warn(event: string, fields?: Record<string, unknown>): void };
@@ -495,6 +497,7 @@ export function createLaneShareHostService(options: {
         return HIDE_BOTH;
       }
     },
+    defaultModels: options.defaultModels,
     applyRights: (grantId) => {
       options.getHost()?.applyLaneShareRights(grantId);
     },
@@ -505,7 +508,7 @@ export function createLaneShareHostService(options: {
     now,
     logger: options.logger,
   });
-  options.subscribeGrants?.((snapshot) => links.adoptLinkGrants(snapshot.grants));
+  const unsubscribeGrants = options.subscribeGrants?.((snapshot) => links.adoptLinkGrants(snapshot.grants));
   links.startRequestWatch();
   // "End when the pull request merges": a quiet check on this machine's own
   // PR rows; the revoke is the owner's own setting at work.
@@ -527,12 +530,16 @@ export function createLaneShareHostService(options: {
       prMergeCheckRunning = false;
     }
   };
-  if (options.prMergedForLane) {
-    const timer = setInterval(() => { void checkPrMerges(); }, PR_MERGE_CHECK_MS);
-    (timer as { unref?: () => void }).unref?.();
-  }
+  const prMergeTimer = options.prMergedForLane ? setInterval(() => { void checkPrMerges(); }, PR_MERGE_CHECK_MS) : null;
+  (prMergeTimer as { unref?: () => void } | null)?.unref?.();
   const service = {
     ...links,
+    /** The project closed: its request watch, PR-merge check and grant listener stop, so nothing reads its old store. */
+    dispose(): void {
+      links.stopRequestWatch();
+      if (prMergeTimer) clearInterval(prMergeTimer);
+      unsubscribeGrants?.();
+    },
     /**
      * A new share: the directory invite first (it also emails the guest),
      * then the rights on this machine. A refused invite stores nothing. An
