@@ -67,6 +67,7 @@ export type LaneShareMoveChatPort = {
   acceptLaneShareMove(args: {
     payload: unknown;
     bundle: AgentChatCrossMachineGitBundle | null;
+    bundleFilePath?: string | null;
     fromName: string | null;
     fromUserId?: string | null;
   }): Promise<{
@@ -442,11 +443,14 @@ export function createLaneShareMoveService(options: {
   };
 
   const landOnHost = async (record: MoveRecord, guest: LaneShareMoveGuest): Promise<void> => {
+    // Detach ownership of `incoming` before awaiting `acceptLaneShareMove` so a
+    // concurrent cancel cannot remove the temp bundle file while git reads it.
     const incoming = record.incoming;
+    record.incoming = null;
     const payload = record.payload!;
     let landed: Awaited<ReturnType<LaneShareMoveChatPort["acceptLaneShareMove"]>> | null = null;
     try {
-      const bundle = payload.bundle
+      const received = payload.bundle
         ? incoming!.finish({
             branchHeadSha: payload.bundle.branchHeadSha,
             snapshotSha: payload.bundle.snapshotSha,
@@ -454,7 +458,13 @@ export function createLaneShareMoveService(options: {
             changedFileCount: payload.bundle.changedFileCount,
           })
         : null;
-      landed = await requireChat().acceptLaneShareMove({ payload, bundle, fromName: guest.name, fromUserId: guest.userId });
+      landed = await requireChat().acceptLaneShareMove({
+        payload,
+        bundle: received?.bundle ?? null,
+        bundleFilePath: received?.filePath ?? null,
+        fromName: guest.name,
+        fromUserId: guest.userId,
+      });
       // The share can end, expire or shrink while the lane lands, with no
       // guest left connected to carry the news: check it again here.
       if (!record.cancelled && !shareStillAllowsMove(record.grantId)) {
@@ -563,12 +573,16 @@ export function createLaneShareMoveService(options: {
   const landLocally = async (
     record: MoveRecord,
     fromName: string | null,
-    shareBack: { receiverEmail: string; rights: LaneShareRights; endsAt: number | null } | null,
+    shareBack: { receiverEmail: string | null; rights: LaneShareRights; endsAt: number | null } | null,
   ): Promise<void> => {
+    // Detach ownership of `incoming` before awaiting `acceptLaneShareMove` so a
+    // concurrent cancel cannot remove the temp bundle file while git reads it.
+    const incoming = record.incoming;
+    record.incoming = null;
     const payload = record.payload!;
     try {
-      const bundle = payload.bundle
-        ? record.incoming!.finish({
+      const received = payload.bundle
+        ? incoming!.finish({
             branchHeadSha: payload.bundle.branchHeadSha,
             snapshotSha: payload.bundle.snapshotSha,
             unpushedCommitCount: payload.bundle.unpushedCommitCount,
@@ -583,7 +597,13 @@ export function createLaneShareMoveService(options: {
       } catch (error) {
         options.logger?.warn("lane_share.move_party_read_failed", { moveId: record.moveId, error: errorText(error) });
       }
-      const landed = await requireChat().acceptLaneShareMove({ payload, bundle, fromName, fromUserId: ownerUserId });
+      const landed = await requireChat().acceptLaneShareMove({
+        payload,
+        bundle: received?.bundle ?? null,
+        bundleFilePath: received?.filePath ?? null,
+        fromName,
+        fromUserId: ownerUserId,
+      });
       if (record.cancelled) {
         await discardLanded(record, landed.laneId);
         return;
@@ -606,6 +626,8 @@ export function createLaneShareMoveService(options: {
       end(record, "done");
     } catch (error) {
       end(record, "failed", errorText(error));
+    } finally {
+      incoming?.dispose();
     }
   };
 
@@ -656,10 +678,11 @@ export function createLaneShareMoveService(options: {
         return { grantId: null, note: `${failed} The share is not with the same person any more.` };
       }
       const receiverEmail = input.role === "giver" ? party.email : input.receiverEmail;
-      if (!receiverEmail) return { grantId: null, note: failed };
+      // The directory resolves the other party directly from `shareBackOf`,
+      // so `receiverEmail` is optional (still forwarded when available for older directories).
       const made = await share.create({
         laneId,
-        receiverEmail,
+        receiverEmail: receiverEmail ?? undefined,
         rights: input.rights,
         endsAt: input.endsAt,
         confirmHighRisk: true,
@@ -680,7 +703,13 @@ export function createLaneShareMoveService(options: {
       sweep();
       const grantId = cleanGrantId(args.grantId);
       const grant = hostGrant(grantId);
-      if (!grant.receiverEmail) throw new LaneShareMoveError("not_found", "This share has no guest yet.");
+      if (!grant.receiverEmail) {
+        // Account-bound share-back grants carry no receiver email; verify an accepted guest via the directory.
+        const party = await options.share()?.shareBackParty(grantId).catch(() => null);
+        if (!party || party.role !== "giver" || !party.userId) {
+          throw new LaneShareMoveError("not_found", "This share has no guest yet.");
+        }
+      }
       const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
       if (!sessionId) throw new LaneShareMoveError("invalid_args", "Choose a chat to move.");
       const summary = await requireChat().getSessionSummary(sessionId);
@@ -922,15 +951,15 @@ export function createLaneShareMoveService(options: {
     receiveLand(args: { moveId: unknown; grantId: unknown; fromName?: unknown; shareBack?: unknown }): { stage: LaneShareMoveStage } {
       const record = localDestination(args.moveId, args.grantId);
       if (!record.payload) throw new LaneShareMoveError("lane_share_move_no_consent", "This move has not started on this computer.");
-      let shareBack: { receiverEmail: string; rights: LaneShareRights; endsAt: number | null } | null = null;
+      let shareBack: { receiverEmail: string | null; rights: LaneShareRights; endsAt: number | null } | null = null;
       if (args.shareBack && typeof args.shareBack === "object") {
         const raw = args.shareBack as { receiverEmail?: unknown; rights?: unknown; confirmHighRisk?: unknown; endsAt?: unknown };
         const email = typeof raw.receiverEmail === "string" ? raw.receiverEmail.trim() : "";
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 320) {
+        if (email && (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 320)) {
           throw new LaneShareMoveError("invalid_args", "The share back address is not valid.");
         }
         shareBack = {
-          receiverEmail: email,
+          receiverEmail: email || null,
           rights: checkedShareBackRights(raw.rights, raw.confirmHighRisk),
           endsAt: cleanEndsAt(raw.endsAt, now()),
         };

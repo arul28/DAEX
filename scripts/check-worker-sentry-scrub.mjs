@@ -14,6 +14,8 @@ const workers = ["account-directory", "push-relay", "tunnel-relay", "webhook-rel
 const files = ["sentryScrub.ts", "cloudflareTransient.ts"];
 const read = (worker, file) =>
   fs.readFileSync(path.join(repoRoot, "apps", worker, "src", file), "utf8").replace(/\r\n/g, "\n");
+const readPath = (relPath) =>
+  fs.readFileSync(path.join(repoRoot, relPath), "utf8").replace(/\r\n/g, "\n");
 
 const [reference, ...others] = workers;
 let failed = false;
@@ -27,5 +29,14 @@ for (const file of files) {
       + "It is one file kept in four places: make all four identical.",
   );
 }
+const guestTokenLeft = "apps/account-directory/src/laneShares/guestRelayToken.ts";
+const guestTokenRight = "apps/tunnel-relay/src/guestToken.ts";
+if (readPath(guestTokenLeft) !== readPath(guestTokenRight)) {
+  failed = true;
+  console.error(
+    `${guestTokenLeft} differs from ${guestTokenRight}. `
+      + "Keep both copies of the guest relay admission token module identical.",
+  );
+}
 if (failed) process.exit(1);
-console.log(`Worker ${files.join(" and ")} identical across ${workers.length} Workers.`);
+console.log(`Worker ${files.join(" and ")} identical across ${workers.length} Workers (plus guest relay token pair).`);

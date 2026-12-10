@@ -1241,7 +1241,7 @@ The machine side is `apps/desktop/src/main/services/usage/spendCapAccount.ts`.
 
 One account (the giver) gives another account (the receiver) limited access
 to one lane on one of the giver's machines (`src/laneShares/routes.ts`,
-migrations 0023–0025, shapes in `src/laneShares/contract.ts`). This Worker is
+migrations 0023–0025 and 0113, shapes in `src/laneShares/contract.ts`). This Worker is
 only the index and the revocation list. It holds no detailed rights, and a
 grant here never opens a machine: the host keeps the rights and redeems the
 guest's ticket on each guest connection. A guest's account token goes only to
@@ -1290,7 +1290,12 @@ the owner, so the host turns off each interpretation it does for the owner:
 
 - Every route takes the account bearer and checks the caller against the row.
   A pending invite matches only an address Clerk VERIFIED for the caller, read
-  on each call with `CLERK_SECRET_KEY` (without it, invitee routes answer 503).
+  via `CLERK_SECRET_KEY` behind a short-TTL D1 cache (`lane_share_clerk_cache`,
+  migration 0113, updated by Clerk `user.created`/`user.updated` webhooks;
+  open/accept re-check live on cache miss; without `CLERK_SECRET_KEY`, invitee
+  routes answer 503).
+- A share-back (`shareBackOf`) resolves the other party directly from the active
+  grant's user ID server-side without probing caller-supplied emails.
 - A grant the caller may not see answers 404, as an unknown id does.
 - At most 5 guests (pending and active) per lane. An invite lasts 24 h. A
   second invite to the same address refreshes the pending one.
@@ -1308,7 +1313,9 @@ the owner, so the host turns off each interpretation it does for the owner:
   at accept, `receiver_label`). The host drops a cached grant not in the list
   and uses only this name as the guest's author. `closed` lists final grants.
 - `POST /lane-shares/:id/connect` gives the receiver of an ACTIVE grant the
-  relay address (`wss://…/connect/<machineKey>`, never LAN or tailnet), the
+  relay address (sealed as `wss://…/connect/g1.<token>` when
+  `GUEST_RELAY_ADMISSION_SECRET` is configured so guests never learn the raw
+  `machineKey`, else `wss://…/connect/<machineKey>`, never LAN or tailnet), the
   host's last report, and a one-use ticket bound to the guest's DPoP key
   (`dpopThumbprint`). The giver gets 404; a closed grant 410. The ticket is 32
   random bytes, lives 2 minutes, is stored as a hash, and a grant mints at most
@@ -1316,9 +1323,14 @@ the owner, so the host turns off each interpretation it does for the owner:
 - `POST /lane-shares/host/redeem` (a giver's machine only, no browser Origin)
   spends the ticket in one conditional UPDATE and answers the receiver, lane,
   DPoP key and the grant list. Every failure is the same 404. The host admits
-  only a hello signed by that key.
-- A revoked guest still knows the relay address, but the host drops a hello
-  without a valid ticket and DPoP proof before it calls the directory.
+  only a hello signed by that key. `POST /lane-shares/host` supports conditional
+  `sinceEtag` polling (returning `notModified: true` when no grant changed or
+  expired).
+- With `GUEST_RELAY_ADMISSION_SECRET` configured, expired tokens (2-minute TTL)
+  are rejected at the relay edge before reaching the Durable Object, and a
+  revoked guest cannot mint new tokens (while any in-window token is still
+  refused at host ticket redemption); without it, the host drops a hello without
+  a valid ticket and DPoP proof before calling the directory.
 - Clerk `user.deleted` closes every live grant given by or to the account.
 - The cron writes the clock-derived states, deletes rows closed 90 days ago,
   budget rows older than a week and tickets older than an hour.

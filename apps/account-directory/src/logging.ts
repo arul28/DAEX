@@ -332,13 +332,18 @@ export function logLaneShare(args: {
     | "lane_share.moved"
     | "lane_share.ticket_minted"
     | "lane_share.ticket_redeemed"
-    | "lane_share.refused";
+    | "lane_share.refused"
+    | "lane_share.email_rollback_failed"
+    | "lane_share.clerk_cache_write_failed"
+    | "lane_share.clerk_cache_delete_failed"
+    | "lane_share.clerk_cache_read_failed";
   userId: string;
   grantId?: string;
   code?: string;
   emailSent?: boolean;
 }): void {
-  console.log(JSON.stringify({
+  const failed = args.event.endsWith("_failed");
+  (failed ? console.error : console.log)(JSON.stringify({
     ts: new Date().toISOString(),
     svc: SERVICE,
     event: args.event,

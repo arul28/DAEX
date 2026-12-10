@@ -4,6 +4,7 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import { resolveModelDescriptor } from "../../../shared/modelRegistry";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import {
+  LANE_SHARE_GUEST_UI_TOOL_DOMAINS,
   LANE_SHARE_PRESET_NAMES,
   LANE_SHARE_TOOL_DOMAINS,
   LANE_SHARE_TOOL_READS,
@@ -52,7 +53,13 @@ const TOOL_TITLES: Record<LaneShareToolDomain, string> = {
 /** Why the lane's machine cannot offer "Type into CLI sessions", as the owner reads it. */
 const CLI_TYPING_UNAVAILABLE_HINTS: Record<LaneShareCliTypingUnavailableReason, string> = {
   windows_host: `Not on a Windows computer: ${BRAND.NAME} cannot tell a CLI from the shell behind it there.`,
+  unavailable: "Typing into a CLI is not available on this computer.",
 };
+
+function toolDomainHint(reads: readonly string[], hasUi: boolean): string | undefined {
+  if (reads.length === 0) return "Gives nothing yet. Turn it off to tidy up.";
+  return hasUi ? reads[0] : "Not shown in the guest view yet. Turn it off to tidy up.";
+}
 
 /** The reasoning levels ADE's providers name. A saved level outside this list still shows. */
 const REASONING_LEVELS: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
@@ -397,16 +404,17 @@ export function LaneShareRightsPanel({
           </Group>
 
           <Group id="tools" title="What they can read">
-            {LANE_SHARE_TOOL_DOMAINS.filter((domain) => LANE_SHARE_TOOL_READS[domain].length > 0 || rights.tools[domain]).map((domain) => {
+            {LANE_SHARE_TOOL_DOMAINS.filter((domain) => (LANE_SHARE_GUEST_UI_TOOL_DOMAINS.has(domain) && LANE_SHARE_TOOL_READS[domain].length > 0) || rights.tools[domain]).map((domain) => {
               const reads = LANE_SHARE_TOOL_READS[domain];
+              const hasUi = LANE_SHARE_GUEST_UI_TOOL_DOMAINS.has(domain) && reads.length > 0;
               return (
                 <ToggleRow
                   key={domain}
                   title={TOOL_TITLES[domain]}
-                  hint={reads.length === 0 ? "Gives nothing yet. Turn it off to tidy up." : reads[0]}
+                  hint={toolDomainHint(reads, hasUi)}
                   checked={rights.tools[domain]}
-                  // A switch with no reads gives nothing: it shows only while on, so it can be turned off.
-                  disabled={disabled || (reads.length === 0 && !rights.tools[domain])}
+                  // A switch with no guest UI shows only while on, so it can be turned off.
+                  disabled={disabled || (!hasUi && !rights.tools[domain])}
                   onChange={(value) => onChange({ ...rights, tools: { ...rights.tools, [domain]: value } })}
                 />
               );

@@ -85,6 +85,8 @@ export type LaneShareGrantSnapshot = {
   fetchedAtMs: number;
   /** Directory clock minus host clock, so `endsAt` is read on the directory's clock. */
   serverOffsetMs: number;
+  /** State fingerprint across live and recently closed grants, for lightweight `sinceEtag` polls. */
+  etag?: string | null;
 };
 
 /** What the directory says a redeemed ticket names. Never from the guest. */
@@ -201,12 +203,16 @@ function parseClosedIds(value: unknown): string[] {
   return ids;
 }
 
+const HOST_ETAG_PATTERN = /^[a-f0-9]{32,64}$/;
+
 /** The whole answer or nothing: one malformed grant rejects the list. */
 export function parseLaneShareHostResponse(value: unknown): {
   serverTime: number;
   grants: LaneShareHostGrantRecord[];
   closedIds: string[];
   complete: boolean;
+  etag: string | null;
+  notModified: boolean;
 } {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new LaneShareGrantError("invalid_response", "The grant list was not an object.");
@@ -214,6 +220,10 @@ export function parseLaneShareHostResponse(value: unknown): {
   const record = value as Record<string, unknown>;
   if (typeof record.serverTime !== "number" || !Number.isFinite(record.serverTime)) {
     throw new LaneShareGrantError("invalid_response", "The grant list had no server time.");
+  }
+  const etag = typeof record.etag === "string" && HOST_ETAG_PATTERN.test(record.etag) ? record.etag : null;
+  if (record.notModified === true) {
+    return { serverTime: record.serverTime, grants: [], closedIds: [], complete: true, etag, notModified: true };
   }
   if (!Array.isArray(record.grants) || record.grants.length > MAX_GRANTS) {
     throw new LaneShareGrantError("invalid_response", "The grant list had no grants array.");
@@ -226,7 +236,7 @@ export function parseLaneShareHostResponse(value: unknown): {
   }
   // The directory sends at most MAX_GRANTS rows over both lists.
   const listed = grants.length + (Array.isArray(record.closed) ? record.closed.length : 0);
-  return { serverTime: record.serverTime, grants, closedIds: parseClosedIds(record.closed), complete: listed < MAX_GRANTS };
+  return { serverTime: record.serverTime, grants, closedIds: parseClosedIds(record.closed), complete: listed < MAX_GRANTS, etag, notModified: false };
 }
 
 /** How a machine reaches the account directory with its owner's account token. */
@@ -356,20 +366,43 @@ export function createLaneShareGrantService(options: {
 
   const toSnapshot = (list: ReturnType<typeof parseLaneShareHostResponse>): LaneShareGrantSnapshot => {
     const fetchedAtMs = now();
+    if (list.notModified && last) {
+      return {
+        ...last,
+        fetchedAtMs,
+        serverOffsetMs: list.serverTime - fetchedAtMs,
+        etag: list.etag ?? last.etag ?? null,
+      };
+    }
     return {
       grants: list.grants,
       closedIds: list.closedIds,
       complete: list.complete,
       fetchedAtMs,
       serverOffsetMs: list.serverTime - fetchedAtMs,
+      etag: list.etag,
     };
   };
 
-  const read = async (): Promise<LaneShareGrantSnapshot> => toSnapshot(parseLaneShareHostResponse(await post(
-    "/lane-shares/host",
-    {},
-    new LaneShareGrantError("unknown_machine", "The account directory does not list this machine for this account."),
-  )));
+  const fetchHost = async (body: Record<string, unknown>) =>
+    parseLaneShareHostResponse(await post(
+      "/lane-shares/host",
+      body,
+      new LaneShareGrantError("unknown_machine", "The account directory does not list this machine for this account."),
+    ));
+
+  const read = async (): Promise<LaneShareGrantSnapshot> => {
+    const conditional = last && last.complete === true && last.etag ? { sinceEtag: last.etag } : {};
+    const parsed = await fetchHost(conditional);
+    if (parsed.notModified && !last) {
+      const full = await fetchHost({});
+      if (full.notModified) {
+        throw new LaneShareGrantError("invalid_response", "The directory returned an unexpected empty grant list.");
+      }
+      return toSnapshot(full);
+    }
+    return toSnapshot(parsed);
+  };
 
   const publish = (snapshot: LaneShareGrantSnapshot): void => {
     last = snapshot;

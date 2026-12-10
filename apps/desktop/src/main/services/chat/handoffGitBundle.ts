@@ -146,6 +146,33 @@ export function bundlePrerequisites(content: Buffer): string[] {
     .filter((sha) => SHA_PATTERN.test(sha));
 }
 
+/** Reads the bundle header up through its `\n\n` terminator (bounded to 8 MiB) without loading the whole packfile. */
+async function readBundleHeaderPrefix(bundlePath: string): Promise<Buffer> {
+  const CHUNK_BYTES = 256 * 1024;
+  const MAX_HEADER_BYTES = 8 * 1024 * 1024;
+  const handle = await fs.promises.open(bundlePath, "r");
+  try {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let tail = "";
+    while (total < MAX_HEADER_BYTES) {
+      const toRead = Math.min(CHUNK_BYTES, MAX_HEADER_BYTES - total);
+      const buf = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await handle.read(buf, 0, toRead, total);
+      if (bytesRead <= 0) break;
+      const slice = buf.subarray(0, bytesRead);
+      chunks.push(slice);
+      total += bytesRead;
+      const probe = tail + slice.toString("latin1");
+      if (probe.includes("\n\n")) break;
+      tail = slice.subarray(Math.max(0, slice.length - 1)).toString("latin1");
+    }
+    return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+  } finally {
+    await handle.close();
+  }
+}
+
 /**
  * Makes sure this clone has the commits the bundle at `bundlePath` builds on:
  * a `fetch origin` first, then a fetch of each missing one by id (GitHub
@@ -153,7 +180,7 @@ export function bundlePrerequisites(content: Buffer): string[] {
  * deleted). True when the bundle verifies. `gitPrefix` carries hardening
  * options (`-c core.hooksPath=...`) onto every call.
  */
-export async function ensureBundleBase(args: { cwd: string; bundlePath: string; content: Buffer; env?: NodeJS.ProcessEnv; gitPrefix?: string[] }): Promise<boolean> {
+export async function ensureBundleBase(args: { cwd: string; bundlePath: string; content?: Buffer; env?: NodeJS.ProcessEnv; gitPrefix?: string[] }): Promise<boolean> {
   const { cwd, bundlePath } = args;
   const prefix = args.gitPrefix ?? [];
   const envOpt = args.env ? { env: args.env } : {};
@@ -163,7 +190,8 @@ export async function ensureBundleBase(args: { cwd: string; bundlePath: string; 
   if (await verified()) return true;
   await runGitWithGithubAuthFallback([...prefix, "fetch", "--quiet", "--no-recurse-submodules", "origin"], { cwd, timeoutMs: GIT_TIMEOUT_MS, ...envOpt });
   if (await verified()) return true;
-  const wanted = bundlePrerequisites(args.content);
+  const headerBytes = args.content ?? await readBundleHeaderPrefix(bundlePath);
+  const wanted = bundlePrerequisites(headerBytes);
   if (wanted.length === 0) return false;
   // On a partial clone a missing commit is fetched below in one negotiated fetch, not here one at a time with its whole history.
   const checked = await runGit(["cat-file", "--batch-check"], { cwd, timeoutMs: 30_000, stdin: `${wanted.join("\n")}\n`, env: { ...(args.env ?? {}), ...GIT_NO_LAZY_FETCH_ENV } });
@@ -449,6 +477,8 @@ export async function applyHandoffGitBundle(args: {
   handoffId: string;
   branchRef: string;
   bundle: AgentChatCrossMachineGitBundle;
+  /** Local-only temp file path of an already-written bundle (never accepted from a wire payload). */
+  bundleFilePath?: string;
   target: HandoffGitBundleTarget;
   /** Env for `git fetch origin` (destination credentials, no prompts). */
   fetchEnv?: NodeJS.ProcessEnv;
@@ -471,9 +501,27 @@ export async function applyHandoffGitBundle(args: {
   if (!SHA_PATTERN.test(tip) || (snapshot !== null && !SHA_PATTERN.test(snapshot))) {
     throw new Error("The handed-off changes name an invalid commit.");
   }
-  const content = Buffer.from(bundle.contentBase64, "base64");
-  if (content.length !== bundle.bytes || content.length > HANDOFF_GIT_BUNDLE_MAX_BYTES) {
-    throw new Error("The handed-off changes arrived damaged. Hand off again.");
+  const directPath = typeof args.bundleFilePath === "string"
+    && path.isAbsolute(args.bundleFilePath)
+    && !args.bundleFilePath.startsWith("-")
+    ? args.bundleFilePath
+    : null;
+  let content: Buffer | undefined;
+  if (directPath) {
+    let size = -1;
+    try {
+      size = fs.statSync(directPath).size;
+    } catch {
+      size = -1;
+    }
+    if (size !== bundle.bytes || size > HANDOFF_GIT_BUNDLE_MAX_BYTES) {
+      throw new Error("The handed-off changes arrived damaged. Hand off again.");
+    }
+  } else {
+    content = Buffer.from(bundle.contentBase64, "base64");
+    if (content.length !== bundle.bytes || content.length > HANDOFF_GIT_BUNDLE_MAX_BYTES) {
+      throw new Error("The handed-off changes arrived damaged. Hand off again.");
+    }
   }
 
   const tempRef = `${handoffRefPrefix(args.handoffId)}/head`;
@@ -500,11 +548,11 @@ export async function applyHandoffGitBundle(args: {
     }
   };
   try {
-    const bundlePath = path.join(tempDir, "handoff.bundle");
-    fs.writeFileSync(bundlePath, content);
+    const bundlePath = directPath ?? path.join(tempDir, "handoff.bundle");
+    if (!directPath && content) fs.writeFileSync(bundlePath, content);
 
     // The bundle builds on commits origin has; fetch them when missing here.
-    if (!(await ensureBundleBase({ cwd: projectRoot, bundlePath, content, gitPrefix: hardening, ...(args.fetchEnv ? { env: args.fetchEnv } : {}) }))) {
+    if (!(await ensureBundleBase({ cwd: projectRoot, bundlePath, ...(content ? { content } : {}), gitPrefix: hardening, ...(args.fetchEnv ? { env: args.fetchEnv } : {}) }))) {
       throw new Error(
         "This machine lacks the commits the handed-off changes build on, even after fetching origin. Push the branch on the source machine, then hand off again.",
       );
@@ -742,6 +790,8 @@ type LandHandoffGitBundleArgs<Lane extends HandoffBundleLane> = {
   branchRef: string;
   existingLane: Lane | null;
   fetchEnv?: NodeJS.ProcessEnv;
+  /** Local-only temp file path of an already-written bundle (never accepted from a wire payload). */
+  bundleFilePath?: string;
   /** From another person: hooks off, new lane only (see `applyHandoffGitBundle`). */
   untrusted?: boolean;
   importLane: (input: { branchRef: string; name: string; description: string }) => Promise<Lane>;
@@ -772,6 +822,7 @@ async function landHandoffGitBundleNow<Lane extends HandoffBundleLane>(
       handoffId: args.handoffId,
       branchRef: args.branchRef,
       bundle,
+      ...(args.bundleFilePath ? { bundleFilePath: args.bundleFilePath } : {}),
       ...(args.fetchEnv ? { fetchEnv: args.fetchEnv } : {}),
       target: { kind: "existing_worktree", worktreePath: args.existingLane.worktreePath },
     });
@@ -783,6 +834,7 @@ async function landHandoffGitBundleNow<Lane extends HandoffBundleLane>(
     handoffId: args.handoffId,
     branchRef: args.branchRef,
     bundle,
+    ...(args.bundleFilePath ? { bundleFilePath: args.bundleFilePath } : {}),
     ...(args.fetchEnv ? { fetchEnv: args.fetchEnv } : {}),
     ...(args.untrusted ? { untrusted: true } : {}),
     target: {

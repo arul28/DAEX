@@ -14,6 +14,7 @@ import {
   handleRequest,
   hmacSha256Hex,
 } from "../src/relay";
+import { sealGuestRelayToken } from "../src/guestToken";
 import {
   CLOSE_BRIDGE_REJECTED,
   CLOSE_CLIENT_GONE,
@@ -931,5 +932,45 @@ describe("TunnelDurableObject in workerd", () => {
     const fromClient = nextMessage(pipe);
     waitingClient.send("survived-zombie-control");
     expect(await fromClient).toBe("survived-zombie-control");
+  });
+
+  it("upgrades and pairs a sealed /connect/g1.<token> guest WebSocket end-to-end in workerd", async () => {
+    const key = "9d".repeat(24);
+    const stub = stubFor(key);
+    await claim(stub, key);
+    const control = await openControl({ stub, key, epoch: CONTROL_EPOCH });
+
+    const admissionSecret = "workerd-guest-admission-secret";
+    const grantId = `ls_${"4".repeat(32)}`;
+    const token = await sealGuestRelayToken(admissionSecret, {
+      mk: key,
+      g: grantId,
+      exp: Date.now() + 60_000,
+    });
+    const open = nextMessage(control);
+    const res = await handleRequest(
+      new Request(`https://relay.test/connect/${token}?ready=${RELAY_READY_VERSION}`, {
+        headers: { Upgrade: "websocket" },
+      }),
+      { ...env, GUEST_RELAY_ADMISSION_SECRET: admissionSecret },
+    );
+    expect(res.status).toBe(101);
+    const client = res.webSocket;
+    expect(client).toBeDefined();
+    client!.accept();
+    openSockets.add(client!);
+
+    expect(await nextMessage(client!)).toBe(JSON.stringify({ t: "accepted", v: RELAY_READY_VERSION }));
+    const openMsg = JSON.parse(String(await open)) as { t: string; id: string; epoch: string; readyVersion: number };
+    expect(openMsg).toMatchObject({ t: "open", epoch: CONTROL_EPOCH, readyVersion: RELAY_READY_VERSION });
+
+    const pipe = await openPipe({ stub, key, id: openMsg.id, epoch: CONTROL_EPOCH });
+    const readyPromise = nextMessage(client!);
+    control.send(JSON.stringify({ t: "ready", id: openMsg.id, epoch: CONTROL_EPOCH }));
+    expect(await readyPromise).toBe(JSON.stringify({ t: "ready", v: RELAY_READY_VERSION }));
+
+    const fromGuest = nextMessage(pipe);
+    client!.send("guest-hello-workerd");
+    expect(await fromGuest).toBe("guest-hello-workerd");
   });
 });

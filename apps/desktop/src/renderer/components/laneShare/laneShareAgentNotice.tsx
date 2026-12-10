@@ -3,7 +3,7 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import type { LaneShareGivenEntry } from "../../../shared/types/laneShare";
 import { showToast } from "../app/toast/toastStore";
 import { revokeLaneShares } from "./laneShareActions";
-import { agentSharesToNotice } from "./laneShareModel";
+import { agentSharesToNotice, laneShareGuestLabel } from "./laneShareModel";
 import { onLaneSharesLoaded, openLaneShareSheet } from "./laneShareStore";
 
 /**
@@ -54,7 +54,7 @@ function writeRecord(record: NoticeRecord): void {
 
 function showAgentShareNotice(share: LaneShareGivenEntry, listKey: string, pin: OpenProjectBinding | null): void {
   const laneName = share.laneLabel?.trim() || share.laneId;
-  const receiver = share.receiverEmail ?? "a guest";
+  const receiver = laneShareGuestLabel(share, "a guest");
   showToast({
     id: `lane-share-agent:${share.grantId}`,
     tone: "info",

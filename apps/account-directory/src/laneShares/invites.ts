@@ -29,6 +29,7 @@ import {
   giverSubject,
   giverView,
   GLOBAL_EMAIL_SUBJECT,
+  isSyntheticAccountEmail,
   isUniqueViolation,
   type LaneShareEnv,
   LIVE_STATES,
@@ -51,6 +52,7 @@ import {
   reload,
   settleLane,
   shareClosed,
+  syntheticAccountEmail,
   type ShareRow,
 } from "./shareRows";
 
@@ -70,6 +72,8 @@ async function deliverInvite(
   now: number,
   giverClaimed: boolean,
 ): Promise<{ sent: boolean; reason: LaneShareEmailNotSentReason | null }> {
+  // Synthetic account-bound share-back invites carry no email address and are accepted by grant id.
+  if (isSyntheticAccountEmail(row.receiver_email)) return { sent: false, reason: null };
   // No sender: nothing is claimed, and the invite works by its link.
   if (!env.RESEND_API_KEY?.trim()) return { sent: false, reason: "not_configured" };
   const day = utcDayKey(now);
@@ -113,6 +117,17 @@ async function deliverInvite(
     link: laneShareInviteLink(row.id),
   });
   if (outcome === "sent") return { sent: true, reason: null };
+  // Roll back the email counter/cooldown and budgets on delivery failure so a
+  // transient Resend 5xx does not lock out resends for 10 minutes.
+  await env.DB.prepare(`
+    update lane_shares
+    set invite_email_count = case when invite_email_count > 0 then invite_email_count - 1 else 0 end,
+        last_invite_email_at = ?
+    where id = ? and last_invite_email_at = ?
+  `).bind(row.last_invite_email_at, row.id, now).run().catch(() => {
+    logLaneShare({ event: "lane_share.email_rollback_failed", userId: row.giver_user_id, grantId: row.id });
+  });
+  await giveBackGiver();
   await giveBackShared();
   return { sent: false, reason: outcome === "not_configured" ? "not_configured" : "failed" };
 }
@@ -123,8 +138,6 @@ async function deliverInvite(
 export async function handleInvite(request: Request, env: LaneShareEnv, userId: string, now: number): Promise<Response> {
   const body = await readJsonBody(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
-  const receiverEmail = parseEmail(body.receiverEmail);
-  if (!receiverEmail) return badRequest("That email address isn't valid.");
   const repoKey = parseRepoKey(body.repoKey);
   if (!repoKey) return badRequest("That project can't be shared: it needs a Git remote.");
   const machineKey = parseMachineKey(body.machineKey);
@@ -140,16 +153,26 @@ export async function handleInvite(request: Request, env: LaneShareEnv, userId: 
   if (projectLabel === false || laneLabel === false) return badRequest(UNREADABLE_REQUEST_MESSAGE);
 
   let shareBackOf: string | null = null;
-  if (body.shareBackOf !== undefined) {
-    const checked = await checkShareBack(env, userId, body.shareBackOf, receiverEmail, repoKey, now);
+  let boundReceiverUserId: string | null = null;
+  let receiverEmail: string | null = null;
+  if (body.shareBackOf != null) {
+    // Share-back resolves the target party directly from the active grant by
+    // user id (never probing a caller-supplied email against the other user's
+    // Clerk addresses, which would create an email-enumeration oracle).
+    const checked = await checkShareBack(env, userId, body.shareBackOf, repoKey, now);
     if (checked instanceof Response) return checked;
-    shareBackOf = checked;
+    shareBackOf = checked.grantId;
+    boundReceiverUserId = checked.otherUserId;
+    receiverEmail = checked.receiverEmail;
+  } else {
+    receiverEmail = parseEmail(body.receiverEmail);
+    if (!receiverEmail) return badRequest("That email address isn't valid.");
   }
 
   const giver = await budgetedClerkAccount(env, userId, now);
   if (giver === "over_budget") return clerkBudgetSpent();
   if (!giver) return clerkUnavailable();
-  if (giver.verifiedEmails.includes(receiverEmail)) {
+  if (!boundReceiverUserId && giver.verifiedEmails.includes(receiverEmail)) {
     logLaneShare({ event: "lane_share.refused", userId, code: "self_invite" });
     return fail("self_invite", "That's your own email address. Invite someone else.", 400);
   }
@@ -161,9 +184,10 @@ export async function handleInvite(request: Request, env: LaneShareEnv, userId: 
   const fields = { receiverEmail, repoKey, machineKey, laneId, preset, risk, endsAt: endsAt ?? null, projectLabel, laneLabel, giverLabel };
 
   await settleLane(env, userId, laneId, now);
-  const existing = await existingForAddress(env, userId, laneId, receiverEmail);
+  const existing = (await existingForAddress(env, userId, laneId, receiverEmail))
+    ?? (boundReceiverUserId ? await existingForUser(env, userId, laneId, boundReceiverUserId) : null);
   if (existing?.state === "active") return alreadyShared(userId, existing.id);
-  if (existing) return refreshInvite(env, userId, existing, fields, now, shareBackOf);
+  if (existing) return refreshInvite(env, userId, existing, fields, now, shareBackOf, boundReceiverUserId);
 
   const day = utcDayKey(now);
   if (!(await claimDay(env, day, giverSubject(userId), LANE_SHARE_DAILY_INVITES_PER_GIVER))) {
@@ -175,12 +199,12 @@ export async function handleInvite(request: Request, env: LaneShareEnv, userId: 
   try {
     // The guest count and the insert are one statement, so two invites at once cannot make a sixth guest.
     const result = await env.DB.prepare(`
-      insert into lane_shares (id, giver_user_id, receiver_email, repo_key, machine_key, lane_id, giver_label,
+      insert into lane_shares (id, giver_user_id, receiver_user_id, receiver_email, repo_key, machine_key, lane_id, giver_label,
         project_label, lane_label, preset, risk, state, invite_expires_at, ends_at, version, created_at, updated_at)
-      select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 1, ?, ?
+      select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 1, ?, ?
       where (select count(*) from lane_shares where giver_user_id = ? and lane_id = ? and state in ${LIVE_STATES}) < ?
     `).bind(
-      id, userId, receiverEmail, repoKey, machineKey, laneId, giverLabel, projectLabel, laneLabel, preset, risk,
+      id, userId, boundReceiverUserId, receiverEmail, repoKey, machineKey, laneId, giverLabel, projectLabel, laneLabel, preset, risk,
       now + LANE_SHARE_INVITE_TTL_MS, endsAt ?? null, now, now,
       userId, laneId, LANE_SHARE_MAX_GUESTS_PER_LANE,
     ).run();
@@ -188,9 +212,10 @@ export async function handleInvite(request: Request, env: LaneShareEnv, userId: 
   } catch (error) {
     await refundDay(env, day, giverSubject(userId));
     if (!isUniqueViolation(error)) throw error;
-    // A concurrent invite to the same address won the insert: this call refreshes it.
-    const raced = await existingForAddress(env, userId, laneId, receiverEmail);
-    if (raced?.state === "pending") return refreshInvite(env, userId, raced, fields, now, shareBackOf);
+    // A concurrent invite to the same address or account won the insert: this call refreshes it.
+    const raced = (await existingForAddress(env, userId, laneId, receiverEmail))
+      ?? (boundReceiverUserId ? await existingForUser(env, userId, laneId, boundReceiverUserId) : null);
+    if (raced?.state === "pending") return refreshInvite(env, userId, raced, fields, now, shareBackOf, boundReceiverUserId);
     return alreadyShared(userId, raced?.id ?? null);
   }
   if (inserted !== 1) {
@@ -206,33 +231,37 @@ export async function handleInvite(request: Request, env: LaneShareEnv, userId: 
 
 /**
  * A share back (`shareBackOf`): the grant must be active and between the
- * caller and the other person, for the same repository, and the address must
- * be one Clerk verified for that other person. Returns the grant id, or the
- * refusal. A grant the caller is not part of reads as not found.
+ * caller and the other person, for the same repository. Resolves the target
+ * party by user id directly (never checking caller-supplied emails against the
+ * other party's Clerk account). When the caller is the original giver, keeps
+ * the grant's known `receiver_email`; when the caller is the original receiver,
+ * uses a synthetic `account:<otherUserId>` key so the owner's email is never
+ * exposed or probed.
  */
 async function checkShareBack(
   env: LaneShareEnv,
   userId: string,
   value: unknown,
-  receiverEmail: string,
   repoKey: string,
   now: number,
-): Promise<string | Response> {
+): Promise<{ grantId: string; otherUserId: string; receiverEmail: string } | Response> {
   if (typeof value !== "string" || !GRANT_ID.test(value)) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const row = await loadRow(env, value);
   if (!row || (row.giver_user_id !== userId && row.receiver_user_id !== userId)) return notFound();
   if (effectiveState(row, now) !== "active") return shareClosed();
-  const otherUserId = row.giver_user_id === userId ? row.receiver_user_id : row.giver_user_id;
-  const mismatch = () => {
+  const callerIsGiver = row.giver_user_id === userId;
+  const otherUserId = callerIsGiver ? row.receiver_user_id : row.giver_user_id;
+  if (!otherUserId || otherUserId === userId || row.repo_key !== repoKey) {
     logLaneShare({ event: "lane_share.refused", userId, grantId: row.id, code: "share_back_mismatch" });
     return fail("share_back_mismatch", "A share back can go only to the other person of the lane share.", 400);
+  }
+  return {
+    grantId: row.id,
+    otherUserId,
+    receiverEmail: callerIsGiver && !isSyntheticAccountEmail(row.receiver_email)
+      ? row.receiver_email
+      : syntheticAccountEmail(otherUserId),
   };
-  if (!otherUserId || row.repo_key !== repoKey) return mismatch();
-  const other = await budgetedClerkAccount(env, userId, now, otherUserId);
-  if (other === "over_budget") return clerkBudgetSpent();
-  if (!other) return clerkUnavailable();
-  if (!other.verifiedEmails.includes(receiverEmail)) return mismatch();
-  return row.id;
 }
 
 type InviteFields = {
@@ -257,6 +286,15 @@ async function existingForAddress(env: LaneShareEnv, giverUserId: string, laneId
   `).bind(giverUserId, laneId, email).first<ShareRow>();
 }
 
+/** The live grant of one account on one lane, read after `settleLane` (catches share-back when an email grant already exists). */
+async function existingForUser(env: LaneShareEnv, giverUserId: string, laneId: string, receiverUserId: string): Promise<ShareRow | null> {
+  return env.DB.prepare(`
+    select ${COLUMNS} from lane_shares
+    where giver_user_id = ? and lane_id = ? and receiver_user_id = ? and state in ${LIVE_STATES}
+    order by state = 'active' desc limit 1
+  `).bind(giverUserId, laneId, receiverUserId).first<ShareRow>();
+}
+
 export function alreadyShared(userId: string, grantId: string | null): Response {
   logLaneShare({ event: "lane_share.refused", userId, grantId: grantId ?? undefined, code: "already_shared" });
   return fail("already_shared", "This lane is already shared with that person.", 409);
@@ -274,14 +312,17 @@ async function refreshInvite(
   fields: InviteFields,
   now: number,
   shareBackOf: string | null = null,
+  boundReceiverUserId: string | null = null,
 ): Promise<Response> {
   const result = await env.DB.prepare(`
     update lane_shares set invite_expires_at = ?, preset = ?, risk = ?, ends_at = ?,
+      receiver_user_id = coalesce(?, receiver_user_id),
       project_label = coalesce(?, project_label), lane_label = coalesce(?, lane_label), giver_label = coalesce(?, giver_label),
       updated_at = ?, version = version + 1
     where id = ? and giver_user_id = ? and state = 'pending'
   `).bind(
     now + LANE_SHARE_INVITE_TTL_MS, fields.preset, fields.risk, fields.endsAt,
+    boundReceiverUserId,
     fields.projectLabel, fields.laneLabel, fields.giverLabel, now, row.id, userId,
   ).run();
   if ((result.meta?.changes ?? 0) !== 1) {

@@ -280,6 +280,8 @@ export type FilesQuickOpenArgs = {
    * rather than opening anything.
    */
   includeDirectories?: boolean;
+  /** Lane-sharing guest read: drop `.ade/` and any file git ignores (fail closed). */
+  refuseIgnored?: boolean;
 };
 
 export type FilesQuickOpenItem = {
@@ -299,6 +301,8 @@ export type FilesSearchTextArgs = {
   query: string;
   limit?: number;
   includeIgnored?: boolean;
+  /** Lane-sharing guest read: drop `.ade/` and any file git ignores (fail closed). */
+  refuseIgnored?: boolean;
 };
 
 export type FilesSearchTextMatch = {

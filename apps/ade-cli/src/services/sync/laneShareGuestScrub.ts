@@ -41,8 +41,20 @@ function ownerOnlyCardRequest(request: Record<string, unknown>): Record<string, 
  * (pending lists) and the `approval_request` event that carries it.
  */
 export function laneShareScrubOwnerOnlyCards<T>(value: T, depth = 0): T {
-  if (depth > 12 || !value || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map((entry) => laneShareScrubOwnerOnlyCards(entry, depth + 1)) as T;
+  if (!value || typeof value !== "object") return value;
+  // Deeper than any ADE payload: fail closed, never send unread.
+  if (depth >= MAX_SCRUB_DEPTH) return null as T;
+  if (Array.isArray(value)) {
+    let copy: unknown[] | null = null;
+    for (let index = 0; index < value.length; index += 1) {
+      const next = laneShareScrubOwnerOnlyCards(value[index], depth + 1);
+      if (next !== value[index]) {
+        copy ??= value.slice();
+        copy[index] = next;
+      }
+    }
+    return (copy ?? value) as T;
+  }
   const record = value as Record<string, unknown>;
   const card = ownerOnlyCardRequest(record);
   if (card) return card as T;
@@ -51,14 +63,15 @@ export function laneShareScrubOwnerOnlyCards<T>(value: T, depth = 0): T {
     const scrubbed = request && typeof request === "object" ? ownerOnlyCardRequest(request as Record<string, unknown>) : null;
     if (scrubbed) return { ...record, description: LANE_SHARE_OWNER_ONLY_CARD_TEXT, detail: { request: scrubbed } } as T;
   }
-  let changed = false;
-  const out: Record<string, unknown> = {};
+  let copy: Record<string, unknown> | null = null;
   for (const [key, entry] of Object.entries(record)) {
     const next = laneShareScrubOwnerOnlyCards(entry, depth + 1);
-    if (next !== entry) changed = true;
-    out[key] = next;
+    if (next !== entry) {
+      copy ??= { ...record };
+      copy[key] = next;
+    }
   }
-  return (changed ? out : value) as T;
+  return (copy ?? value) as T;
 }
 
 /** The right that answers a pending card of `kind`. A kind not listed here is refused under any rights. */
@@ -105,6 +118,16 @@ function scrubModels(value: unknown, allowed: ReadonlySet<string>, modelKey: boo
   return copy ?? value;
 }
 
+const allowedModelsCache = new WeakMap<LaneShareRights, ReadonlySet<string>>();
+function allowedModelsFor(rights: LaneShareRights): ReadonlySet<string> {
+  let cached = allowedModelsCache.get(rights);
+  if (!cached) {
+    cached = new Set(rights.run.models);
+    allowedModelsCache.set(rights, cached);
+  }
+  return cached;
+}
+
 /**
  * With `privacy.hideModels` on, everything the host sends a guest goes
  * through this one function: a model name in a structured field is kept only
@@ -117,7 +140,7 @@ function scrubModels(value: unknown, allowed: ReadonlySet<string>, modelKey: boo
  */
 export function laneShareHideModels<T>(value: T, rights: LaneShareRights): T {
   if (!rights.privacy.hideModels) return value;
-  return scrubModels(value, new Set(rights.run.models), false, 0) as T;
+  return scrubModels(value, allowedModelsFor(rights), false, 0) as T;
 }
 
 /**
@@ -383,17 +406,40 @@ const FILE_ROW_PATH_KEYS = ["path", "relPath", "relativePath"] as const;
  * open items, search matches). The listing already hides what git ignores.
  */
 export function laneShareScrubFileResponse<T>(value: T, depth = 0): T {
-  if (depth > 12 || !value || typeof value !== "object") return value;
+  if (!value || typeof value !== "object") return value;
+  // Deeper than any ADE file response: fail closed, never send unread.
+  if (depth >= MAX_SCRUB_DEPTH) return null as T;
   if (Array.isArray(value)) {
-    return value
-      .filter((row) => {
-        if (!row || typeof row !== "object") return true;
-        const record = row as Record<string, unknown>;
-        return !FILE_ROW_PATH_KEYS.some((key) => typeof record[key] === "string" && laneShareIsAdeStatePath(record[key] as string));
-      })
-      .map((row) => laneShareScrubFileResponse(row, depth + 1)) as T;
+    let copy: unknown[] | null = null;
+    for (let index = 0; index < value.length; index += 1) {
+      const row = value[index];
+      const drop = row != null
+        && typeof row === "object"
+        && FILE_ROW_PATH_KEYS.some((key) => {
+          const candidate = rowField(row, key);
+          return typeof candidate === "string" && laneShareIsAdeStatePath(candidate);
+        });
+      if (drop) {
+        copy ??= value.slice(0, index);
+        continue;
+      }
+      const next = laneShareScrubFileResponse(row, depth + 1);
+      if (copy) {
+        copy.push(next);
+      } else if (next !== row) {
+        copy = value.slice(0, index);
+        copy.push(next);
+      }
+    }
+    return (copy ?? value) as T;
   }
-  const out: Record<string, unknown> = {};
-  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) out[key] = laneShareScrubFileResponse(entry, depth + 1);
-  return out as T;
+  let copy: Record<string, unknown> | null = null;
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    const next = laneShareScrubFileResponse(entry, depth + 1);
+    if (next !== entry) {
+      copy ??= { ...(value as Record<string, unknown>) };
+      copy[key] = next;
+    }
+  }
+  return (copy ?? value) as T;
 }

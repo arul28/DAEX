@@ -18,10 +18,12 @@ import {
   clerkBudgetSpent,
   clerkUnavailable,
   COLUMNS,
+  deleteClerkAccountCache,
   effectiveClosedAt,
   effectiveState,
   giverView,
   isUniqueViolation,
+  LANE_SHARE_CLERK_VERIFY_TTL_MS,
   type LaneShareEnv,
   LIST_LIMIT,
   LIVE_STATES,
@@ -258,9 +260,16 @@ const isInvitee = (row: ShareRow, account: ClerkAccount, userId: string): boolea
 async function handleOpen(env: LaneShareEnv, userId: string, id: string, now: number): Promise<Response> {
   const row = await loadRow(env, id);
   if (row?.giver_user_id === userId) return json({ role: "giver", grant: giverView(row, now) } satisfies LaneShareOpenResponse);
-  if (row && row.receiver_user_id === userId) return json({ role: "receiver", grant: receiverView(row, now) } satisfies LaneShareOpenResponse);
-  // Asked for every other caller, whether or not the row exists: the answer must not tell them apart.
-  const account = await budgetedClerkAccount(env, userId, now);
+  if (row && row.receiver_user_id === userId) {
+    const role = row.state === "pending" ? "invitee" : "receiver";
+    return json({ role, grant: receiverView(row, now) } satisfies LaneShareOpenResponse);
+  }
+  // Asked for every other caller, whether or not the row exists: the answer and
+  // cache/live Clerk path must not tell an unknown id apart from an uninvited one.
+  const account = await budgetedClerkAccount(env, userId, now, {
+    cacheTtlMs: LANE_SHARE_CLERK_VERIFY_TTL_MS,
+    retryLiveIf: (cached) => !(row && isInvitee(row, cached, userId)),
+  });
   if (account === "over_budget") return clerkBudgetSpent();
   if (!account) return clerkUnavailable();
   if (!row || !isInvitee(row, account, userId)) return notFound();
@@ -269,13 +278,17 @@ async function handleOpen(env: LaneShareEnv, userId: string, id: string, now: nu
 
 async function handleAccept(env: LaneShareEnv, userId: string, id: string, now: number): Promise<Response> {
   const row = await loadRow(env, id);
-  // The same receiver again (a retry, a second device): nothing to change.
-  if (row && row.receiver_user_id === userId) return json({ grant: receiverView(row, now) });
+  // The same receiver again (a retry, a second device) on an already-accepted/closed share: nothing to change.
+  if (row && row.receiver_user_id === userId && row.state !== "pending") return json({ grant: receiverView(row, now) });
   if (row?.giver_user_id === userId) return fail("self_invite", "You can't accept your own lane share.", 400);
-  const account = await budgetedClerkAccount(env, userId, now);
+  const directlyBound = Boolean(row && row.receiver_user_id === userId && row.state === "pending");
+  const account = await budgetedClerkAccount(env, userId, now, {
+    cacheTtlMs: LANE_SHARE_CLERK_VERIFY_TTL_MS,
+    retryLiveIf: (cached) => !(row && (directlyBound || isInvitee(row, cached, userId))),
+  });
   if (account === "over_budget") return clerkBudgetSpent();
   if (!account) return clerkUnavailable();
-  if (!row || !isInvitee(row, account, userId)) {
+  if (!row || (!directlyBound && !isInvitee(row, account, userId))) {
     logLaneShare({ event: "lane_share.refused", userId, code: "accept_not_found" });
     return notFound();
   }
@@ -286,12 +299,12 @@ async function handleAccept(env: LaneShareEnv, userId: string, id: string, now: 
   await settleLane(env, row.giver_user_id, row.lane_id, now);
   let changes: number;
   try {
-    // One conditional write: of two accepts at once only one sees a pending, unclaimed row.
+    // One conditional write: of two accepts at once only one sees a pending row (unclaimed or bound to this user).
     const result = await env.DB.prepare(`
       update lane_shares set state = 'active', receiver_user_id = ?, receiver_label = ?, accepted_at = ?, updated_at = ?, version = version + 1
-      where id = ? and state = 'pending' and receiver_user_id is null and giver_user_id <> ?
+      where id = ? and state = 'pending' and (receiver_user_id is null or receiver_user_id = ?) and giver_user_id <> ?
         and invite_expires_at > ? and (ends_at is null or ends_at > ?)
-    `).bind(userId, boundedDisplayText(account.displayName, MAX_GIVER_LABEL), now, now, id, userId, now, now).run();
+    `).bind(userId, boundedDisplayText(account.displayName, MAX_GIVER_LABEL), now, now, id, userId, userId, now, now).run();
     changes = result.meta?.changes ?? 0;
   } catch (error) {
     if (!isUniqueViolation(error)) throw error;
@@ -299,13 +312,13 @@ async function handleAccept(env: LaneShareEnv, userId: string, id: string, now: 
     return alreadyShared(userId, id);
   }
   const current = await reload(env, id);
-  if (changes === 1 || current.receiver_user_id === userId) {
+  if (changes === 1 || (current.receiver_user_id === userId && current.state === "active")) {
     if (changes === 1) logLaneShare({ event: "lane_share.accepted", userId, grantId: id });
     return json({ grant: receiverView(current, now) });
   }
   const after = effectiveState(current, now);
   if (after === "expired") return fail("invite_expired", "This invite has expired. Ask for a new one.", 410);
-  if (current.receiver_user_id !== null) return notFound();
+  if (current.receiver_user_id !== null && current.receiver_user_id !== userId) return notFound();
   return shareClosed();
 }
 
@@ -414,6 +427,7 @@ async function handleMove(request: Request, env: LaneShareEnv, userId: string, i
  * answers them the same 404 as one they may not see.
  */
 export async function closeLaneSharesForAccount(env: { DB: D1Database }, userId: string, now: number = Date.now()): Promise<void> {
+  await deleteClerkAccountCache(env.DB, userId);
   await env.DB.batch([
     env.DB.prepare(`
       delete from lane_shares

@@ -23,6 +23,7 @@ import { useLaneShareDefaults, writeLaneShareDefaults, type LaneShareDefaults } 
 import {
   formatLaneShareEnd,
   laneShareAccessText,
+  laneShareGuestLabel,
   isLiveLaneShare,
   laneSharePresetText,
   laneShareGrantStateLabel,
@@ -133,18 +134,27 @@ function LanesYouShared() {
   const [menu, setMenu] = React.useState<{ point: ContextMenuState; entry: LaneShareGivenEntry } | null>(null);
   const [busyGroup, setBusyGroup] = React.useState<string | null>(null);
 
-  // The list is the account's: read straight from the account directory, so
-  // it shows with every computer off. A copy of the open project that is
-  // online adds what only the lane's computer knows (rights, usage,
-  // connections) to its own rows.
-  // Each read takes a number; an answer that a newer read (or an unmount) replaced is dropped.
+  // A local runtime shares this desktop's account, so its account-scoped list
+  // avoids a duplicate `GET /lane-shares/given` call. A remote runtime may be
+  // paired to another account, so keep the merged desktop-directory read there.
   const loadSeq = React.useRef(0);
   const load = React.useCallback(async () => {
     const seq = ++loadSeq.current;
     const listPin = active ? pinRef.current : null;
+    if (listPin?.kind === "local") {
+      try {
+        const result = await window.ade.laneShare.list({ scope: "account" }, listPin);
+        if (seq !== loadSeq.current) return;
+        setState({ status: "ready", data: result?.shares ?? [], problem: null });
+        return;
+      } catch (error) {
+        if (seq !== loadSeq.current) return;
+        logRendererDebugEvent("lane_share.by_me_runtime_list_failed", { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
     const [account, runtime] = await Promise.allSettled([
       window.ade.laneShareGuest.listGiven(),
-      listPin ? window.ade.laneShare.list({ scope: "account" }, listPin) : Promise.resolve(null),
+      listPin?.kind === "remote" ? window.ade.laneShare.list({ scope: "account" }, listPin) : Promise.resolve(null),
     ]);
     if (seq !== loadSeq.current) return;
     if (account.status === "rejected" && (runtime.status === "rejected" || runtime.value == null)) {
@@ -152,7 +162,6 @@ function LanesYouShared() {
       return;
     }
     if (runtime.status === "rejected") {
-      // The rows still show from the account, without rights, usage or connections.
       logRendererDebugEvent("lane_share.by_me_runtime_list_failed", { error: runtime.reason instanceof Error ? runtime.reason.message : String(runtime.reason) });
     }
     const enriched = runtime.status === "fulfilled" && runtime.value ? runtime.value.shares ?? [] : [];
@@ -235,7 +244,7 @@ function LanesYouShared() {
   const menuEntries = (entry: LaneShareGivenEntry): ContextMenuEntry[] => {
     const live = isLiveLaneShare(entry);
     const pending = revokePending[entry.grantId] === true;
-    const who = entry.receiverEmail ?? "this person";
+    const who = laneShareGuestLabel(entry, "this person");
     return [
       {
         kind: "item",
@@ -367,7 +376,7 @@ function SharedByMeRow({ entry, revokePending, onMenu }: {
     : { ...laneShareStateLabel(entry), title: undefined };
   const risk = entry.risk?.level ?? entry.directoryRisk;
   const usage = laneShareUsageText(entry);
-  const who = entry.receiverEmail ?? "Guest";
+  const who = laneShareGuestLabel(entry);
   return (
     <div className="ade-shr-row" data-list="by-me">
       <div className="ade-shr-cell ade-shr-main">

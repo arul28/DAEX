@@ -247,16 +247,50 @@ export function laneShareEmailNote(directory: { emailSent?: boolean; emailNotSen
   }
 }
 
+/** A guest's display label when the owner views a share: name first, else email, else fallback. */
+export function laneShareGuestLabel(
+  entry: Pick<LaneShareGivenEntry, "receiverLabel" | "receiverEmail"> | null | undefined,
+  fallback = "Guest",
+): string {
+  return entry?.receiverLabel?.trim() || entry?.receiverEmail?.trim() || fallback;
+}
+
+/** Seeds `run.models` with `defaultModels` when `startChats` is on and no models are picked yet. */
+export function withDefaultLaneShareModels(
+  rights: LaneShareRights,
+  defaultModels: readonly string[] | undefined,
+): LaneShareRights {
+  if (!rights.run.startChats || rights.run.models.length > 0 || !defaultModels || defaultModels.length === 0) {
+    return rights;
+  }
+  return { ...rights, run: { ...rights.run, models: [...defaultModels] } };
+}
+
 /** A preset's rights on top of `rights`: a preset changes what the person may do; privacy and the end date stay. */
-export function withLaneSharePreset(rights: LaneShareRights, preset: LaneSharePresetName): LaneShareRights {
+export function withLaneSharePreset(
+  rights: LaneShareRights,
+  preset: LaneSharePresetName,
+  defaultModels?: readonly string[],
+): LaneShareRights {
   const next = laneSharePresetRights(preset);
-  return { ...next, privacy: rights.privacy, limits: { ...next.limits, endsAt: rights.limits.endsAt } };
+  const merged: LaneShareRights = {
+    ...next,
+    ...(preset === "collaborate" && rights.run.models.length > 0
+      ? { run: { ...next.run, models: rights.run.models } }
+      : {}),
+    privacy: rights.privacy,
+    limits: { ...next.limits, endsAt: rights.limits.endsAt },
+  };
+  return preset === "collaborate" ? withDefaultLaneShareModels(merged, defaultModels) : merged;
 }
 
 /** The preset a rights object matches, or "custom" (privacy and the end date are the owner's own on top of any preset). */
 export function laneShareRightsPreset(rights: LaneShareRights): LaneSharePresetName | "custom" {
   const label = laneSharePresetLabel(rights);
-  return sameLaneShareRights(rights, withLaneSharePreset(rights, label)) ? label : "custom";
+  const base = withLaneSharePreset(rights, label);
+  // Picking allowed models on Collaborate is expected so "New chat" works out of the box.
+  const expected = label === "collaborate" ? { ...base, run: { ...base.run, models: rights.run.models } } : base;
+  return sameLaneShareRights(rights, expected) ? label : "custom";
 }
 
 /** A share's access level as every row names it: from its rights when this computer has them (Custom included), else the directory's label. */

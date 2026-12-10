@@ -407,17 +407,18 @@ async function runGitCheckIgnoreBatch(args: {
   paths: string[];
   timeoutMs?: number;
   submodulesLeft?: number;
+  noIndex?: boolean;
 }): Promise<Set<string> | null> {
   if (args.paths.length === 0) return new Set<string>();
-  const result = await runGit(["check-ignore", "--stdin"], {
+  const result = await runGit(["check-ignore", ...(args.noIndex ? ["--no-index"] : []), "-z", "--stdin"], {
     cwd: args.cwd,
     timeoutMs: args.timeoutMs ?? 7_000,
-    stdin: `${args.paths.join("\n")}\n`,
+    stdin: `${args.paths.join("\0")}\0`,
   });
   const ignored = new Set(
     result.stdout
-      .split(/\r?\n/)
-      .map((line) => normalizeRelative(line.trim()))
+      .split("\0")
+      .map((entry) => normalizeRelative(entry))
       .filter(Boolean)
   );
   // check-ignore exits 1 when nothing matched.
@@ -1120,8 +1121,26 @@ export function createFileService({
     for (const rel of candidates) {
       if (isAdeDirName(rel.split("/")[0] ?? "")) refuse();
     }
-    const ignored = await runGitCheckIgnoreBatch({ cwd: rootPath, paths: [...candidates] });
+    const ignored = await runGitCheckIgnoreBatch({ cwd: rootPath, paths: [...candidates], noIndex: true });
     if (!ignored || [...candidates].some((rel) => ignored.has(normalizeRelative(rel)))) refuse();
+  };
+
+  /**
+   * Filters search/quick-open results for a lane-sharing guest (`refuseIgnored`):
+   * drops `.ade/` paths and asks git fresh so tracked-but-gitignored files
+   * (returned by `git grep`) never leak. Fails closed if git cannot answer.
+   */
+  const filterSharedVisibleItems = async <T extends { path: string }>(rootPath: string, items: T[]): Promise<T[]> => {
+    const normalized: Array<{ item: T; rel: string }> = [];
+    for (const item of items) {
+      const rel = normalizeRelative(item.path);
+      if (rel && !isAdeDirName(rel.split("/")[0] ?? "")) normalized.push({ item, rel });
+    }
+    if (normalized.length === 0) return [];
+    const uniquePaths = [...new Set(normalized.map((entry) => entry.rel))];
+    const ignored = await runGitCheckIgnoreBatch({ cwd: rootPath, paths: uniquePaths, noIndex: true });
+    if (!ignored) return [];
+    return normalized.filter((entry) => !ignored.has(entry.rel)).map((entry) => entry.item);
   };
 
   const isIgnoredPath = async (rootPath: string, relPath: string, includeIgnored: boolean): Promise<boolean> => {
@@ -1800,17 +1819,19 @@ export function createFileService({
       // query still guard on their own side (global search, chat.fileSearch).
       const query = args.query.trim();
       const limit = typeof args.limit === "number" ? Math.max(1, Math.min(500, args.limit)) : 120;
+      const fetchLimit = args.refuseIgnored ? Math.min(500, Math.max(limit * 4, 250)) : limit;
       if (args.refreshIndex) indexService.invalidateWorkspace(args.workspaceId);
-      return await indexService.quickOpen({
+      const items = await indexService.quickOpen({
         workspaceId: args.workspaceId,
         rootPath: workspace.rootPath,
         query,
-        limit,
-        includeIgnored: Boolean(args.includeIgnored),
+        limit: fetchLimit,
+        includeIgnored: args.refuseIgnored ? false : Boolean(args.includeIgnored),
         allowComposerPrefixFallback: Boolean(args.allowComposerPrefixFallback),
         includeDirectories: Boolean(args.includeDirectories),
         ...indexIgnoreOptions(workspace.rootPath),
       });
+      return args.refuseIgnored ? (await filterSharedVisibleItems(workspace.rootPath, items)).slice(0, limit) : items;
     },
 
     /**
@@ -1852,14 +1873,16 @@ export function createFileService({
       const query = args.query.trim();
       if (!query) return [];
       const limit = typeof args.limit === "number" ? Math.max(1, Math.min(5000, args.limit)) : 250;
-      return await indexService.searchText({
+      const fetchLimit = args.refuseIgnored ? Math.min(5000, Math.max(limit * 4, 500)) : limit;
+      const matches = await indexService.searchText({
         workspaceId: args.workspaceId,
         rootPath: workspace.rootPath,
         query,
-        limit,
-        includeIgnored: Boolean(args.includeIgnored),
+        limit: fetchLimit,
+        includeIgnored: args.refuseIgnored ? false : Boolean(args.includeIgnored),
         ...indexIgnoreOptions(workspace.rootPath),
       });
+      return args.refuseIgnored ? (await filterSharedVisibleItems(workspace.rootPath, matches)).slice(0, limit) : matches;
     },
 
     releaseIdleCaches,

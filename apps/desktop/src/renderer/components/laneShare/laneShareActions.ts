@@ -2,7 +2,7 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import type { LaneShareGivenEntry } from "../../../shared/types/laneShare";
 import { showToast } from "../app/toast/toastStore";
 import { confirmDialog } from "../ui/dialog";
-import { laneShareProblem } from "./laneShareModel";
+import { laneShareGuestLabel, laneShareProblem } from "./laneShareModel";
 import { markLaneShareRevokePending, reloadLaneShares } from "./laneShareStore";
 import { requirePin } from "../../lib/requirePin";
 
@@ -23,7 +23,7 @@ function showRevokeFailures(failed: readonly string[], total: number): void {
  * Returns how many the directory recorded.
  */
 export async function revokeLaneShares(
-  entries: readonly Pick<LaneShareGivenEntry, "grantId" | "receiverEmail">[],
+  entries: readonly Pick<LaneShareGivenEntry, "grantId" | "receiverEmail" | "receiverLabel">[],
   pin: OpenProjectBinding | null,
   listKey: string | null,
 ): Promise<{ revoked: number; pendingDirectory: number; failed: string[] }> {
@@ -43,7 +43,7 @@ export async function revokeLaneShares(
         markLaneShareRevokePending(entry.grantId, true);
       }
     } catch (error) {
-      failed.push(`${entry.receiverEmail ?? "A guest"}: ${laneShareProblem(error, { pin }).message}`);
+      failed.push(`${laneShareGuestLabel(entry, "A guest")}: ${laneShareProblem(error, { pin }).message}`);
     }
   }
   await reloadLaneShares(listKey, pin);
@@ -75,7 +75,7 @@ export async function revokeLaneShares(
  * read (about 30 seconds) and refuses every new connection at once.
  */
 export async function revokeGivenShares(
-  entries: readonly Pick<LaneShareGivenEntry, "grantId" | "receiverEmail">[],
+  entries: readonly Pick<LaneShareGivenEntry, "grantId" | "receiverEmail" | "receiverLabel">[],
 ): Promise<{ revoked: number; failed: string[] }> {
   let revoked = 0;
   const failed: string[] = [];
@@ -85,7 +85,7 @@ export async function revokeGivenShares(
       markLaneShareRevokePending(entry.grantId, false);
       revoked += 1;
     } catch (error) {
-      failed.push(`${entry.receiverEmail ?? "A guest"}: ${laneShareProblem(error).message}`);
+      failed.push(`${laneShareGuestLabel(entry, "A guest")}: ${laneShareProblem(error).message}`);
     }
   }
   if (failed.length > 0) {
