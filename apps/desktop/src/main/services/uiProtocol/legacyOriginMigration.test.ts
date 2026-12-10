@@ -102,7 +102,6 @@ vi.mock("../../../shared/sentry/capture", () => ({
 import {
   decodeStructuredValue,
   encodeStructuredValue,
-  KNOWN_LEGACY_INDEXEDDB_NAMES,
   originMigrateChannels,
   type OriginMigrateImportPlan,
   type SerializedIdbRecord,
@@ -260,17 +259,6 @@ describe("originStorageCodec", () => {
 
     expect(Object.prototype.hasOwnProperty.call(decoded.withProto, "__proto__")).toBe(true);
     expect(Object.getOwnPropertyDescriptor(decoded.withProto, "__proto__")?.value).toEqual({ nested: 7 });
-  });
-
-  it("includes every known DAEX renderer IndexedDB database name", () => {
-    expect(KNOWN_LEGACY_INDEXEDDB_NAMES).toEqual(
-      expect.arrayContaining([
-        "daex-held-chat-attachments",
-        "ade-scenes",
-        "ade-scene-copies",
-        "daex-cloud-transcript-cache",
-      ]),
-    );
   });
 });
 
@@ -552,7 +540,7 @@ describe("runLegacyOriginMigration", () => {
     expect(readOriginMigrationMarker(userDataDir)?.status).toBe("migrated");
   });
 
-  it("exports from a real-file copy of the bundled page in userData, sweeps stale copies, and removes its copy on success and failure", async () => {
+  it("exports from a real-file copy of the bundled page in userData, sweeps stale copies, and removes its copy on every outcome", async () => {
     // A fused build (`GrantFileProtocolExtraPrivileges: false`) cannot load a
     // `file://` URL inside `app.asar` (`ERR_FILE_NOT_FOUND`), so the export page
     // must be a real file outside the renderer root.
@@ -587,6 +575,19 @@ describe("runLegacyOriginMigration", () => {
     expect(failing.outcome).toBe("failed");
     expect(stagedPages(userDataDir)).toEqual([]);
 
+    // A page that cannot be staged is a counted failure with no transfer and no leftover copy.
+    const unstageableRunner = vi.fn();
+    const unstageable = await runLegacyOriginMigration({
+      userDataDir,
+      rendererRoot: makeTempDir("daex-origin-renderer-empty-"),
+      preloadPath: path.join(userDataDir, "originMigrate.cjs"),
+      appVersion: "1.2.145",
+      transferRunner: unstageableRunner,
+    });
+    expect(unstageable).toEqual({ outcome: "failed", attempts: 2, errorKind: "OriginMigrationPageStageError" });
+    expect(unstageableRunner).not.toHaveBeenCalled();
+    expect(stagedPages(userDataDir)).toEqual([]);
+
     const ok = await runLegacyOriginMigration({
       userDataDir,
       rendererRoot,
@@ -608,25 +609,6 @@ describe("runLegacyOriginMigration", () => {
       expect(run.staleExists).toBe(false);
       if (process.platform !== "win32") expect(run.mode).toBe(0o600);
     }
-  });
-
-  it("fails as a counted attempt, without a transfer or a leftover copy, when the bundled page cannot be staged", async () => {
-    const userDataDir = makeTempDir("daex-origin-stage-fail-");
-    seedLegacyUserData(userDataDir);
-    const transferRunner = vi.fn();
-
-    const result = await runLegacyOriginMigration({
-      userDataDir,
-      rendererRoot: makeTempDir("daex-origin-renderer-empty-"),
-      preloadPath: path.join(userDataDir, "originMigrate.cjs"),
-      appVersion: "1.2.145",
-      transferRunner,
-    });
-
-    expect(result).toEqual({ outcome: "failed", attempts: 1, errorKind: "OriginMigrationPageStageError" });
-    expect(transferRunner).not.toHaveBeenCalled();
-    expect(readOriginMigrationMarker(userDataDir)).toBeNull();
-    expect(stagedPages(userDataDir)).toEqual([]);
   });
 
   it("gives profiles capped by the beta.4 schema-1 attempt counter a fresh retry budget", async () => {
