@@ -340,6 +340,7 @@
 .ade-ls-row-handle { overflow: hidden; text-overflow: ellipsis; font-size: 11.5px; font-weight: 400; color: var(--kit-text-3); }
 .ade-ls-row-sub { display: flex; min-width: 0; align-items: center; gap: 8px; overflow: hidden; white-space: nowrap; font-size: 11.5px; color: var(--kit-text-3); }
 .ade-ls-row-sub[data-here] { color: var(--kit-ok); }
+.ade-ls-row-context { display: block; overflow: hidden; text-overflow: ellipsis; color: var(--kit-text-2); }
 .ade-ls-row-sub[data-tone="warn"] { color: var(--kit-warn); }
 .ade-ls-row-flag { color: var(--kit-text-3); }
 .ade-ls-row-flag::before { content: ""; display: inline-block; width: 3px; height: 3px; margin: 0 6px 2px 0; border-radius: 999px; background: currentColor; opacity: 0.6; vertical-align: middle; }
@@ -393,3 +394,13 @@
 .ade-ls-landing-actions .ade-ls-landing-sub { margin: 0 auto 0 0; }
 .ade-ls-landing-asked { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: 10px; background: color-mix(in srgb, var(--color-fg) 3.5%, transparent); color: var(--color-fg); }
 .ade-ls-landing-asked-title { font-size: 13px; font-weight: 500; }
+
+/* The guest's welcome: who shared it, the access, what it lets them do. */
+.ade-ls-welcome { display: flex; min-width: 0; align-items: flex-start; gap: 12px; padding: 14px 14px 14px 16px; border: 1px solid var(--kit-rule); border-radius: 12px; background: color-mix(in srgb, var(--color-accent) 5%, transparent); }
+.ade-ls-welcome-body { display: flex; flex: 1 1 auto; min-width: 0; flex-direction: column; gap: 4px; }
+.ade-ls-welcome-title { margin: 0; font-size: 13.5px; font-weight: 600; line-height: 1.35; color: var(--color-fg); }
+.ade-ls-welcome-sub { margin: 0; font-size: 12px; line-height: 1.45; color: var(--kit-text-2); }
+.ade-ls-welcome-list { display: flex; flex-direction: column; gap: 3px; margin: 6px 0 0; padding: 0; list-style: none; font-size: 12px; color: var(--kit-text-2); }
+.ade-ls-welcome-list li { display: flex; align-items: center; gap: 7px; }
+.ade-ls-welcome-list svg { flex: none; color: var(--kit-ok); }
+.ade-ls-asked-chip { display: inline-flex; flex: none; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border-radius: 999px; background: var(--kit-active); font-size: 11.5px; color: var(--kit-text-2); }

@@ -5,7 +5,6 @@ import { resolveModelDescriptor } from "../../../shared/modelRegistry";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import {
   LANE_SHARE_GUEST_UI_TOOL_DOMAINS,
-  LANE_SHARE_PRESET_NAMES,
   LANE_SHARE_TOOL_DOMAINS,
   LANE_SHARE_TOOL_READS,
   laneShareLowRiskSummary,
@@ -26,6 +25,7 @@ import {
   laneShareQuickEnds,
 } from "./laneShareModel";
 import { LANE_SHARE_MODE_TITLES, LANE_SHARE_REASONING_TITLES } from "./laneShareUi";
+import { LANE_SHARE_ROLES } from "./laneShareIdentity";
 import "./laneShare.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -81,22 +81,23 @@ export function LaneSharePresetPicker({
 }) {
   return (
     <div className="kit-seg ade-ls-preset" data-case="sentence" role="group" aria-label={label} data-testid="lane-share-preset">
-      {LANE_SHARE_PRESET_NAMES.map((name) => (
+      {LANE_SHARE_ROLES.map((role) => (
         <button
-          key={name}
+          key={role.preset}
           type="button"
-          aria-pressed={value === name}
+          aria-pressed={value === role.preset}
+          title={role.hint}
           disabled={disabled}
-          onClick={() => onChange(name)}
+          onClick={() => onChange(role.preset)}
         >
-          {LANE_SHARE_PRESET_LABELS[name]}
+          {role.label}
         </button>
       ))}
-      {value === "custom" ? (
+      {LANE_SHARE_ROLES.some((role) => role.preset === value) ? null : (
         <button type="button" aria-pressed disabled>
-          Custom
+          {value === "custom" ? "Custom" : LANE_SHARE_PRESET_LABELS[value] ?? "Custom"}
         </button>
-      ) : null}
+      )}
     </div>
   );
 }

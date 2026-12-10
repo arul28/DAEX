@@ -15,21 +15,24 @@ import type {
  * panel can be clicked through. Without the flag the preview shares nothing.
  */
 
-export function browserMockLaneShareEnabled(): boolean {
+/** The flag's value, kept for the tab so in-app navigation (which drops the query) keeps the scenario. */
+function mockLaneShareFlag(): string {
   try {
-    return Boolean(new URLSearchParams(window.location.search).get("mockLaneShare"));
-  } catch {
-    return false;
-  }
-}
-
-function mockLaneShareLaneQuery(): string {
-  try {
-    const value = new URLSearchParams(window.location.search).get("mockLaneShare") ?? "";
-    return value === "1" ? "" : value.trim().toLowerCase();
+    const fromUrl = new URLSearchParams(window.location.search).get("mockLaneShare");
+    if (fromUrl) window.sessionStorage.setItem("ade.mockLaneShare", fromUrl);
+    return fromUrl ?? window.sessionStorage.getItem("ade.mockLaneShare") ?? "";
   } catch {
     return "";
   }
+}
+
+export function browserMockLaneShareEnabled(): boolean {
+  return Boolean(mockLaneShareFlag());
+}
+
+function mockLaneShareLaneQuery(): string {
+  const value = mockLaneShareFlag();
+  return value === "1" ? "" : value.trim().toLowerCase();
 }
 
 const HOUR = 3_600_000;
@@ -80,7 +83,7 @@ export function createBrowserMockLaneShare(lanes: ReadonlyArray<{ id: string; na
   let shares: LaneShareGivenEntry[] = [
     entry({ preset: "collaborate", receiverEmail: "maya@orbit.dev", receiverLabel: "Maya Okafor", connectedDevices: 1, lastSeenAt: now - 2 * 60_000 }),
     entry({ preset: "suggest", receiverEmail: "theo@lindqvist.io", receiverLabel: "Theo Lindqvist", lastSeenAt: now - 3 * HOUR }),
-    entry({ preset: "watch", state: "pending", receiverGithubLogin: "priya-r", origin: "github", acceptedAt: null, inviteExpiresAt: now + 19 * HOUR, createdAt: now - 5 * HOUR }),
+    entry({ preset: "watch", state: "pending", receiverGithubLogin: "priya-r", origin: "github", acceptedAt: null, inviteExpiresAt: now + 19 * HOUR, createdAt: now - 5 * HOUR, usage: null }),
   ];
   const link = (kind: "knock" | "once", preset: LaneSharePresetName): LaneShareLinkView => {
     const id = `lk_${hex(32)}`;
@@ -164,7 +167,11 @@ export function createBrowserMockLaneShare(lanes: ReadonlyArray<{ id: string; na
     resendInvite: async (args: { grantId: string }) => ({ grantId: args.grantId, directory: { emailSent: true } }),
     listReceived: async () => ({ shares: [], pendingInvitesUnavailable: false }),
     leave: async (args: { grantId: string }) => ({ grantId: args.grantId, state: "left" }),
-    move: async () => { throw new Error("Moving chats isn't available in the browser preview."); },
+    // Listing moves is empty here; starting one is not part of the preview.
+    move: async (action: string) => {
+      if (action === "moveList") return { moves: [] };
+      throw new Error("Moving chats isn't available in the browser preview.");
+    },
     links: async () => links,
     createLink: async (args: { laneId: string; kind: "knock" | "once"; preset?: string; reset?: boolean }) => {
       const preset = (args.preset ?? "suggest") as LaneSharePresetName;
@@ -206,8 +213,28 @@ export function createBrowserMockLaneShare(lanes: ReadonlyArray<{ id: string; na
     },
   };
 
+  // A lane shared with this account: Sam's, on a computer that is off, so the
+  // guest view shows its welcome, "Ask for more access" and Wake.
+  const received = {
+    grantId: `ls_${hex(32)}`,
+    state: "active",
+    laneId: "sam-pricing-lane",
+    repoKey: "github.com/northwind/pricing",
+    projectLabel: "pricing",
+    laneLabel: "Pricing page redesign",
+    preset: "suggest",
+    risk: "low" as const,
+    giverLabel: "Sam Rivera",
+    receiverEmail: "you@example.com",
+    endsAt: null,
+    inviteExpiresAt: null,
+    createdAt: now - 2 * HOUR,
+    acceptedAt: now - 2 * HOUR,
+  };
+  let upgradeAsked = false;
+
   const laneShareGuest = {
-    listReceived: async () => ({ shares: [], pendingInvitesUnavailable: false }),
+    listReceived: async () => ({ shares: [received], pendingInvitesUnavailable: false }),
     listGiven: async () => [
       ...shares.map((share) => ({ ...share, local: false })),
       entry({ preset: "watch", laneId: "other-lane", receiverEmail: "sam@northwind.co", receiverLabel: "Sam Rivera", state: "ended", local: false }),
@@ -216,7 +243,8 @@ export function createBrowserMockLaneShare(lanes: ReadonlyArray<{ id: string; na
     open: async () => ({ role: "none" as const, grant: null }),
     accept: async () => { throw new Error("Lane sharing isn't available in the browser preview."); },
     leave: async (args: { grantId: string }) => ({ grantId: args.grantId, state: "left" }),
-    connect: async () => { throw new Error("Lane sharing isn't available in the browser preview."); },
+    // No ticket: the owner's computer is offline.
+    connect: async () => ({ laneId: received.laneId, ticket: null, relayUrl: null }) as never,
     openLink: async () => ({
       kind: "knock" as const,
       state: "open" as const,
@@ -229,11 +257,14 @@ export function createBrowserMockLaneShare(lanes: ReadonlyArray<{ id: string; na
       grantId: null,
     }),
     joinLink: async () => ({ outcome: "requested" as const, request: { ...requests[0]!, state: "pending" as const } }),
-    knock: async () => ({ request: { ...requests[0]!, kind: "upgrade" as const } }),
-    myRequests: async () => [],
+    knock: async () => {
+      upgradeAsked = true;
+      return { request: { ...requests[0]!, kind: "upgrade" as const, grantId: received.grantId, wantedPreset: "collaborate" as const } };
+    },
+    myRequests: async () => (upgradeAsked ? [{ ...requests[0]!, kind: "upgrade" as const, grantId: received.grantId, wantedPreset: "collaborate" as const }] : []),
     withdrawRequest: async () => ({ request: { ...requests[0]!, state: "withdrawn" as const } }),
     givenRequests: async () => requests,
-    wake: async () => ({ outcome: "asked" as const, request: null, message: "Arul gets a note to wake it.", minutesLeftToday: null }),
+    wake: async () => ({ outcome: "asked" as const, request: null, message: "Sam gets a note to wake it.", minutesLeftToday: null }),
   };
   return { laneShare, laneShareGuest };
 }

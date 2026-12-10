@@ -669,18 +669,24 @@ function PersonRow({
   );
 }
 
-function RequestRow({
+export function RequestRow({
   request,
   disabled,
   busy,
   onApprove,
   onDeny,
+  context = null,
+  elsewhere = null,
 }: {
   request: LaneShareGiverRequestView;
   disabled: boolean;
   busy: boolean;
   onApprove: (role?: LaneShareRole) => void;
   onDeny: () => void;
+  /** Where the lane is, for a list of every lane's requests. */
+  context?: string | null;
+  /** Why this window can't answer it (the lane is on another computer). */
+  elsewhere?: string | null;
 }) {
   const person = laneShareRequester(request);
   const wanted = laneShareRoleOf(request.wantedPreset);
@@ -696,9 +702,11 @@ function RequestRow({
           {person.name}
           {person.handle ? <span className="ade-ls-row-handle">{person.handle}</span> : null}
         </div>
+        {context ? <div className="ade-ls-row-sub ade-ls-row-context" title={context}>{context}</div> : null}
         <div className="ade-ls-row-sub">{ask}</div>
         {request.note ? <q className="ade-ls-request-note">{request.note}</q> : null}
       </div>
+      {elsewhere ? <div className="ade-ls-request-actions ade-ls-row-sub">{elsewhere}</div> : (
       <div className="ade-ls-request-actions">
         <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" disabled={disabled} onClick={onDeny}>Deny</button>
         {request.kind === "join" ? (
@@ -714,6 +722,7 @@ function RequestRow({
           </button>
         )}
       </div>
+      )}
     </li>
   );
 }

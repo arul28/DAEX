@@ -81,6 +81,7 @@
 .ade-shr-text .ade-ls-risk-level { margin-right: 0; }
 
 /* An empty list: one quiet block inside the panel. */
+.ade-shr-requests { margin: 0; padding: 4px; }
 .ade-shr-empty {
   display: flex;
   flex-direction: column;

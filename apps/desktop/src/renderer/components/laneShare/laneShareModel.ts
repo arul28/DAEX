@@ -146,10 +146,11 @@ export function laneShareUsageText(entry: LaneShareGivenEntry): string | null {
   return `${usage.total} message${usage.total === 1 ? "" : "s"}`;
 }
 
+/** The names people see; the Share popover's roles (View, Feedback, Collaborate) use the same words. */
 export const LANE_SHARE_PRESET_LABELS: Record<string, string> = {
-  watch: "Watch",
+  watch: "View",
   comment: "Comment",
-  suggest: "Suggest",
+  suggest: "Feedback",
   collaborate: "Collaborate",
 };
 
