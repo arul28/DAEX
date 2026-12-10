@@ -34,7 +34,7 @@ import { BRAND } from "./brand";
  * ticket are checked here before anything uses them.
  */
 
-const RELAY_CONNECT_PATH = /^\/(?:connect\/[A-Za-z0-9._:-]{1,256}|guest\/v1\.[A-Za-z0-9_-]{32,500})$/;
+const RELAY_CONNECT_PATH = /^\/connect\/[A-Za-z0-9._:-]{1,256}$/;
 
 type LaneShareDirectorySend = (request: {
   method: "GET" | "POST";

@@ -175,7 +175,7 @@ type SocketAttachment = {
   pipePath?: string;
   /** When the socket was accepted; absent on sockets that predate the field. */
   openedAt?: number;
-  /** Lane-share guest grant id (set only for edge-verified `/guest/<token>` sockets). */
+  /** Lane-share guest grant id (set only for edge-verified `/connect/g1.<token>` sockets). */
   guestGrantId?: string;
   ts: number;
 };
@@ -958,14 +958,17 @@ export class TunnelDurableObject implements DurableObject {
     return migratedSource;
   }
 
+  private parseTunnelLimit(raw: string | undefined, fallback: number): number {
+    const parsed = Number(raw ?? fallback);
+    return Number.isFinite(parsed) ? Math.max(1, Math.trunc(parsed)) : fallback;
+  }
+
   private maxTunnels(): number {
-    const raw = Number(this.env.MAX_TUNNELS_PER_MACHINE ?? DEFAULT_MAX_TUNNELS_PER_MACHINE);
-    return Number.isFinite(raw) ? Math.max(1, Math.trunc(raw)) : DEFAULT_MAX_TUNNELS_PER_MACHINE;
+    return this.parseTunnelLimit(this.env.MAX_TUNNELS_PER_MACHINE, DEFAULT_MAX_TUNNELS_PER_MACHINE);
   }
 
   private maxGuestTunnels(): number {
-    const raw = Number(this.env.MAX_GUEST_TUNNELS_PER_MACHINE ?? DEFAULT_MAX_GUEST_TUNNELS_PER_MACHINE);
-    return Number.isFinite(raw) ? Math.max(1, Math.trunc(raw)) : DEFAULT_MAX_GUEST_TUNNELS_PER_MACHINE;
+    return this.parseTunnelLimit(this.env.MAX_GUEST_TUNNELS_PER_MACHINE, DEFAULT_MAX_GUEST_TUNNELS_PER_MACHINE);
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {

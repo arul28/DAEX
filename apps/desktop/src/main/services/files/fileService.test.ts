@@ -146,20 +146,25 @@ describe("fileService", () => {
       git(["config", "user.email", "test@example.com"]);
       git(["config", "user.name", "Test"]);
       fs.mkdirSync(path.join(rootPath, "src"), { recursive: true });
+      fs.mkdirSync(path.join(rootPath, "secrets"), { recursive: true });
       fs.mkdirSync(path.join(rootPath, ".ade", "notes"), { recursive: true });
-      fs.writeFileSync(path.join(rootPath, ".gitignore"), ".env\n", "utf8");
+      fs.writeFileSync(path.join(rootPath, ".gitignore"), ".env\nsecrets/\n", "utf8");
       fs.writeFileSync(path.join(rootPath, ".env"), "NEEDLE_SECRET=1\n", "utf8");
+      fs.writeFileSync(path.join(rootPath, "secrets", "秘密.txt"), "NEEDLE_SECRET=2\n", "utf8");
       fs.writeFileSync(path.join(rootPath, ".ade", "notes", "p.md"), "NEEDLE_SECRET\n", "utf8");
       fs.writeFileSync(path.join(rootPath, "src", "ok.ts"), "export const x = 'NEEDLE_SECRET';\n", "utf8");
-      // Force-track .env so `git grep` finds it as a tracked-but-gitignored file.
-      git(["add", "-f", ".env", "src/ok.ts", ".gitignore"]);
+      // Force-track ignored ASCII + Unicode files so `git grep` finds them as tracked-but-gitignored files.
+      git(["add", "-f", ".env", "secrets/秘密.txt", "src/ok.ts", ".gitignore"]);
       git(["commit", "-m", "init"]);
 
-      const matches = await service.searchText({ workspaceId: "workspace-1", query: "NEEDLE_SECRET", refuseIgnored: true });
+      // Even with limit: 1, ignored matches must not crowd out visible results.
+      const matches = await service.searchText({ workspaceId: "workspace-1", query: "NEEDLE_SECRET", limit: 1, refuseIgnored: true });
       expect(matches.map((m) => m.path)).toEqual(["src/ok.ts"]);
 
       const quick = await service.quickOpen({ workspaceId: "workspace-1", query: "env", refuseIgnored: true });
       expect(quick.some((item) => item.path === ".env")).toBe(false);
+      const unicodeQuick = await service.quickOpen({ workspaceId: "workspace-1", query: "秘密", refuseIgnored: true });
+      expect(unicodeQuick.some((item) => item.path.includes("秘密"))).toBe(false);
     } finally {
       removeTestTree(rootPath);
     }

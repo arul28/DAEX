@@ -159,10 +159,8 @@ export type LaneShareMoveRequest = { machineKey: string };
 
 export type LaneShareHostRequest = {
   machineKey: string;
-  /** Optional last seen max grant version from a previous `host` read for lightweight 30s polls. */
-  sinceVersion?: number;
-  /** Optional last seen total grant + closed count matching `sinceVersion`. */
-  sinceCount?: number;
+  /** Optional state fingerprint returned by a previous `host` read for lightweight 30s polls. */
+  sinceEtag?: string;
 };
 
 type LaneShareCommon = {
@@ -307,9 +305,9 @@ export type LaneShareHostGrant = {
  */
 export type LaneShareHostResponse = {
   serverTime: number;
-  /** Highest `version` across returned rows (0 when none); echoed back as `sinceVersion` on subsequent polls. */
-  maxVersion?: number;
-  /** True when nothing changed since `(sinceVersion, sinceCount)` and no grant expired lazily. */
+  /** State fingerprint across live and recently closed grants; echoed back as `sinceEtag` on subsequent polls. */
+  etag?: string;
+  /** True when nothing changed since `sinceEtag` (including lazy expirations and per-row edits/revocations). */
   notModified?: boolean;
   grants: LaneShareHostGrant[];
   closed: Array<{

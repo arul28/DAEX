@@ -4559,8 +4559,8 @@ describe("sync host account authentication", () => {
         try {
           guest = await connectGuest(env.port, env.proof, directory);
           // Control chars (Ctrl-C, ESC) and multi-line initialInput are refused.
-          for (const badInput of ["hello\x03world", "hello\x1b[31m", "line1\nline2"]) {
-            const refused = await runCommand(guest.client, `bad-${badInput.length}`, "work.startCliSession", {
+          for (const [index, badInput] of ["hello\x03world", "hello\x1b[31m", "line1\nline2"].entries()) {
+            const refused = await runCommand(guest.client, `bad-${index}`, "work.startCliSession", {
               laneId: sharedLane,
               provider: "claude",
               modelId: "claude-sonnet",

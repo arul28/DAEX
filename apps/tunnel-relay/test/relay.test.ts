@@ -1600,7 +1600,7 @@ describe("durable socket lifecycle", () => {
     expect(storage.getAlarmCalls).toBe(1);
   });
 
-  it("verifies sealed /guest/<token> at the edge, strips client-forged headers, and isolates guest tunnel quotas from the owner", async () => {
+  it("verifies sealed /connect/g1.<token> at the edge, strips client-forged headers, and isolates guest tunnel quotas from the owner", async () => {
     const admissionSecret = "guest-admission-secret-for-test";
     const grantId = `ls_${"9".repeat(32)}`;
     const forwarded: Request[] = [];
@@ -1619,14 +1619,14 @@ describe("durable socket lifecycle", () => {
 
     // Expired or tampered tokens are rejected at the edge before touching the DO.
     const expired = await sealGuestRelayToken(admissionSecret, { mk: MACHINE_KEY, g: grantId, exp: Date.now() - 1_000 });
-    const badRes = await handleRequest(new Request(`https://relay.test/guest/${expired}`, { headers: { Upgrade: "websocket" } }), env);
+    const badRes = await handleRequest(new Request(`https://relay.test/connect/${expired}`, { headers: { Upgrade: "websocket" } }), env);
     expect(badRes.status).toBe(403);
     expect(forwarded).toHaveLength(0);
 
     // Valid token rewrites to /connect/<machineKey>, strips waitMs/kind/path, and tags the DO request.
     const valid = await sealGuestRelayToken(admissionSecret, { mk: MACHINE_KEY, g: grantId, exp: Date.now() + 60_000 });
     const okRes = await handleRequest(
-      new Request(`https://relay.test/guest/${valid}?ready=2&waitMs=25000&kind=apple-stream&path=/x`, {
+      new Request(`https://relay.test/connect/${valid}?ready=2&waitMs=25000&kind=apple-stream&path=/x`, {
         headers: { Upgrade: "websocket", [GUEST_ADMISSION_HEADER]: "forged" },
       }),
       env,
@@ -1639,6 +1639,17 @@ describe("durable socket lifecycle", () => {
     expect(rewritten.searchParams.has("waitMs")).toBe(false);
     expect(rewritten.searchParams.has("kind")).toBe(false);
     expect(forwarded[0]!.headers.get(GUEST_ADMISSION_HEADER)).toBe(grantId);
+
+    // Forged guest header on a plain /connect/<machineKey> is stripped before reaching the DO.
+    const plainRes = await handleRequest(
+      new Request(`https://relay.test/connect/${MACHINE_KEY}?ready=2`, {
+        headers: { Upgrade: "websocket", [GUEST_ADMISSION_HEADER]: grantId },
+      }),
+      env,
+    );
+    expect(plainRes.status).toBe(200);
+    expect(forwarded).toHaveLength(2);
+    expect(forwarded[1]!.headers.has(GUEST_ADMISSION_HEADER)).toBe(false);
 
     // Guest pool isolation: saturating MAX_GUEST_TUNNELS_PER_MACHINE never crowds out the owner.
     const { durable, state } = makeDoHarness({

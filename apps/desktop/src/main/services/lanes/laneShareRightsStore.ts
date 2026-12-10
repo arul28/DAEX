@@ -135,7 +135,15 @@ export type LaneShareLaneState = "active" | "archived" | "missing";
 export type LaneShareRightsStore = ReturnType<typeof createLaneShareRightsStore>;
 
 const PARSED_RIGHTS_CACHE_MAX = 128;
+const RECORD_CACHE_MAX = 256;
 const parsedRightsCache = new Map<string, LaneShareRights>();
+
+function deepFreeze<T>(value: T): T {
+  if (!value || typeof value !== "object" || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const entry of Object.values(value as Record<string, unknown>)) deepFreeze(entry);
+  return value;
+}
 
 function readRights(json: string): LaneShareRights {
   const cached = parsedRightsCache.get(json);
@@ -147,6 +155,7 @@ function readRights(json: string): LaneShareRights {
     // Unreadable: every right off, never a guess.
     parsed = parseLaneShareRights(null);
   }
+  deepFreeze(parsed);
   if (parsedRightsCache.size >= PARSED_RIGHTS_CACHE_MAX) {
     const oldest = parsedRightsCache.keys().next().value;
     if (oldest !== undefined) parsedRightsCache.delete(oldest);
@@ -177,7 +186,15 @@ export function createLaneShareRightsStore(options: {
   const { db } = options;
   const now = options.now ?? Date.now;
   const timeZone = options.timeZone;
-  const recordCache = new Map<string, LaneShareRightsRecord | null>();
+  const recordCache = new Map<string, LaneShareRightsRecord>();
+
+  const cacheRecord = (grantId: string, record: LaneShareRightsRecord): void => {
+    if (!recordCache.has(grantId) && recordCache.size >= RECORD_CACHE_MAX) {
+      const oldest = recordCache.keys().next().value;
+      if (oldest !== undefined) recordCache.delete(oldest);
+    }
+    recordCache.set(grantId, record);
+  };
 
   const row = (grantId: string): RightsRow | null =>
     db.get<RightsRow>(`select * from ${LANE_SHARE_RIGHTS_TABLE} where grant_id = ?`, [grantId]);
@@ -205,10 +222,12 @@ export function createLaneShareRightsStore(options: {
 
   return {
     get(grantId: string): LaneShareRightsRecord | null {
-      if (recordCache.has(grantId)) return recordCache.get(grantId) ?? null;
+      const cached = recordCache.get(grantId);
+      if (cached) return cached;
       const found = row(grantId);
-      const record = found ? toRecord(found) : null;
-      recordCache.set(grantId, record);
+      if (!found) return null;
+      const record = toRecord(found);
+      cacheRecord(grantId, record);
       return record;
     },
 
@@ -241,7 +260,7 @@ export function createLaneShareRightsStore(options: {
         [args.grantId, args.laneId, args.receiverEmail ?? null, rightsJson, at, at, args.createdBy === "agent" ? "agent" : "person"],
       );
       const record = toRecord(row(args.grantId)!);
-      recordCache.set(args.grantId, record);
+      cacheRecord(args.grantId, record);
       return record;
     },
 
@@ -256,7 +275,7 @@ export function createLaneShareRightsStore(options: {
         [JSON.stringify(parseLaneShareRights(rights)), now(), grantId],
       );
       const record = toRecord(row(grantId)!);
-      recordCache.set(grantId, record);
+      cacheRecord(grantId, record);
       return record;
     },
 

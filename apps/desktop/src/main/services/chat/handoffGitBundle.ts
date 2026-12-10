@@ -146,14 +146,28 @@ export function bundlePrerequisites(content: Buffer): string[] {
     .filter((sha) => SHA_PATTERN.test(sha));
 }
 
-/** Reads only the bundle header prefix (up to 1 MiB) when `content` is not in memory. */
+/** Reads the bundle header up through its `\n\n` terminator (bounded to 8 MiB) without loading the whole packfile. */
 async function readBundleHeaderPrefix(bundlePath: string): Promise<Buffer> {
-  const MAX_HEADER_BYTES = 1024 * 1024;
+  const CHUNK_BYTES = 256 * 1024;
+  const MAX_HEADER_BYTES = 8 * 1024 * 1024;
   const handle = await fs.promises.open(bundlePath, "r");
   try {
-    const buf = Buffer.allocUnsafe(MAX_HEADER_BYTES);
-    const { bytesRead } = await handle.read(buf, 0, MAX_HEADER_BYTES, 0);
-    return buf.subarray(0, bytesRead);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let tail = "";
+    while (total < MAX_HEADER_BYTES) {
+      const toRead = Math.min(CHUNK_BYTES, MAX_HEADER_BYTES - total);
+      const buf = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await handle.read(buf, 0, toRead, total);
+      if (bytesRead <= 0) break;
+      const slice = buf.subarray(0, bytesRead);
+      chunks.push(slice);
+      total += bytesRead;
+      const probe = tail + slice.toString("latin1");
+      if (probe.includes("\n\n")) break;
+      tail = slice.subarray(Math.max(0, slice.length - 1)).toString("latin1");
+    }
+    return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
   } finally {
     await handle.close();
   }
@@ -463,6 +477,8 @@ export async function applyHandoffGitBundle(args: {
   handoffId: string;
   branchRef: string;
   bundle: AgentChatCrossMachineGitBundle;
+  /** Local-only temp file path of an already-written bundle (never accepted from a wire payload). */
+  bundleFilePath?: string;
   target: HandoffGitBundleTarget;
   /** Env for `git fetch origin` (destination credentials, no prompts). */
   fetchEnv?: NodeJS.ProcessEnv;
@@ -485,7 +501,11 @@ export async function applyHandoffGitBundle(args: {
   if (!SHA_PATTERN.test(tip) || (snapshot !== null && !SHA_PATTERN.test(snapshot))) {
     throw new Error("The handed-off changes name an invalid commit.");
   }
-  const directPath = typeof bundle.filePath === "string" && bundle.filePath.length > 0 ? bundle.filePath : null;
+  const directPath = typeof args.bundleFilePath === "string"
+    && path.isAbsolute(args.bundleFilePath)
+    && !args.bundleFilePath.startsWith("-")
+    ? args.bundleFilePath
+    : null;
   let content: Buffer | undefined;
   if (directPath) {
     let size = -1;
@@ -770,6 +790,8 @@ type LandHandoffGitBundleArgs<Lane extends HandoffBundleLane> = {
   branchRef: string;
   existingLane: Lane | null;
   fetchEnv?: NodeJS.ProcessEnv;
+  /** Local-only temp file path of an already-written bundle (never accepted from a wire payload). */
+  bundleFilePath?: string;
   /** From another person: hooks off, new lane only (see `applyHandoffGitBundle`). */
   untrusted?: boolean;
   importLane: (input: { branchRef: string; name: string; description: string }) => Promise<Lane>;
@@ -800,6 +822,7 @@ async function landHandoffGitBundleNow<Lane extends HandoffBundleLane>(
       handoffId: args.handoffId,
       branchRef: args.branchRef,
       bundle,
+      ...(args.bundleFilePath ? { bundleFilePath: args.bundleFilePath } : {}),
       ...(args.fetchEnv ? { fetchEnv: args.fetchEnv } : {}),
       target: { kind: "existing_worktree", worktreePath: args.existingLane.worktreePath },
     });
@@ -811,6 +834,7 @@ async function landHandoffGitBundleNow<Lane extends HandoffBundleLane>(
     handoffId: args.handoffId,
     branchRef: args.branchRef,
     bundle,
+    ...(args.bundleFilePath ? { bundleFilePath: args.bundleFilePath } : {}),
     ...(args.fetchEnv ? { fetchEnv: args.fetchEnv } : {}),
     ...(args.untrusted ? { untrusted: true } : {}),
     target: {

@@ -375,7 +375,8 @@ export function createLaneShareGuestCommandPrep(deps: LaneShareGuestCommandPrepD
     if (candidates.length === 0) return true;
     try {
       // Exit 0: at least one is ignored. Exit 1: none is. Anything else: no answer.
-      const result = await runGit(["check-ignore", "--quiet", "--", ...candidates], { cwd: worktree, timeoutMs: 10_000 });
+      // `--no-index` ensures tracked-but-gitignored files are still refused.
+      const result = await runGit(["check-ignore", "--quiet", "--no-index", "--", ...candidates], { cwd: worktree, timeoutMs: 10_000 });
       return result.exitCode !== 1;
     } catch (error) {
       deps.logger.warn("sync_host.lane_share_check_ignore_failed", { error: error instanceof Error ? error.message : String(error) });
@@ -523,12 +524,21 @@ export function createLaneShareGuestCommandPrep(deps: LaneShareGuestCommandPrepD
     const summaryOf = async () => (chat && sessionId ? await chat.getSessionSummary(sessionId).catch(() => null) : null);
     const modelExists = async (provider: string | null | undefined, modelId: string): Promise<boolean> => {
       if (!chat) return false;
+      const matches = (models: unknown): boolean => Array.isArray(models) && models.some((model) => {
+        const record = model as { id?: unknown; modelId?: unknown };
+        return record.id === modelId || record.modelId === modelId;
+      });
       try {
-        const models = await chat.getAvailableModels({ provider: (provider ?? undefined) as AgentChatProvider | undefined });
-        return Array.isArray(models) && models.some((model) => {
-          const record = model as { id?: unknown; modelId?: unknown };
-          return record.id === modelId || record.modelId === modelId;
-        });
+        const targetProvider = (provider ?? undefined) as AgentChatProvider | undefined;
+        const models = await chat.getAvailableModels({ provider: targetProvider });
+        if (matches(models)) return true;
+        // Dynamic providers (OpenCode, Pi, Copilot, etc.) can return an empty passive catalog
+        // on cache miss; refresh the catalog once before refusing an owner-allowed model.
+        if (Array.isArray(models) && models.length === 0 && targetProvider) {
+          const refreshed = await chat.getAvailableModels({ provider: targetProvider, activateRuntime: true });
+          return matches(refreshed);
+        }
+        return false;
       } catch {
         return false;
       }

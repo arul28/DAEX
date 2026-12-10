@@ -20,7 +20,7 @@ this page explains how the code meets them.
 
 | File | Owns |
 |---|---|
-| `apps/account-directory/src/laneShares/` | Directory routes, invites and email limits, tickets, grant rows. |
+| `apps/account-directory/src/laneShares/` | Directory routes, invites and email limits, tickets, sealed guest relay tokens, D1 Clerk cache, grant rows. |
 | `apps/desktop/src/shared/laneShareRights.ts` | Rights type, parser, presets, risk, agent ceiling, display name. |
 | `apps/desktop/src/shared/types/laneShare.ts`, `laneShareDirectory.ts`, `laneShareGuestDirectory.ts` | Contracts, directory shapes, the guest's account calls. |
 | `apps/desktop/src/shared/laneShareMove.ts`, `messageAuthor.ts` | Move trust rules and payload; host-stamped message author. |
@@ -137,7 +137,7 @@ the chats it sent turns into.
 ### Reaching the host
 
 1. The guest asks the directory for a ticket (`POST /lane-shares/:id/connect`) with its own token and its DPoP key thumbprint (desktop in main via `accountBridge.ts`; web with the page's session).
-2. It dials the host's **DAEX Relay** address only; the directory never gives out LAN or tailnet addresses.
+2. It dials the host's **DAEX Relay** address only; the directory never gives out LAN or tailnet addresses. When `GUEST_RELAY_ADMISSION_SECRET` is configured on both `ade-account-directory` and `ade-tunnel-relay`, the directory returns a short-lived (2-minute TTL) sealed `/connect/g1.<token>` URL so guests never learn the raw `machineKey`, revoked guests cannot mint new tokens and are rejected at the relay edge once the token expires (with in-window tokens still refused at host ticket redemption), and guest sockets stay isolated in their own tunnel quota.
 3. It sends a hello with `auth: { kind: "guest", deviceId, ticket, dpop }`. `parseHelloPayload` refuses a guest hello that also carries an account or relay token or a secret.
 4. The host redeems the ticket with its owner's token (`POST /lane-shares/host/redeem`), admits only a hello signed by the ticket's DPoP key, and never writes a pairing record.
 5. `hello_ok.laneShareGuest` names the user and lanes. Refusals: `lane_share_refused`, `lane_share_unavailable` (retry later), `lane_share_paused` (archived lane or no rights set).
@@ -150,7 +150,7 @@ guests-only host (`laneShareGuestsOnly`: no listener, discovery or changesets),
 stopped after two idle minutes.
 
 While a guest is connected, the host re-reads its grant list every 30 s
-(`LANE_SHARE_GRANT_REFRESH_MS`); a missing grant gives no access. With no guest,
+(`LANE_SHARE_GRANT_REFRESH_MS`) using conditional `sinceEtag` polling; a missing grant gives no access. With no guest,
 no timer runs. At most 3 devices per guest per grant.
 
 ### What the host lets through

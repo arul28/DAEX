@@ -5982,10 +5982,8 @@ export type AgentChatCrossMachineBatchMoveContext = AgentChatCrossMachineCapsule
 };
 
 export type AgentChatCrossMachineGitBundle = {
-  /** `git bundle` bytes, base64. Empty when `filePath` carries the local temp bundle file directly. */
+  /** `git bundle` bytes, base64. */
   contentBase64: string;
-  /** Local-only temp file path of an already-written git bundle (never sent over the wire). */
-  filePath?: string;
   bytes: number;
   /** Branch tip the commits end at (equals `source.headSha`). */
   branchHeadSha: string;

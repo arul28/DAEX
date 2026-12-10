@@ -29,8 +29,10 @@ import {
   laneShareStateLabel,
   laneShareUsageText,
   sameLaneShareRights,
+  withDefaultLaneShareModels,
   withLaneSharePreset,
 } from "./laneShareModel";
+import { logRendererDebugEvent } from "../../lib/debugLog";
 import { reloadLaneShares, useLaneShareList, useLaneShareStore, type LaneShareSheetRequest } from "./laneShareStore";
 import { requirePin } from "../../state/repositoryScope";
 import { LaneShareMeta, LaneShareState, type LaneShareTone } from "./laneShareUi";
@@ -130,6 +132,7 @@ export function LaneShareSheet({ request, onClose }: { request: LaneShareSheetRe
   const [email, setEmail] = React.useState("");
   const [newDraft, setNewDraft] = React.useState<Draft>({ rights: defaults.rights, endsAt: null });
   const newTouched = React.useRef(false);
+  const newModelsTouched = React.useRef(false);
   const [edits, setEdits] = React.useState<Record<string, Draft>>({});
   const [busy, setBusy] = React.useState<string | null>(null);
   const [defaultModels, setDefaultModels] = React.useState<string[]>([]);
@@ -138,21 +141,46 @@ export function LaneShareSheet({ request, onClose }: { request: LaneShareSheetRe
   const setFormError = (message: string | null) => setFormErrorState(message ? { message, fixable: true } : null);
   const [notice, setNotice] = React.useState<string | null>(null);
 
-  // Pick a default model from the lane's machine so selecting Collaborate
+  // Pick a usable connected model from the lane's machine so selecting Collaborate
   // enables "New chat" immediately without forcing a trip into More options.
   const pinKey = pin?.key ?? null;
   React.useEffect(() => {
-    const modelsApi = window.ade?.agentChat?.models;
-    if (!pin || typeof modelsApi !== "function") return;
+    setDefaultModels([]);
+    const catalogApi = window.ade?.agentChat?.modelCatalog;
+    if (!pin || typeof catalogApi !== "function") return;
     let cancelled = false;
-    void modelsApi({}, pin)
-      .then((list) => {
-        if (cancelled || !Array.isArray(list) || list.length === 0) return;
-        const preferred = list.find((model) => model.isDefault) ?? list[0];
-        const id = preferred?.modelId ?? preferred?.id;
-        if (id) setDefaultModels([id]);
+    void catalogApi({}, pin)
+      .then((catalog) => {
+        if (cancelled || !catalog) return;
+        let firstAvailable: string | null = null;
+        let defaultAvailable: string | null = null;
+        for (const group of catalog.groups ?? []) {
+          for (const provider of group.providers ?? []) {
+            for (const subsection of provider.subsections ?? []) {
+              for (const model of subsection.models ?? []) {
+                if (!model.isAvailable) continue;
+                const id = model.id?.trim();
+                if (!id) continue;
+                firstAvailable ??= id;
+                if (model.isDefault) {
+                  defaultAvailable = id;
+                  break;
+                }
+              }
+              if (defaultAvailable) break;
+            }
+            if (defaultAvailable) break;
+          }
+          if (defaultAvailable) break;
+        }
+        const picked = defaultAvailable ?? firstAvailable;
+        if (picked) setDefaultModels([picked]);
       })
-      .catch(() => {});
+      .catch((error: unknown) => {
+        logRendererDebugEvent("lane_share.default_models_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
     return () => { cancelled = true; };
     // `pinKey` carries the pin's identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -161,10 +189,16 @@ export function LaneShareSheet({ request, onClose }: { request: LaneShareSheetRe
   // The saved defaults are the start value until the owner changes something.
   React.useEffect(() => {
     if (defaultsLoaded && !newTouched.current) {
-      const seeded = defaults.rights.run.startChats && defaults.rights.run.models.length === 0 && defaultModels.length > 0
-        ? { ...defaults.rights, run: { ...defaults.rights.run, models: defaultModels } }
-        : defaults.rights;
-      setNewDraft({ rights: seeded, endsAt: null });
+      setNewDraft({ rights: withDefaultLaneShareModels(defaults.rights, defaultModels), endsAt: null });
+      return;
+    }
+    // If Collaborate was picked before `modelsApi` resolved, still seed the
+    // untouched model list once defaults arrive.
+    if (!newModelsTouched.current && defaultModels.length > 0) {
+      setNewDraft((current) => {
+        const seeded = withDefaultLaneShareModels(current.rights, defaultModels);
+        return seeded === current.rights ? current : { ...current, rights: seeded };
+      });
     }
   }, [defaults, defaultsLoaded, defaultModels]);
 
@@ -200,12 +234,15 @@ export function LaneShareSheet({ request, onClose }: { request: LaneShareSheetRe
   const rightsDisabled = formDisabled || (selectedEntry ? !selectedEditable : false);
   const who = selectedEntry ? laneShareGuestLabel(selectedEntry, "this person") : (email.trim() || "this person");
 
-  const updateDraft = (next: Draft) => {
+  const updateDraft = (next: Draft, options?: { fromPreset?: boolean }) => {
     setFormError(null);
     if (selectedEntry) {
       setEdits((current) => ({ ...current, [selectedEntry.grantId]: next }));
     } else {
       newTouched.current = true;
+      if (!options?.fromPreset && JSON.stringify(next.rights.run.models) !== JSON.stringify(newDraft.rights.run.models)) {
+        newModelsTouched.current = true;
+      }
       setNewDraft(next);
     }
   };
@@ -261,7 +298,8 @@ export function LaneShareSheet({ request, onClose }: { request: LaneShareSheetRe
       ].filter(Boolean).join(" "));
       setEmail("");
       newTouched.current = false;
-      setNewDraft({ rights: defaults.rights, endsAt: null });
+      newModelsTouched.current = false;
+      setNewDraft({ rights: withDefaultLaneShareModels(defaults.rights, defaultModels), endsAt: null });
       await refresh();
       setSelected(result.grantId);
     } catch (error) {
@@ -311,7 +349,7 @@ export function LaneShareSheet({ request, onClose }: { request: LaneShareSheetRe
     setNotice(null);
     try {
       const result = await window.ade.laneShare.resendInvite({ grantId: target.grantId }, requirePin(pin, "No computer with this lane is online."));
-      setNotice(laneShareEmailNote(result.directory) ?? `The invite to ${target.receiverEmail ?? "the guest"} was sent again. It works for 24 hours.`);
+      setNotice(laneShareEmailNote(result.directory) ?? `The invite to ${laneShareGuestLabel(target, "the guest")} was sent again. It works for 24 hours.`);
       await refresh();
       setSelected(result.grantId);
     } catch (error) {
@@ -324,7 +362,7 @@ export function LaneShareSheet({ request, onClose }: { request: LaneShareSheetRe
   const remove = async (target: LaneShareGivenEntry, retry = false) => {
     if (!retry) {
       const ok = await confirmDialog({
-        title: `Remove ${target.receiverEmail ?? "this guest"}?`,
+        title: `Remove ${laneShareGuestLabel(target, "this guest")}?`,
         message: "They lose access to this lane now. A turn they started keeps running.",
         confirmLabel: "Remove",
         destructive: true,
@@ -378,6 +416,11 @@ export function LaneShareSheet({ request, onClose }: { request: LaneShareSheetRe
 
   const selectedState = selectedEntry ? personState(selectedEntry, selectedRevokePending, now) : null;
   const usage = selectedEntry ? laneShareUsageText(selectedEntry) : null;
+  const accessHeading = selectedEntry
+    ? `Access for ${laneShareGuestLabel(selectedEntry, "this guest")}`
+    : email.trim()
+      ? `Access for ${email.trim()}`
+      : "Access for new people";
 
   return (
     <Dialog
@@ -458,7 +501,7 @@ export function LaneShareSheet({ request, onClose }: { request: LaneShareSheetRe
             <div className="ade-ls-access-head">
               <div className="ade-ls-access-who">
                 <span className="ade-ls-access-name" title={selectedEntry?.receiverEmail ?? undefined}>
-                  {selectedEntry ? `Access for ${laneShareGuestLabel(selectedEntry, "this guest")}` : email.trim() ? `Access for ${email.trim()}` : "Access for new people"}
+                  {accessHeading}
                 </span>
                 {selectedEntry && selectedState ? (
                   <LaneShareMeta
@@ -505,10 +548,20 @@ export function LaneShareSheet({ request, onClose }: { request: LaneShareSheetRe
               value={laneShareRightsPreset(draft.rights)}
               disabled={rightsDisabled || (!selectedEntry && atLimit)}
               label={`Access for ${who}`}
-              onChange={(preset) => updateDraft({ ...draft, rights: withLaneSharePreset(draft.rights, preset, defaultModels) })}
+              onChange={(preset) => updateDraft({ ...draft, rights: withLaneSharePreset(draft.rights, preset, defaultModels) }, { fromPreset: true })}
             />
             <LaneShareRiskSummary rights={draft.rights} />
-            {formError ? <div className="ade-ls-line" data-tone="crit" role="alert">{formError.message}</div> : null}
+            {formError ? (
+              <Banner
+                layout="inline"
+                model={{
+                  id: "lane-share-form-error",
+                  tone: "error",
+                  title: formError.message,
+                  ...(formError.fixable ? { report: false } : {}),
+                }}
+              />
+            ) : null}
             {notice ? <div className="ade-ls-line" role="status">{notice}</div> : null}
             <LaneShareRightsPanel
               rights={draft.rights}

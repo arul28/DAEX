@@ -29,6 +29,7 @@ import {
   giverSubject,
   giverView,
   GLOBAL_EMAIL_SUBJECT,
+  isSyntheticAccountEmail,
   isUniqueViolation,
   type LaneShareEnv,
   LIVE_STATES,
@@ -51,6 +52,7 @@ import {
   reload,
   settleLane,
   shareClosed,
+  syntheticAccountEmail,
   type ShareRow,
 } from "./shareRows";
 
@@ -71,7 +73,7 @@ async function deliverInvite(
   giverClaimed: boolean,
 ): Promise<{ sent: boolean; reason: LaneShareEmailNotSentReason | null }> {
   // Synthetic account-bound share-back invites carry no email address and are accepted by grant id.
-  if (row.receiver_email.startsWith("account:")) return { sent: false, reason: null };
+  if (isSyntheticAccountEmail(row.receiver_email)) return { sent: false, reason: null };
   // No sender: nothing is claimed, and the invite works by its link.
   if (!env.RESEND_API_KEY?.trim()) return { sent: false, reason: "not_configured" };
   const day = utcDayKey(now);
@@ -122,7 +124,9 @@ async function deliverInvite(
     set invite_email_count = case when invite_email_count > 0 then invite_email_count - 1 else 0 end,
         last_invite_email_at = ?
     where id = ? and last_invite_email_at = ?
-  `).bind(row.last_invite_email_at, row.id, now).run().catch(() => {});
+  `).bind(row.last_invite_email_at, row.id, now).run().catch(() => {
+    logLaneShare({ event: "lane_share.email_rollback_failed", userId: row.giver_user_id, grantId: row.id });
+  });
   await giveBackGiver();
   await giveBackShared();
   return { sent: false, reason: outcome === "not_configured" ? "not_configured" : "failed" };
@@ -151,7 +155,7 @@ export async function handleInvite(request: Request, env: LaneShareEnv, userId: 
   let shareBackOf: string | null = null;
   let boundReceiverUserId: string | null = null;
   let receiverEmail: string | null = null;
-  if (body.shareBackOf !== undefined) {
+  if (body.shareBackOf != null) {
     // Share-back resolves the target party directly from the active grant by
     // user id (never probing a caller-supplied email against the other user's
     // Clerk addresses, which would create an email-enumeration oracle).
@@ -180,9 +184,10 @@ export async function handleInvite(request: Request, env: LaneShareEnv, userId: 
   const fields = { receiverEmail, repoKey, machineKey, laneId, preset, risk, endsAt: endsAt ?? null, projectLabel, laneLabel, giverLabel };
 
   await settleLane(env, userId, laneId, now);
-  const existing = await existingForAddress(env, userId, laneId, receiverEmail);
+  const existing = (await existingForAddress(env, userId, laneId, receiverEmail))
+    ?? (boundReceiverUserId ? await existingForUser(env, userId, laneId, boundReceiverUserId) : null);
   if (existing?.state === "active") return alreadyShared(userId, existing.id);
-  if (existing) return refreshInvite(env, userId, existing, fields, now, shareBackOf);
+  if (existing) return refreshInvite(env, userId, existing, fields, now, shareBackOf, boundReceiverUserId);
 
   const day = utcDayKey(now);
   if (!(await claimDay(env, day, giverSubject(userId), LANE_SHARE_DAILY_INVITES_PER_GIVER))) {
@@ -207,9 +212,10 @@ export async function handleInvite(request: Request, env: LaneShareEnv, userId: 
   } catch (error) {
     await refundDay(env, day, giverSubject(userId));
     if (!isUniqueViolation(error)) throw error;
-    // A concurrent invite to the same address won the insert: this call refreshes it.
-    const raced = await existingForAddress(env, userId, laneId, receiverEmail);
-    if (raced?.state === "pending") return refreshInvite(env, userId, raced, fields, now, shareBackOf);
+    // A concurrent invite to the same address or account won the insert: this call refreshes it.
+    const raced = (await existingForAddress(env, userId, laneId, receiverEmail))
+      ?? (boundReceiverUserId ? await existingForUser(env, userId, laneId, boundReceiverUserId) : null);
+    if (raced?.state === "pending") return refreshInvite(env, userId, raced, fields, now, shareBackOf, boundReceiverUserId);
     return alreadyShared(userId, raced?.id ?? null);
   }
   if (inserted !== 1) {
@@ -252,9 +258,9 @@ async function checkShareBack(
   return {
     grantId: row.id,
     otherUserId,
-    receiverEmail: callerIsGiver && !row.receiver_email.startsWith("account:")
+    receiverEmail: callerIsGiver && !isSyntheticAccountEmail(row.receiver_email)
       ? row.receiver_email
-      : `account:${otherUserId}`,
+      : syntheticAccountEmail(otherUserId),
   };
 }
 
@@ -280,6 +286,15 @@ async function existingForAddress(env: LaneShareEnv, giverUserId: string, laneId
   `).bind(giverUserId, laneId, email).first<ShareRow>();
 }
 
+/** The live grant of one account on one lane, read after `settleLane` (catches share-back when an email grant already exists). */
+async function existingForUser(env: LaneShareEnv, giverUserId: string, laneId: string, receiverUserId: string): Promise<ShareRow | null> {
+  return env.DB.prepare(`
+    select ${COLUMNS} from lane_shares
+    where giver_user_id = ? and lane_id = ? and receiver_user_id = ? and state in ${LIVE_STATES}
+    order by state = 'active' desc limit 1
+  `).bind(giverUserId, laneId, receiverUserId).first<ShareRow>();
+}
+
 export function alreadyShared(userId: string, grantId: string | null): Response {
   logLaneShare({ event: "lane_share.refused", userId, grantId: grantId ?? undefined, code: "already_shared" });
   return fail("already_shared", "This lane is already shared with that person.", 409);
@@ -297,14 +312,17 @@ async function refreshInvite(
   fields: InviteFields,
   now: number,
   shareBackOf: string | null = null,
+  boundReceiverUserId: string | null = null,
 ): Promise<Response> {
   const result = await env.DB.prepare(`
     update lane_shares set invite_expires_at = ?, preset = ?, risk = ?, ends_at = ?,
+      receiver_user_id = coalesce(?, receiver_user_id),
       project_label = coalesce(?, project_label), lane_label = coalesce(?, lane_label), giver_label = coalesce(?, giver_label),
       updated_at = ?, version = version + 1
     where id = ? and giver_user_id = ? and state = 'pending'
   `).bind(
     now + LANE_SHARE_INVITE_TTL_MS, fields.preset, fields.risk, fields.endsAt,
+    boundReceiverUserId,
     fields.projectLabel, fields.laneLabel, fields.giverLabel, now, row.id, userId,
   ).run();
   if ((result.meta?.changes ?? 0) !== 1) {

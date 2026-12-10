@@ -134,14 +134,14 @@ function LanesYouShared() {
   const [menu, setMenu] = React.useState<{ point: ContextMenuState; entry: LaneShareGivenEntry } | null>(null);
   const [busyGroup, setBusyGroup] = React.useState<string | null>(null);
 
-  // Prefer the online runtime's account-scoped list (it already reads
-  // `GET /lane-shares/given` and enriches local rows in one call). Fall back
-  // to the direct account call only when no runtime is bound or it fails.
+  // A local runtime shares this desktop's account, so its account-scoped list
+  // avoids a duplicate `GET /lane-shares/given` call. A remote runtime may be
+  // paired to another account, so keep the merged desktop-directory read there.
   const loadSeq = React.useRef(0);
   const load = React.useCallback(async () => {
     const seq = ++loadSeq.current;
     const listPin = active ? pinRef.current : null;
-    if (listPin) {
+    if (listPin?.kind === "local") {
       try {
         const result = await window.ade.laneShare.list({ scope: "account" }, listPin);
         if (seq !== loadSeq.current) return;
@@ -149,18 +149,26 @@ function LanesYouShared() {
         return;
       } catch (error) {
         if (seq !== loadSeq.current) return;
-        // Fall back to the account directory directly (rows still show without local rights/usage).
         logRendererDebugEvent("lane_share.by_me_runtime_list_failed", { error: error instanceof Error ? error.message : String(error) });
       }
     }
-    try {
-      const account = await window.ade.laneShareGuest.listGiven();
-      if (seq !== loadSeq.current) return;
-      setState({ status: "ready", data: account, problem: null });
-    } catch (error) {
-      if (seq !== loadSeq.current) return;
-      setState((current) => ({ status: "error", data: current.data, problem: laneShareProblem(error) }));
+    const [account, runtime] = await Promise.allSettled([
+      window.ade.laneShareGuest.listGiven(),
+      listPin?.kind === "remote" ? window.ade.laneShare.list({ scope: "account" }, listPin) : Promise.resolve(null),
+    ]);
+    if (seq !== loadSeq.current) return;
+    if (account.status === "rejected" && (runtime.status === "rejected" || runtime.value == null)) {
+      setState((current) => ({ status: "error", data: current.data, problem: laneShareProblem(account.reason) }));
+      return;
     }
+    if (runtime.status === "rejected") {
+      logRendererDebugEvent("lane_share.by_me_runtime_list_failed", { error: runtime.reason instanceof Error ? runtime.reason.message : String(runtime.reason) });
+    }
+    const enriched = runtime.status === "fulfilled" && runtime.value ? runtime.value.shares ?? [] : [];
+    const byId = new Map<string, LaneShareGivenEntry>();
+    for (const entry of account.status === "fulfilled" ? account.value : []) byId.set(entry.grantId, entry);
+    for (const entry of enriched) if (entry.local || !byId.has(entry.grantId)) byId.set(entry.grantId, entry);
+    setState({ status: "ready", data: [...byId.values()], problem: null });
     // `pinKey` carries the pin's identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, pinKey]);

@@ -812,10 +812,13 @@ describe("phase 1 hardening contracts", () => {
     const shareBackBody = (await shareBack.json()) as { grant: LaneShareGiverView; shareBackOf: string };
     expect(shareBackBody.shareBackOf).toBe(originalId);
     expect(shareBackBody.grant.receiverEmail).toBe("");
-    // Original giver can open and accept the user-bound share-back directly.
+    // Original giver can open and accept the user-bound share-back directly, and receiverView does not leak account: sentinel.
     const opened = await send(GIVER, "GET", `/lane-shares/${shareBackBody.grant.id}`);
     expect(opened.status).toBe(200);
-    expect((await opened.json()) as { role: string }).toMatchObject({ role: "invitee" });
+    expect((await opened.json()) as { role: string; grant: { receiverEmail: string } }).toMatchObject({
+      role: "invitee",
+      grant: { receiverEmail: "" },
+    });
     expect((await send(GIVER, "POST", `/lane-shares/${shareBackBody.grant.id}/accept`)).status).toBe(200);
 
     // Passing a guessed email on shareBackOf must NOT act as an email oracle (does not fail with share_back_mismatch).
@@ -830,34 +833,45 @@ describe("phase 1 hardening contracts", () => {
     });
     expect(guessed.status).toBe(201);
 
-    // Sealed /guest/v1.<token> URL when GUEST_RELAY_ADMISSION_SECRET is configured.
+    // Sealed /connect/g1.<token> URL when GUEST_RELAY_ADMISSION_SECRET is configured on a real hex machineKey.
+    const hexMachine = "a".repeat(32);
+    data.exec("insert into machines (user_id, machine_key, created_at) values (?, ?, ?)", GIVER, hexMachine, NOW);
+    data.exec(
+      "update machines set reachable_endpoints = ?, last_seen_at = ? where user_id = ? and machine_key = ?",
+      JSON.stringify([{ kind: "relay", url: `wss://relay.ade-app.dev/connect/${hexMachine}` }]),
+      NOW,
+      GIVER,
+      hexMachine,
+    );
+    expect((await send(GIVER, "POST", `/lane-shares/${originalId}/move`, { machineKey: hexMachine })).status).toBe(200);
     env.GUEST_RELAY_ADMISSION_SECRET = "dir-guest-admission-secret";
     const connectRes = await send(GUEST, "POST", `/lane-shares/${originalId}/connect`, { dpopThumbprint: "t".repeat(43) });
     expect(connectRes.status).toBe(200);
     const connectBody = (await connectRes.json()) as LaneShareConnectResponse;
-    expect(connectBody.relayUrl).toMatch(/^wss:\/\/relay\.ade-app\.dev\/guest\/v1\.[A-Za-z0-9_-]+$/);
-    expect(connectBody.relayUrl).not.toContain(MACHINE);
+    expect(connectBody.relayUrl).toMatch(/^wss:\/\/relay\.ade-app\.dev\/connect\/g1\.[A-Za-z0-9_-]+$/);
+    expect(connectBody.relayUrl).not.toContain(hexMachine);
     delete env.GUEST_RELAY_ADMISSION_SECRET;
+    expect((await send(GIVER, "POST", `/lane-shares/${originalId}/move`, { machineKey: MACHINE })).status).toBe(200);
 
-    // Conditional host polling: unchanged -> notModified: true; after mutation -> full list.
+    // Conditional host polling: unchanged -> notModified: true; revoking a lower-version grant still changes etag!
+    // Bump originalId's version above secondId so max(version) stays unchanged when secondId is revoked.
+    expect((await send(GIVER, "PATCH", `/lane-shares/${originalId}`, { preset: "comment" })).status).toBe(200);
+    expect((await send(GIVER, "PATCH", `/lane-shares/${originalId}`, { preset: "watch" })).status).toBe(200);
     const firstPoll = (await (await send(GIVER, "POST", "/lane-shares/host", { machineKey: MACHINE })).json()) as LaneShareHostResponse;
-    expect(typeof firstPoll.maxVersion).toBe("number");
-    const count = firstPoll.grants.length + (firstPoll.closed?.length ?? 0);
+    expect(firstPoll.etag).toMatch(/^[a-f0-9]{32}$/);
     const cachedPoll = (await (await send(GIVER, "POST", "/lane-shares/host", {
       machineKey: MACHINE,
-      sinceVersion: firstPoll.maxVersion,
-      sinceCount: count,
+      sinceEtag: firstPoll.etag,
     })).json()) as LaneShareHostResponse;
     expect(cachedPoll.notModified).toBe(true);
     expect(cachedPoll.grants).toEqual([]);
     expect((await send(GIVER, "POST", `/lane-shares/${secondId}/revoke`)).status).toBe(200);
     const afterChange = (await (await send(GIVER, "POST", "/lane-shares/host", {
       machineKey: MACHINE,
-      sinceVersion: firstPoll.maxVersion,
-      sinceCount: count,
+      sinceEtag: firstPoll.etag,
     })).json()) as LaneShareHostResponse;
     expect(afterChange.notModified).not.toBe(true);
-    expect(afterChange.maxVersion).toBeGreaterThan(firstPoll.maxVersion!);
+    expect(afterChange.etag).not.toBe(firstPoll.etag);
 
     // Resend 5xx rolls back invite_email_count / last_invite_email_at so immediate retry is not rate-limited.
     net.setResendStatus(500);

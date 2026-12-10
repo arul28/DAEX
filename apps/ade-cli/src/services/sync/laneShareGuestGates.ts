@@ -125,16 +125,6 @@ function envelopeMayContainOwnerCard(type: string, payload: unknown): boolean {
   return true;
 }
 
-const allowedModelsCache = new WeakMap<LaneShareRights, ReadonlySet<string>>();
-function allowedModelsFor(rights: LaneShareRights): ReadonlySet<string> {
-  let cached = allowedModelsCache.get(rights);
-  if (!cached) {
-    cached = new Set(rights.run.models);
-    allowedModelsCache.set(rights, cached);
-  }
-  return cached;
-}
-
 export function createLaneShareGuestGates(deps: LaneShareGuestGatesDeps) {
   const {
     args,
@@ -199,11 +189,9 @@ export function createLaneShareGuestGates(deps: LaneShareGuestGatesDeps) {
       const cardScrubbed = envelopeMayContainOwnerCard(type, fileScrubbed)
         ? laneShareScrubOwnerOnlyCards(fileScrubbed)
         : fileScrubbed;
-      const scrubbed = role.rights.privacy.hideModels
-        ? laneShareHideModels(cardScrubbed, role.rights, allowedModelsFor(role.rights))
-        : cardScrubbed;
+      const scrubbed = laneShareHideModels(cardScrubbed, role.rights);
       // The hello reply carries the id made for this share (`laneShareOpaqueHostId`).
-      return { payload: type === "hello_ok" || !role.rights.privacy.hideMachines ? scrubbed : laneShareHideMachines(scrubbed, role.rights) };
+      return { payload: type === "hello_ok" ? scrubbed : laneShareHideMachines(scrubbed, role.rights) };
     };
     const cutoff = laneShareHistoryCutoffFor(role);
     if (cutoff == null) return out(payload);

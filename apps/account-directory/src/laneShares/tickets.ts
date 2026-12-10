@@ -34,45 +34,46 @@ import {
  * guest's one-use ticket and the host's redeem of it.
  */
 
+const HOST_ETAG_PATTERN = /^[a-f0-9]{32,64}$/;
+const RELAY_MACHINE_KEY_PATTERN = /^[a-f0-9]{32,64}$/i;
+
+type HostEtagRow = Pick<ShareRow, "id" | "state" | "version" | "ends_at" | "invite_expires_at" | "closed_at">;
+
+async function computeHostEtag(rows: readonly HostEtagRow[], now: number): Promise<string> {
+  const closedCutoff = now - LANE_SHARE_HOST_CLOSED_WINDOW_MS;
+  const entries: string[] = [];
+  for (const row of rows) {
+    const state = effectiveState(row, now);
+    if (state !== "pending" && state !== "active") {
+      const closedAt = effectiveClosedAt(row, now);
+      if (closedAt != null && closedAt <= closedCutoff) continue;
+    }
+    entries.push(`${row.id}:${state}:${row.version}`);
+  }
+  entries.sort();
+  return (await sha256Hex(entries.join("\n"))).slice(0, 32);
+}
+
 export async function handleHostRead(request: Request, env: LaneShareEnv, userId: string, now: number): Promise<Response> {
   const body = await readJsonBody(request);
   const machineKey = parseMachineKey(body?.machineKey);
   if (!machineKey) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   // A removed machine keeps a valid account token; without its machine row it reads nothing.
   if (!(await ownsMachine(env, userId, machineKey))) return fail("unknown_machine", "That computer isn't on your DAEX account.", 404);
-  const sinceVersion = typeof body?.sinceVersion === "number" && Number.isSafeInteger(body.sinceVersion) && body.sinceVersion >= 0
-    ? body.sinceVersion
+  const sinceEtag = typeof body?.sinceEtag === "string" && HOST_ETAG_PATTERN.test(body.sinceEtag)
+    ? body.sinceEtag
     : null;
-  const sinceCount = typeof body?.sinceCount === "number" && Number.isSafeInteger(body.sinceCount) && body.sinceCount >= 0
-    ? body.sinceCount
-    : null;
-  if (sinceVersion !== null && sinceCount !== null) {
-    const summary = await env.DB.prepare(`
-      select
-        count(*) as total,
-        coalesce(max(version), 0) as max_version,
-        sum(case
-          when state in ${LIVE_STATES} and (
-            (ends_at is not null and ends_at <= ?)
-            or (state = 'pending' and invite_expires_at <= ?)
-          ) then 1 else 0 end) as lazily_closed
-      from lane_shares
+  if (sinceEtag) {
+    const metaRows = await env.DB.prepare(`
+      select id, state, version, ends_at, invite_expires_at, closed_at from lane_shares
       where giver_user_id = ? and machine_key = ? and (state in ${LIVE_STATES} or closed_at > ?)
-    `).bind(now, now, userId, machineKey, now - LANE_SHARE_HOST_CLOSED_WINDOW_MS).first<{
-      total: number;
-      max_version: number;
-      lazily_closed: number | null;
-    }>();
-    if (
-      summary
-      && Number(summary.total) === sinceCount
-      && Number(summary.max_version) === sinceVersion
-      && Number(summary.lazily_closed ?? 0) === 0
-      && sinceCount < HOST_LIMIT
-    ) {
+      order by created_at desc limit ?
+    `).bind(userId, machineKey, now - LANE_SHARE_HOST_CLOSED_WINDOW_MS, HOST_LIMIT).all<HostEtagRow>();
+    const etag = await computeHostEtag(metaRows.results ?? [], now);
+    if (etag === sinceEtag) {
       return json({
         serverTime: now,
-        maxVersion: sinceVersion,
+        etag,
         notModified: true,
         grants: [],
         closed: [],
@@ -89,10 +90,10 @@ async function hostGrantList(env: LaneShareEnv, userId: string, machineKey: stri
     where giver_user_id = ? and machine_key = ? and (state in ${LIVE_STATES} or closed_at > ?)
     order by created_at desc limit ?
   `).bind(userId, machineKey, now - LANE_SHARE_HOST_CLOSED_WINDOW_MS, HOST_LIMIT).all<ShareRow>();
-  let maxVersion = 0;
-  const response: LaneShareHostResponse = { serverTime: now, maxVersion: 0, grants: [], closed: [] };
-  for (const row of rows.results ?? []) {
-    if (row.version > maxVersion) maxVersion = row.version;
+  const results = rows.results ?? [];
+  const etag = await computeHostEtag(results, now);
+  const response: LaneShareHostResponse = { serverTime: now, etag, grants: [], closed: [] };
+  for (const row of results) {
     const state = effectiveState(row, now);
     if (state === "pending" || state === "active") {
       response.grants.push({
@@ -115,7 +116,6 @@ async function hostGrantList(env: LaneShareEnv, userId: string, machineKey: stri
       response.closed.push({ id: row.id, receiverUserId: row.receiver_user_id, laneId: row.lane_id, state, closedAt, version: row.version });
     }
   }
-  response.maxVersion = maxVersion;
   return response;
 }
 
@@ -208,15 +208,14 @@ export async function handleConnect(request: Request, env: LaneShareEnv, userId:
       return fail("rate_limited", "Too many connection attempts to this shared lane. Try again later.", 429);
     }
     const admissionSecret = env.GUEST_RELAY_ADMISSION_SECRET?.trim();
-    if (admissionSecret) {
+    if (admissionSecret && RELAY_MACHINE_KEY_PATTERN.test(row.machine_key)) {
       const token = await sealGuestRelayToken(admissionSecret, {
         mk: row.machine_key,
         g: row.id,
         exp: ticketExpiresAt,
       });
       const parsed = new URL(publishedRelay);
-      const baseSegments = parsed.pathname.split("/").slice(0, -2);
-      parsed.pathname = `${baseSegments.join("/")}/guest/${encodeURIComponent(token)}`;
+      parsed.pathname = parsed.pathname.replace(/\/connect\/[^/]+$/, `/connect/${encodeURIComponent(token)}`);
       relayUrl = parsed.toString();
     }
     logLaneShare({ event: "lane_share.ticket_minted", userId, grantId: row.id });

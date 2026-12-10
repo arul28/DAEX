@@ -215,7 +215,7 @@ final class LaneShareSheetModel {
     }
     // Asks when a change RAISES a share to high; a share already confirmed as high keeps that.
     if nextRisk.level == .high && !wasHigh {
-      pendingHighRisk = PendingHighRisk(who: entry.receiverEmail ?? "this person", reasons: nextRisk.reasons, run: run)
+      pendingHighRisk = PendingHighRisk(who: entry.guestLabel(fallback: "this person"), reasons: nextRisk.reasons, run: run)
       return
     }
     run()
@@ -261,7 +261,7 @@ final class LaneShareSheetModel {
         text: "Invite sent again",
         kind: .success,
         action: result.directory?.link.map { link in ADEToastAction(title: "Copy link") { UIPasteboard.general.string = link } },
-        detail: laneShareEmailNote(result.directory) ?? "The invite to \(entry.receiverEmail ?? "the guest") works for 24 hours."
+        detail: laneShareEmailNote(result.directory) ?? "The invite to \(entry.guestLabel(fallback: "the guest")) works for 24 hours."
       )
       await load(sync: sync)
       return result.grantId
@@ -292,7 +292,7 @@ final class LaneShareSheetModel {
           kind: .info,
           detail: "The account directory did not record it yet. Stop sharing again to finish."
         )
-        : ADEToastMessage(text: "Stopped sharing with \(entry.receiverEmail ?? "this guest")", kind: .success)
+        : ADEToastMessage(text: "Stopped sharing with \(entry.guestLabel(fallback: "this guest"))", kind: .success)
       await load(sync: sync)
       return recorded
     } catch {
@@ -499,7 +499,7 @@ struct LaneSharePersonRow: View {
         .foregroundStyle(entry.isHereNow ? ADEColor.success : ADEColor.textMuted)
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 3) {
-        Text(entry.receiverEmail ?? "Guest")
+        Text(entry.guestLabel())
           .font(.system(size: 15))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
@@ -648,7 +648,7 @@ struct LaneSharePersonScreen: View {
         ADEEmptyStateView(symbol: "person.crop.circle.badge.xmark", title: "No longer shared", message: "This person has no access to the lane now.")
       }
     }
-    .navigationTitle(model.share(currentGrantId)?.receiverEmail ?? "Guest")
+    .navigationTitle(model.share(currentGrantId)?.guestLabel() ?? "Guest")
     .navigationBarTitleDisplayMode(.inline)
     .laneShareRevokeConfirmation($pendingRevoke, model: model, sync: syncService, onRevoked: { dismiss() })
   }
@@ -827,7 +827,7 @@ extension View {
     onRevoked: (() -> Void)? = nil
   ) -> some View {
     alert(
-      "Stop sharing with \(pending.wrappedValue?.receiverEmail ?? "this guest")?",
+      "Stop sharing with \(pending.wrappedValue?.guestLabel(fallback: "this guest") ?? "this guest")?",
       isPresented: Binding(
         get: { pending.wrappedValue != nil },
         set: { if !$0 { pending.wrappedValue = nil } }

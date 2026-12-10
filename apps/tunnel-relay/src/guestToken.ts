@@ -1,15 +1,22 @@
 /**
- * Sealed guest relay admission tokens (`wss://<relay>/guest/<token>`).
+ * Sealed guest relay admission tokens (`wss://<relay>/connect/g1.<token>`).
  *
- * Minted by `ade-account-directory` (`POST /lane-shares/:id/connect`) and
- * decrypted/verified at the Cloudflare edge by `ade-tunnel-relay` before any
- * Durable Object or host pipe is touched. Uses AES-256-GCM derived from the
- * shared `GUEST_RELAY_ADMISSION_SECRET` so the token is both authenticated and
- * completely opaque (the guest never learns the host's `machineKey`).
+ * Kept byte-identical in `apps/account-directory/src/laneShares/guestRelayToken.ts`
+ * and `apps/tunnel-relay/src/guestToken.ts` (enforced by
+ * `scripts/check-worker-sentry-scrub.mjs`). Minted by `ade-account-directory`
+ * (`POST /lane-shares/:id/connect`) and decrypted/verified at the Cloudflare
+ * edge by `ade-tunnel-relay` before any Durable Object or host pipe is touched.
+ * Uses AES-256-GCM derived from the shared `GUEST_RELAY_ADMISSION_SECRET` so
+ * the token is authenticated, opaque (guests never learn `machineKey`),
+ * short-lived (2-minute TTL: revoked guests cannot mint new tokens and lose
+ * edge admission on expiry, while in-window tokens are still refused at host
+ * ticket redemption), and compatible with `/connect/<segment>` allowlists.
  */
 
-const TOKEN_PREFIX = "v1.";
-const MAX_TOKEN_LENGTH = 512;
+export const GUEST_RELAY_TOKEN_PREFIX = "g1.";
+export const GUEST_RELAY_TOKEN_MAX_LENGTH = 256;
+export const GUEST_RELAY_TOKEN_PATTERN = /^g1\.[A-Za-z0-9_-]{32,253}$/;
+const GRANT_ID_PATTERN = /^ls_[0-9a-f]{32}$/;
 const IV_BYTES = 12;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -70,7 +77,7 @@ export async function sealGuestRelayToken(
   const combined = new Uint8Array(iv.length + ciphertext.length);
   combined.set(iv, 0);
   combined.set(ciphertext, iv.length);
-  return `${TOKEN_PREFIX}${toBase64Url(combined)}`;
+  return `${GUEST_RELAY_TOKEN_PREFIX}${toBase64Url(combined)}`;
 }
 
 export async function openGuestRelayToken(
@@ -78,8 +85,14 @@ export async function openGuestRelayToken(
   token: string,
   nowMs: number = Date.now(),
 ): Promise<GuestRelayAdmissionPayload | null> {
-  if (typeof token !== "string" || token.length > MAX_TOKEN_LENGTH || !token.startsWith(TOKEN_PREFIX)) return null;
-  const raw = fromBase64Url(token.slice(TOKEN_PREFIX.length));
+  if (
+    typeof token !== "string"
+    || token.length > GUEST_RELAY_TOKEN_MAX_LENGTH
+    || !token.startsWith(GUEST_RELAY_TOKEN_PREFIX)
+  ) {
+    return null;
+  }
+  const raw = fromBase64Url(token.slice(GUEST_RELAY_TOKEN_PREFIX.length));
   if (!raw || raw.length <= IV_BYTES + 16) return null;
   const iv = raw.subarray(0, IV_BYTES);
   const ciphertext = raw.subarray(IV_BYTES);
@@ -101,6 +114,7 @@ export async function openGuestRelayToken(
   if (
     typeof record.mk !== "string"
     || typeof record.g !== "string"
+    || !GRANT_ID_PATTERN.test(record.g)
     || typeof record.exp !== "number"
     || !Number.isFinite(record.exp)
     || record.exp <= nowMs

@@ -1,4 +1,5 @@
 import type { SentryEnv } from "./sentry";
+import { GUEST_RELAY_TOKEN_PATTERN } from "./guestToken";
 
 /**
  * Leaf helpers shared by the Worker (relay.ts) and the Durable Object
@@ -17,7 +18,7 @@ export type TunnelRelayEnv = SentryEnv & {
   MAX_GUEST_TUNNELS_PER_MACHINE?: string;
   /**
    * Shared secret with `ade-account-directory` for sealing/verifying opaque
-   * lane-share guest relay admission tokens (`/guest/<token>`).
+   * lane-share guest relay admission tokens (`/connect/g1.<token>`).
    */
   GUEST_RELAY_ADMISSION_SECRET?: string;
 };
@@ -33,13 +34,13 @@ export const SIGNATURE_TIMESTAMP_SKEW_SECONDS = 5 * 60;
 export const DEFAULT_MAX_TUNNELS_PER_MACHINE = 16;
 export const DEFAULT_MAX_GUEST_TUNNELS_PER_MACHINE = 8;
 /**
- * Internal header set by the Worker after verifying a `/guest/<token>` admission
- * token at the edge (stripped from incoming client requests). Tells the DO to
- * isolate this socket into the guest tunnel quota and disallow owner-only
- * options (`apple-stream`, `waitMs`).
+ * Internal header set by the Worker after verifying a `/connect/g1.<token>`
+ * admission token at the edge (stripped from incoming client requests). Tells
+ * the DO to isolate this socket into the guest tunnel quota and disallow
+ * owner-only options (`apple-stream`, `waitMs`).
  */
 export const GUEST_ADMISSION_HEADER = "x-ade-relay-guest";
-export const GUEST_TOKEN_PATTERN = /^v1\.[A-Za-z0-9_-]{32,500}$/;
+export const GUEST_TOKEN_PATTERN = GUEST_RELAY_TOKEN_PATTERN;
 
 const encoder = new TextEncoder();
 
@@ -232,10 +233,9 @@ export function routeTunnelPath(pathname: string): TunnelRoute | null {
       : null;
   }
   if (parts.length === 2 && parts[0] === "connect") {
-    return validKey(parts[1]) ? { kind: "connect", machineKey: parts[1] } : null;
-  }
-  if (parts.length === 2 && parts[0] === "guest") {
-    return GUEST_TOKEN_PATTERN.test(parts[1] ?? "") ? { kind: "guest", token: parts[1]! } : null;
+    const segment = parts[1];
+    if (segment && GUEST_TOKEN_PATTERN.test(segment)) return { kind: "guest", token: segment };
+    return validKey(segment) ? { kind: "connect", machineKey: segment } : null;
   }
   if (parts.length === 2 && parts[0] === "prewarm") {
     return validKey(parts[1]) ? { kind: "prewarm", machineKey: parts[1] } : null;

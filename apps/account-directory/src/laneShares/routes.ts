@@ -264,17 +264,14 @@ async function handleOpen(env: LaneShareEnv, userId: string, id: string, now: nu
     const role = row.state === "pending" ? "invitee" : "receiver";
     return json({ role, grant: receiverView(row, now) } satisfies LaneShareOpenResponse);
   }
-  // Asked for every other caller, whether or not the row exists: the answer must not tell them apart.
-  let account = await budgetedClerkAccount(env, userId, now, userId, { cacheTtlMs: LANE_SHARE_CLERK_VERIFY_TTL_MS });
+  // Asked for every other caller, whether or not the row exists: the answer and
+  // cache/live Clerk path must not tell an unknown id apart from an uninvited one.
+  const account = await budgetedClerkAccount(env, userId, now, {
+    cacheTtlMs: LANE_SHARE_CLERK_VERIFY_TTL_MS,
+    retryLiveIf: (cached) => !(row && isInvitee(row, cached, userId)),
+  });
   if (account === "over_budget") return clerkBudgetSpent();
   if (!account) return clerkUnavailable();
-  if (row && !isInvitee(row, account, userId) && account.fromCache) {
-    // Re-check live once in case the caller just verified the invited email in Clerk.
-    const fresh = await budgetedClerkAccount(env, userId, now, userId, { bypassCache: true });
-    if (fresh === "over_budget") return clerkBudgetSpent();
-    if (!fresh) return clerkUnavailable();
-    account = fresh;
-  }
   if (!row || !isInvitee(row, account, userId)) return notFound();
   return json({ role: "invitee", grant: receiverView(row, now) } satisfies LaneShareOpenResponse);
 }
@@ -284,16 +281,13 @@ async function handleAccept(env: LaneShareEnv, userId: string, id: string, now: 
   // The same receiver again (a retry, a second device) on an already-accepted/closed share: nothing to change.
   if (row && row.receiver_user_id === userId && row.state !== "pending") return json({ grant: receiverView(row, now) });
   if (row?.giver_user_id === userId) return fail("self_invite", "You can't accept your own lane share.", 400);
-  let account = await budgetedClerkAccount(env, userId, now, userId, { cacheTtlMs: LANE_SHARE_CLERK_VERIFY_TTL_MS });
+  const directlyBound = Boolean(row && row.receiver_user_id === userId && row.state === "pending");
+  const account = await budgetedClerkAccount(env, userId, now, {
+    cacheTtlMs: LANE_SHARE_CLERK_VERIFY_TTL_MS,
+    retryLiveIf: (cached) => !(row && (directlyBound || isInvitee(row, cached, userId))),
+  });
   if (account === "over_budget") return clerkBudgetSpent();
   if (!account) return clerkUnavailable();
-  const directlyBound = Boolean(row && row.receiver_user_id === userId && row.state === "pending");
-  if (row && !directlyBound && !isInvitee(row, account, userId) && account.fromCache) {
-    const fresh = await budgetedClerkAccount(env, userId, now, userId, { bypassCache: true });
-    if (fresh === "over_budget") return clerkBudgetSpent();
-    if (!fresh) return clerkUnavailable();
-    account = fresh;
-  }
   if (!row || (!directlyBound && !isInvitee(row, account, userId))) {
     logLaneShare({ event: "lane_share.refused", userId, code: "accept_not_found" });
     return notFound();

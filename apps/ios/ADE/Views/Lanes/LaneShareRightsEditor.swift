@@ -13,6 +13,11 @@ struct LaneShareRightsEditor: View {
     rights.speak.send || rights.speak.steer || rights.run.startChats || rights.run.startCliSessions
   }
   private var cliTypingOff: Bool { cliTyping?.available == false }
+  private var cliTypingOffHint: String {
+    cliTyping?.reason == "windows_host"
+      ? "Not on a Windows computer: \(Brand.name) cannot tell a CLI from the shell behind it there."
+      : "Typing into a CLI is not available on this computer."
+  }
 
   var body: some View {
     List {
@@ -62,9 +67,7 @@ struct LaneShareRightsEditor: View {
         toggle("Start CLI sessions", \.run.startCliSessions)
         ADESettingsToggleRow(
           title: "Type into CLI sessions",
-          hint: cliTypingOff
-            ? "Not on a Windows computer: \(Brand.name) cannot tell a CLI from the shell behind it there."
-            : "The same reach as a shell.",
+          hint: cliTypingOff ? cliTypingOffHint : "The same reach as a shell.",
           isOn: Binding(
             get: { !cliTypingOff && rights.run.typeInCliSessions },
             set: { rights.run.typeInCliSessions = $0 }
@@ -122,14 +125,19 @@ struct LaneShareRightsEditor: View {
       } header: { ADESettingsHeader("What they can answer") }
 
       Section {
-        ForEach(laneShareToolDomains.filter { laneShareToolReads[$0]?.isEmpty == false || rights.tool($0) }, id: \.self) { domain in
+        ForEach(laneShareToolDomains.filter { (laneShareGuestUIToolDomains.contains($0) && laneShareToolReads[$0]?.isEmpty == false) || rights.tool($0) }, id: \.self) { domain in
           let reads = laneShareToolReads[domain] ?? []
+          let hasUi = laneShareGuestUIToolDomains.contains(domain) && !reads.isEmpty
           ADESettingsToggleRow(
             title: laneShareToolTitles[domain] ?? domain,
-            hint: reads.first ?? "Gives nothing yet. Turn it off to tidy up.",
+            hint: reads.isEmpty
+              ? "Gives nothing yet. Turn it off to tidy up."
+              : hasUi
+                ? reads.first
+                : "Not shown in the guest view yet. Turn it off to tidy up.",
             isOn: Binding(get: { rights.tool(domain) }, set: { rights.tools[domain] = $0 }),
-            // A switch with no reads gives nothing: it shows only while on, so it can be turned off.
-            disabled: disabled || (reads.isEmpty && !rights.tool(domain))
+            // A switch with no guest UI shows only while on, so it can be turned off.
+            disabled: disabled || (!hasUi && !rights.tool(domain))
           )
           .adeSettingsListRow(insets: EdgeInsets())
         }

@@ -383,6 +383,8 @@ export function createLaneShareMoveChat(deps: LaneShareMoveChatDeps) {
   const acceptLaneShareMove = async (args: {
     payload: unknown;
     bundle: AgentChatCrossMachineGitBundle | null;
+    /** Local-only temp bundle file path from `createLaneShareMoveReceiver().finish()`. */
+    bundleFilePath?: string | null;
     /** The other person's display name, as this side's trusted source knows it. */
     fromName: string | null;
     /** The other person's account id, as this side's trusted source knows it. */
@@ -422,6 +424,7 @@ export function createLaneShareMoveChat(deps: LaneShareMoveChatDeps) {
       lane = await landHandoffGitBundle({
         projectRoot,
         capsule: { gitBundle: args.bundle, source: { laneName: payload.laneName, machineName: `${fromName}'s machine` } },
+        ...(args.bundleFilePath ? { bundleFilePath: args.bundleFilePath } : {}),
         handoffId: payload.moveId,
         branchRef: branchName,
         existingLane: null,

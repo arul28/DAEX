@@ -54,6 +54,9 @@ export const LANE_SHARE_TOOL_READS: Readonly<Record<LaneShareToolDomain, readonl
   app_control: [],
 });
 
+/** Tool domains that have a visible guest viewer surface in DAEX today (hidden unless already on). */
+export const LANE_SHARE_GUEST_UI_TOOL_DOMAINS: ReadonlySet<LaneShareToolDomain> = new Set(["diff"]);
+
 export type LaneShareRights = {
   /** The rights version that wrote this object. */
   version: number;

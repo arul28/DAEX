@@ -40,7 +40,7 @@ export function useMovableLaneShares(pin: OpenProjectBinding | null, laneId: str
 
 /** Asks, then starts "Move to <guest>'s computer" for one chat. */
 export async function startLaneShareMove(args: { pin: OpenProjectBinding | null; share: LaneShareGivenEntry; sessionId: string }): Promise<void> {
-  const who = laneShareGuestShortName(args.share.receiverEmail);
+  const who = args.share.receiverLabel?.trim() || laneShareGuestShortName(args.share.receiverEmail);
   const ok = await confirmDialog({
     title: `Move this chat to ${who}'s computer?`,
     message: [
@@ -149,7 +149,10 @@ export const LaneShareOwnerMoveCard = React.memo(function LaneShareOwnerMoveCard
     && (move.direction === "to_owner" || move.sessionId === sessionId));
   if (shown.length === 0) return null;
   const dismiss = (moveId: string) => setDismissed((current) => new Set(current).add(moveId));
-  const guestOf = (grantId: string) => laneShareGuestShortName(shares.find((share) => share.grantId === grantId)?.receiverEmail ?? null);
+  const guestOf = (grantId: string) => {
+    const share = shares.find((entry) => entry.grantId === grantId);
+    return share?.receiverLabel?.trim() || laneShareGuestShortName(share?.receiverEmail ?? null);
+  };
 
   return (
     <div className="flex flex-col gap-1.5" style={style} data-testid="lane-share-owner-move-card">

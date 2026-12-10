@@ -55,7 +55,7 @@ struct SettingsSharingPage: View {
       LaneShareSheet(target: target)
     }
     .alert(
-      "Stop sharing with \(pendingRevoke?.entry.receiverEmail ?? "this guest")?",
+      "Stop sharing with \(pendingRevoke?.entry.guestLabel(fallback: "this guest") ?? "this guest")?",
       isPresented: Binding(get: { pendingRevoke != nil }, set: { if !$0 { pendingRevoke = nil } }),
       presenting: pendingRevoke
     ) { row in
@@ -240,7 +240,7 @@ final class SharingEverywhereStore {
       LaneShareStatusStore.shared.markRevokePending(row.entry.grantId, !recorded)
       toast = !recorded
         ? ADEToastMessage(text: "Stopped on \(row.machine.name)", kind: .info, detail: "The account directory did not record it yet. Stop sharing again to finish.")
-        : ADEToastMessage(text: "Stopped sharing with \(row.entry.receiverEmail ?? "this guest")", kind: .success)
+        : ADEToastMessage(text: "Stopped sharing with \(row.entry.guestLabel(fallback: "this guest"))", kind: .success)
       if recorded {
         reads.update(row.machine.id) { list in list.shares.removeAll { $0.grantId == row.entry.grantId } }
       }

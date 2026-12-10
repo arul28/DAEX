@@ -249,10 +249,21 @@ export function laneShareEmailNote(directory: { emailSent?: boolean; emailNotSen
 
 /** A guest's display label when the owner views a share: name first, else email, else fallback. */
 export function laneShareGuestLabel(
-  entry: Pick<LaneShareGivenEntry, "receiverLabel" | "receiverEmail">,
+  entry: Pick<LaneShareGivenEntry, "receiverLabel" | "receiverEmail"> | null | undefined,
   fallback = "Guest",
 ): string {
-  return entry.receiverLabel?.trim() || entry.receiverEmail?.trim() || fallback;
+  return entry?.receiverLabel?.trim() || entry?.receiverEmail?.trim() || fallback;
+}
+
+/** Seeds `run.models` with `defaultModels` when `startChats` is on and no models are picked yet. */
+export function withDefaultLaneShareModels(
+  rights: LaneShareRights,
+  defaultModels: readonly string[] | undefined,
+): LaneShareRights {
+  if (!rights.run.startChats || rights.run.models.length > 0 || !defaultModels || defaultModels.length === 0) {
+    return rights;
+  }
+  return { ...rights, run: { ...rights.run, models: [...defaultModels] } };
 }
 
 /** A preset's rights on top of `rights`: a preset changes what the person may do; privacy and the end date stay. */
@@ -262,20 +273,15 @@ export function withLaneSharePreset(
   defaultModels?: readonly string[],
 ): LaneShareRights {
   const next = laneSharePresetRights(preset);
-  if (preset === "collaborate") {
-    const models = rights.run.models.length > 0
-      ? rights.run.models
-      : defaultModels && defaultModels.length > 0
-        ? [...defaultModels]
-        : next.run.models;
-    return {
-      ...next,
-      run: { ...next.run, models },
-      privacy: rights.privacy,
-      limits: { ...next.limits, endsAt: rights.limits.endsAt },
-    };
-  }
-  return { ...next, privacy: rights.privacy, limits: { ...next.limits, endsAt: rights.limits.endsAt } };
+  const merged: LaneShareRights = {
+    ...next,
+    ...(preset === "collaborate" && rights.run.models.length > 0
+      ? { run: { ...next.run, models: rights.run.models } }
+      : {}),
+    privacy: rights.privacy,
+    limits: { ...next.limits, endsAt: rights.limits.endsAt },
+  };
+  return preset === "collaborate" ? withDefaultLaneShareModels(merged, defaultModels) : merged;
 }
 
 /** The preset a rights object matches, or "custom" (privacy and the end date are the owner's own on top of any preset). */

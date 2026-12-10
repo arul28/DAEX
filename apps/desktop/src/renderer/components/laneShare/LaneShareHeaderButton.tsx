@@ -40,7 +40,7 @@ export const LaneShareHeaderButton = React.memo(function LaneShareHeaderButton({
   const here = live.some((share) => share.connectedDevices > 0);
   const name = laneName?.trim() || "this lane";
   const title = live.length === 1
-    ? `Shared with ${laneShareGuestLabel(live[0]!, "a guest")}`
+    ? `Shared with ${laneShareGuestLabel(live[0], "a guest")}`
     : `Shared with ${live.length} people`;
   const manage = (grantId: string | null) => {
     setOpen(false);

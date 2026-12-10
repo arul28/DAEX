@@ -449,7 +449,9 @@ async function routeRequest(request: Request, env: TunnelRelayEnv, ctx?: WaitUnt
     forwardedUrl.search = nextSearch.toString() ? `?${nextSearch.toString()}` : "";
     const headers = new Headers(request.headers);
     headers.set(GUEST_ADMISSION_HEADER, admitted.g);
-    const guestRequest = new Request(forwardedUrl.toString(), { method: request.method, headers });
+    // Pass the original `request` as the init base so Cloudflare Workers preserves
+    // the caller's WebSocket upgrade across the URL rewrite and header tag.
+    const guestRequest = new Request(forwardedUrl.toString(), new Request(request, { headers }));
     const id = env.TUNNEL.idFromName(admitted.mk);
     return await fetchDurableObject(() => env.TUNNEL.get(id), guestRequest, {});
   }

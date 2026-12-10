@@ -36,7 +36,7 @@ export type LaneShareEnv = CallerTokenEnv & ClerkAccountEnv & CloudEmailEnv & {
   DB: D1Database;
   WEB_CLIENT_ORIGIN?: string;
   WEB_CLIENT_EXTRA_ORIGINS?: string;
-  /** Shared secret with `ade-tunnel-relay` for sealing opaque `/guest/<token>` relay URLs. */
+  /** Shared secret with `ade-tunnel-relay` for sealing opaque `/connect/g1.<token>` relay URLs. */
   GUEST_RELAY_ADMISSION_SECRET?: string;
 };
 
@@ -107,7 +107,10 @@ export function effectiveState(row: Pick<ShareRow, "state" | "ends_at" | "invite
 }
 
 /** When a lazily closed row closed, so a view says the same before and after the row is settled. */
-export function effectiveClosedAt(row: ShareRow, now: number): number | null {
+export function effectiveClosedAt(
+  row: Pick<ShareRow, "state" | "ends_at" | "invite_expires_at" | "closed_at">,
+  now: number,
+): number | null {
   const state = effectiveState(row, now);
   if (state === row.state) return row.closed_at;
   return state === "ended" ? row.ends_at : row.invite_expires_at;
@@ -135,10 +138,15 @@ function commonView(row: ShareRow, now: number) {
   };
 }
 
+const SYNTHETIC_ACCOUNT_PREFIX = "account:";
+export const syntheticAccountEmail = (userId: string): string => `${SYNTHETIC_ACCOUNT_PREFIX}${userId}`;
+export const isSyntheticAccountEmail = (email: string): boolean => email.startsWith(SYNTHETIC_ACCOUNT_PREFIX);
+export const publicReceiverEmail = (email: string): string => (isSyntheticAccountEmail(email) ? "" : email);
+
 export function giverView(row: ShareRow, now: number): LaneShareGiverView {
   return {
     ...commonView(row, now),
-    receiverEmail: row.receiver_email.startsWith("account:") ? "" : row.receiver_email,
+    receiverEmail: publicReceiverEmail(row.receiver_email),
     receiverUserId: row.receiver_user_id,
     receiverLabel: row.receiver_label,
     machineKey: row.machine_key,
@@ -152,7 +160,7 @@ export function receiverView(row: ShareRow, now: number): LaneShareReceiverView 
     ...commonView(row, now),
     giverUserId: row.giver_user_id,
     giverLabel: row.giver_label,
-    receiverEmail: row.receiver_email,
+    receiverEmail: publicReceiverEmail(row.receiver_email),
   };
 }
 
@@ -308,11 +316,15 @@ export const LANE_SHARE_CLERK_CACHE_TTL_MS = 5 * 60_000;
 /** Tighter TTL for invite open/accept paths; a cache miss on `isInvitee` still retries live once. */
 export const LANE_SHARE_CLERK_VERIFY_TTL_MS = 60_000;
 
+const isMissingCacheTableError = (error: unknown): boolean =>
+  error instanceof Error && /no such table/i.test(error.message);
+
 export async function upsertClerkAccountCache(
   db: D1Database,
   userId: string,
   account: ClerkAccount,
   now: number = Date.now(),
+  options: { throwOnError?: boolean } = {},
 ): Promise<void> {
   try {
     await db.prepare(`
@@ -322,17 +334,21 @@ export async function upsertClerkAccountCache(
         verified_emails_json = excluded.verified_emails_json,
         display_name = excluded.display_name,
         updated_at = excluded.updated_at
+      where excluded.updated_at >= lane_share_clerk_cache.updated_at
     `).bind(userId, JSON.stringify(account.verifiedEmails), account.displayName, now).run();
-  } catch {
-    // Migration 0113 may not be present in older test DBs; live fallback still works.
+  } catch (error) {
+    if (isMissingCacheTableError(error)) return;
+    logLaneShare({ event: "lane_share.clerk_cache_write_failed", userId });
+    if (options.throwOnError) throw error;
   }
 }
 
 export async function deleteClerkAccountCache(db: D1Database, userId: string): Promise<void> {
   try {
     await db.prepare("delete from lane_share_clerk_cache where user_id = ?").bind(userId).run();
-  } catch {
-    // Best-effort cleanup when migration 0113 is absent.
+  } catch (error) {
+    if (isMissingCacheTableError(error)) return;
+    logLaneShare({ event: "lane_share.clerk_cache_delete_failed", userId });
   }
 }
 
@@ -351,27 +367,12 @@ async function readClerkAccountCache(
     const emails = JSON.parse(row.verified_emails_json) as unknown;
     if (!Array.isArray(emails) || !emails.every((entry) => typeof entry === "string")) return null;
     return { verifiedEmails: emails, displayName: row.display_name ?? null };
-  } catch {
+  } catch (error) {
+    if (!isMissingCacheTableError(error)) {
+      logLaneShare({ event: "lane_share.clerk_cache_read_failed", userId });
+    }
     return null;
   }
-}
-
-/** Extracts verified emails and display name from a Clerk user webhook payload. */
-export function clerkAccountFromUserData(data: Record<string, unknown> | undefined): ClerkAccount | null {
-  if (!data || !Array.isArray(data.email_addresses)) return null;
-  const verifiedEmails: string[] = [];
-  for (const entry of data.email_addresses as unknown[]) {
-    const address = entry && typeof entry === "object" ? entry as Record<string, unknown> : null;
-    const verification = address?.verification && typeof address.verification === "object"
-      ? address.verification as Record<string, unknown>
-      : null;
-    if (typeof address?.email_address === "string" && verification?.status === "verified") {
-      verifiedEmails.push(normalizeEmail(address.email_address));
-    }
-  }
-  const name = [data.first_name, data.last_name].filter((part): part is string => typeof part === "string" && part.trim() !== "").join(" ");
-  const displayName = name || (typeof data.username === "string" && data.username.trim() ? data.username : null);
-  return { verifiedEmails, displayName };
 }
 
 /**
@@ -384,21 +385,19 @@ export async function budgetedClerkAccount(
   env: LaneShareEnv,
   userId: string,
   now: number,
-  /** Whose account to read; the caller's by default. The read counts against the caller. */
-  accountUserId: string = userId,
-  options: { cacheTtlMs?: number; bypassCache?: boolean } = {},
-): Promise<(ClerkAccount & { fromCache?: boolean }) | null | "over_budget"> {
+  options: { cacheTtlMs?: number; retryLiveIf?: (account: ClerkAccount) => boolean } = {},
+): Promise<ClerkAccount | null | "over_budget"> {
   if (!env.CLERK_SECRET_KEY?.trim()) return null;
-  const cacheTtlMs = options.bypassCache ? 0 : (options.cacheTtlMs ?? LANE_SHARE_CLERK_CACHE_TTL_MS);
+  const cacheTtlMs = options.cacheTtlMs ?? LANE_SHARE_CLERK_CACHE_TTL_MS;
   if (cacheTtlMs > 0) {
-    const cached = await readClerkAccountCache(env.DB, accountUserId, now, cacheTtlMs);
-    if (cached) return { ...cached, fromCache: true };
+    const cached = await readClerkAccountCache(env.DB, userId, now, cacheTtlMs);
+    if (cached && (!options.retryLiveIf || !options.retryLiveIf(cached))) return cached;
   }
   if (!(await claimDay(env, utcDayKey(now), clerkSubject(userId, now), LANE_SHARE_HOURLY_CLERK_READS_PER_USER))) {
     logLaneShare({ event: "lane_share.refused", userId, code: "clerk_budget" });
     return "over_budget";
   }
-  const fresh = await clerkAccount(env, accountUserId);
-  if (fresh) await upsertClerkAccountCache(env.DB, accountUserId, fresh, now);
+  const fresh = await clerkAccount(env, userId);
+  if (fresh) await upsertClerkAccountCache(env.DB, userId, fresh, now);
   return fresh;
 }

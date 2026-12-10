@@ -118,6 +118,16 @@ function scrubModels(value: unknown, allowed: ReadonlySet<string>, modelKey: boo
   return copy ?? value;
 }
 
+const allowedModelsCache = new WeakMap<LaneShareRights, ReadonlySet<string>>();
+function allowedModelsFor(rights: LaneShareRights): ReadonlySet<string> {
+  let cached = allowedModelsCache.get(rights);
+  if (!cached) {
+    cached = new Set(rights.run.models);
+    allowedModelsCache.set(rights, cached);
+  }
+  return cached;
+}
+
 /**
  * With `privacy.hideModels` on, everything the host sends a guest goes
  * through this one function: a model name in a structured field is kept only
@@ -128,9 +138,9 @@ function scrubModels(value: unknown, allowed: ReadonlySet<string>, modelKey: boo
  * Free text is not changed: a model name inside an agent reply, a notice, an
  * error message, a tool's output or terminal output reaches the guest as is.
  */
-export function laneShareHideModels<T>(value: T, rights: LaneShareRights, allowed?: ReadonlySet<string>): T {
+export function laneShareHideModels<T>(value: T, rights: LaneShareRights): T {
   if (!rights.privacy.hideModels) return value;
-  return scrubModels(value, allowed ?? new Set(rights.run.models), false, 0) as T;
+  return scrubModels(value, allowedModelsFor(rights), false, 0) as T;
 }
 
 /**
@@ -405,7 +415,10 @@ export function laneShareScrubFileResponse<T>(value: T, depth = 0): T {
       const row = value[index];
       const drop = row != null
         && typeof row === "object"
-        && FILE_ROW_PATH_KEYS.some((key) => typeof (row as Record<string, unknown>)[key] === "string" && laneShareIsAdeStatePath((row as Record<string, unknown>)[key] as string));
+        && FILE_ROW_PATH_KEYS.some((key) => {
+          const candidate = rowField(row, key);
+          return typeof candidate === "string" && laneShareIsAdeStatePath(candidate);
+        });
       if (drop) {
         copy ??= value.slice(0, index);
         continue;
