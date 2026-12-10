@@ -718,7 +718,7 @@ export function RequestRow({
           </>
         ) : (
           <button type="button" className="kit-btn kit-btn-primary" data-size="sm" disabled={disabled} onClick={() => onApprove()}>
-            {busy ? "…" : request.kind === "wake" ? "Wake it" : "Allow"}
+            {busy ? "…" : request.kind === "wake" ? "Wake it" : laneShareRoleOf(request.wantedPreset) !== "custom" ? `Give ${laneShareRoleLabel(laneShareRoleOf(request.wantedPreset))}` : "Allow"}
           </button>
         )}
       </div>

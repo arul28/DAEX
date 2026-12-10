@@ -663,59 +663,21 @@ struct LaneShareSheet: View {
     if model.linksSupported {
       let knock = model.links?.knock
       Section {
-        HStack(spacing: 12) {
-          Image(systemName: "link")
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(ADEColor.textSecondary)
-            .frame(width: 32, height: 32)
-            .background(Circle().fill(ADEColor.textPrimary.opacity(0.06)))
-            .accessibilityHidden(true)
-          VStack(alignment: .leading, spacing: 2) {
-            Text(knock != nil ? "Anyone with the link can ask to join" : "Share with a link")
-              .font(.system(size: 14.5, weight: .medium))
-              .foregroundStyle(ADEColor.textPrimary)
-              .fixedSize(horizontal: false, vertical: true)
-            Text(knock != nil ? "You approve each person." : "People who open it ask you first.")
-              .font(.system(size: 12.5))
-              .foregroundStyle(ADEColor.textSecondary)
+        // One line when the pane is wide enough; on a narrow sheet the
+        // buttons drop under the words instead of squeezing them.
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 12) {
+            linkSummary(knock: knock, oneLine: true)
+            Spacer(minLength: 4)
+            linkActions(knock: knock)
           }
-          Spacer(minLength: 4)
-          Button(model.busy == "link" ? "Copying…" : "Copy link") {
-            Task { await model.copyLink(sync: syncService) }
+          VStack(alignment: .leading, spacing: 10) {
+            linkSummary(knock: knock, oneLine: false)
+            HStack(spacing: 8) {
+              Spacer(minLength: 0)
+              linkActions(knock: knock)
+            }
           }
-          .buttonStyle(ADEKitButtonStyle())
-          .disabled(model.blocked || model.isBusy)
-          Menu {
-            if let url = knock?.url.flatMap(URL.init(string:)) {
-              ShareLink(item: url) { Label("Share…", systemImage: "square.and.arrow.up") }
-            }
-            Button {
-              Task { await model.copyOnceLink(sync: syncService) }
-            } label: {
-              Label("Copy a one-time link (\((model.newRole ?? .feedback).title))", systemImage: "1.circle")
-            }
-            if knock != nil {
-              Divider()
-              Button {
-                Task { await model.resetLink(sync: syncService) }
-              } label: {
-                Label("Reset link", systemImage: "arrow.clockwise")
-              }
-              Button(role: .destructive) {
-                Task { await model.turnOffLink(sync: syncService) }
-              } label: {
-                Label("Turn off link", systemImage: "xmark.circle")
-              }
-            }
-          } label: {
-            Image(systemName: "ellipsis")
-              .font(.system(size: 15, weight: .semibold))
-              .foregroundStyle(ADEColor.textSecondary)
-              .frame(width: 32, height: 32)
-              .contentShape(Rectangle())
-          }
-          .accessibilityLabel("More link options")
-          .disabled(model.blocked || model.isBusy)
         }
         .adeSettingsListRow()
       } footer: {
@@ -725,6 +687,73 @@ struct LaneShareSheet: View {
             .foregroundStyle(ADEColor.textSecondary)
         }
       }
+    }
+  }
+}
+
+extension LaneShareSheet {
+  fileprivate func linkSummary(knock: LaneShareLink?, oneLine: Bool) -> some View {
+    HStack(spacing: 12) {
+      Image(systemName: "link")
+        .font(.system(size: 13, weight: .semibold))
+        .foregroundStyle(ADEColor.textSecondary)
+        .frame(width: 32, height: 32)
+        .background(Circle().fill(ADEColor.textPrimary.opacity(0.06)))
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(knock != nil ? "Anyone with the link can ask to join" : "Share with a link")
+          .font(.system(size: 14.5, weight: .medium))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(oneLine ? 1 : nil)
+          .fixedSize(horizontal: oneLine, vertical: !oneLine)
+        Text(knock != nil ? "You approve each person." : "People who open it ask you first.")
+          .font(.system(size: 12.5))
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(oneLine ? 1 : nil)
+          .fixedSize(horizontal: oneLine, vertical: !oneLine)
+      }
+    }
+  }
+
+  fileprivate func linkActions(knock: LaneShareLink?) -> some View {
+    HStack(spacing: 4) {
+      Button(model.busy == "link" ? "Copying…" : "Copy link") {
+        Task { await model.copyLink(sync: syncService) }
+      }
+      .buttonStyle(ADEKitButtonStyle())
+      .fixedSize()
+      .disabled(model.blocked || model.isBusy)
+      Menu {
+        if let url = knock?.url.flatMap(URL.init(string:)) {
+          ShareLink(item: url) { Label("Share…", systemImage: "square.and.arrow.up") }
+        }
+        Button {
+          Task { await model.copyOnceLink(sync: syncService) }
+        } label: {
+          Label("Copy a one-time link (\((model.newRole ?? .feedback).title))", systemImage: "1.circle")
+        }
+        if knock != nil {
+          Divider()
+          Button {
+            Task { await model.resetLink(sync: syncService) }
+          } label: {
+            Label("Reset link", systemImage: "arrow.clockwise")
+          }
+          Button(role: .destructive) {
+            Task { await model.turnOffLink(sync: syncService) }
+          } label: {
+            Label("Turn off link", systemImage: "xmark.circle")
+          }
+        }
+      } label: {
+        Image(systemName: "ellipsis")
+          .font(.system(size: 15, weight: .semibold))
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(width: 32, height: 32)
+          .contentShape(Rectangle())
+      }
+      .accessibilityLabel("More link options")
+      .disabled(model.blocked || model.isBusy)
     }
   }
 }
@@ -817,12 +846,17 @@ struct LaneShareRequestRow: View {
             .font(.system(size: 12.5))
             .foregroundStyle(ADEColor.textSecondary)
           if let context {
-            Label(context, systemImage: "arrow.triangle.branch")
-              .labelStyle(.titleAndIcon)
-              .font(.system(size: 12.5))
-              .foregroundStyle(ADEColor.textSecondary)
-              .lineLimit(1)
-              .truncationMode(.middle)
+            // Not a Label: in a List its icon takes the row's icon column.
+            HStack(spacing: 4) {
+              Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 11, weight: .medium))
+                .accessibilityHidden(true)
+              Text(context)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            }
+            .font(.system(size: 12.5))
+            .foregroundStyle(ADEColor.textSecondary)
           }
           if let note = request.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
             Text("“\(note)”")
@@ -852,7 +886,7 @@ struct LaneShareRequestRow: View {
           Button {
             onApprove(nil)
           } label: {
-            if busy { ProgressView().controlSize(.small).tint(.white) } else { Text(request.kind == "wake" ? "Wake it" : "Allow") }
+            if busy { ProgressView().controlSize(.small).tint(.white) } else { Text(approveTitle) }
           }
           .buttonStyle(ADEKitButtonStyle(prominent: true))
         }
@@ -860,6 +894,13 @@ struct LaneShareRequestRow: View {
       .disabled(disabled)
     }
     .padding(.vertical, 2)
+  }
+
+  /// An upgrade names what it gives; a wake says what happens.
+  private var approveTitle: String {
+    if request.kind == "wake" { return "Wake it" }
+    if let wanted = LaneShareRole(preset: request.wantedPreset) { return "Give \(wanted.title)" }
+    return "Allow"
   }
 }
 
@@ -920,35 +961,33 @@ struct LaneSharePersonRow: View {
         here: entry.isHereNow,
         pending: entry.state == "pending"
       )
-      VStack(alignment: .leading, spacing: 2) {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-          Text(entry.displayName)
-            .font(.system(size: 15, weight: .medium))
-            .foregroundStyle(ADEColor.textPrimary)
+      VStack(alignment: .leading, spacing: 1) {
+        Text(entry.displayName)
+          .font(.system(size: 15, weight: .medium))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(1)
+        if let handle = entry.displayHandle {
+          Text(handle)
+            .font(.system(size: 12.5))
+            .foregroundStyle(ADEColor.textSecondary)
             .lineLimit(1)
-          if let handle = entry.displayHandle {
-            Text(handle)
-              .font(.system(size: 12.5))
-              .foregroundStyle(ADEColor.textSecondary)
-              .lineLimit(1)
-              .truncationMode(.middle)
-          }
+            .truncationMode(.middle)
         }
         Text(statusLine)
           .font(.system(size: 12.5))
           .foregroundStyle(statusTone)
-          .lineLimit(2)
-          .fixedSize(horizontal: false, vertical: true)
+          .lineLimit(1)
       }
-      Spacer(minLength: 8)
+      .frame(maxWidth: .infinity, alignment: .leading)
       Text(access)
         .font(.system(size: 13.5, weight: .medium))
         .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize()
     }
     .accessibilityElement(children: .combine)
   }
 
-  /// Presence first ("Here now", "Last seen 3 h ago", an invite's time left), then what else applies.
+  /// Presence ("Here now", "Last seen 3 h ago", an invite's time left), and who made it when an agent did.
   private var statusLine: String {
     if revokePending { return "Removed here. Remove again to finish." }
     var parts: [String] = []
@@ -962,8 +1001,7 @@ struct LaneSharePersonRow: View {
     } else {
       parts.append(entry.stateLabel().text)
     }
-    if entry.endsAt != nil { parts.append(laneShareEndText(entry.endsAt)) }
-    if let left = entry.messagesLeftTodayText { parts.append(left) }
+    // The end date and messages left are on the person's page; the row stays one line.
     if entry.createdBy == "agent" { parts.append("Made by an agent") }
     return parts.joined(separator: ", ")
   }
