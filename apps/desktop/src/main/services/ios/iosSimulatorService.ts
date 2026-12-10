@@ -8,6 +8,7 @@ import { execFile as execFileCallback, spawn, type ChildProcess } from "node:chi
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline";
 import { promisify } from "node:util";
 import type {
   AppleDevicePosture,
@@ -739,32 +740,50 @@ function buildFailureSummary(output: string): string {
 /** A compiler diagnostic naming its place: `/path/File.swift:12:5: error: ...`. */
 const COMPILER_ERROR_LINE = /^\S[^\n]*?:\d+(?::\d+)?: (?:fatal )?error: .+/;
 const COMPILER_ERRORS_SHOWN = 5;
-/** The full log is read for its first errors only up to this size; past it, the kept output is searched instead. */
+/** How much of the full log is scanned for its first errors; past it, the output kept in memory is searched. */
 const COMPILER_ERROR_LOG_MAX_BYTES = 16 * 1024 * 1024;
 
 /**
  * The first few `file:line: error:` lines of a failed build, deduplicated
  * (xcodebuild prints each one twice). These are the cause; the link and
  * "build commands failed" lines that end the output are only the effect.
- * The full log has every line; the output kept in memory only its tail.
+ * The full log has every line, so it is streamed line by line (never read
+ * whole on the brain's loop) and the scan stops at the fifth error; the
+ * output kept in memory, only its tail, is the fallback.
  */
-function firstCompilerErrors(output: string, logPath: string | null): string[] {
-  let text = output;
-  if (logPath) {
-    try {
-      if (fs.statSync(logPath).size <= COMPILER_ERROR_LOG_MAX_BYTES) text = fs.readFileSync(logPath, "utf8");
-    } catch {
-      // The kept output instead.
-    }
-  }
+async function firstCompilerErrors(output: string, logPath: string | null): Promise<string[]> {
   const seen = new Set<string>();
   const errors: string[] = [];
-  for (const raw of text.split(/\r?\n/)) {
+  // True once enough errors are found.
+  const take = (raw: string): boolean => {
     const line = raw.trim();
-    if (!COMPILER_ERROR_LINE.test(line) || seen.has(line)) continue;
+    if (!COMPILER_ERROR_LINE.test(line) || seen.has(line)) return false;
     seen.add(line);
     errors.push(line.length > 300 ? `${line.slice(0, 300)}…` : line);
-    if (errors.length >= COMPILER_ERRORS_SHOWN) break;
+    return errors.length >= COMPILER_ERRORS_SHOWN;
+  };
+  if (logPath) {
+    let stream: fs.ReadStream | null = null;
+    try {
+      stream = fs.createReadStream(logPath, { encoding: "utf8", end: COMPILER_ERROR_LOG_MAX_BYTES - 1, highWaterMark: 256 * 1024 });
+      const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
+      // A read error ends the scan with what was found.
+      stream.once("error", () => lines.close());
+      for await (const line of lines) {
+        if (take(line)) break;
+      }
+    } catch {
+      // The kept output instead.
+    } finally {
+      stream?.destroy();
+    }
+    if (errors.length) return errors;
+  }
+  for (let at = 0; at < output.length;) {
+    const next = output.indexOf("\n", at);
+    const stop = next < 0 ? output.length : next;
+    if (take(output.slice(at, stop))) break;
+    at = stop + 1;
   }
   return errors;
 }
@@ -790,7 +809,7 @@ function xcodebuildLogPath(derivedDataPath: string): string {
   return path.join(dir, `xcodebuild-${new Date().toISOString().replace(/[:.]/g, "-")}.log`);
 }
 
-function formatXcodeBuildFailure(error: unknown, context: { projectPath: string; scheme: string; deviceName: string }): Error {
+async function formatXcodeBuildFailure(error: unknown, context: { projectPath: string; scheme: string; deviceName: string }): Promise<Error> {
   const output = commandFailureOutput(error);
   // Stopped as stuck, not failed: the tail of its output is whatever step was
   // running (often CodeSign), which reads like an error when it is not.
@@ -808,7 +827,7 @@ function formatXcodeBuildFailure(error: unknown, context: { projectPath: string;
     ].filter(Boolean).join("\n"));
   }
   const summary = buildFailureSummary(output);
-  const compilerErrors = firstCompilerErrors(output, logPath);
+  const compilerErrors = await firstCompilerErrors(output, logPath);
   const resultBundle = /Writing error result bundle to\s+([^\n]+\.xcresult)/i.exec(output)?.[1]?.trim() ?? null;
   const schemeMissing = /does not contain a scheme named/i.test(output);
   const nextAction = schemeMissing
@@ -5270,7 +5289,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           releaseBuildPath();
         }
       } catch (error) {
-        const formatted = formatXcodeBuildFailure(error, {
+        const formatted = await formatXcodeBuildFailure(error, {
           projectPath: relativeProjectPath,
           scheme: target.scheme,
           deviceName: device.name,

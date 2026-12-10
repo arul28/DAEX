@@ -364,14 +364,23 @@ const AGENT_INPUT_ACTIONS = new Set([...DOWNLOAD_TRIGGER_ACTIONS, "scroll", "cle
 /** The isolated world the login-field finder runs in (any id unused by ADE's other page scripts). */
 const BUILT_IN_BROWSER_LOGIN_WORLD_ID = 1_071_141;
 
-/** The isolated world a capture of a hidden tab waits for animation frames in. */
-const BUILT_IN_BROWSER_FRAME_WAIT_WORLD_ID = 1_071_161;
 /** How long a capture of a hidden tab keeps it drawing while the image is still flat. */
 const HIDDEN_TAB_PAINT_BUDGET_MS = 1_000;
-/** Frames a hidden tab draws before its first capture: enough for a fresh paint after it became visible. */
-const HIDDEN_TAB_FIRST_PAINT_FRAMES = 3;
-/** Frames between retries of a flat capture (~100 ms at 60 Hz). */
-const HIDDEN_TAB_RETRY_FRAMES = 6;
+/**
+ * Wall-clock waits between retries of a flat capture of a hidden tab (the
+ * tab draws at the display's rate meanwhile). Wall clock, not frames: a frame
+ * count retried 20-40 times a second on a 120-240 Hz display.
+ */
+const HIDDEN_TAB_RETRY_DELAYS_MS = [100, 200, 300, 400] as const;
+/**
+ * A hidden tab parked again with the surface it kept (no warm) has drawn
+ * nothing since it left the window, and `capturePage` would answer its last
+ * frame (the page as it was at the previous capture). This much wall clock
+ * gives it a few frames of the current page first.
+ */
+const HIDDEN_TAB_REPARK_SETTLE_MS = 50;
+/** Width the blank check downsizes a capture to (a full 2x bitmap is ~16 MB). */
+const BLANK_CHECK_WIDTH = 64;
 
 /** The isolated world `scroll` checks its container from (shares the DOM, not the page's globals). */
 const BUILT_IN_BROWSER_SCROLL_WORLD_ID = 1_071_151;
@@ -598,6 +607,9 @@ type CdpInputMouseButton = "left" | "middle" | "right" | "none";
  * approval (which the page comparison alone would misreport as "nothing
  * changed").
  */
+/** A capture and the image it was encoded from. */
+type CapturedPixels = { shot: BuiltInBrowserScreenshot; image: Electron.NativeImage };
+
 type ActionEffectEntry = {
   action: string;
   tracker: AgentActionEffectTracker;
@@ -1068,23 +1080,24 @@ export function isBuiltInBrowserCaptureUnavailableError(
 }
 
 /**
- * One flat colour edge to edge (within a few levels, for JPEG-ish noise): the
- * page painted nothing but its background. Scans the full bitmap, stopping at
- * the first pixel that differs, so a real page answers in a few rows; only
- * called for captures of tabs that were hidden until the capture.
+ * One flat colour edge to edge: the page painted nothing but its background.
+ * Read from a 64 px wide copy, so a capture costs a few KB to check instead of
+ * its full bitmap; downsizing averages, so the tolerance is tight enough that
+ * a little text on a white page still shows.
  */
-function screenshotLooksBlank(shot: { dataUrl: string }): boolean {
+function imageLooksBlank(image: Electron.NativeImage): boolean {
   try {
-    const bitmap = nativeImage.createFromDataURL(shot.dataUrl).toBitmap();
+    if (image.isEmpty()) return false;
+    const bitmap = image.resize({ width: BLANK_CHECK_WIDTH }).toBitmap();
     if (bitmap.length < 8) return false;
     const c0 = bitmap[0]!;
     const c1 = bitmap[1]!;
     const c2 = bitmap[2]!;
     for (let i = 4; i + 2 < bitmap.length; i += 4) {
       if (
-        Math.abs(bitmap[i]! - c0) > 6
-        || Math.abs(bitmap[i + 1]! - c1) > 6
-        || Math.abs(bitmap[i + 2]! - c2) > 6
+        Math.abs(bitmap[i]! - c0) > 3
+        || Math.abs(bitmap[i + 1]! - c1) > 3
+        || Math.abs(bitmap[i + 2]! - c2) > 3
       ) return false;
     }
     return true;
@@ -2862,6 +2875,12 @@ function createBuiltInBrowserWindowService(args: {
    * capturing, and warns when it is still blank.
    */
   const captureHoldStartedHidden = new Set<string>();
+  /** On screen in the pane, where the person sees it (not parked off screen). */
+  const tabIsAttendedOnScreen = (tabId: string): boolean => {
+    if (parkedTabIds.has(tabId) || !visible || tabId !== activeTabId) return false;
+    const tab = tabs.find((entry) => entry.id === tabId);
+    return Boolean(tab?.view && win && !win.isDestroyed() && win.contentView.children.includes(tab.view));
+  };
   /** On screen in the pane, or parked (attached and composited off every screen). */
   const tabHasLiveSurface = (tabId: string): boolean => {
     if (parkedTabIds.has(tabId)) return true;
@@ -5039,6 +5058,9 @@ function createBuiltInBrowserWindowService(args: {
     }
     captureHoldCounts.set(tabId, (captureHoldCounts.get(tabId) ?? 0) + 1);
     if (!hadSurfaceNeed && !disposed) attachViewsToCurrentWindow();
+    // A park that warms gives the page ~120 ms of frames before the capture; a
+    // park of a view that kept its surface does not (`captureTabScreenshot`).
+    if (captureHoldStartedHidden.has(tabId) && warmingTimers.has(tabId)) captureHoldWarmed.add(tabId);
     let released = false;
     return () => {
       if (released) return;
@@ -5049,43 +5071,92 @@ function createBuiltInBrowserWindowService(args: {
         return;
       }
       captureHoldCounts.delete(tabId);
+      captureHoldWarmed.delete(tabId);
       const startedHidden = captureHoldStartedHidden.delete(tabId);
       if (disposed || needsParkedSurface(tabId)) return;
       attachViewsToCurrentWindow();
       // Drawn only for this capture: back to not drawing at all.
-      if (startedHidden && !tabHasLiveSurface(tabId)) {
+      if (startedHidden) {
         const tab = tabs.find((entry) => entry.id === tabId);
-        if (tab?.view && !(win && !win.isDestroyed() && win.contentView.children.includes(tab.view))) stopDetachedTabDrawing(tab);
+        if (tab && tabIsDetachedAndUnused(tab)) stopDetachedTabDrawing(tab);
       }
     };
+  };
+
+  /** Holds that started hidden and warmed the view (so the page already had frames). */
+  const captureHoldWarmed = new Set<string>();
+
+  /**
+   * Bumped every time a tab's view is put in the window (attended or parked).
+   * `stopDetachedTabDrawing` is asynchronous; a change of epoch between its
+   * scheduling and its "frozen" means the tab came back and must not be frozen.
+   */
+  const surfaceEpochs = new WeakMap<BrowserTabState, number>();
+  const bumpSurfaceEpoch = (tab: BrowserTabState): void => {
+    surfaceEpochs.set(tab, (surfaceEpochs.get(tab) ?? 0) + 1);
+  };
+  /** Tabs sent "frozen" whose "active" has not been confirmed yet. */
+  const lifecycleFrozenTabs = new WeakSet<BrowserTabState>();
+
+  /** Off the window, not parked, not held, not watched: nothing is drawing it on purpose. */
+  const tabIsDetachedAndUnused = (tab: BrowserTabState): boolean => {
+    if (tab.webContents.isDestroyed() || !tab.view) return false;
+    if (tabHasLiveSurface(tab.id) || needsParkedSurface(tab.id)) return false;
+    return !(win && !win.isDestroyed() && win.contentView.children.includes(tab.view));
+  };
+
+  /**
+   * Resume a page left frozen by a `stopDetachedTabDrawing` whose "active"
+   * failed. Run before the page is shown, parked, captured or acted on.
+   */
+  const ensureTabThawed = async (tab: BrowserTabState): Promise<void> => {
+    if (!lifecycleFrozenTabs.has(tab) || tab.webContents.isDestroyed()) return;
+    const wc = tab.webContents;
+    try {
+      await withTemporaryDebugger(wc, () => sendDebuggerCommand(wc, "Page.setWebLifecycleState", { state: "active" }));
+      lifecycleFrozenTabs.delete(tab);
+    } catch (error) {
+      logger()?.warn("built_in_browser.thaw_failed", {
+        tabId: tab.id,
+        err: error instanceof Error ? error.message : String(error),
+      });
+    }
   };
 
   /**
    * Stop a view that has left the window from drawing.
    *
-   * A `WebContentsView` removed from its window (Electron 41, macOS measured)
-   * keeps its renderer producing frames — `requestAnimationFrame` ran at the
-   * display's full rate, ~240/s, forever after one capture had attached it —
-   * because nothing tells the renderer it is hidden; `setVisible(false)`,
-   * zero bounds and the removal itself do not. A tab that was never attached
-   * draws nothing, so this is purely the cost of having been captured once.
+   * Measured on Electron 44.10.1 (macOS): with `backgroundThrottling: false`,
+   * a `WebContentsView` removed from its window keeps its page "visible" and
+   * `requestAnimationFrame` running at the display's full rate (~240/s), for
+   * as long as throttling stays off. Turning throttling on stops the frames,
+   * but it also slows timers to once a second, and an agent's tab is kept at
+   * full speed on purpose for its lease and two minutes after its last touch
+   * (`detachedTabMayThrottle`). So a tab the release already throttled is left
+   * alone, and an unthrottled one gets a Page Lifecycle freeze and immediate
+   * resume (CDP): on resume the renderer stops producing frames for the
+   * detached view while timers and network keep full speed, and the next
+   * attach draws again. The page sees one `freeze` + `resume` pair.
    *
-   * Freezing and at once resuming the page (Page Lifecycle, CDP) makes the
-   * renderer re-read its visibility from the browser on resume, which for a
-   * detached view is "not drawing": animation frames stop, timers and network
-   * keep running at full speed, and the next attach draws again. The page sees
-   * one `freeze` + `resume` pair. The resume is retried so a timeout can never
-   * leave a page frozen.
+   * Asynchronous, so it re-checks, right before "frozen", that the tab is
+   * still detached and unused and was not put back in the window meanwhile
+   * (`surfaceEpochs`). A tab whose "active" never landed stays marked
+   * (`lifecycleFrozenTabs`) and is resumed before it is next shown, parked,
+   * captured or acted on.
    */
   const stopDetachedTabDrawing = (tab: BrowserTabState): void => {
     const wc = tab.webContents;
-    if (wc.isDestroyed()) return;
+    if (wc.isDestroyed() || throttledTabWebContents.has(wc)) return;
+    const epoch = surfaceEpochs.get(tab) ?? 0;
     void withTemporaryDebugger(wc, async () => {
+      if ((surfaceEpochs.get(tab) ?? 0) !== epoch || !tabIsDetachedAndUnused(tab) || throttledTabWebContents.has(wc)) return;
+      lifecycleFrozenTabs.add(tab);
       try {
         await sendDebuggerCommand(wc, "Page.setWebLifecycleState", { state: "frozen" });
       } finally {
         await sendDebuggerCommand(wc, "Page.setWebLifecycleState", { state: "active" })
           .catch(() => sendDebuggerCommand(wc, "Page.setWebLifecycleState", { state: "active" }));
+        lifecycleFrozenTabs.delete(tab);
       }
     }).catch((error) => {
       logger()?.debug("built_in_browser.stop_detached_drawing_failed", {
@@ -5103,6 +5174,7 @@ function createBuiltInBrowserWindowService(args: {
   const withCaptureSurface = async <T>(tab: BrowserTabState, fn: () => Promise<T>): Promise<T> => {
     const release = acquireCaptureHold(tab.id);
     try {
+      await ensureTabThawed(tab);
       await waitForWarmToFinish(tab.id);
       // Parking a recording-viewport tab refits it to scale 1; a capture taken
       // before that lands is the previous pane's shrunk page.
@@ -5195,6 +5267,8 @@ function createBuiltInBrowserWindowService(args: {
         }
         const graceOnly = !needsParkedSurface(tab.id) && inRecentlyAttendedGrace(tab.id);
         if (needsParkedSurface(tab.id) || graceOnly) {
+          bumpSurfaceEpoch(tab);
+          if (lifecycleFrozenTabs.has(tab)) void ensureTabThawed(tab);
           const wasAttached = win.contentView.children.includes(tab.view);
           const wasParked = parkedTabIds.has(tab.id);
           if (!wasAttached) win.contentView.addChildView(tab.view);
@@ -5255,6 +5329,8 @@ function createBuiltInBrowserWindowService(args: {
       }
       // Parked (off screen) or detached a moment ago: Chromium can present the
       // returning view black until something invalidates it.
+      bumpSurfaceEpoch(tab);
+      if (lifecycleFrozenTabs.has(tab)) void ensureTabThawed(tab);
       const cameOnScreen = parkedTabIds.has(tab.id) || !win.contentView.children.includes(tab.view);
       recentlyAttendedUntil.delete(tab.id);
       parkedTabIds.delete(tab.id);
@@ -7345,48 +7421,33 @@ function createBuiltInBrowserWindowService(args: {
 
   /**
    * A tab that was hidden until this capture ("draw only when captured"): the
-   * hold has parked it attached, visible and unthrottled, so it now runs
-   * animation frames and paints. Wait for it to actually draw (a couple of
-   * frames), and while the capture is still flat keep drawing and retry, up to
-   * `HIDDEN_TAB_PAINT_BUDGET_MS`. The hold's release returns it to hidden, so
-   * a hidden tab draws only for the length of a capture.
+   * hold has parked it attached, visible and unthrottled, and the park's warm
+   * (`BUILT_IN_BROWSER_PREVIEW_WARM_MS`) already gave it frames, so the first
+   * capture runs at once (after `HIDDEN_TAB_REPARK_SETTLE_MS` when there was
+   * no warm). Only while the image is still flat does it keep
+   * drawing and retry, on wall-clock backoff, up to `HIDDEN_TAB_PAINT_BUDGET_MS`.
+   * The hold's release returns it to not drawing (`stopDetachedTabDrawing`).
    */
   const captureTabScreenshot = async (tab: BrowserTabState): Promise<BuiltInBrowserScreenshot> => {
-    const hidden = captureHoldStartedHidden.has(tab.id);
-    if (!hidden) return captureTabPixels(tab);
+    if (!captureHoldStartedHidden.has(tab.id)) return (await captureTabPixels(tab)).shot;
     const deadline = Date.now() + HIDDEN_TAB_PAINT_BUDGET_MS;
-    await waitForTabFrames(tab, HIDDEN_TAB_FIRST_PAINT_FRAMES, HIDDEN_TAB_PAINT_BUDGET_MS);
-    let shot = await captureTabPixels(tab);
-    let blank = screenshotLooksBlank(shot);
+    if (!captureHoldWarmed.has(tab.id)) await delay(HIDDEN_TAB_REPARK_SETTLE_MS);
+    let pixels = await captureTabPixels(tab);
+    let blank = imageLooksBlank(pixels.image);
     // `about:blank` is meant to be blank; waiting would only add a second.
     const pageUrl = tab.webContents.isDestroyed() ? "" : tab.webContents.getURL();
-    while (blank && pageUrl && pageUrl !== "about:blank" && Date.now() < deadline) {
-      await waitForTabFrames(tab, HIDDEN_TAB_RETRY_FRAMES, deadline - Date.now());
-      shot = await captureTabPixels(tab);
-      blank = screenshotLooksBlank(shot);
+    for (const waitMs of HIDDEN_TAB_RETRY_DELAYS_MS) {
+      if (!blank || !pageUrl || pageUrl === "about:blank") break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await delay(Math.min(waitMs, remaining));
+      pixels = await captureTabPixels(tab);
+      blank = imageLooksBlank(pixels.image);
     }
     if (blank) {
       logger()?.info("built_in_browser.hidden_tab_capture_blank", { tabId: tab.id, windowOnScreen: hostWindowIsOnScreen() });
     }
-    return blank ? { ...shot, warning: hiddenTabBlankCaptureWarning(tab) } : shot;
-  };
-
-  /**
-   * Resolves after `count` animation frames in the tab, or after `timeoutMs`
-   * (a page with no surface, mid-navigation or crashed runs none). Never throws.
-   */
-  const waitForTabFrames = async (tab: BrowserTabState, count: number, timeoutMs: number): Promise<void> => {
-    if (tab.webContents.isDestroyed() || !(timeoutMs > 0)) return;
-    const code = `new Promise((resolve) => { let n = 0; const f = () => (++n >= ${Math.max(1, Math.round(count))} ? resolve(n) : requestAnimationFrame(f)); requestAnimationFrame(f); })`;
-    try {
-      await withTimeout(
-        tab.webContents.executeJavaScriptInIsolatedWorld(BUILT_IN_BROWSER_FRAME_WAIT_WORLD_ID, [{ code }]),
-        timeoutMs,
-        `animation frames timed out after ${timeoutMs}ms`,
-      );
-    } catch {
-      // Bounded on purpose: the capture goes ahead with whatever was drawn.
-    }
+    return blank ? { ...pixels.shot, warning: hiddenTabBlankCaptureWarning(tab) } : pixels.shot;
   };
 
   /**
@@ -7406,12 +7467,12 @@ function createBuiltInBrowserWindowService(args: {
    * `Page.captureScreenshot` re-renders at the emulated size and device scale
    * factor (what DevTools' device mode does), giving width×scale pixels.
    */
-  const captureTabPixels = async (tab: BrowserTabState): Promise<BuiltInBrowserScreenshot> => {
+  const captureTabPixels = async (tab: BrowserTabState): Promise<CapturedPixels> => {
     const wc = tab.webContents;
     let emulatedCaptureError: unknown = null;
     if (tab.emulation) {
       try {
-        return await captureCdpScreenshot(wc);
+        return await captureCdpPixels(wc);
       } catch (error) {
         emulatedCaptureError = error;
         logger()?.debug("built_in_browser.emulated_capture_failed", {
@@ -7421,7 +7482,7 @@ function createBuiltInBrowserWindowService(args: {
       }
     }
     try {
-      return await capturePageScreenshot(wc);
+      return await capturePagePixels(wc);
     } catch (error) {
       logger()?.debug("built_in_browser.capture_page_failed", {
         err: error instanceof Error ? error.message : String(error),
@@ -7429,7 +7490,7 @@ function createBuiltInBrowserWindowService(args: {
       try {
         // Already tried (and timed out) above for an emulating tab.
         if (emulatedCaptureError) throw emulatedCaptureError;
-        return await captureCdpScreenshot(wc);
+        return await captureCdpPixels(wc);
       } catch (cdpError) {
         // Both paths need a surface, so both fail together for a view that
         // still has none — a minimised or hidden host window, no host window
@@ -7659,21 +7720,30 @@ function createBuiltInBrowserWindowService(args: {
       });
       const probeArgs = { ...point, dx: deltaX, dy: deltaY };
       const probe = await runScrollProbe(tab, "begin", probeArgs);
-      await withTemporaryDebugger(tab.webContents, async () => {
-        await dispatchPageMouseEvent(tab, {
-          type: "mouseWheel",
-          ...point,
-          deltaX,
-          deltaY,
-          button: "none",
+      // A wheel scrolls on the compositor, and a tab that is not on screen in
+      // the pane (parked for this action, or hidden until it) drops it: the
+      // input is delivered and nothing moves (measured: wheel events reached
+      // the page, the panel moved 0 px). Such a tab with a container to
+      // scroll goes straight to scrolling it directly; a wheel there would
+      // only cost the settle wait.
+      const wheelCanScroll = tabIsAttendedOnScreen(tab.id);
+      if (wheelCanScroll || !probe?.found) {
+        await withTemporaryDebugger(tab.webContents, async () => {
+          await dispatchPageMouseEvent(tab, {
+            type: "mouseWheel",
+            ...point,
+            deltaX,
+            deltaY,
+            button: "none",
+          });
         });
-      });
+      }
       let outcome = probe;
-      if (probe?.found) {
-        // A wheel scrolls on the compositor, and a hidden tab or one with no
-        // frames yet drops it: the input was delivered and nothing moved.
-        // Give it a moment to start moving (smooth scrolling animates), then
-        // scroll the same container directly.
+      if (probe?.found && !wheelCanScroll) {
+        outcome = await runScrollProbe(tab, "script", probeArgs);
+      } else if (probe?.found) {
+        // Give the wheel a moment to start moving (smooth scrolling
+        // animates), then scroll the same container directly.
         const deadline = Date.now() + SCROLL_WHEEL_SETTLE_MS;
         do {
           outcome = await runScrollProbe(tab, "check", probeArgs);
@@ -8496,7 +8566,14 @@ function createBuiltInBrowserWindowService(args: {
     wc: WebContents,
     rect?: Electron.Rectangle,
     timeoutMs = SCREENSHOT_TIMEOUT_MS,
-  ): Promise<BuiltInBrowserScreenshot> => {
+  ): Promise<BuiltInBrowserScreenshot> => (await capturePagePixels(wc, rect, timeoutMs)).shot;
+
+  /** The screenshot and the image it was encoded from (for checks that must not decode the PNG again). */
+  const capturePagePixels = async (
+    wc: WebContents,
+    rect?: Electron.Rectangle,
+    timeoutMs = SCREENSHOT_TIMEOUT_MS,
+  ): Promise<CapturedPixels> => {
     const image = await withTimeout(
       // No `stayHidden`: a tab the panel is not currently showing has no
       // compositor surface, and asking for one to stay hidden resolves an empty
@@ -8514,16 +8591,19 @@ function createBuiltInBrowserWindowService(args: {
     const dataUrl = image.toDataURL();
     const size = image.getSize();
     return {
-      capturedAt: new Date().toISOString(),
-      width: size.width,
-      height: size.height,
-      dataUrl,
+      shot: {
+        capturedAt: new Date().toISOString(),
+        width: size.width,
+        height: size.height,
+        dataUrl,
+      },
+      image,
     };
   };
 
-  const captureCdpScreenshot = async (
+  const captureCdpPixels = async (
     wc: WebContents,
-  ): Promise<BuiltInBrowserScreenshot> => withTemporaryDebugger(wc, async () => {
+  ): Promise<CapturedPixels> => withTemporaryDebugger(wc, async () => {
     await sendDebuggerCommand(wc, "Page.enable");
     const result = await sendDebuggerCommand<CdpScreenshotResponse>(wc, "Page.captureScreenshot", {
       format: "png",
@@ -8533,12 +8613,16 @@ function createBuiltInBrowserWindowService(args: {
       throw new Error("Page.captureScreenshot returned no image data.");
     }
     const dataUrl = `data:image/png;base64,${result.data}`;
-    const size = nativeImage.createFromDataURL(dataUrl).getSize();
+    const image = nativeImage.createFromDataURL(dataUrl);
+    const size = image.getSize();
     return {
-      capturedAt: new Date().toISOString(),
-      width: size.width,
-      height: size.height,
-      dataUrl,
+      shot: {
+        capturedAt: new Date().toISOString(),
+        width: size.width,
+        height: size.height,
+        dataUrl,
+      },
+      image,
     };
   });
 

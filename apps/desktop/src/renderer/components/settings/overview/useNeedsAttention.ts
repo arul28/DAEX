@@ -727,10 +727,14 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
   const [loading, setLoading] = React.useState(true);
   const [checking, setChecking] = React.useState(false);
   const request = React.useRef(0);
+  /** The "still running" timers of the reads out now, cleared when the page closes. */
+  const slowTimers = React.useRef(new Set<number>());
 
   const load = React.useCallback(async (opts: { force?: boolean } = {}) => {
     const current = ++request.current;
     const live = () => current === request.current;
+    for (const timer of slowTimers.current) window.clearTimeout(timer);
+    slowTimers.current.clear();
     if (opts.force) setChecking(true);
     const ade = window.ade;
     const { projectPin: reportPin, connectionsPin: githubPin, providersPin: aiPin } = pinsRef.current;
@@ -747,6 +751,7 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
       }
       return new Promise<void>((done) => {
         const timer = window.setTimeout(() => {
+          slowTimers.current.delete(timer);
           if (live()) {
             console.warn(`[needs-attention] ${key} read still running after ${READ_SLOW_MS / 1000}s`);
             setReads((prev) => withFailure(prev, key, label));
@@ -766,18 +771,24 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
           )
           .finally(() => {
             window.clearTimeout(timer);
+            slowTimers.current.delete(timer);
             done();
           });
+        slowTimers.current.add(timer);
       });
     };
+    // The project check walks every lane and can take long on a big or moved
+    // project: it lands on its own and never holds the list or the late reads.
+    // "Check again" shows it as checking (its last answer stays) until it lands.
+    if (opts.force && reportPin) setReads((prev) => ({ ...prev, status: { ...prev.status, report: "pending" } }));
+    const reportRead = track("report", "this project", reportPin && isAdeAvailable(ade.projectHealth?.getReport)
+      ? () => ade.projectHealth.getReport({ forceRefresh: opts.force }, reportPin)
+      : null);
     await Promise.all([
       track("info", `${BRAND.NAME}'s service`, () => ade.app.getInfo()),
       track("update", "updates", ade.updateGetState ? () => ade.updateGetState() : null),
       track("pressure", "disk space", isAdeAvailable(ade.storage?.getPressure) ? () => ade.storage.getPressure() : null),
       track("runtimeHealth", `${BRAND.NAME}'s service health`, isAdeAvailable(ade.app?.getRuntimeHealth) ? () => ade.app.getRuntimeHealth() : null),
-      track("report", "this project", reportPin && isAdeAvailable(ade.projectHealth?.getReport)
-        ? () => ade.projectHealth.getReport({ forceRefresh: opts.force }, reportPin)
-        : null),
       track("usage", "usage", ade.usage?.getSnapshot ? () => ade.usage.getSnapshot() : null),
       track("ai", "providers", ade.ai?.getStatus ? () => ade.ai.getStatus(undefined, aiPin) : null),
       track("cli", "the ade command", ade.adeCli?.getStatus ? () => ade.adeCli.getStatus() : null),
@@ -801,9 +812,12 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
     ]);
     if (!live()) return;
     setLoading(false);
-    setChecking(false);
     setResting(new Set());
     setBehind(undefined);
+    // "Check again" spins until the project check is back too (or out of time).
+    void reportRead.then(() => {
+      if (live()) setChecking(false);
+    });
     // The slow ones, after the list is on screen: they reach the network or
     // spawn a process, and each lands on its own.
     const machines = got.machines ?? null;
@@ -826,6 +840,16 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
   React.useEffect(() => {
     void load();
   }, [load]);
+
+  // Closing the page: answers still on their way are dropped, and no timer outlives it.
+  React.useEffect(() => {
+    const timers = slowTimers.current;
+    return () => {
+      request.current += 1;
+      for (const timer of timers) window.clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
 
   const setReport = React.useCallback((report: ProjectHealthReport) => {
     setReads((prev) => withRead(prev, "report", report));

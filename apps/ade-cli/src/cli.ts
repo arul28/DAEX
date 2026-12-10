@@ -588,6 +588,7 @@ import {
   jsonRpcErrorFromReply,
   type DescribeBrainConnectionLoss,
 } from "./lib/brainConnectionLoss";
+import { BRAIN_CONNECTION_LOST_CODE } from "../../desktop/src/shared/brainConnectionLoss";
 import {
   ADE_RPC_AUTH_PARAM,
   generateRpcAuthToken,
@@ -47823,30 +47824,43 @@ async function followShellToExit(
     + (ptyId ? ` · stop it: daex shell close ${ptyId}${onMachine}` : "");
   const once = async (domain: string, action: string, args: JsonObject): Promise<unknown> =>
     unwrapActionEnvelope(unwrapToolResult(await connection.request("ade/actions/call", { name: "run_ade_action", arguments: { domain, action, args } })));
+  const gaveUp = (why: string, message: string): CliToolError => new CliToolError(
+    `${why} (${message}), so ${BRAND.NAME} stopped waiting. `
+      + `It may still be running. ${readAndStop} · follow it: daex terminal watch ${terminalId}${onMachine} --text`,
+    { terminalId, ...(ptyId ? { ptyId } : {}), status: "unknown", error: message },
+  );
   // A read that fails on the way (a directory lookup timing out mid-run) is
   // retried with backoff for a while: the command runs on regardless, and
   // dropping the wait over one slow lookup left the caller with no exit code.
+  // The budget runs from the start of the first failed attempt, and no retry
+  // (its wait or its call) runs past it.
   const call = async (domain: string, action: string, args: JsonObject): Promise<unknown> => {
     let firstFailureAt: number | null = null;
     let delayMs = 1_000;
     for (;;) {
+      const attemptStartedAt = Date.now();
+      const remainingMs = firstFailureAt === null ? null : FOLLOW_SHELL_RETRY_BUDGET_MS - (attemptStartedAt - firstFailureAt);
       try {
-        const value = await once(domain, action, args);
+        const value = remainingMs === null
+          ? await once(domain, action, args)
+          : await withTimeout(once(domain, action, args), remainingMs, `Timed out reading terminal ${terminalId}.`);
         if (firstFailureAt !== null) process.stderr.write("· reconnected; still following the command.\n");
         return value;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        // This CLI's own socket to its brain closed: the client never
+        // reconnects, so every retry would fail at once. Say how to reattach.
+        if (isRuntimeShutdownCloseError(error) || message.includes(BRAIN_CONNECTION_LOST_CODE)) {
+          throw gaveUp(`Lost the connection to this computer's ${BRAND.NAME} brain`, message);
+        }
         if (!FOLLOW_SHELL_TRANSIENT_ERROR.test(message)) throw error;
-        firstFailureAt ??= Date.now();
-        if (Date.now() - firstFailureAt >= FOLLOW_SHELL_RETRY_BUDGET_MS) {
-          throw new CliToolError(
-            `Lost touch with the command for ${Math.round(FOLLOW_SHELL_RETRY_BUDGET_MS / 60_000)} minutes (${message}), so ${BRAND.NAME} stopped waiting. `
-              + `It may still be running. ${readAndStop} · follow it: daex terminal watch ${terminalId}${onMachine} --text`,
-            { terminalId, ...(ptyId ? { ptyId } : {}), status: "unknown", error: message },
-          );
+        firstFailureAt ??= attemptStartedAt;
+        const leftMs = FOLLOW_SHELL_RETRY_BUDGET_MS - (Date.now() - firstFailureAt);
+        if (leftMs <= 0) {
+          throw gaveUp(`Lost touch with the command for ${Math.round(FOLLOW_SHELL_RETRY_BUDGET_MS / 60_000)} minutes`, message);
         }
         if (delayMs === 1_000) process.stderr.write(`\n· ${message} Retrying; the command keeps running there.\n`);
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        await new Promise((resolve) => setTimeout(resolve, Math.min(delayMs, leftMs)));
         delayMs = Math.min(delayMs * 2, FOLLOW_SHELL_RETRY_MAX_DELAY_MS);
       }
     }

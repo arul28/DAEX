@@ -57133,13 +57133,15 @@ export function createAgentChatService(args: {
    * 137, "Killed"), or the guard reported a kill for this chat just now.
    * Null anywhere else, so other computers never see it.
    */
-  const takeCloudMemoryKillToolContext = (managed: ManagedChatSession, toolName: string | undefined, output: string): string | null => {
+  const takeCloudMemoryKillToolContext = (managed: ManagedChatSession, toolName: string | undefined, output: () => string): string | null => {
     if (toolName !== "Bash" && toolName !== "BashOutput") return null;
     if (!isAdeCloudComputer() || isAdeCloudMac()) return null;
     const sessionId = managed.session.id;
     const reportedAt = cloudMemoryKillToolHintAt.get(sessionId);
     const reported = reportedAt != null && Date.now() - reportedAt < CLOUD_MEMORY_TOOL_HINT_MS;
-    const killedHere = shellOutputLooksMemoryKilled(output);
+    // Read only past the cheap guards: every other tool call, and every call
+    // off a Linux cloud computer, never stringifies its output again.
+    const killedHere = shellOutputLooksMemoryKilled(output());
     if (!reported && !killedHere) return null;
     cloudMemoryKillToolHintAt.delete(sessionId);
     logger.info("agent_chat.cloud_memory_kill_tool_hint", { sessionId, toolName, guardReported: reported, killedHere });
@@ -57335,7 +57337,7 @@ export function createAgentChatService(args: {
               });
             }
             const memoryKill = input.hook_event_name === "PostToolUse"
-              ? takeCloudMemoryKillToolContext(managed, input.tool_name, stringifyClaudeToolOutput(input.tool_response))
+              ? takeCloudMemoryKillToolContext(managed, input.tool_name, () => stringifyClaudeToolOutput(input.tool_response))
               : null;
             if (!trimmed && !relay && !memoryKill) return { continue: true };
             return {
@@ -57372,7 +57374,7 @@ export function createAgentChatService(args: {
                 turnId: runtime.activeTurnId ?? undefined,
                 status: input.is_interrupt ? "interrupted" : "failed",
               });
-              const memoryKill = input.is_interrupt ? null : takeCloudMemoryKillToolContext(managed, input.tool_name, input.error ?? "");
+              const memoryKill = input.is_interrupt ? null : takeCloudMemoryKillToolContext(managed, input.tool_name, () => input.error ?? "");
               if (memoryKill) {
                 return {
                   continue: true,

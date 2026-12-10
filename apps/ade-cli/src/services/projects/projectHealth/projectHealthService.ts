@@ -29,7 +29,7 @@ import {
   planAgentHistoryRenames,
 } from "../projectMove/moveAgentHistory";
 import { countPathsNaming, rewritePathsInDatabase, type PathRewriteDb } from "../projectMove/moveDatabase";
-import { listSymlinks, relinkAbsoluteSymlinks, remapUnderRoot, rewriteWorktreeLinksInCopy, rootSpellings } from "../projectMove/moveGitLinks";
+import { isSymlinkListTimeout, listSymlinks, relinkAbsoluteSymlinks, remapUnderRoot, rewriteWorktreeLinksInCopy, rootSpellings } from "../projectMove/moveGitLinks";
 import { listMoveRecords } from "../projectMove/moveJournal";
 import { previousProjectRoots } from "../projectMove/movePreviousRoots";
 import { rewriteAdeJsonFiles, rewriteSimulatorMarkers } from "../projectMove/projectMoveEngine";
@@ -138,7 +138,25 @@ export function createProjectHealthTurnStateReader(
   };
 }
 
-const REPORT_CACHE_MS = 30_000;
+/** A report this young is the answer to a plain read: no scan. */
+const REPORT_FRESH_MS = 4 * 60_000;
+/**
+ * Older than fresh but younger than this, a plain read answers with it and
+ * scans again in the background; older still, a plain read waits for a scan.
+ */
+const REPORT_STALE_MAX_MS = 30 * 60_000;
+/** How long the link check may walk the project before it says it couldn't finish. */
+const HEALTH_SYMLINK_SCAN_MS = 10_000;
+/** The whole budget of the old-path search across the project and its lanes. */
+const HEALTH_MENTIONS_BUDGET_MS = 15_000;
+/**
+ * Folders the health check's link walk skips: generated output, dependencies,
+ * git's own data and ADE's (every lane worktree, simulator builds). A move
+ * still walks them all.
+ */
+const HEALTH_SYMLINK_PRUNE = [
+  "node_modules", ".git", ".ade", "dist", "build", "out", "DerivedData", ".next", ".turbo", "target", "Pods", ".gradle",
+];
 const DAY_MS = 24 * 60 * 60_000;
 /** A git lock file older than this with no git running is a leftover from a crash. */
 const STALE_LOCK_MS = 10 * 60_000;
@@ -619,7 +637,12 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
       return staleLaneDays(undefined);
     }
   };
-  let cached: { at: number; report: Promise<ProjectHealthReport> } | null = null;
+  /** The last finished report, stamped when it finished. */
+  let last: { at: number; report: ProjectHealthReport } | null = null;
+  /** The scan running now. Every read joins it rather than starting another. */
+  let inFlight: { generation: number; report: Promise<ProjectHealthReport> } | null = null;
+  /** Bumped by every change (fix, ignore): a scan started before it is not joined or kept. */
+  let generation = 0;
   /** This copy of the project: this computer and this folder. A line hide belongs to one copy. */
   const copyId = createHash("sha256").update(`${os.hostname()}\n${projectRoot}`).digest("hex").slice(0, 12);
   const ownCopy = (entry: ProjectHealthIgnore) => entry.kind === "issue" && (!entry.copy || entry.copy === copyId);
@@ -704,7 +727,11 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
 
   async function symlinksNamingOldRoot(ctx: Context): Promise<string[]> {
     if (!ctx.previousSpellings.length) return [];
-    const links = await listSymlinks(projectRoot).catch(() => [] as string[]);
+    const links = await listSymlinks(projectRoot, { prune: HEALTH_SYMLINK_PRUNE, timeoutMs: HEALTH_SYMLINK_SCAN_MS }).catch((error: unknown) => {
+      // Too big to walk in time: the check says it couldn't finish rather than "no links".
+      if (isSymlinkListTimeout(error)) throw new Error(`Stopped after ${HEALTH_SYMLINK_SCAN_MS / 1000} s: too many files to look through.`);
+      return [] as string[];
+    });
     return links.filter((link) => {
       try {
         const target = fs.readlinkSync(link);
@@ -870,7 +897,8 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
     const ctx = await context();
     const issues: ProjectHealthIssue[] = [];
     const checks: ProjectHealthReport["checks"] = [];
-    const laneReport = await laneHealth(ctx).catch((error) => {
+    // Started with the other checks, not before them; the two lane checks wait for it.
+    const laneRead = laneHealth(ctx).catch((error) => {
       deps.logger.warn("project_health.lanes_failed", { error: error instanceof Error ? error.message : String(error) });
       const detail = error instanceof Error ? error.message : String(error);
       checks.push({ id: "lanes", label: "Lanes", ok: false });
@@ -890,6 +918,14 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
     };
     const moved = ctx.previousRoots.length > 0;
     const oldRoot = ctx.previousRoots[0] ?? "";
+    // Read once for the drive check and the report's drive line.
+    const volumeRead = readMoveVolume(projectRoot);
+    volumeRead.catch(() => undefined);
+    /** A lane check, run only once the lane read worked (a failed read has its own line). */
+    const laneCheck = async (id: string, label: string, check: (laneReport: NonNullable<Awaited<typeof laneRead>>) => ProjectHealthIssue[]) => {
+      const laneReport = await laneRead;
+      if (laneReport) await run(id, label, () => check(laneReport));
+    };
 
     await Promise.all([
       run("stale-paths", `${BRAND.NAME}'s data points inside the project`, () => {
@@ -907,7 +943,7 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
           fix: { id: "update-paths", label: "Update paths", description: `Points every saved path at ${projectRoot}. Synced to your other devices like any edit.`, kind: "change" },
         }];
       }),
-      ...(laneReport ? [run("stale-lanes", "No stale lanes", () => {
+      laneCheck("stale-lanes", "No stale lanes", (laneReport) => {
         const stale = laneReport.lanes.filter((lane) => lane.stale);
         if (!stale.length) return [];
         const safe = stale.filter((lane) => lane.safeToArchive).length;
@@ -922,8 +958,8 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
           detail: `Their PR is merged or closed, or nothing happened in them for ${staleAfterDays()} days. ${safe === stale.length ? "All can be archived without losing anything." : `${safe} can be archived without losing anything; the rest have changes or unpushed commits.`}`,
           items: stale.map((lane) => `${lane.name}: ${why(lane)}${lane.safeToArchive ? "" : " (has unsaved work)"}`),
         }];
-      })] : []),
-      ...(laneReport ? [run("stuck-sessions", "No chats or terminals stuck as running", () => {
+      }),
+      laneCheck("stuck-sessions", "No chats or terminals stuck as running", (laneReport) => {
         const { stuckChats, stuckTerminals } = laneReport;
         const total = stuckChats.length + stuckTerminals.length;
         if (!total) return [];
@@ -942,7 +978,7 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
             ...stuckTerminals.map((item) => `Terminal: ${item}`),
           ],
         }];
-      })] : []),
+      }),
       run("git-leftovers", "No git leftovers", () => {
         if (!exists(path.join(projectRoot, ".git"))) return [];
         const leftovers = gitLeftovers(projectRoot, Date.now());
@@ -1079,7 +1115,7 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
       }),
       run("mentions", "Files don't name the old folder", async () => {
         if (!moved) return [];
-        const files = await filesMentioningPath(ctx.checkouts.map((checkout) => checkout.root), projectRoot, ctx.previousSpellings);
+        const files = await filesMentioningPath(ctx.checkouts.map((checkout) => checkout.root), projectRoot, ctx.previousSpellings, { budgetMs: HEALTH_MENTIONS_BUDGET_MS });
         if (!files.length) return [];
         return [{
           id: "mentions",
@@ -1117,7 +1153,7 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
         }];
       }),
       run("drive", `The drive is the one ${BRAND.NAME} expects`, async () => {
-        const volume = await readMoveVolume(projectRoot);
+        const volume = await volumeRead;
         if (!volume || volume.internal) return [];
         const found: ProjectHealthIssue[] = [];
         const expected = listMoveRecords().find((record) => record.state === "done" && record.destinationRoot === projectRoot)?.destinationVolumeUuid;
@@ -1146,7 +1182,8 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
     const order = { problem: 0, warning: 1, info: 2 } as const;
     issues.sort((a, b) => order[a.severity] - order[b.severity]);
     const { shown, ignored } = applyIgnored(issues);
-    const volume = await readMoveVolume(projectRoot).catch(() => null);
+    const laneReport = await laneRead;
+    const volume = await volumeRead.catch(() => null);
     const report: ProjectHealthReport = {
       projectRoot,
       checkedAt: new Date().toISOString(),
@@ -1219,7 +1256,6 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
     const issueId = typeof args?.issueId === "string" ? args.issueId.trim() : "";
     if (!issueId) throw new Error("Name the check to ignore.");
     const { report, allIssues } = await buildChecked();
-    cached = { at: Date.now(), report: Promise.resolve(report) };
     const issue = report.issues.find((entry) => entry.id === issueId);
     // Every line, hidden ones included, tells which hides went stale; retire those as rows.
     const read = readIgnoredStrict();
@@ -1257,6 +1293,7 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
       putIgnore({ key, kind: "issue", issueId, fingerprint: projectHealthIssueFingerprint(issue), copy: copyId, title: issue.title, ignoredAt });
     }
     deps.logger.info("project_health.ignored", { issueId, kind: args.path != null ? "folder" : "issue" });
+    invalidate();
     return getReport({ forceRefresh: true });
   }
 
@@ -1266,18 +1303,50 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
     if (readIgnoredStrict().some((entry) => entry.key === key)) {
       dropIgnore(key);
       deps.logger.info("project_health.unignored", { kind: key.split(":")[0] ?? "" });
+      invalidate();
     }
     return getReport({ forceRefresh: true });
   }
 
-  async function getReport(args: { forceRefresh?: boolean } = {}): Promise<ProjectHealthReport> {
-    if (!args.forceRefresh && cached && Date.now() - cached.at < REPORT_CACHE_MS) return cached.report;
-    const report = buildReport();
-    cached = { at: Date.now(), report };
-    report.catch(() => {
-      if (cached?.report === report) cached = null;
+  /** A change was made: the last report and any scan already running describe the project before it. */
+  function invalidate(): void {
+    generation += 1;
+    last = null;
+  }
+
+  /** The scan running now if it started after the last change, else a new one. */
+  function scan(): Promise<ProjectHealthReport> {
+    if (inFlight && inFlight.generation === generation) return inFlight.report;
+    const startedIn = generation;
+    const report = buildReport().then((built) => {
+      // Stamped when it finished, so a long scan is not already stale on arrival.
+      if (startedIn === generation) last = { at: Date.now(), report: built };
+      return built;
     });
+    const entry = { generation: startedIn, report };
+    inFlight = entry;
+    const settle = () => {
+      if (inFlight === entry) inFlight = null;
+    };
+    report.then(settle, settle);
     return report;
+  }
+
+  /**
+   * A plain read answers with the last report while it is fresh, and with an
+   * older one (scanning again in the background) up to REPORT_STALE_MAX_MS.
+   * "Check again" (`forceRefresh`) waits for a scan, joining one that is
+   * already running instead of starting a second.
+   */
+  async function getReport(args: { forceRefresh?: boolean } = {}): Promise<ProjectHealthReport> {
+    if (args.forceRefresh || !last) return scan();
+    const age = Date.now() - last.at;
+    if (age < REPORT_FRESH_MS) return last.report;
+    if (age >= REPORT_STALE_MAX_MS) return scan();
+    scan().catch((error: unknown) => {
+      deps.logger.warn("project_health.background_scan_failed", { error: error instanceof Error ? error.message : String(error) });
+    });
+    return last.report;
   }
 
   async function fix(args: { fixId: string }): Promise<ProjectHealthFixResult> {
@@ -1354,7 +1423,7 @@ export function createProjectHealthService(deps: ProjectHealthServiceDeps) {
       problems.push(error instanceof Error ? error.message : String(error));
     }
     deps.logger.info("project_health.fix", { fixId: args.fixId, done: done.length, problems: problems.length });
-    cached = null;
+    invalidate();
     return { ok: problems.length === 0, done, problems, report: await getReport({ forceRefresh: true }) };
   }
 

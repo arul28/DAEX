@@ -190,10 +190,13 @@ export function NeedsAttentionStrip({
     }
   };
 
+  // The project check lands on its own: until it does, an empty list isn't "nothing".
+  const projectChecking = hasProject && attention.sources.status.report === "pending";
+  const spinning = loading || (projectChecking && items.length === 0);
   const title = loading
     ? "Checking…"
     : items.length === 0
-      ? "Nothing needs attention"
+      ? projectChecking ? "Checking this project…" : "Nothing needs attention"
       : needs.length > 0
         ? `${pluralCount(needs.length, "thing needs", "things need")} attention`
         : pluralCount(notes.length, "note");
@@ -237,7 +240,7 @@ export function NeedsAttentionStrip({
           disabled={!expandable}
           onClick={() => setOpen((value) => !value)}
         >
-          {loading ? <CircleNotch size={13} className="animate-spin" aria-hidden /> : <span className="kit-dot" data-state={worst === "note" ? undefined : worst} aria-hidden />}
+          {spinning ? <CircleNotch size={13} className="animate-spin" aria-hidden /> : <span className="kit-dot" data-state={worst === "note" ? undefined : worst} aria-hidden />}
           <span className="ade-gen-attn-title">{title}</span>
           {subtitle ? <span className="ade-gen-attn-sub">· {subtitle}</span> : null}
           {expandable && !open ? (

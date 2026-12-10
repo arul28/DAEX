@@ -681,6 +681,13 @@ export async function commandStartsComputer(steps: ReadonlyArray<{
   });
 }
 
+/** `terminal read` / `terminal list`: reading a shell already running there. */
+function isTerminalPollCall(method: string, params: JsonObject | undefined): boolean {
+  if (method !== "ade/actions/call" || !isRecord(params) || params.name !== "run_ade_action") return false;
+  const call = isRecord(params.arguments) ? params.arguments : {};
+  return call.domain === "terminal" && (call.action === "read" || call.action === "list");
+}
+
 export async function createMachineRemoteConnection(
   options: GlobalOptions,
   machine: string,
@@ -707,10 +714,15 @@ export async function createMachineRemoteConnection(
    * Whether this call may start a sleeping cloud computer: never under
    * `--no-wake`; every call of a command that does work there (its lookups
    * too, such as the lane a chat create starts in: `machineCommandWakes`);
-   * else the brain decides by the call (`machineCallStartsComputer`).
+   * else the brain decides by the call (`machineCallStartsComputer`). A
+   * terminal read or list never starts one: it follows a command already
+   * running there (`shell start --wait` polls), so a wake budget on each poll
+   * only stretched a lost link into minutes of waiting.
    */
   const wakeFor = (method: string, params: JsonObject | undefined, rules: MachineCallRules): { wake?: boolean; mayWake: boolean } => {
     if (options.machineNoWake) return { wake: false, mayWake: false };
+    // No `wake` sent: the brain answers a sleeping computer as it does any read.
+    if (isTerminalPollCall(method, params)) return { mayWake: false };
     if (options.machineCommandWakes) return { wake: true, mayWake: true };
     return { mayWake: rules.machineCallStartsComputer(method, params) };
   };
