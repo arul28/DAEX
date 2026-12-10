@@ -1,0 +1,119 @@
+import path from "node:path";
+
+import { loadVerifiedModuleFromReader } from "./bootShim";
+import { createLayerStore } from "./layerStore";
+import { normalizeSafeLayerRelativePath } from "./layerVerifier";
+import type {
+  LayerComponent,
+  LayerEventSink,
+  LayerPublicKeySet,
+  LayerRuntimeEnv,
+} from "./types";
+
+/**
+ * Pure Node built-ins verified entry runner for forked workers (`ptyHostWorker`,
+ * SDK workers) and Brain/CLI execution.
+ *
+ * Enforces the exact same verified-buffer `_compile` + locked `m.paths`
+ * isolation as `bootShim.ts`, falling back cleanly to the immutable built-in
+ * sibling entry when no signed layer is active or when the active layer does
+ * not override `entryName`.
+ */
+
+export type RunEntryOptions = {
+  layersRootDir: string;
+  keySet: LayerPublicKeySet | null | undefined;
+  runtimeEnv: LayerRuntimeEnv;
+  /** Strictly locked shell `node_modules` directories (ONLY `app.asar/node_modules` & `.unpacked/node_modules`). */
+  allowedNodeModulesPaths: readonly string[];
+  /** Absolute path to the immutable built-in entry file (e.g. `Resources/ade-cli/cli-impl.cjs`). */
+  builtinPath: string;
+  /** Optional custom loader for built-in fallback (defaults to `require(builtinPath)`). */
+  loadBuiltin?: (builtinPath: string) => unknown;
+  /** Optional hook called after resolving active layer/builtin and before executing the entry. */
+  onResolved?: (info: {
+    kind: "layer" | "builtin";
+    layerId: string | null;
+    effectiveVersion: string;
+    layerDir: string | null;
+  }) => void;
+  hostRequire?: NodeRequire;
+  onEvent?: LayerEventSink;
+};
+
+export type RunEntryResult = {
+  kind: "layer" | "builtin";
+  layerId: string | null;
+  effectiveVersion: string;
+  exports: unknown;
+};
+
+export function runEntry(
+  component: LayerComponent,
+  entryName: string,
+  options: RunEntryOptions,
+): RunEntryResult {
+  const safeEntry = normalizeSafeLayerRelativePath(entryName);
+  const loadBuiltin = options.loadBuiltin ?? ((targetPath: string) => require(targetPath));
+
+  if (!safeEntry) {
+    options.onResolved?.({
+      kind: "builtin",
+      layerId: null,
+      effectiveVersion: options.runtimeEnv.shellVersion,
+      layerDir: null,
+    });
+    return {
+      kind: "builtin",
+      layerId: null,
+      effectiveVersion: options.runtimeEnv.shellVersion,
+      exports: loadBuiltin(options.builtinPath),
+    };
+  }
+
+  const store = createLayerStore({
+    layersRootDir: options.layersRootDir,
+    component,
+    onEvent: options.onEvent,
+  });
+
+  const resolved = store.resolveActive({
+    keySet: options.keySet,
+    runtimeEnv: options.runtimeEnv,
+  });
+
+  if (resolved.kind === "layer" && resolved.reader.hasFile(safeEntry)) {
+    options.onResolved?.({
+      kind: "layer",
+      layerId: resolved.layerId,
+      effectiveVersion: resolved.manifest.version,
+      layerDir: resolved.dir,
+    });
+    const loaded = loadVerifiedModuleFromReader({
+      reader: resolved.reader,
+      entryRelPath: safeEntry,
+      allowedNodeModulesPaths: options.allowedNodeModulesPaths,
+      virtualBaseDir: resolved.dir,
+      hostRequire: options.hostRequire,
+    });
+    return {
+      kind: "layer",
+      layerId: resolved.layerId,
+      effectiveVersion: resolved.manifest.version,
+      exports: loaded.exports,
+    };
+  }
+
+  options.onResolved?.({
+    kind: "builtin",
+    layerId: null,
+    effectiveVersion: options.runtimeEnv.shellVersion,
+    layerDir: null,
+  });
+  return {
+    kind: "builtin",
+    layerId: null,
+    effectiveVersion: options.runtimeEnv.shellVersion,
+    exports: loadBuiltin(path.resolve(options.builtinPath)),
+  };
+}

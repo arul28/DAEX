@@ -1,0 +1,85 @@
+import fs from "node:fs";
+import path from "node:path";
+
+import { buildPackagedRuntimeNodeModulePaths } from "../../desktop/src/main/services/runtime/packagedNodePath";
+import { resolveMachineAdeDir } from "./services/projects/machineLayout";
+import {
+  resolveLayersRootDir,
+  resolveLayerSigningConfig,
+  runEntry,
+  type LayerComponent,
+  type RunEntryResult,
+} from "../../desktop/src/main/services/shared/layers";
+
+declare const __ADE_VERSION__: string | undefined;
+
+/**
+ * Packaged verified entry runner (`Resources/ade-cli/layer-exec.cjs`) for
+ * forked workers (`ptyHostWorker`, SDK workers) and CLI helpers.
+ *
+ * Enforces the same verified-buffer `_compile` + locked shell `m.paths`
+ * isolation as `bootShim.ts` and `brainStubEntry.ts`.
+ */
+
+const VALID_COMPONENTS = new Set<LayerComponent>(["desktop", "brain", "skills"]);
+
+function isPackagedResourcesDir(cliDir: string): boolean {
+  if (process.env.ADE_LAYER_ASSUME_PACKAGED === "1") return true;
+  if (process.env.ADE_LAYER_ASSUME_PACKAGED === "0") return false;
+  if (path.basename(cliDir).toLowerCase() !== "ade-cli") return false;
+  const resourcesDir = path.dirname(cliDir);
+  return (
+    fs.existsSync(path.join(resourcesDir, "app.asar"))
+    || fs.existsSync(path.join(resourcesDir, "app-arm64.asar"))
+    || fs.existsSync(path.join(resourcesDir, "app-x64.asar"))
+  );
+}
+
+export function runPackagedEntry(args: {
+  component: LayerComponent;
+  entryName: string;
+  builtinPath: string;
+  cliDir?: string;
+}): RunEntryResult {
+  const cliDir = args.cliDir ?? __dirname;
+  const resourcesDir = path.dirname(cliDir);
+  const packaged = isPackagedResourcesDir(cliDir);
+  const shellVersion = typeof __ADE_VERSION__ === "string" && __ADE_VERSION__.trim()
+    ? __ADE_VERSION__.trim()
+    : "0.0.0";
+  const adeHome = resolveMachineAdeDir(process.env);
+  const signingConfig = resolveLayerSigningConfig({
+    isPackaged: packaged,
+    env: process.env,
+  });
+  const allowedNodeModulesPaths = packaged
+    ? buildPackagedRuntimeNodeModulePaths({ resourcesPath: resourcesDir })
+    : [path.join(resourcesDir, "node_modules")].filter((p) => fs.existsSync(p));
+
+  return runEntry(args.component, args.entryName, {
+    layersRootDir: resolveLayersRootDir(adeHome),
+    keySet: signingConfig.keySet,
+    runtimeEnv: {
+      shellVersion,
+      bakedFloor: signingConfig.bakedFloor,
+    },
+    allowedNodeModulesPaths,
+    builtinPath: args.builtinPath,
+  });
+}
+
+// Direct fork/CLI mode: `node layer-exec.cjs <component> <entryName> <builtinPath> [workerArgs...]`
+if (typeof require !== "undefined" && require.main === module) {
+  const [componentArg, entryName, builtinPath, ...restArgs] = process.argv.slice(2);
+  if (!componentArg || !VALID_COMPONENTS.has(componentArg as LayerComponent) || !entryName || !builtinPath) {
+    process.stderr.write("Usage: layer-exec.cjs <desktop|brain|skills> <entryName> <builtinPath> [args...]\n");
+    process.exit(1);
+  }
+  const resolvedBuiltin = path.isAbsolute(builtinPath) ? builtinPath : path.resolve(__dirname, builtinPath);
+  process.argv = [process.argv[0]!, resolvedBuiltin, ...restArgs];
+  runPackagedEntry({
+    component: componentArg as LayerComponent,
+    entryName,
+    builtinPath: resolvedBuiltin,
+  });
+}

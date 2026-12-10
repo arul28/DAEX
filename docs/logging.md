@@ -422,7 +422,16 @@ closed `ade_feature_used` actions under `feature: "updates"`:
   verified and marked done), `fresh_profile` (clean install with no legacy
   storage skipped hidden migration windows), `failed`, or `timed_out`, 24-hour
   dedupe.
-Never versions, URLs, ring notes, paths or raw errors.
+- `layer_boot_fallback` (`mode: "automatic"`, `desktop` | `cli`):
+  `to_previous_good`, `to_builtin`, or `fallback` when the signed-layer boot
+  shim falls back from an unusable or crashed JS layer, one-hour dedupe.
+- `layer_quarantined` (`mode: "automatic"`, `desktop` | `cli`):
+  `pre_window_boot_failure`, `boot_exception`, `native_crash`, or `quarantined`
+  when a JS layer hits its pre-window strike budget and is quarantined,
+  one-hour dedupe.
+Desktop events also carry common properties `shell_version` (immutable binary
+version) and `layer_applied` (boolean) alongside `app_version`.
+Never versions (in feature payloads), URLs, ring notes, paths or raw errors.
 
 **Budgets.** Capture is lazy and batched, with a hard installation-wide budget
 of 200 events per UTC day (`DEFAULT_DAILY_BUDGET`), tighter per-event budgets

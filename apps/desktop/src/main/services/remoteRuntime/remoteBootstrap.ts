@@ -43,6 +43,7 @@ import { connectSshWithRoute, execSsh, execSshWithInput, openSshRuntimeTransport
 import { routeKey } from "./routeUtils";
 import { ACCOUNT_PROJECT_ID_PATTERN } from "../../../shared/accountProject";
 import { syncEndpointForHost } from "./pairedRuntimeRoutes";
+import { effectiveAppVersion } from "../updates/effectiveAppVersion";
 import { generateDesktopDpopKeyPair, type DesktopPairedMachineStore } from "./syncPairedMachineStore";
 import {
   normalizeRemoteTargetRoutes,
@@ -2753,7 +2754,7 @@ async function bootstrapWindowsRemoteRuntime(args: {
   };
 }
 
-export async function bootstrapRemoteRuntime(args: {
+export async function bootstrapRemoteRuntime(rawArgs: {
   target: RemoteRuntimeTarget;
   registry: RemoteTargetRegistry;
   resourcesPath: string;
@@ -2767,6 +2768,7 @@ export async function bootstrapRemoteRuntime(args: {
    */
   connect: RemoteConnectIntent;
 }): Promise<{ client: RuntimeRpcClient; result: RemoteRuntimeConnectResult; ssh: Client }> {
+  const args = { ...rawArgs, appVersion: effectiveAppVersion(rawArgs.appVersion) };
   const {
     client: ssh,
     route: connectedRoute,

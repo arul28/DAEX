@@ -378,17 +378,12 @@ export function resolveAdeServiceCommandBuildHash(command: AdeServiceCommand): s
   return null;
 }
 
-function withRuntimeBuildHash(command: AdeServiceCommand): AdeServiceCommand {
-  const buildHash = resolveAdeServiceCommandBuildHash(command);
-  if (!buildHash) return command;
-  return {
-    ...command,
-    env: withDaexEnvAliases({
-      ...(command.env ?? {}),
-      ADE_RUNTIME_BUILD_HASH: buildHash,
-    }) as Record<string, string>,
-  };
-}
+// `ADE_RUNTIME_BUILD_HASH` / `DAEX_RUNTIME_BUILD_HASH` are intentionally NOT
+// written into macOS launchd plists or Windows startup launchers: embedding a
+// per-build hash forced service-file rewrites on every update and broke
+// zero-churn layer swaps. The permanent `Resources/ade-cli/cli.cjs` Brain stub
+// sets `ADE_RUNTIME_BUILD_HASH` in-process from the active verified `brain`
+// layer (or built-in `cli-impl.cjs` digest) instead.
 
 /**
  * One Windows process, read in a single PowerShell call. `startTime` is the
@@ -1174,35 +1169,35 @@ export function resolveAdeServeCommand(): AdeServiceCommand {
   // switch picks the app, its helper or its brain copy (`brainExecutable.ts`).
   const nodeExecutable = resolveBrainNodeExecutable(process.execPath);
   if (mainCli) {
-    return withRuntimeBuildHash({
+    return {
       command: nodeExecutable,
       args: [mainCli, "serve"],
       env: runtimeEnvironment(mainCli),
-    });
+    };
   }
   const entry = typeof process.argv[1] === "string" && process.argv[1].trim()
     ? path.resolve(process.argv[1])
     : "";
   const isNodeScript = /\.(?:cjs|mjs|js|ts)$/i.test(entry) && fs.existsSync(entry);
   if (isNodeScript) {
-    return withRuntimeBuildHash({
+    return {
       command: nodeExecutable,
       args: [entry, "serve"],
       env: runtimeEnvironment(entry),
-    });
+    };
   }
   if (entry && fs.existsSync(entry)) {
-    return withRuntimeBuildHash({
+    return {
       command: entry,
       args: ["serve"],
       env: runtimeEnvironment(),
-    });
+    };
   }
-  return withRuntimeBuildHash({
+  return {
     command: nodeExecutable,
     args: ["serve"],
     env: runtimeEnvironment(),
-  });
+  };
 }
 
 export function renderCommand(command: AdeServiceCommand): string {
