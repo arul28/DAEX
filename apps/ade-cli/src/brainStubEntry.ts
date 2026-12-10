@@ -109,6 +109,23 @@ function runBrainStub(): void {
         markHealthy,
         recordFailure,
       };
+      // Observe fatal uncaught exceptions during `serve` startup (without
+      // interfering with default Node crash handling or Sentry). Automatically
+      // a no-op after `markHealthy()` or for handled refusals (`socket_owned_by_other`,
+      // `CliUsageError`, or storage-wait errors).
+      if (kind === "layer" && layerId && process.argv.slice(2).includes("serve")) {
+        process.on("uncaughtExceptionMonitor", (error: unknown) => {
+          const err = error as { code?: unknown; name?: unknown } | null;
+          if (
+            err?.name === "StorageNotAnsweringError"
+            || err?.code === "storage_read_failed"
+            || err?.code === "socket_owned_by_other"
+          ) {
+            return;
+          }
+          recordFailure("serve_uncaught_exception");
+        });
+      }
       if (kind === "layer" && layerId) {
         process.env.ADE_RUNTIME_BUILD_HASH = layerId;
         delete process.env.DAEX_RUNTIME_BUILD_HASH;

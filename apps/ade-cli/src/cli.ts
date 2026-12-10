@@ -29214,6 +29214,14 @@ function installRuntimeProcessErrorBoundary(label: string): () => void {
       return;
     }
     write("fatal uncaught exception", error);
+    // Record a pre-ready startup strike for an active signed `brain` layer
+    // (automatically a no-op once the RPC socket has bound and marked healthy).
+    try {
+      (globalThis as { __daexBrainBoot?: { recordFailure?: (reason: string) => void } })
+        .__daexBrainBoot?.recordFailure?.("serve_uncaught_exception");
+    } catch {
+      // Best-effort strike recording before process exit.
+    }
     // Sentry captured this already (its handler runs first); give the report
     // a moment to leave before the process does.
     // The exit must not depend on the flush: a brain that just threw is not
