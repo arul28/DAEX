@@ -85,10 +85,14 @@ struct WorkModelPickerSheet: View {
   /// runs an ADE Free Model: their rows stay listed, greyed with the lock and
   /// the reason, and a tap only says why.
   let adeFreeModelsBlockedInChat: Bool
+  /// The chat composer's draft: its picker footer offers the agent's actions
+  /// for this message. Nil everywhere else (a new chat's setup, a handoff).
+  let messageActionsDraft: WorkChatComposerDraftState?
 
   init(
     currentModelId: String,
     currentProvider: String,
+    messageActionsDraft: WorkChatComposerDraftState? = nil,
     currentReasoningEffort: String = "",
     currentCodexFastMode: Bool = false,
     fastModeAllowed: Bool = true,
@@ -113,6 +117,7 @@ struct WorkModelPickerSheet: View {
     adeFreeModelsBlockedInChat: Bool = false,
     onSelect: @escaping (WorkModelOption, String?, String, Bool) -> Void
   ) {
+    self.messageActionsDraft = messageActionsDraft
     self.cloudCatalog = cloudCatalog
     self.freeModelsMachine = freeModelsMachine
     self.catalogMachine = catalogMachine
@@ -836,7 +841,8 @@ struct WorkModelPickerSheet: View {
       model: selectedModel,
       provider: selectedModel.map(runtimeProvider(for:)) ?? selectedRuntimeProvider,
       reasoningEffort: selectedReasoningEffort,
-      fastModeEnabled: selectedCodexFastMode
+      fastModeEnabled: selectedCodexFastMode,
+      messageActionsDraft: messageActionsDraft
     )
     .padding(.horizontal, 14)
     .padding(.vertical, 10)
@@ -2424,6 +2430,7 @@ struct ModelPickerCurrentModelBar: View {
   let provider: String
   let reasoningEffort: String
   let fastModeEnabled: Bool
+  var messageActionsDraft: WorkChatComposerDraftState? = nil
 
   private var logoProvider: String {
     model?.provider ?? provider
@@ -2435,6 +2442,15 @@ struct ModelPickerCurrentModelBar: View {
   }
 
   var body: some View {
+    HStack(spacing: 8) {
+      info
+      if let messageActionsDraft {
+        WorkMessageActionsMenuButton(provider: logoProvider, draftState: messageActionsDraft)
+      }
+    }
+  }
+
+  private var info: some View {
     HStack(spacing: 9) {
       WorkProviderBareLogo(
         provider: logoProvider,

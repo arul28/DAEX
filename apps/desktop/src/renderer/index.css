@@ -6007,6 +6007,14 @@ button, [role="button"] {
   color: transparent;
 }
 
+/* An "on" Ultrathink chip in the effort popover: the rainbow as a thin border. */
+.ade-message-action-chip[data-message-action="ultrathink"][data-on="true"] {
+  border-color: transparent;
+  background:
+    linear-gradient(color-mix(in srgb, var(--color-fg) 6%, var(--work-popover-bg)), color-mix(in srgb, var(--color-fg) 6%, var(--work-popover-bg))) padding-box,
+    linear-gradient(120deg, #f87171, #facc15, #4ade80, #60a5fa, #c084fc) border-box;
+}
+
 .ade-picker-switch {
   position: relative;
   width: 28px;

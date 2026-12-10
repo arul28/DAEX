@@ -181,6 +181,11 @@ import {
   ultrathinkKeywordRanges,
   ULTRATHINK_LETTER_COLORS,
 } from "./composerEffortFrame";
+import {
+  composerMessageActionsFor,
+  draftHasMessageAction,
+  setMessageActionInDraft,
+} from "../../../shared/composerMessageActions";
 import { useModelRecents } from "../shared/ModelPicker/useModelRecents";
 import type { CursorCloudServiceTier } from "../../../shared/types/config";
 import { ContextUsageDial } from "./usage/ContextUsageDial";
@@ -5193,6 +5198,106 @@ function AgentChatComposerImpl({
     () => (ultrathinkReadable ? { active: ultrathinkActive, onChange: setUltrathinkKeywordLatest } : null),
     [setUltrathinkKeywordLatest, ultrathinkActive, ultrathinkReadable],
   );
+  // The agent's per-message actions (a swarm, a workflow, a review, a goal):
+  // like "ultrathink", each is text in the draft, so the draft is the only
+  // state and typing the command by hand turns its chip on.
+  const messageActionDefs = useMemo(
+    () => (parallelChatMode ? [] : composerMessageActionsFor(sessionProvider)),
+    [parallelChatMode, sessionProvider],
+  );
+  // Claude's Ultracode effort runs every message as a workflow already.
+  const workflowOnForChat = sessionProvider === "claude" && reasoningEffort === "ultracode";
+  // Keyed on which actions are on, not on the draft: typing that changes
+  // neither leaves the toolbar alone.
+  const activeMessageActionKey = messageActionDefs
+    .filter((action) => draftHasMessageAction(draft, action))
+    .map((action) => action.id)
+    .join(",");
+  const messageActionItems = useMemo(() => {
+    const on = new Set(activeMessageActionKey.split(","));
+    return messageActionDefs.map((action) => {
+      const locked = action.id === "workflow" && workflowOnForChat;
+      return {
+        id: action.id,
+        label: action.label,
+        description: action.description,
+        unavailableReason: action.unavailableReason,
+        active: locked || on.has(action.id),
+        lockedReason: locked ? "On: the effort is Ultracode." : null,
+      };
+    });
+  }, [activeMessageActionKey, messageActionDefs, workflowOnForChat]);
+  const setMessageAction = useCallback((id: string, enabled: boolean) => {
+    const action = messageActionDefs.find((candidate) => candidate.id === id);
+    if (!action) return;
+    if (!useRichComposer) {
+      onDraftChange(setMessageActionInDraft(ultrathinkDraftRef.current, action, enabled, messageActionDefs));
+      return;
+    }
+    const editor = richEditorRef.current;
+    if (!editor) return;
+    // Edit the editor's own text nodes so chips and links survive: a command
+    // lives in the first text, a keyword anywhere.
+    const editableTexts: Text[] = [];
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const textNode = node as Text;
+      if (!textNode.parentElement?.closest("[contenteditable='false']")) editableTexts.push(textNode);
+    }
+    // A command picked from the slash menu is a chip, not text.
+    const leadingChip = (() => {
+      for (const node of Array.from(editor.childNodes)) {
+        if (node.nodeType === Node.TEXT_NODE && !(node as Text).data.trim()) continue;
+        return node instanceof HTMLElement && node.dataset.composerChip === "command" ? node : null;
+      }
+      return null;
+    })();
+    const chipCommand = leadingChip?.dataset.composerChipText?.trim().toLowerCase() ?? null;
+    const removeLeadingChip = () => {
+      const next = leadingChip?.nextSibling;
+      if (next?.nodeType === Node.TEXT_NODE) (next as Text).data = (next as Text).data.replace(/^ /, "");
+      leadingChip?.remove();
+    };
+    if (leadingChip && action.trigger.kind === "command") {
+      const own = action.trigger.command.toLowerCase();
+      if (chipCommand === own) {
+        if (!enabled) removeLeadingChip();
+        syncRichDraft();
+        return;
+      }
+      const isActionCommand = messageActionDefs.some((other) => other.trigger.kind === "command" && other.trigger.command.toLowerCase() === chipCommand);
+      if (enabled && isActionCommand) removeLeadingChip();
+    } else if (leadingChip && action.trigger.kind === "keyword" && enabled) {
+      // The keyword goes after the command, so the command still starts the message.
+      if (!draftHasMessageAction(serializeRichEditor(), action)) leadingChip.after(document.createTextNode(` ${action.trigger.keyword}`));
+      syncRichDraft();
+      return;
+    }
+    const first = editableTexts.find((node) => node.isConnected && node.data.trim().length > 0) ?? null;
+    const firstIsLeading = first != null && serializeRichEditor().trimStart().startsWith(first.data.trimStart());
+    if (action.trigger.kind === "command") {
+      if (enabled) {
+        if (first && firstIsLeading) first.data = setMessageActionInDraft(first.data, action, true, messageActionDefs);
+        else editor.insertBefore(document.createTextNode(`${action.trigger.command} `), editor.firstChild);
+      } else if (first && firstIsLeading) {
+        first.data = setMessageActionInDraft(first.data, action, false, messageActionDefs);
+      }
+    } else if (enabled) {
+      if (first && firstIsLeading) first.data = setMessageActionInDraft(first.data, action, true, messageActionDefs);
+      else editor.insertBefore(document.createTextNode(`${action.trigger.keyword} `), editor.firstChild);
+    } else {
+      for (const textNode of editableTexts) {
+        const next = setMessageActionInDraft(textNode.data, action, false, messageActionDefs);
+        if (next !== textNode.data) textNode.data = next;
+      }
+    }
+    syncRichDraft();
+  }, [messageActionDefs, onDraftChange, serializeRichEditor, syncRichDraft, useRichComposer]);
+  const setMessageActionLatest = useLatestCallback(setMessageAction);
+  const messageActionsControl = useMemo(
+    () => (messageActionItems.length ? { items: messageActionItems, onToggle: setMessageActionLatest } : null),
+    [messageActionItems, setMessageActionLatest],
+  );
   // The rich editor's text changes outside React (typing, chips, a quote
   // promoting the textarea), so repaint the colours on its own mutations.
   const ultrathinkHighlightOwner = useId();
@@ -9436,6 +9541,7 @@ function AgentChatComposerImpl({
             catalogScopeKey={modelCatalogScopeKey}
             catalogRevision={runtimeCatalogTick}
             ultrathink={ultrathinkControl}
+            messageActions={messageActionsControl}
             daybreak={daybreakControl}
             copilotAutoTier={copilotAutoTier}
             copilotAutoTierPending={copilotAutoTierPending}
@@ -9466,7 +9572,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHint.chip, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, openCodeAssumed, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, ultrathinkControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHint.chip, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, openCodeAssumed, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, ultrathinkControl, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial

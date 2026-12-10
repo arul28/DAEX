@@ -1748,6 +1748,7 @@ import {
   chatGoalFromCodexGoal,
   chatGoalFromSnapshot,
   chatGoalIsLive,
+  parseGoalCommand,
   chatGoalStatusFromProvider,
   goalCommandText,
   goalOpAllowed,
@@ -79435,6 +79436,21 @@ export function createAgentChatService(args: {
         noticeKind: "info",
         message: "Opened this chat's side chat. Open it from Tools on desktop or iOS.",
       });
+      return;
+    }
+    // `/goal …` to an agent with no `/goal` command (Cursor: its model owns
+    // the goal, `goals.askModel`) goes through DAEX's goal path, which asks
+    // the model in words. Typed, or added by the composer's Goal chip.
+    const goalProfile = chatProfileFor(managed.session.provider).goals;
+    const goalCommand = !options?.preparedMessage && goalProfile.level !== "none" && goalProfile.askModel
+      && !args.attachments?.length && !args.contextAttachments?.length
+      ? parseGoalCommand(args.text)
+      : null;
+    if (goalCommand && goalCommand.kind !== "show") {
+      const op: ChatGoalOp = goalCommand.kind === "set"
+        ? (chatGoalIsLive(managed.session.chatGoal) ? "edit" : "set")
+        : goalCommand.kind;
+      await controlGoal(op, { sessionId: args.sessionId, ...(goalCommand.kind === "set" ? { objective: goalCommand.objective } : {}) });
       return;
     }
     args = withSideChatRole(managed, args);
