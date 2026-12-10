@@ -110,7 +110,7 @@ export function callerBackgroundCheck(): () => boolean {
     const unscoped = unscopedIsBackground;
     return () => unscoped;
   }
-  return () => (liveScope(scope) ? scope.background() : true);
+  return () => (liveScope(scope) ? scope.background() : unscopedIsBackground);
 }
 
 /** True when no person waits on the work in progress. */

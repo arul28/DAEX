@@ -11863,11 +11863,12 @@ export function createPrService({
    * "Reconcile now", which is exempt from both; pressed during a catch-up, it
    * waits for that one and lifts it out of the ceiling.
    */
+  const reconcileZero = () => ({ open: 0, healed: 0, closedSwept: false });
   const reconcileOnFocus = async (
     opts: { force?: boolean } = {},
   ): Promise<{ open: number; healed: number; closedSwept: boolean }> => {
     const force = opts?.force === true;
-    const zero = { open: 0, healed: 0, closedSwept: false };
+    const zero = reconcileZero();
     // Single-flight. A person joining a catch-up gets its result (which may
     // skip the closed sweep if that ran recently) and lifts its next reads
     // out of the background ceiling.
@@ -11895,7 +11896,7 @@ export function createPrService({
   const reconcileOnFocusRun = async (
     force: boolean,
   ): Promise<{ open: number; healed: number; closedSwept: boolean }> => {
-    const zero = { open: 0, healed: 0, closedSwept: false };
+    const zero = reconcileZero();
     const startedMs = Date.now();
     // Throttle: collapse a burst of focus events into one catch-up per window.
     if (!force && startedMs - lastReconcileAtMs < RECONCILE_MIN_INTERVAL_MS) {
