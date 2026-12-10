@@ -341,6 +341,7 @@ export function logLaneShare(args: {
     | "lane_share.guest_wake"
     | "lane_share.refused"
     | "lane_share.email_rollback_failed"
+    | "lane_share.recovery_failed"
     | "lane_share.clerk_cache_write_failed"
     | "lane_share.clerk_cache_delete_failed"
     | "lane_share.clerk_cache_read_failed";

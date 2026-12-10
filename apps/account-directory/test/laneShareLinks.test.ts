@@ -153,6 +153,22 @@ describe("one-time links", () => {
     const host = await hostRead();
     expect(host.grants.map((grant) => [grant.state, grant.preset, grant.origin, grant.linkId])).toEqual([["active", "watch", "link", link.link.id]]);
 
+    // A share that already ended can't be claimed, though the link itself still has hours left.
+    const ending = await makeLink("once", { endsAt: clock + 2 * 60 * 60_000 });
+    clock += 3 * 60 * 60_000;
+    expect((await send(SECOND, "POST", `/lane-shares/links/${tokenOf(ending.url)}/join`, {})).status).toBe(410);
+
+    // Asking for another role makes a new request: an Approve on a push that named the old role can't give the new one.
+    const guest = host.grants[0]!.receiverUserId!;
+    const asked = async (wantedPreset: string) =>
+      ((await (await send(guest, "POST", `/lane-shares/${host.grants[0]!.id}/knock`, { wantedPreset })).json()) as { request: { id: string } }).request.id;
+    const first = await asked("comment");
+    const second = await asked("collaborate");
+    expect(second).not.toBe(first);
+    expect((await send(GIVER, "POST", `/lane-shares/requests/${first}/approve`, { machineKey: MACHINE })).status).toBe(410);
+    const open = await (await send(GIVER, "GET", `/lane-shares/requests?machineKey=${MACHINE}`)).json() as LaneShareRequestsResponse;
+    expect(open.requests.map((request) => [request.id, request.wantedPreset])).toEqual([[second, "collaborate"]]);
+
     const late = await makeLink("once");
     clock += 24 * 60 * 60_000 + 1;
     expect((await send(SECOND, "POST", `/lane-shares/links/${tokenOf(late.url)}/join`, {})).status).toBe(410);

@@ -586,7 +586,7 @@ async function claimOnceLink(env: LaneShareEnv, userId: string, row: LinkRow, no
     );
   } catch (error) {
     // A failed write must not use up the link: it opens again for the next try.
-    await unclaim().catch(() => undefined);
+    await unclaim().catch(() => logLaneShare({ event: "lane_share.recovery_failed", userId, code: "unclaim" }));
     throw error;
   }
   if (!made.ok) {
@@ -834,7 +834,7 @@ async function handleApprove(
     }
   } catch (error) {
     // A failed write must not use up the request: it opens again, so the owner can approve it once more.
-    if (!grantId) await reopen(env, row.id).catch(() => undefined);
+    if (!grantId) await reopen(env, row.id).catch(() => logLaneShare({ event: "lane_share.recovery_failed", userId, code: "reopen" }));
     throw error;
   }
   logLaneShare({ event: "lane_share.request_approved", userId, grantId: grantId ?? undefined, code: row.kind });
@@ -1007,7 +1007,10 @@ export async function handleGrantWake(env: LaneShareEnv, userId: string, id: str
         outcome = await wakeFor(options, row.giver_user_id, computer, now);
       } finally {
         // Only a real wake counts toward the owner's guest time.
-        if (outcome !== "woken") await env.DB.prepare("delete from lane_share_guest_wakes where id = ?").bind(wakeId).run().catch(() => undefined);
+        if (outcome !== "woken") {
+          await env.DB.prepare("delete from lane_share_guest_wakes where id = ?").bind(wakeId).run()
+            .catch(() => logLaneShare({ event: "lane_share.recovery_failed", userId, grantId: row.id, code: "wake_release" }));
+        }
       }
       if (outcome === "woken") {
         logLaneShare({ event: "lane_share.guest_wake", userId, grantId: row.id, code: "woken" });

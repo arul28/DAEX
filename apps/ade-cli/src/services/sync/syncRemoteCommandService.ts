@@ -9682,7 +9682,11 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
         // The push's Approve reaches the project the phone has open; a
         // request for a lane of another open project is answered there.
         if (!(error instanceof LaneShareError) || error.code !== "not_found") throw error;
-        for (const other of (await args.otherLaneShareServices?.().catch(() => [])) ?? []) {
+        const others = await args.otherLaneShareServices?.().catch((lookupError: unknown) => {
+          args.logger.warn("lane_share.other_projects_failed", { error: lookupError instanceof Error ? lookupError.message : String(lookupError) });
+          return [];
+        });
+        for (const other of others ?? []) {
           if (other === service) continue;
           try {
             return await approve(other);
