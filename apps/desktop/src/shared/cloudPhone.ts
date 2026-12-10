@@ -115,6 +115,23 @@ export function cloudPhoneActionAbility(action: string): CloudPhoneAbility | und
   return action === "runTests" ? "tests" : action === "perf" ? "perf" : undefined;
 }
 
+/** Saved-state `control` actions (`daex apple state save|restore|list|delete`); a brain from before them sent them to the phone as plain controls. */
+export const CLOUD_PHONE_STATE_ACTIONS = ["save_state", "restore_state", "list_states", "delete_state"] as const;
+/** A saved state's name, as NoMac takes it. */
+export const CLOUD_PHONE_STATE_NAME = /^[A-Za-z0-9._-]{1,64}$/;
+
+/**
+ * Every `control` action this brain knows. `getStatus().controlActions` lists
+ * them, so a CLI can refuse one an older brain would send on as a plain
+ * control after starting a phone. With no phone up, any other action is
+ * refused before one starts (a live phone's provider may still take it).
+ */
+export const CLOUD_PHONE_CONTROL_ACTIONS = [
+  "launch", "terminate", "uninstall", "open_url", "grant", "revoke", "reset_permissions", "location", "push",
+  "appearance", "locale", "timezone", "text_size", "status_bar", "storekit", "shake", "orientation", "pinch", "fold",
+  ...CLOUD_PHONE_STATE_ACTIONS,
+] as const;
+
 /** The `control` actions only some cloud iPhones do, and the ability each needs. */
 const CONTROL_ABILITY = {
   uninstall: "uninstall",
@@ -142,6 +159,8 @@ export type CloudPhoneStatusView = Omit<CloudPhoneState, "phone"> & {
   phone: Omit<NonNullable<CloudPhoneState["phone"]>, "provider"> | null;
   /** Every action an agent may call on this device (without the ones that need an ability the phone lacks). */
   capabilities: readonly string[];
+  /** The `control` actions this brain knows (`CLOUD_PHONE_CONTROL_ACTIONS`); an older brain leaves it out. */
+  controlActions?: readonly string[];
   /** The abilities the phone (or with none running, a new one) doesn't have. */
   lacks?: readonly CloudPhoneAbility[];
   supported: boolean;

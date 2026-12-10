@@ -38,7 +38,8 @@ function formatCheckTime(ms: number): string {
  *
  * Reads nothing new: the attention hook's one read on open (the same one
  * Overview made), the auto-update snapshot and the machine list Settings
- * already has. Nothing here polls.
+ * already has. Each card line fills as its own read answers and says
+ * "checking" until then. Nothing here polls.
  */
 export function GeneralPage() {
   const project = useAppStore((state) => state.project);
@@ -54,7 +55,7 @@ export function GeneralPage() {
 
       <div className="ade-gen-pair" id="at-a-glance" data-settings-anchor="at-a-glance">
         <YouCard sources={sources} onOpen={() => openTab("account")} />
-        <ThisMachineCard info={sources.info} pressure={sources.pressure} onOpen={() => openMachine(THIS_MACHINE_ID)} />
+        <ThisMachineCard sources={sources} onOpen={() => openMachine(THIS_MACHINE_ID)} />
       </div>
 
       <AdeCard info={sources.info} onOpenAdvanced={() => openTab("advanced")} />
@@ -63,6 +64,11 @@ export function GeneralPage() {
 }
 
 type Sources = ReturnType<typeof useNeedsAttention>["sources"];
+
+/** In place of a line's dot while its read is still out. */
+function Pending() {
+  return <CircleNotch size={10} className="motion-safe:animate-spin ade-gen-pending" aria-hidden />;
+}
 
 function CardHead({ icon, title, action, onAction }: { icon: React.ReactNode; title: string; action: string; onAction: () => void }) {
   return (
@@ -91,6 +97,10 @@ function YouCard({ sources, onOpen }: { sources: Sources; onOpen: () => void }) 
     const totals = Array.from({ length }, (_, index) => rows.reduce((sum, values) => sum + (values[index] ?? 0), 0));
     return { totals, sum: totals.reduce((sum, value) => sum + value, 0) };
   }, [daily]);
+  const providersRead = sources.status.ai;
+  const usageRead = sources.status.usage;
+  // A failed read says so; its last answer is not shown as current.
+  const shownWeek = usageRead === "failed" ? null : week;
   const detected = sources.providers.filter((provider) => provider.runtimeDetected);
   const signedIn = detected.filter((provider) => provider.runtimeAvailable).length;
   const needSignIn = detected.length - signedIn;
@@ -106,9 +116,15 @@ function YouCard({ sources, onOpen }: { sources: Sources; onOpen: () => void }) 
           </div>
         </div>
         <div className="ade-gen-line">
-          <span className="kit-dot" data-state={needSignIn > 0 ? "warn" : detected.length > 0 ? "ok" : undefined} aria-hidden />
+          {providersRead === "pending" ? <Pending /> : (
+            <span className="kit-dot" data-state={providersRead === "failed" ? undefined : needSignIn > 0 ? "warn" : detected.length > 0 ? "ok" : undefined} aria-hidden />
+          )}
           <span>
-            {detected.length === 0
+            {providersRead === "pending"
+              ? "Checking providers…"
+              : providersRead === "failed"
+              ? "Couldn't check providers"
+              : detected.length === 0
               ? "No AI provider found here"
               : needSignIn > 0
                 ? `${signedIn} signed in — ${needSignIn} need${needSignIn === 1 ? "s" : ""} sign-in`
@@ -118,10 +134,14 @@ function YouCard({ sources, onOpen }: { sources: Sources; onOpen: () => void }) 
         <div className="ade-gen-meter">
           <div className="ade-gen-meter-label">
             <span>This week</span>
-            <span className="kit-num">{week ? `${formatTokens(week.sum)} tokens` : "—"}</span>
+            <span className="kit-num">
+              {shownWeek
+                ? `${formatTokens(shownWeek.sum)} tokens`
+                : usageRead === "pending" ? <><Pending /> Checking usage…</> : usageRead === "failed" ? "Couldn't check" : "—"}
+            </span>
           </div>
-          {week && week.totals.length >= 2 ? (
-            <UsageSparkline values={week.totals} height={26} label={`Tokens per day this week, ${formatTokens(week.sum)} in all`} />
+          {shownWeek && shownWeek.totals.length >= 2 ? (
+            <UsageSparkline values={shownWeek.totals} height={26} label={`Tokens per day this week, ${formatTokens(shownWeek.sum)} in all`} />
           ) : null}
         </div>
       </div>
@@ -129,23 +149,20 @@ function YouCard({ sources, onOpen }: { sources: Sources; onOpen: () => void }) 
   );
 }
 
-function ThisMachineCard({
-  info,
-  pressure,
-  onOpen,
-}: {
-  info: AppInfo | null;
-  pressure: Sources["pressure"];
-  onOpen: () => void;
-}) {
+function ThisMachineCard({ sources, onOpen }: { sources: Sources; onOpen: () => void }) {
+  const { info, pressure } = sources;
+  const infoRead = sources.status.info;
+  const diskRead = sources.status.pressure;
   const { machines, thisMachineName } = useSettingsMachines();
   const update = useAutoUpdateSnapshot();
   const thisMachine = machines.find((machine) => machine.isThisMachine) ?? null;
   const facts = useMachineFacts(thisMachine ? [thisMachine] : [], update.currentVersion || null);
   const name = thisMachineName ?? THIS_MACHINE_NAME;
   const runtime = info?.localRuntime ?? null;
-  const serviceOk = runtime ? runtime.connectionState === "connected" && runtime.runtimeMode === "primary" : null;
-  const level = pressure ? freeSpaceLevel(pressure.freeBytes, pressure.totalBytes) : undefined;
+  // A failed read says so; its last answer is not shown as current.
+  const serviceOk = runtime && infoRead !== "failed" ? runtime.connectionState === "connected" && runtime.runtimeMode === "primary" : null;
+  const shownPressure = diskRead === "failed" ? null : pressure;
+  const level = shownPressure ? freeSpaceLevel(shownPressure.freeBytes, shownPressure.totalBytes) : undefined;
   const fact = thisMachine ? facts.get(thisMachine.machineId) : undefined;
   return (
     <section className="kit-card ade-gen-card">
@@ -167,16 +184,29 @@ function ThisMachineCard({
           </div>
         </div>
         <div className="ade-gen-line">
-          <span className="kit-dot" data-state={serviceOk == null ? undefined : serviceOk ? "ok" : "crit"} aria-hidden />
-          <span>{serviceOk == null ? "Background service" : serviceOk ? "Service running" : "Service not running"}</span>
+          {infoRead === "pending" && serviceOk == null ? <Pending /> : (
+            <span className="kit-dot" data-state={serviceOk == null ? undefined : serviceOk ? "ok" : "crit"} aria-hidden />
+          )}
+          <span>
+            {serviceOk != null
+              ? serviceOk ? "Service running" : "Service not running"
+              : infoRead === "pending" ? "Checking service…" : infoRead === "failed" ? "Couldn't check service" : "Background service"}
+          </span>
         </div>
-        {pressure && pressure.totalBytes > 0 ? (
+        {shownPressure && shownPressure.totalBytes > 0 ? (
           <div className="ade-gen-meter">
             <div className="ade-gen-meter-label">
               <span>Disk</span>
-              <span className="kit-num">{formatStorageBytes(pressure.freeBytes, info?.platform)} free</span>
+              <span className="kit-num">{formatStorageBytes(shownPressure.freeBytes, info?.platform)} free</span>
             </div>
-            <FreeSpaceMeter freeBytes={pressure.freeBytes} totalBytes={pressure.totalBytes} level={level} />
+            <FreeSpaceMeter freeBytes={shownPressure.freeBytes} totalBytes={shownPressure.totalBytes} level={level} />
+          </div>
+        ) : diskRead !== "ready" ? (
+          <div className="ade-gen-meter">
+            <div className="ade-gen-meter-label">
+              <span>Disk</span>
+              <span className="kit-num">{diskRead === "pending" ? <><Pending /> Checking disk…</> : "Couldn't check"}</span>
+            </div>
           </div>
         ) : null}
       </div>

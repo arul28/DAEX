@@ -1648,11 +1648,17 @@ function persistStarPillPrefs(prefs: StarPillPrefs): void {
   }
 }
 
+function isOriginMigrationPending(): boolean {
+  return typeof window !== "undefined" && Boolean(window.ade?.app?.originMigrationPending);
+}
+
 function readInitialUserPreferences(): PersistedUserPreferences {
   const unified = readUnifiedUserPreferences();
   if (unified) return withDueScheduledLook(unified);
   const legacy = readLegacyUserPreferences();
-  persistUserPreferences(legacy);
+  if (!isOriginMigrationPending()) {
+    persistUserPreferences(legacy);
+  }
   return withDueScheduledLook(legacy);
 }
 
@@ -1686,8 +1692,10 @@ function withDueScheduledLook(prefs: PersistedUserPreferences): PersistedUserPre
     const due = dueSlot(readAppearanceSchedule(), Date.now());
     if (!due) return prefs;
     const next = withScheduledLook(prefs, due.slot.look, readSystemColorScheme());
-    persistUserPreferencesFrom(next);
-    markSlotApplied(due);
+    if (!isOriginMigrationPending()) {
+      persistUserPreferencesFrom(next);
+      markSlotApplied(due);
+    }
     return next;
   } catch (error) {
     captureError(error, { tags: { area: "appearance-schedule.launch" }, handled: true });
@@ -3462,7 +3470,9 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       if (!change) return {};
       // Persist the painted base mode so the next launch paints it before the
       // OS is asked; the choice itself (`themeId`) does not change.
-      if (change.theme !== prev.theme) persistUserPreferencesFrom({ ...prev, theme: change.theme });
+      if (change.theme !== prev.theme && !isOriginMigrationPending()) {
+        persistUserPreferencesFrom({ ...prev, theme: change.theme });
+      }
       return change;
     }),
   setCodeBlockCopyButtonPosition: (position) =>
@@ -3505,7 +3515,9 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       // This is an auto-size, so it never sets userOverrodeChatFontSize.
       const target = normalizeChatFontSizePx(isLargeScreen ? 16 : DEFAULT_CHAT_FONT_SIZE_PX);
       if (target === prev.chatFontSizePx) return {};
-      persistUserPreferencesFrom({ ...prev, chatFontSizePx: target });
+      if (!isOriginMigrationPending()) {
+        persistUserPreferencesFrom({ ...prev, chatFontSizePx: target });
+      }
       return { chatFontSizePx: target };
     }),
   setChatUserMinimapEnabled: (enabled) =>

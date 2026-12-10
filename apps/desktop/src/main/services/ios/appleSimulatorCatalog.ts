@@ -50,6 +50,8 @@ export type SimctlListedDevice = {
   /** The CoreSimulator runtime key it is listed under (`com.apple.CoreSimulator.SimRuntime.iOS-27-1`). */
   runtimeIdentifier: string;
   isAvailable: boolean;
+  /** Why simctl marks it unavailable (`runtime profile not found ...`); null when it says nothing. */
+  availabilityError: string | null;
   deviceTypeIdentifier: string | null;
   /**
    * When CoreSimulator last booted or used it (`lastBootedAt`, or
@@ -95,6 +97,7 @@ export function parseSimctlDevices(stdout: string): Map<string, SimctlListedDevi
         runtime,
         runtimeIdentifier: runtimeKey,
         isAvailable: device.isAvailable !== false && !device.availabilityError,
+        availabilityError: typeof device.availabilityError === "string" && device.availabilityError.trim() ? device.availabilityError.trim() : null,
         deviceTypeIdentifier: typeof device.deviceTypeIdentifier === "string" ? device.deviceTypeIdentifier : null,
         lastBootedAtMs: simctlTimeMs(device.lastBootedAt, device.lastUsedAt),
       });

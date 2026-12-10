@@ -55,7 +55,7 @@ export type DesktopCrashReferee = {
   readonly crashReferee: CrashReferee;
   readonly externalRescue: ExternalCrashRescue;
   beginBoot: (pid: number) => Promise<BeginBootDecision>;
-  markBootHealthy: (pid: number) => void;
+  markBootHealthy: (pid: number) => boolean;
   recordHealthyLaunchAndGc: () => Promise<void>;
   prepareFallbackBeforeUpdate: (args: {
     currentVersion: string;
@@ -436,9 +436,10 @@ export function createDesktopCrashReferee(args: {
       return decision;
     },
 
-    markBootHealthy(pid: number): void {
+    markBootHealthy(pid: number): boolean {
       try {
         crashReferee.markBootHealthy({ version: args.version, pid });
+        return true;
       } catch (error) {
         args.logger.warn("crashReferee.mark_boot_healthy_failed", {
           error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
@@ -448,6 +449,7 @@ export function createDesktopCrashReferee(args: {
           tags: { area: "auto_update", step: "crash_referee_mark_healthy" },
           fingerprint: ["auto_update", "crash_referee_mark_healthy_failed"],
         });
+        return false;
       }
     },
 

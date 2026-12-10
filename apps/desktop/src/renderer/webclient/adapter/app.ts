@@ -222,6 +222,9 @@ export function createAppNamespace(infra: AdapterInfra): AdeNamespace<"app"> {
     },
     initialLaunchGateResolved: true,
     notifyRendererReady() {},
+    async notifyLayerHealthy() {
+      return { ok: true as const };
+    },
     async getLaunchGateState() {
       return { resolved: true };
     },

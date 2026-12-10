@@ -88,6 +88,12 @@ export const IPC = {
    * exposing an empty shell that buffers keystrokes before `<textarea>` exists.
    */
   appRendererReady: "ade.app.rendererReady",
+  /**
+   * The renderer, once per boot after React mounts and completes an IPC
+   * round-trip, confirming the UI layer actually rendered (not just
+   * `did-finish-load` on a blank screen).
+   */
+  layerHealthy: "daex:layer-healthy",
   appRequestWindowClose: "ade.app.requestWindowClose",
   appSetTitleBarOverlay: "ade.app.setTitleBarOverlay",
   appProjectChanged: "ade.app.projectChanged",

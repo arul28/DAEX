@@ -222,7 +222,7 @@ function eventForSender(nextSender = sender()) {
   // fake events stand for the main window's frame. Follow the renderer URL the
   // trust helper will accept in this environment (tests set the dev URL).
   const devServerUrl = process.env.VITE_DEV_SERVER_URL;
-  const url = devServerUrl ? `${new URL(devServerUrl).origin}/` : "file:///tmp/ade/renderer/index.html";
+  const url = devServerUrl ? `${new URL(devServerUrl).origin}/` : "daex-ui://app/index.html";
   return {
     sender: nextSender,
     senderFrame: { url },

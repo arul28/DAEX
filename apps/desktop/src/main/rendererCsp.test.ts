@@ -9,8 +9,8 @@ describe("buildRendererCspPolicy", () => {
   it("allows packaged renderer fetches to local simulator stream URLs without blanket HTTPS", () => {
     const policy = buildRendererCspPolicy(false);
 
-    expect(policy).toContain("connect-src 'self' file: app: http://localhost:* http://127.0.0.1:*");
-    expect(policy).not.toContain("connect-src 'self' file: app: http://localhost:* http://127.0.0.1:* https:");
+    expect(policy).toContain("connect-src 'self' daex-ui: file: app: http://localhost:* http://127.0.0.1:*");
+    expect(policy).not.toContain("connect-src 'self' daex-ui: file: app: http://localhost:* http://127.0.0.1:* https:");
   });
 
   it("keeps dev websocket sources for Vite while allowing local fetches", () => {
@@ -56,8 +56,8 @@ describe("buildRendererCspPolicy", () => {
   it("drops inline script permission from packaged renderer policy", () => {
     const policy = buildRendererCspPolicy(false);
 
-    expect(policy).toContain("script-src 'self' file: app:");
-    expect(policy).not.toContain("script-src 'self' file: app: 'unsafe-inline'");
+    expect(policy).toContain("script-src 'self' daex-ui: file: app:");
+    expect(policy).not.toContain("script-src 'self' daex-ui: file: app: 'unsafe-inline'");
   });
 
   it("keeps inline script permission only for Vite dev preambles", () => {
@@ -69,7 +69,7 @@ describe("buildRendererCspPolicy", () => {
   it("frames built-in browser content from local servers and about:blank in packaged builds", () => {
     const policy = buildRendererCspPolicy(false);
 
-    expect(policy).toContain("frame-src 'self' file: app: http://localhost:* http://127.0.0.1:* ade-scene: blob: about: https://nomac.app");
+    expect(policy).toContain("frame-src 'self' daex-ui: file: app: http://localhost:* http://127.0.0.1:* ade-scene: blob: about: https://nomac.app");
   });
 
   it("frames agent-authored scenes over ade-scene:, and lets them in nowhere else", () => {
@@ -173,6 +173,18 @@ describe("shouldApplyRendererCsp", () => {
   it("applies the renderer policy to packaged ADE documents", () => {
     expect(
       shouldApplyRendererCsp(
+        { url: "daex-ui://app/index.html", resourceType: "mainFrame" },
+        { isDevMode: false },
+      ),
+    ).toBe(true);
+    expect(
+      shouldApplyRendererCsp(
+        { url: "daex-ui://evil/index.html", resourceType: "mainFrame" },
+        { isDevMode: false },
+      ),
+    ).toBe(false);
+    expect(
+      shouldApplyRendererCsp(
         { url: "file:///Applications/ADE/index.html", resourceType: "mainFrame" },
         { isDevMode: false },
       ),
@@ -232,7 +244,7 @@ describe("shouldApplyRendererCsp", () => {
  */
 describe("isRendererFrameNavigationAllowed", () => {
   const options = {
-    rendererUrl: "file:///Applications/ADE.app/renderer/index.html",
+    rendererUrl: "daex-ui://app/index.html",
     devServerUrl: "http://localhost:5173",
   };
 
@@ -242,18 +254,19 @@ describe("isRendererFrameNavigationAllowed", () => {
       .find((directive) => directive.startsWith("frame-src "));
     // Guards the list below against the CSP quietly gaining a source.
     expect(packagedFrameSrc).toBe(
-      "frame-src 'self' file: app: http://localhost:* http://127.0.0.1:* ade-scene: blob: about: https://nomac.app",
+      "frame-src 'self' daex-ui: file: app: http://localhost:* http://127.0.0.1:* ade-scene: blob: about: https://nomac.app",
     );
 
     for (const url of [
       options.rendererUrl,
+      "daex-ui://app/scene-frame.html",
       "file:///Applications/ADE.app/Contents/Resources/spec-preview.html",
       // The same door on Windows: a packaged spec preview is a drive-letter
       // file URL, and a scheme check has to let it through unchanged.
       "file:///C:/Users/ada/AppData/Local/ADE/resources/spec-preview.html",
       "app://ade/spec.html",
       "ade-scene:scene-1",
-      "blob:file:///abcd",
+      "blob:daex-ui://app/abcd",
       "about:blank",
       "about:srcdoc",
       "https://nomac.app/mac/view/session-1?token=abc",
@@ -281,6 +294,7 @@ describe("isRendererFrameNavigationAllowed", () => {
       "https://nomac.app:8443/mac/view/1",
       "https://evil.nomac.app/mac/view/1",
       "data:text/html,<script>fetch(1)</script>",
+      "daex-ui://evil/index.html",
       "",
     ]) {
       expect([url, isRendererFrameNavigationAllowed(url, options)]).toEqual([url, false]);

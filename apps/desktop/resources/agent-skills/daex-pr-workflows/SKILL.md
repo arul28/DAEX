@@ -37,6 +37,11 @@ daex prs create --lane <lane> --base main \
 daex prs body <pr> --body-file "$TMPDIR/pr.md" --text     # replace the text later
 ```
 
+`--lane` takes the lane's id or its name from `daex lanes list`; run inside a
+lane's worktree, it defaults to that lane. When GitHub's rate limit refuses a
+call, the error names the bucket (REST or GraphQL) and when it resets;
+`prs body` and `prs title` switch to GraphQL when only REST is spent.
+
 ## Write the PR for a person
 
 Almost nobody reads a pull request to the end. Write for a person who has two
@@ -170,6 +175,12 @@ daex prs comments <pr> --text                                  # the open thread
 daex prs reply <pr> --thread <id> --body "Fixed in <sha>. <what changed>"
 daex prs resolve-thread <pr> --thread <id>
 ```
+
+`prs comments` lists outdated open threads too (state `open (outdated)`):
+GitHub still counts them against "all conversations resolved", so resolve
+them as well. If it prints `REVIEW THREADS NOT READ`, GitHub refused the read
+(often its rate limit; the line says when it resets): open threads may exist,
+so do not call the PR clean on that answer.
 
 - **Fixed it:** reply with what changed, then resolve.
 - **Not changing it:** reply with the reason, then resolve. A rejected comment

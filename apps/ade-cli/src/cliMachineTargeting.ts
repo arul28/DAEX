@@ -681,6 +681,13 @@ export async function commandStartsComputer(steps: ReadonlyArray<{
   });
 }
 
+/** `terminal read` / `terminal list`: reading a shell already running there. */
+function isTerminalPollCall(method: string, params: JsonObject | undefined): boolean {
+  if (method !== "ade/actions/call" || !isRecord(params) || params.name !== "run_ade_action") return false;
+  const call = isRecord(params.arguments) ? params.arguments : {};
+  return call.domain === "terminal" && (call.action === "read" || call.action === "list");
+}
+
 export async function createMachineRemoteConnection(
   options: GlobalOptions,
   machine: string,
@@ -707,10 +714,15 @@ export async function createMachineRemoteConnection(
    * Whether this call may start a sleeping cloud computer: never under
    * `--no-wake`; every call of a command that does work there (its lookups
    * too, such as the lane a chat create starts in: `machineCommandWakes`);
-   * else the brain decides by the call (`machineCallStartsComputer`).
+   * else the brain decides by the call (`machineCallStartsComputer`). A
+   * terminal read or list never starts one: it follows a command already
+   * running there (`shell start --wait` polls), so a wake budget on each poll
+   * only stretched a lost link into minutes of waiting.
    */
   const wakeFor = (method: string, params: JsonObject | undefined, rules: MachineCallRules): { wake?: boolean; mayWake: boolean } => {
     if (options.machineNoWake) return { wake: false, mayWake: false };
+    // No `wake` sent: the brain answers a sleeping computer as it does any read.
+    if (isTerminalPollCall(method, params)) return { mayWake: false };
     if (options.machineCommandWakes) return { wake: true, mayWake: true };
     return { mayWake: rules.machineCallStartsComputer(method, params) };
   };
@@ -2180,6 +2192,129 @@ export async function locateChatOnOtherMachines(
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+/** A system a refused command needs. */
+type NeededSystem = "mac" | "windows" | "linux";
+
+/**
+ * The refusals that mean "this needs another OS", keyed on the services' own
+ * sentences (the code or text is all that crosses JSON-RPC). `cloudIphone`:
+ * the DAEX Cloud iPhone runs it from any machine, so it is the fallback.
+ */
+const OTHER_SYSTEM_REFUSALS: ReadonlyArray<{ pattern: RegExp; needs: readonly NeededSystem[]; cloudIphone?: true }> = [
+  // `iosSimulatorService` / `simHelperClient` off a Mac (`daex apple` on Windows or Linux).
+  {
+    pattern: /iOS Simulator control (?:is only available on|requires) macOS|Apple device control (?:is only available on|requires) macOS/i,
+    needs: ["mac"],
+    cloudIphone: true,
+  },
+  // Xcode previews, Mac apps (`daex mac-apps`), the Mac Desktop display, the Swift demo engine, Safari login import.
+  {
+    pattern: /Xcode preview setup is only available on macOS|is available on macOS only|Mac Desktop display is only available on a macOS runtime host|only runs on macOS|Safari is macOS only/i,
+    needs: ["mac"],
+  },
+  // Windows Desktop features asked of a Mac or Linux brain.
+  {
+    pattern: /Windows Desktop (?:setup|takeover) is only available on a Windows runtime host|The shared seat is a Windows Desktop feature/i,
+    needs: ["windows"],
+  },
+  // `daex screen minimize|maximize|…` on a Mac (`windowsDesktopOperations`).
+  { pattern: /`(?:ade|daex) screen [a-z-]+` needs Windows or Linux/i, needs: ["windows", "linux"] },
+  { pattern: /Linux Desktop setup is only available on a Linux runtime host/i, needs: ["linux"] },
+];
+
+/** The systems a refusal needs, or null when the message is not an OS refusal. */
+export function otherSystemRefusalOf(message: string): { needs: readonly NeededSystem[]; cloudIphone: boolean } | null {
+  const row = OTHER_SYSTEM_REFUSALS.find((entry) => entry.pattern.test(message));
+  return row ? { needs: row.needs, cloudIphone: row.cloudIphone === true } : null;
+}
+
+function neededSystemOfPlatform(platform: unknown): NeededSystem | null {
+  const value = typeof platform === "string" ? platform.trim().toLowerCase() : "";
+  if (!value) return null;
+  if (value === "darwin" || value.startsWith("mac")) return "mac";
+  if (value === "win32" || value.startsWith("win")) return "windows";
+  if (value === "linux") return "linux";
+  return null;
+}
+
+const NEEDED_SYSTEM_NOUN: Record<NeededSystem, { one: string; many: string }> = {
+  mac: { one: "Mac", many: "Macs" },
+  windows: { one: "Windows PC", many: "Windows PCs" },
+  linux: { one: "Linux computer", many: "Linux computers" },
+};
+
+/** `"<name>"` as the hint shows it; a name the shell would read differently is quoted for this shell. */
+function machineFlagValue(name: string): string {
+  return /^[\w .:@%+=,()'-]+$/.test(name) ? `"${name}"` : quoteShellArg(name, { platform: process.platform });
+}
+
+/** How long an OS refusal may wait for the machine list before it prints without it. */
+const OTHER_SYSTEM_LOOKUP_BUDGET_MS = 3_000;
+
+/**
+ * The line under a refusal that needs another OS: the person's online
+ * machines of that OS with the exact `--machine` to add, or the DAEX Cloud
+ * option when none fits. An agent told only "needs macOS" called the check
+ * unverifiable instead of using the person's other machine (ledger,
+ * 2026-12-10). Best effort: the machine list waits a few seconds at most,
+ * and a failed lookup still gets a line that says how to look. Null when the
+ * message is no OS refusal, or under DAEX MCP, whose connection reaches only
+ * this computer.
+ *
+ * `refusedOn` is the machine `--machine` named when the refusal came from it;
+ * this computer then counts too, when it runs the needed OS.
+ */
+export async function otherMachinesForRefusalHint(
+  message: string,
+  options: GlobalOptions,
+  refusedOn: string | null = null,
+  budgetMs = OTHER_SYSTEM_LOOKUP_BUDGET_MS,
+): Promise<string | null> {
+  const refusal = otherSystemRefusalOf(message);
+  if (!refusal || process.env.ADE_REMOTE_MCP_SCOPE?.trim()) return null;
+  const needs = new Set<NeededSystem>(refusal.needs);
+  const here = neededSystemOfPlatform(process.platform);
+  if (refusedOn && here && needs.has(here)) return "This machine can run this: run it again without --machine.";
+  const single: GlobalOptions = { ...options, allMachines: false, machine: null };
+  let timer: NodeJS.Timeout | null = null;
+  const deadline = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), budgetMs);
+    timer.unref?.();
+  });
+  const lookup = withMachineBrain(single, (client) => client.request("machines.list", { includeProjects: false }))
+    .then((roster) => (isRecord(roster) && roster.state === "ok" && Array.isArray(roster.machines) ? roster.machines.filter(isRecord) : null))
+    .catch(() => null);
+  let machines: JsonObject[] | null;
+  try {
+    machines = await Promise.race([lookup, deadline]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  const first = refusal.needs[0]!;
+  const noun = NEEDED_SYSTEM_NOUN[first];
+  const cloud = refusal.cloudIphone
+    ? `The ${ADE_CLOUD_NAME} iPhone runs from any machine: add --machine cloud (or \`${BRAND.CLI} devices use ios@cloud\`).`
+    : `${ADE_CLOUD_NAME} may run it: read the daex-cloud skill, then ask the person before you start one.`;
+  if (!machines) {
+    return `Another of your machines may run this: \`${BRAND.CLI} machines list --text\`, then add --machine "<name>". ${cloud}`;
+  }
+  const fits = machines.flatMap((machine) => {
+    const system = neededSystemOfPlatform(machine.platform);
+    const name = asString(machine.name) ?? asString(machine.machineKey);
+    if (machine.isThisMachine === true || machine.online !== true || !system || !needs.has(system) || !name) return [];
+    if (refusedOn && (name === refusedOn || asString(machine.machineKey) === refusedOn)) return [];
+    return [{ name, system }];
+  });
+  if (!fits.length) return `None of your machines online is a ${noun.one}. ${cloud}`;
+  const system = fits[0]!.system;
+  const kind = fits.every((fit) => fit.system === system)
+    ? NEEDED_SYSTEM_NOUN[system][fits.length > 1 ? "many" : "one"]
+    : fits.length > 1 ? "machines" : "machine";
+  const names = fits.slice(0, 3).map((fit) => `"${fit.name}"`);
+  const listed = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0];
+  return `Your ${kind} ${listed} can run this: add --machine ${machineFlagValue(fits[0]!.name)}`;
 }
 
 /**

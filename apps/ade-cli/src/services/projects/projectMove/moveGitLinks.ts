@@ -269,16 +269,53 @@ export async function relinkAbsoluteSymlinks(args: {
   return count;
 }
 
-export function listSymlinks(root: string, options: { includeDependencies?: boolean } = {}): Promise<string[]> {
-  const prune = options.includeDependencies ? [] : ["(", "-name", "node_modules", "-type", "d", ")", "-prune", "-o"];
+const SYMLINK_LIST_TIMEOUT = "SYMLINK_LIST_TIMEOUT";
+
+/** A `listSymlinks` with `timeoutMs` that ran out of time (its walk was stopped). */
+export function isSymlinkListTimeout(error: unknown): boolean {
+  return error instanceof Error && (error as Error & { code?: string }).code === SYMLINK_LIST_TIMEOUT;
+}
+
+/**
+ * Every symlink under `root`. A move calls it with no options and walks
+ * everything but dependency folders, however long that takes. A read-only
+ * check passes `prune` (folder names never descended into, in place of the
+ * default node_modules, matched below the root only) and `timeoutMs`, after which the walk is stopped and the call
+ * rejects (`isSymlinkListTimeout`) rather than answering with part of the list.
+ */
+export function listSymlinks(
+  root: string,
+  options: { includeDependencies?: boolean; prune?: readonly string[]; timeoutMs?: number } = {},
+): Promise<string[]> {
+  const pruneNames = options.prune?.length ? options.prune : options.includeDependencies ? [] : ["node_modules"];
+  const prune = pruneNames.length
+    ? ["(", ...pruneNames.flatMap((name, index) => (index === 0 ? ["-name", name] : ["-o", "-name", name])), ")", "-type", "d", "-prune", "-o"]
+    : [];
+  // Below the root only, so a project folder that is itself named `build` is still walked.
+  const depth = options.prune?.length ? ["-mindepth", "1"] : [];
   return new Promise((resolve, reject) => {
-    const child = spawn("/usr/bin/find", [root, ...prune, "-type", "l", "-print0"], {
+    const child = spawn("/usr/bin/find", [root, ...depth, ...prune, "-type", "l", "-print0"], {
       stdio: ["ignore", "pipe", "pipe"],
     });
+    let timedOut = false;
+    const timer = options.timeoutMs
+      ? setTimeout(() => {
+        timedOut = true;
+        child.kill("SIGKILL");
+      }, options.timeoutMs)
+      : null;
     const chunks: Buffer[] = [];
     child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
-    child.on("error", reject);
+    child.on("error", (error) => {
+      if (timer) clearTimeout(timer);
+      reject(error);
+    });
     child.on("close", (code) => {
+      if (timer) clearTimeout(timer);
+      if (timedOut) {
+        reject(Object.assign(new Error(`Listing links stopped after ${options.timeoutMs} ms.`), { code: SYMLINK_LIST_TIMEOUT }));
+        return;
+      }
       if (code !== 0) {
         reject(new Error(`Listing links in the copy failed (find exited ${code}).`));
         return;

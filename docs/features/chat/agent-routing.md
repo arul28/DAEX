@@ -686,7 +686,10 @@ The stale-session auto-approve branch must not be widened.
 (`readOnlyShellCommand.ts`), decides whether a shell command only reads: known
 readers, git and `gh` reads, and DAEX's own reads (`daex linear issue`, `daex prs
 show`, `daex help`, any `--help`; the `ade` alias too), joined by pipes or `&&`,
-with output only to the null device. Anything else is refused, so a wrong
+with output only to the null device. `sed` reads only with a script of
+print-only commands (`sed -n '1,50p' f`, `s///` with flags among `gpiImM`):
+`-i`, `-f`, `w`, `W`, `r`, `R`, `e` and the `w`/`e` flags of `s` are refused.
+Anything else is refused, so a wrong
 answer refuses a read rather than letting a write through. A read that names
 the data folder (`.daex`, `.ade`) is refused, and so is a recursive read that
 can walk into it without naming it: `grep -r` unless `--exclude-dir` skips both

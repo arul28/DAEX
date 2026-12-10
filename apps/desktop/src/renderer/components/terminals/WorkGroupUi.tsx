@@ -36,7 +36,7 @@ import { cn } from "../ui/cn";
 import { ContextMenu, type ContextMenuEntry } from "../ui/ContextMenu";
 import { Dialog } from "../ui/dialog";
 import { showToast } from "../app/toast/toastStore";
-import { extractError } from "../../lib/format";
+import { personErrorText } from "../../lib/format";
 
 /** Drag-and-drop payload when moving a session card into/out of a Workstream Group. */
 export const WORK_GROUP_SESSION_DND_MIME = "application/x-ade-work-group-session";
@@ -253,7 +253,7 @@ export async function assignSessionWorkGroup(
     showToast({
       tone: "error",
       title: group ? `Could not add to ${group.name}` : "Could not remove from group",
-      message: extractError(error),
+      message: personErrorText(error),
     });
     return false;
   }
@@ -284,7 +284,7 @@ async function runAcrossUniqueBindings(
     showToast({
       tone: "error",
       title: `Could not ${actionLabel}`,
-      message: extractError(firstError),
+      message: personErrorText(firstError),
     });
   }
   return total;
