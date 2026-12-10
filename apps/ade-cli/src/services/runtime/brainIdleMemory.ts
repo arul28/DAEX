@@ -74,6 +74,16 @@ const UNATTENDED_AGENT_RECHECK_MS = 15_000;
 /** `ADE_BRAIN_IDLE_MEMORY_RELEASE=0` turns stage 2 off, for a comparison run. */
 const IDLE_RELEASE_ENV = "ADE_BRAIN_IDLE_MEMORY_RELEASE";
 
+/**
+ * After a DAEX Cloud computer wakes, its links from before the sleep close
+ * (dead in the sleep), so the brain reads "nobody is connected" while the
+ * person who woke it reconnects or their queued message comes in. Its memory
+ * also comes back slowly at first: a full collection that walks the heap took
+ * 17.9 s right after a wake, and the released provider process had to start
+ * cold for that message. Both releases wait this long after a wake.
+ */
+const WAKE_HOLD_MS = 2 * 60_000;
+
 let desktopClients = 0;
 let remoteClients = 0;
 let historyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -82,6 +92,17 @@ let agentTimer: ReturnType<typeof setTimeout> | null = null;
 let latestSources: IdleMemorySources | null = null;
 let lastIdleReleaseAtMs = Number.NEGATIVE_INFINITY;
 let desktopLeftSinceIdleRelease = false;
+let wakeHoldUntilMs = 0;
+
+/** A cloud computer woke (or shows a sign of it): no idle release for {@link WAKE_HOLD_MS}. */
+export function holdIdleReleaseAfterWake(nowMs = Date.now()): void {
+  wakeHoldUntilMs = Math.max(wakeHoldUntilMs, nowMs + WAKE_HOLD_MS);
+}
+
+/** How long a release due now waits for a wake's hold; 0 when none holds. */
+function wakeHoldLeftMs(): number {
+  return Math.max(0, wakeHoldUntilMs - Date.now());
+}
 
 export type UserClientKind = "desktop" | "remote";
 
@@ -164,6 +185,11 @@ function scheduleUnattendedAgentRelease(delayMs: number): void {
   agentTimer = setTimeout(() => {
     agentTimer = null;
     if (desktopClients > 0 || remoteClients > 0 || !latestSources) return;
+    const holdMs = wakeHoldLeftMs();
+    if (holdMs > 0) {
+      scheduleUnattendedAgentRelease(holdMs);
+      return;
+    }
     const runtimes = safeList(latestSources);
     if (anySyncDeviceConnected(runtimes)) {
       scheduleUnattendedAgentRelease(UNATTENDED_AGENT_RECHECK_MS);
@@ -196,6 +222,11 @@ function scheduleIdleRelease(delayMs: number): void {
     idleTimer = null;
     if (desktopClients > 0 || remoteClients > 0 || !latestSources) return;
     if (process.env[IDLE_RELEASE_ENV]?.trim() === "0") return;
+    const holdMs = wakeHoldLeftMs();
+    if (holdMs > 0) {
+      scheduleIdleRelease(holdMs);
+      return;
+    }
     // The history goes first when both are due at once.
     if (historyTimer) {
       clearTimeout(historyTimer);

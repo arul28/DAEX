@@ -9642,7 +9642,8 @@ describe("ADE Cloud computer status (the provider's webhook and the brain's acti
   it("forwards live CPU/RAM metrics, downsampled 1h history, verdicts, and accurate runCost", async () => {
     const startSec = Math.floor((NOW - 60 * MIN) / 1000);
     // 60 minute points should be evenly downsampled to 24 points keeping first and last.
-    const cpuSeries = Array.from({ length: 60 }, (_, i) => [startSec + i * 60, 10 + i]);
+    // Agent 37's real shape: cores in use, read as a percent of `limits.cpu_cores`.
+    const cpuSeries = Array.from({ length: 60 }, (_, i) => [startSec + i * 60, ((10 + i) / 100) * 4]);
     const memSeries = Array.from({ length: 60 }, (_, i) => [startSec + i * 60, (2 + i * 0.05) * 1024 ** 3]);
     harness.net.once.push(
       { match: new RegExp(`GET ${SANDBOX}/instances/${INSTANCE}/logs`), reply: health(1, "pressure") },
@@ -9650,7 +9651,7 @@ describe("ADE Cloud computer status (the provider's webhook and the brain's acti
         match: new RegExp(`GET .*/instances/${INSTANCE}/metrics`),
         reply: harness.net.reply({
           series: {
-            cpu_percent: cpuSeries,
+            cpu_cores: cpuSeries,
             memory_bytes: memSeries,
             disk_bytes: [[startSec + 59 * 60, 12 * 1024 ** 3]],
           },

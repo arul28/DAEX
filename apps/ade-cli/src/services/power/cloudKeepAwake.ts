@@ -469,6 +469,14 @@ export type CloudKeepAwakeOptions = {
    */
   onWoke?: () => void;
   /**
+   * The first sign of a wake, before `onWoke`: a late look or a clock drift in
+   * the idle sleep's freeze (which can be only a stall), or a gap between
+   * checks. The freeze lifts only after the server confirms, which a slow
+   * first minute awake can delay; what must wait for a wake waits from here.
+   * Never throws.
+   */
+  onWakeSign?: () => void;
+  /**
    * This computer's relay link (`syncTunnelClientService.ts`): closed once
    * the idle sleep's freeze holds and nothing came, just before the ask, so
    * other devices stop reaching it directly and use the account (its queue,
@@ -644,11 +652,20 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   } | null = null;
   const freezeLimitMs = onMac ? CLOUD_MAC_IDLE_STOP_FREEZE_LIMIT_MS : CLOUD_IDLE_SLEEP_FREEZE_LIMIT_MS;
 
+  const wakeSign = (): void => {
+    try {
+      options.onWakeSign?.();
+    } catch (error) {
+      options.logger?.warn("cloud.on_wake_sign_failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+  };
+
   /**
    * A wake (or the end of an idle sleep that did not happen): a fresh stretch
    * awake with its full idle wait, and `onWoke` (messages queued meanwhile, timers).
    */
   const woke = (at: number): void => {
+    wakeSign();
     lastBusyAt = at;
     awakeSince = at;
     askedToSleep = false;
@@ -761,6 +778,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       current.awakeMs += late ? FREEZE_WATCH_MS : monoStep;
       if (late || drift > FREEZE_WAKE_DRIFT_MS) {
         options.logger?.info(late ? "cloud.idle_sleep_late_look" : "cloud.idle_sleep_clock_drift", { wallStepMs: wallStep, monoStepMs: monoStep });
+        wakeSign();
         if (!options.readSleepState) {
           endFreeze("woke");
           return;
@@ -1223,6 +1241,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       // Time spent asleep doesn't count: woken, the machine gets its full three
       // minutes. A short sleep leaves no gap, so a check after an ask counts too.
       const gapWake = lastTickAt != null && at - lastTickAt > intervalMs * SLEEP_GAP_INTERVALS;
+      if (gapWake) wakeSign();
       // While the idle sleep's freeze holds, the server said yes and the sleep
       // (on a Mac, the stop) is still coming: only a gap is a wake. It ends
       // the freeze, if its watch has not seen the wake yet.

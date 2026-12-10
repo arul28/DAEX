@@ -148,7 +148,14 @@ changing anything that depends on instance behavior
 Facts DAEX leans on: only traffic to the instance (or an exec) counts as
 activity, so the brain pings its wake URL while work runs (5-minute provider
 timer as backstop); a sleep usually keeps memory but not always; an `update`
-recreates the container (home folder stays).
+recreates the container (home folder stays). A wake is not done when the
+instance reads `running`: memory comes back as it is touched, so for about a
+minute every first touch is slow (measured 2026-12-10: a 1 GB pass took 88 s
+after a wake and 7 ms after that minute, with the provider's CPU meter near
+zero). The guest counts that wait as CPU time, so the brain's own CPU reading
+says busy; the provider's meter is `cpu_cores` (cores in use), not a percent.
+The brain holds its idle memory release and idle agent stops for two minutes
+after a wake (`brainIdleMemory.ts`).
 
 ### The DAEX Cloud Mac (behind a switch)
 
