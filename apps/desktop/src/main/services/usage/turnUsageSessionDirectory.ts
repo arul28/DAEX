@@ -90,16 +90,24 @@ export function nameSessionRows(
   options: {
     sessionInfo?: (sessionId: string) => TurnUsageSessionInfo | null;
     directory?: TurnUsageSessionDirectoryReader | null;
+    logger?: Pick<Logger, "warn"> | null;
   },
 ): AdeTurnUsageSummaryRow[] {
   const facts = ledgerSessionFacts(ledgerRows);
+  // A lookup that throws leaves its rows untitled; the list still shows.
+  const lookupFailed = (lookup: string, error: unknown): void => {
+    if (nameLookupWarnThrottle.take(lookup)) {
+      options.logger?.warn("usage.session_name_lookup_failed", { lookup, error: getErrorMessage(error) });
+    }
+  };
   const callerInfo = new Map<string, TurnUsageSessionInfo | null>();
   const fromCaller = (sessionId: string): TurnUsageSessionInfo | null => {
     if (!callerInfo.has(sessionId)) {
       let info: TurnUsageSessionInfo | null = null;
       try {
         info = options.sessionInfo ? options.sessionInfo(sessionId) : null;
-      } catch {
+      } catch (error) {
+        lookupFailed("caller", error);
         info = null;
       }
       callerInfo.set(sessionId, info);
@@ -109,7 +117,8 @@ export function nameSessionRows(
   const projectOf = (root: string | null) => {
     try {
       return options.directory?.project(root) ?? null;
-    } catch {
+    } catch (error) {
+      lookupFailed("project", error);
       return null;
     }
   };
@@ -137,7 +146,8 @@ export function nameSessionRows(
     let found: Map<string, TurnUsageSessionInfo> | null = null;
     try {
       found = options.directory?.sessions(root, [...ids]) ?? null;
-    } catch {
+    } catch (error) {
+      lookupFailed("sessions", error);
       found = null;
     }
     for (const [id, info] of found ?? []) directoryInfo.set(id, info);
@@ -184,6 +194,7 @@ const PROJECT_LIST_TTL_MS = 30_000;
 const SESSION_INFO_TTL_MS = 60_000;
 const MAX_CACHED_SESSIONS = 2_000;
 const WARN_EVERY_MS = 10 * 60_000;
+const nameLookupWarnThrottle = createPerKeyThrottle(WARN_EVERY_MS);
 /** SQLite caps bound parameters; ask in chunks well under it. */
 const QUERY_CHUNK = 200;
 

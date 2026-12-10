@@ -5968,6 +5968,7 @@ export function createUsageTrackingService({
         return row ? { title: row.title ?? null, laneId: row.lane_id ?? null } : null;
       },
       directory: dependencies?.turnUsageSessionDirectory ?? null,
+      logger,
     });
     if (summary.available && summary.groupBy === "session") summary.rows = withTurnUsageLinks(summary.rows);
     if (!summary.available || args.accountId?.trim()) return summary;

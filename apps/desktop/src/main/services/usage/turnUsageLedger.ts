@@ -1143,6 +1143,7 @@ export async function buildTurnUsageLedgerSummary(
     sessionInfo?: (sessionId: string) => TurnUsageSessionInfo | null;
     /** Every listed project's chats, for a chat from another project. */
     directory?: TurnUsageSessionDirectoryReader | null;
+    logger?: Pick<Logger, "warn"> | null;
   } = {},
 ): Promise<AdeTurnUsageLedgerSummary> {
   const sinceMs = turnUsageSummarySinceMs(args, nowMs);
