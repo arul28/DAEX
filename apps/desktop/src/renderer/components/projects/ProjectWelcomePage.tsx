@@ -21,7 +21,7 @@ import {
   Trash,
 } from "@phosphor-icons/react";
 import type { AccountProjectView } from "../../../shared/accountProject";
-import { adeCloudBinding } from "../../../shared/adeCloud/binding";
+import { adeCloudBinding, isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { HelpMenu } from "../onboarding/HelpMenu";
 import { cloneTargetFor, projectMenuSections } from "./projectMenuEntries";
 import {
@@ -68,7 +68,6 @@ import type { HomeComposerSubmitPayload } from "../home/HomeComposer";
 import { subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
 import {
   clearFirstRunPreferredProject,
-  clearHomePromptHandoff,
   FIRST_RUN_PREFERRED_PROJECT_EVENT,
   peekFirstRunPreferredProject,
   queueHomePromptHandoff,
@@ -765,6 +764,7 @@ export function ProjectWelcomePage() {
   }, []);
   const [manualSelection, setManualSelection] = useState<HomePickerSelection | null>(null);
   const [composerSubmitting, setComposerSubmitting] = useState(false);
+  const composerSubmittingRef = useRef(false);
 
   const selectedComposerTarget = useMemo<HomePickerSelection | null>(() => {
     if (manualSelection) {
@@ -857,6 +857,8 @@ export function ProjectWelcomePage() {
   }, []);
 
   const handleHomeComposerSubmit = useCallback(async (payload: HomeComposerSubmitPayload): Promise<boolean> => {
+    if (composerSubmittingRef.current) return false;
+    composerSubmittingRef.current = true;
     setRowError(null);
     setComposerSubmitting(true);
     const store = useAppStore.getState();
@@ -864,11 +866,9 @@ export function ProjectWelcomePage() {
 
     try {
       if (target.kind === "personal") {
-        const handoff = queueHomePromptHandoff({ text, modelId, files, target: { kind: "personal" } });
         try {
           if (webMode) {
             if (!workspace || !activeWebMachine) {
-              clearHomePromptHandoff(handoff.id);
               setRowError("No online computer is available for personal chats right now.");
               return false;
             }
@@ -877,33 +877,35 @@ export function ProjectWelcomePage() {
           } else {
             cancelNewTab();
           }
+          queueHomePromptHandoff({ text, modelId, files, target: { kind: "personal" } });
           navigate("/bots");
           return true;
         } catch (error) {
-          clearHomePromptHandoff(handoff.id);
           setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open personal chats.`));
           return false;
         }
       }
 
       if (target.kind === "local-folder") {
-        const handoff = queueHomePromptHandoff({
-          text,
-          modelId,
-          files,
-          target: { kind: "project", rootPath: target.rootPath },
-        });
         try {
-          openStartChatDraft(store.setWorkViewState, target.rootPath, "", null);
           if (project?.rootPath === target.rootPath) {
             cancelNewTab();
           } else {
             await switchProjectToPath(target.rootPath);
           }
+          const latest = useAppStore.getState();
+          const activeBindingKey = latest.projectBinding?.key ?? null;
+          const activeRootPath = latest.project?.rootPath ?? target.rootPath;
+          openStartChatDraft(latest.setWorkViewState, activeBindingKey ?? activeRootPath, "", null);
+          queueHomePromptHandoff({
+            text,
+            modelId,
+            files,
+            target: { kind: "project", rootPath: activeRootPath, bindingKey: activeBindingKey },
+          });
           navigate("/work");
           return true;
         } catch (error) {
-          clearHomePromptHandoff(handoff.id);
           setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open that folder.`));
           return false;
         }
@@ -912,35 +914,49 @@ export function ProjectWelcomePage() {
       // Project target: DAEX Cloud vs local/remote machine.
       const rp = target.row.rp;
       const cloudPick = target.picks.find((pick) => pick.kind === "cloud") ?? null;
-      const openOnCloud = target.group === "cloud" || (!target.isLocal && target.picks[0]?.kind === "cloud");
-
-      if (openOnCloud) {
-        const gitOriginUrl = rp.gitOriginUrl ?? rp.remote?.gitOriginUrl ?? null;
-        const accountProjectId = target.row.key;
-        const bindingKey = cloudPick?.binding.key ?? adeCloudBinding({
+      const openOnAdeCloud = async (explicitAccountProjectId?: string | null): Promise<boolean> => {
+        const originUrl = rp.gitOriginUrl ?? rp.remote?.gitOriginUrl ?? null;
+        const normalizedOrigin = normalizeGitRemoteIdentity(originUrl);
+        const accountProjectId = explicitAccountProjectId
+          ?? (target.row.kind === "account" ? target.row.key : (normalizedOrigin ? `repo:${normalizedOrigin}` : null));
+        if (!accountProjectId) return false;
+        const cloudGitOriginUrl = cloudPick?.binding.gitOriginUrl ?? originUrl;
+        const expectedBinding = adeCloudBinding({
           accountProjectId,
           displayName: target.displayName,
-          gitOriginUrl,
+          gitOriginUrl: cloudGitOriginUrl,
           iconDataUrl: target.row.iconDataUrl,
-        }).key;
-        const handoff = queueHomePromptHandoff({
+        });
+        await store.openAdeCloudProject({
+          accountProjectId,
+          displayName: target.displayName,
+          gitOriginUrl: cloudGitOriginUrl,
+          iconDataUrl: target.row.iconDataUrl,
+        });
+        const activeBinding = useAppStore.getState().projectBinding;
+        const resolvedBindingKey = isAdeCloudBinding(activeBinding) ? activeBinding.key : expectedBinding.key;
+        const resolvedAccountProjectId = isAdeCloudBinding(activeBinding) ? activeBinding.projectId : accountProjectId;
+        openStartChatDraft(useAppStore.getState().setWorkViewState, resolvedBindingKey, "", null);
+        queueHomePromptHandoff({
           text,
           modelId,
           files,
-          target: { kind: "project", accountProjectId, bindingKey },
+          target: {
+            kind: "project",
+            accountProjectId: resolvedAccountProjectId,
+            bindingKey: resolvedBindingKey,
+          },
         });
+        navigate("/work");
+        return true;
+      };
+
+      if (target.group === "cloud") {
         try {
-          openStartChatDraft(store.setWorkViewState, bindingKey, "", null);
-          await store.openAdeCloudProject({
-            accountProjectId,
-            displayName: target.displayName,
-            gitOriginUrl: cloudPick?.binding.gitOriginUrl ?? gitOriginUrl,
-            iconDataUrl: target.row.iconDataUrl,
-          });
-          navigate("/work");
-          return true;
+          if (await openOnAdeCloud(target.row.key)) return true;
+          setRowError(`${BRAND.NAME} couldn't open ${target.displayName} on ${BRAND.CLOUD_NAME}.`);
+          return false;
         } catch (error) {
-          clearHomePromptHandoff(handoff.id);
           setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open ${target.displayName} on ${BRAND.CLOUD_NAME}.`));
           return false;
         }
@@ -951,20 +967,37 @@ export function ProjectWelcomePage() {
         const remoteBinding = remoteBindingFromRecent(rp);
         const targetId = rp.remote.targetId;
         const projectId = rp.remote.projectId;
-        const bindingKey = remoteBinding?.key ?? null;
-        const handoff = queueHomePromptHandoff({
-          text,
-          modelId,
-          files,
-          target: {
-            kind: "project",
-            rootPath: rp.rootPath || null,
-            bindingKey,
-            accountProjectId: target.row.kind === "account" ? target.row.key : null,
-          },
-        });
+        const fallbackBindingKey = remoteBinding?.key ?? null;
+        const fallbackToCloud = async (failureMessage: string): Promise<boolean> => {
+          try {
+            if (await openOnAdeCloud()) return true;
+          } catch (cloudError) {
+            setRowError(plainErrorText(cloudError, failureMessage));
+            return false;
+          }
+          setRowError(failureMessage);
+          return false;
+        };
+        const finishRemoteOpen = (): boolean => {
+          const latest = useAppStore.getState();
+          const activeBindingKey = latest.projectBinding?.key ?? fallbackBindingKey;
+          const activeRootPath = latest.project?.rootPath ?? (rp.rootPath || null);
+          if (activeBindingKey) openStartChatDraft(latest.setWorkViewState, activeBindingKey, "", null);
+          queueHomePromptHandoff({
+            text,
+            modelId,
+            files,
+            target: {
+              kind: "project",
+              rootPath: activeRootPath,
+              bindingKey: activeBindingKey,
+              accountProjectId: target.row.kind === "account" ? target.row.key : null,
+            },
+          });
+          navigate("/work");
+          return true;
+        };
         try {
-          if (bindingKey) openStartChatDraft(store.setWorkViewState, bindingKey, "", null);
           if (webMode && workspace) {
             const machineKey = targetId.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX)
               ? targetId.slice(ACCOUNT_MACHINE_TARGET_PREFIX.length)
@@ -975,77 +1008,55 @@ export function ProjectWelcomePage() {
             if (machine) {
               const connectedTargetId = await workspace.connectMachineEntry(machine);
               await workspace.adapter.openProject(connectedTargetId, projectId);
-              const activeKey = useAppStore.getState().projectBinding?.key ?? bindingKey;
-              if (activeKey) openStartChatDraft(useAppStore.getState().setWorkViewState, activeKey, "", null);
-              navigate("/work");
-              return true;
+              return finishRemoteOpen();
             }
-            if (openNoMachineTab(rp)) {
-              navigate("/work");
-              return true;
-            }
-            clearHomePromptHandoff(handoff.id);
-            setRowError("No computer with this project is online.");
-            return false;
+            return await fallbackToCloud("No computer with this project is online.");
           }
           if (targetId.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX)) {
-            if (openNoMachineTab(rp)) {
-              navigate("/work");
-              return true;
-            }
-            clearHomePromptHandoff(handoff.id);
-            setRowError("No computer with this project is online.");
-            return false;
+            return await fallbackToCloud("No computer with this project is online.");
           }
           await switchRemoteProject(targetId, projectId);
-          const activeKey = useAppStore.getState().projectBinding?.key ?? bindingKey;
-          if (activeKey) openStartChatDraft(useAppStore.getState().setWorkViewState, activeKey, "", null);
-          navigate("/work");
-          return true;
+          return finishRemoteOpen();
         } catch (error) {
-          if (openNoMachineTab(rp)) {
-            navigate("/work");
-            return true;
-          }
-          clearHomePromptHandoff(handoff.id);
-          setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open ${target.displayName}.`));
-          return false;
+          return await fallbackToCloud(plainErrorText(error, `${BRAND.NAME} couldn't open ${target.displayName}.`));
         }
       }
 
       // Local project on this computer.
-      const handoff = queueHomePromptHandoff({
-        text,
-        modelId,
-        files,
-        target: {
-          kind: "project",
-          rootPath: rp.rootPath,
-          accountProjectId: target.row.kind === "account" ? target.row.key : null,
-        },
-      });
       try {
-        openStartChatDraft(store.setWorkViewState, rp.rootPath, "", null);
         if (project?.rootPath === rp.rootPath) {
           cancelNewTab();
         } else {
           await switchProjectToPath(rp.rootPath);
         }
+        const latest = useAppStore.getState();
+        const activeBindingKey = latest.projectBinding?.key ?? null;
+        const activeRootPath = latest.project?.rootPath ?? rp.rootPath;
+        openStartChatDraft(latest.setWorkViewState, activeBindingKey ?? activeRootPath, "", null);
+        queueHomePromptHandoff({
+          text,
+          modelId,
+          files,
+          target: {
+            kind: "project",
+            rootPath: activeRootPath,
+            bindingKey: activeBindingKey,
+          },
+        });
         navigate("/work");
         return true;
       } catch (error) {
-        clearHomePromptHandoff(handoff.id);
         setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open ${target.displayName}.`));
         return false;
       }
     } finally {
+      composerSubmittingRef.current = false;
       setComposerSubmitting(false);
     }
   }, [
     activeWebMachine,
     cancelNewTab,
     navigate,
-    openNoMachineTab,
     project?.rootPath,
     switchProjectToPath,
     switchRemoteProject,

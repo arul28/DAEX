@@ -109,6 +109,7 @@ export default function HomeComposer({
   const [pickedModelId, setPickedModelId] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const sendInFlightRef = useRef(false);
 
   const isCloudTarget = selected?.kind === "project" && selected.group === "cloud";
   const cloudAccount = useCloudAccount(!webMode || isCloudTarget);
@@ -190,24 +191,29 @@ export default function HomeComposer({
   const hasContent = draft.trim().length > 0 || files.length > 0;
 
   const triggerSend = useCallback(async () => {
-    if (submitting || !hasContent) return;
+    if (sendInFlightRef.current || submitting || !hasContent) return;
     // 0 projects selected when user hits Enter: open the Project Picker popover cleanly, keeping draft intact.
     if (!selected) {
       setProjectMenuOpen(true);
       return;
     }
-    const text = draft;
-    const attachedFiles = files;
-    const ok = await onSubmit({
-      text,
-      modelId: effectiveModelId || null,
-      files: attachedFiles,
-      target: selected,
-    });
-    if (ok) {
-      if (effectiveModelId) recordRecent(effectiveModelId);
-      setDraft("");
-      setFiles([]);
+    sendInFlightRef.current = true;
+    try {
+      const text = draft;
+      const attachedFiles = files;
+      const ok = await onSubmit({
+        text,
+        modelId: effectiveModelId || null,
+        files: attachedFiles,
+        target: selected,
+      });
+      if (ok) {
+        if (effectiveModelId) recordRecent(effectiveModelId);
+        setDraft("");
+        setFiles([]);
+      }
+    } finally {
+      sendInFlightRef.current = false;
     }
   }, [draft, effectiveModelId, files, hasContent, onSubmit, recordRecent, selected, submitting]);
 

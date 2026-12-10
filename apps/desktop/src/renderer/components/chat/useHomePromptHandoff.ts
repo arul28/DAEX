@@ -4,7 +4,25 @@ import {
   HOME_PROMPT_HANDOFF_EVENT,
   matchesHomePromptProjectTarget,
   type HomePromptHandoff,
+  type HomePromptHandoffTarget,
 } from "../../lib/homePromptHandoff";
+
+function matchesCurrentDestination(
+  target: HomePromptHandoffTarget,
+  scope: {
+    isPersonal: boolean;
+    projectRoot: string | null;
+    bindingKey: string | null;
+    accountProjectId: string | null;
+  },
+): boolean {
+  if (scope.isPersonal) return target.kind === "personal";
+  return matchesHomePromptProjectTarget(target, {
+    rootPath: scope.projectRoot,
+    bindingKey: scope.bindingKey,
+    accountProjectId: scope.accountProjectId,
+  });
+}
 
 /**
  * Claims and submits a prompt handed off from the Home composer once the
@@ -25,9 +43,9 @@ export function useHomePromptHandoff(args: {
   isSendBlockedExempt: (text: string) => boolean;
   busy: boolean;
   attachmentTransferPending: boolean;
-  applyModel: (modelId: string) => void;
+  applyModel: (modelId: string) => boolean | "pending";
   applyDraft: (text: string) => void;
-  attachFiles: (files: readonly File[]) => void;
+  attachFiles: (files: readonly File[]) => Promise<boolean>;
   focusComposer: () => void;
   submit: () => void;
 }): void {
@@ -35,7 +53,15 @@ export function useHomePromptHandoff(args: {
   argsRef.current = args;
 
   const [eventTick, setEventTick] = useState(0);
-  const [pendingSubmitText, setPendingSubmitText] = useState<string | null>(null);
+  const [pendingSubmit, setPendingSubmit] = useState<{
+    text: string;
+    target: HomePromptHandoffTarget;
+  } | null>(null);
+  const stagingEpochRef = useRef(0);
+
+  useEffect(() => () => {
+    stagingEpochRef.current += 1;
+  }, []);
 
   useEffect(() => {
     if (!args.enabled) return undefined;
@@ -48,26 +74,49 @@ export function useHomePromptHandoff(args: {
     const current = argsRef.current;
     if (!current.enabled || !current.ready) return;
 
-    const handoff: HomePromptHandoff | null = claimHomePromptHandoff((candidate) => {
-      if (current.isPersonal) return candidate.target.kind === "personal";
-      return matchesHomePromptProjectTarget(candidate.target, {
-        rootPath: current.projectRoot,
-        bindingKey: current.bindingKey,
-        accountProjectId: current.accountProjectId,
-      });
-    });
+    const handoff: HomePromptHandoff | null = claimHomePromptHandoff((candidate) =>
+      matchesCurrentDestination(candidate.target, current),
+    );
     if (!handoff) return;
 
-    if (handoff.modelId) current.applyModel(handoff.modelId);
+    const modelResult = handoff.modelId ? current.applyModel(handoff.modelId) : true;
     if (handoff.text) current.applyDraft(handoff.text);
-    if (handoff.files.length > 0) current.attachFiles(handoff.files);
 
-    if (current.sendBlockedReason != null && !current.isSendBlockedExempt(handoff.text)) {
+    const canAutoSubmit = modelResult === true
+      && (current.sendBlockedReason == null || current.isSendBlockedExempt(handoff.text));
+
+    if (handoff.files.length > 0) {
+      const epoch = ++stagingEpochRef.current;
+      void current.attachFiles(handoff.files)
+        .then((staged) => {
+          if (stagingEpochRef.current !== epoch) return;
+          const latest = argsRef.current;
+          if (!latest.enabled || !matchesCurrentDestination(handoff.target, latest)) return;
+          if (
+            !staged
+            || !canAutoSubmit
+            || (latest.sendBlockedReason != null && !latest.isSendBlockedExempt(handoff.text))
+          ) {
+            latest.focusComposer();
+            return;
+          }
+          setPendingSubmit({ text: handoff.text, target: handoff.target });
+        })
+        .catch(() => {
+          if (stagingEpochRef.current !== epoch) return;
+          const latest = argsRef.current;
+          if (!latest.enabled || !matchesCurrentDestination(handoff.target, latest)) return;
+          latest.focusComposer();
+        });
+      return;
+    }
+
+    if (!canAutoSubmit) {
       current.focusComposer();
       return;
     }
 
-    setPendingSubmitText(handoff.text);
+    setPendingSubmit({ text: handoff.text, target: handoff.target });
   }, [
     args.enabled,
     args.ready,
@@ -79,22 +128,33 @@ export function useHomePromptHandoff(args: {
   ]);
 
   useEffect(() => {
-    if (pendingSubmitText == null) return undefined;
-    if (!args.ready || args.busy || args.attachmentTransferPending) return undefined;
-    if (args.sendBlockedReason != null && !argsRef.current.isSendBlockedExempt(pendingSubmitText)) {
-      setPendingSubmitText(null);
-      argsRef.current.focusComposer();
+    if (pendingSubmit == null) return undefined;
+    const current = argsRef.current;
+    if (!matchesCurrentDestination(pendingSubmit.target, current)) {
+      setPendingSubmit(null);
       return undefined;
     }
-    const textToSend = pendingSubmitText;
+    if (!args.enabled || !args.ready || args.busy || args.attachmentTransferPending) return undefined;
+    if (args.sendBlockedReason != null && !current.isSendBlockedExempt(pendingSubmit.text)) {
+      setPendingSubmit(null);
+      current.focusComposer();
+      return undefined;
+    }
+    const { text: textToSend, target } = pendingSubmit;
     // Wait two frames so React commits the applied model + draft before submit reads them.
     let frameA = 0;
     let frameB = 0;
     frameA = requestAnimationFrame(() => {
       frameB = requestAnimationFrame(() => {
-        setPendingSubmitText(null);
         const latest = argsRef.current;
-        if (!latest.enabled || !latest.ready || latest.busy || latest.attachmentTransferPending) return;
+        if (!matchesCurrentDestination(target, latest)) {
+          setPendingSubmit(null);
+          return;
+        }
+        if (!latest.enabled || !latest.ready || latest.busy || latest.attachmentTransferPending) {
+          return;
+        }
+        setPendingSubmit(null);
         if (latest.sendBlockedReason != null && !latest.isSendBlockedExempt(textToSend)) {
           latest.focusComposer();
           return;
@@ -106,5 +166,16 @@ export function useHomePromptHandoff(args: {
       cancelAnimationFrame(frameA);
       cancelAnimationFrame(frameB);
     };
-  }, [pendingSubmitText, args.ready, args.busy, args.attachmentTransferPending, args.sendBlockedReason]);
+  }, [
+    pendingSubmit,
+    args.enabled,
+    args.ready,
+    args.busy,
+    args.attachmentTransferPending,
+    args.sendBlockedReason,
+    args.isPersonal,
+    args.projectRoot,
+    args.bindingKey,
+    args.accountProjectId,
+  ]);
 }

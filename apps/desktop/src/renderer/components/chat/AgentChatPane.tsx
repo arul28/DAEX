@@ -24078,17 +24078,20 @@ export function AgentChatPane({
     busy: busy || projectTransitionBlocksChat || chatSelectionTransitioning,
     attachmentTransferPending: draftAttachmentTransferPending,
     applyModel: (nextModelId) => {
-      if (nextModelId && nextModelId !== modelId) personModelChangeRef.current?.(nextModelId);
+      if (!nextModelId || nextModelId === modelId) return true;
+      const pick = latestPickHandlersRef.current.picker;
+      if (pick) return pick(nextModelId);
+      return personModelChangeRef.current?.(nextModelId) ?? false;
     },
     applyDraft: (text) => {
       setDraft(text);
       rememberDraftText(draftsPerSessionRef.current, companionStateKey, text);
     },
-    attachFiles: (incomingFiles) => {
-      if (incomingFiles.length === 0) return;
-      const transfer = new DataTransfer();
-      for (const file of incomingFiles) transfer.items.add(file);
-      chatPaneDropTargetRef.current?.handle(transfer);
+    attachFiles: async (incomingFiles) => {
+      if (incomingFiles.length === 0) return true;
+      const dropTarget = chatPaneDropTargetRef.current;
+      if (!dropTarget?.attachFiles) return false;
+      return dropTarget.attachFiles(incomingFiles);
     },
     focusComposer: () => setComposerFocusRequest((current) => current + 1),
     submit: () => {

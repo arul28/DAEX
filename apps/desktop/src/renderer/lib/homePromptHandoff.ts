@@ -85,9 +85,18 @@ export function matchesHomePromptProjectTarget(
   },
 ): boolean {
   if (target.kind !== "project") return false;
-  if (target.bindingKey && scope.bindingKey && target.bindingKey === scope.bindingKey) return true;
-  if (target.accountProjectId && scope.accountProjectId && target.accountProjectId === scope.accountProjectId) return true;
-  if (target.rootPath && scope.rootPath && arePathsEqual(target.rootPath, scope.rootPath)) return true;
+  // Pin to the exact binding when named, so a parked DAEX Cloud tab for the
+  // same account project can never claim a local or remote machine send.
+  if (target.bindingKey) {
+    return Boolean(scope.bindingKey && target.bindingKey === scope.bindingKey);
+  }
+  if (target.rootPath) {
+    if (scope.accountProjectId) return false;
+    return Boolean(scope.rootPath && arePathsEqual(target.rootPath, scope.rootPath));
+  }
+  if (target.accountProjectId) {
+    return Boolean(scope.accountProjectId && target.accountProjectId === scope.accountProjectId);
+  }
   return false;
 }
 

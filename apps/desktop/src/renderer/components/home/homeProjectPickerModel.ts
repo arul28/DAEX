@@ -81,7 +81,7 @@ export function homeProjectPicksFor(row: HomeProjectRow): QuickPromptProjectPick
   return picks;
 }
 
-function isReachableMachineRow(row: HomeProjectRow, webMode: boolean): { isMachine: boolean; isLocal: boolean; place: string | null; online: boolean } {
+function isReachableMachineRow(row: HomeProjectRow): { isMachine: boolean; isLocal: boolean; place: string | null; online: boolean } {
   const { rp, group } = row;
   if (rp.kind !== "remote" || !rp.remote) {
     return { isMachine: rp.exists !== false, isLocal: true, place: null, online: rp.exists !== false };
@@ -100,23 +100,21 @@ function isReachableMachineRow(row: HomeProjectRow, webMode: boolean): { isMachi
       online: true,
     };
   }
-  // An account project whose copies are all offline opens on DAEX Cloud.
+  // An account project whose copies are all offline opens on DAEX Cloud when it has a git origin.
   const gitOriginUrl = rp.gitOriginUrl ?? rp.remote.gitOriginUrl ?? null;
   if (row.kind === "account" && gitOriginUrl) {
     return { isMachine: false, isLocal: false, place: BRAND.CLOUD_NAME, online: true };
   }
-  // On Desktop, keep offline non-account remote folders if they have a saved connection target.
-  if (!webMode && !targetId.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX)) {
-    return { isMachine: true, isLocal: false, place: rp.remote.runtimeName || null, online: false };
-  }
-  return { isMachine: false, isLocal: false, place: BRAND.CLOUD_NAME, online: false };
+  // Any other saved remote machine folder without a Cloud repository stays in
+  // the machine section (marked offline) instead of being misclassified as Cloud.
+  return { isMachine: true, isLocal: false, place: rp.remote.runtimeName || null, online: false };
 }
 
 export function buildHomeProjectPickerGroups(args: {
   list: HomeProjectList;
   webMode: boolean;
 }): HomeProjectPickerGroups {
-  const { list, webMode } = args;
+  const { list } = args;
   const rows: HomeProjectRow[] = [
     ...list.accountRows,
     ...list.localGroups.flatMap((group) => group.rows),
@@ -137,7 +135,7 @@ export function buildHomeProjectPickerGroups(args: {
     // Skip rows with no way to open (neither local, reachable remote, nor cloud).
     if (picks.length === 0 && !(row.kind === "account" && gitOriginUrl)) continue;
 
-    const classification = isReachableMachineRow(row, webMode);
+    const classification = isReachableMachineRow(row);
     const item: HomePickerProjectItem = {
       kind: "project",
       id,

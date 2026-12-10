@@ -120,6 +120,15 @@ describe("home layout migration and chat-first routing contracts", () => {
     expect(canShowNoProjectOption({ webMode: false, hasOnlineWebMachine: false })).toBe(true);
 
     const localRow = makeProjectRow({ key: "p1", name: "Alpha", kind: "local", rootPath: "/Users/dev/alpha" });
+    const offlineMachineRow = makeProjectRow({
+      key: "p2",
+      name: "OfflineWorkstation",
+      kind: "local",
+      rootPath: "/Users/dev/offline",
+      remoteTargetId: "target-workstation",
+      reachable: false,
+      gitOriginUrl: null,
+    });
     const cloudRow = makeProjectRow({
       key: "acct-1",
       name: "CloudRepo",
@@ -133,13 +142,13 @@ describe("home layout migration and chat-first routing contracts", () => {
       list: {
         accountRows: [cloudRow],
         hiddenRows: [],
-        localGroups: [{ key: "local:this", label: null, computerName: "This computer", rows: [localRow] }],
+        localGroups: [{ key: "local:this", label: null, computerName: "This computer", rows: [localRow, offlineMachineRow] }],
         accountCount: 1,
       },
-      webMode: false,
+      webMode: true,
     });
-    expect(groups.machineItems).toHaveLength(1);
-    expect(groups.cloudItems).toHaveLength(1);
+    expect(groups.machineItems.map((item) => item.displayName)).toEqual(["Alpha", "OfflineWorkstation"]);
+    expect(groups.cloudItems.map((item) => item.displayName)).toEqual(["CloudRepo"]);
     expect(defaultHomePickerSelection({ allProjectItems: groups.allProjectItems, preferredRootPath: "/Users/dev/alpha" })?.id)
       .toBe("local:p1");
 
@@ -147,12 +156,19 @@ describe("home layout migration and chat-first routing contracts", () => {
     queueHomePromptHandoff({
       text: "Fix flaky CI",
       modelId: "opencode/opencode/big-pickle",
-      target: { kind: "project", rootPath: "C:\\Repo\\Alpha" },
+      target: { kind: "project", rootPath: "C:\\Repo\\Alpha", bindingKey: "local:C:\\Repo\\Alpha" },
     });
-    // Personal pane must not claim a project handoff; matching project claims exactly once.
+    // Personal pane and parked Cloud tabs must not claim a locally pinned handoff; exact binding claims once.
     expect(claimHomePromptHandoff((h) => h.target.kind === "personal")).toBeNull();
+    expect(claimHomePromptHandoff((h) =>
+      matchesHomePromptProjectTarget(h.target, {
+        rootPath: "remote:acct-1",
+        bindingKey: "remote:__ade_cloud__:acct-1",
+        accountProjectId: "acct-1",
+      }),
+    )).toBeNull();
     const claimed = claimHomePromptHandoff((h) =>
-      matchesHomePromptProjectTarget(h.target, { rootPath: "c:/repo/alpha" }),
+      matchesHomePromptProjectTarget(h.target, { rootPath: "c:/repo/alpha", bindingKey: "local:C:\\Repo\\Alpha" }),
     );
     expect(claimed?.text).toBe("Fix flaky CI");
     expect(claimHomePromptHandoff(() => true)).toBeNull();

@@ -128,7 +128,7 @@ export function FirstRunStep({ step, steps }: { step: FirstRunStepId; steps: Fir
           <FirstRunSetup
             skipAgents={steps.skipAgents}
             onDone={steps.finish}
-            onSkip={steps.skip}
+            onSkip={() => steps.finish({ rootPaths: [] })}
           />
         ) : null}
       </Suspense>
