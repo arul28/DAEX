@@ -783,12 +783,18 @@ describe("createAgentChatService", () => {
       await flushAllQueuedTranscriptWrites();
       installRealTranscriptParser();
 
+      first.sessionService.end({ sessionId: session.id, status: "detached" });
       const after: AgentChatEventEnvelope[] = [];
       const restarted = createService({
         laneService: first.laneService,
         sessionService: first.sessionService,
         onEvent: (event: AgentChatEventEnvelope) => after.push(event),
       }).service;
+      // Still "Needs you" after the restart, and after a second one: the card
+      // waits on the person until they answer it.
+      await restarted.getChatTranscript({ sessionId: session.id });
+      await expect(restarted.getSessionSummary(session.id)).resolves.toMatchObject({ awaitingInput: true });
+      expect(readPersistedChatState(session.id).awaitingInput).toBe(true);
       await restarted.respondToInput({
         sessionId: session.id,
         itemId: card.event.itemId,
@@ -805,6 +811,8 @@ describe("createAgentChatService", () => {
         event: expect.objectContaining({ type: "pending_input_resolved", itemId: card.event.itemId, resolution: "accepted" }),
       }));
       expect(after.filter((event) => event.event.type === "system_notice")).toEqual([]);
+      // Answered: the chat no longer waits on the person.
+      await expect(restarted.getSessionSummary(session.id)).resolves.not.toMatchObject({ awaitingInput: true });
       restarted.forceDisposeAll();
       first.service.forceDisposeAll();
     });

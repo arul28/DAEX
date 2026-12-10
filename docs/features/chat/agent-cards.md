@@ -269,7 +269,10 @@ tools pane when the chat is on Work, otherwise in the system browser.
   message.
 - **A turn that waited on the person is not "Interrupted".** Restart recovery
   closes it as `completed` with `done.waitedOnPerson` (no chime) and writes no
-  restart notice.
+  restart notice. The chat stays "Needs you" across any number of restarts:
+  persists keep `awaitingInput` while `awaitingInputAtLoad` is set, and that
+  clears when the card is answered or closed, the chat is settled, or a new
+  turn starts.
 
 ## Turn health
 

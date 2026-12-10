@@ -6900,9 +6900,11 @@ type ManagedChatSession = {
   idleSinceBeforeRestartRecovery?: string | null;
   /**
    * `awaitingInput` as the chat's state file said when this process loaded
-   * the chat. Any persist with no runtime drops the flag, so recovery reads
-   * this, not the file, on every path (startup sweep, stale-row sweep, turn
-   * start), and never resumes past an open question.
+   * the chat: a card a restart left open. Recovery reads this on every path
+   * (startup sweep, stale-row sweep, turn start), and never resumes past an
+   * open question. Persists keep `awaitingInput` while it is set. It clears
+   * when the card is answered or closed, the chat is settled, or a new turn
+   * starts (the card is then stale).
    */
   awaitingInputAtLoad?: boolean;
   /**
@@ -26100,7 +26102,10 @@ export function createAgentChatService(args: {
         ? { lastLaneDirectiveKey: managed.lastLaneDirectiveKey }
         : prevPersisted?.lastLaneDirectiveKey ? { lastLaneDirectiveKey: prevPersisted.lastLaneDirectiveKey } : {}),
       manuallyNamed: Boolean(managed.manuallyNamed) || sessionService.get(managed.session.id)?.manuallyNamed === true,
-      ...(hasLivePendingInput(managed) ? { awaitingInput: true } : {}),
+      // A card a restart left open still waits on the person (its answer goes
+      // on as a message), so the chat stays "Needs you" across any number of
+      // restarts or cloud sleeps until the card is answered or closed.
+      ...(hasLivePendingInput(managed) || managed.awaitingInputAtLoad === true ? { awaitingInput: true } : {}),
       ...(managed.session.requestedCwd != null && String(managed.session.requestedCwd).trim().length
         ? { requestedCwd: String(managed.session.requestedCwd).trim() }
         : {}),
@@ -32477,6 +32482,12 @@ export function createAgentChatService(args: {
       || normalizedEvent.type === "error"
     ) {
       managed.lastActivitySignature = null;
+    }
+
+    // A new turn moves the chat past a card a restart left open: that card is
+    // stale now (`pendingInputIsLatestWork`), so the chat no longer waits on it.
+    if (normalizedEvent.type === "status" && normalizedEvent.turnStatus === "started") {
+      managed.awaitingInputAtLoad = false;
     }
 
     if (normalizedEvent.type === "done") {
@@ -92283,6 +92294,7 @@ export function createAgentChatService(args: {
       if (persisted?.awaitingInput === true) {
         rememberPendingItem(await latestPendingInputItemIdForSession(sessionId, managed));
       }
+      managed.awaitingInputAtLoad = false;
 
       if (runtime) {
         try {
@@ -92415,6 +92427,7 @@ export function createAgentChatService(args: {
     decision: AgentChatApprovalDecision,
     message = "That request is no longer active.",
   ): void => {
+    managed.awaitingInputAtLoad = false;
     emitPendingInputResolved(managed, {
       itemId,
       decision: decision === "accept" || decision === "accept_for_session" ? "cancel" : decision,
