@@ -2248,6 +2248,8 @@ ipcRenderer.on(IPC.appNavigationFailed, (_event: Electron.IpcRendererEvent, payl
 const projectBindingChangedCallbacks = new Set<
   (binding: OpenProjectBinding | null) => void
 >();
+/** Internal listeners that react to every `currentProjectBinding` mutation, including unpublished transitions. */
+const projectBindingMutatedCallbacks = new Set<() => void>();
 
 /**
  * How long a read that must reach its own machine waits out a project switch.
@@ -2362,6 +2364,18 @@ function rememberProjectBinding(
   }
   if (binding) {
     ensureRemoteRuntimeEventPump();
+  }
+  if (previousKey !== nextKey) {
+    for (const callback of [...projectBindingMutatedCallbacks]) {
+      try {
+        callback();
+      } catch (error) {
+        console.warn(
+          "[preload] internal project binding listener failed",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
   }
   if (options.publish !== false) publishProjectBindingChange();
 }
@@ -5759,10 +5773,10 @@ function subscribePinnedBuiltInBrowserEvents<T>(
       });
   };
   const onBindingChanged = () => reconcile();
-  projectBindingChangedCallbacks.add(onBindingChanged);
+  projectBindingMutatedCallbacks.add(onBindingChanged);
   reconcile();
   return () => {
-    projectBindingChangedCallbacks.delete(onBindingChanged);
+    projectBindingMutatedCallbacks.delete(onBindingChanged);
     removeCurrent?.();
     removeCurrent = null;
     mode = null;

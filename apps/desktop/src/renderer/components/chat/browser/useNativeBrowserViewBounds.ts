@@ -614,18 +614,21 @@ export function useNativeBrowserViewBounds({
       cancelHideAfterPaint();
       // Wait for React to commit the underlay <img> and for the compositor to
       // paint it before hiding the native WebContentsView, preventing a 1–2
-      // frame dark flash.
+      // frame dark flash. Start `pumpDragBounds` only after this hide lands so
+      // drag ticks never send `visible: false` ahead of the underlay paint.
       hideAfterPaintFrame1 = window.requestAnimationFrame(() => {
         hideAfterPaintFrame1 = null;
         hideAfterPaintFrame2 = window.requestAnimationFrame(() => {
           hideAfterPaintFrame2 = null;
           if (!browserInputSuppressedRef.current) return;
           reportBounds(false);
+          pumpDragBounds();
         });
       });
     };
     const suppressInput = () => {
       cancelRestoreFrame();
+      cancelDragFrame();
       browserViewSuppressionCountRef.current += 1;
       browserInputSuppressedRef.current = true;
       // Warm frame: wait for underlay paint, then hide. Cold: wait for capture
@@ -639,7 +642,6 @@ export function useNativeBrowserViewBounds({
           hideAfterUnderlayPaints();
         });
       }
-      pumpDragBounds();
     };
     const restoreInput = () => {
       browserViewSuppressionCountRef.current = Math.max(0, browserViewSuppressionCountRef.current - 1);
