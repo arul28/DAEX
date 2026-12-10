@@ -43,6 +43,7 @@ const STAGING_DIR_NAME = "staging";
 const STATE_LOCK_FILENAME = ".state.lock";
 const STATE_LOCK_REAP_PREFIX = ".state.lock.reap-";
 const STATE_LOCK_MAX_REAP_GENERATIONS = 8;
+const PROCESS_REAP_NONCE = crypto.randomBytes(8).toString("hex");
 const STATE_LOCK_EMPTY_STALE_MS = 2_000;
 const STATE_LOCK_TIMEOUT_MS = 5_000;
 const STATE_LOCK_POLL_WAITS_MS = [2, 5, 10, 20, 35, 50] as const;
@@ -140,7 +141,7 @@ function tryReapStaleLock(componentDir: string, lockPath: string, currentRealMs:
     try {
       reapFd = fs.openSync(guardPath, "wx", 0o600);
       createdGuard = true;
-      fs.writeFileSync(reapFd, `${process.pid}\n${currentRealMs}\n`, "utf8");
+      fs.writeFileSync(reapFd, `${process.pid}\n${currentRealMs}\n${PROCESS_REAP_NONCE}\n`, "utf8");
       fs.closeSync(reapFd);
       reapFd = null;
       acquiredGuard = true;
@@ -164,9 +165,22 @@ function tryReapStaleLock(componentDir: string, lockPath: string, currentRealMs:
       if (errorCodeOf(error) !== "EEXIST") {
         return false;
       }
-      // Guard already exists: only advance to `gen + 1` if `gen`'s sole owner
-      // is confirmed dead (ESRCH) or abandoned empty — never unlink `guardPath`.
+      // Guard already exists:
+      // - If this exact process already owns this `(contentDigest, gen)` guard
+      //   (e.g. a previous unlink hit a transient Windows file lock), safely
+      //   reuse our own guard to retry unlinking `.state.lock` with zero overlap.
+      // - Otherwise only advance to `gen + 1` if `gen`'s sole owner is confirmed
+      //   dead (ESRCH) or abandoned empty — never unlink `guardPath`.
       const guardCheck = inspectStaleLock(guardPath, Date.now());
+      if (
+        !guardCheck.stale
+        && typeof guardCheck.content === "string"
+        && guardCheck.content.startsWith(`${process.pid}\n`)
+        && guardCheck.content.includes(`\n${PROCESS_REAP_NONCE}\n`)
+      ) {
+        acquiredGuard = true;
+        break;
+      }
       if (!guardCheck.stale) {
         return false;
       }
