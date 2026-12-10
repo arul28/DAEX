@@ -8,9 +8,31 @@ disable-model-invocation: true
 
 DAEX was called ADE: the MCP tool `daex` was named `ade` (that name still runs), and old `ade-*` prompt names still open.
 
-DAEX runs on the person's own machines. You reach them through one URL. Each
-tool call is one short HTTP request, and every tool is also a `daex` command,
-so `["<command>","--help"]` through the `daex` tool explains any of them.
+## What DAEX is
+
+DAEX is a local-first development environment running on the person's own
+computers (Mac, Windows, Linux, and optional DAEX Cloud machines), all reached
+through one MCP URL:
+
+- **Machines** (`machines_list`): computers signed in to the person's DAEX
+  account. Every computer runs its own local repos, coding agents, simulators,
+  and terminals.
+- **Projects** (`projects_list`): git repositories open on a machine. The same
+  repo across machines shares one portable `accountProjectId` (`ap_…`).
+- **Lanes** (`lanes_list`, `lanes_create`): isolated git worktrees on their own
+  branches inside a project so multiple coding tasks run in parallel without
+  stepping on each other.
+- **Chats** (`chat_start`, `chat_send`, `chat_read`, `chat_status`, `follow`,
+  `events_poll`): real coding agents (Claude Code, Codex, Cursor, OpenCode,
+  etc.) working inside a lane. They edit code, run tests, drive simulators or
+  browsers, open PRs, and file visual proof.
+- **Scouts** (`bots_list`, `bots_ask`): permanent account-wide helpers the
+  person configured in DAEX (separate from lane chats).
+- **Inbox** (`inbox`, `chat_respond`): approvals, questions, or secret cards a
+  chat is waiting on.
+
+Use **typed tools** whenever one fits; use the `daex` tool for every other CLI
+command (`["<command>","--help"]` explains any command).
 
 A script or bot sends its own `User-Agent` (e.g. `my-bot/1.0`): the relay's
 Cloudflare front refuses default library user agents (Python's urllib) with
@@ -18,14 +40,22 @@ Cloudflare front refuses default library user agents (Python's urllib) with
 
 ## 1. Find the machine and project
 
-1. `machines_list`: pick one with `online: true` and `serving: true`. Pass its
-   `key` as `machine`. Its name or `hostname` (`Mac.lan`) works when unique.
-2. `projects_list` with that `machine`: pass its `projectId` as `project`.
+1. `machines_list`: lists online machines by default (`include_offline: true`
+   shows offline ones too). Pass its `key`, name, or `hostname` (`Mac.lan`) as
+   `machine`. When multiple machines are online, machine-specific tools require
+   `machine` (or `machine: "all"` on list tools); machine-agnostic tools
+   (`machines_list`, `events_poll`, `follow`, `bots_list`, `bots_ask`, and
+   chat-id tools) need none.
+2. `projects_list` with that `machine`: pass `accountProjectId` (`ap_…`, same
+   across every machine) or local `projectId` as `project`. If a machine has
+   more than one checkout of the same `ap_…`, DAEX lists both local ids and
+   paths so you can pick the right checkout.
 3. A device there: `["devices","--text"]` through the `daex` tool with that
    `machine` lists them; device commands take `--lane <lane there>`.
-   `--machine` and `devices use` are refused: pick the machine with `machine`.
-   The one exception is `--machine cloud` (and `--size`) on `chat create`,
-   `lanes create` and `chat launch-status`, for DAEX Cloud.
+   Passing `--machine <target>` inside `daex` args automatically routes through
+   the tool's `machine` input (except `--machine cloud` on `chat create`,
+   `lanes create`, and `chat launch-status`, for DAEX Cloud). `devices use` is
+   refused.
 
 **Device work (an iPhone simulator, an emulator) stays inside DAEX.** Best:
 `chat_start` a chat whose prompt asks for it; the chat drives its own lane's
@@ -113,11 +143,13 @@ when it's done" or "keep me posted", follow the chat. It lasts until stopped.
   lane's PRs when DAEX can see the chat from the machine that answers; when it
   can't, the answer's list leaves `prs` out. A project or every-chat follow
   leaves out chats another chat started (their parent's `children` covers them).
-- **With a webhook** (a bot, a server): pass `url` once, a public https
-  address. DAEX sends it a signed `{"type":"verification","challenge":"…"}`
-  first: answer 200 with `{"challenge":"<the same value>"}`. Without `secret`, DAEX
-  makes one and shows it once in the answer: keep it. Each event is a signed
-  POST:
+- **With a webhook** (instant push, no polling): the person can paste your
+  webhook URL + secret once in DAEX Settings → DAEX MCP (supports Bearer
+  tokens, Standard Webhooks `whsec_…`, or a secret URL, with no custom
+  handshake), or you can pass `url` once in `follow` (public https, echoing
+  DAEX's signed `{"type":"verification","challenge":"…"}` as
+  `{"challenge":"<the same value>"}`). Once set, every `follow` or
+  `follow: true` POSTs each event immediately:
 
   ```json
   {"eventId":"evt_…","name":"chat.turn_ended","timestamp":"2026-12-01T12:00:00.000Z",
@@ -126,39 +158,47 @@ when it's done" or "keep me posted", follow the chat. It lasts until stopped.
    "cursor":"ade1_…"}
   ```
 
-  Check it: HMAC-SHA256 with key = base64-decode(the secret after `whsec_`)
-  over `<webhook-id>.<webhook-timestamp>.<raw body>`, base64 it, and compare
-  with each `v1,…` value in `webhook-signature`; refuse a timestamp more than
-  5 minutes off. The `standardwebhooks` package does this. When a follow ends
-  without you asking (its chat was deleted, the connection was removed, or
-  POSTs kept failing for 14 days with none getting through) one `{"type":"ended","reason":"…"}` POST
-  comes.
-- **No webhook** (claude.ai, ChatGPT, a script that runs now and then): the
-  answer gives a `cursor`. Call `events_poll` with only that cursor when the
-  person asks or every few minutes while you work alongside, and pass back
-  each answer's `cursor`. It reads just what you follow. One cursor reads every
-  follow: after a second `follow`, keep the cursor you have. Such a follow lasts
-  14 days past your last `follow` or `events_poll` call.
+  Verify deliveries according to the configured auth mode:
+  - **Standard Webhooks (`whsec_…`)**: HMAC-SHA256 with key = base64-decode(the
+    secret after `whsec_`) over `<webhook-id>.<webhook-timestamp>.<raw body>`,
+    base64 it, and compare with each `v1,…` value in `webhook-signature`;
+    refuse a timestamp more than 5 minutes off (`standardwebhooks` handles this).
+  - **Bearer key**: compare the `Authorization: Bearer <token>` header against
+    the saved secret in constant time.
+  - **No header (secret URL)**: treat the unguessable URL path/query token as
+    the capability (no `webhook-signature` or `Authorization` header is sent).
+
+  When a follow ends without you asking (its chat was deleted, the connection
+  was removed, or POSTs kept failing for 14 days with none getting through) one
+  `{"type":"ended","reason":"…"}` POST comes.
+- **No webhook** (stateless scheduled poller, claude.ai, ChatGPT, scripts):
+  the `follow` answer gives an ISO `since` timestamp (and a `cursor`). Call
+  `events_poll` with `since` (stateless — dedupe overlapping polls by each
+  event's stable `eventId`; output is byte-identical when nothing new happened)
+  or pass back each answer's `cursor`. With no filters it reads everything you
+  follow. Such a follow lasts 14 days past your last `follow` or `events_poll`
+  call.
 - `{"list":true}` shows your follows; the same scope with `"stop":true` ends
   one.
 
 **Wait a moment for one turn: `chat_wait`.** It waits 25 s by default and at
-most 45 s a call (a larger `timeout_seconds` counts as 45), under the 60 s most
+most 45 s a call, under the 60 s most
 clients put on one request. When the time runs out the answer says
 `waitAgain: true`: call it again, or follow the chat. Cancelling a call from
 your client stops it on DAEX too.
 
-**What happened since a point: `chat_events`.** It answers at once. Pass the
-`cursor` from the last answer as `since`, and no change is missed:
+**What happened since a point: `chat_events`.** It answers at once. Pass an ISO
+8601 `since` timestamp (stateless) or the returned integer `cursor`:
 
 ```json
-{"name":"chat_events","arguments":{"session":"<id>","since":412}}
+{"name":"chat_events","arguments":{"session":"<id>","since":"2026-12-09T22:30:00Z"}}
 ```
 
 Each answer has `phase` (`running`, `waiting`, `blocked`, `idle`) and `events`
-(`turn_started`, `turn_completed`, `turn_failed`, `turn_interrupted`,
-`input_needed`, `input_resolved`, `error`); without `since`, the newest.
-`truncated: true`: more follow, call again with the new `cursor`. `gap: true`:
+(each with stable `eventId`, `sequence`, `at`, and `kind`: `turn_started`,
+`turn_completed`, `turn_failed`, `turn_interrupted`, `input_needed`,
+`input_resolved`, `error`); without `since` or `cursor`, the newest.
+`truncated: true`: more follow, call again with `cursor`. `gap: true`:
 some events were missed; trust `phase`, and use `chat_read`.
 
 **One chat's webhook: `notify_url`.** Pass a public https URL and, when it
@@ -229,6 +269,25 @@ A chat that is gone says why: `state: "deleted"` with `deletedAt` and
   `sha256`: compare the last with yours. A chunk at the wrong offset is refused
   and names the file's real size. Then `chat_send` with `attach` and that path.
 - Sending pictures needs full access.
+
+## 6. Deep capability skills (shared with DAEX)
+
+DAEX ships one shared set of capability skills alongside this guide. Every
+`daex` CLI command in them runs through the `daex` MCP tool (pass the target
+`machine` and `project` on the tool call). Read any skill on demand with
+`daex` `["skill","show","<name>","--text"]` (or `["skill","list","--text"]` for
+all project + bundled skills):
+
+- `daex-lanes-git`: create, sync, commit, push, rebase, or archive lanes.
+- `daex-pr-workflows`: open/update PRs (`daex prs create`, `daex prs body`), checks, reviews, stacks, rebases.
+- `daex-apple` / `daex-android`: iOS simulators (Mac or Cloud iPhone) and Android emulators.
+- `daex-browser` / `daex-app-control` / `daex-computer-use`: drive DAEX's browser, local Electron/desktop apps, or a lane's private screen.
+- `daex-proof-artifacts`: capture and attach screenshots/videos as proof.
+- `daex-harnesses`: pick models, providers, harnesses (`--via`), and accounts.
+- `daex-cloud`: DAEX Cloud plan, credits, cloud lanes, and cloud computers (when enabled on the account).
+- `daex-linear`: read/update Linear issues via DAEX's built-in connection.
+- `daex-webhooks`: inbound HTTP/email webhooks that trigger DAEX agents.
+- `daex-search` / `daex-deeplinks` / `daex-cli-control-plane`: search chats/PRs/files, build `daex` links, inspect terminals/groups/scouts.
 
 ## Limits
 

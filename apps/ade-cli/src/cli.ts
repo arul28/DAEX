@@ -14784,14 +14784,30 @@ function buildChatPlan(args: string[]): CliPlan {
     return { kind: "execute", label: "chat waits", steps: [actionStep("result", "chat", "listWaits", input)] };
   }
   if (sub === "events") {
-    const since = readNumberOption(args, ["--since", "--cursor"]);
+    const cursor = readNumberOption(args, ["--cursor"]);
+    const sinceRaw = readValue(args, ["--since"]);
+    if (cursor != null && sinceRaw != null) {
+      throw new CliUsageError("Pass --since or --cursor, not both.");
+    }
+    let since: number | string | undefined;
+    if (sinceRaw != null) {
+      const trimmed = sinceRaw.trim();
+      if (/^\d+$/.test(trimmed)) {
+        since = Number(trimmed);
+      } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed) && Number.isFinite(Date.parse(trimmed))) {
+        since = trimmed;
+      } else {
+        throw new CliUsageError("--since must be an ISO 8601 timestamp with timezone (e.g. 2026-12-09T22:30:00Z) or an integer cursor.");
+      }
+    }
     const limit = readIntOption(args, ["--limit"], undefined);
     return {
       kind: "execute",
       label: "chat events",
       steps: [actionStep("result", "chat", "getChatEvents", {
         sessionId: requireValue(sessionId, "sessionId"),
-        ...(since != null ? { since } : {}),
+        ...(cursor != null ? { cursor } : {}),
+        ...(since !== undefined ? { since } : {}),
         ...(limit !== undefined ? { limit } : {}),
       })],
     };

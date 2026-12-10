@@ -28,6 +28,7 @@ import {
   routeTunnelPath,
   validKey,
   type McpAccountState,
+  type McpUndeliveredReason,
   type TunnelRelayEnv,
   type TunnelRoute,
 } from "./relayShared";
@@ -210,12 +211,15 @@ const MCP_ACCOUNT_UNKNOWN_DESCRIPTION =
   "No computer answers this DAEX MCP address. It may be an old address: copy the Server URL from DAEX Settings → DAEX MCP.";
 const MCP_ACCOUNT_OFFLINE_DESCRIPTION =
   "None of your computers with DAEX MCP on are online. Open DAEX on one of them, or try again shortly.";
+const MCP_ACCOUNT_VAULT_UNAVAILABLE_DESCRIPTION =
+  "Your online computers couldn't sync your DAEX account vault to verify your token right now. Try again shortly.";
 
-/** A machine object's answer as a client gets it: without the relay's own lost-request marker. */
+/** A machine object's answer as a client gets it: without the relay's own internal markers. */
 function withoutLostHeader(response: Response): Response {
-  if (!response.headers.has(MCP_LOST_HEADER)) return response;
+  if (!response.headers.has(MCP_LOST_HEADER) && !response.headers.has(MCP_UNDELIVERED_HEADER)) return response;
   const headers = new Headers(response.headers);
   headers.delete(MCP_LOST_HEADER);
+  headers.delete(MCP_UNDELIVERED_HEADER);
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
@@ -264,7 +268,7 @@ async function handleAccountMcp(
   // run there, so its answer stays final.
   const replaySafe = isReplaySafeMcpBody(body);
   const triedMachines = new Set<string>();
-  const machineOutcomes = new Map<string, "offline" | "ade_mcp_off" | "not_member">();
+  const machineOutcomes = new Map<string, McpUndeliveredReason>();
 
   for (let pass = 0; pass < 2; pass += 1) {
     const currentState = state;
@@ -283,13 +287,15 @@ async function handleAccountMcp(
       const undelivered = response.headers.get(MCP_UNDELIVERED_HEADER);
       const lostReadOnly = response.status === 503 && replaySafe && response.headers.get(MCP_LOST_HEADER) === "1";
       if (
-        (response.status === 503 && undelivered === "offline")
+        (response.status === 503 && (undelivered === "offline" || undelivered === "vault_unavailable"))
         || lostReadOnly
         || (response.status === 404 && (undelivered === "ade_mcp_off" || undelivered === "not_member"))
       ) {
         sawUndeliveredOnCurrentState = true;
         mcpAccountCache.delete(accountKey);
-        if (lostReadOnly || undelivered === "offline") {
+        if (undelivered === "vault_unavailable") {
+          machineOutcomes.set(machineKey, "vault_unavailable");
+        } else if (lostReadOnly || undelivered === "offline") {
           machineOutcomes.set(machineKey, "offline");
         } else if (undelivered === "ade_mcp_off") {
           machineOutcomes.set(machineKey, "ade_mcp_off");
@@ -368,12 +374,17 @@ async function handleAccountMcp(
   // Classify failure strictly against the authoritative `state.members` so
   // machines removed/moved between a cached pass and the fresh DO read cannot
   // report a stale `offline` or `ade_mcp_off` status.
+  let sawVaultUnavailable = false;
   let sawOffline = false;
   let sawOff = false;
   for (const machineKey of state.members) {
     const outcome = machineOutcomes.get(machineKey);
-    if (outcome === "offline") sawOffline = true;
+    if (outcome === "vault_unavailable") sawVaultUnavailable = true;
+    else if (outcome === "offline") sawOffline = true;
     else if (outcome === "ade_mcp_off") sawOff = true;
+  }
+  if (sawVaultUnavailable) {
+    return mcpErrorResponse(503, "temporarily_unavailable", MCP_ACCOUNT_VAULT_UNAVAILABLE_DESCRIPTION, { "retry-after": "10" });
   }
   if (sawOffline) return mcpErrorResponse(503, "offline", MCP_ACCOUNT_OFFLINE_DESCRIPTION, { "retry-after": "30" });
   // Both stay `404 ade_mcp_off` for clients that read the code; `reason` says

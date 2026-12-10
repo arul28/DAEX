@@ -343,7 +343,7 @@ export const MCP_MOUNT_HEADER = "x-ade-mcp-mount";
  * account, or none). Never returned to a client.
  */
 export const MCP_UNDELIVERED_HEADER = "x-ade-mcp-undelivered";
-export type McpUndeliveredReason = "offline" | "ade_mcp_off" | "not_member";
+export type McpUndeliveredReason = "offline" | "ade_mcp_off" | "not_member" | "vault_unavailable";
 /**
  * Set on an answer for a request a machine's control socket took with it when
  * it closed (a laptop that slept with its link open). The brain may or may not

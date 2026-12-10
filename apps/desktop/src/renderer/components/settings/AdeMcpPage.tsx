@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
+  BellRinging,
   CaretRight,
   ClockCounterClockwise,
   Desktop,
@@ -17,6 +18,7 @@ import type {
   RemoteMcpMachine,
   RemoteMcpScope,
   RemoteMcpStatus,
+  RemoteMcpWebhookAuthMode,
 } from "../../../shared/types/remoteMcp";
 import { confirmDialog } from "../ui/dialog";
 import { Banner } from "../ui/notice";
@@ -38,6 +40,7 @@ import { agoText, connectionHow, heroPanelNote, isAnswering, isLocalConnection, 
 import { CopyButton } from "./adeMcp/adeMcpParts";
 import { AppSetupSheet } from "./adeMcp/AppSetupSheet";
 import { TokenDialog } from "./adeMcp/TokenDialog";
+import { WebhookDialog } from "./adeMcp/WebhookDialog";
 import "./adeMcp/adeMcp.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -111,6 +114,7 @@ export function AdeMcpPage() {
   // Only what the dialog opens with. The token itself lives inside
   // TokenDialog and goes when it unmounts; the page never holds it.
   const [tokenRequest, setTokenRequest] = useState<TokenRequest | null>(null);
+  const [webhookConnection, setWebhookConnection] = useState<RemoteMcpConnectionSummary | null>(null);
   const [showAllActivity, setShowAllActivity] = useState(false);
 
   useEffect(() => {
@@ -203,6 +207,14 @@ export function AdeMcpPage() {
     await call("updateConnection", { id: connection.id, scope });
     await load();
   }, `${BRAND.NAME} couldn't change that.`);
+
+  const saveWebhook = useCallback(async (
+    connectionId: string,
+    input: { url: string | null; secret?: string; authMode?: RemoteMcpWebhookAuthMode },
+  ) => {
+    await call("setConnectionWebhook", { id: connectionId, ...input });
+    await load();
+  }, [call, load]);
 
   const confirmRemove = async (connection: RemoteMcpConnectionSummary) => {
     const isToken = connection.kind === "token";
@@ -522,8 +534,24 @@ export function AdeMcpPage() {
                           Reaches only {connection.onlyMachine.name}. Connect it with your account's address to reach every computer.
                         </span>
                       ) : null}
+                      {connection.webhook ? (
+                        <span className="ade-amcp-row-meta" data-tone={connection.webhook.failingSince ? "warn" : undefined}>
+                          Push webhook → {connection.webhook.host}{connection.webhook.failingSince ? " (failing)" : ""}
+                        </span>
+                      ) : null}
                     </div>
                     <div className="ade-amcp-row-side">
+                      <button
+                        type="button"
+                        className="ade-modern-btn"
+                        data-size="sm"
+                        data-variant="ghost"
+                        disabled={busy}
+                        onClick={() => setWebhookConnection(connection)}
+                      >
+                        <BellRinging size={12} />
+                        {connection.webhook ? "Webhook" : "Add webhook"}
+                      </button>
                       <SettingsSegmented
                         value={connection.scope}
                         options={ACCESS_OPTIONS}
@@ -631,6 +659,14 @@ export function AdeMcpPage() {
           serverUrl={status?.serverUrl ?? null}
           createToken={createToken}
           onClose={() => setTokenRequest(null)}
+        />
+      ) : null}
+
+      {webhookConnection ? (
+        <WebhookDialog
+          connection={webhookConnection}
+          saveWebhook={(input) => saveWebhook(webhookConnection.id, input)}
+          onClose={() => setWebhookConnection(null)}
         />
       ) : null}
     </div>

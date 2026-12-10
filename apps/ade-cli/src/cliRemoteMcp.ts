@@ -37,6 +37,9 @@ export const REMOTE_MCP_HELP = `
                                              A token for apps that send a header (shown once)
     $ daex mcp scope <connection-id> read|write
                                              Change what a connection may do
+    $ daex mcp webhook <connection-id> --url <https://...> [--secret <key>] [--auth bearer|standard_webhooks|none]
+    $ daex mcp webhook <connection-id> --clear
+                                             Set or clear push webhook for a connection's follows
     $ daex mcp remove <connection-id>         Disconnect an app or revoke a token
     $ daex mcp activity [--limit 50] --text   What connected apps ran on this machine, newest first
 
@@ -79,6 +82,10 @@ export function buildRemoteMcpPlan(input: readonly string[]): CliPlan {
   const label = readValue(args, ["--label", "--name"]);
   const scopeFlag = readValue(args, ["--scope"]);
   const limitFlag = readValue(args, ["--limit"]);
+  const urlFlag = readValue(args, ["--url"]);
+  const secretFlag = readValue(args, ["--secret"]);
+  const authFlag = readValue(args, ["--auth", "--auth-mode"]);
+  const clearFlag = readFlag(args, ["--clear", "--remove"]);
   const readOnly = readFlag(args, ["--read-only", "--readonly"]);
   const fullAccess = readFlag(args, ["--full-access"]);
   const words = args.filter((word) => !word.startsWith("-"));
@@ -123,6 +130,19 @@ export function buildRemoteMcpPlan(input: readonly string[]): CliPlan {
       const id = words[1];
       if (!id || !words[2]) throw new CliUsageError("Usage: daex mcp scope <connection-id> read|write");
       return call("mcp scope", "updateConnection", { id, scope: parseScopeWord(words[2]) });
+    }
+    case "webhook": {
+      const id = words[1];
+      if (!id) throw new CliUsageError("Usage: daex mcp webhook <connection-id> (--url <https://...> [--secret <key>] [--auth bearer|standard_webhooks|none] | --clear)");
+      if (clearFlag) return call("mcp webhook", "setConnectionWebhook", { id, url: null });
+      const url = urlFlag ?? words[2];
+      if (!url) throw new CliUsageError("Pass --url <https://...> or --clear.");
+      return call("mcp webhook", "setConnectionWebhook", {
+        id,
+        url,
+        ...(secretFlag !== null ? { secret: secretFlag } : {}),
+        ...(authFlag !== null ? { authMode: authFlag } : {}),
+      });
     }
     case "remove": {
       const id = words[1];
@@ -173,7 +193,10 @@ function connectionLine(connection: Record<string, unknown>): string {
   const used = typeof connection.lastUsedAt === "string" ? `last used ${connection.lastUsedAt}` : "never used";
   const hint = typeof connection.tokenHint === "string" && connection.tokenHint ? ` …${connection.tokenHint}` : "";
   const only = isRecord(connection.onlyMachine) ? `  ${String(connection.onlyMachine.name)} only` : "";
-  return `  ${String(connection.id)}  ${String(connection.label)}${host}${app}  ${kind}${hint}  ${scopeLabel(connection.scope)}${only}  ${used}`;
+  const webhook = isRecord(connection.webhook) && typeof connection.webhook.host === "string"
+    ? `  webhook → ${connection.webhook.host}`
+    : "";
+  return `  ${String(connection.id)}  ${String(connection.label)}${host}${app}  ${kind}${hint}  ${scopeLabel(connection.scope)}${only}${webhook}  ${used}`;
 }
 
 /** `--text` output for every `ade mcp` result. */

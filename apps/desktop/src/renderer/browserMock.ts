@@ -2403,6 +2403,26 @@ const browserMockRemoteMcp = (() => {
         if (connection && (args.scope === "read" || args.scope === "write")) connection.scope = args.scope;
         return connection ?? null;
       }
+      case "setConnectionWebhook": {
+        const connection = status.connections.find((c) => c.id === args.id);
+        if (!connection) return null;
+        const rawUrl = typeof args.url === "string" ? args.url.trim() : "";
+        if (!rawUrl) {
+          connection.webhook = null;
+        } else {
+          const existing = connection.webhook;
+          let host = rawUrl;
+          try { host = new URL(rawUrl).host; } catch { /* keep raw */ }
+          const providedSecret = typeof args.secret === "string" ? args.secret.trim() : "";
+          const keepExistingSecret = !providedSecret && existing?.url === rawUrl && args.authMode !== "none" && Boolean(existing.hasSecret);
+          const hasSecret = args.authMode === "none" ? false : Boolean(providedSecret || keepExistingSecret);
+          const authMode = args.authMode === "standard_webhooks" || args.authMode === "bearer" || args.authMode === "none"
+            ? args.authMode
+            : hasSecret ? "bearer" : "none";
+          connection.webhook = { url: rawUrl, host, authMode, hasSecret, failingSince: null };
+        }
+        return connection;
+      }
       case "removeConnection":
         status.connections = status.connections.filter((c) => c.id !== args.id);
         return { removed: true };

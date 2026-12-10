@@ -857,9 +857,9 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.getTurnStatus --scalar chat-123",
     },
     getChatEvents: {
-      description: "What happened to a chat since a cursor (turn starts and ends, input needed, errors), answered at once. Pass the returned cursor back as since.",
-      input: "object { sessionId: string, since?: number, limit?: number }",
-      example: "daex chat events chat-123 --since 412 --json",
+      description: "What happened to a chat since an ISO time (`since`) or integer sequence (`cursor`), answered at once.",
+      input: "object { sessionId: string, since?: string | number, cursor?: number, limit?: number }",
+      example: "daex chat events chat-123 --since 2026-12-09T22:30:00Z --json",
     },
     armWebhook: {
       description: "POST to a public https URL each time a chat goes idle, needs input or fails. Retries a failed POST; lasts 7 days.",

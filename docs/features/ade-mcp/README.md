@@ -22,7 +22,7 @@ All under `apps/ade-cli/src/services/remoteMcp/` unless noted.
 | Path | Role |
 |---|---|
 | `remoteMcpService.ts` | The server: HTTP router (stateless Streamable HTTP, JSON answers), token checks (`authenticate`), OAuth endpoints, Settings actions. |
-| `remoteMcpProtocol.ts` | MCP JSON-RPC: tools, the `daex://commands` resource, prompts, run limits. |
+| `remoteMcpProtocol.ts`, `remoteMcpCliArgs.ts` | MCP JSON-RPC: tools, the `daex://commands` resource, prompts, run limits; `daex` CLI argument inspection and `--machine` flag hoisting. |
 | `remoteMcpRunSlots.ts` | The run slots: the per-machine and per-connection caps and the line a call waits in for a slot. |
 | `remoteMcpCallCancel.ts` | Calls in progress by request id, so `notifications/cancelled` stops one. |
 | `remoteMcpOAuth.ts`, `remoteMcpOAuthRoutes.ts`, `remoteMcpKnownApps.ts` | Stateless registration, redirect rules, PKCE, pending sign-ins and codes, the pages; which app a sign-in is. |
@@ -32,7 +32,7 @@ All under `apps/ade-cli/src/services/remoteMcp/` unless noted.
 | `remoteMcpRunner.ts` | Runs the CLI as a child of the brain: no shell, role by access, timeout, output cap, tree kill. |
 | `remoteMcpStore.ts`, `remoteMcpAccount.ts`, `remoteMcpShared.ts` | Connections in the account vault (hashes only) and the legacy-file migration; the account secret and settings keys; the machine's one service instance. |
 | `remoteMcpForward.ts`, `remoteMcpHttp.ts`, `remoteMcpChatRouting.ts`, `remoteMcpProjects.ts` | The account's computers and forwarding; brain→relay requests, retry rules and the replay guard; chat-id routing; project resolution, and sending a call to a computer that holds the project. |
-| `remoteMcpEventHub.ts`, `remoteMcpEvents.ts`, `remoteMcpEventCatalog.ts`, `remoteMcpEventWebhooks.ts` | MCP Events: the in-memory hub, `events/*` and `events_poll`, types and cursor, webhooks, an app's callback address. |
+| `remoteMcpEventHub.ts`, `remoteMcpEvents.ts`, `remoteMcpEventCatalog.ts`, `remoteMcpEventWebhooks.ts`, `remoteMcpEventWebhookStore.ts` | MCP Events: the rolling persisted hub, `events/*` and `events_poll`, types and cursor, webhooks delivery loop, transport/vault store, and an app's callback address. |
 | `remoteMcpFollow.ts`, `remoteMcpEventSignals.ts`, `remoteMcpEventSummary.ts` | The `follow` tool and the follow-scoped `events_poll`; who started a turn and quiet endings; each event's one-line `summary`. |
 | `remoteMcpActivityLog.ts` | `<ade home>/remote-mcp/activity.jsonl` (512 KB, one rolled file). |
 | `remoteMcpApps.ts`, `remoteMcpApp/` | The MCP App HTML (`npm run mcp-app:build` writes `app.generated.ts`; `mcp-app:check` fails when stale). |
@@ -44,7 +44,7 @@ All under `apps/ade-cli/src/services/remoteMcp/` unless noted.
 | `apps/desktop/src/main/services/net/publicHttpsPost.ts` | Public-https-only POST (DNS pinned, no redirects) for chat and Events webhooks. |
 | `apps/desktop/src/main/services/adeActions/actionPolicy.ts`, `apps/desktop/src/shared/adeActionAccess.ts` | `remote_mcp` is CTO-only, writes user-only, `createToken` secret-bearing. |
 | `apps/desktop/src/shared/types/remoteMcp.ts` | Shared wire types. |
-| `apps/desktop/src/renderer/components/settings/AdeMcpPage.tsx` | The Settings page (calls this desktop's brain with no pin; only Activity is per-computer). |
+| `apps/desktop/src/renderer/components/settings/AdeMcpPage.tsx`, `adeMcp/WebhookDialog.tsx` | The Settings page (calls this desktop's brain with no pin; only Activity is per-computer) and per-connection push webhook dialog. |
 | `apps/desktop/resources/agent-skills/daex-mcp-client/SKILL.md` | The outside-bot walkthrough, served as an MCP prompt. |
 | `evals/ade-mcp/` | Eval of how models use the tools; run it when tool text changes. |
 
@@ -114,20 +114,32 @@ The account URL is derived from the secret, so it must never change under an app
 
 **Tokens across computers.** Each computer checks a bearer against its own vault
 copy. A miss forces a shared pull (at most one per 15 s; only for `ade_mcp_`
-bearers). A hit on a copy older than 60 s starts a background pull. Revocation is
-immediate where it happened and within about a minute elsewhere. Signing out
-purges the copy.
+bearers). If the vault pull fails or is unavailable on a miss, the brain answers
+`503` with `x-ade-mcp-undelivered: vault_unavailable` (instead of `401`), so
+the account route fails over to another healthy computer rather than forcing
+clients into OAuth re-auth. A hit on a copy older than 60 s starts a background
+pull. Revocation is immediate where it happened and within about a minute
+elsewhere. Signing out purges the copy.
 
 **Migration.** A legacy `<secrets>/remote-mcp.json` is copied into the vault (same
 ids and hashes) once signed in, then emptied. Old per-machine URLs keep working.
 
 ### Another computer
 
-Every tool takes an optional `machine` (name or key from `machines_list`; unique
-match only). On the account URL every result starts `[machine: <name>]`. A call
-for another computer is resent to `https://<relay>/m/<endpointKey>/mcp` with the
-app's own bearer and `x-ade-mcp-via`; the target checks the token and runs the
-call under its own policy. No new trust between brains.
+Every tool takes an optional `machine` (name, hostname or key from `machines_list`;
+unique match only, auto-narrowing duplicate names to the online serving machine).
+`machines_list` shows online machines by default (`include_offline: true` lists
+offline ones too). On the account address, machine-specific tools require
+`machine` whenever more than one included machine is online (unless a `project`
+lives only on one machine); machine-agnostic tools (`machines_list`, `events_poll`,
+`follow`, `bots_list`, `bots_ask`, and chat-id tools) need none. Passing
+`--machine <target>` inside the `daex` tool's args (other than `--machine cloud`
+on cloud-lane commands) is hoisted to the MCP `machine` input so it goes through
+normal forwarding and target token/policy checks. On the account URL every result
+starts `[machine: <name>]`. A call for another computer is resent to
+`https://<relay>/m/<endpointKey>/mcp` with the app's own bearer and
+`x-ade-mcp-via`; the target checks the token and runs the call under its own
+policy. No new trust between brains.
 
 - One hop: a request with `x-ade-mcp-via` never forwards again.
 - The run tool goes out under its old name `ade`, with a leading `daex` word
@@ -234,9 +246,10 @@ and the command tool runs only `scouts list|show|status|ask`
   and the call reruns in the right project or forwards there, remembered per
   connection. Gone chats answer `state: "deleted"` (with `reopenable`) or
   `"not_found"`.
-- **Knowing a chat finished.** `chat_events` answers what happened since a cursor;
-  `chat_wait` waits 25 s by default and at most 45 s a call, whatever
-  `timeout_seconds` asks (the schema still takes up to 300, counted as 45),
+- **Knowing a chat finished.** `chat_events` answers what happened since an ISO
+  `since` timestamp or integer `cursor` (with a stable `eventId` per event);
+  `chat_wait` waits 25 s by default and at most 45 s a call (schema max 45;
+  unvalidated legacy values clamp to 45),
   because the MCP SDK client gives up on a request after 60 s (-32001) and a
   wait for a run slot can add 10 s. Its
   run is stopped 8 s after its wait. When the time runs out the answer says
@@ -261,8 +274,10 @@ and the command tool runs only `scouts list|show|status|ask`
 - **Secrets.** Agent- and shell-written output (chat transcripts, `terminal read`,
   `files search`, …) is masked with `redactOutgoingChatText` on the way out
   (`printsAgentOutput`). Read-only connections cannot read `.env` files.
-- `projects_list` hides projects whose folder is gone (`include_missing` lists
-  them).
+- `projects_list` includes `accountProjectId` (`ap_…`, portable across machines)
+  and hides projects whose folder is gone (`include_missing` lists them). When a
+  machine has multiple checkouts of the same `accountProjectId`, passing `ap_…`
+  refuses with both local ids and paths rather than guessing.
 
 `daex chat inbox` lists every chat and live agent CLI session in a project that
 waits on the person, each item with its options and `requestId` (or an `ask`,
@@ -459,9 +474,16 @@ Revoking stops new calls, not what already ran.
 `daex://commands` (`ade://commands` still reads) is `daex help --json` for the
 connection's scope, cached five minutes.
 
-The project's skills are MCP prompts (`prompts/list` for the default project,
-`prompts/get` with `project`), from `agentSkillCatalogService`. **Personal skills
-in the home folder never reach a connected app** (compared by real path).
+The project's skills and DAEX's bundled skills (including `daex-mcp-client`)
+are exposed as MCP prompts (`prompts/list` / `prompts/get` with optional
+`project`; bundled skills still list even when no project is open), from
+`agentSkillCatalogService`. Because some MCP hosts (such as Grok Bot and
+ChatGPT) drop `initialize.instructions` and do not let models call MCP prompts
+directly, the `daex` tool description in `tools/list` also summarizes DAEX and
+points models to `["skill","show","daex-mcp-client","--text"]` and
+`["skill","list","--text"]` (both machine-agnostic, requiring no `machine`
+argument). **Personal skills in the home folder never reach a connected app**
+(compared by real path).
 
 DAEX Cloud guidance arrives through the `daex-cloud` prompt (only for accounts
 with DAEX Cloud). An app counts as an unattended agent: held to agent limits, and
@@ -535,7 +557,7 @@ show a tool result as a small DAEX view; others get the same text and
 | `chat.proof` | The chat filed proof: a picture or a video (`daex proof attach`, a capture or recording). | `kind` (`image`/`video`), `artifactId`, `caption`, `more` |
 | `chat.usage_limit` | The chat stopped at its provider's usage limit / went on after it. | `state` (`paused`/`resumed`), `provider`, `resetAt`, `resumesAt`, `autoResume` |
 | `chat.deleted` | A chat or tracked provider CLI was deleted. | |
-| `pr.changed` | A PR opened, closed, merged, reopened, or its checks or reviews changed. | `kind`, `prNumber`, `title`, `state`, `checksStatus`, `reviewStatus` |
+| `pr.changed` | A PR opened, closed, merged, reopened, or its checks, reviews or merge conflicts changed. | `kind`, `prNumber`, `title`, `state`, `checksStatus`, `reviewStatus`, `mergeConflicts` |
 
 Every event's `data` also has `summary` (one plain line, at most 200
 characters, secrets removed, e.g. `Fix login finished its turn: Opened PR
@@ -547,7 +569,9 @@ Arguments: `project`, `machine`, and for chat events `session`,
 `include_subagents` (`include_reply` and `include_quiet` on `turn_ended`).
 
 - **Source**: each project runtime feeds `remoteMcpEventHub.ts` (newest 1,000
-  events, in memory); titles and replies are read when an app reads the event.
+  events, kept in memory and persisted as a rolling JSON file under
+  `<ade home>/remote-mcp/events.json` so stateless `since` polls survive brain
+  restarts); titles and replies are read when an app reads the event.
   The hub keeps a few small per-chat maps (the running turn's trigger, a
   pending quiet ending, a 10 s child-report dedupe, the limited state), capped
   like its other per-chat state.
@@ -566,8 +590,13 @@ Arguments: `project`, `machine`, and for chat events `session`,
   forwarded call); the cursor holds one position per machine. `nextPollMs` is
   15 s; machines that did not answer are listed in
   `_meta["dev.ade/unreadMachines"]`. `events_poll` is the same as a tool for
-  clients without Events. With no filter arguments it reads what the
-  connection follows (below); the cursor stays the app's.
+  clients without Events, and also accepts a stateless ISO 8601 `since`
+  timestamp (mutually exclusive with `cursor`). In `since` mode with no more
+  pages, `cursor` is omitted so diff-based scheduled pollers get byte-identical
+  output when no matching events arrived (zero false wake-ups), and every event
+  carries its stable `eventId` in both text and JSON. With no filter arguments
+  it reads what the connection follows (below). Session-scoped polls route to
+  the chat's machine once observed, and idle reads skip project/disk scans.
 - **Gaps**: a restart or more than 1,000 events gives `truncated: true` once (a
   webhook gets a `gap` envelope).
 - **Webhooks**: `events/subscribe` checks the URL (public https) and `whsec_`
@@ -598,20 +627,21 @@ description, and the `next` hints of `chat_start`, `chat_send` and
   out of the answer's list, and `what: ["prs"]` alone is refused. A project,
   machine or every-chat follow leaves out chats another chat started; the
   parent's `children` group reports them.
-- **Address**: `url` is given once per connection. DAEX checks it (public
-  https), sends the signed verification challenge, and keeps it in the account
-  vault (`event-callback:<connection id>`). Without `secret`, DAEX makes a
-  `whsec_` secret and shows it once in the answer. A new `url` replaces the
-  old one for every follow; the same `url` with a new secret keeps the old
-  one valid for a short overlap (two signatures).
+- **Address**: `url` is given once per connection — either by the app via
+  `follow(url)` (public https, signed Standard Webhooks verification challenge)
+  or by the person once in Settings → DAEX MCP / `daex mcp webhook` (which
+  supports `bearer`, `standard_webhooks`, or `none` auth with no custom
+  challenge handshake, so bots whose sandbox hides webhook secrets still get
+  instant push). Kept in the account vault (`event-callback:<connection id>`).
+  Without `secret` in `follow(url)`, DAEX makes a `whsec_` secret and shows it
+  once in the answer. A new `url` replaces the old one for every follow; the
+  same `url` with a new Standard Webhooks secret keeps the old one valid for a
+  short overlap (two signatures).
 - **No address**: the follow is still kept. `events_poll` with no filters
-  reads every follow's events with one cursor, since the first follow began.
-  The first `follow` answer carries a starting cursor; a later one says to
-  keep the cursor the app has, and gives the earliest live follow's cursor
-  only for an app that has none (repeats are possible, a missed update is
-  not). Such a follow lasts 14 days past the
-  connection's last `follow` or `events_poll` call (renewal writes at most once
-  a day).
+  reads every follow's events since an ISO `since` timestamp (stateless) or
+  with one `cursor`. The `follow` answer carries both `since` and `cursor`.
+  Such a follow lasts 14 days past the connection's last `follow` or
+  `events_poll` call (renewal writes at most once a day).
 - **Lifetime with an address**: no fixed end. A follow ends on `stop`, when
   its chat is deleted (the `chat.deleted` event goes first), when the
   connection is removed, or once deliveries failed for 14 days with no success

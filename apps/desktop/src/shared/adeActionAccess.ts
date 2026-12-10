@@ -62,7 +62,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   },
   remote_mcp: {
     read: ["getStatus", "listActivity"],
-    write: ["setEnabled", "setMachineIncluded", "createToken", "updateConnection", "removeConnection"],
+    write: ["setEnabled", "setMachineIncluded", "createToken", "updateConnection", "setConnectionWebhook", "removeConnection"],
   },
   lane_share: {
     read: ["list", "listReceived", "moveList", "moveReceiveStatus", "movePackStatus"],

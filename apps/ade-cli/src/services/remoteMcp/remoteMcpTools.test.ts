@@ -11,6 +11,7 @@ import { symlinksSupported } from "../../test/symlinks";
 const EXCLUSIVE_INPUTS: Readonly<Record<string, readonly string[]>> = {
   chat_start: ["lane", "dry_run"],
   lanes_create: ["existing_branch"],
+  chat_events: ["cursor"],
 };
 
 function everyInput(tool: TypedTool): Record<string, unknown> {
@@ -23,6 +24,7 @@ function everyInput(tool: TypedTool): Record<string, unknown> {
     else if (spec.type === "boolean") input[name] = true;
     else if (spec.type === "object") input[name] = { 1: "yes" };
     else if (name.endsWith("_url")) input[name] = "https://example.com/hook";
+    else if (name === "since") input[name] = "2026-12-09T22:30:00Z";
     else input[name] = name === "provider" ? "codex" : name === "model" ? "openai/gpt-5.5" : `${name}-1`;
   }
   return input;

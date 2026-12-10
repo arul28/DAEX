@@ -112,10 +112,10 @@ export type TypedTool = {
   attachments?: true;
 };
 
-const LANE = { type: "string", description: "Lane id from lanes_list, not its name." };
-const PR = { type: "string", description: "PR number, URL or DAEX id." };
-const SESSION = { type: "string", description: "A chat's id, from chat_list or inbox." };
-const RELATIVE_PATH = { type: "string", description: "Path in the lane's worktree." };
+const LANE = { type: "string", description: "Lane id." };
+const PR = { type: "string", description: "PR number, URL or id." };
+const SESSION = { type: "string" };
+const RELATIVE_PATH = { type: "string" };
 const LIMIT = (max: number, fallback: number) => ({
   type: "integer", minimum: 1, maximum: max, description: `Default ${fallback}.`,
 });
@@ -306,7 +306,7 @@ function withoutLocalPaths(text: string, videoPath: string | null): string {
   return redacted.replace(/(?<![\w.~<>])(?:[A-Za-z]:)?[\\/][^\s'"]+/g, (found) => (found.endsWith(":") ? "<file>:" : "<file>"));
 }
 
-const PROJECT_FIELDS = ["projectId", "displayName", "rootPath", "lastOpenedAt", "exists", "gitOriginUrl"] as const;
+const PROJECT_FIELDS = ["projectId", "accountProjectId", "displayName", "rootPath", "lastOpenedAt", "exists", "gitOriginUrl"] as const;
 const PR_FIELDS = [
   "id", "laneId", "githubPrNumber", "githubUrl", "title", "state", "baseBranch", "headBranch",
   "checksStatus", "reviewStatus", "mergeConflicts", "behindBaseBy", "createdAt", "updatedAt",
@@ -336,7 +336,7 @@ const DECISIONS = { approve: "--approve", approve_for_session: "--approve-sessio
 function isDecision(value: unknown): value is keyof typeof DECISIONS {
   return typeof value === "string" && Object.hasOwn(DECISIONS, value);
 }
-/** The largest `timeout_seconds` the schema takes. Kept so older callers are not refused; a call waits at most WAIT_CAP_SECONDS. */
+/** The runtime ceiling accepted from unvalidated legacy callers; the schema advertises WAIT_CAP_SECONDS and calls clamp to it. */
 const MAX_WAIT_SECONDS = 300;
 /** Under the ~30 s many MCP clients allow one request. */
 const DEFAULT_WAIT_SECONDS = 25;
@@ -862,7 +862,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     properties: {
       session: SESSION,
       for: { type: "string", enum: [...WAIT_TARGETS], description: "Default idle: its turn is done." },
-      timeout_seconds: { type: "integer", minimum: 5, maximum: MAX_WAIT_SECONDS, description: `Default ${DEFAULT_WAIT_SECONDS}, at most ${WAIT_CAP_SECONDS}.` },
+      timeout_seconds: { type: "integer", minimum: 5, maximum: WAIT_CAP_SECONDS, description: `Default ${DEFAULT_WAIT_SECONDS}, max ${WAIT_CAP_SECONDS}.` },
     },
     required: ["session"],
     build: (input) => {
@@ -903,22 +903,45 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     timeoutMs: (input) => waitSeconds(input) * 1000 + WAIT_ANSWER_MS,
   },
   // result: { sessionId, cursor, phase, truncated,
-  //           events: [{ sequence, at, kind: turn_started|turn_completed|turn_failed|turn_interrupted|input_needed|input_resolved|error, turnId?, message? }] }
+  //           events: [{ eventId, sequence, at, kind: turn_started|turn_completed|turn_failed|turn_interrupted|input_needed|input_resolved|error, turnId?, message? }] }
   {
     name: "chat_events",
     title: "What happened in a chat",
-    description: "Turn starts and ends, input needed and errors since `since`, at once. Pass the returned `cursor` as `since` next time.",
+    description: "Turn starts and ends, input needed and errors since ISO `since` or integer `cursor`, at once.",
     properties: {
       session: SESSION,
-      since: { type: "integer", minimum: 0, description: "The last `cursor`." },
+      since: { type: ["string", "integer"], description: "ISO time (or legacy cursor)." },
+      cursor: { type: "integer", minimum: 0, description: "Last `cursor`." },
       limit: LIMIT(200, 50),
     },
     required: ["session"],
     build: (input) => {
       const session = word(input, "session");
       if ("error" in session) return session;
-      const since = typeof input.since === "number" && input.since >= 0 ? ["--since", String(Math.floor(input.since))] : [];
-      return { argv: ["chat", "events", session.value, ...since, "--limit", String(integer(input, "limit", 50, 200)), "--json"] };
+      const cursor = typeof input.cursor === "number" && Number.isFinite(input.cursor) && input.cursor >= 0
+        ? Math.floor(input.cursor)
+        : null;
+      if (typeof input.since === "number" && (!Number.isFinite(input.since) || input.since < 0)) {
+        return { error: "`since` must be an ISO 8601 timestamp or a non-negative integer cursor." };
+      }
+      const sinceNum = typeof input.since === "number" ? Math.floor(input.since) : null;
+      const sinceStr = text(input, "since");
+      if (cursor !== null && (sinceNum !== null || sinceStr)) {
+        return { error: "Pass `since` or `cursor`, not both." };
+      }
+      const filter: string[] = [];
+      if (cursor !== null) {
+        filter.push("--cursor", String(cursor));
+      } else if (sinceNum !== null) {
+        // Backwards compatibility for callers passing the previous integer `cursor` as `since`.
+        filter.push("--since", String(sinceNum));
+      } else if (sinceStr) {
+        if (!/^\d+$/.test(sinceStr) && !(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(sinceStr) && Number.isFinite(Date.parse(sinceStr)))) {
+          return { error: "`since` must be an ISO 8601 timestamp with timezone (e.g. 2026-12-09T22:30:00Z)." };
+        }
+        filter.push(freeText("--since", sinceStr));
+      }
+      return { argv: ["chat", "events", session.value, ...filter, "--limit", String(integer(input, "limit", 50, 200)), "--json"] };
     },
     okExitCodes: [0, 1],
   },
