@@ -163,6 +163,8 @@ describe("githubCredentialHealth", () => {
 
     expect(githubCredentialRateLimitCooldown(appCandidate, Date.now(), { resource: "core" })).not.toBeNull();
     expect(githubCredentialRateLimitCooldown(appCandidate, Date.now(), { resource: "graphql" })).not.toBeNull();
+    // What PR refresh waits on: the one-minute pause, not the hourly reset.
+    expect(githubRequestBudget(Date.now(), [appCandidate]).retryAt).toBe("2026-08-01T12:01:00.000Z");
     vi.setSystemTime(new Date("2026-08-01T12:01:01.000Z"));
     expect(githubCredentialRateLimitCooldown(appCandidate, Date.now(), { resource: "core" })).toBeNull();
     expect(githubCredentialRateLimitCooldown(appCandidate, Date.now(), { resource: "graphql" })).toBeNull();

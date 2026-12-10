@@ -344,6 +344,11 @@ function recordGithubFailure(
   rateLimit: GitHubRateLimitState | null,
   cooldownUntilMs: number,
 ): void {
+  // The retry time callers read (`githubRequestBudget`, cooldown answers) must
+  // match the shortened secondary wait, not the hourly reset it was derived from.
+  if (isSecondaryRateLimit(failure, rateLimit) && cooldownUntilMs > 0) {
+    failure = { ...failure, retryAt: new Date(cooldownUntilMs).toISOString() };
+  }
   rateLimit = recordedRateLimit(failure, rateLimit);
   const digest = githubCredentialTokenDigest(candidate.token);
   const existing = healthByTokenDigest.get(digest);
