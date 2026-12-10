@@ -79,7 +79,10 @@ const isBot = (login) => /\[bot\]$/.test(login ?? "");
  * @param {boolean} input.localAhead   Local HEAD has commits the remote head lacks.
  * @param {object} input.state         Ship state file contents (may be empty).
  */
-export function summarizePoll({ pr, checks, workflowRuns = [], issueComments, reviews, threads, behindBy, localAhead, state }) {
+export function summarizePoll({
+  pr, checks, workflowRuns = [], issueComments, reviews, threads, behindBy, localAhead, state,
+  threadsUnavailable = null, rateLimitNotes = [],
+}) {
   const addressedComments = new Set((state?.addressedCommentIds ?? []).map(Number));
   const addressedFindings = new Set(state?.addressedReviewFindings ?? []);
   const lastPushAt = state?.lastPushAt ?? null;
@@ -182,6 +185,8 @@ export function summarizePoll({ pr, checks, workflowRuns = [], issueComments, re
   else if (openThreads.length > 0) next = "resolve-threads";
   else if (pr.isDraft) next = "mark-ready";
   else next = "merge";
+  // Unread threads are not zero threads: never call the PR ready on them.
+  if (threadsUnavailable && (next === "merge" || next === "mark-ready" || next === "resolve-threads")) next = "wait";
 
   return {
     next,
@@ -199,6 +204,8 @@ export function summarizePoll({ pr, checks, workflowRuns = [], issueComments, re
     newComments,
     botNotices: [...noticeByBot.values()],
     localAhead,
+    threadsUnavailable,
+    rateLimitNotes,
   };
 }
 
@@ -207,6 +214,80 @@ function run(command, args, options = {}) {
 }
 
 const THREADS_QUERY = `query($o:String!,$r:String!,$n:Int!,$after:String){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}nodes{id isResolved isOutdated comments(first:1){nodes{databaseId author{login} path}}}}}}}`;
+
+/** GitHub refused the call because a rate-limit bucket is spent. */
+function isRateLimited(error) {
+  return /rate limit/i.test(`${error?.stderr ?? ""} ${error?.message ?? ""}`);
+}
+
+/** When the GraphQL bucket resets, read from `rate_limit` (which spends no quota). */
+function graphqlResetAt() {
+  try {
+    const reset = Number(run("gh", ["api", "rate_limit", "-q", ".resources.graphql.reset"]));
+    return reset > 0 ? new Date(reset * 1_000).toISOString() : null;
+  } catch {
+    return null;
+  }
+}
+
+function originRepo(root) {
+  const url = run("git", ["remote", "get-url", "origin"], { cwd: root });
+  const match = /github\.com[/:]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(url);
+  if (!match) throw new Error(`cannot read the GitHub repository from origin (${url})`);
+  return [match[1], match[2]];
+}
+
+/** `gh pr view` over REST, in its field names, for when GraphQL is spent. */
+function restPr(owner, repo, prRef, branch) {
+  let number = prRef ? /(\d+)\/?$/.exec(String(prRef))?.[1] : null;
+  if (!number) {
+    const [found] = JSON.parse(run("gh", ["api", `repos/${owner}/${repo}/pulls?head=${owner}:${branch}&state=all&per_page=1`]));
+    if (!found) throw new Error(`no PR found for branch ${branch}`);
+    number = found.number;
+  }
+  const data = JSON.parse(run("gh", ["api", `repos/${owner}/${repo}/pulls/${number}`]));
+  return {
+    number: data.number,
+    state: data.merged_at ? "MERGED" : String(data.state).toUpperCase(),
+    isDraft: Boolean(data.draft),
+    mergeStateStatus: String(data.mergeable_state ?? "unknown").toUpperCase(),
+    headRefOid: data.head.sha,
+    headRefName: data.head.ref,
+    baseRefName: data.base.ref,
+    url: data.html_url,
+  };
+}
+
+const FAILED_CHECK_CONCLUSIONS = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure"]);
+
+/** `gh pr checks` over REST (check runs + commit statuses), for when GraphQL is spent. */
+function restChecks(owner, repo, sha) {
+  const runs = JSON.parse(run("gh", ["api", "--paginate", "--slurp", `repos/${owner}/${repo}/commits/${sha}/check-runs?per_page=100`]))
+    .flatMap((page) => page.check_runs ?? []);
+  const newestRun = new Map();
+  for (const checkRun of runs) {
+    const previous = newestRun.get(checkRun.name);
+    if (!previous || String(checkRun.started_at ?? "") > String(previous.started_at ?? "")) newestRun.set(checkRun.name, checkRun);
+  }
+  const fromRuns = [...newestRun.values()].map((checkRun) => {
+    const done = checkRun.status === "completed";
+    const conclusion = String(checkRun.conclusion ?? "");
+    return {
+      name: checkRun.name,
+      state: (done ? conclusion : checkRun.status).toUpperCase(),
+      bucket: !done ? "pending" : FAILED_CHECK_CONCLUSIONS.has(conclusion) ? "fail" : conclusion === "skipped" || conclusion === "neutral" ? "skipping" : "pass",
+      link: checkRun.html_url ?? checkRun.details_url ?? null,
+    };
+  });
+  const statuses = JSON.parse(run("gh", ["api", `repos/${owner}/${repo}/commits/${sha}/status`])).statuses ?? [];
+  const fromStatuses = statuses.map((status) => ({
+    name: status.context,
+    state: String(status.state).toUpperCase(),
+    bucket: status.state === "pending" ? "pending" : status.state === "success" ? "pass" : "fail",
+    link: status.target_url ?? null,
+  }));
+  return [...fromRuns, ...fromStatuses];
+}
 
 function fetchThreads(owner, repo, number) {
   const nodes = [];
@@ -245,7 +326,8 @@ function formatText(summary) {
   const lines = [`next: ${summary.next}  head ${summary.headSha.slice(0, 9)} → ${summary.baseBranch}${summary.behindBase ? " (behind base)" : ""}`];
   lines.push(`ci: ${summary.ciRunning.length} running, ${summary.ciFailed.length} failed${summary.ciFailed.map((check) => `\n  FAIL ${check.name} ${check.link ?? ""}`).join("")}`);
   lines.push(`review bots running: ${summary.pendingReviewBots.join(", ") || "none"}`);
-  lines.push(`open threads: ${summary.openThreads.length}${summary.openThreads.map((thread) => `\n  ${thread.addressed ? "answer+resolve" : "FIX"} ${thread.commentId} ${thread.author} ${thread.path ?? ""}${thread.outdated ? " (outdated)" : ""}`).join("")}`);
+  if (summary.rateLimitNotes?.length) lines.push(`rate limit: ${summary.rateLimitNotes.join("; ")}`);
+  lines.push(summary.threadsUnavailable ? `open threads: NOT READ (${summary.threadsUnavailable})` : `open threads: ${summary.openThreads.length}${summary.openThreads.map((thread) => `\n  ${thread.addressed ? "answer+resolve" : "FIX"} ${thread.commentId} ${thread.author} ${thread.path ?? ""}${thread.outdated ? " (outdated)" : ""}`).join("")}`);
   lines.push(`review-body findings: ${summary.reviewFindings.length}${summary.reviewFindings.map((finding) => `\n  ${finding.key} ${finding.author} ${finding.path ?? ""}:${finding.line ?? ""} ${finding.title}`).join("")}`);
   lines.push(`new comments: ${summary.newComments.length}${summary.newComments.map((comment) => `\n  ${comment.id} ${comment.author} (${comment.type})`).join("")}`);
   lines.push(`bot notices: ${summary.botNotices.length}${summary.botNotices.map((notice) => `\n  ${notice.bot}: ${notice.notice}`).join("")}`);
@@ -257,25 +339,52 @@ function main() {
   const options = parseArgs(process.argv.slice(2));
   const root = run("git", ["rev-parse", "--show-toplevel"]);
   const branch = run("git", ["branch", "--show-current"]);
-  const pr = JSON.parse(run("gh", [
-    "pr", "view", ...(options.pr ? [options.pr] : []),
-    "--json", "number,state,isDraft,mergeStateStatus,headRefOid,headRefName,baseRefName,url",
-  ]));
+  // `gh pr view`, `gh pr checks` and the thread query spend GraphQL; the rest
+  // is REST. A spent GraphQL bucket reads the PR and its checks over REST and
+  // says when it resets, rather than failing the whole poll.
+  const rateLimitNotes = [];
+  let graphqlSpent = false;
+  const noteGraphqlSpent = (what) => {
+    if (!graphqlSpent) {
+      const resetAt = graphqlResetAt();
+      rateLimitNotes.push(`GitHub GraphQL rate limit spent${resetAt ? `; resets ${resetAt}` : ""}`);
+    }
+    graphqlSpent = true;
+    rateLimitNotes.push(what);
+  };
+  let pr;
+  try {
+    pr = JSON.parse(run("gh", [
+      "pr", "view", ...(options.pr ? [options.pr] : []),
+      "--json", "number,state,isDraft,mergeStateStatus,headRefOid,headRefName,baseRefName,url",
+    ]));
+  } catch (error) {
+    if (!isRateLimited(error)) throw error;
+    noteGraphqlSpent("PR read over REST");
+    const [restOwner, restRepo] = originRepo(root);
+    pr = restPr(restOwner, restRepo, options.pr, branch);
+  }
   const [owner, repo] = new URL(pr.url).pathname.split("/").filter(Boolean);
   const statePath = options.statePath
     ?? path.join(root, ".ade", "shipLane", `${pr.headRefName.replaceAll("/", "__")}.json`);
   // `gh pr checks` exits non-zero while a check is pending or has failed; its
   // JSON is still the answer.
-  let checksJson;
-  try {
-    checksJson = run("gh", ["pr", "checks", String(pr.number), "--json", "name,state,bucket,link"]);
-  } catch (error) {
-    checksJson = String(error.stdout ?? "").trim();
-    // A PR whose CI run is still queued has no check yet: an empty list, not an error.
-    if (!checksJson && /no checks reported/i.test(String(error.stderr ?? ""))) checksJson = "[]";
-    if (!checksJson) throw error;
+  let checks;
+  if (graphqlSpent) {
+    checks = restChecks(owner, repo, pr.headRefOid);
+  } else {
+    let checksJson;
+    try {
+      checksJson = run("gh", ["pr", "checks", String(pr.number), "--json", "name,state,bucket,link"]);
+    } catch (error) {
+      checksJson = String(error.stdout ?? "").trim();
+      // A PR whose CI run is still queued has no check yet: an empty list, not an error.
+      if (!checksJson && /no checks reported/i.test(String(error.stderr ?? ""))) checksJson = "[]";
+      if (!checksJson && isRateLimited(error)) noteGraphqlSpent("checks read over REST");
+      else if (!checksJson) throw error;
+    }
+    checks = graphqlSpent ? restChecks(owner, repo, pr.headRefOid) : JSON.parse(checksJson || "[]");
   }
-  const checks = JSON.parse(checksJson || "[]");
   const workflowRuns = JSON.parse(run("gh", [
     "api", `repos/${owner}/${repo}/actions/runs?head_sha=${pr.headRefOid}&per_page=100`,
     "-q", "[.workflow_runs[] | {name, status, conclusion, createdAt: .created_at, url: .html_url}]",
@@ -283,7 +392,21 @@ function main() {
   const slurp = (endpoint) => JSON.parse(run("gh", ["api", "--paginate", "--slurp", endpoint])).flat();
   const issueComments = slurp(`repos/${owner}/${repo}/issues/${pr.number}/comments`);
   const reviews = slurp(`repos/${owner}/${repo}/pulls/${pr.number}/reviews`);
-  const threads = fetchThreads(owner, repo, pr.number);
+  // Thread resolution exists only in GraphQL: with that bucket spent the
+  // threads are unread, and the poll says so instead of reporting none.
+  let threads = [];
+  let threadsUnavailable = null;
+  if (!graphqlSpent) {
+    try {
+      threads = fetchThreads(owner, repo, pr.number);
+    } catch (error) {
+      if (!isRateLimited(error)) throw error;
+      noteGraphqlSpent("review threads not read");
+    }
+  }
+  if (graphqlSpent) {
+    threadsUnavailable = rateLimitNotes[0] ?? "GitHub GraphQL rate limit spent";
+  }
   const behindBy = Number(run("gh", [
     "api", `repos/${owner}/${repo}/compare/${pr.baseRefName}...${pr.headRefOid}`, "-q", ".behind_by",
   ])) || 0;
@@ -299,6 +422,7 @@ function main() {
   }
   const summary = summarizePoll({
     pr, checks, workflowRuns, issueComments, reviews, threads, behindBy, localAhead, state: readState(statePath),
+    threadsUnavailable, rateLimitNotes,
   });
   process.stdout.write(options.text ? `${formatText(summary)}\n` : `${JSON.stringify(summary, null, 2)}\n`);
 }

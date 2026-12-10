@@ -6,6 +6,7 @@ import { FREE_TEXT_VALUE_FLAGS } from "./cliMachineTargeting";
 import {
   CHAT_FALLBACK_VERBS,
   CLI_COMMAND_ALIASES,
+  CliUsageError,
   VALUE_CARRIER_FLAGS,
   asString,
   connectMachineRuntimeDaemon,
@@ -21,6 +22,7 @@ import {
 } from "./cli";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { isBotId } from "../../desktop/src/shared/types/bots";
+import { parseForeignCallerSessionId } from "../../desktop/src/shared/runtimeClientNames";
 
 /* ──────────────────────────────────────────────────────────────────────────
    WHERE A CHAT LIVES — a chat id given without `--machine`.
@@ -117,6 +119,45 @@ export function chatIdForLookup(parsed: ParsedCli): string | null {
     id = readValue(args, ["--session", "--session-id"]) ?? firstStandalonePositional(args);
   }
   return id && /^[A-Za-z0-9_-]{8,128}$/.test(id) ? id : null;
+}
+
+/**
+ * A chat command given another machine's chat as this machine names it,
+ * `remote:<device>:<chat>` (what `$ADE_PARENT_CHAT_SESSION_ID` holds in a
+ * subagent started from another computer): the bare chat id, sent to that
+ * device with `--machine`, the same as typing both. Left as it was, no chat
+ * here has that id and the report went nowhere. A `remote:<device>:terminal`
+ * caller is a terminal, which takes no message: refused, naming why.
+ */
+export function routedFromForeignChatId(parsed: ParsedCli): ParsedCli {
+  const typed = parsed.command[0]?.toLowerCase() ?? "";
+  if ((CLI_COMMAND_ALIASES[typed] ?? typed) !== "chat") return parsed;
+  const args = parsed.command.slice(1);
+  const sub = firstPositional(args)?.toLowerCase() ?? "";
+  if (!CHAT_ID_SUBCOMMANDS.has(sub)) return parsed;
+  const raw = readValue(args, ["--session", "--session-id"]) ?? firstStandalonePositional(args);
+  if (!raw?.startsWith("remote:")) return parsed;
+  const foreign = parseForeignCallerSessionId(raw);
+  if (!foreign) {
+    throw new CliUsageError(`"${raw}" is not a chat id. A chat on another machine is remote:<machine>:<chat id>, or pass the chat id with --machine <name>.`);
+  }
+  if (!foreign.chatSessionId) {
+    throw new CliUsageError(`${raw} is a terminal on machine ${foreign.peerDeviceId}, not a chat, so it can't take a message.`);
+  }
+  if (parsed.options.allMachines) throw new CliUsageError(`${raw} names its machine; drop --all-machines.`);
+  const machine = parsed.options.machine?.trim();
+  if (machine && machine !== foreign.peerDeviceId) {
+    throw new CliUsageError(`${raw} is on machine ${foreign.peerDeviceId}, but --machine names ${machine}. Drop one.`);
+  }
+  const bare = foreign.chatSessionId;
+  const command = parsed.command.map((token) => {
+    if (token === raw) return bare;
+    const eq = token.indexOf("=");
+    return eq > 0 && token.slice(eq + 1) === raw && /^--session(-id)?$/.test(token.slice(0, eq))
+      ? `${token.slice(0, eq)}=${bare}`
+      : token;
+  });
+  return { command, options: { ...parsed.options, machine: foreign.peerDeviceId } };
 }
 
 type CacheEntry = { machineKey: string; machineName: string; at: number };

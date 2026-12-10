@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { proofCitationMarkdown } from "../../desktop/src/shared/proofCitation";
-import { CLOUD_PHONE_BUILD_TIMEOUT_MS, CLOUD_PHONE_CALL_TIMEOUT_MS, CLOUD_PHONE_MAX_MINUTES, cloudPhoneIdleMinutesOf } from "../../desktop/src/shared/cloudPhone";
+import { CLOUD_PHONE_BUILD_TIMEOUT_MS, CLOUD_PHONE_CALL_TIMEOUT_MS, CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_STATE_ACTIONS, cloudPhoneIdleMinutesOf } from "../../desktop/src/shared/cloudPhone";
 import { CLOUD_PHONE_ABILITIES, CLOUD_PHONE_ABILITY_WORDS, CLOUD_PHONE_DEVICES, CLOUD_PHONE_FOLDS, cloudPhoneAbilitiesOf, isCloudPhoneDevice } from "../../account-directory/src/cloud/contract";
 import {
   CLI_COMMAND_ALIASES,
@@ -591,6 +591,15 @@ export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]
   const options: GlobalOptions = { ...parsed.options, machine: null, allMachines: false, machineProject: null, machineWorkCopy: null };
   const verb = (command[0] ?? "status").toLowerCase();
   const call = callFor(verb, command.slice(1), () => buildRoot(parsed.options));
+  // A brain from before saved states sends them on as plain controls, after starting a phone
+  // that then refuses them: asked first with a status read, which never starts one.
+  const controlAction = call.action === "control" ? asString(call.args.action) : null;
+  if (controlAction && (CLOUD_PHONE_STATE_ACTIONS as readonly string[]).includes(controlAction)) {
+    const status = await readCloudPhoneStatus(parsed);
+    if (isRecord(status) && status.access === "on" && !brainKnowsControl(status, controlAction)) {
+      throw new CliToolError(`This computer runs an older ${BRAND.NAME} that can't keep cloud iPhone states, so no phone was started. Update ${BRAND.NAME}, then try again.`, { verb });
+    }
+  }
   const plan: CliPlan & { kind: "execute" } = {
     kind: "execute",
     label: `daex apple ${verb} (${BRAND.CLOUD_NAME} iPhone)`,
@@ -608,13 +617,8 @@ export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]
   return { output: `${textOf(call, value)}${filed ? `${filed}\n` : ""}`, exitCode: failed ? 1 : 0 };
 }
 
-/**
- * The end of `ade apple --help` when the command goes to the cloud iPhone:
- * the verbs it takes, and what this phone can and can't do (a status read,
- * which never starts a phone). The rest of the help is the Mac's.
- */
-export async function cloudIphoneHelpTail(parsed: ParsedCli): Promise<string> {
-  const verbs = `On the ${BRAND.CLOUD_NAME} iPhone (this chat's device), daex apple takes: ${[...Object.keys(VERBS), SHOW_VERB].join(", ")}.\n`;
+/** The brain's `cloud_phone.getStatus` (never starts a phone); null when it can't be read. */
+async function readCloudPhoneStatus(parsed: ParsedCli): Promise<unknown> {
   const options: GlobalOptions = { ...parsed.options, machine: null, allMachines: false, machineProject: null, machineWorkCopy: null, timeoutMs: 20_000 };
   const plan: CliPlan & { kind: "execute" } = {
     kind: "execute",
@@ -623,7 +627,27 @@ export async function cloudIphoneHelpTail(parsed: ParsedCli): Promise<string> {
     needsLiveRuntime: `the ${BRAND.CLOUD_NAME} iPhone`,
     shapeResult: (values) => values.result,
   };
-  const status = await executePlan(plan, options).then(unwrapActionEnvelope).catch(() => null);
+  return executePlan(plan, options).then(unwrapActionEnvelope).catch(() => null);
+}
+
+/**
+ * Whether the brain knows a `control` action: its `controlActions` say, and
+ * a brain from before that list knows the saved-state actions when its
+ * status has `build` (both came in the same release).
+ */
+function brainKnowsControl(status: Record<string, unknown>, action: string): boolean {
+  if (Array.isArray(status.controlActions)) return status.controlActions.includes(action);
+  return Object.hasOwn(status, "build");
+}
+
+/**
+ * The end of `ade apple --help` when the command goes to the cloud iPhone:
+ * the verbs it takes, and what this phone can and can't do (a status read,
+ * which never starts a phone). The rest of the help is the Mac's.
+ */
+export async function cloudIphoneHelpTail(parsed: ParsedCli): Promise<string> {
+  const verbs = `On the ${BRAND.CLOUD_NAME} iPhone (this chat's device), daex apple takes: ${[...Object.keys(VERBS), SHOW_VERB].join(", ")}.\n`;
+  const status = await readCloudPhoneStatus(parsed);
   const running = isRecord(status) && isRecord(status.phone) && status.phone.state !== "ended";
   return `\n${verbs}${isRecord(status) && status.access === "on" ? cloudPhoneAbilityLines(status, running) : ""}`;
 }

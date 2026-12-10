@@ -86,6 +86,7 @@ import {
   isCloudLaneMachineSelector,
   isMachineFanOutResult,
   locateChatOnOtherMachines,
+  otherMachinesForRefusalHint,
   runCloudLaneLaunch,
   withMachineColumns,
 } from "./cliMachineTargeting";
@@ -96,6 +97,7 @@ import {
   describeUnasked,
   formatChatLocate,
   locateChatOnAccount,
+  routedFromForeignChatId,
   routedToLocation,
   routedToScout,
   restingCloudChatLocation,
@@ -120,7 +122,7 @@ import { buildGithubIssuePlan } from "./cliGithubIssue";
 import { buildJiraPlan } from "./cliJira";
 import { decodeTerminalInputEscapes } from "./terminalInputEscapes";
 import { buildIssuePlan } from "./cliIssue";
-import { buildCodePlan, buildMessagesPlan, buildPasswordsPlan, formatPasswords, formatPasswordsCode, formatSecretsExec } from "./cliPasswords";
+import { SECRETS_EXEC_MAX_TIMEOUT_MS, buildCodePlan, buildMessagesPlan, buildPasswordsPlan, formatPasswords, formatPasswordsCode, formatSecretsExec, secretsExecExitCode } from "./cliPasswords";
 import { buildAppsPlan, buildMacAppPlan, runAppsMcpStdio } from "./cliApps";
 import { flagValueVerbRepair, withFlagValueVerbsMoved } from "./cliFlagValueVerbs";
 import fs from "node:fs";
@@ -3095,6 +3097,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex prs show <pr> --text                     One PR: state, branch, checks and reviews
     $ daex prs list-open --text                     List every open GitHub PR in the repo, keyed by head branch
     $ daex prs create --lane <lane> --base main     Open a GitHub PR from a lane; prints GitHub + ${BRAND.NAME} URLs
+                                                    --lane takes the lane's id or name; inside a lane it defaults to it
     $ daex prs create --lane <lane> --title "fix(web): new chats no longer spike CPU" --body-file pr.md
                                                     The text: "## Why", "## What changed", "## Evidence", "## Not checked".
                                                     Proof cited in it (![caption](ade-proof://<id>), or a proof-compare
@@ -4935,6 +4938,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex browser type --tab <tab-id> "hello"
     $ daex browser key --tab <tab-id> Enter
     $ daex browser scroll --tab <tab-id> --dy 700
+    $ daex browser scroll --tab <tab-id> --selector ".sidebar" --dy 400
     $ daex browser hover --tab <tab-id> --selector ".menu"
     $ daex browser drag --tab <tab-id> --handle obs-...:e:1 --to-selector ".dropzone"
     $ daex browser select-option --tab <tab-id> --selector "select#plan" --value pro
@@ -5470,7 +5474,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   \`copy\` are the person's (or an app the person gave full ${BRAND.NAME} MCP access);
   export is in the
   ${BRAND.NAME} desktop app (Settings › Passwords & Secrets).
-  --env NAME (repeatable) passes only those; --timeout 10m.
+  --env NAME (repeatable) passes only those; --timeout 10m (at most 60m).
+  It exits with the command's own exit code (124 if it timed out).
 
     $ daex secrets list --text                      List secret names and metadata
     $ daex secrets exec -- npm run deploy           Run a command with the secrets in its env
@@ -11638,7 +11643,9 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
       ],
     };
   if (sub === "create") {
-    const laneId = readLaneId(args) ?? readValue(args, ["--lane-id"]);
+    // --lane takes an id or a name (the host resolves names); inside a lane's
+    // worktree it defaults to that lane.
+    const laneId = readLaneId(args) ?? envLaneIdForLaneCommand();
     const input: JsonObject = {};
     input.laneId = requireValue(laneId, "laneId");
     maybePut(input, "baseBranch", readValue(args, ["--base", "--base-branch"]));
@@ -18308,6 +18315,19 @@ async function chatNotFoundHintNamingMachine(
 }
 
 /**
+ * The line naming the person's machines that can run a command this machine
+ * refused for its OS (`otherMachinesForRefusalHint`). Never throws: a hint
+ * that fails is left out, and the refusal stands alone.
+ */
+async function otherSystemRefusalHint(message: string, refusedOn: string | null): Promise<string | null> {
+  try {
+    return await otherMachinesForRefusalHint(message, parseCliArgs(process.argv.slice(2)).options, refusedOn);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The one home for "what command do I run next" on iOS simulator failures.
  *
  * Service messages state the fact and the code and stop there — they are shared
@@ -22020,6 +22040,8 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
           "scroll",
           collectGenericObjectArgs(args, {
             ...readBrowserAgentActionArgs(args),
+            // `--selector` & co.: scroll the element (or the scrollable box around it).
+            ...readBrowserClickTargetArgs(args),
             x: readNumberOption(args, ["--x"]),
             y: readNumberOption(args, ["--y"]),
             deltaX,
@@ -22371,7 +22393,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
       ? firstBrowserPositional(args)
       : null;
     if (value == null && label == null && index == null && !positional) {
-      throw new CliUsageError("browser select-option requires --value, --label, or --index.");
+      throw new CliUsageError("browser select-option requires --option-value, --option-label, --option-index, or a positional option value.");
     }
     return {
       kind: "execute",
@@ -24477,7 +24499,9 @@ function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote
     }
     const names = readRepeatedValues(args, ["--env", "--name"]);
     const timeoutValue = readValue(args, ["--timeout"]);
-    const timeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue) : 10 * 60_000;
+    const askedTimeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue) : 10 * 60_000;
+    // The brain caps a run at 60 minutes; say so rather than stop the command early in silence.
+    const timeoutMs = Math.min(askedTimeoutMs, SECRETS_EXEC_MAX_TIMEOUT_MS);
     return {
       kind: "execute",
       label: "secrets exec",
@@ -24489,6 +24513,11 @@ function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote
         timeoutMs,
       })],
       minTimeoutMs: timeoutMs + 30_000,
+      ...(askedTimeoutMs > timeoutMs
+        ? { progressNotice: `secrets exec: --timeout ${timeoutValue} is over the 60-minute limit; the command stops after 60 minutes.` }
+        : {}),
+      // The command's own exit code, in --json and --text alike (124 timed out, 128+n signal).
+      exitCodeFromResult: secretsExecExitCode,
     };
   }
   if (sub === "list" || sub === "ls") {
@@ -41512,6 +41541,20 @@ function formatPrComments(value: unknown): string {
   const threads = firstArray(value, ["reviewThreads", "threads"]);
   const comments = firstArray(value, ["comments", "issueComments"]);
   const lines = [`${BRAND.NAME} PR comments`];
+  // A failed thread read must never print as "no comments": an open review
+  // thread GitHub would not show blocks the merge all the same.
+  const threadsUnavailable = isRecord(value) ? asString(value.reviewThreadsUnavailable) : null;
+  if (threadsUnavailable) {
+    const retryAt = isRecord(value) ? asString(value.reviewThreadsRetryAt) : null;
+    const rateLimited = isRecord(value) && value.reviewThreadsRateLimited === true;
+    lines.push(
+      "",
+      rateLimited
+        ? `REVIEW THREADS NOT READ: GitHub's rate limit refused the read${retryAt ? ` (resets ${retryAt})` : ""}. Open threads may exist; do not merge on this answer.`
+        : "REVIEW THREADS NOT READ: GitHub refused the read. Open threads may exist; do not merge on this answer.",
+      `  GitHub said: ${threadsUnavailable}`,
+    );
+  }
   if (threads.length > 0) {
     lines.push(
       "",
@@ -41522,14 +41565,19 @@ function formatPrComments(value: unknown): string {
             ? thread.comments.filter(isRecord)
             : [];
           const first = threadComments[0] ?? {};
+          // Outdated unresolved threads still block "all conversations
+          // resolved"; they are listed so they can be resolved here too.
+          const state = thread.isResolved ? "resolved" : "open";
           return [
             thread.id,
-            thread.isResolved ? "resolved" : "open",
+            thread.isOutdated === true ? `${state} (outdated)` : state,
             `${cell(thread.path, 34)}${thread.line ? `:${thread.line}` : ""}`,
             first.body ?? thread.body,
           ];
         }),
         "(no review threads)",
+        // `prs resolve-thread` takes the id; a shortened one names nothing.
+        { fullColumns: ["thread"] },
       ),
     );
   }
@@ -41547,7 +41595,7 @@ function formatPrComments(value: unknown): string {
       ),
     );
   }
-  if (threads.length === 0 && comments.length === 0)
+  if (threads.length === 0 && comments.length === 0 && !threadsUnavailable)
     lines.push("(no comments)");
   // ADE shows every open thread as work that waits for a person. Say how to
   // close one out where the agent that handles it will read it.
@@ -43589,7 +43637,7 @@ function saveScreenshotResult(
   result: unknown,
   outPath: string | null,
   surface: "browser" | "app-control" = "browser",
-): { savedPath: string; width: number | null; height: number | null; bytes: number } {
+): { savedPath: string; width: number | null; height: number | null; bytes: number; warning?: string } {
   const unwrapped = unwrapActionEnvelope(result);
   const shot = isRecord(unwrapped) ? unwrapped : {};
   const dataUrl = asString(shot.dataUrl);
@@ -43614,11 +43662,15 @@ function saveScreenshotResult(
   // `--out` is the caller's own path and keeps the default mode.
   if (outPath) fs.writeFileSync(savedPath, bytes);
   else fs.writeFileSync(savedPath, bytes, { flag: "wx", mode: 0o600 });
+  // A blank capture of a hidden tab says so; dropping it here left the agent
+  // reviewing a white image with no reason why.
+  const warning = asString(shot.warning);
   return {
     savedPath,
     width: typeof shot.width === "number" ? shot.width : null,
     height: typeof shot.height === "number" ? shot.height : null,
     bytes: bytes.length,
+    ...(warning ? { warning } : {}),
   };
 }
 
@@ -44406,6 +44458,8 @@ function formatBrowserObservation(value: unknown): string {
   // row would cut it short.
   const narrowPageHint = asString(observation.narrowPageHint);
   if (narrowPageHint) sections.push("", `note: ${narrowPageHint}`);
+  const screenshotWarning = asString(observation.screenshotWarning);
+  if (screenshotWarning) sections.push("", `warning: ${screenshotWarning}`);
   if (elements.length) sections.push("", domElementTable(elements));
   if (consoleDiagnostics.length) {
     sections.push(
@@ -46361,10 +46415,14 @@ function summarizeProofFiling(
   const raw = unwrapActionEnvelope(values.result);
   const record = isRecord(raw) ? raw : {};
   const artifacts = firstArray(record, ["artifacts"]);
+  // The JSON after the stderr line says the same (ok: false, then the reason
+  // last), so a caller that keeps only the output's tail still sees it failed.
   const fail = (reason: string): never => {
     throw new CliToolError(`${spec.command} failed — ${reason}`, {
+      ok: false,
       command: spec.command,
       result: raw ?? null,
+      error: `${spec.command} failed — ${reason}`,
     });
   };
   if (!artifacts.length) {
@@ -46484,6 +46542,9 @@ function summarizeProofFiling(
     ...(warnings.length ? { warnings } : {}),
     ...(capturedFrom ? { capturedFrom } : {}),
     ...(userBrowserTarget ? { userBrowserTarget } : {}),
+    // The cite lines and the confirmation close the JSON, so its tail alone
+    // reads as a success (a failure ends on `ok: false` and its reason).
+    cite: artifacts.map((artifact) => proofArtifactCitation(artifact)).filter(Boolean),
     confirmation:
       `Attached ${artifacts.length} artifact${artifacts.length === 1 ? "" : "s"} `
       + `to ${owner} (${title})`,
@@ -47531,12 +47592,40 @@ function createLinkOwnershipResolver(
           : target.kind === "automation-run"
             ? { sessionId: target.sessionId ?? "" }
             : target.repoOwner && target.repoName ? { repo: `${target.repoOwner}/${target.repoName}` } : {};
-      return parseDeeplinkOwnership(unwrapToolResult(await linked.call("get_link_ownership", subject)));
+      const own = parseDeeplinkOwnership(
+        unwrapToolResult(await linked.call("get_link_ownership", subject).catch(() => null)),
+      );
+      if (own) return own;
     } catch {
-      return null;
+      // No brain for this folder: the chat may still be found below.
     } finally {
       if (connection) await Promise.resolve(connection.close()).catch(() => undefined);
     }
+    // A chat this folder's project does not hold (another project here, or
+    // another machine): its machine and project from where it lives, so the
+    // link opens it in the app instead of as a web page.
+    const sessionId = target.kind === "session" || target.kind === "automation-run" ? target.sessionId?.trim() : null;
+    if (!sessionId) return null;
+    return await chatLinkOwnershipFromAccount(options, sessionId).catch(() => null);
+  };
+}
+
+/** The ownership of a chat found on the account (`chats.locate`), or null for a chat no project holds. */
+async function chatLinkOwnershipFromAccount(options: GlobalOptions, sessionId: string): Promise<DeeplinkOwnership | null> {
+  const report = await locateChatOnAccount(options, sessionId);
+  if (report.matches.length !== 1) return null;
+  const match = report.matches[0]!;
+  if (match.scope.kind !== "project") return null;
+  const { localLinkOwnership, accountProjectIdForCopy } = await import("./services/projects/localLinkOwnership");
+  if (match.isThisMachine) {
+    return match.scope.rootPath ? localLinkOwnership(match.scope.rootPath) : null;
+  }
+  if (!match.machineKey) return null;
+  const accountProjectId = accountProjectIdForCopy(match.machineKey, match.scope.projectId);
+  return {
+    accountMachineKey: match.machineKey,
+    projectId: match.scope.projectId,
+    ...(accountProjectId ? { accountProjectId } : {}),
   };
 }
 
@@ -47697,6 +47786,16 @@ const FOLLOW_SHELL_QUIET_NOTICE_MS = 2 * 60_000;
  * ends; the other machine starts the command with no pager or git prompt.
  */
 const FOLLOW_SHELL_QUIET_LIMIT_MS = 30 * 60_000;
+/**
+ * How long `--wait` keeps retrying a read that failed on the way (the
+ * machine directory timed out, the link to the other machine dropped) before
+ * it gives up. The command keeps running there either way.
+ */
+const FOLLOW_SHELL_RETRY_BUDGET_MS = 3 * 60_000;
+const FOLLOW_SHELL_RETRY_MAX_DELAY_MS = 15_000;
+/** A read failure that a retry can get past: the way there, not the terminal. */
+const FOLLOW_SHELL_TRANSIENT_ERROR =
+  /machine directory timed out|couldn't reach the machine directory|timed out|timeout|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|socket hang up|connection (?:closed|lost|reset|dropped)|not connected|offline|unreachable|try again/i;
 /** A screen code cut off at the end of a read: a lone ESC, a CSI with no final byte, an unterminated OSC. */
 // eslint-disable-next-line no-control-regex
 const FOLLOW_SHELL_PARTIAL_CODE = /\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*\x1b?|[ -/]*)$/;
@@ -47715,8 +47814,43 @@ async function followShellToExit(
   const created = isRecord(createdValue) ? createdValue : {};
   const terminalId = asString(created.sessionId);
   if (!terminalId) throw new CliExecutionError(`The shell started, but ${BRAND.NAME} did not say which terminal it is.`, { result: created });
-  const call = async (domain: string, action: string, args: JsonObject): Promise<unknown> =>
+  // The commands that read or stop the shell, on the machine it runs on.
+  const onMachine = options.machine?.trim()
+    ? ` --machine ${quoteShellArg(options.machine.trim())}${options.machineProject?.trim() ? ` --machine-project ${quoteShellArg(options.machineProject.trim())}` : ""}`
+    : "";
+  const ptyId = asString(created.ptyId);
+  const readAndStop = `Read it: daex terminal read --terminal ${terminalId}${onMachine} --text`
+    + (ptyId ? ` · stop it: daex shell close ${ptyId}${onMachine}` : "");
+  const once = async (domain: string, action: string, args: JsonObject): Promise<unknown> =>
     unwrapActionEnvelope(unwrapToolResult(await connection.request("ade/actions/call", { name: "run_ade_action", arguments: { domain, action, args } })));
+  // A read that fails on the way (a directory lookup timing out mid-run) is
+  // retried with backoff for a while: the command runs on regardless, and
+  // dropping the wait over one slow lookup left the caller with no exit code.
+  const call = async (domain: string, action: string, args: JsonObject): Promise<unknown> => {
+    let firstFailureAt: number | null = null;
+    let delayMs = 1_000;
+    for (;;) {
+      try {
+        const value = await once(domain, action, args);
+        if (firstFailureAt !== null) process.stderr.write("· reconnected; still following the command.\n");
+        return value;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!FOLLOW_SHELL_TRANSIENT_ERROR.test(message)) throw error;
+        firstFailureAt ??= Date.now();
+        if (Date.now() - firstFailureAt >= FOLLOW_SHELL_RETRY_BUDGET_MS) {
+          throw new CliToolError(
+            `Lost touch with the command for ${Math.round(FOLLOW_SHELL_RETRY_BUDGET_MS / 60_000)} minutes (${message}), so ${BRAND.NAME} stopped waiting. `
+              + `It may still be running. ${readAndStop} · follow it: daex terminal watch ${terminalId}${onMachine} --text`,
+            { terminalId, ...(ptyId ? { ptyId } : {}), status: "unknown", error: message },
+          );
+        }
+        if (delayMs === 1_000) process.stderr.write(`\n· ${message} Retrying; the command keeps running there.\n`);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        delayMs = Math.min(delayMs * 2, FOLLOW_SHELL_RETRY_MAX_DELAY_MS);
+      }
+    }
+  };
   let since: number | undefined;
   let output = "";
   // When the shell last printed something (the start counts).
@@ -47758,13 +47892,6 @@ async function followShellToExit(
     return read;
   };
   let quietNoticeSent = false;
-  // The commands that read or stop the shell, on the machine it runs on.
-  const onMachine = options.machine?.trim()
-    ? ` --machine ${quoteShellArg(options.machine.trim())}${options.machineProject?.trim() ? ` --machine-project ${quoteShellArg(options.machineProject.trim())}` : ""}`
-    : "";
-  const ptyId = asString(created.ptyId);
-  const readAndStop = `Read it: daex terminal read --terminal ${terminalId}${onMachine} --text`
-    + (ptyId ? ` · stop it: daex shell close ${ptyId}${onMachine}` : "");
   for (;;) {
     const read = await readMore();
     // A brain older than the read's status falls back to the terminal list.
@@ -48031,12 +48158,17 @@ async function executePlan(
             // whether the runtime refused the path, the roots, or the caller
             // root. A caller that only greps stderr must not have to know
             // which layer said no.
-            throw new CliToolError(
-              `${plan.proofFiling.command} failed — ${
-                error instanceof Error ? error.message : String(error)
-              }`,
-              { command: plan.proofFiling.command, step: step.key },
-            );
+            const failure = `${plan.proofFiling.command} failed — ${
+              error instanceof Error ? error.message : String(error)
+            }`;
+            // The JSON details end on the reason, not a bare `step`, so the
+            // tail of the output alone reads as a failure.
+            throw new CliToolError(failure, {
+              ok: false,
+              command: plan.proofFiling.command,
+              step: step.key,
+              error: failure,
+            });
           }
           throw error;
         }
@@ -48647,7 +48779,8 @@ async function runCli(
     await applyAccountProjectSelector(chosen.options);
     return await withShellScopeFor(chosen.options, async () => await runCloudIphoneCommand(chosen, cloudCommand));
   }
-  const parsed = extractMachineTargeting(chosen);
+  // A `remote:<device>:<chat>` id (a cross-machine parent) goes to its device as `<chat> --machine <device>`.
+  const parsed = routedFromForeignChatId(extractMachineTargeting(chosen));
   await applyAccountProjectSelector(parsed.options);
   return await withShellScopeFor(parsed.options, async () => {
     if (isChatLocateCommand(parsed.command)) return await runChatLocate(parsed);
@@ -49381,7 +49514,7 @@ async function runParsedCli(
             ["saved", saved.savedPath],
             ["size", saved.width && saved.height ? `${saved.width}x${saved.height}` : null],
             ["bytes", saved.bytes],
-          ])}\n`
+          ])}\n${saved.warning ? `warning: ${saved.warning}\n` : ""}`
           : formatOutput(saved, parsed.options, undefined),
         exitCode: 0,
       };
@@ -49591,6 +49724,8 @@ async function main(): Promise<void> {
       if (androidHint) await writeProcessOutput(process.stderr, `${androidHint}\n`);
       const machineHint = await chatNotFoundHintNamingMachine(error.message, process.argv.slice(2));
       if (machineHint) await writeProcessOutput(process.stderr, `${machineHint}\n`);
+      const systemHint = await otherSystemRefusalHint(error.message, refusedOnOtherMachine ? String((error.details as JsonObject).machine) : null);
+      if (systemHint) await writeProcessOutput(process.stderr, `${systemHint}\n`);
       if (error.details !== undefined) {
         await writeProcessOutput(
           process.stderr,
@@ -49607,6 +49742,8 @@ async function main(): Promise<void> {
       const cause = typeof error.details.cause === "string" ? error.details.cause : "";
       const machineHint = await chatNotFoundHintNamingMachine(`${error.message}\n${cause}`, process.argv.slice(2));
       if (machineHint) await writeProcessOutput(process.stderr, `${machineHint}\n`);
+      const systemHint = await otherSystemRefusalHint(`${error.message}\n${cause}`, null);
+      if (systemHint) await writeProcessOutput(process.stderr, `${systemHint}\n`);
       await writeProcessOutput(
         process.stderr,
         `${JSON.stringify(error.details, null, 2)}\n`,

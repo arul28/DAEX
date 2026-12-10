@@ -1154,7 +1154,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       const label = typeof input.label === "string" ? input.label : null;
       const index = optionalFiniteNumber(input.index);
       if (value == null && label == null && index == null) {
-        throw new Error("Browser selectOption requires --value, --label, or --index.");
+        throw new Error("Browser selectOption requires an option: --option-value, --option-label, or --option-index.");
       }
       await focusElementTarget(tab, input, { select: false });
       const result = await evaluateFocusedElementScript(tab.webContents, SELECT_OPTION_FUNCTION, {

@@ -2341,6 +2341,7 @@ DAEX browser
     $ daex browser type --tab <tab-id> "hello"
     $ daex browser key --tab <tab-id> Enter
     $ daex browser scroll --tab <tab-id> --dy 700
+    $ daex browser scroll --tab <tab-id> --selector ".sidebar" --dy 400
     $ daex browser hover --tab <tab-id> --selector ".menu"
     $ daex browser drag --tab <tab-id> --handle obs-...:e:1 --to-selector ".dropzone"
     $ daex browser select-option --tab <tab-id> --selector "select#plan" --value pro

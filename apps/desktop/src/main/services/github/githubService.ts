@@ -93,8 +93,10 @@ import {
   classifyGitHubAuthFailure,
   classifyGitHubGraphqlCredentialFailure,
   GitHubRateLimitError,
+  githubRateLimitErrorMessage,
   githubRateLimitResourceForPath,
   githubRateLimitRetryAtMs,
+  withGithubRateLimitResource,
   isTransientGithubProbeFailure,
   readGitHubRateLimitState,
 } from "./githubRateLimit";
@@ -1849,11 +1851,16 @@ export function createGithubService({
           data,
           `GitHub API request failed (HTTP ${response.status})`,
         );
-        const failure = classifyGitHubAuthFailure({
+        const classified = classifyGitHubAuthFailure({
           status: response.status,
           message,
           headers: response.headers,
         });
+        // A refusal names the bucket the request spent, even when GitHub's
+        // headers did not, so it does not park the credential's other bucket.
+        const failure = classified.authFailure.kind === "rate_limited"
+          ? { ...classified, rateLimit: withGithubRateLimitResource(classified.rateLimit, rateLimitResource) }
+          : classified;
         const { repositoryNotFound, ambiguousRepositoryNotFound } =
           repositoryFallback.classifyFailure(candidate, response.status);
         if (!repositoryNotFound) {
@@ -1893,11 +1900,8 @@ export function createGithubService({
         }
         if (attemptError.authFailure.kind === "rate_limited") {
           const resetAtMs = githubRateLimitRetryAtMs(attemptError.authFailure, attemptError.rateLimit);
-          const resetDetail = resetAtMs == null
-            ? "rate limit exceeded"
-            : `rate limit exceeded; resets at ${new Date(resetAtMs).toLocaleString()}`;
           throw new GitHubRateLimitError(
-            `${attemptError.message} (${resetDetail})`,
+            githubRateLimitErrorMessage(attemptError.message, resetAtMs, attemptError.rateLimit?.resource ?? rateLimitResource),
             resetAtMs,
             attemptError.rateLimit,
           );
@@ -1905,9 +1909,12 @@ export function createGithubService({
         throw attemptError;
       }
 
-      const graphqlFailure = rateLimitResource === "graphql"
+      const graphqlClassified = rateLimitResource === "graphql"
         ? classifyGitHubGraphqlCredentialFailure(data, response.headers)
         : null;
+      const graphqlFailure = graphqlClassified?.authFailure.kind === "rate_limited"
+        ? { ...graphqlClassified, rateLimit: withGithubRateLimitResource(graphqlClassified.rateLimit, rateLimitResource) }
+        : graphqlClassified;
       if (graphqlFailure) {
         const { repositoryNotFound } = repositoryFallback.classifyFailure(
           candidate,
@@ -1935,7 +1942,11 @@ export function createGithubService({
         if (canTryNext) continue;
         if (attemptError.authFailure.kind === "rate_limited") {
           const resetAtMs = githubRateLimitRetryAtMs(attemptError.authFailure, attemptError.rateLimit);
-          throw new GitHubRateLimitError(attemptError.message, resetAtMs, attemptError.rateLimit);
+          throw new GitHubRateLimitError(
+            githubRateLimitErrorMessage(attemptError.message, resetAtMs, attemptError.rateLimit?.resource ?? rateLimitResource),
+            resetAtMs,
+            attemptError.rateLimit,
+          );
         }
         throw attemptError;
       }
@@ -1972,11 +1983,8 @@ export function createGithubService({
       ?? unavailableError;
     if (exhausted?.authFailure.kind === "rate_limited") {
       const resetAtMs = githubRateLimitRetryAtMs(exhausted.authFailure, exhausted.rateLimit);
-      const resetDetail = resetAtMs == null
-        ? "rate limit exceeded"
-        : `rate limit exceeded; resets at ${new Date(resetAtMs).toLocaleString()}`;
       throw new GitHubRateLimitError(
-        `${exhausted.message} (${resetDetail})`,
+        githubRateLimitErrorMessage(exhausted.message, resetAtMs, exhausted.rateLimit?.resource ?? rateLimitResource),
         resetAtMs,
         exhausted.rateLimit,
       );

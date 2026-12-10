@@ -591,6 +591,11 @@ daex shell start --machine "Windows PC" --wait -- npm test   # one command there
 daex files push --machine "Windows PC" ./fixture.bin test/   # one file into your code there (pull copies back)
 ```
 
+- A command refused because it needs another OS (macOS, Windows) names your
+  online machines that can run it, with the `--machine "<name>"` to add, or the
+  DAEX Cloud option when none fits. Ask the person once, then run it there;
+  never call the check unverifiable.
+
 - Put all the steps of a task in one `--machine` call (`-- sh -c "npm ci && npm test"`,
   or a script you run once). Each call opens a new shell there and syncs
   your code there again. Do not run single commands one call at a time. Move files

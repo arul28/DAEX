@@ -902,6 +902,42 @@ describe("adeRpcServer", () => {
     expect(runtime.fileService.stopWatching).toHaveBeenCalledTimes(3);
   });
 
+  it("never reports unreadable review threads as none, and lists outdated open threads", async () => {
+    const { runtime } = createRuntime();
+    const handler = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
+    await initialize(handler, { role: "cto" });
+    const thread = (id: string, isResolved: boolean, isOutdated: boolean) => ({
+      id, isResolved, isOutdated, path: "src/a.ts", line: 1, originalLine: 1, startLine: null, originalStartLine: null,
+      diffSide: "RIGHT", url: null, createdAt: null, updatedAt: null,
+      comments: [{ id: `${id}-c`, author: "bot", authorAvatarUrl: null, body: "fix", url: null, createdAt: null, updatedAt: null }],
+    });
+
+    runtime.prService.getReviewThreads = vi.fn(async () => [
+      thread("current", false, false),
+      thread("outdated", false, true),
+      thread("done", true, false),
+    ]);
+    const read = await callTool(handler, "pr_get_review_comments", { prId: "pr-1" });
+    // GitHub keeps an outdated unresolved thread blocking the merge, so it must be resolvable from here.
+    expect(read.reviewThreads.map((entry: { id: string }) => entry.id)).toEqual(["current", "outdated"]);
+    expect(read.summary.actionableReviewThreadCount).toBe(2);
+    expect(read.summary.outdatedReviewThreadCount).toBe(1);
+
+    const resetAtMs = Date.parse("2026-12-10T12:00:00.000Z");
+    runtime.prService.getReviewThreads = vi.fn(async () => {
+      throw Object.assign(new Error("API rate limit already exceeded"), {
+        authFailure: { kind: "rate_limited" },
+        rateLimitResetAtMs: resetAtMs,
+      });
+    });
+    const refused = await callTool(handler, "pr_get_review_comments", { prId: "pr-1" });
+    expect(refused.reviewThreadsUnavailable).toContain("rate limit");
+    expect(refused.reviewThreadsRateLimited).toBe(true);
+    expect(refused.reviewThreadsRetryAt).toBe("2026-12-10T12:00:00.000Z");
+    // Unknown is not zero: a count of 0 would read as "no open threads".
+    expect(refused.summary.actionableReviewThreadCount).toBeNull();
+  });
+
   it("hides direct PTY RPC methods from external sessions", async () => {
     const { runtime } = createRuntime();
     const handler = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });

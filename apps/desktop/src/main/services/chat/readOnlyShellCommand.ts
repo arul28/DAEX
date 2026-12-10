@@ -36,7 +36,7 @@ export type ReadOnlyShellOptions = { programs?: ReadonlySet<string> };
 const READ_ONLY_PROGRAMS: ReadonlySet<string> = new Set([
   "ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "rg", "pwd", "echo", "which", "where",
   "stat", "tree", "du", "df", "find", "sort", "uniq", "cut", "jq", "date", "basename",
-  "dirname", "realpath", "nl", "cd", "true", "whoami", "uname",
+  "dirname", "realpath", "nl", "cd", "true", "whoami", "uname", "strings",
 ]);
 
 /** PowerShell readers and their read-only aliases, lowercased. */
@@ -600,6 +600,134 @@ function adeCommandIsReadOnly(args: string[]): boolean {
   return Boolean(second && READ_ONLY_ADE.has(`${group} ${second}`));
 }
 
+/**
+ * sed options that only change how it reads or prints. Anything else is
+ * refused: `-i`/`-I`/`--in-place` edit files, `-f` reads a script this check
+ * cannot see, BSD `-a` opens `w` files early, and GNU takes any prefix of a
+ * long option (`--in` is `--in-place`), so only these exact words pass.
+ */
+const SED_FLAG_LETTERS = new Set(["n", "E", "r", "s", "u", "z"]);
+const SED_LONG_FLAGS: ReadonlySet<string> = new Set(["--quiet", "--silent", "--regexp-extended", "--separate", "--unbuffered", "--null-data", "--posix", "--sandbox"]);
+/** sed commands that only print, or move text between its own buffers. */
+const SED_PLAIN_COMMANDS = new Set(["p", "P", "=", "d", "D", "n", "N", "h", "H", "g", "G", "x"]);
+/** A sed address: a line, `$`, `first~step`, or `/regex/` (with `I`/`M`). */
+const SED_ADDRESS = String.raw`(?:\d+(?:~\d+)?|\$|/(?:[^/\\\n]|\\.)*/[IM]*)`;
+const SED_ADDRESS_RANGE = new RegExp(String.raw`^${SED_ADDRESS}(?:\s*,\s*(?:${SED_ADDRESS}|[+~]\d+))?`);
+
+/**
+ * Whether a sed script only reads: every command prints (`p`, `=`, `l`),
+ * stops (`q`), deletes from its own output (`d`), or substitutes into its
+ * output (`s` with flags among `g p i I m M` and digits, `y`). `w`, `W`,
+ * `r`, `R`, `e`, the `w` and `e` flags of `s`, labels and branches, and the
+ * text commands (`a`, `i`, `c`) are all refused: a script that cannot be read
+ * this strictly is refused rather than judged.
+ */
+function sedScriptIsReadOnly(script: string): boolean {
+  let i = 0;
+  const skipSpace = () => { while (i < script.length && /[ \t]/.test(script[i]!)) i += 1; };
+  // After a command: only spaces, then the end, `;`, a newline or a block's `}`.
+  const atCommandEnd = (): boolean => {
+    skipSpace();
+    return i >= script.length || script[i] === ";" || script[i] === "\n" || script[i] === "}";
+  };
+  while (i < script.length) {
+    const char = script[i]!;
+    if (/[\s;}]/.test(char)) {
+      i += 1;
+      continue;
+    }
+    const address = SED_ADDRESS_RANGE.exec(script.slice(i));
+    if (address) i += address[0].length;
+    skipSpace();
+    if (script[i] === "!") {
+      i += 1;
+      skipSpace();
+    }
+    const command = script[i];
+    if (command === undefined) return false;
+    i += 1;
+    if (command === "{") continue;
+    if (SED_PLAIN_COMMANDS.has(command)) {
+      if (!atCommandEnd()) return false;
+      continue;
+    }
+    if (command === "q" || command === "Q" || command === "l") {
+      while (i < script.length && /\d/.test(script[i]!)) i += 1;
+      if (!atCommandEnd()) return false;
+      continue;
+    }
+    if (command === "s" || command === "y") {
+      const delimiter = script[i];
+      if (!delimiter || /[\w\s\\]/.test(delimiter)) return false;
+      i += 1;
+      // The pattern and the replacement, each up to an unescaped delimiter (a backslash escapes any character).
+      for (let part = 0; part < 2; part += 1) {
+        while (i < script.length && script[i] !== delimiter) {
+          if (script[i] === "\n") return false;
+          i += script[i] === "\\" ? 2 : 1;
+        }
+        if (i >= script.length) return false;
+        i += 1;
+      }
+      // `s` flags that only change the match or print; `w` (write) and `e` (run) end the scan and are refused.
+      if (command === "s") while (i < script.length && /[gpiImM0-9]/.test(script[i]!)) i += 1;
+      if (!atCommandEnd()) return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+/** sed with only reading options and a script that only reads (`sed -n '1,50p' file`). */
+function sedCommandIsReadOnly(args: string[]): boolean {
+  const scripts: string[] = [];
+  const positionals: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const word = args[index]!;
+    if (word === "--") {
+      positionals.push(...args.slice(index + 1));
+      break;
+    }
+    if (word === "--expression") {
+      const next = args[++index];
+      if (next === undefined) return false;
+      scripts.push(next);
+      continue;
+    }
+    if (word.startsWith("--expression=")) {
+      scripts.push(word.slice("--expression=".length));
+      continue;
+    }
+    if (word.startsWith("--")) {
+      if (!SED_LONG_FLAGS.has(word)) return false;
+      continue;
+    }
+    if (word.startsWith("-") && word.length > 1) {
+      // A short cluster (`-nE`); `e` takes the rest of it, or the next word, as a script.
+      for (let j = 1; j < word.length; j += 1) {
+        const letter = word[j]!;
+        if (letter === "e") {
+          const rest = word.slice(j + 1);
+          const value = rest || args[++index];
+          if (value === undefined) return false;
+          scripts.push(value);
+          break;
+        }
+        if (!SED_FLAG_LETTERS.has(letter)) return false;
+      }
+      continue;
+    }
+    positionals.push(word);
+  }
+  if (scripts.length === 0) {
+    const script = positionals.shift();
+    if (script === undefined) return false;
+    scripts.push(script);
+  }
+  return scripts.every(sedScriptIsReadOnly);
+}
+
 function gitCommandIsReadOnly(args: string[]): boolean {
   let rest = args;
   while (rest.length > 0) {
@@ -650,6 +778,7 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   // `uniq in out` writes `out`.
   if (program === "uniq") return args.filter((word) => !word.startsWith("-")).length <= 1;
   if (program === "sort") return !args.some((word) => SORT_WRITING_OPTIONS.test(word));
+  if (program === "sed") return sedCommandIsReadOnly(args);
   if (READ_ONLY_PROGRAMS.has(program)) return true;
   return dialect === "powershell" && POWERSHELL_READ_ONLY_PROGRAMS.has(program);
 }

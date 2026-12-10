@@ -242,6 +242,7 @@ names the `daex cloud wake <id>` to run. A subagent's report to its parent on a
 sleeping cloud computer wakes it too.
 `daex cloud work-state` lists the lanes with work not pushed yet. Freeing a computer (keeping its lane) is refused while the agent works: stop it or wait.
 With nobody there you cannot change a size: ask with `daex cloud resize --request`, as in Never.
+A command that ends with "Killed" (exit 137) on a cloud computer ran out of memory. Don't narrow the check or work around it: run `daex cloud resize --request --size <next size> --reason "<what ran out of memory>"` so the person can choose a bigger size (Small 4 GB → Medium; an 8 GB computer → X-Large).
 `daex cloud invite --text` shows the person's invite link, friends joined and credits earned. Only the person enters a friend's invite, in Settings › Account.
 
 Cloud computers update themselves when idle or asleep, never while work runs.

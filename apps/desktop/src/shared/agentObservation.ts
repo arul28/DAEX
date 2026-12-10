@@ -655,17 +655,41 @@ function(inputArg) {
     if (candidate.area !== incumbent.area) return candidate.area < incumbent.area;
     return candidate.depth > incumbent.depth;
   };
-  const findByText = (text) => {
+  // Every element a selector matches, as the scope a text match searches
+  // inside (a selector and a text given together).
+  const findScopes = (selector) => {
+    const scopes = [];
+    let invalidSelector = false;
+    for (const ctx of contexts) {
+      if (!contextMatches(ctx)) continue;
+      try {
+        for (const node of Array.from(ctx.root.querySelectorAll(selector))) scopes.push({ node, ctx });
+      } catch (error) {
+        invalidSelector = true;
+      }
+    }
+    return invalidSelector && !scopes.length ? { error: "Invalid element selector: " + String(selector) } : scopes;
+  };
+  // scopes: only inside these elements (a selector's matches); null for the whole page.
+  const findByText = (text, scopes) => {
     const needle = lowerText(text);
     if (!needle) return null;
     const candidates = [];
     const seen = new Set();
-    for (const ctx of contexts) {
-      if (!contextMatches(ctx)) continue;
-      for (const raw of Array.from(ctx.root.querySelectorAll(clickableSelector))) {
-        if (!raw || seen.has(raw) || !isDisplayed(raw, ctx)) continue;
-        seen.add(raw);
-        candidates.push({ node: raw, ctx });
+    const addCandidate = (raw, ctx) => {
+      if (!raw || seen.has(raw) || !isDisplayed(raw, ctx)) return;
+      seen.add(raw);
+      candidates.push({ node: raw, ctx });
+    };
+    if (scopes) {
+      for (const scope of scopes) {
+        if (scope.node.matches(clickableSelector)) addCandidate(scope.node, scope.ctx);
+        for (const raw of Array.from(scope.node.querySelectorAll(clickableSelector))) addCandidate(raw, scope.ctx);
+      }
+    } else {
+      for (const ctx of contexts) {
+        if (!contextMatches(ctx)) continue;
+        for (const raw of Array.from(ctx.root.querySelectorAll(clickableSelector))) addCandidate(raw, ctx);
       }
     }
     // One pass over the controls: the most specific exact match wins, and the
@@ -716,7 +740,7 @@ function(inputArg) {
       }
       return best;
     };
-    const wholePage = () => contexts.map((ctx) => ({ node: ctx.root, ctx }));
+    const wholePage = () => scopes || contexts.map((ctx) => ({ node: ctx.root, ctx }));
     let textBest = smallestShownText(includesBest
       ? [{ node: includesBest.entry.node, ctx: includesBest.entry.ctx }]
       : wholePage());
@@ -744,6 +768,12 @@ function(inputArg) {
   };
   const targetFromLocate = () => {
     if (!locate) return null;
+    // Both: the text is searched for inside the selector's matches only, never elsewhere on the page.
+    if (typeof locate.selector === "string" && locate.selector.trim() && typeof locate.text === "string" && locate.text.trim()) {
+      const scopes = findScopes(locate.selector.trim());
+      if (!Array.isArray(scopes)) return scopes;
+      return scopes.length ? findByText(locate.text.trim(), scopes) : null;
+    }
     if (typeof locate.selector === "string" && locate.selector.trim()) return findBySelector(locate.selector.trim());
     if (typeof locate.testId === "string" && locate.testId.trim()) return findByTestId(locate.testId.trim());
     if (typeof locate.text === "string" && locate.text.trim()) return findByText(locate.text.trim());

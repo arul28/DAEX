@@ -1,5 +1,6 @@
 import { scrubString } from "../../../shared/sentry/scrub";
 import { BRAND } from "../../../shared/brand";
+import { cloudTierWithMoreMemory } from "../../../shared/cloudTiers";
 
 /**
  * What a chat is told when ADE Cloud's memory guard stopped a process
@@ -68,11 +69,40 @@ export function formatCloudMemoryKillNotice(kill: CloudMemoryKillReport): string
     + "For more memory, move the lane to a bigger size: the agent can ask you for one.";
 }
 
+/**
+ * The one line that tells an agent what to do after a memory kill on a
+ * computer of `totalGb`: ask the person for a bigger size on a card instead
+ * of quietly narrowing the check (owner, 2026-12-10). The size named is the
+ * next one with more memory; at the biggest there is none to ask for.
+ */
+export function cloudMemoryKillResizeHint(totalGb: number): string {
+  const size = cloudTierWithMoreMemory(totalGb);
+  if (!size) return "This is already the biggest size: use less memory (fewer parallel jobs), and tell the person if the check still can't run.";
+  return `Don't narrow the check or work around it: run \`${BRAND.CLI} cloud resize --request --size ${size} --reason "<what ran out of memory>"\` so the person can choose a bigger size.`;
+}
+
+/**
+ * Whether a shell command's output says the command was SIGKILLed: exit code
+ * 137 (128 + 9), or the shell's "Killed" job line. On a cloud computer that
+ * is the memory guard or the kernel's out-of-memory killer.
+ */
+export function shellOutputLooksMemoryKilled(output: string): boolean {
+  if (!output) return false;
+  return /\b(?:exit(?:ed with)? (?:code|status)|code)[\s:=]*137\b/i.test(output)
+    || /^Killed\s*$|\s\d+\s+Killed\s/m.test(output);
+}
+
+/** What an agent reads mid-turn when one of its shell commands was killed for memory (the Claude tool hook). */
+export function buildCloudMemoryKillToolContext(totalGb: number, thisCommand: boolean): string {
+  const what = thisCommand ? "this command" : "a process of this chat";
+  return `${BRAND.NAME}: ${what} ran out of memory on this ${BRAND.CLOUD_NAME} computer (${Math.max(1, Math.round(totalGb))} GB, no swap) and was killed. ${cloudMemoryKillResizeHint(totalGb)}`;
+}
+
 /** The agent's one-time note ahead of its next turn. */
 export function buildCloudMemoryKillNote(kill: CloudMemoryKillReport): string {
   return [
     `This ${BRAND.CLOUD_NAME} computer (${totalText(kill.totalMb)} memory, no swap) ran out of memory, so ${BRAND.NAME}'s memory guard killed its biggest process, "${cloudMemoryKillCommandLabel(kill.command)}" (pid ${kill.pid}, ${memoryText(kill.rssMb)}).`,
     kill.sessionId ? "It was started from this chat; a command that ended with \"Killed\" was stopped this way." : "A command of yours that ended with \"Killed\" was stopped this way.",
-    `Use less memory (fewer parallel jobs, a smaller build), or ask the user for a bigger size: \`${BRAND.CLI} cloud resize --request --size <size> --reason "…"\`.`,
+    cloudMemoryKillResizeHint(kill.totalMb / 1024),
   ].join(" ");
 }

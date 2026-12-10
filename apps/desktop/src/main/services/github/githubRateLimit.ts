@@ -304,3 +304,47 @@ export function githubRateLimitResourceForPath(path: string): string {
   if (path.startsWith("/search/")) return "search";
   return "core";
 }
+
+/**
+ * The rate limit GitHub answered with, naming the bucket the request spent.
+ * A refusal without `x-ratelimit-resource` was otherwise recorded under
+ * `unknown`, which parks the credential for every bucket: a spent REST quota
+ * then refused GraphQL calls GitHub would still have answered.
+ */
+export function withGithubRateLimitResource(
+  rateLimit: GitHubRateLimitState | null,
+  resource: string,
+): GitHubRateLimitState {
+  if (rateLimit?.resource?.trim()) return rateLimit;
+  return {
+    limit: rateLimit?.limit ?? null,
+    remaining: rateLimit?.remaining ?? null,
+    used: rateLimit?.used ?? null,
+    resetAt: rateLimit?.resetAt ?? null,
+    resource,
+  };
+}
+
+/** The bucket a rate limit belongs to, in words an agent can act on. */
+export function githubRateLimitBucketLabel(resource: string | null | undefined): string {
+  const bucket = resource?.trim().toLowerCase() || "core";
+  if (bucket === "core") return "GitHub REST API";
+  if (bucket === "graphql") return "GitHub GraphQL API";
+  return `GitHub ${bucket} API`;
+}
+
+/**
+ * The message of a thrown `GitHubRateLimitError`: what GitHub said, then which
+ * bucket is spent and when it resets. Keeps the `rate limit exceeded; resets
+ * at <time>)` tail the PR tab reads the reset time from.
+ */
+export function githubRateLimitErrorMessage(
+  detail: string,
+  resetAtMs: number | null,
+  resource: string | null | undefined,
+): string {
+  const reset = resetAtMs == null
+    ? "reset time unknown"
+    : `resets at ${new Date(resetAtMs).toLocaleString()}`;
+  return `${detail} (${githubRateLimitBucketLabel(resource)} rate limit exceeded; ${reset})`;
+}

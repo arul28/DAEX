@@ -364,6 +364,79 @@ const AGENT_INPUT_ACTIONS = new Set([...DOWNLOAD_TRIGGER_ACTIONS, "scroll", "cle
 /** The isolated world the login-field finder runs in (any id unused by ADE's other page scripts). */
 const BUILT_IN_BROWSER_LOGIN_WORLD_ID = 1_071_141;
 
+/** The isolated world a capture of a hidden tab waits for animation frames in. */
+const BUILT_IN_BROWSER_FRAME_WAIT_WORLD_ID = 1_071_161;
+/** How long a capture of a hidden tab keeps it drawing while the image is still flat. */
+const HIDDEN_TAB_PAINT_BUDGET_MS = 1_000;
+/** Frames a hidden tab draws before its first capture: enough for a fresh paint after it became visible. */
+const HIDDEN_TAB_FIRST_PAINT_FRAMES = 3;
+/** Frames between retries of a flat capture (~100 ms at 60 Hz). */
+const HIDDEN_TAB_RETRY_FRAMES = 6;
+
+/** The isolated world `scroll` checks its container from (shares the DOM, not the page's globals). */
+const BUILT_IN_BROWSER_SCROLL_WORLD_ID = 1_071_151;
+/** How long a wheel gets to start moving its container before the script fallback scrolls it. */
+const SCROLL_WHEEL_SETTLE_MS = 400;
+const SCROLL_WHEEL_POLL_MS = 50;
+
+type ScrollProbeAnswer = {
+  /** A container under the point can scroll in the asked direction. */
+  found: boolean;
+  /** `div#feed.panel`, `document` — what the scroll moved, for the effect line. */
+  label: string | null;
+  /** Pixels the container moved since `begin`. */
+  movedX: number;
+  movedY: number;
+};
+
+/**
+ * One step of `scroll`'s check, run in the top frame's isolated world.
+ *
+ * `begin` picks the container a wheel at the point would scroll, the way
+ * Chromium chains it: the element under the point, then each ancestor (across
+ * shadow roots), the first that can still scroll in the asked direction, and
+ * the document last. `check` reports how far it has moved since. `script`
+ * scrolls it directly: the fallback for a wheel that moved nothing, which is
+ * what a tab with no compositor frames (hidden, never shown) does with it.
+ */
+function scrollProbeSource(phase: "begin" | "check" | "script", args: { x: number; y: number; dx: number; dy: number }): string {
+  return `(() => {
+  const a = ${JSON.stringify({ phase, ...args })};
+  const g = globalThis;
+  const root = document.scrollingElement || document.documentElement;
+  const answer = (found, el) => {
+    const p = g.__daexScrollProbe;
+    const label = !el ? null : el === root ? "document"
+      : el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\\s+/)[0] : "");
+    return { found, label, movedX: el && p ? el.scrollLeft - p.left : 0, movedY: el && p ? el.scrollTop - p.top : 0 };
+  };
+  if (a.phase === "begin") {
+    const roomY = (el, h) => (a.dy > 0 && el.scrollTop + h < el.scrollHeight - 1) || (a.dy < 0 && el.scrollTop > 0);
+    const roomX = (el, w) => (a.dx > 0 && el.scrollLeft + w < el.scrollWidth - 1) || (a.dx < 0 && el.scrollLeft > 0);
+    const canScroll = (el) => {
+      if (el === root) return roomY(el, innerHeight) || roomX(el, innerWidth);
+      const s = getComputedStyle(el);
+      return (/(auto|scroll|overlay)/.test(s.overflowY) && roomY(el, el.clientHeight))
+        || (/(auto|scroll|overlay)/.test(s.overflowX) && roomX(el, el.clientWidth));
+    };
+    let target = null;
+    for (let n = document.elementFromPoint(a.x, a.y); n && n !== document.body && n !== document.documentElement;) {
+      if (canScroll(n)) { target = n; break; }
+      const parent = n.parentElement;
+      const rootNode = n.getRootNode && n.getRootNode();
+      n = parent || (rootNode && rootNode.host) || null;
+    }
+    if (!target && canScroll(root)) target = root;
+    g.__daexScrollProbe = target ? { el: target, top: target.scrollTop, left: target.scrollLeft } : null;
+    return answer(Boolean(target), target);
+  }
+  const p = g.__daexScrollProbe;
+  if (!p || !p.el.isConnected) return answer(false, null);
+  if (a.phase === "script") p.el.scrollBy({ left: a.dx, top: a.dy, behavior: "instant" });
+  return answer(true, p.el);
+})()`;
+}
+
 /**
  * Finds the page's login fields and marks them, in an isolated world of the
  * top frame only (a cross-origin iframe is never searched, never filled): the
@@ -529,6 +602,12 @@ type ActionEffectEntry = {
   action: string;
   tracker: AgentActionEffectTracker;
   navigationApproval: { origin: string; state: "pending" | "allowed" | "blocked" } | null;
+  /**
+   * What `scroll` saw its container do. The DOM fingerprint only sees the
+   * elements it lists, so a panel of plain text that scrolled read as
+   * "nothing on screen changed".
+   */
+  scroll?: ScrollProbeAnswer | null;
 };
 
 function browserOriginOf(url: string): string | null {
@@ -986,6 +1065,32 @@ export function isBuiltInBrowserCaptureUnavailableError(
   // error that crossed a module or process boundary is still this error.
   return error instanceof BuiltInBrowserCaptureUnavailableError
     || (error instanceof Error && error.name === "BuiltInBrowserCaptureUnavailableError");
+}
+
+/**
+ * One flat colour edge to edge (within a few levels, for JPEG-ish noise): the
+ * page painted nothing but its background. Scans the full bitmap, stopping at
+ * the first pixel that differs, so a real page answers in a few rows; only
+ * called for captures of tabs that were hidden until the capture.
+ */
+function screenshotLooksBlank(shot: { dataUrl: string }): boolean {
+  try {
+    const bitmap = nativeImage.createFromDataURL(shot.dataUrl).toBitmap();
+    if (bitmap.length < 8) return false;
+    const c0 = bitmap[0]!;
+    const c1 = bitmap[1]!;
+    const c2 = bitmap[2]!;
+    for (let i = 4; i + 2 < bitmap.length; i += 4) {
+      if (
+        Math.abs(bitmap[i]! - c0) > 6
+        || Math.abs(bitmap[i + 1]! - c1) > 6
+        || Math.abs(bitmap[i + 2]! - c2) > 6
+      ) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function isBuiltInBrowserNoTabError(error: unknown): error is BuiltInBrowserNoTabError {
@@ -2748,6 +2853,22 @@ function createBuiltInBrowserWindowService(args: {
   const captureHoldCounts = new Map<string, number>();
   const needsParkedSurface = (tabId: string): boolean =>
     hasPreviewWatchers(tabId) || (captureHoldCounts.get(tabId) ?? 0) > 0;
+  /**
+   * Tabs whose current capture hold began while the page was hidden: off the
+   * window, not parked, not watched. Such a page was `visibilityState:
+   * "hidden"` until the hold, with no animation frames and no paint, so an app
+   * that waits on either (a boot splash, a fade-in) is still on its first
+   * frame when the hold starts. `captureTabScreenshot` lets it draw before
+   * capturing, and warns when it is still blank.
+   */
+  const captureHoldStartedHidden = new Set<string>();
+  /** On screen in the pane, or parked (attached and composited off every screen). */
+  const tabHasLiveSurface = (tabId: string): boolean => {
+    if (parkedTabIds.has(tabId)) return true;
+    if (!visible || tabId !== activeTabId) return false;
+    const tab = tabs.find((entry) => entry.id === tabId);
+    return Boolean(tab?.view && win && !win.isDestroyed() && win.contentView.children.includes(tab.view));
+  };
   /**
    * Tabs that just left the screen (the person switched route or tab), held
    * parked rather than detached until the time here. A detached view loses its
@@ -4912,6 +5033,10 @@ function createBuiltInBrowserWindowService(args: {
    */
   const acquireCaptureHold = (tabId: string): (() => void) => {
     const hadSurfaceNeed = needsParkedSurface(tabId);
+    if ((captureHoldCounts.get(tabId) ?? 0) === 0) {
+      if (!hadSurfaceNeed && !tabHasLiveSurface(tabId)) captureHoldStartedHidden.add(tabId);
+      else captureHoldStartedHidden.delete(tabId);
+    }
     captureHoldCounts.set(tabId, (captureHoldCounts.get(tabId) ?? 0) + 1);
     if (!hadSurfaceNeed && !disposed) attachViewsToCurrentWindow();
     let released = false;
@@ -4924,9 +5049,50 @@ function createBuiltInBrowserWindowService(args: {
         return;
       }
       captureHoldCounts.delete(tabId);
+      const startedHidden = captureHoldStartedHidden.delete(tabId);
       if (disposed || needsParkedSurface(tabId)) return;
       attachViewsToCurrentWindow();
+      // Drawn only for this capture: back to not drawing at all.
+      if (startedHidden && !tabHasLiveSurface(tabId)) {
+        const tab = tabs.find((entry) => entry.id === tabId);
+        if (tab?.view && !(win && !win.isDestroyed() && win.contentView.children.includes(tab.view))) stopDetachedTabDrawing(tab);
+      }
     };
+  };
+
+  /**
+   * Stop a view that has left the window from drawing.
+   *
+   * A `WebContentsView` removed from its window (Electron 41, macOS measured)
+   * keeps its renderer producing frames — `requestAnimationFrame` ran at the
+   * display's full rate, ~240/s, forever after one capture had attached it —
+   * because nothing tells the renderer it is hidden; `setVisible(false)`,
+   * zero bounds and the removal itself do not. A tab that was never attached
+   * draws nothing, so this is purely the cost of having been captured once.
+   *
+   * Freezing and at once resuming the page (Page Lifecycle, CDP) makes the
+   * renderer re-read its visibility from the browser on resume, which for a
+   * detached view is "not drawing": animation frames stop, timers and network
+   * keep running at full speed, and the next attach draws again. The page sees
+   * one `freeze` + `resume` pair. The resume is retried so a timeout can never
+   * leave a page frozen.
+   */
+  const stopDetachedTabDrawing = (tab: BrowserTabState): void => {
+    const wc = tab.webContents;
+    if (wc.isDestroyed()) return;
+    void withTemporaryDebugger(wc, async () => {
+      try {
+        await sendDebuggerCommand(wc, "Page.setWebLifecycleState", { state: "frozen" });
+      } finally {
+        await sendDebuggerCommand(wc, "Page.setWebLifecycleState", { state: "active" })
+          .catch(() => sendDebuggerCommand(wc, "Page.setWebLifecycleState", { state: "active" }));
+      }
+    }).catch((error) => {
+      logger()?.debug("built_in_browser.stop_detached_drawing_failed", {
+        tabId: tab.id,
+        err: error instanceof Error ? error.message : String(error),
+      });
+    });
   };
 
   /**
@@ -7177,8 +7343,83 @@ function createBuiltInBrowserWindowService(args: {
     return withCaptureSurface(tab, () => captureTabScreenshot(tab));
   }
 
+  /**
+   * A tab that was hidden until this capture ("draw only when captured"): the
+   * hold has parked it attached, visible and unthrottled, so it now runs
+   * animation frames and paints. Wait for it to actually draw (a couple of
+   * frames), and while the capture is still flat keep drawing and retry, up to
+   * `HIDDEN_TAB_PAINT_BUDGET_MS`. The hold's release returns it to hidden, so
+   * a hidden tab draws only for the length of a capture.
+   */
   const captureTabScreenshot = async (tab: BrowserTabState): Promise<BuiltInBrowserScreenshot> => {
+    const hidden = captureHoldStartedHidden.has(tab.id);
+    if (!hidden) return captureTabPixels(tab);
+    const deadline = Date.now() + HIDDEN_TAB_PAINT_BUDGET_MS;
+    await waitForTabFrames(tab, HIDDEN_TAB_FIRST_PAINT_FRAMES, HIDDEN_TAB_PAINT_BUDGET_MS);
+    let shot = await captureTabPixels(tab);
+    let blank = screenshotLooksBlank(shot);
+    // `about:blank` is meant to be blank; waiting would only add a second.
+    const pageUrl = tab.webContents.isDestroyed() ? "" : tab.webContents.getURL();
+    while (blank && pageUrl && pageUrl !== "about:blank" && Date.now() < deadline) {
+      await waitForTabFrames(tab, HIDDEN_TAB_RETRY_FRAMES, deadline - Date.now());
+      shot = await captureTabPixels(tab);
+      blank = screenshotLooksBlank(shot);
+    }
+    if (blank) {
+      logger()?.info("built_in_browser.hidden_tab_capture_blank", { tabId: tab.id, windowOnScreen: hostWindowIsOnScreen() });
+    }
+    return blank ? { ...shot, warning: hiddenTabBlankCaptureWarning(tab) } : shot;
+  };
+
+  /**
+   * Resolves after `count` animation frames in the tab, or after `timeoutMs`
+   * (a page with no surface, mid-navigation or crashed runs none). Never throws.
+   */
+  const waitForTabFrames = async (tab: BrowserTabState, count: number, timeoutMs: number): Promise<void> => {
+    if (tab.webContents.isDestroyed() || !(timeoutMs > 0)) return;
+    const code = `new Promise((resolve) => { let n = 0; const f = () => (++n >= ${Math.max(1, Math.round(count))} ? resolve(n) : requestAnimationFrame(f)); requestAnimationFrame(f); })`;
+    try {
+      await withTimeout(
+        tab.webContents.executeJavaScriptInIsolatedWorld(BUILT_IN_BROWSER_FRAME_WAIT_WORLD_ID, [{ code }]),
+        timeoutMs,
+        `animation frames timed out after ${timeoutMs}ms`,
+      );
+    } catch {
+      // Bounded on purpose: the capture goes ahead with whatever was drawn.
+    }
+  };
+
+  /**
+   * The warning for a capture of a tab that was hidden until this capture and
+   * stayed flat after being drawn for the whole paint budget.
+   */
+  const hiddenTabBlankCaptureWarning = (tab: BrowserTabState): string =>
+    `The screenshot is blank: tab ${tab.id} is hidden (opened with --no-panel, or not shown in the browser pane), `
+    + `and it painted nothing in the ${Math.round(HIDDEN_TAB_PAINT_BUDGET_MS / 1000)} s ${BRAND.NAME} drew it for this capture. `
+    + `A hidden tab can only draw while the ${BRAND.NAME} window is on screen (not minimised, not on another desktop), and a slow app may still be starting. `
+    + `Keep the ${BRAND.NAME} window on screen, or show the tab with \`${BRAND.CLI} browser switch --tab ${tab.id}\` (or open it with --panel), then capture again.`;
+
+  /**
+   * Emulating tabs go through CDP first: `capturePage` reads the view's
+   * surface, which is the device drawn at the pane's fit scale and at the
+   * display's pixel density, so `emulate --scale 2` never reached the image.
+   * `Page.captureScreenshot` re-renders at the emulated size and device scale
+   * factor (what DevTools' device mode does), giving width×scale pixels.
+   */
+  const captureTabPixels = async (tab: BrowserTabState): Promise<BuiltInBrowserScreenshot> => {
     const wc = tab.webContents;
+    let emulatedCaptureError: unknown = null;
+    if (tab.emulation) {
+      try {
+        return await captureCdpScreenshot(wc);
+      } catch (error) {
+        emulatedCaptureError = error;
+        logger()?.debug("built_in_browser.emulated_capture_failed", {
+          tabId: tab.id,
+          err: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     try {
       return await capturePageScreenshot(wc);
     } catch (error) {
@@ -7186,6 +7427,8 @@ function createBuiltInBrowserWindowService(args: {
         err: error instanceof Error ? error.message : String(error),
       });
       try {
+        // Already tried (and timed out) above for an emulating tab.
+        if (emulatedCaptureError) throw emulatedCaptureError;
         return await captureCdpScreenshot(wc);
       } catch (cdpError) {
         // Both paths need a surface, so both fail together for a view that
@@ -7397,26 +7640,87 @@ function createBuiltInBrowserWindowService(args: {
       const deltaX = finiteNumber(input.deltaX) ?? 0;
       const deltaY = finiteNumber(input.deltaY) ?? 0;
       if (deltaX === 0 && deltaY === 0) throw new Error("Scroll requires deltaX or deltaY.");
-      await captureActionBaseline(tab, input);
-      const scrollX = finiteNumber(input.x);
-      const scrollY = finiteNumber(input.y);
+      // `optionalFiniteNumber`: `finiteNumber` answers 0 for a missing value.
+      let scrollX = optionalFiniteNumber(input.x);
+      let scrollY = optionalFiniteNumber(input.y);
+      if ((scrollX == null || scrollY == null) && hasElementTarget(input)) {
+        // `--selector` and friends: the wheel lands on the element's center,
+        // so the container it scrolls is the element or the nearest one
+        // around it that can scroll.
+        const target = await resolveClickTarget(tab, { ...input, x: null, y: null });
+        scrollX = target.x;
+        scrollY = target.y;
+      } else {
+        await captureActionBaseline(tab, input);
+      }
+      const point = { x: normalizeDimension(scrollX), y: normalizeDimension(scrollY) };
       await noteDemoAction(tab, input, "scroll", {
-        point: scrollX != null && scrollY != null ? { x: normalizeDimension(scrollX), y: normalizeDimension(scrollY) } : null,
+        point: scrollX != null && scrollY != null ? point : null,
       });
+      const probeArgs = { ...point, dx: deltaX, dy: deltaY };
+      const probe = await runScrollProbe(tab, "begin", probeArgs);
       await withTemporaryDebugger(tab.webContents, async () => {
         await dispatchPageMouseEvent(tab, {
           type: "mouseWheel",
-          x: normalizeDimension(finiteNumber(input.x)),
-          y: normalizeDimension(finiteNumber(input.y)),
+          ...point,
           deltaX,
           deltaY,
           button: "none",
         });
       });
+      let outcome = probe;
+      if (probe?.found) {
+        // A wheel scrolls on the compositor, and a hidden tab or one with no
+        // frames yet drops it: the input was delivered and nothing moved.
+        // Give it a moment to start moving (smooth scrolling animates), then
+        // scroll the same container directly.
+        const deadline = Date.now() + SCROLL_WHEEL_SETTLE_MS;
+        do {
+          outcome = await runScrollProbe(tab, "check", probeArgs);
+          if (!outcome?.found || outcome.movedX !== 0 || outcome.movedY !== 0) break;
+          await delay(SCROLL_WHEEL_POLL_MS);
+        } while (Date.now() < deadline);
+        if (outcome?.found && outcome.movedX === 0 && outcome.movedY === 0) {
+          logger()?.debug("built_in_browser.scroll_wheel_fallback", { tabId: tab.id, container: outcome.label });
+          outcome = await runScrollProbe(tab, "script", probeArgs);
+        }
+      }
+      const effectEntry = actionEffectTrackers.get(tab);
+      if (effectEntry && probe) effectEntry.scroll = { ...(outcome ?? probe), found: probe.found };
       emitStatus();
       return actionResult(tab, input);
     });
   }
+
+  /** One step of `scroll`'s container check; null when the page could not run it (mid-navigation, crashed). */
+  const runScrollProbe = async (
+    tab: BrowserTabState,
+    phase: "begin" | "check" | "script",
+    args: { x: number; y: number; dx: number; dy: number },
+  ): Promise<ScrollProbeAnswer | null> => {
+    if (tab.webContents.isDestroyed()) return null;
+    try {
+      const value = await withTimeout(
+        tab.webContents.executeJavaScriptInIsolatedWorld(BUILT_IN_BROWSER_SCROLL_WORLD_ID, [{ code: scrollProbeSource(phase, args) }]),
+        DEBUGGER_TIMEOUT_MS,
+        `scroll ${phase} timed out after ${DEBUGGER_TIMEOUT_MS}ms`,
+      ) as unknown;
+      if (!isRecord(value)) return null;
+      return {
+        found: value.found === true,
+        label: stringOrNull(value.label),
+        movedX: finiteNumber(value.movedX) ?? 0,
+        movedY: finiteNumber(value.movedY) ?? 0,
+      };
+    } catch (error) {
+      logger()?.debug("built_in_browser.scroll_probe_failed", {
+        tabId: tab.id,
+        phase,
+        err: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  };
 
   async function fill(input: BuiltInBrowserFillArgs): Promise<BuiltInBrowserAgentActionResult> {
     const tab = targetTabFromInput(input, "No active browser tab. Open a tab before filling.");
@@ -8617,11 +8921,14 @@ function createBuiltInBrowserWindowService(args: {
             status: "not_checked",
             reason: `the action ran, but the observation after it failed: ${observationError}. Do not repeat the action; run \`ade browser observe\` to see the page.`,
           }
-          : agentActionEffect(tracker, {
-            action: effectEntry?.action ?? "action",
-            observed: observation != null,
-            after: observation?.dom,
-          })),
+          : scrollEffect(
+            effectEntry?.scroll ?? null,
+            agentActionEffect(tracker, {
+              action: effectEntry?.action ?? "action",
+              observed: observation != null,
+              after: observation?.dom,
+            }),
+          )),
       ...(observationError ? { observationError } : {}),
     };
   };
@@ -8682,6 +8989,7 @@ function createBuiltInBrowserWindowService(args: {
       filePath,
       relativePath,
       ...(screenshotUnavailable ? { screenshotUnavailable } : {}),
+      ...(screenshot?.warning ? { screenshotWarning: screenshot.warning } : {}),
       ...(pageHint ? { narrowPageHint: pageHint } : {}),
       ...(input.includeDataUrl && screenshot ? { dataUrl: screenshot.dataUrl } : {}),
       ...(domWithHandles ? { dom: domWithHandles } : {}),
@@ -9428,6 +9736,30 @@ function clipFrameToViewport(
     width: Math.max(0, right - x),
     height: Math.max(0, bottom - y),
   };
+}
+
+/**
+ * `scroll`'s effect line from what its container did, over the DOM comparison:
+ * the fingerprint lists elements, so a panel of plain text that scrolled read
+ * as "nothing on screen changed", and a point over nothing scrollable gave no
+ * reason at all.
+ */
+function scrollEffect(scroll: ScrollProbeAnswer | null, effect: ComputerUseActionEffect): ComputerUseActionEffect {
+  if (!scroll || effect.status === "waiting_for_approval") return effect;
+  if (scroll.movedX !== 0 || scroll.movedY !== 0) {
+    if (effect.status === "observed") return effect;
+    const part = (px: number, plus: string, minus: string): string | null =>
+      px ? `${Math.abs(Math.round(px))} px ${px > 0 ? plus : minus}` : null;
+    const moved = [part(scroll.movedY, "down", "up"), part(scroll.movedX, "right", "left")].filter(Boolean).join(", ");
+    return { status: "observed", reason: `${scroll.label ?? "the page"} scrolled ${moved}` };
+  }
+  if (!scroll.found && effect.status === "unconfirmed") {
+    return {
+      ...effect,
+      reason: "nothing under that point can scroll further in that direction (it is at its end, or the point is over a frame or nothing scrollable)",
+    };
+  }
+  return effect;
 }
 
 function delay(ms: number): Promise<void> {

@@ -9,6 +9,8 @@ import { cloudMachineResting, selfUpdatingCloudMachineKeys } from "../../../../s
 import { adeCloudEnabled } from "../../../state/cloudAccess";
 import type { AiConfig } from "../../../../shared/types/config";
 import type { ProviderInstance } from "../../../../shared/types/providerInstances";
+import type { LinearConnectionStatus } from "../../../../shared/types/linearSync";
+import type { JiraConnectionStatus } from "../../../../shared/types/jira";
 import { isProviderDisabled } from "../../../../shared/providerEnablement";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../../shared/machineIdentity";
 import { RELAY_HELD_BY_OTHER_ADE_APP } from "../../../../shared/connectionDiagnosis";
@@ -29,7 +31,6 @@ import { settingsRouteFor } from "../settingsManifest";
 import { accountBalanceIssueRoute } from "../../app/AccountBalanceIndicator";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { isDegradedSyncSnapshot } from "../../../lib/localSyncStatusReader";
-import type { OpenProjectBinding } from "../../../../shared/types";
 import { onlineCopyPin, settingsCopyScope, useProjectCopyPage, useThisComputerCopyPin } from "../ProjectCopyScope";
 import { BRAND } from "../../../../shared/brand";
 
@@ -38,11 +39,12 @@ import { BRAND } from "../../../../shared/brand";
  * the open project and from this computer, in one list.
  *
  * Read once when the page opens and again on "Check again"; never polled.
- * The cheap reads run at once; the ones that reach the network or spawn a
- * process (MCP sign-ins, Linear, Jira) run after the first paint so they
- * never hold the list back. A read missing on this build contributes nothing;
- * a read that fails adds one "couldn't check" row, so a failure never reads
- * as "Nothing needs attention".
+ * The cheap reads run at once and each lands on its own, so a card fills as
+ * soon as its read answers; the ones that reach the network or spawn a
+ * process (MCP sign-ins, Linear, Jira) run after the cheap ones settle. A read
+ * missing on this build contributes nothing; a read that fails or runs past
+ * READ_SLOW_MS adds one "couldn't check" row, so a failure never reads as
+ * "Nothing needs attention" (a late answer still lands and clears it).
  *
  * Remote machines: the project's reads are unpinned, which is the tab's own
  * binding, i.e. the machine that owns the open project. Everything about
@@ -89,16 +91,8 @@ export type OverviewSources = {
   report: ProjectHealthReport | null;
   usage: UsageSnapshot | null;
   providers: AiProviderConnectionStatus[];
-};
-
-const EMPTY_SOURCES: OverviewSources = {
-  info: null,
-  update: null,
-  pressure: null,
-  runtimeHealth: null,
-  report: null,
-  usage: null,
-  providers: [],
+  /** Each read's state, so a card shows "checking" until its own read answers. */
+  status: Readonly<Record<ReadKey, ReadStatus>>;
 };
 
 const SEVERITY_ORDER: Record<AttentionSeverity, number> = { problem: 0, warning: 1, note: 2 };
@@ -158,15 +152,68 @@ function writeHidden(entries: HiddenAttention[]): void {
   }
 }
 
-/** The read's value, or null when it is missing or fails; a failure adds `label` to `failed`. */
-async function quiet<T>(read: (() => Promise<T>) | null | undefined, failed?: string[], label?: string): Promise<T | null> {
-  if (!read) return null;
-  try {
-    return await read();
-  } catch {
-    if (failed && label) failed.push(label);
-    return null;
-  }
+/**
+ * How long one read may take before its row says "couldn't check". The read
+ * keeps going: a late answer still fills its card and drops the row. Without
+ * a bound one slow read (the project check walks every lane's git and may run
+ * for many minutes on a big project) held every card and the list on
+ * "Checking…".
+ */
+const READ_SLOW_MS = 20_000;
+
+type ConnectionSnapshot = Awaited<ReturnType<typeof window.ade.remoteRuntime.getConnectionSnapshot>>;
+
+type ReadValues = {
+  info: AppInfo | null;
+  update: AutoUpdateSnapshot | null;
+  pressure: DiskPressureSnapshot | null;
+  runtimeHealth: RuntimeHealthSnapshot | null;
+  report: ProjectHealthReport | null;
+  usage: UsageSnapshot | null;
+  ai: Awaited<ReturnType<typeof window.ade.ai.getStatus>> | null;
+  cli: Awaited<ReturnType<typeof window.ade.adeCli.getStatus>> | null;
+  machines: ConnectionSnapshot | null;
+  sync: Awaited<ReturnType<typeof window.ade.sync.getStatus>> | null;
+  github: Awaited<ReturnType<typeof window.ade.github.getStatus>> | null;
+  projectConfig: Awaited<ReturnType<typeof window.ade.projectConfig.get>> | null;
+  providerAccounts: ProviderInstance[] | null;
+  mcp: AttentionItem[] | null;
+  linear: LinearConnectionStatus | null;
+  jira: JiraConnectionStatus | null;
+};
+
+export type ReadKey = keyof ReadValues;
+/** A read still out, answered (or missing on this build), or failed / out of time. */
+export type ReadStatus = "pending" | "ready" | "failed";
+
+/** Every read, in the order the "couldn't check" row names them. */
+const READ_KEYS: readonly ReadKey[] = [
+  "info", "update", "pressure", "runtimeHealth", "report", "usage", "ai", "cli",
+  "machines", "sync", "github", "projectConfig", "providerAccounts", "mcp", "linear", "jira",
+];
+
+type Reads = {
+  values: ReadValues;
+  status: Record<ReadKey, ReadStatus>;
+  /** What the "couldn't check" row calls each read that failed or ran out of time. */
+  failed: Partial<Record<ReadKey, string>>;
+};
+
+const INITIAL_READS: Reads = {
+  values: Object.fromEntries(READ_KEYS.map((key) => [key, null])) as ReadValues,
+  status: Object.fromEntries(READ_KEYS.map((key) => [key, "pending"])) as Record<ReadKey, ReadStatus>,
+  failed: {},
+};
+
+function withRead<K extends ReadKey>(prev: Reads, key: K, value: ReadValues[K]): Reads {
+  const failed = { ...prev.failed };
+  delete failed[key];
+  return { values: { ...prev.values, [key]: value }, status: { ...prev.status, [key]: "ready" }, failed };
+}
+
+function withFailure(prev: Reads, key: ReadKey, label: string): Reads {
+  if (prev.status[key] === "failed" && prev.failed[key] === label) return prev;
+  return { ...prev, status: { ...prev.status, [key]: "failed" }, failed: { ...prev.failed, [key]: label } };
 }
 
 function readFailureItem(failed: string[], recheck: () => Promise<void>): AttentionItem[] {
@@ -388,8 +435,6 @@ function cliItems(status: Awaited<ReturnType<typeof window.ade.adeCli.getStatus>
   }];
 }
 
-type ConnectionSnapshot = Awaited<ReturnType<typeof window.ade.remoteRuntime.getConnectionSnapshot>>;
-
 const machineItemId = (targetId: string) => `machine-${targetId}`;
 
 function unreachableConnections(snapshot: ConnectionSnapshot | null) {
@@ -587,35 +632,29 @@ async function mcpItems(): Promise<AttentionItem[]> {
   return items;
 }
 
-/** `pin`: the copy Settings › Integrations shows, so a row agrees with the page it opens. */
-async function integrationItems(pin: OpenProjectBinding | null, failed?: string[]): Promise<AttentionItem[]> {
-  if (!pin) return [];
-  const [linear, jira] = await Promise.all([
-    quiet(window.ade.cto?.getLinearConnectionStatus ? () => window.ade.cto!.getLinearConnectionStatus(pin) : null, failed, "Linear"),
-    quiet(() => window.ade.jira.getConnectionStatus(pin), failed, "Jira"),
-  ]);
-  const items: AttentionItem[] = [];
-  if (linear && linear.tokenStored && !linear.connected) {
-    items.push({
-      id: "linear-auth",
-      severity: "warning",
-      title: "Linear isn't connected",
-      detail: `${BRAND.NAME} has a Linear sign-in for this project, but Linear refused it.`,
-      where: "Integrations",
-      route: settingsRouteFor("integrations.linear"),
-    });
-  }
-  if (jira?.error) {
-    items.push({
-      id: "jira-auth",
-      severity: "warning",
-      title: "Jira sign-in stopped working",
-      detail: jira.error.message,
-      where: "Integrations",
-      route: settingsRouteFor("integrations.jira"),
-    });
-  }
-  return items;
+/** Read from the copy Settings › Integrations shows, so a row agrees with the page it opens. */
+function linearItems(linear: LinearConnectionStatus | null): AttentionItem[] {
+  if (!linear || !linear.tokenStored || linear.connected) return [];
+  return [{
+    id: "linear-auth",
+    severity: "warning",
+    title: "Linear isn't connected",
+    detail: `${BRAND.NAME} has a Linear sign-in for this project, but Linear refused it.`,
+    where: "Integrations",
+    route: settingsRouteFor("integrations.linear"),
+  }];
+}
+
+function jiraItems(jira: JiraConnectionStatus | null): AttentionItem[] {
+  if (!jira?.error) return [];
+  return [{
+    id: "jira-auth",
+    severity: "warning",
+    title: "Jira sign-in stopped working",
+    detail: jira.error.message,
+    where: "Integrations",
+    route: settingsRouteFor("integrations.jira"),
+  }];
 }
 
 function connectedProviders(status: Awaited<ReturnType<typeof window.ade.ai.getStatus>> | null): AiProviderConnectionStatus[] {
@@ -678,90 +717,108 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
   const providersKey = providersPin?.key ?? null;
   const pinsRef = React.useRef({ projectPin, connectionsPin, providersPin });
   pinsRef.current = { projectPin, connectionsPin, providersPin };
-  const [sources, setSources] = React.useState<OverviewSources>(EMPTY_SOURCES);
-  const [items, setItems] = React.useState<AttentionItem[]>([]);
-  const [lateItems, setLateItems] = React.useState<AttentionItem[]>([]);
+  const [reads, setReads] = React.useState<Reads>(INITIAL_READS);
+  /** The cloud boxes resting among the "Can't reach" rows, once the box list answers. */
+  const [resting, setResting] = React.useState<ReadonlySet<string>>(() => new Set());
+  /** The behind row again once the cloud list says who updates itself; undefined keeps the first one. */
+  const [behind, setBehind] = React.useState<AttentionItem | null | undefined>(undefined);
+  /** The copy GitHub, Linear and Jira were read from: their hides belong to it. */
+  const [copyKey, setCopyKey] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [checking, setChecking] = React.useState(false);
   const request = React.useRef(0);
 
   const load = React.useCallback(async (opts: { force?: boolean } = {}) => {
     const current = ++request.current;
+    const live = () => current === request.current;
     if (opts.force) setChecking(true);
     const ade = window.ade;
-    const failed: string[] = [];
     const { projectPin: reportPin, connectionsPin: githubPin, providersPin: aiPin } = pinsRef.current;
-    const [info, update, pressure, runtimeHealth, report, usage, ai, cli, machines, sync, github, projectConfig, providerAccounts] = await Promise.all([
-      quiet(() => ade.app.getInfo(), failed, `${BRAND.NAME}'s service`),
-      quiet(ade.updateGetState ? () => ade.updateGetState() : null, failed, "updates"),
-      quiet(isAdeAvailable(ade.storage?.getPressure) ? () => ade.storage.getPressure() : null, failed, "disk space"),
-      quiet(isAdeAvailable(ade.app?.getRuntimeHealth) ? () => ade.app.getRuntimeHealth() : null, failed, `${BRAND.NAME}'s service health`),
-      reportPin ? quiet(isAdeAvailable(ade.projectHealth?.getReport) ? () => ade.projectHealth.getReport({ forceRefresh: opts.force }, reportPin) : null, failed, "this project") : Promise.resolve(null),
-      quiet(ade.usage?.getSnapshot ? () => ade.usage.getSnapshot() : null, failed, "usage"),
-      quiet(ade.ai?.getStatus ? () => ade.ai.getStatus(undefined, aiPin) : null, failed, "providers"),
-      quiet(ade.adeCli?.getStatus ? () => ade.adeCli.getStatus() : null, failed, "the ade command"),
-      quiet(ade.remoteRuntime?.getConnectionSnapshot ? () => ade.remoteRuntime.getConnectionSnapshot() : null, failed, "other machines"),
-      quiet(ade.sync?.getStatus ? async () => {
+    setCopyKey(githubPin?.key ?? null);
+    const got: Partial<ReadValues> = {};
+    // Each read lands on its own, so a card fills the moment its read answers.
+    // Resolves when the read answers, fails, or runs past READ_SLOW_MS; a late
+    // answer still lands and clears its "couldn't check".
+    const track = <K extends ReadKey>(key: K, label: string, read: (() => Promise<ReadValues[K]>) | null): Promise<void> => {
+      if (!read) {
+        // Missing on this build, or nothing to read here: contributes nothing.
+        if (live()) setReads((prev) => withRead(prev, key, null as ReadValues[K]));
+        return Promise.resolve();
+      }
+      return new Promise<void>((done) => {
+        const timer = window.setTimeout(() => {
+          if (live()) {
+            console.warn(`[needs-attention] ${key} read still running after ${READ_SLOW_MS / 1000}s`);
+            setReads((prev) => withFailure(prev, key, label));
+          }
+          done();
+        }, READ_SLOW_MS);
+        void Promise.resolve()
+          .then(read)
+          .then(
+            (value) => {
+              got[key] = value;
+              if (live()) setReads((prev) => withRead(prev, key, value));
+            },
+            () => {
+              if (live()) setReads((prev) => withFailure(prev, key, label));
+            },
+          )
+          .finally(() => {
+            window.clearTimeout(timer);
+            done();
+          });
+      });
+    };
+    await Promise.all([
+      track("info", `${BRAND.NAME}'s service`, () => ade.app.getInfo()),
+      track("update", "updates", ade.updateGetState ? () => ade.updateGetState() : null),
+      track("pressure", "disk space", isAdeAvailable(ade.storage?.getPressure) ? () => ade.storage.getPressure() : null),
+      track("runtimeHealth", `${BRAND.NAME}'s service health`, isAdeAvailable(ade.app?.getRuntimeHealth) ? () => ade.app.getRuntimeHealth() : null),
+      track("report", "this project", reportPin && isAdeAvailable(ade.projectHealth?.getReport)
+        ? () => ade.projectHealth.getReport({ forceRefresh: opts.force }, reportPin)
+        : null),
+      track("usage", "usage", ade.usage?.getSnapshot ? () => ade.usage.getSnapshot() : null),
+      track("ai", "providers", ade.ai?.getStatus ? () => ade.ai.getStatus(undefined, aiPin) : null),
+      track("cli", "the ade command", ade.adeCli?.getStatus ? () => ade.adeCli.getStatus() : null),
+      track("machines", "other machines", ade.remoteRuntime?.getConnectionSnapshot ? () => ade.remoteRuntime.getConnectionSnapshot() : null),
+      track("sync", "sync", ade.sync?.getStatus ? async () => {
         const snapshot = await ade.sync.getStatus({ includeTransferReadiness: false });
         // A synthesized snapshot is a read that did not finish, not a healthy one.
         if (isDegradedSyncSnapshot(snapshot)) throw new Error(snapshot.degradedReason);
         return snapshot;
-      } : null, failed, "sync"),
-      githubPin ? quiet(ade.github?.getStatus ? () => ade.github.getStatus({}, githubPin) : null, failed, "GitHub") : Promise.resolve(null),
+      } : null),
+      track("github", "GitHub", githubPin && ade.github?.getStatus ? () => ade.github.getStatus({}, githubPin) : null),
       // Only for the providers you switched off on the computer `ai.getStatus`
       // reads; without it they show, and the list says it couldn't check.
-      aiPin ? quiet(ade.projectConfig?.get ? () => ade.projectConfig.get(aiPin) : null, failed, "provider settings") : Promise.resolve(null),
+      track("projectConfig", "provider settings", aiPin && ade.projectConfig?.get ? () => ade.projectConfig.get(aiPin) : null),
       // Same machine as `ai.getStatus`, so the two describe one provider set.
       // With a project open but no copy on this computer, a call with no pin
       // would go to the tab's computer, so the accounts are not read.
-      hasProject && !aiPin
-        ? Promise.resolve(null)
-        : quiet(ade.providerInstances?.list ? () => ade.providerInstances.list(undefined, aiPin) : null, failed, "provider accounts"),
+      track("providerAccounts", "provider accounts", !(hasProject && !aiPin) && ade.providerInstances?.list
+        ? () => ade.providerInstances.list(undefined, aiPin)
+        : null),
     ]);
-    if (current !== request.current) return;
-    const providers = connectedProviders(ai);
-    setSources({ info, update, pressure, runtimeHealth, report, usage, providers });
-    const scoped = (rows: AttentionItem[]) => rows.map((item) => (githubPin && SCOPED_TO_COPY.has(item.id) ? { ...item, hideScope: githubPin.key } : item));
-    setItems([
-      ...projectItems(report),
-      ...serviceItems(info, runtimeHealth),
-      ...updateItems(update),
-      ...pressureItems(pressure),
-      ...cliItems(cli),
-      ...providerItems(providers, projectConfig?.effective.ai, usage, providerAccounts ?? []),
-      ...usageItems(usage),
-      ...scoped(githubItems(github)),
-      ...machineItems(machines, update),
-      ...syncItems(sync),
-      ...readFailureItem(failed, () => load({ force: true })),
-    ]);
+    if (!live()) return;
     setLoading(false);
     setChecking(false);
-    // The slow ones, after the list is on screen.
-    // The provider read can take long; it never holds back the other rows.
-    void restingCloudItemIds(machines).then((resting) => {
-      if (current !== request.current || resting.size === 0) return;
-      setItems((currentItems) => currentItems.filter((item) => !resting.has(item.id)));
+    setResting(new Set());
+    setBehind(undefined);
+    // The slow ones, after the list is on screen: they reach the network or
+    // spawn a process, and each lands on its own.
+    const machines = got.machines ?? null;
+    void restingCloudItemIds(machines).then((ids) => {
+      if (live() && ids.size > 0) setResting(ids);
     });
     // A cloud computer that updates itself never counts as behind.
-    void machinesBehindWithCloud(machines, update).then((behind) => {
-      if (current !== request.current || behind === undefined) return;
-      setItems((currentItems) => [
-        ...currentItems.filter((item) => item.id !== MACHINES_BEHIND_ITEM_ID),
-        ...(behind ? [behind] : []),
-      ]);
+    void machinesBehindWithCloud(machines, got.update ?? null).then((item) => {
+      if (live() && item !== undefined) setBehind(item);
     });
-    const late = await Promise.all([
-      quiet(mcpItems, failed, "MCP servers"),
-      quiet(() => integrationItems(githubPin, failed), failed, "integrations"),
-    ]);
-    if (current !== request.current) return;
-    // GitHub, Linear and Jira are read from one copy of the project; their hides belong to it.
-    setLateItems(late.flatMap((entry) => entry ?? []).map((item) => (githubPin && SCOPED_TO_COPY.has(item.id) ? { ...item, hideScope: githubPin.key } : item)));
-    setItems((currentItems) => [
-      ...currentItems.filter((item) => item.id !== "overview-read-failed"),
-      ...readFailureItem(failed, () => load({ force: true })),
-    ]);
+    void track("mcp", "MCP servers", mcpItems);
+    void track("linear", "Linear", githubPin && window.ade.cto?.getLinearConnectionStatus
+      ? () => window.ade.cto!.getLinearConnectionStatus(githubPin)
+      : null);
+    void track("jira", "Jira", githubPin ? () => window.ade.jira.getConnectionStatus(githubPin) : null);
     // The pins are read from the ref; the keys restart the read when a copy changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasProject, projectKey, connectionsKey, providersKey]);
@@ -771,11 +828,46 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
   }, [load]);
 
   const setReport = React.useCallback((report: ProjectHealthReport) => {
-    setSources((current) => ({ ...current, report }));
-    setItems((current) => [...projectItems(report), ...current.filter((item) => !item.id.startsWith("project-"))]);
+    setReads((prev) => withRead(prev, "report", report));
   }, []);
 
-  const all = React.useMemo(() => sortAttention([...items, ...lateItems]), [items, lateItems]);
+  const sources = React.useMemo<OverviewSources>(() => ({
+    info: reads.values.info,
+    update: reads.values.update,
+    pressure: reads.values.pressure,
+    runtimeHealth: reads.values.runtimeHealth,
+    report: reads.values.report,
+    usage: reads.values.usage,
+    providers: connectedProviders(reads.values.ai),
+    status: reads.status,
+  }), [reads]);
+
+  const all = React.useMemo(() => {
+    const { values, status } = reads;
+    const scoped = (rows: AttentionItem[]) => rows.map((item) => (copyKey && SCOPED_TO_COPY.has(item.id) ? { ...item, hideScope: copyKey } : item));
+    // A provider row reads four answers together; one alone could list a provider you switched off.
+    const providerReads: ReadKey[] = ["ai", "projectConfig", "usage", "providerAccounts"];
+    const providersIn = providerReads.every((key) => status[key] !== "pending");
+    const rows = [
+      ...projectItems(values.report),
+      ...serviceItems(values.info, values.runtimeHealth),
+      ...updateItems(values.update),
+      ...pressureItems(values.pressure),
+      ...cliItems(values.cli),
+      ...(providersIn ? providerItems(sources.providers, values.projectConfig?.effective.ai, values.usage, values.providerAccounts ?? []) : []),
+      ...usageItems(values.usage),
+      ...scoped(githubItems(values.github)),
+      ...machineItems(values.machines, values.update).filter((item) => !resting.has(item.id)),
+      ...syncItems(values.sync),
+      ...(values.mcp ?? []),
+      ...scoped([...linearItems(values.linear), ...jiraItems(values.jira)]),
+    ];
+    const withBehind = behind === undefined
+      ? rows
+      : [...rows.filter((item) => item.id !== MACHINES_BEHIND_ITEM_ID), ...(behind ? [behind] : [])];
+    const failed = READ_KEYS.flatMap((key) => (reads.failed[key] ? [reads.failed[key]!] : []));
+    return sortAttention([...withBehind, ...readFailureItem(failed, () => load({ force: true }))]);
+  }, [behind, copyKey, load, reads, resting, sources.providers]);
 
   const [hidden, setHidden] = React.useState<HiddenAttention[]>(readHidden);
   // A hidden row that now reads differently shows again, and its entry goes.

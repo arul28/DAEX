@@ -732,7 +732,41 @@ function buildFailureSummary(output: string): string {
     /\berror:|fatal error:|BUILD FAILED|The following build commands failed|Provisioning profile|No such module|CodeSign failed|Command CodeSign failed|Signing for|Command SwiftCompile failed|Command CompileSwiftSources failed/i.test(line)
   ));
   const selected = important.length ? important : lines.slice(-30);
-  return selected.slice(-40).join("\n").slice(0, 4000);
+  // A link or compile command line runs to thousands of characters; cut each so a few of them cannot fill the summary.
+  return selected.slice(-40).map((line) => (line.length > 400 ? `${line.slice(0, 400)}…` : line)).join("\n").slice(0, 4000);
+}
+
+/** A compiler diagnostic naming its place: `/path/File.swift:12:5: error: ...`. */
+const COMPILER_ERROR_LINE = /^\S[^\n]*?:\d+(?::\d+)?: (?:fatal )?error: .+/;
+const COMPILER_ERRORS_SHOWN = 5;
+/** The full log is read for its first errors only up to this size; past it, the kept output is searched instead. */
+const COMPILER_ERROR_LOG_MAX_BYTES = 16 * 1024 * 1024;
+
+/**
+ * The first few `file:line: error:` lines of a failed build, deduplicated
+ * (xcodebuild prints each one twice). These are the cause; the link and
+ * "build commands failed" lines that end the output are only the effect.
+ * The full log has every line; the output kept in memory only its tail.
+ */
+function firstCompilerErrors(output: string, logPath: string | null): string[] {
+  let text = output;
+  if (logPath) {
+    try {
+      if (fs.statSync(logPath).size <= COMPILER_ERROR_LOG_MAX_BYTES) text = fs.readFileSync(logPath, "utf8");
+    } catch {
+      // The kept output instead.
+    }
+  }
+  const seen = new Set<string>();
+  const errors: string[] = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!COMPILER_ERROR_LINE.test(line) || seen.has(line)) continue;
+    seen.add(line);
+    errors.push(line.length > 300 ? `${line.slice(0, 300)}…` : line);
+    if (errors.length >= COMPILER_ERRORS_SHOWN) break;
+  }
+  return errors;
 }
 
 /**
@@ -774,6 +808,7 @@ function formatXcodeBuildFailure(error: unknown, context: { projectPath: string;
     ].filter(Boolean).join("\n"));
   }
   const summary = buildFailureSummary(output);
+  const compilerErrors = firstCompilerErrors(output, logPath);
   const resultBundle = /Writing error result bundle to\s+([^\n]+\.xcresult)/i.exec(output)?.[1]?.trim() ?? null;
   const schemeMissing = /does not contain a scheme named/i.test(output);
   const nextAction = schemeMissing
@@ -785,6 +820,7 @@ function formatXcodeBuildFailure(error: unknown, context: { projectPath: string;
     `Scheme: ${context.scheme}`,
     resultBundle ? `Result bundle: ${resultBundle}` : null,
     logPath ? `Full build log: ${logPath}` : null,
+    compilerErrors.length ? `First errors:\n${compilerErrors.join("\n")}` : null,
     summary ? `Build output:\n${summary}` : null,
     `Next action: ${nextAction}`,
   ].filter(Boolean).join("\n"));
@@ -4251,18 +4287,44 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * before the "newest booted iPhone" ranking below: with two lanes running,
    * the ranking is a coin flip that silently drives the wrong screen.
    */
+  /**
+   * Why simctl no longer lists a device as available, and what to do: its
+   * runtime went missing mid-session (`runtime profile not found`), or the
+   * device was deleted. Read from the full list, unavailable devices
+   * included; null when that read fails too.
+   */
+  const explainUnavailableDevice = async (udid: string): Promise<string | null> => {
+    if (process.platform !== "darwin" || !cachedCommandExists("xcrun")) return null;
+    try {
+      const { stdout } = await run("xcrun", ["simctl", "list", "devices", "--json"], { timeoutMs: 15_000 });
+      const listed = parseSimctlDevices(stdout).get(udid);
+      if (!listed) return `simctl no longer lists it (deleted). Run \`${BRAND.CLI} apple devices\` and pick or create another.`;
+      if (listed.isAvailable) return null;
+      const why = listed.availabilityError ?? "simctl marks it unavailable";
+      return /runtime/i.test(why)
+        ? `Its ${listed.runtime} runtime is missing or unavailable (simctl: ${why}). Reinstall that runtime in Xcode > Settings > Components, or create a device on an installed runtime (\`${BRAND.CLI} apple devices\`).`
+        : `simctl: ${why}. Run \`${BRAND.CLI} apple devices\` and pick or create another.`;
+    } catch {
+      return null;
+    }
+  };
+
   const resolveDevice = async (deviceUdid?: string | null, runtime?: LaneRuntime): Promise<IosSimulatorDevice> => {
     const devices = await listDevices();
     if (deviceUdid) {
       const exact = devices.find((device) => device.udid === deviceUdid);
       if (exact) return exact;
-      throw new Error(`Simulator device ${deviceUdid} is not available.`);
+      const why = await explainUnavailableDevice(deviceUdid);
+      throw markExpected(new Error(`Simulator device ${deviceUdid} is not available.${why ? ` ${why}` : ""}`), "environment");
     }
     const laneDevice = runtime ? laneDevices.get(runtime.key) : null;
     if (laneDevice) {
       const owned = devices.find((device) => device.udid === laneDevice.udid);
       if (owned) return owned;
-      throw new Error(`Lane ${runtime?.key ?? ""} owns simulator ${laneDevice.name} (${laneDevice.udid}), which is no longer available. Run device-delete and create one again.`);
+      const why = await explainUnavailableDevice(laneDevice.udid);
+      throw markExpected(new Error(why
+        ? `Lane ${runtime?.key ?? ""} owns simulator ${laneDevice.name} (${laneDevice.udid}), which is no longer available. ${why}`
+        : `Lane ${runtime?.key ?? ""} owns simulator ${laneDevice.name} (${laneDevice.udid}), which is no longer available. Run device-delete and create one again.`), "environment");
     }
     const ranked = [...devices].sort((a, b) => {
       if (a.state === "Booted" && b.state !== "Booted") return -1;
