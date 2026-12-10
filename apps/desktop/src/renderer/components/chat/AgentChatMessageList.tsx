@@ -316,7 +316,7 @@ import { contextCompactMergeKey, isManualCompactCommand, providerSupportsManualC
 import { terminalReasonLabel, formatTimedOutAfter, formatGrepTotalsPrefix } from "./chatEventDisplay";
 import { peekPendingSessionAnchor, takePendingSessionAnchor } from "../terminals/pendingSessionAnchors";
 import { ChatTurnFileChangesPanel, aggregateFiles } from "./ChatFileChangesPanel";
-import { formatTurnFoldHead, formatTurnFoldJobCount, formatTurnFoldLabel } from "../../../shared/chatTurnFold";
+import { formatTurnFoldHead, formatTurnFoldJobCount, formatTurnFoldLabel, TURN_FOLD_INTERRUPTED_FALLBACK } from "../../../shared/chatTurnFold";
 import { pluralCount } from "../../../shared/formatting";
 import { sameKeyList, sameMapContents, sameSetContents, useLatestCallback, useStableIdentity } from "../../lib/stableIdentity";
 import {
@@ -5826,16 +5826,6 @@ function TurnFoldRow({
     [checkpointSummary, fileEntries],
   );
   const duration = durationMs !== null && durationMs > 0 ? formatTurnDuration(durationMs) : null;
-  const label = formatTurnFoldLabel({
-    duration,
-    status: event.status,
-    toolCount,
-    fileCount,
-    subagentCount: event.subagentCount,
-    jobCount: event.jobCount,
-    failedJobCount: event.failedJobCount,
-    sourceCount,
-  });
   const jobCount = event.jobCount ?? 0;
   const failedJobCount = event.failedJobCount ?? 0;
   // The same icons the turn-end line used for these counts, so the fold reads
@@ -5863,6 +5853,23 @@ function TurnFoldRow({
       ? { key: "sources", text: pluralCount(sourceCount, "source"), icon: <Globe size={10} weight="bold" className="shrink-0 text-cyan-300/70" aria-hidden /> }
       : null,
   ].filter((count): count is { key: string; text: string; icon: React.ReactElement; tone?: string } => count !== null);
+  // A restart notice below already says this turn was cut off: the head is the
+  // counts only, not a second "Stopped after …". With no count to carry the
+  // line (a fold over one thought row), say the bare fact once.
+  const restartNoticeShown = event.restartNotice === true;
+  const head = formatTurnFoldHead({ duration, status: event.status, restartNoticeShown })
+    || (counts.length > 0 ? "" : TURN_FOLD_INTERRUPTED_FALLBACK);
+  const label = formatTurnFoldLabel({
+    duration,
+    status: event.status,
+    toolCount,
+    fileCount,
+    subagentCount: event.subagentCount,
+    jobCount: event.jobCount,
+    failedJobCount: event.failedJobCount,
+    sourceCount,
+    restartNoticeShown,
+  });
   // The checkpoint diff stays on the turn-end line; the fold only lists the
   // entry-derived files when there is no checkpoint to show them.
   const detailFileEntries = checkpointSummary ? EMPTY_WORK_LOG_ENTRIES : fileEntries;
@@ -5880,10 +5887,10 @@ function TurnFoldRow({
         className="inline-flex max-w-full items-center gap-1.5 rounded-md px-1.5 py-0.5 font-sans text-[length:calc(var(--chat-font-size)*11/14)] tabular-nums text-fg/50 outline-none transition-colors hover:text-fg/80 focus:outline-none focus-visible:ring-1 focus-visible:ring-violet-300/35"
       >
         <span className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap">
-          <span className="shrink-0">{formatTurnFoldHead({ duration, status: event.status })}</span>
-          {counts.map((count) => (
+          {head ? <span className="shrink-0">{head}</span> : null}
+          {counts.map((count, index) => (
             <span key={count.key} className={cn("inline-flex min-w-0 items-center gap-1", count.tone)} data-testid={`turn-fold-count-${count.key}`}>
-              <span className="shrink-0 text-fg/25" aria-hidden>{" · "}</span>
+              {head || index > 0 ? <span className="shrink-0 text-fg/25" aria-hidden>{" · "}</span> : null}
               {count.icon}
               <span className="shrink-0">{count.text.split(" ")[0]}</span>
               <span className="hidden shrink-0 @[30rem]:inline">{count.text.split(" ").slice(1).join(" ")}</span>

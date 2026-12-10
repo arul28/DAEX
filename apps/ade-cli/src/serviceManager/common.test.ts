@@ -19,6 +19,8 @@ import {
   isStaleChannelServeCommandLine,
   renderCommand,
   resolveAdeServeCommand,
+  runtimeServiceMutationsDisabled,
+  runtimeServiceMutationsDisabledByTestRunner,
   serviceManagerOwnsRuntimeRecovery,
   terminatePidGracefullyAsync,
   type AdeServiceCommand,
@@ -73,7 +75,8 @@ import {
   watchdogCommand,
   watchdogLaunchAgentPath,
 } from "./installLaunchdWatchdog";
-import { isWindowsTaskStateRunning, renderWindowsServiceLauncher } from "./installWindows";
+import { isWindowsTaskStateRunning, installWindowsService, renderWindowsServiceLauncher, uninstallWindowsService } from "./installWindows";
+import { installSystemdService, uninstallSystemdService } from "./installSystemd";
 import { serviceBrainPidBesideHandRunBrain } from "./index";
 
 const originalArgv = [...process.argv];
@@ -1223,6 +1226,68 @@ describe("launchd service install", () => {
     });
     expect(asyncOutcome.ok).toBe(true);
     expect(asyncOutcome.domain).toBe(`gui/${uid}`);
+  });
+
+  // A desktop test that faked only the installer once fell through to the real
+  // `launchctl kickstart -k` here, restarting this Mac's brain and every chat
+  // on it. With no injected runner, the entry point must refuse before it
+  // spawns anything.
+  it("refuses to kickstart the machine's service from a test run", async () => {
+    const previousPath = process.env.PATH;
+    // Belt and braces: even a regressed guard cannot reach the real launchctl,
+    // because no tool resolves on this PATH.
+    process.env.PATH = makeTempHome("ade-kickstart-guard-");
+    try {
+      expect(kickstartLaunchdServiceImmediate()).toEqual({ ok: false, domain: null, error: "disabled_in_test" });
+      await expect(kickstartLaunchdServiceImmediateAsync()).resolves.toEqual({ ok: false, domain: null, error: "disabled_in_test" });
+    } finally {
+      process.env.PATH = previousPath;
+    }
+  });
+  it("guards every service-mutation switch, not just the test runner", () => {
+    expect(runtimeServiceMutationsDisabled({ VITEST: "1" })).toBe(true);
+    expect(runtimeServiceMutationsDisabled({ NODE_ENV: "test" })).toBe(true);
+    expect(runtimeServiceMutationsDisabled({ ADE_DISABLE_RUNTIME_SERVICE_INSTALL: "1" })).toBe(true);
+    expect(runtimeServiceMutationsDisabled({})).toBe(false);
+    // The launchd watchdog must still kickstart the brain it just killed: it
+    // runs with the install hint set, so only a test runner refuses that path.
+    expect(runtimeServiceMutationsDisabledByTestRunner({ ADE_DISABLE_RUNTIME_SERVICE_INSTALL: "1" })).toBe(false);
+    expect(runtimeServiceMutationsDisabledByTestRunner({ VITEST: "1" })).toBe(true);
+    expect(runtimeServiceMutationsDisabledByTestRunner({ NODE_ENV: "test" })).toBe(true);
+  });
+
+  // Every backend's install/uninstall restarts or boots out the machine's
+  // service. A test that forgets its fake runner must get the clean refusal on
+  // all three, not just launchd kickstarts.
+  it("refuses every platform's install and uninstall from a test run", async () => {
+    const previousPath = process.env.PATH;
+    // Belt and braces as above: no tool resolves on this PATH, and the Windows
+    // calls name a task that is not the machine's service.
+    process.env.PATH = makeTempHome("ade-service-guard-bin-");
+    const homeDir = makeTempHome("ade-service-guard-home-");
+    const env = { ...process.env, ADE_HOME: homeDir };
+    const windowsDeps = {
+      env,
+      launcherPath: path.join(homeDir, "brain-service.ps1"),
+      pidPath: path.join(homeDir, "brain-service.json"),
+      serviceName: "com.ade.runtime.guard-test",
+    };
+    try {
+      const results = [
+        await installLaunchdService({ homeDir, env }),
+        uninstallLaunchdService({ homeDir, env }),
+        await installSystemdService({ homeDir, env }),
+        await uninstallSystemdService({ homeDir, env }),
+        await installWindowsService(windowsDeps),
+        await uninstallWindowsService(windowsDeps),
+      ];
+      for (const result of results) {
+        expect(result.ok).toBe(false);
+        expect(result.message).toContain("disabled_in_test");
+      }
+    } finally {
+      process.env.PATH = previousPath;
+    }
   });
 
   it("reloads an unchanged launch agent when it is loaded but stopped", async () => {

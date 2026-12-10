@@ -2731,7 +2731,8 @@ private func workTurnFoldPlan(
   turnId: String,
   deferredTurnId: String?,
   expandedTurnIds: Set<String>,
-  toolActivity: WorkTurnToolActivityIndex?
+  toolActivity: WorkTurnToolActivityIndex?,
+  restartInterruptedTurnIds: Set<String>
 ) -> WorkTurnFoldPlan? {
   // The answer: the last prose of this turn, or its last `final_answer` when
   // the provider labelled one. Commentary is never the answer. A turn with no
@@ -2755,6 +2756,27 @@ private func workTurnFoldPlan(
     )
   guard answerIndex >= 0 else { return nil }
 
+  // An interrupted turn was cut off mid-work, so its span runs past its answer
+  // to the `done`: the work it left after its last prose (tool calls whose
+  // result never arrived, a loose thought row) folds like a finished turn's
+  // leading work (desktop `foldTurn`). Its restart notice stays visible and the
+  // head drops "Stopped after …" beside it.
+  let interrupted = workTurnFoldStatus(marker.status) == "interrupted"
+  let spanEnd = interrupted ? markerIndex : answerIndex
+  var restartNotice = restartInterruptedTurnIds.contains(turnId)
+  if !restartNotice, windowStart < markerIndex {
+    for index in windowStart..<markerIndex {
+      guard case .eventCard(let card) = entries[index].payload else { continue }
+      guard card.kind == "notice", workIsRestartInterruptedNotice(card.title) else { continue }
+      // Another turn's notice in the same window says nothing about this one.
+      let noticeTurnId = normalizedWorkTurnId(entries[index].turnId)
+      if noticeTurnId == nil || noticeTurnId == turnId {
+        restartNotice = true
+        break
+      }
+    }
+  }
+
   let answerText: String = {
     guard case .message(let message) = entries[answerIndex].payload else { return "" }
     return message.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2764,7 +2786,9 @@ private func workTurnFoldPlan(
   var hidesContent = false
   var jobCount = 0
   var failedJobCount = 0
-  for index in windowStart..<answerIndex {
+  for index in windowStart..<spanEnd {
+    // The answer itself never folds; an interrupted span steps over it.
+    if index == answerIndex { continue }
     let row = rows[index]
     switch entries[index].payload {
     case .backgroundJob(let job):
@@ -2790,11 +2814,15 @@ private func workTurnFoldPlan(
     }
     guard folds else { continue }
     if case .text = row.role, case .message(let message) = entries[index].payload {
+      let repeatsAnswer = !answerText.isEmpty
+        && message.markdown.utf8.count >= answerText.utf8.count
+        && message.markdown.trimmingCharacters(in: .whitespacesAndNewlines) == answerText
       // A word-for-word repeat of the answer folds however long it is; other
-      // substantive prose and proof stay visible.
-      if !answerText.isEmpty,
-         message.markdown.utf8.count >= answerText.utf8.count,
-         message.markdown.trimmingCharacters(in: .whitespacesAndNewlines) == answerText {
+      // substantive prose and proof stay visible. Prose AFTER the answer is
+      // content the answer does not repeat (a closing correction), so only the
+      // exact repeat folds; work after it still does (desktop `foldTurn`).
+      if index > answerIndex, !repeatsAnswer { continue }
+      if repeatsAnswer {
         duplicates.insert(index)
       } else if workTurnFoldProseStaysVisible(message) {
         continue
@@ -2849,7 +2877,8 @@ private func workTurnFoldPlan(
       jobCount: jobCount,
       failedJobCount: failedJobCount,
       sourceCount: marker.sourceCount,
-      proofArtifactIds: marker.proofArtifacts.map(\.id)
+      proofArtifactIds: marker.proofArtifacts.map(\.id),
+      restartNotice: restartNotice
     ),
     spanStart: windowStart,
     markerIndex: markerIndex,
@@ -2868,8 +2897,9 @@ private func workTurnFoldPlan(
 /// window) starts after the previous turn. The fold row takes the place of the
 /// window's first row; a closed fold drops its hidden rows; an open fold shows
 /// the whole span in order, minus earlier rows that repeat the answer word for
-/// word. Rows after the answer never fold. Every other row keeps its entry, so
-/// row ids (and measured heights) stay put. One O(n) pass.
+/// word. Rows after the answer never fold — except in an interrupted turn,
+/// whose span runs to its `done` (desktop `spanEndIndex`). Every other row
+/// keeps its entry, so row ids (and measured heights) stay put. One O(n) pass.
 func workApplyingTurnFolds(
   _ entries: [WorkTimelineEntry],
   expandedTurnIds: Set<String> = [],
@@ -2881,6 +2911,16 @@ func workApplyingTurnFolds(
     guard case .toolCard(let card) = entry.payload, workTeamStartProvider(card) != nil else { return nil }
     return card.id
   }.first
+  // A restart notice can sit on either side of its turn's `done`: before it
+  // when the pair is written together, after it when only the notice was
+  // added. Scan once so both orders suppress the same fold head.
+  var restartInterruptedTurnIds = Set<String>()
+  for entry in entries {
+    guard case .eventCard(let card) = entry.payload, card.kind == "notice",
+          workIsRestartInterruptedNotice(card.title),
+          let turnId = normalizedWorkTurnId(entry.turnId) else { continue }
+    restartInterruptedTurnIds.insert(turnId)
+  }
   let rows = entries.map { workTurnFoldRow(for: $0, teamStartCardId: teamStartCardId) }
   var plans: [WorkTurnFoldPlan] = []
   var foldedTurnIds = Set<String>()
@@ -2932,7 +2972,8 @@ func workApplyingTurnFolds(
          turnId: turnId,
          deferredTurnId: deferredBoundary?.turnId,
          expandedTurnIds: expandedTurnIds,
-         toolActivity: toolActivity
+         toolActivity: toolActivity,
+         restartInterruptedTurnIds: restartInterruptedTurnIds
        ) {
       plans.append(plan)
       foldedTurnIds.insert(turnId)
@@ -2948,7 +2989,9 @@ func workApplyingTurnFolds(
       windowTurnIds = []
     }
   }
-  guard !plans.isEmpty else { return entries }
+  // A restart notice quiets its turn-end line even when the turn does not
+  // fold, so the pass still runs for the notice alone.
+  guard !plans.isEmpty || !restartInterruptedTurnIds.isEmpty else { return entries }
 
   var foldByStart: [Int: WorkTurnFoldModel] = [:]
   var foldedMarkerIndices = Set<Int>()
@@ -2972,11 +3015,25 @@ func workApplyingTurnFolds(
       ))
     }
     if skipped.contains(index) { continue }
-    if foldedMarkerIndices.contains(index), case .turnEndMarker(var marker) = entry.payload {
-      // The tool and file counts moved up to the fold row.
-      marker.workSummaryInFold = true
-      result.append(WorkTimelineEntry(id: entry.id, timestamp: entry.timestamp, rank: entry.rank, payload: .turnEndMarker(marker), turnId: entry.turnId))
-      continue
+    if case .turnEndMarker(var marker) = entry.payload {
+      let folded = foldedMarkerIndices.contains(index)
+      if folded {
+        // The tool and file counts moved up to the fold row.
+        marker.workSummaryInFold = true
+      }
+      // The turn's restart notice already says why it stopped: the line goes
+      // quiet instead of adding an amber "Interrupted" (desktop
+      // `foldTurnFailureRows`'s `failureShown`).
+      let markerTurnId = marker.turnId.hasPrefix("fallback-")
+        ? nil
+        : normalizedWorkTurnId(marker.turnId)
+      if let markerTurnId, restartInterruptedTurnIds.contains(markerTurnId) {
+        marker.restartNotice = true
+      }
+      if folded || marker.restartNotice {
+        result.append(WorkTimelineEntry(id: entry.id, timestamp: entry.timestamp, rank: entry.rank, payload: .turnEndMarker(marker), turnId: entry.turnId))
+        continue
+      }
     }
     result.append(entry)
   }
