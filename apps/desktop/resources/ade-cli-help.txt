@@ -503,6 +503,7 @@ Pull requests
     $ daex prs show <pr> --text                     One PR: state, branch, checks and reviews
     $ daex prs list-open --text                     List every open GitHub PR in the repo, keyed by head branch
     $ daex prs create --lane <lane> --base main     Open a GitHub PR from a lane; prints GitHub + DAEX URLs
+                                                    --lane takes the lane's id or name; inside a lane it defaults to it
     $ daex prs create --lane <lane> --title "fix(web): new chats no longer spike CPU" --body-file pr.md
                                                     The text: "## Why", "## What changed", "## Evidence", "## Not checked".
                                                     Proof cited in it (![caption](ade-proof://<id>), or a proof-compare
