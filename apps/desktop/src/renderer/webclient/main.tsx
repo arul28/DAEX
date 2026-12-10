@@ -79,9 +79,12 @@ createRoot(document.getElementById("root") as HTMLElement).render(
   <WebClientBoot />,
 );
 
-// Error tracking after the first paint, as its own chunk (see ./sentry.ts).
-const startSentry = () => {
+// Error tracking and privacy-masked session replay after the first paint, as their own chunks.
+// `startSessionReplay` always installs consent/identity listeners while `getWebClientReplayConfig`
+// prevents loading `posthog-js` or recording until analytics is enabled and human-verified.
+const startDeferredTelemetry = () => {
   void import("./sentry").then((module) => module.initWebClientSentry()).catch(() => undefined);
+  void import("../lib/sessionReplay").then((module) => module.startSessionReplay()).catch(() => undefined);
 };
-if ("requestIdleCallback" in window) window.requestIdleCallback(startSentry, { timeout: 3_000 });
-else setTimeout(startSentry, 1_000);
+if ("requestIdleCallback" in window) window.requestIdleCallback(startDeferredTelemetry, { timeout: 3_000 });
+else setTimeout(startDeferredTelemetry, 1_000);

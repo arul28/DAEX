@@ -55,12 +55,12 @@ import { CardBannerButtons, CardError, CardReceipt, cardEscapeHandler } from "./
 import { ProviderCardFrame } from "./providerCardFrame";
 import "./providerSignInCard.css";
 import { BRAND } from "../../../shared/brand";
+import { captureProviderSetup, normalizeAnalyticsProvider } from "../../onboarding/onboardingAnalytics";
 
 const POLL_MS = 1_000;
 /** How long "Signed in" stays on the card before the composer comes back. */
 const SUCCESS_HOLD_MS = 1_200;
 const SIGN_IN_ANALYTICS_INTERVAL_MS = 10 * 60_000;
-const ANALYTICS_PROVIDERS = new Set(["claude", "codex", "cursor", "droid", "opencode", "pi", "muse"]);
 
 /**
  * How one sign-in from the card ended (`docs/logging.md`, `chat` /
@@ -76,7 +76,7 @@ function captureSignInOutcome(provider: string, outcome: "completed" | "cancelle
         feature: "chat",
         action: "provider_sign_in",
         outcome,
-        provider: ANALYTICS_PROVIDERS.has(provider) ? provider : "other",
+        provider: normalizeAnalyticsProvider(provider),
         source: "renderer_route",
       },
       // Repeated tries in a row count once per outcome.
@@ -235,10 +235,25 @@ function useProviderSignInFlow(args: {
   const openedRef = useRef<string | null>(null);
   /** An attempt started and not yet counted as ended (analytics). */
   const attemptOpenRef = useRef(false);
+  const failureReasonRef = useRef<string | null>(null);
   const endAttempt = useCallback((outcome: "completed" | "cancelled" | "failed") => {
     if (!attemptOpenRef.current) return;
     attemptOpenRef.current = false;
     captureSignInOutcome(provider, outcome);
+    if (outcome === "completed") {
+      captureProviderSetup({ provider, outcome: "completed" });
+    } else if (outcome === "failed") {
+      captureProviderSetup({
+        provider,
+        outcome: "failed",
+        reason: failureReasonRef.current ?? (openedRef.current ? "auth" : "start_failed"),
+      });
+    }
+    failureReasonRef.current = null;
+  }, [provider]);
+
+  useEffect(() => {
+    captureProviderSetup({ provider, outcome: "shown" });
   }, [provider]);
 
   // The link opens in the browser in front of the person, once per sign-in,
@@ -327,6 +342,7 @@ function useProviderSignInFlow(args: {
     const fail = (err: unknown) => {
       if (seq !== seqRef.current || !aliveRef.current) return;
       loginRef.current = null;
+      failureReasonRef.current = isUnsupportedAdeActionError(err) ? "unsupported" : "start_failed";
       setFlow({ ...IDLE, phase: "failed", message: startFailure(err, machineName) });
     };
     void (async () => {

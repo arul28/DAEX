@@ -672,6 +672,17 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // The in-project tour: its finish card closed, or Skip tour.
   "onboarding_tour_completed",
   "onboarding_tour_skipped",
+  // Onboarding & activation funnel telemetry:
+  // - `provider_setup` (feature "onboarding"): provider/model setup shown,
+  //   completed, or failed (with `provider` and coarse `reason`/`error_code`,
+  //   never prompts or keys).
+  // - `cloud_computer_create` (feature "connections"): cloud computer creation
+  //   started (clicked) or failed (with coarse `reason`/`error_code`).
+  // - `free_plan_github_connect` (feature "onboarding"): GitHub connect
+  //   started, returned, or failed from the free-plan hold flow (with coarse `reason`).
+  "provider_setup",
+  "cloud_computer_create",
+  "free_plan_github_connect",
 ]);
 
 const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>> = {
@@ -686,6 +697,8 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     "feature", "action", "outcome", "source", "mode", "provider", "model_family", "duration_bucket", "connection_state",
     // Coarse buckets only (`coarseErrorKind`); the account sign-in funnel's failures.
     "error_kind",
+    // Closed onboarding/activation failure reason (`FEATURE_FAILURE_REASONS`) and structured slug error code.
+    "reason", "error_code",
     "bytes_freed", "files_compressed", "count_bucket",
     // Why the account directory refused to register this machine. Its own key
     // rather than `code`, which is unallowlisted free-slug shared with the
@@ -887,6 +900,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   ]),
   outcome: new Set([
     "success", "started", "completed", "failure", "timeout", "opened", "cancelled", "approved", "denied",
+    "shown", "returned",
     "partial", "failed", "idle_only", "immediate",
     // An account sign-in the app quit in the middle of, reported by the next
     // launch (`accountSignInAnalytics.ts`): the browser was open, no end came.
@@ -1170,7 +1184,25 @@ function coarseErrorKind(value: ProductAnalyticsPropertyValue): string | null {
   return "other";
 }
 
-function safeStringProperty(key: string, value: ProductAnalyticsPropertyValue): string | null {
+/**
+ * Closed coarse failure reasons allowed on `ade_feature_used` (`provider_setup`,
+ * `cloud_computer_create`, `free_plan_github_connect`). Kept separate from
+ * `ade_update_install_aborted`'s `AUTO_UPDATE_INSTALL_ABORT_REASONS` so the
+ * update-abort event keeps its exact guarantee.
+ */
+export const FEATURE_FAILURE_REASONS: ReadonlySet<string> = new Set([
+  "cancelled", "timeout", "expired", "denied", "refused", "network", "auth", "permission",
+  "rate_limited", "unavailable", "unsupported", "signed_out", "out_of_hours",
+  "github_missing", "github_too_new", "github_used", "github_checking",
+  "computer_limit", "tier_limit", "owner_limit", "over_plan_limits", "creates_paused",
+  "free_cap", "missing_origin", "start_failed", "wrong_account", "cli_missing", "other",
+]);
+
+function safeStringProperty(
+  event: ProductAnalyticsEventName,
+  key: string,
+  value: ProductAnalyticsPropertyValue,
+): string | null {
   if (key === "action") {
     if (typeof value !== "string" || value.length > 256) return null;
     const raw = value.trim();
@@ -1189,6 +1221,9 @@ function safeStringProperty(key: string, value: ProductAnalyticsPropertyValue): 
   }
   const safe = safeProductAnalyticsString(value);
   if (!safe) return null;
+  if (key === "reason" && event === "ade_feature_used") {
+    return FEATURE_FAILURE_REASONS.has(safe) ? safe : null;
+  }
   const allowlist = SAFE_STRING_VALUES[key];
   return !allowlist || allowlist.has(safe) ? safe : null;
 }
@@ -1254,7 +1289,7 @@ export function sanitizeProductAnalyticsProperties(
     if (!EVENT_PROPERTY_KEYS[event].has(key)) continue;
     const value = properties[key];
     if (STRING_PROPERTIES.has(key)) {
-      const safe = safeStringProperty(key, value);
+      const safe = safeStringProperty(event, key, value);
       if (safe != null) sanitized[key] = safe;
     } else if (NUMBER_PROPERTIES.has(key) && typeof value === "number" && Number.isFinite(value)) {
       sanitized[key] = Math.max(0, Math.min(1_000_000_000_000, Math.round(value)));

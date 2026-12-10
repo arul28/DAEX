@@ -66,7 +66,16 @@ import { clearWebAppNavigation } from "../adapter/appNavigation";
 import { showToast } from "../../components/app/toast/toastStore";
 import { claimWindowStripForAccount } from "../../components/app/windowStripStorage";
 import { BRAND } from "../../../shared/brand";
-import { captureWebClientOpened, captureWebPreConnectStep, webSignupAttribution, webSignupEntry, webSignupSource } from "../preConnectAnalytics";
+import {
+  captureWebClientOpened,
+  captureWebPreConnectStep,
+  identifyWebClientAccount,
+  resetWebClientAnalyticsIdentity,
+  webSignupAnonId,
+  webSignupAttribution,
+  webSignupEntry,
+  webSignupSource,
+} from "../preConnectAnalytics";
 
 async function loadFederatedAdapter(
   manager: WebMachineSessionManager,
@@ -174,7 +183,13 @@ function webClerkSignInSetup(accountClient: BrowserAccountClient, resumeOAuth: b
     oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}`,
     resumeOAuth,
     landingUrl,
-    signupOrigin: { surface: "web_client", source: webSignupSource(), entry: webSignupEntry(), attribution: webSignupAttribution() },
+    signupOrigin: {
+      surface: "web_client",
+      source: webSignupSource(),
+      entry: webSignupEntry(),
+      attribution: webSignupAttribution(),
+      anonId: webSignupAnonId(),
+    },
     finish: async (decorate) => {
       await accountClient.startSignIn({ clerkSessionReady: true, decorateAuthorizeUrl: decorate });
     },
@@ -333,6 +348,18 @@ export function WebClientRoot({
   // `applyAccountPrivacy` is declared.
   useEffect(() => accountClient.onMachinesChanged(() => setAccount(accountClient.getSnapshot())), [accountClient]);
   useEffect(() => accountClient.onProfileChanged?.(() => setAccount(accountClient.getSnapshot())), [accountClient]);
+  useEffect(() => accountClient.onSessionCleared(() => {
+    // Only reset/rotate when leaving a signed-in session (sign-out, expiry, or
+    // account switch). Initial anonymous -> signed-in bootstrap also clears
+    // caches and must preserve pre-sign-in anonymous IDs for `$identify` stitching.
+    if (browserAccountIsSignedIn(accountRef.current.state)) {
+      resetWebClientAnalyticsIdentity();
+    }
+  }), [accountClient]);
+  useEffect(() => {
+    const signedInUserId = browserAccountIsSignedIn(account.state) ? account.userId : null;
+    if (signedInUserId) void identifyWebClientAccount(signedInUserId);
+  }, [account.state, account.userId]);
   // Every surface's "Updating <machine>…" follows the directory's install
   // announcements from this list too (a machine updated from the phone).
   // Loaded after the first screen: the module brings the account and machine
@@ -882,6 +909,7 @@ export function WebClientRoot({
       setAccount(snapshot);
       const signedInUserId = browserAccountIsSignedIn(snapshot.state) ? snapshot.userId : null;
       // Sent from this page itself: no computer may be connected yet (`preConnectAnalytics.ts`).
+      void identifyWebClientAccount(signedInUserId);
       captureWebClientOpened(signedInUserId);
       if (wasCallback && signedInUserId) captureWebPreConnectStep("signed_in", signedInUserId);
       // A callback that lands signed-out means the sign-in genuinely failed.
@@ -1167,6 +1195,7 @@ export function WebClientRoot({
       dismissOwnedLink,
       signIn,
       async signOut() {
+        resetWebClientAnalyticsIdentity();
         const snapshot = await accountClient.signOut();
         setAccount(snapshot);
         for (const session of sessionManager.getSnapshot().sessions) {

@@ -11,6 +11,7 @@ import { Banner } from "../../ui/notice/Banner";
 import type { OpenProjectBinding } from "../../../../shared/types";
 import { SignInQueueContext } from "./signInQueue";
 import { formatSignInFailureReport } from "./providerDiagnosticsReport";
+import { captureProviderSetup } from "../../../onboarding/onboardingAnalytics";
 import {
   OutputDisclosure,
   SignInAccountNote,
@@ -133,6 +134,30 @@ export function SignInSheetFrame({
   const mismatch = view.stage === "mismatch" && view.expectedAccount && view.account;
   const pageUrl = view.stage === "waiting" ? view.url : null;
   useEnterOpensSignInPage(rootRef, pageUrl, view.deviceCode);
+
+  const lastReportedStageRef = useRef<string | null>(null);
+  useEffect(() => {
+    captureProviderSetup({ provider: providerId, outcome: "shown" });
+  }, [providerId]);
+  useEffect(() => {
+    if (view.stage === lastReportedStageRef.current) return;
+    if (view.stage === "done") {
+      lastReportedStageRef.current = view.stage;
+      captureProviderSetup({ provider: providerId, outcome: "completed" });
+    } else if (view.stage === "mismatch") {
+      lastReportedStageRef.current = view.stage;
+      captureProviderSetup({ provider: providerId, outcome: "failed", reason: "wrong_account" });
+    } else if (view.stage === "failed" && !view.failure?.stopped) {
+      lastReportedStageRef.current = view.stage;
+      captureProviderSetup({
+        provider: providerId,
+        outcome: "failed",
+        reason: view.url ? "auth" : "start_failed",
+      });
+    } else if (view.stage === "starting" || view.stage === "waiting") {
+      lastReportedStageRef.current = null;
+    }
+  }, [providerId, view.failure?.stopped, view.stage, view.url]);
 
   const report = useMemo(() => {
     const failure = view.failure;

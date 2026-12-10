@@ -54,6 +54,8 @@ export type ClerkSignInSetup = {
     entry?: string | null;
     /** `campaign` and `utm_source` / `utm_medium` / `utm_campaign` slugs (`webSignupAttribution`). */
     attribution?: Record<string, string> | null;
+    /** Random anonymous PostHog id carried from `daex.dev` / `app.daex.dev` (`webSignupAnonId`). */
+    anonId?: string | null;
   };
 };
 
@@ -128,6 +130,7 @@ function signupMetadataParam(origin: ClerkSignInSetup["signupOrigin"]): { unsafe
       ...(origin.attribution?.utm_source ? { daex_signup_utm_source: origin.attribution.utm_source } : {}),
       ...(origin.attribution?.utm_medium ? { daex_signup_utm_medium: origin.attribution.utm_medium } : {}),
       ...(origin.attribution?.utm_campaign ? { daex_signup_utm_campaign: origin.attribution.utm_campaign } : {}),
+      ...(origin.anonId ? { daex_signup_anon_id: origin.anonId } : {}),
     }),
   };
 }

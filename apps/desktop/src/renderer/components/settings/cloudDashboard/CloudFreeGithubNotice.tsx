@@ -20,6 +20,7 @@ import { isWebClientMode } from "../../../lib/webClientMode";
 import { showToast } from "../../app/toast/toastStore";
 import { Banner, type NoticeAction } from "../../ui/notice";
 import { BRAND } from "../../../../shared/brand";
+import { markFreePlanGithubHoldStarted } from "../../../onboarding/onboardingAnalytics";
 
 const GITHUB_SETTINGS_ROUTE = settingsRouteFor("integrations.github");
 
@@ -251,7 +252,15 @@ export function cloudFreeCreditsHoldActions(hold: CloudFreeGithubHoldFacts, hand
     actions.push({ label: "Add a card (no charge)", variant: "primary", icon: <CreditCard />, busy: handlers.cardBusy, onClick: handlers.addCard });
   }
   if (hold.reason === "no_github") {
-    actions.push({ label: "Connect GitHub", variant: actions.length ? "secondary" : "primary", icon: <GithubLogo />, onClick: handlers.connectGithub });
+    actions.push({
+      label: "Connect GitHub",
+      variant: actions.length ? "secondary" : "primary",
+      icon: <GithubLogo />,
+      onClick: () => {
+        markFreePlanGithubHoldStarted();
+        handlers.connectGithub();
+      },
+    });
   }
   if (hold.reason === "used") actions.push({ label: "See plans", variant: "secondary", onClick: handlers.seePlans });
   if (hold.reason === "checking") actions.push({ label: "Check again", variant: "secondary", onClick: handlers.checkAgain });

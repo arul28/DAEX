@@ -12,10 +12,18 @@
  * `utm_campaign` go along as slugs, for `signup_campaign` and `first_utm_*` on
  * `ade_signed_up`.
  */
-import { campaignSlug, FIRST_TOUCH_STORAGE_KEY, LANDING_STORAGE_KEY } from "./marketingAnalytics";
+import {
+  campaignSlug,
+  DISTINCT_ID_STORAGE_KEY,
+  FIRST_TOUCH_STORAGE_KEY,
+  LANDING_STORAGE_KEY,
+  VALID_DISTINCT_ID,
+} from "./marketingAnalytics";
 
 export const SIGNUP_SOURCE_PARAM = "daex_src";
 export const SIGNUP_CAMPAIGN_PARAM = "daex_campaign";
+/** Anonymous marketing distinct id handed to the web app for post-sign-up PostHog stitching. */
+export const SIGNUP_ANON_ID_PARAM = "daex_aid";
 
 /**
  * The home page's "Get a free cloud computer for your agents" button: the web
@@ -94,19 +102,30 @@ export function signupAttributionParams(firstTouch: StoredProperties, landing: S
   return params;
 }
 
-/** `href` with the slugs added when it opens the web app; any other link, or no slug, comes back as it was. */
+/** Returns the stored marketing anonymous distinct id when it is a safe random token, else null. */
+export function validMarketingAnonId(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!VALID_DISTINCT_ID.test(trimmed) || trimmed.startsWith("ade_user_")) return null;
+  return trimmed;
+}
+
+/** `href` with the slugs (and optional anonymous marketing id) added when it opens the web app; any other link comes back as it was. */
 export function withSignupSource(
   href: string,
   slug: SignupSource | null,
   webClientOrigin: string,
   attribution: Record<string, string> = {},
+  anonId: string | null = null,
 ): string {
-  if (!slug && Object.keys(attribution).length === 0) return href;
+  const safeAnonId = validMarketingAnonId(anonId);
+  if (!slug && Object.keys(attribution).length === 0 && !safeAnonId) return href;
   try {
     const url = new URL(href);
     if (url.origin !== new URL(webClientOrigin).origin) return href;
     if (slug) url.searchParams.set(SIGNUP_SOURCE_PARAM, slug);
     for (const [key, value] of Object.entries(attribution)) url.searchParams.set(key, value);
+    if (safeAnonId) url.searchParams.set(SIGNUP_ANON_ID_PARAM, safeAnonId);
     return url.toString();
   } catch {
     return href;
@@ -115,8 +134,8 @@ export function withSignupSource(
 
 /**
  * At a click on a link to the web app, adds this browser's first-touch slug
- * to it. Nothing when analytics is off for this visitor (the first touch is
- * then not kept either).
+ * and anonymous marketing distinct id to it. Nothing when analytics is off
+ * for this visitor (the first touch and id are then not kept either).
  */
 export function decorateWebClientLink(target: Element, webClientOrigin: string, analyticsEnabled: boolean): void {
   if (!analyticsEnabled) return;
@@ -130,6 +149,12 @@ export function decorateWebClientLink(target: Element, webClientOrigin: string, 
       return null;
     }
   };
+  let anonId: string | null = null;
+  try {
+    anonId = validMarketingAnonId(window.localStorage.getItem(DISTINCT_ID_STORAGE_KEY));
+  } catch {
+    anonId = null;
+  }
   const firstTouch = read(() => window.localStorage, FIRST_TOUCH_STORAGE_KEY);
   const landing = read(() => window.sessionStorage, LANDING_STORAGE_KEY);
   const next = withSignupSource(
@@ -137,6 +162,7 @@ export function decorateWebClientLink(target: Element, webClientOrigin: string, 
     signupSourceSlug(firstTouch),
     webClientOrigin,
     signupAttributionParams(firstTouch, landing),
+    anonId,
   );
   if (next !== anchor.href) anchor.href = next;
 }

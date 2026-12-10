@@ -419,13 +419,17 @@ final class DirectPostHogProductAnalyticsSink: ProductAnalyticsSink {
         return
       }
 
+      let identifiedHash = identifiedAccountHash()
       privateProperties.merge(
-        Self.commonProperties(interactive: event != ADEAnalyticsEventName.analyticsBudget.rawValue)
+        Self.commonProperties(
+          interactive: event != ADEAnalyticsEventName.analyticsBudget.rawValue,
+          isIdentified: identifiedHash != nil
+        )
       ) { _, common in common }
 
       send(
         event: event,
-        distinctId: identifiedAccountHash() ?? installationID(),
+        distinctId: identifiedHash ?? installationID(),
         properties: privateProperties,
         configuration: configuration
       )
@@ -434,9 +438,10 @@ final class DirectPostHogProductAnalyticsSink: ProductAnalyticsSink {
 
   /// Added to every event this sink sends: which surface, app and build sent
   /// it. `is_internal` is set for Apple's review farm and for a debug or
-  /// simulator run that was explicitly allowed to send. A person's phone has
-  /// no team-install marker, and iOS never writes a person profile.
-  private static func commonProperties(interactive: Bool) -> [String: Any] {
+  /// simulator run that was explicitly allowed to send. Anonymous (signed-out)
+  /// events stay personless (`$process_person_profile: false`); signed-in
+  /// events omit it so PostHog processes the identified person profile.
+  private static func commonProperties(interactive: Bool, isIdentified: Bool) -> [String: Any] {
     var properties: [String: Any] = [
       "surface": "mobile",
       "platform": "ios",
@@ -447,9 +452,11 @@ final class DirectPostHogProductAnalyticsSink: ProductAnalyticsSink {
       "distribution": distribution.rawValue,
       "release_channel": distribution.releaseChannel,
       "environment": telemetryEnvironment,
-      "$process_person_profile": false,
       "$geoip_disable": true,
     ]
+    if !isIdentified {
+      properties["$process_person_profile"] = false
+    }
     if let machineID { properties["machine_id"] = machineID }
     if let review = ADEAnalyticsReviewContext.current {
       properties["review_context"] = review.rawValue
@@ -486,11 +493,14 @@ final class DirectPostHogProductAnalyticsSink: ProductAnalyticsSink {
   func captureException(properties: [String: Any]) {
     lock.withLock {
       guard requestedEnabled, let configuration else { return }
+      let identifiedHash = identifiedAccountHash()
       var exceptionProperties = properties
-      exceptionProperties.merge(Self.commonProperties(interactive: false)) { _, common in common }
+      exceptionProperties.merge(
+        Self.commonProperties(interactive: false, isIdentified: identifiedHash != nil)
+      ) { _, common in common }
       send(
         event: ProductAnalytics.exceptionEventName,
-        distinctId: identifiedAccountHash() ?? installationID(),
+        distinctId: identifiedHash ?? installationID(),
         properties: exceptionProperties,
         configuration: configuration
       )
@@ -535,19 +545,29 @@ final class DirectPostHogProductAnalyticsSink: ProductAnalyticsSink {
             let configuration else {
         return
       }
+      var properties: [String: Any] = [
+        "$anon_distinct_id": installationID(),
+        "release_channel": Self.distribution.releaseChannel,
+        "environment": Self.telemetryEnvironment,
+        "$set": [
+          "plan": "free",
+          "platform": "ios",
+          "app_version": Self.appVersion(),
+          "clerk_user_id": accountId,
+        ],
+        "$geoip_disable": true,
+      ]
+      if let review = ADEAnalyticsReviewContext.current {
+        properties["review_context"] = review.rawValue
+        properties["is_internal"] = true
+      }
+      if Self.sendsAsDevelopment {
+        properties["is_internal"] = true
+      }
       send(
         event: "$identify",
         distinctId: userHash,
-        properties: [
-          "$anon_distinct_id": installationID(),
-          "$set": [
-            "plan": "free",
-            "platform": "ios",
-            "app_version": Self.appVersion(),
-            "clerk_user_id": accountId,
-          ],
-          "$geoip_disable": true,
-        ],
+        properties: properties,
         configuration: configuration
       )
     }
@@ -1423,11 +1443,14 @@ final class ProductAnalytics {
 
   /// Sends rollups queued while `lock` was held (a day's usage summary).
   private func sendPending(_ events: [PendingEvent]) {
+    let isIdentified = defaults.string(forKey: Self.identifiedAccountHashDefaultsKey) != nil
     for pendingEvent in events {
       var eventProperties = pendingEvent.properties
       eventProperties["surface"] = "mobile"
       eventProperties["platform"] = "ios"
-      eventProperties["$process_person_profile"] = false
+      if !isIdentified {
+        eventProperties["$process_person_profile"] = false
+      }
       eventProperties["$geoip_disable"] = true
       sink.capture(event: pendingEvent.name.rawValue, properties: eventProperties)
     }

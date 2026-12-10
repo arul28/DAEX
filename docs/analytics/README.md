@@ -27,7 +27,7 @@ brain event is declared but never captured, or a dashboard in
 | Marketing site | `ade_marketing_*` | `MARKETING_ANALYTICS_EVENTS`, `apps/web/src/lib/marketingAnalytics.ts` |
 | Account directory (server) | `ade_signed_up`, `ade_account_deleted` | `apps/account-directory/src/signupAnalytics.ts` (Clerk webhook) |
 | DAEX Cloud (account server) | `ade_cloud_*` | `apps/account-directory/src/cloud/analytics.ts` |
-| PostHog identify | `$identify` | desktop `productAnalyticsService.ts`, iOS `ProductAnalytics.swift` |
+| PostHog identify | `$identify` | desktop `productAnalyticsService.ts`, iOS `ProductAnalytics.swift`, hosted web `preConnectAnalytics.ts`, account directory `signupAnalytics.ts` |
 
 The hosted web client sends most events through the connected computer, which
 adds that computer's common properties. Before any computer answers there is
@@ -51,7 +51,7 @@ profile, signed in under the account hash. It is production-only
 (`app.ade-app.dev` / `app.daex.dev`, `VITE_POSTHOG_PROJECT_TOKEN` from
 deploy-web.yml). Signed-out `web_client_boot` / `web_pre_connect` landings stay
 in the web onboarding funnel and are excluded from product active-user
-MAU/WAU/DAU charts.
+MAU/WAU/DAU charts. `app.daex.dev` / `app.ade-app.dev` also runs privacy-masked Session Replay (`sessionReplay.ts`) through its `/_t/*` proxy (`/_t/array/<token>/config`, `/_t/flags/`, `/_t/s/`) with the same masking rules as desktop, honoring opt-out, Do Not Track, internal markers (`?ade_internal=1` / `?ade_no_replay=1`), and the human-interaction gate. Signed-out events stay personless (`$process_person_profile: false`) across desktop, iOS, hosted web, and the marketing site; once signed in (`ade_user_<hash>`), clients omit `$process_person_profile: false` so PostHog processes person profiles and cohorts. The marketing site hands its anonymous distinct id to the web app via `?daex_aid=` (stripped immediately from the URL, validated as a random token, never PII) so `$identify` on web sign-in and `user.created` can stitch pre-sign-up visits to the account.
 
 `ade_signed_up` carries `signup_surface` (`desktop`, `ios`, `web_client`,
 `site`, `cli`, `unknown`) and `signup_source` (the first touch: `google`,

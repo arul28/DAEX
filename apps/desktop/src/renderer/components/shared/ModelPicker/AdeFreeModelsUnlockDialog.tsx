@@ -11,6 +11,7 @@ import {
 } from "../../settings/cloudDashboard/CloudFreeGithubNotice";
 import { Banner } from "../../ui/notice";
 import { Dialog, openDialog, type DialogAction } from "../../ui/dialog";
+import { markFreePlanGithubHoldStarted } from "../../../onboarding/onboardingAnalytics";
 
 /**
  * The one sheet for a locked ADE Free Model (`CloudFreeModelsState.locked`):
@@ -83,6 +84,7 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
     });
   };
   const connectGithub = () => {
+    markFreePlanGithubHoldStarted();
     finish(null);
     openGithubSettings();
   };
