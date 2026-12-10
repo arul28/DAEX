@@ -178,8 +178,15 @@ function isGithubRead(input: string | URL, init: RequestInit): boolean {
  * waiting aborts the reads its call still had queued or on the wire.
  */
 export function githubRequestSignal(input: string | URL, init: RequestInit): AbortSignal | null {
-  const own = init.signal ?? null;
-  const caller = isGithubRead(input, init) ? callerSignal() : null;
+  return joinSignals(init.signal ?? null, readerCallerSignal(input, init));
+}
+
+/** The caller's signal, for a read; null for a write. */
+function readerCallerSignal(input: string | URL, init: RequestInit): AbortSignal | null {
+  return isGithubRead(input, init) ? callerSignal() : null;
+}
+
+function joinSignals(own: AbortSignal | null, caller: AbortSignal | null): AbortSignal | null {
   if (!caller) return own;
   if (!own) return caller;
   return AbortSignal.any([own, caller]);
@@ -204,8 +211,10 @@ export type GithubRequestAdmission = {
  * with `callerStoppedWaitingError` when the caller left while it waited.
  */
 export async function admitGithubRequest(input: string | URL, init: RequestInit): Promise<GithubRequestAdmission> {
-  const signal = githubRequestSignal(input, init);
-  const callerGone = (): Error | null => (signal?.aborted ? callerStoppedWaitingError(signal.reason) : null);
+  const caller = readerCallerSignal(input, init);
+  const signal = joinSignals(init.signal ?? null, caller);
+  // Only the caller leaving; the request's own deadline keeps its own reason.
+  const callerGone = (): Error | null => (caller?.aborted ? callerStoppedWaitingError(caller.reason) : null);
   let release: GithubRequestSlotRelease;
   try {
     release = await acquireGithubRequestSlot(signal);

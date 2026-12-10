@@ -218,7 +218,7 @@ import {
 import { projectRegistryDiagnosticAttachment } from "./services/projects/projectRegistryJournal";
 import { initBrainSentry } from "./sentry/initBrain";
 import { startBrainClientUpdateCheck } from "./services/runtime/brainClientUpdateCheck";
-import { treatUnscopedWorkAsBackground } from "../../desktop/src/main/services/runtime/callerScope";
+import { callerSignal, treatUnscopedWorkAsBackground } from "../../desktop/src/main/services/runtime/callerScope";
 import { keepGithubConditionalRequestsIn } from "../../desktop/src/main/services/github/githubConditionalRequestStore";
 import { cloudChatSessionUpdate, type ApplyChatSettings } from "./services/cloudChats/queuedChatSettings";
 import { brainReportsAsRelease } from "./sentry/brainBuild";
@@ -28755,7 +28755,11 @@ class SocketJsonRpcClient {
   }
 
   /** `requestOptions.timeoutMs` overrides the connection's wait for this one call. */
-  request(method: string, params?: unknown, requestOptions?: { timeoutMs?: number }): Promise<unknown> {
+  /**
+   * `requestOptions.signal`: the caller stopped waiting (the stdio bridge's
+   * own client sent `ade/requests/cancel`): the brain is told to stop too.
+   */
+  request(method: string, params?: unknown, requestOptions?: { timeoutMs?: number; signal?: AbortSignal | null }): Promise<unknown> {
     if (this.closedError) return Promise.reject(this.closedError);
     const id = this.nextId;
     this.nextId += 1;
@@ -28769,17 +28773,37 @@ class SocketJsonRpcClient {
     const body = `${JSON.stringify(payload)}\n`;
     return new Promise((resolve, reject) => {
       const pendingKey = String(id);
-      const timer = setTimeout(() => {
-        this.pending.delete(pendingKey);
-        // The brain stops the GitHub reads this call started (`shared/runningRequests.ts`).
+      const signal = requestOptions?.signal ?? null;
+      // The brain stops the GitHub reads this call started (`shared/runningRequests.ts`).
+      const giveUp = (error: unknown): void => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        if (!this.pending.delete(pendingKey)) return;
         try {
           this.notify(REQUEST_CANCEL_METHOD, { ids: [id] });
         } catch {
           // The connection is failing; its close stops the call on the brain.
         }
-        reject(new Error(`Timed out waiting for ${method}.`));
-      }, requestOptions?.timeoutMs ?? this.timeoutMs);
-      this.pending.set(pendingKey, { resolve, reject, timer });
+        reject(error);
+      };
+      const onAbort = (): void => giveUp(signal?.reason ?? new Error(`Stopped waiting for ${method}.`));
+      const timer = setTimeout(
+        () => giveUp(new Error(`Timed out waiting for ${method}.`)),
+        requestOptions?.timeoutMs ?? this.timeoutMs,
+      );
+      this.pending.set(pendingKey, {
+        resolve: (value: unknown) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        reject: (error: unknown) => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+        timer,
+      });
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
       this.socket.write(body, "utf8", (error) => {
         if (!error) return;
         clearTimeout(timer);
@@ -32671,7 +32695,8 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
         throw new Error(`${BRAND.NAME} runtime is not connected.`);
       }
       try {
-        const result = await client.request(method, request.params);
+        // A cancel from the bridge's own client reaches the brain too.
+        const result = await client.request(method, request.params, { signal: callerSignal() });
         if (method === "ade/initialize" && isRecord(result) && isRecord(result.runtimeInfo)) {
           const pid = result.runtimeInfo.pid;
           if (typeof pid === "number" && Number.isInteger(pid) && pid > 0) brainPid = pid;

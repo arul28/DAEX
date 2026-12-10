@@ -702,8 +702,8 @@ class InFlightRequests {
  */
 function requestCancelResponse(message: unknown, inFlight: InFlightRequests): { response: JsonRpcResponse | null } | null {
   if (!message || typeof message !== "object" || Array.isArray(message)) return null;
-  const request = message as { id?: unknown; method?: unknown; params?: unknown };
-  if (request.method !== REQUEST_CANCEL_METHOD) return null;
+  const request = message as { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown };
+  if (request.method !== REQUEST_CANCEL_METHOD || request.jsonrpc !== "2.0") return null;
   const cancelled = inFlight.cancel(
     readRequestStatusIds(request.params),
     callerStoppedWaitingError(null),

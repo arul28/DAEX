@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { GitHubRequestBudget, OpenProjectBinding } from "../../../../shared/types";
 import { BRAND } from "../../../../shared/brand";
+import { useProjectPageShown } from "../../../lib/projectPageShown";
 
 /**
  * "GitHub is rate limited, showing saved state", wherever PR data is shown.
@@ -110,7 +111,10 @@ export function githubRateLimitNoticeText(budget: GitHubRequestBudget | null, no
 }
 
 /** The notice for the machine `pin` names (null: the window's own), or null. */
-export function useGithubRateLimitNotice(pin: OpenProjectBinding | null | undefined, enabled = true): string | null {
+export function useGithubRateLimitNotice(pin: OpenProjectBinding | null | undefined, wanted = true): string | null {
+  // A parked project page reads nothing (`projectPageShown.ts`).
+  const pageShown = useProjectPageShown();
+  const enabled = wanted && pageShown;
   const key = pinKeyOf(pin);
   const [, setVersion] = useState(0);
   useEffect(() => {

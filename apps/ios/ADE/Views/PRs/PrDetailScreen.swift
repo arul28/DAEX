@@ -3021,6 +3021,13 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
 
   private func checksList(selecting: Bool) -> some View {
     List {
+      // Checks are what goes stale while GitHub is rate limited: say so here too.
+      ForEach(model.notices.filter { $0.id == "github-rate-limited" }) { notice in
+        Section {
+          ADEFlatInlineNotice(message: notice.message)
+            .adeFlatRow(separator: .hidden)
+        }
+      }
       PrChecksSections(
         checks: model.checks,
         overallChecksStatus: model.overallChecksStatus,

@@ -46,8 +46,10 @@ const STORE_MAX_BODY_BYTES = 4 * 1024 * 1024;
 const STORE_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
 /** `used_at` moves at most this often per entry, so a hit is a read, not a write. */
 const STORE_TOUCH_EVERY_MS = 60 * 60_000;
-/** Pruned once per this many writes. */
+/** Pruned once per this many writes, */
 const STORE_PRUNE_EVERY_WRITES = 64;
+/** and after any write of a body this large (64 small writes stay far under the bound). */
+const STORE_PRUNE_AT_BODY_BYTES = 256 * 1024;
 
 type Logger = { warn(event: string, meta?: Record<string, unknown>): void };
 
@@ -81,12 +83,13 @@ function openStore(dir: string, logger: Logger | null): ConditionalRequestStore 
           link_header text,
           body text not null,
           bytes integer not null,
+          saved_at integer not null,
           used_at integer not null
         ) without rowid;
         create index if not exists idx_github_conditional_requests_used_at
           on github_conditional_requests(used_at);
         create index if not exists idx_github_conditional_requests_resource
-          on github_conditional_requests(resource, used_at);
+          on github_conditional_requests(resource, saved_at);
       `);
     } catch (error) {
       // Closed first: on Windows an open file cannot be deleted and recreated.
@@ -140,15 +143,15 @@ function openStore(dir: string, logger: Logger | null): ConditionalRequestStore 
   const select = db.prepare("select etag, link_header, body, used_at from github_conditional_requests where key = ?");
   const touch = db.prepare("update github_conditional_requests set used_at = ? where key = ?");
   const upsert = db.prepare(`
-    insert into github_conditional_requests (key, resource, etag, link_header, body, bytes, used_at)
-    values (?, ?, ?, ?, ?, ?, ?)
+    insert into github_conditional_requests (key, resource, etag, link_header, body, bytes, saved_at, used_at)
+    values (?, ?, ?, ?, ?, ?, ?, ?)
     on conflict(key) do update set
       resource = excluded.resource, etag = excluded.etag, link_header = excluded.link_header,
-      body = excluded.body, bytes = excluded.bytes, used_at = excluded.used_at
+      body = excluded.body, bytes = excluded.bytes, saved_at = excluded.saved_at, used_at = excluded.used_at
   `);
   const removeKey = db.prepare("delete from github_conditional_requests where key = ?");
   const selectLatest = db.prepare(
-    "select key, etag, link_header, body, used_at from github_conditional_requests where resource = ? order by used_at desc limit 1",
+    "select key, etag, link_header, body, used_at from github_conditional_requests where resource = ? order by saved_at desc limit 1",
   );
 
   const prune = (now: number): void => {
@@ -216,9 +219,10 @@ function openStore(dir: string, logger: Logger | null): ConditionalRequestStore 
       }
       try {
         const now = Date.now();
-        upsert.run(key, resource, entry.etag, entry.linkHeader, entry.text, entry.text.length, now);
+        upsert.run(key, resource, entry.etag, entry.linkHeader, entry.text, entry.text.length, now, now);
         writes += 1;
-        if (writes % STORE_PRUNE_EVERY_WRITES === 1) prune(now);
+        // A large body is pruned at once, so the size bound holds between passes.
+        if (writes % STORE_PRUNE_EVERY_WRITES === 1 || entry.text.length >= STORE_PRUNE_AT_BODY_BYTES) prune(now);
       } catch (error) {
         fail("save", error);
       }

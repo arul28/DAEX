@@ -1330,14 +1330,18 @@ func githubRateLimitNoticeText(_ budget: SettingsGitHubBudget?, now: Date = Date
 /// read never shows one.
 @MainActor
 func watchGitHubRateLimitNotice(_ syncService: SyncService, update: @MainActor (String?) -> Void) async {
+  // The last budget read: a failed read keeps it, and the notice is worked
+  // out again each minute, so a pause that has ended stops showing.
+  var budget: SettingsGitHubBudget?
   while !Task.isCancelled {
     if syncService.activeProjectId != nil,
        !syncService.connectionState.isHostUnreachable,
        syncService.supportsRemoteAction("github.getRequestBudget"),
-       let budget = try? await syncService.fetchGitHubRequestBudget() {
-      guard !Task.isCancelled else { return }
-      update(githubRateLimitNoticeText(budget))
+       let read = try? await syncService.fetchGitHubRequestBudget() {
+      budget = read
     }
+    guard !Task.isCancelled else { return }
+    update(githubRateLimitNoticeText(budget))
     try? await Task.sleep(for: .seconds(60))
   }
 }
