@@ -367,7 +367,8 @@ final class LaneShareSheetModel {
         try await sync.denyLaneShareRequest(request.id, on: target.machine)
       }
       ADEHaptics.success()
-      requests.removeAll { $0.id == request.id }
+      // A refused wake stays open on the directory, to approve again.
+      if wake != "refused" { requests.removeAll { $0.id == request.id } }
       toast = laneShareDecisionToast(request, approve: approve, wake: wake)
       await load(sync: sync)
     } catch {

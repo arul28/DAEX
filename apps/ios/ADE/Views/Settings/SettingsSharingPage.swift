@@ -335,8 +335,10 @@ final class SharingEverywhereStore {
       }
       ADEHaptics.success()
       // Every computer's copy of it goes. A refused wake stays open on the directory, to approve again.
-      if wake != "refused" { answeredRequestIds.insert(row.request.id) }
-      requests.removeAll { $0.request.id == row.request.id }
+      if wake != "refused" {
+        answeredRequestIds.insert(row.request.id)
+        requests.removeAll { $0.request.id == row.request.id }
+      }
       toast = laneShareDecisionToast(row.request, approve: approve, wake: wake)
       reads.reload(row.machine.id, sync: sync)
     } catch {

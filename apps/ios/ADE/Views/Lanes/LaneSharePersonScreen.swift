@@ -140,7 +140,7 @@ struct LaneSharePersonScreen: View {
         fact("Ends", entry.endsAt == nil ? "No end date" : laneShareEndText(entry.endsAt).replacingOccurrences(of: "Ends ", with: ""))
         if let usage = entry.usageText { fact("Messages", usage) }
         if let left = entry.usage?.messagesLeftToday { fact("Left today", "\(left)") }
-        if entry.createdBy == "agent" { fact("Made by", "An agent (a (LaneSharePreset.watch.title) share)") }
+        if entry.createdBy == "agent" { fact("Made by", "An agent (a \(LaneSharePreset.watch.title) share)") }
       }
     }
     .adeSettingsListRow()
