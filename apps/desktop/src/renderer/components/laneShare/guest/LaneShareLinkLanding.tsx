@@ -274,6 +274,11 @@ function OwnLinkJump({ visit }: { visit: LaneShareLinkVisitResponse }) {
   const [gaveUp, setGaveUp] = React.useState(laneId == null);
   const done = React.useRef(false);
   const probedTabsRef = React.useRef(false);
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   React.useEffect(() => {
     if (!laneId || done.current) return;
@@ -308,24 +313,25 @@ function OwnLinkJump({ visit }: { visit: LaneShareLinkVisitResponse }) {
     }
 
     // 3. Probe other open tabs on the owning computer (local tabs when owned here, or remote tabs on the owning machine).
+    // Guarded by `mountedRef` rather than effect cleanup so switching tabs (which changes `binding`)
+    // never cancels the final `navigate` back into the target lane.
     if (probedTabsRef.current) return;
     probedTabsRef.current = true;
     const root = rootAppStoreApi.getState();
-    let cancelled = false;
     void (async () => {
       if (ownerIsThisMachine) {
         const activeLocalRoot = binding?.kind === "local" ? binding.rootPath : null;
         const otherRoots = root.openProjectTabRoots.filter((rootPath) => rootPath !== activeLocalRoot);
         for (const rootPath of otherRoots) {
-          if (cancelled || done.current) return;
+          if (!mountedRef.current || done.current) return;
           const info = root.projectInfoByRoot[rootPath];
           const tabPin = localProjectBindingForRoot(rootPath, info?.displayName ?? rootPath.split(/[\\/]/).filter(Boolean).pop() ?? rootPath);
           const tabLanes = await window.ade.lanes.list(undefined, tabPin).catch(() => null);
-          if (cancelled || done.current) return;
+          if (!mountedRef.current || done.current) return;
           if (tabLanes?.some((lane) => lane.id === laneId)) {
             done.current = true;
             await rootAppStoreApi.getState().switchProjectToPath(rootPath, { skipWorktreeGate: true }).catch(() => undefined);
-            if (!cancelled) navigate(openLaneInLanesTabPath(laneId), { replace: true });
+            if (mountedRef.current) navigate(openLaneInLanesTabPath(laneId), { replace: true });
             return;
           }
         }
@@ -334,19 +340,18 @@ function OwnLinkJump({ visit }: { visit: LaneShareLinkVisitResponse }) {
           tab.targetId === remoteConnection.target.id && tab.key !== binding?.key,
         );
         for (const tabPin of matchingTabs) {
-          if (cancelled || done.current) return;
+          if (!mountedRef.current || done.current) return;
           const tabLanes = await window.ade.lanes.list(undefined, tabPin).catch(() => null);
-          if (cancelled || done.current) return;
+          if (!mountedRef.current || done.current) return;
           if (tabLanes?.some((lane) => lane.id === laneId)) {
             done.current = true;
             await rootAppStoreApi.getState().switchRemoteProject(tabPin.targetId, tabPin.projectId).catch(() => undefined);
-            if (!cancelled) navigate(openLaneInLanesTabPath(laneId), { replace: true });
+            if (mountedRef.current) navigate(openLaneInLanesTabPath(laneId), { replace: true });
             return;
           }
         }
       }
     })();
-    return () => { cancelled = true; };
   }, [binding, laneId, lanes, navigate, otherLanes, ownerMachineKey, remoteSnapshot, thisMachineKey, thisMachineSettled]);
 
   React.useEffect(() => {
