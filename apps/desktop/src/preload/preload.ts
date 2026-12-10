@@ -5724,26 +5724,49 @@ function subscribePinnedBuiltInBrowserEvents<T>(
   pin?: OpenProjectBinding | null,
 ): () => void {
   if (pin?.kind !== "remote") return () => {};
-  const removePinned = subscribePinnedProjectRuntimeEvents(
-    pin,
-    (payload) => toWrappedEvent<T>(payload, eventType),
-    cb,
-    label,
-    undefined,
-    undefined,
-    { passiveKeepalive: true },
-  );
-  if (removePinned) return removePinned;
   /*
-    The pin IS the window's active binding — a remote project tab reading its
-    own runtime, which is the common case, not an edge one.
+    A remote browser listener (`remoteBrowserCallHost`, remote open requests)
+    intentionally outlives project/tab switches: the user opens a Mac Studio
+    chat, then switches to a local MacBook tab while the Mac Studio agent keeps
+    driving this desktop's browser.
 
-    `subscribePinnedProjectRuntimeEvents` returns null there rather than open a
-    second stream against a runtime the shared pump already polls. The events
-    then come from the window's remote fanout, which the pump feeds through
-    `REMOTE_RUNTIME_FANOUTS`.
+    While `pin` IS the window's active binding, listen on the shared remote
+    fanout rather than opening a second stream. The moment the window switches
+    away to any other project/machine, swap seamlessly to a passive-keepalive
+    pinned pump for `pin` so incoming `built_in_browser_remote_call` events
+    never drop when the user leaves that tab.
   */
-  return fanout.subscribe(cb);
+  let mode: "fanout" | "pinned" | null = null;
+  let removeCurrent: (() => void) | null = null;
+  const reconcile = () => {
+    const wantMode = pin.key === currentProjectBinding?.key ? "fanout" : "pinned";
+    if (wantMode === mode) return;
+    removeCurrent?.();
+    removeCurrent = null;
+    mode = wantMode;
+    removeCurrent = wantMode === "fanout"
+      ? fanout.subscribe(cb)
+      : startPinnedRuntimeEventPump({
+        pin,
+        label,
+        suppressReplay: true,
+        passiveKeepalive: true,
+        dispatch: (event) => {
+          const payload = toWrappedEvent<T>(event.payload, eventType);
+          if (!payload) return;
+          cb(payload);
+        },
+      });
+  };
+  const onBindingChanged = () => reconcile();
+  projectBindingChangedCallbacks.add(onBindingChanged);
+  reconcile();
+  return () => {
+    projectBindingChangedCallbacks.delete(onBindingChanged);
+    removeCurrent?.();
+    removeCurrent = null;
+    mode = null;
+  };
 }
 
 function subscribeBuiltInBrowserRemoteRequests(

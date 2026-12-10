@@ -46,6 +46,8 @@ const BOUNDS_SETTLE_MS = 1_200;
 const BOUNDS_SETTLE_MIN_FRAME_MS = 32;
 /** How long forced bounds keep flowing after a drag ends, in ms. */
 const BOUNDS_DRAG_SETTLE_MS = 400;
+/** Fade-out delay after `setBounds(visible: true)` resolves, so Chromium paints the returning view before the underlay drops. */
+const UNDERLAY_RESTORE_HOLD_MS = 180;
 /** A snapshot older than this is repainted before the next menu opens. */
 const UNDERLAY_MAX_AGE_MS = 20_000;
 /** At most one re-send of a placement main lost, per this many ms (`reassertIfHidden`). */
@@ -318,6 +320,8 @@ export function useNativeBrowserViewBounds({
   const underlaySnapshotRef = useRef<{ dataUrl: string; capturedAt: number } | null>(null);
   const underlayCaptureRef = useRef<Promise<void> | null>(null);
   const underlayFadeTimerRef = useRef<number | null>(null);
+  const underlayRestoreTimerRef = useRef<number | null>(null);
+  const latestSetBoundsPromiseRef = useRef<Promise<void>>(Promise.resolve());
   const lastReassertAtRef = useRef(0);
   const lastReportedVisibleRef = useRef<boolean | null>(null);
   const reassertTimerRef = useRef<number | null>(null);
@@ -369,13 +373,14 @@ export function useNativeBrowserViewBounds({
     // never retried, so a drag re-sends unconditionally.
     if (!options?.force && boundsEqual(latestBoundsRef.current, next)) return;
     latestBoundsRef.current = next;
-    setBounds(next).catch((error: unknown) => {
+    const pending = setBounds(next).catch((error: unknown) => {
       // Not applied, so not cached: the next measurement of the same box must
       // send it again rather than be deduped against a placement that failed
       // and leave the view wherever it last was.
       if (latestBoundsRef.current === next) latestBoundsRef.current = null;
       onError(error instanceof Error ? error.message : String(error));
     });
+    latestSetBoundsPromiseRef.current = pending;
   }, [enabled, launchpadVisibleRef, captureModeRef, onError, pageId, panelRef, setBounds, surfaceRef, viewScaleRef, viewportRef]);
 
   useEffect(() => {
@@ -459,8 +464,15 @@ export function useNativeBrowserViewBounds({
     if (!enabled || captureModeRef.current) return Promise.resolve();
     if (underlayCaptureRef.current) return underlayCaptureRef.current;
     const pending = captureFrame()
-      .then((dataUrl) => {
+      .then(async (dataUrl) => {
         if (!dataUrl) return;
+        // Pre-decode the PNG so `<img src={dataUrl}>` paints on the very first
+        // frame without a decode blank when a popover hides the native view.
+        if (typeof Image !== "undefined") {
+          const preloaded = new Image();
+          preloaded.src = dataUrl;
+          await preloaded.decode?.().catch(() => {});
+        }
         underlaySnapshotRef.current = { dataUrl, capturedAt: Date.now() };
         setUnderlay((current) => (current ? { dataUrl, visible: current.visible } : current));
       })
@@ -486,6 +498,10 @@ export function useNativeBrowserViewBounds({
    * cold path awaits and the warm path ignores.
    */
   const showUnderlay = useCallback((): Promise<void> => {
+    if (underlayRestoreTimerRef.current != null) {
+      window.clearTimeout(underlayRestoreTimerRef.current);
+      underlayRestoreTimerRef.current = null;
+    }
     if (underlayFadeTimerRef.current != null) {
       window.clearTimeout(underlayFadeTimerRef.current);
       underlayFadeTimerRef.current = null;
@@ -501,19 +517,40 @@ export function useNativeBrowserViewBounds({
     });
   }, [refreshUnderlaySnapshot]);
 
-  const hideUnderlay = useCallback(() => {
-    if (underlayFadeTimerRef.current != null) {
-      window.clearTimeout(underlayFadeTimerRef.current);
-      underlayFadeTimerRef.current = null;
+  const hideUnderlay = useCallback((options?: { waitForLiveView?: boolean }) => {
+    if (underlayRestoreTimerRef.current != null) {
+      window.clearTimeout(underlayRestoreTimerRef.current);
+      underlayRestoreTimerRef.current = null;
     }
-    setUnderlay((current) => (current ? { ...current, visible: false } : current));
-    underlayFadeTimerRef.current = window.setTimeout(() => {
-      underlayFadeTimerRef.current = null;
-      setUnderlay(null);
-    }, UNDERLAY_FADE_MS + 20);
+    const startFade = () => {
+      if (browserInputSuppressedRef.current || browserOverlayOccludedRef.current) return;
+      if (underlayFadeTimerRef.current != null) {
+        window.clearTimeout(underlayFadeTimerRef.current);
+        underlayFadeTimerRef.current = null;
+      }
+      setUnderlay((current) => (current ? { ...current, visible: false } : current));
+      underlayFadeTimerRef.current = window.setTimeout(() => {
+        underlayFadeTimerRef.current = null;
+        setUnderlay(null);
+      }, UNDERLAY_FADE_MS + 20);
+    };
+    if (!options?.waitForLiveView) {
+      startFade();
+      return;
+    }
+    // Keep the frozen frame painted underneath until `setBounds(visible: true)`
+    // settles and Chromium has painted the returning native WebContentsView.
+    void latestSetBoundsPromiseRef.current.finally(() => {
+      if (browserInputSuppressedRef.current || browserOverlayOccludedRef.current) return;
+      underlayRestoreTimerRef.current = window.setTimeout(() => {
+        underlayRestoreTimerRef.current = null;
+        startFade();
+      }, UNDERLAY_RESTORE_HOLD_MS);
+    });
   }, []);
 
   useEffect(() => () => {
+    if (underlayRestoreTimerRef.current != null) window.clearTimeout(underlayRestoreTimerRef.current);
     if (underlayFadeTimerRef.current != null) window.clearTimeout(underlayFadeTimerRef.current);
   }, []);
 
@@ -555,19 +592,45 @@ export function useNativeBrowserViewBounds({
       };
       if (dragFrame == null) dragFrame = window.requestAnimationFrame(tick);
     };
+    let hideAfterPaintFrame1: number | null = null;
+    let hideAfterPaintFrame2: number | null = null;
+    const cancelHideAfterPaint = () => {
+      if (hideAfterPaintFrame1 != null) {
+        window.cancelAnimationFrame(hideAfterPaintFrame1);
+        hideAfterPaintFrame1 = null;
+      }
+      if (hideAfterPaintFrame2 != null) {
+        window.cancelAnimationFrame(hideAfterPaintFrame2);
+        hideAfterPaintFrame2 = null;
+      }
+    };
+    const hideAfterUnderlayPaints = () => {
+      cancelHideAfterPaint();
+      // Wait for React to commit the underlay <img> and for the compositor to
+      // paint it before hiding the native WebContentsView, preventing a 1–2
+      // frame dark flash.
+      hideAfterPaintFrame1 = window.requestAnimationFrame(() => {
+        hideAfterPaintFrame1 = null;
+        hideAfterPaintFrame2 = window.requestAnimationFrame(() => {
+          hideAfterPaintFrame2 = null;
+          if (!browserInputSuppressedRef.current) return;
+          reportBounds(false);
+        });
+      });
+    };
     const suppressInput = () => {
       cancelRestoreFrame();
       browserViewSuppressionCountRef.current += 1;
       browserInputSuppressedRef.current = true;
-      // Warm frame: hide now. Cold: hide only once the capture has landed, so
-      // it is not taken against a view that has already left the window.
+      // Warm frame: wait for underlay paint, then hide. Cold: wait for capture
+      // + paint before hiding, so the view never vanishes over an empty card.
       const frozen = showUnderlay();
       if (underlaySnapshotRef.current) {
-        reportBounds(false);
+        hideAfterUnderlayPaints();
       } else {
         void frozen.then(() => {
           if (!browserInputSuppressedRef.current) return;
-          reportBounds(false);
+          hideAfterUnderlayPaints();
         });
       }
       pumpDragBounds();
@@ -576,6 +639,7 @@ export function useNativeBrowserViewBounds({
       browserViewSuppressionCountRef.current = Math.max(0, browserViewSuppressionCountRef.current - 1);
       if (browserViewSuppressionCountRef.current > 0) return;
       browserInputSuppressedRef.current = false;
+      cancelHideAfterPaint();
       cancelRestoreFrame();
       // Bounds land first, then the frozen frame fades: swapping the order
       // would show one frame of the stale geometry.
@@ -584,7 +648,7 @@ export function useNativeBrowserViewBounds({
       restoreFrame = window.requestAnimationFrame(() => {
         restoreFrame = null;
         reportBounds(undefined, { force: true });
-        if (!browserOverlayOccludedRef.current) hideUnderlay();
+        if (!browserOverlayOccludedRef.current) hideUnderlay({ waitForLiveView: true });
       });
     };
     window.addEventListener(ADE_WORK_SIDEBAR_BROWSER_RESIZE_START_EVENT, suppressInput);
@@ -596,6 +660,7 @@ export function useNativeBrowserViewBounds({
       window.removeEventListener(ADE_WORK_SIDEBAR_BROWSER_RESIZE_END_EVENT, restoreInput);
       window.removeEventListener(ADE_BROWSER_VIEW_OCCLUSION_START_EVENT, suppressInput);
       window.removeEventListener(ADE_BROWSER_VIEW_OCCLUSION_END_EVENT, restoreInput);
+      cancelHideAfterPaint();
       cancelRestoreFrame();
       cancelDragFrame();
     };
@@ -605,10 +670,33 @@ export function useNativeBrowserViewBounds({
     const element = surfaceRef.current;
     if (!element || typeof MutationObserver === "undefined") return undefined;
     let animationFrame: number | null = null;
+    let hideAfterPaintFrame1: number | null = null;
+    let hideAfterPaintFrame2: number | null = null;
     const cancelFrame = () => {
       if (animationFrame == null) return;
       window.cancelAnimationFrame(animationFrame);
       animationFrame = null;
+    };
+    const cancelHideAfterPaint = () => {
+      if (hideAfterPaintFrame1 != null) {
+        window.cancelAnimationFrame(hideAfterPaintFrame1);
+        hideAfterPaintFrame1 = null;
+      }
+      if (hideAfterPaintFrame2 != null) {
+        window.cancelAnimationFrame(hideAfterPaintFrame2);
+        hideAfterPaintFrame2 = null;
+      }
+    };
+    const hideAfterUnderlayPaints = () => {
+      cancelHideAfterPaint();
+      hideAfterPaintFrame1 = window.requestAnimationFrame(() => {
+        hideAfterPaintFrame1 = null;
+        hideAfterPaintFrame2 = window.requestAnimationFrame(() => {
+          hideAfterPaintFrame2 = null;
+          if (!browserOverlayOccludedRef.current) return;
+          reportBounds(false, { force: true });
+        });
+      });
     };
     const setOverlayOccluded = (next: boolean) => {
       if (browserOverlayOccludedRef.current === next) return;
@@ -616,18 +704,19 @@ export function useNativeBrowserViewBounds({
       // Paint the frozen frame before the live view goes, and only drop it once
       // the live view is back — otherwise the menu opens over a black hole.
       if (!next) {
+        cancelHideAfterPaint();
         reportBounds(undefined, { force: true });
-        if (!browserInputSuppressedRef.current) hideUnderlay();
+        if (!browserInputSuppressedRef.current) hideUnderlay({ waitForLiveView: true });
         return;
       }
       const frozen = showUnderlay();
       if (underlaySnapshotRef.current) {
-        reportBounds(false, { force: true });
+        hideAfterUnderlayPaints();
         return;
       }
       void frozen.then(() => {
         if (!browserOverlayOccludedRef.current) return;
-        reportBounds(false, { force: true });
+        hideAfterUnderlayPaints();
       });
     };
     const clearParkedOverlayState = () => {
@@ -708,6 +797,7 @@ export function useNativeBrowserViewBounds({
       for (const eventName of OVERLAY_MOTION_EVENTS) {
         document.removeEventListener(eventName, scheduleCheck, true);
       }
+      cancelHideAfterPaint();
       cancelFrame();
       browserOverlayOccludedRef.current = false;
     };

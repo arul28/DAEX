@@ -1582,8 +1582,8 @@ export function createBuiltInBrowserService(args: {
     return service;
   };
 
-  const serviceForWindow = (win: BrowserWindow): WindowBrowserService =>
-    serviceForWindowCollection(win, collectionForWindow(win), { markActive: true });
+  const serviceForWindow = (win: BrowserWindow, activateSource = true): WindowBrowserService =>
+    serviceForWindowCollection(win, collectionForWindow(win), { markActive: activateSource });
 
   /**
    * The project browser a window is showing, for a call that names no project.
@@ -1593,7 +1593,7 @@ export function createBuiltInBrowserService(args: {
    * `hostWindowForProjectRoot`), that collection is the active one, and
    * re-marking the window's own would detach the view on screen.
    */
-  const serviceShownInWindow = (win: BrowserWindow): WindowBrowserService => {
+  const serviceShownInWindow = (win: BrowserWindow, activateSource = true): WindowBrowserService => {
     const activeKey = activeServiceKeyByWindow.get(win.id);
     const active = activeKey ? windowServices.get(activeKey) : null;
     if (
@@ -1603,7 +1603,7 @@ export function createBuiltInBrowserService(args: {
     ) {
       return active.service;
     }
-    return serviceForWindow(win);
+    return serviceForWindow(win, activateSource);
   };
 
   const activeService = (): WindowBrowserService => {
@@ -1668,13 +1668,18 @@ export function createBuiltInBrowserService(args: {
     const service = serviceForWindowCollection(win, collectionForProjectRoot(normalized), {
       // The window's own project, or a project no window is bound to that this
       // window's pane is showing: either way it is what is on screen.
-      markActive: projectRootsMatch(projectRootForWindow(win), normalized) || (activateSource && host.viaSource),
+      // A non-activating call (hide, stopInspect, read) must never steal active
+      // ownership and detach whichever collection is currently visible.
+      markActive: activateSource && (projectRootsMatch(projectRootForWindow(win), normalized) || host.viaSource),
     });
     service.attachToWindow(win);
     return service;
   };
 
-  const serviceForPersonalCollection = (sourceWindow?: BrowserWindow | null): WindowBrowserService => {
+  const serviceForPersonalCollection = (
+    sourceWindow?: BrowserWindow | null,
+    activateSource = true,
+  ): WindowBrowserService => {
     const activeWindow = activeWindowId == null
       ? null
       : windowClosedListeners.get(activeWindowId)?.win ?? null;
@@ -1718,10 +1723,10 @@ export function createBuiltInBrowserService(args: {
       win,
       collectionForProjectRoot(null, "personal"),
       // A renderer explicitly opening its personal browser owns the pane. A
-      // bridge action with no panel only needs a host for its parked surface;
-      // it must not switch the visible window away from the user's current
-      // project collection.
-      { markActive: isLiveWindow(sourceWindow) },
+      // bridge action with no panel, or a hide/stopInspect call, only needs a
+      // host for its parked surface and must not switch the visible window away
+      // from the user's current project collection.
+      { markActive: activateSource && isLiveWindow(sourceWindow) },
     );
     service.attachToWindow(win);
     return service;
@@ -1732,10 +1737,10 @@ export function createBuiltInBrowserService(args: {
     sourceWindow?: BrowserWindow | null,
     options: { activateSource?: boolean } = {},
   ): WindowBrowserService => {
-    if (requestsPersonalCollection(input)) return serviceForPersonalCollection(sourceWindow);
+    if (requestsPersonalCollection(input)) return serviceForPersonalCollection(sourceWindow, options.activateSource);
     const projectRoot = projectRootFromInput(input);
     if (projectRoot) return serviceForProjectRoot(projectRoot, sourceWindow, options.activateSource);
-    if (isLiveWindow(sourceWindow)) return serviceShownInWindow(sourceWindow);
+    if (isLiveWindow(sourceWindow)) return serviceShownInWindow(sourceWindow, options.activateSource);
     return activeService();
   };
 
@@ -2298,7 +2303,9 @@ export function createBuiltInBrowserService(args: {
       return serviceForInput(input, sourceWindow).showPanel(input);
     },
     setBounds(nextBounds: BuiltInBrowserBoundsArgs, sourceWindow?: BrowserWindow | null): Promise<BuiltInBrowserStatus> {
-      return serviceForInput(nextBounds, sourceWindow).setBounds(nextBounds);
+      // Hiding a collection must never mark it active or detach whichever other
+      // collection is currently visible in the window.
+      return serviceForInput(nextBounds, sourceWindow, { activateSource: nextBounds.visible }).setBounds(nextBounds);
     },
     navigate(input: BuiltInBrowserNavigateArgs, sourceWindow?: BrowserWindow | null): Promise<BuiltInBrowserStatus> {
       return serviceForInput(input, sourceWindow).navigate(input);
@@ -2456,7 +2463,7 @@ export function createBuiltInBrowserService(args: {
     ): Promise<BuiltInBrowserStatus> {
       const input = isLiveWindow(inputOrSourceWindow) ? null : inputOrSourceWindow ?? null;
       const win = sourceWindow ?? (isLiveWindow(inputOrSourceWindow) ? inputOrSourceWindow : null);
-      return serviceForInput(input, win).stopInspect(input ?? {});
+      return serviceForInput(input, win, { activateSource: false }).stopInspect(input ?? {});
     },
     captureScreenshot(inputOrSourceWindow?: BuiltInBrowserTabTargetArgs | BrowserWindow | null, sourceWindow?: BrowserWindow | null): Promise<BuiltInBrowserScreenshot> {
       const input = isLiveWindow(inputOrSourceWindow) ? {} : inputOrSourceWindow ?? {};

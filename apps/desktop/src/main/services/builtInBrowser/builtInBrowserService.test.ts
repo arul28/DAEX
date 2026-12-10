@@ -948,6 +948,53 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
       .not.toBe(service.getStatus({ projectRoot: "/Users/ade/project-alpha" }, browserWin).collectionKey);
   });
 
+  it("does not detach the visible browser view when another collection hides or stops inspect", async () => {
+    const projectRootByWindow = new Map<number, string>();
+    const service = createBuiltInBrowserService({
+      onEvent: collector.onEvent,
+      getProjectRootForWindow: (win) => projectRootByWindow.get(win.id) ?? null,
+    });
+    const win = fakeBrowserWindow();
+    projectRootByWindow.set(win.id, "/Users/ade/project-alpha");
+    const browserWin = win as unknown as Parameters<typeof service.attachToWindow>[0];
+
+    service.attachToWindow(browserWin);
+    await service.createTab({ projectRoot: "/Users/ade/project-alpha", url: "https://alpha.example.test", activate: true }, browserWin);
+    await service.setBounds({
+      projectRoot: "/Users/ade/project-alpha",
+      x: 10,
+      y: 20,
+      width: 800,
+      height: 600,
+      visible: true,
+    }, browserWin);
+    expect(win.contentView.children.length).toBe(1);
+    const activeView = win.contentView.children[0];
+
+    // Another project tab (or personal collection) hiding or stopping inspect in
+    // the same window must never steal active ownership and rip the visible view off.
+    await service.stopInspect({ projectRoot: "/Users/ade/project-beta" }, browserWin);
+    await service.setBounds({
+      projectRoot: "/Users/ade/project-beta",
+      x: 0,
+      y: 0,
+      width: 0,
+      height: 0,
+      visible: false,
+    }, browserWin);
+    await service.setBounds({
+      tabCollection: "personal",
+      x: 0,
+      y: 0,
+      width: 0,
+      height: 0,
+      visible: false,
+    }, browserWin);
+
+    expect(win.contentView.children).toContain(activeView);
+    expect(service.getStatus({ projectRoot: "/Users/ade/project-alpha" }, browserWin).visible).toBe(true);
+  });
+
   it("restores the user's tabs with their ids, and drops an agent's tabs nobody kept", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-browser-restore-"));
     const stateFilePath = path.join(tempDir, "browser-state.json");
