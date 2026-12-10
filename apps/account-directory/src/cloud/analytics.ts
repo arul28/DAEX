@@ -381,7 +381,7 @@ export function captureCloudSafety(env: AnalyticsEnv, waitUntil: CloudWaitUntil,
       distinct_id: userId ? await accountDistinctId(userId) : SERVER_DISTINCT_ID,
       uuid: await uuidFromSeed(`ade-cloud-safety-v1:${userId ?? SERVER_DISTINCT_ID}:${step}:${key}:${bucket}`),
       timestamp: new Date(now).toISOString(),
-      properties: { client: "account", step, $geoip_disable: true },
+      properties: { client: "account", step, ...(userId ? {} : { $process_person_profile: false }), $geoip_disable: true },
     });
   })());
 }
@@ -495,6 +495,7 @@ export function captureUpdateControl(
         ...(event.ring ? { ring: event.ring } : {}),
         ...(event.platform ? { platform: event.platform } : {}),
         ...(event.reason ? { reason: event.reason } : {}),
+        ...(userId ? {} : { $process_person_profile: false }),
         $geoip_disable: true,
       },
     });

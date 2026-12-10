@@ -9,7 +9,7 @@ import { installScrollingIndicator } from "../lib/scrollingIndicator";
 import { installAnimationPhaseAlignment } from "../lib/animationPhaseAlignment";
 import { isAdeUnavailableError } from "../lib/adeAvailability";
 import { installStaleChunkReload, reloadForStaleChunk } from "../lib/staleChunkReload";
-import { rememberSignupSourceFromUrl } from "./preConnectAnalytics";
+import { rememberSignupSourceFromUrl, webAnalyticsAllowed } from "./preConnectAnalytics";
 
 // Mark web-client mode before any renderer module loads, so desktop-only chrome
 // (extra tabs, onboarding tour, native window controls, updater) hides cleanly.
@@ -79,9 +79,12 @@ createRoot(document.getElementById("root") as HTMLElement).render(
   <WebClientBoot />,
 );
 
-// Error tracking after the first paint, as its own chunk (see ./sentry.ts).
-const startSentry = () => {
+// Error tracking and privacy-masked session replay after the first paint, as their own chunks.
+const startDeferredTelemetry = () => {
   void import("./sentry").then((module) => module.initWebClientSentry()).catch(() => undefined);
+  if (webAnalyticsAllowed()) {
+    void import("../lib/sessionReplay").then((module) => module.startSessionReplay()).catch(() => undefined);
+  }
 };
-if ("requestIdleCallback" in window) window.requestIdleCallback(startSentry, { timeout: 3_000 });
-else setTimeout(startSentry, 1_000);
+if ("requestIdleCallback" in window) window.requestIdleCallback(startDeferredTelemetry, { timeout: 3_000 });
+else setTimeout(startDeferredTelemetry, 1_000);

@@ -6,6 +6,11 @@ import { refreshCloudAccount, refreshCloudAccountNow } from "../state/cloudAccou
 import { clearGithubCloudConnectIntent, hasGithubCloudConnectIntent, setGithubCloudReady } from "./githubCloudReturn";
 import { showToast } from "../components/app/toast/toastStore";
 import { BRAND } from "../../shared/brand";
+import {
+  peekFreePlanGithubHoldFlow,
+  recordFreePlanGithubHoldSignInId,
+  settleFreePlanGithubHold,
+} from "../onboarding/onboardingAnalytics";
 
 /**
  * The ADE account's GitHub App sign-in, as Settings shows it.
@@ -140,6 +145,27 @@ export function refreshGithubAccountApp(): Promise<GitHubAccountAppAccountStatus
       if (status.available || status.error !== "unavailable") {
         store.loadedAt = Date.now();
       }
+      // On hosted web, GitHub OAuth navigates away and returns to a fresh page
+      // load with `phase: idle`. Settle any pending free-plan hold flow here.
+      if (store.phase.kind === "idle") {
+        const holdFlow = peekFreePlanGithubHoldFlow();
+        if (holdFlow?.signInId) {
+          if (status.connected) {
+            settleFreePlanGithubHold("returned");
+          } else {
+            void api.read({ signInId: holdFlow.signInId }).then((read) => {
+              if (read?.ok && read.status === "done") {
+                settleFreePlanGithubHold("returned");
+              } else if (read?.ok && (read.status === "failed" || read.status === "expired")) {
+                const reason = read.status === "expired" ? "expired" : read.resultCode === "denied" ? "denied" : "refused";
+                settleFreePlanGithubHold("failed", reason);
+              } else if (read && !read.ok && (read.error === "not_found" || read.error === "signed_out")) {
+                settleFreePlanGithubHold("failed", read.error === "not_found" ? "expired" : "signed_out");
+              }
+            }).catch(() => undefined);
+          }
+        }
+      }
       return status;
     }, () => (store.generation === generation ? store.status : null))
     .finally(() => {
@@ -180,6 +206,7 @@ function schedulePoll(signInId: string, until: number, onDone: () => void): void
     const result = await api.read({ signInId }).catch(() => null);
     if (store.phase.kind !== "waiting" || store.phase.signInId !== signInId) return;
     if (result?.ok && result.status === "done") {
+      settleFreePlanGithubHold("returned");
       setPhase({ kind: "done", githubLogin: result.githubLogin });
       // Not an "issues" find: most people connect the GitHub app for pull requests, not issues.
       const generation = store.generation;
@@ -211,9 +238,11 @@ function schedulePoll(signInId: string, until: number, onDone: () => void): void
       return;
     }
     if (result?.ok && (result.status === "failed" || result.status === "expired")) {
+      const reason = result.status === "expired" ? "expired" : result.resultCode === "denied" ? "denied" : "refused";
+      settleFreePlanGithubHold("failed", reason);
       setPhase({
         kind: "failed",
-        reason: result.status === "expired" ? "expired" : result.resultCode === "denied" ? "denied" : "refused",
+        reason,
         message: null,
       });
       return;
@@ -221,10 +250,13 @@ function schedulePoll(signInId: string, until: number, onDone: () => void): void
     // The server no longer knows the sign-in (it ran out), or this window
     // left the ADE account: polling longer cannot end differently.
     if (result && !result.ok && (result.error === "not_found" || result.error === "signed_out")) {
-      setPhase({ kind: "failed", reason: result.error === "not_found" ? "expired" : "signed_out", message: null });
+      const reason = result.error === "not_found" ? "expired" : "signed_out";
+      settleFreePlanGithubHold("failed", reason);
+      setPhase({ kind: "failed", reason, message: null });
       return;
     }
     if (Date.now() >= until) {
+      settleFreePlanGithubHold("failed", "expired");
       setPhase({ kind: "failed", reason: "expired", message: null });
       return;
     }
@@ -247,9 +279,11 @@ export async function startGithubAccountAppSignIn(onDone: () => void): Promise<G
     const reason = result.error === "unsupported" || result.error === "signed_out" || result.error === "rate_limited"
       ? result.error
       : "error";
+    settleFreePlanGithubHold("failed", reason === "error" ? "start_failed" : reason);
     setPhase({ kind: "failed", reason, message: result.message });
     return "failed";
   }
+  recordFreePlanGithubHoldSignInId(result.signInId);
   const until = Date.now() + SIGN_IN_MAX_MS;
   setPhase({ kind: "waiting", signInId: result.signInId, until });
   schedulePoll(result.signInId, until, onDone);

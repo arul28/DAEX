@@ -190,7 +190,6 @@ async function captureOutcome(env: LifecycleEmailEnv, campaign: LifecycleCampaig
         variant,
         client: "account",
         interactive: false,
-        $process_person_profile: false,
         $geoip_disable: true,
       },
     });

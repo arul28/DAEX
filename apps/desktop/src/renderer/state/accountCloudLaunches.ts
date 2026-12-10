@@ -18,6 +18,7 @@ import { isAdeAvailable } from "../lib/adeAvailability";
 import { refreshCloudMachines } from "../components/remoteTargets/useCloudMachines";
 import { accountProjectListUserId, onAccountProjectListAccountChange } from "./accountProjectListClient";
 import { BRAND } from "../../shared/brand";
+import { captureCloudComputerCreate, classifyCloudCreateFailure } from "../onboarding/onboardingAnalytics";
 
 /**
  * Chats started on ADE Cloud from the account server (`window.ade.cloudLaunches`),
@@ -439,6 +440,7 @@ async function withSentFiles(launchId: string, request: CloudLaunchStartRequest)
     patchEntry(launchId, { request: next });
     return next;
   } catch (error) {
+    captureCloudComputerCreate({ outcome: "failed", ...classifyCloudCreateFailure(error) });
     patchEntry(launchId, { startError: error instanceof Error ? error.message : String(error) });
     return null;
   }
@@ -489,6 +491,7 @@ export async function startAccountCloudChat(input: StartAccountCloudChat): Promi
     updatedAt: now,
   };
   setEntries([{ launchId, record: null, messages: [firstMessage], startError: null, request, startedHere: true, origin: input.origin }, ...snapshot.entries]);
+  captureCloudComputerCreate({ outcome: "started" });
   if (input.files?.length) unsentFiles.set(launchId, input.files);
   const ready = await withSentFiles(launchId, request);
   if (ready) await runStart(launchId, ready);
@@ -511,6 +514,7 @@ async function runStart(launchId: string, request: CloudLaunchStartRequest, retr
     patchEntry(launchId, { record, startError: null, answerLost: null });
   } catch (error) {
     startsInFlight.delete(launchId);
+    captureCloudComputerCreate({ outcome: "failed", ...classifyCloudCreateFailure(error) });
     const message = error instanceof Error ? error.message : String(error);
     // No answer, or a server error (a tab that went away, a gateway timeout): the
     // server may have kept the start and makes the computer without this tab.

@@ -164,12 +164,21 @@ export function parseWindowsMachineGuid(output: string): string | null {
   return null;
 }
 
+const MACOS_IOREG_PATH = "/usr/sbin/ioreg";
+
+function resolveDarwinProbeCommand(command: string): string {
+  if (command === "ioreg" && process.platform === "darwin" && fs.existsSync(MACOS_IOREG_PATH)) {
+    return MACOS_IOREG_PATH;
+  }
+  return command;
+}
+
 function runProbe(command: string, args: readonly string[]): string | null {
   try {
     // Argument array, never a shell string: nothing here is user input today,
     // and the way that stops being true is someone interpolating a path into a
     // command line that a shell then re-parses.
-    const result = spawnSync(command, [...args], {
+    const result = spawnSync(resolveDarwinProbeCommand(command), [...args], {
       encoding: "utf8",
       timeout: PROBE_TIMEOUT_MS,
       windowsHide: true,
@@ -237,7 +246,7 @@ function runProbeAsync(command: string, args: readonly string[]): Promise<AsyncP
   return new Promise((resolve) => {
     try {
       execFile(
-        command,
+        resolveDarwinProbeCommand(command),
         [...args],
         { encoding: "utf8", timeout: PROBE_TIMEOUT_MS, windowsHide: true, maxBuffer: PROBE_MAX_OUTPUT_BYTES },
         (error, stdout) => {
@@ -256,6 +265,11 @@ function runProbeAsync(command: string, args: readonly string[]): Promise<AsyncP
 /** The cache as it is now: a getter, so a read after an await isn't narrowed by one before it. */
 function cachedAnchor(): { value: string | null } | null {
   return cachedAnchorUuid;
+}
+
+/** Whether the OS hardware anchor probe has settled into the process cache (as opposed to a transient timeout/spawn failure). */
+export function hasCachedHardwareAnchorUuid(): boolean {
+  return cachedAnchorUuid !== null;
 }
 
 /**

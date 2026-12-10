@@ -316,7 +316,7 @@ async function captureSent(env: WelcomeEmailEnv, userId: string, variant: Welcom
       distinct_id: await accountDistinctId(userId),
       uuid: await uuidFromSeed(`ade-welcome-email-sent-v1:${userId}`),
       timestamp: new Date().toISOString(),
-      properties: { variant, client: "account", interactive: false, $process_person_profile: false, $geoip_disable: true },
+      properties: { variant, client: "account", interactive: false, $geoip_disable: true },
     });
   } catch {
     warnCloud("welcome_email.capture_failed", { variant });

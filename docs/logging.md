@@ -504,10 +504,13 @@ than Sentry did. Release builds upload source maps with
 
 ### Session replay
 
-With analytics on, the desktop window records a session replay
-(`renderer/lib/sessionReplay.ts`, posthog-js pinned, nothing loaded from a CDN).
-It loads only when `analytics.getReplayConfig` (`registerSessionReplayIpc.ts`)
-returns a config.
+With analytics on, both the desktop window and the hosted web client (`app.daex.dev`)
+record a session replay (`renderer/lib/sessionReplay.ts`, posthog-js pinned, nothing
+loaded from a CDN). In Electron it loads only when `analytics.getReplayConfig`
+(`registerSessionReplayIpc.ts`) returns a config; on the hosted web client it loads
+lazily after first paint when `getWebClientReplayConfig` (`webclient/preConnectAnalytics.ts`)
+returns a config (honoring opt-out, Do Not Track, bot/human gating, internal markers,
+and `?ade_no_replay=1`) and routes through the web client's same-origin `/_t/*` proxy.
 
 - Every text node is masked except DAEX's own interface text in regions marked
   `data-ph-unmask` (sidebar tabs, settings titles, `Banner`, toasts, dialog
@@ -517,7 +520,10 @@ returns a config.
 - Never recorded: images, video, canvases, frames, webviews, `.xterm`
   terminals, Monaco, and anything marked `data-ph-block`. Autocapture,
   pageviews, console and network capture are off. The page address is reduced
-  to `ade://desktop/<tab>`.
+  to `ade://desktop/<tab>` (or `ade://web/<tab>`).
+- Signed-out replays stay personless (`$process_person_profile: false`); signed-in
+  replays (`ade_user_<hash>`) omit `$process_person_profile: false` so recordings
+  attach to the identified person profile.
 - iOS (`apps/ios/ADE/Services/SessionReplay.swift`, main app only) records
   screenshot-based replay with every text, input and image masked.
 - The marketing site (`marketingReplay.ts`) keeps public page text and records

@@ -147,6 +147,7 @@ import {
   createProductAnalyticsService,
   defaultProductAnalyticsStateFile,
   getSharedProductAnalyticsService,
+  resolveProductAnalyticsEndpoint,
 } from "./services/analytics/productAnalyticsService";
 import { detectInstallSource } from "./services/analytics/installSource";
 import { createSurveyService, defaultSurveyStateFile } from "./services/analytics/surveyService";
@@ -839,7 +840,9 @@ initMainSentry({
 // events sent before it answers go without the tag.
 const telemetryAdeDir = resolveMachineAdeDir();
 setSentryMachineIdResolver(() => peekMachineTelemetryId(telemetryAdeDir));
-if (isMainSentryStarted()) void loadMachineTelemetryId(telemetryAdeDir);
+if (isMainSentryStarted() || Boolean(resolveProductAnalyticsEndpoint())) {
+  void loadMachineTelemetryId(telemetryAdeDir);
+}
 
 function resolveAutoUpdaterCacheDir(): string {
   const homeDir = os.homedir();
@@ -3456,30 +3459,41 @@ app.whenReady().then(async () => {
       properties: outcome,
     });
   };
-  productAnalyticsService.captureInternal({
-    event: "ade_app_installed",
-    surface: "desktop",
-    properties: {
-      install_source: detectInstallSource({
-        isPackaged: app.isPackaged,
-        execPath: process.execPath,
-        resourcesPath: process.resourcesPath,
-        configuredSource: process.env.ADE_INSTALL_SOURCE,
-        appImagePath: process.env.APPIMAGE,
-      }),
-    },
-  });
-  productAnalyticsService.capture({
-    event: "ade_app_opened",
-    surface: "desktop",
-    dedupeKey: "desktop-app-opened",
-    minimumIntervalMs: 30 * 60_000,
-    properties: {
-      entry_point: pendingStartupProjectRoot ? "project_file" : envRoot ? "environment" : "app_icon",
-      is_packaged: app.isPackaged,
-      // `release_channel` is on every event the service sends.
-    },
-  });
+  const emitStartupAnalytics = (): void => {
+    productAnalyticsService.captureInternal({
+      event: "ade_app_installed",
+      surface: "desktop",
+      properties: {
+        install_source: detectInstallSource({
+          isPackaged: app.isPackaged,
+          execPath: process.execPath,
+          resourcesPath: process.resourcesPath,
+          configuredSource: process.env.ADE_INSTALL_SOURCE,
+          appImagePath: process.env.APPIMAGE,
+        }),
+      },
+    });
+    productAnalyticsService.capture({
+      event: "ade_app_opened",
+      surface: "desktop",
+      dedupeKey: "desktop-app-opened",
+      minimumIntervalMs: 30 * 60_000,
+      properties: {
+        entry_point: pendingStartupProjectRoot ? "project_file" : envRoot ? "environment" : "app_icon",
+        is_packaged: app.isPackaged,
+        // `release_channel` is on every event the service sends.
+      },
+    });
+  };
+  // Wait asynchronously for `machine_id` (`ioreg` on macOS, `reg` on Windows)
+  // before emitting once-only `ade_app_installed` and startup `ade_app_opened`
+  // so macOS first installs never land with a blank `machine_id`, while never
+  // blocking Electron's startup loop.
+  if (productAnalyticsService.getStatus().effective && peekMachineTelemetryId(telemetryAdeDir) === undefined) {
+    void loadMachineTelemetryId(telemetryAdeDir).finally(emitStartupAnalytics);
+  } else {
+    emitStartupAnalytics();
+  }
   const shouldRepairRuntimeServiceOnFallback =
     app.isPackaged
     && process.env.NODE_ENV !== "test"

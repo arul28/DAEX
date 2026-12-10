@@ -1009,12 +1009,17 @@ export function registerCloudIpc(args: {
     create: async (machine) => {
       const { madeByChat, madeByAgent, ...shape } = machine;
       const madeBy = cloudMadeByMetadata({ madeByChat, madeByAgent });
-      const result = await createCloudMachine(machineCreatorDeps, randomUUID(), shape, () => undefined, {
-        ...(Object.keys(madeBy).length ? { metadata: madeBy } : {}),
-      });
-      args.recordMachineCreate?.(result.joined ? "completed" : "partial");
-      sendToAllWindows(IPC.cloudStatusChanged);
-      return result;
+      try {
+        const result = await createCloudMachine(machineCreatorDeps, randomUUID(), shape, () => undefined, {
+          ...(Object.keys(madeBy).length ? { metadata: madeBy } : {}),
+        });
+        args.recordMachineCreate?.(result.joined ? "completed" : "partial");
+        sendToAllWindows(IPC.cloudStatusChanged);
+        return result;
+      } catch (error) {
+        args.recordMachineCreate?.("failed");
+        throw error;
+      }
     },
     copy: async (input) => {
       const result = await copyCloudMachine(copyDeps, input, () => undefined);

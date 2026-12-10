@@ -454,11 +454,11 @@ type HeldEvent = {
 const HELD_EVENT_LIMIT = 50;
 
 const STATE_STORAGE_KEY = "ade.analytics.marketing.budget.v1";
-const DISTINCT_ID_STORAGE_KEY = "ade.analytics.marketing.id.v1";
+export const DISTINCT_ID_STORAGE_KEY = "ade.analytics.marketing.id.v1";
 export const FIRST_TOUCH_STORAGE_KEY = "ade.analytics.marketing.first-touch.v1";
 /** This tab's landing (`marketingLandingProperties`), kept in sessionStorage. */
 export const LANDING_STORAGE_KEY = "ade.analytics.marketing.landing.v1";
-const VALID_DISTINCT_ID = /^[A-Za-z0-9_-]{16,128}$/;
+export const VALID_DISTINCT_ID = /^[A-Za-z0-9_-]{16,128}$/;
 
 function utcDay(date: Date): string {
   return date.toISOString().slice(0, 10);

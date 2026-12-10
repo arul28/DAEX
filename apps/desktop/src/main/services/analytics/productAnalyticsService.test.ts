@@ -297,6 +297,54 @@ describe("productAnalyticsService", () => {
     }
     expect(JSON.stringify(harness.messages)).not.toContain("alice");
     expect(JSON.stringify(harness.messages)).not.toContain("example.com");
+
+    // Onboarding feature events accept closed failure reasons & coded errors,
+    // strip arbitrary free text, and keep `ade_update_install_aborted` reasons isolated.
+    clock += 61_000;
+    expect(harness.service.capture({
+      event: "ade_feature_used",
+      surface: "desktop",
+      properties: {
+        feature: "onboarding",
+        action: "provider_setup",
+        provider: "claude",
+        outcome: "failed",
+        reason: "auth",
+        error_code: "provider_sign_in_failed",
+      },
+    })).toEqual({ accepted: true, reason: "accepted" });
+    expect(harness.messages.at(-1)?.properties).toMatchObject({
+      feature: "onboarding",
+      action: "provider_setup",
+      outcome: "failed",
+      reason: "auth",
+      error_code: "provider_sign_in_failed",
+    });
+
+    clock += 61_000;
+    expect(harness.service.capture({
+      event: "ade_feature_used",
+      surface: "desktop",
+      properties: {
+        feature: "onboarding",
+        action: "provider_setup",
+        outcome: "failed",
+        reason: "/Users/alice/secret prompt",
+        error_code: "secret api key leaked",
+      },
+    })).toEqual({ accepted: true, reason: "accepted" });
+    const strippedFeature = harness.messages.at(-1)?.properties as Record<string, unknown>;
+    expect(strippedFeature).not.toHaveProperty("reason");
+    expect(strippedFeature).not.toHaveProperty("error_code");
+
+    clock += 61_000;
+    expect(harness.service.captureInternal({
+      event: "ade_update_install_aborted",
+      surface: "desktop",
+      properties: { reason: "auth" },
+    })).toEqual({ accepted: true, reason: "accepted" });
+    expect(harness.messages.at(-1)?.properties).not.toHaveProperty("reason");
+
     fs.rmSync(harness.root, { recursive: true, force: true });
   });
 
@@ -570,6 +618,7 @@ describe("productAnalyticsService", () => {
     const harness = makeHarness();
     harness.service.capture({ event: "ade_app_opened", surface: "desktop" });
     const anonymousId = harness.messages[0]?.distinctId;
+    expect(harness.messages[0]?.properties).toMatchObject({ $process_person_profile: false });
 
     expect(harness.service.identifyAccount("clerk_user_private_123")).toEqual({
       accepted: true,
@@ -592,6 +641,7 @@ describe("productAnalyticsService", () => {
       },
       $geoip_disable: true,
     });
+    expect(identify.properties).not.toHaveProperty("$process_person_profile");
     // An unmarked machine never sends `is_internal: false`: that would clear
     // the internal flag the account directory set from Clerk.
     expect(identify.properties.$set).not.toHaveProperty("is_internal");
@@ -602,11 +652,14 @@ describe("productAnalyticsService", () => {
 
     harness.service.capture({ event: "ade_screen_viewed", surface: "desktop" });
     expect(harness.messages[2]?.distinctId).toBe(identify.distinctId);
+    // Signed-in events omit `$process_person_profile: false` so PostHog updates the person profile.
+    expect(harness.messages[2]?.properties).not.toHaveProperty("$process_person_profile");
     expect(harness.service.resetAccountIdentity()).toBe(true);
     harness.service.capture({ event: "ade_project_opened", surface: "desktop" });
     expect(harness.messages[3]?.distinctId).toMatch(/^ade_[0-9a-f]{32}$/);
     expect(harness.messages[3]?.distinctId).not.toBe(anonymousId);
     expect(harness.messages[3]?.distinctId).not.toBe(identify.distinctId);
+    expect(harness.messages[3]?.properties).toMatchObject({ $process_person_profile: false });
     fs.rmSync(harness.root, { recursive: true, force: true });
   });
 

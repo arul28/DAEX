@@ -106,6 +106,23 @@ describe("Clerk sign-up webhook", () => {
     expect(JSON.stringify(captures[0])).not.toContain("example.com");
   });
 
+  it("stitches a valid daex_signup_anon_id via $identify and ignores invalid or account ids", async () => {
+    const valid = { ...userCreated, data: { ...userCreated.data, unsafe_metadata: { daex_signup_anon_id: "mkt_anon_1234567890abcdef" } } };
+    expect((await handleSignupAnalyticsRequest(delivery(valid), ENV)).status).toBe(200);
+    expect(captures).toHaveLength(2);
+    expect(captures[1]).toMatchObject({
+      event: "$identify",
+      distinct_id: captures[0]?.distinct_id,
+      properties: { $anon_distinct_id: "mkt_anon_1234567890abcdef", $geoip_disable: true },
+    });
+
+    captures.length = 0;
+    const rejected = { ...userCreated, data: { ...userCreated.data, unsafe_metadata: { daex_signup_anon_id: "ade_user_0123456789abcdef0123456789abcdef" } } };
+    expect((await handleSignupAnalyticsRequest(delivery(rejected), ENV)).status).toBe(200);
+    expect(captures).toHaveLength(1);
+    expect(captures[0]?.event).toBe("ade_signed_up");
+  });
+
   it.each([
     ["a tampered body", delivery(userCreated, { tamper: true }), 401],
     ["a stale delivery", delivery(userCreated, { timestamp: NOW_SECONDS - 3_600 }), 401],

@@ -107,6 +107,19 @@ export const SIGNUP_ENTRIES = new Set(["site_cloud_cta", "unknown"]);
  */
 export const SIGNUP_CAMPAIGN_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const SIGNUP_CAMPAIGN_MAX = 64;
+const SIGNUP_ANON_ID = /^[A-Za-z0-9_-]{16,128}$/;
+
+/** Random anonymous PostHog distinct id suggested at sign-up for pre-sign-up stitching; rejects account ids and PII. */
+export function signupAnonId(data: ClerkUserData | undefined): string | null {
+  const metadata = typeof data?.unsafe_metadata === "object" && data.unsafe_metadata !== null
+    ? data.unsafe_metadata as Record<string, unknown>
+    : {};
+  const raw = metadata.daex_signup_anon_id;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!SIGNUP_ANON_ID.test(trimmed) || trimmed.startsWith("ade_user_")) return null;
+  return trimmed;
+}
 
 /** `value` when it is a campaign slug (case aside), else null. */
 export function signupCampaignSlug(value: unknown): string | null {
@@ -455,6 +468,32 @@ export async function handleSignupAnalyticsRequest(
   const result = (await response.json().catch(() => null)) as { quota_limited?: unknown } | null;
   if (Array.isArray(result?.quota_limited) && result.quota_limited.length > 0) {
     return json(503, { error: "capture_quota_limited" });
+  }
+  if (payload.type === "user.created") {
+    const anonId = signupAnonId(payload.data);
+    if (anonId) {
+      const createdAtMs = typeof payload.data?.created_at === "number" ? payload.data.created_at : null;
+      const signedUpAt = createdAtMs ? new Date(createdAtMs).toISOString() : null;
+      // Best-effort PostHog alias from pre-sign-up marketing/web anonymous id to the new account.
+      await fetch(`${host}/i/v0/e/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          api_key: analyticsToken,
+          distinct_id: distinctId,
+          event: "$identify",
+          uuid: await uuidFromSeed(`ade-signup-identify-v1:${userId}:${anonId}`),
+          ...(signedUpAt ? { timestamp: signedUpAt } : {}),
+          properties: {
+            $anon_distinct_id: anonId,
+            client: "account",
+            interactive: false,
+            is_internal: hasInternalFlag(payload.data),
+            $geoip_disable: true,
+          },
+        }),
+      }).catch(() => undefined);
+    }
   }
   return json(200, { captured: true });
 }

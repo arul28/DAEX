@@ -695,8 +695,8 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
     }
   };
   /** `machine_id` on every event, when this install has one. */
-  const machineProperty = (): Record<string, string> => {
-    const id = currentMachineId();
+  const machineProperty = (currentState?: Pick<ProductAnalyticsState, "machineId">): Record<string, string> => {
+    const id = currentMachineId() ?? currentState?.machineId ?? null;
     return id ? { machine_id: id } : {};
   };
   /** The state under the lock the caller holds, reconciled with this machine. */
@@ -884,7 +884,7 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
           surface: "api",
           ...productAnalyticsEventContext("ade_analytics_budget", "api", null),
           ...telemetryProperties(),
-          ...machineProperty(),
+          ...machineProperty(currentState),
           sent_count: summary.sentCount,
           dropped_count: summary.droppedCount,
           drop_reason: summary.dropReason,
@@ -892,7 +892,7 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
           runtime_mode: safeProductAnalyticsString(args.runtimeMode) ?? "unknown",
           platform: process.platform,
           arch: process.arch,
-          $process_person_profile: false,
+          ...(currentState.identifiedUserHash ? {} : { $process_person_profile: false }),
           $geoip_disable: true,
         },
         uuid: randomUUID(),
@@ -1192,12 +1192,12 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
         surface,
         ...productAnalyticsEventContext(input.event, surface, typedProperties ?? input.properties),
         ...telemetryProperties(),
-        ...machineProperty(),
+        ...machineProperty(state),
         app_version: appVersion,
         runtime_mode: safeProductAnalyticsString(args.runtimeMode) ?? "unknown",
         platform: process.platform,
         arch: process.arch,
-        $process_person_profile: false,
+        ...(state.identifiedUserHash ? {} : { $process_person_profile: false }),
         $geoip_disable: true,
       };
       // A retried milestone keeps its first attempt's moment.

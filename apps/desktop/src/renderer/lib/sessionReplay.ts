@@ -1,10 +1,14 @@
 /**
- * Session replay for the desktop window, privacy first.
+ * Session replay for the desktop window and the hosted web client (`app.daex.dev`),
+ * privacy first.
  *
- * Runs only while main says analytics is on (`analytics.getReplayConfig()`
- * answers null otherwise) and only in the Electron window: the hosted web
- * client and the Vite browser mock have no `getReplayConfig`, so they record
- * nothing. posthog-js and its recorder are loaded on demand, so a window with
+ * In Electron, runs only while main says analytics is on (`analytics.getReplayConfig()`
+ * answers null otherwise). On the hosted web client (`isWebClientMode()`), runs
+ * through `getWebClientReplayConfig()` (`webclient/preConnectAnalytics.ts`) and
+ * the web client's same-origin `/_t` proxy (`webclient/public/_worker.js`),
+ * honoring opt-out, Do Not Track, bot/human gating, and internal markers.
+ * The Vite browser mock (`window.__adeBrowserMock`) records nothing.
+ * posthog-js and its recorder are loaded on demand, so a window with
  * analytics off never loads them and the startup chunk does not grow.
  *
  * What a recording holds: the page's layout and styling; ADE's own interface
@@ -33,6 +37,7 @@ import { captureError } from "../../shared/sentry/capture";
 import { subscribeAccountStatus } from "./account";
 import { isWebClientMode } from "./webClientMode";
 import { noteSessionReplayActive } from "./rendererMemorySnapshot";
+import { getWebClientReplayConfig, onWebClientAnalyticsStateChange } from "../webclient/preConnectAnalytics";
 
 /**
  * Subtrees rrweb does not record (a grey box of the same size in the replay).
@@ -272,7 +277,16 @@ export function sessionReplayUrl(location: Pick<Location, "hash" | "pathname">):
     ? location.hash.slice(1)
     : location.pathname;
   const pathname = route.split(/[?#]/, 1)[0] || "/";
-  return `ade://desktop/${productAnalyticsScreenForPathname(pathname)}`;
+  const isWeb = isWebClientMode();
+  const host = isWeb ? "web" : "desktop";
+  if (isWeb && (pathname === "/sign-in" || pathname.startsWith("/sign-in/") || pathname === "/account/callback")) {
+    return `ade://${host}/sign_in`;
+  }
+  return `ade://${host}/${productAnalyticsScreenForPathname(pathname)}`;
+}
+
+function isIdentifiedDistinctId(distinctId: string): boolean {
+  return /^ade_user_[0-9a-f]{32}$/i.test(distinctId);
 }
 
 /** Recheck consent and identity this often while recording. One IPC, no disk scan. */
@@ -288,6 +302,8 @@ type ReplayClient = {
   instance: PostHog;
   /** Read by `before_send`; false drops anything still on its way out. */
   allowed: { value: boolean };
+  /** Read by `before_send` so signed-in transitions update person processing immediately. */
+  distinctIdRef: { value: string };
   distinctId: string;
 };
 
@@ -298,7 +314,8 @@ let recheckTimer: number | null = null;
 let started = false;
 
 function replayBridge(): (() => Promise<ProductAnalyticsReplayConfig | null>) | null {
-  if (typeof window === "undefined" || isWebClientMode() || window.__adeBrowserMock) return null;
+  if (typeof window === "undefined" || window.__adeBrowserMock) return null;
+  if (isWebClientMode()) return getWebClientReplayConfig;
   return window.ade?.analytics?.getReplayConfig ?? null;
 }
 
@@ -333,6 +350,8 @@ function resumeRecording(current: ReplayClient, distinctId: string): void {
     current.instance.reset();
     current.instance.register({ distinct_id: distinctId, $device_id: distinctId });
     current.distinctId = distinctId;
+    current.distinctIdRef.value = distinctId;
+    current.instance.reloadFeatureFlags?.();
   }
   if (!current.allowed.value) {
     current.allowed.value = true;
@@ -342,14 +361,21 @@ function resumeRecording(current: ReplayClient, distinctId: string): void {
   setRechecking(true);
 }
 
-function buildConfig(config: ProductAnalyticsReplayConfig, allowed: { value: boolean }): Partial<PostHogConfig> {
+function buildConfig(
+  config: ProductAnalyticsReplayConfig,
+  allowed: { value: boolean },
+  distinctIdRef: { value: string },
+): Partial<PostHogConfig> {
   const currentUrl = () => sessionReplayUrl(window.location);
+  const isWeb = isWebClientMode();
+  const surface = isWeb ? "web" : "desktop";
   return {
     api_host: config.apiHost,
-    bootstrap: { distinctID: config.distinctId, isIdentifiedID: false },
+    ...(isWeb ? { ui_host: "https://us.posthog.com" } : {}),
+    bootstrap: { distinctID: config.distinctId, isIdentifiedID: isIdentifiedDistinctId(config.distinctId) },
     persistence: "memory",
     disable_persistence: false,
-    person_profiles: "never",
+    person_profiles: "identified_only",
     // Recordings only. Nothing else posthog-js can do is on.
     autocapture: false,
     rageclick: false,
@@ -408,16 +434,20 @@ function buildConfig(config: ProductAnalyticsReplayConfig, allowed: { value: boo
       }
       const url = currentUrl();
       properties.$current_url = url;
-      properties.$host = "desktop";
+      properties.$host = surface;
       properties.$pathname = new URL(url).pathname;
       // The same build labels the product events carry, so recordings filter
       // by version and beta vs stable. Internal installs never record.
-      properties.surface = "desktop";
-      properties.client = "desktop";
+      properties.surface = surface;
+      properties.client = surface;
       properties.app_version = config.appVersion;
       properties.release_channel = config.releaseChannel;
       properties.is_internal = false;
-      properties.$process_person_profile = false;
+      if (isIdentifiedDistinctId(distinctIdRef.value)) {
+        delete properties.$process_person_profile;
+      } else {
+        properties.$process_person_profile = false;
+      }
       properties.$geoip_disable = true;
       return { ...event, properties };
     },
@@ -433,10 +463,11 @@ async function createClient(config: ProductAnalyticsReplayConfig, endpointKey: s
     import("posthog-js/dist/extension-bundles"),
   ]);
   const allowed = { value: true };
+  const distinctIdRef = { value: config.distinctId };
   const instance = posthog.init(
     config.projectToken,
     {
-      ...buildConfig(config, allowed),
+      ...buildConfig(config, allowed, distinctIdRef),
       // The slim build takes its replay extension here. `__extensionClasses`
       // is not in posthog-js's public config type, hence the cast below.
       // Flags too: the slim build has no flags client, and without one the
@@ -448,7 +479,7 @@ async function createClient(config: ProductAnalyticsReplayConfig, endpointKey: s
     "ade_replay",
   );
   if (!instance) return;
-  client = { endpointKey, instance, allowed, distinctId: config.distinctId };
+  client = { endpointKey, instance, allowed, distinctIdRef, distinctId: config.distinctId };
   noteSessionReplayActive(true);
   setRechecking(true);
 }
@@ -515,8 +546,15 @@ export function startSessionReplay(): void {
   started = true;
   window.addEventListener("focus", () => void syncSessionReplay());
   window.addEventListener("pagehide", stopRecording);
-  // Sign-in, sign-out and an account switch change the distinct id; switch
-  // the recording now rather than at the next focus or 60-second check.
-  subscribeAccountStatus(() => void syncSessionReplay());
+  if (isWebClientMode()) {
+    onWebClientAnalyticsStateChange(() => void syncSessionReplay());
+    window.addEventListener("storage", (event) => {
+      if (event.key === "ade:web-product-analytics-enabled") void syncSessionReplay();
+    });
+  } else {
+    // Sign-in, sign-out and an account switch change the distinct id; switch
+    // the recording now rather than at the next focus or 60-second check.
+    subscribeAccountStatus(() => void syncSessionReplay());
+  }
   void syncSessionReplay();
 }

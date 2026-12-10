@@ -119,6 +119,42 @@ describe("webclient Cloudflare Pages _worker.js analytics guard", () => {
     expect(fetchSpy.mock.calls[0]?.[0]).toBe("https://us.i.posthog.com/batch/");
   });
 
+  it("forwards same-origin Session Replay config, flags, and snapshot routes while rejecting unknown /_t/ paths", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } }),
+    );
+
+    const configRes = await worker.fetch(analyticsRequest({
+      url: `https://app.ade-app.dev/_t/array/${TEST_POSTHOG_TOKEN}/config`,
+      method: "GET",
+      headers: { Origin: null, "Content-Type": null },
+    }), dummyEnv);
+    expect(configRes.status).toBe(200);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe(`https://us-assets.i.posthog.com/array/${TEST_POSTHOG_TOKEN}/config`);
+
+    const flagsRes = await worker.fetch(analyticsRequest({
+      url: "https://app.ade-app.dev/_t/flags/?v=2",
+      headers: { "Content-Type": "text/plain" },
+      body: "eyJ0b2tlbiI6InBoY18xIn0=",
+    }), dummyEnv);
+    expect(flagsRes.status).toBe(200);
+    expect(fetchSpy.mock.calls[1]?.[0]).toBe("https://us.i.posthog.com/flags/?v=2");
+
+    const snapRes = await worker.fetch(analyticsRequest({
+      url: "https://app.ade-app.dev/_t/s/?ip=0&compression=gzip-js",
+      headers: { "Content-Type": "text/plain", "Sec-Fetch-Mode": "no-cors" },
+      body: "compressed-snapshot",
+    }), dummyEnv);
+    expect(snapRes.status).toBe(200);
+    expect(fetchSpy.mock.calls[2]?.[0]).toBe("https://us.i.posthog.com/s/?ip=0&compression=gzip-js");
+
+    const unknownRes = await worker.fetch(analyticsRequest({
+      url: "https://app.ade-app.dev/_t/other/",
+    }), dummyEnv);
+    expect(unknownRes.status).toBe(404);
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+  });
+
   it.each([
     ["missing Origin", { headers: { Origin: null } }],
     ["cross-origin Origin", { headers: { Origin: "https://evil.example" } }],
@@ -250,5 +286,43 @@ describe("preConnectAnalytics sign-up attribution", () => {
     mod.rememberSignupSourceFromUrl();
     expect(mod.webSignupSource()).toBeNull();
     expect(mod.webSignupAttribution()).toEqual({ campaign: "summer" });
+  });
+
+  it("adopts ?daex_aid= from the marketing site, strips it from the URL, and stitches it via $identify on sign-in", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("PROD", true as unknown as string);
+    vi.stubEnv("VITE_POSTHOG_PROJECT_TOKEN", TEST_POSTHOG_TOKEN);
+    installFakeBrowser(VALID_UA);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
+    (window.location as { href: string }).href = "https://app.ade-app.dev/?daex_aid=mkt_anon_1234567890abcdef&keep=1";
+
+    const mod = await import("./preConnectAnalytics");
+    mod.rememberSignupSourceFromUrl();
+    expect(window.history.replaceState).toHaveBeenCalledWith(null, "", "/?keep=1");
+    expect(mod.webSignupAnonId()).toBe("mkt_anon_1234567890abcdef");
+
+    await mod.identifyWebClientAccount("user_clerk_999");
+    vi.advanceTimersByTime(2_500);
+
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    const payload = JSON.parse(String((fetchSpy.mock.calls[0]?.[1] as RequestInit).body)) as {
+      batch: Array<{ event: string; properties: Record<string, unknown> }>;
+    };
+    expect(payload.batch).toHaveLength(1);
+    expect(payload.batch[0]?.event).toBe("$identify");
+    expect(payload.batch[0]?.properties.$anon_distinct_id).toBe("mkt_anon_1234567890abcdef");
+    expect(payload.batch[0]?.properties.distinct_id).toMatch(/^ade_user_[0-9a-f]{32}$/);
+    expect(payload.batch[0]?.properties).not.toHaveProperty("$process_person_profile");
+
+    // Replay config returns the signed-in account hash and same-origin /_t host.
+    const replay = await mod.getWebClientReplayConfig();
+    expect(replay).toMatchObject({
+      projectToken: TEST_POSTHOG_TOKEN,
+      apiHost: "https://app.ade-app.dev/_t",
+      distinctId: payload.batch[0]?.properties.distinct_id,
+    });
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
   });
 });
