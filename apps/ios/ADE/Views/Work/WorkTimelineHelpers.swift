@@ -2543,7 +2543,7 @@ private func workTurnFoldNoticeRole(_ card: WorkEventCardModel) -> WorkTurnFoldR
   }
 }
 
-private func workTurnFoldRow(for entry: WorkTimelineEntry) -> WorkTurnFoldFacts {
+private func workTurnFoldRow(for entry: WorkTimelineEntry, teamStartCardId: String?) -> WorkTurnFoldFacts {
   let turnId = normalizedWorkTurnId(entry.turnId)
   switch entry.payload {
   case .message(let message):
@@ -2560,8 +2560,8 @@ private func workTurnFoldRow(for entry: WorkTimelineEntry) -> WorkTurnFoldFacts 
   case .toolGroup(let group) where !group.scoutAsks.isEmpty:
     // A scout's answer lands after its turn: the handoff card stays (desktop `keepVisible`).
     return WorkTurnFoldFacts(role: .keep, turnId: turnId, trivial: false)
-  case .toolCard(let card) where workTeamStartProvider(card) != nil:
-    // A team's start card carries the team board button: it stays after its turn.
+  case .toolCard(let card) where card.id == teamStartCardId:
+    // The team's start card carries the team board button: it stays after its turn.
     return WorkTurnFoldFacts(role: .keep, turnId: turnId, trivial: false)
   case .toolCard, .commandCard, .fileChangeCard, .toolGroup, .changedFiles:
     return WorkTurnFoldFacts(role: .history, turnId: turnId, trivial: false)
@@ -2875,7 +2875,13 @@ func workApplyingTurnFolds(
   expandedTurnIds: Set<String> = [],
   toolActivity: WorkTurnToolActivityIndex? = nil
 ) -> [WorkTimelineEntry] {
-  let rows = entries.map(workTurnFoldRow(for:))
+  // The one card with the team board button (the first call that started a
+  // team, as `firstTeamStartToolCardId` picks it); later team calls fold.
+  let teamStartCardId: String? = entries.lazy.compactMap { entry -> String? in
+    guard case .toolCard(let card) = entry.payload, workTeamStartProvider(card) != nil else { return nil }
+    return card.id
+  }.first
+  let rows = entries.map { workTurnFoldRow(for: $0, teamStartCardId: teamStartCardId) }
   var plans: [WorkTurnFoldPlan] = []
   var foldedTurnIds = Set<String>()
   var endedTurnIds = Set<String>()

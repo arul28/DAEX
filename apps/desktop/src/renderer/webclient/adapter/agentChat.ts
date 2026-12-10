@@ -784,10 +784,16 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
     },
     getTeamBoard: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("getTeamBoard", pin);
-      return await call("chat.getTeamBoard", args, null);
+      // This runs on the chat's own host (the pin routes it). A host whose
+      // command list has no board is an older DAEX: say so, rather than
+      // answer "no team", so the board can ask for an update there.
+      if (commands.knowsActions() && !commands.hasAction("chat.getTeamBoard")) {
+        throw new UnsupportedRemoteCommandError("chat.getTeamBoard");
+      }
+      // Each read has its own cursor: none is kept as a reconnect fallback
+      // (the board hook keeps the board it shows).
+      return await callLargeRead("chat.getTeamBoard", args, null);
     },
-    // Before the host's hello its command list proves nothing: assume it serves the board.
-    teamBoardServed: () => !commands.knowsActions() || commands.hasAction("chat.getTeamBoard"),
     getMainTranscript: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("getMainTranscript", pin);
       return await call("chat.getMainTranscript", args, null);

@@ -432,7 +432,8 @@ first line) is read fresh with `reset`. A Claude team's post names its
 recipient and every member its text names with `@`, as on agy's board.
 
 The desktop reads only while the team board or the chat actions pane is open,
-every 2 s; the iPhone reads only while its board is on screen. A worker's
+every 2 s; the iPhone reads only while its board is on screen. On the web client, a chat whose computer runs a DAEX with no
+`chat.getTeamBoard` shows a line asking for an update there instead of the board. A worker's
 transcript opens through `chat.getSubagentTranscript`: an id on the chat's swarm
 roster is checked first, and the dialect reads the worker's log once it finds
 the worker on the coordinator's roster (`readAntigravitySwarmRoster`). The coordinator's

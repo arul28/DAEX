@@ -3463,11 +3463,6 @@ declare global {
           args: TeamBoardArgs,
           pin: OpenProjectBinding,
         ) => Promise<TeamBoardSnapshot | null>;
-        /**
-         * Whether the connected host serves `getTeamBoard` (the web client asks
-         * the host's command list; an older host has none). Absent: it does.
-         */
-        teamBoardServed?: () => boolean;
         getContextUsage: (
           args: AgentChatContextUsageArgs,
           pin: OpenProjectBinding,

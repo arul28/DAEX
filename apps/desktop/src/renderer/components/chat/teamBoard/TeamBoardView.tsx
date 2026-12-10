@@ -12,6 +12,7 @@ import {
 import type { TeamBoardMember, TeamBoardPost, TeamBoardSnapshot, TeamBoardTask } from "../../../../shared/types/teamBoard";
 import { pluralCount } from "../../../../shared/formatting";
 import { formatTime, relativeWhen } from "../../../lib/format";
+import { BRAND } from "../../../../shared/brand";
 import { cn } from "../../ui/cn";
 import { Banner } from "../../ui/notice";
 import { useChatComposerOverlayInset } from "../chatComposerOverlayInset";
@@ -114,7 +115,12 @@ function TeamBoardEmpty({ state }: { state: TeamBoardState }) {
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-2 px-8 text-center">
       <UsersThree aria-hidden size={22} className="text-fg/30" />
-      {state.status === "error" ? (
+      {state.status === "unsupported" ? (
+        <>
+          <p className="text-[13px] text-fg/75">The team board needs a newer {BRAND.NAME} on this chat's computer.</p>
+          <p className="max-w-[46ch] text-[12px] text-fg/45">Update {BRAND.NAME} there, then open the board again.</p>
+        </>
+      ) : state.status === "error" ? (
         <>
           <p className="text-[13px] text-fg/75">The team board could not be read.</p>
           <p className="max-w-[46ch] text-[12px] text-fg/45">{state.error ?? "The chat's machine did not answer."} It tries again on its own.</p>

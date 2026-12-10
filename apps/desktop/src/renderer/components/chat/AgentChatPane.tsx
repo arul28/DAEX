@@ -8124,7 +8124,6 @@ export function AgentChatPane({
   // over the transcript, read only while it or the actions pane is open. A
   // chat API without a team board (personal, scout, shared lane) has none.
   const hasTeamBoardApi = typeof agentChatApiRef.current?.getTeamBoard === "function"
-    && (agentChatApiRef.current.teamBoardServed?.() ?? true)
     // A layout with no pane header has no way back from the board.
     && !((embeddedWorkLayout && forceDraft) || layoutVariant === "grid-tile" || hideSurfaceHeader);
   const fetchTeamBoard = useCallback(

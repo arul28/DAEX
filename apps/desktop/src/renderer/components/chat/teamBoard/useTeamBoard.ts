@@ -12,7 +12,8 @@ const ERROR_POLL_MS = 8_000;
 export type TeamBoardState = {
   /** The newest read, with every post held so far (not only the last delta). */
   board: TeamBoardSnapshot | null;
-  status: "idle" | "loading" | "ready" | "none" | "error";
+  /** `unsupported`: the chat's machine runs a DAEX with no team board. */
+  status: "idle" | "loading" | "ready" | "none" | "error" | "unsupported";
   error: string | null;
 };
 
@@ -91,6 +92,13 @@ export function useTeamBoard({
         schedule(LIVE_POLL_MS);
       } catch (error) {
         if (cancelled) return;
+        const code = error && typeof error === "object" ? (error as { code?: unknown }).code : null;
+        if (code === "unsupported_action" || code === "unknown_action") {
+          heldRef.current = { sessionId, cursor: null, board: null };
+          setState({ board: null, status: "unsupported", error: null });
+          schedule(IDLE_POLL_MS);
+          return;
+        }
         setState((prev) => ({
           ...prev,
           status: prev.board ? prev.status : "error",
