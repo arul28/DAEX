@@ -321,6 +321,7 @@ export function useNativeBrowserViewBounds({
   const underlayCaptureRef = useRef<Promise<void> | null>(null);
   const underlayFadeTimerRef = useRef<number | null>(null);
   const underlayRestoreTimerRef = useRef<number | null>(null);
+  const underlayRestoreGenRef = useRef(0);
   const mountedRef = useRef(true);
   const latestSetBoundsPromiseRef = useRef<Promise<void>>(Promise.resolve());
   const lastReassertAtRef = useRef(0);
@@ -499,6 +500,7 @@ export function useNativeBrowserViewBounds({
    * cold path awaits and the warm path ignores.
    */
   const showUnderlay = useCallback((): Promise<void> => {
+    underlayRestoreGenRef.current += 1;
     if (underlayRestoreTimerRef.current != null) {
       window.clearTimeout(underlayRestoreTimerRef.current);
       underlayRestoreTimerRef.current = null;
@@ -519,12 +521,13 @@ export function useNativeBrowserViewBounds({
   }, [refreshUnderlaySnapshot]);
 
   const hideUnderlay = useCallback((options?: { waitForLiveView?: boolean }) => {
+    const gen = ++underlayRestoreGenRef.current;
     if (underlayRestoreTimerRef.current != null) {
       window.clearTimeout(underlayRestoreTimerRef.current);
       underlayRestoreTimerRef.current = null;
     }
     const startFade = () => {
-      if (browserInputSuppressedRef.current || browserOverlayOccludedRef.current) return;
+      if (gen !== underlayRestoreGenRef.current || browserInputSuppressedRef.current || browserOverlayOccludedRef.current) return;
       if (underlayFadeTimerRef.current != null) {
         window.clearTimeout(underlayFadeTimerRef.current);
         underlayFadeTimerRef.current = null;
@@ -532,6 +535,7 @@ export function useNativeBrowserViewBounds({
       setUnderlay((current) => (current ? { ...current, visible: false } : current));
       underlayFadeTimerRef.current = window.setTimeout(() => {
         underlayFadeTimerRef.current = null;
+        if (gen !== underlayRestoreGenRef.current) return;
         setUnderlay(null);
       }, UNDERLAY_FADE_MS + 20);
     };
@@ -542,10 +546,10 @@ export function useNativeBrowserViewBounds({
     // Keep the frozen frame painted underneath until `setBounds(visible: true)`
     // settles and Chromium has painted the returning native WebContentsView.
     void latestSetBoundsPromiseRef.current.finally(() => {
-      if (!mountedRef.current || browserInputSuppressedRef.current || browserOverlayOccludedRef.current) return;
+      if (!mountedRef.current || gen !== underlayRestoreGenRef.current || browserInputSuppressedRef.current || browserOverlayOccludedRef.current) return;
       underlayRestoreTimerRef.current = window.setTimeout(() => {
         underlayRestoreTimerRef.current = null;
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || gen !== underlayRestoreGenRef.current) return;
         startFade();
       }, UNDERLAY_RESTORE_HOLD_MS);
     });
