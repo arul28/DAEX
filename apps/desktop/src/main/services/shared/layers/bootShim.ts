@@ -135,6 +135,7 @@ function parseLaunchMarker(raw: string): LayerLaunchMarker | null {
       ? parsed.healthyAtMs
       : null,
     cleanQuit: parsed.cleanQuit,
+    strikeRecorded: parsed.strikeRecorded === true,
   };
 }
 
@@ -341,8 +342,8 @@ export function loadVerifiedModuleFromReader(options: LoadVerifiedModuleOptions)
       return hostRequire(resolvedExternal);
     }) as NodeRequire;
 
-    lockedRequire.resolve = ((request: string): string => {
-      if (request.startsWith("./") || request.startsWith("../")) {
+    const resolveFn = ((request: string): string => {
+      if (request.startsWith("./") || request.startsWith("../") || request === "." || request === "..") {
         const resolvedRel = resolveRelativeInReader(options.reader, safeRel, request);
         if (!resolvedRel) {
           const err = new Error(`Cannot resolve verified layer module '${request}'`) as NodeJS.ErrnoException;
@@ -354,6 +355,14 @@ export function loadVerifiedModuleFromReader(options: LoadVerifiedModuleOptions)
       if (request === "electron" || isNodeBuiltinSpecifier(request)) {
         return request;
       }
+      if (path.isAbsolute(request) || /^[A-Za-z]:[\\/]/.test(request)) {
+        if (isPathInsideAllowedRoots(request, lockedPaths)) {
+          return hostRequire.resolve(request);
+        }
+        const err = new Error(`Refused absolute module resolve outside shell node_modules: '${request}'`) as NodeJS.ErrnoException;
+        err.code = "MODULE_NOT_FOUND";
+        throw err;
+      }
       const resolvedExternal = resolveLockedExternalModule(request, lockedPaths);
       if (!resolvedExternal) {
         const err = new Error(`Cannot resolve module '${request}' within locked shell node_modules`) as NodeJS.ErrnoException;
@@ -362,6 +371,8 @@ export function loadVerifiedModuleFromReader(options: LoadVerifiedModuleOptions)
       }
       return resolvedExternal;
     }) as NodeRequire["resolve"];
+    resolveFn.paths = () => [...lockedPaths];
+    lockedRequire.resolve = resolveFn;
 
     lockedRequire.cache = hostRequire.cache;
     lockedRequire.extensions = hostRequire.extensions;
@@ -463,6 +474,7 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
     && priorMarker.shellVersion === options.runtimeEnv.shellVersion
     && !priorMarker.healthy
     && !priorMarker.cleanQuit
+    && !priorMarker.strikeRecorded
     && Number.isFinite(currentOsBootTimeMs)
     && priorMarker.startedAtMs >= currentOsBootTimeMs
   ) {
@@ -510,6 +522,7 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
     healthy: false,
     healthyAtMs: null,
     cleanQuit: false,
+    strikeRecorded: false,
   };
   try {
     writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
@@ -534,6 +547,17 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
     relaunchTriggered = true;
     detachEarlyUncaughtListener();
     const outcome = store.recordStrike(activeLayerId, reason, { strikeThreshold });
+    // Mark strikeRecorded on the launch marker BEFORE relaunch so the next
+    // boot does not double-count this same crash in Step 1.
+    currentMarker = {
+      ...currentMarker,
+      strikeRecorded: true,
+    };
+    try {
+      writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
+    } catch {
+      // Best-effort marker update before exit.
+    }
     emitEvent({
       kind: "shim_relaunch",
       component,

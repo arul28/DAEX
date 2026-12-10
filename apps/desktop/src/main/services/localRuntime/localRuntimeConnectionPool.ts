@@ -67,6 +67,7 @@ import {
   resolveLayersRootDir,
   resolveLayerSigningConfig,
 } from "../shared/layers";
+import { reportLayerTelemetryToSentry } from "../updates/layerTelemetry";
 import { resolveMovedProjectRoot } from "../../../../../ade-cli/src/services/projects/projectMove/moveJournal";
 import { requestAdeRuntimeShutdown } from "../../../../../ade-cli/src/serviceManager/runtimeShutdownRequest";
 import {
@@ -1057,6 +1058,7 @@ function resolveActiveBrainLayerIdentity(): { layerId: string; version: string }
         shellVersion,
         bakedFloor: signingConfig.bakedFloor,
       },
+      onEvent: reportLayerTelemetryToSentry,
     });
     return active ? { layerId: active.layerId, version: active.version } : null;
   } catch {

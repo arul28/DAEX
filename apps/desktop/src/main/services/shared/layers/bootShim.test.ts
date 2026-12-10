@@ -325,7 +325,8 @@ describe("bootShim", () => {
     const loadBuiltin = vi.fn(() => ({ loaded: "builtin" }));
     const relaunchAndExit = vi.fn();
 
-    const res = runBootShim({
+    // Boot 1: _compile throws -> strike 1 (NOT quarantined, never falls back in-process)
+    const res1 = runBootShim({
       layersRootDir,
       keySet,
       runtimeEnv: RUNTIME,
@@ -333,11 +334,13 @@ describe("bootShim", () => {
       allowedNodeModulesPaths: [shellNodeModules],
       loadBuiltin,
       relaunchAndExit,
+      nowMs: () => 2_000_000,
+      getOsBootTimeMs: () => 1_000_000,
       attachGlobal: false,
       registerUncaughtGuard: false,
     });
 
-    expect(res.relaunched).toBe(true);
+    expect(res1.relaunched).toBe(true);
     expect(loadBuiltin).not.toHaveBeenCalled();
     expect(relaunchAndExit).toHaveBeenCalledTimes(1);
     expect(relaunchAndExit).toHaveBeenCalledWith(expect.objectContaining({
@@ -345,6 +348,49 @@ describe("bootShim", () => {
       strikes: 1,
       quarantined: false,
     }));
+
+    // Boot 2 (relaunch): prior marker had strikeRecorded=true so Step 1 must NOT
+    // double-count Boot 1's crash; _compile throws a second time -> strike 2 -> quarantined!
+    const res2 = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [shellNodeModules],
+      loadBuiltin,
+      relaunchAndExit,
+      nowMs: () => 2_005_000,
+      getOsBootTimeMs: () => 1_000_000,
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
+
+    expect(res2.relaunched).toBe(true);
+    expect(loadBuiltin).not.toHaveBeenCalled();
+    expect(relaunchAndExit).toHaveBeenCalledTimes(2);
+    expect(relaunchAndExit).toHaveBeenLastCalledWith(expect.objectContaining({
+      layerId: "1-throwing0001",
+      strikes: 2,
+      quarantined: true,
+    }));
+
+    // Boot 3 (after quarantine): falls back cleanly to builtin.
+    const res3 = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [shellNodeModules],
+      loadBuiltin,
+      relaunchAndExit,
+      nowMs: () => 2_010_000,
+      getOsBootTimeMs: () => 1_000_000,
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
+    expect(res3.relaunched).toBe(false);
+    expect(res3.handle.isBuiltin).toBe(true);
+    expect(loadBuiltin).toHaveBeenCalledTimes(1);
   });
 
   it("quarantines layer first on native crash and escalates to shell rollback only on builtin or 2+ layers hitting same signature", () => {

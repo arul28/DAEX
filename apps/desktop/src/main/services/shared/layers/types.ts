@@ -191,6 +191,8 @@ export type LayerLaunchMarker = {
   healthy: boolean;
   healthyAtMs: number | null;
   cleanQuit: boolean;
+  /** True once a strike for this launch was already persisted (prevents double-counting across relaunch). */
+  strikeRecorded?: boolean;
 };
 
 export type LayerTelemetryEventKind =

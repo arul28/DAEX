@@ -31,6 +31,7 @@ import {
   resolveLayerSigningConfig,
 } from "../shared/layers";
 import { shellAppVersion } from "../updates/effectiveAppVersion";
+import { reportLayerTelemetryToSentry } from "../updates/layerTelemetry";
 
 type CreateAdeCliServiceArgs = {
   isPackaged: boolean;
@@ -138,11 +139,15 @@ function resolveDefaultActiveSkillsRoot(args: CreateAdeCliServiceArgs): string |
         shellVersion: args.shellVersion?.trim() || shellAppVersion("0.0.0"),
         bakedFloor: signingConfig.bakedFloor,
       },
+      onEvent: reportLayerTelemetryToSentry,
     });
     if (!active) return null;
     // Enforce strict containment inside `<adeHome>/layers/skills`.
     return canonicalDirectoryWithin(active.dir, path.join(layersRootDir, "skills"));
-  } catch {
+  } catch (error) {
+    args.logger.warn("adeCli.active_skills_layer_lookup_failed", {
+      message: error instanceof Error ? error.message : String(error),
+    });
     return null;
   }
 }
