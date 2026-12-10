@@ -73,10 +73,11 @@ try {
   await assertions.assertPathExists(extractedBinary, "AppImage runtime binary");
   fs.accessSync(extractedBinary, fs.constants.X_OK);
   await assertions.assertPathExists(extractedArchive, "AppImage runtime native archive");
-  // The brain unpacks this archive at runtime, so the check has to look inside it.
+  // The brain unpacks this archive at runtime, so the check has to look inside it,
+  // and the extracted standalone runtime binary must stay under the same glibc ceiling.
   const unpack = spawnSync("tar", ["-xzf", extractedArchive, "-C", runtimeNative], { encoding: "utf8" });
   if (unpack.error || unpack.status !== 0) throw new Error(`[validate-linux-artifacts] Cannot unpack the runtime native archive: ${unpack.error?.message || unpack.stderr}`);
-  assertSystemLibraryCeiling([unpacked, runtimeNative]);
+  assertSystemLibraryCeiling([unpacked, runtimeNative, path.dirname(extractedBinary)]);
 } finally {
   fs.rmSync(scratch, { recursive: true, force: true });
   fs.rmSync(runtimeNative, { recursive: true, force: true });
