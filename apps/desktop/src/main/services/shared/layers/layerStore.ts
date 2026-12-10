@@ -41,7 +41,8 @@ const STAGING_DIR_NAME = "staging";
 // (which requires a leading ASCII letter or digit), preventing any signed
 // layer ID from colliding with lock paths on POSIX or case-insensitive Windows.
 const STATE_LOCK_FILENAME = ".state.lock";
-const STATE_LOCK_REAP_FILENAME = ".state.lock.reap";
+const STATE_LOCK_REAP_PREFIX = ".state.lock.reap-";
+const STATE_LOCK_MAX_REAP_GENERATIONS = 8;
 const STATE_LOCK_EMPTY_STALE_MS = 2_000;
 const STATE_LOCK_TIMEOUT_MS = 5_000;
 const STATE_LOCK_POLL_WAITS_MS = [2, 5, 10, 20, 35, 50] as const;
@@ -111,66 +112,100 @@ function inspectStaleLock(lockPath: string, currentRealMs: number): { stale: boo
 }
 
 /**
- * Serializes stale-lock reclamation through an exclusive `.state.lock.reap`
- * guard so two contenders checking the same dead owner's lock can never race
- * and unlink a live replacement lock acquired by the winning contender.
+ * Serializes stale-lock reclamation through generation-numbered guard files
+ * keyed to the dead lock's content hash (`.state.lock.reap-<digest>-<gen>`).
+ *
+ * Contending reapers NEVER unlink a guard file:
+ * - For each `(digest, gen)`, `openSync(..., "wx")` admits at most one reaper.
+ * - `gen + 1` is tried ONLY after `gen`'s owner is confirmed dead (`ESRCH`),
+ *   so a live reaper can never be overlapped or have its guard deleted by a
+ *   contender.
+ * - Before unlinking `.state.lock`, the sole active reaper re-verifies exact
+ *   content equality (`verified.content === initial.content`).
+ * - Old `.state.lock.reap-*` guard files are swept only by the next exclusive
+ *   holder of `.state.lock` (when `.state.lock` holds a fresh live token).
  */
-function tryReapStaleLock(lockPath: string, reapLockPath: string, currentRealMs: number): boolean {
+function tryReapStaleLock(componentDir: string, lockPath: string, currentRealMs: number): boolean {
   const initial = inspectStaleLock(lockPath, currentRealMs);
   if (!initial.stale) return false;
   if (initial.content === undefined) return true; // ENOENT
 
-  let reapFd: number | null = null;
-  try {
-    reapFd = fs.openSync(reapLockPath, "wx", 0o600);
-    fs.writeFileSync(reapFd, `${process.pid}\n${currentRealMs}\n`, "utf8");
-    fs.closeSync(reapFd);
-    reapFd = null;
-  } catch (error) {
-    if (reapFd !== null) {
-      try {
-        fs.closeSync(reapFd);
-      } catch {
-        // Ignore close error.
-      }
-      try {
-        fs.unlinkSync(reapLockPath);
-      } catch {
-        // Ignore cleanup error.
-      }
-    }
-    if (errorCodeOf(error) === "EEXIST") {
-      // Check if a crashed reaper left behind a dead-PID `.state.lock.reap`.
-      const reapCheck = inspectStaleLock(reapLockPath, currentRealMs);
-      if (reapCheck.stale && reapCheck.content !== undefined) {
+  const contentDigest = crypto.createHash("sha256").update(initial.content).digest("hex").slice(0, 12);
+  let acquiredGuard = false;
+
+  for (let gen = 0; gen < STATE_LOCK_MAX_REAP_GENERATIONS; gen += 1) {
+    const guardPath = path.join(componentDir, `${STATE_LOCK_REAP_PREFIX}${contentDigest}-${gen}`);
+    let reapFd: number | null = null;
+    let createdGuard = false;
+    try {
+      reapFd = fs.openSync(guardPath, "wx", 0o600);
+      createdGuard = true;
+      fs.writeFileSync(reapFd, `${process.pid}\n${currentRealMs}\n`, "utf8");
+      fs.closeSync(reapFd);
+      reapFd = null;
+      acquiredGuard = true;
+      break;
+    } catch (error) {
+      if (reapFd !== null) {
         try {
-          retryWindowsSyncLock(() => fs.unlinkSync(reapLockPath));
+          fs.closeSync(reapFd);
         } catch {
-          // Another contender won.
+          // Ignore close error.
         }
       }
+      if (createdGuard) {
+        try {
+          retryWindowsSyncLock(() => fs.unlinkSync(guardPath));
+        } catch {
+          // Ignore cleanup error.
+        }
+        return false;
+      }
+      if (errorCodeOf(error) !== "EEXIST") {
+        return false;
+      }
+      // Guard already exists: only advance to `gen + 1` if `gen`'s sole owner
+      // is confirmed dead (ESRCH) or abandoned empty — never unlink `guardPath`.
+      const guardCheck = inspectStaleLock(guardPath, Date.now());
+      if (!guardCheck.stale) {
+        return false;
+      }
+      if (guardCheck.content === undefined) {
+        // Swept by a new live lock owner; stop reaping and let caller re-check lockPath.
+        return false;
+      }
     }
-    return false;
   }
 
+  if (!acquiredGuard) return false;
+
+  // Sole active reaper for `initial.content`: confirm `.state.lock` still holds
+  // the exact dead/empty content before unlinking.
+  const verified = inspectStaleLock(lockPath, Date.now());
+  if (!verified.stale) return false;
+  if (verified.content === undefined) return true; // Already removed.
+  if (verified.content !== initial.content) return false; // Replaced by new owner.
   try {
-    // Re-read under `.state.lock.reap` and confirm the exact same dead/empty
-    // lock is still present before unlinking.
-    const verified = inspectStaleLock(lockPath, Date.now());
-    if (!verified.stale) return false;
-    if (verified.content === undefined) return true; // Already removed.
-    if (verified.content !== initial.content) return false; // Replaced by new owner.
+    retryWindowsSyncLock(() => fs.unlinkSync(lockPath));
+    return true;
+  } catch (error) {
+    return errorCodeOf(error) === "ENOENT";
+  }
+}
+
+function sweepReapGuards(componentDir: string): void {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(componentDir);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    if (!name.startsWith(STATE_LOCK_REAP_PREFIX)) continue;
     try {
-      retryWindowsSyncLock(() => fs.unlinkSync(lockPath));
-      return true;
-    } catch (error) {
-      return errorCodeOf(error) === "ENOENT";
-    }
-  } finally {
-    try {
-      retryWindowsSyncLock(() => fs.unlinkSync(reapLockPath));
+      retryWindowsSyncLock(() => fs.unlinkSync(path.join(componentDir, name)));
     } catch {
-      // Ignore cleanup error.
+      // Best-effort cleanup of completed reap guards.
     }
   }
 }
@@ -530,12 +565,12 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
   const statePath = path.join(componentDir, LAYER_STATE_FILENAME);
   const lkgStatePath = `${statePath}.lkg`;
   const stateLockPath = path.join(componentDir, STATE_LOCK_FILENAME);
-  const stateLockReapPath = path.join(componentDir, STATE_LOCK_REAP_FILENAME);
   let stateLockDepth = 0;
 
-  const acquireStateLock = (): string => {
+  const acquireStateLock = (): { token: string; reapedStale: boolean } => {
     const token = crypto.randomBytes(8).toString("hex");
     const deadlineMs = monotonicNowMs() + STATE_LOCK_TIMEOUT_MS;
+    let reapedStale = false;
     fs.mkdirSync(componentDir, { recursive: true });
     for (let attempt = 0; ; attempt += 1) {
       let fd: number | null = null;
@@ -546,7 +581,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
         fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n${token}\n`, "utf8");
         fs.closeSync(fd);
         fd = null;
-        return token;
+        return { token, reapedStale };
       } catch (error) {
         if (fd !== null) {
           try {
@@ -577,7 +612,8 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
         }
         if (code === "EEXIST") {
           options.onStateLockContended?.();
-          if (tryReapStaleLock(stateLockPath, stateLockReapPath, Date.now())) {
+          if (tryReapStaleLock(componentDir, stateLockPath, Date.now())) {
+            reapedStale = true;
             continue;
           }
         } else if (!WINDOWS_TRANSIENT_LOCK_CODES.has(code)) {
@@ -595,12 +631,17 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     }
   };
 
-  const releaseStateLock = (token: string): void => {
+  const releaseStateLock = (lease: { token: string; reapedStale: boolean }): void => {
     try {
       const raw = fs.readFileSync(stateLockPath, "utf8");
-      if (!raw.includes(token)) {
+      if (!raw.includes(lease.token)) {
         // Lock was already reaped and re-acquired by another process; do not unlink theirs.
         return;
+      }
+      // Sweep completed `.state.lock.reap-*` guards while we still hold the
+      // exclusive live `.state.lock`.
+      if (lease.reapedStale) {
+        sweepReapGuards(componentDir);
       }
       retryWindowsSyncLock(() => fs.unlinkSync(stateLockPath));
     } catch {
@@ -617,13 +658,13 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
         stateLockDepth -= 1;
       }
     }
-    const token = acquireStateLock();
+    const lease = acquireStateLock();
     stateLockDepth = 1;
     try {
       return fn();
     } finally {
       stateLockDepth = 0;
-      releaseStateLock(token);
+      releaseStateLock(lease);
     }
   };
 
@@ -1163,6 +1204,16 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
         onEvent: options.onEvent,
       });
       if (verified.ok) {
+        const expectedDirName = isSafeLayerDirName(verified.manifest.id)
+          ? verified.manifest.id
+          : layerDirectoryName(verified.manifest.seq, verified.manifestSha256);
+        if (expectedDirName !== candidate.id) {
+          if (!firstFailedId) {
+            firstFailedId = candidate.id;
+            firstFailureReason = "invalid_manifest";
+          }
+          continue;
+        }
         if (firstFailedId) {
           options.onEvent?.({
             kind: "layer_boot_fallback",
@@ -1254,6 +1305,15 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     });
     if (!verified.ok) {
       return { kind: "builtin", reason: verified.reason, fallbackFrom: layerId };
+    }
+    // Verify the signed manifest's identity matches the requested `layerId` so
+    // swapping a writable layer directory with another signed release cannot
+    // execute release B under release A's pinned `--layer-id`.
+    const expectedDirName = isSafeLayerDirName(verified.manifest.id)
+      ? verified.manifest.id
+      : layerDirectoryName(verified.manifest.seq, verified.manifestSha256);
+    if (expectedDirName !== layerId) {
+      return { kind: "builtin", reason: "invalid_manifest", fallbackFrom: layerId };
     }
     return {
       kind: "layer",
