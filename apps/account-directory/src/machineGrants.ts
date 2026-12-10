@@ -267,6 +267,14 @@ export async function storeMachineGrant(
       .bind(args.userId, args.machineKey, grantId).first<{ n: number }>();
     if (!kept) return "too_many";
   }
+  if (clerkSessionId) {
+    // The session the grant was made through joins `checkGrantSessions`'s schedule, due at once.
+    await env.DB.prepare(`
+      insert into clerk_session_checks (user_id, clerk_session_id, next_check_at)
+      values (?1, ?2, ?3)
+      on conflict (user_id, clerk_session_id) do nothing
+    `).bind(args.userId, clerkSessionId, args.nowMs).run();
+  }
   if (args.revokeOlder && args.machineKey) {
     // Queued, not sent here: the cron sends it within a minute, so the sign-in
     // that made the new grant never waits on Clerk. Guarded so a late-arriving
@@ -860,52 +868,43 @@ export async function checkGrantSessions(
   nowMs: number,
   options?: { syncRelaySignOut?: (entry: PendingRelaySignOut) => Promise<boolean> },
 ): Promise<void> {
-  // A check row outlives its grants only until the next tick.
-  await env.DB.prepare(`
-    delete from clerk_session_checks
-     where not exists (
-       select 1 from machine_grants g
-        where g.user_id = clerk_session_checks.user_id and g.clerk_session_id = clerk_session_checks.clerk_session_id
-     )
-  `).run();
   if (!env.CLERK_SECRET_KEY?.trim()) return;
-
+  type DueSession = { user_id: string; clerk_session_id: string };
+  // One read of the time index; rows are added when a grant is kept (`storeMachineGrant`).
   const due = (await env.DB.prepare(`
-    select g.user_id, g.clerk_session_id
-      from machine_grants g
-      left join clerk_session_checks c
-        on c.user_id = g.user_id and c.clerk_session_id = g.clerk_session_id
-     where g.clerk_session_id is not null and g.revoke_requested_at is null
-       and (c.user_id is null or (c.next_check_at is not null and c.next_check_at <= ?1))
-     group by g.user_id, g.clerk_session_id
-     order by coalesce(min(c.next_check_at), 0)
+    select user_id, clerk_session_id from clerk_session_checks
+     where next_check_at is not null and next_check_at <= ?1
+     order by next_check_at
      limit ?2
-  `).bind(nowMs, SESSION_CHECK_BATCH).all<{ user_id: string; clerk_session_id: string }>()).results ?? [];
+  `).bind(nowMs, SESSION_CHECK_BATCH).all<DueSession>()).results ?? [];
   if (due.length === SESSION_CHECK_BATCH) logCloud("directory.session_check_backlog", { batch: SESSION_CHECK_BATCH });
 
-  type DueSession = { user_id: string; clerk_session_id: string };
-  const record = (row: DueSession, nextCheckAt: number | null, status: string) =>
-    env.DB.prepare(`
-      update clerk_session_checks set next_check_at = ?3, last_status = ?4, checked_at = ?5
-       where user_id = ?1 and clerk_session_id = ?2
-    `).bind(row.user_id, row.clerk_session_id, nextCheckAt, status, nowMs).run();
-
-  // One statement per session: true when this tick holds it.
-  const claim = async (row: DueSession): Promise<boolean> => {
-    const claimed = await env.DB.prepare(`
-      insert into clerk_session_checks (user_id, clerk_session_id, next_check_at, last_status, checked_at)
-      values (?1, ?2, ?3, 'checking', ?4)
-      on conflict (user_id, clerk_session_id) do update set next_check_at = excluded.next_check_at
-       where clerk_session_checks.next_check_at is not null and clerk_session_checks.next_check_at <= ?4
-    `).bind(row.user_id, row.clerk_session_id, nowMs + SESSION_CHECK_LEASE_MS, nowMs).run();
-    return (claimed.meta?.changes ?? 0) === 1;
-  };
+  const where = "where user_id = ?1 and clerk_session_id = ?2";
+  const reschedule = (row: DueSession, nextCheckAt: number, status: string) =>
+    env.DB.prepare(`update clerk_session_checks set next_check_at = ?3, last_status = ?4, checked_at = ?5 ${where}`)
+      .bind(row.user_id, row.clerk_session_id, nextCheckAt, status, nowMs).run();
+  // Nothing left to ask about: the row goes (a later grant through the same session adds it back).
+  const finish = (row: DueSession) =>
+    env.DB.prepare(`delete from clerk_session_checks ${where}`).bind(row.user_id, row.clerk_session_id).run();
 
   const check = async (row: DueSession): Promise<void> => {
-    if (!(await claim(row))) return;
+    // The lease: overlapping ticks never read one session twice, and a check
+    // that throws part-way comes due again when the lease runs out.
+    const claimed = await env.DB.prepare(`
+      update clerk_session_checks set next_check_at = ?3
+       ${where} and next_check_at is not null and next_check_at <= ?4
+    `).bind(row.user_id, row.clerk_session_id, nowMs + SESSION_CHECK_LEASE_MS, nowMs).run();
+    if ((claimed.meta?.changes ?? 0) !== 1) return;
+    // Grants still queued for revoke count: a cleanup that stopped part-way runs again.
+    const grant = await env.DB.prepare("select 1 as n from machine_grants where user_id = ?1 and clerk_session_id = ?2 limit 1")
+      .bind(row.user_id, row.clerk_session_id).first<{ n: number }>();
+    if (!grant) {
+      await finish(row);
+      return;
+    }
     const read = await readClerkSession(env, row.clerk_session_id);
     if (read.kind === "unavailable") {
-      await record(row, nowMs + SESSION_CHECK_RETRY_MS, "unavailable");
+      await reschedule(row, nowMs + SESSION_CHECK_RETRY_MS, "unavailable");
       const fields = {
         code: read.status === 0 ? "unreachable" : `http_${read.status}`,
         ...(read.error ? { error: read.error } : {}),
@@ -920,26 +919,26 @@ export async function checkGrantSessions(
     }
     if (read.kind === "missing") {
       // A deleted user's sessions read this way. Every session reading this way is a key for the wrong Clerk instance.
-      await record(row, null, "missing");
+      await finish(row);
       logCloud("directory.session_check_missing", {});
       return;
     }
     if (read.userId !== null && read.userId !== row.user_id) {
       // Never expected: the session was recorded from a verified id_token of this account.
-      await record(row, null, "other_account");
+      await finish(row);
       reportCloudFailure("directory.session_check_account_mismatch", { userId: row.user_id }, "directory");
       return;
     }
     if (ENDING_SESSION_STATUSES.has(read.status)) {
-      // Final either way: the session's grants are now queued, and the grant,
-      // device sign-in and relay retries belong to `runMachineGrantRevokes`.
+      // Throws before the row goes when any write fails, so the lease brings it back.
+      // The grant, device sign-in and relay retries after it belong to `runMachineGrantRevokes`.
       const result = await revokeSessionGrants(env, {
         userId: row.user_id,
         sessionId: row.clerk_session_id,
         nowMs,
         ...(options?.syncRelaySignOut ? { syncRelaySignOut: options.syncRelaySignOut } : {}),
       });
-      await record(row, null, read.status);
+      await finish(row);
       logCloud("directory.session_check_ended_grants", {
         status: read.status,
         grantsRevoked: result.revoked,
@@ -948,7 +947,11 @@ export async function checkGrantSessions(
       });
       return;
     }
-    await record(row, FINAL_SESSION_STATUSES.has(read.status) ? null : nowMs + SESSION_CHECK_INTERVAL_MS, read.status);
+    if (FINAL_SESSION_STATUSES.has(read.status)) {
+      await finish(row);
+      return;
+    }
+    await reschedule(row, nowMs + SESSION_CHECK_INTERVAL_MS, read.status);
   };
 
   for (let index = 0; index < due.length; index += SESSION_CHECK_PARALLEL) {
