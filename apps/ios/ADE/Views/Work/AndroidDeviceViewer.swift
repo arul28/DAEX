@@ -531,6 +531,7 @@ struct AndroidDeviceViewer: View {
         holdKind: "android",
         sessionId: chatSessionId,
         laneId: laneId,
+        onHandBack: { model.endControl() },
         onActionDone: { menuOpen = false }
       )
 
@@ -546,6 +547,7 @@ struct AndroidDeviceViewer: View {
       if controlling {
         LiveStageMenuRow(title: "Return to agent", systemImage: "arrow.uturn.backward") {
           model.endControl()
+          releaseServerToolHoldIfHeld(sessionId: chatSessionId, kind: "android", laneId: laneId, using: syncService)
           menuOpen = false
         }
         .accessibilityIdentifier("AndroidViewer.StopControl")

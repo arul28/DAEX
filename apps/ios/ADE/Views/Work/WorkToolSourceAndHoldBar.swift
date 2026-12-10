@@ -525,12 +525,35 @@ struct LiveStageTopSourcePill: View {
   }
 }
 
+/// Releases an active server-side `workTools` hold for `sessionId`/`kind` when
+/// the viewer's own "Return to agent" control exits, keeping local control and
+/// server hold state unified.
+@MainActor
+func releaseServerToolHoldIfHeld(
+  sessionId: String?,
+  kind: String,
+  laneId: String,
+  using syncService: SyncService
+) {
+  guard let sessionId, !sessionId.isEmpty,
+        WorkChatToolHoldsStore.shared.hold(sessionId: sessionId, kind: kind)?.isHeld == true else { return }
+  Task {
+    _ = await WorkChatToolHoldsStore.shared.handBack(
+      sessionId: sessionId,
+      kind: kind,
+      laneId: laneId,
+      using: syncService
+    )
+  }
+}
+
 /// Dark-glass Take over / Return to agent row inside `LiveStageMenuPanel` backed
 /// by `workTools.takeOver` / `workTools.handBack`.
 struct LiveStageHoldMenuRow: View {
   let holdKind: String
   let sessionId: String?
   let laneId: String
+  var onHandBack: (() -> Void)? = nil
   var onActionDone: () -> Void = {}
 
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -551,6 +574,7 @@ struct LiveStageHoldMenuRow: View {
             tint: ADEColor.accent,
             disabled: busy
           ) {
+            onHandBack?()
             Task {
               _ = await holdsStore.handBack(sessionId: sessionId, kind: holdKind, laneId: laneId, using: syncService)
               onActionDone()

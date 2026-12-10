@@ -579,6 +579,7 @@ struct WorkIosDeviceToolTabView: View {
       let gen = CloudIphoneLiveStore.shared.generation
       do {
         let next = try await syncService.fetchCloudIphoneStatus(sessionId: sessionId)
+        guard !Task.isCancelled, isCloudSelected else { return }
         cloudStatus = next
         CloudIphoneLiveStore.shared.noteStatus(next, generation: gen)
         loading = false
@@ -586,17 +587,20 @@ struct WorkIosDeviceToolTabView: View {
         if !(error is CancellationError) {
           workToolsDrawerLog.warning("cloud iPhone drawer poll failed: \(CrashReporting.redactedErrorDescription(error), privacy: .public)")
         }
+        guard !Task.isCancelled, isCloudSelected else { return }
         loading = false
       }
     } else if case .lane(let targetLane) = targetResolution, !targetLane.isEmpty {
       do {
         let next = try await syncService.fetchAppleDeviceStatus(laneId: targetLane)
+        guard !Task.isCancelled, !isCloudSelected, appleStatusLaneId == targetLane else { return }
         appleStatus = next
         loading = false
       } catch {
         if !(error is CancellationError) {
           workToolsDrawerLog.warning("iOS simulator drawer poll failed: \(CrashReporting.redactedErrorDescription(error), privacy: .public)")
         }
+        guard !Task.isCancelled, !isCloudSelected, appleStatusLaneId == targetLane else { return }
         loading = false
       }
     } else {
@@ -776,11 +780,13 @@ struct WorkAndroidDeviceToolTabView: View {
       while !Task.isCancelled {
         do {
           let next = try await syncService.fetchAndroidDeviceStatus(laneId: targetLane)
+          guard !Task.isCancelled, androidStatusLaneId == targetLane else { return }
           androidStatus = next
         } catch {
           if !(error is CancellationError) {
             workToolsDrawerLog.warning("Android drawer poll failed: \(CrashReporting.redactedErrorDescription(error), privacy: .public)")
           }
+          guard !Task.isCancelled, androidStatusLaneId == targetLane else { return }
         }
         loading = false
         try? await Task.sleep(for: .seconds(5))

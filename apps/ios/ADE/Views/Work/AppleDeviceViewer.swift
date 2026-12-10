@@ -498,12 +498,14 @@ struct AppleDeviceViewer: View {
         holdKind: "ios",
         sessionId: chatSessionId,
         laneId: laneId,
+        onHandBack: { model.endControl() },
         onActionDone: { menuOpen = false }
       )
 
       if controlling {
         LiveStageMenuRow(title: "Return to agent", systemImage: "arrow.uturn.backward") {
           model.endControl()
+          releaseServerToolHoldIfHeld(sessionId: chatSessionId, kind: "ios", laneId: laneId, using: syncService)
           menuOpen = false
         }
         .accessibilityIdentifier("AppleViewer.StopControl")
