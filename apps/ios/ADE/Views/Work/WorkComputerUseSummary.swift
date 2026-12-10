@@ -52,6 +52,10 @@ struct WorkComputerUseAction: Identifiable, Hashable {
   var deviceOS: String?
   /// Which lane screen the command named: "mac" (`ade mac-desktop`), "windows", or nil for `ade screen`.
   var screenProduct: String? = nil
+  /// The computer a global `--machine` named, before or after the domain.
+  /// The action ran on that machine's screen, so its label replaces
+  /// "the lane screen" (desktop `ComputerUseActionSummary.machine`).
+  var machine: String? = nil
   let outcome: WorkComputerUseOutcome
   let reason: String?
   let prNumber: Int?
@@ -147,6 +151,9 @@ struct CUInvocation {
   let domain: String
   /// The domain word as typed: `mac-desktop`, `windows-desktop`, `screen`, …
   var alias: String = ""
+  /// The computer a global `--machine` named, before or after the domain
+  /// (desktop `ParsedInvocation.machine`).
+  var machine: String? = nil
   var words: [String]
   var positionals: [String]
   var flags: [String: String?]
@@ -364,20 +371,34 @@ private func cuParseInvocation(_ tokens: [String], aliasVars: Set<String>) -> CU
   }
   guard index < tokens.count, cuIsAdeExecutable(tokens[index], aliasVars: aliasVars) else { return .none }
   index += 1
+  // Global options before the domain. `--machine` names the computer the
+  // action ran on, so it must survive into the summary.
+  var machine: String? = nil
   while index < tokens.count, tokens[index].hasPrefix("-") {
     let flag = tokens[index]
     index += 1
-    if !flag.contains("="), index < tokens.count, !tokens[index].hasPrefix("-") {
+    if let eq = flag.firstIndex(of: "="), eq != flag.startIndex {
+      if String(flag[..<eq]) == "--machine" {
+        let value = String(flag[flag.index(after: eq)...])
+        machine = value.isEmpty ? nil : value
+      }
+      continue
+    }
+    if index < tokens.count, !tokens[index].hasPrefix("-") {
       let next = tokens[index]
       let takesValue = cuGlobalValueFlags.contains(flag)
         || (flag == "--socket" && cuDomainAliases[next.lowercased()] == nil)
-      if takesValue { index += 1 }
+      if takesValue {
+        if flag == "--machine" { machine = next }
+        index += 1
+      }
     }
   }
   guard index < tokens.count, let domain = cuDomainAliases[tokens[index].lowercased()] else { return .none }
   index += 1
   var invocation = CUInvocation(domain: domain, words: [], positionals: [], flags: [:])
   invocation.alias = tokens[index - 1].lowercased()
+  invocation.machine = machine
   while index < tokens.count {
     let token = tokens[index]
     index += 1
@@ -407,6 +428,8 @@ private func cuParseInvocation(_ tokens: [String], aliasVars: Set<String>) -> CU
     }
     invocation.positionals.append(token)
   }
+  // `--machine` after the domain landed in the flags; the global one wins.
+  if invocation.machine == nil { invocation.machine = invocation.flag("--machine") }
   return .invocation(invocation)
 }
 
@@ -970,6 +993,7 @@ private func cuBuildSummary(invocations: [CUInvocation], output: String, status:
     deviceOS: device.os,
     screenProduct: invocation.alias.hasPrefix("windows") ? "windows"
       : (invocation.alias.hasPrefix("mac") || invocation.alias.hasPrefix("desk")) ? "mac" : nil,
+    machine: invocation.machine,
     outcome: outcome,
     reason: reason.flatMap { $0.isEmpty ? nil : cuClip($0, 240) },
     prNumber: prNumber,

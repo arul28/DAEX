@@ -128,10 +128,14 @@ export function computerUseSurfaceLabel(summary: ComputerUseActionSummary): {
 } {
   switch (summary.surface) {
     case "lane_screen":
+      // A global `--machine` names the computer the action ran on: "on launch
+      // ad filming mac", not "on the lane screen".
       return {
-        label: summary.screenProduct === "windows"
-          ? "Windows Desktop"
-          : summary.screenProduct === "mac" ? "Mac Desktop" : "the lane screen",
+        label: summary.machine
+          ? summary.machine
+          : summary.screenProduct === "windows"
+            ? "Windows Desktop"
+            : summary.screenProduct === "mac" ? "Mac Desktop" : "the lane screen",
         glyph: "screen",
         warning: false,
       };
