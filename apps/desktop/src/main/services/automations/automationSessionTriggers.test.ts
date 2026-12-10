@@ -997,12 +997,13 @@ describe("agent-session run budget", () => {
     try {
       const first = await service.triggerManually({ id: rule.id });
       const firstDetail = await service.getRunDetail({ runId: first.id });
-      expect(first.status).toBe("succeeded");
-      expect(firstDetail?.actions[0]?.status).toBe("skipped");
+      // Nothing ran: the run says so, and does not read as done.
+      expect(first.status).toBe("failed");
+      expect(firstDetail?.actions[0]?.status).toBe("failed");
       expect(projectConfig.listLocalIds()).toContain(rule.id);
 
       const second = await service.triggerManually({ id: rule.id });
-      expect(second.status).toBe("succeeded");
+      expect(second.status).toBe("failed");
       expect(startCrossMachineHandoff).toHaveBeenCalledTimes(2);
     } finally {
       service.dispose();
@@ -1053,8 +1054,8 @@ describe("agent-session run budget", () => {
     try {
       const run = await service.triggerManually({ id: rule.id });
       const detail = await service.getRunDetail({ runId: run.id });
-      expect(run.status).toBe("succeeded");
-      expect(detail?.actions.map((action) => action.status)).toEqual(["succeeded", "skipped"]);
+      expect(run.status).toBe("failed");
+      expect(detail?.actions.map((action) => action.status)).toEqual(["succeeded", "failed"]);
       expect(sendNotification).toHaveBeenCalledTimes(1);
       expect(projectConfig.listLocalIds()).not.toContain(rule.id);
     } finally {

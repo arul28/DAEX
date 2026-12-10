@@ -335,8 +335,8 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
 
 - **Settings › DAEX Cloud** (`CloudDashboard.tsx`): credits and computers against
   the plan, disk, 80/95% and out-of-credits banners, computers due for deletion,
-  every lane (city or list) with What uses the disk / Change size / Keep the lane
-  and free its computer / Delete, plans and billing (Stripe portal), sizes,
+  every lane (city or list) with What uses the disk / Change size / Grow disk /
+  Keep the lane and free its computer / Delete, plans and billing (Stripe portal), sizes,
   invites, sign-ins, agent limits, Free up space, saved lane work. Disk and
   "work not on GitHub" come from each computer's idle report, so the dashboard
   wakes nothing.
@@ -354,12 +354,30 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   at its computer limit, or the disk is full.
 - **A cloud lane's chat, CLI session or shell**: one cloud button in the
   header (`CloudLaneHeaderButton.tsx`) showing asleep/waking/awake, with the
-  status menu, Wake, Keep, Change size, Sleep and Delete lane. It is account
+  status menu, Wake, Keep, Change size, Grow disk, Sleep and Delete lane. It is account
   level, so it works from any machine. A CLI or shell header mounts it through
   `SessionCloudLaneButton`, scoped to the Work row's pin so Wake connects the
   session's machine. The phone's chat header and terminal screen show
-  `CloudLaneHeaderStateButton` and its status sheet
-  (`CloudLaneStatusSheet.swift`, wording in `CloudLaneStatusModel.swift`).
+  `CloudLaneHeaderStateButton.swift` (a glass "Linux · Awake" pill on a wide
+  header, the round mark on a narrow one) and its status sheet
+  (`CloudLaneStatusSheet.swift`, wording in `CloudLaneStatusModel.swift`,
+  shared rows and state cards in `CloudLaneStatusRows.swift`). The sheet and
+  the phone's computer page (`CloudMachineFacts.swift`) draw the same Dusk
+  machine card as desktop: the hero, an equal dock (Linux: Resize, Grow disk,
+  Sleep or Wake; a Mac: View screen, Stop or Start), the meters, the cost
+  tiles (Rate now, This run, Credits left), what uses the disk with Clear,
+  and the inspector. The views are in `CloudMachineCard.swift`; the numbers,
+  words and the one status poll (every 12 s, only while a card is open, the
+  app is in front and the computer is on) are in `CloudMachineTelemetry.swift`.
+  Clear caches and Free computer run through `CloudComputerActions.swift`
+  (one action per computer across both screens). On every client a Linux
+  card's hero badge is the classic full-colour Tux (`CloudOsBadge.tsx`,
+  `CloudTuxBadge`); below 20 px/pt, as in the header pill, it is the
+  one-colour Linux mark. A Mac's View screen
+  (`CloudMacScreenSheet.swift`) is watch-only; taking control stays in the
+  lane's Tools viewer, which holds the control lease. Grow disk on the phone
+  offers whole disk steps up to the size's maximum and runs the server's
+  disk-grow save, so running turns continue.
 - **CLI**: `daex cloud` (`daex help cloud`), `daex chat create --machine cloud`.
 - **Phone**: the `cloud.read` / `cloud.write` sync commands.
 - `BringYourOwnCloudCard.tsx` is layout only behind
@@ -646,16 +664,36 @@ a private index) is saved as a `git bundle` (exact restore) and a binary patch
 
 ### Disk grows
 
-A disk only grows (`resize` with `disk`): by itself near full while idle
-(`cloudDiskGrow.ts`), from the Android pane (a first emulator needs ~7.2 GB;
-`androidDiskGuard.ts`), or by an agent (`daex cloud resize --free <GB>`,
-`cloud.grow_disk`, fit by `cloudDiskGrowFit`). Inside the size's maximum it needs
-no card; past it the server refuses (`tier_limit`). Disks grow in 4 GB steps
-from a 4 GB start, so a maximum off that ladder (Large's 50 GB) tops out at the
-last whole step (48): a `--disk` at or under the maximum stops there and says
-why, while a `--free` that needs more than it is refused. The grow restarts the
-computer at idle; chats continue after it (cause `disk_grow`). Chat cards come
-from `shared/cloudDiskGrowCard.ts`.
+A disk only grows (`resize` with `disk`): automatically when near full (`>= 80%`
+used or warning/urgent disk pressure in `cloudDiskGrow.ts`), from the Android pane
+(a first emulator needs ~7.2 GB; `androidDiskGuard.ts`), by an agent
+(`daex cloud resize --free <GB>`, `cloud.grow_disk`, fit by `cloudDiskGrowFit`),
+or manually via same-size disk growth (`CloudTierChangeDialog` / `CloudTierChangeCard`
+with `initialMode="disk"`, iOS `CloudServerClient.growDisk`). Before triggering a disruptive
+restart-grow, `cloudDiskGrow.ts` proactively prunes safe package/build caches
+(`.npm/_cacache`, `.cache`, pnpm/bun/yarn/gradle/cargo caches, Docker
+build cache; skipped during active setups/installs, 30-minute cooldown) and skips
+the restart if headroom returns to normal. A 128 KB emergency reserve file
+(`$ADE_HOME/cloud/disk-grow-reserve.bin`) is freed on `ENOSPC` so `writeState()`
+never deadlocks on a 100%-full disk. At `exhausted` pressure (`<= 5%` free),
+`cloudKeepAwake.ts` grows even while auto-resumable chat turns (`chat`, `agent_cli`,
+`in_use`, `chat_messages`) are active—still holding back for un-resumable work
+(`terminal`, `setup`, `move`, `copy`, `waitingOnPerson`)—and chats auto-resume
+after the restart (cause `disk_grow`). Inside the size's maximum it needs no card;
+past it the server refuses (`tier_limit`). Disks grow in 4 GB steps from a 4 GB
+start, so a maximum off that ladder (Large's 50 GB) tops out at the last whole
+step (48): a `--disk` at or under the maximum stops there and says why, while a
+`--free` that needs more than it is refused. Chat cards come from
+`shared/cloudDiskGrowCard.ts`.
+
+A person grows one by hand with **Grow disk**: the chat header's menu, Manage
+lane's Computer tab, and the dashboard's lane menu and What uses the disk view.
+It opens the size dialog with `initialMode: "disk"` (`CloudTierChangeDialog`): the disk
+at the size it has, in the steps `tierChangeDiskChoices` allows, sent as
+`changeCloudLaneTier` with the same `sizeId` and `diskGb`. It shows only for a
+Linux computer the server lets grow (`disk_grow`; a Mac's drive can't), never
+while a change runs or the computer is failed, deleting or out of reach. At the
+size's maximum it points to a bigger size instead.
 
 ### Sponsored cards and the Index (Free, behind a switch)
 
@@ -2268,12 +2306,22 @@ provider's health and the newest disk measure.
 One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
 
 - **Busy**: a running turn or command, a working agent CLI, setup, a launch, a
-  clone, a move or copy, holds in `$ADE_HOME/cloud/holds/*.json`, someone
-  watching a tool (`noteWatching`, from the desktop, the web or the phone), remote work still running
+  clone, a move or copy, holds in `$ADE_HOME/cloud/holds/*.json`, active user
+  interaction inside a live interactive stream (`workTools.noteWatching` with
+  `tool` in `desktop`, `mac-desktop`, `windows-desktop`, `android`,
+  `app-control`, `browser` on localhost, or `ios` on a Mac — never `files`,
+  `git`, `terminal`, or `side-chat`, and never passive hover/open panes; clients
+  stop pinging after 150 s of no real interaction), remote work still running
   after 10 s (`cloudRemoteWorkHold.ts`), and a live terminal a chat watches
   (`daex terminal watch`, reason `terminal_watch`), at its prompt or silent,
   for the watch's own lifetime (2 hours by default, 24 at most). A disk grow
-  or update waits for a watched terminal as for a running command.
+  or update waits for a watched terminal as for a running command. On macOS
+  DAEX Cloud Macs, `procForeground.ts` parses `/bin/ps` (`tpgid`/`pgid` and
+  child processes) so idle shells at their prompt report `atPrompt: true`
+  instead of staying busy for 60 minutes. Consecutive `readBusy()` errors are
+  capped at 3 (`CLOUD_READ_BUSY_MAX_CONSECUTIVE_ERRORS`) and unreadable Cloud
+  iPhone checks are capped at 5 minutes (`awakeUnreadableSince`) so broken
+  readers cannot hold a computer billing indefinitely.
 - **Idle**: a shell or agent CLI at its prompt, a chat waiting on approval, and
   anything silent for 60 minutes. On a Mac, whose stop ends the session and a
   live approval card with it, a chat waiting on the person holds the Mac up
@@ -2294,14 +2342,18 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   prompts, so an Auto or full-auto chat's one runs at that level too unless the
   command names a mode (`withCallerAccess`). A mode the CTO names in `spawnChat`
   goes as the word and the provider's own fields together.
-- **Typing** in a cloud chat sends `chat.warmupModel` (`sdkOnly`) at most every
-  30 s (`CLOUD_TYPING_PING_MS`); it keeps an awake computer awake (within 20
-  minutes of real work, `CLOUD_TYPING_KEEPS_AWAKE_MS`) but never wakes one.
-  `cloudRemoteUseKind` is the one rule for what counts as use.
+- **Typing** in a live cloud chat sends `chat.warmupModel` (`sdkOnly`) at most
+  every 30 s (`CLOUD_TYPING_PING_MS`); it keeps an already-awake computer awake
+  for at most 5 minutes past the last real work (`CLOUD_TYPING_KEEPS_AWAKE_MS`)
+  and **never** wakes a sleeping computer. `cloudRemoteUseKind` derives
+  work-counting calls from the single wake policy (`actionWakesCloudComputer`).
 - Three minutes after the last work the brain calls
   `POST /cloud/instances/:id/idle` (with its backup report id); the provider's
   5-minute timer is the backstop. DAEX's own background writes
-  (`isBackgroundAdeWrite`) never wake or keep awake.
+  (`isBackgroundAdeWrite`) and non-waking actions (`actionWakesCloudComputer(...) === null`)
+  never wake or keep awake. No-op internal holds (`holdCloudWork` on empty
+  message drains, read-only `pushCloudWork({ check: true })`, and cleanup saves)
+  pass `noteUse: false` so they do not reset the idle sleep clock.
 - The server answers that ask `409 computer_busy` while a person just started
   something for the computer (`idleSleep.ts`): a launch for it under way, a
   chat message queued for it, or a wake or use in the last minute. Only rows
@@ -2376,11 +2428,19 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
 - **Saved rows give way to live rows** once the computer answers
   (`reconcileAgentChatSavedCopies` in `shared/chatHistoryMerge.ts`).
 - **Waking**: a send wakes it (15–30 s); the pane shows "Waking the computer…";
-  `user_message.sentAt` keeps when Enter was pressed. Tool panels wake on a
-  click (`CloudToolGate`). Every wake for use logs `remote.cloud_woken_for_use`.
-- **While resting**, saved rows carry the chat's settings and lane color; thread
-  comments and pasted files stay on the
-  device (`heldChatAttachments.ts`) until a send carries them.
+  `user_message.sentAt` keeps when Enter was pressed. Work tool panels
+  (`CloudToolGate`) **never** auto-wake on tab click: they show the saved Git
+  summary/changed files, saved terminal/CLI output, and saved backups with one
+  explicit Wake/Start button. Every wake passes through a typed chokepoint with
+  a `CloudWakeReason` (`user_button`, `user_message`, `user_command`,
+  `agent_work`) and logs `remote.cloud_woken_for_use` (desktop) or
+  `ADE_SYNC_TRACE cloud_wake` (iOS).
+- **While resting**, saved rows carry the chat's settings and lane color; model,
+  reasoning, fast-mode, Daybreak, Cursor tier, and auto-continue picks ride the
+  next queued send without waking; thread comments and pasted/attached files
+  stay staged on the device (`heldChatAttachments.ts`) whenever a remote chat is
+  resting or disconnected until a send carries them (avoiding both unintended
+  wakes and 30 s temp-attachment RPC hangs).
 - **The @ menu reads the same asleep as awake.** The rest save asks each project
   for its mention rows but machines (`listMentionSnapshotRows`) and each lane's
   file and folder names (`listQuickOpenPaths`, ignored files left out), builds
@@ -2395,8 +2455,11 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   With no copy yet, the menu shows the saved chats, lanes and open PRs from the
   Work slice (`chatMentionClientRows.ts`; the phone has no PRs or files). A
   deleted computer's chat lists no files.
-- **Still wakes before a send**: a permission/mode change, saving or scheduling a
-  draft, dismissing a question card, a screenshot added from a tool.
+- **Deleting a resting cloud lane** checks the account's resting backups first
+  without waking. If a resting Linux computer has no saved backup record,
+  `cloudLaneLife.workState` returns `canWakeToCheck: true` instead of
+  auto-waking, and the dialog offers explicit **Wake & check** alongside
+  **Delete anyway**.
 - **Per-account client state** (`state/accountScopedStorage.ts`): cached lane
   index, kept lanes and access state are dropped on sign-out or account change.
 - **Saved chats** carry `computer: exists | deleted` (with reason) or `null` (a
@@ -2406,7 +2469,21 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
 
 - **Disk guard** follows the computer's own disk
   (`diskPressureThresholdsForSize`): turns stop at 5% free, heavy jobs at 10%,
-  warning at 15%. The disk grows 4 GB at 85% while idle (one grow at a time).
+  warning at 15%. At 80% used (or warning/urgent pressure) `cloudDiskGrow.ts`
+  first prunes safe package/build caches (blocked during active setups/terminals)
+  and, if still near full, grows the disk in 4 GB steps (one grow at a time;
+  at `exhausted` pressure ≤5% free, grows even while auto-resumable chats are
+  active, freeing a 128 KB reserve on `ENOSPC` so state persistence never
+  deadlocks).
+- **Linux cloud memory protection** (`infra/ade-cloud/template/ade-entrypoint.sh`):
+  every Agent 37 Linux cloud computer configures a compressed zram swap device
+  at boot (`50%` of `MemTotal`, `zstd`/`lz4`, zero persistent disk used,
+  best-effort in containers without `/dev/zram0`) and exports a default
+  RAM-scaled `NODE_OPTIONS="--max-old-space-size=<safeMb>"` (reserving ~2 GB
+  for the brain/OS/CLI when `--max-old-space-size` is not already set). DAEX's
+  own `typecheck` / `lint` / `lint:ci` scripts launch via
+  `scripts/run-node-sized.mjs` (dynamic heap cap from `os.totalmem()`), and
+  `apps/desktop/scripts/lint-ratchet.mjs` scales worker count to available RAM.
 - **A Mac's drive** is a fixed 20 GB and never grows. Its refusal says how to
   make room (caches and build output a build makes again; a shell on the lane
   still works). The agent's prompt names the drive, `df -h ~/drive` and what is
@@ -2515,31 +2592,131 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   watch (`daex prs watch`, `daex prs ship`; `PUT /cloud/instances/:id/pr-wakes`,
   one row per PR, at most 20, with the head, last change and whether CI still
   runs). The server polls them with ETags (`prWakes.ts`) and wakes the
-  computer on news. The whole list goes at every rest, and `[]` once when
-  none are left. If the computer cannot read a project's watches, it sends
-  nothing, and the server keeps its last list. `serverWatched: false` (no
-  GitHub App sign-in), an older server, a failed send or a failed read leaves
-  the computer to wake itself (`cloudRestWake.ts`). On Linux, the sleep goes
-  with a timed wake 3 minutes after the rest while CI runs, and 10 minutes
-  after it otherwise. On a Mac, the wake is always 30 minutes after the rest,
-  because each wake starts a new Mac session. A watch with a repository the
-  server would refuse is left out of the list; a head that is no commit id
-  goes as none.
-- **Event wakes**: the computer lists topics (`PUT
-  /cloud/instances/:id/event-wakes`: a Linear organization it is connected to, a
-  Linear agent account, the account's webhooks); the relay reports events
-  (`POST /cloud/internal/event-wake`) and the server wakes listeners at most once
-  in 5 minutes.
+  computer only on real GitHub news; unreadable/rate-limited PRs back off hourly
+  without waking (`markUnreadable`). Blind self-wake PR polling and offline-laptop
+  outbox polling (`prWatchRestWakeAfterMs`, `outboxRestWakeAfterMs` in
+  `cloudRestWake.ts`) are disabled (`null`) so computers never wake on a timer
+  just to poll. The whole list goes at every rest, and `[]` once when none are
+  left. A watch with a repository the server would refuse is left out of the
+  list; a head that is no commit id goes as none.
+- **Event wakes**: at rest the computer registers only topics backed by enabled
+  local (`enabled !== false && runsHere !== false`) routines (`PUT
+  /cloud/instances/:id/event-wakes`): `linear-org:<id>` with per-trigger
+  `RoutineEventFilter[]` (linked Linear lanes alone never subscribe),
+  `linear-account:<user>` only when an enabled local `linear.agent_*` rule
+  exists, and `hooks-account:<user>` only when an enabled local `webhook` rule
+  uses a relay-registered `hook_id`, with its per-hook `RoutineEventFilter[]`.
+  The relay truncates facts instead of dropping them (`factsBody` in
+  `cloudEventWakes.ts`), and the server fails closed (`eventWakes.ts`) on missing
+  facts, filter errors, or exhausted daily filter checks whenever a listener
+  declared filters; listeners wake at most once in 5 minutes.
 - **A subagent's report**: a child whose parent chat is on a sleeping cloud
   computer (Linux or Mac) starts that computer and delivers the report once it
-  is up (`deliverWake`, `agentMachineBridge.ts`). An offline machine that is
-  no cloud computer, or a start the account refuses, leaves the report in the
+  is up (`deliverWake`, `agentMachineBridge.ts`), **excluding** quiet peer
+  completions (`spawnKind !== "subagent"`), `routeQuietly: true`, and
+  `notice === "awaiting_user"` (enforced on both client bridge and account
+  server `chatMessages.ts` `parseRemoteWake`). An offline machine that is no
+  cloud computer, or a start the account refuses, leaves the report in the
   outbox to try again. The outbox delivers to each machine in order, and to
-  different machines at the same time: a Mac that takes minutes to start
-  delays only the reports for that Mac (`crossScopeChats.ts`). `daex chat send` and `daex chat message` to a chat on a
-  sleeping cloud computer wake it the same way; a read does not.
+  different machines at the same time: a Mac that takes minutes to start delays
+  only the reports for that Mac (`crossScopeChats.ts`). `daex chat send` and
+  `daex chat message` to a chat on a sleeping cloud computer wake it the same
+  way; a read does not.
 
 Both are use: they bill credits and restart the idle-cleanup clock.
+
+## Wake, connect, and keep-awake rule & inventory
+
+### The rule
+
+A DAEX Cloud computer (Linux or Mac) wakes **only** for:
+
+1. A message or command someone sends to it (`user_message` / `user_command`),
+2. An explicit **Wake** / **Start** / **Try again** button press (`user_button`),
+3. Work an agent actually runs there (`agent_work`: a turn, an enabled local scheduled/event run, or a waking subagent report).
+
+Opening, browsing, focusing, reading chats, opening a project, tapping Hub/Activity/Work cards, opening Work tool tabs, typing/attaching before Send, closing tabs, or foregrounding an app **never** wakes a sleeping cloud computer. Resting surfaces show saved account copies (transcripts, Git summaries, terminal/CLI copies, backups) with one explicit Wake action. Keep-awake holds follow the same rule.
+
+### Structural guards
+
+- **Typed wake reason chokepoint:** Desktop main (`apps/desktop/src/shared/adeCloud/wakeReason.ts`, `cloudWakeHook.ts`, `remoteConnectionService.ts`) and iOS (`CloudWakeReason` + `SyncService.wakeCloudComputer` in `apps/ios/ADE/Services/SyncService+Cloud.swift`) require an explicit `CloudWakeReason` on every wake and log it.
+- **Single action wake policy:** `actionWakesCloudComputer(domain, action)` in `apps/desktop/src/shared/adeActionAccess.ts` classifies every runtime action (`null` for all reads and non-waking UI/focus/watch/settle/cleanup writes, `"user_message"` / `"user_command"` for real sends/commands). Shared by Desktop Main (`remoteConnectionService.ts`, `runtimeBridge.ts`) and Brain (`cloudKeepAwake.ts`).
+- **Opt-in connect/exec defaults:** iOS `MachineFleet.connect(..., wake: Bool = false)` and `SyncService.switchFocusKeepingPrevious(..., wakeReason: CloudWakeReason? = nil)` default to no-wake; account server `POST /cloud/instances/:id/exec` honors `onlyIfRunning: true` (re-checks live provider state and returns `409 computer_asleep` without waking); Desktop `followLane` defaults `connect: false` and `startAutoconnect` / `resume()` park resting cloud boxes without dialing.
+
+### Complete path inventory
+
+#### Account Directory Server & Webhook Relay
+
+| Path (`file:line`) | Trigger | Status & rationale |
+|---|---|---|
+| `apps/account-directory/src/cloud/routes.ts` (`handleExec`, `linuxTimedWakeCheck`) | `POST /cloud/instances/:id/exec` | **Fixed:** supports `onlyIfRunning: true` (live provider check; 409 `computer_asleep` without waking); `GET /sign-ins/:jobId` skips `idleUseRefusal`. |
+| `apps/account-directory/src/cloud/signIns.ts` (`handleGetSignIn`, `handleStartSignIn`) | Polling `GET /sign-ins/:jobId` vs `POST /sign-ins` | **Fixed:** `GET` poll never wakes sleeping/stopped boxes; `POST` explicitly starts (kept: `user_command`). |
+| `apps/account-directory/src/cloudWake.ts` (`runCloudWakes`), `apps/account-directory/src/index.ts` | Cron due timed wakes (`cloud_wakes`) | **Fixed:** Linux timed wakes skip already-running boxes and enforce `linuxTimedWakeCheck` (block, credits, awake cap, delete claim); legitimate scheduled runs kept (`agent_work`). |
+| `apps/account-directory/src/cloud/cron.ts` (`stopAll`) | Cron idle/plan sweep calling `PREPARE_STOP_COMMAND` | **Fixed:** re-checks live `provider.getInstance()` before `exec` so resting boxes are never woken to stop. |
+| `apps/account-directory/src/cloud/updates.ts` (`failUpdate`, `strandedWake`) | Update failure/rollback & stranded wake recovery | **Fixed:** `failUpdate` skips `updateInstance` on resting boxes; `strandedWake` checks block, hours/credits, and awake cap. |
+| `apps/account-directory/src/cloud/copies.ts`, `apps/account-directory/src/cloud/moves.ts` | Cleanup hold/pause removal on copy/move source | **Fixed:** `tryExecIfRunning` checks live provider status before `exec` so sleeping sources never wake. |
+| `apps/account-directory/src/cloud/prWakes.ts` (`markUnreadable`, ETag poll) | GitHub PR watch polling | **Fixed:** `markUnreadable` backs off hourly without calling `wakeOnce`; real GitHub changes kept (`agent_work`). |
+| `apps/account-directory/src/cloud/chatMessages.ts` (`parseRemoteWake`, `POST /messages`) | Queued chat sends & `/messages/wake` subagent/scout replies | **Fixed:** `parseRemoteWake` rejects `spawnKind !== "subagent"`, `routeQuietly: true`, and `notice === "awaiting_user"`. Real user sends (`user_message`) and waking subagent replies (`agent_work`) kept. |
+| `apps/account-directory/src/cloud/eventWakes.ts`, `apps/webhook-relay/src/cloudEventWakes.ts` | Linear & custom webhook event wakes | **Fixed:** `factsBody` truncates (`slice(0, MAX_FACTS)`) instead of fail-open `undefined`; `eventWakes.ts` fails closed on missing facts/errors/exhausted daily checks when filters are registered. Matching enabled local routines kept (`agent_work`). |
+
+#### Brain / CLI & Watchdog
+
+| Path (`file:line`) | Trigger | Status & rationale |
+|---|---|---|
+| `apps/ade-cli/src/multiProjectRpcServer.ts` (`scheduledWakeTimesOf`) | Reading next scheduled wake time | **Fixed:** ignores disabled (`enabled === false`) and foreign-homed (`runsHere === false`) cron rules. Enabled local schedules kept (`agent_work`). |
+| `apps/ade-cli/src/services/power/cloudRestWake.ts` (`prWatchRestWakeAfterMs`, `outboxRestWakeAfterMs`) | Resting self-wake timers for PR watches & offline-laptop outbox | **Fixed:** both return `null` (rely on server-side ETag PR watches; no blind polling wakes). |
+| `apps/ade-cli/src/services/cloudChats/cloudRestSave.ts` (`eventWakeSubscriptions`) | Rest-save event-wake topic registration | **Fixed:** subscribes only for enabled local (`runsHere !== false`) Linear/webhook rules with `RoutineEventFilter[]` (linked Linear lanes alone no longer subscribe; `linear-account:` only when enabled local `linear.agent_*` exists). |
+| `apps/ade-cli/src/services/power/cloudKeepAwake.ts` | Idle sleep & keep-awake holds | **Fixed:** typing cap 20 min → 5 min; unsent schedule window 10 min; `noteWatching` restricted to `LIVE_INTERACTIVE_WATCH_TOOLS` (and `ios` only on `darwin`); `bots.call` excludes non-waking methods; `readBusy` failures capped at 3; `cloudRemoteUseKind` unified on `actionWakesCloudComputer`. |
+| `apps/ade-cli/src/cli.ts`, `cloudChatMessageQueue.ts`, `cloudComputerRest.ts` | `holdCloudWork` around empty drains, check-only push, cleanup saves | **Fixed:** supports `noteUse: false` / predicate so empty drains and read-only checks do not reset the idle clock. |
+| `apps/ade-cli/src/services/account/agentMachineBridge.ts`, `cliMachineTargeting.ts` | Cross-machine `deliverWake` & CLI `--machine` wake check | **Fixed:** `deliverWake` excludes `notice === "awaiting_user"`; `commandStartsComputer` fails closed on catch. Waking CLI sends/commands kept (`user_command`/`agent_work`). |
+| `apps/ade-cli/src/services/runtime/brainLoopWatchdogWorker.ts`, `brainLoopWatchdog.ts` | Post-sleep thaw watchdog false SIGKILL | **Fixed:** preserves full 90 s post-wake grace across early heartbeats, normalizes tick CPU by `cpuCount`, and lowers `sleepGapFloorMs` to detect shorter VM freezes. |
+| `apps/desktop/src/main/services/pty/procForeground.ts` (`parseDarwinPsOutput`, `readDarwinPtyForeground`) | Busy shell detection on DAEX Cloud Macs | **Fixed:** parses macOS `/bin/ps` so idle Mac shells at prompt report `atPrompt: true` instead of staying busy for 60 min. |
+| `apps/desktop/src/main/services/adeCloud/cloudPhoneService.ts` (`keepsComputerAwake`) | Unreadable Cloud iPhone status holding computer awake | **Fixed:** caps unreadable grace at 5 minutes (`awakeUnreadableSince`). Live phones kept while running (`agent_work`). |
+
+#### Desktop Main, Preload & Shared
+
+| Path (`file:line`) | Trigger | Status & rationale |
+|---|---|---|
+| `apps/desktop/src/shared/adeCloud/wakeReason.ts`, `shared/adeActionAccess.ts` | Single wake reason type & `actionWakesCloudComputer` table | **Added guard:** excludes all reads and UI/focus/watch/settle/cleanup/stop writes from waking. |
+| `apps/desktop/src/main/services/adeCloud/cloudPendingCreates.ts` | Startup pending-create metadata check | **Fixed:** skips `exec` when status `!== "running"` and passes `onlyIfRunning: true`. |
+| `apps/desktop/src/main/services/adeCloud/cloudLaneLife.ts`, `cloudLaneAccount.ts`, `registerCloudLaneLifeIpc.ts` | Delete-lane `workState` check, `clearGrowNote`, `saveChats` | **Fixed:** resting Linux box without saved backups returns `canWakeToCheck: true` instead of auto-waking (wakes only when `wake: true`); `clearGrowNote` & `saveChats` pass `onlyIfRunning: true`. |
+| `apps/desktop/src/main/services/adeCloud/cloudLaneLaunchService.ts`, `cloudLaneLaunchSteps.ts` | App-startup `resume()` of cloud launches | **Fixed:** calls `connect(..., { background: true })` so startup never wakes sleeping computers. |
+| `apps/desktop/src/main/services/adeCloud/cloudLaneFollow.ts` | `followLane` subscription | **Fixed:** defaults `connect: false`. |
+| `apps/desktop/src/main/services/remoteRuntime/remoteConnectionService.ts`, `remoteCloudAsleepChecks.ts` | `startAutoconnect`, `callAction`, `assertImplicitReconnectAllowed`, `waitOutCloudFreeze` | **Fixed:** `stillAsleep` fails safe; `startAutoconnect` checks `asleepForUse` and marks resting before dialing; `callAction` gates on `actionWakesCloudComputer` with typed `reason`; `waitOutCloudFreeze` caps Linux waits at 45 s. |
+| `apps/desktop/src/main/services/ipc/runtimeBridge.ts`, `registerIpc.ts`, `remoteTargetGate.ts` | `trackPageFileWatch` (`file.stopWatching` on tab close), `projectAccountList`, event pumps | **Fixed:** `file.stopWatching` fires only when connected; resting targets park offline for event pumps; `projectAccountList` checks live connection. |
+| `apps/desktop/src/main/services/bots/botCallRouter.ts` | `bots.call` on resting cloud scouts | **Fixed:** `BOT_NON_WAKING_METHODS` never connect/pair/wake resting cloud scouts. Explicit scout sends/writes kept (`user_message`/`user_command`). |
+| `apps/desktop/src/main/services/adeCloud/cloudWakeHook.ts`, `cloudMachines.ts`, `registerCloudIpc.ts` | Explicit Wake / Start / Connect / Resize / Move / Clear caches | **Kept (`user_button` / `user_command`):** wired through required `CloudWakeReason`; `onlyIfRunning: true` added to non-waking `exec` calls. |
+
+#### Desktop Renderer & Web Client
+
+| Path (`file:line`) | Trigger | Status & rationale |
+|---|---|---|
+| `apps/desktop/src/renderer/components/terminals/cloudToolGate.tsx`, `apps/desktop/src/shared/adeCloud/accountCalls.ts` | Opening Files / Git / Terminal / Browser / Desktop / Emulators on sleeping cloud lane & `useStillWatching` | **Fixed:** removed auto-wake on tab click; renders saved Git summary + changed files (`accountCall: "gitSummary"` + `laneWork` + account-answered recent commits), filterable saved lane files (`mentionSnapshot`), saved terminal/CLI scrollback (`savedSessions`/`savedSession`), and lane backups + explicit Wake button; `useStillWatching` runs only for live interactive streams on real interaction events (`pointerdown`/`keydown`/`wheel`/`touchstart`/`input` — no hover) with a 150 s idle cutoff. |
+| `apps/desktop/src/renderer/lib/remoteWorkPins.ts` (`useRemoteWorkReach`) | Mounting a remote work view | **Fixed:** connects with `{ background: true }` so mounting never wakes. |
+| `apps/desktop/src/renderer/components/prs/LaneMentionChip.tsx` | Clicking a resting cloud lane mention chip | **Fixed:** navigates to `/lanes` without waking. |
+| `apps/desktop/src/renderer/state/cloudSavedChats.ts` | Pre-send `updateSession` / chat option toggles on resting cloud chats | **Fixed:** queues supported send settings (`modelId`, `presetId`, `reasoningEffort`, `fastMode`, `fastTier`, agent controls) with the next send and refuses unsupported options while resting instead of waking. |
+| `apps/desktop/src/renderer/components/chat/AgentChatComposer.tsx`, `chatAttachmentStaging.ts`, `AgentChatPane.tsx` | Pasting / attaching files on resting/offline remote cloud chats | **Fixed:** stages attachments on device whenever `machineRests || !online` and never falls through to `saveTempAttachment` (fixes both wake and 30 s paste hang). |
+| `apps/desktop/src/renderer/components/bots/botAgentChatApi.ts`, `BotSettings.tsx` | Scout chat reads & "Wake to change" button | **Fixed:** guards reads when `home.resting`; "Wake to change" calls explicit `noteCloudPersonStart` + `cloud.machineAction("wake")` + `machines.connect` (`user_button`) instead of read method `getState`. |
+| `apps/desktop/src/renderer/components/terminals/SessionBulkContextMenu.tsx`, `commandPaletteThreads.tsx` | Bulk/palette actions on saved resting cloud rows | **Fixed:** excludes `cloudSavedCopy` rows from wake-inducing Pin/Rename/Snooze (keeps account-side Settle/Unsettle). |
+| `apps/desktop/src/renderer/components/app/CloudIphoneSheet.tsx`, `apps/desktop/src/renderer/components/apple/CloudIphonePanel.tsx` | Stopping/viewing Cloud iPhone while computer rests | **Fixed:** uses shared `stopCloudPhone` (`isAccountAnsweredPin` + account-server `phoneAccountStop`) and skips `keepCloudPhoneOn` when resting. |
+| `apps/desktop/src/renderer/components/chat/chipActions.ts`, `ChatCodeBlockRun.tsx` | Browser tab chip & Run code block on sleeping chat | **Fixed:** skips `builtInBrowser.switchTab` while resting; shows Run confirmation dialog **before** calling `machine.wakeThen` (`user_command`). |
+| `apps/desktop/src/renderer/components/cloudLane/cloudLaneActions.ts`, `deleteCloudLane.tsx` | Deleting resting Linux lane without saved backups | **Fixed:** warns with explicit **Wake & check** + **Delete anyway** buttons instead of auto-waking. |
+| `apps/desktop/src/renderer/webclient/adapter/federated.ts`, `adapter/cloud.ts`, `adapter/cloudLaneLifeWeb.ts`, `ProjectWelcomePage.tsx`, `WebClientRoot.tsx` | Web project open, deep link, reload reconnect, tool watch idle, delete-lane wake check | **Fixed:** `openProject` builds fallback resting `adeCloudBinding` instead of silent wake; `WebClientRoot` detects resting cloud chats in links and skips resting cloud boxes on reload (`isRestingAdeCloudMachine`); `adapter/cloud.ts` forwards `wake: true` for explicit `workState` checks and tightens active window to 150 s; `cloudLaneLifeWeb.ts` passes `onlyIfRunning: true` to non-waking `exec` calls. |
+
+#### iOS App (`apps/ios/ADE/`)
+
+| Path (`file:line`) | Trigger | Status & rationale |
+|---|---|---|
+| `apps/ios/ADE/Services/SyncService+Cloud.swift` (`CloudWakeReason`, `wakeCloudComputer`, `isCloudMachineResting`), `SyncService.swift` | Single wake chokepoint & resting-cloud scope | **Added guard:** every wake requires `CloudWakeReason`; `openRestingCloudProjectScope` serves sleeping projects even without `accountIdByCardId`; resting focused cloud machine skips 30–40 s reconnect heartbeats. |
+| `apps/ios/ADE/Services/MachineFleet.swift` (`connect`, `wantedKeys`, `cloudServerChanged`) | Fleet connect & foreground reconcile/presence polling | **Fixed:** `connect(..., wake: false)` opt-in default; `wantedKeys` parks resting cloud boxes (stops dead relay dials, 30 s `/machines` polling, and fleet slot burn). |
+| `apps/ios/ADE/Services/SyncService.swift` (`switchFocusKeepingPrevious`, `openProject`, `openProjectAndWait`, `ensureAccountMachineForNavigation`) | Focus switch, project open, and link navigation | **Fixed:** `switchFocusKeepingPrevious` defaults `wakeReason = nil` (never wakes on focus/open); `ensureAccountMachineForNavigation` defaults `allowCloudWake = false` (no wake/prompt for sleeping cloud links; `ADEApp.swift` lock-screen Approve/Deny passes `allowCloudWake: true`). |
+| `apps/ios/ADE/Views/Hub/HubScreen.swift` (`openHubProject`, `onOpenFolder`, `openHubChat`) | Tapping Hub card, folder chip, or chat on sleeping cloud computer | **Fixed:** never falls through to `openFleetCopy` when `accountIdByCardId` is missing or focused machine left account; opens account or resting-cloud project scope instead. |
+| `apps/ios/ADE/Views/Work/WorkRootScreen+Actions.swift`, `Views/Duo/DuoWorkSplit.swift` | Tapping cached CLI/shell row on sleeping cloud computer | **Fixed:** opens read-only `CloudSessionCopyScreen` (loads saved output + explicit Wake button) instead of calling `openProjectAndWait`. |
+| `apps/ios/ADE/Services/SyncService+Bots.swift`, `Views/Bots/BotScreen.swift`, `BotSettingsScreen.swift`, `BotMemoryPage.swift` | Scout polling, archive/skill/prompt reads, Wake button | **Fixed:** `nonWakingBotCallMethods` never wake sleeping cloud scouts; `BotWakeLine` and `wakeForHeldMessage` call `wakeCloudComputer` explicitly; `BotMemoryPage.writable` gates on `home.live`. |
+| `apps/ios/ADE/Views/Activity/ActivityDrawerSheet.swift`, `App/DeepLinkRouter.swift`, `App/ContentView.swift`, `Views/Work/WorkSessionDestinationView.swift` | Tapping push notification, Activity row, or deep link for sleeping cloud chat/lane/PR | **Fixed:** opens saved copy / account resting scope / GitHub Direct PRs straight away with zero `MachineWakeCard` and zero wake. |
+| `apps/ios/ADE/Views/Components/StartOnPicker.swift`, `Views/Hub/ProjectLocationScreen.swift`, `Views/Settings/SettingsMachines.swift`, `WorkNewChatScreen.swift`, `WorkImportSessionScreen.swift` | Machine pickers & Settings saved hosts | **Fixed:** filters cloud computers out of `projectAddTargets`, `spareComputers`, and `savedReconnectHosts`; passes `wake: false` on lane-list reads. |
+| `apps/ios/ADE/Views/Work/LiveStageChrome.swift`, `SyncService+RemoteLanes.swift`, `AppControlLiveView.swift`, `AppleDeviceViewer.swift`, `AndroidDeviceViewer.swift`, `MacDesktopViewer.swift` | Live stream keep-awake (`workTools.noteWatching`) | **Fixed:** passes explicit `tool` name (`app-control`, `ios`, `android`, `mac-desktop`) and tightens touch idle cutoff from 180 s → 150 s. |
+| `WorkCloudMachine.swift`, `WorkCloudAtRest.swift`, `CloudLaneAtRest.swift`, `LaneMoveBackend.swift`, `SyncService+CtoHome.swift`, `HubComposerDrawer.swift`, `SyncService+ChatLaunch.swift`, `SyncService+CloudLaneRoute.swift`, `AccountCloudLaunches.swift`, `CloudPaneSheet.swift` | Explicit Wake / Start / Send / Move / Resize / Clear caches / Free buttons | **Kept (`user_button` / `user_message`):** routed through `wakeCloudComputer` / typed `CloudWakeReason` with consistent `cloudNotePersonStart`. |
 
 ## Per-repo warm snapshots
 

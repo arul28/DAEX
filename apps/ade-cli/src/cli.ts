@@ -32951,7 +32951,6 @@ async function runServe(
       readMachineRuntimeActivitySummary,
       readMachineBusyFacts,
       readMachineNextScheduledWakeAt,
-      readMachineActivePrWatches,
       readMachineUpdateImpact,
       rearmMachineTimersAfterWake,
     },
@@ -33624,6 +33623,21 @@ async function runServe(
         path: os.homedir(),
         // The storage guard's refusal reads what it writes there (`cloudDiskGuardOptions` in bootstrap).
         adeHome: layout.adeDir,
+        // Safe package/build cache cleanup before requesting a restart-grow (Linux only).
+        clearCaches: isAdeCloudMac()
+          ? undefined
+          : async () => {
+              const { clearCloudDiskCaches, cloudDiskReporter } = await import("../../desktop/src/main/services/adeCloud/cloudDiskUsage");
+              const result = await clearCloudDiskCaches();
+              if (result.freedGb > 0) {
+                void cloudDiskReporter()?.reportNow().catch((error: unknown) => {
+                  headlessProjectLogger.warn("cloud.disk_report_after_clear_failed", {
+                    error: error instanceof Error ? error.message : String(error),
+                  });
+                });
+              }
+              return result;
+            },
         logger: headlessProjectLogger,
       })
     : null;
@@ -34167,7 +34181,6 @@ async function runServe(
   const syncTunnelModule = cloudKeepAwakeModule && readCloudBusy ? await import("./services/sync/syncTunnelClientService") : null;
   // Whether the last rest save's PR wake step left the PRs to the server (`cloudRestSave.ts`); false before it, or while a save runs.
   let cloudPrWakesServerWatched = false;
-  const cloudRestWakeModule = cloudKeepAwakeModule && readCloudBusy ? await import("./services/power/cloudRestWake") : null;
   const readyProjectScopes: Pick<InstanceType<typeof ProjectScopeRegistry>, "getIfBooted"> = {
     getIfBooted: (projectId) => {
       const scope = scopeRegistry.getIfReady(projectId);
@@ -34196,33 +34209,18 @@ async function runServe(
         },
         // A DAEX Cloud Mac's drive has one size: it never grows.
         growDiskIfNeeded: async (stillIdle) => (isAdeCloudMac() ? false : await cloudDiskGrower?.growIfNeeded(stillIdle) ?? false),
-        diskGrowDueNow: () => (isAdeCloudMac() ? false : cloudDiskGrower?.growDueNow() ?? false),
+        diskGrowUrgency: () => (isAdeCloudMac() ? "none" : cloudDiskGrower?.growUrgency() ?? "none"),
+        pruneDiskCachesIfNeeded: async () => (isAdeCloudMac() ? false : await cloudDiskGrower?.pruneCachesIfNeeded() ?? false),
         reportUse: async (lastWorkAt, stillIdle) => await cloudDiskUsageReporter?.report(lastWorkAt, stillIdle),
         // Copies and Git summaries before the sleep: the lane reads the same with no computer awake.
         saveForRest: async (stillIdle: () => boolean): Promise<string | null> => {
           cloudPrWakesServerWatched = false;
           return cloudRest ? await cloudRest.saveAtIdle(stillIdle) : null;
         },
-        // PR watches the server can't watch (no GitHub App sign-in, an older server, a failed
-        // send) and remote child wakes that couldn't be handed to the account queue (e.g. an
-        // offline laptop): wake the computer to check/retry instead of dropping them after 24 h asleep.
-        restWakeAfterMs: async () => {
-          const onMac = isAdeCloudMac();
-          const prWatches = await readMachineActivePrWatches({ projectRegistry, scopeRegistry: readyProjectScopes });
-          const prWake = cloudRestWakeModule?.prWatchRestWakeAfterMs({
-            watches: prWatches.watches,
-            readFailed: prWatches.failed,
-            serverWatched: cloudPrWakesServerWatched,
-            onMac,
-          }) ?? null;
-          const outboxWake = cloudRestWakeModule?.outboxRestWakeAfterMs({
-            nextRetryAt: crossScopeChatsForPower?.nextRemoteRetryAt() ?? null,
-            onMac,
-          }) ?? null;
-          if (prWake == null) return outboxWake;
-          if (outboxWake == null) return prWake;
-          return Math.min(prWake, outboxWake);
-        },
+        // Blind resting self-wake polling for PR watches and offline-laptop outbox
+        // retries is disabled (server-side ETag PR watches wake only on real GitHub
+        // changes; offline recipients sync on next live connection).
+        restWakeAfterMs: async () => null,
         // The relay link closes for the idle sleep's freeze, and opens again when it lifts (`syncTunnelClientService.ts`).
         // The machine-wide link, whichever runtime made it (keyed by its config path, as at shutdown).
         relayLink: {
@@ -34316,11 +34314,20 @@ async function runServe(
   // goes only when the last of them ends.
   const cloudWorkRunning = new Map<string, number>();
   const holdCloudWork = cloudKeepAwake && cloudKeepAwakeModule
-    ? async <T>(reason: string, ttlMs: number, run: () => Promise<T>): Promise<T> => {
+    ? async <T>(
+        reason: string,
+        ttlMs: number,
+        run: () => Promise<T>,
+        options?: { noteUse?: boolean | ((result: T) => boolean) },
+      ): Promise<T> => {
         const release = cloudKeepAwakeModule.holdCloudBusy(layout.adeDir, reason, ttlMs);
         cloudWorkRunning.set(reason, (cloudWorkRunning.get(reason) ?? 0) + 1);
+        let ranOk = false;
+        let outcome: T;
         try {
-          return await run();
+          outcome = await run();
+          ranOk = true;
+          return outcome;
         } finally {
           const left = (cloudWorkRunning.get(reason) ?? 1) - 1;
           if (left > 0) cloudWorkRunning.set(reason, left);
@@ -34328,9 +34335,16 @@ async function runServe(
             cloudWorkRunning.delete(reason);
             release();
           }
-          void cloudKeepAwake.noteUse().catch((error: unknown) => {
-            headlessProjectLogger.warn("cloud.keep_awake_note_use_failed", { error: error instanceof Error ? error.message : String(error) });
-          });
+          const shouldNoteUse = options?.noteUse === undefined
+            ? true
+            : typeof options.noteUse === "function"
+              ? (ranOk ? options.noteUse(outcome!) : false)
+              : options.noteUse;
+          if (shouldNoteUse) {
+            void cloudKeepAwake.noteUse().catch((error: unknown) => {
+              headlessProjectLogger.warn("cloud.keep_awake_note_use_failed", { error: error instanceof Error ? error.message : String(error) });
+            });
+          }
         }
       }
     : null;
@@ -35862,7 +35876,7 @@ async function runServe(
       import("../../desktop/src/main/services/chat/externalChats"),
     ]);
     const crossMachineStateDir = path.join(layout.adeDir, "cross-machine");
-    externalChats.configureExternalChatStore(path.join(crossMachineStateDir, "external-chats.json"));
+    externalChats.configureExternalChatStore(path.join(crossMachineStateDir, "external-chats.json"), { logger: headlessProjectLogger });
     crossScopeChats = createCrossScopeChats({
       projectRegistry,
       scopeRegistry: {
@@ -36456,7 +36470,7 @@ async function runServe(
 
   // ADE Cloud computer: the rest save and the queue of messages for its chats.
   if (!embedded && cloudInstanceId && cloudRest && cloudKeepAwake) {
-    const [{ createCloudRestSave }, { createCloudChatMessageQueue }, { uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }] = await Promise.all([
+    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }] = await Promise.all([
       import("./services/cloudChats/cloudRestSave"),
       import("./services/cloudChats/cloudChatMessageQueue"),
       import("./services/cloudChats/cloudChatUploader"),
@@ -36469,6 +36483,40 @@ async function runServe(
         return normalizeGitRemoteIdentity(readGitOriginUrl(root)) || null;
       } catch {
         return null;
+      }
+    };
+    // One wake to the account's queue, or a question about one it holds: a rest's
+    // hand-off and the awake asks below send the same thing.
+    const enqueueCloudQueueWake = (
+      api: import("../../desktop/src/shared/cloudApiClient").CloudApiClient,
+      deadline: number,
+    ) => async (
+      target: import("./services/chat/crossScopeChats").CloudQueueWakeHandoffTarget,
+    ): Promise<import("./services/chat/crossScopeChats").CloudQueueWakeHandoffResult> => {
+      const timeLeft = deadline - Date.now();
+      if (timeLeft <= 0) return "failed";
+      try {
+        const answer = await api.sendChatWakeMessage(
+          target.machineKey,
+          target.parentChatSessionId,
+          { messageId: target.messageId, remoteWake: target.payload },
+          { timeoutMs: timeLeft },
+        );
+        // A message id the account already keeps is answered with that
+        // stored message, and nothing is queued or woken: how a later ask
+        // learns what became of a wake. An answer without a state: as before.
+        const state = answer?.message?.state;
+        if (state === "delivered") return "delivered";
+        if (state === "failed" || state === "cancelled") {
+          return { undelivered: readRemoteWakeUndeliveredReason(answer.message.error) };
+        }
+        return state === "queued" || state === "sending" || state === "waiting_for_sign_in" ? "held" : "queued";
+      } catch (error) {
+        const { CloudApiError } = await import("../../desktop/src/shared/cloudApiClient");
+        if (error instanceof CloudApiError && (error.status === 404 || error.status === 409)) {
+          return "not_cloud";
+        }
+        return "failed";
       }
     };
     const restSave = createCloudRestSave({
@@ -36499,27 +36547,11 @@ async function runServe(
       },
       ...(crossScopeChats
         ? {
-            handoffRemoteWakes: async (api, { deadline, stillIdle }) => {
-              const { CloudApiError } = await import("../../desktop/src/shared/cloudApiClient");
-              return await crossScopeChats.handoffRemoteToCloudQueue(async (target) => {
-                const timeLeft = deadline - Date.now();
-                if (timeLeft <= 0) return "failed";
-                try {
-                  await api.sendChatWakeMessage(
-                    target.machineKey,
-                    target.parentChatSessionId,
-                    { messageId: target.messageId, remoteWake: target.payload },
-                    { timeoutMs: timeLeft },
-                  );
-                  return "queued";
-                } catch (error) {
-                  if (error instanceof CloudApiError && (error.status === 404 || error.status === 409)) {
-                    return "not_cloud";
-                  }
-                  return "failed";
-                }
-              }, { shouldContinue: () => stillIdle() && Date.now() < deadline });
-            },
+            handoffRemoteWakes: async (api, { deadline, stillIdle }) =>
+              await crossScopeChats.handoffRemoteToCloudQueue(
+                enqueueCloudQueueWake(api, deadline),
+                { shouldContinue: () => stillIdle() && Date.now() < deadline },
+              ),
           }
         : {}),
       backupLanes: laneBackup.createBackupLaneLister({
@@ -36606,14 +36638,37 @@ async function runServe(
       ...(holdCloudWork ? { holdFor: holdCloudWork } : {}),
     });
     cloudRest.attach({ save: restSave, queue: chatQueue });
-    // Messages queued while the brain was down go once the account is signed in.
+    // Wakes an earlier rest handed to the account's queue: asked about at start
+    // and hourly while awake, as each rest asks, so a computer that woke and
+    // stays up past the ask window still learns of a report that never arrived.
+    // Only while one is held and the account is signed in: otherwise nothing is sent.
+    let askingHandedOffWakes = false;
+    const askHandedOffWakes = async (): Promise<void> => {
+      const scoped = crossScopeChats;
+      if (!scoped || askingHandedOffWakes || !scoped.hasHandedOffWakes()) return;
+      askingHandedOffWakes = true;
+      try {
+        const api = await accountCloudApi();
+        if (!api) return;
+        const deadline = Date.now() + 60_000;
+        await scoped.askAboutHandedOffWakes(enqueueCloudQueueWake(api, deadline), { shouldContinue: () => Date.now() < deadline });
+      } catch (error) {
+        headlessProjectLogger.warn("cross_scope_chats.cloud_queue_ask_failed", { error: error instanceof Error ? error.message : String(error) });
+      } finally {
+        askingHandedOffWakes = false;
+      }
+    };
+    // Messages queued while the brain was down go once the account is signed
+    // in, and the handed-off wakes are asked about then too.
     const drainAtStart = () => {
       if (!brainAccountAuthService.getStatus().signedIn) return;
       cloudRest.drain("start");
+      void askHandedOffWakes();
     };
     const drainTimer = setTimeout(drainAtStart, 15_000);
     drainTimer.unref?.();
     brainAccountAuthService.onSignedIn(drainAtStart);
+    if (crossScopeChats) setInterval(() => { void askHandedOffWakes(); }, 60 * 60_000).unref?.();
   }
 
   // Every brain: the account lane index (accountLaneIndexPublisher.ts). Each
@@ -36765,7 +36820,7 @@ async function runServe(
         : null;
       const deliverWakeInner = deliverWakePayload && isRecord(deliverWakePayload.wake) ? deliverWakePayload.wake : null;
       const deliverWakeWakesParent = request.method === "machines.deliverWake"
-        && !(deliverWakeInner?.spawnKind === "peer" || deliverWakeInner?.routeQuietly === true);
+        && !(deliverWakeInner?.spawnKind === "peer" || deliverWakeInner?.routeQuietly === true || deliverWakeInner?.notice === "awaiting_user");
       // A personal chat's turn or terminal (`personalChats.call`), a scout write
       // (`bots.call`), or a waking child completion (`machines.deliverWake`) is
       // work by the same rule (`cloudRemoteUseKind`).
@@ -36833,13 +36888,18 @@ async function runServe(
             const { pushCloudComputerWork } = await import("./services/power/cloudPushWork");
             // The idle cleanup starts with this push: a person's send in the next minutes is use (`/use`).
             if (!check) cloudRest?.noteCleanupStarted();
-            return await holdCloudWork("push_work", 10 * 60_000, () => pushCloudComputerWork({
-              check,
-              message,
-              ...(cloudGitIdentity ? { ensureIdentity: cloudGitIdentity.ensure } : {}),
-              projects: projectRegistry.list().map((record) => async () => (await scopeRegistry.get(record.projectId)).runtime),
-              logger: headlessProjectLogger,
-            }));
+            return await holdCloudWork(
+              "push_work",
+              10 * 60_000,
+              () => pushCloudComputerWork({
+                check,
+                message,
+                ...(cloudGitIdentity ? { ensureIdentity: cloudGitIdentity.ensure } : {}),
+                projects: projectRegistry.list().map((record) => async () => (await scopeRegistry.get(record.projectId)).runtime),
+                logger: headlessProjectLogger,
+              }),
+              { noteUse: !check },
+            );
           }
         : null,
       saveCloudForRest: holdCloudWork && cloudRest

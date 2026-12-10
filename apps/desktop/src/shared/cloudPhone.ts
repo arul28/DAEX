@@ -16,7 +16,7 @@ import {
 } from "../../../account-directory/src/cloud/contract";
 
 /** `CloudPhoneView` is `cloud_phone.view`: a link that shows the live phone, for this account only. */
-export { CLOUD_PHONE_DEVICES, isCloudPhoneDevice, type CloudPhoneDevice, type CloudPhoneView };
+export { CLOUD_PHONE_DEVICES, isCloudPhoneDevice, type CloudPhoneAbility, type CloudPhoneDevice, type CloudPhoneView };
 export { CLOUD_PHONE_FOLDS, CLOUD_PHONE_PROVIDER_FOLDS, type CloudPhoneFold } from "../../../account-directory/src/cloud/contract";
 /** A tester's pick of who runs their phones (`POST /cloud/phone/provider`): account-level, never a pin. */
 export { CLOUD_PHONE_PROVIDER_CHOICES, type CloudPhoneProviderChoice, type CloudPhoneProviderChoiceAnswer } from "../../../account-directory/src/cloud/contract";

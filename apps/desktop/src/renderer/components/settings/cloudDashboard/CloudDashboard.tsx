@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
-import { AppleLogo, ArrowLeft, Broom, Cpu, Desktop, MagnifyingGlass, Stop, Trash } from "@phosphor-icons/react";
-import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, CLOUD_MAC_NAME, cloudMacIdlePriceText, cloudMachineAllows, type CloudComputerAction } from "../../../../shared/cloudMac";
+import { AppleLogo, ArrowsOutLineVertical, Cpu, Desktop, MagnifyingGlass, Stop, Trash } from "@phosphor-icons/react";
+import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, cloudMacIdlePriceText, cloudMachineAllows, type CloudComputerAction } from "../../../../shared/cloudMac";
+import { laneDisplayName } from "../../../../shared/laneDisplayName";
 import {
   CLOUD_FREE_GITHUB_BANNER_ID,
   CLOUD_FREE_REFUSED_BANNER_ID,
@@ -20,7 +21,6 @@ import {
   formatCloudCentsPerHour,
   formatCloudDate,
   formatCloudGb,
-  percentOf,
   planCleanupDoneSentence,
   timedWakesCancelledSentence,
   type CloudAccountState,
@@ -32,8 +32,7 @@ import { cloudAdsViewOf, cloudPricingOf } from "../../../../shared/cloudAdPriceW
 import { cloudTiers } from "../../../../shared/cloudTiers";
 import { resolveSettingsHash } from "../../../../shared/settingsManifest";
 import { useLocation } from "react-router-dom";
-import { formatAgo, ipcErrorMessage } from "../../../lib/format";
-import { isAdeAvailable } from "../../../lib/adeAvailability";
+import { ipcErrorMessage } from "../../../lib/format";
 import { showToast } from "../../app/toast/toastStore";
 import { ADE_CLOUD_NAME, CloudLogo, CloudMark, CloudSizeIcon } from "../../remoteTargets/cloudBrand";
 import type { CloudMachinesState } from "../../remoteTargets/useCloudMachines";
@@ -45,7 +44,7 @@ import { usageLeftLevel } from "../../usage/usageDesign";
 import { CloudAgentLimitsCard } from "../CloudAgentLimitsCard";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { ADE_CLOUD_FREE_SPACE_ANCHOR, ADE_CLOUD_PLAN_ANCHOR, decodeSettingsHash } from "../settingsHash";
-import { CloudCity, type CityItem } from "./CloudCity";
+import { CloudLookInside } from "./CloudLookInside";
 import { CloudSky, useStillWhenHidden } from "./CloudSky";
 import { cloudPlanMomentWords, dismissCloudPlanMoment, useCloudPlanMomentState } from "./cloudPlanMoment";
 import { CloudFreeUpSpace } from "./CloudFreeUpSpace";
@@ -74,7 +73,7 @@ import {
   prefersReducedMotion,
   type DashLane,
 } from "./cloudDashboardModel";
-import { clearCloudLaneCaches, cloudLaneChangesAvailable, cloudLaneLifeAvailable } from "../../cloudLane/cloudLaneActions";
+import { clearCloudLaneCaches, cloudLaneChangesAvailable, cloudLaneGrowDiskOffered, cloudLaneLifeAvailable } from "../../cloudLane/cloudLaneActions";
 import { deleteCloudLaneWithCheck, freeCloudLaneWithConfirm, useCloudLaneDeletes, type CloudLaneDeletePhase } from "../../cloudLane/deleteCloudLane";
 import { cloudLaneJobFor, cloudLaneJobVisible, refreshCloudLanesWithoutComputer, useCloudLaneJobs, useCloudLanesWithoutComputer } from "../../cloudLane/cloudLaneStores";
 import { CloudLaneJobCard } from "../../cloudLane/CloudLaneJobCard";
@@ -82,7 +81,7 @@ import { cloudLaneJobPresentation } from "../../cloudLane/cloudLaneJobPresentati
 import { cloudLaneJobIsLive, type CloudLaneJobSnapshot } from "../../../../shared/cloudLaneLife";
 import { CloudLaneWithoutComputerNotice } from "../../cloudLane/CloudLaneWithoutComputer";
 import { CloudSavedLaneWorkCard } from "../../cloudLane/CloudLaneSavedWork";
-import { CloudTierChangeDialog } from "../../cloudLane/CloudTierChangeDialog";
+import { CloudTierChangeDialog, type CloudSizeDialogMode } from "../../cloudLane/CloudTierChangeDialog";
 import { sleepLaneComputer } from "../../cloudLane/CloudLaneHeaderButton";
 import { laneRunningChatCountNow } from "../../cloudLane/CloudLaneComputerPanel";
 import { cloudLanePendingPower, useCloudLanePendingVersion } from "../../cloudLane/cloudLanePendingPower";
@@ -94,7 +93,7 @@ export const CLOUD_DASHBOARD_ID = "ade-cloud-dashboard";
 const NO_MACHINES: CloudLaneMachine[] = [];
 
 /** The settings anchors on this page: a deep link to one scrolls to its card. */
-const CARD_ANCHORS = new Set(["cloud-invite", ADE_CLOUD_PLAN_ANCHOR, "cloud-plan", "cloud-sign-ins", "cloud-agent-limits", "cloud-sizes", "cloud-lanes", "cloud-machines", "cloud-ready", "cloud-connection"]);
+const CARD_ANCHORS = new Set(["cloud-invite", ADE_CLOUD_PLAN_ANCHOR, "cloud-plan", "cloud-ads", "cloud-sign-ins", "cloud-agent-limits", "cloud-sizes", "cloud-lanes", "cloud-machines", "cloud-ready", "cloud-connection"]);
 
 /** The card anchor a hash names: its own text first, then a settings entry's. */
 function anchorOfHash(hash: string): string | null {
@@ -151,7 +150,8 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
     const timer = window.setTimeout(() => element.classList.remove("ade-settings-flash"), 1_200);
     return () => window.clearTimeout(timer);
   }, [hash, navigationKey]);
-  const [sizing, setSizing] = useState<DashLane | null>(null);
+  // The size dialog for one lane: every size, or (`disk`) its disk at the size it has.
+  const [sizing, setSizing] = useState<{ lane: DashLane; mode: CloudSizeDialogMode } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   // One clock per read: "ran 3 h ago" moves when the list is read again, not on a timer.
   const [now, setNow] = useState(() => Date.now());
@@ -247,10 +247,16 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
     setInsideKey(key);
   }, [lanes]);
 
+  // A size change or move of this lane running now: no second change beside it.
+  const laneJobRunning = (lane: DashLane) => {
+    const job = lane.instanceId ? cloudLaneJobFor(jobs, { instanceId: lane.instanceId, laneId: lane.machine?.lane?.laneId ?? null }) : null;
+    return job != null && cloudLaneJobIsLive(job);
+  };
+
   const clearCaches = async (lane: DashLane) => {
     const asleep = lane.state !== "awake";
     const ok = await confirmDialog({
-      title: `Clear caches on ${lane.name}?`,
+      title: `Clear caches on ${laneDisplayName(lane)}?`,
       message: `${asleep ? `${BRAND.NAME} wakes the computer, then deletes` : `${BRAND.NAME} deletes`} package and build caches and measures the disk again. Repositories, dependencies, images and emulators stay.`,
       confirmLabel: "Clear caches",
     });
@@ -258,10 +264,10 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
     setBusyKey(lane.key);
     try {
       const { freedGb } = await clearCloudLaneCaches(lane);
-      showToast({ tone: "success", title: `Cleared caches on ${lane.name}`, message: `Freed ${formatCloudGb(freedGb)}.` });
+      showToast({ tone: "success", title: `Cleared caches on ${laneDisplayName(lane)}`, message: `Freed ${formatCloudGb(freedGb)}.` });
       refresh();
     } catch (error) {
-      showToast({ tone: "error", title: `Couldn't clear caches on ${lane.name}`, message: errorText(error) });
+      showToast({ tone: "error", title: `Couldn't clear caches on ${laneDisplayName(lane)}`, message: errorText(error) });
     } finally {
       setBusyKey(null);
     }
@@ -271,7 +277,7 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
     if (!lane.instanceId) return;
     setBusyKey(lane.key);
     try {
-      await deleteCloudLaneWithCheck({ instanceId: lane.instanceId, laneName: lane.name, askFirst: true, onDeleted: refresh });
+      await deleteCloudLaneWithCheck({ instanceId: lane.instanceId, laneName: laneDisplayName(lane), askFirst: true, onDeleted: refresh });
     } finally {
       setBusyKey(null);
     }
@@ -283,7 +289,7 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
     try {
       await freeCloudLaneWithConfirm({
         instanceId: lane.instanceId,
-        laneName: lane.name,
+        laneName: laneDisplayName(lane),
         onDone: refresh,
         mac: lane.mac ? { stopped: lane.mac.phase === "stopped" || lane.mac.phase === "start_failed" } : null,
       });
@@ -337,7 +343,14 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
         <div className="kit-card-body" data-flush="true" ref={tableRef}>
           {computersUnread ? <ComputersUnreadNotice onRetry={refresh} /> : null}
           {inside ? (
-            <LookInside lane={inside} now={now} busy={busyKey === inside.key} onBack={() => setInsideKey(null)} onClear={() => void clearCaches(inside)} />
+            <CloudLookInside
+              lane={inside}
+              now={now}
+              busy={busyKey === inside.key}
+              onBack={() => setInsideKey(null)}
+              onClear={() => void clearCaches(inside)}
+              onGrowDisk={laneGrowsDisk(inside, laneJobRunning(inside)) ? () => setSizing({ lane: inside, mode: "disk" }) : null}
+            />
           ) : (
             <LaneTable
               lanes={lanes}
@@ -351,17 +364,17 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
                 <LaneActions lane={lane} account={account} job={lane.key === selected?.key ? selectedJob : null} />
               )}
               menuActions={(lane) => {
-                const job = lane.instanceId ? cloudLaneJobFor(jobs, { instanceId: lane.instanceId, laneId: lane.machine?.lane?.laneId ?? null }) : null;
                 return laneMenuActions(lane, {
-                  jobRunning: job != null && cloudLaneJobIsLive(job),
+                  jobRunning: laneJobRunning(lane),
                   busy: busyKey === lane.key,
                   onLookInside: () => openInside(lane.key),
-                  onSize: () => setSizing(lane),
+                  onSize: () => setSizing({ lane, mode: "size" }),
+                  onGrowDisk: () => setSizing({ lane, mode: "disk" }),
                   onFree: () => void freeLane(lane),
                   onDelete: () => void deleteLane(lane),
                   onStop: () => {
                     const laneId = lane.machine?.lane?.laneId ?? null;
-                    if (lane.instanceId) void sleepLaneComputer(lane.instanceId, lane.name, laneId ? laneRunningChatCountNow(laneId) : 0, "chats", true);
+                    if (lane.instanceId) void sleepLaneComputer(lane.instanceId, laneDisplayName(lane), laneId ? laneRunningChatCountNow(laneId) : 0, "chats", true);
                   },
                 });
               }}
@@ -404,7 +417,14 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
       {freeing ? (
         <CloudFreeUpSpace account={account} lanes={lanes} now={now} onClose={() => setFreeing(false)} onDone={refresh} />
       ) : null}
-      {sizing?.instanceId ? <CloudTierChangeDialog instanceId={sizing.instanceId} laneName={sizing.name} onClose={() => { setSizing(null); refresh(); }} /> : null}
+      {sizing?.lane.instanceId ? (
+        <CloudTierChangeDialog
+          instanceId={sizing.lane.instanceId}
+          laneName={laneDisplayName(sizing.lane)}
+          initialMode={sizing.mode}
+          onClose={() => { setSizing(null); refresh(); }}
+        />
+      ) : null}
     </div>
   );
 }
@@ -703,7 +723,7 @@ function LaneTable({
               <span className="adecd-name">
                 {lane.isMac ? <AppleLogo size={15} weight="fill" className="adecd-mac-mark" aria-label="Mac" />
                   : lane.tier ? <CloudSizeIcon tier={lane.tier.id} size={16} /> : <CloudMark size={16} brand />}
-                <span className="adecd-name-text">{lane.name}</span>
+                <span className="adecd-name-text">{laneDisplayName(lane)}</span>
                 {/* One mark at most, so the name keeps its room: the idle cleanup's warning, no lane, then unused, then safe to delete. */}
                 {lane.idle ? <IdleTag lane={lane} now={now} />
                   : lane.noLane ? <span className="kit-tag">No lane</span>
@@ -731,7 +751,7 @@ function LaneTable({
             {lane.mac && !status ? <CloudMacRowNote mac={lane.mac} now={now} /> : null}
             {actions.length ? (
               <span className="adecd-row-menu">
-                <MachineActionsMenu label={`Actions for ${lane.name}`} actions={actions} />
+                <MachineActionsMenu label={`Actions for ${laneDisplayName(lane)}`} actions={actions} />
               </span>
             ) : null}
             {open && below ? <div className="adecd-row-actions">{below}</div> : null}
@@ -784,12 +804,23 @@ function LaneActions({
   );
 }
 
+/** Grow disk for a lane row (`cloudLaneGrowDiskOffered`): a lane's own computer, not failed, gone, deleting or out of reach. */
+function laneGrowsDisk(lane: DashLane, changing: boolean): boolean {
+  return lane.instanceId != null && !lane.noLane && cloudLaneGrowDiskOffered({
+    machine: lane.machine,
+    mac: lane.isMac,
+    ready: lane.state !== "failed" && lane.state !== "none" && lane.unavailable == null && lane.machine?.state !== "deleting",
+    changing,
+  });
+}
+
 /** A lane row's actions for its ⋯ menu; the delete sits last, after a rule. */
 function laneMenuActions(lane: DashLane, args: {
   jobRunning: boolean;
   busy: boolean;
   onLookInside: () => void;
   onSize: () => void;
+  onGrowDisk: () => void;
   onFree: () => void;
   onDelete: () => void;
   /** A running Mac's Stop now, as its lane header offers it. */
@@ -810,6 +841,7 @@ function laneMenuActions(lane: DashLane, args: {
   }
   if (life && !lane.noLane) {
     if (allows("resize")) actions.push({ key: "size", label: "Change size", icon: <Cpu size={13} />, onSelect: args.onSize, disabled: args.busy || args.jobRunning });
+    if (laneGrowsDisk(lane, args.jobRunning)) actions.push({ key: "grow-disk", label: "Grow disk", icon: <ArrowsOutLineVertical size={13} />, onSelect: args.onGrowDisk, disabled: args.busy });
     // A lost drive has nothing to push: its saved work is already in Lanes without a computer.
     if (lane.mac?.phase !== "drive_lost") {
       actions.push({ key: "free", label: lane.mac ? "Keep the lane, delete the Mac and its drive" : "Keep the lane, free its computer", icon: <Desktop size={13} />, onSelect: args.onFree, disabled: args.busy });
@@ -842,72 +874,6 @@ function deleteRowStatus(phase: CloudLaneDeletePhase): RowStatus {
 function jobRowStatus(job: CloudLaneJobSnapshot, account: CloudAccountState | null): RowStatus | null {
   const { row, stepLine } = cloudLaneJobPresentation(job, account);
   return row ? { ...row, title: stepLine } : null;
-}
-
-/** What uses a lane's disk, as its computer last measured itself while awake. */
-function LookInside({ lane, now, busy, onBack, onClear }: { lane: DashLane; now: number; busy: boolean; onBack: () => void; onClear: () => void }) {
-  const usage = lane.usage;
-  const [selectedPart, setSelectedPart] = useState<string | null>(null);
-  const items = useMemo<CityItem[]>(() => (usage?.items ?? []).map((part, index) => ({
-    key: `${part.kind}:${index}`,
-    name: part.label,
-    sub: `${formatCloudGb(part.gb)}${part.clearable ? ", can clear" : ""}`,
-    aria: `${part.label}, ${formatCloudGb(part.gb)}${part.clearable ? ", safe to clear" : ""}`,
-    detail: [formatCloudGb(part.gb), ...(part.clearable ? ["Safe to clear"] : [])],
-    size: part.gb,
-    rank: 1,
-    awake: lane.state === "awake",
-    old: false,
-  })), [usage, lane.state]);
-  const clearableGb = (usage?.items ?? []).filter((part) => part.clearable).reduce((total, part) => total + part.gb, 0);
-  const total = usage?.totalGb ?? 0;
-  const canClear = clearableGb > 0 && isAdeAvailable(window.ade.cloud?.clearCaches) && lane.state !== "failed";
-  const backRef = useRef<HTMLButtonElement | null>(null);
-  useLayoutEffect(() => {
-    backRef.current?.focus();
-  }, []);
-  return (
-    <div className="adecd-inside" role="region" aria-label={`Inside ${lane.name}`}>
-      <div className="adecd-inside-top">
-        <button ref={backRef} type="button" className="kit-btn kit-btn-ghost" data-size="sm" onClick={onBack}><ArrowLeft size={12} />All lanes</button>
-        <b>{lane.name}</b>
-        <span className="adecd-grow" />
-        <span className="adecd-hint">{usage ? `Measured ${formatAgo(usage.measuredAt, now)}` : "Not measured yet"}</span>
-        {canClear ? (
-          <button type="button" className="kit-btn" data-size="sm" disabled={busy} onClick={onClear}><Broom size={12} />{busy ? "Clearing…" : `Clear ${formatCloudGb(clearableGb)} of caches`}</button>
-        ) : null}
-      </div>
-      {usage && items.length ? (
-        <div className="adecd-inside-body">
-          <div className="adecd-citycard adecd-inside-city">
-            <CloudCity items={items} selectedKey={selectedPart} onSelect={setSelectedPart} label={`What uses the disk of ${lane.name}`} compact stars={false} />
-          </div>
-          <ul className="adecd-parts">
-            {usage.items.map((part, index) => (
-              <li key={`${part.kind}:${index}`}>
-                <span>{part.label}</span>
-                <span className="kit-meter"><span style={{ width: `${percentOf(part.gb, total)}%` }} /></span>
-                <span className="kit-num">{formatCloudGb(part.gb)}</span>
-                {part.clearable ? <span className="kit-tag" data-tone="ok">Safe to clear</span> : <span />}
-              </li>
-            ))}
-            <li className="adecd-parts-total">
-              <span>{formatCloudGb(total)} used of {formatCloudGb(lane.diskGb)}</span>
-              <span />
-              <span />
-              <span>{lane.state === "awake" ? "" : "Asleep: its last measure"}</span>
-            </li>
-          </ul>
-        </div>
-      ) : (
-        <p className="adecd-empty">
-          {usage
-            ? `${lane.name}'s files use ${formatCloudGb(total)}, too little to break down. Its computer measures again while it is awake and idle; ${BRAND.NAME} doesn't wake it to look.`
-            : `${lane.name}'s computer measures its disk while it is awake and idle, at most every few hours. Its first measure shows here then. ${BRAND.NAME} doesn't wake it to look.`}
-        </p>
-      )}
-    </div>
-  );
 }
 
 /**

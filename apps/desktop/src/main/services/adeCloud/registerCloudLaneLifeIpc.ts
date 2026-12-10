@@ -85,7 +85,7 @@ export function registerCloudLaneLifeIpc(args: {
     const callArgs = isRecord(request.args) ? request.args : {};
     switch (request.method) {
       case "workState":
-        return await life.workState({ instanceId: textArg(callArgs, "instanceId") });
+        return await life.workState({ instanceId: textArg(callArgs, "instanceId"), ...(callArgs.wake === true ? { wake: true } : {}) });
       case "deleteLane": {
         const keepChats = callArgs.keepChats === true;
         const onlyChats = Array.isArray(callArgs.onlyChats)

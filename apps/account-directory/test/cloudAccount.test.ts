@@ -4876,6 +4876,40 @@ describe("ADE Cloud server launcher", () => {
       expect((await send())[0]).toBe(200);
     });
 
+    it("polling sign-in status never wakes a resting computer and stays pending while waking", async () => {
+      await startWaiting();
+      let execCount = 0;
+      harness.net.hooks.exec = (_id, command) => {
+        if (command.includes("sign-in-status")) {
+          execCount += 1;
+          return { exit_code: 0, stdout: JSON.stringify({ state: "done" }) };
+        }
+        return null;
+      };
+      const poll = async () => {
+        const response = await harness.send(OWNER, "GET", `/cloud/instances/${MADE}/sign-ins/job-aaaaaaaa`);
+        return [response.status, await response.json()] as const;
+      };
+      // Transitional starting/waking state stays pending without calling exec.
+      harness.exec("update cloud_computers set status = 'starting' where instance_id = ?", MADE);
+      harness.net.instances.get(MADE)!.status = "starting";
+      expect(await poll()).toEqual([200, expect.objectContaining({ state: "pending" })]);
+      // Awake in DB, transitional restarting at provider: also stays pending without exec.
+      harness.exec("update cloud_computers set status = 'running' where instance_id = ?", MADE);
+      harness.net.instances.get(MADE)!.status = "restarting";
+      expect(await poll()).toEqual([200, expect.objectContaining({ state: "pending" })]);
+      // Sleeping computer returns failed without calling exec.
+      harness.exec("update cloud_computers set status = 'sleeping' where instance_id = ?", MADE);
+      harness.net.instances.get(MADE)!.status = "sleeping";
+      expect(await poll()).toEqual([200, expect.objectContaining({ state: "failed" })]);
+      expect(execCount).toBe(0);
+      // Running computer checks status via exec.
+      harness.exec("update cloud_computers set status = 'running' where instance_id = ?", MADE);
+      harness.net.instances.get(MADE)!.status = "running";
+      expect(await poll()).toEqual([200, expect.objectContaining({ state: "done" })]);
+      expect(execCount).toBe(1);
+    });
+
     it("the step says what the wait costs; once someone used the computer, it says it uses credits", async () => {
       await startWaiting();
       expect((await read()).signIn?.charge).toEqual({ free: true, sentence: "Nothing is charged if you cancel here." });
@@ -5679,20 +5713,20 @@ describe("ADE Cloud account data and event wakes", () => {
     expect(data.row("select count(*) as n from cloud_event_wakes").n).toBe(0);
   });
 
-  // The server's event filter is never stricter than the computer: only facts that surely miss every filter keep
-  // a computer asleep. No facts, an unreadable filter, or an account past its day's checks wake as with no filter.
+  // The server's event filter fails closed when a listener declared filters: missing facts
+  // or exhausted daily filter checks keep the computer asleep instead of causing a wake storm.
   const HOOK = "wh-0123456789abcdef01";
   const wantsLabel = [{ type: "github.issue_labeled", labels: ["bug"] }, { type: "webhook", webhook: { hookId: HOOK, filters: [{ path: "body.action", op: "equals", value: "paid" }] } }];
   it.each<[string, unknown, unknown, number]>([
     ["facts no filter wants", wantsLabel, { type: "webhook", webhook: { hookId: HOOK, body: { action: "refunded" } } }, 0],
     ["facts one filter wants", wantsLabel, { type: "webhook", webhook: { hookId: HOOK, body: { action: "paid" } } }, 1],
     ["a delivery of several events, one wanted", wantsLabel, [{ type: "github.issue_opened" }, { type: "github.issue_labeled", labels: ["Bug"] }], 1],
-    ["no facts (an older relay)", wantsLabel, undefined, 1],
+    ["no facts (missing relay facts fails closed when filtered)", wantsLabel, undefined, 0],
     ["a fact left out (the body cut)", wantsLabel, { type: "webhook", webhook: { hookId: HOOK, bodyClipped: true } }, 1],
     ["facts of the wrong shape", wantsLabel, { type: "webhook", webhook: { hookId: HOOK, body: { action: "refunded" }, headers: "x" } }, 1],
     ["a filter list with one entry the server can't read", [...wantsLabel, { type: "time.cron" }], { type: "github.issue_opened" }, 1],
     ["no filters", undefined, { type: "github.issue_opened" }, 1],
-    ["an account past its day's filter checks", "past-bound", { type: "github.issue_opened" }, 1],
+    ["an account past its day's filter checks (fails closed when filtered)", "past-bound", { type: "github.issue_opened" }, 0],
   ])("an event wake with %s", async (_label, filters, facts, woken) => {
     seedAccount(harness, OWNER);
     seedComputer(harness, { status: "sleeping", awake_since: null });

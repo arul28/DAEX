@@ -47,6 +47,7 @@ import {
 import { EncryptedFileCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { isTrustedAdeRendererSenderOrWarn } from "../ipc/trustedRendererSender";
+import { captureError } from "../../../shared/sentry/capture";
 import {
   cloudAccessDepsFor,
   cloudAccessEnabled,
@@ -613,7 +614,7 @@ export function registerCloudIpc(args: {
   ipcMain.handle(IPC.cloudFollowLane, async (event, raw: unknown) => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudFollowLane)) throw new Error(`${BRAND.NAME} can't do that from here.`);
     const request = isRecord(raw) ? raw : {};
-    return await laneFollower.follow(typeof request.laneId === "string" ? request.laneId : "", { connect: request.connect !== false });
+    return await laneFollower.follow(typeof request.laneId === "string" ? request.laneId : "", { connect: request.connect === true });
   });
   // Off the list this asks nothing: access is read at sign-in and on focus only.
   startCloudSleepWatch({
@@ -635,7 +636,7 @@ export function registerCloudIpc(args: {
     const client = await savedClient().catch(() => null);
     if (!client) return false;
     // The start's cause is log truth only (the power log): who may wake and the price stay as they are.
-    const result = await wakeCloudMachineForUse(client, { machineKey, hostname: target.hostname }, { logger, adProof: use?.adProof ?? null, ...(use?.cause ? { cause: use.cause } : {}), ...(use?.onStarting ? { onStarting: use.onStarting } : {}), notConnected: use?.notConnected === true }).catch((error: unknown) => {
+    const result = await wakeCloudMachineForUse(client, { machineKey, hostname: target.hostname }, { logger, reason: use.reason, adProof: use.adProof ?? null, ...(use.cause ? { cause: use.cause } : {}), ...(use.onStarting ? { onStarting: use.onStarting } : {}), notConnected: use.notConnected === true }).catch((error: unknown) => {
       logger.warn("cloud.wake_for_use_failed", { error: getErrorMessage(error) });
       return null;
     });
@@ -660,7 +661,7 @@ export function registerCloudIpc(args: {
     if (!machineKey) return null;
     return (async () => {
       // Not a cloud computer: null, so the caller takes the normal failure path.
-      if (!(await machines.knowsBox(machineKey))) return null;
+      if (!(await machines.knowsBox(machineKey))) return false;
       // A read `knowsBox` just made is fresh enough: no second read in a row.
       let instances = machines.recentInstances(5_000);
       if (!instances) {
@@ -671,13 +672,14 @@ export function registerCloudIpc(args: {
           new Promise<null>((resolve) => { setTimeout(() => resolve(null), 5_000).unref?.(); }),
         ]);
       }
-      const instance = instances ? cloudInstanceForMachine(instances, machineKey, target.hostname) : null;
+      if (!instances) return null;
+      const instance = cloudInstanceForMachine(instances, machineKey, target.hostname);
       if (!instance) return false;
       const state = cloudMachineState(instance.status);
       return state === "asleep" || state === "stopped" || state === "stopping";
     })().catch((error: unknown) => {
       logger.warn("cloud.asleep_check_failed", { error: getErrorMessage(error) });
-      return false;
+      return null;
     });
   });
 
@@ -699,7 +701,7 @@ export function registerCloudIpc(args: {
       if (!client) return null;
       instance = cloudInstanceForMachine(await client.listInstances(), machineKey, target.hostname);
       if (!instance || instance.status !== "running") return null;
-      probe = await client.exec(instance.id, CLOUD_ENTRYPOINT_SUPERVISOR_PROBE, { timeoutMs: 15_000 });
+      probe = await client.exec(instance.id, CLOUD_ENTRYPOINT_SUPERVISOR_PROBE, { timeoutMs: 15_000, onlyIfRunning: true });
     } catch (error) {
       // Unknown is not "blocked": the update goes out, and the computer's own
       // ADE refuses it there if it can't take it.
@@ -958,6 +960,7 @@ export function registerCloudIpc(args: {
    * Account level, by the computer's ADE Cloud id, like the list. Null when it
    * can't be read (an older server, no ADE Cloud access).
    */
+  let statusReadFailures = 0;
   ipcMain.handle(IPC.cloudComputerStatus, async (event, arg: { instanceId?: unknown }): Promise<CloudComputerStatus | null> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudComputerStatus)) return null;
     const instanceId = typeof arg?.instanceId === "string" ? arg.instanceId.trim() : "";
@@ -967,6 +970,17 @@ export function registerCloudIpc(args: {
       return (await provider.computerStatus?.(instanceId)) ?? null;
     } catch (error) {
       logger.warn("cloud.computer_status_read_failed", { error: getErrorMessage(error) });
+      // An open card reads every 12 s: Sentry gets the 1st, 10th, 100th… failure of this run, with the count.
+      statusReadFailures += 1;
+      if (statusReadFailures === 10 ** Math.round(Math.log10(statusReadFailures))) {
+        captureError(error, {
+          tags: { area: "ade-cloud", step: "computer_status" },
+          extra: { failuresThisRun: statusReadFailures },
+          fingerprint: ["ade-cloud", "computer-status-read"],
+          level: "warning",
+          handled: true,
+        });
+      }
       return null;
     }
   });
@@ -1130,7 +1144,7 @@ export function registerCloudIpc(args: {
       return null;
     });
     if (!client) return { state: "not_cloud" };
-    const result = await wakeCloudMachineForUse(client, { machineKey }, { logger, notConnected: true });
+    const result = await wakeCloudMachineForUse(client, { machineKey }, { logger, reason: "user_command", notConnected: true });
     if (result.state === "woken") sendToAllWindows(IPC.cloudStatusChanged);
     return result.state === "refused" ? { state: "refused", message: result.message } : { state: result.state };
   };

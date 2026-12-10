@@ -48,9 +48,17 @@ enum OwnedLinkSavedChatAnswer: Equatable {
 /// gone, and nothing pairs; a machine missing from the account list, or a
 /// failed pair, opens a saved copy when there is one. `copyLaneId` is the
 /// copy's lane (or the link's); a copy with no lane can't open.
-func ownedLinkSavedChatAnswer(_ read: CloudSavedChatLookup, copyLaneId: String?, stage: OwnedLinkMachineStage) -> OwnedLinkSavedChatAnswer {
+func ownedLinkSavedChatAnswer(
+  _ read: CloudSavedChatLookup,
+  copyLaneId: String?,
+  stage: OwnedLinkMachineStage,
+  computerResting: Bool = false
+) -> OwnedLinkSavedChatAnswer {
   let canOpen = read.copy != nil && copyLaneId != nil
   if read.computerDeleted == true { return canOpen ? .openCopy : .gone }
+  // A resting (asleep/stopped) DAEX Cloud computer never wakes just to open a
+  // chat link or push notification: open its saved copy directly.
+  if computerResting, canOpen { return .openCopy }
   if stage == .notConnected { return .carryOn }
   if canOpen { return .openCopy }
   // Never "isn't in your account" when the read failed: it may be the person's own deleted computer.
@@ -927,6 +935,24 @@ final class DeepLinkRouter {
   /// machine: once it does (at most 5 s), the chat opens there the way an
   /// outside link to another machine's chat does. Otherwise Work opens it on
   /// the chat's account project, as Activity's kept-lane open does.
+  /// Minimal read-only project summary for opening a resting cloud scope when
+  /// the account project list hasn't mapped this repository yet.
+  private static func restingCloudProjectSummary(id: String, origin: String?, fallbackName: String) -> MobileProjectSummary {
+    let parts = origin?.split(separator: "/").map(String.init) ?? []
+    let name = parts.last ?? fallbackName
+    return MobileProjectSummary(
+      id: id,
+      displayName: name,
+      rootPath: nil,
+      repoOwner: parts.count >= 3 ? parts[parts.count - 2] : nil,
+      repoName: parts.count >= 3 ? parts[parts.count - 1] : nil,
+      defaultBaseRef: nil,
+      laneCount: 0,
+      isAvailable: true,
+      isCached: true
+    )
+  }
+
   private func openSavedChatCopy(_ copy: CloudSavedChatRow, laneId: String, sync: SyncService) async {
     let request = WorkSessionNavigationRequest(
       sessionId: copy.chatId,
@@ -949,7 +975,13 @@ final class DeepLinkRouter {
       if !store.hasList { await store.refresh() }
       guard !Task.isCancelled else { return }
       guard let accountProject = savedChatAccountProject(copy.projectKey, in: store.liveProjects) else {
-        sync.landOnHub(notice: "\(Brand.name) couldn't find this chat's repository in your account, so it can't show the saved chat.")
+        let summary = Self.restingCloudProjectSummary(
+          id: copy.projectId ?? copy.projectKey ?? copy.chatId,
+          origin: copy.projectKey,
+          fallbackName: "Saved chat"
+        )
+        sync.openRestingCloudProjectScope(summary, origin: copy.projectKey)
+        KeptCloudLane.openChat(copy, laneId: laneId, sync: sync)
         return
       }
       sync.openAccountProjectScope(accountProject.id)
@@ -982,9 +1014,14 @@ final class DeepLinkRouter {
       guard !Task.isCancelled else { return }
       owner = machine()
     }
+    if !sync.cloudServerReadFinished {
+      await sync.refreshCloudServerInstances()
+      guard !Task.isCancelled else { return }
+    }
+    let computerResting = sync.isCloudMachineResting(accountMachineKey: ownership.accountMachineKey)
     // A chat link to a machine that isn't connected reads that machine's saved
-    // chats first (one read, reused after a failed pair): a deleted DAEX Cloud
-    // computer's chat opens from its saved copy, and nothing pairs.
+    // chats first (one read, reused after a failed pair): a deleted or resting
+    // DAEX Cloud computer's chat opens from its saved copy, and nothing wakes.
     var savedRead: CloudSavedChatLookup?
     /// True when the saved chats answered the link (opened the copy or said why not).
     func answeredFromSavedChats(_ stage: OwnedLinkMachineStage) async -> Bool {
@@ -994,7 +1031,7 @@ final class DeepLinkRouter {
       }
       guard !Task.isCancelled, let read = savedRead else { return true }
       let laneId = read.copy?.laneId ?? savedChat.laneId
-      switch ownedLinkSavedChatAnswer(read, copyLaneId: laneId, stage: stage) {
+      switch ownedLinkSavedChatAnswer(read, copyLaneId: laneId, stage: stage, computerResting: computerResting) {
       case .openCopy:
         guard let copy = read.copy, let laneId else { return false }
         await openSavedChatCopy(copy, laneId: laneId, sync: sync)
@@ -1016,6 +1053,43 @@ final class DeepLinkRouter {
     }
     let machineName = owner.displayName
     if !sync.isAccountMachineCurrent(owner), await answeredFromSavedChats(.notConnected) { return }
+
+    // A non-chat link (e.g. lane or PR) to a resting DAEX Cloud computer opens
+    // the project's account scope (GitHub Direct PRs / resting lane view)
+    // instead of waking the computer.
+    if computerResting, !sync.isAccountMachineCurrent(owner) {
+      let store = AccountProjectStore.shared
+      if !store.hasList { await store.refresh() }
+      guard !Task.isCancelled else { return }
+      let instanceOrigin = sync.cloudServerInstances.first(where: {
+        $0.machineKey?.lowercased() == ownership.accountMachineKey.lowercased()
+      })?.projectOrigin
+      let accountProject = store.liveProjects.first(where: { project in
+        project.copies.contains(where: {
+          $0.machineKey.lowercased() == ownership.accountMachineKey.lowercased()
+            && $0.checkoutId == ownership.projectId
+        })
+      }) ?? savedChatAccountProject(instanceOrigin, in: store.liveProjects)
+      if let accountProject {
+        sync.openAccountProjectScope(accountProject.id)
+        if let summary = sync.activeAccountProjectSummary {
+          open(summary)
+          return
+        }
+      }
+      if let instanceOrigin {
+        let summary = Self.restingCloudProjectSummary(
+          id: ownership.projectId,
+          origin: instanceOrigin,
+          fallbackName: "Project"
+        )
+        sync.openRestingCloudProjectScope(summary, origin: instanceOrigin)
+        open(summary)
+        return
+      }
+      sync.landOnHub(notice: "\(machineName) is resting. Open the project to view saved work, or wake it from \(Brand.cloudName).")
+      return
+    }
 
     let reached = await sync.ensureAccountMachineForNavigation(ownership.accountMachineKey)
     guard !Task.isCancelled else { return }

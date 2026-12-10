@@ -347,7 +347,7 @@ export async function runCloudPrWakes(
     const state: WakeState = { wake, wokenHere: new Map(), now, clock };
     const token = await tokenFor(env, runtime, userId, rows, now);
     if (token === "unreadable") {
-      for (const row of rows) if (await markUnreadable(env, row, state, "no_sign_in") === "woken") woken += 1;
+      for (const row of rows) await markUnreadable(env, row, state, "no_sign_in");
       return;
     }
     if (!token) return;
@@ -421,32 +421,22 @@ async function stopAccountForRateLimit(env: PrWakeEnv, row: PrWakeRow, retryAt: 
 }
 
 /**
- * A pull request the account's sign-in can't read. Read again hourly; the
- * first time, the computer is woken (one wake per cooldown) to read it with
- * its own `gh`, and its next send answers `serverWatched: false`. A wake that
- * can pass leaves the row readable, so the next try after the cooldown wakes
- * it again.
+ * A pull request the account's sign-in can't read. Mark it unreadable and back
+ * off hourly without waking the resting computer (a missing or revoked GitHub
+ * App sign-in must never wake sleeping boxes).
  */
-async function markUnreadable(env: PrWakeEnv, row: PrWakeRow, state: WakeState, cause: string | number): Promise<WakeOutcome | null> {
+async function markUnreadable(env: PrWakeEnv, row: PrWakeRow, state: WakeState, cause: string | number): Promise<void> {
   const { now } = state;
   if (row.unreadable === 1) {
     await backOffRows(env, [row], now + REFUSED_BACKOFF_MS);
-    return null;
+    return;
   }
-  const outcome = await wakeOnce(env, row, state);
-  logCloud("cloud.pr_wake_unreadable", { userId: row.user_id, instanceId: row.instance_id, cause, outcome });
-  // The computer sent a new list meanwhile: that list stands as sent.
-  if (outcome === "obsolete") return outcome;
-  if (PR_RETRIED_WAKE_OUTCOMES.has(outcome)) {
-    await backOffRows(env, [row], now + CLOUD_PR_WAKE_COOLDOWN_MS);
-    return outcome;
-  }
+  logCloud("cloud.pr_wake_unreadable", { userId: row.user_id, instanceId: row.instance_id, cause, outcome: "skipped" });
   // Only the row this tick read: a list the computer sent meanwhile stays as sent.
   await env.DB.prepare(`
     update cloud_pr_wakes set unreadable = 1, last_checked_at = ?, next_check_at = max(next_check_at, ?)
     where instance_id = ? and repo_owner = ? and repo_name = ? and pr_number = ? and updated_at = ?
   `).bind(now, now + REFUSED_BACKOFF_MS, row.instance_id, row.repo_owner, row.repo_name, row.pr_number, row.updated_at).run();
-  return outcome;
 }
 
 async function readGithub(fetchImpl: typeof fetch, url: string, token: string, etag: string | null, clock: () => number): Promise<GithubRead> {
@@ -664,7 +654,10 @@ async function checkRow(
   };
   const repo = `${runtime.config.apiBase}/repos/${encodeURIComponent(row.repo_owner)}/${encodeURIComponent(row.repo_name)}`;
   const pr = await get(`${repo}/pulls/${row.pr_number}`, row.etag);
-  if (isUnreadable(pr.status)) return markUnreadable(env, row, state, pr.status);
+  if (isUnreadable(pr.status)) {
+    await markUnreadable(env, row, state, pr.status);
+    return null;
+  }
   if (pr.status !== 304 && (pr.status !== 200 || !pr.body)) {
     await backOffRows(env, [row], now + FAILED_BACKOFF_MS);
     return null;

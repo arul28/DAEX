@@ -43,6 +43,7 @@ import { foreignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
 import { writeFileAtomic } from "../state/durableFile";
 import {
+  EXTERNAL_WAKE_TEXT_MAX,
   externalChatContext,
   rememberChildWakeToken,
   rememberExternalChat,
@@ -164,7 +165,6 @@ const MAX_PENDING = 500;
 /** An ask whose turn never settled (the session was deleted) is dropped after a week. */
 const PENDING_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
 const SUMMARY_MAX_CHARS = 4_000;
-const WAKE_TEXT_MAX_CHARS = 6_000;
 const SEEN_MAX = 4_000;
 
 function readAsk(value: unknown): BotAskArgs | null {
@@ -355,7 +355,7 @@ export function createBotAskRelay(deps: BotAskRelayDeps): BotAskRelay {
     const status = outcome === "failed" ? "failed" as const : "completed" as const;
     const summary = cutTextAtCodePoint(answer, SUMMARY_MAX_CHARS);
     const wakeText = outcome === "answered"
-      ? cutTextAtCodePoint(`${name} answered your ask:\n\n${answer}`, WAKE_TEXT_MAX_CHARS)
+      ? cutTextAtCodePoint(`${name} answered your ask:\n\n${answer}`, EXTERNAL_WAKE_TEXT_MAX)
       : outcome === "no_reply"
         ? `${name} finished its turn on your ask without a reply.`
         : `${name} could not answer your ask: its turn failed.`;

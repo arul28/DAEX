@@ -246,7 +246,7 @@ struct AndroidDeviceViewer: View {
       .onChange(of: model.notice) { _, notice in
         if let notice { stageTouch.flashHint(notice, haptic: .warning) }
       }
-      .notesLaneWatching(laneId: laneId, using: syncService)
+      .notesLaneWatching(laneId: laneId, tool: "android", using: syncService)
       .onDisappear {
         tracker.cancelTasks()
         model.stop()
@@ -518,6 +518,23 @@ struct AndroidDeviceViewer: View {
     LiveStageMenuPanel {
       LiveStageMenuHeader(title: deviceName, detail: ribbon, recording: model.status?.recording?.active == true)
 
+      LiveStageSourceSwitcherRow(
+        kind: .android,
+        sessionId: chatSessionId,
+        laneId: laneId,
+        currentLabel: model.machineName,
+        isAgentActive: model.status?.owner != nil,
+        onMenuDismiss: { menuOpen = false }
+      )
+
+      LiveStageHoldMenuRow(
+        holdKind: "android",
+        sessionId: chatSessionId,
+        laneId: laneId,
+        onHandBack: { model.endControl() },
+        onActionDone: { menuOpen = false }
+      )
+
       if let crash = model.status?.appCrash, crash.id != nil {
         Text(crashLine(crash))
           .font(.caption)
@@ -530,6 +547,7 @@ struct AndroidDeviceViewer: View {
       if controlling {
         LiveStageMenuRow(title: "Return to agent", systemImage: "arrow.uturn.backward") {
           model.endControl()
+          releaseServerToolHoldIfHeld(sessionId: chatSessionId, kind: "android", laneId: laneId, using: syncService)
           menuOpen = false
         }
         .accessibilityIdentifier("AndroidViewer.StopControl")

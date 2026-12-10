@@ -313,9 +313,13 @@ struct WorkChatMessageFold {
       // read; the person sees the sender on the row (desktop `foldedMessage`).
       // Only a message the host marked as another sender's has one, so a
       // person's own text that starts the same way stays whole.
+      // A message passed on to a chat that moved to another machine carries
+      // its sender's note in the text (desktop `hasMessageSource`).
       let fromSender = envelope.userMessageProvenance != nil
         || envelope.userMessageBotAuthor != nil
         || envelope.userMessageSentThroughMcp
+        || envelope.userMessageAdeReason == "chat_wait"
+        || envelope.userMessageAdeReason == "automation_message"
       let text = fromSender ? workWithoutMessageSourceNote(rawText) : rawText
       previousEnvelopeWasAssistantText = false
       // Queued steers render as inline cards above the composer and do not end an in-flight turn.
@@ -2881,6 +2885,14 @@ func derivePendingWorkSteers(from transcript: [WorkChatEnvelope]) -> [WorkPendin
         // "Delivering…" is followed by the turn's own user row with no steer
         // id: that row is this steer's echo, not a twin's delivery.
         queuedSteerIdsByText.settleSteerId(steerId, message: message, awaitingEcho: &awaitingEchoByText)
+      } else if let steerId, workSystemNoticeMovesQueuedSteer(message) {
+        // Moved off this chat (to another machine or a new chat), not sent:
+        // its chip goes, and a later queued row (it came back) shows it again.
+        // Out of the text indexes too, so a fresh send of the same words is
+        // never taken for it.
+        queue.removeValue(forKey: steerId)
+        queuedSteerIdsByText.removeSteerId(steerId)
+        awaitingEchoByText.removeSteerId(steerId)
       }
     case .queueReordered(let steerIds):
       // The host's order after a reorder. Ids it does not name (queued after
@@ -2985,6 +2997,12 @@ func workDeliveredQueueNoticeIds(_ transcript: [WorkChatEnvelope]) -> Set<String
 /// Mirrors `isSteerDeliveringNotice` in apps/desktop/src/shared/chatTranscript.ts.
 func workIsQueuedDeliveryNotice(_ message: String) -> Bool {
   message.range(of: #"\bdelivering\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+}
+
+/// A steer's notice says it moved off this chat ("Queued message moved to …"),
+/// as desktop's `steerNoticeMovesSteer` reads it.
+func workSystemNoticeMovesQueuedSteer(_ message: String) -> Bool {
+  message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("queued message moved to")
 }
 
 func workSystemNoticeResolvesQueuedSteer(_ message: String) -> Bool {

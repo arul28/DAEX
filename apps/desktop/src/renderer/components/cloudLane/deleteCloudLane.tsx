@@ -8,6 +8,7 @@ import { ipcErrorMessage } from "../../lib/format";
 import { dismissToast, getToasts, showToast } from "../app/toast/toastStore";
 import { CloudMark, ADE_CLOUD_NAME } from "../remoteTargets/cloudBrand";
 import { confirmDialog } from "../ui/dialog";
+import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneComputerOfLane, cloudLaneLifeAvailable, cloudLaneWorkState, deleteCloudLane, freeCloudLane, pushCloudLaneWork } from "./cloudLaneActions";
 import { refreshCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { CloudLaneSavedWork } from "./CloudLaneSavedWork";
@@ -77,9 +78,9 @@ export const CLOUD_LANE_JOB_RESULT_MS = 0;
  *
  * One flow with feedback from the click: on an awake computer the work check
  * starts at once, and the question (`askFirst`) shows at the same moment
- * instead of after the check. The check wakes a sleeping computer, so on one
- * that is not known to be awake it starts only after the yes: a Cancel never
- * spends hours on a wake. One progress toast ("Deleting fix-login…") then turns into the
+ * instead of after the check. On a resting computer the check reads saved
+ * backups without waking it (and only wakes when the person explicitly clicks
+ * "Wake & check"). One progress toast ("Deleting fix-login…") then turns into the
  * result, and the lane's row says where the delete is (`useCloudLaneDeletes`).
  *
  * Every place that deletes a cloud lane calls this: the dashboard, the Lanes
@@ -127,7 +128,7 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
     dismissible: false,
     replayMask: { title: true },
   });
-  const readWork = (): Promise<CloudLaneWorkState> => cloudLaneWorkState(instanceId).catch((error: unknown) => {
+  const readWork = (wake = false): Promise<CloudLaneWorkState> => cloudLaneWorkState(instanceId, wake ? { wake: true } : undefined).catch((error: unknown) => {
     // The check itself failed: warn as if there were work, never delete blind.
     console.warn("[cloud] checking a lane's work before its delete failed", error);
     return { unpushed: null, unpushedLanes: [], message: ipcErrorMessage(error) || null };
@@ -140,7 +141,8 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
   try {
     setDeletePhase(instanceId, "checking");
     // On an awake computer the check runs while the question is up, so a yes
-    // rarely waits on it. Anywhere else it would wake the computer, so it waits for the yes.
+    // rarely waits on it. On a resting computer it runs after the yes and reads
+    // saved backups without waking unless the person clicks "Wake & check".
     const laneComputer = adeCloudLaneComputersNow().find((computer) => computer.instanceId === instanceId) ?? null;
     const awake = laneComputer?.state === "running";
     let checking: Promise<CloudLaneWorkState> | null = awake || !input.askFirst ? readWork() : null;
@@ -164,6 +166,7 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
       if (work.unpushed === false) break;
       dismissToast(toastId);
       let pushFirst = false;
+      let wakeToCheck = false;
       const confirmed = await confirmDialog({
         title: work.unpushed ? `${laneName} has work that isn't on GitHub` : `${BRAND.NAME} couldn't check ${laneName} for unpushed work`,
         message: work.unpushed
@@ -179,8 +182,23 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
             {work.unpushedLanes.length ? <UnpushedList lanes={work.unpushedLanes} /> : null}
             {/* The work ADE Cloud saved at its last rest: a download with no wake, also at 0 hours. */}
             {laneComputer ? <CloudLaneSavedWork laneId={laneComputer.laneId} laneName={laneName} /> : null}
-            {/* A stopped Mac can't push without a start, which this dialog never makes. */}
-            {work.macAtRest ? null : (
+            {work.canWakeToCheck ? (
+              <>
+                <button
+                  type="button"
+                  className="kit-btn"
+                  data-size="sm"
+                  onClick={() => {
+                    wakeToCheck = true;
+                    dismiss();
+                  }}
+                >
+                  <CloudArrowUp size={13} />
+                  Wake &amp; check
+                </button>
+                <p className="adecl-delete-note">Wake this computer to check for unpushed git work before deleting.</p>
+              </>
+            ) : work.macAtRest ? null : (
               <>
                 <button
                   type="button"
@@ -200,6 +218,12 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
           </div>
         ),
       });
+      if (wakeToCheck) {
+        progress("Waking computer to check for unpushed work…");
+        await noteCloudPersonStart(instanceId);
+        checking = readWork(true);
+        continue;
+      }
       if (!pushFirst) {
         if (!confirmed) return false;
         break;

@@ -649,14 +649,45 @@ struct LiveStagePlacementMenu: View {
 
 /// The stage's backdrop in the app's own colours (the viewer above it is
 /// drawn dark).
+private struct LiveStageTransparentBackdropKey: EnvironmentKey {
+  static let defaultValue = false
+}
+
+private struct LiveStageEmbeddedInDrawerKey: EnvironmentKey {
+  static let defaultValue = false
+}
+
+extension EnvironmentValues {
+  /// True when a viewer is embedded inside the Work Tools Drawer so the
+  /// drawer's own violet-indigo mesh backdrop shows cleanly around the device
+  /// instead of black letterbox bars.
+  var liveStageTransparentBackdrop: Bool {
+    get { self[LiveStageTransparentBackdropKey.self] }
+    set { self[LiveStageTransparentBackdropKey.self] = newValue }
+  }
+
+  /// True when a viewer is embedded inside `WorkUnifiedToolsDrawer`, which
+  /// already renders its own `WorkDeviceSourceBar` with live callbacks above
+  /// the viewport (hides duplicate LiveStage-only source controls).
+  var liveStageEmbeddedInDrawer: Bool {
+    get { self[LiveStageEmbeddedInDrawerKey.self] }
+    set { self[LiveStageEmbeddedInDrawerKey.self] = newValue }
+  }
+}
+
 struct LiveStageBackdrop: View {
   let presentation: LiveStagePresentation
   @Environment(\.liveStageHostColorScheme) private var hostScheme
+  @Environment(\.liveStageTransparentBackdrop) private var transparentBackdrop
   @Environment(\.colorScheme) private var scheme
 
   var body: some View {
-    presentation.backdrop
-      .environment(\.colorScheme, presentation.isPane ? (hostScheme ?? scheme) : scheme)
+    if transparentBackdrop {
+      Color.clear
+    } else {
+      presentation.backdrop
+        .environment(\.colorScheme, presentation.isPane ? (hostScheme ?? scheme) : scheme)
+    }
   }
 }
 
@@ -982,16 +1013,17 @@ struct LiveStageRoundButton: View {
 // MARK: - Still watching
 
 extension View {
-  /// Keeps the lane's DAEX Cloud computer awake while a person watches its
-  /// screen here: once a minute, with a touch in the last 3 minutes, as the
-  /// desktop's "still watching".
-  func notesLaneWatching(laneId: String, using syncService: SyncService) -> some View {
-    modifier(LaneWatchNote(laneId: laneId, syncService: syncService))
+  /// Keeps the lane's DAEX Cloud computer awake while a person actively
+  /// interacts with its live screen here: once a minute, only when the screen
+  /// saw a real touch within the last 2.5 minutes (150 s), matching desktop/web.
+  func notesLaneWatching(laneId: String, tool: String, using syncService: SyncService) -> some View {
+    modifier(LaneWatchNote(laneId: laneId, tool: tool, syncService: syncService))
   }
 }
 
 private struct LaneWatchNote: ViewModifier {
   let laneId: String
+  let tool: String
   let syncService: SyncService
   @State private var touches = LaneWatchTouches()
 
@@ -1001,8 +1033,8 @@ private struct LaneWatchNote: ViewModifier {
       .task(id: laneId) {
         touches.last = Date()
         while !Task.isCancelled {
-          if Date().timeIntervalSince(touches.last) < 3 * 60 {
-            await syncService.noteLaneWatching(laneId: laneId)
+          if Date().timeIntervalSince(touches.last) < 150 {
+            await syncService.noteLaneWatching(laneId: laneId, tool: tool)
           }
           try? await Task.sleep(for: .seconds(60))
         }

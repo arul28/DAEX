@@ -14,6 +14,14 @@ not database sync and not a provider-session migration.
   store, outbox files, `inspectLane` (every source blocker with its fix).
 - `apps/desktop/src/main/services/chat/handoffGitBundle.ts` — opt-in transfer of
   uncommitted and unpushed work.
+- `apps/desktop/src/main/services/chat/crossMachineCarriedWork.ts` — what a move
+  carries beyond history: live PR watches and the person's usage-limit-held
+  messages (packing, capsule checks, starting them on arrival, settling the
+  source); `queuedSteer.ts` holds the queued-message type it shares.
+- `apps/desktop/src/main/services/chat/movedChatForwarding.ts` — the copy a
+  chat left passes reports, scout answers, notices and DAEX's own messages on
+  to the moved chat (`forwardToMovedParent`, `passMessageToMovedChat`), warns
+  when one can't go or never arrived, and keeps forwarding after it is deleted.
 - `apps/desktop/src/main/services/chat/agentChatService.ts` — capsule creation
   and validation, destination preflight and acceptance, fork materialization.
 - `apps/desktop/src/shared/crossMachineHandoff.ts`,
@@ -103,6 +111,17 @@ refused.
 
 ### After the move
 
+While a move is `sending`, deliveries DAEX makes itself (scheduled work,
+drafts, PR and terminal watches, waits, held background work, reports,
+usage-limit continues, automation steps, other agents' messages) are held and
+tried again, never written into the old copy. Scheduled rows stay `scheduled`,
+so a job the destination recreated is cancelled here when the move lands. A
+direct send gets `chat_move_in_flight` ("moving to <machine> right now"). When
+the move lands, those deliveries get the moved-away handling below. When it
+fails, they are delivered here. An automation's message step is queued in the
+brain's outbox instead (the step succeeds) and delivered wherever the chat ends
+up. The person's own messages are not held.
+
 After `continued` the source is locked: scheduled work, CLI resumes, recovery,
 automations, subagent reports, PR Watch, usage-limit resumes and drafts start no
 turn there; agent and remote turn requests get a typed refusal naming the
@@ -110,6 +129,20 @@ destination. The banner reads **Continues on <machine>** with **Open on
 <machine>** and **Work here instead** (`acknowledgeCrossMachineHandoff`, sets
 `resumedHere`). Desktop sends from the source composer route to the destination;
 iOS asks first. A locked chat cannot be moved again (`chat_moved_away`).
+
+A move also carries the chat's live PR watches (`capsule.prWatches`, by GitHub
+coordinates, with what each already told) and the person's own messages a usage
+limit held in its queue (`capsule.heldMessages`). The destination starts them
+after the arrival turn is dispatched (queued behind it, and kept through a
+restart like any queued message) and answers `prWatchIds` and
+`heldMessageIds`; the source stops or drops exactly those. A watch the
+destination could not start (or an older destination) stays parked on the
+source with a warning notice there. Held messages need `heldMessageSupport` in
+the destination's preflight. A queue holding files or another sender's message
+(an agent, scout or guest) refuses the move with a reason. While the move is
+`sending`, a held message can't be cancelled, edited or reordered
+(`chat_move_in_flight`): it travels as packed. A return home carries both the
+same way.
 
 ### Coming back
 

@@ -1,5 +1,5 @@
 import type { AdeMessageAuthor, AgentChatFileRef, DraftEntry } from "../../../shared/types/chat";
-import { isMovedAwayChatError } from "../../../shared/crossMachineMoveLock";
+import { isHeldForChatMove } from "../../../shared/crossMachineMoveLock";
 import type { Logger } from "../logging/logger";
 
 /**
@@ -208,7 +208,9 @@ export async function deliverDraft(
     return { status: "sent", firedAt: new Date(nowMs).toISOString() };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (isMovedAwayChatError(error)) {
+    // Moved away, or moving right now: held like a move-away lock, so the
+    // time held doesn't use up a strict or grace window.
+    if (isHeldForChatMove(error)) {
       return withResumeSchedule({
         status: "retry",
         error: message,

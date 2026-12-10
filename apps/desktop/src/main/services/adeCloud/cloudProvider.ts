@@ -218,8 +218,8 @@ export type CloudProvider = {
   setInstanceMetadata(id: string, metadata: Record<string, string>): Promise<void>;
   /** Whether the server can make a computer right now (its pinned image exists). */
   hasTemplate(): Promise<boolean>;
-  /** Runs `sh -c command` on the machine. A non-zero exit is a result, not an error. Wakes a sleeping machine. */
-  exec(id: string, command: string, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<CloudExecResult>;
+  /** Runs `sh -c command` on the machine. A non-zero exit is a result, not an error. Pass `onlyIfRunning: true` so the server refuses (409) instead of waking a sleeping box. */
+  exec(id: string, command: string, options?: { timeoutMs?: number; signal?: AbortSignal; onlyIfRunning?: boolean }): Promise<CloudExecResult>;
   /**
    * A Stripe checkout page for a plan (Plus when left out). On a paid account
    * asking for its other plan the server changes the plan itself and answers

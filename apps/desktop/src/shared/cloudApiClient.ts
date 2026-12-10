@@ -14,6 +14,7 @@
  */
 
 import { ACCOUNT_MACHINE_KEY_HEADER } from "./accountDirectory";
+import type { RoutineEventFilter } from "./routineEventFilter";
 import type {
   AgentLedgerDeleteResponse,
   AgentLedgerReportRequest,
@@ -636,10 +637,10 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       args: { who?: string | null; reason?: string | null; keepLane?: { branchRef: string | null; onlyIfSaved?: boolean }; keepChats?: boolean; onlyIfRestedAt?: number } = {},
     ) =>
       request<{ deleted: true }>("DELETE", instancePath(instanceId), { body: args }),
-    /** Runs a shell command on the computer; the server wakes a sleeping one for it (that uses hours). */
-    exec: (instanceId: string, command: string, timeoutMs: number) =>
+    /** Runs a shell command on the computer; set `onlyIfRunning` to fail with 409 `computer_asleep` instead of waking a resting box. */
+    exec: (instanceId: string, command: string, timeoutMs: number, options?: { onlyIfRunning?: boolean }) =>
       request<{ exitCode: number; stdout: string; stderr: string }>("POST", `${instancePath(instanceId)}/exec`, {
-        body: { command, timeoutMs },
+        body: { command, timeoutMs, ...(options?.onlyIfRunning ? { onlyIfRunning: true } : {}) },
         timeoutMs: timeoutMs + 15_000,
       }),
 
@@ -1054,10 +1055,10 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** Null also when Jira has no such issue (or this sign-in can't see it). */
     jiraIssue: (issue: CloudJiraIssueRequest) =>
       orNullOn404(() => request<CloudJiraIssueResult>("POST", CLOUD_EDGE_PATHS.jiraIssue, { body: issue })),
-    /** From the computer, at rest: the event topics that wake it (the whole list; `[]` removes it). */
-    putEventWakes: (instanceId: string, topics: string[]) =>
+    /** From the computer, at rest: the event topics and optional per-topic filters that wake it (the whole list; `[]` removes it). */
+    putEventWakes: (instanceId: string, topics: string[], filters?: Record<string, RoutineEventFilter[]>) =>
       orNullOn404(() => request<CloudEventWakesResult>("PUT", cloudInstanceEventWakesPath(instanceId), {
-        body: { topics } satisfies CloudEventWakesRequest,
+        body: { topics, ...(filters && Object.keys(filters).length > 0 ? { filters } : {}) } satisfies CloudEventWakesRequest,
         headers: { [CLOUD_INSTANCE_HEADER]: instanceId },
       })),
     /**

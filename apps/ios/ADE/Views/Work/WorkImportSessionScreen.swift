@@ -864,7 +864,7 @@ struct WorkImportSessionScreen: View {
   private func loadRemoteLanes(machineKey: String) async {
     remoteLanesLoading = true
     defer { if sourceKey == machineKey { remoteLanesLoading = false } }
-    let live = await syncService.machineFleet?.connect(machineKey: machineKey) ?? false
+    let live = await syncService.machineFleet?.connect(machineKey: machineKey, wake: false) ?? false
     guard sourceKey == machineKey else { return }
     guard let repo = syncService.remoteLaneRepo(machineKey: machineKey) else {
       sourceError = "That machine has no checkout of this project."

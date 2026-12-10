@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLOUD_LANE_BRANCH_METADATA, CLOUD_LANE_ID_METADATA, CLOUD_LANE_NAME_METADATA } from "../../../shared/cloudLaneLaunch";
-import { CLOUD_MAC_AT_REST_WORK_MESSAGE, CLOUD_WORK_UNREAD_MESSAGE, type CloudLaneWorkLane } from "../../../shared/cloudLaneLife";
+import { CLOUD_LINUX_AT_REST_WORK_MESSAGE, CLOUD_MAC_AT_REST_WORK_MESSAGE, CLOUD_WORK_UNREAD_MESSAGE, type CloudLaneWorkLane } from "../../../shared/cloudLaneLife";
 import { createCloudLaneLife, type CloudLaneLifeDeps } from "./cloudLaneLife";
 import { CLOUD_FORMER_MACHINE_KEYS_METADATA, CLOUD_MACHINE_KEY_METADATA } from "./cloudMachines";
 import type { CloudInstance, CloudProvider } from "./cloudProvider";
@@ -167,23 +167,29 @@ describe("cloud lane life: the work check", () => {
   });
 
   // A computer at rest is checked without a wake where the account can answer: from the backups it saved at rest,
-  // and a stopped Mac never starts for the check (the delete warns instead). Only a Linux computer is still asked.
-  it.each<[string, Partial<CloudInstance>, { asked: boolean; unpushed: boolean | null; message: string | null; macAtRest?: true }]>([
-    ["a stopped Mac whose work isn't known as saved", { status: "stopped", os: "mac" }, { asked: false, unpushed: null, message: CLOUD_MAC_AT_REST_WORK_MESSAGE, macAtRest: true }],
-    ["a starting Mac", { status: "starting", os: "mac" }, { asked: false, unpushed: null, message: CLOUD_MAC_AT_REST_WORK_MESSAGE, macAtRest: true }],
-    ["a stopped Mac that rested with every lane saved", { status: "stopped", os: "mac", backups: { saved: true, problems: [] } }, { asked: false, unpushed: true, message: null, macAtRest: true }],
-    ["an asleep Linux computer that rested with every lane saved", { status: "stopped", os: "linux", backups: { saved: true, problems: [] } }, { asked: false, unpushed: true, message: null }],
-    ["an asleep Linux computer not known as saved", { status: "stopped", os: "linux" }, { asked: true, unpushed: false, message: null }],
-    ["a running Mac", { status: "running", os: "mac" }, { asked: true, unpushed: false, message: null }],
-    ["a computer the account's read fails for", UNREADABLE, { asked: false, unpushed: null, message: CLOUD_WORK_UNREAD_MESSAGE }],
-  ])("the work check of %s", async (_label, computer, expected) => {
+  // and neither a stopped Mac nor an asleep Linux box without saved backups wakes automatically unless explicitly asked (`wake: true`).
+  it.each<[string, Partial<CloudInstance>, { wake?: boolean }, { asked: boolean; unpushed: boolean | null; message: string | null; macAtRest?: true; canWakeToCheck?: true }]>([
+    ["a stopped Mac whose work isn't known as saved", { status: "stopped", os: "mac" }, {}, { asked: false, unpushed: null, message: CLOUD_MAC_AT_REST_WORK_MESSAGE, macAtRest: true }],
+    ["a starting Mac", { status: "starting", os: "mac" }, {}, { asked: false, unpushed: null, message: CLOUD_MAC_AT_REST_WORK_MESSAGE, macAtRest: true }],
+    ["a stopped Mac that rested with every lane saved", { status: "stopped", os: "mac", backups: { saved: true, problems: [] } }, {}, { asked: false, unpushed: true, message: null, macAtRest: true }],
+    ["an asleep Linux computer that rested with every lane saved", { status: "stopped", os: "linux", backups: { saved: true, problems: [] } }, {}, { asked: false, unpushed: true, message: null }],
+    ["an asleep Linux computer not known as saved (default no-wake)", { status: "stopped", os: "linux" }, {}, { asked: false, unpushed: null, message: CLOUD_LINUX_AT_REST_WORK_MESSAGE, canWakeToCheck: true }],
+    ["an asleep Linux computer not known as saved (explicit wake)", { status: "stopped", os: "linux" }, { wake: true }, { asked: true, unpushed: false, message: null }],
+    ["a running Mac", { status: "running", os: "mac" }, {}, { asked: true, unpushed: false, message: null }],
+    ["a computer the account's read fails for", UNREADABLE, {}, { asked: false, unpushed: null, message: CLOUD_WORK_UNREAD_MESSAGE }],
+  ])("the work check of %s", async (_label, computer, opts, expected) => {
     facts = computer;
     const { lane, machines } = build();
 
-    const result = await lane.workState({ instanceId: INSTANCE });
+    const result = await lane.workState({ instanceId: INSTANCE, ...opts });
 
     expect(machines.runPushWork).toHaveBeenCalledTimes(expected.asked ? 1 : 0);
-    expect({ unpushed: result.unpushed, message: result.message, macAtRest: result.macAtRest }).toEqual({ unpushed: expected.unpushed, message: expected.message, macAtRest: expected.macAtRest });
+    expect({ unpushed: result.unpushed, message: result.message, macAtRest: result.macAtRest, canWakeToCheck: result.canWakeToCheck }).toEqual({
+      unpushed: expected.unpushed,
+      message: expected.message,
+      macAtRest: expected.macAtRest,
+      canWakeToCheck: expected.canWakeToCheck,
+    });
     if (expected.unpushed) expect(result.unpushedLanes.map((entry) => [entry.laneId, entry.ahead])).toEqual([["lane_1", 2]]);
   });
 

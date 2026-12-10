@@ -1059,6 +1059,9 @@ extension SyncService {
     if let project = activeAccountProjectForCloud {
       return "\(project.host)/\(project.owner)/\(project.name)".lowercased()
     }
+    if let resting = nonEmptyTrimmed(activeRestingCloudProjectOrigin)?.lowercased() {
+      return resting
+    }
     guard let owner = nonEmptyTrimmed(activeProject?.repoOwner), let name = nonEmptyTrimmed(activeProject?.repoName) else { return nil }
     return "github.com/\(owner)/\(name)".lowercased()
   }

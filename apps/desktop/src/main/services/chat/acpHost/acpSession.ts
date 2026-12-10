@@ -54,7 +54,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentChatEvent } from "../../../../shared/types";
 import type { Logger } from "../../logging/logger";
 import { getErrorMessage, settleWithin } from "../../shared/utils";
-import { registryBridgeLaunch, resolveDaexCliSpawn } from "../mcpRegistryLaunch";
+import { DAEX_APPS_MCP_SERVER_NAME, registryBridgeLaunch, resolveDaexCliSpawn } from "../mcpRegistryLaunch";
 import {
   AcpConnectionClosedError,
   AcpRpcError,
@@ -850,7 +850,13 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
   let initialModeId: string | null = null;
   const systemPromptAppend = args.systemPromptAppend?.trim() || null;
   const entryMeta = systemPromptAppend && dialect.systemPromptMeta ? dialect.systemPromptMeta(systemPromptAppend) : null;
-  const eagerMcpNames = [...leaseNames];
+  // DAEX's own servers load eagerly: the leases, and `daex-apps` (connected
+  // apps), whose compact tool entries (composioMcpCompact.ts) fit agy's
+  // smallest-first eager budget even beside a large lease like `daex-cto`.
+  const eagerMcpNames = [
+    ...leaseNames,
+    ...effectiveMcpServers.some((server) => server.name === DAEX_APPS_MCP_SERVER_NAME) ? [DAEX_APPS_MCP_SERVER_NAME] : [],
+  ];
   const eagerMcpMeta = eagerMcpNames.length && dialect.eagerMcpServersMeta
     ? dialect.eagerMcpServersMeta(eagerMcpNames)
     : null;

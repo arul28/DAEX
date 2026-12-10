@@ -2,16 +2,23 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createCrossScopeChats, type CrossScopeChatsDeps } from "./crossScopeChats";
+import {
+  createCrossScopeChats,
+  type CloudQueueWakeHandoffTarget,
+  type CrossScopeChatsDeps,
+  type RemoteWakePayload,
+} from "./crossScopeChats";
 import { MachineNotFoundError } from "../account/machineBridge";
 import {
+  childWakeToken,
   configureExternalChatStore,
+  movedChatOfDeletedCopy,
   rememberChildWakeToken,
   rememberExternalChat,
   rememberForwardedParentWakeToken,
   type ExternalParentWake,
 } from "../../../../desktop/src/main/services/chat/externalChats";
-import { createCloudChatMessageQueue } from "../cloudChats/cloudChatMessageQueue";
+import { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason } from "../cloudChats/cloudChatMessageQueue";
 import { outboxRestWakeAfterMs } from "../power/cloudRestWake";
 import { botAskChildSessionId, createBotAskRelay } from "../../../../desktop/src/main/services/chat/botAskRelay";
 import { BOT_ASKS_PER_BOT_PER_DAY, BOT_ASK_MAX_HOPS, type BotAskArgs } from "../../../../desktop/src/shared/types/bots";
@@ -20,6 +27,7 @@ function fakeRuntime(ids: string[], deliver: () => Promise<string> = async () =>
   const chats = {
     deliverExternalChildCompletion: vi.fn(deliver),
     noteExternalParentUnreachable: vi.fn(),
+    noteForwardUndelivered: vi.fn(),
   };
   const runtime = {
     agentChatService: {
@@ -596,6 +604,44 @@ describe("cross-scope chat wakes", () => {
     expect(destProject.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(2);
   });
 
+  it("hands a durable forward back when its outbox can't be saved, keeping no copy a restart would lose", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cross-scope-"));
+    dirs.push(stateDir);
+    // The outbox file can't be written: its name is taken by a directory.
+    fs.mkdirSync(path.join(stateDir, "external-parent-wakes.json", "taken"), { recursive: true });
+    const deliverRemote = vi.fn(async () => "delivered" as const);
+    const { service } = setup({ deliverRemote, stateDir });
+    const target = "remote:dest-box:moved-parent-dest";
+    rememberExternalChat(target, { scope: null, machineKey: "dest-box", machineName: "Mac Studio", permissionLevel: null });
+    rememberForwardedParentWakeToken(target, "move-tok");
+
+    expect(service.router.route(wake(target, "turn-1", "child-a"), { durable: true })).toBe(false);
+    await service.pump();
+    expect(deliverRemote).not.toHaveBeenCalled();
+
+    // Without `durable` it is still tried from memory, as before.
+    expect(service.router.route(wake(target, "turn-2", "child-a"))).toBe(true);
+    await service.pump();
+    expect(deliverRemote).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells the copy a moved chat left when a report it passed on is refused, since its child may not be here to tell", async () => {
+    const oldCopy = fakeRuntime(["old-copy"]);
+    const { service } = setup({ project: oldCopy, deliverRemote: async () => "refused" });
+    const target = "remote:dest-box:moved-parent-dest";
+    rememberExternalChat(target, { scope: null, machineKey: "dest-box", machineName: "Mac Studio", permissionLevel: null });
+    rememberForwardedParentWakeToken(target, "move-tok");
+
+    expect(service.router.route(wake(target, "turn-1", "child-elsewhere"), { durable: true, forwardedFrom: "old-copy" })).toBe(true);
+    await service.pump();
+    expect(oldCopy.chats.noteForwardUndelivered).toHaveBeenCalledWith({
+      sessionId: "old-copy",
+      machineName: "Mac Studio",
+      wake: expect.objectContaining({ childSessionId: "child-elsewhere", wakeText: "Your subagent finished" }),
+      reason: "refused",
+    });
+  });
+
   it("hands undelivered waking remote outbox entries to the account queue before rest, keeps non-cloud targets for rest-wake retry, and drains origin:wake on the receiver", async () => {
     const deliverRemote = vi.fn(async () => "failed" as const);
     const { service } = setup({ deliverRemote });
@@ -627,8 +673,8 @@ describe("cross-scope chat wakes", () => {
     expect(handedToQueue[0]!.parentChatSessionId).toBe("parent-c");
     // Peer notices are never handed to the waking cloud queue.
     expect(handedToQueue.some((entry) => (entry.payload as { wake?: { childSessionId?: string } }).wake?.childSessionId === "child-peer")).toBe(false);
-    // Remaining non-cloud target still schedules a rest wake so it doesn't silently drop after 24 h asleep.
-    expect(outboxRestWakeAfterMs({ nextRetryAt: service.nextRemoteRetryAt(), onMac: false, now: 1_000_000 })).toBe(5 * 60_000);
+    // Remaining non-cloud target does not schedule a polling self-wake on a resting cloud box.
+    expect(outboxRestWakeAfterMs({ nextRetryAt: service.nextRemoteRetryAt(), onMac: false, now: 1_000_000 })).toBeNull();
 
     // Receiving cloud computer drains `origin: "wake"` via `cloudChatMessageQueue` into `acceptRemoteWake`.
     const queueHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-wake-queue-"));
@@ -673,10 +719,227 @@ describe("cross-scope chat wakes", () => {
       waitForChatIdle: async () => true,
       sendChatMessage: async () => { throw new Error("must not send remote wake as plain chat text"); },
       acceptRemoteWake,
+      // The sender's clock: the wake's give-up time is a day after it.
+      now: () => 1_000_000,
     });
     const drained = await queue.drain("test");
     expect(drained).toEqual({ listed: 1, done: true });
     expect(acceptRemoteWake).toHaveBeenCalledWith(handedToQueue[0]!.payload);
     expect(reported).toEqual([{ messageId: handedToQueue[0]!.messageId, state: "delivered" }]);
+  });
+
+  it("gives up a wake the account's queue holds at its give-up time, never lets a held one block the wakes behind it, and tells its child", async () => {
+    const DAY_MS = 24 * 60 * 60_000;
+    const childProject = fakeRuntime(["child-a", "child-b"]);
+    const deliverRemote = vi.fn(async () => "failed" as const);
+    const sender = setup({ project: childProject, deliverRemote });
+    rememberExternalChat("remote:cloud-parent:parent-c", { scope: null, machineKey: "cloud-parent", machineName: "Cloud Parent", permissionLevel: "full-auto" });
+    rememberChildWakeToken("child-a", "tok-a");
+    rememberChildWakeToken("child-b", "tok-b");
+    sender.service.router.route(wake("remote:cloud-parent:parent-c", "turn-a", "child-a"));
+    sender.service.router.route(wake("remote:cloud-parent:parent-c", "turn-b", "child-b"));
+    await sender.service.pump();
+    const triedDirectly = deliverRemote.mock.calls.length;
+
+    const handed: CloudQueueWakeHandoffTarget[] = [];
+    await expect(sender.service.handoffRemoteToCloudQueue(async (target) => {
+      handed.push(target);
+      return "held";
+    })).resolves.toEqual({ queued: 2, remaining: 0 });
+    expect(handed.map((target) => target.payload.wake.giveUpAt)).toEqual([1_000_000 + DAY_MS, 1_000_000 + DAY_MS]);
+    // The queue delivers them from here on: no rest wake for them, never tried from here.
+    expect(sender.service.nextRemoteRetryAt()).toBeNull();
+    sender.advance(10 * 60_000);
+    await sender.service.pump();
+    expect(deliverRemote).toHaveBeenCalledTimes(triedDirectly);
+
+    // The receiving computer: child-a's wake is held (its child unknown there), child-b's lands.
+    const queueHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-wake-queue-"));
+    dirs.push(queueHome);
+    let receiverNow = 1_000_000;
+    const states = new Map(handed.map((target) => [target.messageId, "queued"]));
+    const reported: Array<{ messageId: string; state: string; error?: string }> = [];
+    const acceptRemoteWake = vi.fn(async (payload: unknown) =>
+      ((payload as RemoteWakePayload).wake.childSessionId === "child-a" ? "pending" as const : "delivered" as const));
+    const queue = createCloudChatMessageQueue({
+      instanceId: "inst-receiver",
+      adeHome: queueHome,
+      logger: { info: () => {}, warn: () => {} },
+      api: async () => ({
+        computerMessages: async () => handed
+          .map((target, index) => ({
+            messageId: target.messageId,
+            machineKey: "cloud-parent",
+            chatId: "parent-c",
+            seq: index + 1,
+            state: states.get(target.messageId)!,
+            text: "",
+            attachments: [],
+            provider: null,
+            modelId: null,
+            signIn: null,
+            error: null,
+            launchId: null,
+            createdAt: 1_000_000,
+            updatedAt: 1_000_000,
+            projectId: null,
+            laneId: null,
+            clientSendId: target.messageId,
+            targetKind: "chat",
+            origin: "wake",
+            remoteWake: target.payload as never,
+          }))
+          .filter((message) => message.state === "queued" || message.state === "sending"),
+        claimComputerMessage: async (_inst: string, messageId: string) => {
+          states.set(messageId, "sending");
+          return {} as never;
+        },
+        reportComputerMessage: async (_inst: string, messageId: string, body: { state: string; error?: string }) => {
+          states.set(messageId, body.state);
+          reported.push({ messageId, state: body.state, ...(body.error ? { error: body.error } : {}) });
+          return {} as never;
+        },
+      }) as never,
+      locateChat: async () => null,
+      chatProvider: async () => null,
+      waitForChatIdle: async () => true,
+      sendChatMessage: async () => { throw new Error("must not send remote wake as plain chat text"); },
+      acceptRemoteWake,
+      now: () => receiverNow,
+    });
+    const [wakeA, wakeB] = handed.map((target) => target.messageId);
+    await expect(queue.drain("test")).resolves.toEqual({ listed: 2, done: false });
+    expect(reported).toEqual([{ messageId: wakeB, state: "delivered" }]);
+
+    // At its give-up time the held one is failed, never delivered late.
+    receiverNow = 1_000_000 + DAY_MS;
+    await expect(queue.drain("test")).resolves.toEqual({ listed: 1, done: true });
+    expect(acceptRemoteWake).toHaveBeenCalledTimes(2);
+    expect(reported).toEqual([
+      { messageId: wakeB, state: "delivered" },
+      { messageId: wakeA, state: "failed", error: expect.stringContaining("give-up time") },
+    ]);
+
+    // The sender's next rest asks again (the same ids) and learns what became of each.
+    sender.advance(DAY_MS);
+    await expect(sender.service.handoffRemoteToCloudQueue(async (target) => {
+      const settled = reported.find((entry) => entry.messageId === target.messageId);
+      return settled?.state === "failed"
+        ? { undelivered: readRemoteWakeUndeliveredReason(settled.error) }
+        : settled?.state === "delivered" ? "delivered" : "held";
+    })).resolves.toEqual({ queued: 0, remaining: 0 });
+    expect(childProject.chats.noteExternalParentUnreachable).toHaveBeenCalledTimes(1);
+    expect(childProject.chats.noteExternalParentUnreachable).toHaveBeenCalledWith(expect.objectContaining({
+      childSessionId: "child-a",
+      childTurnId: "turn-a",
+      reason: "gave_up",
+    }));
+    const askedAgain = vi.fn(async () => "held" as const);
+    await sender.service.handoffRemoteToCloudQueue(askedAgain);
+    expect(askedAgain).not.toHaveBeenCalled();
+  });
+
+  it("honors a moved chat's grant another brain on the same home recorded, and no brain's write drops another's", async () => {
+    const destProject = fakeRuntime(["moved-a", "moved-b"]);
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cross-scope-"));
+    dirs.push(stateDir);
+    // Both brains read the home before either grant is recorded.
+    const brainA = setup({ project: destProject, stateDir, ownerId: "brain-a" });
+    const brainB = setup({ project: destProject, stateDir, ownerId: "brain-b" });
+    const grant = (parentChatSessionId: string, wakeToken: string) => ({
+      parentChatSessionId,
+      parentProjectRoot: "/projects/b",
+      sourceMachineKey: "cloud-source",
+      sourceMachineName: "Cloud Box",
+      wakeToken,
+    });
+    const forwarded = (parentChatSessionId: string, wakeToken: string, childTurnId: string) => ({
+      parentChatSessionId,
+      wakeToken,
+      wake: (({ parentSessionId: _p, childProjectRoot: _r, ...rest }) => rest)(wake(`remote:dest-box:${parentChatSessionId}`, childTurnId, "child-elsewhere")),
+    });
+    expect(brainB.service.router.recordMovedParentGrant?.(grant("moved-b", "tok-b"))).toBe(true);
+    expect(brainA.service.router.recordMovedParentGrant?.(grant("moved-a", "tok-a"))).toBe(true);
+
+    // B never saw A's grant, yet takes the report it vouches for.
+    await expect(brainB.service.acceptRemoteWake(forwarded("moved-a", "tok-a", "turn-1"))).resolves.toBe("delivered");
+    // A's write kept B's grant: a brain starting now honors both.
+    const brainC = setup({ project: destProject, stateDir, ownerId: "brain-c" });
+    await expect(brainC.service.acceptRemoteWake(forwarded("moved-b", "tok-b", "turn-2"))).resolves.toBe("delivered");
+    await expect(brainC.service.acceptRemoteWake(forwarded("moved-a", "tok-a", "turn-3"))).resolves.toBe("delivered");
+    expect(destProject.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(3);
+  });
+
+  it("sets a damaged shared file aside instead of overwriting it or failing every save, and keeps both brains' records after", () => {
+    const { service, stateDir } = setup({});
+    const grantsFile = path.join(stateDir, "moved-parent-grants.json");
+    const storeFile = path.join(stateDir, "external-chats.json");
+    // Files on the home that read but do not parse (written by atomic rename, so damaged for good).
+    const damagedGrants = '[{"parentChatSessionId":"moved-other"';
+    const damagedStore = '{"childWakeTokens":{"child-other"';
+    fs.writeFileSync(grantsFile, damagedGrants);
+    fs.writeFileSync(storeFile, damagedStore);
+    const grant = (parentChatSessionId: string) => ({
+      parentChatSessionId,
+      parentProjectRoot: "/projects/b",
+      sourceMachineKey: "cloud-source",
+      sourceMachineName: "Cloud Box",
+      wakeToken: `tok-${parentChatSessionId}`,
+    });
+    const asideOf = (file: string) => fs.readdirSync(stateDir).filter((name) => name.startsWith(`${path.basename(file)}.corrupt-`));
+
+    // Saved: the damaged copies are kept beside the files, never deleted, and this brain's records are written fresh.
+    expect(service.router.recordMovedParentGrant?.(grant("moved-here"))).toBe(true);
+    expect(rememberForwardedParentWakeToken("remote:box:moved", "tok-move")).toBe(true);
+    expect(asideOf(grantsFile).map((name) => fs.readFileSync(path.join(stateDir, name), "utf8"))).toEqual([damagedGrants]);
+    expect(asideOf(storeFile).map((name) => fs.readFileSync(path.join(stateDir, name), "utf8"))).toEqual([damagedStore]);
+    expect((JSON.parse(fs.readFileSync(storeFile, "utf8")) as { movedParentWakeTokens: Record<string, unknown> }).movedParentWakeTokens)
+      .toHaveProperty(["target:remote:box:moved"]);
+
+    // Another brain then writes the file whole: the next save merges it in and keeps this brain's earlier grant too.
+    fs.writeFileSync(grantsFile, JSON.stringify([{ ...grant("moved-other"), parentScope: null, recordedAt: 1_000_000, usedAt: 1_000_000 }]));
+    expect(service.router.recordMovedParentGrant?.(grant("moved-later"))).toBe(true);
+    const saved = (JSON.parse(fs.readFileSync(grantsFile, "utf8")) as Array<{ parentChatSessionId: string }>).map((entry) => entry.parentChatSessionId);
+    expect(saved.sort()).toEqual(["moved-here", "moved-later", "moved-other"]);
+  });
+
+  it("finds a deleted copy's route and a token another brain on the home saved, and never erases them with its own save", () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-external-chats-"));
+    dirs.push(stateDir);
+    const storeFile = path.join(stateDir, "external-chats.json");
+    // Another brain's save: a read-merge-write of its own, with an atomic rename.
+    const otherBrainSaves = (change: (stored: Record<string, Record<string, unknown>>) => void) => {
+      const stored = JSON.parse(fs.readFileSync(storeFile, "utf8")) as Record<string, Record<string, unknown>>;
+      change(stored);
+      fs.writeFileSync(`${storeFile}.other`, JSON.stringify(stored));
+      fs.renameSync(`${storeFile}.other`, storeFile);
+    };
+    configureExternalChatStore(storeFile);
+    rememberChildWakeToken("child-here", "tok-here");
+    otherBrainSaves((stored) => {
+      stored.childWakeTokens!["child-there"] = { token: "tok-there", usedAt: Date.now() };
+      stored.deletedMovedCopies = {
+        "old-copy": { movedChatId: "remote:box:moved", machineKey: "box", machineName: "Box", wakeToken: "tok-move", projectRoot: "/projects/b", usedAt: Date.now() },
+      };
+    });
+    // This brain read the file before that save, and saves again.
+    rememberChildWakeToken("child-later", "tok-later");
+
+    // A brain starting now finds all of it.
+    configureExternalChatStore(storeFile);
+    expect(childWakeToken("child-there")).toBe("tok-there");
+    expect(childWakeToken("child-here")).toBe("tok-here");
+    expect(childWakeToken("child-later")).toBe("tok-later");
+    // One saved after this brain read the file: its miss reads the file again.
+    otherBrainSaves((stored) => {
+      stored.childWakeTokens!["child-new"] = { token: "tok-new", usedAt: Date.now() };
+    });
+    expect(childWakeToken("child-new")).toBe("tok-new");
+    expect(movedChatOfDeletedCopy("old-copy")).toMatchObject({ movedChatId: "remote:box:moved", projectRoot: "/projects/b" });
+    // A route saved right after that miss: found at once, not after the miss throttle, or its report is dropped as parent_gone.
+    otherBrainSaves((stored) => {
+      stored.deletedMovedCopies!["old-copy-2"] = { movedChatId: "remote:box:moved-2", machineKey: "box", machineName: "Box", wakeToken: "tok-move-2", projectRoot: "/projects/b", usedAt: Date.now() };
+    });
+    expect(movedChatOfDeletedCopy("old-copy-2")).toMatchObject({ movedChatId: "remote:box:moved-2" });
   });
 });

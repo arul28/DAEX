@@ -27,7 +27,7 @@ access, credits and limits; clients only show the answer.
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneRun.ts`, `cloudPhoneViewHost.ts` | Run bookkeeping and chat notices; the offscreen window that paints the provider's page for the desktop pane. |
 | `apps/ade-cli/src/cliCloudIphone.ts`, `cliDevices.ts` | `daex apple` verbs as `cloud_phone` actions; the `ios@cloud` device row. |
 | `apps/desktop/src/renderer/components/apple/CloudIphonePanel.tsx`, `useCloudPhoneFrames.ts`, `apps/desktop/src/renderer/state/cloudPhoneLive.ts` | The tools pane, its frames, and the live state the pane and top bar share. |
-| `apps/ios/ADE/Services/SyncService+CloudPhone.swift`, `apps/ios/ADE/Views/Cloud/CloudPhoneSheet.swift` | The iPhone app's sheet. |
+| `apps/ios/ADE/Services/SyncService+CloudPhone.swift`, `apps/ios/ADE/Views/Cloud/CloudIphoneLiveViewer.swift`, `apps/ios/ADE/Views/Cloud/CloudPhoneSheet.swift`, `CloudIphoneCard.swift`, `CloudPhoneProviderPicker.swift` | The iPhone app's `LiveStage` viewer (`CloudIphoneLiveStore`), `CloudIphoneModel` lifecycle, Dusk hero/2x2 card, Keep on (`cloudPhone.keepAlive`), Phone inspector, and testers' provider pick. |
 
 ## Gotchas / fragile areas
 
@@ -134,7 +134,10 @@ credits when that switch is on. Out of credits with extra off, a start answers
   (`phone_chat`, 60 a minute; 429 past it). `GET /cloud/phone?chat=<id>`
   answers `chatUse`: every phone of the period that chat drove, not only
   those `recent` lists, so it is the same on every machine and after a brain
-  restarts. The period's turn removes the links of the phones before it
+  restarts. The iPhone app's sheet names its chat on `cloudPhone.status`
+  (`chatSessionId`, or `sessionId`), which the brain passes to `getStatus` so
+  its In this chat tile has a `chatUse`; a caller naming none gets the
+  account's status alone. The period's turn removes the links of the phones before it
   (`startFreshPeriod`), and deletion removes them all (`accountDeletion.ts`).
   A brain reads its own count from `recent` while the server holds none of
   the chat's phones (a link on its way, or a server from before).

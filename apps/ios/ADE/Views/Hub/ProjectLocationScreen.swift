@@ -294,7 +294,7 @@ struct ProjectLocationScreen: View {
   private func spareComputers(_ project: AccountProject) -> [AccountMachine] {
     let holders = Set(project.copies.map(\.machineKey))
     return account.machines
-      .filter { isAccountComputer($0) && !holders.contains($0.machineKey) }
+      .filter { isAccountComputer($0) && !settingsMachineIsCloud($0, syncService: syncService) && !holders.contains($0.machineKey) }
       .filter { machine in
         if case .offline = reach(machine) { return copyJobs[machine.machineKey] != nil }
         return true

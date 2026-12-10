@@ -1,4 +1,5 @@
 import { createAccountSentPromptHistory, SentPromptHistoryContext } from "../../components/chat/chatPromptHistory";
+import { isRestingAdeCloudMachine } from "../../state/adeCloudLaneIndex";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseDeeplink, type DeeplinkTarget } from "../../../shared/deeplinks";
 import type { WebClientEnvironmentRecord, WebRelayAccess, AdeSyncClient } from "../sync";
@@ -598,9 +599,11 @@ export function WebClientRoot({
     // A chat link takes the shared saved-chat route, as Activity rows do.
     const { openSavedChatOnWeb, webSavedChatReads } = await import("../adapter/savedChatOnWeb");
     let readFailed = false;
+    const ownerMachine = findOwnerMachine(currentMachines(), ownership.accountMachineKey);
+    const ownerRestingCloud = isRestingAdeCloudMachine(ownership.accountMachineKey, ownerMachine?.status === "offline");
     return await resolveChatLink(ownedTarget, ownership, {
       ...webSavedChatReads(accountClient, () => { readFailed = true; }),
-      machineOnline: (findOwnerMachine(currentMachines(), ownership.accountMachineKey)?.status ?? "offline") !== "offline",
+      machineOnline: !ownerRestingCloud && (ownerMachine?.status ?? "offline") !== "offline",
       openOwned,
       openSavedChat: (copy) => openSavedChatOnWeb(accountClient, copy, { laneId: ownedTarget.laneId ?? null, source: "deeplink" }),
       readFailed: () => readFailed,
@@ -621,6 +624,11 @@ export function WebClientRoot({
       removedMachines: accountRef.current.removed,
     }).find((entry) => entry.key === machineKey);
     if (!machine || machine.session) return;
+    const accountKey = machine.accountMachine?.machineKey ?? machineKey;
+    // Never auto-dial a resting/offline DAEX Cloud computer on page reload.
+    if (isRestingAdeCloudMachine(accountKey, machine.status === "offline")) {
+      return;
+    }
     try {
       await connectMachineEntry(machine);
     } catch {

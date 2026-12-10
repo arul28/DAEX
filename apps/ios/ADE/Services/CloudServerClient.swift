@@ -513,6 +513,79 @@ struct CloudComputerLiveStatus: Decodable, Equatable {
     let usedBytes: Double?
     let limitBytes: Double?
   }
+  /// The server's verdict per resource (`healthy`, `pressure`, `critical`); any may be nil.
+  struct Verdicts: Decodable, Equatable {
+    let cpu: String?
+    let memory: String?
+    let disk: String?
+    let overall: String?
+
+    private enum CodingKeys: String, CodingKey { case cpu, memory, disk, overall }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      cpu = c.lenient(String.self, forKey: .cpu)
+      memory = c.lenient(String.self, forKey: .memory)
+      disk = c.lenient(String.self, forKey: .disk)
+      overall = c.lenient(String.self, forKey: .overall)
+    }
+  }
+
+  /// One reading of a history: when (ms) and its value.
+  struct Sample: Decodable, Equatable {
+    let at: Double
+    let value: Double
+  }
+
+  /// CPU use now (percent of all cores), its cores and its recent history.
+  struct Cpu: Decodable, Equatable {
+    let percent: Double?
+    let cores: Int?
+    let history: [Sample]
+
+    private enum CodingKeys: String, CodingKey { case percent, cores, history }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      percent = c.lenient(Double.self, forKey: .percent).flatMap { $0.isFinite ? $0 : nil }
+      cores = c.lenient(Int.self, forKey: .cores)
+      history = cloudLiveSamples(c, forKey: .history)
+    }
+  }
+
+  /// Memory in use now (bytes), its limit and its recent history (bytes).
+  struct MemoryUsage: Decodable, Equatable {
+    let usedBytes: Double?
+    let limitBytes: Double?
+    let history: [Sample]
+
+    private enum CodingKeys: String, CodingKey { case usedBytes, limitBytes, history }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      usedBytes = c.lenient(Double.self, forKey: .usedBytes)
+      limitBytes = c.lenient(Double.self, forKey: .limitBytes)
+      history = cloudLiveSamples(c, forKey: .history)
+    }
+  }
+
+  /// What this run cost so far and its rate now, in thousandths of a credit.
+  struct RunCost: Decodable, Equatable {
+    let accruedMilli: Double?
+    let rateMilliPerHour: Double?
+    /// The server estimated it (the meter has not settled yet).
+    let estimated: Bool
+
+    private enum CodingKeys: String, CodingKey { case accruedMilli, rateMilliPerHour, estimated }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      accruedMilli = c.lenient(Double.self, forKey: .accruedMilli).flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+      rateMilliPerHour = c.lenient(Double.self, forKey: .rateMilliPerHour).flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+      estimated = c.lenient(Bool.self, forKey: .estimated) ?? false
+    }
+  }
+
   let status: String?
   /// When this stretch awake began (ms); nil while it rests.
   let awakeSince: Double?
@@ -523,6 +596,45 @@ struct CloudComputerLiveStatus: Decodable, Equatable {
   let memory: String?
   let outOfMemory: Bool?
   let disk: Disk?
+  /// Newer servers only; each is nil from an older one.
+  let verdicts: Verdicts?
+  let cpu: Cpu?
+  let memoryUsage: MemoryUsage?
+  let runCost: RunCost?
+
+  private enum CodingKeys: String, CodingKey {
+    case status, awakeSince, activity, restarts, memory, outOfMemory, disk
+    case verdicts, cpu, memoryUsage, runCost
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    status = c.lenient(String.self, forKey: .status)
+    awakeSince = c.lenient(Double.self, forKey: .awakeSince)
+    activity = c.lenient(Activity.self, forKey: .activity)
+    restarts = c.lenient(Int.self, forKey: .restarts)
+    memory = c.lenient(String.self, forKey: .memory)
+    outOfMemory = c.lenient(Bool.self, forKey: .outOfMemory)
+    disk = c.lenient(Disk.self, forKey: .disk)
+    verdicts = c.lenient(Verdicts.self, forKey: .verdicts)
+    cpu = c.lenient(Cpu.self, forKey: .cpu)
+    memoryUsage = c.lenient(MemoryUsage.self, forKey: .memoryUsage)
+    runCost = c.lenient(RunCost.self, forKey: .runCost)
+  }
+}
+
+/// One history entry, nil when it is shaped differently.
+private struct CloudLiveLossySample: Decodable {
+  let sample: CloudComputerLiveStatus.Sample?
+  init(from decoder: Decoder) throws {
+    sample = try? CloudComputerLiveStatus.Sample(from: decoder)
+  }
+}
+
+/// A history's samples, oldest first; a bad entry is dropped, not the whole list.
+private func cloudLiveSamples<K: CodingKey>(_ c: KeyedDecodingContainer<K>, forKey key: K) -> [CloudComputerLiveStatus.Sample] {
+  let rows = c.lenient([CloudLiveLossySample].self, forKey: key) ?? []
+  return rows.compactMap(\.sample).filter { $0.at.isFinite && $0.value.isFinite }.sorted { $0.at < $1.at }
 }
 
 /// `POST /cloud/instances/:id/mac-view`'s answer (`CloudMacViewLink`): NoMac's page for the
@@ -849,10 +961,17 @@ struct CloudServerClient {
   }
 
   /// Runs a shell command on the computer (`POST /cloud/instances/:id/exec`),
-  /// as the desktop does for a lane's push and save. A sleeping computer
-  /// wakes for it (that uses hours, and is refused at 0 hours).
-  func exec(instanceId: String, command: String, timeoutMs: Int) async throws -> CloudExecResult {
-    let body = try JSONSerialization.data(withJSONObject: ["command": command, "timeoutMs": timeoutMs])
+  /// as the desktop does for a lane's push and save. Pass `onlyIfRunning: true`
+  /// so a computer that just went to sleep returns 409 instead of waking.
+  func exec(
+    instanceId: String,
+    command: String,
+    timeoutMs: Int,
+    onlyIfRunning: Bool = false
+  ) async throws -> CloudExecResult {
+    var payload: [String: Any] = ["command": command, "timeoutMs": timeoutMs]
+    if onlyIfRunning { payload["onlyIfRunning"] = true }
+    let body = try JSONSerialization.data(withJSONObject: payload)
     return try decode(
       CloudExecResult.self,
       from: try await send("POST", "cloud/instances/\(segment(instanceId))/exec", body: body, timeout: TimeInterval(timeoutMs) / 1000 + 10)
@@ -1307,6 +1426,14 @@ func cloudPushWorkCommand(check: Bool) -> String {
 /// Stops running turns and agent CLIs and writes the saved chat copy, before a restart (`prepareStopCommand`).
 let cloudPrepareStopCommand = #"export PATH="$ADE_HOME/bin:$PATH""# + "\nade cloud prepare-stop --timeout 40"
 
+/// A disk grow's save (the server's `prepareStopCommand` with `diskGrow`): it
+/// keeps running turns, so they continue after the restart; a DAEX there
+/// older than `--disk-grow` stops them, as before. The id is reduced to a shell word.
+func cloudDiskGrowPrepareCommand(gb: Int, growId: String) -> String {
+  let id = String(growId.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }.prefix(80))
+  return #"export PATH="$ADE_HOME/bin:$PATH""# + "\nade cloud prepare-stop --timeout 40 --disk-grow \(gb) --grow-id \(id.isEmpty ? "job" : id) || ade cloud prepare-stop --timeout 40"
+}
+
 /// What keeps the computer awake, as its brain wrote it (`KEEP_AWAKE_STATE_COMMAND`).
 let cloudKeepAwakeStateCommand = #"cat "$ADE_HOME/cloud/keep-awake.json" 2>/dev/null"#
 
@@ -1558,7 +1685,11 @@ extension CloudServerClient {
       // Stops what still runs and writes the saved chat copy, so the chats
       // read the same while the computer restarts. A save that fails goes on:
       // the person chose to restart now.
-      _ = try? await exec(instanceId: instanceId, command: cloudPrepareStopCommand, timeoutMs: 90_000)
+      do {
+        _ = try await exec(instanceId: instanceId, command: cloudPrepareStopCommand, timeoutMs: 90_000, onlyIfRunning: true)
+      } catch {
+        CrashReporting.capture(error, context: ["area": "cloud.change_size_prepare_stop"])
+      }
     }
     do {
       var status = try await resize(instanceId: instanceId, cpu: tier.cpu, memoryGb: tier.memoryGb)
@@ -1574,12 +1705,81 @@ extension CloudServerClient {
     }
   }
 
-  /// Clears a computer's caches (`clearCloudDiskCaches`). It wakes a resting
-  /// computer, which uses hours. Answers how much it freed.
-  func clearCaches(instanceId: String) async -> CloudComputerOutcome {
+  /// Grows a Linux computer's disk to `toGb` (`POST /cloud/instances/:id/resize`
+  /// with only `disk` and `computerIdle`). An awake one saves its chats first,
+  /// as a size change does. Either way it is started after the grow, as
+  /// desktop's grow job does. The disk never shrinks.
+  func growDisk(instanceId: String, toGb: Int) async -> CloudComputerOutcome {
+    func fail(_ message: String) -> CloudComputerOutcome { CloudComputerOutcome(ok: false, message: message) }
+    let box: CloudServerInstance
     do {
-      try await wakeThroughTransition(instanceId: instanceId)
-      let ran = try await exec(instanceId: instanceId, command: cloudClearCachesCommand, timeoutMs: 5 * 60_000)
+      box = try await instance(instanceId)
+    } catch Failure.noAccess {
+      return fail("\(Brand.cloudName) has no such computer.")
+    } catch {
+      return fail(cloudServerFailureMessage(error))
+    }
+    if let disk = box.resources?.disk, Double(toGb) <= disk { return fail("Its disk is already \(cloudGbText(disk)) GB.") }
+    let wasAwake = box.status == "running"
+    let growId = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))
+    if wasAwake {
+      // Saves the chats and notes the restart as a disk grow, so running turns
+      // continue after it (an older DAEX there stops them, as before).
+      do {
+        let ran = try await exec(
+          instanceId: instanceId,
+          command: cloudDiskGrowPrepareCommand(gb: toGb, growId: growId),
+          timeoutMs: 90_000,
+          onlyIfRunning: true
+        )
+        if ran.exitCode != 0 {
+          CrashReporting.breadcrumb("cloud.disk_grow", message: "prepare_failed", data: ["exitCode": "\(ran.exitCode)"])
+        }
+      } catch {
+        // The grow goes on (the person chose to restart now, as desktop's job
+        // does); a save that could not run is reported once per grow.
+        CrashReporting.capture(error, context: ["area": "cloud.disk_grow.prepare"])
+      }
+    }
+    do {
+      var status = try await resize(instanceId: instanceId, cpu: nil, memoryGb: nil, diskGb: toGb, computerIdle: true)
+      if status == "sleeping" || status == "stopped" || status == "asleep" {
+        do {
+          status = try await start(instanceId: instanceId)
+        } catch {
+          // The disk grew; only the start after it failed.
+          CrashReporting.breadcrumb("cloud.disk_grow", message: "start_failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
+          return CloudComputerOutcome(ok: true, message: "Its disk is \(toGb) GB now. It didn't start again: wake it to use it.")
+        }
+      }
+      return CloudComputerOutcome(ok: true, message: status == "running"
+        ? "Its disk is \(toGb) GB now."
+        : "Growing its disk to \(toGb) GB. It is back in a few minutes.")
+    } catch {
+      if wasAwake {
+        let clearCmd = #"f="$ADE_HOME/cloud/disk-grow.json"; grep -q '"jobId":"\#(growId)"' "$f" 2>/dev/null && rm -f "$f"; true"#
+        do {
+          _ = try await exec(instanceId: instanceId, command: clearCmd, timeoutMs: 20_000, onlyIfRunning: true)
+        } catch {
+          CrashReporting.capture(error, context: ["area": "cloud.grow_disk_clear_note"])
+        }
+      }
+      return fail(cloudServerFailureMessage(error))
+    }
+  }
+
+  /// Clears a computer's caches (`clearCloudDiskCaches`). With `wake`, it wakes
+  /// a resting computer first, which uses credits (the computer page says so in
+  /// its confirm); without it, a computer that is not running is left asleep and
+  /// nothing is cleared. Answers how much it freed.
+  func clearCaches(instanceId: String, wake: Bool = true) async -> CloudComputerOutcome {
+    do {
+      if wake {
+        try await wakeThroughTransition(instanceId: instanceId)
+      } else if try await instance(instanceId).status != "running" {
+        return CloudComputerOutcome(ok: false, message: "It went to sleep, so nothing was cleared. Wake it first.")
+      }
+      let ran = try await exec(instanceId: instanceId, command: cloudClearCachesCommand, timeoutMs: 5 * 60_000, onlyIfRunning: !wake)
       guard ran.exitCode == 0 else { return CloudComputerOutcome(ok: false, message: "\(Brand.name) couldn't clear this computer's caches. Try again.") }
       let line = ran.stdout.split(separator: "\n").last.map(String.init) ?? ""
       let sizes = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any]

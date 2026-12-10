@@ -61,7 +61,7 @@ export type CloudLaneLaunchDeps = {
   /** Pairs this app with an account machine; this app's remote target id for it. */
   pairMachine: (machineKey: string) => Promise<{ targetId: string }>;
   /** Connects to a saved remote target (waking a sleeping cloud computer). Truthy once connected. */
-  connect: (targetId: string) => Promise<unknown>;
+  connect: (targetId: string, options?: { background?: boolean }) => Promise<unknown>;
   /** The projects on a connected computer: the launch's shows up once the computer cloned it. */
   listProjects: (targetId: string) => Promise<RemoteRuntimeProjectRecord[]>;
   /**

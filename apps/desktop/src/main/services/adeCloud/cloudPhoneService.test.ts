@@ -297,7 +297,7 @@ describe("ADE Cloud iPhone: the phone keeps its cloud computer awake", () => {
     { name: "a ready phone holds it awake, read at most once a minute", answers: ["ready"], at: [0, 0.5, 1, 2], awake: [true, true, true, true], reads: 3 },
     { name: "an ended phone lets it sleep, and is never read again", answers: ["ended"], at: [0, 1, 2, 30], awake: [false, false, false, false], reads: 1 },
     { name: "a phone gone from the account lets it sleep, and is never read again", answers: ["gone"], at: [0, 1, 60], awake: [false, false, false], reads: 1 },
-    { name: "a phone it can't read holds it only until the phone's time limit", answers: ["unreadable"], at: [0, 60, 119, 121], awake: [true, true, true, false], reads: 4 },
+    { name: "a phone it can't read holds it only for the 5-minute unreadable grace", answers: ["unreadable"], at: [0, 3, 5.5, 10], awake: [true, true, false, false], reads: 4 },
     { name: "a phone that ends while held lets it sleep from then on", answers: ["ready", "ready", "ended"], at: [0, 1, 2, 3, 4], awake: [true, true, false, false, false], reads: 3 },
   ] as Array<{ name: string; answers: Answer[]; at: number[]; awake: boolean[]; reads: number }>)("$name", async ({ answers, at, awake, reads: expectedReads }) => {
     const { service, phone, reads, start } = phoneService(answers);

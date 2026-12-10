@@ -17,6 +17,8 @@ enum CloudBrandColor {
   /// Text on the sky, in both themes.
   static let skyText = Color(red: 0.965, green: 0.953, blue: 1.0)
   static let skyText2 = Color(red: 0.886, green: 0.855, blue: 1.0).opacity(0.76)
+  /// "On" on the sky: a green that reads on the dark hero in either theme.
+  static let skyOn = Color(red: 0.42, green: 0.91, blue: 0.62)
   static let glass = Color.white.opacity(0.07)
   static let glassEdge = Color.white.opacity(0.12)
   /// The brand tone off the sky: violet that reads on the page in either theme.

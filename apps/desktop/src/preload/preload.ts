@@ -2611,9 +2611,13 @@ function withAdeCloudAccountReads(gate: RemoteTargetGate): RemoteTargetGate {
       if (restingPin) return gate.invoke<T>(channel, targetId, payload);
       throw adeCloudRefusal();
     },
-    // ADE Cloud as a machine has no connection: its event pumps park.
+    // ADE Cloud as a machine and resting cloud targets have no live link: their event pumps park.
     isDisconnected: (targetId) => (isAdeCloudTargetId(targetId) ? Promise.resolve(true) : gate.isDisconnected(targetId)),
-    isOffline: (targetId) => (isAdeCloudTargetId(targetId) ? Promise.resolve(true) : gate.isOffline(targetId)),
+    isOffline: (targetId) => (
+      isAdeCloudTargetId(targetId) || savedChatsMachineKey(targetId) != null || restingCloudTargets.has(targetId)
+        ? Promise.resolve(true)
+        : gate.isOffline(targetId)
+    ),
   };
 }
 
@@ -15850,7 +15854,7 @@ const adeBridge = {
     // Contract C3 (shared/laneComputer.ts): a lane follows its computer. Account level, by lane id.
     laneComputer: (laneId: string): Promise<LaneComputer | null> => ipcRenderer.invoke(IPC.cloudLaneComputer, { laneId }),
     followLane: (laneId: string, options?: { connect?: boolean }): Promise<LaneFollowResult> =>
-      ipcRenderer.invoke(IPC.cloudFollowLane, { laneId, connect: options?.connect !== false }),
+      ipcRenderer.invoke(IPC.cloudFollowLane, { laneId, connect: options?.connect === true }),
     onLaneMoved: (cb: (move: LaneMovedEvent) => void): (() => void) => {
       const listener = (_event: Electron.IpcRendererEvent, move: LaneMovedEvent) => cb(move);
       ipcRenderer.on(IPC.cloudLaneMoved, listener);

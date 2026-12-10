@@ -37,6 +37,7 @@ import {
   readCloudPhoneStatus,
   useCloudPhoneLive,
   useCloudPhoneIdleCountdown,
+  stopCloudPhone,
 } from "../../state/cloudPhoneLive";
 import { BRAND } from "../../../shared/brand";
 
@@ -221,7 +222,7 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
     try {
       if (what === "start") await api.start(nextDevice ? { device: nextDevice } : {}, pinRef.current);
       else {
-        await stopPhone(api, pinRef.current, stranded?.id ?? phone?.id ?? null, stranded != null);
+        await stopCloudPhone(pinRef.current, stranded?.id ?? phone?.id ?? null, stranded != null, api);
         forgetStranded();
       }
     } catch (caught) {
@@ -267,28 +268,6 @@ function useCloudPhoneControl(pin: OpenProjectBinding | null, hidden: boolean) {
 }
 
 type CloudPhoneControl = ReturnType<typeof useCloudPhoneControl>;
-
-/**
- * Stop on the chat's machine; when that machine can't answer, the account
- * server stops the same phone (it is the account's, no pin). The phone id
- * keeps it from stopping a phone another machine started since. A phone
- * already known stranded goes to the account server first: a call to the
- * machine would wake a sleeping computer just to stop it.
- */
-async function stopPhone(api: typeof window.ade.cloudPhone, pin: OpenProjectBinding | null, phoneId: string | null, stranded: boolean): Promise<void> {
-  const accountStop = window.ade?.cloud?.phoneAccountStop;
-  if (stranded && phoneId && accountStop) {
-    await accountStop(phoneId);
-    return;
-  }
-  try {
-    await api.stop(pin);
-  } catch (caught) {
-    if (!phoneId || !accountStop) throw caught;
-    console.warn("cloud_phone.stop_via_account", caught instanceof Error ? caught.message : String(caught));
-    await accountStop(phoneId);
-  }
-}
 
 /**
  * "418 credits left, 1 credit a minute": one balance, the iPhone has no

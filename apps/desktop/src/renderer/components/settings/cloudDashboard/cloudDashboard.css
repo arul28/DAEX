@@ -676,6 +676,8 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
 .adecd-inside { display: flex; flex-direction: column; }
 .adecd-inside-top { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--kit-rule); }
 .adecd-inside-top b { font-weight: 600; font-size: 12.5px; }
+/* The Dusk machine card's hero, framed above the city. */
+.adecd-inside > .adecm-embed { margin: 12px 14px 0; }
 .adecd-inside-top .adecd-hint { color: var(--kit-text-3); }
 .adecd-inside-top .kit-btn { gap: 5px; }
 .adecd-inside-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; padding: 14px; align-items: center; }

@@ -306,25 +306,22 @@ struct DuoChatRail: ViewModifier {
     .accessibilityIdentifier("Duo.Work.ChatInfo")
   }
 
-  /// Tools: the running tools and the PR, one of which opens beside the
-  /// thread.
+  /// Tools: Desktop's exact right-sidebar glyph (`sidebar.right`). Opens or
+  /// toggles the unified Work tools pane beside the chat.
   private var toolsMenu: some View {
-    ADEMenu {
-      WorkChatToolsMenuItems(
-        tools: model.menu.tools,
-        hasPullRequest: model.menu.hasPullRequest,
-        canCreatePullRequest: model.menu.canCreatePullRequest,
-        showsCloudIphone: model.menu.showsCloudIphone,
-        selected: pane.isOpen ? pane.tab : nil,
-        onOpen: { tab in
-          if pane.isOpen, pane.tab == tab { pane.close() } else { actions.onOpenTool(tab) }
-        },
-        onOpenCloudIphone: actions.onOpenCloudIphone,
-        onCreatePullRequest: actions.onCreatePullRequest
-      )
+    let showingTool = paneBesideChat && (pane.tab?.isTool == true)
+    return Button {
+      ADEHaptics.light()
+      if showingTool {
+        pane.close()
+      } else {
+        let defaultTab = pane.toolTabs.first ?? .git
+        actions.onOpenTool(defaultTab)
+      }
     } label: {
-      Label("Tools", systemImage: "wrench.and.screwdriver")
+      Label("Tools", systemImage: "sidebar.right")
     }
+    .tint(showingTool ? ADEColor.accent : nil)
     .accessibilityIdentifier("Duo.Work.Tools")
   }
 

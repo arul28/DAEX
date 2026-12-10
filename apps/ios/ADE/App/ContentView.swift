@@ -140,8 +140,15 @@ struct ContentView: View {
         landDeepLink(on: .work)
       }
       .task(id: syncService.requestedPrNavigation?.id) {
-        guard let request = syncService.requestedPrNavigation,
-              await syncService.ensureAccountMachineForNavigation(
+        guard let request = syncService.requestedPrNavigation else { return }
+        // A PR link from a resting DAEX Cloud computer opens directly via
+        // GitHub Direct without waking or prompting for the sleeping machine.
+        if let key = request.accountMachineKey,
+           syncService.isCloudMachineResting(accountMachineKey: key) {
+          landDeepLink(on: .prs)
+          return
+        }
+        guard await syncService.ensureAccountMachineForNavigation(
                 request.accountMachineKey
               ),
               syncService.requestedPrNavigation?.id == request.id else { return }
@@ -806,6 +813,30 @@ private struct WorkSessionNavigationModifier: ViewModifier {
       // that machine's roster connection: no focus switch, no socket teardown.
       if request.origin == .external, syncService.fleetChatTarget(for: request) != nil {
         adeWithoutAnimation { syncService.showProjectHub() }
+        return
+      }
+      // A resting DAEX Cloud chat opens directly from its saved copy without
+      // prompting to wake its computer.
+      if let ownerKey = syncService.navigationMachineKey(
+        rawMachineKey: request.accountMachineKey,
+        sessionId: request.ownerResolutionSessionId
+      ), syncService.isCloudMachineResting(accountMachineKey: ownerKey) {
+        if let saved = syncService.cloudSavedChats.first(where: {
+          $0.chatId == request.sessionId && $0.machineKey.lowercased() == ownerKey.lowercased()
+        }), let laneId = saved.laneId {
+          let expectedLaneId = workRemoteLaneId(
+            machineKey: syncService.cloudFleetKey(accountMachineKey: saved.machineKey),
+            laneId: laneId
+          )
+          if request.laneId != expectedLaneId {
+            KeptCloudLane.openChat(saved, laneId: laneId, sync: syncService)
+            return
+          }
+        }
+        adeWithoutAnimation {
+          syncService.closeProjectHub()
+          if selectedTab != .work { selectedTab = .work }
+        }
         return
       }
       // The session id is what lets the guard recover the owning machine of a

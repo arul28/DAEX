@@ -206,7 +206,7 @@ extension WorkRootListScreen {
       return
     }
     // The saved copy of an ADE Cloud CLI or shell opens read-only, as on the phone.
-    if let copy = CloudAtRestStore.shared.session(rowId: session.id) {
+    if let copy = restingCloudSessionCopyRow(session: session, sessionId: session.id, laneId: session.laneId) {
       cloudSessionCopyRow = copy
       return
     }
@@ -597,6 +597,7 @@ enum DuoWorkPreviews {
     case "duo-work-stacked-tools": preset = .stackedTools
     case "duo-work-desktop": preset = .desktop
     case "duo-work-app": preset = .app
+    case "duo-work-cloud-iphone": preset = .cloudIphone
     default: return nil
     }
     return AnyView(DuoWorkPreviewHost(preset: preset))
@@ -619,6 +620,8 @@ private enum DuoWorkPreviewPreset {
   case desktop
   /// App Control frames on the stage over the pane.
   case app
+  /// DAEX Cloud iPhone streaming live on the stage.
+  case cloudIphone
 }
 
 /// Mounts the real Work root over the Work list fixtures (about three dozen
@@ -715,6 +718,22 @@ private struct DuoWorkPreviewHost: View {
       )
     case .app:
       DuoWorkPreviewState.tab = .appControl
+    case .cloudIphone:
+      DuoWorkPreviewState.tab = .cloudIphone
+      if case .cloudIphone(let previewPhone) = WorkSessionDestinationView.liveStagePreview(.cloudIphone) {
+        CloudIphoneLiveStore.shared.noteStatus(previewPhone)
+        Task { @MainActor in
+          try? await Task.sleep(for: .milliseconds(350))
+          LiveStage.shared.open(
+            .cloudIphone(previewPhone),
+            laneId: WorkListPreviewData.hub.id,
+            chatSessionId: "wl-primary-running",
+            fromPane: false,
+            onClose: nil,
+            preview: .cloudIphone(previewPhone)
+          )
+        }
+      }
     case .plain:
       DuoWorkPreviewState.plain = true
       DuoWorkPreviewState.laneTools = nil

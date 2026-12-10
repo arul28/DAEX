@@ -69,6 +69,12 @@ export type CloudLaneWorkState = {
    * account saved of its lanes still shows.
    */
   macAtRest?: true;
+  /**
+   * A resting Linux computer whose backups were not saved at rest: DAEX did
+   * not wake it to check for unpushed work; the caller may offer an explicit
+   * "Wake & check" button (`workState({ instanceId, wake: true })`).
+   */
+  canWakeToCheck?: true;
 };
 
 /** Why the work isn't checked when the account's read of the computer failed: the check could start it. */
@@ -76,6 +82,9 @@ export const CLOUD_WORK_UNREAD_MESSAGE = `${BRAND.NAME} couldn't read this compu
 
 /** Why a stopped Mac's work isn't checked: the check would start it (`cloudRestingWorkState`). */
 export const CLOUD_MAC_AT_REST_WORK_MESSAGE = `${BRAND.NAME} can't check a stopped Mac for work that isn't on GitHub without starting it.`;
+
+/** Why a sleeping Linux computer without saved resting backups isn't auto-woken to check work. */
+export const CLOUD_LINUX_AT_REST_WORK_MESSAGE = `${BRAND.NAME} can't check a sleeping computer for work that isn't on GitHub without waking it.`;
 
 /** One lane's backup, as the work check reads it (`CloudLaneBackup`). */
 type CloudLaneBackupFacts = {
@@ -147,7 +156,7 @@ export async function cloudRestingWorkState(
     }
   }
   if (instance.os === "mac") return { unpushed: null, unpushedLanes: [], message: CLOUD_MAC_AT_REST_WORK_MESSAGE, macAtRest: true };
-  return null;
+  return { unpushed: null, unpushedLanes: [], message: CLOUD_LINUX_AT_REST_WORK_MESSAGE, canWakeToCheck: true };
 }
 
 /** What a person picked when they deleted a cloud lane. */

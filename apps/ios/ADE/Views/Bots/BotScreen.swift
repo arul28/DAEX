@@ -704,12 +704,19 @@ struct BotScreen: View {
     heldWaking = true
     defer { heldWaking = false }
     phase = .starting
-    do {
-      _ = try await syncService.botsCall(bot, method: "getState")
-    } catch {
+    let view = syncService.botHomeView(bot)
+    let woke: Bool
+    if let fleetKey = view.fleetKey {
+      woke = await syncService.wakeCloudComputer(fleetKey: fleetKey, reason: .userMessage)
+    } else {
+      woke = false
+    }
+    if !woke {
       let current = store.bot(bot.id) ?? bot
       guard store.hasHeldFirstMessage(for: bot.id), !syncService.botHomeView(current).live else { return }
-      phase = .failed("\(bot.name)'s \(Brand.cloudName) computer didn't start: \(error.localizedDescription) Your first message is saved on this phone and goes as soon as it's up.")
+      let failure = view.fleetKey.flatMap { syncService.cloudWakeFailure(fleetKey: $0) }
+        ?? "Try again in a minute."
+      phase = .failed("\(bot.name)'s \(Brand.cloudName) computer didn't start: \(failure) Your first message is saved on this phone and goes as soon as it's up.")
     }
   }
 

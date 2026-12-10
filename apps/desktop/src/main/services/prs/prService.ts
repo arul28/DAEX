@@ -122,6 +122,7 @@ import type {
   SetPrReviewThreadResolvedResult,
   ReactToPrCommentArgs,
   LaneCreatedOrigin,
+  AgentChatCrossMachinePrWatch,
 } from "../../../shared/types";
 import { GITHUB_CREDENTIAL_STORE_UNREADABLE_COPY } from "../../../shared/types";
 import type { AdeDb, SqlValue } from "../state/kvDb";
@@ -11945,6 +11946,110 @@ export function createPrService({
   });
   prListFilterOps = filterOps;
 
+  /**
+   * `setChatWatch`. `carried`: what a watch a moved chat brought from another
+   * machine already told, so a watch it starts here does not tell it again.
+   */
+  const setChatWatchCarrying = async (
+    args: SetPrChatWatchArgs,
+    carried: Pick<PrChatWatchRecord, "state" | "startedAt" | "lastToldAt" | "lastToldSummary"> | null,
+  ): Promise<PrChatWatchSummary | null> => {
+    const sessionId = String(args.sessionId ?? "").trim();
+    const canonicalSessionId = resolveCanonicalChatSessionId(sessionId) ?? sessionId;
+    const target = String(args.prId ?? "").trim();
+    const mode = parsePrWatchMode(args.mode);
+    // Agents know a PR by number or URL, not by ADE's row id; `getRow`
+    // resolves all three. A bare number that exists in two repos is
+    // ambiguous unless this chat is already linked to one of them.
+    let pr: PullRequestRow | null = null;
+    let ambiguity: unknown = null;
+    try {
+      pr = target && !parseSyntheticGithubPrId(target) ? getRow(target) : null;
+    } catch (error) {
+      const number = Number(/^#?(\d+)$/.exec(target)?.[1] ?? Number.NaN);
+      const candidates = Number.isInteger(number)
+        ? allPrRows(
+          `select ${PR_COLUMNS} from pull_requests where project_id = ? and github_pr_number = ? and ${LIVE_PR_ROWS}`,
+          [projectId, number],
+        )
+        : [];
+      const links = chatLinks.chatSessionIdsByPrId(candidates.map((row) => row.id));
+      pr = candidates.find((row) => links.get(row.id)?.includes(canonicalSessionId)) ?? null;
+      if (!pr) ambiguity = error;
+    }
+    if (!pr && ambiguity) throw ambiguity;
+    // No row here: an open PR of this project's repository is watched by its
+    // `gh:` id, and a `gh:` id whose PR has a row now names the row.
+    // Stopping needs only the ids; arming an unmapped PR reads it first.
+    const coords = !pr && target && sessionId ? await projectWatchCoords(target) : null;
+    if (!pr && coords) pr = getLiveRowForRepoPr(coords.repoOwner, coords.repoName, coords.githubPrNumber);
+    const unmapped = !pr && coords && mode !== null ? await readUnmappedWatchPr(coords) : null;
+    if ((!pr && !coords) || (!pr && mode !== null && !unmapped) || !sessionId) {
+      if (mode === null) return null;
+      throw new Error(`No pull request "${target}" is open on this project's repository. Use a DAEX PR id, a PR number, or a PR URL.`);
+    }
+    const prId = pr ? pr.id : watchGhId(coords!.repoOwner, coords!.repoName, coords!.githubPrNumber);
+    const githubPrNumber = pr ? pr.github_pr_number : coords!.githubPrNumber;
+    // A watch armed by `gh:` id before the PR got a row here is the same
+    // watch: stopping or arming by the row ends it, so one PR never wakes a
+    // chat twice.
+    const endEarlierGhWatch = (): PrChatWatchRecord | null => {
+      const earlier = pr ? chatWatchStore.getForPair(watchGhIdForRow(pr), canonicalSessionId) : null;
+      if (!earlier || earlier.stoppedAt) return null;
+      const stopped = chatWatchStore.stop(earlier.id, "unwatched");
+      emitPrEvent?.({ type: "pr-chat-watch-changed", sessionId: canonicalSessionId, prId: earlier.prId, watch: null });
+      return stopped;
+    };
+    let record: PrChatWatchRecord | null;
+    if (mode === null) {
+      const earlier = endEarlierGhWatch();
+      const existing = chatWatchStore.getForPair(prId, canonicalSessionId);
+      record = (existing && !existing.stoppedAt ? chatWatchStore.stop(existing.id, "unwatched") : existing) ?? earlier;
+    } else {
+      // The watch wakes the chat through a chat turn; a terminal (a tracked
+      // agent CLI's own session) can never take one.
+      const sessionRow = db.get<{ tool_type: string | null }>(
+        "select tool_type from terminal_sessions where id = ? limit 1",
+        [canonicalSessionId],
+      );
+      if (!isChatToolType(sessionRow?.tool_type)) {
+        throw new Error("PR Watch wakes a DAEX chat, and this session is not one. Run it from a chat, or pass --chat <chat id>.");
+      }
+      const state = pr ? pr.state : unmapped!.state;
+      if (state === "merged" || state === "closed") {
+        throw new Error(`PR #${githubPrNumber} is ${state}; there is nothing left to watch.`);
+      }
+      if (pr?.detached_at) {
+        throw new Error(`PR #${pr.github_pr_number} is no longer attached to a lane in this project; there is nothing to watch.`);
+      }
+      // An explicit watch is an explicit link, even over an earlier unlink.
+      if (pr && linkPrToChatFamily({ prId: pr.id, laneId: pr.lane_id, sessionId: canonicalSessionId, allowCrossLane: true }).ok) {
+        emitPrsUpdated();
+      }
+      const armedBy = args.armedBy === "agent" ? "agent" : "user";
+      record = chatWatchStore.arm({
+        prId,
+        sessionId: canonicalSessionId,
+        mode,
+        armedBy,
+        headSha: (pr ? pr.head_sha : unmapped!.headSha) ?? null,
+        // What the `gh:` watch, or the watch a moved chat brought, already
+        // told is not news here.
+        carry: endEarlierGhWatch() ?? (carried ? { ...carried, prId, sessionId: canonicalSessionId } : null),
+      });
+      if (pr) markHotRefresh([pr.id]);
+      markFeatureFound("pr-watch");
+    }
+    const summary = record ? prChatWatchSummary(record, { githubPrNumber }) : null;
+    emitPrEvent?.({
+      type: "pr-chat-watch-changed",
+      sessionId: canonicalSessionId,
+      prId,
+      watch: summary && summary.status === "active" ? summary : null,
+    });
+    return summary;
+  };
+
   return {
     setLinearPrPublishedHandler(handler: LinearPrPublishedHandler | null): void {
       linearPrPublishedHandler = handler;
@@ -12498,98 +12603,95 @@ export function createPrService({
      * under its `gh:` id: the watch reads GitHub directly and links nothing.
      */
     async setChatWatch(args: SetPrChatWatchArgs): Promise<PrChatWatchSummary | null> {
-      const sessionId = String(args.sessionId ?? "").trim();
+      return await setChatWatchCarrying(args, null);
+    },
+
+    /**
+     * A chat's live watches, for a move to another machine: each PR by its
+     * GitHub coordinates (row ids are this machine's), with what the watch
+     * already told. In-process only, not an action.
+     */
+    listMovableChatWatches(sessionId: string): AgentChatCrossMachinePrWatch[] {
       const canonicalSessionId = resolveCanonicalChatSessionId(sessionId) ?? sessionId;
-      const target = String(args.prId ?? "").trim();
-      const mode = parsePrWatchMode(args.mode);
-      // Agents know a PR by number or URL, not by ADE's row id; `getRow`
-      // resolves all three. A bare number that exists in two repos is
-      // ambiguous unless this chat is already linked to one of them.
-      let pr: PullRequestRow | null = null;
-      let ambiguity: unknown = null;
-      try {
-        pr = target && !parseSyntheticGithubPrId(target) ? getRow(target) : null;
-      } catch (error) {
-        const number = Number(/^#?(\d+)$/.exec(target)?.[1] ?? Number.NaN);
-        const candidates = Number.isInteger(number)
-          ? allPrRows(
-            `select ${PR_COLUMNS} from pull_requests where project_id = ? and github_pr_number = ? and ${LIVE_PR_ROWS}`,
-            [projectId, number],
-          )
-          : [];
-        const links = chatLinks.chatSessionIdsByPrId(candidates.map((row) => row.id));
-        pr = candidates.find((row) => links.get(row.id)?.includes(canonicalSessionId)) ?? null;
-        if (!pr) ambiguity = error;
-      }
-      if (!pr && ambiguity) throw ambiguity;
-      // No row here: an open PR of this project's repository is watched by its
-      // `gh:` id, and a `gh:` id whose PR has a row now names the row.
-      // Stopping needs only the ids; arming an unmapped PR reads it first.
-      const coords = !pr && target && sessionId ? await projectWatchCoords(target) : null;
-      if (!pr && coords) pr = getLiveRowForRepoPr(coords.repoOwner, coords.repoName, coords.githubPrNumber);
-      const unmapped = !pr && coords && mode !== null ? await readUnmappedWatchPr(coords) : null;
-      if ((!pr && !coords) || (!pr && mode !== null && !unmapped) || !sessionId) {
-        if (mode === null) return null;
-        throw new Error(`No pull request "${target}" is open on this project's repository. Use a DAEX PR id, a PR number, or a PR URL.`);
-      }
-      const prId = pr ? pr.id : watchGhId(coords!.repoOwner, coords!.repoName, coords!.githubPrNumber);
-      const githubPrNumber = pr ? pr.github_pr_number : coords!.githubPrNumber;
-      // A watch armed by `gh:` id before the PR got a row here is the same
-      // watch: stopping or arming by the row ends it, so one PR never wakes a
-      // chat twice.
-      const endEarlierGhWatch = (): PrChatWatchRecord | null => {
-        const earlier = pr ? chatWatchStore.getForPair(watchGhIdForRow(pr), canonicalSessionId) : null;
-        if (!earlier || earlier.stoppedAt) return null;
-        const stopped = chatWatchStore.stop(earlier.id, "unwatched");
-        emitPrEvent?.({ type: "pr-chat-watch-changed", sessionId: canonicalSessionId, prId: earlier.prId, watch: null });
-        return stopped;
-      };
-      let record: PrChatWatchRecord | null;
-      if (mode === null) {
-        const earlier = endEarlierGhWatch();
-        const existing = chatWatchStore.getForPair(prId, canonicalSessionId);
-        record = (existing && !existing.stoppedAt ? chatWatchStore.stop(existing.id, "unwatched") : existing) ?? earlier;
-      } else {
-        // The watch wakes the chat through a chat turn; a terminal (a tracked
-        // agent CLI's own session) can never take one.
-        const sessionRow = db.get<{ tool_type: string | null }>(
-          "select tool_type from terminal_sessions where id = ? limit 1",
-          [canonicalSessionId],
+      return chatWatchStore.list({ sessionId: canonicalSessionId, activeOnly: true }).flatMap((record) => {
+        const synthetic = parseSyntheticGithubPrId(record.prId);
+        const row = synthetic ? null : db.get<{ repo_owner: string; repo_name: string; github_pr_number: number }>(
+          "select repo_owner, repo_name, github_pr_number from pull_requests where id = ? and project_id = ? limit 1",
+          [record.prId, projectId],
         );
-        if (!isChatToolType(sessionRow?.tool_type)) {
-          throw new Error("PR Watch wakes a DAEX chat, and this session is not one. Run it from a chat, or pass --chat <chat id>.");
-        }
-        const state = pr ? pr.state : unmapped!.state;
-        if (state === "merged" || state === "closed") {
-          throw new Error(`PR #${githubPrNumber} is ${state}; there is nothing left to watch.`);
-        }
-        if (pr?.detached_at) {
-          throw new Error(`PR #${pr.github_pr_number} is no longer attached to a lane in this project; there is nothing to watch.`);
-        }
-        // An explicit watch is an explicit link, even over an earlier unlink.
-        if (pr && linkPrToChatFamily({ prId: pr.id, laneId: pr.lane_id, sessionId: canonicalSessionId, allowCrossLane: true }).ok) {
-          emitPrsUpdated();
-        }
-        record = chatWatchStore.arm({
-          prId,
-          sessionId: canonicalSessionId,
-          mode,
-          armedBy: args.armedBy === "agent" ? "agent" : "user",
-          headSha: (pr ? pr.head_sha : unmapped!.headSha) ?? null,
-          // What the `gh:` watch already told is not news under the row.
-          carry: endEarlierGhWatch(),
-        });
-        if (pr) markHotRefresh([pr.id]);
-        markFeatureFound("pr-watch");
-      }
-      const summary = record ? prChatWatchSummary(record, { githubPrNumber }) : null;
-      emitPrEvent?.({
-        type: "pr-chat-watch-changed",
-        sessionId: canonicalSessionId,
-        prId,
-        watch: summary && summary.status === "active" ? summary : null,
+        const coords = synthetic
+          ?? (row ? { repoOwner: row.repo_owner, repoName: row.repo_name, githubPrNumber: Number(row.github_pr_number) } : null);
+        if (!coords) return [];
+        return [{
+          id: record.id,
+          ...coords,
+          mode: record.mode,
+          armedBy: record.armedBy,
+          startedAt: record.startedAt,
+          lastToldAt: record.lastToldAt,
+          lastToldSummary: record.lastToldSummary,
+          state: record.state,
+        }];
       });
-      return summary;
+    },
+
+    /**
+     * Starts a watch a moved chat carried here on the chat here, keeping what
+     * it already told. True when the chat now watches that PR (already did,
+     * or started now); false when this machine can't watch it (the PR is
+     * closed, not on this project's repository, or GitHub could not say).
+     */
+    async startMovedChatWatch(sessionId: string, watch: AgentChatCrossMachinePrWatch): Promise<boolean> {
+      // Without what it told (too large to carry), it starts fresh here, as a
+      // new watch does: nothing from before now is news.
+      const carried = watch.state
+        ? {
+          state: watch.state,
+          startedAt: watch.startedAt,
+          lastToldAt: watch.lastToldAt ?? null,
+          lastToldSummary: watch.lastToldSummary ?? null,
+        }
+        : null;
+      try {
+        const summary = await setChatWatchCarrying({
+          sessionId,
+          prId: watchGhId(watch.repoOwner, watch.repoName, watch.githubPrNumber),
+          mode: watch.mode,
+          armedBy: watch.armedBy,
+        }, carried);
+        return summary?.status === "active";
+      } catch (error) {
+        logger.warn("prs.moved_chat_watch_not_started", {
+          sessionId,
+          githubPrNumber: watch.githubPrNumber,
+          error: getErrorMessage(error),
+        });
+        return false;
+      }
+    },
+
+    /**
+     * Stops the chat's watches with these ids: the machine the chat moved to
+     * runs them now. Returns the PR numbers of the live watches left here.
+     */
+    stopMovedChatWatches(sessionId: string, watchIds: readonly string[]): { keptPrNumbers: number[] } {
+      const canonicalSessionId = resolveCanonicalChatSessionId(sessionId) ?? sessionId;
+      const moved = new Set(watchIds);
+      const keptPrNumbers: number[] = [];
+      for (const record of chatWatchStore.list({ sessionId: canonicalSessionId, activeOnly: true })) {
+        if (moved.has(record.id)) {
+          chatWatchStore.stop(record.id, "unwatched");
+          emitPrEvent?.({ type: "pr-chat-watch-changed", sessionId: canonicalSessionId, prId: record.prId, watch: null });
+          continue;
+        }
+        const number = parseSyntheticGithubPrId(record.prId)?.githubPrNumber
+          ?? db.get<{ github_pr_number: number }>(
+            "select github_pr_number from pull_requests where id = ? and project_id = ? limit 1",
+            [record.prId, projectId],
+          )?.github_pr_number;
+        if (number != null) keptPrNumbers.push(Number(number));
+      }
+      return { keptPrNumbers };
     },
 
     /**

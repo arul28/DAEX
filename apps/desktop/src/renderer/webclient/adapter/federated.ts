@@ -36,9 +36,9 @@ import { wakeWebCloudMachine } from "../workspace/webCloudMachines";
 import { adeCloudLaneIndexKnown, isAdeCloudComputer } from "../../state/adeCloudLaneIndex";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { accountProjectOrigins } from "../../../shared/accountProject";
-import { adeCloudBinding, isAccountAnsweredPin, isAdeCloudBinding, isAdeCloudTargetId } from "../../../shared/adeCloud/binding";
+import { ADE_CLOUD_NAME, adeCloudBinding, isAccountAnsweredPin, isAdeCloudBinding, isAdeCloudTargetId } from "../../../shared/adeCloud/binding";
 import { createAdeCloudAccountReader } from "../../../shared/adeCloud/accountReader";
-import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
+import { SAVED_CHATS_MACHINE_PREFIX, savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 import { runAdeCloudAccountCall, type AdeCloudAccountCallFn } from "../../../shared/adeCloud/accountCalls";
 import { createAdeCloudSyncClient } from "./adeCloudSyncClient";
 import type { AdeCloudBridge } from "../../../shared/adeCloud/chatQueue";
@@ -497,15 +497,20 @@ export function createFederatedWebAdapter({
   });
 
   /** One adapter per binding the account answers, over a stand-in client that never dials. */
-  const accountAnsweredAdapterFor = (binding: RemoteBinding): AdeWebAdapter => {
+  const accountAnsweredAdapterFor = (
+    binding: RemoteBinding,
+    options?: { inheritActiveOrigin?: boolean },
+  ): AdeWebAdapter => {
     const existing = adaptersByBinding.get(binding.key);
     if (existing?.accountAnswered) return existing.adapter;
+    const inheritActiveOrigin = options?.inheritActiveOrigin !== false;
     const client = createAdeCloudSyncClient({
       binding,
       reader: adeCloudReader,
       scope: {
-        // A lane pin with no repository address reads for the tab's repository (as the desktop preload does).
-        origin: binding.gitOriginUrl ?? activeBinding?.gitOriginUrl ?? null,
+        // A lane pin with no repository address reads for the tab's repository (as the desktop preload does);
+        // a top-level resting tab uses only its own origin so it never leaks the previous tab's files.
+        origin: binding.gitOriginUrl ?? (inheritActiveOrigin ? activeBinding?.gitOriginUrl ?? null : null),
         machineKey: isAdeCloudBinding(binding) ? null : savedChatsMachineKey(binding.targetId),
       },
     });
@@ -642,7 +647,7 @@ export function createFederatedWebAdapter({
       activeSurface: "project",
     };
     activeBinding = binding;
-    manager.setProtectedTargetId(isAdeCloudBinding(binding) ? null : binding.targetId);
+    manager.setProtectedTargetId(isAccountAnsweredPin(binding) ? null : binding.targetId);
     persist();
   };
 
@@ -658,11 +663,11 @@ export function createFederatedWebAdapter({
   let restoreFailure: { projectName: string; message: string } | null = null;
 
   /**
-   * The machine key when this target is an ADE Cloud computer that the account
-   * server says is asleep or stopped and not connected here; null otherwise.
-   * Asks only; never wakes it.
+   * The machine key and server-known name when this target is an ADE Cloud
+   * computer that the account server says is asleep or stopped and not connected
+   * here; null otherwise. Asks only; never wakes it.
    */
-  const sleepingCloudTargetMachineKey = async (targetId: string): Promise<string | null> => {
+  const sleepingCloudTarget = async (targetId: string): Promise<{ machineKey: string; name: string | null } | null> => {
     if (manager.getSnapshot().sessions.some((session) => session.targetId === targetId && session.state === "live")) return null;
     const deviceId = manager.listEnvironments().find((environment) => environment.envId === targetId)?.hostDeviceId;
     const machine = deviceId ? accountClient.getSnapshot().machines.find((entry) => entry.deviceId === deviceId) : null;
@@ -670,15 +675,24 @@ export function createFederatedWebAdapter({
     // A page that just loaded has read no ADE Cloud computer yet (ADE Web keeps
     // no copy), so a miss is no answer: the server says whether it sleeps.
     if (adeCloudLaneIndexKnown() && !isAdeCloudComputer({ machineKey: machine.machineKey })) return null;
-    return await sleepingServerComputer(machine.machineKey) != null ? machine.machineKey : null;
+    const computer = await sleepingServerComputer(machine.machineKey);
+    if (!computer) return null;
+    const name = typeof computer.name === "string" && computer.name.trim() ? computer.name.trim() : null;
+    return { machineKey: machine.machineKey, name };
   };
 
   /**
    * The repository's ADE Cloud tab for a copy on a computer that rests: the
    * open ADE Cloud tab of that repository, else its account project, else the
-   * repository's address. Null for a folder with no repository.
+   * repository's address. Null for a folder with no known repository (never
+   * substitutes the computer's launch metadata, which may belong to another
+   * project on that machine).
    */
-  const restingCopyAdeCloudTab = async (targetId: string, projectId: string, given: OpenProjectBinding | null | undefined): Promise<RemoteBinding | null> => {
+  const restingCopyAdeCloudTab = async (
+    targetId: string,
+    projectId: string,
+    given: OpenProjectBinding | null | undefined,
+  ): Promise<RemoteBinding | null> => {
     const copy = (given?.kind === "remote" && given.targetId === targetId && given.projectId === projectId ? given : null)
       ?? workspace.openBindings.find((entry) => entry.key === bindingKey(targetId, projectId))
       ?? (() => {
@@ -686,7 +700,7 @@ export function createFederatedWebAdapter({
         return project ? { displayName: project.displayName, gitOriginUrl: gitOriginUrl(project), iconDataUrl: project.iconDataUrl ?? null } : null;
       })();
     const origin = normalizeGitRemoteIdentity(copy?.gitOriginUrl ?? null);
-    if (!copy || !origin) return null;
+    if (!origin) return null;
     const open = workspace.openBindings.find((entry) => isAdeCloudBinding(entry) && sameRepositoryNow(normalizeGitRemoteIdentity(entry.gitOriginUrl ?? null), origin));
     if (open) return open;
     let accountProjectId = `repo:${origin}`;
@@ -702,10 +716,20 @@ export function createFederatedWebAdapter({
     }
     return adeCloudBinding({
       accountProjectId,
-      displayName: copy.displayName,
-      gitOriginUrl: copy.gitOriginUrl,
-      iconDataUrl: copy.iconDataUrl ?? null,
+      displayName: copy?.displayName ?? projectId,
+      gitOriginUrl: copy?.gitOriginUrl ?? null,
+      iconDataUrl: copy?.iconDataUrl ?? null,
     });
+  };
+
+  /** Commits an account-answered resting binding (repository tab or machine-scoped resting folder) with no dial or wake. */
+  const commitRestingBinding = (binding: RemoteBinding): RemoteBinding => {
+    ++openSeq;
+    setCurrentAdapter(accountAnsweredAdapterFor(binding, { inheritActiveOrigin: false }));
+    rememberBinding(binding);
+    for (const listener of bindingListeners) listener(binding);
+    for (const listener of projectListeners) listener(projectInfo(binding));
+    return binding;
   };
 
   /**
@@ -714,7 +738,6 @@ export function createFederatedWebAdapter({
    * from the tab already open.
    */
   const openAdeCloudProject = (projectId: string, given: OpenProjectBinding | null | undefined): RemoteBinding => {
-    ++openSeq;
     const known = isAdeCloudBinding(given) ? given : workspace.openBindings.find((entry) => isAdeCloudBinding(entry) && entry.projectId === projectId);
     const binding = adeCloudBinding({
       accountProjectId: projectId,
@@ -722,62 +745,79 @@ export function createFederatedWebAdapter({
       gitOriginUrl: known?.gitOriginUrl ?? null,
       iconDataUrl: known?.iconDataUrl ?? null,
     });
-    setCurrentAdapter(accountAnsweredAdapterFor(binding));
-    rememberBinding(binding);
-    for (const listener of bindingListeners) listener(binding);
-    for (const listener of projectListeners) listener(projectInfo(binding));
-    return binding;
+    return commitRestingBinding(binding);
+  };
+
+  /**
+   * Re-opens a resting machine-scoped binding (`cloud-saved:<machineKey>`) with
+   * no dial or wake so a repo-less sleeping cloud folder keeps its computer and
+   * project identity across tab switches and page reloads.
+   */
+  const openRestingSavedMachineProject = (
+    targetId: string,
+    projectId: string,
+    given: OpenProjectBinding | null | undefined,
+  ): RemoteBinding => {
+    const known = (given?.kind === "remote" && given.targetId === targetId && given.projectId === projectId ? given : null)
+      ?? workspace.openBindings.find((entry) => entry.key === bindingKey(targetId, projectId));
+    const binding: RemoteBinding = known ?? {
+      kind: "remote",
+      key: bindingKey(targetId, projectId),
+      targetId,
+      runtimeName: ADE_CLOUD_NAME,
+      transport: "paired",
+      projectId,
+      rootPath: `remote:${projectId}`,
+      displayName: projectId,
+      gitOriginUrl: null,
+      iconDataUrl: null,
+    };
+    return commitRestingBinding(binding);
   };
 
   const openProject = async (
     targetId: string,
     projectId: string,
     adeCloud?: OpenProjectBinding | null,
-    options?: { allowWake?: boolean },
   ): Promise<RemoteBinding> => {
     if (isAdeCloudTargetId(targetId)) return openAdeCloudProject(projectId, adeCloud);
+    if (savedChatsMachineKey(targetId) != null) return openRestingSavedMachineProject(targetId, projectId, adeCloud);
     // A press during an open to a stalled machine replaces it: only the
     // latest open binds the window, and a replaced one's late answer is
     // handed back without binding anything.
     const seq = ++openSeq;
     activationsInFlight += 1;
     try {
-      // One that rests opens as its repository's ADE Cloud tab immediately: the
-      // saved chats, the overview and the Git summary read from the account at
-      // once, and the tab moves to the live copy when the computer is back.
-      // When no resting repository copy exists (e.g. a non-repo folder) and the
-      // user intentionally opened it, silently wake through the standard cloud
-      // connect path instead of throwing a raw "computer is asleep" error.
-      const sleepingMachineKey = await sleepingCloudTargetMachineKey(targetId);
-      if (sleepingMachineKey) {
+      // Opening a project on a resting DAEX Cloud computer NEVER wakes it: open
+      // its repository's account-answered resting tab when known, or a resting
+      // machine-scoped tab (`cloud-saved:<machineKey>`) that preserves computer
+      // and project identity so saved chats and Wake actions still work.
+      const sleeping = await sleepingCloudTarget(targetId);
+      if (sleeping) {
         const resting = await restingCopyAdeCloudTab(targetId, projectId, adeCloud);
         if (resting) {
           if (seq !== openSeq) return resting;
           return openAdeCloudProject(resting.projectId, resting);
         }
-        if (options?.allowWake === false) {
-          throw markExpected(new Error(`This project's ${BRAND.CLOUD_NAME} environment isn't ready yet.`), "user");
-        }
-        const woken = await machinesOverrides.connect(sleepingMachineKey);
-        if (!woken.ok) {
-          throw markExpected(new Error(woken.message), "user");
-        }
-        if (seq !== openSeq) {
-          const cancelledProject = manager.getSession(targetId)?.projects.find((entry) => entry.id === projectId);
-          const cancelledInfo = cancelledProject
-            ? projectInfo(cancelledProject)
-            : { rootPath: `remote:${projectId}`, displayName: projectId, baseRef: "main" };
-          return {
-            kind: "remote",
-            key: bindingKey(targetId, projectId),
-            targetId,
-            runtimeName: woken.address.kind === "remote" ? woken.address.name || "Machine" : "Machine",
-            projectId,
-            rootPath: cancelledInfo.rootPath,
-            displayName: cancelledInfo.displayName,
-            gitOriginUrl: cancelledProject ? gitOriginUrl(cancelledProject) : null,
-          };
-        }
+        const knownProject = manager.getSession(targetId)?.projects.find((entry) => entry.id === projectId);
+        const environment = manager.getSession(targetId)?.environment
+          ?? manager.listEnvironments().find((entry) => entry.envId === targetId);
+        const restingTargetId = `${SAVED_CHATS_MACHINE_PREFIX}${sleeping.machineKey}`;
+        const fallback: RemoteBinding = {
+          kind: "remote",
+          key: bindingKey(restingTargetId, projectId),
+          targetId: restingTargetId,
+          runtimeName: environment?.machineName ?? sleeping.name ?? ADE_CLOUD_NAME,
+          hostname: environment?.hostIdentity?.name ?? sleeping.name ?? undefined,
+          transport: "paired",
+          projectId,
+          rootPath: knownProject?.rootPath ?? `remote:${projectId}`,
+          displayName: adeCloud?.displayName ?? knownProject?.displayName ?? projectId,
+          gitOriginUrl: (adeCloud?.kind === "remote" ? adeCloud.gitOriginUrl : null) ?? (knownProject ? gitOriginUrl(knownProject) : null),
+          iconDataUrl: (adeCloud?.kind === "remote" ? adeCloud.iconDataUrl : null) ?? knownProject?.iconDataUrl ?? null,
+        };
+        if (seq !== openSeq) return fallback;
+        return commitRestingBinding(fallback);
       }
       const { project } = await manager.openProject(targetId, projectId);
       const info = projectInfo(project);
@@ -1841,7 +1881,7 @@ export function createFederatedWebAdapter({
       const binding = activeBinding;
       if (!binding) return null;
       try {
-        await openProject(binding.targetId, binding.projectId, binding, { allowWake: false });
+        await openProject(binding.targetId, binding.projectId, binding);
         return "project";
       } catch (error) {
         // The tab falls back to the welcome page; the shell says why.

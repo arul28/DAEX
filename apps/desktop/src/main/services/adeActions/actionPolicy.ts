@@ -739,6 +739,25 @@ export const BOTS_CALL_READ_METHODS = [
   "chat.listProof", "chat.readProof",
 ] as const;
 
+/**
+ * Canonical `bots.call` methods that must never wake a resting DAEX Cloud scout
+ * or reset an awake scout's idle sleep timer: every read method plus non-waking
+ * lifecycle/cleanup/warmup hooks.
+ */
+export const BOTS_CALL_NON_WAKING_METHODS: ReadonlySet<string> = new Set<string>([
+  ...BOTS_CALL_READ_METHODS,
+  "ensureSession",
+  "chat.interrupt",
+  "chat.dismissPendingInput",
+  "chat.cancelStart",
+  "chat.heldStart",
+  "chat.saveTempAttachment",
+  "chat.terminalResize",
+  "chat.terminalDispose",
+  "chat.warmupModel",
+  "chat.prewarmDraft",
+]);
+
 /** `bots.call` methods only the person's own client may send. */
 export const BOTS_CALL_PERSON_ONLY_METHODS = [
   "adoptAccountCopy", "flushAccountCopy", "updateNotes", "writeSkill", "deleteSkill", "undoLearned", "recallArchivedNote",

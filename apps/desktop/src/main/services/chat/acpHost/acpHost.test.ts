@@ -2625,7 +2625,7 @@ describe("MCP injection", () => {
     expect(JSON.stringify(servers)).not.toContain("secret-tok");
   });
 
-  it("deep-merges Antigravity systemPrompt and eagerMcpServers for DAEX HTTP leases on 1.5.26+", async () => {
+  it("deep-merges Antigravity systemPrompt and eagerMcpServers for DAEX's own servers on 1.5.26+, leaving user servers lazy", async () => {
     const harness = makeHarness(acpDialectFor("antigravity"), {
       agentCapabilities: {
         loadSession: true,
@@ -2637,6 +2637,10 @@ describe("MCP injection", () => {
       "open",
       harness.open({
         systemPromptAppend: "DAEX runtime note",
+        mcpServers: [
+          { type: "http", name: "HIGGSFIELD", url: "https://mcp.higgsfield.ai/mcp", headers: [] },
+          { name: "daex-apps", command: "/opt/daex/bin/daex", args: ["apps", "mcp"], env: [] },
+        ],
         daexHttpMcpLeases: [{
           name: "daex-cto",
           url: "http://127.0.0.1:43123/mcp",
@@ -2648,6 +2652,8 @@ describe("MCP injection", () => {
     const call = harness.agent.received.find((entry) => entry.method === ACP_METHOD.sessionNew);
     const params = call?.params as { mcpServers: Array<Record<string, unknown>>; _meta?: Record<string, unknown> };
     expect(params.mcpServers).toEqual([
+      { type: "http", name: "HIGGSFIELD", url: "https://mcp.higgsfield.ai/mcp", headers: [] },
+      { name: "daex-apps", command: "/opt/daex/bin/daex", args: ["apps", "mcp"], env: [] },
       {
         type: "http",
         name: "daex-cto",
@@ -2658,7 +2664,7 @@ describe("MCP injection", () => {
     expect(params._meta).toEqual({
       antigravity: {
         systemPrompt: { append: "DAEX runtime note" },
-        eagerMcpServers: ["daex-cto"],
+        eagerMcpServers: ["daex-cto", "daex-apps"],
       },
     });
   });

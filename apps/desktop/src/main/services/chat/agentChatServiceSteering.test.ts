@@ -5,9 +5,12 @@ import {
   bridgeClaudeSessionToQuery,
   claudeSdkCreateSessionCompat,
   claudeSdkResumeSessionCompat,
+  createAcpSessionPool,
   createAgentChatService,
+  createMockAcpAgent,
   createService,
   fs,
+  installClaudeResponseFixture,
   installRealTranscriptParser,
   mockState,
   parseAgentChatTranscript,
@@ -2741,6 +2744,110 @@ describe("createAgentChatService", () => {
       );
       expect(deliveredPastedMessage?.event).toMatchObject({ displayText: "Handle this restored message" });
       service.forceDisposeAll();
+    });
+
+    // Every runtime whose turn end sends its own queue saves it, as Claude's
+    // does: a restart before that turn ends neither loses nor repeats it.
+    it("keeps a message queued on a Droid turn through a restart and sends it once after the next turn", async () => {
+      let finishFirstTurn = () => {};
+      mockState.droidPromptGate = new Promise<void>((resolve) => { finishFirstTurn = resolve; });
+      const first = createService();
+      const session = await first.service.createSession({
+        laneId: "lane-1",
+        provider: "droid",
+        model: "custom:claude-sonnet-5-thinking-32000",
+        modelId: "droid/custom:claude-sonnet-5-thinking-32000",
+      });
+      try {
+        const firstTurn = first.service.sendMessage({ sessionId: session.id, text: "Start the long task." }, { awaitDispatch: true });
+        await vi.waitFor(() => expect(mockState.droidPromptCalls).toHaveLength(1));
+        const queued = await first.service.steer({ sessionId: session.id, text: "Then update the changelog." });
+        expect(queued.queued).toBe(true);
+
+        // The brain stops while that turn still runs, and starts again.
+        first.service.forceDisposeAll();
+        mockState.droidPromptGate = null;
+        finishFirstTurn();
+        await firstTurn.catch(() => undefined);
+        const restarted = createService();
+        await restarted.service.sendMessage({ sessionId: session.id, text: "Keep going." }, { awaitDispatch: true });
+
+        await vi.waitFor(() => expect(mockState.droidPromptCalls).toHaveLength(3));
+        await vi.waitFor(async () => expect((await restarted.service.getSessionSummary(session.id))?.status).toBe("idle"));
+        const prompts = mockState.droidPromptCalls.map((call) => String(call.promptText ?? ""));
+        expect(prompts[1]).toContain("Keep going.");
+        expect(prompts[2]).toContain("Then update the changelog.");
+        expect(prompts.filter((prompt) => prompt.includes("Then update the changelog."))).toHaveLength(1);
+        expect(readPersistedChatState(session.id).pendingSteers).toBeUndefined();
+        expect(readPersistedChatState(session.id).usageLimitHeldSteers).toBeUndefined();
+        restarted.service.forceDisposeAll();
+      } finally {
+        finishFirstTurn();
+      }
+    });
+
+    // A queue a teardown cancels leaves the saved queue with it. The last
+    // save ran while the Grok runtime still held the message; back on a kept
+    // Claude thread, the save carried it forward and the Claude runtime read
+    // it back, so it went out after all, a restart included.
+    it("never sends a message a switch away from a busy Grok turn cancelled, a restart included", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const held: Array<() => void> = [];
+      const agent = createMockAcpAgent();
+      for (const method of ["session/new", "session/load", "session/resume"]) {
+        agent.on(method, () => ({ result: { sessionId: "acp-cancelled-queue" } }));
+      }
+      agent.on("session/close", () => ({ result: {} }));
+      agent.on("session/set_config_option", () => ({ result: {} }));
+      agent.on("session/prompt", async () => {
+        await new Promise<void>((resolve) => { held.push(resolve); });
+        return { result: { stopReason: "end_turn" } };
+      });
+      const pool = createAcpSessionPool();
+      installClaudeResponseFixture({ sdkSessionId: "sdk-cancelled-queue", responseText: "Done." });
+      const first = createService({
+        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+        acpSpawnOverride: () => agent.child,
+        acpSessionPool: pool,
+      });
+      try {
+        // A Claude thread first, kept when the chat moves to Grok.
+        const session = await first.service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+        await first.service.sendMessage({ sessionId: session.id, text: "Remember the plan." }, { awaitDispatch: true });
+        await vi.waitFor(() => {
+          expect(readPersistedChatState(session.id).sdkSessionId).toBe("sdk-cancelled-queue");
+          expect(events.some((entry) => entry.event.type === "done")).toBe(true);
+        });
+        await first.service.updateSession({ sessionId: session.id, modelId: "xai/grok-4-6" });
+        void first.service.sendMessage({ sessionId: session.id, text: "Start the long task." });
+        await vi.waitFor(() => expect(held).toHaveLength(1));
+        const queued = await first.service.steer({ sessionId: session.id, text: "Then update the changelog." });
+        expect(queued.queued).toBe(true);
+        expect(readPersistedChatState(session.id).pendingSteers?.map((steer: { steerId: string }) => steer.steerId)).toEqual([queued.steerId]);
+
+        // Back to the kept Claude thread: the switch stops the Grok turn and cancels its queue.
+        await first.service.updateSession({ sessionId: session.id, modelId: "anthropic/claude-sonnet-5" });
+        expect(events.some((entry) =>
+          entry.event.type === "system_notice"
+          && entry.event.steerId === queued.steerId
+          && /cancelled/i.test(entry.event.message)
+        )).toBe(true);
+        expect(readPersistedChatState(session.id).pendingSteers).toBeUndefined();
+        first.service.forceDisposeAll();
+
+        const { send } = installClaudeResponseFixture({ sdkSessionId: "sdk-cancelled-queue", responseText: "Done." });
+        const restarted = createService();
+        await restarted.service.sendMessage({ sessionId: session.id, text: "Keep going." }, { awaitDispatch: true });
+        await vi.waitFor(async () => expect((await restarted.service.getSessionSummary(session.id))?.status).toBe("idle"));
+        const sent = send.mock.calls.map((call: unknown[]) => JSON.stringify(call));
+        expect(sent.some((payload) => payload.includes("Keep going."))).toBe(true);
+        expect(sent.some((payload) => payload.includes("Then update the changelog."))).toBe(false);
+        expect(readPersistedChatState(session.id).pendingSteers).toBeUndefined();
+        restarted.service.forceDisposeAll();
+      } finally {
+        for (const release of held.splice(0)) release();
+        pool.disposeAll("test teardown");
+      }
     });
 
     it("dispatchSteer rejects a mode the provider's table refuses but accepts inline", async () => {

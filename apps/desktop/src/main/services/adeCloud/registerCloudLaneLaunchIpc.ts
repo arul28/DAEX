@@ -90,8 +90,8 @@ export function registerCloudLaneLaunchIpc(args: {
     forgetMachineConnections: args.forgetMachineConnections,
     uploadAttachment: (binding, input) => remote.uploadAttachment(binding, input),
     pairMachine: args.pairMachine,
-    connect: async (targetId) => {
-      await remote.connect(targetId);
+    connect: async (targetId, options) => {
+      await remote.connect(targetId, options);
       return true;
     },
     listProjects: (targetId) => remote.projects(targetId),
@@ -271,8 +271,8 @@ export function registerCloudLaneLaunchIpc(args: {
     removeAccountMachine: args.removeAccountMachine,
     forgetMachineConnections: args.forgetMachineConnections,
     pairMachine: args.pairMachine,
-    connect: async (targetId) => {
-      await remote.connect(targetId);
+    connect: async (targetId: string) => {
+      await remote.connect(targetId, { wake: true, wakeReason: "user_command" });
       return true;
     },
     listProjects: (targetId) => remote.projects(targetId),
