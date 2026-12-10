@@ -55,23 +55,34 @@ export function runInCallerScope<T>(scope: CallerScope, run: () => T): T {
 /**
  * Runs `run` with the given signal and/or background flag, keeping the rest of
  * the current scope, including when it ends (`live`): a timer armed inside
- * `run` must not stay a person's work after the request is answered. `live`
- * opens a scope that ends on its own (a sync command with no RPC scope).
+ * `run` must not stay a person's work after the request is answered.
  */
 export function runWithCaller<T>(
-  options: { signal?: AbortSignal | null; background?: boolean | (() => boolean); live?: () => boolean },
+  options: { signal?: AbortSignal | null; background?: boolean | (() => boolean) },
   run: () => T,
 ): T {
-  const stored = scopes.getStore();
-  const current = liveScope(stored);
-  const background = options.background;
+  const current = liveScope(scopes.getStore());
+  const { background } = options;
+  const own = typeof background === "boolean" ? () => background : background;
   return scopes.run({
     signal: options.signal !== undefined ? options.signal : current?.signal ?? null,
-    background: typeof background === "function"
-      ? background
-      : background !== undefined ? () => background : current?.background ?? (() => unscopedIsBackground),
-    live: options.live ?? stored?.live,
+    background: own ?? current?.background ?? (() => unscopedIsBackground),
+    live: current?.live,
   }, run);
+}
+
+/**
+ * A client's request (an RPC call, a phone's command): a person's work, under
+ * `signal`, in a scope that ends with the answer. What it leaves running
+ * (a poller it armed) is the brain's own background work from then on.
+ */
+export async function runClientRequest<T>(signal: AbortSignal | null, run: () => T | Promise<T>): Promise<T> {
+  let answered = false;
+  try {
+    return await scopes.run({ signal, background: () => false, live: () => !answered }, run);
+  } finally {
+    answered = true;
+  }
 }
 
 function liveScope(scope: CallerScope | undefined): CallerScope | null {
@@ -87,6 +98,19 @@ export function currentCallerScope(): CallerScope | null {
 /** The signal of the caller waiting on the work in progress, or null. */
 export function callerSignal(): AbortSignal | null {
   return currentCallerScope()?.signal ?? null;
+}
+
+/**
+ * `callerIsBackground` for the work in progress, asked later: the scope's own
+ * flag is read each time, so a person joining that work is seen.
+ */
+export function callerBackgroundCheck(): () => boolean {
+  const scope = currentCallerScope();
+  if (!scope) {
+    const unscoped = unscopedIsBackground;
+    return () => unscoped;
+  }
+  return () => (liveScope(scope) ? scope.background() : true);
 }
 
 /** True when no person waits on the work in progress. */

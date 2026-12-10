@@ -1310,11 +1310,7 @@ struct PrStickyActionBar<Content: View>: View {
 func githubRateLimitNoticeText(_ budget: SettingsGitHubBudget?, now: Date = Date()) -> String? {
   guard let budget else { return nil }
   func future(_ iso: String?) -> Date? {
-    guard let iso, !iso.isEmpty else { return nil }
-    prDateFormatterLock.lock()
-    let date = prIsoFormatter.date(from: iso) ?? prIsoFallbackFormatter.date(from: iso)
-    prDateFormatterLock.unlock()
-    guard let date, date > now else { return nil }
+    guard let date = prParsedDate(iso), date > now else { return nil }
     return date
   }
   let time: (Date) -> String = { $0.formatted(date: .omitted, time: .shortened) }

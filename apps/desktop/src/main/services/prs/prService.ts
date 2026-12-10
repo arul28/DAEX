@@ -1938,7 +1938,6 @@ export function createPrService({
   // reconcile-on-focus throttle + single-flight state. IN-MEMORY on the service
   // instance (NOT the db) so it dies with the context on eviction and never
   // crosses into the CRR-replicated kv table (which would contaminate peers).
-  let reconcileRunning = false;
   let reconcileInFlight: Promise<{ open: number; healed: number; closedSwept: boolean }> | null = null;
   /** A person pressed "Reconcile now" during a catch-up: it is no longer background work. */
   let reconcilePersonWaiting = false;
@@ -11868,16 +11867,21 @@ export function createPrService({
     opts: { force?: boolean } = {},
   ): Promise<{ open: number; healed: number; closedSwept: boolean }> => {
     const force = opts?.force === true;
-    if (reconcileInFlight) {
-      if (!force) return { open: 0, healed: 0, closedSwept: false };
+    const zero = { open: 0, healed: 0, closedSwept: false };
+    // Single-flight. A person joining a catch-up gets its result (which may
+    // skip the closed sweep if that ran recently) and lifts its next reads
+    // out of the background ceiling.
+    const joinRunning = async (running: NonNullable<typeof reconcileInFlight>) => {
+      if (!force) return zero;
       reconcilePersonWaiting = true;
-      return await reconcileInFlight;
-    }
+      return await running;
+    };
+    if (reconcileInFlight) return await joinRunning(reconcileInFlight);
     if (!force && (await githubService.getBackgroundRequestPauseUntilMs?.() ?? 0) > Date.now()) {
-      return { open: 0, healed: 0, closedSwept: false };
+      return zero;
     }
-    // Another call started one while this one read the pause.
-    if (reconcileInFlight) return await reconcileOnFocus(opts);
+    // Another call may have started one while this one read the pause.
+    if (reconcileInFlight) return await joinRunning(reconcileInFlight);
     reconcilePersonWaiting = force;
     const run = runWithCaller({ background: () => !reconcilePersonWaiting }, () => reconcileOnFocusRun(force));
     reconcileInFlight = run;
@@ -11892,14 +11896,11 @@ export function createPrService({
     force: boolean,
   ): Promise<{ open: number; healed: number; closedSwept: boolean }> => {
     const zero = { open: 0, healed: 0, closedSwept: false };
-    // Single-flight: a reconcile already in progress wins.
-    if (reconcileRunning) return zero;
     const startedMs = Date.now();
     // Throttle: collapse a burst of focus events into one catch-up per window.
     if (!force && startedMs - lastReconcileAtMs < RECONCILE_MIN_INTERVAL_MS) {
       return zero;
     }
-    reconcileRunning = true;
     const polledAt = nowIso();
     try {
       emitPrEvent?.({ type: "pr-reconcile", state: "running", polledAt });
@@ -11966,7 +11967,6 @@ export function createPrService({
       lastReconcileAtMs = Date.now();
       return { open, healed, closedSwept };
     } finally {
-      reconcileRunning = false;
       try {
         emitPrEvent?.({ type: "pr-reconcile", state: "idle", polledAt });
       } catch {

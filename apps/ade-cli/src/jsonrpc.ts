@@ -15,7 +15,7 @@ import {
   REQUEST_STATUS_METHOD,
   type RequestStatusReply,
 } from "../../desktop/src/shared/runningRequests";
-import { callerStoppedWaitingError, runInCallerScope } from "../../desktop/src/main/services/runtime/callerScope";
+import { callerStoppedWaitingError, runClientRequest } from "../../desktop/src/main/services/runtime/callerScope";
 
 export type JsonRpcId = string | number | null;
 
@@ -479,12 +479,8 @@ async function handleSingleMessage(
 
   // The scope is live only until the answer: a timer the handler starts
   // outlives it as the brain's own work (`callerScope.ts`).
-  let answered = false;
   try {
-    const result = await runInCallerScope(
-      { signal: signal ?? null, background: () => false, live: () => !answered },
-      () => handler(request),
-    );
+    const result = await runClientRequest(signal ?? null, () => handler(request));
     return {
       jsonrpc: "2.0",
       id,
@@ -492,8 +488,6 @@ async function handleSingleMessage(
     };
   } catch (error) {
     return toErrorResponse(id, error, { method: request.method, onInternalError });
-  } finally {
-    answered = true;
   }
 }
 
