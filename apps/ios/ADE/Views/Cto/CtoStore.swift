@@ -968,20 +968,24 @@ final class CtoStore: ObservableObject {
   /// overlapped: overlapping saves answer out of order, so the last one to
   /// end reads the identity again instead of trusting a single answer.
   private var identityWritesInFlight = 0
-  private var identityWritesOverlapped = false
+  /// The identity on screen may hold a choice the home never confirmed
+  /// (saves that overlapped, a failed save after them, an answer from a home
+  /// the CTO left). It stays set until a read or a lone save brings the
+  /// home's identity, so a recovery read that was dropped runs again.
+  private var identityUnconfirmed = false
   /// Bumps when an identity save starts: a read begun before it is older than the page.
   private var identityWriteSerial = 0
 
   /// Writes one identity change on the CTO's home. The look and the name
-  /// show at once; the host's answer replaces them. A refused save puts the
-  /// identity back as it was. After overlapping saves, or an answer from a
-  /// home the CTO left, the page reads the identity its home holds now.
+  /// show at once; the host's answer replaces them. A lone refused save puts
+  /// the identity back as it was; otherwise the page reads the identity its
+  /// home holds once no save is in flight.
   /// `announcesSaved: false` leaves the "Saved" to a caller with more to write.
   @discardableResult
   func updateIdentity(_ patch: CtoIdentityPatch, announcesSaved: Bool = true) async -> Bool {
     let before = snapshot
     identityWriteSerial += 1
-    if identityWritesInFlight > 0 { identityWritesOverlapped = true }
+    if identityWritesInFlight > 0 { identityUnconfirmed = true }
     if var identity = snapshot?.identity {
       if let avatar = patch.avatar { identity.avatar = avatar }
       if let name = patch.name { identity.name = name }
@@ -1002,36 +1006,48 @@ final class CtoStore: ObservableObject {
       let answer = try await sync.updateCtoIdentity(patch: patch)
       if !isStillHome(token) {
         // Saved only on the home the CTO left.
+        identityUnconfirmed = true
         errorText = "The CTO moved to another home while this saved. Check it there."
         ADEHaptics.error()
         saved = false
       } else {
-        if !identityWritesOverlapped { snapshot = answer }
+        if identityWritesInFlight == 1 {
+          // Nothing else in flight: the answer holds every save that ended.
+          snapshot = answer
+          identityUnconfirmed = false
+        } else {
+          identityUnconfirmed = true
+        }
         if announcesSaved { savedTick += 1 }
         saved = true
       }
     } catch {
-      if !identityWritesOverlapped, snapshot == optimistic, isStillHome(token) { snapshot = before }
+      // Alone, with the page confirmed before it: `before` is the home's identity.
+      if identityWritesInFlight == 1, !identityUnconfirmed, snapshot == optimistic, isStillHome(token) {
+        snapshot = before
+      } else {
+        identityUnconfirmed = true
+      }
       errorText = ctoShortError(error, fallback: "Couldn't save")
       ADEHaptics.error()
       saved = false
     }
     identityWritesInFlight -= 1
-    if identityWritesInFlight == 0 {
-      let reread = identityWritesOverlapped || !isStillHome(token)
-      identityWritesOverlapped = false
-      if reread { await reloadIdentity() }
-    }
+    if identityWritesInFlight == 0, identityUnconfirmed { await reloadIdentity() }
     return saved
   }
 
+  /// Reads the CTO's identity from its home. An answer older than a save that
+  /// started meanwhile is dropped; that save's end reads again if it must.
   func reloadIdentity() async {
     guard let sync else { return }
     let generation = homeGeneration
     let home = sync.ctoHomeMachineKey
     let serial = identityWriteSerial
-    // A save that started while this read ran answers for itself (and reads again if it must).
-    if let next = try? await sync.fetchCtoState(), stillHome(generation, home), serial == identityWriteSerial { snapshot = next }
+    if let next = try? await sync.fetchCtoState(), stillHome(generation, home), serial == identityWriteSerial {
+      snapshot = next
+      identityUnconfirmed = false
+    }
   }
 
   // MARK: Fallback chain
