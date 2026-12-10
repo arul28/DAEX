@@ -430,6 +430,8 @@ export async function executeElectronOriginStorageTransfer(args: {
         typeof chunk?.dbName !== "string"
         || typeof chunk?.storeName !== "string"
         || typeof chunk?.chunkIndex !== "number"
+        || !Number.isInteger(chunk.chunkIndex)
+        || chunk.chunkIndex < 0
         || !Array.isArray(chunk?.records)
       ) {
         throw new Error("Invalid IndexedDB chunk payload");

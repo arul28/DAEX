@@ -212,7 +212,8 @@ export async function encodeStructuredValue(
     };
   }
   if (value instanceof Date) {
-    return { [CODEC_TAG]: "Date", time: value.getTime() };
+    const time = value.getTime();
+    return { [CODEC_TAG]: "Date", time: Number.isNaN(time) ? null : time };
   }
   if (value instanceof RegExp) {
     return { [CODEC_TAG]: "RegExp", source: value.source, flags: value.flags };
@@ -322,7 +323,7 @@ export function decodeStructuredValue(
         return new Ctor(arrayBuf);
       }
       case "Date":
-        return new Date(typeof record.time === "number" ? record.time : 0);
+        return new Date(record.time === null ? Number.NaN : typeof record.time === "number" ? record.time : 0);
       case "RegExp":
         return new RegExp(
           typeof record.source === "string" ? record.source : "",

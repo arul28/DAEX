@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { promises as fsp } from "node:fs";
 import path from "node:path";
+import { Readable } from "node:stream";
 import type { Protocol } from "electron";
 
 import { captureError, captureProblem } from "../../../shared/sentry/capture";
@@ -255,29 +256,7 @@ async function readFromVerifiedReader(
 
 function fileRangeWebStream(filePath: string, start?: number, end?: number): ReadableStream<Uint8Array> {
   const fileStream = fs.createReadStream(filePath, start === undefined ? {} : { start, end });
-  let closed = false;
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      fileStream.on("data", (chunk) => {
-        if (closed) return;
-        controller.enqueue(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-      });
-      fileStream.on("end", () => {
-        if (closed) return;
-        closed = true;
-        controller.close();
-      });
-      fileStream.on("error", (error) => {
-        if (closed) return;
-        closed = true;
-        controller.error(error);
-      });
-    },
-    cancel() {
-      closed = true;
-      fileStream.destroy();
-    },
-  });
+  return Readable.toWeb(fileStream) as unknown as ReadableStream<Uint8Array>;
 }
 
 function buildAssetHeaders(relativePath: string, contentLength: number): Record<string, string> {

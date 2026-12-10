@@ -3088,6 +3088,12 @@ app.whenReady().then(async () => {
         pid: process.pid,
         logger: getMachineMainLogger(),
       });
+      if (desktopCrashReferee) {
+        const refereeForGc = desktopCrashReferee;
+        setTimeout(() => {
+          void refereeForGc.recordHealthyLaunchAndGc();
+        }, DEFERRED_LAUNCH_JOBS_DELAY_MS).unref?.();
+      }
     }
     return { ok: true as const };
   });
@@ -13431,19 +13437,9 @@ app.whenReady().then(async () => {
   });
   const initialWindow = await initialWindowLoad;
   markMainBoot("firstPageLoadedMs");
-  // First BrowserWindow rendered cleanly: mark boot healthy immediately so
-  // subsequent exits/force-quits never count as pre-window crashes, then run
-  // external rescue probation & GC asynchronously off the cold-boot path.
-  desktopCrashReferee?.markBootHealthy(process.pid);
-  if (desktopCrashReferee) {
-    const refereeForGc = desktopCrashReferee;
-    afterFirstLoadStarts.push({
-      name: "external_crash_rescue_healthy_gc",
-      run: () => {
-        void refereeForGc.recordHealthyLaunchAndGc();
-      },
-    });
-  }
+  // Boot health (`markDaexBootHealthy` + external crash rescue GC) is deferred
+  // until the renderer sends `daex:layer-healthy` after React mounts cleanly,
+  // so a broken bundle that loads a blank window never counts as healthy.
   getMachineMainLogger().info("startup.main_boot", { ...mainBootMarks });
   setTimeout(() => {
     const startedAt = Date.now();

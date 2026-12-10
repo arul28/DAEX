@@ -36,8 +36,10 @@ function classifyRendererUrl(rawUrl: string, devServerUrl: string): boolean {
     const url = new URL(rawUrl);
     if (devServerUrl) return url.origin === new URL(devServerUrl).origin;
     if (!app.isPackaged && url.origin === "http://localhost:5173") return true;
-    if (url.protocol !== "daex-ui:" || url.host !== "app") return false;
-    const normalizedPath = decodeURIComponent(url.pathname).toLowerCase();
+    if (url.protocol !== "daex-ui:" || url.host !== "app" || url.username !== "" || url.password !== "") {
+      return false;
+    }
+    const normalizedPath = decodeURIComponent(url.pathname).replace(/\/+/g, "/").replace(/\/$/, "").toLowerCase();
     return !UNTRUSTED_DAEX_UI_PATHS.has(normalizedPath);
   } catch {
     return false;

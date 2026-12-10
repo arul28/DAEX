@@ -31,7 +31,7 @@ export function shouldApplyRendererCsp(
 
   if (!options.isDevMode) {
     return (
-      (url.protocol === "daex-ui:" && url.host === "app")
+      (url.protocol === "daex-ui:" && url.host === "app" && url.username === "" && url.password === "")
       || url.protocol === "file:"
       || url.protocol === "app:"
     );
@@ -98,7 +98,7 @@ function isAllowedPackagedFrameUrl(url: string): boolean {
   if (url.startsWith("daex-ui:")) {
     try {
       const parsed = new URL(url);
-      return parsed.protocol === "daex-ui:" && parsed.host === "app";
+      return parsed.protocol === "daex-ui:" && parsed.host === "app" && parsed.username === "" && parsed.password === "";
     } catch {
       return false;
     }

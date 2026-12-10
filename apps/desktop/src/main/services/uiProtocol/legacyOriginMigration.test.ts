@@ -3,10 +3,71 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("electron", () => ({
-  BrowserWindow: vi.fn(),
-  ipcMain: { handle: vi.fn(), removeHandler: vi.fn() },
+const { ipcHandlers, removedChannels, windowPlans } = vi.hoisted(() => ({
+  ipcHandlers: new Map<string, (event: unknown, payload?: unknown) => unknown>(),
+  removedChannels: [] as string[],
+  windowPlans: [] as Array<(ctx: { webContentsId: number; runId: string; mode: string; url: string }) => Promise<void>>,
 }));
+
+vi.mock("electron", () => {
+  let nextWebContentsId = 100;
+  class FakeBrowserWindow {
+    readonly webContents: {
+      id: number;
+      setWindowOpenHandler: ReturnType<typeof vi.fn>;
+      on: ReturnType<typeof vi.fn>;
+      once: ReturnType<typeof vi.fn>;
+    };
+    private destroyed = false;
+    private readonly args: string[];
+
+    constructor(opts: { webPreferences?: { additionalArguments?: string[] } } = {}) {
+      const id = nextWebContentsId++;
+      this.args = opts.webPreferences?.additionalArguments ?? [];
+      this.webContents = {
+        id,
+        setWindowOpenHandler: vi.fn(),
+        on: vi.fn(),
+        once: vi.fn(),
+      };
+    }
+
+    async loadURL(url: string): Promise<void> {
+      const modeArg = this.args.find((a) => a.startsWith("--daex-origin-migrate-mode=")) ?? "";
+      const runArg = this.args.find((a) => a.startsWith("--daex-origin-migrate-run=")) ?? "";
+      const plan = windowPlans.shift();
+      if (plan) {
+        await plan({
+          webContentsId: this.webContents.id,
+          mode: modeArg.split("=")[1] ?? "",
+          runId: runArg.split("=")[1] ?? "",
+          url,
+        });
+      }
+    }
+
+    isDestroyed(): boolean {
+      return this.destroyed;
+    }
+
+    destroy(): void {
+      this.destroyed = true;
+    }
+  }
+
+  return {
+    BrowserWindow: FakeBrowserWindow,
+    ipcMain: {
+      handle: (channel: string, handler: (event: unknown, payload?: unknown) => unknown) => {
+        ipcHandlers.set(channel, handler);
+      },
+      removeHandler: (channel: string) => {
+        ipcHandlers.delete(channel);
+        removedChannels.push(channel);
+      },
+    },
+  };
+});
 
 vi.mock("../../../shared/sentry/capture", () => ({
   captureError: vi.fn(),
@@ -17,8 +78,12 @@ import {
   decodeStructuredValue,
   encodeStructuredValue,
   KNOWN_LEGACY_INDEXEDDB_NAMES,
+  originMigrateChannels,
+  type OriginMigrateImportPlan,
+  type SerializedIdbRecord,
 } from "../../../shared/originStorageCodec";
 import {
+  executeElectronOriginStorageTransfer,
   hasLegacyOriginStorageOnDisk,
   originMigrationMarkerPath,
   readOriginMigrationAttempts,
@@ -48,6 +113,9 @@ function seedLegacyUserData(userDataDir: string): { localStorageFile: string; id
 }
 
 afterEach(() => {
+  ipcHandlers.clear();
+  removedChannels.length = 0;
+  windowPlans.length = 0;
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -71,6 +139,7 @@ describe("originStorageCodec", () => {
       binarySubview: subview,
       rawBuffer,
       createdAt: new Date("2026-01-15T12:30:00.000Z"),
+      invalidDate: new Date(Number.NaN),
       pattern: /daex-[a-z]+/gi,
       tags: new Set(["hero", "dark"]),
       meta: new Map<string, unknown>([["count", 42n], ["missing", undefined], ["nan", Number.NaN]]),
@@ -96,6 +165,8 @@ describe("originStorageCodec", () => {
 
     expect(decoded.createdAt).toBeInstanceOf(Date);
     expect(decoded.createdAt.toISOString()).toBe("2026-01-15T12:30:00.000Z");
+    expect(decoded.invalidDate).toBeInstanceOf(Date);
+    expect(Number.isNaN(decoded.invalidDate.getTime())).toBe(true);
     expect(decoded.pattern).toBeInstanceOf(RegExp);
     expect(decoded.pattern.source).toBe("daex-[a-z]+");
     expect(decoded.pattern.flags).toBe("gi");
@@ -116,6 +187,89 @@ describe("originStorageCodec", () => {
         "daex-cloud-transcript-cache",
       ]),
     );
+  });
+});
+
+describe("executeElectronOriginStorageTransfer", () => {
+  it("transfers localStorage and binary IndexedDB chunks over webContents-scoped ephemeral IPC and removes all handlers afterward", async () => {
+    const rawBlobBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 42, 99]);
+    const encodedRecord: SerializedIdbRecord = {
+      key: await encodeStructuredValue("user:scene-1"),
+      value: await encodeStructuredValue({
+        id: "user:scene-1",
+        blob: new Blob([rawBlobBytes], { type: "image/jpeg" }),
+      }),
+    };
+
+    const received: { plan: OriginMigrateImportPlan | null } = { plan: null };
+    let receivedChunk: SerializedIdbRecord[] = [];
+    let rejectedUnauthorized = false;
+
+    windowPlans.push(
+      async ({ webContentsId, runId, mode }) => {
+        expect(mode).toBe("export");
+        const ch = originMigrateChannels(runId);
+        // Any foreign webContents.id must be refused on migration IPC channels.
+        try {
+          ipcHandlers.get(ch.exportLocalStorage)?.({ sender: { id: webContentsId + 999 } }, []);
+        } catch {
+          rejectedUnauthorized = true;
+        }
+        const authorized = { sender: { id: webContentsId } };
+        ipcHandlers.get(ch.exportLocalStorage)?.(authorized, [["theme", "dark"]]);
+        ipcHandlers.get(ch.exportDbMeta)?.(authorized, {
+          name: "ade-scenes",
+          version: 1,
+          stores: [{ name: "images", keyPath: "id", autoIncrement: false, indexes: [] }],
+        });
+        ipcHandlers.get(ch.exportStoreChunk)?.(authorized, {
+          dbName: "ade-scenes",
+          storeName: "images",
+          chunkIndex: 0,
+          records: [encodedRecord],
+        });
+        ipcHandlers.get(ch.exportDone)?.(authorized, {
+          localStorageKeys: 1,
+          indexedDbDatabases: 1,
+          indexedDbRecords: 1,
+        });
+      },
+      async ({ webContentsId, runId, mode }) => {
+        expect(mode).toBe("import");
+        const ch = originMigrateChannels(runId);
+        const authorized = { sender: { id: webContentsId } };
+        received.plan = ipcHandlers.get(ch.importGetPlan)?.(authorized) as OriginMigrateImportPlan;
+        receivedChunk = ipcHandlers.get(ch.importGetChunk)?.(authorized, {
+          dbName: "ade-scenes",
+          storeName: "images",
+          chunkIndex: 0,
+        }) as SerializedIdbRecord[];
+        ipcHandlers.get(ch.importDone)?.(authorized, {
+          verified: true,
+          localStorageKeys: 1,
+          indexedDbDatabases: 1,
+          indexedDbRecords: 1,
+        });
+      },
+    );
+
+    const stats = await executeElectronOriginStorageTransfer({
+      legacyPageUrl: "file:///app/dist/renderer/origin-migrate.html",
+      targetPageUrl: "daex-ui://app/origin-migrate.html",
+      preloadPath: "/app/dist/preload/originMigrate.cjs",
+      timeoutMs: 5_000,
+    });
+
+    expect(rejectedUnauthorized).toBe(true);
+    expect(stats).toEqual({ localStorageKeys: 1, indexedDbDatabases: 1, indexedDbRecords: 1 });
+    expect(received.plan?.localStorageEntries).toEqual([["theme", "dark"]]);
+    expect(receivedChunk).toHaveLength(1);
+    const decoded = decodeStructuredValue(receivedChunk[0].value) as { id: string; blob: Blob };
+    expect(decoded.id).toBe("user:scene-1");
+    expect(Array.from(new Uint8Array(await decoded.blob.arrayBuffer()))).toEqual(Array.from(rawBlobBytes));
+    // All ephemeral IPC handlers must be unregistered immediately after transfer.
+    expect(ipcHandlers.size).toBe(0);
+    expect(removedChannels.length).toBe(8);
   });
 });
 

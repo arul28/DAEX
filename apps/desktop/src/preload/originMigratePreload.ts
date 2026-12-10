@@ -402,9 +402,10 @@ async function runImport(runId: string): Promise<void> {
         if (expectedKeys.length > 0) {
           const verifyTx = db.transaction(storeSchema.name, "readonly");
           const verifyStore = verifyTx.objectStore(storeSchema.name);
-          const totalCount = await idbRequestPromise(verifyStore.count());
-          if (totalCount < expectedKeys.length) {
-            throw new Error(`IndexedDB count verification failed for ${dbMeta.name}/${storeSchema.name}`);
+          const checks = expectedKeys.map((key) => idbRequestPromise(verifyStore.count(key)));
+          const counts = await Promise.all(checks);
+          if (counts.some((count) => count < 1)) {
+            throw new Error(`IndexedDB key verification failed for ${dbMeta.name}/${storeSchema.name}`);
           }
         }
       }

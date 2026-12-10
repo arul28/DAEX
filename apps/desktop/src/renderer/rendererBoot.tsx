@@ -203,7 +203,14 @@ function LayerHealthyPing() {
   useEffect(() => {
     if (layerHealthyPingSent) return;
     layerHealthyPingSent = true;
-    void window.ade?.app?.notifyLayerHealthy?.().catch(() => undefined);
+    void window.ade?.app?.notifyLayerHealthy?.().catch((error: unknown) => {
+      captureError(error, {
+        handled: true,
+        level: "warning",
+        tags: { area: "ui_protocol", step: "layer_healthy_ping" },
+        fingerprint: ["ui_protocol", "layer_healthy_ping_failed"],
+      });
+    });
   }, []);
   return null;
 }
