@@ -71,7 +71,8 @@ export function TeamBoardView({ state, className, onOpenMember, onOpenInCli }: T
       {board ? (
         <>
           <TeamBoardHeader board={board} tab={tab} onTab={setTab} onOpenInCli={onOpenInCli} />
-          {state.status === "error" ? (
+          {/* A failed read keeps the board it held and sets `error`; a read that works clears it. */}
+          {state.error ? (
             <div className="shrink-0 px-4 pt-2">
               <Banner
                 layout="inline"
@@ -79,7 +80,7 @@ export function TeamBoardView({ state, className, onOpenMember, onOpenInCli }: T
                   id: "team-board-refresh",
                   tone: "warning",
                   title: "The board could not be refreshed",
-                  detail: `${state.error ?? "The chat's machine did not answer."} It shows the last read and tries again on its own.`,
+                  detail: `${state.error} It shows the last read and tries again on its own.`,
                   // The chat's machine logs the failed read once (agent_chat.team_board_read_failed).
                   report: false,
                 }}
