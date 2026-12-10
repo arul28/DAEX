@@ -10,6 +10,7 @@ import {
   ADE_RUNTIME_SERVICE_NAME,
   buildWindowsProcessCommandLineQueryArgs,
   channelServeIdentity,
+  currentUid,
   isPidAlive,
   killVerifiedWindowsProcess,
   listStaleChannelServePids,
@@ -1197,6 +1198,7 @@ describe("launchd service install", () => {
   });
 
   it("kickstartLaunchdServiceImmediate tries gui/<uid> then falls back to user/<uid>", async () => {
+    const uid = currentUid();
     const seen: string[][] = [];
     const run: ServiceManagerSpawnSync = (_command, args) => {
       seen.push([...args]);
@@ -1207,10 +1209,10 @@ describe("launchd service install", () => {
     };
     const syncOutcome = kickstartLaunchdServiceImmediate(run);
     expect(syncOutcome.ok).toBe(true);
-    expect(syncOutcome.domain).toMatch(/^user\/\d+$/);
+    expect(syncOutcome.domain).toBe(`user/${uid}`);
     expect(seen).toHaveLength(2);
-    expect(seen[0]?.[0]).toBe("kickstart");
-    expect(seen[0]?.[1]).toBe("-k");
+    expect(seen[0]).toEqual(["kickstart", "-k", currentLaunchdDomain()]);
+    expect(seen[1]).toEqual(["kickstart", "-k", `user/${uid}/${ADE_RUNTIME_SERVICE_NAME}`]);
 
     const asyncOutcome = await kickstartLaunchdServiceImmediateAsync({
       runAsync: async (_cmd, args) => ({
@@ -1220,7 +1222,7 @@ describe("launchd service install", () => {
       }),
     });
     expect(asyncOutcome.ok).toBe(true);
-    expect(asyncOutcome.domain).toMatch(/^gui\/\d+$/);
+    expect(asyncOutcome.domain).toBe(`gui/${uid}`);
   });
 
   it("reloads an unchanged launch agent when it is loaded but stopped", async () => {
