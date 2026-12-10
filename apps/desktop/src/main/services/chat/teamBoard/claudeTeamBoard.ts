@@ -34,13 +34,15 @@ import { compareTextNatural } from "../../../../shared/formatting";
 import { resolveClaudeSdkTranscriptPathAsync } from "../claudeThinkingTranscriptRepair";
 import {
   createFileCache,
-  cursorOffsetsFor,
+  boardMentionsOf,
+  cursorFilesFor,
   encodeTeamBoardCursor,
   readJsonlDelta,
   readSmallJsonObject,
   readSmallJsonObjectCached,
   str,
   textField,
+  type FilePosition,
   type TeamBoardCursor,
 } from "./teamBoardTail";
 
@@ -197,7 +199,7 @@ function messageText(value: unknown): string {
 }
 
 /** The `SendMessage` calls in new transcript lines, as posts by `author`. */
-function sendMessagePosts(lines: readonly string[], author: string): TeamBoardPost[] {
+function sendMessagePosts(lines: readonly string[], author: string, names: readonly string[]): TeamBoardPost[] {
   const posts: TeamBoardPost[] = [];
   for (const line of lines) {
     // Most of a transcript is tool output; skip lines with no message call unparsed.
@@ -223,12 +225,14 @@ function sendMessagePosts(lines: readonly string[], author: string): TeamBoardPo
       const summary = textField(input.summary, SHORT_TEXT_LIMIT) || null;
       if (!text && !summary) continue;
       const id = str(block.id) || `${author}:${timestamp}:${posts.length}`;
+      // The recipient, and any member the text names with "@" (as on agy's board).
+      const named = boardMentionsOf(`${summary ?? ""}\n${text}`, names);
       posts.push({
         id,
         seq: Number.isFinite(atMs) ? atMs : 0,
         author,
-        mentions: to && to !== "*" ? [to] : [],
-        all: to === "*",
+        mentions: [...new Set([...(to && to !== "*" ? [to] : []), ...named.mentions])],
+        all: to === "*" || named.all,
         channel: null,
         summary,
         text: text || summary || "",
@@ -289,14 +293,14 @@ type Feed = { key: string; file: string; author: string; initialBytes: number };
  * shorter, every feed is read again from its newest part, because the view
  * drops all the posts it held on a reset, the other feeds' included.
  */
-async function readFeeds(feeds: readonly Feed[], held: Record<string, number> | null): Promise<{
-  offsets: Record<string, number>;
+async function readFeeds(feeds: readonly Feed[], names: readonly string[], held: Record<string, FilePosition> | null): Promise<{
+  offsets: Record<string, FilePosition>;
   posts: TeamBoardPost[];
   truncatedBefore: boolean;
   reset: boolean;
 }> {
-  const read = async (from: Record<string, number> | null) => {
-    const offsets: Record<string, number> = {};
+  const read = async (from: Record<string, FilePosition> | null) => {
+    const offsets: Record<string, FilePosition> = {};
     const posts: TeamBoardPost[] = [];
     let truncatedBefore = false;
     let reset = false;
@@ -305,11 +309,11 @@ async function readFeeds(feeds: readonly Feed[], held: Record<string, number> | 
         initialBytes: feed.initialBytes,
         maxBytes: DELTA_MAX_BYTES,
       });
-      offsets[feed.key] = delta?.nextOffset ?? from?.[feed.key] ?? 0;
+      offsets[feed.key] = delta?.next ?? from?.[feed.key] ?? { offset: 0, head: null };
       if (!delta) continue;
       truncatedBefore ||= delta.truncatedBefore;
       reset ||= delta.reset;
-      posts.push(...sendMessagePosts(delta.lines, feed.author));
+      posts.push(...sendMessagePosts(delta.lines, feed.author, names));
     }
     posts.sort((a, b) => a.seq - b.seq || a.id.localeCompare(b.id));
     return { offsets, posts, truncatedBefore, reset };
@@ -358,7 +362,7 @@ export async function readClaudeTeamBoard(args: {
         initialBytes: TEAMMATE_INITIAL_BYTES,
       })),
     ];
-    const read = await readFeeds(feeds, cursorOffsetsFor(args.cursor, teamName));
+    const read = await readFeeds(feeds, feeds.map((feed) => feed.author), cursorFilesFor(args.cursor, teamName));
     const { offsets, truncatedBefore, reset } = read;
     // The lead's transcript holds every team the chat ran: its messages from
     // before this team's first teammate joined belong to an earlier team.

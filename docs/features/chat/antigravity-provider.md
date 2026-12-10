@@ -424,8 +424,12 @@ Mentions follow agy's `board/mentions.go`. A plan task counts as done once its
 owner posted agy's `[done]` tag on the board; the reader keeps who posted it per
 board file, read on from where it stopped, so a `[done]` older than the posts a
 view holds still counts. A retired owner alone does not make a task done. The
-cursor names the team it was read for: a cursor from another team is ignored
-and the new team is read fresh.
+cursor holds a hash of the team it was read for (no team name, so the redaction
+of outgoing text never changes it) and, per feed, the byte offset and a hash of
+the file's first line. A cursor from another team is ignored and the new team is
+read fresh; a board rewritten since the last read (shorter, or with another
+first line) is read fresh with `reset`. A Claude team's post names its
+recipient and every member its text names with `@`, as on agy's board.
 
 The desktop reads only while the team board or the chat actions pane is open,
 every 2 s; the iPhone reads only while its board is on screen. A worker's

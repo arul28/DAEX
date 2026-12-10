@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 
 import { clipText, isEnoentError } from "../../shared/utils";
@@ -10,21 +11,45 @@ import { clipText, isEnoentError } from "../../shared/utils";
  *
  * - No offset: the newest `initialBytes`, from the first line that starts
  *   inside that window; `truncatedBefore` says older lines exist.
- * - An offset past the end (the file was rewritten shorter): read as with no
- *   offset, and `reset` says the lines held before no longer apply.
+ * - A rewritten file (shorter than the offset, or a first line other than
+ *   the one the position saw): read as with no offset, and `reset` says the
+ *   lines held before no longer apply. The first line catches a rewrite that
+ *   grew past the old offset before this read.
  * - A last line with no newline yet is left for a later read, so a line agy
  *   or Claude is still writing is never read torn.
  * - One line longer than `maxBytes` is skipped, so it cannot stop the feed.
  */
 
+/**
+ * Where a read of a feed ended: the byte offset, and a short hash of the
+ * file's first line (null while that line is not complete yet).
+ */
+export type FilePosition = { offset: number; head: string | null };
+
 export type JsonlDelta = {
   lines: string[];
-  nextOffset: number;
+  next: FilePosition;
   truncatedBefore: boolean;
   reset: boolean;
 };
 
 const NEWLINE = 0x0a;
+/** Bytes of a file's first line that its head hash covers. */
+const HEAD_BYTES = 256;
+
+function shortHash(value: string | Buffer): string {
+  return createHash("sha256").update(value).digest("hex").slice(0, 16);
+}
+
+/** The hash of a file's first line, or of its first `HEAD_BYTES` when that line is longer; null while it is still being written. */
+async function headOf(handle: fs.promises.FileHandle, size: number): Promise<string | null> {
+  const buffer = Buffer.alloc(Math.min(size, HEAD_BYTES));
+  const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+  const bytes = buffer.subarray(0, bytesRead);
+  const newline = bytes.indexOf(NEWLINE);
+  if (newline >= 0) return shortHash(bytes.subarray(0, newline));
+  return bytesRead >= HEAD_BYTES ? shortHash(bytes) : null;
+}
 
 function splitLines(bytes: Buffer): string[] {
   return bytes.toString("utf8").split("\n").filter((line) => line.trim().length > 0);
@@ -33,7 +58,7 @@ function splitLines(bytes: Buffer): string[] {
 /** Null when the file does not exist. */
 export async function readJsonlDelta(
   file: string,
-  fromOffset: number | null | undefined,
+  from: { offset: number; head?: string | null } | null | undefined,
   options: { initialBytes: number; maxBytes: number },
 ): Promise<JsonlDelta | null> {
   let handle: fs.promises.FileHandle;
@@ -46,38 +71,45 @@ export async function readJsonlDelta(
   }
   try {
     const { size } = await handle.stat();
+    const head = size > 0 ? await headOf(handle, size) : null;
+    const fromOffset = from?.offset;
     const hasOffset = typeof fromOffset === "number" && Number.isSafeInteger(fromOffset) && fromOffset >= 0;
-    const reset = hasOffset && fromOffset > size;
+    const reset = hasOffset && (fromOffset > size || (from?.head != null && from.head !== head));
     const fromTail = !hasOffset || reset;
     const start = fromTail ? Math.max(0, size - options.initialBytes) : fromOffset;
-    if (start >= size) return { lines: [], nextOffset: size, truncatedBefore: false, reset };
+    const at = (offset: number): FilePosition => ({ offset, head });
+    if (start >= size) return { lines: [], next: at(size), truncatedBefore: false, reset };
 
+    // A window that starts inside the file also reads the byte before it, to
+    // tell a window that starts on a line (keep it) from one inside a line.
+    const readStart = fromTail && start > 0 ? start - 1 : start;
     const end = Math.min(size, start + Math.max(1, fromTail ? options.initialBytes : options.maxBytes));
-    const buffer = Buffer.alloc(end - start);
+    const buffer = Buffer.alloc(end - readStart);
     let filled = 0;
     while (filled < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, start + filled);
+      const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, readStart + filled);
       if (bytesRead <= 0) break;
       filled += bytesRead;
     }
     let body = buffer.subarray(0, filled);
-    let bodyStart = start;
-    if (fromTail && start > 0) {
-      // The window starts inside a line: drop up to the first newline.
+    let bodyStart = readStart;
+    if (readStart < start) {
+      // Drop through the first newline: the byte before the window when the
+      // window starts on a line, else the rest of the line it starts inside.
       const firstNewline = body.indexOf(NEWLINE);
-      if (firstNewline < 0) return { lines: [], nextOffset: start + filled, truncatedBefore: true, reset };
+      if (firstNewline < 0) return { lines: [], next: at(readStart + filled), truncatedBefore: true, reset };
       body = body.subarray(firstNewline + 1);
-      bodyStart = start + firstNewline + 1;
+      bodyStart = readStart + firstNewline + 1;
     }
     const lastNewline = body.lastIndexOf(NEWLINE);
     if (lastNewline < 0) {
       // No complete line yet. A line that alone fills the read is skipped.
       const full = filled >= options.maxBytes && !fromTail;
-      return { lines: [], nextOffset: full ? start + filled : bodyStart, truncatedBefore: fromTail && start > 0, reset };
+      return { lines: [], next: at(full ? start + filled : bodyStart), truncatedBefore: fromTail && start > 0, reset };
     }
     return {
       lines: splitLines(body.subarray(0, lastNewline)),
-      nextOffset: bodyStart + lastNewline + 1,
+      next: at(bodyStart + lastNewline + 1),
       truncatedBefore: fromTail && start > 0,
       reset,
     };
@@ -147,20 +179,26 @@ export function readSmallJsonObjectCached(file: string, maxBytes: number): Promi
   return jsonCache(file, () => readSmallJsonObject(file, maxBytes), null);
 }
 
-/** A decoded board cursor: the team it was read for, and each feed's byte offset. */
-export type TeamBoardCursor = { team: string; files: Record<string, number> };
+/**
+ * A decoded board cursor: the team it was read for (as a hash, so the cursor
+ * carries no team name to redact) and where each feed's read ended.
+ */
+export type TeamBoardCursor = { team: string; files: Record<string, FilePosition> };
 
-/** A v2 cursor; any other shape, a v1 cursor included, reads as no cursor (a fresh read). */
+/** A v3 cursor; any other shape, an older cursor included, reads as no cursor (a fresh read). */
 export function decodeTeamBoardCursor(cursor: string | null | undefined): TeamBoardCursor | null {
   if (!cursor) return null;
   try {
     const value = JSON.parse(cursor) as unknown;
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
     const { v, team, files } = value as { v?: unknown; team?: unknown; files?: unknown };
-    if (v !== 2 || typeof team !== "string" || !files || typeof files !== "object" || Array.isArray(files)) return null;
-    const out: Record<string, number> = {};
-    for (const [key, offset] of Object.entries(files)) {
-      if (typeof offset === "number" && Number.isSafeInteger(offset) && offset >= 0) out[key] = offset;
+    if (v !== 3 || typeof team !== "string" || !files || typeof files !== "object" || Array.isArray(files)) return null;
+    const out: Record<string, FilePosition> = {};
+    for (const [key, position] of Object.entries(files)) {
+      if (!Array.isArray(position)) continue;
+      const [offset, head] = position as unknown[];
+      if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) continue;
+      out[key] = { offset, head: typeof head === "string" ? head : null };
     }
     return { team, files: out };
   } catch {
@@ -168,16 +206,53 @@ export function decodeTeamBoardCursor(cursor: string | null | undefined): TeamBo
   }
 }
 
-export function encodeTeamBoardCursor(team: string, files: Record<string, number>): string {
-  return JSON.stringify({ v: 2, team, files });
+export function encodeTeamBoardCursor(team: string, files: Record<string, FilePosition>): string {
+  const positions = Object.fromEntries(Object.entries(files).map(([key, { offset, head }]) => [key, [offset, head]]));
+  return JSON.stringify({ v: 3, team: shortHash(team), files: positions });
 }
 
 /**
- * The offsets to read on from: the cursor's, when it was read for this team.
- * A chat that starts another team reads that team fresh, from its newest posts.
+ * The positions to read on from: the cursor's, when it was read for this
+ * team. A chat that starts another team reads that team fresh, from its newest posts.
  */
-export function cursorOffsetsFor(cursor: TeamBoardCursor | null, team: string): Record<string, number> | null {
-  return cursor?.team === team ? cursor.files : null;
+export function cursorFilesFor(cursor: TeamBoardCursor | null, team: string): Record<string, FilePosition> | null {
+  return cursor?.team === shortHash(team) ? cursor.files : null;
+}
+
+/**
+ * The members a post names, as agy's board/mentions.go reads them (the Claude
+ * board reads a message's text the same way): "@" at a word start, then the name
+ * (or "<prefix>" for a "<prefix>-<N>" copy), then a non-name rune or the end.
+ */
+const NAME_RUNE = /[\p{L}\p{Nd}_-]/u;
+
+function namedToken(lowerText: string, lowerName: string): boolean {
+  if (!lowerName) return false;
+  for (let i = lowerText.indexOf("@"); i >= 0; i = lowerText.indexOf("@", i + 1)) {
+    if (i > 0) {
+      const before = [...lowerText.slice(Math.max(0, i - 2), i)].pop() ?? "";
+      if (NAME_RUNE.test(before)) continue;
+    }
+    if (!lowerText.startsWith(lowerName, i + 1)) continue;
+    const after = i + 1 + lowerName.length;
+    if (after >= lowerText.length) return true;
+    if (!NAME_RUNE.test(String.fromCodePoint(lowerText.codePointAt(after) ?? 0))) return true;
+  }
+  return false;
+}
+
+function named(lowerText: string, lowerName: string): boolean {
+  if (namedToken(lowerText, lowerName)) return true;
+  const copy = lowerName.match(/^(.+)-\d+$/);
+  return copy ? namedToken(lowerText, copy[1]!) : false;
+}
+
+export function boardMentionsOf(text: string, names: readonly string[]): { mentions: string[]; all: boolean } {
+  const lower = text.toLowerCase();
+  return {
+    mentions: names.filter((name) => named(lower, name.toLowerCase())),
+    all: named(lower, "all"),
+  };
 }
 
 /** A trimmed string field of a JSON record; "" for anything else. */

@@ -94,10 +94,13 @@ const CLAUDE_POSTS: TeamBoardPost[] = [
  * swarm tool call that draws the transcript's team card and the Swarm UI link,
  * after the chat's own history.
  */
+/** The start time for a chat with no history: fixed once, so each history read keeps the same rows. */
+const FALLBACK_START_MS = Date.now() - 60_000;
+
 export function browserMockTeamStartEvents(sessionId: string, afterTimestamp: string | null): any[] {
   const which = scenario();
   if (!which) return [];
-  const base = afterTimestamp ? Date.parse(afterTimestamp) : Date.now() - 60_000;
+  const base = afterTimestamp ? Date.parse(afterTimestamp) : FALLBACK_START_MS;
   const at = (offset: number) => new Date(base + offset * 1_000).toISOString();
   const turnId = "mock-team-start";
   const call = which === "swarm"

@@ -4,9 +4,9 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { readAntigravitySwarmBoard } from "../acpHost/acpDialects/antigravitySwarmBoard";
 import { readClaudeTeamBoard } from "./claudeTeamBoard";
-import { decodeTeamBoardCursor, readJsonlDelta } from "./teamBoardTail";
+import { decodeTeamBoardCursor, encodeTeamBoardCursor, readJsonlDelta } from "./teamBoardTail";
 
-// The team board keeps only a byte offset between reads. A post lost or read
+// The team board keeps only a byte position between reads. A post lost or read
 // twice at a read boundary would be silent: nothing else re-reads the board.
 describe("readJsonlDelta", () => {
   let dir: string;
@@ -33,14 +33,14 @@ describe("readJsonlDelta", () => {
     // A torn write: the third post has no newline yet.
     const third = line(3);
     fs.appendFileSync(file, third.slice(0, 10));
-    const torn = await readJsonlDelta(file, first!.nextOffset, options);
+    const torn = await readJsonlDelta(file, first!.next, options);
     expect(torn!.lines).toEqual([]);
-    expect(torn!.nextOffset).toBe(first!.nextOffset);
+    expect(torn!.next.offset).toBe(first!.next.offset);
 
     fs.appendFileSync(file, third.slice(10) + line(4));
-    const rest = await readJsonlDelta(file, torn!.nextOffset, options);
+    const rest = await readJsonlDelta(file, torn!.next, options);
     expect(seqs(rest!.lines)).toEqual([3, 4]);
-    expect(rest!.nextOffset).toBe(fs.statSync(file).size);
+    expect(rest!.next.offset).toBe(fs.statSync(file).size);
   });
 
   it("starts a first read at a line boundary inside the newest window and says older posts exist", async () => {
@@ -52,15 +52,23 @@ describe("readJsonlDelta", () => {
     expect(got.at(-1)).toBe(20);
     // Consecutive, newest last: no torn first line was parsed or skipped mid-run.
     expect(got).toEqual(Array.from({ length: got.length }, (_, i) => 21 - got.length + i));
+
+    // A window that starts exactly on a line keeps that line.
+    const width = line(10).length;
+    const aligned = await readJsonlDelta(file, null, { initialBytes: width * 3, maxBytes: 1024 });
+    expect(seqs(aligned!.lines)).toEqual([18, 19, 20]);
   });
 
-  it("reports a reset when the file was rewritten shorter than the held offset", async () => {
+  it.each([
+    ["shorter than the held offset", [9]],
+    ["past the held offset before the next read", [9, 10, 11, 12]],
+  ])("reports a reset when the file was rewritten %s", async (_case, rewritten) => {
     fs.writeFileSync(file, line(1) + line(2) + line(3));
-    const held = (await readJsonlDelta(file, null, { initialBytes: 4096, maxBytes: 1024 }))!.nextOffset;
-    fs.writeFileSync(file, line(9));
-    const read = await readJsonlDelta(file, held, options);
+    const held = (await readJsonlDelta(file, null, { initialBytes: 4096, maxBytes: 1024 }))!.next;
+    fs.writeFileSync(file, rewritten.map(line).join(""));
+    const read = await readJsonlDelta(file, held, { initialBytes: 4096, maxBytes: 1024 });
     expect(read!.reset).toBe(true);
-    expect(seqs(read!.lines)).toEqual([9]);
+    expect(seqs(read!.lines)).toEqual(rewritten);
   });
 
   it("returns null for a board that does not exist", async () => {
@@ -104,8 +112,8 @@ describe("team board readers", () => {
     const next = await readAntigravitySwarmBoard({ coordinatorId, cursor: decodeTeamBoardCursor(first!.cursor), cliDir: root });
     expect(next?.posts.map((entry) => entry.seq)).toEqual([3]);
 
-    const otherTeam = decodeTeamBoardCursor(first!.cursor.replace(coordinatorId, "another-team"));
-    expect(otherTeam?.team).toBe("another-team");
+    // The same positions, read for another team.
+    const otherTeam = decodeTeamBoardCursor(encodeTeamBoardCursor("another-team", decodeTeamBoardCursor(first!.cursor)!.files));
     const fresh = await readAntigravitySwarmBoard({ coordinatorId, cursor: otherTeam, cliDir: root });
     expect(fresh?.posts.map((entry) => entry.seq)).toEqual([1, 2, 3]);
   });

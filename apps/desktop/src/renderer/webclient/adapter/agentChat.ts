@@ -786,6 +786,8 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       guardPin("getTeamBoard", pin);
       return await call("chat.getTeamBoard", args, null);
     },
+    // Before the host's hello its command list proves nothing: assume it serves the board.
+    teamBoardServed: () => !commands.knowsActions() || commands.hasAction("chat.getTeamBoard"),
     getMainTranscript: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("getMainTranscript", pin);
       return await call("chat.getMainTranscript", args, null);

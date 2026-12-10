@@ -40,10 +40,12 @@ import {
   encodeTeamBoardCursor,
   readJsonlDelta,
   createFileCache,
-  cursorOffsetsFor,
+  boardMentionsOf,
+  cursorFilesFor,
   readSmallJsonObjectCached,
   str,
   textField,
+  type FilePosition,
   type TeamBoardCursor,
 } from "../../teamBoard/teamBoardTail";
 import {
@@ -99,39 +101,6 @@ function antigravityBoardTimeIso(time: unknown): string | null {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
-// Mentions mirror agy's board/mentions.go: "@" at a word start, then the name
-// (or "<prefix>" for a "<prefix>-<N>" copy), then a non-name rune or the end.
-const NAME_RUNE = /[\p{L}\p{Nd}_-]/u;
-
-function namedToken(lowerText: string, lowerName: string): boolean {
-  if (!lowerName) return false;
-  for (let i = lowerText.indexOf("@"); i >= 0; i = lowerText.indexOf("@", i + 1)) {
-    if (i > 0) {
-      const before = [...lowerText.slice(Math.max(0, i - 2), i)].pop() ?? "";
-      if (NAME_RUNE.test(before)) continue;
-    }
-    if (!lowerText.startsWith(lowerName, i + 1)) continue;
-    const after = i + 1 + lowerName.length;
-    if (after >= lowerText.length) return true;
-    if (!NAME_RUNE.test(String.fromCodePoint(lowerText.codePointAt(after) ?? 0))) return true;
-  }
-  return false;
-}
-
-function named(lowerText: string, lowerName: string): boolean {
-  if (namedToken(lowerText, lowerName)) return true;
-  const copy = lowerName.match(/^(.+)-\d+$/);
-  return copy ? namedToken(lowerText, copy[1]!) : false;
-}
-
-function antigravityMentionsOf(text: string, names: readonly string[]): { mentions: string[]; all: boolean } {
-  const lower = text.toLowerCase();
-  return {
-    mentions: names.filter((name) => named(lower, name.toLowerCase())),
-    all: named(lower, "all"),
-  };
-}
-
 function controlLine(control: Record<string, unknown>): string {
   const op = str(control.op) || "change";
   const channel = str(control.channel);
@@ -163,7 +132,7 @@ function boardPost(line: string, names: readonly string[]): TeamBoardPost | null
     ? record.control as Record<string, unknown>
     : null;
   const text = control ? controlLine(control) : textField(record.text, POST_TEXT_LIMIT);
-  const mentions = control ? { mentions: [], all: false } : antigravityMentionsOf(text, names);
+  const mentions = control ? { mentions: [], all: false } : boardMentionsOf(text, names);
   return {
     id: `seq:${seq}`,
     seq,
@@ -267,19 +236,19 @@ const DONE_TRACKER_LIMIT = 64;
  * is finished and the plan file carries no status, so this is what marks a
  * task done, also when that post is older than the posts the view holds.
  */
-const doneTrackers = new Map<string, { offset: number; authors: Set<string> }>();
+const doneTrackers = new Map<string, { position: FilePosition; authors: Set<string> }>();
 
 async function doneAuthors(boardFile: string): Promise<Set<string>> {
-  let tracker = doneTrackers.get(boardFile) ?? { offset: 0, authors: new Set<string>() };
+  let tracker = doneTrackers.get(boardFile) ?? { position: { offset: 0, head: null }, authors: new Set<string>() };
   for (let read = 0; read < DONE_SCAN_READS_PER_POLL; read++) {
-    const delta = await readJsonlDelta(boardFile, tracker.offset, { initialBytes: DONE_SCAN_BYTES, maxBytes: DONE_SCAN_BYTES });
+    const delta = await readJsonlDelta(boardFile, tracker.position, { initialBytes: DONE_SCAN_BYTES, maxBytes: DONE_SCAN_BYTES });
     if (!delta) {
       doneTrackers.delete(boardFile);
       return new Set();
     }
     // A rewritten board is scanned again from its start.
     if (delta.reset) {
-      tracker = { offset: 0, authors: new Set() };
+      tracker = { position: { offset: 0, head: null }, authors: new Set() };
       continue;
     }
     for (const line of delta.lines) {
@@ -294,8 +263,8 @@ async function doneAuthors(boardFile: string): Promise<Set<string>> {
         // A malformed line, or the leftover piece of a skipped over-long line, is ignored.
       }
     }
-    const caughtUp = delta.nextOffset === tracker.offset;
-    tracker.offset = delta.nextOffset;
+    const caughtUp = delta.next.offset === tracker.position.offset;
+    tracker.position = delta.next;
     if (caughtUp || !delta.lines.length) break;
   }
   doneTrackers.delete(boardFile);
@@ -367,7 +336,7 @@ export async function readAntigravitySwarmBoard(args: {
   const [membersFile, planFile, board] = await Promise.all([
     readSmallJsonObjectCached(path.join(dir, "members.json"), MEMBERS_MAX_BYTES),
     readSmallJsonObjectCached(path.join(dir, "plan.json"), PLAN_MAX_BYTES),
-    readJsonlDelta(path.join(dir, BOARD_FILE), cursorOffsetsFor(args.cursor, args.coordinatorId)?.[BOARD_FILE], {
+    readJsonlDelta(path.join(dir, BOARD_FILE), cursorFilesFor(args.cursor, args.coordinatorId)?.[BOARD_FILE], {
       initialBytes: BOARD_INITIAL_BYTES,
       maxBytes: BOARD_MAX_BYTES,
     }),
@@ -390,7 +359,7 @@ export async function readAntigravitySwarmBoard(args: {
     posts,
     tasks: plan.tasks,
     groups: plan.groups,
-    cursor: encodeTeamBoardCursor(args.coordinatorId, { [BOARD_FILE]: board?.nextOffset ?? 0 }),
+    cursor: encodeTeamBoardCursor(args.coordinatorId, { [BOARD_FILE]: board?.next ?? { offset: 0, head: null } }),
     truncatedBefore: board?.truncatedBefore ?? false,
     reset: board?.reset ?? false,
     cliConversationId: args.coordinatorId,

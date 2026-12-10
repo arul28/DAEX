@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowDown,
   CaretRight,
@@ -13,6 +13,7 @@ import type { TeamBoardMember, TeamBoardPost, TeamBoardSnapshot, TeamBoardTask }
 import { pluralCount } from "../../../../shared/formatting";
 import { formatTime, relativeWhen } from "../../../lib/format";
 import { cn } from "../../ui/cn";
+import { Banner } from "../../ui/notice";
 import { useChatComposerOverlayInset } from "../chatComposerOverlayInset";
 import {
   groupTeamMembers,
@@ -49,19 +50,45 @@ export function TeamBoardView({ state, className, onOpenMember, onOpenInCli }: T
   // rows above it, as the transcript does.
   const rootRef = useRef<HTMLElement | null>(null);
   useChatComposerOverlayInset((px) => rootRef.current?.style.setProperty("--team-board-inset", `${px}px`));
+  // Keyboard focus moves into the board while it covers the transcript, and
+  // back to where it was when the board closes.
+  useEffect(() => {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    rootRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (previous?.isConnected) previous.focus({ preventScroll: true });
+    };
+  }, []);
 
   return (
     <section
       ref={rootRef}
+      tabIndex={-1}
       aria-label="Team board"
       data-testid="team-board-view"
-      className={cn("flex min-h-0 flex-col bg-bg text-fg", className)}
+      className={cn("flex min-h-0 flex-col bg-bg text-fg outline-none", className)}
     >
       {board ? (
         <>
           <TeamBoardHeader board={board} tab={tab} onTab={setTab} onOpenInCli={onOpenInCli} />
+          {state.status === "error" ? (
+            <div className="shrink-0 px-4 pt-2">
+              <Banner
+                layout="inline"
+                model={{
+                  id: "team-board-refresh",
+                  tone: "warning",
+                  title: "The board could not be refreshed",
+                  detail: `${state.error ?? "The chat's machine did not answer."} It shows the last read and tries again on its own.`,
+                  // The chat's machine logs the failed read once (agent_chat.team_board_read_failed).
+                  report: false,
+                }}
+              />
+            </div>
+          ) : null}
           <div className="relative min-h-0 flex-1">
-            {tab === "board" ? <BoardFeed board={board} colorOf={colorOf} /> : null}
+            {/* A new team starts with no member filter; polls of the same team keep it. */}
+            {tab === "board" ? <BoardFeed key={`${board.provider}:${board.teamId}`} board={board} colorOf={colorOf} /> : null}
             {tab === "members" ? <MembersGrid board={board} colorOf={colorOf} onOpenMember={onOpenMember} /> : null}
             {tab === "plan" ? <PlanPanel board={board} colorOf={colorOf} /> : null}
           </div>

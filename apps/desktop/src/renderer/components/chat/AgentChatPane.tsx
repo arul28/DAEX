@@ -8123,7 +8123,10 @@ export function AgentChatPane({
   // The chat's team (an Antigravity swarm or a Claude agent team): its board
   // over the transcript, read only while it or the actions pane is open. A
   // chat API without a team board (personal, scout, shared lane) has none.
-  const hasTeamBoardApi = typeof agentChatApiRef.current?.getTeamBoard === "function";
+  const hasTeamBoardApi = typeof agentChatApiRef.current?.getTeamBoard === "function"
+    && (agentChatApiRef.current.teamBoardServed?.() ?? true)
+    // A layout with no pane header has no way back from the board.
+    && !((embeddedWorkLayout && forceDraft) || layoutVariant === "grid-tile" || hideSurfaceHeader);
   const fetchTeamBoard = useCallback(
     (args: TeamBoardArgs) => withChatPin(chatRuntimePinRef.current, (chatPin) => agentChatApiRef.current.getTeamBoard(args, chatPin)),
     [],
@@ -8145,6 +8148,19 @@ export function AgentChatPane({
     onLeaveChat: () => setSubagentView((view) => (view?.teamMember ? null : view)),
     onError: (cliError) => setError(plainErrorText(cliError, `${BRAND.NAME} couldn't open the Antigravity CLI.`)),
   });
+  // While the board covers the transcript, the transcript under it takes no
+  // focus and is hidden from screen readers; it stays mounted (and scrolled).
+  const transcriptAreaRef = useRef<HTMLDivElement | null>(null);
+  const teamBoardCovers = teamBoard.open && !subagentView;
+  useEffect(() => {
+    const area = transcriptAreaRef.current;
+    if (!teamBoardCovers || !area) return;
+    const covered = [...area.children].filter((child) => !child.matches("[data-testid='team-board-view']"));
+    for (const child of covered) child.setAttribute("inert", "");
+    return () => {
+      for (const child of covered) child.removeAttribute("inert");
+    };
+  }, [teamBoardCovers]);
 
 
   useEffect(() => {
@@ -26754,7 +26770,7 @@ export function AgentChatPane({
                         `ade:chat:open-info`, so transcript affordances that open it
                         may render here. PersonalChatsPage provides no such context. */}
                     {!cloudConversationPending && !(cloudHydrateFailed && !chatHasMessages) ? (
-                    <div className="relative flex min-h-0 flex-1 flex-col">
+                    <div ref={transcriptAreaRef} className="relative flex min-h-0 flex-1 flex-col">
                     <TeamBoardAvailableContext.Provider value={teamBoard.available && !subagentView}>
                     <ChatInfoHostContext.Provider value={true}>
                     <ThreadEntityProvider skillNames={threadEntitySkillNames}>

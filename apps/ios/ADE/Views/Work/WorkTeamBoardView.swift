@@ -606,14 +606,17 @@ private struct WorkTeamMemberTranscript: View {
       guard let id = member.transcriptId else { rows = []; return }
       // Read again while the sheet is open: a member keeps working, or wakes,
       // after it opens. Often while it works, slowly otherwise; a retired
-      // member writes nothing more. A failed read keeps the rows shown.
+      // member writes nothing more, so one read that worked is enough. A
+      // failed read keeps the rows shown and is tried again.
+      var read = false
       while !Task.isCancelled {
         if let fetched = try? await syncService.fetchTeamMemberTranscript(sessionId: sessionId, agentId: id) {
           rows = fetched
+          read = true
         } else if rows == nil {
           rows = []
         }
-        if member.state == "retired" { return }
+        if member.state == "retired" && read { return }
         try? await Task.sleep(for: .seconds(member.state == "working" ? 3 : 10))
       }
     }

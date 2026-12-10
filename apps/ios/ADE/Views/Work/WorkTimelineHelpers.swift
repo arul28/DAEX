@@ -2560,6 +2560,9 @@ private func workTurnFoldRow(for entry: WorkTimelineEntry) -> WorkTurnFoldFacts 
   case .toolGroup(let group) where !group.scoutAsks.isEmpty:
     // A scout's answer lands after its turn: the handoff card stays (desktop `keepVisible`).
     return WorkTurnFoldFacts(role: .keep, turnId: turnId, trivial: false)
+  case .toolCard(let card) where workTeamStartProvider(card) != nil:
+    // A team's start card carries the team board button: it stays after its turn.
+    return WorkTurnFoldFacts(role: .keep, turnId: turnId, trivial: false)
   case .toolCard, .commandCard, .fileChangeCard, .toolGroup, .changedFiles:
     return WorkTurnFoldFacts(role: .history, turnId: turnId, trivial: false)
   case .eventCard(let card):
