@@ -19,8 +19,10 @@ import {
   giveBackCount,
   gravitySessionId,
   hashedEmailFor,
+  askFreeModelCoverage,
   readDevice,
   sponsoredFormatOf,
+  type FreeModelWatcher,
   type GravityEnv,
 } from "./gravity";
 import {
@@ -41,7 +43,7 @@ import { gpcOptsOut, sponsoredRequester, type SponsoredRequester } from "./spons
 import { inferenceReaches, inferenceSwitch, type InferenceSwitch } from "./sponsoredSwitch";
 import { freeModelsHoldOf, freeModelsLockOf, settleForFreeModels, type FreeModelsLockFields } from "./freePlanGithub";
 import { markThrottle, meterCallStatement, meterTokensStatement, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
-import { FALLBACK_STICKY_MS, callFallback, fallbackLimits, fallbackMode, type FallbackCall, type FallbackLimits } from "./freeModelsFallback";
+import { FALLBACK_STICKY_MS, attachmentNote, callFallback, fallbackLimits, fallbackMode, isAttachmentPart, type FallbackCall, type FallbackLimits } from "./freeModelsFallback";
 import { readRefusal, relayHeaders, relayPlain, tokenCount, usageWatcher, type UpstreamRefusal } from "./freeModelsStream";
 import { loadAccount, logCloud, reportCloudFailure, takeRequest, type AccountRow } from "./store";
 
@@ -75,8 +77,14 @@ import { loadAccount, logCloud, reportCloudFailure, takeRequest, type AccountRow
  * - the account's minute, ADE's minute (both a 429 with `retry-after`, which
  *   OpenCode waits out), and the account's day (a refusal).
  *
- * A call that passed all of them and that Gravity's capacity refused (ADE's
- * minute, or Gravity's retry-safe busy answer) may go to the paid fallback
+ * A call Gravity refused as uncovered (no recent card request in the chat's
+ * session: a launch's first message, a message from the CLI or an agent, a
+ * long run) gets a card request from the server (`askFreeModelCoverage`),
+ * then goes to Gravity once more.
+ *
+ * A call that passed all of them and that Gravity couldn't answer (ADE's
+ * minute, Gravity's retry-safe busy answer, a call still uncovered, Gravity
+ * unreachable or failing with a 5xx) may go to the paid fallback
  * (`freeModelsFallback.ts`) instead, under its own dollar limits; a chat it
  * served stays there for a few minutes. With no room there, the call gets
  * the same answer it gets without it.
@@ -95,7 +103,12 @@ const GRAVITY_MODELS: Record<string, string> = {
 
 const DEFAULT_INFERENCE_BASE = "https://inference.trygravity.ai/v1";
 /** Gravity's request size limit. */
-const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
+const GRAVITY_MAX_REQUEST_BYTES = 8 * 1024 * 1024;
+/**
+ * The most of a call this server reads: the desktop relay's own limit. A call past Gravity's limit loses its
+ * oldest attachments first (`fitToGravity`).
+ */
+const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 /** Gravity's output limit per call. */
 const MAX_OUTPUT_TOKENS = 65_536;
 /** Calls one account may make a UTC day: under the partner's limit for one person. */
@@ -117,7 +130,7 @@ const MESSAGES: Record<CloudFreeModelsErrorCode, string> = {
   free_models_not_watched: "DAEX Free Models run only while you have this chat open in DAEX. Open the chat to continue.",
   free_models_limit: "You've used DAEX Free Models a lot in a short time. Try again in a minute.",
   free_models_unknown_model: "That isn't one of the DAEX Free Models.",
-  free_models_too_large: "This request is too large for DAEX Free Models (8 MB at most).",
+  free_models_too_large: "This request is too large for DAEX Free Models (8 MB of text at most).",
   free_models_unavailable: "DAEX Free Models couldn't answer just now. Try again soon.",
   free_models_locked: "Add a card (no charge) in DAEX to unlock DAEX Free Models.",
   // Its opening words are how older apps know this refusal (`adeFreeModelsRefusal.ts`, the iPhone's `CloudSponsored.swift`): keep them.
@@ -414,6 +427,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const model = typeof body.model === "string" ? adeFreeModelByAlias(body.model) ?? adeFreeModelById(body.model) : null;
   const gravityModel = model ? GRAVITY_MODELS[model.alias] : undefined;
   if (!model || !gravityModel) return refuse("free_models_unknown_model");
+  if (!fitToGravity(body)) return refuse("free_models_too_large");
   const outgoing = gravityBody(body, gravityModel, {
     session_id: await gravitySessionId(userId, chatId),
     email_hash: emailHash,
@@ -457,9 +471,8 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   }
   await countCall();
 
-  let upstream: Response;
-  try {
-    upstream = await fetch(`${(env.GRAVITY_INFERENCE_BASE?.trim() || DEFAULT_INFERENCE_BASE).replace(/\/+$/, "")}/chat/completions`, {
+  const askGravityModel = (): Promise<Response> =>
+    fetch(`${(env.GRAVITY_INFERENCE_BASE?.trim() || DEFAULT_INFERENCE_BASE).replace(/\/+$/, "")}/chat/completions`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${env.GRAVITY_INFERENCE_KEY!.trim()}`,
@@ -470,16 +483,42 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       // The person stopped the turn: Gravity stops too.
       signal: request.signal,
     });
+  // A Gravity call that never reached the model may go to the fallback, once, already counted: only after
+  // Gravity was tried first (a fallback-first call that came here already found the fallback unable).
+  const fallbackAfterGravity = async (): Promise<Response | null> =>
+    route === "gravity-first" ? viaFallback("after_gravity", async () => undefined) : null;
+
+  let upstream: Response;
+  let refused: UpstreamRefusal | null = null;
+  try {
+    upstream = await askGravityModel();
+    // No recent card request in the chat's session covers the call: the server asks for one, then Gravity once more.
+    if (upstream.status === 403) {
+      refused = await readRefusal(upstream);
+      // The second call counts under every account's minute at Gravity, as any call does.
+      if (
+        refused.code === GRAVITY_UNCOVERED
+        && (await coverCall(env, { userId, chatId, watcher: { ip: viewer.ip, ua: viewer.ua, os: viewer.os, tracking: viewer.tracking }, emailHash, body, live: inference.live, settings }, now, waitUntil))
+        && (await takeRequest(env, ALL, "free_models_all", now))
+      ) {
+        upstream = await askGravityModel();
+        refused = null;
+      }
+    }
   } catch (error) {
     if (request.signal?.aborted) return openAiError("cancelled", "The request was cancelled.", 499);
     reportCloudFailure("cloud.free_models.gravity_unreachable", { message: error instanceof Error ? error.message : "unknown" });
-    return refuse("free_models_unavailable");
+    return (await fallbackAfterGravity()) ?? refuse("free_models_unavailable");
   }
-  if (!upstream.ok) {
-    const refused = await readRefusal(upstream);
-    // Gravity's capacity refused it (its retry-safe busy answer): the fallback may take it, once, already counted.
-    if (route === "gravity-first" && refused.status === 429 && refused.code === "provider_rate_limited") {
-      const answer = await viaFallback("after_gravity", async () => undefined);
+  if (refused || !upstream.ok) {
+    refused ??= await readRefusal(upstream);
+    // A refusal that reached no model: Gravity's capacity (its retry-safe busy answer), a call still uncovered,
+    // or Gravity's own failure (a 5xx). Never a 424: there the model answered and only Gravity's count failed.
+    const reachedNoModel = (refused.status === 429 && refused.code === "provider_rate_limited")
+      || (refused.status === 403 && refused.code === GRAVITY_UNCOVERED)
+      || refused.status >= 500;
+    if (reachedNoModel) {
+      const answer = await fallbackAfterGravity();
       if (answer) return answer;
     }
     return upstreamRefusal(refused, model, refuse, "gravity");
@@ -492,6 +531,73 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const relayed = relayPlain(await upstream.text(), upstream.status, headers);
   if (relayed.usage) await record(relayed.usage, relayed.model);
   return relayed.response;
+}
+
+/**
+ * Fits a call within Gravity's size limit, in place. OpenCode sends every earlier image and PDF again with
+ * each call, so a chat with a few large screenshots would pass the limit on every call after them. Its
+ * attachments become short notes, oldest first, until the call fits (with room for the fields this server
+ * adds). False when it can't fit: its text alone is past the limit.
+ */
+function fitToGravity(body: Record<string, unknown>): boolean {
+  const limit = GRAVITY_MAX_REQUEST_BYTES - 4 * 1024;
+  const sizeOf = () => new TextEncoder().encode(JSON.stringify(body)).byteLength;
+  let size = sizeOf();
+  if (size <= limit) return true;
+  if (!Array.isArray(body.messages)) return false;
+  for (const message of body.messages) {
+    const content = message && typeof message === "object" ? (message as Record<string, unknown>).content : null;
+    if (!Array.isArray(content)) continue;
+    for (let index = 0; index < content.length; index += 1) {
+      if (!isAttachmentPart(content[index])) continue;
+      const note = attachmentNote(content[index], "it was left out to keep this request within the size limit");
+      // Base64 and the note are ASCII: a part's length is its bytes, near enough until the exact count below.
+      size -= JSON.stringify(content[index]).length - JSON.stringify(note).length;
+      content[index] = note;
+      if (size <= limit) {
+        size = sizeOf();
+        if (size <= limit) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Gravity's refusal of a call that no recent card request in the chat's session covers. */
+const GRAVITY_UNCOVERED = "gravity_turn_uncovered";
+
+/**
+ * Renews the cover of a chat Gravity refused as uncovered (`askFreeModelCoverage`), under the account's
+ * minute for it. True when Gravity answered the server's card request, so the call may go once more.
+ */
+async function coverCall(
+  env: GravityEnv,
+  input: { userId: string; chatId: string; watcher: FreeModelWatcher; emailHash: string; body: Record<string, unknown>; live: boolean; settings: CloudSettings },
+  now: number,
+  waitUntil?: CloudWaitUntil,
+): Promise<boolean> {
+  if (!(await takeRequest(env, input.userId, "free_models_cover", now))) return false;
+  const { body, ...rest } = input;
+  const covered = await askFreeModelCoverage(env, { ...rest, text: lastUserText(body.messages) }, now, waitUntil).catch((error: unknown) => {
+    reportCloudFailure("cloud.free_models.cover_failed", { message: error instanceof Error ? error.message : "unknown" });
+    return false;
+  });
+  logCloud("cloud.free_models.cover", { covered });
+  return covered;
+}
+
+/** The text of the call's last user message, for the card request that covers it. */
+function lastUserText(messages: unknown): string {
+  if (!Array.isArray(messages)) return "";
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index] as Record<string, unknown> | null;
+    if (!message || typeof message !== "object" || message.role !== "user") continue;
+    const content = message.content;
+    if (typeof content === "string") return content;
+    if (!Array.isArray(content)) return "";
+    return content.flatMap((part) => (part && typeof part === "object" && (part as Record<string, unknown>).type === "text" && typeof (part as Record<string, unknown>).text === "string" ? [(part as Record<string, string>).text] : [])).join("\n");
+  }
+  return "";
 }
 
 /**

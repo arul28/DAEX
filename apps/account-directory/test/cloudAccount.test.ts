@@ -10990,6 +10990,51 @@ describe("ADE Free Models", () => {
       expect(JSON.stringify(sent)).not.toContain(OWNER);
     });
 
+    // Gravity's refusal when no recent card request in the chat's session covers the call (a launch's first
+    // message, one from the CLI or an agent, a long run): the server asks for a card, then Gravity once more.
+    const UNCOVERED = () => new Response(JSON.stringify({ error: { code: "gravity_turn_uncovered", message: "Request an ad for this turn, then retry." } }), { status: 403, headers: { "content-type": "application/json" } });
+    const IMAGE_TURN = { messages: [{ role: "user", content: [{ type: "text", text: "what is this?" }, { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } }] }] };
+    it.each<[string, Array<() => Response>, () => void, { gravity: number; cards: number; fallback: number; status: number }, Row?]>([
+      ["uncovered: the server's card request covers it and Gravity answers", [UNCOVERED, streamed], () => undefined, { gravity: 2, cards: 1, fallback: 0, status: 200 }],
+      ["uncovered after the server's card request: the fallback answers", [UNCOVERED, UNCOVERED], () => undefined, { gravity: 2, cards: 1, fallback: 1, status: 200 }],
+      ["uncovered and Gravity's ads are down: the fallback answers", [UNCOVERED], () => { adsDown = true; }, { gravity: 1, cards: 1, fallback: 1, status: 200 }],
+      ["uncovered, its minute of card requests used: the fallback answers", [UNCOVERED], () => { harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models_cover", window_start: Math.floor(NOW / 60_000) * 60_000, count: 6 }); }, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      ["uncovered with the fallback off: refused, never a loop", [UNCOVERED, UNCOVERED], () => { setting("free_models_fallback", "off"); }, { gravity: 2, cards: 1, fallback: 0, status: 424 }],
+      ["uncovered with every account's minute at Gravity used: no second call, the fallback answers", [UNCOVERED], () => { harness.insert("cloud_request_windows", { user_id: "*", bucket: "free_models_all", window_start: Math.floor(NOW / 60_000) * 60_000, count: 549 }); }, { gravity: 1, cards: 1, fallback: 1, status: 200 }],
+      ["Gravity fails with a 503: the fallback answers", [() => new Response("{}", { status: 503 })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      ["Gravity's 424 (the model answered, its count failed): never the fallback", [() => new Response("{}", { status: 424 })], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 424 }],
+      ["an image turn Gravity fails: the fallback answers with a note for the image", [() => new Response("{}", { status: 503 })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }, IMAGE_TURN],
+    ])("%s", async (_label, answers, arrange, expected, body = {}) => {
+      const queue = [...answers];
+      upstream = () => (queue.shift() ?? UNCOVERED)();
+      arrange();
+      const response = await chat(body);
+      expect({ gravity: inference.length, cards: adRequests.length, fallback: fallback.length, status: response.status }).toEqual(expected);
+      if (expected.cards) {
+        // The card request is the person's, under the chat's own Gravity session: what covers the call.
+        expect(adRequests[0]!.sessionId).toBe(inference[0]!.body.session_id);
+        expect([JSON.stringify(adRequests[0]).includes(PERSON_IP), JSON.stringify(adRequests[0]).includes(MACHINE_IP)]).toEqual([true, false]);
+      }
+      if (body.messages && expected.fallback) {
+        const sent = JSON.stringify(fallback[0]!.body.messages);
+        expect([sent.includes("image_url"), sent.includes("An attached image is not shown here")]).toEqual([false, true]);
+      }
+    });
+
+    it("a call past Gravity's size loses its oldest attachments first, and its text alone past it is refused", async () => {
+      // Three turns, each with a 3 MB screenshot: OpenCode sends all three again with each call.
+      const screenshot = (n: number) => ({ type: "image_url", image_url: { url: `data:image/png;base64,${String(n).repeat(3 * 1024 * 1024)}` } });
+      const turns = [1, 2, 3].map((n) => ({ role: "user", content: [{ type: "text", text: `turn ${n}` }, screenshot(n)] }));
+      upstream = streamed;
+      expect((await chat({ messages: turns })).status).toBe(200);
+      const sent = inference[0]!.body.messages as Array<{ content: Array<{ type: string; text?: string }> }>;
+      expect(sent.map((message) => message.content[1]!.type)).toEqual(["text", "image_url", "image_url"]);
+      expect(sent[0]!.content[1]!.text).toContain("left out to keep this request within the size limit");
+      expect(new TextEncoder().encode(JSON.stringify(inference[0]!.body)).byteLength).toBeLessThanOrEqual(8 * 1024 * 1024);
+      const tooLong = await chat({ messages: [{ role: "user", content: "x".repeat(9 * 1024 * 1024) }] });
+      expect([tooLong.status, await code(tooLong), inference.length]).toEqual([413, "free_models_too_large", 1]);
+    });
+
     it.each<[string, () => void, "fallback" | "gravity" | "fallback, then gravity", Row?]>([
       ["nothing refused it: the fallback first", () => undefined, "fallback"],
       ["the fallback is down", () => { fallbackUpstream = () => new Response("{}", { status: 503 }); }, "fallback, then gravity"],

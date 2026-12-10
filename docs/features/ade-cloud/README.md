@@ -1387,10 +1387,35 @@ the only caller of `inference.trygravity.ai`.
   asks for an ad with every turn. The account state's `freeModels.throttle`
   says `slowed` or `paused`. The daily report counts accounts slowed and
   paused (`fm_slowed`, `fm_paused`, once a stretch).
+- **Uncovered calls** (`askFreeModelCoverage` in `gravity.ts`): Gravity
+  answers 403 `gravity_turn_uncovered` to a call that no recent card request
+  in the chat's session covers. This happens to a turn that no app asked a
+  card for: a launch's first message, a message from the CLI, an agent or a
+  schedule, or a run longer than one card request covers. The server then
+  asks Gravity for a card itself, under the chat's session, with the address
+  and device of the person who watches the chat (`cloud_free_model_viewers`),
+  and sends the call to Gravity once more. A card it gets is kept as the
+  chat's `prefetch:latest`, so the next reply's end shows it. These requests
+  never start the no-cards meter over, have their own minute
+  (`free_models_cover`, 6 an account) and day (`fm_cover_request`, 200 an
+  account), and count `fm_cover_answered`, `fm_cover_fill` and
+  `fm_cover_failed`.
+- **Attachments**: both models read images and PDFs through Gravity
+  (checked live on 2026-12-10). Audio fails on both in every format (502, or
+  ignored). GLM 5.3 Flash reads video (`video_url`), DeepSeek V4.1 Flash does
+  not (502); OpenCode drops every video and audio file part anyway, so both go
+  to the agent as a path (`mediaInput` in `adeFreeModels.ts`,
+  `OPENCODE_DROPS_MEDIA`). OpenCode sends every earlier attachment again with
+  each call: a call past Gravity's 8 MiB loses its oldest attachments first,
+  each as a short note (`fitToGravity`); text alone past it is
+  `free_models_too_large`. The server reads up to 16 MiB, the desktop relay's
+  limit.
 - **Paid fallback** (`freeModelsFallback.ts`, migration `0090`): a call
-  that passed every rule above and that Gravity's capacity then refused
-  (Gravity's retry-safe `provider_rate_limited`, or the 550 a minute for every
-  account) goes to OpenRouter's OpenAI-compatible API instead, under the same
+  that passed every rule above and that Gravity then couldn't answer
+  (Gravity's retry-safe `provider_rate_limited`, the 550 a minute for every
+  account, a call still uncovered after the server's card request, Gravity
+  unreachable, or a Gravity 5xx; never a 424, where the model answered) goes
+  to OpenRouter's OpenAI-compatible API instead, under the same
   alias and with the same ads; never for the account's own minute or day, an
   account the meter slowed or paused, an account whose yes is to terms older
   than `FREE_MODELS_OTHER_PROVIDERS_VERSION` (read from the consent row the
@@ -1420,7 +1445,9 @@ the only caller of `inference.trygravity.ai`.
   `provider.data_collection: "deny"` (no host that keeps or trains on
   prompts) and a price ceiling per million tokens (`provider.max_price`).
   Only the listed request fields pass (no account identity, no Gravity
-  field); the output limit is the alias's and always sent; text only; at most
+  field); the output limit is the alias's and always sent; text only (tried
+  first, a call with an image or a PDF goes to Gravity; after Gravity, each
+  such part goes as a short text note); at most
   1 MiB sent. Money, per UTC day in integer micros (`cloud_free_model_spend`):
   every account together (`free_models_fallback_daily_usd`, default $20) and
   one account (`free_models_fallback_account_daily_usd`, default $5). One

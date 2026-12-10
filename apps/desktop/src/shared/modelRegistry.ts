@@ -3457,7 +3457,7 @@ function constructDynamicModelDescriptor(normalized: string): ModelDescriptor | 
     const adeFree = openCodeDecoded.openCodeProviderId === ADE_FREE_OPENCODE_PROVIDER_ID
       ? adeFreeModelByAlias(openCodeDecoded.openCodeModelId)
       : null;
-    return createDynamicOpenCodeModelDescriptor("", {
+    const descriptor = createDynamicOpenCodeModelDescriptor("", {
       openCodeProviderId: openCodeDecoded.openCodeProviderId,
       openCodeModelId: openCodeDecoded.openCodeModelId,
       ...(adeFree
@@ -3469,6 +3469,9 @@ function constructDynamicModelDescriptor(normalized: string): ModelDescriptor | 
         }
         : {}),
     });
+    // The media it reads as file parts; any other goes as a path hint (`openCodeMediaFiles`).
+    if (adeFree) descriptor.openCodeMediaInput = [...adeFree.mediaInput];
+    return descriptor;
   }
   const local = parseDynamicLocalModelRef(normalized);
   if (local) return createDynamicLocalModelDescriptor(local.provider, local.modelId);

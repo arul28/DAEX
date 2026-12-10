@@ -10,10 +10,12 @@ import { fallbackStream, readRefusal, relayHeaders, relayPlain, tokenCount, type
 /**
  * DAEX Free Models' paid fallback: a second upstream (OpenRouter's
  * OpenAI-compatible API) behind the same aliases, for a call that passed
- * every rule of `freeModels.ts` and that Gravity's capacity then refused
- * (Gravity's retry-safe `provider_rate_limited`, or DAEX's own minute for
- * every account together), or first (the switch at `only`, or a chat inside
- * its stretch here). The person sees the same model name and the same ads;
+ * every rule of `freeModels.ts` and that Gravity then couldn't answer
+ * (Gravity's retry-safe `provider_rate_limited`, DAEX's own minute for every
+ * account together, a call still uncovered after the server's card request,
+ * Gravity unreachable or a 5xx), or first (the switch at `only`, or a chat
+ * inside its stretch here). It reads text only: after Gravity, a chat's
+ * images and PDFs go as short notes. The person sees the same model name and the same ads;
  * a call the fallback answered counts in the meter and the account's counts
  * as any other.
  *
@@ -207,19 +209,70 @@ function textOnly(messages: unknown): boolean {
   });
 }
 
+/** What an attachment part of a call is, for the note that stands in for it. */
+function attachmentKind(part: unknown): string {
+  const record = part && typeof part === "object" ? part as Record<string, unknown> : {};
+  if (record.type === "image_url") return "image";
+  if (record.type === "video_url") return "video";
+  if (record.type === "input_audio" || record.type === "audio_url") return "audio";
+  if (record.type === "file") {
+    const file = record.file && typeof record.file === "object" ? record.file as Record<string, unknown> : {};
+    return String(file.file_data ?? "").startsWith("data:application/pdf") ? "PDF" : "file";
+  }
+  return "attachment";
+}
+
+/** A short text part in place of an attachment part (an image, a PDF), saying why it is not there. */
+export function attachmentNote(part: unknown, why: string): { type: "text"; text: string } {
+  return { type: "text", text: `[An attached ${attachmentKind(part)} is not shown here: ${why}.]` };
+}
+
+/** Whether a message content part is an attachment (anything but text). */
+export function isAttachmentPart(part: unknown): boolean {
+  return Boolean(part && typeof part === "object" && (part as Record<string, unknown>).type !== "text");
+}
+
+/**
+ * The messages with each part that isn't text (an image, a PDF) put as a
+ * short text note, for a call Gravity couldn't answer: the fallback reads
+ * text only, and a chat with an attachment anywhere in it stays answerable.
+ * Null when a message isn't readable.
+ */
+function asTextOnly(messages: unknown): unknown[] | null {
+  if (!Array.isArray(messages)) return null;
+  const out: unknown[] = [];
+  for (const message of messages) {
+    if (!message || typeof message !== "object") return null;
+    const content = (message as Record<string, unknown>).content;
+    if (content == null || typeof content === "string") {
+      out.push(message);
+      continue;
+    }
+    if (!Array.isArray(content)) return null;
+    out.push({
+      ...(message as Record<string, unknown>),
+      content: content.map((part) => (isAttachmentPart(part) ? attachmentNote(part, "this answer comes from a text-only model, so tell the person you could not see it") : part)),
+    });
+  }
+  return out;
+}
+
 /**
  * The call as the fallback takes it, or null when the fallback can't take
- * it (an alias it doesn't serve, content that isn't text, a request past
+ * it (an alias it doesn't serve, content that isn't text when tried first, a request past
  * `FALLBACK_MAX_REQUEST_BYTES`). Only the listed fields pass; the output limit
  * is held to the alias's and always sent; hosts that keep or train on
  * prompts are refused, and no host above the price ceiling is used. Nothing
  * of the account or the person goes. A stream asks for its usage
  * (`stream_options.include_usage`), as Gravity's does.
  */
-function fallbackRequest(body: Record<string, unknown>, model: AdeFreeModel, prices: FallbackPrices): { json: string; bytes: number; stream: boolean; maxTokens: number } | null {
-  if (!textOnly(body.messages)) return null;
+function fallbackRequest(body: Record<string, unknown>, model: AdeFreeModel, prices: FallbackPrices, tried: FallbackCall["tried"]): { json: string; bytes: number; stream: boolean; maxTokens: number } | null {
+  // Tried first, a call with an attachment goes to Gravity, which reads it. After Gravity, its attachments become notes.
+  const messages = textOnly(body.messages) ? body.messages : tried === "after_gravity" ? asTextOnly(body.messages) : null;
+  if (!messages) return null;
   const out: Record<string, unknown> = {};
   for (const field of PASSED_FIELDS) if (body[field] !== undefined) out[field] = body[field];
+  out.messages = messages;
   const reasoning = body.reasoning && typeof body.reasoning === "object" ? (body.reasoning as Record<string, unknown>).effort : undefined;
   if (typeof reasoning === "string") out.reasoning = { effort: reasoning };
   const asked = [body.max_completion_tokens, body.max_tokens].find((value) => typeof value === "number" && Number.isFinite(value)) as number | undefined;
@@ -307,7 +360,8 @@ export type FallbackCall = {
   signal: AbortSignal | undefined;
   /**
    * `first`: tried before Gravity (the switch at `only`, or a chat inside its
-   * stretch). `after_gravity`: Gravity's capacity already refused the call.
+   * stretch). `after_gravity`: Gravity couldn't answer the call (its capacity, a call still uncovered, its
+   * own failure), and the model never got it.
    */
   tried: "first" | "after_gravity";
   /** Counts the call (meter, days, the chat's row), once the fallback answered; a no-op when Gravity counted it. */
@@ -351,7 +405,7 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     void call.keep(work);
   };
   const prices = FALLBACK_MODELS[model.alias];
-  const sent = prices ? fallbackRequest(call.body, model, prices) : null;
+  const sent = prices ? fallbackRequest(call.body, model, prices, call.tried) : null;
   if (!prices || !sent) return null;
   const reservation = await reserveFallback(env, call.userId, worstCaseMicros(prices, sent), call.limits, now, defer);
   if (!reservation) {

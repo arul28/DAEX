@@ -3,6 +3,7 @@ import {
   mediaAttachedText,
   mediaAttachmentPathHint,
   mediaNotSupportedHint,
+  MEDIA_KIND_LABEL,
   type AttachmentMediaKind,
 } from "../../../shared/attachmentMedia";
 import { attachmentAgentPath, attachmentIsReferenceOnly, type AgentChatFileRef } from "../../../shared/types/chat";
@@ -47,8 +48,18 @@ function readHeadWithinRoot(rootPath: string, filePath: string): Buffer | null {
  * media file goes as a file part only when the model lists its kind in
  * `mediaInput` (absent: OpenCode was never asked, so OpenCode decides), it
  * fits the per-file and per-message limits, and its first bytes are that kind.
+ * Audio and video never go as a file part (`OPENCODE_DROPS_MEDIA`).
  * A reference-only attachment gets no file part; its path hint is the caller's.
  */
+/**
+ * OpenCode's server drops an audio or video file part before the request,
+ * with no note to the model, whatever the model lists: checked on the pinned
+ * 2.4.3 on 2026-12-10 through `session.prompt` for the openai-compatible,
+ * openrouter and google providers (a PDF and an image went; an mp4 and an mp3
+ * did not). Such a file goes as a path hint, so the agent knows of it.
+ */
+const OPENCODE_DROPS_MEDIA: ReadonlySet<AttachmentMediaKind> = new Set(["audio", "video"]);
+
 export function openCodeMediaFiles(args: {
   attachments: readonly RoutedAttachment[];
   mediaInput: readonly AttachmentMediaKind[] | undefined;
@@ -62,6 +73,10 @@ export function openCodeMediaFiles(args: {
     const agentPath = attachmentAgentPath(attachment);
     const media = attachmentMedia(attachment, agentPath);
     if (media) {
+      if (OPENCODE_DROPS_MEDIA.has(media.kind)) {
+        hints.push(mediaAttachmentPathHint(agentPath, media.type, `OpenCode does not pass ${MEDIA_KIND_LABEL[media.kind]} to the model`));
+        continue;
+      }
       if (args.mediaInput && !args.mediaInput.includes(media.kind)) {
         hints.push(mediaNotSupportedHint(agentPath, media));
         continue;

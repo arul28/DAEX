@@ -1711,6 +1711,69 @@ async function askGravity(env: GravityEnv, request: Request, ask: GravityAsk, no
   return ad ? { ad } : { ad: null, reason: "no_fill" };
 }
 
+/** The day's own count of the server's coverage requests (`askFreeModelCoverage`): never a reply's. */
+const FREE_MODEL_COVER_DAILY: DailyRequest = { kind: "fm_cover_request", limit: ACCOUNT_DAILY_FREE_MODEL_ADS / 2 };
+
+/** The person watching a DAEX Free Models chat, as `/cloud/free-models/seen` last recorded them. */
+export type FreeModelWatcher = { ip: string; ua: string | null; os: string | null; tracking: string | null };
+
+/**
+ * A DAEX Free Models call that Gravity refused as uncovered (`gravity_turn_uncovered`): no recent card request
+ * in the chat's session covers it. This happens to a turn that no app asked a card for: a launch's first
+ * message, a message from the CLI, an agent or a schedule, or a run longer than one card request covers. The
+ * server then asks Gravity for a card itself, under the chat's session, with the address and device of the
+ * person who watches the chat. A card it gets is kept as the chat's `prefetch:latest`, so the next reply's
+ * end shows it. This never starts the no-cards meter over: only a person's app does that. True when Gravity
+ * answered the request (a card or none), which covers the call.
+ */
+export async function askFreeModelCoverage(
+  env: GravityEnv,
+  input: { userId: string; chatId: string; watcher: FreeModelWatcher; emailHash: string; text: string; live: boolean; settings: CloudSettings },
+  now: number,
+  waitUntil?: CloudWaitUntil,
+): Promise<boolean> {
+  const { userId, chatId, watcher, live } = input;
+  if (!(await reserveRequest(env, now, userId, FREE_MODEL_COVER_DAILY, live))) return false;
+  const os = CLOUD_SPONSORED_OSES.find((entry) => entry === watcher.os) ?? "other";
+  const device: CloudSponsoredDevice = {
+    type: os === "ios" || os === "android" ? "mobile" : "desktop",
+    os,
+    osVersion: null,
+    ua: watcher.ua,
+    tracking: CLOUD_SPONSORED_TRACKING.find((entry) => entry === watcher.tracking) ?? null,
+  };
+  const format = await sponsoredFormatOf(env, userId, input.settings, now, false);
+  const surface = surfaceOf(null, device);
+  const placementId = `ade-${surface}-${PLACEMENTS[format].slug}`;
+  // The watcher's address and user agent, as `askGravity` reads them from a person's own request.
+  const asWatcher = new Request("https://free-models.invalid/", { headers: { "cf-connecting-ip": watcher.ip, ...(watcher.ua ? { "user-agent": watcher.ua } : {}) } });
+  const messages: CloudSponsoredMessage[] = input.text.trim() ? [{ role: "user", content: input.text.trim().slice(0, CLOUD_SPONSORED_MESSAGE_MAX_CHARS) }] : [];
+  // Only one waiting card a chat: a card already kept there stays, and this request keeps nothing.
+  const claimed = await claimTurn(env, userId, chatId, PREFETCH_LATEST_TURN_ID, format, placementId, now);
+  const answer = await askGravity(env, asWatcher, {
+    userId,
+    sessionChatId: chatId,
+    device,
+    emailHash: input.emailHash,
+    messages,
+    format,
+    placementId,
+    renderer: surface === "ios" ? "psp1" : "web1",
+    live,
+    freeModel: true,
+    usage: null,
+    kind: "card",
+  }, now, waitUntil);
+  if (claimed) {
+    const kept = answer?.ad
+      ? await saveTurn(env, userId, chatId, PREFETCH_LATEST_TURN_ID, now, answer, { fromPrefetch: true, prefetchTargets: { instanceId: null, phoneId: null, free: true } })
+      : false;
+    if (!kept) await releaseTurn(env, userId, chatId, PREFETCH_LATEST_TURN_ID, now);
+  }
+  await countLater(env, now, userId, answer ? ["fm_cover_answered", ...(answer.ad ? ["fm_cover_fill"] : [])] : ["fm_cover_failed"], waitUntil);
+  return answer !== null;
+}
+
 /**
  * The most one request of this server's for a card takes: DAEX's own time
  * limit on Gravity's answer, the icon's, and a second for the writes.
