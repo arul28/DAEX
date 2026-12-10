@@ -130,6 +130,8 @@ export default function HomeComposer({
   const [pickedModelId, setPickedModelId] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const filesRef = useRef(files);
+  filesRef.current = files;
   const sendInFlightRef = useRef(false);
 
   const isCloudTarget = selected?.kind === "project" && selected.group === "cloud";
@@ -223,22 +225,21 @@ export default function HomeComposer({
 
   const addFiles = useCallback((incoming: readonly File[]) => {
     if (incoming.length === 0) return;
+    const next = [...filesRef.current];
     let droppedCount = 0;
-    setFiles((current) => {
-      const next = [...current];
-      for (const file of incoming) {
-        const dup = next.some(
-          (existing) => existing.name === file.name && existing.size === file.size && existing.lastModified === file.lastModified,
-        );
-        if (dup) continue;
-        if (next.length >= MAX_HOME_ATTACHMENTS) {
-          droppedCount += 1;
-          continue;
-        }
-        next.push(file);
+    for (const file of incoming) {
+      const dup = next.some(
+        (existing) => existing.name === file.name && existing.size === file.size && existing.lastModified === file.lastModified,
+      );
+      if (dup) continue;
+      if (next.length >= MAX_HOME_ATTACHMENTS) {
+        droppedCount += 1;
+        continue;
       }
-      return next;
-    });
+      next.push(file);
+    }
+    filesRef.current = next;
+    setFiles(next);
     setFileLimitNotice(
       droppedCount > 0
         ? `You can attach up to ${MAX_HOME_ATTACHMENTS} files at once (${droppedCount} not added).`

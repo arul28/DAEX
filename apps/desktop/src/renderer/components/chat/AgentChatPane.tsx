@@ -24113,16 +24113,19 @@ export function AgentChatPane({
     ))
     && (!adeCloudMode || adeCloud.account != null || adeCloud.doBlock != null);
   const prevSelectedSessionIdForStashRef = useRef<string | null>(selectedSessionId);
+  const homeHandoffStashKey = `${homeHandoffExecutionBinding?.key ?? projectBinding?.key ?? projectRoot ?? "personal"}\u0000${companionStateKey}`;
+  const homeHandoffStashKeyRef = useRef(homeHandoffStashKey);
+  homeHandoffStashKeyRef.current = homeHandoffStashKey;
   useEffect(() => {
     const prev = prevSelectedSessionIdForStashRef.current;
     prevSelectedSessionIdForStashRef.current = selectedSessionId;
     // When the person returns from a session to an empty draft composer for the
-    // same scope, restore any unpersisted pre-handoff draft automatically.
+    // same project and scope, restore any unpersisted pre-handoff draft automatically.
     if (prev == null || selectedSessionId != null) return;
-    const stashed = stashedPreHandoffDraftsByKey.get(companionStateKey);
+    const stashed = stashedPreHandoffDraftsByKey.get(homeHandoffStashKey);
     if (!stashed) return;
     if (stripPendingAttachmentTokens(draftStore.get()).trim().length > 0 || hasComposerDraftContentBesidesText) return;
-    stashedPreHandoffDraftsByKey.delete(companionStateKey);
+    stashedPreHandoffDraftsByKey.delete(homeHandoffStashKey);
     setAttachments(stashed.attachments);
     setContextAttachments(stashed.contextAttachments);
     setIosElementContextItems(stashed.iosElementContextItems);
@@ -24130,7 +24133,7 @@ export function AgentChatPane({
     setBuiltInBrowserContextItems(stashed.builtInBrowserContextItems);
     setDraft(stashed.text);
     rememberDraftText(draftsPerSessionRef.current, companionStateKey, stashed.text);
-  }, [companionStateKey, draftStore, hasComposerDraftContentBesidesText, selectedSessionId, setAttachments, setDraft]);
+  }, [companionStateKey, draftStore, hasComposerDraftContentBesidesText, homeHandoffStashKey, selectedSessionId, setAttachments, setDraft]);
 
   useHomePromptHandoff({
     enabled: homeHandoffWork || homeHandoffPersonal,
@@ -24169,9 +24172,14 @@ export function AgentChatPane({
         || prevIos.length > 0
         || prevAppControl.length > 0
         || prevBrowser.length > 0;
+      const hasNonImageAttachments = prevAttachments.some(
+        (attachment) => attachment.type !== "image" && attachment.type !== "image-url",
+      );
+      const hasUnpersistedDraftItems = hasContextItems || hasNonImageAttachments;
       const hasPrevDraft = prevText.trim().length > 0 || prevAttachments.length > 0 || hasContextItems;
       if (hasPrevDraft) {
-        const snapshotKey = companionStateKey;
+        const snapshotKey = homeHandoffStashKey;
+        const snapshotCompanionKey = companionStateKey;
         const snapshot: StashedPreHandoffDraft = {
           text: prevRawText,
           attachments: prevAttachments,
@@ -24191,7 +24199,9 @@ export function AgentChatPane({
               label: "Restore draft",
               onClick: () => {
                 const kept = stashedPreHandoffDraftsByKey.get(snapshotKey);
-                if (!kept || selectedSessionIdRef.current != null) return;
+                if (!kept || selectedSessionIdRef.current != null || homeHandoffStashKeyRef.current !== snapshotKey) {
+                  return;
+                }
                 stashedPreHandoffDraftsByKey.delete(snapshotKey);
                 setAttachments(kept.attachments);
                 setContextAttachments(kept.contextAttachments);
@@ -24199,27 +24209,29 @@ export function AgentChatPane({
                 setAppControlContextItems(kept.appControlContextItems);
                 setBuiltInBrowserContextItems(kept.builtInBrowserContextItems);
                 setDraft(kept.text);
-                rememberDraftText(draftsPerSessionRef.current, snapshotKey, kept.text);
+                rememberDraftText(draftsPerSessionRef.current, snapshotCompanionKey, kept.text);
                 setComposerFocusRequest((current) => current + 1);
               },
             }],
           });
         };
         const draftPin = activeComposerRuntimeBinding;
+        const persistableAttachments = prevAttachments.filter(
+          (attachment) => attachment.type === "image" || attachment.type === "image-url",
+        );
         const canPersistToDrafts = !isAccountAnsweredPin(draftPin)
+          && !hasUnpersistedDraftItems
           && typeof window.ade?.agentChat?.drafts?.create === "function"
-          && (prevText.trim().length > 0 || prevAttachments.length > 0);
+          && (prevText.trim().length > 0 || persistableAttachments.length > 0);
         if (canPersistToDrafts) {
           void withChatPin(draftPin, (chatPin) => window.ade.agentChat.drafts.create({
             text: prevText,
-            ...(prevAttachments.length > 0 ? { attachments: prevAttachments } : {}),
+            ...(persistableAttachments.length > 0 ? { attachments: persistableAttachments } : {}),
             modelId: modelId || undefined,
           }, chatPin))
             .then(() => {
-              if (!hasContextItems && stashedPreHandoffDraftsByKey.get(snapshotKey) === snapshot) {
+              if (stashedPreHandoffDraftsByKey.get(snapshotKey) === snapshot) {
                 stashedPreHandoffDraftsByKey.delete(snapshotKey);
-              } else if (hasContextItems) {
-                notifyRecoverable("Your earlier draft and context items are ready to restore.");
               }
             })
             .catch(() => {
