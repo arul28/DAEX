@@ -37,7 +37,8 @@ export function medianFirstTurnContext(
   const first = new Map<string, AdeTurnUsageRecord>();
   const startedMs = (row: AdeTurnUsageRecord) => Date.parse(row.startedAt ?? row.at);
   for (const row of rows) {
-    if (row.provider !== provider || row.surface === "personal") continue;
+    // A helper side call (`helperTask`) is not one of the chat's turns.
+    if (row.provider !== provider || row.surface === "personal" || row.helperTask) continue;
     const existing = first.get(row.sessionId);
     if (!existing || startedMs(row) < startedMs(existing)) first.set(row.sessionId, row);
   }

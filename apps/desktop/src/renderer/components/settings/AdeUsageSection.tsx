@@ -10,8 +10,9 @@
  * how you incurred it, then the limits that decide whether you can keep going.
  */
 import React from "react";
-import { ArrowClockwise } from "@phosphor-icons/react";
+import { ArrowClockwise, ArrowSquareOut, CaretRight } from "@phosphor-icons/react";
 import type {
+  AdeTurnUsageSummaryRow,
   AdeUsageCostBreakdownTotals,
   AdeUsageDailyPoint,
   AdeUsageMachineContribution,
@@ -54,12 +55,16 @@ import { UsageMonthCard } from "../usage/UsageMonthCard";
 import { useRecentStats } from "../projects/ProjectWelcomeHome";
 import {
   formatTurnUsageShare,
-  openTurnUsageSession,
-  turnUsageRowTokens,
-  turnUsageSessionLabel,
-  turnUsageSessionMarks,
+  turnUsageRowDetails,
+  turnUsageRowNumbersTitle,
+  useTurnUsageRowTargets,
   useTurnUsageSummary,
+  type TurnUsageRowTarget,
 } from "../usage/turnUsageRows";
+import { turnUsageRowRole } from "../../../shared/turnUsagePresentation";
+import { TurnUsageCopyLink } from "../usage/TurnUsageCopyLink";
+import { Button } from "../ui/Button";
+import { cn } from "../ui/cn";
 
 const SCOPE_STORAGE_KEY = "ade.stats.scope.v1";
 const RANGE_STORAGE_KEY = "ade.stats.range.v1";
@@ -658,6 +663,91 @@ function turnUsageWindow(preset: AdeUsageRangePreset): Pick<GetTurnUsageSummaryA
  * The chats, scouts, subagents and automations that used the most, from this
  * computer's per-turn ledger, with a note when another computer did most of it.
  */
+/**
+ * One session in Top sessions: its name, what it is and where it ran, and its
+ * share of the value. Everything else (who started it, turns, tokens, helper
+ * calls, model) opens under it, with Open and Copy link.
+ */
+function TopSessionRow({
+  row,
+  target,
+  expanded,
+  onToggle,
+}: {
+  row: AdeTurnUsageSummaryRow;
+  target: TurnUsageRowTarget;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  const share = Math.max(0, Math.min(1, row.shareOfUsd ?? 0));
+  const details = turnUsageRowDetails(row, target);
+  const warn = details.some((detail) => detail.tone === "warn");
+  return (
+    <li className="group border-b border-[color:var(--kit-rule)] last:border-b-0">
+      <button
+        type="button"
+        className="grid w-full min-w-0 grid-cols-[14px_minmax(0,1fr)_auto_auto_12px] items-center gap-3 rounded-md px-2 py-2.5 text-left transition-colors duration-100 hover:bg-[color:var(--kit-hover)]"
+        aria-expanded={expanded}
+        title={turnUsageRowNumbersTitle(row)}
+        onClick={onToggle}
+      >
+        <ProviderLogo family={row.provider} size={14} />
+        <span className="flex min-w-0 flex-col gap-0.5">
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="min-w-0 truncate text-[12.5px] text-fg">{target.label}</span>
+            {warn ? (
+              <span
+                className="size-1.5 flex-none rounded-full bg-amber-400/80"
+                title="Many turns ran past the long-context tier, where input costs about twice as much"
+                aria-label="Ran past the long-context tier"
+              />
+            ) : null}
+          </span>
+          <span className="truncate text-[11px] text-muted-fg">{target.kind}</span>
+        </span>
+        <span className="flex w-28 items-center gap-2" title={`${formatTurnUsageShare(share)} of the value`}>
+          <span className="h-1 flex-1 overflow-hidden rounded-full bg-fg/[0.08]">
+            <span className="block h-full rounded-full bg-violet-400/70" style={{ width: `${Math.max(2, share * 100)}%` }} />
+          </span>
+          <span className="usage-num w-9 text-right text-[11px] text-muted-fg">{formatTurnUsageShare(share)}</span>
+        </span>
+        <span className="usage-num w-16 text-right text-[12.5px] text-fg">
+          {row.pricedTurns > 0 ? formatSpend(row.apiEquivalentUsd) : "—"}
+        </span>
+        <CaretRight
+          size={11}
+          weight="bold"
+          className={cn("text-muted-fg/60 transition-transform duration-150", expanded && "rotate-90 text-fg/80")}
+          aria-hidden
+        />
+      </button>
+      {expanded ? (
+        <div className="mb-2.5 ml-[38px] mr-2 flex flex-col gap-2.5 rounded-md bg-fg/[0.03] px-3 py-2.5">
+          <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-[11.5px]">
+            {details.map((detail) => (
+              <React.Fragment key={detail.key}>
+                <dt className="text-muted-fg">{detail.label}</dt>
+                <dd className={cn("min-w-0 break-words", detail.tone === "warn" ? "text-amber-300/90" : "text-fg/85")}>{detail.value}</dd>
+              </React.Fragment>
+            ))}
+          </dl>
+          {target.open || target.link ? (
+            <div className="flex items-center gap-1.5">
+              {target.open ? (
+                <Button size="sm" variant="outline" casing="sentence" onClick={() => target.open?.()}>
+                  <ArrowSquareOut size={12} className="mr-1.5" />
+                  {row.projectKind === "scouts" || turnUsageRowRole(row) === "scout" ? `Open ${BRAND.BOT_NOUN}` : "Open chat"}
+                </Button>
+              ) : null}
+              {target.link ? <TurnUsageCopyLink link={target.link} label={target.label} className="opacity-100" /> : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
 function TopSessionsCard({
   preset,
   providers,
@@ -668,8 +758,10 @@ function TopSessionsCard({
   reloadKey: unknown;
 }) {
   const machineName = useUsageMachineName();
+  const targetOf = useTurnUsageRowTargets();
   const [provider, setProvider] = React.useState<string>("all");
   const [ledgerProviders, setLedgerProviders] = React.useState<string[]>([]);
+  const [expandedKey, setExpandedKey] = React.useState<string | null>(null);
 
   const providerOptions = React.useMemo(() => {
     const seen = new Set<string>();
@@ -736,62 +828,21 @@ function TopSessionsCard({
         ) : rows.length === 0 ? (
           <p className="usage-footnote py-6 text-center">{`No ${BRAND.NAME} chat turns in this range.`}</p>
         ) : (
-          <table className="usage-table">
-            <thead>
-              <tr>
-                <th className="w-full">Session</th>
-                <th className="whitespace-nowrap" style={{ textAlign: "right" }}>Turns</th>
-                <th className="whitespace-nowrap" style={{ textAlign: "right" }}>Tokens</th>
-                <th className="whitespace-nowrap" style={{ textAlign: "right" }}>Value</th>
-                <th className="whitespace-nowrap" style={{ textAlign: "right" }}>Share</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((row) => {
-                const label = turnUsageSessionLabel(row);
-                const openable = Boolean(row.inProject && row.sessionId);
-                const longTurns = row.longContextTurns ?? 0;
-                return (
-                  <tr
-                    key={row.sessionId ?? label}
-                    onClick={openable ? () => openTurnUsageSession(row) : undefined}
-                    onKeyDown={(event) => {
-                      if (openable && (event.key === "Enter" || event.key === " ")) {
-                        event.preventDefault();
-                        openTurnUsageSession(row);
-                      }
-                    }}
-                    tabIndex={openable ? 0 : undefined}
-                    role={openable ? "button" : undefined}
-                    title={openable ? `Open ${label}` : undefined}
-                  >
-                    <td className="w-full max-w-0">
-                      <span className="flex min-w-0 items-center gap-2">
-                        <span className="flex-none"><ProviderLogo family={row.provider} size={14} /></span>
-                        <span className="flex min-w-0 flex-1 flex-col">
-                          <span className="flex min-w-0 items-center gap-1.5">
-                            <span className="min-w-0 truncate text-[12px] text-fg" title={label}>{label}</span>
-                            {turnUsageSessionMarks(row).map((mark) => (
-                              <span key={mark.key} className="kit-tag flex-none" data-tone={mark.tone} title={mark.title}>{mark.label}</span>
-                            ))}
-                          </span>
-                          {row.model ? (
-                            <span className="truncate font-mono text-[10.5px] text-muted-fg" title={row.model}>{row.model}</span>
-                          ) : null}
-                        </span>
-                      </span>
-                    </td>
-                    <td className="usage-num whitespace-nowrap text-muted-fg" title={longTurns > 0 ? `${longTurns} past the long-context tier` : undefined}>
-                      {longTurns > 0 ? `${row.turns} · ${longTurns} long` : row.turns}
-                    </td>
-                    <td className="usage-num whitespace-nowrap text-fg">{formatTokens(turnUsageRowTokens(row))}</td>
-                    <td className="usage-num whitespace-nowrap text-muted-fg" title="At API list prices">{row.pricedTurns > 0 ? formatSpend(row.apiEquivalentUsd) : "—"}</td>
-                    <td className="usage-num whitespace-nowrap text-fg">{formatTurnUsageShare(row.shareOfTokens)}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+          <ul className="flex flex-col" aria-label="Sessions by value">
+            {rows.map((row) => {
+              const target = targetOf(row);
+              const key = row.sessionId ?? target.label;
+              return (
+                <TopSessionRow
+                  key={key}
+                  row={row}
+                  target={target}
+                  expanded={expandedKey === key}
+                  onToggle={() => setExpandedKey((current) => (current === key ? null : key))}
+                />
+              );
+            })}
+          </ul>
         )}
         {(preset === "year" || preset === "all") && rows.length > 0 ? (
           <p className="usage-footnote">The per-turn ledger keeps the last three months.</p>

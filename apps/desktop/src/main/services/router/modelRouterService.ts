@@ -333,6 +333,8 @@ export function createModelRouterService(args: {
     const states = planStatesFromAccountStates(accounts);
     const counts = new Map<string, number>();
     for (const turn of turns) {
+      // A helper side call is not a turn the route ran.
+      if (turn.helperTask) continue;
       const harness = routeHarnessOf(turn.provider);
       const model = turn.servedModel ?? turn.requestedModel;
       if (!harness || !model) continue;

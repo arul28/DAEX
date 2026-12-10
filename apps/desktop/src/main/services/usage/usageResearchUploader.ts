@@ -354,7 +354,9 @@ export function createUsageResearchUploader(deps: UsageResearchUploaderDeps): Us
       return { status: "failed" };
     }
     const consented = <T extends { at: string }>(rows: T[]): T[] => rows.filter((row) => Date.parse(row.at) >= consentSinceMs);
-    const allTurns: AdeTurnUsageRecord[] = consented(turnsRead.rows);
+    // Helper side calls (`helperTask`) are not in the research contract: not
+    // its turns, groups, totals or burn rates.
+    const allTurns: AdeTurnUsageRecord[] = consented(turnsRead.rows).filter((row) => !row.helperTask);
     const allSamples: AdeQuotaSample[] = consented(samples);
 
     const sent: string[] = [];

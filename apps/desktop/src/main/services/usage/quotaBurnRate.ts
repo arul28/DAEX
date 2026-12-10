@@ -165,19 +165,23 @@ export function estimateQuotaBurnRates(args: {
       const toMs = Date.parse(span.last.at);
       let spanUsd = 0;
       let spanTurns = 0;
+      let spanRows = 0;
       let spanHasUnpricedTurn = false;
       for (const { turn, atMs } of turns) {
         if (atMs <= fromMs || atMs > toMs) continue;
         if (!turnMatchesWindow(turn, span.first, singleAccountProvider)) continue;
-        spanTurns += 1;
+        // A helper side call (`helperTask`) drew on the quota, so its dollars
+        // count, but it is not a turn.
+        spanRows += 1;
+        if (!turn.helperTask) spanTurns += 1;
         if (turn.apiEquivalentUsd != null) spanUsd += turn.apiEquivalentUsd;
         else if (turnHasTokens(turn)) spanHasUnpricedTurn = true;
       }
-      // A span with no ADE turn moved for reasons ADE cannot see, and a span
-      // with a turn that used tokens at no known price has an unknown dollar
+      // A span with no ADE row moved for reasons ADE cannot see, and a span
+      // with a row that used tokens at no known price has an unknown dollar
       // figure. Counting either would drag the rate toward zero for no
       // information. A turn with no tokens at all cost $0 and still counts.
-      if (spanTurns === 0 || spanHasUnpricedTurn) continue;
+      if (spanRows === 0 || spanHasUnpricedTurn) continue;
       observedPercent += moved;
       observedUsd += spanUsd;
       observedTurns += spanTurns;

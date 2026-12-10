@@ -65,6 +65,8 @@ function cacheTtlMs(thread: readonly AdeTurnUsageRecord[]): number {
 export function segmentThreads(turns: readonly AdeTurnUsageRecord[]): ThreadSegment[] {
   const threads = new Map<string, AdeTurnUsageRecord[]>();
   for (const turn of turns) {
+    // A helper side call (`helperTask`) ran outside the chat's thread.
+    if (turn.helperTask) continue;
     const list = threads.get(turn.sessionId) ?? [];
     list.push(turn);
     threads.set(turn.sessionId, list);

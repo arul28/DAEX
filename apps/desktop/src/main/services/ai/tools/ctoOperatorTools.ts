@@ -169,7 +169,7 @@ export interface CtoOperatorToolDeps {
   } | null;
   automationService?: {
     list: () => AutomationRuleSummary[];
-    triggerManually: (args: { id: string; dryRun?: boolean }) => Promise<AutomationRun>;
+    triggerManually: (args: { id: string; dryRun?: boolean; requestedBy?: { by: "agent"; chatSessionId?: string | null } }) => Promise<AutomationRun>;
     listRuns: (args?: AutomationRunListArgs) => AutomationRun[];
   } | null;
   gitService?: {
@@ -2958,7 +2958,12 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     execute: async ({ automationId, dryRun }) => {
       if (!deps.automationService) return { success: false, error: "Automation service is not available." };
       try {
-        const run = await deps.automationService.triggerManually({ id: automationId, dryRun });
+        // The CTO is an agent: its Run now is held to the unattended bounds.
+        const run = await deps.automationService.triggerManually({
+          id: automationId,
+          dryRun,
+          requestedBy: { by: "agent", chatSessionId: deps.currentSessionId },
+        });
         return { success: true, run };
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };

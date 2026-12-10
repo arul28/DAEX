@@ -1,5 +1,6 @@
 import os
 import SwiftUI
+import UIKit
 
 private let settingsUsageLog = Logger(subsystem: "com.ade.ios", category: "SettingsUsage")
 
@@ -744,19 +745,21 @@ struct SettingsUsageTopSessionRowView: View {
 
   private var detailLine: String {
     var parts: [String] = []
+    if !row.subtitle.isEmpty { parts.append(row.subtitle) }
     if row.longContextTurns > 0 {
       parts.append("\(row.turns) turns · \(row.longContextTurns) long")
     } else {
       parts.append(row.turns == 1 ? "1 turn" : "\(row.turns) turns")
     }
-    if let model = row.model, !model.isEmpty {
-      parts.append(model)
-    }
     return parts.joined(separator: " · ")
   }
 
+  private var tokensLine: String {
+    "\(adeUsageCompact(row.freshTokens)) fresh · \(adeUsageCompact(row.cacheReadTokens)) cached"
+  }
+
   var body: some View {
-    HStack(alignment: .center, spacing: 10) {
+    let content = HStack(alignment: .center, spacing: 10) {
       if let assetName = providerAssetName(row.provider) {
         ADEProviderMark(assetName: assetName, size: 15)
       }
@@ -766,15 +769,6 @@ struct SettingsUsageTopSessionRowView: View {
             .font(.system(size: 14, weight: .medium))
             .foregroundStyle(ADEColor.textPrimary)
             .lineLimit(1)
-          if row.identityKey == "cto" {
-            ADEKitTag(text: "CTO", keepsCase: true)
-          }
-          if row.isSubagent {
-            ADEKitTag(text: "Subagent")
-          }
-          if row.surface == "automation" {
-            ADEKitTag(text: "Automation")
-          }
           if row.isLongContextHeavy {
             ADEKitTag(text: "2× ctx", tone: .warn, keepsCase: true)
           }
@@ -783,27 +777,57 @@ struct SettingsUsageTopSessionRowView: View {
           .font(.system(size: 12))
           .foregroundStyle(ADEColor.textMuted)
           .lineLimit(1)
+        if let model = row.model, !model.isEmpty {
+          Text(model)
+            .font(.adeMono(11))
+            .foregroundStyle(ADEColor.textMuted)
+            .lineLimit(1)
+        }
       }
       Spacer(minLength: 8)
       VStack(alignment: .trailing, spacing: 2) {
         HStack(spacing: 6) {
-          Text(adeTurnUsageShare(row.shareOfTokens))
+          Text(adeTurnUsageShare(row.shareOfUsd ?? row.shareOfTokens))
             .font(.adeMono(11.5))
             .foregroundStyle(ADEColor.textMuted)
-          Text(adeUsageCompact(row.totalTokens))
+          Text(row.pricedTurns > 0 ? adeUsageCost(row.apiEquivalentUsd) : "—")
             .font(.adeMono(13, weight: .medium))
             .foregroundStyle(ADEColor.textPrimary)
         }
-        if row.pricedTurns > 0 {
-          Text(adeUsageCost(row.apiEquivalentUsd))
-            .font(.adeMono(11))
-            .foregroundStyle(ADEColor.textMuted)
-        }
+        Text(tokensLine)
+          .font(.adeMono(11))
+          .foregroundStyle(ADEColor.textMuted)
+          .lineLimit(1)
       }
     }
-    .frame(minHeight: 48)
+    .frame(minHeight: 52)
     .contentShape(Rectangle())
-    .accessibilityElement(children: .combine)
+
+    if let url = row.linkURL {
+      Button {
+        DeepLinkRouter.shared.handle(url)
+      } label: {
+        content
+      }
+      .buttonStyle(.plain)
+      .contextMenu {
+        Button {
+          DeepLinkRouter.shared.handle(url)
+        } label: {
+          Label("Open", systemImage: "arrow.up.forward.app")
+        }
+        Button {
+          UIPasteboard.general.string = url.absoluteString
+        } label: {
+          Label("Copy link", systemImage: "link")
+        }
+      }
+      .accessibilityElement(children: .combine)
+      .accessibilityHint("Opens \(row.displayTitle)")
+    } else {
+      content
+        .accessibilityElement(children: .combine)
+    }
   }
 }
 

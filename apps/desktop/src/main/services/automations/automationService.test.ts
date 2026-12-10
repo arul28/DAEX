@@ -1738,6 +1738,38 @@ describe("automation runaway guards", () => {
     }
   });
 
+  it("holds an agent's Run now to the own-chat check and the hourly ceiling, while a person's Run now stays unguarded", async () => {
+    const rule = guardRule({
+      id: "manual-rule",
+      name: "Manual rule",
+      triggers: [{ type: "manual" }],
+      trigger: { type: "manual" },
+      execution: { kind: "built-in", builtIn: { actions: [{ type: "predict-conflicts", condition: "false" }] } },
+    });
+    const { db, service, runs } = createGuardService(rule);
+    try {
+      // A run of the rule made chat-run; chat-grandchild descends from it.
+      db.run("create table terminal_sessions(id text primary key, resume_metadata_json text)");
+      db.run("insert into kv(key, value) values (?, ?)", [`automations.handoff-origin.v1:proj:chat-run`, rule.id]);
+      db.run("insert into terminal_sessions(id, resume_metadata_json) values (?, ?)", ["chat-child", JSON.stringify({ orchestrationParentSessionId: "chat-run" })]);
+      db.run("insert into terminal_sessions(id, resume_metadata_json) values (?, ?)", ["chat-grandchild", JSON.stringify({ launchedBySessionId: "chat-child" })]);
+      const asAgent = (chatSessionId: string) => service.triggerManually({ id: rule.id, requestedBy: { by: "agent", chatSessionId } });
+      const asPerson = () => service.triggerManually({ id: rule.id, requestedBy: { by: "person" } });
+
+      await expect(asAgent("chat-grandchild")).rejects.toThrow(/own run's chat/);
+      await expect(asPerson()).resolves.toMatchObject({ status: "succeeded" });
+
+      for (let index = 0; index < EVENT_RULE_DEFAULT_RUNS_PER_HOUR; index += 1) {
+        await asAgent("other-chat");
+      }
+      await expect(asAgent("other-chat")).rejects.toThrow(/last hour/);
+      await expect(asPerson()).resolves.toMatchObject({ status: "succeeded" });
+      expect(runs().filter((run) => run.status === "succeeded")).toHaveLength(EVENT_RULE_DEFAULT_RUNS_PER_HOUR + 2);
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("filters a comment rule on the comment's author, not the PR's", () => {
     const trigger = {
       triggerType: "github.pr_commented" as const,

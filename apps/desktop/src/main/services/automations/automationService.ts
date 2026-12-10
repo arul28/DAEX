@@ -41,6 +41,7 @@ import type {
   AutomationIngressStatus,
   AutomationWebhookGatewayStatus,
   AutomationManualTriggerRequest,
+  AutomationRunRequester,
   AutomationRule,
   AutomationRuleOrigin,
   AutomationRuleScope,
@@ -394,6 +395,11 @@ export type TriggerContext = {
   run?: AutomationRunTemplateContext;
   /** Set on a test run. A safe test holds back outward steps; both kinds mark notifications "[Test]". */
   test?: AutomationTestRunInfo;
+  /**
+   * An agent, not a person, asked for this Run now or test: the runaway
+   * guards treat it as unattended (`automationRunawayGuard.ts`).
+   */
+  agentCaller?: { chatSessionId: string | null } | null;
   /**
    * Custom webhook request. Its fields read at the top of the placeholder
    * namespace: `{{trigger.body.*}}`, `{{trigger.headers.*}}`,
@@ -3476,11 +3482,27 @@ export function createAutomationService({
     }
   };
 
+  /** The chat that started a chat, from its saved session row; null when unknown. */
+  const parentSessionOf = (sessionId: string): string | null => {
+    try {
+      const row = db.get<{ resume_metadata_json: string | null }>(
+        `select resume_metadata_json from terminal_sessions where id = ? limit 1`,
+        [sessionId],
+      );
+      const metadata = row?.resume_metadata_json ? safeJsonParseRecord(row.resume_metadata_json) : null;
+      const parent = metadata?.orchestrationParentSessionId ?? metadata?.launchedBySessionId;
+      return typeof parent === "string" && parent.trim() ? parent.trim() : null;
+    } catch {
+      return null;
+    }
+  };
+
   // ── Runaway guards (`automationRunawayGuard.ts`) ──
   const {
     recordRunOrigin,
     openRunFootprint,
     noteRunFootprint,
+    closeRunFootprint,
     selfCausedReason,
     checkEventRunCeiling,
     recordEventRunSlot,
@@ -3494,7 +3516,62 @@ export function createAutomationService({
     recordHandoffOrigin,
     ruleCreatedSession,
     readOwnActorLogins: readOwnActorLogins ?? null,
+    parentSessionOf,
   });
+
+  /** Who asked, as the guards read it: null for a person, else the asking agent's chat. */
+  const agentCallerOf = (requestedBy: AutomationRunRequester | null | undefined): TriggerContext["agentCaller"] => {
+    if (requestedBy?.by === "person") return null;
+    const chatSessionId = requestedBy?.by === "agent" ? trimToNull(requestedBy.chatSessionId ?? null) : null;
+    return { chatSessionId };
+  };
+
+  /**
+   * Throws when an agent asking from `chatSessionId` may not start this rule
+   * (a webhook replay, a cloud-homed Run now): the same own-chat check as its
+   * Run now here.
+   */
+  const assertAgentMayStart = (args: { ruleId: string; chatSessionId?: string | null }): void => {
+    const rule = findRule(args.ruleId.trim());
+    if (!rule) return;
+    const trigger: TriggerContext = {
+      triggerType: "manual",
+      agentCaller: { chatSessionId: trimToNull(args.chatSessionId ?? null) },
+    };
+    if (selfCausedReason(rule, trigger)) {
+      throw new AdeExpectedError(
+        `'${rule.name}' cannot be started from its own run's chat or a chat under it. ${BRAND.NAME} refused so an automation cannot keep restarting itself.`,
+        "user",
+      );
+    }
+  };
+
+  /**
+   * Why an agent may not start this rule now, or null: the asking chat is one
+   * of the rule's own (a chat a run of it made or worked in, or one under
+   * those), or the rule is at an event ceiling. A person is never refused.
+   */
+  const agentStartRefusal = (rule: AutomationRule, trigger: TriggerContext): string | null => {
+    if (!trigger.agentCaller) return null;
+    const selfCaused = selfCausedReason(rule, trigger);
+    if (selfCaused) {
+      logger.warn("automations.trigger.suppressed", {
+        automationId: rule.id,
+        triggerType: trigger.triggerType,
+        reason: selfCaused,
+        agentCaller: true,
+      });
+      return selfCaused === "own-chat"
+        ? `'${rule.name}' cannot be started from its own run's chat or a chat under it. ${BRAND.NAME} refused so an automation cannot keep restarting itself; ask the person to press Run now.`
+        : `'${rule.name}' cannot be started on a lane or branch its own run made. ${BRAND.NAME} refused so an automation cannot keep restarting itself; ask the person to press Run now.`;
+    }
+    const ceiling = checkEventRunCeiling(rule, trigger);
+    if (ceiling) {
+      recordSuppressedRun(rule, trigger, ceiling.reason, ceiling.message);
+      return ceiling.message;
+    }
+    return null;
+  };
 
   /** When a ceiling or brake last left a row in run history, per rule and reason: once an hour is enough to be seen. */
   const suppressedRunNoticeAt = new Map<string, number>();
@@ -5288,6 +5365,10 @@ export function createAutomationService({
     const trigger = await testRuns.buildTestTrigger(rule, request.event, mode);
     const { problems } = testRuns.problemsAndWarnings(rule, trigger, mode);
     if (problems.length) throw new Error(problems.join(" "));
+    // A test an agent starts is held to the same bounds as its Run now.
+    trigger.agentCaller = agentCallerOf(request.requestedBy);
+    const refusal = agentStartRefusal(rule, trigger);
+    if (refusal) throw new AdeExpectedError(refusal, "user");
     try {
       if (mode === "safe") await testRuns.createSafeTestLane(rule, trigger);
       const ruleForTest = mode === "safe" ? safeTestRule(rule) : rule;
@@ -5423,7 +5504,7 @@ export function createAutomationService({
     } finally {
       // A no-op once either path settled; a refund when nothing ran at all.
       budget.release();
-      if (footprint) footprint.endedAt = Date.now();
+      if (footprint) closeRunFootprint(rule.id, footprint);
     }
   };
 
@@ -5446,7 +5527,8 @@ export function createAutomationService({
     } = {},
   ): Promise<AutomationRun | null> => {
     const { claimStart, onSuppressed, ...runOptions } = options;
-    if (!runOptions.dryRun && trigger.triggerType !== "manual") {
+    // A person's Run now skips these; an agent's is an unattended trigger.
+    if (!runOptions.dryRun && (trigger.triggerType !== "manual" || trigger.agentCaller)) {
       const pending = runDepthByAutomationId.get(rule.id) ?? 0;
       // A schedule fire while the last one is still going (or waiting) is
       // skipped, not queued: a run slower than its cron would otherwise build
@@ -6675,24 +6757,38 @@ export function createAutomationService({
       if (!id) throw new Error("Automation id is required");
       const rule = findRule(id);
       if (!rule) throw new Error(`Automation not found: ${id}`);
-      // Run now for a rule homed on ADE Cloud: the server starts it on its own computer.
-      if (isAdeCloudHome(rule.home) && !args.dryRun && cloudHome) return await cloudHome.runNow(rule);
+      // Run now for a rule homed on ADE Cloud: the server starts it on its own
+      // computer. An agent still may not start it from the rule's own chats.
+      if (isAdeCloudHome(rule.home) && !args.dryRun && cloudHome) {
+        if (args.requestedBy?.by !== "person") {
+          assertAgentMayStart({ ruleId: rule.id, chatSessionId: args.requestedBy?.chatSessionId ?? null });
+        }
+        return await cloudHome.runNow(rule);
+      }
       if (!ruleRunsHere(rule) && !args.dryRun) throw new Error(notHomeMessage(rule));
       const laneId = typeof args.laneId === "string" && args.laneId.trim().length ? args.laneId.trim() : undefined;
       if (automationRunNeedsLane(rule) && !laneId) {
         throw new Error(missingTriggerLaneMessage({ triggerType: "manual" }));
       }
-      const run = await runRule(rule, {
+      const trigger: TriggerContext = {
         triggerType: "manual",
         laneId,
         reason: id,
         scheduledAt: nowIso(),
         reviewProfileOverride: args.reviewProfileOverride ?? null,
         verboseTrace: Boolean(args.verboseTrace),
-      }, { dryRun: Boolean(args.dryRun) });
+        agentCaller: agentCallerOf(args.requestedBy),
+      };
+      if (!args.dryRun) {
+        const refusal = agentStartRefusal(rule, trigger);
+        if (refusal) throw new AdeExpectedError(refusal, "user");
+      }
+      const run = await runRule(rule, trigger, { dryRun: Boolean(args.dryRun) });
       if (!run) throw new Error(`Automation '${id}' changed before it could run.`);
       return run;
     },
+
+    assertAgentMayStart,
 
     /** What a test of the rule will do, with this event's values. Changes nothing. */
     planTest(args: AutomationTestRequest): Promise<AutomationTestPlan> {

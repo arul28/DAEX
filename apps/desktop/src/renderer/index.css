@@ -4752,6 +4752,12 @@ button, [role="button"] {
   max-width: min(9.5rem, 34vw);
 }
 
+/* The model picker's slot never shrinks below its trigger's own floor
+   (`min-w-[4.5rem]` on the trigger), so the next chip cannot draw over it. */
+.ade-chat-composer-model-slot {
+  min-width: 4.5rem;
+}
+
 .ade-chat-composer-footer :is(
   [data-model-picker-trigger],
   [data-reasoning-effort-picker-trigger],
@@ -4767,7 +4773,7 @@ button, [role="button"] {
   box-shadow: none;
 }
 
-.ade-chat-composer-footer .ade-chat-composer-permission-trigger > span:first-child {
+.ade-chat-composer-footer .ade-chat-composer-permission-trigger:not([data-composer-context-tier]) > span:first-child {
   width: 13px;
   height: 13px;
   border-color: transparent;
@@ -4775,7 +4781,7 @@ button, [role="button"] {
   background: transparent;
 }
 
-.ade-chat-composer-footer .ade-chat-composer-permission-trigger > span:first-child svg {
+.ade-chat-composer-footer .ade-chat-composer-permission-trigger:not([data-composer-context-tier]) > span:first-child svg {
   width: 11px;
   height: 11px;
 }
@@ -4820,6 +4826,49 @@ button, [role="button"] {
   background: rgb(255 255 255 / 5%);
 }
 
+/*
+ * A crowded control row (measured by `useComposerControlsFit`) gives up width
+ * one step at a time: `permission` shows only the permission badge; `tight`
+ * also shows only the thinking meter and the machine icon, so the model keeps
+ * its name; `logo` shows only the model's logo too. The 560px container rule below does the same
+ * for a narrow box regardless of content.
+ */
+[data-composer-fit] .ade-chat-composer-permission-trigger {
+  min-width: 1.5rem;
+  justify-content: center;
+}
+
+[data-composer-fit] :is(.ade-chat-composer-permission-label, .ade-chat-composer-permission-chevron) {
+  display: none;
+}
+
+:is([data-composer-fit="tight"], [data-composer-fit="logo"]) :is(
+  [data-reasoning-effort-picker-trigger] [data-reasoning-chip],
+  [data-reasoning-effort-picker-trigger] > svg:last-child,
+  .ade-chat-composer-machine-label
+) {
+  display: none;
+}
+
+:is([data-composer-fit="tight"], [data-composer-fit="logo"]) [data-reasoning-effort-picker-trigger] {
+  flex-shrink: 0;
+  max-width: none;
+}
+
+[data-composer-fit="logo"] .ade-chat-composer-model-label,
+[data-composer-fit="logo"] .ade-chat-composer-model-trigger > svg:last-child,
+[data-composer-fit="logo"] .ade-chat-composer-context-word {
+  display: none;
+}
+
+[data-composer-fit="logo"] .ade-chat-composer-model-trigger {
+  min-width: 0;
+}
+
+[data-composer-fit="logo"] .ade-chat-composer-model-slot {
+  min-width: min-content;
+}
+
 @container chat-composer (max-width: 560px) {
   .ade-chat-composer-permission-trigger {
     min-width: 1.5rem;
@@ -4843,14 +4892,11 @@ button, [role="button"] {
     display: none;
   }
 
-  /* Logo only: a clipped "Claud" reads worse than the mark, and the name
-     stays in the trigger's tooltip and label. */
-  .ade-chat-composer-model-label {
+  /* The model name stays while it reads: `useComposerControlsFit` drops it
+     to the logo (`[data-composer-fit="logo"]`) only when it would be cut to a
+     few letters. The machine chip gives its name up first. */
+  .ade-chat-composer-machine-label {
     display: none;
-  }
-
-  .ade-chat-composer-model-trigger {
-    min-width: 0;
   }
 
   /* Effort keeps its whole meter instead of a half-clipped one. */
@@ -4865,7 +4911,7 @@ button, [role="button"] {
 
   /* Icon-only chips drop their carets too, so the row fits without
      scrolling sideways. */
-  :is(.ade-chat-composer-model-trigger, [data-reasoning-effort-picker-trigger]) > svg:last-child {
+  [data-reasoning-effort-picker-trigger] > svg:last-child {
     display: none;
   }
 }

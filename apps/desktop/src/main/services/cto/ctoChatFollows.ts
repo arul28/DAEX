@@ -12,6 +12,7 @@ import { FOLLOW_GROUPS } from "../../../../../ade-cli/src/services/remoteMcp/rem
 import type { CtoFollowChatsDeps } from "../ai/tools/ctoFollowTools";
 import type { Logger } from "../logging/logger";
 import { getErrorMessage } from "../shared/utils";
+import { createPersistedRateWindow } from "../shared/persistedRateWindow";
 import type { KvDb } from "./ctoStallJudge";
 import { suffixedKv } from "./ctoStallJudgeHost";
 
@@ -46,13 +47,18 @@ import { suffixedKv } from "./ctoStallJudgeHost";
  *   itself to hear more.
  * - Quiet turns (no reply on purpose, or a scheduled or DAEX-started turn with
  *   no reply) are left out unless the follow asks for them.
+ * - Never a scout's turns: any scout or CTO thread (this scout's or
+ *   another's, finished or failed) is left out, so two scouts following the
+ *   project cannot wake each other back and forth (`isCtoSession`).
  * - Stored in the project's kv (`cto:follows:v1`, at most 50; a new follow
  *   past that ends the oldest, and `followChat` names it). A follow ends
  *   when the CTO stops it or its chat is deleted. Events queued when the brain
- *   stops are lost; the follows themselves are kept.
+ *   stops are lost; the follows themselves are kept, and so are the hour's
+ *   wake times (`cto:follow-wakes:v1`), so a restart does not reset the cap.
  */
 
 const FOLLOWS_STATE_KEY = "cto:follows:v1";
+const FOLLOW_WAKES_KEY = "cto:follow-wakes:v1";
 export const CTO_FOLLOWS_CAP = 50;
 /** Most follow wakes one CTO gets in a rolling hour. */
 export const CTO_FOLLOW_WAKES_PER_HOUR = 40;
@@ -137,7 +143,10 @@ export type CtoChatFollowsDeps = {
    * only after the identity read). Cheap and synchronous: no database read.
    */
   laneOfChat?: (sessionId: string) => string | null | undefined;
-  /** This chat is a CTO thread. Cheap and synchronous. */
+  /**
+   * This chat is a scout or CTO thread: any scout's, not only this one's, so
+   * one scout's turns never wake another. Cheap and synchronous.
+   */
   isCtoSession: (sessionId: string) => boolean;
   /** The CTO is mid-turn or blocked on the person: events wait. */
   ctoBusy: (ctoSessionId: string) => boolean;
@@ -227,17 +236,19 @@ export function createCtoChatFollows(deps: CtoChatFollowsDeps): CtoChatFollows {
     held?: "quota" | "capped" | null;
   };
   const queues = new Map<string, Queue>();
-  /** When follows woke each CTO, newest last, kept for an hour. */
-  const wakeTimes = new Map<string, number[]>();
+  /** When follows woke each CTO, newest last, kept for an hour in the kv. */
+  const wakeTimes = createPersistedRateWindow({
+    db,
+    key: FOLLOW_WAKES_KEY,
+    windowMs: HOUR_MS,
+    maxIds: 64,
+    maxPerId: CTO_FOLLOW_WAKES_PER_HOUR * 2,
+    now,
+    onError: (operation, error) => deps.logger.warn("cto.follows.wake_times_failed", { operation, error: getErrorMessage(error) }),
+  });
   let disposed = false;
 
-  const recentWakes = (ctoSessionId: string): number[] => {
-    const at = now();
-    const recent = (wakeTimes.get(ctoSessionId) ?? []).filter((time) => at - time < HOUR_MS);
-    if (recent.length) wakeTimes.set(ctoSessionId, recent);
-    else wakeTimes.delete(ctoSessionId);
-    return recent;
-  };
+  const recentWakes = (ctoSessionId: string): number[] => wakeTimes.recent(ctoSessionId);
   const batchWait = (ctoSessionId: string): number => ctoFollowBatchWaitMs(recentWakes(ctoSessionId).length);
 
   /** Hold the batch and look again in `ms`; logged when the hold begins. */
@@ -334,6 +345,8 @@ export function createCtoChatFollows(deps: CtoChatFollowsDeps): CtoChatFollows {
       const lines: string[] = [];
       const ended: string[] = [];
       for (const entry of entries) {
+        // Read again now: a scout thread loaded since the event came is still never told.
+        if (entry.sessionId && deps.isCtoSession(entry.sessionId)) continue;
         const identity = entry.sessionId
           ? (await mcpChatSource(entry.projectId)?.identity(entry.sessionId).catch((error: unknown) => {
             deps.logger.warn("cto.follow_identity_read_failed", { sessionId: entry.sessionId, error: getErrorMessage(error) });
@@ -363,7 +376,7 @@ export function createCtoChatFollows(deps: CtoChatFollowsDeps): CtoChatFollows {
       ].join("\n");
       try {
         // Counted before the wake lands: a wake that throws midway still cost a turn.
-        wakeTimes.set(ctoSessionId, [...recentWakes(ctoSessionId), now()]);
+        wakeTimes.note(ctoSessionId);
         await deps.wakeCto(ctoSessionId, text);
         deps.logger.info("cto.follows.woke", {
           ctoSessionId,
@@ -466,7 +479,6 @@ export function createCtoChatFollows(deps: CtoChatFollowsDeps): CtoChatFollows {
       unsubscribe();
       for (const queue of queues.values()) if (queue.timer != null) clearTimer(queue.timer);
       queues.clear();
-      wakeTimes.clear();
     },
   };
 }

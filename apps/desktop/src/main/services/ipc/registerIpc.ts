@@ -7633,6 +7633,8 @@ export function registerIpc({
       reviewProfileOverride: arg?.reviewProfileOverride ?? null,
       verboseTrace: Boolean(arg?.verboseTrace),
       dryRun: Boolean(arg?.dryRun),
+      // The desktop's own window: a person pressed Run now.
+      requestedBy: { by: "person" },
     });
   });
 
@@ -7645,7 +7647,7 @@ export function registerIpc({
     const ctx = ensureAutomationContext();
     const mode = arg?.mode === "live" ? "live" : "safe";
     try {
-      const run = await ctx.automationService.runTest(arg);
+      const run = await ctx.automationService.runTest({ ...arg, requestedBy: { by: "person" } });
       captureAutomationTestAnalytics({ analytics: productAnalyticsService, surface: "desktop", mode, outcome: "completed" });
       return run;
     } catch (error) {

@@ -235,7 +235,14 @@ import { createMuseQuotaStore, type MuseQuotaStore } from "./museLiveQuota";
 import { createAntigravityQuotaReader } from "./antigravityLiveQuota";
 import { PROVIDER_DISPLAY_NAME } from "../../../shared/providers";
 import { localDayKey, localDayOffset, localDayStart } from "./localDay";
-import { buildTurnUsageLedgerSummary, repriceTurnForUserPrices, turnUsageSummarySinceMs, type TurnUsageLedger } from "./turnUsageLedger";
+import {
+  buildTurnUsageLedgerSummary,
+  repriceTurnForUserPrices,
+  turnUsageSummarySinceMs,
+  type TurnUsageLedger,
+  type TurnUsageSessionDirectoryReader,
+} from "./turnUsageLedger";
+import { buildDeeplink } from "../../../shared/deeplinks";
 import type { ModelCatalogArgs, ModelRouterService, RouterPreviewArgs, RouterRoutesArgs } from "../router/modelRouterService";
 import { usageAccountId, usageAccountIdForInstance } from "./usageAccountId";
 import {
@@ -4512,6 +4519,12 @@ type UsageTrackingDependencies = UsageLedgerScannerOverrides & {
    */
   turnUsageLedger?: TurnUsageLedger | null;
   /**
+   * Every project this computer lists and their chats' titles
+   * (`turnUsageSessionDirectory.ts`), so the top chats name another
+   * project's chat. Omitted = only the calling project's chats get titles.
+   */
+  turnUsageSessionDirectory?: TurnUsageSessionDirectoryReader | null;
+  /**
    * The machine-wide model router (shadow mode). When present, the router
    * actions read it: `getModelRoutes`, `previewModelRoute`,
    * `getRouterShadowSummary`, `getRouterEfficiency`, `refreshModelRegistry`.
@@ -5947,7 +5960,9 @@ export function createUsageTrackingService({
         const row = db ? safeUsageRow<{ title: string | null; lane_id: string | null }>(db, "select title, lane_id from terminal_sessions where id = ?", [sessionId]) : null;
         return row ? { title: row.title ?? null, laneId: row.lane_id ?? null } : null;
       },
+      directory: dependencies?.turnUsageSessionDirectory ?? null,
     });
+    if (summary.available && summary.groupBy === "session") summary.rows = withTurnUsageLinks(summary.rows);
     if (!summary.available || args.accountId?.trim()) return summary;
     try {
       const machines = turnUsageMachineShares(turnUsageSummarySinceMs(args, nowMs), args.provider ?? null, nowMs);
@@ -5957,6 +5972,39 @@ export function createUsageTrackingService({
       logger.warn("usage.turn_summary.machines_failed", { error: getErrorMessage(error) });
       return summary;
     }
+  }
+
+  /**
+   * The link each grouped chat opens at: a scout's own page, else the chat in
+   * its project on this computer (an owned session link, so another window
+   * or the phone opens it in the right project). Null when nothing reaches
+   * it: a project no longer listed, or an unknown scout.
+   */
+  function withTurnUsageLinks(rows: AdeTurnUsageLedgerSummary["rows"]): AdeTurnUsageLedgerSummary["rows"] {
+    let machineKey: string | null = null;
+    try {
+      machineKey = readLocalMachineIdentity()?.machineKey?.trim() || null;
+    } catch {
+      machineKey = null;
+    }
+    return rows.map((row) => {
+      let link: string | null = null;
+      try {
+        if (row.botId && (row.role === "scout" || row.projectKind === "scouts")) {
+          link = buildDeeplink({ kind: "bot", botId: row.botId });
+        } else if (row.sessionId && row.projectKind === "project" && row.projectId && machineKey) {
+          link = buildDeeplink({
+            kind: "session",
+            sessionId: row.sessionId,
+            ...(row.laneId ? { laneId: row.laneId } : {}),
+            ownership: { accountMachineKey: machineKey, projectId: row.projectId },
+          });
+        }
+      } catch {
+        link = null;
+      }
+      return { ...row, link };
+    });
   }
 
   /**

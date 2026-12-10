@@ -258,6 +258,8 @@ describe("groups", () => {
       row({ surface: "automation", apiEquivalentUsd: 0.1 }),
       row({ parentSessionId: "parent", apiEquivalentUsd: 0.1 }),
       row({ account: { provider: "claude", kind: "subscription", routedAway: "cloud", upstream: "anthropic" }, apiEquivalentUsd: 0.1 }),
+      // A helper side call is not in the research contract: no turn, group or dollar.
+      row({ helperTask: "session_title", apiEquivalentUsd: 9, inputTokens: 999 }),
     ]));
 
     expect(report.totals).toEqual({ turns: 8, apiEquivalentUsd: 5.05, providerCostUsd: 2, listPriceCostUsd: 0.4 });

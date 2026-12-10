@@ -82,7 +82,8 @@ function emptyTotals(): AdeUsageCostBreakdownTotals {
 }
 
 function addRow(target: AdeUsageCostBreakdownTotals, row: AdeTurnUsageRecord): void {
-  target.turns += 1;
+  // A helper side call (`helperTask`) is real spend but not a turn.
+  if (!row.helperTask) target.turns += 1;
   target.totalTokens += rowTokens(row);
   target.costUsd += rowValueUsd(row);
   target.billedUsd += rowBilledUsd(row);
