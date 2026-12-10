@@ -19,6 +19,7 @@ import {
 } from "./marketingAnalytics";
 import {
   marketingReplayConfig,
+  notifyMarketingReplaySettled,
   setActiveMarketingReplaySessionId,
 } from "./marketingAnalyticsBrowser";
 
@@ -223,6 +224,7 @@ export function syncMarketingReplay(): void {
   const config = marketingReplayConfig();
   if (!config) {
     stop();
+    notifyMarketingReplaySettled();
     return;
   }
   if (!client) {
@@ -231,6 +233,7 @@ export function syncMarketingReplay(): void {
         .catch(() => undefined)
         .finally(() => {
           loading = null;
+          notifyMarketingReplaySettled();
         });
     }
     return;

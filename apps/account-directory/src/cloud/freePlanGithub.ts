@@ -203,32 +203,91 @@ type ClerkGithubResolution =
   | { kind: "none" }
   | { kind: "unavailable" };
 
+const CLERK_FOUND_TTL_MS = 30_000;
+const CLERK_NONE_TTL_MS = 15_000;
+const CLERK_CACHE_MAX_ENTRIES = 500;
+
+type ClerkCacheEntry = {
+  result: Exclude<ClerkGithubResolution, { kind: "unavailable" }>;
+  expiresAt: number;
+};
+
+/** Reuses one Clerk lookup across `settle`, `freePlanGithubOf`, and `freeModelsLockOf` in the same request. */
+const requestClerkGithubCache = new WeakMap<AccountRow, ClerkGithubResolution>();
+/** Short per-isolate refresh window scoped to each D1 handle so repeated polls on held accounts don't hammer Clerk. */
+const isolateClerkGithubCache = new WeakMap<D1Database, Map<string, ClerkCacheEntry>>();
+
+function clerkCacheFor(db: D1Database): Map<string, ClerkCacheEntry> {
+  let cache = isolateClerkGithubCache.get(db);
+  if (!cache) {
+    cache = new Map();
+    isolateClerkGithubCache.set(db, cache);
+  }
+  return cache;
+}
+
 /**
  * Checks Clerk's Backend API for a verified `oauth_github` external account
  * when this account has no active GitHub App grant yet. Never reads or stores
- * Clerk's OAuth token.
+ * Clerk's OAuth token. Reuses the result within the same request and across a
+ * short refresh window for accounts that remain on hold.
  */
-async function resolveClerkGithub(env: CloudEnv, userId: string, reportFailures: boolean): Promise<ClerkGithubResolution> {
+async function resolveClerkGithub(
+  env: CloudEnv,
+  account: AccountRow,
+  now: number,
+  reportFailures: boolean,
+): Promise<ClerkGithubResolution> {
+  const fromRequest = requestClerkGithubCache.get(account);
+  if (fromRequest) return fromRequest;
+
+  const secretKey = env.CLERK_SECRET_KEY?.trim();
+  if (!secretKey) return { kind: "none" };
+
+  const cache = clerkCacheFor(env.DB);
+  const cacheKey = account.user_id;
+  const cached = cache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    requestClerkGithubCache.set(account, cached.result);
+    return cached.result;
+  }
+
+  let resolution: ClerkGithubResolution;
   try {
-    const lookup = await lookupClerkUser(env, userId);
+    const lookup = await lookupClerkUser(env, account.user_id);
     if (lookup.kind === "found") {
-      return lookup.user.githubAccount ? { kind: "found", github: lookup.user.githubAccount } : { kind: "none" };
+      resolution = lookup.user.githubAccount ? { kind: "found", github: lookup.user.githubAccount } : { kind: "none" };
+    } else if (lookup.kind === "not_configured" || lookup.kind === "missing") {
+      resolution = { kind: "none" };
+    } else {
+      if (reportFailures) {
+        reportCloudFailure("cloud.free_plan.clerk_lookup_failed", { userId: account.user_id, reason: "unavailable" }, "cloud-free-plan");
+      }
+      resolution = { kind: "unavailable" };
     }
-    if (lookup.kind === "not_configured" || lookup.kind === "missing") return { kind: "none" };
-    if (reportFailures) {
-      reportCloudFailure("cloud.free_plan.clerk_lookup_failed", { userId, reason: "unavailable" }, "cloud-free-plan");
-    }
-    return { kind: "unavailable" };
   } catch (error) {
     if (reportFailures) {
       reportCloudFailure(
         "cloud.free_plan.clerk_lookup_failed",
-        { userId, message: error instanceof Error ? error.message : "unknown" },
+        { userId: account.user_id, message: error instanceof Error ? error.message : "unknown" },
         "cloud-free-plan",
       );
     }
-    return { kind: "unavailable" };
+    resolution = { kind: "unavailable" };
   }
+
+  requestClerkGithubCache.set(account, resolution);
+  if (resolution.kind !== "unavailable") {
+    if (cache.size >= CLERK_CACHE_MAX_ENTRIES) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) cache.delete(oldestKey);
+    }
+    cache.set(cacheKey, {
+      result: resolution,
+      expiresAt: now + (resolution.kind === "found" ? CLERK_FOUND_TTL_MS : CLERK_NONE_TTL_MS),
+    });
+  }
+  return resolution;
 }
 
 async function recordGithubAgeFailure(
@@ -283,6 +342,11 @@ async function fetchGithubAge(env: CloudEnv, userId: string, facts: Facts, now: 
  * Reads a Clerk-verified GitHub account's public profile (`GET /user/{id}`) to
  * verify its numeric id and persist `created_at` when no GitHub App grant token
  * exists yet. Never uses a Clerk OAuth token.
+ *
+ * On a 404 (deleted account, or an Enterprise Managed User whose profile is
+ * hidden from unauthenticated lookups), records retry backoff so repeated
+ * account reads don't hammer GitHub and returns `"not_found"` so the user gets
+ * the Connect GitHub path (which calls authenticated `GET /user`).
  */
 async function fetchPublicGithubAge(
   env: CloudEnv,
@@ -290,9 +354,14 @@ async function fetchPublicGithubAge(
   githubUserId: number,
   nextCheckAt: number | null,
   previousFailures: number | null,
+  currentHold: string | null,
   now: number,
-): Promise<number | null | "disconnected"> {
-  if (nextCheckAt != null && nextCheckAt > now) return null;
+): Promise<number | null | "not_found"> {
+  if (nextCheckAt != null && nextCheckAt > now) {
+    // Keep a prior `no_github` hold (e.g. hidden EMU profile / 404) instead of
+    // oscillating back to `github_checking` while backoff suppresses retries.
+    return currentHold === "no_github" ? "not_found" : null;
+  }
   const runtime = await githubAppRuntime(env as unknown as GithubAppEnv);
   if (!runtime) return null;
   const read = await readPublicGithubUser(runtime.config, githubUserId);
@@ -301,7 +370,10 @@ async function fetchPublicGithubAge(
     logCloud("cloud.free_plan.github_age_read", { userId, source: "clerk_public" });
     return read.user.createdAt;
   }
-  if (!read.ok && read.kind === "not_found") return "disconnected";
+  if (!read.ok && read.kind === "not_found") {
+    await recordGithubAgeFailure(env, userId, githubUserId, previousFailures, "not_found", now);
+    return "not_found";
+  }
   const failure = read.ok ? (read.user.id !== githubUserId ? "other_user" : "no_created_at") : read.kind;
   await recordGithubAgeFailure(env, userId, githubUserId, previousFailures, failure, now);
   return null;
@@ -409,8 +481,18 @@ async function settle(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<boo
   if (facts.blocked_github_id != null) return handleBlockedGithub(env, account, facts.blocked_github_id, ctx);
   if (facts.own != null) return applyHold(env, account, null, ctx);
   if (account.free_github_exempt === 1) {
-    // Grandfathered: keeps its hours, and claims its GitHub account when free, so it can't feed a new free plan.
-    if (facts.github_user_id != null && facts.holder == null) await claimGithub(env, account, facts.github_user_id, ctx);
+    // Grandfathered: keeps its hours, and claims its GitHub account when free (App grant or Clerk verified),
+    // so that GitHub identity can't feed a second free plan on another account.
+    if (facts.github_user_id != null) {
+      if (facts.holder == null) await claimGithub(env, account, facts.github_user_id, ctx);
+    } else {
+      const clerk = await resolveClerkGithub(env, account, ctx.now, false);
+      if (clerk.kind === "found") {
+        const idFacts = await readGithubIdFacts(env.DB, clerk.github.id);
+        if (idFacts.blocked_github_id != null) return handleBlockedGithub(env, account, idFacts.blocked_github_id, ctx);
+        if (idFacts.holder == null) await claimGithub(env, account, clerk.github.id, ctx);
+      }
+    }
     return applyHold(env, account, null, ctx);
   }
   if (facts.grant_state === "active" && facts.github_user_id != null) {
@@ -430,29 +512,37 @@ async function settle(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<boo
   }
   // Identity and repo access are separate: when there is no active GitHub App grant yet,
   // a verified `oauth_github` external account in Clerk still satisfies the free-plan identity rule.
-  const clerk = await resolveClerkGithub(env, account.user_id, true);
+  const clerk = await resolveClerkGithub(env, account, ctx.now, true);
   if (clerk.kind === "unavailable") return holdUnsettled(env, account, ctx);
   if (clerk.kind === "none") return applyHold(env, account, "no_github", ctx);
   const idFacts = await readGithubIdFacts(env.DB, clerk.github.id);
   if (idFacts.blocked_github_id != null) return handleBlockedGithub(env, account, idFacts.blocked_github_id, ctx);
   if (idFacts.holder != null && idFacts.holder !== account.user_id) return applyHold(env, account, "github_used", ctx);
-  let createdAt: number | null | "disconnected" = idFacts.github_created_at;
+  let createdAt: number | null | "not_found" = idFacts.github_created_at;
   if (createdAt == null) {
-    createdAt = await fetchPublicGithubAge(env, account.user_id, clerk.github.id, idFacts.next_check_at, idFacts.failures, ctx.now);
+    createdAt = await fetchPublicGithubAge(
+      env,
+      account.user_id,
+      clerk.github.id,
+      idFacts.next_check_at,
+      idFacts.failures,
+      account.free_github_hold,
+      ctx.now,
+    );
   }
-  if (createdAt === "disconnected") return applyHold(env, account, "no_github", ctx);
+  if (createdAt === "not_found") return applyHold(env, account, "no_github", ctx);
   if (createdAt == null) return applyHold(env, account, "github_checking", ctx);
   if (ctx.now - createdAt < CLOUD_FREE_GITHUB_MIN_AGE_MS && !cardOnFile(account)) return applyHold(env, account, "github_too_new", ctx);
   if (!(await claimGithub(env, account, clerk.github.id, ctx))) return applyHold(env, account, "github_used", ctx);
   return applyHold(env, account, null, ctx);
 }
 
-async function readHoldDetails(env: CloudEnv, userId: string): Promise<{ github_created_at: number | null; github_login: string | null }> {
-  const facts = await readFacts(env, userId);
+async function readHoldDetails(env: CloudEnv, account: AccountRow): Promise<{ github_created_at: number | null; github_login: string | null }> {
+  const facts = await readFacts(env, account.user_id);
   if (facts.grant_state === "active" && facts.github_user_id != null) {
     return { github_created_at: facts.github_created_at, github_login: facts.github_login };
   }
-  const clerk = await resolveClerkGithub(env, userId, false);
+  const clerk = await resolveClerkGithub(env, account, Date.now(), false);
   if (clerk.kind === "found") {
     const age = await env.DB.prepare("select github_created_at from github_account_ages where github_user_id = ?")
       .bind(clerk.github.id)
@@ -473,7 +563,7 @@ export async function freePlanGithubOf(env: CloudEnv, account: AccountRow): Prom
     return { state: "ok", oldEnoughAt: null, canUnlockWithCard: false, githubLogin: null, sentence: null };
   }
   const state = STATE_OF[hold];
-  const facts = state === "too_new" || state === "used" ? await readHoldDetails(env, account.user_id) : null;
+  const facts = state === "too_new" || state === "used" ? await readHoldDetails(env, account) : null;
   const oldEnoughAt = state === "too_new" && facts?.github_created_at != null ? facts.github_created_at + CLOUD_FREE_GITHUB_MIN_AGE_MS : null;
   return {
     state,
@@ -533,7 +623,7 @@ export async function freeModelsLockOf(env: CloudEnv, account: AccountRow): Prom
   const hold = freeModelsHoldOf(account);
   if (!hold) return undefined;
   const reason = STATE_OF[hold];
-  const facts = reason === "too_new" || reason === "used" ? await readHoldDetails(env, account.user_id) : null;
+  const facts = reason === "too_new" || reason === "used" ? await readHoldDetails(env, account) : null;
   const oldEnoughAt = reason === "too_new" && facts?.github_created_at != null ? facts.github_created_at + CLOUD_FREE_GITHUB_MIN_AGE_MS : null;
   return {
     reason,

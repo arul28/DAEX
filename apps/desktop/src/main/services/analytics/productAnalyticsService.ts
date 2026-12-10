@@ -716,6 +716,7 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
   let state = createInitialState(now());
   let client: ProductAnalyticsClient | null = null;
   let activeReplaySessionId: string | null = null;
+  let activeReplayDistinctId: string | null = null;
   let ingressTimestamps: number[] = [];
   let pendingIngressDrops = 0;
   const optOutMarkerPath = `${args.stateFilePath}.disabled`;
@@ -753,6 +754,7 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
     volatileOptOut = true;
     optOutCanRecoverFromPersistedOptIn ||= canRecoverFromPersistedOptIn;
     activeReplaySessionId = null;
+    activeReplayDistinctId = null;
     state = { ...state, enabled: false, enabledSinceMs: null };
     const current = client;
     client = null;
@@ -951,7 +953,10 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
       // identify is then suppressed by a quota or transport failure, later
       // events remain anonymous instead of leaking into the prior account.
       if (state.identifiedUserHash && !sameAccount) {
-        activeReplaySessionId = null;
+        if (activeReplayDistinctId !== userHash) {
+          activeReplaySessionId = null;
+          activeReplayDistinctId = null;
+        }
         state.anonymousId = `ade_${randomBytes(16).toString("hex")}`;
         state.identifiedUserHash = null;
         writeState(args.stateFilePath, state);
@@ -1042,6 +1047,7 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
 
   const resetAccountIdentity = (): boolean => {
     activeReplaySessionId = null;
+    activeReplayDistinctId = null;
     if (!fs.existsSync(args.stateFilePath)) return false;
     let release: (() => void) | null = null;
     try {
@@ -1452,13 +1458,17 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
   const setReplaySessionId = (sessionId: string | null): void => {
     if (sessionId == null || !effective()) {
       activeReplaySessionId = null;
+      activeReplayDistinctId = null;
       return;
     }
-    activeReplaySessionId = normalizeReplaySessionId(sessionId);
+    const normalized = normalizeReplaySessionId(sessionId);
+    activeReplaySessionId = normalized;
+    activeReplayDistinctId = normalized ? (state.identifiedUserHash ?? state.anonymousId) : null;
   };
 
   const shutdown = async (): Promise<void> => {
     activeReplaySessionId = null;
+    activeReplayDistinctId = null;
     stopOptOutWatcher();
     const current = client;
     client = null;

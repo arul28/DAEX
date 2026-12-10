@@ -3237,11 +3237,13 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     seedAccount(harness, OWNER);
     seedAccount(harness, OTHER);
     const clerkUsers = new Map<string, () => Response>();
+    let clerkCalls = 0;
     const publicGithubCalls: Array<{ url: string; auth: string | null; ua: string | null; accept: string | null }> = [];
     const inner = globalThis.fetch;
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input instanceof Request ? input.url : input);
       if (url.startsWith("https://api.clerk.com/v1/users/")) {
+        clerkCalls += 1;
         const userId = decodeURIComponent(url.slice("https://api.clerk.com/v1/users/".length));
         const handler = clerkUsers.get(userId);
         return handler ? handler() : new Response("{}", { status: 404 });
@@ -3267,8 +3269,12 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     }), { status: 200 }));
     expect([(await stateOf(OWNER)).freePlan?.github?.state, included(OWNER), githubClaims()]).toEqual(["no_github", 0, []]);
     expect(publicGithubCalls).toHaveLength(0);
+    expect(clerkCalls).toBe(1);
 
-    // 2. Verified oauth_github account younger than 30 days -> too_new with accurate oldEnoughAt & githubLogin, no Clerk token sent to GitHub.
+    // 2. Verified oauth_github account younger than 30 days -> too_new with accurate oldEnoughAt & githubLogin,
+    // no Clerk token sent to GitHub, and one Clerk call reused across settle + freePlanGithubOf + freeModelsLockOf + immediate re-read.
+    clock += 31_000;
+    clerkCalls = 0;
     clerkUsers.set(OWNER, () => new Response(JSON.stringify({
       id: OWNER,
       external_accounts: [{ provider: "oauth_github", provider_user_id: "502", username: "young-gh", verification: { status: "verified" } }],
@@ -3277,6 +3283,9 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     const tooNew = await stateOf(OWNER);
     expect(tooNew.freePlan?.github).toMatchObject({ state: "too_new", canUnlockWithCard: true, oldEnoughAt: clock + 20 * DAY, githubLogin: "young-gh" });
     expect(included(OWNER)).toBe(0);
+    expect(clerkCalls).toBe(1);
+    expect((await stateOf(OWNER)).freePlan?.github?.state).toBe("too_new");
+    expect(clerkCalls).toBe(1);
     expect(publicGithubCalls).toEqual([{
       url: `${GH_API}/user/502`,
       auth: null,
@@ -3285,6 +3294,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     }]);
 
     // 3. Verified oauth_github account >= 30 days old unlocks free plan, persists age, and claims github_user_id.
+    clock += 31_000;
     clerkUsers.set(OWNER, () => new Response(JSON.stringify({
       id: OWNER,
       external_accounts: [{ provider: "oauth_github", provider_user_id: "503", username: "veteran-gh", verification: { status: "verified" } }],
@@ -3301,12 +3311,26 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     }), { status: 200 }));
     expect([(await stateOf(OTHER)).freePlan?.github?.state, included(OTHER)]).toEqual(["used", 0]);
 
-    // 5. Transient Clerk outage fails closed (checking, 0 hours) for a new account.
+    // 5. Transient Clerk outage fails closed (checking, 0 hours) for a new account, and is not cached.
     seedAccount(harness, NEWCOMER);
     clerkUsers.set(NEWCOMER, () => new Response("down", { status: 503 }));
     expect([(await stateOf(NEWCOMER)).freePlan?.github?.state, included(NEWCOMER)]).toEqual(["checking", 0]);
 
-    // 6. Blocked GitHub id via Clerk is refused as used and alerts owner once.
+    // 6. Hidden/404 GitHub profile (e.g. EMU) records backoff, holds no_github without hammering GitHub or oscillating.
+    const callsBefore404 = publicGithubCalls.length;
+    clerkUsers.set(NEWCOMER, () => new Response(JSON.stringify({
+      id: NEWCOMER,
+      external_accounts: [{ provider: "oauth_github", provider_user_id: "505", username: "emu-gh", verification: { status: "verified" } }],
+    }), { status: 200 }));
+    githubUser.push(() => new Response("{}", { status: 404 }));
+    expect([(await stateOf(NEWCOMER)).freePlan?.github?.state, included(NEWCOMER)]).toEqual(["no_github", 0]);
+    expect(publicGithubCalls.length).toBe(callsBefore404 + 1);
+    clock += 5_000;
+    expect((await stateOf(NEWCOMER)).freePlan?.github?.state).toBe("no_github");
+    expect(publicGithubCalls.length).toBe(callsBefore404 + 1);
+
+    // 7. Blocked GitHub id via Clerk is refused as used and alerts owner once.
+    clock += 31_000;
     harness.insert("cloud_blocks", { user_id: "user_bad", github_user_id: 504, reason: "abuse", created_at: clock });
     clerkUsers.set(NEWCOMER, () => new Response(JSON.stringify({
       id: NEWCOMER,
@@ -3314,6 +3338,16 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     }), { status: 200 }));
     expect([(await stateOf(NEWCOMER)).freePlan?.github?.state, included(NEWCOMER)]).toEqual(["used", 0]);
     expect(providerCalls(harness, /POST https:\/\/api\.resend\.com\/emails$/).some((call) => /blocked GitHub account/.test(String(call.body?.subject)))).toBe(true);
+
+    // 8. Grandfathered exempt account with only Clerk oauth_github still claims its GitHub id so another account can't reuse it.
+    clock += 31_000;
+    harness.exec("update cloud_accounts set free_github_exempt = 1 where user_id = ?", OTHER);
+    clerkUsers.set(OTHER, () => new Response(JSON.stringify({
+      id: OTHER,
+      external_accounts: [{ provider: "oauth_github", provider_user_id: "506", username: "exempt-gh", verification: { status: "verified" } }],
+    }), { status: 200 }));
+    expect([(await stateOf(OTHER)).freePlan?.github?.state, included(OTHER)]).toEqual(["ok", 50_000]);
+    expect(githubClaims()).toContainEqual({ github_user_id: 506, user_id: OTHER });
   });
 
   /** Stripe's signed webhook, as the billing tests send it. */

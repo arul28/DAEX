@@ -372,7 +372,7 @@ function stopRecording(): void {
   }
 }
 
-function resumeRecording(current: ReplayClient, distinctId: string): void {
+function resumeRecording(current: ReplayClient, distinctId: string, forcePublish = false): void {
   if (current.distinctId !== distinctId) {
     // Signed in or out: a new recording under the new id, never a
     // continuation of the old one.
@@ -389,7 +389,7 @@ function resumeRecording(current: ReplayClient, distinctId: string): void {
     noteSessionReplayActive(true);
     current.instance.startSessionRecording();
   }
-  publishReplaySessionId(getActiveReplaySessionId(), wasStopped);
+  publishReplaySessionId(getActiveReplaySessionId(), wasStopped || forcePublish);
   setRechecking(true);
 }
 
@@ -523,7 +523,9 @@ async function createClient(config: ProductAnalyticsReplayConfig, endpointKey: s
   setRechecking(true);
 }
 
-async function syncOnce(): Promise<void> {
+let syncForcePublish = false;
+
+async function syncOnce(forcePublish: boolean): Promise<void> {
   const bridge = replayBridge();
   if (!bridge) return;
   let config: ProductAnalyticsReplayConfig | null = null;
@@ -553,11 +555,12 @@ async function syncOnce(): Promise<void> {
     stopRecording();
     return;
   }
-  resumeRecording(client, config.distinctId);
+  resumeRecording(client, config.distinctId, forcePublish);
 }
 
 /** Re-read consent and identity, starting or stopping the recording to match. */
-export function syncSessionReplay(): Promise<void> {
+export function syncSessionReplay(forcePublish = false): Promise<void> {
+  if (forcePublish) syncForcePublish = true;
   if (syncing) {
     syncAgain = true;
     return syncing;
@@ -566,7 +569,9 @@ export function syncSessionReplay(): Promise<void> {
     try {
       do {
         syncAgain = false;
-        await syncOnce();
+        const shouldForce = syncForcePublish;
+        syncForcePublish = false;
+        await syncOnce(shouldForce);
       } while (syncAgain);
     } finally {
       syncing = null;
@@ -583,17 +588,17 @@ export function syncSessionReplay(): Promise<void> {
 export function startSessionReplay(): void {
   if (started || !replayBridge()) return;
   started = true;
-  window.addEventListener("focus", () => void syncSessionReplay());
+  window.addEventListener("focus", () => void syncSessionReplay(true));
   window.addEventListener("pagehide", stopRecording);
   if (isWebClientMode()) {
-    onWebClientAnalyticsStateChange(() => void syncSessionReplay());
+    onWebClientAnalyticsStateChange(() => void syncSessionReplay(true));
     window.addEventListener("storage", (event) => {
-      if (event.key === "ade:web-product-analytics-enabled") void syncSessionReplay();
+      if (event.key === "ade:web-product-analytics-enabled") void syncSessionReplay(true);
     });
   } else {
     // Sign-in, sign-out and an account switch change the distinct id; switch
     // the recording now rather than at the next focus or 60-second check.
-    subscribeAccountStatus(() => void syncSessionReplay());
+    subscribeAccountStatus(() => void syncSessionReplay(true));
   }
   void syncSessionReplay();
 }
