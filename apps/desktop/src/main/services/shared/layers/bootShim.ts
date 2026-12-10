@@ -1,7 +1,9 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import Module from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 
 import {
@@ -179,9 +181,64 @@ type NodeModuleInternals = {
   _findPath?: (request: string, paths: string[], isMain: boolean) => string | false;
   isBuiltin?: (specifier: string) => boolean;
   builtinModules?: string[];
+  registerHooks?: (hooks: {
+    resolve?: (
+      specifier: string,
+      context: { parentURL?: string },
+      nextResolve: (specifier: string, context?: { parentURL?: string }) => unknown,
+    ) => unknown;
+  }) => { deregister?: () => void };
 };
 
 const moduleInternals = Module as unknown as NodeModuleInternals;
+const LAYER_VM_SENTINEL = "__daex_verified_layer__";
+const dynamicImportLockedPathsByToken = new Map<string, readonly string[]>();
+let dynamicImportHookInstalled = false;
+
+function ensureLockedDynamicImportHook(): void {
+  if (dynamicImportHookInstalled) return;
+  if (typeof moduleInternals.registerHooks !== "function") return;
+  dynamicImportHookInstalled = true;
+  moduleInternals.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const parentUrl = context?.parentURL;
+      if (!parentUrl || !parentUrl.includes(`/${LAYER_VM_SENTINEL}/`)) {
+        return nextResolve(specifier, context);
+      }
+      const marker = `/${LAYER_VM_SENTINEL}/`;
+      const markerIdx = parentUrl.indexOf(marker);
+      const afterMarker = parentUrl.slice(markerIdx + marker.length);
+      const token = afterMarker.split("/")[0] ?? "";
+      const lockedPaths = dynamicImportLockedPathsByToken.get(token);
+      if (!lockedPaths) {
+        return nextResolve(specifier, context);
+      }
+      if (specifier === "electron" || isNodeBuiltinSpecifier(specifier)) {
+        return nextResolve(specifier, context);
+      }
+      if (specifier.startsWith("./") || specifier.startsWith("../") || specifier === "." || specifier === "..") {
+        const err = new Error(`Refused relative dynamic import outside VerifiedLayerReader: '${specifier}'`) as NodeJS.ErrnoException;
+        err.code = "ERR_MODULE_NOT_FOUND";
+        throw err;
+      }
+      if (path.isAbsolute(specifier) || /^[A-Za-z]:[\\/]/.test(specifier)) {
+        if (isPathInsideAllowedRoots(specifier, lockedPaths)) {
+          return { url: pathToFileURL(specifier).href, shortCircuit: true };
+        }
+        const err = new Error(`Refused absolute dynamic import outside locked shell node_modules: '${specifier}'`) as NodeJS.ErrnoException;
+        err.code = "ERR_MODULE_NOT_FOUND";
+        throw err;
+      }
+      const resolvedExternal = resolveLockedExternalModule(specifier, lockedPaths);
+      if (!resolvedExternal) {
+        const err = new Error(`Cannot dynamically import '${specifier}' within locked shell node_modules`) as NodeJS.ErrnoException;
+        err.code = "ERR_MODULE_NOT_FOUND";
+        throw err;
+      }
+      return { url: pathToFileURL(resolvedExternal).href, shortCircuit: true };
+    },
+  });
+}
 
 function isNodeBuiltinSpecifier(specifier: string): boolean {
   if (specifier.startsWith("node:")) return true;
@@ -303,6 +360,9 @@ export function loadVerifiedModuleFromReader(options: LoadVerifiedModuleOptions)
   const virtualBase = options.virtualBaseDir ?? options.reader.dir;
   const hostRequire = options.hostRequire ?? Module.createRequire(path.join(virtualBase, "__daex_host__.cjs"));
   const moduleCache = new Map<string, NodeModule>();
+  const layerToken = crypto.randomBytes(8).toString("hex");
+  dynamicImportLockedPathsByToken.set(layerToken, lockedPaths);
+  ensureLockedDynamicImportHook();
 
   const loadRel = (relPath: string, parentModule: NodeModule | undefined): NodeModule => {
     const safeRel = normalizeSafeLayerRelativePath(relPath);
@@ -406,13 +466,29 @@ export function loadVerifiedModuleFromReader(options: LoadVerifiedModuleOptions)
     // exact `lockedRequire` directly — `Module.prototype._compile` constructs a
     // fresh `makeRequireFunction(mod)` whose `require.resolve` bypasses
     // `mod.require.resolve` and hits the filesystem directly.
+    // Anchor the VM script filename under a virtual sentinel path paired with
+    // `USE_MAIN_CONTEXT_DEFAULT_LOADER` + our scoped `Module.registerHooks`
+    // resolver so dynamic `import("node:stream")` and shell-locked packages work
+    // without `--experimental-vm-modules` while planted `~/node_modules` or
+    // `<layerDir>/node_modules` packages are strictly refused.
     const wrappedSource = Module.wrap(stripShebangAndBom(verifiedBuf.toString("utf8")));
+    const vmRoot = path.parse(lockedPaths[0] ?? virtualBase).root;
+    const vmCompileFilename = path.join(vmRoot, LAYER_VM_SENTINEL, layerToken, ...safeRel.split("/"));
+    const defaultLoader = (vm as unknown as { constants?: { USE_MAIN_CONTEXT_DEFAULT_LOADER?: unknown } })
+      .constants?.USE_MAIN_CONTEXT_DEFAULT_LOADER;
     try {
-      const compiledWrapper = vm.runInThisContext(wrappedSource, {
-        filename: virtualFilename,
+      const vmOptions: Record<string, unknown> = {
+        filename: vmCompileFilename,
         lineOffset: 0,
         displayErrors: true,
-      }) as (
+      };
+      if (defaultLoader !== undefined) {
+        vmOptions.importModuleDynamically = defaultLoader;
+      }
+      const compiledWrapper = vm.runInThisContext(
+        wrappedSource,
+        vmOptions as vm.RunningScriptOptions,
+      ) as (
         exports: unknown,
         require: NodeRequire,
         module: NodeModule,

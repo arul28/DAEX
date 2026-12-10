@@ -117,6 +117,13 @@ export function runEntry(
           virtualBaseDir: resolved.dir,
           hostRequire: options.hostRequire,
         });
+        // Ratchet floor / newestAcceptedMinSeq once the verified entry compiles
+        // cleanly (idempotent no-op write when already up to date).
+        try {
+          store.markHealthy(resolved.layerId, resolved.manifest.seq, resolved.manifest.minSeq);
+        } catch {
+          // Best-effort floor ratchet (e.g. read-only filesystem).
+        }
         return {
           kind: "layer",
           layerId: resolved.layerId,
