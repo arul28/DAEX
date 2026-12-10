@@ -75,6 +75,24 @@ export type OpenCodeConsoleAccount = {
   email: string | null;
 };
 
+/**
+ * The opencode.ai login from an OpenCode 2.0 store's `credential` table.
+ *
+ * 2.0 moved logins there and leaves `account` without the session token the
+ * console meters need, so a sign-in made from ADE's own OpenCode panel reads
+ * back as "no account" through `readOpenCodeConsoleAccountFromDisk`. The row
+ * is the one `readOpenCodeLaunchSecret` already trusts for a launch: an oauth
+ * login keeps the token in `access` (with `expires`, epoch ms), a pasted key in
+ * `key`, and the workspace in `metadata.orgID`.
+ */
+export type OpenCodeStoreLogin = {
+  /** `key` is a pasted OpenCode Zen key: it reads the Zen meters, not the console. */
+  kind: "oauth" | "key";
+  token: string;
+  orgId: string | null;
+  email: string | null;
+};
+
 export type ExtraQuotaIo = {
   nowMs?: number;
   env?: NodeJS.ProcessEnv;
@@ -87,6 +105,7 @@ export type ExtraQuotaIo = {
   readFactoryApiKey?: () => string | null;
   readCursorApiKey?: () => string | null;
   readOpenCodeConsoleAccount?: (dbPath: string, nowMs: number) => Promise<OpenCodeConsoleAccount | null>;
+  readOpenCodeStoreLogin?: (dbPath: string, nowMs: number) => Promise<OpenCodeStoreLogin | null>;
   /** The Copilot runtime's `account.getCurrentAuth` answer; throws when the runtime cannot answer. */
   readCopilotRuntimeAuth?: (env: NodeJS.ProcessEnv, baseDirectory: string) => Promise<unknown>;
 };
@@ -102,6 +121,7 @@ type ResolvedIo = {
   readGhToken: (force: boolean) => Promise<string | null>;
   readFactoryApiKey: () => string | null;
   readOpenCodeConsoleAccount: (dbPath: string, nowMs: number) => Promise<OpenCodeConsoleAccount | null>;
+  readOpenCodeStoreLogin: (dbPath: string, nowMs: number) => Promise<OpenCodeStoreLogin | null>;
   readCursorApiKey: () => string | null;
   readCopilotRuntimeAuth: (env: NodeJS.ProcessEnv, baseDirectory: string) => Promise<unknown>;
 };
@@ -119,6 +139,7 @@ function resolveIo(io: ExtraQuotaIo = {}): ResolvedIo {
     readFactoryApiKey: io.readFactoryApiKey ?? (() => readStoredApiKey("droid")),
     readCursorApiKey: io.readCursorApiKey ?? (() => readStoredApiKey("cursor")),
     readOpenCodeConsoleAccount: io.readOpenCodeConsoleAccount ?? readOpenCodeConsoleAccountFromDisk,
+    readOpenCodeStoreLogin: io.readOpenCodeStoreLogin ?? readOpenCodeStoreLoginFromDisk,
     readCopilotRuntimeAuth: io.readCopilotRuntimeAuth ?? ((env, baseDirectory) => readCopilotCurrentAuth({ env, baseDirectory })),
   };
 }
@@ -348,6 +369,82 @@ export async function readOpenCodeConsoleAccountFromDisk(
       accessToken,
       orgId: sqliteText(state?.orgId ?? null),
       email: sqliteText(account?.email ?? null),
+    };
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Closing a read-only handle cannot lose anything.
+    }
+  }
+}
+
+/**
+ * The opencode.ai login out of an OpenCode 2.0 store's `credential` table.
+ *
+ * ADE's own OpenCode panel signs in there (`integration_id = 'opencode'`;
+ * OpenCode Go rides that same sign-in), while `auth.json` and the 1.x
+ * `account.access_token` are what older stores use. A store with neither
+ * answers null, never an error. Only the fields the request needs are
+ * selected, and the token is never logged.
+ */
+export async function readOpenCodeStoreLoginFromDisk(
+  dbPath: string,
+  nowMs: number,
+): Promise<OpenCodeStoreLogin | null> {
+  try {
+    await access(dbPath);
+  } catch {
+    return null;
+  }
+  let db: DatabaseSync | null = null;
+  try {
+    db = openReadOnlyDatabase(dbPath);
+    // A running OpenCode may hold the write lock; answer at once rather than wait.
+    db.exec("PRAGMA busy_timeout = 0");
+    const row = db.prepare(`
+      SELECT json_extract(value, '$.type') AS type,
+             json_extract(value, '$.access') AS access,
+             json_extract(value, '$.key') AS key,
+             json_extract(value, '$.expires') AS expires,
+             json_extract(value, '$.metadata.orgID') AS orgId
+        FROM credential
+       WHERE integration_id IN ('opencode', 'opencode-go')
+       ORDER BY (integration_id = 'opencode') DESC, (active = 1) DESC, time_updated DESC
+       LIMIT 1
+    `).get() as {
+      type?: unknown; access?: unknown; key?: unknown; expires?: unknown; orgId?: unknown;
+    } | undefined;
+    if (!row) return null;
+    const oauth = row.type === "oauth";
+    const token = sqliteText(oauth ? row.access : row.key);
+    if (!token) return null;
+    const expires = finiteNumberOrNull(row.expires);
+    // A past expiry is OpenCode's to refresh, not ADE's: sending it would only
+    // fail the poll and paint the chip as an error.
+    if (oauth && expires != null && expires <= nowMs + 60_000) return null;
+    // The email lives in the store's small `account` table, active row first.
+    // A 2.0 store without that table still has a usable login.
+    let email: string | null = null;
+    try {
+      const account = db.prepare(`
+        SELECT a.email AS email
+          FROM account a
+          LEFT JOIN account_state s ON s.active_account_id = a.id
+         ORDER BY (s.active_account_id IS NOT NULL) DESC, a.time_updated DESC
+         LIMIT 1
+      `).get() as { email?: unknown } | undefined;
+      email = sqliteText(account?.email ?? null);
+    } catch {
+      email = null;
+    }
+    return {
+      kind: oauth ? "oauth" : "key",
+      token,
+      orgId: sqliteText(row.orgId),
+      email,
     };
   } catch {
     return null;
@@ -745,6 +842,33 @@ export async function pollGrokQuota(
   return freshResult("grok", credits.windows, { email: bearer.email, plan: credits.plan }, "billing response had no usage percent");
 }
 
+/**
+ * OpenCode Go's console meters for one opencode.ai login. The same call
+ * whether the account came out of a 1.x `account` table or a 2.0 `credential`
+ * table, so the two paths cannot drift on resets or the no-Go-plan answer.
+ */
+async function openCodeGoMeters(
+  resolved: ResolvedIo,
+  token: string,
+  orgId: string | null,
+  email: string | null,
+): Promise<UsageProviderPollResult> {
+  const response = await fetchJson(resolved.fetchImpl, OPENCODE_CONSOLE_GO_STATUS_URL, {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/json",
+    ...(orgId ? { "x-org-id": orgId } : {}),
+  });
+  if (!response.ok) return httpFailure("opencode", response);
+  const windows = parseOpenCodeConsoleGoStatus(response.body, resolved.nowMs, email);
+  // A console account without a Go plan answers `access: null`: a signed-in
+  // machine that simply has no subscription, so no row rather than an error.
+  // A 200 that is malformed instead — no `access` key at all — is a bad
+  // response, not a sign-out, so it falls through to `freshResult` and the
+  // coordinator keeps the last unexpired windows instead of clearing them.
+  if (windows.length === 0 && asRecord(response.body)?.access === null) return notSignedIn();
+  return freshResult("opencode", windows, { email }, "usage response had no windows");
+}
+
 export async function pollOpenCodeQuota(
   _context: UsageProviderPollContext = { reason: "automatic" },
   io: ExtraQuotaIo = {},
@@ -771,25 +895,29 @@ export async function pollOpenCodeQuota(
     if (!response.ok) return httpFailure("opencode", response);
     return freshResult("opencode", parseOpenCodeGoUsage(response.body, resolved.nowMs), {}, "usage response had no windows");
   }
-  // No API key. The Go plan rides on the OpenCode CLI's own console login, so
-  // read that account out of `opencode.db` and use the console meters.
+  // OpenCode 2.0 keeps the opencode.ai login in `credential` (`account` has no
+  // token there), so a sign-in made from ADE's own panel is only visible here.
+  // A pasted Zen key reads the Zen meters; an oauth login reads the console's.
+  // It comes first: a store upgraded from 1.x keeps an older `account` token,
+  // and 2.0 refreshes the one in `credential`.
+  for (const dbPath of openCodeConsoleDbPaths(resolved)) {
+    const login = await resolved.readOpenCodeStoreLogin(dbPath, resolved.nowMs);
+    if (!login) continue;
+    if (login.kind === "oauth") {
+      return openCodeGoMeters(resolved, login.token, login.orgId, login.email);
+    }
+    const response = await fetchJson(resolved.fetchImpl, OPENCODE_USAGE_URL, {
+      Authorization: `Bearer ${login.token}`,
+      Accept: "application/json",
+    });
+    if (!response.ok) return httpFailure("opencode", response);
+    return freshResult("opencode", parseOpenCodeGoUsage(response.body, resolved.nowMs), { email: login.email }, "usage response had no windows");
+  }
+  // A 1.x store: the console login sits in `opencode.db`'s `account` table.
   for (const dbPath of openCodeConsoleDbPaths(resolved)) {
     const account = await resolved.readOpenCodeConsoleAccount(dbPath, resolved.nowMs);
     if (!account) continue;
-    const response = await fetchJson(resolved.fetchImpl, OPENCODE_CONSOLE_GO_STATUS_URL, {
-      Authorization: `Bearer ${account.accessToken}`,
-      Accept: "application/json",
-      ...(account.orgId ? { "x-org-id": account.orgId } : {}),
-    });
-    if (!response.ok) return httpFailure("opencode", response);
-    const windows = parseOpenCodeConsoleGoStatus(response.body, resolved.nowMs, account.email);
-    // A console account without a Go plan answers `access: null`: a signed-in
-    // machine that simply has no subscription, so no row rather than an error.
-    // A 200 that is malformed instead — no `access` key at all — is a bad
-    // response, not a sign-out, so it falls through to `freshResult` and the
-    // coordinator keeps the last unexpired windows instead of clearing them.
-    if (windows.length === 0 && asRecord(response.body)?.access === null) return notSignedIn();
-    return freshResult("opencode", windows, { email: account.email }, "usage response had no windows");
+    return openCodeGoMeters(resolved, account.accessToken, account.orgId, account.email);
   }
   return notSignedIn();
 }
