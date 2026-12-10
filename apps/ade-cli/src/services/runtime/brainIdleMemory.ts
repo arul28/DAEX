@@ -44,7 +44,9 @@ import { summarizeRuntimeActivity } from "./runtimeWorkSummary";
  * and every dropped piece rebuilds on its next use. Stage 2 waits while a
  * chat runs, so a running turn never pays for rebuilt caches; it checks again
  * every 15 s until it runs or a client returns. It runs at most every ten
- * minutes, apart from the first time after a window left.
+ * minutes, apart from the first time after a window left. On a DAEX Cloud
+ * computer, every release here also waits two minutes after a wake
+ * (`holdIdleReleaseAfterWake`).
  */
 
 export type IdleMemorySources = {
@@ -80,7 +82,8 @@ const IDLE_RELEASE_ENV = "ADE_BRAIN_IDLE_MEMORY_RELEASE";
  * person who woke it reconnects or their queued message comes in. Its memory
  * also comes back slowly at first: a full collection that walks the heap took
  * 17.9 s right after a wake, and the released provider process had to start
- * cold for that message. Both releases wait this long after a wake.
+ * cold for that message. Every release here (history, stage 2, unattended
+ * agents) waits this long after a wake.
  */
 const WAKE_HOLD_MS = 2 * 60_000;
 
@@ -95,13 +98,13 @@ let desktopLeftSinceIdleRelease = false;
 let wakeHoldUntilMs = 0;
 
 /** A cloud computer woke (or shows a sign of it): no idle release for {@link WAKE_HOLD_MS}. */
-export function holdIdleReleaseAfterWake(nowMs = Date.now()): void {
-  wakeHoldUntilMs = Math.max(wakeHoldUntilMs, nowMs + WAKE_HOLD_MS);
+export function holdIdleReleaseAfterWake(): void {
+  wakeHoldUntilMs = Math.max(wakeHoldUntilMs, Date.now() + WAKE_HOLD_MS);
 }
 
-/** How long a release due now waits for a wake's hold; 0 when none holds. */
+/** How long a release due now waits for a wake's hold; 0 when none holds. Never more than the hold, if the wall clock steps back. */
 function wakeHoldLeftMs(): number {
-  return Math.max(0, wakeHoldUntilMs - Date.now());
+  return Math.min(WAKE_HOLD_MS, Math.max(0, wakeHoldUntilMs - Date.now()));
 }
 
 export type UserClientKind = "desktop" | "remote";
@@ -131,8 +134,10 @@ export function noteUserClientClosed(kind: UserClientKind, sources: IdleMemorySo
   if (!sources) return;
   if (desktopClients === 0 && remoteClients === 0) setBrainLoopWatchdogDormant(true);
   latestSources = sources;
-  if (kind === "desktop" && desktopClients === 0) {
-    desktopLeftSinceIdleRelease = true;
+  if (kind === "desktop" && desktopClients === 0) desktopLeftSinceIdleRelease = true;
+  // Right after a wake the window that left is a link that died in the sleep: the
+  // held unattended and stage 2 releases give these back later if it does not return.
+  if (kind === "desktop" && desktopClients === 0 && wakeHoldLeftMs() === 0) {
     // Draft warmups exist only for an open desktop composer and hold no
     // conversation state; release them immediately when the last window leaves
     // so an app quit never leaves idle provider processes behind.
@@ -147,13 +152,7 @@ export function noteUserClientClosed(kind: UserClientKind, sources: IdleMemorySo
       }
     }
   }
-  if (kind === "desktop" && desktopClients === 0 && !historyTimer) {
-    historyTimer = setTimeout(() => {
-      historyTimer = null;
-      if (desktopClients === 0 && latestSources) releaseHistory(latestSources);
-    }, RELEASE_DELAY_MS);
-    historyTimer.unref?.();
-  }
+  if (kind === "desktop" && desktopClients === 0 && !historyTimer) scheduleHistoryRelease(RELEASE_DELAY_MS);
   if (desktopClients === 0 && remoteClients === 0 && !idleTimer) scheduleIdleRelease(RELEASE_DELAY_MS);
   if (desktopClients === 0 && remoteClients === 0 && !agentTimer) scheduleUnattendedAgentRelease(RELEASE_DELAY_MS);
 }
@@ -215,6 +214,20 @@ function scheduleUnattendedAgentRelease(delayMs: number): void {
     if (runtimes.length > 0) scheduleUnattendedAgentRelease(UNATTENDED_AGENT_RECHECK_MS);
   }, delayMs);
   agentTimer.unref?.();
+}
+
+function scheduleHistoryRelease(delayMs: number): void {
+  historyTimer = setTimeout(() => {
+    historyTimer = null;
+    if (desktopClients > 0 || !latestSources) return;
+    const holdMs = wakeHoldLeftMs();
+    if (holdMs > 0) {
+      scheduleHistoryRelease(holdMs);
+      return;
+    }
+    releaseHistory(latestSources);
+  }, delayMs);
+  historyTimer.unref?.();
 }
 
 function scheduleIdleRelease(delayMs: number): void {

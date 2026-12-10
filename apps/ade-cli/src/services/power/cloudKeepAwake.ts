@@ -470,10 +470,11 @@ export type CloudKeepAwakeOptions = {
   onWoke?: () => void;
   /**
    * The first sign of a wake, before `onWoke`: a late look or a clock drift in
-   * the idle sleep's freeze (which can be only a stall), or a gap between
-   * checks. The freeze lifts only after the server confirms, which a slow
-   * first minute awake can delay; what must wait for a wake waits from here.
-   * Never throws.
+   * the idle sleep's freeze (which can be only a stall), a gap between
+   * checks, and always just before `onWoke` (also after an idle sleep that
+   * did not happen). The freeze lifts only after the server confirms, which a
+   * slow first minute awake can delay; what must wait for a wake waits from
+   * here. Never throws.
    */
   onWakeSign?: () => void;
   /**
@@ -679,12 +680,6 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   };
 
   /**
-   * Ends the idle sleep's freeze, once: lifted, the relay link open again.
-   * `came_work`: work came before the ask, which never went out. Every other
-   * end is after the ask (refused, failed, did not sleep, woke) and counts
-   * as a wake.
-   */
-  /**
    * Someone's use while the freeze holds and the ask has not gone out: the
    * last look would cancel the sleep for it anyway, so the freeze ends now,
    * before the door that runs right after the use is noted refuses that same
@@ -694,6 +689,12 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     if (freeze && freeze.askedAt == null) endFreeze("came_work");
   };
 
+  /**
+   * Ends the idle sleep's freeze, once: lifted, the relay link open again.
+   * `came_work`: work came before the ask, which never went out. Every other
+   * end is after the ask (refused, failed, did not sleep, woke) and counts
+   * as a wake.
+   */
   const endFreeze = (why: "came_work" | "refused" | "did_not_sleep" | "woke"): void => {
     const current = freeze;
     if (!current) return;
@@ -1172,6 +1173,8 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   const tick = async (): Promise<void> => {
     if (!enabled || ticking || disposed) return;
     ticking = true;
+    // A gap is a sign of a wake now, before the awaits below, which a slow first minute awake stretches.
+    if (lastTickAt != null && now() - lastTickAt > intervalMs * SLEEP_GAP_INTERVALS) wakeSign();
     reportBoot();
     try {
       const url = readWakeUrl(paths.wakeUrl, instanceId);
@@ -1241,7 +1244,6 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       // Time spent asleep doesn't count: woken, the machine gets its full three
       // minutes. A short sleep leaves no gap, so a check after an ask counts too.
       const gapWake = lastTickAt != null && at - lastTickAt > intervalMs * SLEEP_GAP_INTERVALS;
-      if (gapWake) wakeSign();
       // While the idle sleep's freeze holds, the server said yes and the sleep
       // (on a Mac, the stop) is still coming: only a gap is a wake. It ends
       // the freeze, if its watch has not seen the wake yet.

@@ -308,15 +308,6 @@ function parseSeries(series: unknown): CloudMetricSample[] {
   return points;
 }
 
-/** A `cpu_cores` series (cores in use) as a percent of the computer's `cores`. */
-function coresAsPercent(series: unknown, cores: number): unknown {
-  if (!Array.isArray(series)) return series;
-  return series.map((point) => {
-    const value = Array.isArray(point) ? num(point[1]) : null;
-    return value == null ? point : [point[0], (value / cores) * 100];
-  });
-}
-
 /** Evenly downsample ascending points to at most `maxPoints`, preserving both ends. */
 export function downsampleSeries(
   series: unknown,
@@ -640,12 +631,10 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
       const series = body?.series && typeof body.series === "object" ? body.series as Record<string, unknown> : {};
       const limits = body?.limits && typeof body.limits === "object" ? body.limits as Record<string, unknown> : {};
       const cpuCores = num(limits.cpu_cores) ?? num(limits.cpu) ?? num(limits.vcpu);
-      // Agent 37 sends CPU as cores in use (`cpu_cores`), not a percent. Unread, the
-      // card fell back to the brain's own reading, which counts a slow wake as busy.
-      const rawCpu = series.cpu_cores !== undefined && cpuCores
-        ? coresAsPercent(series.cpu_cores, cpuCores)
-        : series.cpu_percent ?? series.cpu ?? series.cpu_usage;
-      const cpuHistory = downsampleSeries(rawCpu);
+      // Agent 37 sends CPU as cores in use (`cpu_cores`): read as a percent of the computer's cores.
+      const cpuHistory = series.cpu_cores !== undefined && cpuCores
+        ? downsampleSeries(series.cpu_cores).map((point) => ({ ...point, value: (point.value / cpuCores) * 100 }))
+        : downsampleSeries(series.cpu_percent ?? series.cpu ?? series.cpu_usage);
       const memoryHistory = downsampleSeries(series.memory_bytes);
       return {
         diskBytes: parseSeries(series.disk_bytes).at(-1) ?? null,
