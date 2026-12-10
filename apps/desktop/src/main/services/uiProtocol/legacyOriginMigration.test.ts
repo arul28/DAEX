@@ -3,9 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const { ipcHandlers, removedChannels, windowPlans } = vi.hoisted(() => ({
+const { ipcHandlers, ipcListeners, removedChannels, removedListeners, windowPlans } = vi.hoisted(() => ({
   ipcHandlers: new Map<string, (event: unknown, payload?: unknown) => unknown>(),
+  ipcListeners: new Map<string, Set<(event: unknown, payload?: unknown) => void>>(),
   removedChannels: [] as string[],
+  removedListeners: [] as string[],
   windowPlans: [] as Array<(ctx: { webContentsId: number; runId: string; mode: string; url: string }) => Promise<void>>,
 }));
 
@@ -65,6 +67,19 @@ vi.mock("electron", () => {
         ipcHandlers.delete(channel);
         removedChannels.push(channel);
       },
+      on: (channel: string, listener: (event: unknown, payload?: unknown) => void) => {
+        const set = ipcListeners.get(channel) ?? new Set();
+        set.add(listener);
+        ipcListeners.set(channel, set);
+      },
+      removeListener: (channel: string, listener: (event: unknown, payload?: unknown) => void) => {
+        const set = ipcListeners.get(channel);
+        if (set) {
+          set.delete(listener);
+          if (set.size === 0) ipcListeners.delete(channel);
+        }
+        removedListeners.push(channel);
+      },
     },
   };
 });
@@ -114,7 +129,9 @@ function seedLegacyUserData(userDataDir: string): { localStorageFile: string; id
 
 afterEach(() => {
   ipcHandlers.clear();
+  ipcListeners.clear();
   removedChannels.length = 0;
+  removedListeners.length = 0;
   windowPlans.length = 0;
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -159,6 +176,9 @@ describe("originStorageCodec", () => {
 
     expect(decoded.binarySubview).toBeInstanceOf(Uint8Array);
     expect(Array.from(decoded.binarySubview)).toEqual([10, 20, 30, 40]);
+    expect(decoded.binarySubview.byteOffset).toBe(2);
+    expect(decoded.binarySubview.byteLength).toBe(4);
+    expect(decoded.binarySubview.buffer.byteLength).toBe(7);
 
     expect(decoded.rawBuffer).toBeInstanceOf(ArrayBuffer);
     expect(Array.from(new Uint8Array(decoded.rawBuffer))).toEqual([1, 2, 3, 4, 250, 251, 252, 255]);
@@ -176,6 +196,45 @@ describe("originStorageCodec", () => {
     expect(decoded.meta.get("missing")).toBeUndefined();
     expect(Number.isNaN(decoded.meta.get("nan"))).toBe(true);
     expect(decoded.escaped).toEqual({ __daexCodecType: "user-provided-field", ok: true });
+  });
+
+  it("preserves cyclic graphs, shared references, sparse array holes, and own __proto__ properties", async () => {
+    const shared = { tag: "shared" };
+    const cyclic: Record<string, unknown> = { a: shared, b: shared };
+    cyclic.self = cyclic;
+
+    const sparse = new Array<unknown>(4);
+    sparse[1] = "mid";
+    sparse[3] = undefined;
+
+    const withProto = Object.defineProperty({}, "__proto__", {
+      value: { nested: 7 },
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+
+    const payload = { cyclic, sparse, withProto };
+    const wireCopy = JSON.parse(JSON.stringify(await encodeStructuredValue(payload)));
+    const decoded = decodeStructuredValue(wireCopy) as {
+      cyclic: Record<string, unknown>;
+      sparse: unknown[];
+      withProto: Record<string, unknown>;
+    };
+
+    expect(decoded.cyclic.self).toBe(decoded.cyclic);
+    expect(decoded.cyclic.a).toBe(decoded.cyclic.b);
+    expect((decoded.cyclic.a as { tag: string }).tag).toBe("shared");
+
+    expect(decoded.sparse.length).toBe(4);
+    expect(0 in decoded.sparse).toBe(false);
+    expect(decoded.sparse[1]).toBe("mid");
+    expect(2 in decoded.sparse).toBe(false);
+    expect(3 in decoded.sparse).toBe(true);
+    expect(decoded.sparse[3]).toBeUndefined();
+
+    expect(Object.prototype.hasOwnProperty.call(decoded.withProto, "__proto__")).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(decoded.withProto, "__proto__")?.value).toEqual({ nested: 7 });
   });
 
   it("includes every known DAEX renderer IndexedDB database name", () => {
@@ -263,13 +322,20 @@ describe("executeElectronOriginStorageTransfer", () => {
     expect(rejectedUnauthorized).toBe(true);
     expect(stats).toEqual({ localStorageKeys: 1, indexedDbDatabases: 1, indexedDbRecords: 1 });
     expect(received.plan?.localStorageEntries).toEqual([["theme", "dark"]]);
+    expect(received.plan?.databases[0]?.stores[0]).toMatchObject({
+      name: "images",
+      chunkCount: 1,
+      recordCount: 1,
+    });
     expect(receivedChunk).toHaveLength(1);
     const decoded = decodeStructuredValue(receivedChunk[0].value) as { id: string; blob: Blob };
     expect(decoded.id).toBe("user:scene-1");
     expect(Array.from(new Uint8Array(await decoded.blob.arrayBuffer()))).toEqual(Array.from(rawBlobBytes));
-    // All ephemeral IPC handlers must be unregistered immediately after transfer.
+    // All ephemeral IPC handlers and heartbeat listeners must be unregistered immediately after transfer.
     expect(ipcHandlers.size).toBe(0);
+    expect(ipcListeners.size).toBe(0);
     expect(removedChannels.length).toBe(8);
+    expect(removedListeners.length).toBe(1);
   });
 });
 
@@ -421,5 +487,39 @@ describe("runLegacyOriginMigration", () => {
     expect(r4.outcome).toBe("retry_cap_reached");
     expect(failingRunner).toHaveBeenCalledTimes(3);
     expect(fs.existsSync(localStorageFile)).toBe(true);
+
+    // Explicit forceRetry override allows recovery after fixing the underlying issue.
+    const recoveryRunner = vi.fn(async () => ({
+      localStorageKeys: 12,
+      indexedDbDatabases: 1,
+      indexedDbRecords: 3,
+    }));
+    const r5 = await runLegacyOriginMigration({
+      userDataDir,
+      rendererRoot: userDataDir,
+      preloadPath: path.join(userDataDir, "originMigrate.cjs"),
+      appVersion: "1.2.145",
+      maxAttempts: 3,
+      forceRetry: true,
+      transferRunner: recoveryRunner,
+    });
+    expect(r5.outcome).toBe("migrated");
+    expect(recoveryRunner).toHaveBeenCalledTimes(1);
+    expect(readOriginMigrationMarker(userDataDir)?.status).toBe("migrated");
+  });
+
+  it("surfaces marker_write_failed when the atomic marker cannot be persisted", async () => {
+    const userDataDir = makeTempDir("daex-origin-marker-fail-");
+    // Place a directory at the marker file path so atomic rename fails deterministically.
+    fs.mkdirSync(originMigrationMarkerPath(userDataDir), { recursive: true });
+
+    const result = await runLegacyOriginMigration({
+      userDataDir,
+      rendererRoot: userDataDir,
+      preloadPath: path.join(userDataDir, "originMigrate.cjs"),
+      appVersion: "1.2.145",
+      transferRunner: vi.fn(),
+    });
+    expect(result.outcome).toBe("marker_write_failed");
   });
 });

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
+import { BrowserWindow, ipcMain, type IpcMainEvent, type IpcMainInvokeEvent } from "electron";
 
 import {
   ORIGIN_MIGRATE_MODE_ARGV_PREFIX,
@@ -12,7 +12,7 @@ import {
   type SerializedIdbDatabaseMeta,
   type SerializedIdbRecord,
 } from "../../../shared/originStorageCodec";
-import { captureError } from "../../../shared/sentry/capture";
+import { captureError, captureProblem } from "../../../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import type { Logger } from "../logging/logger";
 import { DAEX_UI_ORIGIN_MIGRATE_URL } from "./daexUiProtocol";
@@ -63,6 +63,7 @@ export type OriginMigrationResult =
   | { outcome: "already_migrated"; marker: OriginMigrationMarker }
   | { outcome: "fresh_profile"; marker: OriginMigrationMarker }
   | { outcome: "migrated"; marker: OriginMigrationMarker }
+  | { outcome: "marker_write_failed"; status: "fresh_profile" | "migrated"; marker: OriginMigrationMarker }
   | { outcome: "failed"; attempts: number; errorKind: string }
   | { outcome: "timed_out"; attempts: number }
   | { outcome: "retry_cap_reached"; attempts: number };
@@ -203,38 +204,61 @@ export function clearOriginMigrationAttempts(userDataDir: string): void {
   }
 }
 
-function directoryHasAnyFiles(dirPath: string): boolean {
+export type LegacyOriginStoragePresence = "present" | "absent" | "unknown";
+
+function isMissingPathError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+function inspectDirectoryHasFiles(dirPath: string): LegacyOriginStoragePresence {
+  let entries: fs.Dirent[];
   try {
-    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
-    for (const entry of entries) {
-      if (entry.isFile()) return true;
-      if (entry.isDirectory()) {
-        if (directoryHasAnyFiles(path.join(dirPath, entry.name))) return true;
-      }
-    }
-    return false;
-  } catch {
-    return false;
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch (error) {
+    return isMissingPathError(error) ? "absent" : "unknown";
   }
+  let sawUnknown = false;
+  for (const entry of entries) {
+    if (entry.isFile()) return "present";
+    if (entry.isDirectory()) {
+      const child = inspectDirectoryHasFiles(path.join(dirPath, entry.name));
+      if (child === "present") return "present";
+      if (child === "unknown") sawUnknown = true;
+    }
+  }
+  return sawUnknown ? "unknown" : "absent";
+}
+
+/**
+ * Distinguishes confirmed-empty profiles (`absent`) from legacy profiles
+ * (`present`) and unreadable directories (`unknown`, e.g. `EACCES`/`EBUSY`).
+ * Only `absent` is safe to fast-skip as `fresh_profile`.
+ */
+export function inspectLegacyOriginStorageOnDisk(userDataDir: string): LegacyOriginStoragePresence {
+  const localStorageState = inspectDirectoryHasFiles(path.join(userDataDir, "Local Storage"));
+  if (localStorageState === "present") return "present";
+
+  const indexedDbDir = path.join(userDataDir, "IndexedDB");
+  let indexedDbState: LegacyOriginStoragePresence = "absent";
+  try {
+    const entries = fs.readdirSync(indexedDbDir);
+    if (entries.length > 0) return "present";
+  } catch (error) {
+    indexedDbState = isMissingPathError(error) ? "absent" : "unknown";
+  }
+
+  return localStorageState === "unknown" || indexedDbState === "unknown" ? "unknown" : "absent";
 }
 
 /**
  * Fast synchronous pre-check before spawning any hidden BrowserWindow.
- * A brand-new clean profile has neither Chromium `Local Storage` nor `IndexedDB`
- * data under `userData`, so we skip hidden windows completely (zero boot delay).
+ * Returns `false` only when Chromium `Local Storage` and `IndexedDB` are
+ * confirmed absent under `userData`, so unreadable directories fail safe and
+ * still attempt migration.
  */
 export function hasLegacyOriginStorageOnDisk(userDataDir: string): boolean {
-  const localStorageDir = path.join(userDataDir, "Local Storage");
-  if (directoryHasAnyFiles(localStorageDir)) return true;
-
-  const indexedDbDir = path.join(userDataDir, "IndexedDB");
-  try {
-    const entries = fs.readdirSync(indexedDbDir);
-    if (entries.length > 0) return true;
-  } catch {
-    // Missing or unreadable IndexedDB directory means no legacy IndexedDB files.
-  }
-  return false;
+  return inspectLegacyOriginStorageOnDisk(userDataDir) !== "absent";
 }
 
 export type LegacyOriginTransferStats = {
@@ -338,7 +362,7 @@ export async function executeElectronOriginStorageTransfer(args: {
   let exportResolve: ((stats: LegacyOriginTransferStats) => void) | null = null;
   let importResolve: ((stats: LegacyOriginTransferStats) => void) | null = null;
 
-  const storeKey = (dbName: string, storeName: string) => `${dbName}\u0000${storeName}`;
+  const storeKey = (dbName: string, storeName: string) => JSON.stringify([dbName, storeName]);
 
   const assertAuthorizedSender = (event: IpcMainInvokeEvent): void => {
     if (activeWebContentsId === null || event.sender.id !== activeWebContentsId) {
@@ -358,6 +382,12 @@ export async function executeElectronOriginStorageTransfer(args: {
       return handler(event, payload);
     });
   };
+
+  const heartbeatListener = (event: IpcMainEvent): void => {
+    if (activeWebContentsId === null || event.sender.id !== activeWebContentsId) return;
+    activeTouchProgress?.();
+  };
+  ipcMain.on(channels.heartbeat, heartbeatListener);
 
   const runBoundedPhase = <T>(
     phaseName: "export" | "import",
@@ -491,16 +521,18 @@ export async function executeElectronOriginStorageTransfer(args: {
 
     registerTempHandler(channels.importGetPlan, (): OriginMigrateImportPlan => ({
       localStorageEntries,
-      databases: databases.map((db) => {
-        const storeChunkCounts: Record<string, number> = {};
-        const storeRecordCounts: Record<string, number> = {};
-        for (const store of db.stores) {
+      databases: databases.map((db) => ({
+        name: db.name,
+        version: db.version,
+        stores: db.stores.map((store) => {
           const key = storeKey(db.name, store.name);
-          storeChunkCounts[store.name] = chunksByStore.get(key)?.length ?? 0;
-          storeRecordCounts[store.name] = recordCountsByStore.get(key) ?? 0;
-        }
-        return { ...db, storeChunkCounts, storeRecordCounts };
-      }),
+          return {
+            ...store,
+            chunkCount: chunksByStore.get(key)?.length ?? 0,
+            recordCount: recordCountsByStore.get(key) ?? 0,
+          };
+        }),
+      })),
     }));
 
     registerTempHandler(channels.importGetChunk, (_event, payload) => {
@@ -522,10 +554,23 @@ export async function executeElectronOriginStorageTransfer(args: {
         activeReject?.(new Error("Origin migration import finished without verification"));
         return { ok: false };
       }
+      let exportedRecordCount = 0;
+      for (const count of recordCountsByStore.values()) {
+        exportedRecordCount += count;
+      }
+      const reportedRecordCount = typeof result.indexedDbRecords === "number" ? result.indexedDbRecords : 0;
+      if (reportedRecordCount !== exportedRecordCount) {
+        activeReject?.(
+          new Error(
+            `Origin migration import record count mismatch (expected ${exportedRecordCount}, imported ${reportedRecordCount})`,
+          ),
+        );
+        return { ok: false };
+      }
       importResolve?.({
         localStorageKeys: typeof result.localStorageKeys === "number" ? result.localStorageKeys : localStorageEntries.length,
         indexedDbDatabases: typeof result.indexedDbDatabases === "number" ? result.indexedDbDatabases : databases.length,
-        indexedDbRecords: typeof result.indexedDbRecords === "number" ? result.indexedDbRecords : 0,
+        indexedDbRecords: reportedRecordCount,
       });
       return { ok: true };
     });
@@ -585,6 +630,7 @@ export async function executeElectronOriginStorageTransfer(args: {
     destroyWindowSafely(activeWindow);
     activeWindow = null;
     activeWebContentsId = null;
+    ipcMain.removeListener(channels.heartbeat, heartbeatListener);
     for (const channel of registeredChannels) {
       ipcMain.removeHandler(channel);
     }
@@ -598,6 +644,8 @@ export type RunLegacyOriginMigrationOptions = {
   appVersion: string;
   timeoutMs?: number;
   maxAttempts?: number;
+  /** Explicit override (e.g. `DAEX_RETRY_ORIGIN_MIGRATION=1`) to bypass the retry cap without deleting legacy data. */
+  forceRetry?: boolean;
   logger?: Pick<Logger, "info" | "warn">;
   transferRunner?: LegacyOriginTransferRunner;
   now?: () => Date;
@@ -628,15 +676,21 @@ export async function runLegacyOriginMigration(
   }
 
   const previousAttempts = readOriginMigrationAttempts(options.userDataDir);
-  if (previousAttempts && previousAttempts.attempts >= maxAttempts) {
+  if (previousAttempts && previousAttempts.attempts >= maxAttempts && !options.forceRetry) {
     options.logger?.warn("ui_protocol.origin_migration_retry_cap_reached", {
       attempts: previousAttempts.attempts,
       maxAttempts,
     });
+    captureProblem("Origin migration retry cap reached; legacy data remains on disk for explicit retry", {
+      level: "warning",
+      tags: { area: "ui_protocol", step: "origin_migration_retry_cap" },
+      fingerprint: ["ui_protocol", "origin_migration_retry_cap_reached"],
+      extra: { attempts: previousAttempts.attempts, maxAttempts },
+    });
     return { outcome: "retry_cap_reached", attempts: previousAttempts.attempts };
   }
 
-  if (!hasLegacyOriginStorageOnDisk(options.userDataDir)) {
+  if (inspectLegacyOriginStorageOnDisk(options.userDataDir) === "absent") {
     const marker: OriginMigrationMarker = {
       schema: 1,
       status: "fresh_profile",
@@ -660,6 +714,7 @@ export async function runLegacyOriginMigration(
         tags: { area: "ui_protocol", step: "origin_migration_marker_write" },
         fingerprint: ["ui_protocol", "origin_migration_marker_write_failed"],
       });
+      return { outcome: "marker_write_failed", status: "fresh_profile", marker };
     }
     return { outcome: "fresh_profile", marker };
   }
@@ -708,6 +763,7 @@ export async function runLegacyOriginMigration(
         tags: { area: "ui_protocol", step: "origin_migration_marker_write" },
         fingerprint: ["ui_protocol", "origin_migration_marker_write_failed"],
       });
+      return { outcome: "marker_write_failed", status: "migrated", marker };
     }
 
     options.logger?.info("ui_protocol.origin_migration_completed", {
@@ -731,6 +787,12 @@ export async function runLegacyOriginMigration(
           attemptWriteError instanceof Error ? attemptWriteError.message : String(attemptWriteError),
           200,
         ),
+      });
+      captureError(attemptWriteError, {
+        handled: true,
+        level: "warning",
+        tags: { area: "ui_protocol", step: "origin_migration_attempt_write" },
+        fingerprint: ["ui_protocol", "origin_migration_attempt_write_failed"],
       });
     }
 

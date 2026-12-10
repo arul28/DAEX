@@ -92,15 +92,18 @@ describe("createDaexUiProtocolHandler", () => {
     expect(jsRes.status).toBe(200);
     expect(jsRes.headers.get("Content-Type")).toBe("text/javascript; charset=utf-8");
     expect(jsRes.headers.get("Cache-Control")).toBe("no-store");
+    await jsRes.arrayBuffer();
 
     const glbRes = await handler(new Request("daex-ui://app/assets/model.glb"));
     expect(glbRes.status).toBe(200);
     expect(glbRes.headers.get("Content-Type")).toBe("model/gltf-binary");
     expect(glbRes.headers.get("Cache-Control")).toBeNull();
+    await glbRes.arrayBuffer();
 
     const webpRes = await handler(new Request("daex-ui://app/scenes/vista.webp"));
     expect(webpRes.status).toBe(200);
     expect(webpRes.headers.get("Content-Type")).toBe("image/webp");
+    await webpRes.arrayBuffer();
 
     // Partial Range request for What's New .mp4 playback & seeking.
     const rangeRes = await handler(
@@ -133,9 +136,13 @@ describe("createDaexUiProtocolHandler", () => {
     const linkPath = path.join(rendererRoot, "escape.txt");
     try {
       fs.symlinkSync(secretPath, linkPath);
-    } catch {
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
       // Symlink creation on unprivileged Windows hosts may be disallowed; skip cleanly.
-      return;
+      if (process.platform === "win32" && (code === "EPERM" || code === "EACCES")) {
+        return;
+      }
+      throw error;
     }
 
     const anomalies: DaexUiRejectReason[] = [];
@@ -196,17 +203,25 @@ describe("createDaexUiProtocolHandler", () => {
 });
 
 describe("markDaexBootHealthy", () => {
-  it("invokes both the boot shim markHealthy hook and the desktop crash referee", () => {
+  it("invokes both the boot shim markHealthy hook and the desktop crash referee and propagates failure", () => {
     const bootMarkHealthy = vi.fn();
-    const refereeMarkHealthy = vi.fn();
+    const refereeMarkHealthy = vi.fn(() => true);
 
-    markDaexBootHealthy({
+    const ok = markDaexBootHealthy({
       desktopCrashReferee: { markBootHealthy: refereeMarkHealthy },
       pid: 4242,
       bootGlobal: { markHealthy: bootMarkHealthy },
     });
 
+    expect(ok).toBe(true);
     expect(bootMarkHealthy).toHaveBeenCalledTimes(1);
     expect(refereeMarkHealthy).toHaveBeenCalledWith(4242);
+
+    const failed = markDaexBootHealthy({
+      desktopCrashReferee: { markBootHealthy: () => false },
+      pid: 4242,
+      bootGlobal: { markHealthy: bootMarkHealthy },
+    });
+    expect(failed).toBe(false);
   });
 });

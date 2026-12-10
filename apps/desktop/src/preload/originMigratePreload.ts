@@ -27,6 +27,19 @@ import {
 
 const EXPORT_CHUNK_MAX_RECORDS = 25;
 const EXPORT_CHUNK_MAX_CHARS = 2 * 1024 * 1024;
+const HEARTBEAT_INTERVAL_MS = 2_000;
+
+function createThrottledHeartbeat(heartbeatChannel: string): () => void {
+  let lastSentAt = 0;
+  return () => {
+    const now = Date.now();
+    if (now - lastSentAt < HEARTBEAT_INTERVAL_MS) return;
+    lastSentAt = now;
+    // Fire-and-forget IPC ping keeps the main-process stall timer reset during
+    // long IndexedDB cursor scans or Blob encodings without breaking IDB transactions.
+    ipcRenderer.send(heartbeatChannel);
+  };
+}
 
 function readArgvFlag(prefix: string): string | null {
   for (const arg of process.argv) {
@@ -141,6 +154,7 @@ function extractStoreSchemas(db: IDBDatabase): SerializedIdbStoreSchema[] {
 async function readStoreRecords(
   db: IDBDatabase,
   storeName: string,
+  onProgress: () => void,
 ): Promise<Array<{ key: IDBValidKey; value: unknown }>> {
   return new Promise((resolve, reject) => {
     const records: Array<{ key: IDBValidKey; value: unknown }> = [];
@@ -154,6 +168,7 @@ async function readStoreRecords(
         return;
       }
       records.push({ key: cursor.primaryKey, value: cursor.value });
+      if (records.length % 25 === 0) onProgress();
       cursor.continue();
     };
     cursorReq.onerror = () => reject(cursorReq.error ?? new Error(`Cursor failed for ${storeName}`));
@@ -180,6 +195,7 @@ async function discoverLegacyDatabaseNames(): Promise<string[]> {
 
 async function runExport(runId: string): Promise<void> {
   const channels = originMigrateChannels(runId);
+  const pulseHeartbeat = createThrottledHeartbeat(channels.heartbeat);
 
   // 1. Export all localStorage entries.
   const localStorageEntries: Array<[string, string]> = [];
@@ -215,7 +231,8 @@ async function runExport(runId: string): Promise<void> {
       exportedDatabases += 1;
 
       for (const storeSchema of stores) {
-        const rawRecords = await readStoreRecords(db, storeSchema.name);
+        pulseHeartbeat();
+        const rawRecords = await readStoreRecords(db, storeSchema.name, pulseHeartbeat);
         let batch: SerializedIdbRecord[] = [];
         let approxChars = 0;
         let chunkIndex = 0;
@@ -234,6 +251,7 @@ async function runExport(runId: string): Promise<void> {
         };
 
         for (const rawRecord of rawRecords) {
+          pulseHeartbeat();
           const encodedRecord: SerializedIdbRecord = {
             key: await encodeStructuredValue(rawRecord.key),
             value: await encodeStructuredValue(rawRecord.value),
@@ -357,15 +375,19 @@ async function runImport(runId: string): Promise<void> {
   }
 
   // 2. Import IndexedDB databases, stores, indexes, and records.
+  const pulseHeartbeat = createThrottledHeartbeat(channels.heartbeat);
   let importedRecords = 0;
   for (const dbMeta of plan.databases) {
+    pulseHeartbeat();
     const db = await openTargetIdbForImport(dbMeta);
     try {
       for (const storeSchema of dbMeta.stores) {
-        const chunkCount = dbMeta.storeChunkCounts[storeSchema.name] ?? 0;
+        const chunkCount = storeSchema.chunkCount;
         const expectedKeys: IDBValidKey[] = [];
+        let storeImportedCount = 0;
 
         for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
+          pulseHeartbeat();
           const chunk = (await ipcRenderer.invoke(channels.importGetChunk, {
             dbName: dbMeta.name,
             storeName: storeSchema.name,
@@ -395,7 +417,14 @@ async function runImport(runId: string): Promise<void> {
             };
           }
           await idbTransactionDone(tx);
+          storeImportedCount += decodedRecords.length;
           importedRecords += decodedRecords.length;
+        }
+
+        if (storeImportedCount !== storeSchema.recordCount) {
+          throw new Error(
+            `IndexedDB record count mismatch for ${dbMeta.name}/${storeSchema.name}: imported ${storeImportedCount}, expected ${storeSchema.recordCount}`,
+          );
         }
 
         // Verify every migrated key is readable in the destination store.

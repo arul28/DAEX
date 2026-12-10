@@ -1652,7 +1652,9 @@ function readInitialUserPreferences(): PersistedUserPreferences {
   const unified = readUnifiedUserPreferences();
   if (unified) return withDueScheduledLook(unified);
   const legacy = readLegacyUserPreferences();
-  persistUserPreferences(legacy);
+  if (!window.ade?.app?.originMigrationPending) {
+    persistUserPreferences(legacy);
+  }
   return withDueScheduledLook(legacy);
 }
 

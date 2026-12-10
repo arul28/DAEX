@@ -1504,6 +1504,8 @@ declare global {
         resolveOnboardingFolder?: (folder: string) => Promise<OnboardingProjectCandidate | null>;
         /** True when main already verified onboarding + signed-in session before creating the window. */
         initialLaunchGateResolved?: boolean;
+        /** True when the legacy `file://` -> `daex-ui://app/` migration failed/timed out on this boot and will retry next launch. */
+        originMigrationPending?: boolean;
         /** Tell main that the window's initial interactive surface has painted so it can show. */
         notifyRendererReady?: () => void;
         /** Tell main once after React root mounts and IPC round-trip succeeds that the UI layer is healthy. */

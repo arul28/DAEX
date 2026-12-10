@@ -56,19 +56,22 @@ export function getDaexBootGlobal(): DaexBootGlobal | null {
 
 /**
  * Marks the current boot healthy across both the boot shim (`__daexBoot`) and
- * the desktop pre-window crash referee. Safe to invoke multiple times.
+ * the desktop pre-window crash referee. Returns `true` only when every active
+ * health hook succeeded, so a failed marker write can be retried.
  */
 export function markDaexBootHealthy(args: {
-  desktopCrashReferee?: { markBootHealthy: (pid: number) => void } | null;
+  desktopCrashReferee?: { markBootHealthy: (pid: number) => boolean | void } | null;
   pid: number;
   logger?: Pick<Logger, "info" | "warn">;
   bootGlobal?: DaexBootGlobal | null;
-}): void {
+}): boolean {
+  let allHealthy = true;
   const boot = args.bootGlobal !== undefined ? args.bootGlobal : getDaexBootGlobal();
   if (boot && typeof boot.markHealthy === "function") {
     try {
       boot.markHealthy();
     } catch (error) {
+      allHealthy = false;
       args.logger?.warn("ui_protocol.boot_mark_healthy_failed", {
         error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
       });
@@ -81,8 +84,12 @@ export function markDaexBootHealthy(args: {
     }
   }
   if (args.desktopCrashReferee) {
-    args.desktopCrashReferee.markBootHealthy(args.pid);
+    const refereeResult = args.desktopCrashReferee.markBootHealthy(args.pid);
+    if (refereeResult === false) {
+      allHealthy = false;
+    }
   }
+  return allHealthy;
 }
 
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -254,8 +261,29 @@ async function readFromVerifiedReader(
   return null;
 }
 
-function fileRangeWebStream(filePath: string, start?: number, end?: number): ReadableStream<Uint8Array> {
-  const fileStream = fs.createReadStream(filePath, start === undefined ? {} : { start, end });
+function isNormalStreamCancelError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as NodeJS.ErrnoException).code;
+  const name = (error as Error).name;
+  return code === "ERR_STREAM_PREMATURE_CLOSE" || code === "ABORT_ERR" || name === "AbortError";
+}
+
+function fileRangeWebStream(
+  filePath: string,
+  options: { start?: number; end?: number; onReadError?: (error: unknown) => void } = {},
+): ReadableStream<Uint8Array> {
+  const fileStream = fs.createReadStream(
+    filePath,
+    options.start === undefined ? {} : { start: options.start, end: options.end },
+  );
+  if (options.onReadError) {
+    const report = options.onReadError;
+    fileStream.on("error", (error) => {
+      if (!isNormalStreamCancelError(error)) {
+        report(error);
+      }
+    });
+  }
   return Readable.toWeb(fileStream) as unknown as ReadableStream<Uint8Array>;
 }
 
@@ -474,16 +502,38 @@ export function createDaexUiProtocolHandler(
 
     const length = resolvedRange.end - resolvedRange.start + 1;
     const headers = buildAssetHeaders(resolved.relativePath, length);
+    const reportStreamReadError = (error: unknown): void => {
+      options.logger?.warn("ui_protocol.stream_read_failed", {
+        code: (error as NodeJS.ErrnoException)?.code ?? "unknown",
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+      });
+      captureError(error, {
+        handled: true,
+        level: "warning",
+        tags: { area: "ui_protocol", step: "stream_read" },
+        fingerprint: ["ui_protocol", "read_failed"],
+      });
+    };
+
     try {
       if (!range) {
-        return new Response(method === "HEAD" ? null : fileRangeWebStream(realFilePath), {
-          status: 200,
-          headers,
-        });
+        return new Response(
+          method === "HEAD" ? null : fileRangeWebStream(realFilePath, { onReadError: reportStreamReadError }),
+          {
+            status: 200,
+            headers,
+          },
+        );
       }
       headers["Content-Range"] = `bytes ${resolvedRange.start}-${resolvedRange.end}/${stat.size}`;
       return new Response(
-        method === "HEAD" ? null : fileRangeWebStream(realFilePath, resolvedRange.start, resolvedRange.end),
+        method === "HEAD"
+          ? null
+          : fileRangeWebStream(realFilePath, {
+              start: resolvedRange.start,
+              end: resolvedRange.end,
+              onReadError: reportStreamReadError,
+            }),
         { status: 206, headers },
       );
     } catch (error) {

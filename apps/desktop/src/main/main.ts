@@ -84,6 +84,7 @@ import {
   normalizeAppPackageChannel,
   resolveReleaseChannel,
 } from "../shared/packageChannel";
+import { ORIGIN_MIGRATION_PENDING_ARGV } from "../shared/originStorageCodec";
 import { isWelcomeVideoDone } from "../shared/welcomeVideo";
 import {
   areAutomationsEnabledForPackagedState,
@@ -1253,6 +1254,13 @@ const pageTitledWindows = new WeakSet<BrowserWindow>();
 let desktopLaunchGateResolved = false;
 
 /**
+ * True when the one-time legacy `file://` -> `daex-ui://app/` migration failed
+ * or timed out on this launch so the renderer avoids eagerly writing default
+ * preference blobs that would later shadow migrated keys on retry.
+ */
+let originMigrationPending = false;
+
+/**
  * Per-window reveal callback for windows created with `show: false` so they
  * appear only once their initial interactive surface has committed and painted
  * (avoiding blank flashes and OS keystroke buffering before `<textarea>` mounts).
@@ -1278,6 +1286,7 @@ function adeWindowWebPreferences(): WebPreferences {
       // The boot splash plays its full reveal once per version, decided at first paint.
       `${APP_VERSION_ARGV_PREFIX}${app.getVersion()}`,
       ...(desktopLaunchGateResolved ? [LAUNCH_GATE_RESOLVED_ARGV] : []),
+      ...(originMigrationPending ? [ORIGIN_MIGRATION_PENDING_ARGV] : []),
       ...(isMainSentryStarted() ? [SENTRY_ENABLED_ARGV] : []),
     ],
   };
@@ -2425,13 +2434,21 @@ app.whenReady().then(async () => {
       rendererRoot: path.join(__dirname, "../renderer"),
       preloadPath: path.join(__dirname, "../preload/originMigrate.cjs"),
       appVersion: app.getVersion(),
+      forceRetry: process.env.DAEX_RETRY_ORIGIN_MIGRATION === "1",
       logger: getMachineMainLogger(),
     });
     if (
+      originMigrationResult.outcome === "failed"
+      || originMigrationResult.outcome === "timed_out"
+    ) {
+      originMigrationPending = true;
+      pendingOriginMigrationOutcome = originMigrationResult.outcome;
+    } else if (originMigrationResult.outcome === "marker_write_failed") {
+      originMigrationPending = true;
+      pendingOriginMigrationOutcome = "failed";
+    } else if (
       originMigrationResult.outcome === "migrated"
       || originMigrationResult.outcome === "fresh_profile"
-      || originMigrationResult.outcome === "failed"
-      || originMigrationResult.outcome === "timed_out"
     ) {
       pendingOriginMigrationOutcome = originMigrationResult.outcome;
     }
@@ -3082,12 +3099,15 @@ app.whenReady().then(async () => {
   const trustedLayerHealthyHandle = createTrustedIpcHandle(getMachineMainLogger());
   trustedLayerHealthyHandle(IPC.layerHealthy, () => {
     if (!layerHealthyReported) {
-      layerHealthyReported = true;
-      markDaexBootHealthy({
+      const ok = markDaexBootHealthy({
         desktopCrashReferee,
         pid: process.pid,
         logger: getMachineMainLogger(),
       });
+      if (!ok) {
+        throw new Error("Failed to persist boot health marker");
+      }
+      layerHealthyReported = true;
       if (desktopCrashReferee) {
         const refereeForGc = desktopCrashReferee;
         setTimeout(() => {

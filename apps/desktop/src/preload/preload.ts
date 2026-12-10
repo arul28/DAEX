@@ -157,6 +157,7 @@ import type {
 import type { CloudPhoneProviderChoice, CloudPhoneProviderChoiceAnswer, CloudPhoneStatusView, CloudPhoneView } from "../shared/cloudPhone";
 import type { CloudMacViewLink } from "../shared/adeCloud";
 import { IPC } from "../shared/ipc";
+import { ORIGIN_MIGRATION_PENDING_ARGV } from "../shared/originStorageCodec";
 import type {
   CloudKeptLaneRestoreArgs,
   CloudKeptLaneRestoreGetArgs,
@@ -6374,6 +6375,7 @@ const adeBridge = {
     resolveOnboardingFolder: async (folder: string): Promise<OnboardingProjectCandidate | null> =>
       ipcRenderer.invoke(IPC.appResolveOnboardingFolder, { folder }),
     initialLaunchGateResolved: process.argv.includes(LAUNCH_GATE_RESOLVED_ARGV),
+    originMigrationPending: process.argv.includes(ORIGIN_MIGRATION_PENDING_ARGV),
     notifyRendererReady: (): void => {
       ipcRenderer.send(IPC.appRendererReady);
     },
