@@ -5216,6 +5216,9 @@ export function registerIpc({
   let localProjectRegistryForAuthorization: ProjectRegistry | null = null;
   const runtimeBridge = registerRuntimeBridge({
     productAnalyticsService,
+    // Pass the shell's version so remote runtime binary selection/verification
+    // matches bundled standalone runtime binaries; bootstrapRemoteRuntime derives
+    // desktopAppVersion = effectiveAppVersion(appVersion) for RPC handshake & pairing.
     appVersion: app.getVersion(),
     authorizeLocalRuntimeRoot: (session, requestedRootPath) => {
       const binding = session?.binding;

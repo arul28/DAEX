@@ -60,6 +60,8 @@ export default defineConfig([
   {
     entry: {
       cli: "src/cli.ts",
+      brainStub: "src/brainStubEntry.ts",
+      layerExec: "src/layerExecEntry.ts",
       watchdogCheck: "src/watchdogCheckEntry.ts",
       bootstrap: "src/bootstrap.ts",
       adeRpcServer: "src/adeRpcServer.ts",

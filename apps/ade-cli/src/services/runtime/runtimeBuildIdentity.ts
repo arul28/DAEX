@@ -32,8 +32,29 @@ function rememberFileHash(resolvedPath: string, entry: CachedFileHash): void {
  * and duplicate full-file hashes during startup (both `serviceManager/common`
  * and `cli.ts` ask for the same `cli.cjs` digest before `daex serve` listens).
  */
-export function computeRuntimeBuildHash(filePath: string): string | null {
+/**
+ * Packaged installs ship a permanent `Resources/ade-cli/cli.cjs` boot stub
+ * beside `cli-impl.cjs`. Both the stub (in-process `ADE_RUNTIME_BUILD_HASH`)
+ * and Desktop/CLI freshness checks must hash `cli-impl.cjs` when present so
+ * the CLI never treats its own healthy Brain as stale.
+ */
+export function resolveRuntimeBuildIdentityTarget(filePath: string): string {
   const resolved = path.resolve(filePath);
+  if (path.basename(resolved).toLowerCase() === "cli.cjs") {
+    const implCandidate = path.join(path.dirname(resolved), "cli-impl.cjs");
+    try {
+      if (fs.statSync(implCandidate).isFile()) {
+        return implCandidate;
+      }
+    } catch {
+      // Fall back to the original path when no sibling `cli-impl.cjs` exists.
+    }
+  }
+  return resolved;
+}
+
+export function computeRuntimeBuildHash(filePath: string): string | null {
+  const resolved = resolveRuntimeBuildIdentityTarget(filePath);
   let fd: number | null = null;
   try {
     const stat = fs.statSync(resolved, { bigint: true });
@@ -70,7 +91,7 @@ export function computeRuntimeBuildHash(filePath: string): string | null {
 export async function computeRuntimeBuildHashAsync(
   filePath: string,
 ): Promise<string | null> {
-  const resolved = path.resolve(filePath);
+  const resolved = resolveRuntimeBuildIdentityTarget(filePath);
   let handle: fs.promises.FileHandle | null = null;
   try {
     const stat = await fs.promises.stat(resolved, { bigint: true });
@@ -111,7 +132,7 @@ export async function computeRuntimeBuildHashAsync(
  */
 export function computeRuntimeBuildStamp(filePath: string, version: string): string {
   try {
-    const stat = fs.statSync(filePath);
+    const stat = fs.statSync(resolveRuntimeBuildIdentityTarget(filePath));
     return `${version}+${stat.size}-${Math.round(stat.mtimeMs)}`;
   } catch {
     return version;

@@ -25,6 +25,13 @@ import {
 } from "./windowsCliLauncher";
 import { BRAND } from "../../../shared/brand";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
+import {
+  resolveActiveSkillsLayerRoot,
+  resolveLayersRootDir,
+  resolveLayerSigningConfig,
+} from "../shared/layers";
+import { shellAppVersion } from "../updates/effectiveAppVersion";
+import { reportLayerTelemetryToSentry } from "../updates/layerTelemetry";
 
 type CreateAdeCliServiceArgs = {
   isPackaged: boolean;
@@ -33,6 +40,9 @@ type CreateAdeCliServiceArgs = {
   appExecutablePath: string;
   env?: NodeJS.ProcessEnv;
   devRepoRoot?: string | null;
+  /** Optional injectable active skills-layer resolver (defaults to verified `skills` layer lookup). */
+  resolveActiveSkillsRoot?: () => string | null;
+  shellVersion?: string | null;
   logger: Logger;
 };
 
@@ -111,7 +121,45 @@ function canonicalDirectoryWithin(root: string | null, boundary: string | null):
   }
 }
 
+function resolveDefaultActiveSkillsRoot(args: CreateAdeCliServiceArgs): string | null {
+  try {
+    const env = args.env ?? process.env;
+    const rawChannel = env.ADE_PACKAGE_CHANNEL?.trim().toLowerCase() ?? "";
+    const channel = rawChannel === "alpha" ? "alpha" : null;
+    const adeHome = env.ADE_HOME?.trim() || env.DAEX_HOME?.trim() || resolveDefaultAdeHome(channel, os.homedir());
+    const layersRootDir = resolveLayersRootDir(adeHome);
+    const signingConfig = resolveLayerSigningConfig({
+      isPackaged: args.isPackaged,
+      env,
+    });
+    const active = resolveActiveSkillsLayerRoot({
+      layersRootDir,
+      keySet: signingConfig.keySet,
+      runtimeEnv: {
+        shellVersion: args.shellVersion?.trim() || shellAppVersion("0.0.0"),
+        bakedFloor: signingConfig.bakedFloor,
+      },
+      onEvent: reportLayerTelemetryToSentry,
+    });
+    if (!active) return null;
+    // Enforce strict containment inside `<adeHome>/layers/skills`.
+    return canonicalDirectoryWithin(active.dir, path.join(layersRootDir, "skills"));
+  } catch (error) {
+    args.logger.warn("adeCli.active_skills_layer_lookup_failed", {
+      message: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
 function resolveBundledAgentSkillsRoot(args: CreateAdeCliServiceArgs): string | null {
+  const activeSkillsRoot = args.resolveActiveSkillsRoot
+    ? args.resolveActiveSkillsRoot()
+    : resolveDefaultActiveSkillsRoot(args);
+  if (activeSkillsRoot && pathExistsDirectory(activeSkillsRoot)) {
+    return activeSkillsRoot;
+  }
+
   if (args.isPackaged && args.resourcesPath) {
     const packagedRoot = canonicalDirectoryWithin(
       path.join(args.resourcesPath, "agent-skills"),

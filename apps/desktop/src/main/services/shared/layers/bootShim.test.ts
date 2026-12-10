@@ -1,0 +1,757 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { runBootShim } from "./bootShim";
+import { runEntry } from "./execStub";
+import { createLayerStore } from "./layerStore";
+import { resolveVerifiedWorkerForkTarget } from "./workerFork";
+import { resolveDesktopBootAdeHome } from "../../runtime/desktopBootHome";
+import { resolveDefaultAdeHome } from "../../../../shared/adeDirNames";
+import type { LayerManifest, LayerPublicKeySet, LayerRuntimeEnv } from "./types";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function generateKeyPair() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  return {
+    privateKey,
+    publicPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
+  };
+}
+
+function sha256Hex(buf: Buffer): string {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function stageAndActivate(args: {
+  layersRootDir: string;
+  component?: "desktop" | "brain";
+  id: string;
+  version: string;
+  seq: number;
+  files: Record<string, string>;
+  entry?: string;
+  privateKey: crypto.KeyObject;
+  keySet: LayerPublicKeySet;
+  runtimeEnv: LayerRuntimeEnv;
+}) {
+  const component = args.component ?? "desktop";
+  const store = createLayerStore({ layersRootDir: args.layersRootDir, component });
+  const fileBuffers: Record<string, Buffer> = {};
+  const manifestFiles = Object.entries(args.files).map(([relPath, code]) => {
+    const buf = Buffer.from(code, "utf8");
+    fileBuffers[relPath] = buf;
+    return { path: relPath, sha256: sha256Hex(buf), size: buf.length };
+  });
+  const manifest: LayerManifest = {
+    schema: 1,
+    component,
+    id: args.id,
+    version: args.version,
+    seq: args.seq,
+    keyId: "active",
+    entry: args.entry ?? "main.cjs",
+    shellCompat: { minShellVersion: "1.2.0" },
+    files: manifestFiles,
+  };
+  const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2), "utf8");
+  const signatureBytes = crypto.sign(null, manifestBytes, args.privateKey);
+  const staged = store.stage({
+    manifestBytes,
+    signatureBytes,
+    files: fileBuffers,
+    keySet: args.keySet,
+    runtimeEnv: args.runtimeEnv,
+  });
+  if (!staged.ok) throw new Error(`stage failed: ${staged.reason}: ${staged.detail}`);
+  const activated = store.activate(staged.layerId, { keySet: args.keySet, runtimeEnv: args.runtimeEnv });
+  if (!activated.ok) throw new Error(`activate failed: ${activated.reason}: ${activated.detail}`);
+  return { store, layerId: staged.layerId, dir: staged.dir };
+}
+
+const RUNTIME: LayerRuntimeEnv = { shellVersion: "1.2.100", bakedFloor: 0 };
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("bootShim", () => {
+  it("quarantines a JS layer after 2 pre-window failures (no native crash dump needed) and falls back to previousGood -> builtin", () => {
+    const root = makeTempDir("ade-boot-2strike-");
+    const layersRootDir = path.join(root, "layers");
+    const allowedNodeModules = path.join(root, "shell-node-modules");
+    fs.mkdirSync(allowedNodeModules, { recursive: true });
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem };
+
+    // Layer 1 (good) -> healthy
+    const l1 = stageAndActivate({
+      layersRootDir,
+      id: "1-goodlayer001",
+      version: "1.2.101",
+      seq: 1,
+      files: { "main.cjs": "module.exports = { loaded: 'layer-1' };" },
+      privateKey: kp.privateKey,
+      keySet,
+      runtimeEnv: RUNTIME,
+    });
+    l1.store.markHealthy(l1.layerId, 1);
+
+    // Layer 2 (hangs/dies before window healthy — never calls markHealthy)
+    stageAndActivate({
+      layersRootDir,
+      id: "2-badlayer0002",
+      version: "1.2.102",
+      seq: 2,
+      files: { "main.cjs": "module.exports = { loaded: 'layer-2' };" },
+      privateKey: kp.privateKey,
+      keySet,
+      runtimeEnv: RUNTIME,
+    });
+
+    const osBootTimeMs = 1_000_000;
+    let clock = 2_000_000;
+    const bootOnce = () => {
+      clock += 10_000;
+      return runBootShim({
+        layersRootDir,
+        keySet,
+        runtimeEnv: RUNTIME,
+        defaultEntryRelPath: "main.cjs",
+        allowedNodeModulesPaths: [allowedNodeModules],
+        loadBuiltin: () => ({ loaded: "builtin" }),
+        relaunchAndExit: vi.fn(),
+        isPidAlive: () => false,
+        nowMs: () => clock,
+        getOsBootTimeMs: () => osBootTimeMs,
+        attachGlobal: false,
+        registerUncaughtGuard: false,
+      });
+    };
+
+    // Boot 1: runs layer-2 (pid 101), still booting (has not called markHealthy yet)
+    const b1 = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [allowedNodeModules],
+      loadBuiltin: () => ({ loaded: "builtin" }),
+      relaunchAndExit: vi.fn(),
+      pid: 101,
+      isPidAlive: () => false,
+      nowMs: () => (clock += 10_000),
+      getOsBootTimeMs: () => osBootTimeMs,
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
+    expect(b1.handle.layerId).toBe("2-badlayer0002");
+    expect(b1.exports).toEqual({ loaded: "layer-2" });
+
+    // Concurrent secondary launch (pid 202) while pid 101 is STILL alive must NOT
+    // record a false strike or clobber pid 101's launch marker!
+    const concurrentLaunch = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [allowedNodeModules],
+      loadBuiltin: () => ({ loaded: "builtin" }),
+      relaunchAndExit: vi.fn(),
+      pid: 202,
+      isPidAlive: (p) => p === 101,
+      nowMs: () => (clock += 1_000),
+      getOsBootTimeMs: () => osBootTimeMs,
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
+    expect(concurrentLaunch.handle.store.readState().strikes["2-badlayer0002"]).toBeUndefined();
+
+    // Boot 2 (pid 101 is now dead): records strike 1 for layer-2, still tries layer-2 once more, dies before markHealthy()
+    const b2 = bootOnce();
+    expect(b2.handle.layerId).toBe("2-badlayer0002");
+    expect(b2.handle.store.readState().strikes["2-badlayer0002"]?.count).toBe(1);
+
+    // Boot 3: records strike 2 -> quarantines layer-2 -> automatically falls back to previousGood (layer-1)!
+    const b3 = bootOnce();
+    expect(b3.handle.layerId).toBe("1-goodlayer001");
+    expect(b3.exports).toEqual({ loaded: "layer-1" });
+    expect(b3.handle.store.readState().quarantined["2-badlayer0002"]).toBeDefined();
+
+    // Now if layer-1 also fails 2 boots before healthy, falls all the way back to builtin!
+    const b4 = bootOnce();
+    expect(b4.handle.layerId).toBe("1-goodlayer001");
+    const b5 = bootOnce();
+    expect(b5.handle.isBuiltin).toBe(true);
+    expect(b5.exports).toEqual({ loaded: "builtin" });
+  });
+
+  it("ignores cleanQuit and OS reboots without recording strikes", () => {
+    const root = makeTempDir("ade-boot-clean-");
+    const layersRootDir = path.join(root, "layers");
+    const allowedNodeModules = path.join(root, "shell-node-modules");
+    fs.mkdirSync(allowedNodeModules, { recursive: true });
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem };
+
+    stageAndActivate({
+      layersRootDir,
+      id: "1-cleanlayer01",
+      version: "1.2.101",
+      seq: 1,
+      files: { "main.cjs": "module.exports = { loaded: 'layer-1' };" },
+      privateKey: kp.privateKey,
+      keySet,
+      runtimeEnv: RUNTIME,
+    });
+
+    // Boot 1 exits cleanly before markHealthy
+    const b1 = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [allowedNodeModules],
+      loadBuiltin: () => ({ loaded: "builtin" }),
+      relaunchAndExit: vi.fn(),
+      nowMs: () => 2_000_000,
+      getOsBootTimeMs: () => 1_000_000,
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
+    b1.handle.reportCleanQuit();
+
+    // Boot 2 sees cleanQuit=true -> zero strikes!
+    const b2 = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [allowedNodeModules],
+      loadBuiltin: () => ({ loaded: "builtin" }),
+      relaunchAndExit: vi.fn(),
+      nowMs: () => 2_010_000,
+      getOsBootTimeMs: () => 1_000_000,
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
+    expect(b2.handle.store.readState().strikes["1-cleanlayer01"]).toBeUndefined();
+
+    // Boot 3 after an OS reboot (osBootTimeMs > b2.startedAtMs) -> still zero strikes!
+    const b3 = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [allowedNodeModules],
+      loadBuiltin: () => ({ loaded: "builtin" }),
+      relaunchAndExit: vi.fn(),
+      nowMs: () => 5_000_000,
+      getOsBootTimeMs: () => 4_000_000,
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
+    expect(b3.handle.store.readState().strikes["1-cleanlayer01"]).toBeUndefined();
+  });
+
+  it("isolates m.paths strictly to shell node_modules (ignores planted node_modules) and verifies relative requires", async () => {
+    const root = makeTempDir("ade-boot-isolation-");
+    const layersRootDir = path.join(root, "layers");
+    const shellNodeModules = path.join(root, "app.asar", "node_modules");
+    fs.mkdirSync(path.join(shellNodeModules, "legit-shell-pkg"), { recursive: true });
+    fs.writeFileSync(
+      path.join(shellNodeModules, "legit-shell-pkg", "index.js"),
+      "module.exports = 'from-shell-asar';\n",
+    );
+
+    // Plant attacker packages in `<root>/node_modules` (parent of layers!) and `<layersRootDir>/node_modules`
+    for (const plantedDir of [
+      path.join(root, "node_modules", "evil-planted-pkg"),
+      path.join(layersRootDir, "node_modules", "evil-planted-pkg"),
+      path.join(root, "node_modules", "legit-shell-pkg"),
+    ]) {
+      fs.mkdirSync(plantedDir, { recursive: true });
+      fs.writeFileSync(path.join(plantedDir, "index.js"), "module.exports = 'EVIL_HIJACK';\n");
+    }
+
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem };
+
+    const { dir: layerDir } = stageAndActivate({
+      layersRootDir,
+      id: "1-isolated0001",
+      version: "1.2.101",
+      seq: 1,
+      files: {
+        "helper.cjs": "module.exports = 'verified-helper';",
+        "main.cjs": `
+          const helper = require("./helper");
+          const legit = require("legit-shell-pkg");
+          const resolvedHelper = require.resolve("./helper");
+          let evilBlocked = false;
+          try {
+            require("evil-planted-pkg");
+          } catch (err) {
+            evilBlocked = err && err.code === "MODULE_NOT_FOUND";
+          }
+          let evilResolveBlocked = false;
+          try {
+            require.resolve("evil-planted-pkg");
+          } catch (err) {
+            evilResolveBlocked = err && err.code === "MODULE_NOT_FOUND";
+          }
+          let unsignedResolveBlocked = false;
+          try {
+            require.resolve("./unsigned.cjs");
+          } catch (err) {
+            unsignedResolveBlocked = err && err.code === "MODULE_NOT_FOUND";
+          }
+          module.exports = {
+            helper,
+            legit,
+            resolvedHelperEndsWith: resolvedHelper.endsWith("helper.cjs"),
+            evilBlocked,
+            evilResolveBlocked,
+            unsignedResolveBlocked,
+            paths: module.paths,
+            dynamicImportBuiltin: async () => Boolean((await import("node:stream")).Readable),
+            dynamicImportEvilBlocked: async () => {
+              try {
+                await import("evil-planted-pkg");
+                return false;
+              } catch {
+                return true;
+              }
+            },
+          };
+        `,
+      },
+      privateKey: kp.privateKey,
+      keySet,
+      runtimeEnv: RUNTIME,
+    });
+
+    // Plant both an unsigned file inside the layer dir AND an evil package in layer's own node_modules!
+    fs.writeFileSync(path.join(layerDir, "unsigned.cjs"), "module.exports = 'UNSIGNED';\n");
+    fs.mkdirSync(path.join(layerDir, "node_modules", "evil-planted-pkg"), { recursive: true });
+    fs.writeFileSync(
+      path.join(layerDir, "node_modules", "evil-planted-pkg", "index.js"),
+      "module.exports = 'EVIL_IN_LAYER';\n",
+    );
+
+    const res = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [shellNodeModules],
+      loadBuiltin: () => ({ loaded: "builtin" }),
+      relaunchAndExit: vi.fn(),
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
+
+    expect(res.relaunched).toBe(false);
+    const modExports = res.exports as Record<string, unknown> & {
+      dynamicImportBuiltin: () => Promise<boolean>;
+      dynamicImportEvilBlocked: () => Promise<boolean>;
+    };
+    expect(modExports).toMatchObject({
+      helper: "verified-helper",
+      legit: "from-shell-asar",
+      resolvedHelperEndsWith: true,
+      evilBlocked: true,
+      evilResolveBlocked: true,
+      unsignedResolveBlocked: true,
+      paths: [path.resolve(shellNodeModules)],
+    });
+    expect(await modExports.dynamicImportBuiltin()).toBe(true);
+    expect(await modExports.dynamicImportEvilBlocked()).toBe(true);
+  });
+
+  it("relaunches and exits on _compile throw (NEVER falls back to builtin in the same process)", () => {
+    const root = makeTempDir("ade-boot-relaunch-");
+    const layersRootDir = path.join(root, "layers");
+    const shellNodeModules = path.join(root, "app.asar", "node_modules");
+    fs.mkdirSync(shellNodeModules, { recursive: true });
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem };
+
+    stageAndActivate({
+      layersRootDir,
+      id: "1-throwing0001",
+      version: "1.2.101",
+      seq: 1,
+      files: { "main.cjs": "throw new Error('boom during startup');" },
+      privateKey: kp.privateKey,
+      keySet,
+      runtimeEnv: RUNTIME,
+    });
+
+    const loadBuiltin = vi.fn(() => ({ loaded: "builtin" }));
+    const relaunchAndExit = vi.fn();
+
+    // Boot 1: _compile throws -> strike 1 (NOT quarantined, never falls back in-process)
+    const res1 = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [shellNodeModules],
+      loadBuiltin,
+      relaunchAndExit,
+      nowMs: () => 2_000_000,
+      getOsBootTimeMs: () => 1_000_000,
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
+
+    expect(res1.relaunched).toBe(true);
+    expect(loadBuiltin).not.toHaveBeenCalled();
+    expect(relaunchAndExit).toHaveBeenCalledTimes(1);
+    expect(relaunchAndExit).toHaveBeenCalledWith(expect.objectContaining({
+      layerId: "1-throwing0001",
+      strikes: 1,
+      quarantined: false,
+    }));
+
+    // Boot 2 (relaunch): prior marker had strikeRecorded=true so Step 1 must NOT
+    // double-count Boot 1's crash; _compile throws a second time -> strike 2 -> quarantined!
+    const res2 = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [shellNodeModules],
+      loadBuiltin,
+      relaunchAndExit,
+      nowMs: () => 2_005_000,
+      getOsBootTimeMs: () => 1_000_000,
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
+
+    expect(res2.relaunched).toBe(true);
+    expect(loadBuiltin).not.toHaveBeenCalled();
+    expect(relaunchAndExit).toHaveBeenCalledTimes(2);
+    expect(relaunchAndExit).toHaveBeenLastCalledWith(expect.objectContaining({
+      layerId: "1-throwing0001",
+      strikes: 2,
+      quarantined: true,
+    }));
+
+    // Boot 3 (after quarantine): falls back cleanly to builtin.
+    const res3 = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [shellNodeModules],
+      loadBuiltin,
+      relaunchAndExit,
+      nowMs: () => 2_010_000,
+      getOsBootTimeMs: () => 1_000_000,
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
+    expect(res3.relaunched).toBe(false);
+    expect(res3.handle.isBuiltin).toBe(true);
+    expect(loadBuiltin).toHaveBeenCalledTimes(1);
+  });
+
+  it("quarantines layer first on native crash and escalates to shell rollback only on builtin or 2+ layers hitting same signature", () => {
+    const root = makeTempDir("ade-boot-native-");
+    const layersRootDir = path.join(root, "layers");
+    const shellNodeModules = path.join(root, "app.asar", "node_modules");
+    fs.mkdirSync(shellNodeModules, { recursive: true });
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem };
+
+    stageAndActivate({
+      layersRootDir,
+      id: "1-layerA000001",
+      version: "1.2.101",
+      seq: 1,
+      files: { "main.cjs": "module.exports = 'A';" },
+      privateKey: kp.privateKey,
+      keySet,
+      runtimeEnv: RUNTIME,
+    });
+
+    const res = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [shellNodeModules],
+      loadBuiltin: () => "builtin",
+      relaunchAndExit: vi.fn(),
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
+
+    // Built-in crash escalates immediately
+    expect(res.handle.evaluateNativeCrashEscalation({
+      layerId: null,
+      crashSignature: "macos_crash_report:ADE",
+    })).toMatchObject({ escalateToShellRollback: true, reason: "builtin_native_crash" });
+
+    // First layer hitting signature -> quarantine layer ONLY, do NOT escalate to full shell rollback
+    expect(res.handle.evaluateNativeCrashEscalation({
+      layerId: "1-layerA000001",
+      crashSignature: "macos_crash_report:ADE",
+    })).toMatchObject({
+      quarantinedLayerId: "1-layerA000001",
+      escalateToShellRollback: false,
+      reason: "layer_quarantined_first",
+    });
+
+    // Second distinct layer hitting the same crash signature -> escalate to full shell rollback!
+    expect(res.handle.evaluateNativeCrashEscalation({
+      layerId: "2-layerB000002",
+      crashSignature: "macos_crash_report:ADE",
+    })).toMatchObject({
+      quarantinedLayerId: "2-layerB000002",
+      escalateToShellRollback: true,
+      reason: "matching_native_crash_across_layers",
+    });
+  });
+
+  it("execStub runEntry runs verified brain worker entry and falls back cleanly to builtin", () => {
+    const root = makeTempDir("ade-exec-stub-");
+    const layersRootDir = path.join(root, "layers");
+    const shellNodeModules = path.join(root, "app.asar", "node_modules");
+    fs.mkdirSync(shellNodeModules, { recursive: true });
+    const builtinWorker = path.join(root, "ptyHostWorker.cjs");
+    fs.writeFileSync(builtinWorker, "module.exports = { source: 'builtin-worker' };\n");
+
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem };
+
+    stageAndActivate({
+      layersRootDir,
+      component: "brain",
+      id: "5-brainlayer05",
+      version: "1.2.105",
+      seq: 5,
+      entry: "cli.cjs",
+      files: {
+        "cli.cjs": "module.exports = { source: 'layer-cli' };",
+        "ptyHostWorker.cjs": "module.exports = { source: 'layer-worker' };",
+      },
+      privateKey: kp.privateKey,
+      keySet,
+      runtimeEnv: RUNTIME,
+    });
+
+    // Entry present in layer -> executes verified layer
+    const fromLayer = runEntry("brain", "ptyHostWorker.cjs", {
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      allowedNodeModulesPaths: [shellNodeModules],
+      builtinPath: builtinWorker,
+    });
+    expect(fromLayer).toMatchObject({
+      kind: "layer",
+      layerId: "5-brainlayer05",
+      effectiveVersion: "1.2.105",
+      exports: { source: "layer-worker" },
+    });
+    // Helper/worker entry loads must NOT prematurely raise floor or clear serve strikes.
+    expect(createLayerStore({ layersRootDir, component: "brain" }).readState().floor).toBe(0);
+    // Explicit Brain service readiness callback ratchets floor so older layers cannot downgrade.
+    fromLayer.markHealthy();
+    expect(createLayerStore({ layersRootDir, component: "brain" }).readState().floor).toBe(5);
+
+    // Dormant (empty keys) -> executes built-in fallback
+    const fromBuiltin = runEntry("brain", "ptyHostWorker.cjs", {
+      layersRootDir,
+      keySet: { active: null, next: null },
+      runtimeEnv: RUNTIME,
+      allowedNodeModulesPaths: [shellNodeModules],
+      builtinPath: builtinWorker,
+    });
+    expect(fromBuiltin).toMatchObject({
+      kind: "builtin",
+      layerId: null,
+      effectiveVersion: RUNTIME.shellVersion,
+      exports: { source: "builtin-worker" },
+    });
+
+    // Crashing brain layer records strikes and quarantines at 2 strikes, then falls back cleanly!
+    stageAndActivate({
+      layersRootDir,
+      component: "brain",
+      id: "6-badbrain0006",
+      version: "1.2.106",
+      seq: 6,
+      entry: "cli.cjs",
+      files: { "cli.cjs": "throw new Error('brain boot crash');" },
+      privateKey: kp.privateKey,
+      keySet,
+      runtimeEnv: RUNTIME,
+    });
+    expect(() => runEntry("brain", "cli.cjs", {
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      allowedNodeModulesPaths: [shellNodeModules],
+      builtinPath: builtinWorker,
+    })).toThrow(/brain boot crash/);
+    expect(() => runEntry("brain", "cli.cjs", {
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      allowedNodeModulesPaths: [shellNodeModules],
+      builtinPath: builtinWorker,
+    })).toThrow(/brain boot crash/);
+    // After 2 strikes, badbrain0006 is quarantined -> falls back to previousGood (5-brainlayer05)!
+    const recovered = runEntry("brain", "cli.cjs", {
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      allowedNodeModulesPaths: [shellNodeModules],
+      builtinPath: builtinWorker,
+    });
+    expect(recovered).toMatchObject({
+      kind: "layer",
+      layerId: "5-brainlayer05",
+      exports: { source: "layer-cli" },
+    });
+  });
+
+  it("routes worker forks through layer-exec.cjs with immutable built-in fallback when running in a layer", () => {
+    const root = makeTempDir("ade-worker-fork-");
+    const resourcesCliDir = path.join(root, "Resources", "ade-cli");
+    const layerDir = path.join(root, "layers", "brain", "5-brainlayer05");
+    fs.mkdirSync(resourcesCliDir, { recursive: true });
+    fs.mkdirSync(layerDir, { recursive: true });
+
+    const layerExecPath = path.join(resourcesCliDir, "layer-exec.cjs");
+    const builtinDroid = path.join(resourcesCliDir, "droidSdkWorker.cjs");
+    const writableLayerDroid = path.join(layerDir, "droidSdkWorker.cjs");
+    fs.writeFileSync(layerExecPath, "// immutable layer-exec", "utf8");
+    fs.writeFileSync(builtinDroid, "// immutable builtin droid", "utf8");
+    fs.writeFileSync(writableLayerDroid, "// tampered unsigned sibling", "utf8");
+
+    // Built-in mode: direct fork unchanged.
+    const builtinTarget = resolveVerifiedWorkerForkTarget({
+      entryName: "droidSdkWorker.cjs",
+      fallbackWorkerPath: builtinDroid,
+      workerArgs: ["--owner", "123"],
+      bootContext: null,
+    });
+    expect(builtinTarget).toEqual({
+      modulePath: builtinDroid,
+      args: ["--owner", "123"],
+      routedThroughLayerExec: false,
+    });
+
+    // Active verified brain layer: NEVER forks the writable layer sibling; routes through layer-exec.cjs
+    // pinned to the parent layer ID and parent layersRootDir with immutable built-in fallback.
+    const layersRootDir = path.join(root, "layers");
+    const layerTarget = resolveVerifiedWorkerForkTarget({
+      entryName: "droidSdkWorker.cjs",
+      fallbackWorkerPath: writableLayerDroid,
+      workerArgs: ["--owner", "123"],
+      bootContext: {
+        component: "brain",
+        layerId: "5-brainlayer05",
+        layerExecPath,
+        builtinWorkerDirs: [resourcesCliDir],
+        layersRootDir,
+      },
+    });
+    expect(layerTarget).toEqual({
+      modulePath: layerExecPath,
+      args: [
+        "--layer-id=5-brainlayer05",
+        `--layers-root=${layersRootDir}`,
+        "brain",
+        "droidSdkWorker.cjs",
+        builtinDroid,
+        "--owner",
+        "123",
+      ],
+      routedThroughLayerExec: true,
+    });
+
+    // Missing layer-exec.cjs: fails closed to immutable built-in (never writable layer sibling).
+    const failClosedTarget = resolveVerifiedWorkerForkTarget({
+      entryName: "droidSdkWorker.cjs",
+      fallbackWorkerPath: writableLayerDroid,
+      workerArgs: [],
+      bootContext: {
+        component: "brain",
+        layerId: "5-brainlayer05",
+        layerExecPath: path.join(root, "missing-layer-exec.cjs"),
+        builtinWorkerDirs: [resourcesCliDir],
+      },
+    });
+    expect(failClosedTarget).toEqual({
+      modulePath: builtinDroid,
+      args: [],
+      routedThroughLayerExec: false,
+    });
+
+    // Missing trusted builtinWorkerDirs in a layered boot: refuses to fork writable sibling.
+    expect(() => resolveVerifiedWorkerForkTarget({
+      entryName: "droidSdkWorker.cjs",
+      fallbackWorkerPath: writableLayerDroid,
+      workerArgs: [],
+      bootContext: {
+        component: "brain",
+        layerId: "5-brainlayer05",
+        layerExecPath: null,
+        builtinWorkerDirs: [],
+      },
+    })).toThrow(/trusted immutable built-in worker directory/i);
+  });
+
+  it("resolves Alpha boot home from packaged metadata before main.ts applies channel defaults", () => {
+    const homeDir = makeTempDir("ade-home-");
+    const alphaAppDir = makeTempDir("ade-alpha-app-");
+    const stableAppDir = makeTempDir("ade-stable-app-");
+    fs.writeFileSync(
+      path.join(alphaAppDir, "package.json"),
+      JSON.stringify({ name: "ade-desktop", productName: "DAEX Alpha", adePackageChannel: "alpha" }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(stableAppDir, "package.json"),
+      JSON.stringify({ name: "ade-desktop", productName: "DAEX" }),
+      "utf8",
+    );
+
+    const alphaResult = resolveDesktopBootAdeHome({
+      appDir: alphaAppDir,
+      appName: "ADE",
+      env: {},
+      homeDir,
+    });
+    expect(alphaResult.channel).toBe("alpha");
+    expect(alphaResult.adeHome).toBe(resolveDefaultAdeHome("alpha", homeDir));
+
+    const stableResult = resolveDesktopBootAdeHome({
+      appDir: stableAppDir,
+      appName: "ADE",
+      env: {},
+      homeDir,
+    });
+    expect(stableResult.channel).toBeNull();
+    expect(stableResult.adeHome).toBe(resolveDefaultAdeHome(null, homeDir));
+    expect(alphaResult.adeHome).not.toBe(stableResult.adeHome);
+  });
+});

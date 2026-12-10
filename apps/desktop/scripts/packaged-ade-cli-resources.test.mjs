@@ -57,6 +57,8 @@ test("reports every missing runtime-critical ADE CLI payload", () => {
       { relativePath: "usageLedgerWorker.cjs" },
     ]),
     [
+      "cli-impl.cjs",
+      "layer-exec.cjs",
       "watchdogCheck.cjs",
       "bootstrap.cjs",
       "ptyHostWorker.cjs",

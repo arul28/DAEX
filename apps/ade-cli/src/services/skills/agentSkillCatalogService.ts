@@ -3,6 +3,13 @@ import path from "node:path";
 
 import { parseYaml } from "../../../../desktop/src/main/services/shared/lazyPackages";
 import { isPathEscapeError, readFileWithinRootSecure } from "../../../../desktop/src/main/services/shared/utils";
+import {
+  createLayerStore,
+  resolveLayersRootDir,
+  resolveLayerSigningConfig,
+  type VerifiedLayerReader,
+} from "../../../../desktop/src/main/services/shared/layers";
+import { resolveMachineAdeDir } from "../projects/machineLayout";
 
 import {
   adeAccessWithheldAgentSkills,
@@ -110,9 +117,97 @@ function realpathOrNull(target: string): string | null {
   }
 }
 
+declare const __ADE_VERSION__: string | undefined;
+
 function isInside(root: string, target: string): boolean {
-  const relative = path.relative(root, target);
+  const normRoot = process.platform === "win32" || process.platform === "darwin" ? root.toLowerCase() : root;
+  const normTarget = process.platform === "win32" || process.platform === "darwin" ? target.toLowerCase() : target;
+  const relative = path.relative(normRoot, normTarget);
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+function isPackagedSkillsCatalogRuntime(): boolean {
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  if (typeof resourcesPath === "string" && resourcesPath.trim()) {
+    return (
+      fs.existsSync(path.join(resourcesPath, "app.asar"))
+      || fs.existsSync(path.join(resourcesPath, "app-arm64.asar"))
+      || fs.existsSync(path.join(resourcesPath, "app-x64.asar"))
+    );
+  }
+  if (typeof __dirname === "string" && path.basename(__dirname).toLowerCase() === "ade-cli") {
+    const parent = path.dirname(__dirname);
+    return (
+      fs.existsSync(path.join(parent, "app.asar"))
+      || fs.existsSync(path.join(parent, "app-arm64.asar"))
+      || fs.existsSync(path.join(parent, "app-x64.asar"))
+    );
+  }
+  return false;
+}
+
+function resolveSkillsLayersDir(env?: NodeJS.ProcessEnv): string | null {
+  try {
+    const adeHome = resolveMachineAdeDir(env ?? process.env);
+    const dir = path.join(resolveLayersRootDir(adeHome), "skills");
+    return realpathOrNull(dir) ?? path.resolve(dir);
+  } catch {
+    return null;
+  }
+}
+
+function verifySkillsLayerIfManaged(
+  candidateRoot: string,
+  env?: NodeJS.ProcessEnv,
+): { managed: false } | { managed: true; reader: VerifiedLayerReader | null } {
+  const effectiveEnv = env ?? process.env;
+  const adeHome = resolveMachineAdeDir(effectiveEnv);
+  const lexicalSkillsLayersDir = path.resolve(path.join(resolveLayersRootDir(adeHome), "skills"));
+  const lexicalCandidate = path.resolve(candidateRoot);
+  const skillsLayersDir = resolveSkillsLayersDir(effectiveEnv);
+  const realRoot = realpathOrNull(candidateRoot);
+
+  // Classify lexical managed locations BEFORE resolving symlinks so a symlink
+  // planted at `<adeHome>/layers/skills/<id>` pointing outside cannot escape
+  // into the unmanaged filesystem reader.
+  const isLexicallyManaged = isInside(lexicalSkillsLayersDir, lexicalCandidate)
+    && canonicalRootKey(lexicalCandidate) !== canonicalRootKey(lexicalSkillsLayersDir);
+  const isCanonicallyManaged = Boolean(
+    skillsLayersDir
+    && realRoot
+    && isInside(skillsLayersDir, realRoot)
+    && canonicalRootKey(realRoot) !== canonicalRootKey(skillsLayersDir),
+  );
+  if (!isLexicallyManaged && !isCanonicallyManaged) {
+    return { managed: false };
+  }
+  if (!skillsLayersDir || !realRoot || !isCanonicallyManaged) {
+    return { managed: true, reader: null };
+  }
+  const signingConfig = resolveLayerSigningConfig({
+    isPackaged: isPackagedSkillsCatalogRuntime(),
+    env: effectiveEnv,
+  });
+  const shellVersion = typeof __ADE_VERSION__ === "string" && __ADE_VERSION__.trim()
+    ? __ADE_VERSION__.trim()
+    : (effectiveEnv.ADE_APP_VERSION?.trim() || "0.0.0");
+  const store = createLayerStore({
+    layersRootDir: resolveLayersRootDir(adeHome),
+    component: "skills",
+  });
+  const resolved = store.resolveActive({
+    keySet: signingConfig.keySet,
+    runtimeEnv: {
+      shellVersion,
+      bakedFloor: signingConfig.bakedFloor,
+    },
+    verifyAllFiles: true,
+    rejectUndeclaredFiles: true,
+  });
+  if (resolved.kind !== "layer" || canonicalRootKey(resolved.dir) !== canonicalRootKey(realRoot)) {
+    return { managed: true, reader: null };
+  }
+  return { managed: true, reader: resolved.reader };
 }
 
 function buildCatalog(
@@ -158,6 +253,43 @@ function buildCatalog(
       dirents = fs.readdirSync(candidate.root, { withFileTypes: true });
     } catch (error) {
       report(candidate.root, error);
+      continue;
+    }
+
+    // If this root lives under `<adeHome>/layers/skills/`, enforce signed
+    // manifest verification (rejecting undeclared/unsigned files and reading
+    // every SKILL.md strictly through `VerifiedLayerReader` on every read).
+    const managedLayer = verifySkillsLayerIfManaged(candidate.root, env);
+    if (managedLayer.managed) {
+      if (!managedLayer.reader) continue;
+      for (const relPath of managedLayer.reader.listFiles()) {
+        const parts = relPath.split("/");
+        if (parts.length !== 2 || parts[1] !== "SKILL.md") continue;
+        const folderName = parts[0]!;
+        const skillPath = path.join(managedLayer.reader.dir, folderName, "SKILL.md");
+        if (isPersonal(path.join(managedLayer.reader.dir, folderName))) continue;
+        let content: string;
+        try {
+          content = managedLayer.reader.readFile(relPath).toString("utf8");
+        } catch (error) {
+          report(skillPath, error);
+          continue;
+        }
+        const parsed = parseSkillFile(content, folderName);
+        const name = parsed.name ?? folderName;
+        const nameKey = normalizedSkillName(name);
+        if (!nameKey || byName.has(nameKey)) continue;
+        byName.set(nameKey, {
+          entry: {
+            name,
+            description: parsed.description,
+            path: skillPath,
+            source: candidate.source,
+          },
+          body: parsed.body,
+          content,
+        });
+      }
       continue;
     }
 
@@ -270,9 +402,20 @@ export function readAgentSkillFile(
     throw new AgentSkillFileError(`${file} is not a Markdown file inside the ${entry.name} skill.`);
   }
   try {
+    const layerRootCandidate = path.dirname(skillDir);
+    const managedLayer = verifySkillsLayerIfManaged(layerRootCandidate);
+    if (managedLayer.managed) {
+      if (!managedLayer.reader) {
+        throw new AgentSkillFileError(`The ${entry.name} skill layer failed signature verification.`);
+      }
+      const relInLayer = `${path.basename(skillDir)}/${lexical.split(path.sep).join("/")}`;
+      const content = managedLayer.reader.readFile(relInLayer).toString("utf8");
+      return { relative: lexical, path: path.join(skillDir, lexical), content };
+    }
     const content = readFileWithinRootSecure(skillDir, lexical).toString("utf8");
     return { relative: lexical, path: path.join(skillDir, lexical), content };
   } catch (error) {
+    if (error instanceof AgentSkillFileError) throw error;
     if (isPathEscapeError(error)) {
       throw new AgentSkillFileError(`${file} is not a Markdown file inside the ${entry.name} skill.`);
     }

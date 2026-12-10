@@ -280,7 +280,10 @@ function relaunchAppImageWithoutInheritedFiles(updater: AutoUpdaterLike): void {
  * reading its executor) loads it first, so everything after the load talks to
  * the real updater as before.
  */
-function lazyElectronAutoUpdater(logger?: Pick<Logger, "warn">): AutoUpdaterLike {
+function lazyElectronAutoUpdater(
+  logger?: Pick<Logger, "warn">,
+  effectiveCurrentVersion?: string,
+): AutoUpdaterLike {
   let real: AutoUpdaterLike | null = null;
   const written = new Map<PropertyKey, unknown>();
   const replay: Array<(updater: AutoUpdaterLike) => void> = [];
@@ -289,6 +292,23 @@ function lazyElectronAutoUpdater(logger?: Pick<Logger, "warn">): AutoUpdaterLike
     // Resolved through require so the module stays external and loads here.
     const electronUpdater = require("electron-updater") as { autoUpdater: AppUpdater; DebUpdater?: DebUpdaterClass };
     const loaded = electronUpdater.autoUpdater as unknown as AutoUpdaterLike;
+    // When running on a verified JS layer whose effective version is newer than
+    // the immutable shell binary's `app.getVersion()`, align electron-updater's
+    // `currentVersion` SemVer so it never re-offers the already-applied version.
+    const trimmedEffective = effectiveCurrentVersion?.trim();
+    const existingCurrent = electronUpdater.autoUpdater.currentVersion as unknown as
+      | { version?: string; constructor: new (v: string) => unknown }
+      | undefined;
+    if (trimmedEffective && existingCurrent && existingCurrent.version !== trimmedEffective) {
+      try {
+        (electronUpdater.autoUpdater as unknown as { currentVersion: unknown }).currentVersion =
+          new existingCurrent.constructor(trimmedEffective);
+      } catch (error) {
+        logger?.warn("autoUpdate.effective_version_override_failed", {
+          message: formatErrorMessage(error),
+        });
+      }
+    }
     relaunchAppImageWithoutInheritedFiles(loaded);
     const { DebUpdater } = electronUpdater;
     if (process.platform === "linux" && DebUpdater && loaded instanceof (DebUpdater as unknown as new () => object)) {
@@ -359,6 +379,8 @@ function lazyElectronAutoUpdater(logger?: Pick<Logger, "warn">): AutoUpdaterLike
 type CreateAutoUpdateServiceArgs = {
   logger: Logger;
   currentVersion: string;
+  /** Immutable shell binary version (used for rollback `fromVersion` metadata when a JS layer is active). */
+  shellVersion?: string;
   globalStatePath: string;
   updater?: AutoUpdaterLike;
   /**
@@ -940,6 +962,7 @@ function applyUpdateInfo(
 export function createAutoUpdateService({
   logger,
   currentVersion,
+  shellVersion,
   globalStatePath,
   updater: injectedUpdater,
   beforeQuitAndInstall,
@@ -1005,7 +1028,7 @@ export function createAutoUpdateService({
   // The default updater attaches the .deb install itself when it loads.
   // Reading its fields here would load electron-updater on every launch.
   if (injectedUpdater && platform === "linux") attachBackgroundDebInstallIfDebUpdater(injectedUpdater);
-  const updater = injectedUpdater ?? lazyElectronAutoUpdater(logger);
+  const updater = injectedUpdater ?? lazyElectronAutoUpdater(logger, currentVersion);
   updater.logger = null;
   // Manual download is required so ADE can preflight the updater cache volume
   // after discovering the artifact size but before bytes are written.
@@ -3466,10 +3489,11 @@ export function createAutoUpdateService({
         });
       }
       const isAutomaticInstall = options.automaticInstall === true || options.closeAfterInstall === true;
+      const rollbackFromVersion = shellVersion?.trim() || currentVersion;
       writeGlobalState(globalStatePath, {
         ...stateBeforeInstall,
         pendingInstallUpdate: {
-          fromVersion: currentVersion,
+          fromVersion: rollbackFromVersion,
           targetVersion: snapshot.version ?? installVersion,
           releaseNotesUrl: snapshot.releaseNotesUrl,
           requestedAt: now(),
