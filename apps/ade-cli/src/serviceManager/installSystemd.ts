@@ -11,6 +11,8 @@ import {
   renderCommand,
   resolveAdeServeCommand,
   RUNTIME_SERVICE_HANDOVER_TIMEOUT_MS,
+  runtimeServiceMutationRefusal,
+  runtimeServiceMutationsDisabled,
   serviceManagerResultText,
   type ServiceManagerResult,
   type ServiceManagerSpawnSync,
@@ -266,6 +268,11 @@ export async function installSystemdService(
   const env = deps.env ?? process.env;
   const homeDir = deps.homeDir ?? os.homedir();
   const targetPath = servicePath(homeDir, ADE_RUNTIME_SERVICE_NAME, env);
+  // `enable --now` and `systemctl restart` below restart the unit. A caller
+  // with no injected runner is the real one: never from a test.
+  if (!deps.spawnSync && runtimeServiceMutationsDisabled()) {
+    return runtimeServiceMutationRefusal({ action: "install", path: targetPath });
+  }
   const command = deps.command ?? resolveAdeServeCommand();
   const adeHome = command.env?.ADE_HOME?.trim() || env.ADE_HOME?.trim() || resolveDefaultAdeHome(null, homeDir);
   const socketPath = path.join(adeHome, "sock", "ade.sock");
@@ -529,11 +536,16 @@ export async function uninstallSystemdService(
   const run = deps.spawnSync ?? spawnSync;
   const env = deps.env ?? process.env;
   const homeDir = deps.homeDir ?? os.homedir();
+  const targetPath = servicePath(homeDir, ADE_RUNTIME_SERVICE_NAME, env);
+  // `disable --now` stops the unit. A caller with no injected runner is the
+  // real one: never boot the service down from a test.
+  if (!deps.spawnSync && runtimeServiceMutationsDisabled()) {
+    return runtimeServiceMutationRefusal({ action: "uninstall", path: targetPath });
+  }
   if (!isSystemdUserManagerUsable(run)) {
     // `stopUnsupervised` always yields a result.
     return (await uninstallDetachedRuntimeService({ env, homeDir, spawnSync: run, stopUnsupervised: true }))!;
   }
-  const targetPath = servicePath(homeDir, ADE_RUNTIME_SERVICE_NAME, env);
   const unitName = serviceUnitName();
   // `disable --now` stops the unit's whole cgroup, this command included when it runs inside that brain.
   const selfBlock = systemdSelfMutationRefusal({

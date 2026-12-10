@@ -3144,8 +3144,14 @@ setInterval(() => {}, 1000);
 
     function isolatedPool(options: { preferServiceRepair: boolean; serviceInstalled: boolean }) {
       const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      // Never the real services: this test must not touch the machine's
+      // service. The kickstart fake matters as much as the installer one — the
+      // pool's older-brain retirement used to fall through to a real
+      // `launchctl kickstart -k`, restarting this Mac's brain.
+      const kickstart = vi.fn(async () => ({ ok: true, domain: "gui/test", error: null }));
       const pool = new LocalRuntimeConnectionPool("1.2.3", logger as never, {
         preferServiceRepair: options.preferServiceRepair,
+        kickstartMacServiceAsync: kickstart,
       });
       const internals = pool as unknown as {
         activeConnection: { client: unknown; child: null; socketPath: string } | null;
@@ -3159,12 +3165,12 @@ setInterval(() => {}, 1000);
       internals.lastIsolatedServiceRepairMs = Date.now();
       internals.serviceInstallStatus = { ...internals.serviceInstallStatus, state: options.serviceInstalled ? "installed" : "failed" };
       internals.activeConnection = { client: { close: vi.fn() }, child: null, socketPath: "/tmp/ade-isolated-test.sock" };
-      return { pool, logger, internals };
+      return { pool, logger, internals, kickstart };
     }
 
     it("asks a strictly older brain to shut down, once", async () => {
       const brain = await startOldBrain("1.2.0");
-      const { pool, logger, internals } = isolatedPool({ preferServiceRepair: true, serviceInstalled: true });
+      const { pool, logger, internals, kickstart } = isolatedPool({ preferServiceRepair: true, serviceInstalled: true });
       try {
         await internals.tryRecoverFromIsolatedRuntime(brain.endpoint);
         await brain.saw("shutdown-requested");
@@ -3173,6 +3179,10 @@ setInterval(() => {}, 1000);
           "local_runtime.older_brain_shutdown_requested",
           expect.objectContaining({ runtimePid: brain.child.pid, runtimeVersion: "1.2.0" }),
         );
+        // The replacement is started at once instead of waiting out launchd's
+        // ThrottleInterval — through the pool's injected kickstart, never the
+        // machine's real `launchctl kickstart -k`.
+        expect(kickstart).toHaveBeenCalledTimes(1);
         // The same pid is never asked twice, even if it were still answering.
         const internalsWithPids = pool as unknown as { retiredOlderBrainPids: Set<number> };
         expect(internalsWithPids.retiredOlderBrainPids.has(brain.child.pid!)).toBe(true);

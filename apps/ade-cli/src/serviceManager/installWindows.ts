@@ -27,6 +27,8 @@ import {
   resolveAdeServeCommand,
   resolveRuntimeServiceName,
   RUNTIME_SERVICE_YOUNG_BRAIN_MS,
+  runtimeServiceMutationRefusal,
+  runtimeServiceMutationsDisabled,
   sameWindowsProcess,
   serviceManagerResultText,
   WINDOWS_HANDOVER_TIMEOUT_MS,
@@ -1655,6 +1657,15 @@ function windowsSelfMutationRefusal(
 export async function installWindowsService(
   deps: WindowsServiceManagerDeps = {},
 ): Promise<ServiceManagerResult> {
+  // The real install ends and re-runs the scheduled task. A caller with no
+  // injected runner is the real one: never from a test.
+  if (!deps.spawnSync && runtimeServiceMutationsDisabled()) {
+    return runtimeServiceMutationRefusal({
+      action: "install",
+      path: null,
+      serviceName: resolvedServiceName(deps),
+    });
+  }
   try {
     return await withWindowsServiceInstallLock(deps, "install", () => installWindowsServiceImpl(deps));
   } catch (error) {
@@ -2161,6 +2172,15 @@ async function installWindowsServiceImpl(
 export async function uninstallWindowsService(
   deps: WindowsServiceManagerDeps = {},
 ): Promise<ServiceManagerResult> {
+  // Ends and deletes the scheduled task. A caller with no injected runner is
+  // the real one: never from a test.
+  if (!deps.spawnSync && runtimeServiceMutationsDisabled()) {
+    return runtimeServiceMutationRefusal({
+      action: "uninstall",
+      path: null,
+      serviceName: resolvedServiceName(deps),
+    });
+  }
   try {
     return await withWindowsServiceInstallLock(deps, "uninstall", () => uninstallWindowsServiceImpl(deps));
   } catch (error) {

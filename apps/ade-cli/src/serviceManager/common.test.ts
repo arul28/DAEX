@@ -1225,6 +1225,23 @@ describe("launchd service install", () => {
     expect(asyncOutcome.domain).toBe(`gui/${uid}`);
   });
 
+  // A desktop test that faked only the installer once fell through to the real
+  // `launchctl kickstart -k` here, restarting this Mac's brain and every chat
+  // on it. With no injected runner, the entry point must refuse before it
+  // spawns anything.
+  it("refuses to kickstart the machine's service from a test run", async () => {
+    const previousPath = process.env.PATH;
+    // Belt and braces: even a regressed guard cannot reach the real launchctl,
+    // because no tool resolves on this PATH.
+    process.env.PATH = makeTempHome("ade-kickstart-guard-");
+    try {
+      expect(kickstartLaunchdServiceImmediate()).toEqual({ ok: false, domain: null, error: "disabled_in_test" });
+      await expect(kickstartLaunchdServiceImmediateAsync()).resolves.toEqual({ ok: false, domain: null, error: "disabled_in_test" });
+    } finally {
+      process.env.PATH = previousPath;
+    }
+  });
+
   it("reloads an unchanged launch agent when it is loaded but stopped", async () => {
     const homeDir = makeTempHome("ade-launchd-stopped-");
     const servicePath = launchAgentPath(homeDir);

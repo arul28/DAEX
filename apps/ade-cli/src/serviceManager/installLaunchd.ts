@@ -19,6 +19,9 @@ import {
   resolveAdeServeCommand,
   RUNTIME_SERVICE_HANDOVER_TIMEOUT_MS,
   runServiceCommandAsync,
+  runtimeServiceMutationRefusal,
+  runtimeServiceMutationsDisabled,
+  runtimeServiceMutationsDisabledByTestRunner,
   serviceManagerResultText,
   sleepSync,
   type ServiceManagerProcessResult,
@@ -382,6 +385,12 @@ export function kickstartLaunchdServiceImmediate(
   run: ServiceManagerSpawnSync = spawnSync,
   options: { label?: string } = {},
 ): LaunchdKickstartRestartResult {
+  // The default runner is the real `launchctl`: a test that forgot to inject
+  // its own fake must never restart the machine's service (see
+  // `runtimeServiceMutationsDisabled`).
+  if (run === spawnSync && runtimeServiceMutationsDisabled()) {
+    return { ok: false, domain: null, error: "disabled_in_test" };
+  }
   const uid = currentUid();
   const label = options.label ?? ADE_RUNTIME_SERVICE_NAME;
   let firstError: string | null = null;
@@ -401,6 +410,9 @@ export async function kickstartLaunchdServiceImmediateAsync(
     runAsync?: typeof runServiceCommandAsync;
   } = {},
 ): Promise<LaunchdKickstartRestartResult> {
+  if (!options.runAsync && runtimeServiceMutationsDisabled()) {
+    return { ok: false, domain: null, error: "disabled_in_test" };
+  }
   const uid = currentUid();
   const label = options.label ?? ADE_RUNTIME_SERVICE_NAME;
   const timeoutMs = options.timeoutMs ?? LAUNCHD_KICKSTART_ASYNC_TIMEOUT_MS;
@@ -440,6 +452,10 @@ function captureLaunchdKickstartFallback(step: "install_fast_restart" | "install
  * launchd's reason instead of only "no replacement pid".
  */
 export function kickstartLaunchdService(run: ServiceManagerSpawnSync = spawnSync): string | null {
+  // The launchd watchdog legitimately calls this with
+  // ADE_DISABLE_RUNTIME_SERVICE_INSTALL=1 (it may kickstart, never install), so
+  // only a test run refuses here.
+  if (run === spawnSync && runtimeServiceMutationsDisabledByTestRunner()) return "disabled_in_test";
   const uid = currentUid();
   // The job lands in the gui domain from a desktop session and in the user
   // domain from ssh; `getLoadedLaunchdState` reads the same pair. The gui
@@ -495,6 +511,12 @@ export async function installLaunchdService(
   const env = deps.env ?? process.env;
   const homeDir = deps.homeDir ?? os.homedir();
   const servicePath = launchAgentPath(homeDir);
+  // The real installer restarts (and can boot out) the machine's service: a
+  // caller that did not inject its own runner must not reach it from a test.
+  // `process.env`, not `deps.env`: the check is about this process.
+  if (!deps.spawnSync && runtimeServiceMutationsDisabled()) {
+    return runtimeServiceMutationRefusal({ action: "install", path: servicePath });
+  }
   const command = deps.command ?? resolveAdeServeCommand();
   const adeHome = command.env?.ADE_HOME?.trim() || env.ADE_HOME?.trim() || resolveDefaultAdeHome(null, homeDir);
   const socketPath = path.join(adeHome, "sock", "ade.sock");
@@ -859,6 +881,11 @@ export function uninstallLaunchdService(deps: LaunchdServiceUninstallDeps = {}):
   const run = deps.spawnSync ?? spawnSync;
   const env = deps.env ?? process.env;
   const servicePath = launchAgentPath(deps.homeDir);
+  // Boots the service out of launchd. A caller that did not inject a runner
+  // must not do that from a test (or from a process told not to manage it).
+  if (!deps.spawnSync && runtimeServiceMutationsDisabled()) {
+    return runtimeServiceMutationRefusal({ action: "uninstall", path: servicePath });
+  }
   const loaded = getLoadedLaunchdState(run);
   const selfBlock = refuseSelfServiceMutation({
     action: "uninstall",
