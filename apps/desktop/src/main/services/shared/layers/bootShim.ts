@@ -63,7 +63,7 @@ export type DaexBootHandle = {
   readonly store: LayerStore;
   markHealthy: () => void;
   reportCleanQuit: () => void;
-  getVerifiedReader: () => VerifiedLayerReader | null;
+  getVerifiedReader: (layerName?: string) => VerifiedLayerReader | null;
   setRuntimeHooks: (hooks: BootRuntimeHooks) => void;
   getRuntimeHooks: () => BootRuntimeHooks;
   /** Attached by the Desktop boot-shim adapter (`bootShimEntry.ts`) for unified crash referee ownership. */
@@ -778,7 +778,8 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
         // Best-effort hook.
       }
     },
-    getVerifiedReader(): VerifiedLayerReader | null {
+    getVerifiedReader(layerName?: string): VerifiedLayerReader | null {
+      if (layerName && layerName !== component) return null;
       return verifiedReader;
     },
     setRuntimeHooks(hooks: BootRuntimeHooks): void {
