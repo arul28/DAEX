@@ -3,7 +3,8 @@ import { Chats, Code } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import type { CtoAvatarState } from "../../../shared/types";
 import { botBadges } from "../../../shared/botRegistry";
-import { selectActiveProjectStateKey, useAppStore, type WorkDraftKind } from "../../state/appStore";
+import { selectActiveProjectStateKey, useAppStore, type WorkDraftKind, type WorkProjectViewState } from "../../state/appStore";
+import { noteNewDraftRequested } from "../../lib/draftLaunchJobs";
 import { SceneFrost } from "../../scene/SceneFrost";
 import { scoutRoute, useMainScout } from "../bots/useMainScout";
 import { CtoAvatar } from "../cto/avatar/CtoAvatar";
@@ -14,6 +15,38 @@ import { pressActivation } from "../../lib/pressActivation";
 import { slideStartModeThumb } from "./startModeThumb";
 
 export type StartMode = WorkDraftKind | "scout";
+
+/** Switches from a scout or scout-setup view back to a clean Chat/CLI draft on `/work`. */
+export function openWorkDraftFromScout(
+  scopeKey: string,
+  kind: WorkDraftKind,
+  setWorkViewState: (key: string, updater: (prev: WorkProjectViewState) => WorkProjectViewState) => void,
+  navigate: (to: string) => void,
+): void {
+  noteNewDraftRequested(scopeKey);
+  setWorkViewState(scopeKey, (prev) => ({
+    ...prev,
+    draftKind: kind,
+    activeItemId: null,
+    selectedItemId: null,
+    workSidebarOpen: false,
+    workViewMode: "list",
+    workFocusGrid: false,
+  }));
+  navigate("/work");
+}
+
+function scoutStartDescription(args: {
+  hasScout: boolean;
+  waiting: boolean;
+  isStandaloneBot: boolean;
+  name: string;
+}): string {
+  if (!args.hasScout) return `Set up a ${BRAND.BOT_NOUN} for this project.`;
+  if (args.waiting) return `${args.name} is waiting on you.`;
+  if (args.isStandaloneBot) return `Open ${args.name}.`;
+  return `Talk to ${args.name}. What you typed comes along.`;
+}
 
 /**
  * What the new-chat page starts: a chat, a CLI, or a word with the project's
@@ -31,15 +64,16 @@ export function StartModeSwitch({
   /** What the scout is doing, on its own page: the face shows it. */
   scoutState?: CtoAvatarState;
   onPickDraft: (kind: WorkDraftKind) => void;
-  /** `route` is the scout's page. */
-  onPickScout: (route: string) => void;
+  /** `route` is the scout's page; `hasScout` is false when opening setup for a project with no scout yet. */
+  onPickScout: (route: string, hasScout: boolean) => void;
 }) {
-  const { scout, none } = useMainScout();
+  const { scout } = useMainScout();
   const rememberedLook = useRememberedCtoLook(useAppStore(selectActiveProjectStateKey));
   const ctoAwaitingInput = useAppStore((s) => s.ctoAttention.awaitingInput);
   const other = scout?.kind === "bot" ? scout : null;
-  const waiting = other ? botBadges(other).needsYou : ctoAwaitingInput;
-  const name = scout?.name ?? "CTO";
+  const waiting = other ? botBadges(other).needsYou : scout ? ctoAwaitingInput : false;
+  const fallbackLabel = BRAND.BOT_NOUN[0].toUpperCase() + BRAND.BOT_NOUN.slice(1);
+  const name = scout?.name ?? fallbackLabel;
   const pillRef = useRef<HTMLDivElement | null>(null);
   const thumbFromRef = useRef<DOMRect | null>(null);
   useLayoutEffect(() => {
@@ -84,15 +118,15 @@ export function StartModeSwitch({
       {mode === "scout" ? null : <SceneFrost />}
       {option("chat", "Chat", `Compose a new ${BRAND.NAME} chat in this lane.`, <Chats size={14} className="shrink-0 opacity-80" />, () => onPickDraft("chat"))}
       {option("cli", "CLI", "Start a tracked agent CLI session.", <Code size={14} className="shrink-0 opacity-80" />, () => onPickDraft("cli"))}
-      {none ? null : option(
+      {option(
         "scout",
         name,
-        waiting ? `${name} is waiting on you.` : other ? `Open ${name}.` : `Talk to ${name}. What you typed comes along.`,
+        scoutStartDescription({ hasScout: Boolean(scout), waiting, isStandaloneBot: Boolean(other), name }),
         <span className="relative inline-flex shrink-0">
           <CtoAvatar look={scout?.look ?? rememberedLook} state={scoutState ?? (waiting ? "waiting" : "idle")} size={18} motion={scoutState ? "lazy" : "static"} />
           {waiting ? <span className="absolute -right-1 -top-1 ade-status-dot ade-status-dot-warning" /> : null}
         </span>,
-        () => onPickScout(other ? scoutRoute(other.id) : "/cto"),
+        () => onPickScout(other ? scoutRoute(other.id) : "/cto", Boolean(scout)),
       )}
     </div>
   );

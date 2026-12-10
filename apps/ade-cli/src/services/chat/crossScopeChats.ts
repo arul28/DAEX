@@ -43,6 +43,7 @@ import {
   sameExternalChatScope,
   spawnDeliveryKey,
   type ExternalChatScope,
+  type ExternalChildPendingInputEvent,
   type ExternalParentRouter,
   type ExternalParentWake,
   type ExternalParentWakePayload,
@@ -1129,6 +1130,42 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     return Promise.allSettled([...pumping.values()]).then(() => undefined);
   };
 
+  /**
+   * Live mirrored child cards keyed by `parentSessionId\0childSessionId\0childItemId`.
+   * Kept on the host-level router so a restarted parent runtime rebuilds its
+   * queue and "Needs you" badge immediately from still-open child cards.
+   */
+  const activeMirroredCards = new Map<string, Extract<ExternalChildPendingInputEvent, { kind: "open" }>>();
+
+  const withBootedParentRuntime = (
+    parentSessionId: string,
+    warnEvent: string,
+    warnMeta: Record<string, unknown>,
+    fn: (runtime: AdeRuntime) => void,
+  ): void => {
+    const context = externalChatContext(parentSessionId);
+    const scope = context?.scope ?? null;
+    if (!scope || parseForeignCallerSessionId(parentSessionId)) return;
+    let runtimePromise: Promise<AdeRuntime | null> | null = null;
+    if (scope.kind === "bots") {
+      runtimePromise = deps.botsScope?.peekRuntime() ?? null;
+    } else if (scope.kind === "project") {
+      runtimePromise = deps.scopeRegistry.getIfBooted(scope.projectId)?.then((found) => found.runtime) ?? null;
+    }
+    if (!runtimePromise) return;
+    void runtimePromise
+      .then((runtime) => {
+        if (runtime) fn(runtime);
+      })
+      .catch((error: unknown) => {
+        deps.logger?.warn(warnEvent, {
+          parentSessionId,
+          ...warnMeta,
+          error: errorMessage(error),
+        });
+      });
+  };
+
   const router: ExternalParentRouter = {
     route(wake, options) {
       const durable = options?.durable === true;
@@ -1214,6 +1251,82 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       return true;
     },
     recordMovedParentGrant,
+    mirrorChildPendingInput(event: ExternalChildPendingInputEvent) {
+      const cardKey = `${event.parentSessionId}\0${event.childSessionId}\0${event.childItemId}`;
+      if (event.kind === "open") {
+        activeMirroredCards.set(cardKey, event);
+      } else {
+        activeMirroredCards.delete(cardKey);
+      }
+      withBootedParentRuntime(event.parentSessionId, "cross_scope_chats.mirror_child_card_failed", {
+        childSessionId: event.childSessionId,
+        kind: event.kind,
+      }, (runtime) => {
+        runtime.agentChatService?.receiveExternalChildPendingInput?.(event);
+      });
+    },
+    collectExternalChildPendingInputs(parentSessionId: string) {
+      const trimmed = parentSessionId.trim();
+      if (!trimmed) return [];
+      const out: Array<{
+        parentSessionId: string;
+        childSessionId: string;
+        childProjectRoot: string;
+        childItemId: string;
+        request: Extract<ExternalChildPendingInputEvent, { kind: "open" }>["request"];
+      }> = [];
+      for (const entry of activeMirroredCards.values()) {
+        if (entry.parentSessionId !== trimmed) continue;
+        out.push({
+          parentSessionId: entry.parentSessionId,
+          childSessionId: entry.childSessionId,
+          childProjectRoot: entry.childProjectRoot,
+          childItemId: entry.childItemId,
+          request: entry.request,
+        });
+      }
+      return out;
+    },
+    noteExternalChildSpawned(args) {
+      withBootedParentRuntime(args.parentSessionId, "cross_scope_chats.note_external_child_spawned_failed", {
+        childSessionId: args.childSessionId,
+      }, (runtime) => {
+        runtime.agentChatService?.noteBotAskChildSpawned?.(args.parentSessionId, args.childSessionId);
+      });
+    },
+    noteExternalChildSettled(args) {
+      withBootedParentRuntime(args.parentSessionId, "cross_scope_chats.note_external_child_settled_failed", {
+        childSessionId: args.childSessionId,
+      }, (runtime) => {
+        runtime.agentChatService?.noteBotAskChildSettled?.(args.parentSessionId, args.childSessionId);
+      });
+    },
+    async respondToExternalChildPendingInput(args) {
+      const located = await locateChat(args.childSessionId, {
+        boot: false,
+        hint: scopeOfProjectRoot(args.childProjectRoot),
+      });
+      if (!located?.runtime.agentChatService) {
+        for (const [key, entry] of activeMirroredCards) {
+          if (entry.childSessionId === args.childSessionId && entry.childItemId === args.childItemId) {
+            activeMirroredCards.delete(key);
+          }
+        }
+        throw new Error("That child chat's request is no longer waiting.");
+      }
+      if (args.unattributed && located.runtime.agentChatService.isUserOnlyPendingInput?.({
+        sessionId: args.childSessionId,
+        itemId: args.childItemId,
+      })) {
+        throw new Error("Only the person can answer this request.");
+      }
+      return await located.runtime.agentChatService.respondToInput({
+        ...args.response,
+        sessionId: args.childSessionId,
+        itemId: args.childItemId,
+        ...(args.unattributed ? { unattributed: true } : {}),
+      });
+    },
   };
 
   /**
@@ -1441,6 +1554,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     stop(): void {
       if (timer) clearInterval(timer);
       timer = null;
+      activeMirroredCards.clear();
     },
   };
 }

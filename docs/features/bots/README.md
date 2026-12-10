@@ -2,10 +2,11 @@
 
 A scout is a helper the person keeps. Each one has a name, an animal face, one
 home computer (one of the person's computers or DAEX Cloud), an optional
-project, and one long chat with its own memory. Every project gets one
-automatically, named "<Project> CTO": it is the [CTO](../cto/README.md) with
-its chat, memory and routines carried over. People make more with **+**, and a
-scout can make one when the person asks it to in that chat.
+project, and one long chat with its own memory. Existing project CTOs carry
+over automatically with their chat, memory and routines; new or unused projects
+stay clean until the person opens the project's Scout tab (or ties a new scout
+to the project from **+**). People make more with **+**, and a scout can make
+one when the person asks it to in that chat.
 
 A scout is not a lane or a subagent. Those are throwaway work for one task; a
 scout stays until the person deletes it, and only the person can.
@@ -24,7 +25,7 @@ keys and the CLI's `daex bots` alias keep it. Copy says "scout" through
 | `apps/desktop/src/main/services/adeActions/actionPolicy.ts` | `botsCallRefusal`, `BOTS_CALL_READ_METHODS`, `BOTS_CALL_PERSON_ONLY_METHODS`: who may call what on a scout's home. |
 | `apps/desktop/src/main/services/bots/` | Desktop side: `botCallRouter.ts` (a call goes only to the scout's home), `botRegistryWrites.ts` (tombstone first, 50 cap), `botEventStream.ts`. |
 | `apps/desktop/src/main/services/cto/botServices.ts`, `skillShelf.ts`, `aboutYouStore.ts` | One service set per scout (memory, learning, routines, the account copy); the shared skill shelf; "about you" notes shared by every scout. |
-| `apps/desktop/src/main/services/chat/agentChatService.ts`, `botHostPort.ts`, `botAskRelay.ts` | A session carries `botId`; `ensureIdentitySession({ botId })`; `acceptBotAsk`; the seam to the brain; an ask's answer through the cross-scope outbox. |
+| `apps/desktop/src/main/services/chat/agentChatService.ts`, `scoutMirroredChildCards.ts`, `botHostPort.ts`, `botAskRelay.ts` | A session carries `botId`; `ensureIdentitySession({ botId })`; `acceptBotAsk` (holds replies until spawned child subagents / onward asks settle); mirrors blocking child subagent cards into the parent scout's composer queue; the seam to the brain; an ask's answer through the cross-scope outbox. |
 | `apps/desktop/src/main/services/ai/tools/ctoOperatorTools.ts` | A scout's own tools: `listBots`, `askBot`, `createBot`, `updateBot` (core pack). |
 | `apps/ade-cli/src/services/bots/` | The brain: `botRegistryStore.ts`, `botHostRouter.ts` (resolve, call, route by home, `chat.cancelStart`), `botScope.ts` (the bots scope runtime), `botMigration.ts` (each project's CTO becomes a scout; the computer whose open makes it is its home, unless the repository already named one in `cto.homeMachine`), `cloudBootBot.ts`, `botDeferredQueue.ts` (asks kept on disk for a resting cloud home until its queue takes them), `botStatusThrottle.ts` (status rows and notices, paced), `botAdoptChat.ts` ("Make this a scout"), `botTranscriptTransfer.ts` (full conversation transfer on moves and pre-release safety proof), `botComputerRelease.ts`, `botPush.ts`. |
 | `apps/push-relay/src/accountSettings.ts` | The account settings rows the registry lives in; the 50-scout cap held in each write's own statement (`LIVE_SCOUT_GUARD_SQL`), and tombstones no client may remove. |
@@ -37,7 +38,7 @@ keys and the CLI's `daex bots` alias keep it. Copy says "scout" through
 | `apps/ade-cli/src/services/remoteMcp/remoteMcpTools.ts` | DAEX MCP tools `bots_list` and `bots_ask`. |
 | `apps/account-directory/src/cloud/botComputers.ts`, `botComputerRelease.ts`, `ctoCopy.ts` | A scout's DAEX Cloud computer (`kind: "bot"` launches; only that launch names a computer's scout, a client's `ade_bot_id` metadata is dropped); freeing a deleted scout's computer; the account copy and shelf reads that wake nothing. |
 | `apps/desktop/src/shared/ctoTailParser.ts` | Shared `User:` / `Assistant:` parser for `CtoAccountCopy.tail` (used for resting cloud previews and offline-home fallback). |
-| `apps/desktop/src/renderer/components/bots/` | The Scouts tab, the scout page, `BotCloudLaunchStrip.tsx` (cloud startup progress strip), `BotLookPicker.tsx` / `botTheme.ts` (inline animal & colour pickers and per-animal tinting), side panel and settings, the new-scout sheet, the avatar (`avatar/`). |
+| `apps/desktop/src/renderer/components/bots/` | The Scouts tab, the scout page, `ProjectScoutSetup.tsx` (lazy per-project scout setup on `/cto`), `scoutSetupFields.tsx` (shared look/home/brain setup controls), `BotCloudLaunchStrip.tsx` (cloud startup progress strip), `BotLookPicker.tsx` / `botTheme.ts` (inline animal & colour pickers and per-animal tinting), side panel and settings, the new-scout sheet, the avatar (`avatar/`). |
 | `apps/desktop/src/renderer/components/bots/BotChildChatPage.tsx`, `botChildChats.ts`, `botsTabMemory.ts` | A chat a CTO scout started, read in the Scouts tab through the CTO's project copy, with its header; the Activity list's summaries it draws from; where the tab was, for a return. |
 | `apps/desktop/src/renderer/components/chat/chatPrProjectOpen.ts` | Links in a scout's transcript: a PR opens its project's PRs tab (else GitHub); on the Scouts tab other pages open in the system browser. |
 | `apps/desktop/src/renderer/webclient/adapter/bots.ts` | `window.ade.bots` on the hosted web client. |
@@ -71,29 +72,35 @@ until this computer knows its addresses (2 minutes at most). A DAEX Cloud
 computer makes no CTO for a folder with no repository.
 
 **A project's main scout** is the third option of the new-chat page's start
-switch (Chat, CLI, the scout's name; `StartModeSwitch`). The auto-made CTO starts as main; `mainAt` in a scout's project note makes another
-one main (the newest wins, `projectMainScout`) or, as `null`, turns it off. The
-new-scout sheet and Project settings have the switch, on the desktop, the web
-client and the iPhone; `daex scouts project <scout> --main` sets it. With no
-main scout the place is gone: the person turned it off, or deleted the CTO. A
-deleted CTO is never made again and runs nothing (`setCtoAccountCopyHooks` in
-`bootstrap.ts` refuses its turns and holds its routines), `/cto` offers a new
-scout, and a new scout for that project starts as main. A CTO's note can't name
-another project (`planBotRegistryWrite`): its project is who it is. Any scout
-can still work in any project it is asked to.
+switch (Chat, CLI, the scout's name — or **Scout** before one is created;
+`StartModeSwitch`). Existing project CTOs carry over as main; new or unused
+projects stay clean without auto-creating a CTO row on open, and clicking the
+third tab opens `ProjectScoutSetup` on `/cto` so the person can create one when
+they want. `mainAt` in a scout's project note makes a scout main (the newest
+wins, `projectMainScout`) or, as `null`, turns it off. The new-scout sheet
+(defaulting **Main scout** on once loaded when the project has none yet) and
+Project settings have the switch, on the desktop, the web client and the iPhone;
+`daex scouts project <scout> --main` sets it. A deleted CTO is never made again
+and runs nothing (`setCtoAccountCopyHooks` in `bootstrap.ts` refuses its turns
+and holds its routines), and `/cto` offers a fresh project scout setup. A CTO's
+note can't name another project (`planBotRegistryWrite`): its project is who it
+is. Any scout can still work in any project it is asked to.
 
 A delete takes the scout's data with it on every computer that has some.
 Each brain's bots scope (`botScope.ts`, `purgeDeleted`) follows the registry
 and, only for a scout with a `bots.deleted.<id>` tombstone, deletes its chat
-through the chat service's own delete (row, transcript, cache; not kept in
-Recently deleted), then its memory folder and its working folder. A scout
-that moved away has no tombstone and keeps its old chat readable there; a
+and local child chats through the chat service's own delete (row, transcript,
+cache, bound event triggers, pending asks; not kept in Recently deleted),
+removes its synced `cto_copy` and archive chunks from the account vault
+(`purgeBotVaultCopy`), and removes its memory folder and its working folder. A
+scout that moved away has no tombstone and keeps its old chat readable there; a
 registry that could not be read names no tombstone. The chats need that
 computer's bots scope up: a scout deleted while that brain was off still has
 its folders there, so the brain boots the scope once to purge it; a computer
-that never held the scout never boots for it. A project's CTO kept in its
-project runtime is not purged there: its chat and memory stay in the
-project's own `.ade/`.
+that never held the scout never boots for it. A tombstoned project CTO
+(`cto_*`) is purged in its project runtime too (`bootstrap.ts`,
+`deleteProjectCtoChats`, `.ade/cto/`, `cto_identity_state`, and its repo
+`cto_copy` vault items).
 
 A deleted scout's own DAEX Cloud computer is freed by the account server, not
 by any app (`apps/account-directory/src/cloud/botComputerRelease.ts`, on the

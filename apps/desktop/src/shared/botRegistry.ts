@@ -434,12 +434,14 @@ export type BotCopyRef = {
   archiveChunkPrefix: string;
 };
 
+export function ctoCopyRefForScope(scope: string): BotCopyRef {
+  return { scope, kind: CTO_ACCOUNT_COPY_VAULT_KIND, key: CTO_ACCOUNT_COPY_VAULT_KEY, archiveIndexKey: "archive", archiveChunkPrefix: "archive:" };
+}
+
 export function botCopyRef(bot: Pick<BotRecord, "id" | "kind">, origin: string | null | undefined): BotCopyRef | null {
   if (bot.kind === "cto") {
     const scope = accountRepoScopeKey(origin ?? null);
-    return scope
-      ? { scope, kind: CTO_ACCOUNT_COPY_VAULT_KIND, key: CTO_ACCOUNT_COPY_VAULT_KEY, archiveIndexKey: "archive", archiveChunkPrefix: "archive:" }
-      : null;
+    return scope ? ctoCopyRefForScope(scope) : null;
   }
   const key = `bot.${bot.id}`;
   return { scope: ACCOUNT_SCOPE_ALL, kind: CTO_ACCOUNT_COPY_VAULT_KIND, key, archiveIndexKey: `${key}.archive`, archiveChunkPrefix: `${key}.archive:` };

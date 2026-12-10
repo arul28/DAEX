@@ -13,9 +13,8 @@ import type {
 import { captureError } from "../../../shared/sentry/capture";
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import { AgentChatPane, type AgentChatPaneComposerHandle } from "../chat/AgentChatPane";
-import { StartModeSwitch } from "../work/StartModeSwitch";
+import { openWorkDraftFromScout, StartModeSwitch } from "../work/StartModeSwitch";
 import { switchStartModePage, useStartModeArrival } from "../work/startModeCarry";
-import { noteNewDraftRequested } from "../../lib/draftLaunchJobs";
 import type { ComposerMachineChipAction } from "../chat/AgentChatComposer";
 import { useChatMachineLanes } from "../chat/ChatRuntimeScope";
 import { selectActiveProjectStateKey, useAppStore } from "../../state/appStore";
@@ -26,6 +25,7 @@ import { useStableBinding } from "../../state/laneMachineRouting";
 import { usePinTargetsTab } from "../../state/crossMachineLanes";
 import { Dialog } from "../ui/dialog";
 import { TechnicalDetailsFold } from "../app/errorSurfaceKit";
+import { writeStoredProjectRouteForProject } from "../app/projectRouteStorage";
 import { CtoHomeChooser } from "./CtoHomeChooser";
 import { ctoHomeCandidates } from "./ctoHomeMachine";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
@@ -38,6 +38,8 @@ import { CtoLookProvider, ctoLookAccent, rememberCtoLook, type CtoDrawnLook } fr
 import { updateBotRecord, useCtoBot } from "../bots/avatar/botLookRegistry";
 import { useScoutWorkspaceSettings } from "../bots/botSettingsSections";
 import { scoutRoute, useMainScout } from "../bots/useMainScout";
+import { ProjectScoutSetup } from "../bots/ProjectScoutSetup";
+import { useBotsLoad } from "../../state/botsStore";
 import type { BotSummary } from "../../../shared/types/bots";
 import { DEFAULT_CTO_AVATAR_LOOK } from "../../../shared/types/cto";
 import { CtoHeader } from "./CtoHeader";
@@ -96,22 +98,37 @@ function readCrossMachineCapability(snapshot: Pick<CtoSnapshot, "capabilities"> 
 }
 
 export function CtoPage({ active = true, warm = false }: { active?: boolean; warm?: boolean } = {}) {
+  const scopeKey = useAppStore(selectActiveProjectStateKey);
   const { scout, ctoDeleted } = useMainScout();
-  return ctoDeleted ? <DeletedCtoPage main={scout} /> : <CtoThreadPage active={active} warm={warm} />;
+  const { load } = useBotsLoad();
+  if (scout?.kind === "bot") return <MainBotRedirect scout={scout} active={active} />;
+  if (scout?.kind === "cto") return <CtoThreadPage active={active} warm={warm} />;
+  // Signed out or a build without account scouts: fall back to the local project CTO.
+  if (load === "unavailable" || !window.ade?.bots) return <CtoThreadPage active={active} warm={warm} />;
+  if (load === "ready") return <ProjectScoutSetup key={scopeKey ?? ""} active={active} ctoDeleted={ctoDeleted} />;
+  // Registry still loading: never warm-mount the legacy CTO session prematurely.
+  if (!active) return null;
+  return <CtoStateCard look={DEFAULT_CTO_AVATAR_LOOK} name={BRAND.BOTS_NAME} avatar="thinking" status="Opening…" />;
 }
 
-/** The person deleted this project's CTO: nothing is read or started for it. */
-function DeletedCtoPage({ main }: { main: BotSummary | null }) {
+/** This project's main scout lives on `/bots/<id>`: open it when `/cto` is active. */
+function MainBotRedirect({ scout, active }: { scout: BotSummary; active: boolean }) {
   const navigate = useNavigate();
+  const routeBindingKey = useAppStore((state) => state.projectBinding?.key ?? (state.project?.rootPath ? `local:${state.project.rootPath}` : null));
+  const projectRootPath = useAppStore((state) => state.project?.rootPath ?? null);
+  useEffect(() => {
+    if (!active) return;
+    writeStoredProjectRouteForProject(routeBindingKey, projectRootPath, "/work");
+    navigate(scoutRoute(scout.id), { replace: true });
+  }, [active, navigate, projectRootPath, routeBindingKey, scout.id]);
+  if (!active) return null;
   return (
     <CtoStateCard
-      look={main?.look ?? DEFAULT_CTO_AVATAR_LOOK}
-      name={main?.name ?? "No CTO"}
+      look={scout.look}
+      name={scout.name}
       avatar="idle"
-      status={main ? `This project's main ${BRAND.BOT_NOUN}` : "You deleted this project's CTO"}
-      action={main
-        ? { label: `Open ${main.name}`, onClick: () => navigate(scoutRoute(main.id)) }
-        : { label: `New ${BRAND.BOT_NOUN}`, onClick: () => navigate("/bots?new=1") }}
+      status={`This project's main ${BRAND.BOT_NOUN}`}
+      action={{ label: `Open ${scout.name}`, onClick: () => navigate(scoutRoute(scout.id)) }}
     />
   );
 }
@@ -1004,9 +1021,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
             onPickDraft={(kind) => {
               if (!scopeKey) return;
               switchStartModePage(scopeKey, "draft", pageRootRef.current, boxRef.current, () => {
-                noteNewDraftRequested(scopeKey);
-                setWorkViewState(scopeKey, (prev) => ({ ...prev, draftKind: kind, activeItemId: null, selectedItemId: null, workSidebarOpen: false, workViewMode: "list", workFocusGrid: false }));
-                navigate("/work");
+                openWorkDraftFromScout(scopeKey, kind, setWorkViewState, navigate);
               });
             }}
           />

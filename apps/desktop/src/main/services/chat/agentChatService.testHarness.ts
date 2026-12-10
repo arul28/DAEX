@@ -2065,7 +2065,7 @@ function installClaudeWakeupFixture(args: {
 
 function installClaudeResponseFixture(args: {
   sdkSessionId: string;
-  responseText: string;
+  responseText: string | ((turn: number) => Promise<string> | string);
   compactAfterTurn?: number;
 }) {
   let streamCall = 0;
@@ -2083,7 +2083,8 @@ function installClaudeResponseFixture(args: {
         };
         return;
       }
-      if (args.compactAfterTurn === streamCall - 1) {
+      const turn = streamCall - 1;
+      if (args.compactAfterTurn === turn) {
         yield {
           type: "system",
           subtype: "compact_boundary",
@@ -2091,10 +2092,13 @@ function installClaudeResponseFixture(args: {
           compact_metadata: { trigger: "auto", pre_tokens: 150_000, post_tokens: 18_000 },
         };
       }
+      const text = typeof args.responseText === "function"
+        ? await args.responseText(turn)
+        : args.responseText;
       yield {
         type: "assistant",
         message: {
-          content: [{ type: "text", text: args.responseText }],
+          content: [{ type: "text", text }],
           usage: { input_tokens: 1, output_tokens: 1 },
         },
       };

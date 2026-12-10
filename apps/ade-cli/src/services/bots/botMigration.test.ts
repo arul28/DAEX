@@ -157,4 +157,27 @@ describe("a renamed repository's CTO", () => {
     // GitHub never answered (no access): the project still gets its CTO.
     await expect(writeProjectCtoRows({ ...args, waitForAddresses: false })).resolves.toMatchObject({ outcome: "written" });
   });
+
+  it("stays uncreated for unused projects when hasExistingCto is false, but still carries over legacy cto.homeMachine", async () => {
+    const { settings, registry } = accountRows();
+    const freshProject = { ...project, origin: "git@github.com:acme/fresh.git" };
+    await expect(writeProjectCtoRows({
+      registry,
+      project: freshProject,
+      identity,
+      hasExistingCto: () => false,
+    })).resolves.toMatchObject({ outcome: "uncreated" });
+    expect(settings.set).not.toHaveBeenCalled();
+    expect(registry.list()).toEqual([]);
+
+    // Legacy `cto.homeMachine` on the account still carries over even when this checkout has no local CTO files.
+    settings.set("repo:github.com/acme/fresh", CTO_HOME_SETTING_KEY, studio);
+    await expect(writeProjectCtoRows({
+      registry,
+      project: freshProject,
+      identity,
+      hasExistingCto: () => false,
+    })).resolves.toMatchObject({ outcome: "written" });
+    expect(registry.list()).toHaveLength(1);
+  });
 });

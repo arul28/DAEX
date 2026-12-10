@@ -6645,6 +6645,31 @@ export function createAutomationService({
       return this.list();
     },
 
+    deleteRulesBoundToChat(chatSessionId: string): { deleted: number; ok: boolean } {
+      const target = chatSessionId.trim();
+      if (!target) return { deleted: 0, ok: true };
+      const localIds = new Set((projectConfigService.get().local.automations ?? []).map((rule) => rule.id));
+      const matching = listRules().filter(
+        (rule) => localIds.has(rule.id) && rule.execution?.session?.chatSessionId?.trim() === target,
+      );
+      let deleted = 0;
+      let ok = true;
+      for (const rule of matching) {
+        try {
+          this.deleteRule({ id: rule.id });
+          deleted += 1;
+        } catch (error) {
+          ok = false;
+          logger.warn("automations.delete_bound_chat_rule_failed", {
+            automationId: rule.id,
+            chatSessionId: target,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      return { deleted, ok };
+    },
+
     async triggerManually(args: AutomationManualTriggerRequest): Promise<AutomationRun> {
       const id = args.id.trim();
       if (!id) throw new Error("Automation id is required");
