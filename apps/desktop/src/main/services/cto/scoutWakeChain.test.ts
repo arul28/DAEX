@@ -37,4 +37,21 @@ describe("scout wake chain", () => {
     expect(restarted.admit("scout-a")).toBe(true);
     expect(createScoutWakeChain({ db }).depth("scout-a")).toBe(1);
   });
+
+  it("still counts a new thread when the store is full of paused ones", () => {
+    const db = memoryKv();
+    // Depth 2: two wakes pause a thread. Fill the store past its 500-thread cap.
+    const chain = createScoutWakeChain({ db, maxDepth: 2 });
+    for (let index = 0; index < 510; index += 1) {
+      chain.admit(`old-${index}`);
+      chain.admit(`old-${index}`);
+    }
+    // A new thread's first wake is kept, not dropped to make room...
+    expect(chain.admit("new")).toBe(true);
+    expect(chain.depth("new")).toBe(1);
+    // ...so it pauses at its depth like any other, across a restart too.
+    expect(chain.admit("new")).toBe(true);
+    expect(chain.admit("new")).toBe(false);
+    expect(createScoutWakeChain({ db, maxDepth: 2 }).paused("new")).toBe(true);
+  });
 });

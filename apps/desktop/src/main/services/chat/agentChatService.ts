@@ -61334,7 +61334,7 @@ export function createAgentChatService(args: {
    * The scout wake chain's gate, for every path that can start a turn in a
    * scout thread on its own: `messageSession` and an agent's `sendMessage`
    * into a scout's chat (`botHostRouter` stamps `sentBy`). A wake or a message
-   * another agent sent (any `sentBy`) into an idle scout thread counts; past
+   * another agent sent (`sentBy`, `agentRelay`, `spawnDispatch`) into an idle scout thread counts; past
    * the depth it is refused until the person types there again. A person's
    * own message (`sentByUser`, or one with no agent marks) is never gated.
    * Throws when refused.
@@ -61347,7 +61347,10 @@ export function createAgentChatService(args: {
   }): void => {
     if (managed.session.identityKey !== "cto" || isChatBusyForWake(managed.session.id)) return;
     if (input.sentByUser === true || input.wakeChain === "person" || input.wakeChain === "housekeeping") return;
-    const fromAgent = Boolean(input.metadata?.sentBy) && !isPersonTypedMessage(input.metadata);
+    // Any host-stamped agent mark: `sentBy`, or the relay and spawn-dispatch
+    // marks the RPC server puts on a bound agent's `chat.messageSession`.
+    const agentMarked = Boolean(input.metadata?.sentBy || input.metadata?.agentRelay || input.metadata?.spawnDispatch);
+    const fromAgent = agentMarked && !isPersonTypedMessage(input.metadata);
     if (!input.wake && !fromAgent) return;
     const sessionId = managed.session.id;
     const refused = input.wakeChain === "uncounted"

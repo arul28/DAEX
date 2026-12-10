@@ -3980,8 +3980,10 @@ export function createAutomationService({
 
     try {
       scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName, trigger.run?.chatSessionId ?? null);
-      if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`) && isRecord(resolvedArgs) && typeof resolvedArgs.sessionId === "string") {
-        noteRunFootprint(trigger, { sessionId: resolvedArgs.sessionId });
+      if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`)) {
+        // Object args, or the first positional arg (`args: [{ sessionId, text }]`).
+        const target = Array.isArray(resolvedArgs) ? resolvedArgs[0] : resolvedArgs;
+        if (isRecord(target) && typeof target.sessionId === "string") noteRunFootprint(trigger, { sessionId: target.sessionId });
       }
       const callable = fn as (...a: unknown[]) => unknown;
       const result = Array.isArray(resolvedArgs)

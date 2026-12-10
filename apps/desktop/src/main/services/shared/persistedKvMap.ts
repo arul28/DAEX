@@ -1,5 +1,3 @@
-import { evictOldestEntries } from "./utils";
-
 /** A kv store holding JSON values (the project or machine kv). */
 export type JsonKv = {
   getJson: (key: string) => unknown;
@@ -10,8 +8,8 @@ export type JsonKv = {
  * A bounded map of id to value, kept under one kv key so an app restart or
  * auto-update keeps it. Read once at creation, written on every change.
  * Insertion-ordered: `set` makes an id the newest, and past `max` the oldest
- * go first (the oldest `evictable` ones first, when given). Without a store it
- * is memory only.
+ * go first (the oldest `evictable` ones first, when given), never the entry
+ * just set. Without a store it is memory only.
  */
 export type PersistedKvMap<V> = {
   get: (id: string) => V | undefined;
@@ -36,15 +34,21 @@ export function createPersistedKvMap<V>(args: {
   const { db, key, max } = args;
   const byId = new Map<string, V>();
 
-  const evict = (): void => {
+  /** Never drops `keepId`, the entry just written: a full map must not swallow it. */
+  const evict = (keepId?: string): void => {
     if (byId.size <= max) return;
     if (args.evictable) {
       for (const [id, value] of byId) {
         if (byId.size <= max) return;
-        if (args.evictable(value)) byId.delete(id);
+        if (id !== keepId && args.evictable(value)) byId.delete(id);
       }
     }
-    evictOldestEntries(byId, max);
+    // Still over with only entries that should stay: the oldest of them go
+    // (most likely from deleted chats), still never the one just written.
+    for (const id of byId.keys()) {
+      if (byId.size <= max) return;
+      if (id !== keepId) byId.delete(id);
+    }
   };
 
   try {
@@ -74,7 +78,7 @@ export function createPersistedKvMap<V>(args: {
     set: (id, value) => {
       byId.delete(id);
       byId.set(id, value);
-      evict();
+      evict(id);
       save();
     },
     delete: (id) => {
