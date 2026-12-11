@@ -6294,6 +6294,8 @@ const adeBridge = {
     // This desktop window's own replay settings; no pin (see registerSessionReplayIpc).
     getReplayConfig: async (): Promise<ProductAnalyticsReplayConfig | null> =>
       ipcRenderer.invoke(IPC.analyticsGetReplayConfig),
+    setReplaySessionId: async (sessionId: string | null): Promise<void> =>
+      ipcRenderer.invoke(IPC.analyticsSetReplaySessionId, sessionId),
     // This desktop app's own in-app survey; no pin (see registerSurveyIpc).
     surveys: {
       getEligible: () => ipcRenderer.invoke(IPC.analyticsGetEligibleSurvey),

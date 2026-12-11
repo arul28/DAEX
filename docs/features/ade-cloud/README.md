@@ -148,7 +148,14 @@ changing anything that depends on instance behavior
 Facts DAEX leans on: only traffic to the instance (or an exec) counts as
 activity, so the brain pings its wake URL while work runs (5-minute provider
 timer as backstop); a sleep usually keeps memory but not always; an `update`
-recreates the container (home folder stays).
+recreates the container (home folder stays). A wake is not done when the
+instance reads `running`: memory comes back as it is touched, so for about a
+minute every first touch is slow (measured 2026-12-10: a 1 GB pass took 88 s
+after a wake and 7 ms after that minute, with the provider's CPU meter near
+zero). The guest counts that wait as CPU time, so the brain's own CPU reading
+says busy; the provider's meter is `cpu_cores` (cores in use), not a percent.
+The brain holds its idle memory release and idle agent stops for two minutes
+after a wake (`brainIdleMemory.ts`).
 
 ### The DAEX Cloud Mac (behind a switch)
 
@@ -2419,8 +2426,10 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   drains (held). The freeze ends when the server refuses or the ask fails (at
   once), at the wake, and with the brain (memory only). A wake is a late
   look (the 2 s watch ran over 4 s late by the monotonic clock: the Linux
-  provider pauses the VM with both clocks counting, measured 33.964 s wall =
-  33.964 s monotonic over a 34 s sleep) or the wall clock running ahead of the
+  provider has paused the VM with both clocks counting, measured 33.964 s wall =
+  33.964 s monotonic over a 34 s sleep on 2026-11-29, and with the monotonic
+  clock stopped, 170 s wall and 17 s monotonic on 2026-12-10) or the wall
+  clock running ahead of the
   monotonic one by over 2 s, each confirmed by the server's read after 10 s
   awake since its yes: a stalled event loop or a step of the wall clock alone
   (a time correction) reads `sleeping` and the freeze holds. A desktop's

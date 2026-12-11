@@ -159,6 +159,7 @@ export function refreshTokens(config: GithubOAuthConfig, refreshToken: string, n
 /** `createdAt`: when the GitHub account was made (ms), when GitHub's answer named it (`GET /user` does; the token check's user doesn't). */
 export type GithubUser = { id: number; login: string; createdAt?: number | null };
 export type GithubUserResult = { ok: true; user: GithubUser } | { ok: false; kind: "invalid_token" | "transient" };
+export type PublicGithubUserResult = { ok: true; user: GithubUser } | { ok: false; kind: "not_found" | "transient" };
 
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 
@@ -196,6 +197,42 @@ export async function readGithubUser(config: GithubOAuthConfig, accessToken: str
   const user = response.ok ? parseUser(await readJson(response)) : null;
   if (!response.ok) await response.body?.cancel().catch(() => {});
   return user ? { ok: true, user } : { ok: false, kind: "transient" };
+}
+
+/**
+ * `GET /user/{id}` without any user OAuth token: public GitHub profile lookup
+ * by numeric user id, used to verify `id` and read `created_at` for a
+ * Clerk-verified GitHub identity when no GitHub App grant exists yet.
+ */
+export async function readPublicGithubUser(
+  config: Pick<GithubOAuthConfig, "apiBase">,
+  githubUserId: number,
+): Promise<PublicGithubUserResult> {
+  if (!Number.isSafeInteger(githubUserId) || githubUserId <= 0) return { ok: false, kind: "not_found" };
+  let response: Response;
+  try {
+    response = await fetch(`${config.apiBase}/user/${githubUserId}`, {
+      headers: {
+        accept: "application/vnd.github+json",
+        "user-agent": USER_AGENT,
+        "x-github-api-version": API_VERSION,
+      },
+      signal: AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS),
+    });
+  } catch {
+    return { ok: false, kind: "transient" };
+  }
+  if (response.status === 404) {
+    await response.body?.cancel().catch(() => {});
+    return { ok: false, kind: "not_found" };
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    return { ok: false, kind: "transient" };
+  }
+  const user = parseUser(await readJson(response));
+  if (!user || user.id !== githubUserId) return { ok: false, kind: "transient" };
+  return { ok: true, user };
 }
 
 function basicAuth(config: GithubOAuthConfig & { clientSecret: string }): string {

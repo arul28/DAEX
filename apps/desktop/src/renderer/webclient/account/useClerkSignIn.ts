@@ -11,6 +11,7 @@ import {
 } from "./clerkFrontendApi";
 import { runClerkCaptcha, signUpNeedsCaptcha } from "./clerkCaptcha";
 import { captureError } from "../../../shared/sentry/capture";
+import { IN_APP_BROWSER_GOOGLE_HINT, isEmbeddedInAppBrowser } from "./inAppBrowser";
 import { sendXSignupConversion } from "./xSignupConversion";
 
 /**
@@ -331,20 +332,26 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
     }
   }, [api]);
 
-  const continueWithProvider = useCallback((strategy: string) => run(`oauth_${strategy}`, async () => {
-    const returnUrl = setupRef.current.oauthReturnUrl;
-    const signIn = await withFreshClient(() => api.createSignIn({
-      strategy,
-      redirect_url: returnUrl,
-      action_complete_redirect_url: returnUrl,
-      oidc_prompt: selectAccountRef.current && SELECT_ACCOUNT_STRATEGIES.has(strategy) ? "select_account" : undefined,
-    }));
-    const next = signIn.firstFactorVerification.externalVerificationRedirectUrl;
-    if (!next) throw new ClerkApiError({ code: "no_redirect", message: "That sign-in option isn't available right now.", status: 200 });
-    window.location.assign(next);
-    // Keep the button busy while the browser leaves.
-    await new Promise(() => undefined);
-  }, "That sign-in option isn't available right now. Try another."), [api, run, withFreshClient]);
+  const continueWithProvider = useCallback((strategy: string) => {
+    if (strategy === "oauth_google" && isEmbeddedInAppBrowser()) {
+      setError(IN_APP_BROWSER_GOOGLE_HINT);
+      return Promise.resolve();
+    }
+    return run(`oauth_${strategy}`, async () => {
+      const returnUrl = setupRef.current.oauthReturnUrl;
+      const signIn = await withFreshClient(() => api.createSignIn({
+        strategy,
+        redirect_url: returnUrl,
+        action_complete_redirect_url: returnUrl,
+        oidc_prompt: selectAccountRef.current && SELECT_ACCOUNT_STRATEGIES.has(strategy) ? "select_account" : undefined,
+      }));
+      const next = signIn.firstFactorVerification.externalVerificationRedirectUrl;
+      if (!next) throw new ClerkApiError({ code: "no_redirect", message: "That sign-in option isn't available right now.", status: 200 });
+      window.location.assign(next);
+      // Keep the button busy while the browser leaves.
+      await new Promise(() => undefined);
+    }, "That sign-in option isn't available right now. Try another.");
+  }, [api, run, withFreshClient]);
 
   const startSignUp = useCallback(async (email: string): Promise<ClerkSignUp> => {
     const captcha = needsCaptcha(null) && environment ? await runClerkCaptcha(environment) : {};

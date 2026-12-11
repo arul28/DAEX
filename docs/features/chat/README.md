@@ -1893,7 +1893,11 @@ Unfinished state is recovered and cleaned on reload.
   [Switching models and providers](#switching-models-and-providers)).
 - **Unattended release:** with no client connected, the brain releases quiet
   chats after 30 s (`releaseUnattendedRuntimes`, `brainIdleMemory.ts`), keeping
-  live turns, pending sends, pending input and claimed background work.
+  live turns, pending sends, pending input and claimed background work. On a
+  DAEX Cloud computer, every idle release waits two minutes after a wake
+  (`holdIdleReleaseAfterWake`, fed by the keep-awake's `onWakeSign`): the
+  links that close then died in the sleep, and the message that woke the
+  computer needs its agent.
 - **Cursor resume** may return a new agent id; `stageCursorSdkAgentRotationRecovery`
   stages a continuity block.
 - **Close guards:** `hasActiveWorkloads()` guards close and quit;

@@ -19,6 +19,7 @@
       "machine_id",
       "project_id",
       "session_id",
+      "$session_id",
       "first_open"
     ],
     "ios": [
@@ -40,7 +41,8 @@
       "$referring_domain",
       "utm_source",
       "utm_medium",
-      "utm_campaign"
+      "utm_campaign",
+      "$session_id"
     ]
   },
   "events": [

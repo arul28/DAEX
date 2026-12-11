@@ -47,6 +47,15 @@ export type ProductAnalyticsEventName = (typeof PRODUCT_ANALYTICS_EVENTS)[number
 export type ProductAnalyticsSurface = AdeUsageClientSurface;
 export type ProductAnalyticsPropertyValue = string | number | boolean | null;
 
+const REPLAY_SESSION_ID_VALUE = /^[A-Za-z0-9_-]{8,128}$/;
+
+/** Validates an active PostHog replay `$session_id`, returning null when absent or invalid. */
+export function normalizeReplaySessionId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return REPLAY_SESSION_ID_VALUE.test(trimmed) ? trimmed : null;
+}
+
 /**
  * Privacy-bounded product analytics input. Callers never receive a generic
  * PostHog client: every event and property is revalidated by the shared
@@ -59,6 +68,8 @@ export type ProductAnalyticsCapture = {
   /** Raw local ids are accepted only here and installation-salted before send. */
   projectId?: string | null;
   sessionId?: string | null;
+  /** Active PostHog replay `$session_id` from the capturing renderer, when recording. */
+  replaySessionId?: string | null;
   /** UUID used as PostHog's insert id so retrying a persisted event is safe. */
   clientEventId?: string | null;
   occurredAt?: string | null;
@@ -176,7 +187,7 @@ export function parseProductAnalyticsCapture(
   ) {
     return { ok: false, reason: "invalid_event" };
   }
-  const optionalText = ["projectId", "sessionId", "clientEventId", "occurredAt", "dedupeKey"] as const;
+  const optionalText = ["projectId", "sessionId", "replaySessionId", "clientEventId", "occurredAt", "dedupeKey"] as const;
   if (optionalText.some((key) => value[key] !== undefined && value[key] !== null && typeof value[key] !== "string")) {
     return { ok: false, reason: "invalid_event" };
   }
@@ -187,6 +198,7 @@ export function parseProductAnalyticsCapture(
   ) {
     return { ok: false, reason: "invalid_event" };
   }
+  const replaySessionId = normalizeReplaySessionId(value.replaySessionId);
   return {
     ok: true,
     value: {
@@ -197,6 +209,7 @@ export function parseProductAnalyticsCapture(
         : { properties: value.properties as Record<string, ProductAnalyticsPropertyValue> }),
       ...(value.projectId === undefined ? {} : { projectId: value.projectId as string | null }),
       ...(value.sessionId === undefined ? {} : { sessionId: value.sessionId as string | null }),
+      ...(replaySessionId ? { replaySessionId } : {}),
       ...(value.clientEventId === undefined ? {} : { clientEventId: value.clientEventId as string | null }),
       ...(value.occurredAt === undefined ? {} : { occurredAt: value.occurredAt as string | null }),
       ...(value.dedupeKey === undefined ? {} : { dedupeKey: value.dedupeKey as string | null }),

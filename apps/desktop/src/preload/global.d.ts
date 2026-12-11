@@ -1386,6 +1386,8 @@ declare global {
          * is off. Absent on the web client, which records no replay.
          */
         getReplayConfig?: () => Promise<ProductAnalyticsReplayConfig | null>;
+        /** Shares this desktop window's active PostHog replay `$session_id` with main-process events. */
+        setReplaySessionId?: (sessionId: string | null) => Promise<void>;
       };
       app: {
         /**
