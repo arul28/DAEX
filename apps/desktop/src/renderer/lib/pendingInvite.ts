@@ -44,14 +44,19 @@ function current(): string | null {
 }
 
 function write(code: string | null): void {
-  // Storage is written every time (another tab may have held a code this one
-  // never saw); listeners hear only a change. Other tabs don't follow it live:
-  // a tab still signed in to another account must never enter it.
-  const changed = current() !== code;
+  // Other tabs don't follow the held code live: a tab still signed in to
+  // another account must never enter it. So a hold always writes storage, and
+  // a clear removes it only when it is this tab's own code (or none), never a
+  // code another tab held since. Listeners hear only a change.
+  const own = current();
+  const changed = own !== code;
   cached = code;
   try {
     if (code) window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ code, savedAt: Date.now() } satisfies Stored));
-    else window.localStorage.removeItem(STORAGE_KEY);
+    else {
+      const stored = read();
+      if (stored === null || stored === own) window.localStorage.removeItem(STORAGE_KEY);
+    }
   } catch {
     // Storage off: the code is held for this session only.
   }
