@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { runGit } from "../git/git";
+import { pathKey } from "../shared/pathCompare";
 import type { Logger } from "../logging/logger";
 import { defaultExpoGoCacheDir } from "./expoGoCache";
 import { readJsonOrNull } from "./expoProjectDetect";
@@ -50,11 +51,9 @@ const GIT_FETCH_TIMEOUT_MS = 120_000;
 
 type Manifest = { commit: string; skills: string[]; source: string };
 
-/**
- * A name DAEX could have written: an Expo or EAS skill folder, never a
- * separator, `..`, a drive, or a name a project's own skill would use.
- */
-const isExpoSkillFolderName = (value: unknown): value is string => typeof value === "string" && /^(?:expo|eas)-[a-z0-9-]+$/u.test(value);
+/** A name DAEX writes: one of the framework skills, never a path or a project's own skill name. */
+const isDaexWrittenSkill = (value: unknown): value is string =>
+  typeof value === "string" && (EXPO_FRAMEWORK_SKILLS as readonly string[]).includes(value);
 
 type ExpoProjectSkillsResult = {
   skillsDir: string;
@@ -157,22 +156,28 @@ export function syncExpoProjectSkills(
   // the folders the first wrote, before its manifest names them, as the
   // project's own, and skip them for good.
   const root = path.resolve(projectRoot);
-  const pending = syncsInFlight.get(root);
+  // `C:\Work\App` and `c:\work\app` are one folder on Windows.
+  const key = pathKey(root);
+  const pending = syncsInFlight.get(key);
   if (pending) return pending;
-  const started = syncProjectSkills(root, options).finally(() => syncsInFlight.delete(root));
-  syncsInFlight.set(root, started);
+  const started = syncProjectSkills(root, options).finally(() => syncsInFlight.delete(key));
+  syncsInFlight.set(key, started);
   return started;
 }
 
 const syncsInFlight = new Map<string, Promise<ExpoProjectSkillsResult>>();
+
+function writeManifest(file: string, commit: string, skills: string[]): Promise<void> {
+  return fs.promises.writeFile(file, `${JSON.stringify({ commit, skills, source: EXPO_SKILLS_REPOSITORY } satisfies Manifest, null, 2)}\n`);
+}
 
 async function syncProjectSkills(root: string, options: { cacheDir?: string; logger?: Logger }): Promise<ExpoProjectSkillsResult> {
   const skillsDir = path.join(root, ".daex", "skills");
   const manifestPath = path.join(skillsDir, MANIFEST_NAME);
   const manifest = await readJsonOrNull<Manifest>(manifestPath);
   // The manifest is a file in the project, which a repository can commit: only
-  // an Expo skill name may come from it, never a path or another skill's name.
-  const managed = new Set((Array.isArray(manifest?.skills) ? manifest.skills : []).filter(isExpoSkillFolderName));
+  // a framework skill name may come from it, never a path or another skill's name.
+  const managed = new Set((Array.isArray(manifest?.skills) ? manifest.skills : []).filter(isDaexWrittenSkill));
 
   const ours = (name: string) => managed.has(name) || !fs.existsSync(path.join(skillsDir, name));
   const wanted = EXPO_FRAMEWORK_SKILLS.filter(ours);
@@ -185,6 +190,9 @@ async function syncProjectSkills(root: string, options: { cacheDir?: string; log
   if (!current) {
     const cached = await ensureCachedSkills(path.resolve(options.cacheDir ?? defaultExpoSkillsCacheDir()));
     await fs.promises.mkdir(skillsDir, { recursive: true });
+    // Ownership first, with no commit: a copy cut short stays DAEX's, and the
+    // next sync (not current without the commit) finishes it.
+    await writeManifest(manifestPath, "", [...new Set([...managed, ...wanted])]);
     const written: string[] = [];
     for (const name of wanted) {
       const from = path.join(cached, name);
@@ -199,10 +207,7 @@ async function syncProjectSkills(root: string, options: { cacheDir?: string; log
     for (const name of managed) {
       if (!written.includes(name)) await fs.promises.rm(path.join(skillsDir, name), { recursive: true, force: true });
     }
-    await fs.promises.writeFile(
-      manifestPath,
-      `${JSON.stringify({ commit: EXPO_SKILLS_COMMIT, skills: written, source: EXPO_SKILLS_REPOSITORY } satisfies Manifest, null, 2)}\n`,
-    );
+    await writeManifest(manifestPath, EXPO_SKILLS_COMMIT, written);
     installed = written;
   }
   const gitExcluded = await excludeFromGit(root, current ? [...managed] : installed).catch((error: unknown) => {

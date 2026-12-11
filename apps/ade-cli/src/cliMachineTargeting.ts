@@ -51,7 +51,7 @@ import {
   connectMachineRuntimeDaemon,
   executePlan,
   firstPositional,
-  expoVerbAsApple,
+  expoCommandAsApple,
   firstStandalonePositional,
   formatChatLaunch,
   firstArray,
@@ -351,7 +351,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     || (primary === "apple" && APPLE_BUILD_VERBS.has(subcommand))
     // `ade expo` verbs read as their `ade apple` subcommand: Metro runs on the
     // machine with the simulator, from this chat's synced copy there.
-    || (primary === "expo" && APPLE_BUILD_VERBS.has(expoVerbAsApple(subcommand) ?? ""))
+    || (primary === "expo" && APPLE_BUILD_VERBS.has(expoCommandAsApple(parsed.command.slice(1)).apple ?? ""))
     || (primary === "android" && ANDROID_BUILD_VERBS.has(subcommand))
     || (primary === "app-control" && APP_CONTROL_LAUNCH_VERBS.has(subcommand));
   const typedFlags = flagNamesOutsideFreeText(parsed.command);

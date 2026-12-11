@@ -18,6 +18,7 @@ import type {
 } from "../../../shared/types/iosSimulator";
 import { KNOWN_LOCKFILE_NAMES } from "../lanes/depTreeManifest";
 import { lockfileInstallCommand } from "../lanes/laneDependencyStatus";
+import { isPathInside } from "../shared/pathCompare";
 import type { Logger } from "../logging/logger";
 import { ensureExpoGoIosApp, ExpoGoCacheError, type ExpoGoIosApp } from "./expoGoCache";
 import { createExpoMetroService, expoChildEnv, ExpoMetroError, resolveExpoCliScript } from "./expoMetroService";
@@ -142,8 +143,11 @@ async function childDirs(dir: string): Promise<string[]> {
     return entries
       .filter((entry) => entry.isDirectory() && !entry.name.startsWith(".") && !SKIPPED_DIRS.has(entry.name))
       .map((entry) => path.join(dir, entry.name));
-  } catch {
-    return [];
+  } catch (error) {
+    // No such folder (no `apps/` here) is the ordinary case; anything else is not.
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return [];
+    throw error;
   }
 }
 
@@ -156,8 +160,9 @@ async function resolveExpoAppDir(root: string, requested?: string | null): Promi
   const base = path.resolve(root);
   if (requested?.trim()) {
     const dir = path.resolve(base, requested.trim());
-    const relative = path.relative(base, dir);
-    if (relative.startsWith("..") || path.isAbsolute(relative)) {
+    // Through any link, too: installs and builds run in this folder.
+    const [realBase, realDir] = await Promise.all([fs.promises.realpath(base).catch(() => base), fs.promises.realpath(dir).catch(() => dir)]);
+    if (!isPathInside(dir, base) || !isPathInside(realDir, realBase)) {
       throw new ExpoPreviewError(`${dir} is outside the project ${base}.`, "path_outside_root");
     }
     if (!(await isExpoAppDir(dir))) throw new ExpoPreviewError(`${dir} is not an Expo app (its package.json does not depend on expo).`, "not_expo");
@@ -230,12 +235,12 @@ function findXcodeContainer(iosDir: string): { flag: "-workspace" | "-project"; 
 
 /** The app scheme `expo prebuild` made: named as the container, else the first that is not a Pods scheme. */
 function pickScheme(listJson: string, containerPath: string): string | null {
-  let schemes: string[] = [];
+  let schemes: string[];
   try {
     const parsed = JSON.parse(listJson) as { workspace?: { schemes?: string[] }; project?: { schemes?: string[] } };
     schemes = parsed.workspace?.schemes ?? parsed.project?.schemes ?? [];
-  } catch {
-    return null;
+  } catch (error) {
+    throw new ExpoPreviewError(`xcodebuild -list gave no readable answer for ${containerPath} (${errorText(error)}).`, "build_failed");
   }
   const named = path.basename(containerPath).replace(/\.(xcworkspace|xcodeproj)$/u, "");
   return schemes.find((scheme) => scheme === named) ?? schemes.find((scheme) => !scheme.startsWith("Pods") && !scheme.startsWith("React")) ?? null;
@@ -249,6 +254,12 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
    * still starts finds it: `metro.stop` queues behind that start.
    */
   const metroLanes = new Map<string, { laneId: string | null; projectDir: string }>();
+  /** Successful previews per Metro key: a failed call never stops a Metro another call has since used. */
+  const metroUses = new Map<string, number>();
+  let disposed = false;
+  const assertNotDisposed = () => {
+    if (disposed) throw new Error("The Expo preview stopped: the iOS simulator service was disposed.");
+  };
 
   const metroKey = (laneId: string | null, projectDir: string) => `expo:${laneId ?? "-"}:${projectDir}`;
   const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -386,10 +397,16 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     } catch (error) {
       throw new ExpoPreviewError(`xcodebuild failed for ${scheme}: ${errorText(error)} Full log: ${buildLog}`, "build_failed");
     }
+    // This app's own DerivedData: its product is the scheme's app, or the only one.
     const productsDir = path.join(input.derivedData, "Build", "Products", "Debug-iphonesimulator");
     const apps = (await fs.promises.readdir(productsDir).catch(() => [] as string[])).filter((entry) => entry.endsWith(".app"));
-    const app = apps.find((entry) => entry === `${scheme}.app`) ?? apps[0];
-    if (!app) throw new ExpoPreviewError(`xcodebuild finished but no .app is in ${productsDir}.`, "build_failed");
+    const app = apps.find((entry) => entry === `${scheme}.app`) ?? (apps.length === 1 ? apps[0] : undefined);
+    if (!app) {
+      throw new ExpoPreviewError(
+        `xcodebuild finished, but ${productsDir} has ${apps.length ? `several apps (${apps.join(", ")}) and none is ${scheme}.app` : "no .app"}.`,
+        "build_failed",
+      );
+    }
     return path.join(productsDir, app);
   }
 
@@ -432,6 +449,8 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
       : null;
 
     const key = metroKey(laneId, appDir);
+    assertNotDisposed();
+    const usesBefore = metroUses.get(key) ?? 0;
     metroLanes.set(key, { laneId, projectDir: appDir });
     let server: Awaited<ReturnType<typeof metro.start>>;
     try {
@@ -453,6 +472,8 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     metroLanes.set(key, { laneId, projectDir: appDir });
     mark("metro");
     try {
+      // Disposed while Metro started: nothing will stop it later.
+      assertNotDisposed();
       if (route === "expo-go" && !server.open.supportsExpoGo) {
         reasons.push(`Metro says this app needs its own build (runtimes: ${server.open.availableRuntimes.join(", ") || "none"}).`);
         if (mode === "auto") route = "dev-build";
@@ -505,7 +526,8 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
           detection,
           node: await nodeRuntime(),
           port: server.port,
-          derivedData: deps.derivedDataPath(root),
+          // One folder per app, so two apps in a lane never mix their products.
+          derivedData: path.join(deps.derivedDataPath(root), path.relative(root, appDir) || "app"),
         });
         mark("build");
         launched = await deps.launch({ ...launchScope, appBundlePath, build: false, codeFromDevServer: true });
@@ -522,6 +544,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
           }
         }
       }
+      metroUses.set(key, (metroUses.get(key) ?? 0) + 1);
       timingsMs.total = Date.now() - startedAt;
       const installSkippedSameBuild = launched.installSkippedSameBuild === true;
       deps.logger.info("expo.preview_ready", {
@@ -558,8 +581,9 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
         timingsMs,
       };
     } catch (error) {
-      // A Metro this call started has nothing to serve once the call failed.
-      if (!server.reused) {
+      // A Metro this call started has nothing to serve once the call failed,
+      // unless another preview has used it since (or the service is going).
+      if (disposed || (!server.reused && (metroUses.get(key) ?? 0) === usesBefore)) {
         await stopKeys([key]).catch((stopError: unknown) => {
           deps.logger.warn("expo.metro_stop_failed", { key, error: errorMessage(stopError) });
         });
@@ -607,7 +631,10 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     stopForLane: async (laneId: string) => {
       await stop({ laneId });
     },
-    dispose: () => metro.dispose(),
+    dispose: () => {
+      disposed = true;
+      return metro.dispose();
+    },
   };
 }
 

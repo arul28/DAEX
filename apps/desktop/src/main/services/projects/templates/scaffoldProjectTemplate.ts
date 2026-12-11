@@ -87,11 +87,13 @@ export async function scaffoldStarterForAgent(
   args: AppleScaffoldStarterArgs,
   resolveRoot: (scope: { projectRoot?: string | null; laneId?: string | null }) => Promise<string>,
 ): Promise<AppleScaffoldStarterResult> {
-  const template = AGENT_STARTERS.find((name) => name === args?.template?.trim().toLowerCase());
+  // A wire value: check its type before reading it.
+  const requestedTemplate = typeof args?.template === "string" ? args.template.trim().toLowerCase() : null;
+  const template = AGENT_STARTERS.find((name) => name === requestedTemplate);
   if (!template) {
     throw markExpected(new Error(`Unknown starter ${JSON.stringify(args?.template ?? null)}. Use expo or swiftui.`), "user");
   }
-  const requested = args.targetDir?.trim();
+  const requested = typeof args.targetDir === "string" ? args.targetDir.trim() : "";
   if (!requested) throw markExpected(new Error("A folder to write the starter into is required."), "user");
   const targetDir = path.isAbsolute(requested)
     ? path.resolve(requested)

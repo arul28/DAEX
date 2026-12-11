@@ -18609,19 +18609,23 @@ const EXPO_VERBS_AS_APPLE: Readonly<Record<string, string>> = {
   skills: "expo-skills",
 };
 
-/** The `daex apple` subcommand an expo verb (`""` for none) runs, or null for an unknown verb. */
-export function expoVerbAsApple(verb: string): string | null {
-  return Object.hasOwn(EXPO_VERBS_AS_APPLE, verb) ? EXPO_VERBS_AS_APPLE[verb]! : null;
-}
-
 /** Flags of `daex expo` that take a value, so the value is never read as the verb. */
 const EXPO_EXTRA_VALUE_FLAGS = ["--template", "-t", "--dir", "--app-dir", "--bundle-id-prefix", "--bundle-prefix"];
 
+/**
+ * The `daex apple` subcommand a `daex expo …` command line runs (its words
+ * after `expo`), or null for an unknown verb. Flag values are never read as
+ * the verb; `rest` gets the words without it.
+ */
+export function expoCommandAsApple(args: readonly string[], rest: string[] = [...args]): { verb: string; apple: string | null } {
+  const verb = firstStandalonePositional(rest, new Set([...VALUE_CARRIER_FLAGS, ...EXPO_EXTRA_VALUE_FLAGS]))?.toLowerCase() ?? "";
+  return { verb, apple: Object.hasOwn(EXPO_VERBS_AS_APPLE, verb) ? EXPO_VERBS_AS_APPLE[verb]! : null };
+}
+
 function expoArgsAsApple(args: string[]): string[] {
   const rest = [...args];
-  const verb = firstStandalonePositional(rest, new Set([...VALUE_CARRIER_FLAGS, ...EXPO_EXTRA_VALUE_FLAGS]))?.toLowerCase() ?? "";
+  const { verb, apple } = expoCommandAsApple(args, rest);
   if (verb === "help") return ["help", "expo"];
-  const apple = expoVerbAsApple(verb);
   if (!apple) throw new CliUsageError(`Unknown expo command '${verb}'. Use init, preview, status, stop or skills (see 'daex expo help').`);
   const namesTemplate = rest.some((arg) => arg === "--template" || arg === "-t" || arg.startsWith("--template="));
   return apple === "scaffold" && !namesTemplate ? ["scaffold", "--template", "expo", ...rest] : [apple, ...rest];
@@ -18795,7 +18799,8 @@ function buildIosSimulatorPlan(
     return iosAction("Apple starter", "scaffoldStarter", {
       ...roots,
       template,
-      targetDir: !fromRoot.startsWith("..") && !path.isAbsolute(fromRoot) ? fromRoot || "." : absoluteTarget,
+      // `/` on the wire: a Mac reads `apps\\my-app` as one folder name.
+      targetDir: !fromRoot.startsWith("..") && !path.isAbsolute(fromRoot) ? fromRoot.split(path.sep).join("/") || "." : absoluteTarget,
       ...(name ? { name } : {}),
       ...(bundleIdPrefix ? { bundleIdPrefix } : {}),
     });
