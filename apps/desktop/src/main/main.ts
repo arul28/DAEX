@@ -4854,7 +4854,7 @@ app.whenReady().then(async () => {
         layerRuntime: fastLayerRuntime,
         trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl,
         productAnalyticsService,
-        brainIsManagedService: shouldRepairRuntimeServiceOnFallback,
+        brainIsManagedService: () => shouldRepairRuntimeServiceOnFallback && localRuntimePool.getStatus().appFallback === null,
         prepareRelaunch: async ({ resumeChats }) => {
           await saveWindowDraftsBeforeQuit(
             [...adeWindows(), ...BrowserWindow.getAllWindows().filter(isQuickPromptWindow)],

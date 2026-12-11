@@ -44,8 +44,13 @@ export {
 /**
  * Intentionally restarts the installed runtime service immediately:
  * - macOS: `launchctl kickstart -k` (bypasses `ThrottleInterval`).
- * - Windows: cooperative Brain shutdown under the live Windows supervisor
- *   followed by `runtime/info` readiness verification on the replacement Brain.
+ * - Windows (external caller, e.g. Desktop): cooperative Brain shutdown under
+ *   the verified Windows supervisor followed by `runtime/info` readiness
+ *   verification on the replacement Brain.
+ * - Windows (self-caller, e.g. closed-app `brainQuietAutoUpdater`): verifies
+ *   the supervisor and returns `ok: true` once cooperative self-shutdown is
+ *   acknowledged (replacement readiness is verified asynchronously as the
+ *   supervisor starts the new Brain after this process exits).
  * No-op on unsupported platforms.
  */
 export async function kickstartRuntimeServiceImmediateAsync(): Promise<LaunchdKickstartRestartResult> {

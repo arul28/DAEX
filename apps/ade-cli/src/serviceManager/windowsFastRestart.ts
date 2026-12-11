@@ -131,6 +131,8 @@ async function restartWindowsBrainSelfAsync(args: {
 
 async function restartWindowsBrainExternalAsync(args: {
   record: WindowsServicePidRecord;
+  pidPath: string;
+  readRecord: (pidPath: string) => WindowsServicePidRecord | null;
   launcherPath: string;
   socketPath: string;
   runtimeDir: string;
@@ -195,11 +197,44 @@ async function restartWindowsBrainExternalAsync(args: {
   }
 
   // Wait for the Windows supervisor to start the replacement Brain and answer
-  // `runtime/info` with a fresh PID.
-  const bootDeadline = args.nowMs() + args.bootWaitMs;
+  // `runtime/info` with a fresh PID. If the supervisor recorded a future
+  // `nextRestartAt` backoff delay, extend the deadline by that bounded delay
+  // (up to 30 s extra) so planned restarts do not time out prematurely.
+  const MAX_SCHEDULED_RESTART_EXTENSION_MS = 30_000;
+  let bootDeadline = args.nowMs() + args.bootWaitMs;
+  let extendedForScheduledRestart = false;
+  const maybeExtendForScheduledRestart = (): void => {
+    if (extendedForScheduledRestart) return;
+    const latest = args.readRecord(args.pidPath);
+    if (!latest?.nextRestartAt) return;
+    const scheduledMs = Date.parse(latest.nextRestartAt);
+    if (!Number.isFinite(scheduledMs)) return;
+    const delayMs = scheduledMs - args.nowMs();
+    if (delayMs > 0) {
+      extendedForScheduledRestart = true;
+      bootDeadline = Math.max(
+        bootDeadline,
+        args.nowMs() + Math.min(delayMs, MAX_SCHEDULED_RESTART_EXTENSION_MS) + args.bootWaitMs,
+      );
+    }
+  };
+  maybeExtendForScheduledRestart();
+
   let lastProbeReason = "timeout";
   for (;;) {
-    const probe = await args.probeInfo({ socketPath: args.socketPath, timeoutMs: 1_500 });
+    maybeExtendForScheduledRestart();
+    const remainingMs = bootDeadline - args.nowMs();
+    if (remainingMs <= 0) {
+      return {
+        ok: false,
+        domain: "windows-supervisor",
+        error: `windows_brain_restart_timeout: ${lastProbeReason}`,
+      };
+    }
+    const probe = await args.probeInfo({
+      socketPath: args.socketPath,
+      timeoutMs: Math.min(1_500, remainingMs),
+    });
     if (probe.ok && probe.pid !== previousBrainPid) {
       return {
         ok: true,
@@ -261,7 +296,9 @@ export async function restartWindowsBrainServiceImmediateAsync(
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const nowMs = deps.nowMs ?? Date.now;
   const pollMs = Math.max(10, Math.floor(deps.pollIntervalMs ?? 100));
-  const stopWaitMs = Math.max(100, Math.floor(deps.stopWaitMs ?? 4_000));
+  // Allow enough cooperative shutdown time for an in-flight MCP OAuth token
+  // renewal (up to 8 s) + SQLite/CRDT flush before escalating to forced kill.
+  const stopWaitMs = Math.max(100, Math.floor(deps.stopWaitMs ?? 10_000));
   const forceWaitMs = Math.max(100, Math.floor(deps.forceWaitMs ?? 2_000));
   const bootWaitMs = Math.max(250, Math.floor(deps.bootWaitMs ?? 12_000));
 
@@ -303,6 +340,8 @@ export async function restartWindowsBrainServiceImmediateAsync(
 
   return await restartWindowsBrainExternalAsync({
     record,
+    pidPath,
+    readRecord,
     launcherPath,
     socketPath,
     runtimeDir: machineLayout.runtimeDir,

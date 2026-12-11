@@ -44,6 +44,17 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function parsePositivePid(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isInteger(value) && value > 0 ? value : null;
+  }
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
 async function runLocalRuntimeRpc<T>(args: {
   socketPath: string;
   timeoutMs?: number;
@@ -156,8 +167,8 @@ export async function probeAdeRuntimeInfo(args: {
         return;
       }
       const result = asRecord(message.result);
-      const pid = Number(result?.pid);
-      if (!Number.isInteger(pid) || pid <= 0) {
+      const pid = parsePositivePid(result?.pid);
+      if (pid === null) {
         finish({ ok: false, reason: "runtime/info did not include a valid pid" });
         return;
       }
@@ -205,12 +216,12 @@ export async function requestAdeRuntimeShutdown(args: {
     onMessage: (message, { send, finish }) => {
       if (message.id === RUNTIME_INFO_ID && stage === "identifying") {
         const result = asRecord(message.result);
-        const reportedPid = Number(result?.pid);
-        if (!Number.isInteger(reportedPid) || reportedPid !== args.pid) {
+        const reportedPid = parsePositivePid(result?.pid);
+        if (reportedPid === null || reportedPid !== args.pid) {
           finish({
             requested: false,
             reason: `runtime endpoint ${normalizedSocket} is served by pid ${
-              Number.isInteger(reportedPid) ? reportedPid : "unknown"
+              reportedPid ?? "unknown"
             }, not ${args.pid}`,
           });
           return;

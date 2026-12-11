@@ -580,6 +580,7 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
       if (!restarted.ok) {
         captureLayerFailure("layer_apply_failed", "cli", "brain_kickstart_failed", {}, platform);
         deps.logger?.warn("brainQuietAutoUpdate.fast_layer_restart_failed", { error: restarted.error ?? null });
+        return { status: "failed", version: staged.version, reason: "brain_kickstart_failed" };
       }
     }
     return { status: "applied", version: staged.version };

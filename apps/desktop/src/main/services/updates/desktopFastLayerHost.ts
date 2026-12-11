@@ -38,8 +38,8 @@ export function createDesktopFastLayerHost(deps: {
   layerRuntime: ResolvedLayerRuntime;
   trafficCopBaseUrl: () => string | null;
   productAnalyticsService?: Pick<ProductAnalyticsService, "captureInternal">;
-  /** True when a managed background service (launchd on macOS, supervisor on Windows) runs the Brain. */
-  brainIsManagedService: boolean;
+  /** True when a managed background service (launchd on macOS, supervisor on Windows) currently runs the Brain. */
+  brainIsManagedService: boolean | (() => boolean);
   /** Saves drafts, flushes storage, persists the update workspace and lists live chats. */
   prepareRelaunch: (args: { resumeChats: boolean; automatic: boolean }) => Promise<UpdateInterruptedChat[]>;
   /**
@@ -60,7 +60,10 @@ export function createDesktopFastLayerHost(deps: {
   /** Immediate Brain service restart (`launchctl kickstart -k` on macOS, supervised swap on Windows). */
   kickstartBrain: () => Promise<{ ok: boolean; error: string | null }>;
 }): FastLayerHost {
-  const { brainIsManagedService } = deps;
+  const isBrainManagedService = (): boolean =>
+    typeof deps.brainIsManagedService === "function"
+      ? deps.brainIsManagedService()
+      : deps.brainIsManagedService;
   const captureAnalytics = deps.productAnalyticsService
     ? (capture: Parameters<ProductAnalyticsService["captureInternal"]>[0]) => deps.productAnalyticsService?.captureInternal(capture)
     : undefined;
@@ -143,7 +146,7 @@ export function createDesktopFastLayerHost(deps: {
       // instant restart: stopping it ends the pool for this launch. Such
       // machines take Brain layers through the full update (or on quit), never
       // in place.
-      if (staged.brainLayerId && !brainIsManagedService && !onQuit) {
+      if (staged.brainLayerId && !isBrainManagedService() && !onQuit) {
         captureLayerFailure("layer_apply_failed", "desktop", "brain_not_managed_service", {}, deps.platform);
         return { ok: false, reason: "brain_not_managed_service" };
       }
@@ -188,7 +191,7 @@ export function createDesktopFastLayerHost(deps: {
       if (onQuit) {
         // The app is quitting: the next launch boots the activated layers. A
         // managed Brain restarts now so the service never lags behind the app.
-        if (staged.brainLayerId && brainIsManagedService) await restartBrain();
+        if (staged.brainLayerId && isBrainManagedService()) await restartBrain();
         return { ok: true };
       }
       if (rendererSwap) {
@@ -230,7 +233,7 @@ export function createDesktopFastLayerHost(deps: {
           });
         }
       }
-      if ((hasBrain || shouldRelaunchDesktop) && brainIsManagedService) {
+      if ((hasBrain || shouldRelaunchDesktop) && isBrainManagedService()) {
         const restarted = await restartBrain();
         if (!restarted.ok) {
           captureLayerFailure("layer_apply_failed", "desktop", restarted.reason ?? "brain_restart_failed", {}, deps.platform);

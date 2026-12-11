@@ -314,29 +314,6 @@ Beta is an update track of the normal install, not a separate app: same
     `layer-release.json` (≤ 256 KB) and its detached `.sig`, verifies the
     Ed25519 signature over the raw bytes against the baked keys, and trusts
     only the signed release: `{ schema: 1, appId: "daex", platform: "darwin",
-<<<<<<< HEAD
-    kind, version, seq, keyId, shellCompat: { shellNativeHash, abiHash,
-    schemaFingerprint, dbCompat, syncProtocol }, components: { desktop?,
-    brain? }, media? }`. Each component is `{ layerId, tarSha256, tarSize,
-    full: { url, sha256, size }, patches: [{ fromTarSha256, url, sha256, size }] }`;
-    its tar carries its own signed `layer.json` + `layer.json.sig`. `media` is
-    `{ url, sha256, size, tarSha256, tarSize }` (`layer-media-*.tar.zst`).
-    Relative URLs resolve against the release URL; only `https:` (or loopback
-    `http:`) is fetched, with no credentials. `410` for the running version or
-    `layerId` (or a policy `revokedVersions` entry for the running version)
-    quarantines every stored layer with that id or signed version, once: a
-    repeated `410` never walks down `previousGood`. When Desktop itself is
-    running the revoked layer, `autoUpdateService` immediately invokes
-    `fastLayer.revertRunningLayer` on that first check to restart the Brain
-    (when under launchd) and relaunch Desktop onto the previous good layer or
-    built-in shell (with `reportCleanQuit` so the crash referee never counts a
-    strike, and foregrounding when user-initiated or a window was visible).
-    `503` +
-    `x-daex-update-halted` does the same only when the body names a layer or
-    version. `404` means "no layer offer". Gates that only mean "not for this
-    machine now" (`not_newer`, skipped, quarantined, revoked, below the floor)
-    are logged, not reported as fallbacks.
-=======
     platforms: ["darwin", "win32"], kind, version, seq, keyId, shellCompat: {
     shellNativeHash, abiHash, schemaFingerprint, dbCompat, syncProtocol },
     components: { desktop?, brain? }, media? }`. Keeping `platform: "darwin"`
@@ -351,11 +328,16 @@ Beta is an update track of the normal install, not a separate app: same
     for the running version or `layerId` (or a policy `revokedVersions` entry
     for the running version on `*` or this platform) quarantines every stored
     layer with that id or signed version, once: a repeated `410` never walks
-    down `previousGood`. `503` + `x-daex-update-halted` does the same only when
-    the body names a layer or version. `404` means "no layer offer". Gates that
-    only mean "not for this machine now" (`not_newer`, skipped, quarantined,
-    revoked, below the floor) are logged, not reported as fallbacks.
->>>>>>> 557814a8bd (feat(updates): bring fast-layer JS updates to Windows (ring-only))
+    down `previousGood`. When Desktop itself is running the revoked layer,
+    `autoUpdateService` immediately invokes `fastLayer.revertRunningLayer` on
+    that first check to restart the Brain (when under a managed service) and
+    relaunch Desktop onto the previous good layer or built-in shell (with
+    `reportCleanQuit` so the crash referee never counts a strike, and
+    foregrounding when user-initiated or a window was visible). `503` +
+    `x-daex-update-halted` does the same only when the body names a layer or
+    version. `404` means "no layer offer". Gates that only mean "not for this
+    machine now" (`not_newer`, skipped, quarantined, revoked, below the floor)
+    are logged, not reported as fallbacks.
   - **Six local gates** (`layerApplier.ts`, before any code download; any
     failure runs the untouched full `electron-updater` / NSIS path): (1) macOS
     or Windows (`darwin` / `win32`) and listed in `release.platforms`; (2)
