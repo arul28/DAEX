@@ -3283,12 +3283,26 @@ function clearUnpairedCloudConnectTimer(): void {
   }
 }
 
-function scheduleUnpairedCloudConnectRetry(eligibleKeys?: ReadonlySet<string>): void {
+function currentUnpairedRunningCloudLaneKeys(): string[] {
+  const projectKey = normalizeGitRemoteIdentity(runtime.scope.repoOriginUrl ?? resolveBoundRepoOriginUrl(runtime.scope));
+  if (!projectKey) return [];
+  return selectUnpairedRunningCloudLaneKeys({
+    computers: adeCloudLaneComputersNow(),
+    connections: runtime.connections,
+    projectKey,
+  });
+}
+
+function scheduleUnpairedCloudConnectRetry(): void {
   clearUnpairedCloudConnectTimer();
   if (runtime.refCount === 0 || !isDocumentVisible() || unpairedCloudConnectRetries.size === 0) return;
+  const eligibleKeys = new Set(currentUnpairedRunningCloudLaneKeys().map((key) => key.toLowerCase()));
   let earliestAt = Infinity;
   for (const [flightKey, entry] of unpairedCloudConnectRetries.entries()) {
-    if (eligibleKeys && !eligibleKeys.has(flightKey)) continue;
+    if (!eligibleKeys.has(flightKey)) {
+      unpairedCloudConnectRetries.delete(flightKey);
+      continue;
+    }
     if (backgroundUnpairedCloudConnects.has(flightKey) || declinedUnpairedCloudConnects.has(flightKey)) continue;
     if (entry.nextAtMs < earliestAt) earliestAt = entry.nextAtMs;
   }
@@ -3346,13 +3360,7 @@ function connectUnpairedRunningCloudLanes(): void {
   if (!connectionSnapshotSeen || runtime.refCount === 0 || !isDocumentVisible()) return;
   const connect = window.ade?.machines?.connect;
   if (!isAdeAvailable(connect)) return;
-  const projectKey = normalizeGitRemoteIdentity(runtime.scope.repoOriginUrl ?? resolveBoundRepoOriginUrl(runtime.scope));
-  if (!projectKey) return;
-  const keys = selectUnpairedRunningCloudLaneKeys({
-    computers: adeCloudLaneComputersNow(),
-    connections: runtime.connections,
-    projectKey,
-  });
+  const keys = currentUnpairedRunningCloudLaneKeys();
   const eligibleKeys = new Set(keys.map((key) => key.toLowerCase()));
   // Prune stale retry records for computers that stopped, disappeared, or paired
   // so expired entries never cause a tight 250ms retry loop while another box backs off.
@@ -3368,7 +3376,7 @@ function connectUnpairedRunningCloudLanes(): void {
     if (backgroundUnpairedCloudConnects.has(flightKey) || declinedUnpairedCloudConnects.has(flightKey)) continue;
     const retry = unpairedCloudConnectRetries.get(flightKey);
     if (retry && Date.now() < retry.nextAtMs) {
-      scheduleUnpairedCloudConnectRetry(eligibleKeys);
+      scheduleUnpairedCloudConnectRetry();
       continue;
     }
     const gen = unpairedCloudConnectGen;
@@ -3379,7 +3387,7 @@ function connectUnpairedRunningCloudLanes(): void {
       const failures = (unpairedCloudConnectRetries.get(flightKey)?.failures ?? 0) + 1;
       const waitMs = Math.min(WOKEN_CONNECT_RETRY_MIN_MS * 2 ** (failures - 1), WOKEN_CONNECT_RETRY_MAX_MS);
       unpairedCloudConnectRetries.set(flightKey, { failures, nextAtMs: Date.now() + waitMs });
-      scheduleUnpairedCloudConnectRetry(eligibleKeys);
+      scheduleUnpairedCloudConnectRetry();
     };
     void connect(machineKey, { background: true })
       .then((result) => {
