@@ -71,10 +71,14 @@ const nativeSubagentGuidanceByFamily: Record<NativeSubagentFamily, string> = {
   pi: "Pi has no native subagent tool here. Delegate with `daex new chat --mode chat --provider <p> --model <m> --prompt \"<task>\"`: it runs as your subagent and reports back. Give it a self-contained brief.",
 };
 
+// A subagent chat in the parent's lane shows inside the parent chat; one in a
+// new lane becomes its own Work row. Research and review need no new lane.
+const subagentLaneGuidance = "Keep a subagent in your lane; give it a new lane only for its own branch or PR.";
+
 export function buildNativeSubagentRoutingGuidance(runtime: AdeRuntimeKind): string {
   const family = nativeSubagentFamilyByRuntime[runtime];
   const nativeGuidance = nativeSubagentGuidanceByFamily[family];
-  return `**Subagent routing:** ${nativeGuidance}${family === "pi" ? "" : ` ${adeProviderSubagentGuidance}`}`;
+  return `**Subagent routing:** ${nativeGuidance}${family === "pi" ? "" : ` ${adeProviderSubagentGuidance}`} ${subagentLaneGuidance}`;
 }
 
 function describeSubagentRouting(runtime: AdeRuntimeKind): string {

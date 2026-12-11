@@ -24,6 +24,7 @@ import {
   fallbackStateForEditedChain,
   fallbackStateForNewChain,
   fallbackStepLabel,
+  fallbackStepModelRefusal,
   fallbackStepProviderRefusal,
   isEmptyFallbackChainState,
   missingFallbackAccountEmail,
@@ -230,6 +231,13 @@ export type ChatFallbackChainDeps<M extends ChatFallbackChainSession> = {
     outcome: "enabled" | "disabled" | "completed" | "failed";
     provider: AgentChatProvider;
   }) => void;
+  /**
+   * A chain move queued for a turn is over. `continued`: the chat started the
+   * same task on the model it moved to, so that turn reports to the parent
+   * itself. `false`: nothing came after the failed turn, so a report the
+   * parent's wait was held for goes out now.
+   */
+  onChainMoveSettled: (managed: M, info: { continued: boolean }) => void;
 };
 
 /** Model, effort and account a fallback move lands on (a step, or the model the chain returns to). */
@@ -405,6 +413,9 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     if (pending?.kind !== "chain") return;
     if (pending.fallbackTimer) clearTimeout(pending.fallbackTimer);
     pendingUsageLimitMoves.delete(managed.session.id);
+    // Dropped, not run: no turn of the chain comes after the failed one, so a
+    // report the parent's wait was held for goes out.
+    deps.onChainMoveSettled(managed, { continued: false });
   };
 
   /** A move a restart interrupted: the limited turn is over, so it runs now. */
@@ -414,6 +425,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     if (pendingUsageLimitMoves.has(managed.session.id) || usageLimitMoveInFlight.has(managed.session.id)) return;
     if (!applies(managed) || pending.limitedModelKey !== sessionModelKey(managed)) {
       setPendingMove(managed, null);
+      deps.onChainMoveSettled(managed, { continued: false });
       return;
     }
     // The move continues the task by itself, so it follows the rule a
@@ -423,6 +435,9 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     if (hold) {
       logger.info("agent_chat.fallback_chain_resume_held", { sessionId: managed.session.id, hold });
       setPendingMove(managed, null);
+      // Nothing continues the failed turn: a report held for the parent goes
+      // out before the limit (or a pause) takes over.
+      deps.onChainMoveSettled(managed, { continued: false });
       // A failure that is not a limit leaves nothing to pause at.
       if (pending.failure) {
         void releaseAfterFailure(managed);
@@ -457,10 +472,14 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     const sessionId = managed.session.id;
     const { turnId } = pending;
     usageLimitMoveInFlight.add(sessionId);
-    const progress = { switched: false };
+    const progress = { switched: false, continued: false };
     const failure = pending.failure ?? null;
+    // The chat moved away mid-move: it re-queues here, so the move is not
+    // settled (a held report waits for the copy that runs it).
+    let retrying = false;
     void moveDown(managed, turnId, pending.limitedModelKey, failure ? { failure } : {}, progress).catch(async (error) => {
       if (isMovedAwayChatError(error)) {
+        retrying = true;
         const retry = { ...pending, fallbackTimer: setTimeout(() => deps.runPendingUsageLimitMove(managed), 0) };
         retry.fallbackTimer.unref?.();
         pendingUsageLimitMoves.set(sessionId, retry);
@@ -479,6 +498,11 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       if (!turnId || !compactOnlyTurns.has(turnId)) deps.publishUsageLimitResumeArm(managed, turnId, null);
     }).finally(() => {
       usageLimitMoveInFlight.delete(sessionId);
+      // The queued move for this turn is over, however it ended: the chat
+      // started the same task on the model it moved to (`continued`), or
+      // nothing came after the failed turn, and a report held for the parent
+      // goes out now.
+      if (!retrying) deps.onChainMoveSettled(managed, { continued: progress.continued });
     });
   };
 
@@ -533,6 +557,11 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     // A chain saved before the rule (or carried from elsewhere) can still name one.
     const refused = fallbackStepProviderRefusal(managed.session, provider);
     if (refused) return skip("unavailable", refused);
+    // A chat that reports back never runs an ADE Free Model (its turn start is
+    // refused), so such a step is skipped rather than landing the chat where
+    // it cannot work. Shown in the move's notice like any other skip.
+    const modelRefused = fallbackStepModelRefusal(managed.session, descriptor.id);
+    if (modelRefused) return skip("unavailable", modelRefused);
     const unavailable = await providerUnavailable(provider);
     if (unavailable) return skip("unavailable", unavailable);
     // Read after the wait: a backup whose limit reset meanwhile can run.
@@ -695,7 +724,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     turnId: string | null,
     limitedModelKey: string | null,
     options: { trigger?: "limit" | "chain_set"; failure?: FallbackFailure | null } = {},
-    progress: { switched: boolean } = { switched: false },
+    progress: { switched: boolean; continued?: boolean } = { switched: false },
   ): Promise<void> => {
     const sessionId = managed.session.id;
     const onChainSet = options.trigger === "chain_set";
@@ -848,6 +877,8 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
       // A queue the limit held runs on the new model in place of the continue.
       if (managed.usageLimitHeldSteers?.length) {
         await deps.releaseUsageLimitQueue(managed, { reason: "fallback_chain", continueText: null });
+        // Those messages start the task's next turn here.
+        progress.continued = true;
         return;
       }
       await deps.clearUsageLimitHold(managed, "fallback_chain");
@@ -869,6 +900,9 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
               ? `Continue where you stopped. The last turn failed on ${from.label} (${reasonText}), and this chat now runs on ${target.label}. Do not redo work that already completed.`
               : `Continue where you stopped. The last turn ended at ${from.label}'s usage limit, and this chat now runs on ${target.label}. Do not redo work that already completed.`,
         });
+        // The same task continues on the model the chat moved to; that turn's
+        // own end is what the parent hears.
+        progress.continued = true;
       } catch (error) {
         // The chat is on the new model; only the continuation did not start.
         // That is not a limit, so nothing is armed.
@@ -1387,6 +1421,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
           : null;
       },
       refuseStepProvider: (provider) => fallbackStepProviderRefusal(managed.session, provider),
+      refuseStepModel: (modelId) => fallbackStepModelRefusal(managed.session, modelId),
       ...(options.carry
         ? {
           ...(options.onInvalidStep ? { onInvalidStep: options.onInvalidStep } : {}),

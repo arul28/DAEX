@@ -429,10 +429,16 @@ struct WorkChatChildRoster: Equatable {
   /// included), in filing order. The Work list leaves them out, so Chat Info
   /// is where they are reached. Mirrors desktop `filedSubagentsOf`.
   var filed: [TerminalSessionSummary]
+  /// Chats in another lane that report back to this chat, oldest first. Chat
+  /// Info lists them under Managing. Mirrors desktop `buildChatChildRoster`.
+  var managed: [TerminalSessionSummary] = []
   /// The filed children plus every row on the chat's machine that names it as
   /// its parent (any lane, any spawn kind), for the rows the transcript names.
   var childrenById: [String: TerminalSessionSummary]
   var summaries: [String: AgentChatSessionSummary]
+  /// The children in `childrenById` that report back from another lane: their
+  /// rows go under Managing, not Subagents.
+  var managedIds: Set<String> = []
 
   static let empty = WorkChatChildRoster(filed: [], childrenById: [:], summaries: [:])
 }
@@ -504,7 +510,29 @@ func workChatChildRoster(
   for id in childrenById.keys {
     if let summary = chatSummaries[id] { summaries[id] = summary }
   }
-  return WorkChatChildRoster(filed: filed, childrenById: childrenById, summaries: summaries)
+  // A child in another lane that reports back is a managed chat. The Work list
+  // keeps it as its own row, so Chat Info lists every one of them, not only the
+  // ones the transcript still names.
+  let parentLaneId = parent.laneId.trimmingCharacters(in: .whitespacesAndNewlines)
+  func reportsFromOtherLane(_ session: TerminalSessionSummary) -> Bool {
+    let laneId = session.laneId.trimmingCharacters(in: .whitespacesAndNewlines)
+    return !parentLaneId.isEmpty && !laneId.isEmpty && laneId != parentLaneId
+      && workSpawnKind(session, summary: chatSummaries[session.id]) == .subagent
+  }
+  let managedIds = Set(childrenById.values.filter(reportsFromOtherLane).map(\.id))
+  let managed = childrenById.values
+    // A child on another machine stores `remote:<device>:<chat>`; resolve it the
+    // way `childrenById` did so one row's parent test matches both shapes.
+    .filter { managedIds.contains($0.id) && $0.archivedAt == nil
+      && workParentChatRowId(workOrchestrationParentId($0, summary: chatSummaries[$0.id])) == parentId }
+    .sorted { $0.startedAt == $1.startedAt ? $0.id < $1.id : $0.startedAt < $1.startedAt }
+  return WorkChatChildRoster(
+    filed: filed,
+    managed: managed,
+    childrenById: childrenById,
+    summaries: summaries,
+    managedIds: managedIds
+  )
 }
 
 /// The child session id a Chat Info row's `taskId` names (`chat:<id>`), or nil
@@ -587,7 +615,7 @@ func workChatInfoSubagentsWithChildChats(
     }
     return next
   }
-  for child in roster.filed where !named.contains(child.id) {
+  for child in roster.filed + roster.managed where !named.contains(child.id) {
     let childSummary = summary(child.id)
     let childPhase = phase(child)
     let title = (childSummary?.title ?? child.title).trimmingCharacters(in: .whitespacesAndNewlines)

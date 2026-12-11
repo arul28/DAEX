@@ -897,6 +897,13 @@ it moved on.
   step's new index; it resets only when that step is gone.
 - **End:** `wait` arms today's auto-resume; `stop` records the limit as
   `opted_out` (nothing armed; the person turns auto-resume on or switches).
+- **A chat that reports back** (`spawnKind: "subagent"`): while its chain move
+  still owns a failed turn, the parent's report is held
+  (`fallbackChainHeldReportTurnId`), never "failed" mid-move: it is dropped
+  when the chain's next turn starts and that turn reports, or sent once
+  (`releaseFallbackChainHeldReport` through the engine's `onChainMoveSettled`)
+  when the move settles without continuing — no step left, a failed or
+  superseded move, a dropped queue, or the child ending.
 - **Return:** with `returnWhenReset`, the next send after the left model's
   reset (30 minutes when unknown) starts on it again, only between turns and
   never while a limit holds the chat. A person's account switch drops the
@@ -905,11 +912,13 @@ it moved on.
   `updateSession` returns `fallbackChainRemoved` (the old chain), emits one
   quiet notice, and `daex chat update --model … --text` prints the same line.
   Effort-only updates, account switches, and the chain's own moves keep it.
-- Not on subagents, side chats (`fallbackChainUnsupportedReason`, the one
-  rule the host, the chat view and the session menu use), or provider CLIs
-  in a terminal. Don't continue does not stop the chain (as with Smart
-  balance); a `wait` end then records the limit as `opted_out`, as the
-  ordinary arm does.
+- Not on side chats (`fallbackChainUnsupportedReason`, the one rule the
+  host, the chat view and the session menu use) or provider CLIs in a
+  terminal. A chat that reports back to another chat carries its own chain,
+  but never an ADE Free Model step (`fallbackStepModelRefusal`: refused on
+  save, skipped at run time — a free model runs only in a chat of its own).
+  Don't continue does not stop the chain (as with Smart balance); a `wait` end
+  then records the limit as `opted_out`, as the ordinary arm does.
 - **The CTO** carries a chain like any chat (its settings' Fallback chain
   opens the same editor; the CTO chat shows the same mark). Its steps must be
   on `CTO_LIVE_REDIRECT_PROVIDERS` (`fallbackStepProviderRefusal`: refused on
@@ -2289,9 +2298,22 @@ Stopped cards keep the host's stop source and cause.
 
 Every spawn surface routes through `navigateToSpawnedChat`
 (`spawnNavigation.ts`). `spawnKind` and the parent are projected onto
-`TerminalSessionSummary`; the Work sidebar shows a type pill, a live-children
-badge and a lineage glyph. A spawned chat's header has one back control to
-the parent; its actions pane leads with the parent's roster. Takeover controls:
+`TerminalSessionSummary`. Words: "Subagent" means only an agent filed inside
+its parent's thread (a native subagent, or a subagent chat in the parent's
+lane). A chat in another lane that reports back is "managed":
+
+- The parent's actions pane lists every managed chat under **Managing**
+  (`buildChatChildRoster` / iOS `workChatChildRoster`), not only those the
+  transcript names.
+- The child shows one **Reporting to <parent>** link, in its header and in
+  its actions pane. A CTO or scout parent opens its own page. A parent that is
+  gone shows the link dimmed with the reason.
+- Its Work row carries a small "reporting" arrow (no word chip). The tooltip
+  and hover card name the parent.
+- A peer (`spawnKind: "peer"`) shows no parent link. Its hover card says who
+  started it.
+
+Takeover controls:
 the composer banner (**Take over** / **Keep reporting**), the Work context menu,
 the iOS long-press menu.
 
