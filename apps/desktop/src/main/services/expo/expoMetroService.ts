@@ -207,17 +207,20 @@ function signalTree(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
+/** After the CLI itself exited: a Metro worker can still be alive in its process group (POSIX). */
+function killGroupLeftovers(child: ChildProcess): void {
+  if (process.platform === "win32" || typeof child.pid !== "number") return;
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    // group already empty
+  }
+}
+
 async function stopChild(child: ChildProcess): Promise<void> {
   signalTree(child, "SIGTERM");
   if (await waitForExit(child, STOP_GRACE_MS)) {
-    // The CLI exiting first can leave a worker behind in its group.
-    if (process.platform !== "win32" && typeof child.pid === "number") {
-      try {
-        process.kill(-child.pid, "SIGKILL");
-      } catch {
-        // group already empty
-      }
-    }
+    killGroupLeftovers(child);
     return;
   }
   signalTree(child, "SIGKILL");
@@ -313,6 +316,7 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
     let open: ExpoOpenInfo | null = null;
     while (!open) {
       if (state.exit) {
+        killGroupLeftovers(child);
         const { code, signal } = state.exit;
         throw new ExpoMetroError(
           `Metro stopped before it was ready (${signal ? `signal ${signal}` : `exit code ${code}`})${logs.length ? `: ${logs.slice(-3).join(" | ")}` : "."}`,

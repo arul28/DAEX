@@ -5,6 +5,7 @@ import { downloadToolTarball } from "../../../../../ade-cli/src/services/tools/d
 import { extractArchive } from "../../../../../ade-cli/src/services/tools/extract";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { BRAND } from "../../../shared/brand";
+import { compareTextNatural } from "../../../shared/formatting";
 import type { Logger } from "../logging/logger";
 import { expoSdkVersionKey, readJsonOrNull } from "./expoProjectDetect";
 
@@ -132,14 +133,22 @@ async function completeCachedApp(cacheDir: string, release: ExpoGoIosRelease): P
   return complete.every(Boolean) ? { appPath, archivePath: path.join(versionDir, archiveName(release.clientVersion)) } : null;
 }
 
+/** Orders `major.minor.patch[-pre]` versions; a prerelease sorts below its release (`58.0.7-beta.1` < `58.0.7`). */
 function compareVersions(a: string, b: string): number {
-  const pa = a.split(/[.-]/).map((part) => Number.parseInt(part, 10) || 0);
-  const pb = b.split(/[.-]/).map((part) => Number.parseInt(part, 10) || 0);
-  for (let index = 0; index < Math.max(pa.length, pb.length); index += 1) {
-    const diff = (pa[index] ?? 0) - (pb[index] ?? 0);
+  const parse = (version: string) => {
+    const [core = "", pre] = version.split(/[-+]/, 2);
+    return { parts: core.split(".").map((part) => Number.parseInt(part, 10) || 0), pre: pre ?? null };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let index = 0; index < 3; index += 1) {
+    const diff = (pa.parts[index] ?? 0) - (pb.parts[index] ?? 0);
     if (diff) return diff;
   }
-  return 0;
+  if (pa.pre === pb.pre) return 0;
+  if (pa.pre === null) return 1;
+  if (pb.pre === null) return -1;
+  return compareTextNatural(pa.pre, pb.pre);
 }
 
 /** The newest complete cached release of an SDK, for when the API is out of reach. */

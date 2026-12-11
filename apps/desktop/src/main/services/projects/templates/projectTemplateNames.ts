@@ -5,11 +5,16 @@ const MAX_SLUG_LENGTH = 60;
 const MAX_IDENTIFIER_LENGTH = 60;
 
 /**
- * Names a Swift module must not take: a module named after one of these hides
+ * Names a Swift module must not take: a keyword, or a name that hides
  * the framework or the SwiftUI type the starter's own code names (`struct
  * …: App` in a module called `App` no longer finds SwiftUI's `App`).
  */
 const RESERVED_SWIFT_MODULES = new Set([
+  // Swift keywords a PascalCase name can spell.
+  "Any",
+  "Protocol",
+  "Self",
+  "Type",
   "App",
   "Color",
   "Combine",
