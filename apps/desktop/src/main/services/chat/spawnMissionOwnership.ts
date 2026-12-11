@@ -270,8 +270,13 @@ export const resolveSpawnEndedTurnId = (args: {
     const lifecycleTurnId = event.turnId?.trim();
     if (!lifecycleTurnId) continue;
     latestLifecycleTurnId = lifecycleTurnId;
-    if (event.type === "done") doneTurnIds.add(lifecycleTurnId);
-    else if (event.turnStatus === "started") startedTurnIds.push(lifecycleTurnId);
+    // A restart's end for a turn that waits on the person reported nothing
+    // (`waitedOnPerson`), so a delete still owes its parent that report.
+    if (event.type === "done") {
+      if (event.waitedOnPerson !== true) doneTurnIds.add(lifecycleTurnId);
+    } else if (event.turnStatus === "started") {
+      startedTurnIds.push(lifecycleTurnId);
+    }
   }
   // A done with no id ends the newest turn only. An older turn that still looks
   // open may have ended through an idless done that was already reported.

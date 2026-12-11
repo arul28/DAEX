@@ -30,6 +30,7 @@ import {
   tmpHomeRoot,
   tmpRoot,
   waitFor,
+  waitForEvent,
   writeTestTranscriptEnvelopes,
   zlib,
   dedicatedTranscriptPath,
@@ -4326,6 +4327,18 @@ describe("createAgentChatService", () => {
         model: "custom:claude-sonnet-5-thinking-32000",
         modelId: "droid/custom:claude-sonnet-5-thinking-32000",
       });
+      // The chat holds a card the person answered; the answer was held behind a limit.
+      const asked = service.requestChatInput({
+        chatSessionId: original.id,
+        title: "Flag name",
+        body: "Which flag name?",
+        questions: [{ id: "name", header: "Flag", question: "Which flag name?", allowsFreeform: true }],
+      }).catch(() => null);
+      const card = await waitForEvent(events, (event): event is AgentChatEventEnvelope & {
+        event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+      } => event.event.type === "approval_request");
+      await service.respondToInput({ sessionId: original.id, itemId: card.event.itemId, decision: "decline" });
+      await asked;
       seedContinuedCrossMachineMove(values, original.id);
       const capsule = makeReturnBriefCapsule({
         handoffId: "return-carries-1",
@@ -4339,9 +4352,9 @@ describe("createAgentChatService", () => {
         { ...watch, id: "watch-readable", githubPrNumber: 7 },
         { ...watch, id: "watch-unreadable", githubPrNumber: 9 },
       ];
-      // A card's answer the source held: it travels with its card, so it stays
+      // A card's answer the source held: its card is in this chat, so it stays
       // hidden here as it was there (`pendingInputAnswer`).
-      capsule.heldMessages = [{ steerId: "held-steer-1", text: "Also rename the flag once CI is green.", pendingInputAnswerItemId: "card-1" }];
+      capsule.heldMessages = [{ steerId: "held-steer-1", text: "Also rename the flag once CI is green.", pendingInputAnswerItemId: card.event.itemId }];
       const fingerprint = createHash("sha256").update(stableStringify(capsule), "utf8").digest("hex");
       const deliveries = () => events.filter((event) =>
         event.event.type === "system_notice"
@@ -4362,7 +4375,7 @@ describe("createAgentChatService", () => {
       const heldRows = events.filter((event) => event.event.type === "user_message" && event.event.steerId === "held-steer-1");
       expect(heldRows.length).toBeGreaterThan(0);
       expect(heldRows.every((event) => event.event.type === "user_message"
-        && event.event.metadata?.pendingInputAnswer?.itemId === "card-1")).toBe(true);
+        && event.event.metadata?.pendingInputAnswer?.itemId === card.event.itemId)).toBe(true);
       await vi.waitFor(async () => expect((await service.getSessionSummary(original.id))?.status).toBe("idle"));
 
       // A resend answers the same ids and queues nothing again: a message

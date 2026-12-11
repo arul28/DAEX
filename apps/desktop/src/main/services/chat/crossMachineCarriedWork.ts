@@ -319,7 +319,11 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
     );
     // A message that already went is never queued again. One whose latest
     // word here is that it moved away (it comes back) gets its row again.
-    const standing = readSteerQueueStanding(deps.readTranscriptEnvelopes(managed).map((envelope) => envelope.event));
+    const transcript = deps.readTranscriptEnvelopes(managed).map((envelope) => envelope.event);
+    const standing = readSteerQueueStanding(transcript);
+    // A card answer stays hidden only beside its card. A brief move starts a
+    // chat without the old transcript, so there the answer shows as sent.
+    const cardIds = new Set(transcript.flatMap((event) => event.type === "approval_request" ? [event.itemId] : []));
     const steers = messages.filter((message) => !queued.has(message.steerId) && !standing.get(message.steerId)?.left).map((message): QueuedSteer => ({
       steerId: message.steerId,
       uuid: randomUUID(),
@@ -332,7 +336,9 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
         ? {
           metadata: {
             ...(message.plainPrompt ? { plainPrompt: true as const } : {}),
-            ...(message.pendingInputAnswerItemId ? { pendingInputAnswer: { itemId: message.pendingInputAnswerItemId } } : {}),
+            ...(message.pendingInputAnswerItemId && cardIds.has(message.pendingInputAnswerItemId)
+              ? { pendingInputAnswer: { itemId: message.pendingInputAnswerItemId } }
+              : {}),
           },
         }
         : {}),
