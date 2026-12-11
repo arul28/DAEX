@@ -70,6 +70,7 @@ function resolveCurrentProjectKeys(cwd: string): { projectRoot: string | null; k
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 2_000,
+      windowsHide: true,
     }).trim();
     if (topLevel) projectRoot = topLevel;
     const origin = execFileSync("git", ["remote", "get-url", "origin"], {
@@ -77,6 +78,7 @@ function resolveCurrentProjectKeys(cwd: string): { projectRoot: string | null; k
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 2_000,
+      windowsHide: true,
     }).trim();
     const repoKey = accountRepoScopeKey(origin)?.toLowerCase();
     if (repoKey) keys.push(repoKey);
@@ -143,12 +145,20 @@ export async function runAscCli(args: readonly string[]): Promise<{ output: stri
     process.stderr.write(`${APP_STORE_CONNECT_OFF_HERE}\nOr run this on a computer that has it.\n`);
     return { output: "", exitCode: 2 };
   }
-
-  // Non-blocking background sync of allowlisted upstream asc skills into
-  // `<project>/.daex/skills/` when running inside a git project.
-  if (project.projectRoot && here?.state === "ready") {
-    void syncAscProjectSkills(project.projectRoot).catch(() => undefined);
+  if (here?.state === "unknown_team") {
+    const label = here.ambiguous
+      ? `App Store Connect team "${here.selector}" matches multiple teams: ${here.available.join(", ")}. Pass the exact team name, Key ID, or Issuer ID.`
+      : `App Store Connect team "${here.selector}" is not connected. Connected teams: ${here.available.join(", ")}.`;
+    process.stderr.write(`${label}\n`);
+    return { output: "", exitCode: 2 };
   }
+
+  // Overlap allowlisted upstream asc skills sync with `asc` execution, then
+  // give it a short grace window to finish cleanly before `cli.ts` exits so
+  // quick commands do not leave orphaned staging directories behind.
+  const skillsSync = project.projectRoot && here?.state === "ready"
+    ? syncAscProjectSkills(project.projectRoot, { logger: QUIET_LOGGER }).catch(() => undefined)
+    : null;
 
   let lastPercent = -1;
   const binaryPath = await ensureManagedAsc({
@@ -186,6 +196,15 @@ export async function runAscCli(args: readonly string[]): Promise<{ output: stri
       return { output: "", exitCode };
     } finally {
       for (const signal of signals) process.off(signal, forward);
+      if (skillsSync) {
+        await Promise.race([
+          skillsSync,
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 4_000);
+            timer.unref?.();
+          }),
+        ]);
+      }
     }
   }, warnToStderr);
 }

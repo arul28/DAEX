@@ -178,7 +178,7 @@
   opacity: 0.8;
   transition: opacity 140ms ease, background 140ms ease;
 }
-.ade-icc[data-light="true"] .ade-icc-setup-btn {
+.ade-icc-setup-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -209,7 +209,7 @@
   background: rgba(255, 255, 255, 0.92);
   border-color: rgba(16, 21, 28, 0.24);
 }
-.ade-icc-close { background: rgba(255, 255, 255, 0.55); }
+.ade-icc[data-light="true"] .ade-icc-close { background: rgba(255, 255, 255, 0.55); }
 .ade-icc-close:hover { opacity: 1; background: rgba(0, 0, 0, 0.36); }
 .ade-icc[data-light="true"] .ade-icc-close:hover { background: rgba(255, 255, 255, 0.85); }
 .ade-icc-close:disabled { opacity: 0.35; pointer-events: none; }

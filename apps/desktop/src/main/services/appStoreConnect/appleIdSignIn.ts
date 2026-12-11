@@ -19,7 +19,12 @@ import {
   type AppleIdTeamOption,
   type AppleIdTwoFactorMethod,
 } from "../../../shared/appStoreConnect";
-import { ascWebIsolationEnv, redactAscOutput } from "./ascProcess";
+import {
+  ascWebIsolationEnv,
+  quotePathForAscShellCommand,
+  redactAscOutput,
+} from "./ascProcess";
+import { isEmbeddedAdeRuntime, terminateProcessTree } from "../shared/processExecution";
 
 /**
  * Local-only 1-click Apple ID onboarding over DAEX's pinned `asc` v7.17.0.
@@ -39,6 +44,7 @@ import { ascWebIsolationEnv, redactAscOutput } from "./ascProcess";
  */
 
 const SESSION_TTL_MS = 5 * 60_000;
+const SESSION_MAX_LIFETIME_MS = 15 * 60_000;
 const COMMAND_TIMEOUT_MS = 45_000;
 const LOGIN_TIMEOUT_MS = 4 * 60_000;
 const OUTPUT_CAP = 128 * 1024;
@@ -100,6 +106,7 @@ type InternalSession = {
   serverToken: string;
   pendingCodeRes: http.ServerResponse | null;
   activeChild: ChildProcess | null;
+  createdAt: number;
   ttlTimer: ReturnType<typeof setTimeout> | null;
   cleanedUp: boolean;
   phase: AppleIdSignInPhase;
@@ -142,11 +149,7 @@ function defaultAscWebRunner(options: {
     });
     options.onSpawn?.(child);
     const timer = setTimeout(() => {
-      try {
-        child.kill();
-      } catch {
-        // Already exited.
-      }
+      terminateProcessTree(child);
       finish({ exitCode: null, stdout, stderr, timedOut: true });
     }, options.timeoutMs);
     child.stdout?.setEncoding("utf8");
@@ -390,8 +393,27 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
     for (const wake of [...session.waiters]) wake();
   };
 
+  const bumpSessionTtl = (session: InternalSession) => {
+    if (session.cleanedUp) return;
+    if (session.ttlTimer) {
+      clearTimeout(session.ttlTimer);
+      session.ttlTimer = null;
+    }
+    const remaining = Math.max(0, SESSION_MAX_LIFETIME_MS - (Date.now() - session.createdAt));
+    const delay = Math.min(SESSION_TTL_MS, remaining);
+    session.ttlTimer = setTimeout(() => {
+      if (!session.cleanedUp && session.phase !== "completed" && session.phase !== "cancelled") {
+        void failSession(session, "timeout", "Sign-in session expired. Start again or connect with a .p8 key.", true);
+      }
+    }, delay);
+    session.ttlTimer.unref?.();
+  };
+
   const setPhase = (session: InternalSession, phase: AppleIdSignInPhase) => {
     session.phase = phase;
+    if (phase === "needs_2fa" || phase === "needs_team" || phase === "existing_key") {
+      bumpSessionTtl(session);
+    }
     notify(session);
   };
 
@@ -427,11 +449,7 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
       session.pendingCodeRes = null;
     }
     if (session.activeChild && session.activeChild.exitCode === null) {
-      try {
-        session.activeChild.kill();
-      } catch {
-        // Already gone.
-      }
+      terminateProcessTree(session.activeChild);
       session.activeChild = null;
     }
     if (session.server) {
@@ -445,7 +463,7 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
         }
       });
     }
-    await fs.promises.rm(session.sessionDir, { recursive: true, force: true, maxRetries: 3 }).catch((err: unknown) => {
+    await fs.promises.rm(session.sessionDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch((err: unknown) => {
       deps.logger?.warn("app_store_connect.signin_temp_cleanup_failed", {
         message: err instanceof Error ? err.message : String(err),
       });
@@ -488,20 +506,45 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
     }
     session.server = server;
     session.serverPort = addr.port;
-    const helperSource = [
-      'const http = require("node:http");',
-      `const url = ${JSON.stringify(`http://127.0.0.1:${addr.port}/code?token=${session.serverToken}`)};`,
-      "const req = http.get(url, (res) => {",
-      '  if (res.statusCode !== 200) { process.exit(1); }',
-      '  let body = "";',
-      '  res.setEncoding("utf8");',
-      '  res.on("data", (chunk) => { body += chunk; });',
-      '  res.on("end", () => { process.stdout.write(body.trim()); process.exit(body.trim() ? 0 : 1); });',
-      "});",
-      'req.on("error", () => process.exit(1));',
-      "",
-    ].join("\n");
-    await fs.promises.writeFile(session.helperScriptPath, helperSource, { mode: 0o700 });
+    const loopbackUrl = `http://127.0.0.1:${addr.port}/code?token=${session.serverToken}`;
+    if (isEmbeddedAdeRuntime()) {
+      // Packaged SEA binary cannot execute a `.cjs` script via `process.execPath`;
+      // use OS-bundled curl (`curl` on macOS/Linux, System32 `curl.exe` on Windows)
+      // with a 0600 config file so the loopback token never appears in argv or `ps`.
+      const curlConfigPath = path.join(session.sessionDir, "get-2fa.curl");
+      await fs.promises.writeFile(curlConfigPath, `url = ${JSON.stringify(loopbackUrl)}\n`, { mode: 0o600 });
+      session.helperScriptPath = curlConfigPath;
+    } else {
+      const helperSource = [
+        'const http = require("node:http");',
+        `const url = ${JSON.stringify(loopbackUrl)};`,
+        "const req = http.get(url, (res) => {",
+        '  if (res.statusCode !== 200) { process.exit(1); }',
+        '  let body = "";',
+        '  res.setEncoding("utf8");',
+        '  res.on("data", (chunk) => { body += chunk; });',
+        '  res.on("end", () => { process.stdout.write(body.trim()); process.exit(body.trim() ? 0 : 1); });',
+        "});",
+        'req.on("error", () => process.exit(1));',
+        "",
+      ].join("\n");
+      await fs.promises.writeFile(session.helperScriptPath, helperSource, { mode: 0o700 });
+    }
+  };
+
+  const formatTwoFactorCodeCommand = (session: InternalSession): string => {
+    const quotedHelper = quotePathForAscShellCommand(session.helperScriptPath, process.platform);
+    if (isEmbeddedAdeRuntime()) {
+      return process.platform === "win32"
+        ? `curl.exe -fsS -K ${quotedHelper}`
+        : `curl -fsS -K ${quotedHelper}`;
+    }
+    const quotedNode = quotePathForAscShellCommand(process.execPath, process.platform);
+    // Windows `cmd.exe /c` strips the first and last quote when a command line
+    // contains more than one quoted token; wrapping in an outer pair preserves both.
+    return process.platform === "win32"
+      ? `"${quotedNode} ${quotedHelper}"`
+      : `${quotedNode} ${quotedHelper}`;
   };
 
   const buildBaseEnv = (session: InternalSession): NodeJS.ProcessEnv => ({
@@ -521,7 +564,7 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
     if (session.cleanedUp || session.phase === "cancelled") return;
     const binaryPath = session.binaryPath;
     if (!binaryPath) {
-      failSession(session, "unknown", "App Store Connect CLI is unavailable.", true);
+      await failSession(session, "unknown", "App Store Connect CLI is unavailable.", true);
       return;
     }
     setPhase(session, "creating_key");
@@ -553,12 +596,12 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
     session.activeChild = null;
     if (isStopped(session)) return;
     if (created.timedOut) {
-      failSession(session, "timeout", "Apple took too long to create the API key. Try again or connect a .p8 key.", true);
+      await failSession(session, "timeout", "Apple took too long to create the API key. Try again or connect a .p8 key.", true);
       return;
     }
     if (created.exitCode !== 0) {
       const classified = classifyAppleIdError(`${created.stderr}\n${created.stdout}`, "create_key");
-      failSession(session, classified.kind, classified.message, classified.suggestManualP8);
+      await failSession(session, classified.kind, classified.message, classified.suggestManualP8);
       return;
     }
     const parsed = asRecord(parseLooseJson(created.stdout));
@@ -578,7 +621,7 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
       if (match) p8Path = path.join(keysDir, match);
     }
     if (!p8Path || !fs.existsSync(p8Path)) {
-      failSession(session, "unknown", "Apple created the key, but the .p8 file could not be read. Connect it manually in the .p8 tab.", true);
+      await failSession(session, "unknown", "Apple created the key, but the .p8 file could not be read. Connect it manually in the .p8 tab.", true);
       return;
     }
     let pemText: string;
@@ -600,7 +643,7 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
           : !pemCheck.ok
             ? pemCheck.error
             : "invalid key";
-      failSession(session, "unknown", `Created key could not be validated: ${detail}`, true);
+      await failSession(session, "unknown", `Created key could not be validated: ${detail}`, true);
       return;
     }
 
@@ -637,7 +680,7 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
     if (session.cleanedUp || session.phase === "cancelled") return;
     const binaryPath = session.binaryPath;
     if (!binaryPath) {
-      failSession(session, "unknown", "App Store Connect CLI is unavailable.", true);
+      await failSession(session, "unknown", "App Store Connect CLI is unavailable.", true);
       return;
     }
     setPhase(session, "checking_keys");
@@ -661,12 +704,12 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
     session.activeChild = null;
     if (isStopped(session)) return;
     if (listed.timedOut) {
-      failSession(session, "timeout", "Apple took too long to list API keys. Try again or connect a .p8 key.", true);
+      await failSession(session, "timeout", "Apple took too long to list API keys. Try again or connect a .p8 key.", true);
       return;
     }
     if (listed.exitCode !== 0) {
       const classified = classifyAppleIdError(`${listed.stderr}\n${listed.stdout}`, "list_keys");
-      failSession(session, classified.kind, classified.message, classified.suggestManualP8);
+      await failSession(session, classified.kind, classified.message, classified.suggestManualP8);
       return;
     }
     const existing = findExistingDaexKey(listed.stdout);
@@ -699,7 +742,7 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
         setPhase(session, "waiting_security_key");
       } else {
         await startLoopback2faServer(session);
-        const codeCommand = `${JSON.stringify(process.execPath)} ${JSON.stringify(session.helperScriptPath)}`;
+        const codeCommand = formatTwoFactorCodeCommand(session);
         args.push("--two-factor-code-command", codeCommand);
         if (session.method === "sms") {
           args.push("--two-factor-method", "sms");
@@ -728,7 +771,7 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
       if (isStopped(session)) return;
 
       if (result.timedOut) {
-        failSession(session, "timeout", "Sign-in timed out waiting for Apple. Try again or connect a .p8 key.", true);
+        await failSession(session, "timeout", "Sign-in timed out waiting for Apple. Try again or connect a .p8 key.", true);
         return;
       }
       if (result.exitCode !== 0) {
@@ -737,13 +780,13 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
           const phones = parseTrustedPhoneOptions(combined);
           if (phones.length > 0) {
             session.phones = phones;
+            await cleanupSession(session);
             setPhase(session, "needs_phone");
-            void cleanupSession(session);
             return;
           }
         }
         const classified = classifyAppleIdError(combined, "login");
-        failSession(session, classified.kind, classified.message, classified.suggestManualP8);
+        await failSession(session, classified.kind, classified.message, classified.suggestManualP8);
         return;
       }
 
@@ -770,9 +813,24 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
       if (!session.cleanedUp && session.phase !== "cancelled") {
         const msg = error instanceof Error ? error.message : String(error);
         const classified = classifyAppleIdError(msg, "login");
-        failSession(session, classified.kind, classified.message, classified.suggestManualP8);
+        await failSession(session, classified.kind, classified.message, classified.suggestManualP8);
       }
     }
+  };
+
+  const runDetachedStep = (
+    session: InternalSession,
+    stage: "list_keys" | "create_key",
+    step: () => Promise<void>,
+  ) => {
+    void step().catch(async (error: unknown) => {
+      session.password = null;
+      if (!isStopped(session)) {
+        const msg = error instanceof Error ? error.message : String(error);
+        const classified = classifyAppleIdError(msg, stage);
+        await failSession(session, classified.kind, classified.message, classified.suggestManualP8);
+      }
+    });
   };
 
   const INTERMEDIATE_PHASES = new Set<AppleIdSignInPhase>([
@@ -847,6 +905,7 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
         serverToken: randomBytes(24).toString("hex"),
         pendingCodeRes: null,
         activeChild: null,
+        createdAt: Date.now(),
         ttlTimer: null,
         cleanedUp: false,
         phase: "authenticating",
@@ -863,11 +922,7 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
         binaryPath: null,
         waiters: new Set(),
       };
-      session.ttlTimer = setTimeout(() => {
-        if (!session.cleanedUp && session.phase !== "completed" && session.phase !== "cancelled") {
-          failSession(session, "timeout", "Sign-in session expired. Start again or connect with a .p8 key.", true);
-        }
-      }, SESSION_TTL_MS);
+      bumpSessionTtl(session);
       sessions.set(session.id, session);
 
       void runLogin(session, rawArgs.securityKeyPin);
@@ -893,6 +948,7 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
       }
       const res = session.pendingCodeRes;
       session.pendingCodeRes = null;
+      bumpSessionTtl(session);
       setPhase(session, "verifying_code");
       res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
       res.end(`${code}\n`);
@@ -908,7 +964,8 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
       if (!picked) throw new Error("Pick one of the listed Apple Developer teams.");
       session.selectedTeam = picked;
       session.issuerId = picked.publicProviderId;
-      void inspectKeysThenMint(session);
+      bumpSessionTtl(session);
+      runDetachedStep(session, "list_keys", () => inspectKeysThenMint(session));
       await waitBrieflyForActionablePhase(session, START_SETTLE_WAIT_MS);
       return buildSnapshot(session);
     },
@@ -919,7 +976,8 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
       if (session.phase !== "existing_key") return buildSnapshot(session);
       const safeName = (customName?.trim() || `${DEFAULT_KEY_NAME} ${new Date().toISOString().slice(0, 10)}`).slice(0, 60);
       session.existingKey = null;
-      void mintAndVerifyKey(session, safeName);
+      bumpSessionTtl(session);
+      runDetachedStep(session, "create_key", () => mintAndVerifyKey(session, safeName));
       await waitBrieflyForActionablePhase(session, START_SETTLE_WAIT_MS);
       return buildSnapshot(session);
     },

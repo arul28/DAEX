@@ -4,7 +4,7 @@
  * standing on it in 3D (`SolidLogo`, shared with the provider pages).
  */
 import type { CSSProperties } from "react";
-import { CONNECT_PROVIDER_IDS, type ConnectProviderId } from "../../../../shared/integrationConnect";
+import type { ConnectProviderId } from "../../../../shared/integrationConnect";
 import { JIRA_LOGO_PATH } from "../../lanes/jiraBrand";
 import { LINEAR_LOGO_PATH } from "../../lanes/linearBrand";
 import type { ProviderBrandLogo } from "../providers/providerBrand";

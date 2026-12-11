@@ -144,7 +144,7 @@ export function CardBannerButtons({
   signingIn = false,
   cancelSignIn,
   testIdPrefix,
-  settingsLabel = "Open guided setup",
+  settingsLabel = "Open settings",
 }: {
   onOpenSettings: () => void;
   onDecline: () => void;

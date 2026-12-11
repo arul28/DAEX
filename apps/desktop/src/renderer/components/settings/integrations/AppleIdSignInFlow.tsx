@@ -17,6 +17,7 @@ import type {
   AppleIdSignInSnapshot,
   AppleIdTwoFactorMethod,
 } from "../../../../shared/appStoreConnect";
+import { isMacPlatform } from "../../../lib/platform";
 import "./appleIdSignInFlow.css";
 
 const POLL_INTERVAL_MS = 450;
@@ -66,6 +67,7 @@ export function AppleIdSignInFlow({
   variant,
   projectKey,
   disabled = false,
+  cancelSignal = 0,
   onConnected,
   onSwitchToManual,
   onSigningInChange,
@@ -73,13 +75,15 @@ export function AppleIdSignInFlow({
   variant: "card" | "settings";
   projectKey?: string | null;
   disabled?: boolean;
+  /** Increment to cancel any active Apple ID session from the parent (e.g. Esc / Not now). */
+  cancelSignal?: number;
   onConnected: (status: AppStoreConnectStatus) => void;
   onSwitchToManual?: (prefill?: ManualP8Prefill) => void;
   onSigningInChange?: (active: boolean) => void;
 }) {
   const api = window.ade?.appStoreConnect;
   const canUseAppleId = Boolean(api?.appleIdStart && api?.appleIdStatus && api?.appleIdSubmitCode);
-  const isMac = typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent);
+  const isMac = isMacPlatform();
 
   const [appleId, setAppleId] = useState("");
   const [password, setPassword] = useState("");
@@ -237,6 +241,14 @@ export function AppleIdSignInFlow({
     setLocalError(null);
   }, [api, sessionId]);
 
+  const lastCancelSignalRef = useRef(cancelSignal);
+  useEffect(() => {
+    if (cancelSignal !== lastCancelSignalRef.current) {
+      lastCancelSignalRef.current = cancelSignal;
+      reset();
+    }
+  }, [cancelSignal, reset]);
+
   if (!canUseAppleId) {
     return (
       <div className="ade-asc-flow" data-variant={variant}>
@@ -251,7 +263,7 @@ export function AppleIdSignInFlow({
   if (phase === "needs_2fa") {
     const cleanDigits = code.replace(/\D/g, "");
     return (
-      <div className="ade-asc-flow" data-variant={variant} data-testid="asc-apple-2fa">
+      <div className="ade-asc-flow" data-variant={variant} data-ph-block="true" data-testid="asc-apple-2fa">
         <div className="ade-asc-step-head">
           <ShieldCheck size={15} weight="duotone" className="ade-asc-step-icon" aria-hidden />
           <div>
@@ -332,7 +344,7 @@ export function AppleIdSignInFlow({
   // Step 2b: Choose SMS phone number when the account has multiple trusted numbers
   if (phase === "needs_phone" && snapshot?.phones?.length) {
     return (
-      <div className="ade-asc-flow" data-variant={variant} data-testid="asc-apple-phones">
+      <div className="ade-asc-flow" data-variant={variant} data-ph-block="true" data-testid="asc-apple-phones">
         <div className="ade-asc-step-head">
           <DeviceMobile size={15} weight="duotone" className="ade-asc-step-icon" aria-hidden />
           <div>
@@ -366,7 +378,7 @@ export function AppleIdSignInFlow({
   // Step 2c: Choose Apple Developer team (only shown when > 1 team)
   if (phase === "needs_team" && snapshot?.teams?.length) {
     return (
-      <div className="ade-asc-flow" data-variant={variant} data-testid="asc-apple-teams">
+      <div className="ade-asc-flow" data-variant={variant} data-ph-block="true" data-testid="asc-apple-teams">
         <div className="ade-asc-step-head">
           <UsersThree size={15} weight="duotone" className="ade-asc-step-icon" aria-hidden />
           <div>
@@ -400,7 +412,7 @@ export function AppleIdSignInFlow({
   if (phase === "existing_key" && snapshot?.existingKey) {
     const existing = snapshot.existingKey;
     return (
-      <div className="ade-asc-flow" data-variant={variant} data-testid="asc-apple-existing-key">
+      <div className="ade-asc-flow" data-variant={variant} data-ph-block="true" data-testid="asc-apple-existing-key">
         <div className="ade-asc-step-head">
           <Key size={15} weight="duotone" className="ade-asc-step-icon" aria-hidden />
           <div>
@@ -479,7 +491,7 @@ export function AppleIdSignInFlow({
   const canSubmit = !submitting && !disabled && appleId.trim().includes("@") && password.length > 0;
 
   return (
-    <div className="ade-asc-flow" data-variant={variant} data-testid="asc-apple-credentials">
+    <div className="ade-asc-flow" data-variant={variant} data-ph-block="true" data-testid="asc-apple-credentials">
       <div className="ade-asc-grid">
         <div className="ade-asc-field">
           <label className="ade-asc-label" htmlFor={`asc-email-${variant}`}>Apple ID</label>

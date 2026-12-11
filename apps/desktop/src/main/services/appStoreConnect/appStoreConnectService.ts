@@ -213,11 +213,13 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
   ): AppStoreConnectVaultBundle => {
     const teamId = normalizeAppStoreConnectTeamId(credential.issuerId);
     const nextTeam: AppStoreConnectTeamCredential = { ...credential, id: teamId };
-    if (!existing || !options.addTeam) {
+    if (!existing) {
       const bindings: Record<string, string> = {};
       if (options.projectKey?.trim()) bindings[options.projectKey.trim()] = teamId;
       return { defaultTeamId: teamId, teams: [nextTeam], projectTeams: bindings };
     }
+    // Always preserve other connected teams and project bindings when rotating
+    // or adding a key (including from legacy/iOS callers that omit `addTeam`).
     const existingIdx = existing.teams.findIndex((t) => t.id === teamId);
     const teams = existingIdx >= 0
       ? existing.teams.map((t, idx) => (idx === existingIdx ? { ...nextTeam, teamName: nextTeam.teamName ?? t.teamName ?? null } : t))
@@ -227,7 +229,7 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
       projectTeams[options.projectKey.trim()] = teamId;
     }
     return {
-      defaultTeamId: existing.defaultTeamId || teamId,
+      defaultTeamId: options.addTeam ? (existing.defaultTeamId || teamId) : teamId,
       teams,
       projectTeams,
     };
@@ -242,15 +244,17 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
     const projectKey = typeof record.projectKey === "string" && record.projectKey.trim() ? record.projectKey.trim() : null;
     // Where the key goes (account or this computer) is decided before
     // Apple's answer, and still has to hold after it: a sign-out or sign-in
-    // meanwhile saves nothing.
-    const { vault, here } = readHere();
+    // meanwhile saves nothing. Re-read right before writing so adding a team
+    // merges against the latest revision and passes optimistic concurrency.
+    const { vault } = readHere();
     await checkWithApple(input.value);
     if (deps.vault() !== vault) throw new AppStoreConnectError(SIGN_IN_CHANGED);
+    const latest = readHere();
     const credential: AppStoreConnectVaultCredential = { ...input.value, verifiedAt: now().toISOString() };
-    const existingBundle = here.state === "ready" ? here.bundle : null;
+    const existingBundle = latest.here.state === "ready" ? latest.here.bundle : null;
     const nextBundle = mergeCredentialIntoBundle(existingBundle, credential, { addTeam, projectKey });
     if (vault) {
-      saveBundleToTarget(vault, "account", nextBundle);
+      saveBundleToTarget(vault, "account", nextBundle, latest.row?.revision);
       dropDeviceCopy();
     } else {
       saveBundleToTarget(null, "device", nextBundle);
@@ -326,7 +330,7 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
       throw new AppStoreConnectError("That App Store Connect team is not connected.");
     }
     if (remaining.length === 0) {
-      return await disconnectKey();
+      return await recorded("disconnected", disconnectKey);
     }
     const defaultTeamId = remaining.some((t) => t.id === here.bundle.defaultTeamId)
       ? here.bundle.defaultTeamId

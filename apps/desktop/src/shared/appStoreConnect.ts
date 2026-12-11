@@ -438,37 +438,46 @@ export function decodeAppStoreConnectVaultBundle(raw: string | null | undefined)
   return { defaultTeamId, teams, projectTeams };
 }
 
+export type ResolveAppStoreConnectTeamResult =
+  | { ok: true; team: AppStoreConnectTeamCredential }
+  | { ok: false; reason: "not_found" | "ambiguous"; matches: AppStoreConnectTeamCredential[] };
+
 /**
  * Picks the team credential to use for a command:
- * 1. Explicit `teamSelector` (matches team id/issuerId, keyId, or teamName case-insensitively)
+ * 1. Explicit `teamSelector` (exact match on team id/issuerId, keyId, or teamName;
+ *    else unambiguous substring match on teamName). Never silently falls back to
+ *    the default team when an explicit selector matches zero or multiple teams.
  * 2. Per-project binding matching any of `projectKeys`
  * 3. Account default team
  */
 export function resolveAppStoreConnectTeam(
   bundle: AppStoreConnectVaultBundle,
   options?: { teamSelector?: string | null; projectKeys?: readonly string[] },
-): AppStoreConnectTeamCredential {
+): ResolveAppStoreConnectTeamResult {
   const selector = options?.teamSelector?.trim().toLowerCase();
   if (selector) {
-    const exact = bundle.teams.find(
+    const exact = bundle.teams.filter(
       (team) =>
         team.id.toLowerCase() === selector
         || team.keyId.toLowerCase() === selector
         || (team.teamName && team.teamName.toLowerCase() === selector),
     );
-    if (exact) return exact;
-    const partial = bundle.teams.find(
+    if (exact.length === 1) return { ok: true, team: exact[0]! };
+    if (exact.length > 1) return { ok: false, reason: "ambiguous", matches: exact };
+    const partial = bundle.teams.filter(
       (team) => team.teamName && team.teamName.toLowerCase().includes(selector),
     );
-    if (partial) return partial;
+    if (partial.length === 1) return { ok: true, team: partial[0]! };
+    if (partial.length > 1) return { ok: false, reason: "ambiguous", matches: partial };
+    return { ok: false, reason: "not_found", matches: bundle.teams };
   }
   for (const key of options?.projectKeys ?? []) {
     const boundTeamId = bundle.projectTeams[key.trim()];
     if (!boundTeamId) continue;
     const bound = bundle.teams.find((team) => team.id === boundTeamId);
-    if (bound) return bound;
+    if (bound) return { ok: true, team: bound };
   }
-  return bundle.teams.find((team) => team.id === bundle.defaultTeamId) ?? bundle.teams[0]!;
+  return { ok: true, team: bundle.teams.find((team) => team.id === bundle.defaultTeamId) ?? bundle.teams[0]! };
 }
 
 export function bundleToTeamSummaries(bundle: AppStoreConnectVaultBundle): AppStoreConnectTeamSummary[] {

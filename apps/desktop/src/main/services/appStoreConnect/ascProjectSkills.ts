@@ -149,12 +149,12 @@ async function ensureCachedSkills(cacheDir: string): Promise<string> {
       await fs.promises.rename(out, commitDir);
     } catch {
       if (cachedSkillsComplete(commitDir)) return commitDir;
-      await fs.promises.rm(commitDir, { recursive: true, force: true });
+      await fs.promises.rm(commitDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       await fs.promises.rename(out, commitDir);
     }
     return commitDir;
   } finally {
-    await fs.promises.rm(staging, { recursive: true, force: true }).catch(() => undefined);
+    await fs.promises.rm(staging, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => undefined);
   }
 }
 
@@ -221,7 +221,15 @@ async function syncProjectSkills(
   const manifest = await readJsonOrNull<Manifest>(manifestPath);
   const managed = new Set((Array.isArray(manifest?.skills) ? manifest.skills : []).filter(isDaexWrittenAscSkill));
 
-  const ours = (name: string) => managed.has(name) || !fs.existsSync(path.join(skillsDir, name));
+  const pathExistsOrSymlink = (targetPath: string): boolean => {
+    try {
+      fs.lstatSync(targetPath);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const ours = (name: string) => managed.has(name) || !pathExistsOrSymlink(path.join(skillsDir, name));
   const wanted = ASC_ALLOWLISTED_SKILLS.filter(ours);
   const skipped = ASC_ALLOWLISTED_SKILLS.filter((name) => !ours(name));
   const current = manifest?.commit === ASC_SKILLS_COMMIT
@@ -240,12 +248,12 @@ async function syncProjectSkills(
       const from = path.join(cached, name);
       if (!fs.existsSync(from)) continue;
       const to = path.join(skillsDir, name);
-      await fs.promises.rm(to, { recursive: true, force: true });
+      await fs.promises.rm(to, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       await fs.promises.cp(from, to, { recursive: true });
       written.push(name);
     }
     for (const name of managed) {
-      if (!written.includes(name)) await fs.promises.rm(path.join(skillsDir, name), { recursive: true, force: true });
+      if (!written.includes(name)) await fs.promises.rm(path.join(skillsDir, name), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
     await writeManifest(manifestPath, ASC_SKILLS_COMMIT, written);
     installed = written;

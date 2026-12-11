@@ -1,23 +1,33 @@
+import { spawn } from "node:child_process";
 import crypto, { generateKeyPairSync } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   APP_STORE_CONNECT_DEVICE_KEY,
   decodeAppStoreConnectCredential,
   decodeAppStoreConnectVaultBundle,
+  emptyAppStoreConnectStatus,
   resolveAppStoreConnectTeam,
   type AppStoreConnectVaultCredential,
 } from "../../../shared/appStoreConnect";
 import type { AccountVaultWhereChange } from "../../../shared/types/accountVault";
 import type { WhereScope } from "../../../shared/whereScope";
+import { createAppleIdSignInManager, type AscWebRunner } from "./appleIdSignIn";
 import {
   ascArgsSafeForBearerToken,
   ascChildEnv,
   ascChildEnvWithBearerToken,
   mintAppStoreConnectJwt,
+  redactAscOutput,
 } from "./ascProcess";
+import {
+  ASC_ALLOWLISTED_SKILLS,
+  ASC_SKILLS_COMMIT,
+  prependDaexAscPreamble,
+  syncAscProjectSkills,
+} from "./ascProjectSkills";
 import { createAppStoreConnectService, type AppStoreConnectVault } from "./appStoreConnectService";
 
 // A throwaway EC P-256 PKCS#8 key made for this run (never a real Apple key).
@@ -224,9 +234,25 @@ describe("App Store Connect key", () => {
     const multiRaw = rows.get("appstore")?.value ?? "";
     expect(decodeAppStoreConnectCredential(multiRaw)?.keyId).toBe("ABCDE12345");
     const bundle = decodeAppStoreConnectVaultBundle(multiRaw)!;
-    expect(resolveAppStoreConnectTeam(bundle, { projectKeys: ["repo:github.com/client/app"] }).keyId).toBe("ZYXWV98765");
-    expect(resolveAppStoreConnectTeam(bundle, { projectKeys: ["repo:github.com/acme/other"] }).keyId).toBe("ABCDE12345");
-    expect(resolveAppStoreConnectTeam(bundle, { teamSelector: "Client Org" }).keyId).toBe("ZYXWV98765");
+    const byProject = resolveAppStoreConnectTeam(bundle, { projectKeys: ["repo:github.com/client/app"] });
+    expect(byProject.ok && byProject.team.keyId).toBe("ZYXWV98765");
+    const byDefault = resolveAppStoreConnectTeam(bundle, { projectKeys: ["repo:github.com/acme/other"] });
+    expect(byDefault.ok && byDefault.team.keyId).toBe("ABCDE12345");
+    const byName = resolveAppStoreConnectTeam(bundle, { teamSelector: "Client Org" });
+    expect(byName.ok && byName.team.keyId).toBe("ZYXWV98765");
+    // Explicit unknown or ambiguous selector must never silently fall back to the default team.
+    expect(resolveAppStoreConnectTeam(bundle, { teamSelector: "NoSuchTeam" })).toMatchObject({ ok: false, reason: "not_found" });
+    const sharedPrefixBundle = {
+      ...bundle,
+      teams: bundle.teams.map((t, i) => ({ ...t, teamName: i === 0 ? "Acme iOS" : "Acme Enterprise" })),
+    };
+    expect(resolveAppStoreConnectTeam(sharedPrefixBundle, { teamSelector: "Acme" })).toMatchObject({ ok: false, reason: "ambiguous" });
+
+    // Rotating one team's key without `addTeam` (e.g. from iOS) preserves other teams and bindings.
+    const rotated = await service.connect({ keyId: "ROTAT12345", issuerId: ISSUER, privateKeyPem: PEM });
+    expect(rotated.teams).toHaveLength(2);
+    expect(rotated.keyId).toBe("ROTAT12345");
+    expect(rotated.projectTeams).toEqual({ "repo:github.com/client/app": issuer2 });
 
     // Switching default team updates top-level default; removing team cleans dangling bindings.
     const switched = await service.setDefaultTeam({ teamId: issuer2 });
@@ -235,7 +261,7 @@ describe("App Store Connect key", () => {
 
     const afterRemove = await service.removeTeam({ teamId: issuer2 });
     expect(afterRemove.teams).toHaveLength(1);
-    expect(afterRemove.keyId).toBe("ABCDE12345");
+    expect(afterRemove.keyId).toBe("ROTAT12345");
     expect(afterRemove.projectTeams).toEqual({});
   });
 
@@ -283,8 +309,211 @@ describe("App Store Connect key", () => {
       expect(env.ASC_BEARER_TOKEN_COMMAND).toBeTruthy();
       expect(env.ASC_PRIVATE_KEY).toBeUndefined();
       expect(env.ASC_PROFILE).toBeUndefined();
+      expect(redactAscOutput(`Bearer ${jwt} myacinfo=secretcookie`)).not.toContain(parts[2]!);
+      expect(redactAscOutput(`myacinfo=secretcookie`)).not.toContain("secretcookie");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+function run2faHelper(command: string): Promise<{ code: number; stdout: string }> {
+  return new Promise((resolve) => {
+    const isWin = process.platform === "win32";
+    const child = isWin
+      ? spawn("cmd.exe", ["/d", "/s", "/c", command], { windowsVerbatimArguments: true, windowsHide: true })
+      : spawn("/bin/sh", ["-c", command], { windowsHide: true });
+    let stdout = "";
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => { stdout += chunk; });
+    child.on("error", () => resolve({ code: 1, stdout: "" }));
+    child.on("close", (code) => resolve({ code: code ?? 1, stdout: stdout.trim() }));
+  });
+}
+
+describe("Apple ID 1-click onboarding & asc project skills", () => {
+  const tempRoots: string[] = [];
+  afterEach(() => {
+    for (const root of tempRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const TEAM_B_ISSUER = "44b2ae10-9876-41a2-b109-123456789abc";
+
+  it("isolates Apple ID session state, runs shell loopback 2FA + team pick + mint, and wipes temp dir", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daex-appleid-test-"));
+    tempRoots.push(tempRoot);
+    const saved: AppStoreConnectVaultCredential[] = [];
+    const seenEnvs: NodeJS.ProcessEnv[] = [];
+    let observed2faCode = "";
+
+    const runner: AscWebRunner = async ({ args, env }) => {
+      seenEnvs.push({ ...env });
+      const cmd = args.slice(0, 3).join(" ");
+      if (cmd === "web auth login") {
+        expect(args.join(" ")).not.toContain("s3cr3t-pass");
+        expect(env.ASC_WEB_PASSWORD).toBe("s3cr3t-pass");
+        expect(env.ASC_BYPASS_KEYCHAIN).toBe("1");
+        expect(env.ASC_WEB_DONT_STORE_PASSWORD).toBe("1");
+        expect(env.ASC_WEB_SESSION_CACHE_BACKEND).toBe("file");
+        expect(env.ASC_WEB_SESSION_CACHE_DIR?.startsWith(tempRoot)).toBe(true);
+        expect(env.DO_NOT_TRACK).toBe("1");
+        expect(env.ASC_TELEMETRY_DISABLED).toBe("1");
+
+        const cmdIdx = args.indexOf("--two-factor-code-command");
+        expect(cmdIdx).toBeGreaterThan(-1);
+        const helperRes = await run2faHelper(args[cmdIdx + 1]!);
+        expect(helperRes.code).toBe(0);
+        observed2faCode = helperRes.stdout;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            publicProviderId: ISSUER,
+            availableProviders: [
+              { publicProviderId: ISSUER, providerId: 101, name: "Acme Studio" },
+              { publicProviderId: TEAM_B_ISSUER, providerId: 202, name: "Client Org" },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      if (cmd === "web api-keys list") {
+        expect(env.ASC_WEB_PASSWORD).toBeUndefined();
+        return { exitCode: 0, stdout: JSON.stringify({ keys: [] }), stderr: "" };
+      }
+      if (cmd === "web api-keys create") {
+        const outDir = args[args.indexOf("--output-dir") + 1]!;
+        const p8Path = path.join(outDir, "AuthKey_9A8B7C6D5E.p8");
+        fs.writeFileSync(p8Path, `${PEM}\n`, { mode: 0o600 });
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ keyId: "9A8B7C6D5E", issuerId: TEAM_B_ISSUER, p8Path, name: "DAEX" }),
+          stderr: "",
+        };
+      }
+      return { exitCode: 1, stdout: "", stderr: `unexpected command: ${cmd}` };
+    };
+
+    const manager = createAppleIdSignInManager({
+      resolveBinaryPath: async () => "/fake/asc",
+      runner,
+      tempRoot,
+      saveMintedCredential: async (cred) => {
+        saved.push(cred);
+        return emptyAppStoreConnectStatus({
+          connected: true,
+          keyId: cred.keyId,
+          issuerId: cred.issuerId,
+          teamName: cred.teamName ?? null,
+          storage: "account",
+        });
+      },
+    });
+
+    const started = await manager.start({ appleId: "dev@example.com", password: "s3cr3t-pass" });
+    expect(started.phase).toBe("needs_2fa");
+
+    const afterCode = await manager.submitCode(started.sessionId, "654321");
+    expect(observed2faCode).toBe("654321");
+    expect(afterCode.phase).toBe("needs_team");
+    expect(afterCode.teams).toHaveLength(2);
+
+    const done = await manager.selectTeam(started.sessionId, TEAM_B_ISSUER);
+    expect(done.phase).toBe("completed");
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ keyId: "9A8B7C6D5E", issuerId: TEAM_B_ISSUER, teamName: "Client Org" });
+    expect(fs.readdirSync(tempRoot)).toEqual([]);
+    expect(seenEnvs.length).toBe(3);
+  });
+
+  it("pauses when an active DAEX key already exists instead of blindly duplicating, and wipes temp dir on error", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daex-appleid-existing-"));
+    tempRoots.push(tempRoot);
+    let createCalled = false;
+
+    const runner: AscWebRunner = async ({ args }) => {
+      const cmd = args.slice(0, 3).join(" ");
+      if (cmd === "web auth login") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ publicProviderId: ISSUER, teamName: "Acme Studio", availableProviders: [] }),
+          stderr: "",
+        };
+      }
+      if (cmd === "web api-keys list") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            keys: [{ keyId: "EXIST12345", name: "DAEX", kind: "team", roles: ["ADMIN"], active: true }],
+          }),
+          stderr: "",
+        };
+      }
+      if (cmd === "web api-keys create") {
+        createCalled = true;
+        return { exitCode: 1, stdout: "", stderr: "403 FORBIDDEN: Admin role required" };
+      }
+      return { exitCode: 1, stdout: "", stderr: "" };
+    };
+
+    const manager = createAppleIdSignInManager({
+      resolveBinaryPath: async () => "/fake/asc",
+      runner,
+      tempRoot,
+      saveMintedCredential: async () => emptyAppStoreConnectStatus({ connected: true }),
+    });
+
+    const started = await manager.start({ appleId: "dev@example.com", password: "pw" });
+    expect(started.phase).toBe("existing_key");
+    expect(started.existingKey?.keyId).toBe("EXIST12345");
+    expect(createCalled).toBe(false);
+
+    const failed = await manager.confirmCreateKey(started.sessionId);
+    expect(createCalled).toBe(true);
+    expect(failed.phase).toBe("error");
+    expect(failed.errorKind).toBe("not_admin");
+    expect(failed.suggestManualP8).toBe(true);
+    expect(fs.readdirSync(tempRoot)).toEqual([]);
+  });
+
+  it("syncs allowlisted asc skills with DAEX preamble and refuses to overwrite project skills or traverse outside root", async () => {
+    const allowlist = new Set<string>(ASC_ALLOWLISTED_SKILLS);
+    expect(allowlist.has("asc-cli-usage")).toBe(false);
+    expect(allowlist.has("asc-signing-setup")).toBe(false);
+    expect(allowlist.has("asc-app-create-ui")).toBe(false);
+
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "daex-asc-skills-"));
+    tempRoots.push(base);
+    const cacheDir = path.join(base, "cache");
+    const cached = path.join(cacheDir, ASC_SKILLS_COMMIT);
+    for (const name of ["asc-release-flow", "asc-build-lifecycle"]) {
+      fs.mkdirSync(path.join(cached, name), { recursive: true });
+      fs.writeFileSync(path.join(cached, name, "SKILL.md"), prependDaexAscPreamble(`---\nname: ${name}\n---\n\n# ${name}\n`));
+    }
+    fs.writeFileSync(path.join(cached, ".complete"), "");
+
+    const project = path.join(base, "project");
+    const own = path.join(project, ".daex", "skills", "asc-release-flow");
+    fs.mkdirSync(own, { recursive: true });
+    fs.writeFileSync(path.join(own, "SKILL.md"), "custom project release notes\n");
+
+    const outside = path.join(base, "outside");
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, "keep.txt"), "do not delete\n");
+    fs.writeFileSync(
+      path.join(project, ".daex", "skills", ".daex-asc-skills.json"),
+      JSON.stringify({ commit: "older", skills: ["../../../outside"], source: "x" }),
+    );
+
+    const first = await syncAscProjectSkills(project, { cacheDir });
+    const second = await syncAscProjectSkills(project, { cacheDir });
+
+    expect(fs.readFileSync(path.join(outside, "keep.txt"), "utf8")).toBe("do not delete\n");
+    expect(first.skipped).toContain("asc-release-flow");
+    expect(first.installed).toEqual(["asc-build-lifecycle"]);
+    expect(second.alreadyCurrent).toBe(true);
+    expect(fs.readFileSync(path.join(own, "SKILL.md"), "utf8")).toBe("custom project release notes\n");
+    expect(fs.readFileSync(path.join(project, ".daex", "skills", "asc-build-lifecycle", "SKILL.md"), "utf8")).toContain(
+      "DAEX routing and credentials win",
+    );
   });
 });

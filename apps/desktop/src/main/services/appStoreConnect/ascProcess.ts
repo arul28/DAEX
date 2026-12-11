@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { terminateProcessTree } from "../shared/processExecution";
 import {
   APP_STORE_CONNECT_DEVICE_KEY,
   APP_STORE_CONNECT_VAULT_KEY,
@@ -164,36 +165,51 @@ export function mintAppStoreConnectJwt(
 }
 
 /**
- * Child environment using `ASC_BEARER_TOKEN_COMMAND` (a tiny command that
+ * Quote a filesystem path for `sh -c` (POSIX single quotes) or `cmd.exe /c`
+ * (Windows double quotes, rejecting control/quote characters).
+ */
+export function quotePathForAscShellCommand(filePath: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === "win32") {
+    if (/["\r\n%]/.test(filePath)) {
+      throw new Error("Unsupported characters in temporary file path for Windows shell command.");
+    }
+    return `"${filePath}"`;
+  }
+  return `'${filePath.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Child environment using `ASC_BEARER_TOKEN_COMMAND` (a shell command that
  * prints a short-lived JWT minted in the parent and stored only in an
  * ephemeral 0600 file inside `configDir` that is wiped when the run ends).
- * Never exposes the `.p8` private key to the child process.
+ * Uses OS-native file printing (`cat` on POSIX, `type` on Windows) so it works
+ * identically in Node, Electron, and standalone Node SEA builds without ever
+ * exposing the `.p8` private key to the child process.
  */
 export async function ascChildEnvWithBearerToken(
   base: NodeJS.ProcessEnv,
   credential: AppStoreConnectVaultCredential,
   configPath: string,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<NodeJS.ProcessEnv> {
+  const configDir = path.dirname(configPath);
+  const tokenPath = path.join(configDir, "bearer.jwt");
+  if (platform === "win32" && /["\r\n%]/.test(tokenPath)) {
+    // Rare Windows TEMP path with cmd-unsafe characters: fall back to direct env key.
+    return ascChildEnv(base, credential, configPath);
+  }
   const env: NodeJS.ProcessEnv = { ...base };
   for (const name of Object.keys(env)) {
     if (ASC_INHERITED_AUTH_ENV.test(name)) delete env[name];
   }
-  const configDir = path.dirname(configPath);
-  const tokenPath = path.join(configDir, "bearer.jwt");
-  const helperPath = path.join(configDir, "print-bearer.cjs");
   const jwt = mintAppStoreConnectJwt(credential);
   await fs.promises.writeFile(tokenPath, jwt, { mode: 0o600 });
-  await fs.promises.writeFile(
-    helperPath,
-    `const fs = require("node:fs"); process.stdout.write(fs.readFileSync(${JSON.stringify(tokenPath)}, "utf8").trim());\n`,
-    { mode: 0o700 },
-  );
-  const nodeCmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(helperPath)}`;
+  const quotedPath = quotePathForAscShellCommand(tokenPath, platform);
+  const bearerCommand = platform === "win32" ? `type ${quotedPath}` : `cat ${quotedPath}`;
   return {
     ...env,
     ...ascIsolationEnv(configPath),
-    ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
-    ASC_BEARER_TOKEN_COMMAND: nodeCmd,
+    ASC_BEARER_TOKEN_COMMAND: bearerCommand,
   };
 }
 
@@ -221,10 +237,13 @@ export async function withAscConfigDir<T>(run: (configPath: string) => Promise<T
   }
 }
 
-/** Anything that looks like key material, out of a line before it is shown or logged. */
+/** Anything that looks like key, token, or Apple cookie material, out of a line before it is shown or logged. */
 export function redactAscOutput(text: string): string {
   return text
     .replace(/-{5}BEGIN [A-Z ]*PRIVATE KEY-{5}[\s\S]*?(?:-{5}END [A-Z ]*PRIVATE KEY-{5}|$)/g, "[private key]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[jwt]")
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, "$1[redacted]")
+    .replace(/\b((?:myacinfo|itctx|dqsid|acn01|DES[a-z0-9]+)=)[^\s;,'"]+/gi, "$1[redacted]")
     .replace(/[A-Za-z0-9+/]{60,}={0,2}/g, "[redacted]");
 }
 
@@ -317,7 +336,7 @@ export async function checkAscCredential(
       windowsHide: true,
     });
     const timer = setTimeout(() => {
-      child.kill();
+      terminateProcessTree(child);
       finish({
         ok: false,
         failure: {
@@ -370,6 +389,7 @@ export type AppStoreConnectBundleHere =
 
 export type AppStoreConnectCredentialHere =
   | { state: "ready"; credential: AppStoreConnectVaultCredential; storage: "account" | "device" }
+  | { state: "unknown_team"; selector: string; ambiguous: boolean; available: string[] }
   | { state: "off_here" }
   | { state: "missing" };
 
@@ -418,9 +438,18 @@ export function readAppStoreConnectCredentialHere(args: {
 }): AppStoreConnectCredentialHere {
   const here = readAppStoreConnectBundleHere(args);
   if (here.state !== "ready") return here;
-  const credential = resolveAppStoreConnectTeam(here.bundle, {
+  const resolved = resolveAppStoreConnectTeam(here.bundle, {
     teamSelector: args.teamSelector,
     projectKeys: args.projectKeys,
   });
-  return { state: "ready", credential, storage: here.storage };
+  if (!resolved.ok) {
+    return {
+      state: "unknown_team",
+      selector: args.teamSelector?.trim() ?? "",
+      ambiguous: resolved.reason === "ambiguous",
+      available: resolved.matches.map((team) =>
+        team.teamName ? `${team.teamName} (${team.keyId})` : `${team.keyId} (${team.issuerId})`),
+    };
+  }
+  return { state: "ready", credential: resolved.team, storage: here.storage };
 }

@@ -355,7 +355,7 @@ export function IntegrationConnectComposer({
   // The host offers what can still help (GitHub drops its app once reads
   // work). A browser sign-in cannot finish for a chat on another computer, so
   // it is left out there; the key methods stay.
-  const canAppleIdHere = Boolean(window.ade?.appStoreConnect?.appleIdStart);
+  const canAppleIdHere = Boolean(window.ade?.appStoreConnect?.appleIdStart) && runsHere;
   const methods = useMemo(
     () => spec.methods.filter((method) =>
       (!card.methods || card.methods.includes(method.id))
@@ -367,6 +367,7 @@ export function IntegrationConnectComposer({
   const method: ConnectMethod = methods.find((candidate) => candidate.id === methodId) ?? methods[0]!;
   const [values, setValues] = useState<Record<string, string>>({});
   const [appleSigningIn, setAppleSigningIn] = useState(false);
+  const [appleCancelSignal, setAppleCancelSignal] = useState(0);
   const [p8Prefill, setP8Prefill] = useState<ManualP8Prefill | null>(null);
   const files = useConnectFileFields({ fields: method.fields, setValues });
 
@@ -402,6 +403,7 @@ export function IntegrationConnectComposer({
   const cancelSignIn = useCallback(() => {
     oauth.cancel();
     device.cancel();
+    setAppleCancelSignal((n) => n + 1);
   }, [device, oauth]);
 
   // A sign-in the host then refused ("still not connected") ends here: the
@@ -458,7 +460,15 @@ export function IntegrationConnectComposer({
           {card.savedNote ? (
             <span className="ade-icc-chip" data-tone="warn" title={card.savedNote}>This computer only</span>
           ) : null}
-          <CardBannerButtons onOpenSettings={openSettings} onDecline={onDecline} responding={responding} signingIn={signingIn} cancelSignIn={cancelSignIn} testIdPrefix="integration-connect" />
+          <CardBannerButtons
+            onOpenSettings={openSettings}
+            onDecline={onDecline}
+            responding={responding}
+            signingIn={signingIn}
+            cancelSignIn={cancelSignIn}
+            testIdPrefix="integration-connect"
+            settingsLabel={card.provider === "appstore" ? "Open guided setup" : "Open settings"}
+          />
         </span>
       </div>
 
@@ -493,6 +503,7 @@ export function IntegrationConnectComposer({
               <AppleIdSignInFlow
                 variant="card"
                 disabled={responding}
+                cancelSignal={appleCancelSignal}
                 onSigningInChange={setAppleSigningIn}
                 onConnected={() => signedInWith("apple_id")}
                 onSwitchToManual={(prefill) => {

@@ -97,16 +97,19 @@ export function AppStoreConnectP8Form({
     <div
       className="ade-asc-p8"
       data-variant={variant}
+      data-ph-block="true"
       data-testid="asc-p8-form"
       onDragOver={(event: DragEvent) => {
         if (!Array.from(event.dataTransfer.types).includes("Files")) return;
         event.preventDefault();
+        event.stopPropagation();
         event.dataTransfer.dropEffect = "copy";
         setDragging(true);
       }}
       onDragLeave={() => setDragging(false)}
       onDrop={(event: DragEvent) => {
         event.preventDefault();
+        event.stopPropagation();
         setDragging(false);
         readFile(event.dataTransfer.files?.[0]);
       }}

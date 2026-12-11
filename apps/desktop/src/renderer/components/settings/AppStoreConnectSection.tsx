@@ -176,7 +176,7 @@ export function AppStoreConnectSection() {
               disabled={busy != null}
               onClick={() => void run("verify", () => api.verify(), "Apple accepted the key.")}
             >
-              {busy === "verify" ? <CircleNotch size={12} className="animate-spin" /> : <ArrowsClockwise size={12} />}
+              {busy === "verify" ? <CircleNotch size={12} className="motion-safe:animate-spin" /> : <ArrowsClockwise size={12} />}
               {busy === "verify" ? "Verifying…" : "Verify"}
             </button>
             <button
@@ -262,59 +262,11 @@ export function AppStoreConnectSection() {
               >
                 Cancel
               </button>
-            ) : loading ? <CircleNotch size={14} className="animate-spin" /> : null}
+            ) : loading ? <CircleNotch size={14} className="motion-safe:animate-spin" /> : null}
             tone="focus"
           >
-            <div className="ade-asc-settings-stack">
-              {canAppleId ? (
-                <AppleIdSignInFlow
-                  variant="settings"
-                  projectKey={addingTeam && currentProject ? currentProject.key : null}
-                  disabled={busy != null}
-                  onConnected={(nextStatus) => {
-                    setStatus(nextStatus);
-                    setAddingTeam(false);
-                    setManualOpen(false);
-                    setP8Prefill(null);
-                    showToast({ tone: "success", title: "App Store Connect connected." });
-                  }}
-                  onSwitchToManual={(prefill) => {
-                    if (prefill) setP8Prefill(prefill);
-                    setManualOpen(true);
-                  }}
-                />
-              ) : null}
-
-              {canAppleId ? (
-                <div className="ade-asc-disclosure">
-                  <button
-                    type="button"
-                    className="ade-asc-disclosure-trigger"
-                    aria-expanded={manualOpen}
-                    data-testid="asc-settings-manual-toggle"
-                    onClick={() => setManualOpen((prev) => !prev)}
-                  >
-                    {manualOpen ? <CaretDown size={13} weight="bold" /> : <CaretRight size={13} weight="bold" />}
-                    <span>Or connect with an existing .p8 key</span>
-                  </button>
-                  {manualOpen ? (
-                    <div className="ade-asc-disclosure-body">
-                      <AppStoreConnectP8Form
-                        variant="settings"
-                        busy={busy === "connect"}
-                        submitLabel={addingTeam ? "Verify and add team" : "Verify and connect"}
-                        prefill={p8Prefill}
-                        showTeamName={addingTeam || multiTeam}
-                        onSubmit={(args) => void run(
-                          "connect",
-                          () => api.connect({ ...args, addTeam: addingTeam }),
-                          addingTeam ? "Team added to App Store Connect." : "App Store Connect connected.",
-                        )}
-                      />
-                    </div>
-                  ) : null}
-                </div>
-              ) : (
+            {(() => {
+              const p8Form = (
                 <AppStoreConnectP8Form
                   variant="settings"
                   busy={busy === "connect"}
@@ -327,8 +279,45 @@ export function AppStoreConnectSection() {
                     addingTeam ? "Team added to App Store Connect." : "App Store Connect connected.",
                   )}
                 />
-              )}
-            </div>
+              );
+              return (
+                <div className="ade-asc-settings-stack">
+                  {canAppleId ? (
+                    <>
+                      <AppleIdSignInFlow
+                        variant="settings"
+                        projectKey={addingTeam && currentProject ? currentProject.key : null}
+                        disabled={busy != null}
+                        onConnected={(nextStatus) => {
+                          setStatus(nextStatus);
+                          setAddingTeam(false);
+                          setManualOpen(false);
+                          setP8Prefill(null);
+                          showToast({ tone: "success", title: "App Store Connect connected." });
+                        }}
+                        onSwitchToManual={(prefill) => {
+                          if (prefill) setP8Prefill(prefill);
+                          setManualOpen(true);
+                        }}
+                      />
+                      <div className="ade-asc-disclosure">
+                        <button
+                          type="button"
+                          className="ade-asc-disclosure-trigger"
+                          aria-expanded={manualOpen}
+                          data-testid="asc-settings-manual-toggle"
+                          onClick={() => setManualOpen((prev) => !prev)}
+                        >
+                          {manualOpen ? <CaretDown size={13} weight="bold" /> : <CaretRight size={13} weight="bold" />}
+                          <span>Or connect with an existing .p8 key</span>
+                        </button>
+                        {manualOpen ? <div className="ade-asc-disclosure-body">{p8Form}</div> : null}
+                      </div>
+                    </>
+                  ) : p8Form}
+                </div>
+              );
+            })()}
           </IntegrationCard>
         ) : null}
 
