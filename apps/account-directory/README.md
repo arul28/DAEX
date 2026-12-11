@@ -614,7 +614,7 @@ account bearer. The plan rules, hours, disk and cleanups are in
 | `/cloud/instances/:id/messages…`, `/cloud/chats…`, `/cloud/sessions…`, `/cloud/git…`, `/cloud/mentions…`, `/cloud/capsules…`, `/cloud/backups…`, `/cloud/projects/overview` | [Saved copies](#saved-chats-and-other-saved-copies) and [the queue](#the-message-queue-of-an-existing-chat-or-cli) |
 | `/cloud/launches…`, `/cloud/sign-ins…`, `/cloud/models` | [Launches](#launches-from-the-web-and-the-phone) |
 | `POST /cloud/billing/{checkout,portal,extra-hours,plan-cleanup,free-unlock}` | [Payments](#payments) |
-| `GET /cloud/referrals`, `POST /cloud/referrals/redeem` | Referral summary and invite redeem |
+| `GET /cloud/referrals`, `POST /cloud/referrals/redeem` | Referral summary and invite redeem (entering the code the account already has answers `accepted` and writes nothing) |
 | `GET /cloud/lanes/without-computer`, `POST /cloud/projects/computers/delete`, `/cloud/automations…` | Kept lanes, a project's computers (with `dryRun`), automations whose home is ADE Cloud |
 
 - `cloud_computers` records each computer's owner. A call for another

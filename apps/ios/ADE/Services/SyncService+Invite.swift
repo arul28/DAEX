@@ -5,16 +5,16 @@ import Foundation
 /// the invite link, a `daex://`/`ade://` link, or the bare code, any case,
 /// with spaces or dashes.
 enum PendingInvite {
-  private static let storageKey = "ade.pendingInvite.v1"
-  private static let savedAtKey = "ade.pendingInvite.savedAt.v1"
+  private static let codeEntryName = "ade.pendingInvite.v1"
+  private static let savedAtEntryName = "ade.pendingInvite.savedAt.v1"
   /// A code held this long without a sign-in is dropped (the desktop's `KEEP_MS`).
   private static let keepSeconds: TimeInterval = 30 * 24 * 60 * 60
   private static let alphabet = Set("23456789ABCDEFGHJKMNPQRSTUVWXYZ")
 
   /// The held code, or nil when there is none or it is older than 30 days.
   static func load(defaults: UserDefaults = .standard) -> String? {
-    guard let code = defaults.string(forKey: storageKey).flatMap({ Self.code(from: $0) }) else { return nil }
-    let savedAt = defaults.double(forKey: savedAtKey)
+    guard let code = defaults.string(forKey: codeEntryName).flatMap({ Self.code(from: $0) }) else { return nil }
+    let savedAt = defaults.double(forKey: savedAtEntryName)
     guard savedAt > 0, Date().timeIntervalSince1970 - savedAt <= keepSeconds else {
       save(nil, defaults: defaults)
       return nil
@@ -24,11 +24,11 @@ enum PendingInvite {
 
   static func save(_ code: String?, defaults: UserDefaults = .standard) {
     if let code {
-      defaults.set(code, forKey: storageKey)
-      defaults.set(Date().timeIntervalSince1970, forKey: savedAtKey)
+      defaults.set(code, forKey: codeEntryName)
+      defaults.set(Date().timeIntervalSince1970, forKey: savedAtEntryName)
     } else {
-      defaults.removeObject(forKey: storageKey)
-      defaults.removeObject(forKey: savedAtKey)
+      defaults.removeObject(forKey: codeEntryName)
+      defaults.removeObject(forKey: savedAtEntryName)
     }
   }
 
@@ -64,7 +64,15 @@ extension SyncService {
   /// the computer or keep the code for later.
   private func redeemCloudInviteWithAccount(_ code: String) async -> CloudPhoneInviteOutcome? {
     guard let client = await cloudServerClient() else { return nil }
-    return try? await client.redeemInvite(code)
+    do {
+      return try await client.redeemInvite(code)
+    } catch {
+      // No DAEX Cloud or signed out is expected; offline is filtered by
+      // `CrashReporting`. An unreadable answer is a bug to see.
+      if let failure = error as? CloudServerClient.Failure, failure == .noAccess || failure == .unauthorized { return nil }
+      CrashReporting.capture(error, context: ["area": "cloud.invite_redeem"])
+      return nil
+    }
   }
 
   /// The invite held at sign-in (`pendingInviteCode`: a `daex://invite` link,

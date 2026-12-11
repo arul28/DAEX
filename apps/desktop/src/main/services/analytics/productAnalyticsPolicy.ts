@@ -655,7 +655,9 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // clicked, dismissed (outcome: which showing, prompt_first | prompt_second |
   // prompt_third). The invite link copied (outcome: where, from_pill |
   // from_settings | from_dashboard). A friend's code entered (outcome: accepted,
-  // or refused_<reason> from `CloudInviteRefusalReason`, or refused_unavailable).
+  // or refused_<reason> from `CloudInviteRefusalReason`, or refused_unavailable;
+  // the code held through sign-up and entered right after it adds `_at_sign_in`:
+  // accepted_at_sign_in, refused_at_sign_in_<reason>).
   // Never the code, the link, the friend, or an email. The reward itself is
   // counted on the server (`ade_cloud_referral`), where it is decided.
   "invite_pill_shown",
