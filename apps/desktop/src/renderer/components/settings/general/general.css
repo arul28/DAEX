@@ -232,6 +232,9 @@
   color: #fff;
 }
 .ade-gen-hero-action {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex: none;
 }
 .ade-gen-hero-btn {

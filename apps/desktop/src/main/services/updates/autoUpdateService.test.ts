@@ -4633,4 +4633,28 @@ describe("autoUpdateService fast signed layers", () => {
     await vi.waitFor(() => expect(failing.service.getSnapshot()).toMatchObject({ status: "ready", updateKind: "full" }));
     failing.service.dispose();
   });
+
+  it("reverts and relaunches on the very first check when Traffic Cop revokes the running fast layer (410)", async () => {
+    const revertRunningLayer = vi.fn(async () => undefined);
+    const { service, updater } = makeService({
+      checkAndStage: async () => ({
+        kind: "running_layer_reverted",
+        reason: "revoked",
+        components: ["desktop", "brain"],
+      }),
+      apply: vi.fn(async () => ({ ok: true })),
+      revertRunningLayer,
+    });
+
+    await service.checkForUpdates({ userInitiated: true });
+    expect(revertRunningLayer).toHaveBeenCalledTimes(1);
+    expect(revertRunningLayer).toHaveBeenCalledWith({
+      components: ["desktop", "brain"],
+      reason: "revoked",
+      userInitiated: true,
+    });
+    expect(updater.checkForUpdates).not.toHaveBeenCalled();
+    expect(service.getSnapshot()).toMatchObject({ status: "idle", version: null });
+    service.dispose();
+  });
 });

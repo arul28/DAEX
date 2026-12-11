@@ -22,7 +22,7 @@ import {
   zstdPatch,
   zstdUnarchive,
 } from "./layer-lib.mjs";
-import { shellBundleInputs } from "./shell-compat.mjs";
+import { listShellNativeFiles, shellBundleInputs } from "./shell-compat.mjs";
 import { verifyLayerAssets } from "./verify-layer-release.mjs";
 import { buildLayerOffer } from "../rollout-rings.mjs";
 
@@ -349,6 +349,16 @@ test("the shell bundles parse no app, cloud, renderer or layer-only module", asy
   ];
   const leaks = inputs.filter((input) => forbidden.some((pattern) => pattern.test(input)));
   assert.deepEqual(leaks, [], "a shell entry imports past the shell boundary; import the small module directly");
+
+  const shellFiles = listShellNativeFiles(repoRoot);
+  assert.ok(
+    !shellFiles.includes("apps/desktop/scripts/bundled-agent-skills.mjs"),
+    "bundled-agent-skills.mjs ships inside the Brain layer and must not bump shellNativeHash",
+  );
+  assert.ok(
+    shellFiles.some((file) => file.startsWith("apps/desktop/scripts/")),
+    "real shell build/packaging scripts remain hashed into shellNativeHash",
+  );
 });
 
 test("layer downloads retry network errors and 5xx, fail fast on 404, and report the cause", async () => {

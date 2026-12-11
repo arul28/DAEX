@@ -245,8 +245,11 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
 
 /**
  * Quarantines the layers a remote revocation names (by id or version). Null
- * when none matched — already quarantined on an earlier check, or the machine
- * runs the built-in — so repeated `410` answers report nothing new.
+ * when none matched — already quarantined on an earlier check and not running
+ * in this process, or the machine runs the built-in — so repeated `410`
+ * answers report nothing new. If Desktop is still executing the revoked layer
+ * in memory (e.g. Brain already quarantined it on disk), still returns
+ * `running_layer_reverted` for `["desktop"]` so Desktop relaunches off it.
  */
 function revertRevokedLayers(
   deps: FastLayerCheckDeps,
@@ -259,15 +262,31 @@ function revertRevokedLayers(
     revoked,
     reason: reason === "revoked" ? "remote_revoked" : "remote_halted",
   });
-  if (reverted.length === 0) return null;
-  const components = [...new Set(reverted.map((entry) => entry.component))];
+  const runningDesktopMatches = Boolean(
+    deps.surface === "desktop"
+    && deps.activeLayerIds.desktop
+    && (
+      (revoked.layerId && revoked.layerId === deps.activeLayerIds.desktop)
+      || (revoked.version && compareLayerSemver(revoked.version, deps.effectiveVersion) === 0)
+    ),
+  );
+  if (reverted.length === 0 && !runningDesktopMatches) return null;
+  const components: LayerComponent[] = [
+    ...new Set([
+      ...reverted.map((entry) => entry.component),
+      ...(runningDesktopMatches ? (["desktop"] as const) : []),
+    ]),
+  ];
   deps.logger?.warn("fastLayer.running_layer_reverted", {
     reason,
     components,
     nextCurrent: reverted.map((entry) => entry.nextCurrent ?? "builtin"),
+    alreadyQuarantinedOnDisk: reverted.length === 0,
   });
-  captureLayerFailure("layer_revoked_revert", deps.surface, reason, { components: components.join(",") });
-  captureLayerAnalytics(deps.captureAnalytics, deps.surface, "layer_reverted", reason);
+  if (reverted.length > 0) {
+    captureLayerFailure("layer_revoked_revert", deps.surface, reason, { components: components.join(",") });
+    captureLayerAnalytics(deps.captureAnalytics, deps.surface, "layer_reverted", reason);
+  }
   return { kind: "running_layer_reverted", reason, components };
 }
 
