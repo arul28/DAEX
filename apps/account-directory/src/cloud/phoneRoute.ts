@@ -25,12 +25,14 @@
  */
 import {
   CLOUD_PHONE_ABILITY_WORDS,
+  CLOUD_PHONE_DEFAULT_SLOT,
   CLOUD_PHONE_PROVIDER_DEVICES,
   CLOUD_PHONE_BUILD_GAP_MS,
   CLOUD_PHONE_BUILD_NEED_WORDS,
   CLOUD_PHONE_PROVIDER_ABILITIES,
   cloudPhoneLacks,
   isCloudPhoneProvider,
+  normalizeCloudPhoneSlot,
   providersNeverBuilding,
   type CloudPhoneAbility,
   type CloudPhoneBuildNeed,
@@ -270,18 +272,33 @@ export function nextAbilities(env: CloudEnv, picked: CloudPhoneProvider | null):
  */
 const UNSURE_START_MS = 15 * 60_000;
 
-/** The account's lost start (migration 0057): the provider and when. */
+/** The account's lost start (migration 0057): the provider (and optional `:slot`) and when. */
 type UnsureStart = { phone_start_unsure?: string | null; phone_start_unsure_at?: number | null };
 
-/** A start whose answer was lost may still have a phone coming up: the next start is its retry. */
-const unsureStartHeld = (account: UnsureStart, now: number): boolean =>
-  isCloudPhoneProvider(account.phone_start_unsure) && (account.phone_start_unsure_at ?? 0) > now - UNSURE_START_MS;
+function encodeUnsureStart(provider: CloudPhoneProvider, slot: string): string {
+  return slot === CLOUD_PHONE_DEFAULT_SLOT ? provider : `${provider}:${slot}`;
+}
 
-/** The route held to the provider a lost start may have made a phone at, or refused when it can't go there. */
-export function heldToUnsureStart(route: PhoneRoute, account: UnsureStart, now: number): PhoneRoute | Response {
-  const unsure = account.phone_start_unsure;
-  if (!unsureStartHeld(account, now) || !isCloudPhoneProvider(unsure)) return route;
-  if (route.order.includes(unsure)) return { ...route, order: [unsure] };
+function parseUnsureStart(raw: string | null | undefined): { provider: CloudPhoneProvider; slot: string } | null {
+  if (typeof raw !== "string" || !raw) return null;
+  const colon = raw.indexOf(":");
+  if (colon === -1) return isCloudPhoneProvider(raw) ? { provider: raw, slot: CLOUD_PHONE_DEFAULT_SLOT } : null;
+  const provider = raw.slice(0, colon);
+  const slot = normalizeCloudPhoneSlot(raw.slice(colon + 1));
+  return isCloudPhoneProvider(provider) && slot ? { provider, slot } : null;
+}
+
+/** Active lost start (`provider` + `slot`) still within its recovery window, or null. */
+export function unsureStartOf(account: UnsureStart, now: number): { provider: CloudPhoneProvider; slot: string } | null {
+  if ((account.phone_start_unsure_at ?? 0) <= now - UNSURE_START_MS) return null;
+  return parseUnsureStart(account.phone_start_unsure);
+}
+
+/** The route held to the provider a lost start may have made a phone at (for the same slot), or refused when it can't go there. */
+export function heldToUnsureStart(route: PhoneRoute, account: UnsureStart, now: number, slot: string = CLOUD_PHONE_DEFAULT_SLOT): PhoneRoute | Response {
+  const unsure = unsureStartOf(account, now);
+  if (!unsure || unsure.slot !== slot) return route;
+  if (route.order.includes(unsure.provider)) return { ...route, order: [unsure.provider] };
   return fail("phone_unavailable", "Your last DAEX Cloud iPhone start didn't finish answering, and that phone may still be coming up. Try again in a few minutes.", 503);
 }
 
@@ -333,14 +350,18 @@ async function startAlongRoute(
       return fail("phone_unavailable", "The DAEX Cloud iPhone isn't answering right now. Try again in a moment.", 502);
     });
     if (!(started instanceof Response)) {
-      // The phone is known now (saved by the caller): a lost start before it no longer holds the route.
-      await env.DB.prepare("update cloud_accounts set phone_start_unsure = null, phone_start_unsure_at = null where user_id = ? and phone_start_unsure is not null").bind(userId).run();
+      // The phone for this slot is known now: clear a lost start for this slot (or any expired one), never another slot's active lost start.
+      const clearNomac = encodeUnsureStart("nomac", input.slot);
+      const clearRevyl = encodeUnsureStart("revyl", input.slot);
+      await env.DB.prepare("update cloud_accounts set phone_start_unsure = null, phone_start_unsure_at = null where user_id = ? and phone_start_unsure is not null and (phone_start_unsure in (?, ?) or coalesce(phone_start_unsure_at, 0) <= ?)")
+        .bind(userId, clearNomac, clearRevyl, input.now - UNSURE_START_MS).run();
       return { started, provider, reason: index === 0 ? route.reason : "failover" };
     }
     refused = started;
     if (!definitelyRefused(started)) {
-      // It may have made a phone: the next starts go there alone until one finds it (`heldToUnsureStart`).
-      await env.DB.prepare("update cloud_accounts set phone_start_unsure = ?, phone_start_unsure_at = ? where user_id = ?").bind(provider, input.now, userId).run();
+      // It may have made a phone: the next start on this slot goes there alone, and other slots count it against `max_phones`.
+      await env.DB.prepare("update cloud_accounts set phone_start_unsure = ?, phone_start_unsure_at = ? where user_id = ?")
+        .bind(encodeUnsureStart(provider, input.slot), input.now, userId).run();
       break;
     }
     const next = route.order[index + 1];

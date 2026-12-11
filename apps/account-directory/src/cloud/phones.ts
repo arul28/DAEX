@@ -91,7 +91,7 @@ import { forgetRevylAccount, revylCreateRelay, revylHeartbeatRelay, revylRevokeR
 import { isRevylBuildAction, routeRevylBuild, type RevylBuildEnd } from "./phoneRevylBuild";
 import { routeRevylRelease } from "./phoneRevylRelease";
 import type { RelayEnv } from "./accountVault";
-import { PHONE_PROVIDERS, abilitiesByRequest, abilityWords, buildGaps, clientDrives, heldToUnsureStart, nextAbilities, phoneBusy, pickedProviderOf, recordBuildGap, revylLimitEndsAt, revylLimitMicros, revylMinutesLeft, revylSpentMicros, routeForBuilds, routeForNeeds, routeOf, startOnRoute, type PhoneRoute } from "./phoneRoute";
+import { PHONE_PROVIDERS, abilitiesByRequest, abilityWords, buildGaps, clientDrives, heldToUnsureStart, nextAbilities, phoneBusy, pickedProviderOf, recordBuildGap, revylLimitEndsAt, revylLimitMicros, revylMinutesLeft, revylSpentMicros, routeForBuilds, routeForNeeds, routeOf, startOnRoute, unsureStartOf, type PhoneRoute } from "./phoneRoute";
 import { phoneViewerPage } from "./phoneViewerPage";
 import { CLOUD_PHONE_EXTENDED_MAX_MINUTES, CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES, CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_PROVIDER_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
 import { warnHours } from "./hoursWarnings";
@@ -531,6 +531,18 @@ export function phoneUsageOf(account: AccountRow, rows: readonly PhoneRow[], now
 /** Minutes a phone may still run for the account: the credits left, then (extra credits on) one phone's longest. */
 const allowedMinutes = (usage: PhoneUsage): number => usage.left + (usage.extraOn ? CLOUD_PHONE_MAX_MINUTES : 0);
 
+/**
+ * Shared running minutes remaining across concurrent live phones with per-phone rates `ratesMilli`.
+ * Divides remaining credits by the sum of live rates so mixed Pricing v3 / legacy rates never
+ * over-grant or prematurely cut off concurrent phones.
+ */
+function sharedAllowedMinutes(account: AccountRow, liveUsedMilliValue: number, ratesMilli: ReadonlyArray<number | null | undefined>): number {
+  const totalRateMilli = ratesMilli.reduce<number>((sum, rate) => sum + (rate ?? PHONE_CREDIT_MILLI_PER_MINUTE), 0);
+  if (totalRateMilli <= 0) return 0;
+  const leftMilli = Math.max(0, includedMilliOf(account) - liveUsedMilliValue) + Math.max(0, earnedLeftForLimits(account, liveUsedMilliValue));
+  return Math.floor(leftMilli / totalRateMilli) + (extraActiveForLimits(account) ? CLOUD_PHONE_MAX_MINUTES : 0);
+}
+
 /** The minutes the credits run the phone for. `included` is used plus left, so an older client's "left of included" reads right. */
 const minutesOf = (usage: PhoneUsage): CloudPhoneMinutes => ({ included: usage.used + usage.left, used: usage.used, left: usage.left, usedSeconds: usage.usedSeconds });
 
@@ -610,6 +622,8 @@ type PhoneContext = {
   rows: PhoneRow[];
   /** New-phone start rate already resolved for this account (`phoneStartRate`). */
   startRateMilli: number | null;
+  /** Account's live credit usage in milli-credits at `now`, for exact multi-rate division. */
+  liveUsedMilli: number;
 };
 
 /** The account, its usage and its live phone for `slot`: one provider read, and only when a phone is live in that slot. */
@@ -691,6 +705,7 @@ async function phoneContext(
     liveRowId: unreadLiveRowId,
     rows,
     startRateMilli,
+    liveUsedMilli: credits.liveUsedMilli,
   };
 }
 
@@ -735,17 +750,16 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
   if (!alive.length && !unreadable.length) return "none";
 
   const account = await loadAccount(env, userId, now);
-  const [rows, accessResult, blocked] = await Promise.all([
-    periodPhones(env, userId, account.period_start),
+  const [accessResult, blocked] = await Promise.all([
     phoneAccess(env, userId),
     isCloudBlocked(env, userId),
   ]);
-  const liveRate = alive[0]?.row.rate_milli ?? unreadable[0]?.rate_milli ?? null;
-  const credits = await phoneCreditsFor(env, account, now, { reload: true, live: { rateMilli: liveRate } });
-  const usage = phoneUsageOf(account, rows, now, credits);
-  const totalAllowed = allowedMinutes(usage);
-  const liveCount = alive.length + unreadable.length;
-  const perPhoneMinutes = Math.floor(totalAllowed / liveCount);
+  const liveRates = [...alive.map((entry) => entry.row.rate_milli), ...unreadable.map((row) => row.rate_milli)];
+  const minLiveRate = Math.min(...liveRates.map((rate) => rate ?? PHONE_CREDIT_MILLI_PER_MINUTE));
+  const credits = await phoneCreditsFor(env, account, now, { reload: true, live: { rateMilli: minLiveRate } });
+  const leftMilli = Math.max(0, includedMilliOf(account) - credits.liveUsedMilli) + Math.max(0, earnedLeftForLimits(account, credits.liveUsedMilli));
+  const extraOn = extraActiveForLimits(account);
+  const perPhoneMinutes = sharedAllowedMinutes(account, credits.liveUsedMilli, liveRates);
 
   // Revyl period limit (paid plans without a tester override): divide remaining Revyl ms across live Revyl phones.
   const revylLiveCount = alive.filter((entry) => entry.where.provider === "revyl").length
@@ -761,6 +775,7 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
   let anyStopped = false;
   let anyStopFailed = false;
   let survivingCount = 0;
+  let survivingRateMilli = 0;
 
   // Unreadable live siblings still enforce their persisted stop_at ceiling so a readable sibling never masks them.
   for (const row of unreadable) {
@@ -771,13 +786,16 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
     const maxEndAt = fresh.max_end_at ?? row.max_end_at ?? null;
     const hardMax = phoneHardMaxAt(row.created_at, maxEndAt);
     const revylEnd = whereOfRow(row).provider === "revyl" ? revylPerPhoneEnd : null;
-    const due = (stopAt != null && stopAt <= now) || now >= hardMax || totalAllowed <= 0 || accessResult.access !== "on" || blocked || (revylEnd != null && revylEnd <= now);
+    const entryRate = row.rate_milli ?? PHONE_CREDIT_MILLI_PER_MINUTE;
+    const creditsOut = !extraOn && (leftMilli < entryRate || (perPhoneMinutes <= 0 && survivingRateMilli + entryRate > leftMilli));
+    const due = (stopAt != null && stopAt <= now) || now >= hardMax || creditsOut || accessResult.access !== "on" || blocked || (revylEnd != null && revylEnd <= now);
     if (due) {
       const stopped = await stopPhone(env, userId, row.phone_id, now, "stop_at");
       if (stopped) anyStopped = true;
       else anyStopFailed = true;
     } else {
       survivingCount += 1;
+      survivingRateMilli += entryRate;
       const shareMinutes = Math.max(1, perPhoneMinutes);
       const nextStopAt = Math.min(stopAt ?? Number.POSITIVE_INFINITY, now + shareMinutes * 60_000, hardMax, revylEnd ?? Number.POSITIVE_INFINITY);
       if (Number.isFinite(nextStopAt) && (stopAt == null || nextStopAt < stopAt)) {
@@ -792,13 +810,13 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
     const hardMax = phoneHardMaxAt(entry.row.created_at, entry.row.max_end_at);
     const isRevyl = entry.where.provider === "revyl";
     const revylEnd = isRevyl ? revylPerPhoneEnd : null;
+    const entryRate = entry.row.rate_milli ?? PHONE_CREDIT_MILLI_PER_MINUTE;
     let why: string | null = null;
     if (entry.row.created_at < account.period_start) why = "period_changed";
     else if (now >= hardMax) why = "time_limit";
     else if (accessResult.access !== "on") why = "access_removed";
     else if (blocked) why = "account_blocked";
-    else if (totalAllowed <= 0) why = "minutes_used";
-    else if (perPhoneMinutes <= 0 && survivingCount >= totalAllowed) why = "minutes_used";
+    else if (!extraOn && (leftMilli < entryRate || (perPhoneMinutes <= 0 && survivingRateMilli + entryRate > leftMilli))) why = "minutes_used";
     else if (revylEnd != null && revylEnd <= now) why = "time_limit";
 
     if (why) {
@@ -811,6 +829,7 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
     }
 
     survivingCount += 1;
+    survivingRateMilli += entryRate;
     // Safe per-phone share of remaining minutes (at least 1 minute when survivingCount <= totalAllowed).
     const shareMinutes = Math.max(1, perPhoneMinutes);
     const nextStopAt = Math.min(now + shareMinutes * 60_000, hardMax, revylEnd ?? Number.POSITIVE_INFINITY);
@@ -1080,11 +1099,11 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
   if (startedBeforePeriod(context)) {
     return fail("phone_period_changed", "This cloud iPhone started in a previous billing period and cannot be extended.", 409);
   }
-  const liveRowsRes = await env.DB.prepare("select provider from cloud_phones where user_id = ? and state = 'live'")
-    .bind(userId).all<{ provider: string | null }>();
+  const liveRowsRes = await env.DB.prepare("select provider, rate_milli from cloud_phones where user_id = ? and state = 'live'")
+    .bind(userId).all<{ provider: string | null; rate_milli: number | null }>();
   const liveRows = liveRowsRes.results ?? [];
-  const liveCount = Math.max(1, liveRows.length);
-  const perPhoneAllowed = Math.floor(allowedMinutes(context.usage) / liveCount);
+  const liveRates = liveRows.length ? liveRows.map((row) => row.rate_milli) : [context.startRateMilli];
+  const perPhoneAllowed = sharedAllowedMinutes(context.account, context.liveUsedMilli, liveRates);
   if (perPhoneAllowed <= 0) {
     const refusal = startRefusal(context);
     return fail(refusal?.code ?? "phone_credits_out", refusal?.message ?? "Your DAEX Cloud credits are used up, so the iPhone can't be extended.", 402);
@@ -1295,14 +1314,14 @@ async function startPhone(
     let priorLiveCount = 0;
     let minutes = Math.min(CLOUD_PHONE_MAX_MINUTES, allowedMinutes(context.usage));
     try {
-      // Read unsure-start state, any racing live phone in this slot, and total live count atomically after claiming.
-      const [heldRes, slotLiveRes, countLiveRes] = await env.DB.batch([
+      // Read unsure-start state, any racing live phone in this slot, and live phones' slots/rates atomically after claiming.
+      const [heldRes, slotLiveRes, liveRowsRes] = await env.DB.batch([
         env.DB.prepare("select phone_start_unsure, phone_start_unsure_at from cloud_accounts where user_id = ?").bind(userId),
         env.DB.prepare("select 1 from cloud_phones where user_id = ? and slot = ? and state = 'live' limit 1").bind(userId, slot),
-        env.DB.prepare("select count(*) as n from cloud_phones where user_id = ? and state = 'live'").bind(userId),
+        env.DB.prepare("select slot, rate_milli from cloud_phones where user_id = ? and state = 'live'").bind(userId),
       ]);
       const held = (heldRes?.results?.[0] as Pick<AccountRow, "phone_start_unsure" | "phone_start_unsure_at"> | undefined) ?? null;
-      const route = heldToUnsureStart(routed, held ?? {}, now);
+      const route = heldToUnsureStart(routed, held ?? {}, now, slot);
       if (route instanceof Response) {
         logCloud("cloud.phone_start_refused", { userId, code: "phone_start_unsure", provider: held?.phone_start_unsure ?? null });
         return route;
@@ -1316,13 +1335,21 @@ async function startPhone(
       }
       // A start in this slot that finished between this request's read and its claim: its phone is the answer next time.
       if (slotLiveRes?.results?.[0]) return startingElsewhere();
-      priorLiveCount = Number((countLiveRes?.results?.[0] as { n?: number } | undefined)?.n ?? 0) || 0;
+      const activeLiveRows = (liveRowsRes?.results ?? []) as Array<{ slot: string | null; rate_milli: number | null }>;
+      priorLiveCount = activeLiveRows.length;
+      const unsure = unsureStartOf(held ?? {}, now);
+      // Recover or wait out any uncertain start on another slot before starting a new slot so a second lost start can't overwrite `phone_start_unsure` or bypass `maxPhones`.
+      if (unsure && unsure.slot !== slot && !activeLiveRows.some((row) => (row.slot ?? CLOUD_PHONE_DEFAULT_SLOT) === unsure.slot)) {
+        logCloud("cloud.phone_start_refused", { userId, code: "phone_start_unsure", provider: unsure.provider, slot: unsure.slot });
+        return fail("phone_unavailable", "Your last DAEX Cloud iPhone start didn't finish answering, and that phone may still be coming up. Try again in a few minutes.", 503);
+      }
       if (priorLiveCount >= maxPhones) {
         logCloud("cloud.phone_start_refused", { userId, code: "phone_limit_reached", liveCount: priorLiveCount, maxPhones });
         return fail("phone_limit_reached", `You already have ${priorLiveCount} cloud iPhone${priorLiveCount === 1 ? "" : "s"} running (limit ${maxPhones}). Stop one first (daex apple stop).`, 409);
       }
-      // Divide remaining allowed minutes safely across all concurrent live phones (`priorLiveCount + 1`).
-      const dividedAllowed = Math.floor(allowedMinutes(context.usage) / (priorLiveCount + 1));
+      // Divide remaining allowed minutes safely using exact per-phone rates across all concurrent live phones.
+      const combinedRates: Array<number | null> = [...activeLiveRows.map((row) => row.rate_milli), context.startRateMilli];
+      const dividedAllowed = sharedAllowedMinutes(context.account, context.liveUsedMilli, combinedRates);
       if (dividedAllowed <= 0) {
         return fail("phone_credits_out", "Your remaining DAEX Cloud credits aren't enough to run another concurrent cloud iPhone right now.", 402, { minutes: minutesOf(context.usage) });
       }
