@@ -834,11 +834,35 @@ export function activateStagedLayerRelease(options: {
       return { ok: false, component: step.component, reason: check.reason, detail: `Staged ${step.component} layer did not verify.` };
     }
   }
-  for (const step of plan) {
-    const activated = step.store.activate(step.layerId, { keySet: options.keySet, runtimeEnv });
-    if (!activated.ok) {
-      return { ok: false, component: step.component, reason: activated.reason, detail: activated.detail };
+  // Two state files, one release: capture both, and undo the first activation
+  // when the second fails, so a release never half-applies.
+  const before = plan.map((step) => {
+    const state = step.store.readState();
+    return { step, previous: { current: state.current, previousGood: [...state.previousGood] } };
+  });
+  const done: typeof before = [];
+  for (const entry of before) {
+    let failure: { reason: string; detail: string } | null = null;
+    try {
+      const activated = entry.step.store.activate(entry.step.layerId, { keySet: options.keySet, runtimeEnv });
+      if (!activated.ok) failure = { reason: activated.reason, detail: activated.detail };
+    } catch (error) {
+      failure = { reason: "stage_failed", detail: error instanceof Error ? error.message : String(error) };
     }
+    if (failure) {
+      for (const undo of done.reverse()) {
+        try {
+          undo.step.store.restoreActivation(undo.previous);
+        } catch {
+          // Reported below: the caller treats the apply as failed either way.
+          failure = { reason: "rollback_failed", detail: failure.detail };
+        }
+      }
+      return { ok: false, component: entry.step.component, reason: failure.reason, detail: failure.detail };
+    }
+    done.push(entry);
+  }
+  for (const step of plan) {
     try {
       step.store.gc();
     } catch {

@@ -3459,6 +3459,12 @@ export function createAutoUpdateService({
       });
       return true;
     }
+    // A transient answer (Traffic Cop unreachable, signed out, halted) says
+    // nothing about the staged layer: keep it ready and skip the full download.
+    if (layerWasReady && stagedFastLayer && (outcome.kind === "unavailable" || outcome.kind === "halted")) {
+      patchSnapshot({ lastCheckedAt: nowMs() });
+      return true;
+    }
     if (outcome.kind === "running_layer_reverted") {
       logger.warn("autoUpdate.fast_layer_running_reverted", {
         reason: outcome.reason,
@@ -3525,8 +3531,9 @@ export function createAutoUpdateService({
     if (options.closeAfterInstall) {
       // Install on Quit: activate now and let the plain quit continue; the
       // next launch boots the layer and shows the quiet "Updated to" pill.
+      let pendingBeforeQuit: FastLayerPendingSnapshot | null = null;
       if (staged.kind === "desktop_and_brain") {
-        writeFastLayerPendingInstall({
+        pendingBeforeQuit = writeFastLayerPendingInstall({
           globalStatePath,
           fromVersion: currentVersion,
           targetVersion: staged.version,
@@ -3544,6 +3551,7 @@ export function createAutoUpdateService({
       }
       logger.info("autoUpdate.fast_layer_applied_on_quit", { version: staged.version, ok: appliedOnQuit.ok });
       if (appliedOnQuit.ok) stagedFastLayer = null;
+      else if (pendingBeforeQuit) restoreFastLayerPendingInstall(globalStatePath, pendingBeforeQuit);
       return false;
     }
     const readySnapshot = cloneSnapshot(snapshot);

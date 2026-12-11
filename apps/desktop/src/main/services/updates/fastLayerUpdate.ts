@@ -173,7 +173,7 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
     deps.logger?.warn("fastLayer.offer_fetch_failed", {
       error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
     });
-    return { kind: "no_offer" };
+    return { kind: "unavailable", reason: "offer_fetch_failed" };
   }
 
   if (answer.kind === "revoked" || answer.kind === "halted") {

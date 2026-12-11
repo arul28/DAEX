@@ -64,13 +64,13 @@ export function fastLayerPillState(
       label: parts.join(" · "),
       waiting: true,
       canApplyAnyway: true,
-      title: `${version} is ready and applies in about 3 seconds once work stops. Apply anyway restarts running chats and terminals.`,
+      title: `${version} is ready and applies in about 3 seconds once work stops. Apply anyway restarts running chats and terminals; chats continue afterwards.`,
     };
   }
   return {
     label: "Apply update (~3 s)",
     waiting: false,
     canApplyAnyway: false,
-    title: `Apply ${version}. The app reopens in about 3 seconds with your windows and tabs.`,
+    title: `Apply ${version}. It takes about 3 seconds, and your windows and tabs stay as they are.`,
   };
 }

@@ -4861,7 +4861,6 @@ app.whenReady().then(async () => {
           clearBrainStopIntent({ runtimeDir: machineAdeLayout.runtimeDir, socketPath: machineAdeLayout.socketPath });
           localRuntimePool.endUpdateWindow("fast_layer_brain_restart_failed");
         },
-        stopOwnedBrain: () => localRuntimePool.stopOwnedRuntimeCooperatively(),
         kickstartBrain: kickstartRuntimeServiceImmediateAsync,
         reloadWindows: () => {
           for (const win of adeWindows()) {

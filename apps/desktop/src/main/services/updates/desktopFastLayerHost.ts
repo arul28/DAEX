@@ -47,8 +47,6 @@ export function createDesktopFastLayerHost(deps: {
    */
   noteBrainUpdateStop: () => void;
   clearBrainUpdateStop: () => void;
-  /** Stops a Brain this app owns as a child process (no launchd service). */
-  stopOwnedBrain: () => Promise<void>;
   /** Reloads every app window ignoring the HTTP cache. */
   reloadWindows: () => void;
   /** `reportCleanQuit` + `app.relaunch()` + `app.exit(0)`. */
@@ -74,10 +72,6 @@ export function createDesktopFastLayerHost(deps: {
 
   const restartBrain = async (): Promise<{ ok: boolean; reason?: string }> => {
     deps.noteBrainUpdateStop();
-    if (!deps.brainIsLaunchdService) {
-      await deps.stopOwnedBrain();
-      return { ok: true };
-    }
     const result = await deps.kickstartBrain();
     if (!result.ok) {
       deps.clearBrainUpdateStop();
@@ -88,12 +82,12 @@ export function createDesktopFastLayerHost(deps: {
   };
 
   // A renderer-only layer applied in place is what the windows show until relaunch.
-  let appliedInPlace: { version: string; appliedAt: number } | null = null;
+  let appliedInPlace: { version: string; layerId: string; appliedAt: number } | null = null;
 
   return {
     countdownMs: 5_000,
     activeLayer: () => {
-      if (appliedInPlace) return { ...appliedInPlace };
+      if (appliedInPlace) return { version: appliedInPlace.version, appliedAt: appliedInPlace.appliedAt };
       const handle = deps.bootHandle;
       if (!handle || handle.isBuiltin || !handle.layerId) return null;
       let appliedAt: number | null = null;
@@ -121,7 +115,8 @@ export function createDesktopFastLayerHost(deps: {
         effectiveVersion,
         shellVersion: deps.shellVersion,
         activeLayerIds: {
-          desktop: deps.bootHandle && !deps.bootHandle.isBuiltin ? deps.bootHandle.layerId : null,
+          // The renderer layer swapped in place is what the windows run now.
+          desktop: appliedInPlace?.layerId ?? (deps.bootHandle && !deps.bootHandle.isBuiltin ? deps.bootHandle.layerId : null),
           brain: brain?.layerId ?? null,
         },
         layersRootDir: deps.layersRootDir,
@@ -136,6 +131,40 @@ export function createDesktopFastLayerHost(deps: {
     prepare: (args) => deps.prepareRelaunch(args),
     apply: async ({ staged, automatic, onQuit }) => {
       const mode = automatic ? "automatic" : "manual";
+      // A Brain this app owns as a child (no launchd service) has no instant
+      // restart: stopping it ends the pool for this launch. Such machines take
+      // Brain layers through the full update (or on quit), never in place.
+      if (staged.brainLayerId && !deps.brainIsLaunchdService && !onQuit) {
+        captureLayerFailure("layer_apply_failed", "desktop", "brain_not_launchd_service");
+        return { ok: false, reason: "brain_not_launchd_service" };
+      }
+      // Renderer-only: prove the new reader (and the boot handle that serves
+      // it) BEFORE activating, so a refusal leaves the store untouched.
+      let rendererSwap: (() => void) | null = null;
+      if (staged.kind === "renderer_only" && !onQuit) {
+        const handle = deps.bootHandle;
+        if (!handle || !staged.desktopLayerId) {
+          captureLayerFailure("layer_apply_failed", "desktop", "no_boot_handle");
+          return { ok: false, reason: "no_boot_handle" };
+        }
+        const resolved = createLayerStore({ layersRootDir: deps.layersRootDir, component: "desktop" })
+          .resolveLayerById(staged.desktopLayerId, {
+            keySet: deps.layerRuntime.keySet,
+            runtimeEnv: deps.layerRuntime.runtimeEnv,
+            verifyAllFiles: true,
+            rejectUndeclaredFiles: true,
+          });
+        if (resolved.kind !== "layer") {
+          captureLayerFailure("layer_apply_failed", "desktop", resolved.reason);
+          return { ok: false, reason: "renderer_reader_unverified" };
+        }
+        const layerId = staged.desktopLayerId;
+        rendererSwap = () => {
+          handle.setRendererReader(resolved.reader);
+          appliedInPlace = { version: staged.version, layerId, appliedAt: Date.now() };
+        };
+      }
+
       const activated = activateStagedFastLayer({
         surface: "desktop",
         staged,
@@ -148,30 +177,13 @@ export function createDesktopFastLayerHost(deps: {
 
       if (onQuit) {
         // The app is quitting: the next launch boots the activated layers. A
-        // Brain layer restarts now so the service never lags behind the app.
-        if (staged.brainLayerId) await restartBrain();
+        // launchd Brain restarts now so the service never lags behind the app.
+        if (staged.brainLayerId && deps.brainIsLaunchdService) await restartBrain();
         return { ok: true };
       }
-      if (staged.kind === "renderer_only") {
-        const handle = deps.bootHandle;
-        if (!handle || !staged.desktopLayerId) {
-          captureLayerFailure("layer_apply_failed", "desktop", "no_boot_handle");
-          return { ok: false, reason: "no_boot_handle" };
-        }
-        const store = createLayerStore({ layersRootDir: deps.layersRootDir, component: "desktop" });
-        const resolved = store.resolveLayerById(staged.desktopLayerId, {
-          keySet: deps.layerRuntime.keySet,
-          runtimeEnv: deps.layerRuntime.runtimeEnv,
-          verifyAllFiles: true,
-          rejectUndeclaredFiles: true,
-        });
-        if (resolved.kind !== "layer") {
-          captureLayerFailure("layer_apply_failed", "desktop", resolved.reason);
-          return { ok: false, reason: "renderer_reader_unverified" };
-        }
+      if (rendererSwap) {
         // Serve the new verified renderer bytes from memory, then reload.
-        handle.setRendererReader(resolved.reader);
-        appliedInPlace = { version: staged.version, appliedAt: Date.now() };
+        rendererSwap();
         deps.logger.info("autoUpdate.fast_layer_renderer_swapped", { version: staged.version });
         deps.reloadWindows();
         return { ok: true };
