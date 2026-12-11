@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { runBootShim } from "./bootShim";
 import { runEntry } from "./execStub";
 import { createLayerStore } from "./layerStore";
-import { resolveVerifiedWorkerForkTarget } from "./workerFork";
+import { readVerifiedWorkerSourceSync, resolveVerifiedWorkerForkTarget } from "./workerFork";
 import { resolveDesktopBootAdeHome } from "../../runtime/desktopBootHome";
 import { resolveDefaultAdeHome } from "../../../../shared/adeDirNames";
 import type { LayerManifest, LayerPublicKeySet, LayerRuntimeEnv } from "./types";
@@ -718,6 +718,178 @@ describe("bootShim", () => {
         builtinWorkerDirs: [],
       },
     })).toThrow(/trusted immutable built-in worker directory/i);
+  });
+
+  it("forks and runs the signed worker beside the layer entry: dist/main/<worker>.cjs in a desktop layer, <worker>.cjs in a brain layer", () => {
+    const root = makeTempDir("ade-worker-layout-");
+    const layersRootDir = path.join(root, "layers");
+    const shellNodeModules = path.join(root, "app.asar", "node_modules");
+    const builtinMainDir = path.join(root, "app.asar", "dist", "main");
+    const resourcesCliDir = path.join(root, "Resources", "ade-cli");
+    fs.mkdirSync(shellNodeModules, { recursive: true });
+    fs.mkdirSync(builtinMainDir, { recursive: true });
+    fs.mkdirSync(resourcesCliDir, { recursive: true });
+    const layerExecPath = path.join(resourcesCliDir, "layer-exec.cjs");
+    fs.writeFileSync(layerExecPath, "// immutable layer-exec", "utf8");
+    const builtinWorkerSource = "module.exports = { source: 'builtin-worker', dir: __dirname };\n";
+    fs.writeFileSync(path.join(builtinMainDir, "ptyHostWorker.cjs"), builtinWorkerSource);
+    fs.writeFileSync(path.join(resourcesCliDir, "ptyHostWorker.cjs"), builtinWorkerSource);
+
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem };
+    const workerSource = (label: string) => `module.exports = { source: '${label}', dir: __dirname };`;
+
+    // The desktop layer keeps app.asar's layout, as build-signed-layers.mjs packs it.
+    const desktop = stageAndActivate({
+      layersRootDir,
+      component: "desktop",
+      id: "7-desktoplay07",
+      version: "1.2.107",
+      seq: 7,
+      entry: "dist/main/main.cjs",
+      files: {
+        "dist/main/main.cjs": "module.exports = { source: 'layer-main' };",
+        "dist/main/ptyHostWorker.cjs": workerSource("layer-desktop-worker"),
+        "dist/main/providerInlineImageWorker.cjs": "// layer inline worker",
+      },
+      privateKey: kp.privateKey,
+      keySet,
+      runtimeEnv: RUNTIME,
+    });
+    const desktopResolved = desktop.store.resolveActive({ keySet, runtimeEnv: RUNTIME });
+    if (desktopResolved.kind !== "layer") throw new Error("desktop layer did not resolve");
+    const desktopCtx = {
+      component: "desktop" as const,
+      layerId: desktop.layerId,
+      layerExecPath,
+      builtinWorkerDirs: [builtinMainDir],
+      layersRootDir,
+      verifiedReader: desktopResolved.reader,
+    };
+
+    const desktopTarget = resolveVerifiedWorkerForkTarget({
+      entryName: "ptyHostWorker.cjs",
+      fallbackWorkerPath: path.join(desktop.dir, "dist", "main", "ptyHostWorker.cjs"),
+      workerArgs: ["--owner", "1"],
+      bootContext: desktopCtx,
+    });
+    expect(desktopTarget).toEqual({
+      modulePath: layerExecPath,
+      args: [
+        `--layer-id=${desktop.layerId}`,
+        `--layers-root=${layersRootDir}`,
+        "desktop",
+        "dist/main/ptyHostWorker.cjs",
+        path.join(builtinMainDir, "ptyHostWorker.cjs"),
+        "--owner",
+        "1",
+      ],
+      routedThroughLayerExec: true,
+    });
+
+    // layer-exec.cjs runs the exact signed bytes with the layer's __dirname,
+    // for the resolved path and for a bare name from an older layered main.cjs.
+    for (const entryName of [desktopTarget.args[3]!, "ptyHostWorker.cjs"]) {
+      const ran = runEntry("desktop", entryName, {
+        layersRootDir,
+        keySet,
+        runtimeEnv: RUNTIME,
+        allowedNodeModulesPaths: [shellNodeModules],
+        builtinPath: desktopTarget.args[4]!,
+        expectedLayerId: desktop.layerId,
+        recordStartupStrike: false,
+      });
+      expect(ran).toMatchObject({
+        kind: "layer",
+        layerId: desktop.layerId,
+        exports: { source: "layer-desktop-worker", dir: path.join(desktop.dir, "dist", "main") },
+      });
+    }
+    expect(readVerifiedWorkerSourceSync({
+      entryName: "providerInlineImageWorker.cjs",
+      fallbackDir: builtinMainDir,
+      bootContext: desktopCtx,
+    })).toBe("// layer inline worker");
+
+    // The brain layer keeps workers at its root beside cli.cjs: bare names, unchanged.
+    const brain = stageAndActivate({
+      layersRootDir,
+      component: "brain",
+      id: "8-brainlayer08",
+      version: "1.2.108",
+      seq: 8,
+      entry: "cli.cjs",
+      files: {
+        "cli.cjs": "module.exports = { source: 'layer-cli' };",
+        "ptyHostWorker.cjs": workerSource("layer-brain-worker"),
+      },
+      privateKey: kp.privateKey,
+      keySet,
+      runtimeEnv: RUNTIME,
+    });
+    const brainResolved = brain.store.resolveActive({ keySet, runtimeEnv: RUNTIME });
+    if (brainResolved.kind !== "layer") throw new Error("brain layer did not resolve");
+    const brainCtx = {
+      component: "brain" as const,
+      layerId: brain.layerId,
+      layerExecPath,
+      builtinWorkerDirs: [resourcesCliDir],
+      layersRootDir,
+      verifiedReader: brainResolved.reader,
+    };
+    const brainTarget = resolveVerifiedWorkerForkTarget({
+      entryName: "ptyHostWorker.cjs",
+      fallbackWorkerPath: path.join(brain.dir, "ptyHostWorker.cjs"),
+      bootContext: brainCtx,
+    });
+    expect(brainTarget.args.slice(2, 5)).toEqual([
+      "brain",
+      "ptyHostWorker.cjs",
+      path.join(resourcesCliDir, "ptyHostWorker.cjs"),
+    ]);
+    expect(runEntry("brain", brainTarget.args[3]!, {
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      allowedNodeModulesPaths: [shellNodeModules],
+      builtinPath: brainTarget.args[4]!,
+      expectedLayerId: brain.layerId,
+      recordStartupStrike: false,
+    })).toMatchObject({
+      kind: "layer",
+      layerId: brain.layerId,
+      exports: { source: "layer-brain-worker", dir: brain.dir },
+    });
+
+    // A worker the layer does not declare runs the immutable built-in.
+    expect(runEntry("desktop", "droidSdkWorker.cjs", {
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      allowedNodeModulesPaths: [shellNodeModules],
+      builtinPath: path.join(builtinMainDir, "ptyHostWorker.cjs"),
+      expectedLayerId: desktop.layerId,
+      recordStartupStrike: false,
+    })).toMatchObject({ kind: "builtin", exports: { source: "builtin-worker" } });
+
+    // Unsafe entry names never reach a layer file or a path outside the built-in directory.
+    for (const unsafe of ["../ptyHostWorker.cjs", "dist/main/../../layer.json", "/tmp/evil.cjs", "dist\\main\\ptyHostWorker.cjs", ""]) {
+      expect(() => resolveVerifiedWorkerForkTarget({
+        entryName: unsafe,
+        fallbackWorkerPath: path.join(desktop.dir, "dist", "main", "ptyHostWorker.cjs"),
+        bootContext: desktopCtx,
+      })).toThrow(/Refusing to fork worker/);
+      expect(readVerifiedWorkerSourceSync({ entryName: unsafe, fallbackDir: builtinMainDir, bootContext: desktopCtx })).toBeNull();
+      expect(runEntry("desktop", unsafe, {
+        layersRootDir,
+        keySet,
+        runtimeEnv: RUNTIME,
+        allowedNodeModulesPaths: [shellNodeModules],
+        builtinPath: path.join(builtinMainDir, "ptyHostWorker.cjs"),
+        expectedLayerId: desktop.layerId,
+        recordStartupStrike: false,
+      })).toMatchObject({ kind: "builtin", exports: { source: "builtin-worker" } });
+    }
   });
 
   it("resolves Alpha boot home from packaged metadata before main.ts applies channel defaults", () => {

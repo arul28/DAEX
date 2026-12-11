@@ -20,6 +20,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+import { resolveVerifiedWorkerForkTarget } from "../shared/layers/workerFork";
 import { terminateProcessTree } from "../shared/processExecution";
 import type { ChatRecord, MessageRecord, ReadRecentMessagesOptions } from "./messagesDatabase";
 import { BRAND } from "../../../shared/brand";
@@ -160,9 +161,22 @@ export function readMessagesInWorker(
 
     let child: ChildProcessWithoutNullStreams;
     try {
+      let workerArgs: string[];
+      if (!options.workerPath && !workerPath.endsWith(".ts")) {
+        // In a signed layer this runs the verified worker bytes, never a
+        // writable file in the layer folder.
+        const target = resolveVerifiedWorkerForkTarget({
+          entryName: "messagesReadWorker.cjs",
+          fallbackWorkerPath: workerPath,
+          workerArgs: [],
+        });
+        workerArgs = [target.modulePath, ...target.args];
+      } else {
+        workerArgs = [...(workerPath.endsWith(".ts") ? process.execArgv : []), workerPath];
+      }
       child = spawnWorker(
         process.execPath,
-        [...(workerPath.endsWith(".ts") ? process.execArgv : []), workerPath],
+        workerArgs,
         { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true },
       ) as ChildProcessWithoutNullStreams;
     } catch (error) {

@@ -8,6 +8,7 @@ import { captureError, captureProblem } from "../../../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import { parseRangeHeader, resolveByteRange } from "../computerUse/artifactStreamProtocol";
 import type { Logger } from "../logging/logger";
+import { resolveLayerEntryRelativePath } from "../shared/layers/layerVerifier";
 import { isPathInside } from "../shared/pathCompare";
 
 export const DAEX_UI_SCHEME = "daex-ui";
@@ -245,10 +246,41 @@ export function resolveDaexUiRelativePath(rawUrl: string): ResolvedDaexUiPath {
   };
 }
 
+type SignedLayerAssetReader = {
+  manifest: { entry?: string };
+  hasFile: (relativePath: string) => boolean;
+};
+
+function isSignedLayerAssetReader(reader: DaexVerifiedAssetReader): reader is DaexVerifiedAssetReader & SignedLayerAssetReader {
+  if (typeof reader !== "object" || reader === null) return false;
+  const candidate = reader as Partial<SignedLayerAssetReader>;
+  return typeof candidate.hasFile === "function"
+    && typeof candidate.manifest === "object"
+    && candidate.manifest !== null;
+}
+
+/**
+ * The manifest path of a renderer asset in a signed desktop layer, or null
+ * when the layer does not declare it. `main.ts` serves
+ * `path.join(__dirname, "../renderer")`, so the asset sits at
+ * `../renderer/<asset>` from the layer entry: `dist/renderer/<asset>` for the
+ * entry `dist/main/main.cjs`. A layer with a root entry keeps it at the root.
+ */
+function signedLayerRendererPath(reader: SignedLayerAssetReader, relativePath: string): string | null {
+  return resolveLayerEntryRelativePath(reader, `../renderer/${relativePath}`)
+    ?? (reader.hasFile(relativePath) ? relativePath : null);
+}
+
 async function readFromVerifiedReader(
   reader: DaexVerifiedAssetReader,
-  relativePath: string,
+  requestedPath: string,
 ): Promise<Uint8Array | null> {
+  let relativePath = requestedPath;
+  if (isSignedLayerAssetReader(reader)) {
+    const layerPath = signedLayerRendererPath(reader, requestedPath);
+    if (!layerPath) return null;
+    relativePath = layerPath;
+  }
   const raw = typeof reader === "function"
     ? await reader(relativePath)
     : typeof reader.readFile === "function"
