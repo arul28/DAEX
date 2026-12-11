@@ -98,7 +98,7 @@ function releaseCommand(input: RevylReleaseInput): string {
     "OUT=\"$ROOT/build/release\"",
     "mkdir -p \"$OUT\"",
     // The scheme's settings, or Xcode's own words for why it can't read them (a wrong scheme, a package it can't resolve).
-    `if ! xcodebuild "$@" -scheme "$SCHEME" -configuration ${input.configuration} -sdk iphoneos -showBuildSettings > "$OUT/settings" 2>&1; then tail -n 30 "$OUT/settings" >&2; exit 65; fi`,
+    `if ! xcodebuild "$@" -scheme "$SCHEME" -configuration ${input.configuration} -destination generic/platform=iOS -showBuildSettings > "$OUT/settings" 2> "$OUT/settings.err"; then tail -n 30 "$OUT/settings.err" "$OUT/settings" >&2; exit 65; fi`,
     // The app target's: the last block that builds an `.app` (its pods and an embedded watch app build before it).
     "ade_setting() { awk -v k=\"$1 = \" '/^Build settings for/ { if (w == \"app\") r = v; w = \"\"; v = \"\" } { sub(/^ +/, \"\") } index($0, k) == 1 { v = substr($0, length(k) + 1) } /^WRAPPER_EXTENSION = / { w = $3 } END { if (w == \"app\") r = v; print r }' \"$OUT/settings\"; }",
     "APP_ID=$(ade_setting PRODUCT_BUNDLE_IDENTIFIER)",

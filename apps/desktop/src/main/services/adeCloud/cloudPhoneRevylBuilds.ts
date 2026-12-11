@@ -53,6 +53,8 @@ const PART_CONCURRENCY = 4;
 /** Each part is tried this many times; a part or the completion waits this long. */
 const PART_TRIES = 3;
 const PART_TIMEOUT_MS = 10 * 60_000;
+/** An S3 answer that trying again won't change: a 4xx, but a timeout or a throttle. */
+const finalRefusal = (status: number): boolean => status >= 400 && status < 500 && status !== 408 && status !== 429;
 const BUILD_LOG_PAGES = 8;
 const BUILD_LOG_ALL_PAGES = 80;
 
@@ -391,7 +393,7 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
           return true;
         }
         // A refusal S3 won't change its mind on (an expired or bad URL) ends the upload; a dropped connection or a 5xx is tried again.
-        if (put && put.status < 500 && put.status !== 408 && put.status !== 429 && !put.ok) break;
+        if (put && finalRefusal(put.status)) break;
         await sleep(attempt * 1_000);
       }
       return false;
@@ -414,7 +416,7 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
       if (text.includes("NoSuchUpload")) return attempt > 1 ? null : aborted("parts_gone");
       // A 4xx is final (but a timeout or a throttle, as for a part); a 5xx, a dropped connection or a 200 that carries
       // S3's error is tried again.
-      if (done && done.status >= 400 && done.status < 500 && done.status !== 408 && done.status !== 429) break;
+      if (done && finalRefusal(done.status)) break;
       await sleep(attempt * 1_000);
     }
     return aborted("parts_complete");
