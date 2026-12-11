@@ -37895,6 +37895,24 @@ export function createAgentChatService(args: {
     // stopped: that turn is over now, so the move runs (after the scheduler
     // loads, like the heal above, so a resume it arms is not healed away).
     if (managed.session.fallbackChainState?.pendingMove) {
+      const pendingMove = managed.session.fallbackChainState.pendingMove;
+      // The failed-turn report a move held lives only in memory, so a restart
+      // in that window would lose it while the move itself survived: the
+      // restored move's own settle path would find nothing to release and the
+      // parent would wait on a child that already stopped. Rebuilt from the
+      // persisted move (a limit and a failure both end the turn "failed"); a
+      // move that continues clears it when its next turn starts, and one that
+      // cannot continue reports through `releaseFallbackChainHeldReport`. A
+      // repeat report of the same turn is deduped in the parent's transcript
+      // by `spawnCompletion.childTurnId`.
+      if (
+        chatReportsToParent(managed.session)
+        && !managed.fallbackChainHeldReportTurnId
+        && pendingMove.turnId?.trim()
+      ) {
+        managed.fallbackChainHeldReportTurnId = pendingMove.turnId;
+        managed.fallbackChainHeldReportStatus = "failed";
+      }
       void scheduledWorkReady
         .then(() => {
           if (managedSessions.get(sessionId) !== managed) return;

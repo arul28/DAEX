@@ -1646,10 +1646,15 @@ extension WorkSessionDestinationView {
     // A chat the CTO or a scout started reports to that page, not to another
     // chat in Work: the same page desktop's link opens. The project CTO has no
     // `parentBotId` (only scouts do), so its own id comes from the project.
-    if (session ?? initialSession)?.isCtoChild == true {
-      let target: BotsStore.OpenTarget = syncService.activeProjectId != nil ? .projectTab : .hub
-      let botId = (session ?? initialSession)?.parentBotId
-        ?? (target == .projectTab ? syncService.activeProjectCtoBotId : nil)
+    if let row = session ?? initialSession, row.isCtoChild {
+      // A chat view can stay open from another project without switching the
+      // active one. Its project CTO is not this project's CTO, so the link
+      // opens the Hub's Scout list instead of naming the wrong CTO.
+      let activeProjectId = syncService.activeProjectId
+      let chatProjectId = syncService.fleetChatLocation(sessionId: row.id)?.projectId
+      let sameProject = activeProjectId != nil && (chatProjectId == nil || chatProjectId == activeProjectId)
+      let target: BotsStore.OpenTarget = row.parentBotId != nil || sameProject ? .projectTab : .hub
+      let botId = row.parentBotId ?? (sameProject ? syncService.activeProjectCtoBotId : nil)
       BotsStore.shared.requestOpen(botId: botId, target: target)
       return
     }
