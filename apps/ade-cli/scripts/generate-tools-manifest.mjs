@@ -205,8 +205,8 @@ const VENDOR_PINNED_TOOLS = [
     },
   },
   {
-    // Fetched only when a recording needs a demo and the machine has no ffmpeg
-    // of its own (agentToolDemand has no rule for it, so launch never fetches it).
+    // Fetched when a recording needs a demo and the machine has no ffmpeg of
+    // its own; launch keeps it current only after a recent use (agentToolDemand).
     name: "ffmpeg",
     // BtbN publishes no macOS build, and macOS renders demos with ade-media.
     targets: ["linux-arm64", "linux-x64", "win32-x64"],
@@ -224,8 +224,8 @@ const VENDOR_PINNED_TOOLS = [
     entry: { kind: "binary", path: "bin/node", windowsPath: "node.exe" },
   },
   {
-    // Not an agent, and never fetched at launch (agentToolDemand's
-    // ON_DEMAND_ONLY_TOOLS): it downloads when App Store Connect work asks for it.
+    // Not an agent, and never fetched at launch even after use
+    // (agentToolDemand's ON_DEMAND_ONLY_TOOLS): App Store work asks for it by name.
     name: "asc",
     description: "App Store Connect CLI (rorkai/App-Store-Connect-CLI, MIT): one static binary per target.",
     entry: { kind: "binary", path: "asc", windowsPath: "asc.exe" },
@@ -369,26 +369,29 @@ function copyVendorTargetPin(toolName, pin, label, version) {
       ...copyDecompress(pin.decompress, label),
     };
   }
-  if (pin.format === "file") {
+  // Vendor-hosted formats: the tool's own download host, and a sha256 of the whole download.
+  const vendorHost = () => {
     const hosts = VENDOR_DOWNLOAD_HOSTS[toolName];
     if (!hosts) fail(`${toolName} has no vendor download host in file-pin-host.mjs.`);
     if (!SHA256_PATTERN.test(pin.sha256 ?? "")) fail(`${label} has no lowercase hex sha256.`);
+    return hosts[0];
+  };
+  if (pin.format === "file") {
+    const host = vendorHost();
     return {
       ...base,
-      url: requireUrlOn(pin.url, hosts[0], `${label}.url`),
+      url: requireUrlOn(pin.url, host, `${label}.url`),
       sha256: pin.sha256,
       size: requirePositive(pin.size, `${label}.size`),
     };
   }
   if (pin.format === "archive") {
-    const hosts = VENDOR_DOWNLOAD_HOSTS[toolName];
-    if (!hosts) fail(`${toolName} has no vendor download host in file-pin-host.mjs.`);
+    const host = vendorHost();
     if (pin.archive !== "tar.gz" && pin.archive !== "tar.xz" && pin.archive !== "zip") fail(`${label}.archive must be tar.gz, tar.xz or zip.`);
     if (!Number.isInteger(pin.stripComponents) || pin.stripComponents < 0) fail(`${label}.stripComponents must be >= 0.`);
-    if (!SHA256_PATTERN.test(pin.sha256 ?? "")) fail(`${label} has no lowercase hex sha256.`);
     return {
       ...base,
-      url: requireUrlOn(pin.url, hosts[0], `${label}.url`),
+      url: requireUrlOn(pin.url, host, `${label}.url`),
       archive: pin.archive,
       stripComponents: pin.stripComponents,
       sha256: pin.sha256,

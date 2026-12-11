@@ -288,7 +288,7 @@ export function createProjectScaffoldService({
     const template = readProjectStarterTemplate(input.template);
     if (template === null) throw codedError("Unknown project starter.", "invalid_template");
     if (template !== "blank") {
-      throw codedError(`The ${template} starter is not available on this machine yet.`, "template_unavailable");
+      throw codedError("That starter is not available on this computer yet.", "template_unavailable");
     }
     const name = validateProjectName(input.name);
     const parentDir = (input.parentDir ?? "").trim();

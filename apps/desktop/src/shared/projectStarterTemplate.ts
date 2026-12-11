@@ -1,6 +1,7 @@
-import type { ProjectStarterTemplate } from "./types/core";
+export const PROJECT_STARTER_TEMPLATES = ["blank", "expo", "swiftui"] as const;
 
-export const PROJECT_STARTER_TEMPLATES: readonly ProjectStarterTemplate[] = ["blank", "expo", "swiftui"];
+/** The starter a new project is created from; `blank` is `git init` and a README, with no commit. */
+export type ProjectStarterTemplate = (typeof PROJECT_STARTER_TEMPLATES)[number];
 
 /**
  * A create request's `template`, read off the wire: absent (an older client)
