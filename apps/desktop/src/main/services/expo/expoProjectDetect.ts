@@ -39,6 +39,9 @@ const NATIVE_SCOPES_OUTSIDE_EXPO_GO = ["@react-native-firebase/"];
 
 const MAX_PARENT_LOOKUPS = 6;
 
+/** Expo's dynamic config files, in the order Expo looks for them. They run after `app.json` and may change it. */
+export const EXPO_DYNAMIC_CONFIG_FILES = ["app.config.ts", "app.config.js", "app.config.mjs", "app.config.cjs"] as const;
+
 type PackageJson = {
   dependencies?: Record<string, unknown>;
   devDependencies?: Record<string, unknown>;
@@ -111,7 +114,7 @@ type AppJson = { expo?: { ios?: { bundleIdentifier?: unknown } }; ios?: { bundle
  * answers only when there is no dynamic config.
  */
 async function readBundleIdentifier(projectDir: string, reasons: string[]): Promise<string | null> {
-  for (const name of ["app.config.ts", "app.config.js", "app.config.mjs", "app.config.cjs"]) {
+  for (const name of EXPO_DYNAMIC_CONFIG_FILES) {
     const source = await readText(path.join(projectDir, name));
     if (source === null) continue;
     const literal = /\bbundleIdentifier\s*:\s*(["'`])([A-Za-z0-9.-]+)\1/.exec(source);
@@ -129,7 +132,7 @@ async function readBundleIdentifier(projectDir: string, reasons: string[]): Prom
  * prebuild` makes it and `.gitignore` ignores it) rather than a committed,
  * hand-edited native project.
  */
-async function isGeneratedNativeDir(projectDir: string, folder: "ios" | "android"): Promise<boolean> {
+export async function isGeneratedNativeDir(projectDir: string, folder: "ios" | "android"): Promise<boolean> {
   const gitignore = await readText(path.join(projectDir, ".gitignore"));
   if (!gitignore) return false;
   return gitignore

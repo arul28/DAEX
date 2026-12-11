@@ -19,6 +19,7 @@ import type {
 } from "../../../shared/types/core";
 import { codedError } from "../../../shared/codedError";
 import { readProjectStarterTemplate } from "../../../shared/projectStarterTemplate";
+import { scaffoldProjectTemplate } from "./templates/scaffoldProjectTemplate";
 import { AdeExpectedError, expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import { isFsAccessRefusal } from "../../../shared/fsAccessRefusal";
 import { GitTimeoutError, gitCommandError, isGitRemoteSignInFailure, runGit } from "../git/git";
@@ -38,17 +39,6 @@ import { BRAND } from "../../../shared/brand";
 import { cloneArgsFor, finishLeanClone, PARTIAL_CLONE_FILTER, syncSnapshotCheckout, type SnapshotDeltaSyncResult, type SnapshotSyncInput } from "./cloudPartialClone";
 
 type GithubService = ReturnType<typeof createGithubService>;
-
-const GITIGNORE_CONTENT = [
-  "node_modules/",
-  "dist/",
-  "build/",
-  ".DS_Store",
-  ".env",
-  ".env.*",
-  "*.log",
-  "",
-].join("\n");
 
 const REPO_LIST_CACHE_TTL_MS = 60_000;
 
@@ -287,9 +277,6 @@ export function createProjectScaffoldService({
     // Every path (IPC, RPC, phone sync) lands here, so the wire value is checked here.
     const template = readProjectStarterTemplate(input.template);
     if (template === null) throw codedError("Unknown project starter.", "invalid_template");
-    if (template !== "blank") {
-      throw codedError("That starter is not available on this computer yet.", "template_unavailable");
-    }
     const name = validateProjectName(input.name);
     const parentDir = (input.parentDir ?? "").trim();
     if (!parentDir.length) {
@@ -330,8 +317,9 @@ export function createProjectScaffoldService({
         }
       }
 
-      fs.writeFileSync(path.join(rootPath, "README.md"), `# ${name}\n`, "utf8");
-      fs.writeFileSync(path.join(rootPath, ".gitignore"), GITIGNORE_CONTENT, "utf8");
+      // New Project in the app is always blank; `expo` / `swiftui` come only
+      // from a programmatic caller (CLI, RPC) that names the template.
+      await scaffoldProjectTemplate({ targetDir: rootPath, projectName: name, template });
       initializeOrRepairAdeProject(rootPath, { logger, mode: "shared" });
       await warmLocalDatabase(rootPath, "project_scaffold.local_db_warm_failed");
 

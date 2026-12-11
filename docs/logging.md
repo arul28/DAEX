@@ -328,6 +328,15 @@ or the window went away, or the agent withdrew it). Never the tool, the chat,
 the reason, the note or the machine. One per outcome every four hours: at most
 36 a day per installation, under the existing `ade_feature_used` budget.
 
+**Apple and Android panels.** `ade_feature_used` with `feature: "work"`,
+`action: "apple_device"` or `"android_device"`, and one closed outcome
+(`APPLE_DEVICE_ANALYTICS_OUTCOMES`, `ANDROID_DEVICE_ANALYTICS_OUTCOMES`): a
+runtime installed or removed, a Duo fold, a lease, an extra device, and for
+Expo `expo_go_preview`, `expo_dev_build_preview` and `starter_scaffolded`
+(`agentTurnProductAnalytics.ts`). Never a project, app, bundle id, path or
+SDK. One event per outcome per installation per UTC day, under the existing
+`ade_feature_used` budget.
+
 **Side chats.** `ade_feature_used` with `feature: "chat"`, `action:
 "side_chat"` (`captureChatSideChatAnalytics`, from `sideChatService.ts`):
 `outcome` `started` (opened), `delivered` or `failed` (a message it sent to its

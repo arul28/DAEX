@@ -312,8 +312,8 @@ export function captureMacDesktopAnalytics(args: {
 /**
  * One coarse fact for the Apple panel (`APPLE_DEVICE_ANALYTICS_OUTCOMES`), per
  * outcome per installation per UTC day: the service hands over the closed
- * outcome and nothing else. Worst case six accepted events a day, inside the
- * existing `ade_feature_used` limits. No ceiling was raised.
+ * outcome and nothing else. Worst case one accepted event per outcome a day
+ * (eleven), inside the existing `ade_feature_used` limits. No ceiling was raised.
  */
 export function captureAppleDeviceAnalytics(args: {
   analytics: AgentTurnAnalytics;

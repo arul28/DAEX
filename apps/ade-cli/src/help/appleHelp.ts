@@ -1411,6 +1411,62 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Flags:
     --lane, --lane-id <id> Lane to add the skill to.
 `,
+  expo: `${ADE_BANNER}
+  Expo: preview on the lane's simulator (also: daex expo preview)
+
+  Opens the lane's Expo app on its simulator. In Expo Go when the app runs
+  there: the Expo Go build for the app's SDK is cached once, installed only
+  when the device lacks that build, Metro starts (or the running one is
+  reused) with Fast Refresh, and the exp:// link opens. Save a file and the
+  screen updates in a second or two; do not run this again for an edit.
+
+  When the app has native code Expo Go lacks (expo-dev-client, a native
+  module such as react-native-vision-camera, or a committed ios/ folder), or
+  Metro says it needs its own build, it compiles instead: expo prebuild, then
+  xcodebuild into the lane's cache, then launch against the same Metro.
+  No Expo account is needed for either route.
+
+    $ daex apple expo --text                     The lane's Expo app (or its one app in apps/*)
+    $ daex apple expo --path apps/mobile --text  A monorepo app
+    $ daex apple expo --install --text           npm install first when node_modules is missing
+    $ daex apple expo --build --text             Always compile (custom native code)
+    $ daex apple expo-status --text              Metro servers this lane runs
+    $ daex apple expo-stop --text                Stop this lane's Metro (--all: every one)
+    $ daex apple expo-skills --text              Expo's own agent skills into .daex/skills/ (also done by the first preview)
+
+  Flags:
+    --path <dir>           The Expo app, relative to the lane. Default: the lane, else its one Expo app.
+    --expo-go | --build    Force a route. Default: Expo Go unless the app needs its own build.
+    --install              Install dependencies first (the lockfile's package manager; npm when none).
+    --port <n>             Metro's port. Default: the running Metro's, else a free one.
+    --device <udid>        The lane's own device (an extra device is refused, as for launch).
+    --open-drawer          Show the device to the user.
+    --force                Take the simulator over from another chat.
+
+  Errors name their code: not_expo, several_expo_apps, deps_missing,
+  expo_go_unavailable (Expo Go has no build for this SDK: use --build),
+  needs_bundle_id (add expo.ios.bundleIdentifier to app.json), needs_cocoapods,
+  build_failed (the answer names the full log).
+`,
+  scaffold: `${ADE_BANNER}
+  Apple device: scaffold (also: daex expo init <dir>)
+
+  Writes a bundled offline starter into a folder: an Expo SDK app
+  (TypeScript, runs in Expo Go) or a SwiftUI Xcode project. No network, no
+  prompts, a few milliseconds. Every starter sets an iOS bundle identifier.
+  Files that already exist are left as they are and listed as skipped.
+
+    $ daex apple scaffold --template expo my-app --name "My App" --text
+    $ daex apple scaffold --template swiftui MyApp --text
+    $ daex expo init my-app --text
+
+  Flags:
+    --template <expo|swiftui>  The starter.
+    --name <text>              The app's display name. Default: the folder's name.
+    --bundle-id-prefix <p>     Reverse-DNS prefix. Default com.example.
+
+  Then: cd my-app && npm install && daex apple expo --text
+`,
   install: `${ADE_BANNER}
   Apple device: install
 
@@ -1519,6 +1575,11 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
 /** Subcommand aliases that share another subcommand's help page. */
 export const IOS_SIMULATOR_HELP_ALIASES: Record<string, string> = {
+  "expo-preview": "expo",
+  "expo-status": "expo",
+  "expo-stop": "expo",
+  "expo-skills": "expo",
+  starter: "scaffold",
   list: "devices",
   ls: "devices",
   targets: "apps",

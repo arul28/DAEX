@@ -31,6 +31,7 @@ export const BUNDLED_AGENT_SKILLS = Object.freeze([
   "daex-cli-control-plane",
   "daex-computer-use",
   "daex-deeplinks",
+  "daex-expo",
   "daex-harnesses",
   "daex-lanes-git",
   "daex-linear",

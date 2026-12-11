@@ -30,6 +30,7 @@ export const adeBundledAgentSkills = [
   "daex-cli-control-plane",
   "daex-computer-use",
   "daex-apple",
+  "daex-expo",
   "daex-android",
   "daex-harnesses",
   "daex-app-control",

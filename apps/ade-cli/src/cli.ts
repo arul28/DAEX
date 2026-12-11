@@ -4001,6 +4001,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   An attached video whose own creation time is before the chat's request is
   kept, marked older in the proof drawer, and the command prints a warning.
 `,
+  // `daex expo` is `daex apple` in Expo's words (see expoArgsAsApple).
+  "expo": IOS_SIMULATOR_SUBCOMMAND_HELP.expo!,
   "apple": `${ADE_BANNER}
   Apple Development
 
@@ -4090,6 +4092,13 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple device-cleanup --text           Delete leftover ${BRAND.NAME} devices, release ended lanes
     $ daex apple test --scheme ${BRAND.NAME} --text        xcodebuild test on the lane's device, cache in the lane
     $ daex apple install --device <id> --launch  Build once, install (and start) on an extra device
+
+  Expo and new apps:
+    $ daex apple scaffold --template expo my-app  Offline Expo starter (or swiftui), in milliseconds
+    $ daex apple expo --text                     The lane's Expo app in Expo Go (Fast Refresh), or compiled when it needs native code
+    $ daex apple expo-status --text              Metro servers this lane runs
+    $ daex apple expo-stop --text                Stop this lane's Metro
+    $ daex apple expo-skills --text              Expo's own agent skills into this project's .daex/skills/
 
   Recording:
     $ daex apple record-start --text             Start a manual recording
@@ -18579,6 +18588,49 @@ function readIosSimulatorElementQuery(args: string[]): JsonObject {
   return query;
 }
 
+/**
+ * `daex expo <verb>` is `daex apple <subcommand>` in Expo's words: `init`
+ * writes the offline Expo starter, `preview` (also no verb, `start`, `run`)
+ * opens the app on the lane's simulator, `status` / `stop` manage its Metro,
+ * `skills` syncs Expo's agent skills. `cliMachineTargeting` reads the same
+ * table to decide which verbs run code on another machine.
+ */
+const EXPO_VERBS_AS_APPLE: Readonly<Record<string, string>> = {
+  "": "expo",
+  preview: "expo",
+  start: "expo",
+  run: "expo",
+  open: "expo",
+  init: "scaffold",
+  create: "scaffold",
+  new: "scaffold",
+  status: "expo-status",
+  stop: "expo-stop",
+  skills: "expo-skills",
+};
+
+/** Flags of `daex expo` that take a value, so the value is never read as the verb. */
+const EXPO_EXTRA_VALUE_FLAGS = ["--template", "-t", "--dir", "--app-dir", "--bundle-id-prefix", "--bundle-prefix"];
+
+/**
+ * The `daex apple` subcommand a `daex expo …` command line runs (its words
+ * after `expo`), or null for an unknown verb. Flag values are never read as
+ * the verb; `rest` gets the words without it.
+ */
+export function expoCommandAsApple(args: readonly string[], rest: string[] = [...args]): { verb: string; apple: string | null } {
+  const verb = firstStandalonePositional(rest, new Set([...VALUE_CARRIER_FLAGS, ...EXPO_EXTRA_VALUE_FLAGS]))?.toLowerCase() ?? "";
+  return { verb, apple: Object.hasOwn(EXPO_VERBS_AS_APPLE, verb) ? EXPO_VERBS_AS_APPLE[verb]! : null };
+}
+
+function expoArgsAsApple(args: string[]): string[] {
+  const rest = [...args];
+  const { verb, apple } = expoCommandAsApple(args, rest);
+  if (verb === "help") return ["help", "expo"];
+  if (!apple) throw new CliUsageError(`Unknown expo command '${verb}'. Use init, preview, status, stop or skills (see 'daex expo help').`);
+  const namesTemplate = rest.some((arg) => arg === "--template" || arg === "-t" || arg.startsWith("--template="));
+  return apple === "scaffold" && !namesTemplate ? ["scaffold", "--template", "expo", ...rest] : [apple, ...rest];
+}
+
 function buildIosSimulatorPlan(
   args: string[],
   globalProjectRoot: string | null = null,
@@ -18687,6 +18739,73 @@ function buildIosSimulatorPlan(
     return iosAction("iOS simulator launchable apps", "listLaunchTargets", {
       deviceUdid: readIosSimulatorDevice(args),
       ...rootArgs(),
+    });
+  }
+  if (sub === "expo" || sub === "expo-preview") {
+    // `daex apple expo [--path apps/mobile] [--expo-go|--build] [--install]`:
+    // the lane's Expo app on its simulator, in Expo Go when it can run there.
+    const expoGo = readFlag(args, ["--expo-go"]);
+    const build = readFlag(args, ["--build", "--dev-build"]);
+    if (expoGo && build) throw new CliUsageError("apple expo: pass --expo-go or --build, not both.");
+    const port = readNumberOption(args, ["--port"]);
+    const minTimeoutMs = longRunningLocalRuntimeActionTimeoutMs("ios_simulator.expoPreview");
+    return {
+      kind: "execute",
+      label: "Expo preview",
+      ...(minTimeoutMs != null ? { minTimeoutMs } : {}),
+      steps: [
+        iosStep("result", "expoPreview", collectGenericObjectArgs(args, {
+          deviceUdid: readIosSimulatorDevice(args),
+          ...rootArgs(),
+          chatSessionId: claimArgs.chatSessionId,
+          // `/` on the wire, as for the starter: a Mac reads `apps\\mobile` as one name.
+          path: (readValue(args, ["--path", "--app-dir"]) ?? firstPositional(args))?.split(path.sep).join("/") ?? null,
+          mode: expoGo ? "expo-go" : build ? "build" : "auto",
+          ...(port != null ? { port } : {}),
+          ...(readFlag(args, ["--install"]) ? { install: true } : {}),
+          ...(readFlag(args, ["--open-drawer", "--drawer"]) ? { openDrawer: true } : {}),
+          ...(readFlag(args, ["--force", "-f"]) ? { force: true } : {}),
+        })),
+      ],
+    };
+  }
+  if (sub === "expo-status") {
+    return iosAction("Expo Metro servers", "expoPreviewStatus");
+  }
+  if (sub === "expo-stop") {
+    // A lane stops its own Metro; `--all` (or a shell outside any lane) stops every one.
+    const all = readFlag(args, ["--all"]);
+    return iosAction("Expo Metro stop", "expoPreviewStop", all ? { all: true } : {});
+  }
+  if (sub === "expo-skills") {
+    // Expo's own agent skills (expo/skills, MIT) into this project's .daex/skills/.
+    const appPath = readValue(args, ["--path", "--app-dir"]);
+    return iosAction("Expo agent skills", "expoSkillsSync", { ...rootArgs(), ...(appPath ? { path: appPath } : {}) });
+  }
+  if (sub === "scaffold" || sub === "starter") {
+    // `daex apple scaffold --template expo|swiftui <dir> [--name "My App"]`:
+    // a bundled offline starter, written in milliseconds with no prompts.
+    const template = requireValue(readValue(args, ["--template", "-t"]), "--template (expo or swiftui)");
+    const name = readValue(args, ["--name"]);
+    const bundleIdPrefix = readValue(args, ["--bundle-id-prefix", "--bundle-prefix"]);
+    const targetDir = requireValue(readValue(args, ["--dir", "--path"]) ?? firstPositional(args), "folder");
+    // Relative to where the command runs, as any shell path is. Inside the
+    // root the service resolves against (the one sent here, else the
+    // workspace), it travels relative to that root, so on another machine
+    // (`--machine`) it lands in that machine's copy, not at this path.
+    const roots = rootArgs();
+    const absoluteTarget = path.resolve(targetDir);
+    // With only a lane sent, its worktree is known here only from the workspace env.
+    const workspaceFromEnv = process.env.ADE_WORKSPACE_ROOT?.trim();
+    const serviceRoot = typeof roots.projectRoot === "string" ? roots.projectRoot : workspaceFromEnv ? path.resolve(workspaceFromEnv) : null;
+    const fromRoot = serviceRoot ? path.relative(serviceRoot, absoluteTarget) : "..";
+    return iosAction("Apple starter", "scaffoldStarter", {
+      ...roots,
+      template,
+      // `/` on the wire: a Mac reads `apps\\my-app` as one folder name.
+      targetDir: !fromRoot.startsWith("..") && !path.isAbsolute(fromRoot) ? fromRoot.split(path.sep).join("/") || "." : absoluteTarget,
+      ...(name ? { name } : {}),
+      ...(bundleIdPrefix ? { bundleIdPrefix } : {}),
     });
   }
   if (sub === "launch" || sub === "open") {
@@ -27645,6 +27764,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     || primary === "simulator"
   )
     return buildIosSimulatorPlan(args, options.projectRoot ?? null);
+  if (primary === "expo") return buildIosSimulatorPlan(expoArgsAsApple(args), options.projectRoot ?? null);
   // `ade desktop` is the ADE desktop-app launcher and stays that way; the Mac
   // Desktop family is `ade mac-desktop`. `ade screen` is the neutral spelling
   // the plan adds for both operating systems, and its verbs are the same ones.
