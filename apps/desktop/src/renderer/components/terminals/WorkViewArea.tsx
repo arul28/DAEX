@@ -1420,7 +1420,7 @@ export function WorkViewArea({
       if (name && lane.laneType !== "primary") laneNameById.set(lane.id, name);
     }
     const map = new Map<string, string>();
-    const iterable = titleSource instanceof Map ? titleSource.values() : titleSource;
+    const iterable = Array.isArray(titleSource) ? titleSource : titleSource.values();
     for (const session of iterable) {
       const label = primarySessionLabel(session);
       if (label && !isGenericSessionTitle(session, label)) {
