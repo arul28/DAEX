@@ -4001,6 +4001,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   An attached video whose own creation time is before the chat's request is
   kept, marked older in the proof drawer, and the command prints a warning.
 `,
+  // `daex expo` is `daex apple` in Expo's words (see expoArgsAsApple).
+  "expo": IOS_SIMULATOR_SUBCOMMAND_HELP.expo!,
   "apple": `${ADE_BANNER}
   Apple Development
 
@@ -4090,6 +4092,13 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple device-cleanup --text           Delete leftover ${BRAND.NAME} devices, release ended lanes
     $ daex apple test --scheme ${BRAND.NAME} --text        xcodebuild test on the lane's device, cache in the lane
     $ daex apple install --device <id> --launch  Build once, install (and start) on an extra device
+
+  Expo and new apps:
+    $ daex apple scaffold --template expo my-app  Offline Expo starter (or swiftui), in milliseconds
+    $ daex apple expo --text                     The lane's Expo app in Expo Go (Fast Refresh), or compiled when it needs native code
+    $ daex apple expo-status --text              Metro servers this lane runs
+    $ daex apple expo-stop --text                Stop this lane's Metro
+    $ daex apple expo-skills --text              Expo's own agent skills into this project's .daex/skills/
 
   Recording:
     $ daex apple record-start --text             Start a manual recording
@@ -18579,6 +18588,38 @@ function readIosSimulatorElementQuery(args: string[]): JsonObject {
   return query;
 }
 
+/**
+ * `daex expo <verb>` is `daex apple <verb>` in Expo's words: `init` writes the
+ * offline Expo starter, `preview` (`start`, `run`) opens the app on the
+ * lane's simulator, `status` and `stop` manage its Metro.
+ */
+function expoArgsAsApple(args: string[]): string[] {
+  const index = args.findIndex((arg) => !arg.startsWith("-"));
+  const verb = index >= 0 ? args[index]! : "preview";
+  const rest = index >= 0 ? [...args.slice(0, index), ...args.slice(index + 1)] : [...args];
+  switch (verb) {
+    case "init":
+    case "create":
+    case "new":
+      return ["scaffold", ...(rest.includes("--template") || rest.includes("-t") ? [] : ["--template", "expo"]), ...rest];
+    case "preview":
+    case "start":
+    case "run":
+    case "open":
+      return ["expo", ...rest];
+    case "status":
+      return ["expo-status", ...rest];
+    case "stop":
+      return ["expo-stop", ...rest];
+    case "skills":
+      return ["expo-skills", ...rest];
+    case "help":
+      return ["help", "expo"];
+    default:
+      throw new CliUsageError(`Unknown expo command '${verb}'. Use init, preview, status, stop or skills (see 'daex expo help').`);
+  }
+}
+
 function buildIosSimulatorPlan(
   args: string[],
   globalProjectRoot: string | null = null,
@@ -18687,6 +18728,62 @@ function buildIosSimulatorPlan(
     return iosAction("iOS simulator launchable apps", "listLaunchTargets", {
       deviceUdid: readIosSimulatorDevice(args),
       ...rootArgs(),
+    });
+  }
+  if (sub === "expo" || sub === "expo-preview") {
+    // `daex apple expo [--path apps/mobile] [--expo-go|--build] [--install]`:
+    // the lane's Expo app on its simulator, in Expo Go when it can run there.
+    const expoGo = readFlag(args, ["--expo-go"]);
+    const build = readFlag(args, ["--build", "--dev-build"]);
+    if (expoGo && build) throw new CliUsageError("apple expo: pass --expo-go or --build, not both.");
+    const port = readNumberOption(args, ["--port"]);
+    const minTimeoutMs = longRunningLocalRuntimeActionTimeoutMs("ios_simulator.expoPreview");
+    return {
+      kind: "execute",
+      label: "Expo preview",
+      ...(minTimeoutMs != null ? { minTimeoutMs } : {}),
+      steps: [
+        iosStep("result", "expoPreview", collectGenericObjectArgs(args, {
+          deviceUdid: readIosSimulatorDevice(args),
+          ...rootArgs(),
+          chatSessionId: claimArgs.chatSessionId,
+          path: readValue(args, ["--path", "--app-dir"]) ?? firstPositional(args),
+          mode: expoGo ? "expo-go" : build ? "build" : "auto",
+          ...(port != null ? { port } : {}),
+          ...(readFlag(args, ["--install"]) ? { install: true } : {}),
+          ...(readFlag(args, ["--open-drawer", "--drawer"]) ? { openDrawer: true } : {}),
+          ...(readFlag(args, ["--force", "-f"]) ? { force: true } : {}),
+        })),
+      ],
+    };
+  }
+  if (sub === "expo-status") {
+    return iosAction("Expo Metro servers", "expoPreviewStatus", laneId ? { laneId } : {});
+  }
+  if (sub === "expo-stop") {
+    // A lane stops its own Metro; `--all` (or a shell outside any lane) stops every one.
+    const all = readFlag(args, ["--all"]);
+    return iosAction("Expo Metro stop", "expoPreviewStop", all ? { all: true } : {});
+  }
+  if (sub === "expo-skills") {
+    // Expo's own agent skills (expo/skills, MIT) into this project's .daex/skills/.
+    const appPath = readValue(args, ["--path", "--app-dir"]);
+    return iosAction("Expo agent skills", "expoSkillsSync", { ...rootArgs(), ...(appPath ? { path: appPath } : {}) });
+  }
+  if (sub === "scaffold" || sub === "starter") {
+    // `daex apple scaffold --template expo|swiftui <dir> [--name "My App"]`:
+    // a bundled offline starter, written in milliseconds with no prompts.
+    const template = requireValue(readValue(args, ["--template", "-t"]), "--template (expo or swiftui)");
+    const name = readValue(args, ["--name"]);
+    const bundleIdPrefix = readValue(args, ["--bundle-id-prefix", "--bundle-prefix"]);
+    const targetDir = requireValue(readValue(args, ["--dir", "--path"]) ?? firstPositional(args), "folder");
+    return iosAction("Apple starter", "scaffoldStarter", {
+      ...rootArgs(),
+      template,
+      // Relative to where the command runs, as any shell path is.
+      targetDir: path.resolve(targetDir),
+      ...(name ? { name } : {}),
+      ...(bundleIdPrefix ? { bundleIdPrefix } : {}),
     });
   }
   if (sub === "launch" || sub === "open") {
@@ -27645,6 +27742,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     || primary === "simulator"
   )
     return buildIosSimulatorPlan(args, options.projectRoot ?? null);
+  if (primary === "expo") return buildIosSimulatorPlan(expoArgsAsApple(args), options.projectRoot ?? null);
   // `ade desktop` is the ADE desktop-app launcher and stays that way; the Mac
   // Desktop family is `ade mac-desktop`. `ade screen` is the neutral spelling
   // the plan adds for both operating systems, and its verbs are the same ones.

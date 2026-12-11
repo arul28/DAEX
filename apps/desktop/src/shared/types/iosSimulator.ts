@@ -213,6 +213,15 @@ export const APPLE_AGENT_ACTIONS = [
   /* Tests, on the lane's own device, with DerivedData in the lane's cache. */
   "runTests",
 
+  /* Expo: the app in Expo Go with Fast Refresh (a compiled build when it has
+     native code Expo Go lacks), its Metro, and the offline starters an agent
+     makes a new Expo or SwiftUI app from. */
+  "expoPreview",
+  "expoPreviewStatus",
+  "expoPreviewStop",
+  "expoSkillsSync",
+  "scaffoldStarter",
+
   /* Video. */
   "startStream",
   "stopStream",
@@ -455,6 +464,12 @@ export type IosSimulatorLaunchArgs = {
    * drawer passes true for its own launches.
    */
   openDrawer?: boolean | null;
+  /**
+   * With `appBundlePath`: skip `simctl install` when the device already has
+   * this exact build (same bundle id, version and build number). Expo Go uses
+   * it so a warm preview starts in seconds.
+   */
+  reuseInstalledBuild?: boolean | null;
 };
 
 export type IosSimulatorCapabilities = {
@@ -500,6 +515,104 @@ export type IosSimulatorLaunchResult = IosSimulatorSession & {
   capabilities: IosSimulatorCapabilities;
   /** Folders whose `project.yml` XcodeGen turned into the Xcode project (or refreshed it) before this build. */
   generatedXcodeProjects?: string[];
+  /** `reuseInstalledBuild`: the device had this exact build, so nothing was installed. */
+  installSkippedSameBuild?: boolean;
+};
+
+/** How `expoPreview` runs the app: in Expo Go, or as its own compiled build. */
+export type AppleExpoPreviewRoute = "expo-go" | "dev-build";
+
+export type AppleExpoPreviewArgs = {
+  laneId?: string | null;
+  chatSessionId?: string | null;
+  projectRoot?: string | null;
+  /** The Expo app's folder, relative to the project (a monorepo's `apps/mobile`). Default: the project, else its one Expo app. */
+  path?: string | null;
+  deviceUdid?: string | null;
+  /** `auto` (default) picks Expo Go unless the app needs native code it lacks; `expo-go` and `build` force one. */
+  mode?: "auto" | "expo-go" | "build" | null;
+  /** Metro's port. Default: the running Metro's, else a free one. */
+  port?: number | null;
+  /** Install the app's dependencies first when `node_modules` is missing. */
+  install?: boolean | null;
+  force?: boolean | null;
+  openDrawer?: boolean | null;
+  agentCaller?: boolean | null;
+};
+
+export type AppleExpoPreviewServer = {
+  laneId: string | null;
+  projectDir: string;
+  port: number;
+  pid: number;
+  /** `http://127.0.0.1:<port>` */
+  url: string;
+  startedAt: string;
+};
+
+export type AppleExpoPreviewResult = {
+  route: AppleExpoPreviewRoute;
+  projectDir: string;
+  sdkMajor: number | null;
+  bundleId: string;
+  deviceUdid: string;
+  deviceName: string | null;
+  appBundlePath: string;
+  /** The device already had this build of the app, so it was not reinstalled. */
+  installSkippedSameBuild: boolean;
+  expoGoVersion: string | null;
+  /** Expo could not be reached and a cached Expo Go was used. */
+  expoGoOffline: boolean;
+  /** Where `--install` ran the package manager, when it did. */
+  dependenciesInstalledIn: string | null;
+  metro: {
+    port: number;
+    pid: number;
+    url: string;
+    /** This Metro was already running for the app; no new one started. */
+    reused: boolean;
+    nodeVersion: string;
+    nodeSource: "daex-managed" | "path";
+  };
+  /** The link opened on the device; null for a debug build that loads from Metro by itself. */
+  openedUrl: string | null;
+  /** iOS asked "Open in …?" and it was accepted; null when no link was opened. */
+  openAlertAccepted: boolean | null;
+  /** Why the route came out as it did, in plain words. */
+  reasons: string[];
+  timingsMs: Record<string, number>;
+};
+
+export type AppleExpoPreviewStopArgs = {
+  /** Stop this lane's Metro servers. Default: every Metro this service started. */
+  laneId?: string | null;
+  /** Every Metro this service started, whatever lane asks. */
+  all?: boolean | null;
+  chatSessionId?: string | null;
+};
+
+export type AppleScaffoldStarterArgs = {
+  /** `expo` (Expo SDK app, TypeScript) or `swiftui` (Xcode project). */
+  template: string;
+  /** The folder to write into: absolute, or relative to the lane's project. Created when missing. */
+  targetDir: string;
+  /** What the person called the app. Default: the folder's name. */
+  name?: string | null;
+  /** Reverse-DNS prefix for the bundle identifier. Default `com.example`. */
+  bundleIdPrefix?: string | null;
+  laneId?: string | null;
+  projectRoot?: string | null;
+};
+
+export type AppleScaffoldStarterResult = {
+  template: string;
+  targetDir: string;
+  displayName: string;
+  bundleIdentifier: string;
+  written: string[];
+  /** Files left as they were because something already existed there. */
+  skipped: string[];
+  elapsedMs: number;
 };
 
 export type IosSimulatorScreenshotArgs = {

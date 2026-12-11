@@ -92,6 +92,11 @@ Renderer components are under `renderer/components/`.
   network; files that already exist are never overwritten (`skipped`).
   `projectTemplateNames.ts` turns one typed name into a display name, slug,
   Swift module name and placeholder bundle ID.
+  New Project in the app always makes a blank project (no starter picker).
+  `createLocalProject` writes the `expo` / `swiftui` starter only for a
+  programmatic caller that names `template`. Agents write one with
+  `daex expo init <dir>` / `daex apple scaffold --template expo|swiftui`
+  (`ios_simulator.scaffoldStarter`).
 - `main/services/onboarding/onboardingService.ts`,
   `onboardingSuggestedConfig.ts`: onboarding status, stack detection, suggested
   config from GitHub Actions.

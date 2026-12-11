@@ -122,6 +122,7 @@ export const BUNDLED_AGENT_SKILL_NAMES = [
   "daex-cloud",
   "daex-computer-use",
   "daex-deeplinks",
+  "daex-expo",
   "daex-harnesses",
   "daex-lanes-git",
   "daex-linear",

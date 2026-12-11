@@ -131,6 +131,13 @@ Use these directly; you do not need `--help` for them. `A="$DAEX_CLI_PATH"`.
 - `tools.helper` (`present`, `path`, `version`) is the check when every device
   call fails at once.
 
+## Expo apps
+
+For an Expo / React Native app, read the **daex-expo** skill:
+`daex expo preview --text` opens it in Expo Go with Fast Refresh (or
+compiles it when it has custom native code), and `daex expo init <dir>`
+makes a new one offline. Do not run `apple launch` on an Expo app on a Mac.
+
 ## "Start the app on a simulator" is one command
 
 ```bash

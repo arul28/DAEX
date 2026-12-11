@@ -1,0 +1,38 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { EXPO_SKILLS_COMMIT, syncExpoProjectSkills } from "./expoProjectSkills";
+
+describe("syncExpoProjectSkills", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("never overwrites or removes a skill folder the project already had under an Expo skill's name", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "daex-expo-skills-"));
+    dirs.push(base);
+    // A cached copy of the pinned commit, so the sync needs no network.
+    const cacheDir = path.join(base, "cache");
+    const cached = path.join(cacheDir, EXPO_SKILLS_COMMIT);
+    for (const name of ["expo-router", "expo-ui"]) {
+      fs.mkdirSync(path.join(cached, name), { recursive: true });
+      fs.writeFileSync(path.join(cached, name, "SKILL.md"), `expo's ${name}\n`);
+    }
+    fs.writeFileSync(path.join(cached, ".complete"), "");
+    const project = path.join(base, "project");
+    const own = path.join(project, ".daex", "skills", "expo-router");
+    fs.mkdirSync(own, { recursive: true });
+    fs.writeFileSync(path.join(own, "SKILL.md"), "the team's own router notes\n");
+
+    const first = await syncExpoProjectSkills(project, { cacheDir });
+    const second = await syncExpoProjectSkills(project, { cacheDir });
+
+    expect(first.skipped).toContain("expo-router");
+    expect(first.installed).toEqual(["expo-ui"]);
+    expect(second.alreadyCurrent).toBe(true);
+    expect(fs.readFileSync(path.join(own, "SKILL.md"), "utf8")).toBe("the team's own router notes\n");
+    expect(fs.readFileSync(path.join(project, ".daex", "skills", "expo-ui", "SKILL.md"), "utf8")).toBe("expo's expo-ui\n");
+  });
+});

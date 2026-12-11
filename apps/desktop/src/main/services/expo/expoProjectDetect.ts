@@ -129,7 +129,7 @@ async function readBundleIdentifier(projectDir: string, reasons: string[]): Prom
  * prebuild` makes it and `.gitignore` ignores it) rather than a committed,
  * hand-edited native project.
  */
-async function isGeneratedNativeDir(projectDir: string, folder: "ios" | "android"): Promise<boolean> {
+export async function isGeneratedNativeDir(projectDir: string, folder: "ios" | "android"): Promise<boolean> {
   const gitignore = await readText(path.join(projectDir, ".gitignore"));
   if (!gitignore) return false;
   return gitignore
