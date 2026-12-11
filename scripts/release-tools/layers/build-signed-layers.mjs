@@ -248,7 +248,11 @@ export async function downloadWithRetry(url, {
         headers: { "user-agent": DOWNLOAD_USER_AGENT, ...headers },
         signal: AbortSignal.timeout(timeoutMs),
       });
-      if (!response.ok) throw new DownloadHttpError(url, response.status);
+      if (!response.ok) {
+        // Release the refused response's connection before the next try.
+        await response.body?.cancel().catch(() => {});
+        throw new DownloadHttpError(url, response.status);
+      }
       return Buffer.from(await response.arrayBuffer());
     } catch (error) {
       lastError = error;
