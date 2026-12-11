@@ -3283,11 +3283,13 @@ function clearUnpairedCloudConnectTimer(): void {
   }
 }
 
-function scheduleUnpairedCloudConnectRetry(): void {
+function scheduleUnpairedCloudConnectRetry(eligibleKeys?: ReadonlySet<string>): void {
   clearUnpairedCloudConnectTimer();
   if (runtime.refCount === 0 || !isDocumentVisible() || unpairedCloudConnectRetries.size === 0) return;
   let earliestAt = Infinity;
-  for (const entry of unpairedCloudConnectRetries.values()) {
+  for (const [flightKey, entry] of unpairedCloudConnectRetries.entries()) {
+    if (eligibleKeys && !eligibleKeys.has(flightKey)) continue;
+    if (backgroundUnpairedCloudConnects.has(flightKey) || declinedUnpairedCloudConnects.has(flightKey)) continue;
     if (entry.nextAtMs < earliestAt) earliestAt = entry.nextAtMs;
   }
   if (!Number.isFinite(earliestAt)) return;
@@ -3351,22 +3353,33 @@ function connectUnpairedRunningCloudLanes(): void {
     connections: runtime.connections,
     projectKey,
   });
+  const eligibleKeys = new Set(keys.map((key) => key.toLowerCase()));
+  // Prune stale retry records for computers that stopped, disappeared, or paired
+  // so expired entries never cause a tight 250ms retry loop while another box backs off.
+  for (const flightKey of unpairedCloudConnectRetries.keys()) {
+    if (!eligibleKeys.has(flightKey)) unpairedCloudConnectRetries.delete(flightKey);
+  }
+  if (eligibleKeys.size === 0) {
+    clearUnpairedCloudConnectTimer();
+    return;
+  }
   for (const machineKey of keys) {
     const flightKey = machineKey.toLowerCase();
     if (backgroundUnpairedCloudConnects.has(flightKey) || declinedUnpairedCloudConnects.has(flightKey)) continue;
     const retry = unpairedCloudConnectRetries.get(flightKey);
     if (retry && Date.now() < retry.nextAtMs) {
-      scheduleUnpairedCloudConnectRetry();
+      scheduleUnpairedCloudConnectRetry(eligibleKeys);
       continue;
     }
     const gen = unpairedCloudConnectGen;
     backgroundUnpairedCloudConnects.add(flightKey);
     const failed = () => {
+      backgroundUnpairedCloudConnects.delete(flightKey);
       if (gen !== unpairedCloudConnectGen) return;
       const failures = (unpairedCloudConnectRetries.get(flightKey)?.failures ?? 0) + 1;
       const waitMs = Math.min(WOKEN_CONNECT_RETRY_MIN_MS * 2 ** (failures - 1), WOKEN_CONNECT_RETRY_MAX_MS);
       unpairedCloudConnectRetries.set(flightKey, { failures, nextAtMs: Date.now() + waitMs });
-      scheduleUnpairedCloudConnectRetry();
+      scheduleUnpairedCloudConnectRetry(eligibleKeys);
     };
     void connect(machineKey, { background: true })
       .then((result) => {
