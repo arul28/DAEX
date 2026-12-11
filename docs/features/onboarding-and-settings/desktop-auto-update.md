@@ -34,7 +34,7 @@ Paths are relative to `apps/desktop/src/` unless they start with `apps/`.
   `cli-impl.cjs`), app-agnostic Ed25519 signed-layer SDK core (production
   Ed25519 SPKI public keys `active-2026-12` + `next-2026-12` baked in with
   `LAYER_BAKED_FLOOR = 0`; dormant/OFF in Wave 2 until Wave 3 CI/Traffic Cop
-  offers signed layers), evidenced pre-window crash referee and
+  offers signed layers; Wave 3 turns them on for macOS below), evidenced pre-window crash referee and
   external fallback payload rescue cache (stored outside the app bundle under
   `~/.ade/rescue/` / `%LOCALAPPDATA%\ADE\rescue\`), unified boot-shim +
   crash-referee ownership, and `effectiveAppVersion()`.
@@ -47,6 +47,12 @@ Paths are relative to `apps/desktop/src/` unless they start with `apps/`.
   `daex:layer-healthy` renderer mount health ping.
 - `trueIdleGate.ts`, `apps/ade-cli/src/services/runtime/brainQuietAutoUpdater.ts`:
   awake true-idle gating and closed-app always-on Brain quiet auto-updates.
+- `apps/desktop/src/main/services/shared/layers/` (`shellCompatFile.ts`,
+  `layerRuntimeConfig.ts`, `zstdPatch.ts`, `layerApplier.ts`),
+  `fastLayerUpdate.ts`, `desktopFastLayerHost.ts`,
+  `renderer/components/app/fastLayerPill.ts`: macOS fast signed-layer
+  updates (Wave 3) — built-in `shell-compat.json`, `zstd` dictionary delta
+  patches, the six local gates, staging, apply paths and the 2-gear pill.
 - `updateTransaction.ts`, `runtimeRestartVerification.ts`: the post-update
   transaction (including `verifyRegisteredDatabasesHealth`).
 - `installOnQuit.ts`, `windowsInstallProgress.ts`, `remoteUpdateInstall.ts`,
@@ -260,6 +266,96 @@ Beta is an update track of the normal install, not a separate app: same
     explicitly set) in-process. Desktop (`localRuntimeConnectionPool.ts` and
     `adeCliService.ts`) resolves active `brain` and `skills` layers through the
     same shared helpers.
+- **macOS fast signed-layer updates (Wave 3)**: a release that changes only
+  JavaScript reaches a Mac as a few MB of signed layers instead of the full
+  app archive. Windows and Linux keep full updates (Windows comes in Wave 4).
+  - **Built-in `shell-compat.json`** (`shellCompatFile.ts`,
+    `layerRuntimeConfig.ts`): the release build stamps `dist/shell-compat.json`
+    into `app.asar` (`schema`, `shellVersion`, `shellNativeHash`, `abiHash`,
+    `schemaFingerprint`, `dbCompat`, `syncProtocol`, `electronVersion`,
+    `modulesAbi`). `bootShimEntry.ts`, the Brain stub, `layer-exec.cjs`, the
+    CLI and every Desktop resolver pass `shellNativeHash` + `abiHash` into
+    layer verification with `requireShellCompatHashes`, so a layer must pin
+    both. A missing, malformed or stale (other `shellVersion`) file refuses
+    every layer and boots the built-in bundle. The Brain also reads the copy
+    in `app.asar.unpacked/dist/` or `Resources/ade-cli/` because plain Node can
+    not read inside `app.asar`.
+  - **Wire contract** (shared with the Traffic Cop and CI layer builder):
+    `GET /updates/manifest?appId&platform&track&currentVersion&shellVersion[&layerId]`
+    answers `{ version, layerOffer }`. `layerOffer` is UNSIGNED: `{ schema: 1,
+    kind: "renderer_only" | "desktop_and_brain" | "brain_only", version, seq,
+    releaseUrl, signatureUrl, layerId?, downloadBytes? }`. The client fetches
+    `layer-release.json` (≤ 256 KB) and its detached `.sig`, verifies the
+    Ed25519 signature over the raw bytes against the baked keys, and trusts
+    only the signed release: `{ schema: 1, appId: "daex", platform: "darwin",
+    kind, version, seq, keyId, shellCompat: { shellNativeHash, abiHash,
+    schemaFingerprint, dbCompat, syncProtocol }, components: { desktop?,
+    brain? }, media? }`. Each component is `{ layerId, tarSha256, tarSize,
+    full: { url, sha256, size }, patches: [{ fromTarSha256, url, sha256, size }] }`;
+    its tar carries its own signed `layer.json` + `layer.json.sig`. `media` is
+    `{ url, sha256, size, tarSha256, tarSize }` (`layer-media-*.tar.zst`).
+    Relative URLs resolve against the release URL; only `https:` (or loopback
+    `http:`) is fetched, with no credentials. `410` for the running version or
+    `layerId` (or a policy `revokedVersions` entry for the running version)
+    quarantines every stored layer with that id or signed version, once: a
+    repeated `410` never walks down `previousGood`. `503` +
+    `x-daex-update-halted` does the same only when the body names a layer or
+    version. `404` means "no layer offer". Gates that only mean "not for this
+    machine now" (`not_newer`, skipped, quarantined, revoked, below the floor)
+    are logged, not reported as fallbacks.
+  - **Six local gates** (`layerApplier.ts`, before any code download; any
+    failure runs the untouched full `electron-updater` path): (1) macOS only;
+    (2) `shellNativeHash` and (3) `abiHash` equal the built-in ones; (4)
+    `schemaFingerprint` and `dbCompat` equal (a database change NEVER applies
+    as a layer); (5) `syncProtocol` ranges overlap and the version is newer
+    than the effective version; (6) `seq` ≥ the anti-downgrade floor and the
+    version/layer is not quarantined, revoked, or in `skippedVersions`.
+  - **Download only what is needed**: the applier keeps the last uncompressed
+    tar per component (`<adeHome>/layers/tar-cache/<component>.tar`, one file
+    each). A matching `patches[]` entry (~1.2 MB Desktop + ~1.5 MB Brain) is
+    rebuilt with `node:zlib` `zstdDecompress(patch, { dictionary: baseTar })`
+    and checked against the signed `tarSha256`; any patch problem falls back
+    to the full component archive. Media is downloaded once into
+    `<adeHome>/layers/media/<tarSha12>/media.tar` and reused. Tar extraction
+    accepts regular files and directories only, refuses symlinks, links,
+    devices, absolute paths, `..`, duplicates, and caps bytes and entries
+    before writing. `LayerStore.stage` then verifies every file against the
+    component's signed `layer.json`. Staging NEVER activates.
+  - **Apply paths** (`autoUpdateService.ts` + `desktopFastLayerHost.ts`): the
+    snapshot carries `updateKind` (`layer_renderer_only` | `layer_fast` |
+    `full`) and `downloadBytes`. `renderer_only` activates the Desktop layer,
+    swaps the `daex-ui://` reader (`__daexBoot.setRendererReader`) and reloads
+    the windows: no quit, no Brain stop, terminals keep running.
+    `desktop_and_brain` persists drafts, the update workspace (windows + SSH
+    tabs) and `pendingInstallUpdate` (`automatic: true` from True Idle),
+    activates Brain then Desktop, restarts the Brain with `launchctl kickstart
+    -k`, and relaunches (`app.relaunch(); app.exit(0)`), about 2–3 s. A
+    `brain_only` layer restarts only the Brain. Install on Quit activates the
+    layers and lets the plain quit finish. A failed apply restores the pending
+    record and uses the full update for the rest of the launch.
+  - **Closed-app Mac Studio** (`brainQuietAutoUpdater.ts`): with the Desktop
+    closed and a same-track compatible offer, the Brain stages both layers,
+    waits for two quiet observations, activates both (Desktop boots its layer
+    on next open) and restarts itself with `kickstart -k`. No `.app` swap. No
+    compatible offer falls back to the full closed-app update.
+  - **2-gear UX**: Gear 1 (True Idle) uses a 5 s cancelable countdown for a
+    fast layer and installs with `automatic: true` (quiet "Updated to" pill).
+    Gear 2 (`fastLayerPill.ts`) labels the pill "Reload to update"
+    (renderer-only), "Apply update (~3 s)", or a dimmed reason ("Waits for 2
+    running chats · terminals restart" with a secondary "Apply anyway", "Save N
+    files first", "Waits for dictation"). Unsaved editors and dictation block
+    every fast apply. The top banner never shows for a fast layer.
+    Settings › General shows one status line when a layer runs, for example
+    `1.2.145-beta.1 · fast update · 3h ago`. No new setting.
+  - **Telemetry**: Sentry release and heartbeat `runningVersion` use the
+    effective version; Sentry tags, PostHog common properties and the machine
+    heartbeat carry `shell_version` / `shellVersion` and `layer_applied` /
+    `layerApplied`. Failure paths capture scrubbed Sentry events with stable
+    fingerprints `["auto_update", step, reason]` for `layer_offer_rejected`,
+    `layer_download_failed`, `layer_patch_fallback`, `layer_verify_failed`,
+    `layer_apply_failed` and `layer_revoked_revert`. PostHog actions:
+    `layer_staged`, `layer_applied`, `layer_fallback_to_full`,
+    `layer_reverted` (`docs/logging.md`).
 - **Pre-window crash referee**: `bootShimEntry.ts` and `desktopCrashReferee.ts`
   coordinate one unified launch marker on boot and mark it healthy once the
   first BrowserWindow renders (`globalThis.__daexBoot.markHealthy()`). After two

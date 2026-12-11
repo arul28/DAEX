@@ -1,0 +1,207 @@
+import fs from "node:fs";
+import path from "node:path";
+
+import type { UpdateInterruptedChat } from "../../../shared/types";
+import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
+import type { Logger } from "../logging/logger";
+import { resolveActiveBrainLayer } from "../shared/layers/activeLayers";
+import type { DaexBootHandle } from "../shared/layers/bootShim";
+import { createLayerStore } from "../shared/layers/layerStore";
+import type { ResolvedLayerRuntime } from "../shared/layers/layerRuntimeConfig";
+import { compareLayerSemver } from "../shared/layers/layerVerifier";
+import type { FastLayerHost } from "./autoUpdateService";
+import {
+  activateStagedFastLayer,
+  captureLayerFailure,
+  checkAndStageFastLayer,
+} from "./fastLayerUpdate";
+
+/**
+ * Electron host for macOS fast signed-layer updates: stages through the shared
+ * client, then applies in the fastest safe way:
+ * - renderer-only: activate + swap the `daex-ui://` reader + reload windows
+ *   (no quit, no Brain stop, terminals keep running);
+ * - Brain layer: activate + `launchctl kickstart -k` (< 1 s);
+ * - Desktop + Brain: the above, then `app.relaunch(); app.exit(0)` so the boot
+ *   shim boots the verified layer (~2–3 s total).
+ */
+export function createDesktopFastLayerHost(deps: {
+  logger: Logger;
+  platform: NodeJS.Platform;
+  shellVersion: string;
+  /** Effective version this process runs now (renderer-only applies raise it in place). */
+  effectiveVersion: () => string;
+  bootHandle: DaexBootHandle | null;
+  layersRootDir: string;
+  layerRuntime: ResolvedLayerRuntime;
+  trafficCopBaseUrl: () => string | null;
+  productAnalyticsService?: Pick<ProductAnalyticsService, "captureInternal">;
+  /** True when a launchd service runs the Brain (packaged app). */
+  brainIsLaunchdService: boolean;
+  /** Saves drafts, flushes storage, persists the update workspace and lists live chats. */
+  prepareRelaunch: (args: { resumeChats: boolean; automatic: boolean }) => Promise<UpdateInterruptedChat[]>;
+  /**
+   * Marks the coming Brain stop as an accepted update (chats continue on the
+   * next start) and opens the pool's update window so it does not "repair"
+   * the restarting service. `clearBrainUpdateStop` undoes it after a failure.
+   */
+  noteBrainUpdateStop: () => void;
+  clearBrainUpdateStop: () => void;
+  /** Reloads every app window ignoring the HTTP cache. */
+  reloadWindows: () => void;
+  /** `reportCleanQuit` + `app.relaunch()` + `app.exit(0)`. */
+  relaunchApp: () => void;
+  /** `launchctl kickstart -k` on the Brain service (< 1 s restart, no ThrottleInterval). */
+  kickstartBrain: () => Promise<{ ok: boolean; error: string | null }>;
+}): FastLayerHost {
+  const captureAnalytics = deps.productAnalyticsService
+    ? (capture: Parameters<ProductAnalyticsService["captureInternal"]>[0]) => deps.productAnalyticsService?.captureInternal(capture)
+    : undefined;
+
+  const activeBrainLayer = (): { layerId: string; version: string } | null => {
+    try {
+      return resolveActiveBrainLayer({
+        layersRootDir: deps.layersRootDir,
+        keySet: deps.layerRuntime.keySet,
+        runtimeEnv: deps.layerRuntime.runtimeEnv,
+      });
+    } catch {
+      return null;
+    }
+  };
+
+  const restartBrain = async (): Promise<{ ok: boolean; reason?: string }> => {
+    deps.noteBrainUpdateStop();
+    const result = await deps.kickstartBrain();
+    if (!result.ok) {
+      deps.clearBrainUpdateStop();
+      deps.logger.warn("autoUpdate.fast_layer_brain_kickstart_failed", { error: result.error ?? null });
+      return { ok: false, reason: "brain_kickstart_failed" };
+    }
+    return { ok: true };
+  };
+
+  // A renderer-only layer applied in place is what the windows show until relaunch.
+  let appliedInPlace: { version: string; layerId: string; appliedAt: number } | null = null;
+
+  return {
+    countdownMs: 5_000,
+    activeLayer: () => {
+      if (appliedInPlace) return { version: appliedInPlace.version, appliedAt: appliedInPlace.appliedAt };
+      const handle = deps.bootHandle;
+      if (!handle || handle.isBuiltin || !handle.layerId) return null;
+      let appliedAt: number | null = null;
+      try {
+        appliedAt = fs.statSync(path.join(handle.store.componentDir, handle.layerId)).mtimeMs;
+      } catch {
+        appliedAt = null;
+      }
+      return { version: handle.effectiveVersion, appliedAt };
+    },
+    checkAndStage: async (ctx) => {
+      const brain = activeBrainLayer();
+      const desktopVersion = deps.effectiveVersion();
+      // A Brain-only release is newer than what runs only if it beats BOTH the
+      // Desktop and the active Brain layer; otherwise it would be offered again.
+      const effectiveVersion = brain && (compareLayerSemver(brain.version, desktopVersion) ?? 0) > 0
+        ? brain.version
+        : desktopVersion;
+      return await checkAndStageFastLayer({
+        surface: "desktop",
+        platform: deps.platform,
+        trafficCopBaseUrl: deps.trafficCopBaseUrl(),
+        auth: ctx.auth,
+        track: ctx.track,
+        effectiveVersion,
+        shellVersion: deps.shellVersion,
+        activeLayerIds: {
+          // The renderer layer swapped in place is what the windows run now.
+          desktop: appliedInPlace?.layerId ?? (deps.bootHandle && !deps.bootHandle.isBuiltin ? deps.bootHandle.layerId : null),
+          brain: brain?.layerId ?? null,
+        },
+        layersRootDir: deps.layersRootDir,
+        layerRuntime: deps.layerRuntime,
+        revokedVersions: ctx.revokedVersions,
+        skippedVersions: ctx.skippedVersions,
+        onProgress: ctx.onProgress,
+        captureAnalytics,
+        logger: deps.logger,
+      });
+    },
+    prepare: (args) => deps.prepareRelaunch(args),
+    apply: async ({ staged, automatic, onQuit }) => {
+      const mode = automatic ? "automatic" : "manual";
+      // A Brain this app owns as a child (no launchd service) has no instant
+      // restart: stopping it ends the pool for this launch. Such machines take
+      // Brain layers through the full update (or on quit), never in place.
+      if (staged.brainLayerId && !deps.brainIsLaunchdService && !onQuit) {
+        captureLayerFailure("layer_apply_failed", "desktop", "brain_not_launchd_service");
+        return { ok: false, reason: "brain_not_launchd_service" };
+      }
+      // Renderer-only: prove the new reader (and the boot handle that serves
+      // it) BEFORE activating, so a refusal leaves the store untouched.
+      let rendererSwap: (() => void) | null = null;
+      if (staged.kind === "renderer_only" && !onQuit) {
+        const handle = deps.bootHandle;
+        if (!handle || !staged.desktopLayerId) {
+          captureLayerFailure("layer_apply_failed", "desktop", "no_boot_handle");
+          return { ok: false, reason: "no_boot_handle" };
+        }
+        const resolved = createLayerStore({ layersRootDir: deps.layersRootDir, component: "desktop" })
+          .resolveLayerById(staged.desktopLayerId, {
+            keySet: deps.layerRuntime.keySet,
+            runtimeEnv: deps.layerRuntime.runtimeEnv,
+            verifyAllFiles: true,
+            rejectUndeclaredFiles: true,
+          });
+        if (resolved.kind !== "layer") {
+          captureLayerFailure("layer_apply_failed", "desktop", resolved.reason);
+          return { ok: false, reason: "renderer_reader_unverified" };
+        }
+        const layerId = staged.desktopLayerId;
+        rendererSwap = () => {
+          handle.setRendererReader(resolved.reader);
+          appliedInPlace = { version: staged.version, layerId, appliedAt: Date.now() };
+        };
+      }
+
+      const activated = activateStagedFastLayer({
+        surface: "desktop",
+        staged,
+        layersRootDir: deps.layersRootDir,
+        layerRuntime: deps.layerRuntime,
+        mode,
+        captureAnalytics,
+      });
+      if (!activated.ok) return { ok: false, reason: activated.reason };
+
+      if (onQuit) {
+        // The app is quitting: the next launch boots the activated layers. A
+        // launchd Brain restarts now so the service never lags behind the app.
+        if (staged.brainLayerId && deps.brainIsLaunchdService) await restartBrain();
+        return { ok: true };
+      }
+      if (rendererSwap) {
+        // Serve the new verified renderer bytes from memory, then reload.
+        rendererSwap();
+        deps.logger.info("autoUpdate.fast_layer_renderer_swapped", { version: staged.version });
+        deps.reloadWindows();
+        return { ok: true };
+      }
+
+      if (staged.brainLayerId) {
+        const restarted = await restartBrain();
+        if (!restarted.ok) {
+          // The Brain layer is active and boots on the next service start; the
+          // apply still counts as done so nothing reverts half-way.
+          captureLayerFailure("layer_apply_failed", "desktop", restarted.reason ?? "brain_restart_failed");
+        }
+      }
+      if (staged.kind === "desktop_and_brain") {
+        deps.logger.info("autoUpdate.fast_layer_relaunch", { version: staged.version });
+        deps.relaunchApp();
+      }
+      return { ok: true };
+    },
+  };
+}

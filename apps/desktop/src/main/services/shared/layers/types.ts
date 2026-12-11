@@ -80,6 +80,11 @@ export type LayerRuntimeEnv = {
   abiHash?: string | null;
   /** Baked-in monotonic sequence floor shipped inside the shell binary. */
   bakedFloor?: number;
+  /**
+   * True when the shell read its built-in `shell-compat.json`: every layer must
+   * then pin both `shellCompat.shellNativeHash` and `shellCompat.abiHash`.
+   */
+  requireShellCompatHashes?: boolean;
 };
 
 export type LayerVerificationFailureReason =

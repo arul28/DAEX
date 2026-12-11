@@ -28,7 +28,7 @@ import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 import {
   resolveActiveSkillsLayerRoot,
   resolveLayersRootDir,
-  resolveLayerSigningConfig,
+  resolveLayerRuntime,
 } from "../shared/layers";
 import { shellAppVersion } from "../updates/effectiveAppVersion";
 import { reportLayerTelemetryToSentry } from "../updates/layerTelemetry";
@@ -128,17 +128,16 @@ function resolveDefaultActiveSkillsRoot(args: CreateAdeCliServiceArgs): string |
     const channel = rawChannel === "alpha" ? "alpha" : null;
     const adeHome = env.ADE_HOME?.trim() || env.DAEX_HOME?.trim() || resolveDefaultAdeHome(channel, os.homedir());
     const layersRootDir = resolveLayersRootDir(adeHome);
-    const signingConfig = resolveLayerSigningConfig({
+    const layerRuntime = resolveLayerRuntime({
       isPackaged: args.isPackaged,
       env,
+      shellVersion: args.shellVersion?.trim() || shellAppVersion("0.0.0"),
+      resourcesDir: args.isPackaged && process.resourcesPath ? process.resourcesPath : null,
     });
     const active = resolveActiveSkillsLayerRoot({
       layersRootDir,
-      keySet: signingConfig.keySet,
-      runtimeEnv: {
-        shellVersion: args.shellVersion?.trim() || shellAppVersion("0.0.0"),
-        bakedFloor: signingConfig.bakedFloor,
-      },
+      keySet: layerRuntime.keySet,
+      runtimeEnv: layerRuntime.runtimeEnv,
       onEvent: reportLayerTelemetryToSentry,
     });
     if (!active) return null;

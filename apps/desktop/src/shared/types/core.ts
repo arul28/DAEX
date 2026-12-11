@@ -527,7 +527,26 @@ export type AutoUpdateSnapshot = {
    * no update feed (dev, Alpha) and on older snapshots.
    */
   latestByTrack?: AutoUpdateLatestByTrack;
+  /**
+   * What the downloading or ready update is: a signed renderer-only layer
+   * (applies with a window reload), a fast layer (Brain + Desktop code, a
+   * ~3 s relaunch), or a full app update. Absent on older snapshots = full.
+   */
+  updateKind?: AutoUpdateKind;
+  /** Bytes this update downloads (a fast layer is a few MB; null when unknown). */
+  downloadBytes?: number | null;
+  /** The signed fast layer this app runs now, for the Settings status line. */
+  activeFastLayer?: { version: string; appliedAt: number | null } | null;
 };
+
+export type AutoUpdateKind = "layer_renderer_only" | "layer_fast" | "full";
+
+/** True for a signed fast layer (renderer-only or fast), false for a full update or none. */
+export function isFastLayerUpdateKind(
+  kind: AutoUpdateKind | null | undefined,
+): kind is Exclude<AutoUpdateKind, "full"> {
+  return kind === "layer_renderer_only" || kind === "layer_fast";
+}
 
 export type AutoUpdateLatestByTrack = { stable: string | null; beta: string | null };
 
@@ -632,6 +651,8 @@ export type UpdateImpact = RuntimeUpdateImpact & {
   busyWithoutDetail?: boolean;
   /** Unsaved Monaco editor buffers open in desktop windows on this machine. */
   unsavedEditors?: number;
+  /** Voice dictation is recording in a desktop window on this machine. */
+  voiceDictationActive?: boolean;
 };
 
 /**

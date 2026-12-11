@@ -2,8 +2,9 @@ import { app } from "electron";
 import path from "node:path";
 
 import {
+  desktopShellCompatCandidates,
+  resolveLayerRuntime,
   resolveLayersRootDir,
-  resolveLayerSigningConfig,
   runBootShim,
   type DaexBootHandle,
 } from "./services/shared/layers";
@@ -58,9 +59,15 @@ export function bootDesktop(options: {
     appName: app.getName(),
     env: process.env,
   });
-  const signingConfig = resolveLayerSigningConfig({
+  // Baked keys + the shell's native/ABI contract (`dist/shell-compat.json`).
+  // Without the contract no layer can prove it was built for this shell, so
+  // layers are refused (null keys) and the built-in boots.
+  const layerRuntime = resolveLayerRuntime({
     isPackaged: app.isPackaged,
     env: process.env,
+    shellVersion,
+    resourcesDir: null,
+    candidatePaths: desktopShellCompatCandidates(options.appDir),
   });
   const allowedNodeModulesPaths = computeLockedNodeModulesPaths(options.appDir);
   const layerExecPath = app.isPackaged && process.resourcesPath
@@ -79,11 +86,8 @@ export function bootDesktop(options: {
   const result = runBootShim({
     component: "desktop",
     layersRootDir: resolveLayersRootDir(adeHome),
-    keySet: signingConfig.keySet,
-    runtimeEnv: {
-      shellVersion,
-      bakedFloor: signingConfig.bakedFloor,
-    },
+    keySet: layerRuntime.keySet,
+    runtimeEnv: layerRuntime.runtimeEnv,
     defaultEntryRelPath: "main.cjs",
     allowedNodeModulesPaths,
     layerExecPath,

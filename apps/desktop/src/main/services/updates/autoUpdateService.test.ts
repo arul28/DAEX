@@ -4519,3 +4519,118 @@ describe("Traffic Cop credential isolation & kill-switch contracts", () => {
 });
 
 
+
+describe("autoUpdateService fast signed layers", () => {
+  const policy = {
+    appId: "daex",
+    userId: "user_1",
+    track: "stable" as const,
+    trackSource: "account" as const,
+    trackUpdatedAt: 1,
+    ring: "founder",
+    halted: false,
+    haltReason: null,
+    halts: { stable: { halted: false, reason: null }, beta: { halted: false, reason: null } },
+    revokedVersions: [],
+    effectiveTargets: {
+      stable: { version: "1.2.150", ring: "founder", source: "ring" as const, halted: false, haltReason: null, revoked: false, revokedReason: null },
+      beta: { version: null, ring: "founder", source: "none" as const, halted: false, haltReason: null, revoked: false, revokedReason: null },
+    },
+  };
+  const staged = {
+    kind: "desktop_and_brain" as const,
+    version: "1.2.150",
+    seq: 42,
+    desktopLayerId: "42-desktop",
+    brainLayerId: "42-brain",
+    downloadBytes: 2_800_000,
+    usedPatch: { desktop: true, brain: true },
+    mediaCacheHit: true,
+  };
+
+  function makeService(fastLayer: NonNullable<Parameters<typeof createAutoUpdateService>[0]["fastLayer"]>) {
+    const updater = Object.assign(new FakeAutoUpdater(), {
+      requestHeaders: null as Record<string, string> | null,
+      downloadUpdate: vi.fn(async () => undefined),
+    });
+    const updateInfo = { version: "1.2.150", files: [{ url: "DAEX-1.2.150-arm64-mac.zip", size: 100 * 1024 * 1024, sha512: "abc" }] };
+    updater.checkForUpdates.mockImplementation(async () => {
+      updater.emit("checking-for-update");
+      updater.emit("update-available", updateInfo);
+      return { updateInfo };
+    });
+    updater.downloadUpdate.mockImplementation(async () => {
+      updater.emit("update-downloaded", updateInfo);
+      return undefined;
+    });
+    const globalStatePath = makeStatePath();
+    const service = createAutoUpdateService({
+      logger: makeLogger(),
+      currentVersion: "1.2.149",
+      globalStatePath,
+      updaterCacheDir: makeUpdaterCacheDir(),
+      getDiskSpace: () => ({ availableBytes: 8 * 1024 * 1024 * 1024, volumePath: "/Volumes/Test" }),
+      autoCheckEnabled: false,
+      readSelectedTrack: () => "stable",
+      writeSelectedTrack: () => undefined,
+      trafficCopBaseUrl: () => "https://account.ade-app.dev",
+      getTrafficCopAuthContext: async () => ({ accessToken: "tok", machineKey: "mk-1" }),
+      fetchTrafficCopPolicyImpl: async () => policy,
+      updater,
+      fastLayer,
+    });
+    return { service, updater, globalStatePath };
+  }
+
+  it("stages a fast layer instead of the full download and relaunches with the pending install recorded", async () => {
+    const apply = vi.fn(async () => ({ ok: true }));
+    const prepare = vi.fn(async () => []);
+    const { service, updater, globalStatePath } = makeService({
+      checkAndStage: async () => ({ kind: "staged", staged }),
+      prepare,
+      apply,
+    });
+
+    await service.checkForUpdates({ userInitiated: true });
+    const ready = service.getSnapshot();
+    expect(ready).toMatchObject({ status: "ready", version: "1.2.150", updateKind: "layer_fast", downloadBytes: 2_800_000 });
+    // The 217 MB electron-updater path never ran.
+    expect(updater.checkForUpdates).not.toHaveBeenCalled();
+    expect(updater.downloadUpdate).not.toHaveBeenCalled();
+
+    await expect(service.quitAndInstall(true)).resolves.toBe(true);
+    expect(prepare).toHaveBeenCalledWith({ resumeChats: true, automatic: false });
+    expect(apply).toHaveBeenCalledWith({ staged, automatic: false });
+    // Written before the relaunch: the next launch lands it and restores the workspace.
+    const state = readGlobalState(globalStatePath);
+    expect(state.pendingInstallUpdate).toMatchObject({ fromVersion: "1.2.149", targetVersion: "1.2.150" });
+    expect(state.restoreUpdateWorkspaceOnLaunch).toBe(true);
+    expect(updater.quitAndInstall).not.toHaveBeenCalled();
+    service.dispose();
+  });
+
+  it("falls back to the untouched full update when the layer is refused or its apply fails", async () => {
+    const refused = makeService({
+      checkAndStage: async () => ({ kind: "fallback", stage: "gate", reason: "db_compat_changed" }),
+      apply: vi.fn(async () => ({ ok: true })),
+    });
+    await refused.service.checkForUpdates({ userInitiated: true });
+    expect(refused.updater.checkForUpdates).toHaveBeenCalledTimes(1);
+    expect(refused.service.getSnapshot()).toMatchObject({ status: "ready", updateKind: "full" });
+    refused.service.dispose();
+
+    const failing = makeService({
+      checkAndStage: async () => ({ kind: "staged", staged }),
+      prepare: async () => [],
+      apply: async () => ({ ok: false, reason: "layer_not_found" }),
+    });
+    await failing.service.checkForUpdates({ userInitiated: true });
+    expect(failing.updater.checkForUpdates).not.toHaveBeenCalled();
+    await expect(failing.service.quitAndInstall(false)).resolves.toBe(false);
+    // The pending install is rolled back, and this launch now uses the full path.
+    expect(readGlobalState(failing.globalStatePath).pendingInstallUpdate).toBeUndefined();
+    await vi.waitFor(() => expect(failing.updater.checkForUpdates).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(failing.service.getSnapshot()).toMatchObject({ status: "ready", updateKind: "full" }));
+    failing.service.dispose();
+  });
+});
