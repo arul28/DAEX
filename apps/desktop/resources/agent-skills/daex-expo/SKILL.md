@@ -72,9 +72,11 @@ uploads Expo Go. Further previews on the same phone reuse that install.
 Use `daex expo status --machine cloud` to see Metro and its tunnel.
 `daex expo stop --machine cloud` closes both. Use
 `daex apple stop --machine cloud` when done with the phone. Metro traffic
-leaves the phone's two-minute idle timer in effect. Use the phone's controls
-while previewing. A phone used only by an agent can also stop shortly after
-its turn ends. Rerun preview if a reconnect changes the phone port.
+leaves the phone's idle stop timer in effect (read live timers and credit rates
+from `daex apple status --text` and `daex cloud status --text`). Use the
+phone's controls while previewing. A phone used only by an agent can also stop
+shortly after its turn ends. Rerun preview if a reconnect changes the phone
+port.
 
 When the project requires custom native code or its own iOS build, preview
 gives the `daex apple launch --machine cloud --configuration Release` command
@@ -122,13 +124,16 @@ Use them for Expo APIs. `daex expo skills --text` updates them.
 
 ## Release to TestFlight or the App Store (no Expo account)
 
-1. Run `npx expo prebuild --platform ios` (Node 22.13 or later) to write `ios/`.
-2. Archive and upload `ios/*.xcworkspace` on a Mac with Xcode: this Mac,
-   or another one with `--machine "<Mac>"`. When this DAEX has `daex asc`
-   (`daex help asc`), use it. Otherwise, use the `asc-xcode-build` and
-   `asc-release-flow` skills.
+- **On a Mac (this Mac, or another Mac with `--machine "<Mac>"`):**
+  1. Run `npx expo prebuild --platform ios` (Node 22.13 or later) to write `ios/`.
+  2. Archive and upload `ios/*.xcworkspace` with Xcode and `daex asc` (see
+     **daex-asc**; when `daex asc` is unavailable, use the `asc-xcode-build`
+     and `asc-release-flow` skills).
+- **With no Mac (paid plan):** run `daex apple release --machine cloud` to
+  archive, sign with the account's App Store Connect key, and upload straight
+  to TestFlight (see **daex-apple**).
 
-EAS Build is not needed for this path.
+EAS Build is not needed for either path.
 
 ## Optional: Expo's hosted services
 

@@ -3,8 +3,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { buildCliPlan, parseCliArgs } from "./cli";
-import { commandStartsComputer, createMachineRemoteConnection } from "./cliMachineTargeting";
+import { buildCliPlan, parseCliArgs, runCli } from "./cli";
+import { commandStartsComputer, createMachineRemoteConnection, extractMachineTargeting } from "./cliMachineTargeting";
 import type { GlobalOptions } from "./cli";
 
 /**
@@ -167,6 +167,173 @@ describe("a --machine command's calls to a sleeping cloud computer", () => {
     } finally {
       vi.useRealTimers();
       connection.close();
+    }
+  });
+});
+
+describe("mobile v2 machine targeting: apple build verbs, link, asc, and expo skills", () => {
+  it.each<[string, string[]]>([
+    ["apple build", ["apple", "build", "--machine", "Mac"]],
+    ["apple release", ["apple", "release", "--machine", "Mac"]],
+    ["apple expo-skills", ["apple", "expo-skills", "--machine", "Mac"]],
+    ["apple scaffold", ["apple", "scaffold", "--template", "swiftui", "MyApp", "--machine", "Mac"]],
+    ["expo init", ["expo", "init", "my-app", "--machine", "Mac"]],
+    ["expo skills", ["expo", "skills", "--machine", "Mac"]],
+    ["expo preview", ["expo", "preview", "--machine", "Mac"]],
+  ])("%s sets machineWorkCopy so code syncs before running remotely", (_label, argv) => {
+    const targeted = extractMachineTargeting(parseCliArgs(argv));
+    expect(targeted.options.machine).toBe("Mac");
+    expect(targeted.options.machineWorkCopy).toEqual({ sync: null, argv: null });
+  });
+
+  it.each<[string, string[], RegExp]>([
+    ["link --all-machines", ["link", "lane", "11111111-1111-4111-8111-111111111111", "--all-machines"], /link mints a link for one machine/i],
+    ["link --machine a,b", ["link", "lane", "11111111-1111-4111-8111-111111111111", "--machine", "Mac,Win"], /link mints a link for one machine/i],
+    ["link --machine cloud", ["link", "lane", "11111111-1111-4111-8111-111111111111", "--machine", "cloud"], /link mints a link for one machine/i],
+    ["asc --all-machines", ["asc", "apps", "list", "--all-machines"], /asc runs on one machine/i],
+    ["asc --machine a,b", ["asc", "apps", "list", "--machine", "Mac,Win"], /asc runs on one machine/i],
+    ["asc --machine cloud", ["asc", "apps", "list", "--machine", "cloud"], /not --machine cloud/i],
+  ])("rejects invalid targeting for %s", (_label, argv, pattern) => {
+    expect(() => extractMachineTargeting(parseCliArgs(argv))).toThrow(pattern);
+  });
+
+  it("preserves asc flags when targeting one machine", () => {
+    const targeted = extractMachineTargeting(parseCliArgs(["asc", "apps", "list", "--output", "json", "--machine", "Mac"]));
+    expect(targeted.options.machine).toBe("Mac");
+    expect(targeted.command).toEqual(["asc", "apps", "list", "--output", "json"]);
+  });
+
+  it("daex link --machine forwards actions to the remote machine and mints its real ownership + envelope", async () => {
+    const laneId = "11111111-1111-4111-8111-111111111111";
+    const forwarded: Array<{ machine: string; name: string; domain?: string; action?: string }> = [];
+    const socketPath = process.platform === "win32"
+      ? `\\\\.\\pipe\\${path.basename(dir)}-link`
+      : path.join(dir, "link.sock");
+    const answer = (method: string, params: Record<string, any>): unknown => {
+      if (method === "ade/initialize") {
+        return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } };
+      }
+      if (method !== "machines.call") return {};
+      const reqParams = params.request?.params ?? {};
+      const name = String(reqParams.name ?? "");
+      const domain = typeof reqParams.arguments?.domain === "string" ? reqParams.arguments.domain : undefined;
+      const action = typeof reqParams.arguments?.action === "string" ? reqParams.arguments.action : undefined;
+      forwarded.push({ machine: String(params.machine), name, ...(domain ? { domain } : {}), ...(action ? { action } : {}) });
+      if (name === "list_lanes") {
+        return {
+          machine: { name: "Mac Studio" },
+          result: {
+            structuredContent: {
+              lanes: [{ id: laneId, laneType: "worktree", branchRef: "refs/heads/feat/remote-branch", baseRef: "refs/heads/main" }],
+            },
+          },
+        };
+      }
+      if (name === "run_ade_action" && domain === "github" && action === "getRemoteStatus") {
+        return {
+          machine: { name: "Mac Studio" },
+          result: { structuredContent: { repo: { owner: "acme", name: "mobile-app" } } },
+        };
+      }
+      if (name === "run_ade_action" && domain === "pr" && action === "listAll") {
+        return {
+          machine: { name: "Mac Studio" },
+          result: { structuredContent: { prs: [] } },
+        };
+      }
+      if (name === "get_link_ownership") {
+        return {
+          machine: { name: "Mac Studio" },
+          result: {
+            structuredContent: {
+              accountMachineKey: "mach-remote-99",
+              projectId: "proj-remote-42",
+            },
+          },
+        };
+      }
+      return { machine: { name: "Mac Studio" }, result: {} };
+    };
+    server = net.createServer((socket) => {
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk;
+        for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
+          const line = buffer.slice(0, index);
+          buffer = buffer.slice(index + 1);
+          if (!line.trim()) continue;
+          const message = JSON.parse(line) as { id?: number; method: string; params?: Record<string, unknown> };
+          if (message.id === undefined) continue;
+          const result = answer(message.method, message.params ?? {});
+          if (!socket.destroyed) socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result })}\n`);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(socketPath, resolve));
+
+    const result = await runCli([
+      "--socket", socketPath,
+      "link", "lane", laneId,
+      "--machine", "Mac Studio",
+      "--machine-project", "proj-remote-42",
+      "--no-clipboard",
+    ]);
+    expect(result.exitCode).toBe(0);
+    const url = new URL(result.output.trim());
+    expect(url.searchParams.get("accountMachineKey")).toBe("mach-remote-99");
+    expect(url.searchParams.get("projectId")).toBe("proj-remote-42");
+    expect(url.searchParams.get("repo")).toBe("acme/mobile-app");
+    expect(url.searchParams.get("branch")).toBe("feat/remote-branch");
+    expect(forwarded.map((entry) => entry.domain ? `${entry.domain}.${entry.action}` : entry.name)).toEqual([
+      "list_lanes",
+      "github.getRemoteStatus",
+      "pr.listAll",
+      "get_link_ownership",
+    ]);
+  });
+
+  it("daex expo skills accepts a positional folder and respects --project-root and cwd outside ADE_WORKSPACE_ROOT", () => {
+    const savedWorkspace = process.env.ADE_WORKSPACE_ROOT;
+    const savedLane = process.env.ADE_LANE_ID;
+    const scratchApp = path.join(dir, "standalone-expo-app");
+    const syntheticLane = path.join(dir, "synthetic-lane");
+    fs.mkdirSync(scratchApp, { recursive: true });
+    fs.mkdirSync(syntheticLane, { recursive: true });
+    try {
+      process.env.ADE_WORKSPACE_ROOT = syntheticLane;
+      delete process.env.ADE_LANE_ID;
+
+      // 1. Positional absolute path outside ADE_WORKSPACE_ROOT becomes projectRoot.
+      const posParsed = parseCliArgs(["expo", "skills", scratchApp]);
+      const posPlan = buildCliPlan(posParsed.command, posParsed.options);
+      expect(posPlan.kind).toBe("execute");
+      const posArgs = posPlan.kind === "execute" ? (posPlan.steps[0]?.params as any)?.arguments?.args : null;
+      expect(posArgs?.projectRoot).toBe(path.resolve(scratchApp));
+
+      // 2. Explicit --project-root + positional relative app folder.
+      const rootParsed = parseCliArgs(["--project-root", dir, "expo", "skills", "standalone-expo-app"]);
+      const rootPlan = buildCliPlan(rootParsed.command, rootParsed.options);
+      expect(rootPlan.kind).toBe("execute");
+      const rootArgs = rootPlan.kind === "execute" ? (rootPlan.steps[0]?.params as any)?.arguments?.args : null;
+      expect(rootArgs?.projectRoot).toBe(path.resolve(dir));
+      expect(rootArgs?.path).toBe("standalone-expo-app");
+
+      // 3. In a --no-code shell whose cwd is outside ADE_WORKSPACE_ROOT, target cwd instead of the synthetic lane root.
+      const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(scratchApp);
+      try {
+        const cwdParsed = parseCliArgs(["expo", "skills"]);
+        const cwdPlan = buildCliPlan(cwdParsed.command, cwdParsed.options);
+        expect(cwdPlan.kind).toBe("execute");
+        const cwdArgs = cwdPlan.kind === "execute" ? (cwdPlan.steps[0]?.params as any)?.arguments?.args : null;
+        expect(cwdArgs?.projectRoot).toBe(path.resolve(scratchApp));
+      } finally {
+        cwdSpy.mockRestore();
+      }
+    } finally {
+      if (savedWorkspace === undefined) delete process.env.ADE_WORKSPACE_ROOT;
+      else process.env.ADE_WORKSPACE_ROOT = savedWorkspace;
+      if (savedLane === undefined) delete process.env.ADE_LANE_ID;
+      else process.env.ADE_LANE_ID = savedLane;
     }
   });
 });

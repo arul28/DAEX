@@ -128,6 +128,10 @@ daex devices use ios@cloud       # this chat's iPhone, then the usual daex apple
 daex apple status --text         # access, the minutes the credits have left, capabilities
 ```
 
-`launch` and `test` build Xcode projects from your checkout there; for Expo,
-React Native or Flutter, `daex apple install --app <Simulator .app>`. It spends
-the account's credits, one a minute (`daex cloud status`). daex-apple has the rest.
+`launch` and `test` build Xcode projects from your checkout there; Expo apps
+use `daex expo preview --machine cloud` (Expo Go + Fast Refresh over tunnel, on
+Free and paid plans) or `daex apple launch --machine cloud --configuration
+Release` when custom native code needs a compiled build; prebuilt Simulator
+`.app` bundles use `daex apple install --app <path>`. Read live credit rates,
+remaining minutes, and idle stop timers from `daex apple status --text` and
+`daex cloud status --text`. **daex-apple** and **daex-expo** have the rest.

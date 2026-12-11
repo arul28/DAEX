@@ -61,7 +61,8 @@ With no phone running, the tunnel starts a capable phone on Free or paid plans.
 If a running phone lacks the ability, use `daex apple stop --machine cloud`
 and rerun the command. The tunnel reconnects while the phone is running.
 Check the status for the current port after a reconnect. HTTP and WebSockets
-both pass through, and both leave the two-minute idle timer in effect.
+both pass through, and both leave the phone's idle stop timer in effect (see
+`daex apple status --text`).
 
 `daex expo preview --machine cloud` sets up this tunnel for Metro and opens
 Expo Go. See **daex-expo** for setup and cleanup.
@@ -74,8 +75,10 @@ Expo Go. See **daex-expo** for setup and cleanup.
   it: Kind A when it can, else Kind B. `daex apple start --needs a,b` picks
   ahead for several. A need no one phone does (`tests` with `perf`) is
   refused: do them on separate phones.
-- **Free plan:** Kind A only. A command that needs Kind B is refused (402)
-  with what a paid plan does and what to try instead (below). Don't retry it.
+- **Free plan:** Kind A (including `tunnel` for `daex expo preview --machine
+  cloud` with Expo Go + Fast Refresh). A command that needs Kind B is refused
+  (402) with what a paid plan does and what to try instead (below). Don't retry
+  it.
 - **Paid plans:** Kind B is there within a monthly allowance; past it a Kind
   B start answers "busy for this account right now".
 - **A running phone never changes.** A command it can't do is refused with
@@ -127,9 +130,11 @@ Expo Go. See **daex-expo** for setup and cleanup.
 ## Limits
 
 - One phone per account, shared by every chat and machine.
-- Credits count from start to stop, idle minutes included; it stops by itself
-  after 2 minutes with no input, about 30 seconds after an agent's turn ends
-  (when no person opened its controls), at 2 hours, or when the credits run out.
+- Credits count from start to stop at the live rate shown in `daex cloud
+  status --text`, idle minutes included; the phone stops by itself after its
+  idle timeout (shown in `daex apple status --text`), shortly after an agent's
+  turn ends (when no person opened its controls), at the session cap, or when
+  the credits run out.
 - `record`: Kind B ends a recording by itself after 3 minutes (sooner, about
   a minute, on a busy screen: about 160 MB); `record stop` then saves what it
   has. Keep takes short.

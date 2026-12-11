@@ -19,6 +19,9 @@
  *      `CURRENT_PROJECT_VERSION`.
  *   7. Destructive schema DDL added to `kvDb.ts` raises `DB_COMPAT_LEVEL` in
  *      `apps/desktop/src/shared/releaseCompat.ts`.
+ *   8. Bundled agent skills under `apps/desktop/resources/agent-skills/` never
+ *      hard-code `cr/min` credit rates or conflicting Cloud iPhone idle-minute
+ *      timers (agents read live values from `daex apple status` / `daex cloud status`).
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -455,6 +458,61 @@ export function checkDestructiveKvDbMigrations(root = DEFAULT_ROOT, { baseRef = 
   return checkDestructiveKvDbMigrationsDiff({ kvDbDiff, releaseCompatBefore, releaseCompatAfter });
 }
 
+const AGENT_SKILLS_REL = "apps/desktop/resources/agent-skills";
+const STALE_SKILL_PATTERNS = [
+  {
+    label: "hard-coded credit rate (cr/min)",
+    re: /\b(?:\d+(?:\.\d+)?\s*)?cr(?:edits?)?\/min\b/i,
+  },
+  {
+    label: "hard-coded Cloud iPhone credit rate",
+    re: /\biphone\s+uses\s+one\s+a\s+minute\b/i,
+  },
+  {
+    label: "hard-coded idle-minute timer",
+    re: /\b(?:two|five|\d+)-minute\s+idle\s+timer\b/i,
+  },
+  {
+    label: "hard-coded Cloud iPhone idle stop timer",
+    re: /\bstops?\s+(?:by\s+itself\s+)?after\s+(?:2|5|two|five)\s+minutes?\s+with\s+no\s+input\b/i,
+  },
+];
+
+/**
+ * Prevents bundled agent skills from hard-coding credit rates (`cr/min`) or
+ * conflicting Cloud iPhone idle-minute timers that drift from live server
+ * config (`daex apple status` / `daex cloud status`).
+ */
+export function checkAgentSkillFreshness(root = DEFAULT_ROOT) {
+  const skillsRoot = path.join(root, AGENT_SKILLS_REL);
+  if (!fs.existsSync(skillsRoot)) return [];
+  const errors = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(abs);
+      } else if (entry.isFile() && entry.name.endsWith(".md")) {
+        const rel = path.relative(root, abs).split(path.sep).join("/");
+        const text = fs.readFileSync(abs, "utf8");
+        const lines = text.split(/\r?\n/);
+        for (let i = 0; i < lines.length; i += 1) {
+          const line = lines[i];
+          for (const { label, re } of STALE_SKILL_PATTERNS) {
+            if (re.test(line)) {
+              errors.push(
+                `${rel}:${i + 1}: ${label} is forbidden in bundled skills; tell agents to read live values from \`daex apple status\` / \`daex cloud status\`.`,
+              );
+            }
+          }
+        }
+      }
+    }
+  };
+  walk(skillsRoot);
+  return errors;
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   return [
     ...checkNoSubAppSelfInstall(root),
@@ -464,6 +522,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkPackagedAdeCliHelp(root),
     ...checkIosMinimumConsistency(root),
     ...checkDestructiveKvDbMigrations(root, { baseRef: options.baseRef ?? null }),
+    ...checkAgentSkillFreshness(root),
   ];
 }
 
