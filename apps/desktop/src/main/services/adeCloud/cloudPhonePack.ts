@@ -19,6 +19,7 @@ import { isPathInside } from "../shared/pathCompare";
 import { isPathEscapeError, resolvePathWithinRoot } from "../shared/utils";
 import { CloudPhoneError, type CloudPhonePacked as Packed } from "./cloudPhoneDriver";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
+import { CLOUD_PHONE_NODE_LOCKFILES } from "../../../../../account-directory/src/cloud/contract";
 
 const UPLOAD_LIMIT_BYTES = 2 * 1024 ** 3;
 /** NoMac's own list of what never goes up (`simulator-use` sync): build output, dependencies, version control, keys. */
@@ -263,9 +264,6 @@ async function packWithMtree(noun: "project" | "app", folder: string, entries: (
   }
 }
 
-/** The JS lockfiles an Expo build installs by (its own folder's, else the upload top's): its `node_modules` cache follows them. */
-const NODE_LOCKFILES = ["bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock", "package-lock.json", "npm-shrinkwrap.json"];
-
 /**
  * Whether `folder` (`""` for the top) holds an Expo app: a `package.json`
  * that goes up and names `expo` among its dependencies. Its `ios/` is then
@@ -278,7 +276,9 @@ function isExpoApp(root: string, files: ReadonlySet<string>, folder: string): bo
   try {
     const parsed = JSON.parse(fs.readFileSync(path.join(root, ...manifest.split("/")), "utf8")) as { dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> } | null;
     return Boolean(parsed?.dependencies?.expo ?? parsed?.devDependencies?.expo);
-  } catch {
+  } catch (error) {
+    // Unread, it builds as an Xcode project: the warning says why an Expo app wasn't taken as one.
+    console.warn(`[cloud_phone] ${manifest} couldn't be read as JSON, so it isn't taken as an Expo app: ${error instanceof Error ? error.message : String(error)}`);
     return false;
   }
 }
@@ -440,23 +440,40 @@ async function packProjectFiles(root: string, project: ProjectFiles): Promise<Pa
   }
 }
 
-/** A `.tar.gz` of those files, made with the system's tar (Windows 10+, macOS and Linux all ship one that reads `--null -T -`). */
-export async function packProject(root: string, requested?: string): Promise<Packed & { count: number; sub: string | undefined; expo: boolean; metal: boolean; lockfiles: string[]; fingerprint: string }> {
+export type PackedProject = Packed & { count: number; sub: string | undefined; expo: boolean; metal: boolean; lockfiles: string[]; fingerprint: string };
+
+/**
+ * The project's files and the folder that builds (`sub`, and whether it is an
+ * Expo app), read before anything is packed: a project that can't build
+ * spends no upload and starts no phone. `pack` makes its `.tar.gz`.
+ */
+export async function planProject(root: string, requested?: string): Promise<{ sub: string | undefined; expo: boolean; pack: () => Promise<PackedProject> }> {
   const project = await projectFiles(root);
-  const { files, stats } = project;
+  const { files } = project;
   if (!files.length) throw new CloudPhoneError("The project has no files to send.", "pack_failed");
-  // Before packing: a project that can't build spends no upload and starts no phone.
   const { sub, expo } = cloudPhoneBuildFolder(files, requested, root);
+  return { sub, expo, pack: () => packPlanned(root, project, sub, expo) };
+}
+
+/** A `.tar.gz` of the project's files, made with the system's tar (Windows 10+, macOS and Linux all ship one that reads `--null -T -`). */
+export async function packProject(root: string, requested?: string): Promise<PackedProject> {
+  return (await planProject(root, requested)).pack();
+}
+
+async function packPlanned(root: string, project: ProjectFiles, sub: string | undefined, expo: boolean): Promise<PackedProject> {
+  const { files, stats } = project;
   const fingerprint = sourceFingerprint(files, stats);
   const packed = await packProjectFiles(root, project);
   // The project's own shaders (a Swift package's show only when it builds: `metalProjects` keeps those).
   const inside = sub ? `${sub.replace(/\\/g, "/").replace(/\/+$/, "").replace(/\/[^/]+\.(xcodeproj|xcworkspace)$/i, "")}/` : "";
   const metal = files.some((file) => file.startsWith(inside) && /\.metal$/i.test(file));
   // Its dependency lockfiles: the build's dependency caches are saved again only when one changes. An Expo app's
-  // first: its packages' (its own, else the top's, as a workspace's app installs) and its `ios/Podfile.lock`.
+  // first: its packages' (in its folder and each folder above, as a workspace's app installs: the build takes the
+  // nearest) and its `ios/Podfile.lock`.
   const listed = new Set(files);
+  const above = inside.split("/").filter(Boolean).map((_, index, parts) => parts.slice(0, parts.length - index).join("/") + "/");
   const expoLocks = expo
-    ? [...NODE_LOCKFILES.map((file) => `${inside}${file}`), ...(inside ? NODE_LOCKFILES : []), `${inside}ios/Podfile.lock`].filter((file) => listed.has(file))
+    ? [...[...above, ""].flatMap((dir) => CLOUD_PHONE_NODE_LOCKFILES.map((file) => `${dir}${file}`)), `${inside}ios/Podfile.lock`].filter((file) => listed.has(file))
     : [];
   const lockfiles = [...new Set([...expoLocks, ...files.filter((file) => file.startsWith(inside) && (/(^|\/)Package\.resolved$/.test(file) || file === `${inside}Podfile.lock`))])].slice(0, 20);
   return { ...packed, count: files.length, sub, expo, metal, lockfiles, fingerprint };
@@ -571,7 +588,7 @@ async function runsAsProgram(file: string): Promise<boolean> {
  * the bundle, kind, and bytes (a file's) or target (a symlink's), in path
  * order. The same app (Expo Go of one SDK, say) has one digest on every
  * machine and after any copy, so a registered build of it is found again
- * (`registerApp`); a change to any file is a new app. Modes are left out: a
+ * (`buildApp`); a change to any file is a new app. Modes are left out: a
  * Windows copy loses them, and what runs is decided by the bytes.
  */
 export async function appDigest(appPath: string): Promise<string> {

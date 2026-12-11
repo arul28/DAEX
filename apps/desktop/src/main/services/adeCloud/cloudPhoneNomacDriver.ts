@@ -606,7 +606,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     },
 
     async install(phone, input) {
-      const placed = await uploadPacked(phone, input.app, "app", "the app");
+      const placed = await uploadPacked(phone, await input.app.pack(), "app", "the app");
       if (!placed.app) throw new CloudPhoneError("The phone did not find a .app in what was uploaded.", "fetch_failed");
       const answer = await tool(phone, "app_control", { action: "install", app: placed.app }, "Installing the app");
       return { answer, bundleId: bundleIdOf(answer.text) };

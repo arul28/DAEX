@@ -145,6 +145,13 @@ export type CloudPhoneRunInput = {
   xcode?: string;
 };
 
+/**
+ * A Simulator `.app` built elsewhere, to install: packed (`pack`) and named by
+ * its contents (`digest`, `appDigest`; null when it can't be read) only when a
+ * driver asks, each at most once.
+ */
+export type CloudPhoneApp = { pack: () => Promise<CloudPhonePacked>; digest: () => Promise<string | null> };
+
 /** A build on build runners for the account, with no phone (`buildOnRunner`). `job` names it for its log. */
 export type CloudPhoneBuilt =
   | { ok: true; version: string; seconds: number; job: string }
@@ -173,8 +180,8 @@ export type CloudPhoneDriver = {
   screenshot(phone: CloudPhoneHeld): Promise<{ bytes: Buffer; link: string }>;
   /** Builds the packed project there and starts it: the app's first screen as text, or the build's errors. */
   run(phone: CloudPhoneHeld, input: CloudPhoneRunInput): Promise<CloudPhoneToolAnswer>;
-  /** Installs a packed Simulator `.app` (the service launches it, `control` `launch`): the answer and the bundle id it names. */
-  install(phone: CloudPhoneHeld, input: { app: CloudPhonePacked; digest?: string }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
+  /** Installs a Simulator `.app` (the service launches it, `control` `launch`): the answer and the bundle id it names. */
+  install(phone: CloudPhoneHeld, input: { app: CloudPhoneApp }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
   /**
    * Apps and the phone: launch, terminate, open_url, location, push,
    * appearance, … A launch's `args` are its launch arguments, one token each
@@ -199,13 +206,13 @@ export type CloudPhoneDriver = {
    */
   buildOnRunner?(account: string | null, input: CloudPhoneRunInput & { prebuilt?: boolean }, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds">;
   /**
-   * A Simulator `.app` built elsewhere as a build with no runner, by its
-   * contents (`digest`, `appDigest`): the same app registered before is used
-   * again with no upload; a new one is packed (`pack`) and uploaded once.
-   * Null when that can't be done here (an older server, a refused upload):
-   * the caller hands the app back through `buildOnRunner` instead.
+   * A Simulator `.app` built elsewhere as a build of the account's, before
+   * any phone (where `buildOnRunner` is): the same app registered before (by
+   * its `digest`) is used again with no upload, a new one goes up once, and
+   * where that can't be done (an older server) a runner hands it back.
+   * `nearlyDone` and `awake` as `buildOnRunner`'s.
    */
-  registerApp?(account: string | null, app: { digest: string; pack: () => Promise<CloudPhonePacked> }, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds" | null>;
+  buildApp?(account: string | null, app: CloudPhoneApp, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds">;
   /** Installs a build `buildOnRunner` made (`seconds` null: one made earlier, used again; `prebuilt`: an app built elsewhere) and, unless `launch` is false, launches it with `env`: the answer and its bundle id. */
   installBuilt?(phone: CloudPhoneHeld, built: { version: string; seconds: number | null }, input: { env?: string; launch: boolean; prebuilt?: boolean }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
   /** A build's log by its job (`CloudPhoneBuilt.job`), for the account. */

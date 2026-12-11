@@ -23,7 +23,7 @@ access, credits and limits; clients only show the answer.
 | `apps/account-directory/src/cloud/credits.ts` | Credit rate (`PHONE_CREDIT_MILLI_PER_MINUTE`) and charging. |
 | `apps/account-directory/src/cloud/contract.ts`, `apps/desktop/src/shared/cloudPhone.ts` | Shared shapes, `CLOUD_PHONE_PROVIDER_ABILITIES`, idle and max-time constants. |
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneService.ts`, `cloudPhonePack.ts` | The brain's `cloud_phone` action domain (holds one phone token in memory); what a build uploads. |
-| `apps/desktop/src/main/services/adeCloud/cloudPhoneDriver.ts`, `cloudPhoneNomacDriver.ts`, `cloudPhoneRevylDriver.ts`, `cloudPhoneScreenText.ts` | One driver per provider; the screen as text. |
+| `apps/desktop/src/main/services/adeCloud/cloudPhoneDriver.ts`, `cloudPhoneNomacDriver.ts`, `cloudPhoneRevylDriver.ts`, `cloudPhoneRevylBuilds.ts`, `cloudPhoneScreenText.ts` | One driver per provider (Revyl's account-scoped builds in their own module); the screen as text. |
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneRun.ts`, `cloudPhoneViewHost.ts` | Run bookkeeping and chat notices; the offscreen window that paints the provider's page for the desktop pane. |
 | `apps/ade-cli/src/cliCloudIphone.ts`, `cliDevices.ts` | `daex apple` verbs as `cloud_phone` actions; the `ios@cloud` device row. |
 | `apps/desktop/src/renderer/components/apple/CloudIphonePanel.tsx`, `useCloudPhoneFrames.ts`, `apps/desktop/src/renderer/state/cloudPhoneLive.ts` | The tools pane, its frames, and the live state the pane and top bar share. |
@@ -330,10 +330,11 @@ credits when that switch is on. Out of credits with extra off, a start answers
   `expo` (`isExpoApp` in `cloudPhonePack.ts`); it stands in for its own
   `ios/`, and a `--path` inside that `ios/` builds the app. `node_modules`,
   `.expo`, `.env*` and key files never go up, so on the runner the step:
-  installs packages by the app's lockfile, else the upload top's (a
-  workspace's app): `bun install --frozen-lockfile`, `pnpm install
-  --frozen-lockfile`, `yarn install --frozen-lockfile` (Berry: `corepack yarn
-  install --immutable`), `npm ci`, else `npm install`; runs `expo prebuild
+  installs packages by the nearest lockfile, from the app's folder up to the
+  upload top (a workspace's app): `bun install --frozen-lockfile`, `pnpm
+  install --frozen-lockfile`, `yarn install --frozen-lockfile` (Berry:
+  `corepack yarn install --immutable`), `npm ci`, else `npm install` (a
+  package manager the image lacks runs through `npx -y`); runs `expo prebuild`
   --platform ios --no-install` only when `ios/` has no `.xcodeproj` (CNG keeps
   `ios/` out of git; a committed `ios/` is never regenerated or cleaned);
   writes `ios/.xcode.env.local` with `NODE_BINARY` (Xcode's bundling phase

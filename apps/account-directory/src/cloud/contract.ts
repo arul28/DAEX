@@ -4990,6 +4990,24 @@ export const CLOUD_PHONE_PROVIDER_BUILD_LACKS: Readonly<Record<CloudPhoneProvide
   nomac: ["expo"],
   revyl: [],
 };
+/** The providers whose builds never meet one of `needs` (`CLOUD_PHONE_PROVIDER_BUILD_LACKS`). */
+export const providersNeverBuilding = (needs: readonly CloudPhoneBuildNeed[]): CloudPhoneProvider[] =>
+  CLOUD_PHONE_PROVIDERS.filter((provider) => needs.some((need) => CLOUD_PHONE_PROVIDER_BUILD_LACKS[provider].includes(need)));
+/**
+ * The JS package managers' lockfiles, in the order an Expo build installs by
+ * the first one found (bun, pnpm, yarn, npm). The brain sends the ones that go
+ * up (`lockfiles` on `build.start`); the build's recipe picks and hashes by them.
+ */
+export const CLOUD_PHONE_NODE_LOCKFILES = ["bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock", "package-lock.json", "npm-shrinkwrap.json"] as const;
+/** The other lockfiles a build's caches follow: Swift packages' and CocoaPods'. */
+export const CLOUD_PHONE_NATIVE_LOCKFILES = ["Package.resolved", "Podfile.lock"] as const;
+/**
+ * The longest one build on build runners runs (Revyl's `timeout_seconds`) and
+ * counts toward a plan's limit there: a cold Expo build (packages, `expo
+ * prebuild`, `pod install`, React Native's compile) or a Metal Toolchain fetch
+ * before a large compile outran 15 minutes. Revyl allows 4 hours.
+ */
+export const CLOUD_PHONE_RUNNER_BUILD_MAX_SECONDS = 1800;
 /** How long a reported missing build tool keeps that provider out of the starts that need it. */
 export const CLOUD_PHONE_BUILD_GAP_MS = 24 * 60 * 60_000;
 

@@ -28,10 +28,10 @@ import {
   CLOUD_PHONE_PROVIDER_DEVICES,
   CLOUD_PHONE_BUILD_GAP_MS,
   CLOUD_PHONE_BUILD_NEED_WORDS,
-  CLOUD_PHONE_PROVIDER_BUILD_LACKS,
   CLOUD_PHONE_PROVIDER_ABILITIES,
   cloudPhoneLacks,
   isCloudPhoneProvider,
+  providersNeverBuilding,
   type CloudPhoneAbility,
   type CloudPhoneBuildNeed,
   type CloudPhoneDevice,
@@ -346,7 +346,7 @@ async function startAlongRoute(
 export async function buildGaps(env: Pick<CloudEnv, "DB">, needs: readonly CloudPhoneBuildNeed[], now: number, ownOnly: string | null = null): Promise<Set<CloudPhoneProvider>> {
   if (!needs.length) return new Set();
   // A need a provider's builds never meet (`expo` on an Xcode-only build) is a gap with no report to read.
-  const always = PROVIDER_ORDER.filter((provider) => needs.some((need) => CLOUD_PHONE_PROVIDER_BUILD_LACKS[provider].includes(need)));
+  const always = providersNeverBuilding(needs);
   const listed = needs.map(() => "?").join(", ");
   const rows = ownOnly
     ? await env.DB.prepare(`select distinct coalesce(provider, 'nomac') as provider from cloud_phones where user_id = ? and build_gap_at > ? and build_gap in (${listed})`)
@@ -364,7 +364,7 @@ export async function buildGaps(env: Pick<CloudEnv, "DB">, needs: readonly Cloud
  */
 export async function recordBuildGap(env: Pick<CloudEnv, "DB">, userId: string, phoneId: string, need: CloudPhoneBuildNeed, now: number): Promise<CloudPhoneProvider | null> {
   // A need some provider never meets is known, never reported: a report could only keep the one that builds it away.
-  if (PROVIDER_ORDER.some((provider) => CLOUD_PHONE_PROVIDER_BUILD_LACKS[provider].includes(need))) return null;
+  if (providersNeverBuilding([need]).length) return null;
   const row = await env.DB.prepare("select provider from cloud_phones where phone_id = ? and user_id = ? and created_at > ?")
     .bind(phoneId, userId, now - BUILD_REPORT_MS).first<{ provider: string | null }>();
   const provider = row ? (isCloudPhoneProvider(row.provider) ? row.provider : "nomac") : null;

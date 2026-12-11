@@ -478,7 +478,8 @@ function chatUseLine(use: unknown): string {
 function toolchainLines(toolchains: unknown, live: boolean): string {
   if (!Array.isArray(toolchains) || !toolchains.length) return "";
   const listed = toolchains.filter(isRecord);
-  const lacksMetal = (toolchain: Record<string, unknown>): boolean => Array.isArray(toolchain.lacks) && toolchain.lacks.includes("metal");
+  const lacksNeed = (toolchain: Record<string, unknown>, need: string): boolean => Array.isArray(toolchain.lacks) && toolchain.lacks.includes(need);
+  const lacksMetal = (toolchain: Record<string, unknown>): boolean => lacksNeed(toolchain, "metal");
   // Where builds go, as the server routes them: the first one, or for Metal shaders the first not found without the toolchain.
   const metalBuilder = live ? 0 : Math.max(0, listed.findIndex((toolchain) => !lacksMetal(toolchain)));
   const lines = listed.map((toolchain, index) => {
@@ -488,7 +489,7 @@ function toolchainLines(toolchains: unknown, live: boolean): string {
       : `builds on the phone itself, with the phone up and counting${index === 0 ? " (so daex apple build can't check a compile without it; daex apple launch builds and runs it there)" : ""}`;
     const lacks = `${lacksMetal(toolchain)
       ? "; found without Apple's Metal Toolchain in the last day (a project with Metal shaders goes to the next one, on a paid plan)"
-      : ""}${Array.isArray(toolchain.lacks) && toolchain.lacks.includes("expo") ? "; builds no Expo apps (an Expo app goes to the next one, on a paid plan)" : ""}`;
+      : ""}${lacksNeed(toolchain, "expo") ? "; builds no Expo apps (an Expo app goes to the next one, on a paid plan)" : ""}`;
     const which = live ? "This cloud iPhone" : index === 0 ? "A new cloud iPhone" : index === metalBuilder ? "If that one is busy, and for Metal shaders" : "If that one is busy";
     return `  ${which}: Xcode ${asString(toolchain.xcode) ?? "?"} (${asString(toolchain.sdk) ?? "?"} SDK), ${where}${lacks}`;
   });
