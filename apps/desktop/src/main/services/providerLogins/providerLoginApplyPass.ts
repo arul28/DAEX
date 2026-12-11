@@ -695,6 +695,10 @@ export function createApplyPass(s: SyncShared) {
         const { owned, accountHash: whose, source: key } = have;
         const loginsHere = () => readBackLogins(provider, have?.pi?.slot ?? null, ctx);
         const leaving = loginsHere().find((login) => loginHashes.includes(loginContentHash(login)));
+        if (!(await s.clearMirroredKeyring(provider, place))) {
+          applyStates.set(place, { state: "failed", key: have.source });
+          continue;
+        }
         try {
           if ((await removeApplied(have)).kept) {
             // The same login, written again: it leaves too. One renewed here a moment ago goes to the account first.
@@ -709,14 +713,6 @@ export function createApplyPass(s: SyncShared) {
           continue;
         }
         if (have.owned) jobs.release(vault, have.source);
-        // Antigravity's CLI mirrors its file token into the OS keyring on
-        // refresh; remove any mirrored keyring item so it does not linger as an
-        // untracked local login after turning this computer off.
-        if (provider === "antigravity" && !deps.cloudComputer) {
-          await deps.signOutOfOwnLogin?.("antigravity").catch((error: unknown) => {
-            deps.logger.warn("provider_login.remove_failed", { provider, place, code: (error as NodeJS.ErrnoException)?.code ?? null });
-          });
-        }
         const meta = metaFor(vault, source);
         if (!source.deleted && meta) jobs.noteOffHere(marks, have.source, { provider, slot: meta.slot, account: meta.account, familyHash: meta.familyHash, contentHash: meta.contentHash });
         else if (leaving) {
@@ -815,12 +811,11 @@ export function createApplyPass(s: SyncShared) {
         }
         continue;
       }
-      if (want.kind === "signin" && provider === "antigravity" && !deps.cloudComputer && have && have.source !== wantSource) {
-        // agy reads the OS keyring before the token file; clear any mirrored
-        // keyring item from the previous account so the switched token takes effect.
-        await deps.signOutOfOwnLogin?.("antigravity").catch((error: unknown) => {
-          deps.logger.warn("provider_login.remove_failed", { provider, place, code: (error as NodeJS.ErrnoException)?.code ?? null });
-        });
+      if (want.kind === "signin" && have) {
+        if (!(await s.clearMirroredKeyring(provider, place))) {
+          applyStates.set(place, { state: "failed", key: want.key });
+          continue;
+        }
       }
       let result: Awaited<ReturnType<typeof applySignIn>>;
       if (want.kind === "key") {

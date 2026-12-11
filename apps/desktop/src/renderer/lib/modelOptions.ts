@@ -92,14 +92,16 @@ function addAvailableModelIdsByPrefix(
   }
 }
 
-const ACP_MODEL_PREFIX_BY_CLI: Partial<Record<string, string>> = {
-  qwen: "qwen/",
-  kimi: "moonshot/",
-  grok: "xai/",
-  copilot: "github-copilot/",
-  devin: "devin/",
-  antigravity: "antigravity/",
-};
+const ACP_MODEL_PREFIXES = [
+  ["qwen", "qwen/"],
+  ["kimi", "moonshot/"],
+  ["grok", "xai/"],
+  ["copilot", "github-copilot/"],
+  ["devin", "devin/"],
+  ["antigravity", "antigravity/"],
+] as const;
+
+const ACP_MODEL_PREFIX_BY_CLI: Partial<Record<string, string>> = Object.fromEntries(ACP_MODEL_PREFIXES);
 
 function hasDynamicLocalModelIdsForProvider(
   provider: string,
@@ -209,10 +211,10 @@ export function deriveConfiguredModelIds(
     addAvailableModelIdsByPrefix(ids, status.availableModelIds, `${normalizedProvider}/`);
   }
 
-  for (const [cli, prefix] of Object.entries(ACP_MODEL_PREFIX_BY_CLI)) {
-    if (!prefix) continue;
-    const available = (status.availableProviders as Record<string, boolean | undefined> | undefined)?.[cli] === true;
-    if (available) addAvailableModelIdsByPrefix(ids, status.availableModelIds, prefix);
+  for (const [cli, prefix] of ACP_MODEL_PREFIXES) {
+    if (status.availableProviders?.[cli] === true) {
+      addAvailableModelIdsByPrefix(ids, status.availableModelIds, prefix);
+    }
   }
 
   if (includeCursor) {

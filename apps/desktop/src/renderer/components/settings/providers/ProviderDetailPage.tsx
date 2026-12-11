@@ -459,6 +459,11 @@ export function ProviderDetailPage({
   const followers = signsOut && where ? where.accounts.find((account) => account.places.some((entry) => entry.own && entry.computer.id === where.computerId))
     ?.places.flatMap((entry) => (entry.own || entry.computer.kind === "cloud" ? [] : [entry.computer.name])) ?? [] : [];
   const stripHeading = `${connected ? "Account" : "Sign in"}${namesSignInMachine ? ` on ${signInMachineWords(isThisMachine, machineName)}` : ""}`;
+  const followersNote = followers.length ? (
+    <span className="ade-pv-signin-note" data-ph-mask="">
+      Switching also updates {followers.length > NAMES_SHOWN ? `${followers.length} other computers` : followers.join(" and ")}
+    </span>
+  ) : null;
   const signInBody = (
     <>
       {SignInList ? <SignInList ctx={ctx} /> : null}
@@ -467,17 +472,9 @@ export function ProviderDetailPage({
           {!ownSignInCard ? (
             <div className="ade-pv-signin-meta">
               <span className="ade-pv-signin-words" data-ph-mask="">{stripHeading}</span>
-              {followers.length ? (
-                <span className="ade-pv-signin-note" data-ph-mask="">
-                  Switching also updates {followers.length > NAMES_SHOWN ? `${followers.length} other computers` : followers.join(" and ")}
-                </span>
-              ) : null}
+              {followersNote}
             </div>
-          ) : followers.length ? (
-            <span className="ade-pv-signin-note" data-ph-mask="">
-              Switching also updates {followers.length > NAMES_SHOWN ? `${followers.length} other computers` : followers.join(" and ")}
-            </span>
-          ) : null}
+          ) : followersNote}
           {AuthActions ? <AuthActions ctx={ctx} /> : null}
           <SignOutHere provider={signsOut} label={descriptor.label} onDone={() => { void refreshStatus({ force: true, silent: true }); askComputers(); }} />
         </div>

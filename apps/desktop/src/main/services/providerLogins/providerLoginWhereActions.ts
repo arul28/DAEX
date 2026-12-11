@@ -26,7 +26,7 @@ import { claudePassVerifiedEmail } from "../claudePass/claudePassUse";
 import { carryRow } from "./providerLoginCarry";
 import { isCodexAccountKey } from "./providerLoginCodexAccounts";
 import type { ProviderOwnSignOut } from "../ai/providerOwnSignOut";
-import { readBackLoginHashes, removeLocalLogins } from "./providerLoginApply";
+import { readBackLoginHashes, removeLocalLogins, restoreLocalLoginFiles, snapshotLocalLoginFiles, type LocalLoginFileBackup } from "./providerLoginApply";
 import { countProviderLoginInUse, notifyProviderLoginPass, notifyProviderLoginsChanged, restartProviderRuntimesWhenIdle } from "./providerLoginHooks";
 import { PROVIDER_LOGIN_VAULT_KIND, carriedFileBytes, parseProviderLoginKey, readProviderLoginPayload, shortHash, type ProviderLoginMachine } from "./providerLoginPayload";
 import type { ProviderLoginStateFile } from "./providerLoginState";
@@ -185,6 +185,9 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       })
       || readBackLoginHashes(provider, localSlot, s.ctx).length > 0
     );
+    let localBackup: LocalLoginFileBackup = [];
+    let removedLocalFiles = false;
+    let clearedLocalKeyring = false;
     if (hasUntrackedLocal) {
       if (!args.replace) {
         return {
@@ -195,22 +198,52 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       }
       const chats = args.evenIfInUse ? 0 : countProviderLoginInUse(provider);
       if (chats) return inUse(provider, chats);
+      // Pre-validate that the target vault copy is readable and not already
+      // expired before touching the computer's untracked local credentials.
+      const targetRow = loginRows(vault).get(key);
+      const targetMeta = targetRow ? metaFor(vault, targetRow) : null;
+      if (!targetRow || !targetMeta) {
+        return failed(`${BRAND.NAME} can't read your account's copy of this ${nameOf(provider)} login. Nothing changed.`);
+      }
+      if (targetMeta.expiresAt != null && targetMeta.expiresAt <= now()) {
+        return { result: "sign_in_there", message: `Your account's copy of this ${nameOf(provider)} login has ended. Sign in on this computer.` };
+      }
+    }
+    // Update the account's `where` scope before removing any untracked local
+    // login so a vault/offline refusal leaves local credentials untouched.
+    const told = await setWhere(vault, keys, { machine: machine.machineKey, on: true });
+    if (told !== "ok") return failed(WHERE_FAILED[told]);
+    const revertWhere = async () => {
+      if (wasOff.length) await setWhere(vault, wasOff, { machine: machine.machineKey, on: false });
+    };
+    const restoreUntrackedLocal = (): boolean => {
+      const filesOk = !removedLocalFiles || (localBackup.length > 0 && restoreLocalLoginFiles(localBackup));
+      return filesOk && !clearedLocalKeyring;
+    };
+    if (hasUntrackedLocal) {
+      const hadOsStore = Boolean(carryRow(provider).osStore?.(s.ctx));
+      localBackup = snapshotLocalLoginFiles(provider, localSlot, s.ctx, now());
       try {
         const remove = () => removeLocalLogins(provider, localSlot, s.ctx, now());
         const files = await (deps.renewer?.withLock ? deps.renewer.withLock(remove) : remove()) ?? "kept";
         if (files === "kept") {
+          await revertWhere();
           return failed(`${STUCK_MESSAGES(nameOf(provider))[provider === "qwen" ? "own_settings" : "in_use"]} Nothing changed.`);
         }
+        removedLocalFiles = files === "removed";
         await deps.signOutOfOwnLogin?.(provider);
+        clearedLocalKeyring = hadOsStore;
       } catch (error) {
         deps.logger.warn("provider_login.sign_out_failed", { provider, code: (error as NodeJS.ErrnoException)?.code ?? null });
-        return failed(`${nameOf(provider)} couldn't sign out its local login on this computer. Nothing changed.`);
+        const restored = restoreUntrackedLocal();
+        await revertWhere();
+        return failed(restored
+          ? `${nameOf(provider)} couldn't sign out its local login on this computer. Nothing changed.`
+          : `${nameOf(provider)} removed its local sign-in file, but couldn't clear its OS keyring login on this computer.`);
       }
       // Refresh local state after clearing the untracked login so apply sees the slot is free.
       await jobs.pass([provider]);
     }
-    const told = await setWhere(vault, keys, { machine: machine.machineKey, on: true });
-    if (told !== "ok") return failed(WHERE_FAILED[told]);
     if (here()) return { result: "done", message: `${nameOf(provider)} is signed in on this computer.` };
     // The marks have one writer at a time: the pass in flight first.
     while (s.inFlight) await s.inFlight.catch(() => undefined);
@@ -226,8 +259,12 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     saveApplied(applied);
     state.codexWanted = state.codexWanted?.filter((entry) => entry !== key);
     saveState(state);
-    if (wasOff.length) await setWhere(vault, wasOff, { machine: machine.machineKey, on: false });
+    await revertWhere();
+    const restored = !hasUntrackedLocal || restoreUntrackedLocal();
     if (why === "expired") return { result: "sign_in_there", message: `Your account's copy of this ${nameOf(provider)} login has ended. Sign in on this computer.` };
+    if (!restored) {
+      return failed(`${BRAND.NAME} couldn't write the ${nameOf(provider)} login on this computer, and the previous local login was removed. Sign in again there.`);
+    }
     return failed(why === "kept_local"
       ? `This computer has ${withArticle(nameOf(provider))} login that isn't in your account. Sign out of it there first. Nothing changed.`
       : `${BRAND.NAME} couldn't write the ${nameOf(provider)} login on this computer. Nothing changed.`);

@@ -37,6 +37,7 @@ import {
 } from "../../../shared/types/config";
 import { getApiCredentialKey } from "./apiKeyStore";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
+import { resolveTrustedWindowsTool } from "../../../../../ade-cli/src/lib/trustedWindowsTools";
 
 /**
  * Credential and routing variables the agent reads. ADE removes all of them
@@ -373,15 +374,19 @@ const WINDOWS_CRED_DELETE_SCRIPT = [
   "",
 ].join("\n");
 
-function deleteWindowsGenericCredential(target: string, env: NodeJS.ProcessEnv): Promise<boolean> {
-  const systemRoot = env.SystemRoot?.trim() || env.SYSTEMROOT?.trim() || "C:\\Windows";
-  const powershell = path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const script = WINDOWS_CRED_DELETE_SCRIPT.replace("__TARGET__", target.replace(/'/g, "''"));
+function deleteWindowsGenericCredential(target: string, platform: NodeJS.Platform): Promise<boolean> {
+  let powershell: string;
+  try {
+    powershell = resolveTrustedWindowsTool("powershell", { platform });
+  } catch {
+    return Promise.resolve(false);
+  }
+  const script = WINDOWS_CRED_DELETE_SCRIPT.replace("__TARGET__", () => target.replace(/'/g, "''"));
   return new Promise((resolve) => {
     const child = execFile(
       powershell,
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"],
-      { timeout: 15_000, windowsHide: true, maxBuffer: 64 * 1024 },
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"],
+      { timeout: 30_000, windowsHide: true, maxBuffer: 64 * 1024 },
       (error) => resolve(!error),
     );
     child.stdin?.on("error", () => undefined);
@@ -400,7 +405,7 @@ export async function removeAntigravityKeyringItem(env: NodeJS.ProcessEnv = proc
     if (platform === "darwin") await run(["delete-generic-password", ...probe.args.slice(1)]);
     else if (platform === "win32") {
       const target = `${ANTIGRAVITY_KEYCHAIN_SERVICE}:${ANTIGRAVITY_KEYRING_USER}`;
-      const deleted = await deleteWindowsGenericCredential(target, env);
+      const deleted = await deleteWindowsGenericCredential(target, platform);
       if (!deleted) {
         // Fallback when PowerShell P/Invoke is blocked: go-keyring writes CRED_TYPE_GENERIC,
         // which cmdkey exposes as `LegacyGeneric:target=<target>`.

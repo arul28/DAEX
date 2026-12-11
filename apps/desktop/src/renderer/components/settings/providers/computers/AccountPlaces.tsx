@@ -14,7 +14,7 @@ import { useSettingsMachines } from "../../machines/settingsMachinesContext";
 import { useProvidersPlace } from "../../SettingsMachineScope";
 import { HintDot } from "../accounts/HintDot";
 import { AccountComputersMenu, CheckMark, picksComputers, signInOnEachWords, SignInOnPicked } from "./AccountComputersMenu";
-import { computerLabel, NAMES_SHOWN, type AccountPlace, type ProviderAccount, type ProviderAccounts, type SignInComputer } from "./computerSignInsModel";
+import { computerLabel, isLocalOnlyAccount, NAMES_SHOWN, type AccountPlace, type ProviderAccount, type ProviderAccounts, type SignInComputer } from "./computerSignInsModel";
 import type { ComputerSignIns } from "./useComputerSignIns";
 import "../../machines/machinesPage.css";
 import "./computerSignIns.css";
@@ -306,8 +306,7 @@ export function AccountRows({ provider, accounts, where, choose = null, children
     <div className="ade-onpc-rest">
       {children}
       {accounts.map((account) => {
-        const localOnly = !account.named && account.keys.length === 0 && account.places.length > 0;
-        const subtitle = localOnly ? (account.places[0]?.note ?? "Not synced to your account") : null;
+        const subtitle = isLocalOnlyAccount(account) ? (account.places[0]?.note ?? "Not synced to your account") : null;
         return (
           <AccountPlaces
             key={account.id}

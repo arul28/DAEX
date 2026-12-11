@@ -37,7 +37,7 @@ import { useAppStore } from "../../state/appStore";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
 import { ProjectSidebarSlot, useHasProjectSidebar } from "./projectSidebar/ProjectSidebarSlot";
-import { lastSettingsRoute, rememberSettingsRoute } from "./projectSidebar/settingsReturnRoute";
+import { lastSettingsRoute, projectRouteKey, rememberSettingsRoute } from "./projectSidebar/settingsReturnRoute";
 import {
   BOUND_MACHINE_ENTRY_IDS,
   STANDALONE_TAB_IDS,
@@ -173,10 +173,7 @@ export function SettingsPage({
   // it reads this binding through the resolver, refreshed here because this is
   // the surface that re-renders when the binding changes.
   const machineBound = useAppStore((state) => state.projectBinding) != null;
-  const activeRouteKey = useAppStore((state) => {
-    if (state.projectBinding?.key) return state.projectBinding.key;
-    return state.project?.rootPath ? `local:${state.project.rootPath}` : null;
-  });
+  const activeRouteKey = useAppStore((state) => projectRouteKey(state.projectBinding?.key, state.project?.rootPath));
   // Installed during render because `isSettingAvailable` is consulted mid-render
   // (nav, search, the palette) and an effect would install it a render too late.
   // The effect exists only to take it back down on unmount, and only if it is
@@ -274,10 +271,12 @@ export function SettingsPage({
   }, [active, isBareSettingsUrl, navigate, rememberedRoute, rememberedTab, section]);
 
   // Remember every Settings page + sub-page while active so leaving Settings
-  // and returning from anywhere lands on the exact same page.
+  // and returning from anywhere lands on the exact same page. Never let bare
+  // `/settings` overwrite an existing remembered route while async tabs (e.g.
+  // DAEX Cloud) or standalone filters are resolving.
   useEffect(() => {
     if (!active || location.pathname !== "/settings") return;
-    if (isBareSettingsUrl && rememberedRoute) return;
+    if (isBareSettingsUrl && (rememberedRoute || lastSettingsRoute(activeRouteKey))) return;
     const route = isBareSettingsUrl
       ? `/settings?tab=${encodeURIComponent(section)}`
       : `${location.pathname}${location.search}${location.hash}`;

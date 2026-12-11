@@ -20,7 +20,7 @@ import { showToast } from "../../../app/toast/toastStore";
 import { checkboxConfirmDialog, confirmDialog } from "../../../ui/dialog";
 import { pinnedProviderInstances } from "../accounts/useProviderInstances";
 import type { AccountsWhere } from "./AccountPlaces";
-import { accountOfInstance, chosenFor, computerLabel, computerWords, signInsOf, signsInOnEach, type ProviderAccount, type SignInComputer } from "./computerSignInsModel";
+import { accountOfInstance, chosenFor, computerLabel, computerWords, isLocalOnlyAccount, signInsOf, signsInOnEach, type ProviderAccount, type SignInComputer } from "./computerSignInsModel";
 
 /** A switched login file follows within a pass or two. */
 const FINISHING_MS = 6_000;
@@ -42,6 +42,13 @@ const chatsWords = (count: number) => (count === 1 ? "1 chat or terminal is" : `
 /** The brain's words are about the computer it runs on. */
 const onComputer = (message: string, computer: SignInComputer) =>
   (computer.kind === "this" ? message : message.replace(/\bthis computer\b/gi, computerLabel(computer)));
+
+function rivalStatus(rival: ProviderAccount | undefined): string | null {
+  if (!rival) return null;
+  if (rival.named) return `Signed in as ${rival.title}`;
+  if (rival.kind === "key") return "Using saved API key";
+  return isLocalOnlyAccount(rival) ? "Local login · click to replace" : "Signed in with another account";
+}
 
 /** Asks the person what the change needs, and makes it. Null: the person said no. */
 export async function answerChange(
@@ -186,13 +193,7 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
         && entry.loginBroken === true
         && accountOfInstance([account], entry, computer.id) === account);
       const rival = !held ? rivalOn(computer) : undefined;
-      const otherStatus = rival
-        ? (rival.named
-            ? `Signed in as ${rival.title}`
-            : rival.kind === "key"
-              ? "Using saved API key"
-              : "Local login · click to replace")
-        : null;
+      const otherStatus = rivalStatus(rival);
       return row(held, place?.how ?? (brokenHere ? "Needs a new sign-in" : otherStatus ?? "Not signed in"));
     }
     const away = computer.online ? "Can't be reached now" : "Offline";

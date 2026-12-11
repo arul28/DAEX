@@ -25,6 +25,12 @@ function routePathname(route: string): string {
   return route.split(/[?#]/, 1)[0] ?? "";
 }
 
+/** Canonical route-memory key for a project surface (`bindingKey`, else `local:<rootPath>`). */
+export function projectRouteKey(bindingKey: string | null | undefined, projectRoot: string | null | undefined): string | null {
+  if (bindingKey) return bindingKey;
+  return projectRoot ? `local:${projectRoot}` : null;
+}
+
 export function isSettingsRoute(route: string): boolean {
   const pathname = routePathname(route);
   return pathname === "/settings" || pathname.startsWith("/settings/");
@@ -32,8 +38,8 @@ export function isSettingsRoute(route: string): boolean {
 
 /**
  * Normalizes a Settings route for memory: strips one-shot action query params
- * (`add`, `renew`) and drops `#hash` when `?tab=` is present so returning does
- * not re-trigger modals or flash an old anchor. Returns null for bare
+ * (`add`, `renew`, `invite`) while preserving sub-page hashes (e.g.
+ * `#github-connection`, `#ai-provider-antigravity`). Returns null for bare
  * `/settings` with no tab or sub-page so it never clobbers a remembered page.
  */
 export function normalizeRememberedSettingsRoute(route: string): string | null {
@@ -42,7 +48,7 @@ export function normalizeRememberedSettingsRoute(route: string): string | null {
     const url = new URL(route, "http://settings.invalid");
     for (const key of ONE_SHOT_SETTINGS_PARAMS) url.searchParams.delete(key);
     const search = url.searchParams.toString();
-    const hash = url.searchParams.has("tab") ? "" : url.hash;
+    const hash = url.hash;
     if (!search && !hash) return null;
     return `${url.pathname}${search ? `?${search}` : ""}${hash}`;
   } catch {

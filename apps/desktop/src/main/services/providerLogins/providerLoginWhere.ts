@@ -254,6 +254,10 @@ export function createWhere(s: SyncShared) {
       stuck.set(memo.key, "own_settings");
       return "waiting";
     }
+    if (!(await s.clearMirroredKeyring(provider))) {
+      stuck.set(memo.key, "in_use");
+      return "waiting";
+    }
     const remove = () => removeWholeLogin(entry);
     let kept = 1;
     try {
@@ -267,14 +271,6 @@ export function createWhere(s: SyncShared) {
       return "waiting";
     }
     stuck.delete(memo.key);
-    // Antigravity's CLI mirrors its file token into the OS keyring; remove any
-    // mirrored keyring item alongside the token file so it does not linger as
-    // an untracked local login after turning this computer off.
-    if (provider === "antigravity" && !deps.cloudComputer) {
-      await deps.signOutOfOwnLogin?.("antigravity").catch((error: unknown) => {
-        deps.logger.warn("provider_login.remove_failed", { provider, code: (error as NodeJS.ErrnoException)?.code ?? null });
-      });
-    }
     noteOffHere(state, memo.key, { provider, slot: memo.slot, account: memo.account, familyHash: memo.familyHash, contentHash: memo.contentHash });
     if (own && !own.deleted) release(vault, memo.key);
     delete state.pushed[memo.key];

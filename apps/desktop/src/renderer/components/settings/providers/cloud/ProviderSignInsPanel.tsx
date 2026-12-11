@@ -129,10 +129,12 @@ export function ProviderSignInsPanel({
   // A sign-in the account has no copy of.
   const uncopied = hereNow.filter((entry) => !cards.some((card) => heldAs(card) === entry));
   const cloudComputer = status?.thisComputer.cloudComputer === true;
-  // Show the Keychain copy prompt only when Antigravity actually has an
-  // uncopied OS-keyring login (`os_store`). Once captured from the token file
-  // or already copied, showing "To use it on DAEX Cloud..." is misleading.
-  const keychain = carried && provider === "antigravity" && row?.local.state === "os_store"
+  // Show the Keychain footer when Antigravity holds an uncopied OS-keyring
+  // login (`os_store`) OR was previously copied from the keyring (`allowedAt`
+  // set, keeping "Copy again" available to resync a newer keyring-only login).
+  // Hide it for file-store / synced logins that never used the OS keyring.
+  const keychain = carried && provider === "antigravity"
+    && (row?.local.state === "os_store" || row?.keychain?.allowedAt != null)
     ? row.keychain ?? null
     : null;
   // This computer's copy in the account can't be read here (another key wrote it, or a newer DAEX):
@@ -196,6 +198,20 @@ export function ProviderSignInsPanel({
     const pick = choose && accountHere && picksComputers(provider, accountHere) ? { ...choose, account: accountHere } : null;
     // Its list of computers has "Sign out everywhere", which takes the saved copy too.
     const endsInList = pick != null && provider !== "copilot" && status != null && status.thisComputer.capture !== "off";
+    const removeCopy = (copy: SignInCardModel) => {
+      void confirmRemoveSignIn({
+        keys: copy.keys,
+        name: copy.named ? copy.name : null,
+        providerLabel,
+        origin: copy.origin,
+        originIsThisComputer: fromThis(copy),
+        savedAt: copy.savedAt,
+        inUse: copy.inUse,
+        pin: accountPin,
+        hold,
+        runWrite,
+      });
+    };
     return (
       <AccountPlaces
         key={card.key}
@@ -233,21 +249,7 @@ export function ProviderSignInsPanel({
                 className="ade-onpc-remove"
                 disabled={card.keys.some((key) => busy.has(`remove:${key}`))}
                 aria-label={`Remove ${title} from ${BRAND.NAME} account`}
-                onClick={() => {
-                  const copy = copies[0]!;
-                  void confirmRemoveSignIn({
-                    keys: copy.keys,
-                    name: copy.named ? copy.name : null,
-                    providerLabel,
-                    origin: copy.origin,
-                    originIsThisComputer: fromThis(copy),
-                    savedAt: copy.savedAt,
-                    inUse: copy.inUse,
-                    pin: accountPin,
-                    hold,
-                    runWrite,
-                  });
-                }}
+                onClick={() => removeCopy(copies[0]!)}
               >
                 Remove
               </button>
@@ -261,20 +263,7 @@ export function ProviderSignInsPanel({
                     ? `Remove the copy from ${fromThis(copy) ? "this computer" : copy.origin}${copy.savedAt ? ` (${copy.savedAt})` : ""}`
                     : `Remove from ${BRAND.NAME} account`,
                   danger: true,
-                  onSelect: () => {
-                    void confirmRemoveSignIn({
-                      keys: copy.keys,
-                      name: copy.named ? copy.name : null,
-                      providerLabel,
-                      origin: copy.origin,
-                      originIsThisComputer: fromThis(copy),
-                      savedAt: copy.savedAt,
-                      inUse: copy.inUse,
-                      pin: accountPin,
-                      hold,
-                      runWrite,
-                    });
-                  },
+                  onSelect: () => removeCopy(copy),
                 }))}
               />
             )}
