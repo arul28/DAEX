@@ -120,4 +120,192 @@ final class ProviderAccountsMachineTests: XCTestCase {
     XCTAssertEqual(Array(order.suffix(2)), ["providerAccounts.setSettings", "providerAccounts.setDefault"])
     XCTAssertEqual(store.settings?.smartBalance, false)
   }
+
+  /// Programmable host for sign-in lifecycle tests (backgrounding into Safari,
+  /// transient socket teardown/reconnect, and permanent host refusals).
+  private final class SignInTestHost: ProviderAccountsHost {
+    var supportsProviderAccounts: Bool { true }
+    var canChangeProviderAccounts: Bool { providerAccountsConnected }
+    var providerAccountsConnected = true
+    var handler: (String, [String: Any]) throws -> Any
+    private(set) var calls: [(action: String, args: [String: Any])] = []
+
+    init(handler: @escaping (String, [String: Any]) throws -> Any) {
+      self.handler = handler
+    }
+
+    func runProviderAccountsCommand(_ action: String, args: [String: Any]) async throws -> Any {
+      calls.append((action, args))
+      return try handler(action, args)
+    }
+  }
+
+  func testTransientSignInTransportErrorClassification() {
+    let notConnected = NSError(domain: "ADE", code: 15, userInfo: [
+      NSLocalizedDescriptionKey: "windows is not connected right now.",
+      "ADEErrorCode": "not_connected",
+    ])
+    let unsupported = NSError(domain: "ADE", code: 15, userInfo: [
+      NSLocalizedDescriptionKey: "windows cannot do this from the phone yet.",
+      "ADEErrorCode": "unsupported_action",
+    ])
+    let unpaired = NSError(domain: "ADE", code: 14, userInfo: [
+      NSLocalizedDescriptionKey: "That machine is not paired with this phone any more.",
+      "ADEErrorCode": "unpaired",
+    ])
+    let retired = NSError(domain: "ADE", code: 26, userInfo: [NSLocalizedDescriptionKey: "Socket retired"])
+    let timeout = NSError(domain: "ADE", code: 23, userInfo: [NSLocalizedDescriptionKey: "Timed out"])
+    let hostUnavailable = NSError(domain: "ADE", code: 17, userInfo: [
+      NSLocalizedDescriptionKey: "Restarting",
+      "ADEErrorCode": "host_unavailable",
+    ])
+    let hostRefusal = NSError(domain: "ADE", code: 17, userInfo: [
+      NSLocalizedDescriptionKey: "That sign-in is no longer running.",
+      "ADEErrorCode": "command_failed",
+    ])
+    let urlLost = NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost)
+
+    XCTAssertTrue(isTransientSignInTransportError(notConnected))
+    XCTAssertTrue(isTransientSignInTransportError(retired))
+    XCTAssertTrue(isTransientSignInTransportError(timeout))
+    XCTAssertTrue(isTransientSignInTransportError(hostUnavailable))
+    XCTAssertTrue(isTransientSignInTransportError(urlLost))
+    XCTAssertTrue(isTransientSignInTransportError(QueuedRemoteCommandError(action: "ai.antigravitySignInStatus")))
+    XCTAssertTrue(isTransientSignInTransportError(CancellationError()))
+
+    // Pre-dispatch errors never executed on the host; post-dispatch timeouts/teardowns may have.
+    XCTAssertTrue(isPreDispatchSignInTransportError(notConnected))
+    XCTAssertTrue(isPreDispatchSignInTransportError(hostUnavailable))
+    XCTAssertTrue(isPreDispatchSignInTransportError(QueuedRemoteCommandError(action: "ai.antigravitySignInComplete")))
+    XCTAssertFalse(isPreDispatchSignInTransportError(retired))
+    XCTAssertFalse(isPreDispatchSignInTransportError(timeout))
+    XCTAssertFalse(isPreDispatchSignInTransportError(urlLost))
+
+    XCTAssertFalse(isTransientSignInTransportError(unsupported))
+    XCTAssertFalse(isTransientSignInTransportError(unpaired))
+    XCTAssertFalse(isTransientSignInTransportError(hostRefusal))
+  }
+
+  func testWorkProviderSignInSurvivesSafariSwitchDisconnectAndSubmitReconnect() async {
+    let waitingState: [String: Any] = [
+      "flowId": "flow-1",
+      "phase": "waiting",
+      "authorizationUrl": "https://accounts.google.com/o/oauth2/auth?state=1",
+      "acceptsCallbackUrl": true,
+    ]
+    let succeededState: [String: Any] = [
+      "flowId": "flow-1",
+      "phase": "succeeded",
+      "acceptsCallbackUrl": false,
+    ]
+
+    var statusAttempts = 0
+    var completeAttempts = 0
+    var onRecoveredPoll: (() -> Void)?
+    let host = SignInTestHost { action, _ in
+      switch action {
+      case "ai.antigravitySignInStart":
+        return waitingState
+      case "ai.antigravitySignInStatus":
+        statusAttempts += 1
+        if statusAttempts == 1 {
+          throw NSError(domain: "ADE", code: 15, userInfo: [
+            NSLocalizedDescriptionKey: "windows is not connected right now.",
+            "ADEErrorCode": "not_connected",
+          ])
+        }
+        if statusAttempts == 2 {
+          throw NSError(domain: "ADE", code: 26, userInfo: [NSLocalizedDescriptionKey: "Socket retired"])
+        }
+        onRecoveredPoll?()
+        onRecoveredPoll = nil
+        return waitingState
+      case "ai.antigravitySignInComplete":
+        completeAttempts += 1
+        if completeAttempts == 1 {
+          throw NSError(domain: "ADE", code: 14, userInfo: [
+            NSLocalizedDescriptionKey: "Can't reach windows right now.",
+            "ADEErrorCode": "not_connected",
+          ])
+        }
+        return succeededState
+      default:
+        return [:]
+      }
+    }
+
+    var openedURLs: [URL] = []
+    let controller = WorkProviderSignInController(
+      provider: "antigravity",
+      host: host,
+      instanceId: nil,
+      pollIntervalNanoseconds: 0,
+      reconnectPollIntervalNanoseconds: 0,
+      startRetryWaitsNanoseconds: [0, 0],
+      submitRetryWaitsNanoseconds: [0, 0, 0],
+      openURLHandler: { openedURLs.append($0) }
+    )
+
+    // Start while background-safe: pause immediately after start to verify
+    // scene backgrounding stops polling cleanly.
+    controller.setSceneActive(false)
+    await controller.start()
+    XCTAssertEqual(controller.phase, .waiting)
+    XCTAssertTrue(controller.awaitingCode)
+    XCTAssertEqual(openedURLs.count, 1)
+
+    host.providerAccountsConnected = false
+    let callsWhileBackgrounded = host.calls.count
+    await Task.yield()
+    XCTAssertEqual(host.calls.count, callsWhileBackgrounded)
+
+    // Return to foreground: poll resumes, survives ADE 15 + ADE 26, and stays waiting.
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      onRecoveredPoll = { continuation.resume() }
+      host.providerAccountsConnected = true
+      controller.setSceneActive(true)
+    }
+    await Task.yield()
+    XCTAssertGreaterThanOrEqual(statusAttempts, 3)
+    XCTAssertEqual(controller.phase, .waiting)
+    XCTAssertTrue(controller.awaitingCode)
+    XCTAssertFalse(controller.reconnecting)
+
+    // Submitting a pasted code during a reconnect blip retries and completes.
+    await controller.submit(code: "4/0A-google-auth-code")
+    XCTAssertEqual(completeAttempts, 2)
+    XCTAssertEqual(controller.phase, .done)
+    XCTAssertFalse(controller.reconnecting)
+
+    // A genuine host application refusal ends the flow instead of spinning forever.
+    var onRefusalSent: (() -> Void)?
+    let failingHost = SignInTestHost { action, _ in
+      if action == "ai.antigravitySignInStart" { return waitingState }
+      onRefusalSent?()
+      onRefusalSent = nil
+      throw NSError(domain: "ADE", code: 17, userInfo: [
+        NSLocalizedDescriptionKey: "That sign-in is no longer running.",
+        "ADEErrorCode": "command_failed",
+      ])
+    }
+    let failingController = WorkProviderSignInController(
+      provider: "antigravity",
+      host: failingHost,
+      instanceId: nil,
+      pollIntervalNanoseconds: 0,
+      reconnectPollIntervalNanoseconds: 0,
+      startRetryWaitsNanoseconds: [0],
+      submitRetryWaitsNanoseconds: [0],
+      openURLHandler: { _ in }
+    )
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      onRefusalSent = { continuation.resume() }
+      Task { @MainActor in await failingController.start() }
+    }
+    for _ in 0..<20 where failingController.phase != .failed {
+      await Task.yield()
+    }
+    XCTAssertEqual(failingController.phase, .failed)
+    XCTAssertEqual(failingController.message, "That sign-in is no longer running.")
+  }
 }

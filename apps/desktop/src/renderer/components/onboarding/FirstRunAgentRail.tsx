@@ -23,6 +23,7 @@ import { isAgentCliLoginProvider, isAntigravitySignInRunning, type AgentCliLogin
 import { checkProviderSignIn } from "../../lib/providerSignInCheck";
 import { useSettingsMachineScope } from "../settings/SettingsMachineScope";
 import { AntigravitySignInSheetView, CursorSignInSheetView, type CursorSignInOutcome } from "../settings/providers/ProviderSignInSheet";
+import { retryTransientSignInCall, useSignInPoll } from "../settings/providers/signInTransport";
 import { useAccountSignInSheet } from "../settings/providers/AccountSignInSheet";
 import { useAgentCliSignInSheet } from "../settings/providers/CliSignInSheet";
 import { ProviderLogo } from "../shared/ProviderLogos";
@@ -629,13 +630,21 @@ function AntigravityRailItem(props: RailItemProps) {
   const provider = tile.agent.id;
   const pinRef = useRef(pin);
   pinRef.current = pin;
-  const pinKey = pin?.key ?? null;
   const [state, setState] = useState<AntigravitySignInState | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const opened = useRef<string | null>(null);
   const finished = useRef<string | null>(null);
+  const aliveRef = useRef(true);
+  const activeFlowIdRef = useRef<string | null>(null);
+  activeFlowIdRef.current = state?.flowId ?? null;
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
   const supported = typeof window.ade?.ai?.antigravitySignInStart === "function";
   const running = isAntigravitySignInRunning(state);
 
@@ -652,15 +661,24 @@ function AntigravityRailItem(props: RailItemProps) {
     }
   }, [afterSignIn, provider]);
 
-  useEffect(() => {
-    if (!running) return undefined;
-    const read = window.ade?.ai?.antigravitySignInStatus;
-    if (!read) return undefined;
-    const timer = window.setInterval(() => {
-      void read(pinRef.current).then(apply).catch(() => undefined);
-    }, ANTIGRAVITY_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [apply, pinKey, running]);
+  useSignInPoll({
+    active: running && Boolean(window.ade?.ai?.antigravitySignInStatus),
+    intervalMs: ANTIGRAVITY_POLL_MS,
+    onError: (err) => {
+      if (!aliveRef.current) return;
+      const message = plainErrorText(err, `${BRAND.NAME} lost track of the sign-in.`);
+      setError(message);
+      setState((current) => (current ? { ...current, phase: "failed", message } : null));
+    },
+    poll: async () => {
+      const read = window.ade?.ai?.antigravitySignInStatus;
+      if (!read) return;
+      const next = await read(pinRef.current);
+      if (!aliveRef.current) return;
+      if (!next) return false;
+      apply(next);
+    },
+  });
 
   const start = useCallback(() => {
     const begin = window.ade?.ai?.antigravitySignInStart;
@@ -684,10 +702,21 @@ function AntigravityRailItem(props: RailItemProps) {
     if (!flowId || !send) return;
     setSubmitting(true);
     setError(null);
-    void send({ flowId, callbackUrl: address }, pinRef.current)
-      .then(apply)
-      .catch((err: unknown) => setError(plainErrorText(err, `${BRAND.NAME} couldn't finish the sign-in.`)))
-      .finally(() => setSubmitting(false));
+    void retryTransientSignInCall(
+      () => send({ flowId, callbackUrl: address }, pinRef.current),
+      { isCancelled: () => !aliveRef.current || activeFlowIdRef.current !== flowId },
+    )
+      .then((next) => {
+        if (aliveRef.current && activeFlowIdRef.current === flowId) apply(next);
+      })
+      .catch((err: unknown) => {
+        if (aliveRef.current && activeFlowIdRef.current === flowId) {
+          setError(plainErrorText(err, `${BRAND.NAME} couldn't finish the sign-in.`));
+        }
+      })
+      .finally(() => {
+        if (aliveRef.current) setSubmitting(false);
+      });
   }, [apply, state?.flowId]);
 
   // Closing the sheet mid-flow stops the sign-in on the card's machine.

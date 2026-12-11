@@ -22,6 +22,7 @@ import { integrationBrand, integrationThemeVars } from "../settings/integrations
 import { AppleIdSignInFlow, type ManualP8Prefill } from "../settings/integrations/AppleIdSignInFlow";
 import { AppStoreConnectP8Form } from "../settings/integrations/AppStoreConnectP8Form";
 import { SolidLogo } from "../settings/providers/ProviderHero";
+import { useSignInPoll } from "../settings/providers/signInTransport";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { chatSettingsMachineId } from "./chatDeeplinks";
 import { CardBannerButtons, CardError, CardFieldInput, CardHeading, CardReceipt, cardEscapeHandler } from "./composerCardParts";
@@ -103,45 +104,49 @@ function useLinearOAuth(onSignedIn: () => void): {
   const cancel = useCallback(() => setState({ phase: "idle" }), []);
 
   const sessionId = state.phase === "waiting" ? state.sessionId : null;
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
+  const sessionIdRef = useRef<string | null>(null);
+  sessionIdRef.current = sessionId;
+  const aliveRef = useRef(true);
   useEffect(() => {
-    const cto = window.ade?.cto;
-    if (!sessionId || !cto) return;
-    let active = true;
-    const poll = async () => {
-      try {
-        const session = await withChatPin(pin, (chatPin) => cto.getLinearOAuthSession({ sessionId }, chatPin));
-        if (!active) return;
-        if (session.status === "completed") {
-          active = false;
-          setState({ phase: "done" });
-          onSignedInRef.current();
-        } else if (session.status === "failed" || session.status === "expired") {
-          active = false;
-          setState({ phase: "idle" });
-          setError(session.error ?? "The sign-in did not finish. Try again.");
-        }
-      } catch (pollError) {
-        if (!active) return;
-        active = false;
-        setState({ phase: "idle" });
-        setError(pollError instanceof Error ? pollError.message : "The sign-in did not finish. Try again.");
-      }
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
     };
-    void poll();
-    const timer = window.setInterval(() => { if (active) void poll(); }, LINEAR_OAUTH_POLL_MS);
-    const timeout = window.setTimeout(() => {
-      if (!active) return;
-      active = false;
+  }, []);
+  useSignInPoll({
+    active: Boolean(sessionId && window.ade?.cto),
+    intervalMs: LINEAR_OAUTH_POLL_MS,
+    immediate: true,
+    timeoutMs: LINEAR_OAUTH_TIMEOUT_MS,
+    onTimeout: () => {
+      if (!aliveRef.current || sessionIdRef.current !== sessionId) return;
       setState({ phase: "idle" });
       setError("The sign-in timed out. Try again.");
-    }, LINEAR_OAUTH_TIMEOUT_MS);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-      window.clearTimeout(timeout);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, pin?.key]);
+    },
+    onError: (pollError) => {
+      if (!aliveRef.current || sessionIdRef.current !== sessionId) return;
+      setState({ phase: "idle" });
+      setError(pollError instanceof Error ? pollError.message : "The sign-in did not finish. Try again.");
+    },
+    poll: async () => {
+      const cto = window.ade?.cto;
+      if (!sessionId || !cto) return;
+      const session = await withChatPin(pinRef.current, (chatPin) => cto.getLinearOAuthSession({ sessionId }, chatPin));
+      if (!aliveRef.current || sessionIdRef.current !== sessionId) return;
+      if (session.status === "completed") {
+        setState({ phase: "done" });
+        onSignedInRef.current();
+        return "stop";
+      }
+      if (session.status === "failed" || session.status === "expired") {
+        setState({ phase: "idle" });
+        setError(session.error ?? "The sign-in did not finish. Try again.");
+        return "stop";
+      }
+    },
+  });
 
   return { state, error, start, cancel };
 }
@@ -196,48 +201,52 @@ function useGithubDeviceSignIn(onSignedIn: () => void): {
 
   const sessionId = state.phase === "waiting" ? state.sessionId : null;
   const intervalMs = state.phase === "waiting" ? state.intervalMs : 0;
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
+  const sessionIdRef = useRef<string | null>(null);
+  sessionIdRef.current = sessionId;
+  const delayRef = useRef(intervalMs);
   useEffect(() => {
-    const github = window.ade?.github;
-    if (!sessionId || !github?.pollAppUserDeviceAuth) return;
-    let active = true;
-    let timer = 0;
-    let delay = intervalMs;
-    const poll = async () => {
-      try {
-        const result = await github.pollAppUserDeviceAuth({ sessionId }, pin);
-        if (!active) return;
-        if (result.status === "authorized") {
-          active = false;
-          setState({ phase: "done" });
-          onSignedInRef.current();
-          return;
-        }
-        if (result.status === "pending" || result.status === "slow_down") {
-          delay = Math.max(delay, (result.intervalSec ?? 0) * 1000) + (result.status === "slow_down" ? 5_000 : 0);
-          timer = window.setTimeout(() => void poll(), delay);
-          return;
-        }
-        active = false;
-        setState({ phase: "idle" });
-        setError(result.status === "expired"
-          ? "The code expired. Sign in again for a new one."
-          : result.status === "denied"
-            ? "GitHub says the sign-in was denied."
-            : deviceAuthMessageCopy(result.message) ?? "The sign-in did not finish. Try again.");
-      } catch (pollError) {
-        if (!active) return;
-        active = false;
-        setState({ phase: "idle" });
-        setError(deviceAuthErrorCopy(pollError));
-      }
-    };
-    timer = window.setTimeout(() => void poll(), delay);
+    delayRef.current = intervalMs;
+  }, [intervalMs, sessionId]);
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
     return () => {
-      active = false;
-      window.clearTimeout(timer);
+      aliveRef.current = false;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, intervalMs, pin?.key]);
+  }, []);
+  useSignInPoll({
+    active: Boolean(sessionId && window.ade?.github?.pollAppUserDeviceAuth),
+    intervalMs: Math.max(1_000, intervalMs),
+    reconnectIntervalMs: Math.max(1_500, intervalMs),
+    onError: (pollError) => {
+      if (!aliveRef.current || sessionIdRef.current !== sessionId) return;
+      setState({ phase: "idle" });
+      setError(deviceAuthErrorCopy(pollError));
+    },
+    poll: async () => {
+      const github = window.ade?.github;
+      if (!sessionId || !github?.pollAppUserDeviceAuth) return;
+      const result = await github.pollAppUserDeviceAuth({ sessionId }, pinRef.current);
+      if (!aliveRef.current || sessionIdRef.current !== sessionId) return;
+      if (result.status === "authorized") {
+        setState({ phase: "done" });
+        onSignedInRef.current();
+        return;
+      }
+      if (result.status === "pending" || result.status === "slow_down") {
+        delayRef.current = Math.max(delayRef.current, (result.intervalSec ?? 0) * 1000) + (result.status === "slow_down" ? 5_000 : 0);
+        return delayRef.current;
+      }
+      setState({ phase: "idle" });
+      setError(result.status === "expired"
+        ? "The code expired. Sign in again for a new one."
+        : result.status === "denied"
+          ? "GitHub says the sign-in was denied."
+          : deviceAuthMessageCopy(result.message) ?? "The sign-in did not finish. Try again.");
+    },
+  });
 
   return { state, error, start, cancel };
 }

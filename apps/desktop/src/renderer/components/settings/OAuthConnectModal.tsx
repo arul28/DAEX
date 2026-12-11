@@ -21,6 +21,7 @@ import {
   SignInSteps,
   useEnterOpensSignInPage,
 } from "./providers/signInSheetParts";
+import { useActiveSignInLock } from "./providers/signInTransport";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 
@@ -158,6 +159,7 @@ export function OAuthConnectModal({
   const [inputs, setInputs] = useState<Record<string, string>>(() => buildPromptDefaults(prompts));
   const [openTarget, setOpenTarget] = useState<OAuthOpenTarget>(() => readStoredOpenTarget());
   const [phase, setPhase] = useState<Phase>("form");
+  useActiveSignInLock(phase === "starting" || phase === "waiting");
   const [startResult, setStartResult] = useState<OpenCodeOAuthStartResult | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [showFullUrl, setShowFullUrl] = useState(false);

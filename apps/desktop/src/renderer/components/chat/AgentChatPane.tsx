@@ -545,6 +545,7 @@ import { settingsRouteFor } from "../settings/settingsManifest";
 import { cardShowsOwnError, readNativeInputCard } from "../../../shared/nativeInputCards";
 import { providerSettingsEntryId, providerSignInKnownBeforeSend, providerSignInSpec, type ProviderSignInNeed } from "./ProviderSignInCard";
 import { AccountSwitchRecoveryCard, ChatSignInCard } from "./ProviderLoginRecoveryCards";
+import { isTransientSignInError } from "../settings/providers/signInTransport";
 import { ComposerNoticeStack, ProviderSignInCardHolder, ProviderSignInStrip } from "./ProviderSignInSlot";
 import { CHAT_AUTH_RECOVERED_EVENT, CHAT_AUTH_RETRY_REJECTED_EVENT, CHAT_RETRY_AUTH_TURN_EVENT } from "./AgentCliAuthCard";
 import { rootAppStoreApi, selectActiveProjectRoot, selectActiveProjectStateKey, useAppStore, useRootAppStore, type WorkDraftCloudTarget } from "../../state/appStore";
@@ -10323,10 +10324,15 @@ export function AgentChatPane({
       });
       if (isStale()) return orderAvailableModelIds(deriveConfiguredModelIds(status, { includeDroid: true }));
       return applyAiStatusSnapshot(status);
-    } catch {
+    } catch (statusError) {
       if (isStale()) return [];
-      setAiStatus(null);
-      setProviderConnections(null);
+      // Keep the existing providerConnections across a transient reconnect/
+      // timeout blip so an active in-chat sign-in card is never unmounted and
+      // cancelled mid-flow; only clear on non-transient failures.
+      if (!isTransientSignInError(statusError)) {
+        setAiStatus(null);
+        setProviderConnections(null);
+      }
       // Fall back to direct model discovery probes below.
     }
 

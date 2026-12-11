@@ -47,6 +47,10 @@ struct SettingsIntegrationsPage: View {
   @State private var linearChecked = false
   @State private var appSearchQuery = ""
   @State private var appFilter: ConnectAppsFilter = .popular
+  /// Latched once connected so a brief WebSocket drop (e.g. while Linear OAuth
+  /// or GitHub App sign-in runs in the browser) never unmounts the sections
+  /// that own `@StateObject LinearOAuthRunner` and `ASWebAuthenticationSession`.
+  @State private var keepMachineSectionsMounted = false
 
   private var connected: Bool { syncService.connectionState == .connected }
   private var machine: String { syncService.machineDisplayName }
@@ -82,10 +86,12 @@ struct SettingsIntegrationsPage: View {
       SettingsMcpServersSection(syncService: syncService, store: mcpStore).id("mcp")
       composioAppsSection
       githubSection.id("github")
-      if !connected {
+      if !connected && !(keepMachineSectionsMounted && syncService.hasPairedHost) {
         ADESettingsNotice(message: SettingsPageCopy.connectMachine)
       } else {
-        if !hasProject {
+        if !connected {
+          ADESettingsNotice(message: "Reconnecting to \(machine)…", tone: .neutral)
+        } else if !hasProject {
           // Said once here; the project cards below then show only a
           // quiet status row, not the same warning three times.
           ADESettingsNotice(message: "Linear and Jira follow the open project. Open a project to see them.", tone: .neutral)
@@ -95,6 +101,15 @@ struct SettingsIntegrationsPage: View {
         SettingsAppStoreConnectCard(syncService: syncService).id("appstore")
         webhooksSection
       }
+    }
+    .onAppear {
+      if connected { keepMachineSectionsMounted = true }
+    }
+    .onChange(of: connected) { _, live in
+      if live { keepMachineSectionsMounted = true }
+    }
+    .onChange(of: syncService.hasPairedHost) { _, paired in
+      if !paired { keepMachineSectionsMounted = false }
     }
     // One read per card, side by side: a slow GitHub check never holds up Jira.
     .task { await composioStore.load(sync: false) }
