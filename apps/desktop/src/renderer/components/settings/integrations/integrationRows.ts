@@ -70,7 +70,7 @@ export const CATEGORY_LABELS: Record<CategoryTabId, string> = {
   popular: "Popular",
   all: "All",
   connected: "Connected",
-  mac: "Mac apps",
+  mac: "Apple apps",
   communication: "Communication",
   productivity: "Productivity",
   dev: "Developer tools",
@@ -92,7 +92,7 @@ export const BUILT_IN_ROWS: Record<IntegrationId, { description: string; categor
   github: { description: "PRs, reviews, checks, and repository issues.", category: "dev", popular: true, perProject: false },
   linear: { description: "Issues, projects, and lane links.", category: "productivity", popular: true, perProject: true },
   jira: { description: "Jira Cloud issues tied to your projects.", category: "productivity", popular: false, perProject: true },
-  appstore: { description: "TestFlight, App Store releases and signing for your apps.", category: "dev", popular: false, perProject: false },
+  appstore: { description: "TestFlight, App Store releases, and signing.", category: "mac", popular: true, perProject: false },
 };
 
 const POPULAR_VENDOR_IDS = new Set([

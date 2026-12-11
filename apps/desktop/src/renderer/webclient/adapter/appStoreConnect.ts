@@ -28,11 +28,17 @@ export function createAppStoreConnectNamespace(infra: AdapterInfra): NonNullable
       }),
     connect: async (args: AppStoreConnectConnectArgs): Promise<AppStoreConnectStatus> =>
       await commands.call("appStoreConnect.connect", { ...args }, mutation(CHECK_TIMEOUT_MS)),
-    verify: async (): Promise<AppStoreConnectStatus> =>
-      await commands.call("appStoreConnect.verify", {}, mutation(CHECK_TIMEOUT_MS)),
+    verify: async (args?: { teamId?: string }): Promise<AppStoreConnectStatus> =>
+      await commands.call("appStoreConnect.verify", args ? { ...args } : {}, mutation(CHECK_TIMEOUT_MS)),
     disconnect: async (): Promise<AppStoreConnectStatus> =>
       await commands.call("appStoreConnect.disconnect", {}, mutation()),
     setWhere: async (where: WhereScope | null): Promise<AppStoreConnectStatus> =>
       await commands.call("appStoreConnect.setWhere", { where }, mutation()),
+    setDefaultTeam: async (teamId: string): Promise<AppStoreConnectStatus> =>
+      await commands.call("appStoreConnect.setDefaultTeam", { teamId }, mutation()),
+    removeTeam: async (teamId: string): Promise<AppStoreConnectStatus> =>
+      await commands.call("appStoreConnect.removeTeam", { teamId }, mutation()),
+    setProjectTeam: async (args: { projectKey: string; teamId: string | null }): Promise<AppStoreConnectStatus> =>
+      await commands.call("appStoreConnect.setProjectTeam", { ...args }, mutation()),
   };
 }

@@ -12,7 +12,12 @@ import type {
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 import type { MessagesIntegrationSettings, MessagesIntegrationStatus } from "../shared/types/messagesIntegration";
 import type { MacAppId, MacAppSettings, MacAppStatus } from "../shared/types/macAppsIntegration";
-import type { AppStoreConnectConnectArgs, AppStoreConnectStatus } from "../shared/appStoreConnect";
+import type {
+  AppStoreConnectConnectArgs,
+  AppStoreConnectStatus,
+  AppleIdSignInSnapshot,
+  AppleIdSignInStartArgs,
+} from "../shared/appStoreConnect";
 import type {
   ComposioApprovalDecision,
   ComposioApprovalStatus,
@@ -16117,9 +16122,25 @@ const adeBridge = {
   appStoreConnect: {
     getStatus: (): Promise<AppStoreConnectStatus> => callAppStoreConnect("getStatus"),
     connect: (args: AppStoreConnectConnectArgs): Promise<AppStoreConnectStatus> => callAppStoreConnect("connect", { ...args }),
-    verify: (): Promise<AppStoreConnectStatus> => callAppStoreConnect("verify"),
+    verify: (args?: { teamId?: string }): Promise<AppStoreConnectStatus> => callAppStoreConnect("verify", args ? { ...args } : {}),
     disconnect: (): Promise<AppStoreConnectStatus> => callAppStoreConnect("disconnect"),
     setWhere: (where: WhereScope | null): Promise<AppStoreConnectStatus> => callAppStoreConnect("setWhere", { where }),
+    setDefaultTeam: (teamId: string): Promise<AppStoreConnectStatus> => callAppStoreConnect("setDefaultTeam", { teamId }),
+    removeTeam: (teamId: string): Promise<AppStoreConnectStatus> => callAppStoreConnect("removeTeam", { teamId }),
+    setProjectTeam: (args: { projectKey: string; teamId: string | null }): Promise<AppStoreConnectStatus> =>
+      callAppStoreConnect("setProjectTeam", { ...args }),
+    appleIdStart: (args: AppleIdSignInStartArgs): Promise<AppleIdSignInSnapshot> =>
+      callAppStoreConnect("appleIdStart", { ...args }),
+    appleIdStatus: (sessionId: string): Promise<AppleIdSignInSnapshot> =>
+      callAppStoreConnect("appleIdStatus", { sessionId }),
+    appleIdSubmitCode: (args: { sessionId: string; code: string }): Promise<AppleIdSignInSnapshot> =>
+      callAppStoreConnect("appleIdSubmitCode", { ...args }),
+    appleIdSelectTeam: (args: { sessionId: string; publicProviderId: string }): Promise<AppleIdSignInSnapshot> =>
+      callAppStoreConnect("appleIdSelectTeam", { ...args }),
+    appleIdConfirmCreate: (args: { sessionId: string; keyName?: string }): Promise<AppleIdSignInSnapshot> =>
+      callAppStoreConnect("appleIdConfirmCreate", { ...args }),
+    appleIdCancel: (sessionId: string): Promise<{ ok: true }> =>
+      callAppStoreConnect("appleIdCancel", { sessionId }),
   },
   composioApps: {
     catalog: (query?: string) => ipcRenderer.invoke(IPC.composioAppsCatalog, { query }),

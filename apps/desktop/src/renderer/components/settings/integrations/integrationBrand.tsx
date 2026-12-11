@@ -4,7 +4,7 @@
  * standing on it in 3D (`SolidLogo`, shared with the provider pages).
  */
 import type { CSSProperties } from "react";
-import { CONNECT_PROVIDER_IDS, type ConnectProviderId } from "../../../../shared/integrationConnect";
+import type { ConnectProviderId } from "../../../../shared/integrationConnect";
 import { JIRA_LOGO_PATH } from "../../lanes/jiraBrand";
 import { LINEAR_LOGO_PATH } from "../../lanes/linearBrand";
 import type { ProviderBrandLogo } from "../providers/providerBrand";
@@ -17,8 +17,8 @@ import { BRAND } from "../../../../shared/brand";
 /** The integrations an agent can ask to connect. ADE Cloud has its own Settings tab (`ade-cloud`). */
 export type IntegrationId = ConnectProviderId;
 
-/** The Integrations grid. */
-export const INTEGRATION_IDS: readonly IntegrationId[] = [...CONNECT_PROVIDER_IDS];
+/** The Integrations grid (GitHub, Linear, and App Store Connect lead Popular). */
+export const INTEGRATION_IDS: readonly IntegrationId[] = ["github", "linear", "appstore", "jira"];
 
 export function isIntegrationId(value: string | null | undefined): value is IntegrationId {
   return (INTEGRATION_IDS as readonly unknown[]).includes(value);
@@ -90,7 +90,7 @@ const BRANDS: Record<IntegrationId, IntegrationBrand> = {
   appstore: {
     id: "appstore",
     label: "App Store Connect",
-    tagline: "TestFlight, App Store releases, signing and metadata through one team API key.",
+    tagline: "TestFlight, App Store releases, signing, and metadata.",
     accent: "#1A7CF5",
     banner: {
       background: [
