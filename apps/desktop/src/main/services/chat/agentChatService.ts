@@ -3032,10 +3032,12 @@ function persistedCopilotSessionId(
  * a usage-limit resume, `orchestrationOrigin`, `spawnDispatch`, and any
  * `sentBy`: the CTO's, another scout's or a chat's ask). On top of that: not
  * a lane-share guest's, not an outside app's through DAEX MCP (`remoteMcp`),
- * and not a recovery prompt.
+ * not a recovery prompt, and not a card's answer sent as a message
+ * (`pendingInputAnswer`): the turn it starts goes on with the card's work.
  */
 const isPersonTypedMessage = (metadata: AgentChatEventMetadata | null | undefined): boolean =>
   isPersonAuthoredUserMessage(metadata)
+  && !metadata?.pendingInputAnswer
   && !metadata?.laneShareGuestSend
   && metadata?.author?.kind !== "guest"
   && !metadata?.remoteMcp
@@ -6906,11 +6908,21 @@ type ManagedChatSession = {
   idleSinceBeforeRestartRecovery?: string | null;
   /**
    * `awaitingInput` as the chat's state file said when this process loaded
-   * the chat. Any persist with no runtime drops the flag, so recovery reads
-   * this, not the file, on every path (startup sweep, stale-row sweep, turn
-   * start), and never resumes past an open question.
+   * the chat: a card a restart left open. Recovery reads this on every path
+   * (startup sweep, stale-row sweep, turn start), and never resumes past an
+   * open question. Persists keep `awaitingInput` while it is set. It clears
+   * when the card is answered or closed, the chat is settled, or a new turn
+   * starts (the card is then stale), through `endLoadedWait`. The answer
+   * branches of `settleUnclaimedPendingInput` clear it around their send and
+   * put it back if the send fails; the turn that send starts clears both.
    */
   awaitingInputAtLoad?: boolean;
+  /**
+   * The card that `awaitingInputAtLoad` waits on, read from the transcript at
+   * load (the latest open card); null when none was found. Closing an older
+   * card leaves the wait on this one.
+   */
+  awaitingInputAtLoadItemId?: string | null;
   /**
    * When the user last sent a message, from the transcript, as restart
    * recovery found it. A message after the last automatic resume means the
@@ -14194,6 +14206,16 @@ function askModelGoalCommand(
   return parseGoalCommand(args.text);
 }
 
+/**
+ * Whether a turn's end finished work, for the effects that mean "the agent is
+ * done" (a snoozed row waking, side-chat forwards, a scout's reply, next-step
+ * suggestions). A restart that closes a turn waiting on the person's answer
+ * (`done.waitedOnPerson`) ends it as completed, but the chat still waits.
+ */
+function doneFinishedWork(event: { status: string; waitedOnPerson?: true }): boolean {
+  return event.status === "completed" && event.waitedOnPerson !== true;
+}
+
 export function createAgentChatService(args: {
   projectRoot: string;
   /**
@@ -21301,8 +21323,19 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     unsettled: UnsettledParentTurn,
     modelPayload: { model: string; modelId?: string },
+    options?: {
+      /**
+       * The turn ended by asking the person (an open card), and the restart
+       * only took the process that waited for the answer. The work up to the
+       * card was done, so it closes as completed (`done.waitedOnPerson`, no
+       * chime): not "Stopped" or "Interrupted" over a chat that only waits
+       * for the person.
+       */
+      waitedOnPerson?: boolean;
+    },
   ): "completed" | "interrupted" | "failed" => {
-    const status = unsettled.terminalStatus ?? unsettled.doneStatus ?? "interrupted";
+    const status = unsettled.terminalStatus ?? unsettled.doneStatus ?? (options?.waitedOnPerson ? "completed" : "interrupted");
+    const waitedOnPerson = options?.waitedOnPerson === true && status === "completed";
     if (!unsettled.terminalStatus) {
       emitChatEvent(managed, {
         type: "status",
@@ -21316,6 +21349,7 @@ export function createAgentChatService(args: {
         turnId: unsettled.turnId,
         status,
         ...modelPayload,
+        ...(waitedOnPerson ? { waitedOnPerson: true as const } : {}),
       });
     }
     return status;
@@ -26215,7 +26249,10 @@ export function createAgentChatService(args: {
         ? { lastLaneDirectiveKey: managed.lastLaneDirectiveKey }
         : prevPersisted?.lastLaneDirectiveKey ? { lastLaneDirectiveKey: prevPersisted.lastLaneDirectiveKey } : {}),
       manuallyNamed: Boolean(managed.manuallyNamed) || sessionService.get(managed.session.id)?.manuallyNamed === true,
-      ...(hasLivePendingInput(managed) ? { awaitingInput: true } : {}),
+      // A card a restart left open still waits on the person (its answer goes
+      // on as a message), so the chat stays "Needs you" across any number of
+      // restarts or cloud sleeps until the card is answered or closed.
+      ...(hasLivePendingInput(managed) || managed.awaitingInputAtLoad === true ? { awaitingInput: true } : {}),
       ...(managed.session.requestedCwd != null && String(managed.session.requestedCwd).trim().length
         ? { requestedCwd: String(managed.session.requestedCwd).trim() }
         : {}),
@@ -28846,25 +28883,36 @@ export function createAgentChatService(args: {
     if (unsettled) {
       const row = sessionService.get(managed.session.id);
       // A turn that waited for the user's answer or approval is not resumed:
-      // the question died with the process that asked it, and "continue"
-      // would let the agent go on without the answer (T3 #18461).
+      // the process waiting on the card died, and "continue" would let the
+      // agent go on without the answer (T3 #18461). The card still takes it.
       const hold = holdFor(row);
       resumeHold = hold;
       const willContinue = hold === null;
       const cancelledLine = cancelled.length
         ? ` ${cancelled.length === 1 ? "1 background job was" : `${cancelled.length} background jobs were`} stopped; the agent is told which.`
         : "";
-      emitChatEvent(managed, {
-        type: "system_notice",
-        noticeKind: "info",
-        message: restartInterruptedNotice({ announceThisTurn, hold, cancelledLine }),
-        turnId: unsettled.turnId,
-      });
+      // A turn that waited on the person says nothing about the restart: its
+      // card still takes the answer, and the answer goes on
+      // (`settleUnclaimedPendingInput`). Only background work it lost is news.
+      const waitedOnPerson = hold === "awaiting_user";
+      const notice = !waitedOnPerson
+        ? restartInterruptedNotice({ announceThisTurn, hold, cancelledLine })
+        : cancelled.length
+          ? `${BRAND.NAME} restarted and stopped ${cancelled.length === 1 ? "1 background job" : `${cancelled.length} background jobs`}; the agent is told which.`
+          : null;
+      if (notice) {
+        emitChatEvent(managed, {
+          type: "system_notice",
+          noticeKind: "info",
+          message: notice,
+          turnId: unsettled.turnId,
+        });
+      }
       if (willContinue) managed.restartContinuingTurnId = unsettled.turnId;
       const status = emitMissingTurnTerminalPair(managed, unsettled, {
         model: managed.session.model,
         ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
-      });
+      }, { waitedOnPerson });
       logger.warn("agent_chat.restart_orphan_turn_terminalized", {
         sessionId: managed.session.id,
         provider: managed.session.provider,
@@ -31062,9 +31110,12 @@ export function createAgentChatService(args: {
         onCtoTurnSettled(managed, storedEvent, {
           occupancyPct: readTurnOccupancyPct(managed, storedEvent),
         });
-        // A scout's reply counts for the list, and an ask's turn answers its asker.
-        noteScoutTurnDone(managed, storedEvent, { personTyped: turnWasPersonTyped });
-        if (storedEvent.status === "completed") {
+        // A scout's reply counts for the list, and an ask's turn answers its
+        // asker. A turn that only waits on the person replied to nobody yet.
+        if (storedEvent.waitedOnPerson !== true) {
+          noteScoutTurnDone(managed, storedEvent, { personTyped: turnWasPersonTyped });
+        }
+        if (doneFinishedWork(storedEvent)) {
           managed.ctoFreshThreadUnused = false;
           noteCtoTurnForStory(managed);
         }
@@ -31378,7 +31429,7 @@ export function createAgentChatService(args: {
       turnEndQuestion.onTurnDone({
         sessionId: managed.session.id,
         turnId: event.turnId,
-        completed: event.status === "completed",
+        completed: doneFinishedWork(event),
         isSubagentWithParent: managed.session.spawnKind === "subagent"
           && Boolean(managed.session.orchestrationParentSessionId?.trim()),
         backgroundWorkCount: totalBackgroundWork(runtimeBackgroundWork(managed.runtime)),
@@ -31403,7 +31454,7 @@ export function createAgentChatService(args: {
       nextPromptSuggestion.onTurnDone({
         sessionId: managed.session.id,
         turnId: event.turnId,
-        completed: event.status === "completed",
+        completed: doneFinishedWork(event),
         suppress,
         isEnabled: () => {
           const chatConfig = projectConfigService.get().effective.ai?.chat;
@@ -32595,14 +32646,28 @@ export function createAgentChatService(args: {
       managed.lastActivitySignature = null;
     }
 
+    // A new turn moves the chat past a card a restart left open: that card is
+    // stale now (`pendingInputIsLatestWork`), so the chat no longer waits on it.
+    if (normalizedEvent.type === "status" && normalizedEvent.turnStatus === "started") {
+      endLoadedWait(managed);
+    }
+
     if (normalizedEvent.type === "done") {
       // Parented chats report every completed turn. Parent-dispatched subagent
       // turns wake the parent; human-dispatched turns leave a quiet completion
       // notice; a chat that does not report back (`peer`) only closes its card.
       // Causality and dedupe are derived from persisted
       // transcript metadata, so process restarts do not sever the channel.
-      reportChildSpawnEnded(managed.session.id, normalizedEvent.status, "done", normalizedEvent.turnId);
+      // A turn a restart closed while it waited on the person reports nothing
+      // yet: the person's answer continues it, and that turn reports. An
+      // answer that continues nothing reports the stop then
+      // (`settleUnclaimedPendingInput`).
+      if (normalizedEvent.waitedOnPerson !== true) {
+        reportChildSpawnEnded(managed.session.id, normalizedEvent.status, "done", normalizedEvent.turnId);
+      }
       managed.lastTurnInterrupted = normalizedEvent.status === "interrupted";
+      // Also for a turn that waited on the person: its lines are not
+      // forwarded again later (keyed by turn), and the answer runs a new turn.
       if (managed.session.sideChatParentSessionId && normalizedEvent.status === "completed") {
         forwardSideChatSendsToMain(managed, normalizedEvent.turnId);
       }
@@ -32651,7 +32716,7 @@ export function createAgentChatService(args: {
         if (normalizedEvent.status === "completed" || managed.turnFailureMarked) {
           managed.turnFailureMarked = false;
           writeTurnVerdict(() => sessionService.clearLastTurnFailed(managed.session.id, {
-            wakeSnoozed: normalizedEvent.status === "completed",
+            wakeSnoozed: doneFinishedWork(normalizedEvent),
           }));
         }
       }
@@ -35685,6 +35750,17 @@ export function createAgentChatService(args: {
     });
   };
 
+  /**
+   * End the wait a restart left open (`awaitingInputAtLoad`). With `itemId`,
+   * only when that card is the one the chat waits on: closing an older card
+   * leaves a newer card's wait in place.
+   */
+  const endLoadedWait = (managed: ManagedChatSession, itemId?: string): void => {
+    if (itemId && managed.awaitingInputAtLoadItemId && managed.awaitingInputAtLoadItemId !== itemId) return;
+    managed.awaitingInputAtLoad = false;
+    managed.awaitingInputAtLoadItemId = null;
+  };
+
   const emitPendingInputResolved = (
     managed: ManagedChatSession,
     args: {
@@ -35735,6 +35811,8 @@ export function createAgentChatService(args: {
       ...(typeof args.turnId === "string" && args.turnId.trim().length ? { turnId: args.turnId.trim() } : {}),
     });
     managed.pendingInputSettlementResolvedIds?.add(args.itemId);
+    // Closing the card a restart left open ends the chat's wait on it.
+    endLoadedWait(managed, args.itemId);
     clearWaitingOnYouAttention(managed);
     persistChatState(managed);
   };
@@ -37768,6 +37846,9 @@ export function createAgentChatService(args: {
     // sibling-owned chat that way, and recovering one closes the sibling's
     // in-flight turn as interrupted. Only the owner (or nobody) may recover.
     managed.awaitingInputAtLoad = persisted?.awaitingInput === true;
+    managed.awaitingInputAtLoadItemId = managed.awaitingInputAtLoad
+      ? latestPendingInputItemIdFromEvents(transcriptHydration.transcriptEvents, managed.answeredPlanApprovalItemIds)
+      : null;
     if (row.status === "detached") {
       runRestartRecoveryIfPending(managed, {
         reason: "load",
@@ -48504,6 +48585,9 @@ export function createAgentChatService(args: {
     form: { id: string; sessionID: string; fields: readonly OpenCodeFormField[] },
   ): void => {
     const questions = openCodeFormQuestions(form.fields);
+    // The card stands for the `question` call, so its tool row stays hidden.
+    // A child's form is the child's: its events never reach this mapper.
+    if (form.sessionID === runtime.handle.sessionId) runtime.activeTurn?.mapper.noteQuestionFormShown();
     const child = form.sessionID !== runtime.handle.sessionId ? runtime.subagents.get(form.sessionID) : undefined;
     runtime.pendingForms.set(form.id, { formId: form.id, sessionId: form.sessionID });
     const firstQuestion = questions[0];
@@ -80402,6 +80486,8 @@ export function createAgentChatService(args: {
     let args = expandedArgs;
     const throwForScheduledWakeRefusal = (reason: string, retryable = false): void => {
       if (options?.releasingHeldSteer) throw new Error(reason);
+      // A card's hidden answer: its caller keeps the card open with the answer.
+      if (args.metadata?.pendingInputAnswer) throw new Error(reason);
       if (args.metadata?.scheduledWake || args.metadata?.hostContinuation?.reason === "cto_child_report") {
         if (retryable) throw new ScheduledWakeRetryableRefusalError(reason);
         throw new Error(reason);
@@ -80472,6 +80558,8 @@ export function createAgentChatService(args: {
       if (options?.routeActiveToSteer && canRouteActiveSendToSteer(managed)) {
         const blocked = launchRouteBlockReason(managed, args.metadata);
         if (blocked) {
+          // A card's hidden answer gets no failed row: its card stays open instead.
+          if (args.metadata?.pendingInputAnswer) throw new Error(blocked);
           emitLaunchRouteSteerFailure(managed, args, blocked);
           throwForScheduledWakeRefusal(blocked);
           return;
@@ -80493,7 +80581,10 @@ export function createAgentChatService(args: {
           teardownRuntime(managed, "restart", { backgroundLossTurnImminent: true });
         }
         managed.launchRouteFellBack = false;
+        // A card's hidden answer writes no failed turn: its card stays open
+        // with the answer and says why (`settleUnclaimedPendingInput`).
         if (blocked) {
+          if (args.metadata?.pendingInputAnswer) throw new Error(blocked);
           emitLaunchRouteSendFailure(managed, args, blocked);
           throwForScheduledWakeRefusal(blocked);
           return;
@@ -80501,6 +80592,7 @@ export function createAgentChatService(args: {
         const signedOut = await claudeKnownSignedOutReason(managed, args.metadata);
         if (signedOut) {
           logger.info("agent_chat.claude_send_refused_signed_out", { sessionId: managed.session.id });
+          if (args.metadata?.pendingInputAnswer) throw new Error(signedOut);
           emitLaunchRouteSendFailure(managed, args, signedOut);
           throwForScheduledWakeRefusal(signedOut);
           return;
@@ -92476,6 +92568,7 @@ export function createAgentChatService(args: {
   ): Promise<void> => {
     const sessionId = managed.session.id;
     const persisted = readPersistedState(sessionId);
+    let settledLoadedWait = false;
     const pendingItems = new Map<string, string | null>();
     const rememberPendingItem = (itemId: string | null | undefined, turnId?: string | null): void => {
       const normalizedItemId = typeof itemId === "string" ? itemId.trim() : "";
@@ -92522,6 +92615,10 @@ export function createAgentChatService(args: {
       if (persisted?.awaitingInput === true) {
         rememberPendingItem(await latestPendingInputItemIdForSession(sessionId, managed));
       }
+      // A turn a restart closed while it waited on the person reported nothing
+      // (`done.waitedOnPerson`); settling it ends that wait, so the parent hears.
+      settledLoadedWait = managed.awaitingInputAtLoad === true;
+      endLoadedWait(managed);
 
       if (runtime) {
         try {
@@ -92607,6 +92704,7 @@ export function createAgentChatService(args: {
     }
     markSessionIdleWithFreshCache(managed);
     persistChatState(managed);
+    if (settledLoadedWait) reportChildSpawnEnded(sessionId, "interrupted", "done");
   };
 
   const dismissPendingInputForSettlement = async (
@@ -92668,9 +92766,6 @@ export function createAgentChatService(args: {
     persistChatState(managed);
   };
 
-  const PENDING_INPUT_ANSWER_REROUTED_MESSAGE =
-    `That request had already closed, so ${BRAND.NAME} sent your answer as a message instead.`;
-
   /**
    * Deliver an answer whose waiter is gone, or refuse to lose it.
    *
@@ -92688,7 +92783,10 @@ export function createAgentChatService(args: {
    * user message — the exact move that unblocked the reporter by hand, and the
    * same mechanism `responseMode: "message"` already uses for Codex async
    * questions. The receipt then says `accepted`, because the answer really did
-   * reach the agent.
+   * reach the agent. The message carries `pendingInputAnswer`, so no client
+   * draws it as a bubble and no notice is written: the answered card is the
+   * whole record, the same as an answer a live card takes (a cloud computer
+   * that slept while the card waited is the common case).
    *
    * If even that fails, this THROWS rather than settling: a throw leaves the
    * card open and makes the composer put the typed answer back, which is a
@@ -92720,6 +92818,8 @@ export function createAgentChatService(args: {
       // receipt with a cancellation that reads as "unanswered", and must not
       // re-send the same answer as a message either.
       logger.info("agent_chat.pending_input_already_answered", { sessionId, itemId, decision });
+      endLoadedWait(managed, itemId);
+      persistChatState(managed);
       return;
     }
     const accepted = decision === "accept" || decision === "accept_for_session";
@@ -92748,11 +92848,16 @@ export function createAgentChatService(args: {
       const normalizedAnswers = normalizePendingInputAnswers(request, answer?.answers, answer?.responseText);
       const messageText = formatPendingInputAnswersAsMessage(request, normalizedAnswers);
       if (messageText.trim().length) {
+        // The chat's wait is over once the answer is on its way; a failure below puts it back.
+        const awaitingAtLoad = managed.awaitingInputAtLoad;
+        managed.awaitingInputAtLoad = false;
         try {
           // `kind: "auto"` steers into a live turn and starts one when there is
           // none, so this works whether the runtime died or merely moved on.
-          await messageSession({ sessionId, text: messageText, kind: "auto" });
+          // The answered card shows the answer, so the message has no bubble.
+          await messageSession({ sessionId, text: messageText, kind: "auto", metadata: { pendingInputAnswer: { itemId } } });
         } catch (error) {
+          managed.awaitingInputAtLoad = awaitingAtLoad;
           const reason = error instanceof Error ? error.message : String(error);
           logger.warn("agent_chat.pending_input_answer_reroute_failed", { sessionId, itemId, error: reason });
           emitChatEvent(managed, {
@@ -92765,19 +92870,16 @@ export function createAgentChatService(args: {
           throw new Error(`That request is no longer active, and your answer could not be sent as a message: ${reason}`);
         }
         logger.info("agent_chat.pending_input_answer_rerouted", { sessionId, itemId, provider: managed.session.provider });
+        // The message is hidden, so the receipt carries every answer it sent
+        // (a text answer to a multi-question card included).
         emitPendingInputResolved(managed, {
           itemId,
           decision,
           turnId: request.turnId ?? null,
-          ...(answer?.answers ? { answers: answer.answers } : {}),
-          ...(answer?.responseText !== undefined ? { responseText: answer.responseText } : {}),
+          answers: normalizedAnswers,
           questions: request.questions ?? [],
         });
-        emitChatEvent(managed, {
-          type: "system_notice",
-          noticeKind: "info",
-          message: PENDING_INPUT_ANSWER_REROUTED_MESSAGE,
-        });
+        // No notice: to the person this is an answer like any other.
         persistChatState(managed);
         return;
       }
@@ -92799,8 +92901,11 @@ export function createAgentChatService(args: {
     // continues by itself, but here the restart held the chat's own continue
     // for this answer, so the answer continues it, once, as it does in a chat
     // that never stopped. A `cancel` stops a turn, and a plan has its own answers.
+    // The card the restored wait is on (an older card of the same turn is not).
+    const ownsLoadedWait = !managed.awaitingInputAtLoadItemId || managed.awaitingInputAtLoadItemId === itemId;
     if (
       managed.awaitingInputAtLoad === true
+      && ownsLoadedWait
       && resolvedAs === null
       && latestWork
       && request
@@ -92818,6 +92923,8 @@ export function createAgentChatService(args: {
         sessionId,
         text: answerAfterRestartMessage(request, outcome),
         kind: "auto",
+        // The answered card is the record; the message has no bubble.
+        metadata: { pendingInputAnswer: { itemId } },
       }).then(() => true, (error: unknown) => {
         managed.awaitingInputAtLoad = true;
         logger.warn("agent_chat.answer_continue_failed", { sessionId, itemId, error: error instanceof Error ? error.message : String(error) });
@@ -92830,40 +92937,52 @@ export function createAgentChatService(args: {
       logger.info("agent_chat.answer_continued_after_restart", { sessionId, itemId, outcome, provider: managed.session.provider });
       emitPendingInputResolved(managed, {
         itemId,
-        // An acceptance nothing acted on is not recorded as one: an allowed
-        // tool never ran (the request ended with the restart), and a key that
-        // was not saved is not an answer. Only a sign-in that really finished
-        // keeps its accept.
-        decision: outcome === "declined" ? "decline" : outcome === "signed_in" ? decision : "cancel",
+        // The card keeps the person's choice: an allow the agent now runs
+        // again, a no, a finished sign-in. A key that was not saved is not an
+        // answer, so that card reads cancelled, with the one notice below.
+        decision: outcome === "declined" ? "decline" : outcome === "not_saved" ? "cancel" : decision,
         turnId: request.turnId ?? null,
         questions: [],
       });
-      emitChatEvent(managed, {
-        type: "system_notice",
-        noticeKind: "info",
-        message: outcome === "not_saved"
-          ? `${AGENT_CARD_LABELS.endedOnRestart}, so nothing was saved. ${BRAND.NAME} told the agent to ask again.`
-          : outcome === "allowed"
-            ? `${AGENT_CARD_LABELS.endedOnRestart}, so it never ran. ${BRAND.NAME} told the agent you allowed it, so it can run it again.`
-            : `${AGENT_CARD_LABELS.endedOnRestart}. ${BRAND.NAME} told the agent your answer so it can go on.`,
-      });
+      // Every other outcome goes on as if nothing stopped: no notice.
+      if (outcome === "not_saved") {
+        emitChatEvent(managed, {
+          type: "system_notice",
+          noticeKind: "info",
+          message: `${AGENT_CARD_LABELS.endedOnRestart}, so nothing was saved. ${BRAND.NAME} told the agent to ask again.`,
+        });
+      }
       persistChatState(managed);
       return;
     }
+    // A plan card a restart cut off (Claude keeps its plan waiter in memory
+    // only). Its answer changes the chat's mode, so DAEX does not guess it
+    // from a message: it says how to go on.
+    const waitedTurnCut = managed.awaitingInputAtLoad === true && ownsLoadedWait && resolvedAs === null && latestWork;
+    const planCutByRestart = waitedTurnCut && request?.kind === "plan_approval";
     settleDeadPendingInput(
       managed,
       itemId,
       decision,
-      secretCard && accepted
-        ? `The agent that asked for ${secretCard.name} stopped waiting, so ${BRAND.NAME} did not save it. Add it with Add secret… in the composer, or ask the agent again.`
-        : connectLabel && accepted
-          ? connectSignedIn
-            ? `${connectLabel} is signed in, but the agent that asked stopped waiting. Tell it to go on.`
-            : `The agent that asked to connect ${connectLabel} stopped waiting, so ${BRAND.NAME} did not save the key. Connect it in Settings › Integrations, or ask the agent again.`
-          : mcpServerCard && accepted
-            ? `The agent that asked to add the MCP server ${mcpServerCard.server.name} stopped waiting, so ${BRAND.NAME} did not add it. Add it in Settings › Integrations › MCP servers, or ask the agent again.`
-            : undefined,
+      planCutByRestart
+        ? `${AGENT_CARD_LABELS.endedOnRestart}. Send a message to go on, for example "Implement the plan" or what to change.`
+        : secretCard && accepted
+          ? `The agent that asked for ${secretCard.name} stopped waiting, so ${BRAND.NAME} did not save it. Add it with Add secret… in the composer, or ask the agent again.`
+          : connectLabel && accepted
+            ? connectSignedIn
+              ? `${connectLabel} is signed in, but the agent that asked stopped waiting. Tell it to go on.`
+              : `The agent that asked to connect ${connectLabel} stopped waiting, so ${BRAND.NAME} did not save the key. Connect it in Settings › Integrations, or ask the agent again.`
+            : mcpServerCard && accepted
+              ? `The agent that asked to add the MCP server ${mcpServerCard.server.name} stopped waiting, so ${BRAND.NAME} did not add it. Add it in Settings › Integrations › MCP servers, or ask the agent again.`
+              : undefined,
     );
+    // The turn that waited on this card ended at the restart without a report
+    // (`done.waitedOnPerson`), and this answer continues nothing: a parent
+    // chat hears that it stopped (deduped by turn).
+    // A second card of the same turn still holds the wait: that one reports.
+    if (waitedTurnCut && managed.awaitingInputAtLoad !== true) {
+      reportChildSpawnEnded(sessionId, "interrupted", "done", request?.turnId ?? undefined);
+    }
   };
 
   /**
@@ -92923,9 +93042,10 @@ export function createAgentChatService(args: {
       // would lose the only recoverable answer in that case.
       managed.asyncQuestions.set(itemId, { ...asyncQuestion, responding: true });
       // `kind: "auto"` is the session's normal send path: it steers into the
-      // active turn when one is running and starts a turn when none is.
+      // active turn when one is running and starts a turn when none is. The
+      // answered card shows the answer, so the message has no bubble.
       try {
-        await messageSession({ sessionId, text: messageText, kind: "auto" });
+        await messageSession({ sessionId, text: messageText, kind: "auto", metadata: { pendingInputAnswer: { itemId } } });
       } catch (error) {
         managed.asyncQuestions.set(itemId, asyncQuestion);
         persistChatState(managed);

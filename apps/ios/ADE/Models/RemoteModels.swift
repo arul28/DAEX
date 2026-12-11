@@ -4989,6 +4989,10 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// Never a bubble: the restart notice already says the agent continues.
   /// Same rule as desktop `isRestartResumeScheduleId`.
   var userMessageIsRestartResume: Bool = false
+  /// True for the person's answer to a card, sent to the agent as a message
+  /// (`metadata.pendingInputAnswer`). Never a bubble: the answered card shows
+  /// it. Same rule as desktop `transcriptEventDrawsNothing`.
+  var userMessageIsCardAnswer: Bool = false
   /// The row a scheduled wake's message draws as (`metadata.scheduledWake`):
   /// "Scheduled task · <its title>". Never the reader's bubble, and never the
   /// prompt (often a raw shell command). Same rule as desktop `userMessageBody`.
@@ -5093,6 +5097,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var metadataHostContinuationLabel: String?
     var metadataMarksRecoveryHandOff = false
     var metadataMarksRestartResume = false
+    var metadataMarksCardAnswer = false
     var metadataScheduledWakeLine: String?
     var metadataGuestAuthorName: String?
     var metadataBotAuthor: WorkBotAuthor?
@@ -5214,6 +5219,9 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
           && (try? metadata.decodeNil(forKey: sideChatKey)) == false
         metadataMarksRecoveryHandOff =
           (try? metadata.decodeIfPresent(String.self, forKey: MetadataKey("kind"))) == "continuity_recovery"
+        let cardAnswerKey = MetadataKey("pendingInputAnswer")
+        metadataMarksCardAnswer = metadata.contains(cardAnswerKey)
+          && (try? metadata.decodeNil(forKey: cardAnswerKey)) == false
         if let wake = try? metadata.decodeIfPresent(ScheduledWake.self, forKey: MetadataKey("scheduledWake")) {
           metadataMarksRestartResume = workIsRestartResumeScheduleId(wake.scheduleId)
           metadataScheduledWakeLine = workScheduledWakeLine(kind: wake.kind, reason: wake.reason)
@@ -5323,6 +5331,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     userMessageSentThroughMcp = rawEvent?.type == "user_message" && rawEvent?.metadataSentThroughMcp == true
     userMessageIsRecoveryHandOff = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRecoveryHandOff == true
     userMessageIsRestartResume = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRestartResume == true
+    userMessageIsCardAnswer = rawEvent?.type == "user_message" && rawEvent?.metadataMarksCardAnswer == true
     userMessageScheduledWakeLine = rawEvent?.type == "user_message" ? rawEvent?.metadataScheduledWakeLine : nil
     userMessageClientSendId = rawEvent?.type == "user_message" ? rawEvent?.clientSendId.flatMap { nonEmptyTrimmed($0) } : nil
     userMessageReactionKey = rawEvent?.type == "user_message"

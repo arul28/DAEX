@@ -121,6 +121,7 @@ export function validateCrossMachineCarriedWork(
         assertPortableText(message.displayText, CROSS_MACHINE_HELD_MESSAGES_MAX_BYTES, "queued message", { allowEmpty: true });
       }
       if (message.plainPrompt != null && message.plainPrompt !== true) throw new Error("The handoff capsule has an invalid queued message.");
+      if (message.pendingInputAnswerItemId != null) assertPortableText(message.pendingInputAnswerItemId, 200, "queued message card");
       heldBytes += Buffer.byteLength(message.text) + Buffer.byteLength(message.displayText ?? "");
     }
     if (heldBytes > CROSS_MACHINE_HELD_MESSAGES_MAX_BYTES) throw new Error("The handoff capsule's queued messages exceed their portable limit.");
@@ -285,6 +286,9 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
         text,
         ...(displayText !== undefined ? { displayText } : {}),
         ...(isPlainPromptMessage(steer.metadata) ? { plainPrompt: true as const } : {}),
+        ...(typeof steer.metadata?.pendingInputAnswer?.itemId === "string"
+          ? { pendingInputAnswerItemId: steer.metadata.pendingInputAnswer.itemId }
+          : {}),
       };
     });
     return { messages, sanitized };
@@ -315,7 +319,11 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
     );
     // A message that already went is never queued again. One whose latest
     // word here is that it moved away (it comes back) gets its row again.
-    const standing = readSteerQueueStanding(deps.readTranscriptEnvelopes(managed).map((envelope) => envelope.event));
+    const transcript = deps.readTranscriptEnvelopes(managed).map((envelope) => envelope.event);
+    const standing = readSteerQueueStanding(transcript);
+    // A card answer stays hidden only beside its card. A brief move starts a
+    // chat without the old transcript, so there the answer shows as sent.
+    const cardIds = new Set(transcript.flatMap((event) => event.type === "approval_request" ? [event.itemId] : []));
     const steers = messages.filter((message) => !queued.has(message.steerId) && !standing.get(message.steerId)?.left).map((message): QueuedSteer => ({
       steerId: message.steerId,
       uuid: randomUUID(),
@@ -324,7 +332,16 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
       attachments: [],
       contextAttachments: [],
       resolvedAttachments: [],
-      ...(message.plainPrompt ? { metadata: { plainPrompt: true as const } } : {}),
+      ...(message.plainPrompt || message.pendingInputAnswerItemId
+        ? {
+          metadata: {
+            ...(message.plainPrompt ? { plainPrompt: true as const } : {}),
+            ...(message.pendingInputAnswerItemId && cardIds.has(message.pendingInputAnswerItemId)
+              ? { pendingInputAnswer: { itemId: message.pendingInputAnswerItemId } }
+              : {}),
+          },
+        }
+        : {}),
     }));
     for (const steer of steers) {
       const seen = standing.get(steer.steerId);
