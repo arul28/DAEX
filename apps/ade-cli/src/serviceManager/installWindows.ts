@@ -1033,7 +1033,7 @@ async function stopWindowsBrainGracefully(
 }
 
 /** The PowerShell boundary for identity reads and verified kills, through this file's injected `spawnSync`. */
-function windowsPowerShellRunner(run: ServiceManagerSpawnSync): WindowsPowerShell {
+export function windowsPowerShellRunner(run: ServiceManagerSpawnSync): WindowsPowerShell {
   return (args) => run(windowsPowerShellCommand(), args, {
     encoding: "utf8",
     timeout: 10_000,
@@ -1045,7 +1045,7 @@ function windowsPowerShellRunner(run: ServiceManagerSpawnSync): WindowsPowerShel
  * Whether `facts` is this launcher's supervisor: a powershell running the
  * launcher script, the same identity `queryWindowsSupervisor` checks.
  */
-function isLauncherSupervisor(
+export function isLauncherSupervisor(
   facts: WindowsProcessFacts,
   launcherPath: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -1069,7 +1069,7 @@ const LAUNCHER_START_INFO_LINE = /^\$startInfo\.(FileName|Arguments) = '((?:[^']
  * Proving the live brain against the caller's command alone refused every such
  * pair, which aborted Windows update installs from 1.2.112 on.
  */
-function readLauncherBrainCommand(launcherPath: string): AdeServiceCommand | null {
+export function readLauncherBrainCommand(launcherPath: string): AdeServiceCommand | null {
   let script: string;
   try {
     script = fs.readFileSync(launcherPath, "utf8");

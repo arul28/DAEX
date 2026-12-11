@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { pathIsWithinRoot, samePathOnPlatform } from "../../../../shared/pathContainment";
+import { isWindowsTransientLockError, retryWindowsSyncLock } from "./layerFileIo";
 import {
   LAYER_MANIFEST_FILENAME,
   LAYER_MANIFEST_SCHEMA_VERSION,
@@ -167,16 +169,35 @@ export function hasConfiguredPublicKeys(keySet: LayerPublicKeySet | null | undef
   return resolveConfiguredPublicKeys(keySet).size > 0;
 }
 
+const WINDOWS_RESERVED_SEGMENT_RE = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
+const WINDOWS_ILLEGAL_CHAR_RE = /[<>"|?*\x01-\x1f]/;
+
 /**
  * Normalizes and validates a layer-relative file path.
- * Refuses absolute paths, backslashes, NUL bytes, Windows drive prefixes, `.` and `..`.
+ * Refuses absolute paths, backslashes, NUL/control bytes, NTFS-illegal chars,
+ * Windows drive prefixes / alternate data streams (`:`), reserved Windows
+ * device names, trailing dots/spaces, `.` and `..`.
  */
 export function normalizeSafeLayerRelativePath(relPath: string): string | null {
   if (typeof relPath !== "string" || relPath.length === 0) return null;
-  if (relPath.includes("\0") || relPath.includes("\\")) return null;
-  if (relPath.startsWith("/") || /^[A-Za-z]:/.test(relPath)) return null;
+  if (
+    relPath.includes("\0")
+    || relPath.includes("\\")
+    || relPath.includes(":")
+    || WINDOWS_ILLEGAL_CHAR_RE.test(relPath)
+  ) {
+    return null;
+  }
+  if (relPath.startsWith("/")) return null;
   const segments = relPath.split("/");
-  if (segments.some((seg) => seg.length === 0 || seg === "." || seg === "..")) {
+  if (
+    segments.some((seg) =>
+      seg.length === 0
+      || seg === "."
+      || seg === ".."
+      || WINDOWS_RESERVED_SEGMENT_RE.test(seg)
+      || /[ .]$/.test(seg))
+  ) {
     return null;
   }
   return segments.join("/");
@@ -655,15 +676,98 @@ export function parseAndVerifyLayerManifest(input: VerifyLayerManifestInput): La
   };
 }
 
-function isPathStrictlyUnderRoot(candidatePath: string, canonicalRoot: string): boolean {
-  const normRoot = process.platform === "win32" || process.platform === "darwin"
-    ? canonicalRoot.toLowerCase()
-    : canonicalRoot;
-  const normCandidate = process.platform === "win32" || process.platform === "darwin"
-    ? candidatePath.toLowerCase()
-    : candidatePath;
-  const rel = path.relative(normRoot, normCandidate);
-  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+export function isPathStrictlyUnderRoot(
+  candidatePath: string,
+  canonicalRoot: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return (
+    pathIsWithinRoot(canonicalRoot, candidatePath, platform)
+    && !samePathOnPlatform(canonicalRoot, candidatePath, platform)
+  );
+}
+
+export type VerifyInMemoryLayerFilesInput = {
+  manifest: LayerManifest;
+  files: ReadonlyMap<string, Buffer> | Record<string, Buffer>;
+  rejectUndeclaredFiles?: boolean;
+  onEvent?: LayerEventSink;
+};
+
+export type VerifyInMemoryLayerFilesResult =
+  | { ok: true; files: Array<{ normalized: string; buf: Buffer }> }
+  | { ok: false; reason: LayerVerificationFailureReason; detail: string };
+
+/**
+ * Verifies every file declared in a signed manifest against in-memory buffers
+ * before touching disk (Defender-friendly staging: corrupt or mismatched inputs
+ * are rejected without writing disposable files to NTFS).
+ */
+export function verifyInMemoryLayerFiles(
+  input: VerifyInMemoryLayerFilesInput,
+): VerifyInMemoryLayerFilesResult {
+  const getBuffer = (normalized: string, rawPath: string): Buffer | undefined => {
+    if (input.files instanceof Map) {
+      return input.files.get(normalized) ?? input.files.get(rawPath);
+    }
+    const record = input.files as Record<string, Buffer>;
+    return record[normalized] ?? record[rawPath];
+  };
+  const declaredPaths = new Set<string>();
+  const verifiedFiles: Array<{ normalized: string; buf: Buffer }> = [];
+  for (const entry of input.manifest.files) {
+    const normalized = normalizeSafeLayerRelativePath(entry.path);
+    if (!normalized) {
+      return { ok: false, reason: "path_traversal_refused", detail: "Manifest contains unsafe file path." };
+    }
+    declaredPaths.add(normalized);
+    const buf = getBuffer(normalized, entry.path);
+    if (!Buffer.isBuffer(buf)) {
+      return { ok: false, reason: "file_missing", detail: `Missing file buffer for ${normalized}.` };
+    }
+    if (entry.size !== undefined && buf.length !== entry.size) {
+      input.onEvent?.({
+        kind: "hash_mismatch",
+        component: input.manifest.component,
+        layerId: input.manifest.id,
+        reason: "file_size_mismatch",
+      });
+      return {
+        ok: false,
+        reason: "file_size_mismatch",
+        detail: `Layer file ${normalized} size ${buf.length} does not match manifest size ${entry.size}.`,
+      };
+    }
+    const actualSha256 = crypto.createHash("sha256").update(buf).digest("hex");
+    if (actualSha256 !== entry.sha256) {
+      input.onEvent?.({
+        kind: "hash_mismatch",
+        component: input.manifest.component,
+        layerId: input.manifest.id,
+        reason: "file_hash_mismatch",
+      });
+      return {
+        ok: false,
+        reason: "file_hash_mismatch",
+        detail: `Layer file ${normalized} failed SHA-256 verification.`,
+      };
+    }
+    verifiedFiles.push({ normalized, buf });
+  }
+  if (input.rejectUndeclaredFiles) {
+    const suppliedKeys = input.files instanceof Map ? input.files.keys() : Object.keys(input.files);
+    for (const key of suppliedKeys) {
+      const normalized = normalizeSafeLayerRelativePath(key);
+      if (!normalized || !declaredPaths.has(normalized)) {
+        return {
+          ok: false,
+          reason: "undeclared_file_present",
+          detail: `Undeclared file present in signed layer: ${key}`,
+        };
+      }
+    }
+  }
+  return { ok: true, files: verifiedFiles };
 }
 
 /**
@@ -680,11 +784,14 @@ function readFileNoSymlinkNoToctou(
 ): Buffer {
   let rootBeforeStat: fs.Stats;
   try {
-    rootBeforeStat = fs.lstatSync(rootDir);
+    rootBeforeStat = retryWindowsSyncLock(() => fs.lstatSync(rootDir));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
     if (code === "ENOENT") {
       throw new LayerVerificationError("file_missing", `Layer root directory is missing: ${normalizedRelPath}`);
+    }
+    if (isWindowsTransientLockError(error)) {
+      throw new LayerVerificationError("file_lock_busy", `Layer root directory locked during stat: ${normalizedRelPath}`);
     }
     throw new LayerVerificationError("io_error", `Unable to stat layer root directory: ${normalizedRelPath}`);
   }
@@ -701,11 +808,14 @@ function readFileNoSymlinkNoToctou(
     cursor = path.join(cursor, seg);
     let stat: fs.Stats;
     try {
-      stat = fs.lstatSync(cursor);
+      stat = retryWindowsSyncLock(() => fs.lstatSync(cursor));
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
       if (code === "ENOENT") {
         throw new LayerVerificationError("file_missing", `Layer file is missing: ${normalizedRelPath}`);
+      }
+      if (isWindowsTransientLockError(error)) {
+        throw new LayerVerificationError("file_lock_busy", `Layer file locked during stat: ${normalizedRelPath}`);
       }
       throw new LayerVerificationError("io_error", `Unable to stat layer file: ${normalizedRelPath}`);
     }
@@ -728,7 +838,7 @@ function readFileNoSymlinkNoToctou(
   const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
   let fd: number | null = null;
   try {
-    fd = fs.openSync(cursor, openFlags);
+    fd = retryWindowsSyncLock(() => fs.openSync(cursor, openFlags));
     const fdStat = fs.fstatSync(fd);
     if (!fdStat.isFile()) {
       throw new LayerVerificationError("file_missing", `Opened layer file is not a regular file: ${normalizedRelPath}`);
@@ -745,7 +855,7 @@ function readFileNoSymlinkNoToctou(
     // Post-open anchor check: confirm root and every traversed ancestor directory
     // still have the exact same non-symlink inode and canonical realpath remains
     // strictly inside `rootDir` (guards against concurrent ancestor swaps).
-    const rootAfterStat = fs.lstatSync(rootDir);
+    const rootAfterStat = retryWindowsSyncLock(() => fs.lstatSync(rootDir));
     if (
       rootAfterStat.isSymbolicLink()
       || !rootAfterStat.isDirectory()
@@ -755,7 +865,7 @@ function readFileNoSymlinkNoToctou(
       throw new LayerVerificationError("symlink_refused", `Layer root directory changed during open: ${normalizedRelPath}`);
     }
     for (const ancestor of ancestorStats) {
-      const after = fs.lstatSync(ancestor.path);
+      const after = retryWindowsSyncLock(() => fs.lstatSync(ancestor.path));
       if (
         after.isSymbolicLink()
         || !after.isDirectory()
@@ -765,7 +875,7 @@ function readFileNoSymlinkNoToctou(
         throw new LayerVerificationError("symlink_refused", `Layer ancestor directory changed during open: ${normalizedRelPath}`);
       }
     }
-    const resolvedRealPath = fs.realpathSync(cursor);
+    const resolvedRealPath = retryWindowsSyncLock(() => fs.realpathSync(cursor));
     if (!isPathStrictlyUnderRoot(resolvedRealPath, rootDir)) {
       throw new LayerVerificationError("path_traversal_refused", `Layer file escaped root boundary: ${normalizedRelPath}`);
     }
@@ -785,7 +895,7 @@ function readFileNoSymlinkNoToctou(
       while (total < limit) {
         const toRead = Math.min(chunkSize, limit - total);
         const buf = Buffer.allocUnsafe(toRead);
-        const bytesRead = fs.readSync(fd, buf, 0, toRead, null);
+        const bytesRead = retryWindowsSyncLock(() => fs.readSync(fd!, buf, 0, toRead, null));
         if (bytesRead <= 0) break;
         chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
         total += bytesRead;
@@ -798,7 +908,7 @@ function readFileNoSymlinkNoToctou(
       }
       return total === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total);
     }
-    return fs.readFileSync(fd);
+    return retryWindowsSyncLock(() => fs.readFileSync(fd!));
   } catch (error) {
     if (error instanceof LayerVerificationError) throw error;
     const code = (error as NodeJS.ErrnoException)?.code;
@@ -807,6 +917,9 @@ function readFileNoSymlinkNoToctou(
     }
     if (code === "ENOENT") {
       throw new LayerVerificationError("file_missing", `Layer file is missing: ${normalizedRelPath}`);
+    }
+    if (isWindowsTransientLockError(error)) {
+      throw new LayerVerificationError("file_lock_busy", `Layer file locked during read: ${normalizedRelPath}`);
     }
     throw new LayerVerificationError("io_error", `Unable to read layer file: ${normalizedRelPath}`);
   } finally {
@@ -949,24 +1062,32 @@ export type VerifyLayerDirectoryInput = {
 function verifyNoUndeclaredFiles(
   canonicalDir: string,
   declaredPaths: ReadonlySet<string>,
-): { ok: true } | { ok: false; reason: "symlink_refused" | "undeclared_file_present" | "io_error"; detail: string } {
+): { ok: true } | { ok: false; reason: "symlink_refused" | "undeclared_file_present" | "file_lock_busy" | "io_error"; detail: string } {
   const stack: Array<{ absDir: string; relPrefix: string }> = [{ absDir: canonicalDir, relPrefix: "" }];
   while (stack.length > 0) {
     const current = stack.pop()!;
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(current.absDir, { withFileTypes: true });
-    } catch {
-      return { ok: false, reason: "io_error", detail: "Unable to scan layer directory for undeclared files." };
+      entries = retryWindowsSyncLock(() => fs.readdirSync(current.absDir, { withFileTypes: true }));
+    } catch (error) {
+      return {
+        ok: false,
+        reason: isWindowsTransientLockError(error) ? "file_lock_busy" : "io_error",
+        detail: "Unable to scan layer directory for undeclared files.",
+      };
     }
     for (const entry of entries) {
       const relPath = current.relPrefix ? `${current.relPrefix}/${entry.name}` : entry.name;
       const absPath = path.join(current.absDir, entry.name);
       let stat: fs.Stats;
       try {
-        stat = fs.lstatSync(absPath);
-      } catch {
-        return { ok: false, reason: "io_error", detail: `Unable to stat layer entry: ${relPath}` };
+        stat = retryWindowsSyncLock(() => fs.lstatSync(absPath));
+      } catch (error) {
+        return {
+          ok: false,
+          reason: isWindowsTransientLockError(error) ? "file_lock_busy" : "io_error",
+          detail: `Unable to stat layer entry: ${relPath}`,
+        };
       }
       if (stat.isSymbolicLink()) {
         return { ok: false, reason: "symlink_refused", detail: `Symlink refused in layer directory: ${relPath}` };
@@ -1005,8 +1126,11 @@ export function verifyLayerDirectory(input: VerifyLayerDirectoryInput): LayerDir
 
   let rootStat: fs.Stats;
   try {
-    rootStat = fs.lstatSync(input.dir);
-  } catch {
+    rootStat = retryWindowsSyncLock(() => fs.lstatSync(input.dir));
+  } catch (error) {
+    if (isWindowsTransientLockError(error)) {
+      return { ok: false, reason: "file_lock_busy", detail: "Layer directory is locked." };
+    }
     return { ok: false, reason: "manifest_missing", detail: "Layer directory does not exist." };
   }
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
@@ -1014,12 +1138,16 @@ export function verifyLayerDirectory(input: VerifyLayerDirectoryInput): LayerDir
   }
   let canonicalDir: string;
   try {
-    canonicalDir = fs.realpathSync(input.dir);
+    canonicalDir = retryWindowsSyncLock(() => fs.realpathSync(input.dir));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
     return {
       ok: false,
-      reason: code === "ENOENT" ? "manifest_missing" : "io_error",
+      reason: code === "ENOENT"
+        ? "manifest_missing"
+        : isWindowsTransientLockError(error)
+          ? "file_lock_busy"
+          : "io_error",
       detail: "Unable to resolve layer directory.",
     };
   }

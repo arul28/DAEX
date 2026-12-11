@@ -16,7 +16,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isDirectExecution } from "../../beta/beta-lib.mjs";
-import { brainPackagedPath, LAYER_PLATFORM, LAYER_RELEASE_FILE, LAYER_RELEASE_SIGNATURE_FILE } from "./build-signed-layers.mjs";
+import {
+  brainPackagedPath,
+  LAYER_PLATFORM,
+  LAYER_PLATFORMS,
+  LAYER_RELEASE_FILE,
+  LAYER_RELEASE_SIGNATURE_FILE,
+} from "./build-signed-layers.mjs";
 import { SHELL_COMPAT_MATCH_FIELDS } from "./shell-compat.mjs";
 import {
   openAsar,
@@ -42,6 +48,13 @@ function appliedViewProblems(release) {
   const problems = [];
   if (!release.appId) problems.push("layer-release.json has no appId");
   if (release.platform !== LAYER_PLATFORM) problems.push(`layer-release.json platform is ${release.platform}, not ${LAYER_PLATFORM}`);
+  const expectedPlatforms = [...LAYER_PLATFORMS].sort().join(",");
+  const actualPlatforms = Array.isArray(release.platforms)
+    ? [...new Set(release.platforms.filter((entry) => typeof entry === "string"))].sort().join(",")
+    : "";
+  if (!Array.isArray(release.platforms) || release.platforms.length !== LAYER_PLATFORMS.length || actualPlatforms !== expectedPlatforms) {
+    problems.push(`layer-release.json platforms is ${JSON.stringify(release.platforms)}, expected ${JSON.stringify(LAYER_PLATFORMS)}`);
+  }
   if (release.kind === "brain_only") problems.push("layer-release.json kind brain_only is never valid with a media record");
   const expected = release.kind === "renderer_only" ? ["desktop"] : ["desktop", "brain"];
   const carried = Object.keys(release.components ?? {}).sort();

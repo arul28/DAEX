@@ -400,7 +400,9 @@ export function createDaexUiProtocolHandler(
   const getRealRoot = (): string => {
     if (cachedRealRoot) return cachedRealRoot;
     try {
-      cachedRealRoot = fs.realpathSync(resolvedRootFallback);
+      // Use `realpathSync.native` so Windows 8.3 short paths (e.g. `RUNNER~1`)
+      // expand identically to `fsp.realpath(candidatePath)` below.
+      cachedRealRoot = (fs.realpathSync.native ?? fs.realpathSync)(resolvedRootFallback);
       return cachedRealRoot;
     } catch {
       return resolvedRootFallback;

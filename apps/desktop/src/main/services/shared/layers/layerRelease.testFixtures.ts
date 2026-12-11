@@ -165,6 +165,7 @@ export function buildLayerReleaseFixture(args: {
     schema: 1,
     appId: "daex",
     platform: "darwin",
+    platforms: ["darwin", "win32"],
     kind,
     version: args.version,
     seq: args.seq,
