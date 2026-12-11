@@ -263,16 +263,16 @@ function ProviderUsageAttribution({ provider, onNavigate }: { provider: UsagePro
   const rows = summary.rows.filter((row) => row.turns > 0 || (row.helperCalls ?? 0) > 0).slice(0, TRAY_TOP_SESSIONS);
   if (!machineLine && rows.length === 0) return null;
   return (
-    <div className="mx-1.5 mt-1 flex min-w-0 flex-col gap-0.5 border-t border-[color:var(--kit-rule)] pt-1.5" data-usage-attribution={provider}>
-      <div className="flex min-w-0 items-baseline gap-2 px-1.5">
-        <span className={cn(USAGE_TEXT.micro, "font-medium text-fg")}>Top usage · 7d</span>
-        <span className="flex-none text-[10.5px] text-[color:var(--kit-text-3)]">This computer</span>
+    <div className="mx-1.5 mt-1 flex min-w-0 flex-col gap-0.5 border-t border-[color:var(--kit-rule)] pt-2" data-usage-attribution={provider}>
+      <div className="flex min-w-0 items-baseline gap-1.5">
+        <span className={cn(USAGE_TEXT.micro, "flex-none whitespace-nowrap font-medium text-fg")}>Top usage · 7d</span>
+        <span className="flex-none whitespace-nowrap text-[10.5px] text-[color:var(--kit-text-3)]">This computer</span>
         {machineLine ? (
           <span className="min-w-0 truncate text-[10.5px] text-[color:var(--kit-text-3)]" title={machineLine}>· {machineLine}</span>
         ) : null}
       </div>
       {rows.length === 0 ? (
-        <div className="usage-footnote px-1.5">No {BRAND.NAME} chats on this computer used {humanizeProvider(provider)} in the last 7 days.</div>
+        <div className="usage-footnote">No {BRAND.NAME} chats on this computer used {humanizeProvider(provider)} in the last 7 days.</div>
       ) : rows.map((row) => {
         const target = targetOf(row);
         const numbersTitle = turnUsageRowNumbersTitle(row);
@@ -293,7 +293,7 @@ function ProviderUsageAttribution({ provider, onNavigate }: { provider: UsagePro
         const rowClass = "grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2 rounded-md px-1.5 py-1 text-left";
         const open = target.open;
         return (
-          <div key={row.sessionId ?? target.label} className="group flex min-w-0 items-center gap-0.5">
+          <div key={row.sessionId ?? target.label} className="group -mx-1.5 flex min-w-0 items-center gap-0.5">
             {open ? (
               <button
                 type="button"
