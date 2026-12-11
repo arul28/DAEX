@@ -36,7 +36,7 @@ import path from "node:path";
 import { terminateProcessTree } from "../../shared/processExecution";
 import type { LoginImportReadRequest, LoginImportReadResponse } from "./loginImportRead";
 import { BRAND } from "../../../../shared/brand";
-import { resolveVerifiedWorkerForkTarget } from "../../shared/layers/workerFork";
+import { resolveVerifiedWorkerSpawnArgs } from "../../shared/layers/workerFork";
 
 export type LoginImportReadWorkerOptions = {
   /** Injected for tests. */
@@ -101,20 +101,12 @@ export function readLoginImportSourceInWorker(
     if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = "1";
     let child: ChildProcessWithoutNullStreams;
     try {
-      let workerArgs: string[];
-      if (!options.workerPath && !workerPath.endsWith(".ts")) {
-        const target = resolveVerifiedWorkerForkTarget({
-          entryName: "loginImportReadWorker.cjs",
-          fallbackWorkerPath: workerPath,
-          workerArgs: [],
-        });
-        workerArgs = [target.modulePath, ...target.args];
-      } else {
-        workerArgs = [...(workerPath.endsWith(".ts") ? process.execArgv : []), workerPath];
-      }
       child = spawnWorker(
         process.execPath,
-        workerArgs,
+        resolveVerifiedWorkerSpawnArgs({
+          entryName: options.workerPath ? null : "loginImportReadWorker.cjs",
+          workerPath,
+        }),
         { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true },
       ) as ChildProcessWithoutNullStreams;
     } catch (error) {

@@ -272,6 +272,17 @@ Beta is an update track of the normal install, not a separate app: same
     explicitly set) in-process. Desktop (`localRuntimeConnectionPool.ts` and
     `adeCliService.ts`) resolves active `brain` and `skills` layers through the
     same shared helpers.
+  - **Workers and renderer files inside a layer** (`workerFork.ts`,
+    `execStub.ts`, `resolveLayerEntryRelativePath` in `layerVerifier.ts`): a
+    file that built-in code finds next to its entry is looked up beside the
+    layer's `manifest.entry` first, then at the layer root. A desktop layer
+    keeps the asar layout, so its workers are `dist/main/<worker>.cjs` and its
+    renderer is `dist/renderer/`; a brain layer keeps its workers beside
+    `cli.cjs`. Every bundled worker (`ptyHostWorker`, the SDK workers,
+    `usageLedgerWorker`, `loginImportReadWorker`, `messagesReadWorker`,
+    `onboardingDiscoveryWorker`) starts through `layer-exec.cjs` with the exact
+    manifest path, so the child runs the signed bytes from memory with the
+    layer's `__dirname`. Unsafe worker names are refused.
 - **macOS fast signed-layer updates (Wave 3)**: a release that changes only
   JavaScript reaches a Mac as a few MB of signed layers instead of the full
   app archive. Windows and Linux keep full updates (Windows comes in Wave 4).
@@ -374,7 +385,8 @@ Beta is an update track of the normal install, not a separate app: same
   builds register `daex-ui` as a standard secure scheme (`daexUiProtocol.ts`),
   serve renderer assets exclusively for host `app` (from a verified in-memory
   layer reader via `globalThis.__daexBoot?.getVerifiedReader?.("desktop")` when
-  active, else `dist/renderer/` with strict traversal/symlink containment and
+  active, reading `dist/renderer/<asset>` beside the layer's `dist/main` entry
+  and answering 404 for an asset the layer does not declare, else `dist/renderer/` with strict traversal/symlink containment and
   HTTP `Range` byte serving for `.mp4` media), and enforce strict
   `daex-ui://app` origin checks in `trustedRendererSender.ts` (dropping the
   legacy `file:` suffix check). On first packaged launch after upgrading,

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { normalizeSafeLayerRelativePath, resolveLayerEntryRelativePath } from "./layerVerifier";
 import type { LayerComponent, VerifiedLayerReader } from "./types";
 
 /**
@@ -117,13 +118,19 @@ export function resolveVerifiedWorkerForkTarget(options: {
     };
   }
 
+  const safeEntryName = normalizeSafeLayerRelativePath(options.entryName);
+  if (!safeEntryName) {
+    throw new Error(
+      `Refusing to fork worker with an unsafe entry name in layered boot (${ctx.component}:${ctx.layerId}).`,
+    );
+  }
   const builtinPath = resolveImmutableBuiltinWorkerPath(
-    options.entryName,
+    safeEntryName,
     ctx.builtinWorkerDirs,
   );
   if (!builtinPath) {
     throw new Error(
-      `Refusing to fork worker "${options.entryName}" in layered boot (${ctx.component}:${ctx.layerId}) without a trusted immutable built-in worker directory.`,
+      `Refusing to fork worker "${safeEntryName}" in layered boot (${ctx.component}:${ctx.layerId}) without a trusted immutable built-in worker directory.`,
     );
   }
   const layerExecPath = ctx.layerExecPath?.trim() || null;
@@ -133,9 +140,16 @@ export function resolveVerifiedWorkerForkTarget(options: {
     if (ctx.layersRootDir?.trim()) {
       runnerFlags.push(`--layers-root=${ctx.layersRootDir.trim()}`);
     }
+    // Pass the exact manifest path of the signed worker: a desktop layer keeps
+    // workers beside its entry (`dist/main/<worker>.cjs`), a brain layer keeps
+    // them at the root. `layer-exec.cjs` ships with the shell, so an older
+    // runner that only looks up its argument verbatim still finds the file.
+    const layerEntryRelPath = ctx.verifiedReader
+      ? resolveLayerEntryRelativePath(ctx.verifiedReader, safeEntryName) ?? safeEntryName
+      : safeEntryName;
     return {
       modulePath: layerExecPath,
-      args: [...runnerFlags, ctx.component, options.entryName, builtinPath, ...workerArgs],
+      args: [...runnerFlags, ctx.component, layerEntryRelPath, builtinPath, ...workerArgs],
       routedThroughLayerExec: true,
     };
   }
@@ -151,11 +165,34 @@ export function resolveVerifiedWorkerForkTarget(options: {
 }
 
 /**
+ * The argv for `spawn(process.execPath, argv)` of a worker script. A `.ts`
+ * source entry keeps the parent's `execArgv` (the dev loader). A bundled
+ * worker with an `entryName` goes through {@link resolveVerifiedWorkerForkTarget},
+ * so in a signed layer it runs the verified bytes. Pass a null `entryName` for
+ * a caller-supplied worker path that must run as given.
+ */
+export function resolveVerifiedWorkerSpawnArgs(options: {
+  entryName: string | null;
+  workerPath: string;
+}): string[] {
+  if (options.workerPath.endsWith(".ts")) return [...process.execArgv, options.workerPath];
+  if (!options.entryName) return [options.workerPath];
+  const target = resolveVerifiedWorkerForkTarget({
+    entryName: options.entryName,
+    fallbackWorkerPath: options.workerPath,
+    workerArgs: [],
+  });
+  return [target.modulePath, ...target.args];
+}
+
+/**
  * Reads an inline worker bundle (such as `providerInlineImageWorker.cjs` run
  * via `new Worker(source, { eval: true })`) safely:
  * - In built-in mode (no active layer): reads `path.join(fallbackDir, entryName)`.
  * - In an active signed layer: reads verified bytes through the active
- *   `VerifiedLayerReader` (SHA-256 checked) if declared in the manifest, else
+ *   `VerifiedLayerReader` (SHA-256 checked) if the manifest declares the file
+ *   beside the layer entry (`dist/main/<name>` in a desktop layer) or at the
+ *   layer root (`<name>` in a brain layer), else
  *   reads strictly from an immutable `builtinWorkerDirs` path — NEVER from the
  *   writable layer directory!
  */
@@ -174,15 +211,20 @@ export function readVerifiedWorkerSourceSync(options: {
     }
   }
 
-  if (ctx.verifiedReader && ctx.verifiedReader.hasFile(options.entryName)) {
+  const safeEntryName = normalizeSafeLayerRelativePath(options.entryName);
+  if (!safeEntryName) return null;
+  const layerEntryRelPath = ctx.verifiedReader
+    ? resolveLayerEntryRelativePath(ctx.verifiedReader, safeEntryName)
+    : null;
+  if (ctx.verifiedReader && layerEntryRelPath) {
     try {
-      return ctx.verifiedReader.readFile(options.entryName).toString("utf8");
+      return ctx.verifiedReader.readFile(layerEntryRelPath).toString("utf8");
     } catch {
       // Fail closed to immutable built-in fallback below.
     }
   }
 
-  const builtinPath = resolveImmutableBuiltinWorkerPath(options.entryName, ctx.builtinWorkerDirs);
+  const builtinPath = resolveImmutableBuiltinWorkerPath(safeEntryName, ctx.builtinWorkerDirs);
   if (!builtinPath) return null;
   try {
     return fs.readFileSync(builtinPath, "utf8");

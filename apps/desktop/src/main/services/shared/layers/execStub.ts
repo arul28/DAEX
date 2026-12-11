@@ -2,7 +2,11 @@ import path from "node:path";
 
 import { loadVerifiedModuleFromReader } from "./bootShim";
 import { createLayerStore } from "./layerStore";
-import { LayerVerificationError, normalizeSafeLayerRelativePath } from "./layerVerifier";
+import {
+  LayerVerificationError,
+  normalizeSafeLayerRelativePath,
+  resolveLayerEntryRelativePath,
+} from "./layerVerifier";
 import {
   DEFAULT_LAYER_STRIKE_THRESHOLD,
   type LayerComponent,
@@ -123,12 +127,18 @@ export function runEntry(
         runtimeEnv: options.runtimeEnv,
       });
 
-  if (resolved.kind === "layer" && resolved.reader.hasFile(safeEntry)) {
+  // A desktop layer keeps workers beside its entry (`dist/main/<worker>.cjs`)
+  // and a brain layer keeps them at the root, so a bare worker name resolves
+  // to the exact signed manifest path before it runs.
+  const layerEntry = resolved.kind === "layer"
+    ? resolveLayerEntryRelativePath(resolved.reader, safeEntry)
+    : null;
+  if (resolved.kind === "layer" && layerEntry) {
     // Pre-verify entry buffer before emitting `onResolved` or compiling any layer
     // JS so a tampered entry file falls back cleanly to the immutable built-in.
     let entryVerified = false;
     try {
-      resolved.reader.readFile(safeEntry);
+      resolved.reader.readFile(layerEntry);
       entryVerified = true;
     } catch (error) {
       const reason = error instanceof LayerVerificationError ? error.reason : "entry_read_failed";
@@ -148,7 +158,7 @@ export function runEntry(
         1,
         Math.trunc(options.strikeThreshold ?? DEFAULT_LAYER_STRIKE_THRESHOLD),
       );
-      const shouldRecordStartupStrike = options.recordStartupStrike ?? (safeEntry === resolved.manifest.entry);
+      const shouldRecordStartupStrike = options.recordStartupStrike ?? (layerEntry === resolved.manifest.entry);
       const recordFailure = (reason: string): void => {
         if (!shouldRecordStartupStrike || healthyMarked || failureRecorded) return;
         failureRecorded = true;
@@ -190,7 +200,7 @@ export function runEntry(
       try {
         const loaded = loadVerifiedModuleFromReader({
           reader: resolved.reader,
-          entryRelPath: safeEntry,
+          entryRelPath: layerEntry,
           allowedNodeModulesPaths: options.allowedNodeModulesPaths,
           virtualBaseDir: resolved.dir,
           hostRequire: options.hostRequire,

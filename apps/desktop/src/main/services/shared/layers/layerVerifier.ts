@@ -182,6 +182,38 @@ export function normalizeSafeLayerRelativePath(relPath: string): string | null {
   return segments.join("/");
 }
 
+/**
+ * Maps a path that built-in code finds next to its own entry (`__dirname`
+ * relative, such as `ptyHostWorker.cjs` or `../renderer/index.html`) to the
+ * manifest path that a signed layer declares for it.
+ *
+ * A desktop layer keeps the asar layout (entry `dist/main/main.cjs`, workers
+ * at `dist/main/<worker>.cjs`); a brain layer keeps its workers at the root
+ * beside `cli.cjs`. This tries the entry's directory first and then the layer
+ * root. It returns null when the result leaves the layer root, is not a safe
+ * relative path, or is not declared in the signed manifest.
+ */
+export function resolveLayerEntryRelativePath(
+  reader: { readonly manifest: { readonly entry?: string }; hasFile: (relPath: string) => boolean },
+  relPath: string,
+): string | null {
+  if (typeof relPath !== "string" || relPath.length === 0) return null;
+  if (relPath.includes("\0") || relPath.includes("\\")) return null;
+  if (relPath.startsWith("/") || /^[A-Za-z]:/.test(relPath)) return null;
+  const entry = typeof reader.manifest.entry === "string"
+    ? normalizeSafeLayerRelativePath(reader.manifest.entry)
+    : null;
+  const entryDir = entry ? path.posix.dirname(entry) : ".";
+  const candidates = [
+    entryDir === "." ? null : normalizeSafeLayerRelativePath(path.posix.normalize(path.posix.join(entryDir, relPath))),
+    normalizeSafeLayerRelativePath(relPath),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && reader.hasFile(candidate)) return candidate;
+  }
+  return null;
+}
+
 function constantTimeStringEqual(left: string, right: string): boolean {
   const a = Buffer.from(left, "utf8");
   const b = Buffer.from(right, "utf8");
