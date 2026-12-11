@@ -2,8 +2,10 @@ import {
   attachmentMedia,
   mediaAttachedText,
   mediaAttachmentPathHint,
+  mediaBytesMatchKind,
   mediaNotSupportedHint,
   MEDIA_KIND_LABEL,
+  type AttachmentMedia,
   type AttachmentMediaKind,
 } from "../../../shared/attachmentMedia";
 import { attachmentAgentPath, attachmentIsReferenceOnly, type AgentChatFileRef } from "../../../shared/types/chat";
@@ -18,6 +20,7 @@ import {
 import type { DroidSdkPdfDocument } from "./droidSdkProtocol";
 import { declaredImageMediaType, isProviderImageByteMediaType } from "./providerInlineImage";
 import {
+  MAX_CHAT_ATTACHMENT_BYTES,
   MAX_PROVIDER_INLINE_FILE_BYTES,
   MAX_PROVIDER_INLINE_IMAGE_BYTES,
   formatAttachmentSize,
@@ -195,4 +198,90 @@ export function droidPdfDocuments(args: {
     mediaText.set(attachment, mediaAttachedText(agentPath, "application/pdf"));
   }
   return { documents, mediaText };
+}
+
+/**
+ * Extensions Codex `localAudio` accepts (`codex-rs/user-input/src/local_media.rs`).
+ * Codex checks `path.extension()` and rejects anything outside these five, and
+ * rejects any audio input over `MAX_PROMPT_AUDIO_INPUT_BYTES` (50 MiB).
+ */
+const CODEX_LOCAL_AUDIO_EXTENSION_BY_MIME: Readonly<Record<string, string>> = {
+  "audio/wav": ".wav",
+  "audio/mpeg": ".mp3",
+  "audio/mp4": ".m4a",
+  "audio/ogg": ".ogg",
+  "audio/webm": ".webm",
+};
+
+export type CodexAudioSkipReason = "unsupported_model" | "unsupported_format" | "too_large" | "invalid_bytes";
+
+export type CodexAudioAttachmentDecision =
+  | { inline: true; media: AttachmentMedia; extension: string; pathText: string }
+  | { inline: false; media: AttachmentMedia; reason: CodexAudioSkipReason; hint: string };
+
+/**
+ * Whether a Codex attachment is an audio file that can go as `localAudio`, or
+ * needs a path hint instead. Returns null for non-audio attachments.
+ */
+export function codexAudioAttachmentDecision(args: {
+  attachment: { type: string; mimeType?: string | null };
+  agentPath: string;
+  supportsAudioInput: boolean;
+  readBytes?: () => Uint8Array | null;
+  byteLength?: number | null;
+}): CodexAudioAttachmentDecision | null {
+  const media = attachmentMedia(args.attachment, args.agentPath);
+  if (!media || media.kind !== "audio") return null;
+  if (!args.supportsAudioInput) {
+    return { inline: false, media, reason: "unsupported_model", hint: mediaNotSupportedHint(args.agentPath, media) };
+  }
+  const extension = CODEX_LOCAL_AUDIO_EXTENSION_BY_MIME[media.type];
+  if (!extension) {
+    return {
+      inline: false,
+      media,
+      reason: "unsupported_format",
+      hint: mediaAttachmentPathHint(args.agentPath, media.type, "Codex reads WAV, MP3, M4A, OGG and WebM audio inline"),
+    };
+  }
+  if (args.byteLength != null && args.byteLength > MAX_CHAT_ATTACHMENT_BYTES) {
+    return {
+      inline: false,
+      media,
+      reason: "too_large",
+      hint: mediaAttachmentPathHint(
+        args.agentPath,
+        media.type,
+        `it is ${formatAttachmentSize(args.byteLength)}, over the ${formatAttachmentSize(MAX_CHAT_ATTACHMENT_BYTES)} inline limit`,
+      ),
+    };
+  }
+  const bytes = args.readBytes?.() ?? null;
+  const resolvedLength = args.byteLength ?? bytes?.byteLength ?? null;
+  if (resolvedLength != null && resolvedLength > MAX_CHAT_ATTACHMENT_BYTES) {
+    return {
+      inline: false,
+      media,
+      reason: "too_large",
+      hint: mediaAttachmentPathHint(
+        args.agentPath,
+        media.type,
+        `it is ${formatAttachmentSize(resolvedLength)}, over the ${formatAttachmentSize(MAX_CHAT_ATTACHMENT_BYTES)} inline limit`,
+      ),
+    };
+  }
+  if (!bytes || !mediaBytesMatchKind(bytes, "audio")) {
+    return {
+      inline: false,
+      media,
+      reason: "invalid_bytes",
+      hint: mediaAttachmentPathHint(args.agentPath, media.type, "its bytes are not a readable audio file"),
+    };
+  }
+  return {
+    inline: true,
+    media,
+    extension,
+    pathText: mediaAttachedText(args.agentPath, media.type),
+  };
 }

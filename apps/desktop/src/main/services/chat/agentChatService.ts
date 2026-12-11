@@ -132,7 +132,7 @@ import {
   type AttachmentLabel,
 } from "../../../shared/attachmentLabels";
 import { attachmentMedia, mediaNotSupportedHint } from "../../../shared/attachmentMedia";
-import { droidPdfDocuments, openCodeMediaFiles } from "./attachmentMediaRouting";
+import { codexAudioAttachmentDecision, droidPdfDocuments, openCodeMediaFiles } from "./attachmentMediaRouting";
 import {
   claimScheduledDraft,
   createDraft,
@@ -335,6 +335,7 @@ import {
   codexServerSupportsForkBeforeTurn,
   codexServerSupportsThreadSample,
   CODEX_COMPACTION_STALL_MS,
+  parseCodexServerVersion,
 } from "./codexAppServerFeatures";
 import {
   buildCodexSamplePrompt,
@@ -7769,7 +7770,7 @@ const defaultClaudeDescriptor = () => getDefaultModelDescriptor("claude");
 const DEFAULT_OPENCODE_DESCRIPTOR = getDefaultModelDescriptor("opencode");
 const DEFAULT_CURSOR_DESCRIPTOR = getDefaultModelDescriptor("cursor");
 const DEFAULT_DROID_DESCRIPTOR = getDefaultModelDescriptor("droid");
-const defaultCodexModel = (): string => defaultCodexDescriptor()?.providerModelId ?? "gpt-6.1-sol";
+const defaultCodexModel = (): string => defaultCodexDescriptor()?.providerModelId ?? "gpt-6.3-astra";
 const defaultClaudeModel = (): string => {
   const descriptor = defaultClaudeDescriptor();
   return descriptor?.providerModelId ?? descriptor?.shortId ?? "sonnet";
@@ -8253,6 +8254,7 @@ const CODEX_REASONING_EFFORTS: Array<{ effort: string; description: string }> = 
   { effort: "xhigh", description: "Extra-high reasoning depth for complex tasks." },
   { effort: "max", description: "Maximum reasoning depth for the hardest problems." },
   { effort: "ultra", description: "Maximum reasoning with automatic task delegation." },
+  { effort: "persistent", description: "Keep working autonomously on long-running tasks." },
 ];
 
 const QUIET_CODEX_NOTIFICATION_METHODS = new Set([
@@ -8589,12 +8591,30 @@ function sessionEffectiveFastMode(
  * is granted per account, so only a live `model/list` can say a model has it.
  */
 const codexCatalogServiceTiersByModel = new Map<string, readonly string[]>();
+const codexCatalogInputModalitiesByModel = new Map<string, readonly string[]>();
 
 function rememberCodexCatalogServiceTiers(keys: Array<string | null | undefined>, tiers: readonly string[] | undefined): void {
   for (const key of keys) {
     const trimmed = key?.trim();
     if (trimmed) codexCatalogServiceTiersByModel.set(trimmed, tiers ?? []);
   }
+}
+
+function rememberCodexCatalogInputModalities(keys: Array<string | null | undefined>, modalities: readonly string[] | undefined): void {
+  if (!modalities) return;
+  for (const key of keys) {
+    const trimmed = key?.trim();
+    if (trimmed) codexCatalogInputModalitiesByModel.set(trimmed, modalities);
+  }
+}
+
+function codexModelSupportsAudioInput(session: AgentChatSession): boolean {
+  const descriptor = resolveSessionModelDescriptor(session);
+  for (const key of [descriptor?.providerModelId, descriptor?.id, session.modelId, session.model]) {
+    const modalities = key ? codexCatalogInputModalitiesByModel.get(key.trim()) : undefined;
+    if (modalities) return modalities.includes("audio");
+  }
+  return Boolean(descriptor?.codexMediaInput?.includes("audio"));
 }
 
 /**
@@ -8822,16 +8842,7 @@ function optionalSubagentModelFields(model?: string | null, reasoningEffort?: st
 }
 
 
-export function parseCodexServerVersion(userAgent: unknown): CodexServerVersion | null {
-  if (typeof userAgent !== "string") return null;
-  const match = /(\d+)\.(\d+)\.(\d+)/.exec(userAgent);
-  if (!match) return null;
-  const [major, minor, patch] = match.slice(1).map(Number);
-  if (![major, minor, patch].every(Number.isSafeInteger)) return null;
-  return { major, minor, patch };
-}
-
-export { codexServerSupportsForkBeforeTurn } from "./codexAppServerFeatures";
+export { codexServerSupportsForkBeforeTurn, parseCodexServerVersion } from "./codexAppServerFeatures";
 
 function isCodexCompactionActive(runtime: CodexRuntime): boolean {
   return runtime.activeCompactions.size > 0;
@@ -17190,11 +17201,17 @@ export function createAgentChatService(args: {
     text_elements: [],
   });
 
-  const stageAttachmentForCodexInput = async (attachment: ResolvedAgentChatFileRef): Promise<string> => {
-    const content = await readResolvedAttachmentBytes(attachment);
+  const stageAttachmentForCodexInput = async (
+    attachment: ResolvedAgentChatFileRef,
+    options?: { bytes?: Buffer; requiredExtension?: string },
+  ): Promise<string> => {
+    const content = options?.bytes ?? await readResolvedAttachmentBytes(attachment);
     const stagedDir = path.join(layout.tmpDir, "agent-chat-attachments");
     fs.mkdirSync(stagedDir, { recursive: true });
-    const baseName = path.basename(attachment.path) || path.basename(attachment._resolvedPath) || "attachment";
+    let baseName = path.basename(attachment.path) || path.basename(attachment._resolvedPath) || "attachment";
+    if (options?.requiredExtension && !baseName.toLowerCase().endsWith(options.requiredExtension)) {
+      baseName = `${baseName}${options.requiredExtension}`;
+    }
     const stagedPath = path.join(stagedDir, `${randomUUID()}-${baseName}`);
     const tempPath = `${stagedPath}.tmp`;
     fs.writeFileSync(tempPath, content);
@@ -17210,6 +17227,7 @@ export function createAgentChatService(args: {
    */
   const buildCodexAttachmentInputItems = async (
     attachments: readonly ResolvedAgentChatFileRef[],
+    options?: { supportsAudioInput?: boolean },
   ): Promise<Array<Record<string, unknown>>> => {
     const labels = labelAttachments(attachments);
     const items: Array<Record<string, unknown>> = [];
@@ -17237,6 +17255,50 @@ export function createAgentChatService(args: {
             text_elements: [],
           });
           continue;
+        }
+      }
+      if (attachment.type === "file") {
+        const agentPath = attachmentAgentPath(attachment);
+        const audioMedia = attachmentMedia(attachment, agentPath);
+        if (audioMedia?.kind === "audio") {
+          const byteLength = resolvedAttachmentDiskSize(attachment);
+          let loadedBytes: Buffer | null = null;
+          // Check model capability, format, and disk size before reading bytes.
+          const preflight = codexAudioAttachmentDecision({
+            attachment,
+            agentPath,
+            supportsAudioInput: options?.supportsAudioInput === true,
+            byteLength,
+          });
+          if (preflight && !preflight.inline && preflight.reason !== "invalid_bytes") {
+            items.push({ type: "text", text: preflight.hint, text_elements: [] });
+            continue;
+          }
+          try {
+            loadedBytes = await readResolvedAttachmentBytes(attachment);
+          } catch {
+            loadedBytes = null;
+          }
+          const decision = codexAudioAttachmentDecision({
+            attachment,
+            agentPath,
+            supportsAudioInput: options?.supportsAudioInput === true,
+            byteLength: loadedBytes?.byteLength ?? byteLength,
+            readBytes: () => loadedBytes,
+          });
+          if (decision?.inline && loadedBytes) {
+            const stagedPath = await stageAttachmentForCodexInput(attachment, {
+              bytes: loadedBytes,
+              requiredExtension: decision.extension,
+            });
+            items.push({ type: "text", text: decision.pathText, text_elements: [] });
+            items.push({ type: "localAudio", path: stagedPath });
+            continue;
+          }
+          if (decision && !decision.inline) {
+            items.push({ type: "text", text: decision.hint, text_elements: [] });
+            continue;
+          }
         }
       }
       const stagedPath = await stageAttachmentForCodexInput(attachment);
@@ -38913,7 +38975,9 @@ export function createAgentChatService(args: {
         text_elements: []
       });
 
-      input.push(...await buildCodexAttachmentInputItems(resolvedAttachments));
+      input.push(...await buildCodexAttachmentInputItems(resolvedAttachments, {
+        supportsAudioInput: codexModelSupportsAudioInput(managed.session),
+      }));
       // Before the turn-start window: a catalog read here must not widen the
       // span in which a queued `turn/started` is taken as this turn.
       const daybreakArgs = await codexDaybreakTurnArgs(managed, runtime);
@@ -60478,8 +60542,18 @@ export function createAgentChatService(args: {
             row.additionalSpeedTiers,
             row.serviceTiers,
           );
+          const inputModalities = Array.isArray(row.inputModalities)
+            ? row.inputModalities
+                .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+                .map((entry) => entry.trim().toLowerCase())
+            : undefined;
           const cyberAccessPrograms = readCodexCyberAccessPrograms(row);
           const daybreakAvailability = readCodexDaybreakAvailability(row);
+          const catalogDescriptor = resolveModelDescriptorForProvider(id, "codex");
+          rememberCodexCatalogInputModalities(
+            [id, catalogDescriptor?.id, catalogDescriptor?.providerModelId],
+            inputModalities,
+          );
 
           return {
             id,
@@ -82663,7 +82737,9 @@ export function createAgentChatService(args: {
           text_elements: [],
         });
       }
-      input.push(...await buildCodexAttachmentInputItems(preparedSteer.resolvedAttachments));
+      input.push(...await buildCodexAttachmentInputItems(preparedSteer.resolvedAttachments, {
+        supportsAudioInput: codexModelSupportsAudioInput(managed.session),
+      }));
 
       let deliveredTurnId = runtime.activeTurnId;
       // "Send after turn" (and a send with no mode, which stages) goes on

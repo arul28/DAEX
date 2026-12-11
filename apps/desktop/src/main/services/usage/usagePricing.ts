@@ -114,7 +114,7 @@ const BUILTIN_PRICING_ALIASES: Record<string, string> = {
   "fable-5-1": "claude-fable-5-1",
   "fable-5": "claude-fable-5-1",
   "fable-5.0": "claude-fable-5-1",
-  astra: "gpt-6.2-astra",
+  astra: "gpt-6.3-astra",
   sol: "gpt-6.2-sol",
   terra: "gpt-6.1-terra",
   luna: "gpt-6-luna",

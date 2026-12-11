@@ -97,7 +97,11 @@ export function resolveComposerEffortFrame(args: {
   if (args.ultrathink) return { kind: "ultrathink" };
   const tiers = args.tiers ?? [];
   const effort = args.effort ?? null;
-  if (tiers.length < 2 || !effort || effort !== tiers[tiers.length - 1]) return null;
+  if (tiers.length < 2 || !effort) return null;
+  const linearTiers = tiers.filter((tier) => tier !== "persistent");
+  const isTopLinear = linearTiers.length >= 2 && effort === linearTiers[linearTiers.length - 1];
+  const isPersistent = effort === "persistent" && tiers.includes("persistent");
+  if (!isTopLinear && !isPersistent) return null;
   return {
     kind: "top",
     ultra: effort === "ultra" || effort === "ultracode",

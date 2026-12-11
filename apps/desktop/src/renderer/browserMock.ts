@@ -1341,7 +1341,7 @@ function createMockAppControl() {
 }
 
 const DEFAULT_BROWSER_MOCK_CODEX_MODEL =
-  getDefaultModelDescriptor("codex")?.id ?? "openai/gpt-6.2-sol";
+  getDefaultModelDescriptor("codex")?.id ?? "openai/gpt-6.3-astra";
 const DEFAULT_BROWSER_MOCK_CLAUDE_MODEL =
   getDefaultModelDescriptor("claude")?.id ?? "anthropic/claude-sonnet-5";
 const BROWSER_MOCK_PREVIEW_CAPABILITY_UNSUPPORTED = {
@@ -6848,6 +6848,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       "anthropic/claude-haiku-5-5",
       "openai/gpt-6-sol",
       "openai/gpt-6-luna",
+      "openai/gpt-6.3-astra",
       "openai/gpt-6.2-sol",
       "openai/gpt-6.2-astra",
       "openai/gpt-6.1-sol",

@@ -6087,6 +6087,10 @@ button, [role="button"] {
   background: linear-gradient(120deg, #f97316, #fbbf24);
 }
 
+.ade-picker-switch[data-tone="persistent"][data-on="true"] {
+  background: linear-gradient(120deg, #f59e0b, #fcd34d);
+}
+
 .ade-picker-switch[data-on="true"]::after {
   transform: translateX(12px);
   background: #fff;

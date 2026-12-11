@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { droidPdfDocuments, openCodeMediaFiles } from "./attachmentMediaRouting";
+import { codexAudioAttachmentDecision, droidPdfDocuments, openCodeMediaFiles } from "./attachmentMediaRouting";
 import { retainedBytesForInline } from "./claudeInlineDocument";
 import { materializeWorkerPdfDocuments } from "./workerAttachmentDocuments";
 
@@ -140,5 +140,60 @@ describe("openCodeMediaFiles", () => {
     expect(routed.hints).toHaveLength(2);
     expect(routed.hints[0]).toContain(video);
     expect(routed.hints[1]).toContain(audio);
+  });
+});
+
+describe("codexAudioAttachmentDecision", () => {
+  it("routes supported audio bytes inline only on audio-capable models and gives path hints for every skip", () => {
+    const mp3Bytes = Buffer.concat([Buffer.from("ID3"), Buffer.alloc(64)]);
+    const oggBytes = Buffer.concat([Buffer.from("OggS"), Buffer.alloc(64)]);
+
+    const okMp3 = codexAudioAttachmentDecision({
+      attachment: { type: "file" },
+      agentPath: "/workspace/memo.mp3",
+      supportsAudioInput: true,
+      byteLength: mp3Bytes.byteLength,
+      readBytes: () => mp3Bytes,
+    });
+    expect(okMp3).toMatchObject({ inline: true, extension: ".mp3", pathText: "[File attached (audio/mpeg): /workspace/memo.mp3]" });
+
+    // `.opus` is `audio/ogg`; Codex checks extension strictly, so staging rewrites to `.ogg`.
+    const okOpus = codexAudioAttachmentDecision({
+      attachment: { type: "file" },
+      agentPath: "/workspace/clip.opus",
+      supportsAudioInput: true,
+      byteLength: oggBytes.byteLength,
+      readBytes: () => oggBytes,
+    });
+    expect(okOpus).toMatchObject({ inline: true, extension: ".ogg" });
+
+    // Non-audio model (e.g. GPT-6.2 Sol) gets a path hint instead of failing the turn.
+    const unsupportedModel = codexAudioAttachmentDecision({
+      attachment: { type: "file" },
+      agentPath: "/workspace/memo.mp3",
+      supportsAudioInput: false,
+      byteLength: mp3Bytes.byteLength,
+      readBytes: () => mp3Bytes,
+    });
+    expect(unsupportedModel).toMatchObject({ inline: false, reason: "unsupported_model" });
+
+    // Unsupported format (FLAC) and fake text bytes never go as `localAudio`.
+    const flac = codexAudioAttachmentDecision({
+      attachment: { type: "file" },
+      agentPath: "/workspace/lossless.flac",
+      supportsAudioInput: true,
+      byteLength: 1024,
+      readBytes: () => Buffer.concat([Buffer.from("fLaC"), Buffer.alloc(64)]),
+    });
+    expect(flac).toMatchObject({ inline: false, reason: "unsupported_format" });
+
+    const fakeMp3 = codexAudioAttachmentDecision({
+      attachment: { type: "file" },
+      agentPath: "/workspace/notes.mp3",
+      supportsAudioInput: true,
+      byteLength: 16,
+      readBytes: () => Buffer.from("just plain text!"),
+    });
+    expect(fakeMp3).toMatchObject({ inline: false, reason: "invalid_bytes" });
   });
 });

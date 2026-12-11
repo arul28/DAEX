@@ -27,7 +27,7 @@ import "../../../quickSlots/quickSlots.css";
 import { markFoundHere } from "../../../onboarding/foundFeatures";
 
 /** Every thinking level ADE knows, for a model id the registry does not. */
-const PROFILE_EFFORT_FALLBACK: readonly string[] = ["low", "medium", "high", "xhigh", "max", "ultra", "ultracode"];
+const PROFILE_EFFORT_FALLBACK: readonly string[] = ["low", "medium", "high", "xhigh", "max", "ultra", "ultracode", "persistent"];
 
 const GROUP_ORDER: QuickSlotCommand["group"][] = ["Chat", "Model", "Lane", "Tools", "Navigate"];
 

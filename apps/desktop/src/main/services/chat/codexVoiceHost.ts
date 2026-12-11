@@ -23,6 +23,7 @@ import { codexPlanIncludesVoice } from "../../../shared/codexVoice";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { codexAuthModeFromAccountRead } from "./providerUsageAccount";
 import { codexDisableConfiguredMcpArgs } from "../mcp/codexMcpOff";
+import { parseCodexServerVersion, type CodexAppServerVersion } from "./codexAppServerFeatures";
 
 const REQUEST_TIMEOUT_MS = 30_000;
 /** The relay thread's model: the cheapest model on every voice-capable plan. */
@@ -39,6 +40,7 @@ export type CodexVoiceHostNotification = { method: string; params: Record<string
 
 export type CodexVoiceHost = {
   threadId: string;
+  serverVersion: CodexAppServerVersion | null;
   request: <T = unknown>(method: string, params: unknown) => Promise<T>;
   close: () => void;
 };
@@ -166,10 +168,11 @@ export async function startCodexVoiceHost(args: {
   });
 
   try {
-    await request("initialize", {
+    const initializeResponse = await request<{ userAgent?: unknown }>("initialize", {
       clientInfo: { name: "ade-voice", title: "DAEX voice", version: "1" },
       capabilities: { experimentalApi: true },
     });
+    const serverVersion = parseCodexServerVersion(initializeResponse?.userAgent);
     write({ method: "initialized", params: {} });
     const account = codexAuthModeFromAccountRead(await request("account/read", {}).catch(() => null));
     if (!account) {
@@ -193,7 +196,7 @@ export async function startCodexVoiceHost(args: {
     const threadId = typeof started?.thread?.id === "string" ? started.thread.id : "";
     if (!threadId) throw new Error("Codex did not start a voice thread.");
     logger.info("agent_chat.codex_voice_host_ready", { sessionId, threadId, planType: account.planType });
-    return { threadId, request, close };
+    return { threadId, serverVersion, request, close };
   } catch (error) {
     close();
     throw error;

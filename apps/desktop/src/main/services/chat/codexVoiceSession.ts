@@ -54,6 +54,7 @@ import { markFeatureFound } from "../onboarding/featureFound";
 import { captureFeatureUsedAnalytics, type FeatureAnalytics } from "../analytics/featureProductAnalytics";
 import { startCodexVoiceHost, type CodexVoiceHost } from "./codexVoiceHost";
 import { createVoiceNarration, type VoiceNarrator } from "./codexVoiceNarration";
+import { codexServerSupportsAccountVoiceSettings, type CodexAppServerVersion } from "./codexAppServerFeatures";
 import { BRAND } from "../../../shared/brand";
 import { markExpected } from "../../../shared/expectedError";
 
@@ -76,6 +77,7 @@ export type CodexVoiceRuntime = {
   activeTurnId: string | null;
   awaitingTurnStart: boolean;
   accountPlanType?: string | null;
+  serverVersion?: CodexAppServerVersion | null;
 };
 
 /** The chat surface voice needs; the chat service's managed session satisfies it. */
@@ -107,6 +109,7 @@ export type CodexVoiceSessionDeps<TChat extends CodexVoiceChat, TRuntime extends
 type Transport<TRuntime> = {
   kind: "native" | "host";
   threadId: string;
+  serverVersion: CodexAppServerVersion | null;
   request: (method: string, params: unknown) => Promise<unknown>;
   /** The native runtime, for turn adoption and the working flag. */
   runtime: TRuntime | null;
@@ -580,6 +583,7 @@ export function createCodexVoiceSessions<
     return {
       kind: "native",
       threadId,
+      serverVersion: runtime.serverVersion ?? null,
       runtime,
       request,
       // The chat's runtime keeps running; only the call ends. When OpenAI or
@@ -614,6 +618,7 @@ export function createCodexVoiceSessions<
     return {
       kind: "host",
       threadId: host.threadId,
+      serverVersion: host.serverVersion,
       runtime: null,
       request: (method, params) => host.request(method, params),
       // The host is private to this session: stop the call, then the process.
@@ -759,6 +764,23 @@ export function createCodexVoiceSessions<
       // says and when, which is the only way a Codex chat can be narrated the
       // same way every other provider is. A Codex chat still runs each hand-off
       // as a turn on its own thread — that is the chat, not the forwarding.
+      // Codex 0.174+ (openai/codex#63810) removed per-session `voice` from
+      // `thread/realtime/start` and reads the voice from the user's ChatGPT
+      // account preferences instead. Sync the chosen voice before starting,
+      // without letting a preference write failure block the call itself.
+      const usesAccountVoiceSettings = codexServerSupportsAccountVoiceSettings(transport.serverVersion);
+      if (usesAccountVoiceSettings) {
+        try {
+          await transport.request("account/voiceSettings/write", { voice: preferences.voice });
+        } catch (error) {
+          logger.warn("agent_chat.codex_voice_settings_write_failed", {
+            sessionId: chat.session.id,
+            voice: preferences.voice,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        if (session.finished) throw stopped();
+      }
       session.startSent = true;
       await transport.request("thread/realtime/start", {
         threadId: transport.threadId,
@@ -768,7 +790,7 @@ export function createCodexVoiceSessions<
         delegationAckFiller: true,
         backendReasoningStatus: session.mode === "native",
         clientManagedHandoffs: true,
-        voice: preferences.voice,
+        ...(usesAccountVoiceSettings ? {} : { voice: preferences.voice }),
         version: "v3",
         transport: { type: "webrtc", sdp: offer },
       });

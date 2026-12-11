@@ -2163,7 +2163,7 @@ export function piThinkingLevel(reasoningEffort: string | null | undefined): str
   const normalized = normalizeCliFlagValue(reasoningEffort);
   if (!normalized) return null;
   const lower = normalized.toLowerCase();
-  const thinking = lower === "ultra" || lower === "ultracode" ? "xhigh" : lower;
+  const thinking = lower === "ultra" || lower === "ultracode" || lower === "persistent" ? "xhigh" : lower;
   return (PI_THINKING_LEVELS as readonly string[]).includes(thinking) ? thinking : null;
 }
 
@@ -2191,7 +2191,7 @@ export function resolveMuseCliModelForLaunch(model: string | null | undefined): 
 export function resolveMuseReasoningEffort(reasoningEffort: string | null | undefined): string | null {
   const effort = normalizeCliFlagValue(reasoningEffort)?.toLowerCase();
   if (!effort) return null;
-  const mapped = effort === "ultracode" ? "ultra" : effort;
+  const mapped = effort === "ultracode" || effort === "persistent" ? "ultra" : effort;
   return (MUSE_REASONING_EFFORTS as readonly string[]).includes(mapped) ? mapped : null;
 }
 
@@ -2355,7 +2355,7 @@ export function claudeFastModeSettingsFlags(fastMode: boolean | null | undefined
 export function claudeRuntimeEffortFlags(reasoningEffort: string | null | undefined): string[] {
   const effort = normalizeCliFlagValue(reasoningEffort);
   if (!effort) return [];
-  if (effort === "ultracode") return ["--effort", "xhigh"];
+  if (effort === "ultracode" || effort === "persistent") return ["--effort", "xhigh"];
   return ["--effort", effort];
 }
 
@@ -2560,7 +2560,7 @@ export function antigravityEffortFlags(
 ): string[] {
   const effort = normalizeCliFlagValue(reasoningEffort)?.toLowerCase();
   if (!effort) return [];
-  const mapped = effort === "ultracode" || effort === "ultra" ? "max" : effort;
+  const mapped = effort === "ultracode" || effort === "ultra" || effort === "persistent" ? "max" : effort;
   if (!(ANTIGRAVITY_REASONING_EFFORTS as readonly string[]).includes(mapped)) return [];
   const bare = passthrough ? normalizeCliFlagValue(model) : resolveAntigravityCliModelForLaunch(model);
   const row = bare ? resolveAcpModelDescriptor("antigravity", bare) : undefined;
@@ -2580,7 +2580,7 @@ export function resolveGrokReasoningEffort(reasoningEffort: string | null | unde
   if (!effort) return null;
   // ADE's ladder runs past Grok's: "max" and "ultracode" have no Grok tier, so
   // they land on its highest rather than being passed through and rejected.
-  const mapped = effort === "max" || effort === "ultracode" ? "xhigh" : effort;
+  const mapped = effort === "max" || effort === "ultracode" || effort === "persistent" ? "xhigh" : effort;
   return (GROK_REASONING_EFFORTS as readonly string[]).includes(mapped) ? mapped : null;
 }
 
@@ -2645,7 +2645,7 @@ export function copilotReasoningEffortFlags(reasoningEffort: string | null | und
   const effort = normalizeCliFlagValue(reasoningEffort)?.toLowerCase();
   if (!effort) return [];
   // Claude's `ultracode` is xhigh effort plus its own setting; Copilot has only the effort.
-  const mapped = effort === "ultracode" ? "xhigh" : effort;
+  const mapped = effort === "ultracode" || effort === "persistent" ? "xhigh" : effort;
   if (!(COPILOT_REASONING_EFFORTS as readonly string[]).includes(mapped)) return [];
   return ["--reasoning-effort", mapped];
 }

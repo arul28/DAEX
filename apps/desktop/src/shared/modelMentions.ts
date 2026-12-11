@@ -57,6 +57,7 @@ const EFFORT_LABELS: Record<string, string> = {
   max: "Max",
   ultra: "Ultra",
   ultracode: "Ultracode",
+  persistent: "Persistent",
 };
 
 export function modelMentionEffortLabel(effort: string | null | undefined): string {

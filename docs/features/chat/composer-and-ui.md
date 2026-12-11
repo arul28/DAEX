@@ -374,7 +374,11 @@ form). See [drafts-and-scheduled-send.md](drafts-and-scheduled-send.md).
   those ids.
 - **Reasoning effort:** `ReasoningEffortPicker` (one bar per tier); last effort
   per family (`useReasoningByFamily`). A chat's saved level always shows, read
-  only, when the visible ladder lacks it.
+  only, when the visible ladder lacks it. Models that support Codex
+  **Persistent** mode (`"persistent"`, e.g. GPT-6.3 Astra) keep the linear
+  effort slider (`Light`…`Ultra`) and show a dedicated **Persistent** toggle
+  row directly underneath (desktop and iPhone); toggling it off restores the
+  prior linear effort, and turning it on lights up the composer effort frame.
 - **Message actions** sit under the levels in the same box ("For this
   message"). They are the agent's own features that DAEX has screens for,
   started the way the agent starts them: Antigravity Swarm, Boost, Teamwork
