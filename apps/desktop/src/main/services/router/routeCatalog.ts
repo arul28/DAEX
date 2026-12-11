@@ -281,10 +281,9 @@ export function buildModelRoutes(models: readonly CatalogModel[], snapshot: Mode
     const harness = routeHarnessOf(provider);
     if (!harness) continue;
     const modelId = info.modelId ?? info.id;
-    const linearEfforts = info.reasoningEfforts
-      ?.map((entry) => entry.effort)
-      .filter((effort) => effort !== "persistent") ?? [];
-    const efforts: Array<string | null> = linearEfforts.length ? linearEfforts : [null];
+    const efforts: Array<string | null> = info.reasoningEfforts?.length
+      ? info.reasoningEfforts.map((entry) => entry.effort)
+      : [null];
     const family = families.get(registryFamilyForModelId(modelId));
     for (const effort of efforts) {
       const variant = variantFor(family, effort);
