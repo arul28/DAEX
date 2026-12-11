@@ -10,10 +10,16 @@ import type {
 import { captureLaneSetupAnalytics } from "../../../lib/laneSetupAnalytics";
 import { navigateToAppTarget } from "../../../lib/openExternal";
 import { openChatInWork } from "../../../lib/workSessionRequests";
+import { useAppStore } from "../../../state/appStore";
 import { READABLE_TOAST_DURATION_MS, type ToastInput } from "./toastStore";
 
 /** What a finished lane restore shows: the toast, less its id. */
 export type RestoredLaneToast = Pick<ToastInput, "tone" | "title" | "message" | "durationMs" | "replayMask" | "actions">;
+
+export type RestoreDeletedLaneOptions = {
+  /** When true, jump straight to the restored chat (if any) or the restored lane. */
+  autoOpen?: boolean;
+};
 
 /**
  * Restores a deleted lane on `pin`'s machine and returns what the toast says,
@@ -26,6 +32,7 @@ export async function restoreDeletedLane(
   lane: Pick<DeletedLaneSnapshot, "id" | "laneName" | "uncommitted" | "kind">,
   pin: OpenProjectBinding,
   keptChats: readonly DeletedChat[] = [],
+  options?: RestoreDeletedLaneOptions,
 ): Promise<RestoredLaneToast> {
   let result: RestoreDeletedLaneResult;
   try {
@@ -38,7 +45,21 @@ export async function restoreDeletedLane(
     const chats = await reopenChatsHere(keptChats, result.lane.id, pin);
     result = { ...result, reopenedChats: chats.reopened, chatsNotReopened: chats.failed };
   }
+  // Refresh the active project's lane list so "Open lane" / auto-open finds
+  // the restored lane immediately instead of hitting a stale store snapshot.
+  const store = useAppStore.getState();
+  if (store.projectBinding?.key === pin.key) {
+    await store.refreshLanes({ includeStatus: false }).catch(() => undefined);
+  }
   captureLaneSetupAnalytics({ action: "deleted_lane_restored", outcome: result.restoredUncommitted ? "completed" : "failed" });
+  if (options?.autoOpen) {
+    const newest = result.reopenedChats?.[result.reopenedChats.length - 1] ?? null;
+    if (newest) {
+      openChatInWork({ chatSessionId: newest.chatSessionId, laneId: result.lane.id }, pin);
+    } else {
+      navigateToAppTarget({ kind: "lane", laneId: result.lane.id, machineId: machineIdForBinding(pin) });
+    }
+  }
   return restoredLaneToast(lane, result, pin);
 }
 

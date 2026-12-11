@@ -26879,6 +26879,7 @@ export function AgentChatPane({
                         sessionModelLabel={subagentView ? null : (selectedSession?.modelId ? getModelById(selectedSession.modelId)?.displayName : null) ?? selectedSession?.model ?? null}
                         sessionProvider={transcriptSessionProvider}
                         resolveSpawnedChatProvider={resolveSpawnedChatProvider}
+                        resolveSpawnedChatTitle={resolveSpawnedChatTitle}
                         runtimePin={chatRuntimePin}
                         className="min-h-0 border-0"
                         surfaceMode={surfaceMode}

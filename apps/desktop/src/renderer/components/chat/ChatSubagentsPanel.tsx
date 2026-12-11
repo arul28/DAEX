@@ -1233,36 +1233,43 @@ function SubagentRow({
           emphasis
         />
 
-        <span
-          className={cn(
-            "min-w-0 flex-1 truncate font-sans text-[12.5px] leading-5",
-            isRunning && runningLabelTint,
-            isFailed && "text-rose-200/85",
-            isCompleted && "text-fg/55",
-            isStopped && "text-fg/45",
-            !isRunning && !isFailed && !isCompleted && !isStopped && "text-fg/75",
-          )}
-        >
-          {name}
-          {snapshot.background ? (
-            <span className="ml-1.5 rounded-sm bg-cyan-300/[0.1] px-1 py-px font-sans text-[10px] font-medium text-cyan-200/70">
-              Background
-            </span>
-          ) : null}
-          {snapshot.workflowName ? (
-            <span className="ml-1.5 font-sans text-[11px] tracking-[0.01em] text-amber-300/55">
-              {snapshot.workflowName}
-            </span>
-          ) : kindLabel ? (
-            <span className="ml-1.5 rounded-sm bg-fg/[0.05] px-1 py-px font-sans text-[10px] font-medium text-fg/40">
-              {sentenceCase(kindLabel)}
-            </span>
-          ) : null}
-          {modelAttribution && (compactModelLabel || modelAttribution.effortLabel) ? (
-            <span className="ml-1.5 font-sans text-[11px] tracking-[0.01em] text-fg/45">
-              {[compactModelLabel, modelAttribution.effortLabel].filter(Boolean).join(" · ")}
-              {modelAttribution.inherited ? (
-                <span className="text-fg/28"> · inherited</span>
+        <span className="flex min-w-0 flex-1 flex-col">
+          <span
+            className={cn(
+              "min-w-0 truncate font-sans text-[12.5px] leading-[1.35]",
+              isRunning && runningLabelTint,
+              isFailed && "text-rose-200/85",
+              isCompleted && "text-fg/55",
+              isStopped && "text-fg/45",
+              !isRunning && !isFailed && !isCompleted && !isStopped && "text-fg/75",
+            )}
+            title={name}
+          >
+            {name}
+          </span>
+          {(snapshot.background || snapshot.workflowName || kindLabel || (modelAttribution && (compactModelLabel || modelAttribution.effortLabel))) ? (
+            <span className="mt-0.5 flex min-w-0 items-center gap-1.5 truncate font-sans text-[10.5px] leading-[1.3] text-fg/45">
+              {snapshot.background ? (
+                <span className="shrink-0 rounded-sm bg-cyan-300/[0.1] px-1 py-px font-sans text-[9.5px] font-medium text-cyan-200/75">
+                  Background
+                </span>
+              ) : null}
+              {snapshot.workflowName ? (
+                <span className="truncate tracking-[0.01em] text-amber-300/60">
+                  {snapshot.workflowName}
+                </span>
+              ) : kindLabel ? (
+                <span className="shrink-0 rounded-sm bg-fg/[0.05] px-1 py-px font-sans text-[9.5px] font-medium text-fg/45">
+                  {sentenceCase(kindLabel)}
+                </span>
+              ) : null}
+              {modelAttribution && (compactModelLabel || modelAttribution.effortLabel) ? (
+                <span className="min-w-0 truncate tracking-[0.01em] text-fg/45">
+                  {[compactModelLabel, modelAttribution.effortLabel].filter(Boolean).join(" · ")}
+                  {modelAttribution.inherited ? (
+                    <span className="text-fg/28"> · inherited</span>
+                  ) : null}
+                </span>
               ) : null}
             </span>
           ) : null}

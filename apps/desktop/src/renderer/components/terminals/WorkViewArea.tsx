@@ -76,7 +76,7 @@ import {
   useCliInputMode,
 } from "./cliInputBoxState";
 import { useWorkSidebarTool } from "./useWorkSidebarTool";
-import { isChatToolType, primarySessionLabel, providerFromChatToolType, stripTerminalLabelControls, formatToolTypeLabel } from "../../lib/sessions";
+import { isChatToolType, isGenericSessionTitle, primarySessionLabel, providerFromChatToolType, stripTerminalLabelControls, formatToolTypeLabel } from "../../lib/sessions";
 import { cn } from "../ui/cn";
 import {
   launchProfileForTerminalSession,
@@ -1295,6 +1295,7 @@ export function WorkViewArea({
   pageActive = true,
   lanes,
   sessions,
+  allSessionsById,
   visibleSessions,
   activeItemId,
   draftKind,
@@ -1337,6 +1338,8 @@ export function WorkViewArea({
   lanes: LaneSummary[];
   /** Open-session cross-machine union; active and grid lookups must use it. */
   sessions: TerminalSessionSummary[];
+  /** Unfiltered cross-machine session map so spawned-chat title lookups resolve chats not yet opened in the Work strip. */
+  allSessionsById?: ReadonlyMap<string, TerminalSessionSummary>;
   visibleSessions: TerminalSessionSummary[];
   activeItemId: string | null;
   draftKind: WorkDraftKind;
@@ -1408,10 +1411,25 @@ export function WorkViewArea({
     for (const session of sessions) map.set(session.id, session);
     return map;
   }, [sessions]);
-  const sessionTitleById = useMemo(
-    () => new Map(sessions.map((session) => [session.id, session.title] as const)),
-    [sessions],
-  );
+  const sessionTitleById = useMemo(() => {
+    const laneNameById = new Map<string, string>();
+    for (const lane of lanes) {
+      const name = lane.name?.trim();
+      if (name && lane.laneType !== "primary") laneNameById.set(lane.id, name);
+    }
+    const map = new Map<string, string>();
+    const source = allSessionsById ? allSessionsById.values() : sessions;
+    for (const session of source) {
+      const label = primarySessionLabel(session);
+      if (label && !isGenericSessionTitle(session, label)) {
+        map.set(session.id, label);
+      } else if (session.laneId) {
+        const laneName = laneNameById.get(session.laneId);
+        if (laneName) map.set(session.id, laneName);
+      }
+    }
+    return map;
+  }, [allSessionsById, lanes, sessions]);
 
   const showingDraft = activeItemId == null;
   const projectKey = useAppStore(selectActiveProjectStateKey);

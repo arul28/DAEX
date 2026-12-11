@@ -2058,9 +2058,11 @@ function AppNavigationBridge() {
     }
 
     if (target.kind === "lane") {
-      // An owned link was routed to this window because it holds the lane's
-      // project, which may have just opened.
-      const lane = target.ownership && !options.forceLocal
+      // An owned link (or an internal in-app jump to a just-restored/created
+      // local lane) may arrive before the lane store finishes refreshing.
+      const isInternalLocalTarget = !target.envelope
+        && (!target.machineId || readOtherMachinesNow().isActiveMachine(target.machineId));
+      const lane = (target.ownership || isInternalLocalTarget) && !options.forceLocal
         ? await waitForLane(() => localLane(target.laneId, target.machineId))
         : localLane(target.laneId, target.machineId);
       const laneMachineId = lane ? null : await otherMachineIdForLane(target.laneId, target.machineId);

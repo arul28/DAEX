@@ -501,6 +501,7 @@ export function RecentlyDeletedSection() {
   const [targetLaneId, setTargetLaneId] = React.useState("");
   const [running, setRunning] = React.useState<{ key: string; kind: "reopen" | "remove" | "restore" | "drop" } | null>(null);
   const [actionError, setActionError] = React.useState<{ key: string; message: string } | null>(null);
+  const [openAfterRestore, setOpenAfterRestore] = React.useState(true);
 
   const entries = React.useMemo(() => buildEntries(machines), [machines]);
   const counts = React.useMemo(() => {
@@ -596,7 +597,7 @@ export function RecentlyDeletedSection() {
             : chatTitle(chat),
         actions: [{ label: cli ? "Open session" : "Open chat", onClick: () => openChatInWork(result, source.pin) }],
       });
-      openChatInWork(result, source.pin);
+      if (openAfterRestore) openChatInWork(result, source.pin);
     } catch (error) {
       setActionError({ key: entry.key, message: errorText(error) });
       // Reopened from the list without the dialog: open it to show why.
@@ -605,7 +606,7 @@ export function RecentlyDeletedSection() {
       setRunning(null);
       reload(source.pin.key);
     }
-  }, [reload, running, targetLaneId]);
+  }, [openAfterRestore, reload, running, targetLaneId]);
 
   const remove = React.useCallback(async (entry: ChatEntry) => {
     if (running) return;
@@ -634,7 +635,10 @@ export function RecentlyDeletedSection() {
     const { lane, source } = entry;
     setRunning({ key: entry.key, kind: "restore" });
     try {
-      showToast({ id: TOAST_ID, ...(await restoreDeletedLane(lane, source.pin, entry.chats)) });
+      showToast({
+        id: TOAST_ID,
+        ...(await restoreDeletedLane(lane, source.pin, entry.chats, { autoOpen: openAfterRestore })),
+      });
     } catch (error) {
       showToast({
         id: TOAST_ID,
@@ -647,7 +651,7 @@ export function RecentlyDeletedSection() {
       setRunning(null);
       reload(source.pin.key);
     }
-  }, [reload, running]);
+  }, [openAfterRestore, reload, running]);
 
   const drop = React.useCallback(async (entry: LaneEntry) => {
     if (running) return;
@@ -704,6 +708,17 @@ export function RecentlyDeletedSection() {
       }}
       placeholder="Search lanes and chats"
       searchLabel="Search deleted lanes and chats"
+      trailing={(
+        <label className="inline-flex cursor-pointer select-none items-center gap-1.5 text-[12px] text-fg/65 hover:text-fg/85">
+          <input
+            type="checkbox"
+            checked={openAfterRestore}
+            onChange={(event) => setOpenAfterRestore(event.target.checked)}
+            className="h-3.5 w-3.5 rounded border-fg/25 accent-[var(--color-accent)]"
+          />
+          <span>Open after restoring</span>
+        </label>
+      )}
     />
   ) : null;
 
