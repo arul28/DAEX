@@ -85,8 +85,10 @@ import { CLOUD_PLANS } from "./plans";
 import { forgetNomacLabel, nomacSignatureValid, phoneLabelFor, sessionOf, userIdOfLabel, webhookEndReason } from "./phoneNomac";
 import { LIVE_STATES, isoMs, sentryCode, type PhoneRead, type PhoneSession, type PhoneWhere } from "./phoneProvider";
 import { forgetRevylAccount } from "./phoneRevyl";
-import { isRevylBuildAction, routeRevylBuild, type RevylBuildEnd } from "./phoneRevylBuild";
-import { PHONE_PROVIDERS, abilitiesByRequest, abilityWords, buildGaps, clientDrives, heldToUnsureStart, nextAbilities, pickedProviderOf, recordBuildGap, revylLimitEndsAt, revylLimitMicros, revylMinutesLeft, revylSpentMicros, routeForBuilds, routeForNeeds, routeOf, startOnRoute, type PhoneRoute } from "./phoneRoute";
+import { isRevylBuildAction, routeRevylBuild, type AppStoreConnectKey, type RevylBuildEnd } from "./phoneRevylBuild";
+import { readVaultItem, type RelayEnv } from "./accountVault";
+import { ACCOUNT_SCOPE_ALL } from "../../../desktop/src/shared/accountSettingsScope";
+import { PHONE_PROVIDERS, abilitiesByRequest, abilityWords, buildGaps, clientDrives, heldToUnsureStart, nextAbilities, phoneBusy, pickedProviderOf, recordBuildGap, revylLimitEndsAt, revylLimitMicros, revylMinutesLeft, revylSpentMicros, routeForBuilds, routeForNeeds, routeOf, startOnRoute, type PhoneRoute } from "./phoneRoute";
 import { phoneViewerPage } from "./phoneViewerPage";
 import { CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_PROVIDER_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
 import { warnHours } from "./hoursWarnings";
@@ -1136,6 +1138,7 @@ async function routePhoneCall(request: Request, env: CloudEnv, userId: string, p
       phoneId: revylPhone,
       mayBuild: revylPhone ? async () => null : () => buildRefusal(env, userId, body, picked, now, waitUntil),
       onEnded: (end, job) => captureBuildEnd(env, userId, end, job, now, waitUntil),
+      release: { refusal: () => releaseRefusal(env, userId, now), key: () => appStoreKeyOf(env, request) },
     });
   }
   if (!row) return fail("phone_not_running", "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
@@ -1199,6 +1202,56 @@ async function buildRefusal(env: CloudEnv, userId: string, body: Record<string, 
   if (routed instanceof Response) return routed;
   if (routed.order[0] !== "revyl") return fail("phone_builds_on_phone", "This account's cloud iPhone builds on the phone itself, so a build starts the phone.", 409);
   return null;
+}
+
+/** Said to a Free account that asks for a signed release. */
+const RELEASE_NEEDS_PAID = "Signed App Store builds in DAEX Cloud come with the paid plans. Pick a plan in Settings › DAEX Cloud, or release from a Mac on the account (daex machines list --projects --text lists them).";
+
+/**
+ * Why a signed release (`build.release`, and its upload) may not run now, or
+ * null when it may. A release runs on Revyl's runners alone and starts no
+ * phone, so it spends no credits: it is held to the pause, a paid plan (Free
+ * is told so, 402 `phone_needs_paid`), and the paid plan's Revyl limit, which
+ * its runner time counts in like any build's (`revylSpentMicros`; never named
+ * to the person). One account read and one spend read.
+ */
+async function releaseRefusal(env: CloudEnv, userId: string, now: number): Promise<Response | null> {
+  if (env.CLOUD_PHONES_PAUSED?.trim() === "1") return fail("phone_paused", "New DAEX Cloud builds are paused for a moment. Try again soon.", 503);
+  if (!PHONE_PROVIDERS.revyl.canStart(env)) return fail("phone_unavailable", "Signed App Store builds aren't available in DAEX Cloud right now. Release from a Mac on the account, or try again later.", 503);
+  const account = await loadAccount(env, userId, now);
+  if (routesAsFree(account)) return fail("phone_needs_paid", RELEASE_NEEDS_PAID, 402);
+  const plan = planIdOf(account);
+  if (revylMinutesLeft(revylLimitMicros(CLOUD_PLANS[plan].priceUsd), await revylSpentMicros(env, userId, account.period_start, now)) === 0) {
+    logCloud("cloud.phone_revyl_limit", { userId, plan, release: true });
+    return phoneBusy("paid");
+  }
+  return null;
+}
+
+/**
+ * The account's App Store Connect key for a release, read from its vault
+ * with the caller's own token (`{ scope: all, kind: integration, key:
+ * appstore }`: `{ keyId, issuerId, privateKeyPem }`, written by `daex
+ * integrations connect appstore`). Held in memory for the one call: never
+ * stored here or logged. A missing key says how to connect one (409
+ * `appstore_not_connected`); an unread vault says to try again.
+ */
+async function appStoreKeyOf(env: CloudEnv, request: Request): Promise<AppStoreConnectKey | Response> {
+  const authorization = request.headers.get("authorization");
+  const read = authorization ? await readVaultItem(env as RelayEnv, authorization, { scope: ACCOUNT_SCOPE_ALL, kind: "integration", key: "appstore" }) : null;
+  if (!read?.ok) return fail("vault_unavailable", "DAEX couldn't read this account's App Store Connect key right now. Try again in a moment.", 503);
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    const value = read.value?.value ? JSON.parse(read.value.value) as unknown : null;
+    parsed = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  } catch {
+    parsed = null;
+  }
+  const { keyId, issuerId, privateKeyPem } = parsed ?? {};
+  if (typeof keyId !== "string" || typeof issuerId !== "string" || typeof privateKeyPem !== "string") {
+    return fail("appstore_not_connected", "This account has no App Store Connect key. Connect one with daex integrations connect appstore (an Admin key, so the release can sign the app), then run the release again.", 409);
+  }
+  return { keyId, issuerId, privateKeyPem };
 }
 
 /**

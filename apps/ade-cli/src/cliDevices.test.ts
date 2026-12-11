@@ -3,7 +3,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { parseCliArgs } from "./cli";
+import { parseCliArgs, runCli } from "./cli";
 import { CLOUD_MAC_RUNS_ITS_OWN_SIMULATOR, cloudIphoneCommandRefusal, runDevicesCommand } from "./cliDevices";
 import { localTestSocketPath } from "./test/localSocket";
 
@@ -44,6 +44,7 @@ afterEach(async () => {
 /** A brain on a cloud computer; returns the choices it kept. */
 async function startBrain() {
   const kept: unknown[] = [];
+  const builds: Array<Record<string, unknown>> = [];
   const socketPath = localTestSocketPath(dir, "b.sock");
   const answer = (method: string, params: Record<string, any>): unknown => {
     if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "agent" } };
@@ -53,6 +54,10 @@ async function startBrain() {
     const call = method === "ade/actions/call" ? params.arguments ?? {} : {};
     if (call.domain === "cloud_phone" && call.action === "getStatus") {
       return { domain: "cloud_phone", action: "getStatus", result: { access: "on", reason: null } };
+    }
+    if (call.domain === "cloud_phone" && (call.action === "build" || call.action === "release")) {
+      builds.push(call.args ?? {});
+      return { domain: "cloud_phone", action: call.action, result: { text: "Built.", failed: false } };
     }
     if (call.domain === "chat" && call.action === "setDeviceSource") {
       kept.push(call.args?.source);
@@ -79,7 +84,7 @@ async function startBrain() {
     });
   });
   await new Promise<void>((resolve) => server!.listen(socketPath, resolve));
-  return { kept, socketPath };
+  return { kept, builds, socketPath };
 }
 
 describe("daex devices use on a DAEX Cloud computer", () => {
@@ -113,5 +118,26 @@ describe("daex apple --machine cloud on a DAEX Cloud computer", () => {
   ])("%s", (_name, instanceId, command, expected) => {
     process.env.ADE_CLOUD_INSTANCE_ID = instanceId;
     expect(cloudIphoneCommandRefusal(command)).toBe(expected);
+  });
+});
+
+/**
+ * The folder a cloud build uploads: `--project-root` names it before `apple`
+ * or after the verb, as on a Mac's `daex apple`. Read after the verb only by
+ * the cloud path, it was dropped, and the build silently uploaded whatever
+ * checkout the command ran in.
+ */
+describe("daex apple --machine cloud builds the --project-root folder", () => {
+  it.each([
+    ["before apple", (root: string) => ["--project-root", root, "apple", "build", "--machine", "cloud"]],
+    ["after the verb", (root: string) => ["apple", "build", "--machine", "cloud", "--project-root", root]],
+    ["after the verb, with =", (root: string) => ["apple", "release", "--machine", "cloud", `--project-root=${root}`, "--build-number", "7"]],
+  ])("%s", async (_name, argv) => {
+    const brain = await startBrain();
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(dir, "app-")));
+    const result = await runCli(["--socket", brain.socketPath, ...argv(root), "--json"]);
+    expect(result.exitCode).toBe(0);
+    expect(brain.builds).toHaveLength(1);
+    expect(fs.realpathSync(String(brain.builds[0]!.root))).toBe(root);
   });
 });

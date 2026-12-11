@@ -5522,6 +5522,10 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
       planGuard(args);
       return await service.build(args);
     },
+    release: async (args) => {
+      planGuard(args);
+      return await service.release(args);
+    },
     buildLog: (args) => service.buildLog(args, proof),
   };
 }

@@ -83,7 +83,7 @@ function readArgs(tokens: string[], valueFlags: ReadonlySet<string>, root: () =>
 const VALUE_FLAGS = [
   "--label", "--id", "--find", "--out", "--caption", "--path", "--project", "--scheme", "--target", "--configuration",
   "--bundle-id", "--app", "--grep", "--since", "--wait-for", "--timeout-ms", "--hold-ms", "--duration-ms", "--device",
-  "--only", "--env", "--value", "--url", "--needs", "--seconds", "--xcode",
+  "--only", "--env", "--value", "--url", "--needs", "--seconds", "--xcode", "--build-number", "--team",
 ] as const;
 type ValueFlag = (typeof VALUE_FLAGS)[number];
 const VALUE_FLAG_SET: ReadonlySet<string> = new Set(VALUE_FLAGS);
@@ -305,6 +305,18 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
   relaunch: (args) => relaunchCall(args, "relaunch"),
   // A compile check with no phone: the build alone, where builds run before the phone (status says).
   build: (args) => ({ action: "build", args: buildArgs(args), timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS, label: "build with no cloud iPhone" }),
+  // A signed App Store build sent to App Store Connect (TestFlight), with no Mac and no phone: Release unless named.
+  release: (args) => {
+    const buildNumber = flag(args, "--build-number");
+    const team = flag(args, "--team");
+    const bundleId = flag(args, "--bundle-id");
+    return {
+      action: "release",
+      args: { ...buildArgs(args), ...(buildNumber ? { buildNumber } : {}), ...(team ? { team } : {}), ...(bundleId ? { bundleId } : {}) },
+      timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS,
+      label: "signed App Store release",
+    };
+  },
   "build-log": (args) => {
     const job = args.words[0];
     if (!job) throw new CliUsageError("daex apple build-log <build id> [--out <file>] [--grep <pattern>] (a failed build's answer names its id).");
@@ -582,6 +594,45 @@ function buildRoot(options: GlobalOptions): string {
     // Not in a git checkout: the resolved workspace below.
   }
   return resolveRoots(options).workspaceRoot;
+}
+
+/** The root flags a Mac's `daex apple` reads after its verb, as the global flag each one is. */
+const ROOT_FLAGS: Readonly<Record<string, "--project-root" | "--workspace-root">> = {
+  "--project-root": "--project-root",
+  "--root": "--project-root",
+  "--workspace-root": "--workspace-root",
+};
+
+/**
+ * `--project-root <dir>` (or `--root`, `--workspace-root`) after the verb of
+ * a cloud `daex apple` command, as a Mac's `daex apple` takes it: taken out of
+ * the verb's arguments and handed back (`roots`) to apply as the global flag,
+ * so `daex apple launch --machine cloud --project-root <dir>` builds that
+ * folder, as it does with the flag before `apple`. A verb's own flag value
+ * (`--label --root`) and everything after `--` stay as they are.
+ */
+export function takeCloudRootFlags(command: readonly string[]): { command: string[]; roots: Array<["--project-root" | "--workspace-root", string]> } {
+  const end = command.indexOf("--");
+  const head = end >= 0 ? command.slice(0, end) : [...command];
+  const kept: string[] = [];
+  const roots: Array<["--project-root" | "--workspace-root", string]> = [];
+  for (let index = 0; index < head.length; index += 1) {
+    const token = head[index]!;
+    const eq = token.startsWith("--") ? token.indexOf("=") : -1;
+    const named = eq > 0 ? ROOT_FLAGS[token.slice(0, eq)] : Object.hasOwn(ROOT_FLAGS, token) ? ROOT_FLAGS[token] : undefined;
+    if (named && eq > 0) {
+      roots.push([named, token.slice(eq + 1)]);
+    } else if (named && index + 1 < head.length) {
+      roots.push([named, head[index + 1]!]);
+      index += 1;
+    } else if (VALUE_FLAG_SET.has(token) && index + 1 < head.length) {
+      kept.push(token, head[index + 1]!);
+      index += 1;
+    } else {
+      kept.push(token);
+    }
+  }
+  return { command: [...kept, ...(end >= 0 ? command.slice(end) : [])], roots };
 }
 
 /**

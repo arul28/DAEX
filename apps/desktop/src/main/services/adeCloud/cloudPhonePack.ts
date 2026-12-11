@@ -11,9 +11,10 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Transform } from "node:stream";
+import { Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { createGzip } from "node:zlib";
+import { promisify } from "node:util";
+import { crc32, createDeflateRaw, createGzip, deflateRaw } from "node:zlib";
 import { resolveTrustedWindowsTool } from "../../../../../ade-cli/src/lib/trustedWindowsTools";
 import { isPathInside, pathComparisonKey } from "../shared/pathCompare";
 import { isPathEscapeError, resolvePathWithinRoot } from "../shared/utils";
@@ -671,6 +672,187 @@ export async function packApp(appPath: string): Promise<Packed> {
     await walk(path.basename(appPath));
     return entries;
   });
+}
+
+const deflateRawAsync = promisify(deflateRaw);
+/** A file up to this size is compressed in memory on the thread pool; a larger one streams through deflate. */
+const ZIP_IN_MEMORY_BYTES = 4 * 1024 ** 2;
+/** Plain zip's limits (no zip64): its entry count, and its sizes and offsets. A bundle past them goes through a runner. */
+const ZIP_MAX_ENTRIES = 0xffff;
+const ZIP_MAX_OFFSET = 0xffffffff;
+/** Writes go to disk in pieces this big. */
+const ZIP_WRITE_CHUNK = 1024 ** 2;
+/** Zip's flags: sizes and CRC in a descriptor after the data (a streamed file), and UTF-8 names. */
+const ZIP_DESCRIPTOR = 0x0008;
+const ZIP_UTF8 = 0x0800;
+/** "Made by" Unix, zip 2.0: a reader takes each entry's mode (an executable, a symlink) from its external attributes. */
+const ZIP_MADE_BY_UNIX = (3 << 8) | 20;
+
+/** A zip entry's time as MS-DOS keeps it: `[time, date]`, local time, 1980 at the earliest. */
+function dosTime(at: Date): [number, number] {
+  const year = Math.max(1980, at.getFullYear());
+  return [(at.getHours() << 11) | (at.getMinutes() << 5) | Math.floor(at.getSeconds() / 2), ((year - 1980) << 9) | ((at.getMonth() + 1) << 5) | at.getDate()];
+}
+
+/** One entry of the zip's central directory, as its local header wrote it. */
+type ZipEntry = { name: Buffer; flags: number; method: number; time: [number, number]; crc: number; compressed: number; size: number; mode: number; offset: number };
+
+/**
+ * A `.zip` of one Simulator `.app` the way Revyl's own CLI makes one
+ * (`ZipAppBundle` in RevylAI/revyl-cli `internal/build/artifact.go`), for
+ * registering it as a build (`build.app_upload`; Revyl takes only a `.zip`
+ * there): every entry under `<Name>.app/` at the top (never `Payload/`, which
+ * is a device `.ipa`), the bundle's folder itself left out, its subfolders
+ * and files in path order, deflated, each with its Unix mode, and each
+ * symlink as one (a framework's `Versions/Current`), its target as its bytes.
+ * Written here with Node alone, the same on macOS, Linux and Windows: on
+ * Windows, where an unpacked bundle lost its modes, each Mach-O binary and
+ * script goes in executable (`runsAsProgram`). Streamed to disk, never held
+ * whole in memory. Over zip's plain limits (65,535 entries, 4 GB) it throws,
+ * and the app goes through a runner instead.
+ */
+export async function packAppZip(appPath: string): Promise<Packed> {
+  const parent = path.dirname(appPath);
+  const top = path.basename(appPath);
+  const out = path.join(os.tmpdir(), `ade-cloud-phone-app-${randomUUID()}.zip`);
+  const handle = await fs.promises.open(out, "wx", 0o600);
+  const hash = createHash("sha256");
+  const entries: ZipEntry[] = [];
+  let offset = 0;
+  let pending: Buffer[] = [];
+  let pendingBytes = 0;
+  const flush = async (): Promise<void> => {
+    if (!pendingBytes) return;
+    const chunk = pending.length === 1 ? pending[0]! : Buffer.concat(pending, pendingBytes);
+    pending = [];
+    pendingBytes = 0;
+    await handle.write(chunk);
+  };
+  const write = async (bytes: Buffer): Promise<void> => {
+    hash.update(bytes);
+    offset += bytes.length;
+    if (offset > UPLOAD_LIMIT_BYTES) throw new CloudPhoneError("The app is over 2 GB packed, more than a cloud iPhone takes.", "pack_too_large");
+    pending.push(bytes);
+    pendingBytes += bytes.length;
+    if (pendingBytes >= ZIP_WRITE_CHUNK) await flush();
+  };
+  const localHeader = (entry: ZipEntry): Buffer => {
+    const head = Buffer.alloc(30);
+    head.writeUInt32LE(0x04034b50, 0);
+    head.writeUInt16LE(20, 4);
+    head.writeUInt16LE(entry.flags, 6);
+    head.writeUInt16LE(entry.method, 8);
+    head.writeUInt16LE(entry.time[0], 10);
+    head.writeUInt16LE(entry.time[1], 12);
+    // A streamed file's CRC and sizes follow its data (`ZIP_DESCRIPTOR`): zero here.
+    head.writeUInt32LE(entry.flags & ZIP_DESCRIPTOR ? 0 : entry.crc >>> 0, 14);
+    head.writeUInt32LE(entry.flags & ZIP_DESCRIPTOR ? 0 : entry.compressed, 18);
+    head.writeUInt32LE(entry.flags & ZIP_DESCRIPTOR ? 0 : entry.size, 22);
+    head.writeUInt16LE(entry.name.length, 26);
+    head.writeUInt16LE(0, 28);
+    return Buffer.concat([head, entry.name]);
+  };
+  /** An entry whose bytes are known (a folder, a symlink, a small file): its sizes in its header. */
+  const addKnown = async (name: string, mode: number, at: Date, data: Buffer, deflate: boolean): Promise<void> => {
+    const packed = deflate && data.length ? await deflateRawAsync(data) : null;
+    // Stored when deflate saves nothing (an image, a compressed asset), as zip does.
+    const smaller = packed && packed.length < data.length ? packed : null;
+    const entry: ZipEntry = { name: Buffer.from(name, "utf8"), flags: ZIP_UTF8, method: smaller ? 8 : 0, time: dosTime(at), crc: crc32(data), compressed: (smaller ?? data).length, size: data.length, mode, offset };
+    entries.push(entry);
+    await write(localHeader(entry));
+    await write(smaller ?? data);
+  };
+  /** A large file, streamed through deflate: its CRC and sizes in a descriptor after its data. */
+  const addStreamed = async (name: string, mode: number, at: Date, full: string): Promise<void> => {
+    const entry: ZipEntry = { name: Buffer.from(name, "utf8"), flags: ZIP_UTF8 | ZIP_DESCRIPTOR, method: 8, time: dosTime(at), crc: 0, compressed: 0, size: 0, mode, offset };
+    entries.push(entry);
+    await write(localHeader(entry));
+    let crc = 0;
+    await pipeline(
+      fs.createReadStream(full),
+      new Transform({
+        transform(chunk: Buffer, _encoding, done) {
+          crc = crc32(chunk, crc);
+          entry.size += chunk.length;
+          done(null, chunk);
+        },
+      }),
+      createDeflateRaw(),
+      new Writable({
+        write(chunk: Buffer, _encoding, done) {
+          entry.compressed += chunk.length;
+          write(chunk).then(() => done(), done);
+        },
+      }),
+    );
+    entry.crc = crc;
+    const descriptor = Buffer.alloc(16);
+    descriptor.writeUInt32LE(0x08074b50, 0);
+    descriptor.writeUInt32LE(crc >>> 0, 4);
+    descriptor.writeUInt32LE(entry.compressed, 8);
+    descriptor.writeUInt32LE(entry.size, 12);
+    await write(descriptor);
+  };
+  const walk = async (folder: string): Promise<void> => {
+    const items = (await fs.promises.readdir(path.join(parent, ...folder.split("/")), { withFileTypes: true }))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const item of items) {
+      const name = `${folder}/${item.name}`;
+      const full = path.join(parent, ...name.split("/"));
+      if (entries.length >= ZIP_MAX_ENTRIES) throw new CloudPhoneError("The app has too many files to send as one archive.", "pack_too_large");
+      const stat = await fs.promises.lstat(full);
+      if (item.isSymbolicLink()) {
+        await addKnown(name, 0o120777, stat.mtime, Buffer.from((await fs.promises.readlink(full)).replace(/\\/g, "/"), "utf8"), false);
+      } else if (item.isDirectory()) {
+        await addKnown(`${name}/`, 0o40755, stat.mtime, Buffer.alloc(0), false);
+        await walk(name);
+      } else if (item.isFile()) {
+        // Windows keeps no Unix mode: an executable is told by its bytes.
+        const permissions = process.platform === "win32" ? ((await runsAsProgram(full)) ? 0o755 : 0o644) : stat.mode & 0o777;
+        const mode = 0o100000 | permissions;
+        if (stat.size <= ZIP_IN_MEMORY_BYTES) await addKnown(name, mode, stat.mtime, await fs.promises.readFile(full), true);
+        else await addStreamed(name, mode, stat.mtime, full);
+      }
+    }
+  };
+  try {
+    await walk(top);
+    const directoryAt = offset;
+    for (const entry of entries) {
+      const record = Buffer.alloc(46);
+      record.writeUInt32LE(0x02014b50, 0);
+      record.writeUInt16LE(ZIP_MADE_BY_UNIX, 4);
+      record.writeUInt16LE(20, 6);
+      record.writeUInt16LE(entry.flags, 8);
+      record.writeUInt16LE(entry.method, 10);
+      record.writeUInt16LE(entry.time[0], 12);
+      record.writeUInt16LE(entry.time[1], 14);
+      record.writeUInt32LE(entry.crc >>> 0, 16);
+      record.writeUInt32LE(entry.compressed, 20);
+      record.writeUInt32LE(entry.size, 24);
+      record.writeUInt16LE(entry.name.length, 28);
+      // Disk 0, no extra, no comment, no internal attributes (30..37); MS-DOS's folder bit beside the Unix mode.
+      record.writeUInt32LE(((entry.mode << 16) | ((entry.mode & 0o170000) === 0o40000 ? 0x10 : 0)) >>> 0, 38);
+      record.writeUInt32LE(entry.offset, 42);
+      await write(Buffer.concat([record, entry.name]));
+    }
+    const directorySize = offset - directoryAt;
+    if (offset > ZIP_MAX_OFFSET) throw new CloudPhoneError("The app is too large to send as one archive.", "pack_too_large");
+    const end = Buffer.alloc(22);
+    end.writeUInt32LE(0x06054b50, 0);
+    end.writeUInt16LE(entries.length, 8);
+    end.writeUInt16LE(entries.length, 10);
+    end.writeUInt32LE(directorySize, 12);
+    end.writeUInt32LE(directoryAt, 16);
+    await write(end);
+    await flush();
+    await handle.close();
+    return { file: out, size: offset, sha256: hash.digest("hex") };
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    fs.rmSync(out, { force: true });
+    throw error;
+  }
 }
 
 /** Create or truncate, never through a symlink (no `O_NOFOLLOW` on Windows, where `/tmp` isn't allowed). */
