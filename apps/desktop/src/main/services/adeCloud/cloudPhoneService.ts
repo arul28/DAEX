@@ -288,7 +288,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   const tunnels = new Map<number, TunnelEntry>();
   let closing = false;
   let phoneStops = 0;
-  let expo: ReturnType<typeof createCloudExpoPreview> | undefined;
+  const expoBySlot = new Map<string, ReturnType<typeof createCloudExpoPreview>>();
   const expoInstalledBySlot = new Map<string, { cacheKey: string; digest: string }>();
   let expoLaunchQueue: Promise<unknown> = Promise.resolve();
 
@@ -557,7 +557,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
    * stop makes the same demo a Mac's simulator recording does (still time
    * cut, step captions, the agent's thinking and tool spans, 10 MB fit).
    */
-  let recordingTrack: { key: string; startedAtMs: number } | null = null;
+  const recordingTracks = new Map<string, { key: string; startedAtMs: number }>();
   let demoEngineSet: DemoEngineSet | null = null;
   const demoLogger: Logger = {
     debug: () => undefined,
@@ -679,7 +679,9 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       }
     }
     if (droppedAny) {
-      void expo?.stop().catch(() => deps.logger?.warn?.("expo.cloud_metro_stop_failed"));
+      for (const preview of expoBySlot.values()) {
+        void preview.stop().catch(() => deps.logger?.warn?.("expo.cloud_metro_stop_failed"));
+      }
       for (const [port, entry] of [...tunnels]) {
         if (!entry.phone || entry.phone.account !== account) stopTunnel(port, entry);
       }
@@ -722,9 +724,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     if (liveRunFor(slot) === ended) liveRunBySlot.delete(slot);
     clearHeldIfSame(ended.phone);
     // Its recording went with it: the chat no longer reads as recording.
-    if (recordingTrack?.key === cloudRecordingKey(ended.phoneId)) {
-      demoTrackRegistry.discard(recordingTrack.key);
-      recordingTrack = null;
+    const endedTrack = recordingTracks.get(ended.phoneId);
+    if (endedTrack) {
+      demoTrackRegistry.discard(endedTrack.key);
+      recordingTracks.delete(ended.phoneId);
     }
     if (!ended.chatSessionId || !announced.has(`${ended.phoneId}:start`)) return;
     announce(ended.phoneId, "end", ended.chatSessionId, cloudPhoneEndLine(ended, end));
@@ -1021,11 +1024,12 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
 
   /** A cloud recording started: its actions, steps and the chat's turns are noted from now. */
   function beginRecordingTrack(phoneId: string, chatSessionId: string | null, laneId: unknown): void {
-    if (recordingTrack) demoTrackRegistry.discard(recordingTrack.key);
+    const existing = recordingTracks.get(phoneId);
+    if (existing) demoTrackRegistry.discard(existing.key);
     const key = cloudRecordingKey(phoneId);
     const startedAtMs = Date.now();
     demoTrackRegistry.begin(key, { surface: "apple", chatSessionId, laneId: typeof laneId === "string" && laneId.trim() ? laneId.trim() : null });
-    recordingTrack = { key, startedAtMs };
+    recordingTracks.set(phoneId, { key, startedAtMs });
     // A machine with no native engine fetches DAEX's ffmpeg now, so the stop doesn't wait on it.
     try {
       demoEngines().prepare?.();
@@ -1601,7 +1605,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const slot = resolveSlot(args);
       phoneStops += 1;
       try {
-        const stoppingExpo = slot === CLOUD_PHONE_DEFAULT_SLOT ? expo?.stop() : undefined;
+        const stoppingExpo = expoBySlot.get(slot)?.stop();
         for (const [port, entry] of [...tunnels]) {
           if (entry.slot === slot) stopTunnel(port, entry);
         }
@@ -1652,17 +1656,28 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       if (closing || phoneStops) throw tunnelStopped();
       const { root, sub } = projectArgs(args);
       const chatSessionId = cloudPhoneCallerChat(args);
-      expo ??= createCloudExpoPreview(demoLogger);
-      return expo.preview({ ...args, root, path: sub }, (port, stopped) => openTunnel(port, "127.0.0.1", chatSessionId, stopped, slot));
+      let preview = expoBySlot.get(slot);
+      if (!preview) {
+        preview = createCloudExpoPreview(demoLogger);
+        expoBySlot.set(slot, preview);
+      }
+      return preview.preview({ ...args, root, path: sub }, (port, stopped) => openTunnel(port, "127.0.0.1", chatSessionId, stopped, slot));
     },
 
-    async expoStatus(args?: { laneId?: string | null; root?: string }) {
+    async expoStatus(args?: { laneId?: string | null; root?: string; slot?: unknown }) {
       if (tunnels.size) await currentAccount();
-      return expo?.status(args) ?? { servers: [] };
+      if (args?.slot !== undefined) {
+        return expoBySlot.get(resolveSlot(args))?.status(args) ?? { servers: [] };
+      }
+      return { servers: [...expoBySlot.values()].flatMap((preview) => preview.status(args).servers) };
     },
 
-    async expoStop(args?: { laneId?: string | null; root?: string; all?: boolean }) {
-      return expo?.stop(args) ?? { stopped: [] };
+    async expoStop(args?: { laneId?: string | null; root?: string; all?: boolean; slot?: unknown }) {
+      if (args?.slot !== undefined) {
+        return expoBySlot.get(resolveSlot(args))?.stop(args) ?? { stopped: [] };
+      }
+      const results = await Promise.all([...expoBySlot.values()].map((preview) => preview.stop(args)));
+      return { stopped: results.flatMap((result) => result.stopped) };
     },
 
 
@@ -1882,9 +1897,12 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       if (!steps.length || steps.length > 50) throw new CloudPhoneError("steps is a list of 1 to 50 steps, e.g. [\"tap \\\"Sign In\\\"\"].", "bad_request");
       // A pinch needs a phone that does multi-touch.
       const need = steps.some((step) => /^\s*pinch\b/i.test(step)) ? "pinch" as const : undefined;
-      return withPhone(cloudPhoneCallerChat(args), (phone, driver) => (recordingTrack && recordingTrack.key === cloudRecordingKey(phone.phoneId) && steps.some(isTapStep)
-        ? actWithRings(phone, driver, steps, recordingTrack.key)
-        : driver.act(phone, steps)), need, { slot });
+      return withPhone(cloudPhoneCallerChat(args), (phone, driver) => {
+        const track = recordingTracks.get(phone.phoneId);
+        return track && steps.some(isTapStep)
+          ? actWithRings(phone, driver, steps, track.key)
+          : driver.act(phone, steps);
+      }, need, { slot });
     },
 
     /**
@@ -2159,8 +2177,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         if (!answer.failed && phoneId) beginRecordingTrack(phoneId, chatSessionId, args?.laneId);
         return { ...answer, path: null, artifactId: null };
       }
-      const track = recordingTrack;
-      recordingTrack = null;
+      const track = phoneId ? (recordingTracks.get(phoneId) ?? null) : null;
+      if (phoneId) recordingTracks.delete(phoneId);
       if (!video || answer.failed) {
         if (track) demoTrackRegistry.discard(track.key);
         return { ...answer, path: null, artifactId: null };
@@ -2435,7 +2453,12 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       closing = true;
       stopWatchingAccount?.();
       for (const [port, entry] of [...tunnels]) stopTunnel(port, entry);
-      void expo?.dispose().catch(() => deps.logger?.warn?.("expo.cloud_metro_stop_failed"));
+      for (const preview of expoBySlot.values()) {
+        void preview.dispose().catch(() => deps.logger?.warn?.("expo.cloud_metro_stop_failed"));
+      }
+      expoBySlot.clear();
+      for (const track of recordingTracks.values()) demoTrackRegistry.discard(track.key);
+      recordingTracks.clear();
       heldBySlot.clear();
       liveRunBySlot.clear();
       expoInstalledBySlot.clear();

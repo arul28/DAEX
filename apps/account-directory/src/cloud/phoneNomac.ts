@@ -344,7 +344,7 @@ export async function forgetNomacLabel(env: Pick<CloudEnv, "NOMAC_API_KEY">, lab
  */
 export async function discoverNomacUserLabels(env: Pick<CloudEnv, "NOMAC_API_KEY">, userId: string): Promise<string[]> {
   const listed = await nomac(env, "GET", `/api/v1/simulator/sessions?${new URLSearchParams({ limit: "100" }).toString()}`);
-  if (listed.status !== 200) return [];
+  if (listed.status !== 200) throw new Error(`phone_label_discover_${errorOf(listed).code}`);
   const sessions = Array.isArray(listed.body?.sessions) ? (listed.body.sessions as unknown[]).map(sessionOf) : [];
   const found = new Set<string>();
   for (const session of sessions) {

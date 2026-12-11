@@ -1812,10 +1812,8 @@ export async function deleteAccountPhone(env: Pick<CloudEnv, "DB" | "NOMAC_API_K
         if (label) labels.add(label);
       }
       // Also discover any non-default slot labels whose start answer was lost before saving a row.
-      const discovered = await discoverNomacUserLabels(env, userId).catch((error: unknown) => {
-        logCloud("cloud.phone_nomac_discover_labels_failed", { userId, error: error instanceof Error ? error.message : String(error) });
-        return [];
-      });
+      // Let discovery failures propagate so account deletion retries instead of leaving saved data behind.
+      const discovered = await discoverNomacUserLabels(env, userId);
       for (const label of discovered) labels.add(label);
       for (const label of labels) {
         await forgetNomacLabel(env, label);
