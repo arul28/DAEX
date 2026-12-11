@@ -649,6 +649,7 @@ import { clearBrainStopIntent, noteBrainStopIntent } from "./services/runtime/li
 import { createDesktopFastLayerHost } from "./services/updates/desktopFastLayerHost";
 import {
   desktopShellCompatCandidates,
+  isFastLayerSupportedPlatform,
   resolveLayerRuntime,
   resolveLayersRootDir,
 } from "./services/shared/layers";
@@ -4826,9 +4827,10 @@ app.whenReady().then(async () => {
     return ctx.auth;
   };
   const crashRefereeForHooks = desktopCrashReferee;
-  // macOS fast signed-layer updates (Chapter 3 Wave 3): only packaged builds
-  // with a release feed; dev builds have no shell-compat.json and stay off.
-  const fastLayerRuntime = process.platform === "darwin" && hasUpdateFeed
+  // macOS & Windows fast signed-layer updates (Chapter 3 Waves 3-4): only
+  // packaged builds with a release feed; dev builds have no shell-compat.json
+  // and stay off.
+  const fastLayerRuntime = isFastLayerSupportedPlatform(process.platform) && hasUpdateFeed
     ? resolveLayerRuntime({
         isPackaged: app.isPackaged,
         env: process.env,
@@ -4852,7 +4854,7 @@ app.whenReady().then(async () => {
         layerRuntime: fastLayerRuntime,
         trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl,
         productAnalyticsService,
-        brainIsLaunchdService: shouldRepairRuntimeServiceOnFallback,
+        brainIsManagedService: shouldRepairRuntimeServiceOnFallback,
         prepareRelaunch: async ({ resumeChats }) => {
           await saveWindowDraftsBeforeQuit(
             [...adeWindows(), ...BrowserWindow.getAllWindows().filter(isQuickPromptWindow)],
@@ -4908,6 +4910,14 @@ app.whenReady().then(async () => {
           const foreground = options?.foreground ?? false;
           bootHandle?.reportCleanQuit();
           updateLogger.flushSync?.();
+          // Release Electron's single-instance lock before spawning the
+          // replacement process so Windows never drops the relaunch on a
+          // transient lock-holder race.
+          try {
+            app.releaseSingleInstanceLock();
+          } catch {
+            // Best-effort lock release.
+          }
           const baseArgs = process.argv.slice(1).filter((arg) => arg !== RELAUNCH_FOREGROUND_ARG);
           app.relaunch({ args: foreground ? [...baseArgs, RELAUNCH_FOREGROUND_ARG] : baseArgs });
           app.exit(0);

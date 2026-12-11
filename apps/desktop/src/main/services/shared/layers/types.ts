@@ -110,6 +110,7 @@ export type LayerVerificationFailureReason =
   | "file_hash_mismatch"
   | "undeclared_file_present"
   | "store_corrupt"
+  | "file_lock_busy"
   | "io_error";
 
 export type LayerManifestVerifyResult =

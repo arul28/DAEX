@@ -14,6 +14,7 @@ import {
   findRevokedReleaseInPolicy,
   normalizeTrafficCopBaseUrl,
   resolveTrackManifestWithTrafficCopFallback,
+  revokedVersionsForPlatform,
   trafficCopPlatformSlug,
   type TrafficCopAuthContext,
   type TrafficCopUpdatePolicy,
@@ -40,7 +41,10 @@ import {
 import { resolveActiveBrainLayer } from "../../../../desktop/src/main/services/shared/layers/activeLayers";
 import { createLayerStore, resolveLayersRootDir } from "../../../../desktop/src/main/services/shared/layers/layerStore";
 import { brainBootLayerRuntime } from "../../../../desktop/src/main/services/shared/layers/layerRuntimeConfig";
-import type { StagedLayerRelease } from "../../../../desktop/src/main/services/shared/layers/layerApplier";
+import {
+  isFastLayerSupportedPlatform,
+  type StagedLayerRelease,
+} from "../../../../desktop/src/main/services/shared/layers/layerApplier";
 import { resolveMachineAdeDir } from "../projects/machineLayout";
 import { readUpdatePolicy } from "./updatePolicyStore";
 
@@ -68,12 +72,13 @@ import { readUpdatePolicy } from "./updatePolicyStore";
  *   the Brain service after downloads complete.
  * - Strictly ONE Brain at a time: delegates to `runBrainUpdateCommand` which
  *   performs atomic swap + clean stop before starting the single replacement brain.
- * - macOS fast layers (Chapter 3 Wave 3): when Traffic Cop offers a compatible
- *   signed `layerOffer`, the Desktop and Brain layers are downloaded, verified
- *   and staged into `LayerStore` first (no `.app` swap). Once quiet, both are
- *   activated: Desktop boots its layer the next time it opens, and the Brain
- *   restarts itself onto its layer with `launchctl kickstart -k`. No compatible
- *   offer falls back to the full closed-app update below.
+ * - macOS & Windows fast layers (Chapter 3 Waves 3-4): when Traffic Cop offers
+ *   a compatible signed `layerOffer`, the Desktop and Brain layers are
+ *   downloaded, verified and staged into `LayerStore` first (no `.app` swap /
+ *   no NSIS installer). Once quiet, both are activated: Desktop boots its layer
+ *   the next time it opens, and the Brain restarts itself onto its layer
+ *   (`launchctl kickstart -k` on macOS, supervised cooperative shutdown on
+ *   Windows). No compatible offer falls back to the full closed-app update.
  */
 
 export const DEFAULT_BRAIN_AUTO_UPDATE_INITIAL_DELAY_MS = 5 * 60_000;
@@ -137,8 +142,8 @@ export type BrainQuietAutoUpdaterDeps = {
   };
   captureAnalytics?: (input: ProductAnalyticsCapture) => void;
   /**
-   * Fast signed-layer path (macOS). Absent: built from the Brain stub's layer
-   * runtime on darwin, disabled elsewhere. `null` disables it.
+   * Fast signed-layer path (macOS & Windows). Absent: built from the Brain
+   * stub's layer runtime on darwin/win32, disabled elsewhere. `null` disables it.
    */
   fastLayer?: BrainFastLayerDeps | null;
 };
@@ -152,11 +157,11 @@ export type BrainFastLayerDeps = {
   }) => Promise<FastLayerCheckOutcome>;
   /** Activates staged layers (Brain before Desktop); never restarts anything. */
   activate: (staged: StagedLayerRelease) => { ok: true } | { ok: false; reason: string };
-  /** Restarts this Brain onto its active layer (`launchctl kickstart -k`). */
+  /** Restarts this Brain onto its active layer (`launchctl kickstart -k` on macOS, supervised swap on Windows). */
   restartBrain: () => Promise<{ ok: boolean; error?: string | null }>;
 };
 
-/** Default darwin fast-layer deps, built from the layer runtime the Brain stub resolved. */
+/** Default darwin/win32 fast-layer deps, built from the layer runtime the Brain stub resolved. */
 function createDefaultBrainFastLayerDeps(args: {
   currentVersion: string;
   env: NodeJS.ProcessEnv;
@@ -164,7 +169,7 @@ function createDefaultBrainFastLayerDeps(args: {
   captureAnalytics?: (input: ProductAnalyticsCapture) => void;
   logger?: BrainQuietAutoUpdaterDeps["logger"];
 }): BrainFastLayerDeps | null {
-  if (args.platform !== "darwin") return null;
+  if (!isFastLayerSupportedPlatform(args.platform)) return null;
   const layerRuntime = brainBootLayerRuntime();
   if (!layerRuntime?.builtinShellCompat) return null;
   const layersRootDir = resolveLayersRootDir(resolveMachineAdeDir(args.env));
@@ -203,6 +208,7 @@ function createDefaultBrainFastLayerDeps(args: {
     },
     activate: (staged) => activateStagedFastLayer({
       surface: "cli",
+      platform: args.platform,
       staged,
       layersRootDir,
       layerRuntime,
@@ -522,16 +528,14 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
     track: UpdateTrack;
     policy: TrafficCopUpdatePolicy | null;
   }): Promise<BrainQuietAutoUpdateOutcome | null> => {
-    if (!fastLayer || platform !== "darwin") return null;
+    if (!fastLayer || !isFastLayerSupportedPlatform(platform)) return null;
     let outcome: FastLayerCheckOutcome;
     try {
       outcome = await fastLayer.checkAndStage({
         auth: args.auth,
         baseUrl: args.baseUrl,
         track: args.track,
-        revokedVersions: (args.policy?.revokedVersions ?? [])
-          .filter((entry) => entry.platform === "*" || entry.platform === "darwin")
-          .map((entry) => entry.version),
+        revokedVersions: revokedVersionsForPlatform(args.policy?.revokedVersions ?? [], platformSlug),
       });
     } catch (error) {
       deps.logger?.warn("brainQuietAutoUpdate.fast_layer_check_failed", {
@@ -571,10 +575,10 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
     });
     emitAnalytics("completed", staged.version);
     if (staged.brainLayerId) {
-      // Restart onto the Brain layer last: launchd kills this process.
+      // Restart onto the Brain layer last: launchd or the Windows supervisor replaces this process.
       const restarted = await fastLayer.restartBrain();
       if (!restarted.ok) {
-        captureLayerFailure("layer_apply_failed", "cli", "brain_kickstart_failed");
+        captureLayerFailure("layer_apply_failed", "cli", "brain_kickstart_failed", {}, platform);
         deps.logger?.warn("brainQuietAutoUpdate.fast_layer_restart_failed", { error: restarted.error ?? null });
       }
     }

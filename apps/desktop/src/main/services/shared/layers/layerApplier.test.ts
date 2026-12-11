@@ -225,8 +225,27 @@ describe("layerApplier", () => {
       quarantinedLayerIds: new Set<string>(),
     };
     expect(evaluateLayerReleaseGates(base)).toEqual({ ok: true });
+    // Wave 4 multi-platform releases also apply on Windows (never Linux).
+    expect(evaluateLayerReleaseGates({ ...base, platform: "win32" })).toEqual({ ok: true });
+    // Backward compatibility: legacy Wave 3 release (no `platforms`, `platform: "darwin"`)
+    // still applies on macOS and stays refused on Windows.
+    const legacyWave3Fixture = buildLayerReleaseFixture({
+      signer,
+      version: "1.2.145-beta.1",
+      seq: 10,
+      editRelease: (rel) => { delete rel.platforms; },
+    });
+    const legacyWave3Release = parseLayerRelease(legacyWave3Fixture.releaseBytes)!;
+    expect(legacyWave3Release.platform).toBe("darwin");
+    expect(legacyWave3Release.platforms).toEqual(["darwin"]);
+    expect(evaluateLayerReleaseGates({ ...base, release: legacyWave3Release, platform: "darwin" })).toEqual({ ok: true });
+    expect(evaluateLayerReleaseGates({ ...base, release: legacyWave3Release, platform: "win32" })).toMatchObject({
+      ok: false,
+      gate: "platform_unsupported",
+    });
+
     const cases: Array<[string, Partial<Parameters<typeof evaluateLayerReleaseGates>[0]>]> = [
-      ["platform_unsupported", { platform: "win32" }],
+      ["platform_unsupported", { platform: "linux" }],
       ["shell_compat_missing", { builtin: null }],
       ["shell_native_hash_mismatch", { builtin: fixtureBuiltinCompat({ shellNativeHash: "native-other-0000000" }) }],
       ["abi_hash_mismatch", { builtin: fixtureBuiltinCompat({ abiHash: "abi-other-000000000" }) }],
@@ -281,6 +300,64 @@ describe("layerApplier", () => {
       ...stageOptions(root, signer, releases[1]!.offer, createFixtureFetch(releases[1]!).fetchImpl),
     });
     expect(again).toMatchObject({ ok: false, stage: "gate", reason: "quarantined" });
+  });
+  it("stages and delta-patches a signed Desktop+Brain release on win32 and verifies tampered tars in memory before writing", async () => {
+    const root = makeLayersRoot();
+    const signer = createLayerSigner();
+    const first = buildLayerReleaseFixture({ signer, version: "1.2.145-beta.1", seq: 10 });
+    const server1 = createFixtureFetch(first);
+    const staged1 = await stageLayerOffer({
+      ...stageOptions(root, signer, first.offer, server1.fetchImpl),
+      platform: "win32",
+    });
+    expect(staged1.ok).toBe(true);
+    if (!staged1.ok) return;
+    expect(staged1.staged.usedPatch).toEqual({ desktop: false, brain: false });
+
+    const second = buildLayerReleaseFixture({
+      signer,
+      version: "1.2.145-beta.2",
+      seq: 11,
+      baseTars: { desktop: first.tars.desktop!, brain: first.tars.brain! },
+    });
+    const server2 = createFixtureFetch(second);
+    const staged2 = await stageLayerOffer({
+      ...stageOptions(root, signer, second.offer, server2.fetchImpl),
+      effectiveVersion: "1.2.145-beta.1",
+      platform: "win32",
+    });
+    expect(staged2.ok).toBe(true);
+    if (!staged2.ok) return;
+    expect(staged2.staged.usedPatch).toEqual({ desktop: true, brain: true });
+    expect(staged2.staged.mediaCacheHit).toBe(true);
+
+    // Defender-friendly pre-write verification: a tar whose file bytes do not
+    // match the signed layer.json is rejected IN MEMORY without creating any
+    // extracted files under staging/.
+    const corruptRoot = makeLayersRoot();
+    const badFixture = buildLayerReleaseFixture({ signer, version: "1.2.145-beta.3", seq: 12, kind: "renderer_only" });
+    const origTar = badFixture.tars.desktop!;
+    const badTar = Buffer.from(origTar);
+    const idx = badTar.indexOf("<html>1.2.145-beta.3</html>");
+    expect(idx).toBeGreaterThan(0);
+    badTar.write("<html>tampered!00000</html>", idx, "utf8");
+    const badZst = zstdCompress(badTar, { level: 3 });
+    const releaseObj = JSON.parse(badFixture.releaseBytes.toString("utf8")) as Record<string, unknown>;
+    const comp = (releaseObj.components as Record<string, Record<string, unknown>>).desktop!;
+    comp.tarSha256 = crypto.createHash("sha256").update(badTar).digest("hex");
+    comp.tarSize = badTar.length;
+    comp.full = { url: "desktop.tar.zst", sha256: crypto.createHash("sha256").update(badZst).digest("hex"), size: badZst.length };
+    const resignedBytes = Buffer.from(JSON.stringify(releaseObj), "utf8");
+    const base = String(badFixture.offer.releaseUrl).replace(/\/layer-release\.json$/, "");
+    badFixture.served.set(`${base}/desktop.tar.zst`, badZst);
+    badFixture.served.set(`${base}/layer-release.json`, resignedBytes);
+    badFixture.served.set(`${base}/layer-release.json.sig`, Buffer.from(signer.sign(resignedBytes).toString("base64")));
+    const badRes = await stageLayerOffer({
+      ...stageOptions(corruptRoot, signer, badFixture.offer, createFixtureFetch(badFixture).fetchImpl),
+      platform: "win32",
+    });
+    expect(badRes).toMatchObject({ ok: false, stage: "verify", reason: "file_hash_mismatch" });
+    expect(fs.existsSync(path.join(corruptRoot, "desktop", "staging"))).toBe(false);
   });
 });
 
@@ -374,6 +451,9 @@ describe("zstdPatch codec (fast-layer archives)", () => {
       { tar: buildUstarArchive([{ path: "../escape.txt", data: Buffer.from("x") }]), reason: "path_traversal_refused" },
       { tar: buildUstarArchive([{ path: "/etc/escape.txt", data: Buffer.from("x") }]), reason: "path_traversal_refused" },
       { tar: buildUstarArchive([{ path: "a\\b.txt", data: Buffer.from("x") }]), reason: "path_traversal_refused" },
+      { tar: buildUstarArchive([{ path: "C:/Windows/evil.txt", data: Buffer.from("x") }]), reason: "path_traversal_refused" },
+      { tar: buildUstarArchive([{ path: "main.cjs:ads", data: Buffer.from("x") }]), reason: "path_traversal_refused" },
+      { tar: buildUstarArchive([{ path: "CON.cjs", data: Buffer.from("x") }]), reason: "path_traversal_refused" },
       { tar: buildUstarArchive([{ path: "Dup.txt", data: Buffer.from("1") }, { path: "dup.txt", data: Buffer.from("2") }]), reason: "duplicate_entry" },
     ];
     for (const [index, { tar, reason }] of cases.entries()) {

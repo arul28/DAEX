@@ -6,6 +6,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 
+import { pathIsWithinRoot } from "../../../../shared/pathContainment";
 import {
   createLayerStore,
   writeFileAtomicDurableSync,
@@ -249,7 +250,7 @@ function ensureLockedDynamicImportHook(): void {
         err.code = "ERR_MODULE_NOT_FOUND";
         throw err;
       }
-      if (path.isAbsolute(specifier) || /^[A-Za-z]:[\\/]/.test(specifier)) {
+      if (isAbsoluteOrDriveSpecifier(specifier)) {
         if (isPathInsideAllowedRoots(specifier, lockedPaths)) {
           return { url: pathToFileURL(specifier).href, shortCircuit: true };
         }
@@ -266,6 +267,16 @@ function ensureLockedDynamicImportHook(): void {
       return { url: pathToFileURL(resolvedExternal).href, shortCircuit: true };
     },
   });
+}
+
+function isAbsoluteOrDriveSpecifier(specifier: string): boolean {
+  return (
+    path.isAbsolute(specifier)
+    || /^[A-Za-z]:/.test(specifier)
+    || specifier.startsWith("\\\\")
+    || specifier.startsWith("//")
+    || specifier.toLowerCase().startsWith("file:")
+  );
 }
 
 function isNodeBuiltinSpecifier(specifier: string): boolean {
@@ -285,22 +296,18 @@ function canonicalizePathBestEffort(filePath: string): string {
   }
 }
 
-function normalizeForContainment(filePath: string, platform: NodeJS.Platform): string {
-  const resolved = canonicalizePathBestEffort(filePath);
-  const trimmed = resolved.length > 1 ? resolved.replace(/[\\/]+$/, "") : resolved;
-  return platform === "win32" || platform === "darwin" ? trimmed.toLowerCase() : trimmed;
-}
-
 function isPathInsideAllowedRoots(
   candidate: string,
   allowedRoots: readonly string[],
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  const normCandidate = normalizeForContainment(candidate, platform);
+  if (candidate.toLowerCase().startsWith("file:") || /^[A-Za-z]:(?![\\/])/.test(candidate)) {
+    return false;
+  }
+  const resolvedCandidate = canonicalizePathBestEffort(candidate);
   for (const root of allowedRoots) {
-    const normRoot = normalizeForContainment(root, platform);
-    const rel = path.relative(normRoot, normCandidate);
-    if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+    const resolvedRoot = canonicalizePathBestEffort(root);
+    if (pathIsWithinRoot(resolvedRoot, resolvedCandidate, platform)) {
       return true;
     }
   }
@@ -432,8 +439,8 @@ export function loadVerifiedModuleFromReader(options: LoadVerifiedModuleOptions)
       if (specifier === "electron" || isNodeBuiltinSpecifier(specifier)) {
         return hostRequire(specifier);
       }
-      // Refuse absolute or Windows-drive requires from inside a layer unless inside locked roots.
-      if (path.isAbsolute(specifier) || /^[A-Za-z]:[\\/]/.test(specifier)) {
+      // Refuse absolute, UNC, file: URL, or Windows-drive requires from inside a layer unless inside locked roots.
+      if (isAbsoluteOrDriveSpecifier(specifier)) {
         if (isPathInsideAllowedRoots(specifier, lockedPaths)) {
           return hostRequire(specifier);
         }
@@ -464,7 +471,7 @@ export function loadVerifiedModuleFromReader(options: LoadVerifiedModuleOptions)
       if (request === "electron" || isNodeBuiltinSpecifier(request)) {
         return request;
       }
-      if (path.isAbsolute(request) || /^[A-Za-z]:[\\/]/.test(request)) {
+      if (isAbsoluteOrDriveSpecifier(request)) {
         if (isPathInsideAllowedRoots(request, lockedPaths)) {
           return hostRequire.resolve(request);
         }

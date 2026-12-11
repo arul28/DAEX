@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { createLayerStore } from "./layerStore";
+import { createLayerStore, isWindowsTransientLockError, retryWindowsSyncLock } from "./layerStore";
 import type { LayerManifest, LayerPublicKeySet, LayerRuntimeEnv, LayerTelemetryEvent } from "./types";
 
 const tempDirs: string[] = [];
@@ -300,5 +300,58 @@ describe("layerStore", () => {
     expect(strike3.quarantined).toBe(true);
     expect(store.readState().quarantined[staged.layerId]).toBeDefined();
     expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  it("retries transient Windows EBUSY/EPERM/EACCES file locks with bounded jitter/backoff and fails cleanly when exhausted", () => {
+    const waits: number[] = [];
+    const seenCodes: string[] = [];
+    let calls = 0;
+    const errors = ["EBUSY", "EPERM", "EACCES"];
+    const value = retryWindowsSyncLock(
+      () => {
+        const code = errors[calls];
+        calls += 1;
+        if (code) throw Object.assign(new Error(`locked ${code}`), { code });
+        return "promoted";
+      },
+      {
+        platform: "win32",
+        waitsMs: [0, 10, 20, 40],
+        jitterFraction: 0.25,
+        random: () => 1,
+        sleep: (ms) => waits.push(ms),
+        onRetry: ({ code }) => seenCodes.push(code),
+      },
+    );
+    expect(value).toBe("promoted");
+    expect(calls).toBe(4);
+    expect(seenCodes).toEqual(["EBUSY", "EPERM", "EACCES"]);
+    expect(waits).toEqual([13, 25]);
+
+    // Non-transient errors (e.g. ENOSPC) fail immediately without retrying.
+    let nonTransientCalls = 0;
+    expect(() => retryWindowsSyncLock(
+      () => {
+        nonTransientCalls += 1;
+        throw Object.assign(new Error("no space"), { code: "ENOSPC" });
+      },
+      { platform: "win32", waitsMs: [1, 2], sleep: () => {} },
+    )).toThrow(/no space/);
+    expect(nonTransientCalls).toBe(1);
+
+    // Exhausted retries propagate the lock error cleanly, and platform gating keeps POSIX EACCES/EPERM distinct.
+    let exhaustedCalls = 0;
+    const busyErr = Object.assign(new Error("still busy"), { code: "EBUSY" });
+    expect(() => retryWindowsSyncLock(
+      () => {
+        exhaustedCalls += 1;
+        throw busyErr;
+      },
+      { platform: "win32", waitsMs: [0, 1], sleep: () => {} },
+    )).toThrow(/still busy/);
+    expect(exhaustedCalls).toBe(3);
+    expect(isWindowsTransientLockError(busyErr, "win32")).toBe(true);
+    expect(isWindowsTransientLockError(busyErr, "darwin")).toBe(false);
+    expect(isWindowsTransientLockError(Object.assign(new Error("denied"), { code: "EACCES" }), "linux")).toBe(false);
   });
 });

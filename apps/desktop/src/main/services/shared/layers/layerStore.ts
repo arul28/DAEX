@@ -4,11 +4,27 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  errorCodeOf,
+  isWindowsTransientLockError,
+  retryWindowsSyncLock,
+  syncSleepMs,
+  writeFileAtomicDurableSync,
+  writeFileFsyncSync,
+  type WindowsLockRetryOptions,
+} from "./layerFileIo";
+import {
   hasConfiguredPublicKeys,
-  normalizeSafeLayerRelativePath,
   parseAndVerifyLayerManifest,
+  verifyInMemoryLayerFiles,
   verifyLayerDirectory,
 } from "./layerVerifier";
+
+export {
+  isWindowsTransientLockError,
+  retryWindowsSyncLock,
+  writeFileAtomicDurableSync,
+  type WindowsLockRetryOptions,
+};
 import {
   DEFAULT_LAYER_GC_KEEP,
   DEFAULT_LAYER_STRIKE_THRESHOLD,
@@ -56,16 +72,7 @@ const RESERVED_STORE_NAMES = new Set([
   "state.lock",
   "launch-marker.json",
 ]);
-const WINDOWS_TRANSIENT_LOCK_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
-const WINDOWS_LOCK_RETRY_WAITS_MS = [0, 1, 2, 4, 8, 16, 32] as const;
-const FSYNC_UNSUPPORTED_CODES = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP", "EROFS", "EBADF", "EPERM", "EISDIR"]);
 const MAX_PREVIOUS_GOOD = 8;
-const SYNC_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
-
-function syncSleepMs(ms: number): void {
-  if (ms <= 0) return;
-  Atomics.wait(SYNC_SLEEP_BUFFER, 0, 0, ms);
-}
 
 function monotonicNowMs(): number {
   return Number(process.hrtime.bigint() / 1_000_000n);
@@ -273,107 +280,6 @@ function sweepReapGuards(componentDir: string): void {
     } catch {
       // Best-effort cleanup of completed reap guards.
     }
-  }
-}
-
-function errorCodeOf(error: unknown): string {
-  if (!error || typeof error !== "object") return "";
-  const code = (error as { code?: unknown }).code;
-  return typeof code === "string" ? code.toUpperCase() : "";
-}
-
-function retryWindowsSyncLock<T>(operation: () => T): T {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return operation();
-    } catch (error) {
-      const waitMs = WINDOWS_LOCK_RETRY_WAITS_MS[attempt];
-      if (
-        process.platform !== "win32"
-        || !WINDOWS_TRANSIENT_LOCK_CODES.has(errorCodeOf(error))
-        || waitMs === undefined
-      ) {
-        throw error;
-      }
-      if (waitMs > 0) {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
-      }
-    }
-  }
-}
-
-function writeFileFsyncSync(filePath: string, data: Buffer | string, mode = 0o600): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  let fd: number | null = null;
-  try {
-    fd = fs.openSync(filePath, "wx", mode);
-    if (typeof data === "string") {
-      fs.writeFileSync(fd, data, "utf8");
-    } else {
-      fs.writeFileSync(fd, data);
-    }
-    try {
-      fs.fsyncSync(fd);
-    } catch (error) {
-      // Ignore only unsupported-fsync errors; propagate genuine I/O failures (EIO/ENOSPC).
-      if (!FSYNC_UNSUPPORTED_CODES.has(errorCodeOf(error))) {
-        throw error;
-      }
-    }
-  } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // Ignore close error on cleanup.
-      }
-    }
-  }
-}
-
-export function writeFileAtomicDurableSync(filePath: string, data: Buffer | string, mode = 0o600): void {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tempPath = path.join(
-    dir,
-    `.${path.basename(filePath)}.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`,
-  );
-  let renamed = false;
-  try {
-    writeFileFsyncSync(tempPath, data, mode);
-    retryWindowsSyncLock(() => fs.renameSync(tempPath, filePath));
-    renamed = true;
-    if (process.platform !== "win32") {
-      let dirFd: number | null = null;
-      try {
-        dirFd = fs.openSync(dir, "r");
-        fs.fsyncSync(dirFd);
-      } catch (error) {
-        if (!FSYNC_UNSUPPORTED_CODES.has(errorCodeOf(error))) {
-          throw new Error(
-            `Atomic replacement succeeded for ${path.basename(filePath)}, but parent directory fsync failed (uncertain durability): ${errorCodeOf(error) || "IO_ERROR"}`,
-            { cause: error },
-          );
-        }
-      } finally {
-        if (dirFd !== null) {
-          try {
-            fs.closeSync(dirFd);
-          } catch {
-            // Best-effort close.
-          }
-        }
-      }
-    }
-  } catch (error) {
-    if (!renamed) {
-      try {
-        fs.unlinkSync(tempPath);
-      } catch {
-        // Preserve original error.
-      }
-    }
-    throw error;
   }
 }
 
@@ -725,7 +631,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
             reapedStale = true;
             continue;
           }
-        } else if (!WINDOWS_TRANSIENT_LOCK_CODES.has(code)) {
+        } else if (!isWindowsTransientLockError(error)) {
           throw error;
         }
         const baseWaitMs = STATE_LOCK_POLL_WAITS_MS[
@@ -888,25 +794,37 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       `${dirName}-${process.pid}-${crypto.randomBytes(6).toString("hex")}.tmp`,
     );
 
+    // Defender-friendly staging: when raw file buffers are supplied directly,
+    // verify every declared file's size and SHA-256 IN MEMORY before writing a
+    // single file to disk so corrupt inputs never touch NTFS.
+    let preverifiedFiles: Array<{ normalized: string; buf: Buffer }> | null = null;
+    if (typeof input.files !== "function") {
+      const memCheck = verifyInMemoryLayerFiles({
+        manifest: verified.manifest,
+        files: input.files,
+        onEvent: options.onEvent,
+      });
+      if (!memCheck.ok) {
+        return memCheck;
+      }
+      preverifiedFiles = memCheck.files;
+    }
+
     try {
-      fs.mkdirSync(tmpDir, { recursive: true });
-      writeFileFsyncSync(path.join(tmpDir, LAYER_MANIFEST_FILENAME), input.manifestBytes);
-      writeFileFsyncSync(path.join(tmpDir, LAYER_SIGNATURE_FILENAME), input.signatureBytes);
+      // On Windows, avoid per-file fsync on disposable staging files so NTFS +
+      // Windows Defender real-time scans do not stall extraction or hold locks
+      // right before atomic directory promote (`state.json` + `.lkg` still fsync).
+      const stageFileFsync = process.platform !== "win32";
+      retryWindowsSyncLock(() => fs.mkdirSync(tmpDir, { recursive: true }));
+      writeFileFsyncSync(path.join(tmpDir, LAYER_MANIFEST_FILENAME), input.manifestBytes, 0o600, { fsync: stageFileFsync });
+      writeFileFsyncSync(path.join(tmpDir, LAYER_SIGNATURE_FILENAME), input.signatureBytes, 0o600, { fsync: stageFileFsync });
 
       if (typeof input.files === "function") {
         input.files(tmpDir, verified.manifest);
       } else {
-        for (const entry of verified.manifest.files) {
-          const normalized = normalizeSafeLayerRelativePath(entry.path);
-          if (!normalized) {
-            return { ok: false, reason: "path_traversal_refused", detail: "Manifest contains unsafe file path." };
-          }
-          const buf = input.files[normalized] ?? input.files[entry.path];
-          if (!Buffer.isBuffer(buf)) {
-            return { ok: false, reason: "file_missing", detail: `Missing file buffer for ${normalized}.` };
-          }
-          const destPath = path.join(tmpDir, ...normalized.split("/"));
-          writeFileFsyncSync(destPath, buf);
+        for (const item of preverifiedFiles ?? []) {
+          const destPath = path.join(tmpDir, ...item.normalized.split("/"));
+          writeFileFsyncSync(destPath, item.buf, 0o600, { fsync: stageFileFsync });
         }
       }
 
@@ -936,15 +854,17 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
             detail: "Layer state and backup are both corrupt; refusing to stage until recovered.",
           };
         }
-        const latestCheck = verifyLayerDirectory({
-          dir: tmpDir,
+        // Re-check floor/quarantine in memory under the lock without reopening
+        // files inside `tmpDir` right before the atomic directory rename.
+        const latestCheck = parseAndVerifyLayerManifest({
+          manifestBytes: input.manifestBytes,
+          signatureBytes: input.signatureBytes,
           keySet: input.keySet,
           runtimeEnv: input.runtimeEnv,
           expectedComponent: component,
           storedFloor: latest.state.floor,
           newestAcceptedMinSeq: latest.state.newestAcceptedMinSeq,
           revokedIds: Object.keys(latest.state.quarantined),
-          verifyAllFiles: false,
           onEvent: options.onEvent,
         });
         if (!latestCheck.ok) {
@@ -965,7 +885,11 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
           });
           if (existingCheck.ok) {
             if (existingCheck.manifestSha256 === verified.manifestSha256) {
-              fs.rmSync(tmpDir, { recursive: true, force: true });
+              try {
+                retryWindowsSyncLock(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+              } catch {
+                // Cleaned up on next GC.
+              }
               return {
                 ok: true,
                 layerId: dirName,
@@ -1000,15 +924,25 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
         };
       });
     } catch (error) {
+      const lockBusy = isWindowsTransientLockError(error);
+      if (lockBusy) {
+        options.onEvent?.({
+          kind: "verification_failed",
+          component,
+          layerId: dirName,
+          reason: "file_lock_busy",
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
       return {
         ok: false,
-        reason: "stage_failed",
+        reason: lockBusy ? "file_lock_busy" : "stage_failed",
         detail: error instanceof Error ? error.message : String(error),
       };
     } finally {
       if (fs.existsSync(tmpDir)) {
         try {
-          fs.rmSync(tmpDir, { recursive: true, force: true });
+          retryWindowsSyncLock(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
         } catch {
           // Cleaned up on next GC.
         }

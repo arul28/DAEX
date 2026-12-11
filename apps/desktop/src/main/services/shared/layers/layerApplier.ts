@@ -1,8 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { createLayerStore, writeFileAtomicDurableSync, type LayerStore } from "./layerStore";
-import { compareLayerSemver, verifyDetachedEd25519Signature } from "./layerVerifier";
+import { retryWindowsSyncLock, writeFileAtomicDurableSync } from "./layerFileIo";
+import { createLayerStore, type LayerStore } from "./layerStore";
+import {
+  compareLayerSemver,
+  parseAndVerifyLayerManifest,
+  verifyDetachedEd25519Signature,
+  verifyInMemoryLayerFiles,
+} from "./layerVerifier";
 import {
   parseShellSyncProtocol,
   syncProtocolsCompatible,
@@ -18,9 +24,9 @@ import {
   type LayerRuntimeEnv,
 } from "./types";
 import {
-  extractTarToDirectory,
   parseTarArchive,
   sha256Hex,
+  writeTarEntriesToDirectory,
   DEFAULT_MAX_TAR_BYTES,
   TarRefusedError,
   zstdDecompress,
@@ -46,6 +52,14 @@ import {
 
 export const LAYER_RELEASE_SCHEMA_VERSION = 1 as const;
 export const LAYER_OFFER_SCHEMA_VERSION = 1 as const;
+/** Platforms where signed JS fast layers are enabled (Linux stays on full updates for now). */
+export const SUPPORTED_FAST_LAYER_PLATFORMS = ["darwin", "win32"] as const;
+
+export function isFastLayerSupportedPlatform(
+  platform: string,
+): platform is (typeof SUPPORTED_FAST_LAYER_PLATFORMS)[number] {
+  return (SUPPORTED_FAST_LAYER_PLATFORMS as readonly string[]).includes(platform);
+}
 const MAX_RELEASE_BYTES = 256 * 1024;
 const MAX_SIGNATURE_BYTES = 1024;
 const DEFAULT_TIMEOUT_MS = 60_000;
@@ -96,6 +110,8 @@ export type LayerRelease = {
   schema: typeof LAYER_RELEASE_SCHEMA_VERSION;
   appId: string;
   platform: string;
+  /** Platforms eligible to apply these OS-independent JS layers (defaults to `[platform]` for Wave 3 indexes). */
+  platforms: string[];
   kind: LayerUpdateKind;
   version: string;
   seq: number;
@@ -242,6 +258,21 @@ export function parseLayerRelease(bytes: Buffer): LayerRelease | null {
   const keyId = str(rec.keyId, 128);
   const appId = str(rec.appId, 64);
   const platform = str(rec.platform, 32);
+  let platforms: string[] | null = null;
+  if (rec.platforms === undefined) {
+    platforms = platform ? [platform] : null;
+  } else if (Array.isArray(rec.platforms) && rec.platforms.length > 0 && rec.platforms.length <= 16) {
+    const parsedPlatforms: string[] = [];
+    for (const item of rec.platforms) {
+      const value = str(item, 32);
+      if (!value) {
+        parsedPlatforms.length = 0;
+        break;
+      }
+      if (!parsedPlatforms.includes(value)) parsedPlatforms.push(value);
+    }
+    platforms = parsedPlatforms.length > 0 ? parsedPlatforms : null;
+  }
   const compat = asRecord(rec.shellCompat);
   const shellNativeHash = str(compat?.shellNativeHash, 256);
   const abiHash = str(compat?.abiHash, 256);
@@ -252,7 +283,7 @@ export function parseLayerRelease(bytes: Buffer): LayerRelease | null {
   const desktop = parseComponent(components?.desktop);
   const brain = parseComponent(components?.brain);
   if (
-    !kind || !version || seq === null || !keyId || !appId || !platform
+    !kind || !version || seq === null || !keyId || !appId || !platform || !platforms
     || !shellNativeHash || !abiHash || !schemaFingerprint || dbCompat === null || !syncProtocol
     || desktop === "invalid" || brain === "invalid"
   ) {
@@ -275,6 +306,7 @@ export function parseLayerRelease(bytes: Buffer): LayerRelease | null {
     schema: LAYER_RELEASE_SCHEMA_VERSION,
     appId,
     platform,
+    platforms,
     kind,
     version,
     seq,
@@ -310,9 +342,9 @@ export function evaluateLayerReleaseGates(input: {
   appId?: string;
 }): { ok: true } | { ok: false; gate: LayerGateFailure; detail: string } {
   const { release, offer, builtin } = input;
-  // Gate 1: platform. Fast layers are macOS-only in Wave 3.
-  if (input.platform !== "darwin" || release.platform !== "darwin") {
-    return { ok: false, gate: "platform_unsupported", detail: "Fast layers apply on macOS only." };
+  // Gate 1: platform. Fast layers apply on macOS and Windows only.
+  if (!isFastLayerSupportedPlatform(input.platform) || !release.platforms.includes(input.platform)) {
+    return { ok: false, gate: "platform_unsupported", detail: "Fast layers are not supported on this platform." };
   }
   if (
     release.version !== offer.version
@@ -493,17 +525,12 @@ function writeCachedMediaTar(layersRootDir: string, tarSha256: string, bytes: Bu
   try {
     for (const entry of fs.readdirSync(path.join(layersRootDir, MEDIA_DIR), { withFileTypes: true })) {
       if (entry.isDirectory() && entry.name !== keepName) {
-        fs.rmSync(path.join(layersRootDir, MEDIA_DIR, entry.name), { recursive: true, force: true });
+        retryWindowsSyncLock(() => fs.rmSync(path.join(layersRootDir, MEDIA_DIR, entry.name), { recursive: true, force: true }));
       }
     }
   } catch {
     // Best-effort prune; the next stage retries.
   }
-}
-
-function readTarMember(tar: Buffer, relPath: string, limits: TarLimits): Buffer | null {
-  const entry = parseTarArchive(tar, limits).find((candidate) => candidate.type === "file" && candidate.path === relPath);
-  return entry ? tar.subarray(entry.dataOffset, entry.dataOffset + entry.size) : null;
 }
 
 function effectiveFloorFor(stores: LayerStore[], bakedFloor: number): number {
@@ -543,8 +570,8 @@ export type StageLayerOfferOptions = {
  */
 export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<StageLayerOfferResult> {
   const platform = options.platform ?? process.platform;
-  if (platform !== "darwin") {
-    return { ok: false, stage: "gate", reason: "platform_unsupported", detail: "Fast layers apply on macOS only." };
+  if (!isFastLayerSupportedPlatform(platform)) {
+    return { ok: false, stage: "gate", reason: "platform_unsupported", detail: "Fast layers are not supported on this platform." };
   }
   if (!options.builtinCompat) {
     return { ok: false, stage: "gate", reason: "shell_compat_missing", detail: "Built-in shell-compat.json is missing." };
@@ -732,16 +759,22 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
   }
   staged.downloadBytes = transferred;
 
-  // 4. Stage each component through LayerStore (signed layer.json + every file).
+  // 4. Verify each component's signed layer.json and every file SHA-256 IN MEMORY
+  //    before writing extracted files once cleanly into the staging directory
+  //    (prevents disk churn and Windows Defender scan locks on corrupt inputs).
   const runtimeEnv: LayerRuntimeEnv = { ...options.runtimeEnv, requireShellCompatHashes: true };
   for (const component of components) {
     const spec = component === "desktop" ? release.components.desktop! : release.components.brain!;
     const tar = tars.get(component)!;
-    let manifestBytes: Buffer | null;
-    let layerSignatureBytes: Buffer | null;
+    const store = stores.get(component)!;
+    const storeState = store.readState();
+    let tarEntries;
+    let mediaEntries: ReturnType<typeof parseTarArchive> = [];
     try {
-      manifestBytes = readTarMember(tar, LAYER_MANIFEST_FILENAME, tarLimits);
-      layerSignatureBytes = readTarMember(tar, LAYER_SIGNATURE_FILENAME, tarLimits);
+      tarEntries = parseTarArchive(tar, tarLimits);
+      if (component === "desktop" && mediaTar) {
+        mediaEntries = parseTarArchive(mediaTar, tarLimits);
+      }
     } catch (error) {
       return {
         ok: false,
@@ -750,11 +783,60 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
         detail: `The ${component} layer archive was refused.`,
       };
     }
+    const manifestEntry = tarEntries.find((entry) => entry.type === "file" && entry.path === LAYER_MANIFEST_FILENAME);
+    const sigEntry = tarEntries.find((entry) => entry.type === "file" && entry.path === LAYER_SIGNATURE_FILENAME);
+    const manifestBytes = manifestEntry ? tar.subarray(manifestEntry.dataOffset, manifestEntry.dataOffset + manifestEntry.size) : null;
+    const layerSignatureBytes = sigEntry ? tar.subarray(sigEntry.dataOffset, sigEntry.dataOffset + sigEntry.size) : null;
     if (!manifestBytes || !layerSignatureBytes) {
       return { ok: false, stage: "verify", reason: "manifest_missing", detail: `The ${component} layer has no signed layer.json.` };
     }
+    const manifestCheck = parseAndVerifyLayerManifest({
+      manifestBytes: Buffer.from(manifestBytes),
+      signatureBytes: Buffer.from(layerSignatureBytes),
+      keySet: options.keySet,
+      runtimeEnv,
+      expectedComponent: component,
+      storedFloor: storeState.floor,
+      newestAcceptedMinSeq: storeState.newestAcceptedMinSeq,
+      revokedIds: Object.keys(storeState.quarantined),
+      onEvent: options.onLayerEvent,
+    });
+    if (!manifestCheck.ok) {
+      return { ok: false, stage: "verify", reason: manifestCheck.reason, detail: manifestCheck.detail };
+    }
+    if (manifestCheck.manifest.id !== spec.layerId || manifestCheck.manifest.version !== release.version) {
+      return { ok: false, stage: "verify", reason: "layer_release_mismatch", detail: `The ${component} layer does not match its release.` };
+    }
+    // Check in-memory file set against the signed manifest before writing a single byte to disk.
+    const inMemoryFiles = new Map<string, Buffer>();
+    const lowerSeen = new Set<string>();
+    const addSourceEntries = (sourceTar: Buffer, entries: ReturnType<typeof parseTarArchive>): string | null => {
+      for (const entry of entries) {
+        if (entry.type !== "file") continue;
+        if (entry.path === LAYER_MANIFEST_FILENAME || entry.path === LAYER_SIGNATURE_FILENAME) continue;
+        const lowerKey = entry.path.toLowerCase();
+        if (lowerSeen.has(lowerKey)) return "duplicate_entry";
+        lowerSeen.add(lowerKey);
+        inMemoryFiles.set(entry.path, sourceTar.subarray(entry.dataOffset, entry.dataOffset + entry.size));
+      }
+      return null;
+    };
+    const dupErr = addSourceEntries(tar, tarEntries) ?? (mediaTar ? addSourceEntries(mediaTar, mediaEntries) : null);
+    if (dupErr) {
+      return { ok: false, stage: "verify", reason: dupErr, detail: `The ${component} layer archive has overlapping paths.` };
+    }
+    const memCheck = verifyInMemoryLayerFiles({
+      manifest: manifestCheck.manifest,
+      files: inMemoryFiles,
+      rejectUndeclaredFiles: true,
+      onEvent: options.onLayerEvent,
+    });
+    if (!memCheck.ok) {
+      return { ok: false, stage: "verify", reason: memCheck.reason, detail: memCheck.detail };
+    }
+
     let extractError: unknown = null;
-    const result = stores.get(component)!.stage({
+    const result = store.stage({
       manifestBytes: Buffer.from(manifestBytes),
       signatureBytes: Buffer.from(layerSignatureBytes),
       keySet: options.keySet,
@@ -763,9 +845,9 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
         try {
           const seen = new Set<string>();
           const skip = (relPath: string) => relPath === LAYER_MANIFEST_FILENAME || relPath === LAYER_SIGNATURE_FILENAME;
-          extractTarToDirectory(tar, stagingDir, { ...tarLimits, existingPaths: seen, skip });
+          writeTarEntriesToDirectory(tar, tarEntries, stagingDir, { existingPaths: seen, skip });
           if (component === "desktop" && mediaTar) {
-            extractTarToDirectory(mediaTar, stagingDir, { ...tarLimits, existingPaths: seen, skip });
+            writeTarEntriesToDirectory(mediaTar, mediaEntries, stagingDir, { existingPaths: seen, skip });
           }
         } catch (error) {
           extractError = error;
@@ -775,9 +857,10 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
     });
     if (!result.ok) {
       const reason = extractError instanceof TarRefusedError ? extractError.reason : result.reason;
-      return { ok: false, stage: "verify", reason, detail: `The ${component} layer failed verification.` };
+      const stage = reason === "stage_failed" || reason === "file_lock_busy" || reason === "io_error" ? "stage" : "verify";
+      return { ok: false, stage, reason, detail: `The ${component} layer failed verification.` };
     }
-    if (result.layerId !== spec.layerId || result.manifest.version !== release.version) {
+    if (result.layerId !== spec.layerId) {
       return { ok: false, stage: "verify", reason: "layer_release_mismatch", detail: `The ${component} layer does not match its release.` };
     }
   }

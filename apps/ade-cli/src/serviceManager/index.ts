@@ -22,6 +22,11 @@ import {
   readWindowsServicePidRecord,
   uninstallWindowsService,
 } from "./installWindows";
+import {
+  restartWindowsBrainServiceImmediateAsync,
+  type WindowsFastRestartDeps,
+  type WindowsFastRestartResult,
+} from "./windowsFastRestart";
 import { pathsEqual } from "../../../desktop/src/main/services/shared/pathCompare";
 import { resolveMachineAdeDir } from "../services/projects/machineLayout";
 import { BRAND } from "../../../desktop/src/shared/brand";
@@ -31,18 +36,27 @@ export {
   kickstartLaunchdServiceImmediate,
   kickstartLaunchdServiceImmediateAsync,
   type LaunchdKickstartRestartResult,
+  restartWindowsBrainServiceImmediateAsync,
+  type WindowsFastRestartDeps,
+  type WindowsFastRestartResult,
 };
 
 /**
- * Intentionally restarts the macOS launchd runtime service immediately via
- * `launchctl kickstart -k` without waiting for `ThrottleInterval`. No-op on
- * non-macOS platforms.
+ * Intentionally restarts the installed runtime service immediately:
+ * - macOS: `launchctl kickstart -k` (bypasses `ThrottleInterval`).
+ * - Windows: cooperative Brain shutdown under the live Windows supervisor
+ *   followed by `runtime/info` readiness verification on the replacement Brain.
+ * No-op on unsupported platforms.
  */
 export async function kickstartRuntimeServiceImmediateAsync(): Promise<LaunchdKickstartRestartResult> {
-  if (process.platform !== "darwin") {
-    return { ok: false, domain: null, error: "unsupported_platform" };
+  if (process.platform === "darwin") {
+    return await kickstartLaunchdServiceImmediateAsync();
   }
-  return await kickstartLaunchdServiceImmediateAsync();
+  if (process.platform === "win32") {
+    const result = await restartWindowsBrainServiceImmediateAsync();
+    return { ok: result.ok, domain: result.domain, error: result.error };
+  }
+  return { ok: false, domain: null, error: "unsupported_platform" };
 }
 
 /** `systemctl` and `launchctl` answer at once; a hung one must not hold the caller (a brain's start). */

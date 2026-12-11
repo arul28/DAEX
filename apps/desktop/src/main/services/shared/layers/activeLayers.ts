@@ -1,7 +1,7 @@
 import fs from "node:fs";
-import path from "node:path";
 
 import { createLayerStore } from "./layerStore";
+import { isPathStrictlyUnderRoot } from "./layerVerifier";
 import type {
   LayerEventSink,
   LayerManifest,
@@ -17,12 +17,6 @@ import type {
  * with strict directory containment and fail-closed verification.
  */
 
-function normalizeCase(filePath: string): string {
-  return process.platform === "win32" || process.platform === "darwin"
-    ? filePath.toLowerCase()
-    : filePath;
-}
-
 function isStrictlyInsideBoundary(candidatePath: string, boundaryDir: string): string | null {
   try {
     const boundaryStat = fs.lstatSync(boundaryDir);
@@ -31,8 +25,9 @@ function isStrictlyInsideBoundary(candidatePath: string, boundaryDir: string): s
     if (stat.isSymbolicLink() || !stat.isDirectory()) return null;
     const canonicalCandidate = fs.realpathSync(candidatePath);
     const canonicalBoundary = fs.realpathSync(boundaryDir);
-    const rel = path.relative(normalizeCase(canonicalBoundary), normalizeCase(canonicalCandidate));
-    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+    if (!isPathStrictlyUnderRoot(canonicalCandidate, canonicalBoundary)) {
+      return null;
+    }
     return canonicalCandidate;
   } catch {
     return null;

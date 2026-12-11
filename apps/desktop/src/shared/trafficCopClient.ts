@@ -194,6 +194,15 @@ export function parseTrafficCopPolicy(raw: unknown): TrafficCopUpdatePolicy | nu
   };
 }
 
+export function revokedVersionsForPlatform(
+  revokedVersions: readonly TrafficCopRevokedRelease[],
+  platform: TrafficCopPlatform,
+): string[] {
+  return revokedVersions
+    .filter((entry) => entry.platform === "*" || entry.platform === platform)
+    .map((entry) => entry.version);
+}
+
 export function findRevokedReleaseInPolicy(
   revokedVersions: readonly TrafficCopRevokedRelease[],
   version: string | null | undefined,

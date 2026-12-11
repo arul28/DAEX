@@ -65,6 +65,7 @@ import {
   classifyTrafficCopFeedError,
   fetchTrafficCopPolicy,
   findRevokedReleaseInPolicy,
+  revokedVersionsForPlatform,
   TRAFFIC_COP_APP_ID,
   trafficCopPlatformSlug,
   type TrafficCopAuthContext,
@@ -3428,10 +3429,7 @@ export function createAutoUpdateService({
       outcome = await fastLayer.checkAndStage({
         auth,
         track: trackFeed.state().selected,
-        // Fast layers are macOS-only: a revocation for another platform does not apply.
-        revokedVersions: revokedReleases
-          .filter((entry) => entry.platform === "*" || entry.platform === "darwin")
-          .map((entry) => entry.version),
+        revokedVersions: revokedVersionsForPlatform(revokedReleases, trafficCopPlatform),
         skippedVersions: readSkippedVersions?.() ?? [],
         onProgress: ({ transferredBytes, totalBytes }) => {
           if (snapshot.status === "ready") return;

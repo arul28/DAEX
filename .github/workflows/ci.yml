@@ -913,6 +913,7 @@ jobs:
           src/bootstrap.test.ts
           src/serviceManager/common.test.ts
           src/serviceManager/installWindows.test.ts
+          src/serviceManager/windowsFastRestart.test.ts
           src/serviceManager/processAncestry.test.ts
           src/services/builtInBrowser/desktopBridgeClient.test.ts
           src/services/projects/machineLayout.test.ts
@@ -939,7 +940,12 @@ jobs:
       # rather than in the foundation layer.
       - name: Test Windows CLI contracts
         if: matrix.group == 'ade-cli'
-        run: cd apps/ade-cli && npx vitest run src/cli.test.ts src/lib/cliDelegation.test.ts src/services/runtime/adeCliShim.test.ts
+        run: >-
+          cd apps/ade-cli && npx vitest run
+          src/cli.test.ts
+          src/lib/cliDelegation.test.ts
+          src/services/runtime/adeCliShim.test.ts
+          src/services/runtime/brainQuietAutoUpdater.test.ts
 
       # Daemon supervision, restart, and version/role-compatibility. Spawns real
       # `ade serve` daemons over the platform transport, so this is the only gate
@@ -1000,6 +1006,11 @@ jobs:
           src/main/services/shared/processExecution.test.ts
           src/main/services/ai/cliExecutableResolver.test.ts
           src/main/services/updates/autoUpdateService.test.ts
+          src/main/services/shared/layers/layerVerifier.test.ts
+          src/main/services/shared/layers/layerStore.test.ts
+          src/main/services/shared/layers/layerApplier.test.ts
+          src/main/services/shared/layers/bootShim.test.ts
+          src/main/services/uiProtocol/daexUiProtocol.test.ts
           src/main/services/uiProtocol/legacyOriginMigration.test.ts
           src/main/windowAppearance.test.ts
           src/renderer/lib/pathUtils.test.ts
