@@ -18832,8 +18832,17 @@ function buildIosSimulatorPlan(
         ...(laneId ? { laneId } : {}),
       });
     }
+    const realOrResolved = (target: string): string => {
+      const resolved = path.resolve(target);
+      try {
+        return fs.realpathSync(resolved);
+      } catch {
+        return resolved;
+      }
+    };
     const cwd = path.resolve(process.cwd());
-    const cwdOutsideWorkspace = resolvedWorkspaceFromEnv !== null && relativeInside(cwd, resolvedWorkspaceFromEnv) === null;
+    const cwdOutsideWorkspace = resolvedWorkspaceFromEnv !== null
+      && relativeInside(realOrResolved(cwd), realOrResolved(resolvedWorkspaceFromEnv)) === null;
     if (cwdOutsideWorkspace && !hasExplicitLaneFlag) {
       return iosAction("Expo agent skills", "expoSkillsSync", { projectRoot: cwd });
     }

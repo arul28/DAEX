@@ -23,7 +23,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const repoRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const pinsPath = path.join(repoRoot, "apps", "desktop", "src", "main", "services", "skills", "pinnedSkillRepos.json");
@@ -165,7 +165,7 @@ async function main() {
   process.stdout.write(`pinned ${item} ${commit} -> ${path.relative(repoRoot, pinsPath).split(path.sep).join("/")}\n`);
 }
 
-const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isDirectRun = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
 if (isDirectRun) {
   await main();
 }
