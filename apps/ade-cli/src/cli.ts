@@ -18798,40 +18798,18 @@ function buildIosSimulatorPlan(
   if (sub === "expo-skills") {
     // Expo's own agent skills (expo/skills, MIT) into this project's .daex/skills/.
     // Accepts a positional folder path (matching `daex expo init <dir>`) as well as
-    // `--path`/`--app-dir`/`--dir`, and respects `--project-root` or caller `cwd`
+    // `--path`/`--app-dir`/`--dir`, and respects `--project-root`, `--lane`, or caller `cwd`
     // cleanly in `--no-code` shells instead of silently falling back to a synthetic lane root.
     const explicitRoot = readValue(args, ["--project-root", "--root"]) ?? globalProjectRoot;
     const appPath = readValue(args, ["--path", "--app-dir", "--dir"]) ?? firstPositional(args);
     const workspaceFromEnv = process.env.ADE_WORKSPACE_ROOT?.trim() || null;
     const resolvedWorkspaceFromEnv = workspaceFromEnv ? path.resolve(workspaceFromEnv) : null;
+    const normalizeRelPath = (value: string): string => (path.isAbsolute(value) ? value : value.split(path.sep).join("/"));
     const relativeInside = (candidate: string, root: string): string | null => {
       const rel = path.relative(root, candidate);
       if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
       return rel.split(path.sep).join("/") || ".";
     };
-    if (explicitRoot) {
-      const resolvedRoot = resolveCliPathArg(explicitRoot);
-      return iosAction("Expo agent skills", "expoSkillsSync", {
-        projectRoot: resolvedRoot,
-        ...(laneId ? { laneId } : {}),
-        ...(appPath ? { path: path.isAbsolute(appPath) ? appPath : appPath.split(path.sep).join("/") } : {}),
-      });
-    }
-    const roots = rootArgs();
-    const serviceRoot = typeof roots.projectRoot === "string"
-      ? roots.projectRoot
-      : resolvedWorkspaceFromEnv;
-    if (appPath) {
-      const absoluteTarget = path.resolve(appPath);
-      const rel = serviceRoot ? relativeInside(absoluteTarget, serviceRoot) : null;
-      if (rel !== null) {
-        return iosAction("Expo agent skills", "expoSkillsSync", { ...roots, path: rel });
-      }
-      return iosAction("Expo agent skills", "expoSkillsSync", {
-        projectRoot: absoluteTarget,
-        ...(laneId ? { laneId } : {}),
-      });
-    }
     const realOrResolved = (target: string): string => {
       const resolved = path.resolve(target);
       try {
@@ -18840,6 +18818,59 @@ function buildIosSimulatorPlan(
         return resolved;
       }
     };
+    if (explicitRoot) {
+      const resolvedRoot = resolveCliPathArg(explicitRoot);
+      return iosAction("Expo agent skills", "expoSkillsSync", {
+        projectRoot: resolvedRoot,
+        ...(laneId ? { laneId } : {}),
+        ...(appPath ? { path: normalizeRelPath(appPath) } : {}),
+      });
+    }
+    // An explicit `--lane <id>` owns the root; never override it with a local cwd-resolved projectRoot.
+    if (hasExplicitLaneFlag && laneId) {
+      return iosAction("Expo agent skills", "expoSkillsSync", {
+        laneId,
+        ...(appPath ? { path: normalizeRelPath(appPath) } : {}),
+      });
+    }
+    const roots = rootArgs();
+    const serviceRoot = typeof roots.projectRoot === "string"
+      ? roots.projectRoot
+      : resolvedWorkspaceFromEnv;
+    if (appPath) {
+      const absoluteTarget = path.resolve(appPath);
+      const rel = serviceRoot
+        ? relativeInside(realOrResolved(absoluteTarget), realOrResolved(serviceRoot))
+        : null;
+      if (rel !== null) {
+        return iosAction("Expo agent skills", "expoSkillsSync", { ...roots, path: rel });
+      }
+      // Outside the current workspace (e.g. a `--no-code` shell or standalone folder):
+      // if the target sits inside a git monorepo, keep the git repo root as `projectRoot`
+      // and pass the nested app as `path`; otherwise the target folder itself is the root.
+      const findNearestGitRoot = (startDir: string): string | null => {
+        let cursor = path.resolve(startDir);
+        while (true) {
+          if (fs.existsSync(path.join(cursor, ".git"))) return cursor;
+          const parent = path.dirname(cursor);
+          if (parent === cursor) return null;
+          cursor = parent;
+        }
+      };
+      const gitRoot = findNearestGitRoot(absoluteTarget);
+      const nestedRel = gitRoot ? relativeInside(realOrResolved(absoluteTarget), realOrResolved(gitRoot)) : null;
+      if (gitRoot && nestedRel && nestedRel !== ".") {
+        return iosAction("Expo agent skills", "expoSkillsSync", {
+          projectRoot: gitRoot,
+          path: nestedRel,
+          ...(laneId ? { laneId } : {}),
+        });
+      }
+      return iosAction("Expo agent skills", "expoSkillsSync", {
+        projectRoot: absoluteTarget,
+        ...(laneId ? { laneId } : {}),
+      });
+    }
     const cwd = path.resolve(process.cwd());
     const cwdOutsideWorkspace = resolvedWorkspaceFromEnv !== null
       && relativeInside(realOrResolved(cwd), realOrResolved(resolvedWorkspaceFromEnv)) === null;

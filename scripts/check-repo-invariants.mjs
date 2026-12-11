@@ -462,26 +462,27 @@ const AGENT_SKILLS_REL = "apps/desktop/resources/agent-skills";
 const STALE_SKILL_PATTERNS = [
   {
     label: "hard-coded credit rate (cr/min)",
-    re: /\b(?:\d+(?:\.\d+)?\s*)?cr(?:edits?)?\/min\b/i,
+    re: /\b(?:\d+(?:\.\d+)?\s*)?cr(?:edits?)?\/min\b/gi,
   },
   {
     label: "hard-coded Cloud iPhone credit rate",
-    re: /\biphone\s+uses\s+one\s+a\s+minute\b/i,
+    re: /\biphone\s+uses\s+one\s+a\s+minute\b/gi,
   },
   {
     label: "hard-coded idle-minute timer",
-    re: /\b(?:two|five|\d+)-minute\s+idle\s+timer\b/i,
+    re: /\b(?:two|five|\d+)-minute\s+idle\s+timer\b/gi,
   },
   {
     label: "hard-coded Cloud iPhone idle stop timer",
-    re: /\bstops?\s+(?:by\s+itself\s+)?after\s+(?:2|5|two|five)\s+minutes?\s+with\s+no\s+input\b/i,
+    re: /\bstops?\s+(?:by\s+itself\s+)?after\s+(?:2|5|two|five)\s+minutes?\s+with\s+no\s+input\b/gi,
   },
 ];
 
 /**
  * Prevents bundled agent skills from hard-coding credit rates (`cr/min`) or
  * conflicting Cloud iPhone idle-minute timers that drift from live server
- * config (`daex apple status` / `daex cloud status`).
+ * config (`daex apple status` / `daex cloud status`). Matches across Markdown
+ * line wraps while reporting the 1-based line number where each match starts.
  */
 export function checkAgentSkillFreshness(root = DEFAULT_ROOT) {
   const skillsRoot = path.join(root, AGENT_SKILLS_REL);
@@ -495,15 +496,13 @@ export function checkAgentSkillFreshness(root = DEFAULT_ROOT) {
       } else if (entry.isFile() && entry.name.endsWith(".md")) {
         const rel = path.relative(root, abs).split(path.sep).join("/");
         const text = fs.readFileSync(abs, "utf8");
-        const lines = text.split(/\r?\n/);
-        for (let i = 0; i < lines.length; i += 1) {
-          const line = lines[i];
-          for (const { label, re } of STALE_SKILL_PATTERNS) {
-            if (re.test(line)) {
-              errors.push(
-                `${rel}:${i + 1}: ${label} is forbidden in bundled skills; tell agents to read live values from \`daex apple status\` / \`daex cloud status\`.`,
-              );
-            }
+        for (const { label, re } of STALE_SKILL_PATTERNS) {
+          re.lastIndex = 0;
+          for (const match of text.matchAll(re)) {
+            const lineNumber = text.slice(0, match.index ?? 0).split(/\r?\n/).length;
+            errors.push(
+              `${rel}:${lineNumber}: ${label} is forbidden in bundled skills; tell agents to read live values from \`daex apple status\` / \`daex cloud status\`.`,
+            );
           }
         }
       }

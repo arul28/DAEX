@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  checkAgentSkillFreshness,
   checkDestructiveKvDbMigrationsDiff,
   checkIosMinimumConsistency,
   checkLinuxBrowserLists,
@@ -220,5 +221,28 @@ describe("check-repo-invariants", () => {
       checkDestructiveKvDbMigrationsDiff({ kvDbDiff: exemptDiff, releaseCompatBefore: compat1, releaseCompatAfter: compat1 }),
       [],
     );
+  });
+
+  it("flags hard-coded credit rates and wrapped Cloud iPhone idle timers in bundled skills", () => {
+    const dir = makeTempDir();
+    try {
+      const skillDir = path.join(dir, "apps", "desktop", "resources", "agent-skills", "daex-apple");
+      fs.mkdirSync(skillDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(skillDir, "SKILL.md"),
+        [
+          "# Clean line",
+          "Costs 2 cr/min while running.",
+          "It stops after 5 minutes",
+          "with no input.",
+        ].join("\n"),
+      );
+      const errors = checkAgentSkillFreshness(dir);
+      assert.equal(errors.length, 2);
+      assert.match(errors[0], /SKILL\.md:2:.*cr\/min/);
+      assert.match(errors[1], /SKILL\.md:3:.*idle stop timer/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -318,7 +318,30 @@ describe("mobile v2 machine targeting: apple build verbs, link, asc, and expo sk
       expect(rootArgs?.projectRoot).toBe(path.resolve(dir));
       expect(rootArgs?.path).toBe("standalone-expo-app");
 
-      // 3. In a --no-code shell whose cwd is outside ADE_WORKSPACE_ROOT, target cwd instead of the synthetic lane root.
+      // 3. Explicit --lane preserves laneId and relative path even when ADE_WORKSPACE_ROOT is unset.
+      delete process.env.ADE_WORKSPACE_ROOT;
+      const laneParsed = parseCliArgs(["expo", "skills", "--lane", "lane-explicit-1", "--path", "apps/mobile"]);
+      const lanePlan = buildCliPlan(laneParsed.command, laneParsed.options);
+      expect(lanePlan.kind).toBe("execute");
+      const laneArgs = lanePlan.kind === "execute" ? (lanePlan.steps[0]?.params as any)?.arguments?.args : null;
+      expect(laneArgs?.laneId).toBe("lane-explicit-1");
+      expect(laneArgs?.path).toBe("apps/mobile");
+      expect(laneArgs?.projectRoot).toBeUndefined();
+
+      // 4. Nested Expo app inside a standalone git monorepo outside ADE_WORKSPACE_ROOT keeps monorepo root as projectRoot.
+      process.env.ADE_WORKSPACE_ROOT = syntheticLane;
+      const monoRoot = path.join(dir, "mono-repo");
+      const monoApp = path.join(monoRoot, "apps", "mobile");
+      fs.mkdirSync(path.join(monoRoot, ".git"), { recursive: true });
+      fs.mkdirSync(monoApp, { recursive: true });
+      const monoParsed = parseCliArgs(["expo", "skills", monoApp]);
+      const monoPlan = buildCliPlan(monoParsed.command, monoParsed.options);
+      expect(monoPlan.kind).toBe("execute");
+      const monoArgs = monoPlan.kind === "execute" ? (monoPlan.steps[0]?.params as any)?.arguments?.args : null;
+      expect(monoArgs?.projectRoot).toBe(path.resolve(monoRoot));
+      expect(monoArgs?.path).toBe("apps/mobile");
+
+      // 5. In a --no-code shell whose cwd is outside ADE_WORKSPACE_ROOT, target cwd instead of the synthetic lane root.
       const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(scratchApp);
       try {
         const cwdParsed = parseCliArgs(["expo", "skills"]);
