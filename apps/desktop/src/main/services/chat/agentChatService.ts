@@ -80372,7 +80372,10 @@ export function createAgentChatService(args: {
           teardownRuntime(managed, "restart", { backgroundLossTurnImminent: true });
         }
         managed.launchRouteFellBack = false;
+        // A card's hidden answer writes no failed turn: its card stays open
+        // with the answer and says why (`settleUnclaimedPendingInput`).
         if (blocked) {
+          if (args.metadata?.pendingInputAnswer) throw new Error(blocked);
           emitLaunchRouteSendFailure(managed, args, blocked);
           throwForScheduledWakeRefusal(blocked);
           return;
@@ -80380,6 +80383,7 @@ export function createAgentChatService(args: {
         const signedOut = await claudeKnownSignedOutReason(managed, args.metadata);
         if (signedOut) {
           logger.info("agent_chat.claude_send_refused_signed_out", { sessionId: managed.session.id });
+          if (args.metadata?.pendingInputAnswer) throw new Error(signedOut);
           emitLaunchRouteSendFailure(managed, args, signedOut);
           throwForScheduledWakeRefusal(signedOut);
           return;
@@ -92616,7 +92620,7 @@ export function createAgentChatService(args: {
           itemId,
           decision,
           turnId: request.turnId ?? null,
-          answers: Object.fromEntries(Object.entries(normalizedAnswers).map(([questionId, values]) => [questionId, [...values]])),
+          answers: normalizedAnswers,
           questions: request.questions ?? [],
         });
         // No notice: to the person this is an answer like any other.
