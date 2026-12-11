@@ -51,6 +51,8 @@ export function createDesktopFastLayerHost(deps: {
   reloadWindows: () => void;
   /** True when at least one non-minimized DAEX window is currently visible. */
   hasVisibleWindow?: () => boolean;
+  /** Marks `restoreUpdateWorkspaceOnLaunch` so a revocation relaunch reopens all saved windows. */
+  markRestoreWorkspaceOnLaunch?: () => void;
   /** `reportCleanQuit` + `app.relaunch()` + `app.exit(0)`. */
   relaunchApp: (options?: { foreground?: boolean }) => void;
   /** `launchctl kickstart -k` on the Brain service (< 1 s restart, no ThrottleInterval). */
@@ -115,6 +117,7 @@ export function createDesktopFastLayerHost(deps: {
         auth: ctx.auth,
         track: ctx.track,
         effectiveVersion,
+        desktopEffectiveVersion: desktopVersion,
         shellVersion: deps.shellVersion,
         activeLayerIds: {
           // The renderer layer swapped in place is what the windows run now.
@@ -213,7 +216,8 @@ export function createDesktopFastLayerHost(deps: {
       const shouldRelaunchDesktop = hasDesktop && runningDesktopLayer;
       if (shouldRelaunchDesktop) {
         try {
-          await deps.prepareRelaunch({ resumeChats: true, automatic: !userInitiated });
+          await deps.prepareRelaunch({ resumeChats: false, automatic: !userInitiated });
+          deps.markRestoreWorkspaceOnLaunch?.();
         } catch (error) {
           deps.logger.warn("autoUpdate.fast_layer_revert_prepare_failed", {
             reason,
@@ -221,7 +225,7 @@ export function createDesktopFastLayerHost(deps: {
           });
         }
       }
-      if (hasBrain && deps.brainIsLaunchdService) {
+      if ((hasBrain || shouldRelaunchDesktop) && deps.brainIsLaunchdService) {
         const restarted = await restartBrain();
         if (!restarted.ok) {
           captureLayerFailure("layer_apply_failed", "desktop", restarted.reason ?? "brain_restart_failed");

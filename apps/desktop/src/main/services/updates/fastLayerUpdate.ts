@@ -55,6 +55,12 @@ export type FastLayerCheckDeps = {
   auth: TrafficCopAuthContext | null;
   track: UpdateTrack;
   effectiveVersion: string;
+  /**
+   * Running Desktop process's own version when distinct from `effectiveVersion`
+   * (e.g. when a newer `brain_only` layer raised `effectiveVersion`). Used to
+   * decide whether Desktop itself is executing a revoked version.
+   */
+  desktopEffectiveVersion?: string;
   shellVersion: string;
   /** Active layer ids (null = built-in), sent so the server can answer 410 for a revoked layer. */
   activeLayerIds: { desktop: string | null; brain: string | null };
@@ -262,12 +268,13 @@ function revertRevokedLayers(
     revoked,
     reason: reason === "revoked" ? "remote_revoked" : "remote_halted",
   });
+  const desktopVersion = deps.desktopEffectiveVersion ?? deps.effectiveVersion;
   const runningDesktopMatches = Boolean(
     deps.surface === "desktop"
     && deps.activeLayerIds.desktop
     && (
       (revoked.layerId && revoked.layerId === deps.activeLayerIds.desktop)
-      || (revoked.version && compareLayerSemver(revoked.version, deps.effectiveVersion) === 0)
+      || (revoked.version && compareLayerSemver(revoked.version, desktopVersion) === 0)
     ),
   );
   if (reverted.length === 0 && !runningDesktopMatches) return null;

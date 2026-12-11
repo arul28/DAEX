@@ -1445,6 +1445,19 @@ async function createWindow(args: {
       revealHardCapTimer = null;
     }
   };
+  const consumeRelaunchForeground = (): void => {
+    if (!relaunchForegroundPending) return;
+    relaunchForegroundPending = false;
+    if (process.platform === "darwin") {
+      void app.dock?.show();
+      app.focus({ steal: true });
+    } else {
+      app.focus();
+    }
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  };
   const showWindowOnce = (): void => {
     if (revealed) return;
     revealed = true;
@@ -1464,16 +1477,7 @@ async function createWindow(args: {
       win.maximize();
     }
     if (relaunchForegroundPending) {
-      relaunchForegroundPending = false;
-      if (process.platform === "darwin") {
-        void app.dock?.show();
-        app.focus({ steal: true });
-      } else {
-        app.focus();
-      }
-      if (win.isMinimized()) win.restore();
-      win.show();
-      win.focus();
+      consumeRelaunchForeground();
     } else if (!win.isFocused()) {
       win.focus();
     }
@@ -1488,12 +1492,14 @@ async function createWindow(args: {
       pendingWindowRevealByWebContentsId.delete(wcId);
       if (win.isDestroyed()) return;
       // An external path (e.g. deeplink / capture / second-instance) showed
-      // the window before `IPC.appRendererReady`: still restore saved state.
+      // the window before `IPC.appRendererReady`: still restore saved state
+      // and foreground if this launch came from a user-initiated relaunch.
       if (shouldRestoreFullScreen) {
         win.setFullScreen(true);
       } else if (shouldRestoreMaximized) {
         win.maximize();
       }
+      consumeRelaunchForeground();
     });
     win.once("ready-to-show", () => {
       if (revealed || revealFallbackTimer) return;
@@ -4892,6 +4898,12 @@ app.whenReady().then(async () => {
           }
         },
         hasVisibleWindow: () => adeWindows().some((win) => !win.isDestroyed() && win.isVisible() && !win.isMinimized()),
+        markRestoreWorkspaceOnLaunch: () => {
+          writeGlobalState(globalStatePath, {
+            ...readGlobalState(globalStatePath),
+            restoreUpdateWorkspaceOnLaunch: true,
+          });
+        },
         relaunchApp: (options) => {
           const foreground = options?.foreground ?? false;
           bootHandle?.reportCleanQuit();
