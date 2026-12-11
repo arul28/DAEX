@@ -29,6 +29,8 @@ export const DIAGNOSTIC_FLOOD_WINDOW_MS = 1_000;
 export const DIAGNOSTIC_FLOOD_LOG_THROTTLE_MS = 30_000;
 /** Hard cap on tracked in-flight `webRequest` entries per tab. */
 export const MAX_PENDING_NETWORK_REQUESTS = 256;
+/** Hard cap on tracked IDs for in-flight requests evicted from `pendingNetworkRequests`. */
+export const MAX_EVICTED_PENDING_NETWORK_REQUEST_IDS = 1_024;
 /** Hard cap on tracked in-flight CDP `Network.*` entries per tab. */
 export const MAX_NETWORK_LOG_PENDING = 512;
 /** Coalescing window for page-driven passive `emitStatus` updates. */
@@ -185,26 +187,45 @@ export class DiagnosticFloodGate {
 /**
  * Inserts or updates `key` in `map` while enforcing a strict upper bound on
  * `map.size` via O(1) oldest-entry eviction (relying on JS `Map` insertion
- * order).
+ * order). Returns evicted keys (empty when nothing was evicted).
  */
 export function setBoundedMapEntry<K, V>(
   map: Map<K, V>,
   key: K,
   value: V,
   maxSize: number,
-): boolean {
+): K[] {
   const cap = Number.isFinite(maxSize) ? Math.max(1, Math.floor(maxSize)) : 1;
   if (map.has(key)) {
     map.set(key, value);
-    return false;
+    return [];
   }
-  let evicted = false;
+  const evicted: K[] = [];
   while (map.size >= cap) {
     const oldest = map.keys().next();
     if (oldest.done) break;
     map.delete(oldest.value);
-    evicted = true;
+    evicted.push(oldest.value);
   }
   map.set(key, value);
   return evicted;
+}
+
+/**
+ * Inserts `value` into `set` while enforcing a strict upper bound on `set.size`
+ * via O(1) oldest-entry eviction.
+ */
+export function addBoundedSetEntry<T>(
+  set: Set<T>,
+  value: T,
+  maxSize: number,
+): void {
+  const cap = Number.isFinite(maxSize) ? Math.max(1, Math.floor(maxSize)) : 1;
+  if (set.has(value)) return;
+  while (set.size >= cap) {
+    const oldest = set.values().next();
+    if (oldest.done) break;
+    set.delete(oldest.value);
+  }
+  set.add(value);
 }

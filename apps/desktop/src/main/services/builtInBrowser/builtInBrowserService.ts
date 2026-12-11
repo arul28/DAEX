@@ -295,11 +295,13 @@ import {
   CONSOLE_DIAGNOSTIC_FLOOD_MAX_PER_WINDOW,
   DIAGNOSTIC_FLOOD_WINDOW_MS,
   DiagnosticFloodGate,
+  MAX_EVICTED_PENDING_NETWORK_REQUEST_IDS,
   MAX_PENDING_NETWORK_REQUESTS,
   NETWORK_DIAGNOSTIC_FLOOD_MAX_PER_WINDOW,
   STATUS_EMIT_COALESCE_MS,
   TAB_ACTIVITY_COALESCE_MS,
   TAB_UNRESPONSIVE_LOG_THROTTLE_MS,
+  addBoundedSetEntry,
   setBoundedMapEntry,
 } from "./builtInBrowserDiagnosticsGuard";
 import { devServerRegistry as sharedDevServerRegistry } from "../devServers/devServerRegistry";
@@ -698,8 +700,8 @@ export type BrowserTabState = {
   unresponsive: boolean;
   lastUnresponsiveLogAtMs: number;
   pendingNetworkRequests: Map<string, BrowserPendingNetworkRequest>;
-  /** In-flight requests evicted from the bounded `pendingNetworkRequests` detail map. */
-  evictedPendingRequestCount: number;
+  /** Bounded set of IDs for in-flight requests evicted from `pendingNetworkRequests`. */
+  evictedPendingRequestIds: Set<string>;
   lastNetworkActivityAtMs: number;
   waiters: Set<() => void>;
   actionTrace: BoundedRingBuffer<BuiltInBrowserActionTraceEntry>;
@@ -4144,7 +4146,7 @@ function createBuiltInBrowserWindowService(args: {
   };
 
   const inFlightNetworkRequestCount = (tab: BrowserTabState): number =>
-    tab.pendingNetworkRequests.size + tab.evictedPendingRequestCount;
+    tab.pendingNetworkRequests.size + tab.evictedPendingRequestIds.size;
 
   const trackNetworkRequestStart = (details: Record<string, unknown>): void => {
     const tab = tabForWebContentsId(details.webContentsId);
@@ -4154,7 +4156,11 @@ function createBuiltInBrowserWindowService(args: {
     // Only track requests that carry an id we can match on completion/error;
     // orphan UUIDs would stay stuck in `pendingNetworkRequests` until evicted.
     if (requestId) {
-      const evicted = setBoundedMapEntry(
+      // Electron reuses `details.id` across HTTP redirects: if an evicted
+      // request redirects, remove its evicted marker before re-inserting into
+      // the detail map so it is never counted twice.
+      tab.evictedPendingRequestIds.delete(requestId);
+      const evictedIds = setBoundedMapEntry(
         tab.pendingNetworkRequests,
         requestId,
         {
@@ -4166,7 +4172,9 @@ function createBuiltInBrowserWindowService(args: {
         },
         MAX_PENDING_NETWORK_REQUESTS,
       );
-      if (evicted) tab.evictedPendingRequestCount += 1;
+      for (const evictedId of evictedIds) {
+        addBoundedSetEntry(tab.evictedPendingRequestIds, evictedId, MAX_EVICTED_PENDING_NETWORK_REQUEST_IDS);
+      }
     }
     noteNetworkActivity(tab, startedAtMs);
   };
@@ -4177,9 +4185,8 @@ function createBuiltInBrowserWindowService(args: {
     const requestId = requestIdFromWebRequestDetails(details);
     const pending = requestId ? tab.pendingNetworkRequests.get(requestId) ?? null : null;
     if (requestId) {
-      if (!tab.pendingNetworkRequests.delete(requestId) && tab.evictedPendingRequestCount > 0) {
-        tab.evictedPendingRequestCount -= 1;
-      }
+      tab.pendingNetworkRequests.delete(requestId);
+      tab.evictedPendingRequestIds.delete(requestId);
     }
     const endedAtMs = Date.now();
     const statusCode = optionalFiniteNumber(details.statusCode);
@@ -4482,7 +4489,7 @@ function createBuiltInBrowserWindowService(args: {
     try {
       tab.unresponsive = false;
       tab.pendingNetworkRequests.clear();
-      tab.evictedPendingRequestCount = 0;
+      tab.evictedPendingRequestIds.clear();
       tab.networkLoggingEnabled = false;
       tab.networkLogPending.clear();
       tab.debuggerHolds.clear();
@@ -4747,7 +4754,7 @@ function createBuiltInBrowserWindowService(args: {
       notifyTabActivity(tab);
       if (tab) {
         tab.pendingRestoreUrl = null;
-        tab.evictedPendingRequestCount = 0;
+        tab.evictedPendingRequestIds.clear();
         resetTabDiagnosticCounts(tab);
         // A URL means this is a real page now, not a launchpad.
         if (tab.isLaunchpad && originOrNull(url) != null) tab.isLaunchpad = false;
@@ -5008,7 +5015,7 @@ function createBuiltInBrowserWindowService(args: {
       unresponsive: false,
       lastUnresponsiveLogAtMs: Number.NEGATIVE_INFINITY,
       pendingNetworkRequests: new Map(),
-      evictedPendingRequestCount: 0,
+      evictedPendingRequestIds: new Set(),
       lastNetworkActivityAtMs: Date.now(),
       waiters: new Set(),
       actionTrace: new BoundedRingBuffer(MAX_BROWSER_TRACE_ENTRIES),
@@ -8554,7 +8561,7 @@ function createBuiltInBrowserWindowService(args: {
     resolveWarmWaiters(tab.id);
     tab.networkLoggingEnabled = false;
     tab.pendingNetworkRequests.clear();
-    tab.evictedPendingRequestCount = 0;
+    tab.evictedPendingRequestIds.clear();
     tab.networkLogPending.clear();
     tab.debuggerHolds.clear();
     removeTabCdpListener(tab);
