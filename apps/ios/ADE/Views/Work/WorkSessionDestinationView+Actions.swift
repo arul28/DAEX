@@ -1653,7 +1653,11 @@ extension WorkSessionDestinationView {
       let activeProjectId = syncService.activeProjectId
       let chatProjectId = syncService.fleetChatLocation(sessionId: row.id)?.projectId
       let sameProject = activeProjectId != nil && (chatProjectId == nil || chatProjectId == activeProjectId)
-      let target: BotsStore.OpenTarget = row.parentBotId != nil || sameProject ? .projectTab : .hub
+      // A project page needs an open project: with none, the link goes to the
+      // Hub's Scouts list (as `daex://bot/<id>` does) instead of a page the
+      // root cannot open.
+      let scoutInProject = row.parentBotId != nil || sameProject
+      let target: BotsStore.OpenTarget = activeProjectId != nil && scoutInProject ? .projectTab : .hub
       let botId = row.parentBotId ?? (sameProject ? syncService.activeProjectCtoBotId : nil)
       BotsStore.shared.requestOpen(botId: botId, target: target)
       return
