@@ -6906,7 +6906,9 @@ type ManagedChatSession = {
    * (startup sweep, stale-row sweep, turn start), and never resumes past an
    * open question. Persists keep `awaitingInput` while it is set. It clears
    * when the card is answered or closed, the chat is settled, or a new turn
-   * starts (the card is then stale). Use `endLoadedWait` to clear it.
+   * starts (the card is then stale), through `endLoadedWait`. The answer
+   * branches of `settleUnclaimedPendingInput` clear it around their send and
+   * put it back if the send fails; the turn that send starts clears both.
    */
   awaitingInputAtLoad?: boolean;
   /**
@@ -37712,7 +37714,7 @@ export function createAgentChatService(args: {
     // in-flight turn as interrupted. Only the owner (or nobody) may recover.
     managed.awaitingInputAtLoad = persisted?.awaitingInput === true;
     managed.awaitingInputAtLoadItemId = managed.awaitingInputAtLoad
-      ? latestPendingInputItemIdFromEvents(transcriptHydration.transcriptEvents)
+      ? latestPendingInputItemIdFromEvents(transcriptHydration.transcriptEvents, managed.answeredPlanApprovalItemIds)
       : null;
     if (row.status === "detached") {
       runRestartRecoveryIfPending(managed, {
@@ -48451,7 +48453,8 @@ export function createAgentChatService(args: {
   ): void => {
     const questions = openCodeFormQuestions(form.fields);
     // The card stands for the `question` call, so its tool row stays hidden.
-    runtime.activeTurn?.mapper.noteQuestionFormShown();
+    // A child's form is the child's: its events never reach this mapper.
+    if (form.sessionID === runtime.handle.sessionId) runtime.activeTurn?.mapper.noteQuestionFormShown();
     const child = form.sessionID !== runtime.handle.sessionId ? runtime.subagents.get(form.sessionID) : undefined;
     runtime.pendingForms.set(form.id, { formId: form.id, sessionId: form.sessionID });
     const firstQuestion = questions[0];
@@ -92703,7 +92706,10 @@ export function createAgentChatService(args: {
     // The turn that waited on this card ended at the restart without a report
     // (`done.waitedOnPerson`), and this answer continues nothing: a parent
     // chat hears that it stopped (deduped by turn).
-    if (waitedTurnCut) reportChildSpawnEnded(sessionId, "interrupted", "done", request?.turnId ?? undefined);
+    // A second card of the same turn still holds the wait: that one reports.
+    if (waitedTurnCut && managed.awaitingInputAtLoad !== true) {
+      reportChildSpawnEnded(sessionId, "interrupted", "done", request?.turnId ?? undefined);
+    }
   };
 
   /**
