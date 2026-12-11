@@ -20,6 +20,22 @@ const SESSION_TTL_SECONDS = 7_200;
 const SESSION_MARGIN_MS = 5 * 60_000;
 /** Revyl's Cloudflare refuses some default user agents. */
 const USER_AGENT = "ade-account-directory/1 (+https://ade-app.dev)";
+/**
+ * Asks Revyl's backend to answer a 502 or 504 as 500 with the original status in
+ * `X-Revyl-Gateway-Status`, so Cloudflare never replaces Revyl's JSON error body
+ * with an HTML gateway error page.
+ */
+export const REVYL_GATEWAY_SUBSTITUTION_HEADER = "X-Revyl-Substitute-Gateway-Status";
+export const REVYL_GATEWAY_STATUS_HEADER = "X-Revyl-Gateway-Status";
+
+export function resolveRevylGatewayStatus(response: Response): number {
+  if (response.status === 500) {
+    const substituted = response.headers.get(REVYL_GATEWAY_STATUS_HEADER)?.trim();
+    if (substituted === "502") return 502;
+    if (substituted === "504") return 504;
+  }
+  return response.status;
+}
 
 export type RevylAnswer = { status: number; body: Record<string, unknown> | null };
 
@@ -36,7 +52,12 @@ export async function sha256Hex(text: string): Promise<string> {
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function revylFetch(key: string, method: string, path: string, init: { body?: unknown; query?: Record<string, string>; timeoutMs?: number } = {}): Promise<Response> {
+async function revylFetch(
+  key: string,
+  method: string,
+  path: string,
+  init: { body?: unknown; query?: Record<string, string>; timeoutMs?: number; substituteGatewayStatus?: boolean } = {},
+): Promise<Response> {
   const query = init.query && Object.keys(init.query).length ? `?${new URLSearchParams(init.query).toString()}` : "";
   return await fetch(`${REVYL_API_BASE}${path}${query}`, {
     method,
@@ -44,6 +65,7 @@ async function revylFetch(key: string, method: string, path: string, init: { bod
       authorization: `Bearer ${key}`,
       accept: "application/json",
       "user-agent": USER_AGENT,
+      ...(init.substituteGatewayStatus ? { [REVYL_GATEWAY_SUBSTITUTION_HEADER]: "true" } : {}),
       ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
     },
     ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
@@ -53,9 +75,10 @@ async function revylFetch(key: string, method: string, path: string, init: { bod
 }
 
 async function answerOf(response: Response): Promise<RevylAnswer> {
-  if (response.status >= 300 && response.status < 400) return { status: 502, body: null };
+  const status = resolveRevylGatewayStatus(response);
+  if (status >= 300 && status < 400) return { status: 502, body: null };
   const parsed = await response.json().catch(() => null) as unknown;
-  return { status: response.status, body: parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null };
+  return { status, body: parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null };
 }
 
 /** A timeout or a dropped connection: answered like a gateway timeout, and logged (the path, never a credential). */
@@ -150,7 +173,13 @@ async function workspaceKey(env: CloudEnv, workspace: WorkspaceRow, fresh = fals
 }
 
 /** One call in the account's workspace; a credential Revyl stopped taking is minted again once. */
-export async function workspaceCall(env: CloudEnv, workspace: WorkspaceRow, method: string, path: string, init: { body?: unknown; query?: Record<string, string>; timeoutMs?: number } = {}): Promise<Response> {
+export async function workspaceCall(
+  env: CloudEnv,
+  workspace: WorkspaceRow,
+  method: string,
+  path: string,
+  init: { body?: unknown; query?: Record<string, string>; timeoutMs?: number; substituteGatewayStatus?: boolean } = {},
+): Promise<Response> {
   let key = await workspaceKey(env, workspace);
   if (!key) return new Response(null, { status: 503 });
   let response = await revylFetch(key, method, path, init);
@@ -162,7 +191,13 @@ export async function workspaceCall(env: CloudEnv, workspace: WorkspaceRow, meth
   return response;
 }
 
-export async function workspaceJson(env: CloudEnv, workspace: WorkspaceRow, method: string, path: string, init: { body?: unknown; query?: Record<string, string>; timeoutMs?: number } = {}): Promise<RevylAnswer> {
+export async function workspaceJson(
+  env: CloudEnv,
+  workspace: WorkspaceRow,
+  method: string,
+  path: string,
+  init: { body?: unknown; query?: Record<string, string>; timeoutMs?: number; substituteGatewayStatus?: boolean } = {},
+): Promise<RevylAnswer> {
   try {
     return await answerOf(await workspaceCall(env, workspace, method, path, init));
   } catch (error) {

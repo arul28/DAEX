@@ -173,18 +173,41 @@ export async function handleOwnerPhoneBeta(env: CloudEnv, body: Record<string, u
   const typedEmail = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   const typedUserId = typeof body.userId === "string" ? body.userId.trim() : "";
   if (!typedEmail && !typedUserId) {
-    const rows = await env.DB.prepare("select user_id, email, added_at, provider from cloud_phone_beta order by added_at").all<{ user_id: string; email: string | null; added_at: number; provider: string | null }>();
-    const pending = await env.DB.prepare("select email, added_at, provider from cloud_phone_beta_pending order by added_at").all<{ email: string; added_at: number; provider: string | null }>();
+    const rows = await env.DB.prepare("select user_id, email, added_at, provider, max_phones from cloud_phone_beta order by added_at").all<{ user_id: string; email: string | null; added_at: number; provider: string | null; max_phones: number }>();
+    const pending = await env.DB.prepare("select email, added_at, provider, max_phones from cloud_phone_beta_pending order by added_at").all<{ email: string; added_at: number; provider: string | null; max_phones: number }>();
     const shown = <T extends { provider: string | null }>(row: T) => ({ ...row, provider: row.provider ?? "auto" });
     return json({ ok: true, access: phoneAccessSetting(env), users: (rows.results ?? []).map(shown), pending: (pending.results ?? []).map(shown) });
   }
   if (body.provider !== undefined) return fail("bad_request", "Testers pick their own provider in a DAEX beta app now; the list only adds and removes.", 400);
+  let maxPhones: number | null = null;
+  if (body.maxPhones !== undefined) {
+    const parsed = Number(body.maxPhones);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 10) {
+      return fail("bad_request", "maxPhones must be an integer from 1 to 10.", 400);
+    }
+    maxPhones = parsed;
+  }
+  const extraAlongside = [...alongside];
+  if (maxPhones !== null && body.enabled !== false && typedUserId) {
+    extraAlongside.push(env.DB.prepare("update cloud_phone_beta set max_phones = ? where user_id = ?").bind(maxPhones, typedUserId));
+  }
   // A tester's own provider pick (the row's `provider`) stays as they set it.
-  return handleOwnerTesterList(env, PHONE_TESTERS, body, now, {
-    alongside,
+  const response = await handleOwnerTesterList(env, PHONE_TESTERS, body, now, {
+    alongside: extraAlongside,
     // Off the list is off now: a running phone stops (under `all`, the list doesn't matter).
     onRemoved: async (userIds) => {
       if (phoneAccessSetting(env) === "beta") for (const userId of userIds) await stopAccountPhones(env, userId, now, "access_removed");
     },
   });
+  // When adding by email with maxPhones, update resolved user rows or pending invites cleanly.
+  if (maxPhones !== null && body.enabled !== false && !typedUserId && response.ok) {
+    const cloned = await response.clone().json().catch(() => null) as { added?: unknown; pending?: unknown } | null;
+    const added = Array.isArray(cloned?.added) ? cloned.added.filter((id): id is string => typeof id === "string") : [];
+    if (added.length) {
+      await env.DB.batch(added.map((userId) => env.DB.prepare("update cloud_phone_beta set max_phones = ? where user_id = ?").bind(maxPhones, userId)));
+    } else if (cloned?.pending === true && typedEmail) {
+      await env.DB.prepare("update cloud_phone_beta_pending set max_phones = ? where email = ?").bind(maxPhones, typedEmail).run();
+    }
+  }
+  return response;
 }

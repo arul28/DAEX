@@ -661,7 +661,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   cloud_phone: {
     live: "all",
     read: ["getStatus", "tunnelStatus", "expoStatus"],
-    write: ["stop", "tunnelStop", "expoStop", ...CLOUD_PHONE_SPEND_ACTIONS, ...CLOUD_PHONE_BUILD_ACTIONS, ...CLOUD_PHONE_USER_ONLY_ACTIONS],
+    write: ["stop", "extend", "tunnelStop", "expoStop", ...CLOUD_PHONE_SPEND_ACTIONS, ...CLOUD_PHONE_BUILD_ACTIONS, ...CLOUD_PHONE_USER_ONLY_ACTIONS],
   },
   ios_simulator: {
     live: "all",

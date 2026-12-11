@@ -5346,7 +5346,7 @@ export function disposeCloudPhoneService(): void {
 }
 
 export async function stopCloudExpoForLane(laneId: string): Promise<void> {
-  await cloudPhoneServiceSingleton?.expoStop({ laneId });
+  await cloudPhoneServiceSingleton?.expoStop({ laneId, allSlots: true });
 }
 /**
  * The project runtime each recent phone-calling chat belongs to: the phone is
@@ -5471,7 +5471,7 @@ export async function cloudPhoneKeepsComputerAwake(): Promise<boolean> {
  */
 const CLOUD_PHONE_EXPECTED_CODES: ReadonlySet<string> = new Set([
   "phone_credits_out", "phone_not_on_account", "phone_paused",
-  "phone_not_running", "phone_running", "no_account", "declined", "bad_request", "out_path_outside_root",
+  "phone_not_running", "phone_running", "phone_at_longest", "no_account", "declined", "bad_request", "out_path_outside_root",
   "device_build", "build_not_found", CLOUD_ACCESS_REFUSED,
   // The phone can't do what was asked (`cloudPhoneLacks`), or this DAEX is too
   // old to drive it: an answer with its own sentence, not a defect.
@@ -5570,6 +5570,14 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
     logs: guarded(service.logs),
     runTests: guarded(service.runTests),
     perf: guarded(service.perf),
+    networkRequests: guarded(service.networkRequests),
+    a11yAudit: guarded(service.a11yAudit),
+    a11ySettings: guarded(service.a11ySettings),
+    deviceState: guarded(service.deviceState),
+    extend: async (args) => {
+      planGuard(args);
+      return await service.extend(args);
+    },
     screenshot: guarded((args) => service.screenshot(args, proof)),
     record: guarded((args) => service.record(args, proof)),
     // No credits (`CLOUD_PHONE_BUILD_ACTIONS`): a build with no phone, held back only in plan mode, and its log.
@@ -5617,7 +5625,7 @@ function cloudPhoneStartGateFor(
   service: CloudPhoneService,
   approvePhoneStart: CloudPhoneStartApprover,
   args: unknown,
-): (({ device }: { device?: CloudPhoneDevice | null }) => Promise<{ counted: () => void; release: () => void } | null>) | null {
+): (({ device, slot }: { device?: CloudPhoneDevice | null; slot?: string | null }) => Promise<{ counted: () => void; release: () => void } | null>) | null {
   const chats = runtime.agentChatService ?? null;
   const obj = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
   const rawApproval = obj?.approval;
@@ -5627,18 +5635,20 @@ function cloudPhoneStartGateFor(
   if (!stamp || stamp.by === "person") return null;
   const chatSessionId = typeof stamp.chatSessionId === "string" && stamp.chatSessionId.trim() ? stamp.chatSessionId.trim() : null;
   const requestedDevice = isCloudPhoneDevice(obj?.device) ? obj.device : null;
+  const requestedSlot = typeof obj?.slot === "string" && obj.slot.trim() ? obj.slot.trim() : null;
   const approval: CloudApproval = {
     by: "agent",
     chatSessionId,
     ...(stamp.viaAdeMcp === true ? { viaAdeMcp: true } : {}),
     ...(stamp.automation === true ? { automation: true } : {}),
   };
-  return async ({ device: startDevice }) => {
+  return async ({ device: startDevice, slot: startSlot }) => {
     const level = chatSessionId ? chats?.getPermissionCeiling?.({ actor: { kind: "agent", chatSessionId } }) ?? null : null;
     if (level === "plan") throw planModeRefusal();
     const device = startDevice ?? requestedDevice;
+    const phoneSlot = startSlot ?? requestedSlot;
     // Already running: never ask on taps, screenshots, launches, or follow-up calls.
-    if (await service.isSessionActive(device)) return null;
+    if (await service.isSessionActive(device, phoneSlot ?? undefined)) return null;
     const userSeq = (): number | null => (chatSessionId ? chats?.getUserMessageSequence?.(chatSessionId) ?? null : null);
     const heldNo = (): boolean => {
       const no = chatSessionId ? cloudPhoneDeclines.get(chatSessionId) : undefined;
@@ -5653,7 +5663,7 @@ function cloudPhoneStartGateFor(
       "declined",
     );
     if (heldNo()) throw heldNoRefusal();
-    const lockKey = `${chatSessionId ?? "unbound"}:${device ?? "any"}`;
+    const lockKey = `${chatSessionId ?? "unbound"}:${device ?? "any"}:${phoneSlot ?? "default"}`;
     // Serialize concurrent calls across all RPC invocations on this brain from
     // check through approval AND phone start, with no `await` between exiting
     // the wait loop and claiming `cloudPhoneApprovalLocks`.
@@ -5671,7 +5681,7 @@ function cloudPhoneStartGateFor(
       releaseLock();
     };
     try {
-      if (await service.isSessionActive(device)) {
+      if (await service.isSessionActive(device, phoneSlot ?? undefined)) {
         unlock();
         return null;
       }

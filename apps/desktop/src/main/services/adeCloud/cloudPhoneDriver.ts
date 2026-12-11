@@ -44,6 +44,8 @@ export type CloudPhoneHeld = {
   panel?: { width: number; height: number } | null;
   /** This brain turned it landscape (`control orientation`). */
   rotated?: boolean;
+  /** Tester-only multi-slot identifier (`"default"` when omitted). */
+  slot?: string;
 } & (
   /** NoMac: a token for this phone alone, and NoMac's REST base it calls. */
   | { provider: "nomac"; token: string; apiBase: string }
@@ -123,6 +125,8 @@ export type CloudPhoneBuildProgress = { tool: string; startedAt: number; line: s
 
 export type CloudPhoneRunInput = {
   project: CloudPhonePacked;
+  /** Local project root when available (enables incremental delta sync and `/sync/git` fast paths). */
+  root?: string;
   /** The workspace folder the project unpacks into, the same each time. */
   name: string;
   /** A folder inside the project to build. */
@@ -170,7 +174,7 @@ export type CloudPhoneReleased =
 
 /** A build on build runners for the account, with no phone (`buildOnRunner`). `job` names it for its log. */
 export type CloudPhoneBuilt =
-  | { ok: true; version: string; seconds: number; job: string }
+  | { ok: true; version: string; seconds: number; job: string; reusedFingerprint?: boolean }
   | { ok: false; answer: CloudPhoneToolAnswer; job: string | null };
 
 /** A build's log (`buildLog`): its steps, and its lines oldest first. `complete`: read back to its start. */
@@ -211,6 +215,14 @@ export type CloudPhoneDriver = {
   test?(phone: CloudPhoneHeld, input: CloudPhoneRunInput & { only?: string }): Promise<CloudPhoneToolAnswer>;
   /** The `perf` ability: the app's CPU, memory and frame rate, sampled over a few seconds. */
   perf?(phone: CloudPhoneHeld, input: { seconds?: number }): Promise<CloudPhoneToolAnswer>;
+  /** The `network` ability: inspect live network requests captured on the device. */
+  networkRequests?(phone: CloudPhoneHeld, input: { limit?: number; cursor?: string; grep?: string }): Promise<CloudPhoneToolAnswer>;
+  /** The `a11yAudit` ability: run a WCAG accessibility audit on the current screen. */
+  a11yAudit?(phone: CloudPhoneHeld): Promise<CloudPhoneToolAnswer>;
+  /** The `a11ySettings` ability: read, update, or reset device accessibility settings (`increase_contrast`, `bold_text`, `reduce_motion`). */
+  a11ySettings?(phone: CloudPhoneHeld, input: { action: "get" | "set" | "reset"; boldText?: boolean; reduceMotion?: boolean; increaseContrast?: boolean; displaySize?: string }): Promise<CloudPhoneToolAnswer>;
+  /** The `deviceState` ability: inspect on-device UserDefaults and read-only SQLite databases. */
+  deviceState?(phone: CloudPhoneHeld, input: { action: "list" | "snapshot" | "diff" | "userdefaults" | "sqlite"; snapshotId?: string; plistPath?: string; key?: string; dbPath?: string; sql?: string; params?: string[] }): Promise<CloudPhoneToolAnswer>;
   /**
    * Builds for the account on the provider's build runners, before any phone
    * starts, so a failed build costs no phone minutes: `phone_builds` when this
@@ -230,7 +242,7 @@ export type CloudPhoneDriver = {
    */
   buildApp?(account: string | null, app: CloudPhoneApp, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds">;
   /** Installs a build `buildOnRunner` made (`seconds` null: one made earlier, used again; `prebuilt`: an app built elsewhere) and, unless `launch` is false, launches it with `env`: the answer and its bundle id. */
-  installBuilt?(phone: CloudPhoneHeld, built: { version: string; seconds: number | null }, input: { env?: string; launch: boolean; prebuilt?: boolean }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
+  installBuilt?(phone: CloudPhoneHeld, built: { version: string; seconds: number | null; reusedFingerprint?: boolean }, input: { env?: string; launch: boolean; prebuilt?: boolean }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
   /** A build's log by its job (`CloudPhoneBuilt.job`), for the account. */
   buildLog?(account: string | null, job: string): Promise<CloudPhoneBuildLog>;
   /**

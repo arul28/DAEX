@@ -17,11 +17,33 @@
  */
 
 import { CLOUD_PHONE_IDLE_SECONDS, CLOUD_PHONE_PROVIDER_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
-import { CLOUD_PATHS, withoutPhoneProviderNames, type CloudPhoneDevice } from "./contract";
+import {
+  CLOUD_PATHS,
+  withoutPhoneProviderNames,
+  type CloudPhoneDevice,
+  type CloudPhoneRevylTunnelAccess,
+  type CloudPhoneTunnelControlResponse,
+} from "./contract";
 import { fail, json } from "./http";
 import { LIVE_STATES, TOKEN_MINUTES, VIEW_MINUTES, stopRefused, type PhoneProviderServer, type PhoneRead, type PhoneWhere } from "./phoneProvider";
 import { revylDefaultImage, revylToolchainOf } from "./phoneRevylBuild";
-import { SLOW_REQUEST_TIMEOUT_MS, UUID, callParts, forgetSessionKey, knownWorkspace, partner, revylConfigured, revylErrorOf, stringArg, workspaceApp, workspaceCall, workspaceJson, workspaceOf, type WorkspaceRow } from "./phoneRevylWorkspace";
+import {
+  SLOW_REQUEST_TIMEOUT_MS,
+  UUID,
+  callParts,
+  forgetSessionKey,
+  knownWorkspace,
+  partner,
+  resolveRevylGatewayStatus,
+  revylConfigured,
+  revylErrorOf,
+  stringArg,
+  workspaceApp,
+  workspaceCall,
+  workspaceJson,
+  workspaceOf,
+  type WorkspaceRow,
+} from "./phoneRevylWorkspace";
 import { accountRules, logCloud, reportCloudFailure, type CloudEnv } from "./store";
 
 /** What Revyl bills ADE: the second, at $3.60 an hour, which is 1,000 micro-dollars a second. */
@@ -108,24 +130,25 @@ async function readRevylPhone(env: CloudEnv, userId: string, phoneId: string, de
 }
 
 /**
- * Starts a phone in the account's workspace, or answers one already running
- * there (a start whose answer was lost): one phone per account.
+ * Starts a phone in the account's workspace for `slot`, or answers an untracked
+ * orphan already running there (a start whose answer was lost). Sessions owned
+ * by other slots in `cloud_phones` are never stolen.
  */
-async function startRevylPhone(env: CloudEnv, userId: string, device: CloudPhoneDevice | undefined, idleSeconds: number, now: number): Promise<{ session: RevylPhoneSession; reused: boolean } | Response> {
+async function startRevylPhone(env: CloudEnv, userId: string, slot: string, device: CloudPhoneDevice | undefined, idleSeconds: number, now: number): Promise<{ session: RevylPhoneSession; reused: boolean } | Response> {
   const workspace = await workspaceOf(env, userId, now);
   if (workspace instanceof Response) return workspace;
   const named = device ?? "iphone";
   const active = await workspaceJson(env, workspace, "GET", "/execution/device-sessions/active");
-  const running = Array.isArray(active.body?.sessions)
-    ? (active.body.sessions as Array<Record<string, unknown>>).find((session) => String(session.platform ?? "").toLowerCase() === "ios")
-    : undefined;
-  if (running && typeof running.id === "string") {
-    // Only a phone still coming up or running: never one stopping, nor one ADE already saw end (a stop, then a start).
-    const [read, row] = await Promise.all([
-      readRevylPhone(env, userId, running.id, named, workspace),
-      env.DB.prepare("select state from cloud_phones where phone_id = ?").bind(running.id).first<{ state: string }>(),
-    ]);
-    if (read && (read.state === "ready" || read.state === "provisioning") && row?.state !== "ended") return { session: read, reused: true };
+  const iosSessions = Array.isArray(active.body?.sessions)
+    ? (active.body.sessions as Array<Record<string, unknown>>).filter((session) => String(session.platform ?? "").toLowerCase() === "ios" && typeof session.id === "string")
+    : [];
+  for (const candidate of iosSessions) {
+    const candidateId = candidate.id as string;
+    const row = await env.DB.prepare("select state, slot from cloud_phones where phone_id = ?").bind(candidateId).first<{ state: string; slot: string }>();
+    // Never steal a session already ended or already owned by another slot.
+    if (row && (row.state === "ended" || row.slot !== slot)) continue;
+    const read = await readRevylPhone(env, userId, candidateId, named, workspace);
+    if (read && (read.state === "ready" || read.state === "provisioning")) return { session: read, reused: true };
   }
   const target = REVYL_DEVICES[named];
   const started = await workspaceJson(env, workspace, "POST", "/execution/start_device", {
@@ -317,14 +340,84 @@ export async function forgetRevylAccount(env: Pick<CloudEnv, "DB" | "REVYL_PARTN
   await env.DB.prepare("delete from cloud_phone_revyl where user_id = ?").bind(userId).run();
 }
 
+/* ---- Revyl hot-reload / destination tunnel relays (`/hotreload/relays`) ---- */
+
+const RELAY_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** Provisions a Revyl relay for a live Revyl phone's destination tunnel (`POST /api/v1/hotreload/relays`). */
+export async function revylCreateRelay(env: CloudEnv, userId: string): Promise<CloudPhoneRevylTunnelAccess | Response> {
+  const workspace = await knownWorkspace(env, userId);
+  if (!workspace) return fail("phone_not_running", "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
+  const answer = await workspaceJson(env, workspace, "POST", "/hotreload/relays", {
+    body: { provider: "tunnel" },
+  });
+  const relayId = typeof answer.body?.relay_id === "string" ? answer.body.relay_id.trim() : "";
+  const publicUrl = typeof answer.body?.public_url === "string" ? answer.body.public_url.trim() : "";
+  const connectUrl = typeof answer.body?.connect_url === "string" ? answer.body.connect_url.trim() : "";
+  const connectToken = typeof answer.body?.connect_token === "string" ? answer.body.connect_token.trim() : "";
+  const expiresAt = typeof answer.body?.expires_at === "string" ? answer.body.expires_at : null;
+  const parsedPublic = publicUrl ? URL.parse(publicUrl) : null;
+  const parsedConnect = connectUrl ? URL.parse(connectUrl) : null;
+  const partnerKey = env.REVYL_PARTNER_API_KEY?.trim() ?? "";
+  if (
+    answer.status < 200 || answer.status >= 300
+    || !RELAY_ID_PATTERN.test(relayId)
+    || !parsedPublic || parsedPublic.protocol !== "https:" || parsedPublic.username || parsedPublic.password
+    || !parsedConnect || parsedConnect.protocol !== "wss:" || parsedConnect.username || parsedConnect.password
+    || !connectToken
+    || (partnerKey && [relayId, publicUrl, connectUrl, connectToken].some((value) => value.includes(partnerKey)))
+  ) {
+    reportCloudFailure("cloud.phone_tunnel_unavailable.revyl", { userId, status: answer.status, code: revylErrorOf(answer).code }, "cloud-phone");
+    return fail("phone_tunnel_unavailable", "The cloud iPhone tunnel isn't answering right now. Try again.", 502);
+  }
+  return {
+    provider: "revyl",
+    relayId,
+    publicUrl: parsedPublic.href,
+    connectUrl: parsedConnect.href,
+    connectToken,
+    expiresAt,
+  };
+}
+
+/** Keeps an active Revyl tunnel relay alive (`POST /api/v1/hotreload/relays/{id}/heartbeat`). */
+export async function revylHeartbeatRelay(env: CloudEnv, userId: string, relayId: string): Promise<CloudPhoneTunnelControlResponse | Response> {
+  if (!RELAY_ID_PATTERN.test(relayId)) return fail("bad_request", "relayId isn't valid.", 400);
+  const workspace = await knownWorkspace(env, userId);
+  if (!workspace) return fail("phone_not_running", "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
+  const answer = await workspaceJson(env, workspace, "POST", `/hotreload/relays/${encodeURIComponent(relayId)}/heartbeat`);
+  if (answer.status === 404 || answer.status === 410) return fail("relay_not_found", "The cloud iPhone tunnel relay expired.", 404);
+  if (answer.status < 200 || answer.status >= 300) {
+    return fail("phone_tunnel_unavailable", "The cloud iPhone tunnel isn't answering right now. Try again.", answer.status >= 500 ? 502 : answer.status);
+  }
+  return {
+    ok: true,
+    relayId,
+    active: answer.body?.active !== false,
+    expiresAt: typeof answer.body?.expires_at === "string" ? answer.body.expires_at : null,
+  };
+}
+
+/** Revokes a Revyl tunnel relay (`DELETE /api/v1/hotreload/relays/{id}`). Idempotent on 404. */
+export async function revylRevokeRelay(env: CloudEnv, userId: string, relayId: string): Promise<CloudPhoneTunnelControlResponse | Response> {
+  if (!RELAY_ID_PATTERN.test(relayId)) return fail("bad_request", "relayId isn't valid.", 400);
+  const workspace = await knownWorkspace(env, userId);
+  if (!workspace) return { ok: true, relayId };
+  const answer = await workspaceJson(env, workspace, "DELETE", `/hotreload/relays/${encodeURIComponent(relayId)}`);
+  if (answer.status >= 400 && answer.status !== 404 && answer.status !== 410) {
+    return fail("phone_tunnel_unavailable", "The cloud iPhone tunnel couldn't be closed right now.", 502);
+  }
+  return { ok: true, relayId };
+}
+
 /* ---- `POST /cloud/phone/call` ---- */
 
 /**
  * The calls a brain may make on its live Revyl phone. `proxy` actions go to
  * Revyl's device proxy for that phone (`/execution/device-proxy/<run>/<name>`);
- * `build.install` puts a build's app on it. Builds themselves belong to the
- * account, not to a phone (`routeRevylBuild`). Anything else is refused: no
- * call reaches another phone, another workspace, or Revyl's AI-billed steps.
+ * `build.install` puts a build's app on it; `storekit.*` configures StoreKit
+ * testing files on the workspace's app. Anything else is refused: no call
+ * reaches another phone, another workspace, or Revyl's AI-billed steps.
  */
 const PROXY_ACTIONS: Record<string, "GET" | "POST"> = {
   health: "GET",
@@ -333,6 +426,10 @@ const PROXY_ACTIONS: Record<string, "GET" | "POST"> = {
   device_logs: "GET",
   performance_metrics: "GET",
   appearance: "GET",
+  network_requests: "GET",
+  accessibility_audit: "GET",
+  accessibility_settings: "GET",
+  "device_state/list": "GET",
   tap: "POST",
   double_tap: "POST",
   longpress: "POST",
@@ -346,12 +443,15 @@ const PROXY_ACTIONS: Record<string, "GET" | "POST"> = {
   launch: "POST",
   kill_app: "POST",
   install: "POST",
+  install_async: "POST",
   set_location: "POST",
   push_notification: "POST",
   set_permissions: "POST",
   set_appearance: "POST",
   set_font_size: "POST",
   set_orientation: "POST",
+  set_accessibility_settings: "POST",
+  reset_accessibility_settings: "POST",
   // A Duo's fold (`{ fold_state: "folded" | "unfolded" }`): answers once the device confirmed it, up to 30 s.
   set_fold_state: "POST",
   // `{ x, y, scale, duration_ms }`, and `{ bundle_id }` (routes as Revyl's own CLI names them).
@@ -360,20 +460,99 @@ const PROXY_ACTIONS: Record<string, "GET" | "POST"> = {
   shake: "POST",
   start_screen_recording: "POST",
   stop_screen_recording: "POST",
+  // Destination reverse tunnels on the live device session.
+  tunnel_start: "POST",
+  tunnel_stop: "POST",
+  tunnel_activity: "POST",
+  // On-device state inspector (UserDefaults & read-only SQLite).
+  "device_state/snapshot": "POST",
+  "device_state/diff": "POST",
+  "device_state/userdefaults": "POST",
+  "device_state/sqlite/query": "POST",
 };
 
-/** The passthrough: Revyl's status, type and body as they are (a screenshot's PNG, a recording's video). */
+const INSTALL_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+/** Max bounded wait for legacy callers that invoke `build.install` without `async: true`. */
+const LEGACY_ASYNC_INSTALL_WAIT_MS = 75_000;
+const STOREKIT_MAX_BYTES = 10 * 1024 * 1024;
+const STOREKIT_FILENAME = /^[A-Za-z0-9._ -]{1,120}\.storekit$/i;
+
+/** The passthrough: Revyl's status (with substituted 502/504 restored), type and body as they are. */
 function passthrough(response: Response): Response {
   const headers = new Headers({ "cache-control": "no-store" });
   const type = response.headers.get("content-type");
   if (type) headers.set("content-type", type);
-  return new Response(response.body, { status: response.status, headers });
+  return new Response(response.body, { status: resolveRevylGatewayStatus(response), headers });
 }
 
+/** Resolves a `proxy.*` action name to its HTTP method and device-proxy path segment, or null if disallowed. */
+function resolveProxyAction(name: string): { method: "GET" | "POST"; path: string; base: string } | null {
+  if (Object.hasOwn(PROXY_ACTIONS, name)) {
+    return { method: PROXY_ACTIONS[name]!, path: name, base: name };
+  }
+  if (name.startsWith("install_status/")) {
+    const installId = name.slice("install_status/".length);
+    if (INSTALL_ID_PATTERN.test(installId)) {
+      return { method: "GET", path: `install_status/${encodeURIComponent(installId)}`, base: "install_status" };
+    }
+  }
+  return null;
+}
+
+/** StoreKit configuration actions (`PUT/GET/DELETE /api/v1/variables/ios_storekit/refs` + org file upload). */
+async function routeRevylStoreKit(
+  env: CloudEnv,
+  workspace: WorkspaceRow,
+  action: string,
+  args: Record<string, unknown>,
+  now: number,
+): Promise<Response> {
+  const app = await workspaceApp(env, workspace, now);
+  if (app instanceof Response) return app;
+  if (action === "storekit.upload_url") {
+    const filename = stringArg(args.filename);
+    const size = Number(args.file_size);
+    if (!filename || !STOREKIT_FILENAME.test(filename)) return fail("bad_request", "StoreKit config must be a .storekit file.", 400);
+    if (!Number.isInteger(size) || size <= 0 || size > STOREKIT_MAX_BYTES) return fail("bad_request", "StoreKit config file must be under 10 MB.", 400);
+    const answer = await workspaceJson(env, workspace, "POST", "/files/upload-url", {
+      body: { filename, file_size: size, display_name: filename, content_type: "application/json" },
+    });
+    return json(answer.body ?? {}, answer.status);
+  }
+  if (action === "storekit.complete_upload") {
+    const fileId = stringArg(args.file_id);
+    if (!fileId || !UUID.test(fileId)) return fail("bad_request", "file_id is required.", 400);
+    const answer = await workspaceJson(env, workspace, "POST", `/files/${encodeURIComponent(fileId)}/complete-upload`, { body: {} });
+    return json(answer.body ?? {}, answer.status);
+  }
+  if (action === "storekit.set") {
+    const mode = args.mode === "disabled" ? "disabled" : args.mode === "file" ? "file" : null;
+    if (!mode) return fail("bad_request", "mode must be file or disabled.", 400);
+    const fileId = mode === "file" ? stringArg(args.file_id) : null;
+    if (mode === "file" && (!fileId || !UUID.test(fileId))) return fail("bad_request", "file_id is required when mode is file.", 400);
+    const answer = await workspaceJson(env, workspace, "PUT", "/variables/ios_storekit/refs", {
+      body: { scope_type: "app", scope_id: app, mode, file_id: fileId },
+    });
+    return json(answer.body ?? {}, answer.status);
+  }
+  if (action === "storekit.get") {
+    const answer = await workspaceJson(env, workspace, "GET", "/variables/ios_storekit/refs", {
+      query: { scope_type: "app", scope_id: app },
+    });
+    return json(answer.body ?? {}, answer.status);
+  }
+  if (action === "storekit.delete") {
+    const answer = await workspaceJson(env, workspace, "DELETE", "/variables/ios_storekit/refs", {
+      query: { scope_type: "app", scope_id: app },
+    });
+    return answer.status === 204 ? json({ ok: true }, 200) : json(answer.body ?? {}, answer.status);
+  }
+  return fail("bad_request", `${action} isn't a cloud iPhone StoreKit action.`, 400);
+}
 
 /**
  * `POST /cloud/phone/call` for an account whose live phone is Revyl's: its
- * device calls and `build.install`. `phoneId` and `ref` name that phone
+ * device calls, `storekit.*`, and `build.install`. `phone` names that phone
  * (`phones.ts` read it live just now).
  */
 async function routeRevylCall(env: CloudEnv, userId: string, phone: { id: string; ref: string | null }, body: Record<string, unknown>, now: number): Promise<Response> {
@@ -381,29 +560,34 @@ async function routeRevylCall(env: CloudEnv, userId: string, phone: { id: string
   const workspace = await knownWorkspace(env, userId);
   if (!workspace) return fail("phone_not_running", "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
 
+  if (action.startsWith("storekit.")) {
+    return routeRevylStoreKit(env, workspace, action, args, now);
+  }
+
   if (action.startsWith("proxy.")) {
     const name = action.slice("proxy.".length);
-    const method = Object.hasOwn(PROXY_ACTIONS, name) ? PROXY_ACTIONS[name] : undefined;
-    if (!method) return fail("bad_request", `${action} isn't a cloud iPhone action.`, 400);
+    const resolved = resolveProxyAction(name);
+    if (!resolved) return fail("bad_request", `${action} isn't a cloud iPhone action.`, 400);
     if (!phone.ref) return fail("phone_starting", "Your DAEX Cloud iPhone is still starting. Try again in a moment.", 409);
     // Revyl names a recording only when it starts: the phone's row keeps it, so any brain of the account stops it.
-    const stopping = name === "stop_screen_recording";
+    const stopping = resolved.base === "stop_screen_recording";
     if (stopping && typeof args.recording_id !== "string") {
       const row = await env.DB.prepare("select recording_ref from cloud_phones where phone_id = ? and user_id = ?").bind(phone.id, userId).first<{ recording_ref: string | null }>();
       if (!row?.recording_ref) return fail("not_recording", "No recording is running on this cloud iPhone.", 404);
       args.recording_id = row.recording_ref;
     }
     // A launch restarts the app, its launch values included: slow on a large app.
-    const slow = name === "install" || name === "launch" || name === "set_fold_state" || name === "uninstall_app" || stopping;
-    const response = await workspaceCall(env, workspace, method, `/execution/device-proxy/${encodeURIComponent(phone.ref)}/${name}`, {
-      ...(method === "POST" ? { body: args } : {}),
+    const slow = resolved.base === "install" || resolved.base === "launch" || resolved.base === "set_fold_state" || resolved.base === "uninstall_app" || resolved.base === "accessibility_audit" || stopping;
+    const response = await workspaceCall(env, workspace, resolved.method, `/execution/device-proxy/${encodeURIComponent(phone.ref)}/${resolved.path}`, {
+      ...(resolved.method === "POST" ? { body: args } : {}),
       query,
+      substituteGatewayStatus: true,
       ...(slow ? { timeoutMs: SLOW_REQUEST_TIMEOUT_MS } : {}),
     }).catch((error: unknown) => {
-      logCloud("cloud.phone_revyl_unreachable", { method, path: `proxy.${name}`, message: error instanceof Error ? error.message : "unknown" });
+      logCloud("cloud.phone_revyl_unreachable", { method: resolved.method, path: `proxy.${resolved.base}`, message: error instanceof Error ? error.message : "unknown" });
       return new Response(null, { status: 504 });
     });
-    if (name === "start_screen_recording" && response.ok) {
+    if (resolved.base === "start_screen_recording" && response.ok) {
       const started = await response.clone().json().catch(() => null) as { recording_id?: unknown } | null;
       if (typeof started?.recording_id === "string") {
         await env.DB.prepare("update cloud_phones set recording_ref = ? where phone_id = ? and user_id = ?").bind(started.recording_id, phone.id, userId).run();
@@ -416,7 +600,7 @@ async function routeRevylCall(env: CloudEnv, userId: string, phone: { id: string
   if (action !== "build.install") return fail("bad_request", `${action || "That"} isn't a cloud iPhone action.`, 400);
   const app = await workspaceApp(env, workspace, now);
   if (app instanceof Response) return app;
-  // build.install: the build's app, into the live phone.
+  // build.install: the build's app, into the live phone via install_async + install_status (avoiding Cloudflare proxy timeouts).
   const version = stringArg(args.version_id);
   if (!version || !UUID.test(version)) return fail("bad_request", "version_id is the build's version.", 400);
   if (!phone.ref) return fail("phone_starting", "Your DAEX Cloud iPhone is still starting. Try again in a moment.", 409);
@@ -428,11 +612,47 @@ async function routeRevylCall(env: CloudEnv, userId: string, phone: { id: string
   const bundleId = typeof (build.body?.metadata as { bundle_id?: unknown } | undefined)?.bundle_id === "string"
     ? (build.body!.metadata as { bundle_id: string }).bundle_id
     : typeof build.body?.package_id === "string" ? build.body.package_id : undefined;
-  const installed = await workspaceJson(env, workspace, "POST", `/execution/device-proxy/${encodeURIComponent(phone.ref)}/install`, {
-    body: { app_url: download, build_id: version, ...(bundleId ? { bundle_id: bundleId } : {}) },
-    timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
+  const installPayload = { app_url: download, build_id: version, ...(bundleId ? { bundle_id: bundleId } : {}) };
+  const asyncStarted = await workspaceJson(env, workspace, "POST", `/execution/device-proxy/${encodeURIComponent(phone.ref)}/install_async`, {
+    body: installPayload,
+    substituteGatewayStatus: true,
   });
-  return json({ ...(installed.body ?? {}), ...(bundleId && !installed.body?.bundle_id ? { bundle_id: bundleId } : {}) }, installed.status);
+  // Older workers without install_async answer 404/405/501: fall back seamlessly to synchronous install.
+  if (asyncStarted.status === 404 || asyncStarted.status === 405 || asyncStarted.status === 501) {
+    const installed = await workspaceJson(env, workspace, "POST", `/execution/device-proxy/${encodeURIComponent(phone.ref)}/install`, {
+      body: installPayload,
+      substituteGatewayStatus: true,
+      timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
+    });
+    return json({ ...(installed.body ?? {}), ...(bundleId && !installed.body?.bundle_id ? { bundle_id: bundleId } : {}) }, installed.status);
+  }
+  const installId = typeof asyncStarted.body?.install_id === "string" ? asyncStarted.body.install_id.trim() : "";
+  if (asyncStarted.status >= 300 || asyncStarted.body?.status !== "accepted" || !INSTALL_ID_PATTERN.test(installId)) {
+    return json({ ...(asyncStarted.body ?? {}), ...(bundleId && !asyncStarted.body?.bundle_id ? { bundle_id: bundleId } : {}) }, asyncStarted.status);
+  }
+  // Modern brains poll `proxy.install_status/<install_id>` themselves, eliminating Cloudflare 100s timeout risk on large .apps.
+  if (args.async === true) {
+    return json({ status: "accepted", install_id: installId, ...(bundleId ? { bundle_id: bundleId } : {}) }, 202);
+  }
+  // Backwards-compatible bounded poll inside the Worker for older clients that did not opt into client-side polling.
+  const deadline = Date.now() + LEGACY_ASYNC_INSTALL_WAIT_MS;
+  let delayMs = 500;
+  for (;;) {
+    const polled = await workspaceJson(env, workspace, "GET", `/execution/device-proxy/${encodeURIComponent(phone.ref)}/install_status/${encodeURIComponent(installId)}`, {
+      substituteGatewayStatus: true,
+    });
+    if (polled.status >= 400) return json(polled.body ?? {}, polled.status);
+    const state = typeof polled.body?.status === "string" ? polled.body.status : "";
+    if (state === "completed" || state === "failed" || state === "cancelled") {
+      const result = polled.body?.result && typeof polled.body.result === "object" && !Array.isArray(polled.body.result)
+        ? polled.body.result as Record<string, unknown>
+        : polled.body ?? {};
+      return json({ ...result, ...(bundleId && !result.bundle_id ? { bundle_id: bundleId } : {}) }, state === "completed" ? 200 : 500);
+    }
+    if (Date.now() >= deadline) return fail("install_timeout", "Installing the app is taking longer than expected. Try again.", 504);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    delayMs = Math.min(2_000, delayMs * 2);
+  }
 }
 
 /* ---- The provider record (`phones.ts`) ---- */
@@ -454,8 +674,8 @@ export const REVYL_PHONE: PhoneProviderServer = {
   // Builds run on Revyl's build runners, before a phone starts (`routeRevylBuild`).
   toolchain: (env) => ({ ...revylToolchainOf(revylDefaultImage(env)), buildsBeforePhone: true }),
 
-  async start(env, { userId, device, now }) {
-    const started = await startRevylPhone(env, userId, device, CLOUD_PHONE_IDLE_SECONDS, now);
+  async start(env, { userId, slot, device, now }) {
+    const started = await startRevylPhone(env, userId, slot, device, CLOUD_PHONE_IDLE_SECONDS, now);
     return started instanceof Response ? started : { session: { ...started.session, provider: "revyl" }, reused: started.reused };
   },
 

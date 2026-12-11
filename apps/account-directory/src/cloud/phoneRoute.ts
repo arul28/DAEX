@@ -25,12 +25,14 @@
  */
 import {
   CLOUD_PHONE_ABILITY_WORDS,
+  CLOUD_PHONE_DEFAULT_SLOT,
   CLOUD_PHONE_PROVIDER_DEVICES,
   CLOUD_PHONE_BUILD_GAP_MS,
   CLOUD_PHONE_BUILD_NEED_WORDS,
   CLOUD_PHONE_PROVIDER_ABILITIES,
   cloudPhoneLacks,
   isCloudPhoneProvider,
+  normalizeCloudPhoneSlot,
   providersNeverBuilding,
   type CloudPhoneAbility,
   type CloudPhoneBuildNeed,
@@ -166,6 +168,10 @@ const INSTEAD: Readonly<Record<CloudPhoneAbility, string>> = {
   pinch: "use the app's own zoom buttons or a double tap",
   foldBook: "fold it open (daex apple fold open) for the inner screen flat",
   tunnel: "use a development server the app can already reach",
+  network: "inspect network traffic through the app's logs or a local proxy",
+  a11yAudit: "audit accessibility on a Mac with Accessibility Inspector",
+  a11ySettings: "change accessibility settings on a Mac simulator",
+  deviceState: "inspect UserDefaults and SQLite files on a Mac simulator",
 };
 
 /** "a Mac's simulator ...; or ...": what to try instead of `lacking`, with its limits. */
@@ -185,7 +191,14 @@ function insteadWords(lacking: readonly CloudPhoneAbility[]): string {
 export function routeForNeeds(
   env: CloudEnv,
   route: PhoneRoute,
-  { needs, device, free, revylOpen, drives }: { needs: readonly CloudPhoneAbility[]; device?: CloudPhoneDevice; free: boolean; revylOpen: boolean; drives: (provider: CloudPhoneProvider) => boolean },
+  { needs, device, free, revylOpen, drives, strict = false }: {
+    needs: readonly CloudPhoneAbility[];
+    device?: CloudPhoneDevice;
+    free: boolean;
+    revylOpen: boolean;
+    drives: (provider: CloudPhoneProvider) => boolean;
+    strict?: boolean;
+  },
 ): PhoneRoute | Response {
   if (!needs.length && !device) return route;
   const what = needs.length ? abilityWords(needs) : "";
@@ -194,9 +207,14 @@ export function routeForNeeds(
   if (route.reason === "choice") {
     const picked = route.order[0]!;
     if (canDo(picked, needs, device)) return route;
-    return fail("phone_lacks", `The cloud iPhone you picked for testing can't ${asked}. Pick Auto (daex cloud phone-provider auto) to get one that can.`, 409);
+    if (strict) {
+      return fail("phone_lacks", `The cloud iPhone you picked for testing can't ${asked}. Pick Auto (daex cloud phone-provider auto) to get one that can.`, 409);
+    }
+    // Soft preference fallback: when the tester's preferred provider genuinely lacks the requested capability,
+    // fall back cleanly to another startable provider that supports it (still honoring plan gating).
+  } else if (route.order.every((provider) => canDo(provider, needs, device)) && route.order.length) {
+    return route;
   }
-  if (route.order.every((provider) => canDo(provider, needs, device)) && route.order.length) return route;
   const startable = PROVIDER_ORDER.filter((provider) => PHONE_PROVIDERS[provider].canStart(env) && drives(provider));
   const capable = startable.filter((provider) => canDo(provider, needs, device));
   if (!capable.length) {
@@ -206,7 +224,7 @@ export function routeForNeeds(
     return fail("phone_lacks", `No DAEX Cloud iPhone can ${asked} at once. Do it in two goes: leave out what needs ${abilityWords(lacking)}, and do that on its own phone (daex apple stop, then run it again). ${insteadWords(lacking)}`, 409);
   }
   if (free) {
-    if (capable.includes("nomac")) return { ...route, order: ["nomac"] };
+    if (capable.includes("nomac")) return { ...route, order: ["nomac"], reason: route.reason === "choice" ? "need" : route.reason };
     const lacking = cloudPhoneLacks("nomac", needs);
     return fail(
       "phone_needs_paid",
@@ -219,18 +237,18 @@ export function routeForNeeds(
     const lacking = cloudPhoneLacks("nomac", needs);
     return fail("phone_busy", `The DAEX Cloud iPhone that can ${asked} is busy for this account right now. Try again later. ${insteadWords(lacking)}`, 503);
   }
-  // A paid start that goes past NoMac for a need: a refusal there is the provider's own answer, never the busy one.
+  // A paid start that goes past the preferred/default provider for a need: a refusal there is the provider's own answer, never the busy one.
   return { order, reason: order[0] === route.order[0] ? route.reason : "need", busy: order.includes("nomac") ? route.busy : null };
 }
 
 /**
  * With no phone running, what a new phone can do on this plan beyond the
  * route's first when a start needs it (`onRequest`), and what only a paid
- * plan's can (`paidOnly`). A tester's pick never moves: both empty.
+ * plan's can (`paidOnly`). With soft preference fallback, even a tester's pick
+ * reaches the other provider's abilities on request.
  */
 export function abilitiesByRequest(env: CloudEnv, picked: CloudPhoneProvider | null, free: boolean): { onRequest: CloudPhoneAbility[]; paidOnly: CloudPhoneAbility[] } {
-  if (picked) return { onRequest: [], paidOnly: [] };
-  const first = nextAbilities(env, null);
+  const first = nextAbilities(env, picked);
   const startable = PROVIDER_ORDER.filter((provider) => PHONE_PROVIDERS[provider].canStart(env));
   const beyond = (providers: readonly CloudPhoneProvider[]): CloudPhoneAbility[] =>
     [...new Set(providers.flatMap((provider) => CLOUD_PHONE_PROVIDER_ABILITIES[provider]))].filter((ability) => !first.includes(ability));
@@ -254,18 +272,33 @@ export function nextAbilities(env: CloudEnv, picked: CloudPhoneProvider | null):
  */
 const UNSURE_START_MS = 15 * 60_000;
 
-/** The account's lost start (migration 0057): the provider and when. */
+/** The account's lost start (migration 0057): the provider (and optional `:slot`) and when. */
 type UnsureStart = { phone_start_unsure?: string | null; phone_start_unsure_at?: number | null };
 
-/** A start whose answer was lost may still have a phone coming up: the next start is its retry. */
-const unsureStartHeld = (account: UnsureStart, now: number): boolean =>
-  isCloudPhoneProvider(account.phone_start_unsure) && (account.phone_start_unsure_at ?? 0) > now - UNSURE_START_MS;
+function encodeUnsureStart(provider: CloudPhoneProvider, slot: string): string {
+  return slot === CLOUD_PHONE_DEFAULT_SLOT ? provider : `${provider}:${slot}`;
+}
 
-/** The route held to the provider a lost start may have made a phone at, or refused when it can't go there. */
-export function heldToUnsureStart(route: PhoneRoute, account: UnsureStart, now: number): PhoneRoute | Response {
-  const unsure = account.phone_start_unsure;
-  if (!unsureStartHeld(account, now) || !isCloudPhoneProvider(unsure)) return route;
-  if (route.order.includes(unsure)) return { ...route, order: [unsure] };
+function parseUnsureStart(raw: string | null | undefined): { provider: CloudPhoneProvider; slot: string } | null {
+  if (typeof raw !== "string" || !raw) return null;
+  const colon = raw.indexOf(":");
+  if (colon === -1) return isCloudPhoneProvider(raw) ? { provider: raw, slot: CLOUD_PHONE_DEFAULT_SLOT } : null;
+  const provider = raw.slice(0, colon);
+  const slot = normalizeCloudPhoneSlot(raw.slice(colon + 1));
+  return isCloudPhoneProvider(provider) && slot ? { provider, slot } : null;
+}
+
+/** Active lost start (`provider` + `slot`) still within its recovery window, or null. */
+export function unsureStartOf(account: UnsureStart, now: number): { provider: CloudPhoneProvider; slot: string } | null {
+  if ((account.phone_start_unsure_at ?? 0) <= now - UNSURE_START_MS) return null;
+  return parseUnsureStart(account.phone_start_unsure);
+}
+
+/** The route held to the provider a lost start may have made a phone at (for the same slot), or refused when it can't go there. */
+export function heldToUnsureStart(route: PhoneRoute, account: UnsureStart, now: number, slot: string = CLOUD_PHONE_DEFAULT_SLOT): PhoneRoute | Response {
+  const unsure = unsureStartOf(account, now);
+  if (!unsure || unsure.slot !== slot) return route;
+  if (route.order.includes(unsure.provider)) return { ...route, order: [unsure.provider] };
   return fail("phone_unavailable", "Your last DAEX Cloud iPhone start didn't finish answering, and that phone may still be coming up. Try again in a few minutes.", 503);
 }
 
@@ -317,14 +350,18 @@ async function startAlongRoute(
       return fail("phone_unavailable", "The DAEX Cloud iPhone isn't answering right now. Try again in a moment.", 502);
     });
     if (!(started instanceof Response)) {
-      // The phone is known now (saved by the caller): a lost start before it no longer holds the route.
-      await env.DB.prepare("update cloud_accounts set phone_start_unsure = null, phone_start_unsure_at = null where user_id = ? and phone_start_unsure is not null").bind(userId).run();
+      // The phone for this slot is known now: clear a lost start for this slot (or any expired one), never another slot's active lost start.
+      const clearNomac = encodeUnsureStart("nomac", input.slot);
+      const clearRevyl = encodeUnsureStart("revyl", input.slot);
+      await env.DB.prepare("update cloud_accounts set phone_start_unsure = null, phone_start_unsure_at = null where user_id = ? and phone_start_unsure is not null and (phone_start_unsure in (?, ?) or coalesce(phone_start_unsure_at, 0) <= ?)")
+        .bind(userId, clearNomac, clearRevyl, input.now - UNSURE_START_MS).run();
       return { started, provider, reason: index === 0 ? route.reason : "failover" };
     }
     refused = started;
     if (!definitelyRefused(started)) {
-      // It may have made a phone: the next starts go there alone until one finds it (`heldToUnsureStart`).
-      await env.DB.prepare("update cloud_accounts set phone_start_unsure = ?, phone_start_unsure_at = ? where user_id = ?").bind(provider, input.now, userId).run();
+      // It may have made a phone: the next start on this slot goes there alone, and other slots count it against `max_phones`.
+      await env.DB.prepare("update cloud_accounts set phone_start_unsure = ?, phone_start_unsure_at = ? where user_id = ?")
+        .bind(encodeUnsureStart(provider, input.slot), input.now, userId).run();
       break;
     }
     const next = route.order[index + 1];
@@ -397,15 +434,29 @@ const buildWords = (needs: readonly CloudPhoneBuildNeed[]): string => needs.map(
 export function routeForBuilds(
   env: CloudEnv,
   route: PhoneRoute,
-  { builds, gapped, needs, free, drives }: { builds: readonly CloudPhoneBuildNeed[]; gapped: ReadonlySet<CloudPhoneProvider>; needs: readonly CloudPhoneAbility[]; free: boolean; drives: (provider: CloudPhoneProvider) => boolean },
+  { builds, gapped, needs, free, drives, strict = false }: {
+    builds: readonly CloudPhoneBuildNeed[];
+    gapped: ReadonlySet<CloudPhoneProvider>;
+    needs: readonly CloudPhoneAbility[];
+    free: boolean;
+    drives: (provider: CloudPhoneProvider) => boolean;
+    strict?: boolean;
+  },
 ): PhoneRoute | Response {
-  if (!builds.length || !gapped.size || route.reason === "choice") return route;
+  if (!builds.length || !gapped.size || (route.reason === "choice" && strict)) return route;
   // Abilities too: with a gap in play the order is picked by what can do the whole start, so the answer names what's missing.
   const order = route.order.filter((provider) => !gapped.has(provider) && cloudPhoneLacks(provider, needs).length === 0);
   if (order.length) return { ...route, order };
   const what = buildWords(builds);
   const elsewhere = PROVIDER_ORDER.filter((provider) => !gapped.has(provider) && PHONE_PROVIDERS[provider].canStart(env) && drives(provider));
-  if (elsewhere.length && free && elsewhere.some((provider) => cloudPhoneLacks(provider, needs).length === 0)) {
+  const elsewhereCapable = elsewhere.filter((provider) => cloudPhoneLacks(provider, needs).length === 0);
+  // Soft preference fallback: if the tester's picked provider lacks this build tool (e.g. Expo on NoMac),
+  // fall back to an available provider that can build it (honoring Free plan gating).
+  if (route.reason === "choice" && !strict && elsewhereCapable.length) {
+    if (!free) return { ...route, order: elsewhereCapable, reason: "need", busy: elsewhereCapable.includes("nomac") ? route.busy : null };
+    if (elsewhereCapable.includes("nomac")) return { ...route, order: ["nomac"], reason: "need" };
+  }
+  if (elsewhere.length && free && elsewhereCapable.length) {
     return fail("phone_needs_paid", `This app needs a cloud iPhone that can ${what}, and right now only the paid plans' iPhones can. Pick a plan in Settings › DAEX Cloud, or build the app on a Mac and send it with daex apple install --app <path to the Simulator .app>.`, 402);
   }
   const lacking = elsewhere.length && elsewhere.every((provider) => cloudPhoneLacks(provider, needs).length > 0) ? cloudPhoneLacks(elsewhere[0]!, needs) : [];

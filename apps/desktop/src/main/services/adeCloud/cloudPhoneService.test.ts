@@ -7,7 +7,7 @@ import type { CloudPhoneCallRequest, CloudPhoneStart, CloudPhoneState } from "..
 import type { CloudProvider } from "./cloudProvider";
 import { createCloudPhoneService } from "./cloudPhoneService";
 import type { CloudPhoneHeld } from "./cloudPhoneDriver";
-import { createNomacDriver } from "./cloudPhoneNomacDriver";
+import { createNomacDriver, isNomacJobStillRunning } from "./cloudPhoneNomacDriver";
 
 const JOB = "33333333-3333-4333-8333-333333333333";
 
@@ -729,5 +729,133 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     await expect(second).rejects.toMatchObject({ code: "job_cancelled" });
     expect(events).toEqual(["app_run", "cancel job-1", "app_run", "cancel job-2"]);
     expect(overlaps).toBe(0);
+  });
+
+  it("enforces v0.19.4 job_status terminal-stop discipline and never re-polls a finished job", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-nomac-term-"));
+    const file = path.join(dir, "app.tar.gz");
+    fs.writeFileSync(file, "source");
+    let jobStatusCalls = 0;
+
+    const fetcher = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/sync/upload")) return Response.json({ upload_url: "https://upload.example/put", archive: "arch" });
+      if (url === "https://upload.example/put") return new Response("", { status: 200 });
+      if (url.endsWith("/sync/fetch")) return Response.json({ root: "/workspace/demo" });
+      if (url.endsWith("/tools/app_run")) {
+        return Response.json({
+          result: { content: [{ type: "text", text: "Started build.\nNext: job_status {job_id: \"job-term-1\"}" }], isError: false },
+        });
+      }
+      if (url.endsWith("/tools/job_status")) {
+        jobStatusCalls += 1;
+        if (jobStatusCalls === 1) {
+          return Response.json({
+            result: { content: [{ type: "text", text: "Compiling…\nCall job_status again or job_cancel." }], isError: false },
+          });
+        }
+        // Second call returns completed with build log mentioning "job_cancel" earlier in the log:
+        // must STILL be recognized as terminal and NEVER polled a third time!
+        return Response.json({
+          state: "completed",
+          result: { content: [{ type: "text", text: "note: job_cancel helper\n\n\n\n\n\n\nBuild succeeded and launched." }], isError: false },
+        });
+      }
+      throw new Error(`unexpected call ${init?.method ?? "GET"} ${url}`);
+    }) as typeof fetch;
+
+    const driver = createNomacDriver({ fetcher, touched: () => undefined, client: async () => { throw new Error("unused"); } });
+    const phone: CloudPhoneHeld = {
+      phoneId: "phone-term",
+      provider: "nomac",
+      token: "token",
+      apiBase: "https://nomac.example/api/v1/simulator",
+      renewBy: Date.now() + 3_600_000,
+      device: "iphone",
+      minutes: { included: 100, used: 0, left: 100 },
+      checkedAt: Date.now(),
+      account: "account-1",
+      points: null,
+    };
+    const answer = await driver.run(phone, { project: { file, size: 6, sha256: "b".repeat(64) }, name: "demo" });
+    expect(answer.failed).toBe(false);
+    expect(answer.text).toContain("Build succeeded");
+    expect(jobStatusCalls).toBe(2);
+
+    // Structured terminal states and error answers are always terminal.
+    expect(isNomacJobStillRunning(
+      { status: 200, body: { state: "failed", result: { content: [{ type: "text", text: "Call job_status again" }] } } },
+      { text: "Call job_status again", failed: false, images: [], links: [], stopNotice: null },
+    )).toBe(false);
+    expect(isNomacJobStillRunning(
+      { status: 200, body: { result: { content: [{ type: "text", text: "Job already finished." }] } } },
+      { text: "Job already finished.", failed: false, images: [], links: [], stopNotice: null },
+    )).toBe(false);
+  });
+
+  it("holds concurrent multi-slot phones independently and stops only the requested slot", async () => {
+    const startedSlots: string[] = [];
+    const stoppedSlots: string[] = [];
+    const liveBySlot = new Map<string, string>();
+    const client = {
+      account: "account-1",
+      async phoneState(input?: { slot?: string }): Promise<CloudPhoneState> {
+        const slot = input?.slot ?? "default";
+        const id = liveBySlot.get(slot);
+        return {
+          access: "on",
+          minutes: { included: 100, used: 0, left: 100 },
+          phone: id ? { id, state: "ready", device: "iphone", readyAt: Date.now(), queueUntil: null, endReason: null, stopNotice: null, provider: "nomac", slot } : null,
+          toolchains: [],
+        };
+      },
+      async phoneStart(input: { slot?: string }): Promise<CloudPhoneStart> {
+        const slot = input.slot ?? "default";
+        startedSlots.push(slot);
+        const id = `phone-${slot}`;
+        liveBySlot.set(slot, id);
+        return {
+          phone: { id, state: "ready", device: "iphone", readyAt: Date.now(), queueUntil: null, endReason: null, stopNotice: null, provider: "nomac", slot },
+          reused: false,
+          token: { token: `tok-${slot}`, expiresAt: Date.now() + 3_600_000 },
+          minutes: { included: 100, used: 0, left: 100 },
+          apiBase: "https://nomac.example/api/v1/simulator",
+        };
+      },
+      async phoneStop(input?: { slot?: string }): Promise<{ stopped: boolean }> {
+        const slot = input?.slot ?? "default";
+        stoppedSlots.push(slot);
+        return { stopped: liveBySlot.delete(slot) };
+      },
+    } as unknown as CloudProvider;
+
+    const lookedPhones: string[] = [];
+    const service = createCloudPhoneService({
+      provider: async () => client,
+      whyNoProvider: async () => null,
+      fetch: (async (input: string | URL) => {
+        const url = String(input);
+        const match = /\/sessions\/([^/]+)\/tools\/ui_look$/.exec(url);
+        if (match) {
+          lookedPhones.push(match[1]!);
+          return Response.json({ result: { content: [{ type: "text", text: `screen:${match[1]}` }], isError: false } });
+        }
+        return Response.json({ session: { state: "ready" } });
+      }) as typeof fetch,
+    });
+
+    const a = await service.look({});
+    const b = await service.look({ slot: "b" });
+    expect(a.text).toContain("screen:phone-default");
+    expect(b.text).toContain("screen:phone-b");
+    expect(startedSlots).toEqual(["default", "b"]);
+
+    // Stopping slot "b" leaves the default slot running and held.
+    await service.stop({ slot: "b" });
+    expect(stoppedSlots).toEqual(["b"]);
+    const aAgain = await service.look({});
+    expect(aAgain.text).toContain("screen:phone-default");
+    expect(startedSlots).toEqual(["default", "b"]);
+    expect(lookedPhones).toEqual(["phone-default", "phone-b", "phone-default"]);
   });
 });
