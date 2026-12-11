@@ -607,7 +607,7 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
     if (!action) throw new CliUsageError("daex apple control <action> [value] [--app <bundle id>]: launch, terminate, uninstall, open_url, grant, revoke, location, push, appearance, locale, timezone, text_size, status_bar, storekit, shake, orientation, save_state, restore_state (daex apple status says which this phone does).");
     const rawValue = flag(args, "--value") ?? (args.words.length > 1 ? args.words.slice(1).join(" ") : undefined);
     // Resolve local .storekit file paths relative to the caller's cwd (not the desktop daemon's), keeping status commands and UUID file IDs intact.
-    const isStorekitReserved = (text: string): boolean => /^(?:status|get|clear|reset|disable|off|none)$/i.test(text)
+    const isStorekitReserved = (text: string): boolean => /^(?:status|get|clear|reset|delete|disable|off|none)$/i.test(text)
       || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text);
     const value = action === "storekit" && rawValue && !isStorekitReserved(rawValue.trim())
       ? path.resolve(rawValue.trim())

@@ -24,10 +24,10 @@ import { liveUsedMilli, type AccountRow, type CloudEnv, type ComputerRow } from 
 export const PHONE_CREDIT_MILLI_PER_MINUTE = 1000;
 
 /** A credits phone's row, as the balance reads it. */
-type CreditPhone = Pick<PhoneRow, "user_id" | "billed_seconds" | "ready_at" | "ended_at" | "provider" | "credited_milli" | "created_at" | "state" | "rate_milli" | "ad_saved_milli" | "ad_rate_milli">;
+type CreditPhone = Pick<PhoneRow, "user_id" | "billed_seconds" | "ready_at" | "ended_at" | "provider" | "credited_milli" | "created_at" | "state" | "rate_milli" | "ad_saved_milli" | "ad_rate_milli" | "max_end_at">;
 
 /** The running credits phones (the partial index on live phones keeps this a short read). */
-const LIVE_CREDIT_PHONES_SQL = "select user_id, billed_seconds, ready_at, ended_at, provider, credited_milli, created_at, state, rate_milli, ad_saved_milli, ad_rate_milli from cloud_phones where state = 'live' and credits = 1";
+const LIVE_CREDIT_PHONES_SQL = "select user_id, billed_seconds, ready_at, ended_at, provider, credited_milli, created_at, state, rate_milli, ad_saved_milli, ad_rate_milli, max_end_at from cloud_phones where state = 'live' and credits = 1";
 
 /**
  * A phone's full rate a minute: its row's (Pricing v3 phones, `adPrice.ts`:
