@@ -1751,6 +1751,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "quickOpen",
     "readFile",
     "readFileRange",
+    "readHarnessArtifact",
     "refreshGitDecorations",
     "rename",
     "searchText",

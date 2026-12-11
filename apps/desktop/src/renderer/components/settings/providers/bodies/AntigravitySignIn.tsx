@@ -197,7 +197,7 @@ export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
       : state;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 460 }}>
       {signedInLine && !busy ? (
         <div style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textSecondary }}>{signedInLine}</div>
       ) : null}
@@ -228,7 +228,7 @@ export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
             type="button"
             disabled={action.busy === "start"}
             onClick={openSheetAndStart}
-            style={outlineButton({ height: 28, padding: "0 12px", fontSize: 12 })}
+            style={{ ...outlineButton({ height: 30, padding: "0 14px", fontSize: 12 }), alignSelf: "flex-start" }}
           >
             <SignIn size={13} />{" "}
             {method === "oauth-personal" || method === "oauth-business"

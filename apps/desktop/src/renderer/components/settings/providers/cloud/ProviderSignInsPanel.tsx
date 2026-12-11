@@ -129,7 +129,14 @@ export function ProviderSignInsPanel({
   // A sign-in the account has no copy of.
   const uncopied = hereNow.filter((entry) => !cards.some((card) => heldAs(card) === entry));
   const cloudComputer = status?.thisComputer.cloudComputer === true;
-  const keychain = carried && provider === "antigravity" ? row.keychain ?? null : null;
+  // Show the Keychain footer when Antigravity holds an uncopied OS-keyring
+  // login (`os_store`) OR was previously copied from the keyring (`allowedAt`
+  // set, keeping "Copy again" available to resync a newer keyring-only login).
+  // Hide it for file-store / synced logins that never used the OS keyring.
+  const keychain = carried && provider === "antigravity"
+    && (row?.local.state === "os_store" || row?.keychain?.allowedAt != null)
+    ? row.keychain ?? null
+    : null;
   // This computer's copy in the account can't be read here (another key wrote it, or a newer DAEX):
   // capture keeps it, so the person removes it, and this computer saves its own sign-in again.
   const unreadableKey = carried && row.local.state === "account_unreadable" ? row.local.key : null;
@@ -137,6 +144,9 @@ export function ProviderSignInsPanel({
   const accountOf = (card: SignInCardModel) => where?.accounts.find((entry) => entry.keys.some((key) => card.keys.includes(key)));
   const matched = new Set(cards.map(accountOf));
   const elsewhere = where?.accounts.filter((account) => !matched.has(account)) ?? [];
+  // Keep active accounts (on at least one computer) above saved-only unused copies.
+  const activeCards = where ? cards.filter((card) => (accountOf(card)?.places.length ?? 0) > 0) : cards;
+  const unusedCards = where ? cards.filter((card) => (accountOf(card)?.places.length ?? 0) === 0) : [];
   const accountCount = where ? countedAccounts(where.accounts).length : cards.length + uncopied.length;
   // Nothing to show: no sign-in to offer, no account anywhere, no keyring to allow.
   if (!signIn && !where && !cards.length && !uncopied.length && !keychain && !unreadableKey) return null;
@@ -176,6 +186,103 @@ export function ProviderSignInsPanel({
   };
   /** "This computer" is the one in front of the person; the read is of the page's. */
   const fromThis = (card: SignInCardModel) => isThisMachine && card.originIsThisComputer;
+
+  const renderCard = (card: SignInCardModel, unused = false) => {
+    const accountHere = accountOf(card);
+    const places = accountHere?.places ?? [];
+    const copies = removable(card);
+    const group = provider === "pi" ? formatPiProviderLabel(card.slot) : null;
+    const title = card.named ? [card.title, group].filter(Boolean).join(" · ") : group ?? (card.expiredLine ? "Sign-in" : card.title);
+    // Pi holds one sign-in per model provider, and its local state names only one of them.
+    const here = oneComputer || inUseHere(card) || places.some((place) => place.computer.id === where?.computerId);
+    const pick = choose && accountHere && picksComputers(provider, accountHere) ? { ...choose, account: accountHere } : null;
+    // Its list of computers has "Sign out everywhere", which takes the saved copy too.
+    const endsInList = pick != null && provider !== "copilot" && status != null && status.thisComputer.capture !== "off";
+    const removeCopy = (copy: SignInCardModel) => {
+      void confirmRemoveSignIn({
+        keys: copy.keys,
+        name: copy.named ? copy.name : null,
+        providerLabel,
+        origin: copy.origin,
+        originIsThisComputer: fromThis(copy),
+        savedAt: copy.savedAt,
+        inUse: copy.inUse,
+        pin: accountPin,
+        hold,
+        runWrite,
+      });
+    };
+    return (
+      <AccountPlaces
+        key={card.key}
+        provider={provider}
+        account={title}
+        title={title}
+        unused={unused}
+        places={places}
+        choose={pick}
+        note={heldAs(card)?.how ?? (where && !places.length ? SAVED_ONLY : null)}
+        badge={(
+          <>
+            {here && !where && !oneComputer && cards.length > 1 ? <NoticeBadge tone="accent">In use here</NoticeBadge> : null}
+            {card.expiredLine ? <NoticeBadge tone="warning">Expired</NoticeBadge> : null}
+          </>
+        )}
+        actions={(
+          <>
+            {cloudComputer && !here && !card.inUse && card.on ? (
+              <button
+                type="button"
+                className="kit-btn"
+                data-size="sm"
+                disabled={busy.has(`use:${card.key}`)}
+                aria-busy={busy.has(`use:${card.key}`) || undefined}
+                aria-label={`Use ${card.title} on ${BRAND.CLOUD_NAME}`}
+                onClick={() => pickOnCloud(card)}
+              >
+                Use on {BRAND.CLOUD_NAME}
+              </button>
+            ) : null}
+            {unused && copies.length === 1 ? (
+              <button
+                type="button"
+                className="ade-onpc-remove"
+                disabled={card.keys.some((key) => busy.has(`remove:${key}`))}
+                aria-label={`Remove ${title} from ${BRAND.NAME} account`}
+                onClick={() => removeCopy(copies[0]!)}
+              >
+                Remove
+              </button>
+            ) : endsInList ? null : (
+              <CardOverflowMenu
+                title={title}
+                busy={busy.has(`use:${card.key}`) || card.keys.some((key) => busy.has(`remove:${key}`))}
+                items={copies.map((copy) => ({
+                  id: copy.key,
+                  label: copies.length > 1
+                    ? `Remove the copy from ${fromThis(copy) ? "this computer" : copy.origin}${copy.savedAt ? ` (${copy.savedAt})` : ""}`
+                    : `Remove from ${BRAND.NAME} account`,
+                  danger: true,
+                  onSelect: () => removeCopy(copy),
+                }))}
+              />
+            )}
+          </>
+        )}
+        // Its list of computers says the rest.
+        lines={pick && !card.expiredLine ? null : (
+          <>
+            {/* The computers above say it. */}
+            {places.length ? null : <span>{card.sourceLine}</span>}
+            {card.renewedLine ? <span>{card.renewedLine}</span> : null}
+            {card.renewsNowLine ? <span>{card.renewsNowLine}</span> : null}
+            {card.expiredLine ? <span style={{ color: COLORS.warning }}>{card.expiredLine}.</span> : null}
+            {cloudComputer || here || pick ? null : <span>To use it here, sign in on {machineWords}.</span>}
+          </>
+        )}
+      />
+    );
+  };
 
   return (
     <section className="kit-card" data-testid="provider-sign-ins-panel" data-provider={provider}>
@@ -218,93 +325,18 @@ export function ProviderSignInsPanel({
           />
         ) : null}
         <AccountRows provider={provider} accounts={elsewhere} where={where} choose={choose}>
-          {cards.length || uncopied.length ? [...uncopied.map((entry) => (
-            <AccountPlaces key={entry.id} provider={provider} account={accountTitle(entry)} title={accountTitle(entry)} places={[]} note={entry.how} lines={entry.note} />
-          )), ...cards.map((card) => {
-            const accountHere = accountOf(card);
-            const places = accountHere?.places ?? [];
-            const copies = removable(card);
-            const group = provider === "pi" ? formatPiProviderLabel(card.slot) : null;
-            const title = card.named ? [card.title, group].filter(Boolean).join(" · ") : group ?? (card.expiredLine ? "Sign-in" : "Signed in");
-            // Pi holds one sign-in per model provider, and its local state names only one of them.
-            const here = oneComputer || inUseHere(card) || places.some((place) => place.computer.id === where?.computerId);
-            const pick = choose && accountHere && picksComputers(provider, accountHere) ? { ...choose, account: accountHere } : null;
-            // Its list of computers has "Sign out everywhere", which takes the saved copy too.
-            const endsInList = pick != null && provider !== "copilot" && status != null && status.thisComputer.capture !== "off";
-            return (
-              <AccountPlaces
-                key={card.key}
-                provider={provider}
-                account={title}
-                title={title}
-                places={places}
-                choose={pick}
-                note={heldAs(card)?.how ?? (where && !places.length ? SAVED_ONLY : null)}
-                badge={(
-                  <>
-                    {here && !where && !oneComputer && cards.length > 1 ? <NoticeBadge tone="accent">In use here</NoticeBadge> : null}
-                    {card.expiredLine ? <NoticeBadge tone="warning">Expired</NoticeBadge> : null}
-                  </>
-                )}
-                actions={(
-                  <>
-                    {cloudComputer && !here && !card.inUse && card.on ? (
-                      <button
-                        type="button"
-                        className="kit-btn"
-                        data-size="sm"
-                        disabled={busy.has(`use:${card.key}`)}
-                        aria-busy={busy.has(`use:${card.key}`) || undefined}
-                        aria-label={`Use ${card.title} on ${BRAND.CLOUD_NAME}`}
-                        onClick={() => pickOnCloud(card)}
-                      >
-                        Use on {BRAND.CLOUD_NAME}
-                      </button>
-                    ) : null}
-                    {endsInList ? null : (
-                      <CardOverflowMenu
-                        title={title}
-                        busy={busy.has(`use:${card.key}`) || card.keys.some((key) => busy.has(`remove:${key}`))}
-                        items={copies.map((copy) => ({
-                          id: copy.key,
-                          label: copies.length > 1
-                            ? `Remove the copy from ${fromThis(copy) ? "this computer" : copy.origin}${copy.savedAt ? ` (${copy.savedAt})` : ""}`
-                            : `Remove from ${BRAND.NAME} account`,
-                          danger: true,
-                          onSelect: () => {
-                            void confirmRemoveSignIn({
-                              keys: copy.keys,
-                              name: copy.named ? copy.name : null,
-                              providerLabel,
-                              origin: copy.origin,
-                              originIsThisComputer: fromThis(copy),
-                              savedAt: copy.savedAt,
-                              inUse: copy.inUse,
-                              pin: accountPin,
-                              hold,
-                              runWrite,
-                            });
-                          },
-                        }))}
-                      />
-                    )}
-                  </>
-                )}
-                // Its list of computers says the rest.
-                lines={pick && !card.expiredLine ? null : (
-                  <>
-                    {/* The computers above say it. */}
-                    {places.length ? null : <span>{card.sourceLine}</span>}
-                    {card.renewedLine ? <span>{card.renewedLine}</span> : null}
-                    {card.renewsNowLine ? <span>{card.renewsNowLine}</span> : null}
-                    {card.expiredLine ? <span style={{ color: COLORS.warning }}>{card.expiredLine}.</span> : null}
-                    {cloudComputer || here || pick ? null : <span>To use it here, sign in on {machineWords}.</span>}
-                  </>
-                )}
-              />
-            );
-          })] : null}
+          {activeCards.length || uncopied.length ? [...uncopied.map((entry) => (
+            <AccountPlaces key={entry.id} provider={provider} account={accountTitle(entry)} title={accountTitle(entry)} subtitle={entry.note} places={[]} note={entry.how} />
+          )), ...activeCards.map((card) => renderCard(card, false))] : null}
         </AccountRows>
+        {unusedCards.length ? (
+          <div className="ade-onpc-saved-group">
+            <span className="ade-onpc-group-label">Saved in your account, not in use</span>
+            <div className="ade-onpc-rest">
+              {unusedCards.map((card) => renderCard(card, true))}
+            </div>
+          </div>
+        ) : null}
         {provider === "copilot" && cards.length > 0 ? <span style={noteStyle}>{COPILOT_REPO_LINE}</span> : null}
         {provider === "pi" ? <span style={noteStyle}>Pi's Claude sign-in stays on each computer.</span> : null}
         {keychain ? (

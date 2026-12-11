@@ -54,6 +54,7 @@ export function reportLayerTelemetryToSentry(event: LayerTelemetryEvent): void {
     tags: {
       area: "auto_update",
       surface: "layer_sdk",
+      platform: process.platform,
       component,
       layer_event: event.kind,
       reason,

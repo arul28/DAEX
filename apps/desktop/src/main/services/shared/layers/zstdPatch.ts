@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 
+import { retryWindowsSyncLock } from "./layerFileIo";
 import { normalizeSafeLayerRelativePath } from "./layerVerifier";
 
 /**
@@ -271,6 +272,52 @@ export function parseTarArchive(tar: Buffer, limits: TarLimits = {}): TarEntry[]
   return entries;
 }
 
+export function writeTarEntriesToDirectory(
+  tar: Buffer,
+  entries: readonly TarEntry[],
+  destDir: string,
+  options: { existingPaths?: Set<string>; skip?: (relPath: string) => boolean } = {},
+): { files: string[]; totalBytes: number } {
+  const filtered = options.skip ? entries.filter((entry) => !options.skip?.(entry.path)) : entries;
+  const existing = options.existingPaths;
+  for (const entry of filtered) {
+    if (entry.type === "file" && existing?.has(entry.path.toLowerCase())) {
+      throw new TarRefusedError("duplicate_entry", "Archive overlaps a path from another layer archive.");
+    }
+  }
+  retryWindowsSyncLock(() => fs.mkdirSync(destDir, { recursive: true }));
+  const rootStat = retryWindowsSyncLock(() => fs.lstatSync(destDir));
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new TarRefusedError("symlink_refused", "Extraction root is not a real directory.");
+  }
+  const shouldFsync = process.platform !== "win32";
+  const files: string[] = [];
+  let totalBytes = 0;
+  for (const entry of filtered) {
+    const target = path.join(destDir, ...entry.path.split("/"));
+    if (entry.type === "directory") {
+      retryWindowsSyncLock(() => fs.mkdirSync(target, { recursive: true }));
+      continue;
+    }
+    retryWindowsSyncLock(() => fs.mkdirSync(path.dirname(target), { recursive: true }));
+    const mode = (entry.mode & 0o111) !== 0 ? 0o755 : 0o644;
+    const fd = retryWindowsSyncLock(() => fs.openSync(target, "wx", mode));
+    try {
+      let written = 0;
+      while (written < entry.size) {
+        written += fs.writeSync(fd, tar, entry.dataOffset + written, entry.size - written);
+      }
+      if (shouldFsync) fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    files.push(entry.path);
+    existing?.add(entry.path.toLowerCase());
+    totalBytes += entry.size;
+  }
+  return { files, totalBytes };
+}
+
 /**
  * Extracts a validated tar into `destDir`. Every header is validated first, so
  * an unsafe archive writes nothing. Files are created with `wx` (never
@@ -282,43 +329,8 @@ export function extractTarToDirectory(
   destDir: string,
   limits: TarLimits & { existingPaths?: Set<string>; skip?: (relPath: string) => boolean } = {},
 ): { files: string[]; totalBytes: number } {
-  const entries = parseTarArchive(tar, limits).filter((entry) => !limits.skip?.(entry.path));
-  const existing = limits.existingPaths;
-  for (const entry of entries) {
-    if (entry.type === "file" && existing?.has(entry.path.toLowerCase())) {
-      throw new TarRefusedError("duplicate_entry", "Archive overlaps a path from another layer archive.");
-    }
-  }
-  fs.mkdirSync(destDir, { recursive: true });
-  const rootStat = fs.lstatSync(destDir);
-  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    throw new TarRefusedError("symlink_refused", "Extraction root is not a real directory.");
-  }
-  const files: string[] = [];
-  let totalBytes = 0;
-  for (const entry of entries) {
-    const target = path.join(destDir, ...entry.path.split("/"));
-    if (entry.type === "directory") {
-      fs.mkdirSync(target, { recursive: true });
-      continue;
-    }
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    const mode = (entry.mode & 0o111) !== 0 ? 0o755 : 0o644;
-    const fd = fs.openSync(target, "wx", mode);
-    try {
-      let written = 0;
-      while (written < entry.size) {
-        written += fs.writeSync(fd, tar, entry.dataOffset + written, entry.size - written);
-      }
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    files.push(entry.path);
-    existing?.add(entry.path.toLowerCase());
-    totalBytes += entry.size;
-  }
-  return { files, totalBytes };
+  const entries = parseTarArchive(tar, limits);
+  return writeTarEntriesToDirectory(tar, entries, destDir, limits);
 }
 
 function writeOctal(block: Buffer, value: number, start: number, length: number): void {

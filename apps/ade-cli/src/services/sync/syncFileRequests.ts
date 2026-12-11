@@ -105,6 +105,8 @@ export async function runSyncFileServiceRequest(
       return fileContentToBlob(payload.args.path, await fileService.readFile(payload.args));
     case "readFileRange":
       return await fileService.readFileRange(payload.args);
+    case "readHarnessArtifact":
+      return await fileService.readHarnessArtifact(payload.args);
     case "gitBlame":
       return await fileService.blame(payload.args);
     case "writeText":

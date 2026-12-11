@@ -461,7 +461,8 @@ jobs:
 
   # Offers this beta's signed JS layers to the `founder` ring, and only to its
   # pins the owner marked for automatic layer offers
-  # (`rollout-rings.mjs set-layer-offer beta founder <v> --platform darwin --auto`).
+  # (`rollout-rings.mjs set-layer-offer beta founder <v> --platform darwin --auto`
+  # and/or `--platform win32 --auto`).
   # Never `default` or `friends`: Traffic Cop refuses `default`, and this job
   # names no other ring. The CLI checks the layer-release.json signature
   # before it offers anything. A Traffic Cop problem never fails the beta.

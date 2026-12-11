@@ -14492,6 +14492,17 @@ const adeBridge = {
         pin,
       );
     },
+    readHarnessArtifact: async (
+      args: import("../shared/harnessArtifactPaths").FilesReadHarnessArtifactArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<import("../shared/harnessArtifactPaths").HarnessArtifactContent> => {
+      return callPinnedFileActionOr<import("../shared/harnessArtifactPaths").HarnessArtifactContent>(
+        pin,
+        "readHarnessArtifact",
+        { args },
+        () => ipcRenderer.invoke(IPC.filesReadHarnessArtifact, args),
+      );
+    },
     gitBlame: async (
       args: FilesGitBlameArgs,
       pin?: OpenProjectBinding | null,

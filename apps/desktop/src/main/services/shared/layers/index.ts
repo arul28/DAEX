@@ -1,4 +1,5 @@
 export * from "./types";
+export * from "./layerFileIo";
 export * from "./layerVerifier";
 export * from "./layerStore";
 export * from "./layerSigningKeys";

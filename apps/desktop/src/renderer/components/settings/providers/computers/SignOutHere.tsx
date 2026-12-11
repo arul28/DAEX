@@ -29,13 +29,13 @@ export function SignOutHere({ provider, slot = null, label, onDone }: {
         window.ade.providerLogins!.setOnComputer!({ provider, ...(slot ? { slot } : {}), on: false, ...more }, pin));
       if (!done) return;
       if (done.result !== "done" && done.result !== "finishing") throw new Error(done.message);
-      showToast({ tone: "success", title: done.message.replace(/this computer/g, where) });
+      showToast({ tone: "success", title: done.message.replace(/\bthis computer\b/gi, where) });
       onDone();
     } catch (error) {
       showToast({
         tone: "error",
         title: `${label} is still signed in`,
-        message: isUnsupportedAdeActionError(error) ? `Update ${BRAND.NAME} on ${where} to sign out here.` : (ipcErrorMessage(error) || "Try again.").replace(/this computer/g, where),
+        message: isUnsupportedAdeActionError(error) ? `Update ${BRAND.NAME} on ${where} to sign out here.` : (ipcErrorMessage(error) || "Try again.").replace(/\bthis computer\b/gi, where),
       });
     } finally {
       setBusy(false);

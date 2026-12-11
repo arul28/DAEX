@@ -36,6 +36,8 @@ import type {
 } from "../../../shared/types";
 import type { createLaneService } from "../lanes/laneService";
 import type { ExternalFilesWorkspaceRegistry } from "./externalFilesWorkspaceRegistry";
+import { readAllowedHarnessArtifact } from "./harnessArtifactAccess";
+import type { FilesReadHarnessArtifactArgs, HarnessArtifactContent } from "../../../shared/harnessArtifactPaths";
 import { parseGitOwnershipError, runGit } from "../git/git";
 import {
   hasNullByte,
@@ -1311,6 +1313,10 @@ export function createFileService({
         return knownWorkspaceTarget;
       }
       return await externalWorkspaces.openPath(args);
+    },
+
+    async readHarnessArtifact(args: FilesReadHarnessArtifactArgs): Promise<HarnessArtifactContent> {
+      return await readAllowedHarnessArtifact(args.path);
     },
 
     isExternalWorkspaceRoot(rootPath: string): boolean {

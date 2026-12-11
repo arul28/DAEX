@@ -79,13 +79,14 @@ function resolveImmutableBuiltinWorkerPath(
   entryName: string,
   builtinWorkerDirs: readonly string[],
 ): string | null {
+  const segments = entryName.split("/");
   for (const dir of builtinWorkerDirs) {
     if (!dir) continue;
-    const candidate = path.join(dir, entryName);
+    const candidate = path.join(dir, ...segments);
     if (fs.existsSync(candidate)) return candidate;
   }
   const firstDir = builtinWorkerDirs.find((dir) => Boolean(dir));
-  if (firstDir) return path.join(firstDir, entryName);
+  if (firstDir) return path.join(firstDir, ...segments);
   return null;
 }
 

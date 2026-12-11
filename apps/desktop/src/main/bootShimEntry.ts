@@ -84,6 +84,22 @@ export function bootDesktop(options: {
       : []),
   ];
 
+  const relaunchAndExit = (code: number): void => {
+    // Release the single-instance lock before spawning the replacement so Windows
+    // does not hit a lock-loss race during quarantine relaunch.
+    try {
+      app.releaseSingleInstanceLock();
+    } catch {
+      // Best-effort lock release before relaunch.
+    }
+    try {
+      app.relaunch();
+    } catch {
+      // Best-effort relaunch onto previousGood/builtin.
+    }
+    app.exit(code);
+  };
+
   const result = runBootShim({
     component: "desktop",
     layersRootDir: resolveLayersRootDir(adeHome),
@@ -117,12 +133,7 @@ export function bootDesktop(options: {
         // Sentry may not be initialized before main.cjs compiles.
       }
       // NEVER fall back in the same process: ipcMain.handle and protocol.registerSchemesAsPrivileged are single-shot.
-      try {
-        app.relaunch();
-      } catch {
-        // Best-effort relaunch.
-      }
-      app.exit(1);
+      relaunchAndExit(1);
     },
     getOsBootTimeMs: () => resolveOsBootTimeMs(),
   });
@@ -290,12 +301,7 @@ export function bootDesktop(options: {
     if (decision.action === "rolled_back" && decision.rollbackResult?.reason === "layer_quarantined_relaunch") {
       desktopHandle.reportCleanQuit();
       args.logger.flushSync?.();
-      try {
-        app.relaunch();
-      } catch {
-        // Best-effort relaunch onto previousGood/builtin.
-      }
-      app.exit(1);
+      relaunchAndExit(1);
     }
     return decision;
   };

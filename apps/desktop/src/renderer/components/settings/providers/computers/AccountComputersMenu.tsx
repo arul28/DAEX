@@ -96,7 +96,7 @@ export function AccountComputersMenu({ where, account, name, onSignIn }: {
             <ComputerTile computer={computer} size={16} />
             <span className="ade-onpc-chip-name" data-ph-mask="">{computerLabel(computer)}</span>
           </span>
-        )) : <span className="ade-onpc-note">On no computer</span>}
+        )) : <span className="ade-onpc-note">Not on any computer</span>}
         {on.length > CHIPS_SHOWN ? <span className="ade-onpc-note">+{on.length - CHIPS_SHOWN}</span> : null}
         <CaretDown size={11} weight="bold" className="ade-onpc-caret" aria-hidden />
       </button>

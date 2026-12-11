@@ -269,6 +269,12 @@ export type AntigravityQuotaReader = {
    * quota (and go back to zero I/O once idle).
    */
   noteActivity(nowMs?: number): void;
+  /**
+   * Drops the cached reading after a sign-in / account switch / sign-out so
+   * the next poll reads the new account immediately instead of waiting out the
+   * 5-minute cache.
+   */
+  invalidate(): void;
 };
 
 export function createAntigravityQuotaReader(): AntigravityQuotaReader {
@@ -282,6 +288,10 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
   let publishedReadAtMs = 0;
   /** Latest turn activity timestamp, so background weekly-quota brakes stay fresh while Antigravity is active. */
   let lastActivityAtMs = 0;
+  /** Incremented on `invalidate()` so an in-flight read from the old account never overwrites the new one. */
+  let generation = 0;
+  /** Forces the next poll to run `agy /usage` immediately even if no usage surface is open yet. */
+  let forceNextRead = false;
 
   const lastAttemptAtMs = (): number => Math.max(latest?.readAtMs ?? 0, failedAtMs);
 
@@ -301,8 +311,9 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
     return null;
   };
 
-  const read = async (): Promise<void> => {
+  const read = async (readGen: number): Promise<void> => {
     const key = await accountSignInKey().catch((error: unknown) => reportFailure("sign_in", error));
+    if (readGen !== generation) return;
     signedIn = key !== null;
     if (!key) {
       latest = null;
@@ -315,6 +326,7 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
       return;
     }
     const usage = await runSlashCommand(binary, "/usage").catch((error: unknown) => reportFailure("usage_spawn", error));
+    if (readGen !== generation) return;
     const groups = usage == null ? null : parseAntigravityUsage(usage);
     if (usage != null && !groups) {
       // agy answered, in a shape this reader does not know (a new agy build).
@@ -326,6 +338,7 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
     }
     // Same cadence as the quota: read only alongside it, never on its own.
     const creditsOut = await runSlashCommand(binary, "/credits").catch((error: unknown) => reportFailure("credits_spawn", error));
+    if (readGen !== generation) return;
     const credits = creditsOut == null ? null : parseAntigravityCredits(creditsOut);
     if (creditsOut != null && credits == null) {
       reportFailure("credits_parse", new Error(`agy /credits output did not parse (${creditsOut.length} bytes)`));
@@ -336,25 +349,46 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
 
   return {
     wantsRead(nowMs = Date.now()) {
-      return !inFlight && signedIn !== false && due("automatic", nowMs);
+      return !inFlight && (forceNextRead || (signedIn !== false && due("automatic", nowMs)));
     },
     noteActivity(nowMs = Date.now()) {
       lastActivityAtMs = Math.max(lastActivityAtMs, nowMs);
       // A completed Antigravity turn proves agy is signed in now even if an earlier check saw it signed out.
       if (signedIn === false) signedIn = null;
     },
+    invalidate() {
+      generation += 1;
+      latest = null;
+      failedAtMs = 0;
+      signedIn = null;
+      publishedReadAtMs = 0;
+      forceNextRead = true;
+    },
     async poll(context) {
       const now = Date.now();
       const recentlyActive = lastActivityAtMs > 0 && now - lastActivityAtMs < ACTIVE_TURN_WINDOW_MS;
-      const asked = context.reason === "user" || context.onScreen === true || recentlyActive;
-      if (asked && !inFlight && due(context.reason, now)) {
-        inFlight = read().finally(() => {
+      const forced = forceNextRead;
+      const asked = forced || context.reason === "user" || context.onScreen === true || recentlyActive;
+      if (asked && !inFlight && (forced || due(context.reason, now))) {
+        forceNextRead = false;
+        const readGen = generation;
+        inFlight = read(readGen).finally(() => {
           inFlight = null;
         });
       }
       // A poll from a surface on screen waits for agy (the other providers
       // are read alongside, so it adds no time unless agy is the slowest).
       if (inFlight && asked) await inFlight;
+      // If `invalidate()` fired while the previous read was in flight, start
+      // one fresh read for the new account immediately.
+      if (forceNextRead && !inFlight) {
+        forceNextRead = false;
+        const readGen = generation;
+        inFlight = read(readGen).finally(() => {
+          inFlight = null;
+        });
+        await inFlight;
+      }
       if (signedIn === false) return { disposition: "not_signed_in", windows: [], errors: [] };
       const reading = latest as Reading | null;
       // Nothing new since the last poll published it, no reading yet, or the
