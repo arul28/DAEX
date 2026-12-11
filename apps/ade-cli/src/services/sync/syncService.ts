@@ -1,4 +1,5 @@
 import type { LaneShareGiverRequestView } from "../../../../desktop/src/shared/types/laneShare";
+import type { AppStoreConnectService } from "../../../../desktop/src/main/services/appStoreConnect/appStoreConnectService";
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
 import type { SessionToolUseRecord } from "../../../../desktop/src/main/services/sessions/sessionToolUseRecord";
 import fs from "node:fs";
@@ -201,6 +202,7 @@ type SyncServiceArgs = {
   linearCredentialService?: ReturnType<typeof createLinearCredentialService> | null;
   linearOAuthService?: ReturnType<typeof createLinearOAuthService> | null;
   getJiraService?: () => ReturnType<typeof createJiraService> | null;
+  getAppStoreConnectService?: () => AppStoreConnectService | null;
   /**
    * Resolvers for services that are constructed AFTER createSyncService in
    * main.ts. Using lazy getters lets the sync router forward remote commands
@@ -1187,6 +1189,7 @@ export function createSyncService(args: SyncServiceArgs) {
     linearOAuthService: args.linearOAuthService,
     getLinearIssueTracker: args.getLinearIssueTracker,
     getJiraService: args.getJiraService,
+    getAppStoreConnectService: args.getAppStoreConnectService,
     getExternalSessionsService: args.getExternalSessionsService,
     workToolsStateService: args.workToolsStateService,
     builtInBrowserService: args.builtInBrowserService ?? null,

@@ -6354,8 +6354,17 @@ describe("CTO-gated Linear sync commands", () => {
         "machine.updateAndRestart",
         // Turning shared GitHub credentials on/off on this computer is controller-only.
         "github.setAccountCredentialOnComputer",
+        // Saving, checking, removing or scoping the account's App Store Connect key.
+        "appStoreConnect.connect",
+        "appStoreConnect.verify",
+        "appStoreConnect.disconnect",
+        "appStoreConnect.setWhere",
       ]);
       const controllerAllowedActions = new Set<string>([
+        "appStoreConnect.connect",
+        "appStoreConnect.verify",
+        "appStoreConnect.disconnect",
+        "appStoreConnect.setWhere",
         "cloud.restoreKeptLane",
         "github.setAccountCredentialOnComputer",
         "laneShare.create",
@@ -6471,7 +6480,8 @@ describe("CTO-gated Linear sync commands", () => {
         ]);
         // Provider accounts are machine-wide config homes, never a project's;
         // an update is the machine's.
-        const scope = RUNTIME_SCOPED_OPTIONAL_ACTIONS.has(action) || action.startsWith("providerAccounts.") || action.startsWith("providerLogins.") || action.startsWith("machine.")
+        // The App Store Connect key is the account's too.
+        const scope = RUNTIME_SCOPED_OPTIONAL_ACTIONS.has(action) || action.startsWith("providerAccounts.") || action.startsWith("providerLogins.") || action.startsWith("machine.") || action.startsWith("appStoreConnect.")
           ? "runtime"
           : "project";
         // Policy shape varies (lifecycle mutations are additionally queueable);

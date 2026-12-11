@@ -365,6 +365,8 @@ final class DeepLinkRouter {
       return (.integrations, "linear")
     case "integrations.jira", "integrations.jira-projects", "integrations.jira-top-bar":
       return (.integrations, "jira")
+    case "integrations.appstore":
+      return (.integrations, "appstore")
     case "integrations.ade-cloud-sign-ins":
       return (.adeCloud, "cloud-sign-ins")
     case "integrations.ade-cloud", "integrations.ade-cloud-spending", "integrations.ade-cloud-agent-limits":

@@ -113,6 +113,9 @@ one Mac — manages the seven **Mac apps** per Mac.
   account and vendor/custom connector whose `Where` scope includes that computer
   (computed purely from account data without waking a cloud computer), plus its
   connected Mac apps if it is a Mac. Each row links directly to the app's page.
+- **App Store Connect** is a built-in, account-wide row too: one team key in
+  the account vault, with its own computers picker
+  ([app-store-connect.md](./app-store-connect.md)).
 - **Built-in GitHub, Linear, and Jira without a top switcher.** GitHub shows an
   "On each computer" status list when the account has two or more computers,
   while Linear and Jira show the active project context ("Connected for

@@ -12,6 +12,7 @@ import type {
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 import type { MessagesIntegrationSettings, MessagesIntegrationStatus } from "../shared/types/messagesIntegration";
 import type { MacAppId, MacAppSettings, MacAppStatus } from "../shared/types/macAppsIntegration";
+import type { AppStoreConnectConnectArgs, AppStoreConnectStatus } from "../shared/appStoreConnect";
 import type {
   ComposioApprovalDecision,
   ComposioApprovalStatus,
@@ -3385,6 +3386,15 @@ function unpinnedProviderLoginsGoHere(pin: OpenProjectBinding | null | undefined
  */
 function callPasswords<T>(action: string, args: Record<string, unknown> = {}): Promise<T> {
   return ipcRenderer.invoke(IPC.passwordsCall, { action, args: { ...args } }) as Promise<T>;
+}
+
+/**
+ * The account's App Store Connect key, always on this computer's own brain
+ * with no project (`appStoreConnect.call`): the key is the account's, so
+ * every brain shows the same one, and the Apple check runs here.
+ */
+function callAppStoreConnect<T>(action: string, args: Record<string, unknown> = {}): Promise<T> {
+  return ipcRenderer.invoke(IPC.appStoreConnectCall, { action, args: { ...args } }) as Promise<T>;
 }
 
 /**
@@ -16092,6 +16102,13 @@ const adeBridge = {
       pin
         ? callPinnedRuntimeAction<MacAppStatus>(pin, "mac_apps", "setSettings", { args: { id, patch } })
         : ipcRenderer.invoke(IPC.macAppsSetSettings, { id, patch }),
+  },
+  appStoreConnect: {
+    getStatus: (): Promise<AppStoreConnectStatus> => callAppStoreConnect("getStatus"),
+    connect: (args: AppStoreConnectConnectArgs): Promise<AppStoreConnectStatus> => callAppStoreConnect("connect", { ...args }),
+    verify: (): Promise<AppStoreConnectStatus> => callAppStoreConnect("verify"),
+    disconnect: (): Promise<AppStoreConnectStatus> => callAppStoreConnect("disconnect"),
+    setWhere: (where: WhereScope | null): Promise<AppStoreConnectStatus> => callAppStoreConnect("setWhere", { where }),
   },
   composioApps: {
     catalog: (query?: string) => ipcRenderer.invoke(IPC.composioAppsCatalog, { query }),

@@ -117,6 +117,7 @@ export const BUNDLED_AGENT_SKILL_NAMES = [
   "daex-android",
   "daex-app-control",
   "daex-apple",
+  "daex-asc",
   "daex-browser",
   "daex-cli-control-plane",
   "daex-cloud",

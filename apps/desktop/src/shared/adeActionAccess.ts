@@ -387,6 +387,11 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     read: ["catalog", "list", "getChatPolicy", "listApprovals"],
     write: ["connect", "requestConnect", "update", "disconnect", "setChatPolicy", "resolveApproval", "mcpCall"],
   },
+  // The account's App Store Connect key: the status never carries it.
+  app_store_connect: {
+    read: ["getStatus"],
+    write: ["connect", "verify", "disconnect", "setWhere"],
+  },
   integration_connect: {
     read: ["status"],
     write: ["request"],

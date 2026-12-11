@@ -1002,7 +1002,8 @@ the name.
 ### Connect card
 
 `daex integrations connect <provider> --reason "…"`
-(`integration_connect.request`) for GitHub, Linear or Jira. Methods in
+(`integration_connect.request`) for GitHub, Linear, Jira or App Store Connect
+([app-store-connect.md](../onboarding-and-settings/app-store-connect.md)). Methods in
 `shared/integrationConnect.ts`; browser sign-in only when the chat's machine is
 the computer in front of the person. Keys are verified with the provider first
 (`integrationConnectAdapters.ts`) and saved in `beforeAccept`

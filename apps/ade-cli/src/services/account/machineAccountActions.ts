@@ -32,6 +32,8 @@ const MACHINE_ACCOUNT_METHODS = {
   "passwords.call": "passwords",
   "composioApps.call": "composio_apps",
   "macApps.call": "mac_apps",
+  // The account's App Store Connect key (Settings with no project open).
+  "appStoreConnect.call": "app_store_connect",
   // DAEX Scouts' registry (`daex scouts list|create|rename|…` from any folder).
   "botsRegistry.call": "bots",
 } as const satisfies Record<string, AdeMachineScopedDomain>;

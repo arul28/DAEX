@@ -1,4 +1,5 @@
 import { DEMO_RECORDING_STOP_TIMEOUT_MS } from "../../../shared/demoVideo/demoContract";
+import { APP_STORE_CONNECT_CHECK_BUDGET_MS } from "../../../shared/appStoreConnect";
 import { LEDGER_WORKER_TIMEOUT_MS } from "../usage/usageLedgerWorkerClient";
 import { WINDOWS_DESKTOP_TYPE_MAX_TIMEOUT_MS } from "../../../shared/types/macDesktop";
 import { GIT_PULL_ACTION_TIMEOUT_MS, LANE_GIT_WRITE_ACTION_TIMEOUT_MS } from "../git/gitTimeouts";
@@ -382,6 +383,10 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   // A login leaves only after the account has its newest copy: several passes, each with a sync.
   ["provider_logins.setOnComputer", 120_000],
   ["provider_logins.signOutEverywhere", 120_000],
+  // The first check on a computer downloads DAEX's `asc` (about 50 MB), then
+  // asks Apple (its own limit is 25 s).
+  ["app_store_connect.connect", APP_STORE_CONNECT_CHECK_BUDGET_MS],
+  ["app_store_connect.verify", APP_STORE_CONNECT_CHECK_BUDGET_MS],
   ["chat.suggestLaneNameFromPrompt", 120_000],
   ["chat.generateAutoLaneIdentity", 120_000],
   // A `needsTools` variable runs a read-only agent task (its own limit is 3 min).

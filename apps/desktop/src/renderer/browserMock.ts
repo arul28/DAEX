@@ -1,4 +1,5 @@
 import { BRAND } from "../shared/brand";
+import { emptyAppStoreConnectStatus } from "../shared/appStoreConnect";
 import { projectRecordScope } from "../shared/projectRecord";
 import { DEFAULT_PROVIDER_MACHINE_SETTINGS, type ProviderMachineSettingsSnapshot, type ProviderMachineSettingsUpdate } from "../shared/providerMachineSettings";
 import { createBrowserMockMusic } from "./browserMockMusic";
@@ -13058,6 +13059,18 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       listRepoCollaborators: resolved([]),
       onStatusChanged: noop,
     },
+    appStoreConnect: (() => {
+      const off = emptyAppStoreConnectStatus({ canChooseComputers: true });
+      const on = emptyAppStoreConnectStatus({ ...off, connected: true, keyId: "9A8B7C6D5E", issuerId: "69a6de7f-1234-47e3-e053-5b8c7c11a4d1", keyName: "AuthKey_9A8B7C6D5E", verifiedAt: new Date(Date.now() - 3 * 60_000).toISOString(), storage: "account" });
+      const status = () => (browserMockFlag("mockAppStoreOff") ? off : on);
+      return {
+        getStatus: async () => status(),
+        connect: async () => { await new Promise((resolve) => setTimeout(resolve, 1200)); return on; },
+        verify: async () => { await new Promise((resolve) => setTimeout(resolve, 1200)); return { ...on, verifiedAt: new Date().toISOString() }; },
+        disconnect: async () => off,
+        setWhere: async (where: unknown) => ({ ...status(), where }),
+      };
+    })(),
     jira: {
       getConnectionStatus: async () => browserMockFlag("mockJiraOff")
         ? { connected: false, siteUrl: null, email: null, account: null, error: null, checkedAt: new Date().toISOString() }

@@ -351,6 +351,12 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // settles it. Never the login, the account, or an error.
   "github_app_connected",
   "github_app_disconnected",
+  // The account's App Store Connect key (feature "connections"): a connect or
+  // a check with Apple (completed | failed) and a disconnect (completed).
+  // Never the Key ID, the Issuer ID, the team, or Apple's answer.
+  "app_store_connect_connected",
+  "app_store_connect_verified",
+  "app_store_connect_disconnected",
   // Passwords (feature "passwords"): turned on or off here (enabled |
   // disabled), a CSV import, and an agent's sign-in, sign-up or
   // `secrets exec` (completed | failed), and a secret or sign-in card the

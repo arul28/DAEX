@@ -1,4 +1,6 @@
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
+import { APP_STORE_CONNECT_CHECK_BUDGET_MS } from "../../../../desktop/src/shared/appStoreConnect";
+import type { AppStoreConnectService } from "../../../../desktop/src/main/services/appStoreConnect/appStoreConnectService";
 import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
 import { registerBotRemoteCommands, type BotsSyncHost } from "./botRemoteCommands";
 import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
@@ -710,6 +712,8 @@ type SyncRemoteCommandServiceArgs = {
   gitService?: ReturnType<typeof createGitOperationsService>;
   githubService?: ReturnType<typeof createGithubService> | null;
   getJiraService?: () => ReturnType<typeof createJiraService> | null;
+  /** The account's App Store Connect key on this brain; the commands never return it. */
+  getAppStoreConnectService?: () => AppStoreConnectService | null;
   diffService?: ReturnType<typeof createDiffService>;
   conflictService?: ReturnType<typeof createConflictService>;
   operationService?: ReturnType<typeof createOperationService> | null;
@@ -8515,6 +8519,16 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     apiToken: requireString(payload.apiToken, "jira.connect requires apiToken."),
   }));
   register("jira.disconnect", { viewerAllowed: false }, async () => jira().disconnect());
+  // The account's App Store Connect key: account-wide, so no project. The
+  // .p8 key arrives once with `connect` and goes to Apple's check, then the vault.
+  const appStoreConnect = () => requireService(args.getAppStoreConnectService?.(), "App Store Connect is not available on this machine.");
+  const appStoreWrite = { viewerAllowed: false, controllerAllowed: true, queueable: false } as const;
+  const appStoreCheck = { ...appStoreWrite, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
+  register("appStoreConnect.getStatus", { viewerAllowed: true }, async () => appStoreConnect().getStatus(), "runtime");
+  register("appStoreConnect.connect", appStoreCheck, async (payload) => appStoreConnect().connect(payload), "runtime");
+  register("appStoreConnect.verify", appStoreCheck, async () => appStoreConnect().verify(), "runtime");
+  register("appStoreConnect.disconnect", appStoreWrite, async () => appStoreConnect().disconnect(), "runtime");
+  register("appStoreConnect.setWhere", appStoreWrite, async (payload) => appStoreConnect().setWhere({ where: payload.where ?? null }), "runtime");
   register("jira.listProjects", { viewerAllowed: true, observesAbort: true }, async (payload) =>
     jira().listProjects({ ...(typeof payload.query === "string" ? { query: payload.query } : {}) }));
   register("jira.listIssues", { viewerAllowed: true, observesAbort: true }, async (payload) => {

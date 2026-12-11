@@ -27,6 +27,7 @@ export const BUNDLED_AGENT_SKILLS = Object.freeze([
   "daex-android",
   "daex-app-control",
   "daex-apple",
+  "daex-asc",
   "daex-browser",
   "daex-cli-control-plane",
   "daex-computer-use",

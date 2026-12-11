@@ -6,6 +6,7 @@ import type { IntegrationCredentialStorage } from "../../../shared/types/integra
 import { jiraErrorMessage, parseJiraError } from "../../../shared/jiraErrors";
 import type { IntegrationConnectAdapter } from "./integrationConnectRequest";
 import { BRAND } from "../../../shared/brand";
+import { APP_STORE_CONNECT_OFF_HERE, type AppStoreConnectConnectArgs, type AppStoreConnectStatus } from "../../../shared/appStoreConnect";
 
 /**
  * The status/save pair for each integration the connect card knows, over the
@@ -27,6 +28,11 @@ export type IntegrationConnectServices = {
   jiraService?: {
     getConnectionStatus(): Promise<JiraConnectionStatus>;
     connect(input: JiraConnectArgs): Promise<JiraConnectionStatus>;
+  } | null;
+  appStoreConnect?: {
+    getStatus(): AppStoreConnectStatus;
+    prepare(): void;
+    connect(args: AppStoreConnectConnectArgs): Promise<AppStoreConnectStatus>;
   } | null;
   fetch?: FetchLike;
 };
@@ -220,6 +226,45 @@ function jiraAdapter(services: IntegrationConnectServices): IntegrationConnectAd
   };
 }
 
+/**
+ * The account's App Store Connect key. The service checks the input and asks
+ * Apple before it stores anything, and throws the sentence to show.
+ */
+function appStoreConnectAdapter(services: IntegrationConnectServices): IntegrationConnectAdapter | null {
+  const asc = services.appStoreConnect;
+  if (!asc) return null;
+  const account = (status: AppStoreConnectStatus) => (status.keyId ? `Key ${status.keyId}` : null);
+  return {
+    async status() {
+      const status = asc.getStatus();
+      return {
+        connected: status.connected,
+        account: account(status),
+        detail: status.connected ? null : status.offHere ? APP_STORE_CONNECT_OFF_HERE : "No key saved.",
+        storedOnThisMachine: status.storageNote,
+        // A new key from here would still be kept off this computer.
+        blocked: status.offHere ? APP_STORE_CONNECT_OFF_HERE : null,
+      };
+    },
+    // Fetch asc while the person picks the file, so their Connect is one
+    // Apple request that fits the answer's time limit, not a download first.
+    beforeCard: () => asc.prepare(),
+    async save(_method, values) {
+      // The account may have kept its key off this computer while the card
+      // was open: a key saved from here would still not be usable here.
+      if (asc.getStatus().offHere) throw new Error(APP_STORE_CONNECT_OFF_HERE);
+      const status = await asc.connect({
+        keyId: values[CONNECT_FIELD_IDS.ascKeyId] ?? "",
+        issuerId: values[CONNECT_FIELD_IDS.ascIssuerId] ?? "",
+        privateKeyPem: values[CONNECT_FIELD_IDS.ascPrivateKey] ?? "",
+        keyName: null,
+      });
+      if (!status.connected) throw new Error(status.offHere ? APP_STORE_CONNECT_OFF_HERE : "The key was saved, but this computer cannot read it yet. Check again in a moment.");
+      return { account: account(status) };
+    },
+  };
+}
+
 export function buildIntegrationConnectAdapters(
   services: IntegrationConnectServices,
 ): Partial<Record<ConnectProviderId, IntegrationConnectAdapter>> {
@@ -231,5 +276,7 @@ export function buildIntegrationConnectAdapters(
   if (linear) adapters.linear = linear;
   const jira = jiraAdapter(services);
   if (jira) adapters.jira = jira;
+  const appstore = appStoreConnectAdapter(services);
+  if (appstore) adapters.appstore = appstore;
   return adapters;
 }

@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowSquareOut, Check, Copy, LockKey, SpinnerGap } from "@phosphor-icons/react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type Dispatch, type SetStateAction } from "react";
+import { ArrowSquareOut, Check, Copy, FileArrowUp, LockKey, SpinnerGap } from "@phosphor-icons/react";
 import type { PendingInputRequest } from "../../../shared/types";
+import { readAppStoreConnectKeyFile } from "../../../shared/appStoreConnect";
 import {
   CONNECT_METHOD_QUESTION_ID,
   connectMethod,
   connectProviderSpec,
   integrationConnectAnswers,
   isSelfRunConnectMethod,
+  type ConnectField,
   type ConnectMethod,
   type ConnectMethodId,
   type IntegrationConnectRequestCard,
@@ -238,6 +240,89 @@ function useGithubDeviceSignIn(onSignedIn: () => void): {
 }
 
 /**
+ * A key file read on this computer, into the field that takes one
+ * (`field.file`). Its `AuthKey_<KEYID>.p8` name also fills the field
+ * `file.fillsKeyIdField` names, while that is empty or still holds the ID an
+ * earlier file put there.
+ */
+function useConnectFileFields(args: {
+  fields: readonly ConnectField[];
+  setValues: Dispatch<SetStateAction<Record<string, string>>>;
+}) {
+  const { fields, setValues } = args;
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [fileName, setFileName] = useState<string | null>(null);
+  const autoKeyId = useRef<string | null>(null);
+  const fileField = fields.find((field) => field.file) ?? null;
+
+  const readFile = useCallback((file: File | null | undefined) => {
+    if (!file || !fileField) return;
+    setFileError(null);
+    void readAppStoreConnectKeyFile(file).then((read) => {
+      if (!read.ok) {
+        setFileError(read.error);
+        return;
+      }
+      setFileName(file.name);
+      const keyIdField = fileField.file?.fillsKeyIdField;
+      setValues((prev) => {
+        const next = { ...prev, [fileField.id]: read.pem };
+        const current = keyIdField ? (prev[keyIdField] ?? "").trim() : "";
+        if (keyIdField && read.keyId && (!current || current === autoKeyId.current)) {
+          next[keyIdField] = read.keyId;
+          autoKeyId.current = read.keyId;
+        }
+        return next;
+      });
+    });
+  }, [fileField, setValues]);
+
+  const onDragOver = useCallback((event: DragEvent) => {
+    if (!fileField || !Array.from(event.dataTransfer.types).includes("Files")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  }, [fileField]);
+  const onDrop = useCallback((event: DragEvent) => {
+    if (!fileField || !event.dataTransfer.files.length) return;
+    event.preventDefault();
+    readFile(event.dataTransfer.files[0]);
+  }, [fileField, readFile]);
+
+  const clearFile = useCallback(() => setFileName(null), []);
+  return { fileField, fileName, fileError, readFile, onDragOver, onDrop, clearFile };
+}
+
+/** The picker button inside a field that takes a file. */
+function ConnectFileButton({ field, disabled, onFile }: { field: ConnectField; disabled: boolean; onFile: (file: File | null | undefined) => void }) {
+  const input = useRef<HTMLInputElement | null>(null);
+  return (
+    <>
+      <button
+        type="button"
+        className="ade-icc-icon-button"
+        title={field.file?.label}
+        aria-label={field.file?.label}
+        disabled={disabled}
+        data-testid={`integration-connect-file-${field.id}`}
+        onClick={() => input.current?.click()}
+      >
+        <FileArrowUp size={13} />
+      </button>
+      <input
+        ref={input}
+        type="file"
+        accept={field.file?.accept}
+        hidden
+        onChange={(event) => {
+          onFile(event.target.files?.[0]);
+          event.target.value = "";
+        }}
+      />
+    </>
+  );
+}
+
+/**
  * The agent-raised card, in the composer's place. Enter connects, Esc says
  * not now.
  */
@@ -275,6 +360,7 @@ export function IntegrationConnectComposer({
   const [methodId, setMethodId] = useState<ConnectMethodId>(methods[0]!.id);
   const method: ConnectMethod = methods.find((candidate) => candidate.id === methodId) ?? methods[0]!;
   const [values, setValues] = useState<Record<string, string>>({});
+  const files = useConnectFileFields({ fields: method.fields, setValues });
 
   const signedInWith = useCallback((id: ConnectMethodId) => {
     onConnect(integrationConnectAnswers(id, {}));
@@ -333,7 +419,7 @@ export function IntegrationConnectComposer({
     void navigator.clipboard?.writeText(code).then(() => setCodeCopied(true), () => {});
   }, []);
 
-  const shownError = oauth.error ?? device.error ?? error;
+  const shownError = files.fileError ?? oauth.error ?? device.error ?? error;
   const askerFamily = cardAskerFamily(request.source, chatProvider);
   const asker = providerDisplayName(askerFamily);
   const savedTitle = `${card.savedNote ?? spec.savedWhere} Never shown to the agent.`;
@@ -349,6 +435,8 @@ export function IntegrationConnectComposer({
       data-light={brand.lightBanner ? "true" : undefined}
       style={integrationThemeVars(brand.accent)}
       onKeyDown={onKeyDown}
+      onDragOver={files.onDragOver}
+      onDrop={files.onDrop}
       tabIndex={-1}
     >
       <div className="ade-icc-banner" style={brand.banner}>
@@ -444,11 +532,18 @@ export function IntegrationConnectComposer({
                     label={field.label}
                     placeholder={field.placeholder}
                     value={values[field.id] ?? ""}
-                    onChange={(next) => setValues((prev) => ({ ...prev, [field.id]: next }))}
+                    onChange={(next) => {
+                      if (field.file) files.clearFile();
+                      setValues((prev) => ({ ...prev, [field.id]: next }));
+                    }}
                     onSubmit={connect}
                     disabled={busy}
                     autoFocus={index === 0}
                     testId={`integration-connect-field-${field.id}`}
+                    title={field.file && files.fileName ? files.fileName : undefined}
+                    tools={field.file
+                      ? () => <ConnectFileButton field={field} disabled={busy} onFile={files.readFile} />
+                      : undefined}
                   />
                 ))}
               </span>
@@ -467,7 +562,7 @@ export function IntegrationConnectComposer({
                 onClick={connect}
               >
                 {responding ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : <LockKey size={12} weight="bold" />}
-                {responding ? "Checking…" : "Connect"}
+                {responding ? spec.checkingLabel ?? "Checking…" : "Connect"}
               </button>
             </>
           )}
@@ -485,6 +580,7 @@ const METHOD_RECEIPT: Record<ConnectMethodId, string> = {
   token: "with an access token",
   site_token: "with an API token",
   app: `with the ${BRAND.NAME} app`,
+  p8_key: "with an API key",
 };
 
 /**

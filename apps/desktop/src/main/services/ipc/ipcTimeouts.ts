@@ -598,6 +598,11 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
       const action = isRecord(args[0]) && typeof args[0].action === "string" ? args[0].action : "";
       return action === "reset" || action === "exportSecrets" ? 10 * 60_000 : localRuntimeActionIpcTimeoutMs("passwords", action);
     }
+    // `connect` and `verify` may download asc first: the brain action's own budget.
+    case IPC.appStoreConnectCall: {
+      const action = isRecord(args[0]) && typeof args[0].action === "string" ? args[0].action : "";
+      return localRuntimeActionIpcTimeoutMs("app_store_connect", action);
+    }
     // Dialog, then the same project switch projectSwitchToPath budgets for.
     case IPC.projectOpenRepo:
       return LOCAL_RUNTIME_IPC_PROJECT_COMPLETION_TIMEOUT_MS + 10 * 60_000;

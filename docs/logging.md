@@ -389,6 +389,16 @@ daily budget. `connections` / `cloud_lane_launch` and server-side
 `cold_queued` | `cold` | `none`) to measure warm per-repo snapshot hit rates and
 snapshot queue rates without paths, repo names, or IDs.
 
+**App Store Connect.** The brain service that saves the account's App Store
+Connect key records `ade_feature_used` with `feature: "connections"`, `action`
+`app_store_connect_connected`, `app_store_connect_verified` or
+`app_store_connect_disconnected`, and `outcome` `completed` or `failed`
+(`captureAppStoreConnectAnalytics`). Settings, the connect card, the web client
+and the phone all reach that one service, so each change counts once. Never the
+key, its Key ID or Issuer ID, the team, or Apple's answer. The one-hour dedupe
+per action and outcome keeps it to at most six events an hour, under the
+existing `ade_feature_used` budget.
+
 **Automatic update deferrals.** `ade_feature_used` with `feature: "updates"`,
 `mode: "automatic"` (`interactive: false`), and `action` `auto_apply_deferred`
 (`autoUpdateService.ts`) or `install_on_quit_deferred` (`installOnQuit.ts`)

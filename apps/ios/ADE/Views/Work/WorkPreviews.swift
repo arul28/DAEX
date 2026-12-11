@@ -2002,6 +2002,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   case settingsIntegrationsMcp = "settings-integrations-mcp"
   case settingsMcpDetail = "settings-mcp-detail"
   case settingsMcpAdd = "settings-mcp-add"
+  /// Settings › Integrations › App Store Connect: a connected key, and no key.
+  case settingsAppStore = "settings-appstore"
+  case settingsAppStoreOff = "settings-appstore-off"
   /// Settings › Usage › Top sessions rows, the first one opened.
   case settingsUsageTopSessions = "settings-usage-top-sessions"
   /// The cloud lane status sheet's four state cards (`CloudLaneStateCard`):
@@ -2576,6 +2579,10 @@ struct ADEPreviewScreenHost: View {
       SettingsMcpPreviewHost(kind: .detail)
     case .settingsMcpAdd:
       SettingsMcpPreviewHost(kind: .addSheet)
+    case .settingsAppStore:
+      SettingsAppStoreConnectPreviewHost(connected: true)
+    case .settingsAppStoreOff:
+      SettingsAppStoreConnectPreviewHost(connected: false)
     case .settingsUsageTopSessions:
       SettingsUsageTopSessionsPreviewHost()
     case .cloudLaneStates:

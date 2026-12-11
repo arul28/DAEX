@@ -78,8 +78,9 @@ something) are the **daex-webhooks** skill. Full detail:
 
 ## Connecting an integration
 
-GitHub, Linear and Jira are DAEX integrations: DAEX holds the credential, and
-you use them through `daex prs`, `daex github`, `daex linear` and `daex jira`.
+GitHub, Linear, Jira and App Store Connect are DAEX integrations: DAEX holds
+the credential, and you use them through `daex prs`, `daex github`,
+`daex linear`, `daex jira` and `daex asc` (the **daex-asc** skill).
 Never ask for a key in chat. Check, then ask with the connect card:
 
 ```

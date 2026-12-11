@@ -5910,6 +5910,18 @@ declare global {
           pin?: OpenProjectBinding | null,
         ) => Promise<import("../shared/types/macAppsIntegration").MacAppStatus>;
       };
+      /**
+       * The account's App Store Connect key: status, connect (checked with
+       * Apple first), verify, disconnect, and which computers get it. No
+       * method returns the key. Absent on a client that cannot reach a brain.
+       */
+      appStoreConnect?: {
+        getStatus: () => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        connect: (args: import("../shared/appStoreConnect").AppStoreConnectConnectArgs) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        verify: () => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        disconnect: () => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        setWhere: (where: import("../shared/whereScope").WhereScope | null) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+      };
       /** Account-wide Composio Platform app connections, Where/Projects scoping, and 3-tier approvals. */
       composioApps?: {
         catalog: (query?: string) => Promise<{ configured: boolean; items: import("../shared/composioConnections").ComposioCatalogEntry[] }>;
