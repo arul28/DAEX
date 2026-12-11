@@ -462,7 +462,7 @@ function WindowMeter({
         aria-controls={open ? panelId : undefined}
         aria-label={`${card.label} · ${accountLabel}: ${left}% left`}
         onClick={() => onOpenChange(!open)}
-        className="usage-limit-row"
+        className="usage-limit-row usage-window-row"
         data-level={level}
         // The headroom colour, named once: the details panel's header reads it
         // so a panel that floated away still matches the row it came from.

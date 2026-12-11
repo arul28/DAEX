@@ -218,9 +218,12 @@ export function ProviderBentoTile({
     const primaryFamily = familyOf(primary);
     const tightest = (pick: (card: (typeof cards)[number]) => boolean) =>
       others.filter(pick).sort((a, b) => a.percentLeft - b.percentLeft)[0];
-    const isShort = (card: (typeof cards)[number]) => card.label === "5-hour" || card.label.startsWith("5-hour ·");
-    const isWeekly = (card: (typeof cards)[number]) => card.label === "Weekly" || card.label.startsWith("Weekly ·");
-    const isMonthly = (card: (typeof cards)[number]) => card.label === "Monthly" || card.label.startsWith("Monthly ·");
+    // Select by the stored window type, not the display label: a short window
+    // with its own duration reads "1-hour" or "1.5-hour", not "5-hour".
+    const typeOf = (card: (typeof cards)[number]) => card.segments[0]?.window.windowType;
+    const isShort = (card: (typeof cards)[number]) => typeOf(card) === "five_hour";
+    const isWeekly = (card: (typeof cards)[number]) => typeOf(card) === "weekly";
+    const isMonthly = (card: (typeof cards)[number]) => typeOf(card) === "monthly";
     const sameFamilyShort = primaryFamily ? tightest((card) => isShort(card) && familyOf(card) === primaryFamily) : undefined;
     const short = sameFamilyShort ?? tightest(isShort);
     const otherFamilyWeekly = primaryFamily

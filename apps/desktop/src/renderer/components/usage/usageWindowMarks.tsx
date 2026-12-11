@@ -30,10 +30,17 @@ export function usageWindowKind(window: UsageWindowMarkInput): UsageWindowKind {
   return "short";
 }
 
-/** "5h" / "wk" / "mo" — the kind on a compact tile strip. */
+/** "5h" / "1h" / "wk" / "mo" — the kind on a compact tile strip. */
 export function usageWindowShortKind(window: UsageWindowMarkInput): string {
   const kind = usageWindowKind(window);
-  return kind === "week" ? "wk" : kind === "month" ? "mo" : "5h";
+  if (kind === "week") return "wk";
+  if (kind === "month") return "mo";
+  const base = (window.label ?? "").trim().split(" · ")[0]?.toLowerCase() ?? "";
+  if (base && base !== "5-hour") {
+    if (base.endsWith("-hour")) return `${base.slice(0, -"-hour".length)}h`;
+    if (base.endsWith("-min")) return `${base.slice(0, -"-min".length)}m`;
+  }
+  return "5h";
 }
 
 /**
