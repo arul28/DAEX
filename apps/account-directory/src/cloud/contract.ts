@@ -5340,9 +5340,9 @@ export type CloudSponsoredCardRules = {
   /**
    * Present while background sidebar cards reach the account: one compact card
    * at the bottom of the left sidebar whenever active background cloud work
-   * (running cloud computers or Cloud iPhone with expiring ad coverage) or
-   * recent unread finished cloud chats owe a card and no card is visible in
-   * the main pane (`phase: "sidebar"`). Shares the account's `gapMinutes`.
+   * (running cloud computers or Cloud iPhone with expiring ad coverage) owes
+   * a card and no card is visible in the main pane (`phase: "sidebar"`).
+   * Shares the account's `gapMinutes`.
    */
   sidebar?: { gapMinutes: number };
 };
@@ -5556,8 +5556,7 @@ export type CloudSponsoredAdRequest = {
    * `sidebar`: account-wide background card for the bottom-left sidebar when
    * no card is visible in the main pane. Covers active background cloud
    * computers / Cloud iPhones with expiring ad coverage (writing one window
-   * proof for that target) or recent unread finished cloud chats (writing no
-   * billing proof and never marking those chats' own reply cards shown).
+   * proof for that target, which renews its ad price).
    */
   phase?: "send" | "prefetch" | "timed" | "routed" | "sidebar";
   /**
@@ -5566,6 +5565,13 @@ export type CloudSponsoredAdRequest = {
    * 2-minute duration against its own clock before accepting.
    */
   stopped?: boolean;
+  /**
+   * Reply-end or `prefetch` only: when the turn began (ms), the time of its
+   * request. A Cloud iPhone that ended before it backs no card for this turn
+   * (its 2-hour grace is for a turn the phone was live in). Absent (an older
+   * client): the server's own mark from the turn's send, if any.
+   */
+  turnStartedAt?: number;
   /** `sidebar` only: currently open chat/computer/phone to exclude so the sidebar only covers background work. */
   exceptInstanceId?: string | null;
   exceptPhoneId?: string | null;
@@ -5661,7 +5667,7 @@ export type CloudSponsoredHideRequest = { chatId: string; turnId: string };
 export type CloudSponsoredNoAdReason = "off" | "plan" | "country" | "consent" | "not_cloud" | "limit" | "no_fill" | "unavailable" | "notice" | "unverified"
   /** `timed`, `routed`, or `sidebar`: asked sooner than the spacing allows (`retryInMs`). */
   | "too_soon"
-  /** `routed` or `sidebar`: no background lane, phone, or unread cloud chat needs a card now. */
+  /** `routed` or `sidebar`: no background lane or phone needs a card now. */
   | "none_owed"
   /**
    * `timed`, or a `stopped` reply/prefetch: the server kept no verified turn start (or the stopped turn ran under
@@ -5682,7 +5688,7 @@ export type CloudSponsoredAdAnswer = {
   retryInMs?: number;
   /** `routed`: the lane whose computer the card is for. */
   routed?: CloudSponsoredRouted;
-  /** `sidebar`: the background cloud work or unread cloud chat(s) this sidebar card covers (also powers the "Why am I seeing this?" modal). */
+  /** `sidebar`: the background cloud work this sidebar card covers (also powers the "Why am I seeing this?" modal). */
   sidebar?: CloudSponsoredSidebarContext;
   /**
    * `routed`, once its request went: whether its proof counted for the lane's computer (it keeps that
@@ -5700,13 +5706,13 @@ export type CloudSponsoredRouted = {
   laneName: string | null;
 };
 export type CloudSponsoredSidebarContext = {
-  kind: "computer" | "phone" | "unread";
+  kind: "computer" | "phone";
   /** The chat id the card is kept under (used for hide). */
   chatId: string;
   instanceId: string | null;
   phoneId?: string | null;
   laneName: string | null;
-  /** Total background computers/phones due or unread cloud chats waiting. */
+  /** Total background computers/phones due. */
   count?: number;
 };
 

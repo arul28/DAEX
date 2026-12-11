@@ -533,6 +533,7 @@ function SponsoredReplySlotOn({
       messages: turn.messages,
       format: prefetchFormat,
       stopped: turn.stopped,
+      turnStartedAt: turn.startedAt,
     });
   }, [consent, fresh, turn, turnKey, sendRunning, hidden, notice, noticeDelivers, noticeDue, shownFormat, visible, seen, targetReady, placeFree, instanceId, phoneId, sessionId]);
 
@@ -580,6 +581,8 @@ function SponsoredReplySlotOn({
     const input = {
       instanceId,
       ...(phoneId ? { phoneId } : {}),
+      // A phone that ended before this turn began backs no card (the server's 2-hour grace is for a turn it was live in).
+      ...(phoneId && turn.startedAt > 0 ? { turnStartedAt: turn.startedAt } : {}),
       chatId: sessionId,
       turnId: turn.turnId,
       ...(turn.stopped ? { stopped: true } : {}),

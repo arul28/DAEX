@@ -584,6 +584,8 @@ extension CloudServerClient {
     let turnId: String
     let phase: String?
     let stopped: Bool?
+    /// When the turn began (ms), sent with a held phone only: a phone that ended before it backs no card.
+    let turnStartedAt: Int64?
     let messages: [CloudSponsoredMessage]
     let device: CloudSponsoredDevice
     /// The format the card is drawn in (the fallback when the account's place isn't on screen).
@@ -592,7 +594,7 @@ extension CloudServerClient {
     /// Gravity's renderer the card is drawn with: the answer carries Gravity's own ad.
     let renderer: String
 
-    private enum CodingKeys: String, CodingKey { case instanceId, phoneId, chatId, turnId, phase, stopped, messages, device, format, surface, renderer }
+    private enum CodingKeys: String, CodingKey { case instanceId, phoneId, chatId, turnId, phase, stopped, turnStartedAt, messages, device, format, surface, renderer }
 
     /// `instanceId` is sent as an explicit null, not left out.
     func encode(to encoder: Encoder) throws {
@@ -603,6 +605,7 @@ extension CloudServerClient {
       try c.encode(turnId, forKey: .turnId)
       try c.encodeIfPresent(phase, forKey: .phase)
       try c.encodeIfPresent(stopped, forKey: .stopped)
+      try c.encodeIfPresent(turnStartedAt, forKey: .turnStartedAt)
       try c.encode(messages, forKey: .messages)
       try c.encode(device, forKey: .device)
       try c.encode(format, forKey: .format)
@@ -639,6 +642,7 @@ extension CloudServerClient {
     turnId: String,
     phase: String? = nil,
     stopped: Bool = false,
+    turnStartedAt: Date? = nil,
     messages: [CloudSponsoredMessage],
     device: CloudSponsoredDevice,
     format: CloudSponsoredFormat
@@ -650,6 +654,7 @@ extension CloudServerClient {
       turnId: turnId,
       phase: phase,
       stopped: stopped ? true : nil,
+      turnStartedAt: phoneId != nil ? turnStartedAt.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } : nil,
       messages: messages,
       device: device,
       format: format.rawValue,
@@ -669,6 +674,7 @@ extension CloudServerClient {
       turnId: turn.turnId,
       phase: nil,
       stopped: turn.stopped,
+      turnStartedAt: turn.startedAt,
       messages: turn.messages,
       device: device,
       format: format
@@ -1045,6 +1051,7 @@ final class CloudSponsoredStore: ObservableObject {
           turnId: turn.turnId,
           phase: "prefetch",
           stopped: turn.stopped,
+          turnStartedAt: turn.startedAt,
           messages: turn.messages,
           device: .current,
           format: resolvedFormat

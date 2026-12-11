@@ -16,7 +16,7 @@ import { adeCloudInstanceIdForMachine, useAdeCloudLaneComputers } from "../../..
 import { cloudAccountGeneration, useCloudAccount } from "../../../state/cloudAccountStore";
 import { onNextInput, personActiveWithin } from "../../../state/sponsoredPresence";
 import { preloadGravityRenderer } from "./SponsoredGravityCard";
-import { holdSponsoredPlace, releaseSponsoredPlace, useSponsoredPlaceFree, useSponsoredPlaceHolder } from "./sponsoredOnScreen";
+import { holdSponsoredPlace, releaseSponsoredPlace, sponsoredPlaceFreeNow, sponsoredPlaceReplaceableIn, useSponsoredPlaceFree, useSponsoredPlaceHolder } from "./sponsoredOnScreen";
 import { getActiveSponsoredChatContext, prefetchLatestChatAd, sponsoredSurface } from "./sponsoredPrefetch";
 import { sponsoredDevice } from "./sponsoredTurn";
 import { hiddenSponsoredKeys, useSponsoredView } from "./sponsoredView";
@@ -28,9 +28,13 @@ import { useDocumentVisible } from "./useSponsoredViewer";
  *
  * Shows ONE quiet, compact card right above the left sidebar footer whenever:
  * - No sponsored card is currently visible in the main pane (strict 1-card-per-window rule;
- *   holds the window place `yields: true` and immediately steps aside if the open chat shows a card).
- * - The account has ads on (with the notice already seen) and either active background cloud compute
- *   (running cloud computers or Cloud iPhone needing ad coverage) OR recent unread finished cloud chats.
+ *   holds the window place `yields: true` and steps aside if the open chat shows a card), or the open
+ *   chat's own reply or timed card has been on screen `SIDEBAR_REPLACES_AFTER_MS` (at once when the
+ *   card was owed `SIDEBAR_OWED_TAKES_MS`): background work's price must not lapse just because the
+ *   front chat shows ads too. A card takes the place only when new, never from a notice or an agent's
+ *   pick, and one that took it gives it back after `SIDEBAR_TAKEOVER_SHOW_MS`, so the chat's own card returns.
+ * - The account has ads on (with the notice already seen) and active background cloud compute
+ *   (running cloud computers or Cloud iPhone) whose ad price is running out: the card renews it.
  * - The person is actively using the window (`activeMinutes`) and server spacing (`gapMinutes`) passed.
  */
 
@@ -39,18 +43,30 @@ const SIDEBAR_FALLBACK_MS = 90_000;
 const SIDEBAR_FLOOR_MS = 25_000;
 const SIDEBAR_STOP_MS = 15 * 60_000;
 const SIDEBAR_STOPS = new Set<CloudSponsoredAdAnswer["reason"]>(["off", "plan", "country", "consent", "notice", "unverified"]);
+/** A new card may replace the open chat's own reply or timed card once that was on screen this long. */
+const SIDEBAR_REPLACES_AFTER_MS = 2 * 60_000;
+/** Owed this long (the background price has lapsed or is about to), a new card takes the place at once. */
+const SIDEBAR_OWED_TAKES_MS = 5 * 60_000;
+/** A card that replaced the chat's own card shows this long, then ends so the chat's card returns. */
+const SIDEBAR_TAKEOVER_SHOW_MS = 2 * 60_000;
 const MAX_UNREAD_PREFETCH_PER_SESSION = 5;
 const UNREAD_WARM_DEBOUNCE_MS = 2_000;
 
 let sidebarLastAskedAt = Number.NEGATIVE_INFINITY;
 let sidebarNextAt = 0;
+/** Since when the server has said a card is owed (`needs_text`) while the place was taken; null when none is. */
+let sidebarOwedSince: number | null = null;
 const warmedUnreadChats = new Set<string>();
 
 registerAccountOwnedCache("sponsored: sidebar card state", () => {
   sidebarLastAskedAt = Number.NEGATIVE_INFINITY;
   sidebarNextAt = 0;
+  sidebarOwedSince = null;
   warmedUnreadChats.clear();
 });
+
+/** How a new sidebar card holds the place: yielding, and replacing a chat's own card after a while (at once when `takes`). */
+const sidebarHold = (takes: boolean) => ({ yields: true, replacesAfterMs: takes ? 0 : SIDEBAR_REPLACES_AFTER_MS }) as const;
 
 function sidebarMessages(withText: boolean, sidebar: CloudSponsoredSidebarContext | null): CloudSponsoredMessage[] {
   if (!withText || !sidebar) return [];
@@ -159,6 +175,8 @@ type SidebarCardState = {
   sidebar: CloudSponsoredSidebarContext;
   proved: boolean;
   receivedAt: number;
+  /** Asked for once it was owed `SIDEBAR_OWED_TAKES_MS`: takes the place from a chat's own card at once. */
+  takes: boolean;
 };
 
 function SponsoredSidebarCardLive({
@@ -199,7 +217,8 @@ function SponsoredSidebarCardLive({
     function poll() {
       timer = null;
       if (!live) return;
-      if (!placeFreeRef.current) return later(SIDEBAR_FALLBACK_MS);
+      // A notice, an agent's pick or another yielding card holds the place: never replaced, so wait.
+      if (!placeFreeRef.current && sponsoredPlaceReplaceableIn(0) == null) return later(SIDEBAR_FALLBACK_MS);
       const since = Date.now() - sidebarLastAskedAt;
       if (since < SIDEBAR_FLOOR_MS) return later(SIDEBAR_FLOOR_MS - since);
       const waitFor = sidebarNextAt - Date.now();
@@ -215,7 +234,9 @@ function SponsoredSidebarCardLive({
       send(false, null);
     }
 
-    function send(withText: boolean, pendingSidebar: CloudSponsoredSidebarContext | null) {
+    const mayTake = (takes: boolean) => placeFreeRef.current || sponsoredPlaceFreeNow(slotId, sidebarHold(takes));
+
+    function send(withText: boolean, pendingSidebar: CloudSponsoredSidebarContext | null, takes = false) {
       const generation = cloudAccountGeneration();
       const active = getActiveSponsoredChatContext();
       const messages = sidebarMessages(withText, pendingSidebar);
@@ -238,12 +259,19 @@ function SponsoredSidebarCardLive({
           if (!live || cloudAccountGeneration() !== generation) return;
           if (!answer) return later(SIDEBAR_FALLBACK_MS);
           if (answer.reason === "needs_text" && answer.sidebar) {
-            if (withText || !placeFreeRef.current) return later(SIDEBAR_FALLBACK_MS);
-            return send(true, answer.sidebar);
+            if (withText) return later(SIDEBAR_FALLBACK_MS);
+            if (sidebarOwedSince == null) sidebarOwedSince = Date.now();
+            const owedLong = Date.now() - sidebarOwedSince >= SIDEBAR_OWED_TAKES_MS;
+            // Text goes (and the server counts the card) only once the card can be shown: the place is free, or the
+            // open chat's own card was on screen long enough to give way. Otherwise ask again when it will have been.
+            if (mayTake(owedLong)) return send(true, answer.sidebar, owedLong);
+            const inMs = sponsoredPlaceReplaceableIn(SIDEBAR_REPLACES_AFTER_MS);
+            return later(inMs == null ? SIDEBAR_FALLBACK_MS : Math.min(SIDEBAR_FALLBACK_MS, inMs + 1_000));
           }
+          sidebarOwedSince = null;
           const { ad, key, sidebar } = answer;
           const got = ad && key && sidebar && isGravityUrl(ad.clickUrl)
-            ? { key, ad, sidebar, proved: answer.proved === true, receivedAt: Date.now() }
+            ? { key, ad, sidebar, proved: answer.proved === true, receivedAt: Date.now(), takes }
             : null;
           if (got) setCard(got);
           const stop = answer.reason != null && SIDEBAR_STOPS.has(answer.reason);
@@ -260,7 +288,7 @@ function SponsoredSidebarCardLive({
       if (timer != null) window.clearTimeout(timer);
       cancelInput?.();
     };
-  }, [docVisible, activeMs]);
+  }, [docVisible, activeMs, slotId]);
 
   // Clear card once its window passes.
   const receivedAt = card?.receivedAt ?? null;
@@ -276,15 +304,43 @@ function SponsoredSidebarCardLive({
   const hiddenKey = card ? `${card.sidebar.chatId}:${card.key}` : null;
   const showing = card !== null && docVisible && hiddenKey !== null && !hiddenSponsoredKeys.has(hiddenKey);
 
-  // Strictly yielding: any main-pane card immediately takes the window's one place.
+  // Yielding: any main-pane card takes the window's one place from it. A new card (one never held yet) may itself take
+  // the place from the open chat's own reply or timed card once that was on screen a while; once held, it only ever
+  // yields, so a chat card that takes the place back is never fought for (its renewal was already counted).
+  const heldKeyRef = useRef<string | null>(null);
+  const [tookOverKey, setTookOverKey] = useState<string | null>(null);
+  const [replaceTick, setReplaceTick] = useState(0);
   useEffect(() => {
-    if (!showing) {
+    if (!showing || !card) {
       releaseSponsoredPlace(slotId);
       return;
     }
-    holdSponsoredPlace(slotId, { yields: true });
-  }, [showing, slotId, holder]);
+    const fresh = heldKeyRef.current !== card.key;
+    const hold = fresh ? sidebarHold(card.takes) : { yields: true };
+    const replacing = holder !== null && holder !== slotId;
+    if (holdSponsoredPlace(slotId, hold)) {
+      if (fresh) {
+        heldKeyRef.current = card.key;
+        if (replacing) setTookOverKey(card.key);
+      }
+      return;
+    }
+    if (!fresh) return;
+    const inMs = sponsoredPlaceReplaceableIn(sidebarHold(card.takes).replacesAfterMs);
+    if (inMs == null) return;
+    const timer = window.setTimeout(() => setReplaceTick((tick) => tick + 1), inMs + 50);
+    return () => window.clearTimeout(timer);
+  }, [showing, card, slotId, holder, replaceTick]);
   useEffect(() => () => releaseSponsoredPlace(slotId), [slotId]);
+  // A card that took the place from the chat's own card ends after a while, and that card shows again.
+  useEffect(() => {
+    if (tookOverKey == null) return;
+    const timer = window.setTimeout(() => {
+      setTookOverKey(null);
+      setCard((current) => (current?.key === tookOverKey ? null : current));
+    }, SIDEBAR_TAKEOVER_SHOW_MS);
+    return () => window.clearTimeout(timer);
+  }, [tookOverKey]);
 
   const holds = holder === slotId;
   const cardRef = useRef<HTMLElement | null>(null);

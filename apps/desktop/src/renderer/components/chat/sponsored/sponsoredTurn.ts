@@ -11,6 +11,8 @@ export const SPONSORED_STOPPED_MIN_MS = 2 * 60_000;
 export type SponsoredTurn = {
   turnId: string;
   finishedAt: number;
+  /** When the turn began (its request, or its start), 0 when unreadable: a Cloud iPhone that ended before it backs no card. */
+  startedAt: number;
   /** The person's request and the agent's reply, the only text an ad request sends. */
   messages: CloudSponsoredMessage[];
   /** True when the turn ended stopped or failed after running at least `SPONSORED_STOPPED_MIN_MS`. */
@@ -239,6 +241,7 @@ export function lastFinishedTurn(
   return {
     turnId,
     finishedAt: Number.isFinite(finishedAt) ? finishedAt : 0,
+    startedAt: Number.isFinite(startedAt) ? startedAt : 0,
     messages: answer
       ? [{ role: "user", content: asked }, { role: "assistant", content: answer }]
       : [{ role: "user", content: asked }],

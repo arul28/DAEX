@@ -175,6 +175,8 @@ export function prefetchTurnAd(input: {
   format: CloudSponsoredFormat;
   messages: CloudSponsoredMessage[];
   stopped?: boolean;
+  /** When the turn began (ms): a Cloud iPhone that ended before it backs no card. */
+  turnStartedAt?: number;
 }): Promise<CloudSponsoredAd | null> {
   const turnKey = `${input.chatId}:${input.turnId}`;
   if (getReadyAd(turnKey, input.format) || warmedTurns.has(turnKey)) return Promise.resolve(null);
@@ -186,6 +188,7 @@ export function prefetchTurnAd(input: {
   const promise = askAd({
     instanceId: input.instanceId,
     ...(input.phoneId ? { phoneId: input.phoneId } : {}),
+    ...(input.phoneId && input.turnStartedAt ? { turnStartedAt: input.turnStartedAt } : {}),
     chatId: input.chatId,
     turnId: input.turnId,
     phase: "prefetch",

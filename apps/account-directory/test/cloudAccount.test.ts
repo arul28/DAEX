@@ -13079,11 +13079,17 @@ describe("Pricing v3's ad price", () => {
       harness.insert("cloud_phone_chats", { phone_id: "phone-recent", user_id: OWNER, chat_id: "chat-side-v2", created_at: clock - 9 * 60_000 });
       expect((await ask({ instanceId: null, phoneId: null, chatId: "chat-side-v2", turnId: "t-phone-1" })).ad).toMatchObject({ brand: "Neon" });
       expect((await ask({ instanceId: null, phoneId: "phone-recent", chatId: "chat-unlinked", turnId: "t-phone-2" })).reason).toBe("not_cloud");
+      // The grace is for a turn the phone was live in: one that began after the phone ended has no phone minutes to
+      // discount and gets no card, by the app's word or by the server's own mark from the turn's send.
+      expect((await ask({ instanceId: null, phoneId: null, chatId: "chat-side-v2", turnId: "t-phone-4", turnStartedAt: clock - 4 * 60_000 })).ad).toMatchObject({ brand: "Neon" });
+      expect((await ask({ instanceId: null, phoneId: null, chatId: "chat-side-v2", turnId: "t-phone-5", turnStartedAt: clock - 60_000 })).reason).toBe("not_cloud");
+      harness.insert("cloud_ad_proofs", { user_id: OWNER, chat_id: "chat-side-v2", turn_id: "ask:t-phone-6", kind: "reply", phone_id: null, instance_id: null, at: clock - 60_000, target_at: null });
+      expect((await ask({ instanceId: null, phoneId: "phone-recent", chatId: "chat-side-v2", turnId: "t-phone-6", turnStartedAt: clock - 4 * 60_000 })).reason).toBe("not_cloud");
       clock += 3 * HOUR;
       expect((await ask({ instanceId: null, phoneId: "phone-recent", chatId: "chat-side-v2", turnId: "t-phone-3" })).reason).toBe("not_cloud");
     });
 
-    it("sidebar background cards cover active background compute with one non-backing window proof, cover unread finished cloud chats with zero proofs and without clearing their own reply cards, and enforce the 5-minute gap", async () => {
+    it("sidebar background cards cover active background compute with one non-backing window proof, show nothing once no cloud work runs (an unread finished chat keeps its own reply card), and enforce the 5-minute gap", async () => {
       setting("gravity_routed_cards", "all");
       const sidebar = (body: Row = {}, send = texas) => ask({ phase: "sidebar", instanceId: null, chatId: "sidebar-host", turnId: "sidebar", format: "above_prompt", ...body }, send);
       // Legal invariant: when starts-on notice is still due, sidebar refuses with `notice` and NEVER silently stamps `ad_notice_shown_at`.
@@ -13101,26 +13107,14 @@ describe("Pricing v3's ad price", () => {
       expect(bgCard.key).toMatch(/^sidebar:/);
       // Account 5-minute gap enforced immediately.
       expect((await sidebar({ exceptInstanceId: INSTANCE })).reason).toBe("too_soon");
-      // Step 2: once all active computers are asleep, sidebar covers recent unsettled unread cloud chat WITHOUT writing a proof or marking its reply shown;
-      // settled chats are excluded, and the same unread activity receives at most one sidebar reminder.
+      // Step 2: once all active computers are asleep, nothing runs, so no price is left to renew: no sidebar card, even for a
+      // recent unread finished cloud chat. That chat's own reply card still waits for it.
       clock += 6 * 60_000;
       harness.exec("update cloud_computers set awake_since = null, status = 'sleeping' where user_id = ?", OWNER);
-      harness.exec("update cloud_chat_copies set settled_at = ? where user_id = ?", clock, OWNER);
-      saveChat("chat-settled-1", CHILD);
-      harness.exec("update cloud_chat_copies set updated_at = ?, last_activity_at = ?, settled_at = ? where chat_id = 'chat-settled-1'", clock, clock, clock);
-      expect((await sidebar({ messages: [], exceptChatId: "chat-local" })).reason).toBe("none_owed");
       saveChat("chat-unread-1", CHILD);
       harness.exec("update cloud_chat_copies set updated_at = ?, last_activity_at = ?, settled_at = null where chat_id = 'chat-unread-1'", clock, clock);
-      const unreadCheck = await sidebar({ messages: [], exceptChatId: "chat-local" });
-      expect(unreadCheck).toMatchObject({ ad: null, reason: "needs_text", sidebar: { kind: "unread", chatId: "chat-unread-1" } });
-      const proofsBefore = harness.rows("select turn_id from cloud_ad_proofs where user_id = ?", OWNER).length;
-      const unreadCard = await sidebar({ exceptChatId: "chat-local" });
-      expect(unreadCard).toMatchObject({ ad: { brand: "Neon" }, proved: false, sidebar: { kind: "unread", chatId: "chat-unread-1" } });
-      expect(harness.rows("select turn_id from cloud_ad_proofs where user_id = ?", OWNER)).toHaveLength(proofsBefore);
-      // Same unread chat does not re-trigger another sidebar reminder after the 5-minute gap without new activity.
-      clock += 6 * 60_000;
       expect((await sidebar({ messages: [], exceptChatId: "chat-local" })).reason).toBe("none_owed");
-      // Opening chat-unread-1 later still gets its own reply card (sidebar never marked it shown!).
+      expect((await sidebar({ exceptChatId: "chat-local" })).reason).toBe("none_owed");
       expect((await ask({ instanceId: CHILD, chatId: "chat-unread-1", turnId: "t-unread-reply" })).ad).toMatchObject({ brand: "Neon" });
     });
   });
