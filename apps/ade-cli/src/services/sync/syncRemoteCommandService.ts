@@ -8526,9 +8526,12 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
   const appStoreCheck = { ...appStoreWrite, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
   register("appStoreConnect.getStatus", { viewerAllowed: true }, async () => appStoreConnect().getStatus(), "runtime");
   register("appStoreConnect.connect", appStoreCheck, async (payload) => appStoreConnect().connect(payload), "runtime");
-  register("appStoreConnect.verify", appStoreCheck, async () => appStoreConnect().verify(), "runtime");
+  register("appStoreConnect.verify", appStoreCheck, async (payload) => appStoreConnect().verify(payload), "runtime");
   register("appStoreConnect.disconnect", appStoreWrite, async () => appStoreConnect().disconnect(), "runtime");
   register("appStoreConnect.setWhere", appStoreWrite, async (payload) => appStoreConnect().setWhere({ where: payload.where ?? null }), "runtime");
+  register("appStoreConnect.setDefaultTeam", appStoreWrite, async (payload) => appStoreConnect().setDefaultTeam(payload), "runtime");
+  register("appStoreConnect.removeTeam", appStoreWrite, async (payload) => appStoreConnect().removeTeam(payload), "runtime");
+  register("appStoreConnect.setProjectTeam", appStoreWrite, async (payload) => appStoreConnect().setProjectTeam(payload), "runtime");
   register("jira.listProjects", { viewerAllowed: true, observesAbort: true }, async (payload) =>
     jira().listProjects({ ...(typeof payload.query === "string" ? { query: payload.query } : {}) }));
   register("jira.listIssues", { viewerAllowed: true, observesAbort: true }, async (payload) => {

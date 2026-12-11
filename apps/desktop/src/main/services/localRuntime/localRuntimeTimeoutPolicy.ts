@@ -387,6 +387,10 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   // asks Apple (its own limit is 25 s).
   ["app_store_connect.connect", APP_STORE_CONNECT_CHECK_BUDGET_MS],
   ["app_store_connect.verify", APP_STORE_CONNECT_CHECK_BUDGET_MS],
+  ["app_store_connect.appleIdStart", APP_STORE_CONNECT_CHECK_BUDGET_MS],
+  ["app_store_connect.appleIdSubmitCode", APP_STORE_CONNECT_CHECK_BUDGET_MS],
+  ["app_store_connect.appleIdSelectTeam", APP_STORE_CONNECT_CHECK_BUDGET_MS],
+  ["app_store_connect.appleIdConfirmCreate", APP_STORE_CONNECT_CHECK_BUDGET_MS],
   ["chat.suggestLaneNameFromPrompt", 120_000],
   ["chat.generateAutoLaneIdentity", 120_000],
   // A `needsTools` variable runs a read-only agent task (its own limit is 3 min).

@@ -5922,9 +5922,19 @@ declare global {
       appStoreConnect?: {
         getStatus: () => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
         connect: (args: import("../shared/appStoreConnect").AppStoreConnectConnectArgs) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
-        verify: () => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        verify: (args?: { teamId?: string }) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
         disconnect: () => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
         setWhere: (where: import("../shared/whereScope").WhereScope | null) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        setDefaultTeam: (teamId: string) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        removeTeam: (teamId: string) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        setProjectTeam: (args: { projectKey: string; teamId: string | null }) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        /** Local-only 1-click Apple ID onboarding (absent in remote webclient mode so passwords never leave this computer). */
+        appleIdStart?: (args: import("../shared/appStoreConnect").AppleIdSignInStartArgs) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
+        appleIdStatus?: (sessionId: string) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
+        appleIdSubmitCode?: (args: { sessionId: string; code: string }) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
+        appleIdSelectTeam?: (args: { sessionId: string; publicProviderId: string }) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
+        appleIdConfirmCreate?: (args: { sessionId: string; keyName?: string }) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
+        appleIdCancel?: (sessionId: string) => Promise<{ ok: true }>;
       };
       /** Account-wide Composio Platform app connections, Where/Projects scoping, and 3-tier approvals. */
       composioApps?: {
