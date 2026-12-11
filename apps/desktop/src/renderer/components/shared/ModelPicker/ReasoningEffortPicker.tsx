@@ -113,6 +113,7 @@ export function reasoningChipLabel(
   if (lower === "max") return "Max";
   if (lower === "ultra") return "Ultra";
   if (lower === "ultracode") return "Ultra";
+  if (lower === "persistent") return "∞";
   return capitalizeWord(lower.slice(0, 3));
 }
 
@@ -122,6 +123,7 @@ function tierLabel(tier: string, useCodex56Labels = false): string {
   if (tier === "max") return "Max";
   if (tier === "ultra") return "Ultra";
   if (tier === "ultracode") return "Ultracode";
+  if (tier === "persistent") return "∞ Persistent";
   return capitalizeWord(tier);
 }
 
@@ -132,17 +134,19 @@ export function reasoningEffortTierLabel(tier: string, useCodex56Labels = false)
 
 /** The footer's colour for an effort on a model's tiers, so a chip can match it. */
 export function reasoningEffortToneColor(effort: string | null, tiers: readonly string[]): string {
-  const index = effort ? tiers.indexOf(effort) : -1;
-  return REASONING_TONE_STYLES[reasoningToneKeyForTier(effort, index, tiers.length)].color;
+  const linearTiers = tiers.filter((tier) => tier !== "persistent");
+  const index = effort ? linearTiers.indexOf(effort) : -1;
+  return REASONING_TONE_STYLES[reasoningToneKeyForTier(effort, index, linearTiers.length)].color;
 }
 
 /** The same tone as space-separated RGB, for tinted fills (`rgba(var / a)`). */
 export function reasoningEffortToneRgb(effort: string | null, tiers: readonly string[]): string {
-  const index = effort ? tiers.indexOf(effort) : -1;
-  return REASONING_TONE_STYLES[reasoningToneKeyForTier(effort, index, tiers.length)].rgb;
+  const linearTiers = tiers.filter((tier) => tier !== "persistent");
+  const index = effort ? linearTiers.indexOf(effort) : -1;
+  return REASONING_TONE_STYLES[reasoningToneKeyForTier(effort, index, linearTiers.length)].rgb;
 }
 
-type ReasoningToneKey = "auto" | "low" | "steady" | "smart" | "deep" | "max" | "ultra";
+type ReasoningToneKey = "auto" | "low" | "steady" | "smart" | "deep" | "max" | "ultra" | "persistent";
 
 const REASONING_TONE_STYLES: Record<
   ReasoningToneKey,
@@ -178,6 +182,10 @@ const REASONING_TONE_STYLES: Record<
   ultra: {
     color: "#F5D0FE",
     rgb: "232 121 249",
+  },
+  persistent: {
+    color: "#FCD34D",
+    rgb: "251 191 36",
   },
 };
 
@@ -276,6 +284,7 @@ export function reasoningEffortTrackLabel(tier: string, total: number, fullLabel
 }
 
 function reasoningToneKeyForTier(tier: string | null | undefined, index: number, total: number): ReasoningToneKey {
+  if (tier === "persistent") return "persistent";
   if (tier === "ultra" || tier === "ultracode") return "ultra";
   if (tier === "max") return "max";
   return reasoningToneKeyForIndex(index, total);
@@ -346,6 +355,11 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
       : descriptor?.reasoningTiers ?? [];
     return harnessEffortTiers(harness, source) ?? [];
   }, [harness, reasoningTiers, descriptor?.reasoningTiers]);
+  const hasPersistent = tiers.includes("persistent");
+  const sliderTiers = useMemo(
+    () => (hasPersistent ? tiers.filter((tier) => tier !== "persistent") : tiers),
+    [hasPersistent, tiers],
+  );
   const family = descriptor?.family;
   const useCodex56Labels = usesCodexNamedEffortLabels(descriptor?.providerModelId);
 
@@ -356,13 +370,22 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
     modelDefault: descriptor?.defaultReasoningEffort ?? null,
   }), [descriptor?.defaultReasoningEffort, family, getReasoningForFamily, reasoningEffort, showFamilyDefault, tiers, useFamilyDefaults]);
 
-  const activeIndex = displayedEffort ? tiers.findIndex((tier) => tier === displayedEffort) : -1;
-  // An open chat sends its own saved level as is. When the ladder shown here
-  // does not list it (the machine's catalog is not loaded yet, its computer
-  // is asleep, or the list is partial), say that level rather than "Auto":
-  // the chat did not lose it, and nothing here writes it back.
   const savedEffort = !showFamilyDefault && reasoningEffort?.trim() ? reasoningEffort.trim() : null;
   const savedEffortOffLadder = savedEffort && !tiers.includes(savedEffort) ? savedEffort : null;
+  const isPersistentActive = (savedEffortOffLadder ?? displayedEffort) === "persistent";
+  const lastLinearEffortRef = useRef<{ modelId: string | null | undefined; effort: string } | null>(null);
+  useEffect(() => {
+    if (lastLinearEffortRef.current && lastLinearEffortRef.current.modelId !== modelId) {
+      lastLinearEffortRef.current = null;
+    }
+    if (displayedEffort && displayedEffort !== "persistent" && sliderTiers.includes(displayedEffort)) {
+      lastLinearEffortRef.current = { modelId, effort: displayedEffort };
+    }
+  }, [displayedEffort, modelId, sliderTiers]);
+
+  const activeIndex = displayedEffort && !isPersistentActive
+    ? sliderTiers.findIndex((tier) => tier === displayedEffort)
+    : -1;
   // With no ladder at all, the control shows only while the catalog that
   // would supply one is still missing; a loaded model with no levels has none.
   const ladderUnknown = useMemo(
@@ -370,8 +393,12 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the revision is the catalog's arrival
     [catalogScopeKey, catalogRevision],
   );
-  const meterTiers = tiers.length === 0 && savedEffortOffLadder ? COMMON_EFFORT_LADDER : tiers;
-  const meterIndex = savedEffortOffLadder ? nearestLadderIndex(meterTiers, savedEffortOffLadder) : activeIndex;
+  const meterTiers = sliderTiers.length === 0 && savedEffortOffLadder ? COMMON_EFFORT_LADDER : sliderTiers;
+  const meterIndex = isPersistentActive
+    ? Math.max(0, meterTiers.length - 1)
+    : savedEffortOffLadder
+      ? nearestLadderIndex(meterTiers, savedEffortOffLadder)
+      : activeIndex;
   const previousActiveIndexRef = useRef(activeIndex);
   const effortTransitionDirection = activeIndex > previousActiveIndexRef.current
     ? "up"
@@ -388,18 +415,20 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
         nearestLadderIndex(COMMON_EFFORT_LADDER, savedEffortOffLadder),
         COMMON_EFFORT_LADDER.length,
       )
-      : reasoningToneKeyForTier(displayedEffort, activeIndex, tiers.length)
+      : reasoningToneKeyForTier(displayedEffort, activeIndex, sliderTiers.length)
   ];
   const activeLabel = savedEffortOffLadder
     ? tierLabel(savedEffortOffLadder, useCodex56Labels)
-    : activeIndex >= 0 ? tierLabel(tiers[activeIndex]!, useCodex56Labels) : "Auto";
+    : isPersistentActive
+      ? tierLabel("persistent", useCodex56Labels)
+      : activeIndex >= 0 ? tierLabel(sliderTiers[activeIndex]!, useCodex56Labels) : "Auto";
   const isUltraActive = displayedEffort === "ultra" || displayedEffort === "ultracode";
-  const thumbLeft = segmentOffset(segmentFraction(Math.max(0, activeIndex), tiers.length), tiers.length);
+  const thumbLeft = segmentOffset(segmentFraction(Math.max(0, activeIndex), sliderTiers.length), sliderTiers.length);
 
   const commitEffort = useCallback(
     (tier: string | null) => {
       const next = tier;
-      if (useFamilyDefaults && family) rememberReasoning(family, next);
+      if (useFamilyDefaults && family && next !== "persistent") rememberReasoning(family, next);
       onChange(next);
     },
     [family, onChange, rememberReasoning, useFamilyDefaults],
@@ -413,6 +442,27 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
       commitEffort(tier);
     },
     [commitEffort],
+  );
+
+  const handlePersistentToggle = useCallback(
+    (nextActive: boolean) => {
+      if (nextActive) {
+        commitEffort("persistent");
+        return;
+      }
+      const remembered = lastLinearEffortRef.current;
+      const rememberedLinear = remembered
+        && remembered.modelId === modelId
+        && sliderTiers.includes(remembered.effort)
+        ? remembered.effort
+        : null;
+      const fallback = rememberedLinear
+        ?? (descriptor?.defaultReasoningEffort && sliderTiers.includes(descriptor.defaultReasoningEffort)
+          ? descriptor.defaultReasoningEffort
+          : sliderTiers[0] ?? null);
+      commitEffort(fallback);
+    },
+    [commitEffort, descriptor?.defaultReasoningEffort, modelId, sliderTiers],
   );
 
   const restoreTrackPosition = useCallback(
@@ -453,7 +503,7 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
 
   const handleTrackPointerDown = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
-      if (disabled || tiers.length === 0) return;
+      if (disabled || sliderTiers.length === 0) return;
       const target = event.target as Element | null;
       const startedOnRidge = Boolean(target?.closest?.("[data-reasoning-slider-segment]"));
       if (event.button !== 0 || activePointerGestureRef.current != null) return;
@@ -474,11 +524,11 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
       }
       setIndicatorPosition(
         event.currentTarget,
-        dragFraction(pointerPercent(event.clientX, event.currentTarget.getBoundingClientRect()), tiers.length),
-        tiers.length,
+        dragFraction(pointerPercent(event.clientX, event.currentTarget.getBoundingClientRect()), sliderTiers.length),
+        sliderTiers.length,
       );
     },
-    [disabled, tiers.length],
+    [disabled, sliderTiers.length],
   );
 
   const handleTrackPointerMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
@@ -496,10 +546,10 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
     }
     setIndicatorPosition(
       event.currentTarget,
-      dragFraction(pointerPercent(event.clientX, event.currentTarget.getBoundingClientRect()), tiers.length),
-      tiers.length,
+      dragFraction(pointerPercent(event.clientX, event.currentTarget.getBoundingClientRect()), sliderTiers.length),
+      sliderTiers.length,
     );
-  }, [tiers.length]);
+  }, [sliderTiers.length]);
 
   const handleTrackPointerUp = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
@@ -514,14 +564,14 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
       }
       event.preventDefault();
       const percent = pointerPercent(event.clientX, event.currentTarget.getBoundingClientRect());
-      const nextIndex = segmentIndexAt(percent, tiers.length);
+      const nextIndex = segmentIndexAt(percent, sliderTiers.length);
       event.currentTarget.removeAttribute("data-dragging");
-      setIndicatorPosition(event.currentTarget, segmentFraction(nextIndex, tiers.length), tiers.length);
+      setIndicatorPosition(event.currentTarget, segmentFraction(nextIndex, sliderTiers.length), sliderTiers.length);
       if (gesture.captured) releasePointerCapture(event.currentTarget, event.pointerId);
       if (gesture.startedOnRidge) suppressTrailingTierClick();
-      commitEffort(tiers[nextIndex] ?? null);
+      commitEffort(sliderTiers[nextIndex] ?? null);
     },
-    [commitEffort, releasePointerCapture, restoreTrackPosition, suppressTrailingTierClick, tiers],
+    [commitEffort, releasePointerCapture, restoreTrackPosition, sliderTiers, suppressTrailingTierClick],
   );
 
   const handleTrackPointerCancel = useCallback(
@@ -547,22 +597,22 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
 
   const handleSliderKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLElement>) => {
-      if (disabled || tiers.length === 0) return;
+      if (disabled || sliderTiers.length === 0) return;
       let nextIndex: number | null = null;
       if (event.key === "ArrowRight" || event.key === "ArrowUp") {
-        nextIndex = Math.min(tiers.length - 1, activeIndex < 0 ? 0 : activeIndex + 1);
+        nextIndex = Math.min(sliderTiers.length - 1, activeIndex < 0 ? 0 : activeIndex + 1);
       } else if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
         nextIndex = Math.max(0, activeIndex < 0 ? 0 : activeIndex - 1);
       } else if (event.key === "Home") {
         nextIndex = 0;
       } else if (event.key === "End") {
-        nextIndex = tiers.length - 1;
+        nextIndex = sliderTiers.length - 1;
       }
       if (nextIndex == null) return;
       event.preventDefault();
-      commitEffort(tiers[nextIndex] ?? null);
+      commitEffort(sliderTiers[nextIndex] ?? null);
     },
-    [activeIndex, commitEffort, disabled, tiers],
+    [activeIndex, commitEffort, disabled, sliderTiers],
   );
 
   const usableActions = Boolean(messageActions?.items.some((item) => !item.unavailableReason));
@@ -798,12 +848,10 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
             className={cn(
               "ade-reasoning-effort-content",
               PICKER_BOX_CLASS,
-              tiers.length > 4 || (messageActions?.items.length ?? 0) >= 5 ? "w-[328px]" : "w-[288px]",
+              sliderTiers.length > 4 || (messageActions?.items.length ?? 0) >= 5 ? "w-[328px]" : "w-[288px]",
               isUltraActive && "ade-reasoning-effort-content-ultra",
             )}
             data-reasoning-ultra={isUltraActive ? "true" : undefined}
-            role="radiogroup"
-            aria-label="Reasoning effort"
             style={{
               "--reasoning-fill-rgb": activeTone.rgb,
             } as React.CSSProperties}
@@ -825,61 +873,68 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
                 Faster → Smarter
               </span>
             </div>
-            <div
-              data-reasoning-slider-track
-              className={cn(SLIDER_TRACK_CLASS, "touch-none")}
-              onPointerDown={handleTrackPointerDown}
-              onPointerMove={handleTrackPointerMove}
-              onPointerUp={handleTrackPointerUp}
-              onPointerCancel={handleTrackPointerCancel}
-              onLostPointerCapture={handleTrackLostPointerCapture}
-              onClickCapture={handleTrackClickCapture}
-              role="presentation"
-              style={{
-                "--reasoning-slider-thumb-position": thumbLeft,
-              } as React.CSSProperties}
-            >
+            {sliderTiers.length > 0 ? (
               <div
-                data-reasoning-slider-thumb
+                data-reasoning-slider-track
                 className={cn(
-                  SLIDER_THUMB_CLASS,
-                  activeIndex < 0 && "opacity-0",
+                  SLIDER_TRACK_CLASS,
+                  "touch-none transition-opacity duration-150",
+                  isPersistentActive && "opacity-50 hover:opacity-85",
                 )}
+                onPointerDown={handleTrackPointerDown}
+                onPointerMove={handleTrackPointerMove}
+                onPointerUp={handleTrackPointerUp}
+                onPointerCancel={handleTrackPointerCancel}
+                onLostPointerCapture={handleTrackLostPointerCapture}
+                onClickCapture={handleTrackClickCapture}
+                role="radiogroup"
+                aria-label="Reasoning effort"
                 style={{
-                  left: 3,
-                  transform: "translateX(calc(var(--reasoning-slider-thumb-position) * 100%))",
-                  width: `calc((100% - 6px) / ${tiers.length})`,
-                }}
-                aria-hidden
-              />
-              {tiers.map((tier, index) => {
-                const isActive = displayedEffort === tier;
-                return (
-                  <button
-                    key={tier}
-                    type="button"
-                    role="radio"
-                    aria-checked={isActive}
-                    aria-label={tierLabel(tier, useCodex56Labels)}
-                    tabIndex={isActive || (activeIndex < 0 && index === 0) ? 0 : -1}
-                    data-reasoning-slider-segment
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      handleSelect(tier);
-                    }}
-                    onKeyDown={handleSliderKeyDown}
-                    className={cn(
-                      "relative z-[1] min-w-0 flex-1 cursor-pointer rounded-full px-1 text-center font-sans text-[11px] font-medium leading-none outline-none transition-colors duration-200",
-                      "focus-visible:ring-1 focus-visible:ring-fg/25",
-                      isActive ? "text-fg" : "text-muted-fg/65 hover:text-fg/90",
-                    )}
-                    style={isActive ? { color: toneText(activeTone.color) } : undefined}
-                  >
-                    <span className="block truncate">{reasoningEffortTrackLabel(tier, tiers.length, tierLabel(tier, useCodex56Labels))}</span>
-                  </button>
-                );
-              })}
-            </div>
+                  "--reasoning-slider-thumb-position": thumbLeft,
+                } as React.CSSProperties}
+              >
+                <div
+                  data-reasoning-slider-thumb
+                  className={cn(
+                    SLIDER_THUMB_CLASS,
+                    activeIndex < 0 && "opacity-0",
+                  )}
+                  style={{
+                    left: 3,
+                    transform: "translateX(calc(var(--reasoning-slider-thumb-position) * 100%))",
+                    width: `calc((100% - 6px) / ${sliderTiers.length})`,
+                  }}
+                  aria-hidden
+                />
+                {sliderTiers.map((tier, index) => {
+                  const isActive = displayedEffort === tier;
+                  return (
+                    <button
+                      key={tier}
+                      type="button"
+                      role="radio"
+                      aria-checked={isActive}
+                      aria-label={tierLabel(tier, useCodex56Labels)}
+                      tabIndex={isActive || (activeIndex < 0 && index === 0) ? 0 : -1}
+                      data-reasoning-slider-segment
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        handleSelect(tier);
+                      }}
+                      onKeyDown={handleSliderKeyDown}
+                      className={cn(
+                        "relative z-[1] min-w-0 flex-1 cursor-pointer rounded-full px-1 text-center font-sans text-[11px] font-medium leading-none outline-none transition-colors duration-200",
+                        "focus-visible:ring-1 focus-visible:ring-fg/25",
+                        isActive ? "text-fg" : "text-muted-fg/65 hover:text-fg/90",
+                      )}
+                      style={isActive ? { color: toneText(activeTone.color) } : undefined}
+                    >
+                      <span className="block truncate">{reasoningEffortTrackLabel(tier, sliderTiers.length, tierLabel(tier, useCodex56Labels))}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
             {isUltraActive ? (
               <p
                 className="ade-reasoning-ultra-warning mt-2.5 px-1 font-sans text-[10px] leading-4 text-fuchsia-100/75"
@@ -888,16 +943,33 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
                 Automatically delegates work across multiple agents and can consume task limits faster.
               </p>
             ) : null}
+            {hasPersistent ? (
+              <PickerSwitchRow
+                label="Persistent"
+                leadingGlyph="∞"
+                leadingGlyphColor={isPersistentActive ? toneText(REASONING_TONE_STYLES.persistent.color) : undefined}
+                description="Keep working autonomously on long-running tasks (up to 24h)."
+                tone="persistent"
+                dataAttr="data-reasoning-persistent-switch"
+                active={isPersistentActive}
+                disabled={disabled}
+                onChange={handlePersistentToggle}
+              />
+            ) : null}
             {messageActions?.items.length ? <MessageActionChips actions={messageActions} disabled={disabled} /> : null}
             {daybreak ? (
-              <DaybreakSwitchRow
+              <PickerSwitchRow
+                label="Daybreak"
                 description={daybreak.blocked?.reason === "enrollmentRequired"
                   ? "Your OpenAI account needs to enroll in Daybreak before this chat can use it."
                   : daybreak.blocked?.reason === "unavailableForModel"
                     ? "Daybreak isn't available for this model."
                     : "Broader access for authorized cybersecurity work in this chat."}
-                control={daybreak}
+                tone="daybreak"
+                dataAttr="data-reasoning-daybreak-switch"
+                active={daybreak.active}
                 disabled={disabled || Boolean(daybreak.blocked)}
+                onChange={daybreak.onChange}
               />
             ) : null}
             {daybreak?.blocked?.enrollUrl ? (
@@ -955,35 +1027,58 @@ function PickerPopover({
 }
 
 /**
- * Codex's Daybreak under the effort levels: a chat setting that stacks on any
- * level rather than being one.
+ * Shared switch row shown under the linear effort slider (Codex Persistent mode
+ * and Daybreak).
  */
-function DaybreakSwitchRow({
+function PickerSwitchRow({
+  label,
+  leadingGlyph,
+  leadingGlyphColor,
   description,
-  control,
+  tone,
+  dataAttr,
+  active,
   disabled,
+  onChange,
 }: {
+  label: string;
+  leadingGlyph?: string;
+  leadingGlyphColor?: string;
   description: string;
-  control: { active: boolean; onChange: (active: boolean) => void };
+  tone: "persistent" | "daybreak";
+  dataAttr: "data-reasoning-persistent-switch" | "data-reasoning-daybreak-switch";
+  active: boolean;
   disabled: boolean;
+  onChange: (active: boolean) => void;
 }) {
+  const dataProps = { [dataAttr]: "true" };
   return (
     <>
       <div className="mx-0.5 mt-2.5 h-px bg-fg/[0.06]" />
       <button
         type="button"
         role="switch"
-        aria-checked={control.active}
+        aria-checked={active}
         disabled={disabled}
-        data-reasoning-daybreak-switch="true"
-        onClick={() => control.onChange(!control.active)}
-        className="mt-1.5 flex w-full items-center justify-between gap-3 rounded-lg px-1 py-1.5 text-left outline-none focus-visible:ring-1 focus-visible:ring-fg/25"
+        {...dataProps}
+        onClick={(event) => {
+          event.stopPropagation();
+          onChange(!active);
+        }}
+        className="mt-1.5 flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg px-1 py-1.5 text-left outline-none transition-colors hover:bg-fg/[0.04] focus-visible:ring-1 focus-visible:ring-fg/25 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
       >
         <span className="flex min-w-0 flex-col gap-1">
-          <span className="self-start font-sans text-[12px] font-semibold leading-none text-fg/85">Daybreak</span>
+          <span className="flex items-center gap-1.5 self-start font-sans text-[12px] font-semibold leading-none text-fg/85">
+            {leadingGlyph ? (
+              <span aria-hidden style={leadingGlyphColor ? { color: leadingGlyphColor } : undefined}>
+                {leadingGlyph}
+              </span>
+            ) : null}
+            <span>{label}</span>
+          </span>
           <span className="font-sans text-[10px] leading-4 text-muted-fg/60">{description}</span>
         </span>
-        <span aria-hidden className="ade-picker-switch" data-tone="daybreak" data-on={control.active ? "true" : "false"} />
+        <span aria-hidden className="ade-picker-switch" data-tone={tone} data-on={active ? "true" : "false"} />
       </button>
     </>
   );

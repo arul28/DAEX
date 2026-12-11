@@ -2003,6 +2003,7 @@ struct ModelPickerListRow: View {
   /// The locked row is not offered in this chat: greyed and read as
   /// unavailable, and still tappable so the tap can say why.
   var lockDimmed = false
+  @State private var rememberedLinearEffort: String? = nil
 
   /// Drawn and read as available: neither unavailable nor a dimmed lock.
   private var looksAvailable: Bool {
@@ -2024,6 +2025,19 @@ struct ModelPickerListRow: View {
       guard !tier.isEmpty, seen.insert(tier).inserted else { return nil }
       return tier
     }
+  }
+
+  private var linearSupportedTiers: [String] {
+    supportedTiers.filter { $0 != "persistent" }
+  }
+
+  private var supportsPersistentMode: Bool {
+    supportedTiers.contains("persistent")
+  }
+
+  private var isPersistentActive: Bool {
+    supportsPersistentMode
+      && selectedReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "persistent"
   }
 
   private var showsClaudeLoginAction: Bool {
@@ -2065,9 +2079,15 @@ struct ModelPickerListRow: View {
           if isCopilotAutoRow {
             copilotAutoProfilePills
           } else if !supportedTiers.isEmpty {
-            reasoningPills(tiers: supportedTiers)
+            if !linearSupportedTiers.isEmpty {
+              reasoningPills(tiers: linearSupportedTiers)
+                .opacity(isPersistentActive ? 0.5 : 1)
+            }
             if selectedReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "ultra" {
               ultraReasoningWarning
+            }
+            if supportsPersistentMode {
+              persistentModeToggle
             }
           }
           if supportsCopilotContextToggle {
@@ -2297,6 +2317,7 @@ struct ModelPickerListRow: View {
           let normalized = tier.lowercased()
           let isActiveTier = normalized == normalizedCurrent
           Button {
+            rememberedLinearEffort = normalized
             onSelectReasoning(normalized)
           } label: {
             Text(reasoningLabel(for: tier))
@@ -2397,6 +2418,52 @@ struct ModelPickerListRow: View {
         .accessibilityAddTraits(isActiveTier ? .isSelected : [])
       }
     }
+  }
+
+  private var persistentModeToggle: some View {
+    Toggle(isOn: Binding(
+      get: { isPersistentActive },
+      set: { enabled in
+        if enabled {
+          let current = selectedReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+          if !current.isEmpty, current != "persistent", linearSupportedTiers.contains(current) {
+            rememberedLinearEffort = current
+          }
+          onSelectReasoning("persistent")
+        } else {
+          if let remembered = rememberedLinearEffort, linearSupportedTiers.contains(remembered) {
+            onSelectReasoning(remembered)
+          } else if let fallback = model.defaultReasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                    !fallback.isEmpty,
+                    linearSupportedTiers.contains(fallback) {
+            onSelectReasoning(fallback)
+          } else if let first = linearSupportedTiers.first {
+            onSelectReasoning(first)
+          }
+        }
+      }
+    )) {
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 6) {
+          Image(systemName: "infinity")
+            .font(.caption.weight(.bold))
+            .foregroundStyle(isPersistentActive ? ADEColor.warning : ADEColor.textMuted)
+          Text("Persistent")
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(ADEColor.textPrimary)
+        }
+        Text("Keep working autonomously on long-running tasks (up to 24h).")
+          .font(.caption2)
+          .foregroundStyle(ADEColor.textMuted)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .toggleStyle(.switch)
+    .controlSize(.mini)
+    .tint(ADEColor.warning)
+    .disabled(isBusy || !model.isAvailable)
+    .accessibilityLabel("Persistent mode")
+    .accessibilityHint("Keep working autonomously on long-running tasks, up to 24 hours.")
   }
 
   private var fastModeToggle: some View {

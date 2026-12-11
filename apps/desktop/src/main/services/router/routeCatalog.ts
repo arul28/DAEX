@@ -99,6 +99,7 @@ function aaEffortFor(effort: string | null): string | null {
   switch (effort) {
     case "ultra":
     case "ultracode":
+    case "persistent":
     case "thinking":
       return "max";
     case "minimal":

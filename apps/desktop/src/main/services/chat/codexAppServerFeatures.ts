@@ -1,11 +1,20 @@
 export const CODEX_COMPACTION_STALL_MS = 180_000;
-export const PINNED_CODEX_APP_SERVER_VERSION = "0.172.0";
+export const PINNED_CODEX_APP_SERVER_VERSION = "0.177.1";
 
 export type CodexAppServerVersion = {
   major: number;
   minor: number;
   patch: number;
 };
+
+export function parseCodexServerVersion(userAgent: unknown): CodexAppServerVersion | null {
+  if (typeof userAgent !== "string") return null;
+  const match = /(\d+)\.(\d+)\.(\d+)/.exec(userAgent);
+  if (!match) return null;
+  const [major, minor, patch] = match.slice(1).map(Number);
+  if (![major, minor, patch].every(Number.isSafeInteger)) return null;
+  return { major, minor, patch };
+}
 
 export function codexServerAtLeast(
   version: CodexAppServerVersion | null,
@@ -92,6 +101,24 @@ export function codexServerSupportsThreadSample(version: CodexAppServerVersion |
  */
 export function codexServerSupportsLongThreadSamplePrompt(version: CodexAppServerVersion | null): boolean {
   return codexServerAtLeast(version, 172);
+}
+
+/**
+ * `account/voiceSettings/read` & `account/voiceSettings/write` (0.174+,
+ * openai/codex#63810). That release removed `voice` from `thread/realtime/start`
+ * and moved voice selection to ChatGPT account preferences.
+ */
+export function codexServerSupportsAccountVoiceSettings(version: CodexAppServerVersion | null): boolean {
+  return codexServerAtLeast(version, 174);
+}
+
+/**
+ * `localAudio` turn input blocks (0.177+, introduced alongside GPT-6.3 Astra).
+ * Older servers (and unknown versions) get a path hint instead so a turn is
+ * never rejected with an unknown input type.
+ */
+export function codexServerSupportsLocalAudio(version: CodexAppServerVersion | null): boolean {
+  return codexServerAtLeast(version, 177);
 }
 
 export type { ContextCompactFailReason as CodexCompactionFailReason } from "../../../shared/contextCompaction";

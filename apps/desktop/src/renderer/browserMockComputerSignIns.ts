@@ -196,7 +196,7 @@ function accountOf(provider: "claude" | "codex", email: string, plan: string): P
 
 const SAMPLE_MODELS: Record<string, Array<{ id: string; label: string }>> = {
   claude: [["claude-opus-5-5", "Claude Opus 5.5"], ["claude-sonnet-5-5", "Claude Sonnet 5.5"], ["claude-haiku-5-5", "Claude Haiku 5.5"]].map(([id, label]) => ({ id: id!, label: label! })),
-  codex: [["gpt-6.2-sol", "GPT-6.2 Sol"], ["gpt-6.2-astra", "GPT-6.2 Astra"], ["gpt-6-luna", "GPT-6 Luna"]].map(([id, label]) => ({ id: id!, label: label! })),
+  codex: [["gpt-6.3-astra", "GPT-6.3 Astra"], ["gpt-6.2-sol", "GPT-6.2 Sol"], ["gpt-6.2-astra", "GPT-6.2 Astra"], ["gpt-6-luna", "GPT-6 Luna"]].map(([id, label]) => ({ id: id!, label: label! })),
   cursor: [["gpt-6.2-sol", "GPT-6.2 Sol"], ["composer-3", "Composer 3"]].map(([id, label]) => ({ id: id!, label: label! })),
   copilot: [["gpt-6.2-sol", "GPT-6.2 Sol"], ["claude-sonnet-5-5", "Claude Sonnet 5.5"]].map(([id, label]) => ({ id: id!, label: label! })),
 };
