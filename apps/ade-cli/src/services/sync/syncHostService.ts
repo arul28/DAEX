@@ -889,6 +889,7 @@ const CONCURRENT_READ_FILE_ACTIONS: ReadonlySet<string> = new Set<SyncFileReques
   "refreshGitDecorations",
   "readFile",
   "readFileRange",
+  "readHarnessArtifact",
   "gitBlame",
   "quickOpen",
   "searchText",

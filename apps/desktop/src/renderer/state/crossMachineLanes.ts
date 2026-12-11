@@ -3271,6 +3271,32 @@ const backgroundUnpairedCloudConnects = new Set<string>();
 const declinedUnpairedCloudConnects = new Set<string>();
 /** Exponential backoff for failed background connects to unpaired running cloud lanes. */
 const unpairedCloudConnectRetries = new Map<string, { failures: number; nextAtMs: number }>();
+/** Pending retry timer for failed unpaired cloud lane connects. */
+let unpairedCloudConnectTimer: ReturnType<typeof setTimeout> | null = null;
+/** Bumped on detach/scope reset so late in-flight connect results never repopulate cleared state. */
+let unpairedCloudConnectGen = 0;
+
+function clearUnpairedCloudConnectTimer(): void {
+  if (unpairedCloudConnectTimer != null) {
+    clearTimeout(unpairedCloudConnectTimer);
+    unpairedCloudConnectTimer = null;
+  }
+}
+
+function scheduleUnpairedCloudConnectRetry(): void {
+  clearUnpairedCloudConnectTimer();
+  if (runtime.refCount === 0 || !isDocumentVisible() || unpairedCloudConnectRetries.size === 0) return;
+  let earliestAt = Infinity;
+  for (const entry of unpairedCloudConnectRetries.values()) {
+    if (entry.nextAtMs < earliestAt) earliestAt = entry.nextAtMs;
+  }
+  if (!Number.isFinite(earliestAt)) return;
+  const delayMs = Math.max(250, earliestAt - Date.now());
+  unpairedCloudConnectTimer = setTimeout(() => {
+    unpairedCloudConnectTimer = null;
+    connectUnpairedRunningCloudLanes();
+  }, delayMs);
+}
 
 /**
  * Selects account machine keys of ALREADY-RUNNING cloud lane computers whose
@@ -3329,15 +3355,22 @@ function connectUnpairedRunningCloudLanes(): void {
     const flightKey = machineKey.toLowerCase();
     if (backgroundUnpairedCloudConnects.has(flightKey) || declinedUnpairedCloudConnects.has(flightKey)) continue;
     const retry = unpairedCloudConnectRetries.get(flightKey);
-    if (retry && Date.now() < retry.nextAtMs) continue;
+    if (retry && Date.now() < retry.nextAtMs) {
+      scheduleUnpairedCloudConnectRetry();
+      continue;
+    }
+    const gen = unpairedCloudConnectGen;
     backgroundUnpairedCloudConnects.add(flightKey);
     const failed = () => {
+      if (gen !== unpairedCloudConnectGen) return;
       const failures = (unpairedCloudConnectRetries.get(flightKey)?.failures ?? 0) + 1;
       const waitMs = Math.min(WOKEN_CONNECT_RETRY_MIN_MS * 2 ** (failures - 1), WOKEN_CONNECT_RETRY_MAX_MS);
       unpairedCloudConnectRetries.set(flightKey, { failures, nextAtMs: Date.now() + waitMs });
+      scheduleUnpairedCloudConnectRetry();
     };
     void connect(machineKey, { background: true })
       .then((result) => {
+        if (gen !== unpairedCloudConnectGen) return;
         if (result?.ok) {
           unpairedCloudConnectRetries.delete(flightKey);
         } else if (result?.reason === "declined") {
@@ -3621,6 +3654,8 @@ function resetMachineTracking(): void {
   restingCloud.restWatch = null;
   restingCloud.machineIds.clear();
   wokenConnectRetries.clear();
+  unpairedCloudConnectGen += 1;
+  clearUnpairedCloudConnectTimer();
   unpairedCloudConnectRetries.clear();
   declinedUnpairedCloudConnects.clear();
   runtime.dropsByMachineId.clear();
@@ -4000,6 +4035,8 @@ export function startCrossMachineLaneSync(scope: CrossMachineLaneScope): () => v
 /** Test seam — the sync engine is a module singleton. */
 export function resetCrossMachineLaneSyncForTest(): void {
   detach();
+  unpairedCloudConnectGen += 1;
+  clearUnpairedCloudConnectTimer();
   backgroundUnpairedCloudConnects.clear();
   declinedUnpairedCloudConnects.clear();
   unpairedCloudConnectRetries.clear();

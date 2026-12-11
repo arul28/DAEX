@@ -41,6 +41,7 @@ import { AppleDeviceLoadingCard, type AppleLoadingStage } from "./AppleDeviceLoa
 import { AppleDevicePicker } from "./AppleDevicePicker";
 import { READABLE_TOAST_DURATION_MS, showToast } from "../app/toast/toastStore";
 import { adeCloudCloudComputersNow, adeCloudLaneComputerForMachine } from "../../state/adeCloudLaneIndex";
+import { cloudConnectionMachineKey } from "../../state/cloudSavedChats";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
 import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
@@ -874,12 +875,19 @@ function AppleDevicePaneOnMachine({
       stream.reconnect();
     } else if (action === "wake") {
       const pin = runtimePinRef.current;
-      const machineKey = pin.kind === "remote" ? savedChatsMachineKey(pin.targetId) : null;
-      const instanceId = machineKey
-        ? (adeCloudLaneComputerForMachine({ machineKey })?.instanceId
-          ?? adeCloudCloudComputersNow().find((c) => c.machineKey?.toLowerCase() === machineKey.toLowerCase())?.instanceId
-          ?? null)
-        : null;
+      let instanceId: string | null = null;
+      if (pin.kind === "remote") {
+        const ref = { targetId: pin.targetId, hostname: pin.hostname };
+        instanceId = adeCloudLaneComputerForMachine(ref)?.instanceId ?? null;
+        if (!instanceId) {
+          const hostLower = pin.hostname?.trim().toLowerCase() ?? "";
+          const key = savedChatsMachineKey(pin.targetId) ?? cloudConnectionMachineKey(pin.targetId);
+          instanceId = adeCloudCloudComputersNow().find((c) => (
+            (hostLower !== "" && c.instanceId.toLowerCase() === hostLower)
+            || (key != null && c.machineKey?.toLowerCase() === key.toLowerCase())
+          ))?.instanceId ?? null;
+        }
+      }
       const machineAction = window.ade.cloud?.machineAction;
       if (instanceId && machineAction) {
         void noteCloudPersonStart(instanceId)

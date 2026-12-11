@@ -68,6 +68,10 @@ export async function resolveAllowedHarnessArtifactPath(
   const trimmed = typeof rawPath === "string" ? rawPath.trim() : "";
   if (!trimmed || trimmed.includes("\0")) return null;
 
+  // Reject Windows UNC and device namespace paths (`\\host\share`, `\\?\...`, `\\.\...`, `//host/share`)
+  // BEFORE touching the filesystem so we never trigger SMB/device probes.
+  if (trimmed.startsWith("\\\\") || trimmed.startsWith("//")) return null;
+
   // Reject any explicit `..` segment before touching the filesystem.
   const rawSegments = trimmed.replace(/\\/g, "/").split("/");
   if (rawSegments.some((segment) => segment === "..")) return null;
@@ -83,6 +87,24 @@ export async function resolveAllowedHarnessArtifactPath(
 
   if (!pathImpl.isAbsolute(expanded)) return null;
 
+  const allowlistedRoots: AllowlistedRoot[] = [
+    { root: pathImpl.join(homeDir, ".gemini", "antigravity-cli", "brain"), expectedDepth: 2 },
+    { root: pathImpl.join(homeDir, ".claude", "plans"), expectedDepth: 1 },
+  ];
+
+  // Lexical pre-check BEFORE any `realpath`/`stat` call so paths outside the
+  // allowlisted home subdirectories never touch the filesystem or network.
+  const lexicalCandidate = pathImpl.resolve(expanded);
+  const lexicallyAllowed = allowlistedRoots.some((entry) => {
+    const rel = relativeUnderCanonicalRoot(entry.root, lexicalCandidate, platform);
+    if (!rel) return false;
+    const segments = rel.split(/[\\/]+/).filter((part) => part.length > 0);
+    if (segments.length !== entry.expectedDepth) return false;
+    if (!segments.every((segment) => isSafeHarnessArtifactSegment(segment))) return false;
+    return hasAllowedExtension(segments[segments.length - 1]!);
+  });
+  if (!lexicallyAllowed) return null;
+
   let canonicalTarget: string;
   try {
     canonicalTarget = await fsp.realpath(expanded);
@@ -97,11 +119,6 @@ export async function resolveAllowedHarnessArtifactPath(
     return null;
   }
   if (!stat.isFile()) return null;
-
-  const allowlistedRoots: AllowlistedRoot[] = [
-    { root: pathImpl.join(homeDir, ".gemini", "antigravity-cli", "brain"), expectedDepth: 2 },
-    { root: pathImpl.join(homeDir, ".claude", "plans"), expectedDepth: 1 },
-  ];
 
   for (const entry of allowlistedRoots) {
     let canonicalRoot: string;

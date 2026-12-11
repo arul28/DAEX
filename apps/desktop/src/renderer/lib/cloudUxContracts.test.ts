@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { CloudMachine } from "../../shared/adeCloud";
 import type { RemoteRuntimeConnectionStatus } from "../../shared/types/remoteRuntime";
 import { describeAppleError } from "../components/apple/appleErrors";
+import { inlineCodeWorkspacePath, looksLikeWorkspacePath } from "../components/chat/chatWorkspacePaths";
 import { shouldGateCloudTool } from "../components/terminals/cloudToolGate";
 import type { AdeCloudLaneComputer } from "../state/adeCloudLaneIndex";
 import { selectUnpairedRunningCloudLaneKeys } from "../state/crossMachineLanes";
@@ -120,6 +121,31 @@ describe("Bug B6: deeplink auto-connect for online-but-unconnected cloud machine
     expect(result).toEqual({ kind: "saved-copy", sessionId: "sess-asleep", laneId: "lane-9" });
   });
 
+  it("checks saved-copy for a sleeping cloud machine even when accountMachineKey is explicit", async () => {
+    const connectMachine = vi.fn();
+    const listSavedChats = vi.fn().mockResolvedValue({
+      chats: [{ chatId: "sess-explicit-asleep", machineKey: "mk-asleep", laneId: "lane-11" }],
+    });
+
+    const result = await connectOnlineUnconnectedMachinesForTarget(
+      { sessionId: "sess-explicit-asleep", accountMachineKey: "mk-asleep" },
+      {
+        getConnectionSnapshot: async () => ({ connections: [] } as never),
+        listCloudMachines: async () => ({
+          state: "ok",
+          machines: [{ instanceId: "i2", machineKey: "mk-asleep", state: "stopped" }],
+        } as never),
+        listAccountMachines: async () => ({ state: "ok", machines: [] } as never),
+        listSavedChats,
+        connectMachine,
+      },
+    );
+
+    expect(connectMachine).not.toHaveBeenCalled();
+    expect(listSavedChats).toHaveBeenCalledWith({ machineKey: "mk-asleep", limit: 200 });
+    expect(result).toEqual({ kind: "saved-copy", sessionId: "sess-explicit-asleep", laneId: "lane-11" });
+  });
+
   it("skips connect when the target machine is already connected", async () => {
     const connectMachine = vi.fn();
 
@@ -138,5 +164,20 @@ describe("Bug B6: deeplink auto-connect for online-but-unconnected cloud machine
 
     expect(connectMachine).not.toHaveBeenCalled();
     expect(result).toEqual({ kind: "none" });
+  });
+});
+
+describe("Bug B10: chat link routing accepts ~/ harness artifacts while rejecting other ~/ paths", () => {
+  it("lets allowlisted ~/ harness artifact paths through looksLikeWorkspacePath and inlineCodeWorkspacePath", () => {
+    expect(looksLikeWorkspacePath("~/.claude/plans/plan.md")).toBe(true);
+    expect(inlineCodeWorkspacePath("~/.claude/plans/plan.md")?.path).toBe("~/.claude/plans/plan.md");
+    expect(inlineCodeWorkspacePath("~/.gemini/antigravity-cli/brain/conv-1/plan.md")?.path).toBe(
+      "~/.gemini/antigravity-cli/brain/conv-1/plan.md",
+    );
+
+    // Other ~/ paths stay rejected.
+    expect(looksLikeWorkspacePath("~/.ssh/id_rsa")).toBe(false);
+    expect(inlineCodeWorkspacePath("~/.ssh/id_rsa")).toBeNull();
+    expect(inlineCodeWorkspacePath("~/.gemini/antigravity-cli/brain/conv-1/.system_generated/a.md")).toBeNull();
   });
 });

@@ -78,6 +78,11 @@ describe("harnessArtifactAccess security boundary", () => {
     const traversal = path.join(fakeHome, ".claude", "plans", "..", "..", "outside.md");
     expect(await resolveAllowedHarnessArtifactPath(traversal, { homeDir: fakeHome })).toBeNull();
 
+    // Reject Windows UNC and device namespace paths before any filesystem probe.
+    expect(await resolveAllowedHarnessArtifactPath("\\\\evil-host\\share\\.claude\\plans\\p.md", { homeDir: fakeHome, platform: "win32" })).toBeNull();
+    expect(await resolveAllowedHarnessArtifactPath("//evil-host/share/.claude/plans/p.md", { homeDir: fakeHome })).toBeNull();
+    expect(await resolveAllowedHarnessArtifactPath("\\\\?\\UNC\\evil-host\\share\\p.md", { homeDir: fakeHome, platform: "win32" })).toBeNull();
+
     await expect(readAllowedHarnessArtifact(symlinkInPlans, { homeDir: fakeHome })).rejects.toThrow(/outside allowed/);
   });
 

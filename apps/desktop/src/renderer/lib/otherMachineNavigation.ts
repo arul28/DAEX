@@ -129,10 +129,30 @@ export async function connectOnlineUnconnectedMachinesForTarget(
   };
 
   // 1. Explicit ownership machine key on the link.
-  pushCandidate(target.accountMachineKey);
+  // If it names a sleeping/stopped cloud computer, never push it for a live
+  // connect; check saved chats first so the caller can open the saved copy calmly.
+  const explicitKey = target.accountMachineKey?.trim() || null;
+  const targetSessionId = target.sessionId?.trim() || null;
+  const targetLaneId = target.laneId?.trim() || null;
+  const repoKey = normalizeGitRemoteIdentity(target.repoOrigin ?? null);
+  let savedMatch: { machineKey: string; laneId: string | null } | null = null;
+
+  if (explicitKey) {
+    const explicitCloud = cloudByKey.get(explicitKey.toLowerCase());
+    if (explicitCloud && explicitCloud.state !== "running") {
+      if (targetSessionId) {
+        const savedList = await listSaved({ machineKey: explicitKey, limit: 200 });
+        const row = savedList?.chats?.find((entry) => entry.chatId === targetSessionId) ?? null;
+        if (row) {
+          return { kind: "saved-copy", sessionId: targetSessionId, laneId: row.laneId ?? targetLaneId };
+        }
+      }
+      return { kind: "none" };
+    }
+    pushCandidate(explicitKey);
+  }
 
   // 2. Direct laneId match against already-running cloud lane computers.
-  const targetLaneId = target.laneId?.trim() || null;
   if (targetLaneId) {
     for (const box of cloudByKey.values()) {
       if (box.state === "running" && box.laneId === targetLaneId) {
@@ -142,9 +162,6 @@ export async function connectOnlineUnconnectedMachinesForTarget(
   }
 
   // 3. Zero-wake saved chats lookup for the sessionId (finds exact machineKey even without ownership).
-  const targetSessionId = target.sessionId?.trim() || null;
-  const repoKey = normalizeGitRemoteIdentity(target.repoOrigin ?? null);
-  let savedMatch: { machineKey: string; laneId: string | null } | null = null;
   if (targetSessionId && candidateKeys.length === 0) {
     const savedList = await listSaved({
       ...(repoKey ? { projectKey: repoKey } : {}),
