@@ -158,8 +158,11 @@ test("signed desktop code + media and the brain pass the shipped verifier; patch
   assert.equal(brainResult.ok, true, brainResult.detail);
   assert.deepEqual(
     brainResult.manifest.files.map((file) => file.path).sort(),
-    ["ade-cli-help.txt", "agent-skills/.claude-plugin/plugin.json", "agent-skills/review/SKILL.md", "bootstrap.cjs", "cli-impl.cjs", "docs/triage/crash.md"],
+    ["ade-cli-help.txt", "agent-skills/.claude-plugin/plugin.json", "agent-skills/review/SKILL.md", "bootstrap.cjs", "cli.cjs", "docs/triage/crash.md"],
   );
+  // The permanent Brain stub runs `cli.cjs` from a layer: the CLI, never the stub.
+  assert.equal(brainResult.manifest.entry, "cli.cjs");
+  assert.equal(brainResult.reader.readFile("cli.cjs").toString(), "/* cli */");
 
   // Without the media blob the layer is incomplete; with a stray file it is refused.
   fs.writeFileSync(path.join(desktopDir, "dist/renderer/stray.js"), "evil()");

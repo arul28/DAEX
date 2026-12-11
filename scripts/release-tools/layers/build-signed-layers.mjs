@@ -15,9 +15,11 @@
 //                                directory pass verifyLayerDirectory with no undeclared file.
 //   layer-media-<sha12>.tar.zst  dist/renderer media (images, video, models, fonts,
 //                                scenes/), content-addressed; uploaded to every release.
-//   layer-brain-<id>.tar.zst     the brain as Resources/ade-cli/ lays it out (cli-impl.cjs,
-//                                bootstrap.cjs, adeRpcServer.cjs, the workers), plus
-//                                agent-skills/, ade-cli-help.txt and docs/triage/.
+//   layer-brain-<id>.tar.zst     the brain as Resources/ade-cli/ lays it out (bootstrap.cjs,
+//                                adeRpcServer.cjs, the workers), the CLI as cli.cjs (the
+//                                entry the permanent Brain stub runs; cli-impl.cjs when
+//                                packaged), plus agent-skills/, ade-cli-help.txt and
+//                                docs/triage/.
 //   layer-<c>-<id>.patch-from-<baseId>.zst   zstd dictionary patches from the last
 //                                three betas and the current stable, when their tars
 //                                download (best effort).
@@ -55,7 +57,13 @@ import {
 import { computeShellCompat, shellCompatMatches } from "./shell-compat.mjs";
 
 export const DESKTOP_ENTRY = "dist/main/main.cjs";
-export const BRAIN_ENTRY = "cli-impl.cjs";
+/**
+ * The brain layer's entry. The permanent Brain stub (brainStubEntry.ts) and
+ * activeLayers.ts run `cli.cjs` from a layer, whatever layer.json names, so
+ * the packaged `ade-cli/cli-impl.cjs` is stored under that name.
+ */
+export const BRAIN_ENTRY = "cli.cjs";
+const BRAIN_PACKAGED_ENTRY = "ade-cli/cli-impl.cjs";
 const DESKTOP_DIRS = ["dist/main", "dist/preload", "dist/renderer"];
 /** Shell files under dist/ that a layer never replaces. */
 const DESKTOP_SHELL_FILES = new Set(["dist/main/bootShim.cjs"]);
@@ -138,9 +146,10 @@ export function collectBrainFiles(root = repoRoot) {
     }
     const abs = path.join(desktopDir, entry.from);
     if (!fs.existsSync(abs)) throw new Error(`${entry.from} is missing; build the CLI first.`);
-    files.push({ path: entry.to.slice("ade-cli/".length), packaged: entry.to, bytes: fs.readFileSync(abs) });
+    const layerPath = entry.to === BRAIN_PACKAGED_ENTRY ? BRAIN_ENTRY : entry.to.slice("ade-cli/".length);
+    files.push({ path: layerPath, packaged: entry.to, bytes: fs.readFileSync(abs) });
   }
-  if (!files.some((file) => file.path === BRAIN_ENTRY)) throw new Error("No extraResources entry packages cli-impl.cjs.");
+  if (!files.some((file) => file.packaged === BRAIN_PACKAGED_ENTRY)) throw new Error("No extraResources entry packages cli-impl.cjs.");
   const help = path.join(desktopDir, "resources", "ade-cli-help.txt");
   files.push({ path: "ade-cli-help.txt", packaged: "resources/ade-cli-help.txt", bytes: fs.readFileSync(help) });
   const trees = [
@@ -160,6 +169,7 @@ export function collectBrainFiles(root = repoRoot) {
 
 /** Where a brain layer path lives under packaged Resources/. */
 export function brainPackagedPath(relPath) {
+  if (relPath === BRAIN_ENTRY) return BRAIN_PACKAGED_ENTRY;
   if (relPath === "ade-cli-help.txt") return "resources/ade-cli-help.txt";
   if (relPath.startsWith("agent-skills/") || relPath.startsWith("docs/triage/")) return relPath;
   return `ade-cli/${relPath}`;

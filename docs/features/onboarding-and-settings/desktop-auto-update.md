@@ -458,8 +458,10 @@ work; this section is the wire contract it reads.
   (renderer images, video, 3D models, fonts and `scenes/`; content-addressed
   and uploaded to every release, so a client downloads it once and a pruned
   release never breaks it), `layer-brain-<id>.tar.zst` (the brain as
-  `Resources/ade-cli/` lays it out, entry `cli-impl.cjs`, with `agent-skills/`,
-  `ade-cli-help.txt` and `docs/triage/`), zstd patches
+  `Resources/ade-cli/` lays it out, with `agent-skills/`,
+  `ade-cli-help.txt` and `docs/triage/`; the CLI is stored as entry `cli.cjs`,
+  the file the permanent Brain stub runs from a layer, and is
+  `ade-cli/cli-impl.cjs` when packaged), zstd patches
   `layer-<component>-<id>.patch-from-<baseId>.zst` from the last three betas
   and the current stable whose tars download, and `layer-release.json` plus
   `layer-release.json.sig`. The desktop `layer.json` lists every desktop file,
