@@ -187,6 +187,14 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
     setSettle((current) => ({ key, n: (current?.n ?? 0) + 1 }));
   }, []);
 
+  const refreshAvailableModels = useCallback(() => {
+    const target = pinRef.current;
+    void window.ade?.ai?.getStatus?.({}, target).then(
+      (status) => setAvailableModelIds(deriveConfiguredModelIds(status ?? null)),
+      () => undefined,
+    );
+  }, []);
+
   // The chain, the models and the accounts, read once per open from the
   // chat's own machine. Keyed on the pin's key, never the pin object.
   useEffect(() => {
@@ -609,6 +617,7 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
                         }}
                         availableModelIds={availableModelIds}
                         constrainToAvailableModelIds={availableModelIds.length > 0}
+                        onRuntimeCatalogRefreshed={refreshAvailableModels}
                         // A step carries a model, not a preset or a stored key,
                         // so Custom picks and key-bound rows would be dropped.
                         listsHarnessPresets={false}

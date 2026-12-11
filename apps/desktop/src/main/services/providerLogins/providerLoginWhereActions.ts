@@ -26,7 +26,7 @@ import { claudePassVerifiedEmail } from "../claudePass/claudePassUse";
 import { carryRow } from "./providerLoginCarry";
 import { isCodexAccountKey } from "./providerLoginCodexAccounts";
 import type { ProviderOwnSignOut } from "../ai/providerOwnSignOut";
-import { removeLocalLogins } from "./providerLoginApply";
+import { readBackLoginHashes, removeLocalLogins } from "./providerLoginApply";
 import { countProviderLoginInUse, notifyProviderLoginPass, notifyProviderLoginsChanged, restartProviderRuntimesWhenIdle } from "./providerLoginHooks";
 import { PROVIDER_LOGIN_VAULT_KIND, carriedFileBytes, parseProviderLoginKey, readProviderLoginPayload, shortHash, type ProviderLoginMachine } from "./providerLoginPayload";
 import type { ProviderLoginStateFile } from "./providerLoginState";
@@ -37,6 +37,7 @@ const OTHER_NAMES: Partial<Record<ProviderLoginProvider, string>> = {
   claude: "Claude", cursor: "Cursor", copilot: "Copilot", qwen: "Qwen", devin: "Devin", antigravity: "Antigravity", muse: "Muse",
 };
 const nameOf = (provider: ProviderLoginProvider): string => PROVIDER_NAMES[provider] ?? OTHER_NAMES[provider] ?? provider;
+const withArticle = (label: string): string => (/^[aeiou]/i.test(label) ? `an ${label}` : `a ${label}`);
 
 const failed = (message: string): ProviderLoginChange => ({ result: "failed", message });
 
@@ -175,6 +176,39 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
         `${nameOf(provider)} couldn't switch accounts, and ${label ?? "the account it used"} is signed out on this computer now. Sign in again there.`,
       );
     }
+    const localSlot = provider === "pi" ? parsed?.slot ?? null : null;
+    const hasUntrackedLocal = !here() && provider !== "codex" && Boolean(place) && (
+      Boolean(carryRow(provider).osStore?.(s.ctx))
+      || [...(s.localStates.get(provider)?.entries() ?? [])].some(([slotId, local]) => {
+        if (localSlot && slotId.includes(":") && !slotId.endsWith(`:${localSlot}`)) return false;
+        return local.state !== "not_signed_in" && local.state !== "not_checked" && local.state !== "settling" && local.state !== "from_saved_key";
+      })
+      || readBackLoginHashes(provider, localSlot, s.ctx).length > 0
+    );
+    if (hasUntrackedLocal) {
+      if (!args.replace) {
+        return {
+          result: "other_account",
+          otherAccount: null,
+          message: `${nameOf(provider)} on this computer has a local sign-in that isn't in your account, and it holds one account at a time.`,
+        };
+      }
+      const chats = args.evenIfInUse ? 0 : countProviderLoginInUse(provider);
+      if (chats) return inUse(provider, chats);
+      try {
+        const remove = () => removeLocalLogins(provider, localSlot, s.ctx, now());
+        const files = await (deps.renewer?.withLock ? deps.renewer.withLock(remove) : remove()) ?? "kept";
+        if (files === "kept") {
+          return failed(`${STUCK_MESSAGES(nameOf(provider))[provider === "qwen" ? "own_settings" : "in_use"]} Nothing changed.`);
+        }
+        await deps.signOutOfOwnLogin?.(provider);
+      } catch (error) {
+        deps.logger.warn("provider_login.sign_out_failed", { provider, code: (error as NodeJS.ErrnoException)?.code ?? null });
+        return failed(`${nameOf(provider)} couldn't sign out its local login on this computer. Nothing changed.`);
+      }
+      // Refresh local state after clearing the untracked login so apply sees the slot is free.
+      await jobs.pass([provider]);
+    }
     const told = await setWhere(vault, keys, { machine: machine.machineKey, on: true });
     if (told !== "ok") return failed(WHERE_FAILED[told]);
     if (here()) return { result: "done", message: `${nameOf(provider)} is signed in on this computer.` };
@@ -195,7 +229,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     if (wasOff.length) await setWhere(vault, wasOff, { machine: machine.machineKey, on: false });
     if (why === "expired") return { result: "sign_in_there", message: `Your account's copy of this ${nameOf(provider)} login has ended. Sign in on this computer.` };
     return failed(why === "kept_local"
-      ? `This computer has a ${nameOf(provider)} login that isn't in your account. Sign out of it there first. Nothing changed.`
+      ? `This computer has ${withArticle(nameOf(provider))} login that isn't in your account. Sign out of it there first. Nothing changed.`
       : `${BRAND.NAME} couldn't write the ${nameOf(provider)} login on this computer. Nothing changed.`);
   }
 
@@ -209,7 +243,13 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       // The older switch of the same thing, which every app reads.
       const setting = cloudSetting();
       setting.off = on ? setting.off.filter((entry) => !keys.includes(entry)) : [...new Set([...setting.off, ...keys])];
-      if (!on) {
+      if (on) {
+        const parsed = parseProviderLoginKey(key);
+        const place = parsed ? cloudChoiceKey(parsed.provider, parsed.slot) : key;
+        // Pin this account for DAEX Cloud so a background refresh of another
+        // account on another computer cannot silently take DAEX Cloud back.
+        setting.inUse[place] = key;
+      } else {
         for (const [place, picked] of Object.entries(setting.inUse)) if (keys.includes(picked)) delete setting.inUse[place];
       }
       await jobs.saveSetting(setting);

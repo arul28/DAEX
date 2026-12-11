@@ -458,12 +458,26 @@ export function ProviderDetailPage({
   // The other computers have a copy of this computer's sign-in, so they follow a switch here.
   const followers = signsOut && where ? where.accounts.find((account) => account.places.some((entry) => entry.own && entry.computer.id === where.computerId))
     ?.places.flatMap((entry) => (entry.own || entry.computer.kind === "cloud" ? [] : [entry.computer.name])) ?? [] : [];
+  const stripHeading = `${connected ? "Account" : "Sign in"}${namesSignInMachine ? ` on ${signInMachineWords(isThisMachine, machineName)}` : ""}`;
   const signInBody = (
     <>
       {SignInList ? <SignInList ctx={ctx} /> : null}
       {signsOut ? (
         <div className="ade-pv-signin-account">
-          {followers.length ? <span className="ade-pv-signin-note" data-ph-mask="">A switch also changes {followers.length > NAMES_SHOWN ? `${followers.length} other computers` : followers.join(" and ")}</span> : null}
+          {!ownSignInCard ? (
+            <div className="ade-pv-signin-meta">
+              <span className="ade-pv-signin-words" data-ph-mask="">{stripHeading}</span>
+              {followers.length ? (
+                <span className="ade-pv-signin-note" data-ph-mask="">
+                  Switching also updates {followers.length > NAMES_SHOWN ? `${followers.length} other computers` : followers.join(" and ")}
+                </span>
+              ) : null}
+            </div>
+          ) : followers.length ? (
+            <span className="ade-pv-signin-note" data-ph-mask="">
+              Switching also updates {followers.length > NAMES_SHOWN ? `${followers.length} other computers` : followers.join(" and ")}
+            </span>
+          ) : null}
           {AuthActions ? <AuthActions ctx={ctx} /> : null}
           <SignOutHere provider={signsOut} label={descriptor.label} onDone={() => { void refreshStatus({ force: true, silent: true }); askComputers(); }} />
         </div>
@@ -488,9 +502,7 @@ export function ProviderDetailPage({
     </section>
   ) : (
     <section {...signInSection} className="ade-pv-signin ade-pv-signin-strip">
-      <span className="ade-pv-signin-words" data-ph-mask="">
-        {connected ? "Account" : "Sign in"}{namesSignInMachine ? ` on ${signInMachineWords(isThisMachine, machineName)}` : null}
-      </span>
+      {!signsOut ? <span className="ade-pv-signin-words" data-ph-mask="">{stripHeading}</span> : null}
       <div className="ade-pv-signin-body" onClickCapture={() => resendUsedOn.current?.()}>{signInBody}</div>
       {signInUsedOn}
     </section>

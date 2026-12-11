@@ -30,12 +30,14 @@ import {
   isProjectSettingsTab,
   isThisComputerOnlyTab,
   legacyTabAnchor,
+  settingsTabForRoute,
 } from "../settings/settingsManifest";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useAppStore } from "../../state/appStore";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
 import { ProjectSidebarSlot, useHasProjectSidebar } from "./projectSidebar/ProjectSidebarSlot";
+import { lastSettingsRoute, rememberSettingsRoute } from "./projectSidebar/settingsReturnRoute";
 import {
   BOUND_MACHINE_ENTRY_IDS,
   STANDALONE_TAB_IDS,
@@ -171,6 +173,10 @@ export function SettingsPage({
   // it reads this binding through the resolver, refreshed here because this is
   // the surface that re-renders when the binding changes.
   const machineBound = useAppStore((state) => state.projectBinding) != null;
+  const activeRouteKey = useAppStore((state) => {
+    if (state.projectBinding?.key) return state.projectBinding.key;
+    return state.project?.rootPath ? `local:${state.project.rootPath}` : null;
+  });
   // Installed during render because `isSettingAvailable` is consulted mid-render
   // (nav, search, the palette) and an effect would install it a render too late.
   // The effect exists only to take it back down on unmount, and only if it is
@@ -238,7 +244,17 @@ export function SettingsPage({
       ? defaultTab
       : null;
 
-  const [section, setSection] = useState<SettingsTabId>(resolvedTab ?? defaultTab);
+  const isBareSettingsUrl = !location.search && !location.hash;
+  const rememberedRoute = useMemo(() => {
+    if (!isBareSettingsUrl) return null;
+    const saved = lastSettingsRoute(activeRouteKey);
+    if (!saved) return null;
+    const savedTab = settingsTabForRoute(saved);
+    return tabs.some((tab) => tab.id === savedTab) ? saved : null;
+  }, [activeRouteKey, isBareSettingsUrl, tabs]);
+  const rememberedTab = rememberedRoute ? settingsTabForRoute(rememberedRoute) : null;
+
+  const [section, setSection] = useState<SettingsTabId>(resolvedTab ?? rememberedTab ?? defaultTab);
   // The machine the open page is about. Providers and Machines follow
   // `?machine=`; This computer's own pages (General, Appearance, Browser,
   // Apple devices, Advanced) are always This computer, whatever it says.
@@ -248,6 +264,25 @@ export function SettingsPage({
     : selectedMachine;
   const contentRef = useRef<HTMLDivElement | null>(null);
   const openProvider = searchParams.get("provider")?.trim() || providerIdFromHash(location.hash);
+
+  // Opening bare `/settings` restores the last Settings page + sub-page the
+  // person visited, unless a deeplink or caller asked for a specific target.
+  useEffect(() => {
+    if (!active || !isBareSettingsUrl || !rememberedRoute) return;
+    if (rememberedTab && rememberedTab !== section) setSection(rememberedTab);
+    navigate(rememberedRoute, { replace: true });
+  }, [active, isBareSettingsUrl, navigate, rememberedRoute, rememberedTab, section]);
+
+  // Remember every Settings page + sub-page while active so leaving Settings
+  // and returning from anywhere lands on the exact same page.
+  useEffect(() => {
+    if (!active || location.pathname !== "/settings") return;
+    if (isBareSettingsUrl && rememberedRoute) return;
+    const route = isBareSettingsUrl
+      ? `/settings?tab=${encodeURIComponent(section)}`
+      : `${location.pathname}${location.search}${location.hash}`;
+    rememberSettingsRoute(route, activeRouteKey);
+  }, [active, activeRouteKey, isBareSettingsUrl, location.hash, location.pathname, location.search, rememberedRoute, section]);
 
   // Follow ?tab= when it changes underneath us (deeplinks, palette, tours).
   useEffect(() => {

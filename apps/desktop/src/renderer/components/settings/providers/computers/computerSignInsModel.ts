@@ -419,9 +419,13 @@ function askedRow(
     return row([found ? heldSignIn(found, `Copied from ${inSentence(names(found))}`) : unnamed("Copied from your account", null)], null);
   }
   if (state === "os_store") {
+    const here = computerWords(computer);
+    const isThis = computer.kind === "this";
     return row([unnamed(null, provider === "antigravity"
-      ? "Only on this computer. It is copied only when you allow it there."
-      : "Only on this computer: it is in the system keychain.")], null);
+      ? (isThis
+          ? `Only on this computer. Allow ${BRAND.NAME} to copy it below to sync across computers.`
+          : `Only on ${here}. Allow syncing on ${here}, or assign another account to ${here} to replace it.`)
+      : `Only on ${here}.`)], null);
   }
   if (state === "from_saved_key") {
     return row([SAVED_KEY], null);
@@ -504,9 +508,10 @@ function usableVerifiedClaudePasses(account: ProviderLoginStatus | null) {
     !pass.unreadable && pass.state !== "ended" && pass.check === "match" && pass.email?.trim() ? [{ key: pass.key, email: pass.email.trim() }] : []));
 }
 
-export function accountTitle(held: Pick<HeldAccount, "kind" | "name">): string {
+export function accountTitle(held: Pick<HeldAccount, "kind" | "name">, onlyComputer?: SignInComputer | null): string {
   if (held.kind === "github") return held.name ? `GitHub login (${held.name})` : "GitHub login";
-  return held.name ?? "Signed in";
+  if (held.name) return held.name;
+  return onlyComputer ? `Local login on ${computerWords(onlyComputer)}` : "Local login";
 }
 
 /** Each account once, with the computers it is on. */
@@ -541,10 +546,21 @@ export function providerAccounts({
   };
   const accounts = new Map<string, ProviderAccount>();
   const add = (held: HeldAccount, place: AccountPlace | null) => {
-    const id = accountId(held.id, held.kind);
+    // Keep unnamed local-only logins (no vault keys) separate per computer so
+    // two machines signed in locally to different accounts are never merged.
+    const baseId = accountId(held.id, held.kind);
+    const id = !held.name && held.keys.length === 0 && place ? `${baseId}|local:${place.computer.id}` : baseId;
     const known = accounts.get(id);
     if (!known) {
-      accounts.set(id, { id, kind: held.kind, title: accountTitle(held), named: held.name != null, group: held.group, keys: [...held.keys], places: place ? [place] : [] });
+      accounts.set(id, {
+        id,
+        kind: held.kind,
+        title: accountTitle(held, !held.name && held.keys.length === 0 ? place?.computer ?? null : null),
+        named: held.name != null,
+        group: held.group,
+        keys: [...held.keys],
+        places: place ? [place] : [],
+      });
       return;
     }
     if (!known.named && held.name) Object.assign(known, { kind: held.kind, title: accountTitle(held), named: true });

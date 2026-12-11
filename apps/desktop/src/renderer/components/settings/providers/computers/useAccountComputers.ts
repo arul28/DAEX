@@ -68,10 +68,13 @@ export async function answerChange(
       if (!ok) return null;
       more.evenIfInUse = true;
     } else if (answer.result === "other_account" && !more.replace) {
+      const hasNamed = Boolean(answer.otherAccount?.trim());
       const ok = await confirmDialog({
         title: `Switch ${providerLabel} on ${where}?`,
-        message: `It uses ${answer.otherAccount ?? "another account"} now, and ${providerLabel} holds one account at a time. ${Who} takes its place.`,
-        confirmLabel: "Switch account",
+        message: hasNamed
+          ? `It uses ${answer.otherAccount} now, and ${providerLabel} holds one account at a time. ${Who} takes its place.`
+          : `It has a local login that isn't synced to your account, and ${providerLabel} holds one account at a time. ${Who} replaces it.`,
+        confirmLabel: hasNamed ? "Switch account" : "Replace login",
       });
       if (!ok) return null;
       more.replace = true;
@@ -182,7 +185,15 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
         entry.provider === provider
         && entry.loginBroken === true
         && accountOfInstance([account], entry, computer.id) === account);
-      return row(held, place?.how ?? (brokenHere ? "Needs a new sign-in" : "Not signed in"));
+      const rival = !held ? rivalOn(computer) : undefined;
+      const otherStatus = rival
+        ? (rival.named
+            ? `Signed in as ${rival.title}`
+            : rival.kind === "key"
+              ? "Using saved API key"
+              : "Local login · click to replace")
+        : null;
+      return row(held, place?.how ?? (brokenHere ? "Needs a new sign-in" : otherStatus ?? "Not signed in"));
     }
     const away = computer.online ? "Can't be reached now" : "Offline";
     // A pass is chosen in the account, so a computer that is off picks it up when it's back.

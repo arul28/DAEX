@@ -298,7 +298,14 @@ export function cloudPlacePicks<R extends { kind: string; key: string; deleted?:
       continue;
     }
     const newestFirst = [...list].sort((left, right) => (right.meta.renewedAt ?? right.meta.capturedAt) - (left.meta.renewedAt ?? left.meta.capturedAt));
-    const signIn = pickFreshestOfAccount(newestFirst, chosen, {
+    // With no explicit pick, prefer the most recently signed-in account
+    // (`capturedAt`), then take that account's freshest copy — so a passive
+    // background token refresh (`renewedAt`) of an older account cannot steal
+    // DAEX Cloud from a newer sign-in.
+    const defaultPick = chosen === undefined
+      ? [...list].sort((left, right) => right.meta.capturedAt - left.meta.capturedAt || (right.meta.renewedAt ?? 0) - (left.meta.renewedAt ?? 0))[0]?.row.key
+      : undefined;
+    const signIn = pickFreshestOfAccount(newestFirst, chosen ?? defaultPick, {
       key: (entry) => entry.row.key,
       identity: (entry) => accountIdentityOf(entry.provider, entry.meta.account),
     })!;
@@ -580,7 +587,7 @@ export type SyncJobs = {
     captureRan: boolean,
   ): Promise<void>;
   loadApplied(accountUserId: string): Promise<AppliedStateFile>;
-  isAppliedBundle(provider: ProviderLoginProvider, bundle: CarryBundle): boolean;
+  appliedBundleSource(provider: ProviderLoginProvider, bundle: CarryBundle): string | null;
   ownedPlaceFor(provider: ProviderLoginProvider, login: LoginMemo): { place: string; source: string } | null;
   noteOwnedCopy(place: string, memo: LoginMemo, expiresAt: number | null): void;
   /** The account sign-in apply wrote here that capture reads back as `contentHash`, or null. */
@@ -832,8 +839,11 @@ export function createSyncShared(deps: ProviderLoginSyncDeps): SyncShared {
       if (place === "copilot" && chosen === undefined && savedCopilotKey) continue;
       const on = list.filter((signIn) => signIn.onForCloud);
       const newestFirst = [...on].sort((left, right) => (right.renewedAt ?? right.capturedAt ?? "").localeCompare(left.renewedAt ?? left.capturedAt ?? ""));
+      const defaultPick = chosen === undefined
+        ? [...on].sort((left, right) => (right.capturedAt ?? "").localeCompare(left.capturedAt ?? "") || (right.renewedAt ?? "").localeCompare(left.renewedAt ?? ""))[0]?.key
+        : undefined;
       // The same rule as `cloudPlacePicks`: the picked account's freshest copy.
-      const pick = pickFreshestOfAccount(newestFirst, chosen, {
+      const pick = pickFreshestOfAccount(newestFirst, chosen ?? defaultPick, {
         key: (signIn) => signIn.key,
         identity: (signIn) => accountIdentityOf(signIn.provider, signIn.account),
       });

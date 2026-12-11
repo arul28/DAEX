@@ -98,6 +98,7 @@ const ACP_MODEL_PREFIX_BY_CLI: Partial<Record<string, string>> = {
   grok: "xai/",
   copilot: "github-copilot/",
   devin: "devin/",
+  antigravity: "antigravity/",
 };
 
 function hasDynamicLocalModelIdsForProvider(
@@ -206,6 +207,12 @@ export function deriveConfiguredModelIds(
     const dedupedLoaded2 = connection.loadedModelIds?.filter((id) => !opencodeLocalModelIds.has(String(id ?? "").trim()));
     addAvailableModelIdsByPrefix(ids, dedupedLoaded2, `${normalizedProvider}/`);
     addAvailableModelIdsByPrefix(ids, status.availableModelIds, `${normalizedProvider}/`);
+  }
+
+  for (const [cli, prefix] of Object.entries(ACP_MODEL_PREFIX_BY_CLI)) {
+    if (!prefix) continue;
+    const available = (status.availableProviders as Record<string, boolean | undefined> | undefined)?.[cli] === true;
+    if (available) addAvailableModelIdsByPrefix(ids, status.availableModelIds, prefix);
   }
 
   if (includeCursor) {
