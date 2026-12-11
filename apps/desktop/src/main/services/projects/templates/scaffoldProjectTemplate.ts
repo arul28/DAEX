@@ -1,0 +1,74 @@
+import fs from "node:fs";
+import path from "node:path";
+import { expoTemplateFiles } from "./expoTemplate";
+import { markdownHeading, projectTemplateNames } from "./projectTemplateNames";
+import { swiftuiTemplateFiles } from "./swiftuiTemplate";
+import {
+  isProjectTemplateId,
+  type ProjectTemplateFile,
+  type ProjectTemplateId,
+  type ProjectTemplateNames,
+  type ScaffoldProjectTemplateInput,
+  type ScaffoldProjectTemplateResult,
+} from "./types";
+
+const BLANK_GITIGNORE = ["node_modules/", "dist/", "build/", ".DS_Store", ".env", ".env.*", "*.log", ""].join("\n");
+
+function blankTemplateFiles(names: ProjectTemplateNames): ProjectTemplateFile[] {
+  return [
+    { path: "README.md", contents: `# ${markdownHeading(names.displayName)}\n` },
+    { path: ".gitignore", contents: BLANK_GITIGNORE },
+  ];
+}
+
+/** The files a starter writes, relative POSIX paths. Pure; no disk access. */
+export function projectTemplateFiles(template: ProjectTemplateId, names: ProjectTemplateNames): ProjectTemplateFile[] {
+  switch (template) {
+    case "expo":
+      return expoTemplateFiles(names);
+    case "swiftui":
+      return swiftuiTemplateFiles(names);
+    case "blank":
+      return blankTemplateFiles(names);
+  }
+}
+
+function assertRelativeTemplatePath(relativePath: string): void {
+  const parts = relativePath.split("/");
+  if (!relativePath || path.posix.isAbsolute(relativePath) || parts.some((part) => !part || part === "." || part === "..")) {
+    throw new Error(`Starter file path ${JSON.stringify(relativePath)} is not a plain relative path.`);
+  }
+}
+
+/**
+ * Writes a bundled starter into `targetDir`. Offline and fast (no network, no
+ * child process). Never overwrites: each file is created exclusively, and a
+ * path that already exists (a file the person made, a README a clone brought)
+ * is left as it was and reported in `skipped`.
+ */
+export async function scaffoldProjectTemplate(input: ScaffoldProjectTemplateInput): Promise<ScaffoldProjectTemplateResult> {
+  if (!isProjectTemplateId(input.template)) {
+    throw new Error(`Unknown project starter ${JSON.stringify(input.template)}.`);
+  }
+  if (!input.targetDir?.trim()) throw new Error("A project folder is required.");
+  const targetDir = path.resolve(input.targetDir);
+  const names = projectTemplateNames(input.projectName ?? "", input.bundleIdPrefix);
+  const files = projectTemplateFiles(input.template, names);
+
+  await fs.promises.mkdir(targetDir, { recursive: true });
+  const written: string[] = [];
+  const skipped: string[] = [];
+  for (const file of files) {
+    assertRelativeTemplatePath(file.path);
+    const destination = path.join(targetDir, ...file.path.split("/"));
+    await fs.promises.mkdir(path.dirname(destination), { recursive: true });
+    try {
+      await fs.promises.writeFile(destination, file.contents, { encoding: "utf8", flag: "wx" });
+      written.push(file.path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      skipped.push(file.path);
+    }
+  }
+  return { template: input.template, targetDir, names, written, skipped };
+}
