@@ -158,6 +158,8 @@ export type UsageResearchGroup = {
 export type UsageResearchQuota = {
   provider: string;
   windowType: string;
+  /** A split type's own bucket (`UsageWindow.label`), when the provider has one. */
+  bucket?: string;
   accountRef: string | null;
   minPercent: number;
   maxPercent: number;
@@ -170,6 +172,8 @@ export type UsageResearchQuota = {
 export type UsageResearchBurnRate = {
   provider: string;
   windowType: string;
+  /** A split type's own bucket (`UsageWindow.label`), when the provider has one. */
+  bucket?: string;
   accountRef: string | null;
   usdPerPercent: number | null;
   turnsPerPercent: number | null;

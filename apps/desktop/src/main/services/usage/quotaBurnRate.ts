@@ -30,8 +30,12 @@ type WindowSpan = {
 };
 
 /** One quota window of one account: the key both the ledger writer and this estimator group readings by. */
-export function quotaSampleKey(sample: Pick<AdeQuotaSample, "provider" | "accountId" | "windowType">): string {
-  return `${sample.provider}|${sample.accountId}|${sample.windowType}`;
+export function quotaSampleKey(
+  sample: Pick<AdeQuotaSample, "provider" | "accountId" | "windowType" | "bucket">,
+): string {
+  // A split type has one history per bucket; without the bucket Antigravity's
+  // Gemini and Claude/GPT weeklies would read as one window whose fill jumps.
+  return `${sample.provider}|${sample.accountId}|${sample.windowType}|${sample.bucket ?? ""}`;
 }
 
 /** True when two readings name the same window instance (the same reset, give or take the jitter). */
@@ -195,6 +199,7 @@ export function estimateQuotaBurnRates(args: {
       provider: head.provider,
       accountId: head.accountId,
       windowType: head.windowType,
+      ...(head.bucket ? { bucket: head.bucket } : {}),
       usdPerPercent: usdPerPercent != null ? Math.round(usdPerPercent * 10_000) / 10_000 : null,
       turnsPerPercent: observedPercent > 0 ? Math.round((observedTurns / observedPercent) * 100) / 100 : null,
       observedPercent: Math.round(observedPercent * 100) / 100,
@@ -208,5 +213,8 @@ export function estimateQuotaBurnRates(args: {
       confidence: usdPerPercent == null ? "none" : confidenceFor(observedPercent, observedTurns),
     });
   }
-  return rates.sort((a, b) => a.provider.localeCompare(b.provider) || a.accountId.localeCompare(b.accountId) || a.windowType.localeCompare(b.windowType));
+  return rates.sort((a, b) => a.provider.localeCompare(b.provider)
+    || a.accountId.localeCompare(b.accountId)
+    || a.windowType.localeCompare(b.windowType)
+    || (a.bucket ?? "").localeCompare(b.bucket ?? ""));
 }

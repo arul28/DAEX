@@ -921,6 +921,7 @@ export function quotaSamplesFromSnapshot(snapshot: Pick<UsageSnapshot, "windows"
       provider: window.provider,
       accountId: toOptionalString(window.accountId) ?? usageAccountId({ provider: window.provider }),
       windowType: window.windowType,
+      ...(window.label?.trim() ? { bucket: window.label.trim() } : {}),
       percentUsed,
       resetsAt,
     });

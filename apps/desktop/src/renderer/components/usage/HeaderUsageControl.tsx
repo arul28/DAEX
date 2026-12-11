@@ -21,7 +21,7 @@ import {
   usageLeftLevelColor,
 } from "./usageDesign";
 import { providerColor } from "./providerColors";
-import { formatUpdatedAge } from "./usageWindowFormat";
+import { displayPercent, formatUpdatedAge } from "./usageWindowFormat";
 import { useAppStore } from "../../state/appStore";
 import {
   ADE_BROWSER_VIEW_OCCLUSION_END_EVENT,
@@ -48,27 +48,32 @@ function clampPercent(percent: number): number | null {
 /**
  * The window that speaks for a provider's type: the account-wide window when
  * it has one, otherwise the fullest named bucket (Antigravity's Gemini and
- * Claude & GPT weeklies), the one that stops a chat first.
+ * Claude & GPT weeklies), the one that stops a chat first. Fill is read at
+ * `nowMs`: a window whose reset has passed is full again, even though the
+ * last reading still carries its old percentage.
  */
 function windowForType(
   snapshot: UsageSnapshot | null,
   provider: UsageProvider,
   windowType: "five_hour" | "weekly" | "monthly",
+  nowMs: number,
 ): UsageWindow | null {
   if (!snapshot) return null;
   const matching = snapshot.windows.filter((w) => w.provider === provider && w.windowType === windowType);
   if (matching.length === 0) return null;
   return matching.find((w) => !w.label?.trim())
-    ?? matching.reduce((tightest, w) => (w.percentUsed > tightest.percentUsed ? w : tightest));
+    ?? matching.reduce((tightest, w) =>
+      (displayPercent(w, nowMs) > displayPercent(tightest, nowMs) ? w : tightest));
 }
 
 function windowPercentFor(
   snapshot: UsageSnapshot | null,
   provider: UsageProvider,
   windowType: "five_hour" | "weekly" | "monthly",
+  nowMs: number,
 ): number | null {
-  const window = windowForType(snapshot, provider, windowType);
-  return window ? clampPercent(window.percentUsed) : null;
+  const window = windowForType(snapshot, provider, windowType, nowMs);
+  return window ? clampPercent(displayPercent(window, nowMs)) : null;
 }
 
 /**
@@ -81,8 +86,9 @@ function windowGroupFor(
   snapshot: UsageSnapshot | null,
   provider: UsageProvider,
   windowType: "five_hour" | "weekly" | "monthly",
+  nowMs: number,
 ): string | null {
-  const label = windowForType(snapshot, provider, windowType)?.label?.trim();
+  const label = windowForType(snapshot, provider, windowType, nowMs)?.label?.trim();
   if (!label) return null;
   const separator = label.indexOf(" · ");
   return separator >= 0 ? label.slice(separator + 3).trim() || null : label;
@@ -101,17 +107,17 @@ type HeaderUsageWindowSummary = {
   fiveHourGroup: string | null;
 };
 
-function headerUsageFor(snapshot: UsageSnapshot | null, provider: UsageProvider): HeaderUsageWindowSummary {
-  const weeklyPercent = windowPercentFor(snapshot, provider, "weekly");
-  const monthlyPercent = windowPercentFor(snapshot, provider, "monthly");
+function headerUsageFor(snapshot: UsageSnapshot | null, provider: UsageProvider, nowMs = Date.now()): HeaderUsageWindowSummary {
+  const weeklyPercent = windowPercentFor(snapshot, provider, "weekly", nowMs);
+  const monthlyPercent = windowPercentFor(snapshot, provider, "monthly", nowMs);
   const planType = weeklyPercent == null && monthlyPercent != null ? "monthly" : "weekly";
   return {
     loaded: snapshot != null,
-    fiveHourPercent: windowPercentFor(snapshot, provider, "five_hour"),
+    fiveHourPercent: windowPercentFor(snapshot, provider, "five_hour", nowMs),
     planPercent: weeklyPercent ?? monthlyPercent,
     planLabel: planType === "monthly" ? "mo" : "wk",
-    planGroup: windowGroupFor(snapshot, provider, planType),
-    fiveHourGroup: windowGroupFor(snapshot, provider, "five_hour"),
+    planGroup: windowGroupFor(snapshot, provider, planType, nowMs),
+    fiveHourGroup: windowGroupFor(snapshot, provider, "five_hour", nowMs),
   };
 }
 
