@@ -999,7 +999,7 @@ describe("extra provider quota polls", () => {
       metadata: { email: "ada@example.com" },
     }), 1);
     const calls: string[] = [];
-    const fetchImpl = vi.fn(async (url: string) => {
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
       calls.push(String(url));
       if (String(url) === "https://opencode.ai/console/auth/device/token") {
         return new Response(JSON.stringify({ _tag: "Unauthorized" }), {
@@ -1007,6 +1007,7 @@ describe("extra provider quota polls", () => {
           headers: { "content-type": "application/json" },
         });
       }
+      void init;
       return new Response(JSON.stringify({
         usage: { rolling: { percent: 4, resetInSec: 10 }, weekly: { percent: 8 }, monthly: { percent: 12 } },
       }), { status: 200, headers: { "content-type": "application/json" } });
