@@ -66,6 +66,8 @@ export function revylToolchainOf(image: string): { xcode: string; sdk: string } 
 
 /** A Simulator `.app` built elsewhere, registered as a build with no runner (`routeAppUpload`). */
 const APP_ACTIONS = new Set(["build.app_version", "build.app_upload", "build.app_register"]);
+/** New apps an account uploads a UTC day (`cloud_phone_app_uploads`): each stays in Revyl's storage. One found by its contents never counts. */
+export const APP_UPLOADS_PER_DAY = 50;
 /**
  * A build's own steps in the account's workspace, with or without a phone up
  * (`routeRevylBuild`). `build.install` is the phone's (`routeRevylCall`).
@@ -465,7 +467,7 @@ export async function routeRevylBuild(
   if (workspace instanceof Response) return workspace;
   const app = await workspaceApp(env, workspace, now);
   if (app instanceof Response) return app;
-  if (APP_ACTIONS.has(action)) return routeAppUpload(env, workspace, app, action, args);
+  if (APP_ACTIONS.has(action)) return routeAppUpload(env, workspace, app, action, args, now);
 
   if (action === "build.upload_url") {
     const size = Number(args.file_size);
@@ -543,7 +545,23 @@ const APP_DIGEST = /^[0-9a-f]{64}$/;
  * No runner, so no claim (`cloud_phone_builds`) and nothing toward the
  * plan's Revyl limit; still held to a build's checks (`mayBuild`).
  */
-async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: string, action: string, args: Record<string, unknown>): Promise<Response> {
+/**
+ * Claims one of the account's new app uploads for today, in one write (the
+ * account's earlier days go in the same batch): false once the day's
+ * `APP_UPLOADS_PER_DAY` are used.
+ */
+async function claimAppUpload(env: Pick<CloudEnv, "DB">, userId: string, now: number): Promise<boolean> {
+  const day = new Date(now).toISOString().slice(0, 10);
+  const [, claimed] = await env.DB.batch([
+    env.DB.prepare("delete from cloud_phone_app_uploads where user_id = ? and day < ?").bind(userId, day),
+    env.DB.prepare(`insert into cloud_phone_app_uploads (user_id, day, uploads) values (?, ?, 1)
+      on conflict (user_id, day) do update set uploads = uploads + 1 where uploads < ?`).bind(userId, day, APP_UPLOADS_PER_DAY),
+  ]);
+  // A full day's row is left as it is: no row changed.
+  return Number(claimed?.meta?.changes ?? 0) > 0;
+}
+
+async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: string, action: string, args: Record<string, unknown>, now: number): Promise<Response> {
   const digest = stringArg(args.digest);
   if (!digest || !APP_DIGEST.test(digest)) return fail("bad_request", "digest is the app's sha-256.", 400);
   const version = `ade-app-${digest.slice(0, 40)}`;
@@ -563,6 +581,10 @@ async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: strin
   if (action === "build.app_upload") {
     const size = Number(args.file_size);
     if (!Number.isInteger(size) || size <= 0 || size > 2 * 1024 ** 3) return fail("bad_request", "file_size is the archive's size in bytes, up to 2 GB.", 400);
+    if (!(await claimAppUpload(env, workspace.user_id, now))) {
+      logCloud("cloud.phone_revyl_app_upload_limited", { userId: workspace.user_id });
+      return fail("app_upload_limit", `This account has sent ${APP_UPLOADS_PER_DAY} new apps to the cloud iPhone today, its daily limit. An app sent before still installs at once; a new one can go up tomorrow (UTC).`, 429);
+    }
     const answer = await workspaceJson(env, workspace, "POST", `/apps/${encodeURIComponent(app)}/builds/upload-session`, { query: { source: "ade" }, body: { version, file_name: "app.tar.gz" } });
     return passed(answer);
   }

@@ -30,6 +30,8 @@ export const SLOW_CALL_MS = 150_000;
 export const CONNECT_WAIT_MS = 20_000;
 /** Calls that only read, so a gateway error may be tried again. */
 export const SAFE_TO_REPEAT = new Set(["proxy.hierarchy", "proxy.screenshot", "proxy.health", "proxy.device_logs", "proxy.performance_metrics", "build.status", "build.logs", "build.app_version"]);
+/** The server's refusal of a new app past the account's daily uploads (`build.app_upload`). */
+const APP_UPLOAD_LIMIT = "app_upload_limit";
 /** While a build runs with a phone up, the phone is touched this often so its idle stop doesn't come first. */
 const BUILD_KEEP_AWAKE_MS = 60_000;
 /** A build is followed this long: the server's limit for it plus a wait for a runner. Read this often. */
@@ -291,6 +293,8 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     const packed = await app.pack();
     const session = await accountCall(account, "build.app_upload", { digest, file_size: packed.size });
     if (buildsOnPhone(session)) return "phone_builds";
+    // The account's new apps for today are used up: said as it is, never sent through a runner instead.
+    if (session.status === 429 && refusalOf(session).code === APP_UPLOAD_LIMIT) throw refusedError(session);
     if (session.status >= 400) return skipped("upload_url", session);
     const { upload_url: url, upload_id: upload, content_type: type } = parseJson(session) ?? {};
     if (typeof url !== "string" || !url.startsWith("https://") || typeof upload !== "string") return skipped("upload_url");
@@ -332,9 +336,9 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
       nearlyDone();
     });
     // A registration that fails on the way (a dropped connection, a timeout) is a shortcut missed: the runner takes
-    // the app. A switched account is not: nothing more goes up under it.
+    // the app. A switched account, or the day's new apps used up, is not: nothing more goes up.
     const registered = await registerApp(account, app, once).catch((error: unknown) => {
-      if (error instanceof CloudPhoneError && error.code === "no_account") throw error;
+      if (error instanceof CloudPhoneError && (error.code === "no_account" || error.code === APP_UPLOAD_LIMIT)) throw error;
       ctx.logger?.warn?.("cloud_phone.app_register_failed", { error: error instanceof Error ? error.message : String(error) });
       return null;
     });

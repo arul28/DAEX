@@ -7,6 +7,7 @@ import { handleAccountLanesRequest } from "../src/accountLanes/routes";
 import { handleCloudBillingPublicRequest, reportExtraHours } from "../src/cloud/billing";
 import { enforcePhoneAllowance, handleNomacWebhook, runPhoneChecks } from "../src/cloud/phones";
 import { revylSpentMicros } from "../src/cloud/phoneRoute";
+import { APP_UPLOADS_PER_DAY } from "../src/cloud/phoneRevylBuild";
 import { deleteCloudAccount } from "../src/cloud/accountDeletion";
 import { CLOUD_BACKUP_MAX_ACCOUNT_BYTES, CLOUD_BACKUP_MAX_BYTES, CLOUD_BACKUP_MAX_PART_BYTES, CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_CAPSULE_MAX_PART_BYTES, CLOUD_CHAT_MAX_ACCOUNT_BYTES, CLOUD_CHAT_MAX_PART_BYTES, CLOUD_CHAT_MESSAGE_TTL_MS, CLOUD_CHAT_PROOF_MAX_BYTES, CLOUD_CHAT_PROOF_MAX_PER_CHAT, CLOUD_LAUNCH_MAX_DRAFT_BYTES_PER_ACCOUNT, CLOUD_LAUNCH_MAX_FILE_BYTES, CLOUD_LAUNCH_MAX_OPEN_DRAFTS, CLOUD_SESSION_MAX_BYTES, CLOUD_OUTSIDE_AGENT_FREE_MESSAGE, CLOUD_MAC_SHAPE, CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION, CLOUD_FREE_MODELS_TERMS_VERSION, type CloudAccountState, type CloudPhoneState, type CloudCopyRecord, type CloudFreeRecord, type CloudMoveRecord, type CloudIdleHeldKind, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT_KEPT, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER, CLOUD_LAUNCH_ZEN_QUERY, CLOUD_LAUNCH_CLEANUP_DELETE_REASON, CLOUD_COMPUTER_KEPT_CODE, CLOUD_LAUNCH_FAILED_COMPUTER_KEPT, CLOUD_COMPUTER_DELETE_OWED_CODE, CLOUD_LAUNCH_DELETE_OWED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_CODE_REFUSED, CLOUD_SIGN_IN_MAX_CODES, CLOUD_SIGN_IN_TOO_MANY_CODES, CLOUD_LAUNCH_COMPUTER_STOPPED, CLOUD_LAUNCH_OUT_OF_CREDITS, CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT, CLOUD_MAC_START_FAILED_SENTENCES, CLOUD_PR_WAKE_MAX_AGE_MS, type CloudModelCatalog, CLOUD_MAC_DRIVE_SAVING_SENTENCE, CLOUD_MAC_VIEW_NOT_A_MAC_SENTENCE, CLOUD_MAC_VIEW_STARTING_SENTENCE, CLOUD_MAC_VIEW_STOPPED_SENTENCE } from "../src/cloud/contract";
 import { deleteAllAccountChats } from "../src/cloud/chats";
@@ -8273,6 +8274,8 @@ describe("ADE Cloud iPhone", () => {
         return reply(state.start, state.start < 300 ? { build_job_id: BUILD_JOB } : { detail: "no" });
       }
       if (path === `/apps/remote/${BUILD_JOB}/status`) return reply(state.statusCode ?? 200, { status: state.job, duration_ms: state.durationMs ?? null });
+      if (path === `/apps/${BUILD_APP}/builds/upload-session`) return reply(200, { upload_id: BUILD_JOB, upload_url: "https://uploads.example/put", content_type: "application/gzip" });
+      if (path === `/apps/${BUILD_APP}/builds` && method === "GET") return reply(200, { items: [] });
       return reply(404, { detail: "Not Found" });
     });
     return calls;
@@ -8297,6 +8300,25 @@ describe("ADE Cloud iPhone", () => {
     expect(calls.includes("POST /apps/remote/upload-url")).toBe(revyl);
     // No phone was started or kept for it.
     expect(harness.rows("select phone_id from cloud_phones where user_id = ?", OWNER)).toEqual([]);
+  });
+
+  it("new apps sent with no runner are capped per account and UTC day; an app looked up by its contents never counts", async () => {
+    seedPhoneTester("revyl", "on");
+    const calls = revylBuildNetwork({ start: 200, job: "running" });
+    const digest = "a".repeat(64);
+    const upload = () => buildCall("build.app_upload", { digest, file_size: 1000 });
+    for (let sent = 0; sent < APP_UPLOADS_PER_DAY; sent += 1) expect((await upload()).status).toBe(200);
+    const refused = await upload();
+    expect(refused.status).toBe(429);
+    expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("app_upload_limit");
+    expect(calls.filter((call) => call.endsWith("/builds/upload-session"))).toHaveLength(APP_UPLOADS_PER_DAY);
+    // A repeat install's lookup is never refused and writes no count.
+    expect((await buildCall("build.app_version", { digest })).status).toBe(200);
+    expect(harness.rows("select uploads from cloud_phone_app_uploads where user_id = ?", OWNER)).toEqual([{ uploads: APP_UPLOADS_PER_DAY }]);
+    // The next UTC day has its own, and the spent day's row goes.
+    clock += 24 * 60 * 60_000;
+    expect((await upload()).status).toBe(200);
+    expect(harness.rows("select uploads from cloud_phone_app_uploads where user_id = ?", OWNER)).toEqual([{ uploads: 1 }]);
   });
 
   it("one build at a time per account, freed by its end, and its runner time counts in the plan's Revyl limit", async () => {

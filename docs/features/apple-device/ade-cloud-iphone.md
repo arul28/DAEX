@@ -500,7 +500,13 @@ daex apple launch --machine cloud   # one command on the phone
   of one SDK) then installs from any of the account's machines with nothing
   packed or uploaded; a new one goes up once. Before, a runner only handed the
   app back: 170 s for Expo Go's 442 MB. Any step that fails (an older server,
-  a refused upload) falls back to that runner.
+  a refused upload) falls back to that runner, except the daily cap: an
+  account uploads at most 50 new apps a UTC day (`APP_UPLOADS_PER_DAY`,
+  `cloud_phone_app_uploads`, one claim in the same D1 batch that drops its
+  earlier days). Past it the install is refused (429 `app_upload_limit`) and
+  never sent through a runner instead. A lookup of an app sent before adds
+  no D1 work at all. Registered apps are kept, not deleted after install, so
+  a hot app (Expo Go of one SDK) stays a one-call install.
 - `open-url`, `logs [--grep] [--since] [--wait-for] [--crashes]`,
   `test [--scheme] [--only]`.
 - `act "<step>" …` sends steps in the screen's words: `tap "Label"`, `tap #id`,

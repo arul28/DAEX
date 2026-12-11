@@ -776,7 +776,9 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   `build.upload_url|start|status|logs|install` build the brain's packed source
   (an Xcode project or an Expo app, `expo: true`; or a prebuilt `.app`) on
   Revyl's runners into the workspace's app; `build.app_version|app_upload|app_register`
-  register a prebuilt `.app` by its content digest with no runner.
+  register a prebuilt `.app` by its content digest with no runner. A new
+  upload counts against 50 an account a UTC day (`cloud_phone_app_uploads`,
+  429 `app_upload_limit`); a digest lookup never does.
 - The phone draws from the account's credits at one a minute (`credits.ts`):
   the plan's, then earned ones, then any minute while extra credits (the
   extra-hours switch) are on. Each phone is a `cloud_phones` row (label
