@@ -213,6 +213,29 @@ const CODEX_LOCAL_AUDIO_EXTENSION_BY_MIME: Readonly<Record<string, string>> = {
   "audio/webm": ".webm",
 };
 
+function asciiHeader(bytes: Uint8Array, start: number, end: number): string {
+  return String.fromCharCode(...bytes.subarray(start, end));
+}
+
+/** Verify the leading container signature matches the exact Codex audio extension. */
+function bytesMatchCodexAudioExtension(bytes: Uint8Array, extension: string): boolean {
+  if (bytes.length < 12) return false;
+  switch (extension) {
+    case ".wav":
+      return asciiHeader(bytes, 0, 4) === "RIFF" && asciiHeader(bytes, 8, 12) === "WAVE";
+    case ".mp3":
+      return asciiHeader(bytes, 0, 3) === "ID3" || (bytes[0] === 0xFF && (bytes[1]! & 0xE0) === 0xE0);
+    case ".m4a":
+      return asciiHeader(bytes, 4, 8) === "ftyp" && mediaBytesMatchKind(bytes, "audio");
+    case ".ogg":
+      return asciiHeader(bytes, 0, 4) === "OggS";
+    case ".webm":
+      return bytes[0] === 0x1A && bytes[1] === 0x45 && bytes[2] === 0xDF && bytes[3] === 0xA3;
+    default:
+      return false;
+  }
+}
+
 export type CodexAudioSkipReason = "unsupported_model" | "unsupported_format" | "too_large" | "invalid_bytes";
 
 export type CodexAudioAttachmentDecision =
@@ -266,7 +289,7 @@ export async function codexAudioAttachmentDecision(args: {
   if (resolvedLength != null && resolvedLength > MAX_CHAT_ATTACHMENT_BYTES) {
     return codexAudioTooLargeDecision(args.agentPath, media, resolvedLength);
   }
-  if (!bytes || !mediaBytesMatchKind(bytes, "audio")) {
+  if (!bytes || !bytesMatchCodexAudioExtension(bytes, extension)) {
     return {
       inline: false,
       media,

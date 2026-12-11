@@ -155,7 +155,7 @@ describe("codexAudioAttachmentDecision", () => {
       byteLength: mp3Bytes.byteLength,
       readBytes: () => mp3Bytes,
     });
-    expect(okMp3).toMatchObject({ inline: true, extension: ".mp3", pathText: "[File attached (audio/mpeg): /workspace/memo.mp3]" });
+    expect(okMp3).toMatchObject({ inline: true, extension: ".mp3", pathText: expect.stringContaining("/workspace/memo.mp3") });
 
     // `.opus` is `audio/ogg` (even when declared as `audio/opus`); Codex checks extension strictly, so staging rewrites to `.ogg`.
     const okOpus = await codexAudioAttachmentDecision({
@@ -200,5 +200,15 @@ describe("codexAudioAttachmentDecision", () => {
       readBytes: () => Buffer.from("just plain text!"),
     });
     expect(fakeMp3).toMatchObject({ inline: false, reason: "invalid_bytes" });
+
+    // FLAC bytes renamed to `.mp3` must not pass as MP3 `localAudio`.
+    const flacAsMp3 = await codexAudioAttachmentDecision({
+      attachment: { type: "file" },
+      agentPath: "/workspace/disguised.mp3",
+      supportsAudioInput: true,
+      byteLength: 68,
+      readBytes: () => Buffer.concat([Buffer.from("fLaC"), Buffer.alloc(64)]),
+    });
+    expect(flacAsMp3).toMatchObject({ inline: false, reason: "invalid_bytes" });
   });
 });

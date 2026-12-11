@@ -373,12 +373,15 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
   const savedEffort = !showFamilyDefault && reasoningEffort?.trim() ? reasoningEffort.trim() : null;
   const savedEffortOffLadder = savedEffort && !tiers.includes(savedEffort) ? savedEffort : null;
   const isPersistentActive = (savedEffortOffLadder ?? displayedEffort) === "persistent";
-  const lastLinearEffortRef = useRef<string | null>(null);
+  const lastLinearEffortRef = useRef<{ modelId: string | null | undefined; effort: string } | null>(null);
   useEffect(() => {
-    if (displayedEffort && displayedEffort !== "persistent" && sliderTiers.includes(displayedEffort)) {
-      lastLinearEffortRef.current = displayedEffort;
+    if (lastLinearEffortRef.current && lastLinearEffortRef.current.modelId !== modelId) {
+      lastLinearEffortRef.current = null;
     }
-  }, [displayedEffort, sliderTiers]);
+    if (displayedEffort && displayedEffort !== "persistent" && sliderTiers.includes(displayedEffort)) {
+      lastLinearEffortRef.current = { modelId, effort: displayedEffort };
+    }
+  }, [displayedEffort, modelId, sliderTiers]);
 
   const activeIndex = displayedEffort && !isPersistentActive
     ? sliderTiers.findIndex((tier) => tier === displayedEffort)
@@ -447,8 +450,11 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
         commitEffort("persistent");
         return;
       }
-      const rememberedLinear = lastLinearEffortRef.current && sliderTiers.includes(lastLinearEffortRef.current)
-        ? lastLinearEffortRef.current
+      const remembered = lastLinearEffortRef.current;
+      const rememberedLinear = remembered
+        && remembered.modelId === modelId
+        && sliderTiers.includes(remembered.effort)
+        ? remembered.effort
         : null;
       const fallback = rememberedLinear
         ?? (descriptor?.defaultReasoningEffort && sliderTiers.includes(descriptor.defaultReasoningEffort)
@@ -456,7 +462,7 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
           : sliderTiers[0] ?? null);
       commitEffort(fallback);
     },
-    [commitEffort, descriptor?.defaultReasoningEffort, sliderTiers],
+    [commitEffort, descriptor?.defaultReasoningEffort, modelId, sliderTiers],
   );
 
   const restoreTrackPosition = useCallback(

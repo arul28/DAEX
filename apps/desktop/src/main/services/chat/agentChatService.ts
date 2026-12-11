@@ -38963,6 +38963,7 @@ export function createAgentChatService(args: {
         text_elements: []
       });
 
+      const turnModel = managed.session.model;
       input.push(...await buildCodexAttachmentInputItems(resolvedAttachments, {
         supportsAudioInput: codexServerSupportsLocalAudio(runtime.serverVersion)
           && codexModelSupportsAudioInput(managed.session),
@@ -38985,7 +38986,7 @@ export function createAgentChatService(args: {
       result = await runtime.request<{ turn?: { id?: string } }>("turn/start", {
         threadId: managed.session.threadId,
         input,
-        model: managed.session.model,
+        model: turnModel,
         ...(managed.session.reasoningEffort
           ? {
               effort: managed.session.reasoningEffort,
