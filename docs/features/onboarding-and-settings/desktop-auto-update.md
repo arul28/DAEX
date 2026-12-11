@@ -29,8 +29,11 @@ Paths are relative to `apps/desktop/src/` unless they start with `apps/`.
   `apps/desktop/electron.cjs`, `apps/desktop/src/shared/layerSigningKeys.ts`,
   `apps/desktop/src/main/services/shared/layers/` (`layerVerifier.ts`,
   `layerStore.ts`, `bootShim.ts`, `execStub.ts`, `activeLayers.ts`),
-  `apps/ade-cli/src/brainStubEntry.ts`, `apps/ade-cli/src/layerExecEntry.ts`:
-  locked front-door shell (Electron fuses), permanent Brain stub (`cli.cjs` →
+  `apps/ade-cli/src/brainStubEntry.ts`, `apps/ade-cli/src/layerExecEntry.ts`,
+  and the small modules the boot shim imports in place of broad ones
+  (`main/services/startupRecovery/updatePolicyCore.ts`,
+  `main/services/native/macAppBundleInfo.ts`,
+  `main/services/shared/childProcessTree.ts`): locked front-door shell (Electron fuses), permanent Brain stub (`cli.cjs` →
   `cli-impl.cjs`), app-agnostic Ed25519 signed-layer SDK core (production
   Ed25519 SPKI public keys `active-2026-12` + `next-2026-12` baked in with
   `LAYER_BAKED_FLOOR = 0`; dormant/OFF in Wave 2 until Wave 3 CI/Traffic Cop

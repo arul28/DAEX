@@ -358,19 +358,28 @@ test("layer downloads retry network errors and 5xx, fail fast on 404, and report
   const ok = (text) => ({ ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(text).buffer });
   const script = (...steps) => {
     const calls = [];
+    const signals = new Set();
     const fetchImpl = async (url, init) => {
       calls.push(init.headers["user-agent"]);
+      signals.add(init.signal);
       const step = steps[calls.length - 1];
       if (step instanceof Error) throw step;
       return typeof step === "number" ? { ok: false, status: step } : step;
     };
-    return { calls, fetchImpl };
+    return { calls, signals, fetchImpl };
   };
 
   const blip = script(socketError(), 503, ok("tar"));
   assert.equal((await downloadWithRetry("https://cdn.test/a", { ...quiet, fetchImpl: blip.fetchImpl })).toString(), "tar");
   assert.deepEqual(blip.calls, ["daex-release-layers", "daex-release-layers", "daex-release-layers"]);
   assert.deepEqual(waits, [1, 2]);
+  assert.equal(blip.signals.size, 3, "each attempt gets its own timeout");
+
+  // The connection drops while the body streams: the read is inside the retry.
+  const cutBody = { ok: true, status: 200, arrayBuffer: async () => { throw socketError(); } };
+  const interrupted = script(cutBody, ok("tar"));
+  assert.equal((await downloadWithRetry("https://cdn.test/d", { ...quiet, fetchImpl: interrupted.fetchImpl })).toString(), "tar");
+  assert.equal(interrupted.calls.length, 2);
 
   const missing = script(404, ok("never"));
   await assert.rejects(downloadWithRetry("https://cdn.test/b", { ...quiet, fetchImpl: missing.fetchImpl }), /answered HTTP 404/);
