@@ -449,6 +449,8 @@ export type UpdateControlAction =
   | "release_unrevoked"
   | "rollout_halted"
   | "rollout_resumed"
+  | "layer_offer_set"
+  | "layer_offer_cleared"
   | "cloud_returned_to_stable"
   | "cloud_return_held"
   | "cloud_boot_unhealthy"

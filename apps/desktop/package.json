@@ -8,7 +8,7 @@
   "license": "AGPL-3.0-only",
   "scripts": {
     "predev": "node ./scripts/normalize-runtime-binaries.cjs",
-    "prebuild": "node ./scripts/normalize-runtime-binaries.cjs && node ./scripts/bundle-release-notes.mjs && npm run ade:build",
+    "prebuild": "node ./scripts/normalize-runtime-binaries.cjs && (node ./scripts/prebuilt-js.mjs check || (node ./scripts/prebuilt-js.mjs assert-not-prebuilt && node ./scripts/bundle-release-notes.mjs && npm run ade:build))",
     "dev": "node ./scripts/ensure-electron.cjs && node ./scripts/dev.cjs",
     "dev:clean": "node ./scripts/clear-vite-cache.cjs && node ./scripts/normalize-runtime-binaries.cjs && node ./scripts/ensure-electron.cjs && node ./scripts/dev.cjs --force-vite",
     "predev:vite": "node ./scripts/export-browser-mock-ade-snapshot.mjs --optional",
@@ -17,7 +17,7 @@
     "dev:vite:live": "node ./scripts/dev-vite-live.mjs",
     "dev:browser-bridge": "node ./scripts/browser-runtime-bridge.mjs",
     "export:browser-mock-ade": "node ./scripts/export-browser-mock-ade-snapshot.mjs",
-    "build": "tsup && vite build",
+    "build": "node ./scripts/prebuilt-js.mjs check || (node ./scripts/prebuilt-js.mjs assert-not-prebuilt && tsup && vite build)",
     "build:desktop-driver": "node ./scripts/build-mac-desktop-driver.mjs",
     "build:mac-icons": "node ./scripts/build-mac-icons.mjs",
     "check:mac-icons": "node ./scripts/build-mac-icons.mjs --check",
@@ -278,6 +278,7 @@
     ],
     "asarUnpack": [
       "dist/main/packagedRuntimeSmoke.cjs",
+      "dist/shell-compat.json",
       "node_modules/node-pty/**/*",
       "node_modules/@anthropic-ai/claude-agent-sdk/**",
       "node_modules/@openai/codex/**",

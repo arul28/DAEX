@@ -38,6 +38,12 @@ Paths are relative to `apps/desktop/src/` unless they start with `apps/`.
   external fallback payload rescue cache (stored outside the app bundle under
   `~/.ade/rescue/` / `%LOCALAPPDATA%\ADE\rescue\`), unified boot-shim +
   crash-referee ownership, and `effectiveAppVersion()`.
+- `scripts/release-tools/layers/` (`build-signed-layers.mjs`,
+  `shell-compat.mjs`, `compute-real-schema-hash.mjs`, `schema-probe.ts`,
+  `verify-layer-release.mjs`, `layer-lib.mjs`),
+  `apps/desktop/scripts/prebuilt-js.mjs`, `apps/account-directory/src/updates/`
+  (`layerOffer`): the one JS build of a release, its signed layer assets, and
+  ring-only layer offers (see "Signed JS layer releases and ring-only offers").
 - `main/services/uiProtocol/daexUiProtocol.ts`,
   `main/services/uiProtocol/legacyOriginMigration.ts`,
   `shared/originStorageCodec.ts`, `preload/originMigratePreload.ts`,
@@ -400,6 +406,133 @@ Beta is an update track of the normal install, not a separate app: same
   `daex update track [stable|beta]` inspects or updates the track.
 
 Beta builds come from `.github/workflows/beta.yml`.
+
+## Signed JS layer releases and ring-only offers
+
+Every release builds its JS once and publishes it as signed JS layers beside
+the installers. Traffic Cop offers those layers only to a ring the owner
+picks. The client side (download, patch, apply, the two-gear UX) is separate
+work; this section is the wire contract it reads.
+
+- **One JS build** (`release-core.yml` `build-js-layers`, Linux): stamps the
+  version, track and release notes, runs `npm run build` (desktop and brain),
+  injects the Sentry debug IDs once and uploads the source maps once
+  (`sentry-release.mjs upload --dist shared`, then PostHog). The macOS,
+  Windows and Linux jobs download that build and package it as is:
+  `ADE_PREBUILT_JS_BUILD=1` makes `npm run build` run
+  `apps/desktop/scripts/prebuilt-js.mjs check`, which compares every file with
+  `apps/prebuilt-js-manifest.json` and fails the job instead of building again.
+  The artifact also carries the brain's text resources (agent-skills,
+  `ade-cli-help.txt`, `docs/triage`), so a Windows checkout's CRLF copies never
+  reach a package. After packaging, each job runs
+  `scripts/release-tools/layers/verify-layer-release.mjs packaged` against
+  the unpacked app: every desktop layer file must be the same bytes in
+  `app.asar`, every brain layer file the same bytes under `Resources/`.
+- **`shell-compat.json`** (`scripts/release-tools/layers/shell-compat.mjs`),
+  stamped into `apps/desktop/dist/shell-compat.json` and copied into
+  `release-manifest.json` (`shellCompat`) and `layer-release.json`:
+  `schema`, `shellVersion`, `shellNativeHash` (Electron version and ABI, the
+  build config and runtime dependency versions of `apps/desktop/package.json`,
+  every tracked file under `apps/desktop/{native,vendor,build,scripts,resources}`
+  except the brain's text resources, `apps/ade-cli/build`, `electron.cjs`, and
+  the source inputs of the three shell bundles `bootShim.cjs`,
+  `Resources/ade-cli/cli.cjs` and `layer-exec.cjs`), `abiHash` (Electron
+  version, `NODE_MODULE_VERSION`, the version and integrity of the whole
+  production tree of `apps/desktop/package-lock.json`, and every external the
+  brain bundles import, read from `metafile-cjs.json`), `schemaFingerprint`,
+  `dbCompat`, `syncProtocol`, `electronVersion`, `modulesAbi`. A layer applies
+  only when `shellNativeHash`, `abiHash`, `schemaFingerprint`, `dbCompat` and
+  `syncProtocol` equal the installed shell's; any difference is a full update.
+- **`schemaFingerprint`** (`compute-real-schema-hash.mjs`): bundles
+  `schema-probe.ts`, boots a fresh project database with `openKvDb` (every
+  migration, the lane-share and automation schedule DDL, the cr-sqlite CRR
+  tables) and a fresh search index, and hashes the sorted `sqlite_master` DDL
+  and CRR table list together with every DDL string literal in the main,
+  shared and brain source (DDL that only runs inside a service, such as the
+  automation run columns, the sync watermarks and the CTO memory archive).
+  There is no file list to forget.
+- **Assets on the GitHub release** (`build-signed-layers.mjs`):
+  `layer-desktop-<id>.tar.zst` (`dist/main` without `bootShim.cjs`,
+  `dist/preload`, the code of `dist/renderer`, plus `layer.json` and
+  `layer.json.sig`; entry `dist/main/main.cjs`), `layer-media-<sha12>.tar.zst`
+  (renderer images, video, 3D models, fonts and `scenes/`; content-addressed
+  and uploaded to every release, so a client downloads it once and a pruned
+  release never breaks it), `layer-brain-<id>.tar.zst` (the brain as
+  `Resources/ade-cli/` lays it out, with `agent-skills/`,
+  `ade-cli-help.txt` and `docs/triage/`; the CLI is stored as entry `cli.cjs`,
+  the file the permanent Brain stub runs from a layer, and is
+  `ade-cli/cli-impl.cjs` when packaged), zstd patches
+  `layer-<component>-<id>.patch-from-<baseId>.zst` from the last three betas
+  and the current stable whose tars download, and `layer-release.json` plus
+  `layer-release.json.sig`. The desktop `layer.json` lists every desktop file,
+  the media too: the code tar and the media tar extracted into one directory
+  pass `verifyLayerDirectory` with `rejectUndeclaredFiles`.
+- **Format details**: tars are POSIX ustar, sorted, mtime 0, mode 0644, with a
+  PAX `path` record for long paths; archives and patches are zstd from
+  `node:zlib` (no external binary). A patch is the new tar compressed with the
+  base tar as a raw-content dictionary; decode it with
+  `ZSTD_d_windowLogMax` of at least `patches[].windowLog` (at most 30; the
+  applier allows 31). Signatures are detached Ed25519
+  over the raw bytes, base64 text, by the key `keyId` names
+  (`DAEX_LAYER_SIGNING_PRIVATE_KEY_ACTIVE`; CI refuses a key whose public half
+  is not the baked `active` key). `id` is `<seq>-<first 12 hex of the content
+  digest>`.
+- **`seq`**: `((major*1000 + minor)*1000 + patch)*1000 + n`, where `n` is the
+  beta number and 999 for a stable release (`1.2.145-beta.1` is `1002145001`).
+  A signed release reads every earlier signed layer release and stops when one
+  does not verify, has a `seq` that is not the one its version gives, or uses
+  this release's `seq`. So `seq` orders like the versions, whichever is
+  published first.
+  `minShellVersion` is the oldest earlier release whose shell has identical
+  `shellCompat`, else the release itself.
+- **`kind`**: `renderer_only` only when no earlier release with this exact
+  shell (the releases a client can run) differs in desktop main/preload or
+  brain code (`desktop.mainSha256`, `brain.brainSha256`); else
+  `desktop_and_brain`. CI never emits `brain_only`: every release carries a
+  media record, and the applier refuses media without a desktop component.
+- **One index, two views**: `layer-release.json` carries the contract records
+  above (`desktop`, `brain`, `media` with `archiveUrl`, `archiveSha256`,
+  `archiveBytes`, `tarBytes`, `manifestSha256`, `patches[].windowLog`) and the
+  applier's view of the same bytes from the wire contract above (`appId`,
+  `platform: "darwin"`, `components` with only the components `kind` names,
+  media `url`, `sha256`, `size`, `tarSize`). `verify-layer-release.mjs`
+  refuses an index whose two views differ, and
+  `build-signed-layers.test.mjs` stages a CI-built release with the shipped
+  `stageLayerOffer`.
+- **`shell-compat.json` copies**: `asarUnpack` puts `dist/shell-compat.json`
+  in `app.asar.unpacked/dist/` too, for a Brain under plain Node; the packaged
+  check requires both.
+- **Signing**: a real release fails without the key. A `windows_proof` or
+  preview run without it packs unsigned layers, and `release-publish.yml`
+  publishes none. `release-publish.yml` checks the signature and every
+  archive before it attaches the assets, and `verify-desktop-draft.sh` checks
+  them again on the draft, together with the arm64 app's bytes.
+- **Ring-only offers** (`apps/account-directory/migrations/0116_update_ring_layer_offers.sql`,
+  `update_rings.layer_offer_json`, `auto_layer_offer`): the unsigned envelope
+  `{ releaseUrl, signatureUrl, version, tag, seq, shellCompat, kind, updatedAt }`
+  rides on a ring pin. `GET /updates/manifest` (`layerOffer`) and
+  `GET /updates/policy` (`effectiveTargets[track].layerOffer`) return it only
+  when the signed-in account's own non-default ring pin answered. `default`,
+  a fallback to `default`, signed-out callers and the GitHub fallback always
+  get `null`; a halt, a revocation of the pin, or a revocation of the offered
+  layer version suppresses it at once. When the request names what the
+  machine runs (`currentVersion`, `layerId`), a halt answers `503` with
+  `x-daex-update-halted` and a revocation of `currentVersion` answers `410`
+  with `x-daex-update-revoked` and that `version` and `layerId`. The offer
+  envelope also keeps the optional `layerId` and `downloadBytes` hints the
+  owner CLI fills. The electron-updater feed
+  (`/updates/feed/:track/latest-mac.yml`) never changes. Re-pinning or
+  promoting a ring clears the offer, so it never travels to the next ring.
+  Clients always verify the signature and `shellCompat` themselves.
+- **Owner commands**: `rollout-rings.mjs set-layer-offer <track> <ring> <version>
+  [--platform darwin] [--auto]` downloads `layer-release.json` and checks its
+  signature before it offers anything; `clear-layer-offer` removes it.
+  `--auto` marks a pin that `beta.yml`'s `layer-offer` job may move to each new
+  beta (`--only-if-auto`, `founder` only). `GET /updates/admin/pinned-tags`
+  also lists every offered layer version, so `prune.mjs` keeps its release.
+- **Sentry**: both populations of a beta (full install, and layers on an older
+  shell) report release `ade@<version>`, so `beta-gate.mjs` checks both; its
+  note splits launches by the `layer_applied` log attribute.
 
 ## Size and space
 

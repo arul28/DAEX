@@ -28,6 +28,8 @@ __pycache__/
 /apps/ade-cli/dist-static/
 /apps/desktop/release/
 /apps/desktop/dist/
+/apps/prebuilt-js-manifest.json
+/release-layers/
 
 # Release & local
 PRtab

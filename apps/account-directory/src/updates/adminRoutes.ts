@@ -25,6 +25,7 @@ import {
   pinRingReleaseBatch,
   promoteRing,
   removeAccountFromRing,
+  setRingLayerOffer,
   summarizePinnedVersions,
   unpinRingRelease,
   type PinPlatformInput,
@@ -131,6 +132,11 @@ function parsePinPlatformInput(entry: unknown): PinPlatformInput {
   };
 }
 
+/** An omitted platform means every pin of the ring; any other non-string is refused, never widened. */
+function layerOfferPlatformValid(value: unknown): boolean {
+  return value === undefined || value === null || typeof value === "string";
+}
+
 type PostAdminContext = {
   env: UpdatesAdminEnv;
   appId: string;
@@ -191,9 +197,14 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
       ringName,
       targetVersion,
       platforms,
+      layerOffer: body.layerOffer,
       now,
     });
     options.onControlEvent?.(null, { action: "release_pinned", track, ring: ringName }, `${appId}:${track}:${ringName}:${targetVersion}`, now);
+    const offered = pinned.find((row) => row.hasLayerOffer);
+    if (offered) {
+      options.onControlEvent?.(null, { action: "layer_offer_set", track, ring: ringName }, `${appId}:${track}:${ringName}:${offered.layerOfferVersion ?? ""}`, now);
+    }
     return json({ ok: true, pinned });
   },
 
@@ -233,6 +244,62 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
     }
     options.onControlEvent?.(null, { action: "ring_promoted", track, ring: toRing }, `${appId}:${track}:${fromRing}->${toRing}:${result.targetVersion}`, now);
     return json({ ok: true, targetVersion: result.targetVersion, promoted: result.promoted });
+  },
+
+  "set-layer-offer": async ({ env, appId, body, now, options }) => {
+    const track = normalizeTrack(body.track);
+    if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
+    const ringName = normalizeRingName(body.ringName);
+    if (!ringName) return fail("bad_request", "Invalid ringName.", 400);
+    if (body.layerOffer === undefined || body.layerOffer === null) return fail("bad_request", "layerOffer is required.", 400);
+    if (body.auto !== undefined && typeof body.auto !== "boolean") return fail("bad_request", "auto must be a boolean.", 400);
+    if (!layerOfferPlatformValid(body.platform)) return fail("bad_request", "platform must be a string when provided.", 400);
+    const { changed } = await setRingLayerOffer(env.DB, {
+      appId,
+      track,
+      ringName,
+      platform: (body.platform as string | undefined) ?? null,
+      offer: body.layerOffer,
+      auto: body.auto as boolean | undefined,
+      onlyIfAuto: body.onlyIfAuto === true,
+      now,
+    });
+    for (const change of changed) {
+      options.onControlEvent?.(
+        null,
+        { action: "layer_offer_set", track, ring: ringName, platform: change.platform },
+        `${appId}:${track}:${ringName}:${change.platform}:${change.version ?? ""}`,
+        now,
+      );
+    }
+    return json({ ok: true, changed });
+  },
+
+  "clear-layer-offer": async ({ env, appId, body, now, options }) => {
+    const track = normalizeTrack(body.track);
+    if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
+    const ringName = normalizeRingName(body.ringName);
+    if (!ringName) return fail("bad_request", "Invalid ringName.", 400);
+    if (body.auto !== undefined && typeof body.auto !== "boolean") return fail("bad_request", "auto must be a boolean.", 400);
+    if (!layerOfferPlatformValid(body.platform)) return fail("bad_request", "platform must be a string when provided.", 400);
+    const { changed } = await setRingLayerOffer(env.DB, {
+      appId,
+      track,
+      ringName,
+      platform: (body.platform as string | undefined) ?? null,
+      offer: null,
+      auto: body.auto as boolean | undefined,
+      now,
+    });
+    for (const change of changed) {
+      options.onControlEvent?.(
+        null,
+        { action: "layer_offer_cleared", track, ring: ringName, platform: change.platform },
+        `${appId}:${track}:${ringName}:${change.platform}`,
+        now,
+      );
+    }
+    return json({ ok: true, changed });
   },
 
   revoke: async ({ env, appId, body, now, options }) => {

@@ -16,7 +16,7 @@ assets="$(gh release view "v$V" --repo "$REPO" --json assets --jq '.assets[] | "
 has() { echo "$assets" | awk '{print $1}' | grep -qx "$1"; }
 
 gate="$(gh variable get ADE_WINDOWS_PUBLIC_RELEASE_ENABLED --repo "$REPO" 2>/dev/null || echo unset)"
-required="DAEX-$V-arm64.dmg DAEX-$V-arm64.zip DAEX-$V-x64.dmg DAEX-$V-x64.zip latest-mac.yml install.sh SHA256SUMS release-manifest.json"
+required="DAEX-$V-arm64.dmg DAEX-$V-arm64.zip DAEX-$V-x64.dmg DAEX-$V-x64.zip latest-mac.yml install.sh SHA256SUMS release-manifest.json layer-release.json layer-release.json.sig"
 # The runtime is published as daex-<target> and, for released brains, SDKs,
 # cloud images and install scripts that ask for the old name, as ade-<target>
 # (same bytes).
@@ -54,6 +54,35 @@ if [ "$gate" = 1 ]; then
   for r in $(grep -E '^\s*(- )?(url|path):' "$DIR/latest.yml" | awk '{print $NF}' | sort -u); do
     has "$r" || bad "latest.yml references missing $r"
   done
+fi
+
+# The signed JS layers (scripts/release-tools/layers/): layer-release.json is
+# signed by the baked key, every archive matches it, and the arm64 app holds
+# the exact layer bytes in app.asar and Resources/.
+layers="$DIR/layers"
+mkdir -p "$layers"
+if gh release download "v$V" --repo "$REPO" --pattern 'layer-*' --dir "$layers" --clobber; then
+  node scripts/release-tools/layers/verify-layer-release.mjs assets --dir "$layers" | sed 's/^/layers: /' \
+    || bad "the JS layer assets do not verify (see above)"
+  jq -e --arg v "$V" '.version == $v and .tag == ("v" + $v)' "$layers/layer-release.json" >/dev/null \
+    || bad "layer-release.json does not describe v$V"
+  if [ -f "$DIR/release-manifest.json" ]; then
+    jq -e --slurpfile l "$layers/layer-release.json" '.shellCompat.shellNativeHash == $l[0].shellCompat.shellNativeHash and .shellCompat.abiHash == $l[0].shellCompat.abiHash and .shellCompat.schemaFingerprint == $l[0].shellCompat.schemaFingerprint' "$DIR/release-manifest.json" >/dev/null \
+      || bad "release-manifest.json shellCompat differs from layer-release.json"
+  fi
+  app="$DIR/app"
+  if gh release download "v$V" --repo "$REPO" --pattern "DAEX-$V-arm64.zip" --dir "$DIR" --clobber \
+    && unzip -q -o "$DIR/DAEX-$V-arm64.zip" '*/Contents/Resources/app.asar' '*/Contents/Resources/app.asar.unpacked/*' \
+      '*/Contents/Resources/ade-cli/*' '*/Contents/Resources/agent-skills/*' '*/Contents/Resources/docs/*' \
+      '*/Contents/Resources/resources/*' -d "$app"; then
+    resources="$(find "$app" -maxdepth 3 -type d -path '*/Contents/Resources' | head -n 1)"
+    node scripts/release-tools/layers/verify-layer-release.mjs packaged --dir "$layers" --resources "$resources" | sed 's/^/layers: /' \
+      || bad "the arm64 app does not hold the JS layer bytes (see above)"
+  else
+    bad "could not download and unpack DAEX-$V-arm64.zip to compare it with the layers"
+  fi
+else
+  bad "could not download the draft's layer assets"
 fi
 
 echo "gate=$gate windows_assets=$win_count assets=$(echo "$assets" | wc -l | tr -d ' ')"

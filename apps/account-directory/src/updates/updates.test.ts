@@ -488,6 +488,127 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect(await otherApp.text()).toContain("version: 2.0.0");
     expect(await daexApp.text()).toContain("version: 1.2.148");
   });
+
+  it("offers a signed layer only to an explicitly pinned non-default ring, and halts, revocations and default never get one", async () => {
+    const h = makeHarness();
+    const offer = (version: string, seq: number) => ({
+      releaseUrl: `https://github.com/arul28/DAEX/releases/download/v${version}/layer-release.json`,
+      signatureUrl: `https://github.com/arul28/DAEX/releases/download/v${version}/layer-release.json.sig`,
+      version,
+      tag: `v${version}`,
+      seq,
+      shellCompat: { minShellVersion: "1.2.144-beta.5", shellNativeHash: "a".repeat(64), abiHash: "b".repeat(64) },
+      kind: "renderer_only",
+    });
+    const managed = async (userId: string) => (await (await h.authed(userId, "GET", "/updates/manifest?track=beta&platform=darwin")).json()) as {
+      layerOffer: { version: string; seq: number; updatedAt: number } | null;
+      resolvedRing: string;
+    };
+    const policy = async (userId: string) => (await (await h.authed(userId, "GET", "/updates/policy?platform=darwin")).json()) as {
+      effectiveTargets: Record<"stable" | "beta", { layerOffer: { version: string } | null }>;
+    };
+    await h.admin("POST", "/updates/admin/assign-account", { userId: FOUNDER, ringName: "founder" });
+    await h.admin("POST", "/updates/admin/assign-account", { userId: FRIEND, ringName: "friends" });
+    const shellPin = (ringName: string) => h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta",
+      ringName,
+      targetVersion: "1.2.144-beta.5",
+      platform: "darwin",
+      manifestYml: "version: 1.2.144-beta.5\npath: https://github.com/arul28/DAEX/releases/download/v1.2.144-beta.5/DAEX.zip\n",
+    });
+    expect((await shellPin("founder")).status).toBe(200);
+    expect((await shellPin("default")).status).toBe(200);
+
+    // default never gets a layer offer, through either admin route; a ring with no pin is refused too.
+    expect((await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "default", platform: "darwin", layerOffer: offer("1.2.145-beta.1", 1002145001),
+    })).status).toBe(400);
+    expect((await h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta", ringName: "default", targetVersion: "1.2.144-beta.5", platform: "darwin",
+      manifestYml: "version: 1.2.144-beta.5\n", layerOffer: offer("1.2.145-beta.1", 1002145001),
+    })).status).toBe(400);
+    expect((await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "friends", platform: "darwin", layerOffer: offer("1.2.145-beta.1", 1002145001),
+    })).status).toBe(400);
+    expect((await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "founder", platform: "darwin", layerOffer: { ...offer("1.2.145-beta.1", 1002145001), releaseUrl: "http://x" },
+    })).status).toBe(400);
+
+    const set = await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "founder", platform: "darwin", layerOffer: offer("1.2.145-beta.1", 1002145001), auto: true,
+    });
+    expect(set.status).toBe(200);
+
+    const founder = await managed(FOUNDER);
+    expect(founder.resolvedRing).toBe("founder");
+    expect(founder.layerOffer).toMatchObject({ version: "1.2.145-beta.1", seq: 1002145001, updatedAt: NOW });
+    expect((await policy(FOUNDER)).effectiveTargets.beta.layerOffer?.version).toBe("1.2.145-beta.1");
+    // The friends account falls back to the default pin: no offer. Neither do default or signed-out callers.
+    expect((await managed(FRIEND)).layerOffer).toBeNull();
+    expect((await policy(FRIEND)).effectiveTargets.beta.layerOffer).toBeNull();
+    expect((await managed(REGULAR)).layerOffer).toBeNull();
+    expect(((await (await h.anon("GET", "/updates/manifest?track=beta&platform=darwin")).json()) as { layerOffer: unknown }).layerOffer).toBeNull();
+    // The electron-updater feed stays byte-for-byte what it was.
+    expect(await (await h.authed(FOUNDER, "GET", "/updates/feed/beta/latest-mac.yml")).text()).not.toContain("layer");
+
+    // The offered release stays protected from prune.
+    const pinned = (await (await h.admin("GET", "/updates/admin/pinned-tags")).json()) as { tags: string[] };
+    expect(pinned.tags).toEqual(expect.arrayContaining(["v1.2.144-beta.5", "v1.2.145-beta.1"]));
+
+    // A halt or a revocation of the layer version suppresses the offer at once.
+    await h.admin("POST", "/updates/admin/halt", { track: "beta", ringName: "founder", reason: "layer crash" });
+    expect((await managed(FOUNDER)).layerOffer).toBeNull();
+    // The fast-layer client, which sends what it runs, reads a halt as 503.
+    const layerClient = (query: string) => h.authed(FOUNDER, "GET", `/updates/manifest?track=beta&platform=darwin&${query}`);
+    const halted = await layerClient("currentVersion=1.2.145-beta.1&layerId=1002145001-abc");
+    expect(halted.status).toBe(503);
+    expect(halted.headers.get("x-daex-update-halted")).toBe("1");
+    expect((await policy(FOUNDER)).effectiveTargets.beta.layerOffer).toBeNull();
+    await h.admin("POST", "/updates/admin/resume", { track: "beta", ringName: "founder" });
+    await h.admin("POST", "/updates/admin/revoke", { version: "1.2.145-beta.1", reason: "bad layer" });
+    expect((await managed(FOUNDER)).layerOffer).toBeNull();
+    // A client running the revoked version gets 410 naming its layer, so it reverts.
+    const revoked = await layerClient("currentVersion=1.2.145-beta.1&layerId=1002145001-abc");
+    expect(revoked.status).toBe(410);
+    expect(revoked.headers.get("x-daex-update-revoked")).toBe("1");
+    expect(await revoked.json()).toMatchObject({ version: "1.2.145-beta.1", layerId: "1002145001-abc", reason: "bad layer" });
+    expect((await layerClient("currentVersion=1.2.144-beta.5")).status).toBe(200);
+    expect((await policy(FOUNDER)).effectiveTargets.beta.layerOffer).toBeNull();
+    await h.admin("POST", "/updates/admin/unrevoke", { version: "1.2.145-beta.1" });
+
+    // The release pipeline updates only pins marked auto; clear removes the offer.
+    const auto = await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "founder", layerOffer: offer("1.2.145-beta.2", 1002145002), onlyIfAuto: true,
+    });
+    expect(((await auto.json()) as { changed: unknown[] }).changed).toHaveLength(1);
+    expect((await managed(FOUNDER)).layerOffer?.version).toBe("1.2.145-beta.2");
+    // A late automatic job of an older release never replaces a newer offer.
+    const stale = await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "founder", layerOffer: offer("1.2.145-beta.1", 1002145001), onlyIfAuto: true,
+    });
+    expect(((await stale.json()) as { changed: unknown[] }).changed).toHaveLength(0);
+    expect((await managed(FOUNDER)).layerOffer?.version).toBe("1.2.145-beta.2");
+    await h.admin("POST", "/updates/admin/clear-layer-offer", { track: "beta", ringName: "founder", auto: false });
+    expect((await managed(FOUNDER)).layerOffer).toBeNull();
+    const notAuto = await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "founder", layerOffer: offer("1.2.145-beta.3", 1002145003), onlyIfAuto: true,
+    });
+    expect(((await notAuto.json()) as { changed: unknown[] }).changed).toHaveLength(0);
+
+    // A re-pin clears the offer but keeps, and reports, the pin's auto mark.
+    await h.admin("POST", "/updates/admin/set-layer-offer", { track: "beta", ringName: "founder", platform: "darwin", auto: true, layerOffer: offer("1.2.145-beta.3", 1002145003) });
+    const repinned = (await (await shellPin("founder")).json()) as { pinned: Array<{ hasLayerOffer: boolean; autoLayerOffer: boolean }> };
+    expect(repinned.pinned[0]).toMatchObject({ hasLayerOffer: false, autoLayerOffer: true });
+    expect((await managed(FOUNDER)).layerOffer).toBeNull();
+
+    // A promotion never carries a layer offer to the next ring.
+    await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "founder", platform: "darwin", layerOffer: offer("1.2.145-beta.3", 1002145003),
+    });
+    expect((await h.admin("POST", "/updates/admin/promote-ring", { track: "beta", fromRing: "founder", toRing: "default" })).status).toBe(200);
+    expect((await managed(REGULAR)).layerOffer).toBeNull();
+    expect((await managed(FOUNDER)).layerOffer?.version).toBe("1.2.145-beta.3");
+  });
 });
 
 describe("Account-wide track switch and DAEX Cloud safe return to Stable", () => {

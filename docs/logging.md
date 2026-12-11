@@ -138,7 +138,12 @@ output, file contents and diffs, terminal output, clipboard, secrets.
   (`reportCloudFailure`, `apps/account-directory/src/cloud/store.ts`), failures
   of the new-device sign-in email the account server sends itself
   (`cloud.new_device_email_*`, `apps/account-directory/src/newDeviceEmail.ts`;
-  it never sends the address or the device), and feature-specific warnings
+  it never sends the address or the device), Traffic Cop failures
+  (`reportCloudFailure(..., "updates")`: an unreachable upstream feed, a
+  YAML that cannot be made absolute, an email lookup error, and
+  `updates.layer_offer_invalid` when a stored ring layer offer cannot be read,
+  which then serves no offer; only ring, track and platform go along), and
+  feature-specific warnings
   with a stable `fingerprint`. A refused Resend send (new-device, welcome and
   lifecycle emails) carries Resend's error name and message as extra data
   (`readResendRefusal`, `apps/account-directory/src/cloud/email.ts`), with every
@@ -476,6 +481,14 @@ account (so retries dedupe):
   `launch_live` letter has no holdout). Never the address.
 - DAEX Cloud product facts (creates, grows, refusals, plan changes) from
   `src/cloud/analytics.ts`, because the server decides them for every client.
+- `ade_update_control` for every Traffic Cop change (`src/updates/`, through
+  `src/daexUpdatesHost.ts`): `action` is one of the closed values in
+  `UpdateControlAction` (`src/cloud/analytics.ts`), with `track`, `ring` and
+  `platform` when they apply. `layer_offer_set` and `layer_offer_cleared` count
+  ring-only signed JS layer offers (`POST /updates/admin/set-layer-offer`,
+  `clear-layer-offer`, or `pin-release` with `layerOffer`), one per changed
+  ring pin. One event per action, key and minute; never versions in free
+  text, URLs, emails or notes.
 
 `scripts/analytics/reconcile-signups.mjs` compares Clerk accounts with
 `ade_signed_up` and backfills missing ones (`analytics-reconcile.yml`, weekly).

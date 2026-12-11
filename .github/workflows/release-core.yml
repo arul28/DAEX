@@ -184,11 +184,160 @@ jobs:
             exit 1
           fi
 
+  # Builds the desktop JS (dist/main, dist/preload, dist/renderer) and the brain
+  # JS (apps/ade-cli/dist) ONCE for every platform, with the Sentry debug IDs
+  # injected once and the source maps uploaded once. The macOS, Windows and
+  # Linux packaging jobs package these exact bytes (apps/desktop/scripts/prebuilt-js.mjs
+  # refuses anything else) and check after packaging that the app holds the
+  # bytes of the signed JS layers (scripts/release-tools/layers/verify-layer-release.mjs).
+  # The same job stamps dist/shell-compat.json (with the real SQLite schema
+  # fingerprint) and packs and signs the layers release-publish.yml publishes.
+  build-js-layers:
+    needs:
+      - verify
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-${{ inputs.release_tag }}-js-layers
+      cancel-in-progress: true
+    steps:
+      # One commit; see build-mac-release.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_ref }}
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Locate npm download cache
+        id: npm_cache_dir
+        run: echo "dir=$(npm config get cache)" >> "$GITHUB_OUTPUT"
+      - name: Restore npm download cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.npm_cache_dir.outputs.dir }}
+          key: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ade-cli/package-lock.json') }}
+          restore-keys: npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      # Install scripts run: shell-compat.mjs reads NODE_MODULE_VERSION from
+      # the installed Electron (ELECTRON_RUN_AS_NODE).
+      - name: Install desktop dependencies
+        run: cd apps/desktop && npm ci --no-audit --no-fund --maxsockets=50
+      - name: Install ADE CLI dependencies
+        run: cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50
+
+      # The same stamps the packaging jobs apply, in the same order, before
+      # anything is built: the JS embeds the version and the release notes, and
+      # shellNativeHash covers the beta icon.
+      - name: Stamp release version
+        env:
+          ADE_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: cd apps/desktop && npm run version:release
+      - name: Apply release track
+        env:
+          ADE_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: node scripts/beta/apply-build-track.mjs
+      - name: Take release notes from main
+        if: ${{ !contains(inputs.release_tag, '-') }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin main
+          git checkout FETCH_HEAD -- changelog
+      - name: Write the beta's release notes
+        if: ${{ contains(inputs.release_tag, '-') && inputs.beta_notes != '' }}
+        env:
+          ADE_RELEASE_TAG: ${{ inputs.release_tag }}
+          ADE_BETA_NOTES: ${{ inputs.beta_notes }}
+        run: node scripts/beta/write-beta-changelog.mjs
+
+      - name: Build the desktop and brain JS once
+        env:
+          ADE_POSTHOG_PROJECT_TOKEN: ${{ secrets.ADE_POSTHOG_PROJECT_TOKEN }}
+          ADE_POSTHOG_HOST: ${{ secrets.ADE_POSTHOG_HOST }}
+          ADE_BUILD_SOURCEMAPS: "1"
+        run: cd apps/desktop && npm run build
+
+      # Before any hash is taken: the layers, the packaged apps and Sentry all
+      # see the same debug-ID-stamped bytes. Never fails the build.
+      - name: Inject Sentry debug IDs
+        env:
+          ADE_BUILD_SOURCEMAPS: "1"
+        run: node scripts/sentry/inject-debug-ids.mjs
+
+      # A real release must sign: a missing key fails here. A windows_proof or
+      # preview run without the key packs unsigned layers and publishes none.
+      - name: Compute shell-compat.json and pack the signed JS layers
+        env:
+          DAEX_LAYER_SIGNING_PRIVATE_KEY_ACTIVE: ${{ secrets.DAEX_LAYER_SIGNING_PRIVATE_KEY_ACTIVE }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          REQUIRE_SIGNING: ${{ !inputs.windows_proof && !inputs.preview }}
+        run: |
+          set -euo pipefail
+          args=(--tag "$RELEASE_TAG" --out release-layers --prebuilt-manifest apps/prebuilt-js-manifest.json --repo "$GITHUB_REPOSITORY" --previous-from-github)
+          [ "$REQUIRE_SIGNING" = true ] && args+=(--require-signing)
+          node scripts/release-tools/layers/build-signed-layers.mjs "${args[@]}"
+          verify=(assets --dir release-layers)
+          [ -f release-layers/layer-release.json.sig ] || verify+=(--allow-unsigned)
+          node scripts/release-tools/layers/verify-layer-release.mjs "${verify[@]}"
+          cat release-layers/shell-compat.json
+
+      # Source maps stay out: they never ship, and they are uploaded below.
+      # The brain's text resources come along so a Windows checkout's CRLF
+      # copies never reach a package: every platform packages the LF bytes the
+      # brain layer carries. Hidden files: agent-skills/.claude-plugin.
+      - name: Upload the built JS for the packaging jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: ade-js-build-${{ inputs.release_tag }}
+          path: |
+            apps/desktop/dist
+            apps/ade-cli/dist/*.cjs
+            apps/prebuilt-js-manifest.json
+            apps/desktop/resources/agent-skills
+            apps/desktop/resources/ade-cli-help.txt
+            docs/triage
+            !apps/**/*.map
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 7
+
+      - name: Upload the JS layer assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: ade-js-layers-${{ inputs.release_tag }}
+          path: release-layers/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      # Once for every platform: the JS is the same bytes everywhere, and
+      # Sentry and PostHog pair frames with maps by debug ID. Never fails the
+      # job; both scripts skip without their token.
+      - name: Upload source maps to Sentry
+        if: ${{ !inputs.windows_proof }}
+        continue-on-error: true
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: node scripts/sentry/sentry-release.mjs upload --version "$RELEASE_TAG" --dist shared
+      - name: Upload source maps to PostHog
+        if: ${{ !inputs.windows_proof }}
+        continue-on-error: true
+        env:
+          POSTHOG_PERSONAL_API_KEY: ${{ secrets.POSTHOG_PERSONAL_API_KEY }}
+          POSTHOG_PROJECT_ID: ${{ secrets.POSTHOG_PROJECT_ID }}
+          POSTHOG_HOST: ${{ secrets.POSTHOG_HOST }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: node scripts/posthog/upload-sourcemaps.mjs --version "$RELEASE_TAG"
+
   build-mac-release:
     # macOS desktop installers do not bundle `Resources/runtime/`, so this job
     # does not wait on `build-runtime-binaries`.
     needs:
       - verify
+      - build-js-layers
     # One job per arch, in parallel, both on Apple Silicon. Each job signs,
     # notarizes and staples its own app; the per-arch updater manifests are
     # merged by the publish-release job in release-publish.yml.
@@ -397,56 +546,41 @@ jobs:
           ELECTRON_CACHE: ${{ github.workspace }}/apps/desktop/.cache/electron
         run: cd apps/desktop && node scripts/prefetch-electron.mjs --platform=darwin --arch=${{ matrix.arch }}
 
+      # The JS of every platform is built once, by build-js-layers.
+      - name: Download the JS built once
+        uses: actions/download-artifact@v4
+        with:
+          name: ade-js-build-${{ inputs.release_tag }}
+          path: .
+      - name: Download the JS layer assets
+        uses: actions/download-artifact@v4
+        with:
+          name: ade-js-layers-${{ inputs.release_tag }}
+          path: ${{ runner.temp }}/js-layers
+
       - name: Build signed ${{ matrix.arch }} macOS release
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          ADE_POSTHOG_PROJECT_TOKEN: ${{ secrets.ADE_POSTHOG_PROJECT_TOKEN }}
-          ADE_POSTHOG_HOST: ${{ secrets.ADE_POSTHOG_HOST }}
-          # Emits source maps and lets electron-builder's beforePack hook
-          # (apps/desktop/scripts/sentry-before-pack.cjs) stamp Sentry debug IDs
-          # into the bundles. The maps themselves never ship (!dist/**/*.map).
-          ADE_BUILD_SOURCEMAPS: "1"
+          # `npm run build` packages the downloaded JS after checking it file
+          # for file (apps/desktop/scripts/prebuilt-js.mjs) and never rebuilds
+          # it. Its Sentry debug IDs are already in; build-js-layers uploaded
+          # the source maps, so ADE_BUILD_SOURCEMAPS stays off here.
+          ADE_PREBUILT_JS_BUILD: "1"
           ELECTRON_CACHE: ${{ github.workspace }}/apps/desktop/.cache/electron
           ELECTRON_BUILDER_CACHE: ${{ github.workspace }}/apps/desktop/.cache/electron-builder
         run: cd apps/desktop && npm run dist:mac:${{ matrix.arch }}:signed
 
-      # Readable stack traces for this build in Sentry (ade-desktop and
-      # ade-brain), then the same maps for PostHog error tracking. They only
-      # read the source maps the build just wrote, so they run in the
-      # background while the steps below validate and upload the release, and
-      # the last step waits for them. They cannot change what the release
-      # ships and never fail the job; both scripts skip without their token
-      # and never exit non-zero.
-      #
-      # Sentry: release ade@<tag without v> is the version stamped above,
-      # which is what the app and the brain report. A beta is its own Sentry
-      # release (ade@1.2.128-beta.3); the track tag on events is set by the
-      # app at runtime, since Sentry releases carry no environment.
-      #
-      # PostHog: keyed by the Sentry debug IDs already in the bundles (nothing
-      # is injected), so a beta and the stable that promotes it both resolve.
-      # See scripts/posthog/upload-sourcemaps.mjs.
-      - name: Start ${{ matrix.arch }} source map uploads
-        if: ${{ !inputs.windows_proof }}
-        continue-on-error: true
+      # The packaged app must hold the exact bytes of the signed JS layers.
+      - name: Check the ${{ matrix.arch }} app holds the JS layer bytes
         env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          POSTHOG_PERSONAL_API_KEY: ${{ secrets.POSTHOG_PERSONAL_API_KEY }}
-          POSTHOG_PROJECT_ID: ${{ secrets.POSTHOG_PROJECT_ID }}
-          POSTHOG_HOST: ${{ secrets.POSTHOG_HOST }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          log="$RUNNER_TEMP/sourcemap-uploads.log"
-          # Detached so it outlives this step; the last step waits for it.
-          # shellcheck disable=SC2016,SC2094 # $1 expands in the child shell, which only writes "$1.done".
-          nohup bash -c '
-            node scripts/sentry/sentry-release.mjs upload --version "$RELEASE_TAG" --dist "mac-$ARCH"
-            node scripts/posthog/upload-sourcemaps.mjs --version "$RELEASE_TAG"
-            echo done > "$1.done"' _ "$log" > "$log" 2>&1 &
+          APP_DIR: ${{ matrix.arch == 'arm64' && 'mac-arm64' || 'mac' }}
+        run: >-
+          node scripts/release-tools/layers/verify-layer-release.mjs packaged
+          --dir "$RUNNER_TEMP/js-layers"
+          --resources "apps/desktop/release/$APP_DIR/ADE.app/Contents/Resources"
 
       # The DMG is not notarized separately: the app inside it is notarized
       # and stapled, and that is what Gatekeeper checks when ADE is opened.
@@ -504,18 +638,9 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      # Bounded: a stalled upload gives up with a warning after 10 minutes.
-      - name: Finish ${{ matrix.arch }} source map uploads
-        if: ${{ !inputs.windows_proof }}
-        continue-on-error: true
-        run: |
-          log="$RUNNER_TEMP/sourcemap-uploads.log"
-          for _ in $(seq 1 600); do [ -f "$log.done" ] && break; sleep 1; done
-          cat "$log" 2>/dev/null || true
-          [ -f "$log.done" ] || echo "::warning::The ${{ matrix.arch }} source map uploads did not finish in 10 minutes."
 
   build-linux-release:
-    needs: [verify, build-runtime-binaries]
+    needs: [verify, build-runtime-binaries, build-js-layers]
     strategy:
       fail-fast: false
       matrix:
@@ -597,15 +722,30 @@ jobs:
         env:
           ELECTRON_CACHE: ${{ github.workspace }}/apps/desktop/.cache/electron
         run: cd apps/desktop && node scripts/prefetch-electron.mjs --platform=linux --arch=${{ matrix.arch }}
+      # See the equivalent steps in build-mac-release.
+      - name: Download the JS built once
+        uses: actions/download-artifact@v4
+        with:
+          name: ade-js-build-${{ inputs.release_tag }}
+          path: .
+      - name: Download the JS layer assets
+        uses: actions/download-artifact@v4
+        with:
+          name: ade-js-layers-${{ inputs.release_tag }}
+          path: ${{ runner.temp }}/js-layers
       - name: Build and validate Linux packages
         env:
           ELECTRON_CACHE: ${{ github.workspace }}/apps/desktop/.cache/electron
           ELECTRON_BUILDER_CACHE: ${{ github.workspace }}/apps/desktop/.cache/electron-builder
-          ADE_POSTHOG_PROJECT_TOKEN: ${{ secrets.ADE_POSTHOG_PROJECT_TOKEN }}
-          ADE_POSTHOG_HOST: ${{ secrets.ADE_POSTHOG_HOST }}
           # See the equivalent step in build-mac-release.
-          ADE_BUILD_SOURCEMAPS: "1"
+          ADE_PREBUILT_JS_BUILD: "1"
         run: cd apps/desktop && npm run dist:linux
+      - name: Check the ${{ matrix.arch }} app holds the JS layer bytes
+        run: |
+          set -euo pipefail
+          unpacked="apps/desktop/release/linux-unpacked"
+          [ "${{ matrix.arch }}" = arm64 ] && unpacked="apps/desktop/release/linux-arm64-unpacked"
+          node scripts/release-tools/layers/verify-layer-release.mjs packaged --dir "$RUNNER_TEMP/js-layers" --resources "$unpacked/resources"
       - uses: actions/upload-artifact@v4
         with:
           name: ade-linux-release-${{ inputs.release_tag }}-${{ matrix.arch }}
@@ -614,22 +754,6 @@ jobs:
             apps/desktop/release/DAEX-*-linux-${{ matrix.arch }}.deb
             apps/desktop/release/latest-linux*.yml
           if-no-files-found: error
-      - name: Upload ${{ matrix.arch }} source maps to Sentry
-        if: ${{ !inputs.windows_proof }}
-        continue-on-error: true
-        env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: node scripts/sentry/sentry-release.mjs upload --version "$RELEASE_TAG" --dist "linux-${{ matrix.arch }}"
-      - name: Upload ${{ matrix.arch }} source maps to PostHog
-        if: ${{ !inputs.windows_proof }}
-        continue-on-error: true
-        env:
-          POSTHOG_PERSONAL_API_KEY: ${{ secrets.POSTHOG_PERSONAL_API_KEY }}
-          POSTHOG_PROJECT_ID: ${{ secrets.POSTHOG_PROJECT_ID }}
-          POSTHOG_HOST: ${{ secrets.POSTHOG_HOST }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: node scripts/posthog/upload-sourcemaps.mjs --version "$RELEASE_TAG"
 
   build-win-release:
     # Same shape as build-mac-release: the tagged commit is built, signed and
@@ -642,6 +766,7 @@ jobs:
     # into runner.temp outside the desktop tree.
     needs:
       - verify
+      - build-js-layers
     runs-on: windows-latest
     concurrency:
       group: release-${{ inputs.release_tag }}-win-x64
@@ -780,6 +905,18 @@ jobs:
           ELECTRON_CACHE: ${{ github.workspace }}\apps\desktop\.cache\electron
         run: cd apps/desktop && node scripts/prefetch-electron.mjs --platform=win32 --arch=x64
 
+      # See the equivalent steps in build-mac-release.
+      - name: Download the JS built once
+        uses: actions/download-artifact@v4
+        with:
+          name: ade-js-build-${{ inputs.release_tag }}
+          path: .
+      - name: Download the JS layer assets
+        uses: actions/download-artifact@v4
+        with:
+          name: ade-js-layers-${{ inputs.release_tag }}
+          path: ${{ runner.temp }}/js-layers
+
       - name: Build and validate Windows release
         env:
           ELECTRON_CACHE: ${{ github.workspace }}\apps\desktop\.cache\electron
@@ -795,8 +932,12 @@ jobs:
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
           WINDOWS_SIGNING_EXPECTED_SUBJECT: ${{ secrets.WINDOWS_SIGNING_EXPECTED_SUBJECT }}
           # See the equivalent step in build-mac-release.
-          ADE_BUILD_SOURCEMAPS: "1"
+          ADE_PREBUILT_JS_BUILD: "1"
         run: cd apps/desktop && npm run dist:win:signed
+
+      - name: Check the Windows app holds the JS layer bytes
+        shell: bash
+        run: node scripts/release-tools/layers/verify-layer-release.mjs packaged --dir "$RUNNER_TEMP/js-layers" --resources apps/desktop/release/win-unpacked/resources
 
       # Windows parity with the macOS budget gate. Runs before the smoke test and
       # the upload so an oversized installer cannot reach a release draft.
@@ -852,33 +993,6 @@ jobs:
             apps/desktop/release/DAEX-*-win-x64.exe.blockmap
             apps/desktop/release/latest.yml
           if-no-files-found: error
-
-      # See the equivalent step in build-mac-release. Proof runs build commits
-      # that may never ship, so they upload nothing.
-      - name: Upload Windows source maps to Sentry
-        if: ${{ !inputs.windows_proof }}
-        continue-on-error: true
-        shell: pwsh
-        env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: node scripts/sentry/sentry-release.mjs upload --version "$env:RELEASE_TAG" --dist win-x64
-
-      # bash, as build-runtime-binaries' working Windows upload runs it. Under
-      # pwsh every upload exited 1: the @posthog/cli npm wrapper unpacks its
-      # Windows binary with Windows PowerShell's Expand-Archive, which fails
-      # ("Cannot find an overload for ExtractToDirectory") when it inherits
-      # the PowerShell 7 PSModulePath of a pwsh step.
-      - name: Upload Windows source maps to PostHog
-        if: ${{ !inputs.windows_proof }}
-        continue-on-error: true
-        shell: bash
-        env:
-          POSTHOG_PERSONAL_API_KEY: ${{ secrets.POSTHOG_PERSONAL_API_KEY }}
-          POSTHOG_PROJECT_ID: ${{ secrets.POSTHOG_PROJECT_ID }}
-          POSTHOG_HOST: ${{ secrets.POSTHOG_HOST }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: node scripts/posthog/upload-sourcemaps.mjs --version "$RELEASE_TAG"
 
       # Everything below is deliberate clean-host evidence collection. It builds
       # the redacted proof bundle and its exact-SHA manifest, and never gates an

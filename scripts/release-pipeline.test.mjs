@@ -628,7 +628,51 @@ test("release-manifest emits deterministic layer-input hashes from git trees una
     assert.equal(m3.layers.brainJs, m1.layers.brainJs);
     assert.equal(m3.layers.shellNative, m1.layers.shellNative);
     assert.equal(m3.layers.schema, m1.layers.schema);
+
+    // The one JS build's shell-compat.json rides along, and must describe this
+    // release's version, DB compat level and sync protocol.
+    const shellCompat = {
+      schema: 1,
+      shellVersion: "1.2.143-beta.3",
+      shellNativeHash: "a".repeat(64),
+      abiHash: "b".repeat(64),
+      schemaFingerprint: "c".repeat(64),
+      dbCompat: 1,
+      syncProtocol: { version: 1, minSupported: 1 },
+    };
+    const withCompat = buildReleaseManifest({ root: dir, tag: "v1.2.143-beta.3", commit: jsSha, shellCompat });
+    assert.deepEqual(withCompat.shellCompat, shellCompat);
+    assert.throws(() => buildReleaseManifest({ root: dir, tag: "v1.2.143-beta.3", commit: jsSha, shellCompat: { ...shellCompat, dbCompat: 2 } }), /dbCompat/);
+    assert.throws(() => buildReleaseManifest({ root: dir, tag: "v1.2.143-beta.4", commit: jsSha, shellCompat }), /describes 1.2.143-beta.3/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("every platform packages the JS built once and proves the app holds the signed layer bytes", () => {
+  const workflow = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "release-core.yml"), "utf8").replace(/\r\n/g, "\n");
+  const job = (name) => {
+    const start = workflow.indexOf(`\n  ${name}:\n`);
+    assert.ok(start !== -1, `release-core.yml has job ${name}`);
+    const rest = workflow.slice(start + 1);
+    const next = rest.slice(3).search(/\n  [a-z0-9-]+:\n/);
+    return next === -1 ? rest : rest.slice(0, next + 3);
+  };
+  const layers = job("build-js-layers");
+  assert.match(layers, /npm run build/);
+  assert.match(layers, /inject-debug-ids\.mjs/);
+  assert.match(layers, /build-signed-layers\.mjs/);
+  assert.match(layers, /REQUIRE_SIGNING: \$\{\{ !inputs\.windows_proof && !inputs\.preview \}\}/);
+  assert.match(layers, /--dist shared/);
+  for (const name of ["build-mac-release", "build-linux-release", "build-win-release"]) {
+    const body = job(name);
+    assert.match(body, /build-js-layers/, `${name} waits for the one JS build`);
+    assert.match(body, /ADE_PREBUILT_JS_BUILD: "1"/, `${name} packages the prebuilt JS`);
+    assert.match(body, /verify-layer-release\.mjs packaged/, `${name} checks the packaged bytes`);
+    assert.doesNotMatch(body, /ADE_BUILD_SOURCEMAPS: "1"|sentry-release\.mjs upload/, `${name} neither rebuilds maps nor uploads them again`);
+  }
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "apps", "desktop", "package.json"), "utf8"));
+  for (const script of ["prebuild", "build"]) {
+    assert.match(pkg.scripts[script], /prebuilt-js\.mjs check \|\| \(node \.\/scripts\/prebuilt-js\.mjs assert-not-prebuilt && /);
   }
 });
