@@ -86,7 +86,7 @@ async function mockPhoneRelay() {
   };
 }
 
-it.each(["tunnel stop", "phone stop", "phone end", "brain shutdown"] as const)(
+it.each(["tunnel stop", "phone stop", "phone end", "account switch", "brain shutdown"] as const)(
   "relays HTTP and WebSocket data, then closes the live connection on %s",
   async (ending) => {
     const peer = await mockPhoneRelay();
@@ -109,8 +109,13 @@ it.each(["tunnel stop", "phone stop", "phone end", "brain shutdown"] as const)(
       phoneStop: async () => { live = false; return { stopped: true }; },
       phoneTunnel: async () => ({ url: peer.url, protocol: "nomac.tunnel", token: `tunnel-${++issued}` }),
     } as unknown as CloudProvider;
+    let notifyAccount: (account: string) => void = () => {};
     const service = createCloudPhoneService({
       provider: async () => client,
+      watchAccount: (changed) => {
+        notifyAccount = changed;
+        return () => { notifyAccount = () => {}; };
+      },
       whyNoProvider: async () => null,
       fetch: async () => Response.json({ session: { state: live ? "ready" : "ended" } }),
     });
@@ -149,6 +154,7 @@ it.each(["tunnel stop", "phone stop", "phone end", "brain shutdown"] as const)(
         await service.getStatus();
       }
       if (ending === "brain shutdown") service.dispose();
+      if (ending === "account switch") notifyAccount("another-account");
       await Promise.all([ended, upstreamEnded]);
       expect((await service.tunnelStatus()).tunnels).toEqual([]);
       expect(hmr.clients.size).toBe(0);

@@ -447,6 +447,7 @@ import {
   createAutomationAdeActionLookup,
   getAdeActionDomainServices,
   requestSessionAttentionForRuntime,
+  stopCloudExpoForLane,
 } from "../../desktop/src/main/services/adeActions/registry";
 import { createSessionToolUseRecord, hostDesktopKind, type SessionToolUseRecord } from "../../desktop/src/main/services/sessions/sessionToolUseRecord";
 import { withRestingCopySources } from "./services/bots/botRestingCopySources";
@@ -2716,13 +2717,13 @@ export async function createAdeRuntime(args: {
         backgroundMaintenance: true,
       });
     teardown.push(() => iosSimulatorService?.dispose());
-    if (iosSimulatorService) {
-      // An archived or deleted lane lets go of its Apple device session here;
-      // the device itself goes in `releaseLaneAppleDevice`.
-      laneTeardownDeps.iosSimulatorService = {
-        stopForLane: (laneId: string) => iosSimulatorService.stopForLane(laneId),
-      };
-    }
+    // An archived or deleted lane lets go of its local and cloud previews.
+    // The local device itself goes in `releaseLaneAppleDevice`.
+    laneTeardownDeps.iosSimulatorService = {
+      stopForLane: async (laneId) => {
+        await Promise.all([iosSimulatorService?.stopForLane(laneId), stopCloudExpoForLane(laneId)]);
+      },
+    };
     /**
      * Brain-side video forwarder for remote viewers.
      *

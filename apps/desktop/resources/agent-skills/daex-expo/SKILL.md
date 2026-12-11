@@ -73,7 +73,8 @@ Use `daex expo status --machine cloud` to see Metro and its tunnel.
 `daex expo stop --machine cloud` closes both. Use
 `daex apple stop --machine cloud` when done with the phone. Metro traffic
 leaves the phone's two-minute idle timer in effect. Use the phone's controls
-while previewing. Rerun preview if a reconnect changes the phone port.
+while previewing. A phone used only by an agent can also stop shortly after
+its turn ends. Rerun preview if a reconnect changes the phone port.
 
 When the project requires custom native code or its own iOS build, preview
 gives the `daex apple launch --machine cloud --configuration Release` command
@@ -108,9 +109,9 @@ says why. Use `--build` to always compile and `--expo-go` to never compile.
 - **A simulator on another Mac:** add `--machine "<Mac>"`. DAEX syncs your
   code to that Mac first, and Metro runs there beside the simulator. Add
   `--install` the first time, because `node_modules` does not sync.
-- **The DAEX Cloud iPhone:** a live Expo Go preview is not available there.
-  Run `daex apple launch --configuration Release` (see **daex-apple**). The
-  cloud builds the app with its JS bundle inside, so Metro is not needed.
+- **The DAEX Cloud iPhone:** add `--machine cloud` or choose `ios@cloud`.
+  Metro runs on the machine running DAEX. For projects with custom native
+  code, use `daex apple launch --machine cloud --configuration Release`.
 
 ## Expo's own skills
 

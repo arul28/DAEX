@@ -118,6 +118,7 @@ export { CloudPhoneError, type CloudPhoneToolAnswer };
 export type CloudPhoneServiceDeps = {
   /** The account's ADE Cloud client, or null signed out. */
   provider: () => Promise<CloudProvider | null>;
+  watchAccount?: (changed: (account: string | null) => void) => () => void;
   /** Why there is no client, in one sentence. */
   whyNoProvider: () => Promise<string | null>;
   logger?: { info?(event: string, meta?: Record<string, unknown>): void; warn?(event: string, meta?: Record<string, unknown>): void };
@@ -303,6 +304,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       if (!active() || held?.phoneId !== phone.phoneId || held.account !== phone.account) throw tunnelStopped();
     };
     const launch = expoLaunchQueue.then(async () => {
+      await currentAccount();
       check();
       const info = await fs.promises.stat(app.archivePath);
       const cacheKey = JSON.stringify([app.appPath, info.size, info.mtimeMs]);
@@ -326,6 +328,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           await fs.promises.rm(packed.file, { force: true });
         }
       }
+      await currentAccount();
       check();
       const launched = await driver.control(held!, { action: "launch", app: EXPO_GO_IOS_BUNDLE_ID, args: ["--initialUrl", url] });
       if (launched.failed) {
@@ -487,10 +490,19 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
    * the held phone is dropped, never driven. The client is made fresh per call,
    * so its account names it.
    */
+  function accountChanged(account: string | null): void {
+    if (held && held.account !== account) {
+      void expo?.stop().catch(() => deps.logger?.warn?.("expo.cloud_metro_stop_failed"));
+      for (const [port, entry] of tunnels) stopTunnel(port, entry);
+      setHeld(null);
+    }
+    if (liveRun && liveRun.account !== account) liveRun = null;
+  }
+  const stopWatchingAccount = deps.watchAccount?.(accountChanged);
+
   async function currentAccount(): Promise<string | null> {
     const account = accountOf(await deps.provider());
-    if (held && held.account !== account) setHeld(null);
-    if (liveRun && liveRun.account !== account) liveRun = null;
+    accountChanged(account);
     return account;
   }
 
@@ -1349,6 +1361,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const requested = args?.localHost;
       const localHost = requested === "localhost" || requested === undefined ? "127.0.0.1" : requested;
       if (localHost !== "127.0.0.1" && localHost !== "::1") throw new CloudPhoneError("The tunnel host must be localhost, 127.0.0.1 or ::1.", "bad_request");
+      if (tunnels.size) await currentAccount();
       const phonePort = await openTunnel(localPort, localHost, cloudPhoneCallerChat(args)).ready();
       return { localPort, phonePort, url: `http://127.0.0.1:${phonePort}` };
     },
@@ -1374,7 +1387,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       return { stopped };
     },
 
-    expoPreview(args: CloudExpoPreviewArgs) {
+    async expoPreview(args: CloudExpoPreviewArgs) {
+      if (tunnels.size) await currentAccount();
       if (closing || phoneStops) throw tunnelStopped();
       const { root, sub } = projectArgs(args);
       const chatSessionId = cloudPhoneCallerChat(args);
@@ -2033,6 +2047,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
 
     dispose(): void {
       closing = true;
+      stopWatchingAccount?.();
       for (const [port, entry] of tunnels) stopTunnel(port, entry);
       void expo?.dispose().catch(() => deps.logger?.warn?.("expo.cloud_metro_stop_failed"));
       setHeld(null);

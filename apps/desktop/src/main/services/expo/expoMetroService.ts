@@ -155,18 +155,28 @@ function parseOpenInfo(value: unknown): ExpoOpenInfo | null {
   };
 }
 
-/** One `GET /_expo/open` against a running server; null until it answers 200 with JSON. */
+/** Read the runtime served by Metro. SDKs with no `/_expo/open` use the older Expo Go redirect. */
 export async function readExpoOpenInfo(port: number, platform: ExpoOpenPlatform = "ios", fetchImpl: typeof fetch = fetch): Promise<ExpoOpenInfo | null> {
   try {
-    const response = await fetchImpl(`http://127.0.0.1:${port}/_expo/open?platform=${platform}`, {
+    const origin = `http://127.0.0.1:${port}`;
+    const signal = AbortSignal.timeout(OPEN_REQUEST_TIMEOUT_MS);
+    const response = await fetchImpl(`${origin}/_expo/open?platform=${platform}`, {
       headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(OPEN_REQUEST_TIMEOUT_MS),
+      signal,
     });
-    if (response.status !== 200) {
-      await response.body?.cancel().catch(() => undefined);
-      return null;
-    }
-    return parseOpenInfo(await response.json());
+    if (response.status === 200) return parseOpenInfo(await response.json());
+    await response.body?.cancel().catch(() => undefined);
+    if (response.status !== 404) return null;
+    const link = await fetchImpl(`${origin}/_expo/link?choice=expo-go`, {
+      headers: { "expo-platform": platform },
+      redirect: "manual",
+      signal,
+    });
+    const url = URL.parse(link.headers.get("location") ?? "");
+    await link.body?.cancel().catch(() => undefined);
+    return link.status === 307 && url?.protocol === "exp:"
+      ? parseOpenInfo({ url: url.href, runtime: "expo", availableRuntimes: ["expo"] })
+      : null;
   } catch {
     return null;
   }

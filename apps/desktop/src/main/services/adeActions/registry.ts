@@ -5343,6 +5343,10 @@ export function disposeCloudPhoneService(): void {
   cloudPhoneServiceSingleton?.dispose();
   cloudPhoneServiceSingleton = null;
 }
+
+export async function stopCloudExpoForLane(laneId: string): Promise<void> {
+  await cloudPhoneServiceSingleton?.expoStop({ laneId });
+}
 /**
  * The project runtime each recent phone-calling chat belongs to: the phone is
  * the brain's, but each project has its own chats, so its start and stop
@@ -5372,8 +5376,14 @@ function rememberCloudPhoneChat(args: unknown, runtime: AccountDomainRuntime): v
 function cloudPhoneServiceFor(runtime: AccountDomainRuntime): CloudPhoneService {
   if (cloudPhoneServiceSingleton) return cloudPhoneServiceSingleton;
   const credentials = cloudAccessDeps(runtime);
+  const auth = runtime.accountAuthService;
   cloudPhoneServiceSingleton = createCloudPhoneService({
     provider: () => getCloudProvider(credentials),
+    watchAccount: auth ? (changed) => {
+      const offSignIn = auth.onSignedIn(() => changed(auth.getStatus().userId));
+      const offSignOut = auth.onSignedOut?.(() => changed(null));
+      return () => { offSignIn(); offSignOut?.(); };
+    } : undefined,
     whyNoProvider: () => cloudNoProviderSentence(credentials),
     logger: runtime.logger,
     // Any provider's chat shows it; a terminal session (a CLI agent) is not a chat and is skipped.
@@ -5548,7 +5558,10 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
     launch: guarded(service.launch),
     installApp: guarded(service.installApp),
     tunnelStart: guarded(service.tunnelStart),
-    expoPreview: guarded(service.expoPreview),
+    expoPreview: guarded((args: Parameters<CloudPhoneService["expoPreview"]>[0]) => service.expoPreview({
+      ...args,
+      laneId: args?.laneId ?? (typeof args?.root === "string" ? runtime.laneService?.getLaneIdForPath(args.root) : null),
+    })),
     control: guarded(service.control),
     logs: guarded(service.logs),
     runTests: guarded(service.runTests),
