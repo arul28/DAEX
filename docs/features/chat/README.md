@@ -897,6 +897,13 @@ it moved on.
   step's new index; it resets only when that step is gone.
 - **End:** `wait` arms today's auto-resume; `stop` records the limit as
   `opted_out` (nothing armed; the person turns auto-resume on or switches).
+- **A chat that reports back** (`spawnKind: "subagent"`): while its chain move
+  still owns a failed turn, the parent's report is held
+  (`fallbackChainHeldReportTurnId`), never "failed" mid-move: it is dropped
+  when the chain's next turn starts and that turn reports, or sent once
+  (`releaseFallbackChainHeldReport` through the engine's `onChainMoveSettled`)
+  when the move settles without continuing — no step left, a failed or
+  superseded move, a dropped queue, or the child ending.
 - **Return:** with `returnWhenReset`, the next send after the left model's
   reset (30 minutes when unknown) starts on it again, only between turns and
   never while a limit holds the chat. A person's account switch drops the

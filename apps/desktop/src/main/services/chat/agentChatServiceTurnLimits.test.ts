@@ -9,6 +9,7 @@ import {
   cursorModelsListMock,
   installRealTranscriptParser,
   mockState,
+  parkCursorSend,
   path,
   waitFor,
   waitForEvent,
@@ -954,6 +955,110 @@ describe("createAgentChatService", () => {
             });
           } finally {
             mockState.cursorSendPromptError = null;
+            if (previousCursorKey === undefined) delete process.env.CURSOR_API_KEY;
+            else process.env.CURSOR_API_KEY = previousCursorKey;
+          }
+        });
+
+        // A child that reports back keeps its own chain. Its limited turn's
+        // failed report must wait for the chain: the same work continues on the
+        // next model, and a parent told "failed" now would reassign work the
+        // child is still doing. Once the chain settles without continuing, the
+        // report goes out — exactly once.
+        it("holds a limited child's failed report while its chain continues the work, and sends it once when the chain ends", async () => {
+          const previousCursorKey = process.env.CURSOR_API_KEY;
+          process.env.CURSOR_API_KEY = "cursor-test-key";
+          cursorModelsListMock.mockResolvedValue([{ id: "composer-2" }]);
+          mockState.onCursorSendPrompt = (pooled) => {
+            pooled.bridge.onEvent?.({
+              type: "assistant",
+              message: { content: [{ type: "text", text: "Finished on the backup model." }] },
+            }, { runtime: "local", runId: "cursor-sdk-run-1" });
+          };
+          try {
+            const scheduledWork = createScheduledWorkDb();
+            const events: AgentChatEventEnvelope[] = [];
+            const { service } = createService({
+              db: scheduledWork.db,
+              onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+            });
+            const parent = await service.createSession({
+              laneId: "lane-1",
+              provider: "codex",
+              model: "gpt-5.4",
+              modelId: "openai/gpt-5.4",
+            });
+            const spawnChild = async () => service.createSession({
+              laneId: "lane-1",
+              provider: "codex",
+              model: "gpt-5.4",
+              modelId: "openai/gpt-5.4",
+              orchestrationParentSessionId: parent.id,
+              spawnKind: "subagent",
+            });
+            const reportsFor = (childSessionId: string) => events.filter((event) =>
+              event.sessionId === parent.id
+              && event.event.type === "user_message"
+              && event.event.metadata?.spawnCompletion?.childSessionId === childSessionId);
+
+            // 1. The chain takes the turn on another model: no failed report.
+            const movingChild = await spawnChild();
+            service.setFallbackChain({
+              sessionId: movingChild.id,
+              chain: { steps: [{ modelId: "cursor/composer-2" }], end: "stop" },
+            });
+            const releaseSend = parkCursorSend();
+            await failTurnAtUsageLimit(
+              service,
+              movingChild.id,
+              "turn-child-limits-1",
+              new Date(Date.now() + 30 * 60_000).toISOString(),
+            );
+            await vi.waitFor(() => {
+              expect(mockState.cursorSdkSendCalls.some((call) =>
+                String(call.promptText ?? "").includes("Continue where you stopped"))).toBe(true);
+            }, { timeout: 10_000, interval: 25 });
+            // The limited turn's done is behind us and the chain is still on
+            // this task: the parent has not been told the turn failed.
+            expect(reportsFor(movingChild.id)).toHaveLength(0);
+            releaseSend();
+            await vi.waitFor(() => {
+              expect(reportsFor(movingChild.id)).toHaveLength(1);
+            }, { timeout: 10_000, interval: 25 });
+            // The one report is the continued turn's, not the limited one's.
+            const continuedReport = reportsFor(movingChild.id)[0]!.event;
+            expect(continuedReport.type === "user_message" && continuedReport.metadata?.spawnCompletion).toMatchObject({
+              status: "completed",
+            });
+            expect(continuedReport.type === "user_message" && continuedReport.metadata?.spawnCompletion?.childTurnId)
+              .not.toBe("turn-child-limits-1");
+
+            // 2. No step of the chain can take the chat: the held report goes
+            // out, exactly once, and names the limited turn.
+            const endingChild = await spawnChild();
+            // The harness detects no CLI here, so Qwen's only step is skipped
+            // and the chain ends as soon as the limited turn's done lands.
+            service.setFallbackChain({
+              sessionId: endingChild.id,
+              chain: { steps: [{ modelId: "qwen/qwen3-coder-plus" }], end: "stop" },
+            });
+            await failTurnAtUsageLimit(
+              service,
+              endingChild.id,
+              "turn-child-limits-2",
+              new Date(Date.now() + 30 * 60_000).toISOString(),
+            );
+            await vi.waitFor(() => {
+              expect(reportsFor(endingChild.id)).toHaveLength(1);
+            }, { timeout: 10_000, interval: 25 });
+            const endedReport = reportsFor(endingChild.id)[0]!.event;
+            expect(endedReport.type === "user_message" && endedReport.metadata?.spawnCompletion).toMatchObject({
+              status: "failed",
+              childTurnId: "turn-child-limits-2",
+            });
+            expect(reportsFor(endingChild.id)).toHaveLength(1);
+          } finally {
+            mockState.onCursorSendPrompt = null;
             if (previousCursorKey === undefined) delete process.env.CURSOR_API_KEY;
             else process.env.CURSOR_API_KEY = previousCursorKey;
           }

@@ -6700,6 +6700,15 @@ type ManagedChatSession = {
   /** The stop report recovery held back; sent if the resume is not armed after all. */
   restartHeldStopTurnId?: string | null;
   /**
+   * The failed turn's report a pending fallback-chain move is holding back.
+   * The chain continues the same task on the next model, so the parent must
+   * not hear "failed" (and reassign the work) while it goes on. Dropped
+   * silently when the chain's next turn starts, sent if the chain settles
+   * without one (`releaseFallbackChainHeldReport`).
+   */
+  fallbackChainHeldReportTurnId?: string | null;
+  fallbackChainHeldReportStatus?: "interrupted" | "failed" | null;
+  /**
    * Set when the child was relinked to a live ancestor: the line its next
    * report opens with, so the ancestor knows why it hears from this chat.
    */
@@ -30045,7 +30054,11 @@ export function createAgentChatService(args: {
     if (pending.fallbackTimer) clearTimeout(pending.fallbackTimer);
     // The fallback timer can outlive the chat.
     if (managed.deleted || managed.closed) {
-      if (pending.kind === "chain") chatFallbackChains.setPendingMove(managed, null);
+      if (pending.kind === "chain") {
+        chatFallbackChains.setPendingMove(managed, null);
+        // Nothing continues the failed turn now: its held report goes out.
+        releaseFallbackChainHeldReport(managed);
+      }
       return;
     }
     if (pending.kind === "chain") {
@@ -30810,8 +30823,8 @@ export function createAgentChatService(args: {
     const failed = done.status === "failed";
     const failure = failed ? managed.turnFallbackFailure ?? null : null;
     const limitByText = failed && managed.turnUsageLimitByText === true;
-    managed.turnFallbackFailure = null;
-    managed.turnUsageLimitByText = false;
+    // The signals stay until the done commits (the failure report the parent
+    // gets reads them); the commit clears them.
     if (done.status === "completed") chatFallbackChains.noteTurnCompleted(managed);
     if (isUsageLimitTurn(done, managed.usageLimitResume?.turnId)) return;
     try {
@@ -31105,7 +31118,11 @@ export function createAgentChatService(args: {
       managed.liveTurnErrorText = storedEvent.message;
     } else if (storedEvent.type === "done") {
       recordSettledTurnHealth(managed, storedEvent);
-      maybeMoveChainOnFailedTurn(managed, storedEvent);
+      // The chain's move for a failed turn is decided in `emitChatEvent`
+      // before the parent's report (a move it queues must be seen by the
+      // report that decides whether to hold), so its signals are spent here.
+      managed.turnFallbackFailure = null;
+      managed.turnUsageLimitByText = false;
       if (managed.session.identityKey === "cto") {
         onCtoTurnSettled(managed, storedEvent, {
           occupancyPct: readTurnOccupancyPct(managed, storedEvent),
@@ -32529,6 +32546,11 @@ export function createAgentChatService(args: {
       // hits holds it again).
       managed.usageLimitQueueHold = false;
       managed.lastTurnInterrupted = false;
+      // A turn started after a failed one a chain move held the report for:
+      // the chain moved the same task here, and this turn's own end is what
+      // the parent hears. Dropped without a word.
+      managed.fallbackChainHeldReportTurnId = null;
+      managed.fallbackChainHeldReportStatus = null;
       usageLimitReleaseKicks.delete(managed);
       // "Cleared when the next turn starts" is the contract of
       // `last_turn_failed_at`, and a turn can start without the user typing:
@@ -32662,6 +32684,12 @@ export function createAgentChatService(args: {
       // yet: the person's answer continues it, and that turn reports. An
       // answer that continues nothing reports the stop then
       // (`settleUnclaimedPendingInput`).
+      //
+      // The chain's move for this failed turn is queued first: a child that
+      // reports back keeps its chain, and the move it queues is what the
+      // report below waits for (it holds the failed report while the same work
+      // continues on the next model).
+      maybeMoveChainOnFailedTurn(managed, normalizedEvent);
       if (normalizedEvent.waitedOnPerson !== true) {
         reportChildSpawnEnded(managed.session.id, normalizedEvent.status, "done", normalizedEvent.turnId);
       }
@@ -37459,6 +37487,10 @@ export function createAgentChatService(args: {
     managed.closed = true;
     warmIdleCompaction.clear(managed.session.id);
     chatFallbackChains.forgetFailureRetry(managed.session.id);
+    // A failed turn whose chain move was still coming: nothing continues it
+    // now, so the parent hears about it before this chat leaves the registry
+    // (`reportChildSpawnEnded` ignores a deleted chat).
+    releaseFallbackChainHeldReport(managed);
     persistChatState(managed);
 
     // An ended session cannot finish its turn, and teardown does not always
@@ -62877,6 +62909,13 @@ export function createAgentChatService(args: {
     status: "completed" | "interrupted" | "failed",
     source: "done" | "delete",
     turnId?: string,
+    options?: {
+      /**
+       * The report is the release of a hold (`releaseFallbackChainHeldReport`):
+       * an unsettled chain move must not hold it again.
+       */
+      chainMoveSettled?: boolean;
+    },
   ): void => {
     const child = managedSessions.get(childSessionId);
     if (!child || child.deleted) return;
@@ -62898,6 +62937,43 @@ export function createAgentChatService(args: {
     // Old persisted sessions may still carry `none` or no type. They remain
     // readable but cannot create new silent completion behavior.
     if (spawnKind !== "subagent" && spawnKind !== "peer") return;
+
+    // A deleted child's own stop report below stands in for a held one.
+    if (source === "delete") {
+      child.fallbackChainHeldReportTurnId = null;
+      child.fallbackChainHeldReportStatus = null;
+    }
+    // A failed turn its chat's fallback chain still owns: the chain moves the
+    // same work to the next model and continues it, so a "failed" now would
+    // have the parent reassign work the child is still doing. Held (one per
+    // child) until the chain settles: dropped silently when its next turn
+    // starts, or sent by `releaseFallbackChainHeldReport` when nothing comes
+    // after the failed turn.
+    if (
+      source === "done"
+      && status !== "completed"
+      && spawnKind === "subagent"
+      && options?.chainMoveSettled !== true
+      && chainMoveOwnsChildTurn(child, turnId)
+    ) {
+      const heldTurnId = turnId?.trim() || lastTurnIdBySession.get(childSessionId) || null;
+      if (heldTurnId) {
+        // A repeat report of the held turn changes nothing.
+        if (child.fallbackChainHeldReportTurnId === heldTurnId) return;
+        // A stale hold (a second failed done without the turn start that
+        // would have dropped it) is reported before this one replaces it, so
+        // its parent never waits on a turn that will not report again.
+        releaseFallbackChainHeldReport(child);
+        child.fallbackChainHeldReportTurnId = heldTurnId;
+        child.fallbackChainHeldReportStatus = status;
+        logger.info("agent_chat.spawn_completion_held_for_fallback_chain", {
+          childSessionId,
+          turnId: heldTurnId,
+          status,
+        });
+        return;
+      }
+    }
 
     // A subagent whose parent was deleted reports to the nearest live chat
     // above it instead (else the project's CTO), and keeps reporting there.
@@ -63069,6 +63145,43 @@ export function createAgentChatService(args: {
         });
       },
     });
+  };
+
+  /**
+   * Whether a fallback-chain move still owns the turn a `done` is closing:
+   * queued for it, waiting for it (`pendingMove`), or running now. A report
+   * for that turn waits for the chain to settle instead of telling the parent
+   * the work failed while it moves on (`reportChildSpawnEnded`).
+   */
+  const chainMoveOwnsChildTurn = (child: ManagedChatSession, turnId: string | undefined): boolean => {
+    // No chain, no change: a chat without one reports exactly as before.
+    if (!chatFallbackChains.applies(child)) return false;
+    const sessionId = child.session.id;
+    const pending = pendingUsageLimitMoves.get(sessionId);
+    if (pending?.kind === "chain" && (!turnId || !pending.turnId || pending.turnId === turnId)) return true;
+    const persisted = child.session.fallbackChainState?.pendingMove;
+    if (persisted && (!turnId || !persisted.turnId || persisted.turnId === turnId)) return true;
+    return usageLimitMoveInFlight.has(sessionId);
+  };
+
+  /**
+   * The chain settled without continuing the failed turn: its report goes out
+   * now, exactly once (the held state is cleared first). Called from the
+   * engine's `onChainMoveSettled`, from the queue a closed chat drops, and
+   * when the chat ends while the report is still held.
+   */
+  const releaseFallbackChainHeldReport = (child: ManagedChatSession): void => {
+    const turnId = child.fallbackChainHeldReportTurnId;
+    const status = child.fallbackChainHeldReportStatus;
+    child.fallbackChainHeldReportTurnId = null;
+    child.fallbackChainHeldReportStatus = null;
+    if (!turnId || !status) return;
+    logger.info("agent_chat.spawn_completion_released_for_fallback_chain", {
+      childSessionId: child.session.id,
+      turnId,
+      status,
+    });
+    reportChildSpawnEnded(child.session.id, status, "done", turnId, { chainMoveSettled: true });
   };
 
   /** Notices from elsewhere being written into a chat now, by `spawnDeliveryKey`. */
@@ -92456,6 +92569,17 @@ export function createAgentChatService(args: {
     accountSwitchesInFlight,
     usageLimitMovedFrom,
     usageLimitMovedTurnIds,
+    // A queued chain move ended (`chatFallbackChainEngine.ts`). Continued: the
+    // same task runs on the new model, whose turn reports for itself, so a
+    // held failed report is dropped. Not continued: it goes out now, once.
+    onChainMoveSettled: (managed, { continued }) => {
+      if (continued) {
+        managed.fallbackChainHeldReportTurnId = null;
+        managed.fallbackChainHeldReportStatus = null;
+        return;
+      }
+      releaseFallbackChainHeldReport(managed);
+    },
   });
 
   /**
