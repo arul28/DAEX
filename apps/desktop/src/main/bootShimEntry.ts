@@ -1,13 +1,14 @@
 import { app } from "electron";
 import path from "node:path";
 
-import {
-  desktopShellCompatCandidates,
-  resolveLayerRuntime,
-  resolveLayersRootDir,
-  runBootShim,
-  type DaexBootHandle,
-} from "./services/shared/layers";
+// Direct submodule imports, never the `./services/shared/layers` barrel or a
+// broad helper module: every source file this entry bundles is part of the
+// shell's `shellNativeHash` (scripts/release-tools/layers/shell-compat.mjs), so
+// an unrelated import here blocks fast layers on the next release.
+import { runBootShim, type DaexBootHandle } from "./services/shared/layers/bootShim";
+import { resolveLayerRuntime } from "./services/shared/layers/layerRuntimeConfig";
+import { resolveLayersRootDir } from "./services/shared/layers/layerStore";
+import { desktopShellCompatCandidates } from "./services/shared/layers/shellCompatFile";
 import { resolveDesktopBootAdeHome } from "./services/runtime/desktopBootHome";
 import { captureError } from "../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../shared/sentry/scrub";
@@ -23,7 +24,7 @@ import {
   type CrashRefereeTelemetryEvent,
   type DesktopCrashReferee,
 } from "./services/updates/desktopCrashReferee";
-import { recordWentBackInUpdatePolicy } from "./services/startupRecovery/updatePolicyFile";
+import { recordWentBackInUpdatePolicy } from "./services/startupRecovery/updatePolicyCore";
 
 export type DesktopBootHandle = DaexBootHandle & {
   /**

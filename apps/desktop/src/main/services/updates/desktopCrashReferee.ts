@@ -6,9 +6,11 @@ import { captureError } from "../../../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
 import type { Logger } from "../logging/logger";
-import { readMacAppBundleInfo } from "../native/nativeHelperPaths";
-import { spawnAsync } from "../shared/utils";
-import { recordWentBackInUpdatePolicy, updatePolicyFilePath } from "../startupRecovery/updatePolicyFile";
+// The boot shim bundles this module, so its imports stay on small modules
+// (see the note in bootShimEntry.ts).
+import { readMacAppBundleInfo } from "../native/macAppBundleInfo";
+import { spawnAsync } from "../shared/childProcessTree";
+import { recordWentBackInUpdatePolicy, updatePolicyFilePath } from "../startupRecovery/updatePolicyCore";
 import { readDiskSpace } from "./autoUpdateErrors";
 import {
   createCrashReferee,

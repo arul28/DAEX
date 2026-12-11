@@ -196,6 +196,72 @@ function releaseAssetUrl(repo, tag, name) {
   return `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`;
 }
 
+/* ------------------------------ downloads ------------------------------ */
+
+export const DOWNLOAD_USER_AGENT = "daex-release-layers";
+const RETRYABLE_HTTP_STATUS = (status) => status === 408 || status === 429 || status >= 500;
+
+/** An error's message with its `cause` chain (undici's `fetch failed` keeps the socket error there). */
+export function describeFetchError(error) {
+  const parts = [];
+  const seen = new Set();
+  for (let current = error; current != null && !seen.has(current) && parts.length < 4; current = current.cause) {
+    seen.add(current);
+    if (!(current instanceof Error)) {
+      parts.push(String(current));
+      break;
+    }
+    const code = typeof current.code === "string" ? current.code : null;
+    parts.push(code && !current.message.includes(code) ? `${code}: ${current.message}` : current.message);
+  }
+  return parts.join(" <- ");
+}
+
+class DownloadHttpError extends Error {
+  constructor(url, status) {
+    super(`GET ${url} answered HTTP ${status}`);
+    this.status = status;
+  }
+}
+
+/**
+ * GET `url` into a Buffer, with up to `attempts` tries: a network error, a
+ * timeout, a body cut off mid-read, or HTTP 408/429/5xx retries after
+ * `backoffMs(attempt)`; any other HTTP status fails at once. The last error
+ * names every attempt and its `cause`, so a GitHub CDN blip shows as one and
+ * never drops a patch base without saying why.
+ */
+export async function downloadWithRetry(url, {
+  headers = {},
+  timeoutMs = 180_000,
+  attempts = 3,
+  fetchImpl = fetch,
+  backoffMs = (attempt) => 2_000 * attempt,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  log = (line) => console.warn(line),
+} = {}) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      const response = await fetchImpl(url, {
+        redirect: "follow",
+        headers: { "user-agent": DOWNLOAD_USER_AGENT, ...headers },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!response.ok) throw new DownloadHttpError(url, response.status);
+      return Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      lastError = error;
+      if (error instanceof DownloadHttpError && !RETRYABLE_HTTP_STATUS(error.status)) throw error;
+      if (attempt < attempts) {
+        log(`[layers] GET ${url} attempt ${attempt}/${attempts} failed (${describeFetchError(error)}); retrying.`);
+        await sleep(backoffMs(attempt));
+      }
+    }
+  }
+  throw new Error(`GET ${url} failed after ${attempts} attempts: ${describeFetchError(lastError)}`, { cause: lastError });
+}
+
 /* ---------------------------- previous releases ---------------------------- */
 
 /**
@@ -221,21 +287,14 @@ async function loadPreviousReleases({ repo, fromGithub, dir, currentTag, keys })
     }
   }
   if (fromGithub) {
-    const headers = { accept: "application/vnd.github+json", "user-agent": "daex-release-layers" };
+    const headers = { accept: "application/vnd.github+json" };
     const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
     if (token) headers.authorization = `Bearer ${token}`;
-    const download = async (url) => {
-      const response = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(180_000) });
-      if (!response.ok) throw new Error(`GET ${url} answered HTTP ${response.status}`);
-      return Buffer.from(await response.arrayBuffer());
-    };
+    // Release assets are public: no token goes to the CDN they redirect to.
+    const download = (url) => downloadWithRetry(url);
     for (let page = 1; page <= 2; page += 1) {
-      const response = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=100&page=${page}`, {
-        headers,
-        signal: AbortSignal.timeout(30_000),
-      });
-      if (!response.ok) throw new Error(`GitHub releases list answered HTTP ${response.status}`);
-      const releases = await response.json();
+      const listUrl = `https://api.github.com/repos/${repo}/releases?per_page=100&page=${page}`;
+      const releases = JSON.parse((await downloadWithRetry(listUrl, { headers, timeoutMs: 30_000 })).toString("utf8"));
       for (const release of releases) {
         if (release.draft || release.tag_name === currentTag) continue;
         const asset = (name) => release.assets?.find((entry) => entry.name === name);
@@ -476,7 +535,7 @@ export async function buildSignedLayers({
       try {
         base = await readBaseTar(entry, component);
       } catch (error) {
-        console.warn(`[layers] No ${component} patch from ${entry.release.tag}: ${error instanceof Error ? error.message : error}`);
+        console.warn(`[layers] No ${component} patch from ${entry.release.tag}: ${describeFetchError(error)}`);
       }
       if (!base) continue;
       const current = components[component];
