@@ -95,17 +95,27 @@ login per machine.
 | Cursor | `cursorAuth/accessToken` in Cursor's `state.vscdb` (not refreshed) | `cursor.com/api/usage-summary` with the `WorkosCursorSessionToken` cookie |
 | Copilot | `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`, Copilot `hosts.json`, else `gh auth token` (at most every 15 min) | `api.github.com/copilot_internal/user`; the SDK's account quota as fallback |
 | Grok | bearer in `~/.grok/auth.json` (`GROK_HOME`) or `GROK_OAUTH_TOKEN` | `cli-chat-proxy.grok.com/v1/billing?format=credits` |
-| OpenCode | `OPENCODE_API_KEY` or an OpenCode/Zen key in `auth.json`, else the Go console login in `opencode.db` | `opencode.ai/zen/go/v1/usage`, or the console status with `x-org-id`; an expired console access token is renewed through OpenCode's own device-token endpoint and the rotated pair is written back (see below) |
+| OpenCode | `OPENCODE_API_KEY` or an OpenCode/Zen key in `auth.json`; else the login in `opencode.db`, from OpenCode 2.0's `credential` table (where ADE's own panel signs in) or the 1.x `account` table; a pasted Zen key there reads Zen, not the Go plan | `opencode.ai/zen/go/v1/usage`, or the console status with `x-org-id`; an expired console access token is renewed through OpenCode's own device-token endpoint and the rotated pair is written back (see below) |
 | Kimi | Kimi Code's own token file, found as Kimi does (`shared/kimiCodeLogin.ts`); keyring logins not read | `{base}/usages` and `{base}/me` |
 | Muse | none; readings arrive over MSP from a running Muse chat (`usage/read`, `usage/changed`) | none (in-process only) |
 | Antigravity | none read by DAEX; agy uses its own sign-in (`antigravityLiveQuota.ts`) | `agy -p /usage` then `agy -p /credits` (`--output-format json`), headless from the pinned copy, 20 s each with a tree kill |
 
-**OpenCode's console login.** The Go console access token expires every three
-days. DAEX renews it with OpenCode's own device-token endpoint
+**OpenCode's console login.** OpenCode 2.0 keeps the opencode.ai login in its
+`credential` table (`integration_id = 'opencode'`, an oauth `access`/`refresh`
+pair with the workspace in `metadata.orgID`) and can leave the 1.x `account`
+table without a session token, so a sign-in made from DAEX's own Providers
+panel is only visible through that row. DAEX reads both: a working `credential`
+login wins, `account` answers older stores, and a pasted Zen key in
+`credential` is used only when the store has no working console login, because
+it reads different meters.
+
+The Go console access token expires every three days. DAEX renews it with
+OpenCode's own device-token endpoint
 (`opencode.ai/console/auth/device/token`, `client_id=opencode-cli`) and writes
-the rotated access and refresh tokens back to the `account` row, the same
-refresh the CLI runs on its next start. The write is conditional on the row
-still holding the refresh token it used, so a CLI login that refreshed first is
+the rotated access and refresh tokens back to the row it read them from — the
+`account` columns, or the `credential` row's JSON `value` — the same refresh
+the CLI runs on its next start. The write is conditional on the row still
+holding the refresh token it used, so a CLI login that refreshed first is
 never overwritten. A refresh that fails shows OpenCode with "console session
 expired; run `opencode` once to renew it" instead of hiding the provider.
 
