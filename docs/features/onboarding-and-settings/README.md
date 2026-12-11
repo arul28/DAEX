@@ -160,13 +160,13 @@ Renderer components are under `renderer/components/`.
 
 **First run and help**
 
-- `onboarding/FirstRunSetup.tsx`, `FirstRunFlow.tsx`, `FirstRunSteps.tsx`,
-  `FirstRunAgents.tsx`, `FirstRunAgentRail.tsx`, `FirstRunChatPicker.tsx`:
-  2-step desktop first-run setup (Sign in → combined "Ready your workspace"
-  card with auto-detected local agents and git projects, landing directly on
-  Chat-First Home with the top imported project pre-selected).
-  `onboarding/OnboardingBootstrap.tsx` re-shows it over the app ("Show me
-  around again").
+- `onboarding/FirstRunFlow.tsx`, `FirstRunSteps.tsx`, `FirstRunAgents.tsx`,
+  `FirstRunAgentRail.tsx`, `FirstRunChatPicker.tsx`:
+  2-step desktop first-run setup (Sign in → `FirstRunProjects` to pick local
+  git projects and optional chat imports, landing directly on Focus Home with
+  the top imported project pre-selected while local agents auto-detect in the
+  background). `onboarding/OnboardingBootstrap.tsx` re-shows it over the app
+  ("Show me around again").
 - `onboarding/useOnboardingChatImport.ts`,
   `renderer/onboarding/pendingChatImports.ts`: chat import on first open.
 - `onboarding/tour/`: the guided tour; `renderer/onboarding/onboardingProgress.ts`.

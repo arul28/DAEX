@@ -201,19 +201,22 @@ export async function addFirstRunProjects(
  * tabs beside it, unopened. "Open a project from GitHub" goes to Home and its
  * Add project window instead.
  */
-export function showFirstRunProjects(result: FirstRunResult): void {
+export function showFirstRunProjects(result: FirstRunResult, options?: { landOnHome?: boolean }): void {
   const store = useAppStore.getState();
   if (result.fromGithub) {
     if (store.project) store.openNewTab();
     requestAddProject();
     return;
   }
-  const first = result.rootPaths[0];
-  if (!first) return;
-  if (!store.project || store.showWelcome) {
-    rememberFirstRunPreferredProject(first);
+  const first = result.rootPaths[0] ?? null;
+  if (options?.landOnHome || !store.project || store.showWelcome) {
+    if (first) rememberFirstRunPreferredProject(first);
+    if (options?.landOnHome && store.project && !store.showWelcome) {
+      store.openNewTab();
+    }
     return;
   }
+  if (!first) return;
   store.setOpenProjectTabRoots((current) => [
     ...current,
     ...result.rootPaths.filter((rootPath) => !current.some((open) => arePathsEqual(open, rootPath))),

@@ -39,24 +39,24 @@ type GateStep = FirstRunStepId | "sign-in";
 const STEP_SHOWN: Record<GateStep, OnboardingAction> = {
   welcome: "onboarding_welcome_shown",
   "sign-in": "onboarding_sign_in_shown",
-  setup: "onboarding_projects_shown",
+  projects: "onboarding_projects_shown",
 };
 
 /**
  * What the desktop gate shows (2 clean steps):
  * 1. Welcome + Sign in (until signed in)
- * 2. One combined "Ready your workspace" card (`setup`: agents + projects)
+ * 2. Bring your projects in (`FirstRunProjects`) — then lands directly on Focus Home
  */
 function gateStep(checking: boolean, firstRun: FirstRunPhase, signedIn: boolean): GateStep | null {
   if (checking) return null;
   if (!signedIn) return "sign-in";
-  return firstRun === "setup" ? "setup" : null;
+  return firstRun === "projects" ? "projects" : null;
 }
 
 /**
  * The desktop gate, in 2 steps:
  * 1. Welcome + Sign in
- * 2. Ready your workspace (auto-detected agents + recent git projects)
+ * 2. Bring your projects in (`FirstRunProjects`)
  * A computer that finished or skipped setup before only ever sees sign-in.
  */
 function DesktopLaunchGate({ children }: LaunchGateProps) {
@@ -97,8 +97,8 @@ function DesktopLaunchGate({ children }: LaunchGateProps) {
     void window.ade.app.resolveLaunchGate().catch(() => undefined);
     const setupResult = setupResultRef.current;
     setupResultRef.current = null;
-    // Setup's first project opens, where the tour starts; its first open brings its chats in.
-    if (setupResult) showFirstRunProjects(setupResult);
+    // Land cleanly on Focus Home with the top imported project pre-selected.
+    if (setupResult) showFirstRunProjects(setupResult, { landOnHome: true });
   }, []);
 
   useEffect(() => {
@@ -121,9 +121,9 @@ function DesktopLaunchGate({ children }: LaunchGateProps) {
     if (!step || resolved) return;
     notifyDesktopWindowReady();
     // Sign-in alone (firstRun === "done") is a signed-out return, not first run.
-    if (step !== "sign-in" || firstRun === "setup") captureOnboarding(STEP_SHOWN[step]);
+    if (step !== "sign-in" || firstRun === "projects") captureOnboarding(STEP_SHOWN[step]);
     // Warm project discovery while the user signs in so Step 2 opens ready.
-    if (step === "sign-in" && firstRun === "setup") {
+    if (step === "sign-in" && firstRun === "projects") {
       void prefetchOnboardingDiscovery().catch(() => undefined);
     }
   }, [firstRun, resolved, step]);
@@ -163,10 +163,10 @@ function DesktopLaunchGate({ children }: LaunchGateProps) {
         <div className="ade-gate-stack" key="sign-in">
           <GlassSignInCard
             configured={status.configured !== false}
-            subtitle={firstRun === "setup"
+            subtitle={firstRun === "projects"
               ? "Claude, Codex, Cursor, and more — on your computer or in the cloud."
               : undefined}
-            // During first run, signing in moves straight to "Ready your workspace";
+            // During first run, signing in moves straight to "Bring your projects in";
             // for returning users, the gate opens immediately.
             onSignedIn={() => {
               if (firstRunRef.current === "done") enterAde();

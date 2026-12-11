@@ -8,8 +8,9 @@ import { HomeAppButton, openMusicApp } from "../music/musicApps";
 import { musicTabAvailable } from "../music/musicTab";
 import {
   AppWindow,
+  ArrowUpRight,
+  ChatCenteredText,
   ChatCircleDots,
-  DownloadSimple,
   Eye,
   FolderOpen,
   GitMerge,
@@ -18,6 +19,7 @@ import {
   MusicNotes,
   Plus,
   SlidersHorizontal,
+  SquaresFour,
   Trash,
 } from "@phosphor-icons/react";
 import type { AccountProjectView } from "../../../shared/accountProject";
@@ -1346,6 +1348,43 @@ export function ProjectWelcomePage() {
 
       <HomeDataContext.Provider value={homeData}>
       <HomeRenderWidgetContext.Provider value={renderWidget}>
+      {/* Fixed top-right utility cluster: identical spot across Focus, Hybrid, and Dashboard.
+          In Dashboard/Hybrid edit mode, HomeEditTools moves into normal flow above the grid
+          so it never overlaps the greeting or widgets on narrow windows. */}
+      {!editingHome || homeMode === "chat" ? (
+        <div className="ade-home-corner-tools" data-editing={editingHome ? "true" : undefined}>
+          {editingHome ? (
+            <Suspense fallback={null}>
+              <HomeEditTools onDone={() => setEditingHome(false)} />
+            </Suspense>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="ade-home-action ade-home-customize"
+                data-testid="home-mode-toggle"
+                aria-label={homeMode === "dashboard" ? "Switch to Focus view" : "Switch to Dashboard"}
+                title={homeMode === "dashboard" ? "Switch to Focus view" : "Switch to Dashboard"}
+                onClick={() => switchChatDashboard(homeMode === "dashboard" ? "chat" : "dashboard")}
+              >
+                {homeMode === "dashboard" ? <ChatCenteredText size={15} aria-hidden /> : <SquaresFour size={15} aria-hidden />}
+              </button>
+              <button
+                type="button"
+                className="ade-home-action ade-home-customize"
+                data-onboarding-anchor="home-customize"
+                aria-label="Customize home page"
+                title="Customize home page"
+                onClick={() => setEditingHome(true)}
+              >
+                <SlidersHorizontal size={15} aria-hidden />
+              </button>
+              <HelpMenu className="ade-home-action ade-home-customize" iconSize={16} />
+            </>
+          )}
+        </div>
+      ) : null}
+
       <div
         ref={homeContainerRef}
         className="ade-home"
@@ -1358,248 +1397,145 @@ export function ProjectWelcomePage() {
         } as CSSProperties}
       >
         {homeMode === "chat" ? (
-          <>
-            <header className="ade-home-chat-topbar">
-              <div className="ade-home-actions">
-                {editingHome ? (
-                  <Suspense fallback={null}>
-                    <HomeEditTools onDone={() => setEditingHome(false)} />
-                  </Suspense>
-                ) : (
-                  <>
-                    <div className="ade-home-mode-switch" role="group" aria-label="Home view" data-testid="home-mode-switch">
-                      <button
-                        type="button"
-                        aria-pressed={true}
-                        onClick={() => switchChatDashboard("chat")}
-                      >
-                        Chat
-                      </button>
-                      <button
-                        type="button"
-                        aria-pressed={false}
-                        onClick={() => switchChatDashboard("dashboard")}
-                      >
-                        Dashboard
-                      </button>
-                    </div>
-                    <button
-                      type="button"
-                      className="ade-home-action ade-home-customize"
-                      data-onboarding-anchor="home-customize"
-                      aria-label="Customize home page"
-                      title="Customize home page"
-                      onClick={() => setEditingHome(true)}
-                    >
-                      <SlidersHorizontal size={15} aria-hidden />
-                    </button>
-                    <HelpMenu className="ade-home-action ade-home-customize" iconSize={16} />
-                  </>
-                )}
-              </div>
-            </header>
-
-            <div className="ade-home-chat-stage">
-              <div className="ade-home-chat-column">
-                <div className="ade-home-chat-brand">
-                  <div className="ade-home-chat-wordmark">
-                    <AdeWordmark alt={BRAND.NAME} className="h-full w-full object-contain" draggable={false} />
-                  </div>
-                  <h1 className="ade-home-chat-greeting">
-                    {greetingFor(new Date().getHours())}
-                    {firstName ? `, ${firstName}` : ""}.
-                  </h1>
+          <div className="ade-home-chat-stage">
+            <div className="ade-home-chat-column">
+              <div className="ade-home-chat-brand">
+                <div className="ade-home-chat-wordmark">
+                  <AdeWordmark alt={BRAND.NAME} className="h-full w-full object-contain" draggable={false} />
                 </div>
-
-                {!editingHome ? (
-                  <GithubCloudReadyCard state={getStarted} onAddProject={() => setProjectBrowserOpen(true)} />
-                ) : null}
-                {rowError ? (
-                  <Banner
-                    layout="inline"
-                    style={{ maxWidth: 560, width: "100%" }}
-                    model={{
-                      id: "welcome-row-error",
-                      tone: "error",
-                      title: <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{rowError}</span>,
-                      ariaLabel: rowError,
-                    }}
-                  />
-                ) : null}
-                {recentListError ? (
-                  <Banner
-                    layout="inline"
-                    style={{ maxWidth: 560, width: "100%" }}
-                    model={{
-                      id: "welcome-recents-load-error",
-                      tone: "warning",
-                      title: `${BRAND.NAME} couldn't read your recent projects`,
-                      detail: recentListError,
-                      actions: [{ label: "Retry", onClick: loadRecentProjects }],
-                      dismiss: { onDismiss: () => setRecentListError(null) },
-                    }}
-                  />
-                ) : null}
-                {webZeroMachines ? <WebZeroMachines notice={webZeroMachines} /> : null}
-
-                <Suspense fallback={<div className="ade-liquid-glass ade-liquid-glass-strong h-[92px] w-full rounded-[var(--chat-radius-shell)]" />}>
-                  <HomeComposer
-                    groups={pickerGroups}
-                    selected={selectedComposerTarget}
-                    onSelectTarget={handleSelectComposerTarget}
-                    webMode={webMode}
-                    hasOwnComputer={hasOwnComputer}
-                    showChatWithoutProject={showChatWithoutProject}
-                    onAddedAccountProject={handleAddedAccountProject}
-                    onSubmit={handleHomeComposerSubmit}
-                    draft={composerDraft}
-                    onDraftChange={setComposerDraft}
-                    files={composerFiles}
-                    onFilesChange={setComposerFiles}
-                    submitting={composerSubmitting}
-                    autoFocus
-                  />
-                </Suspense>
-
-                {/* Cleanly outside the prompt box: Web desktop-install companion pill (0 projects / 0 computers) + subtle secondary action strip. */}
-                {webMode && !hasOwnComputer && homeRows.length === 0 ? (
-                  <button
-                    type="button"
-                    className="ade-home-install-pill"
-                    data-testid="home-install-desktop-pill"
-                    onClick={() => openExternalUrl(ADE_DOWNLOAD_PAGE_URL)}
-                  >
-                    <Laptop size={14} aria-hidden />
-                    <span>Install the desktop app</span>
-                    <DownloadSimple size={12} aria-hidden />
-                  </button>
-                ) : null}
-
-                <div className="ade-home-secondary-strip" aria-label="Quick destinations">
-                  <button
-                    type="button"
-                    className="ade-home-secondary-pill"
-                    data-tour="project.welcomeAddButton"
-                    data-onboarding-anchor="add-project"
-                    onClick={() => setProjectBrowserOpen(true)}
-                  >
-                    <Plus size={13} aria-hidden />
-                    <span>Add project</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="ade-home-secondary-pill"
-                    title={BRAND.BOTS_NAME}
-                    data-testid="home-scouts-button"
-                    onClick={() => (webMode && activeWebMachine ? openWebChats() : navigate("/bots"))}
-                  >
-                    <BotsCluster size={14} />
-                    <span>{BRAND.BOTS_NAME}</span>
-                    <BotsTabBadge needsYouOnly />
-                  </button>
-                  {browserAvailable ? (
-                    <button
-                      type="button"
-                      className="ade-home-secondary-pill"
-                      aria-label="Browser"
-                      title="Browser"
-                      onClick={() => navigate(BROWSER_TAB_ROUTE)}
-                    >
-                      <Globe size={14} aria-hidden />
-                      <span>Browser</span>
-                    </button>
-                  ) : null}
-                  {musicAvailable && !hiddenApps.includes("appleMusic") ? <HomeAppButton app="appleMusic" /> : null}
-                  {musicAvailable && !hiddenApps.includes("spotify") ? <HomeAppButton app="spotify" /> : null}
-                </div>
+                <h1 className="ade-home-chat-greeting">
+                  {greetingFor(new Date().getHours())}
+                  {firstName ? `, ${firstName}` : ""}.
+                </h1>
               </div>
+
+              {!editingHome ? (
+                <GithubCloudReadyCard state={getStarted} onAddProject={() => setProjectBrowserOpen(true)} />
+              ) : null}
+              {rowError ? (
+                <Banner
+                  layout="inline"
+                  style={{ maxWidth: 560, width: "100%" }}
+                  model={{
+                    id: "welcome-row-error",
+                    tone: "error",
+                    title: <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{rowError}</span>,
+                    ariaLabel: rowError,
+                  }}
+                />
+              ) : null}
+              {recentListError ? (
+                <Banner
+                  layout="inline"
+                  style={{ maxWidth: 560, width: "100%" }}
+                  model={{
+                    id: "welcome-recents-load-error",
+                    tone: "warning",
+                    title: `${BRAND.NAME} couldn't read your recent projects`,
+                    detail: recentListError,
+                    actions: [{ label: "Retry", onClick: loadRecentProjects }],
+                    dismiss: { onDismiss: () => setRecentListError(null) },
+                  }}
+                />
+              ) : null}
+              {webZeroMachines ? <WebZeroMachines notice={webZeroMachines} /> : null}
+
+              <Suspense fallback={<div className="ade-liquid-glass ade-liquid-glass-strong h-[92px] w-full rounded-[var(--chat-radius-shell)]" />}>
+                <HomeComposer
+                  groups={pickerGroups}
+                  selected={selectedComposerTarget}
+                  onSelectTarget={handleSelectComposerTarget}
+                  webMode={webMode}
+                  hasOwnComputer={hasOwnComputer}
+                  showChatWithoutProject={showChatWithoutProject}
+                  onAddedAccountProject={handleAddedAccountProject}
+                  onSubmit={handleHomeComposerSubmit}
+                  draft={composerDraft}
+                  onDraftChange={setComposerDraft}
+                  files={composerFiles}
+                  onFilesChange={setComposerFiles}
+                  submitting={composerSubmitting}
+                  autoFocus
+                />
+              </Suspense>
+
+              {/* Quiet inline desktop link only on Web when the person has no computers or projects yet. */}
+              {webMode && !hasOwnComputer && homeRows.length === 0 ? (
+                <button
+                  type="button"
+                  className="ade-home-install-link"
+                  data-testid="home-install-desktop-pill"
+                  onClick={() => openExternalUrl(ADE_DOWNLOAD_PAGE_URL)}
+                >
+                  <Laptop size={13} aria-hidden />
+                  <span>Prefer running locally? Download {BRAND.NAME} Desktop</span>
+                  <ArrowUpRight size={12} aria-hidden />
+                </button>
+              ) : null}
             </div>
-          </>
+          </div>
         ) : (
           <>
-            <WelcomeHero
-              headline={headline}
-              onHeadline={openHeadlineTarget}
-              machinesOnline={machinesOnline}
-              machinesTotal={machineRows.length}
-              actions={editingHome ? (
+            {editingHome ? (
+              <div className="ade-home-edit-bar">
                 <Suspense fallback={null}>
                   <HomeEditTools onDone={() => setEditingHome(false)} />
                 </Suspense>
-              ) : (
-                <>
-                  <HomeAction
-                    icon={Plus}
-                    primary
-                    label="Add project"
-                    tour="project.welcomeAddButton"
-                    onboardingAnchor="add-project"
-                    onClick={() => setProjectBrowserOpen(true)}
-                  />
-                  {showChatWithoutProject ? (
+              </div>
+            ) : (
+              <WelcomeHero
+                headline={headline}
+                onHeadline={openHeadlineTarget}
+                machinesOnline={machinesOnline}
+                machinesTotal={machineRows.length}
+                actions={(
+                  <>
                     <HomeAction
-                      icon={ChatCircleDots}
-                      label={webMode && activeWebMachine ? `Chat on ${activeWebMachine.name}` : "Chat without a project"}
-                      onClick={() => (webMode ? openWebChats() : navigate("/bots"))}
+                      icon={Plus}
+                      primary
+                      label="Add project"
+                      tour="project.welcomeAddButton"
+                      onboardingAnchor="add-project"
+                      onClick={() => setProjectBrowserOpen(true)}
                     />
-                  ) : null}
-                  {/* DAEX Scouts: the person's own scouts as its icon, and how many need them. */}
-                  <button
-                    type="button"
-                    className="ade-home-action"
-                    title={BRAND.BOTS_NAME}
-                    data-testid="home-scouts-button"
-                    onClick={() => (webMode && activeWebMachine ? openWebChats() : navigate("/bots"))}
-                  >
-                    <BotsCluster size={16} />
-                    <span className="ade-home-action-label">{BRAND.BOTS_NAME}</span>
-                    <BotsTabBadge needsYouOnly />
-                  </button>
-                  {/* The desktop's own browser and Apple Music, each a tab of its
-                      own, as square app-icon buttons beside the text actions. */}
-                  {browserAvailable ? (
+                    {showChatWithoutProject ? (
+                      <HomeAction
+                        icon={ChatCircleDots}
+                        label={webMode && activeWebMachine ? `Chat on ${activeWebMachine.name}` : "Chat without a project"}
+                        onClick={() => (webMode ? openWebChats() : navigate("/bots"))}
+                      />
+                    ) : null}
+                    {/* DAEX Scouts: the person's own scouts as its icon, and how many need them. */}
                     <button
                       type="button"
-                      className="ade-home-action ade-home-icon-action"
-                      aria-label="Browser"
-                      title="Browser"
-                      onClick={() => navigate(BROWSER_TAB_ROUTE)}
+                      className="ade-home-action"
+                      title={BRAND.BOTS_NAME}
+                      data-testid="home-scouts-button"
+                      onClick={() => (webMode && activeWebMachine ? openWebChats() : navigate("/bots"))}
                     >
-                      <Globe size={17} aria-hidden />
+                      <BotsCluster size={16} />
+                      <span className="ade-home-action-label">{BRAND.BOTS_NAME}</span>
+                      <BotsTabBadge needsYouOnly />
                     </button>
-                  ) : null}
-                  {musicAvailable && !hiddenApps.includes("appleMusic") ? <HomeAppButton app="appleMusic" /> : null}
-                  {musicAvailable && !hiddenApps.includes("spotify") ? <HomeAppButton app="spotify" /> : null}
-                  <div className="ade-home-mode-switch" role="group" aria-label="Home view" data-testid="home-mode-switch">
-                    <button
-                      type="button"
-                      aria-pressed={homeMode !== "dashboard"}
-                      onClick={() => switchChatDashboard("chat")}
-                    >
-                      Chat
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={homeMode === "dashboard"}
-                      onClick={() => switchChatDashboard("dashboard")}
-                    >
-                      Dashboard
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    className="ade-home-action ade-home-customize"
-                    data-onboarding-anchor="home-customize"
-                    aria-label="Customize home page"
-                    title="Customize home page"
-                    onClick={() => setEditingHome(true)}
-                  >
-                    <SlidersHorizontal size={15} aria-hidden />
-                  </button>
-                  <HelpMenu className="ade-home-action ade-home-customize" iconSize={16} />
-                </>
-              )}
-            />
+                    {/* The desktop's own browser and Apple Music, each a tab of its
+                        own, as square app-icon buttons beside the text actions. */}
+                    {browserAvailable ? (
+                      <button
+                        type="button"
+                        className="ade-home-action ade-home-icon-action"
+                        aria-label="Browser"
+                        title="Browser"
+                        onClick={() => navigate(BROWSER_TAB_ROUTE)}
+                      >
+                        <Globe size={17} aria-hidden />
+                      </button>
+                    ) : null}
+                    {musicAvailable && !hiddenApps.includes("appleMusic") ? <HomeAppButton app="appleMusic" /> : null}
+                    {musicAvailable && !hiddenApps.includes("spotify") ? <HomeAppButton app="spotify" /> : null}
+                  </>
+                )}
+              />
+            )}
 
             {!editingHome ? (
               <GithubCloudReadyCard state={getStarted} onAddProject={() => setProjectBrowserOpen(true)} />

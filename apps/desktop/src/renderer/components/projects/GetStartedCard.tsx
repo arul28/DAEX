@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { CheckCircle, Cloud, DownloadSimple, GithubLogo, Laptop, Lock, X } from "@phosphor-icons/react";
+import { ArrowUpRight, CheckCircle, Cloud, GithubLogo, Laptop, Lock, X } from "@phosphor-icons/react";
 import { SetupSteps, type SetupStep } from "./SetupSteps";
 import { githubSignInFailureDetail, startGithubAccountAppSignIn, useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { markGithubCloudConnectIntent, setGithubCloudReady, useGithubCloudReady } from "../../lib/githubCloudReturn";
@@ -339,37 +339,27 @@ export function GithubCloudReadyCard({
 }
 
 /**
- * Equal, clean Desktop option on empty Web Home (`machines.length === 0`) so
- * desktop visitors who landed on web can run locally with no cloud needed.
+ * Quiet inline Desktop download link on empty Web Dashboard (`machines.length === 0`).
  */
 export function DesktopDownloadCard() {
   return (
-    <section
-      className="kit-card ade-get-started"
-      aria-label={`Or install ${BRAND.NAME} Desktop`}
+    <div
+      className="flex items-center gap-1.5 text-[12px]"
+      style={{ maxWidth: 520, width: "100%", flex: "none", color: "var(--kit-text-3)" }}
       data-testid="ade-desktop-download-card"
     >
-      <div className="kit-card-body flex flex-wrap items-center gap-3">
-        <Laptop size={18} aria-hidden style={{ color: "var(--kit-text-2)", flex: "none" }} />
-        <div className="min-w-0 flex-1">
-          <div className="text-[13px] font-semibold" style={{ color: "var(--kit-text-1)" }}>
-            Or install {BRAND.NAME} Desktop
-          </div>
-          <div className="text-[12px]" style={{ color: "var(--kit-text-2)" }}>
-            Run locally on your own computer — no cloud needed.
-          </div>
-        </div>
-        <button
-          type="button"
-          className="kit-btn"
-          data-size="sm"
-          onClick={() => openExternalUrl(ADE_DOWNLOAD_PAGE_URL)}
-        >
-          <DownloadSimple size={13} aria-hidden />
-          Download {BRAND.NAME} Desktop
-        </button>
-      </div>
-    </section>
+      <Laptop size={13} aria-hidden style={{ flex: "none" }} />
+      <span>Prefer running locally?</span>
+      <button
+        type="button"
+        className="inline-flex items-center gap-0.5 border-0 bg-transparent p-0 font-medium underline-offset-2 hover:underline"
+        style={{ color: "var(--kit-text-2)", cursor: "pointer" }}
+        onClick={() => openExternalUrl(ADE_DOWNLOAD_PAGE_URL)}
+      >
+        <span>Download {BRAND.NAME} Desktop</span>
+        <ArrowUpRight size={12} aria-hidden />
+      </button>
+    </div>
   );
 }
 

@@ -1,23 +1,25 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { markPrivacyPolicyNoticeSeen } from "../../lib/privacyPolicyNotice";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { markOnboardingStarted, skipOnboarding } from "../../onboarding/onboardingProgress";
 import type { FirstRunResult } from "./FirstRunFlow";
 
 // The step screens load when setup runs, not with every launch.
-const FirstRunSetup = lazy(() => import("./FirstRunSetup").then((module) => ({ default: module.FirstRunSetup })));
 const FirstRunWelcome = lazy(() => import("./FirstRunFlow").then((module) => ({ default: module.FirstRunWelcome })));
+const FirstRunProjects = lazy(() => import("./FirstRunFlow").then((module) => ({ default: module.FirstRunProjects })));
 
 /**
  * The first-run step machine both hosts run:
- * - Desktop (`LaunchGate.tsx`): Step 1 Sign in -> Step 2 combined "Ready your
- *   workspace" (`FirstRunSetup`: local agents + recent git projects) -> lands
- *   directly on Chat-First Home with the top imported project pre-selected.
+ * - Desktop (`LaunchGate.tsx`): Step 1 Sign in -> Step 2 original
+ *   `FirstRunProjects` ("Bring your projects in") -> lands cleanly on
+ *   Focus Home with the top added project pre-selected in the Project Picker.
+ *   Local agents auto-detect silently (and `ModelPicker` keeps all models visible).
  * - Replay (`OnboardingBootstrap.tsx`, "Show me around again"): shows
- *   `FirstRunSetup` on Desktop (or `FirstRunWelcome` on Web).
- * - Web first visit: lands straight on Chat-First Home with no blocking card.
+ *   `FirstRunProjects` on Desktop (or `FirstRunWelcome` on Web).
+ * - Web first visit: lands straight on Focus Home with no blocking card.
  */
 
-export type FirstRunStepId = "welcome" | "setup";
+export type FirstRunStepId = "welcome" | "projects";
 
 /** `checking` until the welcome state is read; `done` when setup is over or never needed. */
 export type FirstRunPhase = "checking" | FirstRunStepId | "done";
@@ -26,9 +28,7 @@ export type FirstRunSteps = {
   phase: FirstRunPhase;
   /** Only the welcome card (ADE Web replay): no local setup steps follow it. */
   welcomeOnly: boolean;
-  /** Skip the local agents section (replay over a remote project tab). */
-  skipAgents: boolean;
-  /** Start over at setup (the help menu's "Show me around again"). */
+  /** Start over at projects/welcome (the help menu's "Show me around again"). */
   restart: () => void;
   /** The welcome card's start button (Web replay). */
   start: () => void;
@@ -40,7 +40,6 @@ export type FirstRunSteps = {
 
 export function useFirstRunSteps({
   enabled = true,
-  skipAgents = false,
   welcomeOnly = false,
   onFinish,
   onSkip,
@@ -49,9 +48,7 @@ export function useFirstRunSteps({
   enabled?: boolean;
   /** Only the welcome card: its start button finishes setup (ADE Web, which has no computer of its own to set up). */
   welcomeOnly?: boolean;
-  /**
-   * Omit the local agents section when replaying over a remote project tab.
-   */
+  /** Retained for caller compatibility; local agents auto-detect in the background. */
   skipAgents?: boolean;
   onFinish?: (result: FirstRunResult) => void;
   onSkip?: () => void;
@@ -61,7 +58,7 @@ export function useFirstRunSteps({
   useEffect(() => {
     if (!enabled) return undefined;
     let cancelled = false;
-    // Web lands straight on Chat-First Home (no blocking first-run card);
+    // Web lands straight on Focus Home (no blocking first-run card);
     // Desktop checks whether this computer has completed or dismissed setup.
     const due = isWebClientMode()
       ? Promise.resolve(false)
@@ -71,9 +68,8 @@ export function useFirstRunSteps({
     void due
       .then((fresh) => {
         if (cancelled) return;
-        if (fresh && !welcomeOnly) markOnboardingStarted();
         // A replay that started while the state was being read wins.
-        setPhase((current) => (current === "checking" ? (fresh ? (welcomeOnly ? "welcome" : "setup") : "done") : current));
+        setPhase((current) => (current === "checking" ? (fresh ? (welcomeOnly ? "welcome" : "projects") : "done") : current));
       })
       .catch(() => {
         if (!cancelled) {
@@ -86,9 +82,10 @@ export function useFirstRunSteps({
     };
   }, [enabled, welcomeOnly]);
 
-  const restart = useCallback(() => setPhase(welcomeOnly ? "welcome" : "setup"), [welcomeOnly]);
+  const restart = useCallback(() => setPhase(welcomeOnly ? "welcome" : "projects"), [welcomeOnly]);
 
   const close = useCallback((skipTour: boolean) => {
+    markPrivacyPolicyNoticeSeen();
     if (skipTour) skipOnboarding();
     else markOnboardingStarted();
     setPhase("done");
@@ -99,6 +96,9 @@ export function useFirstRunSteps({
   const dismiss = useCallback(() => close(false), [close]);
 
   const finish = useCallback((result: FirstRunResult) => {
+    // A user finishing first-run setup just agreed to the current policy; never
+    // ambush them with "We updated our Privacy Policy" immediately afterward.
+    markPrivacyPolicyNoticeSeen();
     setPhase("done");
     void window.ade.app.markWelcomeVideoSeen("completed").catch(() => undefined);
     onFinish?.(result);
@@ -106,10 +106,10 @@ export function useFirstRunSteps({
 
   const start = useCallback(() => {
     if (welcomeOnly) finish({ rootPaths: [] });
-    else setPhase("setup");
+    else setPhase("projects");
   }, [finish, welcomeOnly]);
 
-  return { phase, welcomeOnly, skipAgents, restart, start, skip, dismiss, finish };
+  return { phase, welcomeOnly, restart, start, skip, dismiss, finish };
 }
 
 /** One first-run card on the gate's glass. Give it `key={step}` so each step mounts fresh. */
@@ -124,9 +124,8 @@ export function FirstRunStep({ step, steps }: { step: FirstRunStepId; steps: Fir
             skipLabel={steps.welcomeOnly ? "Skip the tour" : "Skip setup"}
           />
         ) : null}
-        {step === "setup" ? (
-          <FirstRunSetup
-            skipAgents={steps.skipAgents}
+        {step === "projects" ? (
+          <FirstRunProjects
             onDone={steps.finish}
             onSkip={() => steps.finish({ rootPaths: [] })}
           />
