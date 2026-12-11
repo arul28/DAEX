@@ -602,8 +602,13 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   async function tryGitSync(phone: CloudPhoneHeld, root: string): Promise<string | null> {
     const remote = await detectCleanGitRemote(root);
     if (!remote) return null;
-    const answer = await nomac(phone, "POST", "/sync/git", { url: remote.url, ref: remote.ref }, newKey()).catch(() => null);
+    const answer = await nomac(phone, "POST", "/sync/git", { url: remote.url, ref: remote.ref }, newKey()).catch((error: unknown) => {
+      ctx.logger?.warn?.("cloud_phone.nomac_sync_git_failed", { error: error instanceof Error ? error.message : String(error) });
+      return null;
+    });
     if (!answer) return null;
+    // Older hosts without `/sync/git` answer 404/405/501: fall back cleanly instead of treating the phone as gone.
+    if (answer.status === 404 || answer.status === 405 || answer.status === 501) return null;
     if (isGone(answer)) throw new CloudPhoneGoneError();
     if (answer.status === 200 && typeof answer.body?.root === "string" && answer.body.root) {
       ctx.logger?.info?.("cloud_phone.nomac_sync_git", { ref: remote.ref.slice(0, 12) });
@@ -619,7 +624,10 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
    * Returns workspace root on success, or null if unsupported so caller falls back.
    */
   async function tryDeltaSync(phone: CloudPhoneHeld, root: string): Promise<string | null> {
-    const plan = await prepareNomacDeltaSync(root).catch(() => null);
+    const plan = await prepareNomacDeltaSync(root).catch((error: unknown) => {
+      ctx.logger?.warn?.("cloud_phone.nomac_sync_delta_prepare_failed", { error: error instanceof Error ? error.message : String(error) });
+      return null;
+    });
     if (!plan) return null;
     const book = pageManifestEntries(plan.entries);
     if (book.length > SYNC_MAX_PAGES) return null;
@@ -639,11 +647,12 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
           pages: book.length,
           entries: pageEntries,
         });
-        if (isGone(answer)) throw new CloudPhoneGoneError();
+        // Older hosts without `/sync` manifest answer 404/405/501: fall back cleanly to full archive upload.
         if (answer.status === 404 || answer.status === 405 || answer.status === 501) {
           unsupported = true;
           return;
         }
+        if (isGone(answer)) throw new CloudPhoneGoneError();
         if (answer.status !== 200) throw failureOf(answer, "Syncing the project manifest");
         const listed = new Set(pageEntries.map((entry) => entry.path));
         const missingList = Array.isArray(answer.body?.missing) ? answer.body.missing : [];

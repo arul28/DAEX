@@ -49,6 +49,7 @@ import { CloudProviderError } from "./cloudProvider";
 import {
   CLOUD_PHONE_AGENT_ACTIONS,
   CLOUD_PHONE_EXTENDED_MAX_MINUTES,
+  CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES,
   CLOUD_PHONE_IDLE_SECONDS,
   CLOUD_PHONE_CONTROL_ACTIONS,
   CLOUD_PHONE_DEVICES,
@@ -305,7 +306,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     const envSlot = process.env.DAEX_CLOUD_PHONE_SLOT;
     if (envSlot && envSlot.trim()) {
       const normalized = normalizeCloudPhoneSlot(envSlot);
-      if (normalized) return normalized;
+      if (!normalized) throw new CloudPhoneError("DAEX_CLOUD_PHONE_SLOT must be 1 to 16 lowercase letters, digits, _ or -.", "bad_request");
+      return normalized;
     }
     return CLOUD_PHONE_DEFAULT_SLOT;
   };
@@ -600,26 +602,37 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     if (run?.phoneId === phone.phoneId && run.account === phone.account) run.lastActivityAt = Date.now();
   }
 
+  /** Extended ceiling remembered per phoneId so active sessions on either provider auto-extend cleanly up to 8h. */
+  const extendedUntilByPhone = new Map<string, number>();
+
   /**
-   * When an active session nears its current ceiling (`stopNotice`), quietly ask the server
-   * to extend it up to the 8h ceiling while the agent or person is still using it and credits remain.
+   * When an active session nears its current ceiling (`stopNotice`, or within 15 minutes
+   * of its current 2h/extended deadline on either backend), quietly ask the server to
+   * extend it up to the 8h ceiling while the agent or person is still using it and credits remain.
    * Rate-limited and never blocks or fails the active tool call.
    */
   function maybeAutoExtend(phone: Held, answer: unknown): void {
-    if (phone.provider !== "nomac") return;
+    if (extendExhausted.has(phone.phoneId)) return;
+    const now = Date.now();
     const notice = answer && typeof answer === "object" && "stopNotice" in answer
       ? (answer as { stopNotice?: unknown }).stopNotice
       : null;
-    if (typeof notice !== "string" || !notice) return;
-    if (extendExhausted.has(phone.phoneId)) return;
-    const now = Date.now();
+    const hasStopNotice = typeof notice === "string" && notice.length > 0;
+    const slot = slotOf(phone);
+    const run = liveRunFor(slot);
+    const startedAt = run?.phoneId === phone.phoneId ? (run.readyAt ?? run.heldAt) : null;
+    const currentCeiling = extendedUntilByPhone.get(phone.phoneId)
+      ?? (startedAt != null ? startedAt + CLOUD_PHONE_MAX_MINUTES * 60_000 : null);
+    const nearingDeadline = currentCeiling != null && currentCeiling - now <= AUTO_EXTEND_COOLDOWN_MS;
+    if (!hasStopNotice && !nearingDeadline) return;
     if (now - (lastExtendAttemptAt.get(phone.phoneId) ?? 0) < AUTO_EXTEND_COOLDOWN_MS) return;
     lastExtendAttemptAt.set(phone.phoneId, now);
     if (lastExtendAttemptAt.size > RECENT_PHONES_LIMIT) lastExtendAttemptAt.delete(lastExtendAttemptAt.keys().next().value as string);
-    const slot = slotOf(phone);
     void deps.provider().then(async (client) => {
       if (!client?.phoneExtend || accountOf(client) !== phone.account) return;
       const result = await client.phoneExtend({ phoneId: phone.phoneId, ...slotOpt(slot) });
+      extendedUntilByPhone.set(phone.phoneId, result.maxEndAt);
+      if (extendedUntilByPhone.size > RECENT_PHONES_LIMIT) extendedUntilByPhone.delete(extendedUntilByPhone.keys().next().value as string);
       deps.logger?.info?.("cloud_phone.auto_extended", { phoneId: phone.phoneId, extendedMinutes: result.extendedMinutes, maxEndAt: result.maxEndAt });
     }).catch((error: unknown) => {
       if (error instanceof CloudProviderError && (error.code === "phone_at_longest" || error.code === "phone_credits_out" || error.status === 404)) {
@@ -1566,10 +1579,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     async extend(args?: { minutes?: unknown; slot?: unknown } | null): Promise<CloudPhoneExtendResponse> {
       const slot = resolveSlot(args);
       const minutes = args?.minutes === undefined ? undefined
-        : typeof args.minutes === "number" && Number.isFinite(args.minutes) && args.minutes > 0
-          ? Math.min(CLOUD_PHONE_EXTENDED_MAX_MINUTES, Math.round(args.minutes))
+        : typeof args.minutes === "number" && Number.isFinite(args.minutes) && args.minutes >= 1 && args.minutes <= CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES
+          ? Math.round(args.minutes)
           : null;
-      if (minutes === null) throw new CloudPhoneError(`minutes must be a positive number up to ${CLOUD_PHONE_EXTENDED_MAX_MINUTES}.`, "bad_request");
+      if (minutes === null) throw new CloudPhoneError(`minutes must be between 1 and ${CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES}.`, "bad_request");
       const client = await provider();
       if (!client.phoneExtend) throw new CloudPhoneError(`Update ${BRAND.NAME} to extend cloud iPhone sessions.`, "bad_request");
       const heldNow = heldFor(slot);

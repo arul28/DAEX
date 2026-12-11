@@ -505,6 +505,7 @@ export type NomacProjectSyncPlan = {
 };
 
 const manifestHashCache = new Map<string, { scannedMs: number; files: Map<string, { size: number; mtimeMs: number; ctimeMs: number; ino: number; lf: boolean; sha256: string; normalizedSize: number }> }>();
+const MANIFEST_CACHE_MAX_PROJECTS = 16;
 const HASH_CONCURRENCY = 8;
 const RACY_MTIME_MS = 2_000;
 
@@ -515,7 +516,7 @@ function normalizeRemoteUrl(remote: string): string {
     const parsed = new URL(candidate);
     return `${parsed.hostname.toLowerCase()}/${parsed.pathname.replace(/^\/+|\/+$/g, "").replace(/\.git$/, "")}`;
   } catch {
-    return remote.replace(/\.git$/, "");
+    return remote.replace(/^[^@]+@/, "").replace(/\.git$/, "");
   }
 }
 
@@ -641,7 +642,13 @@ export async function prepareNomacDeltaSync(root: string): Promise<NomacProjectS
     }
   };
   await Promise.all(Array.from({ length: Math.min(HASH_CONCURRENCY, sortedFiles.length) }, worker));
+  manifestHashCache.delete(cacheKey);
   manifestHashCache.set(cacheKey, { scannedMs, files: nextCache });
+  while (manifestHashCache.size > MANIFEST_CACHE_MAX_PROJECTS) {
+    const oldest = manifestHashCache.keys().next().value;
+    if (oldest === undefined) break;
+    manifestHashCache.delete(oldest);
+  }
 
   return {
     projectId,
@@ -674,7 +681,7 @@ export async function detectCleanGitRemote(root: string): Promise<{ url: string;
       run("git", ["config", "--get", "remote.origin.url"], { cwd: root }),
     ]);
     if (topRes.code !== 0 || statusRes.code !== 0 || headRes.code !== 0 || remoteRes.code !== 0) return null;
-    if (fs.realpathSync(topRes.stdout.toString("utf8").trim()) !== fs.realpathSync(root)) return null;
+    if (pathComparisonKey(fs.realpathSync(topRes.stdout.toString("utf8").trim())) !== pathComparisonKey(fs.realpathSync(root))) return null;
     if (statusRes.stdout.toString("utf8").trim().length > 0) return null;
     const sha = headRes.stdout.toString("utf8").trim();
     if (!/^[0-9a-f]{40}$/i.test(sha)) return null;

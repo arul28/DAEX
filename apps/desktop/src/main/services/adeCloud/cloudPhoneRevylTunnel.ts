@@ -212,6 +212,8 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
     this.ws = undefined;
     if (ws) {
       ws.removeAllListeners();
+      // Keep a no-op error listener attached so cancelling an in-flight handshake never throws an uncaught error event.
+      ws.on("error", () => {});
       try { ws.close(); } catch { ws.terminate(); }
     }
     for (const entry of this.connections.values()) entry.socket.destroy();

@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { proofCitationMarkdown } from "../../desktop/src/shared/proofCitation";
-import { CLOUD_PHONE_BUILD_TIMEOUT_MS, CLOUD_PHONE_CALL_TIMEOUT_MS, CLOUD_PHONE_EXTENDED_MAX_MINUTES, CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_STATE_ACTIONS, cloudPhoneIdleMinutesOf } from "../../desktop/src/shared/cloudPhone";
+import { CLOUD_PHONE_BUILD_TIMEOUT_MS, CLOUD_PHONE_CALL_TIMEOUT_MS, CLOUD_PHONE_EXTENDED_MAX_MINUTES, CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES, CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_STATE_ACTIONS, cloudPhoneIdleMinutesOf } from "../../desktop/src/shared/cloudPhone";
 import { CLOUD_PHONE_ABILITIES, CLOUD_PHONE_ABILITY_WORDS, CLOUD_PHONE_DEFAULT_SLOT, CLOUD_PHONE_DEVICES, CLOUD_PHONE_FOLDS, cloudPhoneAbilitiesOf, isCloudPhoneDevice, normalizeCloudPhoneSlot } from "../../account-directory/src/cloud/contract";
 import {
   CLI_COMMAND_ALIASES,
@@ -168,7 +168,8 @@ function slotFromArgs(args: Args): string | null {
   const envSlot = process.env.DAEX_CLOUD_PHONE_SLOT?.trim();
   if (!envSlot) return null;
   const normalized = normalizeCloudPhoneSlot(envSlot);
-  return normalized && normalized !== CLOUD_PHONE_DEFAULT_SLOT ? normalized : null;
+  if (!normalized) throw new CliUsageError("DAEX_CLOUD_PHONE_SLOT must be 1 to 16 lowercase letters, digits, _ or -.");
+  return normalized === CLOUD_PHONE_DEFAULT_SLOT ? null : normalized;
 }
 
 const TUNNEL_IDLE_NOTE = "Tunnel traffic leaves the phone's 2-minute idle timer in effect. Use the phone's controls while you preview.";
@@ -346,8 +347,8 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
   extend: (args) => {
     const raw = flag(args, "--minutes") ?? args.words[0];
     const minutes = raw === undefined ? undefined : Number(raw);
-    if (minutes !== undefined && (!Number.isFinite(minutes) || minutes <= 0 || minutes > CLOUD_PHONE_EXTENDED_MAX_MINUTES)) {
-      throw new CliUsageError(`daex apple extend [--minutes 1..${CLOUD_PHONE_EXTENDED_MAX_MINUTES}] extends the active cloud iPhone session up to ${CLOUD_PHONE_EXTENDED_MAX_MINUTES / 60} hours.`);
+    if (minutes !== undefined && (!Number.isFinite(minutes) || minutes < 1 || minutes > CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES)) {
+      throw new CliUsageError(`daex apple extend [--minutes 1..${CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES}] extends the active cloud iPhone session up to ${CLOUD_PHONE_EXTENDED_MAX_MINUTES / 60} hours.`);
     }
     return {
       action: "extend",
@@ -604,7 +605,13 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
   control: (args) => {
     const action = args.words[0];
     if (!action) throw new CliUsageError("daex apple control <action> [value] [--app <bundle id>]: launch, terminate, uninstall, open_url, grant, revoke, location, push, appearance, locale, timezone, text_size, status_bar, storekit, shake, orientation, save_state, restore_state (daex apple status says which this phone does).");
-    const value = flag(args, "--value") ?? (args.words.length > 1 ? args.words.slice(1).join(" ") : undefined);
+    const rawValue = flag(args, "--value") ?? (args.words.length > 1 ? args.words.slice(1).join(" ") : undefined);
+    // Resolve local .storekit file paths relative to the caller's cwd (not the desktop daemon's), keeping status commands and UUID file IDs intact.
+    const isStorekitReserved = (text: string): boolean => /^(?:status|get|clear|reset|disable|off|none)$/i.test(text)
+      || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text);
+    const value = action === "storekit" && rawValue && !isStorekitReserved(rawValue.trim())
+      ? path.resolve(rawValue.trim())
+      : rawValue;
     const app = flag(args, "--app") ?? flag(args, "--bundle-id");
     // A state save or restore waits up to 10 minutes on the phone, past a call's limit.
     const long = action === "save_state" || action === "restore_state" || action === "delete_state";

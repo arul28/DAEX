@@ -8398,10 +8398,10 @@ describe("ADE Cloud iPhone", () => {
       { state: "queued", ready_at: null, queue_expires_at: new Date(clock + 180_000).toISOString() },
     );
     expect(whRes.status).toBe(200);
-    const queuedRow = harness.rows<{ state: string; billed_seconds: number; ready_at: number | null }>(
+    const queuedRow = harness.rows(
       "select state, billed_seconds, ready_at from cloud_phones where phone_id = ?",
       "ses_q1",
-    )[0]!;
+    )[0] as { state: string; billed_seconds: number; ready_at: number | null };
     expect(queuedRow.state).toBe("live");
     expect(queuedRow.billed_seconds).toBe(0);
     expect(queuedRow.ready_at).toBeNull();
@@ -8488,14 +8488,14 @@ describe("ADE Cloud iPhone", () => {
     harness.exec("update cloud_phones set ready_at = ? where user_id = ? and state = 'live'", clock, OWNER);
     const { enforcePhoneAllowance } = await import("../src/cloud/phones");
     await enforcePhoneAllowance(harness.env, OWNER, clock);
-    const rows = harness.rows<{ phone_id: string; stop_at: number | null }>(
+    const rows = harness.rows(
       "select phone_id, stop_at from cloud_phones where user_id = ? and state = 'live' order by phone_id",
       OWNER,
-    );
+    ) as Array<{ phone_id: string; stop_at: number | null }>;
     expect(rows).toHaveLength(2);
     for (const row of rows) {
       expect(row.stop_at).not.toBeNull();
-      const diffMinutes = Math.round(((row.stop_at ?? 0) - clock) / 60_000);
+      const diffMinutes = Math.round((Number(row.stop_at) - clock) / 60_000);
       expect(diffMinutes).toBe(20);
     }
   });

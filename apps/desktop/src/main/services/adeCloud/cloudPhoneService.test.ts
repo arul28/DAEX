@@ -785,11 +785,11 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     // Structured terminal states and error answers are always terminal.
     expect(isNomacJobStillRunning(
       { status: 200, body: { state: "failed", result: { content: [{ type: "text", text: "Call job_status again" }] } } },
-      { text: "Call job_status again", failed: false, images: [] },
+      { text: "Call job_status again", failed: false, images: [], links: [], stopNotice: null },
     )).toBe(false);
     expect(isNomacJobStillRunning(
       { status: 200, body: { result: { content: [{ type: "text", text: "Job already finished." }] } } },
-      { text: "Job already finished.", failed: false, images: [] },
+      { text: "Job already finished.", failed: false, images: [], links: [], stopNotice: null },
     )).toBe(false);
   });
 

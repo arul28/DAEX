@@ -100,6 +100,8 @@ export function cloudPhoneIdleMinutesOf(phone: { idleSeconds?: number | null } |
 export const CLOUD_PHONE_MAX_MINUTES = 120;
 /** The longest an actively extended phone runs (8 hours). */
 export const CLOUD_PHONE_EXTENDED_MAX_MINUTES = 480;
+/** Maximum single extension increment accepted by `POST /cloud/phone/extend` (2h base + 6h = 8h). */
+export const CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES = 360;
 
 /** Each model: its screen in points (input and `look` coordinates), its simulator name, its label. */
 export const CLOUD_PHONE_MODELS: Readonly<Record<CloudPhoneDevice, { points: { width: number; height: number }; deviceTypeName: string; label: string }>> = {
