@@ -698,6 +698,8 @@ export type BrowserTabState = {
   unresponsive: boolean;
   lastUnresponsiveLogAtMs: number;
   pendingNetworkRequests: Map<string, BrowserPendingNetworkRequest>;
+  /** In-flight requests evicted from the bounded `pendingNetworkRequests` detail map. */
+  evictedPendingRequestCount: number;
   lastNetworkActivityAtMs: number;
   waiters: Set<() => void>;
   actionTrace: BoundedRingBuffer<BuiltInBrowserActionTraceEntry>;
@@ -3418,7 +3420,7 @@ function createBuiltInBrowserWindowService(args: {
     if (!tabs.includes(tab)) return;
     if (tab.faviconSourceUrl !== sourceUrl || tab.faviconUrl !== sourceUrl) return;
     tab.faviconUrl = dataUrl;
-    emitStatus();
+    scheduleStatusEmit();
   };
 
   const claimTabOwnerFromInput = (
@@ -4141,6 +4143,9 @@ function createBuiltInBrowserWindowService(args: {
     };
   };
 
+  const inFlightNetworkRequestCount = (tab: BrowserTabState): number =>
+    tab.pendingNetworkRequests.size + tab.evictedPendingRequestCount;
+
   const trackNetworkRequestStart = (details: Record<string, unknown>): void => {
     const tab = tabForWebContentsId(details.webContentsId);
     if (!tab) return;
@@ -4149,7 +4154,7 @@ function createBuiltInBrowserWindowService(args: {
     // Only track requests that carry an id we can match on completion/error;
     // orphan UUIDs would stay stuck in `pendingNetworkRequests` until evicted.
     if (requestId) {
-      setBoundedMapEntry(
+      const evicted = setBoundedMapEntry(
         tab.pendingNetworkRequests,
         requestId,
         {
@@ -4161,6 +4166,7 @@ function createBuiltInBrowserWindowService(args: {
         },
         MAX_PENDING_NETWORK_REQUESTS,
       );
+      if (evicted) tab.evictedPendingRequestCount += 1;
     }
     noteNetworkActivity(tab, startedAtMs);
   };
@@ -4170,7 +4176,11 @@ function createBuiltInBrowserWindowService(args: {
     if (!tab) return;
     const requestId = requestIdFromWebRequestDetails(details);
     const pending = requestId ? tab.pendingNetworkRequests.get(requestId) ?? null : null;
-    if (requestId) tab.pendingNetworkRequests.delete(requestId);
+    if (requestId) {
+      if (!tab.pendingNetworkRequests.delete(requestId) && tab.evictedPendingRequestCount > 0) {
+        tab.evictedPendingRequestCount -= 1;
+      }
+    }
     const endedAtMs = Date.now();
     const statusCode = optionalFiniteNumber(details.statusCode);
     noteNetworkActivity(tab, endedAtMs);
@@ -4472,6 +4482,7 @@ function createBuiltInBrowserWindowService(args: {
     try {
       tab.unresponsive = false;
       tab.pendingNetworkRequests.clear();
+      tab.evictedPendingRequestCount = 0;
       tab.networkLoggingEnabled = false;
       tab.networkLogPending.clear();
       tab.debuggerHolds.clear();
@@ -4736,6 +4747,7 @@ function createBuiltInBrowserWindowService(args: {
       notifyTabActivity(tab);
       if (tab) {
         tab.pendingRestoreUrl = null;
+        tab.evictedPendingRequestCount = 0;
         resetTabDiagnosticCounts(tab);
         // A URL means this is a real page now, not a launchpad.
         if (tab.isLaunchpad && originOrNull(url) != null) tab.isLaunchpad = false;
@@ -4996,6 +5008,7 @@ function createBuiltInBrowserWindowService(args: {
       unresponsive: false,
       lastUnresponsiveLogAtMs: Number.NEGATIVE_INFINITY,
       pendingNetworkRequests: new Map(),
+      evictedPendingRequestCount: 0,
       lastNetworkActivityAtMs: Date.now(),
       waiters: new Set(),
       actionTrace: new BoundedRingBuffer(MAX_BROWSER_TRACE_ENTRIES),
@@ -8541,6 +8554,7 @@ function createBuiltInBrowserWindowService(args: {
     resolveWarmWaiters(tab.id);
     tab.networkLoggingEnabled = false;
     tab.pendingNetworkRequests.clear();
+    tab.evictedPendingRequestCount = 0;
     tab.networkLogPending.clear();
     tab.debuggerHolds.clear();
     removeTabCdpListener(tab);
@@ -9284,7 +9298,7 @@ function createBuiltInBrowserWindowService(args: {
     remainingMs: number,
   ): number => {
     const loadState = normalizeLoadState(input.loadState);
-    if (loadState === "network-idle" && !tab.webContents.isLoading() && tab.pendingNetworkRequests.size === 0) {
+    if (loadState === "network-idle" && !tab.webContents.isLoading() && inFlightNetworkRequestCount(tab) === 0) {
       const idleRemainingMs = normalizeBrowserNetworkIdleMs(input.networkIdleMs) - (Date.now() - tab.lastNetworkActivityAtMs);
       if (idleRemainingMs > 0) return Math.max(1, Math.min(remainingMs, idleRemainingMs));
     }
@@ -9305,7 +9319,7 @@ function createBuiltInBrowserWindowService(args: {
     if (loadState) {
       if (loadState === "network-idle") {
         if (tab.webContents.isLoading()) return false;
-        if (tab.pendingNetworkRequests.size > 0) return false;
+        if (inFlightNetworkRequestCount(tab) > 0) return false;
         if (Date.now() - tab.lastNetworkActivityAtMs < normalizeBrowserNetworkIdleMs(input.networkIdleMs)) return false;
       }
       const readyState = await readDocumentReadyState(tab.webContents).catch(() => null);

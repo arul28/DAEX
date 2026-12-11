@@ -3110,6 +3110,7 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
         wc.currentTitle = `Spinning ${i}`;
         wc.emit("page-title-updated", {}, wc.currentTitle);
         wc.emit("did-navigate-in-page", {}, `http://localhost:5173/app#${i}`, true);
+        wc.emit("page-favicon-updated", {}, [i % 2 === 0 ? "http://localhost:5173/a.ico" : "http://localhost:5173/b.ico"]);
       }
 
       const immediateStatuses = collector.events.filter((event) => event.type === "status");
