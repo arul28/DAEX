@@ -85,7 +85,7 @@ import {
 } from "./contract";
 import { readBoundedBody, sha256Hex } from "../sinkUtils";
 import { CLOUD_PLANS } from "./plans";
-import { discoverNomacUserLabels, forgetNomacLabel, nomacSignatureValid, nomacTunnel, parsePhoneLabel, phoneLabelFor, sessionOf, webhookEndReason, webhookQueueExpiresAt } from "./phoneNomac";
+import { forgetNomacLabel, nomacSignatureValid, nomacTunnel, parsePhoneLabel, phoneLabelFor, sessionOf, webhookEndReason, webhookQueueExpiresAt } from "./phoneNomac";
 import { LIVE_STATES, isoMs, sentryCode, type PhoneRead, type PhoneSession, type PhoneWhere } from "./phoneProvider";
 import { forgetRevylAccount, revylCreateRelay, revylHeartbeatRelay, revylRevokeRelay } from "./phoneRevyl";
 import { isRevylBuildAction, routeRevylBuild, type RevylBuildEnd } from "./phoneRevylBuild";
@@ -1327,6 +1327,11 @@ async function startPhone(
         return fail("phone_credits_out", "Your remaining DAEX Cloud credits aren't enough to run another concurrent cloud iPhone right now.", 402, { minutes: minutesOf(context.usage) });
       }
       minutes = Math.min(CLOUD_PHONE_MAX_MINUTES, dividedAllowed);
+      // Record non-default slots durably before calling the provider so account deletion can always forget the label even if this start response is lost.
+      if (slot !== CLOUD_PHONE_DEFAULT_SLOT) {
+        await env.DB.prepare("insert or ignore into cloud_phone_slots (user_id, slot, created_at) values (?, ?, ?)")
+          .bind(userId, slot, now).run();
+      }
       begun = await startOnRoute(env, route, userId, { userId, label: context.label, slot, device, minutes, lastPhoneId: context.lastPhoneId, now });
       // The account was deleted while the provider started it: no row comes back under the person's id,
       // and the phone stops rather than run unbilled.
@@ -1798,9 +1803,15 @@ export async function deleteAccountPhone(env: Pick<CloudEnv, "DB" | "NOMAC_API_K
   });
   const slotRows = (await env.DB.prepare("select distinct slot from cloud_phones where user_id = ? and provider = 'nomac'")
     .bind(userId).all<{ slot: string | null }>()).results ?? [];
-  const hadPhone = slotRows.length > 0;
+  const journalSlotRows = (await env.DB.prepare("select slot from cloud_phone_slots where user_id = ?")
+    .bind(userId).all<{ slot: string }>()).results ?? [];
+  const hadPhone = slotRows.length > 0 || journalSlotRows.length > 0;
   const inBeta = await env.DB.prepare("select 1 from cloud_phone_beta where user_id = ?").bind(userId).first();
-  const slots = new Set<string>([CLOUD_PHONE_DEFAULT_SLOT, ...slotRows.map((row) => row.slot || CLOUD_PHONE_DEFAULT_SLOT)]);
+  const slots = new Set<string>([
+    CLOUD_PHONE_DEFAULT_SLOT,
+    ...slotRows.map((row) => row.slot || CLOUD_PHONE_DEFAULT_SLOT),
+    ...journalSlotRows.map((row) => row.slot || CLOUD_PHONE_DEFAULT_SLOT),
+  ]);
   // NoMac is skipped only for an account that could never have started a phone. One that could
   // may have a phone with no row (its start's answer was lost), so its labels are always cleaned.
   if (hadPhone || inBeta || phoneAccessSetting(env) === "all") {
@@ -1811,10 +1822,6 @@ export async function deleteAccountPhone(env: Pick<CloudEnv, "DB" | "NOMAC_API_K
         const label = phoneLabelFor(userId, slot);
         if (label) labels.add(label);
       }
-      // Also discover any non-default slot labels whose start answer was lost before saving a row.
-      // Let discovery failures propagate so account deletion retries instead of leaving saved data behind.
-      const discovered = await discoverNomacUserLabels(env, userId);
-      for (const label of discovered) labels.add(label);
       for (const label of labels) {
         await forgetNomacLabel(env, label);
       }
@@ -1822,11 +1829,12 @@ export async function deleteAccountPhone(env: Pick<CloudEnv, "DB" | "NOMAC_API_K
       throw new Error("phone_cleanup_no_key");
     }
   }
-  // The beta row is what sends a retry to NoMac: it goes only once NoMac's cleanup is done. An owner's
-  // invite still waiting for the same address (the person's email) goes with it.
+  // The beta row and slot journal are what send a retry to NoMac: they go only once NoMac's cleanup is done.
+  // An owner's invite still waiting for the same address (the person's email) goes with them.
   await env.DB.batch([
     env.DB.prepare("delete from cloud_phone_beta_pending where email in (select lower(trim(email)) from cloud_phone_beta where user_id = ? and email is not null)").bind(userId),
     env.DB.prepare("delete from cloud_phone_beta where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_phone_slots where user_id = ?").bind(userId),
   ]);
   if (revylFailure) throw revylFailure;
 }

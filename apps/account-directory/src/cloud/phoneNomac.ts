@@ -337,20 +337,3 @@ export async function forgetNomacLabel(env: Pick<CloudEnv, "NOMAC_API_KEY">, lab
   const answer = await nomac(env, "DELETE", `/api/v1/simulator/labels/${encodeURIComponent(label)}`);
   if (answer.status >= 400 && answer.status !== 404) throw new Error(`phone_label_delete_${errorOf(answer).code}`);
 }
-
-/**
- * Discovers any NoMac labels belonging to `userId` (including non-default slot
- * labels whose start answer may have been lost before saving to `cloud_phones`).
- */
-export async function discoverNomacUserLabels(env: Pick<CloudEnv, "NOMAC_API_KEY">, userId: string): Promise<string[]> {
-  const listed = await nomac(env, "GET", `/api/v1/simulator/sessions?${new URLSearchParams({ limit: "100" }).toString()}`);
-  if (listed.status !== 200) throw new Error(`phone_label_discover_${errorOf(listed).code}`);
-  const sessions = Array.isArray(listed.body?.sessions) ? (listed.body.sessions as unknown[]).map(sessionOf) : [];
-  const found = new Set<string>();
-  for (const session of sessions) {
-    if (!session?.label) continue;
-    const parsed = parsePhoneLabel(session.label);
-    if (parsed?.userId === userId) found.add(session.label);
-  }
-  return [...found];
-}

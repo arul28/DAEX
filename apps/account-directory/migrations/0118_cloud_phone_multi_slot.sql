@@ -8,3 +8,10 @@ create index if not exists idx_cloud_phones_user_slot_live on cloud_phones (user
 
 alter table cloud_phone_beta add column max_phones integer not null default 1;
 alter table cloud_phone_beta_pending add column max_phones integer not null default 1;
+
+create table if not exists cloud_phone_slots (
+  user_id text not null,
+  slot text not null,
+  created_at integer not null,
+  primary key (user_id, slot)
+);

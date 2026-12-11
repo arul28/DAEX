@@ -1629,20 +1629,26 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       return { localPort, phonePort, url: `http://127.0.0.1:${phonePort}` };
     },
 
-    async tunnelStatus() {
+    async tunnelStatus(args?: { slot?: unknown; allSlots?: boolean }) {
       if (tunnels.size) await currentAccount();
+      const targetSlot = args?.allSlots === true ? null : resolveSlot(args);
       return {
-        tunnels: [...tunnels].map(([localPort, entry]) => entry.relay?.status()
-          ?? { localPort, phonePort: null, state: "connecting", connections: 0 }),
+        tunnels: [...tunnels]
+          .filter(([, entry]) => targetSlot === null || entry.slot === targetSlot)
+          .map(([localPort, entry]) => entry.relay?.status()
+            ?? { localPort, phonePort: null, state: "connecting", connections: 0 }),
         idleSeconds: CLOUD_PHONE_IDLE_SECONDS,
       };
     },
 
-    tunnelStop(args?: { localPort?: unknown }) {
+    tunnelStop(args?: { localPort?: unknown; slot?: unknown; all?: boolean; allSlots?: boolean }) {
       const localPort = args?.localPort === undefined ? null : localPortOf(args.localPort);
+      const stopAllSlots = args?.allSlots === true
+        || (args?.all === true && args?.slot === undefined && !process.env.DAEX_CLOUD_PHONE_SLOT?.trim());
+      const targetSlot = stopAllSlots ? null : resolveSlot(args);
       const stopped: number[] = [];
       for (const [port, entry] of [...tunnels]) {
-        if (localPort === null || localPort === port) {
+        if ((targetSlot === null || entry.slot === targetSlot) && (localPort === null || localPort === port)) {
           stopTunnel(port, entry);
           stopped.push(port);
         }

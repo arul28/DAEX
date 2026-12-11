@@ -202,7 +202,7 @@ function tunnelCall(args: Args): Call {
   }
   if (verb === "stop" && !localHost) {
     return {
-      action: "tunnelStop", args: target ? { localPort: portNumber(target) } : {}, label: "stop cloud iPhone tunnels", timeoutMs: 20_000,
+      action: "tunnelStop", args: { ...(target ? { localPort: portNumber(target) } : {}), ...(args.flags.has("--all") ? { all: true } : {}) }, label: "stop cloud iPhone tunnels", timeoutMs: 20_000,
       format: (value) => Array.isArray(value.stopped) && value.stopped.length ? `Stopped tunnels for local ports ${value.stopped.join(", ")}.\n` : "No matching cloud iPhone tunnels.\n",
     };
   }
@@ -740,7 +740,7 @@ function recentLines(recent: unknown): string {
 }
 
 const SLOT_ACTIONS: ReadonlySet<string> = new Set([
-  "getStatus", "start", "stop", "extend", "tunnelStart", "expoPreview", "expoStatus", "expoStop", "build",
+  "getStatus", "start", "stop", "extend", "tunnelStart", "tunnelStatus", "tunnelStop", "expoPreview", "expoStatus", "expoStop", "build",
   "look", "act", "screenshot", "launch", "installApp", "control", "logs", "record",
   "runTests", "perf", "networkRequests", "a11yAudit", "a11ySettings", "deviceState",
 ]);
