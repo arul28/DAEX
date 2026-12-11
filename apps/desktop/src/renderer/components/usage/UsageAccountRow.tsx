@@ -50,6 +50,7 @@ import {
   shortWindowLabel,
   type PaceVisual,
 } from "./usageWindowFormat";
+import { UsageWindowMarks } from "./usageWindowMarks";
 
 /** The panel's own width, in px. Fixed, so its placement can be computed. */
 const POPOVER_WIDTH = 280;
@@ -468,18 +469,18 @@ function WindowMeter({
         style={{ [FILL_VAR]: fill } as React.CSSProperties}
       >
         <span className="usage-limit-label" aria-hidden>
-          {shortWindowLabel(segment.window)}
-          {segment.window.unlimited ? " · Unlimited" : segment.window.usedCount != null && segment.window.entitlementCount != null
-            ? ` · ${segment.window.usedCount} of ${segment.window.entitlementCount}`
-            : ""}
+          <UsageWindowMarks window={segment.window} size={12} />
+          <span className="usage-limit-name">
+            {shortWindowLabel(segment.window)}
+            {segment.window.unlimited ? " · Unlimited" : segment.window.usedCount != null && segment.window.entitlementCount != null
+              ? ` · ${segment.window.usedCount} of ${segment.window.entitlementCount}`
+              : ""}
+          </span>
         </span>
         <span className="usage-limit-value" aria-hidden>
-          <b>{left}%</b> left
+          <b>{left}%</b> <span className="usage-limit-left">left</span>
           {segment.window.resetsAt && segment.resetsInMs > 0 ? (
-            <>
-              <span className="usage-limit-sep">·</span>
-              resets in {formatCountdown(segment.resetsInMs)}
-            </>
+            <span className="usage-limit-reset">{formatCountdown(segment.resetsInMs)}</span>
           ) : null}
         </span>
         {/* A thin meter whose fill is the HEADROOM — wearing the provider's

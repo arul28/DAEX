@@ -20,7 +20,8 @@ import { boundedAgentReason } from "../../../shared/chatErrorPresentation";
 import { getApiKey } from "../ai/apiKeyStore";
 import { parseCopilotLoggedInUsers } from "../ai/authDetector";
 import { readCopilotCurrentAuth } from "../chat/copilotSdkPool";
-import { openReadOnlyDatabase } from "../projects/readOnlySqlite";
+import { openReadOnlyDatabase, loadNodeSqlite } from "../projects/readOnlySqlite";
+import { assertStorageAnswering } from "../state/unansweringRoots";
 import { resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
 import { COPILOT_TOKEN_ENV_KEYS, copilotConfigHome, grokConfigHome, openCodeDataDirs } from "../shared/providerConfigHomes";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
@@ -60,6 +61,8 @@ const COPILOT_USER_URL = "https://api.github.com/user";
 const GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const OPENCODE_USAGE_URL = "https://opencode.ai/zen/go/v1/usage";
 const OPENCODE_CONSOLE_GO_STATUS_URL = "https://opencode.ai/console/api/go/status";
+const OPENCODE_CONSOLE_REFRESH_URL = "https://opencode.ai/console/auth/device/token";
+const OPENCODE_CONSOLE_CLIENT_ID = "opencode-cli";
 const FACTORY_SESSIONS_URL = "https://api.factory.ai/api/v0/sessions";
 
 type QuotaFetch = (input: string, init?: RequestInit) => Promise<Response>;
@@ -68,9 +71,20 @@ type QuotaFetch = (input: string, init?: RequestInit) => Promise<Response>;
  * The OpenCode CLI's own console login, kept in `opencode.db`: the session
  * token that reads the Go subscription meters, the workspace it is scoped to,
  * and the account email for display.
+ *
+ * The CLI's access token lives three days. When it has expired, `id` and
+ * `refreshToken` let the quota poll renew it through OpenCode's own device-token
+ * endpoint (the same refresh the CLI does on its next run) and write the
+ * rotated pair back to the row it came from. Without that, OpenCode usage
+ * vanished from the panel until the person happened to run `opencode` again.
  */
 export type OpenCodeConsoleAccount = {
+  /** The `account` row id, for the write-back after a refresh. */
+  id?: string;
   accessToken: string;
+  refreshToken?: string | null;
+  /** True when `accessToken` is past its expiry; the poll renews it first. */
+  expired?: boolean;
   orgId: string | null;
   email: string | null;
 };
@@ -308,11 +322,12 @@ export async function readCursorSessionToken(dbPath: string): Promise<{ token: s
  * `auth.json` holds provider credentials (an Anthropic or OpenAI OAuth login),
  * never the OpenCode subscription itself. The Go plan is the console session:
  * `account.access_token` + `account_state.active_org_id` are what OpenCode sends
- * to `opencode.ai/console/api/go/status`. A token past its own `token_expiry` is
- * skipped rather than refreshed — ADE does not own the login, and OpenCode will
- * refresh it on its next run. Only the three fields the request and display need
- * are read; the token is never logged. An `opencode.db` that is missing,
- * locked, or shaped differently reads as no account (never an error).
+ * to `opencode.ai/console/api/go/status`. An expired access token comes back
+ * with `expired: true` and its refresh token, so `pollOpenCodeQuota` can renew
+ * it the way the CLI would; an expired token with no refresh token reads as no
+ * account. Only the fields the request, refresh and display need are read; the
+ * tokens are never logged. An `opencode.db` that is missing, locked, or shaped
+ * differently reads as no account (never an error).
  */
 export async function readOpenCodeConsoleAccountFromDisk(
   dbPath: string,
@@ -332,20 +347,33 @@ export async function readOpenCodeConsoleAccountFromDisk(
     // most recently updated one, so a multi-account install reads the login
     // OpenCode is actually on.
     const account = db.prepare(`
-      SELECT a.access_token AS accessToken, a.token_expiry AS tokenExpiry, a.email AS email
+      SELECT a.id AS id, a.access_token AS accessToken, a.refresh_token AS refreshToken,
+             a.token_expiry AS tokenExpiry, a.email AS email
         FROM account a
         LEFT JOIN account_state s ON s.active_account_id = a.id
        ORDER BY (s.active_account_id IS NOT NULL) DESC, a.time_updated DESC
        LIMIT 1
-    `).get() as { accessToken?: unknown; tokenExpiry?: unknown; email?: unknown } | undefined;
+    `).get() as {
+      id?: unknown;
+      accessToken?: unknown;
+      refreshToken?: unknown;
+      tokenExpiry?: unknown;
+      email?: unknown;
+    } | undefined;
     const accessToken = sqliteText(account?.accessToken ?? null);
     if (!accessToken) return null;
+    const id = sqliteText(account?.id ?? null);
+    const refreshToken = sqliteText(account?.refreshToken ?? null);
     const expiry = finiteNumberOrNull(account?.tokenExpiry);
-    if (expiry != null && expiry <= nowMs + 60_000) return null;
+    const expired = expiry != null && expiry <= nowMs + 60_000;
+    if (expired && !refreshToken) return null;
     const state = db.prepare("SELECT active_org_id AS orgId FROM account_state LIMIT 1")
       .get() as { orgId?: unknown } | undefined;
     return {
+      ...(id ? { id } : {}),
       accessToken,
+      ...(refreshToken ? { refreshToken } : {}),
+      ...(expired ? { expired: true } : {}),
       orgId: sqliteText(state?.orgId ?? null),
       email: sqliteText(account?.email ?? null),
     };
@@ -467,9 +495,11 @@ async function fetchJson(
   fetchImpl: QuotaFetch,
   url: string,
   headers: Record<string, string>,
+  init: { method?: string; body?: string } = {},
 ): Promise<HttpJson> {
   try {
     const response = await fetchImpl(url, {
+      ...init,
       headers,
       credentials: "omit",
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
@@ -745,6 +775,88 @@ export async function pollGrokQuota(
   return freshResult("grok", credits.windows, { email: bearer.email, plan: credits.plan }, "billing response had no usage percent");
 }
 
+type OpenCodeConsoleTokens = {
+  accessToken: string;
+  refreshToken: string;
+  expiresInSeconds: number;
+};
+
+/**
+ * Renew the OpenCode console login with its own device-token endpoint, the
+ * same refresh the CLI runs on its next start. The endpoint rotates the
+ * refresh token, so the caller writes both back to the row it read them from;
+ * an in-memory-only refresh would break the CLI's stored login.
+ */
+async function refreshOpenCodeConsoleTokens(
+  account: OpenCodeConsoleAccount,
+  resolved: Pick<ResolvedIo, "fetchImpl">,
+): Promise<OpenCodeConsoleTokens | null> {
+  const refreshToken = account.refreshToken?.trim();
+  if (!refreshToken) return null;
+  const body = new URLSearchParams({
+    grant_type: "refresh_token",
+    refresh_token: refreshToken,
+    client_id: OPENCODE_CONSOLE_CLIENT_ID,
+  }).toString();
+  const response = await fetchJson(resolved.fetchImpl, OPENCODE_CONSOLE_REFRESH_URL, {
+    "Content-Type": "application/x-www-form-urlencoded",
+    Accept: "application/json",
+  }, { method: "POST", body });
+  if (!response.ok) return null;
+  const payload = asRecord(response.body);
+  const accessToken = stringField(payload, "access_token");
+  const nextRefresh = stringField(payload, "refresh_token");
+  const expiresIn = finiteNumberOrNull(payload?.expires_in);
+  if (!accessToken || !nextRefresh || expiresIn == null || expiresIn <= 0) return null;
+  return { accessToken, refreshToken: nextRefresh, expiresInSeconds: expiresIn };
+}
+
+/**
+ * Write a refreshed console token pair back to OpenCode's `account` row, only
+ * while it still holds the refresh token the refresh used. A different token
+ * means the CLI refreshed first: its pair is newer, so this write does
+ * nothing. A locked or read-only database leaves the row alone; the poll still
+ * uses the fresh token in memory. Best effort, never throws.
+ */
+function persistOpenCodeConsoleTokens(
+  dbPath: string,
+  account: OpenCodeConsoleAccount,
+  usedRefreshToken: string,
+  tokens: OpenCodeConsoleTokens,
+  nowMs: number,
+): boolean {
+  const id = account.id?.trim();
+  if (!id) return false;
+  let db: DatabaseSync | null = null;
+  try {
+    assertStorageAnswering(dbPath);
+    const { DatabaseSync } = loadNodeSqlite();
+    db = new DatabaseSync(dbPath);
+    db.exec("PRAGMA busy_timeout = 250");
+    const result = db.prepare(`
+      UPDATE account
+         SET access_token = ?, refresh_token = ?, token_expiry = ?, time_updated = ?
+       WHERE id = ? AND refresh_token = ?
+    `).run(
+      tokens.accessToken,
+      tokens.refreshToken,
+      nowMs + tokens.expiresInSeconds * 1000,
+      nowMs,
+      id,
+      usedRefreshToken,
+    );
+    return Number(result.changes) > 0;
+  } catch {
+    return false;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // A failed close cannot lose the token pair; the CLI will refresh again.
+    }
+  }
+}
+
 export async function pollOpenCodeQuota(
   _context: UsageProviderPollContext = { reason: "automatic" },
   io: ExtraQuotaIo = {},
@@ -774,8 +886,24 @@ export async function pollOpenCodeQuota(
   // No API key. The Go plan rides on the OpenCode CLI's own console login, so
   // read that account out of `opencode.db` and use the console meters.
   for (const dbPath of openCodeConsoleDbPaths(resolved)) {
-    const account = await resolved.readOpenCodeConsoleAccount(dbPath, resolved.nowMs);
+    let account = await resolved.readOpenCodeConsoleAccount(dbPath, resolved.nowMs);
     if (!account) continue;
+    if (account.expired) {
+      const usedRefreshToken = account.refreshToken?.trim();
+      const tokens = await refreshOpenCodeConsoleTokens(account, resolved);
+      if (!tokens) {
+        // The login is there but cannot be renewed: say so instead of hiding
+        // OpenCode from the panel as if it were signed out.
+        return httpFailure("opencode", {
+          ok: false,
+          errorKind: "auth",
+          detail: "console session expired",
+          message: "OpenCode's console session expired; run `opencode` once to renew it.",
+        });
+      }
+      if (usedRefreshToken) persistOpenCodeConsoleTokens(dbPath, account, usedRefreshToken, tokens, resolved.nowMs);
+      account = { ...account, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, expired: false };
+    }
     const response = await fetchJson(resolved.fetchImpl, OPENCODE_CONSOLE_GO_STATUS_URL, {
       Authorization: `Bearer ${account.accessToken}`,
       Accept: "application/json",

@@ -28,6 +28,7 @@ import { useUsageMachineName } from "./usageMachineNames";
 import { humanizeProvider } from "./usageProviderNames";
 import { resetGroupsOf } from "./UsageResetCredits";
 import { formatCountdown, formatUpdatedAge, paceVisual } from "./usageWindowFormat";
+import { UsageWindowMarks, usageWindowFamily, usageWindowFamilyName, usageWindowShortKind } from "./usageWindowMarks";
 
 export function openProviderSettings(provider: UsageProvider, onNavigate?: () => void): void {
   onNavigate?.();
@@ -194,7 +195,7 @@ export function ProviderBentoTile({
     [provider, windows, accounts, nowMs],
   );
 
-  const { primary, secondary } = selectPrimaryAndSecondaryCards(cards);
+  const { primary } = selectPrimaryAndSecondaryCards(cards);
   const left = primary ? Math.round(primary.percentLeft) : null;
   const level = primary ? usageLeftLevel(primary.percentLeft) : undefined;
   const soonestResetMs = primary
@@ -203,6 +204,32 @@ export function ProviderBentoTile({
         Number.POSITIVE_INFINITY,
       )
     : Number.POSITIVE_INFINITY;
+
+  /**
+   * The windows the hero does not show, at a glance: the 5-hour of the hero's
+   * own family (the hourly the user asked to see without opening the tile),
+   * then another family's weekly (Antigravity's Claude & GPT beside Gemini),
+   * then a monthly. Two fit on a half-width tile; a third would wrap.
+   */
+  const secondaryWindows = useMemo(() => {
+    if (!primary) return [];
+    const others = cards.filter((card) => card !== primary);
+    const familyOf = (card: (typeof cards)[number]) => usageWindowFamily({ label: card.label });
+    const primaryFamily = familyOf(primary);
+    const tightest = (pick: (card: (typeof cards)[number]) => boolean) =>
+      others.filter(pick).sort((a, b) => a.percentLeft - b.percentLeft)[0];
+    const isShort = (card: (typeof cards)[number]) => card.label === "5-hour" || card.label.startsWith("5-hour ·");
+    const isWeekly = (card: (typeof cards)[number]) => card.label === "Weekly" || card.label.startsWith("Weekly ·");
+    const isMonthly = (card: (typeof cards)[number]) => card.label === "Monthly" || card.label.startsWith("Monthly ·");
+    const sameFamilyShort = primaryFamily ? tightest((card) => isShort(card) && familyOf(card) === primaryFamily) : undefined;
+    const short = sameFamilyShort ?? tightest(isShort);
+    const otherFamilyWeekly = primaryFamily
+      ? tightest((card) => isWeekly(card) && familyOf(card) !== primaryFamily)
+      : undefined;
+    const weekly = otherFamilyWeekly ?? tightest(isWeekly);
+    const monthly = tightest(isMonthly);
+    return [short, weekly, monthly].filter((card): card is (typeof cards)[number] => Boolean(card)).slice(0, 2);
+  }, [cards, primary]);
 
   const { totalResets, readyResets, hotPaceLabel, remoteMachineLabel } = useMemo(
     () => summarizeRows(rows, machineName),
@@ -216,9 +243,6 @@ export function ProviderBentoTile({
     footerBits.push(remoteMachineLabel);
   } else if (totalResets > 0 && readyResets === 0) {
     footerBits.push(`${totalResets} ${totalResets === 1 ? "reset" : "resets"}`);
-  }
-  if (secondary && (!hotPaceLabel || wide)) {
-    footerBits.unshift(`${secondary.label} ${Math.round(secondary.percentLeft)}%`);
   }
 
   const handleOpenSettings = useCallback(
@@ -308,6 +332,25 @@ export function ProviderBentoTile({
           </div>
           <TileHeadroomRing percentLeft={primary?.percentLeft ?? null} brandColor={brandColor} />
         </div>
+
+        {secondaryWindows.length > 0 ? (
+          <div className="usage-bento-windows">
+            {secondaryWindows.map((card) => (
+              <span
+                key={card.key}
+                className="usage-bento-window"
+                data-level={usageLeftLevel(card.percentLeft) ?? undefined}
+              >
+                <UsageWindowMarks window={{ label: card.label }} size={11} />
+                <span className="usage-bento-window-kind">{usageWindowShortKind({ label: card.label })}</span>
+                {usageWindowFamilyName({ label: card.label }) ? (
+                  <span className="usage-bento-window-family">{usageWindowFamilyName({ label: card.label })}</span>
+                ) : null}
+                <b>{Math.round(card.percentLeft)}%</b>
+              </span>
+            ))}
+          </div>
+        ) : null}
 
         <div className="usage-bento-foot">
           <span className="usage-bento-meta">

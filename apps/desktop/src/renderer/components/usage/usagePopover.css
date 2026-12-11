@@ -300,6 +300,34 @@
   text-overflow: ellipsis;
 }
 
+/* The windows the hero does not show, as compact pills: a clock/calendar, the
+   family's own mark, and its headroom. Always visible, so a tile never hides
+   the 5-hour allowance behind its dropdown. */
+.usage-bento-windows {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 1px;
+}
+.usage-bento-window {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 1px 6px 1px 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-fg) 5%, transparent);
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--kit-text-2);
+  font-variant-numeric: tabular-nums;
+}
+.usage-bento-window-kind { color: var(--kit-text-3); text-transform: lowercase; }
+.usage-bento-window-family { color: var(--kit-text-2); }
+.usage-bento-window > b { font-size: 10.5px; font-weight: 600; color: var(--color-fg); }
+.usage-bento-window[data-level="warn"] > b { color: var(--kit-warn); }
+.usage-bento-window[data-level="crit"] > b { color: var(--kit-crit); }
+
 .usage-bento-empty {
   font-size: 12px;
   font-weight: 500;
@@ -602,16 +630,32 @@
 .usage-limit-row > .kit-meter { grid-area: meter; }
 .usage-limit-row:hover, .usage-limit-row[aria-expanded="true"] { background: var(--kit-hover); }
 .usage-limit-row:focus-visible { outline: 1px solid color-mix(in srgb, var(--color-fg) 40%, transparent); outline-offset: -1px; }
-.usage-limit-label { grid-area: label; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--kit-text-2); }
+.usage-limit-label { grid-area: label; display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; white-space: nowrap; font-size: 12px; color: var(--kit-text-2); }
+.usage-limit-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.usage-window-marks { display: inline-flex; align-items: center; gap: 3px; flex: none; color: var(--kit-text-3); }
+.usage-window-marks > svg { display: block; }
+.usage-window-marks .usage-window-family { border-radius: 3px; }
 .usage-limit-value {
   grid-area: value;
   justify-self: end;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
   white-space: nowrap;
   font-size: 11px;
-  color: var(--kit-text-3);
+  color: var(--kit-text-2);
   font-variant-numeric: tabular-nums;
 }
-.usage-limit-value > b { font-size: 12px; font-weight: 600; color: var(--color-fg); }
+.usage-limit-value > b { font-size: 12.5px; font-weight: 650; color: var(--usage-fill); }
+.usage-limit-left { font-size: 10px; color: var(--kit-text-3); }
+.usage-limit-reset {
+  margin-left: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--kit-text-3) 12%, transparent);
+  font-size: 10px;
+  color: var(--kit-text-2);
+}
 .usage-limit-row[data-level="warn"] .usage-limit-value > b { color: var(--kit-warn); }
 .usage-limit-row[data-level="crit"] .usage-limit-value > b { color: var(--kit-crit); }
 .usage-limit-sep { margin: 0 5px; opacity: 0.6; }
