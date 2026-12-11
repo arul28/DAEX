@@ -62,6 +62,39 @@ describe("poolLiveQuota", () => {
     expect(pooled.windows.find((entry) => entry.windowType === "weekly")?.percentUsed).toBe(10);
   });
 
+  it("drops an older machine's aggregate window when the same login reports named buckets", () => {
+    // Mixed versions: the old build merged Antigravity's two weeklies into one
+    // `Weekly`; the new one reports both named buckets. Both are the same
+    // login, so the aggregate is not a third quota.
+    const legacy = environment({
+      machineKey: "old-mac",
+      accounts: [account({ id: "antigravity:local", provider: "antigravity", email: "a@example.com" })],
+      windows: [
+        window({ provider: "antigravity", windowType: "weekly", accountId: "antigravity:local", percentUsed: 90 }),
+        window({ provider: "antigravity", windowType: "five_hour", accountId: "antigravity:local", percentUsed: 5 }),
+      ],
+    });
+    const current = environment({
+      machineKey: "new-mac",
+      accounts: [account({ id: "antigravity:local", provider: "antigravity", email: "a@example.com" })],
+      windows: [
+        window({ provider: "antigravity", windowType: "weekly", accountId: "antigravity:local", label: "Weekly · Gemini", percentUsed: 90 }),
+        window({ provider: "antigravity", windowType: "weekly", accountId: "antigravity:local", label: "Weekly · Claude & GPT", percentUsed: 0 }),
+        window({ provider: "antigravity", windowType: "five_hour", accountId: "antigravity:local", label: "5-hour · Gemini", percentUsed: 5 }),
+        window({ provider: "antigravity", windowType: "five_hour", accountId: "antigravity:local", label: "5-hour · Claude & GPT", percentUsed: 0 }),
+      ],
+    });
+
+    const pooled = poolLiveQuota([legacy, current]);
+
+    expect(pooled.windows.map((entry) => entry.label)).toEqual([
+      "Weekly · Gemini",
+      "Weekly · Claude & GPT",
+      "5-hour · Gemini",
+      "5-hour · Claude & GPT",
+    ]);
+  });
+
   it("keeps monthly separate from session and weekly, and only pools windows an account reports", () => {
     const environments = [
       environment({

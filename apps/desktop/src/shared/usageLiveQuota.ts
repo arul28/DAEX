@@ -50,6 +50,10 @@ export function poolLiveQuota(
   const selected = selectedMachineKeys ?? null;
   const accountsByKey = new Map<string, UsageAccount>();
   const windowsByKey = new Map<string, UsageWindow>();
+  /** The account + provider + window type a pooled window belongs to. */
+  const typeKeyByWindowKey = new Map<string, string>();
+  /** The types this pool reports as named buckets from any machine. */
+  const splitTypeKeys = new Set<string>();
 
   for (const environment of environments) {
     if (selected && !selected.has(environment.machineKey)) continue;
@@ -82,10 +86,24 @@ export function poolLiveQuota(
       const dedupeKey = `${accountKey}\x00${window.provider}\x00${windowLabel(window)}`;
       if (windowsByKey.has(dedupeKey)) continue;
       windowsByKey.set(dedupeKey, window);
+      const typeKey = `${accountKey}\x00${window.provider}\x00${window.windowType}`;
+      typeKeyByWindowKey.set(dedupeKey, typeKey);
+      if (window.label?.trim()) splitTypeKeys.add(typeKey);
     }
   }
 
-  return { windows: [...windowsByKey.values()], accounts: [...accountsByKey.values()] };
+  // A machine on an older build reports one aggregate `Weekly` (and `5-hour`)
+  // per login where this build reports named buckets. Pooling both would show
+  // a third, phantom card whose number is the old merged reading; the named
+  // buckets are the same quota read properly, so the aggregate is dropped.
+  const windows: UsageWindow[] = [];
+  for (const [key, window] of windowsByKey) {
+    const typeKey = typeKeyByWindowKey.get(key);
+    if (!window.label?.trim() && typeKey && splitTypeKeys.has(typeKey)) continue;
+    windows.push(window);
+  }
+
+  return { windows, accounts: [...accountsByKey.values()] };
 }
 
 /** One peer machine's live quota, as its last account refresh reported it. */
