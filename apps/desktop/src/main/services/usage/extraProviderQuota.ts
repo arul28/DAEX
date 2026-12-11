@@ -397,10 +397,11 @@ async function readOpenCodeStore(
     const credentials = readOpenCodeCredentialRows(db, nowMs);
     const picked = pick(account, credentials);
     if (!picked) return null;
-    // A 2.0 store keeps the email on the credential's metadata when it has one,
-    // and on the `account` row when it does not — which can be the only thing
-    // that row still holds.
-    if (!picked.email) picked.email = account?.email ?? readOpenCodeAccountEmail(db);
+    // A 2.0 console login keeps its email on the credential's metadata when it
+    // has one, and on the `account` row when it does not. A pasted Zen key is
+    // a different login: naming it after the console account would merge two
+    // accounts' usage, so it stays unnamed without its own email.
+    if (!picked.email && !picked.zenKey) picked.email = account?.email ?? readOpenCodeAccountEmail(db);
     return picked;
   } catch {
     return null;
