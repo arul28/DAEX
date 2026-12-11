@@ -38964,6 +38964,8 @@ export function createAgentChatService(args: {
       });
 
       const turnModel = managed.session.model;
+      const turnEffort = managed.session.reasoningEffort;
+      const turnServiceTierArgs = codexServiceTierArgs(managed.session);
       input.push(...await buildCodexAttachmentInputItems(resolvedAttachments, {
         supportsAudioInput: codexServerSupportsLocalAudio(runtime.serverVersion)
           && codexModelSupportsAudioInput(managed.session),
@@ -38987,12 +38989,12 @@ export function createAgentChatService(args: {
         threadId: managed.session.threadId,
         input,
         model: turnModel,
-        ...(managed.session.reasoningEffort
+        ...(turnEffort
           ? {
-              effort: managed.session.reasoningEffort,
+              effort: turnEffort,
             }
           : {}),
-        ...codexServiceTierArgs(managed.session),
+        ...turnServiceTierArgs,
         ...daybreakArgs,
         ...codexTurnPolicyArgs(codexPolicy),
         ...reviewerArgs,

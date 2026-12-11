@@ -224,7 +224,7 @@ function bytesMatchCodexAudioExtension(bytes: Uint8Array, extension: string): bo
     case ".wav":
       return asciiHeader(bytes, 0, 4) === "RIFF" && asciiHeader(bytes, 8, 12) === "WAVE";
     case ".mp3":
-      return asciiHeader(bytes, 0, 3) === "ID3" || (bytes[0] === 0xFF && (bytes[1]! & 0xE0) === 0xE0);
+      return asciiHeader(bytes, 0, 3) === "ID3" || (bytes[0] === 0xFF && (bytes[1]! & 0xE0) === 0xE0 && (bytes[1]! & 0x06) !== 0x00);
     case ".m4a":
       return asciiHeader(bytes, 4, 8) === "ftyp" && mediaBytesMatchKind(bytes, "audio");
     case ".ogg":
