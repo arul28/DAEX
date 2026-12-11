@@ -17,16 +17,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { isDirectExecution } from "../../beta/beta-lib.mjs";
 import { brainPackagedPath, LAYER_RELEASE_FILE, LAYER_RELEASE_SIGNATURE_FILE } from "./build-signed-layers.mjs";
-import { openAsar, readBakedSigningKeys, repoRoot, sha256Hex, unpackTar, verifySignature, zstdUnarchive } from "./layer-lib.mjs";
+import {
+  openAsar,
+  publicKeyForKeyId,
+  readBakedSigningKeys,
+  repoRoot,
+  sha256Hex,
+  unpackTar,
+  verifySignature,
+  zstdUnarchive,
+} from "./layer-lib.mjs";
 
 function assetName(url) {
   return decodeURIComponent(String(url).split("/").pop() ?? "");
-}
-
-function publicKeyFor(keys, keyId) {
-  if (keyId === keys.activeKeyId) return keys.active;
-  if (keyId === keys.nextKeyId) return keys.next;
-  return null;
 }
 
 /** `{ problems, release, layers }`; `layers[c]` is `{ manifest, files: Map(path -> bytes) }`. */
@@ -39,7 +42,7 @@ export function verifyLayerAssets(dir, { allowUnsigned = false, root = repoRoot 
   const release = JSON.parse(releaseBytes.toString("utf8"));
   const signed = fs.existsSync(path.join(dir, LAYER_RELEASE_SIGNATURE_FILE));
   if (signed) {
-    const key = publicKeyFor(keys, release.keyId);
+    const key = publicKeyForKeyId(keys, release.keyId);
     if (!key) problems.push(`${LAYER_RELEASE_FILE} names unknown keyId ${release.keyId}`);
     else if (!verifySignature(releaseBytes, fs.readFileSync(path.join(dir, LAYER_RELEASE_SIGNATURE_FILE), "utf8"), key)) {
       problems.push(`${LAYER_RELEASE_FILE}.sig does not verify against the baked ${release.keyId} key`);
@@ -81,7 +84,7 @@ export function verifyLayerAssets(dir, { allowUnsigned = false, root = repoRoot 
     const manifest = JSON.parse(layerJson.toString("utf8"));
     const signature = files.get("layer.json.sig");
     if (signature) {
-      const key = publicKeyFor(keys, manifest.keyId);
+      const key = publicKeyForKeyId(keys, manifest.keyId);
       if (!key || !verifySignature(layerJson, signature.toString("utf8"), key)) problems.push(`${component} layer.json.sig does not verify`);
     } else if (!allowUnsigned) {
       problems.push(`${component} tar has no layer.json.sig`);

@@ -34,6 +34,7 @@ import {
   layerSeqForVersion,
   loadSigningKey,
   packTar,
+  publicKeyForKeyId,
   readBakedSigningKeys,
   repoRoot,
   sha256Hex,
@@ -240,7 +241,7 @@ async function loadPreviousReleases({ repo, fromGithub, dir, currentTag, keys })
     } catch {
       continue;
     }
-    const publicKey = release.keyId === keys.activeKeyId ? keys.active : release.keyId === keys.nextKeyId ? keys.next : null;
+    const publicKey = publicKeyForKeyId(keys, release.keyId);
     if (!publicKey || !verifySignature(candidate.bytes, candidate.signature, publicKey)) {
       console.warn(`[layers] Ignoring ${release.tag ?? "a release"}: its layer-release.json signature does not verify.`);
       continue;
@@ -369,21 +370,19 @@ export async function buildSignedLayers({
   const mediaId = contentDigest(desktop.media).slice(0, 12);
   const layerShellCompat = { minShellVersion, shellNativeHash: compat.shellNativeHash, abiHash: compat.abiHash };
 
-  const baseManifest = { schema: 1, version, seq, minSeq: 0, keyId: keys.activeKeyId, createdAt, shellCompat: layerShellCompat };
-  const desktopManifest = { ...baseManifest, component: "desktop", id: desktopId, entry: DESKTOP_ENTRY, files: fileEntries(allDesktop) };
-  const brainManifest = { ...baseManifest, component: "brain", id: brainId, entry: BRAIN_ENTRY, files: fileEntries(brainFiles) };
-  const ordered = (manifest) => ({
-    schema: manifest.schema,
-    component: manifest.component,
-    id: manifest.id,
-    version: manifest.version,
-    seq: manifest.seq,
-    minSeq: manifest.minSeq,
-    keyId: manifest.keyId,
-    entry: manifest.entry,
-    createdAt: manifest.createdAt,
-    shellCompat: manifest.shellCompat,
-    files: manifest.files,
+  // Field order is the LayerManifest order; the signature covers these exact bytes.
+  const layerManifest = (component, id, entry, files) => ({
+    schema: 1,
+    component,
+    id,
+    version,
+    seq,
+    minSeq: 0,
+    keyId: keys.activeKeyId,
+    entry,
+    createdAt,
+    shellCompat: layerShellCompat,
+    files: fileEntries(files),
   });
 
   fs.mkdirSync(outDir, { recursive: true });
@@ -395,8 +394,8 @@ export async function buildSignedLayers({
 
   const components = {};
   for (const [component, manifest, files] of [
-    ["desktop", ordered(desktopManifest), desktop.code],
-    ["brain", ordered(brainManifest), brainFiles],
+    ["desktop", layerManifest("desktop", desktopId, DESKTOP_ENTRY, allDesktop), desktop.code],
+    ["brain", layerManifest("brain", brainId, BRAIN_ENTRY, brainFiles), brainFiles],
   ]) {
     const layerJson = manifestBytes(manifest);
     const entries = files.map((file) => ({ path: file.path, bytes: file.bytes }));

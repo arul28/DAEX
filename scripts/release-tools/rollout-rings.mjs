@@ -20,7 +20,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readBakedSigningKeys, verifySignature } from "./layers/layer-lib.mjs";
+import { publicKeyForKeyId, readBakedSigningKeys, verifySignature } from "./layers/layer-lib.mjs";
 
 const DEFAULT_ORIGIN = "https://account.ade-app.dev";
 const DEFAULT_APP_ID = "daex";
@@ -267,8 +267,7 @@ export async function buildLayerOffer(rawRepo, version, fetchText = fetchGithubA
   const signature = await fetchText(repo, tag, "layer-release.json.sig");
   if (!releaseText || !signature) throw new Error(`GitHub tag ${tag} in ${repo} has no signed layer-release.json.`);
   const release = JSON.parse(releaseText);
-  const keys = readBakedSigningKeys();
-  const publicKey = release.keyId === keys.activeKeyId ? keys.active : release.keyId === keys.nextKeyId ? keys.next : null;
+  const publicKey = publicKeyForKeyId(readBakedSigningKeys(), release.keyId);
   if (!publicKey || !verifySignature(Buffer.from(releaseText, "utf8"), signature, publicKey)) {
     throw new Error(`layer-release.json of ${tag} does not verify against the baked signing keys.`);
   }

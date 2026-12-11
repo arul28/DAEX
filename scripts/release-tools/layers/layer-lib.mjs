@@ -225,6 +225,13 @@ export function readBakedSigningKeys(root = repoRoot) {
   return { activeKeyId: field("activeKeyId"), active: field("active"), nextKeyId: field("nextKeyId"), next: field("next") };
 }
 
+/** The baked public key a `keyId` names (active or next), else null. */
+export function publicKeyForKeyId(keys, keyId) {
+  if (keyId === keys.activeKeyId) return keys.active;
+  if (keyId === keys.nextKeyId) return keys.next;
+  return null;
+}
+
 export function publicKeyFromBase64Spki(base64) {
   return crypto.createPublicKey({ key: Buffer.from(base64, "base64"), format: "der", type: "spki" });
 }

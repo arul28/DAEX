@@ -132,6 +132,11 @@ function parsePinPlatformInput(entry: unknown): PinPlatformInput {
   };
 }
 
+/** An omitted platform means every pin of the ring; any other non-string is refused, never widened. */
+function layerOfferPlatformValid(value: unknown): boolean {
+  return value === undefined || value === null || typeof value === "string";
+}
+
 type PostAdminContext = {
   env: UpdatesAdminEnv;
   appId: string;
@@ -248,11 +253,12 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
     if (!ringName) return fail("bad_request", "Invalid ringName.", 400);
     if (body.layerOffer === undefined || body.layerOffer === null) return fail("bad_request", "layerOffer is required.", 400);
     if (body.auto !== undefined && typeof body.auto !== "boolean") return fail("bad_request", "auto must be a boolean.", 400);
+    if (!layerOfferPlatformValid(body.platform)) return fail("bad_request", "platform must be a string when provided.", 400);
     const { changed } = await setRingLayerOffer(env.DB, {
       appId,
       track,
       ringName,
-      platform: typeof body.platform === "string" ? body.platform : null,
+      platform: (body.platform as string | undefined) ?? null,
       offer: body.layerOffer,
       auto: body.auto as boolean | undefined,
       onlyIfAuto: body.onlyIfAuto === true,
@@ -275,11 +281,12 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
     const ringName = normalizeRingName(body.ringName);
     if (!ringName) return fail("bad_request", "Invalid ringName.", 400);
     if (body.auto !== undefined && typeof body.auto !== "boolean") return fail("bad_request", "auto must be a boolean.", 400);
+    if (!layerOfferPlatformValid(body.platform)) return fail("bad_request", "platform must be a string when provided.", 400);
     const { changed } = await setRingLayerOffer(env.DB, {
       appId,
       track,
       ringName,
-      platform: typeof body.platform === "string" ? body.platform : null,
+      platform: (body.platform as string | undefined) ?? null,
       offer: null,
       auto: body.auto as boolean | undefined,
       now,
