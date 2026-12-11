@@ -50,7 +50,7 @@ const BLOCKED_COMMANDS: ReadonlyMap<string, string> = new Map([
  * access runs these; read-only runs the subset in READ_ONLY_COMMANDS.
  */
 const FULL_ACCESS_COMMANDS: ReadonlySet<string> = new Set([
-  "action", "actions", "ade-browser", "cloud", "android", "app", "app-control", "apple", "apps", "archive", "archived", "artifact",
+  "action", "actions", "ade-browser", "cloud", "android", "app", "app-control", "apple", "apps", "archive", "archived", "artifact", "asc",
   "artifacts", "auth", "auto-update", "automation", "automations", "browser", "built-in-browser",
   "builtin-browser", "calendar", "chat", "chats", "computer", "computer-use", "config", "contacts", "cursor", "desk", "diff", "diffs",
   "code", "codes", "device", "devices", "disk", "doctor", "drafts", "electron", "expo", "file", "files", "gh", "git", "github", "group", "groups", "harness", "harnesses",
@@ -531,6 +531,7 @@ const SERVICE_SIGN_IN_ACTIONS: ReadonlyMap<string, ReadonlySet<string> | true> =
   ["linear_credentials", true],
   ["linear_oauth", true],
   ["jira", new Set(["connect", "disconnect"])],
+  ["app_store_connect", new Set(["connect", "disconnect", "setWhere"])],
   // The connect card and the MCP server cards change what the account holds.
   ["integration_connect", new Set(["request"])],
   ["mcp_registry", new Set(["request", "remove"])],

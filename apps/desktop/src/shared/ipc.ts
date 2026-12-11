@@ -1483,6 +1483,12 @@ export const IPC = {
    * person-only writes; it never exposes `resolveForFill` or a value.
    */
   passwordsCall: "ade.passwords.call",
+  /**
+   * Settings › Integrations › App Store Connect on this computer's brain, with
+   * no project bound: `{ action, args }` through the brain's
+   * `appStoreConnect.call`. The status never carries the key.
+   */
+  appStoreConnectCall: "ade.appStoreConnect.call",
   /** Settings › Passwords & Secrets: Reveal / Copy after Touch ID or Windows Hello, on this computer. */
   passwordsReveal: "ade.passwords.reveal",
   /**

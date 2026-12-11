@@ -423,7 +423,8 @@ connection):
   subcommands other than `list`/`show`;
 - signing services in or out (`github app-auth login|clear`, `jira
   connect|disconnect`, `integrations connect`, provider account removal) and the
-  matching credential actions through `daex actions`, plus `remote_mcp.*`, most
+  matching credential actions through `daex actions` (including
+  `app_store_connect.connect|disconnect|setWhere`), plus `remote_mcp.*`, most
   `account.*`, and `actions call|direct|tool`;
 - `daex android start --restart-adb` (and `restartAdb: true`);
 - opening Simulator.app (`--window`, `--foreground`, `--open-simulator`, and the

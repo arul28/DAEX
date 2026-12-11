@@ -245,6 +245,7 @@ enum WorkSettingsCatalog {
     "integrations.github": Setting(path: "Integrations › GitHub", locked: true),
     "integrations.linear": Setting(path: "Integrations › Linear", locked: true),
     "integrations.jira": Setting(path: "Integrations › Jira", locked: true),
+    "integrations.appstore": Setting(path: "Integrations › App Store Connect", locked: true),
     "integrations.ade-cloud": Setting(path: "DAEX Cloud", locked: true),
     "integrations.ade-cloud-sign-ins": Setting(path: "DAEX Cloud › Sign-ins on DAEX Cloud", locked: true),
     "integrations.ade-cloud-spending": Setting(path: "DAEX Cloud › DAEX Cloud lanes and computers", locked: true),

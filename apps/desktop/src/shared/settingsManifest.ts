@@ -1831,6 +1831,16 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     group: "Jira",
   },
   {
+    id: "integrations.appstore",
+    label: "App Store Connect",
+    keywords: ["apple", "app store", "asc", "testflight", "ios", "release", "signing", "p8", "api key", "issuer id", "key id", "expo"],
+    tab: "integrations",
+    anchor: "appstore-connection",
+    scope: "machine",
+    web: "account",
+    group: "App Store Connect",
+  },
+  {
     id: "integrations.ade-cloud",
     label: `${BRAND.CLOUD_NAME}`,
     keywords: [

@@ -443,6 +443,7 @@ import {
   cloudPhoneHolder,
   noteCloudPhoneChatTurn,
   watchCloudPhoneHolder,
+  appStoreConnectServiceFor,
   createAutomationAdeActionLookup,
   getAdeActionDomainServices,
   requestSessionAttentionForRuntime,
@@ -5675,6 +5676,7 @@ export async function createAdeRuntime(args: {
     let externalSessionsService: ReturnType<typeof createExternalSessionsService> | null = null;
     if (syncRuntimeOptions?.enabled && agentChatService) {
       const { createSyncService } = await import("./services/sync/syncService");
+      const appStoreConnectRuntime = { logger, accountVaultStore, accountAuthService, productAnalyticsService };
       syncService = createSyncService({
         db,
         sessionToolUse,
@@ -5746,6 +5748,9 @@ export async function createAdeRuntime(args: {
         linearOAuthService,
         getLinearIssueTracker: () => headlessLinearServices.linearIssueTracker,
         getJiraService: () => jiraServiceRef,
+        // Settings › App Store Connect on the phone and the web client: the account's key, never sent back.
+        // One runtime object, so every command reuses one service, and its changes are counted.
+        getAppStoreConnectService: () => appStoreConnectServiceFor(appStoreConnectRuntime),
         getExternalSessionsService: () => externalSessionsService,
         workToolsStateService,
         builtInBrowserService: builtInBrowserBridge,

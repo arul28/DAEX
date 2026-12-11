@@ -13761,8 +13761,8 @@ export function registerIpc({
    * route (no project bound). The time limit is the action's in the table.
    */
   const callLocalMachineDomain = async (
-    route: "providerLogins.call" | "passwords.call",
-    domain: "provider_logins" | "passwords",
+    route: "providerLogins.call" | "passwords.call" | "appStoreConnect.call",
+    domain: "provider_logins" | "passwords" | "app_store_connect",
     action: string,
     args: unknown,
   ): Promise<unknown> => {
@@ -13851,6 +13851,17 @@ export function registerIpc({
       throw new AdeExpectedError(PASSWORDS_PERSON_CHECK_DECLINED, "user");
     }
     return await callLocalMachineDomain("passwords.call", "passwords", action, args);
+  });
+
+  // Settings › Integrations › App Store Connect: always this computer's brain,
+  // through its machine route. The key goes in (`connect`), never out.
+  const APP_STORE_CONNECT_CALL_ACTIONS: ReadonlySet<string> = new Set(["getStatus", "connect", "verify", "disconnect", "setWhere"]);
+  handle(IPC.appStoreConnectCall, async (_event, arg: unknown): Promise<unknown> => {
+    const { action, args } = readActionRequest(arg);
+    if (!APP_STORE_CONNECT_CALL_ACTIONS.has(action)) {
+      throw new Error(`app_store_connect has no ${action || "?"} action.`);
+    }
+    return await callLocalMachineDomain("appStoreConnect.call", "app_store_connect", action, args);
   });
 
   // Settings › Passwords & Secrets › Reveal / Copy. The person proves it is them first;

@@ -2,7 +2,7 @@
  * Settings › Integrations: unified "Connect apps" home.
  *
  * Account-wide catalog with zero top-level machine switcher:
- * - Built-in dev integrations (GitHub, Linear, Jira)
+ * - Built-in dev integrations (GitHub, Linear, Jira, App Store Connect)
  * - All 7 Mac native apps (shown whenever the account has >=1 Mac, naming which Mac(s))
  * - Composio one-click OAuth apps (~65 curated + live catalog search)
  * - Direct vendor connectors (Sentry, Supabase, Stripe, Notion, …) opening
@@ -29,6 +29,7 @@ import {
 } from "../../../../shared/mcpCatalogue";
 import type { ComposioConnectionRecord } from "../../../../shared/composioConnections";
 import type { MacAppId } from "../../../../shared/types/macAppsIntegration";
+import { appStoreConnectSummary } from "../../../../shared/appStoreConnect";
 import type { McpRegistryServer } from "../../../../shared/mcpRegistry";
 import { mcpCatalogueIdFromAnchor } from "../settingsManifest";
 import { decodeSettingsHash } from "../settingsHash";
@@ -85,6 +86,11 @@ const OFFLINE: IntegrationSummary = { tone: "neutral", label: "Offline" };
 const TAB_GAP = 6;
 
 async function readSummary(id: IntegrationId, pin: OpenProjectBinding | null): Promise<IntegrationSummary> {
+  if (id === "appstore") {
+    // The account's key, read on this computer's brain: no project needed.
+    const asc = window.ade.appStoreConnect;
+    return asc ? appStoreConnectSummary(await asc.getStatus()) : UNKNOWN;
+  }
   if (id === "github") {
     const status = await window.ade.github.getStatus(undefined, pin);
     if (status.authFailure || status.credentialStoreUnreadable) return { tone: "warn", label: "Needs attention" };
@@ -115,24 +121,25 @@ async function readSummary(id: IntegrationId, pin: OpenProjectBinding | null): P
   return { tone: "neutral", label: "Not connected" };
 }
 
+/** The same summary for every built-in integration. */
+function allSummaries(summary: IntegrationSummary): Record<IntegrationId, IntegrationSummary> {
+  return Object.fromEntries(INTEGRATION_IDS.map((id) => [id, summary])) as Record<IntegrationId, IntegrationSummary>;
+}
+
 function useIntegrationSummaries(
   pin: OpenProjectBinding | null,
   online: boolean,
   ids: readonly IntegrationId[],
 ): Record<IntegrationId, IntegrationSummary> {
-  const [summaries, setSummaries] = useState<Record<IntegrationId, IntegrationSummary>>({
-    github: CHECKING,
-    linear: CHECKING,
-    jira: CHECKING,
-  });
+  const [summaries, setSummaries] = useState<Record<IntegrationId, IntegrationSummary>>(() => allSummaries(CHECKING));
   const idsKey = ids.join(",");
   useEffect(() => {
     let cancelled = false;
     if (!online) {
-      setSummaries({ github: OFFLINE, linear: OFFLINE, jira: OFFLINE });
+      setSummaries(allSummaries(OFFLINE));
       return undefined;
     }
-    setSummaries({ github: CHECKING, linear: CHECKING, jira: CHECKING });
+    setSummaries(allSummaries(CHECKING));
     for (const id of ids) {
       readSummary(id, pin)
         .then((summary) => { if (!cancelled) setSummaries((prev) => ({ ...prev, [id]: summary })); })

@@ -287,6 +287,7 @@ all project + bundled skills):
 - `daex-harnesses`: pick models, providers, harnesses (`--via`), and accounts.
 - `daex-cloud`: DAEX Cloud plan, credits, cloud lanes, and cloud computers (when enabled on the account).
 - `daex-linear`: read/update Linear issues via DAEX's built-in connection.
+- `daex-asc`: App Store Connect (TestFlight, releases, signing) through `daex asc` with the account's key.
 - `daex-webhooks`: inbound HTTP/email webhooks that trigger DAEX agents.
 - `daex-search` / `daex-deeplinks` / `daex-cli-control-plane`: search chats/PRs/files, build `daex` links, inspect terminals/groups/scouts.
 

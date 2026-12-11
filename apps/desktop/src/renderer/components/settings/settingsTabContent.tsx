@@ -5,6 +5,7 @@ import {
   Database,
   Desktop,
   Gauge,
+  AppleLogo,
   GithubLogo,
   Plugs,
   ShieldCheck,
@@ -92,6 +93,7 @@ const VendorMcpAppPageById = React.lazy(() => import("./integrations/VendorMcpAp
 const CustomMcpAppPage = React.lazy(() => import("./integrations/CustomMcpAppPage").then((m) => ({ default: m.CustomMcpAppPage })));
 const MacAppDetailPage = React.lazy(() => import("./integrations/MacAppDetailPage").then((m) => ({ default: m.MacAppDetailPage })));
 const UnifiedGitHubPage = React.lazy(() => import("./integrations/UnifiedBuiltInPages").then((m) => ({ default: m.UnifiedGitHubPage })));
+const AppStoreConnectSection = React.lazy(() => import("./AppStoreConnectSection").then((m) => ({ default: m.AppStoreConnectSection })));
 const UnifiedProjectTrackerPage = React.lazy(() => import("./integrations/UnifiedBuiltInPages").then((m) => ({ default: m.UnifiedProjectTrackerPage })));
 import { SettingsMachineScopeProvider, useProvidersPlace } from "./SettingsMachineScope";
 import { NoProjectCopyNotice, ProjectCopyBar, ProjectCopyScopeProvider, settingsCopyScope, useProjectCopyPage } from "./ProjectCopyScope";
@@ -574,6 +576,12 @@ const TAB_GROUPS = {
     icon: <JiraMark size={15} />,
     tone: "blue",
   },
+  appstore: {
+    title: "App Store Connect",
+    description: "Your team's App Store Connect key, for TestFlight and App Store releases.",
+    icon: <AppleLogo size={15} weight="fill" />,
+    tone: "blue",
+  },
   cloud: {
     title: ADE_CLOUD_NAME,
     description: `Cloud computers for your lanes, made and signed in from ${BRAND.NAME}.`,
@@ -743,6 +751,8 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
     { entryIds: ["integrations.github", "integrations.github-issues-top-bar"], render: () => <UnifiedGitHubPage />, title: "GitHub", group: "github" },
     { entryIds: ["integrations.linear", "integrations.linear-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="linear" standalone={ctx?.standalone ?? false} />, title: "Linear", group: "linear" },
     { entryIds: ["integrations.jira", "integrations.jira-projects", "integrations.jira-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="jira" standalone={ctx?.standalone ?? false} />, title: "Jira", group: "jira" },
+    // Account-wide: always this computer's brain, with or without a project.
+    { entryIds: ["integrations.appstore"], render: () => <AppStoreConnectSection />, title: "App Store Connect", group: "appstore" },
     {
       entryIds: ["mcp.servers", "mcp.found"],
       render: (ctx) => (ctx?.mcp ? <McpServersSection {...ctx.mcp} /> : null),

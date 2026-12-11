@@ -517,6 +517,7 @@ import { parseLinearGraphQLInput } from "../../desktop/src/main/services/cto/lin
 import { longRunningLocalRuntimeActionTimeoutMs, REMOTE_MACHINE_UPDATE_TIMEOUT_MS } from "../../desktop/src/main/services/localRuntime/localRuntimeTimeoutPolicy";
 import { CARD_REQUEST_DEFAULT_TIMEOUT_MS } from "../../desktop/src/main/services/chat/chatCardRequest";
 import { CONNECT_PROVIDER_IDS, connectProviderSpec, isConnectProviderId } from "../../desktop/src/shared/integrationConnect";
+import { ASC_HELP } from "./cliAscHelp";
 import { MCP_CATALOGUE } from "../../desktop/src/shared/mcpCatalogue";
 import { isValidMcpFieldName } from "../../desktop/src/shared/mcpRegistry";
 import { browseProjectDirectories } from "../../desktop/src/main/services/projects/projectBrowserService";
@@ -1531,6 +1532,7 @@ export type CliPlan =
   | { kind: "runtime"; rest: string[] }
   | { kind: "brain"; rest: string[] }
   | { kind: "tools"; rest: string[] }
+  | { kind: "asc"; rest: string[] }
   | { kind: "setup"; rest: string[] }
   | { kind: "connect"; rest: string[] }
   | { kind: "doctor"; online: boolean }
@@ -1951,7 +1953,8 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex code --site <host>                         A site's current sign-in code
     $ daex messages recent | send                     The person's texts, on their Mac
     $ daex scouts list | show | ask | create        ${BRAND.BOTS_NAME}: the person's permanent helpers (alias: bots)
-    $ daex integrations status | connect <provider>   See and connect GitHub, Linear and Jira
+    $ daex integrations status | connect <provider>   See and connect GitHub, Linear, Jira and App Store Connect
+    $ daex asc <asc args…>                          App Store Connect (TestFlight, releases, signing) with the account's key
     $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
@@ -5635,12 +5638,15 @@ ${SCOUTS_HELP_BODY}`,
 
     $ daex location --text                           Read this Mac's current location
 `,
+  asc: `${ADE_BANNER}
+${ASC_HELP}`,
   integrations: `${ADE_BANNER}
   ${BRAND.NAME} integrations
 
-  GitHub, Linear and Jira. Status never shows a key or token.
+  GitHub, Linear, Jira and App Store Connect. Status never shows a key or token.
 
     $ daex integrations status --text                Which are connected here, and as whom
+    $ daex integrations status appstore --text       One integration
 
   Asking the person to connect one (agents: use this, never ask them to paste
   a key into chat). The chat shows a connect card with the provider's own
@@ -5649,6 +5655,7 @@ ${SCOUTS_HELP_BODY}`,
   machine that runs this chat. Only the outcome comes back:
 
     $ daex integrations connect linear --reason "To read and update the issues you mentioned"
+    $ daex integrations connect appstore --reason "To upload this build to TestFlight"
       --timeout 30m (default, 2h at most). Returns at once if it is already connected.
       GitHub counts as connected only with a token that can push and open PRs;
       ${BRAND.NAME}'s GitHub app alone only reads.
@@ -7718,6 +7725,11 @@ function parseCliArgs(argv: string[]): ParsedCli {
 
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index]!;
+    // `daex asc …`: every word after `asc` is asc's own (`--pretty`, `--output json`).
+    if (command.length === 1 && command[0]?.toLowerCase() === "asc") {
+      command.push(...argv.slice(index));
+      break;
+    }
     const inGlobalPrefix = command.length === 0;
     if (token === "--") {
       const rest = argv.slice(index + 1);
@@ -23945,11 +23957,15 @@ function buildIntegrationsPlan(args: string[]): CliPlan {
   }
   const sub = firstPositional(args) ?? "status";
   if (sub === "status" || sub === "list" || sub === "ls") {
+    const named = args.filter((arg) => !arg.startsWith("-") && arg !== sub)[0]?.trim().toLowerCase();
+    if (named && !isConnectProviderId(named)) {
+      throw new CliUsageError(`Unknown integration "${named}". Use one of: ${CONNECT_PROVIDER_IDS.join(", ")}.`);
+    }
     return {
       kind: "execute",
       label: "integrations status",
       formatter: "integrations",
-      steps: [actionStep("result", "integration_connect", "status", {})],
+      steps: [actionStep("result", "integration_connect", "status", named ? { provider: named } : {})],
     };
   }
   if (sub === "connect" || sub === "request" || sub === "add") {
@@ -27318,6 +27334,11 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
   }
   if (primary === "-h" || primary === "--help") {
     return buildHelpPlan(topLevelHelpText(), null, options);
+  }
+  // asc's own flags, `--help` included, are asc's: `daex help asc` is ours.
+  // (`firstPositional` took "asc" out of `args`: the rest is asc's.)
+  if (primary.toLowerCase() === "asc" && command[0]?.toLowerCase() === "asc") {
+    return { kind: "asc", rest: args };
   }
   const primaryHelpKey = CLI_COMMAND_ALIASES[primary] ?? primary;
   // The browser grammar carries values the global table does not, and a `--`
@@ -49693,6 +49714,10 @@ async function runParsedCli(
         output: formatOutput(result, parsed.options, brainStatusFormatter(plan.rest)),
         exitCode: isRecord(result) && result.ok === false ? 1 : 0,
       };
+    }
+    if (plan.kind === "asc") {
+      const { runAscCli } = await import("./cliAsc");
+      return await runAscCli(plan.rest);
     }
     if (plan.kind === "tools") {
       const { ToolsUsageError, runToolsCommand } = await import("./commands/tools");

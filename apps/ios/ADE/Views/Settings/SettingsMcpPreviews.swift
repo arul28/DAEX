@@ -46,4 +46,33 @@ struct SettingsMcpPreviewHost: View {
     }
   }
 }
+
+/// `-adePreviewScreen settings-appstore` / `settings-appstore-off`: the App Store
+/// Connect card from a fixture status, with no computer and no network.
+struct SettingsAppStoreConnectPreviewHost: View {
+  let connected: Bool
+  @EnvironmentObject private var syncService: SyncService
+
+  var body: some View {
+    NavigationStack {
+      ADESettingsPage(route: .integrations) {
+        SettingsAppStoreConnectCard(
+          syncService: syncService,
+          previewStatus: connected
+            ? SettingsAppStoreConnectStatus(
+              connected: true,
+              keyId: "9A8B7C6D5E",
+              issuerId: "69a6de7f-1234-47e3-e053-5b8c7c11a4d1",
+              keyName: "AuthKey_9A8B7C6D5E",
+              verifiedAt: "2026-12-11T06:30:00.000Z",
+              storage: "account",
+              offHere: false,
+              where: nil
+            )
+            : SettingsAppStoreConnectStatus(connected: false, offHere: false)
+        )
+      }
+    }
+  }
+}
 #endif

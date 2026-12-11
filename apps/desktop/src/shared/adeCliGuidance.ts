@@ -38,6 +38,7 @@ export const adeBundledAgentSkills = [
   "daex-pr-workflows",
   "daex-lanes-git",
   "daex-linear",
+  "daex-asc",
   "daex-webhooks",
   "daex-mcp-client",
   "daex-proof-artifacts",

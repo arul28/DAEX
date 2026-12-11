@@ -31,6 +31,8 @@ Detail docs:
 - [mcp-servers.md](./mcp-servers.md): account MCP servers.
 - [composio-connections.md](./composio-connections.md): connected third-party
   apps (Composio) and "This Mac" native apps.
+- [app-store-connect.md](./app-store-connect.md): the account's App Store
+  Connect key, `daex asc`, and the vault contract with cloud release builds.
 - [project-health.md](./project-health.md), [project-move.md](./project-move.md):
   project checks and moving a project folder.
 

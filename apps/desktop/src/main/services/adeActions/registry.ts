@@ -310,6 +310,7 @@ import { createProxyActionDomainService } from "../../../../../ade-cli/src/servi
 import {
   captureSecretRequestedAnalytics,
   captureAgentCardAnalytics,
+  captureAppStoreConnectAnalytics,
   captureNotificationSentAnalytics,
   captureWebhookUrlCreatedAnalytics,
   capturePasswordsAnalytics,
@@ -374,6 +375,7 @@ import { createMacAppsService } from "../macApps/macAppsService";
 import { buildMacAppsDomain } from "../macApps/macAppsDomain";
 import { getOrCreateLocalAccountMachineIdentity } from "../account/localMachineIdentity";
 import { buildIntegrationConnectAdapters } from "../integrations/integrationConnectAdapters";
+import { createAppStoreConnectService, type AppStoreConnectService } from "../appStoreConnect/appStoreConnectService";
 import { buildProviderLoginsDomainService } from "../providerLogins/providerLoginActions";
 import { noteCloudComputerMade, observeCloudComputerLists, observeCloudComputerMakes } from "../providerLogins/providerLoginCloudComputers";
 import { ADE_CLOUD_HOME_UNAVAILABLE } from "../../../shared/automationCloud";
@@ -5217,6 +5219,33 @@ function cloudMachineStore(): EncryptedFileCredentialStore {
   return cloudMachineCredentialStore;
 }
 
+/**
+ * The account's App Store Connect key (`app_store_connect`), over this
+ * runtime's account vault while signed in, else this computer's credential
+ * file. One per runtime, so every action call reuses the same closures.
+ */
+const appStoreConnectServices = new WeakMap<AccountDomainRuntime, AppStoreConnectService>();
+
+export function appStoreConnectServiceFor(runtime: AccountDomainRuntime): AppStoreConnectService {
+  let service = appStoreConnectServices.get(runtime);
+  if (!service) {
+    service = createAppStoreConnectService({
+      vault: () => (runtime.accountVaultStore && runtime.accountAuthService?.getStatus().signedIn === true
+        ? runtime.accountVaultStore
+        : null),
+      device: () => cloudMachineStore(),
+      logger: runtime.logger,
+      record: (action, outcome) => captureAppStoreConnectAnalytics({
+        analytics: runtime.productAnalyticsService,
+        action: `app_store_connect_${action}`,
+        outcome,
+      }),
+    });
+    appStoreConnectServices.set(runtime, service);
+  }
+  return service;
+}
+
 /** The account vault's cloud sign-in items, or null when signed out of ADE (cloudSignInStore.ts). */
 function cloudSignInVaults(runtime: AccountDomainRuntime): CloudSignInVaults | null {
   const store = runtime.accountVaultStore;
@@ -5245,6 +5274,7 @@ function integrationConnectAdapters(runtime: AdeRuntime) {
     linearCredentialService: runtime.linearCredentialService ?? null,
     linearStatus: runtime.linearCredentialService ? () => buildRuntimeLinearConnectionStatus(runtime) : null,
     jiraService: runtime.jiraService ?? null,
+    appStoreConnect: appStoreConnectServiceFor(runtime),
   });
 }
 
@@ -6267,6 +6297,7 @@ export function buildMachineAccountDomainServices(runtime: AccountDomainRuntime)
   passwords: OpaqueService | null;
   composio_apps: OpaqueService | null;
   mac_apps: OpaqueService | null;
+  app_store_connect: OpaqueService | null;
   bots: OpaqueService | null;
 } {
   return {
@@ -6283,6 +6314,8 @@ export function buildMachineAccountDomainServices(runtime: AccountDomainRuntime)
     composio_apps: buildComposioAppsDomainService(runtime),
     // This Mac native apps (Messages, Contacts, Notes, Reminders, Calendar, Mail, Location).
     mac_apps: buildMacAppsDomainService(runtime),
+    // The account's App Store Connect key (Settings › Integrations › App Store Connect).
+    app_store_connect: toService(appStoreConnectServiceFor(runtime)),
     // DAEX Scouts' registry, the same service a project runtime serves.
     bots: buildBotsDomainService(runtime),
   };
@@ -6317,7 +6350,7 @@ async function requestIntegrationConnectWithAnalytics(
 function buildIntegrationConnectDomainService(runtime: AdeRuntime): OpaqueService {
   const agentChatService = runtime.agentChatService;
   return {
-    status: () => listIntegrationConnections({ adapters: integrationConnectAdapters(runtime) }),
+    status: (args?: unknown) => listIntegrationConnections({ adapters: integrationConnectAdapters(runtime) }, args),
     ...(agentChatService
       ? { request: (args?: unknown) => requestIntegrationConnectWithAnalytics(runtime, agentChatService, args) }
       : {}),
@@ -6526,6 +6559,7 @@ export function getAdeActionDomainServices(
     mac_apps: buildMacAppsDomainService(runtime),
     composio_apps: buildComposioAppsDomainService(runtime),
     integration_connect: buildIntegrationConnectDomainService(runtime),
+    app_store_connect: toService(appStoreConnectServiceFor(runtime)),
     ...(() => {
       const cloudBundle = buildCloudDomainBundle(runtime);
       return {
