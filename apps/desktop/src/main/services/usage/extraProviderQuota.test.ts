@@ -618,6 +618,84 @@ describe("extra provider quota polls", () => {
     }
   });
 
+  it("does not report a refresh outage as an expired OpenCode login", async () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), "ade-oc-outage-"));
+    const dbDir = path.join(home, ".ade", "opencode-runtime", "xdg-v1", "data", "opencode");
+    mkdirSync(dbDir, { recursive: true });
+    writeOpenCodeDb(path.join(dbDir, "opencode.db"), [
+      { id: "user_a", email: "ada@example.com", token: "st_expired", expiry: NOW - 1_000, updated: 99, refresh: "rt_old" },
+    ], "user_a", "org_123");
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ _tag: "Unavailable" }), {
+      status: 503,
+      headers: { "content-type": "application/json" },
+    }));
+    try {
+      const result = await pollOpenCodeQuota({ reason: "automatic" }, {
+        nowMs: NOW,
+        env: {},
+        homeDir: home,
+        platform: "darwin",
+        fetchImpl,
+        readText: async () => null,
+      });
+      expect(result.errorKind).toBe("unavailable");
+      expect(result.authMessage).toBeUndefined();
+      expect(result.errors[0]).toContain("opencode");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the winner's pair when another process refreshed first", async () => {
+    const expired = {
+      id: "user_a",
+      accessToken: "st_expired",
+      refreshToken: "rt_old",
+      expired: true,
+      orgId: "org_123",
+      email: "ada@example.com",
+    };
+    const fresh = {
+      id: "user_a",
+      accessToken: "st_winner",
+      refreshToken: "rt_winner",
+      orgId: "org_123",
+      email: "ada@example.com",
+    };
+    let reads = 0;
+    const fetchImpl = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (String(url) === "https://opencode.ai/console/auth/device/token") {
+        return new Response(JSON.stringify({ _tag: "Unauthorized" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({
+        product: "go",
+        access: {
+          meters: {
+            fiveHour: { resetsAt: "2026-09-26T00:18:07.400Z", limitMicroCents: "1200000000", usedMicroCents: "600000000" },
+          },
+        },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    const result = await pollOpenCodeQuota({ reason: "automatic" }, {
+      nowMs: NOW,
+      env: {},
+      homeDir: "/tmp/ade-oc-race-home",
+      platform: "darwin",
+      fetchImpl,
+      readText: async () => null,
+      readOpenCodeConsoleAccount: async () => {
+        reads += 1;
+        return reads >= 3 ? fresh : expired;
+      },
+    });
+    expect(result.windows).toHaveLength(1);
+    const statusCall = fetchImpl.mock.calls.find(([url]) => String(url).includes("/go/status"));
+    expect(JSON.stringify(statusCall?.[1]?.headers)).toContain("Bearer st_winner");
+  });
+
   it("treats an OpenCode console account without a Go plan as signed out, not an error", async () => {
     const fetchImpl = fetchMock({ access: null });
     const result = await pollOpenCodeQuota({ reason: "automatic" }, {
