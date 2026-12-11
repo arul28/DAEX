@@ -366,7 +366,14 @@ export function ProviderBentoTile({
                 );
               })
             ) : left != null ? (
-              <span className="usage-bento-windows-quiet">Single window</span>
+              // Only claim a single window when it is really the only one:
+              // `cards` also holds windows the strip does not pick (another
+              // app's weekly, cowork), and the tray still lists those.
+              <span className="usage-bento-windows-quiet">
+                {cards.length === 1
+                  ? "Single window"
+                  : `${cards.length - 1} more ${cards.length === 2 ? "window" : "windows"}`}
+              </span>
             ) : null}
           </div>
         ) : null}
