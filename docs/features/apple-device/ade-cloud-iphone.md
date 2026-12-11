@@ -317,8 +317,8 @@ credits when that switch is on. Out of credits with extra off, a start answers
   sizes and change times), so a `launch` of the same source installs it
   without building. NoMac always builds with the phone up. The brain decides
   before it packs (`mayBuildBeforePhone`), as the server routes: the route's
-  first stop, or for a Metal project the first stop not found without the
-  Metal Toolchain (`toolchains[].lacks`). The busy fallback later in the route
+  first stop, or for a Metal project (or an Expo app, read before packing)
+  the first stop not found without that build tool (`toolchains[].lacks`). The busy fallback later in the route
   never takes a build the first stop can do, so on an auto route that starts
   with NoMac `daex apple build` refuses at once (exit 1) with nothing packed.
 - **Signing.** Every Revyl build is signed ad hoc for the Simulator
@@ -352,11 +352,14 @@ credits when that switch is on. Out of credits with extra off, a start answers
   (`spm-<cache_key>`) and `Pods` beside a `Podfile.lock` (`pods-<cache_key>`),
   saved only after a build that worked and only when a lockfile changed. An
   Expo app caches `node_modules` (`node-<cache_key>`, hashed by its JS
-  lockfile; the upload top's too for a workspace's app) and `ios/Pods`
+  lockfile; the lockfile's folder's too for a workspace's app) and `ios/Pods`
   (hashed by `ios/Podfile.lock`, which a generated `ios/` gets from `pod
   install`: Revyl restores the newest archive and saves under the file's end
   contents). Installed packages keep a copy of their lockfile
-  (`node_modules/.ade-lockfile`), so a cache that matches skips the install.
+  (`node_modules/.ade-lockfile`), so a cache that matches skips the install
+  for a lone app; a workspace's app still runs it (fast from the cache) to
+  link the workspace's other packages. Cached Pods skip `pod install` only
+  where its workspace is there too.
   Revyl scopes cache keys to its organization, so every key carries the
   project's `cache_key`.
   Measured on the DAEX iOS app (Xcode 27.2, 2026-11-28): a no-change rebuild

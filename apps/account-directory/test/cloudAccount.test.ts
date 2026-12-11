@@ -8340,11 +8340,14 @@ describe("ADE Cloud iPhone", () => {
     state.start = 200;
     expect((await start()).status).toBe(409);
 
-    // Past the hold, that lost start lapses, counted as a build's longest (900 s) in the limit, and a new one starts.
-    clock += 31 * 60_000;
+    // Past the hold (the build cap, 1800 s, plus 15 minutes), that lost start lapses, counted as a build's longest
+    // (1800 s) in the limit, and a new one starts.
+    clock += 44 * 60_000;
     state.job = "running";
+    expect((await start()).status).toBe(409);
+    clock += 2 * 60_000;
     expect((await start()).status).toBe(200);
-    expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe((600 + 600 + 900) * 1_000);
+    expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe((600 + 600 + 1800) * 1_000);
 
     // Revyl's "no such build" right after a start never frees the claim; on a claim two minutes old it does.
     state.statusCode = 404;

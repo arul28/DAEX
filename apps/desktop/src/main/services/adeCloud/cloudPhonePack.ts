@@ -321,11 +321,15 @@ function cloudPhoneBuildFolder(files: readonly string[], requested: string | und
     // `ios/.`, `./ios/` and `ios` are one folder; `..` never gets here (`projectArgs`).
     const named = path.posix.normalize(requested.replace(/\\/g, "/")).replace(/\/+$/, "");
     if (!named || named === ".") return chosen("");
+    // An Expo app, or its `ios/` (a workspace or project in it): that app, whether or not `ios/` goes up (generated
+    // where it builds, it is kept out of git).
+    const app = expoAppOf(root, listed, named);
+    if (app !== null) return { sub: app || undefined, expo: true };
     // A folder, or a .xcodeproj / .xcworkspace bundle, with files under it: never a file.
     if (!files.some((file) => file.startsWith(`${named}/`))) {
       throw new CloudPhoneError(`${requested} isn't a folder that goes up from ${root}: it isn't there, it's a file, or git doesn't track it. Pass --path <folder>: the folder inside the project with the .xcodeproj or .xcworkspace.`, "bad_request");
     }
-    return chosen(named);
+    return { sub: named, expo: false };
   }
   // Each folder's build choices: its workspaces (a workspace carries its project), else its projects, else a project.yml.
   const folders = new Map<string, { workspaces: Set<string>; projects: Set<string>; spec: boolean }>();

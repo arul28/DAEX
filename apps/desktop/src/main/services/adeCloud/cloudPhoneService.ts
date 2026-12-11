@@ -1182,11 +1182,11 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
      */
     async build(args: { root?: unknown; path?: unknown; scheme?: unknown; configuration?: unknown; clean?: unknown; xcode?: unknown } | null | undefined): Promise<CloudPhoneToolAnswer & { files: number; bytes: number; job: string | null }> {
       const project = projectBuild(args);
-      // Nothing is packed where no build can run before a phone: said at once, spending nothing. Asked as for a
-      // project that needs Metal (whether this one does shows only once packed, or once built): its route builds
-      // first wherever any such project's does. Whether it is an Expo app shows before packing.
+      // Nothing is packed where no build can run before a phone: said at once, spending nothing. An Xcode project is
+      // asked about as one that needs Metal (whether it does shows only once packed, or once built): its route builds
+      // first wherever any such project's does. An Expo app, which shows before packing, is asked about as one.
       const plan = await project.plan();
-      const needs: CloudPhoneBuildNeed[] = ["metal", ...(plan.expo ? ["expo" as const] : [])];
+      const needs: CloudPhoneBuildNeed[] = plan.expo ? ["expo"] : ["metal"];
       if (!(await mayBuildBeforePhone(await currentAccount(), needs))) return { ...textAnswer(BUILD_NEEDS_PHONE, true), files: 0, bytes: 0, job: null };
       const { packed, input, reuse } = await plan.pack();
       try {

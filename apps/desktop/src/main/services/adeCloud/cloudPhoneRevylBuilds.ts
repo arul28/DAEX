@@ -331,7 +331,14 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
       told = true;
       nearlyDone();
     });
-    return (await registerApp(account, app, once)) ?? buildOnRunner(account, { project: await app.pack(), name: "app", prebuilt: true }, once);
+    // A registration that fails on the way (a dropped connection, a timeout) is a shortcut missed: the runner takes
+    // the app. A switched account is not: nothing more goes up under it.
+    const registered = await registerApp(account, app, once).catch((error: unknown) => {
+      if (error instanceof CloudPhoneError && error.code === "no_account") throw error;
+      ctx.logger?.warn?.("cloud_phone.app_register_failed", { error: error instanceof Error ? error.message : String(error) });
+      return null;
+    });
+    return registered ?? buildOnRunner(account, { project: await app.pack(), name: "app", prebuilt: true }, once);
   }
 
   async function buildLog(account: string | null, job: string): Promise<CloudPhoneBuildLog> {

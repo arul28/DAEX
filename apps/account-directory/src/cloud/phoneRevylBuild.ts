@@ -197,7 +197,9 @@ function expoSteps(): string[] {
     'ade_install() { case "$PM" in bun) ade_run bun install --frozen-lockfile ;; pnpm) ade_run pnpm install --frozen-lockfile ;; yarn) if [ -f .yarnrc.yml ]; then ade_run corepack yarn install --immutable; else ade_run yarn install --frozen-lockfile; fi ;; npm) npm ci ;; *) npm install ;; esac; }',
     'case "$PM" in npm|npm-install) NPM_MAJOR=$(npm --version 2>/dev/null | cut -d. -f1) ;; *) NPM_MAJOR= ;; esac',
     'case "$NPM_MAJOR" in ""|[0-9]|1[01]) ;; *) if ! grep -qs \'"allowScripts"\' "$APP/package.json" "$LOCKDIR/package.json"; then echo "DAEX: npm $NPM_MAJOR runs no dependency install scripts unless package.json allows them. If a native package fails below, run npm approve-scripts <package> in the project and commit package.json."; fi ;; esac',
-    'if [ -n "$LOCK" ] && [ -d node_modules ] && [ -d "$APP/node_modules" ] && cmp -s "$LOCK" node_modules/.ade-lockfile; then echo "DAEX: packages from the cache match $LOCK."; else echo "DAEX: installing packages ($PM)."; ade_install; if [ -n "$LOCK" ] && [ -d node_modules ]; then cp "$LOCK" node_modules/.ade-lockfile; fi; fi',
+    // Cached packages matching the lockfile skip the install for a lone app. A workspace's app still runs it (fast
+    // from the cache): only its root's and the app's node_modules are cached, never its other packages' links.
+    'if [ -n "$LOCK" ] && [ -d node_modules ] && [ -d "$APP/node_modules" ] && cmp -s "$LOCK" node_modules/.ade-lockfile; then if [ "$LOCKDIR" = "$APP" ]; then echo "DAEX: packages from the cache match $LOCK."; else echo "DAEX: packages from the cache match $LOCK; linking the workspace ($PM)."; case "$PM" in npm|npm-install) npm install --no-audit --no-fund ;; *) ade_install ;; esac; fi; else echo "DAEX: installing packages ($PM)."; ade_install; if [ -n "$LOCK" ] && [ -d node_modules ]; then cp "$LOCK" node_modules/.ade-lockfile; fi; fi',
     'cd "$APP"',
     'EXPO=./node_modules/.bin/expo',
     'if [ ! -x "$EXPO" ]; then EXPO="$LOCKDIR/node_modules/.bin/expo"; fi',
@@ -211,7 +213,8 @@ function expoSteps(): string[] {
     "printf \"export NODE_BINARY='%s'\\n\" \"$(command -v node)\" > ios/.xcode.env.local",
     "cd ios",
     // Expo's Podfile runs node itself: CocoaPods is required here, never skipped.
-    "if [ ! -d Pods ] || ! cmp -s Podfile.lock Pods/Manifest.lock; then pod install; fi",
+    // Cached Pods matching the lockfile skip it only where the workspace it writes is here too.
+    "if [ ! -d Pods ] || ! cmp -s Podfile.lock Pods/Manifest.lock || [ -z \"$(find . -maxdepth 1 -name '*.xcworkspace' | head -n 1)\" ]; then pod install; fi",
     FIND_WS,
     FIND_PJ,
   ];
