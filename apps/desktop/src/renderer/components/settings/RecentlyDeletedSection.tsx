@@ -714,7 +714,7 @@ export function RecentlyDeletedSection() {
             type="checkbox"
             checked={openAfterRestore}
             onChange={(event) => setOpenAfterRestore(event.target.checked)}
-            className="h-3.5 w-3.5 rounded border-fg/25 accent-[var(--color-accent)]"
+            className="h-3.5 w-3.5 accent-[var(--color-accent)]"
           />
           <span>Open after restoring</span>
         </label>

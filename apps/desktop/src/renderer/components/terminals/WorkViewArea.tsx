@@ -77,6 +77,7 @@ import {
 } from "./cliInputBoxState";
 import { useWorkSidebarTool } from "./useWorkSidebarTool";
 import { isChatToolType, isGenericSessionTitle, primarySessionLabel, providerFromChatToolType, stripTerminalLabelControls, formatToolTypeLabel } from "../../lib/sessions";
+import { sameMapContents, useStableIdentity } from "../../lib/stableIdentity";
 import { cn } from "../ui/cn";
 import {
   launchProfileForTerminalSession,
@@ -1411,25 +1412,28 @@ export function WorkViewArea({
     for (const session of sessions) map.set(session.id, session);
     return map;
   }, [sessions]);
-  const sessionTitleById = useMemo(() => {
+  const titleSource = allSessionsById ?? sessions;
+  const sessionTitleById = useStableIdentity(useMemo(() => {
     const laneNameById = new Map<string, string>();
     for (const lane of lanes) {
       const name = lane.name?.trim();
       if (name && lane.laneType !== "primary") laneNameById.set(lane.id, name);
     }
     const map = new Map<string, string>();
-    const source = allSessionsById ? allSessionsById.values() : sessions;
-    for (const session of source) {
+    const iterable = titleSource instanceof Map ? titleSource.values() : titleSource;
+    for (const session of iterable) {
       const label = primarySessionLabel(session);
       if (label && !isGenericSessionTitle(session, label)) {
         map.set(session.id, label);
-      } else if (session.laneId) {
+      } else if (session.laneId && !resolveSessionRuntimePin?.(session)) {
+        // Only fall back to this machine's lane list for local sessions; foreign
+        // sessions can share a lane id with a different lane on this machine.
         const laneName = laneNameById.get(session.laneId);
         if (laneName) map.set(session.id, laneName);
       }
     }
     return map;
-  }, [allSessionsById, lanes, sessions]);
+  }, [lanes, resolveSessionRuntimePin, titleSource]), sameMapContents);
 
   const showingDraft = activeItemId == null;
   const projectKey = useAppStore(selectActiveProjectStateKey);

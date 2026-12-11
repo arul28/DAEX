@@ -9662,14 +9662,26 @@ export function AgentChatPane({
     return sessions.filter((s) => s.orchestrationParentSessionId === parentId && s.status === "active").length;
   }, [selectedSession?.sessionId, sessions]);
 
-  // Resolve a spawned child chat's live title so the Subagents pane's spawned-chat
-  // rows read as the chat they open, not the bare runtime name.
-  const resolveSpawnedChatTitle = useCallback(
-    (id: string): string | null => sessionTitleById?.get(id)?.trim()
-      || sessions.find((s) => s.sessionId === id)?.title?.trim()
-      || null,
-    [sessionTitleById, sessions],
-  );
+  // Resolve a spawned child chat's live title so inline cards and Subagents
+  // rows read as the chat they open, not the spawn-time placeholder. Keyed on a
+  // content signature (matching `resolveSpawnedChatProvider` below) so routine
+  // session refreshes never invalidate `AgentChatMessageList` / `EventRow` memo.
+  const spawnedChatTitleSessions = lockedSingleSessionMode ? NO_SPAWNED_CHAT_SESSIONS : sessions;
+  const spawnedChatTitleSignature = spawnedChatTitleSessions
+    .map((session) => `${session.sessionId}\u0000${session.title?.trim() ?? ""}`)
+    .join("\u0001");
+  const resolveSpawnedChatTitle = useMemo(() => {
+    const fallbackTitleById = new Map<string, string>();
+    for (const session of spawnedChatTitleSessions) {
+      const title = session.title?.trim();
+      if (title) fallbackTitleById.set(session.sessionId, title);
+    }
+    return (id: string): string | null => sessionTitleById?.get(id)?.trim()
+      || fallbackTitleById.get(id)
+      || null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the signature +
+    // stabilized `sessionTitleById` are the complete key of this mapping.
+  }, [sessionTitleById, spawnedChatTitleSignature]);
 
   // A spawned child chat can run on a different provider than its parent. Its
   // inline subagent card wears the child's own mark when the session list knows

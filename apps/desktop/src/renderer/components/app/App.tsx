@@ -1696,8 +1696,13 @@ function AppNavigationBridge() {
   ): Promise<boolean> => {
     const navigationSeq = (navigationSeqRef.current += 1);
     const superseded = () => navigationSeqRef.current !== navigationSeq;
-    const laneById = (laneId: string | null | undefined) =>
-      laneId ? lanesRef.current.find((lane) => lane.id === laneId) ?? null : null;
+    const laneById = (laneId: string | null | undefined) => {
+      if (!laneId) return null;
+      const liveLanes = useAppStore.getState().lanes;
+      return liveLanes.find((lane) => lane.id === laneId)
+        ?? lanesRef.current.find((lane) => lane.id === laneId)
+        ?? null;
+    };
     // A lane that names another machine is that machine's lane, even when this
     // tab holds a lane with the same id: lane ids are unique per machine only.
     const localLane = (laneId: string | null | undefined, machineId: string | null | undefined) =>
@@ -2058,13 +2063,16 @@ function AppNavigationBridge() {
     }
 
     if (target.kind === "lane") {
-      // An owned link (or an internal in-app jump to a just-restored/created
-      // local lane) may arrive before the lane store finishes refreshing.
-      const isInternalLocalTarget = !target.envelope
-        && (!target.machineId || readOtherMachinesNow().isActiveMachine(target.machineId));
-      const lane = (target.ownership || isInternalLocalTarget) && !options.forceLocal
+      // An owned link was routed to this window because it holds the lane's
+      // project, which may have just opened.
+      const requestProjectKey = useAppStore.getState().projectBinding?.key ?? null;
+      const lane = target.ownership && !options.forceLocal
         ? await waitForLane(() => localLane(target.laneId, target.machineId))
         : localLane(target.laneId, target.machineId);
+      if (superseded()) return true;
+      if (requestProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== requestProjectKey) {
+        return true;
+      }
       const laneMachineId = lane ? null : await otherMachineIdForLane(target.laneId, target.machineId);
       if (laneMachineId) {
         // Lanes selects a lane on another machine from `?laneId&machineId`.

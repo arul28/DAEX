@@ -528,6 +528,13 @@
   pointer-events: none;
 }
 .ade-ar-search > .kit-input { width: 100%; padding-left: 28px; }
+@container (max-width: 560px) {
+  .ade-ar-toolbar:has(.ade-ar-toolbar-trailing) .ade-ar-toolbar-right {
+    flex-basis: 100%;
+    justify-content: flex-start;
+    margin-left: 0;
+  }
+}
 @container (max-width: 420px) {
   .ade-ar-toolbar-right { flex-basis: 100%; justify-content: flex-start; margin-left: 0; }
   .ade-ar-search { flex-basis: 100%; max-width: none; }

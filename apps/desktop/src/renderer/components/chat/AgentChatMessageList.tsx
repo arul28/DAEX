@@ -8401,13 +8401,18 @@ function AgentChatMessageListMain({
     previousDrawnSubagentGridRowsRef.current = regrouped;
     return regrouped;
   }, [activeTurnId, checkpointDiffTurnIds, ctoSurface, foldedTurnEndKeys, openTurnFolds, presentedRows, rowDrawContext, scheduledWorkByTurnEndKey, sessionEnded, transcriptToolActivity, turnProofByRowKey, turnProofTimeline, turnSourcesByTurnId, showStreamingIndicator, turnFolds, unreadSince, wakeChainByAnchorKey, wakeChains, wakeTurnFoldIdByTurnEndKey, wakeTurnIds]);
-  // Update the member→grid index from the final drawn rows so jumps and
-  // highlights land on the post-fold merged grid row.
-  const drawnSubagentGridKeyByMemberKey = useMemo(
-    () => subagentCardGridKeyByMemberKey(groupedRows),
-    [groupedRows],
-  );
-  subagentGridKeyByMemberKeyRef.current = drawnSubagentGridKeyByMemberKey;
+  // Merge pre-fold member mappings (covers cards inside closed folds so jumps
+  // can still reveal their fold) with post-fold mappings (covers grids merged
+  // after folds/filters).
+  const effectiveSubagentGridKeyByMemberKey = useMemo(() => {
+    const drawn = subagentCardGridKeyByMemberKey(groupedRows);
+    if (drawn.size === 0) return subagentGridKeyByMemberKey;
+    if (subagentGridKeyByMemberKey.size === 0) return drawn;
+    const merged = new Map(subagentGridKeyByMemberKey);
+    for (const [memberKey, gridKey] of drawn) merged.set(memberKey, gridKey);
+    return merged;
+  }, [groupedRows, subagentGridKeyByMemberKey]);
+  subagentGridKeyByMemberKeyRef.current = effectiveSubagentGridKeyByMemberKey;
   // A Thought row merged into the row before it answers to that row: jumps,
   // highlights, event anchors, inline proof, and scroll-memory anchors that
   // name it land on the merged row.
@@ -8485,7 +8490,7 @@ function AgentChatMessageListMain({
   const backgroundJobGroupKeyByMemberKey = backgroundJobGroupKeyByMemberKeyRef.current;
   const answerKeyByDuplicateKey = answerKeyByDuplicateKeyRef.current;
   const drawnRowKeyIndex = useMemo(() => buildDrawnRowKeyIndex(groupedRows, [
-    subagentGridKeyByMemberKey,
+    effectiveSubagentGridKeyByMemberKey,
     backgroundJobGroupKeyByMemberKey,
     answerKeyByDuplicateKey,
     thoughtRunKeyByMember,
@@ -8493,9 +8498,9 @@ function AgentChatMessageListMain({
   ]), [
     answerKeyByDuplicateKey,
     backgroundJobGroupKeyByMemberKey,
+    effectiveSubagentGridKeyByMemberKey,
     foldIdByHiddenRowKey,
     groupedRows,
-    subagentGridKeyByMemberKey,
     thoughtRunKeyByMember,
   ]);
   const drawnRowKeyIndexRef = useRef(drawnRowKeyIndex);
@@ -9512,8 +9517,11 @@ function AgentChatMessageListMain({
     const anchoredKey = presentedIndex >= 0 ? (presentedRows[presentedIndex]?.key ?? null) : null;
     const presentedKey = anchoredKey ? (answerKeyByDuplicateKeyRef.current.get(anchoredKey) ?? anchoredKey) : null;
     if (presentedKey && revealTurnFoldRow(presentedKey)) return;
-    const rowIndex = presentedKey
-      ? groupedRowKeys.indexOf(thoughtRunKeyByMemberKeyRef.current.get(presentedKey) ?? presentedKey)
+    const resolvedGridKey = presentedKey
+      ? (subagentGridKeyByMemberKeyRef.current.get(presentedKey) ?? presentedKey)
+      : null;
+    const rowIndex = resolvedGridKey
+      ? groupedRowKeys.indexOf(thoughtRunKeyByMemberKeyRef.current.get(resolvedGridKey) ?? resolvedGridKey)
       : -1;
     if (rowIndex >= 0) {
       const rowKey = groupedRows[rowIndex]?.key ?? null;
