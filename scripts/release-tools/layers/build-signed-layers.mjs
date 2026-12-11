@@ -198,7 +198,7 @@ function releaseAssetUrl(repo, tag, name) {
 
 /* ------------------------------ downloads ------------------------------ */
 
-export const DOWNLOAD_USER_AGENT = "daex-release-layers";
+const DOWNLOAD_USER_AGENT = "daex-release-layers";
 const RETRYABLE_HTTP_STATUS = (status) => status === 408 || status === 429 || status >= 500;
 
 /** An error's message with its `cause` chain (undici's `fetch failed` keeps the socket error there). */

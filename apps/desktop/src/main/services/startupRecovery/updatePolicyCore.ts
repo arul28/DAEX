@@ -16,8 +16,9 @@ import type { Logger } from "../logging/logger";
 import { pathsEqual } from "../shared/pathCompare";
 import { readJsonWithRecovery, writeJsonWithPrevious } from "../state/durableFile";
 
-// The read and write of `update-policy.json` alone, apart from
-// `updatePolicyFile.ts` (which re-exports all of it): the boot shim
+// The paths of the machine update files and the read and write of
+// `update-policy.json`, apart from `updatePolicyFile.ts` (which re-exports the
+// policy functions): the boot shim
 // (`bootShimEntry.ts`) records a "went back" here, and every source file it
 // bundles is part of the shell's `shellNativeHash`
 // (scripts/release-tools/layers/shell-compat.mjs). So no import here may reach
@@ -32,7 +33,7 @@ import { readJsonWithRecovery, writeJsonWithPrevious } from "../state/durableFil
  *    lastKnownGoodVersion?, minCompatLevel?, recentlyInstalledUpdate?, updatedAt? }`.
  */
 export const UPDATE_POLICY_FILE = "update-policy.json";
-export const UPDATE_TRACK_FILE = "update-track.json";
+const UPDATE_TRACK_FILE = "update-track.json";
 
 /**
  * Matches `resolveMachineAdeDir` in `machineLayout.ts` (including mapping an

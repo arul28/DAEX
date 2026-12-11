@@ -56,7 +56,7 @@ const SHELL_NATIVE_EXCLUDED = [
 const SHELL_DEV_DEPENDENCY = /^(?:electron|electron-builder|@electron\/.+|node-gyp|node-addon-api)$/;
 // The three shell bundles: dist/main/bootShim.cjs, Resources/ade-cli/cli.cjs
 // (brainStub) and Resources/ade-cli/layer-exec.cjs.
-export const SHELL_BUNDLE_ENTRIES = [
+const SHELL_BUNDLE_ENTRIES = [
   { pkg: "apps/desktop", entry: "src/main/bootShimEntry.ts" },
   { pkg: "apps/ade-cli", entry: "src/brainStubEntry.ts" },
   { pkg: "apps/ade-cli", entry: "src/layerExecEntry.ts" },
