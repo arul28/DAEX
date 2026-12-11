@@ -1664,20 +1664,22 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       return preview.preview({ ...args, root, path: sub }, (port, stopped) => openTunnel(port, "127.0.0.1", chatSessionId, stopped, slot));
     },
 
-    async expoStatus(args?: { laneId?: string | null; root?: string; slot?: unknown }) {
+    async expoStatus(args?: { laneId?: string | null; root?: string; slot?: unknown; allSlots?: boolean }) {
       if (tunnels.size) await currentAccount();
-      if (args?.slot !== undefined) {
-        return expoBySlot.get(resolveSlot(args))?.status(args) ?? { servers: [] };
+      if (args?.allSlots === true) {
+        return { servers: [...expoBySlot.values()].flatMap((preview) => preview.status(args).servers) };
       }
-      return { servers: [...expoBySlot.values()].flatMap((preview) => preview.status(args).servers) };
+      return expoBySlot.get(resolveSlot(args))?.status(args) ?? { servers: [] };
     },
 
-    async expoStop(args?: { laneId?: string | null; root?: string; all?: boolean; slot?: unknown }) {
-      if (args?.slot !== undefined) {
-        return expoBySlot.get(resolveSlot(args))?.stop(args) ?? { stopped: [] };
+    async expoStop(args?: { laneId?: string | null; root?: string; all?: boolean; slot?: unknown; allSlots?: boolean }) {
+      const stopAllSlots = args?.allSlots === true
+        || (args?.all === true && args?.slot === undefined && !process.env.DAEX_CLOUD_PHONE_SLOT?.trim());
+      if (stopAllSlots) {
+        const results = await Promise.all([...expoBySlot.values()].map((preview) => preview.stop(args)));
+        return { stopped: results.flatMap((result) => result.stopped) };
       }
-      const results = await Promise.all([...expoBySlot.values()].map((preview) => preview.stop(args)));
-      return { stopped: results.flatMap((result) => result.stopped) };
+      return expoBySlot.get(resolveSlot(args))?.stop(args) ?? { stopped: [] };
     },
 
 

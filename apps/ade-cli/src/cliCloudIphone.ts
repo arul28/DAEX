@@ -740,7 +740,7 @@ function recentLines(recent: unknown): string {
 }
 
 const SLOT_ACTIONS: ReadonlySet<string> = new Set([
-  "getStatus", "start", "stop", "extend", "tunnelStart", "expoPreview", "build",
+  "getStatus", "start", "stop", "extend", "tunnelStart", "expoPreview", "expoStatus", "expoStop", "build",
   "look", "act", "screenshot", "launch", "installApp", "control", "logs", "record",
   "runTests", "perf", "networkRequests", "a11yAudit", "a11ySettings", "deviceState",
 ]);

@@ -5346,7 +5346,7 @@ export function disposeCloudPhoneService(): void {
 }
 
 export async function stopCloudExpoForLane(laneId: string): Promise<void> {
-  await cloudPhoneServiceSingleton?.expoStop({ laneId });
+  await cloudPhoneServiceSingleton?.expoStop({ laneId, allSlots: true });
 }
 /**
  * The project runtime each recent phone-calling chat belongs to: the phone is
