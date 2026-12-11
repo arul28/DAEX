@@ -148,7 +148,7 @@ export function UsagePooledLimits({
 
   // Re-pool from the raw per-environment readings so the filter recomputes the
   // cards rather than hiding rows from a pool that still counts them.
-  const pooled = useMemo(() => poolLiveQuota(environments, selected), [environments, selected]);
+  const pooled = useMemo(() => poolLiveQuota(environments, selected, nowMs), [environments, selected, nowMs]);
   const accountViews = useMemo<UsageAccountView[]>(
     () => pooled.accounts.map((account) => ({
       ...account,

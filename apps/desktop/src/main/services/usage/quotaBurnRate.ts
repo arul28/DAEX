@@ -62,14 +62,34 @@ function windowSpans(samples: AdeQuotaSample[]): WindowSpan[] {
 }
 
 /**
+ * Whether a turn's model belongs to a split bucket's family. Antigravity's
+ * buckets are model families ("Gemini", "Claude & GPT"), so without this both
+ * buckets would count every ADE turn on the provider and report twice the
+ * dollars. A model the bucket does not name is left out, never guessed: a
+ * missing estimate is safer than a doubled rate.
+ */
+function turnDrawsOnBucket(turn: AdeTurnUsageRecord, bucket: string): boolean {
+  const model = (turn.servedModel ?? turn.requestedModel ?? "").trim().toLowerCase();
+  if (!model) return false;
+  const family = bucket.toLowerCase();
+  if (family.includes("gemini")) return model.includes("gemini");
+  if (family.includes("claude") || family.includes("gpt")) {
+    return model.includes("claude") || model.includes("gpt") || model.includes("oss");
+  }
+  return false;
+}
+
+/**
  * The turns that paid into a quota window. A turn with the same account key
  * always counts. When the provider has one account in the readings, every turn
  * of that provider counts, because older hosts and single-login providers do
  * not name the account on either side. This includes a turn keyed
- * `<provider>:local` when the one account has a name.
+ * `<provider>:local` when the one account has a name. A window that is one of
+ * several named buckets counts only turns on that bucket's model family.
  */
 function turnMatchesWindow(turn: AdeTurnUsageRecord, sample: AdeQuotaSample, singleAccountProvider: boolean): boolean {
   if (turn.provider !== sample.provider) return false;
+  if (sample.bucket && !turnDrawsOnBucket(turn, sample.bucket)) return false;
   if (turn.accountKey === sample.accountId) return true;
   return singleAccountProvider;
 }

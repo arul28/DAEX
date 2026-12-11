@@ -66,33 +66,39 @@ describe("poolLiveQuota", () => {
     // Mixed versions: the old build merged Antigravity's two weeklies into one
     // `Weekly`; the new one reports both named buckets. Both are the same
     // login, so the aggregate is not a third quota.
+    const legacyResets = "2026-09-30T18:00:00.000Z";
+    const namedResets = "2026-09-24T18:00:00.000Z";
     const legacy = environment({
       machineKey: "old-mac",
       accounts: [account({ id: "antigravity:local", provider: "antigravity", email: "a@example.com" })],
       windows: [
-        window({ provider: "antigravity", windowType: "weekly", accountId: "antigravity:local", percentUsed: 90 }),
-        window({ provider: "antigravity", windowType: "five_hour", accountId: "antigravity:local", percentUsed: 5 }),
+        window({ provider: "antigravity", windowType: "weekly", accountId: "antigravity:local", percentUsed: 90, resetsAt: legacyResets }),
+        window({ provider: "antigravity", windowType: "five_hour", accountId: "antigravity:local", percentUsed: 5, resetsAt: legacyResets }),
       ],
     });
     const current = environment({
       machineKey: "new-mac",
       accounts: [account({ id: "antigravity:local", provider: "antigravity", email: "a@example.com" })],
       windows: [
-        window({ provider: "antigravity", windowType: "weekly", accountId: "antigravity:local", label: "Weekly · Gemini", percentUsed: 90 }),
-        window({ provider: "antigravity", windowType: "weekly", accountId: "antigravity:local", label: "Weekly · Claude & GPT", percentUsed: 0 }),
-        window({ provider: "antigravity", windowType: "five_hour", accountId: "antigravity:local", label: "5-hour · Gemini", percentUsed: 5 }),
-        window({ provider: "antigravity", windowType: "five_hour", accountId: "antigravity:local", label: "5-hour · Claude & GPT", percentUsed: 0 }),
+        window({ provider: "antigravity", windowType: "weekly", accountId: "antigravity:local", label: "Weekly · Gemini", percentUsed: 90, resetsAt: namedResets }),
+        window({ provider: "antigravity", windowType: "weekly", accountId: "antigravity:local", label: "Weekly · Claude & GPT", percentUsed: 0, resetsAt: namedResets }),
+        window({ provider: "antigravity", windowType: "five_hour", accountId: "antigravity:local", label: "5-hour · Gemini", percentUsed: 5, resetsAt: namedResets }),
+        window({ provider: "antigravity", windowType: "five_hour", accountId: "antigravity:local", label: "5-hour · Claude & GPT", percentUsed: 0, resetsAt: namedResets }),
       ],
     });
 
-    const pooled = poolLiveQuota([legacy, current]);
-
-    expect(pooled.windows.map((entry) => entry.label)).toEqual([
+    const liveNamed = poolLiveQuota([legacy, current], null, Date.parse("2026-09-23T12:00:00.000Z"));
+    expect(liveNamed.windows.map((entry) => entry.label)).toEqual([
       "Weekly · Gemini",
       "Weekly · Claude & GPT",
       "5-hour · Gemini",
       "5-hour · Claude & GPT",
     ]);
+
+    // The named readings have reset and the old machine's aggregate is the
+    // only live one: keep the aggregate, drop the expired buckets.
+    const staleNamed = poolLiveQuota([legacy, current], null, Date.parse("2026-09-26T12:00:00.000Z"));
+    expect(staleNamed.windows.map((entry) => entry.label ?? entry.windowType).sort()).toEqual(["five_hour", "weekly"]);
   });
 
   it("keeps monthly separate from session and weekly, and only pools windows an account reports", () => {
