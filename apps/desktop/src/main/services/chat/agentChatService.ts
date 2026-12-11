@@ -44739,18 +44739,15 @@ export function createAgentChatService(args: {
     // `buildLiveAcpModelDescriptors` for what the other models take.
     if (next.availableModelIds?.length) {
       const effortConfigId = runtime.dialect.reasoningEffortOption?.configId;
-      const effortOption = effortConfigId
-        ? runtime.configOptions.find((option) => option.id === effortConfigId)
-        : undefined;
       recordAcpSessionModelCatalog(
         runtime.provider,
         buildLiveAcpModelDescriptors({
           provider: runtime.provider,
           models: (modelOption?.options ?? []).map((entry) => ({ id: entry.id, name: entry.name })),
           currentModelId: next.currentModelId,
-          // Absent means the entry call reported no effort option, not that
-          // the current model has none: its learned tiers stand.
-          ...(effortOption ? { advertisedEffortValues: optionValues(effortOption) } : {}),
+          advertisedEffortValues: optionValues(
+            effortConfigId ? runtime.configOptions.find((option) => option.id === effortConfigId) : undefined,
+          ),
           effortsByModel: runtime.modelEfforts,
         }),
       );

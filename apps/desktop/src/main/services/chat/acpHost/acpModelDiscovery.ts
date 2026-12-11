@@ -111,11 +111,6 @@ export type LiveAcpModelEntry = { id: string; name?: string | null };
  * (Antigravity's `models.availableModels`) names every model at once, so no
  * model waits to be selected to get its picker. An empty list there is a known
  * answer ("this model takes no effort"), not a missing one.
- *
- * `advertisedEffortValues` absent (undefined) means the entry call reported no
- * effort option at all — a rejoin that omitted it is not evidence the current
- * model has none, so its learned tiers stand. An empty list is evidence: the
- * option exists with no levels.
  */
 export function buildLiveAcpModelDescriptors(args: {
   provider: AcpModelProviderGroup;
@@ -125,7 +120,6 @@ export function buildLiveAcpModelDescriptors(args: {
   effortsByModel?: ReadonlyMap<string, readonly string[]>;
 }): ModelDescriptor[] {
   const advertised = acpAdvertisedReasoningTiers(args.advertisedEffortValues ?? []);
-  const advertisedKnown = args.advertisedEffortValues !== undefined;
   const seen = new Set<string>();
   const out: ModelDescriptor[] = [];
   for (const entry of args.models) {
@@ -137,7 +131,7 @@ export function buildLiveAcpModelDescriptors(args: {
     const known = args.effortsByModel?.get(modelId);
     let reasoningTiers: string[];
     if (known) reasoningTiers = [...known];
-    else if (modelId === args.currentModelId && advertisedKnown) reasoningTiers = advertised;
+    else if (modelId === args.currentModelId) reasoningTiers = advertised;
     else if (learned.length) reasoningTiers = [...learned];
     else reasoningTiers = args.provider === "antigravity" ? [] : advertised;
     const name = entry.name?.trim();
@@ -373,7 +367,7 @@ async function probeAcpModels(provider: Exclude<AcpModelProviderGroup, "devin">,
       provider,
       models,
       currentModelId,
-      ...(effortOption ? { advertisedEffortValues: (effortOption.options ?? []).map((entry) => entry.id) } : {}),
+      advertisedEffortValues: (effortOption?.options ?? []).map((entry) => entry.id),
       ...(effortsByModel ? { effortsByModel } : {}),
     });
   } finally {

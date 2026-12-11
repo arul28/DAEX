@@ -324,6 +324,13 @@ export function HeaderUsageControl({
     return () => window.clearInterval(timer);
   }, [open, snapshot]);
 
+  // A snapshot can arrive while the chip is closed; measure it from the moment
+  // it landed, not from when the chip mounted or the popover last opened. The
+  // reset timer below then skips only resets that are still ahead.
+  useEffect(() => {
+    setNowMs(Date.now());
+  }, [snapshot]);
+
   // The header chip is always visible and its pick can change when a named
   // bucket resets, so wake once at the next reset instead of running a clock
   // for a ring. `nowMs` is a dependency so the timer re-arms after it fires.
