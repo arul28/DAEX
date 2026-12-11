@@ -226,8 +226,13 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     const revertWhere = async () => {
       if (wasOff.length) await setWhere(vault, wasOff, { machine: machine.machineKey, on: false });
     };
+    const droppedStaleMarks: Array<[string, ProviderLoginStateFile["pushed"][string]]> = [];
     const restoreUntrackedLocal = async (): Promise<boolean> => {
       const filesOk = !removedLocalFiles || (localBackup.length > 0 && await restoreLocalLoginFiles(localBackup));
+      if (filesOk && droppedStaleMarks.length > 0) {
+        for (const [entry, mark] of droppedStaleMarks) state.pushed[entry] = mark;
+        saveState(state);
+      }
       return filesOk && !clearedLocalKeyring;
     };
     if (hasUntrackedLocal) {
@@ -252,17 +257,17 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
           : `${nameOf(provider)} removed its local sign-in file, but couldn't clear its OS keyring login on this computer.`);
       }
       // Drop any stale removed-from-account upload mark for this slot so
-      // capture/status immediately reflects the cleared local login.
-      let droppedStaleMark = false;
+      // capture/status immediately reflects the cleared local login. Keep a
+      // copy so a failed switch restores both the files and the removal mark.
       for (const entry of Object.keys(state.pushed)) {
         if (isLiveRow(entry)) continue;
         const pushed = parseProviderLoginKey(entry);
         if (pushed && pushed.provider === provider && cloudChoiceKey(pushed.provider, pushed.slot) === place) {
+          droppedStaleMarks.push([entry, state.pushed[entry]!]);
           delete state.pushed[entry];
-          droppedStaleMark = true;
         }
       }
-      if (droppedStaleMark) saveState(state);
+      if (droppedStaleMarks.length > 0) saveState(state);
       // Refresh local state after clearing the untracked login so apply sees the slot is free.
       await jobs.pass([provider]);
     }
