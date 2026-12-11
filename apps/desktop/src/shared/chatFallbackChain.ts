@@ -404,18 +404,17 @@ export function providerReportsUsageLimit(provider: string | null | undefined): 
 }
 
 /**
- * Why a chat cannot carry a fallback chain, or null when it can: a subagent
- * (its parent decides) and a side chat (it stays on its main chat's model).
- * The host, the chat view and the session menu all ask this one rule. A
- * provider CLI in a terminal is refused separately: it is not a chat.
+ * Why a chat cannot carry a fallback chain, or null when it can. Only a side
+ * chat is refused: it stays on its main chat's model. A chat that reports
+ * back to another chat is a full chat with its own model, so it carries its
+ * own chain like any other chat. The host, the chat view and the session menu
+ * all ask this one rule. A provider CLI in a terminal is refused separately:
+ * it is not a chat.
  */
 export function fallbackChainUnsupportedReason(session: {
   spawnKind?: AgentChatSpawnKind | null;
   sideChatParentSessionId?: string | null;
 }): string | null {
-  if (session.spawnKind === "subagent") {
-    return "A subagent chat does not use a fallback chain; at a limit, its parent decides.";
-  }
   if (session.sideChatParentSessionId) {
     return "A side chat stays on its main chat's model, so it cannot carry a fallback chain.";
   }

@@ -1348,6 +1348,7 @@ struct WorkSessionDestinationView: View {
       sections: sections,
       sessionId: sessionId,
       subagentSnapshots: subagentSnapshots,
+      managedChildIds: chatChildRoster.managedIds,
       scheduledWorkSnapshots: scheduledWorkSnapshots,
       scheduledWorkPaused: composerChatSummary?.scheduledWorkPaused == true,
       nextWakeAt: composerChatSummary?.nextWakeAt,
@@ -3287,8 +3288,9 @@ struct WorkSessionDestinationView: View {
       onSelectCopilotTiers: selectCopilotTiers,
       // Memberwise-init argument order follows property declaration order in
       // WorkChatSessionView, where onOpenParentSession sits after the model
-      // controls.
-      onOpenParentSession: { openParentSession() },
+      // controls. A chat the CTO or a scout started has no parent chat in Work
+      // to open: its row's CTO mark says who started it.
+      onOpenParentSession: (session ?? initialSession)?.isCtoChild == true ? nil : { openParentSession() },
       resolvedSessionStatus: resolvedSessionStatus,
       lanes: lanes,
       lanesRenderSignature: lanesRenderSignature,

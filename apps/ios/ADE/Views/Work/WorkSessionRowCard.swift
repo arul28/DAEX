@@ -756,9 +756,11 @@ struct WorkSessionRow: View, Equatable {
   @ViewBuilder
   private func lineageMark(font: Font) -> some View {
     if showsSubagentIdentity {
-      Image(systemName: "person.2.fill")
+      // The "reporting" arrow, the same mark as the chat's "Reporting to" link
+      // and desktop's row glyph. Muted: lineage is identity, not status.
+      Image(systemName: "arrow.turn.up.left")
         .font(font.weight(.semibold))
-        .foregroundStyle(ADEColor.accent)
+        .foregroundStyle(ADEColor.textMuted)
         .fixedSize()
         .accessibilityHidden(true)
     } else if showsCtoLineage {
@@ -1177,7 +1179,7 @@ struct WorkSessionRow: View, Equatable {
     if renderSignature.isCtoChild {
       parts.append(renderSignature.parentBotId == nil ? "started by the CTO" : "started by a scout")
     } else if renderSignature.isSubagent {
-      parts.append("subagent")
+      parts.append("reports to another chat")
     }
     if let mark = renderSignature.subagentMark {
       parts.append(mark.accessibilityLabel)
