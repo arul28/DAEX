@@ -486,9 +486,9 @@ function toolchainLines(toolchains: unknown, live: boolean): string {
     const where = toolchain.buildsBeforePhone === true
       ? `builds before the phone starts (a failed build uses no phone minutes${check})`
       : `builds on the phone itself, with the phone up and counting${index === 0 ? " (so daex apple build can't check a compile without it; daex apple launch builds and runs it there)" : ""}`;
-    const lacks = lacksMetal(toolchain)
+    const lacks = `${lacksMetal(toolchain)
       ? "; found without Apple's Metal Toolchain in the last day (a project with Metal shaders goes to the next one, on a paid plan)"
-      : "";
+      : ""}${Array.isArray(toolchain.lacks) && toolchain.lacks.includes("expo") ? "; builds no Expo apps (an Expo app goes to the next one, on a paid plan)" : ""}`;
     const which = live ? "This cloud iPhone" : index === 0 ? "A new cloud iPhone" : index === metalBuilder ? "If that one is busy, and for Metal shaders" : "If that one is busy";
     return `  ${which}: Xcode ${asString(toolchain.xcode) ?? "?"} (${asString(toolchain.sdk) ?? "?"} SDK), ${where}${lacks}`;
   });

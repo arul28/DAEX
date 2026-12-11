@@ -12,15 +12,18 @@ import { logCloud, type CloudEnv } from "./store";
 /**
  * A build runs at most this long on Revyl's runners (they bill by the
  * second): it is also the most one build counts in the paid plan's Revyl
- * limit (`revylSpentMicros`), however long its claim stays open.
+ * limit (`revylSpentMicros`), however long its claim stays open. 30 minutes:
+ * a cold Expo build (package install, `expo prebuild`, `pod install`, then
+ * React Native's compile) or a Metal Toolchain fetch (`METAL_DOWNLOAD_SECONDS`)
+ * before a large app's compile ran past 15. Revyl allows up to 4 hours.
  */
-export const REVYL_BUILD_MAX_SECONDS = 900;
+export const REVYL_BUILD_MAX_SECONDS = 1800;
 /**
  * A claim with no job (its start is asking Revyl, or never got Revyl's
  * answer, so a build may run) holds this long: the build's limit plus a wait
  * for a runner. Then it lapses, counted as running till then.
  */
-const BUILD_UNKNOWN_HOLD_MS = 30 * 60_000;
+const BUILD_UNKNOWN_HOLD_MS = REVYL_BUILD_MAX_SECONDS * 1000 + 15 * 60_000;
 /** A build Revyl took holds its claim until Revyl says it ended, or this long at most when Revyl can't say. */
 const BUILD_JOB_HOLD_MS = 2 * 60 * 60_000;
 /** Revyl's "no such build" ends a claim only once the claim is this old: never a status read that beats Revyl to its own new job. */
@@ -65,8 +68,10 @@ export function revylToolchainOf(image: string): { xcode: string; sdk: string } 
 /**
  * A build's own steps in the account's workspace, with or without a phone up
  * (`routeRevylBuild`). `build.install` is the phone's (`routeRevylCall`).
+ * `build.app_*` register a Simulator `.app` built elsewhere as a build with no
+ * runner (`routeAppUpload`).
  */
-const WORKSPACE_BUILD_ACTIONS = new Set(["build.upload_url", "build.start", "build.status", "build.logs"]);
+const WORKSPACE_BUILD_ACTIONS = new Set(["build.upload_url", "build.start", "build.status", "build.logs", "build.app_version", "build.app_upload", "build.app_register"]);
 /** A build action that runs in the account's workspace, whether or not a phone is up. */
 export const isRevylBuildAction = (action: unknown): boolean => typeof action === "string" && WORKSPACE_BUILD_ACTIONS.has(action);
 /** Revyl's words for a build that finished, whichever way (`build.status`'s `status`). */
@@ -100,13 +105,25 @@ type RevylBuildInput = {
   clean: boolean;
   /** The source is one Simulator `.app` built elsewhere: the runner only hands it back as the build's app. */
   prebuilt: boolean;
+  /**
+   * `sub` is an Expo app (its `package.json` names `expo`): its packages are
+   * installed (they never go up), its iOS project generated when the upload
+   * has none (`expo prebuild`), then it builds like any CocoaPods workspace
+   * (`expoSteps`).
+   */
+  expo: boolean;
   /** Revyl's Xcode image (`revylBuildImage`). */
   image: string;
   /** The project's cache name (`CACHE_KEY`), so two projects of one account never trade dependency folders. */
   cacheKey: string;
-  /** The lockfiles in the build folder (Package.resolved, Podfile.lock): a cache is saved again only when one changed. */
+  /** The lockfiles that went up (`BUILD_LOCKFILE`): a cache is saved again only when one changed. */
   lockfiles: string[];
 };
+
+/** The JS package managers' lockfiles, in the order an Expo build picks one by (`expoSteps`, `buildCaches`). */
+const NODE_LOCKFILES = ["bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock", "package-lock.json", "npm-shrinkwrap.json"] as const;
+/** A lockfile a build may name (`lockfiles`): Swift packages', CocoaPods' and the JS package managers'. */
+const BUILD_LOCKFILE = /(^|\/)(Package\.resolved|Podfile\.lock|bun\.lockb?|pnpm-lock\.yaml|yarn\.lock|package-lock\.json|npm-shrinkwrap\.json)$/;
 
 /** The folder a build runs xcodebuild in: `sub`, or the folder of the project or workspace it names. */
 function buildFolderOf(sub: string): { folder: string; named: string | null } {
@@ -114,38 +131,110 @@ function buildFolderOf(sub: string): { folder: string; named: string | null } {
   return { folder: named ? (named.includes("/") ? named.slice(0, named.lastIndexOf("/")) : ".") : sub, named };
 }
 
+/** `file` inside the build folder, as a path from the upload's top. */
+const inFolderPath = (folder: string, file: string): string => (folder === "." ? file : `${folder}/${file}`);
+
+/** CocoaPods, unless its cached `Pods` match the Podfile.lock (`buildCaches`): otherwise (none, or a changed lockfile) they are installed. */
+const PODS = "if [ -f Podfile ] && command -v pod >/dev/null 2>&1 && { [ ! -d Pods ] || ! cmp -s Podfile.lock Pods/Manifest.lock; }; then pod install; fi";
+/** The workspace and the project at the top of the current folder (a project's own inner workspace is never one). */
+const FIND_WS = "WS=$(find . -maxdepth 1 -name '*.xcworkspace' ! -name 'project.xcworkspace' | head -n 1)";
+const FIND_PJ = "PJ=$(find . -maxdepth 1 -name '*.xcodeproj' | head -n 1)";
+
+/**
+ * An Expo app's steps before Xcode, from its folder (`APP`). Nothing here
+ * relies on git (absent from Revyl's Xcode 27 images) or on a newer bash
+ * than macOS's own 3.2 (the step's shell may be either, or zsh, which never
+ * splits a variable into words: each command is spelled out).
+ * - Packages, by the lockfile the app has (or, for a workspace's app, the
+ *   upload's top): bun, pnpm, yarn (Berry through corepack), else npm, `ci`
+ *   with a lockfile. `node_modules` never goes up, so they are installed
+ *   here, unless the cached ones were installed from the same lockfile (a
+ *   copy of it is kept in `node_modules/.ade-lockfile`).
+ * - npm 12 (Xcode 27 images) runs no dependency's install script unless
+ *   `package.json` allows it (`allowScripts`, written by `npm approve-scripts`):
+ *   the log says so up front, since a native package that needed one fails
+ *   later, far from the cause.
+ * - `expo prebuild` only when `ios/` has no Xcode project (Continuous Native
+ *   Generation keeps `ios/` out of git): a committed, hand-edited `ios/` is
+ *   never regenerated or cleaned. Cached `Pods` are set aside while it runs.
+ * - `ios/.xcode.env.local` names this runner's node, so React Native's
+ *   bundling phase inside Xcode finds it whatever PATH Xcode gives it.
+ */
+function expoSteps(): string[] {
+  const lockfiles = NODE_LOCKFILES.join(" ");
+  return [
+    "export CI=1",
+    "APP=$(pwd)",
+    "LOCKDIR=$APP",
+    "LOCK=",
+    `for f in ${lockfiles}; do if [ -f "$APP/$f" ]; then LOCK=$f; break; fi; done`,
+    `if [ -z "$LOCK" ] && [ "$ROOT" != "$APP" ]; then for f in ${lockfiles}; do if [ -f "$ROOT/$f" ]; then LOCK=$f; LOCKDIR=$ROOT; break; fi; done; fi`,
+    'cd "$LOCKDIR"',
+    'case "$LOCK" in bun.lock|bun.lockb) PM=bun ;; pnpm-lock.yaml) PM=pnpm ;; yarn.lock) PM=yarn ;; package-lock.json|npm-shrinkwrap.json) PM=npm ;; *) PM=npm-install ;; esac',
+    'ade_install() { case "$PM" in bun) bun install --frozen-lockfile ;; pnpm) pnpm install --frozen-lockfile ;; yarn) if [ -f .yarnrc.yml ]; then corepack yarn install --immutable; else yarn install --frozen-lockfile; fi ;; npm) npm ci ;; *) npm install ;; esac; }',
+    'case "$PM" in npm|npm-install) NPM_MAJOR=$(npm --version 2>/dev/null | cut -d. -f1) ;; *) NPM_MAJOR= ;; esac',
+    'case "$NPM_MAJOR" in ""|[0-9]|1[01]) ;; *) if ! grep -qs \'"allowScripts"\' "$APP/package.json" "$LOCKDIR/package.json"; then echo "DAEX: npm $NPM_MAJOR runs no dependency install scripts unless package.json allows them. If a native package fails below, run npm approve-scripts <package> in the project and commit package.json."; fi ;; esac',
+    'if [ -n "$LOCK" ] && [ -d node_modules ] && [ -d "$APP/node_modules" ] && cmp -s "$LOCK" node_modules/.ade-lockfile; then echo "DAEX: packages from the cache match $LOCK."; else echo "DAEX: installing packages ($PM)."; ade_install; if [ -n "$LOCK" ] && [ -d node_modules ]; then cp "$LOCK" node_modules/.ade-lockfile; fi; fi',
+    'cd "$APP"',
+    'EXPO=./node_modules/.bin/expo',
+    'if [ ! -x "$EXPO" ]; then EXPO="$LOCKDIR/node_modules/.bin/expo"; fi',
+    "if [ -z \"$(find ios -maxdepth 1 -name '*.xcodeproj' 2>/dev/null | head -n 1)\" ]; then",
+    '  echo "DAEX: the upload has no iOS project; generating it (expo prebuild)."',
+    '  if [ -d ios/Pods ]; then rm -rf "$ROOT/.ade-pods"; mv ios/Pods "$ROOT/.ade-pods"; fi',
+    '  if [ -x "$EXPO" ]; then "$EXPO" prebuild --platform ios --no-install; else npx expo prebuild --platform ios --no-install; fi',
+    '  if [ -d "$ROOT/.ade-pods" ]; then rm -rf ios/Pods; mv "$ROOT/.ade-pods" ios/Pods; fi',
+    "fi",
+    "printf 'export NODE_BINARY=%s\\n' \"$(command -v node)\" > ios/.xcode.env.local",
+    "cd ios",
+    // Expo's Podfile runs node itself: CocoaPods is required here, never skipped.
+    "if [ ! -d Pods ] || ! cmp -s Podfile.lock Pods/Manifest.lock; then pod install; fi",
+    FIND_WS,
+    FIND_PJ,
+  ];
+}
+
 /**
  * The build step ADE runs on Revyl's runner, from the brain's choices only
  * (never a command it sends): find the workspace or project in `path` (or
- * take the one `path` names), the scheme (the first, unless named), then
- * build for the Simulator into `build/` at the project's top, where the
- * artifact is collected. Its output is passed on a line at a time, so the
- * log's timestamps say when each line came. Xcode 26 and later ship the
- * Metal compiler as a separate download: a build that failed for want of it
- * (a `.metal` file in the app or a Swift package) fetches it, time-bound, and
- * builds once more, so a project without Metal never pays for the download.
+ * take the one `path` names; an Expo app's own, after `expoSteps`), the
+ * scheme (the first, unless named; an Expo app's is its workspace's name),
+ * then build for the Simulator into `build/` at the project's top, where the
+ * artifact is collected. Signed ad hoc (`CODE_SIGN_IDENTITY=-`), never
+ * unsigned: an unsigned `.app` installs but carries no entitlements, so its
+ * Keychain calls fail (-34018) and an iCloud/CloudKit app crashes at launch.
+ * Its output is passed on a line at a time, so the log's timestamps say when
+ * each line came. Xcode 26 and later ship the Metal compiler as a separate
+ * download: a build that failed for want of it (a `.metal` file in the app or
+ * a Swift package) fetches it, time-bound, and builds once more, so a project
+ * without Metal never pays for the download.
  */
-function buildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "configuration" | "clean">): string {
+export function buildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "configuration" | "clean" | "expo">): string {
   // A `path` that names the project or workspace itself builds that one, from its folder.
   const { folder, named } = buildFolderOf(input.sub);
-  // Pods come from the cache when its Podfile.lock matched (`buildCaches`); otherwise (none, or a changed lockfile) they are installed.
-  const pods = "if [ -f Podfile ] && command -v pod >/dev/null 2>&1 && { [ ! -d Pods ] || ! cmp -s Podfile.lock Pods/Manifest.lock; }; then pod install; fi";
-  const find = named
-    ? [pods, named.toLowerCase().endsWith(".xcworkspace") ? `WS=${shellQuote(`./${named.slice(named.lastIndexOf("/") + 1)}`)}; PJ=` : `WS=; PJ=${shellQuote(`./${named.slice(named.lastIndexOf("/") + 1)}`)}`]
-    : [
-      "WS=$(find . -maxdepth 1 -name '*.xcworkspace' ! -name 'project.xcworkspace' | head -n 1)",
-      "PJ=$(find . -maxdepth 1 -name '*.xcodeproj' | head -n 1)",
-      "if [ -z \"$WS$PJ\" ] && [ -f project.yml ] && command -v xcodegen >/dev/null 2>&1; then xcodegen generate; PJ=$(find . -maxdepth 1 -name '*.xcodeproj' | head -n 1); fi",
-      `${pods.replace("{ [ ! -d Pods ] ||", "{ [ ! -d Pods ] || [ -z \"$WS\" ] ||").replace(/; fi$/, "")}; WS=$(find . -maxdepth 1 -name '*.xcworkspace' ! -name 'project.xcworkspace' | head -n 1); fi`,
-    ];
+  const find = input.expo
+    ? expoSteps()
+    : named
+      ? [PODS, named.toLowerCase().endsWith(".xcworkspace") ? `WS=${shellQuote(`./${named.slice(named.lastIndexOf("/") + 1)}`)}; PJ=` : `WS=; PJ=${shellQuote(`./${named.slice(named.lastIndexOf("/") + 1)}`)}`]
+      : [
+        FIND_WS,
+        FIND_PJ,
+        "if [ -z \"$WS$PJ\" ] && [ -f project.yml ] && command -v xcodegen >/dev/null 2>&1; then xcodegen generate; PJ=$(find . -maxdepth 1 -name '*.xcodeproj' | head -n 1); fi",
+        `${PODS.replace("{ [ ! -d Pods ] ||", "{ [ ! -d Pods ] || [ -z \"$WS\" ] ||").replace(/; fi$/, "")}; ${FIND_WS}; fi`,
+      ];
+  // An Expo workspace lists every pod's scheme too: its app's scheme is the workspace's own name.
+  const defaultScheme = input.expo
+    ? "if [ -z \"$SCHEME\" ]; then if [ -n \"$WS\" ]; then SCHEME=$(basename \"$WS\" .xcworkspace); else SCHEME=$(basename \"$PJ\" .xcodeproj); fi; fi"
+    : "if [ -z \"$SCHEME\" ]; then SCHEME=$(xcodebuild \"$@\" -list 2>/dev/null | awk '/Schemes:/{f=1;next} f&&NF{sub(/^ +/,\"\");print;exit}'); fi";
   return [
     "set -eu",
+    // CocoaPods refuses to run without a UTF-8 locale (Ruby's encoding error), and a CI shell may have none.
+    "if [ -z \"${LANG:-}\" ]; then export LANG=en_US.UTF-8; fi",
     "ROOT=$(pwd)",
     `cd ${shellQuote(folder)}`,
     ...find,
     "if [ -n \"$WS\" ]; then set -- -workspace \"$WS\"; elif [ -n \"$PJ\" ]; then set -- -project \"$PJ\"; else echo 'No Xcode workspace or project found to build. Pass --path <folder>: the folder inside the project with the .xcodeproj or .xcworkspace.' >&2; exit 65; fi",
     `SCHEME=${shellQuote(input.scheme ?? "")}`,
-    "if [ -z \"$SCHEME\" ]; then SCHEME=$(xcodebuild \"$@\" -list 2>/dev/null | awk '/Schemes:/{f=1;next} f&&NF{sub(/^ +/,\"\");print;exit}'); fi",
+    defaultScheme,
     "if [ -z \"$SCHEME\" ]; then echo 'No scheme found to build.' >&2; exit 65; fi",
     "echo \"DAEX: building $SCHEME (" + input.configuration + ")\"",
     "mkdir -p \"$ROOT/build\"",
@@ -155,7 +244,7 @@ function buildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "configura
     // words (`ACTION="clean build"` reached xcodebuild as one unknown action), and drops an empty unquoted one.
     `CLEAN=${input.clean ? "clean" : ""}`,
     // The log is kept to tell why it failed; the exit code goes through a file because a pipe answers tee's.
-    `ade_xcodebuild() { if xcodebuild "$@" -scheme "$SCHEME" -configuration ${input.configuration} -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$ROOT/build" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO $CLEAN build; then echo 0 > "$CODE_FILE"; else echo $? > "$CODE_FILE"; fi; }`,
+    `ade_xcodebuild() { if xcodebuild "$@" -scheme "$SCHEME" -configuration ${input.configuration} -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$ROOT/build" ARCHS=arm64 CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES $CLEAN build; then echo 0 > "$CODE_FILE"; else echo $? > "$CODE_FILE"; fi; }`,
     // The first build's toolchain line stays out of the build's output: a fetch follows it, and a failure there says so
     // itself, so a later error is never blamed on a toolchain that was fetched. Each line goes on as it comes (`fflush`).
     "{ ade_xcodebuild \"$@\"; } 2>&1 | tee \"$LOG\" | awk '!/missing Metal Toolchain/ { print; fflush() }'",
@@ -174,28 +263,52 @@ function buildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "configura
   ].join("\n");
 }
 
+type BuildCache = { key: string; paths: string[]; hash?: string[] };
+
 /**
  * The folders a build keeps between builds (Revyl's path caches, saved only
  * after a build that succeeded, restored before the next one, one archive per
- * key in the account's own workspace). Swift packages: their clones and
+ * key in the account's own workspace; Revyl scopes keys to the organization,
+ * so each carries the project's `cacheKey`). Swift packages: their clones and
  * checkouts in `build/SourcePackages`, so a build doesn't fetch every package
- * again; CocoaPods: the build folder's `Pods`. Each is saved again only when
- * one of its lockfiles changed (`hash`), so an unchanged build uploads none.
+ * again; CocoaPods: the build folder's `Pods`. An Expo app adds its
+ * `node_modules` (and the upload top's, for a workspace's app), by its
+ * lockfile, and keeps `ios/Pods` by `ios/Podfile.lock`, which `pod install`
+ * writes when `ios/` is generated: Revyl then restores the newest archive and
+ * saves under the lockfile's contents at the end. Each is saved again only
+ * when one of its lockfiles changed (`hash`), so an unchanged build uploads none.
  */
-function buildCaches(input: Pick<RevylBuildInput, "sub" | "cacheKey" | "lockfiles">): Array<{ key: string; paths: string[]; hash?: string[] }> {
+export function buildCaches(input: Pick<RevylBuildInput, "sub" | "cacheKey" | "lockfiles" | "expo">): BuildCache[] {
   const { folder } = buildFolderOf(input.sub);
   const inFolder = (file: string): boolean => folder === "." || file.startsWith(`${folder}/`);
   const resolved = input.lockfiles.filter((file) => /(^|\/)Package\.resolved$/.test(file) && inFolder(file));
-  const podfileLock = folder === "." ? "Podfile.lock" : `${folder}/Podfile.lock`;
-  const caches: Array<{ key: string; paths: string[]; hash?: string[] }> = [
+  const caches: BuildCache[] = [
     { key: `spm-${input.cacheKey}`, paths: ["build/SourcePackages"], ...(resolved.length ? { hash: resolved } : {}) },
   ];
-  if (input.lockfiles.includes(podfileLock)) caches.push({ key: `pods-${input.cacheKey}`, paths: [folder === "." ? "Pods" : `${folder}/Pods`], hash: [podfileLock] });
+  if (input.expo) {
+    // The lockfile the build installs by (`expoSteps`): the app's own, else the upload top's.
+    const own = NODE_LOCKFILES.map((file) => inFolderPath(folder, file)).find((file) => input.lockfiles.includes(file));
+    const top = own ? undefined : NODE_LOCKFILES.find((file) => input.lockfiles.includes(file));
+    const lock = own ?? top;
+    const modules = [...new Set([inFolderPath(folder, "node_modules"), ...(top ? ["node_modules"] : [])])];
+    caches.push(
+      { key: `node-${input.cacheKey}`, paths: modules, ...(lock ? { hash: [lock] } : {}) },
+      { key: `pods-${input.cacheKey}`, paths: [inFolderPath(folder, "ios/Pods")], hash: [inFolderPath(folder, "ios/Podfile.lock")] },
+    );
+    return caches;
+  }
+  const podfileLock = inFolderPath(folder, "Podfile.lock");
+  if (input.lockfiles.includes(podfileLock)) caches.push({ key: `pods-${input.cacheKey}`, paths: [inFolderPath(folder, "Pods")], hash: [podfileLock] });
   return caches;
 }
 
-/** The recipe Revyl builds (`POST /apps/remote`): ADE's own step on the image it picked, with its path caches. */
-function revylRecipe(app: string, input: RevylBuildInput): Record<string, unknown> {
+/**
+ * The recipe Revyl builds (`POST /apps/remote`): ADE's own step on the image
+ * it picked, with its path caches. One step, whatever the project: a later
+ * kind of build (a signed release) is another `build_steps` entry and
+ * artifact here, never a command from the brain.
+ */
+export function revylRecipe(app: string, input: RevylBuildInput): Record<string, unknown> {
   return {
     app_id: app,
     artifacts: [{ name: "app", path: input.prebuilt ? "*.app" : `build/Build/Products/${input.configuration}-iphonesimulator/*.app`, type: "app" }],
@@ -316,7 +429,7 @@ export async function routeRevylBuild(
     }
     return json(answer.body ?? {}, answer.status);
   }
-  if (action !== "build.upload_url" && action !== "build.start") return fail("bad_request", `${action || "That"} isn't a cloud iPhone action.`, 400);
+  if (action !== "build.upload_url" && action !== "build.start" && !action.startsWith("build.app_")) return fail("bad_request", `${action || "That"} isn't a cloud iPhone action.`, 400);
   const refused = await mayBuild();
   if (refused) return refused;
   // The route goes to Revyl: the account's workspace is made on its first build, as on its first phone.
@@ -324,6 +437,7 @@ export async function routeRevylBuild(
   if (workspace instanceof Response) return workspace;
   const app = await workspaceApp(env, workspace, now);
   if (app instanceof Response) return app;
+  if (action.startsWith("build.app_")) return routeAppUpload(env, workspace, app, action, args);
 
   if (action === "build.upload_url") {
     const size = Number(args.file_size);
@@ -345,14 +459,19 @@ export async function routeRevylBuild(
   if (named && !CACHE_KEY.test(named)) return fail("bad_request", "cache_key names the project's cache.", 400);
   const cacheKey = named ?? (await sha256Hex(`ade-cache:${sub}`)).slice(0, 16);
   const lockfiles = Array.isArray(args.lockfiles)
-    ? args.lockfiles.filter((file): file is string => typeof file === "string" && SUB_PATH.test(file) && /(^|\/)(Package\.resolved|Podfile\.lock)$/.test(file)).slice(0, 20)
+    ? args.lockfiles.filter((file): file is string => typeof file === "string" && SUB_PATH.test(file) && BUILD_LOCKFILE.test(file)).slice(0, 20)
     : [];
+  const prebuilt = args.prebuilt === true;
+  const expo = !prebuilt && args.expo === true;
   const recipe = revylRecipe(app, {
     sub,
     scheme,
-    configuration: typeof args.configuration === "string" && BUILD_CONFIGURATION.test(args.configuration) ? args.configuration : "Debug",
+    // An Expo app builds Release unless asked: a Debug build loads its JavaScript from a dev server on the person's
+    // machine, which a cloud iPhone can't reach, while Release bundles it into the app.
+    configuration: typeof args.configuration === "string" && BUILD_CONFIGURATION.test(args.configuration) ? args.configuration : expo ? "Release" : "Debug",
     clean: args.clean === true,
-    prebuilt: args.prebuilt === true,
+    prebuilt,
+    expo,
     image,
     cacheKey,
     lockfiles,
@@ -371,6 +490,57 @@ export async function routeRevylBuild(
   } else if (answer.status >= 300 && answer.status < 500) {
     await env.DB.prepare("delete from cloud_phone_builds where id = ?").bind(claim).run();
   }
-  logCloud("cloud.phone_revyl_build", { userId, status: answer.status, withPhone: phoneId != null, image });
+  logCloud("cloud.phone_revyl_build", { userId, status: answer.status, withPhone: phoneId != null, image, expo });
   return json(answer.body ?? {}, answer.status);
+}
+
+/** An app's content digest from the brain (`appDigest`): sha-256, hex. */
+const APP_DIGEST = /^[0-9a-f]{64}$/;
+
+/**
+ * A Simulator `.app` built elsewhere (`daex apple install --app`), registered
+ * as a build of the workspace's app with no runner: a runner only to hand the
+ * app back took minutes (170 s for Expo Go's 442 MB) for one `ls`. Its
+ * version is named by the app's contents (`ade-app-<digest>`), so the same
+ * app (Expo Go of one SDK, say) is found again (`build.app_version`) and
+ * installs with no upload at all, from any of the account's machines.
+ * - `build.app_version { digest }`: `{ version_id }` of that app, or null.
+ * - `build.app_upload { digest, file_size }`: Revyl's staging upload
+ *   (`upload_id`, a presigned `upload_url` to PUT the `.tar.gz` to, its
+ *   `content_type`).
+ * - `build.app_register { digest, upload_id }`: the build made from it,
+ *   `{ version_id, bundle_id }`.
+ * Revyl's answers pass through; a brain whose fast path fails (an older
+ * Revyl, a refused upload) hands the app back through a runner as before.
+ * No runner, so no claim (`cloud_phone_builds`) and nothing toward the
+ * plan's Revyl limit; still held to a build's checks (`mayBuild`).
+ */
+async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: string, action: string, args: Record<string, unknown>): Promise<Response> {
+  const digest = stringArg(args.digest);
+  if (!digest || !APP_DIGEST.test(digest)) return fail("bad_request", "digest is the app's sha-256.", 400);
+  const version = `ade-app-${digest.slice(0, 40)}`;
+  if (action === "build.app_version") {
+    const found = await workspaceJson(env, workspace, "GET", `/apps/${encodeURIComponent(app)}/builds`, { query: { exact_version: version, include_jobs: "false", page_size: "1" } });
+    if (found.status !== 200) return json(found.body ?? {}, found.status);
+    const items = Array.isArray(found.body?.items) ? (found.body.items as Array<Record<string, unknown>>) : [];
+    const hit = items.find((item) => item?.version === version && typeof item.id === "string" && UUID.test(item.id));
+    return json({ version_id: hit ? hit.id : null });
+  }
+  if (action === "build.app_upload") {
+    const size = Number(args.file_size);
+    if (!Number.isInteger(size) || size <= 0 || size > 2 * 1024 ** 3) return fail("bad_request", "file_size is the archive's size in bytes, up to 2 GB.", 400);
+    const answer = await workspaceJson(env, workspace, "POST", `/apps/${encodeURIComponent(app)}/builds/upload-session`, { query: { source: "ade" }, body: { version, file_name: "app.tar.gz" } });
+    return json(answer.body ?? {}, answer.status);
+  }
+  if (action !== "build.app_register") return fail("bad_request", `${action} isn't a cloud iPhone action.`, 400);
+  const upload = stringArg(args.upload_id);
+  if (!upload || !UUID.test(upload)) return fail("bad_request", "upload_id is the id build.app_upload answered.", 400);
+  const created = await workspaceJson(env, workspace, "POST", `/apps/${encodeURIComponent(app)}/builds`, {
+    body: { upload_id: upload, version, metadata: { source: "ade" } },
+    timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
+  });
+  if (created.status >= 300) return json(created.body ?? {}, created.status);
+  const id = created.body?.id;
+  if (typeof id !== "string" || !UUID.test(id)) return fail("phone_unavailable", "The app was uploaded but no build was made from it.", 502);
+  return json({ version_id: id, bundle_id: typeof created.body?.package_name === "string" ? created.body.package_name : null });
 }

@@ -4962,16 +4962,19 @@ export const cloudPhoneAbilitiesOf = (value: unknown): CloudPhoneAbility[] =>
   Array.isArray(value) ? [...new Set(value.filter(isCloudPhoneAbility))] : [];
 
 /**
- * Build tools a project needs that a provider's build hosts may lack for a
- * while (unlike abilities, which never change): `metal` is Apple's Metal
- * Toolchain, a separate download since Xcode 26, for any `.metal` file in
- * the app or a Swift package. A start names the ones its project needs
- * (`builds` on `POST /cloud/phone`); a brain whose build failed for want of
- * one reports it (`missing`). The server then keeps that provider out of
- * such starts for `CLOUD_PHONE_BUILD_GAP_MS`, after which one start tries it
- * again, so a provider that added the tool gets the work back by itself.
+ * Build tools a project needs that a provider's build hosts may lack. `metal`
+ * is Apple's Metal Toolchain, a separate download since Xcode 26, for any
+ * `.metal` file in the app or a Swift package: hosts may lack it for a while.
+ * A start names the ones its project needs (`builds` on `POST /cloud/phone`);
+ * a brain whose build failed for want of one reports it (`missing`). The
+ * server then keeps that provider out of such starts for
+ * `CLOUD_PHONE_BUILD_GAP_MS`, after which one start tries it again, so a
+ * provider that added the tool gets the work back by itself. `expo` is an
+ * Expo app's build (its packages installed, its iOS project generated, then
+ * Xcode): a provider whose build only runs Xcode never does it
+ * (`CLOUD_PHONE_PROVIDER_BUILD_LACKS`), so such a start always goes elsewhere.
  */
-export const CLOUD_PHONE_BUILD_NEEDS = ["metal"] as const;
+export const CLOUD_PHONE_BUILD_NEEDS = ["metal", "expo"] as const;
 export type CloudPhoneBuildNeed = (typeof CLOUD_PHONE_BUILD_NEEDS)[number];
 export const isCloudPhoneBuildNeed = (value: unknown): value is CloudPhoneBuildNeed => (CLOUD_PHONE_BUILD_NEEDS as readonly unknown[]).includes(value);
 /** The build needs a list names (unknown names dropped, each once). */
@@ -4980,6 +4983,12 @@ export const cloudPhoneBuildNeedsOf = (value: unknown): CloudPhoneBuildNeed[] =>
 /** Each build need after "can" / "can't": "The ADE Cloud iPhone can't build apps with Metal shaders right now." */
 export const CLOUD_PHONE_BUILD_NEED_WORDS: Readonly<Record<CloudPhoneBuildNeed, string>> = {
   metal: "build apps with Metal shaders",
+  expo: "build Expo apps",
+};
+/** Build needs a provider's builds never meet (they run Xcode on the source as it went up): always a gap, never reported. */
+export const CLOUD_PHONE_PROVIDER_BUILD_LACKS: Readonly<Record<CloudPhoneProvider, readonly CloudPhoneBuildNeed[]>> = {
+  nomac: ["expo"],
+  revyl: [],
 };
 /** How long a reported missing build tool keeps that provider out of the starts that need it. */
 export const CLOUD_PHONE_BUILD_GAP_MS = 24 * 60 * 60_000;

@@ -24,6 +24,7 @@ import {
   type CloudPhoneDriver,
   type CloudPhoneDriverContext,
   type CloudPhoneHeld,
+  type CloudPhonePacked,
   type CloudPhoneRunInput,
   type CloudPhoneToolAnswer,
 } from "./cloudPhoneDriver";
@@ -39,8 +40,11 @@ const command = (): Command => ({ first: true });
 const SLOW_CALL_MS = 150_000;
 /** While a build runs with a phone up, the phone is touched this often so its idle stop doesn't come first. */
 const BUILD_KEEP_AWAKE_MS = 60_000;
-/** A build is followed this long (a cold Release build of a large app runs past 15 minutes, seen 2026-12-08; as NoMac's `JOB_WAIT_MS`), read this often. */
-const BUILD_WAIT_MS = 35 * 60_000;
+/**
+ * A build is followed this long (a cold Release build of a large app runs past 15 minutes, seen 2026-12-08): the
+ * server's limit (`REVYL_BUILD_MAX_SECONDS`, 30 minutes) plus a wait for a runner. Read this often.
+ */
+const BUILD_WAIT_MS = 45 * 60_000;
 const BUILD_POLL_MS = 2_000;
 /**
  * A build's log is read in pages this big (Revyl's largest), back from its
@@ -63,7 +67,7 @@ const LAUNCH_SETTLE_READS = 4;
 const LOG_LINES = 200;
 
 /** Calls that only read, so a gateway error may be tried again. */
-const SAFE_TO_REPEAT = new Set(["proxy.hierarchy", "proxy.screenshot", "proxy.health", "proxy.device_logs", "proxy.performance_metrics", "build.status", "build.logs"]);
+const SAFE_TO_REPEAT = new Set(["proxy.hierarchy", "proxy.screenshot", "proxy.health", "proxy.device_logs", "proxy.performance_metrics", "build.status", "build.logs", "build.app_version"]);
 /**
  * `key` step names as Revyl's keys (its CLI's `ParseDeviceKey`): a bare
  * Return and Delete go as `ENTER` and `BACKSPACE`, every other key and any
@@ -645,6 +649,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     const raw = await accountCall(account, "build.start", {
       source_key: key,
       ...(input.prebuilt ? { prebuilt: true } : {}),
+      ...(input.expo ? { expo: true } : {}),
       ...(input.sub ? { path: input.sub.replace(/\\/g, "/") } : {}),
       ...(input.scheme ? { scheme: input.scheme } : {}),
       ...(input.configuration ? { configuration: input.configuration } : {}),
@@ -659,6 +664,63 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     const job = parseJson(raw)?.build_job_id;
     if (typeof job !== "string") throw new CloudPhoneError("The cloud iPhone didn't start the build.", "build_failed");
     return followBuild(account, job, input.prebuilt ? "Installing the app" : "Building the app", nearlyDone);
+  }
+
+  /**
+   * A Simulator `.app` built elsewhere, as a build of the account's with no
+   * runner (`build.app_*` on the server): a runner only handed it back, which
+   * took minutes for a large app (Expo Go: 170 s). Found by its contents, the
+   * same app installs with no upload at all; a new one goes up once (Revyl's
+   * staging upload, a presigned PUT) and is registered. Null wherever this
+   * can't be done (a server or Revyl without it, a failed upload): the caller
+   * hands the app back through a runner as before.
+   */
+  async function registerApp(account: string | null, app: { digest: string; pack: () => Promise<CloudPhonePacked> }, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds" | null> {
+    if (awake) return whileAwake(awake, () => registerApp(account, app, nearlyDone));
+    const started = Date.now();
+    const skipped = (step: string, raw?: Raw): null => {
+      ctx.logger?.info?.("cloud_phone.app_register_skipped", { step, status: raw?.status ?? null, code: raw ? refusalOf(raw).code : null });
+      return null;
+    };
+    const found = await accountCall(account, "build.app_version", { digest: app.digest });
+    if (buildsOnPhone(found)) return "phone_builds";
+    if (found.status >= 400) return skipped("version", found);
+    const known = parseJson(found)?.version_id;
+    if (typeof known === "string") {
+      ctx.logger?.info?.("cloud_phone.app_reused", { version: known });
+      nearlyDone?.();
+      return { ok: true, version: known, seconds: 0, job: known };
+    }
+    const packed = await app.pack();
+    const session = await accountCall(account, "build.app_upload", { digest: app.digest, file_size: packed.size });
+    if (buildsOnPhone(session)) return "phone_builds";
+    if (session.status >= 400) return skipped("upload_url", session);
+    const link = parseJson(session) ?? {};
+    const { upload_url: url, upload_id: upload, content_type: type } = link;
+    if (typeof url !== "string" || !url.startsWith("https://") || typeof upload !== "string") return skipped("upload_url");
+    const put = await ctx.fetcher(url, {
+      method: "PUT",
+      headers: { "content-type": typeof type === "string" && type ? type : "application/gzip" },
+      body: await fs.openAsBlob(packed.file),
+      signal: AbortSignal.timeout(30 * 60_000),
+    }).catch((error: unknown) => {
+      ctx.logger?.warn?.("cloud_phone.app_upload_failed", { error: error instanceof Error ? error.message : String(error) });
+      return null;
+    });
+    if (!put?.ok) return skipped(`put_${put?.status ?? "error"}`);
+    // The app is up: the phone starts while it is registered.
+    nearlyDone?.();
+    const made = await accountCall(account, "build.app_register", { digest: app.digest, upload_id: upload }, { timeoutMs: SLOW_CALL_MS });
+    const version = parseJson(made)?.version_id;
+    if (made.status < 300 && typeof version === "string") {
+      ctx.logger?.info?.("cloud_phone.app_registered", { version, seconds: Math.round((Date.now() - started) / 1000) });
+      return { ok: true, version, seconds: Math.round((Date.now() - started) / 1000), job: version };
+    }
+    // Another machine registered the same app meanwhile: its version is this one.
+    const again = await accountCall(account, "build.app_version", { digest: app.digest });
+    const raced = again.status < 300 ? parseJson(again)?.version_id : null;
+    if (typeof raced === "string") return { ok: true, version: raced, seconds: Math.round((Date.now() - started) / 1000), job: raced };
+    return skipped("register", made);
   }
 
   /** Installs a built version into the live phone; its bundle id, or why not. */
@@ -777,14 +839,16 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     },
 
     async install(phone, input) {
-      // A `.app` goes up like a project, and Revyl's runner takes it as the build's app.
-      const built = await buildOnRunner(phone.account, { project: input.app, name: "app", prebuilt: true }, undefined, phone);
+      // A `.app` registered by its contents, else it goes up like a project and Revyl's runner takes it as the build's app.
+      const registered = input.digest ? await registerApp(phone.account, { digest: input.digest, pack: async () => input.app }, undefined, phone) : null;
+      const built = registered && registered !== "phone_builds" ? registered : await buildOnRunner(phone.account, { project: input.app, name: "app", prebuilt: true }, undefined, phone);
       if (built === "phone_builds") throw new CloudPhoneError("This cloud iPhone couldn't take the app. Try again.", "build_failed");
       if (!built.ok) return { answer: built.answer, bundleId: null };
       return installBuilt(phone, built, { launch: false, prebuilt: true });
     },
 
     buildOnRunner,
+    registerApp,
     installBuilt,
 
     async buildLog(account, job) {

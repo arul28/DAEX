@@ -25,6 +25,7 @@ import path from "node:path";
 import {
   CLOUD_PHONE_ABILITIES,
   CLOUD_PHONE_ABILITY_WORDS,
+  CLOUD_PHONE_BUILD_NEEDS,
   CLOUD_PHONE_PROVIDER_ABILITIES,
   cloudPhoneAbilitiesOf,
   cloudPhoneLacks,
@@ -60,6 +61,7 @@ import { readArtifactId } from "../ios/recording/simRecordingService";
 import { pngLooksBlank } from "./cloudPhoneBlankFrame";
 import {
   DEVICE_BUILD,
+  appDigest,
   bundleIdOfApp,
   cacheKeyOf,
   cloudPhoneProjectName,
@@ -86,6 +88,7 @@ import {
   type CloudPhoneBuilt,
   type CloudPhoneDriver,
   type CloudPhoneHeld as Held,
+  type CloudPhonePacked,
   type CloudPhoneRead,
   type CloudPhoneRunInput,
   type CloudPhoneToolAnswer,
@@ -197,6 +200,10 @@ const LAST_BUILDS_LIMIT = 50;
 /** Chats whose phones are kept for their minutes line, at most. */
 const CHAT_PHONES_LIMIT = 200;
 
+/** The driver whose builds run on build runners before any phone (Revyl's). */
+type RunnerDriver = CloudPhoneDriver & Required<Pick<CloudPhoneDriver, "buildOnRunner">>;
+/** An Expo app on a phone whose builds run Xcode alone (a tester's pick): it never builds there. */
+const EXPO_NEEDS_RUNNER = `This cloud iPhone builds Xcode projects only, not an Expo app. Pick auto (${BRAND.CLI} cloud phone-provider auto), or build it on a Mac (npx expo run:ios, or eas build with "simulator": true) and send it with ${BRAND.CLI} apple install --app <path to the Simulator .app>.`;
 /** Said for a build-only check where this account's builds run on the phone itself. */
 const BUILD_NEEDS_PHONE = `This account's cloud iPhone builds on the phone itself, so a build-only check would start the phone (5 credits a minute, 4 with ads). Run ${BRAND.CLI} apple launch to build and run it there, or build on a Mac.`;
 
@@ -766,7 +773,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   };
 
   /** The driver whose builds run on build runners before any phone (Revyl's), when a provider has them. */
-  const runnerDriver = (): CloudPhoneDriver | null => Object.values(drivers).find((driver) => driver.buildOnRunner) ?? null;
+  const runnerDriver = (): RunnerDriver | null => (Object.values(drivers).find((driver) => driver.buildOnRunner) as RunnerDriver | undefined) ?? null;
+  /** A build of a packed project on the runner (`buildBeforePhone`'s usual build). */
+  const onRunner = (input: CloudPhoneRunInput) =>
+    (driver: RunnerDriver, account: string | null, nearlyDone: (() => void) | undefined, awake: Held | undefined) => driver.buildOnRunner(account, input, nearlyDone, awake);
 
   /**
    * A build before any phone starts, where this account's builds run on
@@ -779,8 +789,9 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
    * in phone minutes, as one line.
    */
   async function buildBeforePhone(
-    input: CloudPhoneRunInput & { prebuilt?: boolean },
+    input: Pick<CloudPhoneRunInput, "builds">,
     options: { startPhone?: { chatSessionId: string | null; needs: readonly CloudPhoneAbility[] }; reuse?: { key: string; fingerprint: string } },
+    build: (driver: RunnerDriver, account: string | null, nearlyDone: (() => void) | undefined, awake: Held | undefined) => Promise<CloudPhoneBuilt | "phone_builds">,
   ): Promise<{ built: CloudPhoneBuilt; reused: boolean; spent: string | null } | null> {
     const driver = runnerDriver();
     if (!driver?.buildOnRunner) return null;
@@ -806,7 +817,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     const awake = held?.provider === "revyl" && held.account === account ? held : undefined;
     let built: CloudPhoneBuilt | "phone_builds";
     try {
-      built = await driver.buildOnRunner(account, input, nearlyDone, awake);
+      built = await build(driver, account, nearlyDone, awake);
     } catch (error) {
       // A status read failed, or the build outran its wait: a phone started alongside it goes again.
       if (early.phone) await stopPhoneStartedFor(early.phone, origin);
@@ -957,8 +968,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           ...(env ? { env } : {}),
           ...(clean ? { clean: true } : {}),
           // A project known to compile Metal names it, so the server builds (or starts, or swaps to) where Xcode has
-          // the toolchain. The build, not the checkout: another app in the same checkout may have no shaders.
-          builds: packed.metal || metalProjects.has(buildKey) ? ["metal"] : [],
+          // the toolchain. The build, not the checkout: another app in the same checkout may have no shaders. An Expo
+          // app names `expo`: only a provider whose builds install its packages and generate its iOS project takes it.
+          builds: [...(packed.metal || metalProjects.has(buildKey) ? ["metal" as const] : []), ...(packed.expo ? ["expo" as const] : [])],
+          ...(packed.expo ? { expo: true } : {}),
           lockfiles: packed.lockfiles,
           cacheKey: cacheKeyOf(name, packed.sub),
           ...(xcode ? { xcode } : {}),
@@ -1162,11 +1175,12 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     async build(args: { root?: unknown; path?: unknown; scheme?: unknown; configuration?: unknown; clean?: unknown; xcode?: unknown } | null | undefined): Promise<CloudPhoneToolAnswer & { files: number; bytes: number; job: string | null }> {
       const project = projectBuild(args);
       // Nothing is packed where no build can run before a phone: said at once, spending nothing. Asked as for a
-      // Metal project (whether this one is shows only once packed): its route builds first wherever any project's does.
-      if (!(await mayBuildBeforePhone(await currentAccount(), ["metal"]))) return { ...textAnswer(BUILD_NEEDS_PHONE, true), files: 0, bytes: 0, job: null };
+      // project that needs every build tool (whether this one does shows only once packed): its route builds first
+      // wherever any project's does.
+      if (!(await mayBuildBeforePhone(await currentAccount(), CLOUD_PHONE_BUILD_NEEDS))) return { ...textAnswer(BUILD_NEEDS_PHONE, true), files: 0, bytes: 0, job: null };
       const { packed, input, reuse } = await project.pack();
       try {
-        const first = await buildBeforePhone(input, reuse ? { reuse } : {});
+        const first = await buildBeforePhone(input, reuse ? { reuse } : {}, onRunner(input));
         const sized = { files: packed.count, bytes: packed.size };
         if (!first) return { ...textAnswer(BUILD_NEEDS_PHONE, true), ...sized, job: null };
         if (!first.built.ok) return { ...failedBuildAnswer(first.built, first.spent), ...sized, job: first.built.job };
@@ -1364,7 +1378,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       try {
         // env values need a phone that passes them to the app.
         const need = env ? "launchEnv" as const : undefined;
-        const first = await buildBeforePhone(input, { startPhone: { chatSessionId, needs: need ? [need] : [] }, ...(reuse ? { reuse } : {}) });
+        const first = await buildBeforePhone(input, { startPhone: { chatSessionId, needs: need ? [need] : [] }, ...(reuse ? { reuse } : {}) }, onRunner(input));
         if (first) {
           if (!first.built.ok) return { ...failedBuildAnswer(first.built, first.spent), files: packed.count, bytes: packed.size };
           const built = first.built;
@@ -1382,6 +1396,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         const ran: { phone?: Held } = {};
         const answer = await withPhone(chatSessionId, (phone, driver) => {
           ran.phone = phone;
+          // Only a phone tried by a tester's own pick gets here with an Expo app: its builds run Xcode alone.
+          if (input.expo && !driver.buildOnRunner) return Promise.resolve(textAnswer(EXPO_NEEDS_RUNNER, true));
           return driver.run(phone, input);
         }, need, { builds });
         const failedOn = ran.phone;
@@ -1439,17 +1455,27 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       if (supportedPlatformOf(appPath) === "iPhoneOS") throw new CloudPhoneError(DEVICE_BUILD, "device_build");
       // The app's own Info.plist names it; the install answer is the fallback.
       const plistId = bundleIdOfApp(appPath);
-      const packed = await packApp(appPath);
+      // Its contents name it, so an app installed before (Expo Go of one SDK) goes up no more; packed only when it must.
+      const digest = await appDigest(appPath).catch((error: unknown) => {
+        deps.logger?.warn?.("cloud_phone.app_digest_failed", { error: error instanceof Error ? error.message : String(error) });
+        return null;
+      });
+      const archive: { packed?: Promise<CloudPhonePacked> } = {};
+      const pack = (): Promise<CloudPhonePacked> => (archive.packed ??= packApp(appPath));
       const chatSessionId = cloudPhoneCallerChat(args);
       try {
-        // Where builds run before a phone, the app goes up and is taken as a build first: the phone starts only for one that worked.
-        const first = await buildBeforePhone({ project: packed, name: "app", prebuilt: true }, { startPhone: { chatSessionId, needs: [] } });
+        // Where builds run before a phone, the app is registered as a build first (by its contents, with no runner where
+        // the server can; else handed back through one): the phone starts only for one that worked.
+        const first = await buildBeforePhone({ builds: [] }, { startPhone: { chatSessionId, needs: [] } }, async (driver, account, nearlyDone, awake) => {
+          const registered = digest && driver.registerApp ? await driver.registerApp(account, { digest, pack }, nearlyDone, awake) : null;
+          return registered ?? driver.buildOnRunner(account, { project: await pack(), name: "app", prebuilt: true }, nearlyDone, awake);
+        });
         if (first && !first.built.ok) return { ...failedBuildAnswer(first.built, first.spent), bundleId: plistId };
         const built = first?.built.ok ? first.built : null;
         return await withPhone(chatSessionId, async (phone, driver) => {
           const installed = built && driver.installBuilt
             ? await driver.installBuilt(phone, { version: built.version, seconds: built.seconds }, { launch: false, prebuilt: true })
-            : await driver.install(phone, { app: packed });
+            : await driver.install(phone, { app: await pack(), ...(digest ? { digest } : {}) });
           const bundleId = plistId ?? installed.bundleId;
           if (args?.launch === false || installed.answer.failed) return { ...installed.answer, bundleId };
           // Launched only by name: unnamed, NoMac launches the app launched LAST, which may be an earlier build's.
@@ -1464,7 +1490,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           return { ...joinAnswers([installed.answer, launched]), bundleId };
         });
       } finally {
-        fs.rmSync(packed.file, { force: true });
+        const packed = archive.packed ? await archive.packed.catch(() => null) : null;
+        if (packed) fs.rmSync(packed.file, { force: true });
       }
     },
 
@@ -1585,6 +1612,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const only = textArg(args?.only, "only", 2_000);
       const packed = await packProject(root, sub);
       try {
+        if (packed.expo) return textAnswer(`The cloud iPhone runs XCTest suites of Xcode projects, not an Expo app's tests. Run them where you work (npx jest), or drive the app with ${BRAND.CLI} apple launch and ${BRAND.CLI} apple act.`, true);
         return explainBuildFailure(await withPhone(chatSessionId, (phone, driver) => abilityCall(driver.test, "tests").call(driver, phone, {
           project: packed,
           name: cloudPhoneProjectName(root),

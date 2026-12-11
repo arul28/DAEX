@@ -270,8 +270,17 @@ credits when that switch is on. Out of credits with extra off, a start answers
   `daex apple build-log`. The recording id is kept on the
   row (`recording_ref`) so any brain can stop it. Revyl has no time limit of its
   own: `stop_at` is set at start and the minute tick stops it.
-- **Build tools a provider lacks** (`CLOUD_PHONE_BUILD_NEEDS`, today `metal`).
-  NoMac's hosts lack Apple's Metal Toolchain. A brain whose build failed for it
+- **Build tools a provider lacks** (`CLOUD_PHONE_BUILD_NEEDS`: `metal`, `expo`).
+  `expo` is an Expo app's build, which only Revyl's recipe does (NoMac's
+  `app_run` runs Xcode on the source as it went up): it is a standing gap
+  (`CLOUD_PHONE_PROVIDER_BUILD_LACKS`, `nomac: ["expo"]`), folded into
+  `buildGaps` with no report, so an Expo start or build always routes to Revyl
+  on a paid plan, Free is told `phone_needs_paid` ("build Expo apps"), and
+  NoMac's toolchain row lists `lacks: ["expo"]`. A report of a standing need
+  is ignored (`recordBuildGap`). A tester who picked NoMac gets
+  `EXPO_NEEDS_RUNNER` instead of a doomed build, and `daex apple test` on an
+  Expo app is refused before any phone starts. NoMac's hosts lack Apple's
+  Metal Toolchain. A brain whose build failed for it
   reports `missing { phoneId, need }` on its next start; the server records it
   per provider (`recordBuildGap`, `cloud_phone_build_gaps`) for a day
   (`CLOUD_PHONE_BUILD_GAP_MS`), only for the reporter's own recent phone. A start
@@ -280,14 +289,18 @@ credits when that switch is on. Out of credits with extra off, a start answers
   `phone_needs_paid`); with no provider left, 409 `phone_build_unavailable`. The
   brain names `metal` for a project with a `.metal` file or a past Metal build
   (`metalProjects`, in memory). Revyl's build step (`buildCommand` in
-  `phoneRevyl.ts`) downloads the toolchain and retries when needed. `test` is
+  `phoneRevylBuild.ts`) downloads the toolchain and retries when needed. `test` is
   never moved (Revyl has no tests).
 - **Builds before the phone.** A Revyl build belongs to the account, not to a
   phone: a `cloud_phone_builds` row (migration 0074), one running build per
   account, claimed in one write as `unknown` just before Revyl is asked. A
   refused start deletes the claim; one with no job holds 30 minutes; one Revyl
   took holds until `build.status` says it ended, and lapses after two hours.
-  A build counts at most `REVYL_BUILD_MAX_SECONDS` (900 s). With no Revyl phone
+  A build counts at most `REVYL_BUILD_MAX_SECONDS` (1,800 s, also Revyl's
+  `timeout_seconds`; it was 900 s, which a cold Expo build or a Metal
+  Toolchain fetch before a large compile outran; Revyl allows 4 hours). A
+  claim with no job holds that plus 15 minutes; the brain follows a build 45
+  minutes (`BUILD_WAIT_MS`). With no Revyl phone
   up, `build.upload_url` and `build.start` are held to a new phone's checks
   (`buildRefusal` in `phones.ts`: pause, credits, free-use cap, the route) and
   run only where the route's first stop is Revyl; elsewhere 409
@@ -308,9 +321,43 @@ credits when that switch is on. Out of credits with extra off, a start answers
   Metal Toolchain (`toolchains[].lacks`). The busy fallback later in the route
   never takes a build the first stop can do, so on an auto route that starts
   with NoMac `daex apple build` refuses at once (exit 1) with nothing packed.
+- **Signing.** Every Revyl build is signed ad hoc for the Simulator
+  (`CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES`), never unsigned: an
+  unsigned `.app` installs but has no entitlements, so Keychain calls fail
+  with -34018 and iCloud/CloudKit apps crash at launch (Revyl's docs).
+- **Expo apps** (`expo` on `build.start`, `expoSteps` in
+  `phoneRevylBuild.ts`). The brain marks a folder whose `package.json` names
+  `expo` (`isExpoApp` in `cloudPhonePack.ts`); it stands in for its own
+  `ios/`, and a `--path` inside that `ios/` builds the app. `node_modules`,
+  `.expo`, `.env*` and key files never go up, so on the runner the step:
+  installs packages by the app's lockfile, else the upload top's (a
+  workspace's app): `bun install --frozen-lockfile`, `pnpm install
+  --frozen-lockfile`, `yarn install --frozen-lockfile` (Berry: `corepack yarn
+  install --immutable`), `npm ci`, else `npm install`; runs `expo prebuild
+  --platform ios --no-install` only when `ios/` has no `.xcodeproj` (CNG keeps
+  `ios/` out of git; a committed `ios/` is never regenerated or cleaned);
+  writes `ios/.xcode.env.local` with `NODE_BINARY` (Xcode's bundling phase
+  otherwise misses node); runs `pod install`; builds the workspace's own
+  scheme. It builds **Release** unless `--configuration` names another: a
+  Debug build loads its JavaScript from a dev server the cloud iPhone can't
+  reach. Nothing in it uses git (absent from Revyl's Xcode 27 images) or a
+  bash newer than 3.2. npm 12 (Xcode 27 images) runs no dependency install
+  script unless `package.json` allows it (`allowScripts`, from `npm
+  approve-scripts <package>`); the log says so up front when none is allowed.
+  Revyl's `REVYL_USE_FINGERPRINT` repack is not used: it needs Revyl's own
+  setup/build split, and DAEX's own reuse (an unchanged source installs the
+  last good build) plus the caches below cover the repeat case.
 - **Path caches.** Each Revyl build caches its Swift packages
   (`spm-<cache_key>`) and `Pods` beside a `Podfile.lock` (`pods-<cache_key>`),
-  saved only after a build that worked and only when a lockfile changed.
+  saved only after a build that worked and only when a lockfile changed. An
+  Expo app caches `node_modules` (`node-<cache_key>`, hashed by its JS
+  lockfile; the upload top's too for a workspace's app) and `ios/Pods`
+  (hashed by `ios/Podfile.lock`, which a generated `ios/` gets from `pod
+  install`: Revyl restores the newest archive and saves under the file's end
+  contents). Installed packages keep a copy of their lockfile
+  (`node_modules/.ade-lockfile`), so a cache that matches skips the install.
+  Revyl scopes cache keys to its organization, so every key carries the
+  project's `cache_key`.
   Measured on the DAEX iOS app (Xcode 27.2, 2026-11-28): a no-change rebuild
   takes 91 s against 152 s with no cache.
 - **Revyl's pane** is DAEX's own viewer page,
@@ -440,7 +487,16 @@ daex apple launch --machine cloud   # one command on the phone
   (`xs` … `xxxl`, `ax-m` … `ax-xxxl`); the Mac's names
   (`accessibility-extra-large`) map onto them.
 - `install --app <Simulator .app> [--no-launch]` uploads an app built elsewhere
-  (Expo/EAS with `"simulator": true`, Flutter `--simulator`).
+  (Expo/EAS with `"simulator": true`, Flutter `--simulator`). Where builds run
+  before the phone, the app is named by its contents (`appDigest`: sha-256 of
+  its paths and bytes) and registered as a build of the account's Revyl app
+  with no runner (`build.app_version`, `build.app_upload`,
+  `build.app_register`: Revyl's `exact_version` lookup, staging upload and
+  `POST /apps/{id}/builds`, version `ade-app-<digest>`). The same app (Expo Go
+  of one SDK) then installs from any of the account's machines with nothing
+  packed or uploaded; a new one goes up once. Before, a runner only handed the
+  app back: 170 s for Expo Go's 442 MB. Any step that fails (an older server,
+  a refused upload) falls back to that runner.
 - `open-url`, `logs [--grep] [--since] [--wait-for] [--crashes]`,
   `test [--scheme] [--only]`.
 - `act "<step>" …` sends steps in the screen's words: `tap "Label"`, `tap #id`,
@@ -513,9 +569,9 @@ in points.
   cache.
 - NoMac allows 20 phones at once across all accounts; past that a start queues
   and gives up after 6 minutes ("No cloud iPhone was free…").
-- Builds are Xcode projects only (Swift/ObjC, SwiftPM, CocoaPods from
-  `Podfile.lock`, XcodeGen). Other stacks upload a Simulator build with
-  `install --app`.
+- Builds are Xcode projects (Swift/ObjC, SwiftPM, CocoaPods from
+  `Podfile.lock`, XcodeGen) and, on a paid plan's Revyl route, Expo apps.
+  Other stacks upload a Simulator build with `install --app`.
 - Typical speed: most commands 0.5–4 s, a new phone 8–13 s, first launch on a
   new phone 11–21 s, a cached build of a large app about 90 s.
 - Some Revyl routes DAEX calls are named only as families in Revyl's error

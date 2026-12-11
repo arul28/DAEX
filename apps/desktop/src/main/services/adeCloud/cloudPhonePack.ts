@@ -263,25 +263,69 @@ async function packWithMtree(noun: "project" | "app", folder: string, entries: (
   }
 }
 
+/** The JS lockfiles an Expo build installs by (its own folder's, else the upload top's): its `node_modules` cache follows them. */
+const NODE_LOCKFILES = ["bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock", "package-lock.json", "npm-shrinkwrap.json"];
+
 /**
- * The folder inside the upload to build, from the files that go up. The phone
- * looks only at the folder it is given, so with no `path`, ADE finds the
- * project where a Mac's own `ade apple launch` looks (`discoverXcodeProjectPaths`
- * in `iosSimulatorService.ts`): the top, each folder at the top, and `apps/*`.
- * A `.xcodeproj`, `.xcworkspace` or XcodeGen `project.yml` marks a folder; a
- * `Package.swift` at the top leaves the choice to the phone. A named `path`
- * must be something that goes up. Throws a sentence that names `--path`.
+ * Whether `folder` (`""` for the top) holds an Expo app: a `package.json`
+ * that goes up and names `expo` among its dependencies. Its `ios/` is then
+ * generated or completed where it builds (packages installed, `expo
+ * prebuild` when `ios/` has no project, `pod install`), never built alone.
  */
-function cloudPhoneBuildFolder(files: readonly string[], requested: string | undefined, root: string): string | undefined {
+function isExpoApp(root: string, files: ReadonlySet<string>, folder: string): boolean {
+  const manifest = folder ? `${folder}/package.json` : "package.json";
+  if (!files.has(manifest)) return false;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(root, ...manifest.split("/")), "utf8")) as { dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> } | null;
+    return Boolean(parsed?.dependencies?.expo ?? parsed?.devDependencies?.expo);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The Expo app a build folder belongs to: the folder itself, or, for its
+ * `ios/` (or a workspace or project in it), the folder above, since that
+ * `ios/` builds only with the app's packages installed. Null for an Xcode
+ * project of its own.
+ */
+function expoAppOf(root: string, files: ReadonlySet<string>, folder: string): string | null {
+  if (isExpoApp(root, files, folder)) return folder;
+  const parts = folder.split("/");
+  const ios = parts.lastIndexOf("ios");
+  if (ios < 0 || ios < parts.length - 2 || (ios === parts.length - 2 && !/\.(xcodeproj|xcworkspace)$/i.test(parts[parts.length - 1]!))) return null;
+  const app = parts.slice(0, ios).join("/");
+  return isExpoApp(root, files, app) ? app : null;
+}
+
+/**
+ * The folder inside the upload to build, from the files that go up, and
+ * whether it is an Expo app (`isExpoApp`). The phone looks only at the
+ * folder it is given, so with no `path`, ADE finds the project where a Mac's
+ * own `ade apple launch` looks (`discoverXcodeProjectPaths` in
+ * `iosSimulatorService.ts`): the top, each folder at the top, and `apps/*`.
+ * A `.xcodeproj`, `.xcworkspace` or XcodeGen `project.yml` marks a folder; a
+ * `Package.swift` at the top leaves the choice to the phone; an Expo app's
+ * `package.json` marks its folder, in place of its own `ios/`. A named
+ * `path` must be something that goes up; one inside an Expo app's `ios/`
+ * builds that app. Throws a sentence that names `--path`.
+ */
+function cloudPhoneBuildFolder(files: readonly string[], requested: string | undefined, root: string): { sub: string | undefined; expo: boolean } {
+  const listed = new Set(files);
+  const chosen = (folder: string): { sub: string | undefined; expo: boolean } => {
+    const app = expoAppOf(root, listed, folder);
+    const sub = app ?? folder;
+    return { sub: sub || undefined, expo: app !== null };
+  };
   if (requested) {
     // `ios/.`, `./ios/` and `ios` are one folder; `..` never gets here (`projectArgs`).
     const named = path.posix.normalize(requested.replace(/\\/g, "/")).replace(/\/+$/, "");
-    if (!named || named === ".") return undefined;
+    if (!named || named === ".") return chosen("");
     // A folder, or a .xcodeproj / .xcworkspace bundle, with files under it: never a file.
     if (!files.some((file) => file.startsWith(`${named}/`))) {
       throw new CloudPhoneError(`${requested} isn't a folder that goes up from ${root}: it isn't there, it's a file, or git doesn't track it. Pass --path <folder>: the folder inside the project with the .xcodeproj or .xcworkspace.`, "bad_request");
     }
-    return named;
+    return chosen(named);
   }
   // Each folder's build choices: its workspaces (a workspace carries its project), else its projects, else a project.yml.
   const folders = new Map<string, { workspaces: Set<string>; projects: Set<string>; spec: boolean }>();
@@ -302,21 +346,28 @@ function cloudPhoneBuildFolder(files: readonly string[], requested: string | und
     else if (/\.xcodeproj$/i.test(bundle)) entry.projects.add(bundle);
     else entry.spec = true;
   }
-  const choices: string[] = [];
+  // Expo apps where a project is looked for: each one choice, standing for its own `ios/` too.
+  const expoApps = ["", ...new Set(files.flatMap((file) => {
+    const parts = file.split("/");
+    return parts[parts.length - 1] === "package.json" && (parts.length === 2 || (parts.length === 3 && parts[0] === "apps")) ? [parts.slice(0, -1).join("/")] : [];
+  }))].filter((folder) => isExpoApp(root, listed, folder));
+  const ofExpoApp = (folder: string): boolean => expoApps.some((app) => folder === (app ? `${app}/ios` : "ios"));
+  const choices: string[] = [...expoApps];
   const within = (folder: string, bundle: string): string => (folder ? `${folder}/${bundle}` : bundle);
   for (const [folder, entry] of folders) {
+    if (ofExpoApp(folder) || expoApps.includes(folder)) continue;
     const bundles = entry.workspaces.size ? entry.workspaces : entry.projects;
     if (bundles.size > 1) choices.push(...[...bundles].map((bundle) => within(folder, bundle)));
     else choices.push(folder);
   }
   // A Swift package at the top is a choice of its own when the top has no project.
-  if (packageAtTop && !folders.has("")) choices.push("");
-  if (choices.length === 1) return choices[0] || undefined;
+  if (packageAtTop && !folders.has("") && !expoApps.includes("")) choices.push("");
+  if (choices.length === 1) return { sub: choices[0] || undefined, expo: expoApps.includes(choices[0]!) };
   if (choices.length > 1) {
     const shown = choices.sort().map((choice) => choice || ".");
     throw new CloudPhoneError(`This project has ${shown.length} things to build (${shown.slice(0, 8).join(", ")}${shown.length > 8 ? ", …" : ""}). Pass --path to pick one, e.g. --path ${shown.find((choice) => choice !== ".") ?? shown[0]}.`, "bad_request");
   }
-  throw new CloudPhoneError(`No Xcode project, workspace or XcodeGen project.yml in ${root}, its folders, or apps/*. Pass --path <folder>: the folder inside the project with the .xcodeproj or .xcworkspace.`, "no_project");
+  throw new CloudPhoneError(`No Xcode project, workspace, XcodeGen project.yml or Expo app in ${root}, its folders, or apps/*. Pass --path <folder>: the folder inside the project with the .xcodeproj or .xcworkspace, or the Expo app's.`, "no_project");
 }
 
 /** The cache name of one project build (its workspace folder and the folder inside it), as the provider's build keeps it. */
@@ -390,20 +441,25 @@ async function packProjectFiles(root: string, project: ProjectFiles): Promise<Pa
 }
 
 /** A `.tar.gz` of those files, made with the system's tar (Windows 10+, macOS and Linux all ship one that reads `--null -T -`). */
-export async function packProject(root: string, requested?: string): Promise<Packed & { count: number; sub: string | undefined; metal: boolean; lockfiles: string[]; fingerprint: string }> {
+export async function packProject(root: string, requested?: string): Promise<Packed & { count: number; sub: string | undefined; expo: boolean; metal: boolean; lockfiles: string[]; fingerprint: string }> {
   const project = await projectFiles(root);
   const { files, stats } = project;
   if (!files.length) throw new CloudPhoneError("The project has no files to send.", "pack_failed");
   // Before packing: a project that can't build spends no upload and starts no phone.
-  const sub = cloudPhoneBuildFolder(files, requested, root);
+  const { sub, expo } = cloudPhoneBuildFolder(files, requested, root);
   const fingerprint = sourceFingerprint(files, stats);
   const packed = await packProjectFiles(root, project);
   // The project's own shaders (a Swift package's show only when it builds: `metalProjects` keeps those).
   const inside = sub ? `${sub.replace(/\\/g, "/").replace(/\/+$/, "").replace(/\/[^/]+\.(xcodeproj|xcworkspace)$/i, "")}/` : "";
   const metal = files.some((file) => file.startsWith(inside) && /\.metal$/i.test(file));
-  // Its dependency lockfiles: the build's dependency caches are saved again only when one changes.
-  const lockfiles = files.filter((file) => file.startsWith(inside) && (/(^|\/)Package\.resolved$/.test(file) || file === `${inside}Podfile.lock`)).slice(0, 20);
-  return { ...packed, count: files.length, sub, metal, lockfiles, fingerprint };
+  // Its dependency lockfiles: the build's dependency caches are saved again only when one changes. An Expo app's
+  // first: its packages' (its own, else the top's, as a workspace's app installs) and its `ios/Podfile.lock`.
+  const listed = new Set(files);
+  const expoLocks = expo
+    ? [...NODE_LOCKFILES.map((file) => `${inside}${file}`), ...(inside ? NODE_LOCKFILES : []), `${inside}ios/Podfile.lock`].filter((file) => listed.has(file))
+    : [];
+  const lockfiles = [...new Set([...expoLocks, ...files.filter((file) => file.startsWith(inside) && (/(^|\/)Package\.resolved$/.test(file) || file === `${inside}Podfile.lock`))])].slice(0, 20);
+  return { ...packed, count: files.length, sub, expo, metal, lockfiles, fingerprint };
 }
 
 /** Sent for a `.ipa` or a device build: the cloud iPhone runs Simulator builds. */
@@ -508,6 +564,36 @@ async function runsAsProgram(file: string): Promise<boolean> {
   } finally {
     await handle.close();
   }
+}
+
+/**
+ * What a `.app` is, by its contents alone: sha-256 over each entry's path in
+ * the bundle, kind, and bytes (a file's) or target (a symlink's), in path
+ * order. The same app (Expo Go of one SDK, say) has one digest on every
+ * machine and after any copy, so a registered build of it is found again
+ * (`registerApp`); a change to any file is a new app. Modes are left out: a
+ * Windows copy loses them, and what runs is decided by the bytes.
+ */
+export async function appDigest(appPath: string): Promise<string> {
+  const hash = createHash("sha256");
+  const walk = async (folder: string): Promise<void> => {
+    const items = (await fs.promises.readdir(path.join(appPath, folder), { withFileTypes: true }))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const item of items) {
+      const name = folder ? `${folder}/${item.name}` : item.name;
+      const full = path.join(appPath, ...name.split("/"));
+      if (item.isSymbolicLink()) hash.update(`l\0${name}\0${(await fs.promises.readlink(full)).replace(/\\/g, "/")}\0`);
+      else if (item.isDirectory()) {
+        hash.update(`d\0${name}\0`);
+        await walk(name);
+      } else if (item.isFile()) {
+        hash.update(`f\0${name}\0${(await fs.promises.stat(full)).size}\0`);
+        for await (const chunk of fs.createReadStream(full)) hash.update(chunk as Buffer);
+      }
+    }
+  };
+  await walk("");
+  return hash.digest("hex");
 }
 
 /**

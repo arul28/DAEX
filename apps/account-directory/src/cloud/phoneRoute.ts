@@ -28,6 +28,7 @@ import {
   CLOUD_PHONE_PROVIDER_DEVICES,
   CLOUD_PHONE_BUILD_GAP_MS,
   CLOUD_PHONE_BUILD_NEED_WORDS,
+  CLOUD_PHONE_PROVIDER_BUILD_LACKS,
   CLOUD_PHONE_PROVIDER_ABILITIES,
   cloudPhoneLacks,
   isCloudPhoneProvider,
@@ -335,21 +336,24 @@ async function startAlongRoute(
 /* ---- Build tools a provider's hosts lack (`cloud_phone_build_gaps`) ---- */
 
 /**
- * The providers found without any of `needs` in the last day: a start that
- * needs them goes elsewhere. `ownOnly` (a free plan, whose start can only be
+ * The providers found without any of `needs` in the last day, and those
+ * whose builds never meet one (`CLOUD_PHONE_PROVIDER_BUILD_LACKS`): a start
+ * that needs them goes elsewhere. `ownOnly` (a free plan, whose start can only be
  * refused, never moved): only the account's own reports, on its own phones'
  * rows, so another account's report can't block it; any account's report
  * only ever moves a paid plan's start to a provider that builds it.
  */
 export async function buildGaps(env: Pick<CloudEnv, "DB">, needs: readonly CloudPhoneBuildNeed[], now: number, ownOnly: string | null = null): Promise<Set<CloudPhoneProvider>> {
   if (!needs.length) return new Set();
+  // A need a provider's builds never meet (`expo` on an Xcode-only build) is a gap with no report to read.
+  const always = PROVIDER_ORDER.filter((provider) => needs.some((need) => CLOUD_PHONE_PROVIDER_BUILD_LACKS[provider].includes(need)));
   const listed = needs.map(() => "?").join(", ");
   const rows = ownOnly
     ? await env.DB.prepare(`select distinct coalesce(provider, 'nomac') as provider from cloud_phones where user_id = ? and build_gap_at > ? and build_gap in (${listed})`)
       .bind(ownOnly, now - CLOUD_PHONE_BUILD_GAP_MS, ...needs).all<{ provider: string }>()
     : await env.DB.prepare(`select provider from cloud_phone_build_gaps where seen_at > ? and need in (${listed})`)
       .bind(now - CLOUD_PHONE_BUILD_GAP_MS, ...needs).all<{ provider: string }>();
-  return new Set((rows.results ?? []).map((row) => row.provider).filter(isCloudPhoneProvider));
+  return new Set([...always, ...(rows.results ?? []).map((row) => row.provider).filter(isCloudPhoneProvider)]);
 }
 
 /**
@@ -359,6 +363,8 @@ export async function buildGaps(env: Pick<CloudEnv, "DB">, needs: readonly Cloud
  * for every account: its day starts again with each report.
  */
 export async function recordBuildGap(env: Pick<CloudEnv, "DB">, userId: string, phoneId: string, need: CloudPhoneBuildNeed, now: number): Promise<CloudPhoneProvider | null> {
+  // A need some provider never meets is known, never reported: a report could only keep the one that builds it away.
+  if (PROVIDER_ORDER.some((provider) => CLOUD_PHONE_PROVIDER_BUILD_LACKS[provider].includes(need))) return null;
   const row = await env.DB.prepare("select provider from cloud_phones where phone_id = ? and user_id = ? and created_at > ?")
     .bind(phoneId, userId, now - BUILD_REPORT_MS).first<{ provider: string | null }>();
   const provider = row ? (isCloudPhoneProvider(row.provider) ? row.provider : "nomac") : null;

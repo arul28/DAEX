@@ -133,9 +133,11 @@ export type CloudPhoneRunInput = {
   /** Env values for the app's launch: `KEY=VALUE`, several split by spaces, commas or lines. */
   env?: string;
   clean?: boolean;
-  /** Build tools the project needs (`metal`): a build before any phone goes only where a new phone would. */
+  /** Build tools the project needs (`metal`, `expo`): a build before any phone goes only where a new phone would. */
   builds?: readonly CloudPhoneBuildNeed[];
-  /** The project's lockfiles that go up (Package.resolved, Podfile.lock): its dependency caches are saved again only when one changes. */
+  /** `sub` is an Expo app: its packages are installed and its iOS project generated where it builds (`packProject`). */
+  expo?: boolean;
+  /** The project's lockfiles that go up (Package.resolved, Podfile.lock, the JS package managers'): its dependency caches are saved again only when one changes. */
   lockfiles?: string[];
   /** The project's own cache name, so two projects of one account never trade dependency folders. */
   cacheKey?: string;
@@ -172,7 +174,7 @@ export type CloudPhoneDriver = {
   /** Builds the packed project there and starts it: the app's first screen as text, or the build's errors. */
   run(phone: CloudPhoneHeld, input: CloudPhoneRunInput): Promise<CloudPhoneToolAnswer>;
   /** Installs a packed Simulator `.app` (the service launches it, `control` `launch`): the answer and the bundle id it names. */
-  install(phone: CloudPhoneHeld, input: { app: CloudPhonePacked }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
+  install(phone: CloudPhoneHeld, input: { app: CloudPhonePacked; digest?: string }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
   /**
    * Apps and the phone: launch, terminate, open_url, location, push,
    * appearance, … A launch's `args` are its launch arguments, one token each
@@ -196,6 +198,14 @@ export type CloudPhoneDriver = {
    * the build runs so its idle stop doesn't come first.
    */
   buildOnRunner?(account: string | null, input: CloudPhoneRunInput & { prebuilt?: boolean }, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds">;
+  /**
+   * A Simulator `.app` built elsewhere as a build with no runner, by its
+   * contents (`digest`, `appDigest`): the same app registered before is used
+   * again with no upload; a new one is packed (`pack`) and uploaded once.
+   * Null when that can't be done here (an older server, a refused upload):
+   * the caller hands the app back through `buildOnRunner` instead.
+   */
+  registerApp?(account: string | null, app: { digest: string; pack: () => Promise<CloudPhonePacked> }, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds" | null>;
   /** Installs a build `buildOnRunner` made (`seconds` null: one made earlier, used again; `prebuilt`: an app built elsewhere) and, unless `launch` is false, launches it with `env`: the answer and its bundle id. */
   installBuilt?(phone: CloudPhoneHeld, built: { version: string; seconds: number | null }, input: { env?: string; launch: boolean; prebuilt?: boolean }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
   /** A build's log by its job (`CloudPhoneBuilt.job`), for the account. */
