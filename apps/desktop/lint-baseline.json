@@ -337,7 +337,7 @@
       "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/expo/expoGoCache.ts": {
-      "ade-ui/no-cross-app-relative-import": 3
+      "ade-ui/no-cross-app-relative-import": 4
     },
     "apps/desktop/src/main/services/expo/expoNodeRuntime.ts": {
       "ade-ui/no-cross-app-relative-import": 2

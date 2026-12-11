@@ -345,6 +345,11 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
       recentLogs: () => [...logs],
       exited,
     };
+    // The child can exit while the last readiness request was in flight: never record a dead server.
+    if (state.exit || child.exitCode !== null || child.signalCode !== null) {
+      killGroupLeftovers(child);
+      throw new ExpoMetroError("Metro stopped right after it answered.", "exited", logs.slice(-40));
+    }
     running.set(key, { server, child });
     deps.logger?.info("expo.metro_ready", {
       key,

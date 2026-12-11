@@ -50,7 +50,8 @@ function managedRuntime(): ExpoNodeRuntime | null {
 
 async function pathRuntime(env: NodeJS.ProcessEnv, seen: string[]): Promise<ExpoNodeRuntime | null> {
   const binary = process.platform === "win32" ? "node.exe" : "node";
-  const dirs = (getPathEnvValue(env) ?? "").split(path.delimiter).filter(Boolean);
+  // Absolute, so the Node checked here is the one Metro runs from the project folder.
+  const dirs = (getPathEnvValue(env) ?? "").split(path.delimiter).filter(Boolean).map((dir) => path.resolve(dir));
   const tried = new Set<string>();
   for (const dir of dirs) {
     const candidate = path.join(dir, binary);

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { downloadToolTarball } from "../../../../../ade-cli/src/services/tools/download";
 import { extractArchive } from "../../../../../ade-cli/src/services/tools/extract";
+import { acquireToolLock } from "../../../../../ade-cli/src/services/tools/lock";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { BRAND } from "../../../shared/brand";
 import { compareTextNatural } from "../../../shared/formatting";
@@ -42,6 +43,7 @@ export const EXPO_GO_RELEASE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const VERSIONS_FETCH_TIMEOUT_MS = 10_000;
 const COMPLETE_SENTINEL = ".complete";
 const STAGING_DIR = ".staging";
+const LOCK_DIR = ".locks";
 const DOWNLOAD_HOSTS = [
   "github.com",
   "release-assets.githubusercontent.com",
@@ -310,6 +312,33 @@ async function downloadRelease(cacheDir: string, release: ExpoGoIosRelease, opti
   }
 }
 
+function releaseIsCompleteSync(cacheDir: string, release: ExpoGoIosRelease): boolean {
+  const versionDir = path.join(sdkDir(cacheDir, release.sdkMajor), release.clientVersion);
+  return fs.existsSync(path.join(versionDir, COMPLETE_SENTINEL)) && fs.existsSync(path.join(versionDir, appName(release.clientVersion), "Info.plist"));
+}
+
+/**
+ * {@link downloadRelease} under a cross-process lock per release, so two DAEX
+ * processes never remove or replace each other's copy. A process that waited
+ * and finds the release finished uses it without touching it.
+ */
+async function downloadReleaseLocked(cacheDir: string, release: ExpoGoIosRelease, options: ExpoGoCacheOptions): Promise<{ appPath: string; archivePath: string }> {
+  const lock = await acquireToolLock({
+    lockPath: path.join(cacheDir, LOCK_DIR, `ios-sdk-${release.sdkMajor}-${release.clientVersion}.lock`),
+    isSatisfied: () => releaseIsCompleteSync(cacheDir, release),
+  });
+  if (lock.kind === "satisfied") {
+    const done = await completeCachedApp(cacheDir, release);
+    if (done) return done;
+    throw new ExpoGoCacheError(`Another ${BRAND.NAME} process finished Expo Go, but it is not in the cache.`, "bad_archive");
+  }
+  try {
+    return (await completeCachedApp(cacheDir, release)) ?? (await downloadRelease(cacheDir, release, options));
+  } finally {
+    await lock.release();
+  }
+}
+
 async function ensure(sdkMajor: number | null, options: ExpoGoCacheOptions): Promise<ExpoGoIosApp> {
   const cacheDir = path.resolve(options.cacheDir ?? defaultExpoGoCacheDir());
   const now = options.now ?? Date.now;
@@ -355,7 +384,7 @@ async function ensure(sdkMajor: number | null, options: ExpoGoCacheOptions): Pro
   }
 
   const cached = await completeCachedApp(cacheDir, release);
-  const paths = cached ?? (await downloadRelease(cacheDir, release, options));
+  const paths = cached ?? (await downloadReleaseLocked(cacheDir, release, options));
   await fs.promises.mkdir(sdkDir(cacheDir, release.sdkMajor), { recursive: true });
   await writeJsonAtomic(path.join(sdkDir(cacheDir, release.sdkMajor), "latest.json"), {
     clientVersion: release.clientVersion,
