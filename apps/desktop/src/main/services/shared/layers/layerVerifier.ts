@@ -188,6 +188,31 @@ function constantTimeStringEqual(left: string, right: string): boolean {
   return a.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+/**
+ * Verifies a detached Ed25519 signature over EXACT raw bytes (never
+ * re-canonicalized) with the baked key selected by `keyId`. Used for signed
+ * envelopes other than `layer.json` (e.g. `layer-release.json`). Fails closed
+ * when no key is configured or `keyId` is unknown.
+ */
+export function verifyDetachedEd25519Signature(input: {
+  bytes: Buffer;
+  signatureBytes: Buffer;
+  keyId: string;
+  keySet: LayerPublicKeySet | null | undefined;
+}): { ok: true } | { ok: false; reason: "no_keys_configured" | "unknown_key_id" | "invalid_signature" } {
+  const keys = resolveConfiguredPublicKeys(input.keySet);
+  if (keys.size === 0) return { ok: false, reason: "no_keys_configured" };
+  const pubKey = keys.get(input.keyId);
+  if (!pubKey) return { ok: false, reason: "unknown_key_id" };
+  const rawSig = decodeSignatureBytes(input.signatureBytes);
+  if (!rawSig) return { ok: false, reason: "invalid_signature" };
+  try {
+    return crypto.verify(null, input.bytes, pubKey, rawSig) ? { ok: true } : { ok: false, reason: "invalid_signature" };
+  } catch {
+    return { ok: false, reason: "invalid_signature" };
+  }
+}
+
 function decodeSignatureBytes(signatureBytes: Buffer): Buffer | null {
   if (signatureBytes.length === ED25519_SIGNATURE_LENGTH) {
     return signatureBytes;
@@ -533,6 +558,24 @@ export function parseAndVerifyLayerManifest(input: VerifyLayerManifestInput): La
       ok: false,
       reason: "layer_not_newer_than_shell",
       detail: `Layer version ${manifest.version} is not newer than built-in shell ${input.runtimeEnv.shellVersion}.`,
+    };
+  }
+
+  // A shell that knows its own native/ABI hashes (built-in `shell-compat.json`)
+  // refuses any layer that does not pin both: an unpinned layer could run on a
+  // shell whose native addons or preload contract it was never built against.
+  if (input.runtimeEnv.requireShellCompatHashes && (!manifest.shellCompat.shellNativeHash || !manifest.shellCompat.abiHash)) {
+    const reason = manifest.shellCompat.shellNativeHash ? "abi_hash_mismatch" : "shell_native_hash_mismatch";
+    input.onEvent?.({
+      kind: "verification_failed",
+      component: manifest.component,
+      layerId: manifest.id,
+      reason,
+    });
+    return {
+      ok: false,
+      reason,
+      detail: "Layer manifest does not pin shellCompat.shellNativeHash and shellCompat.abiHash.",
     };
   }
 

@@ -141,7 +141,8 @@ import { computeRuntimeBuildHash, computeRuntimeBuildStamp } from "./services/ru
 import {
   resolveActiveBrainLayer,
   resolveLayersRootDir,
-  resolveLayerSigningConfig,
+  brainBootLayerRuntime,
+  resolveLayerRuntime,
 } from "../../desktop/src/main/services/shared/layers";
 import YAML from "yaml";
 import {
@@ -31012,14 +31013,16 @@ function isPackagedCliScriptPath(filePath: string | null): boolean {
 function resolveActiveBrainLayerHashForCli(cliFilePath: string | null): string | null {
   try {
     const packaged = isPackagedCliScriptPath(cliFilePath);
-    const signingConfig = resolveLayerSigningConfig({ isPackaged: packaged, env: process.env });
+    const layerRuntime = brainBootLayerRuntime() ?? resolveLayerRuntime({
+      isPackaged: packaged,
+      env: process.env,
+      shellVersion: BUNDLED_VERSION || VERSION,
+      resourcesDir: packaged && cliFilePath ? path.dirname(path.dirname(path.resolve(cliFilePath))) : null,
+    });
     const active = resolveActiveBrainLayer({
       layersRootDir: resolveLayersRootDir(resolveMachineAdeDir(process.env)),
-      keySet: signingConfig.keySet,
-      runtimeEnv: {
-        shellVersion: BUNDLED_VERSION || VERSION,
-        bakedFloor: signingConfig.bakedFloor,
-      },
+      keySet: layerRuntime.keySet,
+      runtimeEnv: layerRuntime.runtimeEnv,
     });
     return active?.layerId ?? null;
   } catch {

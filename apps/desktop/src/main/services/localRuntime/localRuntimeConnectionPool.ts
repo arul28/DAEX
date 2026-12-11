@@ -65,7 +65,7 @@ import {
 import {
   resolveActiveBrainLayer,
   resolveLayersRootDir,
-  resolveLayerSigningConfig,
+  resolveLayerRuntime,
 } from "../shared/layers";
 import { isLayerApplied, shellAppVersion } from "../updates/effectiveAppVersion";
 import { reportLayerTelemetryToSentry } from "../updates/layerTelemetry";
@@ -1050,15 +1050,17 @@ function resolveActiveBrainLayerIdentity(): { layerId: string; version: string }
   try {
     const isPackaged = Boolean(app?.isPackaged);
     const shellVersion = typeof app?.getVersion === "function" ? app.getVersion() : "0.0.0";
-    const signingConfig = resolveLayerSigningConfig({ isPackaged, env: process.env });
+    const layerRuntime = resolveLayerRuntime({
+      isPackaged,
+      env: process.env,
+      shellVersion,
+      resourcesDir: isPackaged && process.resourcesPath ? process.resourcesPath : null,
+    });
     const adeHome = resolveMachineAdeDir(process.env);
     const active = resolveActiveBrainLayer({
       layersRootDir: resolveLayersRootDir(adeHome),
-      keySet: signingConfig.keySet,
-      runtimeEnv: {
-        shellVersion,
-        bakedFloor: signingConfig.bakedFloor,
-      },
+      keySet: layerRuntime.keySet,
+      runtimeEnv: layerRuntime.runtimeEnv,
       onEvent: reportLayerTelemetryToSentry,
     });
     return active ? { layerId: active.layerId, version: active.version } : null;

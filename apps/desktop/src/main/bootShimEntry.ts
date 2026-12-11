@@ -2,9 +2,12 @@ import { app } from "electron";
 import path from "node:path";
 
 import {
+  desktopShellCompatCandidates,
+  readBuiltinShellCompat,
   resolveLayersRootDir,
   resolveLayerSigningConfig,
   runBootShim,
+  type BuiltinShellCompat,
   type DaexBootHandle,
 } from "./services/shared/layers";
 import { resolveDesktopBootAdeHome } from "./services/runtime/desktopBootHome";
@@ -39,6 +42,11 @@ export type DesktopBootHandle = DaexBootHandle & {
     onTelemetry?: (event: CrashRefereeTelemetryEvent) => void;
   }) => Promise<BeginBootDecision | null>;
   desktopCrashReferee?: DesktopCrashReferee | null;
+  /**
+   * The built-in `shell-compat.json` this shell booted with, or null when it is
+   * missing (dev and pre-Wave-3 builds): then every layer is refused.
+   */
+  builtinShellCompat?: BuiltinShellCompat | null;
 };
 
 function computeLockedNodeModulesPaths(appDir: string): string[] {
@@ -62,6 +70,12 @@ export function bootDesktop(options: {
     isPackaged: app.isPackaged,
     env: process.env,
   });
+  // The shell's native/ABI contract. Without it no layer can prove it was built
+  // for this shell, so layers are refused (null keys) and the built-in boots.
+  const builtinShellCompat = readBuiltinShellCompat({
+    candidatePaths: desktopShellCompatCandidates(options.appDir),
+    expectedShellVersion: shellVersion,
+  });
   const allowedNodeModulesPaths = computeLockedNodeModulesPaths(options.appDir);
   const layerExecPath = app.isPackaged && process.resourcesPath
     ? path.join(process.resourcesPath, "ade-cli", "layer-exec.cjs")
@@ -79,10 +93,13 @@ export function bootDesktop(options: {
   const result = runBootShim({
     component: "desktop",
     layersRootDir: resolveLayersRootDir(adeHome),
-    keySet: signingConfig.keySet,
+    keySet: builtinShellCompat ? signingConfig.keySet : null,
     runtimeEnv: {
       shellVersion,
       bakedFloor: signingConfig.bakedFloor,
+      shellNativeHash: builtinShellCompat?.shellNativeHash ?? null,
+      abiHash: builtinShellCompat?.abiHash ?? null,
+      requireShellCompatHashes: true,
     },
     defaultEntryRelPath: "main.cjs",
     allowedNodeModulesPaths,
@@ -125,6 +142,7 @@ export function bootDesktop(options: {
   if (result.relaunched) return;
 
   const desktopHandle = result.handle as DesktopBootHandle;
+  desktopHandle.builtinShellCompat = builtinShellCompat;
 
   // Ensure only genuine, non-cancelled quits before first window render mark
   // `cleanQuit` (a cancelled `before-quit` must never clear crash strikes!).

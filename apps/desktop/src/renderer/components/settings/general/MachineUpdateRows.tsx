@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { ArrowClockwise, ArrowRight, CircleNotch } from "@phosphor-icons/react";
 import type { ProjectMachine } from "../../../state/projectMachines";
 import { openExternalUrl } from "../../../lib/openExternal";
+import { relativeWhen } from "../../../lib/format";
 import { useAutoUpdateSnapshot } from "../../app/useAutoUpdateSnapshot";
 import { requestDownloadedUpdateInstall } from "../../app/autoUpdateInstallAction";
 import { updateRestartAction } from "../../app/updateRestartAction";
@@ -181,6 +182,12 @@ function MachineUpdateRow({
     } else if (snapshot.status === "downloading") {
       target = snapshot.version;
       action = <span className="kit-tag">Downloading</span>;
+    }
+    // One quiet line when a signed fast layer runs; no switch (zero setup).
+    const fastLayer = snapshot.activeFastLayer;
+    if (fastLayer && !status) {
+      const when = fastLayer.appliedAt ? relativeWhen(new Date(fastLayer.appliedAt).toISOString()) : null;
+      status = { ok: true, message: [fastLayer.version, "fast update", ...(when ? [when] : [])].join(" · ") };
     }
   } else if (machine.online && fact?.connected) {
     const connected = fact.connected;

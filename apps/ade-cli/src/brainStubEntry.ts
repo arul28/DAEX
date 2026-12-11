@@ -5,6 +5,8 @@ import path from "node:path";
 import { buildPackagedRuntimeNodeModulePaths } from "../../desktop/src/main/services/runtime/packagedNodePath";
 import { resolveMachineAdeDir } from "./services/projects/machineLayout";
 import {
+  brainShellCompatCandidates,
+  readBuiltinShellCompat,
   resolveActiveSkillsLayerRoot,
   resolveLayersRootDir,
   resolveLayerSigningConfig,
@@ -64,9 +66,19 @@ function runBrainStub(): void {
     isPackaged: packaged,
     env: process.env,
   });
+  // The shell's native/ABI contract. Missing (dev or pre-Wave-3 builds) means
+  // no layer can prove it fits this shell: refuse layers, run `cli-impl.cjs`.
+  const builtinShellCompat = readBuiltinShellCompat({
+    candidatePaths: brainShellCompatCandidates(stubDir),
+    expectedShellVersion: shellVersion,
+  });
+  const keySet = builtinShellCompat ? signingConfig.keySet : null;
   const runtimeEnv = {
     shellVersion,
     bakedFloor: signingConfig.bakedFloor,
+    shellNativeHash: builtinShellCompat?.shellNativeHash ?? null,
+    abiHash: builtinShellCompat?.abiHash ?? null,
+    requireShellCompatHashes: true,
   };
 
   // Set ADE_AGENT_SKILLS_DIRS in-process to active verified skills layer root
@@ -75,7 +87,7 @@ function runBrainStub(): void {
     try {
       const activeSkills = resolveActiveSkillsLayerRoot({
         layersRootDir,
-        keySet: signingConfig.keySet,
+        keySet,
         runtimeEnv,
       });
       if (activeSkills) {
@@ -88,7 +100,7 @@ function runBrainStub(): void {
 
   runEntry("brain", "cli.cjs", {
     layersRootDir,
-    keySet: signingConfig.keySet,
+    keySet,
     runtimeEnv,
     allowedNodeModulesPaths: resolveLockedNodeModules(stubDir, packaged),
     builtinPath: builtinCliPath,
@@ -103,6 +115,8 @@ function runBrainStub(): void {
         __daexBrainBoot?: {
           component: "brain";
           layerId: string | null;
+          shellVersion: string;
+          layerRuntime: { keySet: typeof keySet; runtimeEnv: typeof runtimeEnv; builtinShellCompat: typeof builtinShellCompat };
           layerExecPath: string;
           builtinWorkerDirs: readonly string[];
           layersRootDir: string;
@@ -113,6 +127,8 @@ function runBrainStub(): void {
       }).__daexBrainBoot = {
         component: "brain",
         layerId,
+        shellVersion,
+        layerRuntime: { keySet, runtimeEnv, builtinShellCompat },
         layerExecPath: path.join(stubDir, "layer-exec.cjs"),
         builtinWorkerDirs: [stubDir],
         layersRootDir,

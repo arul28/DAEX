@@ -38,6 +38,8 @@ export type UpdateImpactProbeDeps = {
   readContinueAfterRestart?: () => boolean;
   /** Number of unsaved Monaco editor buffers open in desktop windows on this machine. */
   getUnsavedEditorCount?: () => number;
+  /** True while voice dictation is recording in a desktop window. */
+  isVoiceDictationActive?: () => boolean;
 };
 
 export type UpdateImpactProbe = {
@@ -170,9 +172,16 @@ export function createUpdateImpactProbe(deps: UpdateImpactProbeDeps): UpdateImpa
           continueAfterRestart = undefined;
         }
       }
+      let voiceDictationActive = false;
+      try {
+        voiceDictationActive = deps.isVoiceDictationActive?.() === true;
+      } catch {
+        voiceDictationActive = false;
+      }
       return {
         ...impact,
         ...(unsavedEditors > 0 ? { unsavedEditors } : {}),
+        ...(voiceDictationActive ? { voiceDictationActive: true } : {}),
         ...(continueAfterRestart !== undefined ? { continueAfterRestart } : {}),
         connectedPhones,
       };

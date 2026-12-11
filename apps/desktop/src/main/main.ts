@@ -436,7 +436,12 @@ import { registerAppImageDesktopEntry } from "./services/native/appImageDesktopE
 import { runningAppImagePath } from "./services/native/runningAppImage";
 import { compareUpdateVersions } from "../shared/updateVersions";
 import { markAppImageDowngrade } from "./services/localRuntime/appImageRuntime";
-import { checkRuntimeServiceRemovable, installRuntimeService, uninstallRuntimeService } from "../../../ade-cli/src/serviceManager";
+import {
+  checkRuntimeServiceRemovable,
+  installRuntimeService,
+  kickstartRuntimeServiceImmediateAsync,
+  uninstallRuntimeService,
+} from "../../../ade-cli/src/serviceManager";
 import {
   deferToRunningWindowsInstall,
   startWindowsInstallProgress,
@@ -637,6 +642,12 @@ import { createQuitPrompt } from "./services/runtime/quitPrompt";
 import { createUpdateImpactProbe, settledWithin } from "./services/runtime/updateImpactProbe";
 import { registerBackgroundServiceControls } from "./services/runtime/backgroundServiceControls";
 import { clearBrainStopIntent, noteBrainStopIntent } from "./services/runtime/liveTurnProjects";
+import { createDesktopFastLayerHost } from "./services/updates/desktopFastLayerHost";
+import {
+  desktopShellCompatCandidates,
+  resolveLayerRuntime,
+  resolveLayersRootDir,
+} from "./services/shared/layers";
 import { createOpenProjectDataWatch } from "./services/runtime/openProjectDataWatch";
 import { createAutoDiagnosticsService } from "./services/diagnostics/autoDiagnosticsService";
 import { resolveAutoDiagnosticsStateFile } from "./services/diagnostics/autoDiagnosticsStore";
@@ -4792,7 +4803,75 @@ app.whenReady().then(async () => {
     return ctx.auth;
   };
   const crashRefereeForHooks = desktopCrashReferee;
+  // macOS fast signed-layer updates (Chapter 3 Wave 3): only packaged builds
+  // with a release feed; dev builds have no shell-compat.json and stay off.
+  const fastLayerHost = process.platform === "darwin" && hasUpdateFeed
+    ? createDesktopFastLayerHost({
+        logger: updateLogger,
+        platform: process.platform,
+        shellVersion: app.getVersion(),
+        effectiveVersion: () => autoUpdateService.getSnapshot().currentVersion || runningAppVersion,
+        bootHandle: bootHandle ?? null,
+        layersRootDir: bootHandle?.layersRootDir ?? resolveLayersRootDir(resolveMachineAdeDir()),
+        layerRuntime: resolveLayerRuntime({
+          isPackaged: app.isPackaged,
+          env: process.env,
+          shellVersion: app.getVersion(),
+          resourcesDir: process.resourcesPath ?? null,
+          candidatePaths: desktopShellCompatCandidates(app.getAppPath()),
+        }),
+        trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl,
+        productAnalyticsService,
+        brainIsLaunchdService: shouldRepairRuntimeServiceOnFallback,
+        prepareRelaunch: async ({ resumeChats }) => {
+          await saveWindowDraftsBeforeQuit(
+            [...adeWindows(), ...BrowserWindow.getAllWindows().filter(isQuickPromptWindow)],
+            (event, meta) => logMachineEvent("warn", event, meta),
+          );
+          try {
+            session.defaultSession.flushStorageData();
+          } catch (error) {
+            updateLogger.warn("autoUpdate.storage_flush_failed", {
+              phase: "fast_layer_relaunch",
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+          // Multi-window + SSH tabs come back after the relaunch (Wave 1).
+          persistUpdateWorkspace();
+          return resumeChats
+            ? (await updateImpactProbe.liveChats()).filter((chat) => chat.resumable !== false)
+            : [];
+        },
+        noteBrainUpdateStop: () => {
+          noteBrainStopIntent("accepted_update", {
+            runtimeDir: machineAdeLayout.runtimeDir,
+            socketPath: machineAdeLayout.socketPath,
+          });
+        },
+        stopOwnedBrain: () => localRuntimePool.stopOwnedRuntimeCooperatively(),
+        kickstartBrain: kickstartRuntimeServiceImmediateAsync,
+        reloadWindows: () => {
+          for (const win of adeWindows()) {
+            if (win.isDestroyed()) continue;
+            try {
+              win.webContents.reloadIgnoringCache();
+            } catch (error) {
+              updateLogger.warn("autoUpdate.fast_layer_reload_failed", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
+          }
+        },
+        relaunchApp: () => {
+          bootHandle?.reportCleanQuit();
+          updateLogger.flushSync?.();
+          app.relaunch();
+          app.exit(0);
+        },
+      })
+    : undefined;
   const autoUpdateService = createAutoUpdateService({
+    fastLayer: fastLayerHost,
     prepareWatchdogMs: process.platform === "win32" ? WINDOWS_PREPARE_WATCHDOG_MS : undefined,
     logger: updateLogger,
     currentVersion: runningAppVersion,
@@ -11267,6 +11346,7 @@ app.whenReady().then(async () => {
     listConnectedPhones: collectConnectedPhones,
     readContinueAfterRestart: () => resolveContinueAfterRestart(),
     getUnsavedEditorCount: getTotalDirtyBufferCount,
+    isVoiceDictationActive: hasActiveVoiceDictation,
   });
 
   const confirmNoRunningLaneDeleteForQuit = async (ownerWindow?: BrowserWindow | null): Promise<boolean> => {

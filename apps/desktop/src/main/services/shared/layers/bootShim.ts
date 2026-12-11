@@ -64,6 +64,13 @@ export type DaexBootHandle = {
   markHealthy: () => void;
   reportCleanQuit: () => void;
   getVerifiedReader: (layerName?: string) => VerifiedLayerReader | null;
+  /**
+   * Reader the `daex-ui://` protocol serves renderer assets from: a verified
+   * renderer-only layer swapped in at runtime, else the boot layer's reader.
+   */
+  getRendererReader: () => VerifiedLayerReader | null;
+  /** Swaps renderer assets to another verified layer reader (renderer-only fast update). */
+  setRendererReader: (reader: VerifiedLayerReader | null) => void;
   setRuntimeHooks: (hooks: BootRuntimeHooks) => void;
   getRuntimeHooks: () => BootRuntimeHooks;
   /** Attached by the Desktop boot-shim adapter (`bootShimEntry.ts`) for unified crash referee ownership. */
@@ -826,6 +833,7 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
     });
   };
 
+  let rendererReaderOverride: VerifiedLayerReader | null = null;
   const handle: DaexBootHandle = {
     component,
     layerId: activeLayerId,
@@ -902,6 +910,12 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
     getVerifiedReader(layerName?: string): VerifiedLayerReader | null {
       if (layerName && layerName !== component) return null;
       return verifiedReader;
+    },
+    getRendererReader(): VerifiedLayerReader | null {
+      return rendererReaderOverride ?? verifiedReader;
+    },
+    setRendererReader(reader: VerifiedLayerReader | null): void {
+      rendererReaderOverride = reader;
     },
     setRuntimeHooks(hooks: BootRuntimeHooks): void {
       runtimeHooks = { ...runtimeHooks, ...hooks };

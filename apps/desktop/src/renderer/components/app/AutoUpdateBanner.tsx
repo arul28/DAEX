@@ -12,6 +12,7 @@ import { updateRestartAction } from "./updateRestartAction";
 import { ReportIssueButton } from "./ReportIssueButton";
 import { BrainDownNotice } from "./BrainDownNotice";
 import { BRAND } from "../../../shared/brand";
+import { isFastLayerUpdate } from "./fastLayerPill";
 
 const AUTO_APPLY_TOAST_ID = "ade-auto-update-auto-apply";
 const APP_BANNER = { placement: "docked", priority: APP_BANNER_PRIORITY.app } as const;
@@ -124,6 +125,7 @@ export function AutoUpdateBanner() {
   // Drive the countdown toast off `autoApplyPending`. Re-render once a second so
   // the visible seconds tick down; the snapshot event clears it on apply/cancel.
   const pending = snapshot.autoApplyPending;
+  const updateKind = snapshot.updateKind;
   useEffect(() => {
     if (!pending) {
       dismissToast(AUTO_APPLY_TOAST_ID);
@@ -135,7 +137,9 @@ export function AutoUpdateBanner() {
       const secondsLeft = Math.max(0, Math.ceil((pending.deadlineAt - Date.now()) / 1000));
       showToast({
         id: AUTO_APPLY_TOAST_ID,
-        title: `${BRAND.NAME} will update in ${secondsLeft}s`,
+        title: updateKind === "layer_renderer_only"
+          ? `${BRAND.NAME} will reload to update in ${secondsLeft}s`
+          : `${BRAND.NAME} will update in ${secondsLeft}s`,
         tone: "info",
         durationMs: 0,
         actions: [{ label: "Cancel", onClick: handleCancelAutoApply }],
@@ -146,16 +150,19 @@ export function AutoUpdateBanner() {
     return () => {
       window.clearInterval(timer);
     };
-  }, [pending, handleCancelAutoApply]);
+  }, [pending, handleCancelAutoApply, updateKind]);
 
   // Tidy up the toast if this component unmounts mid-countdown.
   useEffect(() => () => dismissToast(AUTO_APPLY_TOAST_ID), []);
 
   const showBanner = Boolean(banner) && signature !== dismissedSignature;
+  // A fast layer never raises the top prompt: the quiet pill (Gear 2) and the
+  // True Idle countdown (Gear 1) carry it. Only full updates and failures do.
   const showReadyUpdatePrompt =
     snapshot.status === "ready"
     && Boolean(updateVersion)
     && !banner
+    && !isFastLayerUpdate(snapshot)
     && dismissedReadyVersion !== updateVersion;
 
   useAppBanner(
