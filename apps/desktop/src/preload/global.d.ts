@@ -5103,6 +5103,10 @@ declare global {
           args: FilesReadFileRangeArgs,
           pin: OpenProjectBinding,
         ) => Promise<FilesReadFileRangeResult>;
+        readHarnessArtifact?: (
+          args: import("../shared/harnessArtifactPaths").FilesReadHarnessArtifactArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<import("../shared/harnessArtifactPaths").HarnessArtifactContent>;
         gitBlame: (
           args: FilesGitBlameArgs,
           pin: OpenProjectBinding,

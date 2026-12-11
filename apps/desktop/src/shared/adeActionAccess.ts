@@ -574,7 +574,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   file: {
     read: [
       "blame", "listTree", "listTreeChildren", "listWorkspaces", "quickOpen", "readFile",
-      "readFileRange", "searchText",
+      "readFileRange", "readHarnessArtifact", "searchText",
     ],
     write: [
       "createDirectory", "createFile", "deletePath", "refreshGitDecorations", "rename",

@@ -12737,6 +12737,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       openExternalPath: async () => {
         throw new Error("External local files are not available in the browser mock.");
       },
+      readHarnessArtifact: async () => {
+        throw new Error("Harness artifact preview is not available in the browser mock.");
+      },
       readFile: async (args: any, _pin?: any) => {
         const workspaceId = String(args?.workspaceId ?? "");
         const relPath = String(args?.path ?? "");

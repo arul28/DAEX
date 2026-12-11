@@ -1,4 +1,5 @@
 import type { FileChangeEvent, FileContent, FilesReadFileRangeResult, FilesWorkspace } from "../../../shared/types";
+import type { HarnessArtifactContent } from "../../../shared/harnessArtifactPaths";
 import type { SupportedFileAction } from "../sync";
 import type { AdapterInfra, AdeNamespace } from "./types";
 import { stableCacheKey } from "./infra/cacheKey";
@@ -214,6 +215,10 @@ export function createFilesNamespace(infra: AdapterInfra): AdeNamespace<"files">
         totalSize: 0,
         eof: true,
       });
+    },
+    readHarnessArtifact: async (args: unknown, pin?: RuntimePinArg): Promise<HarnessArtifactContent> => {
+      guardPin("readHarnessArtifact", pin);
+      return await requestResult<HarnessArtifactContent>("readHarnessArtifact", args, undefined as never, { surfaceErrors: true });
     },
     gitBlame: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("gitBlame", pin);

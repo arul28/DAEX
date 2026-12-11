@@ -14,6 +14,7 @@ const ACTION_LABEL = {
   start: "Start",
   reconnect: "Reconnect",
   reinstall: "How to fix",
+  wake: "Wake",
 } as const;
 
 /** One line at the top of the pane, and the raw text folded behind `Details`. */
@@ -32,6 +33,17 @@ export function AppleDeviceStatusStrip({
   const actions: NoticeAction[] = [];
   if (action && onAction) {
     actions.push({ label: ACTION_LABEL[action], onClick: () => onAction(action) });
+  }
+  if (described.notice) {
+    return (
+      <DeviceNoticeStrip
+        tool="apple"
+        icon={<AppleLogo size={13} />}
+        sentence={described.sentence}
+        actions={actions}
+        onDismiss={onDismiss}
+      />
+    );
   }
   return (
     <DeviceErrorStrip

@@ -1008,6 +1008,7 @@ export const IPC = {
   filesOpenExternalPath: "ade.files.openExternalPath",
   filesReadFile: "ade.files.readFile",
   filesReadFileRange: "ade.files.readFileRange",
+  filesReadHarnessArtifact: "ade.files.readHarnessArtifact",
   filesGitBlame: "ade.files.gitBlame",
   filesWriteText: "ade.files.writeText",
   filesWatchChanges: "ade.files.watchChanges",
