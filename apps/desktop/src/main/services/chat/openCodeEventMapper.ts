@@ -143,7 +143,7 @@ export type OpenCodeTurnMapper = {
   readonly toolName: (callId: string) => string | null;
   /** The input a tool call was made with, once `session.tool.called` arrived. */
   readonly toolInput: (callId: string) => unknown;
-  /** A `question` form reached the person as a card this turn (`onOpenCodeFormCreated`). */
+  /** The chat's `question` form reached the person as a card (`onOpenCodeFormCreated`). */
   readonly noteQuestionFormShown: () => void;
 };
 
@@ -193,9 +193,15 @@ export function createOpenCodeTurnMapper(args: {
   let finalText = "";
   let servedModel: { providerID: string; modelID: string } | null = null;
   let lastStepError: OpenCodeStructuredError | null = null;
-  // A question card showed this turn, so a failed `question` call (a dismissed
-  // or interrupted question) needs no row of its own.
-  let questionFormShown = false;
+  // `question` calls waiting for their card, oldest first, and the calls whose
+  // card showed: a failed call whose card showed (dismissed, interrupted)
+  // needs no row of its own; one that failed before its card keeps its error.
+  const questionCallsAwaitingCard: string[] = [];
+  const questionCallsWithCard = new Set<string>();
+  const endQuestionCall = (callId: string): void => {
+    const waiting = questionCallsAwaitingCard.indexOf(callId);
+    if (waiting >= 0) questionCallsAwaitingCard.splice(waiting, 1);
+  };
   const emittedImageIds = new Set<string>();
 
   const activity = (kind: ActivityKind, detail: string): OpenCodeMappedEvent => ({
@@ -282,7 +288,10 @@ export function createOpenCodeTurnMapper(args: {
       case "session.tool.input.started": {
         const data = event.data;
         toolNames.set(data.id, data.name);
-        if (isOpenCodeQuestionTool(data.name)) return [];
+        if (isOpenCodeQuestionTool(data.name)) {
+          questionCallsAwaitingCard.push(data.id);
+          return [];
+        }
         const next = deps.activityForToolName(data.name);
         return [activity(next.activity, next.detail), toolCall(data.id)];
       }
@@ -306,7 +315,10 @@ export function createOpenCodeTurnMapper(args: {
         if (toolFinished.has(data.id)) return [];
         toolFinished.add(data.id);
         const tool = toolNames.get(data.id) ?? "tool";
-        if (isOpenCodeQuestionTool(tool)) return [];
+        if (isOpenCodeQuestionTool(tool)) {
+          endQuestionCall(data.id);
+          return [];
+        }
         const output = textFromContent(data.content);
         const sources = openCodeWebToolSourceRefs(tool, toolInputs.get(data.id), output, null);
         const images: OpenCodeMappedEvent[] = openCodeToolImageEvents({
@@ -339,7 +351,8 @@ export function createOpenCodeTurnMapper(args: {
         toolFinished.add(data.id);
         const tool = toolNames.get(data.id) ?? "tool";
         const question = isOpenCodeQuestionTool(tool);
-        if (question && questionFormShown) return [];
+        if (question) endQuestionCall(data.id);
+        if (question && questionCallsWithCard.has(data.id)) return [];
         const message = data.error?.message ?? "Tool failed";
         // The failed tool row is the whole report. A failed tool call does not
         // end the turn — the model reads the error and carries on — so a
@@ -458,7 +471,9 @@ export function createOpenCodeTurnMapper(args: {
     toolName: (callId) => toolNames.get(callId) ?? null,
     toolInput: (callId) => toolInputs.get(callId),
     noteQuestionFormShown: () => {
-      questionFormShown = true;
+      // A form follows its call, so it belongs to the oldest call still waiting.
+      const callId = questionCallsAwaitingCard.shift();
+      if (callId) questionCallsWithCard.add(callId);
     },
   };
 }

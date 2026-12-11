@@ -80277,6 +80277,8 @@ export function createAgentChatService(args: {
     let args = expandedArgs;
     const throwForScheduledWakeRefusal = (reason: string, retryable = false): void => {
       if (options?.releasingHeldSteer) throw new Error(reason);
+      // A card's hidden answer: its caller keeps the card open with the answer.
+      if (args.metadata?.pendingInputAnswer) throw new Error(reason);
       if (args.metadata?.scheduledWake || args.metadata?.hostContinuation?.reason === "cto_child_report") {
         if (retryable) throw new ScheduledWakeRetryableRefusalError(reason);
         throw new Error(reason);
@@ -80347,6 +80349,8 @@ export function createAgentChatService(args: {
       if (options?.routeActiveToSteer && canRouteActiveSendToSteer(managed)) {
         const blocked = launchRouteBlockReason(managed, args.metadata);
         if (blocked) {
+          // A card's hidden answer gets no failed row: its card stays open instead.
+          if (args.metadata?.pendingInputAnswer) throw new Error(blocked);
           emitLaunchRouteSteerFailure(managed, args, blocked);
           throwForScheduledWakeRefusal(blocked);
           return;
@@ -92304,6 +92308,7 @@ export function createAgentChatService(args: {
   ): Promise<void> => {
     const sessionId = managed.session.id;
     const persisted = readPersistedState(sessionId);
+    let settledLoadedWait = false;
     const pendingItems = new Map<string, string | null>();
     const rememberPendingItem = (itemId: string | null | undefined, turnId?: string | null): void => {
       const normalizedItemId = typeof itemId === "string" ? itemId.trim() : "";
@@ -92350,6 +92355,9 @@ export function createAgentChatService(args: {
       if (persisted?.awaitingInput === true) {
         rememberPendingItem(await latestPendingInputItemIdForSession(sessionId, managed));
       }
+      // A turn a restart closed while it waited on the person reported nothing
+      // (`done.waitedOnPerson`); settling it ends that wait, so the parent hears.
+      settledLoadedWait = managed.awaitingInputAtLoad === true;
       endLoadedWait(managed);
 
       if (runtime) {
@@ -92436,6 +92444,7 @@ export function createAgentChatService(args: {
     }
     markSessionIdleWithFreshCache(managed);
     persistChatState(managed);
+    if (settledLoadedWait) reportChildSpawnEnded(sessionId, "interrupted", "done");
   };
 
   const dismissPendingInputForSettlement = async (
@@ -92601,12 +92610,13 @@ export function createAgentChatService(args: {
           throw new Error(`That request is no longer active, and your answer could not be sent as a message: ${reason}`);
         }
         logger.info("agent_chat.pending_input_answer_rerouted", { sessionId, itemId, provider: managed.session.provider });
+        // The message is hidden, so the receipt carries every answer it sent
+        // (a text answer to a multi-question card included).
         emitPendingInputResolved(managed, {
           itemId,
           decision,
           turnId: request.turnId ?? null,
-          ...(answer?.answers ? { answers: answer.answers } : {}),
-          ...(answer?.responseText !== undefined ? { responseText: answer.responseText } : {}),
+          answers: Object.fromEntries(Object.entries(normalizedAnswers).map(([questionId, values]) => [questionId, [...values]])),
           questions: request.questions ?? [],
         });
         // No notice: to the person this is an answer like any other.
@@ -92631,8 +92641,11 @@ export function createAgentChatService(args: {
     // continues by itself, but here the restart held the chat's own continue
     // for this answer, so the answer continues it, once, as it does in a chat
     // that never stopped. A `cancel` stops a turn, and a plan has its own answers.
+    // The card the restored wait is on (an older card of the same turn is not).
+    const ownsLoadedWait = !managed.awaitingInputAtLoadItemId || managed.awaitingInputAtLoadItemId === itemId;
     if (
       managed.awaitingInputAtLoad === true
+      && ownsLoadedWait
       && resolvedAs === null
       && latestWork
       && request
@@ -92685,7 +92698,7 @@ export function createAgentChatService(args: {
     // A plan card a restart cut off (Claude keeps its plan waiter in memory
     // only). Its answer changes the chat's mode, so DAEX does not guess it
     // from a message: it says how to go on.
-    const waitedTurnCut = managed.awaitingInputAtLoad === true && resolvedAs === null && latestWork;
+    const waitedTurnCut = managed.awaitingInputAtLoad === true && ownsLoadedWait && resolvedAs === null && latestWork;
     const planCutByRestart = waitedTurnCut && request?.kind === "plan_approval";
     settleDeadPendingInput(
       managed,
