@@ -18589,35 +18589,42 @@ function readIosSimulatorElementQuery(args: string[]): JsonObject {
 }
 
 /**
- * `daex expo <verb>` is `daex apple <verb>` in Expo's words: `init` writes the
- * offline Expo starter, `preview` (`start`, `run`) opens the app on the
- * lane's simulator, `status` and `stop` manage its Metro.
+ * `daex expo <verb>` is `daex apple <subcommand>` in Expo's words: `init`
+ * writes the offline Expo starter, `preview` (also no verb, `start`, `run`)
+ * opens the app on the lane's simulator, `status` / `stop` manage its Metro,
+ * `skills` syncs Expo's agent skills. `cliMachineTargeting` reads the same
+ * table to decide which verbs run code on another machine.
  */
+const EXPO_VERBS_AS_APPLE: Readonly<Record<string, string>> = {
+  "": "expo",
+  preview: "expo",
+  start: "expo",
+  run: "expo",
+  open: "expo",
+  init: "scaffold",
+  create: "scaffold",
+  new: "scaffold",
+  status: "expo-status",
+  stop: "expo-stop",
+  skills: "expo-skills",
+};
+
+/** The `daex apple` subcommand an expo verb (`""` for none) runs, or null for an unknown verb. */
+export function expoVerbAsApple(verb: string): string | null {
+  return Object.hasOwn(EXPO_VERBS_AS_APPLE, verb) ? EXPO_VERBS_AS_APPLE[verb]! : null;
+}
+
+/** Flags of `daex expo` that take a value, so the value is never read as the verb. */
+const EXPO_EXTRA_VALUE_FLAGS = ["--template", "-t", "--dir", "--app-dir", "--bundle-id-prefix", "--bundle-prefix"];
+
 function expoArgsAsApple(args: string[]): string[] {
-  const index = args.findIndex((arg) => !arg.startsWith("-"));
-  const verb = index >= 0 ? args[index]! : "preview";
-  const rest = index >= 0 ? [...args.slice(0, index), ...args.slice(index + 1)] : [...args];
-  switch (verb) {
-    case "init":
-    case "create":
-    case "new":
-      return ["scaffold", ...(rest.includes("--template") || rest.includes("-t") ? [] : ["--template", "expo"]), ...rest];
-    case "preview":
-    case "start":
-    case "run":
-    case "open":
-      return ["expo", ...rest];
-    case "status":
-      return ["expo-status", ...rest];
-    case "stop":
-      return ["expo-stop", ...rest];
-    case "skills":
-      return ["expo-skills", ...rest];
-    case "help":
-      return ["help", "expo"];
-    default:
-      throw new CliUsageError(`Unknown expo command '${verb}'. Use init, preview, status, stop or skills (see 'daex expo help').`);
-  }
+  const rest = [...args];
+  const verb = firstStandalonePositional(rest, new Set([...VALUE_CARRIER_FLAGS, ...EXPO_EXTRA_VALUE_FLAGS]))?.toLowerCase() ?? "";
+  if (verb === "help") return ["help", "expo"];
+  const apple = expoVerbAsApple(verb);
+  if (!apple) throw new CliUsageError(`Unknown expo command '${verb}'. Use init, preview, status, stop or skills (see 'daex expo help').`);
+  const namesTemplate = rest.some((arg) => arg === "--template" || arg === "-t" || arg.startsWith("--template="));
+  return apple === "scaffold" && !namesTemplate ? ["scaffold", "--template", "expo", ...rest] : [apple, ...rest];
 }
 
 function buildIosSimulatorPlan(
@@ -18758,7 +18765,7 @@ function buildIosSimulatorPlan(
     };
   }
   if (sub === "expo-status") {
-    return iosAction("Expo Metro servers", "expoPreviewStatus", laneId ? { laneId } : {});
+    return iosAction("Expo Metro servers", "expoPreviewStatus");
   }
   if (sub === "expo-stop") {
     // A lane stops its own Metro; `--all` (or a shell outside any lane) stops every one.
@@ -18777,11 +18784,16 @@ function buildIosSimulatorPlan(
     const name = readValue(args, ["--name"]);
     const bundleIdPrefix = readValue(args, ["--bundle-id-prefix", "--bundle-prefix"]);
     const targetDir = requireValue(readValue(args, ["--dir", "--path"]) ?? firstPositional(args), "folder");
+    // Relative to where the command runs, as any shell path is. Inside the
+    // workspace it travels relative to its root, so on another machine
+    // (`--machine`) it lands in that machine's copy, not at this path.
+    const absoluteTarget = path.resolve(targetDir);
+    const workspaceRoot = proofCallerRoot().path;
+    const fromRoot = workspaceRoot ? path.relative(workspaceRoot, absoluteTarget) : null;
     return iosAction("Apple starter", "scaffoldStarter", {
       ...rootArgs(),
       template,
-      // Relative to where the command runs, as any shell path is.
-      targetDir: path.resolve(targetDir),
+      targetDir: fromRoot !== null && !fromRoot.startsWith("..") && !path.isAbsolute(fromRoot) ? fromRoot || "." : absoluteTarget,
       ...(name ? { name } : {}),
       ...(bundleIdPrefix ? { bundleIdPrefix } : {}),
     });

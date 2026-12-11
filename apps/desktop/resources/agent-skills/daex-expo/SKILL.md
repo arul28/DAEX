@@ -39,7 +39,8 @@ One call does all of this:
 1. It finds the app (the lane, else its one Expo app in a top folder, `apps/*` or `packages/*`).
 2. It caches Expo Go for the app's SDK once per machine.
 3. It installs Expo Go only when the device does not have that build.
-4. It starts Metro on DAEX's own Node 24, or reuses the Metro that runs.
+4. It starts Metro on Node 24 (DAEX's own, else a new enough Node on PATH),
+   or reuses the Metro that runs.
 5. It starts Expo Go on the project's `exp://` link (iOS asks nothing).
 
 The call returns in a few seconds, before the JS bundle is loaded. Wait for

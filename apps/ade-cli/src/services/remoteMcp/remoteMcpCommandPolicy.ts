@@ -53,7 +53,7 @@ const FULL_ACCESS_COMMANDS: ReadonlySet<string> = new Set([
   "action", "actions", "ade-browser", "cloud", "android", "app", "app-control", "apple", "apps", "archive", "archived", "artifact",
   "artifacts", "auth", "auto-update", "automation", "automations", "browser", "built-in-browser",
   "builtin-browser", "calendar", "chat", "chats", "computer", "computer-use", "config", "contacts", "cursor", "desk", "diff", "diffs",
-  "code", "codes", "device", "devices", "disk", "doctor", "drafts", "electron", "file", "files", "gh", "git", "github", "group", "groups", "harness", "harnesses",
+  "code", "codes", "device", "devices", "disk", "doctor", "drafts", "electron", "expo", "file", "files", "gh", "git", "github", "group", "groups", "harness", "harnesses",
   "health", "help", "history", "imessage", "init", "integration", "integrations", "ios", "ios-sim", "issue", "jira", "lane", "lanes", "linear", "link", "location",
   "mac-desk", "mac-desktop", "machine", "machines", "mail", "messages", "models", "new", "notes", "notify", "open", "operation",
   "operations", "password", "passwords", "pr", "project", "projects", "proof", "provider", "providers", "proxy", "prs", "pty", "quota",
@@ -77,6 +77,8 @@ const READ_ONLY_COMMANDS: ReadonlyMap<string, ReadonlySet<string> | true> = new 
   ["setting", new Set(["find", "search", "where", "list", "ls", "get"])],
   ["config", new Set(["find", "search", "where", "list", "ls", "get"])],
   ["auth", new Set(["status"])],
+  // The lane's Metro servers; `preview` drives the simulator and `init` writes files.
+  ["expo", new Set(["status"])],
   // Connected or not, and as whom; never a credential.
   // Saved logins: sites and usernames, never a value (codes and texts need full access).
   ["passwords", new Set(["list", "ls", "status"])],

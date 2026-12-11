@@ -40,17 +40,6 @@ import { cloneArgsFor, finishLeanClone, PARTIAL_CLONE_FILTER, syncSnapshotChecko
 
 type GithubService = ReturnType<typeof createGithubService>;
 
-const GITIGNORE_CONTENT = [
-  "node_modules/",
-  "dist/",
-  "build/",
-  ".DS_Store",
-  ".env",
-  ".env.*",
-  "*.log",
-  "",
-].join("\n");
-
 const REPO_LIST_CACHE_TTL_MS = 60_000;
 
 const CLONE_TIMEOUT_MESSAGE =
@@ -328,13 +317,9 @@ export function createProjectScaffoldService({
         }
       }
 
-      if (template === "blank") {
-        fs.writeFileSync(path.join(rootPath, "README.md"), `# ${name}\n`, "utf8");
-        fs.writeFileSync(path.join(rootPath, ".gitignore"), GITIGNORE_CONTENT, "utf8");
-      } else {
-        // Programmatic callers only (CLI, RPC); New Project in the app is always blank.
-        await scaffoldProjectTemplate({ targetDir: rootPath, projectName: name, template });
-      }
+      // New Project in the app is always blank; `expo` / `swiftui` come only
+      // from a programmatic caller (CLI, RPC) that names the template.
+      await scaffoldProjectTemplate({ targetDir: rootPath, projectName: name, template });
       initializeOrRepairAdeProject(rootPath, { logger, mode: "shared" });
       await warmLocalDatabase(rootPath, "project_scaffold.local_db_warm_failed");
 

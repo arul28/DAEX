@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { markExpected } from "../../../../shared/expectedError";
+import type { AppleScaffoldStarterArgs, AppleScaffoldStarterResult } from "../../../../shared/types/iosSimulator";
 import { expoTemplateFiles } from "./expoTemplate";
 import { markdownHeading, projectTemplateNames } from "./projectTemplateNames";
 import { swiftuiTemplateFiles } from "./swiftuiTemplate";
@@ -71,4 +73,43 @@ export async function scaffoldProjectTemplate(input: ScaffoldProjectTemplateInpu
     }
   }
   return { template: input.template, targetDir, names, written, skipped };
+}
+
+/** The starters an agent can ask for by name; `blank` is New Project's own and needs no command. */
+const AGENT_STARTERS = ["expo", "swiftui"] as const;
+
+/**
+ * `daex expo init` / `daex apple scaffold`: a starter written for an agent.
+ * A relative folder is under the lane's project (`resolveRoot`), an
+ * absolute one is used as it is. New Project in the app stays blank.
+ */
+export async function scaffoldStarterForAgent(
+  args: AppleScaffoldStarterArgs,
+  resolveRoot: (scope: { projectRoot?: string | null; laneId?: string | null }) => Promise<string>,
+): Promise<AppleScaffoldStarterResult> {
+  const template = AGENT_STARTERS.find((name) => name === args?.template?.trim().toLowerCase());
+  if (!template) {
+    throw markExpected(new Error(`Unknown starter ${JSON.stringify(args?.template ?? null)}. Use expo or swiftui.`), "user");
+  }
+  const requested = args.targetDir?.trim();
+  if (!requested) throw markExpected(new Error("A folder to write the starter into is required."), "user");
+  const targetDir = path.isAbsolute(requested)
+    ? path.resolve(requested)
+    : path.resolve(await resolveRoot({ projectRoot: args.projectRoot, laneId: args.laneId }), requested);
+  const startedAt = performance.now();
+  const result = await scaffoldProjectTemplate({
+    targetDir,
+    template,
+    projectName: args.name?.trim() || path.basename(targetDir),
+    ...(args.bundleIdPrefix?.trim() ? { bundleIdPrefix: args.bundleIdPrefix.trim() } : {}),
+  });
+  return {
+    template: result.template,
+    targetDir: result.targetDir,
+    displayName: result.names.displayName,
+    bundleIdentifier: result.names.bundleIdentifier,
+    written: result.written,
+    skipped: result.skipped,
+    elapsedMs: Math.round((performance.now() - startedAt) * 100) / 100,
+  };
 }

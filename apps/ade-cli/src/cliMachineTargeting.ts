@@ -51,6 +51,7 @@ import {
   connectMachineRuntimeDaemon,
   executePlan,
   firstPositional,
+  expoVerbAsApple,
   firstStandalonePositional,
   formatChatLaunch,
   firstArray,
@@ -86,12 +87,7 @@ import {
 
 /** `ade apple` verbs that build the app: with --machine and no --lane they sync the work copy first. */
 const APPLE_BUILD_VERBS: ReadonlySet<string> = new Set(["launch", "open", "install", "install-app", "test", "tests", "expo", "expo-preview"]);
-/**
- * `ade expo` verbs that run the app (no verb is `preview`). Metro runs on the
- * machine with the simulator, from this chat's synced copy there, so the app
- * opens on that Mac's loopback with no tunnel.
- */
-const EXPO_RUN_VERBS: ReadonlySet<string> = new Set(["", "preview", "start", "run", "open"]);
+
 /**
  * `ade android` verbs that can build the app: with --machine and no --lane
  * they take `--code`. Install and launch build only with --gradle or --apk
@@ -353,7 +349,9 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   // `--code synced|as-is|fresh` and `--no-code` (and their older spellings).
   const runsCode = (primary === "shell" && (subcommand === "start" || subcommand === "create"))
     || (primary === "apple" && APPLE_BUILD_VERBS.has(subcommand))
-    || (primary === "expo" && EXPO_RUN_VERBS.has(subcommand))
+    // `ade expo` verbs read as their `ade apple` subcommand: Metro runs on the
+    // machine with the simulator, from this chat's synced copy there.
+    || (primary === "expo" && APPLE_BUILD_VERBS.has(expoVerbAsApple(subcommand) ?? ""))
     || (primary === "android" && ANDROID_BUILD_VERBS.has(subcommand))
     || (primary === "app-control" && APP_CONTROL_LAUNCH_VERBS.has(subcommand));
   const typedFlags = flagNamesOutsideFreeText(parsed.command);

@@ -1,3 +1,4 @@
+import type { ProjectStarterTemplate } from "../projectStarterTemplate";
 import type { ComputerUseActionEffect } from "./agentObservation";
 
 export type IosSimulatorDevice = {
@@ -470,6 +471,11 @@ export type IosSimulatorLaunchArgs = {
    * it so a warm preview starts in seconds.
    */
   reuseInstalledBuild?: boolean | null;
+  /**
+   * The app's code comes from a dev server (Expo's Metro), not from the
+   * binary: a launch with `build: false` is then not a stale build.
+   */
+  codeFromDevServer?: boolean | null;
 };
 
 export type IosSimulatorCapabilities = {
@@ -576,11 +582,23 @@ export type AppleExpoPreviewResult = {
   };
   /** The link opened on the device; null for a debug build that loads from Metro by itself. */
   openedUrl: string | null;
-  /** iOS asked "Open in …?" and it was accepted; null when no link was opened. */
+  /** A dev client's link went through `simctl openurl` and iOS's "Open in …?" was accepted; null when no link went that way (Expo Go gets its link at launch). */
   openAlertAccepted: boolean | null;
   /** Why the route came out as it did, in plain words. */
   reasons: string[];
   timingsMs: Record<string, number>;
+};
+
+export type AppleExpoPreviewStatusArgs = {
+  /** Only this lane's Metro servers. Default: every one this service started. */
+  laneId?: string | null;
+};
+
+export type AppleExpoSkillsArgs = {
+  laneId?: string | null;
+  projectRoot?: string | null;
+  /** The Expo app's folder, as for `expoPreview`; the skills go to the project root. */
+  path?: string | null;
 };
 
 export type AppleExpoPreviewStopArgs = {
@@ -592,7 +610,7 @@ export type AppleExpoPreviewStopArgs = {
 };
 
 export type AppleScaffoldStarterArgs = {
-  /** `expo` (Expo SDK app, TypeScript) or `swiftui` (Xcode project). */
+  /** `expo` (Expo SDK app, TypeScript) or `swiftui` (Xcode project). Checked by the service: a wire value may be anything. */
   template: string;
   /** The folder to write into: absolute, or relative to the lane's project. Created when missing. */
   targetDir: string;
@@ -605,7 +623,7 @@ export type AppleScaffoldStarterArgs = {
 };
 
 export type AppleScaffoldStarterResult = {
-  template: string;
+  template: ProjectStarterTemplate;
   targetDir: string;
   displayName: string;
   bundleIdentifier: string;

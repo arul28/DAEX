@@ -67,7 +67,8 @@ import { PRODUCT_NAME_PATTERN } from "../../desktop/src/shared/brandNames";
 
 /** The kind a device command drives (any spelling of it), or null for any other command. */
 function deviceKindOfCommand(typed: string): DeviceKind | null {
-  const command = CLI_COMMAND_ALIASES[typed] ?? typed;
+  // `daex expo` drives the same simulator as `daex apple` (see expoArgsAsApple).
+  const command = typed === "expo" ? "apple" : CLI_COMMAND_ALIASES[typed] ?? typed;
   if (SCREEN_COMMAND_NAMES.has(command)) return "screen";
   return DEVICE_KINDS.find((kind) => DEVICE_KIND_COMMAND[kind] === command) ?? null;
 }

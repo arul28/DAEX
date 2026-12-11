@@ -331,6 +331,11 @@ function quotePowerShell(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
+/** The install command a lockfile asks for (`pnpm-lock.yaml` → `pnpm install`), or null for a file that is not a lockfile. */
+export function lockfileInstallCommand(lockfileName: string): string | null {
+  return LOCKFILE_RULES[lockfileName]?.installCommand ?? null;
+}
+
 /** One line for the machine's terminal: POSIX shells, or PowerShell on Windows. */
 export function buildDependencyUpdateCommand(
   folders: Array<Pick<LaneDependencyFolderStatus, "dir" | "installCommand">>,

@@ -1,29 +1,33 @@
 import fs from "node:fs";
 import path from "node:path";
-import { markExpected } from "../../../shared/expectedError";
+import { markExpected, type ExpectedErrorKind } from "../../../shared/expectedError";
 import type {
   AppleExpoPreviewArgs,
   AppleExpoPreviewResult,
   AppleExpoPreviewRoute,
   AppleExpoPreviewServer,
+  AppleExpoPreviewStatusArgs,
   AppleExpoPreviewStopArgs,
+  AppleExpoSkillsArgs,
+  IosSimulatorElementActionResult,
+  IosSimulatorFindElementArgs,
   IosSimulatorLaunchArgs,
   IosSimulatorLaunchResult,
   IosSimulatorOpenUrlArgs,
-  IosSimulatorElementActionResult,
-  IosSimulatorFindElementArgs,
   IosSimulatorWaitForElementArgs,
 } from "../../../shared/types/iosSimulator";
-import { getPathEnvValue, setPathEnvValue } from "../ai/cliExecutableResolver";
+import { KNOWN_LOCKFILE_NAMES } from "../lanes/depTreeManifest";
+import { lockfileInstallCommand } from "../lanes/laneDependencyStatus";
 import type { Logger } from "../logging/logger";
-import { ensureExpoGoIosApp, EXPO_GO_IOS_BUNDLE_ID, ExpoGoCacheError, type ExpoGoIosApp } from "./expoGoCache";
-import { createExpoMetroService, ExpoMetroError, resolveExpoCliScript, type ExpoMetroServer } from "./expoMetroService";
+import { ensureExpoGoIosApp, ExpoGoCacheError, type ExpoGoIosApp } from "./expoGoCache";
+import { createExpoMetroService, expoChildEnv, ExpoMetroError, resolveExpoCliScript } from "./expoMetroService";
 import { resolveExpoNodeRuntime, type ExpoNodeRuntime } from "./expoNodeRuntime";
-import { detectExpoProject, isGeneratedNativeDir, type ExpoProjectDetection } from "./expoProjectDetect";
+import { detectExpoProject, EXPO_DYNAMIC_CONFIG_FILES, isGeneratedNativeDir, type ExpoProjectDetection } from "./expoProjectDetect";
 import { syncExpoProjectSkills } from "./expoProjectSkills";
 
 /**
- * `daex apple expo`: an Expo app on the lane's simulator in one call.
+ * `daex expo preview` / `daex apple expo`: an Expo app on the lane's
+ * simulator in one call.
  *
  * Expo Go first. When the app runs in Expo Go (no native code beyond what
  * Expo Go ships), the cached Expo Go for the project's SDK goes on the
@@ -50,7 +54,7 @@ type RunCommand = (command: string, args: string[], options?: {
   logPath?: string;
 }) => Promise<{ stdout: string; stderr: string }>;
 
-export type ExpoPreviewDeps = {
+type ExpoPreviewDeps = {
   logger: Logger;
   /** The lane's build root: an explicit project root, else the lane's worktree. */
   resolveRoot: (scope: { projectRoot?: string | null; laneId?: string | null }) => Promise<string>;
@@ -62,14 +66,9 @@ export type ExpoPreviewDeps = {
   run: RunCommand;
   /** Where a compiled Expo build keeps its DerivedData. */
   derivedDataPath: (buildRoot: string) => string;
-  /** Test seams. */
-  ensureExpoGo?: typeof ensureExpoGoIosApp;
-  resolveNode?: () => Promise<ExpoNodeRuntime>;
-  metro?: ReturnType<typeof createExpoMetroService>;
-  syncSkills?: typeof syncExpoProjectSkills;
 };
 
-export type ExpoPreviewErrorCode =
+type ExpoPreviewErrorCode =
   | "not_expo"
   | "several_expo_apps"
   | "path_outside_root"
@@ -80,20 +79,43 @@ export type ExpoPreviewErrorCode =
   | "needs_cocoapods"
   | "build_failed";
 
-export class ExpoPreviewError extends Error {
+const ENVIRONMENT_CODES: ReadonlySet<ExpoPreviewErrorCode> = new Set(["install_failed", "needs_cocoapods", "build_failed"]);
+
+class ExpoPreviewError extends Error {
   constructor(message: string, readonly code: ExpoPreviewErrorCode) {
     super(`${code}: ${message}`);
     this.name = "ExpoPreviewError";
-    markExpected(this, code === "build_failed" || code === "install_failed" || code === "needs_cocoapods" ? "environment" : "user");
+    markExpected(this, ENVIRONMENT_CODES.has(code) ? "environment" : "user");
   }
 }
+
+const depsMissing = (appDir: string) =>
+  new ExpoPreviewError(`The app's dependencies are not installed. Run npm install in ${appDir} first, or pass --install.`, "deps_missing");
+
+/** Which failures of the Metro service and the Expo Go cache are the person's setup or network, not a DAEX bug. */
+const METRO_ERROR_KINDS: Record<ExpoMetroError["code"], ExpectedErrorKind> = {
+  not_expo: "user",
+  deps_missing: "user",
+  bad_port: "user",
+  node_unavailable: "environment",
+  exited: "environment",
+  timeout: "environment",
+};
+const EXPO_GO_ERROR_KINDS: Record<ExpoGoCacheError["code"], ExpectedErrorKind> = {
+  unknown_sdk: "user",
+  no_ios_client: "user",
+  offline_no_cache: "network",
+  bad_archive: "environment",
+  bad_response: "network",
+};
 
 /** Folders a monorepo keeps its apps in, looked at when the lane root is not itself an Expo app. */
 const MONOREPO_APP_PARENTS = ["apps", "packages"];
 const SKIPPED_DIRS = new Set(["node_modules", "ios", "android", "build", "dist"]);
 /**
- * How long to look for the alert. iOS stops asking on a device once "Open"
- * was accepted there, so on a warm device this wait is the whole cost.
+ * How long to look for a dev client's "Open in …?" alert. iOS stops asking
+ * on a device once "Open" was accepted there, so on a warm device this wait
+ * is the whole cost.
  */
 const OPEN_ALERT_WAIT_MS = 2_500;
 const OPEN_ALERT_GONE_MS = 2_500;
@@ -130,7 +152,7 @@ async function childDirs(dir: string): Promise<string[]> {
  * root, never outside it), else the root itself, else the one Expo app in a
  * top-level folder or in `apps/*` / `packages/*`.
  */
-export async function resolveExpoAppDir(root: string, requested?: string | null): Promise<string> {
+async function resolveExpoAppDir(root: string, requested?: string | null): Promise<string> {
   const base = path.resolve(root);
   if (requested?.trim()) {
     const dir = path.resolve(base, requested.trim());
@@ -158,37 +180,24 @@ export async function resolveExpoAppDir(root: string, requested?: string | null)
   throw new ExpoPreviewError(`No Expo app in ${base} (no package.json that depends on expo, here or in apps/* or packages/*).`, "not_expo");
 }
 
-type PackageManager = { command: string; args: string[] };
-
-/** The install command the project's lockfile asks for. npm when there is none. */
-function packageManagerFor(dir: string): PackageManager {
-  const has = (file: string) => fs.existsSync(path.join(dir, file));
-  if (has("pnpm-lock.yaml")) return { command: "pnpm", args: ["install"] };
-  if (has("yarn.lock")) return { command: "yarn", args: ["install"] };
-  if (has("bun.lock") || has("bun.lockb")) return { command: "bun", args: ["install"] };
-  return { command: "npm", args: ["install", "--no-audit", "--no-fund"] };
-}
-
-/** The workspace root a hoisted install runs from: the nearest folder up to `root` with a lockfile, else the app itself. */
-function installDirFor(appDir: string, root: string): string {
-  const lockfiles = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"];
-  let dir = appDir;
+/**
+ * Where and how to install the app's packages: the nearest folder from the
+ * app up to `root` with a JS lockfile, with that lockfile's command (a
+ * hoisted workspace installs from its top). npm in the app itself when no
+ * lockfile exists.
+ */
+function installPlanFor(appDir: string, root: string): { dir: string; command: string; args: string[] } {
   const stop = path.resolve(root);
-  for (;;) {
-    if (lockfiles.some((file) => fs.existsSync(path.join(dir, file)))) return dir;
-    if (dir === stop) break;
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
+  for (let dir = appDir; ; dir = path.dirname(dir)) {
+    const lockfile = KNOWN_LOCKFILE_NAMES.find((name) => fs.existsSync(path.join(dir, name)));
+    const command = lockfile ? lockfileInstallCommand(lockfile) : null;
+    if (command) {
+      const [program, ...args] = command.split(" ");
+      return { dir, command: program!, args };
+    }
+    if (dir === stop || path.dirname(dir) === dir) break;
   }
-  return appDir;
-}
-
-function nodeEnv(node: ExpoNodeRuntime, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, ...extra };
-  delete env.ELECTRON_RUN_AS_NODE;
-  setPathEnvValue(env, [node.binDir, getPathEnvValue(env)].filter(Boolean).join(path.delimiter));
-  return env;
+  return { dir: appDir, command: "npm", args: ["install"] };
 }
 
 function errorText(error: unknown): string {
@@ -198,8 +207,11 @@ function errorText(error: unknown): string {
   return tail && !message.includes(tail) ? `${message} (${tail})` : message;
 }
 
-function hasDynamicConfig(dir: string): boolean {
-  return ["app.config.ts", "app.config.js", "app.config.mjs", "app.config.cjs"].some((name) => fs.existsSync(path.join(dir, name)));
+/** CocoaPods' own up-to-date test: `Pods/Manifest.lock` is a copy of `Podfile.lock` made by the last `pod install`. */
+async function podsMatchLockfile(iosDir: string): Promise<boolean> {
+  const read = (file: string) => fs.promises.readFile(path.join(iosDir, file), "utf8").catch(() => null);
+  const [lock, manifest] = await Promise.all([read("Podfile.lock"), read(path.join("Pods", "Manifest.lock"))]);
+  return lock !== null && lock === manifest;
 }
 
 /** The `.xcworkspace` (CocoaPods) or else `.xcodeproj` in `ios/`. */
@@ -229,98 +241,70 @@ function pickScheme(listJson: string, containerPath: string): string | null {
   return schemes.find((scheme) => scheme === named) ?? schemes.find((scheme) => !scheme.startsWith("Pods") && !scheme.startsWith("React")) ?? null;
 }
 
-type MetroEntry = { laneId: string | null; projectDir: string };
-
 export function createExpoPreviewService(deps: ExpoPreviewDeps) {
-  const metro = deps.metro ?? createExpoMetroService({ logger: deps.logger });
-  const ensureExpoGo = deps.ensureExpoGo ?? ensureExpoGoIosApp;
-  const resolveNode = deps.resolveNode ?? (() => resolveExpoNodeRuntime());
-  const syncSkills = deps.syncSkills ?? syncExpoProjectSkills;
-  /** Which lane each running Metro belongs to, by Metro key. */
-  const entries = new Map<string, MetroEntry>();
+  const metro = createExpoMetroService({ logger: deps.logger });
+  /**
+   * Every Metro this service started or is starting, by Metro key. Recorded
+   * before the start, so a stop (or a lane's archive) that lands while Metro
+   * still starts finds it: `metro.stop` queues behind that start.
+   */
+  const metroLanes = new Map<string, { laneId: string | null; projectDir: string }>();
 
   const metroKey = (laneId: string | null, projectDir: string) => `expo:${laneId ?? "-"}:${projectDir}`;
+  const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
   async function installDependencies(appDir: string, root: string, node: ExpoNodeRuntime): Promise<string> {
-    const installDir = installDirFor(appDir, root);
-    const manager = packageManagerFor(installDir);
-    deps.logger.info("expo.preview_install", { installDir, command: manager.command });
+    const plan = installPlanFor(appDir, root);
+    deps.logger.info("expo.preview_install", { installDir: plan.dir, command: plan.command });
     try {
-      await deps.run(manager.command, manager.args, { cwd: installDir, env: nodeEnv(node), stallTimeoutMs: INSTALL_STALL_MS });
+      await deps.run(plan.command, plan.args, { cwd: plan.dir, env: expoChildEnv(node), stallTimeoutMs: INSTALL_STALL_MS });
     } catch (error) {
-      throw new ExpoPreviewError(`${manager.command} install in ${installDir} failed: ${errorText(error)}`, "install_failed");
+      throw new ExpoPreviewError(`${plan.command} install in ${plan.dir} failed: ${errorText(error)}`, "install_failed");
     }
-    return installDir;
+    return plan.dir;
   }
 
-  async function startMetro(laneId: string | null, appDir: string, port: number | null): Promise<{ server: ExpoMetroServer; reused: boolean }> {
-    const key = metroKey(laneId, appDir);
-    const before = metro.get(key);
-    try {
-      const server = await metro.start({
-        projectDir: appDir,
-        key,
-        ...(port ? { port } : {}),
-        env: LOOPBACK_HOST_ENV,
-        onLog: (line, stream) => {
-          if (stream === "stderr") deps.logger.debug("expo.metro_log", { key, line });
-        },
-      });
-      entries.set(key, { laneId, projectDir: appDir });
-      void server.exited.then(() => {
-        if (!metro.get(key)) entries.delete(key);
-      });
-      return { server, reused: Boolean(before && before.pid === server.pid) };
-    } catch (error) {
-      if (error instanceof ExpoMetroError && error.code === "deps_missing") {
-        throw new ExpoPreviewError(`The app's dependencies are not installed. Run npm install in ${appDir} first, or pass --install.`, "deps_missing");
-      }
-      throw error;
-    }
+  async function stopKeys(keys: string[]): Promise<void> {
+    await Promise.all(keys.map((key) => metro.stop(key)));
+    for (const key of keys) metroLanes.delete(key);
   }
 
   /**
    * Accepts iOS's "Open in “<app>”?" alert, which `simctl openurl` raises
-   * for a custom-scheme link (a dev client's) until it was accepted once. The tap goes to the point the first read
-   * found (a second lookup costs another accessibility snapshot). A tap
-   * while the alert still animates in is dropped, so the alert must then go
-   * away; only an alert still there after that wait gets a second tap, and
-   * never a tap on the app behind it.
+   * for a custom-scheme link (a dev client's) until it was accepted once on
+   * the device. The tap goes to the point the first read found (a second
+   * lookup costs another accessibility snapshot). A tap while the alert
+   * still animates in is dropped, so the alert must then go away; only an
+   * alert still there after that wait gets a second tap, never the app.
    */
   async function acceptOpenAlert(scope: { laneId: string | null; chatSessionId: string | null; deviceUdid: string }): Promise<boolean> {
     const query = { label: "Open", role: "button" };
     const started = Date.now();
     const step = (name: string) => deps.logger.debug("expo.preview_open_alert", { step: name, ms: Date.now() - started });
-    let found: IosSimulatorElementActionResult;
     try {
-      found = await deps.waitForElement({ ...scope, query, timeoutMs: OPEN_ALERT_WAIT_MS });
-    } catch {
-      step("not-shown");
+      let found = await deps.waitForElement({ ...scope, query, timeoutMs: OPEN_ALERT_WAIT_MS });
+      step(found.ok ? "shown" : "not-shown");
+      for (let attempt = 1; attempt <= OPEN_ALERT_ATTEMPTS; attempt += 1) {
+        const frame = found.match?.element.frame;
+        if (!found.ok || !frame) return attempt > 1;
+        await new Promise((resolve) => setTimeout(resolve, OPEN_ALERT_SETTLE_MS));
+        await deps.tap({ ...scope, x: frame.x + frame.width / 2, y: frame.y + frame.height / 2, noRecord: true });
+        const gone = await deps.waitForElement({ ...scope, query, state: "gone", timeoutMs: OPEN_ALERT_GONE_MS });
+        step(`tap-${attempt}:${gone.ok ? "gone" : "still-shown"}`);
+        if (gone.ok) return true;
+        found = await deps.findElement({ ...scope, query });
+      }
+      return !found.ok;
+    } catch (error) {
+      deps.logger.warn("expo.preview_open_alert_failed", { error: errorMessage(error) });
       return false;
     }
-    step(found.ok ? "shown" : "not-shown");
-    for (let attempt = 1; attempt <= OPEN_ALERT_ATTEMPTS; attempt += 1) {
-      const frame = found.match?.element.frame;
-      if (!found.ok || !frame) return false;
-      await new Promise((resolve) => setTimeout(resolve, OPEN_ALERT_SETTLE_MS));
-      try {
-        await deps.tap({ ...scope, x: frame.x + frame.width / 2, y: frame.y + frame.height / 2, noRecord: true });
-        step(`tapped-${attempt}`);
-        const gone = await deps.waitForElement({ ...scope, query, state: "gone", timeoutMs: OPEN_ALERT_GONE_MS }).catch(() => null);
-        step(`gone-${attempt}:${Boolean(gone?.ok)}`);
-        if (gone?.ok) return true;
-        found = await deps.findElement({ ...scope, query });
-      } catch (error) {
-        deps.logger.debug("expo.preview_open_alert_failed", { attempt, error: error instanceof Error ? error.message : String(error) });
-        return false;
-      }
-    }
-    return !found.ok;
   }
 
-  /** `expo prebuild` (when `ios/` is missing or generated), then xcodebuild into the lane's cache. Returns the `.app`. */
+  /** `expo prebuild` (when `ios/` is missing or generated), pods, then xcodebuild into the lane's cache. Returns the `.app`. */
   async function compileDevBuild(input: {
     appDir: string;
+    cliScript: string;
     detection: ExpoProjectDetection;
     node: ExpoNodeRuntime;
     port: number;
@@ -331,22 +315,21 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     // A committed `ios/` is the person's native project: build it as it is. A
     // missing or generated one is (re)made from app.json by prebuild.
     const committedIos = detection.hasIosDir && !(await isGeneratedNativeDir(appDir, "ios"));
-    if (!detection.hasIosDir && !detection.bundleIdentifier && !hasDynamicConfig(appDir)) {
+    const hasDynamicConfig = EXPO_DYNAMIC_CONFIG_FILES.some((name) => fs.existsSync(path.join(appDir, name)));
+    if (!detection.hasIosDir && !detection.bundleIdentifier && !hasDynamicConfig) {
       throw new ExpoPreviewError(
         `app.json has no expo.ios.bundleIdentifier, which a compiled build needs. Add one (for example "com.example.${path.basename(appDir).toLowerCase().replace(/[^a-z0-9]/gu, "")}") and run again.`,
         "needs_bundle_id",
       );
     }
-    const cliScript = resolveExpoCliScript(appDir);
-    if (!cliScript) throw new ExpoPreviewError(`Run npm install in ${appDir} first, or pass --install.`, "deps_missing");
     const logDir = path.dirname(input.derivedData);
     await fs.promises.mkdir(input.derivedData, { recursive: true });
     if (!committedIos) {
       try {
         // Pods are installed below, where a missing CocoaPods gets its own answer.
-        await deps.run(node.nodePath, [cliScript, "prebuild", "--platform", "ios", "--no-install"], {
+        await deps.run(node.nodePath, [input.cliScript, "prebuild", "--platform", "ios", "--no-install"], {
           cwd: appDir,
-          env: nodeEnv(node, { CI: "1", EXPO_NO_GIT_STATUS: "1" }),
+          env: expoChildEnv(node, { CI: "1", EXPO_NO_GIT_STATUS: "1" }),
           stallTimeoutMs: PREBUILD_STALL_MS,
           logPath: path.join(logDir, "expo-prebuild.log"),
         });
@@ -354,7 +337,10 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
         throw new ExpoPreviewError(`expo prebuild failed: ${errorText(error)}`, "build_failed");
       }
     }
-    if (fs.existsSync(path.join(iosDir, "Podfile")) && !fs.existsSync(path.join(iosDir, "Pods"))) {
+    // Pods follow the native dependencies: after a prebuild (it may add a
+    // module), and whenever `Pods/Manifest.lock` no longer matches `Podfile.lock`.
+    const podsCurrent = committedIos && (await podsMatchLockfile(iosDir));
+    if (fs.existsSync(path.join(iosDir, "Podfile")) && !podsCurrent) {
       const hasPod = await deps.run("pod", ["--version"], { cwd: iosDir, timeoutMs: 30_000 }).then(() => true, () => false);
       if (!hasPod) {
         throw new ExpoPreviewError(
@@ -365,7 +351,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
       try {
         await deps.run("pod", ["install"], {
           cwd: iosDir,
-          env: nodeEnv(node, { LANG: "en_US.UTF-8" }),
+          env: expoChildEnv(node, { LANG: "en_US.UTF-8" }),
           stallTimeoutMs: PREBUILD_STALL_MS,
           logPath: path.join(logDir, "expo-pod-install.log"),
         });
@@ -375,9 +361,15 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     }
     const container = findXcodeContainer(iosDir);
     if (!container) throw new ExpoPreviewError(`No Xcode project in ${iosDir} after prebuild.`, "build_failed");
-    const { stdout: listJson } = await deps.run("xcodebuild", ["-list", "-json", container.flag, container.path], { cwd: appDir, timeoutMs: 120_000 });
-    const scheme = pickScheme(listJson, container.path);
+    let scheme: string | null;
+    try {
+      const { stdout } = await deps.run("xcodebuild", ["-list", "-json", container.flag, container.path], { cwd: appDir, timeoutMs: 120_000 });
+      scheme = pickScheme(stdout, container.path);
+    } catch (error) {
+      throw new ExpoPreviewError(`xcodebuild -list failed for ${container.path}: ${errorText(error)}`, "build_failed");
+    }
     if (!scheme) throw new ExpoPreviewError(`No app scheme in ${container.path}.`, "build_failed");
+    const buildLog = path.join(logDir, "expo-xcodebuild.log");
     try {
       await deps.run(
         "xcodebuild",
@@ -386,13 +378,13 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
         {
           cwd: appDir,
           // The app loads its JS from this Metro port (React Native reads it at build time).
-          env: nodeEnv(node, { RCT_METRO_PORT: String(input.port) }),
+          env: expoChildEnv(node, { RCT_METRO_PORT: String(input.port) }),
           stallTimeoutMs: XCODEBUILD_STALL_MS,
-          logPath: path.join(logDir, "expo-xcodebuild.log"),
+          logPath: buildLog,
         },
       );
     } catch (error) {
-      throw new ExpoPreviewError(`xcodebuild failed for ${scheme}: ${errorText(error)} Full log: ${path.join(logDir, "expo-xcodebuild.log")}`, "build_failed");
+      throw new ExpoPreviewError(`xcodebuild failed for ${scheme}: ${errorText(error)} Full log: ${buildLog}`, "build_failed");
     }
     const productsDir = path.join(input.derivedData, "Build", "Products", "Debug-iphonesimulator");
     const apps = (await fs.promises.readdir(productsDir).catch(() => [] as string[])).filter((entry) => entry.endsWith(".app"));
@@ -413,34 +405,50 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     const chatSessionId = args.chatSessionId?.trim() || null;
     const root = await deps.resolveRoot({ projectRoot: args.projectRoot, laneId });
     const appDir = await resolveExpoAppDir(root, args.path);
-    const detection = await detectExpoProject(appDir);
+    let detection = await detectExpoProject(appDir);
     // Expo's own skills for the agents in this project, beside the preview; never in its way.
-    void syncSkills(root, { logger: deps.logger }).catch((error: unknown) => {
-      deps.logger.warn("expo.skills_sync_failed", { root, error: error instanceof Error ? error.message : String(error) });
+    void syncExpoProjectSkills(root, { logger: deps.logger }).catch((error: unknown) => {
+      deps.logger.warn("expo.skills_sync_failed", { root, error: errorMessage(error) });
     });
     const mode = args.mode ?? "auto";
-    const reasons = [...detection.reasons];
 
     let node: ExpoNodeRuntime | null = null;
-    const nodeRuntime = async () => (node ??= await resolveNode());
+    const nodeRuntime = async () => (node ??= await resolveExpoNodeRuntime());
     let installedIn: string | null = null;
-    if (!resolveExpoCliScript(appDir)) {
-      if (!args.install) {
-        throw new ExpoPreviewError(`The app's dependencies are not installed. Run npm install in ${appDir} first, or pass --install.`, "deps_missing");
-      }
-      since = Date.now();
+    if (!resolveExpoCliScript(appDir) && args.install) {
       installedIn = await installDependencies(appDir, root, await nodeRuntime());
       mark("install");
     }
+    const cliScript = resolveExpoCliScript(appDir);
+    if (!cliScript) throw depsMissing(appDir);
+    // The install can settle the SDK a version range left open.
+    if (installedIn) detection = await detectExpoProject(appDir);
 
+    const reasons = [...detection.reasons];
     let route: AppleExpoPreviewRoute = mode === "build" || (mode === "auto" && detection.likelyNeedsDevBuild) ? "dev-build" : "expo-go";
     // Fetched beside Metro's start, and only when this run will use it.
     const expoGoPending: Promise<ExpoGoIosApp | Error> | null = route === "expo-go"
-      ? ensureExpoGo(detection.sdkMajor, { logger: deps.logger }).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))))
+      ? ensureExpoGoIosApp(detection.sdkMajor, { logger: deps.logger }).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))))
       : null;
 
-    since = Date.now();
-    const { server, reused } = await startMetro(laneId, appDir, args.port ?? null);
+    const key = metroKey(laneId, appDir);
+    metroLanes.set(key, { laneId, projectDir: appDir });
+    let server: Awaited<ReturnType<typeof metro.start>>;
+    try {
+      server = await metro.start({
+        projectDir: appDir,
+        key,
+        ...(args.port ? { port: args.port } : {}),
+        env: LOOPBACK_HOST_ENV,
+        onLog: (line, stream) => {
+          if (stream === "stderr") deps.logger.debug("expo.metro_log", { key, line });
+        },
+      });
+    } catch (error) {
+      if (!metro.get(key)) metroLanes.delete(key);
+      if (error instanceof ExpoMetroError) markExpected(error, METRO_ERROR_KINDS[error.code]);
+      throw error;
+    }
     mark("metro");
     try {
       if (route === "expo-go" && !server.open.supportsExpoGo) {
@@ -457,6 +465,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
             "expo_go_unavailable",
           );
         }
+        if (fetched instanceof ExpoGoCacheError) throw markExpected(fetched, EXPO_GO_ERROR_KINDS[fetched.code]);
         if (fetched instanceof Error) throw fetched;
         expoGo = fetched;
       }
@@ -472,6 +481,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
       let appBundlePath: string;
       let launched: IosSimulatorLaunchResult;
       let openedUrl: string | null = null;
+      let openAlertAccepted: boolean | null = null;
       if (expoGo) {
         // Expo Go opens `--initialUrl` itself at launch: no `simctl openurl`,
         // so iOS never asks "Open in “Expo Go”?" and nothing has to tap it.
@@ -482,38 +492,39 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
           appBundlePath,
           build: false,
           reuseInstalledBuild: true,
+          codeFromDevServer: true,
           ...(openedUrl ? { arguments: ["--initialUrl", openedUrl] } : {}),
         });
+        mark("launch");
       } else {
         appBundlePath = await compileDevBuild({
           appDir,
+          cliScript,
           detection,
           node: await nodeRuntime(),
           port: server.port,
           derivedData: deps.derivedDataPath(root),
         });
         mark("build");
-        launched = await deps.launch({ ...launchScope, appBundlePath, build: false });
-      }
-      mark("launch");
-
-      // A dev client opens the project from Metro's link (and iOS asks first).
-      // A plain debug build loads from the Metro port it was built with.
-      let openAlertAccepted: boolean | null = null;
-      if (!expoGo && detection.hasExpoDevClient) {
-        openedUrl = ((await metro.readOpenInfo(server.port)) ?? server.open).url;
-        if (openedUrl) {
-          const scope = { laneId, chatSessionId, deviceUdid: launched.deviceUdid };
-          await deps.openUrl({ ...scope, url: openedUrl, noRecord: true });
-          openAlertAccepted = await acceptOpenAlert(scope);
-          mark("open");
+        launched = await deps.launch({ ...launchScope, appBundlePath, build: false, codeFromDevServer: true });
+        mark("launch");
+        // A dev client opens the project from Metro's link (iOS asks first). A
+        // plain debug build loads from the Metro port it was built with.
+        if (detection.hasExpoDevClient) {
+          openedUrl = ((await metro.readOpenInfo(server.port)) ?? server.open).url;
+          if (openedUrl) {
+            const scope = { laneId, chatSessionId, deviceUdid: launched.deviceUdid };
+            await deps.openUrl({ ...scope, url: openedUrl, noRecord: true });
+            openAlertAccepted = await acceptOpenAlert(scope);
+            mark("open");
+          }
         }
       }
       timingsMs.total = Date.now() - startedAt;
       const installSkippedSameBuild = launched.installSkippedSameBuild === true;
       deps.logger.info("expo.preview_ready", {
         route,
-        reused,
+        reused: server.reused,
         installSkippedSameBuild,
         openAlertAccepted,
         sdkMajor: detection.sdkMajor,
@@ -531,7 +542,14 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
         expoGoVersion: expoGo?.clientVersion ?? null,
         expoGoOffline: expoGo?.offline ?? false,
         dependenciesInstalledIn: installedIn,
-        metro: { port: server.port, pid: server.pid, url: server.localUrl, reused, nodeVersion: server.node.version, nodeSource: server.node.source },
+        metro: {
+          port: server.port,
+          pid: server.pid,
+          url: server.localUrl,
+          reused: server.reused,
+          nodeVersion: server.node.version,
+          nodeSource: server.node.source,
+        },
         openedUrl,
         openAlertAccepted,
         reasons,
@@ -539,44 +557,51 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
       };
     } catch (error) {
       // A Metro this call started has nothing to serve once the call failed.
-      if (!reused) await stopKeys([metroKey(laneId, appDir)]).catch(() => undefined);
+      if (!server.reused) {
+        await stopKeys([key]).catch((stopError: unknown) => {
+          deps.logger.warn("expo.metro_stop_failed", { key, error: errorMessage(stopError) });
+        });
+      }
       throw error;
     }
   }
 
-  function list(laneId?: string | null): AppleExpoPreviewServer[] {
+  /** Keys of this service's Metro servers (started or still starting), of one lane or all. */
+  const keysFor = (laneId?: string | null): string[] => {
     const wanted = laneId?.trim() || null;
-    return metro.list().flatMap((server) => {
-      const entry = entries.get(server.key);
-      if (!entry || (wanted && entry.laneId !== wanted)) return [];
-      return [{ laneId: entry.laneId, projectDir: entry.projectDir, port: server.port, pid: server.pid, url: server.localUrl, startedAt: server.startedAt }];
+    return [...metroLanes].filter(([, entry]) => !wanted || entry.laneId === wanted).map(([key]) => key);
+  };
+
+  /** The ready ones among `keys`. */
+  function serversFor(keys: string[]): AppleExpoPreviewServer[] {
+    return keys.flatMap((key) => {
+      const server = metro.get(key);
+      const entry = metroLanes.get(key);
+      if (!server || !entry) return [];
+      return [{ laneId: entry.laneId, projectDir: server.projectDir, port: server.port, pid: server.pid, url: server.localUrl, startedAt: server.startedAt }];
     });
   }
 
-  async function stopKeys(keys: string[]): Promise<void> {
-    await Promise.all(keys.map((key) => metro.stop(key)));
-    for (const key of keys) entries.delete(key);
-  }
-
   async function stop(args: AppleExpoPreviewStopArgs = {}): Promise<{ stopped: AppleExpoPreviewServer[] }> {
-    const servers = list(args.all ? null : args.laneId);
-    await stopKeys(servers.map((server) => metroKey(server.laneId, server.projectDir)));
-    return { stopped: servers };
+    const keys = keysFor(args.all ? null : args.laneId);
+    const stopped = serversFor(keys);
+    await stopKeys(keys);
+    return { stopped };
   }
 
   /** Expo's framework skills into the project's `.daex/skills/` (it must hold an Expo app). */
-  async function skills(args: { laneId?: string | null; projectRoot?: string | null; path?: string | null } = {}) {
+  async function skills(args: AppleExpoSkillsArgs = {}) {
     const root = await deps.resolveRoot({ projectRoot: args.projectRoot, laneId: args.laneId?.trim() || null });
     await resolveExpoAppDir(root, args.path);
-    return syncSkills(root, { logger: deps.logger });
+    return syncExpoProjectSkills(root, { logger: deps.logger });
   }
 
   return {
     preview,
     skills,
-    status: (args: { laneId?: string | null } = {}) => ({ servers: list(args.laneId) }),
+    status: (args: AppleExpoPreviewStatusArgs = {}) => ({ servers: serversFor(keysFor(args.laneId)) }),
     stop,
-    /** An archived or deleted lane's Metro goes with it. */
+    /** An archived or deleted lane (or a released work copy) takes its Metro with it. */
     stopForLane: async (laneId: string) => {
       await stop({ laneId });
     },

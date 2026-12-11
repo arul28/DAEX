@@ -170,12 +170,22 @@ export async function readExpoOpenInfo(port: number, platform: ExpoOpenPlatform 
   }
 }
 
-function childEnv(runtime: ExpoNodeRuntime, input: StartExpoMetroInput): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, ...(input.env ?? {}) };
+/**
+ * The environment of a child that runs on the Expo Node (the CLI, npm, pod,
+ * xcodebuild): this process's, without what an Electron parent carries,
+ * plus `extra`, with the runtime's folder first on PATH.
+ */
+export function expoChildEnv(runtime: ExpoNodeRuntime, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
   for (const name of STRIPPED_ENV) delete env[name];
+  Object.assign(env, extra);
   setPathEnvValue(env, [runtime.binDir, getPathEnvValue(env)].filter(Boolean).join(path.delimiter));
-  if (input.packagerProxyUrl) env.EXPO_PACKAGER_PROXY_URL = input.packagerProxyUrl;
   return env;
+}
+
+function childEnv(runtime: ExpoNodeRuntime, input: StartExpoMetroInput): NodeJS.ProcessEnv {
+  const extra = Object.fromEntries(Object.entries(input.env ?? {}).filter(([name]) => !STRIPPED_ENV.includes(name)));
+  return expoChildEnv(runtime, input.packagerProxyUrl ? { ...extra, EXPO_PACKAGER_PROXY_URL: input.packagerProxyUrl } : extra);
 }
 
 function waitForExit(child: ChildProcess, ms: number): Promise<boolean> {
@@ -392,7 +402,7 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
    * same key for the same folder and tunnel. A different folder or tunnel
    * replaces it.
    */
-  function start(input: StartExpoMetroInput): Promise<ExpoMetroServer> {
+  function start(input: StartExpoMetroInput): Promise<ExpoMetroServer & { reused: boolean }> {
     const key = input.key ?? path.resolve(input.projectDir);
     return serialized(key, async () => {
       const existing = running.get(key);
@@ -403,11 +413,11 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
           (input.port === undefined || input.port === existing.server.port);
         if (sameTarget && existing.child.exitCode === null && existing.child.signalCode === null) {
           const open = await readExpoOpenInfo(existing.server.port, input.platform ?? "ios", fetchImpl);
-          if (open) return { ...existing.server, open };
+          if (open) return { ...existing.server, open, reused: true };
         }
         await stopNow(key);
       }
-      return launch(key, input);
+      return { ...(await launch(key, input)), reused: false };
     });
   }
 
@@ -423,8 +433,9 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
     list: (): ExpoMetroServer[] => [...running.values()].map((entry) => entry.server),
     readOpenInfo: (port: number, platform: ExpoOpenPlatform = "ios") => readExpoOpenInfo(port, platform, fetchImpl),
     dispose: async (): Promise<void> => {
-      process.removeListener("exit", killAllOnExit);
+      // The exit-time kill stays until every stop is done: a quit meanwhile still ends Metro.
       await stopAll();
+      process.removeListener("exit", killAllOnExit);
     },
   };
 }

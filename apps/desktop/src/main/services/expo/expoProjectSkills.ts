@@ -20,11 +20,11 @@ import { readJsonOrNull } from "./expoProjectDetect";
  * folder the project already had under the same name is left alone.
  */
 
-export const EXPO_SKILLS_REPOSITORY = "https://github.com/expo/skills";
+const EXPO_SKILLS_REPOSITORY = "https://github.com/expo/skills";
 /** Bump to take newer skills; every project updates on its next sync. */
 export const EXPO_SKILLS_COMMIT = "6ec5639dbb9c75b2e5ee89ff7f0b2c1c0bae9f1f";
 /** The "Framework (open source)" group of the repository's `skills.sh.json`. */
-export const EXPO_FRAMEWORK_SKILLS = [
+const EXPO_FRAMEWORK_SKILLS = [
   "expo-overview",
   "expo-project-structure",
   "expo-router",
@@ -50,7 +50,13 @@ const GIT_FETCH_TIMEOUT_MS = 120_000;
 
 type Manifest = { commit: string; skills: string[]; source: string };
 
-export type ExpoProjectSkillsResult = {
+/**
+ * A name DAEX could have written: an Expo or EAS skill folder, never a
+ * separator, `..`, a drive, or a name a project's own skill would use.
+ */
+const isExpoSkillFolderName = (value: unknown): value is string => typeof value === "string" && /^(?:expo|eas)-[a-z0-9-]+$/u.test(value);
+
+type ExpoProjectSkillsResult = {
   skillsDir: string;
   commit: string;
   /** Skills written (or rewritten for a new commit) by this call. */
@@ -64,7 +70,7 @@ export type ExpoProjectSkillsResult = {
 };
 
 /** `<machine DAEX home>/cache/expo-skills`, beside Expo Go's cache. */
-export function defaultExpoSkillsCacheDir(env: NodeJS.ProcessEnv = process.env): string {
+function defaultExpoSkillsCacheDir(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(path.dirname(defaultExpoGoCacheDir(env)), "expo-skills");
 }
 
@@ -143,15 +149,30 @@ async function excludeFromGit(projectRoot: string, names: readonly string[]): Pr
  * only for a project that holds an Expo app. Idempotent: a project already
  * at the pinned commit is answered from its manifest without a download.
  */
-export async function syncExpoProjectSkills(
+export function syncExpoProjectSkills(
   projectRoot: string,
   options: { cacheDir?: string; logger?: Logger } = {},
 ): Promise<ExpoProjectSkillsResult> {
+  // One sync per project at a time: a second one started mid-copy would read
+  // the folders the first wrote, before its manifest names them, as the
+  // project's own, and skip them for good.
   const root = path.resolve(projectRoot);
+  const pending = syncsInFlight.get(root);
+  if (pending) return pending;
+  const started = syncProjectSkills(root, options).finally(() => syncsInFlight.delete(root));
+  syncsInFlight.set(root, started);
+  return started;
+}
+
+const syncsInFlight = new Map<string, Promise<ExpoProjectSkillsResult>>();
+
+async function syncProjectSkills(root: string, options: { cacheDir?: string; logger?: Logger }): Promise<ExpoProjectSkillsResult> {
   const skillsDir = path.join(root, ".daex", "skills");
   const manifestPath = path.join(skillsDir, MANIFEST_NAME);
   const manifest = await readJsonOrNull<Manifest>(manifestPath);
-  const managed = new Set(Array.isArray(manifest?.skills) ? manifest.skills : []);
+  // The manifest is a file in the project, which a repository can commit: only
+  // an Expo skill name may come from it, never a path or another skill's name.
+  const managed = new Set((Array.isArray(manifest?.skills) ? manifest.skills : []).filter(isExpoSkillFolderName));
 
   const ours = (name: string) => managed.has(name) || !fs.existsSync(path.join(skillsDir, name));
   const wanted = EXPO_FRAMEWORK_SKILLS.filter(ours);
@@ -173,11 +194,10 @@ export async function syncExpoProjectSkills(
       await fs.promises.cp(from, to, { recursive: true });
       written.push(name);
     }
-    // A skill the pinned commit no longer has goes too, but only one DAEX wrote.
+    // A skill DAEX wrote before and did not write now (the pinned commit or the
+    // list dropped it) goes; left on disk, it would read as the project's own.
     for (const name of managed) {
-      if (!written.includes(name) && !(EXPO_FRAMEWORK_SKILLS as readonly string[]).includes(name)) {
-        await fs.promises.rm(path.join(skillsDir, name), { recursive: true, force: true });
-      }
+      if (!written.includes(name)) await fs.promises.rm(path.join(skillsDir, name), { recursive: true, force: true });
     }
     await fs.promises.writeFile(
       manifestPath,
@@ -190,5 +210,5 @@ export async function syncExpoProjectSkills(
     return false;
   });
   options.logger?.info("expo.skills_synced", { root, installed: installed.length, skipped: skipped.length, alreadyCurrent: current });
-  return { skillsDir, commit: EXPO_SKILLS_COMMIT, installed, skipped: [...skipped], alreadyCurrent: current, gitExcluded };
+  return { skillsDir, commit: EXPO_SKILLS_COMMIT, installed, skipped, alreadyCurrent: current, gitExcluded };
 }

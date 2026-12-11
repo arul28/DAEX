@@ -1439,7 +1439,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     --expo-go | --build    Force a route. Default: Expo Go unless the app needs its own build.
     --install              Install dependencies first (the lockfile's package manager; npm when none).
     --port <n>             Metro's port. Default: the running Metro's, else a free one.
-    --device <udid>        The lane's device or an extra. Default: the lane's device.
+    --device <udid>        The lane's own device (an extra device is refused, as for launch).
     --open-drawer          Show the device to the user.
     --force                Take the simulator over from another chat.
 
