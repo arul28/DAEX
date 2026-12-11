@@ -22,6 +22,7 @@ export type SpawnedChatProviderProps = {
   runtimePin?: OpenProjectBinding | null;
   sessionProvider?: string | null;
   resolveSpawnedChatProvider?: (sessionId: string) => string | null;
+  resolveSpawnedChatTitle?: (sessionId: string) => string | null;
 };
 
 export type SubagentTimelineEvent =
@@ -63,12 +64,16 @@ function renderSubagentCard(
     ? () => options.onOpenChatInfo?.(event.agentKey)
     : undefined;
   const childLaneId = event.childMachineName ? null : options?.laneId ?? null;
+  const spawnedChatTitle = event.childSessionId
+    ? options?.resolveSpawnedChatTitle?.(event.childSessionId) ?? null
+    : null;
   if (event.type === "subagent_spawn_anchor") {
     return (
       <SubagentSpawnCard
         event={event}
         laneId={childLaneId}
         provider={subagentCardProvider(event.provider, event.childSessionId, event.agentType, options)}
+        spawnedChatTitle={spawnedChatTitle}
         onOpenTranscript={openTranscript}
         onStop={event.taskId && options?.onStopSubagent
           ? (taskId) => options.onStopSubagent?.(taskId)
@@ -81,6 +86,7 @@ function renderSubagentCard(
       event={event}
       laneId={childLaneId}
       provider={subagentCardProvider(event.provider, event.childSessionId, event.agentType, options)}
+      spawnedChatTitle={spawnedChatTitle}
       onViewTranscript={openTranscript}
     />
   );

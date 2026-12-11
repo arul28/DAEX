@@ -1074,8 +1074,7 @@ function SubagentRow({
   /** Whether this runtime can surface a full child transcript (drives the
    * drawer's "transcript not ready yet" vs "live details only" footer). */
   canViewFullTranscript: boolean;
-  /** Live title of the spawned child chat this row navigates to, when resolved.
-   * Non-null marks this as a spawned-chat row (navigates on click). */
+  /** Live title of the spawned child chat this row navigates to, when resolved. */
   spawnedChatTitle?: string | null;
   /** Provider resolved from the spawned child's own session record, when known. */
   childProvider?: string | null;
@@ -1212,6 +1211,7 @@ function SubagentRow({
       <button
         type="button"
         onClick={onClick}
+        aria-expanded={isSpawnedChat ? undefined : expanded}
         title={isSpawnedChat ? "Open the spawned chat" : (snapshot.description || "View subagent details")}
         data-selected={selected || undefined}
         className={cn(
@@ -1233,36 +1233,43 @@ function SubagentRow({
           emphasis
         />
 
-        <span
-          className={cn(
-            "min-w-0 flex-1 truncate font-sans text-[12.5px] leading-5",
-            isRunning && runningLabelTint,
-            isFailed && "text-rose-200/85",
-            isCompleted && "text-fg/55",
-            isStopped && "text-fg/45",
-            !isRunning && !isFailed && !isCompleted && !isStopped && "text-fg/75",
-          )}
-        >
-          {name}
-          {snapshot.background ? (
-            <span className="ml-1.5 rounded-sm bg-cyan-300/[0.1] px-1 py-px font-sans text-[10px] font-medium text-cyan-200/70">
-              Background
-            </span>
-          ) : null}
-          {snapshot.workflowName ? (
-            <span className="ml-1.5 font-sans text-[11px] tracking-[0.01em] text-amber-300/55">
-              {snapshot.workflowName}
-            </span>
-          ) : kindLabel ? (
-            <span className="ml-1.5 rounded-sm bg-fg/[0.05] px-1 py-px font-sans text-[10px] font-medium text-fg/40">
-              {sentenceCase(kindLabel)}
-            </span>
-          ) : null}
-          {modelAttribution && (compactModelLabel || modelAttribution.effortLabel) ? (
-            <span className="ml-1.5 font-sans text-[11px] tracking-[0.01em] text-fg/45">
-              {[compactModelLabel, modelAttribution.effortLabel].filter(Boolean).join(" · ")}
-              {modelAttribution.inherited ? (
-                <span className="text-fg/28"> · inherited</span>
+        <span className="flex min-w-0 flex-1 flex-col">
+          <span
+            className={cn(
+              "min-w-0 truncate font-sans text-[12.5px] leading-[1.35]",
+              isRunning && runningLabelTint,
+              isFailed && "text-rose-200/85",
+              isCompleted && "text-fg/55",
+              isStopped && "text-fg/45",
+              !isRunning && !isFailed && !isCompleted && !isStopped && "text-fg/75",
+            )}
+            title={name}
+          >
+            {name}
+          </span>
+          {(snapshot.background || snapshot.workflowName || kindLabel || (modelAttribution && (compactModelLabel || modelAttribution.effortLabel))) ? (
+            <span className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden font-sans text-[10.5px] leading-[1.3] text-fg/45">
+              {snapshot.background ? (
+                <span className="shrink-0 rounded-sm bg-cyan-300/[0.1] px-1 py-px font-sans text-[9.5px] font-medium text-cyan-200/75">
+                  Background
+                </span>
+              ) : null}
+              {snapshot.workflowName ? (
+                <span className="min-w-0 truncate tracking-[0.01em] text-amber-300/60">
+                  {snapshot.workflowName}
+                </span>
+              ) : kindLabel ? (
+                <span className="min-w-0 max-w-[120px] truncate rounded-sm bg-fg/[0.05] px-1 py-px font-sans text-[9.5px] font-medium text-fg/45">
+                  {sentenceCase(kindLabel)}
+                </span>
+              ) : null}
+              {modelAttribution && (compactModelLabel || modelAttribution.effortLabel) ? (
+                <span className="min-w-0 truncate tracking-[0.01em] text-fg/45">
+                  {[compactModelLabel, modelAttribution.effortLabel].filter(Boolean).join(" · ")}
+                  {modelAttribution.inherited ? (
+                    <span className="text-fg/28"> · inherited</span>
+                  ) : null}
+                </span>
               ) : null}
             </span>
           ) : null}
@@ -1296,7 +1303,7 @@ function SubagentRow({
                     : isRunning
                       ? (category === "background" ? "text-cyan-300/70" : "text-[color:var(--color-accent,#A78BFA)]/80")
                       : "text-fg/35",
-              isSpawnedChat && "transition-opacity group-hover:opacity-0",
+              isSpawnedChat && "transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0",
             )}
           >
             <span className="sr-only">{statusLabel} </span>
@@ -1305,7 +1312,7 @@ function SubagentRow({
           {isSpawnedChat ? (
             <span
               aria-hidden
-              className="col-start-1 row-start-1 inline-flex items-center gap-0.5 whitespace-nowrap text-fg/50 opacity-0 transition-opacity group-hover:opacity-100"
+              className="col-start-1 row-start-1 inline-flex items-center gap-0.5 whitespace-nowrap text-fg/50 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
             >
               open
               <CaretRight size={10} weight="bold" />

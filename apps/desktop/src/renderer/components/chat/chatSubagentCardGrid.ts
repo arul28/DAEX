@@ -16,7 +16,7 @@ import type {
 } from "./chatTranscriptRows";
 
 export const SUBAGENT_CARD_GRID_MAX_COLUMNS = 3;
-export const SUBAGENT_CARD_MIN_WIDTH_PX = 232;
+export const SUBAGENT_CARD_MIN_WIDTH_PX = 200;
 export const SUBAGENT_CARD_GRID_GAP_PX = 6;
 export const SUBAGENT_CARD_GRID_TRACKS = 6;
 
@@ -223,15 +223,29 @@ export function groupStoppedSubagentResultCards(
   return result ?? rows;
 }
 
+type SubagentCardOrGridRow = SubagentCardRow | (ChatTranscriptGroupedEnvelope & {
+  event: { type: "subagent_card_grid"; members: SubagentCardGridMember[]; memberKeys: string[] };
+});
+
 function isSubagentCardRow(row: ChatTranscriptGroupedEnvelope): row is SubagentCardRow {
   return row.event.type === "subagent_spawn_anchor" || row.event.type === "subagent_result_card";
 }
 
-function isInvisibleBetweenSubagentCards(row: ChatTranscriptGroupedEnvelope): boolean {
-  return isInlineCardSpawnNotice(row.event) || isHiddenUserMessage(row);
+function isSubagentCardOrGridRow(row: ChatTranscriptGroupedEnvelope): row is SubagentCardOrGridRow {
+  return isSubagentCardRow(row) || row.event.type === "subagent_card_grid";
 }
 
-/** Fold adjacent running/result cards into a grid row; preserve the input when nothing groups. */
+function isInvisibleBetweenSubagentCards(row: ChatTranscriptGroupedEnvelope): boolean {
+  return isInlineCardSpawnNotice(row.event)
+    || isHiddenUserMessage(row)
+    || transcriptEventDrawsNothing(row.event);
+}
+
+/**
+ * Fold adjacent running/result cards (and already-grouped grids that became
+ * adjacent after turn folds or non-drawing row filters) into one grid row;
+ * preserve the input when nothing groups.
+ */
 export function groupSubagentCardGrids(
   rows: ChatTranscriptGroupedEnvelope[],
   previousRows: readonly ChatTranscriptGroupedEnvelope[] = [],
@@ -242,7 +256,7 @@ export function groupSubagentCardGrids(
   while (index < rows.length) {
     const row = rows[index]!;
     const run = collectConsecutiveRun(rows, index, {
-      isMember: isSubagentCardRow,
+      isMember: isSubagentCardOrGridRow,
       isIgnorable: isInvisibleBetweenSubagentCards,
     });
     if (!run) {
@@ -251,11 +265,19 @@ export function groupSubagentCardGrids(
       continue;
     }
     if (!result) result = rows.slice(0, index);
-    const members: SubagentCardGridMember[] = run.members;
+    const members: SubagentCardGridMember[] = [];
+    for (const item of run.members) {
+      if (item.event.type === "subagent_card_grid") {
+        members.push(...item.event.members);
+      } else {
+        members.push(item as SubagentCardGridMember);
+      }
+    }
     result.push(...run.skipped);
     const timestamp = members[members.length - 1]!.timestamp;
     const memberKeys = members.map((member) => member.key);
-    const previous = previousByKey.get(row.key);
+    const key = members[0]!.key;
+    const previous = previousByKey.get(key);
     if (
       previous?.event.type === "subagent_card_grid"
       && previous.timestamp === timestamp
@@ -267,7 +289,7 @@ export function groupSubagentCardGrids(
       continue;
     }
     result.push({
-      key: row.key,
+      key,
       timestamp,
       event: { type: "subagent_card_grid", members, memberKeys },
     });

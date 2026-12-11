@@ -2043,6 +2043,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         pageActive={workContentActive}
         lanes={sortedLanes}
         sessions={work.visibleSessions}
+        allSessionsById={work.sessionsById}
         visibleSessions={work.visibleSessions}
         activeItemId={work.activeItemId}
         draftKind={work.draftKind}
@@ -2085,6 +2086,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       handleCreateGridFromSingle,
       handleRemoveSessionFromGrid,
       resolveSessionRuntimePin,
+      work.sessionsById,
       work.visibleSessions,
       work.activeItemId,
       work.draftKind,

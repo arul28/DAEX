@@ -389,6 +389,7 @@ export function SubagentSpawnCard({
   onOpenTranscript,
   laneId,
   provider,
+  spawnedChatTitle,
 }: {
   event: SubagentSpawnAnchorRenderEvent;
   onStop?: (taskId: string) => void;
@@ -398,6 +399,8 @@ export function SubagentSpawnCard({
   laneId?: string | null;
   /** Runtime that owns this agent; drives the quiet provider mark. */
   provider?: string | null;
+  /** Live title of the spawned child chat when resolved from the session roster. */
+  spawnedChatTitle?: string | null;
 }) {
   // A spawned chat has its own status on its machine; the spawn event alone
   // never closes for a chat that does not report back, so read the chat's.
@@ -409,9 +412,9 @@ export function SubagentSpawnCard({
   const elapsed = formatSubagentDurationMs(liveMs);
 
   const workflowName = event.workflowName?.trim() || null;
-  // A workflow card is named by the run's `meta.name`; the task description
-  // becomes its one line.
-  const name = workflowName ?? deriveSubagentCardName(event);
+  // A workflow card is named by the run's `meta.name`; a spawned chat prefers
+  // its live session title (or lane name) over the spawn-time placeholder.
+  const name = workflowName ?? (spawnedChatTitle?.trim() || deriveSubagentCardName(event));
   // Suppress activity text that just echoes the name (e.g. name
   // "Run affected suites" + status "running · Run affected suites · 27s").
   const rawActivity = event.statusLine?.trim() || event.lastToolName?.trim() || null;
@@ -517,12 +520,15 @@ export function SubagentResultCard({
   laneId,
   onViewTranscript,
   provider,
+  spawnedChatTitle,
 }: {
   event: SubagentResultCardRenderEvent;
   laneId?: string | null;
   onViewTranscript?: () => void;
   /** Runtime that owns this agent; drives the quiet provider mark. */
   provider?: string | null;
+  /** Live title of the spawned child chat when resolved from the session roster. */
+  spawnedChatTitle?: string | null;
 }) {
   const childStatus = useSpawnedChildPaneStatus(event.childSessionId);
   const status = spawnedChildCardStatus(event, childStatus);
@@ -532,7 +538,7 @@ export function SubagentResultCard({
   const isFailed = status === "failed";
   const duration = formatSubagentDurationMs(event.durationMs);
   const workflowName = event.workflowName?.trim() || null;
-  const name = workflowName ?? deriveSubagentCardName(event);
+  const name = workflowName ?? (spawnedChatTitle?.trim() || deriveSubagentCardName(event));
   // A stopped card's summary is usually just the stop sentence ("Interrupted",
   // "Stopped: the ADE brain restarted"), which the status word already says.
   // Reports are markdown; the one-line preview shows them as plain prose.
@@ -621,13 +627,13 @@ export function SubagentResultCard({
  */
 const SPAN_ONE_COLUMN = "col-span-6";
 const SPAN_AT_TWO_COLUMNS: Record<number, string> = {
-  3: "@min-[470px]:col-span-3",
-  6: "@min-[470px]:col-span-6",
+  3: "@min-[406px]:col-span-3",
+  6: "@min-[406px]:col-span-6",
 };
 const SPAN_AT_THREE_COLUMNS: Record<number, string> = {
-  2: "@min-[708px]:col-span-2",
-  3: "@min-[708px]:col-span-3",
-  6: "@min-[708px]:col-span-6",
+  2: "@min-[612px]:col-span-2",
+  3: "@min-[612px]:col-span-3",
+  6: "@min-[612px]:col-span-6",
 };
 
 /** The span classes for card `index` of `count` at every column count. */

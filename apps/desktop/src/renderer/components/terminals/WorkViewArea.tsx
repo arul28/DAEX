@@ -76,7 +76,8 @@ import {
   useCliInputMode,
 } from "./cliInputBoxState";
 import { useWorkSidebarTool } from "./useWorkSidebarTool";
-import { isChatToolType, primarySessionLabel, providerFromChatToolType, stripTerminalLabelControls, formatToolTypeLabel } from "../../lib/sessions";
+import { isChatToolType, isGenericSessionTitle, primarySessionLabel, providerFromChatToolType, stripTerminalLabelControls, formatToolTypeLabel } from "../../lib/sessions";
+import { sameMapContents, useStableIdentity } from "../../lib/stableIdentity";
 import { cn } from "../ui/cn";
 import {
   launchProfileForTerminalSession,
@@ -1295,6 +1296,7 @@ export function WorkViewArea({
   pageActive = true,
   lanes,
   sessions,
+  allSessionsById,
   visibleSessions,
   activeItemId,
   draftKind,
@@ -1337,6 +1339,8 @@ export function WorkViewArea({
   lanes: LaneSummary[];
   /** Open-session cross-machine union; active and grid lookups must use it. */
   sessions: TerminalSessionSummary[];
+  /** Unfiltered cross-machine session map so spawned-chat title lookups resolve chats not yet opened in the Work strip. */
+  allSessionsById?: ReadonlyMap<string, TerminalSessionSummary>;
   visibleSessions: TerminalSessionSummary[];
   activeItemId: string | null;
   draftKind: WorkDraftKind;
@@ -1408,10 +1412,28 @@ export function WorkViewArea({
     for (const session of sessions) map.set(session.id, session);
     return map;
   }, [sessions]);
-  const sessionTitleById = useMemo(
-    () => new Map(sessions.map((session) => [session.id, session.title] as const)),
-    [sessions],
-  );
+  const titleSource = allSessionsById ?? sessions;
+  const sessionTitleById = useStableIdentity(useMemo(() => {
+    const laneNameById = new Map<string, string>();
+    for (const lane of lanes) {
+      const name = lane.name?.trim();
+      if (name && lane.laneType !== "primary") laneNameById.set(lane.id, name);
+    }
+    const map = new Map<string, string>();
+    const iterable = Array.isArray(titleSource) ? titleSource : titleSource.values();
+    for (const session of iterable) {
+      const label = primarySessionLabel(session);
+      if (label && !isGenericSessionTitle(session, label)) {
+        map.set(session.id, label);
+      } else if (session.laneId && !resolveSessionRuntimePin?.(session)) {
+        // Only fall back to this machine's lane list for local sessions; foreign
+        // sessions can share a lane id with a different lane on this machine.
+        const laneName = laneNameById.get(session.laneId);
+        if (laneName) map.set(session.id, laneName);
+      }
+    }
+    return map;
+  }, [lanes, resolveSessionRuntimePin, titleSource]), sameMapContents);
 
   const showingDraft = activeItemId == null;
   const projectKey = useAppStore(selectActiveProjectStateKey);
