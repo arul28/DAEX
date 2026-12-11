@@ -973,6 +973,8 @@ describe("extra provider quota polls", () => {
         readText: async () => null,
       });
       expect(result.windows.map((window) => window.percentUsed)).toEqual([4, 8, 12]);
+      expect(result.accountEmail).toBe("ada@example.com");
+      expect(result.windows[0]?.accountId).toBe("opencode:ada@example.com");
       const [url, init] = fetchImpl.mock.calls[0] ?? [];
       expect(String(url)).toBe("https://opencode.ai/zen/go/v1/usage");
       expect(JSON.stringify(init?.headers)).toContain("Bearer sk-zen-active");

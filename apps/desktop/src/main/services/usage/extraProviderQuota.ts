@@ -1235,7 +1235,8 @@ export async function pollOpenCodeQuota(
     if (account.zenKey) {
       // Re-checked after the refresh: the CLI can switch the active login from
       // the console session to a pasted Zen key while this poll is running, and
-      // that key must read Zen's meters, not the console's.
+      // that key must read Zen's meters, not the console's. Its saved email
+      // names the row and keeps two Zen logins apart.
       const response = await fetchJson(resolved.fetchImpl, OPENCODE_USAGE_URL, {
         Authorization: `Bearer ${account.accessToken}`,
         Accept: "application/json",
@@ -1244,7 +1245,12 @@ export async function pollOpenCodeQuota(
         lastFailure = httpFailure("opencode", response);
         continue;
       }
-      return freshResult("opencode", parseOpenCodeGoUsage(response.body, resolved.nowMs), {}, "usage response had no windows");
+      return freshResult(
+        "opencode",
+        parseOpenCodeGoUsage(response.body, resolved.nowMs, account.email),
+        { email: account.email },
+        "usage response had no windows",
+      );
     }
     const response = await fetchJson(resolved.fetchImpl, OPENCODE_CONSOLE_GO_STATUS_URL, {
       Authorization: `Bearer ${account.accessToken}`,
