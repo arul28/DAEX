@@ -27,11 +27,13 @@ const RESERVED_SWIFT_MODULES = new Set([
   "WindowGroup",
 ]);
 
+const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
+
 /** ASCII letters and digits split into words, accents folded (`Café déjà` -> `Cafe deja`). */
 function asciiWords(value: string): string[] {
   return value
     .normalize("NFKD")
-    .replace(/[̀-ͯ]/g, "")
+    .replace(/[\u0300-\u036f]/g, "")
     .split(/[^A-Za-z0-9]+/)
     .filter(Boolean);
 }
@@ -39,7 +41,7 @@ function asciiWords(value: string): string[] {
 export function sanitizeDisplayName(projectName: string): string {
   const cleaned = projectName
     // C0/C1 control characters and the bidi overrides that can disguise a name.
-    .replace(/[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   return cleaned || "My App";
@@ -58,7 +60,8 @@ export function sanitizeSwiftModuleName(projectName: string): string {
   if (!name) return "MyApp";
   if (/^[0-9]/.test(name)) name = `App${name}`;
   if (name === "App") return "MyApp";
-  if (RESERVED_SWIFT_MODULES.has(name)) name = `${name}App`;
+  // The module name is also a folder name: Windows refuses its device names (`Con/`, `Com1/`) in any case.
+  if (RESERVED_SWIFT_MODULES.has(name) || WINDOWS_DEVICE_NAME.test(name)) name = `${name}App`;
   return name;
 }
 

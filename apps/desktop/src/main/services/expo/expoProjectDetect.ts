@@ -70,12 +70,15 @@ async function isDirectory(dir: string): Promise<boolean> {
   }
 }
 
-/** The SDK major an `expo` version or range pins (`~58.1.2`, `^57.0.0`, `58`, `>=58.0.0 <59`); null for tags, URLs and `*`. */
+/**
+ * The SDK major an `expo` version pins: an exact version or a `~` / `^` /
+ * `=` range on one major (`~58.1.2`, `^57.0.0`, `58`, `58.x`). Null for
+ * anything that spans or hides the major (`>=57.0.0 <59`, `*`, tags, URLs,
+ * `workspace:`), so the installed copy decides instead.
+ */
 export function expoSdkMajorFromRange(range: unknown): number | null {
   if (typeof range !== "string") return null;
-  const trimmed = range.trim();
-  if (/^(?:[a-z+]+:|\.{0,2}\/|github:|git\+)/i.test(trimmed)) return null;
-  const match = /^[\s~^>=v]*(\d+)(?:\.|$|\s)/.exec(trimmed);
+  const match = /^[~^=]?v?(\d+)(?:\.(?:\d+|[xX*])){0,2}(?:[-+][0-9A-Za-z.-]+)?$/.exec(range.trim());
   if (!match) return null;
   const major = Number(match[1]);
   return Number.isSafeInteger(major) && major > 0 ? major : null;
@@ -101,11 +104,13 @@ async function installedExpoMajor(projectDir: string): Promise<number | null> {
 
 type AppJson = { expo?: { ios?: { bundleIdentifier?: unknown } }; ios?: { bundleIdentifier?: unknown } };
 
-/** `ios.bundleIdentifier` from `app.json`, else a literal in `app.config.(ts|js|mjs|cjs)` read as text. */
+/**
+ * `ios.bundleIdentifier` as Expo resolves it. A dynamic `app.config.(ts|js|mjs|cjs)`
+ * runs after `app.json` and may override it, so it decides first: a literal
+ * in it, read as text, or null when only evaluating it would tell. `app.json`
+ * answers only when there is no dynamic config.
+ */
 async function readBundleIdentifier(projectDir: string, reasons: string[]): Promise<string | null> {
-  const appJson = await readJsonOrNull<AppJson>(path.join(projectDir, "app.json"));
-  const fromJson = appJson?.expo?.ios?.bundleIdentifier ?? appJson?.ios?.bundleIdentifier;
-  if (typeof fromJson === "string" && fromJson.trim()) return fromJson.trim();
   for (const name of ["app.config.ts", "app.config.js", "app.config.mjs", "app.config.cjs"]) {
     const source = await readText(path.join(projectDir, name));
     if (source === null) continue;
@@ -114,7 +119,9 @@ async function readBundleIdentifier(projectDir: string, reasons: string[]): Prom
     reasons.push(`${name} sets its config in code; the bundle identifier is only known once Expo evaluates it.`);
     return null;
   }
-  return null;
+  const appJson = await readJsonOrNull<AppJson>(path.join(projectDir, "app.json"));
+  const fromJson = appJson?.expo?.ios?.bundleIdentifier ?? appJson?.ios?.bundleIdentifier;
+  return typeof fromJson === "string" && fromJson.trim() ? fromJson.trim() : null;
 }
 
 /**

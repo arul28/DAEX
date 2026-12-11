@@ -4,6 +4,7 @@ import path from "node:path";
 import { resolvePinnedTool } from "../../../../../ade-cli/src/services/tools/pinnedTool";
 import { pinnedToolDownload } from "../../../../../ade-cli/src/services/tools/onDemand";
 import { BRAND } from "../../../shared/brand";
+import { getPathEnvValue } from "../ai/cliExecutableResolver";
 
 /**
  * The Node.js that runs a project's Expo CLI. Expo SDK 58 needs Node
@@ -49,7 +50,7 @@ function managedRuntime(): ExpoNodeRuntime | null {
 
 async function pathRuntime(env: NodeJS.ProcessEnv, seen: string[]): Promise<ExpoNodeRuntime | null> {
   const binary = process.platform === "win32" ? "node.exe" : "node";
-  const dirs = (env.PATH ?? env.Path ?? "").split(path.delimiter).filter(Boolean);
+  const dirs = (getPathEnvValue(env) ?? "").split(path.delimiter).filter(Boolean);
   const tried = new Set<string>();
   for (const dir of dirs) {
     const candidate = path.join(dir, binary);

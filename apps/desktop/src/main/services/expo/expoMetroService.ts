@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import type { Logger } from "../logging/logger";
+import { getPathEnvValue, setPathEnvValue } from "../ai/cliExecutableResolver";
 import { terminateProcessTreeAsync } from "../shared/processExecution";
 import { resolveExpoNodeRuntime, type ExpoNodeRuntime } from "./expoNodeRuntime";
 
@@ -105,6 +106,16 @@ export function getFreePort(): Promise<number> {
   });
 }
 
+/** Whether nothing listens on `port` right now (a bind on loopback succeeds). */
+function portIsFree(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.unref();
+    server.once("error", () => resolve(false));
+    server.listen(port, "127.0.0.1", () => server.close(() => resolve(true)));
+  });
+}
+
 /** The Expo CLI script the project would run (`node_modules/expo/bin/cli`), its own copy or a workspace's. */
 export function resolveExpoCliScript(projectDir: string): string | null {
   let dir = path.resolve(projectDir);
@@ -162,9 +173,7 @@ export async function readExpoOpenInfo(port: number, platform: ExpoOpenPlatform 
 function childEnv(runtime: ExpoNodeRuntime, input: StartExpoMetroInput): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, ...(input.env ?? {}) };
   for (const name of STRIPPED_ENV) delete env[name];
-  // Windows spells it `Path`; write back under the key the environment already uses.
-  const pathKey = Object.keys(env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
-  env[pathKey] = [runtime.binDir, env[pathKey]].filter(Boolean).join(path.delimiter);
+  setPathEnvValue(env, [runtime.binDir, getPathEnvValue(env)].filter(Boolean).join(path.delimiter));
   if (input.packagerProxyUrl) env.EXPO_PACKAGER_PROXY_URL = input.packagerProxyUrl;
   return env;
 }
@@ -224,9 +233,12 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
   const resolveNode = deps.resolveNode ?? (() => resolveExpoNodeRuntime());
   const fetchImpl = deps.fetchImpl ?? fetch;
 
+  /** Every CLI process from spawn until it exits, including ones still starting. */
+  const children = new Set<ChildProcess>();
+
   // A DAEX process that exits must not leave Metro holding its port.
   const killAllOnExit = () => {
-    for (const { child } of running.values()) signalTree(child, "SIGKILL");
+    for (const child of children) signalTree(child, "SIGKILL");
   };
   process.once("exit", killAllOnExit);
 
@@ -247,6 +259,10 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
     }
     const port = input.port ?? (await getFreePort());
     if (!Number.isInteger(port) || port <= 0 || port > 65535) throw new ExpoMetroError(`${port} is not a usable port.`, "bad_port");
+    // Another server on the port would answer /_expo/open for its own project before ours fails to bind.
+    if (input.port !== undefined && !(await portIsFree(port))) {
+      throw new ExpoMetroError(`Port ${port} is already in use (or not allowed here).`, "bad_port");
+    }
     const platform = input.platform ?? "ios";
     const packagerProxyUrl = input.packagerProxyUrl?.trim() || null;
 
@@ -259,6 +275,7 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
       detached: process.platform !== "win32",
       windowsHide: true,
     });
+    children.add(child);
     const logs: string[] = [];
     const take = (stream: "stdout" | "stderr") => {
       let partial = "";
@@ -286,6 +303,7 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
     const state: { exit: { code: number | null; signal: NodeJS.Signals | null } | null } = { exit: null };
     void exited.then((result) => {
       state.exit = result;
+      children.delete(child);
       const current = running.get(key);
       if (current?.child === child) running.delete(key);
       deps.logger?.info("expo.metro_exited", { key, port, pid: child.pid ?? null, code: result.code, signal: result.signal });
