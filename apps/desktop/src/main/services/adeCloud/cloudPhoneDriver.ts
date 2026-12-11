@@ -133,15 +133,26 @@ export type CloudPhoneRunInput = {
   /** Env values for the app's launch: `KEY=VALUE`, several split by spaces, commas or lines. */
   env?: string;
   clean?: boolean;
-  /** Build tools the project needs (`metal`): a build before any phone goes only where a new phone would. */
+  /** Build tools the project needs (`metal`, `expo`): a build before any phone goes only where a new phone would. */
   builds?: readonly CloudPhoneBuildNeed[];
-  /** The project's lockfiles that go up (Package.resolved, Podfile.lock): its dependency caches are saved again only when one changes. */
+  /** `sub` is an Expo app: its packages are installed and its iOS project generated where it builds (`packProject`). */
+  expo?: boolean;
+  /** The project's lockfiles that go up (Package.resolved, Podfile.lock, the JS package managers'): its dependency caches are saved again only when one changes. */
   lockfiles?: string[];
   /** The project's own cache name, so two projects of one account never trade dependency folders. */
   cacheKey?: string;
   /** An Xcode version to build with instead of the default (`27.1`). */
   xcode?: string;
 };
+
+/**
+ * A Simulator `.app` built elsewhere, to install: packed (`pack`) and named by
+ * its contents (`digest`, `appDigest`; null when it can't be read) only when a
+ * driver asks, each at most once. `packedDigest`: its contents read again
+ * right after packing, so an app rebuilt between the lookup and the pack is
+ * never registered under the digest it was looked up by.
+ */
+export type CloudPhoneApp = { pack: () => Promise<CloudPhonePacked>; digest: () => Promise<string | null>; packedDigest: () => Promise<string | null> };
 
 /** A build on build runners for the account, with no phone (`buildOnRunner`). `job` names it for its log. */
 export type CloudPhoneBuilt =
@@ -171,8 +182,8 @@ export type CloudPhoneDriver = {
   screenshot(phone: CloudPhoneHeld): Promise<{ bytes: Buffer; link: string }>;
   /** Builds the packed project there and starts it: the app's first screen as text, or the build's errors. */
   run(phone: CloudPhoneHeld, input: CloudPhoneRunInput): Promise<CloudPhoneToolAnswer>;
-  /** Installs a packed Simulator `.app` (the service launches it, `control` `launch`): the answer and the bundle id it names. */
-  install(phone: CloudPhoneHeld, input: { app: CloudPhonePacked }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
+  /** Installs a Simulator `.app` (the service launches it, `control` `launch`): the answer and the bundle id it names. */
+  install(phone: CloudPhoneHeld, input: { app: CloudPhoneApp }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
   /**
    * Apps and the phone: launch, terminate, open_url, location, push,
    * appearance, … A launch's `args` are its launch arguments, one token each
@@ -196,6 +207,14 @@ export type CloudPhoneDriver = {
    * the build runs so its idle stop doesn't come first.
    */
   buildOnRunner?(account: string | null, input: CloudPhoneRunInput & { prebuilt?: boolean }, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds">;
+  /**
+   * A Simulator `.app` built elsewhere as a build of the account's, before
+   * any phone (where `buildOnRunner` is): the same app registered before (by
+   * its `digest`) is used again with no upload, a new one goes up once, and
+   * where that can't be done (an older server) a runner hands it back.
+   * `nearlyDone` and `awake` as `buildOnRunner`'s.
+   */
+  buildApp?(account: string | null, app: CloudPhoneApp, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds">;
   /** Installs a build `buildOnRunner` made (`seconds` null: one made earlier, used again; `prebuilt`: an app built elsewhere) and, unless `launch` is false, launches it with `env`: the answer and its bundle id. */
   installBuilt?(phone: CloudPhoneHeld, built: { version: string; seconds: number | null }, input: { env?: string; launch: boolean; prebuilt?: boolean }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
   /** A build's log by its job (`CloudPhoneBuilt.job`), for the account. */

@@ -1,0 +1,362 @@
+/**
+ * The Revyl cloud iPhone's builds (`cloudPhoneRevylDriver.ts` drives the
+ * phone): a build belongs to the account, not to a phone, so these calls name
+ * none. A project goes up and builds on Revyl's Xcode runner; a Simulator
+ * `.app` built elsewhere is registered by its contents, or handed back
+ * through a runner where it can't be. Also the server's answer shapes both
+ * modules read (`Raw`, `refusalOf`).
+ */
+
+import fs from "node:fs";
+import { CLOUD_PHONE_PROVIDERS, CLOUD_PHONE_RUNNER_BUILD_MAX_SECONDS, withoutPhoneProviderNames, type CloudPhoneBuildNeed } from "../../../../../account-directory/src/cloud/contract";
+import {
+  CloudPhoneError,
+  sleep,
+  textAnswer,
+  type CloudPhoneApp,
+  type CloudPhoneBuildLog,
+  type CloudPhoneBuilt,
+  type CloudPhoneDriverContext,
+  type CloudPhoneHeld,
+  type CloudPhoneRunInput,
+} from "./cloudPhoneDriver";
+import { BRAND } from "../../../shared/brand";
+
+export type Raw = { status: number; type: string | null; body: Buffer };
+
+/** A call that installs, launches or hands back a large file waits this long. */
+export const SLOW_CALL_MS = 150_000;
+/** The device can still be connecting for a few seconds after the phone reads ready. */
+export const CONNECT_WAIT_MS = 20_000;
+/** Calls that only read, so a gateway error may be tried again. */
+export const SAFE_TO_REPEAT = new Set(["proxy.hierarchy", "proxy.screenshot", "proxy.health", "proxy.device_logs", "proxy.performance_metrics", "build.status", "build.logs", "build.app_version"]);
+/** The server's refusal of a new app past the account's daily uploads (`build.app_upload`). */
+const APP_UPLOAD_LIMIT = "app_upload_limit";
+/** While a build runs with a phone up, the phone is touched this often so its idle stop doesn't come first. */
+const BUILD_KEEP_AWAKE_MS = 60_000;
+/** A build is followed this long: the server's limit for it plus a wait for a runner. Read this often. */
+const BUILD_WAIT_MS = CLOUD_PHONE_RUNNER_BUILD_MAX_SECONDS * 1000 + 15 * 60_000;
+const BUILD_POLL_MS = 2_000;
+/**
+ * A build's log is read in pages this big (Revyl's largest), back from its
+ * tail. A failed build's answer reads at most `BUILD_LOG_PAGES` (its first
+ * compiler errors sit near the tail: about 900 lines from the end in a 24,000
+ * line build); `buildLog` reads the whole of it, up to `BUILD_LOG_ALL_PAGES`.
+ */
+const BUILD_LOG_PAGE = 1000;
+const BUILD_LOG_PAGES = 8;
+const BUILD_LOG_ALL_PAGES = 80;
+
+export const parseJson = (raw: Raw): Record<string, unknown> | null => {
+  try {
+    const parsed = JSON.parse(raw.body.toString("utf8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+};
+
+/** The server's or Revyl's words for a refusal, without Revyl's name. */
+export function refusalOf(raw: Raw): { code: string; message: string } {
+  const body = parseJson(raw);
+  const error = body?.error as { code?: unknown; message?: unknown } | undefined;
+  const detail = body?.detail;
+  const code = typeof error?.code === "string" ? error.code : typeof body?.code === "string" ? body.code : `http_${raw.status}`;
+  const message = typeof error?.message === "string" ? error.message
+    : typeof detail === "string" ? detail
+      : Array.isArray(detail) ? detail.map((item) => (item as { msg?: unknown })?.msg).filter((msg): msg is string => typeof msg === "string").join("; ")
+        : typeof body?.error === "string" ? body.error : "";
+  return { code, message: withoutPhoneProviderNames(message) };
+}
+
+/** A refusal from the server or Revyl, as the error a command answers with. */
+export function refusedError(raw: Raw): CloudPhoneError {
+  const { code, message } = refusalOf(raw);
+  return new CloudPhoneError(message || `The cloud iPhone answered ${raw.status}.`, code);
+}
+
+/**
+ * The account's builds. `touch`: one cheap call to a phone that is up, made
+ * every minute while a build runs beside it.
+ */
+export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: CloudPhoneHeld) => Promise<unknown>) {
+  /**
+   * Work that runs with a phone up but makes no call to it (a build): the
+   * phone is touched every minute meanwhile, so its idle stop doesn't come
+   * first and the build isn't installed on a fresh phone by building again.
+   */
+  async function whileAwake<T>(phone: CloudPhoneHeld, work: () => Promise<T>): Promise<T> {
+    const awake = setInterval(() => {
+      void touch(phone).catch((error: unknown) => {
+        ctx.logger?.warn?.("cloud_phone.build_keep_awake_failed", { error: error instanceof Error ? error.message : String(error) });
+      });
+    }, BUILD_KEEP_AWAKE_MS);
+    try {
+      return await work();
+    } finally {
+      clearInterval(awake);
+    }
+  }
+
+  /**
+   * One build call for the account, with or without a phone up: a build
+   * belongs to the account, so it names no phone. Checked against the account
+   * the command began under before every dispatch; a read is tried again on a
+   * gateway error.
+   */
+  async function accountCall(account: string | null, action: string, body: Record<string, unknown>, options: { query?: Record<string, string>; timeoutMs?: number; builds?: readonly CloudPhoneBuildNeed[] } = {}): Promise<Raw> {
+    const by = Date.now() + CONNECT_WAIT_MS;
+    for (;;) {
+      const client = await ctx.client();
+      if (!client.phoneCall) throw new CloudPhoneError(`Update ${BRAND.NAME} to drive this cloud iPhone.`, "no_account");
+      if ((client.account ?? null) !== account) throw new CloudPhoneError(`The ${BRAND.NAME} account changed while the cloud iPhone was in use. Try again.`, "no_account");
+      const raw = await client.phoneCall({
+        action,
+        body,
+        ...(options.query ? { query: options.query } : {}),
+        ...(options.builds?.length ? { builds: [...options.builds] } : {}),
+        providers: CLOUD_PHONE_PROVIDERS,
+      }, { timeoutMs: options.timeoutMs });
+      if (SAFE_TO_REPEAT.has(action) && (raw.status === 502 || raw.status === 503) && Date.now() < by) {
+        await sleep(1_000);
+        continue;
+      }
+      return raw;
+    }
+  }
+
+  async function accountJson(account: string | null, action: string, body: Record<string, unknown>, options: Parameters<typeof accountCall>[3] = {}): Promise<Record<string, unknown>> {
+    const raw = await accountCall(account, action, body, options);
+    if (raw.status >= 400) throw refusedError(raw);
+    return parseJson(raw) ?? {};
+  }
+
+  /** This account's builds run on the phone itself (NoMac's): the server's answer to a build with no phone. */
+  const buildsOnPhone = (raw: Raw): boolean => raw.status === 409 && refusalOf(raw).code === "phone_builds_on_phone";
+
+  /** Uploads the packed project as a build's source: the key Revyl stored it under, or `phone_builds`. */
+  async function uploadSource(account: string | null, packed: { file: string; size: number }, builds: readonly CloudPhoneBuildNeed[] | undefined): Promise<string | "phone_builds"> {
+    const raw = await accountCall(account, "build.upload_url", { file_size: packed.size }, { builds });
+    if (buildsOnPhone(raw)) return "phone_builds";
+    if (raw.status >= 400) throw refusedError(raw);
+    const link = parseJson(raw) ?? {};
+    const url = link.upload_url;
+    const fields = link.upload_fields as Record<string, unknown> | undefined;
+    if (typeof url !== "string" || !url.startsWith("https://") || !fields || typeof fields.key !== "string") {
+      throw new CloudPhoneError("The cloud iPhone gave no place to upload the project.", "upload_failed");
+    }
+    // A presigned POST: its fields, then the file last. The file is read from disk as it goes.
+    const form = new FormData();
+    for (const [name, value] of Object.entries(fields)) if (typeof value === "string") form.append(name, value);
+    form.append("file", await fs.openAsBlob(packed.file, { type: "application/gzip" }), "source.tar.gz");
+    const posted = await ctx.fetcher(url, { method: "POST", body: form, signal: AbortSignal.timeout(30 * 60_000) });
+    if (!posted.ok) throw new CloudPhoneError(`Uploading the project failed (${posted.status}).`, "upload_failed");
+    return fields.key;
+  }
+
+  /** The build's own step (ADE's, `type: run`), as Revyl's status lists it. */
+  const runStepOf = (status: Record<string, unknown>): Record<string, unknown> | null =>
+    (Array.isArray(status.steps) ? (status.steps as Array<Record<string, unknown>>) : []).find((step) => step?.type === "run") ?? null;
+
+  /** Follows a build to its end. `nearlyDone`: once, when the build step passed and only packing the app is left. */
+  async function followBuild(account: string | null, job: string, doing: string, nearlyDone?: () => void): Promise<CloudPhoneBuilt> {
+    const started = Date.now();
+    let told = !nearlyDone;
+    for (;;) {
+      const status = await accountJson(account, "build.status", { job });
+      const state = String(status.status ?? "").toLowerCase();
+      if (state === "success" || state === "succeeded" || state === "completed") {
+        const version = typeof status.version_id === "string" ? status.version_id : null;
+        if (!version) return { ok: false, job, answer: textAnswer(`${doing}: the build finished but left no app.`, true) };
+        return { ok: true, version, seconds: Math.round((Date.now() - started) / 1000), job };
+      }
+      if (state === "failed" || state === "error" || state === "cancelled" || state === "canceled" || state === "timeout") {
+        return { ok: false, job, answer: textAnswer(await buildErrors(account, job, status), true) };
+      }
+      if (!told && String(runStepOf(status)?.status ?? "").toLowerCase() === "success") {
+        told = true;
+        nearlyDone?.();
+      }
+      if (Date.now() - started > BUILD_WAIT_MS) throw new CloudPhoneError(`${doing} is still running after ${Math.round(BUILD_WAIT_MS / 60_000)} minutes.`, "tool_timeout");
+      await sleep(BUILD_POLL_MS);
+    }
+  }
+
+  /**
+   * A build's log lines, oldest first, read back from the tail a page at a
+   * time (`before_id`, Revyl's cursor for older lines) for at most `pages`
+   * pages; `step`, only that step's. `complete` when it reached the start.
+   */
+  async function logLines(account: string | null, job: string, pages: number, step: number | null): Promise<{ lines: string[]; complete: boolean }> {
+    const lines: string[] = [];
+    let before: string | null = null;
+    for (let page = 0; page < pages; page += 1) {
+      const query: Record<string, string> = { limit: String(BUILD_LOG_PAGE), ...(step != null ? { step_index: String(step) } : {}), ...(before ? { before_id: before } : {}) };
+      const logs: Record<string, unknown> | null = await accountJson(account, "build.logs", { job }, { query }).catch((error: unknown) => {
+        ctx.logger?.warn?.("cloud_phone.build_logs_failed", { error: error instanceof Error ? error.message : String(error) });
+        return null;
+      });
+      if (!logs) return { lines, complete: false };
+      const events = Array.isArray(logs.events) ? (logs.events as Array<Record<string, unknown>>) : [];
+      lines.unshift(...events.map((event) => (typeof event.message === "string" ? event.message : "")).filter(Boolean));
+      const previous: string | null = logs.has_more_before === true && typeof logs.previous_cursor === "string" ? logs.previous_cursor : null;
+      // A cursor that didn't move would read the same page again: stop rather than repeat it.
+      if (!events.length || !previous || previous === before) return { lines, complete: !previous };
+      before = previous;
+    }
+    return { lines, complete: false };
+  }
+
+  /** A failed build's own error lines, as Xcode wrote them. */
+  async function buildErrors(account: string | null, job: string, status: Record<string, unknown>): Promise<string> {
+    // The build step's lines only; the compiler's errors sit before its "BUILD FAILED" tail.
+    const step = Number(runStepOf(status)?.index);
+    const read = await logLines(account, job, BUILD_LOG_PAGES, Number.isInteger(step) ? step : null);
+    // Revyl logs the step's own command (ADE's script) as a line when it runs and when it fails: never an error of the app's.
+    const lines = read.lines.filter((line) => !line.includes("ade_xcodebuild"));
+    const compiler = [...new Set(lines.filter((line) => /:\d+(:\d+)?: (fatal )?error:/.test(line)))];
+    // Xcode's own summary of what failed (a script phase, a copy): its heading up to "(N failures)".
+    const summaryAt = lines.findIndex((line) => /^The following build commands failed:/.test(line.trim()));
+    const summaryEnd = summaryAt < 0 ? -1 : lines.findIndex((line, index) => index > summaryAt && /^\(\d+ failures?\)$/.test(line.trim()));
+    const summary = summaryAt < 0 ? [] : lines.slice(summaryAt, summaryEnd < 0 ? summaryAt + 12 : summaryEnd + 1).map((line) => line.trimEnd());
+    // The first compiler errors are the cause; without any, the lines that say error, then what stopped the build.
+    const errors = [...new Set(lines.filter((line) => /error:|\berror\b|No (Xcode|scheme)/i.test(line) && !/^\s*builtin-/.test(line)))];
+    // The runner's own toolchain line rides along: the brain moves a Metal build on it (`missedMetal`).
+    const metal = compiler.length ? lines.filter((line) => /missing Metal Toolchain/i.test(line)).slice(-1) : [];
+    const shown = compiler.length
+      ? [...compiler.slice(0, 40), ...metal]
+      : [...errors.slice(0, 20), ...(summary.length ? ["", ...summary] : []), ...(errors.length || summary.length ? [] : lines.slice(-40))];
+    // Revyl's `error` repeats a failed step's whole command before "failed with exit code 65": only that part.
+    const why = [status.error, status.suggested_fix]
+      .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+      .map((value) => {
+        const exit = /failed with exit code (\d+)\s*$/.exec(value.trim());
+        return exit ? `Its build step failed with exit code ${exit[1]}.` : withoutPhoneProviderNames(value.trim().split("\n").pop()!.trim().slice(0, 300));
+      });
+    // Always named, so the whole log (warnings, the lines around an error) stays one command away.
+    const more = ["", `The whole log: ${BRAND.CLI} apple build-log ${job} --out <file>.`];
+    return ["The build failed.", ...why, ...(shown.length ? ["", ...shown] : []), ...more].join("\n");
+  }
+
+  /** Builds for the account on Revyl's runner, with no phone: the build's version, its errors, or `phone_builds`. */
+  async function buildOnRunner(account: string | null, input: CloudPhoneRunInput & { prebuilt?: boolean }, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds"> {
+    if (awake) return whileAwake(awake, () => buildOnRunner(account, input, nearlyDone));
+    const key = await uploadSource(account, input.project, input.builds);
+    if (key === "phone_builds") return key;
+    const raw = await accountCall(account, "build.start", {
+      source_key: key,
+      ...(input.prebuilt ? { prebuilt: true } : {}),
+      ...(input.expo ? { expo: true } : {}),
+      ...(input.sub ? { path: input.sub.replace(/\\/g, "/") } : {}),
+      ...(input.scheme ? { scheme: input.scheme } : {}),
+      ...(input.configuration ? { configuration: input.configuration } : {}),
+      ...(input.clean ? { clean: true } : {}),
+      ...(input.cacheKey ? { cache_key: input.cacheKey } : {}),
+      ...(input.lockfiles?.length ? { lockfiles: input.lockfiles } : {}),
+      ...(input.xcode ? { xcode: input.xcode } : {}),
+    }, { timeoutMs: SLOW_CALL_MS, builds: input.builds });
+    // Moved between the upload and the start (the route changed): the phone builds.
+    if (buildsOnPhone(raw)) return "phone_builds";
+    if (raw.status >= 400) throw refusedError(raw);
+    const job = parseJson(raw)?.build_job_id;
+    if (typeof job !== "string") throw new CloudPhoneError("The cloud iPhone didn't start the build.", "build_failed");
+    return followBuild(account, job, input.prebuilt ? "Installing the app" : "Building the app", nearlyDone);
+  }
+
+  /**
+   * A Simulator `.app` built elsewhere, as a build of the account's with no
+   * runner (`build.app_*` on the server): a runner only handed it back, which
+   * took minutes for a large app (Expo Go: 170 s). Found by its contents, the
+   * same app installs with no upload at all; a new one goes up once (Revyl's
+   * staging upload, a presigned PUT) and is registered. Null wherever this
+   * can't be done (no digest, a server or Revyl without it, a failed upload):
+   * `buildApp` hands the app back through a runner instead.
+   */
+  async function registerApp(account: string | null, app: CloudPhoneApp, nearlyDone?: () => void): Promise<CloudPhoneBuilt | "phone_builds" | null> {
+    const digest = await app.digest();
+    if (!digest) return null;
+    const started = Date.now();
+    const done = (version: string): Extract<CloudPhoneBuilt, { ok: true }> => ({ ok: true, version, seconds: Math.round((Date.now() - started) / 1000), job: version });
+    const skipped = (step: string, raw?: Raw): null => {
+      ctx.logger?.info?.("cloud_phone.app_register_skipped", { step, status: raw?.status ?? null, code: raw ? refusalOf(raw).code : null });
+      return null;
+    };
+    const found = await accountCall(account, "build.app_version", { digest });
+    if (buildsOnPhone(found)) return "phone_builds";
+    if (found.status >= 400) return skipped("version", found);
+    const known = parseJson(found)?.version_id;
+    if (typeof known === "string") {
+      ctx.logger?.info?.("cloud_phone.app_reused", { version: known });
+      nearlyDone?.();
+      return { ...done(known), seconds: 0 };
+    }
+    const packed = await app.pack();
+    // Rebuilt since its lookup: the archive isn't the app the digest names, so it goes through a runner instead.
+    if ((await app.packedDigest()) !== digest) return skipped("changed");
+    const session = await accountCall(account, "build.app_upload", { digest, file_size: packed.size });
+    if (buildsOnPhone(session)) return "phone_builds";
+    // The account's new apps for today are used up: said as it is, never sent through a runner instead.
+    if (session.status === 429 && refusalOf(session).code === APP_UPLOAD_LIMIT) throw refusedError(session);
+    if (session.status >= 400) return skipped("upload_url", session);
+    const { upload_url: url, upload_id: upload, content_type: type } = parseJson(session) ?? {};
+    if (typeof url !== "string" || !url.startsWith("https://") || typeof upload !== "string") return skipped("upload_url");
+    const put = await ctx.fetcher(url, {
+      method: "PUT",
+      headers: { "content-type": typeof type === "string" && type ? type : "application/gzip" },
+      body: await fs.openAsBlob(packed.file),
+      signal: AbortSignal.timeout(30 * 60_000),
+    }).catch((error: unknown) => {
+      ctx.logger?.warn?.("cloud_phone.app_upload_failed", { error: error instanceof Error ? error.message : String(error) });
+      return null;
+    });
+    if (!put?.ok) return skipped(`put_${put?.status ?? "error"}`);
+    // The app is up: the phone starts while it is registered.
+    nearlyDone?.();
+    const made = await accountCall(account, "build.app_register", { digest, upload_id: upload }, { timeoutMs: SLOW_CALL_MS });
+    const version = parseJson(made)?.version_id;
+    if (made.status < 300 && typeof version === "string") {
+      ctx.logger?.info?.("cloud_phone.app_registered", { version, seconds: done(version).seconds });
+      return done(version);
+    }
+    // Another machine registered the same app meanwhile: its version is this one.
+    const again = await accountCall(account, "build.app_version", { digest });
+    const raced = again.status < 300 ? parseJson(again)?.version_id : null;
+    return typeof raced === "string" ? done(raced) : skipped("register", made);
+  }
+
+  /**
+   * A Simulator `.app` as a build of the account's: registered by its
+   * contents where it can be (`registerApp`), else handed back through a
+   * runner as the build's app. `nearlyDone` is called once either way.
+   */
+  async function buildApp(account: string | null, app: CloudPhoneApp, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds"> {
+    if (awake) return whileAwake(awake, () => buildApp(account, app, nearlyDone));
+    let told = false;
+    const once = nearlyDone && ((): void => {
+      if (told) return;
+      told = true;
+      nearlyDone();
+    });
+    // A registration that fails on the way (a dropped connection, a timeout) is a shortcut missed: the runner takes
+    // the app. A switched account, or the day's new apps used up, is not: nothing more goes up.
+    const registered = await registerApp(account, app, once).catch((error: unknown) => {
+      if (error instanceof CloudPhoneError && (error.code === "no_account" || error.code === APP_UPLOAD_LIMIT)) throw error;
+      ctx.logger?.warn?.("cloud_phone.app_register_failed", { error: error instanceof Error ? error.message : String(error) });
+      return null;
+    });
+    return registered ?? buildOnRunner(account, { project: await app.pack(), name: "app", prebuilt: true }, once);
+  }
+
+  async function buildLog(account: string | null, job: string): Promise<CloudPhoneBuildLog> {
+    const status = await accountJson(account, "build.status", { job });
+    const { lines, complete } = await logLines(account, job, BUILD_LOG_ALL_PAGES, null);
+    const steps = (Array.isArray(status.steps) ? (status.steps as Array<Record<string, unknown>>) : []).map((step) => ({
+      name: typeof step.name === "string" ? step.name : `step ${String(step.index ?? "?")}`,
+      status: typeof step.status === "string" ? step.status : null,
+      seconds: Number.isFinite(Number(step.duration_ms)) && step.duration_ms != null ? Math.round(Number(step.duration_ms) / 100) / 10 : null,
+    }));
+    return { status: String(status.status ?? "unknown"), steps, lines, complete };
+  }
+
+  return { buildOnRunner, buildApp, buildLog };
+}

@@ -774,7 +774,13 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   have no per-phone token): one call to the account's live phone, Revyl's answer
   passed back as it is. `proxy.<name>` is an allowlisted device call;
   `build.upload_url|start|status|logs|install` build the brain's packed source
-  (or a prebuilt `.app`) on Revyl's runners into the workspace's app.
+  (an Xcode project or an Expo app, `expo: true`; or a prebuilt `.app`) on
+  Revyl's runners into the workspace's app; `build.app_version|app_upload|app_register`
+  register a prebuilt `.app` by its content digest with no runner. A new
+  app counts against 50 different apps an account a UTC day
+  (`cloud_phone_app_uploads`, 429 `app_upload_limit`); the same app again
+  that day counts once (up to 3 upload sessions), a session registers only
+  its own digest, and a digest lookup never counts.
 - The phone draws from the account's credits at one a minute (`credits.ts`):
   the plan's, then earned ones, then any minute while extra credits (the
   extra-hours switch) are on. Each phone is a `cloud_phones` row (label

@@ -1120,8 +1120,9 @@ async function startPhone(request: Request, env: CloudEnv, userId: string, now: 
  * per-phone token. Brains poll it (`wait`, a build's status), so a phone's
  * call reads the live row alone: no account load, no provider read, no write.
  * A build's own calls (`isRevylBuildAction`) belong to the account, not to a
- * phone: they run with or without one up (`routeRevylBuild`), and only the
- * ones that spend are held to what a start is held to (`buildRefusal`).
+ * phone: they run with or without one up (`routeRevylBuild`), and all but
+ * following a started build (`build.status`, `build.logs`) are held to what a
+ * start is held to (`buildRefusal`).
  */
 async function routePhoneCall(request: Request, env: CloudEnv, userId: string, picked: CloudPhoneProvider | null, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
   const body = await readJson(request);
