@@ -22,6 +22,7 @@ import {
   type CloudPhoneReleased,
   type CloudPhoneReleaseInput,
   type CloudPhoneRunInput,
+  type CloudPhoneToolAnswer,
 } from "./cloudPhoneDriver";
 import { BRAND } from "../../../shared/brand";
 
@@ -142,9 +143,9 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
   /** This account's builds run on the phone itself (NoMac's): the server's answer to a build with no phone. */
   const buildsOnPhone = (raw: Raw): boolean => raw.status === 409 && refusalOf(raw).code === "phone_builds_on_phone";
 
-  /** Uploads the packed project as a build's source: the key Revyl stored it under, or `phone_builds`. `release`: a release's source, held to a release's checks. */
-  async function uploadSource(account: string | null, packed: { file: string; size: number }, builds: readonly CloudPhoneBuildNeed[] | undefined, release = false): Promise<string | "phone_builds"> {
-    const raw = await accountCall(account, "build.upload_url", { file_size: packed.size, ...(release ? { release: true } : {}) }, { builds });
+  /** Uploads the packed project as a build's source: the key Revyl stored it under, or `phone_builds`. `extra`: more of the call's body (`release: true`, a release's source, held to a release's checks). */
+  async function uploadSource(account: string | null, packed: { file: string; size: number }, builds: readonly CloudPhoneBuildNeed[] | undefined, extra: Record<string, unknown> = {}): Promise<string | "phone_builds"> {
+    const raw = await accountCall(account, "build.upload_url", { file_size: packed.size, ...extra }, { builds });
     if (buildsOnPhone(raw)) return "phone_builds";
     if (raw.status >= 400) throw refusedError(raw);
     const link = parseJson(raw) ?? {};
@@ -162,12 +163,25 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     return fields.key;
   }
 
+  /** A build of an uploaded source's choices, as `build.start` and `build.release` take them (`parseSourceBuild` on the server). */
+  const sourceBuildArgs = (key: string, input: CloudPhoneRunInput): Record<string, unknown> => ({
+    source_key: key,
+    ...(input.expo ? { expo: true } : {}),
+    ...(input.sub ? { path: input.sub.replace(/\\/g, "/") } : {}),
+    ...(input.scheme ? { scheme: input.scheme } : {}),
+    ...(input.configuration ? { configuration: input.configuration } : {}),
+    ...(input.clean ? { clean: true } : {}),
+    ...(input.cacheKey ? { cache_key: input.cacheKey } : {}),
+    ...(input.lockfiles?.length ? { lockfiles: input.lockfiles } : {}),
+    ...(input.xcode ? { xcode: input.xcode } : {}),
+  });
+
   /** The build's own step (ADE's, `type: run`), as Revyl's status lists it. */
   const runStepOf = (status: Record<string, unknown>): Record<string, unknown> | null =>
     (Array.isArray(status.steps) ? (status.steps as Array<Record<string, unknown>>) : []).find((step) => step?.type === "run") ?? null;
 
   /** Follows a build to its end: Revyl's last status and the seconds it took, or the failure's answer with its errors. `nearlyDone`: once, when the build step passed. */
-  async function waitForJob(account: string | null, job: string, doing: string, nearlyDone?: () => void): Promise<{ ok: true; status: Record<string, unknown>; seconds: number } | { ok: false; answer: ReturnType<typeof textAnswer> }> {
+  async function waitForJob(account: string | null, job: string, doing: string, nearlyDone?: () => void): Promise<{ ok: true; status: Record<string, unknown>; seconds: number } | { ok: false; answer: CloudPhoneToolAnswer }> {
     const started = Date.now();
     let told = !nearlyDone;
     for (;;) {
@@ -256,18 +270,7 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     if (awake) return whileAwake(awake, () => buildOnRunner(account, input, nearlyDone));
     const key = await uploadSource(account, input.project, input.builds);
     if (key === "phone_builds") return key;
-    const raw = await accountCall(account, "build.start", {
-      source_key: key,
-      ...(input.prebuilt ? { prebuilt: true } : {}),
-      ...(input.expo ? { expo: true } : {}),
-      ...(input.sub ? { path: input.sub.replace(/\\/g, "/") } : {}),
-      ...(input.scheme ? { scheme: input.scheme } : {}),
-      ...(input.configuration ? { configuration: input.configuration } : {}),
-      ...(input.clean ? { clean: true } : {}),
-      ...(input.cacheKey ? { cache_key: input.cacheKey } : {}),
-      ...(input.lockfiles?.length ? { lockfiles: input.lockfiles } : {}),
-      ...(input.xcode ? { xcode: input.xcode } : {}),
-    }, { timeoutMs: SLOW_CALL_MS, builds: input.builds });
+    const raw = await accountCall(account, "build.start", { ...sourceBuildArgs(key, input), ...(input.prebuilt ? { prebuilt: true } : {}) }, { timeoutMs: SLOW_CALL_MS, builds: input.builds });
     // Moved between the upload and the start (the route changed): the phone builds.
     if (buildsOnPhone(raw)) return "phone_builds";
     if (raw.status >= 400) throw refusedError(raw);
@@ -308,7 +311,7 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     const packed = await app.packZip();
     // Rebuilt since its lookup: the archive isn't the app the digest names, so it goes through a runner instead.
     if ((await app.packedDigest()) !== digest) return skipped("changed");
-    const session = await accountCall(account, "build.app_upload", { digest, file_size: packed.size });
+    const session = await accountCall(account, "build.app_upload", { digest, file_size: packed.size, archive: "zip" });
     if (buildsOnPhone(session)) return "phone_builds";
     // The account's new apps for today are used up: said as it is, never sent through a runner instead.
     if (session.status === 429 && refusalOf(session).code === APP_UPLOAD_LIMIT) throw refusedError(session);
@@ -363,12 +366,16 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     const abort = typeof session.abort_url === "string" && session.abort_url.startsWith("https://") ? session.abort_url : null;
     const parts = (Array.isArray(session.parts) ? (session.parts as Array<Record<string, unknown>>) : [])
       .map((part) => ({ number: Number(part?.part_number), url: part?.upload_url }))
-      .filter((part): part is { number: number; url: string } => Number.isInteger(part.number) && part.number > 0 && typeof part.url === "string" && part.url.startsWith("https://"));
+      .filter((part): part is { number: number; url: string } => Number.isInteger(part.number) && part.number > 0 && typeof part.url === "string" && part.url.startsWith("https://"))
+      .sort((a, b) => a.number - b.number);
     const aborted = async (step: string): Promise<string> => {
       if (abort) await ctx.fetcher(abort, { method: "DELETE", signal: AbortSignal.timeout(15_000) }).catch(() => null);
       return step;
     };
-    if (!Number.isInteger(partSize) || partSize <= 0 || !parts.length || parts.length * partSize < packed.size || typeof complete !== "string" || !complete.startsWith("https://")) {
+    // Every part from 1 up, each once, covering the whole file: a gap would assemble an archive with bytes missing.
+    const needed = Math.ceil(packed.size / partSize);
+    const whole = parts.length >= needed && parts.slice(0, needed).every((part, index) => part.number === index + 1);
+    if (!Number.isInteger(partSize) || partSize <= 0 || !whole || typeof complete !== "string" || !complete.startsWith("https://")) {
       return aborted("parts_plan");
     }
     const file = await fs.openAsBlob(packed.file);
@@ -389,7 +396,7 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
       }
       return false;
     };
-    const queue = [...parts];
+    const queue = parts.slice(0, needed);
     let failed = false;
     await Promise.all(Array.from({ length: Math.min(PART_CONCURRENCY, queue.length) }, async () => {
       for (let part = queue.shift(); part && !failed; part = queue.shift()) {
@@ -405,7 +412,8 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
       const text = done ? await done.text().catch(() => "") : "";
       if (done && done.status < 400 && text.includes("<CompleteMultipartUploadResult")) return null;
       if (text.includes("NoSuchUpload")) return attempt > 1 ? null : aborted("parts_gone");
-      if (done && done.status < 500) break;
+      // A 4xx is final; a 5xx, a dropped connection or a 200 that carries S3's error is tried again.
+      if (done && done.status >= 400 && done.status < 500) break;
       await sleep(attempt * 1_000);
     }
     return aborted("parts_complete");
@@ -453,18 +461,10 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
    * its end like a build: the build number it carries, or its errors.
    */
   async function releaseOnRunner(account: string | null, input: CloudPhoneReleaseInput): Promise<CloudPhoneReleased> {
-    const key = await uploadSource(account, input.project, undefined, true);
+    const key = await uploadSource(account, input.project, undefined, { release: true });
     if (key === "phone_builds") throw new CloudPhoneError("The cloud release couldn't start. Try again.", "build_failed");
     const raw = await accountCall(account, "build.release", {
-      source_key: key,
-      ...(input.expo ? { expo: true } : {}),
-      ...(input.sub ? { path: input.sub.replace(/\\/g, "/") } : {}),
-      ...(input.scheme ? { scheme: input.scheme } : {}),
-      ...(input.configuration ? { configuration: input.configuration } : {}),
-      ...(input.clean ? { clean: true } : {}),
-      ...(input.cacheKey ? { cache_key: input.cacheKey } : {}),
-      ...(input.lockfiles?.length ? { lockfiles: input.lockfiles } : {}),
-      ...(input.xcode ? { xcode: input.xcode } : {}),
+      ...sourceBuildArgs(key, input),
       ...(input.buildNumber ? { build_number: input.buildNumber } : {}),
       ...(input.team ? { team: input.team } : {}),
       ...(input.bundleId ? { bundle_id: input.bundleId } : {}),

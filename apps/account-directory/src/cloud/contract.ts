@@ -5008,6 +5008,18 @@ export const CLOUD_PHONE_NATIVE_LOCKFILES = ["Package.resolved", "Podfile.lock"]
  * before a large compile outran 15 minutes. Revyl allows 4 hours.
  */
 export const CLOUD_PHONE_RUNNER_BUILD_MAX_SECONDS = 1800;
+
+/**
+ * What a signed App Store release (`daex apple release`) may name, checked by
+ * the brain before it packs anything and by the server before it claims a
+ * build: the build number (CFBundleVersion), the Apple team, and the bundle id
+ * the app must have. Each with the sentence a refusal says.
+ */
+export const CLOUD_RELEASE_ARGS = {
+  buildNumber: { pattern: /^\d{1,10}(?:\.\d{1,6}){0,2}$/, words: "The build number is up to three whole numbers joined by dots, such as 42 or 1.0.42." },
+  team: { pattern: /^[A-Z0-9]{10}$/, words: "The team is the Apple team id: ten capital letters and digits (App Store Connect › Membership)." },
+  bundleId: { pattern: /^[A-Za-z0-9.-]{1,155}$/, words: "The bundle id is the app's bundle id, such as com.example.app." },
+} as const;
 /** How long a reported missing build tool keeps that provider out of the starts that need it. */
 export const CLOUD_PHONE_BUILD_GAP_MS = 24 * 60 * 60_000;
 

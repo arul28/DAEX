@@ -27,6 +27,7 @@ import {
   CLOUD_PHONE_ABILITY_WORDS,
   CLOUD_PHONE_PROVIDER_ABILITIES,
   CLOUD_PHONE_PROVIDER_BUILD_LACKS,
+  CLOUD_RELEASE_ARGS,
   cloudPhoneAbilitiesOf,
   cloudPhoneLacks,
   isCloudPhoneAbility,
@@ -1237,12 +1238,15 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
      * and a check of the app's bundle id. Always a fresh build.
      */
     async release(args: { root?: unknown; path?: unknown; scheme?: unknown; configuration?: unknown; clean?: unknown; xcode?: unknown; buildNumber?: unknown; team?: unknown; bundleId?: unknown } | null | undefined): Promise<CloudPhoneToolAnswer & { job: string | null; buildNumber: string | null }> {
-      const buildNumber = textArg(args?.buildNumber, "buildNumber", 40);
-      if (buildNumber && !/^\d{1,10}(?:\.\d{1,6}){0,2}$/.test(buildNumber)) throw new CloudPhoneError("buildNumber is the build's number (CFBundleVersion): up to three whole numbers joined by dots, such as 42 or 1.0.42.", "bad_request");
-      const team = textArg(args?.team, "team", 20);
-      if (team && !/^[A-Z0-9]{10}$/.test(team)) throw new CloudPhoneError("team is the Apple team id: ten capital letters and digits (App Store Connect › Membership).", "bad_request");
-      const bundleId = textArg(args?.bundleId, "bundleId", 155);
-      if (bundleId && !/^[A-Za-z0-9.-]+$/.test(bundleId)) throw new CloudPhoneError("bundleId is the app's bundle id, such as com.example.app.", "bad_request");
+      // Checked as the server checks them (`CLOUD_RELEASE_ARGS`), before anything is packed or sent.
+      const releaseArg = (field: keyof typeof CLOUD_RELEASE_ARGS): string | undefined => {
+        const value = textArg(args?.[field], field, 200);
+        if (value && !CLOUD_RELEASE_ARGS[field].pattern.test(value)) throw new CloudPhoneError(CLOUD_RELEASE_ARGS[field].words, "bad_request");
+        return value;
+      };
+      const buildNumber = releaseArg("buildNumber");
+      const team = releaseArg("team");
+      const bundleId = releaseArg("bundleId");
       const driver = Object.values(drivers).find((candidate) => candidate.releaseOnRunner);
       if (!driver?.releaseOnRunner) throw new CloudPhoneError(`Update ${BRAND.NAME} to send App Store releases from ${BRAND.CLOUD_NAME}.`, "no_account");
       const { packed, input } = await projectBuild(args).pack();

@@ -85,9 +85,9 @@ import { CLOUD_PLANS } from "./plans";
 import { forgetNomacLabel, nomacSignatureValid, phoneLabelFor, sessionOf, userIdOfLabel, webhookEndReason } from "./phoneNomac";
 import { LIVE_STATES, isoMs, sentryCode, type PhoneRead, type PhoneSession, type PhoneWhere } from "./phoneProvider";
 import { forgetRevylAccount } from "./phoneRevyl";
-import { isRevylBuildAction, routeRevylBuild, type AppStoreConnectKey, type RevylBuildEnd } from "./phoneRevylBuild";
-import { readVaultItem, type RelayEnv } from "./accountVault";
-import { ACCOUNT_SCOPE_ALL } from "../../../desktop/src/shared/accountSettingsScope";
+import { isRevylBuildAction, routeRevylBuild, type RevylBuildEnd } from "./phoneRevylBuild";
+import { routeRevylRelease } from "./phoneRevylRelease";
+import type { RelayEnv } from "./accountVault";
 import { PHONE_PROVIDERS, abilitiesByRequest, abilityWords, buildGaps, clientDrives, heldToUnsureStart, nextAbilities, phoneBusy, pickedProviderOf, recordBuildGap, revylLimitEndsAt, revylLimitMicros, revylMinutesLeft, revylSpentMicros, routeForBuilds, routeForNeeds, routeOf, startOnRoute, type PhoneRoute } from "./phoneRoute";
 import { phoneViewerPage } from "./phoneViewerPage";
 import { CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_PROVIDER_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
@@ -792,7 +792,7 @@ async function newPhoneRefusal(env: CloudEnv, context: PhoneContext, now: number
  * `/cloud/phone`, `/cloud/phone/view` and `/cloud/phone/call` for a signed-in
  * caller (`routes.ts` checked the sign-in and the owner's block first).
  */
-export async function routePhone(request: Request, path: string, env: CloudEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response | null> {
+export async function routePhone(request: Request, path: string, env: RelayEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response | null> {
   if (path !== CLOUD_PATHS.phone && path !== CLOUD_PATHS.phoneView && path !== CLOUD_PATHS.phoneCall && path !== CLOUD_PATHS.phoneProvider && path !== CLOUD_PATHS.phoneChat) return null;
   const { access, choice } = await phoneAccess(env, userId);
   const picked = choice?.picked ?? null;
@@ -1126,19 +1126,24 @@ async function startPhone(request: Request, env: CloudEnv, userId: string, now: 
  * following a started build (`build.status`, `build.logs`) are held to what a
  * start is held to (`buildRefusal`).
  */
-async function routePhoneCall(request: Request, env: CloudEnv, userId: string, picked: CloudPhoneProvider | null, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
+async function routePhoneCall(request: Request, env: RelayEnv, userId: string, picked: CloudPhoneProvider | null, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
   const body = await readJson(request);
   if (!body) return fail("bad_request", "That request could not be read.", 400);
   const row = await env.DB.prepare("select phone_id, provider, provider_ref, device, ready_at from cloud_phones where user_id = ? and state = 'live' order by created_at desc limit 1")
     .bind(userId).first<Pick<PhoneRow, "phone_id" | "provider" | "provider_ref" | "device" | "ready_at">>();
+  const onEnded = (end: RevylBuildEnd, job: string) => captureBuildEnd(env, userId, end, job, now, waitUntil);
+  // A signed release runs on Revyl's runners alone, with or without a phone up, held to a release's checks.
+  if (body.action === "build.release") {
+    return routeRevylRelease(env, userId, body, now, { refusal: () => releaseRefusal(env, userId, now), authorization: request.headers.get("authorization"), onEnded });
+  }
   if (isRevylBuildAction(body.action)) {
     // With a Revyl phone up, its build runs as it always did; with none (or a NoMac one), only where a new phone would build first.
     const revylPhone = row && whereOfRow(row).provider === "revyl" ? row.phone_id : null;
     return routeRevylBuild(env, userId, body, now, {
       phoneId: revylPhone,
       mayBuild: revylPhone ? async () => null : () => buildRefusal(env, userId, body, picked, now, waitUntil),
-      onEnded: (end, job) => captureBuildEnd(env, userId, end, job, now, waitUntil),
-      release: { refusal: () => releaseRefusal(env, userId, now), key: () => appStoreKeyOf(env, request) },
+      mayRelease: () => releaseRefusal(env, userId, now),
+      onEnded,
     });
   }
   if (!row) return fail("phone_not_running", "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
@@ -1174,7 +1179,7 @@ async function captureBuildEnd(env: CloudEnv, userId: string, end: RevylBuildEnd
     reason: end.outcome,
     billedMinutes: Math.ceil(end.seconds / 60),
     provider: "revyl",
-    route: end.withPhone ? "with_phone" : "before_phone",
+    route: end.release ? "release" : end.withPhone ? "with_phone" : "before_phone",
   }, job, now);
 }
 
@@ -1226,32 +1231,6 @@ async function releaseRefusal(env: CloudEnv, userId: string, now: number): Promi
     return phoneBusy("paid");
   }
   return null;
-}
-
-/**
- * The account's App Store Connect key for a release, read from its vault
- * with the caller's own token (`{ scope: all, kind: integration, key:
- * appstore }`: `{ keyId, issuerId, privateKeyPem }`, written by `daex
- * integrations connect appstore`). Held in memory for the one call: never
- * stored here or logged. A missing key says how to connect one (409
- * `appstore_not_connected`); an unread vault says to try again.
- */
-async function appStoreKeyOf(env: CloudEnv, request: Request): Promise<AppStoreConnectKey | Response> {
-  const authorization = request.headers.get("authorization");
-  const read = authorization ? await readVaultItem(env as RelayEnv, authorization, { scope: ACCOUNT_SCOPE_ALL, kind: "integration", key: "appstore" }) : null;
-  if (!read?.ok) return fail("vault_unavailable", "DAEX couldn't read this account's App Store Connect key right now. Try again in a moment.", 503);
-  let parsed: Record<string, unknown> | null = null;
-  try {
-    const value = read.value?.value ? JSON.parse(read.value.value) as unknown : null;
-    parsed = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-  } catch {
-    parsed = null;
-  }
-  const { keyId, issuerId, privateKeyPem } = parsed ?? {};
-  if (typeof keyId !== "string" || typeof issuerId !== "string" || typeof privateKeyPem !== "string") {
-    return fail("appstore_not_connected", "This account has no App Store Connect key. Connect one with daex integrations connect appstore (an Admin key, so the release can sign the app), then run the release again.", 409);
-  }
-  return { keyId, issuerId, privateKeyPem };
 }
 
 /**

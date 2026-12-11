@@ -8497,9 +8497,9 @@ describe("ADE Cloud iPhone", () => {
     const digest = "ab".repeat(32);
     const sent = (path: string) => requests.filter((request) => request.path.endsWith(path));
 
-    expect((await buildCall("build.app_upload", { digest, file_size: 1000 })).status).toBe(200);
+    expect((await buildCall("build.app_upload", { digest, file_size: 1000, archive: "zip" })).status).toBe(200);
     expect(sent("/builds/upload-session")).toEqual([expect.objectContaining({ query: "?source=cli_upload", body: { version: `ade-app-${digest.slice(0, 40)}`, file_name: "app.zip" } })]);
-    const large = await buildCall("build.app_upload", { digest, file_size: APP_MULTIPART_BYTES + 1 });
+    const large = await buildCall("build.app_upload", { digest, file_size: APP_MULTIPART_BYTES + 1, archive: "zip" });
     expect(large.status).toBe(200);
     expect(sent("/builds/multipart-upload/start")).toEqual([expect.objectContaining({ query: "?source=cli_upload", body: { version: `ade-app-${digest.slice(0, 40)}`, file_name: "app.zip", file_size: APP_MULTIPART_BYTES + 1 } })]);
     // The parts' URLs pass through to the brain; the session is bound to this app's digest as a single one is.
@@ -8508,6 +8508,10 @@ describe("ADE Cloud iPhone", () => {
     const made = await buildCall("build.app_register", { digest, upload_id: BUILD_JOB });
     expect(await made.json()).toEqual({ version_id: BUILD_JOB, bundle_id: "com.example.app" });
     expect(sent(`/apps/${BUILD_APP}/builds`).filter((request) => request.method === "POST")).toEqual([expect.objectContaining({ body: { upload_id: BUILD_JOB, version: `ade-app-${digest.slice(0, 40)}`, metadata: { source: "cli_upload", platform: "ios" } } })]);
+    // An older brain sends a .tar.gz and says nothing: one plain session, never a multipart one it can't read.
+    expect((await buildCall("build.app_upload", { digest, file_size: APP_MULTIPART_BYTES + 1 })).status).toBe(200);
+    expect(sent("/builds/upload-session").at(-1)).toMatchObject({ body: { file_name: "app.tar.gz" } });
+    expect(sent("/builds/multipart-upload/start")).toHaveLength(1);
   });
 
   /** The account's App Store Connect key in its vault (`{ scope: all, kind: integration, key: appstore }`), or none. */

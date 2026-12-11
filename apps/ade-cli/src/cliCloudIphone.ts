@@ -620,11 +620,12 @@ export function takeCloudRootFlags(command: readonly string[]): { command: strin
     const token = head[index]!;
     const eq = token.startsWith("--") ? token.indexOf("=") : -1;
     const named = eq > 0 ? ROOT_FLAGS[token.slice(0, eq)] : Object.hasOwn(ROOT_FLAGS, token) ? ROOT_FLAGS[token] : undefined;
-    if (named && eq > 0) {
-      roots.push([named, token.slice(eq + 1)]);
-    } else if (named && index + 1 < head.length) {
-      roots.push([named, head[index + 1]!]);
-      index += 1;
+    if (named) {
+      // As before `apple`: a root flag with no value is refused, never read as this folder.
+      const value = eq > 0 ? token.slice(eq + 1) : head[index + 1];
+      if (!value?.trim() || (eq < 0 && value.startsWith("--"))) throw new CliUsageError(`${eq > 0 ? token.slice(0, eq) : token} needs a folder.`);
+      roots.push([named, value]);
+      if (eq < 0) index += 1;
     } else if (VALUE_FLAG_SET.has(token) && index + 1 < head.length) {
       kept.push(token, head[index + 1]!);
       index += 1;

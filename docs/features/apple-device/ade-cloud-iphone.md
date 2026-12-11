@@ -17,12 +17,12 @@ access, credits and limits; clients only show the answer.
 |---|---|
 | `apps/account-directory/src/cloud/phones.ts` | Server routes `/cloud/phone*`, credits and the money guard. |
 | `apps/account-directory/src/cloud/phoneProvider.ts`, `phoneNomac.ts`, `phoneRevyl.ts` | One record per provider; the only places that hold provider keys. |
-| `apps/account-directory/src/cloud/phoneRevylWorkspace.ts`, `phoneRevylBuild.ts` | Revyl's per-account workspaces; Revyl builds (the claim, the image, the build step, path caches), app registration and signed releases (`build.release`). |
+| `apps/account-directory/src/cloud/phoneRevylWorkspace.ts`, `phoneRevylBuild.ts`, `phoneRevylRelease.ts` | Revyl's per-account workspaces; Revyl builds (the claim, the image, the build step, path caches) and app registration; signed releases (`build.release`: the release step, the key's build secret). |
 | `apps/account-directory/src/cloud/phoneRoute.ts` | Provider order (`routeOf`), failover (`startOnRoute`), build-gap routing. |
 | `apps/account-directory/src/cloud/phoneViewerPage.ts`, `phoneBeta.ts` | Revyl's viewer page; the beta list and its owner route. |
 | `apps/account-directory/src/cloud/credits.ts` | Credit rate (`PHONE_CREDIT_MILLI_PER_MINUTE`) and charging. |
 | `apps/account-directory/src/cloud/contract.ts`, `apps/desktop/src/shared/cloudPhone.ts` | Shared shapes, `CLOUD_PHONE_PROVIDER_ABILITIES`, idle and max-time constants. |
-| `apps/desktop/src/main/services/adeCloud/cloudPhoneService.ts`, `cloudPhonePack.ts` | The brain's `cloud_phone` action domain (holds one phone token in memory); what a build uploads. |
+| `apps/desktop/src/main/services/adeCloud/cloudPhoneService.ts`, `cloudPhonePack.ts`, `zipWriter.ts` | The brain's `cloud_phone` action domain (holds one phone token in memory); what a build uploads; the `.zip` an app is registered from. |
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneDriver.ts`, `cloudPhoneNomacDriver.ts`, `cloudPhoneRevylDriver.ts`, `cloudPhoneRevylBuilds.ts`, `cloudPhoneScreenText.ts` | One driver per provider (Revyl's account-scoped builds in their own module); the screen as text. |
 | `apps/desktop/src/main/services/adeCloud/cloudPhoneRun.ts`, `cloudPhoneViewHost.ts` | Run bookkeeping and chat notices; the offscreen window that paints the provider's page for the desktop pane. |
 | `apps/ade-cli/src/cliCloudIphone.ts`, `cliDevices.ts` | `daex apple` verbs as `cloud_phone` actions; the `ios@cloud` device row. |
@@ -515,7 +515,11 @@ daex apple launch --machine cloud   # one command on the phone
     only: never in the source archive, `env` or a log. The step reads it into a
     shell variable that is not exported and unsets the secret's variable
     before any install script runs. It writes the `.p8` (mode 600) only for
-    the archive and the export, and removes it on exit. The secret is deleted
+    the archive and the export, and removes it on exit. This narrows, but does
+    not end, what the project's own code can reach: the runner is one user, so
+    an install script or a build phase can still read the step's first
+    environment (`ps -E`) and, during the archive, the `.p8`, as on any CI
+    machine that signs. The secret is deleted
     in these cases: the build ends (`endBuild`); Revyl refuses the start (at
     once); the claim lapses or is never read again (`dropEndedReleaseSecrets`
     at the account's next build, from `cloud_phone_builds.secret_ref`). Each
@@ -555,7 +559,9 @@ daex apple launch --machine cloud   # one command on the phone
   each Unix mode kept, and symlinks as symlinks. Revyl registers only a `.zip`
   (`validateLocalZipArtifact` in `RevylAI/revyl-cli`); a `.tar.gz` there was
   refused, and every install then fell back to the runner. Sessions ask with
-  `source=cli_upload` and `file_name: app.zip`. Past 64 MiB
+  `source=cli_upload` and `file_name: app.zip`; the brain says it sends a zip
+  (`archive: "zip"`), so an older brain's `.tar.gz` never gets a zip or
+  multipart session. Past 64 MiB
   (`APP_MULTIPART_BYTES`, Revyl's `multipartUploadThresholdBytes`) the server
   starts a multipart session (`/builds/multipart-upload/start`). The brain then
   PUTs each part's byte range (4 at once, each tried 3 times) and completes the
