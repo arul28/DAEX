@@ -5646,9 +5646,9 @@ function cloudPhoneStartGateFor(
     const level = chatSessionId ? chats?.getPermissionCeiling?.({ actor: { kind: "agent", chatSessionId } }) ?? null : null;
     if (level === "plan") throw planModeRefusal();
     const device = startDevice ?? requestedDevice;
-    const slot = startSlot ?? requestedSlot;
+    const phoneSlot = startSlot ?? requestedSlot;
     // Already running: never ask on taps, screenshots, launches, or follow-up calls.
-    if (await service.isSessionActive(device, slot ?? undefined)) return null;
+    if (await service.isSessionActive(device, phoneSlot ?? undefined)) return null;
     const userSeq = (): number | null => (chatSessionId ? chats?.getUserMessageSequence?.(chatSessionId) ?? null : null);
     const heldNo = (): boolean => {
       const no = chatSessionId ? cloudPhoneDeclines.get(chatSessionId) : undefined;
@@ -5663,7 +5663,7 @@ function cloudPhoneStartGateFor(
       "declined",
     );
     if (heldNo()) throw heldNoRefusal();
-    const lockKey = `${chatSessionId ?? "unbound"}:${device ?? "any"}:${slot ?? "default"}`;
+    const lockKey = `${chatSessionId ?? "unbound"}:${device ?? "any"}:${phoneSlot ?? "default"}`;
     // Serialize concurrent calls across all RPC invocations on this brain from
     // check through approval AND phone start, with no `await` between exiting
     // the wait loop and claiming `cloudPhoneApprovalLocks`.
@@ -5681,7 +5681,7 @@ function cloudPhoneStartGateFor(
       releaseLock();
     };
     try {
-      if (await service.isSessionActive(device)) {
+      if (await service.isSessionActive(device, phoneSlot ?? undefined)) {
         unlock();
         return null;
       }

@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { proofCitationMarkdown } from "../../desktop/src/shared/proofCitation";
 import { CLOUD_PHONE_BUILD_TIMEOUT_MS, CLOUD_PHONE_CALL_TIMEOUT_MS, CLOUD_PHONE_EXTENDED_MAX_MINUTES, CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES, CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_STATE_ACTIONS, cloudPhoneIdleMinutesOf } from "../../desktop/src/shared/cloudPhone";
-import { CLOUD_PHONE_ABILITIES, CLOUD_PHONE_ABILITY_WORDS, CLOUD_PHONE_DEFAULT_SLOT, CLOUD_PHONE_DEVICES, CLOUD_PHONE_FOLDS, cloudPhoneAbilitiesOf, isCloudPhoneDevice, normalizeCloudPhoneSlot } from "../../account-directory/src/cloud/contract";
+import { CLOUD_PHONE_ABILITIES, CLOUD_PHONE_ABILITY_WORDS, CLOUD_PHONE_DEVICES, CLOUD_PHONE_FOLDS, cloudPhoneAbilitiesOf, isCloudPhoneDevice, normalizeCloudPhoneSlot } from "../../account-directory/src/cloud/contract";
 import {
   CLI_COMMAND_ALIASES,
   CliToolError,
@@ -163,13 +163,13 @@ function slotFromArgs(args: Args): string | null {
   if (raw !== null) {
     const normalized = normalizeCloudPhoneSlot(raw);
     if (!normalized) throw new CliUsageError("slot must be 1 to 16 lowercase letters, digits, _ or -.");
-    return normalized === CLOUD_PHONE_DEFAULT_SLOT ? null : normalized;
+    return normalized;
   }
   const envSlot = process.env.DAEX_CLOUD_PHONE_SLOT?.trim();
   if (!envSlot) return null;
   const normalized = normalizeCloudPhoneSlot(envSlot);
   if (!normalized) throw new CliUsageError("DAEX_CLOUD_PHONE_SLOT must be 1 to 16 lowercase letters, digits, _ or -.");
-  return normalized === CLOUD_PHONE_DEFAULT_SLOT ? null : normalized;
+  return normalized;
 }
 
 const TUNNEL_IDLE_NOTE = "Tunnel traffic leaves the phone's 2-minute idle timer in effect. Use the phone's controls while you preview.";

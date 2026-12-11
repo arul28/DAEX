@@ -279,13 +279,15 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   const liveRunBySlot = new Map<string, CloudPhoneRun<Held>>();
   type TunnelEntry = {
     slot: string;
+    localPort: number;
     localHost: string;
     phone?: Held;
     relay?: CloudPhoneTunnel;
     started: Promise<Held>;
     onStop?: () => void;
   };
-  const tunnels = new Map<number, TunnelEntry>();
+  const tunnelKey = (slot: string, localPort: number): string => `${slot}\0${localPort}`;
+  const tunnels = new Map<string, TunnelEntry>();
   let closing = false;
   let phoneStops = 0;
   const expoBySlot = new Map<string, ReturnType<typeof createCloudExpoPreview>>();
@@ -312,9 +314,9 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     return CLOUD_PHONE_DEFAULT_SLOT;
   };
 
-  function stopTunnel(localPort: number, entry: TunnelEntry): void {
-    if (tunnels.get(localPort) !== entry) return;
-    tunnels.delete(localPort);
+  function stopTunnel(key: string, entry: TunnelEntry): void {
+    if (tunnels.get(key) !== entry) return;
+    tunnels.delete(key);
     entry.relay?.stop();
     entry.onStop?.();
   }
@@ -322,8 +324,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   function setHeld(slot: string, next: Held | null): void {
     const prev = heldBySlot.get(slot) ?? null;
     if (prev && (prev.phoneId !== next?.phoneId || prev.account !== next?.account)) {
-      for (const [port, entry] of tunnels) {
-        if (entry.slot === slot && entry.phone) stopTunnel(port, entry);
+      for (const [key, entry] of [...tunnels]) {
+        if (entry.slot === slot && entry.phone) stopTunnel(key, entry);
       }
       expoInstalledBySlot.delete(slot);
     }
@@ -389,21 +391,22 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
 
   function openTunnel(localPort: number, localHost: string, chatSessionId: string | null, onStop?: () => void, slot = CLOUD_PHONE_DEFAULT_SLOT) {
     if (closing || phoneStops) throw tunnelStopped();
-    let entry = tunnels.get(localPort);
-    if (entry && (entry.localHost !== localHost || entry.slot !== slot || onStop)) {
+    const key = tunnelKey(slot, localPort);
+    let entry = tunnels.get(key);
+    if (entry && (entry.localHost !== localHost || onStop)) {
       throw new CloudPhoneError(`Port ${localPort} already has a cloud iPhone tunnel on this machine.`, "bad_request");
     }
     if (!entry) {
-      const created: TunnelEntry = { slot, localHost, onStop, started: ensure({ chatSessionId, needs: ["tunnel"], slot })
+      const created: TunnelEntry = { slot, localPort, localHost, onStop, started: ensure({ chatSessionId, needs: ["tunnel"], slot })
         .then((phone) => {
           const current = heldFor(slot);
-          if (tunnels.get(localPort) !== created || stoppedHere.has(phone.phoneId) || current?.phoneId !== phone.phoneId || current.account !== phone.account) throw tunnelStopped();
+          if (tunnels.get(key) !== created || stoppedHere.has(phone.phoneId) || current?.phoneId !== phone.phoneId || current.account !== phone.account) throw tunnelStopped();
           created.phone = phone;
           noteHolder(phone, chatSessionId);
           noteChatPhone(chatSessionId, phone.phoneId);
           const getVerifiedClient = async (): Promise<CloudProvider> => {
             const client = await provider();
-            if (tunnels.get(localPort) !== created) throw tunnelStopped();
+            if (tunnels.get(key) !== created) throw tunnelStopped();
             const account = accountOf(client);
             if (account !== phone.account) {
               accountChanged(account);
@@ -438,7 +441,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
                 if (!client.phoneTunnel) throw new CloudPhoneError(`Update ${BRAND.NAME} to open a cloud iPhone tunnel.`, "no_account");
                 try {
                   const access = await client.phoneTunnel(phone.phoneId, signal, slotOpt(slot));
-                  if (await currentAccount() !== phone.account || tunnels.get(localPort) !== created) throw tunnelStopped();
+                  if (await currentAccount() !== phone.account || tunnels.get(key) !== created) throw tunnelStopped();
                   if (access.provider !== "revyl") throw new CloudPhoneError("The cloud iPhone tunnel provider did not match the live session.", "bad_response");
                   return access;
                 } catch (error) {
@@ -484,7 +487,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
               tunnelStop: async (req) => {
                 await revylProxyJson("tunnel_stop", req).catch(() => undefined);
               },
-            }, () => stopTunnel(localPort, created));
+            }, () => stopTunnel(key, created));
             return phone;
           }
           if (typeof globalThis.WebSocket !== "function") throw new CloudPhoneError(`Update ${BRAND.NAME} to use cloud iPhone tunnels on this machine.`, "bad_request");
@@ -493,7 +496,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
             if (!client.phoneTunnel) throw new CloudPhoneError(`Update ${BRAND.NAME} to open a cloud iPhone tunnel.`, "no_account");
             try {
               const access = await client.phoneTunnel(phone.phoneId, signal, slotOpt(slot));
-              if (await currentAccount() !== phone.account || tunnels.get(localPort) !== created) throw tunnelStopped();
+              if (await currentAccount() !== phone.account || tunnels.get(key) !== created) throw tunnelStopped();
               if ("provider" in access && access.provider === "revyl") {
                 throw new CloudPhoneError("The cloud iPhone tunnel provider did not match the live session.", "bad_response");
               }
@@ -502,14 +505,14 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
               if (error instanceof CloudProviderError && error.code === "phone_not_running") clearHeldIfSame(phone);
               throw error;
             }
-          }, () => stopTunnel(localPort, created));
+          }, () => stopTunnel(key, created));
           return phone;
         }) };
-      tunnels.set(localPort, created);
-      void created.started.catch(() => stopTunnel(localPort, created));
+      tunnels.set(key, created);
+      void created.started.catch(() => stopTunnel(key, created));
       entry = created;
     }
-    const active = () => tunnels.get(localPort) === entry;
+    const active = () => tunnels.get(key) === entry;
     const ready = async () => {
       await entry.started;
       const phonePort = await entry.relay!.ready();
@@ -519,7 +522,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     return {
       ready,
       status: () => entry.relay?.status(),
-      stop: () => stopTunnel(localPort, entry),
+      stop: () => stopTunnel(key, entry),
       launch: async (app: ExpoGoIosApp, url: string, expectedPort: number) => installExpoGo(await entry.started, app, url, active, async () => {
         if (await ready() !== expectedPort) {
           throw new CloudPhoneError("The cloud iPhone tunnel changed ports. Run daex expo preview again.", "phone_stopped");
@@ -682,8 +685,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       for (const preview of expoBySlot.values()) {
         void preview.stop().catch(() => deps.logger?.warn?.("expo.cloud_metro_stop_failed"));
       }
-      for (const [port, entry] of [...tunnels]) {
-        if (!entry.phone || entry.phone.account !== account) stopTunnel(port, entry);
+      for (const [key, entry] of [...tunnels]) {
+        if (!entry.phone || entry.phone.account !== account) stopTunnel(key, entry);
       }
     }
     for (const [slot, run] of [...liveRunBySlot]) {
@@ -1606,8 +1609,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       phoneStops += 1;
       try {
         const stoppingExpo = expoBySlot.get(slot)?.stop();
-        for (const [port, entry] of [...tunnels]) {
-          if (entry.slot === slot) stopTunnel(port, entry);
+        for (const [key, entry] of [...tunnels]) {
+          if (entry.slot === slot) stopTunnel(key, entry);
         }
         const [result, metro] = await Promise.allSettled([stopPhone(args), stoppingExpo]);
         if (result.status === "rejected") throw result.reason;
@@ -1633,10 +1636,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       if (tunnels.size) await currentAccount();
       const targetSlot = args?.allSlots === true ? null : resolveSlot(args);
       return {
-        tunnels: [...tunnels]
-          .filter(([, entry]) => targetSlot === null || entry.slot === targetSlot)
-          .map(([localPort, entry]) => entry.relay?.status()
-            ?? { localPort, phonePort: null, state: "connecting", connections: 0 }),
+        tunnels: [...tunnels.values()]
+          .filter((entry) => targetSlot === null || entry.slot === targetSlot)
+          .map((entry) => entry.relay?.status()
+            ?? { localPort: entry.localPort, phonePort: null, state: "connecting", connections: 0 }),
         idleSeconds: CLOUD_PHONE_IDLE_SECONDS,
       };
     },
@@ -1647,10 +1650,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         || (args?.all === true && args?.slot === undefined && !process.env.DAEX_CLOUD_PHONE_SLOT?.trim());
       const targetSlot = stopAllSlots ? null : resolveSlot(args);
       const stopped: number[] = [];
-      for (const [port, entry] of [...tunnels]) {
-        if ((targetSlot === null || entry.slot === targetSlot) && (localPort === null || localPort === port)) {
-          stopTunnel(port, entry);
-          stopped.push(port);
+      for (const [key, entry] of [...tunnels]) {
+        if ((targetSlot === null || entry.slot === targetSlot) && (localPort === null || localPort === entry.localPort)) {
+          stopTunnel(key, entry);
+          stopped.push(entry.localPort);
         }
       }
       return { stopped };
@@ -2460,7 +2463,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     dispose(): void {
       closing = true;
       stopWatchingAccount?.();
-      for (const [port, entry] of [...tunnels]) stopTunnel(port, entry);
+      for (const [key, entry] of [...tunnels]) stopTunnel(key, entry);
       for (const preview of expoBySlot.values()) {
         void preview.dispose().catch(() => deps.logger?.warn?.("expo.cloud_metro_stop_failed"));
       }
