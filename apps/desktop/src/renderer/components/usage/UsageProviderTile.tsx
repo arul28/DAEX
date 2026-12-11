@@ -345,23 +345,29 @@ export function ProviderBentoTile({
           <TileHeadroomRing percentLeft={primary?.percentLeft ?? null} brandColor={brandColor} />
         </div>
 
-        {secondaryWindows.length > 0 ? (
+        {!wide || secondaryWindows.length > 0 ? (
           <div className="usage-bento-windows">
-            {secondaryWindows.map((card) => {
-              const familyName = usageWindowFamilyName({ label: card.label });
-              return (
-                <span
-                  key={card.key}
-                  className="usage-bento-window"
-                  data-level={usageLeftLevel(card.percentLeft) ?? undefined}
-                >
-                  <UsageWindowMarks window={{ label: card.label }} size={11} />
-                  <span className="usage-bento-window-kind">{usageWindowShortKind({ label: card.label })}</span>
-                  {familyName ? <span className="usage-bento-window-family">{familyName}</span> : null}
-                  <b>{Math.round(card.percentLeft)}%</b>
-                </span>
-              );
-            })}
+            {secondaryWindows.length > 0 ? (
+              secondaryWindows.map((card) => {
+                const kindLabel = usageWindowShortKind({ label: card.label });
+                const familyName = usageWindowFamilyName({ label: card.label });
+                const pct = Math.round(card.percentLeft);
+                return (
+                  <span
+                    key={card.key}
+                    className="usage-bento-window"
+                    data-level={usageLeftLevel(card.percentLeft) ?? undefined}
+                    title={`${kindLabel}${familyName ? ` · ${familyName}` : ""} · ${pct}% left`}
+                  >
+                    <UsageWindowMarks window={{ label: card.label }} size={11} />
+                    <span className="usage-bento-window-kind">{kindLabel}</span>
+                    <b>{pct}%</b>
+                  </span>
+                );
+              })
+            ) : left != null ? (
+              <span className="usage-bento-windows-quiet">Single window</span>
+            ) : null}
           </div>
         ) : null}
 
