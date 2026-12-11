@@ -2400,20 +2400,6 @@ export function settingsTabForRoute(route: string): SettingsTabId {
   return resolveSettingsTab(url.searchParams.get("tab")) ?? DEFAULT_SETTINGS_TAB;
 }
 
-/**
- * Whether a route is a machine-scoped settings page: Providers or Machines
- * (a picked machine), or one of This computer's own pages (Advanced,
- * Appearance, Browser). Those describe one computer, so a
- * project must never remember one as its place to return to. General is
- * where Settings opens, as Overview was, so it is remembered like Overview.
- */
-export function isMachineScopedSettingsRoute(route: string): boolean {
-  const pathname = route.split(/[?#]/, 1)[0] ?? "";
-  if (pathname !== "/settings" && !pathname.startsWith("/settings/")) return false;
-  const tab = settingsTabForRoute(route);
-  return isMachineSettingsTab(tab) || (isThisComputerOnlyTab(tab) && tab !== "general");
-}
-
 /** The route a palette entry or deeplink should navigate to. */
 /**
  * The scope for one card's anchor, or null when the anchor is not a manifest

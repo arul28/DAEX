@@ -233,6 +233,7 @@ import {
 } from "./extraProviderQuota";
 import { createMuseQuotaStore, type MuseQuotaStore } from "./museLiveQuota";
 import { createAntigravityQuotaReader } from "./antigravityLiveQuota";
+import { onProviderLoginChanged } from "../ai/providerLoginChanged";
 import { PROVIDER_DISPLAY_NAME } from "../../../shared/providers";
 import { localDayKey, localDayOffset, localDayStart } from "./localDay";
 import {
@@ -6760,9 +6761,24 @@ export function createUsageTrackingService({
   }
 
   let startedOnce = false;
+  let unsubscribeLoginChanged: (() => void) | null = null;
   function start() {
     if (pollingEnabled) return;
     pollingEnabled = true;
+    unsubscribeLoginChanged?.();
+    unsubscribeLoginChanged = onProviderLoginChanged((provider) => {
+      if (provider === "antigravity") {
+        antigravityQuota.invalidate();
+      }
+      if (!pollingEnabled || extraPollsDisabled()) return;
+      peerQuota.refresh({ force: true });
+      void poll({ reason: "automatic" }).catch((error: unknown) => {
+        logger?.warn?.("usage.login_change_poll_failed", {
+          provider,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      });
+    });
     const firstStart = !startedOnce;
     startedOnce = true;
     if (firstStart && diskCachedSnapshot) {
@@ -6793,6 +6809,8 @@ export function createUsageTrackingService({
 
   function stop() {
     pollingEnabled = false;
+    unsubscribeLoginChanged?.();
+    unsubscribeLoginChanged = null;
     if (pollTimer) {
       clearTimeout(pollTimer);
       pollTimer = null;

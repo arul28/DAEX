@@ -182,15 +182,31 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
   const [settle, setSettle] = useState<{ key: string; n: number } | null>(null);
   const handleRefs = useRef(new Map<string, HTMLButtonElement>());
   const focusAfterMoveRef = useRef<string | null>(null);
+  const statusGenRef = useRef(0);
 
   const settleCard = useCallback((key: string) => {
     setSettle((current) => ({ key, n: (current?.n ?? 0) + 1 }));
+  }, []);
+
+  const refreshAvailableModels = useCallback(() => {
+    const target = pinRef.current;
+    const gen = ++statusGenRef.current;
+    void window.ade?.ai?.getStatus?.({}, target).then(
+      (status) => {
+        if (statusGenRef.current !== gen || pinRef.current?.key !== target?.key) return;
+        setAvailableModelIds(deriveConfiguredModelIds(status ?? null));
+      },
+      (error: unknown) => {
+        console.warn("[fallback-chain] couldn't refresh available models", error);
+      },
+    );
   }, []);
 
   // The chain, the models and the accounts, read once per open from the
   // chat's own machine. Keyed on the pin's key, never the pin object.
   useEffect(() => {
     let alive = true;
+    const gen = ++statusGenRef.current;
     setLoaded({ kind: "loading" });
     const target = pinRef.current;
     void withChatPin(target, (chatPin) => apiRef.current.getFallbackChain({ sessionId }, chatPin)).then(
@@ -220,9 +236,9 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
     void (async () => {
       try {
         const status = await window.ade?.ai?.getStatus?.({}, target);
-        if (alive) setAvailableModelIds(deriveConfiguredModelIds(status ?? null));
+        if (alive && statusGenRef.current === gen) setAvailableModelIds(deriveConfiguredModelIds(status ?? null));
       } catch {
-        if (alive) setAvailableModelIds([]);
+        if (alive && statusGenRef.current === gen) setAvailableModelIds([]);
       }
     })();
     setAccountsError(false);
@@ -240,7 +256,10 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
         );
       }
     }
-    return () => { alive = false; };
+    return () => {
+      alive = false;
+      statusGenRef.current += 1;
+    };
   }, [pinKey, sessionId]);
 
   useEffect(() => {
@@ -609,6 +628,7 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
                         }}
                         availableModelIds={availableModelIds}
                         constrainToAvailableModelIds={availableModelIds.length > 0}
+                        onRuntimeCatalogRefreshed={refreshAvailableModels}
                         // A step carries a model, not a preset or a stored key,
                         // so Custom picks and key-bound rows would be dropped.
                         listsHarnessPresets={false}

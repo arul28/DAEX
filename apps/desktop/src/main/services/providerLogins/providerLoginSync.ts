@@ -92,7 +92,7 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
     saveSetting,
     runApply: apply.runApply,
     loadApplied: apply.loadApplied,
-    isAppliedBundle: apply.isAppliedBundle,
+    appliedBundleSource: apply.appliedBundleSource,
     ownedPlaceFor: apply.ownedPlaceFor,
     noteOwnedCopy: apply.noteOwnedCopy,
     appliedSourceOf: apply.appliedSourceOf,

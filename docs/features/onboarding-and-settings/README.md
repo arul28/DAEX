@@ -669,8 +669,10 @@ their own value on their own line. A project's value beats a computer's, and
   quitting, and the browser's tab limit, downloads and search engine. The brain
   reaches them over the desktop bridge (`shared/desktopAppSettings.ts`).
 - **Settings holds the project sidebar open**: its toggle is disabled and
-  Mod+B does nothing; leaving restores the saved preference. A machine-scoped
-  page is never kept as a project's start page (`isMachineScopedSettingsRoute`).
+  Mod+B does nothing; leaving restores the saved preference. Leaving Settings
+  and returning restores the last Settings page and sub-page (including
+  Providers and machine-scoped pages), while explicit deeplinks still open
+  their target.
 
 **General** has Needs attention, the You and This machine cards, and the DAEX
 card (version, track, the one restart action, automatic installs, an update
