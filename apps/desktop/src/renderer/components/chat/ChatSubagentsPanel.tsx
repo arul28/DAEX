@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  ArrowBendDownRight,
   CaretDown,
   CaretRight,
   ChatCircleText,
@@ -60,7 +61,7 @@ import { BottomDrawerSection } from "./BottomDrawerSection";
 import { GoalCard, type GoalCardProps } from "./GoalCard";
 import { ChatSubagentGlyph, chatSubagentColor, chatSubagentDisplayName, resolveKnownSubagentProvider } from "./chatSubagentIdentity";
 import { chatToolProvider } from "../../../shared/sessionSpawnNesting";
-import { selfHealBackgroundSnapshots } from "./chatPaneSelfHeal";
+import { selfHealBackgroundSnapshots, paneRowChildSessionId } from "./chatPaneSelfHeal";
 import { navigateToSpawnedChat } from "./spawnNavigation";
 import { requestChatActionsPane } from "./chatActionsPaneRequests";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
@@ -79,19 +80,21 @@ const PANE_UI_STORAGE_PREFIX = "ade.chat.paneUi.v1";
 const PANE_CLEARED_STORAGE_PREFIX = "ade.chat.paneCleared.v1";
 const PANE_STORAGE_ENTRY_CAP = 100;
 
+type EarlierPaneSectionKey = Extract<PaneSectionKey, "subagents" | "managing" | "background" | "schedule">;
+
 type PaneUiStorageState = {
   collapsed: Partial<Record<PaneSectionKey, boolean>>;
-  earlier: Partial<Record<Extract<PaneSectionKey, "subagents" | "background" | "schedule">, boolean>>;
+  earlier: Partial<Record<EarlierPaneSectionKey, boolean>>;
 };
 
-type PaneClearedStorageState = Record<Extract<PaneSectionKey, "subagents" | "background" | "schedule">, string[]>;
+type PaneClearedStorageState = Record<EarlierPaneSectionKey, string[]>;
 
 type PaneStorage = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
 
 const EMPTY_PANE_UI_STATE: PaneUiStorageState = { collapsed: {}, earlier: {} };
-const EMPTY_PANE_CLEARED_STATE: PaneClearedStorageState = { subagents: [], background: [], schedule: [] };
-const PANE_SECTION_KEYS: PaneSectionKey[] = ["progress", "tasks", "subagents", "shells", "background", "schedule"];
-const PANE_EARLIER_SECTION_KEYS = ["subagents", "background", "schedule"] as const;
+const EMPTY_PANE_CLEARED_STATE: PaneClearedStorageState = { subagents: [], managing: [], background: [], schedule: [] };
+const PANE_SECTION_KEYS: PaneSectionKey[] = ["progress", "tasks", "subagents", "managing", "shells", "background", "schedule"];
+const PANE_EARLIER_SECTION_KEYS = ["subagents", "managing", "background", "schedule"] as const;
 
 function subagentIdentity(snapshot: ChatSubagentSnapshot): string {
   return snapshot.agentId?.trim() || snapshot.taskId;
@@ -289,11 +292,14 @@ type GlyphCategory = "subagent" | "background";
 
 /* ── Section header — sentence case, paper-section feel ── */
 
-type SectionTone = "subagent" | "shells" | "background" | "workflow" | "scheduled" | "proof" | "sources" | "neutral";
+type SectionTone = "subagent" | "managing" | "shells" | "background" | "workflow" | "scheduled" | "proof" | "sources" | "neutral";
 
 /** Each section's icon, drawn left of its label in the section's color. */
 const SECTION_ICON: Record<SectionTone, { Icon: Icon; className: string }> = {
   subagent: { Icon: TreeStructure, className: "text-[color:var(--color-accent,#A78BFA)]/80" },
+  // Chats in other lanes that report back here: the reverse of a child's
+  // "Reporting to" arrow (`ArrowBendUpLeft`).
+  managing: { Icon: ArrowBendDownRight, className: "text-[color:var(--color-accent,#A78BFA)]/80" },
   shells: { Icon: Terminal, className: "text-cyan-300/75" },
   background: { Icon: TerminalWindow, className: "text-cyan-300/75" },
   workflow: { Icon: ListChecks, className: "text-amber-300/75" },
@@ -1499,6 +1505,7 @@ export type SubagentSelection = {
 
 export function ChatSubagentsPanel({
   sessionId,
+  parentLaneId = null,
   snapshots,
   events,
   onSelectSubagent,
@@ -1539,6 +1546,12 @@ export function ChatSubagentsPanel({
   onRetryTerminalWatches,
 }: {
   sessionId?: string | null;
+  /**
+   * This chat's lane. A child chat in another lane that reports back is listed
+   * under Managing; one in this lane is a subagent. Without it the panel reads
+   * the lane from the machine's sessions.
+   */
+  parentLaneId?: string | null;
   snapshots: ChatSubagentSnapshot[];
   events: AgentChatEventEnvelope[];
   onSelectSubagent?: (selection: SubagentSelection) => void;
@@ -1716,21 +1729,21 @@ export function ChatSubagentsPanel({
     }));
   }, [updatePaneUi]);
 
-  const toggleEarlier = useCallback((section: "subagents" | "background" | "schedule") => {
+  const toggleEarlier = useCallback((section: EarlierPaneSectionKey) => {
     updatePaneUi((current) => ({
       ...current,
       earlier: { ...current.earlier, [section]: current.earlier[section] !== true },
     }));
   }, [updatePaneUi]);
 
-  const clearEarlier = useCallback((section: "subagents" | "background" | "schedule", ids: string[]) => {
+  const clearEarlier = useCallback((section: EarlierPaneSectionKey, ids: string[]) => {
     updatePaneCleared((current) => ({
       ...current,
       [section]: [...new Set([...current[section], ...ids])],
     }));
   }, [updatePaneCleared]);
 
-  const restoreCleared = useCallback((section: "subagents" | "background" | "schedule") => {
+  const restoreCleared = useCallback((section: EarlierPaneSectionKey) => {
     updatePaneCleared((current) => ({ ...current, [section]: [] }));
   }, [updatePaneCleared]);
 
@@ -1745,11 +1758,12 @@ export function ChatSubagentsPanel({
   const scope = useChatRuntimeScope();
   // Self-healed first, so every count, cap, grouping and label below reads the
   // truthful status rather than a "running" the event stream never closed.
-  const { rows: healedSnapshots, childById } = useChatSubagentRows(
+  const { rows: healedSnapshots, childById, managedChildIds } = useChatSubagentRows(
     sessionId,
     snapshots,
     childChatStatuses,
     runtimeAlive,
+    parentLaneId,
   );
   // The workflow card owns these rows, so it reads the same healed status:
   // a run whose runtime died must not stay "Active" with a live Stop.
@@ -1763,12 +1777,14 @@ export function ChatSubagentsPanel({
     [backgroundItems, runtimeAlive],
   );
 
-  const { subagents, runningCount, completedCount, bgRunningCount } = useMemo(() => {
+  const { subagents, managed, runningCount, completedCount, bgRunningCount } = useMemo(() => {
     // ONE merged subagent list — foreground + background-run agents together.
     // Filter OUT historical command-as-subagent snapshots (old chats persisted
     // background shell commands as subagents); the shared predicate keys on
-    // taskType/agentType/description.
+    // taskType/agentType/description. Chats in another lane that report back
+    // go to their own list (Managing).
     const list: ChatSubagentSnapshot[] = [];
+    const managedList: ChatSubagentSnapshot[] = [];
     let running = 0;
     let completed = 0;
     let bgRunning = 0;
@@ -1781,7 +1797,11 @@ export function ChatSubagentsPanel({
       })) {
         continue;
       }
-      list.push(snap);
+      // `paneRowChildSessionId` also reads a `chat:<id>` row that names the
+      // child without setting `childSessionId`, the same id the roster filed.
+      const managedChildId = paneRowChildSessionId(snap);
+      if (managedChildId != null && managedChildIds.has(managedChildId)) managedList.push(snap);
+      else list.push(snap);
       if (snap.status === "running") {
         running += 1;
         if (snap.background) bgRunning += 1;
@@ -1793,11 +1813,12 @@ export function ChatSubagentsPanel({
     // re-sort by running/status, which would make rows jump as agents complete.
     return {
       subagents: list,
+      managed: managedList,
       runningCount: running,
       completedCount: completed,
       bgRunningCount: bgRunning,
     };
-  }, [healedSnapshots, workflowTaskIds]);
+  }, [healedSnapshots, managedChildIds, workflowTaskIds]);
 
   const [expandedFinishedIds, setExpandedFinishedIds] = useState<Set<string>>(() => new Set());
   const annotatedSubagents = useMemo(() => annotateSubagentTree(subagents), [subagents]);
@@ -1852,6 +1873,7 @@ export function ChatSubagentsPanel({
   }, [annotatedSubagents, expandedFinishedIds, hiddenDescendantIds, subagents]);
 
   const clearedSubagentIds = useMemo(() => new Set(paneCleared.subagents), [paneCleared.subagents]);
+  const clearedManagedIds = useMemo(() => new Set(paneCleared.managing), [paneCleared.managing]);
   const clearedBackgroundIds = useMemo(() => new Set(paneCleared.background), [paneCleared.background]);
   const clearedScheduleIds = useMemo(() => new Set(paneCleared.schedule), [paneCleared.schedule]);
 
@@ -1875,6 +1897,12 @@ export function ChatSubagentsPanel({
       earlier: visible(grouped.earlier),
     };
   }, [clearedSubagentIds, hiddenDescendantIds, isPinnedSubagent, subagents]);
+  const managedGroups = useMemo(() => groupPaneSectionItems(managed, {
+    isEarlier: isEarlierSubagentSnapshot,
+    // Same rule as Subagents: Clear hides finished chats, a working one comes back.
+    isCleared: (snapshot) => snapshot.status !== "running" && clearedManagedIds.has(snapshot.taskId),
+    isPinned: isPinnedSubagent,
+  }), [clearedManagedIds, isPinnedSubagent, managed]);
   const backgroundGroups = useMemo(() => groupPaneSectionItems(healedBackgroundItems, {
     isEarlier: isEarlierBackgroundItem,
     isCleared: (snapshot) => clearedBackgroundIds.has(snapshot.id),
@@ -1919,6 +1947,13 @@ export function ChatSubagentsPanel({
           snapshot.status === "failed" || isPinnedSubagent(snapshot)
         ))
   ), [failedSubagentFold.rest, isPinnedSubagent, showAll.subagents]);
+  const cappedManaged = useMemo(() => (
+    showAll.managing
+      ? { visible: managedGroups.active, hiddenCount: 0 }
+      : capPaneSectionItems(managedGroups.active, SUBAGENTS_ACTIVE_CAP, (snapshot) => (
+          snapshot.status === "failed" || isPinnedSubagent(snapshot)
+        ))
+  ), [isPinnedSubagent, managedGroups.active, showAll.managing]);
   const cappedBackground = useMemo(() => (
     showAll.background
       ? { visible: backgroundGroups.active, hiddenCount: 0 }
@@ -1955,10 +1990,10 @@ export function ChatSubagentsPanel({
     if (scheduleGroups.active.length) parts.push(`${scheduleGroups.active.length} scheduled`);
     if (scheduleGroups.earlier.length) parts.push(`${scheduleGroups.earlier.length} earlier`);
     if (completedCount) parts.push(`${completedCount} done`);
-    if (!parts.length && subagents.length) parts.push(`${subagents.length} tracked`);
+    if (!parts.length && subagents.length + managed.length) parts.push(`${subagents.length + managed.length} tracked`);
     if (!parts.length) parts.push("idle");
     return parts.join(" · ");
-  }, [backgroundGroups.active.length, completedCount, runningCount, workflowRunningCount, bgRunningCount, scheduleGroups.active.length, scheduleGroups.earlier.length, subagents.length]);
+  }, [backgroundGroups.active.length, completedCount, runningCount, workflowRunningCount, bgRunningCount, scheduleGroups.active.length, scheduleGroups.earlier.length, subagents.length, managed.length]);
 
   const takeover = (snap: ChatSubagentSnapshot) => {
     setExpandedTaskId(null);
@@ -2067,6 +2102,12 @@ export function ChatSubagentsPanel({
     { count: subagentNeedsYouCount, text: subagentNeedsYouCount === 1 ? "needs you" : "need you" },
     { count: subagentFailedCount, text: "failed" },
   ]);
+  const managedNeedsYouCount = managedGroups.active.filter(subagentNeedsYou).length;
+  const managedHintParts = compactPaneHint([
+    { count: managedGroups.active.filter((item) => item.status === "running" && !subagentNeedsYou(item)).length, text: "running" },
+    { count: managedNeedsYouCount, text: managedNeedsYouCount === 1 ? "needs you" : "need you" },
+    { count: managedGroups.active.filter((item) => item.status === "failed").length, text: "failed" },
+  ]);
   const backgroundRunningCount = backgroundGroups.active.filter((item) => item.status === "running").length;
   const backgroundFailedCount = backgroundGroups.active.filter((item) => item.status === "failed").length;
   const scheduleRunningCount = scheduleGroups.active.filter((item) => item.status === "running").length;
@@ -2078,18 +2119,20 @@ export function ChatSubagentsPanel({
   const hasGoal = chatGoalIsLive(goalCard?.goal);
   const hasTasks = (taskList?.items.length ?? 0) > 0;
   const hasSubagents = subagents.length > 0;
+  const hasManaged = managed.length > 0;
   const hasWorkflowRuns = workflowTaskIds.size > 0;
   const hasBackground = healedBackgroundItems.length > 0;
   const hasScheduled = scheduleItems.length > 0;
   const hasWatches = terminalWatches.length > 0;
   const hasTerminalsReadFailure = Boolean(shellsLoadFailure || terminalWatchesLoadFailure);
-  const hasAnything = Boolean(teamCard) || hasGoal || hasTasks || hasSubagents || hasWorkflowRuns || shells.length > 0
+  const hasAnything = Boolean(teamCard) || hasGoal || hasTasks || hasSubagents || hasManaged || hasWorkflowRuns || shells.length > 0
     || hasTerminalsReadFailure || hasWatches || hasBackground || hasScheduled;
   const retryTerminalsRead = () => {
     if (shellsLoadFailure) onRetryShells?.();
     if (terminalWatchesLoadFailure) onRetryTerminalWatches?.();
   };
-  const renderSubagentPaneRow = (snap: ChatSubagentSnapshot) => (
+  // `flat`: a Managing row. Those chats are direct children, never a tree.
+  const renderSubagentPaneRow = (snap: ChatSubagentSnapshot, flat = false) => (
     <SubagentRow
       snapshot={snap}
       selected={selectedTaskId === snap.taskId
@@ -2098,9 +2141,9 @@ export function ChatSubagentsPanel({
       probing={probingTaskId === snap.taskId}
       canViewFullTranscript={canTakeover}
       category={snap.background ? "background" : "subagent"}
-      depth={treeById.get(subagentIdentity(snap))?.depth ?? subagentTreeDepth(snap, healedSnapshots)}
-      treePrefix={treeById.get(subagentIdentity(snap))?.prefix ?? ""}
-      collapsedDescendantCount={collapsedCountById.get(subagentIdentity(snap)) ?? 0}
+      depth={flat ? 0 : treeById.get(subagentIdentity(snap))?.depth ?? subagentTreeDepth(snap, healedSnapshots)}
+      treePrefix={flat ? "" : treeById.get(subagentIdentity(snap))?.prefix ?? ""}
+      collapsedDescendantCount={flat ? 0 : collapsedCountById.get(subagentIdentity(snap)) ?? 0}
       onToggleCollapsedSubtree={() => {
         const id = subagentIdentity(snap);
         setExpandedFinishedIds((current) => {
@@ -2131,6 +2174,7 @@ export function ChatSubagentsPanel({
       onClick={() => handleRowClick(snap)}
     />
   );
+  const renderManagedPaneRow = (snap: ChatSubagentSnapshot) => renderSubagentPaneRow(snap, true);
 
   const body = (
     <div className="flex flex-col font-sans">
@@ -2179,7 +2223,7 @@ export function ChatSubagentsPanel({
             : `${subagentGroups.active.length}`}
           groups={subagentGroups} capped={cappedSubagents} paneUi={paneUi} sticky={stickyHeaders}
           idOf={(snap) => snap.taskId}
-          renderActiveRow={renderSubagentPaneRow} renderEarlierRow={renderSubagentPaneRow}
+          renderActiveRow={(snap) => renderSubagentPaneRow(snap)} renderEarlierRow={(snap) => renderSubagentPaneRow(snap)}
           onToggleCollapsed={() => toggleSection("subagents")} onToggleEarlier={() => toggleEarlier("subagents")}
           onClear={(ids) => clearEarlier("subagents", ids)} onRestore={() => restoreCleared("subagents")}
           onShowAll={() => setShowAll((current) => ({ ...current, subagents: true }))} showAll={showAll.subagents === true}
@@ -2194,6 +2238,24 @@ export function ChatSubagentsPanel({
               setFailedFoldOpen(null);
             },
           } : null}
+        />
+      ) : null}
+
+      {/* ── Managing: chats in other lanes that report back to this chat ── */}
+      {hasManaged ? (
+        <PaneScalableSection
+          sectionKey="managing" label="Managing" tone="managing" cap={SUBAGENTS_ACTIVE_CAP}
+          hint={managedHintParts.full
+            ? <FitText full={managedHintParts.full} compact={managedHintParts.compact} />
+            : `${managedGroups.active.length}`}
+          groups={managedGroups} capped={cappedManaged} paneUi={paneUi} sticky={stickyHeaders}
+          idOf={(snap) => snap.taskId}
+          renderActiveRow={renderManagedPaneRow} renderEarlierRow={renderManagedPaneRow}
+          onToggleCollapsed={() => toggleSection("managing")} onToggleEarlier={() => toggleEarlier("managing")}
+          onClear={(ids) => clearEarlier("managing", ids)} onRestore={() => restoreCleared("managing")}
+          onShowAll={() => setShowAll((current) => ({ ...current, managing: true }))} showAll={showAll.managing === true}
+          hasPrecedingSection={Boolean(hasGoal || hasTasks || hasSubagents)} showAllLabel={`${cappedManaged.hiddenCount} more`}
+          animateEarlierRows subagentTaskIdOf={(snap) => snap.taskId}
         />
       ) : null}
 
@@ -2253,7 +2315,7 @@ export function ChatSubagentsPanel({
           onToggleCollapsed={() => toggleSection("background")} onToggleEarlier={() => toggleEarlier("background")}
           onClear={(ids) => clearEarlier("background", ids)} onRestore={() => restoreCleared("background")}
           onShowAll={() => setShowAll((current) => ({ ...current, background: true }))} showAll={showAll.background === true}
-          hasPrecedingSection={Boolean(hasGoal || hasTasks || hasSubagents)}
+          hasPrecedingSection={Boolean(hasGoal || hasTasks || hasSubagents || hasManaged)}
         />
       ) : null}
 
@@ -2293,7 +2355,7 @@ export function ChatSubagentsPanel({
           onToggleCollapsed={() => toggleSection("schedule")} onToggleEarlier={() => toggleEarlier("schedule")}
           onClear={(ids) => clearEarlier("schedule", ids)} onRestore={() => restoreCleared("schedule")}
           onShowAll={() => setShowAll((current) => ({ ...current, schedule: true }))} showAll={showAll.schedule === true}
-          hasPrecedingSection={Boolean(hasGoal || hasTasks || hasSubagents || hasBackground)}
+          hasPrecedingSection={Boolean(hasGoal || hasTasks || hasSubagents || hasManaged || hasBackground)}
           animateActiveRows={false} keepEmptyActiveList={false}
         />
       ) : null}

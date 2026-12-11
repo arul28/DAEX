@@ -1643,6 +1643,25 @@ extension WorkSessionDestinationView {
   /// Unwraps `remote:<deviceId>:<chatId>` for cross-machine children and routes
   /// to the parent's own machine/lane instead of the child's lane.
   func openParentSession() {
+    // A chat the CTO or a scout started reports to that page, not to another
+    // chat in Work: the same page desktop's link opens. The project CTO has no
+    // `parentBotId` (only scouts do), so its own id comes from the project.
+    if let row = session ?? initialSession, row.isCtoChild {
+      // A chat view can stay open from another project without switching the
+      // active one. Its project CTO is not this project's CTO, so the link
+      // opens the Hub's Scout list instead of naming the wrong CTO.
+      let activeProjectId = syncService.activeProjectId
+      let chatProjectId = syncService.fleetChatLocation(sessionId: row.id)?.projectId
+      let sameProject = activeProjectId != nil && (chatProjectId == nil || chatProjectId == activeProjectId)
+      // A project page needs an open project: with none, the link goes to the
+      // Hub's Scouts list (as `daex://bot/<id>` does) instead of a page the
+      // root cannot open.
+      let scoutInProject = row.parentBotId != nil || sameProject
+      let target: BotsStore.OpenTarget = activeProjectId != nil && scoutInProject ? .projectTab : .hub
+      let botId = row.parentBotId ?? (sameProject ? syncService.activeProjectCtoBotId : nil)
+      BotsStore.shared.requestOpen(botId: botId, target: target)
+      return
+    }
     guard let rawParentId = composerChatSummary?.orchestrationParentSessionId?
       .trimmingCharacters(in: .whitespacesAndNewlines),
       !rawParentId.isEmpty,

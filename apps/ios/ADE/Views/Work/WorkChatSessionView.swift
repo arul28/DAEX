@@ -2109,10 +2109,13 @@ struct WorkChatSessionView: View {
     // so the Accept / Decline actions are always in reach instead of scrolled
     // off the top of the transcript.
 
+    // Only a chat that reports back names its parent. A chat that does not
+    // report back (a peer) shows no parent link, the same as desktop.
     if let parentId = chatSummaryContext.orchestrationParentSessionId?
       .trimmingCharacters(in: .whitespacesAndNewlines),
        !parentId.isEmpty,
        parentId != session.id,
+       chatSummaryContext.spawnKind == .subagent,
        let onOpenParentSession {
       WorkSubagentLineageBreadcrumb(
         parentTitle: chatSummaryContext.parentTitle,
@@ -2180,6 +2183,7 @@ struct WorkChatSessionView: View {
       .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let hasBreadcrumb = !parentId.isEmpty
       && parentId != session.id
+      && chatSummaryContext.spawnKind == .subagent
       && onOpenParentSession != nil
     let hasError = errorMessageSnapshot != nil
       && !hostUnreachable
@@ -5714,7 +5718,7 @@ private struct WorkSubagentLineageBreadcrumb: View {
 
   private var sourceLabel: String {
     let trimmed = parentTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    return trimmed.isEmpty ? "another chat" : trimmed
+    return trimmed.isEmpty ? "its parent chat" : trimmed
   }
 
   var body: some View {
@@ -5725,7 +5729,7 @@ private struct WorkSubagentLineageBreadcrumb: View {
           .foregroundStyle(ADEColor.accent)
 
         VStack(alignment: .leading, spacing: 1) {
-          Text("Started by")
+          Text("Reporting to")
             .font(.caption2.weight(.semibold))
             .foregroundStyle(ADEColor.accent)
           Text(sourceLabel)
@@ -5752,8 +5756,8 @@ private struct WorkSubagentLineageBreadcrumb: View {
       .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
     .buttonStyle(.plain)
-    .accessibilityLabel("Started by \(sourceLabel)")
-    .accessibilityHint("Opens the chat that started this one.")
+    .accessibilityLabel("Reporting to \(sourceLabel)")
+    .accessibilityHint("Opens the chat this one reports to.")
   }
 }
 
