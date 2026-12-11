@@ -67,6 +67,7 @@ export function formatCountdownShort(ms: number): string {
  * visual language says not to do.
  */
 export function shortWindowLabel(window: UsageWindowLabelInput): string {
+  if (window.label?.trim()) return window.label.trim();
   switch (window.windowType) {
     case "five_hour": {
       const minutes = window.windowDurationMs ? Math.round(window.windowDurationMs / 60_000) : 300;

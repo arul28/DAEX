@@ -318,6 +318,11 @@ func adeUsageAccountSubtitle(_ status: MobileUsageProviderStatus?) -> String? {
 }
 
 func adeUsageWindowLabel(_ window: MobileUsageQuotaWindow) -> String {
+  // A provider-split bucket names itself in full ("Weekly · Gemini"); its
+  // bare type would collide with the other bucket of the same type.
+  if let explicit = window.label?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+    return explicit
+  }
   if window.windowType == "five_hour",
      let durationMs = window.windowDurationMs,
      durationMs > 0 {
@@ -780,9 +785,11 @@ struct ADEUsageLimitCard: Identifiable, Equatable {
 /// Where a window label sorts: the short rolling window first, then weekly,
 /// then monthly, then anything else.
 func adeUsageWindowRank(_ label: String) -> Int {
-  if label.hasSuffix("-hour") || label.hasSuffix("-min") { return 0 }
-  if label == "Weekly" { return 1 }
-  if label == "Monthly" { return 2 }
+  // A provider-split bucket keeps its family ("Weekly · Gemini"): the family
+  // decides the order, the group only separates two cards of one family.
+  if label.range(of: #"^\d+(\.\d+)?-(min|hour)(\s|·|$)"#, options: .regularExpression) != nil { return 0 }
+  if label == "Weekly" || label.hasPrefix("Weekly ·") { return 1 }
+  if label == "Monthly" || label.hasPrefix("Monthly ·") { return 2 }
   return 3
 }
 

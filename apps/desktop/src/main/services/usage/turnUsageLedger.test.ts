@@ -20,6 +20,7 @@ import {
   type TurnUsageSessionFacts,
 } from "./turnUsageLedger";
 import { createTurnUsageSessionDirectory } from "./turnUsageSessionDirectory";
+import { estimateQuotaBurnRates, quotaSampleKey } from "./quotaBurnRate";
 import { loadNodeSqlite } from "../projects/readOnlySqlite";
 import {
   ONE_HOUR_CACHE_WRITE_MULTIPLIER,
@@ -687,6 +688,50 @@ describe("quota samples", () => {
       { v: 1, at, provider: "claude", accountId: "claude:local", windowType: "five_hour", percentUsed: 12.5, resetsAt: RESET_A },
       { v: 1, at, provider: "claude", accountId: "claude:work", windowType: "weekly", percentUsed: 40, resetsAt: RESET_B },
     ]);
+  });
+
+  it("keeps two buckets of one window type apart in history", () => {
+    // Antigravity meters Gemini and Claude/GPT as two independent weeklies.
+    // Sharing one history made their different fills look like one window.
+    const samples = quotaSamplesFromSnapshot({
+      windows: [
+        usageWindow({ provider: "antigravity", windowType: "weekly", label: "Weekly · Gemini", percentUsed: 90, resetsAt: RESET_A }),
+        usageWindow({ provider: "antigravity", windowType: "weekly", label: "Weekly · Claude & GPT", percentUsed: 0, resetsAt: RESET_B }),
+      ],
+    }, T0);
+    expect(samples.map((sample) => sample.bucket)).toEqual(["Weekly · Gemini", "Weekly · Claude & GPT"]);
+    expect(quotaSampleKey(samples[0]!)).not.toBe(quotaSampleKey(samples[1]!));
+  });
+
+  it("attributes a split bucket only its own model family's turns", () => {
+    // Gemini and Claude/GPT move independently; counting every Antigravity
+    // turn in both histories would double the dollars-per-percent of each.
+    const at = (seconds: number) => new Date(T0 + seconds * 1000).toISOString();
+    const sample = (bucket: string, percentUsed: number, seconds: number): AdeQuotaSample => ({
+      v: 1,
+      at: at(seconds),
+      provider: "antigravity",
+      accountId: "antigravity:local",
+      windowType: "weekly",
+      bucket,
+      percentUsed,
+      resetsAt: "2026-10-01T00:00:00.000Z",
+    });
+    const samples = [
+      sample("Weekly · Gemini", 0, 0),
+      sample("Weekly · Gemini", 10, 60),
+      sample("Weekly · Claude & GPT", 0, 0),
+      sample("Weekly · Claude & GPT", 10, 60),
+    ];
+    const turns = [
+      row({ at: at(30), provider: "antigravity", accountKey: "antigravity:local", servedModel: "antigravity/gemini-4-neon", apiEquivalentUsd: 1 }),
+      row({ at: at(40), provider: "antigravity", accountKey: "antigravity:local", servedModel: "antigravity/claude-opus-5-5", apiEquivalentUsd: 9 }),
+    ];
+
+    const rates = estimateQuotaBurnRates({ samples, turns, nowMs: T0 + 120_000 });
+    const byBucket = new Map(rates.map((rate) => [rate.bucket, rate]));
+    expect(byBucket.get("Weekly · Gemini")?.usdPerPercent).toBe(0.1);
+    expect(byBucket.get("Weekly · Claude & GPT")?.usdPerPercent).toBe(0.9);
   });
 
   it("treats a first reading, a new reset time, or a half-point move as a change", () => {

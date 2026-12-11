@@ -123,6 +123,12 @@ export type AdeQuotaSample = {
   /** `UsageWindow.accountId`, or `<provider>:local` when the host sent none. */
   accountId: string;
   windowType: string;
+  /**
+   * The window's own name when a provider splits a type into independent
+   * buckets (`UsageWindow.label`, Antigravity's "Weekly · Gemini"). Readings
+   * of two buckets of one type must not enter one history.
+   */
+  bucket?: string;
   percentUsed: number;
   resetsAt: string;
 };
@@ -223,6 +229,8 @@ export type AdeQuotaBurnRate = {
   provider: string;
   accountId: string;
   windowType: string;
+  /** The bucket this rate is for, when the provider splits a type (`UsageWindow.label`). */
+  bucket?: string;
   /** API-equivalent dollars of ADE turns for each percent the window moved. */
   usdPerPercent: number | null;
   turnsPerPercent: number | null;

@@ -140,6 +140,9 @@ func adeUsageAccountLimitRows(cards: [ADEUsageLimitCard]) -> [ADEUsageAccountLim
 /// desktop `shortWindowLabel`: the meter spans the full width, and `5h`/`wk`
 /// shorthand is what the visual language says not to do.
 func adeUsageShortWindowLabel(_ window: MobileUsageQuotaWindow) -> String {
+  if let explicit = window.label?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+    return explicit
+  }
   switch window.windowType {
   case "five_hour":
     let minutes = window.windowDurationMs.map { Int(($0 / 60_000).rounded()) } ?? 300

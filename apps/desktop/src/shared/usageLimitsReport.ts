@@ -142,7 +142,11 @@ function buildWindow(window: UsageWindow, readAtMs: number | null, nowMs: number
   const used = hasReset ? 0 : clampPercent(window.percentUsed);
   const out: UsageLimitsWindow = {
     type: window.windowType,
-    label: windowLabel({ windowType: window.windowType, windowDurationMs: window.windowDurationMs ?? null }),
+    label: windowLabel({
+      windowType: window.windowType,
+      windowDurationMs: window.windowDurationMs ?? null,
+      label: window.label ?? null,
+    }),
     percentLeft: round1(100 - used),
     resetsAt,
     resetsInMinutes: resetsAt && !hasReset ? minutesBetween(nowMs, Date.parse(resetsAt)) : null,

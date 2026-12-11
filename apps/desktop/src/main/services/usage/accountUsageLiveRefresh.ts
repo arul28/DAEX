@@ -197,6 +197,7 @@ function boundPeerWindow(value: unknown): UsageWindow | null {
   const percentUsed = finiteNumber(record.percentUsed);
   if (!provider || !windowType || !resetsAt || percentUsed === null) return null;
   const accountId = boundedString(record.accountId, MAX_PEER_ID_LENGTH);
+  const label = boundedString(record.label, MAX_PEER_ID_LENGTH);
   const resetsInMs = finiteNumber(record.resetsInMs);
   const windowDurationMs = finiteNumber(record.windowDurationMs);
   const modelBreakdown: Record<string, number> = {};
@@ -213,6 +214,7 @@ function boundPeerWindow(value: unknown): UsageWindow | null {
     percentUsed: Math.max(0, Math.min(100, percentUsed)),
     resetsAt,
     resetsInMs: resetsInMs === null ? 0 : Math.max(0, resetsInMs),
+    ...(label ? { label } : {}),
     ...(accountId ? { accountId } : {}),
     ...(windowDurationMs !== null && windowDurationMs > 0 ? { windowDurationMs } : {}),
     ...(Object.keys(modelBreakdown).length > 0 ? { modelBreakdown } : {}),

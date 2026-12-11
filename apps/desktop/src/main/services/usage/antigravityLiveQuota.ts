@@ -50,6 +50,7 @@
  */
 import os from "node:os";
 import type { UsageProviderMessage, UsageWindow, UsageWindowType } from "../../../shared/types";
+import { windowLabel } from "../../../shared/usageWindowPresentation";
 import { providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
 import { captureError } from "../../../shared/sentry/capture";
 import { resolveAcpExecutable } from "../ai/acpExecutables";
@@ -156,37 +157,54 @@ const WINDOW_TYPES: ReadonlyArray<{ window: string; type: UsageWindowType; durat
 ];
 
 /**
- * One window per kind (weekly, 5 h): the group closest to its limit, since a
- * chat on that group's models stops first. With several groups, each one's
- * use is in `modelBreakdown` under agy's group name. An unused bucket counts
- * as 0% with a reset one window from now (agy starts the window on first use).
+ * A quota group's name in a window label: agy calls them "Gemini Models" and
+ * "Claude and GPT models", which DAEX shows as "Gemini" and "Claude & GPT"
+ * after the window name ("Weekly · Gemini"). A name DAEX has not seen is kept
+ * as it is, minus a trailing "models".
+ */
+export function antigravityQuotaGroupShortName(name: string): string {
+  const trimmed = name.trim().slice(0, 80);
+  const withoutModels = trimmed.replace(/\s+models?$/i, "").trim();
+  const source = withoutModels || trimmed || "Models";
+  return source.replace(/\s+and\s+/gi, " & ");
+}
+
+/**
+ * One window per group per bucket (weekly, 5 h): agy meters its Gemini models
+ * and its Claude/GPT models as separate quotas, so "10% of the weekly left on
+ * Gemini" and "100% left on Claude" are two different allowances. The label
+ * carries the group ("Weekly · Gemini"), so no client collapses them back into
+ * one bar. An unused bucket counts as 0% with a reset one window from now
+ * (agy starts the window on first use).
  */
 export function antigravityUsageToWindows(groups: readonly AntigravityUsageGroup[], readAtMs: number, nowMs: number): UsageWindow[] {
   const accountId = localUsageAccountId("antigravity");
   const out: UsageWindow[] = [];
-  for (const { window, type, durationMs } of WINDOW_TYPES) {
-    const rows = groups.flatMap((group) => group.buckets
-      .filter((bucket) => bucket.window === window)
+  for (const group of groups) {
+    const groupLabel = antigravityQuotaGroupShortName(group.name);
+    for (const { window, type, durationMs } of WINDOW_TYPES) {
+      // One bucket per kind in a group; a repeated window is malformed input.
+      const bucket = group.buckets.find((entry) => entry.window === window);
+      if (!bucket) continue;
       // A reset that has passed: the bucket is full again, but agy has not said so yet.
-      .map((bucket) => ({
-        group: group.name,
-        percentUsed: bucket.resetsAtMs !== null && bucket.resetsAtMs <= nowMs ? 0 : Math.round((1 - bucket.remainingFraction) * 1000) / 10,
-        resetsAtMs: bucket.resetsAtMs !== null && bucket.resetsAtMs > nowMs ? bucket.resetsAtMs : nowMs + durationMs,
-      })));
-    if (!rows.length) continue;
-    const top = rows.reduce((best, row) => (row.percentUsed > best.percentUsed ? row : best));
-    const breakdown = rows.length > 1 ? Object.fromEntries(rows.map((row) => [row.group, row.percentUsed])) : null;
-    out.push({
-      provider: "antigravity",
-      windowType: type,
-      accountId,
-      percentUsed: top.percentUsed,
-      resetsAt: new Date(top.resetsAtMs).toISOString(),
-      resetsInMs: Math.max(0, top.resetsAtMs - nowMs),
-      windowDurationMs: durationMs,
-      readAt: new Date(readAtMs).toISOString(),
-      ...(breakdown ? { modelBreakdown: breakdown } : {}),
-    });
+      const percentUsed = bucket.resetsAtMs !== null && bucket.resetsAtMs <= nowMs
+        ? 0
+        : Math.round((1 - bucket.remainingFraction) * 1000) / 10;
+      const resetsAtMs = bucket.resetsAtMs !== null && bucket.resetsAtMs > nowMs
+        ? bucket.resetsAtMs
+        : nowMs + durationMs;
+      out.push({
+        provider: "antigravity",
+        windowType: type,
+        label: `${windowLabel({ windowType: type, windowDurationMs: durationMs })} · ${groupLabel}`,
+        accountId,
+        percentUsed,
+        resetsAt: new Date(resetsAtMs).toISOString(),
+        resetsInMs: Math.max(0, resetsAtMs - nowMs),
+        windowDurationMs: durationMs,
+        readAt: new Date(readAtMs).toISOString(),
+      });
+    }
   }
   return out;
 }

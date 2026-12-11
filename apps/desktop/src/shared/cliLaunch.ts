@@ -2548,9 +2548,10 @@ const ANTIGRAVITY_REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max"] 
 /**
  * ADE's effort as an `agy --effort` value; a level past Antigravity's lands on
  * `max`, an unknown one is dropped. So is one the model's row does not list:
- * given a model that takes no such level (Claude, GPT-OSS, `xhigh` on Flash),
- * agy drops the model and runs the account's default (1.5.6 and 1.5.19). With
- * no row for the model (no catalog yet), the effort is passed as chosen.
+ * given a model that takes no such level (an Orchestrator, `xhigh` on Gemini 4
+ * Carbon), agy drops the model and runs the account's default (1.5.6 and
+ * 1.5.19). With no row for the model (no catalog yet), the effort is passed as
+ * chosen.
  */
 export function antigravityEffortFlags(
   reasoningEffort: string | null | undefined,

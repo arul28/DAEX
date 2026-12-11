@@ -40129,6 +40129,7 @@ export function formatUsageSnapshot(value: unknown): string {
       windowType: asString(window.windowType) ?? "",
       windowDurationMs:
         typeof durationMs === "number" && Number.isFinite(durationMs) ? durationMs : null,
+      label: asString(window.label),
     });
     const resetsAt = asString(window.resetsAt);
     const accountId = asString(window.accountId);
@@ -40194,6 +40195,10 @@ export function formatUsageSnapshot(value: unknown): string {
       ["provider", "window", "left", "used", "resets", "account"],
       windowRows,
       "No quota windows were reported.",
+      // A split provider names each bucket in full ("Weekly · Claude & GPT").
+      // Two names can share their first 25 characters, so a shortened window
+      // column would print two different quotas as the same one.
+      { fullColumns: ["window"] },
     ),
   ];
   if (accountLines.length) {

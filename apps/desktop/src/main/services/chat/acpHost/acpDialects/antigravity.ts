@@ -74,10 +74,12 @@
  *
  * 7. Config options `model` (Gemini, Claude and GPT-OSS models on the
  *    account), `thought_level` (1.5.19: low, medium, high, xhigh) and `mode`.
- *    `thought_level` lists the current model's levels and is absent for a
- *    model with none (Claude, GPT-OSS). `session/new` also lists every full
- *    id under `models` (`gemini-3.8-flash-low`), which is where each model's
- *    levels come from (`antigravityModelEfforts`).
+ *    `thought_level` lists the current model's levels; it is absent for a
+ *    model with none (an Orchestrator). Claude used to take none, but 1.5.27's
+ *    Opus 5.5 and Sonnet 5.5 take low, medium and high. `session/new` also
+ *    lists every full id under `models` (`gemini-3.8-flash-low`,
+ *    `claude-opus-5-5-high`), which is where each model's levels come from
+ *    (`antigravityModelEfforts`).
  * 8. `_meta.antigravity.systemPrompt.append` reaches the model (1.5.6).
  * 9. The prompt result carries `usage`; `inputTokens` leaves out the cached
  *    tokens (`antigravityUsage`; 1.5.19 the same). Since 1.5.8 `usage_update`
@@ -136,11 +138,12 @@ export const ANTIGRAVITY_CONFIG_OPTION_IDS = ["mode", "model", "thought_level"] 
 
 /**
  * Each model's effort levels, from the full ids `session/new` lists under
- * `models.availableModels`: `gemini-3.8-flash` takes the levels whose
- * `gemini-3.8-flash-<level>` is listed, and a model with none listed (Claude,
- * GPT-OSS) takes no effort. That matters: `agy --effort` on such a model makes
- * agy drop the model and run the account's default (1.5.6 and 1.5.19). Empty
- * when the field is missing, so the caller keeps what it knew.
+ * `models.availableModels`: `gemini-4-neon` takes the levels whose
+ * `gemini-4-neon-<level>` is listed, Claude Opus 5.5 takes low/medium/high,
+ * and a model with none listed (an Orchestrator) takes no effort. That
+ * matters: `agy --effort` on such a model makes agy drop the model and run the
+ * account's default (1.5.6 and 1.5.19). Empty when the field is missing, so
+ * the caller keeps what it knew.
  */
 export function antigravityModelEfforts(models: readonly string[], availableModels: unknown): Map<string, string[]> {
   const fullIds = new Set<string>();
@@ -535,5 +538,15 @@ export const antigravityDialect = defineAcpDialect({
   reasoningEffortOption: {
     configId: "thought_level",
     toAgentValue: (effort) => (effort === "none" ? null : effort),
+  },
+  // `thought_level` describes only the model currently selected. `session/new`
+  // also names every model's full ids (`claude-opus-5-5-high`), so each
+  // model's own levels are known before it is selected: Claude Opus 5.5 and
+  // Sonnet 5.5 take low/medium/high, Gemini 4 Carbon stops at high, an
+  // Orchestrator takes none (1.5.27). Without this, only the current model had
+  // an effort picker in DAEX.
+  modelEfforts: ({ models, sessionModels }) => {
+    const availableModels = plainMetaRecord(sessionModels)?.availableModels;
+    return antigravityModelEfforts(models, availableModels);
   },
 });
