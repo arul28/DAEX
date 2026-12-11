@@ -46,12 +46,13 @@ export const CLOUD_PHONE_SPEND_ACTIONS = [
 ] as const;
 
 /**
- * Builds with no phone (`build`, a compile check) and their logs
- * (`buildLog`): no credits are spent (the runner's time is ADE's), so agents
- * use them without the spending guard; `build` refuses where builds need
- * the phone.
+ * Builds with no phone (`build`, a compile check; `release`, a signed App
+ * Store build sent to App Store Connect) and their logs (`buildLog`): no
+ * credits are spent (the runner's time is ADE's), so agents use them without
+ * the spending guard; `build` refuses where builds need the phone, and
+ * `release` on the Free plan.
  */
-export const CLOUD_PHONE_BUILD_ACTIONS = ["build", "buildLog"] as const;
+export const CLOUD_PHONE_BUILD_ACTIONS = ["build", "release", "buildLog"] as const;
 
 /** What an agent may call on a cloud iPhone; `getStatus().capabilities` reports it. */
 export const CLOUD_PHONE_AGENT_ACTIONS = ["getStatus", "stop", ...CLOUD_PHONE_SPEND_ACTIONS, ...CLOUD_PHONE_BUILD_ACTIONS] as const;

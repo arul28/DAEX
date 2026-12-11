@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -97,6 +98,80 @@ describe("ADE Cloud iPhone: a phone started for a build that fails", () => {
     expect(server.stops).toHaveLength(stops);
     if (said) expect(answer.text).toMatch(said);
     else expect(answer.text).not.toMatch(/no phone minutes|stopped at once/);
+  }, 30_000);
+});
+
+/**
+ * A Simulator `.app` registered as a build with no runner goes up as the
+ * `.zip` Revyl registers, in parts when the server answers a multipart
+ * session (Expo Go is about 160 MB zipped): each part PUT from its own byte
+ * range, then completed with every part's ETag in order. A part that fails
+ * would send the app through a 150 s runner instead, so the whole exchange is
+ * held here. The account server and S3 are faked at their network boundary.
+ */
+describe("ADE Cloud iPhone: an app registered in parts", () => {
+  it("puts every byte once, in parts no larger than the server's, completes them in order, and registers from that session", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-phone-parts-"));
+    const app = path.join(dir, "Demo.app");
+    fs.mkdirSync(app);
+    fs.writeFileSync(path.join(app, "Info.plist"), "<plist><dict><key>CFBundleIdentifier</key><string>com.example.demo</string><key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array></dict></plist>");
+    fs.writeFileSync(path.join(app, "Demo"), Buffer.concat([Buffer.from([0xcf, 0xfa, 0xed, 0xfe]), randomBytes(20_000)]));
+    const PART = 4096;
+    const actions: Array<{ action: string; body: Record<string, unknown> }> = [];
+    const puts: Array<{ part: number; bytes: number }> = [];
+    let completed = "";
+    const json = (status: number, body: unknown) => ({ status, type: "application/json", body: Buffer.from(JSON.stringify(body)) });
+    const client = {
+      account: "account-1",
+      async phoneState(): Promise<CloudPhoneState> {
+        return { access: "on", minutes: { included: 100, used: 0, left: 100 }, phone: null, toolchains: [{ xcode: "27.2", sdk: "iOS 27.2", buildsBeforePhone: true, lacks: [] }] };
+      },
+      async phoneStart(): Promise<CloudPhoneStart> {
+        throw new Error("no phone in this test");
+      },
+      async phoneCall(input: CloudPhoneCallRequest) {
+        const body = (input.body ?? {}) as Record<string, unknown>;
+        actions.push({ action: input.action, body });
+        if (input.action === "build.app_version") return json(200, { version_id: null });
+        if (input.action === "build.app_upload") {
+          const parts = Math.ceil(Number(body.file_size) / PART);
+          return json(200, { upload_id: JOB, part_size: PART, parts: Array.from({ length: parts }, (_, index) => ({ part_number: index + 1, upload_url: `https://s3.example/part/${index + 1}` })), complete_url: "https://s3.example/complete", abort_url: "https://s3.example/abort" });
+        }
+        if (input.action === "build.app_register") return json(200, { version_id: "version-1", bundle_id: "com.example.demo" });
+        return json(404, {});
+      },
+    } as unknown as CloudProvider;
+    const s3 = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const part = /\/part\/(\d+)$/.exec(url);
+      if (part && init?.method === "PUT") {
+        puts.push({ part: Number(part[1]), bytes: (init.body as Blob).size });
+        return new Response(null, { status: 200, headers: { etag: `"tag-${part[1]}"` } });
+      }
+      if (url.endsWith("/complete")) {
+        completed = String(init?.body);
+        return new Response("<CompleteMultipartUploadResult><ETag>x</ETag></CompleteMultipartUploadResult>", { status: 200 });
+      }
+      return new Response(null, { status: 404 });
+    }) as unknown as typeof fetch;
+    const service = createCloudPhoneService({ provider: async () => client, whyNoProvider: async () => null, fetch: s3 });
+
+    try {
+      await service.installApp({ appPath: app }).catch(() => null);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    const size = Number(actions.find(({ action }) => action === "build.app_upload")?.body.file_size);
+    const parts = Math.ceil(size / PART);
+    expect(parts).toBeGreaterThan(1);
+    expect(puts.map(({ part }) => part).sort((a, b) => a - b)).toEqual(Array.from({ length: parts }, (_, index) => index + 1));
+    expect(puts.reduce((sum, { bytes }) => sum + bytes, 0)).toBe(size);
+    expect(puts.every(({ bytes }) => bytes <= PART)).toBe(true);
+    expect(completed).toBe(`<CompleteMultipartUpload>${Array.from({ length: parts }, (_, index) => `<Part><PartNumber>${index + 1}</PartNumber><ETag>&quot;tag-${index + 1}&quot;</ETag></Part>`).join("")}</CompleteMultipartUpload>`);
+    expect(actions.find(({ action }) => action === "build.app_register")?.body).toEqual({ digest: actions[0]!.body.digest, upload_id: JOB });
+    // Registered: never handed back through a runner.
+    expect(actions.some(({ action }) => action === "build.upload_url")).toBe(false);
   }, 30_000);
 });
 

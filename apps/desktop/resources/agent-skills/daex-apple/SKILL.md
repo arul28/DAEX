@@ -324,6 +324,23 @@ For one command, `daex apple … --machine cloud`. What differs:
   `npx eas-cli build -p ios --profile <a profile with "ios": {"simulator": true}>`,
   then unpack the archive it gives. React Native and Flutter
   (`--simulator`) build one only on a Mac.
+- **Release to TestFlight with no Mac:** `daex apple release --machine
+  cloud` archives this checkout (an Xcode project, or an Expo app), signs it
+  with the account's App Store Connect key, and sends it to App Store Connect.
+  TestFlight shows it once Apple has processed it (often 5 to 30 minutes). It
+  starts no phone and spends no credits, but it needs a paid plan, and it
+  takes 10 to 30 minutes. Flags: `--build-number <n>` (else a number from the
+  UTC time, higher each time), `--team <Apple team id>` (else the project's
+  team; for Expo, `ios.appleTeamId` in app.json), `--bundle-id <id>` (a check
+  only), `--path`, `--scheme`, `--configuration` (Release by default),
+  `--xcode`, `--clean`. If the account has no key, the answer says to run
+  `daex integrations connect appstore`. Never ask for the key in chat. The key
+  needs the Admin role so Xcode can sign for the App Store. A build number
+  that App Store Connect already has fails: run again with a higher
+  `--build-number`. A failed release names its build id for `daex apple
+  build-log`. A Mac on the account releases with Xcode there instead.
+- `--project-root <dir>` names the checkout a build uploads, before `apple`
+  or after the verb.
 - **A signed-in app for later phones (saved states):** a save costs about 5
   phone-minutes, a restore about 1, so save once and restore many times;
   never save out of habit. When the work needs the app signed in again and
@@ -345,7 +362,7 @@ For one command, `daex apple … --machine cloud`. What differs:
   own. `foreground` answers from the screen text. `act` takes the same words
   as the screen. `show` opens the chat's tools pane on this machine, as it
   does for a Mac's simulator.
-- Any command but `status`, `build` and `build-log` starts the phone (a read
+- Any command but `status`, `build`, `release` and `build-log` starts the phone (a read
   like `snapshot` too). It stops by itself about 30 seconds after your turn
   ends (2 minutes after a person's last input when they opened its controls),
   after 2 minutes with no input (those minutes count), when the credits run out unless extra credits are on
@@ -354,8 +371,8 @@ For one command, `daex apple … --machine cloud`. What differs:
   has the credits left, what the iPhone used (`iphone`) and every plan's
   (`plans`). Only the person changes the plan or extra credits, in Settings ›
   DAEX Cloud. A full-auto chat or an automation uses the phone only when the
-  person lets agents spend (the agent limits, as for hours); `build` and
-  `build-log` spend no credits.
+  person lets agents spend (the agent limits, as for hours); `build`,
+  `release` and `build-log` spend no credits.
 
 Working fast on it (measured: `snapshot` about 1 s, a step 2–3 s, a fresh
 phone 8–13 s, an app's first launch 6–10 s, though the first launch right

@@ -86,7 +86,9 @@ import { forgetNomacLabel, nomacSignatureValid, phoneLabelFor, sessionOf, userId
 import { LIVE_STATES, isoMs, sentryCode, type PhoneRead, type PhoneSession, type PhoneWhere } from "./phoneProvider";
 import { forgetRevylAccount } from "./phoneRevyl";
 import { isRevylBuildAction, routeRevylBuild, type RevylBuildEnd } from "./phoneRevylBuild";
-import { PHONE_PROVIDERS, abilitiesByRequest, abilityWords, buildGaps, clientDrives, heldToUnsureStart, nextAbilities, pickedProviderOf, recordBuildGap, revylLimitEndsAt, revylLimitMicros, revylMinutesLeft, revylSpentMicros, routeForBuilds, routeForNeeds, routeOf, startOnRoute, type PhoneRoute } from "./phoneRoute";
+import { routeRevylRelease } from "./phoneRevylRelease";
+import type { RelayEnv } from "./accountVault";
+import { PHONE_PROVIDERS, abilitiesByRequest, abilityWords, buildGaps, clientDrives, heldToUnsureStart, nextAbilities, phoneBusy, pickedProviderOf, recordBuildGap, revylLimitEndsAt, revylLimitMicros, revylMinutesLeft, revylSpentMicros, routeForBuilds, routeForNeeds, routeOf, startOnRoute, type PhoneRoute } from "./phoneRoute";
 import { phoneViewerPage } from "./phoneViewerPage";
 import { CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_PROVIDER_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
 import { warnHours } from "./hoursWarnings";
@@ -790,7 +792,7 @@ async function newPhoneRefusal(env: CloudEnv, context: PhoneContext, now: number
  * `/cloud/phone`, `/cloud/phone/view` and `/cloud/phone/call` for a signed-in
  * caller (`routes.ts` checked the sign-in and the owner's block first).
  */
-export async function routePhone(request: Request, path: string, env: CloudEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response | null> {
+export async function routePhone(request: Request, path: string, env: RelayEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response | null> {
   if (path !== CLOUD_PATHS.phone && path !== CLOUD_PATHS.phoneView && path !== CLOUD_PATHS.phoneCall && path !== CLOUD_PATHS.phoneProvider && path !== CLOUD_PATHS.phoneChat) return null;
   const { access, choice } = await phoneAccess(env, userId);
   const picked = choice?.picked ?? null;
@@ -1124,18 +1126,24 @@ async function startPhone(request: Request, env: CloudEnv, userId: string, now: 
  * following a started build (`build.status`, `build.logs`) are held to what a
  * start is held to (`buildRefusal`).
  */
-async function routePhoneCall(request: Request, env: CloudEnv, userId: string, picked: CloudPhoneProvider | null, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
+async function routePhoneCall(request: Request, env: RelayEnv, userId: string, picked: CloudPhoneProvider | null, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
   const body = await readJson(request);
   if (!body) return fail("bad_request", "That request could not be read.", 400);
   const row = await env.DB.prepare("select phone_id, provider, provider_ref, device, ready_at from cloud_phones where user_id = ? and state = 'live' order by created_at desc limit 1")
     .bind(userId).first<Pick<PhoneRow, "phone_id" | "provider" | "provider_ref" | "device" | "ready_at">>();
+  const onEnded = (end: RevylBuildEnd, job: string) => captureBuildEnd(env, userId, end, job, now, waitUntil);
+  // A signed release runs on Revyl's runners alone, with or without a phone up, held to a release's checks.
+  if (body.action === "build.release") {
+    return routeRevylRelease(env, userId, body, now, { refusal: () => releaseRefusal(env, userId, now), authorization: request.headers.get("authorization"), onEnded });
+  }
   if (isRevylBuildAction(body.action)) {
     // With a Revyl phone up, its build runs as it always did; with none (or a NoMac one), only where a new phone would build first.
     const revylPhone = row && whereOfRow(row).provider === "revyl" ? row.phone_id : null;
     return routeRevylBuild(env, userId, body, now, {
       phoneId: revylPhone,
       mayBuild: revylPhone ? async () => null : () => buildRefusal(env, userId, body, picked, now, waitUntil),
-      onEnded: (end, job) => captureBuildEnd(env, userId, end, job, now, waitUntil),
+      mayRelease: () => releaseRefusal(env, userId, now),
+      onEnded,
     });
   }
   if (!row) return fail("phone_not_running", "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
@@ -1171,7 +1179,7 @@ async function captureBuildEnd(env: CloudEnv, userId: string, end: RevylBuildEnd
     reason: end.outcome,
     billedMinutes: Math.ceil(end.seconds / 60),
     provider: "revyl",
-    route: end.withPhone ? "with_phone" : "before_phone",
+    route: end.route,
   }, job, now);
 }
 
@@ -1198,6 +1206,30 @@ async function buildRefusal(env: CloudEnv, userId: string, body: Record<string, 
   const routed = routeForBuilds(env, planned.route, { builds, gapped: await buildGaps(env, builds, now, free ? userId : null), needs: [], free, drives });
   if (routed instanceof Response) return routed;
   if (routed.order[0] !== "revyl") return fail("phone_builds_on_phone", "This account's cloud iPhone builds on the phone itself, so a build starts the phone.", 409);
+  return null;
+}
+
+/** Said to a Free account that asks for a signed release. */
+const RELEASE_NEEDS_PAID = "Signed App Store builds in DAEX Cloud come with the paid plans. Pick a plan in Settings › DAEX Cloud, or release from a Mac on the account (daex machines list --projects --text lists them).";
+
+/**
+ * Why a signed release (`build.release`, and its upload) may not run now, or
+ * null when it may. A release runs on Revyl's runners alone and starts no
+ * phone, so it spends no credits: it is held to the pause, a paid plan (Free
+ * is told so, 402 `phone_needs_paid`), and the paid plan's Revyl limit, which
+ * its runner time counts in like any build's (`revylSpentMicros`; never named
+ * to the person). One account read and one spend read.
+ */
+async function releaseRefusal(env: CloudEnv, userId: string, now: number): Promise<Response | null> {
+  if (env.CLOUD_PHONES_PAUSED?.trim() === "1") return fail("phone_paused", "New DAEX Cloud builds are paused for a moment. Try again soon.", 503);
+  if (!PHONE_PROVIDERS.revyl.canStart(env)) return fail("phone_unavailable", "Signed App Store builds aren't available in DAEX Cloud right now. Release from a Mac on the account, or try again later.", 503);
+  const account = await loadAccount(env, userId, now);
+  if (routesAsFree(account)) return fail("phone_needs_paid", RELEASE_NEEDS_PAID, 402);
+  const plan = planIdOf(account);
+  if (revylMinutesLeft(revylLimitMicros(CLOUD_PLANS[plan].priceUsd), await revylSpentMicros(env, userId, account.period_start, now)) === 0) {
+    logCloud("cloud.phone_revyl_limit", { userId, plan, release: true });
+    return phoneBusy("paid");
+  }
   return null;
 }
 

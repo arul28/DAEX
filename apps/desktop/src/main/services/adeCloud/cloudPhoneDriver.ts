@@ -146,13 +146,27 @@ export type CloudPhoneRunInput = {
 };
 
 /**
- * A Simulator `.app` built elsewhere, to install: packed (`pack`) and named by
- * its contents (`digest`, `appDigest`; null when it can't be read) only when a
- * driver asks, each at most once. `packedDigest`: its contents read again
- * right after packing, so an app rebuilt between the lookup and the pack is
- * never registered under the digest it was looked up by.
+ * A Simulator `.app` built elsewhere, to install: packed (`pack`, a `.tar.gz`
+ * a phone or a runner unpacks; `packZip`, the `.zip` a build is registered
+ * from) and named by its contents (`digest`, `appDigest`; null when it can't
+ * be read) only when a driver asks, each at most once. `packedDigest`: its
+ * contents read again right after `packZip`, so an app rebuilt between the
+ * lookup and the pack is never registered under the digest it was looked up by.
  */
-export type CloudPhoneApp = { pack: () => Promise<CloudPhonePacked>; digest: () => Promise<string | null>; packedDigest: () => Promise<string | null> };
+export type CloudPhoneApp = {
+  pack: () => Promise<CloudPhonePacked>;
+  packZip: () => Promise<CloudPhonePacked>;
+  digest: () => Promise<string | null>;
+  packedDigest: () => Promise<string | null>;
+};
+
+/** A signed release of a packed project (`releaseOnRunner`): the build number it carries, or no number for the server to pick one. */
+export type CloudPhoneReleaseInput = CloudPhoneRunInput & { buildNumber?: string; team?: string; bundleId?: string };
+
+/** A release that went up to App Store Connect (`buildNumber`, as the build carries it), or its failure's answer. `job` names it for its log. */
+export type CloudPhoneReleased =
+  | { ok: true; job: string; buildNumber: string; seconds: number }
+  | { ok: false; answer: CloudPhoneToolAnswer; job: string | null };
 
 /** A build on build runners for the account, with no phone (`buildOnRunner`). `job` names it for its log. */
 export type CloudPhoneBuilt =
@@ -219,6 +233,12 @@ export type CloudPhoneDriver = {
   installBuilt?(phone: CloudPhoneHeld, built: { version: string; seconds: number | null }, input: { env?: string; launch: boolean; prebuilt?: boolean }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
   /** A build's log by its job (`CloudPhoneBuilt.job`), for the account. */
   buildLog?(account: string | null, job: string): Promise<CloudPhoneBuildLog>;
+  /**
+   * A signed release on the provider's build runners, with no phone: the
+   * project archived, signed with the account's App Store Connect key and sent
+   * to App Store Connect (the server holds the key; it never reaches this machine).
+   */
+  releaseOnRunner?(account: string | null, input: CloudPhoneReleaseInput): Promise<CloudPhoneReleased>;
 };
 
 /**

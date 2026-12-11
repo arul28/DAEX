@@ -20,6 +20,7 @@ import { isPathEscapeError, resolvePathWithinRoot } from "../shared/utils";
 import { CloudPhoneError, type CloudPhonePacked as Packed } from "./cloudPhoneDriver";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
 import { CLOUD_PHONE_NODE_LOCKFILES } from "../../../../../account-directory/src/cloud/contract";
+import { ZIP_MODE_DIRECTORY, ZIP_MODE_FILE, ZIP_MODE_SYMLINK, createZipWriter } from "./zipWriter";
 
 const UPLOAD_LIMIT_BYTES = 2 * 1024 ** 3;
 /** NoMac's own list of what never goes up (`simulator-use` sync): build output, dependencies, version control, keys. */
@@ -671,6 +672,56 @@ export async function packApp(appPath: string): Promise<Packed> {
     await walk(path.basename(appPath));
     return entries;
   });
+}
+
+/** A file up to this size is compressed in memory on the thread pool; a larger one streams through deflate. */
+const ZIP_IN_MEMORY_BYTES = 4 * 1024 ** 2;
+
+/**
+ * A `.zip` of one Simulator `.app` the way Revyl's own CLI makes one
+ * (`ZipAppBundle` in RevylAI/revyl-cli `internal/build/artifact.go`), for
+ * registering it as a build (`build.app_upload`; Revyl takes only a `.zip`
+ * there): every entry under `<Name>.app/` at the top (never `Payload/`, which
+ * is a device `.ipa`), the bundle's folder itself left out, its subfolders
+ * and files in path order, deflated, each with its Unix mode, and each
+ * symlink as one (a framework's `Versions/Current`), its target as its bytes
+ * (`zipWriter.ts`). On Windows, where an unpacked bundle lost its modes, each
+ * Mach-O binary and script goes in executable (`runsAsProgram`). Streamed to
+ * disk, never held whole in memory. Over 2 GB or zip's plain limits it
+ * throws, and the app goes through a runner instead.
+ */
+export async function packAppZip(appPath: string): Promise<Packed> {
+  const parent = path.dirname(appPath);
+  const out = path.join(os.tmpdir(), `ade-cloud-phone-app-${randomUUID()}.zip`);
+  const zip = await createZipWriter(out, { maxBytes: UPLOAD_LIMIT_BYTES, tooLarge: () => new CloudPhoneError("The app is too large to send as one archive (2 GB or 65,535 files at most).", "pack_too_large") });
+  const walk = async (folder: string): Promise<void> => {
+    const items = (await fs.promises.readdir(path.join(parent, ...folder.split("/")), { withFileTypes: true }))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const item of items) {
+      const name = `${folder}/${item.name}`;
+      const full = path.join(parent, ...name.split("/"));
+      const stat = await fs.promises.lstat(full);
+      if (item.isSymbolicLink()) {
+        await zip.addKnown(name, ZIP_MODE_SYMLINK | 0o777, stat.mtime, Buffer.from((await fs.promises.readlink(full)).replace(/\\/g, "/"), "utf8"), false);
+      } else if (item.isDirectory()) {
+        await zip.addKnown(`${name}/`, ZIP_MODE_DIRECTORY | 0o755, stat.mtime, Buffer.alloc(0), false);
+        await walk(name);
+      } else if (item.isFile()) {
+        // Windows keeps no Unix mode: an executable is told by its bytes.
+        const permissions = process.platform === "win32" ? ((await runsAsProgram(full)) ? 0o755 : 0o644) : stat.mode & 0o777;
+        if (stat.size <= ZIP_IN_MEMORY_BYTES) await zip.addKnown(name, ZIP_MODE_FILE | permissions, stat.mtime, await fs.promises.readFile(full), true);
+        else await zip.addStreamed(name, ZIP_MODE_FILE | permissions, stat.mtime, full);
+      }
+    }
+  };
+  try {
+    await walk(path.basename(appPath));
+    return { file: out, ...(await zip.finish()) };
+  } catch (error) {
+    await zip.abort();
+    fs.rmSync(out, { force: true });
+    throw error;
+  }
 }
 
 /** Create or truncate, never through a symlink (no `O_NOFOLLOW` on Windows, where `/tmp` isn't allowed). */

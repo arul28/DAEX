@@ -7,7 +7,7 @@
 
 import { CLOUD_PHONE_NATIVE_LOCKFILES, CLOUD_PHONE_NODE_LOCKFILES, CLOUD_PHONE_RUNNER_BUILD_MAX_SECONDS } from "./contract";
 import { fail, json } from "./http";
-import { SLOW_REQUEST_TIMEOUT_MS, UUID, callParts, knownWorkspace, sha256Hex, stringArg, workspaceApp, workspaceJson, workspaceOf, type WorkspaceRow } from "./phoneRevylWorkspace";
+import { SLOW_REQUEST_TIMEOUT_MS, UUID, callParts, knownWorkspace, revylErrorOf, sha256Hex, stringArg, workspaceApp, workspaceJson, workspaceOf, type RevylAnswer, type WorkspaceRow } from "./phoneRevylWorkspace";
 import { logCloud, type CloudEnv } from "./store";
 
 /**
@@ -74,7 +74,7 @@ export const APP_UPLOAD_SESSIONS_PER_APP = 3;
  * A build's own steps in the account's workspace, with or without a phone up
  * (`routeRevylBuild`). `build.install` is the phone's (`routeRevylCall`).
  */
-const WORKSPACE_BUILD_ACTIONS = new Set(["build.upload_url", "build.start", "build.status", "build.logs", ...APP_ACTIONS]);
+const WORKSPACE_BUILD_ACTIONS = new Set(["build.upload_url", "build.start", "build.release", "build.status", "build.logs", ...APP_ACTIONS]);
 /** A build action that runs in the account's workspace, whether or not a phone is up. */
 export const isRevylBuildAction = (action: unknown): boolean => typeof action === "string" && WORKSPACE_BUILD_ACTIONS.has(action);
 /** Revyl's words for a build that finished, whichever way (`build.status`'s `status`). */
@@ -93,13 +93,13 @@ const SUB_PATH = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\u0000-\u001f\u007f\\]{1,50
 const CACHE_KEY = /^[a-z0-9-]{1,64}$/;
 
 /** Single-quoted for sh. */
-const shellQuote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
+export const shellQuote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
 
 /** How long the runner may spend fetching Apple's Metal Toolchain (about 870 MB for Xcode 27.2) inside the build's own limit. */
 const METAL_DOWNLOAD_SECONDS = 420;
 
 /** What one build is: chosen by the brain's arguments only, never a command it sends. */
-type RevylBuildInput = {
+export type RevylBuildInput = {
   /** The folder inside the upload to build (`.` for the top), or the project or workspace it names. */
   sub: string;
   scheme: string | null;
@@ -226,6 +226,61 @@ function expoSteps(): string[] {
 }
 
 /**
+ * A build's steps up to its scheme, from the upload's top: the folder `sub`
+ * names, the workspace or project (`xcodeFindSteps`, or an Expo app's own
+ * after `expoSteps`), `"$@"` set to it, and `SCHEME` (the first, unless
+ * named; an Expo app's is its workspace's name). `ROOT` is the upload's top.
+ */
+export function projectSteps(input: Pick<RevylBuildInput, "sub" | "scheme" | "expo">): string[] {
+  // A `path` that names the project or workspace itself builds that one, from its folder.
+  const { folder, named } = buildFolderOf(input.sub);
+  const find = input.expo ? expoSteps() : xcodeFindSteps(named);
+  // An Expo workspace lists every pod's scheme too: its app's scheme is the workspace's own name.
+  const defaultScheme = input.expo
+    ? "if [ -z \"$SCHEME\" ]; then if [ -n \"$WS\" ]; then SCHEME=$(basename \"$WS\" .xcworkspace); else SCHEME=$(basename \"$PJ\" .xcodeproj); fi; fi"
+    : "if [ -z \"$SCHEME\" ]; then SCHEME=$(xcodebuild \"$@\" -list 2>/dev/null | awk '/Schemes:/{f=1;next} f&&NF{sub(/^ +/,\"\");print;exit}'); fi";
+  return [
+    `cd ${shellQuote(folder)}`,
+    ...find,
+    "if [ -n \"$WS\" ]; then set -- -workspace \"$WS\"; elif [ -n \"$PJ\" ]; then set -- -project \"$PJ\"; else echo 'No Xcode workspace or project found to build. Pass --path <folder>: the folder inside the project with the .xcodeproj or .xcworkspace.' >&2; exit 65; fi",
+    `SCHEME=${shellQuote(input.scheme ?? "")}`,
+    defaultScheme,
+    "if [ -z \"$SCHEME\" ]; then echo 'No scheme found to build.' >&2; exit 65; fi",
+  ];
+}
+
+/** A build step's start: strict, with the UTF-8 locale CocoaPods needs (Ruby's encoding error, else), from the upload's top (`ROOT`). */
+export const SCRIPT_START = ["set -eu", "if [ -z \"${LANG:-}\" ]; then export LANG=en_US.UTF-8; fi", "ROOT=$(pwd)"];
+
+/**
+ * Runs `ade_xcodebuild` (defined before these, writing its exit code to
+ * `$CODE_FILE`) with its output passed on a line at a time and kept in
+ * `$LOG`; Xcode 26 and later ship the Metal compiler as a separate download,
+ * so a run that failed for want of it fetches it, time-bound, and runs once
+ * more. Leaves `CODE` set (0 when it worked) and exits on a failure.
+ */
+export function xcodebuildWithMetalSteps(again: string): string[] {
+  return [
+    // The first run's toolchain line stays out of the output: a fetch follows it, and a failure there says so
+    // itself, so a later error is never blamed on a toolchain that was fetched. Each line goes on as it comes (`fflush`).
+    "{ ade_xcodebuild \"$@\"; } 2>&1 | tee \"$LOG\" | awk '!/missing Metal Toolchain/ { print; fflush() }'",
+    "CODE=$(cat \"$CODE_FILE\")",
+    "if [ \"$CODE\" != 0 ] && grep -q 'missing Metal Toolchain' \"$LOG\"; then",
+    `  echo "DAEX: this project compiles Metal shaders and the runner's Xcode has no Metal Toolchain; fetching it (up to ${METAL_DOWNLOAD_SECONDS} s), then ${again} again."`,
+    // Bounded by the shell alone: the fetch is stopped at the limit, and its failure is the one error below.
+    "  xcodebuild -downloadComponent MetalToolchain & FETCH=$!",
+    `  WAITED=0; while kill -0 "$FETCH" 2>/dev/null; do if [ "$WAITED" -ge ${METAL_DOWNLOAD_SECONDS} ]; then kill "$FETCH" 2>/dev/null || true; break; fi; sleep 2; WAITED=$((WAITED + 2)); done`,
+    "  if ! wait \"$FETCH\"; then echo \"error: The build runner couldn't fetch Apple's Metal Toolchain, which this project needs for its .metal shaders (missing Metal Toolchain).\" >&2; exit \"$CODE\"; fi",
+    `  echo 'DAEX: fetched the Metal Toolchain; ${again} again.'`,
+    "  CLEAN=",
+    "  { ade_xcodebuild \"$@\"; } 2>&1 | tee \"$LOG\" | awk '{ print; fflush() }'",
+    "  CODE=$(cat \"$CODE_FILE\")",
+    "fi",
+    "if [ \"$CODE\" != 0 ]; then exit \"$CODE\"; fi",
+  ];
+}
+
+/**
  * The build step ADE runs on Revyl's runner, from the brain's choices only
  * (never a command it sends): find the workspace or project in `path` (or
  * take the one `path` names; an Expo app's own, after `expoSteps`), the
@@ -241,24 +296,9 @@ function expoSteps(): string[] {
  * without Metal never pays for the download.
  */
 function buildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "configuration" | "clean" | "expo">): string {
-  // A `path` that names the project or workspace itself builds that one, from its folder.
-  const { folder, named } = buildFolderOf(input.sub);
-  const find = input.expo ? expoSteps() : xcodeFindSteps(named);
-  // An Expo workspace lists every pod's scheme too: its app's scheme is the workspace's own name.
-  const defaultScheme = input.expo
-    ? "if [ -z \"$SCHEME\" ]; then if [ -n \"$WS\" ]; then SCHEME=$(basename \"$WS\" .xcworkspace); else SCHEME=$(basename \"$PJ\" .xcodeproj); fi; fi"
-    : "if [ -z \"$SCHEME\" ]; then SCHEME=$(xcodebuild \"$@\" -list 2>/dev/null | awk '/Schemes:/{f=1;next} f&&NF{sub(/^ +/,\"\");print;exit}'); fi";
   return [
-    "set -eu",
-    // CocoaPods refuses to run without a UTF-8 locale (Ruby's encoding error), and a CI shell may have none.
-    "if [ -z \"${LANG:-}\" ]; then export LANG=en_US.UTF-8; fi",
-    "ROOT=$(pwd)",
-    `cd ${shellQuote(folder)}`,
-    ...find,
-    "if [ -n \"$WS\" ]; then set -- -workspace \"$WS\"; elif [ -n \"$PJ\" ]; then set -- -project \"$PJ\"; else echo 'No Xcode workspace or project found to build. Pass --path <folder>: the folder inside the project with the .xcodeproj or .xcworkspace.' >&2; exit 65; fi",
-    `SCHEME=${shellQuote(input.scheme ?? "")}`,
-    defaultScheme,
-    "if [ -z \"$SCHEME\" ]; then echo 'No scheme found to build.' >&2; exit 65; fi",
+    ...SCRIPT_START,
+    ...projectSteps(input),
     "echo \"DAEX: building $SCHEME (" + input.configuration + ")\"",
     "mkdir -p \"$ROOT/build\"",
     "LOG=\"$ROOT/build/ade-xcodebuild.log\"",
@@ -268,21 +308,7 @@ function buildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "configura
     `CLEAN=${input.clean ? "clean" : ""}`,
     // The log is kept to tell why it failed; the exit code goes through a file because a pipe answers tee's.
     `ade_xcodebuild() { if xcodebuild "$@" -scheme "$SCHEME" -configuration ${input.configuration} -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$ROOT/build" ARCHS=arm64 CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES $CLEAN build; then echo 0 > "$CODE_FILE"; else echo $? > "$CODE_FILE"; fi; }`,
-    // The first build's toolchain line stays out of the build's output: a fetch follows it, and a failure there says so
-    // itself, so a later error is never blamed on a toolchain that was fetched. Each line goes on as it comes (`fflush`).
-    "{ ade_xcodebuild \"$@\"; } 2>&1 | tee \"$LOG\" | awk '!/missing Metal Toolchain/ { print; fflush() }'",
-    "CODE=$(cat \"$CODE_FILE\")",
-    "if [ \"$CODE\" = 0 ]; then exit 0; fi",
-    "if ! grep -q 'missing Metal Toolchain' \"$LOG\"; then exit \"$CODE\"; fi",
-    `echo "DAEX: this project compiles Metal shaders and the runner's Xcode has no Metal Toolchain; fetching it (up to ${METAL_DOWNLOAD_SECONDS} s), then building again."`,
-    // Bounded by the shell alone: the fetch is stopped at the limit, and its failure is the one error below.
-    "xcodebuild -downloadComponent MetalToolchain & FETCH=$!",
-    `WAITED=0; while kill -0 "$FETCH" 2>/dev/null; do if [ "$WAITED" -ge ${METAL_DOWNLOAD_SECONDS} ]; then kill "$FETCH" 2>/dev/null || true; break; fi; sleep 2; WAITED=$((WAITED + 2)); done`,
-    "if ! wait \"$FETCH\"; then echo \"error: The build runner couldn't fetch Apple's Metal Toolchain, which this project needs for its .metal shaders (missing Metal Toolchain).\" >&2; exit \"$CODE\"; fi",
-    "echo 'DAEX: fetched the Metal Toolchain; building again.'",
-    "CLEAN=",
-    "{ ade_xcodebuild \"$@\"; } 2>&1 | tee \"$LOG\" | awk '{ print; fflush() }'",
-    "exit \"$(cat \"$CODE_FILE\")\"",
+    ...xcodebuildWithMetalSteps("building"),
   ].join("\n");
 }
 
@@ -312,7 +338,7 @@ function foldersUp(folder: string): string[] {
   return up;
 }
 
-function buildCaches(input: Pick<RevylBuildInput, "sub" | "cacheKey" | "lockfiles" | "expo">): BuildCache[] {
+export function buildCaches(input: Pick<RevylBuildInput, "sub" | "cacheKey" | "lockfiles" | "expo">): BuildCache[] {
   const { folder } = buildFolderOf(input.sub);
   const inFolder = (file: string): boolean => folder === "." || file.startsWith(`${folder}/`);
   const resolved = input.lockfiles.filter((file) => /(^|\/)Package\.resolved$/.test(file) && inFolder(file));
@@ -355,7 +381,6 @@ function revylRecipe(app: string, input: RevylBuildInput): Record<string, unknow
   };
 }
 
-
 /* ---- Builds: the account's, with or without a phone (`cloud_phone_builds`) ---- */
 
 /** What a finished build ran, in seconds: Revyl's own `duration_ms`, else since its claim; never past a build's longest. */
@@ -368,8 +393,8 @@ function buildSecondsOf(status: Record<string, unknown> | null, startedAt: numbe
 const buildEnded = (answer: { status: number; body: Record<string, unknown> | null }): boolean =>
   answer.status === 404 || (answer.status === 200 && BUILD_ENDED.has(String(answer.body?.status ?? "").toLowerCase()));
 
-/** How a build ended (Revyl's word, `gone`), what it ran, and with a phone up or not: for the build's analytics. */
-export type RevylBuildEnd = { outcome: string; seconds: number; withPhone: boolean };
+/** How a build ended (Revyl's word, `gone`), what it ran, and what it was (a release, or a build with a phone up or not): for the build's analytics. */
+export type RevylBuildEnd = { outcome: string; seconds: number; route: "release" | "with_phone" | "before_phone" };
 
 /**
  * A build Revyl answers ended: its claim ends with what it ran (only that
@@ -377,8 +402,9 @@ export type RevylBuildEnd = { outcome: string; seconds: number; withPhone: boole
  * end here (another read ended it, or Revyl's "no such build" on a claim
  * younger than `BUILD_GONE_AFTER_MS`).
  */
-async function endBuild(env: Pick<CloudEnv, "DB">, userId: string, job: string, answer: { status: number; body: Record<string, unknown> | null }, now: number): Promise<RevylBuildEnd | null> {
-  const row = await env.DB.prepare("select id, started_at, phone_id from cloud_phone_builds where user_id = ? and job = ? and ended_at is null").bind(userId, job).first<{ id: string; started_at: number; phone_id: string | null }>();
+async function endBuild(env: CloudEnv, workspace: WorkspaceRow, job: string, answer: { status: number; body: Record<string, unknown> | null }, now: number): Promise<RevylBuildEnd | null> {
+  const userId = workspace.user_id;
+  const row = await env.DB.prepare("select id, started_at, phone_id, secret_ref from cloud_phone_builds where user_id = ? and job = ? and ended_at is null").bind(userId, job).first<{ id: string; started_at: number; phone_id: string | null; secret_ref: string | null }>();
   if (!row) return null;
   const gone = answer.status === 404;
   if (gone && now - row.started_at < BUILD_GONE_AFTER_MS) return null;
@@ -386,7 +412,39 @@ async function endBuild(env: Pick<CloudEnv, "DB">, userId: string, job: string, 
   const seconds = buildSecondsOf(gone ? null : answer.body, row.started_at, now);
   const ended = await env.DB.prepare("update cloud_phone_builds set ended_at = ?, status = ?, seconds = ? where id = ? and ended_at is null")
     .bind(now, outcome, seconds, row.id).run();
-  return (ended.meta?.changes ?? 0) === 1 ? { outcome, seconds, withPhone: row.phone_id != null } : null;
+  if ((ended.meta?.changes ?? 0) !== 1) return null;
+  // A release's App Store Connect key leaves Revyl as its build ends (`dropEndedReleaseSecrets` retries a failure).
+  if (row.secret_ref && await deleteReleaseSecret(env, workspace, row.secret_ref)) {
+    await env.DB.prepare("update cloud_phone_builds set secret_ref = null where id = ?").bind(row.id).run();
+  }
+  const route = row.secret_ref ? "release" : row.phone_id != null ? "with_phone" : "before_phone";
+  return { outcome, seconds, route };
+}
+
+/* ---- A release's build secret (`cloud_phone_builds.secret_ref`, `phoneRevylRelease.ts`) ---- */
+
+/** A release's build secret is deleted (`DELETE /variables/org_launch_env/{id}`); a failure is logged and left for the next sweep. */
+export async function deleteReleaseSecret(env: CloudEnv, workspace: WorkspaceRow, secretId: string): Promise<boolean> {
+  const answer = await workspaceJson(env, workspace, "DELETE", `/variables/org_launch_env/${encodeURIComponent(secretId)}`);
+  const gone = answer.status < 300 || answer.status === 404;
+  if (!gone) logCloud("cloud.phone_release_secret_delete_failed", { userId: workspace.user_id, status: answer.status });
+  return gone;
+}
+
+/**
+ * Deletes the build secrets of the account's ended releases (their row names
+ * each, `cloud_phone_builds.secret_ref`): whichever way a release ended (Revyl
+ * said so, its claim lapsed, its status was never read again), its key leaves
+ * Revyl at the account's next build at the latest. One D1 read when none are left.
+ */
+export async function dropEndedReleaseSecrets(env: CloudEnv, workspace: WorkspaceRow): Promise<void> {
+  const rows = await env.DB.prepare("select id, secret_ref from cloud_phone_builds where user_id = ? and ended_at is not null and secret_ref is not null limit 20")
+    .bind(workspace.user_id).all<{ id: string; secret_ref: string }>();
+  for (const row of rows.results ?? []) {
+    if (await deleteReleaseSecret(env, workspace, row.secret_ref)) {
+      await env.DB.prepare("update cloud_phone_builds set secret_ref = null where id = ?").bind(row.id).run();
+    }
+  }
 }
 
 /**
@@ -401,12 +459,13 @@ async function endBuild(env: Pick<CloudEnv, "DB">, userId: string, job: string, 
  * or grows its Revyl spend, for good. Answers the claim's id, or null while
  * another build runs.
  */
-async function claimBuild(env: CloudEnv, workspace: WorkspaceRow, phoneId: string | null, now: number, onEnded: (end: RevylBuildEnd, job: string) => Promise<void>): Promise<string | null> {
+export async function claimBuild(env: CloudEnv, workspace: WorkspaceRow, phoneId: string | null, now: number, onEnded: (end: RevylBuildEnd, job: string) => Promise<void>): Promise<string | null> {
   const userId = workspace.user_id;
   const lapse = (where: string, ...binds: unknown[]) => env.DB.prepare(`update cloud_phone_builds set ended_at = ?, status = 'lapsed',
       seconds = min(?, max(0, ? - started_at) / 1000)
     where user_id = ? and ended_at is null and ${where}`).bind(now, REVYL_BUILD_MAX_SECONDS, now, userId, ...binds).run();
   await lapse("job = 'unknown' and started_at <= ?", now - BUILD_UNKNOWN_HOLD_MS);
+  await dropEndedReleaseSecrets(env, workspace);
   const claim = async (): Promise<string | null> => {
     const id = crypto.randomUUID();
     const made = await env.DB.prepare(`insert into cloud_phone_builds (id, user_id, provider, job, started_at, phone_id)
@@ -421,66 +480,33 @@ async function claimBuild(env: CloudEnv, workspace: WorkspaceRow, phoneId: strin
   const held = await env.DB.prepare("select id, job from cloud_phone_builds where user_id = ? and ended_at is null limit 1").bind(userId).first<{ id: string; job: string | null }>();
   if (!held?.job || !UUID.test(held.job)) return null;
   const status = await workspaceJson(env, workspace, "GET", `/apps/remote/${encodeURIComponent(held.job)}/status`);
-  const ended = buildEnded(status) ? await endBuild(env, userId, held.job, status, now) : null;
+  const ended = buildEnded(status) ? await endBuild(env, workspace, held.job, status, now) : null;
   if (ended) await onEnded(ended, held.job);
   else {
     const running = status.status === 200 && !buildEnded(status);
     if (running) return null;
     await lapse("id = ? and started_at <= ?", held.id, now - BUILD_JOB_HOLD_MS);
+    await dropEndedReleaseSecrets(env, workspace);
   }
   return await claim();
 }
 
-/**
- * `POST /cloud/phone/call` for a build action (`isRevylBuildAction`): a build
- * in the account's Revyl workspace, whether or not a phone is up. `phoneId`
- * is the account's live Revyl phone, or null. `mayBuild` answers why a build
- * may not run here, or null: `phones.ts` holds it to what a phone start is
- * held to, and to a route whose first stop is Revyl. It holds every action
- * that makes or reads the account's builds by its own choice
- * (`build.upload_url`, `build.start`, `build.app_*`); following a build it
- * started (`build.status`, `build.logs`) needs only the workspace.
- */
-export async function routeRevylBuild(
-  env: CloudEnv,
-  userId: string,
-  body: Record<string, unknown>,
-  now: number,
-  { phoneId, mayBuild, onEnded }: { phoneId: string | null; mayBuild: () => Promise<Response | null>; onEnded: (end: RevylBuildEnd, job: string) => Promise<void> },
-): Promise<Response> {
-  const { action, args, query } = callParts(body);
-  const job = stringArg(args.job);
-  if (action === "build.status" || action === "build.logs") {
-    if (!job || !UUID.test(job)) return fail("bad_request", "job is the build's id.", 400);
-    const workspace = await knownWorkspace(env, userId);
-    if (!workspace) return fail("build_not_found", "That build isn't one of this account's.", 404);
-    const answer = await workspaceJson(env, workspace, "GET", `/apps/remote/${encodeURIComponent(job)}/${action === "build.status" ? "status" : "logs"}`, { query });
-    // A finished build (whichever way) frees the account for the next one: only its own claim.
-    if (action === "build.status" && buildEnded(answer)) {
-      const ended = await endBuild(env, userId, job, answer, now);
-      if (ended) await onEnded(ended, job);
-    }
-    return json(answer.body ?? {}, answer.status);
-  }
-  if (action !== "build.upload_url" && action !== "build.start" && !APP_ACTIONS.has(action)) return fail("bad_request", `${action || "That"} isn't a cloud iPhone action.`, 400);
-  const refused = await mayBuild();
-  if (refused) return refused;
-  // The route goes to Revyl: the account's workspace is made on its first build, as on its first phone.
-  const workspace = await workspaceOf(env, userId, now);
-  if (workspace instanceof Response) return workspace;
-  const app = await workspaceApp(env, workspace, now);
-  if (app instanceof Response) return app;
-  if (APP_ACTIONS.has(action)) return routeAppUpload(env, workspace, app, action, args, now);
+/** A source build's choices from the brain's arguments (`parseSourceBuild`): `configuration` is null when it named none. */
+export type SourceBuild = Pick<RevylBuildInput, "sub" | "scheme" | "clean" | "prebuilt" | "expo" | "image" | "cacheKey" | "lockfiles"> & {
+  sourceKey: string;
+  configuration: string | null;
+};
 
-  if (action === "build.upload_url") {
-    const size = Number(args.file_size);
-    if (!Number.isInteger(size) || size <= 0 || size > 2 * 1024 ** 3) return fail("bad_request", "file_size is the archive's size in bytes, up to 2 GB.", 400);
-    const answer = await workspaceJson(env, workspace, "POST", "/apps/remote/upload-url", { body: { app_id: app, file_size: size, filename: "source.tar.gz" } });
-    return json(answer.body ?? {}, answer.status);
-  }
-  const key = stringArg(args.source_key);
+/**
+ * The choices of a build of an uploaded source (`build.start`,
+ * `build.release`), checked: only a source this workspace's app uploaded, a
+ * folder inside it, a scheme and configuration a build command may carry, an
+ * Xcode the runners have, the project's own cache name and its lockfiles.
+ */
+export async function parseSourceBuild(env: CloudEnv, app: string, args: Record<string, unknown>): Promise<SourceBuild | Response> {
+  const sourceKey = stringArg(args.source_key);
   // Only a source this workspace's app uploaded to.
-  if (!key || !key.includes(`/build-sources/${app}/`) || key.length > 500) return fail("bad_request", "source_key is the key build.upload_url answered.", 400);
+  if (!sourceKey || !sourceKey.includes(`/build-sources/${app}/`) || sourceKey.length > 500) return fail("bad_request", "source_key is the key build.upload_url answered.", 400);
   const sub = stringArg(args.path) ?? ".";
   if (sub !== "." && !SUB_PATH.test(sub)) return fail("bad_request", "path is a folder inside the project.", 400);
   const scheme = stringArg(args.scheme);
@@ -495,35 +521,128 @@ export async function routeRevylBuild(
     ? args.lockfiles.filter((file): file is string => typeof file === "string" && SUB_PATH.test(file) && isLockfile(file)).slice(0, 20)
     : [];
   const prebuilt = args.prebuilt === true;
-  const expo = !prebuilt && args.expo === true;
-  const recipe = revylRecipe(app, {
+  return {
+    sourceKey,
     sub,
     scheme,
-    // An Expo app builds Release unless asked: a Debug build loads its JavaScript from a dev server on the person's
-    // machine, which a cloud iPhone can't reach, while Release bundles it into the app.
-    configuration: typeof args.configuration === "string" && BUILD_CONFIGURATION.test(args.configuration) ? args.configuration : expo ? "Release" : "Debug",
+    configuration: typeof args.configuration === "string" && BUILD_CONFIGURATION.test(args.configuration) ? args.configuration : null,
     clean: args.clean === true,
     prebuilt,
-    expo,
+    expo: !prebuilt && args.expo === true,
     image,
     cacheKey,
     lockfiles,
-  });
-  const claim = await claimBuild(env, workspace, phoneId, now, onEnded);
-  if (!claim) return fail("build_running", "A build is already running for your DAEX Cloud iPhone. Wait for it to finish, then try again.", 409);
+  };
+}
+
+/**
+ * Starts a claimed build's recipe on Revyl's runner (`POST /apps/remote`,
+ * hashed so an unchanged recipe may reuse Revyl's work). An answered start
+ * names its job on the claim. `refused`: Revyl refused it, so nothing runs
+ * and the caller lets its claim go (`unclaimBuild`). A 5xx or a timeout may
+ * hide a build Revyl took: the claim stays `unknown` a while, so a retry
+ * can't bill a second one.
+ */
+export async function startOnRunner(
+  env: CloudEnv,
+  workspace: WorkspaceRow,
+  claim: string,
+  recipe: Record<string, unknown>,
+  sourceKey: string,
+): Promise<{ answer: RevylAnswer; refused: boolean }> {
   const answer = await workspaceJson(env, workspace, "POST", "/apps/remote", {
-    body: { build_definition_hash: await sha256Hex(JSON.stringify(recipe)), git_branch_name: "ade", recipe, source: { key, type: "archive" }, timeout_seconds: REVYL_BUILD_MAX_SECONDS },
+    body: { build_definition_hash: await sha256Hex(JSON.stringify(recipe)), git_branch_name: "ade", recipe, source: { key: sourceKey, type: "archive" }, timeout_seconds: REVYL_BUILD_MAX_SECONDS },
     timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
   });
   const buildJob = typeof answer.body?.build_job_id === "string" ? answer.body.build_job_id : null;
-  // A start Revyl refused runs nothing: the claim goes. An answered one names its job. A 5xx or a timeout may
-  // hide a build Revyl took: the claim stays `unknown` a while, so a retry can't bill a second one.
   if (answer.status < 300 && buildJob) {
     await env.DB.prepare("update cloud_phone_builds set job = ? where id = ? and ended_at is null").bind(buildJob, claim).run();
-  } else if (answer.status >= 300 && answer.status < 500) {
-    await env.DB.prepare("delete from cloud_phone_builds where id = ?").bind(claim).run();
   }
-  logCloud("cloud.phone_revyl_build", { userId, status: answer.status, withPhone: phoneId != null, image, expo });
+  return { answer, refused: answer.status >= 300 && answer.status < 500 };
+}
+
+/** A claim whose build never ran goes, so the next build may start. */
+export async function unclaimBuild(env: Pick<CloudEnv, "DB">, claim: string): Promise<void> {
+  await env.DB.prepare("delete from cloud_phone_builds where id = ?").bind(claim).run();
+}
+
+/** The account's Revyl workspace and its app, made on its first build as on its first phone. */
+export async function revylBuildWorkspace(env: CloudEnv, userId: string, now: number): Promise<{ workspace: WorkspaceRow; app: string } | Response> {
+  const workspace = await workspaceOf(env, userId, now);
+  if (workspace instanceof Response) return workspace;
+  const app = await workspaceApp(env, workspace, now);
+  return app instanceof Response ? app : { workspace, app };
+}
+
+/** Said when the account's one build is taken. */
+export const buildRunning = (): Response => fail("build_running", "A build is already running for your DAEX Cloud iPhone. Wait for it to finish, then try again.", 409);
+
+/**
+ * `POST /cloud/phone/call` for a build action (`isRevylBuildAction`; a
+ * release itself goes to `routeRevylRelease`): a build in the account's
+ * Revyl workspace, whether or not a phone is up. `phoneId` is the account's
+ * live Revyl phone, or null. `mayBuild` answers why a build may not run here,
+ * or null: `phones.ts` holds it to what a phone start is held to, and to a
+ * route whose first stop is Revyl. It holds every action that makes or reads
+ * the account's builds by its own choice (`build.upload_url`, `build.start`,
+ * `build.app_*`); a release's upload (`build.upload_url` with `release`) is
+ * held to `mayRelease` instead, never to a phone's route. Following a build
+ * it started (`build.status`, `build.logs`) needs only the workspace.
+ */
+export async function routeRevylBuild(
+  env: CloudEnv,
+  userId: string,
+  body: Record<string, unknown>,
+  now: number,
+  { phoneId, mayBuild, mayRelease, onEnded }: {
+    phoneId: string | null;
+    mayBuild: () => Promise<Response | null>;
+    mayRelease: () => Promise<Response | null>;
+    onEnded: (end: RevylBuildEnd, job: string) => Promise<void>;
+  },
+): Promise<Response> {
+  const { action, args, query } = callParts(body);
+  const job = stringArg(args.job);
+  if (action === "build.status" || action === "build.logs") {
+    if (!job || !UUID.test(job)) return fail("bad_request", "job is the build's id.", 400);
+    const workspace = await knownWorkspace(env, userId);
+    if (!workspace) return fail("build_not_found", "That build isn't one of this account's.", 404);
+    const answer = await workspaceJson(env, workspace, "GET", `/apps/remote/${encodeURIComponent(job)}/${action === "build.status" ? "status" : "logs"}`, { query });
+    // A finished build (whichever way) frees the account for the next one: only its own claim.
+    if (action === "build.status" && buildEnded(answer)) {
+      const ended = await endBuild(env, workspace, job, answer, now);
+      if (ended) await onEnded(ended, job);
+    }
+    return json(answer.body ?? {}, answer.status);
+  }
+  if (action !== "build.upload_url" && action !== "build.start" && !APP_ACTIONS.has(action)) return fail("bad_request", `${action || "That"} isn't a cloud iPhone action.`, 400);
+  const refused = action === "build.upload_url" && args.release === true ? await mayRelease() : await mayBuild();
+  if (refused) return refused;
+  const place = await revylBuildWorkspace(env, userId, now);
+  if (place instanceof Response) return place;
+  const { workspace, app } = place;
+  if (APP_ACTIONS.has(action)) return routeAppUpload(env, workspace, app, action, args, now);
+
+  if (action === "build.upload_url") {
+    const size = Number(args.file_size);
+    if (!Number.isInteger(size) || size <= 0 || size > 2 * 1024 ** 3) return fail("bad_request", "file_size is the archive's size in bytes, up to 2 GB.", 400);
+    const answer = await workspaceJson(env, workspace, "POST", "/apps/remote/upload-url", { body: { app_id: app, file_size: size, filename: "source.tar.gz" } });
+    return json(answer.body ?? {}, answer.status);
+  }
+  const build = await parseSourceBuild(env, app, args);
+  if (build instanceof Response) return build;
+  const recipe = revylRecipe(app, {
+    ...build,
+    // An Expo app builds Release unless asked: a Debug build loads its JavaScript from a dev server on the person's
+    // machine, which a cloud iPhone can't reach, while Release bundles it into the app.
+    configuration: build.configuration ?? (build.expo ? "Release" : "Debug"),
+  });
+  const claim = await claimBuild(env, workspace, phoneId, now, onEnded);
+  if (!claim) return buildRunning();
+  const started = await startOnRunner(env, workspace, claim, recipe, build.sourceKey);
+  if (started.refused) await unclaimBuild(env, claim);
+  const { answer } = started;
+  logCloud("cloud.phone_revyl_build", { userId, status: answer.status, withPhone: phoneId != null, image: build.image, expo: build.expo });
   return json(answer.body ?? {}, answer.status);
 }
 
@@ -538,9 +657,13 @@ const APP_DIGEST = /^[0-9a-f]{64}$/;
  * app (Expo Go of one SDK, say) is found again (`build.app_version`) and
  * installs with no upload at all, from any of the account's machines.
  * - `build.app_version { digest }`: `{ version_id }` of that app, or null.
- * - `build.app_upload { digest, file_size }`: Revyl's staging upload
- *   (`upload_id`, a presigned `upload_url` to PUT the `.tar.gz` to, its
- *   `content_type`).
+ * - `build.app_upload { digest, file_size, archive: "zip" }`: Revyl's staging upload for
+ *   the app's `.zip` (Revyl registers only a `.zip` with `<Name>.app/` at its
+ *   top), as Revyl's own CLI asks for one (`source=cli_upload`): up to
+ *   `APP_MULTIPART_BYTES`, one session (`upload_id`, a presigned `upload_url`
+ *   to PUT it to, its `content_type`); past it, a multipart one (`upload_id`,
+ *   `part_size`, `parts` of `{ part_number, upload_url }`, `complete_url`,
+ *   `abort_url`), whose parts the brain PUTs and then completes.
  * - `build.app_register { digest, upload_id }`: the build made from it,
  *   `{ version_id, bundle_id }`.
  * Revyl's answers pass through; a brain whose fast path fails (an older
@@ -548,6 +671,15 @@ const APP_DIGEST = /^[0-9a-f]{64}$/;
  * No runner, so no claim (`cloud_phone_builds`) and nothing toward the
  * plan's Revyl limit; still held to a build's checks (`mayBuild`).
  */
+/**
+ * Past this size an app goes up in parts, as Revyl's CLI sends one
+ * (`multipartUploadThresholdBytes` in RevylAI/revyl-cli
+ * `internal/api/client.go`): Expo Go's `.zip` is about 160 MB.
+ */
+export const APP_MULTIPART_BYTES = 64 * 1024 * 1024;
+/** What Revyl's CLI names its uploads (`source`), on the session and on the build made from it. */
+const APP_UPLOAD_SOURCE = "cli_upload";
+
 /** A UTC day as `YYYY-MM-DD` (`cloud_phone_app_uploads.day`). */
 const utcDay = (at: number): string => new Date(at).toISOString().slice(0, 10);
 
@@ -578,7 +710,10 @@ async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: strin
   // An upstream refusal goes back as it came (the brain then hands the app back through a runner): logged, so a
   // registration that keeps failing shows.
   const passed = (answer: { status: number; body: Record<string, unknown> | null }): Response => {
-    if (answer.status >= 300) logCloud("cloud.phone_revyl_app_upstream_failed", { action, status: answer.status });
+    if (answer.status >= 300) {
+      const { code, message } = revylErrorOf(answer);
+      logCloud("cloud.phone_revyl_app_upstream_failed", { action, status: answer.status, code, detail: message.slice(0, 300) });
+    }
     return json(answer.body ?? {}, answer.status);
   };
   if (action === "build.app_version") {
@@ -596,7 +731,12 @@ async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: strin
       logCloud("cloud.phone_revyl_app_upload_limited", { userId: workspace.user_id });
       return fail("app_upload_limit", `This account has sent the cloud iPhone its daily limit of new apps (${APP_UPLOADS_PER_DAY} a day, each up to ${APP_UPLOAD_SESSIONS_PER_APP} tries). An app sent before still installs at once; try again tomorrow (UTC).`, 429);
     }
-    const answer = await workspaceJson(env, workspace, "POST", `/apps/${encodeURIComponent(app)}/builds/upload-session`, { query: { source: "ade" }, body: { version, file_name: "app.tar.gz" } });
+    // Only a brain that sends the `.zip` says so (`archive: "zip"`); an older one's `.tar.gz` keeps its single session
+    // (Revyl refuses to register it, and that brain hands the app back through a runner), never a multipart one it can't read.
+    const zip = args.archive === "zip";
+    const answer = zip && size > APP_MULTIPART_BYTES
+      ? await workspaceJson(env, workspace, "POST", `/apps/${encodeURIComponent(app)}/builds/multipart-upload/start`, { query: { source: APP_UPLOAD_SOURCE }, body: { version, file_name: "app.zip", file_size: size } })
+      : await workspaceJson(env, workspace, "POST", `/apps/${encodeURIComponent(app)}/builds/upload-session`, { query: { source: APP_UPLOAD_SOURCE }, body: { version, file_name: zip ? "app.zip" : "app.tar.gz" } });
     // The session is this app's: only it registers, under this digest.
     const session = answer.body?.upload_id;
     if (answer.status < 300 && typeof session === "string" && UUID.test(session)) {
@@ -611,7 +751,7 @@ async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: strin
   const claimed = await env.DB.prepare("select 1 as claimed from cloud_phone_app_uploads where user_id = ? and digest = ? and upload_id = ?").bind(workspace.user_id, digest, upload).first<{ claimed: number }>();
   if (!claimed) return fail("bad_request", "upload_id is the id build.app_upload answered for this app.", 400);
   const created = await workspaceJson(env, workspace, "POST", `/apps/${encodeURIComponent(app)}/builds`, {
-    body: { upload_id: upload, version, metadata: { source: "ade" } },
+    body: { upload_id: upload, version, metadata: { source: APP_UPLOAD_SOURCE, platform: "ios" } },
     timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
   });
   if (created.status >= 300) return passed(created);

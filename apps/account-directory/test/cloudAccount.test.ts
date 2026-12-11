@@ -7,7 +7,7 @@ import { handleAccountLanesRequest } from "../src/accountLanes/routes";
 import { handleCloudBillingPublicRequest, reportExtraHours } from "../src/cloud/billing";
 import { enforcePhoneAllowance, handleNomacWebhook, runPhoneChecks } from "../src/cloud/phones";
 import { revylSpentMicros } from "../src/cloud/phoneRoute";
-import { APP_UPLOAD_SESSIONS_PER_APP, APP_UPLOADS_PER_DAY } from "../src/cloud/phoneRevylBuild";
+import { APP_MULTIPART_BYTES, APP_UPLOAD_SESSIONS_PER_APP, APP_UPLOADS_PER_DAY } from "../src/cloud/phoneRevylBuild";
 import { deleteCloudAccount } from "../src/cloud/accountDeletion";
 import { CLOUD_BACKUP_MAX_ACCOUNT_BYTES, CLOUD_BACKUP_MAX_BYTES, CLOUD_BACKUP_MAX_PART_BYTES, CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_CAPSULE_MAX_PART_BYTES, CLOUD_CHAT_MAX_ACCOUNT_BYTES, CLOUD_CHAT_MAX_PART_BYTES, CLOUD_CHAT_MESSAGE_TTL_MS, CLOUD_CHAT_PROOF_MAX_BYTES, CLOUD_CHAT_PROOF_MAX_PER_CHAT, CLOUD_LAUNCH_MAX_DRAFT_BYTES_PER_ACCOUNT, CLOUD_LAUNCH_MAX_FILE_BYTES, CLOUD_LAUNCH_MAX_OPEN_DRAFTS, CLOUD_SESSION_MAX_BYTES, CLOUD_OUTSIDE_AGENT_FREE_MESSAGE, CLOUD_MAC_SHAPE, CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION, CLOUD_FREE_MODELS_TERMS_VERSION, type CloudAccountState, type CloudPhoneState, type CloudCopyRecord, type CloudFreeRecord, type CloudMoveRecord, type CloudIdleHeldKind, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT_KEPT, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER, CLOUD_LAUNCH_ZEN_QUERY, CLOUD_LAUNCH_CLEANUP_DELETE_REASON, CLOUD_COMPUTER_KEPT_CODE, CLOUD_LAUNCH_FAILED_COMPUTER_KEPT, CLOUD_COMPUTER_DELETE_OWED_CODE, CLOUD_LAUNCH_DELETE_OWED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_CODE_REFUSED, CLOUD_SIGN_IN_MAX_CODES, CLOUD_SIGN_IN_TOO_MANY_CODES, CLOUD_LAUNCH_COMPUTER_STOPPED, CLOUD_LAUNCH_OUT_OF_CREDITS, CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT, CLOUD_MAC_START_FAILED_SENTENCES, CLOUD_PR_WAKE_MAX_AGE_MS, type CloudModelCatalog, CLOUD_MAC_DRIVE_SAVING_SENTENCE, CLOUD_MAC_VIEW_NOT_A_MAC_SENTENCE, CLOUD_MAC_VIEW_STARTING_SENTENCE, CLOUD_MAC_VIEW_STOPPED_SENTENCE } from "../src/cloud/contract";
 import { deleteAllAccountChats } from "../src/cloud/chats";
@@ -8426,7 +8426,7 @@ describe("ADE Cloud iPhone", () => {
    * Revyl's build calls for a build with no phone: the workspace, its app, the upload link, the start (`start`:
    * Revyl's status for it), and the job's status (`job`). Answers the calls made, as `METHOD path`.
    */
-  function revylBuildNetwork(state: { start: number; job: string; durationMs?: number; recipe?: unknown; statusCode?: number }): string[] {
+  function revylBuildNetwork(state: { start: number; job: string; durationMs?: number; recipe?: unknown; statusCode?: number; requests?: Array<{ method: string; path: string; query: string; body: unknown }>; secrets?: Map<string, { key: string; value: string }> }): string[] {
     const calls: string[] = [];
     const network = harness.net.fetchStub;
     const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -8437,7 +8437,22 @@ describe("ADE Cloud iPhone", () => {
       const method = init?.method ?? "GET";
       if (path.endsWith("/session-credentials")) return reply(201, { credential: { secret: "rvs_test" } });
       calls.push(`${method} ${path}`);
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : null;
+      state.requests?.push({ method, path, query: new URL(url).search, body });
       if (path === "/partner/connections") return reply(201, {});
+      // Build secrets (`/variables/org_launch_env`): made, listed and deleted as Revyl's API does.
+      if (state.secrets && path === "/variables/org_launch_env" && method === "POST") {
+        const id = crypto.randomUUID();
+        state.secrets.set(id, { key: String(body?.key), value: String(body?.value) });
+        return reply(201, { message: "ok", result: { id, key: body?.key, is_secret: true } });
+      }
+      if (state.secrets && path === "/variables/org_launch_env" && method === "GET") return reply(200, { message: "ok", result: [...state.secrets].map(([id, { key }]) => ({ id, key, is_secret: true })) });
+      if (state.secrets && path.startsWith("/variables/org_launch_env/") && method === "DELETE") {
+        return reply(state.secrets.delete(path.slice("/variables/org_launch_env/".length)) ? 200 : 404, { message: "ok" });
+      }
+      if (path === `/apps/${BUILD_APP}/builds/multipart-upload/start`) {
+        return reply(200, { upload_id: BUILD_JOB, s3_upload_id: "s3", part_size: 64 * 1024 * 1024, parts: [{ part_number: 1, upload_url: "https://uploads.example/p1" }, { part_number: 2, upload_url: "https://uploads.example/p2" }], complete_url: "https://uploads.example/done", abort_url: "https://uploads.example/abort" });
+      }
       if (path === "/apps/") return reply(201, { id: BUILD_APP });
       if (path === "/apps/remote/upload-url") return reply(200, { upload_url: "https://uploads.example/put", upload_fields: { key: `org/x/build-sources/${BUILD_APP}/a.tar.gz` } });
       if (path === "/apps/remote" && method === "POST") {
@@ -8447,6 +8462,7 @@ describe("ADE Cloud iPhone", () => {
       if (path === `/apps/remote/${BUILD_JOB}/status`) return reply(state.statusCode ?? 200, { status: state.job, duration_ms: state.durationMs ?? null });
       if (path === `/apps/${BUILD_APP}/builds/upload-session`) return reply(200, { upload_id: BUILD_JOB, upload_url: "https://uploads.example/put", content_type: "application/gzip" });
       if (path === `/apps/${BUILD_APP}/builds` && method === "GET") return reply(200, { items: [] });
+      if (path === `/apps/${BUILD_APP}/builds` && method === "POST") return reply(201, { id: BUILD_JOB, version: "v", package_name: "com.example.app" });
       return reply(404, { detail: "Not Found" });
     });
     return calls;
@@ -8505,6 +8521,119 @@ describe("ADE Cloud iPhone", () => {
     clock += 24 * 60 * 60_000;
     expect((await upload(APP_UPLOADS_PER_DAY + 1)).status).toBe(200);
     expect(harness.row("select count(*) as n from cloud_phone_app_uploads where user_id = ?", OWNER)).toEqual({ n: 2 });
+  });
+
+  it("an app goes up as the .zip Revyl's CLI sends, in parts past 64 MiB, and registers only from its own session", async () => {
+    seedPhoneTester("revyl", "on");
+    const requests: Array<{ method: string; path: string; query: string; body: unknown }> = [];
+    revylBuildNetwork({ start: 200, job: "running", requests });
+    const digest = "ab".repeat(32);
+    const sent = (path: string) => requests.filter((request) => request.path.endsWith(path));
+
+    expect((await buildCall("build.app_upload", { digest, file_size: 1000, archive: "zip" })).status).toBe(200);
+    expect(sent("/builds/upload-session")).toEqual([expect.objectContaining({ query: "?source=cli_upload", body: { version: `ade-app-${digest.slice(0, 40)}`, file_name: "app.zip" } })]);
+    const large = await buildCall("build.app_upload", { digest, file_size: APP_MULTIPART_BYTES + 1, archive: "zip" });
+    expect(large.status).toBe(200);
+    expect(sent("/builds/multipart-upload/start")).toEqual([expect.objectContaining({ query: "?source=cli_upload", body: { version: `ade-app-${digest.slice(0, 40)}`, file_name: "app.zip", file_size: APP_MULTIPART_BYTES + 1 } })]);
+    // The parts' URLs pass through to the brain; the session is bound to this app's digest as a single one is.
+    expect(await large.json()).toMatchObject({ upload_id: BUILD_JOB, part_size: 64 * 1024 * 1024, parts: [{ part_number: 1 }, { part_number: 2 }], complete_url: "https://uploads.example/done" });
+    expect((await buildCall("build.app_register", { digest: "cd".repeat(32), upload_id: BUILD_JOB })).status).toBe(400);
+    const made = await buildCall("build.app_register", { digest, upload_id: BUILD_JOB });
+    expect(await made.json()).toEqual({ version_id: BUILD_JOB, bundle_id: "com.example.app" });
+    expect(sent(`/apps/${BUILD_APP}/builds`).filter((request) => request.method === "POST")).toEqual([expect.objectContaining({ body: { upload_id: BUILD_JOB, version: `ade-app-${digest.slice(0, 40)}`, metadata: { source: "cli_upload", platform: "ios" } } })]);
+    // An older brain sends a .tar.gz and says nothing: one plain session, never a multipart one it can't read.
+    expect((await buildCall("build.app_upload", { digest, file_size: APP_MULTIPART_BYTES + 1 })).status).toBe(200);
+    expect(sent("/builds/upload-session").at(-1)).toMatchObject({ body: { file_name: "app.tar.gz" } });
+    expect(sent("/builds/multipart-upload/start")).toHaveLength(1);
+  });
+
+  /** The account's App Store Connect key in its vault (`{ scope: all, kind: integration, key: appstore }`), or none. */
+  function appStoreVault(key: Record<string, string> | null): void {
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      ACTIVITY_RELAY: {
+        fetch: async (input: RequestInfo | URL) => {
+          const url = new URL(String(input instanceof Request ? input.url : input));
+          if (url.pathname !== "/attention/account/vault/item" || url.searchParams.get("scope") !== "all" || url.searchParams.get("kind") !== "integration" || url.searchParams.get("key") !== "appstore") return new Response("{}", { status: 404 });
+          return new Response(JSON.stringify({ item: key ? { scope: "all", kind: "integration", key: "appstore", value: JSON.stringify(key), updatedAt: "2026-12-10T00:00:00.000Z" } : null }), { status: 200 });
+        },
+      },
+    });
+  }
+  const ASC_KEY = { keyId: "ABC123DEF4", issuerId: "6a1b2c3d-1111-4222-8333-444455556666", privateKeyPem: "-----BEGIN PRIVATE KEY-----\nMIGTAgEAMBMGByqGSM49AgEGCCqGSM49\n-----END PRIVATE KEY-----" };
+  const release = (body: Record<string, unknown> = {}) => buildCall("build.release", { source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`, cache_key: "proj-1", ...body });
+  const errorCode = async (answer: Response) => ((await answer.json()) as { error: { code: string } }).error.code;
+
+  it.each([
+    { name: "Free is told it needs a paid plan", free: true, key: ASC_KEY, status: 402, code: "phone_needs_paid" },
+    { name: "an account with no App Store Connect key is told to connect one", free: false, key: null, status: 409, code: "appstore_not_connected" },
+  ])("a signed release that can't run claims nothing and reaches no runner: $name", async ({ free, key, status, code }) => {
+    seedPhoneTester("auto", "on", { free });
+    appStoreVault(key);
+    const secrets = new Map<string, { key: string; value: string }>();
+    const calls = revylBuildNetwork({ start: 200, job: "running", secrets });
+    const answer = await release();
+    expect(answer.status).toBe(status);
+    expect(await errorCode(answer)).toBe(code);
+    expect(calls.filter((call) => call === "POST /apps/remote" || call.startsWith("POST /variables"))).toEqual([]);
+    expect(harness.rows("select id from cloud_phone_builds where user_id = ?", OWNER)).toEqual([]);
+  });
+
+  it("a signed release: the key reaches Revyl only as a build secret, deleted when the build ends or is refused, and its time counts in the plan's Revyl limit", async () => {
+    // A paid plan whose phones start on NoMac: a release still runs on Revyl's runners, with no phone.
+    seedPhoneTester("auto", "on");
+    appStoreVault(ASC_KEY);
+    const secrets = new Map<string, { key: string; value: string }>();
+    const state: Parameters<typeof revylBuildNetwork>[0] = { start: 200, job: "running", secrets };
+    const calls = revylBuildNetwork(state);
+    expect((await buildCall("build.upload_url", { file_size: 1000, release: true })).status).toBe(200);
+
+    const started = await release({ build_number: "42", team: "ABCDE12345" });
+    expect(started.status).toBe(200);
+    expect(await started.json()).toMatchObject({ build_job_id: BUILD_JOB, build_number: "42" });
+    const [[secretId, secret]] = [...secrets];
+    expect(secret!.key).toMatch(/^ADE_REL_[0-9A-F]{32}$/);
+    expect(secret!.value).toBe(`${ASC_KEY.keyId}\n${ASC_KEY.issuerId}\n${ASC_KEY.privateKeyPem}`);
+    // The recipe names the secret only: no key in it, its env or its step, and never a cached build.
+    const recipe = state.recipe as { secret_refs: string[]; env?: unknown; build_steps: Array<{ command: string }>; artifacts?: unknown };
+    expect(recipe.secret_refs).toEqual([secret!.key]);
+    expect(recipe.env).toBeUndefined();
+    expect(recipe.artifacts).toBeUndefined();
+    expect(JSON.stringify(recipe)).not.toMatch(/PRIVATE KEY|ABC123DEF4|6a1b2c3d/);
+    expect(recipe.build_steps[0]!.command.length).toBeLessThanOrEqual(8192);
+    expect(harness.row("select phone_id, secret_ref from cloud_phone_builds where job = ?", BUILD_JOB)).toEqual({ phone_id: null, secret_ref: secretId });
+    // One build at a time: a second release is refused before Revyl, with no second secret.
+    expect(await errorCode(await release())).toBe("build_running");
+    expect(secrets.size).toBe(1);
+
+    // Ten minutes on, it ended: the secret goes, and the runner time counts in the limit.
+    clock += 10 * 60_000;
+    state.job = "success";
+    state.durationMs = 600_000;
+    expect((await buildCall("build.status", { job: BUILD_JOB })).status).toBe(200);
+    expect(secrets.size).toBe(0);
+    expect(calls).toContain(`DELETE /variables/org_launch_env/${secretId}`);
+    expect(harness.row("select secret_ref from cloud_phone_builds where job = ?", BUILD_JOB)).toEqual({ secret_ref: null });
+    expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe(600 * 1_000);
+
+    // A start Revyl refuses runs nothing: its secret goes at once, with its claim.
+    state.start = 400;
+    expect((await release()).status).toBe(400);
+    expect(secrets.size).toBe(0);
+    expect(harness.rows("select id from cloud_phone_builds where user_id = ? and ended_at is null", OWNER)).toEqual([]);
+
+    // A lost answer may hide a release Revyl took: its secret stays while it may run, and leaves with the lapsed
+    // claim at the account's next build. One a crash never recorded goes with the next release's sweep.
+    state.start = 502;
+    expect((await release()).status).toBe(502);
+    expect(secrets.size).toBe(1);
+    secrets.set("orphan", { key: "ADE_REL_ORPHAN", value: "x" });
+    state.start = 200;
+    state.job = "running";
+    clock += 46 * 60_000;
+    expect((await release()).status).toBe(200);
+    expect([...secrets.values()].map(({ key }) => key)).toEqual([expect.stringMatching(/^ADE_REL_[0-9A-F]{32}$/)]);
+    expect(harness.rows("select secret_ref from cloud_phone_builds where user_id = ? and ended_at is not null and secret_ref is not null", OWNER)).toEqual([]);
   });
 
   it("one build at a time per account, freed by its end, and its runner time counts in the plan's Revyl limit", async () => {

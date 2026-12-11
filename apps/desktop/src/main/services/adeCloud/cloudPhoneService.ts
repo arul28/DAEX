@@ -26,6 +26,8 @@ import {
   CLOUD_PHONE_ABILITIES,
   CLOUD_PHONE_ABILITY_WORDS,
   CLOUD_PHONE_PROVIDER_ABILITIES,
+  CLOUD_PHONE_PROVIDER_BUILD_LACKS,
+  CLOUD_RELEASE_ARGS,
   cloudPhoneAbilitiesOf,
   cloudPhoneLacks,
   isCloudPhoneAbility,
@@ -66,6 +68,7 @@ import {
   cloudPhoneProjectName,
   outputTarget,
   packApp,
+  packAppZip,
   planProject,
   type PackedProject,
   supportedPlatformOf,
@@ -208,6 +211,8 @@ const isRunnerDriver = (driver: CloudPhoneDriver): driver is RunnerDriver => Boo
 type RunnerBuild = (driver: RunnerDriver, account: string | null, nearlyDone: (() => void) | undefined, awake: Held | undefined) => Promise<CloudPhoneBuilt | "phone_builds">;
 /** An Expo app on a phone whose builds run Xcode alone (a tester's pick): it never builds there. */
 const EXPO_NEEDS_RUNNER = `This cloud iPhone builds Xcode projects only, not an Expo app. Pick auto (${BRAND.CLI} cloud phone-provider auto), or build it on a Mac (npx expo run:ios, or eas build with "simulator": true) and send it with ${BRAND.CLI} apple install --app <path to the Simulator .app>.`;
+/** Said for an Expo app's build while the account's running phone builds on itself and can't build Expo: only a new phone can. */
+const EXPO_PHONE_CANT_BUILD = `This running cloud iPhone can't build Expo apps. Run ${BRAND.CLI} apple stop, then run the command again.`;
 /** Said for a build-only check where this account's builds run on the phone itself. */
 const BUILD_NEEDS_PHONE = `This account's cloud iPhone builds on the phone itself, so a build-only check would start the phone (5 credits a minute, 4 with ads). Run ${BRAND.CLI} apple launch to build and run it there, or build on a Mac.`;
 
@@ -878,16 +883,32 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
    * do, so it never makes a build-only check possible.
    */
   async function mayBuildBeforePhone(account: string | null, builds: readonly CloudPhoneBuildNeed[]): Promise<boolean> {
-    if (held?.provider === "nomac" && held.account === account) return false;
+    return (await buildFirstRoute(account, builds)) === "runner";
+  }
+
+  /**
+   * Where a build goes, as `mayBuildBeforePhone` decides it: `runner`
+   * (before any phone), `phone` (the phone builds it), or `running_lacks`: a
+   * phone of the account is running (here or on another machine), builds on
+   * itself, and can't build the project (an Expo app on NoMac's), so only a
+   * new phone can, once that one stops.
+   */
+  async function buildFirstRoute(account: string | null, builds: readonly CloudPhoneBuildNeed[]): Promise<"runner" | "phone" | "running_lacks"> {
+    const providerLacks = (provider: CloudPhoneProvider): boolean => builds.some((need) => CLOUD_PHONE_PROVIDER_BUILD_LACKS[provider].includes(need));
+    if (held?.provider === "nomac" && held.account === account) return providerLacks("nomac") ? "running_lacks" : "phone";
     const state = await (await provider()).phoneState!().catch((error: unknown) => {
       // Unread: the phone builds, as before (with the phone up).
       deps.logger?.warn?.("cloud_phone.build_first_state_failed", { error: error instanceof Error ? error.message : String(error) });
       return null;
     });
     const toolchains = state?.toolchains;
-    if (!toolchains?.length) return false;
+    if (!toolchains?.length) return "phone";
     const first = toolchains.find((toolchain) => !builds.some((need) => toolchain.lacks?.includes(need))) ?? toolchains[0]!;
-    return first.buildsBeforePhone === true;
+    if (first.buildsBeforePhone === true) return "runner";
+    // A live phone's toolchain is its own (the only one listed): one that lacks what the build needs can't take it.
+    const live = state?.phone && state.phone.state !== "ended" ? state.phone : null;
+    if (live && (builds.some((need) => toolchains[0]!.lacks?.includes(need)) || providerLacks(live.provider ?? "nomac"))) return "running_lacks";
+    return "phone";
   }
 
   /**
@@ -1187,7 +1208,9 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       // first wherever any such project's does. An Expo app, which shows before packing, is asked about as one.
       const plan = await project.plan();
       const needs: CloudPhoneBuildNeed[] = plan.expo ? ["expo"] : ["metal"];
-      if (!(await mayBuildBeforePhone(await currentAccount(), needs))) return { ...textAnswer(BUILD_NEEDS_PHONE, true), files: 0, bytes: 0, job: null };
+      const route = await buildFirstRoute(await currentAccount(), needs);
+      // An Expo app with the account's phone running where it can't build: `launch` can't build it there either.
+      if (route !== "runner") return { ...textAnswer(plan.expo && route === "running_lacks" ? EXPO_PHONE_CANT_BUILD : BUILD_NEEDS_PHONE, true), files: 0, bytes: 0, job: null };
       const { packed, input, reuse } = await plan.pack();
       try {
         const first = await buildBeforePhone({ builds: input.builds ?? [], ...(reuse ? { reuse } : {}) }, onRunner(input));
@@ -1198,6 +1221,44 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           ? `It builds: the source hasn't changed since build ${first.built.job}, which worked.`
           : `Built in ${first.built.seconds} s with no cloud iPhone started (build ${first.built.job}).`;
         return { ...textAnswer(`${words} ${BRAND.CLI} apple launch installs this build on the phone without building again while the source stays the same.`), ...sized, job: first.built.job };
+      } finally {
+        fs.rmSync(packed.file, { force: true });
+      }
+    },
+
+    /**
+     * A signed App Store release of the project at `root`, with no Mac and
+     * no phone: packed as a build is (no key file ever goes up), archived on
+     * DAEX Cloud's build runners, signed with the account's App Store Connect
+     * key (the server reads it from the account's vault; it never reaches
+     * this machine) and sent to App Store Connect, where TestFlight shows it
+     * once Apple has processed it. Paid plans only (the server says so to
+     * Free). `buildNumber`: CFBundleVersion, else the server picks a higher
+     * one (the UTC minute); `team`, `bundleId`: the Apple team to sign with
+     * and a check of the app's bundle id. Always a fresh build.
+     */
+    async release(args: { root?: unknown; path?: unknown; scheme?: unknown; configuration?: unknown; clean?: unknown; xcode?: unknown; buildNumber?: unknown; team?: unknown; bundleId?: unknown } | null | undefined): Promise<CloudPhoneToolAnswer & { job: string | null; buildNumber: string | null }> {
+      // Checked as the server checks them (`CLOUD_RELEASE_ARGS`), before anything is packed or sent.
+      const releaseArg = (field: keyof typeof CLOUD_RELEASE_ARGS): string | undefined => {
+        const value = textArg(args?.[field], field, 200);
+        if (value && !CLOUD_RELEASE_ARGS[field].pattern.test(value)) throw new CloudPhoneError(CLOUD_RELEASE_ARGS[field].words, "bad_request");
+        return value;
+      };
+      const buildNumber = releaseArg("buildNumber");
+      const team = releaseArg("team");
+      const bundleId = releaseArg("bundleId");
+      const driver = Object.values(drivers).find((candidate) => candidate.releaseOnRunner);
+      if (!driver?.releaseOnRunner) throw new CloudPhoneError(`Update ${BRAND.NAME} to send App Store releases from ${BRAND.CLOUD_NAME}.`, "no_account");
+      const { packed, input } = await projectBuild(args).pack();
+      try {
+        const released = await driver.releaseOnRunner(await currentAccount(), { ...input, ...(buildNumber ? { buildNumber } : {}), ...(team ? { team } : {}), ...(bundleId ? { bundleId } : {}) });
+        if (!released.ok) return { ...released.answer, job: released.job, buildNumber: buildNumber ?? null };
+        const minutes = Math.max(1, Math.round(released.seconds / 60));
+        return {
+          ...textAnswer(`Sent build ${released.buildNumber} to App Store Connect in about ${minutes} min (build ${released.job}), signed with this account's App Store Connect key. TestFlight shows it once Apple has processed it, often 5 to 30 minutes. No cloud iPhone was started. ${BRAND.CLI} apple build-log ${released.job} shows the whole log.`),
+          job: released.job,
+          buildNumber: released.buildNumber,
+        };
       } finally {
         fs.rmSync(packed.file, { force: true });
       }
@@ -1467,16 +1528,18 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const plistId = bundleIdOfApp(appPath);
       // Its contents name it, so an app installed before (Expo Go of one SDK) goes up no more. Read and packed only
       // when a driver asks, each once.
-      const archive: { packed?: Promise<CloudPhonePacked>; digest?: Promise<string | null>; packedDigest?: Promise<string | null> } = {};
+      const archive: { packed?: Promise<CloudPhonePacked>; zipped?: Promise<CloudPhonePacked>; digest?: Promise<string | null>; packedDigest?: Promise<string | null> } = {};
       const readDigest = (): Promise<string | null> => appDigest(appPath).catch((error: unknown) => {
         deps.logger?.warn?.("cloud_phone.app_digest_failed", { error: error instanceof Error ? error.message : String(error) });
         return null;
       });
       const pack = (): Promise<CloudPhonePacked> => (archive.packed ??= packApp(appPath));
+      const packZip = (): Promise<CloudPhonePacked> => (archive.zipped ??= packAppZip(appPath));
       const app: CloudPhoneApp = {
         pack,
+        packZip,
         digest: () => (archive.digest ??= readDigest()),
-        packedDigest: () => (archive.packedDigest ??= pack().then(readDigest)),
+        packedDigest: () => (archive.packedDigest ??= packZip().then(readDigest)),
       };
       const chatSessionId = cloudPhoneCallerChat(args);
       try {
@@ -1506,8 +1569,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           return { ...joinAnswers([installed.answer, launched]), bundleId };
         });
       } finally {
-        const packed = archive.packed ? await archive.packed.catch(() => null) : null;
-        if (packed) fs.rmSync(packed.file, { force: true });
+        for (const made of [archive.packed, archive.zipped]) {
+          const packed = made ? await made.catch(() => null) : null;
+          if (packed) fs.rmSync(packed.file, { force: true });
+        }
       }
     },
 

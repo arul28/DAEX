@@ -105,7 +105,7 @@ import {
   type ChatLocateReport,
 } from "./cliChatLocate";
 import { cloudIphoneCommandRefusal, isDevicesCommand, runDevicesCommand, withChatDeviceChoice } from "./cliDevices";
-import { cloudIphoneHelpTail, cloudMachineAppleCommand, runCloudIphoneCommand } from "./cliCloudIphone";
+import { cloudIphoneHelpTail, cloudMachineAppleCommand, runCloudIphoneCommand, takeCloudRootFlags } from "./cliCloudIphone";
 import {
   isNoneValue,
   linearLookupNeeds,
@@ -48928,8 +48928,11 @@ async function runCli(
   // Read before machine targeting, which knows no machine "cloud"; the
   // selected project (`--project-root`, an account project) applies as for
   // any command, so a build uploads that checkout.
-  const cloudCommand = cloudIphone ? chosen.command.slice(1) : cloudMachineAppleCommand(chosen.command);
-  if (cloudCommand) {
+  const cloudVerbCommand = cloudIphone ? chosen.command.slice(1) : cloudMachineAppleCommand(chosen.command);
+  if (cloudVerbCommand) {
+    // `--project-root` after the verb, as the Mac's `ade apple` reads it: applied like the flag before `apple`.
+    const { command: cloudCommand, roots } = takeCloudRootFlags(cloudVerbCommand);
+    for (const [flag, value] of roots) GLOBAL_VALUE_FLAG_HANDLERS[flag](chosen.options, value);
     // Help first: `ade apple start --machine cloud --help` must not start (or stop) a phone.
     if (hasHelpFlag(cloudCommand)) {
       const help = await runParsedCli(extractMachineTargeting({ ...chosen, command: ["apple", ...cloudCommand] }));
