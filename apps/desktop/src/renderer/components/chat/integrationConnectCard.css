@@ -134,6 +134,37 @@
 .ade-icc[data-light="true"] .ade-icc-chip { background: rgba(255, 255, 255, 0.7); }
 .ade-icc-chip[data-tone="warn"] { background: rgba(250, 204, 21, 0.22); color: rgb(254, 240, 138); }
 .ade-icc[data-light="true"] .ade-icc-chip[data-tone="warn"] { background: rgba(250, 204, 21, 0.35); color: #5c4400; }
+.ade-icc-setup-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.24);
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 580;
+  white-space: nowrap;
+  cursor: pointer;
+  opacity: 0.92;
+  transition: opacity 140ms ease, background 140ms ease, border-color 140ms ease;
+}
+.ade-icc[data-light="true"] .ade-icc-setup-btn {
+  background: rgba(255, 255, 255, 0.72);
+  border-color: rgba(16, 21, 28, 0.14);
+}
+.ade-icc-setup-btn:hover {
+  opacity: 1;
+  background: rgba(0, 0, 0, 0.38);
+  border-color: rgba(255, 255, 255, 0.36);
+}
+.ade-icc[data-light="true"] .ade-icc-setup-btn:hover {
+  background: rgba(255, 255, 255, 0.92);
+  border-color: rgba(16, 21, 28, 0.24);
+}
 .ade-icc-close {
   display: inline-grid;
   place-items: center;
@@ -147,7 +178,38 @@
   opacity: 0.8;
   transition: opacity 140ms ease, background 140ms ease;
 }
-.ade-icc[data-light="true"] .ade-icc-close { background: rgba(255, 255, 255, 0.55); }
+.ade-icc[data-light="true"] .ade-icc-setup-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.24);
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 580;
+  white-space: nowrap;
+  cursor: pointer;
+  opacity: 0.92;
+  transition: opacity 140ms ease, background 140ms ease, border-color 140ms ease;
+}
+.ade-icc[data-light="true"] .ade-icc-setup-btn {
+  background: rgba(255, 255, 255, 0.72);
+  border-color: rgba(16, 21, 28, 0.14);
+}
+.ade-icc-setup-btn:hover {
+  opacity: 1;
+  background: rgba(0, 0, 0, 0.38);
+  border-color: rgba(255, 255, 255, 0.36);
+}
+.ade-icc[data-light="true"] .ade-icc-setup-btn:hover {
+  background: rgba(255, 255, 255, 0.92);
+  border-color: rgba(16, 21, 28, 0.24);
+}
+.ade-icc-close { background: rgba(255, 255, 255, 0.55); }
 .ade-icc-close:hover { opacity: 1; background: rgba(0, 0, 0, 0.36); }
 .ade-icc[data-light="true"] .ade-icc-close:hover { background: rgba(255, 255, 255, 0.85); }
 .ade-icc-close:disabled { opacity: 0.35; pointer-events: none; }
@@ -211,8 +273,36 @@
 .ade-icc-fields {
   display: flex;
   flex: 1 1 220px;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
+  align-items: flex-end;
+}
+.ade-icc-labeled-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.ade-icc-labeled-field[data-secret="true"] { flex-grow: 1.4; }
+.ade-icc-field-label {
+  font-size: 11px;
+  font-weight: 580;
+  color: color-mix(in srgb, var(--color-fg) 68%, transparent);
+  line-height: 1.2;
+}
+.ade-icc-asc-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.ade-icc-asc-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .ade-icc-input {
   display: flex;

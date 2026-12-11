@@ -1,88 +1,83 @@
 # App Store Connect
 
-One App Store Connect team API key (`.p8`) for the whole DAEX account. Agents
-use it through `daex asc …` and never see it. The person connects it from the
-connect card in a chat or from Settings › Integrations › App Store Connect, on
-desktop, the web client or the phone.
+App Store Connect supports one or more Apple Developer team API keys (`.p8`) per
+DAEX account, with 1-click **Sign in with Apple ID** onboarding on desktop and
+per-project team binding. Agents use keys through `daex asc …` and never see
+them.
 
 ## The vault contract
 
-The key is one account vault item. Every reader uses these coordinates
-(`shared/appStoreConnect.ts`), including the cloud release builder on the
-account service, which signs builds for people with no Mac:
+All teams live in one account vault item (`shared/appStoreConnect.ts`), keeping
+100% backwards compatibility with single-key readers and the cloud release
+builder:
 
 - scope `all`, kind `integration`, key `appstore`.
-- Value: JSON `{ keyId, issuerId, privateKeyPem, keyName?, verifiedAt? }`.
-  `privateKeyPem` is the whole `.p8` text, normalized (LF line endings, one
-  base64 body between the PKCS#8 markers).
+- Top-level JSON ALWAYS holds the default team:
+  `{ keyId, issuerId, privateKeyPem, keyName?, teamName?, verifiedAt? }`.
+- When multiple teams or per-project bindings exist, the same JSON item adds
+  `teams?: AppStoreConnectTeamCredential[]` and
+  `projectTeams?: Record<string, string>` (project scope key → team `issuerId`).
 
-Change the shape only together with the cloud release builder.
-
-Which computers get the key is the item's own computer scope (`where`). A
-computer outside it receives no value ("withheld"), so `daex asc` there stops
-before it downloads `asc`, and the status says "Off on this computer". A
-signed-out computer keeps the key in its own encrypted credential file
+Which computers receive the vault item is controlled by its computer scope
+(`where`). A computer outside it receives no value ("withheld"), so `daex asc`
+there stops before downloading `asc`, and status reports "Off on this computer".
+A signed-out computer keeps its keys in its own encrypted credential file
 (`app-store-connect`), never synced.
 
-## Checking a key
+## 1-Click Sign in with Apple ID (desktop-local only)
 
-Nothing is saved before Apple accepts the key:
+`appleIdSignIn.ts` runs strictly in the local computer's brain (never exposed on
+remote sync so Apple ID passwords never travel over a relay):
 
-1. `checkAppStoreConnectInput` refuses a bad Key ID, a non-UUID Issuer ID, an
-   empty or too-large file, a certificate, a `.p12`, an encrypted key or
-   another kind of key, at once and by name.
-2. DAEX's own `asc` (pinned 7.17.0, `ON_DEMAND_ONLY_TOOLS`) runs
-   `apps list --limit 1` with the key. `asc auth status --validate` checks only
-   stored profiles, not keys given through the environment, so it cannot be
-   the check. The run has a 25 s limit; a warm check takes about 1 s.
-3. Apple's answer becomes a sentence (`describeAscCheckFailure`): a refused
-   key (401), a refused request (403, role or team), an unreadable key, or a
-   network problem (retryable).
+1. Creates an ephemeral `0o700` temp directory with `ASC_BYPASS_KEYCHAIN=1`,
+   `ASC_WEB_DONT_STORE_PASSWORD=1`, `ASC_WEB_SESSION_CACHE_BACKEND=file`,
+   `ASC_WEB_SESSION_CACHE_DIR=<tmp>/web-cache`, `ASC_WEB_NO_AUTO_LOGIN=1`,
+   `DO_NOT_TRACK=1`, and `ASC_TELEMETRY_DISABLED=1`.
+2. Runs `asc web auth login` with `ASC_WEB_PASSWORD` in child env only (never
+   argv, never logged; cleared from memory immediately after login) and a
+   loopback `127.0.0.1` IPC bridge for `--two-factor-code-command` (supporting
+   trusted-device 6-digit codes, SMS with multi-phone selection, and macOS USB
+   security keys).
+3. If `availableProviders.length > 1`, prompts the person to pick their team.
+4. Checks `asc web api-keys list --output json`: if an active `"DAEX"` team key
+   already exists, warns and lets the person either create a fresh key or switch
+   to the `.p8` tab with the Key ID prefilled.
+5. Mints an `ADMIN` team key via `asc web api-keys create`, verifies it with
+   `asc apps list --limit 1 --output json`, saves to the encrypted vault, and
+   wipes `<tmp>` in `finally`.
 
-## Running asc with the key
+## Running `daex asc`
 
-`ascChildEnv` (`ascProcess.ts`) gives each run the key, verified against the
-real 7.17.0 binary:
-
-- `ASC_KEY_TYPE=team`, `ASC_KEY_ID`, `ASC_ISSUER_ID`.
-- `ASC_PRIVATE_KEY`: the PEM text itself. (7.17.0 has no `ASC_PRIVATE_KEY_B64`.)
-- `ASC_CONFIG_PATH`: an empty folder made for the run and removed after it.
-- `ASC_BYPASS_KEYCHAIN=1`, `DO_NOT_TRACK=1`, `ASC_TELEMETRY_DISABLED=1`.
-
-Inherited `ASC_PROFILE`, `ASC_PRIVATE_KEY_PATH`, `ASC_BEARER_TOKEN*` and
-`ASC_STRICT_AUTH` are removed so they cannot pick another key. No key file,
-`~/.asc` config or keychain item is ever written. The key is in the run's
-environment, so a command that `asc` itself starts (a workflow step) can read
-it: the promise is that the key never goes into a chat, not that no process
-on the computer can reach it.
+- Multi-team selection: `--team <name|issuerId>` / `DAEX_ASC_TEAM` wins, then
+  the current project's bound team in `projectTeams`, then the default team.
+- Standard REST API subcommands receive a short-lived ES256 JWT via
+  `ASC_BEARER_TOKEN_COMMAND` (`ascChildEnvWithBearerToken`) so the raw `.p8`
+  key never enters the child environment. Commands that need the raw key
+  (`xcode`, `signing`, `publish`, `distribute`, `auth`, `web`, `--watch`/`--wait`)
+  receive `ASC_PRIVATE_KEY` inside an ephemeral config directory wiped on exit.
+- On first use in a git project, `ascProjectSkills.ts` non-blockingly syncs an
+  allowlist of non-conflicting MIT skills from pinned
+  `rorkai/app-store-connect-cli-skills` into `<project>/.daex/skills/` with a
+  3-line DAEX preamble and `info/exclude` entries.
 
 ## Surfaces
 
 - **Brain domain `app_store_connect`** (`appStoreConnectService.ts`):
-  `getStatus`, `connect`, `verify`, `disconnect`, `setWhere`. The status never
-  carries the key. `connect`, `disconnect` and `setWhere` are the person's
-  (user-only); `connect` is secret-bearing. `verify` (open to agents) writes
-  the check time back only where the key already is, and only while the
-  account item is still the one it read. Desktop Settings always reaches this
-  computer's brain through the machine route `appStoreConnect.call`.
-- **Connect card**: provider `appstore`, method `p8_key`. The `.p8` field is
-  an `isSecret` answer; the card reads a picked or dropped file on the
-  person's computer and fills the Key ID from `AuthKey_<KEYID>.p8`. A
-  computer the key is kept off gets no card: the request ends at once with
-  that sentence. A card that opens starts the `asc` download, so the
-  Connect fits the answer's time limit.
-- **Settings › Integrations › App Store Connect**: status, Verify now, Rotate
-  key, Disconnect, and the computers picker (`WhereScopePicker`).
-- **Web client and phone**: sync commands `appStoreConnect.*`, runtime-scoped
-  (no project needed) and optional in `syncMobileCompatibility.ts`. The web
-  client has the desktop page. The phone shows the status and computers, and
-  can Verify, Rotate (a `.p8` from Files), Connect and Disconnect; choosing
-  computers is on a computer.
-- **CLI**: `daex asc <args…>` (`cliAsc.ts`) reads this computer's copy of the
-  vault directly (no brain call), downloads `asc` on first use, and passes
-  stdio and the exit code through. `daex integrations status appstore` and
-  `daex integrations connect appstore` work like the other integrations.
-- **Skill**: `daex-asc` (bundled): connect, `daex asc`, where to compile
-  (this Mac, then an owned Mac with `--machine`, then the cloud release
-  build), Expo through `npx expo prebuild`, and the steps Apple allows only on
-  the web.
+  `getStatus`, `connect`, `verify`, `disconnect`, `setWhere`, `setDefaultTeam`,
+  `removeTeam`, `setProjectTeam`, plus desktop-local `appleIdStart`,
+  `appleIdStatus`, `appleIdSubmitCode`, `appleIdSelectTeam`,
+  `appleIdConfirmCreate`, `appleIdCancel`. All writes and Apple ID actions are
+  user-only; `connect`, `appleIdStart`, and `appleIdSubmitCode` are
+  secret-bearing; `IPC.appStoreConnectCall` redacts `args`.
+- **In-chat connect card**: leads with 1-click **Sign in with Apple ID** plus a
+  clean **Use .p8 key** tab with always-visible field labels and an **Open
+  guided setup** button in the banner.
+- **Settings › Integrations › Connect apps**: App Store Connect is pinned in
+  **Popular** next to GitHub and Linear, and listed under **Apple apps**
+  alongside Messages, Contacts, and other Apple apps.
+- **Settings › Integrations › App Store Connect**: leads with Apple ID sign-in,
+  collapses manual `.p8` underneath, hides any team switcher for single-team
+  users, and shows Teams + per-project team binding when >1 team is connected.
+- **Web client & iOS companion**: remote sync exposes the safe team & `.p8`
+  commands (`getStatus`, `connect`, `verify`, `disconnect`, `setWhere`,
+  `setDefaultTeam`, `removeTeam`, `setProjectTeam`) — never `appleId*`.

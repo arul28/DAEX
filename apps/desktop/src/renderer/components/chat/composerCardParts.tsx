@@ -9,7 +9,7 @@
  */
 import React, { useCallback, useState, type CSSProperties, type KeyboardEvent, type ReactNode, type Ref } from "react";
 import { flushSync } from "react-dom";
-import { ArrowSquareOut, CheckCircle, Eye, EyeSlash, GearSix, Plugs, Prohibit, SpinnerGap, X } from "@phosphor-icons/react";
+import { ArrowSquareOut, CheckCircle, Eye, EyeSlash, Plugs, Prohibit, SpinnerGap, X } from "@phosphor-icons/react";
 import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
 import { redactCommandLine } from "../../../shared/secretRedaction";
 import { isImeComposing } from "../../lib/imeComposition";
@@ -26,6 +26,7 @@ import "./agentCardFrame.css";
 export function CardFieldInput({
   kind,
   label,
+  showLabel = false,
   placeholder,
   title,
   value,
@@ -40,6 +41,8 @@ export function CardFieldInput({
 }: {
   kind: "secret" | "text" | "url" | "email";
   label: string;
+  /** Show a crisp visible label above the input (used on multi-field cards). */
+  showLabel?: boolean;
   placeholder: string;
   title?: string;
   value: string;
@@ -57,7 +60,7 @@ export function CardFieldInput({
   const [revealed, setRevealed] = useState(false);
   const mask = useCallback(() => flushSync(() => setRevealed(false)), []);
   const secret = kind === "secret";
-  return (
+  const control = (
     <span className="ade-icc-input" data-secret={secret ? "true" : undefined} title={title}>
       <input
         type={secret && !revealed ? "password" : kind === "email" ? "email" : "text"}
@@ -92,6 +95,13 @@ export function CardFieldInput({
           {revealed ? <EyeSlash size={13} /> : <Eye size={13} />}
         </button>
       ) : null}
+    </span>
+  );
+  if (!showLabel) return control;
+  return (
+    <span className="ade-icc-labeled-field" data-secret={secret ? "true" : undefined}>
+      <span className="ade-icc-field-label">{label}</span>
+      {control}
     </span>
   );
 }
@@ -134,6 +144,7 @@ export function CardBannerButtons({
   signingIn = false,
   cancelSignIn,
   testIdPrefix,
+  settingsLabel = "Open guided setup",
 }: {
   onOpenSettings: () => void;
   onDecline: () => void;
@@ -142,18 +153,20 @@ export function CardBannerButtons({
   signingIn?: boolean;
   cancelSignIn?: () => void;
   testIdPrefix: string;
+  settingsLabel?: string;
 }) {
   return (
     <>
       <button
         type="button"
-        className="ade-icc-close"
+        className="ade-icc-setup-btn"
         title="Open in Settings"
-        aria-label="Open in Settings"
+        aria-label={settingsLabel}
         data-testid={`${testIdPrefix}-settings`}
         onClick={onOpenSettings}
       >
-        <GearSix size={13} weight="bold" />
+        <span>{settingsLabel}</span>
+        <ArrowSquareOut size={11} weight="bold" aria-hidden />
       </button>
       <button
         type="button"

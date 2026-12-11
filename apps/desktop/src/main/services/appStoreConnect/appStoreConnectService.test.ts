@@ -1,13 +1,23 @@
-import { generateKeyPairSync } from "node:crypto";
+import crypto, { generateKeyPairSync } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   APP_STORE_CONNECT_DEVICE_KEY,
   decodeAppStoreConnectCredential,
+  decodeAppStoreConnectVaultBundle,
+  resolveAppStoreConnectTeam,
   type AppStoreConnectVaultCredential,
 } from "../../../shared/appStoreConnect";
 import type { AccountVaultWhereChange } from "../../../shared/types/accountVault";
 import type { WhereScope } from "../../../shared/whereScope";
-import { ascChildEnv } from "./ascProcess";
+import {
+  ascArgsSafeForBearerToken,
+  ascChildEnv,
+  ascChildEnvWithBearerToken,
+  mintAppStoreConnectJwt,
+} from "./ascProcess";
 import { createAppStoreConnectService, type AppStoreConnectVault } from "./appStoreConnectService";
 
 // A throwaway EC P-256 PKCS#8 key made for this run (never a real Apple key).
@@ -176,5 +186,105 @@ describe("App Store Connect key", () => {
     expect(env.ASC_PROFILE).toBeUndefined();
     expect(env.ASC_PRIVATE_KEY_PATH).toBeUndefined();
     expect(env.ASC_BEARER_TOKEN).toBeUndefined();
+  });
+
+  it("supports multiple teams with per-project bindings while preserving legacy single-key top-level vault shape", async () => {
+    const { vault, rows } = fakeVault();
+    const device = fakeDevice();
+    const issuer2 = "44b2ae10-9876-41a2-b109-123456789abc";
+    const service = createAppStoreConnectService({
+      vault: () => vault,
+      device: () => device.store,
+      check: async () => ({ ok: true, appsCount: 3 }),
+      prepare: () => {},
+      now: () => new Date("2026-12-11T00:00:00.000Z"),
+    });
+
+    // Legacy single-key entry decodes as 1-team bundle.
+    await service.connect({ ...CONNECT, teamName: "Acme Studio" });
+    const singleRaw = rows.get("appstore")?.value ?? "";
+    expect(JSON.parse(singleRaw)).not.toHaveProperty("teams");
+    expect(decodeAppStoreConnectVaultBundle(singleRaw)?.teams).toHaveLength(1);
+
+    // Add a second team and bind it to a specific project.
+    const multiStatus = await service.connect({
+      keyId: "ZYXWV98765",
+      issuerId: issuer2,
+      privateKeyPem: PEM,
+      keyName: "DAEX",
+      teamName: "Client Org",
+      addTeam: true,
+      projectKey: "repo:github.com/client/app",
+    });
+    expect(multiStatus.teams).toHaveLength(2);
+    expect(multiStatus.keyId).toBe("ABCDE12345");
+    expect(multiStatus.projectTeams).toEqual({ "repo:github.com/client/app": issuer2 });
+
+    // Top-level vault fields stay compatible with single-key readers (cloud builder).
+    const multiRaw = rows.get("appstore")?.value ?? "";
+    expect(decodeAppStoreConnectCredential(multiRaw)?.keyId).toBe("ABCDE12345");
+    const bundle = decodeAppStoreConnectVaultBundle(multiRaw)!;
+    expect(resolveAppStoreConnectTeam(bundle, { projectKeys: ["repo:github.com/client/app"] }).keyId).toBe("ZYXWV98765");
+    expect(resolveAppStoreConnectTeam(bundle, { projectKeys: ["repo:github.com/acme/other"] }).keyId).toBe("ABCDE12345");
+    expect(resolveAppStoreConnectTeam(bundle, { teamSelector: "Client Org" }).keyId).toBe("ZYXWV98765");
+
+    // Switching default team updates top-level default; removing team cleans dangling bindings.
+    const switched = await service.setDefaultTeam({ teamId: issuer2 });
+    expect(switched.keyId).toBe("ZYXWV98765");
+    expect(decodeAppStoreConnectCredential(rows.get("appstore")?.value)?.keyId).toBe("ZYXWV98765");
+
+    const afterRemove = await service.removeTeam({ teamId: issuer2 });
+    expect(afterRemove.teams).toHaveLength(1);
+    expect(afterRemove.keyId).toBe("ABCDE12345");
+    expect(afterRemove.projectTeams).toEqual({});
+  });
+
+  it("mints verifiable short-lived ES256 JWTs for standard REST commands without exposing the private key", async () => {
+    const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const privPem = pair.privateKey.export({ type: "pkcs8", format: "pem" }) as string;
+    const pubKey = pair.publicKey;
+    const cred: AppStoreConnectVaultCredential = { keyId: "ABCDE12345", issuerId: ISSUER, privateKeyPem: privPem };
+
+    const jwt = mintAppStoreConnectJwt(cred, { nowSec: 1_700_000_000, ttlSec: 600 });
+    const parts = jwt.split(".");
+    expect(parts).toHaveLength(3);
+    expect(JSON.parse(Buffer.from(parts[0]!, "base64url").toString("utf8"))).toEqual({
+      alg: "ES256",
+      kid: "ABCDE12345",
+      typ: "JWT",
+    });
+    expect(JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8"))).toEqual({
+      iss: ISSUER,
+      iat: 1_700_000_000,
+      exp: 1_700_000_600,
+      aud: "appstoreconnect-v1",
+    });
+    const verified = crypto.verify(
+      "sha256",
+      Buffer.from(`${parts[0]}.${parts[1]}`, "utf8"),
+      { key: pubKey, dsaEncoding: "ieee-p1363" },
+      Buffer.from(parts[2]!, "base64url"),
+    );
+    expect(verified).toBe(true);
+
+    expect(ascArgsSafeForBearerToken(["apps", "list", "--output", "json"])).toBe(true);
+    expect(ascArgsSafeForBearerToken(["builds", "list", "--wait"])).toBe(false);
+    expect(ascArgsSafeForBearerToken(["xcode", "archive"])).toBe(false);
+    expect(ascArgsSafeForBearerToken(["signing", "sync"])).toBe(false);
+    expect(ascArgsSafeForBearerToken(["web", "apps", "create"])).toBe(false);
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-asc-bearer-test-"));
+    try {
+      const env = await ascChildEnvWithBearerToken(
+        { PATH: "/usr/bin", ASC_PRIVATE_KEY: "leaked", ASC_PROFILE: "other" },
+        cred,
+        path.join(dir, "config.json"),
+      );
+      expect(env.ASC_BEARER_TOKEN_COMMAND).toBeTruthy();
+      expect(env.ASC_PRIVATE_KEY).toBeUndefined();
+      expect(env.ASC_PROFILE).toBeUndefined();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

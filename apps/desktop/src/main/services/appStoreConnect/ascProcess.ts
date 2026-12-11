@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,8 +8,10 @@ import {
   APP_STORE_CONNECT_VAULT_KEY,
   APP_STORE_CONNECT_VAULT_KIND,
   APP_STORE_CONNECT_VAULT_SCOPE,
-  decodeAppStoreConnectCredential,
+  decodeAppStoreConnectVaultBundle,
+  resolveAppStoreConnectTeam,
   type AppStoreConnectCheckFailure,
+  type AppStoreConnectVaultBundle,
   type AppStoreConnectVaultCredential,
 } from "../../../shared/appStoreConnect";
 import { BRAND } from "../../../shared/brand";
@@ -31,9 +34,9 @@ export const ASC_CHECK_TIMEOUT_MS = 25_000;
 /**
  * Inherited variables that would pick another key or profile over ours: a
  * profile, a key file or base64 key, a bearer token (or its command), strict
- * auth.
+ * auth, or ambient web-session credentials.
  */
-const ASC_INHERITED_AUTH_ENV = /^ASC_(?:PROFILE|PRIVATE_KEY_(?:PATH|B64)|BEARER_TOKEN(?:_COMMAND)?|STRICT_AUTH)$/;
+const ASC_INHERITED_AUTH_ENV = /^ASC_(?:PROFILE|KEY_ID|KEY_TYPE|ISSUER_ID|PRIVATE_KEY(?:_PATH|_B64)?|BEARER_TOKEN(?:_COMMAND)?|STRICT_AUTH|WEB_(?:APPLE_ID|PASSWORD|SESSION|SESSION_CACHE_DIR|SESSION_CACHE_BACKEND|2FA_CODE_COMMAND|2FA_METHOD|2FA_PHONE_ID|SECURITY_KEY_PIN))$/;
 
 /**
  * What every `asc` run gets, with or without a key: an empty throwaway config
@@ -46,6 +49,30 @@ export function ascIsolationEnv(configPath: string): Record<string, string> {
     ASC_BYPASS_KEYCHAIN: "1",
     DO_NOT_TRACK: "1",
     ASC_TELEMETRY_DISABLED: "1",
+  };
+}
+
+/**
+ * Isolated environment for ephemeral Apple ID web-session onboarding:
+ * never reads or writes the OS keychain or saved passwords, keeps web session
+ * files strictly inside `sessionDir` (wiped in `finally`), and disables telemetry.
+ */
+export function ascWebIsolationEnv(
+  base: NodeJS.ProcessEnv,
+  sessionDir: string,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const name of Object.keys(env)) {
+    if (ASC_INHERITED_AUTH_ENV.test(name)) delete env[name];
+  }
+  return {
+    ...env,
+    ...ascIsolationEnv(path.join(sessionDir, "config.json")),
+    ASC_WEB_DONT_STORE_PASSWORD: "1",
+    ASC_WEB_SESSION_CACHE_BACKEND: "file",
+    ASC_WEB_SESSION_CACHE_DIR: path.join(sessionDir, "web-cache"),
+    ASC_WEB_NO_AUTO_LOGIN: "1",
+    ASC_SPINNER_DISABLED: "1",
   };
 }
 
@@ -70,6 +97,103 @@ export function ascChildEnv(
     ASC_KEY_ID: credential.keyId,
     ASC_ISSUER_ID: credential.issuerId,
     ASC_PRIVATE_KEY: credential.privateKeyPem,
+  };
+}
+
+/**
+ * Subcommands that need the raw `.p8` key material locally (e.g., to hand an
+ * ephemeral key to `xcodebuild -allowProvisioningUpdates`, sign builds, or
+ * print a fresh token via `asc auth token`), plus web-session / non-REST flows.
+ */
+const ASC_COMMANDS_REQUIRING_RAW_KEY = new Set([
+  "auth",
+  "doctor",
+  "xcode",
+  "signing",
+  "distribute",
+  "publish",
+  "notarization",
+  "web",
+  "storekit",
+  "cloudkit",
+  "ads",
+  "workflow",
+  "status",
+]);
+
+/**
+ * Whether an `asc` command only performs standard App Store Connect REST API
+ * requests and can run safely with a short-lived ES256 bearer token instead of
+ * exposing the `.p8` private key in the child process environment.
+ */
+export function ascArgsSafeForBearerToken(args: readonly string[]): boolean {
+  const firstCommand = args.find((arg) => arg && !arg.startsWith("-"))?.toLowerCase();
+  if (!firstCommand) return false;
+  if (ASC_COMMANDS_REQUIRING_RAW_KEY.has(firstCommand)) return false;
+  // Long-running watch/wait commands may outlive a 10-minute JWT; let asc
+  // re-sign automatically when polling or watching.
+  if (args.some((arg) => arg === "--watch" || arg === "--wait" || arg === "--until")) return false;
+  return true;
+}
+
+/**
+ * Mints a short-lived App Store Connect ES256 JWT (default 10 minutes, max 20
+ * minutes per Apple spec) in-process using Node's crypto module.
+ */
+export function mintAppStoreConnectJwt(
+  credential: Pick<AppStoreConnectVaultCredential, "keyId" | "issuerId" | "privateKeyPem">,
+  options?: { nowSec?: number; ttlSec?: number },
+): string {
+  const nowSec = options?.nowSec ?? Math.floor(Date.now() / 1000);
+  const ttlSec = Math.max(60, Math.min(1200, options?.ttlSec ?? 600));
+  const header = Buffer.from(JSON.stringify({ alg: "ES256", kid: credential.keyId, typ: "JWT" })).toString("base64url");
+  const payload = Buffer.from(JSON.stringify({
+    iss: credential.issuerId,
+    iat: nowSec,
+    exp: nowSec + ttlSec,
+    aud: "appstoreconnect-v1",
+  })).toString("base64url");
+  const signingInput = `${header}.${payload}`;
+  const signature = crypto
+    .sign("sha256", Buffer.from(signingInput, "utf8"), {
+      key: credential.privateKeyPem,
+      dsaEncoding: "ieee-p1363",
+    })
+    .toString("base64url");
+  return `${signingInput}.${signature}`;
+}
+
+/**
+ * Child environment using `ASC_BEARER_TOKEN_COMMAND` (a tiny command that
+ * prints a short-lived JWT minted in the parent and stored only in an
+ * ephemeral 0600 file inside `configDir` that is wiped when the run ends).
+ * Never exposes the `.p8` private key to the child process.
+ */
+export async function ascChildEnvWithBearerToken(
+  base: NodeJS.ProcessEnv,
+  credential: AppStoreConnectVaultCredential,
+  configPath: string,
+): Promise<NodeJS.ProcessEnv> {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const name of Object.keys(env)) {
+    if (ASC_INHERITED_AUTH_ENV.test(name)) delete env[name];
+  }
+  const configDir = path.dirname(configPath);
+  const tokenPath = path.join(configDir, "bearer.jwt");
+  const helperPath = path.join(configDir, "print-bearer.cjs");
+  const jwt = mintAppStoreConnectJwt(credential);
+  await fs.promises.writeFile(tokenPath, jwt, { mode: 0o600 });
+  await fs.promises.writeFile(
+    helperPath,
+    `const fs = require("node:fs"); process.stdout.write(fs.readFileSync(${JSON.stringify(tokenPath)}, "utf8").trim());\n`,
+    { mode: 0o700 },
+  );
+  const nodeCmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(helperPath)}`;
+  return {
+    ...env,
+    ...ascIsolationEnv(configPath),
+    ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
+    ASC_BEARER_TOKEN_COMMAND: nodeCmd,
   };
 }
 
@@ -115,6 +239,12 @@ export function describeAscCheckFailure(stderr: string, exitCode: number | null)
       message: "Apple did not accept this key. Check that the Key ID matches the .p8 file, that the Issuer ID is your team's, and that the key is not revoked.",
     };
   }
+  if (/FORBIDDEN|\b403\b/i.test(text) && /agreement|contract|license|program license|terms/i.test(text)) {
+    return {
+      kind: "forbidden",
+      message: "Accept your updated Apple Developer Program agreement in App Store Connect (Account Holder required).",
+    };
+  }
   if (/FORBIDDEN|\b403\b|does not allow|not allowed|insufficient/i.test(text)) {
     return {
       kind: "forbidden",
@@ -139,7 +269,20 @@ export function describeAscCheckFailure(stderr: string, exitCode: number | null)
   };
 }
 
-export type AscCheckResult = { ok: true } | { ok: false; failure: AppStoreConnectCheckFailure };
+export type AscCheckResult = { ok: true; appsCount?: number | null } | { ok: false; failure: AppStoreConnectCheckFailure };
+
+function parseAppsCount(stdout: string): number | null {
+  try {
+    const parsed = JSON.parse(stdout) as { meta?: { paging?: { total?: unknown } }; data?: unknown[] };
+    if (typeof parsed?.meta?.paging?.total === "number" && Number.isFinite(parsed.meta.paging.total)) {
+      return parsed.meta.paging.total;
+    }
+    if (Array.isArray(parsed?.data)) return parsed.data.length;
+  } catch {
+    // Ignore non-JSON or truncated output; the exit code is the source of truth.
+  }
+  return null;
+}
 
 /**
  * One real request to Apple with the key: list at most one app. `asc auth
@@ -153,6 +296,7 @@ export async function checkAscCredential(
 ): Promise<AscCheckResult> {
   const timeoutMs = options.timeoutMs ?? ASC_CHECK_TIMEOUT_MS;
   return await withAscConfigDir(async (configPath) => await new Promise<AscCheckResult>((resolve) => {
+    let stdout = "";
     let stderr = "";
     let settled = false;
     const finish = (result: AscCheckResult) => {
@@ -169,7 +313,7 @@ export async function checkAscCredential(
         ASC_MAX_RETRIES: "1",
         ASC_SPINNER_DISABLED: "1",
       },
-      stdio: ["ignore", "ignore", "pipe"],
+      stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
     const timer = setTimeout(() => {
@@ -182,6 +326,10 @@ export async function checkAscCredential(
         },
       });
     }, timeoutMs);
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      if (stdout.length < OUTPUT_CAP) stdout += chunk;
+    });
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => {
       if (stderr.length < OUTPUT_CAP) stderr += chunk;
@@ -193,7 +341,7 @@ export async function checkAscCredential(
       });
     });
     child.on("close", (code) => {
-      finish(code === 0 ? { ok: true } : { ok: false, failure: describeAscCheckFailure(stderr, code) });
+      finish(code === 0 ? { ok: true, appsCount: parseAppsCount(stdout) } : { ok: false, failure: describeAscCheckFailure(stderr, code) });
     });
   }), options.warn);
 }
@@ -215,30 +363,31 @@ export function findAppStoreConnectVaultRow<Row extends AppStoreConnectVaultRow>
   return rows.find((item) => item.kind === APP_STORE_CONNECT_VAULT_KIND && item.key === APP_STORE_CONNECT_VAULT_KEY && item.deleted !== true) ?? null;
 }
 
+export type AppStoreConnectBundleHere =
+  | { state: "ready"; bundle: AppStoreConnectVaultBundle; storage: "account" | "device" }
+  | { state: "off_here" }
+  | { state: "missing" };
+
 export type AppStoreConnectCredentialHere =
   | { state: "ready"; credential: AppStoreConnectVaultCredential; storage: "account" | "device" }
   | { state: "off_here" }
   | { state: "missing" };
 
-/**
- * The key this computer may use: the account's, unless the account keeps it
- * off this computer (then never a copy saved here earlier); else one saved
- * here while signed out. `row` is the vault row when the caller already read it.
- */
-export function readAppStoreConnectCredentialHere(args: {
+/** Reads the full multi-team (or legacy single-key) bundle this computer may use. */
+export function readAppStoreConnectBundleHere(args: {
   vault: AppStoreConnectVaultReader | null;
   device: AppStoreConnectDeviceReader | null;
   row?: AppStoreConnectVaultRow | null;
   warn?: Warn;
-}): AppStoreConnectCredentialHere {
+}): AppStoreConnectBundleHere {
   const vault = args.vault;
   if (vault) {
     const row = args.row !== undefined ? args.row : findAppStoreConnectVaultRow(vault.list(APP_STORE_CONNECT_VAULT_SCOPE));
     if (row?.withheld) return { state: "off_here" };
-    const credential = decodeAppStoreConnectCredential(
+    const bundle = decodeAppStoreConnectVaultBundle(
       vault.get(APP_STORE_CONNECT_VAULT_SCOPE, APP_STORE_CONNECT_VAULT_KIND, APP_STORE_CONNECT_VAULT_KEY),
     );
-    if (credential) return { state: "ready", credential, storage: "account" };
+    if (bundle) return { state: "ready", bundle, storage: "account" };
     // The account has a key this computer cannot read: never an older copy saved here instead.
     if (row) return { state: "missing" };
   }
@@ -249,6 +398,29 @@ export function readAppStoreConnectCredentialHere(args: {
     // An unreadable credential file reads as "not connected" here; the warning says why.
     args.warn?.("app_store_connect.device_read_failed", { message: error instanceof Error ? error.message : String(error) });
   }
-  const device = decodeAppStoreConnectCredential(deviceRaw);
-  return device ? { state: "ready", credential: device, storage: "device" } : { state: "missing" };
+  const device = decodeAppStoreConnectVaultBundle(deviceRaw);
+  return device ? { state: "ready", bundle: device, storage: "device" } : { state: "missing" };
+}
+
+/**
+ * The key this computer may use: the account's, unless the account keeps it
+ * off this computer (then never a copy saved here earlier); else one saved
+ * here while signed out. Supports optional `teamSelector` and `projectKeys`
+ * when multiple teams are connected.
+ */
+export function readAppStoreConnectCredentialHere(args: {
+  vault: AppStoreConnectVaultReader | null;
+  device: AppStoreConnectDeviceReader | null;
+  row?: AppStoreConnectVaultRow | null;
+  teamSelector?: string | null;
+  projectKeys?: readonly string[];
+  warn?: Warn;
+}): AppStoreConnectCredentialHere {
+  const here = readAppStoreConnectBundleHere(args);
+  if (here.state !== "ready") return here;
+  const credential = resolveAppStoreConnectTeam(here.bundle, {
+    teamSelector: args.teamSelector,
+    projectKeys: args.projectKeys,
+  });
+  return { state: "ready", credential, storage: here.storage };
 }

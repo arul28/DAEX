@@ -13855,7 +13855,10 @@ export function registerIpc({
 
   // Settings › Integrations › App Store Connect: always this computer's brain,
   // through its machine route. The key goes in (`connect`), never out.
-  const APP_STORE_CONNECT_CALL_ACTIONS: ReadonlySet<string> = new Set(["getStatus", "connect", "verify", "disconnect", "setWhere"]);
+  const APP_STORE_CONNECT_CALL_ACTIONS: ReadonlySet<string> = new Set([
+    "getStatus", "connect", "verify", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+    "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+  ]);
   handle(IPC.appStoreConnectCall, async (_event, arg: unknown): Promise<unknown> => {
     const { action, args } = readActionRequest(arg);
     if (!APP_STORE_CONNECT_CALL_ACTIONS.has(action)) {

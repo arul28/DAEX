@@ -3,6 +3,7 @@ import { ArrowSquareOut, Check, Copy, FileArrowUp, LockKey, SpinnerGap } from "@
 import type { PendingInputRequest } from "../../../shared/types";
 import { readAppStoreConnectKeyFile } from "../../../shared/appStoreConnect";
 import {
+  CONNECT_FIELD_IDS,
   CONNECT_METHOD_QUESTION_ID,
   connectMethod,
   connectProviderSpec,
@@ -18,6 +19,8 @@ import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInp
 import { deviceAuthErrorCopy, deviceAuthMessageCopy } from "../../lib/githubIntegrationStatus";
 import { navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
 import { integrationBrand, integrationThemeVars } from "../settings/integrations/integrationBrand";
+import { AppleIdSignInFlow, type ManualP8Prefill } from "../settings/integrations/AppleIdSignInFlow";
+import { AppStoreConnectP8Form } from "../settings/integrations/AppStoreConnectP8Form";
 import { SolidLogo } from "../settings/providers/ProviderHero";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { chatSettingsMachineId } from "./chatDeeplinks";
@@ -352,14 +355,19 @@ export function IntegrationConnectComposer({
   // The host offers what can still help (GitHub drops its app once reads
   // work). A browser sign-in cannot finish for a chat on another computer, so
   // it is left out there; the key methods stay.
+  const canAppleIdHere = Boolean(window.ade?.appStoreConnect?.appleIdStart);
   const methods = useMemo(
     () => spec.methods.filter((method) =>
-      (!card.methods || card.methods.includes(method.id)) && (method.signIn !== "browser" || runsHere)),
-    [card.methods, runsHere, spec.methods],
+      (!card.methods || card.methods.includes(method.id))
+      && (method.signIn !== "browser" || runsHere)
+      && (method.signIn !== "apple_id" || canAppleIdHere)),
+    [canAppleIdHere, card.methods, runsHere, spec.methods],
   );
   const [methodId, setMethodId] = useState<ConnectMethodId>(methods[0]!.id);
   const method: ConnectMethod = methods.find((candidate) => candidate.id === methodId) ?? methods[0]!;
   const [values, setValues] = useState<Record<string, string>>({});
+  const [appleSigningIn, setAppleSigningIn] = useState(false);
+  const [p8Prefill, setP8Prefill] = useState<ManualP8Prefill | null>(null);
   const files = useConnectFileFields({ fields: method.fields, setValues });
 
   const signedInWith = useCallback((id: ConnectMethodId) => {
@@ -368,7 +376,8 @@ export function IntegrationConnectComposer({
   const oauth = useLinearOAuth(useCallback(() => signedInWith("oauth"), [signedInWith]));
   const device = useGithubDeviceSignIn(useCallback(() => signedInWith("app"), [signedInWith]));
   const signingIn = oauth.state.phase === "starting" || oauth.state.phase === "waiting"
-    || device.state.phase === "starting" || device.state.phase === "waiting";
+    || device.state.phase === "starting" || device.state.phase === "waiting"
+    || appleSigningIn;
   const busy = responding || signingIn || oauth.state.phase === "done" || device.state.phase === "done";
 
   const selfRun = isSelfRunConnectMethod(method);
@@ -456,6 +465,59 @@ export function IntegrationConnectComposer({
       <div className="ade-icc-body">
         {card.reason ? <p className="ade-icc-reason">{card.reason}</p> : null}
 
+        {card.provider === "appstore" ? (
+          <div className="ade-icc-asc-body">
+            {methods.length > 1 ? (
+              <div className="ade-icc-asc-bar">
+                <span className="ade-icc-tabs" role="tablist" aria-label={`Ways to connect ${spec.label}`}>
+                  {methods.map((candidate) => (
+                    <button
+                      key={candidate.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={candidate.id === method.id}
+                      className="ade-icc-tab"
+                      disabled={responding}
+                      title={candidate.hint}
+                      data-testid={`integration-connect-method-${candidate.id}`}
+                      onClick={() => setMethodId(candidate.id)}
+                    >
+                      {candidate.label}
+                    </button>
+                  ))}
+                </span>
+              </div>
+            ) : null}
+
+            {method.id === "apple_id" ? (
+              <AppleIdSignInFlow
+                variant="card"
+                disabled={responding}
+                onSigningInChange={setAppleSigningIn}
+                onConnected={() => signedInWith("apple_id")}
+                onSwitchToManual={(prefill) => {
+                  if (prefill) setP8Prefill(prefill);
+                  setMethodId("p8_key");
+                }}
+              />
+            ) : (
+              <AppStoreConnectP8Form
+                variant="card"
+                busy={responding}
+                submitLabel="Connect"
+                busyLabel={spec.checkingLabel ?? "Verifying with Apple…"}
+                prefill={p8Prefill}
+                onSubmit={(args) => {
+                  onConnect(integrationConnectAnswers("p8_key", {
+                    [CONNECT_FIELD_IDS.ascPrivateKey]: args.privateKeyPem,
+                    [CONNECT_FIELD_IDS.ascKeyId]: args.keyId,
+                    [CONNECT_FIELD_IDS.ascIssuerId]: args.issuerId,
+                  }));
+                }}
+              />
+            )}
+          </div>
+        ) : (
         <div className="ade-icc-row" data-fields={method.fields.length}>
           {methods.length > 1 ? (
             <span className="ade-icc-tabs" role="tablist" aria-label={`Ways to connect ${spec.label}`}>
@@ -530,6 +592,7 @@ export function IntegrationConnectComposer({
                     key={field.id}
                     kind={field.kind}
                     label={field.label}
+                    showLabel={method.fields.length > 1}
                     placeholder={field.placeholder}
                     value={values[field.id] ?? ""}
                     onChange={(next) => {
@@ -567,6 +630,7 @@ export function IntegrationConnectComposer({
             </>
           )}
         </div>
+        )}
 
         {shownError ? <CardError id="integration-connect-error" message={shownError} /> : null}
       </div>
@@ -580,6 +644,7 @@ const METHOD_RECEIPT: Record<ConnectMethodId, string> = {
   token: "with an access token",
   site_token: "with an API token",
   app: `with the ${BRAND.NAME} app`,
+  apple_id: "with Apple ID",
   p8_key: "with an API key",
 };
 

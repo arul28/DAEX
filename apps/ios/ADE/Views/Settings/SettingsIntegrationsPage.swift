@@ -870,10 +870,17 @@ struct IntegrationSummary: Equatable {
     }
   }
 
-  /// "Key 9A8B7C6D5E", "Off on this computer", or not connected (the desktop's `appStoreConnectSummary`).
+  /// Team name / "2 teams" / "Key 9A8B7C6D5E", "Off on this computer", or not connected (mirrors desktop `appStoreConnectSummary`).
   init(appStore status: SettingsAppStoreConnectStatus) {
     if status.connected {
-      self.init(label: status.keyId.map { "Key \($0)" } ?? "Connected", tone: .ok)
+      let teamCount = status.teams?.count ?? 0
+      if teamCount > 1 {
+        self.init(label: "\(teamCount) teams", tone: .ok)
+      } else if let name = status.teamName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+        self.init(label: name, tone: .ok)
+      } else {
+        self.init(label: status.keyId.map { "Key \($0)" } ?? "Connected", tone: .ok)
+      }
     } else if status.offHere == true {
       self.init(label: "Off on this computer", tone: .neutral)
     } else {
@@ -1700,7 +1707,7 @@ struct SettingsAppStoreConnectCard: View {
   var body: some View {
     SettingsIntegrationCard(
       name: "App Store Connect",
-      tagline: "TestFlight, App Store releases and signing through your team's API key.",
+      tagline: "TestFlight, App Store releases, and signing.",
       status: supported ? appStore : nil
     ) {
       ADESettingsIconTile(symbol: "applelogo", tint: .blue, size: 42)
@@ -1709,35 +1716,73 @@ struct SettingsAppStoreConnectCard: View {
         SettingsInlineNotice(message: SettingsPageCopy.updateADE(on: machine))
       }
       if let status = appStoreStatus, status.connected {
-        ADESettingsRow(
-          title: status.keyName ?? "Key \(status.keyId ?? "")",
-          hint: appStoreKeyHint(status),
-          symbol: "key",
-          tint: .green
-        ) {
-          Button(appStoreBusy ? "Checking…" : "Verify") {
-            Task { await verifyAppStore() }
+        let primaryTitle = trimmedNonEmpty(status.teamName)
+          ?? trimmedNonEmpty(status.keyName)
+          ?? "Key \(status.keyId ?? "")"
+        let teams = status.teams ?? []
+        if teams.count > 1 {
+          ForEach(teams) { team in
+            let title = trimmedNonEmpty(team.teamName)
+              ?? trimmedNonEmpty(team.keyName)
+              ?? "Key \(team.keyId)"
+            if team.isDefault {
+              ADESettingsRow(
+                title: "\(title) · Default",
+                hint: appStoreKeyHint(status),
+                symbol: "key",
+                tint: .green
+              ) {
+                Button(appStoreBusy ? "Verifying…" : "Verify") {
+                  Task { await verifyAppStore() }
+                }
+                .buttonStyle(ADEKitButtonStyle(prominent: false))
+                .disabled(appStoreBusy)
+              }
+            } else {
+              ADESettingsRow(
+                title,
+                hint: "Key ID \(team.keyId)",
+                symbol: "person.2",
+                tint: .blue
+              )
+            }
           }
-          .buttonStyle(ADEKitButtonStyle(prominent: false))
-          .disabled(appStoreBusy)
+        } else {
+          ADESettingsRow(
+            title: primaryTitle,
+            hint: appStoreKeyHint(status),
+            symbol: "key",
+            tint: .green
+          ) {
+            Button(appStoreBusy ? "Verifying…" : "Verify") {
+              Task { await verifyAppStore() }
+            }
+            .buttonStyle(ADEKitButtonStyle(prominent: false))
+            .disabled(appStoreBusy)
+          }
         }
         if status.storage == "account" {
-          ADESettingsRow("Computers", hint: status.where == nil ? "All computers" : "Some computers · change it on your computer")
+          ADESettingsRow("Computers", hint: status.where == nil ? "All computers" : "Selected computers · edit on your computer")
         }
-        ADESettingsRow(title: "Rotate key", hint: "Replace it with a new .p8.", symbol: "arrow.triangle.2.circlepath", tint: .slate) {
+        ADESettingsRow(title: "Rotate key", hint: "Replace with a new .p8 file.", symbol: "arrow.triangle.2.circlepath", tint: .slate) {
           Button("Rotate") { appStoreFormOpen = true }
             .buttonStyle(ADEKitButtonStyle(prominent: false))
             .disabled(appStoreBusy || appStoreFormOpen)
         }
-        ADESettingsRow(title: "Disconnect", hint: "Removes it from every computer.", symbol: "xmark.circle", tint: .slate) {
+        ADESettingsRow(title: "Disconnect", hint: "Removes access from every computer.", symbol: "xmark.circle", tint: .slate) {
           Button("Disconnect", role: .destructive) { confirmAppStoreDisconnect = true }
             .buttonStyle(ADEKitButtonStyle(prominent: false))
             .disabled(appStoreBusy)
         }
       } else if appStoreStatus?.offHere == true {
-        ADESettingsRow("Off on \(machine)", hint: "Turn it on in Settings › Integrations › App Store Connect on a computer.")
+        ADESettingsRow("Off on \(machine)", hint: "Turn it on in Settings › Integrations › App Store Connect on your computer.")
       } else if appStoreStatus != nil, !appStoreFormOpen {
-        ADESettingsRow(title: "Connect", hint: "Your team's .p8 key with the Admin role, its Key ID and the Issuer ID.", symbol: "key", tint: .blue) {
+        ADESettingsRow(
+          title: "Connect with .p8 key",
+          hint: "Sign in with Apple ID on your computer, or add a .p8 key here.",
+          symbol: "key",
+          tint: .blue
+        ) {
           Button("Connect") { appStoreFormOpen = true }
             .buttonStyle(ADEKitButtonStyle(prominent: true))
         }
@@ -1770,35 +1815,45 @@ struct SettingsAppStoreConnectCard: View {
   /// The key form: the `.p8` file from Files, its Key ID (filled from an
   /// `AuthKey_<KEYID>.p8` name) and the Issuer ID. The computer checks it with Apple.
   private var appStoreKeyForm: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Text("A team key with the Admin role, from Users and Access › Integrations.")
+    VStack(alignment: .leading, spacing: 10) {
+      Text("Add a team API key (.p8) with the Admin role.")
         .font(.system(size: 12.5))
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
       HStack(spacing: 8) {
-        Button(appStoreFileName ?? "Choose the .p8 file") { appStoreImporting = true }
+        Button(appStoreFileName ?? "Choose .p8 file") { appStoreImporting = true }
           .buttonStyle(ADEKitButtonStyle())
-        Button("Make a key") {
+        Button("Get a key") {
           if let url = URL(string: "https://appstoreconnect.apple.com/access/integrations/api") { openURL(url) }
         }
         .buttonStyle(ADEKitButtonStyle())
       }
-      TextField("Key ID (9A8B7C6D5E)", text: $appStoreKeyId)
-        .textInputAutocapitalization(.characters)
-        .autocorrectionDisabled()
-        .font(.system(size: 14, design: .monospaced))
-        .padding(.horizontal, 10)
-        .frame(minHeight: 36)
-        .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-      TextField("Issuer ID (UUID)", text: $appStoreIssuerId)
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled()
-        .font(.system(size: 14, design: .monospaced))
-        .padding(.horizontal, 10)
-        .frame(minHeight: 36)
-        .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      VStack(alignment: .leading, spacing: 4) {
+        Text("Key ID")
+          .font(.system(size: 12, weight: .medium))
+          .foregroundStyle(ADEColor.textSecondary)
+        TextField("9A8B7C6D5E", text: $appStoreKeyId)
+          .textInputAutocapitalization(.characters)
+          .autocorrectionDisabled()
+          .font(.system(size: 14, design: .monospaced))
+          .padding(.horizontal, 10)
+          .frame(minHeight: 36)
+          .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      }
+      VStack(alignment: .leading, spacing: 4) {
+        Text("Issuer ID")
+          .font(.system(size: 12, weight: .medium))
+          .foregroundStyle(ADEColor.textSecondary)
+        TextField("69a6de7f-…-5b8c7c11a4d1", text: $appStoreIssuerId)
+          .textInputAutocapitalization(.never)
+          .autocorrectionDisabled()
+          .font(.system(size: 14, design: .monospaced))
+          .padding(.horizontal, 10)
+          .frame(minHeight: 36)
+          .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      }
       HStack(spacing: 8) {
-        Button(appStoreBusy ? "Verifying with Apple…" : "Verify and connect") {
+        Button(appStoreBusy ? "Verifying…" : "Verify & connect") {
           Task { await connectAppStore() }
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true))
@@ -1866,6 +1921,11 @@ struct SettingsAppStoreConnectCard: View {
     } catch {
       appStoreMessage = error.localizedDescription
     }
+  }
+
+  private func trimmedNonEmpty(_ value: String?) -> String? {
+    guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+    return trimmed
   }
 
   private func appStoreKeyHint(_ status: SettingsAppStoreConnectStatus) -> String {

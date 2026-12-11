@@ -256,12 +256,13 @@ struct SettingsJiraStatus: Decodable, Equatable {
   var error: RemoteJSONValue?
 }
 
-/// `appStoreConnect.getStatus`: the account's App Store Connect key, never the key itself.
+/// `appStoreConnect.getStatus`: the account's App Store Connect teams/keys, never the key itself.
 struct SettingsAppStoreConnectStatus: Decodable, Equatable {
   var connected: Bool
   var keyId: String?
   var issuerId: String?
   var keyName: String?
+  var teamName: String?
   var verifiedAt: String?
   /// "account" (synced to the chosen computers) or "device" (that computer only).
   var storage: String?
@@ -269,10 +270,24 @@ struct SettingsAppStoreConnectStatus: Decodable, Equatable {
   var offHere: Bool?
   /// Which computers get the key; nil is all of them.
   var `where`: Where?
+  /// Connected Apple Developer teams (nil on older desktop runtimes).
+  var teams: [Team]?
+  /// Lightweight visible app count from the last check, when known.
+  var appsCount: Int?
 
   struct Where: Decodable, Equatable {
     var mode: String
     var machines: [String]
+  }
+
+  struct Team: Decodable, Equatable, Identifiable {
+    var id: String
+    var teamName: String?
+    var keyId: String
+    var issuerId: String
+    var keyName: String?
+    var verifiedAt: String?
+    var isDefault: Bool
   }
 }
 

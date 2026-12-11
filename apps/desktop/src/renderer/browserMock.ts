@@ -1908,6 +1908,10 @@ function browserMockFlag(name: string): boolean {
  * the query on its first navigation, and build-box must stay listed after it.
  */
 const MOCK_CONNECTABLE_MACHINE = browserMockFlag("mockConnectableMachine");
+const MOCK_APP_STORE_CARD = browserMockFlag("mockAppStoreCard");
+const MOCK_APP_STORE_OFF = browserMockFlag("mockAppStoreOff");
+const MOCK_APP_STORE_MULTI_TEAM = browserMockFlag("mockAppStoreMultiTeam");
+let mockAppStoreCardResolved = false;
 
 /**
  * `?mockCopilotModels`: a Copilot model list with Copilot's own GPT-5.5,
@@ -4351,6 +4355,70 @@ function browserMockQuestionEvents(sessionId: string): any[] {
   return previewMode ? [...events.slice(0, 2), events[events.length - 1]] : events;
 }
 
+function browserMockAppStoreCardEvents(sessionId: string): any[] {
+  if (!MOCK_APP_STORE_CARD || !sessionId) return [];
+  const at = "2026-12-11T15:00:00.000Z";
+  const events: any[] = [
+    {
+      sessionId,
+      timestamp: at,
+      sequence: 991_001,
+      event: {
+        type: "approval_request",
+        itemId: "mock-asc-connect-card",
+        description: "Connect App Store Connect",
+        turnId: "mock-asc-turn",
+        detail: {
+          request: {
+            requestId: "mock-asc-connect-card",
+            itemId: "mock-asc-connect-card",
+            source: "claude",
+            kind: "structured_question",
+            title: "Connect App Store Connect",
+            description: "To upload this iOS build to TestFlight and check App Store submission status.",
+            blocking: true,
+            allowsFreeform: false,
+            canProceedWithoutAnswer: false,
+            turnId: "mock-asc-turn",
+            providerMetadata: {
+              integrationConnectRequest: {
+                provider: "appstore",
+                reason: "To upload this iOS build to TestFlight and check App Store submission status.",
+              },
+            },
+            questions: [
+              {
+                id: "connect_method",
+                header: "App Store Connect",
+                question: "How do you want to connect App Store Connect?",
+                allowsFreeform: false,
+                options: [
+                  { label: "Use .p8 key", value: "p8_key", description: "Connect an existing App Store Connect team API key." },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    },
+  ];
+  if (mockAppStoreCardResolved) {
+    events.push({
+      sessionId,
+      timestamp: "2026-12-11T15:00:12.000Z",
+      sequence: 991_002,
+      event: {
+        type: "pending_input_resolved",
+        itemId: "mock-asc-connect-card",
+        requestId: "mock-asc-connect-card",
+        resolution: "accepted",
+        answers: { connect_method: ["apple_id"] },
+      },
+    });
+  }
+  return events;
+}
+
 function getMockChatTranscriptEvents(sessionId: string): any[] {
   const events = ADE_DB_CHAT_TRANSCRIPTS[sessionId]?.events;
   const base = Array.isArray(events)
@@ -4359,6 +4427,7 @@ function getMockChatTranscriptEvents(sessionId: string): any[] {
   return [
     ...base,
     ...browserMockQuestionEvents(sessionId),
+    ...browserMockAppStoreCardEvents(sessionId),
     ...browserMockCodexStallEvents(sessionId),
     ...browserMockResetNoticeEvents(sessionId),
     ...browserMockSponsoredTurnEvents(sessionId),
@@ -11390,13 +11459,16 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         };
       },
       approve: resolvedArg(undefined),
-      respondToInput: async () => {
+      respondToInput: async (args?: { requestId?: string }) => {
         const mode = browserMockPendingInputMode();
         if (mode === "slow") {
           await new Promise((resolve) => window.setTimeout(resolve, 4_000));
         } else if (mode === "fail") {
           await new Promise((resolve) => window.setTimeout(resolve, 600));
           throw new Error("Cloud computer failed to wake: connection timed out.");
+        }
+        if (args?.requestId === "mock-asc-connect-card") {
+          mockAppStoreCardResolved = true;
         }
         return undefined;
       },
@@ -13077,14 +13149,139 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     },
     appStoreConnect: (() => {
       const off = emptyAppStoreConnectStatus({ canChooseComputers: true });
-      const on = emptyAppStoreConnectStatus({ ...off, connected: true, keyId: "9A8B7C6D5E", issuerId: "69a6de7f-1234-47e3-e053-5b8c7c11a4d1", keyName: "AuthKey_9A8B7C6D5E", verifiedAt: new Date(Date.now() - 3 * 60_000).toISOString(), storage: "account" });
-      const status = () => (browserMockFlag("mockAppStoreOff") ? off : on);
+      const teamA = {
+        id: "69a6de7f-1234-47e3-e053-5b8c7c11a4d1",
+        teamName: "Acme Studio LLC",
+        keyId: "9A8B7C6D5E",
+        issuerId: "69a6de7f-1234-47e3-e053-5b8c7c11a4d1",
+        keyName: "DAEX",
+        verifiedAt: new Date(Date.now() - 3 * 60_000).toISOString(),
+        isDefault: true,
+      };
+      const teamB = {
+        id: "44b2ae10-9876-41a2-b109-123456789abc",
+        teamName: "Personal Team",
+        keyId: "2F4G6H8J0K",
+        issuerId: "44b2ae10-9876-41a2-b109-123456789abc",
+        keyName: "DAEX",
+        verifiedAt: new Date(Date.now() - 45 * 60_000).toISOString(),
+        isDefault: false,
+      };
+      let current = (MOCK_APP_STORE_OFF || browserMockFlag("mockAppStoreOff"))
+        ? off
+        : emptyAppStoreConnectStatus({
+            ...off,
+            connected: true,
+            keyId: teamA.keyId,
+            issuerId: teamA.issuerId,
+            keyName: teamA.keyName,
+            teamName: teamA.teamName,
+            verifiedAt: teamA.verifiedAt,
+            storage: "account",
+            teams: (MOCK_APP_STORE_MULTI_TEAM || browserMockFlag("mockAppStoreMultiTeam")) ? [teamA, teamB] : [teamA],
+            projectTeams: {},
+            appsCount: 4,
+          });
+      let mockSessionPhase: "needs_2fa" | "needs_team" | "completed" = "needs_2fa";
       return {
-        getStatus: async () => status(),
-        connect: async () => { await new Promise((resolve) => setTimeout(resolve, 1200)); return on; },
-        verify: async () => { await new Promise((resolve) => setTimeout(resolve, 1200)); return { ...on, verifiedAt: new Date().toISOString() }; },
-        disconnect: async () => off,
-        setWhere: async (where: unknown) => ({ ...status(), where }),
+        getStatus: async () => current,
+        connect: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          current = emptyAppStoreConnectStatus({
+            ...off,
+            connected: true,
+            keyId: teamA.keyId,
+            issuerId: teamA.issuerId,
+            keyName: teamA.keyName,
+            teamName: teamA.teamName,
+            verifiedAt: new Date().toISOString(),
+            storage: "account",
+            teams: [teamA],
+            appsCount: 4,
+          });
+          return current;
+        },
+        verify: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          current = { ...current, verifiedAt: new Date().toISOString() };
+          return current;
+        },
+        disconnect: async () => {
+          current = off;
+          return current;
+        },
+        setWhere: async (where: any) => {
+          current = { ...current, where };
+          return current;
+        },
+        setDefaultTeam: async (teamId: string) => {
+          const teams = (current.teams ?? []).map((t) => ({ ...t, isDefault: t.id === teamId }));
+          const primary = teams.find((t) => t.isDefault) ?? teams[0];
+          if (primary) {
+            current = { ...current, keyId: primary.keyId, issuerId: primary.issuerId, keyName: primary.keyName, teamName: primary.teamName, teams };
+          }
+          return current;
+        },
+        removeTeam: async (teamId: string) => {
+          const teams = (current.teams ?? []).filter((t) => t.id !== teamId);
+          if (teams.length === 0) {
+            current = off;
+          } else {
+            const hasDefault = teams.some((t) => t.isDefault);
+            const normalized = hasDefault ? teams : teams.map((t, i) => ({ ...t, isDefault: i === 0 }));
+            const primary = normalized.find((t) => t.isDefault) ?? normalized[0]!;
+            current = { ...current, keyId: primary.keyId, issuerId: primary.issuerId, keyName: primary.keyName, teamName: primary.teamName, teams: normalized };
+          }
+          return current;
+        },
+        setProjectTeam: async (args: { projectKey: string; teamId: string | null }) => {
+          const nextBindings = { ...(current.projectTeams ?? {}) };
+          if (!args.teamId) delete nextBindings[args.projectKey];
+          else nextBindings[args.projectKey] = args.teamId;
+          current = { ...current, projectTeams: nextBindings };
+          return current;
+        },
+        appleIdStart: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 350));
+          mockSessionPhase = "needs_2fa";
+          return { sessionId: "mock-apple-session", phase: "needs_2fa" as const, method: "auto" as const };
+        },
+        appleIdStatus: async (sessionId: string) => ({
+          sessionId,
+          phase: mockSessionPhase,
+          method: "auto" as const,
+          ...(mockSessionPhase === "completed" ? { status: current } : {}),
+        }),
+        appleIdSubmitCode: async ({ sessionId }: { sessionId: string; code: string }) => {
+          await new Promise((resolve) => setTimeout(resolve, 450));
+          current = emptyAppStoreConnectStatus({
+            ...off,
+            connected: true,
+            keyId: teamA.keyId,
+            issuerId: teamA.issuerId,
+            keyName: teamA.keyName,
+            teamName: teamA.teamName,
+            verifiedAt: new Date().toISOString(),
+            storage: "account",
+            teams: [teamA],
+            appsCount: 4,
+          });
+          mockSessionPhase = "completed";
+          return { sessionId, phase: "completed" as const, method: "auto" as const, status: current };
+        },
+        appleIdSelectTeam: async ({ sessionId }: { sessionId: string; publicProviderId: string }) => ({
+          sessionId,
+          phase: "completed" as const,
+          method: "auto" as const,
+          status: current,
+        }),
+        appleIdConfirmCreate: async ({ sessionId }: { sessionId: string }) => ({
+          sessionId,
+          phase: "completed" as const,
+          method: "auto" as const,
+          status: current,
+        }),
+        appleIdCancel: async () => ({ ok: true as const }),
       };
     })(),
     jira: {

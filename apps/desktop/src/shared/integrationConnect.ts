@@ -35,7 +35,7 @@ export const INTEGRATION_CONNECT_METADATA_KEY = "integrationConnectRequest" as c
 /** Which way of connecting the person used. Always asked, so any client can answer. */
 export const CONNECT_METHOD_QUESTION_ID = "connect_method" as const;
 
-export type ConnectMethodId = "oauth" | "api_key" | "token" | "site_token" | "app" | "p8_key";
+export type ConnectMethodId = "oauth" | "api_key" | "token" | "site_token" | "app" | "apple_id" | "p8_key";
 
 export type ConnectFieldKind = "secret" | "text" | "url" | "email";
 
@@ -72,8 +72,10 @@ export type ConnectMethod = {
    *   only when that is this computer.
    * - `device` is a code the person enters on the provider's site; it works
    *   from any computer.
+   * - `apple_id` runs 1-click Apple ID sign-in strictly on this local computer's
+   *   brain, mints a team API key, verifies it, and saves it to the vault.
    */
-  signIn?: "browser" | "device";
+  signIn?: "browser" | "device" | "apple_id";
 };
 
 /** Whether the card runs this method itself and answers with the method alone. */
@@ -159,21 +161,28 @@ const PROVIDERS: Record<ConnectProviderId, ConnectProviderSpec> = {
     checkingLabel: "Verifying with Apple…",
     methods: [
       {
+        id: "apple_id",
+        label: "Sign in with Apple ID",
+        hint: "Sign in once on this computer to create your team API key automatically.",
+        fields: [],
+        signIn: "apple_id",
+      },
+      {
         id: "p8_key",
-        label: "API key",
-        hint: "A team API key with the Admin role: the .p8 file, its Key ID, and your Issuer ID.",
+        label: "Use .p8 key",
+        hint: "Connect an existing App Store Connect team API key (.p8 file, Key ID, Issuer ID).",
         fields: [
           {
             id: CONNECT_FIELD_IDS.ascPrivateKey,
-            label: ".p8 key",
+            label: "Key file (.p8)",
             kind: "secret",
-            placeholder: "Drop AuthKey_….p8 or paste it",
-            file: { accept: ".p8", label: "Choose the .p8 file", fillsKeyIdField: CONNECT_FIELD_IDS.ascKeyId },
+            placeholder: "Drop AuthKey_….p8 or paste text",
+            file: { accept: ".p8", label: "Choose .p8 file", fillsKeyIdField: CONNECT_FIELD_IDS.ascKeyId },
           },
           { id: CONNECT_FIELD_IDS.ascKeyId, label: "Key ID", kind: "text", placeholder: "9A8B7C6D5E" },
-          { id: CONNECT_FIELD_IDS.ascIssuerId, label: "Issuer ID", kind: "text", placeholder: "Issuer ID (UUID)" },
+          { id: CONNECT_FIELD_IDS.ascIssuerId, label: "Issuer ID", kind: "text", placeholder: "69a6de7f-…-5b8c7c11a4d1" },
         ],
-        help: { label: "Make a key", url: APP_STORE_CONNECT_KEYS_URL },
+        help: { label: "Get a key", url: APP_STORE_CONNECT_KEYS_URL },
       },
     ],
   },

@@ -388,9 +388,15 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     write: ["connect", "requestConnect", "update", "disconnect", "setChatPolicy", "resolveApproval", "mcpCall"],
   },
   // The account's App Store Connect key: the status never carries it.
+  // Apple ID onboarding runs strictly in the local desktop brain (live-only).
   app_store_connect: {
-    read: ["getStatus"],
-    write: ["connect", "verify", "disconnect", "setWhere"],
+    read: ["getStatus", "appleIdStatus"],
+    write: [
+      "connect", "verify", "disconnect", "setWhere",
+      "setDefaultTeam", "removeTeam", "setProjectTeam",
+      "appleIdStart", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+    ],
+    live: ["appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel"],
   },
   integration_connect: {
     read: ["status"],

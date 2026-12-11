@@ -4,11 +4,17 @@ import {
   APP_STORE_CONNECT_VAULT_KEY,
   APP_STORE_CONNECT_VAULT_KIND,
   APP_STORE_CONNECT_VAULT_SCOPE,
+  bundleToTeamSummaries,
   checkAppStoreConnectInput,
   emptyAppStoreConnectStatus,
-  encodeAppStoreConnectCredential,
+  encodeAppStoreConnectVaultBundle,
+  normalizeAppStoreConnectTeamId,
   type AppStoreConnectStatus,
+  type AppStoreConnectTeamCredential,
+  type AppStoreConnectVaultBundle,
   type AppStoreConnectVaultCredential,
+  type AppleIdSignInSnapshot,
+  type AppleIdSignInStartArgs,
 } from "../../../shared/appStoreConnect";
 import { normalizeWhereScope, type WhereScope } from "../../../shared/whereScope";
 import type { AccountVaultWhereAnswer, AccountVaultWhereChange } from "../../../shared/types/accountVault";
@@ -17,21 +23,24 @@ import {
   ASC_TOOL,
   checkAscCredential,
   findAppStoreConnectVaultRow,
-  readAppStoreConnectCredentialHere,
+  readAppStoreConnectBundleHere,
   type AppStoreConnectVaultReader,
   type AppStoreConnectVaultRow,
   type AscCheckResult,
 } from "./ascProcess";
+import { createAppleIdSignInManager, type AscWebRunner } from "./appleIdSignIn";
 import { BRAND } from "../../../shared/brand";
 
 /**
- * The account's App Store Connect key (`app_store_connect` domain): status,
- * connect, check with Apple, disconnect, and which computers get it.
+ * The account's App Store Connect keys (`app_store_connect` domain): status,
+ * 1-click Apple ID onboarding, manual `.p8` connect, verify, multi-team
+ * management, per-project team binding, disconnect, and computer scope.
  *
- * Signed in, the key is the account vault item `all / integration /
- * appstore`, and its computer scope (`where`) decides which computers
- * receive it. Signed out, it stays in this computer's encrypted credential
- * file. A key is stored only after Apple accepted it.
+ * Signed in, keys live in the account vault at `all / integration / appstore`
+ * in a backwards-compatible shape (default team always at the top level for
+ * single-key readers and the cloud release builder). Signed out, they stay in
+ * this computer's encrypted credential file. A key is stored only after Apple
+ * accepted it.
  */
 
 type WhereItem = { scope: string; kind: typeof APP_STORE_CONNECT_VAULT_KIND; key: string };
@@ -59,6 +68,10 @@ export type AppStoreConnectServiceDeps = {
   device: () => AppStoreConnectDeviceStore | null;
   /** One request to Apple with the key. Defaults to DAEX's `asc`. */
   check?: (credential: AppStoreConnectVaultCredential) => Promise<AscCheckResult>;
+  /** Override `asc` binary resolution (mainly for tests). */
+  resolveBinaryPath?: () => Promise<string>;
+  /** Override `asc web` subprocess runner (mainly for tests). */
+  webRunner?: AscWebRunner;
   /** Start fetching DAEX's `asc` ahead of a check. Defaults to the pinned tools cache. */
   prepare?: () => void;
   now?: () => Date;
@@ -86,20 +99,27 @@ export class AppStoreConnectError extends Error {
   }
 }
 
+function asRecord(raw: unknown): Record<string, unknown> {
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+}
+
 export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
   const warn = (event: string, data?: Record<string, unknown>) => deps.logger?.warn(event, data);
+  const resolveBinaryPath = deps.resolveBinaryPath
+    ?? (async () => await ensurePinnedToolPath(ASC_TOOL, "the App Store Connect CLI (asc)"));
   const check = deps.check ?? (async (credential: AppStoreConnectVaultCredential) => await checkAscCredential(credential, {
-    binaryPath: await ensurePinnedToolPath(ASC_TOOL, "the App Store Connect CLI (asc)"),
+    binaryPath: await resolveBinaryPath(),
     warn,
   }));
   const prepare = deps.prepare ?? (() => beginPinnedToolDownload(ASC_TOOL));
   const now = deps.now ?? (() => new Date());
+  let lastAppsCount: { keyId: string; count: number } | null = null;
 
-  /** The vault (signed in), its row, and the key this computer may use, read once. */
+  /** The vault (signed in), its row, and the bundle this computer may use, read once. */
   const readHere = () => {
     const vault = deps.vault();
     const row = vault ? findAppStoreConnectVaultRow(vault.list(APP_STORE_CONNECT_VAULT_SCOPE)) : null;
-    const here = readAppStoreConnectCredentialHere({ vault, device: deps.device(), row, warn });
+    const here = readAppStoreConnectBundleHere({ vault, device: deps.device(), row, warn });
     return { vault, row, here };
   };
 
@@ -111,15 +131,20 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
       canChooseComputers: Boolean(vault?.setWhere),
     };
     if (here.state === "ready") {
-      const { credential } = here;
+      const { bundle } = here;
+      const primary = bundle.teams.find((t) => t.id === bundle.defaultTeamId) ?? bundle.teams[0]!;
       return emptyAppStoreConnectStatus({
         ...base,
         connected: true,
-        keyId: credential.keyId,
-        issuerId: credential.issuerId,
-        keyName: credential.keyName ?? null,
-        verifiedAt: credential.verifiedAt ?? null,
+        keyId: primary.keyId,
+        issuerId: primary.issuerId,
+        keyName: primary.keyName ?? null,
+        teamName: primary.teamName ?? null,
+        verifiedAt: primary.verifiedAt ?? null,
         storage: here.storage,
+        teams: bundleToTeamSummaries(bundle),
+        projectTeams: { ...bundle.projectTeams },
+        appsCount: lastAppsCount?.keyId === primary.keyId ? lastAppsCount.count : null,
       });
     }
     if (here.state === "off_here") return emptyAppStoreConnectStatus({ ...base, storage: "account", offHere: true });
@@ -127,7 +152,7 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
   };
 
   /** Ask Apple; a refusal becomes the sentence to show. */
-  const checkWithApple = async (credential: AppStoreConnectVaultCredential): Promise<void> => {
+  const checkWithApple = async (credential: AppStoreConnectVaultCredential): Promise<number | null> => {
     let result: AscCheckResult;
     try {
       result = await check(credential);
@@ -138,12 +163,17 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
       warn("app_store_connect.check_failed", { kind: result.failure.kind, keyId: credential.keyId });
       throw new AppStoreConnectError(result.failure.message);
     }
+    if (typeof result.appsCount === "number") {
+      lastAppsCount = { keyId: credential.keyId, count: result.appsCount };
+      return result.appsCount;
+    }
+    return null;
   };
 
-  const writeDevice = (credential: AppStoreConnectVaultCredential): void => {
+  const writeDeviceBundle = (bundle: AppStoreConnectVaultBundle): void => {
     const device = deps.device();
     if (!device) throw new AppStoreConnectError(`${BRAND.NAME} cannot save credentials on this computer.`);
-    device.setSync(APP_STORE_CONNECT_DEVICE_KEY, encodeAppStoreConnectCredential(credential));
+    device.setSync(APP_STORE_CONNECT_DEVICE_KEY, encodeAppStoreConnectVaultBundle(bundle));
   };
 
   const dropDeviceCopy = (): void => {
@@ -155,65 +185,181 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
     }
   };
 
+  const saveBundleToTarget = (
+    vault: AppStoreConnectVault | null,
+    storage: "account" | "device",
+    bundle: AppStoreConnectVaultBundle,
+    expectedRevision?: string,
+  ): void => {
+    if (storage === "device") {
+      writeDeviceBundle(bundle);
+      return;
+    }
+    if (!vault || !vault.set(
+      APP_STORE_CONNECT_VAULT_SCOPE,
+      APP_STORE_CONNECT_VAULT_KIND,
+      APP_STORE_CONNECT_VAULT_KEY,
+      encodeAppStoreConnectVaultBundle(bundle),
+      expectedRevision ? { expectedRevision } : undefined,
+    )) {
+      throw new AppStoreConnectError(expectedRevision ? STALE : `${BRAND.NAME} could not save the key to your account. Try again.`);
+    }
+  };
+
+  const mergeCredentialIntoBundle = (
+    existing: AppStoreConnectVaultBundle | null,
+    credential: AppStoreConnectVaultCredential,
+    options: { addTeam: boolean; projectKey?: string | null },
+  ): AppStoreConnectVaultBundle => {
+    const teamId = normalizeAppStoreConnectTeamId(credential.issuerId);
+    const nextTeam: AppStoreConnectTeamCredential = { ...credential, id: teamId };
+    if (!existing || !options.addTeam) {
+      const bindings: Record<string, string> = {};
+      if (options.projectKey?.trim()) bindings[options.projectKey.trim()] = teamId;
+      return { defaultTeamId: teamId, teams: [nextTeam], projectTeams: bindings };
+    }
+    const existingIdx = existing.teams.findIndex((t) => t.id === teamId);
+    const teams = existingIdx >= 0
+      ? existing.teams.map((t, idx) => (idx === existingIdx ? { ...nextTeam, teamName: nextTeam.teamName ?? t.teamName ?? null } : t))
+      : [...existing.teams, nextTeam];
+    const projectTeams = { ...existing.projectTeams };
+    if (options.projectKey?.trim()) {
+      projectTeams[options.projectKey.trim()] = teamId;
+    }
+    return {
+      defaultTeamId: existing.defaultTeamId || teamId,
+      teams,
+      projectTeams,
+    };
+  };
+
   /** Check the key with Apple, then save it. Throws the sentence to show when it is refused. */
   const connectKey = async (rawArgs: unknown): Promise<AppStoreConnectStatus> => {
-    const input = checkAppStoreConnectInput(rawArgs);
+    const record = asRecord(rawArgs);
+    const input = checkAppStoreConnectInput(record);
     if (!input.ok) throw new AppStoreConnectError(input.error);
+    const addTeam = record.addTeam === true;
+    const projectKey = typeof record.projectKey === "string" && record.projectKey.trim() ? record.projectKey.trim() : null;
     // Where the key goes (account or this computer) is decided before
     // Apple's answer, and still has to hold after it: a sign-out or sign-in
     // meanwhile saves nothing.
-    const vault = deps.vault();
+    const { vault, here } = readHere();
     await checkWithApple(input.value);
     if (deps.vault() !== vault) throw new AppStoreConnectError(SIGN_IN_CHANGED);
-    const credential = { ...input.value, verifiedAt: now().toISOString() };
+    const credential: AppStoreConnectVaultCredential = { ...input.value, verifiedAt: now().toISOString() };
+    const existingBundle = here.state === "ready" ? here.bundle : null;
+    const nextBundle = mergeCredentialIntoBundle(existingBundle, credential, { addTeam, projectKey });
     if (vault) {
-      // The person's own write replaces whatever is there, and keeps its computers.
-      if (!vault.set(APP_STORE_CONNECT_VAULT_SCOPE, APP_STORE_CONNECT_VAULT_KIND, APP_STORE_CONNECT_VAULT_KEY, encodeAppStoreConnectCredential(credential))) {
-        throw new AppStoreConnectError(`${BRAND.NAME} could not save the key to your account. Try again.`);
-      }
-      // One key: a copy saved here while signed out is now the account's.
+      saveBundleToTarget(vault, "account", nextBundle);
       dropDeviceCopy();
     } else {
-      writeDevice(credential);
+      saveBundleToTarget(null, "device", nextBundle);
     }
-    deps.logger?.info("app_store_connect.connected", { keyId: credential.keyId, signedIn: vault != null });
+    deps.logger?.info("app_store_connect.connected", { keyId: credential.keyId, signedIn: vault != null, teams: nextBundle.teams.length });
     return getStatus();
   };
 
   /**
-   * Ask Apple again with the saved key and record when it worked, where the
-   * key already is. Never moves it, and never writes over a key another
-   * computer replaced meanwhile.
+   * Ask Apple again with the saved key (default team or `teamId`) and record
+   * when it worked, where the key already is. Never moves it, and never writes
+   * over a key another computer replaced meanwhile.
    */
-  const verifyKey = async (): Promise<AppStoreConnectStatus> => {
+  const verifyKey = async (rawArgs?: unknown): Promise<AppStoreConnectStatus> => {
+    const args = asRecord(rawArgs);
+    const requestedTeamId = typeof args.teamId === "string" && args.teamId.trim()
+      ? normalizeAppStoreConnectTeamId(args.teamId)
+      : null;
     const { vault, row, here } = readHere();
     if (here.state === "off_here") throw new AppStoreConnectError(APP_STORE_CONNECT_OFF_HERE);
     if (here.state !== "ready") throw new AppStoreConnectError("App Store Connect is not connected.");
-    await checkWithApple(here.credential);
+    const targetTeam = requestedTeamId
+      ? here.bundle.teams.find((t) => t.id === requestedTeamId)
+      : here.bundle.teams.find((t) => t.id === here.bundle.defaultTeamId) ?? here.bundle.teams[0];
+    if (!targetTeam) throw new AppStoreConnectError("That App Store Connect team is no longer connected.");
+    await checkWithApple(targetTeam);
     if (deps.vault() !== vault) throw new AppStoreConnectError(SIGN_IN_CHANGED);
-    const credential = { ...here.credential, verifiedAt: now().toISOString() };
-    if (here.storage === "device") {
-      writeDevice(credential);
-    } else if (vault && !vault.set(
-      APP_STORE_CONNECT_VAULT_SCOPE,
-      APP_STORE_CONNECT_VAULT_KIND,
-      APP_STORE_CONNECT_VAULT_KEY,
-      encodeAppStoreConnectCredential(credential),
-      row?.revision ? { expectedRevision: row.revision } : undefined,
-    )) {
-      throw new AppStoreConnectError(STALE);
-    }
+    const verifiedAt = now().toISOString();
+    const nextBundle: AppStoreConnectVaultBundle = {
+      ...here.bundle,
+      teams: here.bundle.teams.map((t) => (t.id === targetTeam.id ? { ...t, verifiedAt } : t)),
+    };
+    saveBundleToTarget(vault, here.storage, nextBundle, here.storage === "account" ? row?.revision : undefined);
     return getStatus();
   };
 
-  /** Remove the key from the account (every computer) and from this computer. */
+  /** Remove all keys from the account (every computer) and from this computer. */
   const disconnectKey = async (): Promise<AppStoreConnectStatus> => {
     const { vault, row } = readHere();
     if (vault && row && !vault.remove(APP_STORE_CONNECT_VAULT_SCOPE, APP_STORE_CONNECT_VAULT_KIND, APP_STORE_CONNECT_VAULT_KEY)) {
       throw new AppStoreConnectError(`${BRAND.NAME} could not remove the key from your account. Try again.`);
     }
     dropDeviceCopy();
+    lastAppsCount = null;
     deps.logger?.info("app_store_connect.disconnected", {});
+    return getStatus();
+  };
+
+  /** Switch the account-wide default team when multiple teams are connected. */
+  const setDefaultTeam = async (rawArgs?: unknown): Promise<AppStoreConnectStatus> => {
+    const args = asRecord(rawArgs);
+    const teamId = typeof args.teamId === "string" ? normalizeAppStoreConnectTeamId(args.teamId) : "";
+    const { vault, row, here } = readHere();
+    if (here.state === "off_here") throw new AppStoreConnectError(APP_STORE_CONNECT_OFF_HERE);
+    if (here.state !== "ready") throw new AppStoreConnectError("App Store Connect is not connected.");
+    if (!here.bundle.teams.some((t) => t.id === teamId)) {
+      throw new AppStoreConnectError("Pick one of your connected App Store Connect teams.");
+    }
+    const nextBundle: AppStoreConnectVaultBundle = { ...here.bundle, defaultTeamId: teamId };
+    saveBundleToTarget(vault, here.storage, nextBundle, here.storage === "account" ? row?.revision : undefined);
+    return getStatus();
+  };
+
+  /** Remove a single team; if it was the last team, disconnects completely. */
+  const removeTeam = async (rawArgs?: unknown): Promise<AppStoreConnectStatus> => {
+    const args = asRecord(rawArgs);
+    const teamId = typeof args.teamId === "string" ? normalizeAppStoreConnectTeamId(args.teamId) : "";
+    const { vault, row, here } = readHere();
+    if (here.state === "off_here") throw new AppStoreConnectError(APP_STORE_CONNECT_OFF_HERE);
+    if (here.state !== "ready") throw new AppStoreConnectError("App Store Connect is not connected.");
+    const remaining = here.bundle.teams.filter((t) => t.id !== teamId);
+    if (remaining.length === here.bundle.teams.length) {
+      throw new AppStoreConnectError("That App Store Connect team is not connected.");
+    }
+    if (remaining.length === 0) {
+      return await disconnectKey();
+    }
+    const defaultTeamId = remaining.some((t) => t.id === here.bundle.defaultTeamId)
+      ? here.bundle.defaultTeamId
+      : remaining[0]!.id;
+    const projectTeams: Record<string, string> = {};
+    for (const [projectKey, boundId] of Object.entries(here.bundle.projectTeams)) {
+      if (boundId !== teamId) projectTeams[projectKey] = boundId;
+    }
+    const nextBundle: AppStoreConnectVaultBundle = { defaultTeamId, teams: remaining, projectTeams };
+    saveBundleToTarget(vault, here.storage, nextBundle, here.storage === "account" ? row?.revision : undefined);
+    return getStatus();
+  };
+
+  /** Bind a project key to a specific team, or clear its binding (`teamId: null`) to follow the default team. */
+  const setProjectTeam = async (rawArgs?: unknown): Promise<AppStoreConnectStatus> => {
+    const args = asRecord(rawArgs);
+    const projectKey = typeof args.projectKey === "string" ? args.projectKey.trim() : "";
+    if (!projectKey) throw new AppStoreConnectError("Choose a project first.");
+    const teamIdRaw = typeof args.teamId === "string" ? normalizeAppStoreConnectTeamId(args.teamId) : null;
+    const { vault, row, here } = readHere();
+    if (here.state === "off_here") throw new AppStoreConnectError(APP_STORE_CONNECT_OFF_HERE);
+    if (here.state !== "ready") throw new AppStoreConnectError("App Store Connect is not connected.");
+    const projectTeams = { ...here.bundle.projectTeams };
+    if (!teamIdRaw) {
+      delete projectTeams[projectKey];
+    } else {
+      if (!here.bundle.teams.some((t) => t.id === teamIdRaw)) {
+        throw new AppStoreConnectError("Pick one of your connected App Store Connect teams.");
+      }
+      projectTeams[projectKey] = teamIdRaw;
+    }
+    const nextBundle: AppStoreConnectVaultBundle = { ...here.bundle, projectTeams };
+    saveBundleToTarget(vault, here.storage, nextBundle, here.storage === "account" ? row?.revision : undefined);
     return getStatus();
   };
 
@@ -232,6 +378,19 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
     }
   };
 
+  const appleIdSignIn = createAppleIdSignInManager({
+    resolveBinaryPath,
+    runner: deps.webRunner,
+    logger: deps.logger,
+    saveMintedCredential: async (credential, options) => {
+      return await recorded("connected", () => connectKey({
+        ...credential,
+        addTeam: options.addTeam,
+        projectKey: options.projectKey,
+      }));
+    },
+  });
+
   return {
     getStatus,
 
@@ -242,8 +401,54 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
     prepare,
 
     connect: async (rawArgs?: unknown) => await recorded("connected", () => connectKey(rawArgs)),
-    verify: async () => await recorded("verified", verifyKey),
+    verify: async (rawArgs?: unknown) => await recorded("verified", () => verifyKey(rawArgs)),
     disconnect: async () => await recorded("disconnected", disconnectKey),
+    setDefaultTeam,
+    removeTeam,
+    setProjectTeam,
+
+    // Local-only 1-click Apple ID sign-in lifecycle
+    appleIdStart: async (rawArgs?: unknown): Promise<AppleIdSignInSnapshot> => {
+      const args = asRecord(rawArgs);
+      return await appleIdSignIn.start({
+        appleId: typeof args.appleId === "string" ? args.appleId : "",
+        password: typeof args.password === "string" ? args.password : "",
+        method: args.method === "sms" || args.method === "security-key" ? args.method : "auto",
+        phoneId: typeof args.phoneId === "number" ? args.phoneId : undefined,
+        securityKeyPin: typeof args.securityKeyPin === "string" ? args.securityKeyPin : undefined,
+        projectKey: typeof args.projectKey === "string" ? args.projectKey : null,
+      } satisfies AppleIdSignInStartArgs);
+    },
+    appleIdStatus: async (rawArgs?: unknown): Promise<AppleIdSignInSnapshot> => {
+      const args = asRecord(rawArgs);
+      return appleIdSignIn.getStatus(typeof args.sessionId === "string" ? args.sessionId : "");
+    },
+    appleIdSubmitCode: async (rawArgs?: unknown): Promise<AppleIdSignInSnapshot> => {
+      const args = asRecord(rawArgs);
+      return await appleIdSignIn.submitCode(
+        typeof args.sessionId === "string" ? args.sessionId : "",
+        typeof args.code === "string" ? args.code : "",
+      );
+    },
+    appleIdSelectTeam: async (rawArgs?: unknown): Promise<AppleIdSignInSnapshot> => {
+      const args = asRecord(rawArgs);
+      return await appleIdSignIn.selectTeam(
+        typeof args.sessionId === "string" ? args.sessionId : "",
+        typeof args.publicProviderId === "string" ? args.publicProviderId : "",
+      );
+    },
+    appleIdConfirmCreate: async (rawArgs?: unknown): Promise<AppleIdSignInSnapshot> => {
+      const args = asRecord(rawArgs);
+      return await appleIdSignIn.confirmCreateKey(
+        typeof args.sessionId === "string" ? args.sessionId : "",
+        typeof args.keyName === "string" ? args.keyName : undefined,
+      );
+    },
+    appleIdCancel: async (rawArgs?: unknown): Promise<{ ok: true }> => {
+      const args = asRecord(rawArgs);
+      await appleIdSignIn.cancel(typeof args.sessionId === "string" ? args.sessionId : "");
+      return { ok: true };
+    },
 
     /** Which computers receive the key. `null` or "everywhere": all of them. */
     async setWhere(rawArgs?: unknown): Promise<AppStoreConnectStatus> {
