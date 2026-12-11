@@ -584,7 +584,8 @@ extension CloudServerClient {
     let turnId: String
     let phase: String?
     let stopped: Bool?
-    /// When the turn began (ms), sent with a held phone only: a phone that ended before it backs no card.
+    /// When the turn began (ms): a cloud iPhone that ended before it backs no card. Sent with or without a held
+    /// phone, since the server may find the chat's ended phone itself.
     let turnStartedAt: Int64?
     let messages: [CloudSponsoredMessage]
     let device: CloudSponsoredDevice
@@ -654,7 +655,7 @@ extension CloudServerClient {
       turnId: turnId,
       phase: phase,
       stopped: stopped ? true : nil,
-      turnStartedAt: phoneId != nil ? turnStartedAt.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } : nil,
+      turnStartedAt: turnStartedAt.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) },
       messages: messages,
       device: device,
       format: format.rawValue,

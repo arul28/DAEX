@@ -13080,11 +13080,15 @@ describe("Pricing v3's ad price", () => {
       expect((await ask({ instanceId: null, phoneId: null, chatId: "chat-side-v2", turnId: "t-phone-1" })).ad).toMatchObject({ brand: "Neon" });
       expect((await ask({ instanceId: null, phoneId: "phone-recent", chatId: "chat-unlinked", turnId: "t-phone-2" })).reason).toBe("not_cloud");
       // The grace is for a turn the phone was live in: one that began after the phone ended has no phone minutes to
-      // discount and gets no card, by the app's word or by the server's own mark from the turn's send.
+      // discount and gets no card. The start is the earlier of the app's word and the server's own mark from the
+      // turn's send (stamped late when a window opened the chat mid-turn), with 10 s for the app's clock.
       expect((await ask({ instanceId: null, phoneId: null, chatId: "chat-side-v2", turnId: "t-phone-4", turnStartedAt: clock - 4 * 60_000 })).ad).toMatchObject({ brand: "Neon" });
       expect((await ask({ instanceId: null, phoneId: null, chatId: "chat-side-v2", turnId: "t-phone-5", turnStartedAt: clock - 60_000 })).reason).toBe("not_cloud");
+      expect((await ask({ instanceId: null, phoneId: null, chatId: "chat-side-v2", turnId: "t-phone-skew", turnStartedAt: clock - 2 * 60_000 + 5_000 })).ad).toMatchObject({ brand: "Neon" });
       harness.insert("cloud_ad_proofs", { user_id: OWNER, chat_id: "chat-side-v2", turn_id: "ask:t-phone-6", kind: "reply", phone_id: null, instance_id: null, at: clock - 60_000, target_at: null });
-      expect((await ask({ instanceId: null, phoneId: "phone-recent", chatId: "chat-side-v2", turnId: "t-phone-6", turnStartedAt: clock - 4 * 60_000 })).reason).toBe("not_cloud");
+      expect((await ask({ instanceId: null, phoneId: "phone-recent", chatId: "chat-side-v2", turnId: "t-phone-6" })).reason).toBe("not_cloud");
+      harness.insert("cloud_ad_proofs", { user_id: OWNER, chat_id: "chat-side-v2", turn_id: "ask:t-phone-7", kind: "reply", phone_id: null, instance_id: null, at: clock - 60_000, target_at: null });
+      expect((await ask({ instanceId: null, phoneId: "phone-recent", chatId: "chat-side-v2", turnId: "t-phone-7", turnStartedAt: clock - 4 * 60_000 })).ad).toMatchObject({ brand: "Neon" });
       clock += 3 * HOUR;
       expect((await ask({ instanceId: null, phoneId: "phone-recent", chatId: "chat-side-v2", turnId: "t-phone-3" })).reason).toBe("not_cloud");
     });
@@ -13113,8 +13117,8 @@ describe("Pricing v3's ad price", () => {
       harness.exec("update cloud_computers set awake_since = null, status = 'sleeping' where user_id = ?", OWNER);
       saveChat("chat-unread-1", CHILD);
       harness.exec("update cloud_chat_copies set updated_at = ?, last_activity_at = ?, settled_at = null where chat_id = 'chat-unread-1'", clock, clock);
-      expect((await sidebar({ messages: [], exceptChatId: "chat-local" })).reason).toBe("none_owed");
-      expect((await sidebar({ exceptChatId: "chat-local" })).reason).toBe("none_owed");
+      expect((await sidebar({ messages: [] })).reason).toBe("none_owed");
+      expect((await sidebar()).reason).toBe("none_owed");
       expect((await ask({ instanceId: CHILD, chatId: "chat-unread-1", turnId: "t-unread-reply" })).ad).toMatchObject({ brand: "Neon" });
     });
   });

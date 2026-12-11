@@ -349,6 +349,10 @@ export type OwedRouted = { instanceId: string; chatId: string; laneName: string 
 
 type LinkRow = { launch_id: string; instance_id: string; session_id: string; lane_name: string | null };
 
+/** SQL: a `cloud_chat_copies` row is a person's chat (root or standalone peer), never an inline/native subagent. */
+const NOT_SUBAGENT_COPY_SQL = (alias: string): string =>
+  `not (${alias}.parent_chat_id is not null and coalesce(${alias}.spawn_kind, 'subagent') <> 'peer')`;
+
 /**
  * The one lane computer a routed card in `parentChatId` is for now, or the
  * time to ask again. Only a computer the server made for a launch whose
@@ -362,10 +366,6 @@ type LinkRow = { launch_id: string; instance_id: string; session_id: string; lan
  * computer that holds a copy of the parent chat, nor a lane whose own chat is
  * the parent.
  */
-/** SQL: a `cloud_chat_copies` row is a person's chat (root or standalone peer), never an inline/native subagent. */
-const NOT_SUBAGENT_COPY_SQL = (alias: string): string =>
-  `not (${alias}.parent_chat_id is not null and coalesce(${alias}.spawn_kind, 'subagent') <> 'peer')`;
-
 export async function owedRoutedCard(
   env: GravityEnv,
   account: AccountRow,
@@ -427,7 +427,7 @@ export async function owedRoutedCard(
 export async function owedSidebarCard(
   env: GravityEnv,
   account: AccountRow,
-  exclude: { instanceId: string | null; phoneId: string | null; chatId: string | null },
+  exclude: { instanceId: string | null; phoneId: string | null },
   leadMs: number,
   now: number,
 ): Promise<{ owed: CloudSponsoredSidebarContext } | { retryInMs: number }> {

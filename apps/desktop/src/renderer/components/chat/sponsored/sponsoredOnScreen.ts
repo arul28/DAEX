@@ -6,21 +6,33 @@ import { useEffect, useState, useSyncExternalStore } from "react";
  * place; every other one shows none, or folds, until it lets go. The prompt
  * box reads it too, so no ADE upgrade button stands beside a sponsored card.
  *
- * A routed card (a card for a lane the chat made, `SponsoredRoutedSlot`)
- * holds it yielding: any other card that wants the place takes it from it, so
- * a chat's own card comes first and still one card shows. So a routed card is
- * never starved, it may take the place from a chat's own reply or timed card
- * (one held with its `card` named) once that card was on screen
- * `replacesAfterMs`; that card then does not take it back while the routed
- * card holds it, and shows again once it lets go.
+ * A yielding card (a routed card for a lane the chat made,
+ * `SponsoredRoutedSlot`, or the sidebar's card for background work,
+ * `SponsoredSidebarCard`) holds it yielding: any other card that wants the
+ * place takes it from it, so a chat's own card comes first and still one card
+ * shows. So a yielding card is never starved, it may take the place from a
+ * chat's own reply or timed card (one held with its `card` named) once that
+ * card was on screen `replacesAfterMs` (`SPONSORED_REPLACES_AFTER_MS`, or at
+ * once when owed `SPONSORED_OWED_TAKES_MS`); that card then does not take it
+ * back while the yielding card holds it, and shows again once it lets go. A
+ * notice or an agent's pick names no card and is never replaced, and two
+ * yielding cards never take it from each other.
  */
+
+/** A yielding card may replace a chat's own reply or timed card once that was on screen this long. */
+export const SPONSORED_REPLACES_AFTER_MS = 2 * 60_000;
+/** A yielding card owed this long (its background price lapsed or is about to) takes the place at once. */
+export const SPONSORED_OWED_TAKES_MS = 5 * 60_000;
+
+/** How a yielding card holds the place: replacing a chat's own card after a while, or at once when `takes`. */
+export const yieldingHold = (takes: boolean) => ({ yields: true, replacesAfterMs: takes ? 0 : SPONSORED_REPLACES_AFTER_MS }) as const;
 
 let holder: string | null = null;
 let holderYields = false;
 /** The card the holder named (a reply's or a timed card's key): only such a holding may be replaced, after a while. */
 let holderCard: string | null = null;
 let heldSince = 0;
-/** Cards a routed card replaced, by `${slotId}\n${card}`: they wait while another holds the place. */
+/** Cards a yielding card replaced, by `${slotId}\n${card}`: they wait while another holds the place. */
 const replaced = new Set<string>();
 const REPLACED_LIMIT = 50;
 const listeners = new Set<() => void>();
@@ -30,7 +42,7 @@ function emit(): void {
 }
 
 type HoldOptions = {
-  /** Any card that doesn't yield may take it over (a routed card). */
+  /** Any card that doesn't yield may take it over (a routed or sidebar card). */
   yields?: boolean;
   /** The card shown (a chat's own reply or timed card): a yielding card may replace it after a while. */
   card?: string | null;
@@ -44,6 +56,11 @@ export function sponsoredPlaceFreeNow(slotId: string, { yields = false, card = n
   if (card && replaced.has(`${slotId}\n${card}`)) return false;
   if (holderYields && !yields) return true;
   return yields && replacesAfterMs != null && !holderYields && holderCard != null && now - heldSince >= replacesAfterMs;
+}
+
+/** Whether a yielding card could ever replace the card holding the place now (a chat's own named card, not a notice, a pick or another yielding card). */
+export function sponsoredPlaceReplaceable(): boolean {
+  return holder !== null && !holderYields && holderCard != null;
 }
 
 /** When a yielding card waiting `replacesAfterMs` may replace the card holding the place: ms from now, or null (it never may). */

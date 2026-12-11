@@ -582,7 +582,8 @@ function SponsoredReplySlotOn({
       instanceId,
       ...(phoneId ? { phoneId } : {}),
       // A phone that ended before this turn began backs no card (the server's 2-hour grace is for a turn it was live in).
-      ...(phoneId && turn.startedAt > 0 ? { turnStartedAt: turn.startedAt } : {}),
+      // Sent with or without a phone: the server may find the chat's ended phone itself after this window forgot it.
+      ...(turn.startedAt > 0 ? { turnStartedAt: turn.startedAt } : {}),
       chatId: sessionId,
       turnId: turn.turnId,
       ...(turn.stopped ? { stopped: true } : {}),

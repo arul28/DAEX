@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import {
   isGravityUrl,
   type CloudSponsoredAd,
@@ -7,9 +8,12 @@ import {
 } from "../../../../shared/adeCloud";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
+import { activityStore } from "../../../state/activityStore";
+import { adeCloudInstanceIdForMachine, useAdeCloudLaneComputers } from "../../../state/adeCloudLaneIndex";
 import { preloadGravityRenderer } from "./SponsoredGravityCard";
 import { sponsoredDevice } from "./sponsoredTurn";
 import { evictOldest } from "./sponsoredView";
+import { useDocumentVisible } from "./useSponsoredViewer";
 
 /**
  * Client-side confirmed-ad cache & server-side D1 pre-warmer so opening a
@@ -188,7 +192,7 @@ export function prefetchTurnAd(input: {
   const promise = askAd({
     instanceId: input.instanceId,
     ...(input.phoneId ? { phoneId: input.phoneId } : {}),
-    ...(input.phoneId && input.turnStartedAt ? { turnStartedAt: input.turnStartedAt } : {}),
+    ...(input.turnStartedAt ? { turnStartedAt: input.turnStartedAt } : {}),
     chatId: input.chatId,
     turnId: input.turnId,
     phase: "prefetch",
@@ -230,4 +234,84 @@ export function clearActiveSponsoredChatContext(chatId: string | null): void {
 
 export function getActiveSponsoredChatContext(): ActiveSponsoredChatContext {
   return activeChatContext;
+}
+
+/* ---- Unread cloud chats' own reply cards ---- */
+
+const MAX_UNREAD_PREFETCH_PER_SESSION = 5;
+const UNREAD_WARM_DEBOUNCE_MS = 2_000;
+const warmedUnreadChats = new Set<string>();
+
+registerAccountOwnedCache("sponsored: unread cloud chat warm-up", () => {
+  warmedUnreadChats.clear();
+});
+
+/**
+ * Warms the own reply cards of finished cloud chats the person hasn't opened
+ * yet (`prefetchLatestChatAd`), so opening one paints its card at once. Writes
+ * no proof and shows nothing; mounted with the sidebar card.
+ */
+export function useWarmUnreadCloudChats(enabled: boolean, format: CloudSponsoredFormat): void {
+  const docVisible = useDocumentVisible();
+  const cloudIndex = useAdeCloudLaneComputers();
+
+  useEffect(() => {
+    if (!enabled || !docVisible) return;
+    if (format !== "inline") preloadGravityRenderer();
+    if (!cloudIndex.known) return;
+
+    let timer: number | null = null;
+    let lastItemsRef = activityStore.getState().itemsById;
+
+    const warmFromActivity = () => {
+      timer = null;
+      if (warmedUnreadChats.size >= MAX_UNREAD_PREFETCH_PER_SESSION) return;
+      const activeChatId = getActiveSponsoredChatContext().chatId;
+      const items = Object.values(activityStore.getState().itemsById)
+        .filter((item) => (
+          item.kind === "agent"
+          && item.seenAt === null
+          && (item.phase === "completed" || item.phase === "needs_you")
+          && item.destination?.kind === "session"
+          && Boolean(item.destination.sessionId)
+          && item.destination.sessionId !== activeChatId
+        ))
+        .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+      for (const item of items) {
+        if (warmedUnreadChats.size >= MAX_UNREAD_PREFETCH_PER_SESSION) break;
+        if (item.destination.kind !== "session") continue;
+        const chatId = item.destination.sessionId;
+        const warmKey = `${chatId}:${item.updatedAt}`;
+        if (warmedUnreadChats.has(warmKey)) continue;
+        const instanceId = adeCloudInstanceIdForMachine({
+          machineKey: item.machine.accountMachineKey ?? item.machine.machineKey,
+          hostname: item.machine.name,
+        });
+        if (!instanceId) continue;
+        const prompt = (item.title || item.laneName || "Cloud task").trim().slice(0, 600);
+        const reply = (item.preview || "").trim().slice(0, 600);
+        const messages: CloudSponsoredMessage[] = reply
+          ? [{ role: "user", content: prompt }, { role: "assistant", content: reply }]
+          : [{ role: "user", content: prompt }];
+        warmedUnreadChats.add(warmKey);
+        void prefetchLatestChatAd({ instanceId, chatId, format, messages, activityKey: item.updatedAt });
+      }
+    };
+
+    const scheduleWarm = () => {
+      if (warmedUnreadChats.size >= MAX_UNREAD_PREFETCH_PER_SESSION) return;
+      const nextItemsRef = activityStore.getState().itemsById;
+      if (nextItemsRef === lastItemsRef) return;
+      lastItemsRef = nextItemsRef;
+      if (timer != null) return;
+      timer = window.setTimeout(warmFromActivity, UNREAD_WARM_DEBOUNCE_MS);
+    };
+
+    warmFromActivity();
+    const unsub = activityStore.subscribe(scheduleWarm);
+    return () => {
+      unsub();
+      if (timer != null) window.clearTimeout(timer);
+    };
+  }, [enabled, docVisible, format, cloudIndex.known, cloudIndex.computers, cloudIndex.cloudComputers]);
 }

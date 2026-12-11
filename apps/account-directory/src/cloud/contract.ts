@@ -5341,8 +5341,9 @@ export type CloudSponsoredCardRules = {
    * Present while background sidebar cards reach the account: one compact card
    * at the bottom of the left sidebar whenever active background cloud work
    * (running cloud computers or Cloud iPhone with expiring ad coverage) owes
-   * a card and no card is visible in the main pane (`phase: "sidebar"`).
-   * Shares the account's `gapMinutes`.
+   * a card (`phase: "sidebar"`): when no card is visible in the main pane, or
+   * in place of the open chat's own reply or timed card once that was on
+   * screen a while. Shares the account's `gapMinutes`.
    */
   sidebar?: { gapMinutes: number };
 };
@@ -5553,10 +5554,10 @@ export type CloudSponsoredAdRequest = {
    * without marking `shown_by` — so opening the chat draws on frame 1 while
    * billing and viewability stay strictly gated on actual on-screen display.
    *
-   * `sidebar`: account-wide background card for the bottom-left sidebar when
-   * no card is visible in the main pane. Covers active background cloud
-   * computers / Cloud iPhones with expiring ad coverage (writing one window
-   * proof for that target, which renews its ad price).
+   * `sidebar`: account-wide background card for the bottom-left sidebar (it
+   * takes the window's one place as a routed card does). Covers active
+   * background cloud computers / Cloud iPhones with expiring ad coverage
+   * (writing one window proof for that target, which renews its ad price).
    */
   phase?: "send" | "prefetch" | "timed" | "routed" | "sidebar";
   /**
@@ -5567,15 +5568,14 @@ export type CloudSponsoredAdRequest = {
   stopped?: boolean;
   /**
    * Reply-end or `prefetch` only: when the turn began (ms), the time of its
-   * request. A Cloud iPhone that ended before it backs no card for this turn
+   * first message. A Cloud iPhone that ended before it backs no card for this turn
    * (its 2-hour grace is for a turn the phone was live in). Absent (an older
    * client): the server's own mark from the turn's send, if any.
    */
   turnStartedAt?: number;
-  /** `sidebar` only: currently open chat/computer/phone to exclude so the sidebar only covers background work. */
+  /** `sidebar` only: the open chat's computer and phone, excluded so the sidebar only covers background work. */
   exceptInstanceId?: string | null;
   exceptPhoneId?: string | null;
-  exceptChatId?: string | null;
   /** The latest request and reply; at the send, the turn's newest message (after the previous reply, if any). */
   messages: CloudSponsoredMessage[];
   device: CloudSponsoredDevice;

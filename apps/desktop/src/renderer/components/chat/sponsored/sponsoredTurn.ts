@@ -11,7 +11,7 @@ export const SPONSORED_STOPPED_MIN_MS = 2 * 60_000;
 export type SponsoredTurn = {
   turnId: string;
   finishedAt: number;
-  /** When the turn began (its request, or its start), 0 when unreadable: a Cloud iPhone that ended before it backs no card. */
+  /** When the turn began (its first message, or its start), 0 when unreadable: a Cloud iPhone that ended before it backs no card. */
   startedAt: number;
   /** The person's request and the agent's reply, the only text an ad request sends. */
   messages: CloudSponsoredMessage[];
@@ -213,6 +213,7 @@ export function lastFinishedTurn(
   const reply: string[] = [];
   let request = "";
   let startedAt = Number.POSITIVE_INFINITY;
+  let requestIndex = -1;
   for (let index = doneIndex - 1; index >= 0; index -= 1) {
     const envelope = events[index]!;
     const event = envelope.event;
@@ -220,6 +221,7 @@ export function lastFinishedTurn(
     if (event.type === "user_message") {
       if (!reachesModel(event)) continue;
       request = event.displayText ?? event.text;
+      requestIndex = index;
       const at = Date.parse(envelope.timestamp);
       if (Number.isFinite(at)) startedAt = Math.min(startedAt, at);
       break;
@@ -231,6 +233,17 @@ export function lastFinishedTurn(
     if (event.type === "text" && (!event.turnId || event.turnId === turnId)) reply.push(event.text);
     // The agent showed a Sponsored pick in this reply: one Gravity card is enough.
     if (event.type === "ade_card" && event.variant === SPONSORED_PICK_CARD_VARIANT) return null;
+  }
+  // The request is the turn's newest message, but the turn began at its first (a message sent mid-turn steers it).
+  for (let index = requestIndex - 1; index >= 0; index -= 1) {
+    const envelope = events[index]!;
+    const event = envelope.event;
+    if (event.type === "done") break;
+    const starts = (event.type === "user_message" && reachesModel(event))
+      || (event.type === "status" && event.turnStatus === "started" && (!event.turnId || event.turnId === turnId));
+    if (!starts) continue;
+    const at = Date.parse(envelope.timestamp);
+    if (Number.isFinite(at)) startedAt = Math.min(startedAt, at);
   }
   if (stoppedLongTurn && (!Number.isFinite(finishedAt) || !Number.isFinite(startedAt) || finishedAt - startedAt < SPONSORED_STOPPED_MIN_MS)) {
     return null;

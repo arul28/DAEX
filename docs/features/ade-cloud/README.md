@@ -892,8 +892,12 @@ is owed, sends Gravity that chat's last message and reply.
     iPhone all support timed and routed cards.
   - Sidebar (`phase: "sidebar"`, desktop and web, gated by `gravity_routed_cards`
     and `sponsoredCards.sidebar`): a compact card anchored at the bottom-left
-    above the sidebar footer (`SponsoredSidebarCard`). Strictly yields to any
-    main-pane card (1 card per window max). While the user is active in the
+    above the sidebar footer (`SponsoredSidebarCard`), one card per window:
+    it yields to a main-pane card, but a new one, owed while the open chat's
+    own reply or timed card holds the place, takes it once that card was on
+    screen 2 minutes (at once when owed 5 minutes), never from a notice or an
+    agent's pick, and gives it back after 2 minutes, so a front cloud chat
+    showing ads never lets background work lose its price. While the user is active in the
     window, it covers awake background cloud computers or a live Cloud iPhone
     with expiring ad coverage: it writes 1 non-backing window proof under
     `sidebar:<ms>` (excluded from `NOT_ROUTED`, so it backs no messages and

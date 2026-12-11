@@ -257,7 +257,6 @@ export function handleSidebarAd(
     const exclude = {
       instanceId: shortString(body.exceptInstanceId, 64) ?? null,
       phoneId: shortString(body.exceptPhoneId, 160) ?? null,
-      chatId: shortString(body.exceptChatId, 160) ?? null,
     };
     const found = await owedSidebarCard(env, account, exclude, rules.gapMs, now);
     if ("retryInMs" in found) return none("none_owed", { retryInMs: found.retryInMs });

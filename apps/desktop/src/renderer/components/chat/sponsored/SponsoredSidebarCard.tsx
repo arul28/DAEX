@@ -11,13 +11,21 @@ import {
 import { cloudAdsViewOf } from "../../../../shared/cloudAdPriceWords";
 import { laneDisplayName } from "../../../../shared/laneDisplayName";
 import { registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
-import { activityStore } from "../../../state/activityStore";
-import { adeCloudInstanceIdForMachine, useAdeCloudLaneComputers } from "../../../state/adeCloudLaneIndex";
 import { cloudAccountGeneration, useCloudAccount } from "../../../state/cloudAccountStore";
 import { onNextInput, personActiveWithin } from "../../../state/sponsoredPresence";
-import { preloadGravityRenderer } from "./SponsoredGravityCard";
-import { holdSponsoredPlace, releaseSponsoredPlace, sponsoredPlaceFreeNow, sponsoredPlaceReplaceableIn, useSponsoredPlaceFree, useSponsoredPlaceHolder } from "./sponsoredOnScreen";
-import { getActiveSponsoredChatContext, prefetchLatestChatAd, sponsoredSurface } from "./sponsoredPrefetch";
+import {
+  holdSponsoredPlace,
+  releaseSponsoredPlace,
+  SPONSORED_OWED_TAKES_MS,
+  SPONSORED_REPLACES_AFTER_MS,
+  sponsoredPlaceFreeNow,
+  sponsoredPlaceReplaceable,
+  sponsoredPlaceReplaceableIn,
+  useSponsoredPlaceFree,
+  useSponsoredPlaceHolder,
+  yieldingHold,
+} from "./sponsoredOnScreen";
+import { getActiveSponsoredChatContext, sponsoredSurface, useWarmUnreadCloudChats } from "./sponsoredPrefetch";
 import { sponsoredDevice } from "./sponsoredTurn";
 import { hiddenSponsoredKeys, useSponsoredView } from "./sponsoredView";
 import { SponsoredWhyButton } from "./SponsoredWhyModal";
@@ -29,8 +37,8 @@ import { useDocumentVisible } from "./useSponsoredViewer";
  * Shows ONE quiet, compact card right above the left sidebar footer whenever:
  * - No sponsored card is currently visible in the main pane (strict 1-card-per-window rule;
  *   holds the window place `yields: true` and steps aside if the open chat shows a card), or the open
- *   chat's own reply or timed card has been on screen `SIDEBAR_REPLACES_AFTER_MS` (at once when the
- *   card was owed `SIDEBAR_OWED_TAKES_MS`): background work's price must not lapse just because the
+ *   chat's own reply or timed card has been on screen `SPONSORED_REPLACES_AFTER_MS` (at once when the
+ *   card was owed `SPONSORED_OWED_TAKES_MS`, `sponsoredOnScreen.ts`): background work's price must not lapse just because the
  *   front chat shows ads too. A card takes the place only when new, never from a notice or an agent's
  *   pick, and one that took it gives it back after `SIDEBAR_TAKEOVER_SHOW_MS`, so the chat's own card returns.
  * - The account has ads on (with the notice already seen) and active background cloud compute
@@ -43,30 +51,19 @@ const SIDEBAR_FALLBACK_MS = 90_000;
 const SIDEBAR_FLOOR_MS = 25_000;
 const SIDEBAR_STOP_MS = 15 * 60_000;
 const SIDEBAR_STOPS = new Set<CloudSponsoredAdAnswer["reason"]>(["off", "plan", "country", "consent", "notice", "unverified"]);
-/** A new card may replace the open chat's own reply or timed card once that was on screen this long. */
-const SIDEBAR_REPLACES_AFTER_MS = 2 * 60_000;
-/** Owed this long (the background price has lapsed or is about to), a new card takes the place at once. */
-const SIDEBAR_OWED_TAKES_MS = 5 * 60_000;
 /** A card that replaced the chat's own card shows this long, then ends so the chat's card returns. */
 const SIDEBAR_TAKEOVER_SHOW_MS = 2 * 60_000;
-const MAX_UNREAD_PREFETCH_PER_SESSION = 5;
-const UNREAD_WARM_DEBOUNCE_MS = 2_000;
 
 let sidebarLastAskedAt = Number.NEGATIVE_INFINITY;
 let sidebarNextAt = 0;
 /** Since when the server has said a card is owed (`needs_text`) while the place was taken; null when none is. */
 let sidebarOwedSince: number | null = null;
-const warmedUnreadChats = new Set<string>();
 
 registerAccountOwnedCache("sponsored: sidebar card state", () => {
   sidebarLastAskedAt = Number.NEGATIVE_INFINITY;
   sidebarNextAt = 0;
   sidebarOwedSince = null;
-  warmedUnreadChats.clear();
 });
-
-/** How a new sidebar card holds the place: yielding, and replacing a chat's own card after a while (at once when `takes`). */
-const sidebarHold = (takes: boolean) => ({ yields: true, replacesAfterMs: takes ? 0 : SIDEBAR_REPLACES_AFTER_MS }) as const;
 
 function sidebarMessages(withText: boolean, sidebar: CloudSponsoredSidebarContext | null): CloudSponsoredMessage[] {
   if (!withText || !sidebar) return [];
@@ -80,71 +77,6 @@ function sidebarMessages(withText: boolean, sidebar: CloudSponsoredSidebarContex
   const lane = sidebar.laneName ? laneDisplayName({ name: sidebar.laneName }) : null;
   const topic = lane ?? (sidebar.kind === "phone" ? "iOS app testing on cloud iPhone" : "Software engineering workspace");
   return [{ role: "user", content: `Working on ${topic}` }];
-}
-
-function useWarmUnreadCloudChats(enabled: boolean, format: CloudSponsoredFormat): void {
-  const docVisible = useDocumentVisible();
-  const cloudIndex = useAdeCloudLaneComputers();
-
-  useEffect(() => {
-    if (!enabled || !docVisible) return;
-    if (format !== "inline") preloadGravityRenderer();
-    if (!cloudIndex.known) return;
-
-    let timer: number | null = null;
-    let lastItemsRef = activityStore.getState().itemsById;
-
-    const warmFromActivity = () => {
-      timer = null;
-      if (warmedUnreadChats.size >= MAX_UNREAD_PREFETCH_PER_SESSION) return;
-      const activeChatId = getActiveSponsoredChatContext().chatId;
-      const items = Object.values(activityStore.getState().itemsById)
-        .filter((item) => (
-          item.kind === "agent"
-          && item.seenAt === null
-          && (item.phase === "completed" || item.phase === "needs_you")
-          && item.destination?.kind === "session"
-          && Boolean(item.destination.sessionId)
-          && item.destination.sessionId !== activeChatId
-        ))
-        .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-      for (const item of items) {
-        if (warmedUnreadChats.size >= MAX_UNREAD_PREFETCH_PER_SESSION) break;
-        if (item.destination.kind !== "session") continue;
-        const chatId = item.destination.sessionId;
-        const warmKey = `${chatId}:${item.updatedAt}`;
-        if (warmedUnreadChats.has(warmKey)) continue;
-        const instanceId = adeCloudInstanceIdForMachine({
-          machineKey: item.machine.accountMachineKey ?? item.machine.machineKey,
-          hostname: item.machine.name,
-        });
-        if (!instanceId) continue;
-        const prompt = (item.title || item.laneName || "Cloud task").trim().slice(0, 600);
-        const reply = (item.preview || "").trim().slice(0, 600);
-        const messages: CloudSponsoredMessage[] = reply
-          ? [{ role: "user", content: prompt }, { role: "assistant", content: reply }]
-          : [{ role: "user", content: prompt }];
-        warmedUnreadChats.add(warmKey);
-        void prefetchLatestChatAd({ instanceId, chatId, format, messages, activityKey: item.updatedAt });
-      }
-    };
-
-    const scheduleWarm = () => {
-      if (warmedUnreadChats.size >= MAX_UNREAD_PREFETCH_PER_SESSION) return;
-      const nextItemsRef = activityStore.getState().itemsById;
-      if (nextItemsRef === lastItemsRef) return;
-      lastItemsRef = nextItemsRef;
-      if (timer != null) return;
-      timer = window.setTimeout(warmFromActivity, UNREAD_WARM_DEBOUNCE_MS);
-    };
-
-    warmFromActivity();
-    const unsub = activityStore.subscribe(scheduleWarm);
-    return () => {
-      unsub();
-      if (timer != null) window.clearTimeout(timer);
-    };
-  }, [enabled, docVisible, format, cloudIndex.known, cloudIndex.computers, cloudIndex.cloudComputers]);
 }
 
 export function SponsoredSidebarCard({ visible }: { visible: boolean }) {
@@ -175,7 +107,7 @@ type SidebarCardState = {
   sidebar: CloudSponsoredSidebarContext;
   proved: boolean;
   receivedAt: number;
-  /** Asked for once it was owed `SIDEBAR_OWED_TAKES_MS`: takes the place from a chat's own card at once. */
+  /** Asked for once it was owed `SPONSORED_OWED_TAKES_MS`: takes the place from a chat's own card at once. */
   takes: boolean;
 };
 
@@ -218,7 +150,7 @@ function SponsoredSidebarCardLive({
       timer = null;
       if (!live) return;
       // A notice, an agent's pick or another yielding card holds the place: never replaced, so wait.
-      if (!placeFreeRef.current && sponsoredPlaceReplaceableIn(0) == null) return later(SIDEBAR_FALLBACK_MS);
+      if (!placeFreeRef.current && !sponsoredPlaceReplaceable()) return later(SIDEBAR_FALLBACK_MS);
       const since = Date.now() - sidebarLastAskedAt;
       if (since < SIDEBAR_FLOOR_MS) return later(SIDEBAR_FLOOR_MS - since);
       const waitFor = sidebarNextAt - Date.now();
@@ -234,7 +166,7 @@ function SponsoredSidebarCardLive({
       send(false, null);
     }
 
-    const mayTake = (takes: boolean) => placeFreeRef.current || sponsoredPlaceFreeNow(slotId, sidebarHold(takes));
+    const mayTake = (takes: boolean) => placeFreeRef.current || sponsoredPlaceFreeNow(slotId, yieldingHold(takes));
 
     function send(withText: boolean, pendingSidebar: CloudSponsoredSidebarContext | null, takes = false) {
       const generation = cloudAccountGeneration();
@@ -247,7 +179,6 @@ function SponsoredSidebarCardLive({
         phase: "sidebar",
         exceptInstanceId: active.instanceId,
         exceptPhoneId: active.phoneId,
-        exceptChatId: active.chatId,
         messages,
         device: sponsoredDevice(),
         format: "above_prompt",
@@ -261,11 +192,11 @@ function SponsoredSidebarCardLive({
           if (answer.reason === "needs_text" && answer.sidebar) {
             if (withText) return later(SIDEBAR_FALLBACK_MS);
             if (sidebarOwedSince == null) sidebarOwedSince = Date.now();
-            const owedLong = Date.now() - sidebarOwedSince >= SIDEBAR_OWED_TAKES_MS;
+            const owedLong = Date.now() - sidebarOwedSince >= SPONSORED_OWED_TAKES_MS;
             // Text goes (and the server counts the card) only once the card can be shown: the place is free, or the
             // open chat's own card was on screen long enough to give way. Otherwise ask again when it will have been.
             if (mayTake(owedLong)) return send(true, answer.sidebar, owedLong);
-            const inMs = sponsoredPlaceReplaceableIn(SIDEBAR_REPLACES_AFTER_MS);
+            const inMs = sponsoredPlaceReplaceableIn(SPONSORED_REPLACES_AFTER_MS);
             return later(inMs == null ? SIDEBAR_FALLBACK_MS : Math.min(SIDEBAR_FALLBACK_MS, inMs + 1_000));
           }
           sidebarOwedSince = null;
@@ -316,7 +247,8 @@ function SponsoredSidebarCardLive({
       return;
     }
     const fresh = heldKeyRef.current !== card.key;
-    const hold = fresh ? sidebarHold(card.takes) : { yields: true };
+    const freshHold = yieldingHold(card.takes);
+    const hold = fresh ? freshHold : { yields: true };
     const replacing = holder !== null && holder !== slotId;
     if (holdSponsoredPlace(slotId, hold)) {
       if (fresh) {
@@ -326,7 +258,7 @@ function SponsoredSidebarCardLive({
       return;
     }
     if (!fresh) return;
-    const inMs = sponsoredPlaceReplaceableIn(sidebarHold(card.takes).replacesAfterMs);
+    const inMs = sponsoredPlaceReplaceableIn(freshHold.replacesAfterMs);
     if (inMs == null) return;
     const timer = window.setTimeout(() => setReplaceTick((tick) => tick + 1), inMs + 50);
     return () => window.clearTimeout(timer);
