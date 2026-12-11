@@ -273,6 +273,7 @@ export async function buildLayerOffer(rawRepo, version, fetchText = fetchGithubA
   }
   if (release.tag !== tag) throw new Error(`layer-release.json of ${tag} describes ${release.tag}.`);
   const base = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/`;
+  const carried = Object.values(release.components ?? {});
   return {
     releaseUrl: `${base}layer-release.json`,
     signatureUrl: `${base}layer-release.json.sig`,
@@ -281,6 +282,9 @@ export async function buildLayerOffer(rawRepo, version, fetchText = fetchGithubA
     seq: release.seq,
     shellCompat: release.shellCompat,
     kind: release.kind,
+    ...(release.desktop?.id ? { layerId: release.desktop.id } : {}),
+    // UI hint only: the full archives this kind downloads, plus media.
+    downloadBytes: carried.reduce((sum, component) => sum + (component.full?.size ?? 0), 0) + (release.media?.size ?? 0),
   };
 }
 

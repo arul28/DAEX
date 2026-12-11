@@ -21,7 +21,10 @@
 //   layer-<c>-<id>.patch-from-<baseId>.zst   zstd dictionary patches from the last
 //                                three betas and the current stable, when their tars
 //                                download (best effort).
-//   layer-release.json (+ .sig)  the signed index of all of the above.
+//   layer-release.json (+ .sig)  the signed index of all of the above: the
+//                                locked contract fields, plus appId, platform
+//                                and `components` in the shape the shipped
+//                                applier (layerApplier.ts parseLayerRelease) reads.
 //
 // A signed release reads every earlier signed layer release first (GitHub,
 // or --previous-dir in tests) and stops if one does not verify or breaks the
@@ -43,7 +46,6 @@ import {
   repoRoot,
   sha256Hex,
   signBytes,
-  unpackTar,
   verifySignature,
   zstdApplyPatch,
   zstdArchive,
@@ -73,6 +75,8 @@ const MEDIA_DIR_PREFIXES = [
 ];
 const PATCH_BETA_BASES = 3;
 const PREVIEW_TAG = /-beta\.0\.preview\.\d+$/;
+/** Fast layers apply on macOS first; the applier refuses any other platform. */
+export const LAYER_PLATFORM = "darwin";
 export const LAYER_RELEASE_FILE = "layer-release.json";
 export const LAYER_RELEASE_SIGNATURE_FILE = "layer-release.json.sig";
 
@@ -287,12 +291,9 @@ export function patchBases(previous) {
 
 /** The oldest shell this layer runs on: walks back through releases whose shell is identical. */
 export function resolveMinShellVersion(version, shellCompat, previous) {
-  let minShellVersion = version;
-  for (const entry of previous) {
-    if (!shellCompatMatches(entry.release.shellCompat, shellCompat)) break;
-    minShellVersion = entry.release.shellCompat?.minShellVersion ?? entry.release.version;
-  }
-  return minShellVersion;
+  const chain = compatibleChain(shellCompat, previous);
+  const oldest = chain[chain.length - 1];
+  return oldest ? (oldest.release.shellCompat?.minShellVersion ?? oldest.release.version) : version;
 }
 
 async function readBaseTar(entry, component) {
@@ -305,29 +306,42 @@ async function readBaseTar(entry, component) {
   return { id: info.id, tar };
 }
 
-function manifestFromTar(tar) {
-  const entry = unpackTar(tar).find((file) => file.path === "layer.json");
-  return entry ? JSON.parse(entry.bytes.toString("utf8")) : null;
+/**
+ * Digests of the code a kind decision compares: the desktop main and preload
+ * code, the renderer, and the brain. Every layer-release.json carries them.
+ */
+export function codeDigests(desktopFiles, brainFiles) {
+  const renderer = (file) => file.path.startsWith("dist/renderer/");
+  return {
+    mainSha256: contentDigest(desktopFiles.filter((file) => !renderer(file))),
+    rendererSha256: contentDigest(desktopFiles.filter(renderer)),
+    brainSha256: contentDigest(brainFiles),
+  };
 }
 
-/** renderer_only | brain_only | desktop_and_brain, against the newest earlier release. */
-export function classifyKind(current, previous) {
-  if (!previous?.desktop || !previous?.brain) return "desktop_and_brain";
-  const map = (files) => new Map(files.map((file) => [file.path, file.sha256]));
-  const changed = (a, b, filter) => {
-    const left = map(a.filter((file) => filter(file.path)));
-    const right = map(b.filter((file) => filter(file.path)));
-    if (left.size !== right.size) return true;
-    for (const [key, value] of left) if (right.get(key) !== value) return true;
-    return false;
-  };
-  const renderer = (p) => p.startsWith("dist/renderer/");
-  const desktopMainChanged = changed(current.desktop.files, previous.desktop.files, (p) => !renderer(p));
-  const rendererChanged = changed(current.desktop.files, previous.desktop.files, renderer);
-  const brainChanged = changed(current.brain.files, previous.brain.files, () => true);
-  if (!desktopMainChanged && !brainChanged) return "renderer_only";
-  if (!desktopMainChanged && !rendererChanged && brainChanged) return "brain_only";
-  return "desktop_and_brain";
+/**
+ * `renderer_only` when no earlier release a client can run (every release in
+ * the chain with this exact shell) differs in desktop main/preload or brain
+ * code; else `desktop_and_brain`. A client may skip releases, so one
+ * difference anywhere in the chain means the brain or main must ship too.
+ * `brain_only` is never emitted: the shipped applier refuses a brain-only
+ * release that carries the media record every release carries.
+ */
+export function classifyKind(digests, chain) {
+  if (chain.length === 0) return "desktop_and_brain";
+  const sameCode = chain.every((entry) =>
+    entry.release.desktop?.mainSha256 === digests.mainSha256 && entry.release.brain?.brainSha256 === digests.brainSha256);
+  return sameCode ? "renderer_only" : "desktop_and_brain";
+}
+
+/** Earlier releases whose shell is identical to this one, newest first (what a client may run). */
+export function compatibleChain(shellCompat, previous) {
+  const chain = [];
+  for (const entry of previous) {
+    if (!shellCompatMatches(entry.release.shellCompat, shellCompat)) break;
+    chain.push(entry);
+  }
+  return chain;
 }
 
 /* ---------------------------------- build ---------------------------------- */
@@ -446,7 +460,6 @@ export async function buildSignedLayers({
   write(mediaName, mediaArchive);
 
   const patches = { desktop: [], brain: [] };
-  let kindBase = null;
   for (const entry of patchBases(previous)) {
     for (const component of ["desktop", "brain"]) {
       let base = null;
@@ -456,10 +469,6 @@ export async function buildSignedLayers({
         console.warn(`[layers] No ${component} patch from ${entry.release.tag}: ${error instanceof Error ? error.message : error}`);
       }
       if (!base) continue;
-      if (entry === previous[0]) {
-        kindBase ??= {};
-        kindBase[component] = manifestFromTar(base.tar);
-      }
       const current = components[component];
       const patch = zstdPatch(base.tar, current.tar);
       if (!zstdApplyPatch(base.tar, patch.bytes, patch.windowLog).equals(current.tar)) {
@@ -479,6 +488,8 @@ export async function buildSignedLayers({
     }
   }
 
+  const digests = codeDigests(allDesktop, brainFiles);
+  const kind = classifyKind(digests, compatibleChain(compat, previous));
   const componentInfo = (component) => {
     const current = components[component];
     return {
@@ -489,11 +500,34 @@ export async function buildSignedLayers({
       tarSha256: sha256Hex(current.tar),
       tarBytes: current.tar.length,
       manifestSha256: sha256Hex(current.layerJson),
+      ...(component === "desktop"
+        ? { mainSha256: digests.mainSha256, rendererSha256: digests.rendererSha256 }
+        : { brainSha256: digests.brainSha256 }),
       patches: patches[component],
     };
   };
+  // The applier's view of the same component (`components.*`): what a
+  // `kind` carries, with `full` and `patches` as { url, sha256, size }.
+  const appliedComponent = (info) => ({
+    layerId: info.id,
+    tarSha256: info.tarSha256,
+    tarSize: info.tarBytes,
+    full: { url: info.archiveUrl, sha256: info.archiveSha256, size: info.archiveBytes },
+    patches: info.patches.map((patch) => ({ url: patch.url, sha256: patch.sha256, size: patch.bytes, fromTarSha256: patch.fromTarSha256 })),
+  });
+  const desktopInfo = componentInfo("desktop");
+  const brainInfo = componentInfo("brain");
+  const mediaInfo = {
+    id: mediaId,
+    archiveUrl: releaseAssetUrl(repo, tag, mediaName),
+    archiveSha256: sha256Hex(mediaArchive),
+    archiveBytes: mediaArchive.length,
+    tarSha256: sha256Hex(mediaTar),
+  };
   const release = {
     schema: 1,
+    appId: "daex",
+    platform: LAYER_PLATFORM,
     version,
     tag,
     seq,
@@ -508,18 +542,19 @@ export async function buildSignedLayers({
       dbCompat: compat.dbCompat,
       syncProtocol: compat.syncProtocol,
     },
-    kind: classifyKind(
-      { desktop: components.desktop.manifest, brain: components.brain.manifest },
-      kindBase,
-    ),
-    desktop: componentInfo("desktop"),
-    brain: componentInfo("brain"),
+    kind,
+    desktop: desktopInfo,
+    brain: brainInfo,
     media: {
-      id: mediaId,
-      archiveUrl: releaseAssetUrl(repo, tag, mediaName),
-      archiveSha256: sha256Hex(mediaArchive),
-      archiveBytes: mediaArchive.length,
-      tarSha256: sha256Hex(mediaTar),
+      ...mediaInfo,
+      url: mediaInfo.archiveUrl,
+      sha256: mediaInfo.archiveSha256,
+      size: mediaInfo.archiveBytes,
+      tarSize: mediaTar.length,
+    },
+    components: {
+      desktop: appliedComponent(desktopInfo),
+      ...(kind === "renderer_only" ? {} : { brain: appliedComponent(brainInfo) }),
     },
   };
   const releaseBytes = manifestBytes(release);

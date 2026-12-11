@@ -128,6 +128,10 @@ export type LayerOffer = {
   seq: number;
   shellCompat: Record<string, unknown>;
   kind: LayerOfferKind;
+  /** Optional hint for the client UI: the desktop layer id the release carries. */
+  layerId?: string;
+  /** Optional hint for the client UI: bytes a full download takes. */
+  downloadBytes?: number;
   updatedAt: number;
 };
 
@@ -334,7 +338,32 @@ export function normalizeLayerOffer(raw: unknown, now: number): LayerOffer {
   if (!isPlainRecord(raw.shellCompat)) throw new RingValidationError("layerOffer shellCompat must be an object.");
   const kind = LAYER_OFFER_KINDS.find((value) => value === raw.kind);
   if (!kind) throw new RingValidationError(`layerOffer kind must be one of ${LAYER_OFFER_KINDS.join(", ")}.`);
-  const offer: LayerOffer = { releaseUrl, signatureUrl, version, tag, seq: raw.seq, shellCompat: raw.shellCompat, kind, updatedAt: now };
+  let layerId: string | undefined;
+  if (raw.layerId !== undefined && raw.layerId !== null) {
+    if (typeof raw.layerId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(raw.layerId)) {
+      throw new RingValidationError("layerOffer layerId is not a valid layer id.");
+    }
+    layerId = raw.layerId;
+  }
+  let downloadBytes: number | undefined;
+  if (raw.downloadBytes !== undefined && raw.downloadBytes !== null) {
+    if (typeof raw.downloadBytes !== "number" || !Number.isSafeInteger(raw.downloadBytes) || raw.downloadBytes < 0) {
+      throw new RingValidationError("layerOffer downloadBytes must be a non-negative integer.");
+    }
+    downloadBytes = raw.downloadBytes;
+  }
+  const offer: LayerOffer = {
+    releaseUrl,
+    signatureUrl,
+    version,
+    tag,
+    seq: raw.seq,
+    shellCompat: raw.shellCompat,
+    kind,
+    ...(layerId ? { layerId } : {}),
+    ...(downloadBytes !== undefined ? { downloadBytes } : {}),
+    updatedAt: now,
+  };
   if (new TextEncoder().encode(JSON.stringify(offer)).byteLength > MAX_LAYER_OFFER_BYTES) {
     throw new RingValidationError("layerOffer exceeds size limit.");
   }

@@ -16,7 +16,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isDirectExecution } from "../../beta/beta-lib.mjs";
-import { brainPackagedPath, LAYER_RELEASE_FILE, LAYER_RELEASE_SIGNATURE_FILE } from "./build-signed-layers.mjs";
+import { brainPackagedPath, LAYER_PLATFORM, LAYER_RELEASE_FILE, LAYER_RELEASE_SIGNATURE_FILE } from "./build-signed-layers.mjs";
 import { SHELL_COMPAT_MATCH_FIELDS } from "./shell-compat.mjs";
 import {
   openAsar,
@@ -31,6 +31,35 @@ import {
 
 function assetName(url) {
   return decodeURIComponent(String(url).split("/").pop() ?? "");
+}
+
+/**
+ * The applier's view (`appId`, `platform`, `components`, media `url/sha256/
+ * size/tarSize`) must describe the same bytes as the contract records, and
+ * carry exactly the components its `kind` names.
+ */
+function appliedViewProblems(release) {
+  const problems = [];
+  if (!release.appId) problems.push("layer-release.json has no appId");
+  if (release.platform !== LAYER_PLATFORM) problems.push(`layer-release.json platform is ${release.platform}, not ${LAYER_PLATFORM}`);
+  if (release.kind === "brain_only") problems.push("layer-release.json kind brain_only is never valid with a media record");
+  const expected = release.kind === "renderer_only" ? ["desktop"] : ["desktop", "brain"];
+  const carried = Object.keys(release.components ?? {}).sort();
+  if (carried.join(",") !== [...expected].sort().join(",")) problems.push(`components carry ${carried.join(", ") || "nothing"}, kind ${release.kind} needs ${expected.join(", ")}`);
+  for (const component of carried) {
+    const view = release.components[component];
+    const info = release[component];
+    if (!info || view.layerId !== info.id || view.tarSha256 !== info.tarSha256 || view.tarSize !== info.tarBytes
+      || view.full?.url !== info.archiveUrl || view.full?.sha256 !== info.archiveSha256 || view.full?.size !== info.archiveBytes
+      || (view.patches ?? []).length !== (info.patches ?? []).length) {
+      problems.push(`components.${component} does not match the ${component} record`);
+    }
+  }
+  const media = release.media;
+  if (media && (media.url !== media.archiveUrl || media.sha256 !== media.archiveSha256 || media.size !== media.archiveBytes || !Number.isSafeInteger(media.tarSize))) {
+    problems.push("media url/sha256/size/tarSize do not match its archive record");
+  }
+  return problems;
 }
 
 /** `{ problems, release, layers }`; `layers[c]` is `{ manifest, files: Map(path -> bytes) }`. */
@@ -78,6 +107,7 @@ export function verifyLayerAssets(dir, { allowUnsigned = false, root = repoRoot 
     }
     if (sha256Hex(tar) !== info.tarSha256) problems.push(`${name} does not unpack to tarSha256`);
     if (info.tarBytes !== undefined && tar.length !== info.tarBytes) problems.push(`${name} does not unpack to tarBytes`);
+    if (info.tarSize !== undefined && tar.length !== info.tarSize) problems.push(`${name} does not unpack to tarSize`);
     return new Map(entries.map((entry) => [entry.path, entry.bytes]));
   };
 
@@ -85,6 +115,7 @@ export function verifyLayerAssets(dir, { allowUnsigned = false, root = repoRoot 
   for (const component of ["desktop", "brain", "media"]) {
     if (!release[component]) problems.push(`layer-release.json has no ${component} record`);
   }
+  problems.push(...appliedViewProblems(release));
   const media = release.media ? readArchive("media", release.media) : null;
   const layers = {};
   for (const component of ["desktop", "brain"]) {

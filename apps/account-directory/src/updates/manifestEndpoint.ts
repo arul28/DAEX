@@ -38,6 +38,7 @@ import {
   normalizeAppId,
   normalizePlatform,
   normalizeTrack,
+  normalizeVersion,
   parseStoredLayerOffer,
   safeParseJson,
   type EffectiveTrackTarget,
@@ -427,6 +428,59 @@ async function handleManifestRequest(
     platform,
     matchAnyPlatformRevocation,
   });
+
+  // The fast-layer client sends what it runs (`currentVersion`, `layerId`).
+  // It reads a halt as 503 + x-daex-update-halted and a revocation of the
+  // version it runs as 410 + x-daex-update-revoked; both end with no offer.
+  const currentVersion = normalizeVersion(url.searchParams.get("currentVersion"));
+  if (currentVersion) {
+    const rawLayerId = url.searchParams.get("layerId")?.trim() ?? "";
+    const runningLayerId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(rawLayerId) ? rawLayerId : null;
+    if (resolution.kind === "halted") {
+      return withNoStoreCorsHeaders(new Response(JSON.stringify({
+        ok: false,
+        code: "rollout_halted",
+        appId,
+        track,
+        ring: resolution.resolvedRing,
+        version: null,
+        layerId: null,
+        reason: resolution.halt.reason,
+      }), {
+        status: 503,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          ...feedBaseHeaders({ ringName, resolvedRing: resolution.resolvedRing, track, extra: { "x-daex-update-halted": "1" } }),
+        },
+      }), auth.authenticated, corsOrigin);
+    }
+    const running = findRevocation(resolution.revokedList, currentVersion, platform, {
+      matchAnyPlatform: platform === ALL_PLATFORMS,
+    });
+    if (running) {
+      return withNoStoreCorsHeaders(new Response(JSON.stringify({
+        ok: false,
+        code: "release_revoked",
+        appId,
+        track,
+        version: currentVersion,
+        layerId: runningLayerId,
+        reason: running.reason,
+      }), {
+        status: 410,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          ...feedBaseHeaders({
+            ringName,
+            resolvedRing: resolution.kind === "fallback_upstream" ? DEFAULT_RING_NAME : resolution.resolvedRing,
+            track,
+            version: currentVersion,
+            extra: { "x-daex-update-revoked": "1" },
+          }),
+        },
+      }), auth.authenticated, corsOrigin);
+    }
+  }
 
   const buildManifest = (overrides: Partial<UpdateManifestResponse>): Response =>
     withNoStoreCorsHeaders(json({
