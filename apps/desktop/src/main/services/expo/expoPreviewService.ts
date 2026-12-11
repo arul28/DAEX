@@ -260,9 +260,11 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
    */
   const metroLanes = new Map<string, { laneId: string | null; projectDir: string }>();
   /**
-   * Per Metro key: previews that succeeded on it, and previews still using
-   * it. A failed call never stops a Metro another call has used since it
-   * began, or uses now.
+   * Per Metro key: previews that succeeded on the running Metro (reset when
+   * a new one starts), and previews still using it. A failed call stops
+   * Metro only when no call uses it and no preview ever succeeded on it, so
+   * a failed re-run never kills a working preview and the last of several
+   * failed calls still cleans up.
    */
   const metroUses = new Map<string, number>();
   const metroActive = new Map<string, number>();
@@ -465,7 +467,6 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
 
     const key = metroKey(laneId, appDir);
     assertNotDisposed();
-    const usesBefore = metroUses.get(key) ?? 0;
     metroLanes.set(key, { laneId, projectDir: appDir });
     changeActive(key, 1);
     let server: Awaited<ReturnType<typeof metro.start>>;
@@ -487,6 +488,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     }
     // Again after the start: a stop that ran while it queued removed the entry.
     metroLanes.set(key, { laneId, projectDir: appDir });
+    if (!server.reused) metroUses.set(key, 0);
     mark("metro");
     try {
       // Disposed while Metro started: nothing will stop it later.
@@ -601,10 +603,9 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
         timingsMs,
       };
     } catch (error) {
-      // A Metro this call started has nothing to serve once the call failed,
-      // unless another preview has used it since (or the service is going).
-      const othersUsing = (metroActive.get(key) ?? 0) > 1 || (metroUses.get(key) ?? 0) !== usesBefore;
-      if (disposed || (!server.reused && !othersUsing)) {
+      // Nothing needs this Metro once no call uses it and no preview ever succeeded on it.
+      const needed = (metroActive.get(key) ?? 0) > 1 || (metroUses.get(key) ?? 0) > 0;
+      if (disposed || !needed) {
         await stopKeys([key]).catch((stopError: unknown) => {
           deps.logger.warn("expo.metro_stop_failed", { key, error: errorMessage(stopError) });
         });
