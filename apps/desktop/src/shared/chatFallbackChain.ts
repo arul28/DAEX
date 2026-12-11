@@ -1,4 +1,5 @@
 import { BRAND } from "./brand";
+import { chatReportsToParent, isAdeFreeModelId } from "./adeFreeModels";
 import { AdeExpectedError } from "./expectedError";
 import { unknownModelHint } from "./launchModelRule";
 import { getModelById, resolveModelAlias, resolveProviderGroupForModel, type ModelDescriptor } from "./modelRegistry";
@@ -303,7 +304,7 @@ export type AgentChatFallbackChainView = {
   modelId: string | null;
   fallbackChain: AgentChatFallbackChain | null;
   fallbackChainState: AgentChatFallbackChainState | null;
-  /** False on chats that cannot carry a chain (subagents, side chats). */
+  /** False on chats that cannot carry a chain (side chats). */
   supported: boolean;
   unsupportedReason?: string;
   /**
@@ -436,6 +437,20 @@ export function fallbackStepProviderRefusal(session: { identityKey?: string | nu
   if (!allowed || allowed.includes(provider.trim().toLowerCase())) return null;
   const who = session.botId?.trim() ? `this ${BRAND.BOT_NOUN}` : "the CTO";
   return `${who} runs only on ${fallbackProviderListText(allowed)}, so ${usageLimitResumeProviderLabel(provider)} cannot be one of its backups`;
+}
+
+/**
+ * Why `modelId` cannot be one of this chat's steps, or null when it can. A
+ * chat that reports back to a parent never runs an ADE Free Model: its turn
+ * start is refused there (`chatReportsToParent`), so a free-model step could
+ * never run and the chain would stall on it.
+ */
+export function fallbackStepModelRefusal(
+  session: { orchestrationParentSessionId?: string | null; spawnKind?: AgentChatSpawnKind | null },
+  modelId: string,
+): string | null {
+  if (!chatReportsToParent(session) || !isAdeFreeModelId(modelId)) return null;
+  return `a ${BRAND.NAME} Free Model runs only in a chat of its own, so a chat that reports back cannot fall to one`;
 }
 
 /** "Claude, Codex, Cursor, OpenCode or Copilot". */
@@ -916,6 +931,8 @@ export type FallbackChainInputContext = {
   assertStepAllowed?: (modelId: string) => void;
   /** Why a step's provider cannot run this chat (`fallbackStepProviderRefusal`), or null. */
   refuseStepProvider?: (provider: AgentChatProvider) => string | null;
+  /** Why a step's model cannot run this chat (`fallbackStepModelRefusal`), or null. */
+  refuseStepModel?: (modelId: string) => string | null;
   /**
    * Given, a step that fails a check is left out (and reported here) instead
    * of refusing the whole chain. For chains DAEX carries over by itself (the
@@ -984,6 +1001,8 @@ export function normalizeFallbackChainInput(
     const providerLabel = usageLimitResumeProviderLabel(provider);
     const providerRefused = ctx.refuseStepProvider?.(provider);
     if (providerRefused) throw new AdeExpectedError(`${position}: ${providerRefused[0]!.toUpperCase()}${providerRefused.slice(1)}.`, "user");
+    const modelRefused = ctx.refuseStepModel?.(descriptor.id);
+    if (modelRefused) throw new AdeExpectedError(`${position}: ${modelRefused[0]!.toUpperCase()}${modelRefused.slice(1)}.`, "user");
     if (ctx.assertStepAllowed) {
       try {
         ctx.assertStepAllowed(descriptor.id);

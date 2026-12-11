@@ -3191,12 +3191,21 @@ struct WorkSessionDestinationView: View {
     } else {
       restoreCancelledQueueAction = nil
     }
+    // A chat the CTO or a scout started names that page rather than a parent
+    // chat, the same target its "Reporting to" link opens (desktop `reportingTo`).
+    let parentIdentityTitle: String? = {
+      let row = session ?? initialSession
+      guard row?.isCtoChild == true else { return nil }
+      guard let botId = row?.parentBotId else { return "the CTO" }
+      return BotsStore.shared.bot(botId)?.name ?? "the \(Brand.botNoun)"
+    }()
+    let reportingParentTitle = workParentChatRowId(composerChatSummary?.orchestrationParentSessionId).flatMap { parentId in
+      syncService.chatSummaryCache[parentId]?.title
+        ?? syncService.remoteMachineRosterChat(sessionId: parentId)?.title
+    }
     var summaryContext = WorkChatSummaryRenderContext(
       workSummaryShowingHeldPick(composerChatSummary, heldModelPick(for: sessionId)),
-      parentTitle: workParentChatRowId(composerChatSummary?.orchestrationParentSessionId).flatMap { parentId in
-        syncService.chatSummaryCache[parentId]?.title
-          ?? syncService.remoteMachineRosterChat(sessionId: parentId)?.title
-      }
+      parentTitle: reportingParentTitle ?? parentIdentityTitle
     )
     if isSideChatSurface { summaryContext.isSideChat = true }
     summaryContext.offersSideChat = offersSideChat
@@ -3288,9 +3297,9 @@ struct WorkSessionDestinationView: View {
       onSelectCopilotTiers: selectCopilotTiers,
       // Memberwise-init argument order follows property declaration order in
       // WorkChatSessionView, where onOpenParentSession sits after the model
-      // controls. A chat the CTO or a scout started has no parent chat in Work
-      // to open: its row's CTO mark says who started it.
-      onOpenParentSession: (session ?? initialSession)?.isCtoChild == true ? nil : { openParentSession() },
+      // controls. A chat the CTO or a scout started opens that page (see
+      // `openParentSession`), the same link desktop shows.
+      onOpenParentSession: { openParentSession() },
       resolvedSessionStatus: resolvedSessionStatus,
       lanes: lanes,
       lanesRenderSignature: lanesRenderSignature,

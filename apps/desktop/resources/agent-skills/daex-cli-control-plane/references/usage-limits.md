@@ -131,7 +131,8 @@ daex chat fallback clear --text
 - The CTO's chat carries one too (its settings call it Fallback chain); its
   steps must be Claude, Codex, Cursor, OpenCode or Copilot models. A chain
   migrated from the CTO's old backup list has every trigger on.
-- Not for subagents, side chats, or provider CLIs in a terminal. "Don't
+- A chat that reports back to another chat carries its own chain.
+- Not for side chats or provider CLIs in a terminal. "Don't
   continue" does not stop a chain.
 
 | Provider | Can fall from | Can fall to | Account rule |

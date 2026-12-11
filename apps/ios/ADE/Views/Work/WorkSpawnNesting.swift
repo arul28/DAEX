@@ -521,8 +521,10 @@ func workChatChildRoster(
   }
   let managedIds = Set(childrenById.values.filter(reportsFromOtherLane).map(\.id))
   let managed = childrenById.values
+    // A child on another machine stores `remote:<device>:<chat>`; resolve it the
+    // way `childrenById` did so one row's parent test matches both shapes.
     .filter { managedIds.contains($0.id) && $0.archivedAt == nil
-      && workOrchestrationParentId($0, summary: chatSummaries[$0.id]) == parentId }
+      && workParentChatRowId(workOrchestrationParentId($0, summary: chatSummaries[$0.id])) == parentId }
     .sorted { $0.startedAt == $1.startedAt ? $0.id < $1.id : $0.startedAt < $1.startedAt }
   return WorkChatChildRoster(
     filed: filed,

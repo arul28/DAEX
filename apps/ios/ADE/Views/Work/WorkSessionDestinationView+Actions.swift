@@ -1643,6 +1643,16 @@ extension WorkSessionDestinationView {
   /// Unwraps `remote:<deviceId>:<chatId>` for cross-machine children and routes
   /// to the parent's own machine/lane instead of the child's lane.
   func openParentSession() {
+    // A chat the CTO or a scout started reports to that page, not to another
+    // chat in Work: the same page desktop's link opens. The project CTO has no
+    // `parentBotId` (only scouts do), so its own id comes from the project.
+    if (session ?? initialSession)?.isCtoChild == true {
+      let target: BotsStore.OpenTarget = syncService.activeProjectId != nil ? .projectTab : .hub
+      let botId = (session ?? initialSession)?.parentBotId
+        ?? (target == .projectTab ? syncService.activeProjectCtoBotId : nil)
+      BotsStore.shared.requestOpen(botId: botId, target: target)
+      return
+    }
     guard let rawParentId = composerChatSummary?.orchestrationParentSessionId?
       .trimmingCharacters(in: .whitespacesAndNewlines),
       !rawParentId.isEmpty,

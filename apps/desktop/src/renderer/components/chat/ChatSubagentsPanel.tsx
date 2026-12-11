@@ -61,7 +61,7 @@ import { BottomDrawerSection } from "./BottomDrawerSection";
 import { GoalCard, type GoalCardProps } from "./GoalCard";
 import { ChatSubagentGlyph, chatSubagentColor, chatSubagentDisplayName, resolveKnownSubagentProvider } from "./chatSubagentIdentity";
 import { chatToolProvider } from "../../../shared/sessionSpawnNesting";
-import { selfHealBackgroundSnapshots } from "./chatPaneSelfHeal";
+import { selfHealBackgroundSnapshots, paneRowChildSessionId } from "./chatPaneSelfHeal";
 import { navigateToSpawnedChat } from "./spawnNavigation";
 import { requestChatActionsPane } from "./chatActionsPaneRequests";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
@@ -1797,7 +1797,10 @@ export function ChatSubagentsPanel({
       })) {
         continue;
       }
-      if (snap.childSessionId != null && managedChildIds.has(snap.childSessionId)) managedList.push(snap);
+      // `paneRowChildSessionId` also reads a `chat:<id>` row that names the
+      // child without setting `childSessionId`, the same id the roster filed.
+      const managedChildId = paneRowChildSessionId(snap);
+      if (managedChildId != null && managedChildIds.has(managedChildId)) managedList.push(snap);
       else list.push(snap);
       if (snap.status === "running") {
         running += 1;

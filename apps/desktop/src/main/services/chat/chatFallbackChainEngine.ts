@@ -24,6 +24,7 @@ import {
   fallbackStateForEditedChain,
   fallbackStateForNewChain,
   fallbackStepLabel,
+  fallbackStepModelRefusal,
   fallbackStepProviderRefusal,
   isEmptyFallbackChainState,
   missingFallbackAccountEmail,
@@ -533,6 +534,11 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
     // A chain saved before the rule (or carried from elsewhere) can still name one.
     const refused = fallbackStepProviderRefusal(managed.session, provider);
     if (refused) return skip("unavailable", refused);
+    // A chat that reports back never runs an ADE Free Model (its turn start is
+    // refused), so such a step is skipped rather than landing the chat where
+    // it cannot work. Shown in the move's notice like any other skip.
+    const modelRefused = fallbackStepModelRefusal(managed.session, descriptor.id);
+    if (modelRefused) return skip("unavailable", modelRefused);
     const unavailable = await providerUnavailable(provider);
     if (unavailable) return skip("unavailable", unavailable);
     // Read after the wait: a backup whose limit reset meanwhile can run.
@@ -1387,6 +1393,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
           : null;
       },
       refuseStepProvider: (provider) => fallbackStepProviderRefusal(managed.session, provider),
+      refuseStepModel: (modelId) => fallbackStepModelRefusal(managed.session, modelId),
       ...(options.carry
         ? {
           ...(options.onInvalidStep ? { onInvalidStep: options.onInvalidStep } : {}),

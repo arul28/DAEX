@@ -837,6 +837,7 @@ import { repositoryReaderAddress, type StartOnChoice } from "../../../shared/rep
 import { recordStartOnLastMachine } from "./startOnLastMachine";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
+import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { useBot } from "../../state/botsStore";
 import { scoutRoute } from "../bots/useMainScout";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
@@ -9639,13 +9640,8 @@ export function AgentChatPane({
     const parentTitle = parentSession?.title?.trim()
       || sessionTitleById?.get(parentId)?.trim()
       || null;
-    return {
-      parentId,
-      parentTitle,
-      parentProvider: parentSession?.provider ?? null,
-      spawnKind: selectedSession?.spawnKind ?? null,
-    };
-  }, [selectedSession?.orchestrationParentSessionId, selectedSession?.sessionId, selectedSession?.spawnKind, sessions, sessionTitleById]);
+    return { parentId, parentTitle };
+  }, [selectedSession?.orchestrationParentSessionId, selectedSession?.sessionId, sessions, sessionTitleById]);
   // Where a chat that reports back reports: its parent chat, or the CTO (or a
   // scout), which lives on its own page and is in no session list. A chat that
   // does not report back (a peer) gets no parent link: its Work row's hover
@@ -9673,7 +9669,12 @@ export function AgentChatPane({
       };
     }
     const name = spawnLineage.parentTitle ?? "its parent chat";
-    const unavailableReason = selectedSession.orchestrationParentReachable === false
+    // The host's reachability check only knows this machine's chat service (and
+    // this project): a parent on another machine, or one the Work list still
+    // holds, is not "gone". Say the link is dead only when nothing can name it.
+    const parentKnown = Boolean(spawnLineage.parentTitle)
+      || parseForeignCallerSessionId(spawnLineage.parentId) != null;
+    const unavailableReason = selectedSession.orchestrationParentReachable === false && !parentKnown
       ? "The chat it reports to is no longer available."
       : null;
     return {
