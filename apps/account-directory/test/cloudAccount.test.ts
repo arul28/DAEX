@@ -8174,12 +8174,63 @@ describe("ADE Cloud iPhone", () => {
 
   const startPhone = (needs?: string[]) => harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac", "revyl"], ...(needs ? { needs } : {}) });
 
+  it("gives tunnel-only credentials to the owner of the live tunnel-capable phone", async () => {
+    seedPhoneAccount();
+    harness.env.CLOUD_PHONE_ACCESS = "all";
+    harness.env.REVYL_PARTNER_API_KEY = "rvl_test";
+    const path = "/cloud/phone/tunnel";
+    const phoneId = "ses_tunnel";
+    const endpoint = "wss://relay.example/tunnel";
+    const inner = harness.net.fetchStub;
+    let issued = 0;
+    let includeAccountKey = false;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url !== `https://nomac.app/api/v1/simulator/sessions/${phoneId}/tunnel`) return inner(input, init);
+      expect(init?.method).toBe("POST");
+      expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${harness.env.NOMAC_API_KEY}`);
+      issued += 1;
+      return Response.json({
+        url: endpoint,
+        protocol: "relay.example",
+        token: includeAccountKey ? harness.env.NOMAC_API_KEY : "short-lived-session-ticket",
+        provider: "nomac",
+        apiKey: harness.env.NOMAC_API_KEY,
+      });
+    });
+    const open = (caller: string, id = phoneId) => harness.send(caller, "POST", path, { phoneId: id });
+    expect((await handleCloudRequest(new Request(`https://directory.test${path}`, { method: "POST" }), harness.env)).status).toBe(401);
+    expect((await open(OWNER)).status).toBe(409);
+
+    seedPhone(phoneId, 0, clock, "live");
+    expect((await open(OTHER)).status).toBeGreaterThanOrEqual(400);
+    expect((await open(OWNER, "different-phone")).status).toBe(409);
+    harness.exec("update cloud_phones set provider = 'revyl' where phone_id = ?", phoneId);
+    const refusal = await open(OWNER);
+    expect(refusal.status).toBe(409);
+    const error = await refusal.text();
+    expect(error).toContain("phone_lacks");
+    expect(error).not.toMatch(/nomac|revyl/i);
+    expect(issued).toBe(0);
+
+    harness.exec("update cloud_phones set provider = 'nomac', ready_at = null where phone_id = ?", phoneId);
+    const response = await open(OWNER);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({ url: endpoint, protocol: "relay.example", token: "short-lived-session-ticket" });
+    includeAccountKey = true;
+    const leaked = await open(OWNER);
+    expect(leaked.status).toBe(502);
+    expect(await leaked.text()).not.toContain(harness.env.NOMAC_API_KEY);
+  });
+
   it.each([
     { name: "a paid plan starts on NoMac first", pick: "auto", free: false, revyl: "on", nomac: "ok", needs: undefined, status: 200, code: null, asked: ["nomac"], phones: 1, revylSpentUsd: 0 },
     { name: "a definite NoMac refusal hands a paid start to Revyl", pick: "auto", free: false, revyl: "on", nomac: "refused", needs: undefined, status: 503, code: "phone_unavailable", asked: ["nomac", "revyl"], phones: 0, revylSpentUsd: 0 },
     { name: "a NoMac 5xx may hide a phone it made: no second start", pick: "auto", free: false, revyl: "on", nomac: "down", needs: undefined, status: 502, code: "phone_unavailable", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a NoMac timeout may hide a phone it made: no second start", pick: "auto", free: false, revyl: "on", nomac: "timeout", needs: undefined, status: 502, code: "phone_unavailable", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a free plan's phone is NoMac's alone", pick: "auto", free: true, revyl: "on", nomac: "ok", needs: undefined, status: 200, code: null, asked: ["nomac"], phones: 1, revylSpentUsd: 0 },
+    { name: "a tunnel can start on a Free phone", pick: "auto", free: true, revyl: "on", nomac: "ok", needs: ["tunnel"], status: 200, code: null, asked: ["nomac"], phones: 1, revylSpentUsd: 0 },
+    { name: "a Paid tunnel stays on a tunnel-capable phone if its start is refused", pick: "auto", free: false, revyl: "on", nomac: "refused", needs: ["tunnel"], status: 400, code: "phone_unavailable", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a free plan NoMac refuses is told it is busy, never sent to Revyl", pick: "auto", free: true, revyl: "on", nomac: "refused", needs: undefined, status: 503, code: "phone_busy", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a free plan's lost NoMac answer is not called busy", pick: "auto", free: true, revyl: "on", nomac: "down", needs: undefined, status: 502, code: "phone_unavailable", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a paid start that needs what only Revyl does goes straight to Revyl", pick: "auto", free: false, revyl: "on", nomac: "ok", needs: ["perf"], status: 503, code: "phone_unavailable", asked: ["revyl"], phones: 0, revylSpentUsd: 0 },

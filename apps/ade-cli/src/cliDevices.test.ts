@@ -28,7 +28,7 @@ let server: net.Server | null = null;
 const savedEnv = { ...process.env };
 
 beforeEach(() => {
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-devices-"));
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "devices-"));
   process.env.ADE_HOME = path.join(dir, "home");
   process.env.ADE_CHAT_SESSION_ID = "chat-1";
   for (const name of ["ADE_REMOTE_MCP_SCOPE", "ADE_REMOTE_MCP_CONNECTION_ID", "ADE_ACTIVITY_SESSION_ID", "DAEX_ACTIVITY_SESSION_ID", "DAEX_CHAT_SESSION_ID", "DAEX_CLOUD_INSTANCE_ID", "ADE_CLOUD_INSTANCE_ID"]) delete process.env[name];
@@ -45,6 +45,7 @@ afterEach(async () => {
 async function startBrain() {
   const kept: unknown[] = [];
   const builds: Array<Record<string, unknown>> = [];
+  const deviceCalls: Array<{ action: string; args: unknown }> = [];
   const socketPath = localTestSocketPath(dir, "b.sock");
   const answer = (method: string, params: Record<string, any>): unknown => {
     if (method === "ade/initialize") return { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "agent" } };
@@ -62,6 +63,13 @@ async function startBrain() {
     if (call.domain === "chat" && call.action === "setDeviceSource") {
       kept.push(call.args?.source);
       return { domain: "chat", action: "setDeviceSource", result: { sessionId: "chat-1", sources: {} } };
+    }
+    if (call.domain === "chat" && call.action === "getDeviceSources") {
+      return { domain: "chat", action: call.action, result: { sessionId: "chat-1", sources: { ios: kept.at(-1) } } };
+    }
+    if (call.domain === "cloud_phone" && ["tunnelStart", "tunnelStatus", "tunnelStop", "expoPreview", "expoStatus", "expoStop"].includes(call.action)) {
+      deviceCalls.push({ action: call.action, args: call.args });
+      return { domain: "cloud_phone", action: call.action, result: {} };
     }
     throw new Error(`unexpected ${method} ${call.domain ?? ""}.${call.action ?? ""}`);
   };
@@ -84,7 +92,7 @@ async function startBrain() {
     });
   });
   await new Promise<void>((resolve) => server!.listen(socketPath, resolve));
-  return { kept, builds, socketPath };
+  return { kept, builds, deviceCalls, socketPath };
 }
 
 describe("daex devices use on a DAEX Cloud computer", () => {
@@ -106,6 +114,30 @@ describe("daex devices use on a DAEX Cloud computer", () => {
       expect(brain.kept).toEqual([expect.objectContaining(expected)]);
     }
   });
+});
+
+it("routes tunnel and Expo calls to the cloud phone via --machine cloud and the saved device", async () => {
+  const brain = await startBrain();
+  const root = fs.realpathSync(dir);
+  const run = (words: string[]) => runCli(["--socket", brain.socketPath, "--project-root", root, ...words, "--json"]);
+  await expect(run(["expo", "preview", "--machine", "cloud", "--path", "--expo-go"])).rejects.toThrow();
+  expect((await run(["apple", "tunnel", "8081", "--machine", "cloud"])).exitCode).toBe(0);
+  expect((await run(["apple", "tunnel", "status", "--machine=cloud"])).exitCode).toBe(0);
+  expect((await run(["apple", "tunnel", "stop", "8081", "--machine", "cloud"])).exitCode).toBe(0);
+  expect((await run(["expo", "preview", "--machine", "cloud", "--path", "apps/mobile", "--port", "8082"])).exitCode).toBe(0);
+  expect((await run(["devices", "use", "ios@cloud"])).exitCode).toBe(0);
+  expect((await run(["expo", "preview", "--path=--mobile"])).exitCode).toBe(0);
+  expect((await run(["expo", "status"])).exitCode).toBe(0);
+  expect((await run(["expo", "stop"])).exitCode).toBe(0);
+  expect(brain.deviceCalls).toEqual([
+    { action: "tunnelStart", args: expect.objectContaining({ localPort: 8081 }) },
+    { action: "tunnelStatus", args: expect.any(Object) },
+    { action: "tunnelStop", args: expect.objectContaining({ localPort: 8081 }) },
+    { action: "expoPreview", args: expect.objectContaining({ root, path: "apps/mobile", port: 8082 }) },
+    { action: "expoPreview", args: expect.objectContaining({ root, path: "--mobile" }) },
+    { action: "expoStatus", args: expect.objectContaining({ root }) },
+    { action: "expoStop", args: expect.objectContaining({ root }) },
+  ]);
 });
 
 describe("daex apple --machine cloud on a DAEX Cloud computer", () => {

@@ -82,7 +82,7 @@ import {
 } from "./contract";
 import { readBoundedBody, sha256Hex } from "../sinkUtils";
 import { CLOUD_PLANS } from "./plans";
-import { forgetNomacLabel, nomacSignatureValid, phoneLabelFor, sessionOf, userIdOfLabel, webhookEndReason } from "./phoneNomac";
+import { forgetNomacLabel, nomacSignatureValid, nomacTunnel, phoneLabelFor, sessionOf, userIdOfLabel, webhookEndReason } from "./phoneNomac";
 import { LIVE_STATES, isoMs, sentryCode, type PhoneRead, type PhoneSession, type PhoneWhere } from "./phoneProvider";
 import { forgetRevylAccount } from "./phoneRevyl";
 import { isRevylBuildAction, routeRevylBuild, type RevylBuildEnd } from "./phoneRevylBuild";
@@ -793,7 +793,7 @@ async function newPhoneRefusal(env: CloudEnv, context: PhoneContext, now: number
  * caller (`routes.ts` checked the sign-in and the owner's block first).
  */
 export async function routePhone(request: Request, path: string, env: RelayEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response | null> {
-  if (path !== CLOUD_PATHS.phone && path !== CLOUD_PATHS.phoneView && path !== CLOUD_PATHS.phoneCall && path !== CLOUD_PATHS.phoneProvider && path !== CLOUD_PATHS.phoneChat) return null;
+  if (path !== CLOUD_PATHS.phone && path !== CLOUD_PATHS.phoneView && path !== CLOUD_PATHS.phoneCall && path !== CLOUD_PATHS.phoneTunnel && path !== CLOUD_PATHS.phoneProvider && path !== CLOUD_PATHS.phoneChat) return null;
   const { access, choice } = await phoneAccess(env, userId);
   const picked = choice?.picked ?? null;
   if (path === CLOUD_PATHS.phoneProvider) {
@@ -845,6 +845,19 @@ export async function routePhone(request: Request, path: string, env: RelayEnv, 
   }
   if (path === CLOUD_PATHS.phoneCall) {
     return request.method === "POST" ? routePhoneCall(request, env, userId, picked, now, waitUntil) : fail("not_found", "DAEX Cloud has no such route.", 404);
+  }
+  if (path === CLOUD_PATHS.phoneTunnel) {
+    if (request.method !== "POST") return fail("not_found", "DAEX Cloud has no such route.", 404);
+    const body = await readJson(request);
+    if (typeof body?.phoneId !== "string" || !body.phoneId) return fail("bad_request", "The live phone ID is required.", 400);
+    const row = await env.DB.prepare("select phone_id, provider, provider_ref, device from cloud_phones where user_id = ? and state = 'live' order by created_at desc limit 1")
+      .bind(userId).first<Pick<PhoneRow, "phone_id" | "provider" | "provider_ref" | "device">>();
+    if (!row || row.phone_id !== body.phoneId) return fail("phone_not_running", "The cloud iPhone this command was using has stopped.", 409);
+    const lacks = cloudPhoneLacks(whereOfRow(row).provider, ["tunnel"]);
+    if (lacks.length) return fail("phone_lacks", `Your running DAEX Cloud iPhone can't ${abilityWords(lacks)}. Stop it (daex apple stop), then run the command again: a new one that can starts.`, 409);
+    // The brain waits for readiness directly. Its first tunnel may beat the ready webhook.
+    const access = await nomacTunnel(env, row.phone_id);
+    return access instanceof Response ? access : json(access);
   }
   const starting = path === CLOUD_PATHS.phone && request.method === "POST";
   // A start is use of the free plan: one free plan per computer and per GitHub account, as a computer's start

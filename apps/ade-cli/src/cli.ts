@@ -4103,6 +4103,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple expo-status --text              Metro servers this lane runs
     $ daex apple expo-stop --text                Stop this lane's Metro
     $ daex apple expo-skills --text              Expo's own agent skills into this project's .daex/skills/
+    $ daex expo preview --machine cloud         Expo Go and Fast Refresh on the DAEX Cloud iPhone
+    $ daex apple tunnel 3000 --machine cloud    Reach local port 3000 from the DAEX Cloud iPhone
 
   Recording:
     $ daex apple record-start --text             Start a manual recording
@@ -37685,6 +37687,8 @@ async function runServe(
     for (const unregister of unregisterBrainDiagnostics) unregister();
     keepAwakeService?.dispose();
     cloudKeepAwake?.dispose();
+    const { disposeCloudPhoneService } = await import("../../desktop/src/main/services/adeActions/registry");
+    disposeCloudPhoneService();
     cloudMemoryGuard?.dispose();
     releaseAccountPublisherAuthoritySubscription?.();
     releaseAccountPublisherAuthoritySubscription = null;
@@ -49075,21 +49079,24 @@ async function runCli(
   // Read before machine targeting, which knows no machine "cloud"; the
   // selected project (`--project-root`, an account project) applies as for
   // any command, so a build uploads that checkout.
-  const cloudVerbCommand = cloudIphone ? chosen.command.slice(1) : cloudMachineAppleCommand(chosen.command);
+  const cloudVerbCommand = cloudIphone || (chosen.options.machine?.trim().toLowerCase() === "cloud" && ["apple", "expo"].includes(chosen.command[0]?.toLowerCase() ?? ""))
+    ? chosen.command.slice(1)
+    : cloudMachineAppleCommand(chosen.command);
   if (cloudVerbCommand) {
     // `--project-root` after the verb, as the Mac's `ade apple` reads it: applied like the flag before `apple`.
     const { command: cloudCommand, roots } = takeCloudRootFlags(cloudVerbCommand);
     for (const [flag, value] of roots) GLOBAL_VALUE_FLAG_HANDLERS[flag](chosen.options, value);
     // Help first: `ade apple start --machine cloud --help` must not start (or stop) a phone.
     if (hasHelpFlag(cloudCommand)) {
-      const help = await runParsedCli(extractMachineTargeting({ ...chosen, command: ["apple", ...cloudCommand] }));
+      const help = await runParsedCli(extractMachineTargeting({ ...chosen, command: [chosen.command[0]!, ...cloudCommand] }));
       return { ...help, output: `${help.output}${await cloudIphoneHelpTail(chosen)}` };
     }
+    const deviceCommand = chosen.command[0]?.toLowerCase() === "expo" ? expoArgsAsApple(cloudCommand) : cloudCommand;
     // A cloud Mac runs its own simulator: `--machine cloud` would charge the cloud iPhone on top. A read or a stop still goes.
-    const refusal = cloudIphoneCommandRefusal(cloudCommand);
+    const refusal = cloudIphoneCommandRefusal(deviceCommand);
     if (refusal) throw new CliUsageError(refusal);
     await applyAccountProjectSelector(chosen.options);
-    return await withShellScopeFor(chosen.options, async () => await runCloudIphoneCommand(chosen, cloudCommand));
+    return await withShellScopeFor(chosen.options, async () => await runCloudIphoneCommand(chosen, deviceCommand));
   }
   // A `remote:<device>:<chat>` id (a cross-machine parent) goes to its device as `<chat> --machine <device>`.
   const parsed = routedFromForeignChatId(extractMachineTargeting(chosen));

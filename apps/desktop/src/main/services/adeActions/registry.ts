@@ -385,6 +385,7 @@ import { captureError, markReportedToSentry } from "../../../shared/sentry/captu
 import { CLOUD_ACCESS_REFUSED } from "../adeCloud/cloudProvider";
 import { CLOUD_MACHINE_KEY_METADATA } from "../../../shared/cloudMachineOfInstance";
 import { cloudAccessDepsFor, cloudAccessEnabled, cloudNoProviderSentence, cloudServerFor, cloudVaultFromStore, getCloudProvider, requireCloudProvider, type CloudAccessDeps } from "../adeCloud/cloudAccess";
+import { cloudAccessKey } from "../adeCloud/cloudAccessMemory";
 import type { CloudSavedChatList, CloudSavedChatPage } from "../../../shared/cloudSavedChats";
 import type { CloudSignInVaults } from "../adeCloud/cloudSignInStore";
 import { buildCloudSignInActions } from "../adeCloud/cloudSignInActions";
@@ -5338,6 +5339,15 @@ function cloudLaneLaunchHostFor(runtime: AccountDomainRuntime, machines: ReturnT
  * runtime of a brain is the same account and NoMac keeps one phone per account.
  */
 let cloudPhoneServiceSingleton: CloudPhoneService | null = null;
+
+export function disposeCloudPhoneService(): void {
+  cloudPhoneServiceSingleton?.dispose();
+  cloudPhoneServiceSingleton = null;
+}
+
+export async function stopCloudExpoForLane(laneId: string): Promise<void> {
+  await cloudPhoneServiceSingleton?.expoStop({ laneId });
+}
 /**
  * The project runtime each recent phone-calling chat belongs to: the phone is
  * the brain's, but each project has its own chats, so its start and stop
@@ -5367,8 +5377,17 @@ function rememberCloudPhoneChat(args: unknown, runtime: AccountDomainRuntime): v
 function cloudPhoneServiceFor(runtime: AccountDomainRuntime): CloudPhoneService {
   if (cloudPhoneServiceSingleton) return cloudPhoneServiceSingleton;
   const credentials = cloudAccessDeps(runtime);
+  const auth = runtime.accountAuthService;
   cloudPhoneServiceSingleton = createCloudPhoneService({
     provider: () => getCloudProvider(credentials),
+    watchAccount: auth ? (changed) => {
+      const offSignIn = auth.onSignedIn(() => {
+        const accountId = credentials.accountId();
+        changed(accountId ? cloudAccessKey(credentials.directoryBaseUrl(), accountId) : null);
+      });
+      const offSignOut = auth.onSignedOut?.(() => changed(null));
+      return () => { offSignIn(); offSignOut?.(); };
+    } : undefined,
     whyNoProvider: () => cloudNoProviderSentence(credentials),
     logger: runtime.logger,
     // Any provider's chat shows it; a terminal session (a CLI agent) is not a chat and is skipped.
@@ -5377,6 +5396,7 @@ function cloudPhoneServiceFor(runtime: AccountDomainRuntime): CloudPhoneService 
       (cloudPhoneChatRuntimes.get(chatSessionId) ?? runtime).agentChatService?.recordSystemNotice({ sessionId: chatSessionId, message });
     },
   });
+  process.once("exit", disposeCloudPhoneService);
   return cloudPhoneServiceSingleton;
 }
 
@@ -5541,6 +5561,11 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
     act: guarded(service.act),
     launch: guarded(service.launch),
     installApp: guarded(service.installApp),
+    tunnelStart: guarded(service.tunnelStart),
+    expoPreview: guarded((args: Parameters<CloudPhoneService["expoPreview"]>[0]) => service.expoPreview({
+      ...args,
+      laneId: args?.laneId ?? (typeof args?.root === "string" ? runtime.laneService?.getLaneIdForPath(args.root) : null),
+    })),
     control: guarded(service.control),
     logs: guarded(service.logs),
     runTests: guarded(service.runTests),

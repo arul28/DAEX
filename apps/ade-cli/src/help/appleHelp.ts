@@ -1411,6 +1411,17 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Flags:
     --lane, --lane-id <id> Lane to add the skill to.
 `,
+  tunnel: `${ADE_BANNER}
+  Cloud iPhone: reach a development server on this machine
+
+    $ daex apple tunnel 3000 --machine cloud
+    $ daex apple tunnel status --machine cloud
+    $ daex apple tunnel stop [port] --machine cloud
+
+  Use the returned loopback URL on the phone. Tunnel traffic leaves the
+  phone's two-minute idle timer in effect. A chat that chose ios@cloud can
+  omit --machine cloud.
+`,
   expo: `${ADE_BANNER}
   Expo: preview on the lane's simulator (also: daex expo preview)
 
@@ -1425,6 +1436,12 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Metro says it needs its own build, it compiles instead: expo prebuild, then
   xcodebuild into the lane's cache, then launch against the same Metro.
   No Expo account is needed for either route.
+
+  Use daex expo preview --machine cloud to run Expo Go with Fast Refresh on
+  the DAEX Cloud iPhone. Install dependencies first. If the app needs its
+  own iOS build, run daex apple launch --machine cloud --configuration Release.
+  Use daex expo status --machine cloud to see the preview and its tunnel.
+  Use daex expo stop --machine cloud to close Metro and the tunnel.
 
     $ daex apple expo --text                     The lane's Expo app (or its one app in apps/*)
     $ daex apple expo --path apps/mobile --text  A monorepo app

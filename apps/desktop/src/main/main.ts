@@ -5611,6 +5611,7 @@ app.whenReady().then(async () => {
         createProjectConfigService,
         createAutomationAdeActionLookup,
         getAdeActionDomainServices,
+        stopCloudExpoForLane,
         requestSessionAttentionForRuntime,
         createSyncService,
         openKvDb,
@@ -7470,13 +7471,13 @@ app.whenReady().then(async () => {
       // Lane-device cleanup and idle power-off for this project.
       backgroundMaintenance: true,
     });
-    // An archived or deleted lane lets go of its Apple device session here;
-    // the device itself goes in `releaseLaneAppleDevice`.
-    if (iosSimulatorService) {
-      laneTeardownDeps.iosSimulatorService = {
-        stopForLane: (laneId: string) => iosSimulatorService.stopForLane(laneId),
-      };
-    }
+    // An archived or deleted lane lets go of its local and cloud previews.
+    // The local device itself goes in `releaseLaneAppleDevice`.
+    laneTeardownDeps.iosSimulatorService = {
+      stopForLane: async (laneId) => {
+        await Promise.all([iosSimulatorService?.stopForLane(laneId), stopCloudExpoForLane(laneId)]);
+      },
+    };
     /**
      * Brain-side video forwarder for this embedded host.
      *

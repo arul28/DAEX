@@ -654,8 +654,8 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   // read can start a phone, which spends the account's credits, so all are writes.
   cloud_phone: {
     live: "all",
-    read: ["getStatus"],
-    write: ["stop", ...CLOUD_PHONE_SPEND_ACTIONS, ...CLOUD_PHONE_BUILD_ACTIONS, ...CLOUD_PHONE_USER_ONLY_ACTIONS],
+    read: ["getStatus", "tunnelStatus", "expoStatus"],
+    write: ["stop", "tunnelStop", "expoStop", ...CLOUD_PHONE_SPEND_ACTIONS, ...CLOUD_PHONE_BUILD_ACTIONS, ...CLOUD_PHONE_USER_ONLY_ACTIONS],
   },
   ios_simulator: {
     live: "all",

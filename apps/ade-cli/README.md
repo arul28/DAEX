@@ -572,7 +572,8 @@ The device and app commands have their own docs; `ade help <command>` lists ever
 | Commands | Doc |
 | --- | --- |
 | `ade ios-sim …`, `ade apple …` (simulators, live view, per-lane device, iPhone Duo, device log, semantic actions) | [Apple device](../../docs/features/apple-device/README.md) |
-| `ade expo …` (`init` an offline Expo starter, `preview` in Expo Go with Fast Refresh or as a compiled build, `status`, `stop`, `skills`); `ade apple scaffold --template expo\|swiftui` | [Apple device](../../docs/features/apple-device/README.md) |
+| `daex expo …` (`init` an offline Expo starter, `preview` in Expo Go with Fast Refresh or as a compiled build, `status`, `stop`, `skills`). Preview, status, and stop accept `--machine cloud`. `daex apple scaffold --template expo\|swiftui` scaffolds either starter. | [Apple device](../../docs/features/apple-device/README.md) |
+| `daex apple tunnel <port> --machine cloud`, `tunnel status`, `tunnel stop [port]` | [Cloud iPhone reverse tunnel](../../docs/features/apple-device/ade-cloud-iphone.md#reverse-tunnel-and-expo) |
 | `ade android …` (one emulator per lane, previews, instrumentation tests, SDK images) | [Android device](../../docs/features/android-device/README.md) |
 | `ade mac-desktop …`, `ade screen …` (the lane's own desktop) | [Mac desktop](../../docs/features/mac-desktop/README.md), [Windows desktop](../../docs/features/windows-desktop/README.md) |
 | `ade app-control …` | [App Control](../../docs/features/computer-use/app-control.md) |

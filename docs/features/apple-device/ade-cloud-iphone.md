@@ -447,6 +447,30 @@ tools pane (CloudIphonePanel)   CLI (daex apple …)   any provider's agent
   open, the computer doesn't answer and a phone is live; once the phone ended
   it stops, and with no live phone it looks once (on open, or on Try again).
 
+## Reverse tunnel and Expo
+
+`daex apple tunnel 3000 --machine cloud` returns the loopback URL to use on
+the phone when a local development server listens on port 3000. Status shows
+the current phone port, connection count, and reconnect state.
+`daex apple tunnel stop [port] --machine cloud` stops one or all local tunnels.
+Free and paid accounts can start a phone with the `tunnel` ability. If the
+live phone lacks it, stop that phone before trying again.
+
+The authenticated Worker route `POST /cloud/phone/tunnel` binds a short-lived
+relay credential to the requesting account's live phone ID. The brain
+forwards TCP on local loopback and gets a fresh scoped credential when the
+WebSocket reconnects. Tunnels close when the phone ends or the brain shuts
+down. The phone's idle timer still runs while only tunnel traffic is flowing.
+
+`daex expo preview --machine cloud` also follows `daex devices use ios@cloud`.
+It reuses the Expo Go install on the same phone and advertises the phone's
+loopback port to Metro through `EXPO_PACKAGER_PROXY_URL`. When the tunnel
+reconnects on a different phone port, rerun preview to reopen the app there.
+Projects that need custom native code are directed to
+`daex apple launch --machine cloud --configuration Release` on a supported
+plan. `daex expo stop --machine cloud` stops Metro and its tunnel. Stop the
+phone separately with `daex apple stop --machine cloud`.
+
 ## CLI
 
 ```bash

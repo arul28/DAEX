@@ -36,6 +36,7 @@ import type {
   CloudPhoneStart,
   CloudPhoneProviderChoice,
   CloudPhoneState,
+  CloudPhoneTunnelAccess,
   CloudPhoneView,
   CloudPlanCleanupPick,
   CloudPlanId,
@@ -265,6 +266,7 @@ export type CloudProvider = {
   /** The ADE Cloud iPhone (`/cloud/phone`): who may use it, the plan's minutes, the live phone. */
   /** `chat`: also what that chat's phones used this period (`CloudPhoneState.chatUse`, from a server that keeps it). */
   phoneState?(input?: { chat?: string }): Promise<CloudPhoneState>;
+  phoneTunnel?(phoneId: string, signal: AbortSignal): Promise<CloudPhoneTunnelAccess>;
   /** A chat's call drove this phone of the account (`POST /cloud/phone/chat`); a server from before answers 404. */
   phoneChat?(input: { phoneId: string; chatId: string }): Promise<void>;
   /** Starts the account's phone, or answers its live one, with a token for that phone only. */

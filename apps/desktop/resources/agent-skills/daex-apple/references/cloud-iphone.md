@@ -40,12 +40,31 @@ The rest depends on which kind of phone it is:
 | `orientation` | `control orientation landscape\|portrait` | no | yes |
 | `pinch` | `daex apple pinch 2 --label "Map"`, step `pinch @x,y 0.5` | no | yes |
 | `foldBook` (a Duo half open) | `daex apple fold book` | yes | no (closed and open only) |
+| `tunnel` | `daex apple tunnel <port>`, `daex expo preview` | yes | no |
 | Key chords and arrows | `daex apple key k --cmd`, `key left` | its own answer | yes |
 | `snapshot --full` | the whole tree | a file link | elements off the screen too, marked `offscreen` |
 | Builds | `launch` | on the phone itself (minutes count) | before the phone starts (a failed build costs no minutes) |
 
 `daex apple status --text` names these in words; it never names who runs the
 phone.
+
+## Tunnel to a local server
+
+Run `daex apple tunnel 3000 --machine cloud --text` to reach a development
+server listening on this machine's loopback. Use the returned
+`http://127.0.0.1:<phonePort>` inside the phone. The phone port can differ
+from the local port. `daex apple tunnel status --machine cloud` lists the
+tunnels on this machine. Use `daex apple tunnel stop 3000 --machine cloud`
+for one or omit the port for all.
+
+With no phone running, the tunnel starts a capable phone on Free or paid plans.
+If a running phone lacks the ability, use `daex apple stop --machine cloud`
+and rerun the command. The tunnel reconnects while the phone is running.
+Check the status for the current port after a reconnect. HTTP and WebSockets
+both pass through, and both leave the two-minute idle timer in effect.
+
+`daex expo preview --machine cloud` sets up this tunnel for Metro and opens
+Expo Go. See **daex-expo** for setup and cleanup.
 
 ## Routing: which phone you get
 

@@ -30,6 +30,7 @@ import {
   type CloudPhoneProviderChoice,
   type CloudPhoneStart,
   type CloudPhoneState,
+  type CloudPhoneTunnelAccess,
   type CloudPhoneView,
   type CloudReferralSummary,
   readCloudSponsoredPick,
@@ -727,6 +728,10 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
 
     async phoneState(input?: { chat?: string }): Promise<CloudPhoneState> {
       return await request("GET", input?.chat ? `${CLOUD_PATHS.phone}?chat=${encodeURIComponent(input.chat)}` : CLOUD_PATHS.phone) as CloudPhoneState;
+    },
+
+    async phoneTunnel(phoneId, signal): Promise<CloudPhoneTunnelAccess> {
+      return await request("POST", CLOUD_PATHS.phoneTunnel, { body: { phoneId }, signal }) as CloudPhoneTunnelAccess;
     },
 
     async phoneChat(input: { phoneId: string; chatId: string }): Promise<void> {

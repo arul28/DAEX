@@ -43,6 +43,8 @@ export const CLOUD_PHONE_SPEND_ACTIONS = [
   "record",
   "runTests",
   "perf",
+  "tunnelStart",
+  "expoPreview",
 ] as const;
 
 /**
@@ -55,7 +57,7 @@ export const CLOUD_PHONE_SPEND_ACTIONS = [
 export const CLOUD_PHONE_BUILD_ACTIONS = ["build", "release", "buildLog"] as const;
 
 /** What an agent may call on a cloud iPhone; `getStatus().capabilities` reports it. */
-export const CLOUD_PHONE_AGENT_ACTIONS = ["getStatus", "stop", ...CLOUD_PHONE_SPEND_ACTIONS, ...CLOUD_PHONE_BUILD_ACTIONS] as const;
+export const CLOUD_PHONE_AGENT_ACTIONS = ["getStatus", "stop", "tunnelStatus", "tunnelStop", "expoStatus", "expoStop", ...CLOUD_PHONE_SPEND_ACTIONS, ...CLOUD_PHONE_BUILD_ACTIONS] as const;
 
 /**
  * A view link drives the phone from a window, and `keepAlive` is the pane's
@@ -113,6 +115,7 @@ export const CLOUD_PHONE_CALL_TIMEOUT_MS = 7 * 60_000;
 
 /** The action that needs an ability, where one does (`runTests`: `tests`). */
 export function cloudPhoneActionAbility(action: string): CloudPhoneAbility | undefined {
+  if (action === "tunnelStart" || action === "expoPreview") return "tunnel";
   return action === "runTests" ? "tests" : action === "perf" ? "perf" : undefined;
 }
 

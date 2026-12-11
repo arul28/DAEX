@@ -66,7 +66,8 @@ function readArgs(tokens: string[], valueFlags: ReadonlySet<string>, root: () =>
     const eq = token.indexOf("=");
     if (eq > 0) {
       setFlag(flags, token.slice(0, eq), token.slice(eq + 1));
-    } else if (valueFlags.has(token) && index + 1 < head.length) {
+    } else if (valueFlags.has(token) && index + 1 < head.length
+      && (!(token === "--path" || token === "--app-dir") || !head[index + 1]!.startsWith("--"))) {
       setFlag(flags, token, head[index + 1]!);
       index += 1;
     } else {
@@ -84,6 +85,7 @@ const VALUE_FLAGS = [
   "--label", "--id", "--find", "--out", "--caption", "--path", "--project", "--scheme", "--target", "--configuration",
   "--bundle-id", "--app", "--grep", "--since", "--wait-for", "--timeout-ms", "--hold-ms", "--duration-ms", "--device",
   "--only", "--env", "--value", "--url", "--needs", "--seconds", "--xcode", "--build-number", "--team",
+  "--port", "--app-dir", "--local-host", "--lane",
 ] as const;
 type ValueFlag = (typeof VALUE_FLAGS)[number];
 const VALUE_FLAG_SET: ReadonlySet<string> = new Set(VALUE_FLAGS);
@@ -139,6 +141,72 @@ const MODELS_WORDS = `${CLOUD_PHONE_DEVICES.join(", ")} (iPhone 17 Pro, its Pro 
 /** `start`'s own flags; a Mac's (`--device-type`, `--runtime`, `--udid`, …) are refused by name, never dropped. */
 const START_FLAGS = new Set(["--device", "--needs"]);
 const DIRECTIONS = new Set(["up", "down", "left", "right"]);
+
+const TUNNEL_IDLE_NOTE = "Tunnel traffic leaves the phone's 2-minute idle timer in effect. Use the phone's controls while you preview.";
+
+function portNumber(value: string): number {
+  const port = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new CliUsageError("Use a local port from 1 to 65535.");
+  }
+  return port;
+}
+
+function tunnelCall(args: Args): Call {
+  const [verb, target, ...rest] = args.words;
+  const localHost = flag(args, "--local-host");
+  if (rest.length || args.afterDashes.length || [...args.flags.keys()].some((flag) => flag !== "--local-host")
+    || (args.flags.has("--local-host") && !localHost)) {
+    throw new CliUsageError("Use daex apple tunnel <port>, tunnel status, or tunnel stop [port] with --machine cloud.");
+  }
+  if (verb === "status" && !target && !localHost) {
+    return {
+      action: "tunnelStatus", args: {}, label: "cloud iPhone tunnels", timeoutMs: 20_000,
+      format: (value) => {
+        const tunnels = Array.isArray(value.tunnels) ? value.tunnels.filter(isRecord) : [];
+        return tunnels.length
+          ? `${tunnels.map((info) => `Local port ${info.localPort} · ${info.state}${info.phonePort ? ` · http://127.0.0.1:${info.phonePort}` : ""} · ${info.connections} connections`).join("\n")}\n${TUNNEL_IDLE_NOTE}\n`
+          : "No cloud iPhone tunnels on this machine.\n";
+      },
+    };
+  }
+  if (verb === "stop" && !localHost) {
+    return {
+      action: "tunnelStop", args: target ? { localPort: portNumber(target) } : {}, label: "stop cloud iPhone tunnels", timeoutMs: 20_000,
+      format: (value) => Array.isArray(value.stopped) && value.stopped.length ? `Stopped tunnels for local ports ${value.stopped.join(", ")}.\n` : "No matching cloud iPhone tunnels.\n",
+    };
+  }
+  if (!verb || target) throw new CliUsageError("Use daex apple tunnel <port> --machine cloud.");
+  return {
+    action: "tunnelStart", args: { localPort: portNumber(verb), ...(localHost ? { localHost } : {}) },
+    label: "open a cloud iPhone tunnel", timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS,
+    format: (value) => `Use ${value.url} from the cloud iPhone to reach local port ${value.localPort}.\n${TUNNEL_IDLE_NOTE}\n`,
+  };
+}
+
+function expoPreviewCall(args: Args): Call {
+  const expoGo = args.flags.has("--expo-go");
+  const build = args.flags.has("--build") || args.flags.has("--dev-build");
+  if (expoGo && build) throw new CliUsageError("Choose one of --expo-go and --build.");
+  if (args.flags.has("--install")) throw new CliUsageError("Install the project's dependencies first, then run daex expo preview --machine cloud.");
+  const port = flag(args, "--port");
+  if (args.flags.has("--port") && !port) throw new CliUsageError("--port needs a local port.");
+  for (const option of ["--path", "--app-dir"] as const) {
+    if (args.flags.has(option) && !flag(args, option)) throw new CliUsageError(`${option} needs an app folder.`);
+  }
+  return {
+    action: "expoPreview",
+    args: {
+      root: args.root(),
+      path: flag(args, "--path") ?? flag(args, "--app-dir") ?? args.words[0] ?? null,
+      laneId: flag(args, "--lane") ?? process.env.ADE_LANE_ID?.trim() ?? null,
+      mode: expoGo ? "expo-go" : build ? "build" : "auto",
+      ...(port ? { port: portNumber(port) } : {}),
+    },
+    label: "preview Expo on the cloud iPhone", timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS,
+    format: (value) => `Expo Go opened ${value.openedUrl} on the cloud iPhone. Fast Refresh is on.${value.installSkippedSameBuild ? " Expo Go was already installed." : ""}\n${TUNNEL_IDLE_NOTE}\n`,
+  };
+}
 
 /** An app already on the phone, started with its launch arguments (after `--`, one token each) and `--env` values. */
 function relaunchCall(args: Args, label: string): Call {
@@ -214,6 +282,22 @@ function testsCall(args: Args): Call {
 
 /** Each `ade apple` verb the cloud iPhone answers, as one `cloud_phone` call. The refusal lists these keys. */
 const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
+  tunnel: tunnelCall,
+  expo: expoPreviewCall,
+  "expo-preview": expoPreviewCall,
+  "expo-status": (args) => ({
+    action: "expoStatus", args: { root: args.root(), laneId: flag(args, "--lane") ?? process.env.ADE_LANE_ID?.trim() ?? null }, timeoutMs: 20_000, label: "cloud Expo previews",
+    format: (value) => {
+      const servers = Array.isArray(value.servers) ? value.servers.filter(isRecord) : [];
+      return servers.length
+        ? `${servers.map((server) => `Metro on local port ${server.port} · ${server.state}${server.phonePort ? ` · exp://127.0.0.1:${server.phonePort}` : ""}${server.needsPreview ? " · rerun daex expo preview after the phone port changed" : ""}`).join("\n")}\n${TUNNEL_IDLE_NOTE}\n`
+        : "No cloud Expo previews here.\n";
+    },
+  }),
+  "expo-stop": (args) => ({
+    action: "expoStop", args: { root: args.root(), laneId: flag(args, "--lane") ?? process.env.ADE_LANE_ID?.trim() ?? null, all: args.flags.has("--all") }, timeoutMs: 30_000, label: "stop cloud Expo preview",
+    format: (value) => Array.isArray(value.stopped) && value.stopped.length ? "Stopped Metro and the cloud iPhone tunnel.\n" : "No matching cloud Expo previews.\n",
+  }),
   status: () => ({ action: "getStatus", args: {}, timeoutMs: 20_000, label: "cloud iPhone status" }),
   start: (args) => {
     const foreign = [...args.flags.keys()].filter((name) => !START_FLAGS.has(name));
@@ -717,7 +801,7 @@ export async function cloudIphoneHelpTail(parsed: ParsedCli): Promise<string> {
  */
 export function cloudMachineAppleCommand(command: readonly string[]): string[] | null {
   const primary = (command[0] ?? "").toLowerCase();
-  if ((CLI_COMMAND_ALIASES[primary] ?? primary) !== "apple") return null;
+  if (primary !== "expo" && (CLI_COMMAND_ALIASES[primary] ?? primary) !== "apple") return null;
   const end = command.indexOf("--");
   const head = end >= 0 ? command.slice(1, end) : command.slice(1);
   const tail = end >= 0 ? command.slice(end) : [];

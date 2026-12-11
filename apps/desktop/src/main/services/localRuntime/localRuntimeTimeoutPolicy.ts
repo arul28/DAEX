@@ -442,6 +442,8 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   ["cloud_phone.logs", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.record", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.perf", CLOUD_PHONE_CALL_TIMEOUT_MS],
+  ["cloud_phone.tunnelStart", CLOUD_PHONE_CALL_TIMEOUT_MS],
+  ["cloud_phone.expoPreview", CLOUD_PHONE_BUILD_TIMEOUT_MS],
   // Builds into the lane's DerivedData like a launch, then installs.
   ["ios_simulator.installApp", IOS_SIMULATOR_LAUNCH_TIMEOUT_MS],
   // See IOS_SIMULATOR_PREVIEW_TIMEOUT_MS.

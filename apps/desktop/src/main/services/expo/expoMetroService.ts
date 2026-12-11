@@ -17,7 +17,7 @@ import { resolveExpoNodeRuntime, type ExpoNodeRuntime } from "./expoNodeRuntime"
  *     closed instead (`--non-interactive` is not a `start` flag).
  *   - No `--tunnel` (it now needs `expo login`). A caller with its own tunnel
  *     passes `packagerProxyUrl`, which becomes `EXPO_PACKAGER_PROXY_URL`; Expo
- *     then hands out `exps://<that host>` URLs.
+ *     then advertises that host and port in its URLs.
  *   - What to open comes from `GET /_expo/open?platform=ios`, never from
  *     scraping the CLI's output. Its `availableRuntimes` says whether Expo Go
  *     can run the app (`expo`) or it needs its own dev build (`custom`).
@@ -50,6 +50,8 @@ export type StartExpoMetroInput = {
   platform?: ExpoOpenPlatform;
   /** How long to wait for the server to answer. Default 120 s. */
   readyTimeoutMs?: number;
+  /** Cancel this start without leaving its child process running. */
+  signal?: AbortSignal;
   onLog?: (line: string, stream: "stdout" | "stderr") => void;
 };
 
@@ -153,18 +155,28 @@ function parseOpenInfo(value: unknown): ExpoOpenInfo | null {
   };
 }
 
-/** One `GET /_expo/open` against a running server; null until it answers 200 with JSON. */
+/** Read the runtime served by Metro. SDKs with no `/_expo/open` use the older Expo Go redirect. */
 export async function readExpoOpenInfo(port: number, platform: ExpoOpenPlatform = "ios", fetchImpl: typeof fetch = fetch): Promise<ExpoOpenInfo | null> {
   try {
-    const response = await fetchImpl(`http://127.0.0.1:${port}/_expo/open?platform=${platform}`, {
+    const origin = `http://127.0.0.1:${port}`;
+    const signal = AbortSignal.timeout(OPEN_REQUEST_TIMEOUT_MS);
+    const response = await fetchImpl(`${origin}/_expo/open?platform=${platform}`, {
       headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(OPEN_REQUEST_TIMEOUT_MS),
+      signal,
     });
-    if (response.status !== 200) {
-      await response.body?.cancel().catch(() => undefined);
-      return null;
-    }
-    return parseOpenInfo(await response.json());
+    if (response.status === 200) return parseOpenInfo(await response.json());
+    await response.body?.cancel().catch(() => undefined);
+    if (response.status !== 404) return null;
+    const link = await fetchImpl(`${origin}/_expo/link?choice=expo-go`, {
+      headers: { "expo-platform": platform },
+      redirect: "manual",
+      signal,
+    });
+    const url = URL.parse(link.headers.get("location") ?? "");
+    await link.body?.cancel().catch(() => undefined);
+    return link.status === 307 && url?.protocol === "exp:"
+      ? parseOpenInfo({ url: url.href, runtime: "expo", availableRuntimes: ["expo"] })
+      : null;
   } catch {
     return null;
   }
@@ -200,11 +212,10 @@ function waitForExit(child: ChildProcess, ms: number): Promise<boolean> {
 }
 
 /** Signals the CLI and everything it started (Metro workers, watchers): its process group on POSIX, `taskkill /T` on Windows. */
-function signalTree(child: ChildProcess, signal: NodeJS.Signals): void {
+function signalTree(child: ChildProcess, signal: NodeJS.Signals): Promise<boolean> | undefined {
   if (child.exitCode !== null || child.signalCode !== null) return;
   if (process.platform === "win32" || typeof child.pid !== "number") {
-    void terminateProcessTreeAsync(child, signal);
-    return;
+    return terminateProcessTreeAsync(child, signal);
   }
   try {
     process.kill(-child.pid, signal);
@@ -228,13 +239,15 @@ function killGroupLeftovers(child: ChildProcess): void {
 }
 
 async function stopChild(child: ChildProcess): Promise<void> {
-  signalTree(child, "SIGTERM");
+  await signalTree(child, "SIGTERM");
   if (await waitForExit(child, STOP_GRACE_MS)) {
     killGroupLeftovers(child);
     return;
   }
-  signalTree(child, "SIGKILL");
-  await waitForExit(child, STOP_GRACE_MS);
+  await signalTree(child, "SIGKILL");
+  if (!(await waitForExit(child, STOP_GRACE_MS))) {
+    throw new ExpoMetroError("Metro did not stop in time.", "timeout");
+  }
 }
 
 type Running = { server: ExpoMetroServer; child: ChildProcess };
@@ -251,7 +264,7 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
 
   // A DAEX process that exits must not leave Metro holding its port.
   const killAllOnExit = () => {
-    for (const child of children) signalTree(child, "SIGKILL");
+    for (const child of children) void signalTree(child, "SIGKILL");
   };
   process.once("exit", killAllOnExit);
 
@@ -278,6 +291,7 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
     }
     const platform = input.platform ?? "ios";
     const packagerProxyUrl = input.packagerProxyUrl?.trim() || null;
+    input.signal?.throwIfAborted();
 
     const child = spawn(node.nodePath, [cliScript, "start", "--port", String(port)], {
       cwd: projectDir,
@@ -324,7 +338,7 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
 
     const deadline = Date.now() + (input.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS);
     let open: ExpoOpenInfo | null = null;
-    while (!open) {
+    while (!open && !input.signal?.aborted) {
       if (state.exit) {
         killGroupLeftovers(child);
         const { code, signal } = state.exit;
@@ -340,6 +354,10 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
       }
       open = await readExpoOpenInfo(port, platform, fetchImpl);
       if (!open) await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
+    }
+    if (!open || input.signal?.aborted) {
+      await stopChild(child);
+      throw input.signal?.reason;
     }
 
     const server: ExpoMetroServer = {
@@ -389,8 +407,8 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
   async function stopNow(key: string): Promise<void> {
     const entry = running.get(key);
     if (!entry) return;
-    running.delete(key);
     await stopChild(entry.child);
+    if (running.get(key) === entry) running.delete(key);
   }
 
   function stop(key: string): Promise<void> {
@@ -405,6 +423,7 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
   function start(input: StartExpoMetroInput): Promise<ExpoMetroServer & { reused: boolean }> {
     const key = input.key ?? path.resolve(input.projectDir);
     return serialized(key, async () => {
+      input.signal?.throwIfAborted();
       const existing = running.get(key);
       if (existing) {
         const sameTarget =
@@ -413,6 +432,7 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
           (input.port === undefined || input.port === existing.server.port);
         if (sameTarget && existing.child.exitCode === null && existing.child.signalCode === null) {
           const open = await readExpoOpenInfo(existing.server.port, input.platform ?? "ios", fetchImpl);
+          input.signal?.throwIfAborted();
           if (open) return { ...existing.server, open, reused: true };
         }
         await stopNow(key);

@@ -11,7 +11,7 @@
 
 import { CLOUD_PHONE_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
 import type { CloudEnv } from "./store";
-import { withoutPhoneProviderNames } from "./contract";
+import { withoutPhoneProviderNames, type CloudPhoneTunnelAccess } from "./contract";
 import { fail } from "./http";
 import { cachedHmacSha256Key } from "./seal";
 import { reportCloudFailure } from "./store";
@@ -82,6 +82,25 @@ export function errorOf(answer: NomacAnswer): { code: string; message: string } 
     code: typeof error?.code === "string" ? error.code : `http_${answer.status}`,
     message: typeof error?.message === "string" ? error.message : "The phone service did not answer.",
   };
+}
+
+export async function nomacTunnel(env: CloudEnv, phoneId: string): Promise<CloudPhoneTunnelAccess | Response> {
+  const path = `/api/v1/simulator/sessions/${encodeURIComponent(phoneId)}/tunnel`;
+  const answer = await nomac(env, "POST", path, {}).catch((): NomacAnswer => ({ status: 504, body: null }));
+  if (answer.status === 404 || answer.status === 410) {
+    return fail("phone_not_running", "The cloud iPhone this command was using has stopped.", 409);
+  }
+  const { url, protocol = "nomac.tunnel", token } = answer.body ?? {};
+  const endpoint = typeof url === "string" ? URL.parse(url) : null;
+  const key = env.NOMAC_API_KEY?.trim();
+  const validProtocolWord = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9._-]+$/.test(value);
+  if (answer.status < 200 || answer.status >= 300 || !endpoint || endpoint.protocol !== "wss:" || endpoint.username || endpoint.password
+    || !validProtocolWord(protocol) || !validProtocolWord(token) || !key
+    || [endpoint.href, protocol, token].some((value) => value.includes(key))) {
+    reportCloudFailure("cloud.phone_tunnel_unavailable", { status: answer.status }, "cloud-phone");
+    return fail("phone_tunnel_unavailable", "The cloud iPhone tunnel isn't answering right now. Try again.", 502);
+  }
+  return { url: endpoint.href, protocol, token };
 }
 
 /**
