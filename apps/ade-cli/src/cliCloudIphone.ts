@@ -66,7 +66,8 @@ function readArgs(tokens: string[], valueFlags: ReadonlySet<string>, root: () =>
     const eq = token.indexOf("=");
     if (eq > 0) {
       setFlag(flags, token.slice(0, eq), token.slice(eq + 1));
-    } else if (valueFlags.has(token) && index + 1 < head.length) {
+    } else if (valueFlags.has(token) && index + 1 < head.length
+      && (!(token === "--path" || token === "--app-dir") || !head[index + 1]!.startsWith("--"))) {
       setFlag(flags, token, head[index + 1]!);
       index += 1;
     } else {
@@ -191,8 +192,7 @@ function expoPreviewCall(args: Args): Call {
   const port = flag(args, "--port");
   if (args.flags.has("--port") && !port) throw new CliUsageError("--port needs a local port.");
   for (const option of ["--path", "--app-dir"] as const) {
-    const folder = flag(args, option);
-    if (args.flags.has(option) && (!folder || folder.startsWith("--"))) throw new CliUsageError(`${option} needs an app folder.`);
+    if (args.flags.has(option) && !flag(args, option)) throw new CliUsageError(`${option} needs an app folder.`);
   }
   return {
     action: "expoPreview",

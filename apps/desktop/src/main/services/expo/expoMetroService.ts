@@ -212,11 +212,10 @@ function waitForExit(child: ChildProcess, ms: number): Promise<boolean> {
 }
 
 /** Signals the CLI and everything it started (Metro workers, watchers): its process group on POSIX, `taskkill /T` on Windows. */
-function signalTree(child: ChildProcess, signal: NodeJS.Signals): void {
+function signalTree(child: ChildProcess, signal: NodeJS.Signals): Promise<boolean> | undefined {
   if (child.exitCode !== null || child.signalCode !== null) return;
   if (process.platform === "win32" || typeof child.pid !== "number") {
-    void terminateProcessTreeAsync(child, signal);
-    return;
+    return terminateProcessTreeAsync(child, signal);
   }
   try {
     process.kill(-child.pid, signal);
@@ -240,13 +239,15 @@ function killGroupLeftovers(child: ChildProcess): void {
 }
 
 async function stopChild(child: ChildProcess): Promise<void> {
-  signalTree(child, "SIGTERM");
+  await signalTree(child, "SIGTERM");
   if (await waitForExit(child, STOP_GRACE_MS)) {
     killGroupLeftovers(child);
     return;
   }
-  signalTree(child, "SIGKILL");
-  await waitForExit(child, STOP_GRACE_MS);
+  await signalTree(child, "SIGKILL");
+  if (!(await waitForExit(child, STOP_GRACE_MS))) {
+    throw new ExpoMetroError("Metro did not stop in time.", "timeout");
+  }
 }
 
 type Running = { server: ExpoMetroServer; child: ChildProcess };
@@ -263,7 +264,7 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
 
   // A DAEX process that exits must not leave Metro holding its port.
   const killAllOnExit = () => {
-    for (const child of children) signalTree(child, "SIGKILL");
+    for (const child of children) void signalTree(child, "SIGKILL");
   };
   process.once("exit", killAllOnExit);
 
@@ -406,8 +407,8 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
   async function stopNow(key: string): Promise<void> {
     const entry = running.get(key);
     if (!entry) return;
-    running.delete(key);
     await stopChild(entry.child);
+    if (running.get(key) === entry) running.delete(key);
   }
 
   function stop(key: string): Promise<void> {
@@ -431,6 +432,7 @@ export function createExpoMetroService(deps: { logger?: Logger; resolveNode?: ()
           (input.port === undefined || input.port === existing.server.port);
         if (sameTarget && existing.child.exitCode === null && existing.child.signalCode === null) {
           const open = await readExpoOpenInfo(existing.server.port, input.platform ?? "ios", fetchImpl);
+          input.signal?.throwIfAborted();
           if (open) return { ...existing.server, open, reused: true };
         }
         await stopNow(key);

@@ -385,6 +385,7 @@ import { captureError, markReportedToSentry } from "../../../shared/sentry/captu
 import { CLOUD_ACCESS_REFUSED } from "../adeCloud/cloudProvider";
 import { CLOUD_MACHINE_KEY_METADATA } from "../../../shared/cloudMachineOfInstance";
 import { cloudAccessDepsFor, cloudAccessEnabled, cloudNoProviderSentence, cloudServerFor, cloudVaultFromStore, getCloudProvider, requireCloudProvider, type CloudAccessDeps } from "../adeCloud/cloudAccess";
+import { cloudAccessKey } from "../adeCloud/cloudAccessMemory";
 import type { CloudSavedChatList, CloudSavedChatPage } from "../../../shared/cloudSavedChats";
 import type { CloudSignInVaults } from "../adeCloud/cloudSignInStore";
 import { buildCloudSignInActions } from "../adeCloud/cloudSignInActions";
@@ -5380,7 +5381,10 @@ function cloudPhoneServiceFor(runtime: AccountDomainRuntime): CloudPhoneService 
   cloudPhoneServiceSingleton = createCloudPhoneService({
     provider: () => getCloudProvider(credentials),
     watchAccount: auth ? (changed) => {
-      const offSignIn = auth.onSignedIn(() => changed(auth.getStatus().userId));
+      const offSignIn = auth.onSignedIn(() => {
+        const accountId = credentials.accountId();
+        changed(accountId ? cloudAccessKey(credentials.directoryBaseUrl(), accountId) : null);
+      });
       const offSignOut = auth.onSignedOut?.(() => changed(null));
       return () => { offSignIn(); offSignOut?.(); };
     } : undefined,

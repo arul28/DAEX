@@ -120,13 +120,13 @@ it("routes tunnel and Expo calls to the cloud phone via --machine cloud and the 
   const brain = await startBrain();
   const root = fs.realpathSync(dir);
   const run = (words: string[]) => runCli(["--socket", brain.socketPath, "--project-root", root, ...words, "--json"]);
-  await expect(run(["expo", "preview", "--machine", "cloud", "--path"])).rejects.toThrow();
+  await expect(run(["expo", "preview", "--machine", "cloud", "--path", "--expo-go"])).rejects.toThrow();
   expect((await run(["apple", "tunnel", "8081", "--machine", "cloud"])).exitCode).toBe(0);
   expect((await run(["apple", "tunnel", "status", "--machine=cloud"])).exitCode).toBe(0);
   expect((await run(["apple", "tunnel", "stop", "8081", "--machine", "cloud"])).exitCode).toBe(0);
   expect((await run(["expo", "preview", "--machine", "cloud", "--path", "apps/mobile", "--port", "8082"])).exitCode).toBe(0);
   expect((await run(["devices", "use", "ios@cloud"])).exitCode).toBe(0);
-  expect((await run(["expo", "preview", "--path", "apps/mobile"])).exitCode).toBe(0);
+  expect((await run(["expo", "preview", "--path=--mobile"])).exitCode).toBe(0);
   expect((await run(["expo", "status"])).exitCode).toBe(0);
   expect((await run(["expo", "stop"])).exitCode).toBe(0);
   expect(brain.deviceCalls).toEqual([
@@ -134,7 +134,7 @@ it("routes tunnel and Expo calls to the cloud phone via --machine cloud and the 
     { action: "tunnelStatus", args: expect.any(Object) },
     { action: "tunnelStop", args: expect.objectContaining({ localPort: 8081 }) },
     { action: "expoPreview", args: expect.objectContaining({ root, path: "apps/mobile", port: 8082 }) },
-    { action: "expoPreview", args: expect.objectContaining({ root, path: "apps/mobile" }) },
+    { action: "expoPreview", args: expect.objectContaining({ root, path: "--mobile" }) },
     { action: "expoStatus", args: expect.objectContaining({ root }) },
     { action: "expoStop", args: expect.objectContaining({ root }) },
   ]);

@@ -70,6 +70,7 @@ async function startPreview(
     : `exp://127.0.0.1:${phonePort}`;
   const launched = await entry.tunnel.launch(app, openedUrl, phonePort);
   check();
+  if (!metro.get(entry.key)) throw new CloudPhoneError("Metro stopped before Expo Go finished opening. Run daex expo preview again.", "expo_metro_stopped");
   return {
     route: "expo-go" as const,
     projectDir: appDir,
@@ -87,6 +88,7 @@ async function startPreview(
 export function createCloudExpoPreview(logger: Logger) {
   const metro = createExpoMetroService({ logger });
   const previews = new Map<string, Preview>();
+  const closing = new Map<Preview, Promise<void>>();
   // A stop may land while auto-detection or local port selection is still pending.
   const pending = new Set<{ root: string; laneId: string | null }>();
   let disposed = false;
@@ -95,12 +97,14 @@ export function createCloudExpoPreview(logger: Logger) {
     (!scope?.laneId || entry.laneId === scope.laneId) && (!scope?.root || pathKey(scope.root) === pathKey(entry.root));
 
   function close(entry: Preview): Promise<void> {
-    if (previews.get(entry.key) !== entry) return Promise.resolve();
+    if (previews.get(entry.key) !== entry) return closing.get(entry) ?? Promise.resolve();
     previews.delete(entry.key);
+    const stopped = metro.stop(entry.key).finally(() => closing.delete(entry));
+    closing.set(entry, stopped);
     // Delete first because stopping the tunnel calls close again.
     entry.abort.abort(previewStopped());
     entry.tunnel.stop();
-    return metro.stop(entry.key);
+    return stopped;
   }
 
   function describe(entry: Preview, server?: ExpoMetroServer | null) {
@@ -175,7 +179,6 @@ export function createCloudExpoPreview(logger: Logger) {
       try {
         const result = await running;
         const started = metro.get(key);
-        if (!started) throw new CloudPhoneError("Metro stopped before Expo Go finished opening. Run daex expo preview again.", "expo_metro_stopped");
         logger.info("expo.preview_ready", {
           route: result.route,
           target: "cloud",
@@ -183,7 +186,7 @@ export function createCloudExpoPreview(logger: Logger) {
           installSkippedSameBuild: result.installSkippedSameBuild,
           sdkMajor: result.sdkMajor,
         });
-        if (started !== previous) {
+        if (started && started !== previous) {
           void started.exited.then(() => {
             if (!active.ready && !metro.get(key)) return close(active);
           }).catch(() => logger.warn("expo.cloud_metro_stop_failed"));
@@ -207,7 +210,8 @@ export function createCloudExpoPreview(logger: Logger) {
     }
     const entries = [...previews.values()].filter((entry) => matching(entry, wanted));
     const stopped = entries.map((entry) => describe(entry, metro.get(entry.key)));
-    await Promise.all(entries.map(close));
+    const stopping = [...closing].filter(([entry]) => matching(entry, wanted)).map(([, cleanup]) => cleanup);
+    await Promise.all([...stopping, ...entries.map(close)]);
     return { stopped };
   }
 
