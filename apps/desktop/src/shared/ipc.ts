@@ -173,6 +173,7 @@ export const IPC = {
   analyticsGetEligibleSurvey: "ade.analytics.getEligibleSurvey",
   analyticsSurveyEvent: "ade.analytics.surveyEvent",
   analyticsGetReplayConfig: "ade.analytics.getReplayConfig",
+  analyticsSetReplaySessionId: "ade.analytics.setReplaySessionId",
   projectOpenRepo: "ade.project.openRepo",
   projectChooseDirectory: "ade.project.chooseDirectory",
   projectBrowseDirectories: "ade.project.browseDirectories",

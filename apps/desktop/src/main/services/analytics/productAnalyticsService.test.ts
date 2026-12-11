@@ -753,6 +753,54 @@ describe("productAnalyticsService", () => {
     expect(harness.service.getStatus().acceptedToday).toBe(2);
     fs.rmSync(harness.root, { recursive: true, force: true });
   });
+
+  it("attaches active PostHog replay $session_id to desktop events and explicit web captures, omitting and clearing on opt-out or sign-out", () => {
+    const harness = makeHarness();
+    const replayId = "0193c4f1-7a8b-7000-8000-000000000001";
+    const webReplayId = "0193c4f1-7a8b-7000-8000-000000000002";
+    const propsAt = (index: number) => (harness.messages[index]?.properties ?? {}) as Record<string, unknown>;
+
+    // Without replay active, $session_id is omitted.
+    harness.service.capture({ event: "ade_screen_viewed", surface: "desktop", properties: { screen: "lanes" } });
+    expect(propsAt(0)).not.toHaveProperty("$session_id");
+
+    // With desktop replay active, desktop events and $identify carry $session_id; non-desktop surfaces do not inherit it.
+    harness.service.setReplaySessionId(replayId);
+    harness.service.capture({ event: "ade_screen_viewed", surface: "desktop", properties: { screen: "work" } });
+    harness.service.capture({ event: "ade_screen_viewed", surface: "cli", properties: { screen: "help" } });
+    harness.service.capture({
+      event: "ade_screen_viewed",
+      surface: "web",
+      properties: { screen: "prs" },
+      replaySessionId: webReplayId,
+    });
+    harness.service.identifyAccount("user_clerk_replay");
+    expect(propsAt(1).$session_id).toBe(replayId);
+    expect(propsAt(2)).not.toHaveProperty("$session_id");
+    expect(propsAt(3).$session_id).toBe(webReplayId);
+    expect(harness.messages[4]?.event).toBe("$identify");
+    expect(propsAt(4).$session_id).toBe(replayId);
+
+    // Sign-out clears active replay session id so subsequent events omit it.
+    harness.service.resetAccountIdentity();
+    harness.service.capture({ event: "ade_screen_viewed", surface: "desktop", properties: { screen: "settings" } });
+    expect(propsAt(5)).not.toHaveProperty("$session_id");
+
+    // Opt-out clears active replay session id and rejects setting while disabled.
+    harness.service.setReplaySessionId(replayId);
+    harness.service.setEnabled(false);
+    harness.service.setReplaySessionId(replayId);
+    harness.service.setEnabled(true);
+    harness.service.capture({ event: "ade_screen_viewed", surface: "desktop", properties: { screen: "hub" } });
+    expect(propsAt(6)).not.toHaveProperty("$session_id");
+
+    // Empty / invalid replay session ids are ignored.
+    harness.service.setReplaySessionId("");
+    harness.service.capture({ event: "ade_screen_viewed", surface: "desktop", properties: { screen: "files" } });
+    expect(propsAt(7)).not.toHaveProperty("$session_id");
+
+    fs.rmSync(harness.root, { recursive: true, force: true });
+  });
 });
 
 function analyticsLogger() {
