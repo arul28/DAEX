@@ -1327,8 +1327,8 @@ async function startPhone(
         return fail("phone_credits_out", "Your remaining DAEX Cloud credits aren't enough to run another concurrent cloud iPhone right now.", 402, { minutes: minutesOf(context.usage) });
       }
       minutes = Math.min(CLOUD_PHONE_MAX_MINUTES, dividedAllowed);
-      // Record non-default slots durably before calling the provider so account deletion can always forget the label even if this start response is lost.
-      if (slot !== CLOUD_PHONE_DEFAULT_SLOT) {
+      // Record non-default NoMac-eligible slots durably before calling the provider so account deletion can always forget the label even if this start response is lost.
+      if (slot !== CLOUD_PHONE_DEFAULT_SLOT && route.order.includes("nomac")) {
         await env.DB.prepare("insert or ignore into cloud_phone_slots (user_id, slot, created_at) values (?, ?, ?)")
           .bind(userId, slot, now).run();
       }

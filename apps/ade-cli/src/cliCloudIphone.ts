@@ -185,9 +185,11 @@ function portNumber(value: string): number {
 function tunnelCall(args: Args): Call {
   const [verb, target, ...rest] = args.words;
   const localHost = flag(args, "--local-host");
-  if (rest.length || args.afterDashes.length || [...args.flags.keys()].some((flag) => flag !== "--local-host" && flag !== "--slot")
-    || (args.flags.has("--local-host") && !localHost)) {
-    throw new CliUsageError("Use daex apple tunnel <port>, tunnel status, or tunnel stop [port] with --machine cloud.");
+  const allFlag = args.flags.has("--all");
+  if (rest.length || args.afterDashes.length || [...args.flags.keys()].some((flag) => flag !== "--local-host" && flag !== "--slot" && flag !== "--all")
+    || (args.flags.has("--local-host") && !localHost)
+    || (allFlag && verb !== "stop")) {
+    throw new CliUsageError("Use daex apple tunnel <port>, tunnel status, or tunnel stop [port] [--all] with --machine cloud.");
   }
   if (verb === "status" && !target && !localHost) {
     return {
