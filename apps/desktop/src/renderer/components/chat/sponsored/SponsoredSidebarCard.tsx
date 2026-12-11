@@ -270,21 +270,15 @@ function SponsoredSidebarCardLive({
   // A holding that took the place from the chat's own card ends at its deadline, whichever card it shows by then, and
   // that card shows again. Once this card no longer holds the place (a main-pane card took it, the window was hidden),
   // the holding is over and its card goes too: shown again later it would hold the place with no deadline, keeping
-  // the chat's own card away.
-  const tookPlaceRef = useRef(false);
+  // the chat's own card away. The deadline is set only once the hold succeeded and `holds` reads the live place, so a
+  // deadline seen without the place means the place was lost, even before this card was ever drawn holding it.
   useEffect(() => {
-    if (takeoverUntil == null) {
-      tookPlaceRef.current = false;
-      return;
-    }
+    if (takeoverUntil == null) return;
     if (!holds) {
-      if (!tookPlaceRef.current) return;
-      tookPlaceRef.current = false;
       setTakeoverUntil(null);
       setCard(null);
       return;
     }
-    tookPlaceRef.current = true;
     const timer = window.setTimeout(() => {
       setTakeoverUntil(null);
       setCard(null);
