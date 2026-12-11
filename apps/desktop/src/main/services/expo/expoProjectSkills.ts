@@ -7,6 +7,7 @@ import { writeFileAtomicAsync } from "../state/durableFile";
 import type { Logger } from "../logging/logger";
 import { defaultExpoGoCacheDir } from "./expoGoCache";
 import { readJsonOrNull } from "./expoProjectDetect";
+import pinnedSkillRepos from "../skills/pinnedSkillRepos.json";
 
 /**
  * Expo's own agent skills (github.com/expo/skills, MIT), in an Expo
@@ -22,28 +23,14 @@ import { readJsonOrNull } from "./expoProjectDetect";
  * folder the project already had under the same name is left alone.
  */
 
-const EXPO_SKILLS_REPOSITORY = "https://github.com/expo/skills";
-/** Bump to take newer skills; every project updates on its next sync. */
-export const EXPO_SKILLS_COMMIT = "6ec5639dbb9c75b2e5ee89ff7f0b2c1c0bae9f1f";
+const EXPO_SKILLS_PIN = pinnedSkillRepos["expo-skills"];
+const EXPO_SKILLS_REPOSITORY = EXPO_SKILLS_PIN.repository;
+/** Bump in `skills/pinnedSkillRepos.json` to take newer skills; every project updates on its next sync. */
+export const EXPO_SKILLS_COMMIT = EXPO_SKILLS_PIN.commit;
 /** The "Framework (open source)" group of the repository's `skills.sh.json`. */
-const EXPO_FRAMEWORK_SKILLS = [
-  "expo-overview",
-  "expo-project-structure",
-  "expo-router",
-  "expo-animation",
-  "expo-native-ui",
-  "expo-design-system",
-  "expo-ui",
-  "expo-data-fetching",
-  "expo-dom",
-  "expo-web-to-native",
-  "expo-module",
-  "expo-brownfield",
-  "expo-dev-client",
-  "expo-examples",
-  "expo-app-clip",
-  "expo-upgrade",
-] as const;
+const EXPO_FRAMEWORK_SKILLS: readonly string[] = EXPO_SKILLS_PIN.skills;
+const EXPO_SKILLS_PATH_SEGMENTS = EXPO_SKILLS_PIN.skillsPath.split("/").filter(Boolean);
+const EXPO_SKILLS_LICENSE_SEGMENTS = EXPO_SKILLS_PIN.licensePath.split("/").filter(Boolean);
 
 const MANIFEST_NAME = ".daex-expo-skills.json";
 const EXCLUDE_MARKER = "# DAEX: Expo agent skills (daex expo skills)";
@@ -98,15 +85,15 @@ async function ensureCachedSkills(cacheDir: string): Promise<string> {
   try {
     await fs.promises.mkdir(repo, { recursive: true });
     await git(["init", "--quiet"], repo);
-    await git(["sparse-checkout", "set", "--no-cone", "/plugins/expo/skills/", "/LICENSE"], repo);
+    await git(["sparse-checkout", "set", "--no-cone", `/${EXPO_SKILLS_PIN.skillsPath}/`, `/${EXPO_SKILLS_PIN.licensePath}`], repo);
     await git(["fetch", "--quiet", "--depth", "1", "--filter=blob:none", EXPO_SKILLS_REPOSITORY, EXPO_SKILLS_COMMIT], repo);
     await git(["-c", "advice.detachedHead=false", "checkout", "--quiet", "FETCH_HEAD"], repo);
     for (const name of EXPO_FRAMEWORK_SKILLS) {
-      const from = path.join(repo, "plugins", "expo", "skills", name);
+      const from = path.join(repo, ...EXPO_SKILLS_PATH_SEGMENTS, name);
       if (!fs.existsSync(path.join(from, "SKILL.md"))) continue;
       await fs.promises.cp(from, path.join(out, name), { recursive: true });
       // MIT: the notice travels with each copy.
-      await fs.promises.copyFile(path.join(repo, "LICENSE"), path.join(out, name, "LICENSE"));
+      await fs.promises.copyFile(path.join(repo, ...EXPO_SKILLS_LICENSE_SEGMENTS), path.join(out, name, "LICENSE"));
     }
     await fs.promises.writeFile(path.join(out, COMPLETE_SENTINEL), "");
     try {

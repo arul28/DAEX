@@ -131,7 +131,7 @@ Over DAEX MCP: the `daex` tool takes exactly `--machine cloud` (and `--size`) on
 | agents may pick up to a size | Pick an allowed size, or ask the person. |
 | DAEX has no chat to ask you in | See the terminal rule in section 2. |
 | the person said no, or nobody answered | Stop. Don't ask again in a loop. |
-| credits are used up, and the iPhone uses one a minute | Tell the person, with the reset day. A paid plan can turn on extra credits in Settings › DAEX Cloud; the free plan picks a plan. |
+| credits are used up (Cloud iPhone) | Tell the person, with the reset day (`daex cloud status --text`). A paid plan can turn on extra credits in Settings › DAEX Cloud; the free plan picks a plan. |
 | already holds a lane, or belongs to the archived lane | Start a new lane on DAEX Cloud, or the person restores that lane. |
 | a launch step failed | Run it again with the same `--launch-id`. |
 | Agents don't make DAEX Cloud computers | Start a lane on DAEX Cloud with the size the work needs (section 2). A computer with no lane is the person's to make, in Settings › DAEX Cloud. |
@@ -181,12 +181,16 @@ Without it, the account has none: don't offer it. With it,
 `daex devices use ios@cloud`, then `daex apple …` (daex-apple).
 On a DAEX Cloud Mac it is no choice: that Mac runs the simulator itself (`daex apple` as it is).
 
-- It spends the account's credits while it runs, building included
-  (`credits.iphonePerMinute` a minute; `iphone.creditsUsed` this period). They
-  come back on `iphone.resetsAt`. When the credits run out the phone stops,
-  unless extra credits are on (paid plans). Free never charges a card.
-- It stops after 5 minutes with no input and after 2 hours. `daex apple stop`
-  when done.
+- Free plan includes Cloud iPhone Kind A (including `tunnel` for `daex expo
+  preview --machine cloud` with Expo Go + Fast Refresh); paid plans also unlock
+  Kind B abilities (see **daex-apple**).
+- It spends the account's credits while it runs, building included — read live
+  rates and usage from `daex cloud status --text` (`credits.iphonePerMinute`,
+  `iphone.creditsUsed`, `iphone.resetsAt`) and remaining minutes / idle stop
+  timers from `daex apple status --text`. When the credits run out the phone
+  stops, unless extra credits are on (paid plans). Free never charges a card.
+- It stops automatically after its idle timeout and at the session cap (see
+  `daex apple status --text`). Always run `daex apple stop` when done.
 
 ## 7. Recommendations (DAEX Cloud Free)
 

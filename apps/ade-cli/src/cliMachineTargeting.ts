@@ -86,7 +86,21 @@ import {
    ────────────────────────────────────────────────────────────────────────── */
 
 /** `ade apple` verbs that build the app: with --machine and no --lane they sync the work copy first. */
-const APPLE_BUILD_VERBS: ReadonlySet<string> = new Set(["launch", "open", "install", "install-app", "test", "tests", "expo", "expo-preview"]);
+const APPLE_BUILD_VERBS: ReadonlySet<string> = new Set([
+  "launch",
+  "open",
+  "install",
+  "install-app",
+  "test",
+  "tests",
+  "build",
+  "release",
+  "expo",
+  "expo-preview",
+  "expo-skills",
+  "scaffold",
+  "starter",
+]);
 
 /**
  * `ade android` verbs that can build the app: with --machine and no --lane
@@ -127,6 +141,10 @@ const MACHINE_TARGETABLE_PRIMARIES: ReadonlySet<string> = new Set([
   // list|copy` (that machine's copy of this project); see below.
   "providers",
   "secrets",
+  // App Store Connect CLI (`daex asc … --machine <name>`) and deeplink minting
+  // (`daex link … --machine <name>`): single-machine targets only.
+  "asc",
+  "link",
 ]);
 
 /**
@@ -186,7 +204,7 @@ const OWN_MACHINE_FLAG_PRIMARIES: ReadonlySet<string> = new Set(["machines", "he
  */
 const MACHINE_CLONE_PRIMARIES: ReadonlySet<string> = new Set(["chat", "shell", "apple", "android", "files"]);
 /** Where `--project` means "the project on that machine" (apple uses it for an Xcode project). */
-const MACHINE_PROJECT_ALIAS_PRIMARIES: ReadonlySet<string> = new Set(["chat", "lanes", "lane"]);
+const MACHINE_PROJECT_ALIAS_PRIMARIES: ReadonlySet<string> = new Set(["chat", "lanes", "lane", "link"]);
 /** Flags whose value is free text that may itself look like a flag. */
 export const FREE_TEXT_VALUE_FLAGS: ReadonlySet<string> = new Set(["--text", "--prompt", "--message", "--note", "--title", "--reason"]);
 
@@ -299,7 +317,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       }
       throw new CliUsageError(
         `${BRAND.CLI} ${typed} runs on this machine only; --machine and --all-machines don't apply to it. `
-        + "Commands that run on another machine: chat, lanes, shell, terminal, projects, usage, drafts, apple, android, screen (mac-desktop, windows-desktop), app-control, files push|pull, providers status, secrets list|copy.",
+        + "Commands that run on another machine: chat, lanes, shell, terminal, projects, usage, drafts, apple, expo, android, asc, link, screen (mac-desktop, windows-desktop), app-control, files push|pull, providers status, secrets list|copy.",
       );
     }
     return parsed;
@@ -424,6 +442,25 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     throw new CliUsageError("--project picks the project on another machine; add --machine <name>, or use --project-root here.");
   }
   if (machine && allMachines) throw new CliUsageError("Use --machine <name> or --all-machines, not both.");
+  if (primary === "link" && allMachines) {
+    throw new CliUsageError(`${BRAND.CLI} link mints a link for one machine: use --machine <name>.`);
+  }
+  if (primary === "asc" && allMachines) {
+    throw new CliUsageError(`${BRAND.CLI} asc runs on one machine: use --machine <name>.`);
+  }
+  if (primary === "link" && machine && (isCloudLaneMachineSelector(machine) || machine.includes(","))) {
+    throw new CliUsageError(`${BRAND.CLI} link mints a link for one machine: use --machine <name>.`);
+  }
+  if (primary === "asc" && machine) {
+    if (isCloudLaneMachineSelector(machine)) {
+      throw new CliUsageError(
+        `${BRAND.CLI} asc runs on one of your machines, not --machine cloud. For cloud TestFlight builds, use ${BRAND.CLI} apple release --machine cloud.`,
+      );
+    }
+    if (machine.includes(",")) {
+      throw new CliUsageError(`${BRAND.CLI} asc runs on one machine: use --machine <name>.`);
+    }
+  }
   if (machineClone && !machine) throw new CliUsageError("--clone sets the repository up on another machine; add --machine <name>.");
   if (machineNoWake && !machine) throw new CliUsageError("--no-wake keeps a sleeping cloud computer asleep for a --machine command; add --machine <name>.");
   const usesWorkCopy = workCopyVerb && !commandFlags.has("--lane") && !commandFlags.has("--lane-id");

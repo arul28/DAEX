@@ -18669,6 +18669,9 @@ function buildIosSimulatorPlan(
   // every other subcommand the claim args are consumed once here so the lane
   // is available to the shared root defaults below without double-reading the
   // flags out of `args`.
+  const hasExplicitLaneFlag = args.some(
+    (token) => token === "--lane" || token === "--lane-id" || token.startsWith("--lane=") || token.startsWith("--lane-id="),
+  );
   const claimArgs: ToolClaimArgs = sub === "claim" ? {} : readToolClaimArgs(args);
   const laneId = asString(claimArgs.laneId);
   // `--no-record` on any input verb (tap, type, swipe, tap-element, …): this
@@ -18794,8 +18797,87 @@ function buildIosSimulatorPlan(
   }
   if (sub === "expo-skills") {
     // Expo's own agent skills (expo/skills, MIT) into this project's .daex/skills/.
-    const appPath = readValue(args, ["--path", "--app-dir"]);
-    return iosAction("Expo agent skills", "expoSkillsSync", { ...rootArgs(), ...(appPath ? { path: appPath } : {}) });
+    // Accepts a positional folder path (matching `daex expo init <dir>`) as well as
+    // `--path`/`--app-dir`/`--dir`, and respects `--project-root`, `--lane`, or caller `cwd`
+    // cleanly in `--no-code` shells instead of silently falling back to a synthetic lane root.
+    const explicitRoot = readValue(args, ["--project-root", "--root"]) ?? globalProjectRoot;
+    const appPath = readValue(args, ["--path", "--app-dir", "--dir"]) ?? firstPositional(args);
+    const workspaceFromEnv = process.env.ADE_WORKSPACE_ROOT?.trim() || null;
+    const resolvedWorkspaceFromEnv = workspaceFromEnv ? path.resolve(workspaceFromEnv) : null;
+    const normalizeRelPath = (value: string): string => (path.isAbsolute(value) ? value : value.split(path.sep).join("/"));
+    const relativeInside = (candidate: string, root: string): string | null => {
+      const rel = path.relative(root, candidate);
+      if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
+      return rel.split(path.sep).join("/") || ".";
+    };
+    const realOrResolved = (target: string): string => {
+      const resolved = path.resolve(target);
+      try {
+        return fs.realpathSync(resolved);
+      } catch {
+        return resolved;
+      }
+    };
+    if (explicitRoot) {
+      const resolvedRoot = resolveCliPathArg(explicitRoot);
+      return iosAction("Expo agent skills", "expoSkillsSync", {
+        projectRoot: resolvedRoot,
+        ...(laneId ? { laneId } : {}),
+        ...(appPath ? { path: normalizeRelPath(appPath) } : {}),
+      });
+    }
+    // An explicit `--lane <id>` owns the root; never override it with a local cwd-resolved projectRoot.
+    if (hasExplicitLaneFlag && laneId) {
+      return iosAction("Expo agent skills", "expoSkillsSync", {
+        laneId,
+        ...(appPath ? { path: normalizeRelPath(appPath) } : {}),
+      });
+    }
+    const roots = rootArgs();
+    const serviceRoot = typeof roots.projectRoot === "string"
+      ? roots.projectRoot
+      : resolvedWorkspaceFromEnv;
+    if (appPath) {
+      const absoluteTarget = path.resolve(appPath);
+      const rel = serviceRoot
+        ? relativeInside(realOrResolved(absoluteTarget), realOrResolved(serviceRoot))
+        : null;
+      if (rel !== null) {
+        return iosAction("Expo agent skills", "expoSkillsSync", { ...roots, path: rel });
+      }
+      // Outside the current workspace (e.g. a `--no-code` shell or standalone folder):
+      // if the target sits inside a git monorepo, keep the git repo root as `projectRoot`
+      // and pass the nested app as `path`; otherwise the target folder itself is the root.
+      const findNearestGitRoot = (startDir: string): string | null => {
+        let cursor = path.resolve(startDir);
+        while (true) {
+          if (fs.existsSync(path.join(cursor, ".git"))) return cursor;
+          const parent = path.dirname(cursor);
+          if (parent === cursor) return null;
+          cursor = parent;
+        }
+      };
+      const gitRoot = findNearestGitRoot(absoluteTarget);
+      const nestedRel = gitRoot ? relativeInside(realOrResolved(absoluteTarget), realOrResolved(gitRoot)) : null;
+      if (gitRoot && nestedRel && nestedRel !== ".") {
+        return iosAction("Expo agent skills", "expoSkillsSync", {
+          projectRoot: gitRoot,
+          path: nestedRel,
+          ...(laneId ? { laneId } : {}),
+        });
+      }
+      return iosAction("Expo agent skills", "expoSkillsSync", {
+        projectRoot: absoluteTarget,
+        ...(laneId ? { laneId } : {}),
+      });
+    }
+    const cwd = path.resolve(process.cwd());
+    const cwdOutsideWorkspace = resolvedWorkspaceFromEnv !== null
+      && relativeInside(realOrResolved(cwd), realOrResolved(resolvedWorkspaceFromEnv)) === null;
+    if (cwdOutsideWorkspace && !hasExplicitLaneFlag) {
+      return iosAction("Expo agent skills", "expoSkillsSync", { projectRoot: cwd });
+    }
+    return iosAction("Expo agent skills", "expoSkillsSync", { ...roots });
   }
   if (sub === "scaffold" || sub === "starter") {
     // `daex apple scaffold --template expo|swiftui <dir> [--name "My App"]`:
@@ -47748,6 +47830,18 @@ async function connectForLink(
     { ...options, headless: false, requireSocket: true },
     { autoRegisterProject: false },
   );
+  // With `--machine`, `createMachineRemoteConnection` already scopes every
+  // `ade/actions/call` to the target project on that machine (`machines.call`),
+  // so matching local paths against the remote machine's `projects.list` would
+  // both waste a round trip and fail across differing paths/OSes.
+  if (options.machine?.trim()) {
+    const call = (name: string, args: JsonObject = {}) =>
+      connection.request("ade/actions/call", {
+        name,
+        arguments: args,
+      });
+    return { connection, call };
+  }
   // Both socket kinds can serve several projects; a legacy one without a
   // project list answers for its single project with no id.
   const listed = await connection.request("projects.list", {}).catch(() => null);
@@ -49729,6 +49823,31 @@ async function runParsedCli(
       };
     }
     if (plan.kind === "asc") {
+      const remoteMachine = parsed.options.machine?.trim() || null;
+      if (remoteMachine) {
+        const ascArgv = [BRAND.CLI, "asc", ...plan.rest];
+        const shellPlan = buildShellPlan(
+          ["start", "--wait", "--", ...ascArgv],
+          true,
+          { machine: remoteMachine, project: parsed.options.machineProject?.trim() || null },
+        );
+        if (shellPlan.kind !== "execute") {
+          throw new CliExecutionError(`Could not build remote shell plan for ${BRAND.CLI} asc.`, { machine: remoteMachine });
+        }
+        const remoteOptions: GlobalOptions = {
+          ...parsed.options,
+          text: true,
+          json: false,
+          machineWorkCopy: {
+            sync: null,
+            argv: ascArgv,
+            scratch: true,
+          },
+        };
+        const result = await executePlan(shellPlan, remoteOptions);
+        const exitCode = shellPlan.exitCodeFromResult ? shellPlan.exitCodeFromResult(result) : 0;
+        return { output: "", exitCode };
+      }
       const { runAscCli } = await import("./cliAsc");
       return await runAscCli(plan.rest);
     }
