@@ -3512,6 +3512,16 @@ export function createAutoUpdateService({
         checkFailure: null,
       });
       if (fastLayer.revertRunningLayer) {
+        if (!userInitiated && outcome.components.includes("desktop")) {
+          const critical = await findBlockingCriticalSafety();
+          if (critical) {
+            logger.warn("autoUpdate.fast_layer_revert_deferred", {
+              reason: outcome.reason,
+              outcome: critical,
+            });
+            return true;
+          }
+        }
         try {
           await fastLayer.revertRunningLayer({
             components: outcome.components,

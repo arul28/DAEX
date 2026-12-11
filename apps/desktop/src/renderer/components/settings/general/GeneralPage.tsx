@@ -262,6 +262,8 @@ function AdeCard({ info, onOpenAdvanced }: { info: AppInfo | null; onOpenAdvance
   }, [fastLayerReady]);
 
   const fastLayerPill = fastLayerReady ? fastLayerPillState(snapshot, fastLayerImpact) : null;
+  const fastLayerImpactPending = fastLayerReady && snapshot.updateKind === "layer_fast" && fastLayerImpact === null;
+  const resumeChatsOnApply = fastLayerImpact?.continueAfterRestart !== false;
 
   const check = useCallback(() => {
     setChecking(true);
@@ -273,15 +275,14 @@ function AdeCard({ info, onOpenAdvanced }: { info: AppInfo | null; onOpenAdvance
     });
   }, [snapshot]);
   const applyFastLayer = useCallback((force: boolean) => {
-    if (!fastLayerPill || (fastLayerPill.waiting && !force)) return;
+    if (!fastLayerPill || fastLayerImpactPending || (fastLayerPill.waiting && !force)) return;
     setRestartRequested(true);
-    const resumeChats = fastLayerImpact?.continueAfterRestart !== false;
-    void window.ade.updateQuitAndInstall({ resumeChats })
+    void window.ade.updateQuitAndInstall({ resumeChats: resumeChatsOnApply })
       .then((started) => {
         if (!started) setRestartRequested(false);
       })
       .catch(() => setRestartRequested(false));
-  }, [fastLayerImpact, fastLayerPill]);
+  }, [fastLayerImpactPending, fastLayerPill, resumeChatsOnApply]);
 
   let state: React.ReactNode;
   if (isDev) state = "Dev build — updates are off";
@@ -340,9 +341,9 @@ function AdeCard({ info, onOpenAdvanced }: { info: AppInfo | null; onOpenAdvance
                 <button
                   type="button"
                   className="ade-gen-hero-btn"
-                  data-tone={fastLayerPill.waiting ? undefined : "primary"}
-                  disabled={restartRequested || fastLayerPill.waiting}
-                  title={fastLayerPill.title}
+                  data-tone={fastLayerPill.waiting || fastLayerImpactPending ? undefined : "primary"}
+                  disabled={restartRequested || fastLayerPill.waiting || fastLayerImpactPending}
+                  title={fastLayerImpactPending ? "Checking running work…" : fastLayerPill.title}
                   onClick={() => applyFastLayer(false)}
                 >
                   {restartRequested ? <CircleNotch size={13} className="animate-spin" /> : <ArrowClockwise size={13} weight="bold" />}
@@ -352,7 +353,9 @@ function AdeCard({ info, onOpenAdvanced }: { info: AppInfo | null; onOpenAdvance
                   <button
                     type="button"
                     className="ade-gen-hero-btn"
-                    title="Apply now. Running chats and terminals restart, and chats continue afterwards."
+                    title={resumeChatsOnApply
+                      ? "Apply now. Running chats and terminals restart, and chats continue afterwards."
+                      : "Apply now. Running chats and terminals restart."}
                     onClick={() => applyFastLayer(true)}
                   >
                     Apply anyway
