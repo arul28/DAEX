@@ -239,7 +239,9 @@ function SponsoredSidebarCardLive({
   // the place from the open chat's own reply or timed card once that was on screen a while; once held, it only ever
   // yields, so a chat card that takes the place back is never fought for (its renewal was already counted).
   const heldKeyRef = useRef<string | null>(null);
-  const [tookOverKey, setTookOverKey] = useState<string | null>(null);
+  // When the place this card took from the chat's own card goes back: one deadline per holding, kept across a card
+  // the next ask brings while it still holds (that card is no new takeover), cleared once it no longer holds.
+  const [takeoverUntil, setTakeoverUntil] = useState<number | null>(null);
   const [replaceTick, setReplaceTick] = useState(0);
   useEffect(() => {
     if (!showing || !card) {
@@ -253,7 +255,7 @@ function SponsoredSidebarCardLive({
     if (holdSponsoredPlace(slotId, hold)) {
       if (fresh) {
         heldKeyRef.current = card.key;
-        if (replacing) setTookOverKey(card.key);
+        if (replacing) setTakeoverUntil(Date.now() + SIDEBAR_TAKEOVER_SHOW_MS);
       }
       return;
     }
@@ -264,17 +266,21 @@ function SponsoredSidebarCardLive({
     return () => window.clearTimeout(timer);
   }, [showing, card, slotId, holder, replaceTick]);
   useEffect(() => () => releaseSponsoredPlace(slotId), [slotId]);
-  // A card that took the place from the chat's own card ends after a while, and that card shows again.
-  useEffect(() => {
-    if (tookOverKey == null) return;
-    const timer = window.setTimeout(() => {
-      setTookOverKey(null);
-      setCard((current) => (current?.key === tookOverKey ? null : current));
-    }, SIDEBAR_TAKEOVER_SHOW_MS);
-    return () => window.clearTimeout(timer);
-  }, [tookOverKey]);
-
   const holds = holder === slotId;
+  // A holding that took the place from the chat's own card ends at its deadline, whichever card it shows by then, and
+  // that card shows again. Once this card no longer holds the place, the holding (and its deadline) is over.
+  useEffect(() => {
+    if (takeoverUntil == null) return;
+    if (!holds) {
+      setTakeoverUntil(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setTakeoverUntil(null);
+      setCard(null);
+    }, Math.max(0, takeoverUntil - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [takeoverUntil, holds]);
   const cardRef = useRef<HTMLElement | null>(null);
   const open = useSponsoredView(cardRef, card?.ad ?? null, holds && showing);
 
