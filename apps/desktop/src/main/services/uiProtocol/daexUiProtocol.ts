@@ -45,6 +45,8 @@ export type DaexVerifiedAssetReader =
  */
 export interface DaexBootGlobal {
   getVerifiedReader?: (layerName: string) => DaexVerifiedAssetReader | null | undefined;
+  /** Renderer reader, swapped at runtime by a renderer-only fast layer update. */
+  getRendererReader?: () => DaexVerifiedAssetReader | null | undefined;
   markHealthy?: () => void;
 }
 
@@ -402,9 +404,12 @@ export function createDaexUiProtocolHandler(
     const rangeHeader = request.headers.get("Range");
 
     // 1. Prefer verified in-memory layer reader when installed by the boot shim.
+    const bootGlobal = options.getVerifiedReader ? null : getDaexBootGlobal();
     const verifiedReader = options.getVerifiedReader
       ? options.getVerifiedReader()
-      : getDaexBootGlobal()?.getVerifiedReader?.("desktop");
+      : bootGlobal?.getRendererReader
+        ? bootGlobal.getRendererReader()
+        : bootGlobal?.getVerifiedReader?.("desktop");
 
     if (verifiedReader) {
       try {

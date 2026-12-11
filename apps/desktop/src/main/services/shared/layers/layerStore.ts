@@ -602,6 +602,12 @@ export type LayerStore = {
   stage: (input: StageLayerInput) => StageLayerResult;
   activate: (layerId: string, options: { keySet: LayerPublicKeySet | null | undefined; runtimeEnv: LayerRuntimeEnv }) => ActivateLayerResult;
   markHealthy: (layerId: string, seq: number, minSeq?: number) => LayerState;
+  /**
+   * Puts back `current` + `previousGood` captured before an `activate` that a
+   * multi-component apply has to undo (another component failed to activate).
+   * Floors, strikes and quarantine are left as they are.
+   */
+  restoreActivation: (previous: { current: string | null; previousGood: readonly string[] }) => LayerState;
   recordStrike: (
     layerId: string,
     reason: string,
@@ -1104,6 +1110,17 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     });
   });
 
+  const restoreActivation = (previous: { current: string | null; previousGood: readonly string[] }): LayerState => withStateLock(() => {
+    const { state, safetyLimitsLost } = readStateWithStatus();
+    if (safetyLimitsLost) return state;
+    const current = previous.current && !state.quarantined[previous.current] ? previous.current : null;
+    return writeState({
+      ...state,
+      current,
+      previousGood: previous.previousGood.filter((id) => id !== current && !state.quarantined[id]).slice(0, MAX_PREVIOUS_GOOD),
+    });
+  });
+
   const quarantine = (
     layerId: string,
     reason: string,
@@ -1536,6 +1553,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     stage,
     activate,
     markHealthy,
+    restoreActivation,
     recordStrike,
     quarantine,
     recordNativeCrashSignature,

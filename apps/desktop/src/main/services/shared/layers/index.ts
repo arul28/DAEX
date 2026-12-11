@@ -6,3 +6,7 @@ export * from "./bootShim";
 export * from "./execStub";
 export * from "./activeLayers";
 export * from "./workerFork";
+export * from "./shellCompatFile";
+export * from "./zstdPatch";
+export * from "./layerApplier";
+export * from "./layerRuntimeConfig";

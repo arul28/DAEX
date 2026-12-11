@@ -16,6 +16,11 @@ import { showToast } from "./toast/toastStore";
 import { Dialog } from "../ui/dialog";
 import { openWhatsNewAfterUpdate } from "../announcements/whatsNewEvents";
 import { BRAND } from "../../../shared/brand";
+import type { UpdateInstallImpact } from "../../../shared/types";
+import { fastLayerPillState, isFastLayerUpdate } from "./fastLayerPill";
+
+/** How often the ready fast-layer pill re-reads what is running (visible windows only). */
+const FAST_LAYER_IMPACT_REFRESH_MS = 15_000;
 
 // Main pushes a runtime status on every connect, reconnect and skew change,
 // and the skew is set only on those paths, so the push is what keeps this
@@ -278,6 +283,47 @@ export function AutoUpdateControl() {
     if (!started) setInstallRequested(false);
   }, [snapshot]);
 
+  // Gear 2: while a fast layer is ready, read what is running so the pill can
+  // say why it waits (running chats, terminals, unsaved files, dictation).
+  const fastLayerReady = snapshot.status === "ready" && isFastLayerUpdate(snapshot);
+  const [fastLayerImpact, setFastLayerImpact] = useState<UpdateInstallImpact | null>(null);
+  useEffect(() => {
+    if (!fastLayerReady) {
+      setFastLayerImpact(null);
+      return undefined;
+    }
+    let cancelled = false;
+    const refresh = () => {
+      if (document.visibilityState !== "visible") return;
+      void window.ade.updateGetInstallImpact()
+        .then((impact) => {
+          if (!cancelled) setFastLayerImpact(impact);
+        })
+        .catch(() => undefined);
+    };
+    refresh();
+    const timer = window.setInterval(refresh, FAST_LAYER_IMPACT_REFRESH_MS);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [fastLayerReady]);
+  const fastLayerPill = fastLayerReady ? fastLayerPillState(snapshot, fastLayerImpact) : null;
+
+  const handleApplyFastLayer = useCallback((force: boolean) => {
+    if (!fastLayerPill || (fastLayerPill.waiting && !force)) return;
+    setInstallRequested(true);
+    // Chats that were running continue after the relaunch when that setting is on.
+    const resumeChats = fastLayerImpact?.continueAfterRestart !== false;
+    void window.ade.updateQuitAndInstall({ resumeChats })
+      .then((started) => {
+        if (!started) setInstallRequested(false);
+      })
+      .catch(() => setInstallRequested(false));
+  }, [fastLayerPill, fastLayerImpact]);
+
   const handleSkewUpdateCheck = useCallback(() => {
     setSnapshot((current) => current.status === "idle"
       ? { ...current, status: "checking", error: null, errorDetails: null }
@@ -366,6 +412,7 @@ export function AutoUpdateControl() {
 
   function indicatorTitle(): string {
     if (snapshot.installMode === "manual" && effectiveStatus === "ready") return `${versionLabel(snapshot.version)} is available to download`;
+    if (fastLayerPill && effectiveStatus === "ready") return fastLayerPill.title;
     switch (effectiveStatus) {
       case "checking":
         return "Checking for updates";
@@ -427,21 +474,26 @@ export function AutoUpdateControl() {
       ) : null}
 
       {shouldShowIndicator ? (
+        <span className="inline-flex shrink-0 items-center gap-1">
         <button
           type="button"
           className={cn(
             "ade-shell-control shrink-0 inline-flex items-center gap-1.5 rounded-md px-2.5 py-1",
             "text-[11px] font-medium transition-colors duration-150",
-            isReadyOrInstalling
-              ? "animate-pulse ade-rests-when-idle border border-fuchsia-200/70 bg-fuchsia-500/30 text-white shadow-[0_0_20px_rgba(217,70,239,0.38)] hover:bg-fuchsia-400/40 [animation-duration:2.8s]"
-              : "border border-border/60 bg-card/90 text-muted-fg",
+            fastLayerPill?.waiting && effectiveStatus === "ready"
+              ? "border border-border/60 bg-card/90 text-muted-fg opacity-70 cursor-default"
+              : isReadyOrInstalling
+                ? "animate-pulse ade-rests-when-idle border border-fuchsia-200/70 bg-fuchsia-500/30 text-white shadow-[0_0_20px_rgba(217,70,239,0.38)] hover:bg-fuchsia-400/40 [animation-duration:2.8s]"
+                : "border border-border/60 bg-card/90 text-muted-fg",
             effectiveStatus !== "ready" && "cursor-default",
           )}
           style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
           disabled={effectiveStatus !== "ready" || (snapshot.installMode === "manual" && !snapshot.downloadUrl)}
+          aria-disabled={fastLayerPill?.waiting && effectiveStatus === "ready" ? true : undefined}
           onClick={() => {
             if (effectiveStatus === "ready") {
               if (snapshot.installMode === "manual") openExternalUrl(snapshot.downloadUrl);
+              else if (fastLayerPill) handleApplyFastLayer(false);
               else void handleRestartToInstall();
             }
           }}
@@ -463,13 +515,34 @@ export function AutoUpdateControl() {
             <span>
               {snapshot.installMode === "manual" ? "Download update" : retryAfterFailedInstall
                 ? `Retry install${snapshot.version ? ` v${snapshot.version}` : ""}`
-                : restartAction.label}
+                : fastLayerPill ? fastLayerPill.label : restartAction.label}
             </span>
           ) : null}
           {effectiveStatus === "installing" ? (
-            <span>{BRAND.NAME} will quit and reopen</span>
+            <span>
+              {snapshot.updateKind === "layer_renderer_only"
+                ? "Reloading…"
+                : snapshot.updateKind === "layer_fast"
+                  ? "Applying update…"
+                  : `${BRAND.NAME} will quit and reopen`}
+            </span>
           ) : null}
         </button>
+        {fastLayerPill?.canApplyAnyway && effectiveStatus === "ready" ? (
+          <button
+            type="button"
+            className={cn(
+              "ade-shell-control shrink-0 inline-flex items-center rounded-md px-2 py-1",
+              "border border-border/60 bg-card/90 text-[11px] font-medium text-fg transition-colors duration-150 hover:bg-card",
+            )}
+            style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
+            onClick={() => handleApplyFastLayer(true)}
+            title="Apply now. Running chats and terminals restart, and chats continue afterwards."
+          >
+            Apply anyway
+          </button>
+        ) : null}
+        </span>
       ) : null}
 
       {showQuietAutomaticInstalledPill && installedVersion ? (

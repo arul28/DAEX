@@ -12,7 +12,10 @@ tour) is in the [README](./README.md#first-run-on-a-computer).
 ## Source file map
 
 - `apps/desktop/src/main/services/projects/projectScaffoldService.ts`: create
-  and clone scaffold.
+  and clone scaffold. A create takes an optional starter (`template`,
+  `shared/projectStarterTemplate.ts`): absent is `blank` (what every client
+  sends today); `expo` and `swiftui` are refused (`template_unavailable`)
+  until their starters land, and an unknown name is `invalid_template`.
 - `apps/desktop/src/shared/fsAccessRefusal.ts` (`isFsAccessRefusal`): the
   folder-refusal check shared with the project registry.
 - `apps/desktop/src/main/services/onboarding/onboardingService.ts`: status

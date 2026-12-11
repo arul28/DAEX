@@ -458,3 +458,83 @@ export async function resolveTrackManifestWithTrafficCopFallback(args: {
   }
   return { kind: "ok", manifest: parsed, raw, source: "github" };
 }
+
+export type TrafficCopLayerOfferFetchResult =
+  /** `layerOffer` is UNSIGNED and unparsed; the layer applier parses and verifies it. */
+  | { kind: "ok"; layerOffer: unknown; version: string | null }
+  /** 410: the running version or layer was revoked. */
+  | { kind: "revoked"; version: string | null; layerId: string | null; reason: string | null }
+  /** 503 + `x-daex-update-halted`: rollout halted (optionally naming the running layer). */
+  | { kind: "halted"; version: string | null; layerId: string | null; reason: string | null }
+  /** 404: no manifest endpoint or nothing offered; treat as "no layer offer". */
+  | { kind: "not_found" };
+
+/**
+ * Asks Traffic Cop (`GET /updates/manifest`) what this machine should run next,
+ * including an optional fast-layer `layerOffer`. The running effective version
+ * and active desktop `layerId` are sent so the server can answer `410` when the
+ * layer this machine runs was revoked. Bounded by a timeout; account
+ * credentials only ever go to the directory origin.
+ */
+export async function fetchTrafficCopLayerOffer(args: {
+  baseUrl: string;
+  track: UpdateTrack;
+  auth?: TrafficCopAuthContext | null;
+  currentVersion: string;
+  shellVersion: string;
+  layerId?: string | null;
+  platform?: TrafficCopPlatform;
+  appId?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<TrafficCopLayerOfferFetchResult> {
+  const base = normalizeTrafficCopBaseUrl(args.baseUrl);
+  if (!base) throw new Error("traffic_cop_no_base_url");
+  const params = new URLSearchParams({
+    appId: args.appId?.trim() || TRAFFIC_COP_APP_ID,
+    platform: args.platform ?? trafficCopPlatformSlug(),
+    track: args.track,
+    currentVersion: args.currentVersion,
+    shellVersion: args.shellVersion,
+  });
+  if (args.layerId?.trim()) params.set("layerId", args.layerId.trim());
+  const response = await (args.fetchImpl ?? fetch)(`${base}/updates/manifest?${params.toString()}`, {
+    method: "GET",
+    headers: buildTrafficCopHeaders(args.auth, { accept: "application/json" }),
+    cache: "no-store",
+    redirect: "error",
+    signal: AbortSignal.timeout(args.timeoutMs ?? TRAFFIC_COP_TIMEOUT_MS),
+  });
+  if (response.status === 410 || response.headers.get("x-daex-update-revoked") === "1") {
+    const body = asRecord(await response.json().catch(() => null));
+    return {
+      kind: "revoked",
+      version: stringOrNull(body?.version) ?? stringOrNull(response.headers.get("x-daex-update-version")),
+      layerId: stringOrNull(body?.layerId),
+      reason: stringOrNull(body?.reason),
+    };
+  }
+  if (response.status === 503 && response.headers.get("x-daex-update-halted") === "1") {
+    const body = asRecord(await response.json().catch(() => null));
+    return {
+      kind: "halted",
+      version: stringOrNull(body?.version),
+      layerId: stringOrNull(body?.layerId),
+      reason: stringOrNull(body?.reason),
+    };
+  }
+  if (response.status === 404) {
+    await response.body?.cancel().catch(() => undefined);
+    return { kind: "not_found" };
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    throw Object.assign(new Error(`traffic_cop_manifest_http_${response.status}`), { status: response.status });
+  }
+  const body = asRecord(await response.json().catch(() => null));
+  return {
+    kind: "ok",
+    layerOffer: body?.layerOffer ?? null,
+    version: stringOrNull(body?.version),
+  };
+}

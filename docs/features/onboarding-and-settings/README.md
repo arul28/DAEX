@@ -85,6 +85,13 @@ Renderer components are under `renderer/components/`.
 
 **Projects and home**
 
+- `main/services/projects/templates/`: bundled offline starters
+  (`scaffoldProjectTemplate`: `blank`, `expo` (Expo SDK 58 blank TypeScript),
+  `swiftui` (a ready Xcode 16 `.xcodeproj` with a synchronized app folder and a
+  shared scheme)). Plain text compiled into the app, so a new project needs no
+  network; files that already exist are never overwritten (`skipped`).
+  `projectTemplateNames.ts` turns one typed name into a display name, slug,
+  Swift module name and placeholder bundle ID.
 - `main/services/onboarding/onboardingService.ts`,
   `onboardingSuggestedConfig.ts`: onboarding status, stack detection, suggested
   config from GitHub Actions.

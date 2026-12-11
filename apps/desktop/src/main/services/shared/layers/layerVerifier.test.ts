@@ -9,6 +9,7 @@ import {
   LAYER_SIGNING_KEYS,
   resolveLayerSigningConfig,
 } from "./layerSigningKeys";
+import { resolveLayerRuntime } from "./layerRuntimeConfig";
 import {
   openVerifiedReader,
   parseAndVerifyLayerManifest,
@@ -211,6 +212,49 @@ describe("layerVerifier", () => {
       });
       expect(result).toMatchObject({ ok: false, reason: "no_keys_configured" });
     }
+  });
+
+  it("refuses every layer unless a valid built-in shell-compat.json for this shell exists, then requires pinned hashes", () => {
+    const kp = generateKeyPair();
+    const dir = makeTempDir("daex-shell-compat-");
+    const compatPath = path.join(dir, "shell-compat.json");
+    const env = { ADE_LAYER_TEST_PUBLIC_KEY: kp.publicPem } as NodeJS.ProcessEnv;
+    const resolve = () => resolveLayerRuntime({ isPackaged: false, env, shellVersion: "1.2.100", resourcesDir: null, candidatePaths: [compatPath] });
+    const compat = {
+      schema: 1,
+      shellVersion: "1.2.100",
+      shellNativeHash: "native-hash-v1",
+      abiHash: "abi-hash-v1",
+      schemaFingerprint: "schema-fingerprint-v1",
+      dbCompat: 1,
+      syncProtocol: { version: 3, minSupported: 2 },
+    };
+    const pinned = buildSignedManifest({}, kp.privateKey);
+
+    // Missing, stale (another shell's stamp) and malformed files all fail closed.
+    const refusals: Array<[string, string | null]> = [
+      ["missing", null],
+      ["stale", JSON.stringify({ ...compat, shellVersion: "1.2.99" })],
+      ["malformed", JSON.stringify({ ...compat, abiHash: undefined })],
+    ];
+    for (const [label, contents] of refusals) {
+      fs.rmSync(compatPath, { force: true });
+      if (contents) fs.writeFileSync(compatPath, contents);
+      const runtime = resolveLayerRuntime({ isPackaged: false, env, shellVersion: "1.2.100", resourcesDir: null, candidatePaths: [compatPath, path.join(dir, label)] });
+      expect(runtime.keySet, label).toBeNull();
+      expect(parseAndVerifyLayerManifest({ ...pinned, keySet: runtime.keySet, runtimeEnv: runtime.runtimeEnv }), label)
+        .toMatchObject({ ok: false, reason: "no_keys_configured" });
+    }
+
+    fs.writeFileSync(compatPath, JSON.stringify(compat));
+    const runtime = resolve();
+    expect(runtime.keySet).not.toBeNull();
+    expect(runtime.runtimeEnv).toMatchObject({ shellNativeHash: "native-hash-v1", abiHash: "abi-hash-v1", requireShellCompatHashes: true });
+    expect(parseAndVerifyLayerManifest({ ...pinned, keySet: runtime.keySet, runtimeEnv: runtime.runtimeEnv }).ok).toBe(true);
+    // A layer that does not pin the shell's native/ABI hashes is refused.
+    const unpinned = buildSignedManifest({ shellCompat: { minShellVersion: "1.2.0" } }, kp.privateKey);
+    expect(parseAndVerifyLayerManifest({ ...unpinned, keySet: runtime.keySet, runtimeEnv: runtime.runtimeEnv }))
+      .toMatchObject({ ok: false, reason: "shell_native_hash_mismatch" });
   });
 
   it("enforces monotonic anti-downgrade floor = max(bakedFloor, storedFloor, newestAcceptedMinSeq)", () => {

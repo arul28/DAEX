@@ -434,6 +434,20 @@ closed `ade_feature_used` actions under `feature: "updates"`:
   `pre_window_boot_failure`, `boot_exception`, `native_crash`, or `quarantined`
   when a JS layer hits its pre-window strike budget and is quarantined,
   one-hour dedupe.
+- `layer_staged` (`mode: "automatic"`, `desktop` | `cli`): `renderer_only`,
+  `desktop_and_brain` or `brain_only` when a signed fast layer (macOS) is
+  downloaded, verified and staged in place of the full update, one-hour dedupe.
+- `layer_applied` (`mode: "automatic"` | `"manual"`, `desktop` | `cli`): the
+  same kinds when a staged fast layer is activated (renderer reload, Brain
+  `kickstart -k`, or ~3 s relaunch), one-hour dedupe.
+- `layer_fallback_to_full` (`desktop` | `cli`): `gate_rejected`,
+  `download_failed`, `verify_failed`, `stage_failed` or `apply_failed` when an
+  offered fast layer is refused and the full update runs instead, one-hour
+  dedupe.
+- `layer_reverted` (`mode: "automatic"`, `desktop` | `cli`): `revoked` or
+  `halted` when Traffic Cop revokes the running fast layer and it is
+  quarantined (the next start boots `previousGood` or the built-in), one-hour
+  dedupe.
 Desktop events also carry common properties `shell_version` (immutable binary
 version) and `layer_applied` (boolean) alongside `app_version`.
 Never versions (in feature payloads), URLs, ring notes, paths or raw errors.

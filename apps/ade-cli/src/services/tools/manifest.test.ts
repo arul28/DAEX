@@ -158,7 +158,7 @@ describe("generated tools manifest", () => {
   it("pins every supported target for every tool", () => {
     expect(manifest.tools.map((tool) => tool.name)).toEqual([
       "codex", "claude-code", "opencode", "copilot", "muse", "droid", "grok", "qwen", "kimi", "devin",
-      "antigravity", "pi", "copilot-cli", "cursor-cli", "ffmpeg", "node",
+      "antigravity", "pi", "copilot-cli", "cursor-cli", "ffmpeg", "node", "asc",
     ]);
     // ffmpeg is the one tool with a partial target set: BtbN publishes no
     // macOS build, and macOS renders demos with ade-media, so a darwin pin

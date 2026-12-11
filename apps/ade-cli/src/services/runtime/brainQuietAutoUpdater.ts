@@ -31,6 +31,18 @@ import { resolveReachableMachineDesktopBridgeSocketPath } from "../projects/mach
 import { readDesktopAppUpdateStatus } from "./desktopAppUpdateBridge";
 import { findDeniedUpdateVersion, resolveDesktopGlobalStatePath } from "./updatePolicyStore";
 import { readSavedUpdateTrack, resolveSelectedUpdateTrack, writeSavedUpdateTrack } from "./updateTrackStore";
+import {
+  activateStagedFastLayer,
+  captureLayerFailure,
+  checkAndStageFastLayer,
+  type FastLayerCheckOutcome,
+} from "../../../../desktop/src/main/services/updates/fastLayerUpdate";
+import { resolveActiveBrainLayer } from "../../../../desktop/src/main/services/shared/layers/activeLayers";
+import { createLayerStore, resolveLayersRootDir } from "../../../../desktop/src/main/services/shared/layers/layerStore";
+import { brainBootLayerRuntime } from "../../../../desktop/src/main/services/shared/layers/layerRuntimeConfig";
+import type { StagedLayerRelease } from "../../../../desktop/src/main/services/shared/layers/layerApplier";
+import { resolveMachineAdeDir } from "../projects/machineLayout";
+import { readUpdatePolicy } from "./updatePolicyStore";
 
 /**
  * Always-on closed-app quiet auto-updater for the background Brain (e.g. a Mac
@@ -56,6 +68,12 @@ import { readSavedUpdateTrack, resolveSelectedUpdateTrack, writeSavedUpdateTrack
  *   the Brain service after downloads complete.
  * - Strictly ONE Brain at a time: delegates to `runBrainUpdateCommand` which
  *   performs atomic swap + clean stop before starting the single replacement brain.
+ * - macOS fast layers (Chapter 3 Wave 3): when Traffic Cop offers a compatible
+ *   signed `layerOffer`, the Desktop and Brain layers are downloaded, verified
+ *   and staged into `LayerStore` first (no `.app` swap). Once quiet, both are
+ *   activated: Desktop boots its layer the next time it opens, and the Brain
+ *   restarts itself onto its layer with `launchctl kickstart -k`. No compatible
+ *   offer falls back to the full closed-app update below.
  */
 
 export const DEFAULT_BRAIN_AUTO_UPDATE_INITIAL_DELAY_MS = 5 * 60_000;
@@ -118,7 +136,85 @@ export type BrainQuietAutoUpdaterDeps = {
     warn: (event: string, data?: Record<string, unknown>) => void;
   };
   captureAnalytics?: (input: ProductAnalyticsCapture) => void;
+  /**
+   * Fast signed-layer path (macOS). Absent: built from the Brain stub's layer
+   * runtime on darwin, disabled elsewhere. `null` disables it.
+   */
+  fastLayer?: BrainFastLayerDeps | null;
 };
+
+export type BrainFastLayerDeps = {
+  checkAndStage: (ctx: {
+    auth: TrafficCopAuthContext | null;
+    baseUrl: string | null;
+    track: UpdateTrack;
+    revokedVersions: string[];
+  }) => Promise<FastLayerCheckOutcome>;
+  /** Activates staged layers (Brain before Desktop); never restarts anything. */
+  activate: (staged: StagedLayerRelease) => { ok: true } | { ok: false; reason: string };
+  /** Restarts this Brain onto its active layer (`launchctl kickstart -k`). */
+  restartBrain: () => Promise<{ ok: boolean; error?: string | null }>;
+};
+
+/** Default darwin fast-layer deps, built from the layer runtime the Brain stub resolved. */
+function createDefaultBrainFastLayerDeps(args: {
+  currentVersion: string;
+  env: NodeJS.ProcessEnv;
+  platform: NodeJS.Platform;
+  captureAnalytics?: (input: ProductAnalyticsCapture) => void;
+  logger?: BrainQuietAutoUpdaterDeps["logger"];
+}): BrainFastLayerDeps | null {
+  if (args.platform !== "darwin") return null;
+  const layerRuntime = brainBootLayerRuntime();
+  if (!layerRuntime?.builtinShellCompat) return null;
+  const layersRootDir = resolveLayersRootDir(resolveMachineAdeDir(args.env));
+  const shellVersion = (globalThis as { __daexBrainBoot?: { shellVersion?: string } }).__daexBrainBoot?.shellVersion
+    ?? layerRuntime.runtimeEnv.shellVersion;
+  return {
+    checkAndStage: async ({ auth, baseUrl, track, revokedVersions }) => {
+      let skippedVersions: string[] = [];
+      try {
+        skippedVersions = readUpdatePolicy(args.env).skippedVersions.map((entry) => entry.version);
+      } catch (error) {
+        // Never stage past a deny-list this Brain cannot read.
+        args.logger?.warn("brainQuietAutoUpdate.fast_layer_policy_unreadable", {
+          error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+        });
+        return { kind: "unavailable", reason: "policy_unreadable" };
+      }
+      const desktopLayer = createLayerStore({ layersRootDir, component: "desktop" }).readState().current;
+      const brainLayer = resolveActiveBrainLayer({ layersRootDir, keySet: layerRuntime.keySet, runtimeEnv: layerRuntime.runtimeEnv });
+      return await checkAndStageFastLayer({
+        surface: "cli",
+        platform: args.platform,
+        trafficCopBaseUrl: baseUrl,
+        auth,
+        track,
+        effectiveVersion: args.currentVersion,
+        shellVersion,
+        activeLayerIds: { desktop: desktopLayer, brain: brainLayer?.layerId ?? null },
+        layersRootDir,
+        layerRuntime,
+        revokedVersions,
+        skippedVersions,
+        captureAnalytics: args.captureAnalytics,
+        logger: args.logger,
+      });
+    },
+    activate: (staged) => activateStagedFastLayer({
+      surface: "cli",
+      staged,
+      layersRootDir,
+      layerRuntime,
+      mode: "automatic",
+      captureAnalytics: args.captureAnalytics,
+    }),
+    restartBrain: async () => {
+      const { kickstartRuntimeServiceImmediateAsync } = await import("../../serviceManager");
+      return await kickstartRuntimeServiceImmediateAsync();
+    },
+  };
+}
 
 export type BrainQuietAutoUpdater = {
   start: () => void;
@@ -383,6 +479,108 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
     }
   };
 
+  /**
+   * Requires genuine quietness across two consecutive observations separated
+   * by `quietGraceMs`. Null means "quiet long enough: go ahead".
+   */
+  const gateOnQuiet = async (version: string): Promise<BrainQuietAutoUpdateOutcome | null> => {
+    const quietCheck = await isMachineQuietNow();
+    if (!quietCheck.quiet) {
+      quietFirstSeen = null;
+      return { status: "skipped", reason: quietCheck.reason ?? "busy" };
+    }
+    const now = nowMs();
+    if (!quietFirstSeen || compareUpdateVersions(quietFirstSeen.version, version) !== 0) {
+      quietFirstSeen = { version, atMs: now };
+      if (!stopped && quietGraceMs > 0) {
+        clearQuietRetryTimer();
+        quietRetryTimer = setTimeout(() => {
+          quietRetryTimer = null;
+          if (!stopped) void checkNow();
+        }, quietGraceMs + 1_000);
+        quietRetryTimer.unref?.();
+      }
+      return { status: "waiting_quiet", version };
+    }
+    if (now - quietFirstSeen.atMs < quietGraceMs) {
+      return { status: "waiting_quiet", version };
+    }
+    return null;
+  };
+
+  const fastLayer = deps.fastLayer === undefined
+    ? createDefaultBrainFastLayerDeps({ currentVersion: deps.currentVersion, env, platform, captureAnalytics: deps.captureAnalytics, logger: deps.logger })
+    : deps.fastLayer;
+
+  /**
+   * Fast-layer path. Returns an outcome when it handled this check, or null to
+   * continue with the full closed-app update.
+   */
+  const tryFastLayer = async (args: {
+    auth: TrafficCopAuthContext | null;
+    baseUrl: string | null;
+    track: UpdateTrack;
+    policy: TrafficCopUpdatePolicy | null;
+  }): Promise<BrainQuietAutoUpdateOutcome | null> => {
+    if (!fastLayer || platform !== "darwin") return null;
+    let outcome: FastLayerCheckOutcome;
+    try {
+      outcome = await fastLayer.checkAndStage({
+        auth: args.auth,
+        baseUrl: args.baseUrl,
+        track: args.track,
+        revokedVersions: (args.policy?.revokedVersions ?? [])
+          .filter((entry) => entry.platform === "*" || entry.platform === "darwin")
+          .map((entry) => entry.version),
+      });
+    } catch (error) {
+      deps.logger?.warn("brainQuietAutoUpdate.fast_layer_check_failed", {
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+      });
+      return null;
+    }
+    if (outcome.kind === "running_layer_reverted") {
+      // The quarantined layer stops at the next start; restart now only when quiet.
+      if (!outcome.components.includes("brain")) return { status: "skipped", reason: "layer_reverted" };
+      const quiet = await isMachineQuietNow();
+      if (!quiet.quiet || stopped || await isDesktopOpen()) return { status: "skipped", reason: "layer_reverted" };
+      deps.logger?.warn("brainQuietAutoUpdate.layer_reverted_restart", { reason: outcome.reason });
+      await fastLayer.restartBrain();
+      return { status: "skipped", reason: "layer_reverted" };
+    }
+    if (outcome.kind !== "staged") return null;
+    const staged = outcome.staged;
+    const quietGate = await gateOnQuiet(staged.version);
+    if (quietGate) return quietGate.status === "waiting_quiet" ? { status: "waiting_quiet", version: staged.version } : quietGate;
+    if (stopped) return { status: "skipped", reason: "stopped" };
+    if (await isDesktopOpen()) {
+      quietFirstSeen = null;
+      return { status: "skipped", reason: "desktop_app_opened" };
+    }
+    const activated = fastLayer.activate(staged);
+    quietFirstSeen = null;
+    if (!activated.ok) {
+      deps.logger?.warn("brainQuietAutoUpdate.fast_layer_activate_failed", { version: staged.version, reason: activated.reason });
+      // Activation never half-applies; the full closed-app update takes over.
+      return null;
+    }
+    deps.logger?.info("brainQuietAutoUpdate.fast_layer_applied", {
+      version: staged.version,
+      kind: staged.kind,
+      downloadBytes: staged.downloadBytes,
+    });
+    emitAnalytics("completed", staged.version);
+    if (staged.brainLayerId) {
+      // Restart onto the Brain layer last: launchd kills this process.
+      const restarted = await fastLayer.restartBrain();
+      if (!restarted.ok) {
+        captureLayerFailure("layer_apply_failed", "cli", "brain_kickstart_failed");
+        deps.logger?.warn("brainQuietAutoUpdate.fast_layer_restart_failed", { error: restarted.error ?? null });
+      }
+    }
+    return { status: "applied", version: staged.version };
+  };
+
   const runCheck = async (): Promise<BrainQuietAutoUpdateOutcome> => {
     if (stopped) return { status: "skipped", reason: "stopped" };
     if (!isBrainQuietAutoUpdateEligible(deps.currentVersion, env)) {
@@ -426,6 +624,12 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
         deps.logger?.info("brainQuietAutoUpdate.paused_halted", { track: selectedTrack, reason: activeHalt.reason });
         return { status: "skipped", reason: "rollout_halted" };
       }
+    }
+
+    // A cross-track switch is always a full update; a same-track signed layer is not.
+    if (selectedTrack === runningTrack) {
+      const fastOutcome = await tryFastLayer({ auth, baseUrl, track: selectedTrack, policy });
+      if (fastOutcome) return fastOutcome;
     }
 
     const candidate = await resolveCandidateManifest({ track: selectedTrack, baseUrl, auth });
@@ -488,29 +692,8 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
       return { status: "skipped", reason: "desktop_app_opened" };
     }
 
-    // Require genuine quietness across two consecutive observations separated by quietGraceMs.
-    const quietCheck = await isMachineQuietNow();
-    if (!quietCheck.quiet) {
-      quietFirstSeen = null;
-      return { status: "skipped", reason: quietCheck.reason ?? "busy" };
-    }
-
-    const now = nowMs();
-    if (!quietFirstSeen || compareUpdateVersions(quietFirstSeen.version, manifest.version) !== 0) {
-      quietFirstSeen = { version: manifest.version, atMs: now };
-      if (!stopped && quietGraceMs > 0) {
-        clearQuietRetryTimer();
-        quietRetryTimer = setTimeout(() => {
-          quietRetryTimer = null;
-          if (!stopped) void checkNow();
-        }, quietGraceMs + 1_000);
-        quietRetryTimer.unref?.();
-      }
-      return { status: "waiting_quiet", version: manifest.version };
-    }
-    if (now - quietFirstSeen.atMs < quietGraceMs) {
-      return { status: "waiting_quiet", version: manifest.version };
-    }
+    const quietGate = await gateOnQuiet(manifest.version);
+    if (quietGate) return quietGate;
 
     // Re-check quietness AND desktop-closed right before the detached helper
     // stops the Brain service (downloads can take minutes, during which a user

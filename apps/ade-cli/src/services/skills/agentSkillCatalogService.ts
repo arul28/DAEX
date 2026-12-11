@@ -6,7 +6,8 @@ import { isPathEscapeError, readFileWithinRootSecure } from "../../../../desktop
 import {
   createLayerStore,
   resolveLayersRootDir,
-  resolveLayerSigningConfig,
+  brainBootLayerRuntime,
+  resolveLayerRuntime,
   type VerifiedLayerReader,
 } from "../../../../desktop/src/main/services/shared/layers";
 import { resolveMachineAdeDir } from "../projects/machineLayout";
@@ -184,23 +185,28 @@ function verifySkillsLayerIfManaged(
   if (!skillsLayersDir || !realRoot || !isCanonicallyManaged) {
     return { managed: true, reader: null };
   }
-  const signingConfig = resolveLayerSigningConfig({
-    isPackaged: isPackagedSkillsCatalogRuntime(),
-    env: effectiveEnv,
-  });
   const shellVersion = typeof __ADE_VERSION__ === "string" && __ADE_VERSION__.trim()
     ? __ADE_VERSION__.trim()
     : (effectiveEnv.ADE_APP_VERSION?.trim() || "0.0.0");
+  const packagedRuntime = isPackagedSkillsCatalogRuntime();
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const layerRuntime = brainBootLayerRuntime() ?? resolveLayerRuntime({
+    isPackaged: packagedRuntime,
+    env: effectiveEnv,
+    shellVersion,
+    resourcesDir: !packagedRuntime
+      ? null
+      : typeof resourcesPath === "string" && resourcesPath.trim()
+        ? resourcesPath
+        : path.dirname(__dirname),
+  });
   const store = createLayerStore({
     layersRootDir: resolveLayersRootDir(adeHome),
     component: "skills",
   });
   const resolved = store.resolveActive({
-    keySet: signingConfig.keySet,
-    runtimeEnv: {
-      shellVersion,
-      bakedFloor: signingConfig.bakedFloor,
-    },
+    keySet: layerRuntime.keySet,
+    runtimeEnv: layerRuntime.runtimeEnv,
     verifyAllFiles: true,
     rejectUndeclaredFiles: true,
   });

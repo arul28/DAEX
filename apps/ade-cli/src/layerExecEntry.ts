@@ -5,7 +5,7 @@ import { buildPackagedRuntimeNodeModulePaths } from "../../desktop/src/main/serv
 import { resolveMachineAdeDir } from "./services/projects/machineLayout";
 import {
   resolveLayersRootDir,
-  resolveLayerSigningConfig,
+  resolveLayerRuntime,
   runEntry,
   type LayerComponent,
   type RunEntryResult,
@@ -53,9 +53,11 @@ export function runPackagedEntry(args: {
   const resolvedLayersRootDir = args.layersRootDir?.trim()
     ? path.resolve(args.layersRootDir.trim())
     : resolveLayersRootDir(adeHome);
-  const signingConfig = resolveLayerSigningConfig({
+  const layerRuntime = resolveLayerRuntime({
     isPackaged: packaged,
     env: process.env,
+    shellVersion,
+    resourcesDir: packaged ? resourcesDir : null,
   });
   const allowedNodeModulesPaths = packaged
     ? buildPackagedRuntimeNodeModulePaths({ resourcesPath: resourcesDir })
@@ -63,11 +65,8 @@ export function runPackagedEntry(args: {
 
   return runEntry(args.component, args.entryName, {
     layersRootDir: resolvedLayersRootDir,
-    keySet: signingConfig.keySet,
-    runtimeEnv: {
-      shellVersion,
-      bakedFloor: signingConfig.bakedFloor,
-    },
+    keySet: layerRuntime.keySet,
+    runtimeEnv: layerRuntime.runtimeEnv,
     allowedNodeModulesPaths,
     builtinPath: args.builtinPath,
     expectedLayerId: args.expectedLayerId ?? null,

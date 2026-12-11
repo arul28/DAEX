@@ -78,8 +78,13 @@ export function initBrainSentry(args: { mode: "serve" | "service" }): boolean {
   const adeDir = resolveMachineAdeDir(process.env);
   setSentryMachineIdResolver(() => peekMachineTelemetryId(adeDir));
   void loadMachineTelemetryId(adeDir);
+  // `__ADE_VERSION__` is the effective version (a Brain layer's own build);
+  // the permanent stub knows the shell it runs in.
+  const brainBoot = (globalThis as { __daexBrainBoot?: { shellVersion?: string; layerId?: string | null } }).__daexBrainBoot;
   Sentry.setTags({
     ...sentryProcessTags({ processName: "brain", surface: "brain", releaseChannel }),
+    shell_version: brainBoot?.shellVersion ?? version ?? "unknown",
+    layer_applied: String(Boolean(brainBoot?.layerId)),
     "brain.mode": args.mode,
     "brain.host": process.env.ELECTRON_RUN_AS_NODE === "1" ? "electron" : "node",
   });

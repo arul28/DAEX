@@ -1807,8 +1807,9 @@ export function createGitOperationsService({
               // times longer on a repository with thousands of branches.
               // FETCH_HEAD then names only this branch, which is how a
               // launch's freshness check tells it from a full fetch.
+              // `--no-tags`: tags come with a full fetch, not every launch.
               await runGitWithGithubAuthFallbackOrThrow(
-                ["fetch", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
+                ["fetch", "--no-tags", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
                 { cwd: lane.worktreePath, timeoutMs: GIT_FETCH_TIMEOUT_MS, signal: args.signal },
               );
               return;

@@ -5,8 +5,9 @@
  *
  * These tools are not in any ADE lockfile, so their per-target URL and
  * integrity come from the vendor: npm registry metadata (droid, grok), the
- * vendor's own checksum list (qwen `SHA256SUMS`, kimi `.sha256` sidecars
- * cross-checked against GitHub's asset digests, devin `manifest.json`), a
+ * vendor's own checksum list (qwen `SHA256SUMS`, asc `checksums.txt`, kimi
+ * `.sha256` sidecars, each cross-checked against GitHub's asset digests;
+ * devin `manifest.json`), a
  * locked dependency tree (pi), or, for Antigravity, which publishes no
  * checksum file, GitHub's asset digest, checked by downloading every target
  * (re-pinning the same version must reproduce it).
@@ -17,8 +18,8 @@
  * `--latest-version` prints. `--latest-version` reads only small metadata
  * documents, prints that one version and changes no file (the scheduled pin
  * workflow compares it with the pinned one). Needs nothing installed: only
- * Node built-ins, plus the `npm` CLI for pi's tree. qwen and kimi read the
- * GitHub API, which allows 60 unauthenticated requests an hour per IP; set
+ * Node built-ins, plus the `npm` CLI for pi's tree. qwen, kimi, antigravity
+ * and asc read the GitHub API, which allows 60 unauthenticated requests an hour per IP; set
  * GITHUB_TOKEN in CI.
  *
  *   npm run tools:pin -- <tool> [version] [--no-manifest]
@@ -93,6 +94,16 @@ function requireHost(url, hosts, label) {
 function requireSha256(value, label) {
   if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) fail(`${label} has no lowercase hex sha256.`);
   return value;
+}
+
+/** A `sha256sum`-style list (`<hex>  [*]<file>` per line) as file name -> sha256. */
+async function fetchChecksumList(url) {
+  const sums = new Map();
+  for (const line of (await fetchText(url)).split("\n")) {
+    const match = /^([0-9a-f]{64})\s+\*?(\S+)$/.exec(line.trim());
+    if (match) sums.set(match[2], match[1]);
+  }
+  return sums;
 }
 
 /** Limits concurrent network work to `limit` at a time. */
@@ -222,11 +233,7 @@ function compareDottedVersions(left, right) {
 async function pinQwen(version) {
   const release = await githubRelease("QwenLM/qwen-code", `v${version.replace(/^v/, "")}`);
   const resolvedVersion = release.tag_name.replace(/^v/, "");
-  const sums = new Map();
-  for (const line of (await fetchText(githubAsset(release, "SHA256SUMS").browser_download_url)).split("\n")) {
-    const match = /^([0-9a-f]{64})\s+\*?(\S+)$/.exec(line.trim());
-    if (match) sums.set(match[2], match[1]);
-  }
+  const sums = await fetchChecksumList(githubAsset(release, "SHA256SUMS").browser_download_url);
   const assets = {
     "darwin-arm64": "qwen-code-darwin-arm64.tar.gz",
     "darwin-x64": "qwen-code-darwin-x64.tar.gz",
@@ -366,6 +373,44 @@ async function pinAntigravity(version, existing) {
     };
   }
   return { version: resolvedVersion, source: `github ${ANTIGRAVITY_REPO} ${release.tag_name} (GitHub digests, checked by download)`, targets };
+}
+
+/**
+ * The App Store Connect CLI: one static Go binary per target (no archive), so
+ * a `file` pin. Checked against the release's `asc_<v>_checksums.txt` and
+ * GitHub's own asset digest, which must agree.
+ */
+const ASC_REPO = "rorkai/App-Store-Connect-CLI";
+
+async function pinAsc(version) {
+  const release = await githubRelease(ASC_REPO, version.replace(/^v/, ""));
+  const resolvedVersion = release.tag_name.replace(/^v/, "");
+  if (!/^\d+\.\d+\.\d+$/.test(resolvedVersion)) fail(`unexpected ${ASC_REPO} release tag ${release.tag_name}.`);
+  const sums = await fetchChecksumList(githubAsset(release, `asc_${resolvedVersion}_checksums.txt`).browser_download_url);
+  const assets = {
+    "darwin-arm64": `asc_${resolvedVersion}_macOS_arm64`,
+    "darwin-x64": `asc_${resolvedVersion}_macOS_amd64`,
+    "linux-arm64": `asc_${resolvedVersion}_linux_arm64`,
+    "linux-x64": `asc_${resolvedVersion}_linux_amd64`,
+    "win32-x64": `asc_${resolvedVersion}_windows_amd64.exe`,
+  };
+  const targets = {};
+  for (const target of TARGETS) {
+    const asset = githubAsset(release, assets[target]);
+    const sha256 = requireSha256(sums.get(asset.name), `checksums.txt ${asset.name}`);
+    const digest = githubDigest(asset);
+    if (digest && digest !== sha256) fail(`${asset.name}: checksums.txt says ${sha256}, GitHub says ${digest}.`);
+    requireHost(asset.browser_download_url, VENDOR_DOWNLOAD_HOSTS.asc, asset.name);
+    targets[target] = {
+      format: "file",
+      package: `asc-${target}`,
+      version: resolvedVersion,
+      url: asset.browser_download_url,
+      sha256,
+      size: asset.size,
+    };
+  }
+  return { version: resolvedVersion, source: `github ${ASC_REPO} ${release.tag_name} checksums.txt`, targets };
 }
 
 const PI_PACKAGE = "@earendil-works/pi-coding-agent";
@@ -535,11 +580,7 @@ async function latestNode() {
 async function pinNode(version) {
   const resolvedVersion = version.replace(/^v/, "");
   const base = `https://nodejs.org/dist/v${resolvedVersion}`;
-  const sums = new Map();
-  for (const line of (await fetchText(`${base}/SHASUMS256.txt`)).split("\n")) {
-    const match = /^([0-9a-f]{64})\s+(\S+)$/.exec(line.trim());
-    if (match) sums.set(match[2], match[1]);
-  }
+  const sums = await fetchChecksumList(`${base}/SHASUMS256.txt`);
   const files = {
     "darwin-arm64": `node-v${resolvedVersion}-darwin-arm64.tar.gz`,
     "darwin-x64": `node-v${resolvedVersion}-darwin-x64.tar.gz`,
@@ -579,6 +620,7 @@ const TOOLS = {
   "copilot-cli": { latest: () => npmLatest("@github/copilot"), pin: pinCopilotCli },
   "cursor-cli": { latest: latestCursorCli, pin: pinCursorCli },
   node: { latest: latestNode, pin: pinNode },
+  asc: { latest: () => latestGithubVersion(ASC_REPO, /^v?(\d+\.\d+\.\d+)$/), pin: pinAsc },
 };
 
 const [tool, ...rest] = process.argv.slice(2).filter((arg) => !arg.startsWith("--"));

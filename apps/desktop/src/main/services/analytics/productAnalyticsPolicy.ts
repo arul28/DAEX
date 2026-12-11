@@ -294,6 +294,15 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // Closed enums only; never layer IDs, paths, or error messages.
   "layer_boot_fallback",
   "layer_quarantined",
+  // Feature "updates": Chapter 3 Wave 3 macOS fast signed-layer updates
+  // (`layer_staged` / `layer_applied`: `renderer_only` | `desktop_and_brain` |
+  // `brain_only`; `layer_fallback_to_full`: `gate_rejected` | `download_failed` |
+  // `verify_failed` | `stage_failed` | `apply_failed`; `layer_reverted`:
+  // `revoked` | `halted`). Closed enums only; never versions, layer IDs or URLs.
+  "layer_staged",
+  "layer_applied",
+  "layer_fallback_to_full",
+  "layer_reverted",
   "scope_selected",
   // A peer settle-tuple write that had to be reconciled through the chokepoint.
   "settle_remote_write_reconciled",
@@ -946,6 +955,10 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // Signed JS layer boot-shim fallback & quarantine (`layer_boot_fallback`,
     // `layer_quarantined`, feature "updates"). Closed values only.
     "to_previous_good", "to_builtin", "pre_window_boot_failure", "boot_exception", "native_crash",
+    // macOS fast signed-layer updates (`layer_staged`, `layer_applied`,
+    // `layer_fallback_to_full`, `layer_reverted`, feature "updates").
+    "renderer_only", "desktop_and_brain", "brain_only",
+    "gate_rejected", "download_failed", "verify_failed", "stage_failed", "apply_failed",
     // Repair ran and the credential store is readable, but nothing on this
     // computer can open what was set aside — the user has to sign in again.
     // Distinct from `failed`, which means the repair itself did not run: the
