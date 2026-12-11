@@ -397,10 +397,11 @@ async function readOpenCodeStore(
     const credentials = readOpenCodeCredentialRows(db, nowMs);
     const picked = pick(account, credentials);
     if (!picked) return null;
-    // A 2.0 store keeps the email on the credential's metadata when it has one,
-    // and on the `account` row when it does not — which can be the only thing
-    // that row still holds.
-    if (!picked.email) picked.email = account?.email ?? readOpenCodeAccountEmail(db);
+    // A 2.0 console login keeps its email on the credential's metadata when it
+    // has one, and on the `account` row when it does not. A pasted Zen key is
+    // a different login: naming it after the console account would merge two
+    // accounts' usage, so it stays unnamed without its own email.
+    if (!picked.email && !picked.zenKey) picked.email = account?.email ?? readOpenCodeAccountEmail(db);
     return picked;
   } catch {
     return null;
@@ -1235,7 +1236,8 @@ export async function pollOpenCodeQuota(
     if (account.zenKey) {
       // Re-checked after the refresh: the CLI can switch the active login from
       // the console session to a pasted Zen key while this poll is running, and
-      // that key must read Zen's meters, not the console's.
+      // that key must read Zen's meters, not the console's. Its saved email
+      // names the row and keeps two Zen logins apart.
       const response = await fetchJson(resolved.fetchImpl, OPENCODE_USAGE_URL, {
         Authorization: `Bearer ${account.accessToken}`,
         Accept: "application/json",
@@ -1244,7 +1246,12 @@ export async function pollOpenCodeQuota(
         lastFailure = httpFailure("opencode", response);
         continue;
       }
-      return freshResult("opencode", parseOpenCodeGoUsage(response.body, resolved.nowMs), {}, "usage response had no windows");
+      return freshResult(
+        "opencode",
+        parseOpenCodeGoUsage(response.body, resolved.nowMs, account.email),
+        { email: account.email },
+        "usage response had no windows",
+      );
     }
     const response = await fetchJson(resolved.fetchImpl, OPENCODE_CONSOLE_GO_STATUS_URL, {
       Authorization: `Bearer ${account.accessToken}`,
