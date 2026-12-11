@@ -139,17 +139,3 @@ export function desktopShellCompatCandidates(appDir: string): string[] {
   }
   return candidates;
 }
-
-/**
- * Candidate locations for the Brain stub (`Resources/ade-cli/cli.cjs`). The
- * Brain may run under plain Node, which cannot read inside `app.asar`, so the
- * unpacked mirror and a copy next to the stub are tried as well.
- */
-export function brainShellCompatCandidates(stubDir: string): string[] {
-  const resourcesDir = path.dirname(stubDir);
-  return [
-    path.join(resourcesDir, "app.asar", "dist", SHELL_COMPAT_FILENAME),
-    path.join(resourcesDir, "app.asar.unpacked", "dist", SHELL_COMPAT_FILENAME),
-    path.join(stubDir, SHELL_COMPAT_FILENAME),
-  ];
-}

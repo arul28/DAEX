@@ -1,4 +1,4 @@
-import type { AutoUpdateSnapshot, UpdateInstallImpact } from "../../../shared/types";
+import { isFastLayerUpdateKind, type AutoUpdateSnapshot, type UpdateInstallImpact } from "../../../shared/types";
 
 /**
  * Gear 2 of the fast-layer update UX: what the top-bar pill says while a
@@ -15,7 +15,7 @@ export type FastLayerPillState = {
 };
 
 export function isFastLayerUpdate(snapshot: Pick<AutoUpdateSnapshot, "updateKind">): boolean {
-  return snapshot.updateKind === "layer_renderer_only" || snapshot.updateKind === "layer_fast";
+  return isFastLayerUpdateKind(snapshot.updateKind);
 }
 
 function plural(count: number, one: string, many: string): string {

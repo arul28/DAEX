@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import type { TrafficCopAuthContext } from "../../../shared/trafficCopClient";
 import type { UpdateInterruptedChat } from "../../../shared/types";
 import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
 import type { Logger } from "../logging/logger";
@@ -41,8 +40,13 @@ export function createDesktopFastLayerHost(deps: {
   brainIsLaunchdService: boolean;
   /** Saves drafts, flushes storage, persists the update workspace and lists live chats. */
   prepareRelaunch: (args: { resumeChats: boolean; automatic: boolean }) => Promise<UpdateInterruptedChat[]>;
-  /** Marks the coming Brain stop as an accepted update (chats continue on the next start). */
+  /**
+   * Marks the coming Brain stop as an accepted update (chats continue on the
+   * next start) and opens the pool's update window so it does not "repair"
+   * the restarting service. `clearBrainUpdateStop` undoes it after a failure.
+   */
   noteBrainUpdateStop: () => void;
+  clearBrainUpdateStop: () => void;
   /** Stops a Brain this app owns as a child process (no launchd service). */
   stopOwnedBrain: () => Promise<void>;
   /** Reloads every app window ignoring the HTTP cache. */
@@ -76,15 +80,20 @@ export function createDesktopFastLayerHost(deps: {
     }
     const result = await deps.kickstartBrain();
     if (!result.ok) {
+      deps.clearBrainUpdateStop();
       deps.logger.warn("autoUpdate.fast_layer_brain_kickstart_failed", { error: result.error ?? null });
       return { ok: false, reason: "brain_kickstart_failed" };
     }
     return { ok: true };
   };
 
+  // A renderer-only layer applied in place is what the windows show until relaunch.
+  let appliedInPlace: { version: string; appliedAt: number } | null = null;
+
   return {
     countdownMs: 5_000,
     activeLayer: () => {
+      if (appliedInPlace) return { ...appliedInPlace };
       const handle = deps.bootHandle;
       if (!handle || handle.isBuiltin || !handle.layerId) return null;
       let appliedAt: number | null = null;
@@ -95,13 +104,7 @@ export function createDesktopFastLayerHost(deps: {
       }
       return { version: handle.effectiveVersion, appliedAt };
     },
-    checkAndStage: async (ctx: {
-      auth: TrafficCopAuthContext | null;
-      track: Parameters<FastLayerHost["checkAndStage"]>[0]["track"];
-      revokedVersions: string[];
-      skippedVersions: readonly string[];
-      onProgress: (progress: { transferredBytes: number; totalBytes: number | null }) => void;
-    }) => {
+    checkAndStage: async (ctx) => {
       const brain = activeBrainLayer();
       const desktopVersion = deps.effectiveVersion();
       // A Brain-only release is newer than what runs only if it beats BOTH the
@@ -168,6 +171,7 @@ export function createDesktopFastLayerHost(deps: {
         }
         // Serve the new verified renderer bytes from memory, then reload.
         handle.setRendererReader(resolved.reader);
+        appliedInPlace = { version: staged.version, appliedAt: Date.now() };
         deps.logger.info("autoUpdate.fast_layer_renderer_swapped", { version: staged.version });
         deps.reloadWindows();
         return { ok: true };

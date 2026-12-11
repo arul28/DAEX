@@ -4805,7 +4805,20 @@ app.whenReady().then(async () => {
   const crashRefereeForHooks = desktopCrashReferee;
   // macOS fast signed-layer updates (Chapter 3 Wave 3): only packaged builds
   // with a release feed; dev builds have no shell-compat.json and stay off.
-  const fastLayerHost = process.platform === "darwin" && hasUpdateFeed
+  const fastLayerRuntime = process.platform === "darwin" && hasUpdateFeed
+    ? resolveLayerRuntime({
+        isPackaged: app.isPackaged,
+        env: process.env,
+        shellVersion: app.getVersion(),
+        resourcesDir: process.resourcesPath ?? null,
+        candidatePaths: desktopShellCompatCandidates(app.getAppPath()),
+      })
+    : null;
+  if (fastLayerRuntime && !fastLayerRuntime.builtinShellCompat) {
+    // Without the stamped contract no layer can be trusted: full updates only.
+    updateLogger.warn("autoUpdate.fast_layer_shell_compat_missing", { shellVersion: app.getVersion() });
+  }
+  const fastLayerHost = fastLayerRuntime
     ? createDesktopFastLayerHost({
         logger: updateLogger,
         platform: process.platform,
@@ -4813,13 +4826,7 @@ app.whenReady().then(async () => {
         effectiveVersion: () => autoUpdateService.getSnapshot().currentVersion || runningAppVersion,
         bootHandle: bootHandle ?? null,
         layersRootDir: bootHandle?.layersRootDir ?? resolveLayersRootDir(resolveMachineAdeDir()),
-        layerRuntime: resolveLayerRuntime({
-          isPackaged: app.isPackaged,
-          env: process.env,
-          shellVersion: app.getVersion(),
-          resourcesDir: process.resourcesPath ?? null,
-          candidatePaths: desktopShellCompatCandidates(app.getAppPath()),
-        }),
+        layerRuntime: fastLayerRuntime,
         trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl,
         productAnalyticsService,
         brainIsLaunchdService: shouldRepairRuntimeServiceOnFallback,
@@ -4847,6 +4854,12 @@ app.whenReady().then(async () => {
             runtimeDir: machineAdeLayout.runtimeDir,
             socketPath: machineAdeLayout.socketPath,
           });
+          // A launchd Brain restarts on its own; the pool must not "repair" it meanwhile.
+          if (shouldRepairRuntimeServiceOnFallback) localRuntimePool.beginUpdateWindow("fast_layer_brain_restart", 30_000);
+        },
+        clearBrainUpdateStop: () => {
+          clearBrainStopIntent({ runtimeDir: machineAdeLayout.runtimeDir, socketPath: machineAdeLayout.socketPath });
+          localRuntimePool.endUpdateWindow("fast_layer_brain_restart_failed");
         },
         stopOwnedBrain: () => localRuntimePool.stopOwnedRuntimeCooperatively(),
         kickstartBrain: kickstartRuntimeServiceImmediateAsync,

@@ -540,6 +540,13 @@ export type AutoUpdateSnapshot = {
 
 export type AutoUpdateKind = "layer_renderer_only" | "layer_fast" | "full";
 
+/** True for a signed fast layer (renderer-only or fast), false for a full update or none. */
+export function isFastLayerUpdateKind(
+  kind: AutoUpdateKind | null | undefined,
+): kind is Exclude<AutoUpdateKind, "full"> {
+  return kind === "layer_renderer_only" || kind === "layer_fast";
+}
+
 export type AutoUpdateLatestByTrack = { stable: string | null; beta: string | null };
 
 export type AutoUpdateTrackState = {

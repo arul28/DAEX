@@ -10,6 +10,7 @@ import {
 import type { AppUpdater, UpdateInfo } from "electron-updater";
 import {
   DEFAULT_AUTO_UPDATE_PREFERENCES,
+  isFastLayerUpdateKind,
   isPendingInstallHandoffStep,
   type PendingInstallHandoffStep,
   type AutoUpdateErrorDetails,
@@ -87,6 +88,12 @@ import { updateBlockCause } from "../../../shared/updateBlock";
 import { RUNTIME_SERVICE_INSTALL_LOCK_WAIT_MS } from "../../../../../ade-cli/src/serviceManager/runtimeServiceBudgets";
 import { BRAND } from "../../../shared/brand";
 import { snapshotKindForLayer, type FastLayerCheckOutcome } from "./fastLayerUpdate";
+import {
+  restoreFastLayerPendingInstall,
+  writeFastLayerPendingInstall,
+  writeRendererLayerInstalledRecord,
+  type FastLayerPendingSnapshot,
+} from "./fastLayerInstallRecord";
 import type { StagedLayerRelease } from "../shared/layers/layerApplier";
 
 const DEFAULT_INSTALL_WATCHDOG_MS = 30_000;
@@ -986,10 +993,6 @@ function reconcilePersistedUpdateState(args: {
   };
 }
 
-function isFastLayerKind(kind: AutoUpdateSnapshot["updateKind"]): kind is "layer_renderer_only" | "layer_fast" {
-  return kind === "layer_renderer_only" || kind === "layer_fast";
-}
-
 function applyUpdateInfo(
   info: Pick<UpdateInfo, "version">,
   releaseNotesBaseUrl: string,
@@ -1267,7 +1270,8 @@ export function createAutoUpdateService({
   function readActiveFastLayer(): AutoUpdateSnapshot["activeFastLayer"] {
     try {
       return fastLayer?.activeLayer?.() ?? null;
-    } catch {
+    } catch (error) {
+      logger.warn("autoUpdate.fast_layer_active_read_failed", { message: formatErrorMessage(error) });
       return null;
     }
   }
@@ -1302,6 +1306,8 @@ export function createAutoUpdateService({
   let stagedFastLayer: StagedLayerRelease | null = null;
   /** Set after a fast-layer apply failed: the rest of this launch uses full updates. */
   let fastLayerDisabledReason: string | null = null;
+  /** The ready check just asked Traffic Cop and dropped the layer: skip asking again. */
+  let skipFastLayerOnce = false;
   let checkPromise: Promise<unknown> | null = null;
   let cancellingTrackSwitch: UpdateTrack | null = null;
   let approvedTrackSwitchVersion: string | undefined;
@@ -2343,7 +2349,7 @@ export function createAutoUpdateService({
     ) {
       return;
     }
-    if (isReadyCheck && isFastLayerKind(snapshot.updateKind)) {
+    if (isReadyCheck && isFastLayerUpdateKind(snapshot.updateKind)) {
       // A staged fast layer has no updater archive: re-ask Traffic Cop so a
       // revoked or superseded layer is dropped, and only then the full feed.
       checkPromise = (async () => {
@@ -2359,7 +2365,8 @@ export function createAutoUpdateService({
       });
       await checkPromise;
       if (snapshot.status === "ready") return;
-      // The layer was dropped: fall through to an ordinary full check below.
+      // The layer was dropped: an ordinary full check, without asking Traffic Cop again.
+      skipFastLayerOnce = true;
       return await runUpdateCheck(userInitiated);
     }
     if (isReadyCheck) {
@@ -2399,7 +2406,9 @@ export function createAutoUpdateService({
       // The CLI or policy sync can change the choice between checks.
       if (trackFeed.refreshSelected()) patchSnapshot(trackPatch());
       // A compatible signed fast layer replaces the full download entirely.
-      if (!isReadyCheck && await tryFastLayerUpdate(trafficCopAuth)) return;
+      const askFastLayer = !isReadyCheck && !skipFastLayerOnce;
+      skipFastLayerOnce = false;
+      if (askFastLayer && await tryFastLayerUpdate(trafficCopAuth)) return;
       trackFeed.configure();
       const result = await checkFeedWithTrafficCopAndNetRecovery(userInitiated, trafficCopAuth);
       // The feed answered, so the updater's session works again and anything
@@ -2792,7 +2801,7 @@ export function createAutoUpdateService({
   }
 
   function currentAutoApplyCountdownMs(): number {
-    return isFastLayerKind(snapshot.updateKind)
+    return isFastLayerUpdateKind(snapshot.updateKind)
       ? (fastLayer?.countdownMs ?? DEFAULT_FAST_LAYER_COUNTDOWN_MS)
       : autoApplyCountdownMs;
   }
@@ -3397,7 +3406,7 @@ export function createAutoUpdateService({
   async function tryFastLayerUpdate(auth: TrafficCopAuthContext | null): Promise<boolean> {
     if (!fastLayer || fastLayerDisabledReason || manualInstallOnly) return false;
     if (trackFeed.goingBackTo() || trackFeed.state().switching || rolloutHalted) return false;
-    const layerWasReady = snapshot.status === "ready" && isFastLayerKind(snapshot.updateKind);
+    const layerWasReady = snapshot.status === "ready" && isFastLayerUpdateKind(snapshot.updateKind);
     if (snapshot.status === "ready" && !layerWasReady) return false;
     let outcome: FastLayerCheckOutcome;
     try {
@@ -3517,17 +3526,14 @@ export function createAutoUpdateService({
       // Install on Quit: activate now and let the plain quit continue; the
       // next launch boots the layer and shows the quiet "Updated to" pill.
       if (staged.kind === "desktop_and_brain") {
-        const state = readGlobalState(globalStatePath);
-        writeGlobalState(globalStatePath, {
-          ...state,
-          pendingInstallUpdate: {
-            fromVersion: currentVersion,
-            targetVersion: staged.version,
-            releaseNotesUrl: snapshot.releaseNotesUrl,
-            requestedAt: now(),
-            automatic: true,
-          },
-          recentlyInstalledUpdate: undefined,
+        writeFastLayerPendingInstall({
+          globalStatePath,
+          fromVersion: currentVersion,
+          targetVersion: staged.version,
+          releaseNotesUrl: snapshot.releaseNotesUrl,
+          requestedAt: now(),
+          automatic: true,
+          restoreWorkspace: false,
         });
       }
       let appliedOnQuit: { ok: boolean; reason?: string };
@@ -3551,7 +3557,7 @@ export function createAutoUpdateService({
       lastInstallFailed: null,
       autoApplyPending: null,
     });
-    let stateBeforeApply: GlobalState | null = null;
+    let stateBeforeApply: FastLayerPendingSnapshot | null = null;
     if (relaunches) {
       let resumedChats: UpdateInterruptedChat[] = [];
       try {
@@ -3566,20 +3572,16 @@ export function createAutoUpdateService({
         if (options.automaticInstall) scheduleAutoApply(activityCheckMs);
         return false;
       }
-      stateBeforeApply = readGlobalState(globalStatePath);
-      writeGlobalState(globalStatePath, {
-        ...stateBeforeApply,
-        pendingInstallUpdate: {
-          fromVersion: currentVersion,
-          targetVersion: staged.version,
-          releaseNotesUrl: snapshot.releaseNotesUrl,
-          requestedAt: now(),
-          ...(options.requestedRemotely ? { requestedRemotely: true } : {}),
-          ...(automatic ? { automatic: true } : {}),
-          ...(resumedChats.length > 0 ? { resumedChats } : {}),
-        },
-        recentlyInstalledUpdate: undefined,
-        restoreUpdateWorkspaceOnLaunch: true,
+      stateBeforeApply = writeFastLayerPendingInstall({
+        globalStatePath,
+        fromVersion: currentVersion,
+        targetVersion: staged.version,
+        releaseNotesUrl: snapshot.releaseNotesUrl,
+        requestedAt: now(),
+        requestedRemotely: options.requestedRemotely,
+        automatic,
+        resumedChats,
+        restoreWorkspace: true,
       });
     }
     logger.info("autoUpdate.fast_layer_apply", { version: staged.version, kind: staged.kind, automatic });
@@ -3590,14 +3592,7 @@ export function createAutoUpdateService({
       applied = { ok: false, reason: scrubFreeTextThenCut(formatErrorMessage(error), 120) };
     }
     if (!applied.ok) {
-      if (stateBeforeApply) {
-        writeGlobalState(globalStatePath, {
-          ...readGlobalState(globalStatePath),
-          pendingInstallUpdate: stateBeforeApply.pendingInstallUpdate,
-          recentlyInstalledUpdate: stateBeforeApply.recentlyInstalledUpdate,
-          restoreUpdateWorkspaceOnLaunch: stateBeforeApply.restoreUpdateWorkspaceOnLaunch,
-        });
-      }
+      if (stateBeforeApply) restoreFastLayerPendingInstall(globalStatePath, stateBeforeApply);
       stagedFastLayer = null;
       fastLayerDisabledReason = applied.reason ?? "apply_failed";
       logger.warn("autoUpdate.fast_layer_apply_failed_fallback_full", {
@@ -3628,12 +3623,10 @@ export function createAutoUpdateService({
         releaseNotesUrl: snapshot.releaseNotesUrl,
         githubReleaseUrl: null,
         ...(automatic ? { automatic: true } : {}),
-        // Nothing to move: the Brain did not change, so no post-update service step.
-        serviceUpdatedAt: now(),
       };
       recentlyInstalled = withGithubReleaseUrl(installed, releaseRepository);
       try {
-        writeGlobalState(globalStatePath, { ...readGlobalState(globalStatePath), recentlyInstalledUpdate: recentlyInstalled ?? undefined });
+        if (recentlyInstalled) writeRendererLayerInstalledRecord(globalStatePath, recentlyInstalled);
       } catch (error) {
         logger.warn("autoUpdate.fast_layer_installed_record_failed", { message: formatErrorMessage(error) });
       }
@@ -3674,7 +3667,7 @@ export function createAutoUpdateService({
     // Mirrors checkPromise: collapse concurrent IPC/idle-timer calls onto one
     // transaction so cleanup, rollback, and native handoff cannot race.
     if (quitAndInstallPromise) return quitAndInstallPromise;
-    if (stagedFastLayer && isFastLayerKind(snapshot.updateKind) && snapshot.status === "ready") {
+    if (stagedFastLayer && isFastLayerUpdateKind(snapshot.updateKind) && snapshot.status === "ready") {
       quitAndInstallPromise = applyStagedFastLayer(stagedFastLayer, resumeChats, options).finally(() => {
         quitAndInstallPromise = null;
       });

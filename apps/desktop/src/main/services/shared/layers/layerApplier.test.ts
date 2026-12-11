@@ -8,7 +8,7 @@ import {
   evaluateLayerReleaseGates,
   parseLayerOffer,
   parseLayerRelease,
-  quarantineActiveLayers,
+  quarantineRevokedLayers,
   stageLayerOffer,
   type LayerApplierEvent,
 } from "./layerApplier";
@@ -187,7 +187,7 @@ describe("layerApplier", () => {
     }
   });
 
-  it("quarantines a remotely revoked running layer so the next boot uses previousGood, then the built-in", async () => {
+  it("quarantines only the revoked layer (idempotently) so the next boot uses previousGood, then the built-in", async () => {
     const root = makeLayersRoot();
     const signer = createLayerSigner();
     const releases = [
@@ -206,11 +206,17 @@ describe("layerApplier", () => {
     const store = createLayerStore({ layersRootDir: root, component: "brain" });
     expect(store.readState().current).toBe(releases[1]!.layerIds.brain);
 
-    const reverted = quarantineActiveLayers({ layersRootDir: root, components: ["brain"], reason: "remote_revoked" });
+    const revokeBeta2 = { layersRootDir: root, components: ["desktop", "brain"] as const, revoked: { version: "1.2.145-beta.2", layerId: null }, reason: "remote_revoked" };
+    const reverted = quarantineRevokedLayers(revokeBeta2);
     expect(reverted).toEqual([{ component: "brain", layerId: releases[1]!.layerIds.brain, nextCurrent: releases[0]!.layerIds.brain }]);
     expect(store.resolveActive({ keySet: signer.keySet, runtimeEnv })).toMatchObject({ kind: "layer", layerId: releases[0]!.layerIds.brain });
 
-    quarantineActiveLayers({ layersRootDir: root, components: ["brain"], reason: "remote_revoked" });
+    // Traffic Cop keeps answering 410 until relaunch: repeating it must not
+    // quarantine the good previous layer too.
+    expect(quarantineRevokedLayers(revokeBeta2)).toEqual([]);
+    expect(store.readState().current).toBe(releases[0]!.layerIds.brain);
+
+    quarantineRevokedLayers({ ...revokeBeta2, revoked: { version: null, layerId: releases[0]!.layerIds.brain! } });
     expect(store.resolveActive({ keySet: signer.keySet, runtimeEnv }).kind).toBe("builtin");
     // A quarantined layer is never offered again: the gate refuses it.
     const again = await stageLayerOffer({

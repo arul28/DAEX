@@ -5,12 +5,13 @@ import {
   normalizeTrafficCopBaseUrl,
   type TrafficCopAuthContext,
 } from "../../../shared/trafficCopClient";
+import type { AutoUpdateKind } from "../../../shared/types";
 import type { ProductAnalyticsCapture } from "../../../shared/types/productAnalytics";
 import type { UpdateTrack } from "../../../shared/updateTrack";
 import {
   activateStagedLayerRelease,
   parseLayerOffer,
-  quarantineActiveLayers,
+  quarantineRevokedLayers,
   stageLayerOffer,
   type LayerApplierEvent,
   type LayerFetch,
@@ -18,6 +19,7 @@ import {
   type StagedLayerRelease,
 } from "../shared/layers/layerApplier";
 import type { ResolvedLayerRuntime } from "../shared/layers/layerRuntimeConfig";
+import { compareLayerSemver } from "../shared/layers/layerVerifier";
 import type { LayerComponent } from "../shared/layers/types";
 
 /**
@@ -31,10 +33,8 @@ import type { LayerComponent } from "../shared/layers/types";
 
 export type FastLayerSurface = "desktop" | "cli";
 
-/** Snapshot-facing name of an update: a renderer-only layer, a fast layer, or a full update. */
-export type FastLayerSnapshotKind = "layer_renderer_only" | "layer_fast";
-
-export function snapshotKindForLayer(kind: LayerUpdateKind): FastLayerSnapshotKind {
+/** Snapshot-facing name of a staged layer: renderer-only or a fast (relaunch/kickstart) layer. */
+export function snapshotKindForLayer(kind: LayerUpdateKind): Exclude<AutoUpdateKind, "full"> {
   return kind === "renderer_only" ? "layer_renderer_only" : "layer_fast";
 }
 
@@ -73,6 +73,13 @@ export type FastLayerCheckDeps = {
 };
 
 const ANALYTICS_DEDUPE_MS = 60 * 60_000;
+
+/**
+ * Gates that only mean "this offer is not for this machine right now" (already
+ * running it, skipped, quarantined, revoked, below the floor). They are normal
+ * and repeat every check, so they are logged, not reported as fallbacks.
+ */
+const EXPECTED_GATE_REASONS = new Set(["not_newer", "skipped_version", "quarantined", "revoked", "seq_below_floor"]);
 
 /** Closed `layer_fallback_to_full` outcomes. */
 export type LayerFallbackOutcome = "gate_rejected" | "download_failed" | "verify_failed" | "stage_failed" | "apply_failed";
@@ -144,6 +151,12 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
   const baseUrl = normalizeTrafficCopBaseUrl(deps.trafficCopBaseUrl);
   if (!baseUrl || !deps.auth?.accessToken) return { kind: "unavailable", reason: "signed_out" };
 
+  // The policy already lists the version this machine runs as revoked.
+  if ((deps.revokedVersions ?? []).some((version) => compareLayerSemver(version, deps.effectiveVersion) === 0)) {
+    const reverted = revertRevokedLayers(deps, "revoked", { version: deps.effectiveVersion, layerId: null });
+    if (reverted) return reverted;
+  }
+
   let answer: Awaited<ReturnType<typeof fetchTrafficCopLayerOffer>>;
   try {
     answer = await (deps.fetchOffer ?? fetchTrafficCopLayerOffer)({
@@ -164,18 +177,14 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
   }
 
   if (answer.kind === "revoked" || answer.kind === "halted") {
-    const runningLayer = deps.activeLayerIds.desktop ?? deps.activeLayerIds.brain;
-    const namesRunning = Boolean(
-      runningLayer
-      && (
-        (answer.layerId && (answer.layerId === deps.activeLayerIds.desktop || answer.layerId === deps.activeLayerIds.brain))
-        || (answer.version && answer.version === deps.effectiveVersion)
-        // A bare 410 for this request is about what this machine runs now.
-        || (answer.kind === "revoked" && !answer.layerId && !answer.version)
-      ),
-    );
-    if (!namesRunning) return answer.kind === "halted" ? { kind: "halted" } : { kind: "no_offer" };
-    return revertRunningLayers(deps, answer.kind);
+    // A bare 410 for this request is about what this machine runs now.
+    const revoked = {
+      version: answer.version ?? (answer.kind === "revoked" && !answer.layerId ? deps.effectiveVersion : null),
+      layerId: answer.layerId,
+    };
+    const reverted = revoked.version || revoked.layerId ? revertRevokedLayers(deps, answer.kind, revoked) : null;
+    if (reverted) return reverted;
+    return answer.kind === "halted" ? { kind: "halted" } : { kind: "no_offer" };
   }
   if (answer.kind === "not_found") return { kind: "no_offer" };
 
@@ -193,6 +202,8 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
     if (event.kind === "patch_fallback") {
       deps.logger?.info("fastLayer.patch_fallback", { component: event.component, reason: event.reason });
       captureLayerFailure("layer_patch_fallback", deps.surface, event.reason, { component: event.component });
+    } else if (event.kind === "cache_write_failed") {
+      deps.logger?.warn("fastLayer.cache_write_failed", { what: event.what });
     }
   };
   const result = await stageLayerOffer({
@@ -210,6 +221,10 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
     onProgress: deps.onProgress,
     onApplierEvent,
   });
+  if (!result.ok && result.stage === "gate" && EXPECTED_GATE_REASONS.has(result.reason)) {
+    deps.logger?.info("fastLayer.offer_skipped", { gate: result.reason, kind: offer.kind });
+    return { kind: "no_offer" };
+  }
   if (!result.ok) {
     const outcome = fallbackOutcomeForStage(result.stage);
     deps.logger?.warn("fastLayer.fallback_to_full", { stage: result.stage, reason: result.reason, kind: offer.kind });
@@ -228,25 +243,32 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
   return { kind: "staged", staged: result.staged };
 }
 
-function revertRunningLayers(deps: FastLayerCheckDeps, reason: "revoked" | "halted"): FastLayerCheckOutcome {
-  const components: LayerComponent[] = [];
-  if (deps.activeLayerIds.desktop) components.push("desktop");
-  if (deps.activeLayerIds.brain) components.push("brain");
-  const reverted = quarantineActiveLayers({
+/**
+ * Quarantines the layers a remote revocation names (by id or version). Null
+ * when none matched — already quarantined on an earlier check, or the machine
+ * runs the built-in — so repeated `410` answers report nothing new.
+ */
+function revertRevokedLayers(
+  deps: FastLayerCheckDeps,
+  reason: "revoked" | "halted",
+  revoked: { version: string | null; layerId: string | null },
+): FastLayerCheckOutcome | null {
+  const reverted = quarantineRevokedLayers({
     layersRootDir: deps.layersRootDir,
-    components,
+    components: ["desktop", "brain"],
+    revoked,
     reason: reason === "revoked" ? "remote_revoked" : "remote_halted",
   });
+  if (reverted.length === 0) return null;
+  const components = [...new Set(reverted.map((entry) => entry.component))];
   deps.logger?.warn("fastLayer.running_layer_reverted", {
     reason,
-    components: reverted.map((entry) => entry.component),
+    components,
     nextCurrent: reverted.map((entry) => entry.nextCurrent ?? "builtin"),
   });
-  captureLayerFailure("layer_revoked_revert", deps.surface, reason, {
-    components: reverted.map((entry) => entry.component).join(","),
-  });
+  captureLayerFailure("layer_revoked_revert", deps.surface, reason, { components: components.join(",") });
   captureLayerAnalytics(deps.captureAnalytics, deps.surface, "layer_reverted", reason);
-  return { kind: "running_layer_reverted", reason, components: reverted.map((entry) => entry.component) };
+  return { kind: "running_layer_reverted", reason, components };
 }
 
 /** Activates a staged release (Brain before Desktop); reports failures to Sentry and PostHog. */

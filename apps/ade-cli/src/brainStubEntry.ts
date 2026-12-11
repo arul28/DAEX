@@ -5,11 +5,9 @@ import path from "node:path";
 import { buildPackagedRuntimeNodeModulePaths } from "../../desktop/src/main/services/runtime/packagedNodePath";
 import { resolveMachineAdeDir } from "./services/projects/machineLayout";
 import {
-  brainShellCompatCandidates,
-  readBuiltinShellCompat,
   resolveActiveSkillsLayerRoot,
+  resolveLayerRuntime,
   resolveLayersRootDir,
-  resolveLayerSigningConfig,
   runEntry,
 } from "../../desktop/src/main/services/shared/layers";
 import { computeRuntimeBuildHash } from "./services/runtime/runtimeBuildIdentity";
@@ -62,24 +60,17 @@ function runBrainStub(): void {
   const packaged = isPackagedCliDir(stubDir);
   const adeHome = resolveMachineAdeDir(process.env);
   const layersRootDir = resolveLayersRootDir(adeHome);
-  const signingConfig = resolveLayerSigningConfig({
+  // Baked keys + the shell's native/ABI contract. Missing `shell-compat.json`
+  // (dev or pre-Wave-3 builds) means no layer can prove it fits this shell:
+  // refuse layers and run `cli-impl.cjs`. Plain Node can not read inside
+  // `app.asar`, so the unpacked mirror and `Resources/ade-cli/` copy count too.
+  const layerRuntime = resolveLayerRuntime({
     isPackaged: packaged,
     env: process.env,
-  });
-  // The shell's native/ABI contract. Missing (dev or pre-Wave-3 builds) means
-  // no layer can prove it fits this shell: refuse layers, run `cli-impl.cjs`.
-  const builtinShellCompat = readBuiltinShellCompat({
-    candidatePaths: brainShellCompatCandidates(stubDir),
-    expectedShellVersion: shellVersion,
-  });
-  const keySet = builtinShellCompat ? signingConfig.keySet : null;
-  const runtimeEnv = {
     shellVersion,
-    bakedFloor: signingConfig.bakedFloor,
-    shellNativeHash: builtinShellCompat?.shellNativeHash ?? null,
-    abiHash: builtinShellCompat?.abiHash ?? null,
-    requireShellCompatHashes: true,
-  };
+    resourcesDir: packaged ? path.dirname(stubDir) : null,
+  });
+  const { keySet, runtimeEnv } = layerRuntime;
 
   // Set ADE_AGENT_SKILLS_DIRS in-process to active verified skills layer root
   // unless already explicitly provided by the user/caller.
@@ -116,7 +107,7 @@ function runBrainStub(): void {
           component: "brain";
           layerId: string | null;
           shellVersion: string;
-          layerRuntime: { keySet: typeof keySet; runtimeEnv: typeof runtimeEnv; builtinShellCompat: typeof builtinShellCompat };
+          layerRuntime: typeof layerRuntime;
           layerExecPath: string;
           builtinWorkerDirs: readonly string[];
           layersRootDir: string;
@@ -128,7 +119,7 @@ function runBrainStub(): void {
         component: "brain",
         layerId,
         shellVersion,
-        layerRuntime: { keySet, runtimeEnv, builtinShellCompat },
+        layerRuntime,
         layerExecPath: path.join(stubDir, "layer-exec.cjs"),
         builtinWorkerDirs: [stubDir],
         layersRootDir,

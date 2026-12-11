@@ -175,7 +175,11 @@ function createDefaultBrainFastLayerDeps(args: {
       let skippedVersions: string[] = [];
       try {
         skippedVersions = readUpdatePolicy(args.env).skippedVersions.map((entry) => entry.version);
-      } catch {
+      } catch (error) {
+        // Never stage past a deny-list this Brain cannot read.
+        args.logger?.warn("brainQuietAutoUpdate.fast_layer_policy_unreadable", {
+          error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+        });
         return { kind: "unavailable", reason: "policy_unreadable" };
       }
       const desktopLayer = createLayerStore({ layersRootDir, component: "desktop" }).readState().current;

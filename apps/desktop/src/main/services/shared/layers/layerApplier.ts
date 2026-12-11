@@ -21,6 +21,7 @@ import {
   extractTarToDirectory,
   parseTarArchive,
   sha256Hex,
+  DEFAULT_MAX_TAR_BYTES,
   TarRefusedError,
   zstdDecompress,
   type TarLimits,
@@ -126,7 +127,9 @@ export type LayerApplierStage = "offer" | "release" | "gate" | "download" | "ver
 export type LayerApplierEvent =
   | { kind: "patch_fallback"; component: LayerComponent; reason: string }
   | { kind: "media_cache_hit" }
-  | { kind: "already_staged" };
+  | { kind: "already_staged" }
+  /** The patch base or media cache could not be written; the next stage downloads more. */
+  | { kind: "cache_write_failed"; what: "base_tar" | "media" };
 
 export type StagedLayerRelease = {
   kind: LayerUpdateKind;
@@ -283,7 +286,7 @@ export function parseLayerRelease(bytes: Buffer): LayerRelease | null {
   };
 }
 
-export function releaseComponents(kind: LayerUpdateKind): LayerComponent[] {
+function releaseComponents(kind: LayerUpdateKind): LayerComponent[] {
   if (kind === "renderer_only") return ["desktop"];
   if (kind === "brain_only") return ["brain"];
   return ["brain", "desktop"];
@@ -392,7 +395,7 @@ class LayerDownloadError extends Error {
  * no auth headers, `credentials: "omit"`. Integrity comes from the caller's
  * signature or SHA-256 check, never from the transport.
  */
-export async function fetchBoundedBytes(
+async function fetchBoundedBytes(
   fetchImpl: LayerFetch,
   url: string,
   options: { maxBytes: number; timeoutMs: number; onBytes?: (delta: number) => void },
@@ -453,7 +456,7 @@ function tarCachePath(layersRootDir: string, component: LayerComponent): string 
 }
 
 /** Returns the cached base tar for `component` when present and intact. */
-export function readCachedBaseTar(layersRootDir: string, component: LayerComponent): { sha256: string; bytes: Buffer } | null {
+function readCachedBaseTar(layersRootDir: string, component: LayerComponent): { sha256: string; bytes: Buffer } | null {
   try {
     const target = tarCachePath(layersRootDir, component);
     const stat = fs.lstatSync(target);
@@ -658,7 +661,7 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
     }
     return bytes;
   };
-  const maxTarBytes = tarLimits.maxTotalBytes ?? undefined;
+  const maxTarBytes = tarLimits.maxTotalBytes ?? DEFAULT_MAX_TAR_BYTES;
 
   const tars = new Map<LayerComponent, Buffer>();
   for (const component of components) {
@@ -669,7 +672,7 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
     if (base && patch) {
       try {
         const patchBytes = await downloadVerified(patch);
-        const rebuilt = zstdDecompress(patchBytes, { dictionary: base.bytes, maxOutputBytes: Math.min(spec.tarSize, maxTarBytes ?? spec.tarSize) });
+        const rebuilt = zstdDecompress(patchBytes, { dictionary: base.bytes, maxOutputBytes: Math.min(spec.tarSize, maxTarBytes) });
         if (rebuilt.length !== spec.tarSize || sha256Hex(rebuilt) !== spec.tarSha256) {
           throw new LayerDownloadError("tar_hash_mismatch", "Reconstructed tar failed its SHA-256 check.");
         }
@@ -688,7 +691,7 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
     if (!tar) {
       try {
         const fullBytes = await downloadVerified(spec.full);
-        tar = zstdDecompress(fullBytes, { maxOutputBytes: Math.min(spec.tarSize, maxTarBytes ?? spec.tarSize) });
+        tar = zstdDecompress(fullBytes, { maxOutputBytes: Math.min(spec.tarSize, maxTarBytes) });
       } catch (error) {
         return {
           ok: false,
@@ -713,7 +716,7 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
     } else {
       try {
         const mediaBytes = await downloadVerified(release.media);
-        mediaTar = zstdDecompress(mediaBytes, { maxOutputBytes: release.media.tarSize });
+        mediaTar = zstdDecompress(mediaBytes, { maxOutputBytes: Math.min(release.media.tarSize, maxTarBytes) });
       } catch (error) {
         return {
           ok: false,
@@ -785,6 +788,7 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
       writeCachedBaseTar(options.layersRootDir, component, tar);
     } catch {
       // A missing base only costs a full download next time.
+      options.onApplierEvent?.({ kind: "cache_write_failed", what: "base_tar" });
     }
   }
   if (release.media && mediaTar && !staged.mediaCacheHit) {
@@ -792,6 +796,7 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
       writeCachedMediaTar(options.layersRootDir, release.media.tarSha256, mediaTar);
     } catch {
       // Re-downloaded next time.
+      options.onApplierEvent?.({ kind: "cache_write_failed", what: "media" });
     }
   }
   return { ok: true, staged };
@@ -844,22 +849,45 @@ export function activateStagedLayerRelease(options: {
 }
 
 /**
- * Quarantines the currently active layer(s) after a remote revocation, so the
- * next launch boots `previousGood` or the built-in bundle.
+ * Quarantines every non-quarantined layer (current or previousGood) whose id or
+ * signed version matches a remote revocation, so the next start boots the
+ * newest remaining good layer or the built-in. Idempotent: Traffic Cop keeps
+ * answering `410` until the app relaunches, and a repeated call must never
+ * walk down `previousGood` quarantining layers that were not revoked.
  */
-export function quarantineActiveLayers(options: {
+export function quarantineRevokedLayers(options: {
   layersRootDir: string;
   components: readonly LayerComponent[];
+  revoked: { version: string | null; layerId: string | null };
   reason: string;
   onLayerEvent?: LayerEventSink;
 }): Array<{ component: LayerComponent; layerId: string; nextCurrent: string | null }> {
   const results: Array<{ component: LayerComponent; layerId: string; nextCurrent: string | null }> = [];
   for (const component of options.components) {
     const store = createLayerStore({ layersRootDir: options.layersRootDir, component, onEvent: options.onLayerEvent });
-    const current = store.readState().current;
-    if (!current) continue;
-    const next = store.quarantine(current, options.reason);
-    results.push({ component, layerId: current, nextCurrent: next.current });
+    const state = store.readState();
+    const candidates = [state.current, ...state.previousGood].filter(
+      (id): id is string => Boolean(id) && !state.quarantined[id as string],
+    );
+    for (const layerId of [...new Set(candidates)]) {
+      const matchesId = options.revoked.layerId != null && options.revoked.layerId === layerId;
+      const version = options.revoked.version ? readLayerVersion(store.layerDirFor(layerId)) : null;
+      const matchesVersion = version != null && compareLayerSemver(version, options.revoked.version!) === 0;
+      if (!matchesId && !matchesVersion) continue;
+      const next = store.quarantine(layerId, options.reason);
+      results.push({ component, layerId, nextCurrent: next.current });
+    }
   }
   return results;
+}
+
+/** The `version` a staged layer's `layer.json` names (only used to match a revocation). */
+function readLayerVersion(layerDir: string): string | null {
+  try {
+    const bytes = fs.readFileSync(path.join(layerDir, LAYER_MANIFEST_FILENAME));
+    if (bytes.length > MAX_RELEASE_BYTES) return null;
+    return str(asRecord(JSON.parse(bytes.toString("utf8")) as unknown)?.version, 64);
+  } catch {
+    return null;
+  }
 }
