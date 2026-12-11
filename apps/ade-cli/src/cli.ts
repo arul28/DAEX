@@ -18785,15 +18785,17 @@ function buildIosSimulatorPlan(
     const bundleIdPrefix = readValue(args, ["--bundle-id-prefix", "--bundle-prefix"]);
     const targetDir = requireValue(readValue(args, ["--dir", "--path"]) ?? firstPositional(args), "folder");
     // Relative to where the command runs, as any shell path is. Inside the
-    // workspace it travels relative to its root, so on another machine
+    // root the service resolves against (the one sent here, else the
+    // workspace), it travels relative to that root, so on another machine
     // (`--machine`) it lands in that machine's copy, not at this path.
+    const roots = rootArgs();
     const absoluteTarget = path.resolve(targetDir);
-    const workspaceRoot = proofCallerRoot().path;
-    const fromRoot = workspaceRoot ? path.relative(workspaceRoot, absoluteTarget) : null;
+    const serviceRoot = typeof roots.projectRoot === "string" ? roots.projectRoot : callerWorkspaceRoot();
+    const fromRoot = path.relative(serviceRoot, absoluteTarget);
     return iosAction("Apple starter", "scaffoldStarter", {
-      ...rootArgs(),
+      ...roots,
       template,
-      targetDir: fromRoot !== null && !fromRoot.startsWith("..") && !path.isAbsolute(fromRoot) ? fromRoot || "." : absoluteTarget,
+      targetDir: !fromRoot.startsWith("..") && !path.isAbsolute(fromRoot) ? fromRoot || "." : absoluteTarget,
       ...(name ? { name } : {}),
       ...(bundleIdPrefix ? { bundleIdPrefix } : {}),
     });

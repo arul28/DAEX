@@ -449,6 +449,8 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
       if (error instanceof ExpoMetroError) markExpected(error, METRO_ERROR_KINDS[error.code]);
       throw error;
     }
+    // Again after the start: a stop that ran while it queued removed the entry.
+    metroLanes.set(key, { laneId, projectDir: appDir });
     mark("metro");
     try {
       if (route === "expo-go" && !server.open.supportsExpoGo) {
