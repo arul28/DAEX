@@ -512,10 +512,15 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
       // use OS-bundled curl (`curl` on macOS/Linux, System32 `curl.exe` on Windows)
       // with a 0600 config file so the loopback token never appears in argv or `ps`.
       const curlConfigPath = path.join(session.sessionDir, "get-2fa.curl");
-      await fs.promises.writeFile(curlConfigPath, `url = ${JSON.stringify(loopbackUrl)}\n`, { mode: 0o600 });
+      await fs.promises.writeFile(
+        curlConfigPath,
+        `url = ${JSON.stringify(loopbackUrl)}\nnoproxy = "127.0.0.1"\n`,
+        { mode: 0o600 },
+      );
       session.helperScriptPath = curlConfigPath;
     } else {
       const helperSource = [
+        'for (const k of ["HTTP_PROXY","http_proxy","ALL_PROXY","all_proxy","NODE_USE_ENV_PROXY"]) delete process.env[k];',
         'const http = require("node:http");',
         `const url = ${JSON.stringify(loopbackUrl)};`,
         "const req = http.get(url, (res) => {",
@@ -536,8 +541,8 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
     const quotedHelper = quotePathForAscShellCommand(session.helperScriptPath, process.platform);
     if (isEmbeddedAdeRuntime()) {
       return process.platform === "win32"
-        ? `curl.exe -fsS -K ${quotedHelper}`
-        : `curl -fsS -K ${quotedHelper}`;
+        ? `curl.exe -fsS --noproxy 127.0.0.1 -K ${quotedHelper}`
+        : `curl -fsS --noproxy 127.0.0.1 -K ${quotedHelper}`;
     }
     const quotedNode = quotePathForAscShellCommand(process.execPath, process.platform);
     // Windows `cmd.exe /c` strips the first and last quote when a command line
