@@ -281,6 +281,7 @@ all project + bundled skills):
 - `daex-lanes-git`: create, sync, commit, push, rebase, or archive lanes.
 - `daex-pr-workflows`: open/update PRs (`daex prs create`, `daex prs body`), checks, reviews, stacks, rebases.
 - `daex-apple` / `daex-android`: iOS simulators (Mac or Cloud iPhone) and Android emulators.
+- `daex-expo`: new Expo or SwiftUI apps from offline starters, and Expo apps in Expo Go with Fast Refresh (`daex expo preview`).
 - `daex-browser` / `daex-app-control` / `daex-computer-use`: drive DAEX's browser, local Electron/desktop apps, or a lane's private screen.
 - `daex-proof-artifacts`: capture and attach screenshots/videos as proof.
 - `daex-harnesses`: pick models, providers, harnesses (`--via`), and accounts.

@@ -322,7 +322,7 @@ export type AppleAgentAction = (typeof APPLE_AGENT_ACTIONS)[number];
  */
 /**
  * The Apple panel's product facts (`ade_feature_used`, `action: "apple_device"`):
- * whether the runtime manager and the iPhone Duo surface are used at all.
+ * whether the runtime manager, the iPhone Duo surface and the Expo flow are used at all.
  * Closed: a spelling not listed here is dropped by the analytics policy, not widened.
  */
 export const APPLE_DEVICE_ANALYTICS_OUTCOMES = [
@@ -334,6 +334,10 @@ export const APPLE_DEVICE_ANALYTICS_OUTCOMES = [
   "duo_skill_added",
   "device_leased",
   "extra_device_created",
+  /* Expo: a preview ran (in Expo Go, or as a compiled build), or an agent wrote an offline starter. */
+  "expo_go_preview",
+  "expo_dev_build_preview",
+  "starter_scaffolded",
 ] as const;
 export type AppleDeviceAnalyticsOutcome = (typeof APPLE_DEVICE_ANALYTICS_OUTCOMES)[number];
 

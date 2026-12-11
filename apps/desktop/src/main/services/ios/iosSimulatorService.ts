@@ -8933,12 +8933,18 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // The preview runs the app on a simulator: macOS only, refused before any install, download or Metro.
     expoPreview: async (previewArgs?: AppleExpoPreviewArgs) => {
       assertDarwin();
-      return expo().preview(previewArgs ?? {});
+      const result = await expo().preview(previewArgs ?? {});
+      args.captureAnalytics?.(result.route === "expo-go" ? "expo_go_preview" : "expo_dev_build_preview");
+      return result;
     },
     expoPreviewStatus: async (statusArgs?: AppleExpoPreviewStatusArgs) => expoPreviewService?.status(statusArgs ?? {}) ?? { servers: [] },
     expoPreviewStop: async (stopArgs?: AppleExpoPreviewStopArgs) => expoPreviewService?.stop(stopArgs ?? {}) ?? { stopped: [] },
     expoSkillsSync: (skillsArgs?: AppleExpoSkillsArgs) => expo().skills(skillsArgs ?? {}),
-    scaffoldStarter: (starterArgs: AppleScaffoldStarterArgs) => scaffoldStarterForAgent(starterArgs, resolveScopedRoot),
+    scaffoldStarter: async (starterArgs: AppleScaffoldStarterArgs) => {
+      const result = await scaffoldStarterForAgent(starterArgs, resolveScopedRoot);
+      args.captureAnalytics?.("starter_scaffolded");
+      return result;
+    },
 
     /* Tests on the lane's own device, DerivedData in the lane's cache. */
     runTests,

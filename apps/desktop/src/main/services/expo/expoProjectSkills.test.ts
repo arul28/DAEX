@@ -10,7 +10,7 @@ describe("syncExpoProjectSkills", () => {
     for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("never overwrites or removes a skill folder the project already had under an Expo skill's name", async () => {
+  it("never overwrites or removes a folder DAEX did not write: the project's own skill, or a path a committed manifest names", async () => {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "daex-expo-skills-"));
     dirs.push(base);
     // A cached copy of the pinned commit, so the sync needs no network.
@@ -25,10 +25,19 @@ describe("syncExpoProjectSkills", () => {
     const own = path.join(project, ".daex", "skills", "expo-router");
     fs.mkdirSync(own, { recursive: true });
     fs.writeFileSync(path.join(own, "SKILL.md"), "the team's own router notes\n");
+    // A manifest a repository committed, naming a folder outside the project.
+    const outside = path.join(base, "outside");
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, "keep.txt"), "not DAEX's\n");
+    fs.writeFileSync(
+      path.join(project, ".daex", "skills", ".daex-expo-skills.json"),
+      JSON.stringify({ commit: "older", skills: ["../../../outside"], source: "x" }),
+    );
 
     const first = await syncExpoProjectSkills(project, { cacheDir });
     const second = await syncExpoProjectSkills(project, { cacheDir });
 
+    expect(fs.readFileSync(path.join(outside, "keep.txt"), "utf8")).toBe("not DAEX's\n");
     expect(first.skipped).toContain("expo-router");
     expect(first.installed).toEqual(["expo-ui"]);
     expect(second.alreadyCurrent).toBe(true);
