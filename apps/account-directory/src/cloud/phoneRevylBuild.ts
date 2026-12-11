@@ -548,15 +548,20 @@ const APP_DIGEST = /^[0-9a-f]{64}$/;
  * No runner, so no claim (`cloud_phone_builds`) and nothing toward the
  * plan's Revyl limit; still held to a build's checks (`mayBuild`).
  */
+/** A UTC day as `YYYY-MM-DD` (`cloud_phone_app_uploads.day`). */
+const utcDay = (at: number): string => new Date(at).toISOString().slice(0, 10);
+
 /**
  * Claims an upload session for this app today, in one batch (the account's
- * earlier days go in it too): a new app takes one of the day's
+ * days before yesterday go in it too: yesterday's stay, so an upload that
+ * crossed midnight still registers): a new app takes one of the day's
  * `APP_UPLOADS_PER_DAY`, the same app again (a retry, another machine) takes
  * one of its `APP_UPLOAD_SESSIONS_PER_APP`. False when neither is left.
  */
-async function claimAppUpload(env: Pick<CloudEnv, "DB">, userId: string, digest: string, day: string): Promise<boolean> {
+async function claimAppUpload(env: Pick<CloudEnv, "DB">, userId: string, digest: string, now: number): Promise<boolean> {
+  const day = utcDay(now);
   const [, claimed] = await env.DB.batch([
-    env.DB.prepare("delete from cloud_phone_app_uploads where user_id = ? and day < ?").bind(userId, day),
+    env.DB.prepare("delete from cloud_phone_app_uploads where user_id = ? and day < ?").bind(userId, utcDay(now - 24 * 60 * 60_000)),
     env.DB.prepare(`insert into cloud_phone_app_uploads (user_id, day, digest, sessions)
       select ?, ?, ?, 1 where (select count(*) from cloud_phone_app_uploads where user_id = ? and day = ?) < ?
         or exists (select 1 from cloud_phone_app_uploads where user_id = ? and day = ? and digest = ?)
@@ -586,8 +591,8 @@ async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: strin
   if (action === "build.app_upload") {
     const size = Number(args.file_size);
     if (!Number.isInteger(size) || size <= 0 || size > 2 * 1024 ** 3) return fail("bad_request", "file_size is the archive's size in bytes, up to 2 GB.", 400);
-    const day = new Date(now).toISOString().slice(0, 10);
-    if (!(await claimAppUpload(env, workspace.user_id, digest, day))) {
+    const day = utcDay(now);
+    if (!(await claimAppUpload(env, workspace.user_id, digest, now))) {
       logCloud("cloud.phone_revyl_app_upload_limited", { userId: workspace.user_id });
       return fail("app_upload_limit", `This account has sent the cloud iPhone its daily limit of new apps (${APP_UPLOADS_PER_DAY} a day, each up to ${APP_UPLOAD_SESSIONS_PER_APP} tries). An app sent before still installs at once; try again tomorrow (UTC).`, 429);
     }

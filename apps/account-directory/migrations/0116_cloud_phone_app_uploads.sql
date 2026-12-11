@@ -6,8 +6,9 @@
 -- machine) counts once, up to `APP_UPLOAD_SESSIONS_PER_APP` upload sessions.
 -- `upload_id` is the app's latest session: `build.app_register` makes a build
 -- only from that session, under that digest. An app found by its contents
--- (`build.app_version`) never counts. The account's earlier days are deleted
--- with its next upload. Additive only: apply before the Worker that reads it.
+-- (`build.app_version`) never counts. The account's days before yesterday are
+-- deleted with its next upload (yesterday's stay, for an upload that crossed
+-- midnight). Additive only: apply before the Worker that reads it.
 create table if not exists cloud_phone_app_uploads (
   user_id text not null,
   day text not null,

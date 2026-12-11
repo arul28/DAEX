@@ -8325,10 +8325,15 @@ describe("ADE Cloud iPhone", () => {
     // A repeat install's lookup is never refused and writes no count.
     expect((await buildCall("build.app_version", { digest: digestOf(APP_UPLOADS_PER_DAY + 1) })).status).toBe(200);
     expect(harness.row("select count(*) as n from cloud_phone_app_uploads where user_id = ?", OWNER)).toEqual({ n: APP_UPLOADS_PER_DAY });
-    // The next UTC day has its own, and the spent day's rows go.
+    // The next UTC day has its own. Yesterday's sessions still register (an upload that crossed midnight), and a
+    // day older than that goes with the next upload.
     clock += 24 * 60 * 60_000;
     expect((await upload(APP_UPLOADS_PER_DAY)).status).toBe(200);
-    expect(harness.row("select count(*) as n from cloud_phone_app_uploads where user_id = ?", OWNER)).toEqual({ n: 1 });
+    await register(1);
+    expect(calls.filter((call) => call === `POST /apps/${BUILD_APP}/builds`)).toHaveLength(2);
+    clock += 24 * 60 * 60_000;
+    expect((await upload(APP_UPLOADS_PER_DAY + 1)).status).toBe(200);
+    expect(harness.row("select count(*) as n from cloud_phone_app_uploads where user_id = ?", OWNER)).toEqual({ n: 2 });
   });
 
   it("one build at a time per account, freed by its end, and its runner time counts in the plan's Revyl limit", async () => {

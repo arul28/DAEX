@@ -505,7 +505,8 @@ daex apple launch --machine cloud   # one command on the phone
   back to that runner, except the daily cap: an account uploads at most 50
   different new apps a UTC day (`APP_UPLOADS_PER_DAY`,
   `cloud_phone_app_uploads`, a row per app digest claimed in the same D1
-  batch that drops its earlier days; the same app again that day counts
+  batch that drops its days before yesterday, so an upload that crossed
+  midnight still registers; the same app again that day counts
   once, for up to 3 upload sessions). `build.app_register` makes a build only
   from the session `build.app_upload` gave that digest. Past it the install is refused (429 `app_upload_limit`) and
   never sent through a runner instead. A lookup of an app sent before adds
