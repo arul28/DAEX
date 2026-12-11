@@ -105,7 +105,7 @@ export function resolveComposerEffortFrame(args: {
   return {
     kind: "top",
     ultra: effort === "ultra" || effort === "ultracode",
-    rgb: reasoningEffortToneRgb(effort, tiers),
+    rgb: reasoningEffortToneRgb(effort, linearTiers),
   };
 }
 

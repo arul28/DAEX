@@ -333,6 +333,7 @@ import {
   codexServerSupportsUserShell,
   codexServerSupportsDeferGoalContinuation,
   codexServerSupportsForkBeforeTurn,
+  codexServerSupportsLocalAudio,
   codexServerSupportsThreadSample,
   CODEX_COMPACTION_STALL_MS,
   parseCodexServerVersion,
@@ -8365,7 +8366,7 @@ function normalizeReasoningEffort(value: unknown): string | null {
 
 function claudeRuntimeEffortForReasoningEffort(effort: string | null | undefined): "low" | "medium" | "high" | "xhigh" | "max" | null {
   if (effort === "low" || effort === "medium" || effort === "high" || effort === "xhigh" || effort === "max") return effort;
-  if (effort === "ultracode") return "xhigh";
+  if (effort === "ultracode" || effort === "persistent") return "xhigh";
   return null;
 }
 
@@ -13665,10 +13666,12 @@ function normalizeDroidSdkReasoningEffort(value: string | null | undefined): Dro
     case "extra-high":
     case "extra_high":
       return "xhigh";
-    // Droid has no Ultracode tier. ADE reads it as xhigh everywhere a
-    // runtime lacks one (Claude's effort, Pi, Grok), and dropping it instead
-    // left the previous turn's effort in force.
+    // Droid has no Ultracode/Ultra/Persistent tiers. ADE reads them as xhigh
+    // everywhere a runtime lacks them (Claude's effort, Pi, Grok), and dropping
+    // them instead left the previous turn's effort in force.
+    case "ultra":
     case "ultracode":
+    case "persistent":
       return "xhigh";
     default:
       return null;
@@ -17259,46 +17262,31 @@ export function createAgentChatService(args: {
       }
       if (attachment.type === "file") {
         const agentPath = attachmentAgentPath(attachment);
-        const audioMedia = attachmentMedia(attachment, agentPath);
-        if (audioMedia?.kind === "audio") {
-          const byteLength = resolvedAttachmentDiskSize(attachment);
-          let loadedBytes: Buffer | null = null;
-          // Check model capability, format, and disk size before reading bytes.
-          const preflight = codexAudioAttachmentDecision({
-            attachment,
-            agentPath,
-            supportsAudioInput: options?.supportsAudioInput === true,
-            byteLength,
+        const decision = await codexAudioAttachmentDecision({
+          attachment,
+          agentPath,
+          supportsAudioInput: options?.supportsAudioInput === true,
+          byteLength: resolvedAttachmentDiskSize(attachment),
+          readBytes: async () => {
+            try {
+              return await readResolvedAttachmentBytes(attachment);
+            } catch {
+              return null;
+            }
+          },
+        });
+        if (decision?.inline) {
+          const stagedPath = await stageAttachmentForCodexInput(attachment, {
+            bytes: Buffer.from(decision.bytes),
+            requiredExtension: decision.extension,
           });
-          if (preflight && !preflight.inline && preflight.reason !== "invalid_bytes") {
-            items.push({ type: "text", text: preflight.hint, text_elements: [] });
-            continue;
-          }
-          try {
-            loadedBytes = await readResolvedAttachmentBytes(attachment);
-          } catch {
-            loadedBytes = null;
-          }
-          const decision = codexAudioAttachmentDecision({
-            attachment,
-            agentPath,
-            supportsAudioInput: options?.supportsAudioInput === true,
-            byteLength: loadedBytes?.byteLength ?? byteLength,
-            readBytes: () => loadedBytes,
-          });
-          if (decision?.inline && loadedBytes) {
-            const stagedPath = await stageAttachmentForCodexInput(attachment, {
-              bytes: loadedBytes,
-              requiredExtension: decision.extension,
-            });
-            items.push({ type: "text", text: decision.pathText, text_elements: [] });
-            items.push({ type: "localAudio", path: stagedPath });
-            continue;
-          }
-          if (decision && !decision.inline) {
-            items.push({ type: "text", text: decision.hint, text_elements: [] });
-            continue;
-          }
+          items.push({ type: "text", text: decision.pathText, text_elements: [] });
+          items.push({ type: "localAudio", path: stagedPath });
+          continue;
+        }
+        if (decision) {
+          items.push({ type: "text", text: decision.hint, text_elements: [] });
+          continue;
         }
       }
       const stagedPath = await stageAttachmentForCodexInput(attachment);
@@ -38976,7 +38964,8 @@ export function createAgentChatService(args: {
       });
 
       input.push(...await buildCodexAttachmentInputItems(resolvedAttachments, {
-        supportsAudioInput: codexModelSupportsAudioInput(managed.session),
+        supportsAudioInput: codexServerSupportsLocalAudio(runtime.serverVersion)
+          && codexModelSupportsAudioInput(managed.session),
       }));
       // Before the turn-start window: a catalog read here must not widen the
       // span in which a queued `turn/started` is taken as this turn.
@@ -82738,7 +82727,8 @@ export function createAgentChatService(args: {
         });
       }
       input.push(...await buildCodexAttachmentInputItems(preparedSteer.resolvedAttachments, {
-        supportsAudioInput: codexModelSupportsAudioInput(managed.session),
+        supportsAudioInput: codexServerSupportsLocalAudio(runtime.serverVersion)
+          && codexModelSupportsAudioInput(managed.session),
       }));
 
       let deliveredTurnId = runtime.activeTurnId;

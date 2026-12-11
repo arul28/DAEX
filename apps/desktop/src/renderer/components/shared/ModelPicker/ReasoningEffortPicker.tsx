@@ -113,7 +113,7 @@ export function reasoningChipLabel(
   if (lower === "max") return "Max";
   if (lower === "ultra") return "Ultra";
   if (lower === "ultracode") return "Ultra";
-  if (lower === "persistent") return "∞ Persistent";
+  if (lower === "persistent") return "∞";
   return capitalizeWord(lower.slice(0, 3));
 }
 
@@ -134,14 +134,16 @@ export function reasoningEffortTierLabel(tier: string, useCodex56Labels = false)
 
 /** The footer's colour for an effort on a model's tiers, so a chip can match it. */
 export function reasoningEffortToneColor(effort: string | null, tiers: readonly string[]): string {
-  const index = effort ? tiers.indexOf(effort) : -1;
-  return REASONING_TONE_STYLES[reasoningToneKeyForTier(effort, index, tiers.length)].color;
+  const linearTiers = tiers.filter((tier) => tier !== "persistent");
+  const index = effort ? linearTiers.indexOf(effort) : -1;
+  return REASONING_TONE_STYLES[reasoningToneKeyForTier(effort, index, linearTiers.length)].color;
 }
 
 /** The same tone as space-separated RGB, for tinted fills (`rgba(var / a)`). */
 export function reasoningEffortToneRgb(effort: string | null, tiers: readonly string[]): string {
-  const index = effort ? tiers.indexOf(effort) : -1;
-  return REASONING_TONE_STYLES[reasoningToneKeyForTier(effort, index, tiers.length)].rgb;
+  const linearTiers = tiers.filter((tier) => tier !== "persistent");
+  const index = effort ? linearTiers.indexOf(effort) : -1;
+  return REASONING_TONE_STYLES[reasoningToneKeyForTier(effort, index, linearTiers.length)].rgb;
 }
 
 type ReasoningToneKey = "auto" | "low" | "steady" | "smart" | "deep" | "max" | "ultra" | "persistent";
@@ -445,7 +447,10 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
         commitEffort("persistent");
         return;
       }
-      const fallback = lastLinearEffortRef.current
+      const rememberedLinear = lastLinearEffortRef.current && sliderTiers.includes(lastLinearEffortRef.current)
+        ? lastLinearEffortRef.current
+        : null;
+      const fallback = rememberedLinear
         ?? (descriptor?.defaultReasoningEffort && sliderTiers.includes(descriptor.defaultReasoningEffort)
           ? descriptor.defaultReasoningEffort
           : sliderTiers[0] ?? null);
@@ -841,8 +846,6 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
               isUltraActive && "ade-reasoning-effort-content-ultra",
             )}
             data-reasoning-ultra={isUltraActive ? "true" : undefined}
-            role="radiogroup"
-            aria-label="Reasoning effort"
             style={{
               "--reasoning-fill-rgb": activeTone.rgb,
             } as React.CSSProperties}
@@ -878,7 +881,8 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
                 onPointerCancel={handleTrackPointerCancel}
                 onLostPointerCapture={handleTrackLostPointerCapture}
                 onClickCapture={handleTrackClickCapture}
-                role="presentation"
+                role="radiogroup"
+                aria-label="Reasoning effort"
                 style={{
                   "--reasoning-slider-thumb-position": thumbLeft,
                 } as React.CSSProperties}
@@ -934,7 +938,13 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
               </p>
             ) : null}
             {hasPersistent ? (
-              <PersistentSwitchRow
+              <PickerSwitchRow
+                label="Persistent"
+                leadingGlyph="∞"
+                leadingGlyphColor={isPersistentActive ? toneText(REASONING_TONE_STYLES.persistent.color) : undefined}
+                description="Keep working autonomously on long-running tasks (up to 24h)."
+                tone="persistent"
+                dataAttr="data-reasoning-persistent-switch"
                 active={isPersistentActive}
                 disabled={disabled}
                 onChange={handlePersistentToggle}
@@ -942,14 +952,18 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
             ) : null}
             {messageActions?.items.length ? <MessageActionChips actions={messageActions} disabled={disabled} /> : null}
             {daybreak ? (
-              <DaybreakSwitchRow
+              <PickerSwitchRow
+                label="Daybreak"
                 description={daybreak.blocked?.reason === "enrollmentRequired"
                   ? "Your OpenAI account needs to enroll in Daybreak before this chat can use it."
                   : daybreak.blocked?.reason === "unavailableForModel"
                     ? "Daybreak isn't available for this model."
                     : "Broader access for authorized cybersecurity work in this chat."}
-                control={daybreak}
+                tone="daybreak"
+                dataAttr="data-reasoning-daybreak-switch"
+                active={daybreak.active}
                 disabled={disabled || Boolean(daybreak.blocked)}
+                onChange={daybreak.onChange}
               />
             ) : null}
             {daybreak?.blocked?.enrollUrl ? (
@@ -1007,19 +1021,31 @@ function PickerPopover({
 }
 
 /**
- * Codex's Persistent mode (`effort: "persistent"` on GPT-6.3 Astra): shown as a
- * switch under the linear effort slider rather than a 7th stop on the track.
- * Turning it on replaces the linear effort; picking any slider stop turns it off.
+ * Shared switch row shown under the linear effort slider (Codex Persistent mode
+ * and Daybreak).
  */
-function PersistentSwitchRow({
+function PickerSwitchRow({
+  label,
+  leadingGlyph,
+  leadingGlyphColor,
+  description,
+  tone,
+  dataAttr,
   active,
   disabled,
   onChange,
 }: {
+  label: string;
+  leadingGlyph?: string;
+  leadingGlyphColor?: string;
+  description: string;
+  tone: "persistent" | "daybreak";
+  dataAttr: "data-reasoning-persistent-switch" | "data-reasoning-daybreak-switch";
   active: boolean;
   disabled: boolean;
   onChange: (active: boolean) => void;
 }) {
+  const dataProps = { [dataAttr]: "true" };
   return (
     <>
       <div className="mx-0.5 mt-2.5 h-px bg-fg/[0.06]" />
@@ -1028,55 +1054,25 @@ function PersistentSwitchRow({
         role="switch"
         aria-checked={active}
         disabled={disabled}
-        data-reasoning-persistent-switch="true"
+        {...dataProps}
         onClick={(event) => {
           event.stopPropagation();
           onChange(!active);
         }}
-        className="mt-1.5 flex w-full items-center justify-between gap-3 rounded-lg px-1 py-1.5 text-left outline-none focus-visible:ring-1 focus-visible:ring-fg/25"
+        className="mt-1.5 flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg px-1 py-1.5 text-left outline-none transition-colors hover:bg-fg/[0.04] focus-visible:ring-1 focus-visible:ring-fg/25 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
       >
         <span className="flex min-w-0 flex-col gap-1">
-          <span className="self-start font-sans text-[12px] font-semibold leading-none text-fg/85">∞ Persistent</span>
-          <span className="font-sans text-[10px] leading-4 text-muted-fg/60">
-            Keep working autonomously on long-running tasks (up to 24h).
+          <span className="flex items-center gap-1.5 self-start font-sans text-[12px] font-semibold leading-none text-fg/85">
+            {leadingGlyph ? (
+              <span aria-hidden style={leadingGlyphColor ? { color: leadingGlyphColor } : undefined}>
+                {leadingGlyph}
+              </span>
+            ) : null}
+            <span>{label}</span>
           </span>
-        </span>
-        <span aria-hidden className="ade-picker-switch" data-tone="persistent" data-on={active ? "true" : "false"} />
-      </button>
-    </>
-  );
-}
-
-/**
- * Codex's Daybreak under the effort levels: a chat setting that stacks on any
- * level rather than being one.
- */
-function DaybreakSwitchRow({
-  description,
-  control,
-  disabled,
-}: {
-  description: string;
-  control: { active: boolean; onChange: (active: boolean) => void };
-  disabled: boolean;
-}) {
-  return (
-    <>
-      <div className="mx-0.5 mt-2.5 h-px bg-fg/[0.06]" />
-      <button
-        type="button"
-        role="switch"
-        aria-checked={control.active}
-        disabled={disabled}
-        data-reasoning-daybreak-switch="true"
-        onClick={() => control.onChange(!control.active)}
-        className="mt-1.5 flex w-full items-center justify-between gap-3 rounded-lg px-1 py-1.5 text-left outline-none focus-visible:ring-1 focus-visible:ring-fg/25"
-      >
-        <span className="flex min-w-0 flex-col gap-1">
-          <span className="self-start font-sans text-[12px] font-semibold leading-none text-fg/85">Daybreak</span>
           <span className="font-sans text-[10px] leading-4 text-muted-fg/60">{description}</span>
         </span>
-        <span aria-hidden className="ade-picker-switch" data-tone="daybreak" data-on={control.active ? "true" : "false"} />
+        <span aria-hidden className="ade-picker-switch" data-tone={tone} data-on={active ? "true" : "false"} />
       </button>
     </>
   );

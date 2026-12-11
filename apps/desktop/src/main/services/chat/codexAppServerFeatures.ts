@@ -112,4 +112,13 @@ export function codexServerSupportsAccountVoiceSettings(version: CodexAppServerV
   return codexServerAtLeast(version, 174);
 }
 
+/**
+ * `localAudio` turn input blocks (0.177+, introduced alongside GPT-6.3 Astra).
+ * Older servers (and unknown versions) get a path hint instead so a turn is
+ * never rejected with an unknown input type.
+ */
+export function codexServerSupportsLocalAudio(version: CodexAppServerVersion | null): boolean {
+  return codexServerAtLeast(version, 177);
+}
+
 export type { ContextCompactFailReason as CodexCompactionFailReason } from "../../../shared/contextCompaction";

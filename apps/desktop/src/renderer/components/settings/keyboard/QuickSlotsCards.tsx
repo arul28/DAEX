@@ -7,6 +7,7 @@ import {
   type QuickSlot,
 } from "../../../../shared/quickSlots";
 import type { KeybindingsSnapshot } from "../../../../shared/types";
+import { THINKING_LEVELS } from "../../../../shared/types/models";
 import { resolveModelDescriptor } from "../../../../shared/modelRegistry";
 import { quickSlotChordConflict, resolveBindingChords, type KeyboardPlatform } from "../../../../shared/keybindingEditor";
 import { modifierChordLabel } from "../../../lib/platform";
@@ -27,7 +28,9 @@ import "../../../quickSlots/quickSlots.css";
 import { markFoundHere } from "../../../onboarding/foundFeatures";
 
 /** Every thinking level ADE knows, for a model id the registry does not. */
-const PROFILE_EFFORT_FALLBACK: readonly string[] = ["low", "medium", "high", "xhigh", "max", "ultra", "ultracode", "persistent"];
+const PROFILE_EFFORT_FALLBACK: readonly string[] = THINKING_LEVELS.filter(
+  (tier) => tier !== "none" && tier !== "minimal",
+);
 
 const GROUP_ORDER: QuickSlotCommand["group"][] = ["Chat", "Model", "Lane", "Tools", "Navigate"];
 

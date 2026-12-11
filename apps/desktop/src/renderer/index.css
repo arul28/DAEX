@@ -6067,7 +6067,7 @@ button, [role="button"] {
   height: 16px;
   flex-shrink: 0;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.12);
+  background: color-mix(in srgb, var(--color-fg) 14%, transparent);
   transition: background-color 160ms ease;
 }
 
@@ -6079,7 +6079,7 @@ button, [role="button"] {
   width: 12px;
   height: 12px;
   border-radius: 999px;
-  background: rgba(228, 228, 231, 0.85);
+  background: color-mix(in srgb, var(--color-fg) 80%, var(--color-bg));
   transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 160ms ease;
 }
 
@@ -6088,7 +6088,7 @@ button, [role="button"] {
 }
 
 .ade-picker-switch[data-tone="persistent"][data-on="true"] {
-  background: linear-gradient(120deg, #f59e0b, #fcd34d);
+  background: linear-gradient(120deg, #b45309, #d97706);
 }
 
 .ade-picker-switch[data-on="true"]::after {

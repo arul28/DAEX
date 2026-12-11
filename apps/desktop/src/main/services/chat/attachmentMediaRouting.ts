@@ -216,20 +216,34 @@ const CODEX_LOCAL_AUDIO_EXTENSION_BY_MIME: Readonly<Record<string, string>> = {
 export type CodexAudioSkipReason = "unsupported_model" | "unsupported_format" | "too_large" | "invalid_bytes";
 
 export type CodexAudioAttachmentDecision =
-  | { inline: true; media: AttachmentMedia; extension: string; pathText: string }
+  | { inline: true; media: AttachmentMedia; extension: string; pathText: string; bytes: Uint8Array }
   | { inline: false; media: AttachmentMedia; reason: CodexAudioSkipReason; hint: string };
+
+function codexAudioTooLargeDecision(agentPath: string, media: AttachmentMedia, byteLength: number): CodexAudioAttachmentDecision {
+  return {
+    inline: false,
+    media,
+    reason: "too_large",
+    hint: mediaAttachmentPathHint(
+      agentPath,
+      media.type,
+      `it is ${formatAttachmentSize(byteLength)}, over the ${formatAttachmentSize(MAX_CHAT_ATTACHMENT_BYTES)} inline limit`,
+    ),
+  };
+}
 
 /**
  * Whether a Codex attachment is an audio file that can go as `localAudio`, or
  * needs a path hint instead. Returns null for non-audio attachments.
+ * Checks model capability, format, and disk size before invoking `readBytes`.
  */
-export function codexAudioAttachmentDecision(args: {
+export async function codexAudioAttachmentDecision(args: {
   attachment: { type: string; mimeType?: string | null };
   agentPath: string;
   supportsAudioInput: boolean;
-  readBytes?: () => Uint8Array | null;
+  readBytes?: () => Promise<Uint8Array | null> | Uint8Array | null;
   byteLength?: number | null;
-}): CodexAudioAttachmentDecision | null {
+}): Promise<CodexAudioAttachmentDecision | null> {
   const media = attachmentMedia(args.attachment, args.agentPath);
   if (!media || media.kind !== "audio") return null;
   if (!args.supportsAudioInput) {
@@ -245,30 +259,12 @@ export function codexAudioAttachmentDecision(args: {
     };
   }
   if (args.byteLength != null && args.byteLength > MAX_CHAT_ATTACHMENT_BYTES) {
-    return {
-      inline: false,
-      media,
-      reason: "too_large",
-      hint: mediaAttachmentPathHint(
-        args.agentPath,
-        media.type,
-        `it is ${formatAttachmentSize(args.byteLength)}, over the ${formatAttachmentSize(MAX_CHAT_ATTACHMENT_BYTES)} inline limit`,
-      ),
-    };
+    return codexAudioTooLargeDecision(args.agentPath, media, args.byteLength);
   }
-  const bytes = args.readBytes?.() ?? null;
-  const resolvedLength = args.byteLength ?? bytes?.byteLength ?? null;
+  const bytes = (await args.readBytes?.()) ?? null;
+  const resolvedLength = bytes?.byteLength ?? args.byteLength ?? null;
   if (resolvedLength != null && resolvedLength > MAX_CHAT_ATTACHMENT_BYTES) {
-    return {
-      inline: false,
-      media,
-      reason: "too_large",
-      hint: mediaAttachmentPathHint(
-        args.agentPath,
-        media.type,
-        `it is ${formatAttachmentSize(resolvedLength)}, over the ${formatAttachmentSize(MAX_CHAT_ATTACHMENT_BYTES)} inline limit`,
-      ),
-    };
+    return codexAudioTooLargeDecision(args.agentPath, media, resolvedLength);
   }
   if (!bytes || !mediaBytesMatchKind(bytes, "audio")) {
     return {
@@ -283,5 +279,6 @@ export function codexAudioAttachmentDecision(args: {
     media,
     extension,
     pathText: mediaAttachedText(args.agentPath, media.type),
+    bytes,
   };
 }

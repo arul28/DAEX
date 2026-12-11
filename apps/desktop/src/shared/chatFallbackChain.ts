@@ -550,7 +550,7 @@ export function sameFallbackStep(
 }
 
 const KNOWN_EFFORTS: ReadonlySet<string> = new Set([
-  "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultracode", "default",
+  "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultracode", "persistent", "default",
 ]);
 
 /**

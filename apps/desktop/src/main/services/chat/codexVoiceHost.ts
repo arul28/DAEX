@@ -41,7 +41,7 @@ export type CodexVoiceHostNotification = { method: string; params: Record<string
 export type CodexVoiceHost = {
   threadId: string;
   serverVersion: CodexAppServerVersion | null;
-  request: <T = unknown>(method: string, params: unknown) => Promise<T>;
+  request: <T = unknown>(method: string, params: unknown, options?: { timeoutMs?: number }) => Promise<T>;
   close: () => void;
 };
 
@@ -87,14 +87,15 @@ export async function startCodexVoiceHost(args: {
     proc.stdin.write(`${JSON.stringify(message)}\n`);
   };
 
-  const request = <T = unknown>(method: string, params: unknown): Promise<T> => {
+  const request = <T = unknown>(method: string, params: unknown, options?: { timeoutMs?: number }): Promise<T> => {
     if (closed) return Promise.reject(new Error("The voice host has stopped."));
     const id = `voice-${nextId++}`;
+    const timeoutMs = options?.timeoutMs ?? REQUEST_TIMEOUT_MS;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error(`Codex did not answer ${method} in time.`));
-      }, REQUEST_TIMEOUT_MS);
+      }, timeoutMs);
       pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
       write({ id, method, params });
     });

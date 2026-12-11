@@ -1822,6 +1822,7 @@ function applyManifestOverlay(manifest: ModelManifest, adeVersion: string | null
         if (
           key === "reasoningTiers"
           && Array.isArray(value)
+          && value.length > 0
           && Array.isArray(existing.reasoningTiers)
           && existing.reasoningTiers.includes("persistent")
           && !value.includes("persistent")
