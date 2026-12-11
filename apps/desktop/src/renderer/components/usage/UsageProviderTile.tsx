@@ -311,7 +311,11 @@ export function ProviderBentoTile({
         onClick={onToggle}
         aria-expanded={expanded}
         aria-controls={expanded ? trayId : undefined}
-        aria-label={`${expanded ? "Collapse" : "Expand"} ${providerLabel} details${left != null ? ` · ${left}% left` : ""}`}
+        aria-label={`${expanded ? "Collapse" : "Expand"} ${providerLabel} details${left != null ? ` · ${left}% left` : ""}${
+          secondaryWindows.length > 0
+            ? ` · ${secondaryWindows.map((card) => `${usageWindowShortKind({ label: card.label })} ${Math.round(card.percentLeft)}%`).join(" · ")}`
+            : ""
+        }`}
       >
         <div className="usage-bento-hero">
           <div className="usage-bento-stat">
@@ -335,20 +339,21 @@ export function ProviderBentoTile({
 
         {secondaryWindows.length > 0 ? (
           <div className="usage-bento-windows">
-            {secondaryWindows.map((card) => (
-              <span
-                key={card.key}
-                className="usage-bento-window"
-                data-level={usageLeftLevel(card.percentLeft) ?? undefined}
-              >
-                <UsageWindowMarks window={{ label: card.label }} size={11} />
-                <span className="usage-bento-window-kind">{usageWindowShortKind({ label: card.label })}</span>
-                {usageWindowFamilyName({ label: card.label }) ? (
-                  <span className="usage-bento-window-family">{usageWindowFamilyName({ label: card.label })}</span>
-                ) : null}
-                <b>{Math.round(card.percentLeft)}%</b>
-              </span>
-            ))}
+            {secondaryWindows.map((card) => {
+              const familyName = usageWindowFamilyName({ label: card.label });
+              return (
+                <span
+                  key={card.key}
+                  className="usage-bento-window"
+                  data-level={usageLeftLevel(card.percentLeft) ?? undefined}
+                >
+                  <UsageWindowMarks window={{ label: card.label }} size={11} />
+                  <span className="usage-bento-window-kind">{usageWindowShortKind({ label: card.label })}</span>
+                  {familyName ? <span className="usage-bento-window-family">{familyName}</span> : null}
+                  <b>{Math.round(card.percentLeft)}%</b>
+                </span>
+              );
+            })}
           </div>
         ) : null}
 
