@@ -11,6 +11,7 @@ import {
   type CloudAccountState,
 } from "../../../shared/adeCloud";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
+import { openInviteDialog } from "../../lib/invitePill";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { cn } from "../ui/cn";
@@ -134,7 +135,10 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
           {canInvite ? (
             <button
               type="button"
-              onClick={() => open("cloud-invite")}
+              onClick={() => {
+                onNavigate();
+                openInviteDialog("header");
+              }}
               aria-label={`Invite friends, get ${words.noun}`}
               title={`Invite friends, get ${words.noun}`}
             >

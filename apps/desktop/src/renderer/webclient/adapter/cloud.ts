@@ -1,4 +1,4 @@
-import { cloudCatalogOf, hasCloudAccountHours, isCloudInstanceId, isGravityUrl } from "../../../shared/adeCloud";
+import { cloudCatalogOf, hasCloudAccountHours, isCloudInstanceId, isGravityUrl, readCloudInviteRefusalReason, readCloudReferralSummary, type CloudInviteRedeemOutcome } from "../../../shared/adeCloud";
 import { cloudMachineOfInstance } from "../../../shared/cloudMachineOfInstance";
 import { cloudMachineRefusal, runCloudMachineLifecycleAction } from "../../../shared/cloudMachineActions";
 import { CloudApiError, cloudSponsoredRefusalOf, type CloudApiClient } from "../../../shared/cloudApiClient";
@@ -564,6 +564,19 @@ export function createWebCloudNamespace(
       } catch (error) {
         forwardSignalToSentry("web.cloud_computer_status_failed", { code: error instanceof CloudApiError ? error.code : null }, "cloud_computer_status_failed", "info");
         return null;
+      }
+    },
+    // Enter a friend's invite: an account call, so the web app needs no computer for it (the desktop's `redeemInvite`).
+    redeemInvite: async (code: string): Promise<CloudInviteRedeemOutcome> => {
+      const api = webAccountCloudApi(accountClient);
+      if (!api) throw new Error("Sign in to enter an invite.");
+      try {
+        const body = await api.redeemInvite(code);
+        return { ok: true, rewarded: body?.rewarded === true, referral: readCloudReferralSummary(body?.referral) };
+      } catch (error) {
+        const reason = error instanceof CloudApiError && error.code === "invite_refused" ? readCloudInviteRefusalReason(error.reason ?? error.detail?.reason) : null;
+        if (!reason) throw error;
+        return { ok: false, reason, message: error instanceof Error ? error.message : "That invite didn't work." };
       }
     },
     // The account server runs the code on that computer; no machine connection needed.

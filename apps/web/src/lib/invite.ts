@@ -25,14 +25,14 @@ export function inviteCodeFrom(raw: string | undefined): string | null {
   return INVITE_CODE.test(code) ? code : null;
 }
 
-/** What "Open in ADE" opens (`CLOUD_INVITE_DEEPLINK_BASE`): the app fills the code in Settings › Account. */
+/** What "Open in DAEX" opens (`CLOUD_INVITE_DEEPLINK_BASE`): the app fills the code in Settings › Account. */
 export const inviteAppLink = (code: string): string => `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://invite/${code}`;
 
 /** What every plan includes, the free one too: "Unlimited Small computers". */
 export const FREE_OFFER = CLOUD_SMALL_UNLIMITED_SHORT;
 /** What an invite adds for both people: hours (or credits) for the computers bigger than Small. */
 const INVITE_REWARD_HOURS = INVITE_RULES.rewardHours;
-/** "10 extra cloud credits for bigger computers". */
+/** "<N> extra cloud credits for bigger computers" (N from the invite rules). */
 export const INVITE_REWARD_LINE = `${INVITE_REWARD_HOURS} extra cloud ${INVITE_REWARD_HOURS === 1 ? UNIT.one : UNIT.many} for ${UNIT.spenders}`;
 /** The reward line for the visitor's prices: Pricing v3 shows its credits (ten times as many, the same hours). */
 export function inviteRewardLine(view: PricingView): string {

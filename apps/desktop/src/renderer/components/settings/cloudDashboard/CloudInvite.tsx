@@ -9,6 +9,7 @@ import {
   type CloudReferralSummary,
 } from "../../../../shared/adeCloud";
 import { captureInviteAnalytics } from "../../../lib/invitePill";
+import { clearPendingInvite } from "../../../lib/pendingInvite";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { showToast } from "../../app/toast/toastStore";
 import "./cloudDashboard.css";
@@ -48,6 +49,8 @@ export function InviteCodeBox({
     try {
       const outcome = await redeem(value);
       if (outcome.ok) {
+        // A code held for after sign-in is spent: `PendingInviteRedeemer` must not try it again.
+        clearPendingInvite();
         captureInviteAnalytics({ action: "invite_code_entered", outcome: "accepted" });
         const reward = formatCloudHours(outcome.referral?.rewardMilli || CLOUD_REFERRAL_REWARD_MILLI, scale);
         showToast({
@@ -94,79 +97,122 @@ export function InviteCodeBox({
 }
 
 /**
- * The dashboard's invite card: the person's own link to share, how many
- * friends joined and the credits from invites, and (while they may) a box to enter
- * someone else's invite.
+ * The invite's content: the person's own link to share, how many friends
+ * joined and the credits from invites, and (while they may) a box to enter
+ * someone else's invite. The dashboard's card and the invite window
+ * (`InviteFriendsDialogHost`) both show it.
  */
-export function CloudInviteCard({ account, onChanged }: { account: CloudAccountState; onChanged: () => void }) {
-  const referral = cloudReferralOf(account);
+export function CloudInviteBody({
+  account,
+  referral,
+  onChanged,
+  copiedFrom,
+}: {
+  account: CloudAccountState;
+  referral: CloudReferralSummary;
+  onChanged: () => void;
+  /** Where Copy link was pressed, for the invite funnel. */
+  copiedFrom: string;
+}) {
   const [copied, setCopied] = useState(false);
   const { noun, Noun, scale } = cloudUnitWords(account);
-  if (!referral) return null;
   const reward = formatCloudHours(referral.rewardMilli, scale);
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(referral.link);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1600);
-      captureInviteAnalytics({ action: "invite_link_copied", outcome: "from_dashboard" });
+      captureInviteAnalytics({ action: "invite_link_copied", outcome: copiedFrom });
     } catch {
       showToast({ tone: "error", title: "Couldn't copy the link", message: referral.link });
     }
   };
+  return (
+    <div className="kit-card-body adecd-invite-body">
+      <div className="adecd-invite-main">
+        <p className="adecd-lead">
+          {referral.rewardsLeft > 0
+            ? `Send this link to a friend. When their first chat runs on ${BRAND.CLOUD_NAME}, you both get ${reward} free ${noun}. They never expire, and they're used after your plan's ${noun}.`
+            : `You've used all ${referral.rewardLimit} invite rewards. Friends can still join with your link, but it won't add ${noun} any more.`}
+        </p>
+        <div className="adecd-invite-link">
+          <span className="kit-num" title={referral.link}>{referral.link}</span>
+          <button type="button" className="kit-btn kit-btn-primary adecd-brandbtn" data-size="sm" onClick={() => void copy()}>
+            {copied ? <><Check size={12} weight="bold" />Copied</> : <><Copy size={12} />Copy link</>}
+          </button>
+        </div>
+      </div>
+      <dl className="adecd-invite-stats">
+        <div className="kit-panel"><dt>Friends joined</dt><dd className="kit-num" data-face="ui">{referral.friendsJoined}</dd></div>
+        <div className="kit-panel"><dt>{Noun} from invites</dt><dd className="kit-num" data-face="ui">{formatCloudHours(referral.hoursEarnedMilli, scale)}</dd></div>
+        <div className="kit-panel"><dt>Invites left</dt><dd className="kit-num" data-face="ui">{referral.rewardsLeft} of {referral.rewardLimit}</dd></div>
+      </dl>
+      {referral.canEnterCode && !referral.hasReferrer ? (
+        <div className="adecd-invite-friend">
+          <b>Were you invited?</b>
+          <small>{referral.enterCodeUntil ? `Add the link or code by ${formatCloudDate(referral.enterCodeUntil)}.` : "Add the link or code."}</small>
+          <InviteCodeBox onDone={onChanged} noun={noun} scale={scale} />
+        </div>
+      ) : referral.hasReferrer ? (
+        <p className="adecd-invite-note">
+          {referral.referredState === "rewarded"
+            ? `You were invited, and you both got ${reward} ${noun}.`
+            : referral.referredState === "refused"
+              ? `You were invited, but that invite can't give ${noun} on this account.`
+              : `You were invited. You both get ${reward} ${noun} when your first chat runs on ${BRAND.CLOUD_NAME}.`}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/** The dashboard's invite card (`#cloud-invite`). */
+export function CloudInviteCard({ account, onChanged }: { account: CloudAccountState; onChanged: () => void }) {
+  const referral = cloudReferralOf(account);
+  const { noun } = cloudUnitWords(account);
+  if (!referral) return null;
   return (
     <section id="cloud-invite" className="kit-card adecd-card adecd-invite" aria-label="Invite friends">
       <header className="kit-card-head">
         <Gift size={14} />
         Invite friends, get free cloud {noun}
       </header>
-      <div className="kit-card-body adecd-invite-body">
-        <div className="adecd-invite-main">
-          <p className="adecd-lead">
-            When a friend you invite runs their first chat on {BRAND.CLOUD_NAME}, you both get {reward} free {noun}. They never expire, and they're used after your plan's {noun}.
-          </p>
-          <div className="adecd-invite-link">
-            <span className="kit-num" title={referral.link}>{referral.link}</span>
-            <button type="button" className="kit-btn kit-btn-primary adecd-brandbtn" data-size="sm" onClick={() => void copy()}>
-              {copied ? <><Check size={12} weight="bold" />Copied</> : <><Copy size={12} />Copy link</>}
-            </button>
-          </div>
-        </div>
-        <dl className="adecd-invite-stats">
-          <div className="kit-panel"><dt>Friends joined</dt><dd className="kit-num" data-face="ui">{referral.friendsJoined}</dd></div>
-          <div className="kit-panel"><dt>{Noun} from invites</dt><dd className="kit-num" data-face="ui">{formatCloudHours(referral.hoursEarnedMilli, scale)}</dd></div>
-          <div className="kit-panel"><dt>Invites left</dt><dd className="kit-num" data-face="ui">{referral.rewardsLeft} of {referral.rewardLimit}</dd></div>
-        </dl>
-        {referral.canEnterCode && !referral.hasReferrer ? (
-          <div className="adecd-invite-friend">
-            <b>Were you invited?</b>
-            <small>{referral.enterCodeUntil ? `Add the link or code by ${formatCloudDate(referral.enterCodeUntil)}.` : "Add the link or code."}</small>
-            <InviteCodeBox onDone={onChanged} noun={noun} scale={scale} />
-          </div>
-        ) : referral.hasReferrer ? (
-          <p className="adecd-invite-note">
-            {referral.referredState === "rewarded"
-              ? `You were invited, and you both got ${reward} ${noun}.`
-              : referral.referredState === "refused"
-                ? `You were invited, but that invite can't give ${noun} on this account.`
-                : `You were invited. You both get ${reward} ${noun} when your first chat runs on ${BRAND.CLOUD_NAME}.`}
-          </p>
-        ) : null}
-      </div>
+      <CloudInviteBody account={account} referral={referral} onChanged={onChanged} copiedFrom="from_dashboard" />
     </section>
   );
 }
 
 /**
  * Settings › Account: "Were you invited?", for 30 days after the account was
- * made and only while ADE Cloud is on for it. An `ade://invite/<CODE>` link
- * opens here with `?invite=<CODE>` filled in.
+ * made and only while DAEX Cloud is on for it. A `daex://invite/<CODE>` link
+ * opens here with `?invite=<CODE>` filled in; on an account that can't take
+ * one, the link gets a line saying why instead of nothing.
  */
 export function AccountInviteFact({ account, inviteParam }: { account: CloudAccountState | null; inviteParam: string | null }) {
   const [done, setDone] = useState(false);
   const referral = cloudReferralOf(account);
   const { noun, scale } = cloudUnitWords(account);
-  if (!referral || done || !referral.canEnterCode || referral.hasReferrer) return null;
+  if (!referral || done) return null;
+  if (!referral.canEnterCode || referral.hasReferrer) {
+    // An invite link opened here on an account that can't take one: say why, not nothing.
+    if (!inviteParam) return null;
+    return (
+      <div className="ade-acct-fact" id="account-invite" data-settings-anchor="account-invite">
+        <dt><Gift size={13} weight="bold" />Invite</dt>
+        <dd className="adecd-acct-invite">
+          <span className="ade-acct-fact-note">
+            {referral.hasReferrer
+              ? referral.referredState === "rewarded"
+                ? `Your invite is added, and you both got ${formatCloudHours(referral.rewardMilli, scale)} free cloud ${noun}.`
+                : referral.referredState === "refused"
+                  ? `This account has an invite, but it can't give ${noun} on this account.`
+                  : `Your invite is added. You both get ${formatCloudHours(referral.rewardMilli, scale)} free cloud ${noun} when your first chat runs on ${BRAND.CLOUD_NAME}.`
+              : "Invites can be added only in the first 30 days after an account is made, so this one can't be added here."}
+          </span>
+        </dd>
+      </div>
+    );
+  }
   return (
     <div className="ade-acct-fact" id="account-invite" data-settings-anchor="account-invite">
       <dt><Gift size={13} weight="bold" />Invite</dt>

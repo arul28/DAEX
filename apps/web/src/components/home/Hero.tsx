@@ -20,6 +20,7 @@ import { LiveDemo } from "./LiveDemo";
 import { CloudMark } from "../cloud/CloudMark";
 import { CloudBank, HeroSky } from "../cloud/HeroSky";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { cloudInviteLink } from "../../../../account-directory/src/cloud/inviteCode";
 
 const secondaryButton =
   "inline-flex h-11 items-center gap-2 rounded-full border border-white/15 bg-white/[0.04] px-5 text-[14px] font-medium text-white/85 transition-all hover:-translate-y-px hover:border-white/35 hover:bg-white/[0.08] hover:text-white";
@@ -96,8 +97,36 @@ export function Hero() {
  * command, so the app shows above the fold. A phone gets one Download button
  * that opens the phone dialog instead of the computer installers.
  */
-export function InstallBlock({ position, animated, compact }: { position: string; animated?: boolean; compact?: boolean }) {
-  const { openInstall, openPhone } = useInstallDialog();
+export function InstallBlock({
+  position,
+  animated,
+  compact,
+  inviteCode,
+}: {
+  position: string;
+  animated?: boolean;
+  compact?: boolean;
+  /**
+   * The invite page's code: the web sign-up carries it (`?invite=`), and each
+   * download copies the invite link, which DAEX's sign-in box reads and fills
+   * in. The installers themselves can't carry a code.
+   */
+  inviteCode?: string | null;
+}) {
+  const { openInstall: openInstallDialog, openPhone: openPhoneDialog } = useInstallDialog();
+  const copyInvite = () => {
+    if (!inviteCode) return;
+    void navigator.clipboard?.writeText(cloudInviteLink(inviteCode)).catch(() => undefined);
+  };
+  const openInstall: typeof openInstallDialog = (...args) => {
+    copyInvite();
+    return openInstallDialog(...args);
+  };
+  const openPhone: typeof openPhoneDialog = (...args) => {
+    copyInvite();
+    return openPhoneDialog(...args);
+  };
+  const signupHref = inviteCode ? `${CLOUD_SIGNUP_HREF}&invite=${encodeURIComponent(inviteCode)}` : CLOUD_SIGNUP_HREF;
   const view = usePricingView();
   const platform = guessPlatform();
   const windows = platform === "windows";
@@ -111,7 +140,7 @@ export function InstallBlock({ position, animated, compact }: { position: string
           style={animated ? { animationDelay: "160ms" } : undefined}
         >
           <a
-            href={CLOUD_SIGNUP_HREF}
+            href={signupHref}
             data-ade-analytics-cta={MARKETING_CTA_LABELS.CLOUD_SIGNUP}
             data-ade-analytics-position={position}
             className={primaryButton}
@@ -168,6 +197,7 @@ export function InstallBlock({ position, animated, compact }: { position: string
           </button>
           <Link
             to={LINKS.ios}
+            onClick={copyInvite}
             data-ade-analytics-feature={MARKETING_FEATURES.DOWNLOAD_IOS}
             data-ade-analytics-cta={MARKETING_CTA_LABELS.DOWNLOAD_IOS}
             data-ade-analytics-position={position}

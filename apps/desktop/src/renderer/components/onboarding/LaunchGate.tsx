@@ -166,6 +166,7 @@ function DesktopLaunchGate({ children }: LaunchGateProps) {
               if (firstRunRef.current === "done") enterAde();
             }}
             sessionState={accountSessionState(status)}
+            invite
           />
           {/*
             ADE requires an account, so `required` — no session has ever existed

@@ -1274,7 +1274,8 @@ struct CloudInviteCodeBox: View {
   @State private var error: String?
   @State private var accepted: String?
 
-  private var canWrite: Bool { syncService.canInvokeRemoteAction("cloud.write") }
+  /// Signed in, the account server takes the invite itself; else the computer must allow `cloud.write`.
+  private var canWrite: Bool { AccountService.shared.isSignedIn || syncService.canInvokeRemoteAction("cloud.write") }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
@@ -1308,6 +1309,12 @@ struct CloudInviteCodeBox: View {
             .foregroundStyle(ADEColor.textMuted)
         }
       }
+    }
+    // An opened invite link (`daex://invite/<CODE>`) fills the box once.
+    .onAppear {
+      guard code.isEmpty, let pending = syncService.pendingInviteCode else { return }
+      code = pending
+      syncService.pendingInviteCode = nil
     }
   }
 

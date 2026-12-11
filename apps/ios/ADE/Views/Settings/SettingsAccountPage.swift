@@ -47,7 +47,8 @@ struct SettingsAccountPage: View {
   /// account was made, while it has no referrer, and only with ADE Cloud.
   @ViewBuilder
   private var inviteSection: some View {
-    if let referral, referral.offersCodeBox, syncService.cloudAvailable, syncService.cloudSupported {
+    // A referral read (from the account server, or the computer) means DAEX Cloud is on for the account.
+    if let referral, referral.offersCodeBox {
       let words = CloudBalanceWords(cloudStore.account)
       ADESettingsSection(
         "Invite",
@@ -59,7 +60,31 @@ struct SettingsAccountPage: View {
         CloudInviteCodeBox(syncService: syncService, rewardMilli: referral.rewardMilli, words: words, onDone: { _ in })
         .adeKitCard()
       }
+    } else if let referral, let pending = syncService.pendingInviteCode {
+      // An invite link opened on an account that can't take one: say why, not nothing.
+      ADESettingsSection("Invite", symbol: "gift", tint: .pink) {
+        Text(Self.inviteUnavailableText(referral))
+          .font(.system(size: 13))
+          .foregroundStyle(ADEColor.textMuted)
+          .fixedSize(horizontal: false, vertical: true)
+          .adeKitCard()
+      }
+      .onDisappear {
+        if syncService.pendingInviteCode == pending { syncService.pendingInviteCode = nil }
+      }
     }
+  }
+
+  /// Why an opened invite link can't be added here (desktop `inviteUnavailableText`).
+  static func inviteUnavailableText(_ referral: CloudPhoneReferral) -> String {
+    if referral.hasReferrer {
+      switch referral.referredState {
+      case "rewarded": return "Your invite is added, and you and your friend both got free \(Brand.cloudName) credits."
+      case "refused": return "This account has an invite, but it can't give credits on this account."
+      default: return "Your invite is added. You and your friend both get free \(Brand.cloudName) credits when your first chat runs there."
+      }
+    }
+    return "Invites can be added only in the first 30 days after an account is made, so this one can't be added here."
   }
 
   var body: some View {
@@ -101,8 +126,9 @@ struct SettingsAccountPage: View {
     } message: {
       Text("Your devices and computers stop using this GitHub sign-in. Computers with their own GitHub CLI sign-in or token keep using it.")
     }
-    // The invite box is part of ADE Cloud: no read, and no box, without access.
-    .task(id: syncService.cloudAvailable && syncService.cloudSupported) {
+    // The invite box is part of DAEX Cloud: read from the account server when
+    // signed in, else through the computer; no answer, no box.
+    .task(id: "\(account.phase == .signedIn):\(syncService.cloudAvailable && syncService.cloudSupported)") {
       referral = await syncService.readCloudReferral()
     }
     .task(id: "\(syncService.connectionState == .connected):\(syncService.focusedMachineKey ?? "-")") {
@@ -165,7 +191,6 @@ struct SettingsAccountPage: View {
     let machines = accountMachines
     return ADESettingsSection(
       "Your computers",
-      hint: "Every computer signed in to this account. Open one to see how it connects and what's signed in on it.",
       symbol: "desktopcomputer",
       tint: .blue
     ) {
@@ -180,7 +205,8 @@ struct SettingsAccountPage: View {
           case .unreachable(let message):
             ADESettingsRow("Couldn't load your computers", hint: message)
           case .loaded:
-            ADESettingsRow("No computers yet", hint: "Sign in to \(Brand.name) on a computer and it shows here.")
+            // No row saying there is nothing: the DAEX Cloud row and Manage connections below are what to do.
+            EmptyView()
           }
         }
         ForEach(machines) { machine in
@@ -282,18 +308,6 @@ struct SettingsAccountPage: View {
     // The route's own glyph and tone, so the section reads as the page it is on.
     ADESettingsSection("Account", symbol: SettingsRoute.account.symbol, tint: SettingsRoute.account.tint) {
       ADESettingsRows {
-        ADESettingsRow(
-          title: "Email",
-          hint: "Signed in with \(identity.providerLabel)",
-          symbol: "at",
-          sizesControlFirst: false
-        ) {
-          Text(identity.email ?? "Your \(Brand.name) account")
-            .font(.system(size: 14))
-            .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(1)
-            .truncationMode(.middle)
-        }
         if !identity.userId.isEmpty {
           ADESettingsRow(title: "Account ID", symbol: "person.text.rectangle", sizesControlFirst: false) {
             HStack(spacing: 8) {
@@ -341,7 +355,6 @@ struct SettingsAccountPage: View {
   private var leavingSection: some View {
     ADESettingsSection(
       "Leaving",
-      hint: "Signing out frees this \(UIDevice.current.model) alone. Deleting the account cannot be undone.",
       symbol: "rectangle.portrait.and.arrow.right",
       tint: .red
     ) {
@@ -366,7 +379,7 @@ struct SettingsAccountPage: View {
         } label: {
           ADESettingsRow(
             title: "Delete account",
-            hint: "Deletes your \(Brand.name) account, its \(Brand.cloudName) computers, saved chats, passwords and project list. Projects on your computers stay.",
+            hint: "Can't be undone. Projects on your computers stay.",
             symbol: "trash",
             titleColor: ADEColor.danger,
             tint: .red
@@ -393,7 +406,6 @@ struct SettingsAccountPage: View {
     default:
       ADESettingsSection(
         "GitHub",
-        hint: "Pull requests and repositories on every device, with no computer on. \(Brand.name) renews the sign-in for you.",
         symbol: "arrow.triangle.pull",
         tint: .slate
       ) {
@@ -456,8 +468,8 @@ struct SettingsAccountPage: View {
       )
     default:
       githubConnectRow(
-        title: "Not connected",
-        hint: "Connect GitHub to see pull requests from this phone.",
+        title: "See pull requests from this phone",
+        hint: nil,
         symbol: "link",
         tint: .slate
       )
@@ -466,7 +478,7 @@ struct SettingsAccountPage: View {
 
   /// A GitHub state with Connect GitHub under its text. Beside the text, the
   /// wide button cut the title and hint to "…" on a small phone.
-  private func githubConnectRow(title: String, hint: String, symbol: String, tint: ADESettingsTint) -> some View {
+  private func githubConnectRow(title: String, hint: String?, symbol: String, tint: ADESettingsTint) -> some View {
     VStack(alignment: .leading, spacing: 0) {
       ADESettingsRow(title, hint: hint, symbol: symbol, tint: tint)
       githubConnectButton
@@ -520,42 +532,49 @@ struct SettingsAccountPage: View {
     }
   }
 
-  /// Signed out: the desktop's sign-in card. The empty avatar, what an
-  /// account gives you, and one wide Sign in, centred in one panel.
+  /// Signed out: the same sign-in as the app's first screen
+  /// (`MobileAccessGateView`): the wordmark, its one line, and one wide Sign
+  /// in that opens the same sign-in sheet. Not a second design of its own.
   private var signedOutPanel: some View {
-    VStack(spacing: 14) {
-      Image(systemName: "person.fill")
-        .font(.system(size: 30, weight: .medium))
-        .foregroundStyle(ADEColor.textMuted)
-        .frame(width: 72, height: 72)
-        .background(ADEKit.track, in: Circle())
-        .overlay(Circle().strokeBorder(ADEKit.rule, lineWidth: 1))
-        .accessibilityHidden(true)
-      VStack(spacing: 6) {
-        Text("Sign in to \(Brand.name)")
-          .font(.system(size: 19, weight: .semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-        Text(account.isConfigured
-          ? "Sign in to reach your machines from any network and keep your settings on every device."
-          : "Account sign-in isn't available in this build. Pair a computer with a code instead.")
-          .font(.system(size: 14))
-          .foregroundStyle(ADEColor.textSecondary)
+    VStack(spacing: 0) {
+      Image("BrandMark")
+        .resizable()
+        .renderingMode(.original)
+        .interpolation(.high)
+        .aspectRatio(contentMode: .fit)
+        .frame(maxWidth: 200)
+        .frame(height: 96)
+        .frame(maxWidth: .infinity)
+        .accessibilityLabel(Brand.name)
+        .padding(.bottom, 20)
+      Text("Your agents, anywhere.")
+        .font(.title3.weight(.semibold))
+        .foregroundStyle(ADEColor.textSecondary)
+        .multilineTextAlignment(.center)
+      if syncService.pendingInviteCode != nil && account.isConfigured {
+        Label("You were invited. Sign up and your invite is added.", systemImage: "gift.fill")
+          .font(.footnote.weight(.medium))
+          .foregroundStyle(ADEColor.accent)
           .multilineTextAlignment(.center)
-          .fixedSize(horizontal: false, vertical: true)
+          .padding(.top, 14)
       }
       if account.isConfigured {
         Button("Sign in", action: onSignIn)
           .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
-          .padding(.top, 4)
-        Text("Sign in to use \(Brand.name) Relay.")
-          .font(.system(size: 12))
+          .frame(maxWidth: 360)
+          .padding(.top, 32)
+      } else {
+        Text("Account sign-in isn't available in this build. Pair a computer with a code instead.")
+          .font(.footnote)
           .foregroundStyle(ADEColor.textMuted)
+          .multilineTextAlignment(.center)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.top, 24)
       }
     }
     .padding(.horizontal, 22)
-    .padding(.vertical, 26)
+    .padding(.vertical, 40)
     .frame(maxWidth: .infinity)
-    .adeKitCard(padding: nil)
   }
 }
 

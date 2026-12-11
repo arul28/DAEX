@@ -3029,6 +3029,35 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect(harness.rows("select 1 from cloud_earned_hours")).toEqual([]);
   });
 
+  it("end to end over the routes: a friend redeems the referrer's link, and their first saved cloud chat pays both 20 hours, once", async () => {
+    harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 9).toString("base64");
+    harness.env.CLOUD_CHATS = memoryBucket();
+    seedAccount(harness, OWNER);
+    seedAccount(harness, OTHER, { created_at: NOW - DAY, updated_at: NOW - DAY });
+    seedComputer(harness, { user_id: OTHER, machine_key: "key-friend" });
+    provide(harness);
+    const summary = async (user: string) => (await (await harness.send(user, "GET", "/cloud/referrals")).json()) as Record<string, unknown>;
+
+    // The friend pastes the whole link the referrer copied, not just the code.
+    const link = String((await summary(OWNER)).link);
+    const redeemed = await harness.send(OTHER, "POST", "/cloud/referrals/redeem", { code: link });
+    expect(redeemed.status).toBe(200);
+    expect(await redeemed.json()).toMatchObject({ result: "accepted", rewarded: false, referral: { hasReferrer: true, referredState: "pending" } });
+    expect(harness.rows("select 1 from cloud_earned_hours")).toEqual([]);
+
+    // A chat saved from the friend's own cloud computer is the proof it ran there; later saves pay nothing more.
+    const savePart = (seq: number) => harness.send(OTHER, "PUT", `/cloud/chats/key-friend/c1/parts/${seq}`, {
+      instanceId: INSTANCE, text: "{}\n", row: { lastSeq: seq, laneId: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", projectKey: "github.com/acme/widgets", provider: "claude", model: "claude-sonnet" },
+    });
+    expect((await savePart(1)).status).toBe(200);
+    expect((await savePart(2)).status).toBe(200);
+
+    expect(grants(OTHER)).toEqual([{ reason: "referral_friend", milli: 20_000 }]);
+    expect(grants(OWNER)).toEqual([{ reason: "referral_referrer", milli: 20_000 }]);
+    expect(await summary(OTHER)).toMatchObject({ hasReferrer: true, referredState: "rewarded", canEnterCode: false });
+    expect(await summary(OWNER)).toMatchObject({ friendsJoined: 1, rewardsPaid: 1, hoursEarnedMilli: 20_000 });
+  });
+
   /* ---- The free plan's GitHub rules (`freePlanGithub.ts`) ---- */
 
   const GH_API = "https://github-api.test";

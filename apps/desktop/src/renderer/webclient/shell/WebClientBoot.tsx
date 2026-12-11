@@ -21,6 +21,7 @@ import {
 import { cloudLinkFromSearch, peekCloudLink, stashCloudLink, stripCloudLinkParams } from "./cloudPlanLink";
 import { githubReturnFromSearch, stashGithubReturn, stripGithubReturnParams } from "./githubCloudLink";
 import { readPendingTarget, stashPendingTarget } from "./pendingTarget";
+import { holdPendingInvite } from "../../lib/pendingInvite";
 import { ProgressScreen, ScreenShell } from "./ScreenShell";
 import { primaryButton } from "./shellTokens";
 
@@ -119,6 +120,10 @@ export function WebClientBoot() {
     let disposed = false;
 
     void (async () => {
+      // `?invite=<CODE>` (the website's invite page): the sign-in card's invite
+      // box shows it, and it is entered for the account after sign-in.
+      const inviteInUrl = new URLSearchParams(window.location.search).get("invite");
+      if (inviteInUrl) holdPendingInvite(inviteInUrl);
       const cloudLinkInUrl = cloudLinkFromSearch(window.location.search);
       if (cloudLinkInUrl) stashCloudLink(cloudLinkInUrl);
       stripCloudLinkParams();
@@ -176,7 +181,7 @@ export function WebClientBoot() {
         setPhase({
           kind: "signed-out",
           SignIn: function ComputerSignIn() {
-            return <WebSignInScreen clerk={setup} subtitle={`Sign in to finish setting up ${BRAND.NAME} on your computer.`} />;
+            return <WebSignInScreen clerk={setup} subtitle={`Sign in to finish setting up ${BRAND.NAME} on your computer.`} invite={false} />;
           },
         });
         return;

@@ -50,6 +50,8 @@ const ProjectWelcomePage = React.lazy(() => import("../projects/ProjectWelcomePa
 // signed-in bundle stays lean.
 const AppleRenderHost = React.lazy(() => import("../apple/AppleRenderHost").then((module) => ({ default: module.AppleRenderHost })));
 const InboundDeeplinkModal = React.lazy(() => import("./InboundDeeplinkModal").then((module) => ({ default: module.InboundDeeplinkModal })));
+const PendingInviteRedeemer = React.lazy(() => import("../settings/cloudDashboard/PendingInviteRedeemer").then((module) => ({ default: module.PendingInviteRedeemer })));
+const InviteFriendsDialogHost = React.lazy(() => import("../settings/cloudDashboard/InviteFriendsDialogHost").then((module) => ({ default: module.InviteFriendsDialogHost })));
 const LaneShareSheetHost = React.lazy(() => import("../laneShare/LaneShareSheetHost").then((module) => ({ default: module.LaneShareSheetHost })));
 const BrowserAgentAccessPromptHost = React.lazy(() => import("./BrowserAgentAccessPrompt").then((module) => ({ default: module.BrowserAgentAccessPromptHost })));
 const QuitPromptHost = React.lazy(() => import("./QuitPromptHost").then((module) => ({ default: module.QuitPromptHost })));
@@ -2469,6 +2471,9 @@ export function App() {
             {import.meta.env.MODE !== "demo" ? <AdeTipsDialogHost /> : null}
             <SpotlightHost />
             <LaneShareSheetHost />
+            {import.meta.env.MODE !== "demo" ? <InviteFriendsDialogHost /> : null}
+            {/* The invite held at sign-in, entered once the account is signed in. */}
+            {import.meta.env.MODE !== "demo" ? <PendingInviteRedeemer /> : null}
             {!isWebClientMode() ? (
               <>
                 <BrowserAgentAccessPromptHost />

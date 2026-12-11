@@ -132,6 +132,11 @@ struct ConnectionSettingsView: View {
     }
     .animation(.spring(response: 0.35, dampingFraction: 0.86), value: syncService.accountConnectSuccessLabel)
     .adeToast($machineController.toast)
+    // Settings is a sheet over the app root, which hides the root's toast: a
+    // sign-up from Settings › Account says what happened to its invite here.
+    .onReceive(syncService.$signInInviteResult.dropFirst()) { result in
+      if let result { machineController.toast = result }
+    }
     .sheet(isPresented: $signInPresented) {
       AccountSignInView(onConnect: connectToAccountMachine)
     }

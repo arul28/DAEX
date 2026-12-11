@@ -69,6 +69,8 @@ struct ContentView: View {
     return saved.flatMap(RootTab.init(rawValue:)) ?? .work
   }()
   @State private var mobileLaunchAccess = MobileLaunchAccessPolicy()
+  /// The result of the invite held at sign-in, shown over whatever screen the person landed on.
+  @State private var inviteToast: ADEToastMessage?
   /// The privacy policy version this phone last told the person about. A
   /// sign-in that showed the agree line writes it too (`PrivacyPolicyNotice`).
   @AppStorage(PrivacyPolicyNotice.seenVersionKey) private var privacySeenVersion = ""
@@ -115,6 +117,12 @@ struct ContentView: View {
   // chain exceeds the Swift type-checker's budget; each stage stays bounded.
   var body: some View {
     rootWithChrome
+      // An invite held at sign-in (a `daex://invite` link, the sign-in sheet's box) is entered once signed in.
+      .task(id: accountService.isSignedIn) {
+        guard accountService.isSignedIn else { return }
+        inviteToast = await syncService.redeemPendingInviteAfterSignIn()
+      }
+      .adeToast($inviteToast, bottomInset: 66)
       // Every deep link below leaves the Hub and picks a tab. Both writes go in
       // ONE non-animated transaction (`landDeepLink`): taken separately and
       // animated, a tap showed the Hub cross-fading out, then the landing tab

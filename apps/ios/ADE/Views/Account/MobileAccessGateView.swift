@@ -47,6 +47,16 @@ struct MobileAccessGateView: View {
             .font(.title3.weight(.semibold))
             .foregroundStyle(ADEColor.textSecondary)
             .multilineTextAlignment(.center)
+
+          // An invite link opened before sign-in: say it was caught, and that signing up uses it.
+          if syncService.pendingInviteCode != nil && !accountSignedIn {
+            Label("You were invited. Sign up and your invite is added.", systemImage: "gift.fill")
+              .font(.footnote.weight(.medium))
+              .foregroundStyle(ADEColor.accent)
+              .multilineTextAlignment(.center)
+              .padding(.top, 14)
+              .accessibilityIdentifier("access-gate-invite")
+          }
         }
           .padding(.bottom, 40)
         VStack(spacing: 14) {

@@ -737,6 +737,25 @@ struct CloudPhoneReferral: Decodable, Equatable {
 
 /// `invite_redeem`'s answer: accepted (and whether both got their hours at
 /// once), or refused with the server's reason and its sentence to show.
+/// A DAEX Cloud invite code in what someone typed or pasted (the desktop's
+/// `parseCloudInviteCode`): the invite link, a `daex://`/`ade://` link, or the
+/// bare code, any case, with spaces or dashes.
+enum PendingInvite {
+  static let storageKey = "ade.pendingInvite.v1"
+  private static let alphabet = Set("23456789ABCDEFGHJKMNPQRSTUVWXYZ")
+
+  static func code(from input: String) -> String? {
+    var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty, text.count <= 300 else { return nil }
+    if let range = text.range(of: "invite/", options: .caseInsensitive) {
+      text = String(text[range.upperBound...].prefix { $0 != "/" && $0 != "?" && $0 != "#" && !$0.isWhitespace })
+    }
+    let code = text.filter { !$0.isWhitespace && $0 != "-" }.uppercased()
+    guard code.count == 8, code.allSatisfy({ alphabet.contains($0) }) else { return nil }
+    return code
+  }
+}
+
 struct CloudPhoneInviteOutcome: Decodable {
   let ok: Bool
   let rewarded: Bool?
@@ -870,16 +889,92 @@ extension SyncService {
     return account.currentPlanId != "free"
   }
 
-  /// The account's invite summary (`cloud.read referral`); nil without ADE
-  /// Cloud, on an older machine, or when it can't be read.
+  /// The account's invite summary: straight from the account server when
+  /// signed in (no computer needed), else `cloud.read referral` through the
+  /// connected computer. Nil without DAEX Cloud or when it can't be read.
   func readCloudReferral() async -> CloudPhoneReferral? {
+    if let direct = await accountCloudCall(method: "GET", path: "cloud/referrals", body: nil),
+       direct.status == 200,
+       let data = try? JSONSerialization.data(withJSONObject: direct.json),
+       let referral = try? JSONDecoder().decode(CloudPhoneReferral.self, from: data) {
+      return referral
+    }
     guard cloudAvailable, cloudSupported else { return nil }
     return try? await cloudRead("referral", as: CloudPhoneReferral.self)
+  }
+
+  /// One account-server call with this phone's sign-in (the desktop's
+  /// `cloudApiClient`): nil when signed out or with no answer.
+  private func accountCloudCall(method: String, path: String, body: [String: Any]?) async -> (status: Int, json: [String: Any])? {
+    let account = AccountService.shared
+    guard account.isSignedIn, let baseURL = AccountConfig.directoryBaseURL, let token = await account.sessionToken() else { return nil }
+    var request = URLRequest(url: baseURL.appendingPathComponent(path))
+    request.httpMethod = method
+    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    request.setValue("application/json", forHTTPHeaderField: "Accept")
+    if let body {
+      request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    }
+    request.timeoutInterval = 15
+    request.cachePolicy = .reloadIgnoringLocalCacheData
+    guard let result = try? await URLSession.shared.data(for: request),
+          let http = result.1 as? HTTPURLResponse else { return nil }
+    let json = (try? JSONSerialization.jsonObject(with: result.0)) as? [String: Any] ?? [:]
+    return (http.statusCode, json)
+  }
+
+  /// `POST /cloud/referrals/redeem` with the account: nil when there was no
+  /// answer to read (signed out, offline, no DAEX Cloud), so a caller can try
+  /// the computer or keep the code for later.
+  private func redeemCloudInviteWithAccount(_ code: String) async -> CloudPhoneInviteOutcome? {
+    guard let answer = await accountCloudCall(method: "POST", path: "cloud/referrals/redeem", body: ["code": code]) else { return nil }
+    if answer.status == 200, answer.json["result"] as? String == "accepted" {
+      let referral = (answer.json["referral"] as? [String: Any])
+        .flatMap { try? JSONSerialization.data(withJSONObject: $0) }
+        .flatMap { try? JSONDecoder().decode(CloudPhoneReferral.self, from: $0) }
+      return CloudPhoneInviteOutcome(ok: true, rewarded: answer.json["rewarded"] as? Bool ?? false, referral: referral, reason: nil, message: nil)
+    }
+    if let error = answer.json["error"] as? [String: Any], error["code"] as? String == "invite_refused" {
+      return CloudPhoneInviteOutcome(ok: false, rewarded: nil, referral: nil, reason: error["reason"] as? String, message: error["message"] as? String)
+    }
+    return nil
+  }
+
+  /// The invite held at sign-in (`pendingInviteCode`: a `daex://invite` link,
+  /// the sign-in sheet's box), entered right after sign-in. Answers the toast
+  /// that says what happened (the app root shows it, wherever the person
+  /// landed); kept for the next launch only when the server gave no answer.
+  func redeemPendingInviteAfterSignIn() async -> ADEToastMessage? {
+    guard let code = pendingInviteCode, AccountService.shared.isSignedIn else { return nil }
+    guard let outcome = await redeemCloudInviteWithAccount(code) else { return nil }
+    pendingInviteCode = nil
+    ProductAnalytics.shared.captureInvite(.codeEntered, outcome: outcome.ok ? "accepted_at_sign_in" : "refused_at_sign_in_\(outcome.reason ?? "unavailable")")
+    let result: ADEToastMessage
+    if outcome.ok {
+      result = ADEToastMessage(
+        text: "Your invite is added",
+        kind: .success,
+        detail: outcome.rewarded == true
+          ? "You and your friend both got free \(Brand.cloudName) credits."
+          : "You and your friend both get free \(Brand.cloudName) credits when your first chat runs there."
+      )
+    } else {
+      result = ADEToastMessage(text: "Your invite wasn't added", kind: .info, detail: outcome.message ?? "That invite didn't work.")
+    }
+    signInInviteResult = result
+    return result
   }
 
   /// Enters someone's invite (a pasted link, an `ade://` link or the bare
   /// code) for this account. Logs the funnel with no code in it.
   func redeemCloudInvite(_ code: String) async -> CloudPhoneInviteOutcome {
+    // The account server first: an invite needs no computer.
+    if let direct = await redeemCloudInviteWithAccount(code) {
+      ProductAnalytics.shared.captureInvite(.codeEntered, outcome: direct.ok ? "accepted" : "refused_\(direct.reason ?? "unavailable")")
+      if direct.ok { pendingInviteCode = nil }
+      return direct
+    }
     do {
       let outcome = try await cloudWrite("invite_redeem", args: ["code": code], as: CloudPhoneInviteOutcome.self)
       ProductAnalytics.shared.captureInvite(.codeEntered, outcome: outcome.ok ? "accepted" : "refused_\(outcome.reason ?? "unavailable")")
