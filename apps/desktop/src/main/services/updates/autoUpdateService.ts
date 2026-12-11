@@ -3405,7 +3405,9 @@ export function createAutoUpdateService({
    */
   async function tryFastLayerUpdate(auth: TrafficCopAuthContext | null): Promise<boolean> {
     if (!fastLayer || fastLayerDisabledReason || manualInstallOnly) return false;
-    if (trackFeed.goingBackTo() || trackFeed.state().switching || rolloutHalted) return false;
+    // A halt blocks installs (`applyStagedFastLayer`, `canAutoApply`), never the
+    // check: a fresh answer is what clears it.
+    if (trackFeed.goingBackTo() || trackFeed.state().switching) return false;
     const layerWasReady = snapshot.status === "ready" && isFastLayerUpdateKind(snapshot.updateKind);
     if (snapshot.status === "ready" && !layerWasReady) return false;
     let outcome: FastLayerCheckOutcome;
@@ -3458,6 +3460,12 @@ export function createAutoUpdateService({
         checkFailure: null,
       });
       return true;
+    }
+    // Traffic Cop answered without a halt (the policy did not report one either,
+    // or this check would not run): a halt recorded by an earlier answer is over.
+    if (rolloutHalted && outcome.kind !== "halted" && outcome.kind !== "unavailable") {
+      rolloutHalted = null;
+      patchSnapshot(trackPatch());
     }
     // A halt blocks every install (layer or full) until a later policy or feed
     // answer clears it; the staged files stay on disk.
