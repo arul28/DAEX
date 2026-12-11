@@ -76,6 +76,23 @@ function writeOpenCodeCredentialDb(
     email?: string;
   },
 ): void {
+  insertOpenCodeCredentialRow(dbPath, "cred_1", "opencode", JSON.stringify({
+    type: login.type,
+    methodID: "device",
+    ...(login.type === "oauth"
+      ? { access: login.access, refresh: login.refresh, expires: login.expires }
+      : { key: login.key }),
+    metadata: { server: "https://opencode.ai/console", orgID: login.orgId, email: login.email },
+  }));
+}
+
+/** One `credential` row, for stores that hold more than the fixture's first. */
+function insertOpenCodeCredentialRow(
+  dbPath: string,
+  id: string,
+  integration: string,
+  value: string,
+): void {
   const { DatabaseSync } = requireForTest("node:sqlite") as {
     DatabaseSync: new (dbPath: string) => {
       exec: (sql: string) => void;
@@ -84,20 +101,12 @@ function writeOpenCodeCredentialDb(
     };
   };
   const db = new DatabaseSync(dbPath);
-  db.exec("create table credential (id text primary key, integration_id text, label text, value text, connector_id text, method_id text, active integer, time_created integer, time_updated integer);");
-  const value = {
-    type: login.type,
-    methodID: "device",
-    ...(login.type === "oauth"
-      ? { access: login.access, refresh: login.refresh, expires: login.expires }
-      : { key: login.key }),
-    metadata: { server: "https://opencode.ai/console", orgID: login.orgId, email: login.email },
-  };
+  db.exec("create table if not exists credential (id text primary key, integration_id text, label text, value text, connector_id text, method_id text, active integer, time_created integer, time_updated integer);");
   db.prepare("insert into credential values (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
-    "cred_1",
-    "opencode",
+    id,
+    integration,
     "Personal",
-    JSON.stringify(value),
+    value,
     null,
     "device",
     1,
@@ -814,6 +823,117 @@ describe("extra provider quota polls", () => {
       const [url, init] = fetchImpl.mock.calls[0] ?? [];
       expect(String(url)).toBe("https://opencode.ai/console/api/go/status");
       expect(JSON.stringify(init?.headers)).toContain("Bearer st_account");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the email an OpenCode 2.0 store left on its token-less account row", async () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), "ade-oc-credential-email-"));
+    const dbDir = path.join(home, ".daex", "opencode-runtime", "xdg-v1", "data", "opencode");
+    mkdirSync(dbDir, { recursive: true });
+    const dbPath = path.join(dbDir, "opencode.db");
+    writeOpenCodeDb(dbPath, [
+      { id: "user_a", email: "saved@example.com", token: "", expiry: 0, updated: 99 },
+    ], "user_a", "org_saved");
+    writeOpenCodeCredentialDb(dbPath, {
+      type: "oauth",
+      access: "st_credential",
+      refresh: "rt_credential",
+      expires: NOW + 86_400_000,
+      orgId: "org_credential",
+    });
+    const fetchImpl = fetchMock({
+      product: "go",
+      access: {
+        meters: {
+          fiveHour: { resetsAt: "2026-09-26T00:18:07.400Z", limitMicroCents: "1200000000", usedMicroCents: "600000000" },
+        },
+      },
+    });
+    try {
+      const result = await pollOpenCodeQuota({ reason: "automatic" }, {
+        nowMs: NOW,
+        env: {},
+        homeDir: home,
+        platform: "darwin",
+        fetchImpl,
+        readText: async () => null,
+      });
+      expect(result.accountEmail).toBe("saved@example.com");
+      expect(result.windows[0]?.accountId).toBe("opencode:saved@example.com");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("uses a saved Zen key when the console login cannot renew itself", async () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), "ade-oc-key-fallback-"));
+    const dbDir = path.join(home, ".daex", "opencode-runtime", "xdg-v1", "data", "opencode");
+    mkdirSync(dbDir, { recursive: true });
+    const dbPath = path.join(dbDir, "opencode.db");
+    writeOpenCodeCredentialDb(dbPath, { type: "oauth", access: "st_dead", expires: NOW - 1_000 });
+    insertOpenCodeCredentialRow(dbPath, "cred_key", "opencode-go", JSON.stringify({
+      type: "key",
+      key: "sk-zen-fallback",
+      metadata: { email: "ada@example.com" },
+    }));
+    const fetchImpl = fetchMock({
+      usage: { rolling: { percent: 4, resetInSec: 10 }, weekly: { percent: 8 }, monthly: { percent: 12 } },
+    });
+    try {
+      const result = await pollOpenCodeQuota({ reason: "automatic" }, {
+        nowMs: NOW,
+        env: {},
+        homeDir: home,
+        platform: "darwin",
+        fetchImpl,
+        readText: async () => null,
+      });
+      expect(result.windows.map((window) => window.percentUsed)).toEqual([4, 8, 12]);
+      const [url, init] = fetchImpl.mock.calls[0] ?? [];
+      expect(String(url)).toBe("https://opencode.ai/zen/go/v1/usage");
+      expect(JSON.stringify(init?.headers)).toContain("Bearer sk-zen-fallback");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("skips a damaged credential row instead of hiding the valid login beside it", async () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), "ade-oc-credential-damaged-"));
+    const dbDir = path.join(home, ".daex", "opencode-runtime", "xdg-v1", "data", "opencode");
+    mkdirSync(dbDir, { recursive: true });
+    const dbPath = path.join(dbDir, "opencode.db");
+    writeOpenCodeCredentialDb(dbPath, {
+      type: "oauth",
+      access: "st_credential",
+      refresh: "rt_credential",
+      expires: NOW + 86_400_000,
+      orgId: "org_credential",
+      email: "ada@example.com",
+    });
+    insertOpenCodeCredentialRow(dbPath, "cred_damaged", "opencode-go", "{not json");
+    const fetchImpl = fetchMock({
+      product: "go",
+      access: {
+        meters: {
+          fiveHour: { resetsAt: "2026-09-26T00:18:07.400Z", limitMicroCents: "1200000000", usedMicroCents: "600000000" },
+        },
+      },
+    });
+    try {
+      const result = await pollOpenCodeQuota({ reason: "automatic" }, {
+        nowMs: NOW,
+        env: {},
+        homeDir: home,
+        platform: "darwin",
+        fetchImpl,
+        readText: async () => null,
+      });
+      expect(result.windows).toHaveLength(1);
+      const [url, init] = fetchImpl.mock.calls[0] ?? [];
+      expect(String(url)).toBe("https://opencode.ai/console/api/go/status");
+      expect(JSON.stringify(init?.headers)).toContain("Bearer st_credential");
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
