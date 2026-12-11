@@ -154,7 +154,17 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     const parsed = parseProviderLoginKey(key);
     const place = parsed ? cloudChoiceKey(parsed.provider, parsed.slot) : null;
     // Codex holds several accounts, so a second one never replaces the first.
+    // Only live (non-deleted) vault entries count as a tracked current account;
+    // a copy removed from the account whose file stayed locally is handled by
+    // the untracked-local replacement path below (never infinite recursion via
+    // an empty `keysOfAccount`).
+    const liveRows = loginRows(vault);
+    const isLiveRow = (entry: string) => {
+      const row = liveRows.get(entry);
+      return row != null && !row.deleted;
+    };
     const current = !place || provider === "codex" || here() ? undefined : [...presentKeys(state)].find((entry) => {
+      if (!isLiveRow(entry)) return false;
       const other = parseProviderLoginKey(entry);
       return other && !keys.includes(entry) && cloudChoiceKey(other.provider, other.slot) === place;
     });
@@ -216,8 +226,8 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     const revertWhere = async () => {
       if (wasOff.length) await setWhere(vault, wasOff, { machine: machine.machineKey, on: false });
     };
-    const restoreUntrackedLocal = (): boolean => {
-      const filesOk = !removedLocalFiles || (localBackup.length > 0 && restoreLocalLoginFiles(localBackup));
+    const restoreUntrackedLocal = async (): Promise<boolean> => {
+      const filesOk = !removedLocalFiles || (localBackup.length > 0 && await restoreLocalLoginFiles(localBackup));
       return filesOk && !clearedLocalKeyring;
     };
     if (hasUntrackedLocal) {
@@ -235,12 +245,24 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
         clearedLocalKeyring = hadOsStore;
       } catch (error) {
         deps.logger.warn("provider_login.sign_out_failed", { provider, code: (error as NodeJS.ErrnoException)?.code ?? null });
-        const restored = restoreUntrackedLocal();
+        const restored = await restoreUntrackedLocal();
         await revertWhere();
         return failed(restored
           ? `${nameOf(provider)} couldn't sign out its local login on this computer. Nothing changed.`
           : `${nameOf(provider)} removed its local sign-in file, but couldn't clear its OS keyring login on this computer.`);
       }
+      // Drop any stale removed-from-account upload mark for this slot so
+      // capture/status immediately reflects the cleared local login.
+      let droppedStaleMark = false;
+      for (const entry of Object.keys(state.pushed)) {
+        if (isLiveRow(entry)) continue;
+        const pushed = parseProviderLoginKey(entry);
+        if (pushed && pushed.provider === provider && cloudChoiceKey(pushed.provider, pushed.slot) === place) {
+          delete state.pushed[entry];
+          droppedStaleMark = true;
+        }
+      }
+      if (droppedStaleMark) saveState(state);
       // Refresh local state after clearing the untracked login so apply sees the slot is free.
       await jobs.pass([provider]);
     }
@@ -260,7 +282,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     state.codexWanted = state.codexWanted?.filter((entry) => entry !== key);
     saveState(state);
     await revertWhere();
-    const restored = !hasUntrackedLocal || restoreUntrackedLocal();
+    const restored = !hasUntrackedLocal || await restoreUntrackedLocal();
     if (why === "expired") return { result: "sign_in_there", message: `Your account's copy of this ${nameOf(provider)} login has ended. Sign in on this computer.` };
     if (!restored) {
       return failed(`${BRAND.NAME} couldn't write the ${nameOf(provider)} login on this computer, and the previous local login was removed. Sign in again there.`);

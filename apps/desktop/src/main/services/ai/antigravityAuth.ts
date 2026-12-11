@@ -37,7 +37,7 @@ import {
 } from "../../../shared/types/config";
 import { getApiCredentialKey } from "./apiKeyStore";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
-import { resolveTrustedWindowsTool } from "../../../../../ade-cli/src/lib/trustedWindowsTools";
+import { windowsPowerShellCommand } from "../shared/processExecution";
 
 /**
  * Credential and routing variables the agent reads. ADE removes all of them
@@ -375,12 +375,7 @@ const WINDOWS_CRED_DELETE_SCRIPT = [
 ].join("\n");
 
 function deleteWindowsGenericCredential(target: string, platform: NodeJS.Platform): Promise<boolean> {
-  let powershell: string;
-  try {
-    powershell = resolveTrustedWindowsTool("powershell", { platform });
-  } catch {
-    return Promise.resolve(false);
-  }
+  const powershell = windowsPowerShellCommand(platform);
   const script = WINDOWS_CRED_DELETE_SCRIPT.replace("__TARGET__", () => target.replace(/'/g, "''"));
   return new Promise((resolve) => {
     const child = execFile(
