@@ -621,6 +621,11 @@ struct WorkRootListScreen: View, Equatable {
   /// Both are transient: fetched when the item is tapped, cleared on dismiss.
   @State var manageLaneTarget: LaneListSnapshot?
   @State var manageLaneSnapshots: [LaneListSnapshot] = []
+  /// The Workstream Group editor sheet (create from a row, or edit a group).
+  @State var workGroupEditorTarget: WorkStreamGroupEditorTarget?
+  /// A group waiting on the dissolve confirmation, with its chats.
+  @State var workGroupDissolveTarget: WorkStreamGroupDissolveTarget?
+  @State var workGroupErrorMessage: String?
 
   // Wide-only layout state. Every property here is inert on a phone-sized
   // display, where the chat is pushed exactly as it always was.
@@ -994,6 +999,48 @@ struct WorkRootListScreen: View, Equatable {
 
   var sessionGroups: [WorkSessionGroup] {
     sessionPresentation.sessionGroups
+  }
+
+  /// Every distinct Workstream Group the list currently holds, for the row
+  /// menu's assignment list. Built once with the presentation, not per row.
+  var workStreamGroupsForAssignment: [SessionWorkGroup] {
+    sessionPresentation.workGroupsForAssignment
+  }
+
+  var workStreamGroups: [WorkStreamGroupBucket] {
+    sessionPresentation.workStreamGroups
+  }
+
+  /// The row menu's group callbacks, typed once here so the row initializer
+  /// (already at the type-checker's limit) only carries two plain values.
+  var workGroupAssignHandler: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? {
+    guard syncService.supportsWorkGroupActions else { return nil }
+    return { session, group in assignWorkGroup(session, group: group) }
+  }
+
+  var workGroupCreateHandler: ((TerminalSessionSummary) -> Void)? {
+    guard syncService.supportsWorkGroupActions else { return nil }
+    return { session in
+      workGroupEditorTarget = .create(
+        sessionIds: [session.id],
+        suggestedName: session.title
+      )
+    }
+  }
+
+  /// The chats the editor sheet should preview: for a create, the chats that
+  /// will join; for an edit, the group's current members.
+  func workGroupMemberLabels(_ target: WorkStreamGroupEditorTarget) -> [String] {
+    switch target {
+    case .create(let sessionIds, _):
+      let ids = Set(sessionIds)
+      return sessionPresentation.mergedSessions.filter { ids.contains($0.id) }.map(\.title)
+    case .edit(_, _, let sessionIds, _):
+      let ids = Set(sessionIds)
+      return sessionPresentation.mergedSessions
+        .filter { ids.contains($0.id) }
+        .map(\.title)
+    }
   }
 
   var workFiltersSection: some View {
@@ -2344,6 +2391,9 @@ struct WorkRootListScreen: View, Equatable {
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
           } else {
+            ForEach(workStreamGroups) { bucket in
+              workStreamGroupSection(bucket)
+            }
             ForEach(visibleSessionGroups) { group in
               workSessionGroupSection(group)
             }
@@ -2750,6 +2800,40 @@ struct WorkRootListScreen: View, Equatable {
       } message: { _ in
         Text("The agent is mid-turn. Restarting stops this turn and any background jobs it started. The conversation is kept.")
       }
+      .sheet(item: $workGroupEditorTarget) { target in
+        WorkStreamGroupEditorSheet(
+          target: target,
+          memberLabels: workGroupMemberLabels(target)
+        ) { group in
+          saveWorkGroupEditor(target, group: group)
+        }
+      }
+      .confirmationDialog(
+        workGroupDissolveTarget.map { "Dissolve “\($0.group.name)”?" } ?? "Dissolve this group?",
+        isPresented: Binding(
+          get: { workGroupDissolveTarget != nil },
+          set: { if !$0 { workGroupDissolveTarget = nil } }
+        ),
+        titleVisibility: .visible
+      ) {
+        if let target = workGroupDissolveTarget {
+          Button("Dissolve group", role: .destructive) {
+            workGroupDissolveTarget = nil
+            dissolveWorkGroup(target)
+          }
+        }
+        Button("Cancel", role: .cancel) { workGroupDissolveTarget = nil }
+      } message: {
+        Text("Its chats stay exactly where they are, in their lanes, and become ungrouped.")
+      }
+      .alert("Couldn't change the group", isPresented: Binding(
+        get: { workGroupErrorMessage != nil },
+        set: { if !$0 { workGroupErrorMessage = nil } }
+      )) {
+        Button("OK", role: .cancel) { workGroupErrorMessage = nil }
+      } message: {
+        Text(workGroupErrorMessage ?? "")
+      }
       .sheet(item: $localHandoffSubject) { subject in
         WorkLocalHandoffSheet(subject: subject)
           .environmentObject(syncService)
@@ -2818,6 +2902,25 @@ struct WorkRootListScreen: View, Equatable {
     return group.isQuiet
       ? !collapsedSectionIds.contains(group.quietOpenSectionId)
       : collapsedSectionIds.contains(group.id)
+  }
+
+  /// Workstream Groups use the same inverted marker for a fully quiet group:
+  /// quiet groups start folded, and only an explicit open is recorded. A group
+  /// with live work follows the lane rule (open unless explicitly closed).
+  private func workStreamGroupIsCollapsed(_ bucket: WorkStreamGroupBucket) -> Bool {
+    bucket.isQuiet
+      ? !collapsedSectionIds.contains("work-group-open:\(bucket.canonicalKey)")
+      : collapsedSectionIds.contains("work-group:\(bucket.canonicalKey)")
+  }
+
+  private func toggleWorkStreamGroupCollapsed(_ bucket: WorkStreamGroupBucket) {
+    withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
+      toggleCollapsed(
+        bucket.isQuiet
+          ? "work-group-open:\(bucket.canonicalKey)"
+          : "work-group:\(bucket.canonicalKey)"
+      )
+    }
   }
 
   /// Top-level rows of a group, in display order. Child shells are rendered by
@@ -2983,6 +3086,57 @@ struct WorkRootListScreen: View, Equatable {
     // On the `Section`, not on the header row: the header is no longer a row of
     // its own, and the lane deeplink scrolls to this id.
     .id(group.id)
+  }
+
+  /// One Workstream Group: its header, then its chats lifted out of every lane.
+  /// Members render as ordinary rows with the lane chip, because a group is
+  /// cross-lane by nature; the group's colour is the rail down the section.
+  @ViewBuilder
+  private func workStreamGroupSection(_ bucket: WorkStreamGroupBucket) -> some View {
+    let collapsed = workStreamGroupIsCollapsed(bucket)
+    let rows = bucket.members.filter {
+      sessionPresentation.topLevelDisplaySessionIds.contains($0.id)
+    }
+    let accent = WorkGroupAppearance.color(for: bucket.group.color)
+    Section {
+      if !collapsed {
+        ForEach(rows) { session in
+          workSessionRows(
+            session,
+            showsLaneIdentity: true,
+            railColor: accent.opacity(0.35),
+            showsDivider: session.id != rows.last?.id
+          )
+        }
+      }
+    } header: {
+      WorkStreamGroupSectionHeader(
+        bucket: bucket,
+        collapsed: collapsed,
+        canEdit: syncService.supportsWorkGroupEditing,
+        canDissolve: syncService.supportsWorkGroupDissolve,
+        onToggle: { toggleWorkStreamGroupCollapsed(bucket) },
+        onEdit: {
+          workGroupEditorTarget = .edit(
+            group: bucket.group,
+            memberCount: bucket.members.count,
+            sessionIds: bucket.members.map(\.id),
+            groupIds: bucket.groupIds
+          )
+        },
+        onDissolve: {
+          workGroupDissolveTarget = WorkStreamGroupDissolveTarget(
+            group: bucket.group,
+            sessionIds: bucket.members.map(\.id),
+            groupIds: bucket.groupIds
+          )
+        }
+      )
+      .listRowBackground(ADEColor.pageBackground)
+      .listRowSeparator(.hidden)
+      .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+    }
+    .id("work-group-section:\(bucket.canonicalKey)")
   }
 
   @ViewBuilder
@@ -3157,6 +3311,9 @@ struct WorkRootListScreen: View, Equatable {
       // by that brain, so each item asks the host that owns THIS chat.
       tagAvailable: syncService.canInvokeChatRemoteAction("chat.updateSession", sessionId: session.id),
       onSetTag: beginSetTag,
+      workGroups: workStreamGroupsForAssignment,
+      onAssignWorkGroup: workGroupAssignHandler,
+      onCreateWorkGroup: workGroupCreateHandler,
       restartAvailable: syncService.canInvokeChatRemoteAction("chat.restartSession", sessionId: session.id),
       onRestartAgent: { session in restartAgentSession(session, stopFirst: false) },
       localHandoffAvailable: syncService.canInvokeChatRemoteAction("chat.handoff", sessionId: session.id),

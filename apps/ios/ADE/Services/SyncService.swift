@@ -14442,6 +14442,222 @@ final class SyncService: ObservableObject {
     }
   }
 
+  /// Whether the host advertises the Workstream Group actions. Older desktop
+  /// builds omit them; the UI then hides group editing instead of offering a
+  /// control that always fails.
+  var supportsWorkGroupActions: Bool {
+    supportsRemoteAction("session.setWorkGroup")
+  }
+
+  var supportsWorkGroupEditing: Bool {
+    supportsRemoteAction("session.updateWorkGroup")
+  }
+
+  var supportsWorkGroupDissolve: Bool {
+    supportsRemoteAction("session.dissolveWorkGroup")
+  }
+
+  /// Put chats in a Workstream Group, or take them out with `nil`.
+  ///
+  /// The group is chat-carried metadata (`terminal_sessions.work_group_json`),
+  /// so every id moves through the same host command desktop's drag-and-drop
+  /// uses. Rows are written locally first for instant feedback and restored if
+  /// the machine refuses the change.
+  @discardableResult
+  func setSessionWorkGroup(_ sessionIds: [String], group: SessionWorkGroup?) async throws -> [String] {
+    let uniqueIds = Array(Set(sessionIds
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }))
+    guard !uniqueIds.isEmpty else { return [] }
+    guard supportsRemoteAction("session.setWorkGroup") else {
+      throw sessionLifecycleUnsupportedError("workstream groups")
+    }
+    let baseline = uniqueIds.reduce(into: [String: SessionWorkGroup?]()) { result, id in
+      result[id] = database.fetchSession(id: id)?.workGroup
+    }
+    try database.setSessionWorkGroup(sessionIds: uniqueIds, group: group)
+    scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+    do {
+      for (scope, ids) in workGroupScopesBySessionIds(uniqueIds) {
+        _ = try await sendCommand(
+          action: "session.setWorkGroup",
+          args: [
+            "sessionIds": ids,
+            "group": workGroupCommandPayload(group),
+          ],
+          targetProjectId: scope.projectId,
+          targetProjectRootPath: scope.rootPath
+        )
+      }
+      return uniqueIds
+    } catch {
+      for (id, previous) in baseline {
+        try? database.setSessionWorkGroup(sessionIds: [id], group: previous)
+      }
+      scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+      throw error
+    }
+  }
+
+  /// Rename a group or change its glyph / colour on every member row.
+  ///
+  /// The id stays the group's identity; only the display fields move.
+  @discardableResult
+  func updateWorkGroup(
+    _ group: SessionWorkGroup,
+    previousGroupId: String,
+    previousGroupIds: [String] = [],
+    memberSessionIds: [String] = []
+  ) async throws -> Int {
+    guard supportsRemoteAction("session.updateWorkGroup") else {
+      throw sessionLifecycleUnsupportedError("workstream group editing")
+    }
+    let derivedIds = memberSessionIds.isEmpty
+      ? workGroupMemberSessionIds(groupId: previousGroupId)
+      : memberSessionIds
+    let memberIds = Array(Set(derivedIds.filter { !$0.isEmpty }))
+    guard !memberIds.isEmpty else { return 0 }
+    let rawGroupIds = Array(Set(([previousGroupId] + previousGroupIds).filter { !$0.isEmpty }))
+    let previousGroup = collectWorkGroups(database.fetchSessions())
+      .first(where: { $0.id == previousGroupId })
+    try database.updateSessionWorkGroupMeta(
+      previousGroupId: previousGroupId,
+      previousGroupIds: previousGroupIds,
+      group: group
+    )
+    scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+    do {
+      var updated = 0
+      for (scope, _) in workGroupScopesBySessionIds(memberIds) {
+        var scopeUpdated = 0
+        var firstError: Error?
+        for groupId in rawGroupIds {
+          do {
+            let result = try await sendCommand(
+              action: "session.updateWorkGroup",
+              args: [
+                "groupId": groupId,
+                "name": group.name,
+                "icon": group.icon ?? NSNull(),
+                "color": group.color ?? NSNull(),
+              ],
+              targetProjectId: scope.projectId,
+              targetProjectRootPath: scope.rootPath
+            )
+            scopeUpdated += (result as? [String: Any])?["updated"] as? Int ?? 1
+          } catch {
+            if firstError == nil { firstError = error }
+          }
+        }
+        // A merged group can carry another machine's id: one raw id that this
+        // machine does not hold must not undo the ids that did apply.
+        if scopeUpdated == 0, let firstError { throw firstError }
+        updated += scopeUpdated
+      }
+      return updated
+    } catch {
+      if let previousGroup {
+        try? database.updateSessionWorkGroupMeta(
+          previousGroupId: group.id,
+          previousGroupIds: previousGroupIds,
+          group: previousGroup
+        )
+      }
+      scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+      throw error
+    }
+  }
+
+  /// Dissolve a group: every chat keeps its row and history, and becomes
+  /// ungrouped. Mirrors desktop's "Ungroup threads".
+  @discardableResult
+  func dissolveWorkGroup(
+    _ group: SessionWorkGroup,
+    groupIds: [String] = [],
+    memberSessionIds: [String] = []
+  ) async throws -> Int {
+    guard supportsRemoteAction("session.dissolveWorkGroup") else {
+      throw sessionLifecycleUnsupportedError("workstream groups")
+    }
+    let derivedIds = memberSessionIds.isEmpty
+      ? workGroupMemberSessionIds(groupId: group.id)
+      : memberSessionIds
+    let memberIds = Array(Set(derivedIds.filter { !$0.isEmpty }))
+    guard !memberIds.isEmpty else { return 0 }
+    let rawGroupIds = Array(Set(([group.id] + groupIds).filter { !$0.isEmpty }))
+    let baseline = memberIds.reduce(into: [String: SessionWorkGroup?]()) { result, id in
+      result[id] = database.fetchSession(id: id)?.workGroup
+    }
+    try database.dissolveSessionWorkGroup(groupId: group.id, sessionIds: memberIds)
+    scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+    do {
+      var updated = 0
+      for (scope, _) in workGroupScopesBySessionIds(memberIds) {
+        var scopeUpdated = 0
+        var firstError: Error?
+        for groupId in rawGroupIds {
+          do {
+            let result = try await sendCommand(
+              action: "session.dissolveWorkGroup",
+              args: ["groupId": groupId],
+              targetProjectId: scope.projectId,
+              targetProjectRootPath: scope.rootPath
+            )
+            scopeUpdated += (result as? [String: Any])?["updated"] as? Int ?? 1
+          } catch {
+            if firstError == nil { firstError = error }
+          }
+        }
+        if scopeUpdated == 0, let firstError { throw firstError }
+        updated += scopeUpdated
+      }
+      return updated
+    } catch {
+      for (id, previous) in baseline {
+        try? database.setSessionWorkGroup(sessionIds: [id], group: previous)
+      }
+      scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+      throw error
+    }
+  }
+
+  private func workGroupMemberSessionIds(groupId: String) -> [String] {
+    database.fetchSessions()
+      .filter { $0.workGroup?.id == groupId }
+      .map(\.id)
+  }
+
+  /// Group ids by the machine + project that owns them, so one action call
+  /// reaches each computer with the chats it actually holds.
+  private func workGroupScopesBySessionIds(
+    _ sessionIds: [String]
+  ) -> [(scope: (projectId: String?, rootPath: String?), ids: [String])] {
+    var byScope: [String: (projectId: String?, rootPath: String?, ids: [String])] = [:]
+    for id in sessionIds {
+      let scope = chatCommandScope(for: id)
+      let key = "\(scope.projectId ?? "")|\(scope.rootPath ?? "")"
+      if var existing = byScope[key] {
+        existing.ids.append(id)
+        byScope[key] = existing
+      } else {
+        byScope[key] = (scope.projectId, scope.rootPath, [id])
+      }
+    }
+    return byScope.values.map { (($0.projectId, $0.rootPath), $0.ids) }
+  }
+
+  /// The `group` shape `session.setWorkGroup` accepts: an object with id, name
+  /// and the optional display fields, or `NSNull` to remove membership.
+  private func workGroupCommandPayload(_ group: SessionWorkGroup?) -> Any {
+    guard let group else { return NSNull() }
+    return [
+      "id": group.id,
+      "name": group.name,
+      "icon": group.icon ?? NSNull(),
+      "color": group.color ?? NSNull(),
+    ] as [String: Any]
+  }
+
   func updateSessionMeta(
     sessionId: String,
     title: String? = nil,

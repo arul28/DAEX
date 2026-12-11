@@ -19,6 +19,9 @@ struct LaneListPresentation: Equatable {
   var lanePrTagsByLaneId: [String: LanePrTag]
   /// Rows each quick filter would show (before search), for its chip.
   var quickFilterCounts: [LaneQuickFilter: Int] = [:]
+  /// State grouping over the focused machine's rows and every listed machine's,
+  /// built once here so the list body does no classification.
+  var stateGrouping = LaneStateGroupingResult(primary: [], groups: [])
 
   static let empty = LaneListPresentation(
     filteredSnapshots: [],
@@ -137,6 +140,20 @@ extension LanesTabView {
     for filter in LaneQuickFilter.allCases {
       counts[filter] = counted.reduce(0) { $0 + (filter.matches($1) ? 1 : 0) }
     }
+    let remoteFilteredForGrouping = remoteLanes.machines
+      .filter { machineFilterKeeps($0.machineKey) }
+      .flatMap { machine in
+        laneListFilteredSnapshots(
+          machine.snapshots.filter(quickFilter.matches),
+          scope: quickFilter.scope,
+          searchText: searchText,
+          pinnedLaneIds: pinnedLaneIds
+        )
+      }
+    let grouping = buildLaneStateGrouping(
+      snapshots: (showsFocusedMachineLanes ? filtered : []) + remoteFilteredForGrouping,
+      pullRequests: pullRequests
+    )
     let next = LaneListPresentation(
       filteredSnapshots: filtered,
       orderedSnapshots: laneListDisplayOrder(filtered),
@@ -145,7 +162,8 @@ extension LanesTabView {
         pullRequests: pullRequests,
         githubPrs: syncService.laneGithubPrItems
       ),
-      quickFilterCounts: counts
+      quickFilterCounts: counts,
+      stateGrouping: grouping
     )
     guard next != laneListPresentation else { return }
     laneListPresentation = next
@@ -575,22 +593,26 @@ extension LanesTabView {
       .padding(.top, 32)
       .adeFlatRow(separator: .hidden)
     } else {
-      if showsFocusedMachineLanes, !orderedSnapshots.isEmpty {
-        ForEach(orderedSnapshots) { snapshot in
-          laneListRow(
-            snapshot,
-            pullRequest: lanePrTagsByLaneId[snapshot.lane.id],
-            chips: chips
-          )
+      if laneGroupBy == .state, !laneListPresentation.stateGrouping.groups.isEmpty {
+        stateGroupedLaneSections(chips: chips)
+      } else {
+        if showsFocusedMachineLanes, !orderedSnapshots.isEmpty {
+          ForEach(orderedSnapshots) { snapshot in
+            laneListRow(
+              snapshot,
+              pullRequest: lanePrTagsByLaneId[snapshot.lane.id],
+              chips: chips
+            )
+          }
         }
-      }
-      ForEach(remoteSections, id: \.machine.machineKey) { entry in
-        ForEach(entry.snapshots) { snapshot in
-          laneListRow(
-            snapshot,
-            pullRequest: nil,
-            chips: chips
-          )
+        ForEach(remoteSections, id: \.machine.machineKey) { entry in
+          ForEach(entry.snapshots) { snapshot in
+            laneListRow(
+              snapshot,
+              pullRequest: nil,
+              chips: chips
+            )
+          }
         }
       }
       ForEach(keptRows) { lane in
@@ -610,6 +632,99 @@ extension LanesTabView {
     case .archived: return "Archived lanes show here."
     }
   }
+
+  /// A state group that starts folded records an explicit open; one that
+  /// starts open records an explicit close. Same inverted-marker shape as the
+  /// Work list's quiet shelves, so a group can re-quiet on its own.
+  func laneStateGroupIsCollapsed(_ id: LaneStateGroupId) -> Bool {
+    let marker = id.startsCollapsed ? "open:\(id.rawValue)" : "closed:\(id.rawValue)"
+    return id.startsCollapsed ? !laneStateGroupMarkers.contains(marker) : laneStateGroupMarkers.contains(marker)
+  }
+
+  func toggleLaneStateGroup(_ id: LaneStateGroupId) {
+    var markers = laneStateGroupMarkers
+    let marker = id.startsCollapsed ? "open:\(id.rawValue)" : "closed:\(id.rawValue)"
+    if markers.contains(marker) {
+      markers.remove(marker)
+    } else {
+      markers.insert(marker)
+    }
+    laneStateGroupMarkers = markers
+  }
+
+  /// Archive every lane in a group, or open the existing batch sheet for the
+  /// ones that need a confirmation (delete) or a per-lane choice.
+  @MainActor
+  func handleLaneStateBulk(_ action: LaneStateBulkAction, bucket: LaneStateGroupBucket) {
+    let localIds = bucket.snapshots.map(\.lane.id).filter { laneId in
+      laneSnapshots.contains { $0.lane.id == laneId }
+    }
+    guard !localIds.isEmpty else { return }
+    switch action {
+    case .archive:
+      Task {
+        for laneId in localIds {
+          try? await syncService.archiveLane(laneId)
+        }
+        ADEHaptics.success()
+        await reloadAfterLaneAction(localIds.first ?? "", refreshRemote: true)
+      }
+    case .manage, .delete:
+      batchManageLaneIds = localIds
+      batchManagePresented = true
+    }
+  }
+
+  @ViewBuilder
+  func stateGroupedLaneSections(chips: LaneMachineChips) -> some View {
+    let grouping = laneListPresentation.stateGrouping
+    if !grouping.primary.isEmpty {
+      Section {
+        ForEach(grouping.primary) { snapshot in
+          laneListRow(
+            snapshot,
+            pullRequest: lanePrTagsByLaneId[snapshot.lane.id],
+            chips: chips
+          )
+        }
+      }
+    }
+    ForEach(grouping.groups) { bucket in
+      let collapsed = laneStateGroupIsCollapsed(bucket.id)
+      Section {
+        if !collapsed {
+          ForEach(bucket.snapshots) { snapshot in
+            laneListRow(
+              snapshot,
+              pullRequest: workParseRemoteLaneId(snapshot.lane.id) == nil
+                ? lanePrTagsByLaneId[snapshot.lane.id]
+                : nil,
+              chips: chips
+            )
+          }
+        }
+      } header: {
+        LaneStateGroupSectionHeader(
+          bucket: bucket,
+          collapsed: collapsed,
+          canRunLiveActions: canRunLiveActions,
+          onToggle: {
+            withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
+              toggleLaneStateGroup(bucket.id)
+            }
+          },
+          onAction: { action in
+            handleLaneStateBulk(action, bucket: bucket)
+          }
+        )
+        .textCase(nil)
+        .listRowBackground(ADEColor.pageBackground)
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 0, trailing: 16))
+      }
+    }
+  }
+
 
   /// Search, always on screen (the old `.searchable` drawer never rendered:
   /// this screen hides its navigation bar).

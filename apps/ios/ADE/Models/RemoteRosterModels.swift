@@ -110,6 +110,10 @@ struct RemoteRosterChat: Codable, Equatable, Identifiable {
   var attentionRequestedAt: String? = nil
   var attentionMessage: String? = nil
   var lastTurnFailedAt: String? = nil
+  /// The Workstream Group this chat belongs to, from `SyncRosterChat.workGroup`.
+  /// Nil on older hosts and on chats nobody grouped. Optional so every existing
+  /// decode keeps working.
+  var workGroup: SessionWorkGroup? = nil
   /// Phone-only: an ADE Cloud saved chat whose running turn ADE stopped when
   /// its computer slept, stopped or was deleted (saved status `interrupted`).
   /// Its Work row reads Stopped, as on desktop. Hosts never send it.
@@ -203,6 +207,7 @@ extension RemoteRosterChat {
       merged.attentionRequestedAt = local.attentionRequestedAt
       merged.attentionMessage = local.attentionMessage
       merged.lastTurnFailedAt = local.lastTurnFailedAt
+      merged.workGroup = local.workGroup ?? workGroup
       merged.exitCode = local.exitCode
       merged.lifecycleUpdatedAt = local.lifecycleUpdatedAt ?? localLifecycle.timestamp
     }
@@ -996,6 +1001,7 @@ extension RemoteRosterChat {
     )
     session.spawnKind = spawnKind
     session.orchestrationParentSessionId = orchestrationParentSessionId
+    session.workGroup = workGroup
     if session.sideChatSessionId != nil {
       session.sideChatTurnsBehind = sideChatTurnsBehind
       session.sideChatAnswering = sideChatAnswering

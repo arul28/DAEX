@@ -117,6 +117,7 @@ final class DatabaseService {
     let activityStatus: SessionActivityReport?
     let activityStatusChangedAt: String?
     let lastActivityAt: String?
+    let workGroup: SessionWorkGroup?
   }
 
   private struct ComputerUseArtifactRow {
@@ -1288,8 +1289,8 @@ final class DatabaseService {
             exit_code, transcript_path, head_sha_start, head_sha_end, status, last_output_preview,
             last_output_at, summary, runtime_state, resume_command, resume_metadata_json, manually_named, chat_idle_since_at, chat_session_id,
             pending_input_item_id, archived_at, settled_at, status_note, attention_requested_at, attention_message, attention_source, last_turn_failed_at,
-            settle_override, settle_source, snoozed_until, snoozed_at, woke_at, woke_reason, activity_status_json, activity_status_changed_at
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            settle_override, settle_source, snoozed_until, snoozed_at, woke_at, woke_reason, activity_status_json, activity_status_changed_at, work_group_json
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
             lane_id = excluded.lane_id,
             lane_name = excluded.lane_name,
@@ -1330,7 +1331,8 @@ final class DatabaseService {
             woke_at = excluded.woke_at,
             woke_reason = excluded.woke_reason,
             activity_status_json = excluded.activity_status_json,
-            activity_status_changed_at = excluded.activity_status_changed_at
+            activity_status_changed_at = excluded.activity_status_changed_at,
+            work_group_json = excluded.work_group_json
         """) { statement in
           try bindText(session.id, to: statement, index: 1)
           try bindText(session.laneId, to: statement, index: 2)
@@ -1488,6 +1490,11 @@ final class DatabaseService {
             try bindText(changedAt, to: statement, index: 41)
           } else {
             sqlite3_bind_null(statement, 41)
+          }
+          if let workGroupJson = SessionWorkGroupCoding.encode(session.workGroup) {
+            try bindText(workGroupJson, to: statement, index: 42)
+          } else {
+            sqlite3_bind_null(statement, 42)
           }
         }
       }
@@ -2114,7 +2121,7 @@ final class DatabaseService {
              s.resume_command, s.resume_metadata_json, s.chat_idle_since_at, s.chat_session_id, s.pending_input_item_id, s.archived_at,
              s.settled_at, s.status_note, s.attention_requested_at, s.attention_message, s.attention_source, s.last_turn_failed_at,
              s.settle_override, s.settle_source, s.snoozed_until, s.snoozed_at, s.woke_at, s.woke_reason,
-             s.activity_status_json, s.activity_status_changed_at, s.last_output_at
+             s.activity_status_json, s.activity_status_changed_at, s.last_output_at, s.work_group_json
         from terminal_sessions s
         left join lanes l on l.id = s.lane_id
        where l.project_id = ?
@@ -2140,7 +2147,7 @@ final class DatabaseService {
              s.resume_command, s.resume_metadata_json, s.chat_idle_since_at, s.chat_session_id, s.pending_input_item_id, s.archived_at,
              s.settled_at, s.status_note, s.attention_requested_at, s.attention_message, s.attention_source, s.last_turn_failed_at,
              s.settle_override, s.settle_source, s.snoozed_until, s.snoozed_at, s.woke_at, s.woke_reason,
-             s.activity_status_json, s.activity_status_changed_at, s.last_output_at
+             s.activity_status_json, s.activity_status_changed_at, s.last_output_at, s.work_group_json
         from terminal_sessions s
         left join lanes l on l.id = s.lane_id
        where s.id = ? and (l.project_id = ? or l.id is null)
@@ -2197,7 +2204,8 @@ final class DatabaseService {
       wokeReason: stringValue(statement, index: 37),
       activityStatus: decodeJson(stringValue(statement, index: 38), as: SessionActivityReport.self),
       activityStatusChangedAt: stringValue(statement, index: 39),
-      lastActivityAt: stringValue(statement, index: 40)
+      lastActivityAt: stringValue(statement, index: 40),
+      workGroup: SessionWorkGroupCoding.decode(stringValue(statement, index: 41))
     )
   }
 
@@ -2247,7 +2255,8 @@ final class DatabaseService {
       orchestrationParentSessionId: row.resumeMetadata?.orchestrationParentSessionId
         ?? row.spawnLineage?.orchestrationParentSessionId,
       launchedBySessionId: row.resumeMetadata?.launchedBySessionId ?? row.spawnLineage?.launchedBySessionId,
-      spawnKind: row.resumeMetadata?.spawnKind ?? row.spawnLineage?.spawnKind
+      spawnKind: row.resumeMetadata?.spawnKind ?? row.spawnLineage?.spawnKind,
+      workGroup: row.workGroup
     )
   }
 
@@ -2342,6 +2351,86 @@ final class DatabaseService {
       try self.bindText(trimmedSessionId, to: statement, index: Int32(binders.count + 1))
     }
     notifyDidChange(touchedTables: ["terminal_sessions"])
+  }
+
+  /// Optimistic local write for Workstream Group membership
+  /// (`terminal_sessions.work_group_json`). The host's `session.setWorkGroup`
+  /// is the source of truth and reconciles over sync; writing here first keeps
+  /// a move from waiting a round trip to show on the phone.
+  func setSessionWorkGroup(sessionIds: [String], group: SessionWorkGroup?) throws {
+    let trimmedIds = sessionIds
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+    guard !trimmedIds.isEmpty else { return }
+    let json = SessionWorkGroupCoding.encode(group)
+    try withLock {
+      for sessionId in Set(trimmedIds) {
+        if let json {
+          _ = try execute("update terminal_sessions set work_group_json = ? where id = ?") { statement in
+            try self.bindText(json, to: statement, index: 1)
+            try self.bindText(sessionId, to: statement, index: 2)
+          }
+        } else {
+          _ = try execute("update terminal_sessions set work_group_json = null where id = ?") { statement in
+            try self.bindText(sessionId, to: statement, index: 1)
+          }
+        }
+      }
+      notifyDidChange(touchedTables: ["terminal_sessions"])
+    }
+  }
+
+  /// Optimistic local rename / icon / colour change for every row carrying a
+  /// group. `group.id` is the new identity; rows whose stored id is the group's
+  /// previous id must move too, so `previousGroupId` names it.
+  func updateSessionWorkGroupMeta(
+    previousGroupId: String,
+    previousGroupIds: [String] = [],
+    group: SessionWorkGroup
+  ) throws {
+    guard let json = SessionWorkGroupCoding.encode(group) else { return }
+    let rawIds = Set(([previousGroupId] + previousGroupIds).filter { !$0.isEmpty })
+    try withLock {
+      let rows = query("select id, work_group_json from terminal_sessions where work_group_json is not null") { statement in
+        (stringValue(statement, index: 0) ?? "", stringValue(statement, index: 1))
+      }
+      var updated = false
+      for (id, raw) in rows {
+        guard let existing = SessionWorkGroupCoding.decode(raw) else { continue }
+        guard rawIds.contains(existing.id) || workGroupKey(existing) == workGroupKey(group) else { continue }
+        _ = try execute("update terminal_sessions set work_group_json = ? where id = ?") { statement in
+          try self.bindText(json, to: statement, index: 1)
+          try self.bindText(id, to: statement, index: 2)
+        }
+        updated = true
+      }
+      if updated {
+        notifyDidChange(touchedTables: ["terminal_sessions"])
+      }
+    }
+  }
+
+  /// Optimistic local dissolve: every row in this group loses its membership.
+  /// Rows are named by the group's raw id and by the explicit session list, so
+  /// a bucket that merged same-named groups from two machines clears both.
+  func dissolveSessionWorkGroup(groupId: String, sessionIds: [String] = []) throws {
+    try withLock {
+      var targetIds = Set(sessionIds.filter { !$0.isEmpty })
+      let rows = query("select id, work_group_json from terminal_sessions where work_group_json is not null") { statement in
+        (stringValue(statement, index: 0) ?? "", stringValue(statement, index: 1))
+      }
+      for (id, raw) in rows {
+        guard let existing = SessionWorkGroupCoding.decode(raw) else { continue }
+        if existing.id == groupId { targetIds.insert(id) }
+      }
+      guard !targetIds.isEmpty else { return }
+      for id in targetIds {
+        _ = try execute("update terminal_sessions set work_group_json = null where id = ?") { statement in
+          try self.bindText(id, to: statement, index: 1)
+        }
+      }
+      notifyDidChange(touchedTables: ["terminal_sessions"])
+    }
   }
 
   /// Optimistic local write for the snooze visibility overlay (`snoozed_until`,

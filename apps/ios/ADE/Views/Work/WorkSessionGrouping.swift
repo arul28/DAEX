@@ -246,6 +246,11 @@ struct WorkRootSessionPresentation: Equatable {
   /// A parent row's one mark for its nested subagents.
   let subagentMarkByParentId: [String: WorkNestedSubagentMark]
   let sessionGroups: [WorkSessionGroup]
+  /// Every Workstream Group in the roster, for the row menu's assignment list.
+  let workGroupsForAssignment: [SessionWorkGroup]
+  /// Workstream Groups above the lane folders (by-lane only). Their members are
+  /// lifted out of `sessionGroups`, so no chat renders twice.
+  let workStreamGroups: [WorkStreamGroupBucket]
   let workOrderedLanes: [LaneSummary]
   let laneById: [String: LaneSummary]
   let lanePrTagsByLaneId: [String: LanePrTag]
@@ -267,6 +272,8 @@ struct WorkRootSessionPresentation: Equatable {
     shellDrawerByParentId: [String: WorkShellDrawer] = [:],
     subagentMarkByParentId: [String: WorkNestedSubagentMark] = [:],
     sessionGroups: [WorkSessionGroup],
+    workGroupsForAssignment: [SessionWorkGroup] = [],
+    workStreamGroups: [WorkStreamGroupBucket] = [],
     workOrderedLanes: [LaneSummary],
     laneById: [String: LaneSummary],
     lanePrTagsByLaneId: [String: LanePrTag],
@@ -284,6 +291,8 @@ struct WorkRootSessionPresentation: Equatable {
     self.shellDrawerByParentId = shellDrawerByParentId
     self.subagentMarkByParentId = subagentMarkByParentId
     self.sessionGroups = sessionGroups
+    self.workGroupsForAssignment = workGroupsForAssignment
+    self.workStreamGroups = workStreamGroups
     self.workOrderedLanes = workOrderedLanes
     self.laneById = laneById
     self.lanePrTagsByLaneId = lanePrTagsByLaneId
@@ -297,6 +306,8 @@ struct WorkRootSessionPresentation: Equatable {
     topLevelDisplaySessionIds: [],
     busySubagentParentIds: [],
     sessionGroups: [],
+    workGroupsForAssignment: [],
+    workStreamGroups: [],
     workOrderedLanes: [],
     laneById: [:],
     lanePrTagsByLaneId: [:],
@@ -425,10 +436,27 @@ func buildWorkRootSessionPresentation(
     sortMode: laneSortMode
   )
 
+  let workStreamGroups = organization == .byLane
+    ? buildWorkStreamGroupBuckets(
+      sessions: displaySessions,
+      chatSummaries: chatSummaries,
+      archivedSessionIds: archivedSessionIds,
+      now: now
+    )
+    : []
+  let workGroupsForAssignment = collectWorkGroups(mergedSessions)
+  let workStreamGroupedIds = Set(workStreamGroups.flatMap { $0.members.map(\.id) })
+  let laneDisplaySessions = organization == .byLane && !workStreamGroupedIds.isEmpty
+    ? displaySessions.filter { !workStreamGroupedIds.contains($0.id) }
+    : displaySessions
+  let laneQuietReferenceSessions = organization == .byLane && !workStreamGroupedIds.isEmpty
+    ? mergedSessions.filter { !workStreamGroupedIds.contains($0.id) }
+    : mergedSessions
+
   let groupedSessions = workSessionGroups(
     organization: organization,
-    sessions: displaySessions,
-    quietReferenceSessions: mergedSessions,
+    sessions: laneDisplaySessions,
+    quietReferenceSessions: laneQuietReferenceSessions,
     chatSummaries: chatSummaries,
     archivedSessionIds: archivedSessionIds,
     orderedLanes: workOrderedLanes,
@@ -476,6 +504,8 @@ func buildWorkRootSessionPresentation(
     shellDrawerByParentId: shellFiling.groupsByParentId,
     subagentMarkByParentId: subagentMarkByParentId,
     sessionGroups: sessionGroups,
+    workGroupsForAssignment: workGroupsForAssignment,
+    workStreamGroups: workStreamGroups,
     workOrderedLanes: workOrderedLanes,
     laneById: laneById,
     lanePrTagsByLaneId: lanePrTagsByLaneId,
@@ -488,6 +518,8 @@ func buildWorkRootSessionPresentation(
       shellDrawerByParentId: shellFiling.groupsByParentId,
       subagentMarkByParentId: subagentMarkByParentId,
       sessionGroups: sessionGroups,
+      workGroupsForAssignment: workGroupsForAssignment,
+      workStreamGroups: workStreamGroups,
       workOrderedLanes: workOrderedLanes,
       lanePrTagsByLaneId: lanePrTagsByLaneId,
       laneWaitingReasonByLaneId: laneWaitingReasonByLaneId,
@@ -504,6 +536,8 @@ private func workRootSessionPresentationRenderSignature(
   shellDrawerByParentId: [String: WorkShellDrawer],
   subagentMarkByParentId: [String: WorkNestedSubagentMark],
   sessionGroups: [WorkSessionGroup],
+  workGroupsForAssignment: [SessionWorkGroup],
+  workStreamGroups: [WorkStreamGroupBucket],
   workOrderedLanes: [LaneSummary],
   lanePrTagsByLaneId: [String: LanePrTag],
   laneWaitingReasonByLaneId: [String: WorkBoardWaitingReason],
@@ -581,6 +615,23 @@ private func workRootSessionPresentationRenderSignature(
     hasher.combine(group.shelfDetail)
     hasher.combine(group.countOverride)
     hasher.combine(group.sessions.map(\.id))
+  }
+  for bucket in workStreamGroups {
+    hasher.combine(bucket.canonicalKey)
+    hasher.combine(bucket.group.name)
+    hasher.combine(bucket.group.icon)
+    hasher.combine(bucket.group.color)
+    hasher.combine(bucket.members.map(\.id))
+    hasher.combine(bucket.needsYouCount)
+    hasher.combine(bucket.workingCount)
+    hasher.combine(bucket.failedCount)
+    hasher.combine(bucket.isQuiet)
+  }
+  for group in workGroupsForAssignment {
+    hasher.combine(group.id)
+    hasher.combine(group.name)
+    hasher.combine(group.icon)
+    hasher.combine(group.color)
   }
   for parentId in shellDrawerByParentId.keys.sorted() {
     guard let group = shellDrawerByParentId[parentId] else { continue }

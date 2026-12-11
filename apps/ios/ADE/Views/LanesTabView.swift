@@ -120,6 +120,11 @@ struct LanesTabView: View, Equatable {
   @State var addLaneSheetPresented = false
   @State var openLaneIds: [String] = []
   @AppStorage("ade.lanes.pinnedIds") private var pinnedLaneIdsStorage: String = ""
+  /// How the list is cut (desktop's Group by State / List).
+  @AppStorage("ade.lanes.groupBy") var laneGroupByRaw = LaneListGroupBy.state.rawValue
+  /// State-group collapse markers. Groups that start folded record an explicit
+  /// open (`open:<id>`); groups that start open record an explicit close.
+  @AppStorage("ade.lanes.collapsedStateGroups") var laneStateGroupMarkersStorage = ""
   @State var primaryBranches: [GitBranchSummary] = []
   @State var primaryBranchLaneId: String?
   @State var primaryBranchError: String?
@@ -149,6 +154,20 @@ struct LanesTabView: View, Equatable {
     }
     nonmutating set {
       pinnedLaneIdsStorage = newValue.sorted().joined(separator: ",")
+    }
+  }
+
+  var laneGroupBy: LaneListGroupBy {
+    get { LaneListGroupBy(rawValue: laneGroupByRaw) ?? .state }
+    nonmutating set { laneGroupByRaw = newValue.rawValue }
+  }
+
+  var laneStateGroupMarkers: Set<String> {
+    get {
+      Set(laneStateGroupMarkersStorage.split(separator: ",").map(String.init).filter { !$0.isEmpty })
+    }
+    nonmutating set {
+      laneStateGroupMarkersStorage = newValue.sorted().joined(separator: ",")
     }
   }
 

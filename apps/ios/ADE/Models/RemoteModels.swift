@@ -761,6 +761,9 @@ struct LaneSummary: Codable, Identifiable, Equatable {
   var linearIssue: LaneLinearIssue?
   var linearIssueLinks: [LaneLinearIssueLink]?
   var createdAt: String
+  /// Newest commit timestamp, when the host sends it (desktop
+  /// `LaneSummary.lastCommitAt`). Drives the Lanes tab's Active / Stale split.
+  var lastCommitAt: String? = nil
   var archivedAt: String?
   var devicesOpen: [DeviceMarker]?
   /// Who made the lane; nil when unknown (and from older brains).
@@ -8503,6 +8506,10 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   var claudeTag: String? = nil
   /// This chat's move to another machine; see `AgentChatCrossMachineHandoffRecord`.
   var crossMachineHandoff: AgentChatCrossMachineHandoffRecord? = nil
+  /// The Workstream Group this chat belongs to (`terminal_sessions.work_group_json`).
+  /// Groups are chat-carried, as on desktop: no group table, and two chats on
+  /// two machines join by carrying the same id. Older hosts omit it.
+  var workGroup: SessionWorkGroup? = nil
   /// Batch move awaiting approval in this caller chat. Older hosts omit it.
   var crossMachineBatchApproval: AgentChatCrossMachineBatchMoveApproval? = nil
   /// Completed model/provider moves of a DAEX chat, oldest first (desktop
@@ -8594,6 +8601,7 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
       lhs.claudeTag == rhs.claudeTag,
       lhs.crossMachineHandoff == rhs.crossMachineHandoff,
       lhs.crossMachineBatchApproval == rhs.crossMachineBatchApproval,
+      lhs.workGroup == rhs.workGroup,
       lhs.modelHandoffHistory == rhs.modelHandoffHistory,
       lhs.toolUse == rhs.toolUse,
       lhs.currentTurnStartedAt == rhs.currentTurnStartedAt,
@@ -8664,6 +8672,7 @@ extension TerminalSessionSummary {
     case claudeTag
     case crossMachineHandoff
     case crossMachineBatchApproval
+    case workGroup
     case modelHandoffHistory
     case toolUse
     case currentTurnStartedAt
@@ -8733,6 +8742,7 @@ extension TerminalSessionSummary {
     claudeTag = try? container.decodeIfPresent(String.self, forKey: .claudeTag)
     crossMachineHandoff = try? container.decodeIfPresent(AgentChatCrossMachineHandoffRecord.self, forKey: .crossMachineHandoff)
     crossMachineBatchApproval = try? container.decodeIfPresent(AgentChatCrossMachineBatchMoveApproval.self, forKey: .crossMachineBatchApproval)
+    workGroup = try? container.decodeIfPresent(SessionWorkGroup.self, forKey: .workGroup)
     // Tolerant: an entry this build cannot read drops the stack, never the row.
     modelHandoffHistory = try? container.decodeIfPresent([AgentChatModelHandoffEntry].self, forKey: .modelHandoffHistory)
     // Tolerant like the decorations above: a mark this build cannot read drops the marks, never the row.

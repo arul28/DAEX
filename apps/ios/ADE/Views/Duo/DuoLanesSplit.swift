@@ -150,6 +150,14 @@ extension LanesTabView {
   /// and which machines' lanes show.
   @ViewBuilder
   private var duoLaneFilterMenuContent: some View {
+    Section("View") {
+      Picker("Group by", selection: $laneGroupByRaw) {
+        ForEach(LaneListGroupBy.allCases) { option in
+          Text(option.title).tag(option.rawValue)
+        }
+      }
+      .pickerStyle(.inline)
+    }
     Picker("Show", selection: $quickFilter) {
       ForEach(LaneQuickFilter.allCases) { filter in
         let count = laneQuickFilterCount(filter)

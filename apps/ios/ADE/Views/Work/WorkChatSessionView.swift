@@ -3457,7 +3457,6 @@ struct WorkChatSessionView: View {
         }
         // A readable line length on a wide window (an iPad without a second
         // column, CTO): the thread and its composer stay one centred column.
-        .frame(maxWidth: workChatReadableWidth)
         .frame(maxWidth: .infinity)
         // The proxy reports the layout frame; the bands the transcript was
         // allowed to grow into (header + status bar above, home indicator or
@@ -3479,7 +3478,6 @@ struct WorkChatSessionView: View {
         }
 
       bottomChrome
-        .frame(maxWidth: workChatReadableWidth)
         .onGeometryChange(for: CGFloat.self) { proxy in
           proxy.frame(in: .named(workChatColumnCoordinateSpace)).minY
         } action: { minY in
@@ -3501,7 +3499,7 @@ struct WorkChatSessionView: View {
         )
         // The thread's own leading edge.
         .padding(.horizontal, 16)
-        .frame(maxWidth: workChatReadableWidth, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, max(0, transcriptHeaderInset - transcriptSafeInsets.top - 2))
       }
     }
@@ -4349,10 +4347,9 @@ func workInlinePendingInputMaxHeight(transcriptViewportHeight: CGFloat) -> CGFlo
 /// Flat transcript canvas. Desktop parity: a single dark #0f0f11 fill behind
 /// the agent prose — no card, no gradient. Light mode keeps the app's warm
 /// paper tone so the chat doesn't look out of place there.
-/// The widest the thread and composer get: past it, lines are too long to
-/// read (desktop caps its chat column the same way).
-let workChatReadableWidth: CGFloat = 760
-
+/// The thread and composer use the whole column on every device: a phone and
+/// the Duo's split already have little room, and an iPad should not pay a wide
+/// empty band on either side for a readable measure.
 let workChatCanvasBackground = Color(uiColor: UIColor { traits in
   traits.userInterfaceStyle == .dark
     ? UIColor(red: 0x0f / 255.0, green: 0x0f / 255.0, blue: 0x11 / 255.0, alpha: 1)

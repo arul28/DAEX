@@ -24,6 +24,69 @@ private struct WorkPersistedProjectionLoad {
 }
 
 extension WorkRootListScreen {
+  /// Put one chat in a Workstream Group, or take it out with `nil`. Optimistic
+  /// locally, then the host command; a failure restores the row and says why.
+  @MainActor
+  func assignWorkGroup(_ session: TerminalSessionSummary, group: SessionWorkGroup?) {
+    Task {
+      do {
+        try await syncService.setSessionWorkGroup([session.id], group: group)
+        ADEHaptics.success()
+        scheduleSessionPresentationRebuild()
+      } catch {
+        ADEHaptics.error()
+        workGroupErrorMessage = error.localizedDescription
+      }
+    }
+  }
+
+  /// Save the create/edit sheet: a new group joins every chat the sheet was
+  /// opened for; an edit renames or recolours the group on every member row.
+  @MainActor
+  func saveWorkGroupEditor(_ target: WorkStreamGroupEditorTarget, group: SessionWorkGroup) {
+    Task {
+      do {
+        switch target {
+        case .create(let sessionIds, _):
+          try await syncService.setSessionWorkGroup(sessionIds, group: group)
+        case .edit(let previous, _, let sessionIds, let groupIds):
+          _ = try await syncService.updateWorkGroup(
+            group,
+            previousGroupId: previous.id,
+            previousGroupIds: groupIds,
+            memberSessionIds: sessionIds
+          )
+        }
+        ADEHaptics.success()
+        scheduleSessionPresentationRebuild()
+        await reload(refreshRemote: false)
+      } catch {
+        ADEHaptics.error()
+        workGroupErrorMessage = error.localizedDescription
+      }
+    }
+  }
+
+  /// Ungroup every member. Chats and their history stay; only the heading goes.
+  @MainActor
+  func dissolveWorkGroup(_ target: WorkStreamGroupDissolveTarget) {
+    Task {
+      do {
+        _ = try await syncService.dissolveWorkGroup(
+          target.group,
+          groupIds: target.groupIds,
+          memberSessionIds: target.sessionIds
+        )
+        ADEHaptics.success()
+        scheduleSessionPresentationRebuild()
+        await reload(refreshRemote: false)
+      } catch {
+        ADEHaptics.error()
+        workGroupErrorMessage = error.localizedDescription
+      }
+    }
+  }
+
   @MainActor
   func scheduleSessionPresentationRebuild() {
     sessionPresentationRebuildTask?.cancel()

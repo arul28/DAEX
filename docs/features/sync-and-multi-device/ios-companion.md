@@ -212,6 +212,10 @@ The phone sends `mobileChatSlimV1`; the host applies
   a cell self-sizes. Heights are cached by row id, width and revision; a row
   whose content changed is reconfigured, never re-inserted
   (`workChatTranscriptRowRevision`).
+- **The thread and composer fill the column on every display** — phone, iPad and
+  the Duo's split. There is no fixed readable-width cap, so an iPad does not pay
+  wide empty bands beside the transcript; the row's own 16 pt inset is the only
+  horizontal margin.
 - **One latch decides scroll writes** (`workChatFollowLatch`, unit-tested). Only
   `performScrollWrite` moves the viewport and it ignores writes under 0.5 pt.
   While not following, the reader's top row is the anchor and is restored after
@@ -752,6 +756,16 @@ device. Sections receive plain snapshots from
 
 ### The Work tab
 
+- **Grouping** (`WorkSessionGrouping.swift`): the list groups by Lane, Status
+  or Time, with the Working/Snoozed/Settled shelves, quiet lanes, pinned lanes
+  and nested subagents the desktop sidebar has. By Lane, Workstream Groups sit
+  above the lane folders (`WorkStreamGroupBuckets.swift`): a group is a
+  chat-carried `work_group_json` record, so it spans lanes and machines with no
+  table to replicate. The group header carries the glyph and colour, the
+  attention/working roll-up while folded and the member count; its "…" menu
+  edits or dissolves it. A row's long-press menu assigns, creates or removes a
+  group (`session.setWorkGroup`, `session.updateWorkGroup`,
+  `session.dissolveWorkGroup`), written locally first for instant feedback.
 - **New session** (`WorkNewChatScreen`): Chat or CLI; the lane picker with an
   auto-create row; `WorkComposerPreferences` keeps model, access, effort and
   fast mode. CLI mode sends `work.startCliSession`; Codex gets the opening
@@ -763,6 +777,17 @@ device. Sections receive plain snapshots from
   lane PR; not for the CTO or subagents).
 
 ### The Lanes tab
+
+The list groups by State by default, like the desktop sidebar
+(`LaneStateGrouping.swift` mirrors `buildLaneSidebarLayout`): the primary lane's
+main checkout is pinned above the groups, then Needs you, Active, Behind, Done,
+Stale and Quiet. Needs you is a waiting chat or a PR with failing checks or
+changes requested; Active is a running chat or activity in the last two hours;
+Behind is a lane behind its base; Done is a merged current-branch PR; Stale is
+no open PR and no activity for fourteen days; Quiet is the rest. Done, Stale and
+Quiet start folded. A group header's "…" menu archives its lanes or opens the
+batch manage sheet. The filter chip switches between State and the flat List.
+Collapse markers persist per phone (`ade.lanes.collapsedStateGroups`).
 
 List rows have render signatures. Detail is full-screen with collapsible
 sections and a full Git pane (`LaneDetailGitActionsPane`: commit, pull, push,

@@ -246,6 +246,38 @@ private enum WorkPreviewData {
     automationSummary.sessionId: automationSummary,
   ]
 
+  /// The same roster with two Workstream Groups: "Ship the mobile grouping"
+  /// spans both lanes, "Sync reliability" holds one chat. Used by the
+  /// `work-list-groups` proof screen.
+  static let shipGroup = SessionWorkGroup(
+    id: createSessionWorkGroupId("Ship the mobile grouping"),
+    name: "Ship the mobile grouping",
+    icon: "rocket",
+    color: "violet"
+  )
+
+  static let syncGroup = SessionWorkGroup(
+    id: createSessionWorkGroupId("Sync reliability"),
+    name: "Sync reliability",
+    icon: "shield",
+    color: "emerald"
+  )
+
+  static var groupedRootSessions: [TerminalSessionSummary] {
+    rootSessions.enumerated().map { index, session in
+      var next = session
+      switch index {
+      case 0, 4:
+        next.workGroup = shipGroup
+      case 1:
+        next.workGroup = syncGroup
+      default:
+        break
+      }
+      return next
+    }
+  }
+
   /// The preview transcript plus two subagents (one running, one done), for
   /// the Duo fixtures' Agents tab.
   static var duoTranscript: [WorkChatEnvelope] {
@@ -454,7 +486,9 @@ private enum WorkPreviewData {
     /// construction because the snooze columns are a later overlay on the model
     /// and the memberwise init would have to be spelled out in full to reach
     /// them from here.
-    snoozedUntil: String? = nil
+    snoozedUntil: String? = nil,
+    /// The Workstream Group this fixture chat belongs to.
+    workGroup: SessionWorkGroup? = nil
   ) -> TerminalSessionSummary {
     var session = TerminalSessionSummary(
       id: id,
@@ -483,6 +517,7 @@ private enum WorkPreviewData {
     )
     session.snoozedUntil = snoozedUntil
     session.snoozedAt = snoozedUntil == nil ? nil : startedAt
+    session.workGroup = workGroup
     return session
   }
 }
@@ -1258,6 +1293,173 @@ private struct WorkRootPreviewHarness: View {
   }
 }
 
+/// `-adePreviewScreen work-list-groups`: the real by-lane Work presentation
+/// with two Workstream Groups on top, the desktop sidebar's grouping carried to
+/// the phone. Uses the same builder and header the live screen uses.
+private struct WorkStreamGroupsPreviewHost: View {
+  @State private var selectedSessionId: String?
+  @State private var collapsedSectionIds: Set<String> = []
+  @State private var editorTarget: WorkStreamGroupEditorTarget?
+
+  private var presentation: WorkRootSessionPresentation {
+    buildWorkRootSessionPresentation(
+      sessions: WorkPreviewData.groupedRootSessions,
+      optimisticSessions: [:],
+      chatSummaries: WorkPreviewData.rootChatSummaries,
+      archivedSessionIds: [],
+      selectedStatus: .all,
+      selectedLaneId: "all",
+      searchText: "",
+      organization: .byLane,
+      orderedLanes: WorkPreviewData.rootLanes,
+      pullRequests: WorkPreviewData.rootPullRequests
+    )
+  }
+
+  private func collapsed(_ bucket: WorkStreamGroupBucket) -> Bool {
+    bucket.isQuiet
+      ? !collapsedSectionIds.contains("work-group-open:\(bucket.canonicalKey)")
+      : collapsedSectionIds.contains("work-group:\(bucket.canonicalKey)")
+  }
+
+  private func row(_ session: TerminalSessionSummary, railColor: Color?) -> some View {
+    WorkSessionListRow(
+      session: session,
+      lane: WorkPreviewData.rootLanes.first(where: { $0.id == session.laneId }),
+      chatSummary: WorkPreviewData.rootChatSummaries[session.id],
+      isArchived: false,
+      transitionNamespace: nil,
+      compact: false,
+      showsLaneIdentity: true,
+      selectedSessionId: $selectedSessionId,
+      isSelecting: false,
+      isChecked: false,
+      onLongPressSelect: { _ in },
+      onToggleSelect: { _ in },
+      onOpen: { selectedSessionId = $0.id },
+      onPin: { _ in },
+      onRename: { _ in },
+      onStopRuntime: { _ in },
+      onDelete: { _ in },
+      onCopyId: { _ in },
+      onCopyDeepLink: { _ in },
+      onGoToLane: { _ in }
+    )
+    .overlay(alignment: .leading) {
+      if let railColor {
+        Capsule()
+          .fill(railColor)
+          .frame(width: 1)
+      }
+    }
+  }
+
+  var body: some View {
+    NavigationStack {
+      List {
+        ForEach(presentation.workStreamGroups) { bucket in
+          Section {
+            if !collapsed(bucket) {
+              ForEach(bucket.members.filter {
+                presentation.topLevelDisplaySessionIds.contains($0.id)
+              }) { session in
+                row(session, railColor: WorkGroupAppearance.color(for: bucket.group.color).opacity(0.35))
+                  .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+                  .listRowBackground(Color.clear)
+                  .listRowSeparator(.hidden)
+              }
+            }
+          } header: {
+            WorkStreamGroupSectionHeader(
+              bucket: bucket,
+              collapsed: collapsed(bucket),
+              canEdit: true,
+              canDissolve: true,
+              onToggle: {
+                let marker = bucket.isQuiet
+                  ? "work-group-open:\(bucket.canonicalKey)"
+                  : "work-group:\(bucket.canonicalKey)"
+                if collapsedSectionIds.contains(marker) {
+                  collapsedSectionIds.remove(marker)
+                } else {
+                  collapsedSectionIds.insert(marker)
+                }
+              },
+              onEdit: {},
+              onDissolve: {}
+            )
+            .listRowBackground(ADEColor.pageBackground)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+          }
+          .id(bucket.canonicalKey)
+        }
+        ForEach(presentation.sessionGroups) { group in
+          Section {
+            if !collapsedSectionIds.contains(group.id) {
+              ForEach(group.sessions.filter {
+                presentation.topLevelDisplaySessionIds.contains($0.id)
+              }) { session in
+                row(session, railColor: group.laneColor.map {
+                  LaneColorPalette.displayColor(forHex: $0).opacity(0.35)
+                })
+                  .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+                  .listRowBackground(Color.clear)
+                  .listRowSeparator(.hidden)
+              }
+            }
+          } header: {
+            WorkSidebarSectionHeader(
+              group: group,
+              collapsed: collapsedSectionIds.contains(group.id),
+              onToggle: {
+                if collapsedSectionIds.contains(group.id) {
+                  collapsedSectionIds.remove(group.id)
+                } else {
+                  collapsedSectionIds.insert(group.id)
+                }
+              }
+            )
+            .listRowBackground(ADEColor.pageBackground)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+          }
+          .id(group.id)
+        }
+      }
+      .listStyle(.plain)
+      .listSectionSpacing(.custom(16))
+      .environment(\.defaultMinListRowHeight, 1)
+      .scrollContentBackground(.hidden)
+      .contentMargins(.bottom, 72, for: .scrollContent)
+      .adeScreenBackground()
+      .adeNavigationGlass()
+      .navigationTitle("Work")
+      .navigationBarTitleDisplayMode(.large)
+      .onAppear {
+        if ProcessInfo.processInfo.arguments.contains("-adePreviewOpenGroupEditor"),
+           editorTarget == nil,
+           let bucket = presentation.workStreamGroups.first {
+          editorTarget = .edit(
+            group: bucket.group,
+            memberCount: bucket.members.count,
+            sessionIds: bucket.members.map(\.id),
+            groupIds: bucket.groupIds
+          )
+        }
+      }
+      .sheet(item: $editorTarget) { target in
+        WorkStreamGroupEditorSheet(
+          target: target,
+          memberLabels: target.sessionIds.compactMap { id in
+            presentation.mergedSessions.first { $0.id == id }?.title
+          }
+        ) { _ in }
+      }
+    }
+  }
+}
+
 // MARK: - Proof + Tools fixtures
 
 extension WorkTeamBoardPreviewData {
@@ -1742,6 +1944,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// The real Work tab list seeded with lanes, subagents, CLI rows and PR
   /// badges. See `WorkListPreviewHost`.
   case workList = "work-list"
+  /// The real Work tab list with two Workstream Groups above the lane folders.
+  /// See `WorkStreamGroupsPreviewHost`.
+  case workListGroups = "work-list-groups"
   /// The Work list's row states from the provider work: Stopped, Ready, Sign
   /// in needed, a CLI's own failure, and a goal on an OpenCode row. See
   /// `WorkListPreviewData.statesFixture`.
@@ -1835,6 +2040,10 @@ enum ADEPreviewScreen: String, CaseIterable {
   case chatInfo = "chat-info"
   /// The Lanes list across machines. See `LanesAcrossMachinesPreviewHost`.
   case lanesMachines = "lanes-machines"
+  /// The Lanes tab grouped by State (desktop's Needs you / Active / Behind /
+  /// Done / Stale / Quiet cuts), primary pinned on top. See
+  /// `LanesStatePreviewHost`.
+  case lanesState = "lanes-state"
   /// The Archived filter's Recently deleted rows and the kept-work notice.
   /// See `LanesRecentlyDeletedPreviewHost`.
   case lanesRecentlyDeleted = "lanes-recently-deleted"
@@ -2124,6 +2333,10 @@ struct ADEPreviewScreenHost: View {
       )
     case .lanesMachines:
       LanesAcrossMachinesPreviewHost()
+    case .lanesState:
+      LanesStatePreviewHost()
+    case .workListGroups:
+      WorkStreamGroupsPreviewHost()
     case .lanesRecentlyDeleted:
       LanesRecentlyDeletedPreviewHost()
     case .settingsMachines:

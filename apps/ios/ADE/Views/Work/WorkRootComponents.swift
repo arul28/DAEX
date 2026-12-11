@@ -826,6 +826,13 @@ struct WorkSessionListRow: View {
   /// The host advertises `chat.updateSession` (desktop "Set tag…").
   var tagAvailable: Bool = false
   var onSetTag: (TerminalSessionSummary) -> Void = { _ in }
+  /// Every Workstream Group in the project, for the row's group submenu.
+  var workGroups: [SessionWorkGroup] = []
+  /// Put this chat in a group, or take it out with nil. Nil (the default)
+  /// hides the submenu when no host command is available.
+  var onAssignWorkGroup: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? = nil
+  /// Open the create-group sheet with this chat as its first member.
+  var onCreateWorkGroup: ((TerminalSessionSummary) -> Void)? = nil
   /// The host advertises `chat.restartSession`.
   var restartAvailable: Bool = false
   var onRestartAgent: (TerminalSessionSummary) -> Void = { _ in }
@@ -1217,6 +1224,43 @@ struct WorkSessionListRow: View {
           onSetTag(session)
         } label: {
           Label("Set tag…", systemImage: "tag")
+        }
+      }
+      if onAssignWorkGroup != nil || onCreateWorkGroup != nil {
+        ADEMenu {
+          ForEach(workGroups) { group in
+            Button {
+              onAssignWorkGroup?(
+                session,
+                sameWorkGroup(session.workGroup, group) ? nil : group
+              )
+            } label: {
+              if sameWorkGroup(session.workGroup, group) {
+                Label(group.name, systemImage: "checkmark")
+              } else {
+                Label(group.name, systemImage: WorkGroupAppearance.symbol(for: group.icon))
+              }
+            }
+          }
+          if !workGroups.isEmpty && (onCreateWorkGroup != nil || session.workGroup != nil) {
+            Divider()
+          }
+          if let onCreateWorkGroup {
+            Button {
+              onCreateWorkGroup(session)
+            } label: {
+              Label("New group…", systemImage: "plus")
+            }
+          }
+          if session.workGroup != nil, let onAssignWorkGroup {
+            Button {
+              onAssignWorkGroup(session, nil)
+            } label: {
+              Label("Remove from group", systemImage: "xmark")
+            }
+          }
+        } label: {
+          Label("Workstream group", systemImage: "square.stack.3d.up")
         }
       }
       if isChat {

@@ -1,0 +1,320 @@
+import Foundation
+import SwiftUI
+
+/// How the Lanes list is cut. `state` mirrors desktop's "Group by State"
+/// (`LaneSidebarGroupBy` in `lanes/sidebar/laneSidebarModel.ts`): what each lane
+/// needs from the person, ahead of any ordering. `list` is the flat list, the
+/// primary lane first.
+enum LaneListGroupBy: String, CaseIterable, Identifiable {
+  case state
+  case list
+
+  var id: String { rawValue }
+
+  var title: String {
+    switch self {
+    case .state: return "State"
+    case .list: return "List"
+    }
+  }
+
+  var symbol: String {
+    switch self {
+    case .state: return "square.stack.3d.up"
+    case .list: return "list.bullet"
+    }
+  }
+}
+
+/// The state buckets, in desktop's order
+/// (`LANE_STATE_GROUP_ORDER`): what wants a person, what is moving, what has
+/// fallen behind, what finished, what went quiet, and everything else.
+enum LaneStateGroupId: String, CaseIterable, Identifiable {
+  case needsYou = "needs-you"
+  case active
+  case behind
+  case done
+  case stale
+  case quiet
+
+  var id: String { rawValue }
+
+  var title: String {
+    switch self {
+    case .needsYou: return "Needs you"
+    case .active: return "Active"
+    case .behind: return "Behind"
+    case .done: return "Done"
+    case .stale: return "Stale"
+    case .quiet: return "Quiet"
+    }
+  }
+
+  var symbol: String {
+    switch self {
+    case .needsYou: return "hand.raised.fill"
+    case .active: return "waveform.path.ecg"
+    case .behind: return "arrow.down.to.line"
+    case .done: return "checkmark.circle"
+    case .stale: return "clock.badge.exclamationmark"
+    case .quiet: return "moon"
+    }
+  }
+
+  var tint: Color {
+    switch self {
+    case .needsYou: return ADEColor.warning
+    case .active: return ADEColor.info
+    case .behind: return ADEColor.purpleAccent
+    case .done: return ADEColor.success
+    case .stale: return ADEColor.textMuted
+    case .quiet: return ADEColor.textMuted
+    }
+  }
+
+  /// Whether the group starts folded. Finished and quiet lanes do; anything
+  /// wanting a person or still moving stays open.
+  var startsCollapsed: Bool {
+    switch self {
+    case .done, .stale, .quiet: return true
+    case .needsYou, .active, .behind: return false
+    }
+  }
+
+  /// What the group header's "…" menu can do to the group as a whole. Archive
+  /// and delete open the existing batch manage sheet, so they run through the
+  /// same confirmations as a hand-picked batch.
+  var bulkActions: [LaneStateBulkAction] {
+    switch self {
+    case .done: return [.archive, .manage]
+    case .stale: return [.archive, .manage, .delete]
+    case .behind: return [.manage]
+    case .needsYou, .active, .quiet: return []
+    }
+  }
+}
+
+enum LaneStateBulkAction: String, Identifiable {
+  case archive
+  case manage
+  case delete
+
+  var id: String { rawValue }
+
+  var title: String {
+    switch self {
+    case .archive: return "Archive all"
+    case .manage: return "Manage all…"
+    case .delete: return "Delete all…"
+    }
+  }
+
+  var symbol: String {
+    switch self {
+    case .archive: return "archivebox"
+    case .manage: return "slider.horizontal.3"
+    case .delete: return "trash"
+    }
+  }
+}
+
+struct LaneStateGroupBucket: Identifiable, Equatable {
+  let id: LaneStateGroupId
+  let snapshots: [LaneListSnapshot]
+
+  var displayCount: Int { snapshots.count }
+}
+
+struct LaneStateGroupingResult: Equatable {
+  /// The primary lane's main checkout always sits alone on top, as desktop
+  /// pins it (`pinned` in `buildLaneSidebarLayout`).
+  var primary: [LaneListSnapshot]
+  var groups: [LaneStateGroupBucket]
+}
+
+let laneStateActiveWindow: TimeInterval = 2 * 60 * 60
+let laneStateStaleAfter: TimeInterval = 14 * 24 * 60 * 60
+
+/// Which state group a lane belongs to, or `nil` for the primary lane (drawn
+/// above every group). Mirrors desktop's `classifyLaneState` with the data the
+/// phone actually carries: runtime buckets and chat counts, local git status,
+/// and the lane's PRs.
+func classifyLaneState(
+  snapshot: LaneListSnapshot,
+  pullRequests: [PullRequestListItem] = [],
+  now: Date = Date()
+) -> LaneStateGroupId? {
+  let lane = snapshot.lane
+  if lane.laneType == "primary" { return nil }
+
+  let prs = currentBranchPullRequests(lane: lane, pullRequests: pullRequests)
+  let openPrs = prs.filter { $0.state == "open" || $0.state == "draft" }
+  if laneNeedsYouReason(snapshot: snapshot, openPrs: openPrs) != nil {
+    return .needsYou
+  }
+
+  let running = snapshot.runtime.runningCount > 0 || snapshot.runtime.bucket == "running"
+  if running || laneActivityWithin(snapshot, window: laneStateActiveWindow, now: now) {
+    return .active
+  }
+
+  let merged = prs.contains { $0.state == "merged" }
+  if lane.status.behind > 0 || lane.status.remoteBehind > 0 {
+    // Rebasing finished work is never the next step, as on desktop: a merged
+    // lane stays Done even when it also looks behind.
+    if !merged { return .behind }
+  }
+  if merged { return .done }
+
+  if openPrs.isEmpty, !laneActivityWithin(snapshot, window: laneStateStaleAfter, now: now) {
+    return .stale
+  }
+  return .quiet
+}
+
+func laneNeedsYouReason(
+  snapshot: LaneListSnapshot,
+  openPrs: [PullRequestListItem]
+) -> String? {
+  if snapshot.runtime.awaitingInputCount > 0 || snapshot.runtime.bucket == "awaiting-input" {
+    return "A chat is waiting for you"
+  }
+  if snapshot.conflictStatus?.status == "conflict-active" {
+    return "Lane has merge conflicts"
+  }
+  if openPrs.contains(where: { $0.checksStatus == "failing" }) {
+    return "PR checks are failing"
+  }
+  if openPrs.contains(where: { $0.reviewStatus == "changes_requested" }) {
+    return "PR has changes requested"
+  }
+  return nil
+}
+
+func laneActivityWithin(
+  _ snapshot: LaneListSnapshot,
+  window: TimeInterval,
+  now: Date
+) -> Bool {
+  guard let latest = laneLatestActivityDate(snapshot) else { return false }
+  return now.timeIntervalSince(latest) <= window
+}
+
+func laneLatestActivityDate(_ snapshot: LaneListSnapshot) -> Date? {
+  var latest: Date?
+  for raw in [snapshot.lane.lastCommitAt, snapshot.stateSnapshot?.updatedAt, snapshot.lane.createdAt] {
+    guard let raw, let date = parseLaneTimestamp(raw) else { continue }
+    if latest == nil || date > latest! { latest = date }
+  }
+  return latest
+}
+
+/// PRs on the lane's current branch. A primary lane parked on its base branch
+/// owns no PR, matching `lanePrMatchesCurrentBranch`.
+func currentBranchPullRequests(
+  lane: LaneSummary,
+  pullRequests: [PullRequestListItem]
+) -> [PullRequestListItem] {
+  guard !laneIsOnBaseBranch(lane: lane) else { return [] }
+  let laneBranch = normalizedPrBranchName(lane.branchRef)
+  guard !laneBranch.isEmpty else { return [] }
+  return pullRequests.filter { pr in
+    guard pr.laneId == lane.id else { return false }
+    return normalizedPrBranchName(pr.headBranch) == laneBranch
+  }
+}
+
+/// Lay the lanes out for the Lanes tab. `pullRequests` is the focused
+/// machine's PR list; remote machines' rows have no PR tags, so they classify
+/// on runtime, git and time alone — the same inputs their row already shows.
+func buildLaneStateGrouping(
+  snapshots: [LaneListSnapshot],
+  pullRequests: [PullRequestListItem] = [],
+  now: Date = Date()
+) -> LaneStateGroupingResult {
+  var primary: [LaneListSnapshot] = []
+  var byGroup: [LaneStateGroupId: [LaneListSnapshot]] = [:]
+  for snapshot in snapshots {
+    if let state = classifyLaneState(snapshot: snapshot, pullRequests: pullRequests, now: now) {
+      byGroup[state, default: []].append(snapshot)
+    } else {
+      primary.append(snapshot)
+    }
+  }
+  let groups = LaneStateGroupId.allCases.compactMap { id -> LaneStateGroupBucket? in
+    guard let list = byGroup[id], !list.isEmpty else { return nil }
+    return LaneStateGroupBucket(id: id, snapshots: list)
+  }
+  return LaneStateGroupingResult(
+    primary: laneListDisplayOrder(primary),
+    groups: groups
+  )
+}
+
+/// One state group's header on the Lanes tab: glyph, name, count, and a "…"
+/// menu for what can be done to the whole group. Mirrors desktop's
+/// `LaneSidebarGroupHeader` without the window-only bulk selection model.
+struct LaneStateGroupSectionHeader: View {
+  let bucket: LaneStateGroupBucket
+  let collapsed: Bool
+  let canRunLiveActions: Bool
+  let onToggle: () -> Void
+  let onAction: (LaneStateBulkAction) -> Void
+
+  var body: some View {
+    HStack(spacing: 6) {
+      Button(action: onToggle) {
+        HStack(spacing: 8) {
+          Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(ADEColor.textMuted)
+            .frame(width: 10)
+          Image(systemName: bucket.id.symbol)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(bucket.id.tint)
+            .frame(width: 14)
+          Text(bucket.id.title)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(bucket.id == .quiet ? ADEColor.textSecondary : ADEColor.textPrimary)
+            .lineLimit(1)
+          Spacer(minLength: 6)
+          Text("\(bucket.displayCount)")
+            .font(.caption2.monospacedDigit().weight(.semibold))
+            .foregroundStyle(ADEColor.textMuted)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(ADEColor.surfaceBackground.opacity(0.65), in: Capsule())
+            .accessibilityHidden(true)
+        }
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+      .accessibilityLabel("\(bucket.id.title), \(bucket.displayCount) lane\(bucket.displayCount == 1 ? "" : "s")")
+      .accessibilityHint(collapsed ? "Double tap to expand." : "Double tap to collapse.")
+
+      if !bucket.id.bulkActions.isEmpty {
+        ADEMenu {
+          ForEach(bucket.id.bulkActions) { action in
+            Button(role: action == .delete ? .destructive : nil) {
+              onAction(action)
+            } label: {
+              Label(action.title, systemImage: action.symbol)
+            }
+            .disabled(!canRunLiveActions && action == .archive)
+          }
+        } label: {
+          Image(systemName: "ellipsis")
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(ADEColor.textSecondary)
+            .frame(width: 32, height: 40)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("\(bucket.id.title) actions")
+      }
+    }
+    .padding(.horizontal, 2)
+    .padding(.vertical, 4)
+  }
+}
+
