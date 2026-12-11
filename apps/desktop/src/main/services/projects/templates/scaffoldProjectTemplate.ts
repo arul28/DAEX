@@ -94,6 +94,9 @@ export async function scaffoldStarterForAgent(
     throw markExpected(new Error(`Unknown starter ${JSON.stringify(args?.template ?? null)}. Use expo or swiftui.`), "user");
   }
   const requested = typeof args.targetDir === "string" ? args.targetDir.trim() : "";
+  for (const [field, value] of [["name", args.name], ["bundleIdPrefix", args.bundleIdPrefix]] as const) {
+    if (value != null && typeof value !== "string") throw markExpected(new Error(`${field} must be text.`), "user");
+  }
   if (!requested) throw markExpected(new Error("A folder to write the starter into is required."), "user");
   const targetDir = path.isAbsolute(requested)
     ? path.resolve(requested)

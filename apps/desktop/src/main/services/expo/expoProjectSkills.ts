@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { runGit } from "../git/git";
-import { pathKey } from "../shared/pathCompare";
+import { isPathInside, pathKey } from "../shared/pathCompare";
+import { writeFileAtomicAsync } from "../state/durableFile";
 import type { Logger } from "../logging/logger";
 import { defaultExpoGoCacheDir } from "./expoGoCache";
 import { readJsonOrNull } from "./expoProjectDetect";
@@ -167,13 +168,31 @@ export function syncExpoProjectSkills(
 
 const syncsInFlight = new Map<string, Promise<ExpoProjectSkillsResult>>();
 
+/** Replaced whole by a rename: a failed write never leaves the ownership record empty. */
 function writeManifest(file: string, commit: string, skills: string[]): Promise<void> {
-  return fs.promises.writeFile(file, `${JSON.stringify({ commit, skills, source: EXPO_SKILLS_REPOSITORY } satisfies Manifest, null, 2)}\n`);
+  return writeFileAtomicAsync(file, `${JSON.stringify({ commit, skills, source: EXPO_SKILLS_REPOSITORY } satisfies Manifest, null, 2)}\n`, { renameOnly: true });
+}
+
+/**
+ * The skills folder and its manifest are the project's own files: a link in
+ * either (a repository can commit one) could send DAEX's writes and deletes
+ * outside the project, so a link that leaves the project is refused.
+ */
+async function assertSkillsFolderInProject(root: string, skillsDir: string, manifestPath: string): Promise<void> {
+  const realRoot = await fs.promises.realpath(root).catch(() => root);
+  let probe = skillsDir;
+  while (!fs.existsSync(probe) && path.dirname(probe) !== probe) probe = path.dirname(probe);
+  const realProbe = await fs.promises.realpath(probe).catch(() => probe);
+  const manifestIsLink = await fs.promises.lstat(manifestPath).then((stat) => stat.isSymbolicLink(), () => false);
+  if (!isPathInside(realProbe, realRoot) || manifestIsLink) {
+    throw new Error(`${skillsDir} leads outside the project through a link; Expo skills were not synced.`);
+  }
 }
 
 async function syncProjectSkills(root: string, options: { cacheDir?: string; logger?: Logger }): Promise<ExpoProjectSkillsResult> {
   const skillsDir = path.join(root, ".daex", "skills");
   const manifestPath = path.join(skillsDir, MANIFEST_NAME);
+  await assertSkillsFolderInProject(root, skillsDir, manifestPath);
   const manifest = await readJsonOrNull<Manifest>(manifestPath);
   // The manifest is a file in the project, which a repository can commit: only
   // a framework skill name may come from it, never a path or another skill's name.
@@ -193,6 +212,10 @@ async function syncProjectSkills(root: string, options: { cacheDir?: string; log
     // Ownership first, with no commit: a copy cut short stays DAEX's, and the
     // next sync (not current without the commit) finishes it.
     await writeManifest(manifestPath, "", [...new Set([...managed, ...wanted])]);
+    // Excluded before the copy, so git never lists a folder mid-copy.
+    await excludeFromGit(root, wanted).catch((error: unknown) => {
+      options.logger?.warn("expo.skills_exclude_failed", { root, error: error instanceof Error ? error.message : String(error) });
+    });
     const written: string[] = [];
     for (const name of wanted) {
       const from = path.join(cached, name);

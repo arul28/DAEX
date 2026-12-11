@@ -18758,7 +18758,8 @@ function buildIosSimulatorPlan(
           deviceUdid: readIosSimulatorDevice(args),
           ...rootArgs(),
           chatSessionId: claimArgs.chatSessionId,
-          path: readValue(args, ["--path", "--app-dir"]) ?? firstPositional(args),
+          // `/` on the wire, as for the starter: a Mac reads `apps\\mobile` as one name.
+          path: (readValue(args, ["--path", "--app-dir"]) ?? firstPositional(args))?.split(path.sep).join("/") ?? null,
           mode: expoGo ? "expo-go" : build ? "build" : "auto",
           ...(port != null ? { port } : {}),
           ...(readFlag(args, ["--install"]) ? { install: true } : {}),
@@ -18794,8 +18795,10 @@ function buildIosSimulatorPlan(
     // (`--machine`) it lands in that machine's copy, not at this path.
     const roots = rootArgs();
     const absoluteTarget = path.resolve(targetDir);
-    const serviceRoot = typeof roots.projectRoot === "string" ? roots.projectRoot : callerWorkspaceRoot();
-    const fromRoot = path.relative(serviceRoot, absoluteTarget);
+    // With only a lane sent, its worktree is known here only from the workspace env.
+    const workspaceFromEnv = process.env.ADE_WORKSPACE_ROOT?.trim();
+    const serviceRoot = typeof roots.projectRoot === "string" ? roots.projectRoot : workspaceFromEnv ? path.resolve(workspaceFromEnv) : null;
+    const fromRoot = serviceRoot ? path.relative(serviceRoot, absoluteTarget) : "..";
     return iosAction("Apple starter", "scaffoldStarter", {
       ...roots,
       template,

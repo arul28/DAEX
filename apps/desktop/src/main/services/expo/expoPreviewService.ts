@@ -156,13 +156,18 @@ async function childDirs(dir: string): Promise<string[]> {
  * root, never outside it), else the root itself, else the one Expo app in a
  * top-level folder or in `apps/*` / `packages/*`.
  */
+/** `dir` is under `base`, also through any link: installs and builds run in the app folder. */
+async function insideProject(dir: string, base: string): Promise<boolean> {
+  if (!isPathInside(dir, base)) return false;
+  const [realBase, realDir] = await Promise.all([fs.promises.realpath(base).catch(() => base), fs.promises.realpath(dir).catch(() => dir)]);
+  return isPathInside(realDir, realBase);
+}
+
 async function resolveExpoAppDir(root: string, requested?: string | null): Promise<string> {
   const base = path.resolve(root);
   if (requested?.trim()) {
     const dir = path.resolve(base, requested.trim());
-    // Through any link, too: installs and builds run in this folder.
-    const [realBase, realDir] = await Promise.all([fs.promises.realpath(base).catch(() => base), fs.promises.realpath(dir).catch(() => dir)]);
-    if (!isPathInside(dir, base) || !isPathInside(realDir, realBase)) {
+    if (!(await insideProject(dir, base))) {
       throw new ExpoPreviewError(`${dir} is outside the project ${base}.`, "path_outside_root");
     }
     if (!(await isExpoAppDir(dir))) throw new ExpoPreviewError(`${dir} is not an Expo app (its package.json does not depend on expo).`, "not_expo");
@@ -175,7 +180,7 @@ async function resolveExpoAppDir(root: string, requested?: string | null): Promi
   ];
   const found: string[] = [];
   for (const dir of new Set(candidates)) {
-    if (await isExpoAppDir(dir)) found.push(dir);
+    if ((await insideProject(dir, base)) && (await isExpoAppDir(dir))) found.push(dir);
   }
   if (found.length === 1) return found[0]!;
   if (found.length > 1) {
@@ -254,8 +259,18 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
    * still starts finds it: `metro.stop` queues behind that start.
    */
   const metroLanes = new Map<string, { laneId: string | null; projectDir: string }>();
-  /** Successful previews per Metro key: a failed call never stops a Metro another call has since used. */
+  /**
+   * Per Metro key: previews that succeeded on it, and previews still using
+   * it. A failed call never stops a Metro another call has used since it
+   * began, or uses now.
+   */
   const metroUses = new Map<string, number>();
+  const metroActive = new Map<string, number>();
+  const changeActive = (key: string, delta: number) => {
+    const next = (metroActive.get(key) ?? 0) + delta;
+    if (next > 0) metroActive.set(key, next);
+    else metroActive.delete(key);
+  };
   let disposed = false;
   const assertNotDisposed = () => {
     if (disposed) throw new Error("The Expo preview stopped: the iOS simulator service was disposed.");
@@ -452,6 +467,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     assertNotDisposed();
     const usesBefore = metroUses.get(key) ?? 0;
     metroLanes.set(key, { laneId, projectDir: appDir });
+    changeActive(key, 1);
     let server: Awaited<ReturnType<typeof metro.start>>;
     try {
       server = await metro.start({
@@ -464,6 +480,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
         },
       });
     } catch (error) {
+      changeActive(key, -1);
       if (!metro.get(key)) metroLanes.delete(key);
       if (error instanceof ExpoMetroError) markExpected(error, METRO_ERROR_KINDS[error.code]);
       throw error;
@@ -530,6 +547,8 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
           derivedData: path.join(deps.derivedDataPath(root), path.relative(root, appDir) || "app"),
         });
         mark("build");
+        // Disposed during the build: launching now would restart simulator work nothing will stop.
+        assertNotDisposed();
         launched = await deps.launch({ ...launchScope, appBundlePath, build: false, codeFromDevServer: true });
         mark("launch");
         // A dev client opens the project from Metro's link (iOS asks first). A
@@ -544,6 +563,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
           }
         }
       }
+      assertNotDisposed();
       metroUses.set(key, (metroUses.get(key) ?? 0) + 1);
       timingsMs.total = Date.now() - startedAt;
       const installSkippedSameBuild = launched.installSkippedSameBuild === true;
@@ -583,12 +603,15 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     } catch (error) {
       // A Metro this call started has nothing to serve once the call failed,
       // unless another preview has used it since (or the service is going).
-      if (disposed || (!server.reused && (metroUses.get(key) ?? 0) === usesBefore)) {
+      const othersUsing = (metroActive.get(key) ?? 0) > 1 || (metroUses.get(key) ?? 0) !== usesBefore;
+      if (disposed || (!server.reused && !othersUsing)) {
         await stopKeys([key]).catch((stopError: unknown) => {
           deps.logger.warn("expo.metro_stop_failed", { key, error: errorMessage(stopError) });
         });
       }
       throw error;
+    } finally {
+      changeActive(key, -1);
     }
   }
 
