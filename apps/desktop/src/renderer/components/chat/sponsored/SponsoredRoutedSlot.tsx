@@ -9,7 +9,7 @@ import { cloudAccountGeneration } from "../../../state/cloudAccountStore";
 import { onNextInput, personActiveWithin } from "../../../state/sponsoredPresence";
 import { SponsoredDockCard } from "./SponsoredCards";
 import { SponsoredGravityCard } from "./SponsoredGravityCard";
-import { holdSponsoredPlace, releaseSponsoredPlace, sponsoredPlaceFreeNow, sponsoredPlaceReplaceableIn, useSponsoredPlaceFree, useSponsoredPlaceHolder } from "./sponsoredOnScreen";
+import { holdSponsoredPlace, releaseSponsoredPlace, SPONSORED_OWED_TAKES_MS, sponsoredPlaceFreeNow, sponsoredPlaceReplaceableIn, useSponsoredPlaceFree, useSponsoredPlaceHolder, yieldingHold } from "./sponsoredOnScreen";
 import { SponsoredOutletsContext, useSponsoredOutlet } from "./sponsoredOutlets";
 import { sponsoredSurface } from "./sponsoredPrefetch";
 import { lastFinishedTurn, lastUserMessage, sentMessageText, sentTurn, sponsoredDevice } from "./sponsoredTurn";
@@ -22,11 +22,11 @@ const ROUTED_SETTLE_MS = 4_000;
 const ROUTED_FALLBACK_MS = 60_000;
 const ROUTED_FLOOR_MS = 20_000;
 const ROUTED_STOP_MS = 15 * 60_000;
-const ROUTED_REPLACES_AFTER_MS = 2 * 60_000;
+
 const ROUTED_NOT_CLOUD_MS = 60_000;
 const ROUTED_NOT_CLOUD_TRIES = 3;
 const ROUTED_FIRST_TURN_AFTER_MS = 2 * 60_000;
-const ROUTED_OWED_TAKES_MS = 5 * 60_000;
+
 const ROUTED_STOPS = new Set<CloudSponsoredAdAnswer["reason"]>(["off", "plan", "country", "consent", "not_cloud", "notice", "unverified"]);
 
 const routedAskedAt = new Map<string, number>();
@@ -41,7 +41,6 @@ registerAccountOwnedCache("sponsored: routed slot state", () => {
   routedOwedSince.clear();
 });
 
-const routedHold = (takes: boolean) => ({ yields: true, replacesAfterMs: takes ? 0 : ROUTED_REPLACES_AFTER_MS }) as const;
 
 /** Whether the chat is in its first turn, or ended it under `ROUTED_FIRST_TURN_AFTER_MS` ago. */
 function inFirstTurn(events: readonly AgentChatEventEnvelope[], now: number): boolean {
@@ -116,7 +115,7 @@ export function SponsoredRoutedSlot({ instanceId, sessionId, events, turnActive,
       evictOldest(routedAskedAt, CACHE_LIMIT);
       send(false);
     }
-    const mayTake = (takes: boolean) => askRef.current.placeFree || sponsoredPlaceFreeNow(slotId, routedHold(takes));
+    const mayTake = (takes: boolean) => askRef.current.placeFree || sponsoredPlaceFreeNow(slotId, yieldingHold(takes));
     function send(withText: boolean, takes = false) {
       const generation = cloudAccountGeneration();
       const { events: now, finished: done } = askRef.current;
@@ -145,7 +144,7 @@ export function SponsoredRoutedSlot({ instanceId, sessionId, events, turnActive,
               routedOwedSince.set(sessionId, owedSince);
               evictOldest(routedOwedSince, CACHE_LIMIT);
             }
-            const owedLong = Date.now() - owedSince >= ROUTED_OWED_TAKES_MS;
+            const owedLong = Date.now() - owedSince >= SPONSORED_OWED_TAKES_MS;
             return mayTake(owedLong) ? send(true, owedLong) : later(ROUTED_FALLBACK_MS);
           }
           const { ad, key, routed } = answer;
@@ -196,7 +195,7 @@ export function SponsoredRoutedSlot({ instanceId, sessionId, events, turnActive,
       releaseSponsoredPlace(slotId);
       return;
     }
-    const hold = routedHold(takes);
+    const hold = yieldingHold(takes);
     if (holdSponsoredPlace(slotId, hold)) return;
     const inMs = sponsoredPlaceReplaceableIn(hold.replacesAfterMs);
     if (inMs == null) return;

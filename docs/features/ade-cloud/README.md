@@ -750,7 +750,10 @@ is owed, sends Gravity that chat's last message and reply.
   stay blocked. Brand-new cloud chats whose copy hasn't uploaded yet fall back
   to recent person-started `cloud_launches` rows (24 h, non-CLI) plus progressive client
   retries (`2 s, 6 s, 12 s`), and chats whose Cloud iPhone ended shortly before
-  the reply finished stay eligible for up to 2 hours via `cloud_phone_chats`.
+  the reply finished stay eligible for up to 2 hours via `cloud_phone_chats`,
+  but only for a turn that began before the phone ended (the turn's `ask:<turn>`
+  mark from its send, else the app's `turnStartedAt`): a turn sent after the
+  phone was gone has no phone minutes to discount and gets no card.
   An ask with no text is answered no card and is no proof and no notice. When
   the send's request got no card (it had only the message), the reply's end (or
   background turn-end prefetch) asks Gravity once more, for its own placement,
@@ -896,16 +899,18 @@ is owed, sends Gravity that chat's last message and reply.
     iPhone all support timed and routed cards.
   - Sidebar (`phase: "sidebar"`, desktop and web, gated by `gravity_routed_cards`
     and `sponsoredCards.sidebar`): a compact card anchored at the bottom-left
-    above the sidebar footer (`SponsoredSidebarCard`). Strictly yields to any
-    main-pane card (1 card per window max). Covers two priorities while the user
-    is active in the window: (1) awake background cloud computers or a live
-    Cloud iPhone with expiring ad coverage (writes 1 non-backing window proof
-    under `sidebar:<ms>`, excluded from `NOT_ROUTED` so it backs no messages and
-    clears no openings), or (2) recent (24 h by `last_activity_at`) unsettled
-    (`settled_at is null`) unread finished cloud chats
-    (writes zero billing proofs, never marks those chats' own reply cards as
-    shown so opening them later still hits warm D1, and shows at most one
-    unread reminder per finished turn update). Both routed and sidebar paths
+    above the sidebar footer (`SponsoredSidebarCard`), one card per window:
+    it yields to a main-pane card, but a new one, owed while the open chat's
+    own reply or timed card holds the place, takes it once that card was on
+    screen 2 minutes (at once when owed 5 minutes), never from a notice or an
+    agent's pick, and gives it back after 2 minutes, so a front cloud chat
+    showing ads never lets background work lose its price. While the user is active in the
+    window, it covers awake background cloud computers or a live Cloud iPhone
+    with expiring ad coverage: it writes 1 non-backing window proof under
+    `sidebar:<ms>` (excluded from `NOT_ROUTED`, so it backs no messages and
+    clears no openings) that renews that work's ad price. With nothing running
+    there is no price to renew and no card; a finished chat's own reply card
+    waits in that chat. Both routed and sidebar paths
     refuse with `notice` while the starts-on notice is still due, so the legal
     notice is never stamped without being visibly rendered to the user.
 - Gravity's own renderer is used when the client names one (`web1`, `psp1`); DAEX

@@ -237,9 +237,8 @@ export function handleRoutedAd(
 /**
  * Bottom-left sidebar card (`phase: "sidebar"`, `sponsoredCards.ts` `owedSidebarCard`):
  * one compact card when the main pane has no card on screen and the account has
- * either active background cloud compute (writing one non-backing window proof)
- * or recent unread finished cloud chats (writing zero billing proofs and never
- * marking those chats' own reply cards shown).
+ * active background cloud compute whose ad price is running out (writing one
+ * non-backing window proof that renews it).
  */
 export function handleSidebarAd(
   request: Request,
@@ -258,7 +257,6 @@ export function handleSidebarAd(
     const exclude = {
       instanceId: shortString(body.exceptInstanceId, 64) ?? null,
       phoneId: shortString(body.exceptPhoneId, 160) ?? null,
-      chatId: shortString(body.exceptChatId, 160) ?? null,
     };
     const found = await owedSidebarCard(env, account, exclude, rules.gapMs, now);
     if ("retryInMs" in found) return none("none_owed", { retryInMs: found.retryInMs });

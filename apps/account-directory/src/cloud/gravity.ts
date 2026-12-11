@@ -642,6 +642,8 @@ export async function ownCloudComputer(env: GravityEnv, userId: string, value: u
 export const MIN_STOPPED_TURN_MS = 2 * 60_000;
 /** How long after a Cloud iPhone ends its linked chat may still show its reply-end card. */
 const RECENT_PHONE_END_MS = 2 * 60 * 60_000;
+/** Allow up to 10s of async send-request arrival lag (or app clock drift) against this server's clock. */
+const STOPPED_SEND_SKEW_MS = 10_000;
 /** How long a brand-new cloud launch links its first chat before its copy is saved. */
 const RECENT_LAUNCH_CHAT_MS = 24 * 60 * 60_000;
 
@@ -663,14 +665,40 @@ async function phoneLinkedToChat(env: GravityEnv, userId: string, phoneId: strin
 
 type EligiblePhone = { phoneId: string; live: boolean; linked: boolean };
 
+/** The reply-end ask's turn, for an ended phone's grace: its id and the app's word on when it began (ms, null: unsaid). */
+type RecentEndedTurn = { turnId: string; startedAt: number | null };
+
+/** The app's `turnStartedAt`: a positive ms time, else null. */
+const readTurnStartedAt = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+
+/**
+ * When the turn began, as best known: the earlier of the mark its ask at the
+ * send left (`ask:<turn>`, stamped when that ask arrived, which is late for a
+ * window that opened the chat mid-turn) and the app's `turnStartedAt`. Null
+ * when neither (an older app, or a send nobody asked at): the grace then holds
+ * as before. The app's word is trusted here: an earlier start only keeps a
+ * card the account would have had before this rule. Unlike
+ * `stoppedTurnCheck`, the turn's `cloud_sponsored_turns` row is no start: a
+ * prefetch writes it at the reply's end.
+ */
+async function turnBeganAt(env: GravityEnv, userId: string, chatId: string, turn: RecentEndedTurn): Promise<number | null> {
+  const mark = await env.DB.prepare("select min(at) as at from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id = ? and kind = 'reply'")
+    .bind(userId, chatId, `ask:${turn.turnId}`).first<{ at: number | null }>();
+  const starts = [mark?.at, turn.startedAt].filter((at): at is number => typeof at === "number" && Number.isFinite(at));
+  return starts.length ? Math.min(...starts) : null;
+}
+
 /**
  * The account's Cloud iPhone eligible for a chat's ad card:
  * - A live v3 credit phone named by `value` (exact `ownLivePhone` rule).
- * - When `allowRecentEnded` is true (reply-end / prefetch), also a v3 credit
+ * - When `recentEnded` names the turn (reply-end / prefetch), also a v3 credit
  *   phone linked to `chatId` in `cloud_phone_chats` that is still live OR ended
  *   within `RECENT_PHONE_END_MS` — even if the client missed polling it before
- *   the phone stopped mid-turn ("Side chat v2"). Never opens windows on old
- *   dead phones (> 2 h) or unlinked chats.
+ *   the phone stopped mid-turn ("Side chat v2"). An ended phone backs only a
+ *   turn that began before it ended (`turnBeganAt`): a turn sent after the
+ *   phone was gone has no phone minutes to discount, so it gets no card. Never
+ *   opens windows on old dead phones (> 2 h) or unlinked chats.
  */
 async function ownEligiblePhone(
   env: GravityEnv,
@@ -678,35 +706,39 @@ async function ownEligiblePhone(
   value: unknown,
   chatId: string,
   now: number,
-  allowRecentEnded: boolean,
+  recentEnded: RecentEndedTurn | null,
 ): Promise<EligiblePhone | null> {
   const liveId = await ownLivePhone(env, userId, value);
   if (liveId) return { phoneId: liveId, live: true, linked: false };
-  if (!allowRecentEnded) return null;
+  if (!recentEnded) return null;
   const since = now - RECENT_PHONE_END_MS;
   const explicitId = shortString(value, 160);
-  if (explicitId && ROW_ID.test(explicitId)) {
-    const row = await env.DB.prepare(`
-      select p.phone_id, p.state from cloud_phones p
+  type Row = { phone_id: string; state: string; ended_at: number | null };
+  const row = explicitId && ROW_ID.test(explicitId)
+    ? await env.DB.prepare(`
+      select p.phone_id, p.state, p.ended_at from cloud_phones p
       join cloud_phone_chats c on c.phone_id = p.phone_id and c.user_id = p.user_id
       where p.user_id = ? and p.phone_id = ? and c.chat_id = ? and p.credits = 1
         and (p.state = 'live' or (p.ended_at is not null and p.ended_at >= ?))
       limit 1
-    `).bind(userId, explicitId, chatId, since).first<{ phone_id: string; state: string }>();
-    return row ? { phoneId: row.phone_id, live: row.state === "live", linked: true } : null;
+    `).bind(userId, explicitId, chatId, since).first<Row>()
+    : await env.DB.prepare(`
+      select p.phone_id, p.state, p.ended_at from cloud_phone_chats c
+      join cloud_phones p on p.phone_id = c.phone_id and p.user_id = c.user_id
+      where c.user_id = ? and c.chat_id = ? and p.credits = 1
+        and (p.state = 'live' or (p.ended_at is not null and p.ended_at >= ?))
+      order by p.created_at desc limit 1
+    `).bind(userId, chatId, since).first<Row>();
+  if (!row) return null;
+  const live = row.state === "live";
+  if (!live && row.ended_at != null) {
+    const began = await turnBeganAt(env, userId, chatId, recentEnded);
+    // The app's clock against this server's: the same allowance a stopped turn gets.
+    if (began != null && began > row.ended_at + STOPPED_SEND_SKEW_MS) return null;
   }
-  const row = await env.DB.prepare(`
-    select p.phone_id, p.state from cloud_phone_chats c
-    join cloud_phones p on p.phone_id = c.phone_id and p.user_id = c.user_id
-    where c.user_id = ? and c.chat_id = ? and p.credits = 1
-      and (p.state = 'live' or (p.ended_at is not null and p.ended_at >= ?))
-    order by p.created_at desc limit 1
-  `).bind(userId, chatId, since).first<{ phone_id: string; state: string }>();
-  return row ? { phoneId: row.phone_id, live: row.state === "live", linked: true } : null;
+  return { phoneId: row.phone_id, live, linked: true };
 }
 
-/** Allow up to 10s of async send-request arrival lag against the client's 2-minute local stopped-turn rule. */
-const STOPPED_SEND_SKEW_MS = 10_000;
 const MIN_STOPPED_TURN_SERVER_MS = MIN_STOPPED_TURN_MS - STOPPED_SEND_SKEW_MS;
 
 /**
@@ -1053,7 +1085,8 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     // before its first model call.
     freeModelAdGate(env, userId, chatId, who, now, { reportedOpen: atSend }),
     early(ownCloudComputer(env, userId, body.instanceId)),
-    early(ownEligiblePhone(env, userId, body.phoneId, chatId, now, !atSend && !timed)),
+    // A chat-level warm-up (`turnId: "latest"`) names no turn, so it can't show the turn began before an ended phone.
+    early(ownEligiblePhone(env, userId, body.phoneId, chatId, now, !atSend && !timed && !prefetchLatest ? { turnId, startedAt: readTurnStartedAt(body.turnStartedAt) } : null)),
   ]);
   // Pricing v3 (`adPrice.ts`): every plan, the notice first, a chat that holds the cloud iPhone, and the request is a proof.
   const [v3, switchesRead] = await Promise.all([v3For(env, userId, settings), early(gravitySwitches(env, settings))]);

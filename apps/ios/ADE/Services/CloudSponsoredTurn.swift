@@ -17,12 +17,15 @@ struct CloudSponsoredTurn: Equatable {
   let messages: [CloudSponsoredMessage]
   /// True when the turn was stopped/failed after >= 2 min of cloud work.
   let stopped: Bool
+  /// When the turn began (its first message, or its start): a cloud iPhone that ended before it backs no card.
+  let startedAt: Date?
 
-  init(turnId: String, finishedAt: Date?, messages: [CloudSponsoredMessage], stopped: Bool = false) {
+  init(turnId: String, finishedAt: Date?, messages: [CloudSponsoredMessage], stopped: Bool = false, startedAt: Date? = nil) {
     self.turnId = turnId
     self.finishedAt = finishedAt
     self.messages = messages
     self.stopped = stopped
+    self.startedAt = startedAt
   }
 
   func isFresh(now: Date = Date()) -> Bool {
@@ -295,6 +298,28 @@ func cloudSponsoredLastFinishedTurn(
     }
     index -= 1
   }
+  // The request is the turn's newest message, but the turn began at its first (a message sent mid-turn steers it).
+  if reachedRequest {
+    var earlier = index - 1
+    start: while earlier >= 0 {
+      switch events[earlier].event {
+      case .done:
+        break start
+      case .userMessage(_, _, _, _, let deliveryState, _):
+        if cloudSponsoredReachesModel(deliveryState: deliveryState), let at = workActivityTimestamp(events[earlier].timestamp) {
+          startedAt = startedAt.map { min($0, at) } ?? at
+        }
+      case .status(let turnStatus, _, let statusTurnId) where turnStatus == "started":
+        let own = statusTurnId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if (own.isEmpty || own == doneTurnId), let at = workActivityTimestamp(events[earlier].timestamp) {
+          startedAt = startedAt.map { min($0, at) } ?? at
+        }
+      default:
+        break
+      }
+      earlier -= 1
+    }
+  }
   let answer = cloudSponsoredTail(reply.reversed().joined())
   let asked = cloudSponsoredTail(request)
   let finishedAt = workActivityTimestamp(events[doneIndex].timestamp)
@@ -304,7 +329,7 @@ func cloudSponsoredLastFinishedTurn(
   }
   // The request is older than the window this phone holds: the reply alone.
   if !reachedRequest, historyBefore, !answer.isEmpty {
-    return CloudSponsoredTurn(turnId: doneTurnId, finishedAt: finishedAt, messages: [CloudSponsoredMessage(role: "assistant", content: answer)], stopped: stoppedTurn)
+    return CloudSponsoredTurn(turnId: doneTurnId, finishedAt: finishedAt, messages: [CloudSponsoredMessage(role: "assistant", content: answer)], stopped: stoppedTurn, startedAt: startedAt)
   }
   guard !asked.isEmpty, !answer.isEmpty || refusedForAds || stoppedTurn else { return nil }
   return CloudSponsoredTurn(
@@ -313,7 +338,8 @@ func cloudSponsoredLastFinishedTurn(
     messages: answer.isEmpty
       ? [CloudSponsoredMessage(role: "user", content: asked)]
       : [CloudSponsoredMessage(role: "user", content: asked), CloudSponsoredMessage(role: "assistant", content: answer)],
-    stopped: stoppedTurn
+    stopped: stoppedTurn,
+    startedAt: startedAt
   )
 }
 
