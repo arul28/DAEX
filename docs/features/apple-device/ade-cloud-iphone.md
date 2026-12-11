@@ -506,7 +506,8 @@ daex apple launch --machine cloud   # one command on the phone
   different new apps a UTC day (`APP_UPLOADS_PER_DAY`,
   `cloud_phone_app_uploads`, a row per app digest claimed in the same D1
   batch that drops its earlier days; the same app again that day counts
-  once). Past it the install is refused (429 `app_upload_limit`) and
+  once, for up to 3 upload sessions). `build.app_register` makes a build only
+  from the session `build.app_upload` gave that digest. Past it the install is refused (429 `app_upload_limit`) and
   never sent through a runner instead. A lookup of an app sent before adds
   no D1 work at all. Registered apps are kept, not deleted after install, so
   a hot app (Expo Go of one SDK) stays a one-call install.

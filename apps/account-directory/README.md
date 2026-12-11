@@ -779,7 +779,8 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   register a prebuilt `.app` by its content digest with no runner. A new
   app counts against 50 different apps an account a UTC day
   (`cloud_phone_app_uploads`, 429 `app_upload_limit`); the same app again
-  that day counts once, and a digest lookup never counts.
+  that day counts once (up to 3 upload sessions), a session registers only
+  its own digest, and a digest lookup never counts.
 - The phone draws from the account's credits at one a minute (`credits.ts`):
   the plan's, then earned ones, then any minute while extra credits (the
   extra-hours switch) are on. Each phone is a `cloud_phones` row (label

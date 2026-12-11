@@ -68,6 +68,8 @@ export function revylToolchainOf(image: string): { xcode: string; sdk: string } 
 const APP_ACTIONS = new Set(["build.app_version", "build.app_upload", "build.app_register"]);
 /** Different new apps an account uploads a UTC day (`cloud_phone_app_uploads`): each stays in Revyl's storage. One found by its contents never counts. */
 export const APP_UPLOADS_PER_DAY = 50;
+/** Upload sessions one app may take a day (its retries); each new one replaces the last. */
+export const APP_UPLOAD_SESSIONS_PER_APP = 3;
 /**
  * A build's own steps in the account's workspace, with or without a phone up
  * (`routeRevylBuild`). `build.install` is the phone's (`routeRevylCall`).
@@ -547,23 +549,21 @@ const APP_DIGEST = /^[0-9a-f]{64}$/;
  * plan's Revyl limit; still held to a build's checks (`mayBuild`).
  */
 /**
- * Claims one of the account's new app uploads for today for this app, in one
- * batch (the account's earlier days go in it too): false once the day's
- * `APP_UPLOADS_PER_DAY` different apps are used. The same app again that day
- * (a retry, another machine) is already claimed and counts once.
+ * Claims an upload session for this app today, in one batch (the account's
+ * earlier days go in it too): a new app takes one of the day's
+ * `APP_UPLOADS_PER_DAY`, the same app again (a retry, another machine) takes
+ * one of its `APP_UPLOAD_SESSIONS_PER_APP`. False when neither is left.
  */
-async function claimAppUpload(env: Pick<CloudEnv, "DB">, userId: string, digest: string, now: number): Promise<boolean> {
-  const day = new Date(now).toISOString().slice(0, 10);
+async function claimAppUpload(env: Pick<CloudEnv, "DB">, userId: string, digest: string, day: string): Promise<boolean> {
   const [, claimed] = await env.DB.batch([
     env.DB.prepare("delete from cloud_phone_app_uploads where user_id = ? and day < ?").bind(userId, day),
-    env.DB.prepare(`insert into cloud_phone_app_uploads (user_id, day, digest)
-      select ?, ?, ? where (select count(*) from cloud_phone_app_uploads where user_id = ? and day = ?) < ?
-      on conflict (user_id, day, digest) do nothing`).bind(userId, day, digest, userId, day, APP_UPLOADS_PER_DAY),
+    env.DB.prepare(`insert into cloud_phone_app_uploads (user_id, day, digest, sessions)
+      select ?, ?, ?, 1 where (select count(*) from cloud_phone_app_uploads where user_id = ? and day = ?) < ?
+        or exists (select 1 from cloud_phone_app_uploads where user_id = ? and day = ? and digest = ?)
+      on conflict (user_id, day, digest) do update set sessions = sessions + 1 where sessions < ?`)
+      .bind(userId, day, digest, userId, day, APP_UPLOADS_PER_DAY, userId, day, digest, APP_UPLOAD_SESSIONS_PER_APP),
   ]);
-  if (Number(claimed?.meta?.changes ?? 0) > 0) return true;
-  // Nothing written: this app was claimed today already (allowed), or the day is full.
-  const known = await env.DB.prepare("select 1 as known from cloud_phone_app_uploads where user_id = ? and day = ? and digest = ?").bind(userId, day, digest).first<{ known: number }>();
-  return known != null;
+  return Number(claimed?.meta?.changes ?? 0) > 0;
 }
 
 async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: string, action: string, args: Record<string, unknown>, now: number): Promise<Response> {
@@ -586,16 +586,25 @@ async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: strin
   if (action === "build.app_upload") {
     const size = Number(args.file_size);
     if (!Number.isInteger(size) || size <= 0 || size > 2 * 1024 ** 3) return fail("bad_request", "file_size is the archive's size in bytes, up to 2 GB.", 400);
-    if (!(await claimAppUpload(env, workspace.user_id, digest, now))) {
+    const day = new Date(now).toISOString().slice(0, 10);
+    if (!(await claimAppUpload(env, workspace.user_id, digest, day))) {
       logCloud("cloud.phone_revyl_app_upload_limited", { userId: workspace.user_id });
-      return fail("app_upload_limit", `This account has sent ${APP_UPLOADS_PER_DAY} new apps to the cloud iPhone today, its daily limit. An app sent before still installs at once; a new one can go up tomorrow (UTC).`, 429);
+      return fail("app_upload_limit", `This account has sent the cloud iPhone its daily limit of new apps (${APP_UPLOADS_PER_DAY} a day, each up to ${APP_UPLOAD_SESSIONS_PER_APP} tries). An app sent before still installs at once; try again tomorrow (UTC).`, 429);
     }
     const answer = await workspaceJson(env, workspace, "POST", `/apps/${encodeURIComponent(app)}/builds/upload-session`, { query: { source: "ade" }, body: { version, file_name: "app.tar.gz" } });
+    // The session is this app's: only it registers, under this digest.
+    const session = answer.body?.upload_id;
+    if (answer.status < 300 && typeof session === "string" && UUID.test(session)) {
+      await env.DB.prepare("update cloud_phone_app_uploads set upload_id = ? where user_id = ? and day = ? and digest = ?").bind(session, workspace.user_id, day, digest).run();
+    }
     return passed(answer);
   }
   if (action !== "build.app_register") return fail("bad_request", `${action} isn't a cloud iPhone action.`, 400);
   const upload = stringArg(args.upload_id);
   if (!upload || !UUID.test(upload)) return fail("bad_request", "upload_id is the id build.app_upload answered.", 400);
+  // Only the session `build.app_upload` gave this app: a build is never made under another app's digest.
+  const claimed = await env.DB.prepare("select 1 as claimed from cloud_phone_app_uploads where user_id = ? and digest = ? and upload_id = ?").bind(workspace.user_id, digest, upload).first<{ claimed: number }>();
+  if (!claimed) return fail("bad_request", "upload_id is the id build.app_upload answered for this app.", 400);
   const created = await workspaceJson(env, workspace, "POST", `/apps/${encodeURIComponent(app)}/builds`, {
     body: { upload_id: upload, version, metadata: { source: "ade" } },
     timeoutMs: SLOW_REQUEST_TIMEOUT_MS,

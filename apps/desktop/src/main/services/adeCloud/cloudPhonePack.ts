@@ -313,18 +313,26 @@ function expoAppOf(root: string, files: ReadonlySet<string>, folder: string): st
 /**
  * `folder` as the listed files spell it, where this platform's paths fold
  * case: its longest part that is a listed folder takes the listed spelling,
- * the rest (an Expo app's `ios/`, which may not go up) stays as typed.
+ * the rest (an Expo app's `ios/`, which may not go up) stays as typed. A
+ * folder listed exactly as typed always wins; a part that matches two listed
+ * spellings (`apps/Mobile` and `apps/mobile` on a case-sensitive volume)
+ * keeps the typed one.
  */
 function listedSpelling(files: readonly string[], folder: string): string {
   const typed = folder.split("/");
   for (let depth = typed.length; depth > 0; depth -= 1) {
-    const key = pathComparisonKey(typed.slice(0, depth).join("/"));
+    const exact = typed.slice(0, depth).join("/");
+    const key = pathComparisonKey(exact);
+    const spellings = new Set<string>();
     for (const file of files) {
       const parts = file.split("/");
       if (parts.length <= depth) continue;
       const prefix = parts.slice(0, depth).join("/");
-      if (pathComparisonKey(prefix) === key) return [prefix, ...typed.slice(depth)].join("/");
+      if (prefix === exact) return folder;
+      if (pathComparisonKey(prefix) === key) spellings.add(prefix);
     }
+    if (spellings.size === 1) return [...spellings][0] + (depth < typed.length ? `/${typed.slice(depth).join("/")}` : "");
+    if (spellings.size > 1) return folder;
   }
   return folder;
 }
