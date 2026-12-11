@@ -4,6 +4,7 @@
 
 import type { DeeplinkEnvelope, DeeplinkOwnership } from "../deeplinks";
 import type { AppPackageChannel } from "../packageChannel";
+import type { ProjectStarterTemplate } from "../projectStarterTemplate";
 import type { UpdateTrack } from "../updateTrack";
 import type { AttentionItem } from "./attention";
 import type { ExternalSessionProvider } from "./externalSessions";
@@ -1055,9 +1056,16 @@ export type ProjectFindForRepoResult = {
   remote?: { targetId: string; projectId: string; machineName: string };
 } | null;
 
+export type { ProjectStarterTemplate };
+
 export type CreateProjectInput = {
   name: string;
   parentDir: string;
+  /**
+   * Absent means `blank`, which is all an older client ever asks for and all
+   * an older machine ever makes (it ignores the field).
+   */
+  template?: ProjectStarterTemplate;
 };
 
 export type CreateProjectResult = {

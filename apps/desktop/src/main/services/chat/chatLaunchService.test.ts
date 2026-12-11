@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,6 +15,7 @@ import type {
 import type { AdeCardPayload } from "../../../shared/adeCard";
 import type { LaneCreateRuntimeOptions } from "../lanes/laneService";
 import { createChatLaunchService, type ChatLaunchServiceDeps } from "./chatLaunchService";
+import { fetchLaneStartBranch, type LaneStartFetchDeps } from "./chatLaunchStartFetch";
 import { buildLaneSetupCard, chatLaunchAlreadyStartedMessage } from "../../../shared/chatLaunch";
 import { CLOUD_LAUNCH_ENV, CLOUD_SNAPSHOT_ENV } from "../../../../../account-directory/src/cloud/contract";
 
@@ -1170,5 +1172,73 @@ describe("chatLaunchService configured lane (the composer's deferred recipe)", (
     h.laneCreate.resolve(laneSummary());
     await h.waitFor((snapshot) => snapshot.phase === "completed");
     expect(h.calls).toContain("lane.updateAppearance:#abcdef");
+  });
+});
+
+// The fetch stage's start-branch decision, against a real repository: the
+// remote's tip (asked first, here injected) says whether `origin/main` is
+// current. Getting it wrong starts lanes from an old main without a word, or
+// holds every launch on a fetch it did not need.
+describe("fetchLaneStartBranch", () => {
+  const repos: string[] = [];
+  afterEach(() => {
+    for (const repo of repos.splice(0)) fs.rmSync(repo, { recursive: true, force: true });
+  });
+
+  function repoWithTwoCommits() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-start-fetch-"));
+    repos.push(dir);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+    git("init", "-q");
+    const commit = (message: string) => {
+      // No personal signing or hooks: the fixture's commits must not depend on this machine.
+      git("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "--allow-empty", "-m", message);
+      return git("rev-parse", "HEAD");
+    };
+    const older = commit("one");
+    const newer = commit("two");
+    git("update-ref", "refs/remotes/origin/main", older);
+    return { dir, git, older, newer };
+  }
+
+  function deps(dir: string, overrides: Partial<LaneStartFetchDeps>): LaneStartFetchDeps {
+    const nowMs = Date.now();
+    return {
+      branch: "main",
+      laneService: { getPrimaryLane: () => ({ laneId: "primary", worktreePath: dir }), list: async () => [] } as never,
+      // Fetched a minute ago: the age alone would wait only the short fresh budget.
+      readFreshness: async () => ({ lastFetchedAtMs: nowMs - 60_000, committedAtMs: nowMs - 60_000, behindLocal: 0 }),
+      fetchTimeoutMs: 0,
+      ...overrides,
+    };
+  }
+
+  it("runs no fetch when the remote's tip is the one origin/main already has", async () => {
+    const { dir, older } = repoWithTwoCommits();
+    const fetch = vi.fn(async () => ({}) as never);
+    const result = await fetchLaneStartBranch(deps(dir, { gitService: { fetch }, readRemoteTip: async () => older }));
+    expect(fetch).not.toHaveBeenCalled();
+    expect(result.fetch).toBe("ok");
+    expect(result.baseSha).toBe(older);
+    expect(result.stale).toBe(false);
+  });
+
+  it("waits for the fetch past the fresh budget when the remote has moved, and starts from the new tip", async () => {
+    const { dir, git, older, newer } = repoWithTwoCommits();
+    const fetchDone = deferred<void>();
+    const fetch = vi.fn(() => fetchDone.promise.then(() => ({}) as never));
+    const waited = vi.fn(() => {
+      // The fetch lands only once the launch has chosen to wait for it.
+      git("update-ref", "refs/remotes/origin/main", newer);
+      fetchDone.resolve();
+    });
+    const result = await fetchLaneStartBranch(
+      deps(dir, { gitService: { fetch }, readRemoteTip: async () => newer, onWaitingForStaleFetch: waited }),
+    );
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(waited).toHaveBeenCalledTimes(1);
+    expect(result.fetch).toBe("ok");
+    expect(result.baseSha).toBe(newer);
+    expect(result.baseSha).not.toBe(older);
   });
 });

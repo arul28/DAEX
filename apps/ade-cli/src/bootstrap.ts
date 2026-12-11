@@ -4661,7 +4661,7 @@ export async function createAdeRuntime(args: {
           if (!prServiceRef) throw new Error("this project has no GitHub connection here");
           return await prServiceRef.linkToLane({ laneId, prUrlOrNumber });
         },
-        fetchStartBranch: (fetchArgs) => fetchLaneStartBranch({ ...fetchArgs, laneService, gitService }),
+        fetchStartBranch: (fetchArgs) => fetchLaneStartBranch({ ...fetchArgs, laneService, gitService, logger }),
         resolveChatCreate: (create) => resolveChatCreateModel(agentChatService, create),
         planEnvironment: (requestedTemplateId) => {
           const effective = projectConfigService.getEffective();

@@ -139,7 +139,8 @@ export type ChatLaunchBaseResolution = {
   /** The commit `baseRef` named when the fetch stage read it (null with no `baseRef`); the lane starts there. */
   baseSha: string | null;
   /**
-   * Remote fetch outcome: "ok"; "timeout" (still running when the launch
+   * Remote fetch outcome: "ok" (fetched, or the remote's tip already
+   * matched so none ran); "timeout" (still running when the launch
    * stopped waiting) or "failed" (git reported an error) — both branch from
    * the last-known ref; or "skipped" (nothing to fetch with).
    */
