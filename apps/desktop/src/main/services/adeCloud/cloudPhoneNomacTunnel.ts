@@ -128,11 +128,9 @@ export class CloudPhoneNomacTunnel {
           this.dropped();
         }
       };
-    } catch (error) {
+    } catch {
       // Construction errors may contain the relay address or WebSocket protocols.
-      this.dropped(new Error(error instanceof ReferenceError
-        ? "This DAEX runtime needs native WebSocket support for cloud iPhone tunnels."
-        : "Could not open the cloud iPhone tunnel. Try again."));
+      this.dropped();
     }
   }
 
@@ -157,8 +155,9 @@ export class CloudPhoneNomacTunnel {
     const socket = this.connections.get(id);
     if (type === DATA) {
       // WebSockets have no read-side pause. Close an individual slow consumer before its TCP queue grows unbounded.
-      if (socket && socket.writableLength + payload.length > SEND_BUFFER) socket.destroy();
-      else socket?.write(payload);
+      if (!socket || socket.writableEnded) return;
+      if (socket.writableLength + payload.length > SEND_BUFFER) socket.destroy();
+      else socket.write(payload);
     } else if (type === CLOSE && !payload.length) {
       // Flush preceding DATA before closing TCP. Removing it on close still lets stop destroy a socket that's draining.
       socket?.removeAllListeners("data");

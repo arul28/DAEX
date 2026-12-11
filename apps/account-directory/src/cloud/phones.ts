@@ -850,12 +850,12 @@ export async function routePhone(request: Request, path: string, env: RelayEnv, 
     if (request.method !== "POST") return fail("not_found", "DAEX Cloud has no such route.", 404);
     const body = await readJson(request);
     if (typeof body?.phoneId !== "string" || !body.phoneId) return fail("bad_request", "The live phone ID is required.", 400);
-    const row = await env.DB.prepare("select phone_id, provider, provider_ref, device, ready_at from cloud_phones where user_id = ? and state = 'live' order by created_at desc limit 1")
-      .bind(userId).first<Pick<PhoneRow, "phone_id" | "provider" | "provider_ref" | "device" | "ready_at">>();
+    const row = await env.DB.prepare("select phone_id, provider, provider_ref, device from cloud_phones where user_id = ? and state = 'live' order by created_at desc limit 1")
+      .bind(userId).first<Pick<PhoneRow, "phone_id" | "provider" | "provider_ref" | "device">>();
     if (!row || row.phone_id !== body.phoneId) return fail("phone_not_running", "The cloud iPhone this command was using has stopped.", 409);
     const lacks = cloudPhoneLacks(whereOfRow(row).provider, ["tunnel"]);
     if (lacks.length) return fail("phone_lacks", `Your running DAEX Cloud iPhone can't ${abilityWords(lacks)}. Stop it (daex apple stop), then run the command again: a new one that can starts.`, 409);
-    if (row.ready_at == null) return fail("phone_starting", "Your DAEX Cloud iPhone is still starting. Try again in a moment.", 409);
+    // The brain waits for readiness directly. Its first tunnel may beat the ready webhook.
     const access = await nomacTunnel(env, row.phone_id);
     return access instanceof Response ? access : json(access);
   }

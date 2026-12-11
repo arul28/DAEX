@@ -8213,7 +8213,7 @@ describe("ADE Cloud iPhone", () => {
     expect(error).not.toMatch(/nomac|revyl/i);
     expect(issued).toBe(0);
 
-    harness.exec("update cloud_phones set provider = 'nomac' where phone_id = ?", phoneId);
+    harness.exec("update cloud_phones set provider = 'nomac', ready_at = null where phone_id = ?", phoneId);
     const response = await open(OWNER);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(await response.json()).toEqual({ url: endpoint, protocol: "relay.example", token: "short-lived-session-ticket" });

@@ -94,9 +94,10 @@ export async function nomacTunnel(env: CloudEnv, phoneId: string): Promise<Cloud
   const endpoint = typeof url === "string" ? URL.parse(url) : null;
   const key = env.NOMAC_API_KEY?.trim();
   const validProtocolWord = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9._-]+$/.test(value);
-  if (answer.status >= 400 || !endpoint || endpoint.protocol !== "wss:" || endpoint.username || endpoint.password
+  if (answer.status < 200 || answer.status >= 300 || !endpoint || endpoint.protocol !== "wss:" || endpoint.username || endpoint.password
     || !validProtocolWord(protocol) || !validProtocolWord(token) || !key
     || [endpoint.href, protocol, token].some((value) => value.includes(key))) {
+    reportCloudFailure("cloud.phone_tunnel_unavailable", { status: answer.status }, "cloud-phone");
     return fail("phone_tunnel_unavailable", "The cloud iPhone tunnel isn't answering right now. Try again.", 502);
   }
   return { url: endpoint.href, protocol, token };

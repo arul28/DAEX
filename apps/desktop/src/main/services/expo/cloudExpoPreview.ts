@@ -32,9 +32,12 @@ type Preview = {
   laneId: string | null;
   port: number;
   tunnel: PreviewTunnel;
+  abort: AbortController;
   ready?: ReturnType<typeof startPreview>;
 };
 type ExpoMetro = ReturnType<typeof createExpoMetroService>;
+
+const previewStopped = () => new CloudPhoneError("The cloud Expo preview stopped. Run daex expo preview again.", "phone_stopped");
 
 function needsBuild(root: string, appDir: string, reason: string): CloudPhoneError {
   const relative = path.relative(root, appDir);
@@ -54,6 +57,7 @@ async function startPreview(
     port: entry.port,
     packagerProxyUrl: url,
     env: { REACT_NATIVE_PACKAGER_HOSTNAME: "127.0.0.1" },
+    signal: entry.abort.signal,
   });
   check();
   if (!server.open.supportsExpoGo) {
@@ -97,6 +101,7 @@ export function createCloudExpoPreview(logger: Logger) {
     if (previews.get(entry.key) !== entry) return Promise.resolve();
     previews.delete(entry.key);
     // Delete first because stopping the tunnel calls close again.
+    entry.abort.abort(previewStopped());
     entry.tunnel.stop();
     return metro.stop(entry.key);
   }
@@ -124,8 +129,7 @@ export function createCloudExpoPreview(logger: Logger) {
     const root = path.resolve(args.root);
     const laneId = args.laneId ?? null;
     const request = { root, laneId };
-    const stopped = () => new CloudPhoneError("The cloud Expo preview stopped. Run daex expo preview again.", "phone_stopped");
-    const checkPending = () => { if (disposed || !pending.has(request)) throw stopped(); };
+    const checkPending = () => { if (disposed || !pending.has(request)) throw previewStopped(); };
     pending.add(request);
     try {
       const appDir = await resolveExpoAppDir(root, args.path);
@@ -162,11 +166,11 @@ export function createCloudExpoPreview(logger: Logger) {
         const tunnel = connect(port, () => {
           if (entry) void close(entry).catch(() => logger.warn("expo.cloud_metro_stop_failed"));
         });
-        entry = { key, root, laneId, port, tunnel };
+        entry = { key, root, laneId, port, tunnel, abort: new AbortController() };
         previews.set(key, entry);
       }
       const active = entry;
-      const check = () => { if (previews.get(key) !== active) throw stopped(); };
+      const check = () => active.abort.signal.throwIfAborted();
       const previous = metro.get(key);
       const running = startPreview(metro, active, appDir, app, check);
       active.ready = running;
