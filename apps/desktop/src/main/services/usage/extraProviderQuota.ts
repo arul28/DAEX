@@ -21,6 +21,7 @@ import { getApiKey } from "../ai/apiKeyStore";
 import { parseCopilotLoggedInUsers } from "../ai/authDetector";
 import { readCopilotCurrentAuth } from "../chat/copilotSdkPool";
 import { openReadOnlyDatabase, loadNodeSqlite } from "../projects/readOnlySqlite";
+import { pathKey } from "../shared/pathCompare";
 import { assertStorageAnswering } from "../state/unansweringRoots";
 import { resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
 import { COPILOT_TOKEN_ENV_KEYS, copilotConfigHome, grokConfigHome, openCodeDataDirs } from "../shared/providerConfigHomes";
@@ -852,6 +853,7 @@ function persistOpenCodeConsoleTokens(
   account: OpenCodeConsoleAccount,
   usedRefreshToken: string,
   tokens: OpenCodeConsoleTokens,
+  expiresAtMs: number,
   nowMs: number,
 ): boolean {
   const id = account.id?.trim();
@@ -869,7 +871,7 @@ function persistOpenCodeConsoleTokens(
     `).run(
       tokens.accessToken,
       tokens.refreshToken,
-      nowMs + tokens.expiresInSeconds * 1000,
+      expiresAtMs,
       nowMs,
       id,
       usedRefreshToken,
@@ -897,28 +899,30 @@ async function refreshOpenCodeConsoleAccount(
   account: OpenCodeConsoleAccount,
   resolved: Pick<ResolvedIo, "fetchImpl" | "readOpenCodeConsoleAccount" | "nowMs">,
 ): Promise<OpenCodeRefreshOutcome> {
-  const running = openCodeRefreshes.get(dbPath);
+  const key = pathKey(dbPath);
+  const running = openCodeRefreshes.get(key);
   if (running) return running;
   const run = (async (): Promise<OpenCodeRefreshOutcome> => {
     const latest = await resolved.readOpenCodeConsoleAccount(dbPath, resolved.nowMs).catch(() => null);
     if (latest && !latest.expired) return { kind: "ok", account: latest };
     const current = latest?.expired ? latest : account;
-    const rotated = openCodeRotatedPairs.get(dbPath);
+    const rotated = openCodeRotatedPairs.get(key);
     if (rotated && current.refreshToken?.trim() === rotated.usedRefreshToken) {
       if (rotated.expiresAtMs > resolved.nowMs) {
         // The row still holds the token we already rotated; retry the write
         // and keep using the pair instead of consuming the old token again.
-        persistOpenCodeConsoleTokens(dbPath, current, rotated.usedRefreshToken, rotated, resolved.nowMs);
+        persistOpenCodeConsoleTokens(dbPath, current, rotated.usedRefreshToken, rotated, rotated.expiresAtMs, resolved.nowMs);
         return { kind: "ok", account: { ...current, accessToken: rotated.accessToken, refreshToken: rotated.refreshToken, expired: false } };
       }
-      // The in-memory pair has also expired; refresh with its newer token.
-      return await refreshAndRecord(dbPath, { ...current, refreshToken: rotated.refreshToken }, resolved);
+      // The in-memory pair has also expired; refresh with its newer token but
+      // keep the database's older token as the compare-and-swap anchor.
+      return await refreshAndRecord(dbPath, { ...current, refreshToken: rotated.refreshToken }, resolved, rotated.usedRefreshToken);
     }
     return await refreshAndRecord(dbPath, current, resolved);
   })().finally(() => {
-    if (openCodeRefreshes.get(dbPath) === run) openCodeRefreshes.delete(dbPath);
+    if (openCodeRefreshes.get(key) === run) openCodeRefreshes.delete(key);
   });
-  openCodeRefreshes.set(dbPath, run);
+  openCodeRefreshes.set(key, run);
   return run;
 }
 
@@ -926,16 +930,17 @@ async function refreshAndRecord(
   dbPath: string,
   account: OpenCodeConsoleAccount,
   resolved: Pick<ResolvedIo, "fetchImpl" | "readOpenCodeConsoleAccount" | "nowMs">,
+  casRefreshToken = account.refreshToken?.trim() ?? "",
 ): Promise<OpenCodeRefreshOutcome> {
   const outcome = await refreshOpenCodeConsoleTokens(account, resolved);
   if (outcome.kind === "ok") {
-    const usedRefreshToken = account.refreshToken?.trim() ?? "";
-    openCodeRotatedPairs.set(dbPath, {
+    const expiresAtMs = resolved.nowMs + outcome.tokens.expiresInSeconds * 1000;
+    openCodeRotatedPairs.set(pathKey(dbPath), {
       ...outcome.tokens,
-      usedRefreshToken,
-      expiresAtMs: resolved.nowMs + outcome.tokens.expiresInSeconds * 1000,
+      usedRefreshToken: casRefreshToken,
+      expiresAtMs,
     });
-    if (usedRefreshToken) persistOpenCodeConsoleTokens(dbPath, account, usedRefreshToken, outcome.tokens, resolved.nowMs);
+    if (casRefreshToken) persistOpenCodeConsoleTokens(dbPath, account, casRefreshToken, outcome.tokens, expiresAtMs, resolved.nowMs);
     return {
       kind: "ok",
       account: {
@@ -1024,7 +1029,8 @@ export async function pollOpenCodeQuota(
     // response, not a sign-out, so it falls through to `freshResult` and the
     // coordinator keeps the last unexpired windows instead of clearing them.
     if (windows.length === 0 && asRecord(response.body)?.access === null) {
-      lastFailure = notSignedIn();
+      // A later store with no plan does not prove an earlier failure is gone.
+      lastFailure ??= notSignedIn();
       continue;
     }
     return freshResult("opencode", windows, { email: account.email }, "usage response had no windows");

@@ -316,7 +316,12 @@ export function ProviderBentoTile({
         aria-controls={expanded ? trayId : undefined}
         aria-label={`${expanded ? "Collapse" : "Expand"} ${providerLabel} details${left != null ? ` · ${left}% left` : ""}${
           secondaryWindows.length > 0
-            ? ` · ${secondaryWindows.map((card) => `${usageWindowShortKind({ label: card.label })} ${Math.round(card.percentLeft)}%`).join(" · ")}`
+            ? ` · ${secondaryWindows
+              .map((card) => {
+                const family = usageWindowFamilyName({ label: card.label });
+                return `${usageWindowShortKind({ label: card.label })}${family ? ` ${family}` : ""} ${Math.round(card.percentLeft)}%`;
+              })
+              .join(" · ")}`
             : ""
         }`}
       >
