@@ -33783,6 +33783,7 @@ async function runServe(
   const cloudKeepAwakeModule = !embedded && servesMachineEndpoint
     ? await import("./services/power/cloudKeepAwake")
     : null;
+  const idleMemoryModule = cloudKeepAwakeModule ? await import("./services/runtime/brainIdleMemory") : null;
   // A DAEX Cloud Mac: the drive's scripts come to this build's, and its screen gets its grants.
   const cloudMacRuntimeRoot = process.env.ADE_RUNTIME_ROOT?.trim();
   if (!embedded && servesMachineEndpoint && isAdeCloudMac() && cloudMacRuntimeRoot) {
@@ -34463,6 +34464,9 @@ async function runServe(
           pause: (reason) => (brainSyncTunnelClient ?? syncTunnelModule?.peekSharedSyncTunnelClientService(machineCloudRelayFilePath))?.pauseForSleep(reason),
           resume: (reason) => (brainSyncTunnelClient ?? syncTunnelModule?.peekSharedSyncTunnelClientService(machineCloudRelayFilePath))?.resumeAfterSleep(reason),
         },
+        // Right after a wake, the links from before the sleep close and memory comes back slowly:
+        // no idle memory release and no stop of an idle agent for two minutes (`brainIdleMemory.ts`).
+        onWakeSign: () => idleMemoryModule?.holdIdleReleaseAfterWake(),
         // Messages queued for its chats while it slept go now. The freeze of the person's Sleep ends first.
         // Its chats' timers stopped with the machine: armed again, a check due after the timed wake fires on time.
         onWoke: () => {
