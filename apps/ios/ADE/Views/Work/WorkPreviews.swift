@@ -4816,11 +4816,13 @@ enum WorkNewChatPreviewFixtures {
     used: Double,
     resetsIn seconds: TimeInterval,
     duration: TimeInterval,
-    account: String
+    account: String,
+    label: String? = nil
   ) -> MobileUsageQuotaWindow {
     MobileUsageQuotaWindow(
       provider: provider,
       windowType: type,
+      label: label,
       percentUsed: used,
       resetsAt: iso(Date().addingTimeInterval(seconds)),
       resetsInMs: seconds * 1000,
@@ -4841,15 +4843,23 @@ enum WorkNewChatPreviewFixtures {
         window("claude", "weekly", used: 78, resetsIn: 1 * 86_400 + 2 * 3_600, duration: week, account: "claude-work"),
         window("codex", "five_hour", used: 22, resetsIn: 4 * 3_600 + 2 * 60, duration: fiveHours, account: "codex-personal"),
         window("codex", "weekly", used: 93, resetsIn: 2 * 86_400 + 7 * 3_600, duration: week, account: "codex-personal"),
+        // Antigravity meters Gemini and Claude/GPT separately: four windows,
+        // each named by its bucket (`UsageWindow.label`).
+        window("antigravity", "weekly", used: 90.1, resetsIn: 1 * 86_400 + 14 * 3_600, duration: week, account: "antigravity-local", label: "Weekly · Gemini"),
+        window("antigravity", "five_hour", used: 2.7, resetsIn: 3 * 3_600 + 56 * 60, duration: fiveHours, account: "antigravity-local", label: "5-hour · Gemini"),
+        window("antigravity", "weekly", used: 0, resetsIn: week, duration: week, account: "antigravity-local", label: "Weekly · Claude & GPT"),
+        window("antigravity", "five_hour", used: 0, resetsIn: fiveHours, duration: fiveHours, account: "antigravity-local", label: "5-hour · Claude & GPT"),
       ],
       accounts: [
         MobileUsageAccount(id: "claude-personal", provider: "claude", email: "arul@example.com", plan: "Claude Max", machines: machine, url: "https://claude.ai/settings/usage"),
         MobileUsageAccount(id: "claude-work", provider: "claude", email: "arul@versic.dev", plan: "Claude Team", machines: machine, url: "https://claude.ai/settings/usage"),
         MobileUsageAccount(id: "codex-personal", provider: "codex", email: "arul@example.com", plan: "ChatGPT Pro", machines: machine, url: "https://chatgpt.com/codex/settings/usage"),
+        MobileUsageAccount(id: "antigravity-local", provider: "antigravity", email: "arul@example.com", plan: "Antigravity Starter Quota", machines: machine, url: "https://one.google.com/ai/credits"),
       ],
       providerStatus: [
         "claude": MobileUsageProviderStatus(state: "ok", lastSuccessAt: iso(Date()), source: "oauth", updatedAt: iso(Date()), accountUrl: "https://claude.ai/settings/usage"),
         "codex": MobileUsageProviderStatus(state: "ok", lastSuccessAt: iso(Date()), source: "oauth", updatedAt: iso(Date()), accountUrl: "https://chatgpt.com/codex/settings/usage"),
+        "antigravity": MobileUsageProviderStatus(state: "ok", lastSuccessAt: iso(Date()), source: "cli", updatedAt: iso(Date()), accountUrl: "https://one.google.com/ai/credits"),
       ],
       lastPolledAt: iso(Date().addingTimeInterval(-40)),
       errors: [],
