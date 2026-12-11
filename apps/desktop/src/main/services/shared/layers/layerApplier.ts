@@ -850,7 +850,10 @@ export function activateStagedLayerRelease(options: {
       failure = { reason: "stage_failed", detail: error instanceof Error ? error.message : String(error) };
     }
     if (failure) {
-      for (const undo of done.reverse()) {
+      // Undo the earlier components, and rewrite the failing one too: a write
+      // that failed half-way (backup written, primary not) must not leave its
+      // store unreadable for the next apply.
+      for (const undo of [entry, ...done.reverse()]) {
         try {
           undo.step.store.restoreActivation(undo.previous);
         } catch {
