@@ -4,12 +4,13 @@ import path from "node:path";
 
 import { buildPackagedRuntimeNodeModulePaths } from "../../desktop/src/main/services/runtime/packagedNodePath";
 import { resolveMachineAdeDir } from "./services/projects/machineLayout";
-import {
-  resolveActiveSkillsLayerRoot,
-  resolveLayerRuntime,
-  resolveLayersRootDir,
-  runEntry,
-} from "../../desktop/src/main/services/shared/layers";
+// Direct submodule imports, never the layers barrel: every source file this
+// entry bundles is part of the shell's `shellNativeHash`
+// (scripts/release-tools/layers/shell-compat.mjs).
+import { resolveActiveSkillsLayerRoot } from "../../desktop/src/main/services/shared/layers/activeLayers";
+import { runEntry } from "../../desktop/src/main/services/shared/layers/execStub";
+import { resolveLayerRuntime } from "../../desktop/src/main/services/shared/layers/layerRuntimeConfig";
+import { resolveLayersRootDir } from "../../desktop/src/main/services/shared/layers/layerStore";
 import { computeRuntimeBuildHash } from "./services/runtime/runtimeBuildIdentity";
 
 declare const __ADE_VERSION__: string | undefined;

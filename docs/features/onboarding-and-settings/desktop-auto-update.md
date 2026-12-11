@@ -29,8 +29,11 @@ Paths are relative to `apps/desktop/src/` unless they start with `apps/`.
   `apps/desktop/electron.cjs`, `apps/desktop/src/shared/layerSigningKeys.ts`,
   `apps/desktop/src/main/services/shared/layers/` (`layerVerifier.ts`,
   `layerStore.ts`, `bootShim.ts`, `execStub.ts`, `activeLayers.ts`),
-  `apps/ade-cli/src/brainStubEntry.ts`, `apps/ade-cli/src/layerExecEntry.ts`:
-  locked front-door shell (Electron fuses), permanent Brain stub (`cli.cjs` →
+  `apps/ade-cli/src/brainStubEntry.ts`, `apps/ade-cli/src/layerExecEntry.ts`,
+  and the small modules the boot shim imports in place of broad ones
+  (`main/services/startupRecovery/updatePolicyCore.ts`,
+  `main/services/native/macAppBundleInfo.ts`,
+  `main/services/shared/childProcessTree.ts`): locked front-door shell (Electron fuses), permanent Brain stub (`cli.cjs` →
   `cli-impl.cjs`), app-agnostic Ed25519 signed-layer SDK core (production
   Ed25519 SPKI public keys `active-2026-12` + `next-2026-12` baked in with
   `LAYER_BAKED_FLOOR = 0`; dormant/OFF in Wave 2 until Wave 3 CI/Traffic Cop
@@ -448,13 +451,25 @@ work; this section is the wire contract it reads.
   every tracked file under `apps/desktop/{native,vendor,build,scripts,resources}`
   except the brain's text resources, `apps/ade-cli/build`, `electron.cjs`, and
   the source inputs of the three shell bundles `bootShim.cjs`,
-  `Resources/ade-cli/cli.cjs` and `layer-exec.cjs`), `abiHash` (Electron
+  `Resources/ade-cli/cli.cjs` and `layer-exec.cjs`, which `shellBundleInputs`
+  reads by bundling `bootShimEntry.ts`, `brainStubEntry.ts` and
+  `layerExecEntry.ts` with esbuild: every file they parse counts), `abiHash` (Electron
   version, `NODE_MODULE_VERSION`, the version and integrity of the whole
   production tree of `apps/desktop/package-lock.json`, and every external the
   brain bundles import, read from `metafile-cjs.json`), `schemaFingerprint`,
   `dbCompat`, `syncProtocol`, `electronVersion`, `modulesAbi`. A layer applies
   only when `shellNativeHash`, `abiHash`, `schemaFingerprint`, `dbCompat` and
   `syncProtocol` equal the installed shell's; any difference is a full update.
+- **Shell boundary**: an import from a shell entry puts the imported file in
+  `shellNativeHash`, so a change to that file forces a full update. The
+  entries import the layers submodules directly (never the
+  `services/shared/layers` barrel, which pulls `layerApplier.ts` and
+  `zstdPatch.ts`) and small modules split for them: `updatePolicyCore.ts`
+  (not `updatePolicyFile.ts`, which reaches `globalState.ts` and cloud code),
+  `macAppBundleInfo.ts` (not `nativeHelperPaths.ts`) and `childProcessTree.ts`
+  (not `shared/utils.ts`). `build-signed-layers.test.mjs` fails when a shell
+  bundle parses `apps/account-directory`, the renderer, cloud or global state
+  code, or a layer-only module.
 - **`schemaFingerprint`** (`compute-real-schema-hash.mjs`): bundles
   `schema-probe.ts`, boots a fresh project database with `openKvDb` (every
   migration, the lane-share and automation schedule DDL, the cr-sqlite CRR
@@ -475,7 +490,9 @@ work; this section is the wire contract it reads.
   the file the permanent Brain stub runs from a layer, and is
   `ade-cli/cli-impl.cjs` when packaged), zstd patches
   `layer-<component>-<id>.patch-from-<baseId>.zst` from the last three betas
-  and the current stable whose tars download, and `layer-release.json` plus
+  and the current stable whose tars download (`downloadWithRetry`: three
+  tries on a network error or HTTP 408/429/5xx; a base that still fails logs
+  its error `cause` and gets no patch), and `layer-release.json` plus
   `layer-release.json.sig`. The desktop `layer.json` lists every desktop file,
   the media too: the code tar and the media tar extracted into one directory
   pass `verifyLayerDirectory` with `rejectUndeclaredFiles`.

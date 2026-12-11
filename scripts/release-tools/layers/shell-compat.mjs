@@ -54,7 +54,13 @@ const SHELL_NATIVE_EXCLUDED = [
   /\.(?:test|spec)\.[cm]?[jt]sx?$/,
 ];
 const SHELL_DEV_DEPENDENCY = /^(?:electron|electron-builder|@electron\/.+|node-gyp|node-addon-api)$/;
-const SHELL_BUNDLE_ENTRIES = { desktop: ["src/main/bootShimEntry.ts"], cli: ["dist/brainStub.cjs", "dist/layerExec.cjs"] };
+// The three shell bundles: dist/main/bootShim.cjs, Resources/ade-cli/cli.cjs
+// (brainStub) and Resources/ade-cli/layer-exec.cjs.
+const SHELL_BUNDLE_ENTRIES = [
+  { pkg: "apps/desktop", entry: "src/main/bootShimEntry.ts" },
+  { pkg: "apps/ade-cli", entry: "src/brainStubEntry.ts" },
+  { pkg: "apps/ade-cli", entry: "src/layerExecEntry.ts" },
+];
 
 function canonicalJson(value) {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -131,38 +137,39 @@ export function readElectronAbi(root = repoRoot) {
   return { electronVersion, modulesAbi };
 }
 
-/** Repo-relative source files a bundle entry pulls in (no node_modules). */
-async function shellBundleInputs(root) {
+/**
+ * Repo-relative source files the three shell bundles pull in (no
+ * node_modules), sorted. Each entry is bundled the way its tsup config does
+ * (packages external; the CLI's `electron` alias), and every file esbuild
+ * parses counts, even one tree-shaking drops: an import is enough to put a
+ * file in `shellNativeHash`. Needs only installed dependencies, not a build.
+ */
+export async function shellBundleInputs(root = repoRoot) {
   const inputs = new Set();
-  const cliMetafile = path.join(root, "apps", "ade-cli", "dist", "metafile-cjs.json");
-  if (!fs.existsSync(cliMetafile)) throw new Error("apps/ade-cli/dist/metafile-cjs.json is missing; build the CLI first.");
-  const metafile = readJson(cliMetafile);
-  for (const output of SHELL_BUNDLE_ENTRIES.cli) {
-    const entry = metafile.outputs?.[output];
-    if (!entry) throw new Error(`apps/ade-cli/dist/metafile-cjs.json has no ${output}.`);
-    for (const input of Object.keys(entry.inputs ?? {})) {
-      if (input.includes(":") || input.includes("node_modules")) continue;
-      inputs.add(path.posix.normalize(`apps/ade-cli/${input}`));
-    }
-  }
   const desktopRequire = createRequire(path.join(root, "apps", "desktop", "package.json"));
   const esbuild = desktopRequire("esbuild");
-  const result = await esbuild.build({
-    entryPoints: SHELL_BUNDLE_ENTRIES.desktop.map((entry) => path.join(root, "apps", "desktop", entry)),
-    bundle: true,
-    write: false,
-    metafile: true,
-    platform: "node",
-    format: "cjs",
-    packages: "external",
-    external: ["electron"],
-    logLevel: "silent",
-    absWorkingDir: path.join(root, "apps", "desktop"),
-    outdir: "out",
-  });
-  for (const input of Object.keys(result.metafile.inputs)) {
-    if (input.includes(":") || input.includes("node_modules")) continue;
-    inputs.add(path.posix.normalize(`apps/desktop/${input}`));
+  for (const { pkg, entry } of SHELL_BUNDLE_ENTRIES) {
+    const pkgDir = path.join(root, ...pkg.split("/"));
+    const isCli = pkg === "apps/ade-cli";
+    const result = await esbuild.build({
+      entryPoints: [path.join(pkgDir, entry)],
+      bundle: true,
+      write: false,
+      metafile: true,
+      platform: "node",
+      format: "cjs",
+      packages: "external",
+      ...(isCli
+        ? { alias: { electron: path.join(pkgDir, "src", "electronUnavailableStub.cjs") } }
+        : { external: ["electron"] }),
+      logLevel: "silent",
+      absWorkingDir: pkgDir,
+      outdir: "out",
+    });
+    for (const input of Object.keys(result.metafile.inputs)) {
+      if (input.includes(":") || input.includes("node_modules")) continue;
+      inputs.add(path.posix.normalize(`${pkg}/${input.replaceAll("\\", "/")}`));
+    }
   }
   return [...inputs].sort();
 }

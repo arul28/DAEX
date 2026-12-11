@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { buildSignedLayers } from "./build-signed-layers.mjs";
+import { buildSignedLayers, downloadWithRetry } from "./build-signed-layers.mjs";
 import { collectSourceDdl, computeSchemaFingerprint } from "./compute-real-schema-hash.mjs";
 import {
   layerSeqForVersion,
@@ -22,6 +22,7 @@ import {
   zstdPatch,
   zstdUnarchive,
 } from "./layer-lib.mjs";
+import { shellBundleInputs } from "./shell-compat.mjs";
 import { verifyLayerAssets } from "./verify-layer-release.mjs";
 import { buildLayerOffer } from "../rollout-rings.mjs";
 
@@ -322,4 +323,72 @@ test("schemaFingerprint boots the real database and reads every DDL literal; seq
   assert.deepEqual([...seqs].sort((a, b) => a - b), seqs);
   assert.equal(new Set(seqs).size, seqs.length);
   assert.throws(() => layerSeqForVersion("1.2.145-rc.1"));
+});
+
+// Every source file the three shell bundles (bootShim.cjs, the brain stub
+// cli.cjs, layer-exec.cjs) parse is part of shellNativeHash, and a hash change
+// forces a full update. v1.2.144-beta.8 lost its fast layers because the boot
+// shim reached apps/account-directory through updatePolicyFile -> globalState.
+test("the shell bundles parse no app, cloud, renderer or layer-only module", async () => {
+  const inputs = await shellBundleInputs(repoRoot);
+  for (const entry of ["apps/desktop/src/main/bootShimEntry.ts", "apps/ade-cli/src/brainStubEntry.ts", "apps/ade-cli/src/layerExecEntry.ts"]) {
+    assert.ok(inputs.includes(entry), `${entry} is a shell bundle input`);
+  }
+  const forbidden = [
+    /^apps\/account-directory\//,
+    /^apps\/desktop\/src\/renderer\//,
+    /\/shared\/adeCloud\//,
+    /\/shared\/cloudSavedChats\.ts$/,
+    /\/shared\/types\/core\.ts$/,
+    /\/state\/globalState\.ts$/,
+    /\/startupRecovery\/updatePolicyFile\.ts$/,
+    /\/native\/nativeHelperPaths\.ts$/,
+    /^apps\/ade-cli\/src\/serviceManager\//,
+    /\/services\/shared\/utils\.ts$/,
+    /\/shared\/layers\/(?:index|layerApplier|zstdPatch|workerFork)\.ts$/,
+  ];
+  const leaks = inputs.filter((input) => forbidden.some((pattern) => pattern.test(input)));
+  assert.deepEqual(leaks, [], "a shell entry imports past the shell boundary; import the small module directly");
+});
+
+test("layer downloads retry network errors and 5xx, fail fast on 404, and report the cause", async () => {
+  const waits = [];
+  const quiet = { sleep: async (ms) => { waits.push(ms); }, log: () => {}, backoffMs: (attempt) => attempt };
+  const socketError = () => new TypeError("fetch failed", { cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }) });
+  const ok = (text) => ({ ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(text).buffer });
+  const script = (...steps) => {
+    const calls = [];
+    const signals = new Set();
+    const fetchImpl = async (url, init) => {
+      calls.push(init.headers["user-agent"]);
+      signals.add(init.signal);
+      const step = steps[calls.length - 1];
+      if (step instanceof Error) throw step;
+      return typeof step === "number" ? { ok: false, status: step } : step;
+    };
+    return { calls, signals, fetchImpl };
+  };
+
+  const blip = script(socketError(), 503, ok("tar"));
+  assert.equal((await downloadWithRetry("https://cdn.test/a", { ...quiet, fetchImpl: blip.fetchImpl })).toString(), "tar");
+  assert.deepEqual(blip.calls, ["daex-release-layers", "daex-release-layers", "daex-release-layers"]);
+  assert.deepEqual(waits, [1, 2]);
+  assert.equal(blip.signals.size, 3, "each attempt gets its own timeout");
+
+  // The connection drops while the body streams: the read is inside the retry.
+  const cutBody = { ok: true, status: 200, arrayBuffer: async () => { throw socketError(); } };
+  const interrupted = script(cutBody, ok("tar"));
+  assert.equal((await downloadWithRetry("https://cdn.test/d", { ...quiet, fetchImpl: interrupted.fetchImpl })).toString(), "tar");
+  assert.equal(interrupted.calls.length, 2);
+
+  const missing = script(404, ok("never"));
+  await assert.rejects(downloadWithRetry("https://cdn.test/b", { ...quiet, fetchImpl: missing.fetchImpl }), /answered HTTP 404/);
+  assert.equal(missing.calls.length, 1);
+
+  const down = script(socketError(), socketError(), socketError(), ok("never"));
+  await assert.rejects(
+    downloadWithRetry("https://cdn.test/c", { ...quiet, fetchImpl: down.fetchImpl }),
+    /failed after 3 attempts: fetch failed <- UND_ERR_SOCKET: other side closed/,
+  );
+  assert.equal(down.calls.length, 3);
 });
