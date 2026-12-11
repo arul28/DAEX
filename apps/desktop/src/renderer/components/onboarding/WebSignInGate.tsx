@@ -12,13 +12,13 @@ export function WebSignInGate({
   linkWaiting = false,
   clerk,
   subtitle,
-  invite = true,
+  invite = false,
 }: {
   linkWaiting?: boolean;
   /** ADE's own Clerk sign-in; without it the card shows one button that opens Clerk's page. */
   clerk?: ClerkSignInSetup;
   subtitle?: string;
-  /** The invite box; off on the page a desktop sign-in opens (the code belongs on the desktop). */
+  /** The invite box, for an account sign-up. Off on the page a desktop sign-in opens (the code belongs on the desktop). */
   invite?: boolean;
 } = {}) {
   const { status, loading } = useAccountStatus();
@@ -58,7 +58,7 @@ export function WebSignInScreen({
   linkWaiting = false,
   clerk,
   subtitle,
-  invite = true,
+  invite = false,
 }: {
   linkWaiting?: boolean;
   clerk?: ClerkSignInSetup;

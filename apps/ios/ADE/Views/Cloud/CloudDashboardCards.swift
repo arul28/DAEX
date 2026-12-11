@@ -1310,12 +1310,16 @@ struct CloudInviteCodeBox: View {
         }
       }
     }
-    // An opened invite link (`daex://invite/<CODE>`) fills the box once.
-    .onAppear {
-      guard code.isEmpty, let pending = syncService.pendingInviteCode else { return }
-      code = pending
-      syncService.pendingInviteCode = nil
-    }
+    // An invite link opened signed in (`daex://invite/<CODE>`) fills the box, also one opened while it shows.
+    .onAppear { takeOpenedInvite() }
+    .onChange(of: syncService.openedInviteCode) { _, _ in takeOpenedInvite() }
+  }
+
+  /// Moves an opened invite link's code into the box; Add invite enters it.
+  private func takeOpenedInvite() {
+    guard !busy, let opened = syncService.openedInviteCode else { return }
+    code = opened
+    syncService.openedInviteCode = nil
   }
 
   private func submit() async {
@@ -1432,5 +1436,21 @@ struct CloudPageSkeleton: View {
       }
     }
     .adeKitCard(padding: nil)
+  }
+}
+
+extension ADEToastMessage {
+  /// The toast for the invite entered right after sign-in (`SyncService.signInInviteOutcome`).
+  static func inviteAtSignIn(_ outcome: CloudPhoneInviteOutcome) -> ADEToastMessage {
+    guard outcome.ok else {
+      return ADEToastMessage(text: "Your invite wasn't added", kind: .info, detail: outcome.message ?? "That invite didn't work.")
+    }
+    return ADEToastMessage(
+      text: "Your invite is added",
+      kind: .success,
+      detail: outcome.rewarded == true
+        ? "You and your friend both got free \(Brand.cloudName) credits."
+        : "You and your friend both get free \(Brand.cloudName) credits when your first chat runs there."
+    )
   }
 }

@@ -86,6 +86,7 @@ import { sleepLaneComputer } from "../../cloudLane/CloudLaneHeaderButton";
 import { laneRunningChatCountNow } from "../../cloudLane/CloudLaneComputerPanel";
 import { cloudLanePendingPower, useCloudLanePendingVersion } from "../../cloudLane/cloudLanePendingPower";
 import { BRAND } from "../../../../shared/brand";
+import { keepCardInViewWhileSettling } from "../../../lib/settingsAnchorLanding";
 
 /** The dashboard's element id. */
 export const CLOUD_DASHBOARD_ID = "ade-cloud-dashboard";
@@ -110,40 +111,6 @@ const ANCHOR_CARD: Record<string, string> = {
   "cloud-ready": "cloud-lanes",
   "cloud-connection": CLOUD_DASHBOARD_ID,
 };
-
-/** How long a deep link keeps its card in view while the page's cards load. */
-const DEEP_LINK_SETTLE_MS = 4_000;
-
-/**
- * A deep link scrolls to its card once, but cards above it (sign-ins, saved
- * lane work, the lanes table) fill in after their own reads and push it down
- * the page. Until the page settles, put the card back at the top each time the
- * page changes size; the person's own scroll, click or key ends it at once.
- */
-const USER_SCROLL_EVENTS = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
-
-function keepCardInViewWhileSettling(element: HTMLElement): () => void {
-  const page = document.getElementById(CLOUD_DASHBOARD_ID);
-  if (!page || typeof ResizeObserver === "undefined") return () => undefined;
-  // The observer's first call is the size it starts at, not a change: skip it so the smooth scroll runs.
-  let first = true;
-  const observer = new ResizeObserver(() => {
-    if (first) {
-      first = false;
-      return;
-    }
-    element.scrollIntoView({ block: "start", behavior: "auto" });
-  });
-  observer.observe(page);
-  const stop = () => {
-    observer.disconnect();
-    window.clearTimeout(timer);
-    for (const type of USER_SCROLL_EVENTS) window.removeEventListener(type, stop, true);
-  };
-  const timer = window.setTimeout(stop, DEEP_LINK_SETTLE_MS);
-  for (const type of USER_SCROLL_EVENTS) window.addEventListener(type, stop, { capture: true, passive: true });
-  return stop;
-}
 
 const errorText = (error: unknown) => ipcErrorMessage(error) || `${ADE_CLOUD_NAME} couldn't do that. Try again in a moment.`;
 
@@ -182,7 +149,7 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
     element.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
     element.classList.add("ade-settings-flash");
     const timer = window.setTimeout(() => element.classList.remove("ade-settings-flash"), 1_200);
-    const stopSettling = keepCardInViewWhileSettling(element);
+    const stopSettling = keepCardInViewWhileSettling(element, document.getElementById(CLOUD_DASHBOARD_ID));
     return () => {
       window.clearTimeout(timer);
       stopSettling();

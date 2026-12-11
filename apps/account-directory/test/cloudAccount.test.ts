@@ -3044,6 +3044,10 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect(redeemed.status).toBe(200);
     expect(await redeemed.json()).toMatchObject({ result: "accepted", rewarded: false, referral: { hasReferrer: true, referredState: "pending" } });
     expect(harness.rows("select 1 from cloud_earned_hours")).toEqual([]);
+    // An app retrying after a lost answer: the same code again is the invite it has, accepted with nothing written.
+    const repeated = await harness.send(OTHER, "POST", "/cloud/referrals/redeem", { code: link });
+    expect(repeated.status).toBe(200);
+    expect(await repeated.json()).toMatchObject({ result: "accepted", rewarded: false, referral: { hasReferrer: true, referredState: "pending" } });
 
     // A chat saved from the friend's own cloud computer is the proof it ran there; later saves pay nothing more.
     const savePart = (seq: number) => harness.send(OTHER, "PUT", `/cloud/chats/key-friend/c1/parts/${seq}`, {

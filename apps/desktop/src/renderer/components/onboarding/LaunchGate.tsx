@@ -31,7 +31,7 @@ function WebLaunchGate({ children }: LaunchGateProps) {
 
   if (status.signedIn) return children;
 
-  return <WebSignInGate />;
+  return <WebSignInGate invite />;
 }
 
 type GateStep = FirstRunStepId | "sign-in";

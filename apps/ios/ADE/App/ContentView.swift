@@ -120,7 +120,10 @@ struct ContentView: View {
       // An invite held at sign-in (a `daex://invite` link, the sign-in sheet's box) is entered once signed in.
       .task(id: accountService.isSignedIn) {
         guard accountService.isSignedIn else { return }
-        inviteToast = await syncService.redeemPendingInviteAfterSignIn()
+        await syncService.redeemPendingInviteAfterSignIn()
+      }
+      .onReceive(syncService.$signInInviteOutcome.dropFirst()) { outcome in
+        if let outcome { inviteToast = .inviteAtSignIn(outcome) }
       }
       .adeToast($inviteToast, bottomInset: 66)
       // Every deep link below leaves the Hub and picks a tab. Both writes go in

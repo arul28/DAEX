@@ -513,7 +513,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      * code `invite_refused`, the server's sentence and its `reason`.
      */
     redeemInvite: (code: string) =>
-      request<{ result?: unknown; rewarded?: unknown; referral?: unknown }>("POST", CLOUD_PATHS.referralsRedeem, { body: { code } }),
+      request<unknown>("POST", CLOUD_PATHS.referralsRedeem, { body: { code } }),
     /**
      * Combined cold-launch / foreground read (`GET /cloud/bootstrap`), returning
      * machines, account state, and (unless `includeInstances: false`) cloud

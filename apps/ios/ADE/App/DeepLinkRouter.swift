@@ -283,9 +283,11 @@ final class DeepLinkRouter {
       // Account opens with the box filled in (or says why it can't take one).
       guard let code = pathComponents.first.flatMap(PendingInvite.code(from:)) else { return landOnBrokenLink() }
       routedCount += 1
-      SyncService.shared?.pendingInviteCode = code
       if AccountService.shared.isSignedIn {
+        SyncService.shared?.openedInviteCode = code
         SyncService.shared?.presentSettings(.account)
+      } else {
+        SyncService.shared?.pendingInviteCode = code
       }
     case "settings":
       // `ade://settings/<entryId>`: opens the matching Settings page in this

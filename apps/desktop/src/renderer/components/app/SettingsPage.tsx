@@ -45,6 +45,7 @@ import {
   settingsTabPickerKind,
 } from "../settings/settingsTabContent";
 import { isIntegrationId } from "../settings/integrations/integrationBrand";
+import { keepCardInViewWhileSettling } from "../../lib/settingsAnchorLanding";
 
 /**
  * The settings shell. Tabs, ordering, deep links, and search all resolve
@@ -361,6 +362,7 @@ export function SettingsPage({
     // below), not scrolled to its own anchor under the title.
     if (openProvider && entry.anchor === `ai-provider-${openProvider}`) return;
     let flashTimer: ReturnType<typeof setTimeout> | null = null;
+    let stopSettling: (() => void) | null = null;
     let observer: MutationObserver | null = null;
     let giveUpTimer: ReturnType<typeof setTimeout> | null = null;
     const stopWaiting = () => {
@@ -377,6 +379,7 @@ export function SettingsPage({
       // like it did nothing. One flash answers both.
       card.classList.add("ade-settings-flash");
       flashTimer = setTimeout(() => card.classList.remove("ade-settings-flash"), 1_200);
+      stopSettling = keepCardInViewWhileSettling(card, contentRef.current);
     };
     const frame = window.requestAnimationFrame(() => {
       const card = document.getElementById(entry.anchor);
@@ -401,6 +404,7 @@ export function SettingsPage({
       window.cancelAnimationFrame(frame);
       stopWaiting();
       if (flashTimer) clearTimeout(flashTimer);
+      stopSettling?.();
     };
   }, [active, section, location.hash, location.key, openProvider]);
 

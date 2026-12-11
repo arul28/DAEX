@@ -13,12 +13,20 @@ import { BRAND } from "../../../shared/brand";
 
 /**
  * The sign-in card's invite box (desktop gate and DAEX Web): "Invited by a
- * friend?". It comes filled in from an invite link the app was opened with,
- * the web app's `?invite=<CODE>`, or (desktop) an invite link on the
- * clipboard, which is what the website's invite page copies when you download.
+ * friend?". It comes filled in from the web app's `?invite=<CODE>`, or
+ * (desktop) an invite link on the clipboard, which is what the website's
+ * invite page copies when you download. (A `daex://invite` link opened on a
+ * signed-out desktop waits for sign-in, then opens Settings › Account's box.)
  * The code is held (`pendingInvite.ts`) and entered for the account right
  * after sign-in (`PendingInviteRedeemer`), so signing up is the only step.
  */
+/**
+ * Once the person types in the box, the clipboard never refills it (a deleted
+ * invite stays deleted). Kept for the whole session: the card hides and shows
+ * the box (another device's prompt, the browser sign-in round trip).
+ */
+let editedThisSession = false;
+
 export function SignInInviteField() {
   const held = usePendingInviteCode();
   const [text, setText] = useState(() => pendingInviteCode() ?? "");
@@ -39,9 +47,9 @@ export function SignInInviteField() {
     if (typeof readClipboard !== "function") return;
     let cancelled = false;
     const check = () => {
-      if (pendingInviteCode()) return;
+      if (editedThisSession || pendingInviteCode()) return;
       void readClipboard().then((value) => {
-        if (cancelled || pendingInviteCode()) return;
+        if (cancelled || editedThisSession || pendingInviteCode()) return;
         const code = inviteCodeFromLinkText(value);
         if (code) holdPendingInvite(code);
       }).catch(() => undefined);
@@ -74,6 +82,7 @@ export function SignInInviteField() {
           aria-invalid={invalid ? "true" : undefined}
           onChange={(event) => {
             const next = event.target.value;
+            editedThisSession = true;
             setText(next);
             // Half-typed is no code: hold one only once the box reads as one.
             if (!holdPendingInvite(next)) clearPendingInvite();

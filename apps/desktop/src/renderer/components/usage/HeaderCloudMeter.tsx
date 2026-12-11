@@ -113,9 +113,9 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
   const smallUsesHours = cloudSmallUsesHours(cloudCatalogOf(state));
   // The invite action shows only with a referral; with no rewards left there is nothing to invite to.
   const canInvite = (cloudReferralOf(state)?.rewardsLeft ?? 0) > 0;
-  const open = (anchor?: string) => {
+  const open = () => {
     onNavigate();
-    navigateToAppTarget({ kind: "settings", tab: "ade-cloud", ...(anchor ? { anchor } : {}) });
+    navigateToAppTarget({ kind: "settings", tab: "ade-cloud" });
   };
   const metaParts = [
     `${computers.total}/${computers.limit} computers`,

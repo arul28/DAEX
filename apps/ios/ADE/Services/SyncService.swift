@@ -4897,23 +4897,24 @@ final class SyncService: ObservableObject {
   @Published var settingsRequestedPage: String?
   /// Optional card id to scroll to once the target Settings page opens (for `ade://settings/<id>`).
   @Published var settingsRequestedAnchor: String?
-  /// A DAEX Cloud invite held for sign-in: from a `daex://invite/<CODE>` link
-  /// or the sign-in sheet's box. Entered right after sign-in
-  /// (`redeemPendingInviteAfterSignIn`), or fills Settings › Account's box.
-  /// Kept across launches, since signing up can take a while.
   /// What happened to the invite held at sign-in, once entered. The app root
-  /// shows it as a toast, and so does Settings, a sheet that covers the root.
-  @Published var signInInviteResult: ADEToastMessage?
-  @Published var pendingInviteCode: String? = UserDefaults.standard.string(forKey: PendingInvite.storageKey) {
+  /// shows it as a toast, and so does Settings, a sheet that covers the root
+  /// (`ADEToastMessage.inviteAtSignIn`).
+  @Published var signInInviteOutcome: CloudPhoneInviteOutcome?
+  /// A DAEX Cloud invite held for sign-in: from a `daex://invite/<CODE>` link
+  /// opened signed out, or the sign-in sheet's box. Entered right after
+  /// sign-in (`redeemPendingInviteAfterSignIn`). Kept across launches, since
+  /// signing up can take a while, for up to 30 days.
+  @Published var pendingInviteCode: String? = PendingInvite.load() {
     didSet {
       guard pendingInviteCode != oldValue else { return }
-      if let pendingInviteCode {
-        UserDefaults.standard.set(pendingInviteCode, forKey: PendingInvite.storageKey)
-      } else {
-        UserDefaults.standard.removeObject(forKey: PendingInvite.storageKey)
-      }
+      PendingInvite.save(pendingInviteCode)
     }
   }
+  /// A `daex://invite/<CODE>` link opened signed in: it fills Settings ›
+  /// Account's box, which asks first. Never kept past this launch, so it is
+  /// never entered on its own.
+  @Published var openedInviteCode: String?
 
   /// The tab and filter Settings › Deleted & Archived opens on. The page
   /// takes it when it shows, or at once when it already shows.

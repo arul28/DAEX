@@ -43,8 +43,6 @@ export function InviteFriendsDialogHost() {
       title={`Invite friends, get free cloud ${noun}`}
       icon={<Gift size={16} weight="fill" />}
       tone="accent"
-      size="md"
-      width={520}
       testId="invite-friends-dialog"
       panelClassName="adecd-invite-dialog"
       actions={[

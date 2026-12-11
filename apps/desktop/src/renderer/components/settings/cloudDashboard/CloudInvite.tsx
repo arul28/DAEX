@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Check, Copy, Gift } from "@phosphor-icons/react";
 import {
+  CLOUD_REFERRAL_ENTER_DAYS,
   CLOUD_REFERRAL_REWARD_MILLI,
   cloudReferralOf,
   formatCloudDate,
@@ -15,6 +16,28 @@ import { showToast } from "../../app/toast/toastStore";
 import "./cloudDashboard.css";
 import { cloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { BRAND } from "../../../../shared/brand";
+
+/** The toast for an invite this account just took (the Settings box, or the code held at sign-in). */
+export function showInviteAddedToast({ rewarded, rewardMilli, noun, scale }: {
+  rewarded: boolean;
+  rewardMilli: number | null | undefined;
+  noun: "credits";
+  scale: number;
+}) {
+  const reward = formatCloudHours(rewardMilli || CLOUD_REFERRAL_REWARD_MILLI, scale);
+  showToast({
+    tone: "success",
+    title: rewarded ? `You and your friend both got ${reward} free cloud ${noun}` : "Your invite is added",
+    message: rewarded ? "They never expire." : `You and your friend both get ${reward} free cloud ${noun} when your first chat runs on ${BRAND.CLOUD_NAME}.`,
+  });
+}
+
+/** What an account that already has an invite says about it, by its state. */
+function referredStateLine(referral: CloudReferralSummary, reward: string, noun: string): string {
+  if (referral.referredState === "rewarded") return `Your invite is added, and you both got ${reward} free cloud ${noun}.`;
+  if (referral.referredState === "refused") return `This account has an invite, but it can't give ${noun} on this account.`;
+  return `Your invite is added. You both get ${reward} free cloud ${noun} when your first chat runs on ${BRAND.CLOUD_NAME}.`;
+}
 
 /**
  * "Paste an invite link or code": the friend's side of an invite. Used on the
@@ -39,7 +62,7 @@ export function InviteCodeBox({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const redeem = window.ade?.cloud?.redeemInvite;
-  // The web app has no code box: its stand-in for the member is truthy, so ask whether it is real.
+  // A surface without the call (a stand-in member is truthy): no box.
   if (!isAdeAvailable(redeem)) return null;
   const submit = async () => {
     const value = code.trim();
@@ -52,12 +75,7 @@ export function InviteCodeBox({
         // A code held for after sign-in is spent: `PendingInviteRedeemer` must not try it again.
         clearPendingInvite();
         captureInviteAnalytics({ action: "invite_code_entered", outcome: "accepted" });
-        const reward = formatCloudHours(outcome.referral?.rewardMilli || CLOUD_REFERRAL_REWARD_MILLI, scale);
-        showToast({
-          tone: "success",
-          title: outcome.rewarded ? `You both got ${reward} free cloud ${noun}` : "Invite added",
-          message: outcome.rewarded ? "They never expire." : `You both get ${reward} free cloud ${noun} when your first chat runs on ${BRAND.CLOUD_NAME}.`,
-        });
+        showInviteAddedToast({ rewarded: outcome.rewarded, rewardMilli: outcome.referral?.rewardMilli, noun, scale });
         onDone?.(outcome.referral);
       } else {
         captureInviteAnalytics({ action: "invite_code_entered", outcome: `refused_${outcome.reason}` });
@@ -154,13 +172,7 @@ export function CloudInviteBody({
           <InviteCodeBox onDone={onChanged} noun={noun} scale={scale} />
         </div>
       ) : referral.hasReferrer ? (
-        <p className="adecd-invite-note">
-          {referral.referredState === "rewarded"
-            ? `You were invited, and you both got ${reward} ${noun}.`
-            : referral.referredState === "refused"
-              ? `You were invited, but that invite can't give ${noun} on this account.`
-              : `You were invited. You both get ${reward} ${noun} when your first chat runs on ${BRAND.CLOUD_NAME}.`}
-        </p>
+        <p className="adecd-invite-note">{referredStateLine(referral, reward, noun)}</p>
       ) : null}
     </div>
   );
@@ -193,35 +205,22 @@ export function AccountInviteFact({ account, inviteParam }: { account: CloudAcco
   const referral = cloudReferralOf(account);
   const { noun, scale } = cloudUnitWords(account);
   if (!referral || done) return null;
-  if (!referral.canEnterCode || referral.hasReferrer) {
-    // An invite link opened here on an account that can't take one: say why, not nothing.
-    if (!inviteParam) return null;
-    return (
-      <div className="ade-acct-fact" id="account-invite" data-settings-anchor="account-invite">
-        <dt><Gift size={13} weight="bold" />Invite</dt>
-        <dd className="adecd-acct-invite">
-          <span className="ade-acct-fact-note">
-            {referral.hasReferrer
-              ? referral.referredState === "rewarded"
-                ? `Your invite is added, and you both got ${formatCloudHours(referral.rewardMilli, scale)} free cloud ${noun}.`
-                : referral.referredState === "refused"
-                  ? `This account has an invite, but it can't give ${noun} on this account.`
-                  : `Your invite is added. You both get ${formatCloudHours(referral.rewardMilli, scale)} free cloud ${noun} when your first chat runs on ${BRAND.CLOUD_NAME}.`
-              : "Invites can be added only in the first 30 days after an account is made, so this one can't be added here."}
-          </span>
-        </dd>
-      </div>
-    );
-  }
+  const reward = formatCloudHours(referral.rewardMilli, scale);
+  const canTake = referral.canEnterCode && !referral.hasReferrer;
+  // An invite link opened here on an account that can't take one gets a line saying why, not nothing.
+  if (!canTake && !inviteParam) return null;
   return (
     <div className="ade-acct-fact" id="account-invite" data-settings-anchor="account-invite">
       <dt><Gift size={13} weight="bold" />Invite</dt>
       <dd className="adecd-acct-invite">
         <span className="ade-acct-fact-note">
-          Were you invited? You both get {formatCloudHours(referral.rewardMilli, scale)} free cloud {noun}.
-          {referral.enterCodeUntil ? ` Add it by ${formatCloudDate(referral.enterCodeUntil)}.` : ""}
+          {canTake
+            ? `Were you invited? You both get ${reward} free cloud ${noun}.${referral.enterCodeUntil ? ` Add it by ${formatCloudDate(referral.enterCodeUntil)}.` : ""}`
+            : referral.hasReferrer
+              ? referredStateLine(referral, reward, noun)
+              : `Invites can be added only in the first ${CLOUD_REFERRAL_ENTER_DAYS} days after an account is made, so this one can't be added here.`}
         </span>
-        <InviteCodeBox key={inviteParam ?? ""} initialCode={inviteParam ?? ""} onDone={() => setDone(true)} noun={noun} scale={scale} />
+        {canTake ? <InviteCodeBox key={inviteParam ?? ""} initialCode={inviteParam ?? ""} onDone={() => setDone(true)} noun={noun} scale={scale} /> : null}
       </dd>
     </div>
   );

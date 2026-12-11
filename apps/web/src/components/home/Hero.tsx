@@ -20,7 +20,7 @@ import { LiveDemo } from "./LiveDemo";
 import { CloudMark } from "../cloud/CloudMark";
 import { CloudBank, HeroSky } from "../cloud/HeroSky";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { cloudInviteLink } from "../../../../account-directory/src/cloud/inviteCode";
+import { copyInviteLink } from "../../lib/invite";
 
 const secondaryButton =
   "inline-flex h-11 items-center gap-2 rounded-full border border-white/15 bg-white/[0.04] px-5 text-[14px] font-medium text-white/85 transition-all hover:-translate-y-px hover:border-white/35 hover:bg-white/[0.08] hover:text-white";
@@ -115,16 +115,15 @@ export function InstallBlock({
 }) {
   const { openInstall: openInstallDialog, openPhone: openPhoneDialog } = useInstallDialog();
   const copyInvite = () => {
-    if (!inviteCode) return;
-    void navigator.clipboard?.writeText(cloudInviteLink(inviteCode)).catch(() => undefined);
+    if (inviteCode) copyInviteLink(inviteCode);
   };
-  const openInstall: typeof openInstallDialog = (...args) => {
+  const openInstall = (platform: Parameters<typeof openInstallDialog>[0]) => {
     copyInvite();
-    return openInstallDialog(...args);
+    openInstallDialog(platform, { inviteCode });
   };
-  const openPhone: typeof openPhoneDialog = (...args) => {
+  const openPhone = (kind: Parameters<typeof openPhoneDialog>[0]) => {
     copyInvite();
-    return openPhoneDialog(...args);
+    openPhoneDialog(kind, { inviteCode });
   };
   const signupHref = inviteCode ? `${CLOUD_SIGNUP_HREF}&invite=${encodeURIComponent(inviteCode)}` : CLOUD_SIGNUP_HREF;
   const view = usePricingView();

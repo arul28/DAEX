@@ -60,7 +60,7 @@ struct SettingsAccountPage: View {
         CloudInviteCodeBox(syncService: syncService, rewardMilli: referral.rewardMilli, words: words, onDone: { _ in })
         .adeKitCard()
       }
-    } else if let referral, let pending = syncService.pendingInviteCode {
+    } else if let referral, let opened = syncService.openedInviteCode {
       // An invite link opened on an account that can't take one: say why, not nothing.
       ADESettingsSection("Invite", symbol: "gift", tint: .pink) {
         Text(Self.inviteUnavailableText(referral))
@@ -70,12 +70,12 @@ struct SettingsAccountPage: View {
           .adeKitCard()
       }
       .onDisappear {
-        if syncService.pendingInviteCode == pending { syncService.pendingInviteCode = nil }
+        if syncService.openedInviteCode == opened { syncService.openedInviteCode = nil }
       }
     }
   }
 
-  /// Why an opened invite link can't be added here (desktop `inviteUnavailableText`).
+  /// Why an opened invite link can't be added here (desktop `AccountInviteFact`).
   static func inviteUnavailableText(_ referral: CloudPhoneReferral) -> String {
     if referral.hasReferrer {
       switch referral.referredState {
@@ -130,6 +130,11 @@ struct SettingsAccountPage: View {
     // signed in, else through the computer; no answer, no box.
     .task(id: "\(account.phase == .signedIn):\(syncService.cloudAvailable && syncService.cloudSupported)") {
       referral = await syncService.readCloudReferral()
+    }
+    // The invite held at sign-in was just entered: the box this page offers is spent.
+    .onReceive(syncService.$signInInviteOutcome.dropFirst()) { outcome in
+      guard outcome != nil else { return }
+      Task { referral = await syncService.readCloudReferral() }
     }
     .task(id: "\(syncService.connectionState == .connected):\(syncService.focusedMachineKey ?? "-")") {
       let machineKey = syncService.focusedMachineKey
@@ -537,27 +542,7 @@ struct SettingsAccountPage: View {
   /// in that opens the same sign-in sheet. Not a second design of its own.
   private var signedOutPanel: some View {
     VStack(spacing: 0) {
-      Image("BrandMark")
-        .resizable()
-        .renderingMode(.original)
-        .interpolation(.high)
-        .aspectRatio(contentMode: .fit)
-        .frame(maxWidth: 200)
-        .frame(height: 96)
-        .frame(maxWidth: .infinity)
-        .accessibilityLabel(Brand.name)
-        .padding(.bottom, 20)
-      Text("Your agents, anywhere.")
-        .font(.title3.weight(.semibold))
-        .foregroundStyle(ADEColor.textSecondary)
-        .multilineTextAlignment(.center)
-      if syncService.pendingInviteCode != nil && account.isConfigured {
-        Label("You were invited. Sign up and your invite is added.", systemImage: "gift.fill")
-          .font(.footnote.weight(.medium))
-          .foregroundStyle(ADEColor.accent)
-          .multilineTextAlignment(.center)
-          .padding(.top, 14)
-      }
+      SignInHero(invited: syncService.pendingInviteCode != nil && account.isConfigured, compact: true)
       if account.isConfigured {
         Button("Sign in", action: onSignIn)
           .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))

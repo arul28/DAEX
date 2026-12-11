@@ -7,10 +7,13 @@ import { captureMarketingFeature } from "../../lib/marketingAnalyticsBrowser";
 import { InstallDialog } from "./InstallDialog";
 import { PhoneDialog, type PhoneKind } from "./PhoneDialog";
 
+/** The invite page's code, carried into the dialog so its install paths keep the invite. */
+export type InstallDialogOptions = { inviteCode?: string | null };
+
 type InstallDialogApi = {
-  openInstall: (platform: InstallPlatform) => void;
+  openInstall: (platform: InstallPlatform, options?: InstallDialogOptions) => void;
   /** A phone's Download button: the iPhone app or the web app, not an installer. */
-  openPhone: (kind: PhoneKind) => void;
+  openPhone: (kind: PhoneKind, options?: InstallDialogOptions) => void;
   closeInstall: () => void;
   openPlatform: InstallPlatform | null;
 };
@@ -25,9 +28,11 @@ const InstallDialogContext = createContext<InstallDialogApi | null>(null);
 export function InstallDialogProvider({ children }: { children: ReactNode }) {
   const [openPlatform, setOpenPlatform] = useState<InstallPlatform | null>(null);
   const [openPhoneKind, setOpenPhoneKind] = useState<PhoneKind | null>(null);
+  const [inviteCode, setInviteCode] = useState<string | null>(null);
 
-  const openInstall = useCallback((platform: InstallPlatform) => {
+  const openInstall = useCallback((platform: InstallPlatform, options?: InstallDialogOptions) => {
     setOpenPhoneKind(null);
+    setInviteCode(options?.inviteCode ?? null);
     setOpenPlatform(platform);
     // Captured here rather than on each trigger so the open event is identical
     // wherever it came from; triggers keep their own cta_label/position.
@@ -38,8 +43,9 @@ export function InstallDialogProvider({ children }: { children: ReactNode }) {
     );
   }, []);
 
-  const openPhone = useCallback((kind: PhoneKind) => {
+  const openPhone = useCallback((kind: PhoneKind, options?: InstallDialogOptions) => {
     setOpenPlatform(null);
+    setInviteCode(options?.inviteCode ?? null);
     setOpenPhoneKind(kind);
     captureMarketingFeature(
       kind === "ios" ? MARKETING_FEATURES.PHONE_DIALOG_IOS : MARKETING_FEATURES.PHONE_DIALOG_ANDROID,
@@ -68,10 +74,11 @@ export function InstallDialogProvider({ children }: { children: ReactNode }) {
                 <InstallDialog
                   key={openPlatform}
                   target={INSTALL_TARGETS[openPlatform]}
+                  inviteCode={inviteCode}
                   onClose={closeInstall}
                 />
               ) : openPhoneKind ? (
-                <PhoneDialog key={`phone-${openPhoneKind}`} kind={openPhoneKind} onClose={closeInstall} />
+                <PhoneDialog key={`phone-${openPhoneKind}`} kind={openPhoneKind} inviteCode={inviteCode} onClose={closeInstall} />
               ) : null}
             </AnimatePresence>,
             document.body,

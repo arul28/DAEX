@@ -97,7 +97,8 @@ struct AccountSignInView: View {
           Task {
             await account.loadMachines()
             busy = nil
-            if account.machines.isEmpty {
+            // Only a list that loaded and is empty: a failed read shows the step and its error.
+            if account.machinesState == .loaded && account.machines.isEmpty {
               onFinish()
               dismiss()
             } else {

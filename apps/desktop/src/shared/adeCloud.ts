@@ -1252,6 +1252,14 @@ export function readCloudReferralSummary(value: unknown): CloudReferralSummary |
   };
 }
 
+/** `POST /cloud/referrals/redeem`'s answer when it took the invite, or null when the answer isn't one. */
+export function readCloudInviteRedeemResult(value: unknown): CloudInviteRedeemResult | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  const referral = readCloudReferralSummary(raw.referral);
+  return raw.result === "accepted" && referral ? { result: "accepted", rewarded: raw.rewarded === true, referral } : null;
+}
+
 /** The server's reason for refusing an invite, or null when it isn't one it gives. */
 export function readCloudInviteRefusalReason(value: unknown): CloudInviteRefusalReason | null {
   return (CLOUD_INVITE_REFUSAL_REASONS as readonly unknown[]).includes(value) ? value as CloudInviteRefusalReason : null;

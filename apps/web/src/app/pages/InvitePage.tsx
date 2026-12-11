@@ -13,6 +13,7 @@ import {
   freeOfferLine,
   inviteAppLink,
   inviteRewardLine,
+  copyInviteLink,
   inviteCodeFrom,
   lookUpInvite,
   type InviteLookup,
@@ -21,7 +22,6 @@ import { MARKETING_CTA_POSITIONS, MARKETING_FEATURES } from "../../lib/marketing
 import { useDocumentTitle } from "../../lib/useDocumentTitle";
 import { usePricingView } from "../../lib/pricingView";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { cloudInviteLink } from "../../../../account-directory/src/cloud/inviteCode";
 
 /**
  * `/invite/<code>`: a DAEX account's invite to DAEX Cloud. Every download
@@ -99,7 +99,7 @@ export function InvitePage() {
                 <div className="mt-4 flex flex-wrap items-center gap-3">
                   <a
                     href={inviteAppLink(code)}
-                    onClick={() => void navigator.clipboard?.writeText(cloudInviteLink(code)).catch(() => undefined)}
+                    onClick={() => copyInviteLink(code)}
                     data-ade-analytics-feature={MARKETING_FEATURES.OPEN_INVITE_IN_ADE}
                     className="focus-ring inline-flex h-10 items-center gap-2 rounded-full bg-white px-5 text-[14px] font-medium text-black transition-colors hover:bg-white/90"
                   >

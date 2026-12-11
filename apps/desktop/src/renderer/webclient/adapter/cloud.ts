@@ -1,4 +1,4 @@
-import { cloudCatalogOf, hasCloudAccountHours, isCloudInstanceId, isGravityUrl, readCloudInviteRefusalReason, readCloudReferralSummary, type CloudInviteRedeemOutcome } from "../../../shared/adeCloud";
+import { cloudCatalogOf, hasCloudAccountHours, isCloudInstanceId, isGravityUrl, readCloudInviteRedeemResult, readCloudInviteRefusalReason, type CloudInviteRedeemOutcome } from "../../../shared/adeCloud";
 import { cloudMachineOfInstance } from "../../../shared/cloudMachineOfInstance";
 import { cloudMachineRefusal, runCloudMachineLifecycleAction } from "../../../shared/cloudMachineActions";
 import { CloudApiError, cloudSponsoredRefusalOf, type CloudApiClient } from "../../../shared/cloudApiClient";
@@ -570,14 +570,18 @@ export function createWebCloudNamespace(
     redeemInvite: async (code: string): Promise<CloudInviteRedeemOutcome> => {
       const api = webAccountCloudApi(accountClient);
       if (!api) throw new Error("Sign in to enter an invite.");
+      let answer: unknown;
       try {
-        const body = await api.redeemInvite(code);
-        return { ok: true, rewarded: body?.rewarded === true, referral: readCloudReferralSummary(body?.referral) };
+        answer = await api.redeemInvite(code);
       } catch (error) {
-        const reason = error instanceof CloudApiError && error.code === "invite_refused" ? readCloudInviteRefusalReason(error.reason ?? error.detail?.reason) : null;
-        if (!reason) throw error;
-        return { ok: false, reason, message: error instanceof Error ? error.message : "That invite didn't work." };
+        const reason = error instanceof CloudApiError && error.code === "invite_refused" ? readCloudInviteRefusalReason(error.reason) : null;
+        if (!reason || !(error instanceof CloudApiError)) throw error;
+        return { ok: false, reason, message: error.message };
       }
+      // The desktop's check (`cloudServerProvider.redeemInvite`): an answer that isn't an accept is no answer.
+      const result = readCloudInviteRedeemResult(answer);
+      if (!result) throw new Error("The account server sent an answer this app can't read.");
+      return { ok: true, rewarded: result.rewarded, referral: result.referral };
     },
     // The account server runs the code on that computer; no machine connection needed.
     sendLaunchSignInCode: async ({ instanceId, jobId, code }) => {

@@ -22,6 +22,7 @@ import { cloudLinkFromSearch, peekCloudLink, stashCloudLink, stripCloudLinkParam
 import { githubReturnFromSearch, stashGithubReturn, stripGithubReturnParams } from "./githubCloudLink";
 import { readPendingTarget, stashPendingTarget } from "./pendingTarget";
 import { holdPendingInvite } from "../../lib/pendingInvite";
+import { parseCloudInviteCode } from "../../../../../account-directory/src/cloud/inviteCode";
 import { ProgressScreen, ScreenShell } from "./ScreenShell";
 import { primaryButton } from "./shellTokens";
 
@@ -120,10 +121,11 @@ export function WebClientBoot() {
     let disposed = false;
 
     void (async () => {
-      // `?invite=<CODE>` (the website's invite page): the sign-in card's invite
-      // box shows it, and it is entered for the account after sign-in.
+      // `?invite=<CODE>` (the website's invite page). Held only for a signed-out
+      // visit (below): the sign-in card's box shows it and it is entered after
+      // sign-in. Signed in, the visit opens Settings › Account with it in the
+      // box, which asks before an invite is added.
       const inviteInUrl = new URLSearchParams(window.location.search).get("invite");
-      if (inviteInUrl) holdPendingInvite(inviteInUrl);
       const cloudLinkInUrl = cloudLinkFromSearch(window.location.search);
       if (cloudLinkInUrl) stashCloudLink(cloudLinkInUrl);
       stripCloudLinkParams();
@@ -181,7 +183,7 @@ export function WebClientBoot() {
         setPhase({
           kind: "signed-out",
           SignIn: function ComputerSignIn() {
-            return <WebSignInScreen clerk={setup} subtitle={`Sign in to finish setting up ${BRAND.NAME} on your computer.`} invite={false} />;
+            return <WebSignInScreen clerk={setup} subtitle={`Sign in to finish setting up ${BRAND.NAME} on your computer.`} />;
           },
         });
         return;
@@ -222,6 +224,7 @@ export function WebClientBoot() {
       if (disposed) return;
 
       if (!browserAccountIsSignedIn(snapshot.state)) {
+        if (inviteInUrl) holdPendingInvite(inviteInUrl);
         captureWebClientOpened(null);
         // Prune any previous account's cached catalogs and account-owned
         // environments in parallel with loading the sign-in screen, without
@@ -241,12 +244,14 @@ export function WebClientBoot() {
         setPhase({
           kind: "signed-out",
           SignIn: function SignIn() {
-            return <WebSignInScreen linkWaiting={linkWaiting} clerk={clerk} />;
+            return <WebSignInScreen linkWaiting={linkWaiting} clerk={clerk} invite />;
           },
         });
         return;
       }
 
+      const signedInInvite = parseCloudInviteCode(inviteInUrl);
+      if (signedInInvite) window.history.replaceState(null, "", `/settings?tab=account&invite=${signedInInvite}`);
       setPhase({ kind: "booting", message: "Opening your projects…" });
       const [{ WebClientRoot }, { AdeSyncClient, bindProjectHostRecoveryClient }] = await Promise.all([
         import("./WebClientRoot"),
