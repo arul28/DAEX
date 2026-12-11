@@ -3459,6 +3459,14 @@ export function createAutoUpdateService({
       });
       return true;
     }
+    // A halt blocks every install (layer or full) until a later policy or feed
+    // answer clears it; the staged files stay on disk.
+    if (outcome.kind === "halted") {
+      rolloutHalted = { reason: null };
+      resetAutoApplyTracking(true);
+      captureUpdateBlockedAnalytics("halted");
+      patchSnapshot(trackPatch());
+    }
     // A transient answer (Traffic Cop unreachable, signed out, halted) says
     // nothing about the staged layer: keep it ready and skip the full download.
     if (layerWasReady && stagedFastLayer && (outcome.kind === "unavailable" || outcome.kind === "halted")) {
