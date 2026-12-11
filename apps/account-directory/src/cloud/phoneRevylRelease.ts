@@ -22,6 +22,7 @@ import {
   revylBuildWorkspace,
   shellQuote,
   startOnRunner,
+  unclaimBuild,
   xcodebuildWithMetalSteps,
   type RevylBuildEnd,
   type RevylBuildInput,
@@ -96,9 +97,10 @@ function releaseCommand(input: RevylReleaseInput): string {
     `BN=${shellQuote(input.buildNumber)}`,
     "OUT=\"$ROOT/build/release\"",
     "mkdir -p \"$OUT\"",
-    // The app target's settings: the first block that builds an `.app` (a workspace lists its pods first).
-    `xcodebuild "$@" -scheme "$SCHEME" -configuration ${input.configuration} -sdk iphoneos -showBuildSettings > "$OUT/settings" 2>/dev/null || true`,
-    "ade_setting() { awk -v k=\"$1 = \" '/^Build settings for/ { if (w == \"app\") exit; w = \"\"; v = \"\" } { sub(/^ +/, \"\") } index($0, k) == 1 { v = substr($0, length(k) + 1) } /^WRAPPER_EXTENSION = / { w = $3 } END { if (w == \"app\") print v }' \"$OUT/settings\"; }",
+    // The scheme's settings, or Xcode's own words for why it can't read them (a wrong scheme, a package it can't resolve).
+    `if ! xcodebuild "$@" -scheme "$SCHEME" -configuration ${input.configuration} -sdk iphoneos -showBuildSettings > "$OUT/settings" 2>&1; then tail -n 30 "$OUT/settings" >&2; exit 65; fi`,
+    // The app target's: the last block that builds an `.app` (its pods and an embedded watch app build before it).
+    "ade_setting() { awk -v k=\"$1 = \" '/^Build settings for/ { if (w == \"app\") r = v; w = \"\"; v = \"\" } { sub(/^ +/, \"\") } index($0, k) == 1 { v = substr($0, length(k) + 1) } /^WRAPPER_EXTENSION = / { w = $3 } END { if (w == \"app\") r = v; print r }' \"$OUT/settings\"; }",
     "APP_ID=$(ade_setting PRODUCT_BUNDLE_IDENTIFIER)",
     "INFO=$(ade_setting INFOPLIST_FILE)",
     "case \"$INFO\" in ''|/*) ;; *) INFO=\"$(ade_setting PROJECT_DIR)/$INFO\" ;; esac",
@@ -262,7 +264,7 @@ export async function routeRevylRelease(
   if (choices instanceof Response) return choices;
   const input = (secret: string): RevylReleaseInput => ({ ...build, configuration: build.configuration ?? "Release", ...choices, secret });
   // The step's length depends on the folder and names only: checked with a secret name as long as the real one.
-  if (releaseCommand(input(releaseSecretName(crypto.randomUUID()))).length > REVYL_STEP_COMMAND_MAX) {
+  if (new TextEncoder().encode(releaseCommand(input(releaseSecretName(crypto.randomUUID())))).length > REVYL_STEP_COMMAND_MAX) {
     return fail("bad_request", "The folder, scheme or bundle id is too long for a cloud release build.", 400);
   }
   const key = await appStoreKeyOf(env, authorization);
@@ -271,7 +273,6 @@ export async function routeRevylRelease(
   if (!value) return fail("appstore_key_invalid", "The App Store Connect key on this account can't be read as one. Connect it again with daex integrations connect appstore.", 409);
   const claim = await claimBuild(env, workspace, null, now, onEnded);
   if (!claim) return buildRunning();
-  const unclaim = () => env.DB.prepare("delete from cloud_phone_builds where id = ?").bind(claim).run();
   await sweepReleaseSecrets(env, workspace);
   const secret = releaseSecretName(claim);
   const made = await workspaceJson(env, workspace, "POST", "/variables/org_launch_env", {
@@ -282,17 +283,18 @@ export async function routeRevylRelease(
     // A secret Revyl made but whose answer was lost: swept now, while this claim still holds the account's build.
     logCloud("cloud.phone_release_secret_failed", { userId, status: made.status });
     await sweepReleaseSecrets(env, workspace);
-    await unclaim();
+    await unclaimBuild(env, claim);
     return fail("phone_unavailable", "The release couldn't start right now. Try again in a moment.", 502);
   }
   await env.DB.prepare("update cloud_phone_builds set secret_ref = ? where id = ?").bind(secretId, claim).run();
-  const answer = await startOnRunner(env, workspace, claim, revylReleaseRecipe(app, input(secret)), build.sourceKey, async () => {
-    // Refused: nothing runs, so the key leaves at once. A delete that failed ends the claim instead, so the
+  const started = await startOnRunner(env, workspace, claim, revylReleaseRecipe(app, input(secret)), build.sourceKey);
+  const { answer } = started;
+  if (started.refused) {
+    // Nothing runs, so the key leaves at once with the claim. A delete that failed ends the claim instead, so the
     // account's next build retries it (`dropEndedReleaseSecrets`).
-    if (await deleteReleaseSecret(env, workspace, secretId)) return true;
-    await env.DB.prepare("update cloud_phone_builds set ended_at = ?, status = 'refused', seconds = 0 where id = ? and ended_at is null").bind(now, claim).run();
-    return false;
-  });
+    if (await deleteReleaseSecret(env, workspace, secretId)) await unclaimBuild(env, claim);
+    else await env.DB.prepare("update cloud_phone_builds set ended_at = ?, status = 'refused', seconds = 0 where id = ? and ended_at is null").bind(now, claim).run();
+  }
   logCloud("cloud.phone_revyl_release", { userId, status: answer.status, image: build.image, expo: build.expo });
   return json(answer.status < 300 ? { ...(answer.body ?? {}), build_number: choices.buildNumber } : (answer.body ?? {}), answer.status);
 }

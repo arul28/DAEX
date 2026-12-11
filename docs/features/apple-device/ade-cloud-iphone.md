@@ -521,7 +521,9 @@ daex apple launch --machine cloud   # one command on the phone
     environment (`ps -E`) and, during the archive, the `.p8`, as on any CI
     machine that signs. The secret is deleted
     in these cases: the build ends (`endBuild`); Revyl refuses the start (at
-    once); the claim lapses or is never read again (`dropEndedReleaseSecrets`
+    once; a delete that fails ends the claim as `refused`, so the next build
+    retries it); a lost answer to the secret's creation (swept before the
+    claim goes); the claim lapses or is never read again (`dropEndedReleaseSecrets`
     at the account's next build, from `cloud_phone_builds.secret_ref`). Each
     new release also sweeps any `ADE_REL_*` secret a crash left.
   - **Build number:** `--build-number`, else the UTC minute (`yymmddHHMM`), so

@@ -412,8 +412,9 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
       const text = done ? await done.text().catch(() => "") : "";
       if (done && done.status < 400 && text.includes("<CompleteMultipartUploadResult")) return null;
       if (text.includes("NoSuchUpload")) return attempt > 1 ? null : aborted("parts_gone");
-      // A 4xx is final; a 5xx, a dropped connection or a 200 that carries S3's error is tried again.
-      if (done && done.status >= 400 && done.status < 500) break;
+      // A 4xx is final (but a timeout or a throttle, as for a part); a 5xx, a dropped connection or a 200 that carries
+      // S3's error is tried again.
+      if (done && done.status >= 400 && done.status < 500 && done.status !== 408 && done.status !== 429) break;
       await sleep(attempt * 1_000);
     }
     return aborted("parts_complete");

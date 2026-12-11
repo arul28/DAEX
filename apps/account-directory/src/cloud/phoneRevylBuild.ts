@@ -393,8 +393,8 @@ function buildSecondsOf(status: Record<string, unknown> | null, startedAt: numbe
 const buildEnded = (answer: { status: number; body: Record<string, unknown> | null }): boolean =>
   answer.status === 404 || (answer.status === 200 && BUILD_ENDED.has(String(answer.body?.status ?? "").toLowerCase()));
 
-/** How a build ended (Revyl's word, `gone`), what it ran, and with a phone up or not: for the build's analytics. */
-export type RevylBuildEnd = { outcome: string; seconds: number; withPhone: boolean; release: boolean };
+/** How a build ended (Revyl's word, `gone`), what it ran, and what it was (a release, or a build with a phone up or not): for the build's analytics. */
+export type RevylBuildEnd = { outcome: string; seconds: number; route: "release" | "with_phone" | "before_phone" };
 
 /**
  * A build Revyl answers ended: its claim ends with what it ran (only that
@@ -417,7 +417,8 @@ async function endBuild(env: CloudEnv, workspace: WorkspaceRow, job: string, ans
   if (row.secret_ref && await deleteReleaseSecret(env, workspace, row.secret_ref)) {
     await env.DB.prepare("update cloud_phone_builds set secret_ref = null where id = ?").bind(row.id).run();
   }
-  return { outcome, seconds, withPhone: row.phone_id != null, release: row.secret_ref != null };
+  const route = row.secret_ref ? "release" : row.phone_id != null ? "with_phone" : "before_phone";
+  return { outcome, seconds, route };
 }
 
 /* ---- A release's build secret (`cloud_phone_builds.secret_ref`, `phoneRevylRelease.ts`) ---- */
@@ -537,10 +538,10 @@ export async function parseSourceBuild(env: CloudEnv, app: string, args: Record<
 /**
  * Starts a claimed build's recipe on Revyl's runner (`POST /apps/remote`,
  * hashed so an unchanged recipe may reuse Revyl's work). An answered start
- * names its job on the claim. A start Revyl refused runs nothing: its claim is
- * deleted, unless `refused` answers false (it ended the claim itself). A 5xx
- * or a timeout may hide a build Revyl took: the claim stays `unknown` a while,
- * so a retry can't bill a second one.
+ * names its job on the claim. `refused`: Revyl refused it, so nothing runs
+ * and the caller lets its claim go (`unclaimBuild`). A 5xx or a timeout may
+ * hide a build Revyl took: the claim stays `unknown` a while, so a retry
+ * can't bill a second one.
  */
 export async function startOnRunner(
   env: CloudEnv,
@@ -548,8 +549,7 @@ export async function startOnRunner(
   claim: string,
   recipe: Record<string, unknown>,
   sourceKey: string,
-  refused: () => Promise<boolean> = async () => true,
-): Promise<RevylAnswer> {
+): Promise<{ answer: RevylAnswer; refused: boolean }> {
   const answer = await workspaceJson(env, workspace, "POST", "/apps/remote", {
     body: { build_definition_hash: await sha256Hex(JSON.stringify(recipe)), git_branch_name: "ade", recipe, source: { key: sourceKey, type: "archive" }, timeout_seconds: REVYL_BUILD_MAX_SECONDS },
     timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
@@ -557,10 +557,13 @@ export async function startOnRunner(
   const buildJob = typeof answer.body?.build_job_id === "string" ? answer.body.build_job_id : null;
   if (answer.status < 300 && buildJob) {
     await env.DB.prepare("update cloud_phone_builds set job = ? where id = ? and ended_at is null").bind(buildJob, claim).run();
-  } else if (answer.status >= 300 && answer.status < 500 && await refused()) {
-    await env.DB.prepare("delete from cloud_phone_builds where id = ?").bind(claim).run();
   }
-  return answer;
+  return { answer, refused: answer.status >= 300 && answer.status < 500 };
+}
+
+/** A claim whose build never ran goes, so the next build may start. */
+export async function unclaimBuild(env: Pick<CloudEnv, "DB">, claim: string): Promise<void> {
+  await env.DB.prepare("delete from cloud_phone_builds where id = ?").bind(claim).run();
 }
 
 /** The account's Revyl workspace and its app, made on its first build as on its first phone. */
@@ -636,7 +639,9 @@ export async function routeRevylBuild(
   });
   const claim = await claimBuild(env, workspace, phoneId, now, onEnded);
   if (!claim) return buildRunning();
-  const answer = await startOnRunner(env, workspace, claim, recipe, build.sourceKey);
+  const started = await startOnRunner(env, workspace, claim, recipe, build.sourceKey);
+  if (started.refused) await unclaimBuild(env, claim);
+  const { answer } = started;
   logCloud("cloud.phone_revyl_build", { userId, status: answer.status, withPhone: phoneId != null, image: build.image, expo: build.expo });
   return json(answer.body ?? {}, answer.status);
 }

@@ -18,7 +18,7 @@ import { crc32, createDeflateRaw, deflateRaw } from "node:zlib";
 
 const deflateRawAsync = promisify(deflateRaw);
 /** Plain zip's limits (no zip64): its entry count, and its sizes and offsets. */
-export const ZIP_MAX_ENTRIES = 0xffff;
+const ZIP_MAX_ENTRIES = 0xffff;
 const ZIP_MAX_OFFSET = 0xffffffff;
 /** Writes go to disk in pieces this big. */
 const ZIP_WRITE_CHUNK = 1024 ** 2;
@@ -43,8 +43,6 @@ function dosTime(at: Date): [number, number] {
 type ZipEntry = { name: Buffer; flags: number; method: number; time: [number, number]; crc: number; compressed: number; size: number; mode: number; offset: number };
 
 export type ZipWriter = {
-  /** Entries added so far. */
-  readonly count: () => number;
   /** An entry whose bytes are known (a folder, a symlink's target, a small file): `deflate` compresses it, stored when that saves nothing. */
   addKnown: (name: string, mode: number, at: Date, data: Buffer, deflate: boolean) => Promise<void>;
   /** A file of any size, streamed through deflate. */
@@ -68,7 +66,12 @@ export async function createZipWriter(out: string, { maxBytes, tooLarge }: { max
     const chunk = pending.length === 1 ? pending[0]! : Buffer.concat(pending, pendingBytes);
     pending = [];
     pendingBytes = 0;
-    await handle.write(chunk);
+    // A write may take fewer bytes than asked (a full disk, a signal): the rest goes again, never dropped.
+    for (let at = 0; at < chunk.length;) {
+      const { bytesWritten } = await handle.write(chunk, at, chunk.length - at);
+      if (bytesWritten <= 0) throw new Error("Writing the zip stopped before its end.");
+      at += bytesWritten;
+    }
   };
   const write = async (bytes: Buffer): Promise<void> => {
     hash.update(bytes);
@@ -98,7 +101,6 @@ export async function createZipWriter(out: string, { maxBytes, tooLarge }: { max
     await write(Buffer.concat([head, entry.name]));
   };
   return {
-    count: () => entries.length,
     async addKnown(name, mode, at, data, deflate) {
       const packed = deflate && data.length ? await deflateRawAsync(data) : null;
       const smaller = packed && packed.length < data.length ? packed : null;

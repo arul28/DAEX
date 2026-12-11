@@ -1179,7 +1179,7 @@ async function captureBuildEnd(env: CloudEnv, userId: string, end: RevylBuildEnd
     reason: end.outcome,
     billedMinutes: Math.ceil(end.seconds / 60),
     provider: "revyl",
-    route: end.release ? "release" : end.withPhone ? "with_phone" : "before_phone",
+    route: end.route,
   }, job, now);
 }
 
