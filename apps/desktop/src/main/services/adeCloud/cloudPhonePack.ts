@@ -15,7 +15,7 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
 import { resolveTrustedWindowsTool } from "../../../../../ade-cli/src/lib/trustedWindowsTools";
-import { isPathInside } from "../shared/pathCompare";
+import { isPathInside, pathComparisonKey } from "../shared/pathCompare";
 import { isPathEscapeError, resolvePathWithinRoot } from "../shared/utils";
 import { CloudPhoneError, type CloudPhonePacked as Packed } from "./cloudPhoneDriver";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
@@ -310,6 +310,25 @@ function expoAppOf(root: string, files: ReadonlySet<string>, folder: string): st
  * `path` must be something that goes up; one inside an Expo app's `ios/`
  * builds that app. Throws a sentence that names `--path`.
  */
+/**
+ * `folder` as the listed files spell it, where this platform's paths fold
+ * case: its longest part that is a listed folder takes the listed spelling,
+ * the rest (an Expo app's `ios/`, which may not go up) stays as typed.
+ */
+function listedSpelling(files: readonly string[], folder: string): string {
+  const typed = folder.split("/");
+  for (let depth = typed.length; depth > 0; depth -= 1) {
+    const key = pathComparisonKey(typed.slice(0, depth).join("/"));
+    for (const file of files) {
+      const parts = file.split("/");
+      if (parts.length <= depth) continue;
+      const prefix = parts.slice(0, depth).join("/");
+      if (pathComparisonKey(prefix) === key) return [prefix, ...typed.slice(depth)].join("/");
+    }
+  }
+  return folder;
+}
+
 function cloudPhoneBuildFolder(files: readonly string[], requested: string | undefined, root: string): { sub: string | undefined; expo: boolean } {
   const listed = new Set(files);
   const chosen = (folder: string): { sub: string | undefined; expo: boolean } => {
@@ -319,8 +338,11 @@ function cloudPhoneBuildFolder(files: readonly string[], requested: string | und
   };
   if (requested) {
     // `ios/.`, `./ios/` and `ios` are one folder; `..` never gets here (`projectArgs`).
-    const named = path.posix.normalize(requested.replace(/\\/g, "/")).replace(/\/+$/, "");
-    if (!named || named === ".") return chosen("");
+    const typed = path.posix.normalize(requested.replace(/\\/g, "/")).replace(/\/+$/, "");
+    if (!typed || typed === ".") return chosen("");
+    // As the listed files spell it (git keeps one spelling, and the build runs on a Mac that is told that one):
+    // where paths fold case (Windows, macOS), `apps/Mobile` is the listed `apps/mobile`.
+    const named = listedSpelling(files, typed);
     // An Expo app, or its `ios/` (a workspace or project in it): that app, whether or not `ios/` goes up (generated
     // where it builds, it is kept out of git).
     const app = expoAppOf(root, listed, named);

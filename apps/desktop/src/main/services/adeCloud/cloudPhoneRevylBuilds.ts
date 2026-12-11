@@ -291,6 +291,8 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
       return { ...done(known), seconds: 0 };
     }
     const packed = await app.pack();
+    // Rebuilt since its lookup: the archive isn't the app the digest names, so it goes through a runner instead.
+    if ((await app.packedDigest()) !== digest) return skipped("changed");
     const session = await accountCall(account, "build.app_upload", { digest, file_size: packed.size });
     if (buildsOnPhone(session)) return "phone_builds";
     // The account's new apps for today are used up: said as it is, never sent through a runner instead.

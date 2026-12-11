@@ -66,7 +66,7 @@ export function revylToolchainOf(image: string): { xcode: string; sdk: string } 
 
 /** A Simulator `.app` built elsewhere, registered as a build with no runner (`routeAppUpload`). */
 const APP_ACTIONS = new Set(["build.app_version", "build.app_upload", "build.app_register"]);
-/** New apps an account uploads a UTC day (`cloud_phone_app_uploads`): each stays in Revyl's storage. One found by its contents never counts. */
+/** Different new apps an account uploads a UTC day (`cloud_phone_app_uploads`): each stays in Revyl's storage. One found by its contents never counts. */
 export const APP_UPLOADS_PER_DAY = 50;
 /**
  * A build's own steps in the account's workspace, with or without a phone up
@@ -199,9 +199,10 @@ function expoSteps(): string[] {
     'ade_install() { case "$PM" in bun) ade_run bun install --frozen-lockfile ;; pnpm) ade_run pnpm install --frozen-lockfile ;; yarn) if [ -f .yarnrc.yml ]; then ade_run corepack yarn install --immutable; else ade_run yarn install --frozen-lockfile; fi ;; npm) npm ci ;; *) npm install ;; esac; }',
     'case "$PM" in npm|npm-install) NPM_MAJOR=$(npm --version 2>/dev/null | cut -d. -f1) ;; *) NPM_MAJOR= ;; esac',
     'case "$NPM_MAJOR" in ""|[0-9]|1[01]) ;; *) if ! grep -qs \'"allowScripts"\' "$APP/package.json" "$LOCKDIR/package.json"; then echo "DAEX: npm $NPM_MAJOR runs no dependency install scripts unless package.json allows them. If a native package fails below, run npm approve-scripts <package> in the project and commit package.json."; fi ;; esac',
-    // Cached packages matching the lockfile skip the install for a lone app. A workspace's app still runs it (fast
-    // from the cache): only its root's and the app's node_modules are cached, never its other packages' links.
-    'if [ -n "$LOCK" ] && [ -d node_modules ] && [ -d "$APP/node_modules" ] && cmp -s "$LOCK" node_modules/.ade-lockfile; then if [ "$LOCKDIR" = "$APP" ]; then echo "DAEX: packages from the cache match $LOCK."; else echo "DAEX: packages from the cache match $LOCK; linking the workspace ($PM)."; case "$PM" in npm|npm-install) npm install --no-audit --no-fund ;; *) ade_install ;; esac; fi; else echo "DAEX: installing packages ($PM)."; ade_install; if [ -n "$LOCK" ] && [ -d node_modules ]; then cp "$LOCK" node_modules/.ade-lockfile; fi; fi',
+    // Cached packages matching the lockfile still run the install, fast from the cache: it runs the app's own
+    // install scripts (a postinstall that writes source the upload leaves out) and links a workspace's packages.
+    // npm's is `npm install` then: `npm ci` would delete the cached node_modules first.
+    'if [ -n "$LOCK" ] && [ -d node_modules ] && [ -d "$APP/node_modules" ] && cmp -s "$LOCK" node_modules/.ade-lockfile; then echo "DAEX: packages from the cache match $LOCK; checking them ($PM)."; case "$PM" in npm|npm-install) npm install --no-audit --no-fund ;; *) ade_install ;; esac; else echo "DAEX: installing packages ($PM)."; ade_install; if [ -n "$LOCK" ] && [ -d node_modules ]; then cp "$LOCK" node_modules/.ade-lockfile; fi; fi',
     'cd "$APP"',
     'EXPO=./node_modules/.bin/expo',
     'if [ ! -x "$EXPO" ]; then EXPO="$LOCKDIR/node_modules/.bin/expo"; fi',
@@ -546,19 +547,23 @@ const APP_DIGEST = /^[0-9a-f]{64}$/;
  * plan's Revyl limit; still held to a build's checks (`mayBuild`).
  */
 /**
- * Claims one of the account's new app uploads for today, in one write (the
- * account's earlier days go in the same batch): false once the day's
- * `APP_UPLOADS_PER_DAY` are used.
+ * Claims one of the account's new app uploads for today for this app, in one
+ * batch (the account's earlier days go in it too): false once the day's
+ * `APP_UPLOADS_PER_DAY` different apps are used. The same app again that day
+ * (a retry, another machine) is already claimed and counts once.
  */
-async function claimAppUpload(env: Pick<CloudEnv, "DB">, userId: string, now: number): Promise<boolean> {
+async function claimAppUpload(env: Pick<CloudEnv, "DB">, userId: string, digest: string, now: number): Promise<boolean> {
   const day = new Date(now).toISOString().slice(0, 10);
   const [, claimed] = await env.DB.batch([
     env.DB.prepare("delete from cloud_phone_app_uploads where user_id = ? and day < ?").bind(userId, day),
-    env.DB.prepare(`insert into cloud_phone_app_uploads (user_id, day, uploads) values (?, ?, 1)
-      on conflict (user_id, day) do update set uploads = uploads + 1 where uploads < ?`).bind(userId, day, APP_UPLOADS_PER_DAY),
+    env.DB.prepare(`insert into cloud_phone_app_uploads (user_id, day, digest)
+      select ?, ?, ? where (select count(*) from cloud_phone_app_uploads where user_id = ? and day = ?) < ?
+      on conflict (user_id, day, digest) do nothing`).bind(userId, day, digest, userId, day, APP_UPLOADS_PER_DAY),
   ]);
-  // A full day's row is left as it is: no row changed.
-  return Number(claimed?.meta?.changes ?? 0) > 0;
+  if (Number(claimed?.meta?.changes ?? 0) > 0) return true;
+  // Nothing written: this app was claimed today already (allowed), or the day is full.
+  const known = await env.DB.prepare("select 1 as known from cloud_phone_app_uploads where user_id = ? and day = ? and digest = ?").bind(userId, day, digest).first<{ known: number }>();
+  return known != null;
 }
 
 async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: string, action: string, args: Record<string, unknown>, now: number): Promise<Response> {
@@ -581,7 +586,7 @@ async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: strin
   if (action === "build.app_upload") {
     const size = Number(args.file_size);
     if (!Number.isInteger(size) || size <= 0 || size > 2 * 1024 ** 3) return fail("bad_request", "file_size is the archive's size in bytes, up to 2 GB.", 400);
-    if (!(await claimAppUpload(env, workspace.user_id, now))) {
+    if (!(await claimAppUpload(env, workspace.user_id, digest, now))) {
       logCloud("cloud.phone_revyl_app_upload_limited", { userId: workspace.user_id });
       return fail("app_upload_limit", `This account has sent ${APP_UPLOADS_PER_DAY} new apps to the cloud iPhone today, its daily limit. An app sent before still installs at once; a new one can go up tomorrow (UTC).`, 429);
     }

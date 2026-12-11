@@ -148,9 +148,11 @@ export type CloudPhoneRunInput = {
 /**
  * A Simulator `.app` built elsewhere, to install: packed (`pack`) and named by
  * its contents (`digest`, `appDigest`; null when it can't be read) only when a
- * driver asks, each at most once.
+ * driver asks, each at most once. `packedDigest`: its contents read again
+ * right after packing, so an app rebuilt between the lookup and the pack is
+ * never registered under the digest it was looked up by.
  */
-export type CloudPhoneApp = { pack: () => Promise<CloudPhonePacked>; digest: () => Promise<string | null> };
+export type CloudPhoneApp = { pack: () => Promise<CloudPhonePacked>; digest: () => Promise<string | null>; packedDigest: () => Promise<string | null> };
 
 /** A build on build runners for the account, with no phone (`buildOnRunner`). `job` names it for its log. */
 export type CloudPhoneBuilt =

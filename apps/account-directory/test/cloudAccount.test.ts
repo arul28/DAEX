@@ -8302,23 +8302,25 @@ describe("ADE Cloud iPhone", () => {
     expect(harness.rows("select phone_id from cloud_phones where user_id = ?", OWNER)).toEqual([]);
   });
 
-  it("new apps sent with no runner are capped per account and UTC day; an app looked up by its contents never counts", async () => {
+  it("new apps sent with no runner are capped per account and UTC day; the same app counts once and a lookup never counts", async () => {
     seedPhoneTester("revyl", "on");
     const calls = revylBuildNetwork({ start: 200, job: "running" });
-    const digest = "a".repeat(64);
-    const upload = () => buildCall("build.app_upload", { digest, file_size: 1000 });
-    for (let sent = 0; sent < APP_UPLOADS_PER_DAY; sent += 1) expect((await upload()).status).toBe(200);
-    const refused = await upload();
+    const digestOf = (n: number) => n.toString(16).padStart(64, "0");
+    const upload = (n: number) => buildCall("build.app_upload", { digest: digestOf(n), file_size: 1000 });
+    for (let n = 0; n < APP_UPLOADS_PER_DAY; n += 1) expect((await upload(n)).status).toBe(200);
+    // The same app again (a retry, another machine) is already counted.
+    expect((await upload(0)).status).toBe(200);
+    const refused = await upload(APP_UPLOADS_PER_DAY);
     expect(refused.status).toBe(429);
     expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("app_upload_limit");
-    expect(calls.filter((call) => call.endsWith("/builds/upload-session"))).toHaveLength(APP_UPLOADS_PER_DAY);
+    expect(calls.filter((call) => call.endsWith("/builds/upload-session"))).toHaveLength(APP_UPLOADS_PER_DAY + 1);
     // A repeat install's lookup is never refused and writes no count.
-    expect((await buildCall("build.app_version", { digest })).status).toBe(200);
-    expect(harness.rows("select uploads from cloud_phone_app_uploads where user_id = ?", OWNER)).toEqual([{ uploads: APP_UPLOADS_PER_DAY }]);
-    // The next UTC day has its own, and the spent day's row goes.
+    expect((await buildCall("build.app_version", { digest: digestOf(APP_UPLOADS_PER_DAY + 1) })).status).toBe(200);
+    expect(harness.row("select count(*) as n from cloud_phone_app_uploads where user_id = ?", OWNER)).toEqual({ n: APP_UPLOADS_PER_DAY });
+    // The next UTC day has its own, and the spent day's rows go.
     clock += 24 * 60 * 60_000;
-    expect((await upload()).status).toBe(200);
-    expect(harness.rows("select uploads from cloud_phone_app_uploads where user_id = ?", OWNER)).toEqual([{ uploads: 1 }]);
+    expect((await upload(APP_UPLOADS_PER_DAY)).status).toBe(200);
+    expect(harness.row("select count(*) as n from cloud_phone_app_uploads where user_id = ?", OWNER)).toEqual({ n: 1 });
   });
 
   it("one build at a time per account, freed by its end, and its runner time counts in the plan's Revyl limit", async () => {

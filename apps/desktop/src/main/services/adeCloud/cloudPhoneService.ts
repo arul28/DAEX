@@ -1467,13 +1467,16 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const plistId = bundleIdOfApp(appPath);
       // Its contents name it, so an app installed before (Expo Go of one SDK) goes up no more. Read and packed only
       // when a driver asks, each once.
-      const archive: { packed?: Promise<CloudPhonePacked>; digest?: Promise<string | null> } = {};
+      const archive: { packed?: Promise<CloudPhonePacked>; digest?: Promise<string | null>; packedDigest?: Promise<string | null> } = {};
+      const readDigest = (): Promise<string | null> => appDigest(appPath).catch((error: unknown) => {
+        deps.logger?.warn?.("cloud_phone.app_digest_failed", { error: error instanceof Error ? error.message : String(error) });
+        return null;
+      });
+      const pack = (): Promise<CloudPhonePacked> => (archive.packed ??= packApp(appPath));
       const app: CloudPhoneApp = {
-        pack: () => (archive.packed ??= packApp(appPath)),
-        digest: () => (archive.digest ??= appDigest(appPath).catch((error: unknown) => {
-          deps.logger?.warn?.("cloud_phone.app_digest_failed", { error: error instanceof Error ? error.message : String(error) });
-          return null;
-        })),
+        pack,
+        digest: () => (archive.digest ??= readDigest()),
+        packedDigest: () => (archive.packedDigest ??= pack().then(readDigest)),
       };
       const chatSessionId = cloudPhoneCallerChat(args);
       try {
@@ -1482,6 +1485,9 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         const first = await buildBeforePhone({ builds: [], startPhone: { chatSessionId, needs: [] } }, (driver, account, nearlyDone, awake) => driver.buildApp(account, app, nearlyDone, awake));
         if (first && !first.built.ok) return { ...failedBuildAnswer(first.built, first.spent), bundleId: plistId };
         const built = first?.built.ok ? first.built : null;
+        // With no build made before the phone, the phone takes the archive itself: packed now, so a pack that fails
+        // (too large, unreadable) starts no phone.
+        if (!built) await pack();
         return await withPhone(chatSessionId, async (phone, driver) => {
           const installed = built && driver.installBuilt
             ? await driver.installBuilt(phone, { version: built.version, seconds: built.seconds }, { launch: false, prebuilt: true })

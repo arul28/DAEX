@@ -356,9 +356,10 @@ credits when that switch is on. Out of credits with extra off, a start answers
   (hashed by `ios/Podfile.lock`, which a generated `ios/` gets from `pod
   install`: Revyl restores the newest archive and saves under the file's end
   contents). Installed packages keep a copy of their lockfile
-  (`node_modules/.ade-lockfile`), so a cache that matches skips the install
-  for a lone app; a workspace's app still runs it (fast from the cache) to
-  link the workspace's other packages. Cached Pods skip `pod install` only
+  (`node_modules/.ade-lockfile`); a cache that matches still runs the install
+  (fast from the cache, `npm install` rather than `npm ci`, which would delete
+  it) so the app's own install scripts run and a workspace's other packages
+  are linked. Cached Pods skip `pod install` only
   where its workspace is there too.
   Revyl scopes cache keys to its organization, so every key carries the
   project's `cache_key`.
@@ -500,10 +501,12 @@ daex apple launch --machine cloud   # one command on the phone
   of one SDK) then installs from any of the account's machines with nothing
   packed or uploaded; a new one goes up once. Before, a runner only handed the
   app back: 170 s for Expo Go's 442 MB. Any step that fails (an older server,
-  a refused upload) falls back to that runner, except the daily cap: an
-  account uploads at most 50 new apps a UTC day (`APP_UPLOADS_PER_DAY`,
-  `cloud_phone_app_uploads`, one claim in the same D1 batch that drops its
-  earlier days). Past it the install is refused (429 `app_upload_limit`) and
+  a refused upload, an app rebuilt between its lookup and its pack) falls
+  back to that runner, except the daily cap: an account uploads at most 50
+  different new apps a UTC day (`APP_UPLOADS_PER_DAY`,
+  `cloud_phone_app_uploads`, a row per app digest claimed in the same D1
+  batch that drops its earlier days; the same app again that day counts
+  once). Past it the install is refused (429 `app_upload_limit`) and
   never sent through a runner instead. A lookup of an app sent before adds
   no D1 work at all. Registered apps are kept, not deleted after install, so
   a hot app (Expo Go of one SDK) stays a one-call install.
