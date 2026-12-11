@@ -3073,11 +3073,14 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
 
       // Navigating to a fresh page resets counters and flood suppression.
       await service.navigate({ url: "http://localhost:5173/clean" });
-      wc.emit("console-message", {}, 3, "Fresh page error", 1, "http://localhost:5173/clean.js");
+      // High-volume debug/info chatter must NOT suppress genuine console errors.
+      for (let i = 0; i < 100; i += 1) {
+        wc.emit("console-message", {}, 1, `Noisy info #${i}`, i + 1, "http://localhost:5173/clean.js");
+      }
+      wc.emit("console-message", {}, 3, "Critical error after chatter", 99, "http://localhost:5173/clean.js");
       vi.advanceTimersByTime(300);
       const afterReset = await observeOnce();
-      expect(afterReset.diagnostics?.console.some((entry) => entry.message === "Fresh page error")).toBe(true);
-      expect(afterReset.diagnostics?.console.some((entry) => entry.message.includes("Suppressed"))).toBe(false);
+      expect(afterReset.diagnostics?.console.some((entry) => entry.message === "Critical error after chatter")).toBe(true);
 
       // Disposing while a diagnostics timer is pending emits nothing afterward.
       collector.events.length = 0;
@@ -3169,15 +3172,24 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
       expect(wcB.debugger.listenerCount("detach")).toBe(0);
       expect((await service.getNetworkLog({ tabId: tabB.targetTabId })).enabled).toBe(false);
 
-      // 2. Inspecting Tab A must NOT leak a temporary debugger borrow attached on Tab B.
+      // 2. Inspecting Tab A must NOT leak a temporary debugger borrow attached on Tab B,
+      //    and stopping inspect while a debugger hold (e.g. networkLogging) is active on Tab A
+      //    must keep the debugger attached for that hold.
       await service.startInspect({ tabId: tabA.targetTabId });
       expect(wcA.debugger.isAttached()).toBe(true);
       await service.selectPoint({ tabId: tabB.targetTabId, x: 10, y: 10, includeScreenshot: false });
       expect(wcB.debugger.isAttached()).toBe(false);
+      await service.setNetworkLogging({ tabId: tabA.targetTabId, enabled: true });
       await service.stopInspect();
+      expect(wcA.debugger.isAttached()).toBe(true);
+      expect((await service.getNetworkLog({ tabId: tabA.targetTabId })).enabled).toBe(true);
+      await service.setNetworkLogging({ tabId: tabA.targetTabId, enabled: false });
+      expect(wcA.debugger.isAttached()).toBe(false);
 
       // 3. Unresponsive event on a background tab detaches an idle debugger,
-      //    enforces background throttling, and throttles warning logs.
+      //    enforces background throttling, throttles warning logs, and restores
+      //    throttling policy on recovery (`responsive`).
+      service.claim({ tabId: tabB.targetTabId, laneId: "lane-agent", chatSessionId: "chat-agent" });
       wcB.debugger.attach();
       expect(wcB.debugger.isAttached()).toBe(true);
       wcB.emit("unresponsive");
@@ -3185,6 +3197,8 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
       expect(wcB.debugger.isAttached()).toBe(false);
       expect(wcB.backgroundThrottlingCalls.at(-1)).toBe(true);
       expect(warnCalls.filter((w) => w.event === "built_in_browser.tab_unresponsive")).toHaveLength(1);
+      wcB.emit("responsive");
+      expect(wcB.backgroundThrottlingCalls.at(-1)).toBe(false);
     } finally {
       service.dispose();
       vi.useRealTimers();

@@ -692,6 +692,7 @@ export type BrowserTabState = {
   consoleDiagnostics: BoundedRingBuffer<BuiltInBrowserDiagnostics["console"][number]>;
   networkDiagnostics: BoundedRingBuffer<BuiltInBrowserDiagnostics["network"][number]>;
   consoleFloodGate: DiagnosticFloodGate;
+  consoleErrorFloodGate: DiagnosticFloodGate;
   networkFloodGate: DiagnosticFloodGate;
   cdpNetworkFloodGate: DiagnosticFloodGate;
   unresponsive: boolean;
@@ -3593,6 +3594,10 @@ function createBuiltInBrowserWindowService(args: {
     const asleep = tab.sleeping;
     if (!asleep || tab.webContents.isDestroyed()) return null;
     tab.sleeping = null;
+    // Keep the remembered URL until `did-navigate` commits it so an early
+    // `emitStatus()` (or a load that pauses on HTTP auth / fails) never
+    // persists `about:blank` or an empty URL over the tab's saved address.
+    tab.pendingRestoreUrl = asleep.url;
     const wc = tab.webContents;
     logger()?.info("built_in_browser.tab_woke", { tabId: tab.id });
     const history = (wc as unknown as {
@@ -3981,6 +3986,7 @@ function createBuiltInBrowserWindowService(args: {
   /** A navigation is a fresh page, so its predecessor's errors stop counting. */
   const resetTabDiagnosticCounts = (tab: BrowserTabState): void => {
     tab.consoleFloodGate.reset();
+    tab.consoleErrorFloodGate.reset();
     tab.networkFloodGate.reset();
     tab.cdpNetworkFloodGate.reset();
     tab.unresponsive = false;
@@ -4002,14 +4008,17 @@ function createBuiltInBrowserWindowService(args: {
   ): void => {
     const normalizedLevel = normalizeConsoleLevel(level);
     const nowMs = Date.now();
-    const admission = tab.consoleFloodGate.admit(nowMs);
+    // Errors get their own independent flood gate so high-volume debug/info
+    // chatter never suppresses genuine console error diagnostics.
+    const gate = normalizedLevel === "error" ? tab.consoleErrorFloodGate : tab.consoleFloodGate;
+    const admission = gate.admit(nowMs);
     if (!admission.allowed) {
       if (normalizedLevel === "error") {
         tab.consoleErrorCount += 1;
         emitTabDiagnostics(tab);
       }
       if (admission.shouldLog) {
-        logDiagnosticFloodSuppressed(tab, "console", tab.consoleFloodGate.limit, admission.suppressedTotal);
+        logDiagnosticFloodSuppressed(tab, "console", gate.limit, tab.consoleFloodGate.suppressedCount + tab.consoleErrorFloodGate.suppressedCount);
       }
       return;
     }
@@ -4076,7 +4085,11 @@ function createBuiltInBrowserWindowService(args: {
   };
 
   const snapshotDiagnostics = (tab: BrowserTabState): BuiltInBrowserDiagnostics => {
-    const suppressedConsole = tab.consoleFloodGate.suppressedCount;
+    const suppressedConsole = tab.consoleFloodGate.suppressedCount + tab.consoleErrorFloodGate.suppressedCount;
+    const consoleSuppressedAtMs = Math.max(
+      tab.consoleFloodGate.suppressedAtMs ?? 0,
+      tab.consoleErrorFloodGate.suppressedAtMs ?? 0,
+    ) || Date.now();
     const consoleEntries = suppressedConsole > 0
       ? [
           ...tab.consoleDiagnostics.toArray(Math.max(0, MAX_BROWSER_CONSOLE_DIAGNOSTICS - 1)),
@@ -4086,7 +4099,7 @@ function createBuiltInBrowserWindowService(args: {
             sourceId: null,
             line: null,
             column: null,
-            timestamp: new Date(tab.consoleFloodGate.suppressedAtMs ?? Date.now()).toISOString(),
+            timestamp: new Date(consoleSuppressedAtMs).toISOString(),
           },
         ]
       : tab.consoleDiagnostics.toArray(MAX_BROWSER_CONSOLE_DIAGNOSTICS);
@@ -4862,6 +4875,7 @@ function createBuiltInBrowserWindowService(args: {
       const tab = tabForWebContents(wc);
       if (!tab) return;
       tab.unresponsive = false;
+      refreshDetachedTabThrottling(tab);
     });
     wc.on("render-process-gone", (_event, details) => {
       const tab = tabForWebContents(wc);
@@ -4976,6 +4990,7 @@ function createBuiltInBrowserWindowService(args: {
       consoleDiagnostics: new BoundedRingBuffer(MAX_BROWSER_CONSOLE_DIAGNOSTICS),
       networkDiagnostics: new BoundedRingBuffer(MAX_BROWSER_NETWORK_DIAGNOSTICS),
       consoleFloodGate: new DiagnosticFloodGate({ maxPerWindow: CONSOLE_DIAGNOSTIC_FLOOD_MAX_PER_WINDOW }),
+      consoleErrorFloodGate: new DiagnosticFloodGate({ maxPerWindow: CONSOLE_DIAGNOSTIC_FLOOD_MAX_PER_WINDOW }),
       networkFloodGate: new DiagnosticFloodGate({ maxPerWindow: NETWORK_DIAGNOSTIC_FLOOD_MAX_PER_WINDOW }),
       cdpNetworkFloodGate: new DiagnosticFloodGate({ maxPerWindow: CDP_NETWORK_FLOOD_MAX_PER_WINDOW }),
       unresponsive: false,
@@ -7721,10 +7736,16 @@ function createBuiltInBrowserWindowService(args: {
       await sendDebuggerCommand(wc, "Runtime.removeBinding", { name: INSPECT_BINDING_NAME }).catch(() => {});
       await frameInspector.stop(wc);
       if (ownsInspectDebugger) {
-        try {
-          if (wc.debugger.isAttached()) wc.debugger.detach();
-        } catch {
-          // ignore debugger detach races
+        const held = (tabForWebContents(wc)?.debuggerHolds.size ?? 0) > 0;
+        const borrow = temporaryDebuggerBorrows.get(wc);
+        if (borrow && !held) {
+          borrow.attachedHere = true;
+        } else if (!held) {
+          try {
+            if (!wc.isDestroyed() && wc.debugger.isAttached()) wc.debugger.detach();
+          } catch {
+            // ignore debugger detach races
+          }
         }
       }
     }
@@ -8738,6 +8759,8 @@ function createBuiltInBrowserWindowService(args: {
     detachDebuggerListeners(wc);
     if (!debuggerAttachedForInspect) return;
     debuggerAttachedForInspect = false;
+    const held = (tabForWebContents(wc)?.debuggerHolds.size ?? 0) > 0;
+    if (held) return;
     const borrow = temporaryDebuggerBorrows.get(wc);
     if (borrow) {
       borrow.attachedHere = true;

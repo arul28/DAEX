@@ -858,23 +858,25 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       return;
     }
     const nowMs = Date.now();
-    const admission = tab.cdpNetworkFloodGate.admit(nowMs);
-    if (!admission.allowed) {
-      if (isTerminalEvent) tab.networkLogPending.delete(requestId);
-      if (method === "Network.requestWillBeSent") tab.networkLog.recordDropped(1);
-      if (admission.shouldLog) {
-        logger()?.warn("built_in_browser.diagnostic_flood_suppressed", {
-          tabId: tab.id,
-          channel: "cdp_network",
-          windowLimit: tab.cdpNetworkFloodGate.limit,
-          windowMs: DIAGNOSTIC_FLOOD_WINDOW_MS,
-          suppressedTotal: admission.suppressedTotal,
-          urlOrigin: tab.webContents.isDestroyed() ? null : urlForBrowserLog(tab.webContents.getURL()),
-        });
-      }
-      return;
-    }
     if (method === "Network.requestWillBeSent") {
+      // Rate-limit per request (not per lifecycle event) so a normal asset-heavy
+      // page load keeps every admitted request's response + finish events intact,
+      // while a request storm is dropped O(1) at request start.
+      const admission = tab.cdpNetworkFloodGate.admit(nowMs);
+      if (!admission.allowed) {
+        tab.networkLog.recordDropped(1);
+        if (admission.shouldLog) {
+          logger()?.warn("built_in_browser.diagnostic_flood_suppressed", {
+            tabId: tab.id,
+            channel: "cdp_network",
+            windowLimit: tab.cdpNetworkFloodGate.limit,
+            windowMs: DIAGNOSTIC_FLOOD_WINDOW_MS,
+            suppressedTotal: admission.suppressedTotal,
+            urlOrigin: tab.webContents.isDestroyed() ? null : urlForBrowserLog(tab.webContents.getURL()),
+          });
+        }
+        return;
+      }
       const request = isRecord(params.request) ? params.request : {};
       const entry: BuiltInBrowserNetworkLogEntry = {
         id: requestId,
@@ -907,6 +909,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       tab.networkLog.upsert(entry);
       return;
     }
+    // Follow-up events for dropped requests miss both O(1) maps and return with zero allocations.
     const existing = tab.networkLogPending.get(requestId) ?? tab.networkLog.find(requestId);
     if (!existing) return;
     if (method === "Network.responseReceived") {
