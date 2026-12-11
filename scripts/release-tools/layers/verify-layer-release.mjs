@@ -191,6 +191,11 @@ export function verifyPackagedLayers(dir, resourcesDir, { root = repoRoot } = {}
     else if (!fs.readFileSync(packagedPath).equals(bytes)) problems.push(`Resources/${brainPackagedPath(relPath)} differs from the brain layer`);
     checked += 1;
   }
+  // A brain under plain Node cannot read inside app.asar; it reads the
+  // unpacked copy (layerRuntimeConfig.ts candidates).
+  if (!fs.existsSync(path.join(resourcesDir, "app.asar.unpacked", "dist", "shell-compat.json"))) {
+    problems.push("app.asar.unpacked/dist/shell-compat.json is missing (asarUnpack)");
+  }
   // The shell's own stamp must describe the shell the signed release names.
   const stamped = asar.readFile("dist/shell-compat.json");
   if (!stamped) {

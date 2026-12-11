@@ -23,6 +23,7 @@ import {
   zstdUnarchive,
 } from "./layer-lib.mjs";
 import { verifyLayerAssets } from "./verify-layer-release.mjs";
+import { buildLayerOffer } from "../rollout-rings.mjs";
 
 const desktopRequire = createRequire(path.join(repoRoot, "apps", "desktop", "package.json"));
 
@@ -36,11 +37,11 @@ function write(root, relPath, contents) {
   fs.writeFileSync(file, contents);
 }
 
-/** The real layerVerifier.ts, bundled for Node exactly as the shell compiles it. */
-async function loadRealVerifier(scratch) {
-  const outfile = path.join(scratch, "layerVerifier.cjs");
+/** A real shell layers module (layerVerifier.ts, layerApplier.ts), bundled for Node as the shell compiles it. */
+async function loadShellModule(scratch, name = "layerVerifier") {
+  const outfile = path.join(scratch, `${name}.cjs`);
   await desktopRequire("esbuild").build({
-    entryPoints: [path.join(repoRoot, "apps/desktop/src/main/services/shared/layers/layerVerifier.ts")],
+    entryPoints: [path.join(repoRoot, `apps/desktop/src/main/services/shared/layers/${name}.ts`)],
     bundle: true,
     platform: "node",
     format: "cjs",
@@ -103,7 +104,7 @@ test("signed desktop code + media and the brain pass the shipped verifier; patch
   const keys = keyPair();
   const root = path.join(scratch, "repo");
   const previous = path.join(scratch, "previous");
-  const verifier = await loadRealVerifier(scratch);
+  const verifier = await loadShellModule(scratch);
 
   // Release 1, then release 2 with only renderer code changed.
   makeFixture(root, { version: "1.2.145-beta.1", active: keys.spki });
@@ -174,6 +175,41 @@ test("signed desktop code + media and the brain pass the shipped verifier; patch
   assert.equal(sha256Hex(baseTar), patch.fromTarSha256);
   const rebuilt = zstdApplyPatch(baseTar, fs.readFileSync(path.join(outDir, name(patch.url))), patch.windowLog);
   assert.equal(sha256Hex(rebuilt), release.desktop.tarSha256);
+
+  // The shipped applier stages it end to end from the Traffic Cop offer the
+  // owner CLI builds: offer, signed index, gates, download, media, verify.
+  const applier = await loadShellModule(scratch, "layerApplier");
+  const serve = async (url) => {
+    const file = path.join(outDir, decodeURIComponent(new URL(url).pathname.split("/").pop()));
+    return fs.existsSync(file) ? new Response(fs.readFileSync(file)) : new Response("missing", { status: 404 });
+  };
+  const offer = await buildLayerOffer(
+    "arul28/DAEX",
+    "1.2.145-beta.2",
+    async (_repo, _tag, fileName) => fs.readFileSync(path.join(outDir, fileName), "utf8"),
+    { activeKeyId: "active-test", active: keys.spki, nextKeyId: "next-test", next: keys.spki },
+  );
+  const builtinCompat = { ...SHELL_COMPAT, shellVersion: "1.2.145-beta.1" };
+  const staged = await applier.stageLayerOffer({
+    offer: applier.parseLayerOffer(offer),
+    layersRootDir: path.join(scratch, "client-layers"),
+    keySet,
+    runtimeEnv: { ...runtimeEnv, bakedFloor: 0, requireShellCompatHashes: true },
+    builtinCompat,
+    effectiveVersion: "1.2.145-beta.1",
+    platform: "darwin",
+    fetchImpl: serve,
+  });
+  assert.equal(staged.ok, true, staged.ok ? "" : `${staged.stage}/${staged.reason}: ${staged.detail}`);
+  assert.equal(staged.staged.kind, "renderer_only");
+  assert.equal(staged.staged.desktopLayerId, release.desktop.id);
+  assert.equal(staged.staged.brainLayerId, null, "renderer_only carries no brain component");
+  const otherShell = await applier.stageLayerOffer({
+    offer: applier.parseLayerOffer(offer), layersRootDir: path.join(scratch, "client-other"), keySet,
+    runtimeEnv: { ...runtimeEnv, bakedFloor: 0 }, builtinCompat: { ...builtinCompat, schemaFingerprint: "e".repeat(64) },
+    effectiveVersion: "1.2.145-beta.1", platform: "darwin", fetchImpl: serve,
+  });
+  assert.equal(otherShell.ok, false, "a different database schema never applies as a layer");
 
   // seq follows the version, so a stable published after a later beta is
   // valid; a published release that breaks the rule, or does not verify,

@@ -278,6 +278,7 @@
     ],
     "asarUnpack": [
       "dist/main/packagedRuntimeSmoke.cjs",
+      "dist/shell-compat.json",
       "node_modules/node-pty/**/*",
       "node_modules/@anthropic-ai/claude-agent-sdk/**",
       "node_modules/@openai/codex/**",

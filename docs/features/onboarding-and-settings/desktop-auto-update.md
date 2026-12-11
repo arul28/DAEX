@@ -469,7 +469,8 @@ work; this section is the wire contract it reads.
   PAX `path` record for long paths; archives and patches are zstd from
   `node:zlib` (no external binary). A patch is the new tar compressed with the
   base tar as a raw-content dictionary; decode it with
-  `ZSTD_d_windowLogMax = patches[].windowLog`. Signatures are detached Ed25519
+  `ZSTD_d_windowLogMax` of at least `patches[].windowLog` (at most 30; the
+  applier allows 31). Signatures are detached Ed25519
   over the raw bytes, base64 text, by the key `keyId` names
   (`DAEX_LAYER_SIGNING_PRIVATE_KEY_ACTIVE`; CI refuses a key whose public half
   is not the baked `active` key). `id` is `<seq>-<first 12 hex of the content
@@ -482,8 +483,23 @@ work; this section is the wire contract it reads.
   published first.
   `minShellVersion` is the oldest earlier release whose shell has identical
   `shellCompat`, else the release itself.
-- **`kind`**: `renderer_only`, `brain_only` or `desktop_and_brain`, against the
-  newest earlier layer release (`desktop_and_brain` when there is none).
+- **`kind`**: `renderer_only` only when no earlier release with this exact
+  shell (the releases a client can run) differs in desktop main/preload or
+  brain code (`desktop.mainSha256`, `brain.brainSha256`); else
+  `desktop_and_brain`. CI never emits `brain_only`: every release carries a
+  media record, and the applier refuses media without a desktop component.
+- **One index, two views**: `layer-release.json` carries the contract records
+  above (`desktop`, `brain`, `media` with `archiveUrl`, `archiveSha256`,
+  `archiveBytes`, `tarBytes`, `manifestSha256`, `patches[].windowLog`) and the
+  applier's view of the same bytes from the wire contract above (`appId`,
+  `platform: "darwin"`, `components` with only the components `kind` names,
+  media `url`, `sha256`, `size`, `tarSize`). `verify-layer-release.mjs`
+  refuses an index whose two views differ, and
+  `build-signed-layers.test.mjs` stages a CI-built release with the shipped
+  `stageLayerOffer`.
+- **`shell-compat.json` copies**: `asarUnpack` puts `dist/shell-compat.json`
+  in `app.asar.unpacked/dist/` too, for a Brain under plain Node; the packaged
+  check requires both.
 - **Signing**: a real release fails without the key. A `windows_proof` or
   preview run without it packs unsigned layers, and `release-publish.yml`
   publishes none. `release-publish.yml` checks the signature and every
@@ -497,7 +513,12 @@ work; this section is the wire contract it reads.
   when the signed-in account's own non-default ring pin answered. `default`,
   a fallback to `default`, signed-out callers and the GitHub fallback always
   get `null`; a halt, a revocation of the pin, or a revocation of the offered
-  layer version suppresses it at once. The electron-updater feed
+  layer version suppresses it at once. When the request names what the
+  machine runs (`currentVersion`, `layerId`), a halt answers `503` with
+  `x-daex-update-halted` and a revocation of `currentVersion` answers `410`
+  with `x-daex-update-revoked` and that `version` and `layerId`. The offer
+  envelope also keeps the optional `layerId` and `downloadBytes` hints the
+  owner CLI fills. The electron-updater feed
   (`/updates/feed/:track/latest-mac.yml`) never changes. Re-pinning or
   promoting a ring clears the offer, so it never travels to the next ring.
   Clients always verify the signature and `shellCompat` themselves.

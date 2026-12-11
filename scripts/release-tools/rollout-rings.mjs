@@ -260,14 +260,14 @@ async function buildGithubPlatforms(rawRepo, version) {
  * layer-release.json + .sig and refuses one whose signature does not check
  * against the baked public keys (clients would refuse it anyway).
  */
-export async function buildLayerOffer(rawRepo, version, fetchText = fetchGithubAssetText) {
+export async function buildLayerOffer(rawRepo, version, fetchText = fetchGithubAssetText, keys = readBakedSigningKeys()) {
   const repo = validateGithubRepo(rawRepo);
   const tag = `v${String(version).trim().replace(/^v/i, "")}`;
   const releaseText = await fetchText(repo, tag, "layer-release.json");
   const signature = await fetchText(repo, tag, "layer-release.json.sig");
   if (!releaseText || !signature) throw new Error(`GitHub tag ${tag} in ${repo} has no signed layer-release.json.`);
   const release = JSON.parse(releaseText);
-  const publicKey = publicKeyForKeyId(readBakedSigningKeys(), release.keyId);
+  const publicKey = publicKeyForKeyId(keys, release.keyId);
   if (!publicKey || !verifySignature(Buffer.from(releaseText, "utf8"), signature, publicKey)) {
     throw new Error(`layer-release.json of ${tag} does not verify against the baked signing keys.`);
   }

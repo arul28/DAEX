@@ -558,10 +558,21 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     // A halt or a revocation of the layer version suppresses the offer at once.
     await h.admin("POST", "/updates/admin/halt", { track: "beta", ringName: "founder", reason: "layer crash" });
     expect((await managed(FOUNDER)).layerOffer).toBeNull();
+    // The fast-layer client, which sends what it runs, reads a halt as 503.
+    const layerClient = (query: string) => h.authed(FOUNDER, "GET", `/updates/manifest?track=beta&platform=darwin&${query}`);
+    const halted = await layerClient("currentVersion=1.2.145-beta.1&layerId=1002145001-abc");
+    expect(halted.status).toBe(503);
+    expect(halted.headers.get("x-daex-update-halted")).toBe("1");
     expect((await policy(FOUNDER)).effectiveTargets.beta.layerOffer).toBeNull();
     await h.admin("POST", "/updates/admin/resume", { track: "beta", ringName: "founder" });
     await h.admin("POST", "/updates/admin/revoke", { version: "1.2.145-beta.1", reason: "bad layer" });
     expect((await managed(FOUNDER)).layerOffer).toBeNull();
+    // A client running the revoked version gets 410 naming its layer, so it reverts.
+    const revoked = await layerClient("currentVersion=1.2.145-beta.1&layerId=1002145001-abc");
+    expect(revoked.status).toBe(410);
+    expect(revoked.headers.get("x-daex-update-revoked")).toBe("1");
+    expect(await revoked.json()).toMatchObject({ version: "1.2.145-beta.1", layerId: "1002145001-abc", reason: "bad layer" });
+    expect((await layerClient("currentVersion=1.2.144-beta.5")).status).toBe(200);
     expect((await policy(FOUNDER)).effectiveTargets.beta.layerOffer).toBeNull();
     await h.admin("POST", "/updates/admin/unrevoke", { version: "1.2.145-beta.1" });
 
