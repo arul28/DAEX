@@ -817,6 +817,45 @@ describe("createAgentChatService", () => {
             && /no fallback model is left\. Stopped at the limit\./.test(event.event.message))).toBe(true);
         });
 
+        // A chat that reports back never runs an ADE Free Model (its turn start
+        // is refused), so the chain editor refuses that step up front: a chain
+        // that fell to one would stall the chat at the limit instead. A chat of
+        // its own takes the same step.
+        it("refuses an ADE Free Model step on a chat that reports back, and takes one on a chat of its own", async () => {
+          const scheduledWork = createScheduledWorkDb();
+          const { service, session: parent } = await codexChat(scheduledWork);
+          const child = await service.createSession({
+            laneId: "lane-1",
+            provider: "codex",
+            model: "gpt-5.4",
+            modelId: "openai/gpt-5.4",
+            orchestrationParentSessionId: parent.id,
+            spawnKind: "subagent",
+          });
+          const freeStep = { modelId: "opencode/ade-free/deepseek-v4.1-flash" };
+
+          expect(() => service.setFallbackChain({
+            sessionId: child.id,
+            chain: { steps: [freeStep], end: "stop" },
+          })).toThrow(/Free Model runs only in a chat of its own/);
+          // The refused save left no chain behind.
+          expect(service.getFallbackChain({ sessionId: child.id }).fallbackChain).toBeNull();
+
+          // Any other step is fine on the same chat.
+          const accepted = service.setFallbackChain({
+            sessionId: child.id,
+            chain: { steps: [{ modelId: "cursor/composer-2" }], end: "stop" },
+          });
+          expect(accepted.fallbackChain?.steps.map((step) => step.modelId)).toEqual(["cursor/composer-2"]);
+
+          // A chat of its own runs the free model, so its chain may name one.
+          const ownChain = service.setFallbackChain({
+            sessionId: parent.id,
+            chain: { steps: [freeStep], end: "stop" },
+          });
+          expect(ownChain.fallbackChain?.steps.map((step) => step.modelId)).toEqual([freeStep.modelId]);
+        });
+
         // The whole move, through the real switch: the same chat leaves Codex
         // for Cursor with its conversation, continues there, and when Cursor
         // runs out too the chain's end decides.

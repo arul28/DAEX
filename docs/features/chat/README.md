@@ -914,9 +914,11 @@ it moved on.
   Effort-only updates, account switches, and the chain's own moves keep it.
 - Not on side chats (`fallbackChainUnsupportedReason`, the one rule the
   host, the chat view and the session menu use) or provider CLIs in a
-  terminal. A chat that reports back to another chat carries its own chain. Don't continue does not stop the chain (as with Smart
-  balance); a `wait` end then records the limit as `opted_out`, as the
-  ordinary arm does.
+  terminal. A chat that reports back to another chat carries its own chain,
+  but never an ADE Free Model step (`fallbackStepModelRefusal`: refused on
+  save, skipped at run time — a free model runs only in a chat of its own).
+  Don't continue does not stop the chain (as with Smart balance); a `wait` end
+  then records the limit as `opted_out`, as the ordinary arm does.
 - **The CTO** carries a chain like any chat (its settings' Fallback chain
   opens the same editor; the CTO chat shows the same mark). Its steps must be
   on `CTO_LIVE_REDIRECT_PROVIDERS` (`fallbackStepProviderRefusal`: refused on
