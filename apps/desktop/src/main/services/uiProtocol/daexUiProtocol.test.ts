@@ -214,6 +214,7 @@ describe("createDaexUiProtocolHandler", () => {
     expect(await htmlRes.text()).toBe("<html>desktop-layer</html>");
     // Only renderer files are served; an undeclared asset is a 404, not a reader error.
     expect((await handler(new Request("daex-ui://app/main/main.cjs"))).status).toBe(404);
+    expect((await handler(new Request("daex-ui://app/dist/main/main.cjs"))).status).toBe(404);
     expect((await handler(new Request("daex-ui://app/missing.js"))).status).toBe(404);
   });
 });

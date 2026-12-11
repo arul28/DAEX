@@ -13,7 +13,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { resolveVerifiedWorkerForkTarget } from "./layers/workerFork";
+import { resolveVerifiedWorkerSpawnArgs } from "./layers/workerFork";
 import { terminateProcessTree } from "./processExecution";
 
 export type JsonChildProcessSet = Set<ChildProcessWithoutNullStreams>;
@@ -77,20 +77,9 @@ export function runJsonChildProcess(args: {
     if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = "1";
     let child: ChildProcessWithoutNullStreams;
     try {
-      let workerArgs: string[];
-      if (args.verifiedEntryName && !workerPath.endsWith(".ts")) {
-        const target = resolveVerifiedWorkerForkTarget({
-          entryName: args.verifiedEntryName,
-          fallbackWorkerPath: workerPath,
-          workerArgs: [],
-        });
-        workerArgs = [target.modulePath, ...target.args];
-      } else {
-        workerArgs = [...(workerPath.endsWith(".ts") ? process.execArgv : []), workerPath];
-      }
       child = spawn(
         process.execPath,
-        workerArgs,
+        resolveVerifiedWorkerSpawnArgs({ entryName: args.verifiedEntryName ?? null, workerPath }),
         { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true },
       );
     } catch (error) {

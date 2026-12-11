@@ -264,11 +264,12 @@ function isSignedLayerAssetReader(reader: DaexVerifiedAssetReader): reader is Da
  * when the layer does not declare it. `main.ts` serves
  * `path.join(__dirname, "../renderer")`, so the asset sits at
  * `../renderer/<asset>` from the layer entry: `dist/renderer/<asset>` for the
- * entry `dist/main/main.cjs`. A layer with a root entry keeps it at the root.
+ * entry `dist/main/main.cjs`. Only a layer with a root entry keeps it at the
+ * root, so the renderer origin never reads `dist/main` or `dist/preload`.
  */
 function signedLayerRendererPath(reader: SignedLayerAssetReader, relativePath: string): string | null {
-  return resolveLayerEntryRelativePath(reader, `../renderer/${relativePath}`)
-    ?? (reader.hasFile(relativePath) ? relativePath : null);
+  const entryAtRoot = !reader.manifest.entry?.includes("/");
+  return resolveLayerEntryRelativePath(reader, entryAtRoot ? relativePath : `../renderer/${relativePath}`);
 }
 
 async function readFromVerifiedReader(

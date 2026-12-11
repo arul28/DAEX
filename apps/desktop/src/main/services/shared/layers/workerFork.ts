@@ -165,6 +165,27 @@ export function resolveVerifiedWorkerForkTarget(options: {
 }
 
 /**
+ * The argv for `spawn(process.execPath, argv)` of a worker script. A `.ts`
+ * source entry keeps the parent's `execArgv` (the dev loader). A bundled
+ * worker with an `entryName` goes through {@link resolveVerifiedWorkerForkTarget},
+ * so in a signed layer it runs the verified bytes. Pass a null `entryName` for
+ * a caller-supplied worker path that must run as given.
+ */
+export function resolveVerifiedWorkerSpawnArgs(options: {
+  entryName: string | null;
+  workerPath: string;
+}): string[] {
+  if (options.workerPath.endsWith(".ts")) return [...process.execArgv, options.workerPath];
+  if (!options.entryName) return [options.workerPath];
+  const target = resolveVerifiedWorkerForkTarget({
+    entryName: options.entryName,
+    fallbackWorkerPath: options.workerPath,
+    workerArgs: [],
+  });
+  return [target.modulePath, ...target.args];
+}
+
+/**
  * Reads an inline worker bundle (such as `providerInlineImageWorker.cjs` run
  * via `new Worker(source, { eval: true })`) safely:
  * - In built-in mode (no active layer): reads `path.join(fallbackDir, entryName)`.
