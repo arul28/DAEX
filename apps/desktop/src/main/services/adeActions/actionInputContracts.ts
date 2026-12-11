@@ -305,7 +305,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     invite_redeem: {
       description: `Enter a friend's DAEX Cloud invite for this account: the invite link or its 8-character code. Once per account, never changed, within ${CLOUD_REFERRAL_ENTER_DAYS} days of making the account. Returns {ok: true, rewarded, referral} or {ok: false, reason (${CLOUD_INVITE_REFUSAL_REASONS.join(" | ")}), message}. The person's own call from the DAEX app (Settings › Account, desktop or phone): an agent, a DAEX MCP app and the CLI are refused.`,
-      input: "object { code: string (the link https://ade-app.dev/invite/<CODE>, ade://invite/<CODE>, or the bare code) }",
+      input: "object { code: string (the link https://ade-app.dev/invite/<CODE>, daex://invite/<CODE> or ade://invite/<CODE>, or the bare code) }",
       example: "App only: Settings › Account (desktop or phone). A terminal is refused.",
     },
     update: {

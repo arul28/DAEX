@@ -969,3 +969,7 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
 .adecd-mac-explainer p { margin: 0; flex: 1; min-width: 0; }
 .adecd-mac-explainer .kit-btn { flex: none; align-self: center; }
 .adecd-mac-explainer b { color: var(--color-fg); font-weight: 600; }
+
+/* The invite window (InviteFriendsDialogHost): the card's body, one column, no card padding of its own. */
+.adecd-invite-dialog .adecd-invite-body { grid-template-columns: 1fr; padding: 0; }
+.adecd-invite-dialog .adecd-invite-stats dd { font-size: 15px; white-space: nowrap; }

@@ -947,7 +947,7 @@ export function WebClientRoot({
         setPhase({
           kind: "signed-out",
           SignIn: function SignIn() {
-            return <WebSignInScreen linkWaiting={linkWaiting} clerk={clerk} />;
+            return <WebSignInScreen linkWaiting={linkWaiting} clerk={clerk} invite />;
           },
         });
         return;

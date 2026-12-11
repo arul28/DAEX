@@ -1274,7 +1274,8 @@ struct CloudInviteCodeBox: View {
   @State private var error: String?
   @State private var accepted: String?
 
-  private var canWrite: Bool { syncService.canInvokeRemoteAction("cloud.write") }
+  /// Signed in, the account server takes the invite itself; else the computer must allow `cloud.write`.
+  private var canWrite: Bool { AccountService.shared.isSignedIn || syncService.canInvokeRemoteAction("cloud.write") }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
@@ -1309,6 +1310,19 @@ struct CloudInviteCodeBox: View {
         }
       }
     }
+    // An invite link opened signed in (`daex://invite/<CODE>`) fills the box, also one opened while it shows.
+    .onAppear { takeOpenedInvite() }
+    .onChange(of: syncService.openedInviteCode) { _, _ in takeOpenedInvite() }
+    // A link opened while a code was being checked waits for the check to end.
+    .onChange(of: busy) { _, isBusy in if !isBusy { takeOpenedInvite() } }
+  }
+
+  /// Moves an opened invite link's code into the box; Add invite enters it.
+  private func takeOpenedInvite() {
+    // After an added invite, a second one waits for a later visit, which says why it can't be added.
+    guard !busy, accepted == nil, let opened = syncService.openedInviteCode else { return }
+    code = opened
+    syncService.openedInviteCode = nil
   }
 
   private func submit() async {
@@ -1321,9 +1335,11 @@ struct CloudInviteCodeBox: View {
     if outcome.ok {
       ADEHaptics.success()
       let reward = words.number(outcome.referral?.rewardMilli ?? rewardMilli)
-      accepted = outcome.rewarded == true
-        ? "You both got \(reward) \(words.freeCloud). They never expire."
-        : "Invite added. You both get \(reward) \(words.freeCloud) when your first chat runs on \(Brand.cloudName)."
+      switch outcome.rewardState {
+      case "rewarded": accepted = "You both got \(reward) \(words.freeCloud). They never expire."
+      case "refused": accepted = "Invite added. It can't give credits on this account."
+      default: accepted = "Invite added. You both get \(reward) \(words.freeCloud) when your first chat runs on \(Brand.cloudName)."
+      }
       onDone(outcome.referral)
     } else {
       ADEHaptics.error()
@@ -1425,5 +1441,22 @@ struct CloudPageSkeleton: View {
       }
     }
     .adeKitCard(padding: nil)
+  }
+}
+
+extension ADEToastMessage {
+  /// The toast for the invite entered right after sign-in (`SyncService.signInInviteOutcome`).
+  static func inviteAtSignIn(_ outcome: CloudPhoneInviteOutcome) -> ADEToastMessage {
+    guard outcome.ok else {
+      return ADEToastMessage(text: "Your invite wasn't added", kind: .info, detail: outcome.message ?? "That invite didn't work.")
+    }
+    switch outcome.rewardState {
+    case "rewarded":
+      return ADEToastMessage(text: "Your invite is added", kind: .success, detail: "You and your friend both got free \(Brand.cloudName) credits.")
+    case "refused":
+      return ADEToastMessage(text: "Your invite is added", kind: .info, detail: "It can't give credits on this account.")
+    default:
+      return ADEToastMessage(text: "Your invite is added", kind: .success, detail: "You and your friend both get free \(Brand.cloudName) credits when your first chat runs there.")
+    }
   }
 }

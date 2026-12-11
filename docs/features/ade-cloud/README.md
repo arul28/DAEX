@@ -1746,7 +1746,16 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
 - **Referrals**: one code per account (`https://ade-app.dev/invite/<CODE>`,
   `daex://invite/<CODE>`); 20 credits to both when the friend's first chat runs
   on DAEX Cloud; cap 10; refused when the two shared a computer. Redeeming is
-  user-only.
+  user-only. The same code again on the same account answers `accepted` and
+  writes nothing, so a retry after a lost answer is safe.
+- **Invite through sign-up**: every sign-in screen (desktop gate, web app,
+  iPhone sheet) has an invite box. It fills from the web app's `?invite=`, an
+  invite link on the desktop clipboard (the invite page copies it on download),
+  or `daex://invite/<CODE>` opened signed out. The code is held
+  (`pendingInvite.ts`, iOS `PendingInvite`, 30 days) and entered right after
+  sign-in (`PendingInviteRedeemer`, `redeemPendingInviteAfterSignIn`). No
+  answer or `rate_limited` keeps it for later. Opened signed in, a link only
+  fills Settings › Account's box, which asks first.
 - Abuse lines in the owner's daily report (`abuseSignals.ts`).
 
 ## Safety

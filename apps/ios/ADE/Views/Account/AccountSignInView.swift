@@ -1,11 +1,13 @@
 import AuthenticationServices
 import ClerkKit
+import Combine
 import SwiftUI
 
 /// Native account flow matching `ADEDesignSystem`. Covers email one-time-code,
 /// Apple, Google, and GitHub. On success the launch gate's sheet closes onto
 /// the Hub (`finishesOnSignIn`); a sheet opened from Settings shows the
-/// "here are your machines" step instead.
+/// "here are your machines" step instead, but only when the account has a
+/// computer to connect: with none it closes like the gate's.
 ///
 /// Structurally close to ClerkKit's `AuthView` (identifier-first, then a
 /// dedicated code step) but rendered entirely with ADE's kit primitives.
@@ -36,6 +38,9 @@ struct AccountSignInView: View {
   @State private var code = ""
   @State private var busy: BusyKind?
   @State private var errorText: String?
+  /// The invite box: filled from a held invite (`SyncService.pendingInviteCode`).
+  @State private var inviteText = ""
+  @State private var inviteHeldAtOpen = false
   @FocusState private var focusedField: Field?
 
   private enum Field { case email, code }
@@ -85,9 +90,22 @@ struct AccountSignInView: View {
           dismiss()
           return
         }
+        // The machines step is for picking a computer to connect. With none
+        // (every new account) it is a dead end, so the sheet just closes and
+        // the person is in. The code step keeps its spinner while they load.
         if newValue == .signedIn, step != .machines {
-          step = .machines
-          Task { await account.loadMachines() }
+          busy = busy ?? .verify
+          Task {
+            await account.loadMachines()
+            busy = nil
+            // Only a list that loaded and is empty: a failed read shows the step and its error.
+            if account.machinesState == .loaded && account.machines.isEmpty {
+              onFinish()
+              dismiss()
+            } else {
+              step = .machines
+            }
+          }
         }
       }
       .onAppear {
@@ -222,11 +240,82 @@ struct AccountSignInView: View {
         }
       }
 
+      inviteField
+
       errorView
 
       legalAgreement
     }
     .disabled(busy != nil)
+    .onAppear {
+      guard inviteText.isEmpty, let held = SyncService.shared?.pendingInviteCode else { return }
+      inviteText = held
+      inviteHeldAtOpen = true
+    }
+    // An invite link opened while the sheet shows fills the box too.
+    .onReceive(SyncService.shared?.$pendingInviteCode.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { held in
+      guard let held, PendingInvite.code(from: inviteText) != held else { return }
+      inviteText = held
+      inviteHeldAtOpen = true
+    }
+  }
+
+  /// "Invited by a friend?": every sign-up on the phone passes here, so the
+  /// invite does too. A code held from a `daex://invite` link comes filled in;
+  /// Paste takes the link the website's invite page copied (no paste prompt).
+  /// It is held and entered right after sign-in (`redeemPendingInviteAfterSignIn`).
+  private var inviteField: some View {
+    let code = PendingInvite.code(from: inviteText)
+    let invalid = !inviteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && code == nil
+    return VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 6) {
+        Image(systemName: "gift.fill")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(ADEColor.accent)
+        Text(inviteHeldAtOpen ? "You were invited" : "Invited by a friend?")
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundStyle(ADEColor.textSecondary)
+        Spacer(minLength: 0)
+        if !inviteHeldAtOpen {
+          Text("Optional")
+            .font(.caption)
+            .foregroundStyle(ADEColor.textMuted)
+        }
+      }
+      HStack(spacing: 8) {
+        TextField("Invite link or code", text: $inviteText)
+          .accessibilityIdentifier("account-sign-in-invite")
+          .textInputAutocapitalization(.characters)
+          .autocorrectionDisabled()
+          .font(.adeMono(14))
+        if code != nil {
+          Image(systemName: "checkmark.circle.fill")
+            .foregroundStyle(ADEColor.success)
+            .accessibilityLabel("Invite code added")
+        } else {
+          PasteButton(payloadType: String.self) { strings in
+            guard let first = strings.first else { return }
+            Task { @MainActor in inviteText = first }
+          }
+          .labelStyle(.iconOnly)
+          .buttonBorderShape(.capsule)
+          .accessibilityIdentifier("account-sign-in-invite-paste")
+        }
+      }
+      .adeKitField()
+      Text(invalid
+        ? "That isn't an invite link or code. Codes are 8 letters and numbers."
+        : "You and your friend both get free \(Brand.cloudName) credits once your first chat runs there.")
+        .font(.caption)
+        .foregroundStyle(invalid ? ADEColor.danger : ADEColor.textMuted)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .padding(.top, 4)
+    .onChange(of: inviteText) { _, text in
+      // Half-typed is no code: hold one only once the box reads as one.
+      let next = PendingInvite.code(from: text)
+      if SyncService.shared?.pendingInviteCode != next { SyncService.shared?.pendingInviteCode = next }
+    }
   }
 
   /// Every sign-up on the phone passes this step, so the agreement lives here.
@@ -294,6 +383,7 @@ struct AccountSignInView: View {
       if let identity = account.identity {
         AccountIdentityCard(identity: identity)
       }
+
 
       AccountMachinesList(
         onConnect: { machine in

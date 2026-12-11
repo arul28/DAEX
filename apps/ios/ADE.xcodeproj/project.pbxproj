@@ -218,6 +218,7 @@
 		B80000000000000000000002 /* SyncConnectionRace.swift in Sources */ = {isa = PBXBuildFile; fileRef = B80000000000000000000001 /* SyncConnectionRace.swift */; };
 		B80000000000000000000008 /* SyncService+MachineWake.swift in Sources */ = {isa = PBXBuildFile; fileRef = B80000000000000000000007 /* SyncService+MachineWake.swift */; };
 		A37A0000000000000000B001 /* SyncService+Cloud.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37A0000000000000000A001 /* SyncService+Cloud.swift */; };
+		A37A0000000000000000B1E1 /* SyncService+Invite.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37A0000000000000000A1E1 /* SyncService+Invite.swift */; };
 		CB2B00000000000000000042 /* SyncService+CloudLaneRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB2B00000000000000000041 /* SyncService+CloudLaneRoute.swift */; };
 		A37A0000000000000000B002 /* CloudPaneSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37A0000000000000000A002 /* CloudPaneSheet.swift */; };
 		A37A0000000000000000B0F1 /* CloudPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37A0000000000000000A0F1 /* CloudPreviews.swift */; };
@@ -1148,6 +1149,7 @@
 		B80000000000000000000001 /* SyncConnectionRace.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SyncConnectionRace.swift; path = ADE/Services/SyncConnectionRace.swift; sourceTree = "<group>"; };
 		B80000000000000000000007 /* SyncService+MachineWake.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+MachineWake.swift"; path = "ADE/Services/SyncService+MachineWake.swift"; sourceTree = "<group>"; };
 		A37A0000000000000000A001 /* SyncService+Cloud.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+Cloud.swift"; path = "ADE/Services/SyncService+Cloud.swift"; sourceTree = "<group>"; };
+		A37A0000000000000000A1E1 /* SyncService+Invite.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+Invite.swift"; path = "ADE/Services/SyncService+Invite.swift"; sourceTree = "<group>"; };
 		CB2B00000000000000000041 /* SyncService+CloudLaneRoute.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+CloudLaneRoute.swift"; path = "ADE/Services/SyncService+CloudLaneRoute.swift"; sourceTree = "<group>"; };
 		A37A0000000000000000A002 /* CloudPaneSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudPaneSheet.swift; path = ADE/Views/Cloud/CloudPaneSheet.swift; sourceTree = "<group>"; };
 		A37A0000000000000000A0F1 /* CloudPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudPreviews.swift; path = ADE/Views/Cloud/CloudPreviews.swift; sourceTree = "<group>"; };
@@ -2042,6 +2044,7 @@
 				B80000000000000000000001 /* SyncConnectionRace.swift */,
 				B80000000000000000000007 /* SyncService+MachineWake.swift */,
 				A37A0000000000000000A001 /* SyncService+Cloud.swift */,
+				A37A0000000000000000A1E1 /* SyncService+Invite.swift */,
 				CB2B00000000000000000041 /* SyncService+CloudLaneRoute.swift */,
 				C1AD000000000000000A0001 /* AccountCloudLaunches.swift */,
 				CB3C0000000000000000000F /* CloudSetupSteps.swift */,
@@ -2736,6 +2739,7 @@
 				B80000000000000000000002 /* SyncConnectionRace.swift in Sources */,
 				B80000000000000000000008 /* SyncService+MachineWake.swift in Sources */,
 				A37A0000000000000000B001 /* SyncService+Cloud.swift in Sources */,
+				A37A0000000000000000B1E1 /* SyncService+Invite.swift in Sources */,
 				CB2B00000000000000000042 /* SyncService+CloudLaneRoute.swift in Sources */,
 				C1AD000000000000000B0001 /* AccountCloudLaunches.swift in Sources */,
 				CB3C00000000000000000010 /* CloudSetupSteps.swift in Sources */,

@@ -276,6 +276,26 @@ final class DeepLinkRouter {
       // lane. Joining opens the lane, which happens on a computer.
       guard let token = pathComponents.first, !token.isEmpty, token.count <= 64 else { return landOnBrokenLink() }
       postSendToMac(url: url)
+    case "invite":
+      // `daex://invite/<CODE>`: the invite page's "Open in DAEX". Signed out,
+      // the code waits in the sign-in sheet's invite box and is entered right
+      // after sign-in; the sign-in screen stays in front. Signed in, Settings ›
+      // Account opens with the box filled in (or says why it can't take one).
+      guard let code = pathComponents.first.flatMap(PendingInvite.code(from:)) else { return landOnBrokenLink() }
+      routedCount += 1
+      Task { @MainActor in
+        // A cold launch restores the account first, so a signed-in account
+        // never has a link entered on its own.
+        if AccountService.shared.phase == .loading {
+          for await phase in AccountService.shared.$phase.values where phase != .loading { break }
+        }
+        if AccountService.shared.isSignedIn {
+          SyncService.shared?.openedInviteCode = code
+          SyncService.shared?.presentSettings(.account)
+        } else {
+          SyncService.shared?.pendingInviteCode = code
+        }
+      }
     case "settings":
       // `ade://settings/<entryId>`: opens the matching Settings page in this
       // app and scrolls directly to the named card when one exists (e.g.

@@ -13,6 +13,7 @@ import {
   freeOfferLine,
   inviteAppLink,
   inviteRewardLine,
+  copyInviteLink,
   inviteCodeFrom,
   lookUpInvite,
   type InviteLookup,
@@ -23,9 +24,11 @@ import { usePricingView } from "../../lib/pricingView";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 /**
- * `/invite/<code>`: an ADE account's invite to ADE Cloud. Every download
- * option, who invited you, and "Open in ADE" for a computer that already has
- * it (`ade://invite/<code>` fills the code in Settings › Account).
+ * `/invite/<code>`: a DAEX account's invite to DAEX Cloud. Every download
+ * option, who invited you, and "Open in DAEX" for a computer that already has
+ * it (`daex://invite/<code>` fills the code in). The web sign-up carries the
+ * code (`?invite=`); a download or "Open in DAEX" copies the invite link,
+ * which the app's sign-in box reads and fills in.
  *
  * Opened from the link an account shares. The code never reaches
  * analytics (the screen is `invite`, the address `/invite`), and session
@@ -75,8 +78,16 @@ export function InvitePage() {
           </Reveal>
 
           <Reveal delay={0.12}>
-            <InstallBlock position={MARKETING_CTA_POSITIONS.INVITE_PAGE} />
+            <InstallBlock position={MARKETING_CTA_POSITIONS.INVITE_PAGE} inviteCode={invalid ? null : code} />
           </Reveal>
+
+          {code && !invalid ? (
+            <Reveal delay={0.14}>
+              <p className="mx-auto mt-4 max-w-md text-pretty text-sm leading-relaxed text-muted-fg">
+                Your invite comes with you: sign up in the browser, or download {BRAND.NAME} and it fills in your invite code when you sign up.
+              </p>
+            </Reveal>
+          ) : null}
 
           {code && !invalid ? (
             <Reveal delay={0.16}>
@@ -88,6 +99,7 @@ export function InvitePage() {
                 <div className="mt-4 flex flex-wrap items-center gap-3">
                   <a
                     href={inviteAppLink(code)}
+                    onClick={() => copyInviteLink(code)}
                     data-ade-analytics-feature={MARKETING_FEATURES.OPEN_INVITE_IN_ADE}
                     className="focus-ring inline-flex h-10 items-center gap-2 rounded-full bg-white px-5 text-[14px] font-medium text-black transition-colors hover:bg-white/90"
                   >

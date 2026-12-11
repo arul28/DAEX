@@ -11,7 +11,7 @@
 import { bumpSharedCloudWriteEpoch, getSharedCloudApiEtagCache, getSharedCloudWriteEpoch } from "../../../shared/cloudApiClient";
 import { cloudClientHeaders } from "../../../shared/cloudClientHeaders";
 import { InFlightGetCoalescer, jwtSubjectScope, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
-import { CLOUD_COMPUTER_LIMIT_CODE, readCloudComputerLimitDetail, readCloudPlanCleanup, readCloudReferralSummary, type CloudAccountState, type CloudComputerLimitDetail, type CloudComputerStatus, type CloudFreeUnlockResult } from "../../../shared/adeCloud";
+import { CLOUD_COMPUTER_LIMIT_CODE, readCloudComputerLimitDetail, readCloudInviteRedeemResult, readCloudPlanCleanup, readCloudReferralSummary, type CloudAccountState, type CloudComputerLimitDetail, type CloudComputerStatus, type CloudFreeUnlockResult } from "../../../shared/adeCloud";
 import {
   CLOUD_COMPUTER_FEATURES,
   CLOUD_COMPUTER_HEADER,
@@ -654,10 +654,9 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     },
 
     async redeemInvite(code: string): Promise<CloudInviteRedeemResult> {
-      const body = record(await request("POST", CLOUD_PATHS.referralsRedeem, { body: { code } }));
-      const referral = readCloudReferralSummary(body?.referral);
-      if (body?.result !== "accepted" || !referral) throw new CloudProviderError(BAD_RESPONSE, "bad_response", 200);
-      return { result: "accepted", rewarded: body.rewarded === true, referral };
+      const result = readCloudInviteRedeemResult(await request("POST", CLOUD_PATHS.referralsRedeem, { body: { code } }));
+      if (!result) throw new CloudProviderError(BAD_RESPONSE, "bad_response", 200);
+      return result;
     },
 
     async claimSurveyReward(input: CloudSurveyRewardRequest): Promise<CloudSurveyRewardResult> {
