@@ -362,13 +362,16 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           created.relay = new CloudPhoneNomacTunnel(localPort, localHost, async (signal) => {
             const client = await provider();
             if (tunnels.get(localPort) !== created) throw tunnelStopped();
-            if (client.account !== phone.account) {
-              setHeld(null);
+            const account = accountOf(client);
+            if (account !== phone.account) {
+              accountChanged(account);
               throw tunnelStopped();
             }
             if (!client.phoneTunnel) throw new CloudPhoneError(`Update ${BRAND.NAME} to open a cloud iPhone tunnel.`, "no_account");
             try {
-              return await client.phoneTunnel(phone.phoneId, signal);
+              const access = await client.phoneTunnel(phone.phoneId, signal);
+              if (await currentAccount() !== phone.account || tunnels.get(localPort) !== created) throw tunnelStopped();
+              return access;
             } catch (error) {
               if (error instanceof CloudProviderError && error.code === "phone_not_running"
                 && held?.phoneId === phone.phoneId && held.account === phone.account) setHeld(null);
@@ -595,12 +598,11 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   }
 
 
-  /** The phone's state, read from its provider; throws when it can't be read or is gone. */
-  async function readPhone(phone: Held): Promise<Extract<CloudPhoneRead, { state: "starting" | "ready" | "ended" }>> {
+  /** The phone's state, including whether a failed read confirms it is gone. */
+  async function readPhone(phone: Held): Promise<CloudPhoneRead> {
     const read = await driverOf(phone).read(phone);
     if (read.state === "gone" || read.state === "unreadable") {
       deps.logger?.warn?.("cloud_phone.call_failed", { doing: "Reading the cloud iPhone", code: read.code, provider: phone.provider });
-      throw new CloudPhoneError(`Reading the cloud iPhone failed (${read.code}).`, read.code);
     }
     return read;
   }
@@ -610,6 +612,9 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     for (;;) {
       const read = await readPhone(phone);
       if (read.state === "ready") return;
+      if (read.state === "gone" || read.state === "unreadable") {
+        throw new CloudPhoneError(`Reading the cloud iPhone failed (${read.code}).`, read.code);
+      }
       if (read.state === "ended") {
         setHeld(null);
         if (liveRun?.phoneId === phone.phoneId) announceEnd(liveRun, read.end);
@@ -659,7 +664,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         if (liveRun?.phoneId === phone.phoneId && liveRun.startLine) announceStart(liveRun);
         return able(phone);
       }
-      if (held === phone) setHeld(null);
+      if (held === phone && (read?.state === "gone" || read?.state === "ended")) setHeld(null);
       // It stopped on its own: the chat told of its start is told now.
       if (read?.state === "ended" && liveRun?.phoneId === phone.phoneId) announceEnd(liveRun, read.end);
     }
@@ -1356,8 +1361,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       try {
         const stoppingExpo = expo?.stop();
         for (const [port, entry] of tunnels) stopTunnel(port, entry);
-        const [result] = await Promise.all([stopPhone(args), stoppingExpo]);
-        return result;
+        const [result, metro] = await Promise.allSettled([stopPhone(args), stoppingExpo]);
+        if (result.status === "rejected") throw result.reason;
+        if (metro.status === "rejected") throw metro.reason;
+        return result.value;
       } finally {
         phoneStops -= 1;
       }
@@ -1813,7 +1820,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       // A provider that takes one string reads the tokens joined.
       const value = textArg(args?.value, "value") ?? (tokens.length ? tokens.join(" ") : undefined);
       const app = textArg(args?.app, "app", 300);
-      if (action === "restore_state" || (action === "uninstall" && (!app || app === EXPO_GO_IOS_BUNDLE_ID))) expoInstalled = null;
+      const changesExpoGo = action === "restore_state" || (action === "uninstall" && (!app || app === EXPO_GO_IOS_BUNDLE_ID));
       // Refused here, before a phone starts and counts minutes: a misnamed or unnamed saved
       // state, and with no phone up, an action this brain doesn't know (a live phone's provider may still take it).
       if ((CLOUD_PHONE_STATE_ACTIONS as readonly string[]).includes(action)) {
@@ -1829,14 +1836,20 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       if (action === "fold" && !(CLOUD_PHONE_FOLDS as readonly string[]).includes((value ?? "").toLowerCase())) {
         throw new CloudPhoneError(`fold is ${CLOUD_PHONE_FOLDS.join(", ")} (an iPhone Duo).`, "bad_request");
       }
-      return withPhone(cloudPhoneCallerChat(args), (phone, driver) => driver.control(phone, {
-        action,
-        ...(value !== undefined ? { value } : {}),
-        ...(app ? { app } : {}),
-        ...(tokens.length ? { args: tokens } : {}),
-        ...(env ? { env } : {}),
+      return withPhone(cloudPhoneCallerChat(args), async (phone, driver) => {
+        try {
+          return await driver.control(phone, {
+            action,
+            ...(value !== undefined ? { value } : {}),
+            ...(app ? { app } : {}),
+            ...(tokens.length ? { args: tokens } : {}),
+            ...(env ? { env } : {}),
+          });
+        } finally {
+          if (changesExpoGo && held?.phoneId === phone.phoneId && held.account === phone.account) expoInstalled = null;
+        }
         // A fold with no phone up starts a Duo; on a phone of another model the start says to stop it first.
-      }), need, action === "fold" ? { device: "iphone-duo" } : {});
+      }, need, action === "fold" ? { device: "iphone-duo" } : {});
     },
 
     async logs(args: { app?: unknown; since?: unknown; grep?: unknown; waitFor?: unknown; crashes?: unknown } | null | undefined): Promise<CloudPhoneToolAnswer> {
@@ -1938,6 +1951,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
 
     /** A link that shows the live phone (a control link by default), signed for this account. */
     async view(args: { control?: unknown } | null | undefined): Promise<CloudPhoneView> {
+      const phone = held;
       try {
         const view = await (await provider()).phoneView!({ control: args?.control !== false });
         // A person has the phone in front of them: no stop when an agent's turn ends.
@@ -1947,7 +1961,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         }
         return view;
       } catch (error) {
-        if (error instanceof CloudProviderError && error.code === "phone_not_running") setHeld(null);
+        if (error instanceof CloudProviderError && error.code === "phone_not_running"
+          && phone && held?.phoneId === phone.phoneId && held.account === phone.account) setHeld(null);
         throw error;
       }
     },
@@ -1971,7 +1986,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           phone.checkedAt = Date.now();
           return true;
         }
-        if (held === phone) setHeld(null);
+        if (held === phone && (read?.state === "gone" || read?.state === "ended")) setHeld(null);
         if (read?.state === "ended" && liveRun?.phoneId === phone.phoneId) announceEnd(liveRun, read.end);
       }
       if (starting && starting.account === account) return true;

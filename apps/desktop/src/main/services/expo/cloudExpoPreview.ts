@@ -174,6 +174,8 @@ export function createCloudExpoPreview(logger: Logger) {
       void syncExpoProjectSkills(root, { logger }).catch(() => logger.warn("expo.skills_sync_failed", { root }));
       try {
         const result = await running;
+        const started = metro.get(key);
+        if (!started) throw new CloudPhoneError("Metro stopped before Expo Go finished opening. Run daex expo preview again.", "expo_metro_stopped");
         logger.info("expo.preview_ready", {
           route: result.route,
           target: "cloud",
@@ -181,8 +183,7 @@ export function createCloudExpoPreview(logger: Logger) {
           installSkippedSameBuild: result.installSkippedSameBuild,
           sdkMajor: result.sdkMajor,
         });
-        const started = metro.get(key);
-        if (started && started !== previous) {
+        if (started !== previous) {
           void started.exited.then(() => {
             if (!active.ready && !metro.get(key)) return close(active);
           }).catch(() => logger.warn("expo.cloud_metro_stop_failed"));

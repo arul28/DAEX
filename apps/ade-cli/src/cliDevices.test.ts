@@ -120,6 +120,7 @@ it("routes tunnel and Expo calls to the cloud phone via --machine cloud and the 
   const brain = await startBrain();
   const root = fs.realpathSync(dir);
   const run = (words: string[]) => runCli(["--socket", brain.socketPath, "--project-root", root, ...words, "--json"]);
+  await expect(run(["expo", "preview", "--machine", "cloud", "--path"])).rejects.toThrow();
   expect((await run(["apple", "tunnel", "8081", "--machine", "cloud"])).exitCode).toBe(0);
   expect((await run(["apple", "tunnel", "status", "--machine=cloud"])).exitCode).toBe(0);
   expect((await run(["apple", "tunnel", "stop", "8081", "--machine", "cloud"])).exitCode).toBe(0);

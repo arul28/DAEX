@@ -190,6 +190,10 @@ function expoPreviewCall(args: Args): Call {
   if (args.flags.has("--install")) throw new CliUsageError("Install the project's dependencies first, then run daex expo preview --machine cloud.");
   const port = flag(args, "--port");
   if (args.flags.has("--port") && !port) throw new CliUsageError("--port needs a local port.");
+  for (const option of ["--path", "--app-dir"] as const) {
+    const folder = flag(args, option);
+    if (args.flags.has(option) && (!folder || folder.startsWith("--"))) throw new CliUsageError(`${option} needs an app folder.`);
+  }
   return {
     action: "expoPreview",
     args: {

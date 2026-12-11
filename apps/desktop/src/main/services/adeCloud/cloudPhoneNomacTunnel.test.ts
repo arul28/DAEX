@@ -86,7 +86,7 @@ async function mockPhoneRelay() {
   };
 }
 
-it.each(["tunnel stop", "phone stop", "phone end", "account switch", "brain shutdown"] as const)(
+it.each(["tunnel stop", "phone stop", "phone end", "account switch", "brain shutdown", "account switch during issuance"] as const)(
   "relays HTTP and WebSocket data, then closes the live connection on %s",
   async (ending) => {
     const peer = await mockPhoneRelay();
@@ -102,16 +102,22 @@ it.each(["tunnel stop", "phone stop", "phone end", "account switch", "brain shut
     const minutes = { included: 100, used: 0, left: 100 };
     let live = true;
     let issued = 0;
+    const issuing = Promise.withResolvers<void>();
+    const issuedTicket = Promise.withResolvers<void>();
     const client = {
       account: "test-account",
       phoneState: async (): Promise<CloudPhoneState> => ({ access: "on", minutes, phone: live ? phone : null }),
       phoneStart: async (): Promise<CloudPhoneStart> => ({ phone, reused: true, token: { token: "phone-drive", expiresAt: Date.now() + 3_600_000 }, minutes, apiBase: "https://phone.example/api/v1/simulator" }),
       phoneStop: async () => { live = false; return { stopped: true }; },
-      phoneTunnel: async () => ({ url: peer.url, protocol: "nomac.tunnel", token: `tunnel-${++issued}` }),
-    } as unknown as CloudProvider;
+      phoneTunnel: async () => {
+        issuing.resolve();
+        if (ending === "account switch during issuance") await issuedTicket.promise;
+        return { url: peer.url, protocol: "nomac.tunnel", token: `tunnel-${++issued}` };
+      },
+    };
     let notifyAccount: (account: string) => void = () => {};
     const service = createCloudPhoneService({
-      provider: async () => client,
+      provider: async () => client as unknown as CloudProvider,
       watchAccount: (changed) => {
         notifyAccount = changed;
         return () => { notifyAccount = () => {}; };
@@ -122,6 +128,16 @@ it.each(["tunnel stop", "phone stop", "phone end", "account switch", "brain shut
     let channel: WebSocket | undefined;
     try {
       const localPort = portOf(server);
+      if (ending === "account switch during issuance") {
+        const starting = service.tunnelStart({ localPort });
+        await issuing.promise;
+        client.account = "another-account";
+        issuedTicket.resolve();
+        await expect(starting).rejects.toThrow();
+        expect((await service.tunnelStatus()).tunnels).toEqual([]);
+        expect(peer.protocols).toEqual([]);
+        return;
+      }
       const [first, second] = await Promise.all([service.tunnelStart({ localPort }), service.tunnelStart({ localPort })]);
       expect(first).toEqual(second);
       expect(first.phonePort).not.toBe(localPort);
