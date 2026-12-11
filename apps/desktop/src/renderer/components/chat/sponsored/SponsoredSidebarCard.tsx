@@ -268,13 +268,23 @@ function SponsoredSidebarCardLive({
   useEffect(() => () => releaseSponsoredPlace(slotId), [slotId]);
   const holds = holder === slotId;
   // A holding that took the place from the chat's own card ends at its deadline, whichever card it shows by then, and
-  // that card shows again. Once this card no longer holds the place, the holding (and its deadline) is over.
+  // that card shows again. Once this card no longer holds the place (a main-pane card took it, the window was hidden),
+  // the holding is over and its card goes too: shown again later it would hold the place with no deadline, keeping
+  // the chat's own card away.
+  const tookPlaceRef = useRef(false);
   useEffect(() => {
-    if (takeoverUntil == null) return;
-    if (!holds) {
-      setTakeoverUntil(null);
+    if (takeoverUntil == null) {
+      tookPlaceRef.current = false;
       return;
     }
+    if (!holds) {
+      if (!tookPlaceRef.current) return;
+      tookPlaceRef.current = false;
+      setTakeoverUntil(null);
+      setCard(null);
+      return;
+    }
+    tookPlaceRef.current = true;
     const timer = window.setTimeout(() => {
       setTakeoverUntil(null);
       setCard(null);
