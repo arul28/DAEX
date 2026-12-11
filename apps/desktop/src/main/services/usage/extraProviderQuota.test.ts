@@ -981,6 +981,56 @@ describe("extra provider quota polls", () => {
     }
   });
 
+  it("falls back to the saved Zen key when the console refresh is rejected", async () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), "ade-oc-key-after-reject-"));
+    const dbDir = path.join(home, ".daex", "opencode-runtime", "xdg-v1", "data", "opencode");
+    mkdirSync(dbDir, { recursive: true });
+    const dbPath = path.join(dbDir, "opencode.db");
+    writeOpenCodeCredentialDb(dbPath, {
+      type: "oauth",
+      access: "st_expired",
+      refresh: "rt_revoked",
+      expires: NOW - 1_000,
+      active: 1,
+    });
+    insertOpenCodeCredentialRow(dbPath, "cred_key", "opencode-go", JSON.stringify({
+      type: "key",
+      key: "sk-zen-after-reject",
+      metadata: { email: "ada@example.com" },
+    }), 1);
+    const calls: string[] = [];
+    const fetchImpl = vi.fn(async (url: string) => {
+      calls.push(String(url));
+      if (String(url) === "https://opencode.ai/console/auth/device/token") {
+        return new Response(JSON.stringify({ _tag: "Unauthorized" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({
+        usage: { rolling: { percent: 4, resetInSec: 10 }, weekly: { percent: 8 }, monthly: { percent: 12 } },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    try {
+      const result = await pollOpenCodeQuota({ reason: "automatic" }, {
+        nowMs: NOW,
+        env: {},
+        homeDir: home,
+        platform: "darwin",
+        fetchImpl,
+        readText: async () => null,
+      });
+      expect(result.windows.map((window) => window.percentUsed)).toEqual([4, 8, 12]);
+      expect(calls).toEqual([
+        "https://opencode.ai/console/auth/device/token",
+        "https://opencode.ai/zen/go/v1/usage",
+      ]);
+      expect(JSON.stringify(fetchImpl.mock.calls[1]?.[1]?.headers)).toContain("Bearer sk-zen-after-reject");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("renews an expired OpenCode console login and writes the rotated pair back", async () => {
     const home = mkdtempSync(path.join(os.tmpdir(), "ade-oc-refresh-"));
     const dbDir = path.join(home, ".ade", "opencode-runtime", "xdg-v1", "data", "opencode");

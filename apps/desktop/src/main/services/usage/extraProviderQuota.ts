@@ -115,6 +115,7 @@ export type ExtraQuotaIo = {
   readFactoryApiKey?: () => string | null;
   readCursorApiKey?: () => string | null;
   readOpenCodeConsoleAccount?: (dbPath: string, nowMs: number) => Promise<OpenCodeConsoleAccount | null>;
+  readOpenCodeZenKey?: (dbPath: string, nowMs: number) => Promise<OpenCodeConsoleAccount | null>;
   /** The Copilot runtime's `account.getCurrentAuth` answer; throws when the runtime cannot answer. */
   readCopilotRuntimeAuth?: (env: NodeJS.ProcessEnv, baseDirectory: string) => Promise<unknown>;
 };
@@ -130,6 +131,7 @@ type ResolvedIo = {
   readGhToken: (force: boolean) => Promise<string | null>;
   readFactoryApiKey: () => string | null;
   readOpenCodeConsoleAccount: (dbPath: string, nowMs: number) => Promise<OpenCodeConsoleAccount | null>;
+  readOpenCodeZenKey: (dbPath: string, nowMs: number) => Promise<OpenCodeConsoleAccount | null>;
   readCursorApiKey: () => string | null;
   readCopilotRuntimeAuth: (env: NodeJS.ProcessEnv, baseDirectory: string) => Promise<unknown>;
 };
@@ -147,6 +149,7 @@ function resolveIo(io: ExtraQuotaIo = {}): ResolvedIo {
     readFactoryApiKey: io.readFactoryApiKey ?? (() => readStoredApiKey("droid")),
     readCursorApiKey: io.readCursorApiKey ?? (() => readStoredApiKey("cursor")),
     readOpenCodeConsoleAccount: io.readOpenCodeConsoleAccount ?? readOpenCodeConsoleAccountFromDisk,
+    readOpenCodeZenKey: io.readOpenCodeZenKey ?? readOpenCodeZenKeyFromDisk,
     readCopilotRuntimeAuth: io.readCopilotRuntimeAuth ?? ((env, baseDirectory) => readCopilotCurrentAuth({ env, baseDirectory })),
   };
 }
@@ -355,6 +358,31 @@ export async function readOpenCodeConsoleAccountFromDisk(
   dbPath: string,
   nowMs: number,
 ): Promise<OpenCodeConsoleAccount | null> {
+  return readOpenCodeStore(dbPath, nowMs, (account, credentials) =>
+    pickOpenCodeLogin(account, credentials));
+}
+
+/**
+ * The pasted Zen key in a store, when one is saved. The poll falls back to it
+ * after a console login's refresh is definitively rejected: the Go login is
+ * gone, but the key can still read its own meters.
+ */
+export async function readOpenCodeZenKeyFromDisk(
+  dbPath: string,
+  nowMs: number,
+): Promise<OpenCodeConsoleAccount | null> {
+  return readOpenCodeStore(dbPath, nowMs, (_account, credentials) =>
+    credentials.find((row) => row.zenKey) ?? null);
+}
+
+async function readOpenCodeStore(
+  dbPath: string,
+  nowMs: number,
+  pick: (
+    account: OpenCodeConsoleAccount | null,
+    credentials: OpenCodeConsoleAccount[],
+  ) => OpenCodeConsoleAccount | null,
+): Promise<OpenCodeConsoleAccount | null> {
   try {
     await access(dbPath);
   } catch {
@@ -367,7 +395,7 @@ export async function readOpenCodeConsoleAccountFromDisk(
     db.exec("PRAGMA busy_timeout = 0");
     const account = readOpenCodeAccountRow(db, nowMs);
     const credentials = readOpenCodeCredentialRows(db, nowMs);
-    const picked = pickOpenCodeLogin(account, credentials);
+    const picked = pick(account, credentials);
     if (!picked) return null;
     // A 2.0 store keeps the email on the credential's metadata when it has one,
     // and on the `account` row when it does not — which can be the only thing
@@ -1080,11 +1108,13 @@ async function refreshOpenCodeConsoleAccount(
   if (running) return running;
   const run = (async (): Promise<OpenCodeRefreshOutcome> => {
     const latest = await resolved.readOpenCodeConsoleAccount(dbPath, resolved.nowMs).catch(() => null);
+    // A login that replaced ours and still works answers this poll as it is.
+    // It is never a write target, so a different row family is safe here.
+    if (latest && !latest.expired) return { kind: "ok", account: latest };
     // A store can hold a 1.x `account` login and a 2.0 `credential` login; the
-    // re-read may answer with whichever now wins. Only trust it when it is the
-    // same row family, or the write-back would target the wrong table.
+    // re-read may answer with whichever now wins. Only trust a dead row when it
+    // is the same login family, or the write-back would target the wrong table.
     const sameLogin = latest != null && sameOpenCodeLogin(latest, account);
-    if (latest && !latest.expired && sameLogin) return { kind: "ok", account: latest };
     const current = latest?.expired && sameLogin ? latest : account;
     const rotated = openCodeRotatedPairs.get(key);
     if (rotated && current.refreshToken?.trim() === rotated.usedRefreshToken) {
@@ -1132,12 +1162,11 @@ async function refreshAndRecord(
     };
   }
   if (outcome.kind === "invalid_grant") {
-    // A lost race means another process already rotated the token: use its
-    // pair if the same login's row now holds one, instead of reporting dead.
+    // A lost race means another process already rotated the token: use the
+    // login now stored if it works, instead of reporting the login dead. No
+    // write happens on this path, so a different family is fine.
     const after = await resolved.readOpenCodeConsoleAccount(dbPath, resolved.nowMs).catch(() => null);
-    if (after && !after.expired && sameOpenCodeLogin(after, account)) {
-      return { kind: "ok", account: after };
-    }
+    if (after && !after.expired) return { kind: "ok", account: after };
   }
   return outcome;
 }
@@ -1178,23 +1207,30 @@ export async function pollOpenCodeQuota(
     if (account.expired && !account.zenKey) {
       const outcome = await refreshOpenCodeConsoleAccount(dbPath, account, resolved);
       if (outcome.kind === "invalid_grant") {
-        // The login is there but cannot be renewed. Say so instead of hiding
-        // OpenCode as if it were signed out, and keep looking at later stores.
-        lastFailure = {
-          windows: [],
-          errors: ["opencode: console session expired"],
-          errorKind: "auth",
-          source: "http",
-          authMessage: "OpenCode's console session expired; run `opencode` once to renew it.",
-        };
-        continue;
-      }
-      if (outcome.kind === "unavailable") {
+        // The console login is gone for good. A Zen key saved in the same
+        // store still has meters of its own; otherwise say the login expired
+        // instead of hiding OpenCode as if it were signed out, and keep
+        // looking at later stores.
+        const zenKey = await resolved.readOpenCodeZenKey(dbPath, resolved.nowMs).catch(() => null);
+        if (zenKey) {
+          account = zenKey;
+        } else {
+          lastFailure = {
+            windows: [],
+            errors: ["opencode: console session expired"],
+            errorKind: "auth",
+            source: "http",
+            authMessage: "OpenCode's console session expired; run `opencode` once to renew it.",
+          };
+          continue;
+        }
+      } else if (outcome.kind === "unavailable") {
         // A timeout or outage is retryable, not a sign-out.
         lastFailure = httpFailure("opencode", outcome.failure);
         continue;
+      } else {
+        account = outcome.account;
       }
-      account = outcome.account;
     }
     if (account.zenKey) {
       // Re-checked after the refresh: the CLI can switch the active login from
