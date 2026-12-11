@@ -99,6 +99,8 @@ export type OpenCodeConsoleAccount = {
    * reads Zen's usage endpoint instead of the console meters.
    */
   zenKey?: boolean;
+  /** The credential row OpenCode marks active: the login the CLI is on. */
+  active?: boolean;
 };
 
 export type ExtraQuotaIo = {
@@ -365,9 +367,7 @@ export async function readOpenCodeConsoleAccountFromDisk(
     db.exec("PRAGMA busy_timeout = 0");
     const account = readOpenCodeAccountRow(db, nowMs);
     const credentials = readOpenCodeCredentialRows(db, nowMs);
-    const consoleLogin = credentials.find((row) => !row.zenKey) ?? null;
-    const zenKey = credentials.find((row) => row.zenKey) ?? null;
-    const picked = pickOpenCodeLogin(account, consoleLogin, zenKey);
+    const picked = pickOpenCodeLogin(account, credentials);
     if (!picked) return null;
     // A 2.0 store keeps the email on the credential's metadata when it has one,
     // and on the `account` row when it does not — which can be the only thing
@@ -456,13 +456,13 @@ function readOpenCodeAccountEmail(db: DatabaseSync): string | null {
  * A 1.x store has no such table and answers an empty list.
  */
 function readOpenCodeCredentialRows(db: DatabaseSync, nowMs: number): OpenCodeConsoleAccount[] {
-  let rows: Array<{ id?: unknown; value?: unknown }>;
+  let rows: Array<{ id?: unknown; active?: unknown; value?: unknown }>;
   try {
     rows = db.prepare(`
-      SELECT id AS id, value AS value
+      SELECT id AS id, active AS active, value AS value
         FROM credential
        WHERE integration_id IN ('opencode', 'opencode-go')
-       ORDER BY (integration_id = 'opencode') DESC, (active = 1) DESC, time_updated DESC
+       ORDER BY (active = 1) DESC, (integration_id = 'opencode') DESC, time_updated DESC
        LIMIT 10
     `).all() as typeof rows;
   } catch {
@@ -497,34 +497,43 @@ function readOpenCodeCredentialRows(db: DatabaseSync, nowMs: number): OpenCodeCo
       email: stringField(metadata, "email"),
       credential: true,
       ...(oauth ? {} : { zenKey: true }),
+      ...(row.active === 1 || row.active === true ? { active: true } : {}),
     });
   }
   return logins;
 }
 
 /**
- * Which login a store is on. The console session is the Go plan, so it wins:
- * the 2.0 `credential` row first (OpenCode refreshes that one, while `account`
- * can hold a token from before the upgrade), then the 1.x row. An expired but
- * refreshable console login is still tried before a pasted Zen key, because
- * renewing it is the same refresh the CLI does. A Zen key reads different
- * meters, so it is the fallback when the console login is dead, and an expired
- * console row that cannot renew itself never hides a working key.
+ * Which login a store is on. The credential row OpenCode marks active is the
+ * login its CLI is using, so it answers first whatever kind it is: a pasted Zen
+ * key and a console login are different logins' meters, and an inactive one
+ * must never stand in for the active one. With no active row, the console
+ * session wins (the 2.0 `credential` login before the 1.x `account` one, since
+ * OpenCode refreshes the former); an expired console login that can renew is
+ * still tried before a pasted Zen key, and one that cannot renew no longer
+ * hides a working key.
  */
 function pickOpenCodeLogin(
   account: OpenCodeConsoleAccount | null,
-  credential: OpenCodeConsoleAccount | null,
-  zenKey: OpenCodeConsoleAccount | null,
+  credentials: OpenCodeConsoleAccount[],
 ): OpenCodeConsoleAccount | null {
-  const consoleRows = [credential, account].filter(
-    (row): row is OpenCodeConsoleAccount => row != null && !row.zenKey,
+  const consoleCredential = credentials.find((row) => !row.zenKey) ?? null;
+  const zenKey = credentials.find((row) => row.zenKey) ?? null;
+  const active = credentials.find((row) => row.active) ?? null;
+  if (active) {
+    if (active.zenKey || !active.expired || active.refreshToken) return active;
+    // The active 2.0 login is dead and cannot renew; a 1.x login can still answer.
+    if (account && !account.expired) return account;
+    return active;
+  }
+  const consoleRows = [consoleCredential, account].filter(
+    (row): row is OpenCodeConsoleAccount => row != null,
   );
   const live = consoleRows.find((row) => !row.expired);
   if (live) return live;
   const refreshable = consoleRows.find((row) => row.refreshToken);
   if (refreshable) return refreshable;
-  if (zenKey) return zenKey;
-  return consoleRows[0] ?? zenKey ?? null;
+  return zenKey ?? consoleRows[0] ?? null;
 }
 
 function rejectedGrokToken(token: string): boolean {
