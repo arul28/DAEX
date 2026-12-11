@@ -16,7 +16,7 @@
  * (the limits, extra hours, earned hours, the period's end) counts them.
  */
 
-import { CLOUD_PHONE_MAX_MINUTES } from "../../../desktop/src/shared/cloudPhone";
+import { CLOUD_PHONE_EXTENDED_MAX_MINUTES } from "../../../desktop/src/shared/cloudPhone";
 import type { PhoneRow } from "./phones";
 import { liveUsedMilli, type AccountRow, type CloudEnv, type ComputerRow } from "./store";
 
@@ -56,8 +56,8 @@ function phoneChargeMilli(seconds: number, row: Partial<Pick<PhoneRow, "rate_mil
 export const phoneChargeSql = (seconds: string): string =>
   `max(0, ((${seconds}) * ${PHONE_RATE_SQL} + 59) / 60 - ad_saved_milli, ((${seconds}) * min(${PHONE_RATE_SQL}, coalesce(ad_rate_milli, ${PHONE_RATE_SQL})) + 59) / 60)`;
 
-/** A phone's longest time, in seconds: a row stuck as live never charges past it. */
-const PHONE_MAX_SECONDS = CLOUD_PHONE_MAX_MINUTES * 60;
+/** A phone's longest time, in seconds (including extensions up to 8 hours): a row stuck as live never charges past it. */
+const PHONE_MAX_SECONDS = CLOUD_PHONE_EXTENDED_MAX_MINUTES * 60;
 
 /** A credits phone's row, as its charge reads it. */
 type ChargedPhone = Pick<PhoneRow, "billed_seconds" | "ready_at" | "state"> & Partial<Pick<PhoneRow, "provider" | "ended_at" | "rate_milli" | "ad_saved_milli" | "ad_rate_milli">>;

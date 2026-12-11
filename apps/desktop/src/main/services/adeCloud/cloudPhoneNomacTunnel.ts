@@ -1,5 +1,5 @@
 import { connect, type Socket } from "node:net";
-import type { CloudPhoneTunnelAccess } from "../../../../../account-directory/src/cloud/contract";
+import type { CloudPhoneNomacTunnelAccess } from "../../../../../account-directory/src/cloud/contract";
 
 // simulator-use v0.19.4: one type byte, uint32 connection and uint32 length (both big-endian).
 const HELLO = 1;
@@ -47,7 +47,7 @@ export class CloudPhoneNomacTunnel {
   constructor(
     readonly localPort: number,
     readonly localHost: string,
-    private readonly issueAccess: (signal: AbortSignal) => Promise<CloudPhoneTunnelAccess>,
+    private readonly issueAccess: (signal: AbortSignal) => Promise<Pick<CloudPhoneNomacTunnelAccess, "url" | "protocol" | "token">>,
     private readonly onStop: () => void,
   ) {
     void this.open();
@@ -200,3 +200,12 @@ export class CloudPhoneNomacTunnel {
 }
 
 export type CloudPhoneTunnelStatus = ReturnType<CloudPhoneNomacTunnel["status"]>;
+
+/** Shared tunnel interface implemented by both NoMac and Revyl reverse tunnels. */
+export type CloudPhoneTunnel = {
+  readonly localPort: number;
+  readonly localHost: string;
+  ready(): Promise<number>;
+  status(): CloudPhoneTunnelStatus;
+  stop(error?: Error): void;
+};

@@ -11,7 +11,7 @@
 
 import { CLOUD_PHONE_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
 import type { CloudEnv } from "./store";
-import { withoutPhoneProviderNames, type CloudPhoneTunnelAccess } from "./contract";
+import { CLOUD_PHONE_DEFAULT_SLOT, CLOUD_PHONE_SLOT_PATTERN, withoutPhoneProviderNames, type CloudPhoneNomacTunnelAccess } from "./contract";
 import { fail } from "./http";
 import { cachedHmacSha256Key } from "./seal";
 import { reportCloudFailure } from "./store";
@@ -43,15 +43,29 @@ const WEBHOOK_TOLERANCE_SECONDS = 300;
 
 export type NomacAnswer = { status: number; body: Record<string, unknown> | null };
 
-/** NoMac's label for an ADE account: its id, never an email. */
-export function phoneLabelFor(userId: string): string | null {
-  const label = `ade:${userId}`;
+/** NoMac's label for an ADE account (and optional tester slot): its id, never an email. */
+export function phoneLabelFor(userId: string, slot = CLOUD_PHONE_DEFAULT_SLOT): string | null {
+  const label = slot === CLOUD_PHONE_DEFAULT_SLOT ? `ade:${userId}` : `ade:${userId}:${slot}`;
   return /^[A-Za-z0-9._:@-]{1,64}$/.test(label) ? label : null;
 }
 
-/** The ADE account a NoMac label names (`ade:<userId>`), or null for a label ADE did not make. */
+/** Splits a NoMac label (`ade:<userId>` or `ade:<userId>:<slot>`) into its ADE account and slot. */
+export function parsePhoneLabel(label: unknown): { userId: string; slot: string } | null {
+  if (typeof label !== "string" || !label.startsWith("ade:") || label.length <= 4) return null;
+  const rest = label.slice(4);
+  const colon = rest.lastIndexOf(":");
+  if (colon > 0) {
+    const maybeSlot = rest.slice(colon + 1);
+    if (CLOUD_PHONE_SLOT_PATTERN.test(maybeSlot)) {
+      return { userId: rest.slice(0, colon), slot: maybeSlot };
+    }
+  }
+  return { userId: rest, slot: CLOUD_PHONE_DEFAULT_SLOT };
+}
+
+/** The ADE account a NoMac label names (`ade:<userId>` or `ade:<userId>:<slot>`), or null for a label ADE did not make. */
 export function userIdOfLabel(label: unknown): string | null {
-  return typeof label === "string" && label.startsWith("ade:") && label.length > 4 ? label.slice(4) : null;
+  return parsePhoneLabel(label)?.userId ?? null;
 }
 
 /** `timeoutMs`: a call that asks NoMac to hold (`?wait=`) needs longer than the default 20 s; the Mac's boot and exec do. */
@@ -84,7 +98,7 @@ export function errorOf(answer: NomacAnswer): { code: string; message: string } 
   };
 }
 
-export async function nomacTunnel(env: CloudEnv, phoneId: string): Promise<CloudPhoneTunnelAccess | Response> {
+export async function nomacTunnel(env: CloudEnv, phoneId: string): Promise<CloudPhoneNomacTunnelAccess | Response> {
   const path = `/api/v1/simulator/sessions/${encodeURIComponent(phoneId)}/tunnel`;
   const answer = await nomac(env, "POST", path, {}).catch((): NomacAnswer => ({ status: 504, body: null }));
   if (answer.status === 404 || answer.status === 410) {
@@ -100,7 +114,7 @@ export async function nomacTunnel(env: CloudEnv, phoneId: string): Promise<Cloud
     reportCloudFailure("cloud.phone_tunnel_unavailable", { status: answer.status }, "cloud-phone");
     return fail("phone_tunnel_unavailable", "The cloud iPhone tunnel isn't answering right now. Try again.", 502);
   }
-  return { url: endpoint.href, protocol, token };
+  return { provider: "nomac", url: endpoint.href, protocol, token };
 }
 
 /**
@@ -131,6 +145,12 @@ function providerFailure(event: string, answer: NomacAnswer, userId: string): Re
 export function webhookEndReason(data: unknown): string | null {
   const reason = data && typeof data === "object" ? (data as Record<string, unknown>).reason : null;
   return typeof reason === "string" && /^[a-z_]{1,40}$/.test(reason) ? reason : null;
+}
+
+/** Queue expiry from a `phone.queued` webhook (`data.queue_expires_at`), or null. */
+export function webhookQueueExpiresAt(data: unknown): string | null {
+  const value = data && typeof data === "object" ? (data as Record<string, unknown>).queue_expires_at : null;
+  return typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : null;
 }
 
 export function sessionOf(value: unknown): PhoneSession | null {
@@ -192,7 +212,7 @@ export const NOMAC_PHONE: PhoneProviderServer = {
   stopFailedEvent: "cloud.phone_stop_failed.",
   toolchain: () => ({ ...NOMAC_TOOLCHAIN }),
 
-  async start(env, { userId, label, device, minutes, lastPhoneId, now }) {
+  async start(env, { userId, label, slot, device, minutes, lastPhoneId, now }) {
     const answer = await nomac(env, "POST", "/api/v1/simulator/sessions", {
       label,
       reuse: true,
@@ -202,13 +222,27 @@ export const NOMAC_PHONE: PhoneProviderServer = {
         idle_timeout_seconds: CLOUD_PHONE_IDLE_SECONDS,
         spend_cap_microunits: String(minutes * NOMAC_MICROS_PER_MINUTE),
       },
-      // A retry of this start reaches the same phone; a start after that phone (a stop, then start) is a new one.
-    }, `ade-phone-${userId}-${lastPhoneId ?? "first"}-${Math.floor(now / 10_000)}`);
+      // A retry of this start reaches the same phone; a start after that phone (a stop, then start) or on another slot is a new one.
+    }, `ade-phone-${userId}-${slot}-${lastPhoneId ?? "first"}-${Math.floor(now / 10_000)}`);
     const session = sessionOf(answer.body?.session);
     // A success it couldn't read may have made a phone: answered as unknown (502), never as a refusal.
     if (answer.status < 400 && !session) return providerFailure("cloud.phone_start_failed", { status: 502, body: null }, userId);
     if (answer.status >= 400 || !session) return providerFailure("cloud.phone_start_failed", answer, userId);
     return { session, reused: answer.body?.reused === true };
+  },
+
+  async extend(env, _userId, phoneId, minutes) {
+    const answer = await nomac(env, "POST", `/api/v1/simulator/sessions/${encodeURIComponent(phoneId)}/extend`, {
+      minutes: Math.max(1, Math.min(360, Math.round(minutes))),
+    }).catch((): NomacAnswer => ({ status: 504, body: null }));
+    if (answer.status >= 200 && answer.status < 300) {
+      return { ok: true, session: sessionOf(answer.body?.session) };
+    }
+    const { code } = errorOf(answer);
+    if (code === "session_at_longest") {
+      return { ok: false, atLongest: true, status: answer.status, code };
+    }
+    return { ok: false, status: answer.status, code };
   },
 
   read: (env, _userId, phoneId) => readSession(env, phoneId),

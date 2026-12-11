@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { proofCitationMarkdown } from "../../desktop/src/shared/proofCitation";
-import { CLOUD_PHONE_BUILD_TIMEOUT_MS, CLOUD_PHONE_CALL_TIMEOUT_MS, CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_STATE_ACTIONS, cloudPhoneIdleMinutesOf } from "../../desktop/src/shared/cloudPhone";
-import { CLOUD_PHONE_ABILITIES, CLOUD_PHONE_ABILITY_WORDS, CLOUD_PHONE_DEVICES, CLOUD_PHONE_FOLDS, cloudPhoneAbilitiesOf, isCloudPhoneDevice } from "../../account-directory/src/cloud/contract";
+import { CLOUD_PHONE_BUILD_TIMEOUT_MS, CLOUD_PHONE_CALL_TIMEOUT_MS, CLOUD_PHONE_EXTENDED_MAX_MINUTES, CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_STATE_ACTIONS, cloudPhoneIdleMinutesOf } from "../../desktop/src/shared/cloudPhone";
+import { CLOUD_PHONE_ABILITIES, CLOUD_PHONE_ABILITY_WORDS, CLOUD_PHONE_DEFAULT_SLOT, CLOUD_PHONE_DEVICES, CLOUD_PHONE_FOLDS, cloudPhoneAbilitiesOf, isCloudPhoneDevice, normalizeCloudPhoneSlot } from "../../account-directory/src/cloud/contract";
 import {
   CLI_COMMAND_ALIASES,
   CliToolError,
@@ -85,7 +85,8 @@ const VALUE_FLAGS = [
   "--label", "--id", "--find", "--out", "--caption", "--path", "--project", "--scheme", "--target", "--configuration",
   "--bundle-id", "--app", "--grep", "--since", "--wait-for", "--timeout-ms", "--hold-ms", "--duration-ms", "--device",
   "--only", "--env", "--value", "--url", "--needs", "--seconds", "--xcode", "--build-number", "--team",
-  "--port", "--app-dir", "--local-host", "--lane",
+  "--port", "--app-dir", "--local-host", "--lane", "--slot", "--minutes", "--limit", "--filter", "--display-size",
+  "--key", "--db", "--plist", "--query", "--sql", "--snapshot",
 ] as const;
 type ValueFlag = (typeof VALUE_FLAGS)[number];
 const VALUE_FLAG_SET: ReadonlySet<string> = new Set(VALUE_FLAGS);
@@ -139,8 +140,36 @@ const KEY_MODIFIERS = ["--cmd", "--shift", "--alt", "--ctrl"] as const;
 const MODELS_WORDS = `${CLOUD_PHONE_DEVICES.join(", ")} (iPhone 17 Pro, its Pro Max, the foldable iPhone Duo, and an iPad Pro)`;
 
 /** `start`'s own flags; a Mac's (`--device-type`, `--runtime`, `--udid`, …) are refused by name, never dropped. */
-const START_FLAGS = new Set(["--device", "--needs"]);
+const START_FLAGS = new Set(["--device", "--needs", "--slot"]);
 const DIRECTIONS = new Set(["up", "down", "left", "right"]);
+
+/** Parses a boolean CLI flag supporting `--flag`, `--flag=true|false`, and `--no-flag`. */
+function boolOption(flags: Map<string, string | true>, positive: string, negative: string): boolean | undefined {
+  if (flags.has(negative)) return false;
+  const raw = flags.get(positive);
+  if (raw === undefined) return undefined;
+  if (raw === true) return true;
+  const lower = raw.trim().toLowerCase();
+  if (lower === "true" || lower === "1" || lower === "on" || lower === "yes") return true;
+  if (lower === "false" || lower === "0" || lower === "off" || lower === "no") return false;
+  throw new CliUsageError(`${positive} takes true or false (or use ${negative}).`);
+}
+
+function slotFromArgs(args: Args): string | null {
+  const raw = flag(args, "--slot");
+  if (args.flags.has("--slot") && !raw) {
+    throw new CliUsageError("--slot needs a slot name (1 to 16 lowercase letters, digits, _ or -).");
+  }
+  if (raw !== null) {
+    const normalized = normalizeCloudPhoneSlot(raw);
+    if (!normalized) throw new CliUsageError("slot must be 1 to 16 lowercase letters, digits, _ or -.");
+    return normalized === CLOUD_PHONE_DEFAULT_SLOT ? null : normalized;
+  }
+  const envSlot = process.env.DAEX_CLOUD_PHONE_SLOT?.trim();
+  if (!envSlot) return null;
+  const normalized = normalizeCloudPhoneSlot(envSlot);
+  return normalized && normalized !== CLOUD_PHONE_DEFAULT_SLOT ? normalized : null;
+}
 
 const TUNNEL_IDLE_NOTE = "Tunnel traffic leaves the phone's 2-minute idle timer in effect. Use the phone's controls while you preview.";
 
@@ -155,7 +184,7 @@ function portNumber(value: string): number {
 function tunnelCall(args: Args): Call {
   const [verb, target, ...rest] = args.words;
   const localHost = flag(args, "--local-host");
-  if (rest.length || args.afterDashes.length || [...args.flags.keys()].some((flag) => flag !== "--local-host")
+  if (rest.length || args.afterDashes.length || [...args.flags.keys()].some((flag) => flag !== "--local-host" && flag !== "--slot")
     || (args.flags.has("--local-host") && !localHost)) {
     throw new CliUsageError("Use daex apple tunnel <port>, tunnel status, or tunnel stop [port] with --machine cloud.");
   }
@@ -314,6 +343,101 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
     return { action: "start", args: { ...(device ? { device } : {}), ...(needs.length ? { needs } : {}) }, timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS, label: "start the cloud iPhone" };
   },
   stop: () => ({ action: "stop", args: {}, timeoutMs: 30_000, label: "stop the cloud iPhone" }),
+  extend: (args) => {
+    const raw = flag(args, "--minutes") ?? args.words[0];
+    const minutes = raw === undefined ? undefined : Number(raw);
+    if (minutes !== undefined && (!Number.isFinite(minutes) || minutes <= 0 || minutes > CLOUD_PHONE_EXTENDED_MAX_MINUTES)) {
+      throw new CliUsageError(`daex apple extend [--minutes 1..${CLOUD_PHONE_EXTENDED_MAX_MINUTES}] extends the active cloud iPhone session up to ${CLOUD_PHONE_EXTENDED_MAX_MINUTES / 60} hours.`);
+    }
+    return {
+      action: "extend",
+      args: minutes !== undefined ? { minutes: Math.round(minutes) } : {},
+      timeoutMs: 20_000,
+      label: "extend cloud iPhone session",
+      format: (value) => {
+        const until = typeof value.maxEndAt === "number" ? `${new Date(value.maxEndAt).toISOString().slice(0, 16).replace("T", " ")} UTC` : "the extended session limit";
+        const mins = typeof value.extendedMinutes === "number" ? ` (+${value.extendedMinutes} min)` : "";
+        return `Extended the ${BRAND.CLOUD_NAME} iPhone session${mins} until ${until}.\n`;
+      },
+    };
+  },
+  network: (args) => {
+    const rawLimit = flag(args, "--limit");
+    const limit = rawLimit !== null ? Number(rawLimit) : undefined;
+    if (limit !== undefined && (!Number.isFinite(limit) || limit <= 0)) {
+      throw new CliUsageError("--limit must be a positive number.");
+    }
+    const filter = flag(args, "--filter") ?? flag(args, "--grep");
+    return {
+      action: "networkRequests",
+      args: { ...(limit !== undefined ? { limit: Math.round(limit) } : {}), ...(filter ? { filter } : {}) },
+      timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS,
+      label: "network requests",
+    };
+  },
+  "a11y-audit": () => ({
+    action: "a11yAudit",
+    args: {},
+    timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS,
+    label: "accessibility audit",
+  }),
+  "a11y-settings": (args) => {
+    const mode = (args.words[0] ?? "").toLowerCase();
+    if (mode && mode !== "get" && mode !== "set" && mode !== "reset") {
+      throw new CliUsageError("daex apple a11y-settings [get|set|reset] [--increase-contrast|--no-increase-contrast] [--bold-text|--no-bold-text] [--reduce-motion|--no-reduce-motion] [--display-size <size>]");
+    }
+    const increaseContrast = boolOption(args.flags, "--increase-contrast", "--no-increase-contrast");
+    const boldText = boolOption(args.flags, "--bold-text", "--no-bold-text");
+    const reduceMotion = boolOption(args.flags, "--reduce-motion", "--no-reduce-motion");
+    const displaySize = flag(args, "--display-size");
+    const hasChanges = increaseContrast !== undefined || boldText !== undefined || reduceMotion !== undefined || displaySize !== null;
+    const action = mode || (hasChanges ? "set" : "get");
+    return {
+      action: "a11ySettings",
+      args: {
+        action,
+        ...(increaseContrast !== undefined ? { increaseContrast } : {}),
+        ...(boldText !== undefined ? { boldText } : {}),
+        ...(reduceMotion !== undefined ? { reduceMotion } : {}),
+        ...(displaySize !== null ? { displaySize } : {}),
+      },
+      timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS,
+      label: "accessibility settings",
+    };
+  },
+  "device-state": (args) => {
+    const mode = (args.words[0] ?? "").toLowerCase();
+    if (mode !== "list" && mode !== "snapshot" && mode !== "diff" && mode !== "userdefaults" && mode !== "sqlite") {
+      throw new CliUsageError("daex apple device-state <list|snapshot|diff|userdefaults|sqlite> [--snapshot <id>] [--plist <path>] [--key <key>] [--db <path>] [--sql <query>]");
+    }
+    const snapshotId = flag(args, "--snapshot") ?? (mode === "diff" ? args.words[1] : undefined);
+    const plistPath = flag(args, "--plist") ?? (mode === "userdefaults" ? (flag(args, "--path") ?? args.words[1]) : undefined);
+    const key = flag(args, "--key") ?? (mode === "userdefaults" ? args.words[2] : undefined);
+    const dbPath = flag(args, "--db") ?? (mode === "sqlite" ? flag(args, "--path") : undefined);
+    const sql = flag(args, "--sql") ?? flag(args, "--query") ?? (mode === "sqlite" ? args.words.slice(1).join(" ").trim() || undefined : undefined);
+    if (mode === "diff" && !snapshotId) {
+      throw new CliUsageError("daex apple device-state diff <snapshot-id> (from daex apple device-state snapshot)");
+    }
+    if (mode === "userdefaults" && !plistPath) {
+      throw new CliUsageError("daex apple device-state userdefaults --plist <path> [--key <key>] (daex apple device-state list shows paths)");
+    }
+    if (mode === "sqlite" && (!dbPath || !sql)) {
+      throw new CliUsageError("daex apple device-state sqlite --db <path> --sql <query> (daex apple device-state list shows paths)");
+    }
+    return {
+      action: "deviceState",
+      args: {
+        action: mode,
+        ...(snapshotId ? { snapshotId } : {}),
+        ...(plistPath ? { plistPath } : {}),
+        ...(key ? { key } : {}),
+        ...(dbPath ? { dbPath } : {}),
+        ...(sql ? { sql } : {}),
+      },
+      timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS,
+      label: `device state ${mode}`,
+    };
+  },
   snapshot: (args) => {
     const find = flag(args, "--find");
     return { action: "look", args: { ...(find ? { find } : {}), ...(args.flags.has("--full") ? { full: true } : {}) }, timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS, label: "read the screen" };
@@ -608,6 +732,12 @@ function recentLines(recent: unknown): string {
   return `This period's phones (newest first; a phone counts until it stops, its last idle minutes too):\n${lines.join("\n")}\n`;
 }
 
+const SLOT_ACTIONS: ReadonlySet<string> = new Set([
+  "getStatus", "start", "stop", "extend", "tunnelStart", "expoPreview", "build",
+  "look", "act", "screenshot", "launch", "installApp", "control", "logs", "record",
+  "runTests", "perf", "networkRequests", "a11yAudit", "a11ySettings", "deviceState",
+]);
+
 /** One `ade apple` verb as a `cloud_phone` call. */
 function callFor(verb: string, tokens: string[], root: () => string): Call {
   const handler = Object.hasOwn(VERBS, verb) ? VERBS[verb] : undefined;
@@ -617,7 +747,13 @@ function callFor(verb: string, tokens: string[], root: () => string): Call {
       { verb },
     );
   }
-  return handler(readArgs(tokens, VALUE_FLAG_SET, root), verb);
+  const parsedArgs = readArgs(tokens, VALUE_FLAG_SET, root);
+  const slot = slotFromArgs(parsedArgs);
+  const call = handler(parsedArgs, verb);
+  if (slot && SLOT_ACTIONS.has(call.action)) {
+    return { ...call, args: { ...call.args, slot } };
+  }
+  return call;
 }
 
 function textOf(call: Call, value: unknown): string {
@@ -629,7 +765,9 @@ function textOf(call: Call, value: unknown): string {
     const idle = `${cloudPhoneIdleMinutesOf(isRecord(value.phone) ? value.phone as { idleSeconds?: number } : null)} minutes`;
     const fold = asString(value.fold);
     const phone = isRecord(value.phone)
-      ? `phone: ${asString(value.phone.state)} (${asString(value.phone.device)}).${fold ? ` ${foldWords(fold)}` : ""} It counts minutes until it stops: daex apple stop when done, or it stops by itself after ${idle} with no input (those ${idle} count too).`
+      ? asString(value.phone.state) === "starting" && typeof value.phone.queueUntil === "number"
+        ? `phone: queued (${asString(value.phone.device)}). Waiting for capacity; no minutes are counted until it is ready.`
+        : `phone: ${asString(value.phone.state)} (${asString(value.phone.device)}).${fold ? ` ${foldWords(fold)}` : ""} It counts minutes until it stops: daex apple stop when done, or it stops by itself after ${idle} with no input (those ${idle} count too).`
       : "phone: off. Any daex apple command starts it, reads like snapshot too, and it counts minutes from then until it stops.";
     // A build running now: how long, what it last said, and its full log (so a long build reads as working).
     const build = isRecord(value.build)

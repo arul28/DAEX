@@ -31,16 +31,20 @@ The rest depends on which kind of phone it is:
 | --- | --- | --- | --- |
 | `tests` | `daex apple test` | yes | no |
 | `uninstall` | `daex apple uninstall --bundle-id <id>` | yes | yes |
-| `storekit` | `control storekit <file.storekit>` | yes | no |
+| `storekit` | `control storekit <file.storekit>` | yes | yes |
 | `locale` | `control locale <id>` | yes | no |
 | `timezone` | `control timezone <tz>` | yes | no |
 | `statusBar` | `control status_bar` | yes | no |
 | `perf` | `daex apple perf [--seconds N]` | no | yes |
+| `network` | `daex apple network [--limit N] [--filter <text>]` | no | yes |
+| `a11yAudit` | `daex apple a11y-audit` | no | yes |
+| `a11ySettings` | `daex apple a11y-settings [get\|set\|reset]` | no | yes |
+| `deviceState` | `daex apple device-state <list\|snapshot\|diff\|userdefaults\|sqlite>` | no | yes |
 | `shake` | `control shake` | no | yes |
 | `orientation` | `control orientation landscape\|portrait` | no | yes |
 | `pinch` | `daex apple pinch 2 --label "Map"`, step `pinch @x,y 0.5` | no | yes |
 | `foldBook` (a Duo half open) | `daex apple fold book` | yes | no (closed and open only) |
-| `tunnel` | `daex apple tunnel <port>`, `daex expo preview` | yes | no |
+| `tunnel` | `daex apple tunnel <port>`, `daex expo preview` | yes | yes |
 | Key chords and arrows | `daex apple key k --cmd`, `key left` | its own answer | yes |
 | `snapshot --full` | the whole tree | a file link | elements off the screen too, marked `offscreen` |
 | Builds | `launch` | on the phone itself (minutes count) | before the phone starts (a failed build costs no minutes) |

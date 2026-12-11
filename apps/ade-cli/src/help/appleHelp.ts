@@ -1422,6 +1422,39 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   phone's two-minute idle timer in effect. A chat that chose ios@cloud can
   omit --machine cloud.
 `,
+  extend: `${ADE_BANNER}
+  Cloud iPhone: extend the active session (up to 8 hours when credits allow)
+
+    $ daex apple extend --machine cloud
+    $ daex apple extend --minutes 120 --machine cloud
+`,
+  network: `${ADE_BANNER}
+  Cloud iPhone: inspect live HTTP/HTTPS network requests
+
+    $ daex apple network --machine cloud
+    $ daex apple network --limit 50 --filter /api/ --machine cloud
+`,
+  "a11y-audit": `${ADE_BANNER}
+  Cloud iPhone: run a WCAG accessibility audit on the current screen
+
+    $ daex apple a11y-audit --machine cloud
+`,
+  "a11y-settings": `${ADE_BANNER}
+  Cloud iPhone: inspect, update, or reset device accessibility settings
+
+    $ daex apple a11y-settings --machine cloud
+    $ daex apple a11y-settings set --increase-contrast --bold-text --machine cloud
+    $ daex apple a11y-settings reset --machine cloud
+`,
+  "device-state": `${ADE_BANNER}
+  Cloud iPhone: inspect on-device UserDefaults and read-only SQLite databases
+
+    $ daex apple device-state list --machine cloud
+    $ daex apple device-state snapshot --machine cloud
+    $ daex apple device-state diff <snapshot-id> --machine cloud
+    $ daex apple device-state userdefaults --plist <path> [--key <key>] --machine cloud
+    $ daex apple device-state sqlite --db <path> --sql "SELECT * FROM items LIMIT 10" --machine cloud
+`,
   expo: `${ADE_BANNER}
   Expo: preview on the lane's simulator (also: daex expo preview)
 

@@ -33,7 +33,20 @@ export const SLOW_CALL_MS = 150_000;
 /** The device can still be connecting for a few seconds after the phone reads ready. */
 export const CONNECT_WAIT_MS = 20_000;
 /** Calls that only read, so a gateway error may be tried again. */
-export const SAFE_TO_REPEAT = new Set(["proxy.hierarchy", "proxy.screenshot", "proxy.health", "proxy.device_logs", "proxy.performance_metrics", "build.status", "build.logs", "build.app_version"]);
+export const SAFE_TO_REPEAT = new Set([
+  "proxy.hierarchy",
+  "proxy.screenshot",
+  "proxy.health",
+  "proxy.device_logs",
+  "proxy.performance_metrics",
+  "proxy.network_requests",
+  "proxy.accessibility_audit",
+  "proxy.accessibility_settings",
+  "proxy.device_state/list",
+  "build.status",
+  "build.logs",
+  "build.app_version",
+]);
 /** The server's refusal of a new app past the account's daily uploads (`build.app_upload`). */
 const APP_UPLOAD_LIMIT = "app_upload_limit";
 /** While a build runs with a phone up, the phone is touched this often so its idle stop doesn't come first. */
@@ -178,22 +191,35 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     ...(input.xcode ? { xcode: input.xcode } : {}),
   });
 
-  /** The build's own step (ADE's, `type: run`), as Revyl's status lists it. */
-  const runStepOf = (status: Record<string, unknown>): Record<string, unknown> | null =>
-    (Array.isArray(status.steps) ? (status.steps as Array<Record<string, unknown>>) : []).find((step) => step?.type === "run") ?? null;
+  /** The build's own step (ADE's, `type: run` — the last `run` step when `setup_steps` precede it). */
+  const runStepOf = (status: Record<string, unknown>): Record<string, unknown> | null => {
+    const steps = Array.isArray(status.steps) ? (status.steps as Array<Record<string, unknown>>) : [];
+    const runs = steps.filter((step) => step?.type === "run");
+    return runs.at(-1) ?? null;
+  };
 
-  /** Follows a build to its end: Revyl's last status and the seconds it took, or the failure's answer with its errors. `nearlyDone`: once, when the build step passed. */
-  async function waitForJob(account: string | null, job: string, doing: string, nearlyDone?: () => void): Promise<{ ok: true; status: Record<string, unknown>; seconds: number } | { ok: false; answer: CloudPhoneToolAnswer }> {
+  /** True when the remote runner matched a native fingerprint and skipped `xcodebuild`. */
+  const fingerprintMatchedOf = (status: Record<string, unknown>): boolean => {
+    const steps = Array.isArray(status.steps) ? (status.steps as Array<Record<string, unknown>>) : [];
+    return steps.some((step) => step?.type === "fingerprint" && String(step.fingerprint ?? "").toLowerCase() === "match")
+      || String(runStepOf(status)?.status ?? "").toLowerCase() === "skipped";
+  };
+
+  /** Follows a build to its end: Revyl's last status and the seconds it took, or the failure's answer with its errors. `nearlyDone`: once, when the build step passed or was skipped via fingerprint match. */
+  async function waitForJob(account: string | null, job: string, doing: string, nearlyDone?: () => void): Promise<{ ok: true; status: Record<string, unknown>; seconds: number; reusedFingerprint: boolean } | { ok: false; answer: CloudPhoneToolAnswer }> {
     const started = Date.now();
     let told = !nearlyDone;
     for (;;) {
       const status = await accountJson(account, "build.status", { job });
       const state = String(status.status ?? "").toLowerCase();
-      if (state === "success" || state === "succeeded" || state === "completed") return { ok: true, status, seconds: Math.round((Date.now() - started) / 1000) };
+      if (state === "success" || state === "succeeded" || state === "completed") {
+        return { ok: true, status, seconds: Math.round((Date.now() - started) / 1000), reusedFingerprint: fingerprintMatchedOf(status) };
+      }
       if (state === "failed" || state === "error" || state === "cancelled" || state === "canceled" || state === "timeout") {
         return { ok: false, answer: textAnswer(await buildErrors(account, job, status), true) };
       }
-      if (!told && String(runStepOf(status)?.status ?? "").toLowerCase() === "success") {
+      const runStatus = String(runStepOf(status)?.status ?? "").toLowerCase();
+      if (!told && (runStatus === "success" || runStatus === "skipped")) {
         told = true;
         nearlyDone?.();
       }
@@ -208,7 +234,7 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     if (!ended.ok) return { ok: false, job, answer: ended.answer };
     const version = typeof ended.status.version_id === "string" ? ended.status.version_id : null;
     if (!version) return { ok: false, job, answer: textAnswer(`${doing}: the build finished but left no app.`, true) };
-    return { ok: true, version, seconds: ended.seconds, job };
+    return { ok: true, version, seconds: ended.seconds, job, ...(ended.reusedFingerprint ? { reusedFingerprint: true } : {}) };
   }
 
   /**

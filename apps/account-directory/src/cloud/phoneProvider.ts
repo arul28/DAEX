@@ -77,7 +77,9 @@ export type PhoneProviderServer = {
    * anyway: a 5xx or a timeout to the start itself, or a success it couldn't
    * read. Any other status says no phone was made (`definitelyRefused`).
    */
-  start(env: CloudEnv, input: { userId: string; label: string; device: CloudPhoneDevice | undefined; minutes: number; lastPhoneId: string | null; now: number }): Promise<{ session: PhoneSession; reused: boolean } | Response>;
+  start(env: CloudEnv, input: { userId: string; label: string; slot: string; device: CloudPhoneDevice | undefined; minutes: number; lastPhoneId: string | null; now: number }): Promise<{ session: PhoneSession; reused: boolean } | Response>;
+  /** Extends a running phone session by `minutes` (NoMac's `/extend`); absent when the server owns the time limit directly. */
+  extend?(env: CloudEnv, userId: string, phoneId: string, minutes: number): Promise<{ ok: true; session?: PhoneSession | null } | { ok: false; atLongest?: boolean; status: number; code: string }>;
   /** One phone as the provider answers it now, or null when it can't be read. */
   read(env: CloudEnv, userId: string, phoneId: string, where: PhoneWhere): Promise<PhoneRead | null>;
   /**

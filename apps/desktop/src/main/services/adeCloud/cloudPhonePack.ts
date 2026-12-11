@@ -490,6 +490,215 @@ export async function planProject(root: string, requested?: string): Promise<{ s
   return { sub, expo, pack: () => packPlanned(root, project, sub, expo) };
 }
 
+export type NomacManifestEntry = {
+  path: string;
+  size: number;
+  mtime_ms: number;
+  sha256: string;
+  kind: "file" | "executable" | "symlink";
+};
+
+export type NomacProjectSyncPlan = {
+  projectId: string;
+  entries: NomacManifestEntry[];
+  packSubset: (paths: readonly string[]) => Promise<Packed>;
+};
+
+const manifestHashCache = new Map<string, { scannedMs: number; files: Map<string, { size: number; mtimeMs: number; ctimeMs: number; ino: number; lf: boolean; sha256: string; normalizedSize: number }> }>();
+const HASH_CONCURRENCY = 8;
+const RACY_MTIME_MS = 2_000;
+
+function normalizeRemoteUrl(remote: string): string {
+  const scp = /^[\w.-]+@([^:/]+):(.+)$/.exec(remote);
+  const candidate = scp ? `ssh://${scp[1]}/${scp[2]}` : remote;
+  try {
+    const parsed = new URL(candidate);
+    return `${parsed.hostname.toLowerCase()}/${parsed.pathname.replace(/^\/+|\/+$/g, "").replace(/\.git$/, "")}`;
+  } catch {
+    return remote.replace(/\.git$/, "");
+  }
+}
+
+async function hashProjectFile(full: string, lf: boolean): Promise<{ sha256: string; size: number }> {
+  const hash = createHash("sha256");
+  let size = 0;
+  if (!lf) {
+    for await (const chunk of fs.createReadStream(full)) {
+      const buf = chunk as Buffer;
+      hash.update(buf);
+      size += buf.length;
+    }
+    return { sha256: hash.digest("hex"), size };
+  }
+  let carry = false;
+  for await (const chunk of fs.createReadStream(full)) {
+    let bytes: Buffer = carry ? Buffer.concat([Buffer.from([13]), chunk as Buffer]) : (chunk as Buffer);
+    carry = bytes.length > 0 && bytes[bytes.length - 1] === 13;
+    if (carry) bytes = bytes.subarray(0, -1);
+    const out = Buffer.from(bytes.toString("latin1").replace(/\r\n/g, "\n"), "latin1");
+    hash.update(out);
+    size += out.length;
+  }
+  if (carry) {
+    hash.update(Buffer.from([13]));
+    size += 1;
+  }
+  return { sha256: hash.digest("hex"), size };
+}
+
+/**
+ * Computes NoMac's incremental sync manifest (`op: "manifest"`) and a subset
+ * packer (`packSubset`) for only the missing paths. Reuses Windows-safe
+ * `projectFiles` + `packProjectFiles` (LF normalization, git executable bits,
+ * symlinks, mtree on Windows) and an in-memory mtime/size/inode hash cache so
+ * repeat syncs hash only changed files.
+ */
+export async function prepareNomacDeltaSync(root: string): Promise<NomacProjectSyncPlan> {
+  const realRoot = fs.realpathSync(root);
+  const project = await projectFiles(root);
+  if (!project.files.length) throw new CloudPhoneError("The project has no files to send.", "pack_failed");
+  const sortedFiles = [...project.files].sort();
+
+  // Derive stable project ID matching NoMac's CLI (`prj_<sha256(remote#rel)>` or path).
+  let idKey = realRoot;
+  try {
+    const [remoteRes, topRes] = await Promise.all([
+      run("git", ["config", "--get", "remote.origin.url"], { cwd: root }),
+      run("git", ["rev-parse", "--show-toplevel"], { cwd: root }),
+    ]);
+    const remote = remoteRes.code === 0 ? remoteRes.stdout.toString("utf8").trim() : "";
+    const top = topRes.code === 0 ? topRes.stdout.toString("utf8").trim() : "";
+    if (remote && top) {
+      const rel = path.relative(fs.realpathSync(top), realRoot).split(path.sep).join("/");
+      idKey = `${normalizeRemoteUrl(remote)}#${rel}`;
+    }
+  } catch {
+    // Non-git or no origin remote: use realRoot.
+  }
+  const projectId = `prj_${createHash("sha256").update(idKey).digest("hex").slice(0, 32)}`;
+
+  const cacheKey = pathComparisonKey(realRoot);
+  const prevCache = manifestHashCache.get(cacheKey);
+  const scannedMs = Date.now();
+  const nextCache = new Map<string, { size: number; mtimeMs: number; ctimeMs: number; ino: number; lf: boolean; sha256: string; normalizedSize: number }>();
+  const entries = new Array<NomacManifestEntry>(sortedFiles.length);
+
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < sortedFiles.length) {
+      const index = cursor++;
+      const rel = sortedFiles[index]!;
+      const full = path.join(root, ...rel.split("/"));
+      const st = await fs.promises.lstat(full);
+      const isLink = st.isSymbolicLink() || (process.platform === "win32" && project.modes.get(rel) === "120000");
+      if (isLink) {
+        const target = st.isSymbolicLink()
+          ? (await fs.promises.readlink(full)).replace(/\\/g, "/")
+          : (await fs.promises.readFile(full, "utf8")).replace(/\\/g, "/");
+        entries[index] = {
+          path: rel,
+          size: Buffer.byteLength(target, "utf8"),
+          mtime_ms: Math.floor(st.mtimeMs),
+          sha256: createHash("sha256").update(target, "utf8").digest("hex"),
+          kind: "symlink",
+        };
+        continue;
+      }
+      const needsLf = project.lf.has(rel);
+      const cached = prevCache?.files.get(rel);
+      const cacheHit = Boolean(
+        cached
+        && cached.size === st.size
+        && cached.mtimeMs === st.mtimeMs
+        && cached.ctimeMs === st.ctimeMs
+        && cached.ino === st.ino
+        && cached.lf === needsLf
+        && prevCache
+        && st.mtimeMs < prevCache.scannedMs - RACY_MTIME_MS,
+      );
+      const hashed = cacheHit
+        ? { sha256: cached!.sha256, size: cached!.normalizedSize }
+        : await hashProjectFile(full, needsLf);
+      nextCache.set(rel, {
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        ctimeMs: st.ctimeMs,
+        ino: st.ino,
+        lf: needsLf,
+        sha256: hashed.sha256,
+        normalizedSize: hashed.size,
+      });
+      const executable = process.platform === "win32"
+        ? project.modes.get(rel) === "100755"
+        : Boolean(st.mode & 0o111);
+      entries[index] = {
+        path: rel,
+        size: hashed.size,
+        mtime_ms: Math.floor(st.mtimeMs),
+        sha256: hashed.sha256,
+        kind: executable ? "executable" : "file",
+      };
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(HASH_CONCURRENCY, sortedFiles.length) }, worker));
+  manifestHashCache.set(cacheKey, { scannedMs, files: nextCache });
+
+  return {
+    projectId,
+    entries,
+    packSubset: async (paths: readonly string[]): Promise<Packed> => {
+      const wanted = new Set(paths);
+      const filtered: ProjectFiles = {
+        files: project.files.filter((file) => wanted.has(file)),
+        stats: project.stats,
+        lf: new Set([...project.lf].filter((file) => wanted.has(file))),
+        modes: project.modes,
+      };
+      return packProjectFiles(root, filtered);
+    },
+  };
+}
+
+/**
+ * When `root` is a clean git checkout at a commit already pushed to `origin`
+ * on GitHub/GitLab/Bitbucket (no dirty files, no untracked files, top-level
+ * repo), returns `{ url, ref }` for NoMac's zero-upload `/sync/git` fast path.
+ * Returns null otherwise (caller falls back to incremental delta sync).
+ */
+export async function detectCleanGitRemote(root: string): Promise<{ url: string; ref: string } | null> {
+  try {
+    const [topRes, statusRes, headRes, remoteRes] = await Promise.all([
+      run("git", ["rev-parse", "--show-toplevel"], { cwd: root }),
+      run("git", ["status", "--porcelain"], { cwd: root }),
+      run("git", ["rev-parse", "HEAD"], { cwd: root }),
+      run("git", ["config", "--get", "remote.origin.url"], { cwd: root }),
+    ]);
+    if (topRes.code !== 0 || statusRes.code !== 0 || headRes.code !== 0 || remoteRes.code !== 0) return null;
+    if (fs.realpathSync(topRes.stdout.toString("utf8").trim()) !== fs.realpathSync(root)) return null;
+    if (statusRes.stdout.toString("utf8").trim().length > 0) return null;
+    const sha = headRes.stdout.toString("utf8").trim();
+    if (!/^[0-9a-f]{40}$/i.test(sha)) return null;
+    const rawRemote = remoteRes.stdout.toString("utf8").trim();
+    const scp = /^(?:git@)?(github\.com|gitlab\.com|bitbucket\.org):(.+?)(?:\.git)?$/i.exec(rawRemote);
+    let httpsUrl: string | null = null;
+    if (scp) {
+      httpsUrl = `https://${scp[1]!.toLowerCase()}/${scp[2]!.replace(/^\/+/, "")}`;
+    } else {
+      const parsed = URL.parse(rawRemote);
+      if (parsed && (parsed.protocol === "https:" || parsed.protocol === "ssh:") && /^(github\.com|gitlab\.com|bitbucket\.org)$/i.test(parsed.hostname)) {
+        httpsUrl = `https://${parsed.hostname.toLowerCase()}${parsed.pathname.replace(/\.git$/, "")}`;
+      }
+    }
+    if (!httpsUrl) return null;
+    // Verify HEAD is actually reachable on an origin remote-tracking branch (pushed).
+    const contains = await run("git", ["branch", "-r", "--contains", sha, "origin/*"], { cwd: root });
+    if (contains.code !== 0 || !contains.stdout.toString("utf8").trim()) return null;
+    return { url: httpsUrl, ref: sha };
+  } catch {
+    return null;
+  }
+}
+
 /** A `.tar.gz` of the project's files, made with the system's tar (Windows 10+, macOS and Linux all ship one that reads `--null -T -`). */
 export async function packProject(root: string, requested?: string): Promise<PackedProject> {
   return (await planProject(root, requested)).pack();

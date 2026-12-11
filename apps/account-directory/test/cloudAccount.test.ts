@@ -8205,22 +8205,16 @@ describe("ADE Cloud iPhone", () => {
     seedPhone(phoneId, 0, clock, "live");
     expect((await open(OTHER)).status).toBeGreaterThanOrEqual(400);
     expect((await open(OWNER, "different-phone")).status).toBe(409);
-    harness.exec("update cloud_phones set provider = 'revyl' where phone_id = ?", phoneId);
-    const refusal = await open(OWNER);
-    expect(refusal.status).toBe(409);
-    const error = await refusal.text();
-    expect(error).toContain("phone_lacks");
-    expect(error).not.toMatch(/nomac|revyl/i);
-    expect(issued).toBe(0);
 
     harness.exec("update cloud_phones set provider = 'nomac', ready_at = null where phone_id = ?", phoneId);
     const response = await open(OWNER);
     expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(await response.json()).toEqual({ url: endpoint, protocol: "relay.example", token: "short-lived-session-ticket" });
+    expect(await response.json()).toEqual({ provider: "nomac", url: endpoint, protocol: "relay.example", token: "short-lived-session-ticket" });
     includeAccountKey = true;
     const leaked = await open(OWNER);
     expect(leaked.status).toBe(502);
     expect(await leaked.text()).not.toContain(harness.env.NOMAC_API_KEY);
+    expect(issued).toBe(2);
   });
 
   it.each([
@@ -8230,7 +8224,7 @@ describe("ADE Cloud iPhone", () => {
     { name: "a NoMac timeout may hide a phone it made: no second start", pick: "auto", free: false, revyl: "on", nomac: "timeout", needs: undefined, status: 502, code: "phone_unavailable", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a free plan's phone is NoMac's alone", pick: "auto", free: true, revyl: "on", nomac: "ok", needs: undefined, status: 200, code: null, asked: ["nomac"], phones: 1, revylSpentUsd: 0 },
     { name: "a tunnel can start on a Free phone", pick: "auto", free: true, revyl: "on", nomac: "ok", needs: ["tunnel"], status: 200, code: null, asked: ["nomac"], phones: 1, revylSpentUsd: 0 },
-    { name: "a Paid tunnel stays on a tunnel-capable phone if its start is refused", pick: "auto", free: false, revyl: "on", nomac: "refused", needs: ["tunnel"], status: 400, code: "phone_unavailable", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
+    { name: "a Paid tunnel falls back to Revyl when NoMac refuses", pick: "auto", free: false, revyl: "on", nomac: "refused", needs: ["tunnel"], status: 503, code: "phone_unavailable", asked: ["nomac", "revyl"], phones: 0, revylSpentUsd: 0 },
     { name: "a free plan NoMac refuses is told it is busy, never sent to Revyl", pick: "auto", free: true, revyl: "on", nomac: "refused", needs: undefined, status: 503, code: "phone_busy", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a free plan's lost NoMac answer is not called busy", pick: "auto", free: true, revyl: "on", nomac: "down", needs: undefined, status: 502, code: "phone_unavailable", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a paid start that needs what only Revyl does goes straight to Revyl", pick: "auto", free: false, revyl: "on", nomac: "ok", needs: ["perf"], status: 503, code: "phone_unavailable", asked: ["revyl"], phones: 0, revylSpentUsd: 0 },
@@ -8239,7 +8233,7 @@ describe("ADE Cloud iPhone", () => {
     { name: "a paid plan past its Revyl limit is busy for a need only Revyl does, never on NoMac that can't", pick: "auto", free: false, revyl: "on", nomac: "ok", needs: ["orientation"], status: 503, code: "phone_busy", asked: [], phones: 1, revylSpentUsd: 20 },
     { name: "needs no one phone does start nothing", pick: "auto", free: false, revyl: "on", nomac: "ok", needs: ["tests", "perf"], status: 409, code: "phone_lacks", asked: [], phones: 0, revylSpentUsd: 0 },
     { name: "a need both do stays on NoMac first", pick: "auto", free: false, revyl: "on", nomac: "ok", needs: ["launchEnv"], status: 200, code: null, asked: ["nomac"], phones: 1, revylSpentUsd: 0 },
-    { name: "a tester's pick that can't do a need starts nothing", pick: "revyl", free: false, revyl: "on", nomac: "ok", needs: ["tests"], status: 409, code: "phone_lacks", asked: [], phones: 0, revylSpentUsd: 0 },
+    { name: "a tester's soft preference falls back to the capable provider when its preferred provider lacks a need", pick: "revyl", free: false, revyl: "on", nomac: "ok", needs: ["tests"], status: 200, code: null, asked: ["nomac"], phones: 1, revylSpentUsd: 0 },
     { name: "a fallback that can't do a need is left out", pick: "auto", free: false, revyl: "on", nomac: "refused", needs: ["tests"], status: 400, code: "phone_unavailable", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a tester's NoMac pick never falls back to Revyl", pick: "nomac", free: false, revyl: "on", nomac: "refused", needs: undefined, status: 400, code: "phone_unavailable", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a tester's Revyl pick goes to Revyl, on a free plan too", pick: "revyl", free: true, revyl: "on", nomac: "ok", needs: undefined, status: 503, code: "phone_unavailable", asked: ["revyl"], phones: 0, revylSpentUsd: 0 },
@@ -8262,6 +8256,248 @@ describe("ADE Cloud iPhone", () => {
     if (code === "phone_busy") expect(error?.message.includes("paid plan")).toBe(free);
     expect(calls).toEqual(asked);
     expect(harness.rows("select phone_id from cloud_phones where user_id = ?", OWNER)).toHaveLength(phones);
+  });
+
+  it("enforces strictProvider: true when a tester opts out of soft preference fallback", async () => {
+    seedPhoneTester("revyl", "on");
+    const calls = phoneStartNetwork("ok");
+    const strict = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac", "revyl"], needs: ["tests"], strictProvider: true });
+    expect(strict.status).toBe(409);
+    const body = await strict.json() as { error: { code: string; message: string } };
+    expect(body.error.code).toBe("phone_lacks");
+    expect(body.error.message).not.toMatch(/nomac|revyl/i);
+    expect(calls).toEqual([]);
+  });
+
+  it("provisions, heartbeats, and revokes Revyl relays on /cloud/phone/tunnel", async () => {
+    seedPhoneTester("revyl", "on");
+    harness.insert("cloud_phone_revyl", { user_id: OWNER, external_id: `ade-${OWNER}`, app_id: null, created_at: clock, updated_at: clock });
+    seedPhone("rev_1", 0, clock, "live", false, { provider: "revyl" });
+    const inner = harness.net.fetchStub;
+    const relayCalls: Array<{ method: string; url: string; body?: unknown }> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("/session-credentials")) {
+        return new Response(JSON.stringify({ credential: { secret: "rvs_test" } }), { status: 201 });
+      }
+      if (url.startsWith("https://backend.revyl.ai/api/v1/hotreload/relays")) {
+        const method = init?.method ?? "GET";
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        relayCalls.push({ method, url, body });
+        if (method === "POST" && url.endsWith("/hotreload/relays")) {
+          return Response.json({
+            relay_id: "rel_abc",
+            public_url: "https://relay.revyl.ai/r/rel_abc",
+            connect_url: "wss://relay.revyl.ai/connect/rel_abc",
+            connect_token: "ct_secret",
+            expires_at: new Date(clock + 600_000).toISOString(),
+          });
+        }
+        if (method === "POST" && url.endsWith("/rel_abc/heartbeat")) {
+          return Response.json({ active: true });
+        }
+        if (method === "DELETE" && url.endsWith("/rel_abc")) {
+          return new Response(null, { status: 204 });
+        }
+      }
+      return inner(input, init);
+    });
+
+    const created = await harness.send(OWNER, "POST", "/cloud/phone/tunnel", { phoneId: "rev_1" });
+    expect(created.status).toBe(200);
+    expect(await created.json()).toEqual({
+      provider: "revyl",
+      relayId: "rel_abc",
+      publicUrl: "https://relay.revyl.ai/r/rel_abc",
+      connectUrl: "wss://relay.revyl.ai/connect/rel_abc",
+      connectToken: "ct_secret",
+      expiresAt: new Date(clock + 600_000).toISOString(),
+    });
+
+    const hb = await harness.send(OWNER, "POST", "/cloud/phone/tunnel", { action: "heartbeat", phoneId: "rev_1", relayId: "rel_abc" });
+    expect(hb.status).toBe(200);
+    expect(await hb.json()).toEqual({ ok: true, active: true, relayId: "rel_abc", expiresAt: null });
+
+    const rev = await harness.send(OWNER, "POST", "/cloud/phone/tunnel", { action: "revoke", phoneId: "rev_1", relayId: "rel_abc" });
+    expect(rev.status).toBe(200);
+    expect(await rev.json()).toEqual({ ok: true, relayId: "rel_abc" });
+    expect(relayCalls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      "POST https://backend.revyl.ai/api/v1/hotreload/relays",
+      "POST https://backend.revyl.ai/api/v1/hotreload/relays/rel_abc/heartbeat",
+      "DELETE https://backend.revyl.ai/api/v1/hotreload/relays/rel_abc",
+    ]);
+  });
+
+  it("supports Revyl install_async, install_status, and X-Revyl-Substitute-Gateway-Status fidelity", async () => {
+    seedPhoneTester("revyl", "on");
+    harness.insert("cloud_phone_revyl", { user_id: OWNER, external_id: `ade-${OWNER}`, app_id: "app_1", created_at: clock, updated_at: clock });
+    seedPhone("rev_async", 0, clock, "live", false, { provider: "revyl", provider_ref: "wf_1" });
+    const versionId = "11111111-1111-4111-8111-111111111111";
+    const inner = harness.net.fetchStub;
+    const seenHeaders: Array<{ url: string; sub: string | null }> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("/session-credentials")) {
+        return new Response(JSON.stringify({ credential: { secret: "rvs_test" } }), { status: 201 });
+      }
+      if (url.startsWith("https://backend.revyl.ai/")) {
+        seenHeaders.push({ url, sub: new Headers(init?.headers).get("X-Revyl-Substitute-Gateway-Status") });
+        if (url.includes(`/apps/builds/${versionId}`)) {
+          return Response.json({ id: versionId, app_id: "app_1", download_url: "https://cdn.revyl.ai/app.zip", metadata: { bundle_id: "com.example.App" } });
+        }
+        if (url.includes("/execution/device-proxy/wf_1/install_async")) {
+          return Response.json({ install_id: "inst_42", status: "accepted" }, { status: 202 });
+        }
+        if (url.includes("/execution/device-proxy/wf_1/install_status/inst_42")) {
+          return Response.json({ install_id: "inst_42", status: "completed", result: { success: true, bundle_id: "com.example.App" } });
+        }
+        if (url.includes("/execution/device-proxy/wf_1/network_requests")) {
+          // Simulate Revyl returning 500 with X-Revyl-Gateway-Status: 504 so Cloudflare preserves JSON body.
+          return new Response(JSON.stringify({ error: "worker timed out" }), {
+            status: 500,
+            headers: { "content-type": "application/json", "X-Revyl-Gateway-Status": "504" },
+          });
+        }
+      }
+      return inner(input, init);
+    });
+
+    const started = await harness.send(OWNER, "POST", "/cloud/phone/call", {
+      phoneId: "rev_async",
+      action: "build.install",
+      body: { version_id: versionId, async: true },
+    });
+    expect(started.status).toBe(202);
+    expect(await started.json()).toMatchObject({ install_id: "inst_42", status: "accepted", bundle_id: "com.example.App" });
+
+    const polled = await harness.send(OWNER, "POST", "/cloud/phone/call", {
+      phoneId: "rev_async",
+      action: "proxy.install_status/inst_42",
+    });
+    expect(polled.status).toBe(200);
+    expect(await polled.json()).toMatchObject({ status: "completed", result: { success: true, bundle_id: "com.example.App" } });
+
+    const gw = await harness.send(OWNER, "POST", "/cloud/phone/call", {
+      phoneId: "rev_async",
+      action: "proxy.network_requests",
+    });
+    expect(gw.status).toBe(504);
+    expect(await gw.json()).toEqual({ error: "worker timed out" });
+    expect(seenHeaders.filter((h) => h.url.includes("/device-proxy/")).every((h) => h.sub === "true")).toBe(true);
+  });
+
+  it("handles NoMac phone.queued webhook calmly without billing and extends active sessions up to 8h", async () => {
+    seedPhoneAccount();
+    harness.env.CLOUD_PHONE_ACCESS = "all";
+    seedPhone("ses_q1", 0, clock, "live", false, { ready_at: null });
+
+    const whRes = await nomacDelivery(
+      "ses_q1",
+      clock,
+      "phone.queued",
+      { state: "queued", ready_at: null, queue_expires_at: new Date(clock + 180_000).toISOString() },
+    );
+    expect(whRes.status).toBe(200);
+    const queuedRow = harness.rows<{ state: string; billed_seconds: number; ready_at: number | null }>(
+      "select state, billed_seconds, ready_at from cloud_phones where phone_id = ?",
+      "ses_q1",
+    )[0]!;
+    expect(queuedRow.state).toBe("live");
+    expect(queuedRow.billed_seconds).toBe(0);
+    expect(queuedRow.ready_at).toBeNull();
+
+    // Extend active session via POST /cloud/phone/extend up to 8h ceiling.
+    harness.exec("update cloud_phones set ready_at = ? where phone_id = ?", clock, "ses_q1");
+    const inner = harness.net.fetchStub;
+    const at = (ms: number) => new Date(ms).toISOString();
+    let extendCalls = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url === "https://nomac.app/api/v1/simulator/sessions/ses_q1" && (!init?.method || init.method === "GET")) {
+        return Response.json({ session: { id: "ses_q1", state: "ready", label: `ade:${OWNER}`, device: "iphone", created_at: at(clock), ready_at: at(clock) } });
+      }
+      if (url === "https://nomac.app/api/v1/simulator/sessions/ses_q1/extend") {
+        extendCalls += 1;
+        return Response.json({ ok: true, session: { id: "ses_q1", state: "ready", label: `ade:${OWNER}`, device: "iphone", created_at: at(clock), ready_at: at(clock) } });
+      }
+      return inner(input, init);
+    });
+    const ext = await harness.send(OWNER, "POST", "/cloud/phone/extend", { phoneId: "ses_q1", minutes: 120 });
+    expect(ext.status).toBe(200);
+    const extJson = await ext.json() as { ok: boolean; phoneId: string; extendedMinutes: number; maxEndAt: number };
+    expect(extJson.ok).toBe(true);
+    expect(extJson.phoneId).toBe("ses_q1");
+    expect(extJson.extendedMinutes).toBe(100);
+    expect(extendCalls).toBe(1);
+
+    // Once past 8h ceiling, further extend refuses with 409 phone_at_longest.
+    harness.exec("update cloud_phones set created_at = ?, ready_at = ? where phone_id = ?", clock - 480 * 60_000, clock - 480 * 60_000, "ses_q1");
+    const capped = await harness.send(OWNER, "POST", "/cloud/phone/extend", { phoneId: "ses_q1", minutes: 60 });
+    expect(capped.status).toBe(409);
+    expect((await capped.json() as { error: { code: string } }).error.code).toBe("phone_at_longest");
+  });
+
+  it("enforces max_phones = 1 for regular users, allows tester multi-slot concurrency with slot labels, and divides allowance safely", async () => {
+    seedPhoneAccount();
+    harness.env.CLOUD_PHONE_ACCESS = "all";
+    const labels: string[] = [];
+    let nextSeq = 0;
+    const inner = harness.net.fetchStub;
+    const at = (ms: number) => new Date(ms).toISOString();
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+      if (url === "https://nomac.app/api/v1/simulator/sessions" && method === "POST") {
+        const body = JSON.parse(String(init?.body)) as { label?: string };
+        labels.push(body.label ?? "");
+        nextSeq += 1;
+        return Response.json({
+          session: { id: `ses_slot_${nextSeq}`, state: "ready", label: body.label ?? `ade:${OWNER}`, device: "iphone", created_at: at(clock), ready_at: at(clock) },
+          reused: false,
+        }, { status: 201 });
+      }
+      if (/\/api\/v1\/simulator\/sessions\/ses_slot_\d+\/token$/.test(url)) {
+        return Response.json({ token: `nmp_slot_${nextSeq}`, expires_at: at(clock + 3_600_000) });
+      }
+      if (/\/api\/v1\/simulator\/sessions\/ses_slot_\d+$/.test(url) && method === "GET") {
+        return Response.json({ session: { id: url.split("/").pop(), state: "ready", label: `ade:${OWNER}`, device: "iphone", created_at: at(clock), ready_at: at(clock) } });
+      }
+      return inner(input, init);
+    });
+
+    // 1. Regular user (max_phones = 1) starts default slot, then second slot is refused 403 phone_limit_reached.
+    const s1 = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac"] });
+    expect(s1.status).toBe(200);
+    const s2Denied = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac"], slot: "b" });
+    expect(s2Denied.status).toBe(403);
+    expect((await s2Denied.json() as { error: { code: string } }).error.code).toBe("phone_limit_reached");
+
+    // 2. Grant tester max_phones = 2: second slot succeeds with label ade:<userId>:b, third slot is refused 409 phone_limit_reached.
+    harness.insert("cloud_phone_beta", { user_id: OWNER, email: "tester@example.com", added_at: clock, provider: null, max_phones: 2 });
+    const s2Ok = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac"], slot: "b" });
+    expect(s2Ok.status).toBe(200);
+    expect(labels).toEqual([`ade:${OWNER}`, `ade:${OWNER}:b`]);
+
+    const s3Denied = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac"], slot: "c" });
+    expect(s3Denied.status).toBe(409);
+    expect((await s3Denied.json() as { error: { code: string } }).error.code).toBe("phone_limit_reached");
+
+    // 3. Enforce allowance divides remaining allowed minutes across both concurrent live phones (floor(allowed / 2)).
+    // 40_000 milli = 40 phone minutes remaining -> divided across 2 live phones = 20 min each.
+    harness.exec("update cloud_accounts set included_milli = 40000, used_milli = 0 where user_id = ?", OWNER);
+    harness.exec("update cloud_phones set ready_at = ? where user_id = ? and state = 'live'", clock, OWNER);
+    const { enforcePhoneAllowance } = await import("../src/cloud/phones");
+    await enforcePhoneAllowance(harness.env, OWNER, clock);
+    const rows = harness.rows<{ phone_id: string; stop_at: number | null }>(
+      "select phone_id, stop_at from cloud_phones where user_id = ? and state = 'live' order by phone_id",
+      OWNER,
+    );
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.stop_at).not.toBeNull();
+      const diffMinutes = Math.round(((row.stop_at ?? 0) - clock) / 60_000);
+      expect(diffMinutes).toBe(20);
+    }
   });
 
   /**

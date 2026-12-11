@@ -184,14 +184,20 @@ function xcodeFindSteps(named: string | null): string[] {
  * - `ios/.xcode.env.local` names this runner's node, so React Native's
  *   bundling phase inside Xcode finds it whatever PATH Xcode gives it.
  */
-function expoSteps(): string[] {
+/**
+ * An Expo app's package-install step, run in `setup_steps` before Revyl's
+ * native fingerprint check so `@expo/fingerprint` can evaluate the app and
+ * skip `build_steps` (`fingerprint:match` / `step:skipped`) when native inputs
+ * have not changed.
+ */
+function expoInstallSteps(): string[] {
   const lockfiles = NODE_LOCKFILES.join(" ");
   return [
     "export CI=1",
     "APP=$(pwd)",
     "LOCKDIR=$APP",
     "LOCK=",
-    // The nearest lockfile, from the app's folder up to the upload's top: a workspace's app installs from its root.
+    // The nearest lockfile, from the app's folder up to the upload's top (or parent workspace): a workspace's app installs from its root.
     "D=$APP",
     `while [ -z "$LOCK" ]; do for f in ${lockfiles}; do if [ -f "$D/$f" ]; then LOCK=$f; LOCKDIR=$D; break; fi; done; if [ "$D" = "$ROOT" ] || [ "$D" = / ]; then break; fi; D=$(dirname "$D"); done`,
     'cd "$LOCKDIR"',
@@ -206,6 +212,21 @@ function expoSteps(): string[] {
     // npm's is `npm install` then: `npm ci` would delete the cached node_modules first.
     'if [ -n "$LOCK" ] && [ -d node_modules ] && [ -d "$APP/node_modules" ] && cmp -s "$LOCK" node_modules/.ade-lockfile; then echo "DAEX: packages from the cache match $LOCK; checking them ($PM)."; case "$PM" in npm|npm-install) npm install --no-audit --no-fund ;; *) ade_install ;; esac; else echo "DAEX: installing packages ($PM)."; ade_install; if [ -n "$LOCK" ] && [ -d node_modules ]; then cp "$LOCK" node_modules/.ade-lockfile; fi; fi',
     'cd "$APP"',
+  ];
+}
+
+/**
+ * An Expo app's native iOS preparation steps (`expo prebuild`, `.xcode.env.local`,
+ * `pod install`), run in `build_steps` after Revyl's fingerprint check.
+ */
+function expoNativeSteps(): string[] {
+  const lockfiles = NODE_LOCKFILES.join(" ");
+  return [
+    "export CI=1",
+    "APP=$(pwd)",
+    "LOCKDIR=$APP",
+    "D=$APP",
+    `while true; do FOUND=; for f in ${lockfiles}; do if [ -f "$D/$f" ]; then FOUND=$f; LOCKDIR=$D; break; fi; done; if [ -n "$FOUND" ] || [ "$D" = "$ROOT" ] || [ "$D" = / ]; then break; fi; D=$(dirname "$D"); done`,
     'EXPO=./node_modules/.bin/expo',
     'if [ ! -x "$EXPO" ]; then EXPO="$LOCKDIR/node_modules/.bin/expo"; fi',
     "if [ -z \"$(find ios -maxdepth 1 -name '*.xcodeproj' 2>/dev/null | head -n 1)\" ]; then",
@@ -223,6 +244,10 @@ function expoSteps(): string[] {
     FIND_WS,
     FIND_PJ,
   ];
+}
+
+function expoSteps(): string[] {
+  return [...expoInstallSteps(), ...expoNativeSteps()];
 }
 
 /**
@@ -360,24 +385,70 @@ export function buildCaches(input: Pick<RevylBuildInput, "sub" | "cacheKey" | "l
   return caches;
 }
 
+/** `setup_steps` command for an Expo project: installs packages before Revyl's fingerprint step. */
+function expoSetupCommand(sub: string): string {
+  const { folder } = buildFolderOf(sub);
+  return [
+    ...SCRIPT_START,
+    // Works whether the runner starts at archive root or already inside `source_subdir`.
+    ...(folder !== "." ? [`if [ ! -f package.json ] && [ -d ${shellQuote(folder)} ]; then cd ${shellQuote(folder)}; fi`] : []),
+    ...expoInstallSteps(),
+  ].join("\n");
+}
+
+/** `build_steps` command for an Expo project after `setup_steps` and Revyl's fingerprint check. */
+function expoBuildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "configuration" | "clean">): string {
+  const { folder } = buildFolderOf(input.sub);
+  const defaultScheme = "if [ -z \"$SCHEME\" ]; then if [ -n \"$WS\" ]; then SCHEME=$(basename \"$WS\" .xcworkspace); else SCHEME=$(basename \"$PJ\" .xcodeproj); fi; fi";
+  return [
+    ...SCRIPT_START,
+    ...(folder !== "." ? [`if [ ! -f package.json ] && [ -d ${shellQuote(folder)} ]; then cd ${shellQuote(folder)}; fi`] : []),
+    ...expoNativeSteps(),
+    "if [ -n \"$WS\" ]; then set -- -workspace \"$WS\"; elif [ -n \"$PJ\" ]; then set -- -project \"$PJ\"; else echo 'No Xcode workspace or project found to build. Pass --path <folder>: the folder inside the project with the .xcodeproj or .xcworkspace.' >&2; exit 65; fi",
+    `SCHEME=${shellQuote(input.scheme ?? "")}`,
+    defaultScheme,
+    "if [ -z \"$SCHEME\" ]; then echo 'No scheme found to build.' >&2; exit 65; fi",
+    "echo \"DAEX: building $SCHEME (" + input.configuration + ")\"",
+    "mkdir -p \"$ROOT/build\"",
+    "LOG=\"$ROOT/build/ade-xcodebuild.log\"",
+    "CODE_FILE=\"$ROOT/build/ade-xcodebuild.code\"",
+    `CLEAN=${input.clean ? "clean" : ""}`,
+    `ade_xcodebuild() { if xcodebuild "$@" -scheme "$SCHEME" -configuration ${input.configuration} -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$ROOT/build" ARCHS=arm64 CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES $CLEAN build; then echo 0 > "$CODE_FILE"; else echo $? > "$CODE_FILE"; fi; }`,
+    ...xcodebuildWithMetalSteps("building"),
+  ].join("\n");
+}
+
 /**
- * The recipe Revyl builds (`POST /apps/remote`): ADE's own step on the image
- * it picked, with its path caches. One step, whatever the project: a later
- * kind of build (a signed release) is another `build_steps` entry and
- * artifact here, never a command from the brain.
+ * The recipe Revyl builds (`POST /apps/remote`): ADE's own step(s) on the image
+ * it picked, with its path caches and native build fingerprinting.
+ *
+ * Keeping dependency setup in `setup_steps` and Xcode compilation in `build_steps`
+ * (with `framework: "expo"` for Expo apps and `source_subdir` when nested) lets
+ * Revyl's runner compute a native fingerprint and skip `build_steps`
+ * (`fingerprint:match` / `step:skipped`) when native inputs are unchanged.
  */
-function revylRecipe(app: string, input: RevylBuildInput): Record<string, unknown> {
+export function revylRecipe(app: string, input: RevylBuildInput): Record<string, unknown> {
+  const { folder } = buildFolderOf(input.sub);
+  const setupSteps = !input.prebuilt && input.expo
+    ? [{ name: "Install packages", command: expoSetupCommand(input.sub), type: "run" }]
+    : undefined;
+  const buildSteps = [input.prebuilt
+    ? { name: "Hand back the app", command: "set -eu\nls -d ./*.app", type: "run" }
+    : input.expo
+      ? { name: "Build the app", command: expoBuildCommand(input), type: "run" }
+      : { name: "Build the app", command: buildCommand(input), type: "run" }];
   return {
     app_id: app,
     artifacts: [{ name: "app", path: input.prebuilt ? "*.app" : `build/Build/Products/${input.configuration}-iphonesimulator/*.app`, type: "app" }],
-    build_steps: [input.prebuilt
-      ? { name: "Hand back the app", command: "set -eu\nls -d ./*.app", type: "run" }
-      : { name: "Build the app", command: buildCommand(input), type: "run" }],
-    framework: "ios",
+    ...(setupSteps ? { setup_steps: setupSteps } : {}),
+    build_steps: buildSteps,
+    framework: input.expo ? "expo" : "ios",
     platform: "ios",
     profile: "ade",
     image: input.image,
-    ...(input.prebuilt ? {} : { caches: buildCaches(input) }),
+    ...(!input.prebuilt && input.expo && folder !== "." ? { source_subdir: folder } : {}),
+    // Clean builds bypass path caches and fingerprint reuse (`clean_build: true` in `startOnRunner`).
+    ...(input.prebuilt || input.clean ? {} : { caches: buildCaches(input) }),
   };
 }
 
@@ -549,9 +620,17 @@ export async function startOnRunner(
   claim: string,
   recipe: Record<string, unknown>,
   sourceKey: string,
+  options: { clean?: boolean } = {},
 ): Promise<{ answer: RevylAnswer; refused: boolean }> {
   const answer = await workspaceJson(env, workspace, "POST", "/apps/remote", {
-    body: { build_definition_hash: await sha256Hex(JSON.stringify(recipe)), git_branch_name: "ade", recipe, source: { key: sourceKey, type: "archive" }, timeout_seconds: REVYL_BUILD_MAX_SECONDS },
+    body: {
+      build_definition_hash: await sha256Hex(JSON.stringify(recipe)),
+      git_branch_name: "ade",
+      recipe,
+      source: { key: sourceKey, type: "archive" },
+      timeout_seconds: REVYL_BUILD_MAX_SECONDS,
+      ...(options.clean ? { clean_build: true } : {}),
+    },
     timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
   });
   const buildJob = typeof answer.body?.build_job_id === "string" ? answer.body.build_job_id : null;
@@ -639,7 +718,7 @@ export async function routeRevylBuild(
   });
   const claim = await claimBuild(env, workspace, phoneId, now, onEnded);
   if (!claim) return buildRunning();
-  const started = await startOnRunner(env, workspace, claim, recipe, build.sourceKey);
+  const started = await startOnRunner(env, workspace, claim, recipe, build.sourceKey, { clean: build.clean });
   if (started.refused) await unclaimBuild(env, claim);
   const { answer } = started;
   logCloud("cloud.phone_revyl_build", { userId, status: answer.status, withPhone: phoneId != null, image: build.image, expo: build.expo });
