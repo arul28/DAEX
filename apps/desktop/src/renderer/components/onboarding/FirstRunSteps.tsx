@@ -99,6 +99,7 @@ export function useFirstRunSteps({
     // A user finishing first-run setup just agreed to the current policy; never
     // ambush them with "We updated our Privacy Policy" immediately afterward.
     markPrivacyPolicyNoticeSeen();
+    markOnboardingStarted();
     setPhase("done");
     void window.ade.app.markWelcomeVideoSeen("completed").catch(() => undefined);
     onFinish?.(result);
