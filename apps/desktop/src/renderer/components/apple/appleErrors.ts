@@ -34,12 +34,14 @@ import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
  * `String(error)` never reaches JSX from anywhere in the pane.
  */
 
-export type AppleErrorAction = "start" | "reconnect" | "reinstall";
+export type AppleErrorAction = "start" | "reconnect" | "reinstall" | "wake";
 
 export type AppleErrorDescription = {
   sentence: string;
   detail: string;
   action?: AppleErrorAction;
+  /** Calm non-error notice (e.g. a sleeping cloud computer): render without red error chrome or Report. */
+  notice?: boolean;
 };
 
 export const APPLE_GENERIC_ERROR_SENTENCE = "Something went wrong with the simulator.";
@@ -78,6 +80,7 @@ type Rule = {
   test: (haystack: string) => boolean;
   sentence: string;
   action?: AppleErrorAction;
+  notice?: boolean;
 };
 
 const includes = (needle: string) => (haystack: string) => haystack.includes(needle);
@@ -88,6 +91,19 @@ const matches = (pattern: RegExp) => (haystack: string) => pattern.test(haystack
  * "Device not booted" answer must not read as the helper being missing.
  */
 const RULES: readonly Rule[] = [
+  // A sleeping cloud computer or remote connect backoff is a calm state, not a red simulator error.
+  {
+    test: matches(/the computer is asleep/i),
+    sentence: "This lane's computer is asleep.",
+    action: "wake",
+    notice: true,
+  },
+  {
+    test: matches(/REMOTE_CONNECT_BACKOFF|service connection failed recently/i),
+    sentence: "Waiting to reconnect to this computer.",
+    action: "reconnect",
+    notice: true,
+  },
   {
     // The browser's own wording for a fetch that never got an HTTP answer:
     // connection refused, a CORS preflight the helper did not answer, or a
@@ -182,7 +198,12 @@ export function describeAppleError(error: unknown): AppleErrorDescription {
   const haystack = `${codeOf(error)} ${stripped}`;
   for (const rule of RULES) {
     if (rule.test(haystack)) {
-      return { sentence: rule.sentence, detail, ...(rule.action ? { action: rule.action } : {}) };
+      return {
+        sentence: rule.sentence,
+        detail,
+        ...(rule.action ? { action: rule.action } : {}),
+        ...(rule.notice ? { notice: true } : {}),
+      };
     }
   }
   return { sentence: APPLE_GENERIC_ERROR_SENTENCE, detail };

@@ -40,6 +40,10 @@ import {
 import { AppleDeviceLoadingCard, type AppleLoadingStage } from "./AppleDeviceLoadingCard";
 import { AppleDevicePicker } from "./AppleDevicePicker";
 import { READABLE_TOAST_DURATION_MS, showToast } from "../app/toast/toastStore";
+import { adeCloudCloudComputersNow, adeCloudLaneComputerForMachine } from "../../state/adeCloudLaneIndex";
+import { noteCloudPersonStart } from "../../state/cloudAdsSent";
+import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
+import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 import { AppleDeviceConfirmBar } from "./AppleDeviceConfirmBar";
 import { AppleDeviceRail } from "./AppleDeviceRail";
 import { DEVICE_RAIL_WIDTH } from "../device/DeviceRail";
@@ -864,10 +868,33 @@ function AppleDevicePaneOnMachine({
 
   const handleStripAction = useCallback((action: AppleErrorAction) => {
     setError(null);
-    if (action === "start") restart();
-    else if (action === "reconnect") stream.reconnect();
+    if (action === "start") {
+      restart();
+    } else if (action === "reconnect") {
+      stream.reconnect();
+    } else if (action === "wake") {
+      const pin = runtimePinRef.current;
+      const machineKey = pin.kind === "remote" ? savedChatsMachineKey(pin.targetId) : null;
+      const instanceId = machineKey
+        ? (adeCloudLaneComputerForMachine({ machineKey })?.instanceId
+          ?? adeCloudCloudComputersNow().find((c) => c.machineKey?.toLowerCase() === machineKey.toLowerCase())?.instanceId
+          ?? null)
+        : null;
+      const machineAction = window.ade.cloud?.machineAction;
+      if (instanceId && machineAction) {
+        void noteCloudPersonStart(instanceId)
+          .then(() => machineAction({ instanceId, action: "wake" }))
+          .then(() => {
+            refreshCloudMachines();
+            refreshList();
+          })
+          .catch((cause: unknown) => setError(cause));
+      } else {
+        refreshList();
+      }
+    }
     // `reinstall` has nothing to press: the sentence IS the instruction.
-  }, [restart, stream]);
+  }, [refreshList, restart, stream]);
 
   /* ── viewport ──────────────────────────────────────────────────────────── */
 

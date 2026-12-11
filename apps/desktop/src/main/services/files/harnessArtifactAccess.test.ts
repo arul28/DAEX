@@ -1,0 +1,105 @@
+import { promises as fsp } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { isLikelyHarnessArtifactPath } from "../../../shared/harnessArtifactPaths";
+import {
+  readAllowedHarnessArtifact,
+  resolveAllowedHarnessArtifactPath,
+} from "./harnessArtifactAccess";
+
+describe("harnessArtifactAccess security boundary", () => {
+  let fakeHome = "";
+  let outsideDir = "";
+
+  beforeEach(async () => {
+    fakeHome = await fsp.mkdtemp(path.join(os.tmpdir(), "ade-harness-home-"));
+    outsideDir = await fsp.mkdtemp(path.join(os.tmpdir(), "ade-harness-outside-"));
+    await fsp.mkdir(path.join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123"), { recursive: true });
+    await fsp.mkdir(path.join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123", ".system_generated"), { recursive: true });
+    await fsp.mkdir(path.join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123", ".user_uploaded"), { recursive: true });
+    await fsp.mkdir(path.join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123", "nested"), { recursive: true });
+    await fsp.mkdir(path.join(fakeHome, ".claude", "plans", "nested"), { recursive: true });
+  });
+
+  afterEach(async () => {
+    if (fakeHome) await fsp.rm(fakeHome, { recursive: true, force: true });
+    if (outsideDir) await fsp.rm(outsideDir, { recursive: true, force: true });
+  });
+
+  it("allows direct .md and .txt files in Antigravity brain and Claude plans directories", async () => {
+    const brainMd = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123", "implementation_plan.md");
+    const brainTxt = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123", "notes.txt");
+    const claudePlan = path.join(fakeHome, ".claude", "plans", "phase1-plan.md");
+    await fsp.writeFile(brainMd, "# Plan\nHello", "utf8");
+    await fsp.writeFile(brainTxt, "Plain text", "utf8");
+    await fsp.writeFile(claudePlan, "# Claude Plan", "utf8");
+
+    expect(await resolveAllowedHarnessArtifactPath(brainMd, { homeDir: fakeHome })).toBe(await fsp.realpath(brainMd));
+    expect(await resolveAllowedHarnessArtifactPath(brainTxt, { homeDir: fakeHome })).toBe(await fsp.realpath(brainTxt));
+    expect(await resolveAllowedHarnessArtifactPath("~/.claude/plans/phase1-plan.md", { homeDir: fakeHome })).toBe(
+      await fsp.realpath(claudePlan),
+    );
+
+    const loaded = await readAllowedHarnessArtifact(brainMd, { homeDir: fakeHome });
+    expect(loaded.kind).toBe("markdown");
+    expect(loaded.title).toBe("implementation_plan.md");
+    expect(loaded.content).toBe("# Plan\nHello");
+    expect(loaded.truncated).toBe(false);
+  });
+
+  it("blocks .system_generated, .user_uploaded, dotfiles, nested subdirs, and non-markdown extensions", async () => {
+    const sysGen = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123", ".system_generated", "out.md");
+    const userUp = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123", ".user_uploaded", "note.md");
+    const dotfile = path.join(fakeHome, ".claude", "plans", ".secret.md");
+    const nestedBrain = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123", "nested", "plan.md");
+    const nestedPlan = path.join(fakeHome, ".claude", "plans", "nested", "plan.md");
+    const jsonFile = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123", "transcript.jsonl");
+    const shellFile = path.join(fakeHome, ".claude", "plans", "run.sh");
+
+    for (const file of [sysGen, userUp, dotfile, nestedBrain, nestedPlan, jsonFile, shellFile]) {
+      await fsp.writeFile(file, "blocked", "utf8");
+      expect(await resolveAllowedHarnessArtifactPath(file, { homeDir: fakeHome })).toBeNull();
+    }
+  });
+
+  it("defends against .. traversal and symlink escapes outside the allowlisted root", async () => {
+    const secretFile = path.join(outsideDir, "secret.md");
+    await fsp.writeFile(secretFile, "TOP SECRET", "utf8");
+
+    const symlinkInPlans = path.join(fakeHome, ".claude", "plans", "escape.md");
+    const symlinkInBrain = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123", "escape.md");
+    await fsp.symlink(secretFile, symlinkInPlans);
+    await fsp.symlink(secretFile, symlinkInBrain);
+
+    expect(await resolveAllowedHarnessArtifactPath(symlinkInPlans, { homeDir: fakeHome })).toBeNull();
+    expect(await resolveAllowedHarnessArtifactPath(symlinkInBrain, { homeDir: fakeHome })).toBeNull();
+
+    const traversal = path.join(fakeHome, ".claude", "plans", "..", "..", "outside.md");
+    expect(await resolveAllowedHarnessArtifactPath(traversal, { homeDir: fakeHome })).toBeNull();
+
+    await expect(readAllowedHarnessArtifact(symlinkInPlans, { homeDir: fakeHome })).rejects.toThrow(/outside allowed/);
+  });
+
+  it("caps read size and marks truncated files", async () => {
+    const bigPlan = path.join(fakeHome, ".claude", "plans", "big.txt");
+    await fsp.writeFile(bigPlan, "a".repeat(4096), "utf8");
+
+    const loaded = await readAllowedHarnessArtifact(bigPlan, { homeDir: fakeHome, maxBytes: 1024 });
+    expect(loaded.kind).toBe("text");
+    expect(loaded.truncated).toBe(true);
+    expect(loaded.content.length).toBe(1024);
+  });
+
+  it("matches POSIX and Windows harness artifact paths syntactically while rejecting unsafe paths", () => {
+    expect(isLikelyHarnessArtifactPath("/Users/admin/.gemini/antigravity-cli/brain/conv-1/plan.md")).toBe(true);
+    expect(isLikelyHarnessArtifactPath("C:\\Users\\admin\\.gemini\\antigravity-cli\\brain\\conv-1\\walkthrough.md")).toBe(true);
+    expect(isLikelyHarnessArtifactPath("C:/Users/admin/.claude/plans/my-plan.md")).toBe(true);
+    expect(isLikelyHarnessArtifactPath("~/.claude/plans/notes.txt")).toBe(true);
+
+    expect(isLikelyHarnessArtifactPath("/Users/admin/.gemini/antigravity-cli/brain/conv-1/.system_generated/a.md")).toBe(false);
+    expect(isLikelyHarnessArtifactPath("/Users/admin/.gemini/antigravity-cli/brain/conv-1/a.json")).toBe(false);
+    expect(isLikelyHarnessArtifactPath("/Users/admin/.claude/plans/../settings.md")).toBe(false);
+    expect(isLikelyHarnessArtifactPath("/etc/passwd")).toBe(false);
+  });
+});

@@ -9,6 +9,8 @@ import { usePinTargetsTab } from "../../state/crossMachineLanes";
 import { cacheScopeKey } from "../../lib/tabBindingKey";
 import { withChatPin } from "./chatMachinePin";
 import { ADE_DEEPLINK_SCHEME_SOURCE } from "../../../shared/deeplinkSchemes";
+import { isLikelyHarnessArtifactPath } from "../../../shared/harnessArtifactPaths";
+import { openHarnessArtifactPreview } from "./harnessArtifactPreviewStore";
 
 /**
  * Recognising the file paths an agent writes into chat, and turning them into
@@ -715,12 +717,21 @@ export function useWorkspacePathOpener(args: {
       fallbackLaneId: laneId,
     });
     if (!target) {
+      const rawPath = typeof path === "string" ? path : path.path;
+      if (isLikelyHarnessArtifactPath(rawPath)) {
+        openHarnessArtifactPreview({
+          path: rawPath,
+          pin: runtimePin,
+          line: typeof path === "string" ? undefined : path.startLine,
+        });
+        return;
+      }
       // An absolute path under no known root. Before this, the click was a
       // deliberate no-op and the user got no feedback at all — which read as
       // "the link is broken" rather than "that file is somewhere I can't see".
       showToast({
         title: "Can't open that file",
-        message: `${typeof path === "string" ? path : path.path} isn't inside this project.`,
+        message: `${rawPath} isn't inside this project.`,
         tone: "error",
       });
       return;

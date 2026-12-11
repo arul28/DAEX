@@ -7,11 +7,19 @@
 // the "cannot find" modal.
 
 import type { LaneSummary, OpenProjectBinding } from "../../shared/types";
+import type { CloudMachine, CloudMachinesResult } from "../../shared/adeCloud";
+import type { CloudSavedChatList, CloudSavedChatsListArgs } from "../../shared/cloudSavedChats";
+import type { AdeAccountMachinesResult } from "../../shared/types/account";
+import type { MachineConnectOptions, MachineConnectResult } from "../../shared/machineAddress";
+import type { RemoteRuntimeConnectionSnapshot } from "../../shared/types/remoteRuntime";
+import { normalizeGitRemoteIdentity } from "../../shared/crossMachineHandoff";
 import { rootAppStoreApi } from "../state/appStore";
 import { navigateToAppTarget } from "./openExternal";
 import { isAdeAvailable } from "./adeAvailability";
 import { savedChatsMachineKey } from "../../shared/cloudSavedChats";
 import { sameMachineKey } from "../../shared/machineAddress";
+import { adeCloudLaneComputersNow, cloudLaneIndexFresh } from "../state/adeCloudLaneIndex";
+import { sameRepositoryNow } from "../state/accountProjectListStore";
 import {
   buildAllMachineLanes,
   connectionOnline,
@@ -20,6 +28,202 @@ import {
 
 /** How long a link waits for the other machines to report before it gives up. */
 export const OTHER_MACHINES_LOOKUP_MS = 3_000;
+
+/** Cap on parallel background connects when a deeplink has no exact machineKey match. */
+const MAX_FALLBACK_ONLINE_CLOUD_CONNECTS = 3;
+
+export type ConnectOnlineTargetArgs = {
+  sessionId?: string | null;
+  laneId?: string | null;
+  accountMachineKey?: string | null;
+  repoOrigin?: string | null;
+};
+
+export type ConnectOnlineTargetResult =
+  | { kind: "connected"; machineKeys: string[] }
+  | { kind: "saved-copy"; sessionId: string; laneId: string | null }
+  | { kind: "none" };
+
+export type ConnectOnlineTargetDeps = {
+  getConnectionSnapshot?: () => Promise<RemoteRuntimeConnectionSnapshot | null>;
+  listCloudMachines?: () => Promise<CloudMachinesResult | null>;
+  listAccountMachines?: () => Promise<AdeAccountMachinesResult | null>;
+  listSavedChats?: (args: CloudSavedChatsListArgs) => Promise<CloudSavedChatList | null>;
+  connectMachine?: (machineKey: string, options?: MachineConnectOptions) => Promise<MachineConnectResult>;
+  matchesRepo?: (left: string | null | undefined, right: string | null | undefined) => boolean;
+};
+
+/**
+ * When a deeplink misses local + already-connected machines, check whether its
+ * session/lane lives on an **online-but-unconnected** account/cloud machine and
+ * background-pair/connect it so the union can find it instead of failing with
+ * the "cannot find" (`foreign`) modal.
+ *
+ * CRITICAL INVARIANT: NEVER wakes a sleeping/stopped cloud computer. If a
+ * session's saved copy points to a sleeping cloud computer, returns
+ * `{ kind: "saved-copy" }` so the caller opens it calmly without waking.
+ */
+export async function connectOnlineUnconnectedMachinesForTarget(
+  target: ConnectOnlineTargetArgs,
+  deps: ConnectOnlineTargetDeps = {},
+): Promise<ConnectOnlineTargetResult> {
+  const connectMachine = deps.connectMachine ?? window.ade?.machines?.connect;
+  if (!deps.connectMachine && !isAdeAvailable(connectMachine)) return { kind: "none" };
+  if (!connectMachine) return { kind: "none" };
+
+  const getSnapshot = deps.getConnectionSnapshot
+    ?? (() => window.ade?.remoteRuntime?.getConnectionSnapshot?.().catch(() => null) ?? Promise.resolve(null));
+  const listCloud = deps.listCloudMachines
+    ?? (() => window.ade?.cloud?.listMachines?.().catch(() => null) ?? Promise.resolve(null));
+  const listAccount = deps.listAccountMachines
+    ?? (() => window.ade?.account?.listMachines?.().catch(() => null) ?? Promise.resolve(null));
+  const listSaved = deps.listSavedChats
+    ?? ((args: CloudSavedChatsListArgs) => window.ade?.cloud?.savedChats?.list?.(args).catch(() => null) ?? Promise.resolve(null));
+  const matchesRepo = deps.matchesRepo ?? sameRepositoryNow;
+
+  const snapshot = await getSnapshot();
+  const connectedKeys = new Set<string>();
+  for (const conn of snapshot?.connections ?? []) {
+    if (!connectionOnline(conn)) continue;
+    const key = conn.target.pairedMachine?.machineKey?.trim() || savedChatsMachineKey(conn.target.id);
+    if (key) connectedKeys.add(key.toLowerCase());
+  }
+
+  // Read cloud machines once (prefer fresh index unless a custom dep is provided).
+  const cloudByKey = new Map<string, { machineKey: string; state: string; laneId: string | null; projectOrigin: string | null }>();
+  const seedFromIndex = !deps.listCloudMachines && cloudLaneIndexFresh();
+  if (seedFromIndex) {
+    for (const c of adeCloudLaneComputersNow()) {
+      const k = c.machineKey?.trim();
+      if (!k) continue;
+      cloudByKey.set(k.toLowerCase(), {
+        machineKey: k,
+        state: c.state,
+        laneId: c.laneId ?? null,
+        projectOrigin: c.projectOrigin ?? null,
+      });
+    }
+  }
+  const cloudResult = seedFromIndex && cloudByKey.size > 0 ? null : await listCloud();
+  if (cloudResult?.state === "ok") {
+    for (const m of cloudResult.machines as readonly (CloudMachine & { lane?: { laneId?: string; projectOrigin?: string | null } })[]) {
+      const k = m.machineKey?.trim();
+      if (!k) continue;
+      cloudByKey.set(k.toLowerCase(), {
+        machineKey: k,
+        state: m.state,
+        laneId: m.lane?.laneId ?? null,
+        projectOrigin: m.lane?.projectOrigin ?? null,
+      });
+    }
+  }
+
+  const candidateKeys: string[] = [];
+  const pushCandidate = (rawKey: string | null | undefined) => {
+    const key = rawKey?.trim();
+    if (!key) return;
+    const lower = key.toLowerCase();
+    if (connectedKeys.has(lower)) return;
+    if (candidateKeys.some((existing) => existing.toLowerCase() === lower)) return;
+    candidateKeys.push(key);
+  };
+
+  // 1. Explicit ownership machine key on the link.
+  pushCandidate(target.accountMachineKey);
+
+  // 2. Direct laneId match against already-running cloud lane computers.
+  const targetLaneId = target.laneId?.trim() || null;
+  if (targetLaneId) {
+    for (const box of cloudByKey.values()) {
+      if (box.state === "running" && box.laneId === targetLaneId) {
+        pushCandidate(box.machineKey);
+      }
+    }
+  }
+
+  // 3. Zero-wake saved chats lookup for the sessionId (finds exact machineKey even without ownership).
+  const targetSessionId = target.sessionId?.trim() || null;
+  const repoKey = normalizeGitRemoteIdentity(target.repoOrigin ?? null);
+  let savedMatch: { machineKey: string; laneId: string | null } | null = null;
+  if (targetSessionId && candidateKeys.length === 0) {
+    const savedList = await listSaved({
+      ...(repoKey ? { projectKey: repoKey } : {}),
+      limit: 200,
+    });
+    const row = savedList?.chats?.find((entry) => entry.chatId === targetSessionId) ?? null;
+    if (row?.machineKey?.trim()) {
+      savedMatch = { machineKey: row.machineKey.trim(), laneId: row.laneId ?? null };
+      const cloudBox = cloudByKey.get(savedMatch.machineKey.toLowerCase());
+      if (cloudBox && cloudBox.state !== "running") {
+        // Cloud computer is asleep/stopped: never wake silently; open from saved copy.
+        return { kind: "saved-copy", sessionId: targetSessionId, laneId: savedMatch.laneId ?? targetLaneId };
+      }
+      pushCandidate(savedMatch.machineKey);
+    }
+  }
+
+  // 4. Fallback: running cloud lane computers matching this repository.
+  if (candidateKeys.length === 0 && repoKey) {
+    for (const box of cloudByKey.values()) {
+      if (box.state !== "running") continue;
+      if (box.projectOrigin && matchesRepo(box.projectOrigin, repoKey)) {
+        pushCandidate(box.machineKey);
+        if (candidateKeys.length >= MAX_FALLBACK_ONLINE_CLOUD_CONNECTS) break;
+      }
+    }
+  }
+
+  if (candidateKeys.length === 0) return { kind: "none" };
+
+  // Verify non-cloud candidates are actually online in the account directory
+  // before dialing, and NEVER dial a sleeping/stopped cloud computer.
+  let onlineAccountKeys: Set<string> | null = null;
+  const isOnlineAccountMachine = async (key: string): Promise<boolean> => {
+    if (onlineAccountKeys === null) {
+      const listed = await listAccount();
+      onlineAccountKeys = new Set(
+        listed?.state === "ok"
+          ? listed.machines.filter((m) => m.online).map((m) => m.machineKey.trim().toLowerCase())
+          : [],
+      );
+    }
+    return onlineAccountKeys.has(key.toLowerCase());
+  };
+
+  const toConnect: string[] = [];
+  for (const key of candidateKeys) {
+    const cloudBox = cloudByKey.get(key.toLowerCase());
+    if (cloudBox) {
+      if (cloudBox.state === "running") toConnect.push(key);
+      continue;
+    }
+    if (await isOnlineAccountMachine(key)) {
+      toConnect.push(key);
+    }
+  }
+
+  if (toConnect.length === 0) {
+    if (savedMatch && targetSessionId) {
+      return { kind: "saved-copy", sessionId: targetSessionId, laneId: savedMatch.laneId ?? targetLaneId };
+    }
+    return { kind: "none" };
+  }
+
+  // Always pass `{ background: true }` so main's machineConnector NEVER wakes a sleeping cloud box.
+  const results = await Promise.all(
+    toConnect.map((key) =>
+      connectMachine(key, { background: true })
+        .then((res) => (res?.ok ? key : null))
+        .catch(() => null),
+    ),
+  );
+  const connected = results.filter((k): k is string => Boolean(k));
+  if (connected.length > 0) return { kind: "connected", machineKeys: connected };
+  if (savedMatch && targetSessionId) {
+    return { kind: "saved-copy", sessionId: targetSessionId, laneId: savedMatch.laneId ?? targetLaneId };
+  }
+  return { kind: "none" };
+}
 
 export type OtherMachines = {
   /**

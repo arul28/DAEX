@@ -52,7 +52,19 @@ const AppleRenderHost = React.lazy(() => import("../apple/AppleRenderHost").then
 const InboundDeeplinkModal = React.lazy(() => import("./InboundDeeplinkModal").then((module) => ({ default: module.InboundDeeplinkModal })));
 const PendingInviteRedeemer = React.lazy(() => import("../settings/cloudDashboard/PendingInviteRedeemer").then((module) => ({ default: module.PendingInviteRedeemer })));
 const InviteFriendsDialogHost = React.lazy(() => import("../settings/cloudDashboard/InviteFriendsDialogHost").then((module) => ({ default: module.InviteFriendsDialogHost })));
+import { useHarnessArtifactPreviewRequest } from "../chat/harnessArtifactPreviewStore";
 const LaneShareSheetHost = React.lazy(() => import("../laneShare/LaneShareSheetHost").then((module) => ({ default: module.LaneShareSheetHost })));
+const HarnessArtifactPreviewModal = React.lazy(() => import("../chat/HarnessArtifactPreviewModal").then((module) => ({ default: module.HarnessArtifactPreviewModal })));
+
+function HarnessArtifactPreviewHost() {
+  const request = useHarnessArtifactPreviewRequest();
+  if (!request) return null;
+  return (
+    <React.Suspense fallback={null}>
+      <HarnessArtifactPreviewModal />
+    </React.Suspense>
+  );
+}
 const BrowserAgentAccessPromptHost = React.lazy(() => import("./BrowserAgentAccessPrompt").then((module) => ({ default: module.BrowserAgentAccessPromptHost })));
 const QuitPromptHost = React.lazy(() => import("./QuitPromptHost").then((module) => ({ default: module.QuitPromptHost })));
 const GitFolderTrustPromptHost = React.lazy(() => import("./GitFolderTrustPrompt").then((module) => ({ default: module.GitFolderTrustPromptHost })));
@@ -287,7 +299,7 @@ import { useTabLaneListFollowsLifecycle } from "../../hooks/useLaneListInvalidat
 import { runFirstLoadWithRetry } from "../../lib/firstLoadRetry";
 import { useHomeAppEffects } from "../home/useHomeAppEffects";
 import { BootSplashReveal, useBootSplashHold } from "./BootSplashReveal";
-import { findOnOtherMachines, readOtherMachines, waitForSavedCopyListing, type OtherMachines } from "../../lib/otherMachineNavigation";
+import { connectOnlineUnconnectedMachinesForTarget, findOnOtherMachines, readOtherMachines, waitForSavedCopyListing, type OtherMachines } from "../../lib/otherMachineNavigation";
 import { SAVED_CHAT_OPEN_FAILED_MESSAGE } from "../../../shared/savedChatRoute";
 import type {
   AppNavigationFailure,
@@ -1851,6 +1863,29 @@ function AppNavigationBridge() {
         // window no longer owns the request, so nothing opens and nothing says
         // the chat is missing.
         if (abandoned()) return true;
+        if (!found && mayWaitForOtherMachines) {
+          const envelopeRepo = target.envelope?.repoOwner && target.envelope?.repoName
+            ? `github.com/${target.envelope.repoOwner}/${target.envelope.repoName}`
+            : null;
+          const activeRepo = envelopeRepo ? null : await resolveActiveProjectRepo();
+          if (abandoned()) return true;
+          const activeOrigin = envelopeRepo ?? (activeRepo ? `github.com/${activeRepo.owner}/${activeRepo.repo}` : null);
+          const autoConnect = await connectOnlineUnconnectedMachinesForTarget({
+            sessionId,
+            laneId: target.laneId ?? null,
+            accountMachineKey: target.ownership?.accountMachineKey ?? null,
+            repoOrigin: activeOrigin,
+          });
+          if (abandoned()) return true;
+          if (autoConnect.kind === "saved-copy") {
+            return await openFromSavedCopy(autoConnect.sessionId, autoConnect.laneId);
+          }
+          if (autoConnect.kind === "connected") {
+            const hit = await onOtherMachines((other) => (other.hasSession(sessionId) ? true : null));
+            if (abandoned()) return true;
+            if (hit === true) found = true;
+          }
+        }
         if (!found) {
           const handled = await resolvePortableFallback("chat", target, options);
           if (handled) return true;
@@ -2092,6 +2127,28 @@ function AppNavigationBridge() {
         navigate(cloudKeptLaneSettingsPath(target.laneId));
         return true;
       }
+      if (!lane && !options.forceLocal && mayWaitForOtherMachines) {
+        const envelopeRepo = target.envelope?.repoOwner && target.envelope?.repoName
+          ? `github.com/${target.envelope.repoOwner}/${target.envelope.repoName}`
+          : null;
+        const activeRepo = envelopeRepo ? null : await resolveActiveProjectRepo();
+        if (superseded()) return true;
+        const activeOrigin = envelopeRepo ?? (activeRepo ? `github.com/${activeRepo.owner}/${activeRepo.repo}` : null);
+        const autoConnect = await connectOnlineUnconnectedMachinesForTarget({
+          laneId: target.laneId,
+          accountMachineKey: target.ownership?.accountMachineKey ?? null,
+          repoOrigin: activeOrigin,
+        });
+        if (superseded()) return true;
+        if (autoConnect.kind === "connected") {
+          const connectedMachineId = await otherMachineIdForLane(target.laneId, target.machineId);
+          if (superseded()) return true;
+          if (connectedMachineId) {
+            navigate(openLaneOnMachinePath(target.laneId, connectedMachineId, target.sessionId));
+            return true;
+          }
+        }
+      }
       if (!lane && !options.forceLocal) {
         const handled = await resolvePortableFallback("lane", target, options);
         if (handled) return true;
@@ -2147,7 +2204,7 @@ function AppNavigationBridge() {
     }
 
     return false;
-  }, [navigate, onOtherMachineWait, readOtherMachinesNow, refreshLanes, resolvePortableFallback]);
+  }, [navigate, onOtherMachineWait, readOtherMachinesNow, refreshLanes, resolveActiveProjectRepo, resolvePortableFallback]);
 
   // The modal's post-switch retry loop must always call the LATEST dispatcher
   // (fresh lanes/project), not the instance captured when the card rendered.
@@ -2481,6 +2538,7 @@ export function App() {
             {import.meta.env.MODE !== "demo" ? <AdeTipsDialogHost /> : null}
             <SpotlightHost />
             <LaneShareSheetHost />
+            <HarnessArtifactPreviewHost />
             {import.meta.env.MODE !== "demo" ? <InviteFriendsDialogHost /> : null}
             {/* The invite held at sign-in, entered once the account is signed in. */}
             {import.meta.env.MODE !== "demo" ? <PendingInviteRedeemer /> : null}
