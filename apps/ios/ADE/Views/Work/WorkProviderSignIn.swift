@@ -145,11 +145,10 @@ func workProviderSignedOutBeforeSend(_ status: Any, provider: String) -> Bool {
     && connection["runtimeAvailable"] as? Bool == false
 }
 
-/// A failed sign-in command in words. A connection that is not ready says
-/// so (never its "ready" line as an error); anything else is the machine's
-/// own message.
+/// A failed sign-in command in words. Transport and wake failures get the
+/// plain sync sentence; host refusals keep the machine's own message.
 func workSignInFailureMessage(_ error: Error) -> String {
-  isSyncHostUnavailableError(error) ? SyncUserFacingError.message(for: error) : error.localizedDescription
+  isTransientSignInTransportError(error) ? SyncUserFacingError.message(for: error) : error.localizedDescription
 }
 
 /// A sign-in page link the card may open: http(s) only, whatever a CLI printed.
@@ -169,22 +168,43 @@ final class WorkProviderSignInController: ObservableObject {
   @Published private(set) var deviceCode: String?
   @Published private(set) var awaitingCode = false
   @Published private(set) var submitting = false
+  @Published private(set) var reconnecting = false
   @Published var message: String?
 
   let provider: String
   let kind: WorkProviderSignInKind
   private let host: ProviderAccountsHost?
   private let instanceId: String?
+  private let pollIntervalNanoseconds: UInt64
+  private let reconnectPollIntervalNanoseconds: UInt64
+  private let startRetryWaitsNanoseconds: [UInt64]
+  private let submitRetryWaitsNanoseconds: [UInt64]
+  private let openURLHandler: (URL) -> Void
   private var loginId: String?
   private var pollTask: Task<Void, Never>?
   private var openedLoginId: String?
   private var attempt = 0
+  private var sceneActive = true
 
-  init(provider: String, host: ProviderAccountsHost?, instanceId: String?) {
+  init(
+    provider: String,
+    host: ProviderAccountsHost?,
+    instanceId: String?,
+    pollIntervalNanoseconds: UInt64 = 1_000_000_000,
+    reconnectPollIntervalNanoseconds: UInt64 = 1_500_000_000,
+    startRetryWaitsNanoseconds: [UInt64] = WorkProviderSignInController.hostWakeRetrySeconds.map { $0 * 1_000_000_000 },
+    submitRetryWaitsNanoseconds: [UInt64] = WorkProviderSignInController.submitReconnectRetryNanoseconds,
+    openURLHandler: @escaping (URL) -> Void = { UIApplication.shared.open($0) }
+  ) {
     self.provider = provider.lowercased()
     self.kind = workProviderSignInKind(provider)
     self.host = host
     self.instanceId = instanceId
+    self.pollIntervalNanoseconds = pollIntervalNanoseconds
+    self.reconnectPollIntervalNanoseconds = reconnectPollIntervalNanoseconds
+    self.startRetryWaitsNanoseconds = startRetryWaitsNanoseconds
+    self.submitRetryWaitsNanoseconds = submitRetryWaitsNanoseconds
+    self.openURLHandler = openURLHandler
   }
 
   #if DEBUG
@@ -208,17 +228,24 @@ final class WorkProviderSignInController: ObservableObject {
     attempt += 1
     let current = attempt
     phase = .starting
+    reconnecting = false
     message = nil
     url = nil
     deviceCode = nil
     awaitingCode = false
     do {
-      let started = try await retryingWhileHostWakes(attempt: current) {
+      let started = try await retryingOnTransientTransport(
+        attempt: current,
+        waits: startRetryWaitsNanoseconds,
+        shouldRetry: isPreDispatchSignInTransportError
+      ) {
         try await self.begin(on: host, kimiRegion: kimiRegion, attempt: current)
       }
+      reconnecting = false
       if started { schedulePoll(attempt: current) }
     } catch {
       guard current == attempt else { return }
+      reconnecting = false
       phase = .failed
       message = workSignInFailureMessage(error)
     }
@@ -265,48 +292,93 @@ final class WorkProviderSignInController: ObservableObject {
     return true
   }
 
-  /// Waits between tries when the machine answers `host_unavailable`: its
-  /// project connection is restarting, as while a cloud computer wakes. That
-  /// state passes by itself (`isSyncHostUnavailableError`), so a press that
-  /// lands in it tries again before the card shows a failure.
+  /// Waits between tries when the machine is waking or reconnecting before a
+  /// sign-in has started on the host.
   static let hostWakeRetrySeconds: [UInt64] = [2, 3, 5]
 
-  /// Runs `body`, again after each wait while the machine is not ready. The
-  /// machine refused the command, so it never ran and a retry is safe.
-  private func retryingWhileHostWakes<T>(attempt current: Int, _ body: () async throws -> T) async throws -> T {
-    var waits = Self.hostWakeRetrySeconds[...]
+  /// Waits between tries when submitting a pasted code right after returning
+  /// from Safari while the phone↔machine socket finishes reconnecting.
+  static let submitReconnectRetryNanoseconds: [UInt64] = [
+    500_000_000, 1_000_000_000, 1_500_000_000, 2_000_000_000, 3_000_000_000, 4_000_000_000,
+  ]
+
+  /// Runs `body`, retrying after each wait while `shouldRetry` classifies the
+  /// failure as a transient transport / host-wake error.
+  private func retryingOnTransientTransport<T>(
+    attempt current: Int,
+    waits retryWaits: [UInt64],
+    shouldRetry: (Error) -> Bool,
+    _ body: () async throws -> T
+  ) async throws -> T {
+    var waits = retryWaits[...]
     while true {
-      do {
-        return try await body()
-      } catch let error where isSyncHostUnavailableError(error) && !waits.isEmpty && current == attempt {
+      if let host, !host.providerAccountsConnected, !waits.isEmpty, current == attempt {
+        reconnecting = true
         let wait = waits.removeFirst()
-        try await Task.sleep(nanoseconds: wait * 1_000_000_000)
+        if wait > 0 { try await Task.sleep(nanoseconds: wait) }
+        guard current == attempt else { throw CancellationError() }
+        continue
+      }
+      do {
+        let value = try await body()
+        reconnecting = false
+        return value
+      } catch let error where shouldRetry(error) && !waits.isEmpty && current == attempt {
+        reconnecting = true
+        let wait = waits.removeFirst()
+        if wait > 0 { try await Task.sleep(nanoseconds: wait) }
         guard current == attempt else { throw error }
       }
+    }
+  }
+
+  /// Pauses status polling while the app leaves the foreground (for example,
+  /// while approving in Safari) and resumes immediately on return so a
+  /// suspended background socket never collapses an active sign-in.
+  func setSceneActive(_ active: Bool) {
+    guard sceneActive != active else { return }
+    sceneActive = active
+    if !active {
+      pollTask?.cancel()
+      pollTask = nil
+    } else if signingIn {
+      schedulePoll(attempt: attempt, immediate: true)
     }
   }
 
   func submit(code: String) async {
     let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
     guard let host, let loginId, !trimmed.isEmpty, !submitting else { return }
+    let current = attempt
     submitting = true
+    message = nil
     defer { submitting = false }
     let kind = self.kind
     do {
-      try await retryingWhileHostWakes(attempt: attempt) {
+      try await retryingOnTransientTransport(
+        attempt: current,
+        waits: submitRetryWaitsNanoseconds,
+        shouldRetry: isTransientSignInTransportError
+      ) {
         switch kind {
         case .account:
           let login = try await ProviderAccountsClient(host: host).submitLoginCode(loginId: loginId, code: trimmed)
+          guard current == self.attempt else { return }
           self.apply(state: login.state, loginId: login.loginId, url: login.url, deviceCode: login.deviceCode, awaitingCode: login.awaitingCode, message: login.message)
         case .cli:
-          self.applyCli(try await host.runProviderAccountsCommand("ai.cliLoginSubmitCode", args: ["loginId": loginId, "code": trimmed]))
+          let raw = try await host.runProviderAccountsCommand("ai.cliLoginSubmitCode", args: ["loginId": loginId, "code": trimmed])
+          guard current == self.attempt else { return }
+          self.applyCli(raw)
         case .antigravity:
-          self.applyAntigravity(try await host.runProviderAccountsCommand("ai.antigravitySignInComplete", args: ["flowId": loginId, "callbackUrl": trimmed]))
+          let raw = try await host.runProviderAccountsCommand("ai.antigravitySignInComplete", args: ["flowId": loginId, "callbackUrl": trimmed])
+          guard current == self.attempt else { return }
+          self.applyAntigravity(raw)
         case .settings:
           return
         }
       }
     } catch {
+      guard current == attempt else { return }
       message = workSignInFailureMessage(error)
     }
   }
@@ -314,6 +386,7 @@ final class WorkProviderSignInController: ObservableObject {
   func cancel() async {
     attempt += 1
     await stopOnHost()
+    reconnecting = false
     phase = .idle
     url = nil
     deviceCode = nil
@@ -327,6 +400,7 @@ final class WorkProviderSignInController: ObservableObject {
     attempt += 1
     let wasSigningIn = signingIn
     let stop = detachLogin()
+    reconnecting = false
     phase = .idle
     url = nil
     deviceCode = nil
@@ -367,42 +441,58 @@ final class WorkProviderSignInController: ObservableObject {
     }
   }
 
-  private func schedulePoll(attempt current: Int) {
+  private func schedulePoll(attempt current: Int, immediate: Bool = false) {
     pollTask?.cancel()
-    guard signingIn else { return }
+    guard signingIn, sceneActive else { return }
     pollTask = Task { [weak self] in
-      // Status reads the machine refused while its connection restarts.
-      var hostWaits = 0
+      var nextDelay: UInt64 = immediate ? 0 : (self?.pollIntervalNanoseconds ?? 1_000_000_000)
       while !Task.isCancelled {
-        try? await Task.sleep(nanoseconds: 1_000_000_000)
-        guard let self, !Task.isCancelled, current == self.attempt, self.signingIn, let host = self.host else { return }
+        if nextDelay > 0 {
+          try? await Task.sleep(nanoseconds: nextDelay)
+        } else {
+          await Task.yield()
+        }
+        guard let self, !Task.isCancelled, current == self.attempt, self.signingIn, self.sceneActive, let host = self.host else { return }
+        if !host.providerAccountsConnected {
+          self.reconnecting = true
+          nextDelay = self.reconnectPollIntervalNanoseconds
+          continue
+        }
         do {
           switch self.kind {
           case .account:
             guard let loginId = self.loginId else { return }
             let login = try await ProviderAccountsClient(host: host).loginStatus(loginId: loginId)
             guard current == self.attempt else { return }
+            self.reconnecting = false
             self.apply(state: login.state, loginId: login.loginId, url: login.url, deviceCode: login.deviceCode, awaitingCode: login.awaitingCode, message: login.message)
           case .cli:
             guard let loginId = self.loginId else { return }
             let raw = try await host.runProviderAccountsCommand("ai.cliLoginStatus", args: ["loginId": loginId])
             guard current == self.attempt else { return }
+            self.reconnecting = false
             self.applyCli(raw)
           case .antigravity:
             let raw = try await host.runProviderAccountsCommand("ai.antigravitySignInStatus", args: [:])
             guard current == self.attempt else { return }
+            self.reconnecting = false
             self.applyAntigravity(raw)
           case .settings:
             return
           }
-          hostWaits = 0
+          nextDelay = self.pollIntervalNanoseconds
         } catch {
-          guard current == self.attempt else { return }
-          // A restarting connection is not a failed sign-in: read again next tick.
-          if isSyncHostUnavailableError(error) && hostWaits < 10 {
-            hostWaits += 1
+          guard !Task.isCancelled, current == self.attempt else { return }
+          guard self.sceneActive else { return }
+          // A dropped connection, background suspend, timeout, or restarting
+          // host is NOT a failed sign-in: keep waiting and keep any paste box
+          // open until the host reconnects and reports a real state.
+          if isTransientSignInTransportError(error) || !host.providerAccountsConnected {
+            self.reconnecting = true
+            nextDelay = self.reconnectPollIntervalNanoseconds
             continue
           }
+          self.reconnecting = false
           self.phase = .failed
           self.message = workSignInFailureMessage(error)
           return
@@ -474,7 +564,7 @@ final class WorkProviderSignInController: ObservableObject {
   private func openOnce(loginId: String, url: String?) {
     guard let link = workSignInPageURL(url), openedLoginId != loginId else { return }
     openedLoginId = loginId
-    UIApplication.shared.open(link)
+    openURLHandler(link)
   }
 }
 
@@ -489,6 +579,7 @@ struct WorkProviderSignInCard: View {
   /// machine's free default instead of signing in. Nil hides the offer.
   let onUseFreeModel: (() -> Void)?
   @StateObject private var controller: WorkProviderSignInController
+  @Environment(\.scenePhase) private var scenePhase
   @State private var code = ""
   @State private var copied = false
   @State private var kimiRegion = "global"
@@ -576,6 +667,10 @@ struct WorkProviderSignInCard: View {
     .padding(14)
     .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(tint.opacity(0.35), lineWidth: 1))
+    .onAppear { controller.setSceneActive(scenePhase == .active) }
+    .onChange(of: scenePhase) { _, next in
+      controller.setSceneActive(next == .active)
+    }
     .onChange(of: controller.phase) { _, phase in
       if phase == .done { onSignedIn() }
     }

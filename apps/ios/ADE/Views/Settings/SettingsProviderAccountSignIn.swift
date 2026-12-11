@@ -9,32 +9,63 @@ final class ProviderAccountSignInController: ObservableObject {
   @Published private(set) var login: ProviderAccountLogin?
   @Published private(set) var starting = false
   @Published private(set) var submitting = false
+  @Published private(set) var reconnecting = false
   @Published var errorMessage: String?
 
   let account: ProviderAccount
   private let client: ProviderAccountsClient?
+  private let pollIntervalNanoseconds: UInt64
+  private let reconnectPollIntervalNanoseconds: UInt64
+  private let submitRetryWaitsNanoseconds: [UInt64]
   private var pollTask: Task<Void, Never>?
   private var closed = false
+  private var sceneActive = true
 
-  init(account: ProviderAccount, host: ProviderAccountsHost?) {
+  init(
+    account: ProviderAccount,
+    host: ProviderAccountsHost?,
+    pollIntervalNanoseconds: UInt64 = 1_200_000_000,
+    reconnectPollIntervalNanoseconds: UInt64 = 1_500_000_000,
+    submitRetryWaitsNanoseconds: [UInt64] = WorkProviderSignInController.submitReconnectRetryNanoseconds
+  ) {
     self.account = account
     self.client = host.map(ProviderAccountsClient.init(host:))
+    self.pollIntervalNanoseconds = pollIntervalNanoseconds
+    self.reconnectPollIntervalNanoseconds = reconnectPollIntervalNanoseconds
+    self.submitRetryWaitsNanoseconds = submitRetryWaitsNanoseconds
   }
 
   #if DEBUG
   init(account: ProviderAccount, fixture: ProviderAccountLogin?) {
     self.account = account
     self.client = nil
+    self.pollIntervalNanoseconds = 1_200_000_000
+    self.reconnectPollIntervalNanoseconds = 1_500_000_000
+    self.submitRetryWaitsNanoseconds = WorkProviderSignInController.submitReconnectRetryNanoseconds
     self.login = fixture
   }
   #endif
 
   var provider: ProviderAccountProvider { ProviderAccountProvider(rawValue: account.provider) ?? .claude }
 
+  /// Pauses polling while the app leaves the foreground (e.g. approving in
+  /// Safari) and resumes immediately on return.
+  func setSceneActive(_ active: Bool) {
+    guard sceneActive != active else { return }
+    sceneActive = active
+    if !active {
+      pollTask?.cancel()
+      pollTask = nil
+    } else if login?.isLive == true {
+      poll(immediate: true)
+    }
+  }
+
   func start() async {
     guard let client, !starting else { return }
     starting = true
     closed = false
+    reconnecting = false
     errorMessage = nil
     defer { starting = false }
     do {
@@ -44,50 +75,94 @@ final class ProviderAccountSignInController: ObservableObject {
       if closed { cancel(); return }
       poll()
     } catch {
-      errorMessage = error.localizedDescription
+      errorMessage = workSignInFailureMessage(error)
     }
   }
 
   func submit(code: String) async {
     guard let client, let loginId = login?.loginId else { return }
     submitting = true
+    errorMessage = nil
     defer { submitting = false }
-    do {
-      login = try await client.submitLoginCode(loginId: loginId, code: code)
-      errorMessage = nil
-    } catch {
-      errorMessage = error.localizedDescription
+    var waits = submitRetryWaitsNanoseconds[...]
+    while true {
+      if !client.host.providerAccountsConnected, !waits.isEmpty, !closed {
+        reconnecting = true
+        let wait = waits.removeFirst()
+        if wait > 0 { try? await Task.sleep(nanoseconds: wait) }
+        if closed || login?.loginId != loginId { return }
+        continue
+      }
+      do {
+        let updated = try await client.submitLoginCode(loginId: loginId, code: code)
+        guard !closed, login?.loginId == loginId else { return }
+        reconnecting = false
+        login = updated
+        errorMessage = nil
+        return
+      } catch {
+        guard !closed, login?.loginId == loginId else { return }
+        if isTransientSignInTransportError(error), !waits.isEmpty {
+          reconnecting = true
+          let wait = waits.removeFirst()
+          if wait > 0 { try? await Task.sleep(nanoseconds: wait) }
+          continue
+        }
+        reconnecting = false
+        errorMessage = workSignInFailureMessage(error)
+        return
+      }
     }
   }
 
   func cancel() {
     closed = true
+    reconnecting = false
     pollTask?.cancel()
+    pollTask = nil
     guard let client, let login, login.isLive else { return }
     let loginId = login.loginId
     Task { _ = try? await client.cancelLogin(loginId: loginId) }
   }
 
-  private func poll() {
+  private func poll(immediate: Bool = false) {
     pollTask?.cancel()
+    guard sceneActive else { return }
     pollTask = Task { [weak self] in
+      var nextDelay: UInt64 = immediate ? 0 : (self?.pollIntervalNanoseconds ?? 1_200_000_000)
       while !Task.isCancelled {
-        try? await Task.sleep(for: .milliseconds(1200))
-        guard let self, !Task.isCancelled, let client = self.client,
+        if nextDelay > 0 {
+          try? await Task.sleep(nanoseconds: nextDelay)
+        }
+        guard let self, !Task.isCancelled, self.sceneActive, !self.closed, let client = self.client,
               let current = self.login, current.isLive else { return }
+        if !client.host.providerAccountsConnected {
+          self.reconnecting = true
+          nextDelay = self.reconnectPollIntervalNanoseconds
+          continue
+        }
         do {
           let status = try await client.loginStatus(loginId: current.loginId)
           // A retry may have started a new sign-in while this reply was in
           // flight; a reply for the replaced one must not overwrite it.
           guard !Task.isCancelled, self.login?.loginId == current.loginId else { return }
+          self.reconnecting = false
           self.login = status
+          nextDelay = self.pollIntervalNanoseconds
         } catch {
           guard !Task.isCancelled, self.login?.loginId == current.loginId else { return }
-          // A dropped connection is retried on the next tick. A connected host
-          // that refuses (it restarted and lost the sign-in) is final: say so
-          // rather than spinning on a sign-in that no longer exists.
-          guard client.host.providerAccountsConnected else { continue }
-          self.errorMessage = error.localizedDescription
+          guard self.sceneActive else { return }
+          // A dropped connection, background suspend, timeout, or restarting
+          // host is retried even if the socket already flipped back to
+          // connected while the failed in-flight call was unwinding. Only a
+          // genuine non-transient host refusal ends the poll.
+          if isTransientSignInTransportError(error) || !client.host.providerAccountsConnected {
+            self.reconnecting = true
+            nextDelay = self.reconnectPollIntervalNanoseconds
+            continue
+          }
+          self.reconnecting = false
+          self.errorMessage = workSignInFailureMessage(error)
           return
         }
       }
@@ -102,6 +177,7 @@ struct ProviderAccountSignInSheet: View {
   let onDone: (String?) -> Void
   @Environment(\.dismiss) private var dismiss
   @Environment(\.openURL) private var openURL
+  @Environment(\.scenePhase) private var scenePhase
   @State private var code = ""
   @State private var copied = false
   @State private var openedPage = false
@@ -150,6 +226,10 @@ struct ProviderAccountSignInSheet: View {
       }
       .task {
         if controller.login == nil { await controller.start() }
+      }
+      .onAppear { controller.setSceneActive(scenePhase == .active) }
+      .onChange(of: scenePhase) { _, next in
+        controller.setSceneActive(next == .active)
       }
       .onChange(of: login?.awaitingCode ?? false) { _, awaiting in
         if awaiting { codeFocused = true }
@@ -292,6 +372,14 @@ struct ProviderAccountSignInSheet: View {
             .font(.footnote)
             .foregroundStyle(ADEColor.textMuted)
             .multilineTextAlignment(.center)
+        }
+        if controller.reconnecting {
+          HStack(spacing: 6) {
+            ProgressView().controlSize(.mini)
+            Text("Reconnecting to your computer…")
+              .font(.caption)
+              .foregroundStyle(ADEColor.textMuted)
+          }
         }
       }
     } else if controller.starting || login == nil, controller.errorMessage == nil {

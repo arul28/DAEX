@@ -19,6 +19,7 @@ import { deviceAuthErrorCopy, deviceAuthMessageCopy } from "../../lib/githubInte
 import { navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
 import { integrationBrand, integrationThemeVars } from "../settings/integrations/integrationBrand";
 import { SolidLogo } from "../settings/providers/ProviderHero";
+import { isTransientSignInError, useSignInPoll } from "../settings/providers/signInTransport";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { chatSettingsMachineId } from "./chatDeeplinks";
 import { CardBannerButtons, CardError, CardFieldInput, CardHeading, CardReceipt, cardEscapeHandler } from "./composerCardParts";
@@ -100,45 +101,39 @@ function useLinearOAuth(onSignedIn: () => void): {
   const cancel = useCallback(() => setState({ phase: "idle" }), []);
 
   const sessionId = state.phase === "waiting" ? state.sessionId : null;
-  useEffect(() => {
-    const cto = window.ade?.cto;
-    if (!sessionId || !cto) return;
-    let active = true;
-    const poll = async () => {
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
+  useSignInPoll({
+    active: Boolean(sessionId && window.ade?.cto),
+    intervalMs: LINEAR_OAUTH_POLL_MS,
+    immediate: true,
+    poll: async () => {
+      const cto = window.ade?.cto;
+      if (!sessionId || !cto) return;
       try {
-        const session = await withChatPin(pin, (chatPin) => cto.getLinearOAuthSession({ sessionId }, chatPin));
-        if (!active) return;
+        const session = await withChatPin(pinRef.current, (chatPin) => cto.getLinearOAuthSession({ sessionId }, chatPin));
         if (session.status === "completed") {
-          active = false;
           setState({ phase: "done" });
           onSignedInRef.current();
         } else if (session.status === "failed" || session.status === "expired") {
-          active = false;
           setState({ phase: "idle" });
           setError(session.error ?? "The sign-in did not finish. Try again.");
         }
       } catch (pollError) {
-        if (!active) return;
-        active = false;
+        if (isTransientSignInError(pollError)) return false;
         setState({ phase: "idle" });
         setError(pollError instanceof Error ? pollError.message : "The sign-in did not finish. Try again.");
       }
-    };
-    void poll();
-    const timer = window.setInterval(() => { if (active) void poll(); }, LINEAR_OAUTH_POLL_MS);
+    },
+  });
+  useEffect(() => {
+    if (!sessionId) return undefined;
     const timeout = window.setTimeout(() => {
-      if (!active) return;
-      active = false;
-      setState({ phase: "idle" });
+      setState((current) => (current.phase === "waiting" && current.sessionId === sessionId ? { phase: "idle" } : current));
       setError("The sign-in timed out. Try again.");
     }, LINEAR_OAUTH_TIMEOUT_MS);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-      window.clearTimeout(timeout);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, pin?.key]);
+    return () => window.clearTimeout(timeout);
+  }, [sessionId]);
 
   return { state, error, start, cancel };
 }
@@ -223,6 +218,10 @@ function useGithubDeviceSignIn(onSignedIn: () => void): {
             : deviceAuthMessageCopy(result.message) ?? "The sign-in did not finish. Try again.");
       } catch (pollError) {
         if (!active) return;
+        if (isTransientSignInError(pollError)) {
+          timer = window.setTimeout(() => void poll(), delay);
+          return;
+        }
         active = false;
         setState({ phase: "idle" });
         setError(deviceAuthErrorCopy(pollError));

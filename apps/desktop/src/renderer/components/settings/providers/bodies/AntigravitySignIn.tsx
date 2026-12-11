@@ -23,7 +23,7 @@ import { signInMachineWords } from "../signInSheetParts";
 import { Banner } from "../../../ui/notice";
 import { useSettingsMachineScope } from "../../SettingsMachineScope";
 import { useSettingsAction } from "../../useSettingsAction";
-import { usePolling } from "../../../../hooks/usePolling";
+import { retryTransientSignInCall, useSignInPoll } from "../signInTransport";
 import { isAntigravitySignInRunning, type AntigravityAuthMethod, type AntigravitySignInState } from "../../../../../shared/types/config";
 import type { ProvidersViewContext } from "../types";
 import { BRAND } from "../../../../../shared/brand";
@@ -128,11 +128,22 @@ export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pinKey]);
 
-  usePolling(async () => {
-    const read = window.ade?.ai?.antigravitySignInStatus;
-    if (!read) return;
-    apply(await read(pinRef.current).catch(() => null));
-  }, POLL_MS, isAntigravitySignInRunning(state));
+  useSignInPoll({
+    active: isAntigravitySignInRunning(state),
+    intervalMs: POLL_MS,
+    immediate: true,
+    poll: async () => {
+      const read = window.ade?.ai?.antigravitySignInStatus;
+      if (!read) return;
+      try {
+        const next = await read(pinRef.current);
+        if (!next) return false;
+        apply(next);
+      } catch {
+        return false;
+      }
+    },
+  });
 
   const start = useCallback(() => runAction("start", async () => {
     const begin = window.ade?.ai?.antigravitySignInStart;
@@ -157,7 +168,7 @@ export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
     const flowId = state?.flowId;
     const send = window.ade?.ai?.antigravitySignInComplete;
     if (!flowId || !send) return;
-    apply(await send({ flowId, callbackUrl: address.trim() }, pinRef.current));
+    apply(await retryTransientSignInCall(() => send({ flowId, callbackUrl: address.trim() }, pinRef.current)));
   }), [runAction, apply, state?.flowId]);
 
   const openSheetAndStart = useCallback(() => {

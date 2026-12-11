@@ -22346,7 +22346,10 @@ final class SyncService: ObservableObject {
         throw NSError(
           domain: "ADE",
           code: 14,
-          userInfo: [NSLocalizedDescriptionKey: "That machine is not paired with this phone any more."]
+          userInfo: [
+            NSLocalizedDescriptionKey: "That machine is not paired with this phone any more.",
+            "ADEErrorCode": "unpaired",
+          ]
         )
       }
       guard connection.isLive else {
@@ -22354,7 +22357,10 @@ final class SyncService: ObservableObject {
         throw NSError(
           domain: "ADE",
           code: 14,
-          userInfo: [NSLocalizedDescriptionKey: "Can’t reach \(name) right now."]
+          userInfo: [
+            NSLocalizedDescriptionKey: "Can’t reach \(name) right now.",
+            "ADEErrorCode": "not_connected",
+          ]
         )
       }
       guard connection.supportsAction(action) else {
@@ -28577,7 +28583,14 @@ final class SyncService: ObservableObject {
       throw NSError(domain: "ADE", code: 15, userInfo: [NSLocalizedDescriptionKey: "This action is not available for the current machine. Reconnect to refresh lane capabilities."])
     }
     guard policy.queueable == true, queueWhenOffline else {
-      throw NSError(domain: "ADE", code: 15, userInfo: [NSLocalizedDescriptionKey: "This action requires a live connection to the machine."])
+      throw NSError(
+        domain: "ADE",
+        code: 15,
+        userInfo: [
+          NSLocalizedDescriptionKey: "This action requires a live connection to the machine.",
+          "ADEErrorCode": "not_connected",
+        ]
+      )
     }
     let queuedCommandId = requestedCommandId ?? makeRequestId()
     try enqueueOperation(

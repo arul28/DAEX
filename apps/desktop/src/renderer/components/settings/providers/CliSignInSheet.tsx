@@ -17,13 +17,11 @@ import {
 import { providerActionMessage } from "./providerErrorMessage";
 import { linkHost, signInAccountMismatch, type SignInStage } from "./signInSheetParts";
 import { isCheckingCode, SignInSheetFrame, STATUS_POLL_MS, useSuccessHold, verifyingHintFor, type SignInMachine, type SignInSheetView } from "./signInSheetFrame";
+import { isTransientSignInError, retryTransientSignInCall, useSignInPoll } from "./signInTransport";
 import { useSignInQueue } from "./signInQueue";
 import { useSettingsMachineScope } from "../SettingsMachineScope";
 import type { ProvidersViewContext } from "./types";
 import { BRAND } from "../../../../shared/brand";
-
-/** Status reads that may fail in a row (a relay hiccup) before the CLI sheet gives up. */
-const STATUS_READ_RETRIES = 3;
 
 /** The `ProviderLogo` / brand id for each CLI. */
 const CLI_BRAND: Record<AgentCliLoginProvider, string> = {
@@ -82,8 +80,7 @@ export function CliSignInSheet({ provider, providerLabel, pin, isThisMachine, ma
   const [submitting, setSubmitting] = useState(false);
   /** A pasted code went in: the CLI is checking it. */
   const [codeSent, setCodeSent] = useState(false);
-  /** Status reads failed in a row; a new one is tried until STATUS_READ_RETRIES. */
-  const [failedReads, setFailedReads] = useState(0);
+  const [reconnecting, setReconnecting] = useState(false);
 
   /** The machine the current sign-in runs on, fixed when it starts: its polls, code and cancel go there. */
   const pinRef = useRef(pin);
@@ -158,7 +155,7 @@ export function CliSignInSheet({ provider, providerLabel, pin, isThisMachine, ma
     setCode("");
     setCodeSent(false);
     setLogin(null);
-    setFailedReads(0);
+    setReconnecting(false);
     loginRef.current = null;
     setPhase("signing");
     try {
@@ -183,44 +180,62 @@ export function CliSignInSheet({ provider, providerLabel, pin, isThisMachine, ma
     void start();
   }, [needsRegion, start]);
 
-  useEffect(() => {
-    if (!login || !isProviderLoginLive(login)) return;
-    const read = window.ade?.ai?.cliLoginStatus;
-    if (!read) return;
-    const loginId = login.loginId;
-    const timer = window.setTimeout(() => {
-      void read({ loginId }, pinRef.current)
-        .then((next) => {
-          setFailedReads(0);
-          applyLogin(next);
-        })
-        .catch((err) => {
-          if (!aliveRef.current) return;
-          // The machine forgot the sign-in: no retry brings it back.
-          const gone = err instanceof Error && /no longer running/i.test(err.message);
-          if (!gone && failedReads + 1 < STATUS_READ_RETRIES) {
-            setFailedReads((count) => count + 1);
-            return;
-          }
-          setError(providerActionMessage(err, "Lost track of that sign-in."));
-          setPhase("failed");
-        });
-    }, STATUS_POLL_MS);
-    return () => window.clearTimeout(timer);
-  }, [applyLogin, failedReads, login]);
+  const pollLoginId = login && isProviderLoginLive(login) ? login.loginId : null;
+  useSignInPoll({
+    active: Boolean(pollLoginId && window.ade?.ai?.cliLoginStatus),
+    intervalMs: STATUS_POLL_MS,
+    poll: async () => {
+      const read = window.ade?.ai?.cliLoginStatus;
+      if (!read || !pollLoginId) return;
+      try {
+        const next = await read({ loginId: pollLoginId }, pinRef.current);
+        if (!aliveRef.current || loginRef.current?.loginId !== pollLoginId) return;
+        setReconnecting(false);
+        applyLogin(next);
+      } catch (err) {
+        if (!aliveRef.current || loginRef.current?.loginId !== pollLoginId) return;
+        // Transient disconnect/reconnect/timeout: keep waiting and keep the
+        // paste box intact. Only a genuine host refusal ("no longer running",
+        // unsupported action, etc.) ends the sign-in.
+        if (isTransientSignInError(err)) {
+          setReconnecting(true);
+          return false;
+        }
+        setReconnecting(false);
+        setError(providerActionMessage(err, "Lost track of that sign-in."));
+        setPhase("failed");
+      }
+    },
+  });
 
   const submitCode = useCallback(async () => {
     const current = loginRef.current;
     const send = window.ade?.ai?.cliLoginSubmitCode;
     if (!send || !current || !code.trim()) return;
+    const loginId = current.loginId;
+    const trimmed = code.trim();
     setSubmitting(true);
     setError(null);
     try {
-      applyLogin(await send({ loginId: current.loginId, code: code.trim() }, pinRef.current));
+      const next = await retryTransientSignInCall(
+        () => send({ loginId, code: trimmed }, pinRef.current),
+        {
+          isCancelled: () => !aliveRef.current || loginRef.current?.loginId !== loginId,
+          onRetry: () => {
+            if (aliveRef.current) setReconnecting(true);
+          },
+        },
+      );
+      if (!aliveRef.current || loginRef.current?.loginId !== loginId) return;
+      setReconnecting(false);
+      applyLogin(next);
       setCode("");
       setCodeSent(true);
     } catch (err) {
-      if (aliveRef.current) setError(providerActionMessage(err, "That code was not accepted."));
+      if (aliveRef.current) {
+        setReconnecting(false);
+        setError(providerActionMessage(err, "That code was not accepted."));
+      }
     } finally {
       if (aliveRef.current) setSubmitting(false);
     }
@@ -272,6 +287,7 @@ export function CliSignInSheet({ provider, providerLabel, pin, isThisMachine, ma
     expectedAccount,
     account: signedInAs,
     error: phase === "failed" ? null : error,
+    reconnecting,
     failure: phase === "failed"
       ? !login
         ? { title: "The sign-in could not start.", detail: error }

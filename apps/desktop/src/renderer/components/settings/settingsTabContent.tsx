@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo } from "react";
+import React, { useCallback, useEffect, useMemo, useRef } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   CaretLeft,
@@ -24,6 +24,7 @@ import { useOwnWebComputers } from "../../state/ownComputers";
 import { SettingsManagerPage } from "./primitives/SettingsManagerPage";
 import { SettingsSection } from "./primitives/SettingsRows";
 import { isSettingsProviderId } from "./providers/providerLabels";
+import { useHasActiveSignIn } from "./providers/signInTransport";
 import { GeneralPage } from "./general/GeneralPage";
 import {
   MachineUnavailableNotice,
@@ -887,14 +888,23 @@ function MachineRouted({
   page,
   domain,
   titles,
+  holdWhileActiveSignIn = false,
   children,
 }: {
   page: SettingsMachinePage;
   domain?: MachineScopeLaterDomain;
   titles: string[];
+  holdWhileActiveSignIn?: boolean;
   children: React.ReactNode;
 }) {
-  const routed = useMemo(() => routedPageFor(page, domain), [domain, page]);
+  const computedRouted = useMemo(() => routedPageFor(page, domain), [domain, page]);
+  const lastRoutedRef = useRef<ReturnType<typeof routedPageFor>>(null);
+  useEffect(() => {
+    if (computedRouted) lastRoutedRef.current = computedRouted;
+    else if (!holdWhileActiveSignIn) lastRoutedRef.current = null;
+  }, [computedRouted, holdWhileActiveSignIn]);
+  const routed = computedRouted
+    ?? (holdWhileActiveSignIn && lastRoutedRef.current?.machineId === page.machineId ? lastRoutedRef.current : null);
   if (!routed) {
     return (
       <MachineUnavailableNotice
@@ -924,6 +934,17 @@ function MachineTabContent({
   machine: SettingsMachinePage | null;
   standalone: boolean;
 }) {
+  const hasActiveSignIn = useHasActiveSignIn();
+  const mountedOnlineMachineIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (machine?.online) mountedOnlineMachineIdRef.current = machine.machineId;
+    else if (!machine) mountedOnlineMachineIdRef.current = null;
+  }, [machine?.machineId, machine?.online]);
+  const holdProvidersForActiveSignIn = tab === "agents"
+    && Boolean(machine)
+    && !machine?.online
+    && hasActiveSignIn
+    && mountedOnlineMachineIdRef.current === machine?.machineId;
   // One computer's providers are its "AI tools" everywhere else.
   const agentsTitles = [useProvidersPlace() === "computer" ? "AI tools" : "Providers"];
   // A machine's own page lists every machine, offline ones included, and says
@@ -932,7 +953,7 @@ function MachineTabContent({
   // Integrations is account-wide and routes between its home and one app's
   // page off `?integration=`. It never waits on a machine picker.
   if (tab === "integrations") return <IntegrationsTabContent standalone={standalone} />;
-  if (machine && !machine.online) {
+  if (machine && !machine.online && !holdProvidersForActiveSignIn) {
     return <MachineUnavailableNotice machine={machine} />;
   }
   // Providers is the one tab that is not a list of sections: it routes between
@@ -944,10 +965,10 @@ function MachineTabContent({
       </SettingsColumn>
     );
     if (!machine) return content;
-    if (!machineSectionAvailable(AGENTS_TAB_KIND, machine)) {
+    if (!machineSectionAvailable(AGENTS_TAB_KIND, machine) && !holdProvidersForActiveSignIn) {
       return <MachineUnavailableNotice machine={machine} unavailableTitles={agentsTitles} />;
     }
-    return <MachineRouted page={machine} titles={agentsTitles}>{content}</MachineRouted>;
+    return <MachineRouted page={machine} titles={agentsTitles} holdWhileActiveSignIn={holdProvidersForActiveSignIn}>{content}</MachineRouted>;
   }
   const sections = TAB_SECTIONS[tab];
   if (!sections) return null;

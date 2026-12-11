@@ -67,7 +67,8 @@ final class LinearOAuthRunner: NSObject, ObservableObject, ASWebAuthenticationPr
     }
 
     do {
-      let status = try await sync.completeLinearMobileOAuth(
+      let status = try await completeWithReconnectRetry(
+        using: sync,
         sessionId: session.sessionId,
         code: code,
         state: state
@@ -87,6 +88,33 @@ final class LinearOAuthRunner: NSObject, ObservableObject, ASWebAuthenticationPr
       return .failed("Couldn\u{2019}t finish connecting to Linear.")
     } catch {
       return .failed(SyncUserFacingError.message(for: error))
+    }
+  }
+
+  /// Returning from `ASWebAuthenticationSession` (especially after 2FA or a
+  /// password-manager app switch) can race the WebSocket reconnect; wait and
+  /// retry transient transport failures so the OAuth code is not discarded.
+  private func completeWithReconnectRetry(
+    using sync: SyncService,
+    sessionId: String,
+    code: String,
+    state: String
+  ) async throws -> LinearConnectionStatus {
+    var waits = WorkProviderSignInController.submitReconnectRetryNanoseconds[...]
+    while true {
+      if !sync.providerAccountsConnected, !waits.isEmpty {
+        try await Task.sleep(nanoseconds: waits.removeFirst())
+        continue
+      }
+      do {
+        return try await sync.completeLinearMobileOAuth(
+          sessionId: sessionId,
+          code: code,
+          state: state
+        )
+      } catch let error where isTransientSignInTransportError(error) && !waits.isEmpty {
+        try await Task.sleep(nanoseconds: waits.removeFirst())
+      }
     }
   }
 

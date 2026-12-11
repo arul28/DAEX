@@ -23,6 +23,7 @@ import { isAgentCliLoginProvider, isAntigravitySignInRunning, type AgentCliLogin
 import { checkProviderSignIn } from "../../lib/providerSignInCheck";
 import { useSettingsMachineScope } from "../settings/SettingsMachineScope";
 import { AntigravitySignInSheetView, CursorSignInSheetView, type CursorSignInOutcome } from "../settings/providers/ProviderSignInSheet";
+import { retryTransientSignInCall, useSignInPoll } from "../settings/providers/signInTransport";
 import { useAccountSignInSheet } from "../settings/providers/AccountSignInSheet";
 import { useAgentCliSignInSheet } from "../settings/providers/CliSignInSheet";
 import { ProviderLogo } from "../shared/ProviderLogos";
@@ -652,15 +653,21 @@ function AntigravityRailItem(props: RailItemProps) {
     }
   }, [afterSignIn, provider]);
 
-  useEffect(() => {
-    if (!running) return undefined;
-    const read = window.ade?.ai?.antigravitySignInStatus;
-    if (!read) return undefined;
-    const timer = window.setInterval(() => {
-      void read(pinRef.current).then(apply).catch(() => undefined);
-    }, ANTIGRAVITY_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [apply, pinKey, running]);
+  useSignInPoll({
+    active: running && Boolean(window.ade?.ai?.antigravitySignInStatus),
+    intervalMs: ANTIGRAVITY_POLL_MS,
+    poll: async () => {
+      const read = window.ade?.ai?.antigravitySignInStatus;
+      if (!read) return;
+      try {
+        const next = await read(pinRef.current);
+        if (!next) return false;
+        apply(next);
+      } catch {
+        return false;
+      }
+    },
+  });
 
   const start = useCallback(() => {
     const begin = window.ade?.ai?.antigravitySignInStart;
@@ -684,7 +691,7 @@ function AntigravityRailItem(props: RailItemProps) {
     if (!flowId || !send) return;
     setSubmitting(true);
     setError(null);
-    void send({ flowId, callbackUrl: address }, pinRef.current)
+    void retryTransientSignInCall(() => send({ flowId, callbackUrl: address }, pinRef.current))
       .then(apply)
       .catch((err: unknown) => setError(plainErrorText(err, `${BRAND.NAME} couldn't finish the sign-in.`)))
       .finally(() => setSubmitting(false));

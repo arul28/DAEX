@@ -31,6 +31,7 @@ import { useSettingsMachineScope } from "./SettingsMachineScope";
 import { isImeComposing } from "../../lib/imeComposition";
 import { requirePin } from "../../state/repositoryScope";
 import { plainError, plainErrorText, type PlainError } from "../../lib/plainError";
+import { isTransientSignInError, useSignInPoll } from "./providers/signInTransport";
 import { BRAND } from "../../../shared/brand";
 
 const LINEAR_API_SETTINGS_URL = "https://linear.app/settings/api";
@@ -300,25 +301,26 @@ export function LinearSection() {
   }, [loadGithubAutolinks, projectRoot]);
 
   /* ── OAuth polling ── */
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
   useEffect(() => {
-    if (!oauthSessionId) return;
-    const activeSessionId = oauthSessionId;
-    const cto = window.ade?.cto;
-    if (!cto) {
-      setOauthSessionIdState(null);
-      setOauthStartingState(false);
-      showToast({ tone: "error", title: "Linear is unavailable", message: "Linear integration is unavailable in this environment." });
-      return;
-    }
+    if (!oauthSessionId || window.ade?.cto) return;
+    setOauthSessionIdState(null);
+    setOauthStartingState(false);
+    showToast({ tone: "error", title: "Linear is unavailable", message: "Linear integration is unavailable in this environment." });
+  }, [oauthSessionId, setOauthSessionIdState, setOauthStartingState]);
 
-    let active = true;
-    let timer: number | null = null;
-    let timeout: number | null = null;
-
-    const poll = async () => {
+  useSignInPoll({
+    active: Boolean(oauthSessionId && window.ade?.cto),
+    intervalMs: 1_500,
+    immediate: true,
+    poll: async () => {
+      const activeSessionId = oauthSessionId;
+      const cto = window.ade?.cto;
+      if (!activeSessionId || !cto) return;
       try {
-        const session = await cto.getLinearOAuthSession({ sessionId: activeSessionId }, requirePin(pin));
-        if (!active || oauthSessionIdRef.current !== activeSessionId) return;
+        const session = await cto.getLinearOAuthSession({ sessionId: activeSessionId }, requirePin(pinRef.current));
+        if (oauthSessionIdRef.current !== activeSessionId) return;
         if (session.status === "completed") {
           setOauthSessionIdState(null);
           setOauthStartingState(false);
@@ -334,26 +336,26 @@ export function LinearSection() {
           showToast({ tone: "error", title: "Linear sign-in failed", message: session.error ?? "OAuth failed." });
         }
       } catch (err) {
-        if (!active || oauthSessionIdRef.current !== activeSessionId) return;
+        if (oauthSessionIdRef.current !== activeSessionId) return;
+        if (isTransientSignInError(err)) return false;
         setOauthSessionIdState(null);
         setOauthStartingState(false);
         showToast({ tone: "error", title: "Linear sign-in failed", message: plainErrorText(err, "OAuth failed.") });
       }
-    };
-    void poll();
-    timer = window.setInterval(() => void poll(), 1500);
-    timeout = window.setTimeout(() => {
-      if (!active || oauthSessionIdRef.current !== activeSessionId) return;
+    },
+  });
+
+  useEffect(() => {
+    if (!oauthSessionId || !window.ade?.cto) return undefined;
+    const activeSessionId = oauthSessionId;
+    const timeout = window.setTimeout(() => {
+      if (oauthSessionIdRef.current !== activeSessionId) return;
       setOauthSessionIdState(null);
       setOauthStartingState(false);
       showToast({ tone: "error", title: "Linear sign-in timed out", message: "Linear sign-in timed out. Try again." });
     }, 5 * 60 * 1000);
-    return () => {
-      active = false;
-      if (timer != null) clearInterval(timer);
-      if (timeout != null) clearTimeout(timeout);
-    };
-  }, [loadProjects, loadStatus, oauthSessionId, pin, setOauthSessionIdState, setOauthStartingState]);
+    return () => window.clearTimeout(timeout);
+  }, [oauthSessionId, setOauthSessionIdState, setOauthStartingState]);
 
   /* ── Handlers ── */
   const handleValidate = useCallback(async () => {

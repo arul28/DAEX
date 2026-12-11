@@ -279,10 +279,24 @@ extension MachineConnection: ProviderAccountsHost {
 
   func runProviderAccountsCommand(_ action: String, args: [String: Any]) async throws -> Any {
     guard phase == .live else {
-      throw NSError(domain: "ADE", code: 15, userInfo: [NSLocalizedDescriptionKey: "\(hostName ?? "This machine") is not connected right now."])
+      throw NSError(
+        domain: "ADE",
+        code: 15,
+        userInfo: [
+          NSLocalizedDescriptionKey: "\(hostName ?? "This machine") is not connected right now.",
+          "ADEErrorCode": "not_connected",
+        ]
+      )
     }
     guard supportsAction(action) else {
-      throw NSError(domain: "ADE", code: 15, userInfo: [NSLocalizedDescriptionKey: "\(hostName ?? "This machine") runs a \(Brand.name) that cannot do this from the phone yet."])
+      throw NSError(
+        domain: "ADE",
+        code: 15,
+        userInfo: [
+          NSLocalizedDescriptionKey: "\(hostName ?? "This machine") runs a \(Brand.name) that cannot do this from the phone yet.",
+          "ADEErrorCode": "unsupported_action",
+        ]
+      )
     }
     return try await sendCommand(
       action: action,
@@ -292,6 +306,69 @@ extension MachineConnection: ProviderAccountsHost {
       timeoutNanoseconds: providerAccountsCommandTimeout
     )
   }
+}
+
+/// Whether a failed sign-in command lost its phone↔machine transport rather
+/// than receiving a real refusal from the host (for example, iOS backgrounded
+/// the app into Safari, the WebSocket is reconnecting, a poll timed out while
+/// suspended, or the host connection restarted).
+///
+/// Host-answered application rejections (`isRemoteCommandApplicationError`,
+/// e.g. "no longer running" or an invalid code) and permanent capability errors
+/// (`unsupported_action`, `unpaired`) always return `false`.
+func isTransientSignInTransportError(_ error: Error) -> Bool {
+  if error is CancellationError || error is QueuedRemoteCommandError { return true }
+  if isSyncHostUnavailableError(error)
+    || isSyncRequestTimeoutError(error)
+    || isSyncWriteStillRunningError(error)
+    || isSyncConnectionRetiredError(error) {
+    return true
+  }
+  let nsError = error as NSError
+  if nsError.domain == NSURLErrorDomain {
+    switch nsError.code {
+    case NSURLErrorNotConnectedToInternet,
+         NSURLErrorNetworkConnectionLost,
+         NSURLErrorTimedOut,
+         NSURLErrorCannotConnectToHost,
+         NSURLErrorCannotFindHost,
+         NSURLErrorDNSLookupFailed,
+         NSURLErrorInternationalRoamingOff,
+         NSURLErrorDataNotAllowed,
+         NSURLErrorCancelled:
+      return true
+    default:
+      return false
+    }
+  }
+  guard nsError.domain == "ADE" else { return false }
+  if isRemoteCommandApplicationError(error) { return false }
+  if let adeCode = nsError.userInfo["ADEErrorCode"] as? String {
+    switch adeCode {
+    case "not_connected": return true
+    case "unsupported_action", "unpaired": return false
+    default: break
+    }
+  }
+  // MachineConnection teardown / unreachable (14), dial unreachable (19),
+  // SyncService socket-close (24), and socket-open timeout (25).
+  if nsError.code == 14 || nsError.code == 19 || nsError.code == 24 || nsError.code == 25 { return true }
+  // Fallback for legacy code-15 offline errors without an ADEErrorCode tag.
+  if nsError.code == 15 {
+    let lower = nsError.localizedDescription.lowercased()
+    return lower.contains("not connected") || lower.contains("live connection")
+  }
+  return false
+}
+
+/// Whether a failed sign-in start never executed on the host, so retrying the
+/// start cannot launch a duplicate flow there.
+func isPreDispatchSignInTransportError(_ error: Error) -> Bool {
+  guard isTransientSignInTransportError(error) else { return false }
+  return !isSyncRequestTimeoutError(error)
+    && !isSyncWriteStillRunningError(error)
+    && !isSyncConnectionRetiredError(error)
+    && (error as NSError).code != 24
 }
 
 /// The typed account commands, on whichever machine `host` is.

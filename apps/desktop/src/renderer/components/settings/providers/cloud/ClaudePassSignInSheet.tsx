@@ -31,6 +31,7 @@ import {
   type SignInStage,
 } from "../signInSheetParts";
 import { isCheckingCode, verifyingHintFor } from "../signInSheetFrame";
+import { retryTransientSignInCall, useActiveSignInLock, useSignInPoll } from "../signInTransport";
 import { BRAND } from "../../../../../shared/brand";
 
 type ClaudePassStage = SignInStage | "pick" | "reading" | "saving" | "succeeded" | "saved_here";
@@ -151,12 +152,15 @@ export function ClaudePassSignInSheet({
     void start(request.renewKey != null ? request.forEmail : null);
   }, [joined, live, needsPick, request.forEmail, request.renewKey, start, starting, status, waitingOnPerson]);
 
-  // The approve runs on the service with no progress event: read it while it runs, and only then.
-  useEffect(() => {
-    if (!joined || !live) return undefined;
-    const timer = window.setInterval(() => void reload(), APPROVE_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [joined, live, reload]);
+  // The approve runs on the service with no progress event: read it while it
+  // runs, pausing while the tab is hidden and waking immediately on return.
+  useSignInPoll({
+    active: joined && live,
+    intervalMs: APPROVE_POLL_MS,
+    poll: async () => {
+      await reload();
+    },
+  });
 
   // The page opens once, when Claude Code prints its link, and only from the window that started it.
   const url = joined && claude?.state === "running" ? claude.url : null;
@@ -208,7 +212,11 @@ export function ClaudePassSignInSheet({
     const value = code.trim();
     if (!value) return;
     void call(async () => {
-      const next = await bridge?.cloudSignInClaudeCode?.(value);
+      const send = bridge?.cloudSignInClaudeCode;
+      if (!send) return undefined;
+      const next = await retryTransientSignInCall(() => send(value), {
+        isCancelled: () => !mountedRef.current,
+      });
       if (mountedRef.current) setCode("");
       return next;
     });
@@ -224,6 +232,7 @@ export function ClaudePassSignInSheet({
         ? (isCheckingCode(flow) ? "verifying" : flow.url || flow.awaitingCode ? "waiting" : "starting")
         : CLAUDE_FLOW_STAGES[flow.state] ?? "starting";
   const running = stage === "starting" || stage === "waiting" || stage === "verifying" || stage === "saving";
+  useActiveSignInLock(running);
   const title = request.renewKey ? "Renew your Claude pass" : "Sign in to Claude";
   const closeLabel = "Close Claude sign-in";
 
