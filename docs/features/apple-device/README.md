@@ -34,6 +34,7 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `.../expo/expoNodeRuntime.ts`, `expoMetroService.ts` | Headless `expo start` per key on DAEX's pinned Node 24 (PATH Node `^22.13 \|\| >=24.3` next). Stdin closed and `CI` removed so Fast Refresh stays on; no `--tunnel` (an optional `packagerProxyUrl` becomes `EXPO_PACKAGER_PROXY_URL`); readiness and the URL to open come from `GET /_expo/open?platform=ios` (`availableRuntimes` says Expo Go vs a dev build); stop ends the process group. |
 | `.../expo/expoPreviewService.ts` | `daex expo preview` / `daex apple expo` (`ios_simulator.expoPreview`, `expoPreviewStatus`, `expoPreviewStop`): finds the Expo app (the lane, else its one app in a top folder, `apps/*`, `packages/*`; `--path`), optional `--install` by lockfile, Metro on loopback (`REACT_NATIVE_PACKAGER_HOSTNAME=127.0.0.1`) keyed by lane + folder and reused. Expo Go route: `launch` with the cached `.app`, `reuseInstalledBuild` (no `simctl install` when the device has the same version and build number) `codeFromDevServer` (not reported as a stale build) and `--initialUrl <exp://…>`, which Expo Go reads at launch, so iOS never shows "Open in Expo Go?". Dev-build route (static `likelyNeedsDevBuild`, Metro's `availableRuntimes` without `expo`, or `--build`): `expo prebuild --no-install` (missing or generated `ios/` only), `pod install` after a prebuild or when `Pods/Manifest.lock` differs from `Podfile.lock` (`needs_cocoapods` when CocoaPods is missing), xcodebuild into `<lane>/.ade/cache/ios-simulator/ExpoDerivedData` with `RCT_METRO_PORT`, then `launch`; a dev client gets Metro's link by `openUrl` and the alert is tapped at the point the first read found. A failed call stops Metro when no other call uses it and no preview ever succeeded on it; `stop`, `stopForLane` (lane archive/delete, released work copy) and `dispose` stop the rest, including one still starting. |
 | `.../expo/expoProjectSkills.ts` | Expo's framework skills (github.com/expo/skills, pinned commit, MIT) cached once per machine under `<DAEX home>/cache/expo-skills/<commit>` and copied into `<project>/.daex/skills/` on the first preview or `daex expo skills`; each folder goes into the repository's `info/exclude`; a same-named folder the project already has is skipped. |
+| `.../expo/cloudExpoPreview.ts` | `daex expo preview --machine cloud` finds the app, opens a reverse tunnel for Metro, and starts Expo Go with Fast Refresh. |
 | `.../ios/iosDeviceHub.ts`, `simHelperClient.ts` | Device sessions; the NDJSON client that supervises the helper. |
 | `.../ios/appleStreamRelay.ts`, `appleStreamRelayForService.ts`, `appleStreamPacing.ts`, `appleLocalViewers.ts` | Remote stream forwarding, per-viewer pacing and adaptive cap, which lanes have a local viewer. |
 | `.../ios/recording/simRecordingService.ts`, `appleRecordingsStore.ts` | Recording rules (auto-record, caps, orphans, proof filing); the on-disk layout. |
@@ -54,6 +55,10 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `apps/ios/ADE/Debug/ADEInspectorKit/` | DEBUG-only inspector kit; see [inspector.md](./inspector.md). |
 
 ## Gotchas / fragile areas
+
+- **Cloud phone ports.** Cloud Expo preview sets `EXPO_PACKAGER_PROXY_URL`
+  before starting Metro so bundle and Fast Refresh traffic use the phone's
+  loopback port. See [Cloud iPhone tunnels and Expo](./ade-cloud-iphone.md#reverse-tunnel-and-expo).
 
 - **Nothing downloads by itself.** Creating a device never downloads; a runtime
   downloads only when the person asks in the Runtimes section.

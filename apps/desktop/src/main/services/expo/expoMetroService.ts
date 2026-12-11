@@ -17,7 +17,7 @@ import { resolveExpoNodeRuntime, type ExpoNodeRuntime } from "./expoNodeRuntime"
  *     closed instead (`--non-interactive` is not a `start` flag).
  *   - No `--tunnel` (it now needs `expo login`). A caller with its own tunnel
  *     passes `packagerProxyUrl`, which becomes `EXPO_PACKAGER_PROXY_URL`; Expo
- *     then hands out `exps://<that host>` URLs.
+ *     then advertises that host and port in its URLs.
  *   - What to open comes from `GET /_expo/open?platform=ios`, never from
  *     scraping the CLI's output. Its `availableRuntimes` says whether Expo Go
  *     can run the app (`expo`) or it needs its own dev build (`custom`).

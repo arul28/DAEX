@@ -163,7 +163,7 @@ async function insideProject(dir: string, base: string): Promise<boolean> {
   return isPathInside(realDir, realBase);
 }
 
-async function resolveExpoAppDir(root: string, requested?: string | null): Promise<string> {
+export async function resolveExpoAppDir(root: string, requested?: string | null): Promise<string> {
   const base = path.resolve(root);
   if (requested?.trim()) {
     const dir = path.resolve(base, requested.trim());

@@ -5338,6 +5338,11 @@ function cloudLaneLaunchHostFor(runtime: AccountDomainRuntime, machines: ReturnT
  * runtime of a brain is the same account and NoMac keeps one phone per account.
  */
 let cloudPhoneServiceSingleton: CloudPhoneService | null = null;
+
+export function disposeCloudPhoneService(): void {
+  cloudPhoneServiceSingleton?.dispose();
+  cloudPhoneServiceSingleton = null;
+}
 /**
  * The project runtime each recent phone-calling chat belongs to: the phone is
  * the brain's, but each project has its own chats, so its start and stop
@@ -5377,6 +5382,7 @@ function cloudPhoneServiceFor(runtime: AccountDomainRuntime): CloudPhoneService 
       (cloudPhoneChatRuntimes.get(chatSessionId) ?? runtime).agentChatService?.recordSystemNotice({ sessionId: chatSessionId, message });
     },
   });
+  process.once("exit", disposeCloudPhoneService);
   return cloudPhoneServiceSingleton;
 }
 
@@ -5541,6 +5547,8 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
     act: guarded(service.act),
     launch: guarded(service.launch),
     installApp: guarded(service.installApp),
+    tunnelStart: guarded(service.tunnelStart),
+    expoPreview: guarded(service.expoPreview),
     control: guarded(service.control),
     logs: guarded(service.logs),
     runTests: guarded(service.runTests),

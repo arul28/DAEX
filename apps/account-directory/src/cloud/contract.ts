@@ -296,6 +296,8 @@ export const CLOUD_PATHS = {
    */
   phone: "/cloud/phone",
   phoneView: "/cloud/phone/view",
+  /** POST { phoneId }: short-lived authorization for that live phone's reverse tunnel. */
+  phoneTunnel: "/cloud/phone/tunnel",
   /**
    * `POST { action, body?, query?, phoneId? }`: one call to the account's live phone at
    * a provider that has no per-phone token (Revyl). The server holds the key,
@@ -4892,13 +4894,13 @@ export type CloudPhoneProviderChoiceAnswer = { ok: true; provider: CloudPhonePro
  * can, Revyl when only it can, which a paid plan may use and Free may not;
  * the brain refuses a command the live phone can't do.
  */
-export const CLOUD_PHONE_ABILITIES = ["tests", "perf", "uninstall", "storekit", "locale", "timezone", "statusBar", "launchEnv", "shake", "orientation", "pinch", "foldBook"] as const;
+export const CLOUD_PHONE_ABILITIES = ["tests", "perf", "uninstall", "storekit", "locale", "timezone", "statusBar", "launchEnv", "shake", "orientation", "pinch", "foldBook", "tunnel"] as const;
 export type CloudPhoneAbility = (typeof CLOUD_PHONE_ABILITIES)[number];
 export const isCloudPhoneAbility = (value: unknown): value is CloudPhoneAbility => (CLOUD_PHONE_ABILITIES as readonly unknown[]).includes(value);
 
 /** Each provider's abilities. The one place that says what runs where. */
 export const CLOUD_PHONE_PROVIDER_ABILITIES: Readonly<Record<CloudPhoneProvider, readonly CloudPhoneAbility[]>> = {
-  nomac: ["tests", "uninstall", "storekit", "locale", "timezone", "statusBar", "launchEnv", "foldBook"],
+  nomac: ["tests", "uninstall", "storekit", "locale", "timezone", "statusBar", "launchEnv", "foldBook", "tunnel"],
   revyl: ["perf", "shake", "orientation", "launchEnv", "uninstall", "pinch"],
 };
 
@@ -4942,6 +4944,7 @@ export const CLOUD_PHONE_ABILITY_WORDS: Readonly<Record<CloudPhoneAbility, strin
   orientation: "rotate",
   pinch: "pinch to zoom",
   foldBook: "fold an iPhone Duo half open (book)",
+  tunnel: "tunnel to a local development server",
 };
 
 /**
@@ -5233,6 +5236,9 @@ export type CloudPhoneCallRequest = {
  * Every surface opens it the same way, as a page.
  */
 export type CloudPhoneView = { url: string; expiresAt: number; control: boolean; provider?: CloudPhoneProvider };
+
+/** Brain-only credentials for one phone's data relay. */
+export type CloudPhoneTunnelAccess = { url: string; protocol: string; token: string };
 
 /** `CloudAccountState.phone`. */
 export type CloudAccountPhone = {

@@ -57,6 +57,28 @@ find-element --text "<text>"` or `daex apple screenshot --no-proof --out
   is archived or deleted, and when DAEX quits.
 - `--open-drawer` shows the device to the person.
 
+## Preview on the DAEX Cloud iPhone
+
+On Windows, Linux or a Mac without Xcode, install the project's dependencies
+and run `daex expo preview --machine cloud --text`. Use `--path apps/mobile`
+in a monorepo. A chat that chose `daex devices use ios@cloud` can omit
+`--machine cloud`.
+
+Expo Go and Fast Refresh use the phone's `tunnel` ability on Free and paid
+plans. If a running phone lacks that ability, finish your work there, run
+`daex apple stop --machine cloud`, and retry the preview. The first preview
+uploads Expo Go. Further previews on the same phone reuse that install.
+
+Use `daex expo status --machine cloud` to see Metro and its tunnel.
+`daex expo stop --machine cloud` closes both. Use
+`daex apple stop --machine cloud` when done with the phone. Metro traffic
+leaves the phone's two-minute idle timer in effect. Use the phone's controls
+while previewing. Rerun preview if a reconnect changes the phone port.
+
+When the project requires custom native code or its own iOS build, preview
+gives the `daex apple launch --machine cloud --configuration Release` command
+for a compiled build on a supported plan.
+
 ## When Expo Go cannot run the app
 
 The preview compiles the app instead when one of these is true:
