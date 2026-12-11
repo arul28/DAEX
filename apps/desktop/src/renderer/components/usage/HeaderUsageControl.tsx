@@ -4,6 +4,7 @@ import type {
   AiProviderConnections,
   UsageProvider,
   UsageSnapshot,
+  UsageWindow,
 } from "../../../shared/types";
 import { subscribeUsagePopoverRequests } from "../../lib/usagePopover";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
@@ -44,21 +45,47 @@ function clampPercent(percent: number): number | null {
   return Math.max(0, Math.min(100, percent));
 }
 
+/**
+ * The window that speaks for a provider's type: the account-wide window when
+ * it has one, otherwise the fullest named bucket (Antigravity's Gemini and
+ * Claude & GPT weeklies), the one that stops a chat first.
+ */
+function windowForType(
+  snapshot: UsageSnapshot | null,
+  provider: UsageProvider,
+  windowType: "five_hour" | "weekly" | "monthly",
+): UsageWindow | null {
+  if (!snapshot) return null;
+  const matching = snapshot.windows.filter((w) => w.provider === provider && w.windowType === windowType);
+  if (matching.length === 0) return null;
+  return matching.find((w) => !w.label?.trim())
+    ?? matching.reduce((tightest, w) => (w.percentUsed > tightest.percentUsed ? w : tightest));
+}
+
 function windowPercentFor(
   snapshot: UsageSnapshot | null,
   provider: UsageProvider,
   windowType: "five_hour" | "weekly" | "monthly",
 ): number | null {
-  if (!snapshot) return null;
-  const matching = snapshot.windows.filter((w) => w.provider === provider && w.windowType === windowType);
-  if (matching.length === 0) return null;
-  // One window per type is the usual case. A provider that splits a type into
-  // named buckets (Antigravity's Gemini and Claude & GPT weeklies) has no bare
-  // window: the chip shows the tightest bucket, the one that stops a chat
-  // first, rather than whichever agy happened to list first.
-  const window = matching.find((w) => !w.label?.trim())
-    ?? matching.reduce((tightest, w) => (w.percentUsed > tightest.percentUsed ? w : tightest));
-  return clampPercent(window.percentUsed);
+  const window = windowForType(snapshot, provider, windowType);
+  return window ? clampPercent(window.percentUsed) : null;
+}
+
+/**
+ * A split bucket's group name for the chip's title ("Gemini" from "Weekly ·
+ * Gemini"); null for an account-wide window, which needs none. The chip itself
+ * shows only "wk 10%", and with two independent weeklies that number alone
+ * would not say which allowance it is.
+ */
+function windowGroupFor(
+  snapshot: UsageSnapshot | null,
+  provider: UsageProvider,
+  windowType: "five_hour" | "weekly" | "monthly",
+): string | null {
+  const label = windowForType(snapshot, provider, windowType)?.label?.trim();
+  if (!label) return null;
+  const separator = label.indexOf(" · ");
+  return separator >= 0 ? label.slice(separator + 3).trim() || null : label;
 }
 
 const HEADER_USAGE_PROVIDER_STATUS_REFRESH_MS = 300_000;
@@ -69,16 +96,22 @@ type HeaderUsageWindowSummary = {
   fiveHourPercent: number | null;
   planPercent: number | null;
   planLabel: "wk" | "mo";
+  /** A split bucket's group ("Gemini"), for the title; null for one window per type. */
+  planGroup: string | null;
+  fiveHourGroup: string | null;
 };
 
 function headerUsageFor(snapshot: UsageSnapshot | null, provider: UsageProvider): HeaderUsageWindowSummary {
   const weeklyPercent = windowPercentFor(snapshot, provider, "weekly");
   const monthlyPercent = windowPercentFor(snapshot, provider, "monthly");
+  const planType = weeklyPercent == null && monthlyPercent != null ? "monthly" : "weekly";
   return {
     loaded: snapshot != null,
     fiveHourPercent: windowPercentFor(snapshot, provider, "five_hour"),
     planPercent: weeklyPercent ?? monthlyPercent,
-    planLabel: weeklyPercent == null && monthlyPercent != null ? "mo" : "wk",
+    planLabel: planType === "monthly" ? "mo" : "wk",
+    planGroup: windowGroupFor(snapshot, provider, planType),
+    fiveHourGroup: windowGroupFor(snapshot, provider, "five_hour"),
   };
 }
 
@@ -102,13 +135,14 @@ function headroomLabel(percentUsed: number | null): string {
 }
 
 function formatUsageTitle(provider: UsageProvider, usage: HeaderUsageWindowSummary): string {
-  const plan = `${usage.planLabel} ${headroomLabel(usage.planPercent)}`;
+  const group = (name: string | null) => (name ? ` · ${name}` : "");
+  const plan = `${usage.planLabel} ${headroomLabel(usage.planPercent)}${group(usage.planGroup)}`;
   // Only the windows the provider reports. Before the first snapshot Claude and
   // Codex hold a "5h …" slot; once it lands, an account with no five-hour
   // window (idle, or a plan without one) does not get a phantom one.
   const fiveHourPending = !usage.loaded && (provider === "claude" || provider === "codex");
   if (usage.fiveHourPercent != null || fiveHourPending) {
-    return `${plan}, 5h ${headroomLabel(usage.fiveHourPercent)}`;
+    return `${plan}, 5h ${headroomLabel(usage.fiveHourPercent)}${group(usage.fiveHourGroup)}`;
   }
   return plan;
 }

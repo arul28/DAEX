@@ -251,10 +251,10 @@ export type AcpSession = {
   /**
    * Each model's effort levels, from the entry call's own model catalog
    * (`models.availableModels`), for a dialect with `modelEfforts`
-   * (Antigravity's `thought_level` only describes the current model). Empty
+   * (Antigravity's `thought_level` only describes the current model). Absent
    * when the dialect has none or the entry call reported no catalog.
    */
-  readonly modelEfforts: ReadonlyMap<string, string[]>;
+  readonly modelEfforts?: ReadonlyMap<string, string[]>;
   /**
    * The system-prompt text the entry call carried (`systemPromptAppend`), or
    * null when the dialect has no such channel or there was none to send.
@@ -1014,7 +1014,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     ?.options ?? []).map((entry) => entry.id);
   const modelEfforts = dialect.modelEfforts && entryModelIds.length
     ? dialect.modelEfforts({ models: entryModelIds, sessionModels: entrySessionModels })
-    : new Map<string, string[]>();
+    : null;
   const localUsageBehavior = behaviorOf(dialect.localUsage);
   const localUsage: AcpLocalUsageReader | null = localUsageBehavior
     ? localUsageBehavior({ sessionId, env: args.spawnPlan.env })
@@ -1057,7 +1057,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     connection,
     initialConfigOptions,
     initialModeId,
-    modelEfforts,
+    ...(modelEfforts?.size ? { modelEfforts } : {}),
     systemPromptAppended: entryMeta ? systemPromptAppend : null,
     get unsupervised() {
       return supervision.unsupervised;
