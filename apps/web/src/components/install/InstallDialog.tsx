@@ -81,7 +81,7 @@ export function InstallDialog({
   onClose,
 }: {
   target: InstallTarget;
-  /** The invite page's code. Copying a command above replaces the copied invite link, so it can be copied again here. */
+  /** The invite page's code. A command copied above replaces the invite link on the clipboard, so it can be copied here. */
   inviteCode?: string | null;
   onClose: () => void;
 }) {
@@ -295,7 +295,7 @@ export function InstallDialog({
           {inviteCode ? (
             <section className="mt-7 flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-[color:var(--color-hairline)] pt-4">
               <p className="m-0 max-w-[60ch] text-[13px] leading-[1.55] text-[color:var(--color-cream-muted)]">
-                Your invite link is copied, and {BRAND.NAME}'s sign-in fills it in. Copied a command since? Copy the link again before you sign in.
+                {BRAND.NAME}'s sign-in fills in your invite from a copied invite link. Copy it last, after any install command.
               </p>
               <CopyButton value={cloudInviteLink(inviteCode)} variant="editorial" compact label="Copy your invite link" />
             </section>

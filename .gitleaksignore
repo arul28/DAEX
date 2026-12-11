@@ -105,6 +105,8 @@ bf19c8eb8f9162be096bdf21b226411125c47181:apps/desktop/src/main/services/chat/age
 # with the literal so the PR commit-range scan passes; squash merge leaves none.
 23fef5fd52c896ae2c1f88237ca14456e92b5c30:apps/desktop/src/main/services/mcp/laneMcpConfigFile.test.ts:generic-api-key:156
 
-# UserDefaults entry name `savedAtKey = "ade.pendingInvite.savedAt.v1"` read as an API key
-# (PR #3227); the working tree renames it. Scoped to the commit with the line.
+# An iOS UserDefaults entry name in the pending invite store, read as an API
+# key (PR #3227); the working tree renames it. Scoped to the commit with the
+# line, then to the commit whose note here quoted it.
 5ef0860aa2d4cead8a8b77a50a4d7dae88b931e3:apps/ios/ADE/Services/SyncService+Invite.swift:generic-api-key:9
+9b92281e53089f0d0f6a09c0d2d87c2810151c6c:.gitleaksignore:generic-api-key:108

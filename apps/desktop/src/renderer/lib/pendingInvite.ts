@@ -44,7 +44,9 @@ function current(): string | null {
 }
 
 function write(code: string | null): void {
-  if (current() === code) return;
+  // Storage is written every time (another tab may have held a code this one
+  // never saw); listeners hear only a change.
+  const changed = current() !== code;
   cached = code;
   try {
     if (code) window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ code, savedAt: Date.now() } satisfies Stored));
@@ -52,7 +54,16 @@ function write(code: string | null): void {
   } catch {
     // Storage off: the code is held for this session only.
   }
-  for (const listener of listeners) listener();
+  if (changed) for (const listener of listeners) listener();
+}
+
+// Another tab held or cleared a code: this one follows.
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key !== STORAGE_KEY && event.key !== null) return;
+    cached = read();
+    for (const listener of listeners) listener();
+  });
 }
 
 /** The held invite code, or null. */

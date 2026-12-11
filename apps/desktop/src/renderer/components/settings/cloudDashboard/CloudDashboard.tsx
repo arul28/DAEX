@@ -149,12 +149,15 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
     element.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
     element.classList.add("ade-settings-flash");
     const timer = window.setTimeout(() => element.classList.remove("ade-settings-flash"), 1_200);
-    const stopSettling = keepCardInViewWhileSettling(element, document.getElementById(CLOUD_DASHBOARD_ID));
+    // A link to one lane (`?lane=`) ends on its row (`selectRow`), not the card's top.
+    const stopSettling = new URLSearchParams(search).has("lane")
+      ? () => undefined
+      : keepCardInViewWhileSettling(element, document.getElementById(CLOUD_DASHBOARD_ID));
     return () => {
       window.clearTimeout(timer);
       stopSettling();
     };
-  }, [hash, navigationKey]);
+  }, [hash, navigationKey, search]);
   // The size dialog for one lane: every size, or (`disk`) its disk at the size it has.
   const [sizing, setSizing] = useState<{ lane: DashLane; mode: CloudSizeDialogMode } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);

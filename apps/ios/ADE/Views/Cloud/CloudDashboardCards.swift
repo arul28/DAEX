@@ -1313,6 +1313,8 @@ struct CloudInviteCodeBox: View {
     // An invite link opened signed in (`daex://invite/<CODE>`) fills the box, also one opened while it shows.
     .onAppear { takeOpenedInvite() }
     .onChange(of: syncService.openedInviteCode) { _, _ in takeOpenedInvite() }
+    // A link opened while a code was being checked waits for the check to end.
+    .onChange(of: busy) { _, isBusy in if !isBusy { takeOpenedInvite() } }
   }
 
   /// Moves an opened invite link's code into the box; Add invite enters it.
@@ -1332,9 +1334,11 @@ struct CloudInviteCodeBox: View {
     if outcome.ok {
       ADEHaptics.success()
       let reward = words.number(outcome.referral?.rewardMilli ?? rewardMilli)
-      accepted = outcome.rewarded == true
-        ? "You both got \(reward) \(words.freeCloud). They never expire."
-        : "Invite added. You both get \(reward) \(words.freeCloud) when your first chat runs on \(Brand.cloudName)."
+      switch outcome.rewardState {
+      case "rewarded": accepted = "You both got \(reward) \(words.freeCloud). They never expire."
+      case "refused": accepted = "Invite added. It can't give credits on this account."
+      default: accepted = "Invite added. You both get \(reward) \(words.freeCloud) when your first chat runs on \(Brand.cloudName)."
+      }
       onDone(outcome.referral)
     } else {
       ADEHaptics.error()
@@ -1445,12 +1449,13 @@ extension ADEToastMessage {
     guard outcome.ok else {
       return ADEToastMessage(text: "Your invite wasn't added", kind: .info, detail: outcome.message ?? "That invite didn't work.")
     }
-    return ADEToastMessage(
-      text: "Your invite is added",
-      kind: .success,
-      detail: outcome.rewarded == true
-        ? "You and your friend both got free \(Brand.cloudName) credits."
-        : "You and your friend both get free \(Brand.cloudName) credits when your first chat runs there."
-    )
+    switch outcome.rewardState {
+    case "rewarded":
+      return ADEToastMessage(text: "Your invite is added", kind: .success, detail: "You and your friend both got free \(Brand.cloudName) credits.")
+    case "refused":
+      return ADEToastMessage(text: "Your invite is added", kind: .info, detail: "It can't give credits on this account.")
+    default:
+      return ADEToastMessage(text: "Your invite is added", kind: .success, detail: "You and your friend both get free \(Brand.cloudName) credits when your first chat runs there.")
+    }
   }
 }

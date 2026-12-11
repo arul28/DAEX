@@ -18,18 +18,23 @@ import { cloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { BRAND } from "../../../../shared/brand";
 
 /** The toast for an invite this account just took (the Settings box, or the code held at sign-in). */
-export function showInviteAddedToast({ rewarded, rewardMilli, noun, scale }: {
+export function showInviteAddedToast({ rewarded, referral, rewardMilli, noun, scale }: {
   rewarded: boolean;
+  /** The referral after the redeem: a repeat of an invite paid earlier is `rewarded` here, not in `rewarded`. */
+  referral: CloudReferralSummary | null | undefined;
   rewardMilli: number | null | undefined;
   noun: "credits";
   scale: number;
 }) {
   const reward = formatCloudHours(rewardMilli || CLOUD_REFERRAL_REWARD_MILLI, scale);
-  showToast({
-    tone: "success",
-    title: rewarded ? `You and your friend both got ${reward} free cloud ${noun}` : "Your invite is added",
-    message: rewarded ? "They never expire." : `You and your friend both get ${reward} free cloud ${noun} when your first chat runs on ${BRAND.CLOUD_NAME}.`,
-  });
+  const state = rewarded ? "rewarded" : referral?.referredState;
+  if (state === "rewarded") {
+    showToast({ tone: "success", title: `You and your friend both got ${reward} free cloud ${noun}`, message: "They never expire." });
+  } else if (state === "refused") {
+    showToast({ tone: "info", title: "Your invite is added", message: `It can't give ${noun} on this account.` });
+  } else {
+    showToast({ tone: "success", title: "Your invite is added", message: `You and your friend both get ${reward} free cloud ${noun} when your first chat runs on ${BRAND.CLOUD_NAME}.` });
+  }
 }
 
 /** What an account that already has an invite says about it, by its state. */
@@ -75,7 +80,7 @@ export function InviteCodeBox({
         // A code held for after sign-in is spent: `PendingInviteRedeemer` must not try it again.
         clearPendingInvite();
         captureInviteAnalytics({ action: "invite_code_entered", outcome: "accepted" });
-        showInviteAddedToast({ rewarded: outcome.rewarded, rewardMilli: outcome.referral?.rewardMilli, noun, scale });
+        showInviteAddedToast({ rewarded: outcome.rewarded, referral: outcome.referral, rewardMilli: outcome.referral?.rewardMilli, noun, scale });
         onDone?.(outcome.referral);
       } else {
         captureInviteAnalytics({ action: "invite_code_entered", outcome: `refused_${outcome.reason}` });

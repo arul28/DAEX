@@ -5,7 +5,7 @@ import { cloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { forwardSignalToSentry } from "../../../../shared/sentry/logBridge";
 import { captureInviteAnalytics } from "../../../lib/invitePill";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
-import { clearPendingInvite, usePendingInviteCode } from "../../../lib/pendingInvite";
+import { clearPendingInvite, pendingInviteCode, usePendingInviteCode } from "../../../lib/pendingInvite";
 import { refreshCloudAccount, useCloudAccount } from "../../../state/cloudAccountStore";
 import { showToast } from "../../app/toast/toastStore";
 import { showInviteAddedToast } from "./CloudInvite";
@@ -46,10 +46,12 @@ export function PendingInviteRedeemer() {
         const outcome = await redeem(code);
         // Desktop answers a failure to reach the server instead of throwing; too many tries this minute passes too.
         if (!outcome.ok && (outcome.reason === "unavailable" || outcome.reason === "rate_limited")) return keepForLater(outcome.reason);
+        // Signed out meanwhile and another invite held since: that one stays, and this answer isn't shown.
+        if (pendingInviteCode() !== code) return;
         clearPendingInvite();
         if (outcome.ok) {
           captureInviteAnalytics({ action: "invite_code_entered", outcome: "accepted_at_sign_in" });
-          showInviteAddedToast({ rewarded: outcome.rewarded, rewardMilli: outcome.referral?.rewardMilli ?? referral.rewardMilli, noun, scale });
+          showInviteAddedToast({ rewarded: outcome.rewarded, referral: outcome.referral, rewardMilli: outcome.referral?.rewardMilli ?? referral.rewardMilli, noun, scale });
           refreshCloudAccount();
         } else {
           captureInviteAnalytics({ action: "invite_code_entered", outcome: `refused_at_sign_in_${outcome.reason}` });

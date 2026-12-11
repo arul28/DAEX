@@ -38,6 +38,8 @@ struct SettingsAccountPage: View {
   @State private var showDeleteAccount = false
   /// The account's invite summary, read only with ADE Cloud (`cloud.read referral`).
   @State private var referral: CloudPhoneReferral?
+  /// The latest referral read: an older read that answers late can't undo a newer one.
+  @State private var referralRead = 0
   /// The connected computer's live connection routes (`account.getConnectionRoutes`).
   @State private var connectionRoutes: SettingsConnectionRoutes?
   @State private var refreshingRoutes = false
@@ -73,6 +75,13 @@ struct SettingsAccountPage: View {
         if syncService.openedInviteCode == opened { syncService.openedInviteCode = nil }
       }
     }
+  }
+
+  private func readReferral() async {
+    referralRead += 1
+    let read = referralRead
+    let latest = await syncService.readCloudReferral()
+    if read == referralRead { referral = latest }
   }
 
   /// Why an opened invite link can't be added here (desktop `AccountInviteFact`).
@@ -129,12 +138,12 @@ struct SettingsAccountPage: View {
     // The invite box is part of DAEX Cloud: read from the account server when
     // signed in, else through the computer; no answer, no box.
     .task(id: "\(account.phase == .signedIn):\(syncService.cloudAvailable && syncService.cloudSupported)") {
-      referral = await syncService.readCloudReferral()
+      await readReferral()
     }
     // The invite held at sign-in was just entered: the box this page offers is spent.
     .onReceive(syncService.$signInInviteOutcome.dropFirst()) { outcome in
       guard outcome != nil else { return }
-      Task { referral = await syncService.readCloudReferral() }
+      Task { await readReferral() }
     }
     .task(id: "\(syncService.connectionState == .connected):\(syncService.focusedMachineKey ?? "-")") {
       let machineKey = syncService.focusedMachineKey

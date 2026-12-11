@@ -151,6 +151,7 @@ export function SettingsPage({
   // means This computer. The hosted web client has no "This computer", so it
   // keeps the single bound-machine view it always had.
   const machineParam = searchParams.get("machine");
+  const linksLaneRow = searchParams.has("lane");
   const machinesEnabled = !isWebClientMode();
   // Machine-level settings are for the person's own computers; ADE Cloud has its own place.
   const { machines, thisMachineDeviceName, settled: machinesSettled, listed: machinesListed } = useProjectMachines(active && machinesEnabled, { ownOnly: true });
@@ -379,7 +380,8 @@ export function SettingsPage({
       // like it did nothing. One flash answers both.
       card.classList.add("ade-settings-flash");
       flashTimer = setTimeout(() => card.classList.remove("ade-settings-flash"), 1_200);
-      stopSettling = keepCardInViewWhileSettling(card, contentRef.current);
+      // A link to one lane's row (`?lane=`) scrolls to the row instead (the DAEX Cloud page).
+      if (!linksLaneRow) stopSettling = keepCardInViewWhileSettling(card, contentRef.current);
     };
     const frame = window.requestAnimationFrame(() => {
       const card = document.getElementById(entry.anchor);
@@ -406,7 +408,7 @@ export function SettingsPage({
       if (flashTimer) clearTimeout(flashTimer);
       stopSettling?.();
     };
-  }, [active, section, location.hash, location.key, openProvider]);
+  }, [active, section, location.hash, location.key, openProvider, linksLaneRow]);
 
   // A new tab, or a provider's page (on any machine or on ADE Cloud), opens at
   // the top, not wherever the last view was scrolled — unless the URL hash

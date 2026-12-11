@@ -1,5 +1,6 @@
 import AuthenticationServices
 import ClerkKit
+import Combine
 import SwiftUI
 
 /// Native account flow matching `ADEDesignSystem`. Covers email one-time-code,
@@ -248,6 +249,12 @@ struct AccountSignInView: View {
     .disabled(busy != nil)
     .onAppear {
       guard inviteText.isEmpty, let held = SyncService.shared?.pendingInviteCode else { return }
+      inviteText = held
+      inviteHeldAtOpen = true
+    }
+    // An invite link opened while the sheet shows fills the box too.
+    .onReceive(SyncService.shared?.$pendingInviteCode.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) { held in
+      guard let held, PendingInvite.code(from: inviteText) != held else { return }
       inviteText = held
       inviteHeldAtOpen = true
     }

@@ -67,9 +67,9 @@ extension SyncService {
     do {
       return try await client.redeemInvite(code)
     } catch {
-      // No DAEX Cloud or signed out is expected; offline is filtered by
-      // `CrashReporting`. An unreadable answer is a bug to see.
-      if let failure = error as? CloudServerClient.Failure, failure == .noAccess || failure == .unauthorized { return nil }
+      // No DAEX Cloud, signed out or offline (`transport`) is expected. An
+      // unreadable answer is a bug to see.
+      if let failure = error as? CloudServerClient.Failure, failure == .noAccess || failure == .unauthorized || failure == .transport { return nil }
       CrashReporting.capture(error, context: ["area": "cloud.invite_redeem"])
       return nil
     }
@@ -83,6 +83,8 @@ extension SyncService {
     guard let code = pendingInviteCode, AccountService.shared.isSignedIn else { return }
     // No answer, or too many tries this minute: keep the code for the next launch.
     guard let outcome = await redeemCloudInviteWithAccount(code), outcome.reason != "rate_limited" else { return }
+    // Signed out meanwhile, or another invite held since: that one is kept, and this answer is not shown.
+    guard AccountService.shared.isSignedIn, pendingInviteCode == code else { return }
     pendingInviteCode = nil
     ProductAnalytics.shared.captureInvite(.codeEntered, outcome: outcome.ok ? "accepted_at_sign_in" : "refused_at_sign_in_\(outcome.reason ?? "unavailable")")
     signInInviteOutcome = outcome
@@ -99,11 +101,22 @@ extension SyncService {
     }
     do {
       let outcome = try await cloudWrite("invite_redeem", args: ["code": code], as: CloudPhoneInviteOutcome.self)
+      if outcome.ok { pendingInviteCode = nil }
       ProductAnalytics.shared.captureInvite(.codeEntered, outcome: outcome.ok ? "accepted" : "refused_\(outcome.reason ?? "unavailable")")
       return outcome
     } catch {
       ProductAnalytics.shared.captureInvite(.codeEntered, outcome: "refused_unavailable")
       return CloudPhoneInviteOutcome(ok: false, rewarded: nil, referral: nil, reason: "unavailable", message: "\(Brand.name) couldn't check that code. Try again in a moment.")
     }
+  }
+}
+
+extension CloudPhoneInviteOutcome {
+  /// The referral as it stands after an accepted invite: `rewarded` (both
+  /// paid, also on a repeat of an invite paid earlier), `refused` (no credits
+  /// on this account), or `pending` (paid when the first cloud chat runs).
+  var rewardState: String {
+    if rewarded == true { return "rewarded" }
+    return referral?.referredState ?? "pending"
   }
 }

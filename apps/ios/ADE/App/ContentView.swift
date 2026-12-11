@@ -76,6 +76,7 @@ struct ContentView: View {
   @AppStorage(PrivacyPolicyNotice.seenVersionKey) private var privacySeenVersion = ""
   @AppStorage("ade.colorScheme") private var colorSchemeRaw: String = ADEColorSchemeChoice.system.rawValue
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
 
   /// One spring for the top banner stack (connect toast + update banner), so
   /// the two cannot slide at different speeds when they overlap. Reduce Motion
@@ -117,9 +118,10 @@ struct ContentView: View {
   // chain exceeds the Swift type-checker's budget; each stage stays bounded.
   var body: some View {
     rootWithChrome
-      // An invite held at sign-in (a `daex://invite` link, the sign-in sheet's box) is entered once signed in.
-      .task(id: accountService.isSignedIn) {
-        guard accountService.isSignedIn else { return }
+      // An invite held at sign-in (a `daex://invite` link, the sign-in sheet's box) is entered once signed in,
+      // and tried again each time the app comes back to the front while one is still held (no answer before).
+      .task(id: "\(accountService.isSignedIn):\(scenePhase == .active)") {
+        guard accountService.isSignedIn, scenePhase == .active else { return }
         await syncService.redeemPendingInviteAfterSignIn()
       }
       .onReceive(syncService.$signInInviteOutcome.dropFirst()) { outcome in
