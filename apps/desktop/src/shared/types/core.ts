@@ -1055,9 +1055,17 @@ export type ProjectFindForRepoResult = {
   remote?: { targetId: string; projectId: string; machineName: string };
 } | null;
 
+/** The starter a new project is created from; `blank` is a README and a first commit. */
+export type ProjectStarterTemplate = "blank" | "expo" | "swiftui";
+
 export type CreateProjectInput = {
   name: string;
   parentDir: string;
+  /**
+   * Absent means `blank`, which is all an older client ever asks for and all
+   * an older machine ever makes (it ignores the field).
+   */
+  template?: ProjectStarterTemplate;
 };
 
 export type CreateProjectResult = {

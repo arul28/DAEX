@@ -5,7 +5,7 @@
  *
  * These tools are not in any ADE lockfile, so their per-target URL and
  * integrity come from the vendor: npm registry metadata (droid, grok), the
- * vendor's own checksum list (qwen `SHA256SUMS`, kimi `.sha256` sidecars
+ * vendor's own checksum list (qwen `SHA256SUMS`, asc `checksums.txt`, kimi `.sha256` sidecars
  * cross-checked against GitHub's asset digests, devin `manifest.json`), a
  * locked dependency tree (pi), or, for Antigravity, which publishes no
  * checksum file, GitHub's asset digest, checked by downloading every target
@@ -368,6 +368,49 @@ async function pinAntigravity(version, existing) {
   return { version: resolvedVersion, source: `github ${ANTIGRAVITY_REPO} ${release.tag_name} (GitHub digests, checked by download)`, targets };
 }
 
+/**
+ * The App Store Connect CLI: one static Go binary per target (no archive), so
+ * a `file` pin. Checked against the release's `asc_<v>_checksums.txt` and
+ * GitHub's own asset digest, which must agree.
+ */
+const ASC_REPO = "rorkai/App-Store-Connect-CLI";
+
+async function pinAsc(version) {
+  const release = await githubRelease(ASC_REPO, version.replace(/^v/, ""));
+  const resolvedVersion = release.tag_name.replace(/^v/, "");
+  if (!/^\d+\.\d+\.\d+$/.test(resolvedVersion)) fail(`unexpected ${ASC_REPO} release tag ${release.tag_name}.`);
+  const sums = new Map();
+  const checksums = githubAsset(release, `asc_${resolvedVersion}_checksums.txt`);
+  for (const line of (await fetchText(checksums.browser_download_url)).split("\n")) {
+    const match = /^([0-9a-f]{64})\s+\*?(\S+)$/.exec(line.trim());
+    if (match) sums.set(match[2], match[1]);
+  }
+  const assets = {
+    "darwin-arm64": `asc_${resolvedVersion}_macOS_arm64`,
+    "darwin-x64": `asc_${resolvedVersion}_macOS_amd64`,
+    "linux-arm64": `asc_${resolvedVersion}_linux_arm64`,
+    "linux-x64": `asc_${resolvedVersion}_linux_amd64`,
+    "win32-x64": `asc_${resolvedVersion}_windows_amd64.exe`,
+  };
+  const targets = {};
+  for (const target of TARGETS) {
+    const asset = githubAsset(release, assets[target]);
+    const sha256 = requireSha256(sums.get(asset.name), `checksums.txt ${asset.name}`);
+    const digest = githubDigest(asset);
+    if (digest && digest !== sha256) fail(`${asset.name}: checksums.txt says ${sha256}, GitHub says ${digest}.`);
+    requireHost(asset.browser_download_url, VENDOR_DOWNLOAD_HOSTS.asc, asset.name);
+    targets[target] = {
+      format: "file",
+      package: `asc-${target}`,
+      version: resolvedVersion,
+      url: asset.browser_download_url,
+      sha256,
+      size: asset.size,
+    };
+  }
+  return { version: resolvedVersion, source: `github ${ASC_REPO} ${release.tag_name} checksums.txt`, targets };
+}
+
 const PI_PACKAGE = "@earendil-works/pi-coding-agent";
 
 /** npm's own platform rule for `os`/`cpu`: a list of allowed values, or of `!`-negated ones. */
@@ -579,6 +622,7 @@ const TOOLS = {
   "copilot-cli": { latest: () => npmLatest("@github/copilot"), pin: pinCopilotCli },
   "cursor-cli": { latest: latestCursorCli, pin: pinCursorCli },
   node: { latest: latestNode, pin: pinNode },
+  asc: { latest: () => latestGithubVersion(ASC_REPO, /^v?(\d+\.\d+\.\d+)$/), pin: pinAsc },
 };
 
 const [tool, ...rest] = process.argv.slice(2).filter((arg) => !arg.startsWith("--"));

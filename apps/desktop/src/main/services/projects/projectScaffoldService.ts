@@ -18,6 +18,7 @@ import type {
   MyGitHubRepoSummary,
 } from "../../../shared/types/core";
 import { codedError } from "../../../shared/codedError";
+import { readProjectStarterTemplate } from "../../../shared/projectStarterTemplate";
 import { AdeExpectedError, expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import { isFsAccessRefusal } from "../../../shared/fsAccessRefusal";
 import { GitTimeoutError, gitCommandError, isGitRemoteSignInFailure, runGit } from "../git/git";
@@ -283,6 +284,12 @@ export function createProjectScaffoldService({
   };
 
   const createLocalProject = async (input: CreateProjectInput): Promise<CreateProjectResult> => {
+    // Every path (IPC, RPC, phone sync) lands here, so the wire value is checked here.
+    const template = readProjectStarterTemplate(input.template);
+    if (template === null) throw codedError("Unknown project starter.", "invalid_template");
+    if (template !== "blank") {
+      throw codedError(`The ${template} starter is not available on this machine yet.`, "template_unavailable");
+    }
     const name = validateProjectName(input.name);
     const parentDir = (input.parentDir ?? "").trim();
     if (!parentDir.length) {

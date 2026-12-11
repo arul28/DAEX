@@ -5295,7 +5295,11 @@ export function registerIpc({
       if (!parentDir) throw new Error("Parent directory is required.");
       const ctx = getCtx();
       try {
-        return await ctx.projectScaffoldService.createLocalProject({ name, parentDir });
+        return await ctx.projectScaffoldService.createLocalProject({
+          name,
+          parentDir,
+          ...(arg?.template !== undefined ? { template: arg.template } : {}),
+        });
       } catch (error) {
         return surfaceCodedError(error);
       }

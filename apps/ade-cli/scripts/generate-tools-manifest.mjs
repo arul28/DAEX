@@ -11,7 +11,7 @@
  * is invented, and nothing talks to the network.
  *
  * Tools that are in no ADE lockfile (droid, grok, qwen, kimi, devin,
- * antigravity, pi) are pinned from `scripts/pins/<tool>.json`, which
+ * antigravity, pi, asc) are pinned from `scripts/pins/<tool>.json`, which
  * `npm run tools:pin -- <tool> [version]` writes from the vendor's metadata.
  * The generator only validates and copies those files.
  *
@@ -223,6 +223,13 @@ const VENDOR_PINNED_TOOLS = [
     description: "Official Node.js runtime for JS-only CLIs ADE runs in terminals (Pi's `dist/bundle/cli.js`).",
     entry: { kind: "binary", path: "bin/node", windowsPath: "node.exe" },
   },
+  {
+    // Not an agent, and never fetched at launch (agentToolDemand's
+    // ON_DEMAND_ONLY_TOOLS): it downloads when App Store Connect work asks for it.
+    name: "asc",
+    description: "App Store Connect CLI (rorkai/App-Store-Connect-CLI, MIT): one static binary per target.",
+    entry: { kind: "binary", path: "asc", windowsPath: "asc.exe" },
+  },
 ];
 
 function fail(message) {
@@ -360,6 +367,17 @@ function copyVendorTargetPin(toolName, pin, label, version) {
       tarball: requireUrlOn(pin.tarball, NPM_REGISTRY_HOST, `${label}.tarball`),
       integrity: pin.integrity,
       ...copyDecompress(pin.decompress, label),
+    };
+  }
+  if (pin.format === "file") {
+    const hosts = VENDOR_DOWNLOAD_HOSTS[toolName];
+    if (!hosts) fail(`${toolName} has no vendor download host in file-pin-host.mjs.`);
+    if (!SHA256_PATTERN.test(pin.sha256 ?? "")) fail(`${label} has no lowercase hex sha256.`);
+    return {
+      ...base,
+      url: requireUrlOn(pin.url, hosts[0], `${label}.url`),
+      sha256: pin.sha256,
+      size: requirePositive(pin.size, `${label}.size`),
     };
   }
   if (pin.format === "archive") {

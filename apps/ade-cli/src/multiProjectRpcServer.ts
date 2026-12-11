@@ -1217,7 +1217,10 @@ function readCreateProjectInput(
       JsonRpcErrorCode.invalidParams,
       "projects.create requires parentDir.",
     );
-  return { name, parentDir };
+  // Absent stays absent (blank); createLocalProject refuses an unknown one.
+  return params.template === undefined || params.template === null
+    ? { name, parentDir }
+    : { name, parentDir, template: params.template as CreateProjectInput["template"] };
 }
 
 /** What a clone says about its account add: the project, or why it is not on the account. */

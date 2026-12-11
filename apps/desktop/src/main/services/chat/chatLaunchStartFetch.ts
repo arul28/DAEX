@@ -5,8 +5,10 @@ import {
   STALE_LANE_BASE_FETCH_WAIT_MS,
   isLaneBaseStale,
 } from "../../../shared/defaultRemoteLaneBase";
+import { cleanGitBranchName } from "../../../shared/laneBranchName";
 import { plainLaneStartBranch } from "../../../shared/laneStart";
 import { resolveGitCommit, runGit } from "../git/git";
+import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import type { createGitOperationsService } from "../git/gitOperationsService";
 import type { createLaneService } from "../lanes/laneService";
 import type { ChatLaunchBaseProgress, ChatLaunchBaseResolution } from "./chatLaunchService";
@@ -43,8 +45,20 @@ export type LaneStartFetchDeps = ChatLaunchBaseProgress & {
   staleFetchTimeoutMs?: number;
   /** Reads how old `ref` is in `cwd`. Defaults to FETCH_HEAD/reflog/commit times from git. */
   readFreshness?: (args: { ref: string; cwd: string; localBranch: string | null }) => Promise<LaneStartFreshness>;
+  /** Asks the remote for its tip of `branch`. Defaults to `git ls-remote origin` (`readRemoteBranchTip`). */
+  readRemoteTip?: (args: { branch: string; cwd: string; signal?: AbortSignal }) => Promise<RemoteBranchTip>;
   now?: () => number;
 };
+
+/**
+ * The remote's own tip of a branch: its sha, "missing" when the remote has no
+ * such branch, or null when the remote could not be asked (offline, sign-in,
+ * no `origin`, too slow).
+ */
+export type RemoteBranchTip = { sha: string } | "missing" | null;
+
+/** How long the launch asks the remote for its tip before fetching without knowing it. */
+export const LANE_START_LS_REMOTE_TIMEOUT_MS = 4_000;
 
 type FetchOutcome = "ok" | "timeout" | "failed";
 
@@ -129,6 +143,49 @@ export async function readGitLaneStartFreshness(args: {
   };
 }
 
+/**
+ * `git ls-remote origin refs/heads/<branch>`: one round trip that takes no
+ * repository lock and writes nothing (~0.3 s where a fetch of new commits can
+ * take 5 s or more). Through the same GitHub sign-in fallback as the fetch.
+ */
+export async function readRemoteBranchTip(args: {
+  branch: string;
+  cwd: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}): Promise<RemoteBranchTip> {
+  const branch = cleanGitBranchName(args.branch);
+  if (!branch) return null;
+  const ref = `refs/heads/${branch}`;
+  const timeoutMs = args.timeoutMs ?? LANE_START_LS_REMOTE_TIMEOUT_MS;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const result = await Promise.race([
+      runGitWithGithubAuthFallback(["ls-remote", "origin", ref], {
+        cwd: args.cwd,
+        timeoutMs,
+        ...(args.signal ? { signal: args.signal } : {}),
+      }),
+      // runGit waits up to 5 s more for a killed git to close (a writer must
+      // stop first); ls-remote writes nothing, so the launch does not wait.
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+    if (!result || result.exitCode !== 0) return null;
+    // A pattern matches any ref that ends with it; only the exact name counts.
+    for (const line of result.stdout.split("\n")) {
+      const [sha, name] = line.trim().split(/\s+/);
+      if (name === ref && sha && /^[0-9a-f]{40,64}$/.test(sha)) return { sha };
+    }
+    return "missing";
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 const UNKNOWN_FRESHNESS: LaneStartFreshness = { lastFetchedAtMs: null, committedAtMs: null, behindLocal: null };
 
 /**
@@ -136,12 +193,18 @@ const UNKNOWN_FRESHNESS: LaneStartFreshness = { lastFetchedAtMs: null, committed
  * commit. `baseRef` is null when the remote has no such branch (the lane then
  * starts from the local branch, which the lane service notes).
  *
- * Fetch timing: a fresh ref (fetched within a day, tip under three days old)
- * waits only `fetchTimeoutMs` (4 s) for the fetch, then uses what it has.
- * That choice is resolved before the fetch starts, so a fetch that is still
- * running cannot hold the repo lock over the rest of lane setup. A stale ref
- * waits for the fetch's whole budget, because starting from a months-old
- * `origin/main` silently is far worse than a slow start.
+ * First it asks the remote for its tip (`readRemoteBranchTip`). The same sha
+ * as the local `origin/<branch>`: nothing to fetch, so no fetch runs. A
+ * different one: the base is known to be behind, so the launch waits for the
+ * fetch's whole budget rather than starting a lane from the old tip.
+ *
+ * When the remote could not be asked, the age decides: a fresh ref (fetched
+ * within a day, tip under three days old) waits only `fetchTimeoutMs` (4 s,
+ * less what the ask took) for the fetch, then uses what it has. That choice is
+ * resolved before the fetch starts, so a fetch that is still running cannot
+ * hold the repo lock over the rest of lane setup. A stale ref waits for the
+ * fetch's whole budget, because starting from a months-old `origin/main`
+ * silently is far worse than a slow start.
  */
 export async function fetchLaneStartBranch(deps: LaneStartFetchDeps): Promise<ChatLaunchBaseResolution> {
   const branch = plainLaneStartBranch(deps.branch);
@@ -175,6 +238,20 @@ export async function fetchLaneStartBranch(deps: LaneStartFetchDeps): Promise<Ch
     const resolvedBefore = await resolveGitCommit(trackingRef, cwd).catch(() => null);
     if (deps.signal?.aborted) return none("failed", "cancelled");
 
+    const askedAt = Date.now();
+    const remoteTip = await (deps.readRemoteTip ?? readRemoteBranchTip)({
+      branch,
+      cwd,
+      ...(deps.signal ? { signal: deps.signal } : {}),
+    }).catch((): RemoteBranchTip => null);
+    if (deps.signal?.aborted) return none("failed", "cancelled");
+    if (remoteTip && remoteTip !== "missing" && resolvedBefore && remoteTip.sha === resolvedBefore) {
+      return { baseRef: remoteRef, baseSha: resolvedBefore, fetch: "ok", fetchError: null, stale: false };
+    }
+    // The remote has commits this clone lacks.
+    const knownBehind = remoteTip !== null && remoteTip !== "missing";
+    const freshWaitMs = Math.max(0, (deps.fetchTimeoutMs ?? DEFAULT_LANE_BASE_REMOTE_FETCH_TIMEOUT_MS) - (Date.now() - askedAt));
+
     const fetchResult: Promise<{ outcome: FetchOutcome; error: string | null }> = gitService
       // Only the branch the lane starts from (gitOperationsService.fetch).
       .fetch({ laneId: primary.id, branch, ...(deps.signal ? { signal: deps.signal } : {}) })
@@ -199,12 +276,12 @@ export async function fetchLaneStartBranch(deps: LaneStartFetchDeps): Promise<Ch
       }
     };
 
-    let result = await waitFor(deps.fetchTimeoutMs ?? DEFAULT_LANE_BASE_REMOTE_FETCH_TIMEOUT_MS);
+    let result = await waitFor(freshWaitMs);
     if (result.outcome === "timeout" && result.error == null) {
-      // The fetch is still running. A fresh ref is good enough; a stale one
-      // waits for the rest of the fetch's budget.
+      // The fetch is still running. A fresh ref is good enough; a stale one,
+      // or one the remote has moved past, waits for the rest of the budget.
       const before = await freshnessBefore;
-      if (isLaneBaseStale({ ...before, nowMs: now() })) {
+      if (knownBehind || isLaneBaseStale({ ...before, nowMs: now() })) {
         deps.onWaitingForStaleFetch?.({ remoteRef, lastFetchedAtMs: before.lastFetchedAtMs });
         result = await waitFor(deps.staleFetchTimeoutMs ?? STALE_LANE_BASE_FETCH_WAIT_MS);
       } else {
@@ -235,7 +312,7 @@ export async function fetchLaneStartBranch(deps: LaneStartFetchDeps): Promise<Ch
         lastFetchedAtMs: before.lastFetchedAtMs,
         baseCommittedAtMs: before.committedAtMs,
         behindLocal: before.behindLocal,
-        stale: isLaneBaseStale({ ...before, nowMs: now() }),
+        stale: knownBehind || isLaneBaseStale({ ...before, nowMs: now() }),
       };
     }
     if (result.outcome === "ok") return { baseRef: remoteRef, baseSha, fetch, fetchError, stale: false };
@@ -255,7 +332,7 @@ export async function fetchLaneStartBranch(deps: LaneStartFetchDeps): Promise<Ch
       lastFetchedAtMs: freshness.lastFetchedAtMs,
       baseCommittedAtMs: freshness.committedAtMs,
       behindLocal: freshness.behindLocal,
-      stale: isLaneBaseStale({ ...freshness, nowMs: now() }),
+      stale: knownBehind || isLaneBaseStale({ ...freshness, nowMs: now() }),
     };
   } catch (error) {
     return none("failed", error instanceof Error ? error.message : String(error));
