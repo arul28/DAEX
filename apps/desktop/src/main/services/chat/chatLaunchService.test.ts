@@ -1191,7 +1191,8 @@ describe("fetchLaneStartBranch", () => {
     const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
     git("init", "-q");
     const commit = (message: string) => {
-      git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", message);
+      // No personal signing or hooks: the fixture's commits must not depend on this machine.
+      git("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "--allow-empty", "-m", message);
       return git("rev-parse", "HEAD");
     };
     const older = commit("one");
