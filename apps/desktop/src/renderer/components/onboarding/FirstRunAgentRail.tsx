@@ -630,13 +630,21 @@ function AntigravityRailItem(props: RailItemProps) {
   const provider = tile.agent.id;
   const pinRef = useRef(pin);
   pinRef.current = pin;
-  const pinKey = pin?.key ?? null;
   const [state, setState] = useState<AntigravitySignInState | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const opened = useRef<string | null>(null);
   const finished = useRef<string | null>(null);
+  const aliveRef = useRef(true);
+  const activeFlowIdRef = useRef<string | null>(null);
+  activeFlowIdRef.current = state?.flowId ?? null;
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
   const supported = typeof window.ade?.ai?.antigravitySignInStart === "function";
   const running = isAntigravitySignInRunning(state);
 
@@ -656,16 +664,19 @@ function AntigravityRailItem(props: RailItemProps) {
   useSignInPoll({
     active: running && Boolean(window.ade?.ai?.antigravitySignInStatus),
     intervalMs: ANTIGRAVITY_POLL_MS,
+    onError: (err) => {
+      if (!aliveRef.current) return;
+      const message = plainErrorText(err, `${BRAND.NAME} lost track of the sign-in.`);
+      setError(message);
+      setState((current) => (current ? { ...current, phase: "failed", message } : null));
+    },
     poll: async () => {
       const read = window.ade?.ai?.antigravitySignInStatus;
       if (!read) return;
-      try {
-        const next = await read(pinRef.current);
-        if (!next) return false;
-        apply(next);
-      } catch {
-        return false;
-      }
+      const next = await read(pinRef.current);
+      if (!aliveRef.current) return;
+      if (!next) return false;
+      apply(next);
     },
   });
 
@@ -691,10 +702,21 @@ function AntigravityRailItem(props: RailItemProps) {
     if (!flowId || !send) return;
     setSubmitting(true);
     setError(null);
-    void retryTransientSignInCall(() => send({ flowId, callbackUrl: address }, pinRef.current))
-      .then(apply)
-      .catch((err: unknown) => setError(plainErrorText(err, `${BRAND.NAME} couldn't finish the sign-in.`)))
-      .finally(() => setSubmitting(false));
+    void retryTransientSignInCall(
+      () => send({ flowId, callbackUrl: address }, pinRef.current),
+      { isCancelled: () => !aliveRef.current || activeFlowIdRef.current !== flowId },
+    )
+      .then((next) => {
+        if (aliveRef.current && activeFlowIdRef.current === flowId) apply(next);
+      })
+      .catch((err: unknown) => {
+        if (aliveRef.current && activeFlowIdRef.current === flowId) {
+          setError(plainErrorText(err, `${BRAND.NAME} couldn't finish the sign-in.`));
+        }
+      })
+      .finally(() => {
+        if (aliveRef.current) setSubmitting(false);
+      });
   }, [apply, state?.flowId]);
 
   // Closing the sheet mid-flow stops the sign-in on the card's machine.

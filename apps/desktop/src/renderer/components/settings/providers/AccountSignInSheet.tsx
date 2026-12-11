@@ -16,7 +16,7 @@ import { pinnedProviderInstances } from "./accounts/useProviderInstances";
 import { providerActionMessage } from "./providerErrorMessage";
 import { linkHost, signInAccountMismatch, type SignInStage } from "./signInSheetParts";
 import { isCheckingCode, SignInSheetFrame, STATUS_POLL_MS, useSuccessHold, verifyingHintFor, type SignInMachine, type SignInSheetView } from "./signInSheetFrame";
-import { isTransientSignInError, retryTransientSignInCall, useSignInPoll } from "./signInTransport";
+import { retryTransientSignInCall, useSignInPoll } from "./signInTransport";
 import { SignInQueueContext, useSignInQueue } from "./signInQueue";
 import { useSettingsMachineScope } from "../SettingsMachineScope";
 import { UseItOn, whereWithout } from "./computers/AccountComputersMenu";
@@ -188,25 +188,20 @@ function AccountSignInSheet({
   // survives transient reconnects without collapsing the paste box.
   const pollLoginId = login && isProviderLoginLive(login) ? login.loginId : null;
   useSignInPoll({
-    active: Boolean(api?.loginStatus && pollLoginId),
+    active: phase === "signing" && Boolean(api?.loginStatus && pollLoginId),
     intervalMs: STATUS_POLL_MS,
+    onReconnecting: setReconnecting,
+    onError: (err) => {
+      if (!aliveRef.current || loginRef.current?.loginId !== pollLoginId) return;
+      loginRef.current = null;
+      setError(providerActionMessage(err, "Lost track of that sign-in."));
+      setPhase("failed");
+    },
     poll: async () => {
       if (!api?.loginStatus || !pollLoginId) return;
-      try {
-        const next = await api.loginStatus({ loginId: pollLoginId });
-        if (!aliveRef.current || loginRef.current?.loginId !== pollLoginId) return;
-        setReconnecting(false);
-        applyLogin(next);
-      } catch (err) {
-        if (!aliveRef.current || loginRef.current?.loginId !== pollLoginId) return;
-        if (isTransientSignInError(err)) {
-          setReconnecting(true);
-          return false;
-        }
-        setReconnecting(false);
-        setError(providerActionMessage(err, "Lost track of that sign-in."));
-        setPhase("failed");
-      }
+      const next = await api.loginStatus({ loginId: pollLoginId });
+      if (!aliveRef.current || loginRef.current?.loginId !== pollLoginId) return;
+      applyLogin(next);
     },
   });
 

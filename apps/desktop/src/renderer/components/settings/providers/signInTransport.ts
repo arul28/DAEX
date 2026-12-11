@@ -9,12 +9,14 @@
  *   classifiers and separates transient disconnects from definitive host
  *   refusals (e.g. "no longer running", unsupported action, invalid code).
  * - `useSignInPoll` chains status reads without overlap, pauses while the tab
- *   is hidden, and polls immediately on `visibilitychange` (visible) / `online`.
+ *   is hidden, wakes immediately on `visibilitychange` (visible) / `online`,
+ *   supports dynamic per-tick delays (e.g. GitHub device auth `slow_down`),
+ *   and classifies thrown errors into transient reconnect vs permanent failure.
  * - `retryTransientSignInCall` retries an idempotent code-submit RPC across a
  *   brief reconnect window right after the user switches back from the browser.
  * - `useActiveSignInLock` / `useHasActiveSignIn` keeps Settings' machine page
- *   from replacing an open sign-in sheet with `MachineUnavailableNotice` during
- *   a brief reconnect flicker.
+ *   from replacing an open sign-in sheet with `MachineUnavailableNotice` or
+ *   swapping web account panels during a brief reconnect flicker.
  */
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import {
@@ -28,7 +30,10 @@ import {
 import {
   isRelayHostOfflineError,
   isRemoteCallNotSentError,
+  isRemoteConnectStoppedError,
   isRemoteMachineAwayError,
+  isRemoteOutcomeUnknownError,
+  isRuntimeTransportTimeoutError,
   mayStillBeRunning,
 } from "../../../../shared/runtimeErrors";
 import { isProjectHostTransportDrop, readHostUnavailableDetails } from "../../../../shared/syncHostRecoveryUi";
@@ -75,6 +80,7 @@ export function isTransientSignInError(error: unknown): boolean {
     isUnsupportedAdeActionError(error)
     || isMachineNeedsUpdateError(error)
     || isTurnInFlightError(error)
+    || isRemoteConnectStoppedError(error)
   ) {
     return false;
   }
@@ -100,34 +106,64 @@ export function isTransientSignInError(error: unknown): boolean {
   return TRANSIENT_MESSAGE_PATTERN.test(parsed.message);
 }
 
+const OUTCOME_UNKNOWN_CODES = new Set([
+  "connection_lost_outcome_unknown",
+  "timeout",
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "EPIPE",
+]);
+const OUTCOME_UNKNOWN_MESSAGE_PATTERN = /timed out|\btimeout\b|connection lost|connection closed|connection reset|outcome unknown/i;
+
+/**
+ * True when a transient transport failure occurred BEFORE the write could
+ * execute on the host (e.g. socket offline, host restarting, relay host
+ * offline, pre-dial backoff), so retrying the write cannot duplicate a
+ * completed code submission or consume a one-time OAuth exchange twice.
+ */
+export function isPreDispatchSignInError(error: unknown): boolean {
+  if (!isTransientSignInError(error)) return false;
+  if (isRemoteOutcomeUnknownError(error) || isRuntimeTransportTimeoutError(error) || mayStillBeRunning(error)) {
+    return false;
+  }
+  const parsed = parseCodedErrorMessage(error);
+  if (parsed.code && OUTCOME_UNKNOWN_CODES.has(parsed.code)) return false;
+  if (OUTCOME_UNKNOWN_MESSAGE_PATTERN.test(parsed.message)) return false;
+  return true;
+}
+
 /** Default backoff waits (ms) when retrying a pasted-code submit during reconnect. */
 export const SUBMIT_RECONNECT_WAITS_MS: readonly number[] = [800, 1_500, 2_500, 3_500];
 
 /**
- * Retries `fn` across transient transport failures (such as pasting a code the
- * instant the user switches back from Safari while the WebSocket reconnects).
+ * Retries `fn` across pre-dispatch transport failures (such as pasting a code
+ * the instant the user switches back from Safari while the WebSocket is still
+ * offline/reconnecting). Outcome-unknown / mid-flight timeout errors are NOT
+ * retried by default so a write that already reached the host is never repeated.
  */
 export async function retryTransientSignInCall<T>(
   fn: () => Promise<T>,
   options?: {
     waitsMs?: readonly number[];
     isCancelled?: () => boolean;
+    shouldRetry?: (error: unknown) => boolean;
     onRetry?: () => void;
   },
 ): Promise<T> {
   const waits = options?.waitsMs ?? SUBMIT_RECONNECT_WAITS_MS;
+  const shouldRetry = options?.shouldRetry ?? isPreDispatchSignInError;
   for (let index = 0; ; index += 1) {
     try {
       return await fn();
     } catch (error) {
-      if (index >= waits.length || options?.isCancelled?.() || !isTransientSignInError(error)) {
+      if (index >= waits.length || options?.isCancelled?.() || !shouldRetry(error)) {
         throw error;
       }
       options?.onRetry?.();
-      const waitMs = waits[index]!;
+      const waitMs = waits[index] ?? 0;
       if (waitMs > 0) {
         await new Promise<void>((resolve) => {
-          window.setTimeout(resolve, waitMs);
+          globalThis.setTimeout(resolve, waitMs);
         });
       }
       if (options?.isCancelled?.()) throw error;
@@ -137,7 +173,7 @@ export async function retryTransientSignInCall<T>(
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Active sign-in mount lock (prevents Settings from unmounting an open sign-in
-// sheet on a transient `machine.online` reconnect flicker).
+// sheet on a transient `machine.online` or web `ownOn` reconnect flicker).
 // ─────────────────────────────────────────────────────────────────────────────
 
 let activeSignInCount = 0;
@@ -181,35 +217,58 @@ export function useHasActiveSignIn(): boolean {
  * is hidden (user switched tabs/apps) and firing immediately when the page
  * becomes visible or comes back online.
  *
- * Returning `false` from `poll` signals a transient reconnect so the next tick
- * uses `reconnectIntervalMs`; returning `true` or `void` uses `intervalMs`.
+ * - Returning `false` from `poll` signals a transient reconnect so the next
+ *   tick uses `reconnectIntervalMs` and `onReconnecting?.(true)` fires.
+ * - Returning a positive `number` overrides the next delay in milliseconds
+ *   (e.g. GitHub device auth `slow_down` backoff) and marks the tick healthy.
+ * - When `poll` throws: if `isTransientSignInError(err)` is true, the loop
+ *   calls `onReconnecting?.(true)` and retries on `reconnectIntervalMs`;
+ *   otherwise it calls `onReconnecting?.(false)` and `onError?.(err)` and stops
+ *   scheduling further ticks so a permanent refusal can never spin forever.
  */
 export function useSignInPoll({
   active,
   intervalMs,
   reconnectIntervalMs = 1_500,
   immediate = false,
+  timeoutMs,
+  onTimeout,
   poll,
+  onReconnecting,
+  onError,
 }: {
   active: boolean;
   intervalMs: number;
   reconnectIntervalMs?: number;
   immediate?: boolean;
-  poll: () => Promise<boolean | void> | boolean | void;
+  /** Optional overall deadline. Never expires while the tab is hidden without first running a final visible poll on return. */
+  timeoutMs?: number;
+  onTimeout?: () => void;
+  poll: () => Promise<boolean | number | void> | boolean | number | void;
+  onReconnecting?: (reconnecting: boolean) => void;
+  onError?: (error: unknown) => void;
 }): void {
   const pollRef = useRef(poll);
   pollRef.current = poll;
+  const onReconnectingRef = useRef(onReconnecting);
+  onReconnectingRef.current = onReconnecting;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  const onTimeoutRef = useRef(onTimeout);
+  onTimeoutRef.current = onTimeout;
 
   useEffect(() => {
     if (!active) return undefined;
     let cancelled = false;
-    let timer: number | null = null;
+    let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
     let inFlight = false;
     let rerunOnSettle = false;
+    let stoppedByFatalError = false;
+    const deadlineAt = timeoutMs && timeoutMs > 0 ? Date.now() + timeoutMs : null;
 
     const clearTimer = () => {
       if (timer != null) {
-        window.clearTimeout(timer);
+        globalThis.clearTimeout(timer);
         timer = null;
       }
     };
@@ -217,41 +276,71 @@ export function useSignInPoll({
     const isHidden = () => typeof document !== "undefined" && document.hidden;
 
     const schedule = (delayMs: number) => {
-      if (cancelled || isHidden()) return;
+      if (cancelled || stoppedByFatalError || isHidden()) return;
       clearTimer();
-      timer = window.setTimeout(() => {
+      timer = globalThis.setTimeout(() => {
         timer = null;
         void run();
       }, delayMs);
     };
 
     const run = async () => {
-      if (cancelled || isHidden()) return;
+      if (cancelled || stoppedByFatalError || isHidden()) return;
       if (inFlight) {
         rerunOnSettle = true;
         return;
       }
       inFlight = true;
-      let healthy = true;
+      const pastDeadline = deadlineAt !== null && Date.now() >= deadlineAt;
+      let nextDelayMs = intervalMs;
+      let settledCleanly = false;
       try {
         const result = await pollRef.current();
-        if (result === false) healthy = false;
-      } catch {
-        healthy = false;
+        if (cancelled) return;
+        if (result === false) {
+          onReconnectingRef.current?.(true);
+          nextDelayMs = reconnectIntervalMs;
+        } else {
+          settledCleanly = true;
+          onReconnectingRef.current?.(false);
+          if (typeof result === "number" && Number.isFinite(result) && result > 0) {
+            nextDelayMs = result;
+          }
+        }
+      } catch (err) {
+        if (cancelled) return;
+        if (isTransientSignInError(err)) {
+          onReconnectingRef.current?.(true);
+          nextDelayMs = reconnectIntervalMs;
+        } else {
+          stoppedByFatalError = true;
+          onReconnectingRef.current?.(false);
+          onErrorRef.current?.(err);
+          return;
+        }
       } finally {
         inFlight = false;
       }
-      if (cancelled || isHidden()) return;
+      if (cancelled || stoppedByFatalError || isHidden()) return;
+      // Only expire after at least one visible poll check ran past the
+      // deadline, so a sign-in completed while the tab was hidden is never
+      // discarded as timed out before we read the host's completed status.
+      if (pastDeadline || (deadlineAt !== null && Date.now() >= deadlineAt && settledCleanly)) {
+        stoppedByFatalError = true;
+        onReconnectingRef.current?.(false);
+        onTimeoutRef.current?.();
+        return;
+      }
       if (rerunOnSettle) {
         rerunOnSettle = false;
         void run();
         return;
       }
-      schedule(healthy ? intervalMs : reconnectIntervalMs);
+      schedule(nextDelayMs);
     };
 
     const wake = () => {
-      if (cancelled || isHidden()) return;
+      if (cancelled || stoppedByFatalError || isHidden()) return;
       clearTimer();
       void run();
     };
@@ -286,5 +375,5 @@ export function useSignInPoll({
         window.removeEventListener("online", wake);
       }
     };
-  }, [active, immediate, intervalMs, reconnectIntervalMs]);
+  }, [active, immediate, intervalMs, reconnectIntervalMs, timeoutMs]);
 }

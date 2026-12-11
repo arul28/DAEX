@@ -31,7 +31,7 @@ import { useSettingsMachineScope } from "./SettingsMachineScope";
 import { isImeComposing } from "../../lib/imeComposition";
 import { requirePin } from "../../state/repositoryScope";
 import { plainError, plainErrorText, type PlainError } from "../../lib/plainError";
-import { isTransientSignInError, useSignInPoll } from "./providers/signInTransport";
+import { useSignInPoll } from "./providers/signInTransport";
 import { BRAND } from "../../../shared/brand";
 
 const LINEAR_API_SETTINGS_URL = "https://linear.app/settings/api";
@@ -303,6 +303,13 @@ export function LinearSection() {
   /* ── OAuth polling ── */
   const pinRef = useRef(pin);
   pinRef.current = pin;
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
   useEffect(() => {
     if (!oauthSessionId || window.ade?.cto) return;
     setOauthSessionIdState(null);
@@ -314,48 +321,41 @@ export function LinearSection() {
     active: Boolean(oauthSessionId && window.ade?.cto),
     intervalMs: 1_500,
     immediate: true,
+    timeoutMs: 5 * 60 * 1000,
+    onTimeout: () => {
+      if (!aliveRef.current || oauthSessionIdRef.current !== oauthSessionId) return;
+      setOauthSessionIdState(null);
+      setOauthStartingState(false);
+      showToast({ tone: "error", title: "Linear sign-in timed out", message: "Linear sign-in timed out. Try again." });
+    },
+    onError: (err) => {
+      if (!aliveRef.current || oauthSessionIdRef.current !== oauthSessionId) return;
+      setOauthSessionIdState(null);
+      setOauthStartingState(false);
+      showToast({ tone: "error", title: "Linear sign-in failed", message: plainErrorText(err, "OAuth failed.") });
+    },
     poll: async () => {
       const activeSessionId = oauthSessionId;
       const cto = window.ade?.cto;
       if (!activeSessionId || !cto) return;
-      try {
-        const session = await cto.getLinearOAuthSession({ sessionId: activeSessionId }, requirePin(pinRef.current));
-        if (oauthSessionIdRef.current !== activeSessionId) return;
-        if (session.status === "completed") {
-          setOauthSessionIdState(null);
-          setOauthStartingState(false);
-          setConnection(session.connection ?? null);
-          announceLinearConnectionChanged();
-          if (session.connection?.connected) void loadProjects();
-          else void loadStatus();
-          return;
-        }
-        if (session.status === "failed" || session.status === "expired") {
-          setOauthSessionIdState(null);
-          setOauthStartingState(false);
-          showToast({ tone: "error", title: "Linear sign-in failed", message: session.error ?? "OAuth failed." });
-        }
-      } catch (err) {
-        if (oauthSessionIdRef.current !== activeSessionId) return;
-        if (isTransientSignInError(err)) return false;
+      const session = await cto.getLinearOAuthSession({ sessionId: activeSessionId }, requirePin(pinRef.current));
+      if (!aliveRef.current || oauthSessionIdRef.current !== activeSessionId) return;
+      if (session.status === "completed") {
         setOauthSessionIdState(null);
         setOauthStartingState(false);
-        showToast({ tone: "error", title: "Linear sign-in failed", message: plainErrorText(err, "OAuth failed.") });
+        setConnection(session.connection ?? null);
+        announceLinearConnectionChanged();
+        if (session.connection?.connected) void loadProjects();
+        else void loadStatus();
+        return;
+      }
+      if (session.status === "failed" || session.status === "expired") {
+        setOauthSessionIdState(null);
+        setOauthStartingState(false);
+        showToast({ tone: "error", title: "Linear sign-in failed", message: session.error ?? "OAuth failed." });
       }
     },
   });
-
-  useEffect(() => {
-    if (!oauthSessionId || !window.ade?.cto) return undefined;
-    const activeSessionId = oauthSessionId;
-    const timeout = window.setTimeout(() => {
-      if (oauthSessionIdRef.current !== activeSessionId) return;
-      setOauthSessionIdState(null);
-      setOauthStartingState(false);
-      showToast({ tone: "error", title: "Linear sign-in timed out", message: "Linear sign-in timed out. Try again." });
-    }, 5 * 60 * 1000);
-    return () => window.clearTimeout(timeout);
-  }, [oauthSessionId, setOauthSessionIdState, setOauthStartingState]);
 
   /* ── Handlers ── */
   const handleValidate = useCallback(async () => {

@@ -14,24 +14,24 @@ final class ProviderAccountSignInController: ObservableObject {
 
   let account: ProviderAccount
   private let client: ProviderAccountsClient?
-  private let pollIntervalNanoseconds: UInt64
-  private let reconnectPollIntervalNanoseconds: UInt64
+  private let pollLoop: SignInPollLoop
   private let submitRetryWaitsNanoseconds: [UInt64]
-  private var pollTask: Task<Void, Never>?
   private var closed = false
-  private var sceneActive = true
+  private var pollEndedWithError = false
 
   init(
     account: ProviderAccount,
     host: ProviderAccountsHost?,
     pollIntervalNanoseconds: UInt64 = 1_200_000_000,
     reconnectPollIntervalNanoseconds: UInt64 = 1_500_000_000,
-    submitRetryWaitsNanoseconds: [UInt64] = WorkProviderSignInController.submitReconnectRetryNanoseconds
+    submitRetryWaitsNanoseconds: [UInt64] = signInSubmitReconnectRetryNanoseconds
   ) {
     self.account = account
     self.client = host.map(ProviderAccountsClient.init(host:))
-    self.pollIntervalNanoseconds = pollIntervalNanoseconds
-    self.reconnectPollIntervalNanoseconds = reconnectPollIntervalNanoseconds
+    self.pollLoop = SignInPollLoop(
+      intervalNanoseconds: pollIntervalNanoseconds,
+      reconnectIntervalNanoseconds: reconnectPollIntervalNanoseconds
+    )
     self.submitRetryWaitsNanoseconds = submitRetryWaitsNanoseconds
   }
 
@@ -39,9 +39,8 @@ final class ProviderAccountSignInController: ObservableObject {
   init(account: ProviderAccount, fixture: ProviderAccountLogin?) {
     self.account = account
     self.client = nil
-    self.pollIntervalNanoseconds = 1_200_000_000
-    self.reconnectPollIntervalNanoseconds = 1_500_000_000
-    self.submitRetryWaitsNanoseconds = WorkProviderSignInController.submitReconnectRetryNanoseconds
+    self.pollLoop = SignInPollLoop(intervalNanoseconds: 1_200_000_000, reconnectIntervalNanoseconds: 1_500_000_000)
+    self.submitRetryWaitsNanoseconds = signInSubmitReconnectRetryNanoseconds
     self.login = fixture
   }
   #endif
@@ -49,22 +48,25 @@ final class ProviderAccountSignInController: ObservableObject {
   var provider: ProviderAccountProvider { ProviderAccountProvider(rawValue: account.provider) ?? .claude }
 
   /// Pauses polling while the app leaves the foreground (e.g. approving in
-  /// Safari) and resumes immediately on return.
+  /// Safari) and resumes immediately on return unless polling ended with a
+  /// permanent host refusal.
   func setSceneActive(_ active: Bool) {
-    guard sceneActive != active else { return }
-    sceneActive = active
-    if !active {
-      pollTask?.cancel()
-      pollTask = nil
-    } else if login?.isLive == true {
+    guard pollLoop.setSceneActive(active) else { return }
+    if !closed, !pollEndedWithError, login?.isLive == true {
       poll(immediate: true)
     }
   }
 
   func start() async {
     guard let client, !starting else { return }
+    pollLoop.stop()
+    if let previous = login, previous.isLive {
+      let previousId = previous.loginId
+      Task { _ = try? await client.cancelLogin(loginId: previousId) }
+    }
     starting = true
     closed = false
+    pollEndedWithError = false
     reconnecting = false
     errorMessage = nil
     defer { starting = false }
@@ -75,101 +77,75 @@ final class ProviderAccountSignInController: ObservableObject {
       if closed { cancel(); return }
       poll()
     } catch {
-      errorMessage = workSignInFailureMessage(error)
+      errorMessage = signInFailureMessage(error)
     }
   }
 
   func submit(code: String) async {
-    guard let client, let loginId = login?.loginId else { return }
+    guard let client, let loginId = login?.loginId, !submitting else { return }
     submitting = true
     errorMessage = nil
     defer { submitting = false }
-    var waits = submitRetryWaitsNanoseconds[...]
-    while true {
-      if !client.host.providerAccountsConnected, !waits.isEmpty, !closed {
-        reconnecting = true
-        let wait = waits.removeFirst()
-        if wait > 0 { try? await Task.sleep(nanoseconds: wait) }
-        if closed || login?.loginId != loginId { return }
-        continue
-      }
-      do {
-        let updated = try await client.submitLoginCode(loginId: loginId, code: code)
-        guard !closed, login?.loginId == loginId else { return }
-        reconnecting = false
-        login = updated
-        errorMessage = nil
-        return
-      } catch {
-        guard !closed, login?.loginId == loginId else { return }
-        if isTransientSignInTransportError(error), !waits.isEmpty {
-          reconnecting = true
-          let wait = waits.removeFirst()
-          if wait > 0 { try? await Task.sleep(nanoseconds: wait) }
-          continue
+    do {
+      let updated = try await retryTransientSignInTransport(
+        host: client.host,
+        waits: submitRetryWaitsNanoseconds,
+        isCancelled: { [weak self] in
+          guard let self else { return true }
+          return self.closed || self.login?.loginId != loginId
+        },
+        onReconnecting: { [weak self] in
+          if self?.closed == false, self?.login?.loginId == loginId {
+            self?.reconnecting = true
+          }
         }
-        reconnecting = false
-        errorMessage = workSignInFailureMessage(error)
-        return
+      ) {
+        try await client.submitLoginCode(loginId: loginId, code: code)
       }
+      guard !closed, login?.loginId == loginId else { return }
+      reconnecting = false
+      login = updated
+      errorMessage = nil
+    } catch {
+      guard !closed, login?.loginId == loginId else { return }
+      reconnecting = false
+      errorMessage = signInFailureMessage(error)
     }
   }
 
   func cancel() {
     closed = true
     reconnecting = false
-    pollTask?.cancel()
-    pollTask = nil
+    pollLoop.stop()
     guard let client, let login, login.isLive else { return }
     let loginId = login.loginId
     Task { _ = try? await client.cancelLogin(loginId: loginId) }
   }
 
   private func poll(immediate: Bool = false) {
-    pollTask?.cancel()
-    guard sceneActive else { return }
-    pollTask = Task { [weak self] in
-      var nextDelay: UInt64 = immediate ? 0 : (self?.pollIntervalNanoseconds ?? 1_200_000_000)
-      while !Task.isCancelled {
-        if nextDelay > 0 {
-          try? await Task.sleep(nanoseconds: nextDelay)
-        }
-        guard let self, !Task.isCancelled, self.sceneActive, !self.closed, let client = self.client,
-              let current = self.login, current.isLive else { return }
-        if !client.host.providerAccountsConnected {
-          self.reconnecting = true
-          nextDelay = self.reconnectPollIntervalNanoseconds
-          continue
-        }
-        do {
-          let status = try await client.loginStatus(loginId: current.loginId)
-          // A retry may have started a new sign-in while this reply was in
-          // flight; a reply for the replaced one must not overwrite it.
-          guard !Task.isCancelled, self.login?.loginId == current.loginId else { return }
-          self.reconnecting = false
-          self.login = status
-          nextDelay = self.pollIntervalNanoseconds
-        } catch {
-          guard !Task.isCancelled, self.login?.loginId == current.loginId else { return }
-          guard self.sceneActive else { return }
-          // A dropped connection, background suspend, timeout, or restarting
-          // host is retried even if the socket already flipped back to
-          // connected while the failed in-flight call was unwinding. Only a
-          // genuine non-transient host refusal ends the poll.
-          if isTransientSignInTransportError(error) || !client.host.providerAccountsConnected {
-            self.reconnecting = true
-            nextDelay = self.reconnectPollIntervalNanoseconds
-            continue
-          }
-          self.reconnecting = false
-          self.errorMessage = workSignInFailureMessage(error)
-          return
-        }
+    guard let client, let loginId = login?.loginId, login?.isLive == true else { return }
+    pollLoop.start(
+      immediate: immediate,
+      host: client.host,
+      isLive: { [weak self] in
+        guard let self else { return false }
+        return !self.closed && !self.pollEndedWithError && self.login?.loginId == loginId && self.login?.isLive == true
+      },
+      onReconnecting: { [weak self] value in
+        if self?.login?.loginId == loginId { self?.reconnecting = value }
+      },
+      poll: { [weak self] in
+        let status = try await client.loginStatus(loginId: loginId)
+        guard let self, !self.closed, self.login?.loginId == loginId else { return }
+        self.login = status
+      },
+      onFatalError: { [weak self] error in
+        guard let self, !self.closed, self.login?.loginId == loginId else { return }
+        self.pollEndedWithError = true
+        self.errorMessage = signInFailureMessage(error)
       }
-    }
+    )
   }
-
-  deinit { pollTask?.cancel() }
 }
 
 struct ProviderAccountSignInSheet: View {

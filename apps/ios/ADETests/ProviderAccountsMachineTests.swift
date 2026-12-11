@@ -173,6 +173,14 @@ final class ProviderAccountsMachineTests: XCTestCase {
     XCTAssertTrue(isTransientSignInTransportError(QueuedRemoteCommandError(action: "ai.antigravitySignInStatus")))
     XCTAssertTrue(isTransientSignInTransportError(CancellationError()))
 
+    // Pre-dispatch errors never executed on the host; post-dispatch timeouts/teardowns may have.
+    XCTAssertTrue(isPreDispatchSignInTransportError(notConnected))
+    XCTAssertTrue(isPreDispatchSignInTransportError(hostUnavailable))
+    XCTAssertTrue(isPreDispatchSignInTransportError(QueuedRemoteCommandError(action: "ai.antigravitySignInComplete")))
+    XCTAssertFalse(isPreDispatchSignInTransportError(retired))
+    XCTAssertFalse(isPreDispatchSignInTransportError(timeout))
+    XCTAssertFalse(isPreDispatchSignInTransportError(urlLost))
+
     XCTAssertFalse(isTransientSignInTransportError(unsupported))
     XCTAssertFalse(isTransientSignInTransportError(unpaired))
     XCTAssertFalse(isTransientSignInTransportError(hostRefusal))
@@ -215,7 +223,10 @@ final class ProviderAccountsMachineTests: XCTestCase {
       case "ai.antigravitySignInComplete":
         completeAttempts += 1
         if completeAttempts == 1 {
-          throw NSError(domain: "ADE", code: 14, userInfo: [NSLocalizedDescriptionKey: "Can't reach windows right now."])
+          throw NSError(domain: "ADE", code: 14, userInfo: [
+            NSLocalizedDescriptionKey: "Can't reach windows right now.",
+            "ADEErrorCode": "not_connected",
+          ])
         }
         return succeededState
       default:

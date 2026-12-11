@@ -90,6 +90,9 @@ struct SettingsProvidersPage: View {
     .onChange(of: syncService.hasPairedHost) { _, paired in
       if !paired { keepLiveProvidersMounted = false }
     }
+    .onChange(of: syncService.focusedMachineKey) { _, _ in
+      keepLiveProvidersMounted = canShowLiveList
+    }
     .task(id: connected) {
       guard connected else { return }
       await logins.load()

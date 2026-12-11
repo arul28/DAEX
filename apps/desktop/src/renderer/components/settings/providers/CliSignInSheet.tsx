@@ -17,7 +17,7 @@ import {
 import { providerActionMessage } from "./providerErrorMessage";
 import { linkHost, signInAccountMismatch, type SignInStage } from "./signInSheetParts";
 import { isCheckingCode, SignInSheetFrame, STATUS_POLL_MS, useSuccessHold, verifyingHintFor, type SignInMachine, type SignInSheetView } from "./signInSheetFrame";
-import { isTransientSignInError, retryTransientSignInCall, useSignInPoll } from "./signInTransport";
+import { retryTransientSignInCall, useSignInPoll } from "./signInTransport";
 import { useSignInQueue } from "./signInQueue";
 import { useSettingsMachineScope } from "../SettingsMachineScope";
 import type { ProvidersViewContext } from "./types";
@@ -84,6 +84,9 @@ export function CliSignInSheet({ provider, providerLabel, pin, isThisMachine, ma
 
   /** The machine the current sign-in runs on, fixed when it starts: its polls, code and cancel go there. */
   const pinRef = useRef(pin);
+  /** The latest prop pin, read on start without putting the pin object in hook deps. */
+  const latestPinRef = useRef(pin);
+  latestPinRef.current = pin;
   const loginRef = useRef<AgentCliLoginStatus | null>(null);
   const startSeqRef = useRef(0);
   const changedRef = useRef(false);
@@ -150,7 +153,7 @@ export function CliSignInSheet({ provider, providerLabel, pin, isThisMachine, ma
     }
     const seq = ++startSeqRef.current;
     cancelOnHost(loginRef.current);
-    pinRef.current = pin;
+    pinRef.current = latestPinRef.current;
     setError(null);
     setCode("");
     setCodeSent(false);
@@ -170,7 +173,7 @@ export function CliSignInSheet({ provider, providerLabel, pin, isThisMachine, ma
       setError(cliStartFailure(err));
       setPhase("failed");
     }
-  }, [applyLogin, cancelOnHost, needsRegion, pin, provider, region, switchAccount]);
+  }, [applyLogin, cancelOnHost, needsRegion, provider, region, switchAccount]);
 
   // Everything but Kimi (which asks for its region first) starts on open.
   const startedRef = useRef(false);
@@ -182,29 +185,21 @@ export function CliSignInSheet({ provider, providerLabel, pin, isThisMachine, ma
 
   const pollLoginId = login && isProviderLoginLive(login) ? login.loginId : null;
   useSignInPoll({
-    active: Boolean(pollLoginId && window.ade?.ai?.cliLoginStatus),
+    active: phase === "signing" && Boolean(pollLoginId && window.ade?.ai?.cliLoginStatus),
     intervalMs: STATUS_POLL_MS,
+    onReconnecting: setReconnecting,
+    onError: (err) => {
+      if (!aliveRef.current || loginRef.current?.loginId !== pollLoginId) return;
+      loginRef.current = null;
+      setError(providerActionMessage(err, "Lost track of that sign-in."));
+      setPhase("failed");
+    },
     poll: async () => {
       const read = window.ade?.ai?.cliLoginStatus;
       if (!read || !pollLoginId) return;
-      try {
-        const next = await read({ loginId: pollLoginId }, pinRef.current);
-        if (!aliveRef.current || loginRef.current?.loginId !== pollLoginId) return;
-        setReconnecting(false);
-        applyLogin(next);
-      } catch (err) {
-        if (!aliveRef.current || loginRef.current?.loginId !== pollLoginId) return;
-        // Transient disconnect/reconnect/timeout: keep waiting and keep the
-        // paste box intact. Only a genuine host refusal ("no longer running",
-        // unsupported action, etc.) ends the sign-in.
-        if (isTransientSignInError(err)) {
-          setReconnecting(true);
-          return false;
-        }
-        setReconnecting(false);
-        setError(providerActionMessage(err, "Lost track of that sign-in."));
-        setPhase("failed");
-      }
+      const next = await read({ loginId: pollLoginId }, pinRef.current);
+      if (!aliveRef.current || loginRef.current?.loginId !== pollLoginId) return;
+      applyLogin(next);
     },
   });
 

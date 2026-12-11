@@ -36,7 +36,7 @@ import { providerBrand } from "../settings/providers/providerBrand";
 import { pinnedProviderInstances } from "../settings/providers/accounts/useProviderInstances";
 import { formatSignInFailureReport } from "../settings/providers/providerDiagnosticsReport";
 import { providerActionMessage } from "../settings/providers/providerErrorMessage";
-import { isTransientSignInError, retryTransientSignInCall, useSignInPoll } from "../settings/providers/signInTransport";
+import { retryTransientSignInCall, useSignInPoll } from "../settings/providers/signInTransport";
 import {
   SignInAccountNote,
   SignInCodePanel,
@@ -332,7 +332,7 @@ function useProviderSignInFlow(args: {
       email: null,
       message: next.phase === "failed" ? next.message ?? "The sign-in did not finish. Try again." : null,
     });
-  }, [openOnce, runsHere]);
+  }, [openOnce]);
 
   const start = useCallback((options?: { kimiRegion?: KimiLoginRegion }) => {
     stopOnHost();
@@ -435,49 +435,31 @@ function useProviderSignInFlow(args: {
   // Poll the machine's sign-in while it runs. Pauses while the tab is hidden
   // (e.g. approving in another browser tab) and wakes immediately on return.
   // Transient transport/reconnect errors keep the flow & paste box alive.
-  const pollActive = kind !== "cursor"
-    && (flow.phase === "waiting" || flow.phase === "verifying")
-    && Boolean(loginRef.current?.live);
+  const pollActive = kind !== "cursor" && (flow.phase === "waiting" || flow.phase === "verifying");
   useSignInPoll({
     active: pollActive,
     intervalMs: POLL_MS,
+    onReconnecting: setReconnecting,
+    onError: (err) => {
+      if (!aliveRef.current) return;
+      loginRef.current = null;
+      setFlow({ ...IDLE, phase: "failed", message: providerActionMessage(err, "Lost track of that sign-in.") });
+    },
     poll: async () => {
       const open = loginRef.current;
       if (!open?.live) return;
       const seq = seqRef.current;
       const p = pinRef.current;
-      try {
-        if (kind === "account") {
-          const next = await pinnedProviderInstances(p)?.loginStatus?.({ loginId: open.id });
-          if (next) {
-            if (seq === seqRef.current && aliveRef.current) setReconnecting(false);
-            applyHost(seq, next, true);
-          }
-        } else if (kind === "cli") {
-          const next = await window.ade?.ai?.cliLoginStatus?.({ loginId: open.id }, p);
-          if (next) {
-            if (seq === seqRef.current && aliveRef.current) setReconnecting(false);
-            applyHost(seq, next, false);
-          }
-        } else if (kind === "antigravity") {
-          const next = await window.ade?.ai?.antigravitySignInStatus?.(p);
-          if (next) {
-            if (seq === seqRef.current && aliveRef.current) setReconnecting(false);
-            applyAntigravity(seq, next);
-          } else if (seq === seqRef.current && aliveRef.current) {
-            setReconnecting(true);
-            return false;
-          }
-        }
-      } catch (err: unknown) {
-        if (seq !== seqRef.current || !aliveRef.current) return;
-        if (isTransientSignInError(err)) {
-          setReconnecting(true);
-          return false;
-        }
-        setReconnecting(false);
-        loginRef.current = null;
-        setFlow({ ...IDLE, phase: "failed", message: providerActionMessage(err, "Lost track of that sign-in.") });
+      if (kind === "account") {
+        const next = await pinnedProviderInstances(p)?.loginStatus?.({ loginId: open.id });
+        if (next) applyHost(seq, next, true);
+      } else if (kind === "cli") {
+        const next = await window.ade?.ai?.cliLoginStatus?.({ loginId: open.id }, p);
+        if (next) applyHost(seq, next, false);
+      } else if (kind === "antigravity") {
+        const next = await window.ade?.ai?.antigravitySignInStatus?.(p);
+        if (next) applyAntigravity(seq, next);
+        else if (seq === seqRef.current && aliveRef.current) return false;
       }
     },
   });

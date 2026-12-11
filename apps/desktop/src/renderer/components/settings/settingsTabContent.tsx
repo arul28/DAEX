@@ -159,7 +159,16 @@ export function providerIdFromHash(hash: string): string | null {
  */
 function useAccountProvidersInSettings(): boolean {
   const ownOn = useOwnWebComputers().some((machine) => machine.status === "live");
-  return !ownOn && isWebClientMode() && accountCloudLaunchesAvailable();
+  const computed = !ownOn && isWebClientMode() && accountCloudLaunchesAvailable();
+  const hasActiveSignIn = useHasActiveSignIn();
+  const lockedValueRef = useRef(computed);
+  // While a sign-in sheet is actively running in Hosted Web, hold the current
+  // panel branch so a brief `machine.status` reconnect flicker does not swap
+  // between WebAiAccountsPage and AccountCloudProvidersPanel and unmount it.
+  if (!hasActiveSignIn) {
+    lockedValueRef.current = computed;
+  }
+  return hasActiveSignIn ? lockedValueRef.current : computed;
 }
 
 /**
@@ -899,12 +908,17 @@ function MachineRouted({
 }) {
   const computedRouted = useMemo(() => routedPageFor(page, domain), [domain, page]);
   const lastRoutedRef = useRef<ReturnType<typeof routedPageFor>>(null);
+  const holdingCurrentMachine = holdWhileActiveSignIn && lastRoutedRef.current?.machineId === page.machineId;
   useEffect(() => {
+    if (holdingCurrentMachine) return;
     if (computedRouted) lastRoutedRef.current = computedRouted;
-    else if (!holdWhileActiveSignIn) lastRoutedRef.current = null;
-  }, [computedRouted, holdWhileActiveSignIn]);
-  const routed = computedRouted
-    ?? (holdWhileActiveSignIn && lastRoutedRef.current?.machineId === page.machineId ? lastRoutedRef.current : null);
+    else lastRoutedRef.current = null;
+  }, [computedRouted, holdingCurrentMachine]);
+  // While a sign-in sheet is actively running on this machine, keep the exact
+  // mounted route (and SettingsMachineScopeProvider key) so a transient drop
+  // of `machineRoute` that falls back to `page.target` never remounts the
+  // Providers subtree and cancels the open sign-in.
+  const routed = holdingCurrentMachine ? lastRoutedRef.current : computedRouted;
   if (!routed) {
     return (
       <MachineUnavailableNotice
@@ -935,16 +949,18 @@ function MachineTabContent({
   standalone: boolean;
 }) {
   const hasActiveSignIn = useHasActiveSignIn();
+  const machineId = machine?.machineId ?? null;
+  const machineOnline = Boolean(machine?.online);
   const mountedOnlineMachineIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (machine?.online) mountedOnlineMachineIdRef.current = machine.machineId;
-    else if (!machine) mountedOnlineMachineIdRef.current = null;
-  }, [machine?.machineId, machine?.online]);
+    if (machineOnline && machineId) mountedOnlineMachineIdRef.current = machineId;
+    else if (!machineId) mountedOnlineMachineIdRef.current = null;
+  }, [machineId, machineOnline]);
   const holdProvidersForActiveSignIn = tab === "agents"
-    && Boolean(machine)
-    && !machine?.online
+    && Boolean(machineId)
+    && !machineOnline
     && hasActiveSignIn
-    && mountedOnlineMachineIdRef.current === machine?.machineId;
+    && mountedOnlineMachineIdRef.current === machineId;
   // One computer's providers are its "AI tools" everywhere else.
   const agentsTitles = [useProvidersPlace() === "computer" ? "AI tools" : "Providers"];
   // A machine's own page lists every machine, offline ones included, and says
@@ -968,7 +984,7 @@ function MachineTabContent({
     if (!machineSectionAvailable(AGENTS_TAB_KIND, machine) && !holdProvidersForActiveSignIn) {
       return <MachineUnavailableNotice machine={machine} unavailableTitles={agentsTitles} />;
     }
-    return <MachineRouted page={machine} titles={agentsTitles} holdWhileActiveSignIn={holdProvidersForActiveSignIn}>{content}</MachineRouted>;
+    return <MachineRouted page={machine} titles={agentsTitles} holdWhileActiveSignIn={hasActiveSignIn}>{content}</MachineRouted>;
   }
   const sections = TAB_SECTIONS[tab];
   if (!sections) return null;

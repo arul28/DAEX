@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { codedError, ACTION_NOT_CALLABLE_CODE, MACHINE_NEEDS_UPDATE_CODE } from "../../../../shared/codedError";
-import { isTransientSignInError, retryTransientSignInCall } from "./signInTransport";
+import { REMOTE_CONNECT_STOPPED_NOTICE } from "../../../../shared/runtimeErrors";
+import { isPreDispatchSignInError, isTransientSignInError, retryTransientSignInCall } from "./signInTransport";
 
 describe("signInTransport", () => {
   it("classifies transport/reconnect errors as transient and host refusals as permanent", () => {
@@ -13,16 +14,24 @@ describe("signInTransport", () => {
     expect(isTransientSignInError(new Error("IPC handler for ai.cliLoginStatus timed out after 30000ms"))).toBe(true);
     expect(isTransientSignInError(new Error("Can't reach windows — it may be asleep."))).toBe(true);
 
+    // Pre-dispatch errors never executed on the host; outcome-unknown / timeout errors may have.
+    expect(isPreDispatchSignInError(codedError("Host restarting", "host_unavailable"))).toBe(true);
+    expect(isPreDispatchSignInError(codedError("Offline", "not_connected"))).toBe(true);
+    expect(isPreDispatchSignInError(new Error("The machine is not connected."))).toBe(true);
+    expect(isPreDispatchSignInError(codedError("Socket dropped", "connection_lost_outcome_unknown"))).toBe(false);
+    expect(isPreDispatchSignInError(new Error("IPC handler for ai.cliLoginSubmitCode timed out after 30000ms"))).toBe(false);
+
     expect(isTransientSignInError(new Error("That sign-in is no longer running."))).toBe(false);
     expect(isTransientSignInError(new Error("OAuth error: invalid_grant"))).toBe(false);
     expect(isTransientSignInError(codedError("Unsupported", ACTION_NOT_CALLABLE_CODE))).toBe(false);
     expect(isTransientSignInError(codedError("Update DAEX", MACHINE_NEEDS_UPDATE_CODE))).toBe(false);
     expect(isTransientSignInError(codedError("Busy", "turn_in_flight"))).toBe(false);
+    expect(isTransientSignInError(new Error(`Can't reach windows. ${REMOTE_CONNECT_STOPPED_NOTICE}`))).toBe(false);
     expect(isTransientSignInError(new Error("This DAEX host cannot manage provider accounts remotely yet."))).toBe(false);
     expect(isTransientSignInError(new Error("Unknown DAEX action: ai.cliLoginStatus"))).toBe(false);
   });
 
-  it("retries transient transport errors during code submit and stops immediately on permanent refusals", async () => {
+  it("retries pre-dispatch transport errors during code submit and never repeats outcome-unknown writes", async () => {
     const onRetry = vi.fn();
     let attempts = 0;
     const result = await retryTransientSignInCall(
@@ -37,6 +46,18 @@ describe("signInTransport", () => {
     expect(result).toBe("ok");
     expect(attempts).toBe(3);
     expect(onRetry).toHaveBeenCalledTimes(2);
+
+    let outcomeUnknownAttempts = 0;
+    await expect(
+      retryTransientSignInCall(
+        async () => {
+          outcomeUnknownAttempts += 1;
+          throw codedError("Socket dropped", "connection_lost_outcome_unknown");
+        },
+        { waitsMs: [0, 0] },
+      ),
+    ).rejects.toThrow("Socket dropped");
+    expect(outcomeUnknownAttempts).toBe(1);
 
     const permanentRetry = vi.fn();
     let permanentAttempts = 0;
