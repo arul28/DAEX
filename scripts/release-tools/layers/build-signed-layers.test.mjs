@@ -1,0 +1,263 @@
+// Contracts of the signed JS layer pipeline: what CI packs and signs must pass
+// the shipped shell's own verifier (layerVerifier.ts, bundled here as-is), the
+// zstd patches must rebuild the new tar byte for byte, and the schema
+// fingerprint must come from the real database boot plus every DDL literal.
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { buildSignedLayers } from "./build-signed-layers.mjs";
+import { collectSourceDdl, computeSchemaFingerprint } from "./compute-real-schema-hash.mjs";
+import {
+  layerSeqForVersion,
+  packTar,
+  repoRoot,
+  sha256Hex,
+  unpackTar,
+  zstdApplyPatch,
+  zstdPatch,
+  zstdUnarchive,
+} from "./layer-lib.mjs";
+import { verifyLayerAssets } from "./verify-layer-release.mjs";
+
+const desktopRequire = createRequire(path.join(repoRoot, "apps", "desktop", "package.json"));
+
+function tempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function write(root, relPath, contents) {
+  const file = path.join(root, ...relPath.split("/"));
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, contents);
+}
+
+/** The real layerVerifier.ts, bundled for Node exactly as the shell compiles it. */
+async function loadRealVerifier(scratch) {
+  const outfile = path.join(scratch, "layerVerifier.cjs");
+  await desktopRequire("esbuild").build({
+    entryPoints: [path.join(repoRoot, "apps/desktop/src/main/services/shared/layers/layerVerifier.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    outfile,
+    logLevel: "silent",
+  });
+  return createRequire(outfile)(outfile);
+}
+
+function keyPair() {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  return {
+    pem: privateKey.export({ format: "pem", type: "pkcs8" }).toString(),
+    spki: publicKey.export({ format: "der", type: "spki" }).toString("base64"),
+  };
+}
+
+/** A checkout-shaped fixture: built dist, CLI bundles, brain resources and baked test keys. */
+function makeFixture(root, { version, active, rendererText = "renderer-v1" }) {
+  const extraResources = [
+    { from: "../ade-cli/dist/brainStub.cjs", to: "ade-cli/cli.cjs" },
+    { from: "../ade-cli/dist/cli.cjs", to: "ade-cli/cli-impl.cjs" },
+    { from: "../ade-cli/dist/layerExec.cjs", to: "ade-cli/layer-exec.cjs" },
+    { from: "../ade-cli/dist/bootstrap.cjs", to: "ade-cli/bootstrap.cjs" },
+    { from: "resources/ade-cli-help.txt", to: "resources/ade-cli-help.txt" },
+  ];
+  write(root, "apps/desktop/package.json", JSON.stringify({ name: "fixture", version, build: { extraResources } }));
+  write(root, "apps/desktop/src/main/services/shared/layers/layerSigningKeys.ts",
+    `export const LAYER_SIGNING_KEYS = Object.freeze({\n  active: "${active}",\n  activeKeyId: "active-test",\n  next: "${active}",\n  nextKeyId: "next-test",\n});\n`);
+  write(root, "apps/desktop/dist/main/main.cjs", "module.exports = 'main';");
+  write(root, "apps/desktop/dist/main/bootShim.cjs", "module.exports = 'shell';");
+  write(root, "apps/desktop/dist/preload/preload.cjs", "module.exports = 'preload';");
+  write(root, "apps/desktop/dist/renderer/index.html", `<html>${rendererText}</html>`);
+  write(root, "apps/desktop/dist/renderer/assets/app.js", `console.log("${rendererText}");`);
+  write(root, "apps/desktop/dist/renderer/assets/app.js.map", "{}");
+  write(root, "apps/desktop/dist/renderer/assets/hero-abc123.webp", crypto.createHash("sha512").update("hero").digest());
+  write(root, "apps/desktop/dist/renderer/scenes/intro.mp4", crypto.createHash("sha512").update("intro").digest());
+  for (const name of ["cli", "brainStub", "layerExec", "bootstrap"]) write(root, `apps/ade-cli/dist/${name}.cjs`, `/* ${name} */`);
+  write(root, "apps/desktop/resources/ade-cli-help.txt", "help");
+  write(root, "apps/desktop/resources/agent-skills/review/SKILL.md", "# review");
+  write(root, "apps/desktop/resources/agent-skills/.claude-plugin/plugin.json", "{}");
+  write(root, "apps/desktop/resources/agent-skills/.DS_Store", "x");
+  write(root, "docs/triage/crash.md", "# crash");
+}
+
+const SHELL_COMPAT = {
+  schema: 1,
+  shellVersion: "1.2.145-beta.1",
+  shellNativeHash: "a".repeat(64),
+  abiHash: "b".repeat(64),
+  schemaFingerprint: "c".repeat(64),
+  dbCompat: 1,
+  syncProtocol: { version: 1, minSupported: 1 },
+  electronVersion: "44.10.1",
+  modulesAbi: "149",
+};
+
+test("signed desktop code + media and the brain pass the shipped verifier; patches rebuild the tar; seq only grows", async () => {
+  const scratch = tempDir("daex-layers-");
+  const keys = keyPair();
+  const root = path.join(scratch, "repo");
+  const previous = path.join(scratch, "previous");
+  const verifier = await loadRealVerifier(scratch);
+
+  // Release 1, then release 2 with only renderer code changed.
+  makeFixture(root, { version: "1.2.145-beta.1", active: keys.spki });
+  const first = await buildSignedLayers({
+    root, tag: "v1.2.145-beta.1", outDir: path.join(previous, "v1.2.145-beta.1"), signingKeyPem: keys.pem,
+    requireSigning: true, shellCompat: { ...SHELL_COMPAT }, createdAt: "2026-12-11T00:00:00.000Z",
+  });
+  assert.equal(first.release.seq, 1002145001);
+  assert.equal(first.release.kind, "desktop_and_brain");
+  assert.equal(first.release.shellCompat.minShellVersion, "1.2.145-beta.1");
+
+  makeFixture(root, { version: "1.2.145-beta.2", active: keys.spki, rendererText: "renderer-v2" });
+  const outDir = path.join(scratch, "out");
+  const second = await buildSignedLayers({
+    root, tag: "v1.2.145-beta.2", outDir, signingKeyPem: keys.pem, requireSigning: true,
+    previousDir: previous, shellCompat: { ...SHELL_COMPAT, shellVersion: "1.2.145-beta.2" },
+  });
+  const { release } = second;
+  assert.equal(release.seq, 1002145002);
+  assert.equal(release.kind, "renderer_only");
+  // Same shell inputs as release 1, so release 1's shell may run these layers.
+  assert.equal(release.shellCompat.minShellVersion, "1.2.145-beta.1");
+  assert.deepEqual(verifyLayerAssets(outDir, { root }).problems, []);
+
+  // Code tar + media tar extracted into one directory: the real verifier, with
+  // undeclared files rejected, accepts it on a compatible shell.
+  const extract = (archiveName, dir) => {
+    for (const entry of unpackTar(zstdUnarchive(fs.readFileSync(path.join(outDir, archiveName))))) write(dir, entry.path, entry.bytes);
+  };
+  const name = (url) => decodeURIComponent(url.split("/").pop());
+  const desktopDir = path.join(scratch, "staged-desktop");
+  extract(name(release.desktop.archiveUrl), desktopDir);
+  extract(name(release.media.archiveUrl), desktopDir);
+  assert.ok(!fs.existsSync(path.join(desktopDir, "dist/main/bootShim.cjs")), "the boot shim is shell, never layer");
+  assert.ok(!fs.existsSync(path.join(desktopDir, "dist/renderer/assets/app.js.map")), "source maps never ship");
+  const keySet = { active: keys.spki, activeKeyId: "active-test" };
+  const runtimeEnv = { shellVersion: "1.2.145-beta.1", shellNativeHash: "a".repeat(64), abiHash: "b".repeat(64) };
+  const verify = (dir, env = runtimeEnv, component = "desktop") => verifier.verifyLayerDirectory({
+    dir, keySet, runtimeEnv: env, expectedComponent: component, verifyAllFiles: true, rejectUndeclaredFiles: true,
+  });
+  const desktopResult = verify(desktopDir);
+  assert.equal(desktopResult.ok, true, desktopResult.detail);
+  assert.equal(desktopResult.manifest.entry, "dist/main/main.cjs");
+  assert.ok(desktopResult.manifest.files.some((file) => file.path === "dist/renderer/scenes/intro.mp4"), "media is declared in the signed desktop manifest");
+  assert.equal(verify(desktopDir, { ...runtimeEnv, abiHash: "d".repeat(64) }).reason, "abi_hash_mismatch");
+
+  const brainDir = path.join(scratch, "staged-brain");
+  extract(name(release.brain.archiveUrl), brainDir);
+  const brainResult = verify(brainDir, runtimeEnv, "brain");
+  assert.equal(brainResult.ok, true, brainResult.detail);
+  assert.deepEqual(
+    brainResult.manifest.files.map((file) => file.path).sort(),
+    ["ade-cli-help.txt", "agent-skills/.claude-plugin/plugin.json", "agent-skills/review/SKILL.md", "bootstrap.cjs", "cli-impl.cjs", "docs/triage/crash.md"],
+  );
+
+  // Without the media blob the layer is incomplete; with a stray file it is refused.
+  fs.writeFileSync(path.join(desktopDir, "dist/renderer/stray.js"), "evil()");
+  assert.equal(verify(desktopDir).reason, "undeclared_file_present");
+  fs.rmSync(path.join(desktopDir, "dist/renderer/stray.js"));
+  fs.rmSync(path.join(desktopDir, "dist/renderer/scenes/intro.mp4"));
+  assert.equal(verify(desktopDir).ok, false);
+
+  // The patch from release 1 rebuilds release 2's exact tar.
+  const [patch] = release.desktop.patches;
+  assert.ok(patch, "a desktop patch from release 1");
+  const baseTar = zstdUnarchive(fs.readFileSync(path.join(previous, "v1.2.145-beta.1", name(first.release.desktop.archiveUrl))));
+  assert.equal(sha256Hex(baseTar), patch.fromTarSha256);
+  const rebuilt = zstdApplyPatch(baseTar, fs.readFileSync(path.join(outDir, name(patch.url))), patch.windowLog);
+  assert.equal(sha256Hex(rebuilt), release.desktop.tarSha256);
+
+  // seq must grow past every published layer release; a real release must sign
+  // with the baked key and nothing else.
+  makeFixture(root, { version: "1.2.144", active: keys.spki });
+  await assert.rejects(
+    buildSignedLayers({ root, tag: "v1.2.144", outDir: path.join(scratch, "old"), signingKeyPem: keys.pem, previousDir: previous, shellCompat: SHELL_COMPAT }),
+    /not above the newest published layer seq/,
+  );
+  makeFixture(root, { version: "1.2.146-beta.1", active: keys.spki });
+  await assert.rejects(
+    buildSignedLayers({ root, tag: "v1.2.146-beta.1", outDir: path.join(scratch, "x"), requireSigning: true, shellCompat: SHELL_COMPAT }),
+    /DAEX_LAYER_SIGNING_PRIVATE_KEY_ACTIVE is required/,
+  );
+  await assert.rejects(
+    buildSignedLayers({ root, tag: "v1.2.146-beta.1", outDir: path.join(scratch, "y"), signingKeyPem: keyPair().pem, shellCompat: SHELL_COMPAT }),
+    /does not match the baked public key/,
+  );
+  fs.rmSync(scratch, { recursive: true, force: true });
+});
+
+test("tar packing is deterministic and unpacking refuses traversal and links; zstd patches round-trip multi-MB tars", () => {
+  const files = [
+    { path: "dist/renderer/b.js", bytes: Buffer.from("b") },
+    { path: `dist/${"deep/".repeat(60)}long-name.js`, bytes: Buffer.from("long") },
+    { path: "dist/main/a.cjs", bytes: Buffer.from("a") },
+  ];
+  const tar = packTar(files);
+  assert.ok(tar.equals(packTar([...files].reverse())), "entry order never changes the bytes");
+  assert.deepEqual(unpackTar(tar).map((entry) => entry.path), [...files].map((file) => file.path).sort());
+
+  const forged = (name, type) => {
+    const out = packTar([{ path: "x", bytes: Buffer.from("x") }]);
+    out.fill(0, 0, 100);
+    out.write(name, 0, "utf8");
+    out[156] = type.charCodeAt(0);
+    out.fill(0x20, 148, 156);
+    let sum = 0;
+    for (let index = 0; index < 512; index += 1) sum += out[index];
+    out.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+    return out;
+  };
+  assert.throws(() => unpackTar(forged("../escape.js", "0")), /unsafe tar path/);
+  assert.throws(() => unpackTar(forged("link.js", "2")), /Refusing tar entry type/);
+
+  // A 48 MiB base and a new tar with 1 MiB inserted in the middle.
+  const block = crypto.createHash("sha512");
+  const base = Buffer.alloc(48 * 1024 * 1024);
+  for (let offset = 0; offset < base.length; offset += 64) block.copy().update(String(offset)).digest().copy(base, offset);
+  const next = Buffer.concat([base.subarray(0, 24 << 20), crypto.randomBytes(1 << 20), base.subarray(24 << 20)]);
+  const patch = zstdPatch(base, next);
+  assert.equal(patch.windowLog, 27);
+  assert.ok(patch.bytes.length < 1.3 * (1 << 20), `patch is ${patch.bytes.length} bytes`);
+  assert.ok(zstdApplyPatch(base, patch.bytes, patch.windowLog).equals(next));
+  assert.throws(() => zstdApplyPatch(base, patch.bytes, 20), "a decoder limited below the recorded windowLog refuses the patch");
+});
+
+test("schemaFingerprint boots the real database and reads every DDL literal; seq follows release order", async () => {
+  const first = await computeSchemaFingerprint();
+  const again = await computeSchemaFingerprint();
+  assert.equal(first.schemaFingerprint, again.schemaFingerprint, "the same source boots the same schema");
+  assert.ok(first.counts.crrTables > 0 && first.counts.kvDbObjects > first.counts.crrTables);
+  // Runtime DDL the boot never runs is still covered.
+  for (const file of [
+    "apps/desktop/src/main/services/automations/automationService.ts",
+    "apps/ade-cli/src/services/sync/syncHostService.ts",
+    "apps/desktop/src/main/services/cto/ctoMemoryArchive.ts",
+  ]) assert.ok(first.sourceDdlFiles.includes(file), `${file} DDL is fingerprinted`);
+
+  const root = tempDir("daex-ddl-");
+  const source = (column) => [
+    "// create table ignored_comment (x text);",
+    `const T = "lane_rights";`,
+    `db.run(\`create table if not exists \${T} (id text primary key, ${column} text)\`);`,
+    "const label = 'not sql';",
+  ].join("\n");
+  write(root, "apps/desktop/src/main/store.ts", source("note"));
+  const before = collectSourceDdl(root);
+  assert.deepEqual(before, [{ file: "apps/desktop/src/main/store.ts", statements: ["create table if not exists ${t} (id text primary key, note text)"] }]);
+  write(root, "apps/desktop/src/main/store.ts", source("detail"));
+  assert.notDeepEqual(collectSourceDdl(root), before, "a changed column changes the fingerprint input");
+  fs.rmSync(root, { recursive: true, force: true });
+
+  const versions = ["1.2.144-beta.5", "1.2.144", "1.2.145-beta.0.preview.9", "1.2.145-beta.1", "1.2.145-beta.12", "1.2.145", "1.3.0-beta.1"];
+  const seqs = versions.map(layerSeqForVersion);
+  assert.deepEqual([...seqs].sort((a, b) => a - b), seqs);
+  assert.equal(new Set(seqs).size, seqs.length);
+  assert.throws(() => layerSeqForVersion("1.2.145-rc.1"));
+});

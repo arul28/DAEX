@@ -1,0 +1,182 @@
+#!/usr/bin/env node
+// Checks the JS layer assets of a release. Exits non-zero and names every
+// problem.
+//
+//   assets   --dir <layer assets dir> [--allow-unsigned]
+//            layer-release.json is signed by a baked key; each archive matches
+//            its sha256 and size and unpacks to its tarSha256; each layer.json
+//            is signed, matches manifestSha256, and declares exactly the files
+//            of its tar (desktop: code tar + media tar); every patch file present
+//            matches its sha256.
+//   packaged --dir <layer assets dir> --resources <app Resources dir>
+//            The packaged app holds the exact layer bytes: each desktop file in
+//            app.asar (or app.asar.unpacked) at dist/..., each brain file at its
+//            Resources/ path, and app.asar's dist/shell-compat.json equals the
+//            release's shell-compat.json.
+import fs from "node:fs";
+import path from "node:path";
+import { isDirectExecution } from "../../beta/beta-lib.mjs";
+import { brainPackagedPath, LAYER_RELEASE_FILE, LAYER_RELEASE_SIGNATURE_FILE } from "./build-signed-layers.mjs";
+import { openAsar, readBakedSigningKeys, repoRoot, sha256Hex, unpackTar, verifySignature, zstdUnarchive } from "./layer-lib.mjs";
+
+function assetName(url) {
+  return decodeURIComponent(String(url).split("/").pop() ?? "");
+}
+
+function publicKeyFor(keys, keyId) {
+  if (keyId === keys.activeKeyId) return keys.active;
+  if (keyId === keys.nextKeyId) return keys.next;
+  return null;
+}
+
+/** `{ problems, release, layers }`; `layers[c]` is `{ manifest, files: Map(path -> bytes) }`. */
+export function verifyLayerAssets(dir, { allowUnsigned = false, root = repoRoot } = {}) {
+  const problems = [];
+  const keys = readBakedSigningKeys(root);
+  const releasePath = path.join(dir, LAYER_RELEASE_FILE);
+  if (!fs.existsSync(releasePath)) return { problems: [`${LAYER_RELEASE_FILE} is missing`], release: null, layers: {} };
+  const releaseBytes = fs.readFileSync(releasePath);
+  const release = JSON.parse(releaseBytes.toString("utf8"));
+  const signed = fs.existsSync(path.join(dir, LAYER_RELEASE_SIGNATURE_FILE));
+  if (signed) {
+    const key = publicKeyFor(keys, release.keyId);
+    if (!key) problems.push(`${LAYER_RELEASE_FILE} names unknown keyId ${release.keyId}`);
+    else if (!verifySignature(releaseBytes, fs.readFileSync(path.join(dir, LAYER_RELEASE_SIGNATURE_FILE), "utf8"), key)) {
+      problems.push(`${LAYER_RELEASE_FILE}.sig does not verify against the baked ${release.keyId} key`);
+    }
+  } else if (!allowUnsigned) {
+    problems.push(`${LAYER_RELEASE_SIGNATURE_FILE} is missing`);
+  }
+  if (!Number.isSafeInteger(release.seq) || release.seq < 1) problems.push("layer-release.json seq is not a positive integer");
+  if (!["renderer_only", "brain_only", "desktop_and_brain"].includes(release.kind)) problems.push(`unknown kind ${release.kind}`);
+
+  const readArchive = (label, info) => {
+    const name = assetName(info?.archiveUrl);
+    const file = path.join(dir, name);
+    if (!name || !fs.existsSync(file)) {
+      problems.push(`${label} archive ${name || "(no url)"} is missing`);
+      return null;
+    }
+    const archive = fs.readFileSync(file);
+    if (sha256Hex(archive) !== info.archiveSha256) problems.push(`${name} does not match archiveSha256`);
+    if (info.archiveBytes !== undefined && archive.length !== info.archiveBytes) problems.push(`${name} is not archiveBytes long`);
+    const tar = zstdUnarchive(archive);
+    if (sha256Hex(tar) !== info.tarSha256) problems.push(`${name} does not unpack to tarSha256`);
+    if (info.tarBytes !== undefined && tar.length !== info.tarBytes) problems.push(`${name} does not unpack to tarBytes`);
+    return new Map(unpackTar(tar).map((entry) => [entry.path, entry.bytes]));
+  };
+
+  const media = readArchive("media", release.media);
+  const layers = {};
+  for (const component of ["desktop", "brain"]) {
+    const info = release[component];
+    const files = info ? readArchive(component, info) : null;
+    if (!files) continue;
+    const layerJson = files.get("layer.json");
+    if (!layerJson) {
+      problems.push(`${component} tar has no layer.json`);
+      continue;
+    }
+    if (sha256Hex(layerJson) !== info.manifestSha256) problems.push(`${component} layer.json does not match manifestSha256`);
+    const manifest = JSON.parse(layerJson.toString("utf8"));
+    const signature = files.get("layer.json.sig");
+    if (signature) {
+      const key = publicKeyFor(keys, manifest.keyId);
+      if (!key || !verifySignature(layerJson, signature.toString("utf8"), key)) problems.push(`${component} layer.json.sig does not verify`);
+    } else if (!allowUnsigned) {
+      problems.push(`${component} tar has no layer.json.sig`);
+    }
+    if (manifest.component !== component || manifest.id !== info.id || manifest.seq !== release.seq || manifest.version !== release.version) {
+      problems.push(`${component} layer.json does not describe ${info.id} at seq ${release.seq}`);
+    }
+    for (const field of ["minShellVersion", "shellNativeHash", "abiHash"]) {
+      if (manifest.shellCompat?.[field] !== release.shellCompat?.[field]) problems.push(`${component} layer.json shellCompat.${field} differs from layer-release.json`);
+    }
+    if (manifest.entry && !manifest.files.some((file) => file.path === manifest.entry)) problems.push(`${component} entry ${manifest.entry} is not listed`);
+    const content = new Map(files);
+    content.delete("layer.json");
+    content.delete("layer.json.sig");
+    if (component === "desktop" && media) {
+      for (const [mediaPath, bytes] of media) {
+        if (content.has(mediaPath)) problems.push(`media file ${mediaPath} is also in the desktop code tar`);
+        content.set(mediaPath, bytes);
+      }
+    }
+    const declared = new Set();
+    for (const file of manifest.files) {
+      declared.add(file.path);
+      const bytes = content.get(file.path);
+      if (!bytes) problems.push(`${component} file ${file.path} is listed but not in the archives`);
+      else if (sha256Hex(bytes) !== file.sha256 || (file.size !== undefined && bytes.length !== file.size)) {
+        problems.push(`${component} file ${file.path} does not match layer.json`);
+      }
+    }
+    for (const relPath of content.keys()) if (!declared.has(relPath)) problems.push(`${component} archive holds undeclared ${relPath}`);
+    for (const patch of info.patches ?? []) {
+      const file = path.join(dir, assetName(patch.url));
+      if (!fs.existsSync(file)) problems.push(`${component} patch ${assetName(patch.url)} is missing`);
+      else if (sha256Hex(fs.readFileSync(file)) !== patch.sha256) problems.push(`${assetName(patch.url)} does not match its sha256`);
+    }
+    layers[component] = { manifest, files: content };
+  }
+  return { problems, release, layers };
+}
+
+/** Problems with the packaged app at `resourcesDir` against the verified layers. */
+export function verifyPackagedLayers(dir, resourcesDir, { root = repoRoot } = {}) {
+  const { problems, layers } = verifyLayerAssets(dir, { allowUnsigned: true, root });
+  const asarPath = path.join(resourcesDir, "app.asar");
+  if (!fs.existsSync(asarPath)) return [...problems, `${asarPath} is missing`];
+  const asar = openAsar(asarPath);
+  let checked = 0;
+  for (const [relPath, bytes] of layers.desktop?.files ?? []) {
+    const packaged = asar.readFile(relPath);
+    if (!packaged) problems.push(`app.asar has no ${relPath}`);
+    else if (!packaged.equals(bytes)) problems.push(`app.asar ${relPath} differs from the desktop layer`);
+    checked += 1;
+  }
+  for (const [relPath, bytes] of layers.brain?.files ?? []) {
+    const packagedPath = path.join(resourcesDir, ...brainPackagedPath(relPath).split("/"));
+    if (!fs.existsSync(packagedPath)) problems.push(`Resources/${brainPackagedPath(relPath)} is missing`);
+    else if (!fs.readFileSync(packagedPath).equals(bytes)) problems.push(`Resources/${brainPackagedPath(relPath)} differs from the brain layer`);
+    checked += 1;
+  }
+  const stamped = asar.readFile("dist/shell-compat.json");
+  const compatFile = path.join(dir, "shell-compat.json");
+  if (!stamped) problems.push("app.asar has no dist/shell-compat.json");
+  else if (fs.existsSync(compatFile) && !stamped.equals(fs.readFileSync(compatFile))) {
+    problems.push("app.asar dist/shell-compat.json differs from the release's shell-compat.json");
+  }
+  if (checked === 0) problems.push("no layer file was compared");
+  return problems;
+}
+
+function parseArgs(argv) {
+  const [command, ...rest] = argv;
+  const options = { command, flags: new Set() };
+  for (let index = 0; index < rest.length; index += 1) {
+    const name = rest[index].replace(/^--/, "");
+    if (name === "allow-unsigned") options.flags.add(name);
+    else options[name] = rest[++index];
+  }
+  return options;
+}
+
+if (isDirectExecution(import.meta.url)) {
+  const options = parseArgs(process.argv.slice(2));
+  if (!options.dir) throw new Error("Usage: verify-layer-release.mjs <assets|packaged> --dir <dir> [--resources <dir>] [--allow-unsigned]");
+  let problems;
+  if (options.command === "assets") {
+    const result = verifyLayerAssets(path.resolve(options.dir), { allowUnsigned: options.flags.has("allow-unsigned") });
+    problems = result.problems;
+    if (result.release) console.log(`[layers] ${result.release.tag} seq=${result.release.seq} kind=${result.release.kind}`);
+  } else if (options.command === "packaged") {
+    if (!options.resources) throw new Error("packaged needs --resources <app Resources dir>.");
+    problems = verifyPackagedLayers(path.resolve(options.dir), path.resolve(options.resources));
+  } else {
+    throw new Error(`Unknown command ${options.command}.`);
+  }
+  for (const problem of problems) console.log(`FAIL: ${problem}`);
+  if (problems.length > 0) process.exit(1);
+  console.log(`LAYERS OK (${options.command})`);
+}

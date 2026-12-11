@@ -1132,6 +1132,17 @@ export const dashboardSpec = Object.freeze({
           }),
         ),
         insight(
+          "update-control-plane",
+          "Update rollout control",
+          "Server-side Traffic Cop changes by action: ring pins and promotions, kill switches, track switches, and ring-only signed JS layer offers set or cleared. Closed values only.",
+          trends({
+            series: [eventNode(EVENTS.UPDATE_CONTROL, "Update control changes")],
+            breakdown: PROPERTIES.ACTION,
+            interval: "day",
+            dateFrom: "-30d",
+          }),
+        ),
+        insight(
           "analytics-sent-vs-dropped",
           "Delayed local budget rollups",
           "A local rollup appears only when an installation captures again on a later UTC day. Accepted means admitted to ADE's bounded queue, not confirmed delivered by PostHog; the current day and installations that do not return are intentionally absent.",

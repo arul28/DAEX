@@ -14,10 +14,13 @@
 //   node scripts/release-tools/rollout-rings.mjs halt --track beta --ring default --reason "investigating"
 //   node scripts/release-tools/rollout-rings.mjs resume --track beta --ring default
 //   node scripts/release-tools/rollout-rings.mjs pinned-tags --json
+//   node scripts/release-tools/rollout-rings.mjs set-layer-offer beta founder 1.2.145-beta.1 --platform darwin --auto
+//   node scripts/release-tools/rollout-rings.mjs clear-layer-offer beta founder --platform darwin --no-auto
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readBakedSigningKeys, verifySignature } from "./layers/layer-lib.mjs";
 
 const DEFAULT_ORIGIN = "https://account.ade-app.dev";
 const DEFAULT_APP_ID = "daex";
@@ -66,6 +69,15 @@ Commands:
 
   unrevoke <version> [--platform *|darwin|win32|linux-x64|linux-arm64] [--app daex]
       Lift a release revocation.
+
+  set-layer-offer <stable|beta> <ring> <version> [--platform darwin] [--auto] [--only-if-auto] [--repo owner/name] [--app daex]
+      Offer the signed JS layers of GitHub tag v<version> to a ring's pin (never 'default'). Downloads
+      layer-release.json and checks its Ed25519 signature against the baked keys first. --auto marks
+      the pin so the release pipeline may replace the offer with each new release; --only-if-auto
+      changes only pins already marked (what the pipeline runs).
+
+  clear-layer-offer <stable|beta> <ring> [--platform darwin] [--no-auto] [--app daex]
+      Remove a ring pin's layer offer (--no-auto also clears the auto mark).
 
   halt [--track stable|beta|*] [--ring *|founder|friends|default] [--reason "..."] [--app daex]
       Instantly halt updates for the specified track/ring scope (defaults to * / *).
@@ -140,7 +152,7 @@ const VALUE_FLAGS = new Set([
   "ring",
 ]);
 
-const BOOLEAN_FLAGS = new Set(["json", "from-github", "help"]);
+const BOOLEAN_FLAGS = new Set(["json", "from-github", "help", "auto", "only-if-auto", "no-auto"]);
 
 export function parseCliArgs(argv) {
   const positionals = [];
@@ -243,6 +255,36 @@ async function buildGithubPlatforms(rawRepo, version) {
   return platforms;
 }
 
+/**
+ * The Traffic Cop layer offer for GitHub tag v<version>: downloads
+ * layer-release.json + .sig and refuses one whose signature does not check
+ * against the baked public keys (clients would refuse it anyway).
+ */
+export async function buildLayerOffer(rawRepo, version, fetchText = fetchGithubAssetText) {
+  const repo = validateGithubRepo(rawRepo);
+  const tag = `v${String(version).trim().replace(/^v/i, "")}`;
+  const releaseText = await fetchText(repo, tag, "layer-release.json");
+  const signature = await fetchText(repo, tag, "layer-release.json.sig");
+  if (!releaseText || !signature) throw new Error(`GitHub tag ${tag} in ${repo} has no signed layer-release.json.`);
+  const release = JSON.parse(releaseText);
+  const keys = readBakedSigningKeys();
+  const publicKey = release.keyId === keys.activeKeyId ? keys.active : release.keyId === keys.nextKeyId ? keys.next : null;
+  if (!publicKey || !verifySignature(Buffer.from(releaseText, "utf8"), signature, publicKey)) {
+    throw new Error(`layer-release.json of ${tag} does not verify against the baked signing keys.`);
+  }
+  if (release.tag !== tag) throw new Error(`layer-release.json of ${tag} describes ${release.tag}.`);
+  const base = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/`;
+  return {
+    releaseUrl: `${base}layer-release.json`,
+    signatureUrl: `${base}layer-release.json.sig`,
+    version: release.version,
+    tag: release.tag,
+    seq: release.seq,
+    shellCompat: release.shellCompat,
+    kind: release.kind,
+  };
+}
+
 function printStatus(data) {
   console.log(`Rollout Rings Status (app: ${data.appId})`);
   console.log("");
@@ -252,7 +294,9 @@ function printStatus(data) {
   } else {
     for (const ring of data.rings) {
       const assets = [ring.hasManifestYml ? "yml" : null, ring.hasManifestJson ? "json" : null].filter(Boolean).join("+") || "none";
-      console.log(`  [${ring.track}] ${ring.ringName.padEnd(10)} ${ring.platform.padEnd(12)} -> ${ring.targetVersion} (${assets})`);
+      const layer = ring.hasLayerOffer ? ` + layers ${ring.layerOfferVersion ?? "?"}` : "";
+      const auto = ring.autoLayerOffer ? " [auto layers]" : "";
+      console.log(`  [${ring.track}] ${ring.ringName.padEnd(10)} ${ring.platform.padEnd(12)} -> ${ring.targetVersion} (${assets})${layer}${auto}`);
     }
   }
   console.log("");
@@ -366,6 +410,43 @@ const COMMANDS = {
       ...(platforms ? { platforms } : {}),
     });
     return { data, print: () => console.log(`Promoted [${track}] ${fromRing} -> ${toRing}: ${data.targetVersion} (${data.promoted.map((p) => p.platform).join(", ")}).`) };
+  },
+  "set-layer-offer": async ({ call, appId, args, flags }) => {
+    const [track, ringName, version] = args;
+    if (!track || !ringName || !version) {
+      throw new Error("Usage: set-layer-offer <stable|beta> <ring> <version> [--platform <p>] [--auto] [--only-if-auto]");
+    }
+    if (ringName === "default") throw new Error("Layer offers are ring-only; the default ring never gets one.");
+    const layerOffer = await buildLayerOffer(flags.repo ?? DEFAULT_REPO, version);
+    const data = await call("POST", "/updates/admin/set-layer-offer", {
+      appId,
+      track,
+      ringName,
+      ...(flags.platform ? { platform: flags.platform } : {}),
+      layerOffer,
+      ...(flags.auto ? { auto: true } : {}),
+      ...(flags["only-if-auto"] ? { onlyIfAuto: true } : {}),
+    });
+    return {
+      data,
+      print: () => console.log(
+        data.changed.length
+          ? `Offered layers ${layerOffer.version} (seq ${layerOffer.seq}, ${layerOffer.kind}) on [${track}] ring '${ringName}' (${data.changed.map((c) => c.platform).join(", ")}).`
+          : `No pin of [${track}] ring '${ringName}' is marked for automatic layer offers; nothing changed.`,
+      ),
+    };
+  },
+  "clear-layer-offer": async ({ call, appId, args, flags }) => {
+    const [track, ringName] = args;
+    if (!track || !ringName) throw new Error("Usage: clear-layer-offer <stable|beta> <ring> [--platform <p>] [--no-auto]");
+    const data = await call("POST", "/updates/admin/clear-layer-offer", {
+      appId,
+      track,
+      ringName,
+      ...(flags.platform ? { platform: flags.platform } : {}),
+      ...(flags["no-auto"] ? { auto: false } : {}),
+    });
+    return { data, print: () => console.log(`Cleared layer offers on [${track}] ring '${ringName}' (${data.changed.map((c) => c.platform).join(", ") || "none"}).`) };
   },
   revoke: async ({ call, appId, args, flags }) => {
     const [version] = args;

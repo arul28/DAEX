@@ -5,7 +5,8 @@
 // The contract is in docs/plans/beta-track.md.
 //
 //   node scripts/release-tools/release-manifest.mjs --tag v1.2.128-beta.3 \
-//     --commit <40-char sha> --out release-manifest.json [--root <repo checkout>]
+//     --commit <40-char sha> --out release-manifest.json [--root <repo checkout>] \
+//     [--shell-compat release-layers/shell-compat.json]
 //
 // The numbers are read from the source of the commit being released, not from
 // a build: DB_COMPAT_LEVEL in apps/desktop/src/shared/releaseCompat.ts and
@@ -18,6 +19,12 @@
 // Also emits deterministic read-only layer-input hashes (`layers: { desktopJs,
 // brainJs, shellNative, schema }`) computed strictly from committed git tree
 // inputs (never output bytes, so Sentry debug-ID injection never busts them).
+//
+// With --shell-compat, also carries `shellCompat`: the shell-compat.json the
+// one JS build of this release stamped (scripts/release-tools/layers/shell-compat.mjs),
+// so a machine can tell before downloading whether this release's JS layers
+// fit its installed shell. Its dbCompat and syncProtocol must equal the ones
+// read from source here.
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -187,7 +194,7 @@ export function computeLayerInputHashes({ root, commit }) {
   return layers;
 }
 
-export function buildReleaseManifest({ root, tag, commit, publishedAt = new Date().toISOString() }) {
+export function buildReleaseManifest({ root, tag, commit, publishedAt = new Date().toISOString(), shellCompat = null }) {
   const tagMatch = RELEASE_TAG.exec(tag ?? "");
   if (!tagMatch) throw new Error(`Release tag must look like v1.2.3 or v1.2.3-beta.4, got ${tag}.`);
   if (!/^[0-9a-f]{40}$/.test(commit ?? "")) throw new Error(`Commit must be a 40-character lowercase sha, got ${commit}.`);
@@ -204,6 +211,17 @@ export function buildReleaseManifest({ root, tag, commit, publishedAt = new Date
     throw new Error(`${syncFile}: SYNC_PROTOCOL_MIN_SUPPORTED (${minSupported}) is above SYNC_PROTOCOL_VERSION (${syncVersion}).`);
   }
   const version = tagMatch[1];
+  const dbCompat = readIntegerConstant(compatSource, "DB_COMPAT_LEVEL", compatFile);
+  if (shellCompat) {
+    if (shellCompat.shellVersion !== version) {
+      throw new Error(`shell-compat.json describes ${shellCompat.shellVersion}, not ${version}.`);
+    }
+    if (shellCompat.dbCompat !== dbCompat
+      || shellCompat.syncProtocol?.version !== syncVersion
+      || shellCompat.syncProtocol?.minSupported !== minSupported) {
+      throw new Error("shell-compat.json dbCompat/syncProtocol differ from the released source.");
+    }
+  }
   return {
     schema: 1,
     version,
@@ -211,9 +229,10 @@ export function buildReleaseManifest({ root, tag, commit, publishedAt = new Date
     track: trackOfTag(version),
     commit,
     publishedAt,
-    dbCompat: readIntegerConstant(compatSource, "DB_COMPAT_LEVEL", compatFile),
+    dbCompat,
     syncProtocol: { version: syncVersion, minSupported },
     layers: computeLayerInputHashes({ root, commit }),
+    ...(shellCompat ? { shellCompat } : {}),
   };
 }
 
@@ -226,6 +245,7 @@ if (isDirectExecution(import.meta.url)) {
     tag: options.tag,
     commit: String(options.commit ?? "").toLowerCase(),
     publishedAt: options["published-at"] || undefined,
+    shellCompat: options["shell-compat"] ? JSON.parse(fs.readFileSync(options["shell-compat"], "utf8")) : null,
   });
   fs.mkdirSync(path.dirname(path.resolve(options.out)), { recursive: true });
   fs.writeFileSync(options.out, `${JSON.stringify(manifest, null, 2)}\n`);

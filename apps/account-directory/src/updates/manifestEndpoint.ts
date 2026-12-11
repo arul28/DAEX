@@ -38,8 +38,10 @@ import {
   normalizeAppId,
   normalizePlatform,
   normalizeTrack,
+  parseStoredLayerOffer,
   safeParseJson,
   type EffectiveTrackTarget,
+  type LayerOffer,
   type UpdateManifestResponse,
   type UpdatePolicyResponse,
   type UpdateTrack,
@@ -131,6 +133,33 @@ async function authenticateOptional(request: Request, env: UpdatesEnv): Promise<
   const required = await authenticateRequired(request, env);
   if (!required.ok) return required;
   return { ok: true, authenticated: true, userId: required.userId };
+}
+
+/**
+ * The ring pin's layer offer, served ONLY to an account explicitly assigned
+ * to a non-default ring whose own pin answered (never `default`, a fallback
+ * to `default`, signed-out callers or the upstream feed). Halts and
+ * revocations already ended resolution before `kind: "ring"`; a revocation of
+ * the offered layer version itself suppresses the offer too.
+ */
+export function ringLayerOffer(
+  resolution: RingResolution,
+  platform: string,
+  onFailure?: UpdatesRequestOptions["onFailure"],
+): LayerOffer | null {
+  if (resolution.kind !== "ring") return null;
+  if (resolution.requestedRing === DEFAULT_RING_NAME) return null;
+  if (resolution.resolvedRing !== resolution.requestedRing || resolution.row.ring_name !== resolution.requestedRing) return null;
+  const offer = parseStoredLayerOffer(resolution.row.layer_offer_json, () => {
+    const payload = { ring: resolution.row.ring_name, track: resolution.row.track, platform: resolution.row.platform };
+    if (onFailure) onFailure("updates.layer_offer_invalid", payload);
+    else console.warn("updates.layer_offer_invalid", JSON.stringify(payload));
+  });
+  if (!offer) return null;
+  const revoked = findRevocation(resolution.revokedList, offer.version, platform, {
+    matchAnyPlatform: platform === ALL_PLATFORMS,
+  });
+  return revoked ? null : offer;
 }
 
 function feedBaseHeaders(args: {
@@ -418,6 +447,7 @@ async function handleManifestRequest(
       manifestYml: null,
       manifestJson: null,
       updatedAt: null,
+      layerOffer: null,
       ...overrides,
     } satisfies UpdateManifestResponse), auth.authenticated, corsOrigin);
 
@@ -448,6 +478,7 @@ async function handleManifestRequest(
       manifestYml: resolution.row.manifest_yml,
       manifestJson: safeParseJson(resolution.row.manifest_json),
       updatedAt: resolution.row.updated_at,
+      layerOffer: auth.authenticated ? ringLayerOffer(resolution, platform, options.onFailure) : null,
     });
   }
 
@@ -501,7 +532,7 @@ async function handleManifestRequest(
   });
 }
 
-function summarizeTrackTarget(resolution: RingResolution): EffectiveTrackTarget {
+function summarizeTrackTarget(resolution: RingResolution, layerOffer: LayerOffer | null): EffectiveTrackTarget {
   if (resolution.kind === "halted") {
     return {
       version: null,
@@ -511,6 +542,7 @@ function summarizeTrackTarget(resolution: RingResolution): EffectiveTrackTarget 
       haltReason: resolution.halt.reason,
       revoked: false,
       revokedReason: null,
+      layerOffer: null,
     };
   }
   if (resolution.kind === "revoked") {
@@ -522,6 +554,7 @@ function summarizeTrackTarget(resolution: RingResolution): EffectiveTrackTarget 
       haltReason: null,
       revoked: true,
       revokedReason: resolution.revocation.reason,
+      layerOffer: null,
     };
   }
   if (resolution.kind === "ring") {
@@ -533,6 +566,7 @@ function summarizeTrackTarget(resolution: RingResolution): EffectiveTrackTarget 
       haltReason: null,
       revoked: false,
       revokedReason: null,
+      layerOffer,
     };
   }
   return {
@@ -543,6 +577,7 @@ function summarizeTrackTarget(resolution: RingResolution): EffectiveTrackTarget 
     haltReason: null,
     revoked: false,
     revokedReason: null,
+    layerOffer: null,
   };
 }
 
@@ -577,8 +612,8 @@ async function handlePolicyRequest(
       matchAnyPlatformRevocation: platform === ALL_PLATFORMS,
     });
 
-    const stableTarget = summarizeTrackTarget(stableResolution);
-    const betaTarget = summarizeTrackTarget(betaResolution);
+    const stableTarget = summarizeTrackTarget(stableResolution, ringLayerOffer(stableResolution, platform, options.onFailure));
+    const betaTarget = summarizeTrackTarget(betaResolution, ringLayerOffer(betaResolution, platform, options.onFailure));
     const activeTarget = accountTrack.track === "beta" ? betaTarget : stableTarget;
 
     const response: UpdatePolicyResponse = {

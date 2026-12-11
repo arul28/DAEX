@@ -1,0 +1,558 @@
+#!/usr/bin/env node
+// Packs and signs the JS layers of one release from the JS the release built
+// once (release-core.yml `build-js-layers`), and writes the assets the GitHub
+// release carries. Wire contract: docs/features/onboarding-and-settings/desktop-auto-update.md.
+//
+//   node scripts/release-tools/layers/build-signed-layers.mjs --tag v1.2.145-beta.1 \
+//     --out release-layers [--repo arul28/DAEX] [--require-signing] \
+//     [--previous-from-github] [--previous-dir <dir>] [--prebuilt-manifest apps/prebuilt-js-manifest.json]
+//
+// Writes to --out:
+//   layer-desktop-<id>.tar.zst   dist/main (not bootShim.cjs), dist/preload and the
+//                                code of dist/renderer, plus layer.json + layer.json.sig.
+//                                layer.json lists EVERY desktop file, the media too,
+//                                so the code tar plus the media tar extracted into one
+//                                directory pass verifyLayerDirectory with no undeclared file.
+//   layer-media-<sha12>.tar.zst  dist/renderer media (images, video, models, fonts,
+//                                scenes/), content-addressed; uploaded to every release.
+//   layer-brain-<id>.tar.zst     the brain as Resources/ade-cli/ lays it out (cli-impl.cjs,
+//                                bootstrap.cjs, adeRpcServer.cjs, the workers), plus
+//                                agent-skills/, ade-cli-help.txt and docs/triage/.
+//   layer-<c>-<id>.patch-from-<baseId>.zst   zstd dictionary patches from the last
+//                                three betas and the current stable, when their tars
+//                                download (best effort).
+//   layer-release.json (+ .sig)  the signed index of all of the above.
+//   shell-compat.json            also stamped into apps/desktop/dist/shell-compat.json.
+//
+// The key is DAEX_LAYER_SIGNING_PRIVATE_KEY_ACTIVE (PKCS8 PEM). Without it the
+// layers are packed unsigned and nothing may publish them; --require-signing
+// (every real release) makes a missing key an error.
+import fs from "node:fs";
+import path from "node:path";
+import { isDirectExecution } from "../../beta/beta-lib.mjs";
+import {
+  layerSeqForVersion,
+  loadSigningKey,
+  packTar,
+  readBakedSigningKeys,
+  repoRoot,
+  sha256Hex,
+  signBytes,
+  unpackTar,
+  verifySignature,
+  zstdApplyPatch,
+  zstdArchive,
+  zstdPatch,
+  zstdUnarchive,
+} from "./layer-lib.mjs";
+import { computeShellCompat, shellCompatMatches } from "./shell-compat.mjs";
+
+export const DESKTOP_ENTRY = "dist/main/main.cjs";
+export const BRAIN_ENTRY = "cli-impl.cjs";
+const DESKTOP_DIRS = ["dist/main", "dist/preload", "dist/renderer"];
+/** Shell files under dist/ that a layer never replaces. */
+const DESKTOP_SHELL_FILES = new Set(["dist/main/bootShim.cjs"]);
+/** Packaged Resources/ade-cli files that are the permanent shell, never a layer. */
+const BRAIN_SHELL_TARGETS = new Set(["ade-cli/cli.cjs", "ade-cli/layer-exec.cjs"]);
+const MEDIA_EXTENSIONS = new Set([
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".bmp",
+  ".mp4", ".webm", ".mov", ".m4v", ".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac",
+  ".glb", ".gltf", ".usdz", ".hdr", ".ktx2",
+  ".woff", ".woff2", ".ttf", ".otf", ".eot",
+]);
+const MEDIA_DIR_PREFIXES = [
+  "dist/renderer/scenes/",
+  "dist/renderer/announcements/pages/assets/",
+  "dist/renderer/apple-device-models/",
+  "dist/renderer/app-icons/",
+];
+const PATCH_BETA_BASES = 3;
+const PREVIEW_TAG = /-beta\.0\.preview\.\d+$/;
+export const LAYER_RELEASE_FILE = "layer-release.json";
+export const LAYER_RELEASE_SIGNATURE_FILE = "layer-release.json.sig";
+
+export function isMediaPath(relPath) {
+  if (!relPath.startsWith("dist/renderer/")) return false;
+  if (MEDIA_DIR_PREFIXES.some((prefix) => relPath.startsWith(prefix))) return true;
+  return MEDIA_EXTENSIONS.has(path.posix.extname(relPath).toLowerCase());
+}
+
+function walk(absDir, relDir, out, accept) {
+  if (!fs.existsSync(absDir)) return;
+  for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+    const abs = path.join(absDir, entry.name);
+    const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+    if (entry.isSymbolicLink()) throw new Error(`Refusing symlink in layer input: ${rel}`);
+    if (entry.isDirectory()) walk(abs, rel, out, accept);
+    else if (entry.isFile() && accept(rel, entry.name)) out.push({ path: rel, abs });
+  }
+}
+
+/** electron-builder's default filter drops dotfiles; agent-skills opts .claude-plugin back in. */
+function visibleFile(rel, allowDotDirs = []) {
+  return rel.split("/").every((part) => !part.startsWith(".") || allowDotDirs.includes(part));
+}
+
+/** Desktop layer files (`dist/...`) split into code and media, read from apps/desktop. */
+export function collectDesktopFiles(root = repoRoot) {
+  const desktopDir = path.join(root, "apps", "desktop");
+  const files = [];
+  for (const dir of DESKTOP_DIRS) {
+    walk(path.join(desktopDir, dir), dir, files, (rel, name) =>
+      !name.endsWith(".map") && name !== ".DS_Store" && !DESKTOP_SHELL_FILES.has(rel));
+  }
+  if (!files.some((file) => file.path === DESKTOP_ENTRY)) {
+    throw new Error(`apps/desktop/${DESKTOP_ENTRY} is missing; build the desktop app first.`);
+  }
+  const withBytes = files.map((file) => ({ path: file.path, bytes: fs.readFileSync(file.abs) }));
+  return {
+    code: withBytes.filter((file) => !isMediaPath(file.path)),
+    media: withBytes.filter((file) => isMediaPath(file.path)),
+  };
+}
+
+/**
+ * Brain layer files, laid out as packaged Resources/ lays them out: every
+ * `../ade-cli/dist/*.cjs` extraResources entry except the permanent stubs (at
+ * its packaged name without `ade-cli/`), `ade-cli-help.txt`, `agent-skills/`
+ * and `docs/triage/`. `packaged` is the path under Resources/.
+ */
+export function collectBrainFiles(root = repoRoot) {
+  const desktopDir = path.join(root, "apps", "desktop");
+  const pkg = JSON.parse(fs.readFileSync(path.join(desktopDir, "package.json"), "utf8"));
+  const files = [];
+  for (const entry of pkg.build?.extraResources ?? []) {
+    if (typeof entry !== "object" || !String(entry.from).startsWith("../ade-cli/dist/")) continue;
+    if (BRAIN_SHELL_TARGETS.has(entry.to)) continue;
+    if (!entry.to.startsWith("ade-cli/") || entry.to.split("/").length !== 2) {
+      throw new Error(`Unexpected brain extraResources target ${entry.to}.`);
+    }
+    const abs = path.join(desktopDir, entry.from);
+    if (!fs.existsSync(abs)) throw new Error(`${entry.from} is missing; build the CLI first.`);
+    files.push({ path: entry.to.slice("ade-cli/".length), packaged: entry.to, bytes: fs.readFileSync(abs) });
+  }
+  if (!files.some((file) => file.path === BRAIN_ENTRY)) throw new Error("No extraResources entry packages cli-impl.cjs.");
+  const help = path.join(desktopDir, "resources", "ade-cli-help.txt");
+  files.push({ path: "ade-cli-help.txt", packaged: "resources/ade-cli-help.txt", bytes: fs.readFileSync(help) });
+  const trees = [
+    { from: path.join(desktopDir, "resources", "agent-skills"), prefix: "agent-skills", allowDotDirs: [".claude-plugin"] },
+    { from: path.join(root, "docs", "triage"), prefix: "docs/triage", allowDotDirs: [] },
+  ];
+  for (const tree of trees) {
+    const found = [];
+    walk(tree.from, "", found, (rel) => visibleFile(rel, tree.allowDotDirs));
+    for (const file of found) {
+      const rel = `${tree.prefix}/${file.path}`;
+      files.push({ path: rel, packaged: rel, bytes: fs.readFileSync(file.abs) });
+    }
+  }
+  return files;
+}
+
+/** Where a brain layer path lives under packaged Resources/. */
+export function brainPackagedPath(relPath) {
+  if (relPath === "ade-cli-help.txt") return "resources/ade-cli-help.txt";
+  if (relPath.startsWith("agent-skills/") || relPath.startsWith("docs/triage/")) return relPath;
+  return `ade-cli/${relPath}`;
+}
+
+function contentDigest(files) {
+  const lines = [...files]
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    .map((file) => `${file.path}\0${sha256Hex(file.bytes)}\n`);
+  return sha256Hex(Buffer.from(lines.join("")));
+}
+
+function fileEntries(files) {
+  return [...files]
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    .map((file) => ({ path: file.path, sha256: sha256Hex(file.bytes), size: file.bytes.length }));
+}
+
+function manifestBytes(manifest) {
+  return Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+}
+
+function releaseAssetUrl(repo, tag, name) {
+  return `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`;
+}
+
+/* ---------------------------- previous releases ---------------------------- */
+
+/**
+ * Earlier signed layer releases, newest seq first: `{ tag, prerelease, release,
+ * readAsset(url) }`. Only releases whose layer-release.json signature checks
+ * against a baked key count. Previews never count: they share a seq per
+ * version, never reach a feed, and prune.mjs deletes them.
+ */
+async function loadPreviousReleases({ repo, fromGithub, dir, currentTag, keys }) {
+  const candidates = [];
+  if (dir) {
+    for (const name of fs.existsSync(dir) ? fs.readdirSync(dir).sort() : []) {
+      const releaseDir = path.join(dir, name);
+      const file = path.join(releaseDir, LAYER_RELEASE_FILE);
+      if (!fs.existsSync(file)) continue;
+      candidates.push({
+        bytes: fs.readFileSync(file),
+        signature: fs.readFileSync(path.join(releaseDir, LAYER_RELEASE_SIGNATURE_FILE), "utf8"),
+        prerelease: name.includes("-"),
+        readAsset: async (url) => fs.readFileSync(path.join(releaseDir, decodeURIComponent(url.split("/").pop()))),
+      });
+    }
+  }
+  if (fromGithub) {
+    const headers = { accept: "application/vnd.github+json", "user-agent": "daex-release-layers" };
+    const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
+    if (token) headers.authorization = `Bearer ${token}`;
+    const download = async (url) => {
+      const response = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(180_000) });
+      if (!response.ok) throw new Error(`GET ${url} answered HTTP ${response.status}`);
+      return Buffer.from(await response.arrayBuffer());
+    };
+    for (let page = 1; page <= 2; page += 1) {
+      const response = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=100&page=${page}`, {
+        headers,
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!response.ok) throw new Error(`GitHub releases list answered HTTP ${response.status}`);
+      const releases = await response.json();
+      for (const release of releases) {
+        if (release.draft || release.tag_name === currentTag) continue;
+        const asset = (name) => release.assets?.find((entry) => entry.name === name);
+        const index = asset(LAYER_RELEASE_FILE);
+        const signature = asset(LAYER_RELEASE_SIGNATURE_FILE);
+        if (!index || !signature) continue;
+        candidates.push({
+          bytes: await download(index.browser_download_url),
+          signature: (await download(signature.browser_download_url)).toString("utf8"),
+          prerelease: Boolean(release.prerelease),
+          readAsset: download,
+        });
+      }
+      if (releases.length < 100) break;
+    }
+  }
+  const verified = [];
+  for (const candidate of candidates) {
+    let release;
+    try {
+      release = JSON.parse(candidate.bytes.toString("utf8"));
+    } catch {
+      continue;
+    }
+    const publicKey = release.keyId === keys.activeKeyId ? keys.active : release.keyId === keys.nextKeyId ? keys.next : null;
+    if (!publicKey || !verifySignature(candidate.bytes, candidate.signature, publicKey)) {
+      console.warn(`[layers] Ignoring ${release.tag ?? "a release"}: its layer-release.json signature does not verify.`);
+      continue;
+    }
+    if (release.tag === currentTag || PREVIEW_TAG.test(String(release.tag))) continue;
+    verified.push({ ...candidate, release });
+  }
+  return verified.sort((a, b) => b.release.seq - a.release.seq);
+}
+
+/** The last three betas and the newest stable, newest first. */
+export function patchBases(previous) {
+  const betas = previous.filter((entry) => entry.prerelease).slice(0, PATCH_BETA_BASES);
+  const stable = previous.find((entry) => !entry.prerelease);
+  return [...betas, ...(stable ? [stable] : [])].sort((a, b) => b.release.seq - a.release.seq);
+}
+
+/** The oldest shell this layer runs on: walks back through releases whose shell is identical. */
+export function resolveMinShellVersion(version, shellCompat, previous) {
+  let minShellVersion = version;
+  for (const entry of previous) {
+    if (!shellCompatMatches(entry.release.shellCompat, shellCompat)) break;
+    minShellVersion = entry.release.shellCompat?.minShellVersion ?? entry.release.version;
+  }
+  return minShellVersion;
+}
+
+async function readBaseTar(entry, component) {
+  const info = entry.release[component];
+  if (!info?.archiveUrl || !info.tarSha256) return null;
+  const archive = await entry.readAsset(info.archiveUrl);
+  if (sha256Hex(archive) !== info.archiveSha256) throw new Error(`${info.archiveUrl} does not match its archiveSha256.`);
+  const tar = zstdUnarchive(archive);
+  if (sha256Hex(tar) !== info.tarSha256) throw new Error(`${info.archiveUrl} does not unpack to its tarSha256.`);
+  return { id: info.id, tar };
+}
+
+function manifestFromTar(tar) {
+  const entry = unpackTar(tar).find((file) => file.path === "layer.json");
+  return entry ? JSON.parse(entry.bytes.toString("utf8")) : null;
+}
+
+/** renderer_only | brain_only | desktop_and_brain, against the newest earlier release. */
+export function classifyKind(current, previous) {
+  if (!previous?.desktop || !previous?.brain) return "desktop_and_brain";
+  const map = (files) => new Map(files.map((file) => [file.path, file.sha256]));
+  const changed = (a, b, filter) => {
+    const left = map(a.filter((file) => filter(file.path)));
+    const right = map(b.filter((file) => filter(file.path)));
+    if (left.size !== right.size) return true;
+    for (const [key, value] of left) if (right.get(key) !== value) return true;
+    return false;
+  };
+  const renderer = (p) => p.startsWith("dist/renderer/");
+  const desktopMainChanged = changed(current.desktop.files, previous.desktop.files, (p) => !renderer(p));
+  const rendererChanged = changed(current.desktop.files, previous.desktop.files, renderer);
+  const brainChanged = changed(current.brain.files, previous.brain.files, () => true);
+  if (!desktopMainChanged && !brainChanged) return "renderer_only";
+  if (!desktopMainChanged && !rendererChanged && brainChanged) return "brain_only";
+  return "desktop_and_brain";
+}
+
+/* ---------------------------------- build ---------------------------------- */
+
+function parseArgs(argv) {
+  const options = { flags: new Set() };
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (!arg.startsWith("--")) throw new Error(`Unexpected argument ${arg}`);
+    const name = arg.slice(2);
+    if (["require-signing", "previous-from-github"].includes(name)) options.flags.add(name);
+    else options[name] = argv[++index];
+  }
+  return options;
+}
+
+/**
+ * Builds every layer asset. `signingKeyPem` null packs unsigned layers.
+ * Returns `{ signed, release, outputs }`.
+ */
+export async function buildSignedLayers({
+  root = repoRoot,
+  tag,
+  outDir,
+  repo = "arul28/DAEX",
+  signingKeyPem = null,
+  requireSigning = false,
+  previousFromGithub = false,
+  previousDir = null,
+  prebuiltManifest = null,
+  shellCompat = null,
+  createdAt = new Date().toISOString(),
+}) {
+  const desktopPkg = JSON.parse(fs.readFileSync(path.join(root, "apps", "desktop", "package.json"), "utf8"));
+  const version = desktopPkg.version;
+  if (tag !== `v${version}`) throw new Error(`Tag ${tag} does not match the stamped desktop version ${version}.`);
+  const keys = readBakedSigningKeys(root);
+  if (requireSigning && !signingKeyPem) {
+    throw new Error("DAEX_LAYER_SIGNING_PRIVATE_KEY_ACTIVE is required to sign the layers of a release.");
+  }
+  const privateKey = signingKeyPem ? loadSigningKey(signingKeyPem, keys.active) : null;
+  const seq = layerSeqForVersion(version);
+
+  const compat = shellCompat ?? await computeShellCompat(root);
+  fs.writeFileSync(path.join(root, "apps", "desktop", "dist", "shell-compat.json"), `${JSON.stringify(compat, null, 2)}\n`);
+
+  let previous = [];
+  try {
+    previous = await loadPreviousReleases({ repo, fromGithub: previousFromGithub, dir: previousDir, currentTag: tag, keys });
+  } catch (error) {
+    console.warn(`[layers] Earlier layer releases are unavailable (${error instanceof Error ? error.message : error}); no patches.`);
+  }
+  const newestSeq = previous[0]?.release.seq ?? 0;
+  if (seq <= newestSeq) {
+    const message = `Layer seq ${seq} for ${version} is not above the newest published layer seq ${newestSeq} (${previous[0].release.tag}).`;
+    if (!PREVIEW_TAG.test(tag)) throw new Error(message);
+    console.warn(`[layers] ${message} A preview is never offered automatically; continuing.`);
+  }
+  const minShellVersion = resolveMinShellVersion(version, compat, previous);
+
+  const desktop = collectDesktopFiles(root);
+  const brainFiles = collectBrainFiles(root);
+  const allDesktop = [...desktop.code, ...desktop.media];
+  const desktopId = `${seq}-${contentDigest(allDesktop).slice(0, 12)}`;
+  const brainId = `${seq}-${contentDigest(brainFiles).slice(0, 12)}`;
+  const mediaId = contentDigest(desktop.media).slice(0, 12);
+  const layerShellCompat = { minShellVersion, shellNativeHash: compat.shellNativeHash, abiHash: compat.abiHash };
+
+  const baseManifest = { schema: 1, version, seq, minSeq: 0, keyId: keys.activeKeyId, createdAt, shellCompat: layerShellCompat };
+  const desktopManifest = { ...baseManifest, component: "desktop", id: desktopId, entry: DESKTOP_ENTRY, files: fileEntries(allDesktop) };
+  const brainManifest = { ...baseManifest, component: "brain", id: brainId, entry: BRAIN_ENTRY, files: fileEntries(brainFiles) };
+  const ordered = (manifest) => ({
+    schema: manifest.schema,
+    component: manifest.component,
+    id: manifest.id,
+    version: manifest.version,
+    seq: manifest.seq,
+    minSeq: manifest.minSeq,
+    keyId: manifest.keyId,
+    entry: manifest.entry,
+    createdAt: manifest.createdAt,
+    shellCompat: manifest.shellCompat,
+    files: manifest.files,
+  });
+
+  fs.mkdirSync(outDir, { recursive: true });
+  const outputs = [];
+  const write = (name, bytes) => {
+    fs.writeFileSync(path.join(outDir, name), bytes);
+    outputs.push(name);
+  };
+
+  const components = {};
+  for (const [component, manifest, files] of [
+    ["desktop", ordered(desktopManifest), desktop.code],
+    ["brain", ordered(brainManifest), brainFiles],
+  ]) {
+    const layerJson = manifestBytes(manifest);
+    const entries = files.map((file) => ({ path: file.path, bytes: file.bytes }));
+    entries.push({ path: "layer.json", bytes: layerJson });
+    if (privateKey) entries.push({ path: "layer.json.sig", bytes: Buffer.from(signBytes(layerJson, privateKey)) });
+    const tar = packTar(entries);
+    const archive = zstdArchive(tar);
+    const archiveName = `layer-${component}-${manifest.id}.tar.zst`;
+    write(archiveName, archive);
+    components[component] = { manifest, layerJson, tar, archive, archiveName };
+  }
+  const mediaTar = packTar(desktop.media.map((file) => ({ path: file.path, bytes: file.bytes })));
+  const mediaArchive = zstdArchive(mediaTar);
+  const mediaName = `layer-media-${mediaId}.tar.zst`;
+  write(mediaName, mediaArchive);
+
+  const patches = { desktop: [], brain: [] };
+  let kindBase = null;
+  for (const entry of patchBases(previous)) {
+    for (const component of ["desktop", "brain"]) {
+      let base = null;
+      try {
+        base = await readBaseTar(entry, component);
+      } catch (error) {
+        console.warn(`[layers] No ${component} patch from ${entry.release.tag}: ${error instanceof Error ? error.message : error}`);
+      }
+      if (!base) continue;
+      if (entry === previous[0]) {
+        kindBase ??= {};
+        kindBase[component] = manifestFromTar(base.tar);
+      }
+      const current = components[component];
+      const patch = zstdPatch(base.tar, current.tar);
+      if (!zstdApplyPatch(base.tar, patch.bytes, patch.windowLog).equals(current.tar)) {
+        throw new Error(`The ${component} patch from ${base.id} does not rebuild the new tar.`);
+      }
+      if (patch.bytes.length >= current.archive.length) continue;
+      const name = `layer-${component}-${current.manifest.id}.patch-from-${base.id}.zst`;
+      write(name, patch.bytes);
+      patches[component].push({
+        fromId: base.id,
+        fromTarSha256: sha256Hex(base.tar),
+        url: releaseAssetUrl(repo, tag, name),
+        sha256: sha256Hex(patch.bytes),
+        bytes: patch.bytes.length,
+        windowLog: patch.windowLog,
+      });
+    }
+  }
+
+  const componentInfo = (component) => {
+    const current = components[component];
+    return {
+      id: current.manifest.id,
+      archiveUrl: releaseAssetUrl(repo, tag, current.archiveName),
+      archiveSha256: sha256Hex(current.archive),
+      archiveBytes: current.archive.length,
+      tarSha256: sha256Hex(current.tar),
+      tarBytes: current.tar.length,
+      manifestSha256: sha256Hex(current.layerJson),
+      patches: patches[component],
+    };
+  };
+  const release = {
+    schema: 1,
+    version,
+    tag,
+    seq,
+    minSeq: 0,
+    keyId: keys.activeKeyId,
+    createdAt,
+    shellCompat: {
+      minShellVersion,
+      shellNativeHash: compat.shellNativeHash,
+      abiHash: compat.abiHash,
+      schemaFingerprint: compat.schemaFingerprint,
+      dbCompat: compat.dbCompat,
+      syncProtocol: compat.syncProtocol,
+    },
+    kind: classifyKind(
+      { desktop: components.desktop.manifest, brain: components.brain.manifest },
+      kindBase,
+    ),
+    desktop: componentInfo("desktop"),
+    brain: componentInfo("brain"),
+    media: {
+      id: mediaId,
+      archiveUrl: releaseAssetUrl(repo, tag, mediaName),
+      archiveSha256: sha256Hex(mediaArchive),
+      archiveBytes: mediaArchive.length,
+      tarSha256: sha256Hex(mediaTar),
+    },
+  };
+  const releaseBytes = manifestBytes(release);
+  write(LAYER_RELEASE_FILE, releaseBytes);
+  if (privateKey) write(LAYER_RELEASE_SIGNATURE_FILE, Buffer.from(signBytes(releaseBytes, privateKey)));
+  write("shell-compat.json", Buffer.from(`${JSON.stringify(compat, null, 2)}\n`));
+
+  if (prebuiltManifest) {
+    fs.writeFileSync(prebuiltManifest, `${JSON.stringify(prebuiltJsManifest(root, version), null, 2)}\n`);
+  }
+  return { signed: Boolean(privateKey), release, outputs };
+}
+
+/**
+ * The text resources the brain layer carries, as repo paths. The packaging
+ * jobs take these from the one build too: a Windows checkout turns them into
+ * CRLF, and the packaged bytes must be the layer's.
+ */
+export const BRAIN_RESOURCE_TREES = [
+  { repoPath: "apps/desktop/resources/agent-skills", allowDotDirs: [".claude-plugin"] },
+  { repoPath: "docs/triage", allowDotDirs: [] },
+];
+export const BRAIN_RESOURCE_FILES = ["apps/desktop/resources/ade-cli-help.txt"];
+
+/**
+ * Every file the packaging jobs take from the one JS build, with its SHA-256,
+ * by repo path: apps/desktop/dist (no source maps), the built CLI bundles and
+ * the brain's text resources. The packaging jobs check their download against
+ * it before electron-builder runs (apps/desktop/scripts/prebuilt-js.mjs).
+ */
+export function prebuiltJsManifest(root, version) {
+  const files = {};
+  const add = (absDir, relPrefix, accept) => {
+    const found = [];
+    walk(absDir, "", found, accept);
+    for (const file of found) files[`${relPrefix}/${file.path}`] = sha256Hex(fs.readFileSync(file.abs));
+  };
+  add(path.join(root, "apps", "desktop", "dist"), "apps/desktop/dist", (rel, name) => !name.endsWith(".map") && name !== ".DS_Store");
+  add(path.join(root, "apps", "ade-cli", "dist"), "apps/ade-cli/dist", (rel, name) => name.endsWith(".cjs") && !rel.includes("/"));
+  for (const tree of BRAIN_RESOURCE_TREES) {
+    add(path.join(root, ...tree.repoPath.split("/")), tree.repoPath, (rel) => visibleFile(rel, tree.allowDotDirs));
+  }
+  for (const file of BRAIN_RESOURCE_FILES) files[file] = sha256Hex(fs.readFileSync(path.join(root, ...file.split("/"))));
+  return { schema: 1, version, files: Object.fromEntries(Object.entries(files).sort()) };
+}
+
+if (isDirectExecution(import.meta.url)) {
+  const options = parseArgs(process.argv.slice(2));
+  if (!options.tag || !options.out) throw new Error("--tag and --out are required.");
+  const pem = process.env.DAEX_LAYER_SIGNING_PRIVATE_KEY_ACTIVE?.trim() || null;
+  const result = await buildSignedLayers({
+    tag: options.tag,
+    outDir: path.resolve(options.out),
+    repo: options.repo ?? process.env.GITHUB_REPOSITORY ?? "arul28/DAEX",
+    signingKeyPem: pem,
+    requireSigning: options.flags.has("require-signing"),
+    previousFromGithub: options.flags.has("previous-from-github"),
+    previousDir: options["previous-dir"] ? path.resolve(options["previous-dir"]) : null,
+    prebuiltManifest: options["prebuilt-manifest"] ? path.resolve(options["prebuilt-manifest"]) : null,
+    createdAt: options["created-at"] || undefined,
+  });
+  const { release } = result;
+  console.log(`[layers] ${release.tag} seq=${release.seq} kind=${release.kind} signed=${result.signed}`);
+  console.log(`[layers] desktop ${release.desktop.id}: ${release.desktop.archiveBytes} bytes (tar ${release.desktop.tarBytes}), ${release.desktop.patches.length} patch(es)`);
+  console.log(`[layers] brain ${release.brain.id}: ${release.brain.archiveBytes} bytes (tar ${release.brain.tarBytes}), ${release.brain.patches.length} patch(es)`);
+  console.log(`[layers] media ${release.media.id}: ${release.media.archiveBytes} bytes`);
+  if (!result.signed) console.log("::warning::The JS layers are unsigned (no DAEX_LAYER_SIGNING_PRIVATE_KEY_ACTIVE); this run publishes no layer assets.");
+}
