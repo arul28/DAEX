@@ -88,14 +88,13 @@ export class CloudPhoneNomacTunnel {
   private dropped(error = new Error("The cloud iPhone tunnel could not connect.")): void {
     this.disconnect();
     if (this.abort.signal.aborted) return;
-    if (this.phonePort === null || ++this.failures > MAX_RETRIES) {
+    const wasOpen = this.state === "open";
+    this.failures = wasOpen && Date.now() - this.openedAt > 60_000 ? 1 : this.failures + 1;
+    if (this.phonePort === null || this.failures > MAX_RETRIES) {
       this.stop(error);
       return;
     }
-    if (this.state === "open") {
-      this.handshake = waitingForPort();
-      if (Date.now() - this.openedAt > 60_000) this.failures = 1;
-    }
+    if (wasOpen) this.handshake = waitingForPort();
     this.state = "connecting";
     this.reconnect = setTimeout(() => void this.open(), Math.min(30_000, 1_000 * 2 ** (this.failures - 1)));
     this.reconnect.unref();

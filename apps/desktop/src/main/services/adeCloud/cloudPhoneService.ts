@@ -299,12 +299,13 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   }
 
   const tunnelStopped = () => new CloudPhoneError("The cloud iPhone tunnel stopped. Run the command again.", "phone_stopped");
-  async function installExpoGo(phone: Held, app: ExpoGoIosApp, url: string, active: () => boolean) {
+  async function installExpoGo(phone: Held, app: ExpoGoIosApp, url: string, active: () => boolean, checkPort: () => Promise<void>) {
     const check = () => {
       if (!active() || held?.phoneId !== phone.phoneId || held.account !== phone.account) throw tunnelStopped();
     };
     const launch = expoLaunchQueue.then(async () => {
       await currentAccount();
+      await checkPort();
       check();
       const info = await fs.promises.stat(app.archivePath);
       const cacheKey = JSON.stringify([app.appPath, info.size, info.mtimeMs]);
@@ -329,12 +330,14 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         }
       }
       await currentAccount();
+      await checkPort();
       check();
       const launched = await driver.control(held!, { action: "launch", app: EXPO_GO_IOS_BUNDLE_ID, args: ["--initialUrl", url] });
       if (launched.failed) {
         expoInstalled = null;
         throw new CloudPhoneError(launched.text, "expo_launch_failed");
       }
+      await checkPort();
       check();
       return { installSkippedSameBuild };
     });
@@ -389,7 +392,11 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       ready,
       status: () => entry.relay?.status(),
       stop: () => stopTunnel(localPort, entry),
-      launch: async (app: ExpoGoIosApp, url: string) => installExpoGo(await entry.started, app, url, active),
+      launch: async (app: ExpoGoIosApp, url: string, expectedPort: number) => installExpoGo(await entry.started, app, url, active, async () => {
+        if (await ready() !== expectedPort) {
+          throw new CloudPhoneError("The cloud iPhone tunnel changed ports. Run daex expo preview again.", "phone_stopped");
+        }
+      }),
     };
   }
 

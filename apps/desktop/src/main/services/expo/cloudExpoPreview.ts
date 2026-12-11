@@ -22,7 +22,7 @@ type PreviewScope = Pick<CloudExpoPreviewArgs, "root" | "laneId">;
 type PreviewTunnel = {
   ready: () => Promise<number>;
   status: () => CloudPhoneTunnelStatus | undefined;
-  launch: (app: ExpoGoIosApp, url: string) => Promise<{ installSkippedSameBuild: boolean }>;
+  launch: (app: ExpoGoIosApp, url: string, phonePort: number) => Promise<{ installSkippedSameBuild: boolean }>;
   stop: () => void;
 };
 type ConnectTunnel = (localPort: number, stopped: () => void) => PreviewTunnel;
@@ -68,10 +68,7 @@ async function startPreview(
   const openedUrl = expoUrl?.protocol === "exp:" && expoUrl.host === `127.0.0.1:${phonePort}`
     ? expoUrl.href
     : `exp://127.0.0.1:${phonePort}`;
-  if (await entry.tunnel.ready() !== phonePort) {
-    throw new CloudPhoneError("The cloud iPhone tunnel changed ports. Run daex expo preview again.", "phone_stopped");
-  }
-  const launched = await entry.tunnel.launch(app, openedUrl);
+  const launched = await entry.tunnel.launch(app, openedUrl, phonePort);
   check();
   return {
     route: "expo-go" as const,
