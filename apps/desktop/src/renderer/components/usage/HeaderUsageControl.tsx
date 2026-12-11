@@ -50,8 +50,14 @@ function windowPercentFor(
   windowType: "five_hour" | "weekly" | "monthly",
 ): number | null {
   if (!snapshot) return null;
-  const window = snapshot.windows.find((w) => w.provider === provider && w.windowType === windowType);
-  if (!window) return null;
+  const matching = snapshot.windows.filter((w) => w.provider === provider && w.windowType === windowType);
+  if (matching.length === 0) return null;
+  // One window per type is the usual case. A provider that splits a type into
+  // named buckets (Antigravity's Gemini and Claude & GPT weeklies) has no bare
+  // window: the chip shows the tightest bucket, the one that stops a chat
+  // first, rather than whichever agy happened to list first.
+  const window = matching.find((w) => !w.label?.trim())
+    ?? matching.reduce((tightest, w) => (w.percentUsed > tightest.percentUsed ? w : tightest));
   return clampPercent(window.percentUsed);
 }
 

@@ -105,7 +105,10 @@ a usage surface is on screen (the poll context's `onScreen`, from the demand
 lease) or on a Refresh, at most once per 5 min (1 min for a Refresh), one at a
 time, and never on the timer or at launch. Other polls keep the snapshot's
 reading and its age. With no reading the popover shows a line and links to
-Google's page (`USAGE_READ_ELSEWHERE`), never an error.
+Google's page (`USAGE_READ_ELSEWHERE`), never an error. agy meters model
+families separately: "Gemini Models" and "Claude and GPT models" each report
+their own weekly and 5-hour buckets, so each becomes its own labelled window
+("Weekly · Gemini", "5-hour · Claude & GPT") rather than one merged bar.
 
 Gemini, Droid, Pi and Qwen have no remaining-quota source; their spend comes
 from history. Droid session credits come from the Factory API only with an
@@ -514,7 +517,7 @@ account server's `/account/spend`
 | Grok | provider bill (xAI ticks) | weekly or monthly | plan % only |
 | Copilot | no (premium requests) | monthly | plan % only |
 | Devin | no (Windsurf credits) | no | nothing |
-| Antigravity | estimate (Gemini key) | no | nothing |
+| Antigravity | estimate (Gemini key) | 5-hour, weekly (per model family) | plan % only |
 
 "Estimate" needs the turn's tokens and a models.dev price; a turn with
 neither counts nothing. No CLI reports a turn's cost, so CLI dollars are never

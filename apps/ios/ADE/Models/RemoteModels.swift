@@ -10728,7 +10728,7 @@ struct MobileAdeUsageModelDetail: Decodable, Equatable {
 // MARK: - Live provider quota
 
 struct MobileUsageQuotaWindow: Codable, Equatable, Identifiable {
-  var id: String { "\(provider):\(windowType):\(accountId ?? ""):\(resetsAt):\(percentUsed)" }
+  var id: String { "\(provider):\(windowType):\(label ?? ""):\(accountId ?? ""):\(resetsAt):\(percentUsed)" }
   var clampedPercentUsed: Double { max(0, min(100, percentUsed)) }
   // Headroom deliberately does NOT live here: it depends on the current clock
   // (a window past `resetsAt` has refilled), and a decoded model has no clock.
@@ -10736,6 +10736,10 @@ struct MobileUsageQuotaWindow: Codable, Equatable, Identifiable {
   // the desktop's `displayPercent`.
   var provider: String
   var windowType: String
+  /// A window a provider splits into independently-metered buckets, named in
+  /// full by the host (Antigravity's "Weekly · Gemini"). Absent when the
+  /// provider has one window per type, and on older hosts.
+  var label: String? = nil
   var percentUsed: Double
   var resetsAt: String
   var resetsInMs: Double

@@ -249,6 +249,13 @@ export type AcpSession = {
   readonly initialConfigOptions: AcpSessionConfigOption[];
   readonly initialModeId: string | null;
   /**
+   * Each model's effort levels, from the entry call's own model catalog
+   * (`models.availableModels`), for a dialect with `modelEfforts`
+   * (Antigravity's `thought_level` only describes the current model). Empty
+   * when the dialect has none or the entry call reported no catalog.
+   */
+  readonly modelEfforts: ReadonlyMap<string, string[]>;
+  /**
    * The system-prompt text the entry call carried (`systemPromptAppend`), or
    * null when the dialect has no such channel or there was none to send.
    */
@@ -848,6 +855,8 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
 
   let initialConfigOptions: AcpSessionConfigOption[] = [];
   let initialModeId: string | null = null;
+  /** The entry response's `models` field (`models.availableModels`), for `dialect.modelEfforts`. */
+  let entrySessionModels: unknown = null;
   const systemPromptAppend = args.systemPromptAppend?.trim() || null;
   const entryMeta = systemPromptAppend && dialect.systemPromptMeta ? dialect.systemPromptMeta(systemPromptAppend) : null;
   // DAEX's own servers load eagerly: the leases, and `daex-apps` (connected
@@ -874,6 +883,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     }));
     sessionId = response.sessionId;
     entryResponseMeta = metaRecord(response._meta);
+    entrySessionModels = response.models ?? null;
     initialConfigOptions = normalizeAcpConfigOptions(response.configOptions ?? []);
     initialModeId = response.modes?.currentModeId ?? null;
     for (const notification of dialect.postSessionNewNotifications({ sessionId })) {
@@ -907,6 +917,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         const response = await connection.request<AcpNewSessionResponse>(call.method, withEntryMeta(call.params));
         sessionId = response.sessionId ?? storedId;
         entryResponseMeta = metaRecord(response._meta);
+        entrySessionModels = response.models ?? null;
         initialConfigOptions = normalizeAcpConfigOptions(response.configOptions ?? []);
         initialModeId = response.modes?.currentModeId ?? null;
         break;
@@ -994,6 +1005,16 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
   holdSessionId(sessionId);
 
   noteAgentConfigOptions(initialConfigOptions);
+  // The entry call's model catalog, read once: `thought_level` covers only the
+  // current model, while the catalog names every model's own levels (see
+  // `AcpDialect.modelEfforts`). A rejoin that reports no catalog leaves the
+  // map empty and the caller keeps the efforts it learned earlier.
+  const entryModelIds = (initialConfigOptions
+    .find((option) => option.id === (dialect.modelConfigOptionId ?? "model"))
+    ?.options ?? []).map((entry) => entry.id);
+  const modelEfforts = dialect.modelEfforts && entryModelIds.length
+    ? dialect.modelEfforts({ models: entryModelIds, sessionModels: entrySessionModels })
+    : new Map<string, string[]>();
   const localUsageBehavior = behaviorOf(dialect.localUsage);
   const localUsage: AcpLocalUsageReader | null = localUsageBehavior
     ? localUsageBehavior({ sessionId, env: args.spawnPlan.env })
@@ -1036,6 +1057,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     connection,
     initialConfigOptions,
     initialModeId,
+    modelEfforts,
     systemPromptAppended: entryMeta ? systemPromptAppend : null,
     get unsupervised() {
       return supervision.unsupervised;

@@ -44748,6 +44748,7 @@ export function createAgentChatService(args: {
           advertisedEffortValues: optionValues(
             effortConfigId ? runtime.configOptions.find((option) => option.id === effortConfigId) : undefined,
           ),
+          effortsByModel: runtime.modelEfforts,
         }),
       );
     }

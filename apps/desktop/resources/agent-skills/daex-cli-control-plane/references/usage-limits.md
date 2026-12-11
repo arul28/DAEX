@@ -71,8 +71,9 @@ between steps rather than in a loop. Common requests:
   An offline machine answers with an error and can't take chats either.
 
 The same login on two machines is one quota; `--all-machines` says so under the
-table. Providers without a limits source (Droid, Qwen, Pi, Devin, Antigravity,
-generic ACP) are not listed.
+table. Providers without a limits source (Droid, Qwen, Pi, Devin, generic ACP)
+are not listed. Antigravity is listed once the machine has a reading: its quota
+is read only while a usage surface is on screen or during its turns.
 
 ## Continuing on another account
 

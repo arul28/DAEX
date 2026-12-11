@@ -39988,6 +39988,7 @@ export function formatUsageSnapshot(value: unknown): string {
       windowType: asString(window.windowType) ?? "",
       windowDurationMs:
         typeof durationMs === "number" && Number.isFinite(durationMs) ? durationMs : null,
+      label: asString(window.label),
     });
     const resetsAt = asString(window.resetsAt);
     const accountId = asString(window.accountId);

@@ -805,6 +805,14 @@ export type UsageWindow = {
   provider: UsageProvider;
   windowType: UsageWindowType;
   /**
+   * The full name of a window the provider splits into independently-metered
+   * buckets, e.g. Antigravity's "Weekly · Gemini" and "Weekly · Claude & GPT".
+   * Every client names the window this instead of its bare `windowType` name,
+   * and pooling keeps two windows apart by it (two weekly buckets are two
+   * quotas, not one). Omitted when a provider has one window per type.
+   */
+  label?: string;
+  /**
    * Which account's quota this reading is. Matches a `UsageAccount.id` in the
    * same snapshot. Omitted by hosts that predate account attribution, which the
    * clients read as "the one account this provider has here".

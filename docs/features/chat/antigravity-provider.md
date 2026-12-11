@@ -6,7 +6,9 @@ the `agy` TUI. ACP lives in the CLI since 1.5.0 (the old standalone
 `agy_acp_server` is gone), so DAEX pins the CLI (tool `antigravity`, currently
 1.5.27). Facts below were verified on 1.5.6 and re-checked on 1.5.19
 (2026-11-28, Windows x64); 1.5.27's `initialize`, `--help`, and ACP/Swarm
-capabilities were checked on 2026-12-09. Re-verify when the pin moves.
+capabilities were checked on 2026-12-09, and its model catalog
+(`models.availableModels`), per-model effort tiers, and per-family quota
+groups on 2026-12-11. Re-verify when the pin moves.
 
 ## Source file map
 
@@ -135,24 +137,30 @@ capabilities were checked on 2026-12-09. Re-verify when the pin moves.
   high, xhigh) carries effort. A chat
   started without a model takes agy's current one from `session/new`.
 - `thought_level` lists only the current model's levels and is absent for a
-  model with none (Claude, GPT-OSS). The model list comes over ACP only: a
-  chat's `session/new` reports it (and counts as a fresh list), and with no
-  chat open the shared probe opens one `session/new`, reads the `model`
+  model with none (an Orchestrator). Claude used to take none; 1.5.27's Claude
+  Opus 5.5 and Sonnet 5.5 take low, medium and high. The model list comes over
+  ACP only: a chat's `session/new` reports it (and counts as a fresh list), and
+  with no chat open the shared probe opens one `session/new`, reads the `model`
   option and closes it with `session/close` (`acpModelDiscovery.ts`; 6 h TTL,
   failure backoff and the person's Refresh as for every ACP provider). Close
   does not delete: agy keeps the probe's empty conversation in its own
   history (there is no ACP delete; DAEX's import skips it, as it has no
-  prompt). `session/new` names only the current model's levels, so other
-  models keep the levels they last had (from a chat, or from the older
-  `agy models` list, revision 3, still kept) and get none otherwise.
+  prompt). The same `session/new` reports every model's full ids under
+  `models.availableModels` (`claude-opus-5-5-high`); `antigravityModelEfforts`
+  reads each model's levels from them, so a model has its effort picker
+  before it is selected (Gemini 4 Carbon stops at high, an Orchestrator takes
+  none).
 - Usage limits: `agy acp` reports no quota, so DAEX runs agy's own
   `agy -p /usage --output-format json` and then `agy -p /credits` headless,
   from the pinned copy in a temp folder (`usage/antigravityLiveQuota.ts`).
   Neither sends a prompt or opens a conversation (`num_turns` 0, every token
-  count 0; rechecked on 1.5.20, 2026-11-30). Each group's weekly and 5-hour
-  buckets become the weekly and 5-hour windows (the group closest to its limit,
-  each group's use in the breakdown); a credit balance above 0 is a line on
-  the row.
+  count 0; rechecked on 1.5.20, 2026-11-30). agy meters each model family as
+  its own quota: "Gemini Models" and "Claude and GPT models" each have a
+  weekly and a 5-hour bucket, and time spent on one does not move the other.
+  Every bucket becomes its own window, labelled with its group ("Weekly ·
+  Gemini", "5-hour · Claude & GPT"), so both allowances are visible and no
+  client merges them into one bar. A credit balance above 0 is a line on the
+  row.
   - **Only while someone looks.** The read runs when the limits popover, the
     welcome usage band or Settings › Usage is on screen (each notes demand;
     the poll context's `onScreen`) or the person presses Refresh, never on the
@@ -189,7 +197,10 @@ Sources: the 1.5.20 binary (its ACP handler names, strings and embedded
 changelog), `agy --help`, antigravity.google/docs (customization-discovery,
 subagents, mcp, commands/goal, commands/compact, faq), and the Python SDK
 `google-antigravity` 0.1.24 (PyPI wheel, read, not run). 1.5.20 is the newest
-agy release; 0.1.24 the newest SDK.
+agy release checked then; 0.1.24 the newest SDK. Rechecked live on 1.5.27
+(2026-12-11): native HTTP MCP, the entry call's `models.availableModels`
+listing every model's effort variants, and Claude Opus 5.5 / Sonnet 5.5
+taking low/medium/high through `thought_level`.
 
 `agy acp` handles `initialize`, `authenticate`, `logout`, and `session/new`,
 `load`, `resume`, `list`, `close`, `cancel`, `prompt`, `set_mode`,
@@ -205,7 +216,7 @@ strings; not used).
 | Native skills | Workspace folders (`additionalDirectories`) are scanned for `.agents/skills`; skills list in `/` | `--add-dir`, same scan | `skills_paths`, `inline_skills`, per-subagent skills | Shim folder on `session/new` and `--add-dir` in terminals |
 | Subagents | Only their tool calls that need approval; Cancel/close stops them all (1.5.10) | `/agents` list, `k` stop, `@<name> msg` | Steps carry `trajectory_id` / `parent_trajectory_id` (child transcript); no stop or message input | Cards and child transcripts from agy's logs |
 | Goals | `/goal <objective>` as a prompt; the reply ends with `<!-- GOAL_COMPLETE -->` or `<!-- GOAL_CANCELLED -->` | Same; a new `/goal` replaces the old | No goal API | Set, edit, clear (a stop request); markers settle it |
-| MCP | stdio only (no `mcpCapabilities`) | `mcp_config.json`: stdio and Streamable HTTP (`serverUrl`); no SSE | stdio and Streamable HTTP | stdio only (unchanged) |
+| MCP | stdio, and native Streamable HTTP from 1.5.26 (`mcpCapabilities.http`, per-session headers) | `mcp_config.json`: stdio and Streamable HTTP (`serverUrl`); no SSE | stdio and Streamable HTTP | stdio and native HTTP; legacy SSE bridges over `daex mcp stdio-bridge` |
 | Plan approval | `plan` mode; plan review goes through `exit_plan_mode` | Same | Policies and hooks | Plan mode (unchanged) |
 | Compact | `/compact` runs as a slash command over ACP (1.5.15) | `/compact [message]` | `compaction_config` | Typed `/compact` reaches agy; no meter control (no completion event to wait on) |
 | Rewind | None | Chat-only `/rewind` | None | Files only: DAEX restores the files; agy keeps the conversation |
@@ -506,9 +517,9 @@ merges over the user's own `settings.json` (their `toolPermission` stays); and
 it holds on a resumed conversation that was in Auto. Model and effort →
 `--model <id>` (the model option's id, `gemini-3.8-flash`) and `--effort`,
 which is sent only when the model's row lists that level: agy drops a model
-given an effort it does not take (any effort on Claude or GPT-OSS, `xhigh` on
-Flash) and runs the account's default instead (1.5.6 and 1.5.19). With no row
-for the model yet, the effort goes as chosen. Every start logs "failed to apply
+given an effort it does not take (any effort on an Orchestrator, `xhigh` on
+Gemini 4 Carbon) and runs the account's default instead (1.5.6 and 1.5.19). With
+no row for the model yet, the effort goes as chosen. Every start logs "failed to apply
 model override: … not recognized" for any id, full ids included: agy tries
 before its model list has loaded, then applies the model (the status line and
 the later "Propagating selected model override" line show it); the line is

@@ -1478,15 +1478,18 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
   // Offline and DAEX Cloud fallback rows; live ACP discovery replaces them
   // once `agy acp` has reported the account's catalog. Only models whose
   // effort ladder is verified carry `reasoningTiers`: `agy` drops a model
-  // given an effort it does not accept.
+  // given an effort it does not accept. Verified on 1.5.27 from the entry
+  // call's own catalog (`models.availableModels`): Neon and Hydrogen take
+  // low/medium/high/xhigh, Carbon and Claude Opus/Sonnet 5.5 stop at high,
+  // and the Orchestrators take none.
   antigravityRow("gemini-4-neon", "antigravity-gemini-4-neon", "Gemini 4 Neon", ["low", "medium", "high", "xhigh"]),
-  antigravityRow("gemini-4-carbon", "antigravity-gemini-4-carbon", "Gemini 4 Carbon"),
-  antigravityRow("gemini-4-hydrogen", "antigravity-gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+  antigravityRow("gemini-4-carbon", "antigravity-gemini-4-carbon", "Gemini 4 Carbon", ["low", "medium", "high"]),
+  antigravityRow("gemini-4-hydrogen", "antigravity-gemini-4-hydrogen", "Gemini 4 Hydrogen", ["low", "medium", "high", "xhigh"]),
   antigravityRow("gemini-pro-orchestrator-neon", "antigravity-orchestrator-neon", "Orchestrator (Neon)"),
   antigravityRow("gemini-pro-orchestrator", "antigravity-orchestrator-carbon", "Orchestrator (Carbon)"),
   antigravityRow("gemini-pro-orchestrator-argon", "antigravity-orchestrator-argon", "Orchestrator (Argon)"),
-  antigravityRow("claude-opus-5-5", "antigravity-claude-opus-5-5", "Claude Opus 5.5"),
-  antigravityRow("claude-sonnet-5-5", "antigravity-claude-sonnet-5-5", "Claude Sonnet 5.5"),
+  antigravityRow("claude-opus-5-5", "antigravity-claude-opus-5-5", "Claude Opus 5.5", ["low", "medium", "high"]),
+  antigravityRow("claude-sonnet-5-5", "antigravity-claude-sonnet-5-5", "Claude Sonnet 5.5", ["low", "medium", "high"]),
 
   // ---- Cursor SDK models: discovered at runtime via @cursor/sdk (see cursorModelsDiscovery + getResolvedAvailableModels) ----
 
