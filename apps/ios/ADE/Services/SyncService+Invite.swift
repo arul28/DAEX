@@ -81,10 +81,11 @@ extension SyncService {
   /// for the next launch only when the server gave no answer.
   func redeemPendingInviteAfterSignIn() async {
     guard let code = pendingInviteCode, AccountService.shared.isSignedIn else { return }
+    let signedInAs = AccountService.shared.identity?.userId
     // No answer, or too many tries this minute: keep the code for the next launch.
     guard let outcome = await redeemCloudInviteWithAccount(code), outcome.reason != "rate_limited" else { return }
-    // Signed out meanwhile, or another invite held since: that one is kept, and this answer is not shown.
-    guard AccountService.shared.isSignedIn, pendingInviteCode == code else { return }
+    // Signed out or another account meanwhile, or another invite held since: that one is kept, and this answer is not shown.
+    guard AccountService.shared.isSignedIn, AccountService.shared.identity?.userId == signedInAs, pendingInviteCode == code else { return }
     pendingInviteCode = nil
     ProductAnalytics.shared.captureInvite(.codeEntered, outcome: outcome.ok ? "accepted_at_sign_in" : "refused_at_sign_in_\(outcome.reason ?? "unavailable")")
     signInInviteOutcome = outcome

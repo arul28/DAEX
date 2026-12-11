@@ -24,6 +24,8 @@ export function PendingInviteRedeemer() {
   const tried = useRef<string | null>(null);
 
   useEffect(() => {
+    // Nothing held: the same code held again later is tried again.
+    if (!code) tried.current = null;
     if (!code || !account || tried.current === code) return;
     const referral = cloudReferralOf(account);
     if (!referral) return;
@@ -46,13 +48,14 @@ export function PendingInviteRedeemer() {
         const outcome = await redeem(code);
         // Desktop answers a failure to reach the server instead of throwing; too many tries this minute passes too.
         if (!outcome.ok && (outcome.reason === "unavailable" || outcome.reason === "rate_limited")) return keepForLater(outcome.reason);
+        // The account's invite state changed either way.
+        if (outcome.ok) refreshCloudAccount();
         // Signed out meanwhile and another invite held since: that one stays, and this answer isn't shown.
         if (pendingInviteCode() !== code) return;
         clearPendingInvite();
         if (outcome.ok) {
           captureInviteAnalytics({ action: "invite_code_entered", outcome: "accepted_at_sign_in" });
           showInviteAddedToast({ rewarded: outcome.rewarded, referral: outcome.referral, rewardMilli: outcome.referral?.rewardMilli ?? referral.rewardMilli, noun, scale });
-          refreshCloudAccount();
         } else {
           captureInviteAnalytics({ action: "invite_code_entered", outcome: `refused_at_sign_in_${outcome.reason}` });
           showToast({ tone: "info", title: "Your invite wasn't added", message: outcome.message });

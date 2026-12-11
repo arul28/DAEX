@@ -45,7 +45,8 @@ function current(): string | null {
 
 function write(code: string | null): void {
   // Storage is written every time (another tab may have held a code this one
-  // never saw); listeners hear only a change.
+  // never saw); listeners hear only a change. Other tabs don't follow it live:
+  // a tab still signed in to another account must never enter it.
   const changed = current() !== code;
   cached = code;
   try {
@@ -55,15 +56,6 @@ function write(code: string | null): void {
     // Storage off: the code is held for this session only.
   }
   if (changed) for (const listener of listeners) listener();
-}
-
-// Another tab held or cleared a code: this one follows.
-if (typeof window !== "undefined") {
-  window.addEventListener("storage", (event) => {
-    if (event.key !== STORAGE_KEY && event.key !== null) return;
-    cached = read();
-    for (const listener of listeners) listener();
-  });
 }
 
 /** The held invite code, or null. */

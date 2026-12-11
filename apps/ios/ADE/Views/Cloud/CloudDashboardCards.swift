@@ -1319,7 +1319,8 @@ struct CloudInviteCodeBox: View {
 
   /// Moves an opened invite link's code into the box; Add invite enters it.
   private func takeOpenedInvite() {
-    guard !busy, let opened = syncService.openedInviteCode else { return }
+    // After an added invite, a second one waits for a later visit, which says why it can't be added.
+    guard !busy, accepted == nil, let opened = syncService.openedInviteCode else { return }
     code = opened
     syncService.openedInviteCode = nil
   }
