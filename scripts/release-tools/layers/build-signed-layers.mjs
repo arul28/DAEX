@@ -352,7 +352,11 @@ export async function buildSignedLayers({
   try {
     previous = await loadPreviousReleases({ repo, fromGithub: previousFromGithub, dir: previousDir, currentTag: tag, keys });
   } catch (error) {
-    console.warn(`[layers] Earlier layer releases are unavailable (${error instanceof Error ? error.message : error}); no patches.`);
+    const reason = error instanceof Error ? error.message : String(error);
+    // A real release must prove its seq is above every published one; without
+    // the history it cannot, so it stops instead of publishing blind.
+    if (requireSigning && !PREVIEW_TAG.test(tag)) throw new Error(`Earlier layer releases are unavailable: ${reason}`);
+    console.warn(`[layers] Earlier layer releases are unavailable (${reason}); no patches and no seq check.`);
   }
   const newestSeq = previous[0]?.release.seq ?? 0;
   if (seq <= newestSeq) {

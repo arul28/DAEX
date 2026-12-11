@@ -17,6 +17,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isDirectExecution } from "../../beta/beta-lib.mjs";
 import { brainPackagedPath, LAYER_RELEASE_FILE, LAYER_RELEASE_SIGNATURE_FILE } from "./build-signed-layers.mjs";
+import { SHELL_COMPAT_MATCH_FIELDS } from "./shell-compat.mjs";
 import {
   openAsar,
   publicKeyForKeyId,
@@ -127,7 +128,7 @@ export function verifyLayerAssets(dir, { allowUnsigned = false, root = repoRoot 
 
 /** Problems with the packaged app at `resourcesDir` against the verified layers. */
 export function verifyPackagedLayers(dir, resourcesDir, { root = repoRoot } = {}) {
-  const { problems, layers } = verifyLayerAssets(dir, { allowUnsigned: true, root });
+  const { problems, layers, release } = verifyLayerAssets(dir, { allowUnsigned: true, root });
   const asarPath = path.join(resourcesDir, "app.asar");
   if (!fs.existsSync(asarPath)) return [...problems, `${asarPath} is missing`];
   const asar = openAsar(asarPath);
@@ -144,11 +145,20 @@ export function verifyPackagedLayers(dir, resourcesDir, { root = repoRoot } = {}
     else if (!fs.readFileSync(packagedPath).equals(bytes)) problems.push(`Resources/${brainPackagedPath(relPath)} differs from the brain layer`);
     checked += 1;
   }
+  // The shell's own stamp must describe the shell the signed release names.
   const stamped = asar.readFile("dist/shell-compat.json");
-  const compatFile = path.join(dir, "shell-compat.json");
-  if (!stamped) problems.push("app.asar has no dist/shell-compat.json");
-  else if (fs.existsSync(compatFile) && !stamped.equals(fs.readFileSync(compatFile))) {
-    problems.push("app.asar dist/shell-compat.json differs from the release's shell-compat.json");
+  if (!stamped) {
+    problems.push("app.asar has no dist/shell-compat.json");
+  } else {
+    const shell = JSON.parse(stamped.toString("utf8"));
+    if (release && shell.shellVersion !== release.version) {
+      problems.push(`app.asar dist/shell-compat.json is for ${shell.shellVersion}, the layers for ${release.version}`);
+    }
+    for (const field of SHELL_COMPAT_MATCH_FIELDS) {
+      if (release && JSON.stringify(shell[field]) !== JSON.stringify(release.shellCompat?.[field])) {
+        problems.push(`app.asar dist/shell-compat.json ${field} differs from layer-release.json`);
+      }
+    }
   }
   if (checked === 0) problems.push("no layer file was compared");
   return problems;

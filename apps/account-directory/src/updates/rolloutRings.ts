@@ -373,7 +373,7 @@ export async function pinRingReleaseBatch(
     summaries.push(built.summary);
   }
   await db.batch(statements);
-  return summaries;
+  return withStoredAutoMarks(db, summaries);
 }
 
 export async function unpinRingRelease(
@@ -492,7 +492,7 @@ export async function promoteRing(
     promoted.push(built.summary);
   }
   await db.batch(statements);
-  return { ok: true, promoted, targetVersion: firstSelected.target_version };
+  return { ok: true, promoted: await withStoredAutoMarks(db, promoted), targetVersion: firstSelected.target_version };
 }
 
 export async function listUpdateRings(
@@ -670,17 +670,31 @@ export async function setRingLayerOffer(
   const selected = args.onlyIfAuto ? rows.filter((row) => row.auto_layer_offer === 1) : rows;
   if (selected.length === 0) return { changed: [] };
   const offerJson = offer ? JSON.stringify(offer) : null;
-  await db.batch(selected.map((row) => {
-    const auto = args.auto === undefined ? (row.auto_layer_offer === 1 ? 1 : 0) : (args.auto ? 1 : 0);
-    return db.prepare(`
-      update update_rings
-         set layer_offer_json = ?, auto_layer_offer = ?
-       where app_id = ? and track = ? and ring_name = ? and platform = ?
-    `).bind(offerJson, auto, appId, track, ringName, row.platform);
-  }));
+  // The auto condition and the kept mark live in the UPDATE itself: an owner
+  // who clears the mark between the read above and this write wins.
+  const auto = args.auto === undefined ? null : (args.auto ? 1 : 0);
+  const results = await db.batch(selected.map((row) => db.prepare(`
+    update update_rings
+       set layer_offer_json = ?, auto_layer_offer = coalesce(?, auto_layer_offer)
+     where app_id = ? and track = ? and ring_name = ? and platform = ?${args.onlyIfAuto ? " and auto_layer_offer = 1" : ""}
+  `).bind(offerJson, auto, appId, track, ringName, row.platform)));
   return {
-    changed: selected.map((row) => ({ appId, track, ringName, platform: row.platform, version: offer?.version ?? null })),
+    changed: selected
+      .filter((_row, index) => (results[index]?.meta?.changes ?? 0) > 0)
+      .map((row) => ({ appId, track, ringName, platform: row.platform, version: offer?.version ?? null })),
   };
+}
+
+/** Fills `autoLayerOffer` from the stored marks: an upsert keeps an existing pin's mark. */
+async function withStoredAutoMarks(db: D1Database, summaries: RingSummary[]): Promise<RingSummary[]> {
+  const [first] = summaries;
+  if (!first) return summaries;
+  const rows = (await db.prepare(`
+    select platform, auto_layer_offer from update_rings
+     where app_id = ? and track = ? and ring_name = ?
+  `).bind(first.appId, first.track, first.ringName).all<{ platform: string; auto_layer_offer: number | null }>()).results ?? [];
+  const marks = new Map(rows.map((row) => [row.platform, row.auto_layer_offer === 1]));
+  return summaries.map((summary) => ({ ...summary, autoLayerOffer: marks.get(summary.platform) ?? false }));
 }
 
 export type NeutralPlatformStrategy = "wildcard_only" | "lowest_version";

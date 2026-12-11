@@ -578,6 +578,12 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     });
     expect(((await notAuto.json()) as { changed: unknown[] }).changed).toHaveLength(0);
 
+    // A re-pin clears the offer but keeps, and reports, the pin's auto mark.
+    await h.admin("POST", "/updates/admin/set-layer-offer", { track: "beta", ringName: "founder", platform: "darwin", auto: true, layerOffer: offer("1.2.145-beta.3", 1002145003) });
+    const repinned = (await (await shellPin("founder")).json()) as { pinned: Array<{ hasLayerOffer: boolean; autoLayerOffer: boolean }> };
+    expect(repinned.pinned[0]).toMatchObject({ hasLayerOffer: false, autoLayerOffer: true });
+    expect((await managed(FOUNDER)).layerOffer).toBeNull();
+
     // A promotion never carries a layer offer to the next ring.
     await h.admin("POST", "/updates/admin/set-layer-offer", {
       track: "beta", ringName: "founder", platform: "darwin", layerOffer: offer("1.2.145-beta.3", 1002145003),
