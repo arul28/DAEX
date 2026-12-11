@@ -318,7 +318,13 @@ Beta is an update track of the normal install, not a separate app: same
     `http:`) is fetched, with no credentials. `410` for the running version or
     `layerId` (or a policy `revokedVersions` entry for the running version)
     quarantines every stored layer with that id or signed version, once: a
-    repeated `410` never walks down `previousGood`. `503` +
+    repeated `410` never walks down `previousGood`. When Desktop itself is
+    running the revoked layer, `autoUpdateService` immediately invokes
+    `fastLayer.revertRunningLayer` on that first check to restart the Brain
+    (when under launchd) and relaunch Desktop onto the previous good layer or
+    built-in shell (with `reportCleanQuit` so the crash referee never counts a
+    strike, and foregrounding when user-initiated or a window was visible).
+    `503` +
     `x-daex-update-halted` does the same only when the body names a layer or
     version. `404` means "no layer offer". Gates that only mean "not for this
     machine now" (`not_newer`, skipped, quarantined, revoked, below the floor)
@@ -349,7 +355,14 @@ Beta is an update track of the normal install, not a separate app: same
     `desktop_and_brain` persists drafts, the update workspace (windows + SSH
     tabs) and `pendingInstallUpdate` (`automatic: true` from True Idle),
     activates Brain then Desktop, restarts the Brain with `launchctl kickstart
-    -k`, and relaunches (`app.relaunch(); app.exit(0)`), about 2–3 s. A
+    -k`, and relaunches (`app.relaunch({ args })`; `app.exit(0)`), about 2–3 s;
+    user-initiated applies pass `--daex-relaunch-foreground` so the relaunched
+    window foregrounds cleanly (`app.dock?.show()`, `app.focus({ steal: true })`
+    on macOS; `app.focus()` cross-platform), while `automatic: true` idle
+    applies stay polite in the background. On boot, `runUpdateTransaction`
+    verifies `effectiveAppVersion(app.getVersion())` against `expectedVersion`
+    so a healthy layered boot passes the `swap` step without a false failure
+    banner. A
     `brain_only` layer restarts only the Brain. Install on Quit activates the
     layers and lets the plain quit finish. A failed apply restores the pending
     record and uses the full update for the rest of the launch.
@@ -364,7 +377,10 @@ Beta is an update track of the normal install, not a separate app: same
     (renderer-only), "Apply update (~3 s)", or a dimmed reason ("Waits for 2
     running chats · terminals restart" with a secondary "Apply anyway", "Save N
     files first", "Waits for dictation"). Unsaved editors and dictation block
-    every fast apply. The top banner never shows for a fast layer.
+    every fast apply. The top banner never shows for a fast layer. Settings ›
+    General's hero card button uses the same `fastLayerPillState` copy and
+    actions (`Reload to update`, `Apply update (~3 s)`, or the waiting state +
+    `Apply anyway`) as the top-bar pill.
     Settings › General shows one status line when a layer runs, for example
     `1.2.145-beta.1 · fast update · 3h ago`. No new setting.
   - **Telemetry**: Sentry release and heartbeat `runningVersion` use the

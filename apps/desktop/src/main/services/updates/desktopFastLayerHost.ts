@@ -49,8 +49,12 @@ export function createDesktopFastLayerHost(deps: {
   clearBrainUpdateStop: () => void;
   /** Reloads every app window ignoring the HTTP cache. */
   reloadWindows: () => void;
+  /** True when at least one non-minimized DAEX window is currently visible. */
+  hasVisibleWindow?: () => boolean;
+  /** Marks `restoreUpdateWorkspaceOnLaunch` so a revocation relaunch reopens all saved windows. */
+  markRestoreWorkspaceOnLaunch?: () => void;
   /** `reportCleanQuit` + `app.relaunch()` + `app.exit(0)`. */
-  relaunchApp: () => void;
+  relaunchApp: (options?: { foreground?: boolean }) => void;
   /** `launchctl kickstart -k` on the Brain service (< 1 s restart, no ThrottleInterval). */
   kickstartBrain: () => Promise<{ ok: boolean; error: string | null }>;
 }): FastLayerHost {
@@ -113,6 +117,7 @@ export function createDesktopFastLayerHost(deps: {
         auth: ctx.auth,
         track: ctx.track,
         effectiveVersion,
+        desktopEffectiveVersion: desktopVersion,
         shellVersion: deps.shellVersion,
         activeLayerIds: {
           // The renderer layer swapped in place is what the windows run now.
@@ -198,10 +203,39 @@ export function createDesktopFastLayerHost(deps: {
         }
       }
       if (staged.kind === "desktop_and_brain") {
-        deps.logger.info("autoUpdate.fast_layer_relaunch", { version: staged.version });
-        deps.relaunchApp();
+        const foreground = !automatic;
+        deps.logger.info("autoUpdate.fast_layer_relaunch", { version: staged.version, foreground });
+        deps.relaunchApp({ foreground });
       }
       return { ok: true };
+    },
+    revertRunningLayer: async ({ components, reason, userInitiated }) => {
+      const hasBrain = components.includes("brain");
+      const hasDesktop = components.includes("desktop");
+      const runningDesktopLayer = Boolean(appliedInPlace || (deps.bootHandle && !deps.bootHandle.isBuiltin));
+      const shouldRelaunchDesktop = hasDesktop && runningDesktopLayer;
+      if (shouldRelaunchDesktop) {
+        try {
+          await deps.prepareRelaunch({ resumeChats: false, automatic: !userInitiated });
+          deps.markRestoreWorkspaceOnLaunch?.();
+        } catch (error) {
+          deps.logger.warn("autoUpdate.fast_layer_revert_prepare_failed", {
+            reason,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      if ((hasBrain || shouldRelaunchDesktop) && deps.brainIsLaunchdService) {
+        const restarted = await restartBrain();
+        if (!restarted.ok) {
+          captureLayerFailure("layer_apply_failed", "desktop", restarted.reason ?? "brain_restart_failed");
+        }
+      }
+      if (shouldRelaunchDesktop) {
+        const foreground = userInitiated || (deps.hasVisibleWindow?.() ?? false);
+        deps.logger.info("autoUpdate.fast_layer_revert_relaunch", { reason, foreground });
+        deps.relaunchApp({ foreground });
+      }
     },
   };
 }

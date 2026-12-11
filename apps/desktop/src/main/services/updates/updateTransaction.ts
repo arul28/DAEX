@@ -62,7 +62,10 @@ export type UpdateTransactionHealthOutcome = UpdateTransactionStepOutcome & {
 };
 
 export type UpdateTransactionDeps = {
-  /** The app version now running after the swap, i.e. `app.getVersion()`. */
+  /**
+   * The effective app version now running after the swap (active verified JS
+   * layer version when layered, otherwise `app.getVersion()`).
+   */
   installedVersion: string | null;
   /**
    * The version the update was supposed to deliver, when it is known. A
