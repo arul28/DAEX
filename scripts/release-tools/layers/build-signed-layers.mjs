@@ -83,8 +83,14 @@ const MEDIA_DIR_PREFIXES = [
 ];
 const PATCH_BETA_BASES = 3;
 const PREVIEW_TAG = /-beta\.0\.preview\.\d+$/;
-/** Fast layers apply on macOS first; the applier refuses any other platform. */
+/**
+ * Kept as `"darwin"` so already-shipped Wave 3 macOS clients (which check
+ * `platform === "darwin"`) keep accepting Wave 4+ layer indexes. Wave 4+
+ * clients read `platforms` (falling back to `[platform]`).
+ */
 export const LAYER_PLATFORM = "darwin";
+/** Platforms that can apply these OS-independent signed JS layers. */
+export const LAYER_PLATFORMS = ["darwin", "win32"];
 export const LAYER_RELEASE_FILE = "layer-release.json";
 export const LAYER_RELEASE_SIGNATURE_FILE = "layer-release.json.sig";
 
@@ -601,6 +607,7 @@ export async function buildSignedLayers({
     schema: 1,
     appId: "daex",
     platform: LAYER_PLATFORM,
+    platforms: [...LAYER_PLATFORMS],
     version,
     tag,
     seq,

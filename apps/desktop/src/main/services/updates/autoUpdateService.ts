@@ -65,6 +65,7 @@ import {
   classifyTrafficCopFeedError,
   fetchTrafficCopPolicy,
   findRevokedReleaseInPolicy,
+  revokedVersionsForPlatform,
   TRAFFIC_COP_APP_ID,
   trafficCopPlatformSlug,
   type TrafficCopAuthContext,
@@ -88,6 +89,7 @@ import { updateBlockCause } from "../../../shared/updateBlock";
 import { RUNTIME_SERVICE_INSTALL_LOCK_WAIT_MS } from "../../../../../ade-cli/src/serviceManager/runtimeServiceBudgets";
 import { BRAND } from "../../../shared/brand";
 import { snapshotKindForLayer, type FastLayerCheckOutcome } from "./fastLayerUpdate";
+import type { LayerComponent } from "../shared/layers/types";
 import {
   restoreFastLayerPendingInstall,
   writeFastLayerPendingInstall,
@@ -576,6 +578,17 @@ export type FastLayerHost = {
    * layer relaunches the app (this call then does not return in practice).
    */
   apply: (args: { staged: StagedLayerRelease; automatic: boolean; onQuit?: boolean }) => Promise<{ ok: boolean; reason?: string }>;
+  /**
+   * Completes a remote revocation/halt rollback after `checkAndStage` has
+   * quarantined the revoked layer(s): restarts Brain (if reverted) and
+   * relaunches Desktop onto the previous good layer / built-in shell (if
+   * Desktop is currently running a reverted layer).
+   */
+  revertRunningLayer?: (args: {
+    components: readonly LayerComponent[];
+    reason: "revoked" | "halted";
+    userInitiated: boolean;
+  }) => Promise<void>;
   /** The fast layer running now (Settings status line); null on the built-in bundle. */
   activeLayer?: () => { version: string; appliedAt: number | null } | null;
   /** Countdown before a True Idle fast-layer apply (default 5 s). */
@@ -2352,10 +2365,11 @@ export function createAutoUpdateService({
     if (isReadyCheck && isFastLayerUpdateKind(snapshot.updateKind)) {
       // A staged fast layer has no updater archive: re-ask Traffic Cop so a
       // revoked or superseded layer is dropped, and only then the full feed.
+      let fastLayerHandled = false;
       checkPromise = (async () => {
         const policyOutcome = await refreshTrafficCopPolicyInternal();
         if (policyOutcome.halted) return;
-        if (await tryFastLayerUpdate(policyOutcome.auth)) return;
+        fastLayerHandled = await tryFastLayerUpdate(policyOutcome.auth, userInitiated);
       })().catch((error: unknown) => {
         logger.warn("autoUpdate.fast_layer_ready_check_failed", {
           error: scrubFreeTextThenCut(formatErrorMessage(error), 300),
@@ -2364,7 +2378,7 @@ export function createAutoUpdateService({
         checkPromise = null;
       });
       await checkPromise;
-      if (snapshot.status === "ready") return;
+      if (fastLayerHandled || snapshot.status === "ready") return;
       // The layer was dropped: an ordinary full check, without asking Traffic Cop again.
       skipFastLayerOnce = true;
       return await runUpdateCheck(userInitiated);
@@ -2408,7 +2422,7 @@ export function createAutoUpdateService({
       // A compatible signed fast layer replaces the full download entirely.
       const askFastLayer = !isReadyCheck && !skipFastLayerOnce;
       skipFastLayerOnce = false;
-      if (askFastLayer && await tryFastLayerUpdate(trafficCopAuth)) return;
+      if (askFastLayer && await tryFastLayerUpdate(trafficCopAuth, userInitiated)) return;
       trackFeed.configure();
       const result = await checkFeedWithTrafficCopAndNetRecovery(userInitiated, trafficCopAuth);
       // The feed answered, so the updater's session works again and anything
@@ -3403,7 +3417,7 @@ export function createAutoUpdateService({
    * is ready (the full `electron-updater` download is skipped); false sends the
    * caller down the untouched full update path.
    */
-  async function tryFastLayerUpdate(auth: TrafficCopAuthContext | null): Promise<boolean> {
+  async function tryFastLayerUpdate(auth: TrafficCopAuthContext | null, userInitiated: boolean): Promise<boolean> {
     if (!fastLayer || fastLayerDisabledReason || manualInstallOnly) return false;
     // A halt blocks installs (`applyStagedFastLayer`, `canAutoApply`), never the
     // check: a fresh answer is what clears it.
@@ -3415,10 +3429,7 @@ export function createAutoUpdateService({
       outcome = await fastLayer.checkAndStage({
         auth,
         track: trackFeed.state().selected,
-        // Fast layers are macOS-only: a revocation for another platform does not apply.
-        revokedVersions: revokedReleases
-          .filter((entry) => entry.platform === "*" || entry.platform === "darwin")
-          .map((entry) => entry.version),
+        revokedVersions: revokedVersionsForPlatform(revokedReleases, trafficCopPlatform),
         skippedVersions: readSkippedVersions?.() ?? [],
         onProgress: ({ transferredBytes, totalBytes }) => {
           if (snapshot.status === "ready") return;
@@ -3486,6 +3497,42 @@ export function createAutoUpdateService({
         reason: outcome.reason,
         components: outcome.components,
       });
+      stagedFastLayer = null;
+      patchSnapshot({
+        status: "idle",
+        version: null,
+        updateKind: undefined,
+        downloadBytes: null,
+        progressPercent: null,
+        transferredBytes: null,
+        totalBytes: null,
+        lastCheckedAt: nowMs(),
+        checkFailure: null,
+      });
+      if (fastLayer.revertRunningLayer) {
+        if (!userInitiated && outcome.components.includes("desktop")) {
+          const critical = await findBlockingCriticalSafety();
+          if (critical) {
+            logger.warn("autoUpdate.fast_layer_revert_deferred", {
+              reason: outcome.reason,
+              outcome: critical,
+            });
+            return true;
+          }
+        }
+        try {
+          await fastLayer.revertRunningLayer({
+            components: outcome.components,
+            reason: outcome.reason,
+            userInitiated,
+          });
+        } catch (error) {
+          logger.warn("autoUpdate.fast_layer_revert_failed", {
+            error: scrubFreeTextThenCut(formatErrorMessage(error), 300),
+          });
+        }
+      }
+      return true;
     }
     // No layer this time: forget a staged one and leave the full path a clean slate.
     if (layerWasReady || stagedFastLayer || snapshot.status === "downloading") {

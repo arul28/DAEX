@@ -3,6 +3,7 @@ import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import {
   fetchTrafficCopLayerOffer,
   normalizeTrafficCopBaseUrl,
+  trafficCopPlatformSlug,
   type TrafficCopAuthContext,
 } from "../../../shared/trafficCopClient";
 import type { AutoUpdateKind } from "../../../shared/types";
@@ -10,10 +11,12 @@ import type { ProductAnalyticsCapture } from "../../../shared/types/productAnaly
 import type { UpdateTrack } from "../../../shared/updateTrack";
 import {
   activateStagedLayerRelease,
+  isFastLayerSupportedPlatform,
   parseLayerOffer,
   quarantineRevokedLayers,
   stageLayerOffer,
   type LayerApplierEvent,
+  type LayerApplierStage,
   type LayerFetch,
   type LayerUpdateKind,
   type StagedLayerRelease,
@@ -55,6 +58,12 @@ export type FastLayerCheckDeps = {
   auth: TrafficCopAuthContext | null;
   track: UpdateTrack;
   effectiveVersion: string;
+  /**
+   * Running Desktop process's own version when distinct from `effectiveVersion`
+   * (e.g. when a newer `brain_only` layer raised `effectiveVersion`). Used to
+   * decide whether Desktop itself is executing a revoked version.
+   */
+  desktopEffectiveVersion?: string;
   shellVersion: string;
   /** Active layer ids (null = built-in), sent so the server can answer 410 for a revoked layer. */
   activeLayerIds: { desktop: string | null; brain: string | null };
@@ -84,7 +93,7 @@ const EXPECTED_GATE_REASONS = new Set(["not_newer", "skipped_version", "quaranti
 /** Closed `layer_fallback_to_full` outcomes. */
 export type LayerFallbackOutcome = "gate_rejected" | "download_failed" | "verify_failed" | "stage_failed" | "apply_failed";
 
-function fallbackOutcomeForStage(stage: string): LayerFallbackOutcome {
+function fallbackOutcomeForStage(stage: LayerApplierStage): LayerFallbackOutcome {
   if (stage === "gate" || stage === "offer") return "gate_rejected";
   if (stage === "download") return "download_failed";
   if (stage === "release" || stage === "verify") return "verify_failed";
@@ -114,17 +123,26 @@ export function captureLayerAnalytics(
 
 /** Scrubbed Sentry capture with a stable fingerprint per fast-layer failure path. */
 export function captureLayerFailure(
-  step: "layer_offer_rejected" | "layer_download_failed" | "layer_patch_fallback" | "layer_verify_failed" | "layer_apply_failed" | "layer_revoked_revert",
+  step: "layer_offer_rejected" | "layer_download_failed" | "layer_patch_fallback" | "layer_verify_failed" | "layer_stage_failed" | "layer_apply_failed" | "layer_revoked_revert",
   surface: FastLayerSurface,
   reason: string,
   extra: Record<string, unknown> = {},
+  platform: NodeJS.Platform = process.platform,
 ): void {
   const tagReason = safeReason(reason);
-  const level: "warning" | "error" = step === "layer_verify_failed" || step === "layer_apply_failed" ? "error" : "warning";
+  const level: "warning" | "error" = step === "layer_verify_failed" || step === "layer_stage_failed" || step === "layer_apply_failed"
+    ? "error"
+    : "warning";
   captureError(new Error(`Fast layer ${step} (${tagReason})`), {
     handled: true,
     level,
-    tags: { area: "auto_update", surface: surface === "desktop" ? "fast_layer_desktop" : "fast_layer_brain", step, reason: tagReason },
+    tags: {
+      area: "auto_update",
+      surface: surface === "desktop" ? "fast_layer_desktop" : "fast_layer_brain",
+      platform,
+      step,
+      reason: tagReason,
+    },
     fingerprint: ["auto_update", step, tagReason],
     extra: Object.fromEntries(
       Object.entries(extra).map(([key, value]) => [key, typeof value === "string" ? scrubFreeTextThenCut(value, 200) : value]),
@@ -132,9 +150,10 @@ export function captureLayerFailure(
   });
 }
 
-function stepForStage(stage: string): "layer_offer_rejected" | "layer_download_failed" | "layer_verify_failed" {
+function stepForStage(stage: LayerApplierStage): "layer_offer_rejected" | "layer_download_failed" | "layer_verify_failed" | "layer_stage_failed" {
   if (stage === "gate" || stage === "offer") return "layer_offer_rejected";
   if (stage === "download") return "layer_download_failed";
+  if (stage === "stage") return "layer_stage_failed";
   return "layer_verify_failed";
 }
 
@@ -144,7 +163,7 @@ function stepForStage(stage: string): "layer_offer_rejected" | "layer_download_f
  * caller continues with the untouched full update path.
  */
 export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<FastLayerCheckOutcome> {
-  if (deps.platform !== "darwin") return { kind: "unavailable", reason: "platform_unsupported" };
+  if (!isFastLayerSupportedPlatform(deps.platform)) return { kind: "unavailable", reason: "platform_unsupported" };
   if (!deps.layerRuntime.builtinShellCompat || !deps.layerRuntime.keySet) {
     return { kind: "unavailable", reason: "shell_compat_missing" };
   }
@@ -166,7 +185,7 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
       currentVersion: deps.effectiveVersion,
       shellVersion: deps.shellVersion,
       layerId: deps.activeLayerIds.desktop ?? deps.activeLayerIds.brain,
-      platform: "darwin",
+      platform: trafficCopPlatformSlug(deps.platform),
     });
   } catch (error) {
     // The manifest endpoint is optional: an outage only means "no layer now".
@@ -191,7 +210,7 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
   const offer = parseLayerOffer(answer.layerOffer);
   if (!offer) {
     if (answer.layerOffer != null) {
-      captureLayerFailure("layer_offer_rejected", deps.surface, "malformed_offer");
+      captureLayerFailure("layer_offer_rejected", deps.surface, "malformed_offer", {}, deps.platform);
       captureLayerAnalytics(deps.captureAnalytics, deps.surface, "layer_fallback_to_full", "gate_rejected");
       return { kind: "fallback", stage: "offer", reason: "malformed_offer" };
     }
@@ -201,7 +220,7 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
   const onApplierEvent = (event: LayerApplierEvent): void => {
     if (event.kind === "patch_fallback") {
       deps.logger?.info("fastLayer.patch_fallback", { component: event.component, reason: event.reason });
-      captureLayerFailure("layer_patch_fallback", deps.surface, event.reason, { component: event.component });
+      captureLayerFailure("layer_patch_fallback", deps.surface, event.reason, { component: event.component }, deps.platform);
     } else if (event.kind === "cache_write_failed") {
       deps.logger?.warn("fastLayer.cache_write_failed", { what: event.what });
     }
@@ -227,8 +246,8 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
   }
   if (!result.ok) {
     const outcome = fallbackOutcomeForStage(result.stage);
-    deps.logger?.warn("fastLayer.fallback_to_full", { stage: result.stage, reason: result.reason, kind: offer.kind });
-    captureLayerFailure(stepForStage(result.stage), deps.surface, result.reason, { stage: result.stage, kind: offer.kind });
+    deps.logger?.warn("fastLayer.fallback_to_full", { stage: result.stage, reason: result.reason, kind: offer.kind, platform: deps.platform });
+    captureLayerFailure(stepForStage(result.stage), deps.surface, result.reason, { stage: result.stage, kind: offer.kind }, deps.platform);
     captureLayerAnalytics(deps.captureAnalytics, deps.surface, "layer_fallback_to_full", outcome);
     return { kind: "fallback", stage: result.stage, reason: result.reason };
   }
@@ -245,8 +264,11 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
 
 /**
  * Quarantines the layers a remote revocation names (by id or version). Null
- * when none matched — already quarantined on an earlier check, or the machine
- * runs the built-in — so repeated `410` answers report nothing new.
+ * when none matched — already quarantined on an earlier check and not running
+ * in this process, or the machine runs the built-in — so repeated `410`
+ * answers report nothing new. If Desktop is still executing the revoked layer
+ * in memory (e.g. Brain already quarantined it on disk), still returns
+ * `running_layer_reverted` for `["desktop"]` so Desktop relaunches off it.
  */
 function revertRevokedLayers(
   deps: FastLayerCheckDeps,
@@ -259,21 +281,39 @@ function revertRevokedLayers(
     revoked,
     reason: reason === "revoked" ? "remote_revoked" : "remote_halted",
   });
-  if (reverted.length === 0) return null;
-  const components = [...new Set(reverted.map((entry) => entry.component))];
+  const desktopVersion = deps.desktopEffectiveVersion ?? deps.effectiveVersion;
+  const runningDesktopMatches = Boolean(
+    deps.surface === "desktop"
+    && deps.activeLayerIds.desktop
+    && (
+      (revoked.layerId && revoked.layerId === deps.activeLayerIds.desktop)
+      || (revoked.version && compareLayerSemver(revoked.version, desktopVersion) === 0)
+    ),
+  );
+  if (reverted.length === 0 && !runningDesktopMatches) return null;
+  const components: LayerComponent[] = [
+    ...new Set([
+      ...reverted.map((entry) => entry.component),
+      ...(runningDesktopMatches ? (["desktop"] as const) : []),
+    ]),
+  ];
   deps.logger?.warn("fastLayer.running_layer_reverted", {
     reason,
     components,
     nextCurrent: reverted.map((entry) => entry.nextCurrent ?? "builtin"),
+    alreadyQuarantinedOnDisk: reverted.length === 0,
   });
-  captureLayerFailure("layer_revoked_revert", deps.surface, reason, { components: components.join(",") });
-  captureLayerAnalytics(deps.captureAnalytics, deps.surface, "layer_reverted", reason);
+  if (reverted.length > 0) {
+    captureLayerFailure("layer_revoked_revert", deps.surface, reason, { components: components.join(",") }, deps.platform);
+    captureLayerAnalytics(deps.captureAnalytics, deps.surface, "layer_reverted", reason);
+  }
   return { kind: "running_layer_reverted", reason, components };
 }
 
 /** Activates a staged release (Brain before Desktop); reports failures to Sentry and PostHog. */
 export function activateStagedFastLayer(args: {
   surface: FastLayerSurface;
+  platform?: NodeJS.Platform;
   staged: Pick<StagedLayerRelease, "kind" | "desktopLayerId" | "brainLayerId">;
   layersRootDir: string;
   layerRuntime: ResolvedLayerRuntime;
@@ -288,7 +328,13 @@ export function activateStagedFastLayer(args: {
     brainLayerId: args.staged.brainLayerId,
   });
   if (!result.ok) {
-    captureLayerFailure("layer_apply_failed", args.surface, result.reason, { component: result.component, kind: args.staged.kind });
+    captureLayerFailure(
+      "layer_apply_failed",
+      args.surface,
+      result.reason,
+      { component: result.component, kind: args.staged.kind },
+      args.platform ?? process.platform,
+    );
     captureLayerAnalytics(args.captureAnalytics, args.surface, "layer_fallback_to_full", "apply_failed", args.mode);
     return { ok: false, reason: result.reason };
   }

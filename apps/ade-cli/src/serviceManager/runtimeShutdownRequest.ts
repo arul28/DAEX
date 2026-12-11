@@ -32,24 +32,51 @@ export type RuntimeShutdownRequestResult =
 const RUNTIME_INFO_ID = 1;
 const SHUTDOWN_ID = 2;
 
-export async function requestAdeRuntimeShutdown(args: {
-  pid: number;
+export type RuntimeInfoProbeResult =
+  | { ok: true; pid: number; version: string | null; buildHash: string | null }
+  | { ok: false; reason: string };
+
+type JsonRpcMessage = { id?: unknown; result?: unknown; error?: unknown };
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function parsePositivePid(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isInteger(value) && value > 0 ? value : null;
+  }
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+async function runLocalRuntimeRpc<T>(args: {
   socketPath: string;
   timeoutMs?: number;
-  /** Injectable transport so the handshake can be tested without a live brain. */
   connect?: (socketPath: string) => net.Socket;
-}): Promise<RuntimeShutdownRequestResult> {
+  emptyEndpointReason: string;
+  timeoutReason: (timeoutMs: number) => string;
+  onError: (reason: string) => T;
+  onClose: () => T;
+  onConnect: (send: (id: number, method: string) => void) => void;
+  onMessage: (
+    message: JsonRpcMessage,
+    controls: { send: (id: number, method: string) => void; finish: (result: T) => void },
+  ) => void;
+}): Promise<T> {
   const socketPath = args.socketPath?.trim() ?? "";
   if (!socketPath) {
-    return { requested: false, reason: "no runtime endpoint is known for this process" };
+    return args.onError(args.emptyEndpointReason);
   }
   // A `tcp://` endpoint carries an auth token in its URL and is served by a
-  // remote/proxied runtime, not by a brain this machine may terminate.
+  // remote/proxied runtime, not by a local brain on this machine.
   if (socketPath.startsWith("tcp://")) {
-    return { requested: false, reason: `runtime endpoint ${socketPath} is not a local socket` };
-  }
-  if (!Number.isInteger(args.pid) || args.pid <= 0) {
-    return { requested: false, reason: `invalid target pid ${String(args.pid)}` };
+    return args.onError(`runtime endpoint ${socketPath} is not a local socket`);
   }
   const timeoutMs = Math.max(250, Math.floor(args.timeoutMs ?? 2_000));
   const connect = args.connect ?? ((target: string) => net.createConnection({ path: target }));
@@ -58,17 +85,13 @@ export async function requestAdeRuntimeShutdown(args: {
   try {
     socket = connect(socketPath);
   } catch (error) {
-    return {
-      requested: false,
-      reason: error instanceof Error ? error.message : String(error),
-    };
+    return args.onError(error instanceof Error ? error.message : String(error));
   }
 
-  return await new Promise<RuntimeShutdownRequestResult>((resolve) => {
+  return await new Promise<T>((resolve) => {
     let settled = false;
     let buffer = "";
-    let stage: "identifying" | "stopping" = "identifying";
-    const finish = (result: RuntimeShutdownRequestResult): void => {
+    const finish = (result: T): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -78,32 +101,19 @@ export async function requestAdeRuntimeShutdown(args: {
     // Deliberately NOT unref'd: the caller awaits this promise, so a standalone
     // CLI must stay alive until the handshake resolves one way or the other.
     const timer = setTimeout(() => {
-      finish({
-        requested: false,
-        reason: `the runtime endpoint did not answer within ${timeoutMs}ms`,
-      });
+      finish(args.onError(args.timeoutReason(timeoutMs)));
     }, timeoutMs);
     const send = (id: number, method: string): void => {
       socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, method })}\n`, "utf8");
     };
     socket.on("error", (error: Error) => {
-      finish({ requested: false, reason: error.message });
+      finish(args.onError(error.message));
     });
     socket.on("close", () => {
-      // Once the request is out, a close IS the acknowledgement: `finish()` on
-      // the brain's side tears down its listening socket, and that teardown
-      // races the JSON-RPC response back to us. Reading it as a refusal sends
-      // the caller straight to `taskkill /F` and cuts short the very flush this
-      // path exists to allow. Before the request goes out it means the opposite
-      // -- the endpoint hung up without ever being asked.
-      finish(
-        stage === "stopping"
-          ? { requested: true }
-          : { requested: false, reason: "the runtime endpoint closed before it could be asked to stop" },
-      );
+      finish(args.onClose());
     });
     socket.on("connect", () => {
-      send(RUNTIME_INFO_ID, "runtime/info");
+      args.onConnect(send);
     });
     socket.on("data", (chunk: Buffer) => {
       buffer += chunk.toString("utf8");
@@ -113,38 +123,120 @@ export async function requestAdeRuntimeShutdown(args: {
         const line = buffer.slice(0, newline).trim();
         buffer = buffer.slice(newline + 1);
         if (!line) continue;
-        let message: { id?: unknown; result?: unknown; error?: unknown };
+        let parsed: unknown;
         try {
-          message = JSON.parse(line) as typeof message;
+          parsed = JSON.parse(line);
         } catch {
-          // The endpoint also emits notifications; a frame we cannot read is
+          // The endpoint also emits notifications; an unreadable frame is
           // never a reason to abandon the handshake.
           continue;
         }
-        if (message.id === RUNTIME_INFO_ID && stage === "identifying") {
-          const reportedPid = Number((message.result as { pid?: unknown } | null)?.pid);
-          if (!Number.isInteger(reportedPid) || reportedPid !== args.pid) {
-            finish({
-              requested: false,
-              reason: `runtime endpoint ${socketPath} is served by pid ${
-                Number.isInteger(reportedPid) ? reportedPid : "unknown"
-              }, not ${args.pid}`,
-            });
-            return;
-          }
-          stage = "stopping";
-          send(SHUTDOWN_ID, "shutdown");
-          continue;
-        }
-        if (message.id === SHUTDOWN_ID && stage === "stopping") {
-          finish(
-            message.error
-              ? { requested: false, reason: `the runtime refused the shutdown request: ${JSON.stringify(message.error)}` }
-              : { requested: true },
-          );
-          return;
-        }
+        const message = asRecord(parsed) as JsonRpcMessage | null;
+        if (!message) continue;
+        args.onMessage(message, { send, finish });
+        if (settled) return;
       }
     });
+  });
+}
+
+/**
+ * Probes a local ADE brain endpoint with `runtime/info` and returns the live
+ * PID, version, and buildHash (active Brain layerId when running a signed
+ * layer). Used on Windows after a fast-layer Brain swap to verify the
+ * replacement Brain booted cleanly and answers health pings.
+ */
+export async function probeAdeRuntimeInfo(args: {
+  socketPath: string;
+  timeoutMs?: number;
+  connect?: (socketPath: string) => net.Socket;
+}): Promise<RuntimeInfoProbeResult> {
+  return await runLocalRuntimeRpc<RuntimeInfoProbeResult>({
+    socketPath: args.socketPath,
+    timeoutMs: args.timeoutMs,
+    connect: args.connect,
+    emptyEndpointReason: "no runtime endpoint is known",
+    timeoutReason: (timeoutMs) => `runtime/info timed out after ${timeoutMs}ms`,
+    onError: (reason) => ({ ok: false, reason }),
+    onClose: () => ({ ok: false, reason: "runtime endpoint closed before answering runtime/info" }),
+    onConnect: (send) => send(RUNTIME_INFO_ID, "runtime/info"),
+    onMessage: (message, { finish }) => {
+      if (message.id !== RUNTIME_INFO_ID) return;
+      if (message.error) {
+        finish({ ok: false, reason: `runtime/info failed: ${JSON.stringify(message.error)}` });
+        return;
+      }
+      const result = asRecord(message.result);
+      const pid = parsePositivePid(result?.pid);
+      if (pid === null) {
+        finish({ ok: false, reason: "runtime/info did not include a valid pid" });
+        return;
+      }
+      finish({
+        ok: true,
+        pid,
+        version: typeof result?.version === "string" ? result.version : null,
+        buildHash: typeof result?.buildHash === "string" ? result.buildHash : null,
+      });
+    },
+  });
+}
+
+export async function requestAdeRuntimeShutdown(args: {
+  pid: number;
+  socketPath: string;
+  timeoutMs?: number;
+  /** Injectable transport so the handshake can be tested without a live brain. */
+  connect?: (socketPath: string) => net.Socket;
+}): Promise<RuntimeShutdownRequestResult> {
+  if (!Number.isInteger(args.pid) || args.pid <= 0) {
+    return { requested: false, reason: `invalid target pid ${String(args.pid)}` };
+  }
+  const normalizedSocket = args.socketPath?.trim() ?? "";
+  let stage: "identifying" | "stopping" = "identifying";
+  return await runLocalRuntimeRpc<RuntimeShutdownRequestResult>({
+    socketPath: args.socketPath,
+    timeoutMs: args.timeoutMs,
+    connect: args.connect,
+    emptyEndpointReason: "no runtime endpoint is known for this process",
+    timeoutReason: (timeoutMs) => `the runtime endpoint did not answer within ${timeoutMs}ms`,
+    onError: (reason) => ({ requested: false, reason }),
+    onClose: () => (
+      // Once the request is out, a close IS the acknowledgement: `finish()` on
+      // the brain's side tears down its listening socket, and that teardown
+      // races the JSON-RPC response back to us. Reading it as a refusal sends
+      // the caller straight to `taskkill /F` and cuts short the very flush this
+      // path exists to allow. Before the request goes out it means the opposite
+      // -- the endpoint hung up without ever being asked.
+      stage === "stopping"
+        ? { requested: true }
+        : { requested: false, reason: "the runtime endpoint closed before it could be asked to stop" }
+    ),
+    onConnect: (send) => send(RUNTIME_INFO_ID, "runtime/info"),
+    onMessage: (message, { send, finish }) => {
+      if (message.id === RUNTIME_INFO_ID && stage === "identifying") {
+        const result = asRecord(message.result);
+        const reportedPid = parsePositivePid(result?.pid);
+        if (reportedPid === null || reportedPid !== args.pid) {
+          finish({
+            requested: false,
+            reason: `runtime endpoint ${normalizedSocket} is served by pid ${
+              reportedPid ?? "unknown"
+            }, not ${args.pid}`,
+          });
+          return;
+        }
+        stage = "stopping";
+        send(SHUTDOWN_ID, "shutdown");
+        return;
+      }
+      if (message.id === SHUTDOWN_ID && stage === "stopping") {
+        finish(
+          message.error
+            ? { requested: false, reason: `the runtime refused the shutdown request: ${JSON.stringify(message.error)}` }
+            : { requested: true },
+        );
+      }
+    },
   });
 }

@@ -434,11 +434,11 @@ for both Beta and Stable without waiting on GitHub CDN caching.
 | Route | Auth | What it does |
 | --- | --- | --- |
 | `GET/HEAD /updates/feed/:track/:filename` | Optional account bearer | Serves electron-updater YAML (`latest-mac.yml`, `latest.yml`, `latest-linux.yml`, `latest-linux-arm64.yml`) or JSON (`release-manifest.json`, `beta.json`) from D1 for the caller's ring (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), falling back to GitHub with absolutized asset URLs when unpinned. `503 rollout_halted` on halt, `410 release_revoked` on revocation. |
-| `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)` (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`). |
+| `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)` (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), plus ring-only `layerOffer` on `darwin` / `win32` (always `null` for `default`, signed-out callers, fallback, halts, and revocations). |
 | `GET /updates/policy` | Required account bearer | Account's canonical `track`, `ring`, `halted`, `revokedVersions`, and `effectiveTargets`. |
 | `PUT /updates/track` | Required account bearer | Sets the account's canonical `account_update_tracks` (`stable` or `beta`). |
 | `GET /updates/admin/{status,pinned-tags}` | `CLOUD_OWNER_TOKEN` | Rollout overview and distinct pinned versions/tags (for CI prune protection). |
-| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). |
+| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,set-layer-offer,clear-layer-offer,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, ring-only `darwin`/`win32` fast-layer offers (`--platform darwin\|win32 [--auto] [--only-if-auto]`), revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). |
 
 - **Caching invariant:** Authenticated responses always set
   `Cache-Control: private, no-store` + `Vary: Authorization`, and ring-resolved

@@ -22,7 +22,7 @@ import {
   zstdPatch,
   zstdUnarchive,
 } from "./layer-lib.mjs";
-import { shellBundleInputs } from "./shell-compat.mjs";
+import { listShellNativeFiles, shellBundleInputs } from "./shell-compat.mjs";
 import { verifyLayerAssets } from "./verify-layer-release.mjs";
 import { buildLayerOffer } from "../rollout-rings.mjs";
 
@@ -127,6 +127,9 @@ test("signed desktop code + media and the brain pass the shipped verifier; patch
   const { release } = second;
   assert.equal(release.seq, 1002145002);
   assert.equal(release.kind, "renderer_only");
+  // Keeps platform: "darwin" for Wave 3 macOS clients alongside multi-platform platforms.
+  assert.equal(release.platform, "darwin");
+  assert.deepEqual(release.platforms, ["darwin", "win32"]);
   // Same shell inputs as release 1, so release 1's shell may run these layers.
   assert.equal(release.shellCompat.minShellVersion, "1.2.145-beta.1");
   assert.deepEqual(verifyLayerAssets(outDir, { root }).problems, []);
@@ -192,22 +195,35 @@ test("signed desktop code + media and the brain pass the shipped verifier; patch
     "1.2.145-beta.2",
     async (_repo, _tag, fileName) => fs.readFileSync(path.join(outDir, fileName), "utf8"),
     { activeKeyId: "active-test", active: keys.spki, nextKeyId: "next-test", next: keys.spki },
+    "win32",
+  );
+  await assert.rejects(
+    () => buildLayerOffer(
+      "arul28/DAEX",
+      "1.2.145-beta.2",
+      async (_repo, _tag, fileName) => fs.readFileSync(path.join(outDir, fileName), "utf8"),
+      { activeKeyId: "active-test", active: keys.spki, nextKeyId: "next-test", next: keys.spki },
+      "linux-x64",
+    ),
+    /supports \[darwin, win32\], not linux-x64/,
   );
   const builtinCompat = { ...SHELL_COMPAT, shellVersion: "1.2.145-beta.1" };
-  const staged = await applier.stageLayerOffer({
-    offer: applier.parseLayerOffer(offer),
-    layersRootDir: path.join(scratch, "client-layers"),
-    keySet,
-    runtimeEnv: { ...runtimeEnv, bakedFloor: 0, requireShellCompatHashes: true },
-    builtinCompat,
-    effectiveVersion: "1.2.145-beta.1",
-    platform: "darwin",
-    fetchImpl: serve,
-  });
-  assert.equal(staged.ok, true, staged.ok ? "" : `${staged.stage}/${staged.reason}: ${staged.detail}`);
-  assert.equal(staged.staged.kind, "renderer_only");
-  assert.equal(staged.staged.desktopLayerId, release.desktop.id);
-  assert.equal(staged.staged.brainLayerId, null, "renderer_only carries no brain component");
+  for (const targetPlatform of ["darwin", "win32"]) {
+    const staged = await applier.stageLayerOffer({
+      offer: applier.parseLayerOffer(offer),
+      layersRootDir: path.join(scratch, `client-layers-${targetPlatform}`),
+      keySet,
+      runtimeEnv: { ...runtimeEnv, bakedFloor: 0, requireShellCompatHashes: true },
+      builtinCompat,
+      effectiveVersion: "1.2.145-beta.1",
+      platform: targetPlatform,
+      fetchImpl: serve,
+    });
+    assert.equal(staged.ok, true, staged.ok ? "" : `${staged.stage}/${staged.reason}: ${staged.detail}`);
+    assert.equal(staged.staged.kind, "renderer_only");
+    assert.equal(staged.staged.desktopLayerId, release.desktop.id);
+    assert.equal(staged.staged.brainLayerId, null, "renderer_only carries no brain component");
+  }
   const otherShell = await applier.stageLayerOffer({
     offer: applier.parseLayerOffer(offer), layersRootDir: path.join(scratch, "client-other"), keySet,
     runtimeEnv: { ...runtimeEnv, bakedFloor: 0 }, builtinCompat: { ...builtinCompat, schemaFingerprint: "e".repeat(64) },
@@ -349,6 +365,16 @@ test("the shell bundles parse no app, cloud, renderer or layer-only module", asy
   ];
   const leaks = inputs.filter((input) => forbidden.some((pattern) => pattern.test(input)));
   assert.deepEqual(leaks, [], "a shell entry imports past the shell boundary; import the small module directly");
+
+  const shellFiles = listShellNativeFiles(repoRoot);
+  assert.ok(
+    !shellFiles.includes("apps/desktop/scripts/bundled-agent-skills.mjs"),
+    "bundled-agent-skills.mjs ships inside the Brain layer and must not bump shellNativeHash",
+  );
+  assert.ok(
+    shellFiles.some((file) => file.startsWith("apps/desktop/scripts/")),
+    "real shell build/packaging scripts remain hashed into shellNativeHash",
+  );
 });
 
 test("layer downloads retry network errors and 5xx, fail fast on 404, and report the cause", async () => {

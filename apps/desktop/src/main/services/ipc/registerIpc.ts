@@ -97,6 +97,8 @@ import {
 import { resolveKnownProjectRoot } from "./knownProjectRoots";
 import type { AttemptedProjectRoots } from "./knownProjectRoots";
 import { pathOutsideAllowedDirsError, resolveWithinAllowedDirs } from "./allowedRendererPath";
+import { resolveAllowedHarnessArtifactPath } from "../files/harnessArtifactAccess";
+import type { FilesReadHarnessArtifactArgs, HarnessArtifactContent } from "../../../shared/harnessArtifactPaths";
 import { resolveWithinAllowedProjectRoots } from "./allowedProjectRoot";
 import { redactIpcArgsForChannel, shouldRedactIpcKey } from "./ipcChannelRedaction";
 import type {
@@ -4149,15 +4151,26 @@ export function registerIpc({
     });
     // Pi keeps its user-owned profile outside the project roots. Permit only
     // the three known JSON config files, never arbitrary files under ~/.pi.
+    let targetToOpen = normalized;
     if (!allowed) {
       const pi = resolvePiInstallation();
       const piConfigPaths = [pi.settingsPath, pi.authPath, pi.modelsPath].map((value) => path.resolve(value));
       allowed = piConfigPaths.some((candidate) => pathsEqual(candidate, normalized));
     }
+    // Allow read-only markdown/text harness artifacts (~/.gemini/antigravity-cli/brain/<id>/*.md,
+    // ~/.claude/plans/*.md) strictly after realpath canonicalization and dotfile/symlink validation.
+    if (!allowed) {
+      const canonicalArtifact = (await resolveAllowedHarnessArtifactPath(raw))
+        ?? (await resolveAllowedHarnessArtifactPath(normalized));
+      if (canonicalArtifact) {
+        allowed = true;
+        targetToOpen = canonicalArtifact;
+      }
+    }
     if (!allowed) {
       throw pathOutsideAllowedDirsError();
     }
-    const errorMessage = await shell.openPath(normalized);
+    const errorMessage = await shell.openPath(targetToOpen);
     if (errorMessage) {
       throw new Error(`Failed to open path: ${errorMessage}`);
     }
@@ -12665,6 +12678,18 @@ export function registerIpc({
         offset: arg.offset,
         length: arg.length,
       }
+    );
+  });
+
+  handle(IPC.filesReadHarnessArtifact, async (_event, arg: FilesReadHarnessArtifactArgs): Promise<HarnessArtifactContent> => {
+    const ctx = ensureFileContext();
+    return await withIpcTiming(
+      ctx,
+      "files.readHarnessArtifact",
+      async () => await ctx.fileService.readHarnessArtifact(arg),
+      {
+        pathLength: typeof arg?.path === "string" ? arg.path.length : 0,
+      },
     );
   });
 

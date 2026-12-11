@@ -61,9 +61,13 @@ for (const stream of [process.stdout, process.stderr]) {
 // report from a machine where no project ever opened had no main-process log at
 // all. Machine-scoped by construction (`~/.ade/runtime/desktop-main.jsonl`), so
 // a headless `ade report-issue` finds it too. See `machineLogger.ts`.
+const RELAUNCH_FOREGROUND_ARG = "--daex-relaunch-foreground";
+let relaunchForegroundPending = process.argv.includes(RELAUNCH_FOREGROUND_ARG);
+
 logMachineEvent("info", "desktop.main_started", {
   pid: process.pid,
-  version: app.getVersion(),
+  version: effectiveAppVersion(app.getVersion()),
+  ...(isLayerApplied() ? { shellVersion: shellAppVersion(app.getVersion()) } : {}),
   isPackaged: app.isPackaged,
   packageChannel: process.env.ADE_PACKAGE_CHANNEL ?? null,
   platform: process.platform,
@@ -645,6 +649,7 @@ import { clearBrainStopIntent, noteBrainStopIntent } from "./services/runtime/li
 import { createDesktopFastLayerHost } from "./services/updates/desktopFastLayerHost";
 import {
   desktopShellCompatCandidates,
+  isFastLayerSupportedPlatform,
   resolveLayerRuntime,
   resolveLayersRootDir,
 } from "./services/shared/layers";
@@ -1302,9 +1307,9 @@ function adeWindowWebPreferences(): WebPreferences {
     additionalArguments: [
       `${PACKAGE_CHANNEL_ARGV_PREFIX}${normalizeAppPackageChannel(process.env.ADE_PACKAGE_CHANNEL)}`,
       // Same reason: the "Beta" label next to the logo is drawn at first paint.
-      `${UPDATE_TRACK_ARGV_PREFIX}${updateTrackOfVersion(app.getVersion())}`,
+      `${UPDATE_TRACK_ARGV_PREFIX}${updateTrackOfVersion(effectiveAppVersion(app.getVersion()))}`,
       // The boot splash plays its full reveal once per version, decided at first paint.
-      `${APP_VERSION_ARGV_PREFIX}${app.getVersion()}`,
+      `${APP_VERSION_ARGV_PREFIX}${effectiveAppVersion(app.getVersion())}`,
       ...(desktopLaunchGateResolved ? [LAUNCH_GATE_RESOLVED_ARGV] : []),
       ...(originMigrationPending ? [ORIGIN_MIGRATION_PENDING_ARGV] : []),
       ...(isMainSentryStarted() ? [SENTRY_ENABLED_ARGV] : []),
@@ -1441,6 +1446,19 @@ async function createWindow(args: {
       revealHardCapTimer = null;
     }
   };
+  const consumeRelaunchForeground = (): void => {
+    if (!relaunchForegroundPending) return;
+    relaunchForegroundPending = false;
+    if (process.platform === "darwin") {
+      void app.dock?.show();
+      app.focus({ steal: true });
+    } else {
+      app.focus();
+    }
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  };
   const showWindowOnce = (): void => {
     if (revealed) return;
     revealed = true;
@@ -1459,7 +1477,11 @@ async function createWindow(args: {
     } else if (shouldRestoreMaximized && process.platform === "linux") {
       win.maximize();
     }
-    if (!win.isFocused()) win.focus();
+    if (relaunchForegroundPending) {
+      consumeRelaunchForeground();
+    } else if (!win.isFocused()) {
+      win.focus();
+    }
   };
 
   if (deferRevealUntilRendererReady) {
@@ -1471,12 +1493,14 @@ async function createWindow(args: {
       pendingWindowRevealByWebContentsId.delete(wcId);
       if (win.isDestroyed()) return;
       // An external path (e.g. deeplink / capture / second-instance) showed
-      // the window before `IPC.appRendererReady`: still restore saved state.
+      // the window before `IPC.appRendererReady`: still restore saved state
+      // and foreground if this launch came from a user-initiated relaunch.
       if (shouldRestoreFullScreen) {
         win.setFullScreen(true);
       } else if (shouldRestoreMaximized) {
         win.maximize();
       }
+      consumeRelaunchForeground();
     });
     win.once("ready-to-show", () => {
       if (revealed || revealFallbackTimer) return;
@@ -4803,9 +4827,10 @@ app.whenReady().then(async () => {
     return ctx.auth;
   };
   const crashRefereeForHooks = desktopCrashReferee;
-  // macOS fast signed-layer updates (Chapter 3 Wave 3): only packaged builds
-  // with a release feed; dev builds have no shell-compat.json and stay off.
-  const fastLayerRuntime = process.platform === "darwin" && hasUpdateFeed
+  // macOS & Windows fast signed-layer updates (Chapter 3 Waves 3-4): only
+  // packaged builds with a release feed; dev builds have no shell-compat.json
+  // and stay off.
+  const fastLayerRuntime = isFastLayerSupportedPlatform(process.platform) && hasUpdateFeed
     ? resolveLayerRuntime({
         isPackaged: app.isPackaged,
         env: process.env,
@@ -4829,7 +4854,7 @@ app.whenReady().then(async () => {
         layerRuntime: fastLayerRuntime,
         trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl,
         productAnalyticsService,
-        brainIsLaunchdService: shouldRepairRuntimeServiceOnFallback,
+        brainIsManagedService: () => shouldRepairRuntimeServiceOnFallback && localRuntimePool.getStatus().appFallback === null,
         prepareRelaunch: async ({ resumeChats }) => {
           await saveWindowDraftsBeforeQuit(
             [...adeWindows(), ...BrowserWindow.getAllWindows().filter(isQuickPromptWindow)],
@@ -4874,10 +4899,27 @@ app.whenReady().then(async () => {
             }
           }
         },
-        relaunchApp: () => {
+        hasVisibleWindow: () => adeWindows().some((win) => !win.isDestroyed() && win.isVisible() && !win.isMinimized()),
+        markRestoreWorkspaceOnLaunch: () => {
+          writeGlobalState(globalStatePath, {
+            ...readGlobalState(globalStatePath),
+            restoreUpdateWorkspaceOnLaunch: true,
+          });
+        },
+        relaunchApp: (options) => {
+          const foreground = options?.foreground ?? false;
           bootHandle?.reportCleanQuit();
           updateLogger.flushSync?.();
-          app.relaunch();
+          // Release Electron's single-instance lock before spawning the
+          // replacement process so Windows never drops the relaunch on a
+          // transient lock-holder race.
+          try {
+            app.releaseSingleInstanceLock();
+          } catch {
+            // Best-effort lock release.
+          }
+          const baseArgs = process.argv.slice(1).filter((arg) => arg !== RELAUNCH_FOREGROUND_ARG);
+          app.relaunch({ args: foreground ? [...baseArgs, RELAUNCH_FOREGROUND_ARG] : baseArgs });
           app.exit(0);
         },
       })
@@ -5132,7 +5174,7 @@ app.whenReady().then(async () => {
     // "Stable / Beta" pressed on another machine runs the same guard as Settings › About.
     checkTrackSwitch: async (target) => checkTrackSwitch({
       target,
-      runningVersion: app.getVersion(),
+      runningVersion: runningAppVersion,
       deps: {
         trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl(),
         trafficCopAuth: await getTrafficCopAuthContext(),
@@ -5206,7 +5248,7 @@ app.whenReady().then(async () => {
    */
   const autoDiagnosticsService = createAutoDiagnosticsService({
     stateFilePath: resolveAutoDiagnosticsStateFile(machineAdeLayout.adeDir),
-    appVersion: app.getVersion(),
+    appVersion: runningAppVersion,
     logger: localRuntimeLogger,
     capture: (input) => productAnalyticsService.capture(input),
     devBuild: !reportsAsPackagedRelease(app.isPackaged),
@@ -5214,7 +5256,7 @@ app.whenReady().then(async () => {
       const projectRoot = request.projectRoot?.trim() || null;
       const result = await collectDiagnosticReport(
         {
-          appVersion: app.getVersion(),
+          appVersion: runningAppVersion,
           packageChannel: normalizeAppPackageChannel(process.env.ADE_PACKAGE_CHANNEL),
           releaseChannel: analyticsReleaseChannel,
           isPackaged: app.isPackaged,
@@ -5434,7 +5476,7 @@ app.whenReady().then(async () => {
     platform: process.platform,
     argv: process.argv,
     env: process.env,
-    version: app.getVersion(),
+    version: runningAppVersion,
     // Read on every packaged Windows launch, so a note never outlives the
     // install it was made during.
     launchRequested: process.platform === "win32" && app.isPackaged && takeWindowsLaunchRequest({
@@ -5462,7 +5504,7 @@ app.whenReady().then(async () => {
     // this transaction is already reinstalling and restarting.
     localRuntimePool.beginUpdateWindow("post_update_transaction");
     postUpdateTransactionDone = runUpdateTransaction({
-      installedVersion: app.getVersion(),
+      installedVersion: runningAppVersion,
       expectedVersion: expectedRuntimeVersion,
       reinstallService: async () => {
         // Read who is serving this machine BEFORE the service is replaced. A
@@ -6181,7 +6223,7 @@ app.whenReady().then(async () => {
       logger,
       projectConfigService,
       projectRoot,
-      modelManifest: { adeVersion: app.getVersion(), fetchRemote: true },
+      modelManifest: { adeVersion: runningAppVersion, fetchRemote: true },
     });
 
     const onboardingService = createOnboardingService({
@@ -10563,7 +10605,8 @@ app.whenReady().then(async () => {
     mainExitRecorded = true;
     logMachineEvent("info", "desktop.main_exiting", {
       pid: process.pid,
-      version: app.getVersion(),
+      version: effectiveAppVersion(app.getVersion()),
+      ...(isLayerApplied() ? { shellVersion: shellAppVersion(app.getVersion()) } : {}),
       isPackaged: app.isPackaged,
       reason,
       exitCode,
@@ -11632,7 +11675,7 @@ app.whenReady().then(async () => {
   // "Update ADE to keep working" screen from it. Dev and channel builds have
   // no minimum of their own, but still read it to judge other machines.
   const clientUpdateGate = createClientUpdateGateService({
-    currentVersion: app.isPackaged && hasReleaseChannel ? app.getVersion() : null,
+    currentVersion: app.isPackaged && hasReleaseChannel ? runningAppVersion : null,
     canSelfUpdate: hasUpdateFeed,
     platform: process.platform,
     arch: process.arch,
@@ -13123,7 +13166,7 @@ app.whenReady().then(async () => {
   registerSessionReplayIpc({
     analytics: productAnalyticsService,
     logger: getMachineMainLogger(),
-    appVersion: app.getVersion(),
+    appVersion: runningAppVersion,
     releaseChannel: analyticsReleaseChannel,
   });
   // The home page's clipboard, machine-health and weather widgets.

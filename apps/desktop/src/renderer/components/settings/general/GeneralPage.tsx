@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowClockwise, ArrowRight, CircleNotch, Desktop, UserCircle, Wrench } from "@phosphor-icons/react";
-import type { AppInfo } from "../../../../shared/types";
+import type { AppInfo, UpdateInstallImpact } from "../../../../shared/types";
 import { updateTrackLabel } from "../../../../shared/updateTrack";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../../shared/machineIdentity";
 import { useAppStore } from "../../../state/appStore";
@@ -11,6 +11,7 @@ import { formatStorageBytes } from "../../../../shared/formatting";
 import { AccountAvatar } from "../../account/AccountAvatar";
 import { useAutoUpdateSnapshot } from "../../app/useAutoUpdateSnapshot";
 import { requestDownloadedUpdateInstall } from "../../app/autoUpdateInstallAction";
+import { fastLayerPillState, isFastLayerUpdate } from "../../app/fastLayerPill";
 import { updateRestartAction } from "../../app/updateRestartAction";
 import { UpdateTrackChip } from "../../app/ChannelBadge";
 import { MachineAvatar, machineFormFactor } from "../../remoteTargets/MachineIdentity";
@@ -229,10 +230,40 @@ function AdeCard({ info, onOpenAdvanced }: { info: AppInfo | null; onOpenAdvance
   const ready = snapshot.status === "ready" && Boolean(snapshot.version) && snapshot.version !== running;
   const runningTrack = snapshot.track?.running ?? null;
   const manual = snapshot.installMode === "manual";
+  const fastLayerReady = ready && !manual && isFastLayerUpdate(snapshot);
+  const [fastLayerImpact, setFastLayerImpact] = useState<UpdateInstallImpact | null>(null);
 
   useEffect(() => {
     if (snapshot.status !== "ready") setRestartRequested(false);
   }, [snapshot.status, snapshot.version]);
+
+  useEffect(() => {
+    if (!fastLayerReady) {
+      setFastLayerImpact(null);
+      return undefined;
+    }
+    let cancelled = false;
+    const refresh = () => {
+      if (document.visibilityState !== "visible") return;
+      void window.ade.updateGetInstallImpact()
+        .then((impact) => {
+          if (!cancelled) setFastLayerImpact(impact);
+        })
+        .catch(() => undefined);
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 3_000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [fastLayerReady]);
+
+  const fastLayerPill = fastLayerReady ? fastLayerPillState(snapshot, fastLayerImpact) : null;
+  const fastLayerImpactPending = fastLayerReady && snapshot.updateKind === "layer_fast" && fastLayerImpact === null;
+  const resumeChatsOnApply = fastLayerImpact?.continueAfterRestart !== false;
 
   const check = useCallback(() => {
     setChecking(true);
@@ -243,20 +274,42 @@ function AdeCard({ info, onOpenAdvanced }: { info: AppInfo | null; onOpenAdvance
       if (!started) setRestartRequested(false);
     });
   }, [snapshot]);
+  const applyFastLayer = useCallback((force: boolean) => {
+    if (!fastLayerPill || fastLayerImpactPending || (fastLayerPill.waiting && !force)) return;
+    setRestartRequested(true);
+    void window.ade.updateQuitAndInstall({ resumeChats: resumeChatsOnApply })
+      .then((started) => {
+        if (!started) setRestartRequested(false);
+      })
+      .catch(() => setRestartRequested(false));
+  }, [fastLayerImpactPending, fastLayerPill, resumeChatsOnApply]);
 
   let state: React.ReactNode;
   if (isDev) state = "Dev build — updates are off";
   else if (ready && manual) state = `${snapshot.version} is available to download`;
+  else if (ready && fastLayerPill) state = `${snapshot.version} is ready`;
   else if (ready) {
     state = action.switchTo
       ? `${updateTrackLabel(action.switchTo)} ${snapshot.version} is downloaded`
       : `${snapshot.version} is downloaded`;
+  } else if (snapshot.status === "installing") {
+    state = snapshot.updateKind === "layer_renderer_only"
+      ? "Reloading to apply the update…"
+      : snapshot.updateKind === "layer_fast"
+        ? "Applying update…"
+        : `${BRAND.NAME} is restarting to apply the update…`;
   } else if (snapshot.status === "downloading") {
     state = `Downloading ${snapshot.version ?? "the update"}${snapshot.progressPercent != null ? ` — ${Math.round(snapshot.progressPercent)}%` : ""}`;
   } else if (snapshot.status === "checking" || checking) state = "Checking for updates…";
   else if (snapshot.status === "error") state = "Can't check for updates right now";
   else if (snapshot.lastCheckedAt) state = `Up to date — checked ${formatCheckTime(snapshot.lastCheckedAt)}`;
   else state = "Up to date";
+
+  const applyingLabel = snapshot.updateKind === "layer_renderer_only"
+    ? "Reloading…"
+    : snapshot.updateKind === "layer_fast"
+      ? "Applying update…"
+      : "Restarting…";
 
   return (
     <section className="ade-gen-ade" id="about" data-settings-anchor="about">
@@ -278,10 +331,41 @@ function AdeCard({ info, onOpenAdvanced }: { info: AppInfo | null; onOpenAdvance
               <button type="button" className="ade-gen-hero-btn" data-tone="primary" disabled={!snapshot.downloadUrl} onClick={() => openExternalUrl(snapshot.downloadUrl)}>
                 Download update
               </button>
+            ) : snapshot.status === "installing" ? (
+              <button type="button" className="ade-gen-hero-btn" data-tone="primary" disabled>
+                <CircleNotch size={13} className="animate-spin" />
+                {applyingLabel}
+              </button>
+            ) : ready && fastLayerPill ? (
+              <>
+                <button
+                  type="button"
+                  className="ade-gen-hero-btn"
+                  data-tone={fastLayerPill.waiting || fastLayerImpactPending ? undefined : "primary"}
+                  disabled={restartRequested || fastLayerPill.waiting || fastLayerImpactPending}
+                  title={fastLayerImpactPending ? "Checking running work…" : fastLayerPill.title}
+                  onClick={() => applyFastLayer(false)}
+                >
+                  {restartRequested ? <CircleNotch size={13} className="animate-spin" /> : <ArrowClockwise size={13} weight="bold" />}
+                  {restartRequested ? applyingLabel : fastLayerPill.label}
+                </button>
+                {fastLayerPill.canApplyAnyway && !restartRequested ? (
+                  <button
+                    type="button"
+                    className="ade-gen-hero-btn"
+                    title={resumeChatsOnApply
+                      ? "Apply now. Running chats and terminals restart, and chats continue afterwards."
+                      : "Apply now. Running chats and terminals restart."}
+                    onClick={() => applyFastLayer(true)}
+                  >
+                    Apply anyway
+                  </button>
+                ) : null}
+              </>
             ) : ready ? (
               <button type="button" className="ade-gen-hero-btn" data-tone="primary" disabled={restartRequested} onClick={restart}>
                 {restartRequested ? <CircleNotch size={13} className="animate-spin" /> : <ArrowClockwise size={13} weight="bold" />}
-                {restartRequested ? "Restarting…" : action.label}
+                {restartRequested ? applyingLabel : action.label}
               </button>
             ) : (
               <button

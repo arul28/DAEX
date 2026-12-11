@@ -508,6 +508,65 @@ export function entryOfLocalLogin(provider: ProviderLoginProvider, key: string, 
   return entry.files.length || entry.pi || entry.openCode ? entry : null;
 }
 
+export type LocalLoginFileBackup = ReadonlyArray<
+  | { kind: "file"; path: string; bytes: Buffer; mode: number }
+  | { kind: "piSlot"; authPath: string; slot: string; value: unknown }
+>;
+
+/** Snapshot local login files (or one Pi slot) that `removeLocalLogins` would edit/remove so a failed replace can restore them without clobbering sibling slots. */
+export function snapshotLocalLoginFiles(provider: ProviderLoginProvider, slot: string | null, ctx: CarryContext, now: number): LocalLoginFileBackup {
+  if (provider === "pi") {
+    const dir = carryRootDir("piAgent", ctx);
+    if (!dir || !slot) return [];
+    const authPath = path.join(dir, "auth.json");
+    const current = readJsonObject(authPath);
+    if (!isRecord(current) || !(slot in current)) return [];
+    return [{ kind: "piSlot", authPath, slot, value: structuredClone(current[slot]) }];
+  }
+  const paths = new Set<string>();
+  for (const login of readBackLogins(provider, null, ctx)) {
+    const entry = entryOfLocalLogin(provider, "", login, ctx, now);
+    if (!entry) continue;
+    for (const file of entry.files) paths.add(file.abs);
+    if (entry.qwen) paths.add(entry.qwen.path);
+  }
+  const backup: Array<{ kind: "file"; path: string; bytes: Buffer; mode: number }> = [];
+  for (const filePath of paths) {
+    try {
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) continue;
+      backup.push({ kind: "file", path: filePath, bytes: fs.readFileSync(filePath), mode: stat.mode & 0o777 });
+    } catch {
+      // File absent or unreadable; nothing to back up.
+    }
+  }
+  return backup;
+}
+
+/** Restore files or a Pi slot captured by `snapshotLocalLoginFiles`. Returns true when every item was restored. */
+export async function restoreLocalLoginFiles(backup: LocalLoginFileBackup): Promise<boolean> {
+  let ok = true;
+  for (const item of backup) {
+    try {
+      if (item.kind === "piSlot") {
+        const merged = await withPiAuthLock(item.authPath, () => {
+          const current = readJsonObject(item.authPath);
+          if (current === "unreadable") return false;
+          const next = { ...(current === "missing" ? {} : current), [item.slot]: item.value };
+          writePrivateFileAtomic(item.authPath, encodeJson(next), modeOf(item.authPath));
+          return true;
+        });
+        if (!merged) ok = false;
+      } else {
+        writePrivateFileAtomic(item.path, item.bytes, item.mode || 0o600);
+      }
+    } catch {
+      ok = false;
+    }
+  }
+  return ok;
+}
+
 /**
  * Take this computer's logins of a provider out of its login files, with no
  * account involved. `slot`: one model provider inside Pi, whatever its sign-in is.

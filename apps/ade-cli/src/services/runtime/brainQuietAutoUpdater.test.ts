@@ -205,20 +205,22 @@ describe("createBrainQuietAutoUpdater", () => {
   });
 });
 
-describe("createBrainQuietAutoUpdater fast layers (closed app, macOS)", () => {
+describe("createBrainQuietAutoUpdater fast layers (closed app, macOS & Windows)", () => {
   function fastLayerDeps(args: {
     layersRootDir: string;
     signer: ReturnType<typeof createLayerSigner>;
     fixture: LayerReleaseFixture;
     restartBrain: BrainFastLayerDeps["restartBrain"];
+    platform?: NodeJS.Platform;
   }): BrainFastLayerDeps {
+    const platform = args.platform ?? "darwin";
     const builtin = fixtureBuiltinCompat();
     const layerRuntime = { keySet: args.signer.keySet, runtimeEnv: fixtureRuntimeEnv(builtin), builtinShellCompat: builtin };
     const server = createFixtureFetch(args.fixture);
     return {
       checkAndStage: (ctx) => checkAndStageFastLayer({
         surface: "cli",
-        platform: "darwin",
+        platform,
         trafficCopBaseUrl: ctx.baseUrl,
         auth: ctx.auth,
         track: ctx.track,
@@ -231,23 +233,76 @@ describe("createBrainQuietAutoUpdater fast layers (closed app, macOS)", () => {
         fetchOffer: async () => ({ kind: "ok", layerOffer: args.fixture.offer, version: String(args.fixture.offer.version) }),
         fetchArtifact: server.fetchImpl,
       }),
-      activate: (staged) => activateStagedFastLayer({ surface: "cli", staged, layersRootDir: args.layersRootDir, layerRuntime, mode: "automatic" }),
+      activate: (staged) => activateStagedFastLayer({
+        surface: "cli",
+        platform,
+        staged,
+        layersRootDir: args.layersRootDir,
+        layerRuntime,
+        mode: "automatic",
+      }),
       restartBrain: args.restartBrain,
     };
   }
 
-  it("stages Desktop + Brain layers while busy, activates both once quiet, and restarts only the Brain (no .app swap)", async () => {
+  it.each(["darwin", "win32"] as const)(
+    "stages Desktop + Brain layers while busy on %s, activates both once quiet, and restarts only the Brain (no full installer)",
+    async (targetPlatform) => {
+      const adeHome = makeTempHome();
+      const layersRootDir = path.join(adeHome, "layers");
+      const signer = createLayerSigner();
+      const fixture = buildLayerReleaseFixture({ signer, version: "1.2.145-beta.1", seq: 7 });
+      const restartBrain = vi.fn(async () => ({ ok: true }));
+      const applyUpdate = vi.fn(async () => ({ ok: true }));
+      const fetchGithub = vi.fn(async () => null);
+      const updater = createBrainQuietAutoUpdater({
+        currentVersion: "1.2.144",
+        env: { ADE_HOME: adeHome },
+        platform: targetPlatform,
+        quietGraceMs: 0,
+        readAutomaticInstallEnabled: () => true,
+        readUpdateInstallMode: () => ({ updateInstallMode: "automatic" }),
+        isDesktopAppOpen: async () => false,
+        readActivity: async () => ({ idle: true }),
+        trafficCopBaseUrl: () => "https://account.ade-app.dev",
+        getTrafficCopAuth: async () => ({ accessToken: "tok", machineKey: "mk" }),
+        fetchTrafficCopPolicyImpl: async () => { throw new Error("offline policy"); },
+        fetchGithubManifestImpl: fetchGithub,
+        applyUpdate,
+        fastLayer: fastLayerDeps({ layersRootDir, signer, fixture, restartBrain, platform: targetPlatform }),
+      });
+
+      // First quiet observation: staged and verified, nothing active yet.
+      expect(await updater.checkNow()).toEqual({ status: "waiting_quiet", version: "1.2.145-beta.1" });
+      const desktop = createLayerStore({ layersRootDir, component: "desktop" });
+      const brain = createLayerStore({ layersRootDir, component: "brain" });
+      expect(desktop.readState().current).toBeNull();
+      expect(brain.readState().current).toBeNull();
+      expect(restartBrain).not.toHaveBeenCalled();
+
+      // Still quiet: both layers activate; the Brain restarts onto its layer.
+      expect(await updater.checkNow()).toEqual({ status: "applied", version: "1.2.145-beta.1" });
+      expect(desktop.readState().current).toBe(fixture.layerIds.desktop);
+      expect(brain.readState().current).toBe(fixture.layerIds.brain);
+      expect(restartBrain).toHaveBeenCalledTimes(1);
+      expect(applyUpdate).not.toHaveBeenCalled();
+      expect(fetchGithub).not.toHaveBeenCalled();
+      updater.stop();
+    },
+  );
+
+  it("honors win32-scoped revocations on Windows while ignoring darwin-only revocations", async () => {
     const adeHome = makeTempHome();
     const layersRootDir = path.join(adeHome, "layers");
     const signer = createLayerSigner();
     const fixture = buildLayerReleaseFixture({ signer, version: "1.2.145-beta.1", seq: 7 });
     const restartBrain = vi.fn(async () => ({ ok: true }));
     const applyUpdate = vi.fn(async () => ({ ok: true }));
-    const fetchGithub = vi.fn(async () => null);
+    let revokedPlatform: "darwin" | "win32" = "win32";
     const updater = createBrainQuietAutoUpdater({
       currentVersion: "1.2.144",
       env: { ADE_HOME: adeHome },
-      platform: "darwin",
+      platform: "win32",
       quietGraceMs: 0,
       readAutomaticInstallEnabled: () => true,
       readUpdateInstallMode: () => ({ updateInstallMode: "automatic" }),
@@ -255,27 +310,39 @@ describe("createBrainQuietAutoUpdater fast layers (closed app, macOS)", () => {
       readActivity: async () => ({ idle: true }),
       trafficCopBaseUrl: () => "https://account.ade-app.dev",
       getTrafficCopAuth: async () => ({ accessToken: "tok", machineKey: "mk" }),
-      fetchTrafficCopPolicyImpl: async () => { throw new Error("offline policy"); },
-      fetchGithubManifestImpl: fetchGithub,
+      fetchTrafficCopPolicyImpl: async () => ({
+        appId: "daex-desktop",
+        userId: "user-1",
+        track: "stable",
+        trackSource: "account",
+        trackUpdatedAt: 1,
+        ring: "founder",
+        halted: false,
+        haltReason: null,
+        halts: { stable: { halted: false, reason: null }, beta: { halted: false, reason: null } },
+        revokedVersions: [{ appId: "daex-desktop", version: "1.2.145-beta.1", platform: revokedPlatform, reason: "broken on platform", revokedAt: 1 }],
+        effectiveTargets: {
+          stable: { version: "1.2.145-beta.1", source: "ring", ring: "founder", halted: false, haltReason: null, revoked: false, revokedReason: null },
+          beta: { version: null, source: "none", ring: "founder", halted: false, haltReason: null, revoked: false, revokedReason: null },
+        },
+      }),
+      fetchTrafficCopManifestImpl: async () => ({ kind: "not_found" }),
+      fetchGithubManifestImpl: async () => null,
       applyUpdate,
-      fastLayer: fastLayerDeps({ layersRootDir, signer, fixture, restartBrain }),
+      fastLayer: fastLayerDeps({ layersRootDir, signer, fixture, restartBrain, platform: "win32" }),
     });
 
-    // First quiet observation: staged and verified, nothing active yet.
-    expect(await updater.checkNow()).toEqual({ status: "waiting_quiet", version: "1.2.145-beta.1" });
-    const desktop = createLayerStore({ layersRootDir, component: "desktop" });
-    const brain = createLayerStore({ layersRootDir, component: "brain" });
-    expect(desktop.readState().current).toBeNull();
-    expect(brain.readState().current).toBeNull();
+    // win32 revocation blocks staging the offered 1.2.145-beta.1 layer on win32.
+    const blocked = await updater.checkNow();
+    expect(blocked.status).not.toBe("waiting_quiet");
+    expect(createLayerStore({ layersRootDir, component: "desktop" }).readState().current).toBeNull();
     expect(restartBrain).not.toHaveBeenCalled();
 
-    // Still quiet: both layers activate; the Brain restarts onto its layer.
+    // When the revocation only targets darwin, win32 proceeds cleanly.
+    revokedPlatform = "darwin";
+    expect(await updater.checkNow()).toEqual({ status: "waiting_quiet", version: "1.2.145-beta.1" });
     expect(await updater.checkNow()).toEqual({ status: "applied", version: "1.2.145-beta.1" });
-    expect(desktop.readState().current).toBe(fixture.layerIds.desktop);
-    expect(brain.readState().current).toBe(fixture.layerIds.brain);
     expect(restartBrain).toHaveBeenCalledTimes(1);
-    expect(applyUpdate).not.toHaveBeenCalled();
-    expect(fetchGithub).not.toHaveBeenCalled();
     updater.stop();
   });
 

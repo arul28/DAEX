@@ -608,6 +608,48 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect((await h.admin("POST", "/updates/admin/promote-ring", { track: "beta", fromRing: "founder", toRing: "default" })).status).toBe(200);
     expect((await managed(REGULAR)).layerOffer).toBeNull();
     expect((await managed(FOUNDER)).layerOffer?.version).toBe("1.2.145-beta.3");
+
+    // Ring-only win32 layer offers: founder gets win32 layerOffer; default,
+    // signed-out, halts, and win32 revocations always get null; onlyIfAuto
+    // updates both darwin and win32 auto-marked pins in one call.
+    const winManifest = async (userId: string) =>
+      (await (await h.authed(userId, "GET", "/updates/manifest?track=beta&platform=win32")).json()) as {
+        resolvedRing: string;
+        layerOffer: { version: string; seq: number } | null;
+      };
+    expect((await h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta",
+      ringName: "founder",
+      targetVersion: "1.2.144-beta.5",
+      platform: "win32",
+      manifestYml: "version: 1.2.144-beta.5\npath: https://github.com/arul28/DAEX/releases/download/v1.2.144-beta.5/DAEX-Setup.exe\n",
+    })).status).toBe(200);
+    expect((await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta",
+      ringName: "founder",
+      platform: "win32",
+      layerOffer: offer("1.2.145-beta.3", 1002145003),
+      auto: true,
+    })).status).toBe(200);
+    expect((await winManifest(FOUNDER)).layerOffer?.version).toBe("1.2.145-beta.3");
+    expect((await winManifest(REGULAR)).layerOffer).toBeNull();
+    expect(((await (await h.anon("GET", "/updates/manifest?track=beta&platform=win32")).json()) as { layerOffer: unknown }).layerOffer).toBeNull();
+    // Auto-roll advances both darwin and win32 pins together when marked auto.
+    const autoBoth = (await (await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta",
+      ringName: "founder",
+      layerOffer: offer("1.2.145-beta.4", 1002145004),
+      onlyIfAuto: true,
+    })).json()) as { changed: Array<{ platform: string }> };
+    expect(autoBoth.changed.map((c) => c.platform).sort()).toEqual(["darwin", "win32"]);
+    expect((await winManifest(FOUNDER)).layerOffer?.version).toBe("1.2.145-beta.4");
+    expect((await managed(FOUNDER)).layerOffer?.version).toBe("1.2.145-beta.4");
+    // A win32 revocation blocks win32 offer + returns 410 for win32 running it, leaving darwin intact.
+    await h.admin("POST", "/updates/admin/revoke", { version: "1.2.145-beta.4", platform: "win32", reason: "win32 regression" });
+    expect((await winManifest(FOUNDER)).layerOffer).toBeNull();
+    expect((await managed(FOUNDER)).layerOffer?.version).toBe("1.2.145-beta.4");
+    const winRevoked = await h.authed(FOUNDER, "GET", "/updates/manifest?track=beta&platform=win32&currentVersion=1.2.145-beta.4&layerId=1002145004-win");
+    expect(winRevoked.status).toBe(410);
   });
 });
 

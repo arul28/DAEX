@@ -51,6 +51,8 @@ export const SHELL_NATIVE_PATHS = [
 const SHELL_NATIVE_EXCLUDED = [
   /^apps\/desktop\/resources\/agent-skills\//,
   /^apps\/desktop\/resources\/ade-cli-help\.txt$/,
+  // Bundled agent skills ship inside the Brain layer (`agent-skills/`), not the immutable shell.
+  /^apps\/desktop\/scripts\/bundled-agent-skills\.mjs$/,
   /\.(?:test|spec)\.[cm]?[jt]sx?$/,
 ];
 const SHELL_DEV_DEPENDENCY = /^(?:electron|electron-builder|@electron\/.+|node-gyp|node-addon-api)$/;
@@ -174,12 +176,17 @@ export async function shellBundleInputs(root = repoRoot) {
   return [...inputs].sort();
 }
 
+/** Tracked repo-relative files hashed into `shellNativeHash`. */
+export function listShellNativeFiles(root = repoRoot) {
+  return gitLsFiles(root, SHELL_NATIVE_PATHS).filter((file) => !SHELL_NATIVE_EXCLUDED.some((re) => re.test(file)));
+}
+
 export async function computeShellNativeHash(root = repoRoot, abi = readElectronAbi(root)) {
   const pkg = readJson(path.join(root, "apps", "desktop", "package.json"));
   const devDependencies = Object.fromEntries(
     Object.entries(pkg.devDependencies ?? {}).filter(([name]) => SHELL_DEV_DEPENDENCY.test(name)),
   );
-  const tracked = gitLsFiles(root, SHELL_NATIVE_PATHS).filter((file) => !SHELL_NATIVE_EXCLUDED.some((re) => re.test(file)));
+  const tracked = listShellNativeFiles(root);
   const bundleInputs = await shellBundleInputs(root);
   return hashObject({
     schema: SHELL_COMPAT_SCHEMA,

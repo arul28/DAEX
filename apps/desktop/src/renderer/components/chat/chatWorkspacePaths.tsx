@@ -9,6 +9,8 @@ import { usePinTargetsTab } from "../../state/crossMachineLanes";
 import { cacheScopeKey } from "../../lib/tabBindingKey";
 import { withChatPin } from "./chatMachinePin";
 import { ADE_DEEPLINK_SCHEME_SOURCE } from "../../../shared/deeplinkSchemes";
+import { isLikelyHarnessArtifactPath } from "../../../shared/harnessArtifactPaths";
+import { openHarnessArtifactPreview } from "./harnessArtifactPreviewStore";
 
 /**
  * Recognising the file paths an agent writes into chat, and turning them into
@@ -166,8 +168,9 @@ function singleSegmentLooksLikeProse(path: string): boolean {
   return NON_FILE_SINGLE_SEGMENT_SUFFIXES.has(suffix.toLowerCase());
 }
 
-/** Outside the workspace (`../x`, `~/x`) or shortened (`/tmp/claude-501/.../out.txt`): no file to open. */
+/** Outside the workspace (`../x`, `~/x`) or shortened (`/tmp/claude-501/.../out.txt`): no file to open, except allowlisted harness artifacts. */
 function namesNoWorkspaceFile(path: string): boolean {
+  if (isLikelyHarnessArtifactPath(path)) return false;
   if (path === "." || path === ".." || path.startsWith("../") || path.startsWith("~/")) return true;
   return path.split("/").some((segment) => segment === "..." || segment === "…");
 }
@@ -215,6 +218,7 @@ export function inlineCodeWorkspacePath(value: string): WorkspacePathLocation | 
   if (/^[-@]/.test(text) || LEADING_HOST.test(text)) return null;
   const candidate = parseWorkspacePathLocation(text);
   if (!candidate || namesNoWorkspaceFile(candidate.path)) return null;
+  if (isLikelyHarnessArtifactPath(candidate.path)) return candidate;
   const path = candidate.path.replace(/^[A-Za-z]:\//, "/");
   // `npm:pkg`, `origin:main`: a colon left after the line suffix is not a path.
   if (path.includes(":")) return null;
@@ -698,6 +702,20 @@ export function useWorkspacePathOpener(args: {
   }, [runtimePin]);
 
   const openWorkspacePath = React.useCallback(async (path: string | WorkspacePathLocation) => {
+    const rawPath = typeof path === "string" ? path : path.path;
+    // Allowlisted harness artifacts (`~/.gemini/antigravity-cli/brain/<id>/*.md`,
+    // `~/.claude/plans/*.md`) live outside the project workspace — open them in
+    // the read-only preview modal BEFORE workspace resolution so `~/` paths are
+    // never misclassified as relative workspace files.
+    if (isLikelyHarnessArtifactPath(rawPath)) {
+      openHarnessArtifactPreview({
+        path: rawPath,
+        pin: runtimePin,
+        line: typeof path === "string" ? undefined : path.startLine,
+      });
+      return;
+    }
+
     // NAVIGATION always resolves against a fresh read, never the cache.
     // `listWorkspaces` is project-scoped, and nothing invalidates the module
     // cache on a project switch — so a stale root that still *matches* (local
@@ -715,12 +733,21 @@ export function useWorkspacePathOpener(args: {
       fallbackLaneId: laneId,
     });
     if (!target) {
+      const rawPath = typeof path === "string" ? path : path.path;
+      if (isLikelyHarnessArtifactPath(rawPath)) {
+        openHarnessArtifactPreview({
+          path: rawPath,
+          pin: runtimePin,
+          line: typeof path === "string" ? undefined : path.startLine,
+        });
+        return;
+      }
       // An absolute path under no known root. Before this, the click was a
       // deliberate no-op and the user got no feedback at all — which read as
       // "the link is broken" rather than "that file is somewhere I can't see".
       showToast({
         title: "Can't open that file",
-        message: `${typeof path === "string" ? path : path.path} isn't inside this project.`,
+        message: `${rawPath} isn't inside this project.`,
         tone: "error",
       });
       return;

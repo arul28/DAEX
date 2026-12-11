@@ -926,4 +926,59 @@ describe("bootShim", () => {
     expect(stableResult.adeHome).toBe(resolveDefaultAdeHome(null, homeDir));
     expect(alphaResult.adeHome).not.toBe(stableResult.adeHome);
   });
+
+  it("refuses Windows drive-relative, UNC, and file: URL module requires from inside a verified layer", () => {
+    const root = makeTempDir("layer-boot-win-spec-");
+    const layersRootDir = path.join(root, "layers");
+    const shellNodeModules = path.join(root, "shell-node-modules");
+    fs.mkdirSync(shellNodeModules, { recursive: true });
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem, activeKeyId: "active" };
+
+    stageAndActivate({
+      layersRootDir,
+      component: "desktop",
+      id: "12-winspec00001",
+      version: "1.2.112",
+      seq: 12,
+      files: {
+        "main.cjs": `
+          const blocked = [];
+          for (const spec of ["C:relative.cjs", "C:\\\\Windows\\\\System32\\\\evil.cjs", "\\\\\\\\server\\\\share\\\\evil.cjs", "file:///C:/evil.cjs"]) {
+            try {
+              require(spec);
+            } catch (err) {
+              blocked.push({ spec, code: err.code });
+            }
+          }
+          module.exports = { blocked };
+        `,
+      },
+      privateKey: kp.privateKey,
+      keySet,
+      runtimeEnv: RUNTIME,
+    });
+
+    const boot = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [shellNodeModules],
+      loadBuiltin: () => ({ builtin: true }),
+      relaunchAndExit: () => { throw new Error("unexpected relaunch"); },
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
+
+    expect(boot.relaunched).toBe(false);
+    expect(boot.exports).toEqual({
+      blocked: [
+        { spec: "C:relative.cjs", code: "MODULE_NOT_FOUND" },
+        { spec: "C:\\Windows\\System32\\evil.cjs", code: "MODULE_NOT_FOUND" },
+        { spec: "\\\\server\\share\\evil.cjs", code: "MODULE_NOT_FOUND" },
+        { spec: "file:///C:/evil.cjs", code: "MODULE_NOT_FOUND" },
+      ],
+    });
+  });
 });
