@@ -85,6 +85,12 @@ import {
   normalizeDimension,
 } from "./builtInBrowserConstants";
 import {
+  DIAGNOSTIC_FLOOD_WINDOW_MS,
+  MAX_NETWORK_LOG_PENDING,
+  setBoundedMapEntry,
+} from "./builtInBrowserDiagnosticsGuard";
+import { urlForBrowserLog } from "./builtInBrowserNavigation";
+import {
   BUILT_IN_BROWSER_DEFAULT_ZOOM_FACTOR,
   BUILT_IN_BROWSER_MAX_RECORDING_MS,
   buildBuiltInBrowserHar,
@@ -843,7 +849,31 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     if (!tab.networkLoggingEnabled || !isRecord(params)) return;
     const requestId = stringOrNull(params.requestId);
     if (!requestId) return;
+    const isTerminalEvent = method === "Network.loadingFinished" || method === "Network.loadingFailed";
+    if (
+      method !== "Network.requestWillBeSent"
+      && method !== "Network.responseReceived"
+      && !isTerminalEvent
+    ) {
+      return;
+    }
     const nowMs = Date.now();
+    const admission = tab.cdpNetworkFloodGate.admit(nowMs);
+    if (!admission.allowed) {
+      if (isTerminalEvent) tab.networkLogPending.delete(requestId);
+      if (method === "Network.requestWillBeSent") tab.networkLog.recordDropped(1);
+      if (admission.shouldLog) {
+        logger()?.warn("built_in_browser.diagnostic_flood_suppressed", {
+          tabId: tab.id,
+          channel: "cdp_network",
+          windowLimit: tab.cdpNetworkFloodGate.limit,
+          windowMs: DIAGNOSTIC_FLOOD_WINDOW_MS,
+          suppressedTotal: admission.suppressedTotal,
+          urlOrigin: tab.webContents.isDestroyed() ? null : urlForBrowserLog(tab.webContents.getURL()),
+        });
+      }
+      return;
+    }
     if (method === "Network.requestWillBeSent") {
       const request = isRecord(params.request) ? params.request : {};
       const entry: BuiltInBrowserNetworkLogEntry = {
@@ -873,7 +903,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         },
         error: null,
       };
-      tab.networkLogPending.set(requestId, entry);
+      setBoundedMapEntry(tab.networkLogPending, requestId, entry, MAX_NETWORK_LOG_PENDING);
       tab.networkLog.upsert(entry);
       return;
     }
@@ -897,11 +927,11 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
           waitMs: Number.isFinite(startedAtMs) ? Math.max(0, nowMs - startedAtMs) : null,
         },
       };
-      tab.networkLogPending.set(requestId, next);
+      setBoundedMapEntry(tab.networkLogPending, requestId, next, MAX_NETWORK_LOG_PENDING);
       tab.networkLog.upsert(next);
       return;
     }
-    if (method === "Network.loadingFinished" || method === "Network.loadingFailed") {
+    if (isTerminalEvent) {
       const startedAtMs = Date.parse(existing.timings.startedAt);
       const durationMs = Number.isFinite(startedAtMs) ? Math.max(0, nowMs - startedAtMs) : null;
       const waitMs = existing.timings.waitMs;
@@ -938,6 +968,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         if (input.clear !== false) {
           tab.networkLog.clear();
           tab.networkLogPending.clear();
+          tab.cdpNetworkFloodGate.reset();
         }
         await acquireDebuggerHold(tab, "network");
         try {
@@ -2055,6 +2086,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
      * an invitation to reach through it for the next thing.
      */
     dispose: (): void => {
+      stopRemoteWatches();
       previewStreams.dispose();
     },
   };
