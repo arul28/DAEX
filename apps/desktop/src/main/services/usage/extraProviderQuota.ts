@@ -20,7 +20,9 @@ import { boundedAgentReason } from "../../../shared/chatErrorPresentation";
 import { getApiKey } from "../ai/apiKeyStore";
 import { parseCopilotLoggedInUsers } from "../ai/authDetector";
 import { readCopilotCurrentAuth } from "../chat/copilotSdkPool";
-import { openReadOnlyDatabase } from "../projects/readOnlySqlite";
+import { openReadOnlyDatabase, loadNodeSqlite } from "../projects/readOnlySqlite";
+import { pathKey } from "../shared/pathCompare";
+import { assertStorageAnswering } from "../state/unansweringRoots";
 import { resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
 import { COPILOT_TOKEN_ENV_KEYS, copilotConfigHome, grokConfigHome, openCodeDataDirs } from "../shared/providerConfigHomes";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
@@ -60,6 +62,8 @@ const COPILOT_USER_URL = "https://api.github.com/user";
 const GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const OPENCODE_USAGE_URL = "https://opencode.ai/zen/go/v1/usage";
 const OPENCODE_CONSOLE_GO_STATUS_URL = "https://opencode.ai/console/api/go/status";
+const OPENCODE_CONSOLE_REFRESH_URL = "https://opencode.ai/console/auth/device/token";
+const OPENCODE_CONSOLE_CLIENT_ID = "opencode-cli";
 const FACTORY_SESSIONS_URL = "https://api.factory.ai/api/v0/sessions";
 
 type QuotaFetch = (input: string, init?: RequestInit) => Promise<Response>;
@@ -68,9 +72,20 @@ type QuotaFetch = (input: string, init?: RequestInit) => Promise<Response>;
  * The OpenCode CLI's own console login, kept in `opencode.db`: the session
  * token that reads the Go subscription meters, the workspace it is scoped to,
  * and the account email for display.
+ *
+ * The CLI's access token lives three days. When it has expired, `id` and
+ * `refreshToken` let the quota poll renew it through OpenCode's own device-token
+ * endpoint (the same refresh the CLI does on its next run) and write the
+ * rotated pair back to the row it came from. Without that, OpenCode usage
+ * vanished from the panel until the person happened to run `opencode` again.
  */
 export type OpenCodeConsoleAccount = {
+  /** The `account` row id, for the write-back after a refresh. */
+  id?: string;
   accessToken: string;
+  refreshToken?: string | null;
+  /** True when `accessToken` is past its expiry; the poll renews it first. */
+  expired?: boolean;
   orgId: string | null;
   email: string | null;
 };
@@ -308,11 +323,12 @@ export async function readCursorSessionToken(dbPath: string): Promise<{ token: s
  * `auth.json` holds provider credentials (an Anthropic or OpenAI OAuth login),
  * never the OpenCode subscription itself. The Go plan is the console session:
  * `account.access_token` + `account_state.active_org_id` are what OpenCode sends
- * to `opencode.ai/console/api/go/status`. A token past its own `token_expiry` is
- * skipped rather than refreshed — ADE does not own the login, and OpenCode will
- * refresh it on its next run. Only the three fields the request and display need
- * are read; the token is never logged. An `opencode.db` that is missing,
- * locked, or shaped differently reads as no account (never an error).
+ * to `opencode.ai/console/api/go/status`. An expired access token comes back
+ * with `expired: true` and its refresh token, so `pollOpenCodeQuota` can renew
+ * it the way the CLI would; an expired token with no refresh token reads as no
+ * account. Only the fields the request, refresh and display need are read; the
+ * tokens are never logged. An `opencode.db` that is missing, locked, or shaped
+ * differently reads as no account (never an error).
  */
 export async function readOpenCodeConsoleAccountFromDisk(
   dbPath: string,
@@ -332,20 +348,33 @@ export async function readOpenCodeConsoleAccountFromDisk(
     // most recently updated one, so a multi-account install reads the login
     // OpenCode is actually on.
     const account = db.prepare(`
-      SELECT a.access_token AS accessToken, a.token_expiry AS tokenExpiry, a.email AS email
+      SELECT a.id AS id, a.access_token AS accessToken, a.refresh_token AS refreshToken,
+             a.token_expiry AS tokenExpiry, a.email AS email
         FROM account a
         LEFT JOIN account_state s ON s.active_account_id = a.id
        ORDER BY (s.active_account_id IS NOT NULL) DESC, a.time_updated DESC
        LIMIT 1
-    `).get() as { accessToken?: unknown; tokenExpiry?: unknown; email?: unknown } | undefined;
+    `).get() as {
+      id?: unknown;
+      accessToken?: unknown;
+      refreshToken?: unknown;
+      tokenExpiry?: unknown;
+      email?: unknown;
+    } | undefined;
     const accessToken = sqliteText(account?.accessToken ?? null);
     if (!accessToken) return null;
+    const id = sqliteText(account?.id ?? null);
+    const refreshToken = sqliteText(account?.refreshToken ?? null);
     const expiry = finiteNumberOrNull(account?.tokenExpiry);
-    if (expiry != null && expiry <= nowMs + 60_000) return null;
+    const expired = expiry != null && expiry <= nowMs + 60_000;
+    if (expired && !refreshToken) return null;
     const state = db.prepare("SELECT active_org_id AS orgId FROM account_state LIMIT 1")
       .get() as { orgId?: unknown } | undefined;
     return {
+      ...(id ? { id } : {}),
       accessToken,
+      ...(refreshToken ? { refreshToken } : {}),
+      ...(expired ? { expired: true } : {}),
       orgId: sqliteText(state?.orgId ?? null),
       email: sqliteText(account?.email ?? null),
     };
@@ -447,7 +476,7 @@ function factoryApiKey(io: ResolvedIo): string | null {
 
 type HttpJson =
   | { ok: true; body: unknown }
-  | { ok: false; errorKind: UsageProviderErrorKind; detail: string; message?: string };
+  | { ok: false; errorKind: UsageProviderErrorKind; detail: string; message?: string; status?: number };
 
 /** The reason a provider gave for refusing, when its 403 body names one. */
 async function refusalMessage(response: Response): Promise<string | undefined> {
@@ -467,20 +496,22 @@ async function fetchJson(
   fetchImpl: QuotaFetch,
   url: string,
   headers: Record<string, string>,
+  init: { method?: string; body?: string } = {},
 ): Promise<HttpJson> {
   try {
     const response = await fetchImpl(url, {
+      ...init,
       headers,
       credentials: "omit",
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     });
-    if (response.status === 401) return { ok: false, errorKind: "auth", detail: "401" };
+    if (response.status === 401) return { ok: false, errorKind: "auth", detail: "401", status: 401 };
     if (response.status === 403) {
       const message = await refusalMessage(response);
-      return { ok: false, errorKind: "auth", detail: "403", ...(message ? { message } : {}) };
+      return { ok: false, errorKind: "auth", detail: "403", status: 403, ...(message ? { message } : {}) };
     }
-    if (response.status === 429) return { ok: false, errorKind: "rate_limited", detail: "429" };
-    if (!response.ok) return { ok: false, errorKind: "unavailable", detail: String(response.status) };
+    if (response.status === 429) return { ok: false, errorKind: "rate_limited", detail: "429", status: 429 };
+    if (!response.ok) return { ok: false, errorKind: "unavailable", detail: String(response.status), status: response.status };
     try {
       return { ok: true, body: await response.json() };
     } catch {
@@ -745,6 +776,190 @@ export async function pollGrokQuota(
   return freshResult("grok", credits.windows, { email: bearer.email, plan: credits.plan }, "billing response had no usage percent");
 }
 
+type OpenCodeConsoleTokens = {
+  accessToken: string;
+  refreshToken: string;
+  expiresInSeconds: number;
+};
+
+type OpenCodeRefreshOutcome =
+  | { kind: "ok"; account: OpenCodeConsoleAccount }
+  | { kind: "invalid_grant" }
+  | { kind: "unavailable"; failure: Extract<HttpJson, { ok: false }> };
+
+/**
+ * The last rotated pair per database, kept in memory until the row takes it.
+ * A write-back that loses a lock race is retried on the next poll with this
+ * pair; without it the stored refresh token would already be rotated away.
+ */
+type OpenCodeRotatedPair = OpenCodeConsoleTokens & {
+  usedRefreshToken: string;
+  expiresAtMs: number;
+};
+const openCodeRotatedPairs = new Map<string, OpenCodeRotatedPair>();
+/** One refresh per database at a time; a second poll awaits the first. */
+const openCodeRefreshes = new Map<string, Promise<OpenCodeRefreshOutcome>>();
+
+/**
+ * Renew the OpenCode console login with its own device-token endpoint, the
+ * same refresh the CLI runs on its next start. The endpoint rotates the
+ * refresh token, so the caller writes both back to the row it read them from;
+ * an in-memory-only refresh would break the CLI's stored login.
+ *
+ * A 400/401/403 is the endpoint saying the refresh token is gone (another
+ * process already used it, or the login was revoked); a timeout, network
+ * failure, 429 or 5xx is an outage and must not be shown as a sign-out.
+ */
+async function refreshOpenCodeConsoleTokens(
+  account: OpenCodeConsoleAccount,
+  resolved: Pick<ResolvedIo, "fetchImpl">,
+): Promise<{ kind: "ok"; tokens: OpenCodeConsoleTokens } | { kind: "invalid_grant" } | { kind: "unavailable"; failure: Extract<HttpJson, { ok: false }> }> {
+  const refreshToken = account.refreshToken?.trim();
+  if (!refreshToken) return { kind: "invalid_grant" };
+  const body = new URLSearchParams({
+    grant_type: "refresh_token",
+    refresh_token: refreshToken,
+    client_id: OPENCODE_CONSOLE_CLIENT_ID,
+  }).toString();
+  const response = await fetchJson(resolved.fetchImpl, OPENCODE_CONSOLE_REFRESH_URL, {
+    "Content-Type": "application/x-www-form-urlencoded",
+    Accept: "application/json",
+  }, { method: "POST", body });
+  if (!response.ok) {
+    if (response.status === 400 || response.status === 401 || response.status === 403) {
+      return { kind: "invalid_grant" };
+    }
+    return { kind: "unavailable", failure: response };
+  }
+  const payload = asRecord(response.body);
+  const accessToken = stringField(payload, "access_token");
+  const nextRefresh = stringField(payload, "refresh_token");
+  const expiresIn = finiteNumberOrNull(payload?.expires_in);
+  if (!accessToken || !nextRefresh || expiresIn == null || expiresIn <= 0) {
+    return { kind: "unavailable", failure: { ok: false, errorKind: "invalid_response", detail: "unreadable" } };
+  }
+  return { kind: "ok", tokens: { accessToken, refreshToken: nextRefresh, expiresInSeconds: expiresIn } };
+}
+
+/**
+ * Write a refreshed console token pair back to OpenCode's `account` row, only
+ * while it still holds the refresh token the refresh used. A different token
+ * means the CLI refreshed first: its pair is newer, so this write does
+ * nothing. A locked or read-only database leaves the row alone; the rotated
+ * pair stays in memory for the next poll to retry. Best effort, never throws.
+ */
+function persistOpenCodeConsoleTokens(
+  dbPath: string,
+  account: OpenCodeConsoleAccount,
+  usedRefreshToken: string,
+  tokens: OpenCodeConsoleTokens,
+  expiresAtMs: number,
+  nowMs: number,
+): boolean {
+  const id = account.id?.trim();
+  if (!id) return false;
+  let db: DatabaseSync | null = null;
+  try {
+    assertStorageAnswering(dbPath);
+    const { DatabaseSync } = loadNodeSqlite();
+    db = new DatabaseSync(dbPath);
+    db.exec("PRAGMA busy_timeout = 250");
+    const result = db.prepare(`
+      UPDATE account
+         SET access_token = ?, refresh_token = ?, token_expiry = ?, time_updated = ?
+       WHERE id = ? AND refresh_token = ?
+    `).run(
+      tokens.accessToken,
+      tokens.refreshToken,
+      expiresAtMs,
+      nowMs,
+      id,
+      usedRefreshToken,
+    );
+    return Number(result.changes) > 0;
+  } catch {
+    return false;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // A failed close cannot lose the token pair; the next poll retries it.
+    }
+  }
+}
+
+/**
+ * Renew one database's expired console login, once at a time. Re-reads the
+ * row under the lock first (the CLI or another poll may have refreshed it),
+ * reuses a rotated pair whose write-back failed, and treats a losing race as
+ * a reason to read the winner's pair rather than as a dead login.
+ */
+async function refreshOpenCodeConsoleAccount(
+  dbPath: string,
+  account: OpenCodeConsoleAccount,
+  resolved: Pick<ResolvedIo, "fetchImpl" | "readOpenCodeConsoleAccount" | "nowMs">,
+): Promise<OpenCodeRefreshOutcome> {
+  const key = pathKey(dbPath);
+  const running = openCodeRefreshes.get(key);
+  if (running) return running;
+  const run = (async (): Promise<OpenCodeRefreshOutcome> => {
+    const latest = await resolved.readOpenCodeConsoleAccount(dbPath, resolved.nowMs).catch(() => null);
+    if (latest && !latest.expired) return { kind: "ok", account: latest };
+    const current = latest?.expired ? latest : account;
+    const rotated = openCodeRotatedPairs.get(key);
+    if (rotated && current.refreshToken?.trim() === rotated.usedRefreshToken) {
+      if (rotated.expiresAtMs > resolved.nowMs) {
+        // The row still holds the token we already rotated; retry the write
+        // and keep using the pair instead of consuming the old token again.
+        persistOpenCodeConsoleTokens(dbPath, current, rotated.usedRefreshToken, rotated, rotated.expiresAtMs, resolved.nowMs);
+        return { kind: "ok", account: { ...current, accessToken: rotated.accessToken, refreshToken: rotated.refreshToken, expired: false } };
+      }
+      // The in-memory pair has also expired; refresh with its newer token but
+      // keep the database's older token as the compare-and-swap anchor.
+      return await refreshAndRecord(dbPath, { ...current, refreshToken: rotated.refreshToken }, resolved, rotated.usedRefreshToken);
+    }
+    return await refreshAndRecord(dbPath, current, resolved);
+  })().finally(() => {
+    if (openCodeRefreshes.get(key) === run) openCodeRefreshes.delete(key);
+  });
+  openCodeRefreshes.set(key, run);
+  return run;
+}
+
+async function refreshAndRecord(
+  dbPath: string,
+  account: OpenCodeConsoleAccount,
+  resolved: Pick<ResolvedIo, "fetchImpl" | "readOpenCodeConsoleAccount" | "nowMs">,
+  casRefreshToken = account.refreshToken?.trim() ?? "",
+): Promise<OpenCodeRefreshOutcome> {
+  const outcome = await refreshOpenCodeConsoleTokens(account, resolved);
+  if (outcome.kind === "ok") {
+    const expiresAtMs = resolved.nowMs + outcome.tokens.expiresInSeconds * 1000;
+    openCodeRotatedPairs.set(pathKey(dbPath), {
+      ...outcome.tokens,
+      usedRefreshToken: casRefreshToken,
+      expiresAtMs,
+    });
+    if (casRefreshToken) persistOpenCodeConsoleTokens(dbPath, account, casRefreshToken, outcome.tokens, expiresAtMs, resolved.nowMs);
+    return {
+      kind: "ok",
+      account: {
+        ...account,
+        accessToken: outcome.tokens.accessToken,
+        refreshToken: outcome.tokens.refreshToken,
+        expired: false,
+      },
+    };
+  }
+  if (outcome.kind === "invalid_grant") {
+    // A lost race means another process already rotated the token: use its
+    // pair if the row now holds one, instead of reporting the login dead.
+    const after = await resolved.readOpenCodeConsoleAccount(dbPath, resolved.nowMs).catch(() => null);
+    if (after && !after.expired) return { kind: "ok", account: after };
+  }
+  return outcome;
+}
+
 export async function pollOpenCodeQuota(
   _context: UsageProviderPollContext = { reason: "automatic" },
   io: ExtraQuotaIo = {},
@@ -773,25 +988,54 @@ export async function pollOpenCodeQuota(
   }
   // No API key. The Go plan rides on the OpenCode CLI's own console login, so
   // read that account out of `opencode.db` and use the console meters.
+  let lastFailure: UsageProviderPollResult | null = null;
   for (const dbPath of openCodeConsoleDbPaths(resolved)) {
-    const account = await resolved.readOpenCodeConsoleAccount(dbPath, resolved.nowMs);
+    let account = await resolved.readOpenCodeConsoleAccount(dbPath, resolved.nowMs);
     if (!account) continue;
+    if (account.expired) {
+      const outcome = await refreshOpenCodeConsoleAccount(dbPath, account, resolved);
+      if (outcome.kind === "invalid_grant") {
+        // The login is there but cannot be renewed. Say so instead of hiding
+        // OpenCode as if it were signed out, and keep looking at later stores.
+        lastFailure = {
+          windows: [],
+          errors: ["opencode: console session expired"],
+          errorKind: "auth",
+          source: "http",
+          authMessage: "OpenCode's console session expired; run `opencode` once to renew it.",
+        };
+        continue;
+      }
+      if (outcome.kind === "unavailable") {
+        // A timeout or outage is retryable, not a sign-out.
+        lastFailure = httpFailure("opencode", outcome.failure);
+        continue;
+      }
+      account = outcome.account;
+    }
     const response = await fetchJson(resolved.fetchImpl, OPENCODE_CONSOLE_GO_STATUS_URL, {
       Authorization: `Bearer ${account.accessToken}`,
       Accept: "application/json",
       ...(account.orgId ? { "x-org-id": account.orgId } : {}),
     });
-    if (!response.ok) return httpFailure("opencode", response);
+    if (!response.ok) {
+      lastFailure = httpFailure("opencode", response);
+      continue;
+    }
     const windows = parseOpenCodeConsoleGoStatus(response.body, resolved.nowMs, account.email);
     // A console account without a Go plan answers `access: null`: a signed-in
     // machine that simply has no subscription, so no row rather than an error.
     // A 200 that is malformed instead — no `access` key at all — is a bad
     // response, not a sign-out, so it falls through to `freshResult` and the
     // coordinator keeps the last unexpired windows instead of clearing them.
-    if (windows.length === 0 && asRecord(response.body)?.access === null) return notSignedIn();
+    if (windows.length === 0 && asRecord(response.body)?.access === null) {
+      // A later store with no plan does not prove an earlier failure is gone.
+      lastFailure ??= notSignedIn();
+      continue;
+    }
     return freshResult("opencode", windows, { email: account.email }, "usage response had no windows");
   }
-  return notSignedIn();
+  return lastFailure ?? notSignedIn();
 }
 
 /** Returns one completed Droid session's provider-recorded Factory credits. */
