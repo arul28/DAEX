@@ -50,7 +50,7 @@ export class BoundedRingBuffer<T> {
   private count = 0;
 
   constructor(capacity: number) {
-    this.capacity = Math.max(1, Math.floor(capacity));
+    this.capacity = Number.isFinite(capacity) ? Math.max(1, Math.floor(capacity)) : 1;
     this.items = new Array<T | undefined>(this.capacity);
   }
 
@@ -70,7 +70,7 @@ export class BoundedRingBuffer<T> {
   }
 
   toArray(limit = this.capacity): T[] {
-    if (this.count === 0 || limit <= 0) return [];
+    if (this.count === 0 || !Number.isFinite(limit) || limit <= 0) return [];
     const take = Math.min(this.count, Math.floor(limit));
     const startOffset = this.count - take;
     const out = new Array<T>(take);
@@ -121,9 +121,13 @@ export class DiagnosticFloodGate {
     windowMs?: number;
     logThrottleMs?: number;
   }) {
-    this.maxPerWindow = Math.max(1, Math.floor(options.maxPerWindow));
-    this.windowMs = Math.max(1, Math.floor(options.windowMs ?? DIAGNOSTIC_FLOOD_WINDOW_MS));
-    this.logThrottleMs = Math.max(1, Math.floor(options.logThrottleMs ?? DIAGNOSTIC_FLOOD_LOG_THROTTLE_MS));
+    this.maxPerWindow = Number.isFinite(options.maxPerWindow) ? Math.max(1, Math.floor(options.maxPerWindow)) : 1;
+    const rawWindowMs = options.windowMs ?? DIAGNOSTIC_FLOOD_WINDOW_MS;
+    this.windowMs = Number.isFinite(rawWindowMs) ? Math.max(1, Math.floor(rawWindowMs)) : DIAGNOSTIC_FLOOD_WINDOW_MS;
+    const rawLogThrottleMs = options.logThrottleMs ?? DIAGNOSTIC_FLOOD_LOG_THROTTLE_MS;
+    this.logThrottleMs = Number.isFinite(rawLogThrottleMs)
+      ? Math.max(1, Math.floor(rawLogThrottleMs))
+      : DIAGNOSTIC_FLOOD_LOG_THROTTLE_MS;
   }
 
   get limit(): number {
@@ -189,7 +193,7 @@ export function setBoundedMapEntry<K, V>(
   value: V,
   maxSize: number,
 ): boolean {
-  const cap = Math.max(1, Math.floor(maxSize));
+  const cap = Number.isFinite(maxSize) ? Math.max(1, Math.floor(maxSize)) : 1;
   if (map.has(key)) {
     map.set(key, value);
     return false;

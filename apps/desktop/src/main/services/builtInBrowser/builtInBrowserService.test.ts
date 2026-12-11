@@ -2973,6 +2973,8 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
     fakes.clearSessionEventHandlers();
     fakes.clearPermissionHandlers();
     fakes.openExternal.mockClear();
+    fakes.appIsReady.mockReset();
+    fakes.appIsReady.mockReturnValue(false);
     fakes.appGetPath.mockClear();
     fakes.appGetPath.mockImplementation((name: string) => name === "downloads" ? "/Users/test/Downloads" : "/tmp");
   });
@@ -3085,6 +3087,7 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
       expect(collector.events.filter((event) => event.type === "diagnostics")).toHaveLength(0);
     } finally {
       service.dispose();
+      fakes.appIsReady.mockReturnValue(false);
       vi.useRealTimers();
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
@@ -3238,13 +3241,22 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
 
       // Switching to a sleeping restored tab wakes and loads it on demand.
       const firstTabId = status.tabs[0]!.id;
+      const secondTabId = status.tabs[1]!.id;
       await restoredService.switchTab({ tabId: firstTabId }, restoredBrowserWin);
       expect(fakes.webContentsInstances[0]?.loadURLCalls.map((call) => call.url)).toEqual([
         "https://bg-one.test/dashboard",
       ]);
       expect(restoredService.getStatus(restoredBrowserWin).tabs[0]?.sleeping).toBe(false);
+
+      // Navigating a sleeping tab directly loads only the new URL without waking the old URL first.
+      await restoredService.navigate({ tabId: secondTabId, url: "https://fresh.test/page" }, restoredBrowserWin);
+      expect(fakes.webContentsInstances[1]?.loadURLCalls.map((call) => call.url)).toEqual([
+        "https://fresh.test/page",
+      ]);
+      expect(restoredService.getStatus(restoredBrowserWin).tabs[1]?.sleeping).toBe(false);
       restoredService.dispose();
     } finally {
+      fakes.appIsReady.mockReturnValue(false);
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });

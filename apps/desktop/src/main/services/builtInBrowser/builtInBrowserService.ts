@@ -3330,7 +3330,23 @@ function createBuiltInBrowserWindowService(args: {
   const tabForWebContents = (wc: WebContents): BrowserTabState | null => {
     const id = wc.id;
     if (typeof id !== "number" || !Number.isFinite(id)) return null;
-    return lookupLiveTabByWebContentsId(id);
+    const indexed = tabsByWebContentsId.get(id);
+    if (indexed && indexed.webContents === wc) {
+      if (!wc.isDestroyed()) return indexed;
+      tabsByWebContentsId.delete(id);
+      pruneDestroyedTabs();
+      return null;
+    }
+    for (const entry of tabs) {
+      if (entry.webContents !== wc) continue;
+      if (wc.isDestroyed()) {
+        pruneDestroyedTabs();
+        return null;
+      }
+      tabsByWebContentsId.set(id, entry);
+      return entry;
+    }
+    return null;
   };
 
   /** The pane shows this tab in a window the person can see (focused or not). */
@@ -7331,6 +7347,11 @@ function createBuiltInBrowserWindowService(args: {
     assignTabGroupLane(tab, input);
     armAgentNavigationGuard(tab, input);
     const wc = tab.webContents;
+    // Clear sleep state BEFORE attaching the view so `attachViewsToCurrentWindow`
+    // never fires a racing `wakeTab(oldUrl)` right ahead of `loadUrlSafely(targetUrl)`.
+    tab.sleeping = null;
+    tab.lastUsedAtMs = Date.now();
+    setTabBackgroundThrottling(tab, false);
     attachViewsToCurrentWindow();
     void noteDemoAction(tab, input, "navigate", { label: demoUrlHost(targetUrl) });
     addSentryBreadcrumb("browser", "navigate: loading", { origin: urlForBrowserLog(targetUrl) });
