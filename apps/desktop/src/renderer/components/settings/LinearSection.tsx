@@ -347,12 +347,13 @@ export function LinearSection() {
         announceLinearConnectionChanged();
         if (session.connection?.connected) void loadProjects();
         else void loadStatus();
-        return;
+        return "stop";
       }
       if (session.status === "failed" || session.status === "expired") {
         setOauthSessionIdState(null);
         setOauthStartingState(false);
         showToast({ tone: "error", title: "Linear sign-in failed", message: session.error ?? "OAuth failed." });
+        return "stop";
       }
     },
   });

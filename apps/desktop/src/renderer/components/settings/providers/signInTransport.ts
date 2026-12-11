@@ -217,6 +217,9 @@ export function useHasActiveSignIn(): boolean {
  * is hidden (user switched tabs/apps) and firing immediately when the page
  * becomes visible or comes back online.
  *
+ * - Returning `"stop"` from `poll` signals the flow reached a terminal state
+ *   (completed/failed/expired), stopping the loop immediately and skipping any
+ *   pending `onTimeout` check on that tick.
  * - Returning `false` from `poll` signals a transient reconnect so the next
  *   tick uses `reconnectIntervalMs` and `onReconnecting?.(true)` fires.
  * - Returning a positive `number` overrides the next delay in milliseconds
@@ -244,7 +247,7 @@ export function useSignInPoll({
   /** Optional overall deadline. Never expires while the tab is hidden without first running a final visible poll on return. */
   timeoutMs?: number;
   onTimeout?: () => void;
-  poll: () => Promise<boolean | number | void> | boolean | number | void;
+  poll: () => Promise<"stop" | boolean | number | void> | "stop" | boolean | number | void;
   onReconnecting?: (reconnecting: boolean) => void;
   onError?: (error: unknown) => void;
 }): void {
@@ -297,6 +300,11 @@ export function useSignInPoll({
       try {
         const result = await pollRef.current();
         if (cancelled) return;
+        if (result === "stop") {
+          stoppedByFatalError = true;
+          onReconnectingRef.current?.(false);
+          return;
+        }
         if (result === false) {
           onReconnectingRef.current?.(true);
           nextDelayMs = reconnectIntervalMs;

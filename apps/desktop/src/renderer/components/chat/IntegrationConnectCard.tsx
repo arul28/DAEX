@@ -135,9 +135,12 @@ function useLinearOAuth(onSignedIn: () => void): {
       if (session.status === "completed") {
         setState({ phase: "done" });
         onSignedInRef.current();
-      } else if (session.status === "failed" || session.status === "expired") {
+        return "stop";
+      }
+      if (session.status === "failed" || session.status === "expired") {
         setState({ phase: "idle" });
         setError(session.error ?? "The sign-in did not finish. Try again.");
+        return "stop";
       }
     },
   });
