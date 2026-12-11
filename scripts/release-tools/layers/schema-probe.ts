@@ -24,7 +24,8 @@ function canonicalRows(rows: MasterRow[]): Array<{ type: string; name: string; t
       type: row.type,
       name: row.name,
       table: row.tbl_name,
-      sql: String(row.sql).replace(/\s+/g, " ").trim(),
+      // As SQLite stores it: quoted defaults keep every character.
+      sql: String(row.sql),
     }))
     .sort((a, b) => (a.type + a.name < b.type + b.name ? -1 : a.type + a.name > b.type + b.name ? 1 : 0));
 }

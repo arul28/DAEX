@@ -33,7 +33,8 @@ export function sha256Hex(bytes) {
 
 /** Forward-slash relative path with no empty, `.` or `..` segment; null when unsafe. */
 export function safeRelativePath(relPath) {
-  if (typeof relPath !== "string" || !relPath || relPath.includes("\0") || relPath.includes("\\")) return null;
+  // No control characters: a newline would also break a PAX path record.
+  if (typeof relPath !== "string" || !relPath || /[\u0000-\u001f\u007f]/.test(relPath) || relPath.includes("\\")) return null;
   if (relPath.startsWith("/") || /^[A-Za-z]:/.test(relPath)) return null;
   const parts = relPath.split("/");
   if (parts.some((part) => !part || part === "." || part === "..")) return null;
@@ -280,8 +281,8 @@ const SEQ_VERSION = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
  * the releases: `((major*1000 + minor)*1000 + patch)*1000 + n`, where n is the
  * beta number (`-beta.N`, previews `-beta.0.preview.R` count as 0) and 999 for
  * a stable release. 1.2.145-beta.1 is 1002145001; 1.2.145 is 1002145999, above
- * every 1.2.145 beta and below 1.2.146-beta.1. `build-signed-layers.mjs` also
- * refuses a seq that is not above every earlier published layer release.
+ * every 1.2.145 beta and below 1.2.146-beta.1. `build-signed-layers.mjs`
+ * checks every published layer release against this rule (assertSeqHistory).
  */
 export function layerSeqForVersion(version) {
   const match = SEQ_VERSION.exec(String(version ?? "").trim().replace(/^v/, ""));
@@ -307,13 +308,21 @@ export function layerSeqForVersion(version) {
  * concatenated data). `unpacked` entries live in `<asar>.unpacked/`.
  */
 export function openAsar(asarPath) {
+  const readExactly = (fd, length, position) => {
+    const out = Buffer.alloc(length);
+    let done = 0;
+    while (done < length) {
+      const read = fs.readSync(fd, out, done, length - done, position + done);
+      if (read === 0) throw new Error(`${asarPath} ends early (wanted ${length} bytes at ${position}).`);
+      done += read;
+    }
+    return out;
+  };
   const fd = fs.openSync(asarPath, "r");
   try {
-    const sizeBuf = Buffer.alloc(8);
-    fs.readSync(fd, sizeBuf, 0, 8, 0);
+    const sizeBuf = readExactly(fd, 8, 0);
     const headerPickleSize = sizeBuf.readUInt32LE(4);
-    const headerBuf = Buffer.alloc(headerPickleSize);
-    fs.readSync(fd, headerBuf, 0, headerPickleSize, 8);
+    const headerBuf = readExactly(fd, headerPickleSize, 8);
     const jsonLength = headerBuf.readUInt32LE(4);
     const header = JSON.parse(headerBuf.subarray(8, 8 + jsonLength).toString("utf8"));
     const dataOffset = 8 + headerPickleSize;
@@ -333,14 +342,12 @@ export function openAsar(asarPath) {
           const unpackedPath = path.join(`${asarPath}.unpacked`, ...relPath.split("/"));
           return fs.existsSync(unpackedPath) ? fs.readFileSync(unpackedPath) : null;
         }
-        const out = Buffer.alloc(node.size);
         const handle = fs.openSync(asarPath, "r");
         try {
-          fs.readSync(handle, out, 0, node.size, dataOffset + Number(node.offset));
+          return readExactly(handle, node.size, dataOffset + Number(node.offset));
         } finally {
           fs.closeSync(handle);
         }
-        return out;
       },
     };
   } finally {

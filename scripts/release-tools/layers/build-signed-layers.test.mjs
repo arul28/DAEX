@@ -109,7 +109,8 @@ test("signed desktop code + media and the brain pass the shipped verifier; patch
   makeFixture(root, { version: "1.2.145-beta.1", active: keys.spki });
   const first = await buildSignedLayers({
     root, tag: "v1.2.145-beta.1", outDir: path.join(previous, "v1.2.145-beta.1"), signingKeyPem: keys.pem,
-    requireSigning: true, shellCompat: { ...SHELL_COMPAT }, createdAt: "2026-12-11T00:00:00.000Z",
+    requireSigning: true, previousDir: path.join(scratch, "no-history-yet"), shellCompat: { ...SHELL_COMPAT },
+    createdAt: "2026-12-11T00:00:00.000Z",
   });
   assert.equal(first.release.seq, 1002145001);
   assert.equal(first.release.kind, "desktop_and_brain");
@@ -174,14 +175,27 @@ test("signed desktop code + media and the brain pass the shipped verifier; patch
   const rebuilt = zstdApplyPatch(baseTar, fs.readFileSync(path.join(outDir, name(patch.url))), patch.windowLog);
   assert.equal(sha256Hex(rebuilt), release.desktop.tarSha256);
 
-  // seq must grow past every published layer release; a real release must sign
-  // with the baked key and nothing else.
+  // seq follows the version, so a stable published after a later beta is
+  // valid; a published release that breaks the rule, or does not verify,
+  // stops a signed release, and so does a missing history.
   makeFixture(root, { version: "1.2.144", active: keys.spki });
-  await assert.rejects(
-    buildSignedLayers({ root, tag: "v1.2.144", outDir: path.join(scratch, "old"), signingKeyPem: keys.pem, previousDir: previous, shellCompat: SHELL_COMPAT }),
-    /not above the newest published layer seq/,
-  );
+  const late = await buildSignedLayers({
+    root, tag: "v1.2.144", outDir: path.join(scratch, "late-stable"), signingKeyPem: keys.pem, requireSigning: true,
+    previousDir: previous, shellCompat: { ...SHELL_COMPAT, shellVersion: "1.2.144" },
+  });
+  assert.equal(late.release.seq, 1002144999);
+  const forged = path.join(scratch, "forged");
+  fs.cpSync(previous, forged, { recursive: true });
+  const forgedIndex = path.join(forged, "v1.2.145-beta.1", "layer-release.json");
+  const forgedRelease = JSON.parse(fs.readFileSync(forgedIndex, "utf8"));
+  const forgedBytes = Buffer.from(JSON.stringify({ ...forgedRelease, seq: 1002199000 }));
+  fs.writeFileSync(forgedIndex, forgedBytes);
   makeFixture(root, { version: "1.2.146-beta.1", active: keys.spki });
+  const signed = { root, tag: "v1.2.146-beta.1", signingKeyPem: keys.pem, requireSigning: true, shellCompat: SHELL_COMPAT };
+  await assert.rejects(buildSignedLayers({ ...signed, outDir: path.join(scratch, "f1"), previousDir: forged }), /does not verify against the baked keys/);
+  fs.writeFileSync(`${forgedIndex}.sig`, crypto.sign(null, forgedBytes, crypto.createPrivateKey(keys.pem)).toString("base64"));
+  await assert.rejects(buildSignedLayers({ ...signed, outDir: path.join(scratch, "f2"), previousDir: forged }), /not 1002145001 for its version/);
+  await assert.rejects(buildSignedLayers({ ...signed, outDir: path.join(scratch, "f3") }), /needs its layer history/);
   await assert.rejects(
     buildSignedLayers({ root, tag: "v1.2.146-beta.1", outDir: path.join(scratch, "x"), requireSigning: true, shellCompat: SHELL_COMPAT }),
     /DAEX_LAYER_SIGNING_PRIVATE_KEY_ACTIVE is required/,
@@ -250,9 +264,18 @@ test("schemaFingerprint boots the real database and reads every DDL literal; seq
   ].join("\n");
   write(root, "apps/desktop/src/main/store.ts", source("note"));
   const before = collectSourceDdl(root);
-  assert.deepEqual(before, [{ file: "apps/desktop/src/main/store.ts", statements: ["create table if not exists ${t} (id text primary key, note text)"] }]);
+  assert.deepEqual(before, [{ file: "apps/desktop/src/main/store.ts", statements: ["create table if not exists ${T} (id text primary key, note text)"] }]);
   write(root, "apps/desktop/src/main/store.ts", source("detail"));
   assert.notDeepEqual(collectSourceDdl(root), before, "a changed column changes the fingerprint input");
+  const nested = (type) => `db.run(\`create table \${\`p_\${suffix}\`} (id ${type})\`);\n`;
+  write(root, "apps/desktop/src/main/store.ts", nested("integer"));
+  const nestedBefore = collectSourceDdl(root);
+  write(root, "apps/desktop/src/main/store.ts", nested("text"));
+  assert.notDeepEqual(collectSourceDdl(root), nestedBefore, "a nested template never hides the outer DDL");
+  write(root, "apps/desktop/src/main/store.ts", "db.run(\"alter table t add column c text default 'a b'\");\n");
+  const quoted = collectSourceDdl(root);
+  write(root, "apps/desktop/src/main/store.ts", "db.run(\"alter table t add column c text default 'a  b'\");\n");
+  assert.notDeepEqual(collectSourceDdl(root), quoted, "a quoted default keeps every space");
   fs.rmSync(root, { recursive: true, force: true });
 
   const versions = ["1.2.144-beta.5", "1.2.144", "1.2.145-beta.0.preview.9", "1.2.145-beta.1", "1.2.145-beta.12", "1.2.145", "1.3.0-beta.1"];

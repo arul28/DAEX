@@ -13,7 +13,8 @@
 //   overrides, Electron and native tooling devDependencies; never the version);
 //   every tracked file under apps/desktop/{native,vendor,build,scripts},
 //   apps/desktop/resources (not agent-skills or the CLI help, which ship in the
-//   brain layer), apps/ade-cli/build and apps/desktop/electron.cjs; and the
+//   brain layer), apps/ade-cli/build, apps/desktop/electron.cjs, both
+//   tsup.config.ts files and scripts/build (the bundle plugins); and the
 //   source inputs of the three shell bundles that never come from a layer
 //   (dist/main/bootShim.cjs, Resources/ade-cli/cli.cjs, layer-exec.cjs).
 //   Inputs are hashed from disk after the release stamps (version, beta icon).
@@ -42,6 +43,10 @@ export const SHELL_NATIVE_PATHS = [
   "apps/desktop/resources",
   "apps/ade-cli/build",
   "apps/desktop/electron.cjs",
+  // The build settings and plugins that compile the three shell bundles.
+  "apps/desktop/tsup.config.ts",
+  "apps/ade-cli/tsup.config.ts",
+  "scripts/build",
 ];
 const SHELL_NATIVE_EXCLUDED = [
   /^apps\/desktop\/resources\/agent-skills\//,
@@ -68,7 +73,12 @@ function readJson(file) {
 }
 
 function gitLsFiles(root, paths) {
-  const raw = execFileSync("git", ["ls-files", "-z", "--", ...paths], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  const raw = execFileSync("git", ["ls-files", "-z", "--", ...paths], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true,
+  });
   return raw.split("\0").filter(Boolean);
 }
 
@@ -96,6 +106,7 @@ export function readElectronAbi(root = repoRoot) {
       encoding: "utf8",
       env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
       timeout: 60_000,
+      windowsHide: true,
     });
     if (probe.status === 0) {
       const versions = JSON.parse(String(probe.stdout).trim());

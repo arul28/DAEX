@@ -26,7 +26,8 @@
 // shell, and machines where the signed v<version> JS layers run on an older,
 // compatible shell. Both report Sentry release `ade@<version>` (a layer
 // process reports its effective version), so every check above covers both;
-// the "ran" note splits the launches by the `layer_applied` log attribute.
+// the "ran" note splits the launches by the `layerApplied` log attribute
+// (`app.started`, main.ts).
 //
 // Exit 0: PASS. Exit 1: FAIL (the reasons are printed). Exit 2: the gate
 // could not run (no token, Sentry unreachable, unknown version): never read
@@ -242,7 +243,7 @@ export async function evaluateBetaGate({
   /** Splits launches into full-shell and layer-applied; a failed split only drops the note. */
   async function launchPopulations(launchCount) {
     try {
-      const { rows } = await logs(ids, `release:${release} message:[app.started,brain.started] layer_applied:true`, ["count()"]);
+      const { rows } = await logs(ids, `release:${release} message:[app.started,brain.started] layerApplied:true`, ["count()"]);
       const layered = Math.min(launchCount, rows.reduce((sum, row) => sum + Number(row["count()"] ?? 0), 0));
       return { layered, note: ` (${launchCount - layered} full-shell, ${layered} layer-applied)` };
     } catch {

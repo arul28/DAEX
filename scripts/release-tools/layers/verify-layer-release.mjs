@@ -62,15 +62,30 @@ export function verifyLayerAssets(dir, { allowUnsigned = false, root = repoRoot 
       return null;
     }
     const archive = fs.readFileSync(file);
-    if (sha256Hex(archive) !== info.archiveSha256) problems.push(`${name} does not match archiveSha256`);
+    if (sha256Hex(archive) !== info.archiveSha256) {
+      problems.push(`${name} does not match archiveSha256`);
+      return null;
+    }
     if (info.archiveBytes !== undefined && archive.length !== info.archiveBytes) problems.push(`${name} is not archiveBytes long`);
-    const tar = zstdUnarchive(archive);
+    let tar;
+    let entries;
+    try {
+      tar = zstdUnarchive(archive);
+      entries = unpackTar(tar);
+    } catch (error) {
+      problems.push(`${name} does not unpack: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
     if (sha256Hex(tar) !== info.tarSha256) problems.push(`${name} does not unpack to tarSha256`);
     if (info.tarBytes !== undefined && tar.length !== info.tarBytes) problems.push(`${name} does not unpack to tarBytes`);
-    return new Map(unpackTar(tar).map((entry) => [entry.path, entry.bytes]));
+    return new Map(entries.map((entry) => [entry.path, entry.bytes]));
   };
 
-  const media = readArchive("media", release.media);
+  // Every release carries all three; a missing record is never skipped.
+  for (const component of ["desktop", "brain", "media"]) {
+    if (!release[component]) problems.push(`layer-release.json has no ${component} record`);
+  }
+  const media = release.media ? readArchive("media", release.media) : null;
   const layers = {};
   for (const component of ["desktop", "brain"]) {
     const info = release[component];

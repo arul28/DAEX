@@ -335,7 +335,9 @@ export function normalizeLayerOffer(raw: unknown, now: number): LayerOffer {
   const kind = LAYER_OFFER_KINDS.find((value) => value === raw.kind);
   if (!kind) throw new RingValidationError(`layerOffer kind must be one of ${LAYER_OFFER_KINDS.join(", ")}.`);
   const offer: LayerOffer = { releaseUrl, signatureUrl, version, tag, seq: raw.seq, shellCompat: raw.shellCompat, kind, updatedAt: now };
-  if (JSON.stringify(offer).length > MAX_LAYER_OFFER_BYTES) throw new RingValidationError("layerOffer exceeds size limit.");
+  if (new TextEncoder().encode(JSON.stringify(offer)).byteLength > MAX_LAYER_OFFER_BYTES) {
+    throw new RingValidationError("layerOffer exceeds size limit.");
+  }
   return offer;
 }
 

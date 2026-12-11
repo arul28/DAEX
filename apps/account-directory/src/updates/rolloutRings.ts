@@ -672,12 +672,17 @@ export async function setRingLayerOffer(
   const offerJson = offer ? JSON.stringify(offer) : null;
   // The auto condition and the kept mark live in the UPDATE itself: an owner
   // who clears the mark between the read above and this write wins.
+  // An automatic offer also never replaces a newer one: a late job of an older
+  // release finds a higher stored seq and changes nothing.
   const auto = args.auto === undefined ? null : (args.auto ? 1 : 0);
+  const autoGuard = args.onlyIfAuto && offer
+    ? " and auto_layer_offer = 1 and coalesce(json_extract(layer_offer_json, '$.seq'), 0) < ?"
+    : "";
   const results = await db.batch(selected.map((row) => db.prepare(`
     update update_rings
        set layer_offer_json = ?, auto_layer_offer = coalesce(?, auto_layer_offer)
-     where app_id = ? and track = ? and ring_name = ? and platform = ?${args.onlyIfAuto ? " and auto_layer_offer = 1" : ""}
-  `).bind(offerJson, auto, appId, track, ringName, row.platform)));
+     where app_id = ? and track = ? and ring_name = ? and platform = ?${autoGuard}
+  `).bind(offerJson, auto, appId, track, ringName, row.platform, ...(autoGuard ? [offer!.seq] : []))));
   return {
     changed: selected
       .filter((_row, index) => (results[index]?.meta?.changes ?? 0) > 0)

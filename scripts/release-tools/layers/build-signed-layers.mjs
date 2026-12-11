@@ -22,6 +22,10 @@
 //                                three betas and the current stable, when their tars
 //                                download (best effort).
 //   layer-release.json (+ .sig)  the signed index of all of the above.
+//
+// A signed release reads every earlier signed layer release first (GitHub,
+// or --previous-dir in tests) and stops if one does not verify or breaks the
+// seq rule (assertSeqHistory).
 //   shell-compat.json            also stamped into apps/desktop/dist/shell-compat.json.
 //
 // The key is DAEX_LAYER_SIGNING_PRIVATE_KEY_ACTIVE (PKCS8 PEM). Without it the
@@ -194,6 +198,7 @@ async function loadPreviousReleases({ repo, fromGithub, dir, currentTag, keys })
       const file = path.join(releaseDir, LAYER_RELEASE_FILE);
       if (!fs.existsSync(file)) continue;
       candidates.push({
+        label: name,
         bytes: fs.readFileSync(file),
         signature: fs.readFileSync(path.join(releaseDir, LAYER_RELEASE_SIGNATURE_FILE), "utf8"),
         prerelease: name.includes("-"),
@@ -224,6 +229,7 @@ async function loadPreviousReleases({ repo, fromGithub, dir, currentTag, keys })
         const signature = asset(LAYER_RELEASE_SIGNATURE_FILE);
         if (!index || !signature) continue;
         candidates.push({
+          label: release.tag_name,
           bytes: await download(index.browser_download_url),
           signature: (await download(signature.browser_download_url)).toString("utf8"),
           prerelease: Boolean(release.prerelease),
@@ -234,22 +240,42 @@ async function loadPreviousReleases({ repo, fromGithub, dir, currentTag, keys })
     }
   }
   const verified = [];
+  const unverifiable = [];
   for (const candidate of candidates) {
-    let release;
+    let release = null;
     try {
       release = JSON.parse(candidate.bytes.toString("utf8"));
     } catch {
-      continue;
+      release = null;
     }
-    const publicKey = publicKeyForKeyId(keys, release.keyId);
-    if (!publicKey || !verifySignature(candidate.bytes, candidate.signature, publicKey)) {
-      console.warn(`[layers] Ignoring ${release.tag ?? "a release"}: its layer-release.json signature does not verify.`);
+    const publicKey = release ? publicKeyForKeyId(keys, release.keyId) : null;
+    if (!release || !publicKey || !verifySignature(candidate.bytes, candidate.signature, publicKey)) {
+      unverifiable.push(candidate.label);
       continue;
     }
     if (release.tag === currentTag || PREVIEW_TAG.test(String(release.tag))) continue;
     verified.push({ ...candidate, release });
   }
-  return verified.sort((a, b) => b.release.seq - a.release.seq);
+  return { previous: verified.sort((a, b) => b.release.seq - a.release.seq), unverifiable };
+}
+
+/**
+ * The seq rule every published layer release must keep: its seq is the one
+ * `layerSeqForVersion` gives its version, and no two releases share a seq.
+ * seq therefore orders exactly like the versions, whichever is published
+ * first (a stable can go public after a later beta), and a client's
+ * anti-downgrade floor never accepts an older version after a newer one.
+ */
+export function assertSeqHistory(tag, seq, previous) {
+  for (const entry of previous) {
+    const expected = layerSeqForVersion(entry.release.version);
+    if (entry.release.seq !== expected) {
+      throw new Error(`Published layer release ${entry.release.tag} has seq ${entry.release.seq}, not ${expected} for its version.`);
+    }
+    if (entry.release.seq === seq) {
+      throw new Error(`Layer seq ${seq} for ${tag} is already used by published ${entry.release.tag}.`);
+    }
+  }
 }
 
 /** The last three betas and the newest stable, newest first. */
@@ -348,21 +374,24 @@ export async function buildSignedLayers({
   const compat = shellCompat ?? await computeShellCompat(root);
   fs.writeFileSync(path.join(root, "apps", "desktop", "dist", "shell-compat.json"), `${JSON.stringify(compat, null, 2)}\n`);
 
+  // A real release must check its seq against the whole published history;
+  // without a readable history it stops instead of signing blind.
+  const strictHistory = requireSigning && !PREVIEW_TAG.test(tag);
+  if (strictHistory && !previousFromGithub && !previousDir) {
+    throw new Error("A signed release needs its layer history: pass --previous-from-github (or --previous-dir).");
+  }
   let previous = [];
   try {
-    previous = await loadPreviousReleases({ repo, fromGithub: previousFromGithub, dir: previousDir, currentTag: tag, keys });
+    const history = await loadPreviousReleases({ repo, fromGithub: previousFromGithub, dir: previousDir, currentTag: tag, keys });
+    if (history.unverifiable.length > 0) {
+      throw new Error(`layer-release.json of ${history.unverifiable.join(", ")} does not verify against the baked keys`);
+    }
+    previous = history.previous;
+    assertSeqHistory(tag, seq, previous);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    // A real release must prove its seq is above every published one; without
-    // the history it cannot, so it stops instead of publishing blind.
-    if (requireSigning && !PREVIEW_TAG.test(tag)) throw new Error(`Earlier layer releases are unavailable: ${reason}`);
-    console.warn(`[layers] Earlier layer releases are unavailable (${reason}); no patches and no seq check.`);
-  }
-  const newestSeq = previous[0]?.release.seq ?? 0;
-  if (seq <= newestSeq) {
-    const message = `Layer seq ${seq} for ${version} is not above the newest published layer seq ${newestSeq} (${previous[0].release.tag}).`;
-    if (!PREVIEW_TAG.test(tag)) throw new Error(message);
-    console.warn(`[layers] ${message} A preview is never offered automatically; continuing.`);
+    if (strictHistory) throw new Error(`Layer history check failed: ${reason}`);
+    console.warn(`[layers] Layer history check failed (${reason}); a preview or unsigned build continues without it.`);
   }
   const minShellVersion = resolveMinShellVersion(version, compat, previous);
 

@@ -571,6 +571,12 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     });
     expect(((await auto.json()) as { changed: unknown[] }).changed).toHaveLength(1);
     expect((await managed(FOUNDER)).layerOffer?.version).toBe("1.2.145-beta.2");
+    // A late automatic job of an older release never replaces a newer offer.
+    const stale = await h.admin("POST", "/updates/admin/set-layer-offer", {
+      track: "beta", ringName: "founder", layerOffer: offer("1.2.145-beta.1", 1002145001), onlyIfAuto: true,
+    });
+    expect(((await stale.json()) as { changed: unknown[] }).changed).toHaveLength(0);
+    expect((await managed(FOUNDER)).layerOffer?.version).toBe("1.2.145-beta.2");
     await h.admin("POST", "/updates/admin/clear-layer-offer", { track: "beta", ringName: "founder", auto: false });
     expect((await managed(FOUNDER)).layerOffer).toBeNull();
     const notAuto = await h.admin("POST", "/updates/admin/set-layer-offer", {

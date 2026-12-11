@@ -31,7 +31,8 @@ const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 /**
  * String and template literal bodies of a JS/TS source, skipping comments. A
  * template keeps its `${...}` expression text, so a renamed table constant
- * still changes the result.
+ * still changes the result. Each open template keeps its own text, so a
+ * template nested inside `${...}` never splits the outer one.
  */
 export function stringLiterals(source) {
   const out = [];
@@ -80,7 +81,8 @@ export function stringLiterals(source) {
   const pushTemplatePart = (part) => {
     pending = pending === null ? part.text : `${pending}${part.text}`;
     if (part.open) {
-      templateDepths.push({ depth: braceDepth, start: index });
+      templateDepths.push({ depth: braceDepth, start: index, text: pending });
+      pending = null;
       braceDepth += 1;
     } else {
       out.push(pending);
@@ -115,7 +117,7 @@ export function stringLiterals(source) {
       const open = templateDepths[templateDepths.length - 1];
       if (open && open.depth === braceDepth) {
         templateDepths.pop();
-        pending = `${pending ?? ""}${source.slice(open.start, index)}}`;
+        pending = `${open.text}${source.slice(open.start, index)}}`;
         index += 1;
         pushTemplatePart(readTemplate());
         continue;
@@ -138,7 +140,7 @@ function listSourceFiles(root, relDir, out) {
   }
 }
 
-/** `[{ file, statements }]` of normalized DDL string literals, sorted. */
+/** `[{ file, statements }]` of the DDL string literals as written, sorted. */
 export function collectSourceDdl(root = repoRoot, roots = DDL_SOURCE_ROOTS) {
   const files = [];
   for (const relDir of roots) listSourceFiles(root, relDir, files);
@@ -146,11 +148,9 @@ export function collectSourceDdl(root = repoRoot, roots = DDL_SOURCE_ROOTS) {
   for (const file of files.sort()) {
     const source = fs.readFileSync(path.join(root, file), "utf8");
     if (!DDL_PATTERN.test(source)) continue;
-    const statements = [...new Set(
-      stringLiterals(source)
-        .filter((text) => DDL_PATTERN.test(text))
-        .map((text) => text.replace(/\s+/g, " ").trim().toLowerCase()),
-    )].sort();
+    // The literal text as written: any edit to it, even inside a quoted
+    // default value, changes the fingerprint.
+    const statements = [...new Set(stringLiterals(source).filter((text) => DDL_PATTERN.test(text)))].sort();
     if (statements.length > 0) result.push({ file, statements });
   }
   return result;
@@ -180,6 +180,7 @@ export async function bootSchema(root = repoRoot) {
       cwd: root,
       encoding: "utf8",
       env: { ...process.env, ADE_HOME: path.join(scratch, "ade-home"), DO_NOT_TRACK: "1" },
+      windowsHide: true,
     });
     if (result.status !== 0) {
       throw new Error(`schema-probe failed (exit ${result.status}): ${String(result.stderr).trim().slice(-2000)}`);

@@ -380,7 +380,10 @@ work; this section is the wire contract it reads.
   digest>`.
 - **`seq`**: `((major*1000 + minor)*1000 + patch)*1000 + n`, where `n` is the
   beta number and 999 for a stable release (`1.2.145-beta.1` is `1002145001`).
-  CI refuses a `seq` that is not above every published signed layer release.
+  A signed release reads every earlier signed layer release and stops when one
+  does not verify, has a `seq` that is not the one its version gives, or uses
+  this release's `seq`. So `seq` orders like the versions, whichever is
+  published first.
   `minShellVersion` is the oldest earlier release whose shell has identical
   `shellCompat`, else the release itself.
 - **`kind`**: `renderer_only`, `brain_only` or `desktop_and_brain`, against the
