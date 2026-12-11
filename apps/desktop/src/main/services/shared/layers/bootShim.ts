@@ -290,7 +290,7 @@ function isNodeBuiltinSpecifier(specifier: string): boolean {
 function canonicalizePathBestEffort(filePath: string): string {
   const resolved = path.resolve(filePath);
   try {
-    return fs.realpathSync(resolved);
+    return (fs.realpathSync.native ?? fs.realpathSync)(resolved);
   } catch {
     return resolved;
   }
