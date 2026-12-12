@@ -1777,7 +1777,9 @@ function AppNavigationBridge() {
     const superseded = () => navigationSeqRef.current !== navigationSeq;
     const cancelledForProject = () =>
       superseded() || (dispatchProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== dispatchProjectKey);
-    const ownerMachineKey = ("ownership" in target ? target.ownership?.accountMachineKey : null)?.trim() || null;
+    // The pair's machine, else a chat link's own machine (a personal or scout chat).
+    const ownerMachineKey = (("ownership" in target ? target.ownership?.accountMachineKey : null)
+      ?? ("accountMachineKey" in target ? target.accountMachineKey : null))?.trim() || null;
     const allowedOwnerMachines = ownerMachineKey ? [ownerMachineKey] : null;
     const activeBindingMatchesOwner = (): boolean => {
       if (!ownerMachineKey) return true;

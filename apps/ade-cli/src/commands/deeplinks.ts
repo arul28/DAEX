@@ -295,10 +295,12 @@ export async function runLinkCommandAsync(
       ? await Promise.resolve(options.resolveOwnership(target))
       : await Promise.resolve(options.resolveOwnership(target)).catch(() => null);
     if (ownership && "kind" in ownership) {
-      // No pair to name: the computer (a session link only) or the account project.
-      if (!plan.noEnvelope) {
-        if (ownership.kind === "machine" && target.kind === "session") target = { ...target, accountMachineKey: ownership.accountMachineKey };
-        if (ownership.kind === "account-project") target = { ...target, accountProjectId: ownership.accountProjectId };
+      // No pair fits: the computer (a session link only) or the account project,
+      // never beside a pair the link carried before.
+      if (!plan.noEnvelope || options.strictResolution) {
+        const { ownership: _stale, ...unowned } = target;
+        if (ownership.kind === "machine" && unowned.kind === "session") target = { ...unowned, accountMachineKey: ownership.accountMachineKey };
+        if (ownership.kind === "account-project") target = { ...unowned, accountProjectId: ownership.accountProjectId };
       }
     } else if (ownership) {
       // In strict mode (--machine), always overwrite any existing embedded ownership AND clear stale

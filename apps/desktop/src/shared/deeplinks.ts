@@ -1320,6 +1320,7 @@ export function deeplinkToNavigationTarget(target: DeeplinkTarget): AppNavigatio
         offset: target.offset ?? null,
         ...(target.ownership ? { ownership: target.ownership } : {}),
         ...(target.accountProjectId ? { accountProjectId: target.accountProjectId } : {}),
+        ...(!target.ownership && target.accountMachineKey ? { accountMachineKey: target.accountMachineKey } : {}),
       };
     case "automation-run":
       return {
