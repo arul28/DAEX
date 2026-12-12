@@ -1,7 +1,8 @@
 import { execFile, spawn } from "node:child_process";
 import { resolveTrustedWindowsTool } from "../../lib/trustedWindowsTools";
 import { electronMacAppBundlePath } from "../../serviceManager/brainExecutable";
-import { JsonRpcClient, JsonRpcResponseError } from "../../lib/jsonRpcClient";
+import { JsonRpcClient, JsonRpcResponseError, RpcRequestTimeoutError } from "../../lib/jsonRpcClient";
+import { captureProblem } from "../../../../desktop/src/shared/sentry/capture";
 import type { UpdateRequestedBy } from "../../../../desktop/src/shared/types/remoteRuntime";
 import type { UpdateTrack } from "../../../../desktop/src/shared/updateTrack";
 import { BRAND } from "../../../../desktop/src/shared/brand";
@@ -141,6 +142,10 @@ export type DesktopAppUpdateInstallResult = {
   message: string;
 };
 
+export type DesktopAppUpdateBridgeLogger = {
+  warn(event: string, meta?: Record<string, unknown>): void;
+};
+
 export type DesktopAppUpdateRouting =
   /**
    * No desktop app took the request: the caller updates the standalone
@@ -148,7 +153,7 @@ export type DesktopAppUpdateRouting =
    * predates it), as opposed to no app being reachable.
    */
   | { attached: false; detail: string; refused?: boolean }
-  | { attached: true; result: DesktopAppUpdateInstallResult };
+  | { attached: true; result: DesktopAppUpdateInstallResult; unresponsiveBridge?: boolean };
 
 const CONNECT_TIMEOUT_MS = 3_000;
 /**
@@ -193,14 +198,18 @@ export async function requestDesktopAppUpdate(args: {
   targetVersion: string | null;
   requestedBy?: UpdateRequestedBy | null;
   connectTimeoutMs?: number;
+  livenessTimeoutMs?: number;
   requestTimeoutMs?: number;
+  logger?: DesktopAppUpdateBridgeLogger | null;
 }): Promise<DesktopAppUpdateRouting> {
   return await requestDesktopApp({
     socketPath: args.socketPath,
     method: DESKTOP_APP_UPDATE_INSTALL_METHOD,
     params: { targetVersion: args.targetVersion, ...(args.requestedBy ? { requestedBy: args.requestedBy } : {}) },
     connectTimeoutMs: args.connectTimeoutMs,
+    livenessTimeoutMs: args.livenessTimeoutMs,
     requestTimeoutMs: args.requestTimeoutMs,
+    logger: args.logger,
   });
 }
 
@@ -215,12 +224,18 @@ export async function requestDesktopAppTrackSwitch(args: {
   track: UpdateTrack;
   requestedBy?: UpdateRequestedBy | null;
   connectTimeoutMs?: number;
+  livenessTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  logger?: DesktopAppUpdateBridgeLogger | null;
 }): Promise<DesktopAppUpdateRouting> {
   const routing = await requestDesktopApp({
     socketPath: args.socketPath,
     method: DESKTOP_APP_UPDATE_SWITCH_TRACK_METHOD,
     params: { track: args.track, ...(args.requestedBy ? { requestedBy: args.requestedBy } : {}) },
     connectTimeoutMs: args.connectTimeoutMs,
+    livenessTimeoutMs: args.livenessTimeoutMs,
+    requestTimeoutMs: args.requestTimeoutMs,
+    logger: args.logger,
   });
   if (routing.attached || !routing.refused) return routing;
   return {
@@ -234,12 +249,44 @@ export async function requestDesktopAppTrackSwitch(args: {
   };
 }
 
+function reportUnresponsiveDesktopBridge(args: {
+  method: string;
+  livenessTimeoutMs: number;
+  elapsedMs: number;
+  logger?: DesktopAppUpdateBridgeLogger | null;
+}): void {
+  args.logger?.warn("brain.desktop_bridge_unresponsive", {
+    method: args.method,
+    probeMethod: DESKTOP_APP_UPDATE_STATUS_METHOD,
+    livenessTimeoutMs: args.livenessTimeoutMs,
+    elapsedMs: args.elapsedMs,
+    platform: process.platform,
+  });
+  captureProblem("Desktop bridge accepted connection but did not answer update liveness probe", {
+    level: "warning",
+    fingerprint: ["desktop_bridge_unresponsive_on_remote_update"],
+    tags: {
+      area: "remote_update",
+      method: args.method,
+      platform: process.platform,
+    },
+    extra: {
+      probeMethod: DESKTOP_APP_UPDATE_STATUS_METHOD,
+      livenessTimeoutMs: args.livenessTimeoutMs,
+      elapsedMs: args.elapsedMs,
+    },
+  });
+}
+
 async function requestDesktopApp(args: {
   socketPath: string;
   method: string;
   params: Record<string, unknown>;
   connectTimeoutMs?: number;
+  livenessTimeoutMs?: number;
   requestTimeoutMs?: number;
+  logger?: DesktopAppUpdateBridgeLogger | null;
+  reportUnresponsive?: boolean;
 }): Promise<DesktopAppUpdateRouting> {
   let client: JsonRpcClient | null = null;
   try {
@@ -250,6 +297,51 @@ async function requestDesktopApp(args: {
         attached: false,
         detail: `The ${BRAND.NAME} desktop app is not reachable: ${error instanceof Error ? error.message : String(error)}`,
       };
+    }
+    // Pre-flight liveness probe: the OS kernel can accept `connect()` into the
+    // bridge socket's listen backlog even when the Electron main event loop is
+    // wedged (e.g. macOS App Nap). Probing `app_update.status` fails fast
+    // instead of hanging up to 90 s on `app_update.install`. Any JSON-RPC error
+    // reply (such as `methodNotFound` on an older app or a build with no
+    // updater) proves the bridge IS alive, so proceed normally.
+    const livenessTimeoutMs = args.livenessTimeoutMs ?? STATUS_REQUEST_TIMEOUT_MS;
+    const probeStartedAt = Date.now();
+    try {
+      await client.request(DESKTOP_APP_UPDATE_STATUS_METHOD, {}, { timeoutMs: livenessTimeoutMs });
+    } catch (error) {
+      if (error instanceof JsonRpcResponseError) {
+        // Bridge answered — it is alive and responsive; continue to the actual method.
+      } else if (error instanceof RpcRequestTimeoutError) {
+        const elapsedMs = Math.max(0, Date.now() - probeStartedAt);
+        if (args.reportUnresponsive !== false) {
+          reportUnresponsiveDesktopBridge({
+            method: args.method,
+            livenessTimeoutMs,
+            elapsedMs,
+            logger: args.logger,
+          });
+        }
+        return {
+          attached: true,
+          unresponsiveBridge: true,
+          result: {
+            outcome: "failed",
+            currentVersion: null,
+            version: null,
+            message: `The ${BRAND.NAME} app on this computer is open but stopped responding to its local bridge; restart ${BRAND.NAME} on that computer and try again.`,
+          },
+        };
+      } else {
+        return {
+          attached: true,
+          result: {
+            outcome: "failed",
+            currentVersion: null,
+            version: null,
+            message: `The ${BRAND.NAME} app on this machine did not answer: ${error instanceof Error ? error.message : String(error)}`,
+          },
+        };
+      }
     }
     let raw: unknown;
     try {
@@ -400,10 +492,19 @@ export async function requestUpdateThroughClosedApp(args: {
   socketPath: string;
   targetVersion: string | null;
   requestedBy?: UpdateRequestedBy | null;
+  logger?: DesktopAppUpdateBridgeLogger | null;
 }): Promise<DesktopAppUpdateRouting> {
-  return await requestThroughClosedApp(args.appPath, (connectTimeoutMs) => requestDesktopAppUpdate({
-    ...args, connectTimeoutMs,
-  }));
+  return await requestThroughClosedApp(
+    args.appPath,
+    (connectTimeoutMs) => requestDesktopApp({
+      socketPath: args.socketPath,
+      method: DESKTOP_APP_UPDATE_INSTALL_METHOD,
+      params: { targetVersion: args.targetVersion, ...(args.requestedBy ? { requestedBy: args.requestedBy } : {}) },
+      connectTimeoutMs,
+      reportUnresponsive: false,
+    }),
+    { method: DESKTOP_APP_UPDATE_INSTALL_METHOD, logger: args.logger },
+  );
 }
 
 export async function requestTrackSwitchThroughClosedApp(args: {
@@ -411,18 +512,41 @@ export async function requestTrackSwitchThroughClosedApp(args: {
   socketPath: string;
   track: UpdateTrack;
   requestedBy?: UpdateRequestedBy | null;
+  logger?: DesktopAppUpdateBridgeLogger | null;
 }): Promise<DesktopAppUpdateRouting> {
-  return await requestThroughClosedApp(args.appPath, (connectTimeoutMs) => requestDesktopAppTrackSwitch({
-    ...args, connectTimeoutMs,
-  }));
+  return await requestThroughClosedApp(
+    args.appPath,
+    async (connectTimeoutMs) => {
+      const routing = await requestDesktopApp({
+        socketPath: args.socketPath,
+        method: DESKTOP_APP_UPDATE_SWITCH_TRACK_METHOD,
+        params: { track: args.track, ...(args.requestedBy ? { requestedBy: args.requestedBy } : {}) },
+        connectTimeoutMs,
+        reportUnresponsive: false,
+      });
+      if (routing.attached || !routing.refused) return routing;
+      return {
+        attached: true,
+        result: {
+          outcome: "failed",
+          currentVersion: null,
+          version: null,
+          message: `The ${BRAND.NAME} app on this computer could not answer the track switch. Update it, then switch again.`,
+        },
+      };
+    },
+    { method: DESKTOP_APP_UPDATE_SWITCH_TRACK_METHOD, logger: args.logger },
+  );
 }
 
 async function requestThroughClosedApp(
   appPath: string,
   request: (connectTimeoutMs: number) => Promise<DesktopAppUpdateRouting>,
+  reportContext?: { method: string; logger?: DesktopAppUpdateBridgeLogger | null },
 ): Promise<DesktopAppUpdateRouting> {
-  const refuse = (detail: string): DesktopAppUpdateRouting => ({
+  const refuse = (detail: string, unresponsiveBridge = false): DesktopAppUpdateRouting => ({
     attached: true,
+    ...(unresponsiveBridge ? { unresponsiveBridge: true } : {}),
     result: {
       outcome: "failed",
       currentVersion: null,
@@ -435,12 +559,22 @@ async function requestThroughClosedApp(
   } catch (error) {
     return refuse(error instanceof Error ? error.message : String(error));
   }
-  const deadline = Date.now() + CLOSED_APP_ANSWER_WAIT_MS;
+  const startedAt = Date.now();
+  const deadline = startedAt + CLOSED_APP_ANSWER_WAIT_MS;
   let detail = "it did not answer";
+  let sawUnresponsiveBridge = false;
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, CLOSED_APP_POLL_MS));
     const routing = await request(CLOSED_APP_POLL_MS);
     if (routing.attached) {
+      // During a cold launch, the desktop bridge socket can start listening
+      // before the main loop is ready to answer `app_update.status`. Keep
+      // polling until the deadline rather than aborting on the first 5 s probe.
+      if (routing.unresponsiveBridge) {
+        detail = routing.result.message;
+        sawUnresponsiveBridge = true;
+        continue;
+      }
       // "unsupported" would send the caller to the standalone update, the very
       // switch this route exists to avoid.
       return routing.result.outcome === "unsupported"
@@ -449,5 +583,13 @@ async function requestThroughClosedApp(
     }
     detail = routing.detail;
   }
-  return refuse(`${detail} within ${CLOSED_APP_ANSWER_WAIT_MS / 1000} seconds`);
+  if (sawUnresponsiveBridge && reportContext) {
+    reportUnresponsiveDesktopBridge({
+      method: reportContext.method,
+      livenessTimeoutMs: STATUS_REQUEST_TIMEOUT_MS,
+      elapsedMs: Math.max(0, Date.now() - startedAt),
+      logger: reportContext.logger,
+    });
+  }
+  return refuse(`${detail} within ${CLOSED_APP_ANSWER_WAIT_MS / 1000} seconds`, sawUnresponsiveBridge);
 }

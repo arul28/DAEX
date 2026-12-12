@@ -304,6 +304,21 @@ async function assertBundledCaptureHelper(resourcesPath, description) {
   }
 }
 
+async function assertMacAppSleepDisabled(resourcesPath, description) {
+  // Prevents macOS App Nap from suspending Electron's main runloop while
+  // unattended/display-locked, which otherwise wedges local IPC servers
+  // (`desktop-bridge.sock`, `gh-token-*.sock`) without blocking system sleep.
+  const plistPath = path.join(resourcesPath, "..", "Info.plist");
+  const { stdout } = await execFileAsync("/usr/libexec/PlistBuddy", [
+    "-c", "Print :NSAppSleepDisabled", plistPath,
+  ]);
+  if (stdout.trim().toLowerCase() !== "true") {
+    throw new Error(
+      `[release:mac] NSAppSleepDisabled must be true for ${description}: ${plistPath} (got ${JSON.stringify(stdout.trim())})`,
+    );
+  }
+}
+
 function assertAppAsarContains(appAsarPath, relativePaths, description) {
   const entries = new Set(asar.listPackage(appAsarPath));
   const missing = relativePaths.filter((relativePath) => !entries.has(`/${relativePath}`));
@@ -500,6 +515,7 @@ async function validatePackagedRuntime(appPath, description, expectedArch, optio
   await assertPathExists(smokeScriptPath, "unpacked packaged runtime smoke script");
   await assertBundledMacDesktopDriver(resourcesPath, description);
   await assertBundledCaptureHelper(resourcesPath, description);
+  await assertMacAppSleepDisabled(resourcesPath, description);
   await assertBundledNotchHelper(resourcesPath, description);
   await assertBundledAdeMedia(resourcesPath, description);
   await assertBundledMusicHost(resourcesPath, description);

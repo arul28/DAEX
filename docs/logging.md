@@ -475,7 +475,11 @@ Desktop events also carry common properties `platform`, `shell_version`
 (`layer_offer_rejected`, `layer_download_failed`, `layer_patch_fallback`,
 `layer_verify_failed`, `layer_stage_failed`, `layer_apply_failed`,
 `layer_revoked_revert`) and `reason` (including `file_lock_busy` on Windows)
-with stable fingerprints `["auto_update", step, reason]`.
+with stable fingerprints `["auto_update", step, reason]`. Remote update
+liveness-probe timeouts against an unresponsive desktop bridge log
+`brain.desktop_bridge_unresponsive` (warn) and capture a scrubbed Sentry
+warning with stable fingerprint `["desktop_bridge_unresponsive_on_remote_update"]`
+(tags `area`, `method`, `platform`; zero paths or PII).
 Never versions (in feature payloads), URLs, ring notes, paths or raw errors.
 
 **Budgets.** Capture is lazy and batched, with a hard installation-wide budget
