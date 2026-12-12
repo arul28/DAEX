@@ -203,7 +203,8 @@ import {
   discoverPhysicalDevices,
   runOnPhysicalDevice as runPhysicalDeviceFastPath,
 } from "../apple/applePhysicalDevice";
-import { buildUnsignedIpa, type CloudUnsignedIpaFn } from "../apple/unsignedIpaBuilder";
+import { appleWorkspacePath } from "../apple/appleWorkspace";
+import { buildUnsignedIpa, previewAppleShare, type CloudUnsignedIpaFn } from "../apple/unsignedIpaBuilder";
 import {
   buildAppDropVaultKey,
   createAppDropShareProvider,
@@ -624,6 +625,14 @@ type RootScope = {
   projectRoot?: string | null;
   laneId?: string | null;
 };
+
+/** A planner can send a peer an app directory relative to its work copy.
+ * Keep ordinary --project Xcode paths on the existing container path. */
+function nativeAppFolder(root: string, projectPath?: string | null): string | null {
+  const folder = projectPath?.trim();
+  if (!folder?.endsWith("/") || /\.(?:xcodeproj|xcworkspace)\/+$/i.test(folder)) return null;
+  return appleWorkspacePath(root, folder);
+}
 
 type ResolvedLaunchTarget = {
   target: IosSimulatorLaunchTarget;
@@ -4164,6 +4173,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return laneRoot ?? resolveProjectRoot(null);
   };
 
+  const resolveAgentProjectRoot = async (scope: RootScope & { agentCaller?: boolean }): Promise<string> => {
+    if (!scope.agentCaller) return resolveScopedRoot(scope);
+    const workspace = await resolveScopedRoot({ laneId: scope.laneId });
+    return appleWorkspacePath(workspace, scope.projectRoot ?? ".");
+  };
+
   /**
    * Same precedence, plus the active session as the *last* resort.
    *
@@ -5577,7 +5592,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     });
     let currentStep: IosSimulatorLaunchStepId = "resolve-device";
     try {
-      const projectRoot = await resolveScopedRoot(launchArgs);
+      const scopeRoot = await resolveScopedRoot(launchArgs);
+      const folder = nativeAppFolder(scopeRoot, launchArgs.projectPath);
+      const projectRoot = folder ?? scopeRoot;
+      if (folder) launchArgs = { ...launchArgs, projectRoot, projectPath: null };
       // Validate before evicting: a force launch that cannot find its device or
       // target must not leave the user with no simulator session at all.
       let preflightDevice: IosSimulatorDevice | null = null;
@@ -8448,7 +8466,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   };
 
   const runTestsClaimed = async (testArgs: AppleRunTestsArgs, runtime: LaneRuntime): Promise<AppleRunTestsResult> => {
-    const projectRoot = await resolveScopedRootForSession(testArgs, runtime);
+    const scopeRoot = await resolveScopedRootForSession(testArgs, runtime);
+    const folder = nativeAppFolder(scopeRoot, testArgs.projectPath);
+    const projectRoot = folder ?? scopeRoot;
+    if (folder) testArgs = { ...testArgs, projectRoot, projectPath: null };
     // A `project.yml` with no project gets one from XcodeGen first, as for a launch.
     const generatedXcodeProjects = await generateXcodeGenProjects(projectRoot, xcodeGenOptions(testArgs));
     const { projectPath, scheme, bundleId } = await resolveTestTarget(testArgs, projectRoot);
@@ -9266,6 +9287,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
     /* AppDrop share: unsigned ARM64 .ipa (local Mac or DAEX Cloud) + native AppDrop client. */
     shareApp: async (shareArgs?: {
+      dryRun?: boolean;
       laneId?: string | null;
       projectRoot?: string | null;
       ipaPath?: string | null;
@@ -9285,17 +9307,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     }) => {
       const startAccountId = args.getAppDropAccountId?.() ?? null;
       const isSameAccount = (): boolean => (args.getAppDropAccountId?.() ?? null) === startAccountId;
-      const effectiveProjectRoot = shareArgs?.agentCaller ? null : (shareArgs?.projectRoot ?? null);
-      const scopedRoot = await resolveScopedRoot({
-        laneId: shareArgs?.laneId ?? null,
-        projectRoot: effectiveProjectRoot,
-      });
-      const safeSubPath = shareArgs?.path?.trim()
-        ? resolvePathWithinRoot(scopedRoot, shareArgs.path.trim(), { allowMissing: false })
-        : null;
-      let ipaPath = shareArgs?.ipaPath?.trim()
-        ? resolvePathWithinRoot(scopedRoot, shareArgs.ipaPath.trim(), { allowMissing: false })
-        : null;
+      const scopedRoot = await resolveAgentProjectRoot(shareArgs ?? {});
+      if (shareArgs?.dryRun != null) {
+        if (shareArgs.dryRun === true) return previewAppleShare(scopedRoot, shareArgs);
+        if (shareArgs.dryRun !== false) throw new AdeExpectedError("Invalid dryRun.", "user");
+      }
+      const safeSubPath = shareArgs?.path != null ? appleWorkspacePath(scopedRoot, shareArgs.path) : null;
+      let ipaPath = shareArgs?.ipaPath != null ? appleWorkspacePath(scopedRoot, shareArgs.ipaPath, "file") : null;
       let builtOn: "prebuilt" | "local-mac" | "cloud" = "prebuilt";
       let buildJob: string | null = null;
       let buildSeconds: number | null = null;
@@ -9430,11 +9448,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       if (!requestedOutDir) {
         throw new Error("shareCrashesDownload requires outDir.");
       }
-      const effectiveProjectRoot = crashArgs?.agentCaller ? null : (crashArgs?.projectRoot ?? null);
-      const scopedRoot = await resolveScopedRoot({
-        laneId: crashArgs?.laneId ?? null,
-        projectRoot: effectiveProjectRoot,
-      });
+      const scopedRoot = await resolveAgentProjectRoot(crashArgs ?? {});
       const safeOutDir = resolvePathWithinRoot(scopedRoot, requestedOutDir, { allowMissing: true });
       const baseVault = args.appDropVault ?? null;
       const accountPinnedVault: AppDropVaultStore | null = baseVault
@@ -9453,8 +9467,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         allowedRoot: scopedRoot,
       });
     },
-    expoSkillsSync: (skillsArgs?: AppleExpoSkillsArgs & { agentCaller?: boolean }) =>
-      expo().skills(skillsArgs?.agentCaller ? { ...skillsArgs, projectRoot: null } : (skillsArgs ?? {})),
+    expoSkillsSync: async (skillsArgs: AppleExpoSkillsArgs & { agentCaller?: boolean } = {}) => {
+      if (!skillsArgs.agentCaller) return expo().skills(skillsArgs);
+      const projectRoot = await resolveAgentProjectRoot(skillsArgs);
+      const appPath = skillsArgs.path != null ? appleWorkspacePath(projectRoot, skillsArgs.path) : null;
+      return expo().skills({ ...skillsArgs, projectRoot, path: appPath });
+    },
     scaffoldStarter: async (starterArgs: AppleScaffoldStarterArgs) => {
       const result = await scaffoldStarterForAgent(starterArgs, resolveScopedRoot);
       args.captureAnalytics?.("starter_scaffolded");

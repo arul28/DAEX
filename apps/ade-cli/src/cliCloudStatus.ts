@@ -67,7 +67,7 @@ export function withCloudStatusCredits(value: unknown): unknown {
     ? value.sizes.filter(isRecord).map((size) => ({ id: String(size.id ?? ""), ratePerHour: cloudStatusRate(size.hoursRate, scale) }))
     : [];
   const iphone = cloudStatusRate(existing.iphonePerMinute, scale);
-  const macRate = mac ? cloudStatusRate(mac.ratePerMinute, scale) : null;
+  const macRate = mac ? cloudStatusRate(mac.creditsPerMinute, 1) ?? cloudStatusRate(mac.ratePerMinute, scale) : null;
   return {
     ...value,
     credits: {

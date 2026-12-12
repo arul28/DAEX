@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect, vi, afterEach } from "vitest";
+import { EXPO_SKILLS_COMMIT, EXPO_FRAMEWORK_SKILLS } from "../expo/expoProjectSkills";
 import { createTestDirectoryLink } from "../../../test/symlinks";
 import {
   __testSetIosSimulatorHelperFactory,
@@ -650,6 +651,35 @@ function simulatorRunMock(options: {
 
 describe("iosSimulatorService lane-correct build root", () => {
 
+  it("confines agent Expo skills and share previews to the requested folder in the lane", async () => {
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "apple-agent-root-"));
+    const lane = path.join(projectRoot, "lane");
+    const app = path.join(lane, "mobile");
+    const skills = path.join(app, ".daex", "skills");
+    const service = createIosSimulatorService({ projectRoot, logger: noopLogger, resolveLaneWorktreePath: () => lane });
+    const scope = { laneId: "lane", agentCaller: true, projectRoot: "mobile" };
+    try {
+      fs.mkdirSync(skills, { recursive: true });
+      fs.writeFileSync(path.join(app, ".git"), "gitdir: missing");
+      fs.writeFileSync(path.join(app, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
+      for (const name of EXPO_FRAMEWORK_SKILLS) fs.mkdirSync(path.join(skills, name));
+      fs.writeFileSync(path.join(skills, ".daex-expo-skills.json"), JSON.stringify({ commit: EXPO_SKILLS_COMMIT, skills: [] }));
+      expect((await service.expoSkillsSync(scope)).skillsDir).toBe(fs.realpathSync(skills));
+      expect(fs.existsSync(path.join(lane, ".daex"))).toBe(false);
+      const preview = await service.shareApp({ ...scope, dryRun: true, preferCloud: true, updateLink: "abcdef#private" });
+      expect(preview).toMatchObject({ dryRun: true, route: "cloud", appRoot: fs.realpathSync(app), target: "update abcdef" });
+      expect(JSON.stringify(preview)).not.toContain("private");
+      createTestDirectoryLink(projectRoot, path.join(lane, "outside"));
+      for (const projectRoot of ["..", "outside", "..\\outside"]) {
+        await expect(service.expoSkillsSync({ ...scope, projectRoot })).rejects.toThrow();
+        await expect(service.shareApp({ ...scope, projectRoot, dryRun: true })).rejects.toThrow();
+      }
+    } finally {
+      service.dispose();
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
   it("refuses to fall back to the primary checkout when a named lane does not resolve", async () => {
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
     const projectRoot = fs.mkdtempSync(`${os.tmpdir()}/ade-ios-lane-unresolved-`);
@@ -678,6 +708,15 @@ describe("iosSimulatorService lane-correct build root", () => {
       const rescued = await service.launch({ laneId: "lane-ghost", projectRoot, build: true });
       expect(rescued.buildRoot).toBe(projectRoot);
       expect(builds[0]?.cwd).toBe(projectRoot);
+
+      // A peer receives the selected folder relative to its own checkout.
+      const mobile = path.join(projectRoot, "mobile");
+      writeMinimalXcodeProject(mobile, "Nested");
+      const nested = await service.launch({ laneId: "lane-known", projectPath: "mobile/", build: true });
+      expect(nested.buildRoot).toBe(fs.realpathSync(mobile));
+      expect(builds[1]?.cwd).toBe(fs.realpathSync(mobile));
+      await expect(service.launch({ laneId: "lane-known", projectPath: "../", build: true })).rejects.toThrow();
+      expect(builds).toHaveLength(2);
     } finally {
       service.dispose();
       fs.rmSync(projectRoot, { recursive: true, force: true });

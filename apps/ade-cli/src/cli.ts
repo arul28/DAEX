@@ -18693,6 +18693,7 @@ function buildIosSimulatorPlan(
   if (planSubArgs !== null) {
     let parsedPlan;
     try {
+      if (targetMachine) throw new CliUsageError("Apple plan runs here. Omit --machine.");
       parsedPlan = parseApplePlanArgs(planSubArgs);
     } catch (error) {
       throw new CliUsageError(error instanceof Error ? error.message : String(error));
@@ -18700,6 +18701,14 @@ function buildIosSimulatorPlan(
     if (parsedPlan.help) return { kind: "help", text: applePlanHelpText() };
     const claimForPlan = readToolClaimArgs([]);
     const effectiveLaneId = parsedPlan.laneId ?? asString(claimForPlan.laneId) ?? null;
+    const projectRoot = parsedPlan.projectRoot ?? globalProjectRoot;
+    // Coordinator shells may inherit a lane while standing in a different
+    // checkout. Only use their cwd as a hint inside the inherited worktree.
+    const workspace = process.env.ADE_WORKSPACE_ROOT?.trim();
+    const relativeCwd = workspace ? path.relative(workspace, process.cwd()) : null;
+    const inWorkspace = relativeCwd != null && relativeCwd !== ".."
+      && !relativeCwd.startsWith(`..${path.sep}`) && !path.isAbsolute(relativeCwd);
+    const useCwd = !parsedPlan.path && !parsedPlan.laneId && (!effectiveLaneId || inWorkspace);
     const chatSessionId = asString(claimForPlan.chatSessionId) ?? process.env.DAEX_CHAT_SESSION_ID?.trim() ?? process.env.ADE_CHAT_SESSION_ID?.trim() ?? null;
     return {
       kind: "execute",
@@ -18715,6 +18724,7 @@ function buildIosSimulatorPlan(
             intent: parsedPlan.intent,
             ask: parsedPlan.ask,
             ...(parsedPlan.path ? { path: parsedPlan.path } : {}),
+            ...(projectRoot ? { projectRoot: resolveCliPathArg(projectRoot) } : useCwd ? { cwd: process.cwd() } : {}),
             ...(effectiveLaneId ? { laneId: effectiveLaneId } : {}),
             ...(chatSessionId ? { chatSessionId } : {}),
             ...(parsedPlan.planId ? { planId: parsedPlan.planId } : {}),
@@ -18747,12 +18757,19 @@ function buildIosSimulatorPlan(
   const hasExplicitLaneFlag = args.some(
     (token) => token === "--lane" || token === "--lane-id" || token.startsWith("--lane=") || token.startsWith("--lane-id="),
   );
+  if (sub === "share") {
+    for (const [index, token] of args.entries()) {
+      if (!/^--(?:lane|(?:chat-)?session)(?:-id)?(?:=|$)/.test(token)) continue;
+      const value = token.includes("=") ? token.slice(token.indexOf("=") + 1) : args[index + 1];
+      if (!value?.trim() || value.startsWith("-")) throw new CliUsageError(`${token.split("=")[0]} requires a value.`);
+    }
+  }
   const claimArgs: ToolClaimArgs = sub === "claim" ? {} : readToolClaimArgs(args);
   const laneId = asString(claimArgs.laneId);
   // `--no-record` on any input verb (tap, type, swipe, tap-element, …): this
   // call never STARTS an automatic recording. Read once here, before the
   // verb's own flags, and carried on every step of the call.
-  const noRecord = readFlag(args, ["--no-record"]);
+  const noRecord = sub !== "share" && readFlag(args, ["--no-record"]);
   const rootArgs = (): JsonObject =>
     iosSimulatorRootArgs(args, laneId, globalProjectRoot);
   const numericPositionals = () =>

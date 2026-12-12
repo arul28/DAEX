@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import os from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
 import {
   APPLE_PLAN_CARD_METADATA_KEY,
@@ -35,6 +36,7 @@ import {
   type CardRequestChatInput,
 } from "../chat/chatCardRequest";
 import { detectAppleAppFact, type DynamicExpoConfigIntrospector } from "./applePlanAppDetect";
+import { applePlanWorkspace, appleWorkspacePath } from "./appleWorkspace";
 import type { ApplePlanPrefsStore } from "./applePlanPrefs";
 
 const execFileAsync = promisify(execFile);
@@ -516,7 +518,7 @@ function previewOrTestSteps(input: {
   explicitSubpath: string | null;
   laneId?: string | null;
   needsResetChatOverride: boolean;
-  target: { kind: "local" } | { kind: "peer"; machineTarget: string; label: string } | { kind: "cloud-iphone" } | { kind: "cloud-mac"; machineTarget: string; label: string };
+  target: { kind: "local" } | { kind: "cloud-iphone" } | { kind: "peer" | "cloud-mac"; machineTarget: string; label: string; cli: string[] };
 }): MobilePlanOption["steps"] {
   const lFlags = laneFlags(input.laneId);
   const pFlags = pathFlags(input.explicitSubpath);
@@ -544,13 +546,15 @@ function previewOrTestSteps(input: {
   }
 
   if (input.target.kind === "peer" || input.target.kind === "cloud-mac") {
-    const machine = input.target.machineTarget;
-    const label = input.target.label;
+    const { machineTarget: machine, label, cli } = input.target;
+    // A peer receives a work copy, with its own lane and absolute paths.
+    // A trailing slash distinguishes an app folder from an Xcode container.
+    const peerProject = input.explicitSubpath ? ["--project", `${input.explicitSubpath}/`] : [];
     const routeStep = { label: `Point this chat's simulator to ${label}`, argv: ["daex", "devices", "use", `ios@${machine}`] };
     if (input.intent === "test") {
       return [
         routeStep,
-        { label: `Run tests on ${label}`, argv: ["daex", "apple", "test", "--machine", machine, ...lFlags, ...nativeRootFlags, "--text"] },
+        { label: `Run tests on ${label}`, argv: [...cli, "apple", "test", "--machine", machine, ...peerProject, "--text"] },
       ];
     }
     if (isExpo) {
@@ -558,13 +562,13 @@ function previewOrTestSteps(input: {
         routeStep,
         {
           label: isExpoGo ? `Preview in Expo Go on ${label}` : `Build and preview Expo dev client on ${label}`,
-          argv: ["daex", "expo", "preview", "--machine", machine, ...lFlags, ...pFlags, "--text"],
+          argv: [...cli, "expo", "preview", "--machine", machine, ...pFlags, "--text"],
         },
       ];
     }
     return [
       routeStep,
-      { label: `Build and launch on ${label}`, argv: ["daex", "apple", "launch", "--machine", machine, ...lFlags, ...nativeRootFlags, "--open-drawer", "--text"] },
+      { label: `Build and launch on ${label}`, argv: [...cli, "apple", "launch", "--machine", machine, ...peerProject, "--open-drawer", "--text"] },
     ];
   }
 
@@ -660,6 +664,7 @@ export function resolveMobilePlan(input: {
   intent: MobilePlanIntent;
   facts: MobilePlanFacts;
   explicitSubpath?: string | null;
+  workspaceRoot?: string;
   requestedPlanId?: string | null;
   laneId?: string | null;
   cloudSupportsTests?: boolean;
@@ -670,8 +675,13 @@ export function resolveMobilePlan(input: {
   const generatedAt = now.toISOString();
   const validUntil = new Date(now.getTime() + MOBILE_PLAN_VALIDITY_MS).toISOString();
   const { intent, facts } = input;
-  const explicitSubpath = input.explicitSubpath?.trim() || facts.preferences.resolved.target_app?.value || null;
+  // An explicit null means detection already considered (or overrode) the saved app.
+  const explicitSubpath = input.explicitSubpath === undefined
+    ? facts.preferences.resolved.target_app?.value ?? null : input.explicitSubpath?.trim() || null;
   const laneId = input.laneId?.trim() || null;
+  // --workspace-root selects the checkout to copy here. --lane would name
+  // a lane on the peer and suppress copying the inspected source entirely.
+  const peerCli = input.workspaceRoot ? ["daex", "--workspace-root", input.workspaceRoot] : ["daex"];
   const hasLaneScope = Boolean(laneId);
   const defaultScope: "lane" | "project" = hasLaneScope ? "lane" : "project";
   const hasChatIosOverride = Boolean(facts.preferences.chatOverride.ios && facts.preferences.chatOverride.ios.trim());
@@ -779,7 +789,7 @@ export function resolveMobilePlan(input: {
       requires: [],
       steps: [{
         label: `Plan ${intent} for ${cand.name}`,
-        argv: ["daex", "apple", "plan", intent, "--path", cand.path, "--ask"],
+        argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), "--path", cand.path, "--ask"],
       }],
       prefWrite: { slot: "target_app", value: cand.path, label: cand.name },
     }));
@@ -851,7 +861,7 @@ export function resolveMobilePlan(input: {
           explicitSubpath,
           laneId,
           needsResetChatOverride: false,
-          target: { kind: "peer", machineTarget, label: peer.name },
+          target: { kind: "peer", cli: peerCli, machineTarget, label: peer.name },
         }),
         prefWrite: { slot: "sim_target", value: `peer-mac:${peer.machineKey}`, label: peer.name },
       });
@@ -924,7 +934,7 @@ export function resolveMobilePlan(input: {
           explicitSubpath,
           laneId,
           needsResetChatOverride: false,
-          target: { kind: "cloud-mac", machineTarget, label: cloudMac.name },
+          target: { kind: "cloud-mac", cli: peerCli, machineTarget, label: cloudMac.name },
         }),
         prefWrite: {
           slot: "sim_target",
@@ -1101,7 +1111,7 @@ export function resolveMobilePlan(input: {
           requires: dev.developerModeEnabled === false ? ["Enable Developer Mode on iPhone"] : [],
           steps: [{
             label: `Install and run on ${dev.name}`,
-            argv: ["daex", "apple", "launch", "--device", dev.udid, ...pathFlags(explicitSubpath), "--text"],
+            argv: ["daex", "apple", "launch", "--device", dev.udid, ...laneFlags(laneId), ...nativeProjectRootFlags(facts.app.root, explicitSubpath), "--text"],
           }],
           prefWrite: { slot: "physical_iphone_udid", value: dev.udid, label: dev.name },
         });
@@ -1145,8 +1155,8 @@ export function resolveMobilePlan(input: {
           caveats: ["Internal TestFlight builds are ready in ~5–15 minutes after upload."],
           requires: [],
           steps: canBuildFree
-            ? [{ label: "Plan TestFlight upload", argv: ["daex", "apple", "plan", "ship", ...pathFlags(explicitSubpath), "--ask"] }]
-            : [{ label: "Upload signed build via DAEX Cloud", argv: ["daex", "apple", "release", "--machine", "cloud", ...pathFlags(explicitSubpath), "--text"] }],
+            ? [{ label: "Plan TestFlight upload", argv: ["daex", "apple", "plan", "ship", ...laneFlags(laneId), ...pathFlags(explicitSubpath), "--ask"] }]
+            : [{ label: "Upload signed build via DAEX Cloud", argv: ["daex", "apple", "release", "--machine", "cloud", ...laneFlags(laneId), ...pathFlags(explicitSubpath), "--text"] }],
           prefWrite: { slot: "phone_delivery", value: "testflight", label: "TestFlight" },
         });
       }
@@ -1162,7 +1172,7 @@ export function resolveMobilePlan(input: {
         cost: { kind: "free", label: "Free", requiresSpendConsent: false },
         caveats: [],
         requires: [],
-        steps: [{ label: "Preview on simulator", argv: ["daex", "apple", "plan", "preview", ...pathFlags(explicitSubpath), "--ask"] }],
+        steps: [{ label: "Preview on simulator", argv: ["daex", "apple", "plan", "preview", ...laneFlags(laneId), ...pathFlags(explicitSubpath), "--ask"] }],
         prefWrite: { slot: "phone_delivery", value: "simulator", label: `Simulator (${simName})` },
       });
     }
@@ -1256,7 +1266,7 @@ export function resolveMobilePlan(input: {
         caveats: [],
         requires: [],
         steps: [
-          { label: `Capture screenshot proof on ${topFreePeer.name}`, argv: ["daex", "apple", "screenshot", "--machine", peerTarget, ...lFlags, "--text"] },
+          { label: `Capture screenshot proof on ${topFreePeer.name}`, argv: [...peerCli, "apple", "screenshot", "--machine", peerTarget, "--text"] },
           { label: "Check attached proof", argv: ["daex", "proof", "list", "--text"] },
         ],
         prefWrite: { slot: "share_channel", value: "static-proof", label: "Static proof" },
@@ -1453,10 +1463,10 @@ export function resolveMobilePlan(input: {
       : [];
 
   const macShipSteps = (machineTarget: string | null, displayName: string): MobilePlanOption["steps"] => {
-    const machineFlags = machineTarget ? ["--machine", machineTarget] : [];
+    const machineFlags = machineTarget ? ["--machine", machineTarget] : shipLaneFlags;
     return [{
       label: machineTarget ? `Archive, sign, and upload to TestFlight on ${displayName}` : "Archive, sign, and upload to TestFlight on this Mac",
-      argv: ["daex", "apple", "release", ...machineFlags, ...shipLaneFlags, ...shipPathFlags, ...teamFlags, "--text"],
+      argv: [...(machineTarget ? peerCli : ["daex"]), "apple", "release", ...machineFlags, ...shipPathFlags, ...teamFlags, "--text"],
     }];
   };
 
@@ -1613,7 +1623,11 @@ type CachedValue<T> = {
   inFlight: Promise<T> | null;
 };
 
-const inFlightPlanAsks = new Map<string, Promise<MobilePlan>>();
+type TargetedMobilePlan = MobilePlan & {
+  target: { machine: string; laneId: string | null; projectRoot: string; appRoot: string | null };
+};
+
+const inFlightPlanAsks = new Map<string, Promise<TargetedMobilePlan>>();
 
 export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
   const now = deps.now ?? (() => new Date());
@@ -1689,7 +1703,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     reason: null,
   };
 
-  const plan = async (rawArgs: ApplePlanRequestArgs): Promise<MobilePlan> => {
+  const plan = async (rawArgs: ApplePlanRequestArgs & { cwd?: string; projectRoot?: string }): Promise<TargetedMobilePlan> => {
     const laneId = typeof rawArgs.laneId === "string" && rawArgs.laneId.trim() ? rawArgs.laneId.trim() : null;
     const chatSessionId = typeof rawArgs.chatSessionId === "string" && rawArgs.chatSessionId.trim()
       ? rawArgs.chatSessionId.trim()
@@ -1704,19 +1718,43 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       laneId,
       chatIosOverride,
     });
-    const explicitSubpath = (typeof rawArgs.path === "string" && rawArgs.path.trim() ? rawArgs.path.trim() : null)
-      ?? prefState.resolved.target_app?.value
-      ?? null;
-
-    // 2. Resolve lane worktree (if a laneId was supplied) before detecting app stack & capabilities!
-    const effectiveRoot = (laneId && deps.resolveLaneRoot
-      ? await deps.resolveLaneRoot(laneId).catch(() => null)
-      : null) ?? deps.projectRoot;
-    const appFact = await detectAppleAppFact({
-      rootPath: effectiveRoot,
-      explicitSubpath,
+    // Resolve the selected lane first. Even an explicit root must stay in it.
+    const workspace = await applePlanWorkspace(deps, laneId);
+    const effectiveRoot = appleWorkspacePath(workspace, ".");
+    const base = rawArgs.projectRoot != null ? appleWorkspacePath(workspace, rawArgs.projectRoot) : effectiveRoot;
+    const cwd = !rawArgs.path && !rawArgs.projectRoot && rawArgs.cwd != null
+      ? appleWorkspacePath(workspace, rawArgs.cwd) : null;
+    const discoveryRoot = cwd ?? base;
+    const requested = rawArgs.path ?? (rawArgs.projectRoot || discoveryRoot !== effectiveRoot
+      ? null : prefState.resolved.target_app?.value) ?? null;
+    // A cwd is a discovery hint, not an explicit app. Scan its children
+    // (e.g. apps/) and, from a source folder, find the nearest enclosing app.
+    let appFact = await detectAppleAppFact({
+      rootPath: discoveryRoot,
+      explicitSubpath: requested,
       introspectDynamicConfig: deps.introspectDynamicConfig,
     });
+    if (cwd && appFact.stack === "other") {
+      for (let dir = cwd; dir !== effectiveRoot && dir !== path.dirname(dir);) {
+        dir = path.dirname(dir);
+        const enclosing = await detectAppleAppFact({
+          rootPath: effectiveRoot,
+          explicitSubpath: dir,
+          introspectDynamicConfig: deps.introspectDynamicConfig,
+        });
+        if (enclosing.stack !== "other") {
+          appFact = enclosing;
+          break;
+        }
+      }
+    }
+    // Keep generated steps portable to peers and scoped to the same checkout.
+    const relative = (dir: string) => path.relative(effectiveRoot, dir).split(path.sep).join("/") || ".";
+    const explicitSubpath = appFact.stack !== "monorepo-multi-target" && appFact.root && (requested || appFact.root !== effectiveRoot)
+      ? relative(appFact.root) : null;
+    if (discoveryRoot !== effectiveRoot) {
+      for (const candidate of appFact.candidateTargets) candidate.path = relative(path.join(discoveryRoot, candidate.path));
+    }
 
     // 3. Gather remaining live facts in parallel (cached fleet/credit snapshots, NEVER wakes sleeping boxes)
     const [hostRaw, fleetSnap, cloudSnap, ascRaw, physicalDevices] = await Promise.all([
@@ -1782,7 +1820,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         isCloudHost: hostRaw.isCloudHost === true,
         asleepCloudLinux: hostRaw.asleepCloudLinux === true,
         machineKey: hostRaw.machineKey ?? null,
-        machineName: hostRaw.machineName ?? null,
+        machineName: hostRaw.machineName ?? os.hostname(),
         xcodeVersion: hostRaw.xcodeVersion ?? null,
         iosSdkVersion: hostRaw.iosSdkVersion ?? null,
         hasLaneSimulator: hostRaw.hasLaneSimulator === true,
@@ -1851,16 +1889,22 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       },
     };
 
-    const resolved = resolveMobilePlan({
+    const planResult = resolveMobilePlan({
       intent: rawArgs.intent,
       facts,
       explicitSubpath,
+      workspaceRoot: effectiveRoot,
       requestedPlanId: rawArgs.planId ?? null,
       laneId,
       cloudSupportsTests: cloudSnap.value.supportsTests,
       ascTeams: ascRaw.teams,
       now: now(),
     });
+
+    const resolved: TargetedMobilePlan = {
+      ...planResult,
+      target: { machine: facts.host.machineName || os.hostname(), laneId, projectRoot: base, appRoot: appFact.root },
+    };
 
     if (!rawArgs.ask || resolved.mode !== "ask" || resolved.options.length === 0) {
       return resolved;

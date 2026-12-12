@@ -23,7 +23,9 @@ import {
   type RawCloudIphoneFact,
   type RawPeerMacFact,
 } from "./applePlanResolver";
-import { measureCloudIphoneMinutesTodayUtc } from "./applePlanRuntime";
+import { cloudCatalog } from "../../../../../account-directory/src/cloud/plans";
+import { buildCloudAccountStatus } from "../adeCloud/cloudAccountStatus";
+import { buildApplePlanDomainMethods, measureCloudIphoneMinutesTodayUtc } from "./applePlanRuntime";
 
 const tempDirs: string[] = [];
 
@@ -139,6 +141,37 @@ function baseFacts(overrides: Partial<MobilePlanFacts> = {}): MobilePlanFacts {
 }
 
 describe("applePlanResolver topologies & safety contracts", () => {
+  it("quotes the live Cloud Mac price in shown credits once while preserving raw status units", async () => {
+    const root = makeTempDir("apple-plan-prices-");
+    const status = buildCloudAccountStatus({
+      result: {
+        state: "ok",
+        machines: ["live", "sleeping"].map((id) => ({ instanceId: id, machineKey: id, name: id, os: "mac", state: id === "live" ? "running" : "stopped" })),
+        account: {
+          plan: "free", rules: "free",
+          catalog: { ...cloudCatalog({ pro: false, max: false }), mac: { creditMilliPerMinute: 500, adCreditMilliPerMinute: 400 } },
+          pricing: {
+            creditScale: 10, ads: { available: true, on: false, discountPct: 20 },
+            computers: [{ instanceId: "live", now: "ad", rateMilli: 24_000, otherRateMilli: 30_000 }],
+          },
+        },
+      } as unknown as Parameters<typeof buildCloudAccountStatus>[0]["result"],
+      limits: null, defaultSize: null, newComputersToday: 0,
+    });
+    expect(status.mac).toMatchObject({ ratePerMinute: 0.5, creditsPerMinute: 5 });
+    expect(status.lanes.map((lane) => lane.ratePerMinute)).toEqual([0.5, 0.5]);
+    const platform = process.platform === "darwin" ? vi.spyOn(process, "platform", "get").mockReturnValue("linux") : null;
+    try {
+      const runtime = buildApplePlanDomainMethods({ projectId: "billing", projectRoot: root, db: null, getCloudAccountStatus: async () => status });
+      const plan = await runtime.plan({ intent: "preview" });
+      if (!("options" in plan)) throw new Error("Missing plan");
+      expect(plan.options.find((opt) => opt.id === "cloud-mac:live")?.cost.ratePerMin).toBe(4);
+      expect(plan.options.find((opt) => opt.id === "cloud-mac:sleeping")?.cost.ratePerMin).toBe(5);
+    } finally {
+      platform?.mockRestore();
+    }
+  });
+
   it("runs local ready Mac automatically at $0 with argv steps", () => {
     const plan = resolveMobilePlan({ intent: "preview", facts: baseFacts() });
     expect(plan.mode).toBe("auto");
@@ -686,6 +719,7 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       const resolver = createApplePlanResolver({
         projectId: "proj-2",
         projectRoot: appDir,
+        resolveLaneRoot: async () => appDir,
         prefs: store,
         probeHost: async () => ({ platform: "win32", readiness: "windows", machineName: "WinPC" }),
         probeFleet: async () => [],
@@ -747,6 +781,7 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       const onceResolver = createApplePlanResolver({
         projectId: "proj-once",
         projectRoot: appDir,
+        resolveLaneRoot: async () => appDir,
         prefs: store,
         probeHost: async () => ({ platform: "win32", readiness: "windows", machineName: "WinPC" }),
         probeFleet: async () => [],
@@ -832,9 +867,7 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       expect(allArgs).toContain("mk-personal-1");
 
       // Path traversal outside workspace root is rejected
-      const escaped = await detectAppleAppFact({ rootPath: appDir, explicitSubpath: "../../etc" });
-      expect(escaped.stack).toBe("other");
-      expect(escaped.reasons[0]).toMatch(/escapes the workspace root/i);
+      await expect(detectAppleAppFact({ rootPath: appDir, explicitSubpath: "../../etc" })).rejects.toThrow(/escapes the workspace root/i);
 
       // Read-only planning NEVER executes project JS/TS in app.config.js even with node_modules present!
       const untrustedDir = makeTempDir("apple-plan-untrusted-");
@@ -862,9 +895,23 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
         resolveLaneRoot: async (id) => (id === "lane-wt" ? laneWorktree : null),
         prefs: store,
         probeHost: async () => ({ platform: "darwin", readiness: "ready", machineName: "My Mac" }),
-        probeFleet: async () => [],
+        probeFleet: async () => [{ machineKey: "peer", name: "Peer Mac", online: true }],
         probeAsc: async () => ({ connected: true, boundTeamId: "TEAM123456" }),
       });
+      await expect(laneResolver.plan({ intent: "preview", laneId: "unknown" })).rejects.toThrow();
+      await expect(laneResolver.plan({ intent: "preview", laneId: "lane-wt", cwd: appDir })).rejects.toThrow();
+      const nested = path.join(laneWorktree, "nested");
+      fs.mkdirSync(nested);
+      fs.writeFileSync(path.join(nested, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
+      const sourceFolder = path.join(nested, "src");
+      fs.mkdirSync(sourceFolder);
+      const fromCwd = await laneResolver.plan({ intent: "preview", laneId: "lane-wt", cwd: sourceFolder });
+      expect(fromCwd.target).toMatchObject({ machine: "My Mac", projectRoot: fs.realpathSync(laneWorktree), appRoot: fs.realpathSync(nested) });
+      expect(fromCwd.options[0]?.steps[0]?.argv).toContain("nested");
+      const peerArgs = fromCwd.options.find((option) => option.id === "peer-mac:peer")?.steps.at(-1)?.argv ?? [];
+      expect(peerArgs.slice(0, 3)).toEqual(["daex", "--workspace-root", fs.realpathSync(laneWorktree)]);
+      expect(peerArgs).not.toContain("--lane");
+      expect(peerArgs).toContain("nested");
       const lanePreview = await laneResolver.plan({ intent: "preview", laneId: "lane-wt" });
       expect(lanePreview.facts.app.stack).toBe("native-expo");
       expect(lanePreview.options[0]?.steps[0]?.argv).toEqual(["daex", "expo", "preview", "--lane", "lane-wt", "--text"]);
@@ -880,6 +927,22 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
         "TEAM123456",
         "--text",
       ]);
+
+      // A saved app in the lane must not suppress selection in an explicit monorepo.
+      store.setPreference(
+        { projectId: "proj-lane-wt", laneId: "lane-wt", slot: "target_app", value: "nested" },
+        { writer: "device-picker" },
+      );
+      for (const name of ["one", "two"]) {
+        const app = path.join(laneWorktree, "suite", name);
+        fs.mkdirSync(app, { recursive: true });
+        fs.copyFileSync(path.join(nested, "package.json"), path.join(app, "package.json"));
+      }
+      const fromContainer = await laneResolver.plan({ intent: "preview", laneId: "lane-wt", cwd: path.join(laneWorktree, "suite") });
+      expect(fromContainer.facts.app.stack).toBe("monorepo-multi-target");
+      const multi = await laneResolver.plan({ intent: "preview", laneId: "lane-wt", projectRoot: "suite" });
+      expect(multi.options.map((option) => option.id)).toEqual(["target:suite/one", "target:suite/two"]);
+      expect(multi.options[0]?.steps[0]?.argv).toContain("lane-wt");
 
       // `share` on Windows with ios@cloud NEVER returns a free auto-route that spends Cloud credits
       const winShare = resolveMobilePlan({
@@ -991,6 +1054,7 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       const ttlResolver = createApplePlanResolver({
         projectId: "proj-ttl",
         projectRoot: appDir,
+        resolveLaneRoot: async () => appDir,
         prefs: store,
         probeHost: async () => ({ platform: "win32", readiness: "windows", machineName: "WinPC" }),
         probeFleet: async () => [],

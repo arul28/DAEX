@@ -20,7 +20,7 @@ export type AppleShareHelperHelpers = {
 
 export type AppleShareHelperPlan = {
   label: string;
-  method: "shareApp" | "shareCrashes" | "shareCrashesDownload";
+  method: "plan" | "shareApp" | "shareCrashes" | "shareCrashesDownload";
   payload: JsonObject;
   formatter: "apple-share" | "apple-share-crashes";
   minTimeoutMs?: number | null;
@@ -34,6 +34,24 @@ export function tryBuildAppleSharePlan(
 ): AppleShareHelperPlan | null {
   if (sub !== "share") return null;
 
+  // The generic value reader accepts another flag as a value. Do this before
+  // consuming anything, so "--label --dry-run" can never publish.
+  const switches = new Set(["--dry-run", "--cloud", "--clean", "--new", "--new-link", "--force", "-f"]);
+  for (const [index, token] of args.entries()) {
+    if (token === "--") throw new Error("apple share does not accept --.");
+    if (!token.startsWith("-") || switches.has(token)) continue;
+    const eq = token.indexOf("=");
+    const value = eq < 0 ? args[index + 1] : token.slice(eq + 1);
+    if (!value?.trim() || (eq < 0 && value.startsWith("-"))) {
+      throw new Error(`Unknown apple share flag or missing value: ${token.split("=")[0]}.`);
+    }
+  }
+  const rejectLeftovers = () => {
+    if (!args.length) return;
+    const flag = args.find((arg) => arg.startsWith("-"));
+    throw new Error(flag ? `Unknown or repeated apple share flag: ${flag.split("=")[0]}.` : "Unexpected apple share argument.");
+  };
+
   // `daex apple share crashes [link-or-id] [--out <dir>] [--key <manageKey>]`
   if (args[0]?.toLowerCase() === "crashes") {
     args.shift();
@@ -43,6 +61,7 @@ export function tryBuildAppleSharePlan(
     const manageKey = helpers.readValue(args, ["--key", "--manage-key"]);
     const explicitLink = helpers.readValue(args, ["--link", "--drop", "--id"]);
     const link = explicitLink ?? helpers.firstPositional(args);
+    rejectLeftovers();
     return {
       label: outDir ? "AppDrop crash reports download" : "AppDrop crash reports",
       method: outDir ? "shareCrashesDownload" : "shareCrashes",
@@ -69,13 +88,43 @@ export function tryBuildAppleSharePlan(
   const label = helpers.readValue(args, ["--label"]);
   const updateLink = helpers.readValue(args, ["--update"]);
   const manageKey = helpers.readValue(args, ["--key", "--manage-key"]);
+  const dryRun = helpers.readFlag(args, ["--dry-run"]);
   const preferCloud = helpers.readFlag(args, ["--cloud"]);
   const clean = helpers.readFlag(args, ["--clean"]);
   const forceNewLink = helpers.readFlag(args, ["--new", "--new-link"]);
   const force = helpers.readFlag(args, ["--force", "-f"]);
   const positional = helpers.firstPositional(args);
+  rejectLeftovers();
+  if (positional?.toLowerCase() === "crashes") throw new Error("Put crashes immediately after share.");
+  if (positional != null && (!positional.trim() || (/\.ipa$/i.test(positional) ? explicitIpa : appPath))) {
+    throw new Error("Pass one app path or .ipa.");
+  }
+  if (forceNewLink && updateLink) throw new Error("Choose --new or --update.");
   const ipaPath = explicitIpa ?? (positional && /\.ipa$/i.test(positional) ? positional : null);
   const resolvedSubPath = appPath ?? (positional && !/\.ipa$/i.test(positional) ? positional : null);
+
+  // A runtime predating previews ignores unknown payload fields. Never send
+  // shareApp for a dry run, and never forward management credentials to plan.
+  if (dryRun) {
+    return {
+      label: "AppDrop preview",
+      method: "plan",
+      formatter: "apple-share",
+      payload: {
+        ...root,
+        ...(helpers.laneId ? { laneId: helpers.laneId } : {}),
+        intent: "share",
+        dryRun: true,
+        path: resolvedSubPath,
+        ipaPath,
+        scheme,
+        configuration,
+        preferCloud,
+        forceNewLink,
+        updateLink: updateLink?.split("#")[0] ?? null,
+      },
+    };
+  }
 
   return {
     label: "AppDrop iPhone share",
@@ -108,6 +157,15 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 export function formatAppleShareText(value: unknown): string {
   const rec = asRecord(value);
   if (!rec) return String(value ?? "");
+  if (rec.dryRun === true) {
+    return [
+      `Dry run · AppDrop · ${rec.route} · ${rec.target}`,
+      `${rec.machine} · ${rec.ipaPath ?? rec.appRoot}`,
+      ...(rec.scheme ? [`Scheme: ${rec.scheme}`] : []),
+      "Nothing built or published.",
+    ].join("\n");
+  }
+  if (rec.intent === "share") return "Preview unavailable on this runtime. Nothing published.";
   const lines: string[] = [];
   const shareUrl = typeof rec.shareUrl === "string" ? rec.shareUrl : "";
   const appName = typeof rec.appName === "string" ? rec.appName : "App";

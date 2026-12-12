@@ -11,7 +11,7 @@ import {
   EXPO_DYNAMIC_CONFIG_FILES,
   readJsonOrNull,
 } from "../expo/expoProjectDetect";
-import { isPathInside } from "../shared/pathCompare";
+import { appleWorkspacePath } from "./appleWorkspace";
 
 const MAX_DYNAMIC_CONFIG_BYTES = 256 * 1024;
 const MAX_SCAN_FILES = 120;
@@ -640,35 +640,7 @@ export async function detectAppleAppFact(input: {
   };
   if (!input.rootPath) return empty;
 
-  const baseRoot = path.resolve(input.rootPath);
-  const targetDir = input.explicitSubpath
-    ? path.resolve(baseRoot, input.explicitSubpath)
-    : baseRoot;
-  if (!isPathInside(targetDir, baseRoot)) {
-    return {
-      ...empty,
-      root: baseRoot,
-      reasons: [`Target subpath escapes the workspace root and was ignored: ${input.explicitSubpath}`],
-    };
-  }
-  if (!(await isDir(targetDir))) {
-    return {
-      ...empty,
-      root: targetDir,
-      reasons: [`Target directory does not exist: ${targetDir}`],
-    };
-  }
-  const [realBase, realTarget] = await Promise.all([
-    fs.promises.realpath(baseRoot).catch(() => baseRoot),
-    fs.promises.realpath(targetDir).catch(() => targetDir),
-  ]);
-  if (!isPathInside(realTarget, realBase)) {
-    return {
-      ...empty,
-      root: baseRoot,
-      reasons: [`Target subpath resolves outside the workspace root via symlink and was ignored.`],
-    };
-  }
+  const targetDir = appleWorkspacePath(input.rootPath, input.explicitSubpath ?? ".");
 
   const introspector = input.introspectDynamicConfig ?? null;
   const rootResult = await classifySingleAppDir(targetDir, introspector, { allowDynamicIntrospect: true });
@@ -687,7 +659,8 @@ export async function detectAppleAppFact(input: {
   const seen = new Set<string>();
   const addContainerChildren = async (containerRel: string) => {
     const containerAbs = containerRel ? path.join(targetDir, containerRel) : targetDir;
-    if (!(await isDir(containerAbs))) return;
+    // apps/ or packages/ can itself be a link to a foreign checkout.
+    if (containerRel && !(await fs.promises.lstat(containerAbs).catch(() => null))?.isDirectory()) return;
     const entries = await listSubEntries(containerAbs);
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith(".") || entry.name === "node_modules") continue;
