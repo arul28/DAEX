@@ -1,5 +1,7 @@
 import fs, { promises as fsp } from "node:fs";
 import os from "node:os";
+import { resolveAdeLayout } from "../../../shared/adeLayout";
+import { providerPointersFromChatRecord } from "../externalSessions/liveChatProviderRefs";
 import path from "node:path";
 import {
   HARNESS_ARTIFACT_ALLOWED_EXTENSIONS,
@@ -150,6 +152,9 @@ function validateCanonicalTargetSync(
     const filename = segments[segments.length - 1]!;
     if (!hasAllowedExtension(filename)) continue;
 
+    // A symlink inside the allowlist can still point at a different conversation.
+    const expected = candidate.pathImpl.join(canonicalHome, candidate.pathImpl.relative(candidate.homeDir, candidate.expanded));
+    if (!sameCanonicalPath(expected, canonicalTarget, candidate.platform)) return null;
     return canonicalTarget;
   }
 
@@ -200,6 +205,61 @@ export async function resolveAllowedHarnessArtifactPath(
   return validateCanonicalTargetSync(candidate, canonicalTarget);
 }
 
+type ArtifactOwner = {
+  projectRoot: string;
+  laneRoot: string;
+  laneId: string;
+  sessionId: string;
+};
+
+// Claude keeps plans in a shared directory. Only the provider's own session
+// slug is evidence of ownership. A path appearing in a message is not.
+async function ownsClaudePlan(home: string, cwd: string, thread: string, filename: string): Promise<boolean> {
+  if (!/^[\w-]+$/.test(thread)) return false;
+  const relative = path.join(".claude", "projects", cwd.replace(/[^A-Za-z0-9]/g, "-"), thread + ".jsonl");
+  const log = path.join(home, relative);
+  if (!sameCanonicalPath(await fsp.realpath(log), path.join(await fsp.realpath(home), relative), process.platform)) return false;
+  const file = await fsp.open(log, "r");
+  try {
+    if (!(await file.stat()).isFile()) return false;
+    // Bound work even for very long sessions. Slugs are repeated on messages.
+    const bytes = Buffer.alloc(256 * 1024);
+    const size = (await file.stat()).size;
+    const start = Math.max(0, size - bytes.length);
+    const { bytesRead } = await file.read(bytes, 0, bytes.length, start);
+    for (const line of bytes.toString("utf8", 0, bytesRead).split("\n").slice(start ? 1 : 0)) {
+      if (!line.includes('"slug"')) continue;
+      try {
+        const entry = JSON.parse(line);
+        if (entry?.sessionId === thread && entry.cwd === cwd && typeof entry.slug === "string"
+          && entry.slug === path.parse(filename).name) return true;
+      } catch { /* incomplete record */ }
+    }
+    return false;
+  } finally {
+    await file.close();
+  }
+}
+
+async function chatOwnsArtifact(candidate: LexicalArtifactCandidate, owner: ArtifactOwner): Promise<boolean> {
+  const { sessionId, projectRoot, laneRoot, laneId } = owner;
+  if (typeof sessionId !== "string" || !/^[\w-]+$/.test(sessionId)) return false;
+  const { chatSessionsDir } = resolveAdeLayout(projectRoot);
+  const metadata = path.join(chatSessionsDir, sessionId + ".json");
+  const canonicalRoot = await fsp.realpath(projectRoot);
+  if (!sameCanonicalPath(await fsp.realpath(metadata), path.join(canonicalRoot, path.relative(projectRoot, metadata)), candidate.platform)) return false;
+  const record = JSON.parse(await fsp.readFile(metadata, "utf8"));
+  if (record?.sessionId !== sessionId || record.laneId !== laneId) return false;
+  const relative = path.relative(candidate.homeDir, candidate.expanded).split(path.sep);
+  for (const { provider, externalId } of providerPointersFromChatRecord(record)) {
+    if (provider !== record.provider) continue;
+    if (provider === "antigravity" && relative[0] === ".gemini" && relative[3] === externalId) return true;
+    if (provider === "claude" && relative[0] === ".claude"
+      && await ownsClaudePlan(candidate.homeDir, laneRoot, externalId, path.basename(candidate.expanded))) return true;
+  }
+  return false;
+}
+
 /**
  * Reads an allowlisted harness markdown/text artifact in read-only mode,
  * capped at `maxBytes` (default 2 MiB), using single-open descriptor-anchored
@@ -209,11 +269,14 @@ export async function resolveAllowedHarnessArtifactPath(
  */
 export async function readAllowedHarnessArtifact(
   rawPath: string,
-  options?: { homeDir?: string; platform?: NodeJS.Platform; maxBytes?: number },
+  options: { owner: ArtifactOwner; homeDir?: string; platform?: NodeJS.Platform; maxBytes?: number },
 ): Promise<HarnessArtifactContent> {
   const denied = () => new Error("That file is outside allowed harness artifact directories or does not exist.");
   const candidate = precheckLexicalArtifactCandidate(rawPath, options);
-  if (!candidate) throw denied();
+  if (!candidate || !options?.owner) throw denied();
+  if (!await chatOwnsArtifact(candidate, options.owner).catch(() => false)) {
+    throw new Error("This artifact is outside allowed access for this chat. Open it in the original project on the computer that created it.");
+  }
 
   let fd: number;
   try {
@@ -226,7 +289,7 @@ export async function readAllowedHarnessArtifact(
 
   try {
     const openStat = fs.fstatSync(fd);
-    if (!openStat.isFile()) throw denied();
+    if (!openStat.isFile() || openStat.nlink !== 1) throw denied();
 
     let canonicalTarget: string;
     let currentStat: fs.Stats;

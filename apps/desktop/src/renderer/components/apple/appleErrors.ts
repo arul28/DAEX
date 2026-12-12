@@ -205,8 +205,8 @@ export function describeAppleError(error: unknown): AppleErrorDescription {
   const detail = rawMessage(error);
   const stripped = stripIpcPrefix(detail);
   const code = codeOf(error);
-  if (code === APPLE_WAKE_REFUSAL_CODE && stripped) {
-    return { sentence: stripped, detail };
+  if (code === APPLE_WAKE_REFUSAL_CODE) {
+    return { sentence: stripped || "Couldn’t wake the computer just now.", detail, notice: true, action: "wake" };
   }
   const haystack = `${code} ${stripped}`;
   for (const rule of RULES) {

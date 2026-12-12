@@ -310,6 +310,7 @@
   transition: border-color 140ms ease, background 140ms ease;
 }
 
+.ade-asc-choice[aria-pressed="true"],
 .ade-asc-choice:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--ig-accent, #1A7CF5) 55%, transparent);
   background: color-mix(in srgb, var(--ig-accent, #1A7CF5) 10%, transparent);
@@ -405,6 +406,8 @@
 }
 
 .ade-asc-dropzone {
+  cursor: pointer;
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -500,3 +503,14 @@
   flex-wrap: wrap;
   gap: 10px;
 }
+
+.ade-asc-flow .ade-asc-primary,
+.ade-asc-flow .ade-asc-secondary,
+.ade-asc-choice {
+  min-height: 36px;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  padding-block: 7px;
+}
+.ade-asc-flow summary { cursor: pointer; }

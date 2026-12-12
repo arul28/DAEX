@@ -328,7 +328,7 @@ export function buildUnifiedIntegrationRows({
         description = `${singleHost.name} needs an update`;
       } else if (!anyReadyHost && allOffline && singleHost) {
         description = `${singleHost.name} is offline`;
-      } else if (singleHost && !singleHost.isThisMachine) {
+      } else if (singleHost && !singleHost.isThisMachine && needle) {
         description = `Set up on ${singleHost.name}`;
       } else if (hostCount > 1) {
         description = `Set up on ${hostCount} Macs`;

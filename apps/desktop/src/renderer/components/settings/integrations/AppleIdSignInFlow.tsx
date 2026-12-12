@@ -94,6 +94,8 @@ export function AppleIdSignInFlow({
   const [code, setCode] = useState("");
   const [snapshot, setSnapshot] = useState<AppleIdSignInSnapshot | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [selectedTeam, setSelectedTeam] = useState<string | null>(null);
+  const passwordRef = useRef<HTMLInputElement>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const completedRef = useRef(false);
@@ -167,6 +169,7 @@ export function AppleIdSignInFlow({
     const isTerminal = next.phase === "error" || next.phase === "cancelled" || next.phase === "completed";
     sessionIdRef.current = isTerminal ? null : (next.sessionId ?? null);
     setSnapshot(next);
+    if (next.phase === "needs_team" && next.teams?.length === 1) setSelectedTeam(next.teams[0]!.publicProviderId);
     if (next.phase === "error" || next.phase === "cancelled") {
       clearSecrets();
     } else if (next.phase === "completed" && next.status && !completedRef.current) {
@@ -302,7 +305,11 @@ export function AppleIdSignInFlow({
   }, [api, applySnapshot, code, disabled, sessionId, submitting]);
 
   const pickTeam = useCallback(async (publicProviderId: string) => {
-    if (!api?.appleIdSelectTeam || !sessionId || submitting || disabled) return;
+    if (submitting || disabled) return;
+    if (!api?.appleIdSelectTeam || !sessionId) {
+      setLocalError("Sign in again or use an existing .p8 key.");
+      return;
+    }
     const gen = opGenRef.current;
     setLocalError(null);
     setSubmitting(true);
@@ -312,7 +319,7 @@ export function AppleIdSignInFlow({
       applySnapshot(next);
     } catch (err) {
       if (!mountedRef.current || opGenRef.current !== gen) return;
-      setLocalError(err instanceof Error ? err.message : "Could not select that team.");
+      setLocalError(err instanceof Error && err.message || "We couldn’t connect this team. Try again.");
     } finally {
       if (mountedRef.current && opGenRef.current === gen) {
         setSubmitting(false);
@@ -321,7 +328,11 @@ export function AppleIdSignInFlow({
   }, [api, applySnapshot, disabled, sessionId, submitting]);
 
   const confirmCreate = useCallback(async () => {
-    if (!api?.appleIdConfirmCreate || !sessionId || submitting || disabled) return;
+    if (submitting || disabled) return;
+    if (!api?.appleIdConfirmCreate || !sessionId) {
+      setLocalError("Sign in again or use an existing .p8 key.");
+      return;
+    }
     const gen = opGenRef.current;
     setLocalError(null);
     setSubmitting(true);
@@ -331,7 +342,7 @@ export function AppleIdSignInFlow({
       applySnapshot(next);
     } catch (err) {
       if (!mountedRef.current || opGenRef.current !== gen) return;
-      setLocalError(err instanceof Error ? err.message : "Could not create a new key.");
+      setLocalError(err instanceof Error && err.message || "We couldn’t create the key. Check your Apple permissions and try again.");
     } finally {
       if (mountedRef.current && opGenRef.current === gen) {
         setSubmitting(false);
@@ -344,6 +355,7 @@ export function AppleIdSignInFlow({
     cancelLiveOrStarting(sessionId);
     setSubmitting(false);
     setSnapshot(null);
+    setSelectedTeam(null);
     clearSecrets();
     setLocalError(null);
   }, [cancelLiveOrStarting, clearSecrets, sessionId]);
@@ -356,6 +368,43 @@ export function AppleIdSignInFlow({
     }
   }, [cancelSignal, reset]);
 
+  const shownError = localError || snapshot?.error || (phase === "error" ? "Sign-in failed. Try again." : null);
+  const expired = /expir|session (?:not found|ended)|sign in again/i.test(shownError ?? "");
+  const suggestP8 = phase === "error" || !!snapshot?.suggestManualP8;
+  const team = snapshot?.teams?.find((option) => option.publicProviderId === selectedTeam);
+  const teamName = snapshot?.teamName || team?.name;
+  useEffect(() => {
+    if (shownError && !submitting) passwordRef.current?.focus();
+  }, [shownError, submitting]);
+  const alert = shownError ? (
+        <div className="ade-asc-error-box" role="alert" data-testid="asc-apple-error">
+          <span className="ade-asc-error-text">
+            <WarningCircle size={14} weight="fill" className="ade-asc-error-icon" />
+            <span>{shownError}</span>
+          </span>
+          {expired && active ? (
+            <button type="button" className="ade-asc-secondary" onClick={reset}>Sign in again</button>
+          ) : null}
+          {suggestP8 && onSwitchToManual ? (
+            <button
+              type="button"
+              className="ade-asc-secondary ade-asc-secondary-sm"
+              onClick={() => {
+                const prefill = snapshot?.createdKey
+                  ? { keyId: snapshot.createdKey.keyId, issuerId: snapshot.createdKey.issuerId }
+                  : snapshot?.issuerId
+                    ? { issuerId: snapshot.issuerId }
+                    : undefined;
+                reset();
+                onSwitchToManual(prefill);
+              }}
+            >
+              Use .p8 key
+            </button>
+          ) : null}
+        </div>
+      ) : null;
+  const revocation = "Revoke it anytime in App Store Connect under Users and Access → Integrations.";
   if (!canUseAppleId) {
     return (
       <div className="ade-asc-flow" data-variant={variant}>
@@ -391,16 +440,15 @@ export function AppleIdSignInFlow({
               type="text"
               inputMode="numeric"
               autoComplete="one-time-code"
-              maxLength={7}
               placeholder="000 000"
-              value={code}
+              value={code.replace(/^(\d{3})(\d+)/, "$1 $2")}
               autoFocus
               disabled={submitting || disabled}
               data-testid="asc-apple-2fa-input"
               className="ade-asc-input ade-asc-input-code"
               onChange={(event) => {
                 setLocalError(null);
-                setCode(event.target.value.replace(/[^\d\s]/g, "").slice(0, 7));
+                setCode(event.target.value.replace(/\D/g, "").slice(0, 6));
               }}
               onKeyDown={(event) => {
                 if (event.key === "Enter" && cleanDigits.length === 6) {
@@ -422,27 +470,19 @@ export function AppleIdSignInFlow({
           </button>
         </div>
 
-        {localError ? <p className="ade-asc-error" role="alert"><WarningCircle size={13} weight="fill" /> {localError}</p> : null}
-
+        {alert}
         <div className="ade-asc-aux-row">
-          {snapshot?.method !== "sms" ? (
-            <button
-              type="button"
-              className="ade-asc-link"
-              disabled={submitting || disabled}
-              onClick={() => void startSignIn({ method: "sms" })}
-            >
-              <DeviceMobile size={12} /> Text code instead
-            </button>
-          ) : null}
+          <button type="button" className="ade-asc-link" disabled={submitting || disabled}
+            onClick={() => void startSignIn({ method: snapshot?.method === "sms" ? "sms" : "auto" })}>
+            Resend code
+          </button>
+          <button type="button" className="ade-asc-link" disabled={submitting || disabled}
+            onClick={() => void startSignIn({ method: snapshot?.method === "sms" ? "auto" : "sms" })}>
+            {snapshot?.method === "sms" ? "Use a trusted device instead" : "Text code instead"}
+          </button>
           <button type="button" className="ade-asc-link ade-asc-link-muted" disabled={submitting} onClick={reset}>
             <ArrowLeft size={12} /> Back
           </button>
-          {onSwitchToManual ? (
-            <button type="button" className="ade-asc-link ade-asc-link-muted" disabled={submitting} onClick={() => { reset(); onSwitchToManual(); }}>
-              Use .p8 key
-            </button>
-          ) : null}
         </div>
       </div>
     );
@@ -473,7 +513,11 @@ export function AppleIdSignInFlow({
             </button>
           ))}
         </div>
+        {alert}
         <div className="ade-asc-aux-row">
+          <button type="button" className="ade-asc-link" disabled={submitting || disabled} onClick={() => void startSignIn()}>
+            Use a trusted device instead
+          </button>
           <button type="button" className="ade-asc-link ade-asc-link-muted" onClick={reset}>
             <ArrowLeft size={12} /> Back
           </button>
@@ -492,29 +536,45 @@ export function AppleIdSignInFlow({
           <div>
             <div className="ade-asc-step-title">{singleTeam ? "Confirm your team" : "Choose your team"}</div>
             <div className="ade-asc-step-sub">
-              {singleTeam
-                ? "Confirm this Apple Developer team before DAEX creates an Admin API key."
-                : "Select which Apple Developer team to connect."}
+              DAEX checks for an existing key first.
             </div>
           </div>
         </div>
-        <div className="ade-asc-choices">
-          {snapshot.teams.map((team) => (
-            <button
-              key={team.publicProviderId}
-              type="button"
-              className="ade-asc-choice"
-              disabled={submitting || disabled}
-              data-testid={`asc-apple-team-${team.publicProviderId}`}
-              onClick={() => void pickTeam(team.publicProviderId)}
-            >
-              <span className="ade-asc-choice-title">{team.name}</span>
-              <span className="ade-asc-choice-sub">{team.publicProviderId.slice(0, 8)}…</span>
+        {!singleTeam && (
+          <div className="ade-asc-choices">
+            {snapshot.teams.map((option) => (
+              <button
+                key={option.publicProviderId}
+                type="button"
+                className="ade-asc-choice"
+                aria-pressed={selectedTeam === option.publicProviderId}
+                disabled={submitting || disabled}
+                data-testid={"asc-apple-team-" + option.publicProviderId}
+                onClick={() => { setSelectedTeam(option.publicProviderId); setLocalError(null); }}
+              >
+                <span className="ade-asc-choice-title">{option.name}</span>
+                {snapshot.teams?.some((other) => other.name === option.name && other !== option) && (
+                  <span className="ade-asc-choice-sub">{option.publicProviderId}</span>
+                )}
+                {selectedTeam === option.publicProviderId && <CheckCircle size={16} weight="fill" />}
+              </button>
+            ))}
+          </div>
+        )}
+        {team && (
+          <>
+            <p className="ade-asc-step-sub">
+              Allow DAEX to create an <strong>Admin API key</strong> for <strong>{team.name}</strong> if needed? {revocation}
+            </p>
+            <button type="button" className="ade-asc-primary" disabled={submitting || disabled || expired}
+              onClick={() => void pickTeam(team.publicProviderId)}>
+              {submitting ? "Checking keys…" : "Allow and continue with " + team.name}
             </button>
-          ))}
-        </div>
+          </>
+        )}
+        {alert}
         <div className="ade-asc-aux-row">
-          <button type="button" className="ade-asc-link ade-asc-link-muted" onClick={reset}>Cancel</button>
+          <button type="button" className="ade-asc-link ade-asc-link-muted" disabled={submitting} onClick={reset}>Cancel sign-in</button>
         </div>
       </div>
     );
@@ -531,32 +591,24 @@ export function AppleIdSignInFlow({
           <div>
             <div className="ade-asc-step-title">
               {existing
-                ? `This team already has a DAEX key (${existing.keyId})`
+                ? `${teamName || "This team"} already has a DAEX key (${existing.keyId})`
                 : "Confirm creating a new Admin API key"}
             </div>
             <div className="ade-asc-step-sub">
               {existing
-                ? "Apple only lets you download a key once. Create a fresh key, or switch to .p8 if you have that file."
-                : "Apple returned no team keys (existing keys could not be confirmed). Create a new Admin API key, or switch to .p8 if you already have one."}
+                ? "Use your saved .p8 file. Apple only lets you download it once."
+                : "Apple couldn’t confirm the existing keys. Use a saved .p8 file if you have one."}
+              {" "}A new key gives DAEX <strong>Admin</strong> access to <strong>{teamName || "this team"}</strong>. {revocation}
             </div>
           </div>
         </div>
+        {alert}
         <div className="ade-asc-actions">
-          <button
-            type="button"
-            className="ade-asc-primary"
-            disabled={submitting || disabled}
-            data-testid="asc-apple-create-fresh"
-            onClick={() => void confirmCreate()}
-          >
-            {submitting ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : null}
-            Create new key
-          </button>
           {onSwitchToManual ? (
             <button
               type="button"
-              className="ade-asc-secondary"
-              disabled={submitting}
+              className="ade-asc-primary"
+              disabled={submitting || disabled}
               data-testid="asc-apple-reuse-p8"
               onClick={() => {
                 const prefill = existing
@@ -568,11 +620,15 @@ export function AppleIdSignInFlow({
                 onSwitchToManual(prefill);
               }}
             >
-              Use existing .p8 file
+              Use existing key
             </button>
           ) : null}
+          <button type="button" className="ade-asc-secondary" disabled={submitting || disabled || expired}
+            data-testid="asc-apple-create-fresh" onClick={() => void confirmCreate()}>
+            {submitting ? "Creating…" : existing ? "Create another Admin key" : "Create Admin key"}
+          </button>
           <button type="button" className="ade-asc-link ade-asc-link-muted" disabled={submitting} onClick={reset}>
-            Cancel
+            Cancel sign-in
           </button>
         </div>
       </div>
@@ -585,11 +641,15 @@ export function AppleIdSignInFlow({
       <div className="ade-asc-flow" data-variant={variant} data-testid="asc-apple-busy">
         <div className="ade-asc-progress">
           <SpinnerGap size={15} weight="bold" className="motion-safe:animate-spin ade-asc-progress-spin" />
-          <span>{progressCopy(phase)}</span>
+          <span>{progressCopy(phase)} {teamName}</span>
           <button type="button" className="ade-asc-link ade-asc-link-muted" style={{ marginLeft: "auto" }} onClick={reset}>
-            Cancel
+            Cancel sign-in
           </button>
         </div>
+        {["checking_keys", "creating_key", "verifying_key"].includes(phase) && (
+          <p className="ade-asc-step-sub">Leaving cancels sign-in. If Apple already created a key, revoke it in Users and Access → Integrations.</p>
+        )}
+        {alert}
       </div>
     );
   }
@@ -607,8 +667,6 @@ export function AppleIdSignInFlow({
   }
 
   // Step 1: Apple ID + Password (and inline error recovery if `phase === "error"`)
-  const shownError = localError ?? (phase === "error" ? snapshot?.error ?? null : null);
-  const suggestP8 = phase === "error" && snapshot?.suggestManualP8 === true;
   const canSubmit = !submitting && !disabled && appleId.trim().includes("@") && password.length > 0;
 
   return (
@@ -647,6 +705,7 @@ export function AppleIdSignInFlow({
           <label className="ade-asc-label" htmlFor={`asc-password-${variant}`}>Password</label>
           <span className="ade-asc-input-wrap">
             <input
+              ref={passwordRef}
               id={`asc-password-${variant}`}
               type={showPassword ? "text" : "password"}
               autoComplete="current-password"
@@ -690,42 +749,19 @@ export function AppleIdSignInFlow({
             onClick={() => void startSignIn()}
           >
             {submitting ? <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" /> : null}
-            {submitting ? "Signing in…" : "Sign in"}
+            {submitting ? "Signing in…" : expired ? "Sign in again" : "Sign in"}
           </button>
         </div>
       </div>
 
-      {shownError ? (
-        <div className="ade-asc-error-box" role="alert" data-testid="asc-apple-error">
-          <span className="ade-asc-error-text">
-            <WarningCircle size={14} weight="fill" className="ade-asc-error-icon" />
-            <span>{shownError}</span>
-          </span>
-          {suggestP8 && onSwitchToManual ? (
-            <button
-              type="button"
-              className="ade-asc-secondary ade-asc-secondary-sm"
-              onClick={() => {
-                const prefill = snapshot?.createdKey
-                  ? { keyId: snapshot.createdKey.keyId, issuerId: snapshot.createdKey.issuerId }
-                  : snapshot?.issuerId
-                    ? { issuerId: snapshot.issuerId }
-                    : undefined;
-                reset();
-                onSwitchToManual(prefill);
-              }}
-            >
-              Use .p8 key
-            </button>
-          ) : null}
-        </div>
-      ) : null}
+      {alert}
 
       <div className="ade-asc-foot">
         <span className="ade-asc-trust">
-          Signs in once on this computer to create your Apple API key. Your password is never saved.
+          Your password is never saved. You’ll confirm your team before DAEX creates a key.
         </span>
         {isMac ? (
+          <details><summary>Other options</summary>
           <button
             type="button"
             className="ade-asc-link ade-asc-link-muted"
@@ -735,6 +771,7 @@ export function AppleIdSignInFlow({
           >
             <Usb size={12} /> Security key
           </button>
+          </details>
         ) : null}
       </div>
     </div>

@@ -461,7 +461,7 @@ import type { createLaneService } from "../../../../desktop/src/main/services/la
 import type { createLaneTemplateService } from "../../../../desktop/src/main/services/lanes/laneTemplateService";
 import type { createPortAllocationService } from "../../../../desktop/src/main/services/lanes/portAllocationService";
 import { buildProviderInstancesDomainService, createSessionBoardMoveActions } from "../../../../desktop/src/main/services/adeActions/registry";
-import { isApplePlanPrefSlot } from "../../../../desktop/src/shared/applePlan";
+import { isApplePlanPrefSlot, isAppleSpendConsentResource } from "../../../../desktop/src/shared/applePlan";
 import { createApplePlanPrefsStore, parseHumanWriterKind } from "../../../../desktop/src/main/services/apple/applePlanPrefs";
 import { deriveProjectId } from "../projects/projectRegistry";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
@@ -7680,6 +7680,13 @@ function registerCloudPhoneRemoteCommands({ args, register }: RemoteCommandRegis
 function registerAppleRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
   // Always registered (even on Windows/Linux where `appleDeviceService` is null)
   // so Web/remote device-picker picks persist into the synced CRR preference table.
+  register("apple.clearSpendConsent", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const resource = payload.resource;
+    if (!isAppleSpendConsentResource(resource) || !args.projectRoot) throw new Error("Unknown project or cloud resource.");
+    const laneId = payload.laneId === null ? null : requireString(payload.laneId, "Choose a lane.");
+    const store = createApplePlanPrefsStore({ db: args.db ?? null });
+    return store.clearSpendConsent({ projectId: deriveProjectId(args.projectRoot), laneId, resource }, { writer: "plan-ask-card" });
+  });
   register("apple.setPlanPreference", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const record = isRecord(payload) ? payload : {};
     const slot = record.slot;

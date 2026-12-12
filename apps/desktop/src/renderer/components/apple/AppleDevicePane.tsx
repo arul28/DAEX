@@ -73,7 +73,7 @@ import { recordingElapsedMs, useAppleRecordings } from "./appleRecording";
 import { RecordingPill } from "../shared/RecordingReceipt";
 import { useAppleDeviceInput } from "./useAppleDeviceInput";
 import { AppleRecordingSavedRow } from "./AppleRecordingSavedRow";
-import { isAppleDeviceOffError, makeAppleWakeRefusalError } from "./appleErrors";
+import { APPLE_WAKE_REFUSAL_CODE, isAppleDeviceOffError, makeAppleWakeRefusalError } from "./appleErrors";
 import { useAppleDeviceStream } from "./useAppleDeviceStream";
 import { useAppleDeviceStartTracker, useAppleLoadingWatchdog } from "./useAppleDeviceStartTracker";
 import { useAppleLaneDeviceList } from "./useAppleLaneDeviceList";
@@ -926,7 +926,7 @@ function AppleDevicePaneOnMachine({
             refreshList();
           })
           .catch((cause: unknown) => {
-            if (isCurrentWake()) setError(cause);
+            if (isCurrentWake()) setError(makeAppleWakeRefusalError(cause instanceof Error ? cause.message : "Couldn’t wake the computer just now."));
           })
           .finally(() => {
             if (isCurrentWake()) {
@@ -1306,6 +1306,10 @@ function AppleDevicePaneOnMachine({
           handleStripAction(action);
         }}
         onDismiss={() => {
+          if ((stripError as { code?: string }).code === APPLE_WAKE_REFUSAL_CODE) {
+            setError(new Error("The computer is asleep."));
+            return;
+          }
           setError(null);
           setStreamError(null);
         }}

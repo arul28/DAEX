@@ -7098,7 +7098,7 @@ export function AgentChatPane({
   // Declared HERE, below `chatRuntimePin`, for the same reason the PR pane is:
   // a chat on another machine reports paths on that machine's disk, so opening
   // one has to ask that machine — not whichever machine this tab is bound to.
-  const chatWorkspacePaths = useWorkspacePathOpener({ laneId, navigate, runtimePin: chatRuntimePin });
+  const chatWorkspacePaths = useWorkspacePathOpener({ laneId, sessionId: renderedSessionId, navigate, runtimePin: chatRuntimePin });
   // The header PR pill opens the per-lane PR tools tab. Pressed state follows
   // the tab the Work pane is showing for this lane.
   const workSidebar = useWorkSidebarTool(laneId, chatRuntimePin);

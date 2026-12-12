@@ -6,9 +6,8 @@
  * it or write saved preferences / spend consents on the person's behalf.
  */
 
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import {
-  Check,
   Cloud,
   Desktop,
   DeviceMobile,
@@ -29,7 +28,10 @@ import { cardAskerFamily, providerDisplayName } from "../../../shared/pendingInp
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { CtoAvatar } from "../cto/avatar/CtoAvatar";
 import { useCtoLook } from "../cto/ctoLook";
-import { useChatPaneScope } from "./agentChatApi";
+import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { withChatPin } from "./chatMachinePin";
+import { newClientSendId } from "../../../shared/adeCloud/chatQueue";
+import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { CardError, CardReceipt } from "./composerCardParts";
 import "./applePlanCard.css";
 
@@ -43,10 +45,86 @@ function OptionGlyph({ option, size = 15 }: { option: ApplePlanCardOption; size?
   return <Desktop size={size} weight="duotone" />;
 }
 
+function friendly(text: string | null | undefined, fallback = ""): string {
+  return !text || /\b(?:kind\s*[ab]|argv|slot|planId|Revyl|NoMac)\b|daex apple plan/i.test(text) ? fallback : text;
+}
+
+function subtitle(option: ApplePlanCardOption): string {
+  const text = friendly(option.subtitle);
+  if (text === option.costBadge || /^Runs in the cloud|^Bind this project/i.test(text)) return "";
+  if (text.includes("daex proof")) return "Capture screenshots for review";
+  if (text.includes("Warm build cache")) return "Ready for a faster build";
+  if (text === "Online on your local network") return "Nearby and online";
+  return text;
+}
+
+function questionFor(card: ApplePlanCardMetadata) {
+  return card.question === "Where should I run the iPhone Simulator?"
+    ? "Where should I preview your app?"
+    : friendly(card.question, "Which option would you like to use?");
+}
+
+function RefreshPlan({ card, cancelled = false }: { card: ApplePlanCardMetadata; cancelled?: boolean }) {
+  const { pin, sessionId } = useChatRuntimeScope();
+  const api = useAgentChatApi();
+  const [state, setState] = useState<"ready" | "asking" | "sent" | "failed">("ready");
+  const refresh = async () => {
+    if (!sessionId) return;
+    setState("asking");
+    try {
+      const text = "Please refresh the Apple " + card.intent + " options for this request. Show me the choices before continuing.";
+      await withChatPin(pin, (target) => api.send({ sessionId, text, clientSendId: newClientSendId() }, target));
+      setState("sent");
+    } catch {
+      setState("failed");
+    }
+  };
+  return (
+    <div className="ade-ap-recovery" role="status">
+      <span>{cancelled ? "Preview cancelled" : "These options have expired."}</span>
+      {sessionId ? (
+        <button type="button" className="ade-ap-secondary-btn" title="Ask this chat to check availability again"
+          disabled={state === "asking" || state === "sent"} onClick={refresh}>
+          {state === "sent" ? "Refresh requested" : state === "asking" ? "Requesting…" : "Refresh options"}
+        </button>
+      ) : <span>Ask your agent to check availability again.</span>}
+      {state === "failed" && <span role="alert">Couldn’t request new options. Try again.</span>}
+    </div>
+  );
+}
+
+function RevokeSpend({ option, project }: { option: ApplePlanCardOption; project: boolean }) {
+  const { pin, laneId } = useChatRuntimeScope();
+  const [state, setState] = useState<"ready" | "busy" | "done" | "failed">("ready");
+  const revoke = async () => {
+    setState("busy");
+    try {
+      if (!pin || (!project && !laneId)) throw new Error("Missing project");
+      const result = await window.ade.iosSimulator.clearSpendConsent?.({
+        laneId: project ? null : laneId,
+        resource: option.id.startsWith("cloud-mac:") ? "cloud_mac" : "cloud_iphone",
+      }, pin);
+      setState(result?.cleared ? "done" : "failed");
+    } catch {
+      setState("failed");
+    }
+  };
+  return (
+    <span className="ade-ap-recovery" role="status">
+      {state === "done" ? "Automatic use revoked" : (
+        <button type="button" className="ade-ap-secondary-btn" disabled={state === "busy"} onClick={revoke}>
+          {state === "busy" ? "Revoking…" : "Revoke automatic use"}
+        </button>
+      )}
+      {state === "failed" && <span role="alert">Couldn’t revoke permission. Reconnect and try again.</span>}
+    </span>
+  );
+}
+
 /** Splits `"Mac Studio · Free"` -> `"Mac Studio"` so the badge never repeats the suffix. */
 function cleanOptionTitle(label: string): string {
   const parts = label.split(/\s+·\s+/);
-  return parts[0]?.trim() || label;
+  return friendly(parts[0]?.trim(), "Device");
 }
 
 export function ApplePlanComposer({
@@ -76,11 +154,22 @@ export function ApplePlanComposer({
     [card.options],
   );
   const [selectedId, setSelectedId] = useState<string>(defaultSelectedId);
-  const [remember, setRemember] = useState<boolean>(card.canRemember);
+  const radioName = useId();
+  const [rememberFree, setRememberFree] = useState(card.canRemember);
+  const [allowAutomatic, setAllowAutomatic] = useState(false);
   const [spendCapMinutes, setSpendCapMinutes] = useState<number>(card.defaultSpendCapMinutes);
 
   const selectedOption = card.options.find((opt) => opt.id === selectedId) ?? card.options[0] ?? null;
   const rememberScopeValue = /project/i.test(card.rememberScopeLabel) ? "project" : "lane";
+
+  const paid = selectedOption?.requiresSpendConsent || selectedOption?.costKind === "credits";
+  const recurring = paid && selectedOption?.requiresSpendConsent && card.canRemember;
+  const remember = paid ? !!recurring && allowAutomatic : rememberFree;
+  const question = questionFor(card);
+  const notice = friendly(card.notice);
+  const showNotice = notice && notice !== question && !/^(choose |select |pick )/i.test(notice);
+  const rate = Number(selectedOption?.costBadge.match(/([\d.]+)\s*credits?\s*(?:\/|per )\s*min/i)?.[1]);
+  if (/plan expired|options have expired|plan_stale/i.test(error ?? "")) return <RefreshPlan card={card} />;
 
   const submit = () => {
     if (responding || !selectedOption) return;
@@ -99,7 +188,7 @@ export function ApplePlanComposer({
       className="ade-ap-card"
       data-testid="apple-plan-card"
       role="region"
-      aria-label={card.question}
+      aria-label={question}
     >
       <div className="ade-ap-head">
         <span className="ade-ap-asker">
@@ -129,31 +218,28 @@ export function ApplePlanComposer({
             <DeviceMobile size={15} weight="duotone" />
           </span>
           <div className="ade-ap-title-copy">
-            <div className="ade-ap-question">{card.question}</div>
-            {card.notice ? (
+            <div className="ade-ap-question">{question}</div>
+            {showNotice ? (
               <div className="ade-ap-notice" role="status" data-testid="apple-plan-notice">
                 <Info size={13} weight="regular" className="ade-ap-notice-icon" />
-                <span>{card.notice}</span>
+                <span>{notice}</span>
               </div>
             ) : null}
           </div>
         </div>
 
-        <div className="ade-ap-options" role="radiogroup" aria-label={card.question}>
+        <div className="ade-ap-options" role="radiogroup" aria-label={question}>
           {card.options.map((opt) => {
             const active = opt.id === selectedOption?.id;
             const title = cleanOptionTitle(opt.label);
             return (
-              <button
+              <label
                 key={opt.id}
-                type="button"
-                role="radio"
-                aria-checked={active}
-                disabled={responding}
-                className={`ade-ap-option${active ? " is-selected" : ""}`}
-                onClick={() => setSelectedId(opt.id)}
-                data-testid={`apple-plan-option-${opt.id}`}
+                className={"ade-ap-option" + (active ? " is-selected" : "")}
+                data-testid={"apple-plan-option-" + opt.id}
               >
+                <input type="radio" name={radioName} checked={active} disabled={responding}
+                  onChange={() => { setSelectedId(opt.id); setAllowAutomatic(false); }} />
                 <span className="ade-ap-option-icon" data-cost={opt.costKind} aria-hidden>
                   <OptionGlyph option={opt} size={15} />
                 </span>
@@ -161,55 +247,54 @@ export function ApplePlanComposer({
                   <span className="ade-ap-option-top">
                     <span className="ade-ap-option-title">{title}</span>
                     <span className="ade-ap-badge" data-cost={opt.costKind}>
-                      {opt.costBadge}
+                      {friendly(opt.costBadge, opt.costKind === "free" ? "Free" : "Uses credits")}
                     </span>
                     {opt.recommended ? (
                       <span className="ade-ap-rec">Recommended</span>
                     ) : null}
                   </span>
-                  {opt.subtitle ? (
-                    <span className="ade-ap-option-sub">{opt.subtitle}</span>
+                  {subtitle(opt) ? (
+                    <span className="ade-ap-option-sub">{subtitle(opt)}</span>
                   ) : null}
                 </span>
-                <span className="ade-ap-radio-dot" aria-hidden>
-                  {active ? <Check size={11} weight="bold" /> : null}
-                </span>
-              </button>
+              </label>
             );
           })}
         </div>
 
-        <div className="ade-ap-footer">
-          <div className="ade-ap-footer-left">
-            {card.canRemember ? (
+        {paid && selectedOption && (
+          <div className="ade-ap-spend">
+            <strong>{selectedOption.id.startsWith("cloud-mac:") ? "Wake this Mac and spend credits while it’s awake." : "Use cloud credits for this request."}</strong>
+            {recurring && (
               <label className="ade-ap-remember">
-                <input
-                  type="checkbox"
-                  checked={remember}
-                  disabled={responding}
-                  onChange={(e) => setRemember(e.target.checked)}
-                  data-testid="apple-plan-remember"
-                />
-                <span>{card.rememberScopeLabel}</span>
+                <input type="checkbox" checked={allowAutomatic} disabled={responding}
+                  onChange={(event) => setAllowAutomatic(event.target.checked)} />
+                Allow automatic use for 30 days
               </label>
-            ) : null}
-            {remember && selectedOption?.requiresSpendConsent ? (
-              <label className="ade-ap-cap-picker">
-                <span>Daily cap</span>
-                <select
-                  value={spendCapMinutes}
-                  disabled={responding}
-                  onChange={(e) => setSpendCapMinutes(Number(e.target.value) || card.defaultSpendCapMinutes)}
-                  data-testid="apple-plan-spend-cap"
-                >
-                  {[15, 30, 60, 120].map((mins) => (
-                    <option key={mins} value={mins}>{mins} min/day</option>
-                  ))}
-                </select>
-              </label>
-            ) : null}
+            )}
+            {remember && (
+              <>
+                <label className="ade-ap-cap-picker">
+                  Ask again after
+                  <select value={spendCapMinutes} disabled={responding}
+                    onChange={(event) => setSpendCapMinutes(Number(event.target.value))}>
+                    {[15, 30, 60, 120].map((mins) => <option key={mins} value={mins}>{mins} minutes per day</option>)}
+                  </select>
+                  {rate > 0 && <span>≈ {rate * spendCapMinutes} credits</span>}
+                </label>
+                <span>DAEX checks usage before choosing this option for the {rememberScopeValue}. Running sessions can exceed the threshold. Revoke automatic use from the chat receipt.</span>
+              </>
+            )}
           </div>
-
+        )}
+        <div className="ade-ap-footer">
+          {!paid && card.canRemember && (
+            <label className="ade-ap-remember">
+              <input type="checkbox" checked={rememberFree} disabled={responding} data-testid="apple-plan-remember"
+                onChange={(event) => setRememberFree(event.target.checked)} />
+              {friendly(card.rememberScopeLabel, "Remember this choice")}
+            </label>
+          )}
           <div className="ade-ap-actions">
             <button
               type="button"
@@ -229,7 +314,8 @@ export function ApplePlanComposer({
             >
               {responding ? <SpinnerGap size={13} className="ade-spin" /> : null}
               <span>
-                {selectedOption ? `Use ${cleanOptionTitle(selectedOption.label)}` : "Continue"}
+                {!selectedOption ? "Continue" : paid && remember ? "Allow and continue"
+                  : "Use " + cleanOptionTitle(selectedOption.label) + (paid ? " once" : "")}
               </span>
             </button>
           </div>
@@ -238,7 +324,7 @@ export function ApplePlanComposer({
 
       {error ? (
         <div className="ade-ap-error">
-          <CardError id="apple-plan-error" message={error} />
+          <CardError id="apple-plan-error" message={friendly(error, "Couldn’t use this option. Try another device.")} />
         </div>
       ) : null}
     </div>
@@ -266,11 +352,12 @@ export function ApplePlanReceipt({
         testId="apple-plan-receipt-open"
         logo={logo}
         state="open"
-        name={card.question}
+        name={questionFor(card)}
       />
     );
   }
 
+  if (resolution === "cancelled") return <RefreshPlan card={card} cancelled />;
   const accepted = resolution === "accepted";
   const rawPicked = ownQuestionValue(answers, APPLE_PLAN_OPTION_QUESTION_ID);
   const pickedId = Array.isArray(rawPicked) ? rawPicked[0] : rawPicked;
@@ -286,12 +373,17 @@ export function ApplePlanReceipt({
       : "selected";
 
   return (
+    <>
     <CardReceipt
       testId="apple-plan-receipt"
       logo={logo}
       state={accepted ? "done" : "not-done"}
-      name="Apple target"
+      name="Apple"
       after={after}
     />
+    {accepted && remembered && matched?.requiresSpendConsent && (
+      <RevokeSpend option={matched} project={rememberVal === "project"} />
+    )}
+    </>
   );
 }

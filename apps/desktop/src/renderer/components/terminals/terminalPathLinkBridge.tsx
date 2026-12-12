@@ -58,7 +58,7 @@ export function TerminalPathLinkBridge({
     return resolved;
   });
 
-  const { openWorkspacePath } = useWorkspacePathOpener({ laneId, navigate, runtimePin });
+  const { openWorkspacePath } = useWorkspacePathOpener({ laneId, sessionId, navigate, runtimePin });
   handleRef.current = { openWorkspacePath, ensureLaneId };
 
   useEffect(() => {

@@ -2,6 +2,7 @@ import { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { isLikelyHarnessArtifactPath } from "../../../shared/harnessArtifactPaths";
 import {
   readAllowedHarnessArtifact,
@@ -12,6 +13,8 @@ describe("harnessArtifactAccess security boundary", () => {
   let fakeHome = "";
   let outsideDir = "";
 
+  const owner = () => ({ projectRoot: outsideDir, laneRoot: outsideDir, laneId: "lane", sessionId: "chat" });
+
   beforeEach(async () => {
     fakeHome = await fsp.mkdtemp(path.join(os.tmpdir(), "ade-harness-home-"));
     outsideDir = await fsp.mkdtemp(path.join(os.tmpdir(), "ade-harness-outside-"));
@@ -20,6 +23,19 @@ describe("harnessArtifactAccess security boundary", () => {
     await fsp.mkdir(path.join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123", ".user_uploaded"), { recursive: true });
     await fsp.mkdir(path.join(fakeHome, ".gemini", "antigravity-cli", "brain", "conv-123", "nested"), { recursive: true });
     await fsp.mkdir(path.join(fakeHome, ".claude", "plans", "nested"), { recursive: true });
+    const { chatSessionsDir } = resolveAdeLayout(outsideDir);
+    await fsp.mkdir(chatSessionsDir, { recursive: true });
+    await fsp.writeFile(path.join(chatSessionsDir, "chat.json"), JSON.stringify({
+      sessionId: "chat", laneId: "lane", provider: "antigravity", acpSessionId: "conv-123",
+    }));
+    await fsp.writeFile(path.join(chatSessionsDir, "other.json"), JSON.stringify({
+      sessionId: "other", laneId: "lane", provider: "claude", sdkSessionId: "sdk-1",
+    }));
+    const dir = path.join(fakeHome, ".claude", "projects", outsideDir.replace(/[^A-Za-z0-9]/g, "-"));
+    await fsp.mkdir(dir, { recursive: true });
+    await fsp.writeFile(path.join(dir, "sdk-1.jsonl"), JSON.stringify({
+      sessionId: "sdk-1", cwd: outsideDir, slug: "big", message: "See ~/.claude/plans/unrelated.md",
+    }));
   });
 
   afterEach(async () => {
@@ -41,11 +57,30 @@ describe("harnessArtifactAccess security boundary", () => {
       await fsp.realpath(claudePlan),
     );
 
-    const loaded = await readAllowedHarnessArtifact(brainMd, { homeDir: fakeHome });
+    const loaded = await readAllowedHarnessArtifact(brainMd, { owner: owner(), homeDir: fakeHome });
     expect(loaded.kind).toBe("markdown");
     expect(loaded.title).toBe("implementation_plan.md");
     expect(loaded.content).toBe("# Plan\nHello");
     expect(loaded.truncated).toBe(false);
+  });
+
+  it("requires the original project, lane and provider session even inside the same home", async () => {
+    const brain = path.join(fakeHome, ".gemini", "antigravity-cli", "brain");
+    const own = path.join(brain, "conv-123", "notes.md");
+    const foreign = path.join(brain, "foreign", "notes.md");
+    await fsp.mkdir(path.dirname(foreign));
+    await fsp.writeFile(own, "own");
+    await fsp.writeFile(foreign, "foreign");
+    const read = (file: string, override: Partial<ReturnType<typeof owner>> = {}) =>
+      readAllowedHarnessArtifact(file, { homeDir: fakeHome, owner: { ...owner(), ...override } });
+    await expect(read(own, { projectRoot: fakeHome })).rejects.toThrow(/outside allowed/);
+    await expect(read(own, { laneId: "sibling" })).rejects.toThrow(/outside allowed/);
+    await expect(read(own, { sessionId: "other" })).rejects.toThrow(/outside allowed/);
+    await expect(read(foreign)).rejects.toThrow(/outside allowed/);
+    await fsp.symlink(path.dirname(foreign), path.join(brain, "alias"), "dir");
+    await expect(read(path.join(brain, "alias", "notes.md"))).rejects.toThrow(/outside allowed/);
+    await fsp.writeFile(path.join(fakeHome, ".claude", "plans", "unrelated.md"), "foreign");
+    await expect(read("~/.claude/plans/unrelated.md", { sessionId: "other" })).rejects.toThrow(/outside allowed/);
   });
 
   it("blocks .system_generated, .user_uploaded, dotfiles, nested subdirs, and non-markdown extensions", async () => {
@@ -83,7 +118,7 @@ describe("harnessArtifactAccess security boundary", () => {
     expect(await resolveAllowedHarnessArtifactPath("//evil-host/share/.claude/plans/p.md", { homeDir: fakeHome })).toBeNull();
     expect(await resolveAllowedHarnessArtifactPath("\\\\?\\UNC\\evil-host\\share\\p.md", { homeDir: fakeHome, platform: "win32" })).toBeNull();
 
-    await expect(readAllowedHarnessArtifact(symlinkInPlans, { homeDir: fakeHome })).rejects.toThrow(/outside allowed/);
+    await expect(readAllowedHarnessArtifact(symlinkInPlans, { owner: owner(), homeDir: fakeHome })).rejects.toThrow(/outside allowed/);
 
     // H14: Reject root redirection when `~/.claude/plans` itself is a symlink (even to another folder inside home).
     const redirectedHome = await fsp.mkdtemp(path.join(os.tmpdir(), "ade-harness-redir-"));
@@ -95,7 +130,7 @@ describe("harnessArtifactAccess security boundary", () => {
       await fsp.symlink(docsDir, path.join(redirectedHome, ".claude", "plans"));
       const redirectedPath = path.join(redirectedHome, ".claude", "plans", "private.md");
       expect(await resolveAllowedHarnessArtifactPath(redirectedPath, { homeDir: redirectedHome })).toBeNull();
-      await expect(readAllowedHarnessArtifact(redirectedPath, { homeDir: redirectedHome })).rejects.toThrow(/outside allowed/);
+      await expect(readAllowedHarnessArtifact(redirectedPath, { owner: owner(), homeDir: redirectedHome })).rejects.toThrow(/outside allowed/);
     } finally {
       await fsp.rm(redirectedHome, { recursive: true, force: true });
     }
@@ -105,7 +140,7 @@ describe("harnessArtifactAccess security boundary", () => {
     const bigPlan = path.join(fakeHome, ".claude", "plans", "big.txt");
     await fsp.writeFile(bigPlan, "a".repeat(4096), "utf8");
 
-    const loaded = await readAllowedHarnessArtifact(bigPlan, { homeDir: fakeHome, maxBytes: 1024 });
+    const loaded = await readAllowedHarnessArtifact(bigPlan, { owner: { ...owner(), sessionId: "other" }, homeDir: fakeHome, maxBytes: 1024 });
     expect(loaded.kind).toBe("text");
     expect(loaded.truncated).toBe(true);
     expect(loaded.content.length).toBe(1024);

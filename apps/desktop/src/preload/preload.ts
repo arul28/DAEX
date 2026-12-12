@@ -12487,6 +12487,11 @@ const adeBridge = {
       callIosSimulatorActionOr<{ ok: boolean }>(pin, "renderComplete", { args }, () => ipcRenderer.invoke(IPC.iosSimulatorRenderComplete, args)),
     getDuoModel: (pin?: OpenProjectBinding | null): Promise<AppleDuoModelResult> =>
       callIosSimulatorActionOr<AppleDuoModelResult>(pin, "getDuoModel", {}, () => ipcRenderer.invoke(IPC.iosSimulatorGetDuoModel)),
+    clearSpendConsent: (
+      args: { resource: import("../shared/applePlan").AppleSpendConsentResource; laneId: string | null },
+      pin: OpenProjectBinding,
+    ): Promise<{ cleared: boolean }> =>
+      callPinnedRuntimeAction(pin, "ios_simulator", "clearSpendConsent", { args: { ...args, writer: "plan-ask-card" } }),
     setPlanPreference: (
       args: {
         slot: string;

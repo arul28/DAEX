@@ -2305,7 +2305,7 @@ export type SyncFileRequest =
   | { action: "refreshGitDecorations"; args: { workspaceId: string; forceFresh?: boolean } }
   | { action: "readFile"; args: { workspaceId: string; path: string } }
   | { action: "readFileRange"; args: { workspaceId: string; path: string; offset: number; length?: number } }
-  | { action: "readHarnessArtifact"; args: { path: string } }
+  | { action: "readHarnessArtifact"; args: import("../harnessArtifactPaths").FilesReadHarnessArtifactArgs }
   | { action: "gitBlame"; args: { workspaceId: string; path: string; startLine?: number; endLine?: number } }
   | { action: "writeText"; args: { workspaceId: string; path: string; text: string } }
   | { action: "createFile"; args: { workspaceId: string; path: string; content?: string } }
@@ -3837,6 +3837,7 @@ export type SyncRemoteCommandAction =
   | "apple.input"
   | "apple.invoke"
   | "apple.setPlanPreference"
+  | "apple.clearSpendConsent"
   | "apple.deviceList"
   | "apple.deviceCreate"
   | "apple.deviceAttach"
