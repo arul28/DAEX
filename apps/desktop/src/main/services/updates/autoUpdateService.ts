@@ -439,6 +439,8 @@ type CreateAutoUpdateServiceArgs = {
   forceQuit?: (args: { blockedPhase: string; blockedMs: number }) => void;
   getRuntimeActivitySummary?: () => Promise<{
     idle: boolean;
+    activeAgentTurns?: number;
+    activeAgentCliSessions?: number;
     lastRemoteInteractionAtMs?: number | null;
     nextScheduledWakeAtMs?: number | null;
   }>;
@@ -2749,6 +2751,20 @@ export function createAutoUpdateService({
     }
   }
 
+  // Even immediate installs leave running turns alone. A terminal, private
+  // desktop or console seat alone need not hold them. Older brains only
+  // reporting aggregate activity must positively confirm idle.
+  const runningAgents: IdleBlocker | null = getRuntimeActivitySummary
+    ? {
+        id: "runtime_activity",
+        async check() {
+          const activity = await getRuntimeActivitySummary();
+          const busy = (activity.activeAgentTurns ?? (activity.idle ? 0 : 1)) > 0
+            || (activity.activeAgentCliSessions ?? 0) > 0;
+          return busy ? { blocked: true, reason: "runtime_busy" } : { blocked: false };
+        },
+      }
+    : null;
   const runtimeActivityBlocker: IdleBlocker | null = getRuntimeActivitySummary
     ? {
         id: "runtime_activity",
@@ -2772,6 +2788,7 @@ export function createAutoUpdateService({
       }
     : null;
   const criticalBlockersList: readonly IdleBlocker[] = criticalAutoApplyBlockers ?? [];
+  const automaticBlockers = runningAgents ? [...criticalBlockersList, runningAgents] : criticalBlockersList;
   const allIdleBlockers: IdleBlocker[] = [
     ...criticalBlockersList,
     ...(idleBlockers ?? []),
@@ -2842,9 +2859,8 @@ export function createAutoUpdateService({
       : !autoUpdatePreferences.onlyWhenIdle;
   }
 
-  async function findBlockingCriticalSafety(): Promise<AutoApplyDeferOutcome | null> {
-    if (criticalBlockersList.length === 0) return null;
-    for (const blocker of criticalBlockersList) {
+  async function findBlockingCriticalSafety(blockers = automaticBlockers): Promise<AutoApplyDeferOutcome | null> {
+    for (const blocker of blockers) {
       try {
         const result = await blocker.check();
         if (result.blocked) return mapIdleBlockerToDeferOutcome(blocker.id, result.reason);
@@ -3584,7 +3600,9 @@ export function createAutoUpdateService({
         checkFailure: null,
       });
       if (fastLayer.revertRunningLayer) {
-        if (!userInitiated && outcome.components.includes("desktop")) {
+        // Checking for updates is not consent to restart. A brain-only
+        // rollback can interrupt turns too.
+        if (outcome.components.includes("desktop") || outcome.components.includes("brain")) {
           const critical = await findBlockingCriticalSafety();
           if (critical) {
             logger.warn("autoUpdate.fast_layer_revert_deferred", {
@@ -3660,7 +3678,7 @@ export function createAutoUpdateService({
     const lossConfirmedHere = options.unsavedWorkConfirmed === true
       && !automatic
       && options.requestedRemotely !== true;
-    const critical = lossConfirmedHere ? null : await findBlockingCriticalSafety();
+    const critical = lossConfirmedHere ? null : await findBlockingCriticalSafety(automatic ? automaticBlockers : criticalBlockersList);
     if (critical) {
       logger.info("autoUpdate.fast_layer_apply_blocked", { version: staged.version, outcome: critical });
       if (options.automaticInstall) {
@@ -3731,6 +3749,15 @@ export function createAutoUpdateService({
         patchSnapshot({ ...readySnapshot, autoApplyPending: null });
         if (options.automaticInstall) scheduleAutoApply(activityCheckMs);
         return false;
+      }
+      // Saving drafts can take seconds. The brain is still reachable until apply.
+      if (automatic) {
+        const blocker = await findBlockingCriticalSafety();
+        if (blocker) {
+          captureAutoApplyDeferred(blocker);
+          patchSnapshot({ ...readySnapshot, autoApplyPending: null });
+          return false;
+        }
       }
       stateBeforeApply = writeFastLayerPendingInstall({
         globalStatePath,
@@ -3836,6 +3863,8 @@ export function createAutoUpdateService({
     if (stagedFastLayer && isFastLayerUpdateKind(snapshot.updateKind) && snapshot.status === "ready") {
       quitAndInstallPromise = applyStagedFastLayer(stagedFastLayer, resumeChats, options).finally(() => {
         quitAndInstallPromise = null;
+        // canAutoApply rejects scheduling while this transaction is in flight.
+        if (options.automaticInstall && snapshot.status === "ready") scheduleAutoApply(activityCheckMs);
       });
       return quitAndInstallPromise;
     }
@@ -3984,7 +4013,9 @@ export function createAutoUpdateService({
       }
       if (!matchesApprovedVersion()) return await abortInstall("refresh_failed", cloneSnapshot(snapshot));
       if (options.automaticInstall) {
-        const postPrepareBlocker = await findBlockingCriticalSafety();
+        // The service brain has already stopped. main checks it immediately
+        // before that stop, so only local blockers can be sampled here.
+        const postPrepareBlocker = await findBlockingCriticalSafety(criticalBlockersList);
         if (postPrepareBlocker) {
           autoApplyDeferred = true;
           logger.info("autoUpdate.auto_apply_deferred_after_prepare", { version: installVersion, outcome: postPrepareBlocker });

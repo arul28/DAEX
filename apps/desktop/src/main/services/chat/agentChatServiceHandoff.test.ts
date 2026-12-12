@@ -291,6 +291,36 @@ async function startClaudeThread(service: { runSessionTurn: (args: { sessionId: 
 
 describe("createAgentChatService", () => {
   describe("handoffSession", () => {
+    it("forks a stopped child from saved history without reviving its old provider or changing the source", async () => {
+      installRealTranscriptParser();
+      const { service, sessionService } = createService();
+      const parent = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
+      const source = await service.createSession({
+        laneId: parent.laneId, provider: "codex", model: "gpt-5.5", reasoningEffort: "high",
+        orchestrationParentSessionId: parent.id, spawnKind: "subagent",
+      });
+      await service.dispose({ sessionId: source.id });
+      const args = { sourceSessionId: source.id, mode: "fork" as const, targetModelId: "openai/gpt-5.5", reasoningEffort: "low" };
+      await expect(service.handoffSession(args)).rejects.toThrow(/no saved conversation/i);
+      writeTestTranscriptEnvelopes(source.id, [{
+        sessionId: source.id, timestamp: new Date().toISOString(),
+        event: { type: "user_message", text: "Continue the interrupted migration.", turnId: "limited" },
+      }]);
+      const before = { ...sessionService.get(source.id) };
+      const metadata = readPersistedChatState(source.id);
+      const { session } = await service.handoffSession(args);
+      expect(session.id).not.toBe(source.id);
+      expect(session).toMatchObject({
+        provider: "codex", laneId: parent.laneId, reasoningEffort: "low",
+        orchestrationParentSessionId: parent.id, spawnKind: "subagent",
+      });
+      expect(readPersistedChatState(session.id).pendingTranscriptReplay).toContain("Continue the interrupted migration.");
+      expect(sessionService.get(source.id)).toEqual(before);
+      expect(readPersistedChatState(source.id)).toEqual(metadata);
+      expect(mockState.codexRequestPayloads.some((request) => request.method === "thread/fork")).toBe(false);
+      service.forceDisposeAll();
+    });
+
     it("rejects handoff while the source chat is still outputting", async () => {
       const { service } = createService();
       const source = await service.createSession({
