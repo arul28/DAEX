@@ -104,7 +104,7 @@ func laneDetailEmptyState(
       title: hasHostProfile ? "Reconnect for live lane detail" : "Pair to load lane detail",
       message: hasHostProfile
         ? "No cached lane detail is available yet. Reconnect to load git status, conflicts, and stack context."
-        : "Pair with a machine from Settings to load lane detail on iPhone.",
+        : "Pair with a machine from Settings to load lane detail on this device.",
       actionTitle: offlineAction?.title,
       action: offlineAction?.action
     )

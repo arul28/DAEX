@@ -135,7 +135,7 @@ struct AndroidDeviceViewer: View {
           storageKey: LiveStageButtonSpot.storageKey(presentation: presentation, size: proxy.size),
           symbolName: controlling ? "hand.point.up.left.fill" : "ellipsis",
           alert: controlling,
-          pictureAspect: drawnAspect,
+          pictureAspect: hasRenderedPicture ? drawnAspect : nil,
           pictureGap: presentation.pictureGap,
           note: hintBesideButton ? hint : nil,
           isOpen: $menuOpen
@@ -275,17 +275,24 @@ struct AndroidDeviceViewer: View {
 
   // MARK: - Stage
 
+  private var hasRenderedPicture: Bool {
+    #if DEBUG
+    if preview != nil { return true }
+    #endif
+    return model.health.sawFrame && !model.deviceOff
+  }
+
   private func stageView(size: CGSize) -> some View {
     // Over the pane the device keeps a little room and its own corners; full
     // screen it runs edge to edge.
     let gap = presentation.pictureGap
     let container = CGSize(width: max(0, size.width - gap * 2), height: max(0, size.height - gap * 2))
     let turn = rotation
-    let rect = AppleDeviceTouchMapping.pictureRect(
+    let rect = hasRenderedPicture ? AppleDeviceTouchMapping.pictureRect(
       container: container,
       content: model.contentPixelSize,
       rotation: turn
-    )?.offsetBy(dx: gap, dy: gap)
+    )?.offsetBy(dx: gap, dy: gap) : nil
     return ZStack(alignment: .topLeading) {
       if let rect {
         picture(in: rect, rotation: turn)
@@ -412,7 +419,7 @@ struct AndroidDeviceViewer: View {
     ZStack {
       VStack(spacing: 0) {
         if showsSpeed {
-          LiveStageSpeedReadout(speed: model.speed)
+          LiveStageSpeedOverlay(store: model.speedStore)
             .padding(.top, insets.top + 10)
             .transition(.opacity)
         }
@@ -582,23 +589,36 @@ struct AndroidDeviceViewer: View {
           .accessibilityElement(children: .contain)
           .accessibilityLabel("Hinge")
         }
+      } else if let blocker = model.controlBlocker {
+        HStack(alignment: .top, spacing: 10) {
+          Image(systemName: "eye.fill")
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(.white.opacity(0.75))
+            .frame(width: 22)
+            .padding(.top, 2)
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Watching only")
+              .font(.subheadline.weight(.medium))
+              .foregroundStyle(.white.opacity(0.92))
+            Text(blocker)
+              .font(.caption)
+              .foregroundStyle(.white.opacity(0.65))
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
       } else {
         LiveStageMenuRow(
           title: "Take over",
           systemImage: "hand.point.up.left",
-          tint: ADEColor.warning,
-          disabled: model.controlBlocker != nil
+          tint: ADEColor.warning
         ) {
           stageTouch.takeControl()
         }
         .accessibilityIdentifier("AndroidViewer.TakeControl")
-        if let blocker = model.controlBlocker {
-          Text(blocker)
-            .font(.caption)
-            .foregroundStyle(.white.opacity(0.55))
-            .padding(.horizontal, 10)
-            .padding(.bottom, 4)
-        }
       }
 
       HStack(spacing: 6) {

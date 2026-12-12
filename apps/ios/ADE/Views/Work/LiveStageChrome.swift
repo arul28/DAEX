@@ -224,6 +224,10 @@ struct LiveStageMenuButton<Panel: View>: View {
           .onTapGesture { setOpen(false) }
           .accessibilityHidden(true)
         panel()
+          .frame(
+            maxWidth: max(220, min(300, container.width - insets.leading - insets.trailing - 24)),
+            maxHeight: max(180, container.height - insets.top - insets.bottom - 24)
+          )
           .onGeometryChange(for: CGSize.self) { $0.size } action: { panelSize = $0 }
           .position(panelCenter(button: center))
           .transition(.scale(scale: 0.85, anchor: opensLeft ? .topTrailing : .topLeading).combined(with: .opacity))
@@ -258,7 +262,7 @@ struct LiveStageMenuButton<Panel: View>: View {
       }
       .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
       .scaleEffect(dragging ? 1.12 : 1)
-      .opacity(awake || isOpen || dragging ? 1 : (spot.tucked ? 0.5 : 0.42))
+      .opacity(awake || isOpen || dragging ? 1 : (spot.tucked ? 0.58 : 0.78))
       .contentShape(Circle())
       .gesture(
         DragGesture(minimumDistance: 0)
@@ -412,24 +416,36 @@ struct LiveStageMenuButton<Panel: View>: View {
   }
 }
 
-/// The menu the button opens: a glass card of rows.
+/// The menu the button opens: hugs its intrinsic height when it fits the
+/// viewport (so it anchors tightly right beside the `⋯` trigger), and falls
+/// back to vertical scrolling only when the container is shorter than the menu.
 struct LiveStageMenuPanel<Content: View>: View {
   @ViewBuilder var content: () -> Content
 
-  var body: some View {
+  private var stackContent: some View {
     VStack(alignment: .leading, spacing: 4) {
       content()
     }
     .padding(10)
-    .frame(width: 284)
-    .background(Color(white: 0.08).opacity(0.78), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+  }
+
+  var body: some View {
+    ViewThatFits(in: .vertical) {
+      stackContent
+      ScrollView(.vertical, showsIndicators: false) {
+        stackContent
+      }
+      .scrollBounceBehavior(.basedOnSize)
+    }
+    .frame(width: 280)
+    .background(Color(white: 0.09).opacity(0.88), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     .overlay {
-      RoundedRectangle(cornerRadius: 22, style: .continuous)
-        .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+      RoundedRectangle(cornerRadius: 20, style: .continuous)
+        .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
     }
     .environment(\.colorScheme, .dark)
-    .shadow(color: .black.opacity(0.4), radius: 22, y: 10)
+    .shadow(color: .black.opacity(0.32), radius: 14, y: 6)
   }
 }
 
@@ -616,34 +632,46 @@ struct LiveStageMenuHeader: View {
 }
 
 /// Where the stream sits on this display: beside the chat, above it, or the
-/// whole screen, remembered for the way the phone is held or folded. Shown
-/// only on the stage, and only where there is more than one choice.
+/// whole screen, remembered for the way the phone is held or folded. Displays
+/// the ACTUAL effective presentation (never claims "Beside the chat" while
+/// full screen) and docks seamlessly into the owning chat pane when switching
+/// from Full screen to Beside or Above.
 struct LiveStagePlacementMenu: View {
   let context: LiveStageContext
   let onPick: () -> Void
   @ObservedObject private var placements = LiveStagePlacements.shared
+  @Environment(\.liveStagePresentation) private var presentation
+  @Environment(\.liveStageCanDock) private var canDock
+
+  private var availableChoices: [LiveStageArrangement] {
+    if canDock { return context.choices }
+    return [.fullScreen]
+  }
 
   var body: some View {
-    let current = placements.arrangement(for: context)
-    ADEMenu {
-      ForEach(context.choices) { choice in
-        Button {
-          onPick()
-          withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-            placements.setArrangement(choice, for: context)
-          }
-        } label: {
-          if choice == current {
-            Label(choice.title, systemImage: "checkmark")
-          } else {
-            Label(choice.title, systemImage: choice.symbolName)
+    let preferred = placements.arrangement(for: context)
+    let current = presentation.effectiveArrangement(fallback: preferred)
+    if availableChoices.count > 1 {
+      ADEMenu {
+        ForEach(availableChoices) { choice in
+          Button {
+            onPick()
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+              LiveStage.shared.setPlacement(choice, for: context)
+            }
+          } label: {
+            if choice == current {
+              Label(choice.title, systemImage: "checkmark")
+            } else {
+              Label(choice.title, systemImage: choice.symbolName)
+            }
           }
         }
+      } label: {
+        LiveStageMenuRowLabel(title: "Placement", systemImage: current.symbolName, detail: current.title)
       }
-    } label: {
-      LiveStageMenuRowLabel(title: "Placement", systemImage: current.symbolName, detail: current.title)
+      .accessibilityIdentifier("LiveStage.Placement")
     }
-    .accessibilityIdentifier("LiveStage.Placement")
   }
 }
 
@@ -863,6 +891,16 @@ struct LiveStageTouch {
 }
 
 // MARK: - A device viewer's overlays
+
+/// Isolated observer leaf for `AppleStreamSpeedStore`, so 4 Hz telemetry ticks
+/// re-render ONLY this tiny capsule and never the parent device viewer body.
+struct LiveStageSpeedOverlay: View {
+  @ObservedObject var store: AppleStreamSpeedStore
+
+  var body: some View {
+    LiveStageSpeedReadout(speed: store.speed)
+  }
+}
 
 /// The speed readout's one line: frames, bitrate, round trip, tap to screen.
 struct LiveStageSpeedReadout: View {

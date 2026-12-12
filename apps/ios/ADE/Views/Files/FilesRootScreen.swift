@@ -170,8 +170,11 @@ struct FilesRootScreen: View {
   var body: some View {
     Group {
       // Wide windows (the Duo's inner display, an iPad) put the tree beside
-      // the viewer; every other size keeps the phone's push navigation.
-      if duoLayout.isWide && !embeddedInPane {
+      // the viewer; embedded inside Work Tools uses a dedicated stack-free
+      // pane body so it never creates a nested NavigationStack or Files tab bar.
+      if embeddedInPane {
+        filesEmbeddedPaneBody
+      } else if duoLayout.isWide {
         duoFilesWindowBody
       } else {
         filesPhoneBody
@@ -247,6 +250,67 @@ struct FilesRootScreen: View {
         // reload). Never strand the user on a blank cover with no way out.
         Color.clear.onAppear { isSearchPresented = false }
       }
+    }
+  }
+
+  /// Embedded inside Work Tools (Duo pane or iPhone Tools sheet): no nested
+  /// NavigationStack and no Files-tab project-hub chrome. File detail replaces
+  /// the tree in place with a crisp local Back-to-Files bar.
+  @ViewBuilder
+  private var filesEmbeddedPaneBody: some View {
+    if case .editor(let workspaceId, let relativePath, let focusLine)? = navigationPath.last,
+       let workspace = workspaces.first(where: { $0.id == workspaceId }) {
+      VStack(spacing: 0) {
+        HStack(spacing: 8) {
+          Button {
+            ADEHaptics.light()
+            navigationPath.removeAll()
+          } label: {
+            HStack(spacing: 4) {
+              Image(systemName: "chevron.left")
+                .font(.caption.weight(.semibold))
+              Text("Files")
+                .font(.subheadline.weight(.medium))
+            }
+            .foregroundStyle(ADEColor.accentText)
+            .frame(minHeight: 36)
+          }
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("WorkTools.Files.BackToTree")
+          Text((relativePath as NSString).lastPathComponent)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+          Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(ADEColor.surfaceBackground.opacity(0.85))
+        .overlay(alignment: .bottom) { Divider().opacity(0.45) }
+
+        FilesDetailScreen(
+          workspace: workspace,
+          relativePath: relativePath,
+          focusLine: focusLine,
+          transitionNamespace: transitionNamespace,
+          navigateToDirectory: { path in
+            navigationPath.removeAll()
+            openDirectory(path, in: workspace)
+          }
+        )
+        .environmentObject(syncService)
+      }
+      .background(ADEColor.pageBackground.ignoresSafeArea())
+    } else {
+      filesTreeList(selectedPath: selectedFileTransitionPath) { path in
+        guard let workspace = selectedWorkspace else { return }
+        openFile(path, in: workspace, focusLine: nil)
+      }
+      .safeAreaInset(edge: .top, spacing: 0) {
+        filesTreeHeaderRow(showsSearch: true)
+      }
+      .background(ADEColor.pageBackground.ignoresSafeArea())
     }
   }
 

@@ -2,15 +2,24 @@ import CoreGraphics
 import Foundation
 import OSLog
 
+/// Isolated publisher for live stream telemetry (FPS, bitrate, RTT, latency).
+/// Observed ONLY by `LiveStageSpeedOverlay`, so 4 Hz telemetry ticks never
+/// invalidate the full `AppleDeviceViewer` or `AndroidDeviceViewer` view body.
+@MainActor
+final class AppleStreamSpeedStore: ObservableObject {
+  @Published var speed = AppleViewerSpeed()
+}
+
 /// The part of a live device stream both viewers share: the socket, the
 /// decoder, the health clock, the speed readout and the quiet automatic
 /// redial. The simulator's model and the emulator's hold one each and keep
 /// only what differs: how a ticket is asked for, the device's status, and
 /// Control.
 ///
-/// The owning model publishes for it. Every change to `health`, `speed` or
-/// `contentPixelSize` sends the model's `objectWillChange` (`onWillChange`),
-/// as when they were the model's own `@Published` values.
+/// The owning model publishes for it. Structural changes (`health`,
+/// `contentPixelSize`) send the model's `objectWillChange` (`onWillChange`),
+/// while high-frequency telemetry lives in `speedStore` so steady-state
+/// streaming causes zero full-viewer SwiftUI re-evaluations.
 @MainActor
 final class AppleStreamSession {
   /// Sends the owning model's `objectWillChange`.
@@ -21,8 +30,15 @@ final class AppleStreamSession {
   var health = AppleStreamHealth() {
     willSet { onWillChange?() }
   }
-  var speed = AppleViewerSpeed() {
-    willSet { onWillChange?() }
+  /// Isolated telemetry store observed only when the speed pill is visible.
+  let speedStore = AppleStreamSpeedStore()
+  var speed: AppleViewerSpeed {
+    get { speedStore.speed }
+    set {
+      if speedStore.speed != newValue {
+        speedStore.speed = newValue
+      }
+    }
   }
   /// The decoded picture's pixel size, set only when it changes: a rotation
   /// or a Duo fold resizes the stage once, not per frame.

@@ -24,6 +24,7 @@ struct DuoChatRailModel {
 struct DuoChatRailActions {
   var onToggleSidebar: (() -> Void)?
   var onChatInfo: () -> Void
+  var onOpenToolsGrid: () -> Void
   var onOpenTool: (DuoToolTab) -> Void
   var onOpenCloudIphone: () -> Void
   var onCreatePullRequest: () -> Void
@@ -175,9 +176,9 @@ struct DuoChatRail: ViewModifier {
       paneMinX = fold.maxX
     }
     return DuoChatHeaderCapsules.PaneHeader(
-      title: pane.tab?.title,
-      status: paneStatus,
-      actions: actions,
+      title: pane.showsGrid ? "Tools" : pane.tab?.title,
+      status: pane.showsGrid ? nil : paneStatus,
+      actions: pane.showsGrid ? nil : actions,
       chatMaxX: chatMaxX - 16,
       minX: paneMinX + 16,
       maxX: columnSpan.maxX - 16,
@@ -219,10 +220,14 @@ struct DuoChatRail: ViewModifier {
     ToolbarItemGroup(placement: .topBarTrailing) { chatButtons }
   }
 
-  /// The pane's Close, alone at the top while a pane is beside the chat.
+  /// The pane's Back to Tools Grid (when inside a tool) and Close (trailing)
+  /// at the top of the Duo edge rail / toolbar while a pane is beside the chat.
   @ViewBuilder
   private var closeSlot: some View {
     if paneBesideChat {
+      if pane.tab != nil {
+        paneBackToGridButton
+      }
       paneCloseButton
     }
   }
@@ -285,11 +290,22 @@ struct DuoChatRail: ViewModifier {
   }
 
   private var paneCloseButton: some View {
-    Button("Close \(pane.tab?.title ?? "pane")", systemImage: "xmark") {
+    Button("Close \(pane.showsGrid ? "Tools" : (pane.tab?.title ?? "pane"))", systemImage: "xmark") {
       ADEHaptics.light()
       pane.close()
     }
     .accessibilityIdentifier("Duo.Work.ToolsPane.Close")
+  }
+
+  /// Returns from any open tool (including live streams like iOS Simulator) to
+  /// Desktop's full-pane Bento Card Grid without closing the pane.
+  private var paneBackToGridButton: some View {
+    Button("All Tools", systemImage: "square.grid.2x2") {
+      ADEHaptics.light()
+      pane.backToGrid()
+    }
+    .accessibilityLabel("Back to all tools")
+    .accessibilityIdentifier("Duo.Work.ToolsPane.BackToGrid")
   }
 
   /// Chat info: Agents, background work, proof and sources, beside the thread.
@@ -306,17 +322,20 @@ struct DuoChatRail: ViewModifier {
     .accessibilityIdentifier("Duo.Work.ChatInfo")
   }
 
-  /// Tools: Desktop's exact right-sidebar glyph (`sidebar.right`). Opens or
-  /// toggles the unified Work tools pane beside the chat.
+  /// Tools: Desktop's exact right-sidebar glyph (`sidebar.right`). Always opens
+  /// the full-pane Bento Card Grid (or returns to it from a tool, or closes it
+  /// if the grid is already showing).
   private var toolsMenu: some View {
-    let showingTool = paneBesideChat && (pane.tab?.isTool == true)
+    let showingGrid = paneBesideChat && pane.showsGrid
+    let showingTool = paneBesideChat && pane.showsTool
     return Button {
       ADEHaptics.light()
-      if showingTool {
+      if showingGrid {
         pane.close()
+      } else if paneBesideChat && pane.tab != nil {
+        pane.backToGrid()
       } else {
-        let defaultTab = pane.toolTabs.first ?? .git
-        actions.onOpenTool(defaultTab)
+        actions.onOpenToolsGrid()
       }
     } label: {
       Label("Tools", systemImage: "sidebar.right")

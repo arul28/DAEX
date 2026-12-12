@@ -197,12 +197,15 @@ struct WorkProofSheet: View {
     let ordered = self.ordered(groups)
     if embedded {
       // In the Duo's tools pane: no stack of its own (it would take over the
-      // chat's title and rail), so search is an inline field over the list.
+      // chat's title and rail), so search is an inline field over the list —
+      // hidden while the collection is completely empty.
       proofList(groups)
         .safeAreaInset(edge: .top, spacing: 0) {
-          WorkInlineSearchField(text: $query, prompt: "Search proof")
-            .padding(.horizontal, 16)
-            .padding(.bottom, 10)
+          if !artifacts.isEmpty || !query.isEmpty {
+            WorkInlineSearchField(text: $query, prompt: "Search proof")
+              .padding(.horizontal, 16)
+              .padding(.bottom, 10)
+          }
         }
         .refreshable {
           await onRefresh()
@@ -245,16 +248,18 @@ struct WorkProofSheet: View {
 
   private func proofList(_ groups: [WorkProofDrawerGroup]) -> some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: 18) {
+      LazyVStack(alignment: .leading, spacing: 18) {
         if let focus {
           focusChip(focus)
         }
-        Picker("Show", selection: $tab) {
-          ForEach(WorkProofSheetTab.allCases) { option in
-            Text(option.rawValue).tag(option)
+        if !artifacts.isEmpty || filtered {
+          Picker("Show", selection: $tab) {
+            ForEach(WorkProofSheetTab.allCases) { option in
+              Text(option.rawValue).tag(option)
+            }
           }
+          .pickerStyle(.segmented)
         }
-        .pickerStyle(.segmented)
 
         if groups.isEmpty {
           if filtered && !artifacts.isEmpty {
@@ -270,7 +275,7 @@ struct WorkProofSheet: View {
           ForEach(groups) { group in
             VStack(alignment: .leading, spacing: 8) {
               groupHeader(group)
-              VStack(alignment: .leading, spacing: 12) {
+              LazyVStack(alignment: .leading, spacing: 12) {
                 ForEach(workProofGridRows(group.inAnswer + group.other)) { row in
                   HStack(alignment: .top, spacing: 10) {
                     ForEach(row.items) { item in gridItem(item) }
@@ -480,9 +485,19 @@ private struct WorkProofTileImage: View {
           ADEColor.recessedBackground.opacity(0.7)
           switch content {
           case .image(let image):
-            Image(uiImage: image)
-              .resizable()
-              .scaledToFill()
+            // Preserve tall portrait phone screenshots with aspect-fit on the
+            // recessed card surface so subjects aren't cropped in half; landscape
+            // captures fill cleanly.
+            if image.size.height > image.size.width * 1.15 {
+              Image(uiImage: image)
+                .resizable()
+                .scaledToFit()
+                .padding(.vertical, 4)
+            } else {
+              Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+            }
           case .video, .remoteURL, .videoOnDemand:
             Image(systemName: "play.circle.fill")
               .font(.system(size: 26, weight: .semibold))

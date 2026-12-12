@@ -201,10 +201,10 @@ struct WorkToolsSheet: View {
   var body: some View {
     chrome
     .task(id: laneId) { await refresh(.fresh) }
-    .task(id: laneId) {
+    .task(id: "\(laneId)|\(scenePhase == .active)") {
+      guard scenePhase == .active else { return }
       // The poll lives beside the initial load rather than inside it so a slow
-      // first response cannot delay the cadence, and cancellation on dismiss
-      // stops both.
+      // first response cannot delay the cadence, and pauses while backgrounded.
       while !Task.isCancelled {
         try? await Task.sleep(for: Self.refreshInterval)
         guard !Task.isCancelled else { return }
@@ -346,10 +346,8 @@ struct WorkToolsSheet: View {
       VStack(alignment: .leading, spacing: 14) {
         switch tool {
         case .browser:
-          browserCard
-          if supportsDevServers {
-            devServersCard
-          }
+          // Live webpage leads immediately above the fold so users see the site
+          // right away instead of scrolling past tab & dev-server metadata first.
           if let liveFrame, liveFrameTabId == liveTabId, let tabId = liveTabId {
             WorkToolsBrowserLiveCard(
               image: liveFrame,
@@ -365,6 +363,10 @@ struct WorkToolsSheet: View {
             )
           } else {
             lastFrameCard
+          }
+          browserCard
+          if supportsDevServers {
+            devServersCard
           }
         case .appControl:
           AppControlCard(

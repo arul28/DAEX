@@ -380,7 +380,7 @@ struct WorkChatHeaderMenu: View, Equatable {
         Button(action: onShowChatInfo) {
           Label("Chat Info", systemImage: DuoToolTab.chatInfo.symbolName)
           if model.chatInfoCount > 0 {
-            Text("\(model.chatInfoCount) agent\(model.chatInfoCount == 1 ? "" : "s") and jobs")
+            Text("\(model.chatInfoCount) active item\(model.chatInfoCount == 1 ? "" : "s")")
           }
         }
         if let status = model.sideChatStatus, let onOpenSideChat {
@@ -418,7 +418,7 @@ struct WorkChatHeaderMenu: View, Equatable {
       ZStack(alignment: .topTrailing) {
         WorkChatGlassCircleLabel(systemName: DuoToolTab.chatInfo.symbolName, glyphSize: 16)
         if model.chatInfoCount > 0 {
-          Text("\(min(model.chatInfoCount, 99))")
+          Text(model.chatInfoCount > 99 ? "99+" : "\(model.chatInfoCount)")
             .font(.system(size: 9, weight: .bold).monospacedDigit())
             .foregroundStyle(.black)
             .padding(.horizontal, 4)
@@ -461,7 +461,7 @@ struct WorkChatRailButtons: View {
         Button(action: onShowChatInfo) {
           Label("Chat Info", systemImage: DuoToolTab.chatInfo.symbolName)
           if model.chatInfoCount > 0 {
-            Text("\(model.chatInfoCount) agent\(model.chatInfoCount == 1 ? "" : "s") and jobs")
+            Text("\(model.chatInfoCount) active item\(model.chatInfoCount == 1 ? "" : "s")")
           }
         }
         if let status = model.sideChatStatus, let onOpenSideChat {
@@ -723,26 +723,29 @@ struct WorkChatMessageBubble: View, Equatable {
   /// gradient's midpoint stop, which is the colour a small mobile bubble reads
   /// as anyway. Kept in step with `CHAT_USER_BUBBLE_GRADIENT_*` in
   /// `apps/desktop/src/renderer/components/chat/chatSurfaceTheme.ts`.
+  @Environment(\.colorScheme) private var colorScheme
+
   private var userBubbleFill: Color {
+    let base: Color
     if let accentHexOverride, let hex = ctoNormalizedHex(accentHexOverride) {
-      return workMixColors(ctoColor(hex: hex), Color.black, 0.28)
-    }
-    // Claude and Codex shipped looking right, so they keep the original stops,
-    // which mix toward a fixed violet.
-    if ADEColor.chatAccentKeepsOriginalBubble(accent) {
-      return isCodexChat
+      base = workMixColors(ctoColor(hex: hex), Color.black, 0.28)
+    } else if ADEColor.chatAccentKeepsOriginalBubble(accent) {
+      // Claude and Codex shipped looking right, so they keep the original stops,
+      // which mix toward a fixed violet.
+      base = isCodexChat
         ? workMixColors(accent, workViolet, 0.44)
         : workMixColors(accent, workViolet, 0.36)
+    } else if ADEColor.isDeepChatAccent(accent) {
+      // Near-black accents (Cursor, Pi) lift toward white instead — mixing them
+      // toward violet turned two different runtimes into the same purple, and
+      // deepening them would sink the bubble into the transcript background.
+      base = workMixColors(accent, Color.white, 0.14)
+    } else {
+      // Everything else shades from its own accent, so a per-provider colour is
+      // actually visible as that colour.
+      base = accent
     }
-    // Near-black accents (Cursor, Pi) lift toward white instead — mixing them
-    // toward violet turned two different runtimes into the same purple, and
-    // deepening them would sink the bubble into the transcript background.
-    if ADEColor.isDeepChatAccent(accent) {
-      return workMixColors(accent, Color.white, 0.14)
-    }
-    // Everything else shades from its own accent, so a per-provider colour is
-    // actually visible as that colour.
-    return accent
+    return colorScheme == .light ? workEnsureWhiteTextContrast(base) : base
   }
 
   private var userBubbleBorder: Color {
@@ -1334,7 +1337,14 @@ func workUserTextLooksLikeMarkdown(_ text: String) -> Bool {
   let full = NSRange(location: 0, length: ns.length)
   if workUserMarkdownHeadingLine.firstMatch(in: text, range: full) != nil { return true }
   if workUserMarkdownFenceLine.firstMatch(in: text, range: full) != nil { return true }
-  return workUserMarkdownListLine.numberOfMatches(in: text, range: full) >= 3
+  var listMatches = 0
+  workUserMarkdownListLine.enumerateMatches(in: text, range: full) { _, _, stop in
+    listMatches += 1
+    if listMatches >= 3 {
+      stop.pointee = true
+    }
+  }
+  return listMatches >= 3
 }
 
 struct WorkChipMessageText: View {
@@ -1554,6 +1564,37 @@ func workMixColors(_ base: Color, _ other: Color, _ fraction: Double) -> Color {
     UIColor(other).resolvedColor(with: traits),
     fraction
   ))
+}
+
+/// Deepens light-mode user bubble fills just enough to guarantee >= 4.5:1 WCAG
+/// contrast against white foreground text without altering dark-mode fills.
+func workEnsureWhiteTextContrast(_ color: Color, minimumRatio: Double = 4.5) -> Color {
+  let resolved = UIColor(color).resolvedColor(with: UITraitCollection(userInterfaceStyle: .light))
+  func relativeLuminance(_ uiColor: UIColor) -> Double {
+    var (r, g, b, a): (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
+    uiColor.getRed(&r, green: &g, blue: &b, alpha: &a)
+    func linear(_ c: CGFloat) -> Double {
+      let v = Double(max(0, min(1, c)))
+      return v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+    }
+    return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+  }
+  func contrastAgainstWhite(_ uiColor: UIColor) -> Double {
+    1.05 / (relativeLuminance(uiColor) + 0.05)
+  }
+  if contrastAgainstWhite(resolved) >= minimumRatio { return Color(resolved) }
+  var lo = 0.0
+  var hi = 0.72
+  for _ in 0..<8 {
+    let mid = (lo + hi) * 0.5
+    let candidate = workBlendColors(resolved, .black, mid)
+    if contrastAgainstWhite(candidate) >= minimumRatio {
+      hi = mid
+    } else {
+      lo = mid
+    }
+  }
+  return Color(workBlendColors(resolved, .black, hi))
 }
 
 /// `workMixColors` on two resolved colours; `fraction` is the weight of `other`.

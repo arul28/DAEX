@@ -299,12 +299,14 @@ func workToolsFraction(of point: CGPoint, in rect: CGRect) -> (x: Double, y: Dou
 private let workToolsLiveFrameMaxBytes = 6 * 1024 * 1024
 
 /// Turns a `data:image/jpeg;base64,…` URL into a display-ready image. Runs off
-/// the main thread: the poll decodes a few of these every second.
+/// the main thread and decodes directly from the UTF-8 slice without copying
+/// multi-MB base64 strings.
 func workToolsDecodeLiveFrame(_ dataUrl: String) -> UIImage? {
   guard dataUrl.hasPrefix("data:"), let comma = dataUrl.firstIndex(of: ",") else { return nil }
   let payload = dataUrl[dataUrl.index(after: comma)...]
-  guard ((payload.utf8.count + 3) / 4) * 3 <= workToolsLiveFrameMaxBytes,
-        let data = Data(base64Encoded: String(payload)),
+  let utf8Count = payload.utf8.count
+  guard ((utf8Count + 3) / 4) * 3 <= workToolsLiveFrameMaxBytes,
+        let data = Data(base64Encoded: Data(payload.utf8)),
         let image = UIImage(data: data)
   else { return nil }
   return image.preparingForDisplay() ?? image

@@ -12,6 +12,7 @@ struct LaneDetailScreen: View {
   let initialSnapshot: LaneListSnapshot
   let allLaneSnapshots: [LaneListSnapshot]
   let transitionNamespace: Namespace.ID?
+  let initialSection: LaneDetailSection
   /// False when the screen is a split column's detail: there is nothing to go
   /// back to in that column.
   let showsBackButton: Bool
@@ -78,6 +79,7 @@ struct LaneDetailScreen: View {
     self.initialSnapshot = initialSnapshot
     self.allLaneSnapshots = allLaneSnapshots
     self.transitionNamespace = transitionNamespace
+    self.initialSection = initialSection
     self.showsBackButton = showsBackButton
     self.embedded = embedded
     self.machineName = machineName
@@ -438,6 +440,8 @@ struct LaneDetailScreen: View {
       isShared: shareTarget.map { target in
         LaneShareStatusStore.shared.shares(laneId: target.laneId, on: target.machine, sync: syncService).contains(where: \.isLive)
       } ?? false,
+      initialSection: initialSection == .git ? .git : .overview,
+      gitOnly: embedded && initialSection == .git,
       forcesGit: inlineDiffRequest != nil
     ) {
       LaneDuoDashboard(

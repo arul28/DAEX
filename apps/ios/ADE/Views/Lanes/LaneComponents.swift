@@ -602,6 +602,11 @@ struct LaneDuoDetailLayout<Dashboard: View, Git: View>: View {
   var onShare: (() -> Void)? = nil
   /// The lane is shared now: the item reads "Manage sharing…".
   var isShared = false
+  /// Starting section (`.overview` on the Lanes tab, `.git` inside Work Tools).
+  var initialSection: Section = .overview
+  /// True when embedded inside Work Tools' Git destination: hides the
+  /// Overview/Git segmented switcher and lane-tab toolbar so Git fills the pane.
+  var gitOnly = false
   /// Set when something in the lane asks for Git (a diff opening).
   var forcesGit = false
   @ViewBuilder let dashboard: () -> Dashboard
@@ -609,7 +614,50 @@ struct LaneDuoDetailLayout<Dashboard: View, Git: View>: View {
 
   @Environment(\.duoSplit) private var split
   @Environment(\.verticalSizeClass) private var verticalSizeClass
-  @State private var section: Section = .overview
+  @State private var section: Section
+
+  init(
+    snapshot: LaneListSnapshot,
+    machineName: String?,
+    pullRequest: PullRequestListItem?,
+    canCreatePullRequest: Bool,
+    onOpenPullRequest: @escaping (PullRequestListItem) -> Void,
+    onCreatePullRequest: @escaping () -> Void,
+    onRefresh: @escaping () -> Void,
+    onOpenFiles: @escaping () -> Void,
+    onManage: @escaping () -> Void,
+    onCopyLaneLink: @escaping () -> Void,
+    onCopyBranchLink: @escaping () -> Void,
+    onMove: (() -> Void)? = nil,
+    onShare: (() -> Void)? = nil,
+    isShared: Bool = false,
+    initialSection: Section = .overview,
+    gitOnly: Bool = false,
+    forcesGit: Bool = false,
+    @ViewBuilder dashboard: @escaping () -> Dashboard,
+    @ViewBuilder git: @escaping () -> Git
+  ) {
+    self.snapshot = snapshot
+    self.machineName = machineName
+    self.pullRequest = pullRequest
+    self.canCreatePullRequest = canCreatePullRequest
+    self.onOpenPullRequest = onOpenPullRequest
+    self.onCreatePullRequest = onCreatePullRequest
+    self.onRefresh = onRefresh
+    self.onOpenFiles = onOpenFiles
+    self.onManage = onManage
+    self.onCopyLaneLink = onCopyLaneLink
+    self.onCopyBranchLink = onCopyBranchLink
+    self.onMove = onMove
+    self.onShare = onShare
+    self.isShared = isShared
+    self.initialSection = initialSection
+    self.gitOnly = gitOnly
+    self.forcesGit = forcesGit
+    self.dashboard = dashboard
+    self.git = git
+    _section = State(initialValue: gitOnly ? .git : initialSection)
+  }
 
   @Environment(\.dismiss) private var dismiss
 
@@ -621,13 +669,14 @@ struct LaneDuoDetailLayout<Dashboard: View, Git: View>: View {
   private var isShort: Bool { verticalSizeClass == .compact && split == nil }
 
   var body: some View {
-    withToolbar(
-      VStack(spacing: 0) {
-        // 16pt sides, the git pane's and the dashboard's, so the header, the
-        // segmented control and the cards share one left and right edge.
-        header
-          .padding(.horizontal, 16)
-          .padding(.top, 6)
+    let inner = VStack(spacing: 0) {
+      // 16pt sides, the git pane's and the dashboard's, so the header, the
+      // segmented control and the cards share one left and right edge.
+      header
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, gitOnly ? 8 : 0)
+      if !gitOnly {
         Picker("Section", selection: $section) {
           ForEach(Section.allCases) { option in
             Text(option.rawValue).tag(option)
@@ -637,17 +686,24 @@ struct LaneDuoDetailLayout<Dashboard: View, Git: View>: View {
         .padding(.horizontal, 16)
         .padding(.top, 12)
         .padding(.bottom, 8)
-        Group {
-          switch section {
-          case .overview: dashboard()
-          case .git: git()
-          }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
       }
-    )
-    .navigationTitle("")
-    .navigationBarTitleDisplayMode(.inline)
+      Group {
+        switch (gitOnly ? .git : section) {
+        case .overview: dashboard()
+        case .git: git()
+        }
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+    Group {
+      if gitOnly {
+        inner
+      } else {
+        withToolbar(inner)
+          .navigationTitle("")
+          .navigationBarTitleDisplayMode(.inline)
+      }
+    }
     .adeScreenBackground()
     .onChange(of: forcesGit, initial: true) { _, forces in
       if forces { section = .git }

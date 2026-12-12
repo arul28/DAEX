@@ -511,15 +511,20 @@ struct WorkLaneToolsIsolatedPoller: View {
       }
     default:
       guard let chip = item.chip else { return }
-      if chip.remote != nil {
-        model?.open(chip, macDesktopStream: true)
-      } else if let duoPane {
+      if let duoPane {
+        // On Duo / iPad, ALWAYS open through duoPane (both local AND remote
+        // streams like Mac Studio on a Windows chat) so Placement (Beside /
+        // Above / Full screen) is honored seamlessly from the first frame!
+        let targetLane = chip.remote?.laneId ?? laneId
+        let supportsDesktopStream = chip.remote != nil || syncService.supportsMacDesktopStream(laneId: targetLane)
         duoPane.open(
           chip: chip,
           tools: model ?? self.model,
-          macDesktopStream: syncService.supportsMacDesktopStream(laneId: laneId),
+          macDesktopStream: supportsDesktopStream,
           origin: .bottomLeading
         )
+      } else if chip.remote != nil {
+        model?.open(chip, macDesktopStream: true)
       } else {
         model?.open(chip, macDesktopStream: syncService.supportsMacDesktopStream(laneId: laneId))
       }

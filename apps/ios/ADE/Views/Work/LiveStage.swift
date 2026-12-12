@@ -248,6 +248,10 @@ struct LiveStageSourceContext {
   var isAgentTurnActive: Bool = false
   var onAskAgent: ((String) -> Void)? = nil
   var onSwitchSource: ((WorkDeviceKind, WorkToolMachineOption) -> Void)? = nil
+  /// Called when a full-screen stream on a wide display (Duo / iPad) is asked
+  /// to dock into the chat's tools pane (`beside` or `above`). Opens the pane
+  /// to the active stream's tool without reconnecting the viewer.
+  var onRequestDock: ((LiveStage.Kind, String, LiveStageArrangement) -> Void)? = nil
 }
 
 /// The stream on stage, if any, and where it goes.
@@ -392,6 +396,9 @@ final class LiveStage: ObservableObject {
 
   /// Switches the currently displayed device on `LiveStage` to `option` (local
   /// Mac, remote Mac work copy, or DAEX Cloud iPhone).
+  /// Validates `expectedSessionId` when supplied so an async source write that
+  /// finishes after closing or switching chats can never resurrect or overwrite
+  /// a different session.
   /// Returns `false` when `option` is a remote computer that has no remote work
   /// copy lane yet (the source choice was saved, so we close the misleading local
   /// stream instead of continuing to show the wrong computer).
@@ -400,9 +407,16 @@ final class LiveStage: ObservableObject {
     kind: WorkDeviceKind,
     to option: WorkToolMachineOption,
     defaultLaneId: String,
-    chatSessionId: String?
+    chatSessionId: String?,
+    expectedSessionId: UUID? = nil
   ) -> Bool {
+    guard let current = session else { return false }
+    if let expectedSessionId, current.id != expectedSessionId { return false }
     if option.isCloudIphone {
+      if current.isSameStream(kind: .cloudIphone, laneId: defaultLaneId, chatSessionId: chatSessionId) {
+        current.sourceContext?.onSwitchSource?(kind, option)
+        return true
+      }
       switchInPlace(.cloudIphone(CloudIphoneLiveStore.shared.latestStatus), laneId: defaultLaneId, chatSessionId: chatSessionId)
       session?.sourceContext?.onSwitchSource?(kind, option)
       return true
@@ -413,18 +427,45 @@ final class LiveStage: ObservableObject {
       close()
       return false
     }
+    let targetKind: Kind
+    let targetSeed: Seed
     switch kind {
     case .ios:
-      switchInPlace(.simulator(nil), laneId: targetLaneId, chatSessionId: chatSessionId)
+      targetKind = .simulator
+      targetSeed = .simulator(nil)
     case .android:
-      switchInPlace(.android(nil), laneId: targetLaneId, chatSessionId: chatSessionId)
+      targetKind = .android
+      targetSeed = .android(nil)
     case .screen:
-      switchInPlace(.macDesktop(nil), laneId: targetLaneId, chatSessionId: chatSessionId)
+      targetKind = .macDesktop
+      targetSeed = .macDesktop(nil)
     case .app:
-      switchInPlace(.appControl(nil), laneId: targetLaneId, chatSessionId: chatSessionId)
+      targetKind = .appControl
+      targetSeed = .appControl(nil)
     }
+    if current.isSameStream(kind: targetKind, laneId: targetLaneId, chatSessionId: chatSessionId) {
+      current.sourceContext?.onSwitchSource?(kind, option)
+      return true
+    }
+    switchInPlace(targetSeed, laneId: targetLaneId, chatSessionId: chatSessionId)
     session?.sourceContext?.onSwitchSource?(kind, option)
     return true
+  }
+
+  /// Applies a placement choice from the stream controls menu. Updates the
+  /// remembered arrangement AND, when docking from Full Screen into Beside or
+  /// Above on a wide display, asks the owning chat to open its tools pane so
+  /// the mounted viewer slides cleanly into place with zero reconnect.
+  func setPlacement(_ arrangement: LiveStageArrangement, for context: LiveStageContext) {
+    LiveStagePlacements.shared.setArrangement(arrangement, for: context)
+    guard arrangement != .fullScreen, var current = session else { return }
+    if anchor == nil, let dock = current.sourceContext?.onRequestDock {
+      if !current.fromPane {
+        current.fromPane = true
+        session = current
+      }
+      dock(current.kind, current.laneId, arrangement)
+    }
   }
 
   /// The person closed the stream: it leaves the stage and its opener (the
@@ -494,6 +535,16 @@ enum LiveStagePresentation: Equatable {
     return false
   }
 
+  /// The arrangement actually visible right now (used by `LiveStagePlacementMenu`
+  /// so a full-screen stream never claims "Beside the chat").
+  func effectiveArrangement(fallback: LiveStageArrangement) -> LiveStageArrangement {
+    switch self {
+    case .fullScreen: return .fullScreen
+    case .pane(let arrangement): return arrangement
+    case .hidden: return fallback
+    }
+  }
+
   /// Room around the picture: none full screen; over the pane a hairline of
   /// the page, so the device reads as standing beside the chat.
   var pictureGap: CGFloat { isPane ? 6 : 0 }
@@ -538,7 +589,28 @@ private struct LiveStagePictureTurnedKey: EnvironmentKey {
   static let defaultValue = false
 }
 
+private struct LiveStagePresentationKey: EnvironmentKey {
+  static let defaultValue: LiveStagePresentation = .fullScreen
+}
+
+private struct LiveStageCanDockKey: EnvironmentKey {
+  static let defaultValue = false
+}
+
 extension EnvironmentValues {
+  /// The stage's actual effective presentation right now. Read by
+  /// `LiveStagePlacementMenu` so the label and checkmark always match reality.
+  var liveStagePresentation: LiveStagePresentation {
+    get { self[LiveStagePresentationKey.self] }
+    set { self[LiveStagePresentationKey.self] = newValue }
+  }
+
+  /// True when the active stream has an owning chat pane it can dock into
+  /// (either already anchored or carrying `onRequestDock`).
+  var liveStageCanDock: Bool {
+    get { self[LiveStageCanDockKey.self] }
+    set { self[LiveStageCanDockKey.self] = newValue }
+  }
   /// The picture is drawn a quarter turn round (`liveStageQuarterTurn`), so
   /// the shape it reports is the other way up.
   var liveStagePictureTurned: Bool {
@@ -661,10 +733,12 @@ private struct LiveStageHost: ViewModifier {
               .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.86), value: stage.anchor)
               .environment(\.liveStageClose, { stage.close() })
               .environment(\.liveStageContext, LiveStageContext(layout: duo))
+              .environment(\.liveStagePresentation, presentation)
+              .environment(\.liveStageCanDock, stage.anchor != nil || session.sourceContext?.onRequestDock != nil)
               .environment(\.liveStageReportAspect, { [id = session.id] aspect in
                 LiveStagePicture.shared.report(aspect, session: id)
               })
-              .environment(\.liveStageHidesStatusBar, presentation.isFullScreen || !duo.hasEdgeBar)
+              .environment(\.liveStageHidesStatusBar, presentation.isFullScreen)
               .environment(\.liveStageHostColorScheme, colorScheme)
           }
           .ignoresSafeArea(.container)
@@ -701,20 +775,11 @@ private struct LiveStageHost: ViewModifier {
     switch presentation {
     case .pane:
       if let anchor = stage.anchor {
-        var local = anchor.offsetBy(dx: -window.minX, dy: -window.minY)
-        // Beside the edge bar nothing of the app's sits over the pane's
-        // column: it runs from the screen's top edge (past the empty band
-        // under the bar) to its bottom edge (past the home indicator). The
-        // pane cannot claim those itself; they are not safe areas it owns.
-        // Without the edge bar (an iPad) the top bar's buttons stay above it,
-        // but nothing sits under its foot: it still runs to the bottom edge.
-        if duo.hasEdgeBar, local.minY < Self.barBand {
-          local = CGRect(x: local.minX, y: 0, width: local.width, height: local.maxY)
+        let local = anchor.offsetBy(dx: -window.minX, dy: -window.minY)
+        let clipped = local.intersection(CGRect(origin: .zero, size: size))
+        if clipped.width > 1, clipped.height > 1 {
+          return clipped
         }
-        if size.height - local.maxY < Self.bottomBand {
-          local.size.height = size.height - local.minY
-        }
-        return local.intersection(CGRect(origin: .zero, size: size))
       }
       return CGRect(origin: .zero, size: size)
     case .fullScreen, .hidden:
@@ -878,45 +943,83 @@ struct LiveStagePaneSlot: View {
   /// Source switching & ask-agent callbacks for the chat.
   var sourceContext: LiveStageSourceContext? = nil
 
-  @ObservedObject private var stage = LiveStage.shared
   @State private var slot = UUID()
-  /// The last frames read, for a stream put on stage after the first layout.
+  /// The exact `LiveStage.Session.id` this slot opened/owns. Prevents a stale
+  /// or unrelated slot from hijacking or clearing another chat's stream.
+  @State private var ownedSessionId: UUID?
+  /// The last frames read, rounded to whole points to avoid sub-pixel anchor loops.
   @State private var geometry = LiveStagePaneGeometry()
+
+  private var bindingKey: String {
+    "\(seed.kind.rawValue)|\(laneId)|\(chatSessionId ?? "")"
+  }
 
   var body: some View {
     // Up under the bar and down to the screen's edge (the full frame's
     // height), but never under the edge bar beside it, which keeps its own
     // items (the safe frame's width).
     Color.clear
-      .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
+      .onGeometryChange(for: CGRect.self) { $0.frame(in: .global).integral } action: { rect in
         geometry.safe = rect
         report()
       }
       .background {
         ADEColor.pageBackground
           .ignoresSafeArea(.container, edges: .vertical)
-          .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
+          .onGeometryChange(for: CGRect.self) { $0.frame(in: .global).integral } action: { rect in
             geometry.full = rect
             report()
           }
       }
       .preference(key: DuoPaneHidesHeaderKey.self, value: true)
       .onAppear {
-        stage.open(seed, laneId: laneId, chatSessionId: chatSessionId, fromPane: true, onClose: onClose, preview: preview, sourceContext: sourceContext)
-        report()
+        openOrBind()
       }
-      .onChange(of: stage.session?.id) { _, _ in
-        report()
+      .onChange(of: bindingKey) { _, _ in
+        openOrBind()
+      }
+      .onReceive(LiveStage.shared.$session.map(\.?.id).removeDuplicates()) { activeId in
+        guard let active = LiveStage.shared.session, active.id == activeId else {
+          ownedSessionId = nil
+          return
+        }
+        // Only adopt sessions that belong to this chat & pane slot's stream family
+        // (including in-place source switches for the same chat).
+        if active.id == ownedSessionId
+            || (active.chatSessionId == chatSessionId && active.fromPane) {
+          ownedSessionId = active.id
+          report()
+        }
       }
       .onDisappear {
-        if let id = stage.session?.id { stage.anchorGone(slot: slot, session: id) }
+        if let id = ownedSessionId, LiveStage.shared.session?.id == id {
+          LiveStage.shared.anchorGone(slot: slot, session: id)
+        }
+        ownedSessionId = nil
       }
       .accessibilityHidden(true)
   }
 
+  private func openOrBind() {
+    let stage = LiveStage.shared
+    stage.open(
+      seed,
+      laneId: laneId,
+      chatSessionId: chatSessionId,
+      fromPane: true,
+      onClose: onClose,
+      preview: preview,
+      sourceContext: sourceContext
+    )
+    ownedSessionId = stage.session?.id
+    report()
+  }
+
   private func report() {
-    guard let frame = geometry.frame, let id = stage.session?.id else { return }
-    stage.setAnchor(frame, slot: slot, session: id)
+    guard let frame = geometry.frame,
+          let id = ownedSessionId,
+          LiveStage.shared.session?.id == id else { return }
+    LiveStage.shared.setAnchor(frame, slot: slot, session: id)
   }
 }
 
