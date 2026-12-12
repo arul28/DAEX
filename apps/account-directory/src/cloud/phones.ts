@@ -88,7 +88,7 @@ import { CLOUD_PLANS } from "./plans";
 import { forgetNomacLabelDetailed, isHashedPhoneLabel, nomac, nomacSignatureValid, nomacTunnel, parsePhoneLabel, phoneLabelFor, resolvedPhoneLabelFor, sessionOf, webhookEndReason, webhookQueueExpiresAt } from "./phoneNomac";
 import { LIVE_STATES, isoMs, sentryCode, type PhoneRead, type PhoneSession, type PhoneWhere } from "./phoneProvider";
 import { findUntrackedRevylSession, forgetRevylAccount, readRevylPhoneDetailed, revylCreateRelay, revylHeartbeatRelay, revylRevokeRelay } from "./phoneRevyl";
-import { isRevylBuildAction, routeRevylBuild, type RevylBuildEnd } from "./phoneRevylBuild";
+import { isRevylBuildAction, reconcileActiveRevylBuild, routeRevylBuild, type RevylBuildEnd } from "./phoneRevylBuild";
 import { routeRevylRelease } from "./phoneRevylRelease";
 import { routeRevylBuildDownloadUrl, routeRevylUnsignedIpa } from "./phoneRevylUnsignedIpa";
 import type { RelayEnv } from "./accountVault";
@@ -2127,7 +2127,7 @@ async function routePhoneCall(request: Request, env: RelayEnv, userId: string, p
   // An unsigned ARM64 .ipa build runs on Revyl's runners with zero Apple Developer account and zero Cloud iPhone minutes.
   if (body.action === "build.unsigned_ipa") {
     return routeRevylUnsignedIpa(env, userId, body, now, {
-      allowance: () => unsignedIpaAllowance(env, userId, now, waitUntil),
+      allowance: () => unsignedIpaAllowance(env, userId, now, waitUntil, onEnded),
       onEnded,
     });
   }
@@ -2150,7 +2150,7 @@ async function routePhoneCall(request: Request, env: RelayEnv, userId: string, p
       phoneId: revylPhone,
       mayBuild: revylPhone ? async () => null : () => buildRefusal(env, userId, body, picked, now, slot, waitUntil),
       mayRelease: () => releaseRefusal(env, userId, now),
-      mayUnsignedIpa: () => unsignedIpaRefusal(env, userId, now, waitUntil),
+      mayUnsignedIpa: () => unsignedIpaRefusal(env, userId, now, waitUntil, onEnded),
       onEnded,
     });
   }
@@ -2252,6 +2252,7 @@ async function unsignedIpaAllowance(
   userId: string,
   now: number,
   waitUntil?: CloudWaitUntil,
+  onEnded?: (end: RevylBuildEnd, job: string) => Promise<void>,
 ): Promise<{ refusal: Response; maxSeconds?: undefined } | { refusal: null; maxSeconds: number }> {
   if (env.CLOUD_PHONES_PAUSED?.trim() === "1") {
     return { refusal: fail("phone_paused", "New DAEX Cloud builds are paused for a moment. Try again soon.", 503) };
@@ -2264,30 +2265,44 @@ async function unsignedIpaAllowance(
     return { refusal: fail("phone_unavailable", "Cloud unsigned .ipa builds aren't available right now. Build on a Mac or try again later.", 503) };
   }
   const plan = planIdOf(account);
-  const [spent, livePhonesRow, reservedBuildMins] = await Promise.all([
-    revylSpentMicros(env, userId, account.period_start, now),
-    env.DB.prepare(
-      "select count(*) as active from cloud_phones where user_id = ? and provider = 'revyl' and state = 'live'",
-    ).bind(userId).first<{ active: number }>(),
-    reservedRevylBuildMinutes(env, userId, now),
-  ]);
-  // Subtract worst-case remaining time reserved by any active build, then share the
-  // remaining Revyl budget evenly across this runner plus any live Revyl phones.
-  const concurrentConsumers = 1 + Math.max(0, Number(livePhonesRow?.active ?? 0) || 0);
   const limitMicros = routesAsFree(account)
     ? revylLimitMicros(10)
     : revylLimitMicros(CLOUD_PLANS[plan].priceUsd);
-  const minutesLeft = Math.max(0, revylMinutesLeft(limitMicros, spent) - reservedBuildMins);
-  const perConsumerSeconds = Math.floor((minutesLeft * 60) / concurrentConsumers);
-  if (perConsumerSeconds < 60) {
-    logCloud("cloud.phone_revyl_limit", { userId, plan: routesAsFree(account) ? "free" : plan, unsignedIpa: true, concurrentConsumers });
+  const computeBudget = async () => {
+    const [spent, livePhonesRow, reservedBuildMins] = await Promise.all([
+      revylSpentMicros(env, userId, account.period_start, now),
+      env.DB.prepare(
+        "select count(*) as active from cloud_phones where user_id = ? and provider = 'revyl' and state = 'live'",
+      ).bind(userId).first<{ active: number }>(),
+      reservedRevylBuildMinutes(env, userId, now),
+    ]);
+    const concurrentConsumers = 1 + Math.max(0, Number(livePhonesRow?.active ?? 0) || 0);
+    const minutesLeft = Math.max(0, revylMinutesLeft(limitMicros, spent) - reservedBuildMins);
+    const perConsumerSeconds = Math.floor((minutesLeft * 60) / concurrentConsumers);
+    return { concurrentConsumers, reservedBuildMins, perConsumerSeconds };
+  };
+  let budget = await computeBudget();
+  // Only on the refusal path when an active build row is reserving budget: reconcile the
+  // held job once with Revyl so a finished build whose final poll was lost frees its budget.
+  if (budget.perConsumerSeconds < 60 && budget.reservedBuildMins > 0 && onEnded) {
+    const freed = await reconcileActiveRevylBuild(env, userId, now, onEnded).catch(() => false);
+    if (freed) budget = await computeBudget();
+  }
+  if (budget.perConsumerSeconds < 60) {
+    logCloud("cloud.phone_revyl_limit", { userId, plan: routesAsFree(account) ? "free" : plan, unsignedIpa: true, concurrentConsumers: budget.concurrentConsumers });
     return { refusal: phoneBusy(routesAsFree(account) ? "free" : "paid") };
   }
-  return { refusal: null, maxSeconds: Math.min(REVYL_BUILD_MAX_SECONDS, perConsumerSeconds) };
+  return { refusal: null, maxSeconds: Math.min(REVYL_BUILD_MAX_SECONDS, budget.perConsumerSeconds) };
 }
 
-async function unsignedIpaRefusal(env: CloudEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response | null> {
-  return (await unsignedIpaAllowance(env, userId, now, waitUntil)).refusal;
+async function unsignedIpaRefusal(
+  env: CloudEnv,
+  userId: string,
+  now: number,
+  waitUntil?: CloudWaitUntil,
+  onEnded?: (end: RevylBuildEnd, job: string) => Promise<void>,
+): Promise<Response | null> {
+  return (await unsignedIpaAllowance(env, userId, now, waitUntil, onEnded)).refusal;
 }
 
 /**

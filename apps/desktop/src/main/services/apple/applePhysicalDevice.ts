@@ -1023,7 +1023,7 @@ export async function runOnPhysicalDevice(
 
     // Expo/React Native Debug builds expect a phone-reachable Metro server; default
     // them to Release so the JS bundle is embedded and launches standalone on iPhone.
-    const isExpoOrRn = Boolean(detectExpoProject(projectRoot))
+    const isExpoOrRn = (await detectExpoProject(projectRoot)).isExpo
       || fs.existsSync(path.join(projectRoot, "metro.config.js"))
       || fs.existsSync(path.join(projectRoot, "metro.config.ts"));
     const configuration = input.configuration?.trim() || (isExpoOrRn ? "Release" : "Debug");

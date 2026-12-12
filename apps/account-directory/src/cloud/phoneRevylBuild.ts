@@ -574,6 +574,48 @@ export async function dropEndedReleaseSecrets(env: CloudEnv, workspace: Workspac
  * or grows its Revyl spend, for good. Answers the claim's id, or null while
  * another build runs.
  */
+/**
+ * Reconciles a held active build row for `userId` (lapsing stale unknown claims
+ * or polling Revyl once for the held job's status) so a finished build whose
+ * final status poll was lost releases its reserved budget before a retry refusal.
+ * Returns true if the held build ended or lapsed.
+ */
+export async function reconcileActiveRevylBuild(
+  env: CloudEnv,
+  userId: string,
+  now: number,
+  onEnded: (end: RevylBuildEnd, job: string) => Promise<void>,
+): Promise<boolean> {
+  const held = await env.DB.prepare(
+    "select id, job, started_at from cloud_phone_builds where user_id = ? and provider = 'revyl' and ended_at is null limit 1",
+  ).bind(userId).first<{ id: string; job: string | null; started_at: number }>();
+  if (!held) return false;
+  const lapseRow = async (cutoff: number): Promise<boolean> => {
+    const res = await env.DB.prepare(`update cloud_phone_builds set ended_at = ?, status = 'lapsed',
+        seconds = min(?, max(0, ? - started_at) / 1000)
+      where id = ? and ended_at is null and started_at <= ?`)
+      .bind(now, REVYL_BUILD_MAX_SECONDS, now, held.id, cutoff).run();
+    return (res.meta?.changes ?? 0) === 1;
+  };
+  if (!held.job || held.job === "unknown") {
+    return await lapseRow(now - BUILD_UNKNOWN_HOLD_MS);
+  }
+  if (!UUID.test(held.job)) return false;
+  const workspace = await env.DB.prepare("select user_id, external_id, app_id from cloud_phone_revyl where user_id = ?")
+    .bind(userId).first<WorkspaceRow>();
+  if (!workspace) return false;
+  const status = await workspaceJson(env, workspace, "GET", `/apps/remote/${encodeURIComponent(held.job)}/status`);
+  if (buildEnded(status)) {
+    const ended = await endBuild(env, workspace, held.job, status, now);
+    if (ended) await onEnded(ended, held.job);
+    return Boolean(ended);
+  }
+  if (status.status === 200) return false;
+  const lapsed = await lapseRow(now - BUILD_JOB_HOLD_MS);
+  if (lapsed) await dropEndedReleaseSecrets(env, workspace);
+  return lapsed;
+}
+
 export async function claimBuild(
   env: CloudEnv,
   workspace: WorkspaceRow,
