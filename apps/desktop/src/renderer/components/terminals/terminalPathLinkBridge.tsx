@@ -29,36 +29,51 @@ export function TerminalPathLinkBridge({
   runtimePin: OpenProjectBinding | null;
 }) {
   const navigate = useNavigate();
-  const [laneId, setLaneId] = useState<string | null>(null);
+  const [owner, setOwner] = useState<{ key: string; laneId: string | null; chatSessionId: string | null } | null>(null);
   const laneReadRef = useRef<{ key: string; read: Promise<string | null> } | null>(null);
   const scopeKey = `${runtimePin?.key ?? ""}\0${sessionId}`;
 
   useEffect(() => {
-    setLaneId(null);
+    setOwner(null);
     laneReadRef.current = null;
+    return () => {
+      laneReadRef.current = null;
+    };
   }, [scopeKey]);
 
   const ensureLaneId = useLatestCallback(async (): Promise<string | null> => {
     const held = laneReadRef.current;
     if (held?.key === scopeKey) return held.read;
-    const read = (async () => {
+    // A terminal's session ID names its shell, never the owner chat. Read both
+    // owner fields together and discard a late response after a pin switch.
+    const read = Promise.resolve().then(async (): Promise<string | null> => {
       try {
         const detail = await window.ade.sessions.get(sessionId, requireChatPin(runtimePin));
-        return detail?.laneId ?? null;
+        if (!detail?.laneId || laneReadRef.current?.read !== read) return null;
+        setOwner({ key: scopeKey, laneId: detail.laneId, chatSessionId: detail.chatSessionId ?? null });
+        return detail.laneId;
       } catch (error) {
         logRendererDebugEvent("terminal.path_link_lane_read_failed", { error: error instanceof Error ? error.message : String(error) });
         return null;
       }
-    })();
+    });
     laneReadRef.current = { key: scopeKey, read };
     const resolved = await read;
     // A failed read is not remembered, so the next hover can try again.
-    if (resolved === null && laneReadRef.current?.key === scopeKey) laneReadRef.current = null;
-    setLaneId(resolved ?? runtimeRef.current?.pathLinks.laneId ?? null);
+    if (resolved === null && laneReadRef.current?.read === read) {
+      laneReadRef.current = null;
+      setOwner({ key: scopeKey, laneId: runtimeRef.current?.pathLinks.laneId ?? null, chatSessionId: null });
+    }
     return resolved;
   });
 
-  const { openWorkspacePath } = useWorkspacePathOpener({ laneId, sessionId, navigate, runtimePin });
+  const currentOwner = owner?.key === scopeKey ? owner : null;
+  const { openWorkspacePath } = useWorkspacePathOpener({
+    laneId: currentOwner?.laneId ?? null,
+    sessionId: currentOwner?.chatSessionId ?? null,
+    navigate,
+    runtimePin,
+  });
   handleRef.current = { openWorkspacePath, ensureLaneId };
 
   useEffect(() => {
