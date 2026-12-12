@@ -750,6 +750,7 @@ function createRuntime() {
     computerUseArtifactBrokerService: {
       getBackendStatus: vi.fn(() => ({ backends: [] })),
       listArtifacts: vi.fn(() => []),
+      resolveArtifactFilePath: vi.fn(() => null),
       // One spy for both doors: attaches use the async ingest.
       ...(() => {
         const ingest = vi.fn(() => ({ artifacts: [] }));

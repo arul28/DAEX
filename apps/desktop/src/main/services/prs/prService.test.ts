@@ -4886,6 +4886,48 @@ describe("prService.createFromLane", () => {
     expect(patchedBodies.at(-1)).toContain("DAEX chat transcripts");
   });
 
+  // A spent REST quota retries once over GraphQL. The retry must adopt the
+  // open PR this repository already has for the branch, never a fork's PR of
+  // the same branch name, and must never make a second PR.
+  it.each([
+    { name: "adopts the same-repo open PR", nodes: ["fork", "same"], expectMutation: false, expectNumber: 41 },
+    { name: "makes the PR when only a fork has one", nodes: ["fork"], expectMutation: true, expectNumber: 77 },
+  ])("on a spent REST quota, the GraphQL retry $name", async ({ nodes, expectMutation, expectNumber }) => {
+    const db = makeMockDb();
+    installPullRequestRowStore(db);
+    const spent = () => new GitHubRateLimitError("API rate limit exceeded for user ID 1.", null);
+    const pr = (number: number, headRepositoryId: string) => ({
+      id: `PR_${number}`, number, url: `https://github.com/test-owner/test-repo/pull/${number}`,
+      title: "My PR", body: "description", state: "OPEN", isDraft: false, headRepository: { id: headRepositoryId },
+    });
+    const apiRequest = vi.fn(async (args: any) => {
+      if (args.path !== "/graphql") throw spent();
+      const query = String(args.body?.query ?? "");
+      if (query.includes("pullRequests(headRefName")) {
+        return { data: { data: { repository: {
+          id: "R_repo",
+          pullRequests: { nodes: nodes.map((kind) => (kind === "same" ? pr(41, "R_repo") : pr(40, "R_fork"))) },
+        } } } };
+      }
+      if (query.includes("createPullRequest")) return { data: { data: { createPullRequest: { pullRequest: pr(77, "R_repo") } } } };
+      if (query.includes("pullRequest(number:")) return { data: { data: { repository: { pullRequest: { id: "PR_node" } } } } };
+      return { data: { data: {} } };
+    });
+    const { service } = buildService({ db, githubService: makeGithubService({ apiRequest }) });
+
+    const summary = await service.createFromLane({
+      laneId: LANE_ID,
+      title: "My PR",
+      body: "description",
+      draft: false,
+      allowDirtyWorktree: true,
+    });
+
+    expect(summary.githubPrNumber).toBe(expectNumber);
+    const mutations = apiRequest.mock.calls.filter(([call]) => String(call.body?.query ?? "").includes("createPullRequest"));
+    expect(mutations).toHaveLength(expectMutation ? 1 : 0);
+  });
+
   it("blocks PR creation when the remote branch has newer commits", async () => {
     const ghService = makeGithubService({
       apiRequest: vi.fn().mockRejectedValue(new Error("should not create")),

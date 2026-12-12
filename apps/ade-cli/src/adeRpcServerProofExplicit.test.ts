@@ -84,6 +84,7 @@ function createRuntime() {
         ingestAsync: ingest,
         getBackendStatus: vi.fn(() => ({ backends: [], localFallback: { available: true } })),
         listArtifacts: vi.fn(() => []),
+        resolveArtifactFilePath: vi.fn(() => null),
       },
     } as any,
   };

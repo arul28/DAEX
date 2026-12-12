@@ -50,9 +50,10 @@ the app's own text: `daex apple wait-for-element --text "<text>" --timeout-ms 20
 (the first bundle of a run takes about 5 seconds).
 
 **Do not run it again after an edit.** Save the file: Fast Refresh shows the
-change in one or two seconds. Then check the screen with `daex apple
-find-element --text "<text>"` or `daex apple screenshot --no-proof --out
-/abs/shot.png`.
+change in one or two seconds. Then check the new text with `daex apple
+wait-for-element --text "<new text>" --exact --timeout-ms 5000` (`--exact`
+needs the whole text, so the old screen cannot pass) or `daex apple screenshot
+--no-proof --out /abs/shot.png`. Both work on the DAEX Cloud iPhone too.
 
 - `daex expo status --text` lists the lane's Metro servers.
 - `daex expo stop --text` stops them. A lane's Metro also stops when the lane
