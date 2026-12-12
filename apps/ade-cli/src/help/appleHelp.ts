@@ -13,7 +13,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Deterministic capability & decision resolver for Apple/mobile work.
   Inspects local Mac readiness, peer Macs, DAEX Cloud iPhone eligibility,
   app stack & capabilities, App Store Connect state, saved preferences,
-  physical iPhone availability, and spend consent.
+  physical iPhone availability, and spend consent. Plan runs here and lists
+  remote targets. Put --machine on the action. --here selects this Mac once.
 
     $ daex apple plan preview --ask --text
     $ daex apple plan <preview|my-iphone|share|ship|test> [--ask] [--json|--text]

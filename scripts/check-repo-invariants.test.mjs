@@ -280,7 +280,7 @@ describe("check-repo-invariants", () => {
       assert.equal(errors.length, 2);
       assert.match(errors[0], /hallucinated-verb/);
       assert.match(errors[1], /bogus-expo/);
-      fs.writeFileSync(path.join(skillDir, "SKILL.md"), "Run `daex apple proof --machine cloud`.");
+      fs.writeFileSync(path.join(skillDir, "SKILL.md"), 'Run `daex apple proof \\\n  --machine "cloud"`.');
       assert.match(checkSkillAppleExpoCliVerbs(dir).join("\n"), /unsupported Cloud iPhone command/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

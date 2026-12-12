@@ -287,7 +287,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
     if (!status) return { connected: false };
     const bindings = new Map(Object.entries(status.projectTeams ?? {}).map(([key, team]) =>
       [normalizeAppStoreConnectProjectKey(key), team.trim().toLowerCase()]));
-    const keys = bindings.size && projectRoot ? resolveProjectKeysForRoot(projectRoot) : [];
+    const keys = bindings.size && projectRoot ? await resolveProjectKeysForRoot(projectRoot) : [];
     keys.push(host.projectId);
     if (host.projectRoot) keys.push(`local:${host.projectRoot}`, host.projectRoot);
     const boundTeamId = keys.map((key) => bindings.get(normalizeAppStoreConnectProjectKey(key))).find(Boolean) ?? null;

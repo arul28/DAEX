@@ -198,6 +198,7 @@ export type MobilePlanFacts = {
       offline: boolean;
       reason: string;
     };
+    xcodeSource?: "project" | "xcodegen" | "package" | null;
     hasXCTestTarget?: boolean;
     jsTestRunners?: string[];
     dynamicConfigState: "none" | "introspected" | "unknown";

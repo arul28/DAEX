@@ -31,7 +31,8 @@ choosing how to share/ship, run the deterministic resolver:
 
 Planning checks Xcode, peer Macs, cloud eligibility and rates, app stack,
 capabilities, ASC teams, saved choices and spend consent without waking a
-computer. Only my-iphone scans attached phones. Follow `auto` for a ready or
+computer. Keep `--here` for a one-time local simulator choice. Only
+my-iphone scans attached phones. Follow `auto` for a ready or
 approved route. For `ask`, use `--ask` to let the person choose and optionally
 remember a target or cap. Stop on a refusal. Without a person, follow only
 `fallbackOptionId` (non-publishing $0 or `stop`). A recommendation never

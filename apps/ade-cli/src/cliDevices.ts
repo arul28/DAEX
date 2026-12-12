@@ -23,7 +23,7 @@ import {
 } from "../../desktop/src/shared/types/deviceSources";
 import { isAdeCloudComputer, isAdeCloudMac } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { CLOUD_MAC_NAME } from "../../desktop/src/shared/cloudMac";
-import { CLOUD_COMPUTER_LIST_BUDGET_MS, CLOUD_COMPUTER_LIST_REQUEST, cloudCanRunNote, cloudCanRunOf, cloudComputerKeysOf, flagNamesOutsideFreeText } from "./cliMachineTargeting";
+import { CLOUD_COMPUTER_LIST_BUDGET_MS, CLOUD_COMPUTER_LIST_REQUEST, cloudCanRunNote, cloudCanRunOf, cloudComputerKeysOf, flagNamesOutsideFreeText, wordIndexOutsideFreeText } from "./cliMachineTargeting";
 import { cloudPhoneAbilityLines } from "./cliCloudIphone";
 import {
   CLI_COMMAND_ALIASES,
@@ -230,6 +230,18 @@ const NOT_A_DEVICE_CHAT_ANSWER = new RegExp(`device choice is kept for ${PRODUCT
 export async function withChatDeviceChoice(parsed: ParsedCli): Promise<{ parsed: ParsedCli; cloudIphone: boolean }> {
   const asTyped = { parsed, cloudIphone: false };
   const kind = deviceKindOfCommand(parsed.command[0]?.toLowerCase() ?? "");
+  // Consume the one-command target before consulting chat defaults, even
+  // outside chats. Never discard an explicit remote target.
+  const here = kind === "ios" ? wordIndexOutsideFreeText(parsed.command, "--here") : -1;
+  if (here >= 0) {
+    if (parsed.options.machine || parsed.options.allMachines ||
+        parsed.command.some((word) => /^(?:--machine(?:-project)?|-m|--all-machines)(?:=|$)/.test(word))) {
+      throw new CliUsageError("--here cannot be combined with a remote machine.");
+    }
+    const command = [...parsed.command];
+    command.splice(here, 1);
+    return { parsed: { ...parsed, command }, cloudIphone: false };
+  }
   const chat = chatIdentity();
   if (!kind || !chat || isAgentCliTerminal(chat)) return asTyped;
   const options = parsed.options;

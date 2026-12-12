@@ -139,6 +139,9 @@ it("routes tunnel and Expo calls to the cloud phone via --machine cloud and the 
     const parsed = parseCliArgs(["--socket", brain.socketPath, ...words]);
     expect(await withChatDeviceChoice(parsed)).toEqual({ parsed, cloudIphone: false });
   }
+  const local = parseCliArgs(["--socket", brain.socketPath, "apple", "snapshot", "--here"]);
+  expect(await withChatDeviceChoice(local)).toMatchObject({ parsed: { command: ["apple", "snapshot"] }, cloudIphone: false });
+  await expect(withChatDeviceChoice(parseCliArgs(["apple", "snapshot", "--machine", "cloud", "--here"]))).rejects.toThrow();
   expect((await run(["expo", "preview", "--path=--mobile"])).exitCode).toBe(0);
   expect((await run(["expo", "status"])).exitCode).toBe(0);
   expect((await run(["expo", "stop"])).exitCode).toBe(0);

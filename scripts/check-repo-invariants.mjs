@@ -629,7 +629,9 @@ export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT) {
       } else if (entry.isFile() && entry.name.endsWith(".md")) {
         const rel = path.relative(root, abs).split(path.sep).join("/");
         const text = fs.readFileSync(abs, "utf8");
-        for (const match of text.matchAll(/\bapple\s+(?:proof(?:-bundle)?|record-start|record-stop)\b[^`\n]*?--machine(?:=|\s+)cloud\b|\bapple\s+a11y-settings\b[^`\n]*?--(?:no-)?bold-text\b/g)) {
+        // Preserve offsets for diagnostics when joining shell continuations.
+        const commands = text.replace(/\\\r?\n/g, (match) => " ".repeat(match.length));
+        for (const match of commands.matchAll(/\bapple\s+(?:proof(?:-bundle)?|record-start|record-stop)\b[^`\n]*?--machine(?:=|\s+)["']?cloud\b|\bapple\s+a11y-settings\b[^`\n]*?--(?:no-)?bold-text\b/g)) {
           errors.push(`${rel}:${text.slice(0, match.index).split(/\r?\n/).length}: unsupported Cloud iPhone command ${match[0]}.`);
         }
         CMD_RE.lastIndex = 0;
@@ -674,10 +676,11 @@ export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT) {
       const body = fs.existsSync(file) ? fs.readFileSync(file, "utf8").replace(/\s+/g, " ") : "";
       for (const command of commands) {
         if (!body.includes(command)) errors.push(`${guide}: missing ${command} guidance.`);
-        // The overview can show a generic plan invocation, or a cloud
-        // capture on a different slot, without repeating every example.
-        const [group, verb] = command.split(" ");
-        if (!digest.includes(`daex ${group} ${verb}`)) errors.push(`${ADE_CLI_HELP_REL}: missing ${group} ${verb}.`);
+        // The plan synopsis lists every intent. All other examples must
+        // name the complete command (including cloud target and subverb).
+        const example = command === "apple plan ship" ? "apple plan" : command;
+        const escaped = example.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (!new RegExp(`daex ${escaped}(?=\\s|$)`).test(digest)) errors.push(`${ADE_CLI_HELP_REL}: missing ${example}.`);
       }
       if (guide === "daex-cloud/SKILL.md" && (!routes || !body.includes(`apple plan <${routes}>`))) {
         errors.push(`${guide}: list every plan intent (${routes}).`);

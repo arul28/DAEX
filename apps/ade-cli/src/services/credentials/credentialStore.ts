@@ -1086,6 +1086,13 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
     }));
   }
 
+  /** Read a settled credential without creating keys, migrating legacy
+   * bindings or recovering quarantine. Ordinary status may settle it later. */
+  getSettledSync(key: string): string | null {
+    const normalized = normalizeCredentialKey(key);
+    return (this.readSettledCache() ?? this.readSettledUnlocked())?.[normalized] ?? null;
+  }
+
   getSync(key: string): string | null {
     const normalized = normalizeCredentialKey(key);
     const settled = this.readSettledCache() ?? this.readSettledUnlocked();

@@ -501,8 +501,12 @@ new EncryptedFileCredentialStore({ secretsDir }).setSync(key, value);
       secretsDir: tempDir,
       keyMaterial: { read: () => osMaterial },
     });
+    const file = path.join(tempDir, "credentials.json.enc");
+    const before = fs.readFileSync(file);
+    expect(desktop.getSettledSync("account.session.v1")).toBeNull();
+    expect(fs.readFileSync(file)).toEqual(before);
     expect(desktop.getSync("account.session.v1")).toBe("session-json");
-
+    expect(desktop.getSettledSync("account.session.v1")).toBe("session-json");
     expect(brain.getSync("account.session.v1")).toBe("session-json");
     expect(brain.getLastReadState()).toBe("available");
   });

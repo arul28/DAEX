@@ -940,7 +940,7 @@ export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]
       if (error instanceof CliUsageError) throw error;
       return null;
     });
-    const refusal = cloudReleaseTeamRefusal(ascStatus, resolveProjectKeysForRoot(asString(call.args.root) ?? buildRoot(parsed.options)));
+    const refusal = cloudReleaseTeamRefusal(ascStatus, await resolveProjectKeysForRoot(asString(call.args.root) ?? buildRoot(parsed.options)));
     if (refusal) throw new CliToolError(refusal, { verb });
   }
   const plan: CliPlan & { kind: "execute" } = {

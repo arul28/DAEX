@@ -4086,6 +4086,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Plan first. Planning never starts a phone or uploads. Save a choice only when asked.
     $ daex apple plan <preview|my-iphone|share|ship|test> [--path <dir>] [--ask]
     $ daex apple devices --physical              Check USB and Wi-Fi iPhones and setup hints
+    $ daex apple launch --here                   Use this Mac once without changing the chat default
     $ daex apple run --on my-iphone              Build and install directly (--on <UDID> to choose)
     $ daex expo preview --phone                  Publish an Expo Go relay for DAEX Mobile
 
@@ -4097,7 +4098,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple device-state list --machine cloud
     $ daex apple control storekit <file> --machine cloud
     $ daex apple screenshot --machine cloud      Verify the app and screen first
-    $ daex apple record start --machine cloud    Finish with record stop on the same target
+    $ daex apple record start --machine cloud    Begin recording the selected phone
+    $ daex apple record stop --machine cloud     Finish on the same target and slot
 
   Apple device commands build, launch, stream, inspect, and control a per-lane
   iOS simulator through ${BRAND.NAME}'s vendored helper. \`daex ios-sim\` is a deprecated

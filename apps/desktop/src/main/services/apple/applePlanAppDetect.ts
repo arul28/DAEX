@@ -230,26 +230,29 @@ async function collectFiles(
   return results;
 }
 
-async function hasXcodeContainer(dir: string): Promise<boolean> {
+type XcodeSource = "project" | "xcodegen" | "package";
+
+async function detectXcodeSource(dir: string): Promise<XcodeSource | null> {
   const entries = await listSubEntries(dir);
-  for (const entry of entries) {
-    if (
-      entry.name.endsWith(".xcodeproj")
-      || entry.name.endsWith(".xcworkspace")
-      || entry.name === "project.yml"
-      || entry.name === "Package.swift"
-    ) {
-      return true;
-    }
+  const ios = entries.some((item) => item.name === "ios" && item.isDirectory())
+    ? await listSubEntries(path.join(dir, "ios")) : [];
+  const both = [...entries, ...ios];
+  if (both.some((item) => item.isDirectory() && /\.(?:xcodeproj|xcworkspace)$/.test(item.name))) return "project";
+  if (both.some((item) => item.isFile() && item.name === "project.yml")) return "xcodegen";
+  return entries.some((item) => item.isFile() && item.name === "Package.swift") ? "package" : null;
+}
+
+/** Limit concurrent reads and release each batch before reading the next.
+ * Large generated source files should not crowd out the project manifest. */
+async function* readAppleFiles(files: string[]) {
+  for (let i = 0; i < files.length; i += 4) {
+    const batch = await Promise.all(files.slice(i, i + 4).map(async (filePath) => {
+      const limit = path.basename(filePath) === "project.pbxproj" ? 16 * 1024 * 1024 : 1024 * 1024;
+      const size = (await fs.promises.stat(filePath).catch(() => null))?.size;
+      return { filePath, text: size != null && size <= limit ? await readTextOrNull(filePath) : null };
+    }));
+    yield* batch;
   }
-  const iosDir = path.join(dir, "ios");
-  if (await isDir(iosDir)) {
-    const iosEntries = await listSubEntries(iosDir);
-    if (iosEntries.some((e) => e.name.endsWith(".xcodeproj") || e.name.endsWith(".xcworkspace") || e.name === "project.yml")) {
-      return true;
-    }
-  }
-  return false;
 }
 
 /** Read XcodeGen targets without generating a project or evaluating build scripts.
@@ -296,6 +299,7 @@ async function classifySingleAppDir(
 ): Promise<{
   stack: AppleAppStack;
   hasXCTestTarget: boolean;
+  xcodeSource?: XcodeSource | null;
   jsTestRunners: string[];
   bundleIdentifier: string | null;
   expoSdkMajor: number | null;
@@ -318,13 +322,13 @@ async function classifySingleAppDir(
   };
   const targets = new Set<ApplePlatformTarget>();
 
-  const [pkg, pubspec, hasEasJson, hasMatchfileRoot, hasMatchfileFastlane, hasXcode, expoDetection] = await Promise.all([
+  const [pkg, pubspec, hasEasJson, hasMatchfileRoot, hasMatchfileFastlane, xcodeSource, expoDetection] = await Promise.all([
     readJsonOrNull<PackageJsonShape>(path.join(dir, "package.json")),
     readTextOrNull(path.join(dir, "pubspec.yaml")),
     pathExists(path.join(dir, "eas.json")),
     pathExists(path.join(dir, "Matchfile")),
     pathExists(path.join(dir, "fastlane", "Matchfile")),
-    hasXcodeContainer(dir),
+    detectXcodeSource(dir),
     detectExpoProject(dir),
   ]);
 
@@ -454,7 +458,7 @@ async function classifySingleAppDir(
     stack = "bare-rn";
     targets.add("ios");
     reasons.push("Detected bare React Native project.");
-  } else if (hasXcode) {
+  } else if (xcodeSource) {
     stack = "swiftui-xcode";
     reasons.push("Detected native Apple / Xcode project.");
   }
@@ -517,10 +521,8 @@ async function classifySingleAppDir(
     || Object.values(pkg?.scripts ?? {}).some((script) =>
       typeof script === "string" && script.split(/\s+/).includes(runner)));
 
-  const contents = await Promise.all(appleFiles.map(readTextOrNull));
-  for (const [index, filePath] of appleFiles.entries()) {
+  for await (const { filePath, text } of readAppleFiles(appleFiles)) {
     const base = path.basename(filePath);
-    const text = contents[index];
     if (!text) continue;
 
     if (base === ".xcode-version") {
@@ -589,7 +591,6 @@ async function classifySingleAppDir(
     }
 
     if (base === "Package.swift") {
-      if (/\.testTarget\s*\(/.test(text)) hasXCTestTarget = true;
       if (/\.iOS\(/.test(text)) {
         targets.add("ios");
       }
@@ -642,6 +643,7 @@ async function classifySingleAppDir(
 
   return {
     stack,
+    xcodeSource,
     hasXCTestTarget,
     jsTestRunners,
     bundleIdentifier,

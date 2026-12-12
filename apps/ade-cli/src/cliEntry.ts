@@ -6,6 +6,7 @@ import { pendingCliDelegation } from "./lib/cliDelegationEntry";
 import "./lib/packagedRuntimeFlag";
 import { isCliMainArgv } from "./lib/cliDelegation";
 import path from "node:path";
+import { pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import { JsonRpcClient } from "./lib/jsonRpcClient";
 import { automaticProjectRegistrationParams, buildInitializeParams, isPlainStandaloneFolder, proofCallerRootArgs, VERSION } from "./lib/cliRequest";
 import { applePlanActionArgs, parseApplePlanArgs, formatApplePlanText } from "./cliApplePlan";
@@ -30,7 +31,7 @@ async function readApplePlan(argv: string[]): Promise<string | null> {
     argv = argv.slice(2);
   }
   // A different --project-root changes the shell's lane and account scope.
-  const projectRoot = argv[0] === "--project-root" && argv[1] === root ? root : null;
+  const projectRoot = argv[0] === "--project-root" && pathsEqual(argv[1], root) ? root : null;
   if (projectRoot) argv = argv.slice(2);
   if (!["apple", "expo"].includes(argv[0]!) || argv[1] !== "plan") return null;
   const text = argv.at(-1) === "--text";

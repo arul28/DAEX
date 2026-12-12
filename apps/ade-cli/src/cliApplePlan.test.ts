@@ -106,13 +106,11 @@ describe("Apple plan execution contracts", () => {
             const plan = await resolver.plan({ intent, path: app, laneId: "lane-a" });
             for (const option of plan.options) {
               seen.add(option.id);
-              if (option.id === "appdrop" && host === "peer") {
-                const [preview, upload] = option.steps;
-                expect(preview!.argv).toContain("peer");
-                expect(preview!.argv.filter((arg) => arg !== "--dry-run")).toEqual(upload!.argv);
-              }
+              if (host === "peer") expect(option.id).not.toBe("appdrop");
               for (const step of option.steps) {
                 const parsed = parseCliArgs(step.argv.slice(1));
+                // The top-level preflight can reject flags before dispatch.
+                isApplePlanCommand(parsed.command);
                 const cloud = cloudMachineAppleCommand(parsed.command);
                 if (cloud) {
                   const command = parsed.command[0] === "expo" ? expoArgsAsApple(cloud) : cloud;

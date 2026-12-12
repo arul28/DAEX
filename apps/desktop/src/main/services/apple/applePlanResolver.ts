@@ -401,9 +401,10 @@ export async function defaultProbeHost(input: {
 
 /* ───────────────────────── Pure Deterministic Plan Hash ───────────────────────── */
 
-export function computeMobilePlanId(intent: MobilePlanIntent, facts: MobilePlanFacts): string {
+export function computeMobilePlanId(intent: MobilePlanIntent, facts: MobilePlanFacts, options: readonly MobilePlanOption[] = []): string {
   // Exclude volatile cache ages so identical facts produce identical plan IDs.
   const canonical = {
+    routes: options.map((option) => [option.id, option.steps.map((step) => step.argv)]),
     v: MOBILE_PLAN_SCHEMA_VERSION,
     intent,
     host: { ...facts.host, ageMs: undefined, stale: undefined },
@@ -519,6 +520,12 @@ function laneFlags(laneId: string | null | undefined): string[] {
   return laneId && laneId.trim() ? ["--lane", laneId.trim()] : [];
 }
 
+// An explicit lane already suppresses saved chat routing. Without one,
+// keep the command on this host even if the chat switches devices later.
+function localSimulatorFlags(laneId?: string | null): string[] {
+  return laneId ? laneFlags(laneId) : ["--here"];
+}
+
 function previewOrTestSteps(input: {
   intent: "preview" | "test";
   app: MobilePlanFacts["app"];
@@ -534,18 +541,19 @@ function previewOrTestSteps(input: {
   const isExpo = isExpoGo || input.app.stack === "native-expo";
 
   if (input.target.kind === "local") {
+    const local = localSimulatorFlags(input.laneId);
     if (input.intent === "test") {
-      return [{ label: "Run tests on this Mac's simulator", argv: ["daex", "apple", "test", ...lFlags, ...nativeRootFlags, "--text"] }];
+      return [{ label: "Run tests on this Mac's simulator", argv: ["daex", "apple", "test", ...local, ...nativeRootFlags, "--text"] }];
     }
     if (isExpo) {
       return [
         {
           label: isExpoGo ? "Open in Expo Go with Fast Refresh" : "Build and preview Expo dev client on this Mac",
-          argv: ["daex", "expo", "preview", ...lFlags, ...pFlags, "--text"],
+          argv: ["daex", "expo", "preview", ...local, ...pFlags, "--text"],
         },
       ];
     }
-    return [{ label: "Build and open on this Mac's simulator", argv: ["daex", "apple", "launch", ...lFlags, ...nativeRootFlags, "--open-drawer", "--text"] }];
+    return [{ label: "Build and open on this Mac's simulator", argv: ["daex", "apple", "launch", ...local, ...nativeRootFlags, "--open-drawer", "--text"] }];
   }
 
   if (input.target.kind === "peer" || input.target.kind === "cloud-mac") {
@@ -729,7 +737,7 @@ export function resolveMobilePlan(input: {
       };
     }
 
-    const planId = computeMobilePlanId(intent, finalFacts);
+    const planId = computeMobilePlanId(intent, finalFacts, normalizedOptions);
     const stale = input.requestedPlanId && input.requestedPlanId.trim() && input.requestedPlanId.trim() !== planId
       ? {
           code: "plan_stale" as const,
@@ -1123,7 +1131,9 @@ export function resolveMobilePlan(input: {
     const iosApp = app.stack !== "other" && cloudIphoneSupportsAppPlatform(app);
     const compatibility = app.expoGoPhysical;
     if (iosApp && compatibility) {
-      if (compatibility.compatible && !compatibility.offline) {
+      if (compatibility.compatible && !compatibility.offline && !laneId) {
+        notices.push("Expo Go phone previews require a lane-owned Metro server. Plan again with --lane <id>.");
+      } else if (compatibility.compatible && !compatibility.offline) {
         const metroOnly = facts.host.platform === "darwin" && !localReady;
         options.push({
           id: "expo-go-phone",
@@ -1148,7 +1158,9 @@ export function resolveMobilePlan(input: {
       }
     }
 
-    if (phone && iosApp) {
+    const needsProject = app.stack === "swiftui-xcode" && app.xcodeSource !== undefined && app.xcodeSource !== "project";
+    if (phone && needsProject) notices.push("Generate or select an Xcode project before installing directly on an iPhone.");
+    if (phone && iosApp && !needsProject) {
       if (facts.physicalIphone.hint && facts.host.platform === "darwin") notices.push(facts.physicalIphone.hint);
       if (!canArchive && facts.host.platform === "darwin" && facts.host.detail) notices.push(facts.host.detail);
       const ready = canArchive ? facts.physicalIphone.devices.filter(isPhoneReady) : [];
@@ -1171,23 +1183,21 @@ export function resolveMobilePlan(input: {
     }
 
     const cloudUnsigned = input.eligibility?.capabilities.unsignedIpa.eligible ?? facts.cloudIphone.available;
-    const sharePeer = !canArchive && !cloudUnsigned ? onlineFreePeers[0] : null;
-    if (iosApp && (canArchive || cloudUnsigned || sharePeer)) {
-      const flags = [...localFlags, ...(!canArchive && !sharePeer ? ["--cloud"] : [])];
-      const upload = sharePeer
-        ? [...peerCli, "apple", "share", "--machine", sharePeer.machineKey, ...pathFlags(explicitSubpath)]
-        : ["daex", "apple", "share", ...flags];
+    // A share preview runs here. A peer-only upload could not verify its
+    // builder or saved link before publishing, so never advertise one.
+    if (iosApp && !needsProject && (canArchive || cloudUnsigned)) {
+      const upload = ["daex", "apple", "share", ...localFlags, ...(canArchive ? [] : ["--cloud"])];
       const warnings = (Object.keys(app.capabilities) as Array<keyof typeof app.capabilities>)
         .filter((key) => app.capabilities[key]).map((key) => ENTITLEMENT_WARNING_TEMPLATES[key].detail);
       const caveats = [
         APPDROP_TRANSPARENT_NOTICE,
         "The unsigned IPA goes to Expo’s AppDrop. Anyone with the link can install it. An existing link may be updated unless you choose --new.",
-        ...(sharePeer ? [`The dry run syncs the checkout to ${sharePeer.name} to check signing and the saved link there.`] : !canArchive ? ["The cloud runner receives this checkout to build the IPA. No cloud phone minutes are used."] : []),
+        ...(!canArchive ? ["The cloud runner receives this checkout to build the IPA. No cloud phone minutes are used."] : []),
         ...warnings,
       ];
       options.push({
         id: "appdrop", label: "Share with AppDrop · $0",
-        subtitle: `Build ${sharePeer ? "on " + sharePeer.name : canArchive ? "on this Mac" : "in DAEX Cloud"} and upload to AppDrop.`,
+        subtitle: `Build ${canArchive ? "on this Mac" : "in DAEX Cloud"} and upload to AppDrop.`,
         cost: free, recommended: false, publishes: true,
         caveats, requires: ["Approve the upload after reviewing setup and signing restrictions"],
         steps: [
@@ -1222,7 +1232,7 @@ export function resolveMobilePlan(input: {
       if (route) {
         const cloud = route.id === "cloud-iphone";
         const peer = route.id.startsWith("peer-mac:");
-        const target = cloud ? ["--machine", "cloud"] : peer ? ["--machine", route.id.slice("peer-mac:".length)] : laneFlags(laneId);
+        const target = cloud ? ["--machine", "cloud"] : peer ? ["--machine", route.id.slice("peer-mac:".length)] : localSimulatorFlags(laneId);
         const cli = peer || cloud ? peerCli : ["daex"];
         const caption = app.bundleIdentifier || "App preview";
         const destination = route.label.split(" · ")[0];
@@ -1262,6 +1272,11 @@ export function resolveMobilePlan(input: {
   }
 
   // 5. SHIP intent (App Store / TestFlight release)
+  if (facts.app.stack === "swiftui-xcode" && (facts.app.xcodeSource === "xcodegen" || facts.app.xcodeSource === "package")) {
+    const message = "Generate or select an Xcode project before signing a release.";
+    return finalize({ mode: "block", why: message, options: [], rememberSlot: null, supportsSpendConsent: false,
+      block: { code: "missing_xcode_project", message, nextSteps: [] } });
+  }
   if (facts.asc.offHere) {
     return finalize({
       mode: "block",
@@ -1440,9 +1455,14 @@ function snapshotCache<T>(now: () => Date, freshMs: number, maxStaleMs: number) 
   const entries = new Map<string, Entry>();
   const read = async (key: string, load: () => Promise<T>, fallback: T) => {
     const entry: Entry = entries.get(key) ?? {};
+    const current = (snapshot: Snapshot) => ({
+      value: snapshot.value,
+      get ageMs() { return Math.max(0, now().getTime() - snapshot.fetchedAt); },
+      get stale() { return this.ageMs >= freshMs; },
+    });
     const prior = entry.snapshot;
     const ageMs = prior ? Math.max(0, now().getTime() - prior.fetchedAt) : 0;
-    if (prior && ageMs < freshMs) return { value: prior.value, ageMs, stale: false };
+    if (prior && ageMs < freshMs) return current(prior);
     if (!entry.pending) {
       entries.set(key, entry);
       if (entries.size > 32) entries.delete(entries.keys().next().value!);
@@ -1453,11 +1473,11 @@ function snapshotCache<T>(now: () => Date, freshMs: number, maxStaleMs: number) 
     }
     if (prior && ageMs < maxStaleMs) {
       void entry.pending.catch(() => {});
-      return { value: prior.value, ageMs, stale: true };
+      return current(prior);
     }
     try {
       const snapshot = await entry.pending;
-      return { value: snapshot.value, ageMs: Math.max(0, now().getTime() - snapshot.fetchedAt), stale: false };
+      return current(snapshot);
     } catch {
       return { value: fallback, ageMs: 0, stale: true };
     }
@@ -1560,7 +1580,13 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     };
 
     const account = deps.getAccountId?.() ?? "";
-    const [appFact, hostSnap, fleetSnap, cloudSnap, ascRaw, physicalSnap] = await Promise.all([
+    const readPhones = () => rawArgs.intent === "my-iphone" && deps.probePhysicalIphones
+      ? physicalCache.read(account, async () => {
+        const result = await deps.probePhysicalIphones!();
+        return Array.isArray(result) ? { devices: result } : result;
+      }, { devices: [], hint: "Could not check connected iPhones. Retry apple devices --physical." })
+      : null;
+    const [appFact, hostSnap, fleetSnap, cloudSnap, ascRaw, phones] = await Promise.all([
       detect(),
       hostCache.read(laneId ?? "", () => (deps.probeHost ?? defaultProbeHost)({ laneId, minXcodeVersion: null }), {
         platform: process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "win32" : "linux",
@@ -1572,13 +1598,9 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         async () => deps.probeCloudIphone?.({ chatSessionId, laneId }) ?? defaultCloudFact, defaultCloudFact),
       (deps.probeAsc?.({ projectId: deps.projectId, projectRoot: effectiveRoot })
         ?? Promise.resolve<RawAscFact>({ connected: false })).catch((): RawAscFact => ({ connected: false })),
-      rawArgs.intent === "my-iphone" && deps.probePhysicalIphones
-        ? physicalCache.read(account, async () => {
-          const result = await deps.probePhysicalIphones!();
-          return Array.isArray(result) ? { devices: result } : result;
-        }, { devices: [], hint: "Could not check connected iPhones. Retry apple devices --physical." })
-        : null,
+      readPhones(),
     ]);
+    const physicalSnap = phones?.stale && phones.ageMs > 0 ? await readPhones() : phones;
     const physicalDevices = physicalSnap?.value.devices ?? [];
     // The cache is independent of the app. Apply its minimum Xcode version
     // on every request, including a switch to another app in the same lane.
