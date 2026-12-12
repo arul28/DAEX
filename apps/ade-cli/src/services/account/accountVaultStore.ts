@@ -84,6 +84,8 @@ type CachedItem = {
   account?: VaultItemAccount;
   where?: WhereScope;
   whereAt?: string;
+  /** True when the row holds an unconfirmed local write awaiting server pull reconciliation. */
+  unconfirmed?: true;
 };
 
 type PendingWrite = {
@@ -162,6 +164,7 @@ function decodeCachedItem(value: unknown): CachedItem | null {
     ...(value.deleted === true ? { deleted: true } : {}),
     ...(value.withheld === true ? { withheld: true as const, ...readVaultItemAccount(value.account) } : {}),
     ...(where && whereAt ? { where, whereAt } : {}),
+    ...(value.unconfirmed === true ? { unconfirmed: true as const } : {}),
   };
 }
 
@@ -693,7 +696,10 @@ export function createAccountVaultStore(args: {
   ): string => {
     const pending = pendingFor(current, composite);
     if (pending) return `local:${pending.seq}`;
-    return current.rows[composite]?.updatedAt ?? ACCOUNT_VAULT_NO_REVISION;
+    const row = current.rows[composite];
+    if (!row) return ACCOUNT_VAULT_NO_REVISION;
+    if (row.unconfirmed) return `local:unconfirmed:${row.updatedAt}`;
+    return row.updatedAt;
   };
 
   /**
@@ -709,7 +715,9 @@ export function createAccountVaultStore(args: {
   ): string | undefined => {
     const pending = pendingFor(current, composite);
     if (pending) return pending.baseRevision;
-    return current.rows[composite]?.updatedAt ?? ACCOUNT_VAULT_NO_REVISION;
+    const row = current.rows[composite];
+    if (row?.unconfirmed) return undefined;
+    return row?.updatedAt ?? ACCOUNT_VAULT_NO_REVISION;
   };
 
   /**

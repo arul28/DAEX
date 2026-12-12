@@ -79,6 +79,13 @@ export type AccountCacheRow = {
    * forever on every other one, since there is nothing to pull that says so.
    */
   deleted?: boolean;
+  /**
+   * True when this cached row holds an unconfirmed local write whose pending
+   * upload was dropped (e.g., gated behind a stale companion whose remote read
+   * failed). Consumers must NOT treat its local timestamp as server-confirmed,
+   * and the next server pull unconditionally replaces it with the account's row.
+   */
+  unconfirmed?: true;
 };
 
 /**
@@ -969,6 +976,8 @@ export function createAccountCacheStore<
     // would upload this machine's older copies of keys that still live on
     // later pages.
     try {
+      const fullPullFromStart = readCache().cursor === null;
+      const seenFullPullKeys = fullPullFromStart ? new Set<string>() : null;
       for (let pageIndex = 0; pageIndex < MAX_PULL_PAGES; pageIndex += 1) {
         if (abandoned()) return "unavailable";
         const before = readCache();
@@ -985,6 +994,7 @@ export function createAccountCacheStore<
         let pageChanged = false;
         for (const remote of page.rows) {
           const key = config.remoteKey(remote);
+          seenFullPullKeys?.add(key);
           // A key this machine has queued is not the server's to answer yet.
           if (stillPending.has(key)) continue;
           // Nor is a row older than what this machine already holds — a
@@ -994,6 +1004,7 @@ export function createAccountCacheStore<
           const cached = after.rows[key];
           if (
             cached
+            && !cached.unconfirmed
             && Date.parse(remote.updatedAt) <= Date.parse(cached.updatedAt)
             && !(remote.updatedAt === cached.updatedAt && config.changedAtSameStamp?.(remote, cached))
           ) {
@@ -1011,11 +1022,22 @@ export function createAccountCacheStore<
             }
             continue;
           }
-          const next = config.toRow(remote, cached);
+          const next = config.toRow(remote, cached, cached?.unconfirmed ? { supersededLocalWrite: true } : undefined);
           if (next === null) continue;
           after.rows[key] = next;
           appliedRemoteRows = true;
           pageChanged = true;
+        }
+        if (!page.truncated && seenFullPullKeys) {
+          // A full pull from the start saw every live server row: drop any
+          // unconfirmed local row the server does not hold.
+          for (const [key, row] of Object.entries(after.rows)) {
+            if (row.unconfirmed && !stillPending.has(key) && !seenFullPullKeys.has(key)) {
+              delete after.rows[key];
+              appliedRemoteRows = true;
+              pageChanged = true;
+            }
+          }
         }
         if (page.cursor && page.cursor !== after.cursor) {
           after.cursor = page.cursor;
@@ -1115,8 +1137,22 @@ export function createAccountCacheStore<
     let applied = false;
     for (const { seq, current, keepCachedRow } of superseded) {
       if (!current) {
-        if (keepCachedRow) continue;
         const droppedEntry = droppedBySeq.get(seq);
+        if (keepCachedRow) {
+          // Retain the cached row so local teams aren't deleted on a failed
+          // lookup, but explicitly mark it unconfirmed and reset the cursor so
+          // its local timestamp is never treated as server-confirmed and the
+          // next pull reconciles it from the account.
+          if (droppedEntry) {
+            const key = config.pendingKey(droppedEntry);
+            if (!stillPending.has(key) && after.rows[key]) {
+              after.rows[key] = { ...after.rows[key], unconfirmed: true };
+              after.cursor = null;
+              applied = true;
+            }
+          }
+          continue;
+        }
         if (droppedEntry && !droppedEntry.deleted) {
           const key = config.pendingKey(droppedEntry);
           if (!stillPending.has(key) && after.rows[key]) {
