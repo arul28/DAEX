@@ -22,6 +22,8 @@ import { emptyLinearRailData } from "../../../../shared/linearDisplayPreferences
 import { openExternalUrl } from "../../../lib/openExternal";
 import { getCtoCacheScope } from "./linearIssueBrowserData";
 import { LINEAR_SCOPE_PREFIX } from "./linearScope";
+import { registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
+import { setBounded } from "../../../../shared/boundedMap";
 
 /**
  * The Linear rail's workspace sections: Favorites, Cycles, Initiatives and
@@ -42,8 +44,14 @@ type RailEntry = {
   promise: Promise<void> | null;
 };
 
+const MAX_RAIL_CACHE_ENTRIES = 48;
 const railCache = new Map<string, RailEntry>();
 const listeners = new Set<() => void>();
+
+registerAccountOwnedCache("linear: rail sections cache", () => {
+  railCache.clear();
+  notify();
+});
 
 function notify(): void {
   for (const listener of listeners) listener();
@@ -67,16 +75,16 @@ function loadRail(key: string, pin: OpenProjectBinding, teamKey: string | null):
   const promise = Promise.resolve()
     .then(() => read({ teamKey }, pin))
     .then((data) => {
-      railCache.set(key, { data: data ?? emptyLinearRailData(), fetchedAt: Date.now(), promise: null });
+      setBounded(railCache, key, { data: data ?? emptyLinearRailData(), fetchedAt: Date.now(), promise: null }, MAX_RAIL_CACHE_ENTRIES);
     })
     .catch((error: unknown) => {
       // Keep what was shown; a failed read renders nothing new and no banner.
       console.warn("[linear] rail read failed", error);
       const entry = railCache.get(key);
-      railCache.set(key, { data: entry?.data ?? null, fetchedAt: Date.now(), promise: null });
+      setBounded(railCache, key, { data: entry?.data ?? null, fetchedAt: Date.now(), promise: null }, MAX_RAIL_CACHE_ENTRIES);
     })
     .finally(notify);
-  railCache.set(key, { data: current?.data ?? null, fetchedAt: current?.fetchedAt ?? 0, promise });
+  setBounded(railCache, key, { data: current?.data ?? null, fetchedAt: current?.fetchedAt ?? 0, promise }, MAX_RAIL_CACHE_ENTRIES);
 }
 
 /**

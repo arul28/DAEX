@@ -66,6 +66,7 @@ import type {
   TerminalSessionStatus,
 } from "../../../shared/types";
 import { requireChatPin } from "../chat/chatMachinePin";
+import { isAccountOwnedCopyKey, registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 
 type XtermTheme = NonNullable<ConstructorParameters<typeof Terminal>[0]>["theme"];
 type TerminalRendererMode = "webgl" | "dom";
@@ -120,6 +121,9 @@ type CachedRuntime = {
   lastDims: TerminalDims | null;
   lastPtyResizeDims: TerminalDims | null;
   ptyResizeInFlight: boolean;
+  /** Timestamp of last sent PTY resize for trailing drag throttle (SIGWINCH burst control). */
+  lastPtyResizeSentAt: number;
+  ptyResizeThrottleTimer: ReturnType<typeof setTimeout> | null;
   /** Resizes lost in a row, which sets how long the next retry waits. */
   ptyResizeFailedAttempts: number;
   inFlightPtyResizeDims: TerminalDims | null;
@@ -297,8 +301,11 @@ const MAX_PENDING_HYDRATION_BYTES = 2_000_000;
 const MAX_FRAME_WRITE_BYTES = 1_000_000;
 const MAX_PTY_INPUT_BATCH_BYTES = 16_384;
 const PTY_INPUT_BATCH_MS = 16;
+const PTY_RESIZE_MIN_INTERVAL_MS = 60;
 const PASTE_MODE_REFRESH_TIMEOUT_MS = 500;
 const EXITED_RUNTIME_KEEPALIVE_MS = 8_000;
+/** Cap on parked (`refs === 0`) live xterm runtimes so scrollback + DOM subtrees stay bounded. */
+const MAX_PARKED_LIVE_RUNTIMES = 12;
 const MIN_VALID_ROWS = 6;
 const MIN_HOST_WIDTH_PX = 120;
 const MIN_HOST_HEIGHT_PX = 48;
@@ -794,6 +801,17 @@ function flushQueuedPtyResize(runtime: CachedRuntime): void {
   const next = runtime.queuedPtyResizeDims;
   runtime.queuedPtyResizeDims = null;
   if (!next || sameDims(runtime.lastPtyResizeDims, next)) return;
+  const elapsed = Date.now() - runtime.lastPtyResizeSentAt;
+  if (runtime.lastPtyResizeDims != null && elapsed < PTY_RESIZE_MIN_INTERVAL_MS) {
+    runtime.queuedPtyResizeDims = next;
+    if (!runtime.ptyResizeThrottleTimer) {
+      runtime.ptyResizeThrottleTimer = setTimeout(() => {
+        runtime.ptyResizeThrottleTimer = null;
+        flushQueuedPtyResize(runtime);
+      }, PTY_RESIZE_MIN_INTERVAL_MS - elapsed);
+    }
+    return;
+  }
   sendPtyResize(runtime, next);
 }
 
@@ -894,6 +912,11 @@ function sendPtyResize(runtime: CachedRuntime, dims: TerminalDims): void {
   // A terminal with no known machine has no PTY to resize.
   const runtimePin = runtime.runtimePin;
   if (runtime.disposed || !runtimePin) return;
+  if (runtime.ptyResizeThrottleTimer) {
+    clearTimeout(runtime.ptyResizeThrottleTimer);
+    runtime.ptyResizeThrottleTimer = null;
+  }
+  runtime.lastPtyResizeSentAt = Date.now();
   runtime.ptyResizeInFlight = true;
   runtime.inFlightPtyResizeDims = dims;
   reportTerminalDimsMismatch(runtime, { reason: "pty-resize-send", sentResize: dims });
@@ -939,7 +962,7 @@ function sendPtyResize(runtime: CachedRuntime, dims: TerminalDims): void {
  */
 function requestPtyResize(runtime: CachedRuntime, dims: TerminalDims, force = false): void {
   if (runtime.disposed) return;
-  if (!force && sameDims(runtime.lastPtyResizeDims, dims) && !runtime.ptyResizeInFlight) return;
+  if (!force && sameDims(runtime.lastPtyResizeDims, dims) && !runtime.ptyResizeInFlight && !runtime.ptyResizeThrottleTimer) return;
   if (runtime.ptyResizeInFlight) {
     if (force || !sameDims(runtime.inFlightPtyResizeDims, dims)) {
       runtime.queuedPtyResizeDims = dims;
@@ -947,6 +970,21 @@ function requestPtyResize(runtime: CachedRuntime, dims: TerminalDims, force = fa
       runtime.queuedPtyResizeDims = null;
     }
     return;
+  }
+  // Immediate on first fit or explicit force; throttle rapid non-forced resize
+  // bursts (e.g. 60Hz splitter drags) to avoid SIGWINCH storms in full-screen TUIs.
+  if (!force && runtime.lastPtyResizeDims != null) {
+    const elapsed = Date.now() - runtime.lastPtyResizeSentAt;
+    if (elapsed < PTY_RESIZE_MIN_INTERVAL_MS) {
+      runtime.queuedPtyResizeDims = dims;
+      if (!runtime.ptyResizeThrottleTimer) {
+        runtime.ptyResizeThrottleTimer = setTimeout(() => {
+          runtime.ptyResizeThrottleTimer = null;
+          flushQueuedPtyResize(runtime);
+        }, PTY_RESIZE_MIN_INTERVAL_MS - elapsed);
+      }
+      return;
+    }
   }
   sendPtyResize(runtime, dims);
 }
@@ -1164,6 +1202,31 @@ function disposeStaleRuntimes(activeProjectKey: string | null, activeProjectRevi
     }
   }
 }
+
+function evictExcessParkedLiveRuntimes(keepRuntime?: CachedRuntime): void {
+  const parkedLive: CachedRuntime[] = [];
+  for (const candidate of runtimeCache.values()) {
+    if (candidate.disposed || candidate.refs > 0 || candidate.exitCode != null) continue;
+    parkedLive.push(candidate);
+  }
+  if (parkedLive.length <= MAX_PARKED_LIVE_RUNTIMES) return;
+  parkedLive.sort((a, b) => (a.parkedAtMs ?? 0) - (b.parkedAtMs ?? 0));
+  let toEvict = parkedLive.length - MAX_PARKED_LIVE_RUNTIMES;
+  for (const victim of parkedLive) {
+    if (toEvict <= 0) break;
+    if (victim === keepRuntime) continue;
+    teardownRuntime(victim);
+    toEvict -= 1;
+  }
+}
+
+registerAccountOwnedCache("terminals: remote cached runtimes", () => {
+  for (const runtime of [...runtimeCache.values()]) {
+    if (runtime.runtimePin && isAccountOwnedCopyKey(runtime.runtimePin.key)) {
+      teardownRuntime(runtime);
+    }
+  }
+});
 
 export function disposeTerminalRuntimesForProjectChange(
   activeProjectKey: string | null,
@@ -1761,6 +1824,10 @@ function teardownRuntime(runtime: CachedRuntime) {
   if (runtime.flushRafId != null) cancelAnimationFrame(runtime.flushRafId);
   if (runtime.visibleRefreshRafId != null) cancelAnimationFrame(runtime.visibleRefreshRafId);
   if (runtime.flushTimer) clearTimeout(runtime.flushTimer);
+  if (runtime.ptyResizeThrottleTimer) {
+    clearTimeout(runtime.ptyResizeThrottleTimer);
+    runtime.ptyResizeThrottleTimer = null;
+  }
   clearPtyInputFlushTimer(runtime);
   if (runtime.settleTimer1) clearTimeout(runtime.settleTimer1);
   if (runtime.settleTimer2) clearTimeout(runtime.settleTimer2);
@@ -3337,6 +3404,12 @@ function createRuntime(args: {
   const host = document.createElement("div");
   host.className = "h-full w-full m-0 p-0 border-0 overflow-hidden";
 
+  const isLocalWindowsHost = (
+    (!args.runtimePin || args.runtimePin.kind === "local")
+    && typeof navigator !== "undefined"
+    && /Windows/i.test(navigator.userAgent || navigator.platform || "")
+  );
+
   const term = new Terminal({
     allowProposedApi: true,
     convertEol: true,
@@ -3357,6 +3430,8 @@ function createRuntime(args: {
     // intended dim/comment palette.
     minimumContrastRatio: 1.1,
     macOptionClickForcesSelection: true,
+    // Enable ConPTY-aware reflow on Windows hosts so wrapped lines survive pane resizes.
+    ...(isLocalWindowsHost ? { windowsPty: { backend: "conpty" as const, buildNumber: 22621 } } : {}),
     theme: args.theme
   });
 
@@ -3399,6 +3474,8 @@ function createRuntime(args: {
     lastPtyResizeDims: null,
     ptyResizeFailedAttempts: 0,
     ptyResizeInFlight: false,
+    lastPtyResizeSentAt: 0,
+    ptyResizeThrottleTimer: null,
     inFlightPtyResizeDims: null,
     queuedPtyResizeDims: null,
     pendingForceResize: false,
@@ -4074,27 +4151,41 @@ export function TerminalView({
     window.visualViewport?.addEventListener("resize", onWindowResize);
 
     const setupDprListener = () => {
-      let cleanup: (() => void) | null = null;
-      const query = `(resolution: ${window.devicePixelRatio}dppx)`;
-      const media = window.matchMedia(query);
-      const onDprChange = () => {
-        if (cleanup) cleanup();
-        clearTextureAtlas(runtime);
-        requestAnimationFrame(() => schedule(true));
-      };
-
-      if (typeof media.addEventListener === "function") {
-        media.addEventListener("change", onDprChange);
-        cleanup = () => media.removeEventListener("change", onDprChange);
-      } else {
-        const legacy = media as MediaQueryList & {
-          addListener?: (listener: (event: MediaQueryListEvent) => void) => void;
-          removeListener?: (listener: (event: MediaQueryListEvent) => void) => void;
+      let currentCleanup: (() => void) | null = null;
+      let stopped = false;
+      const arm = () => {
+        if (stopped || runtime.disposed) return;
+        const query = `(resolution: ${window.devicePixelRatio}dppx)`;
+        const media = window.matchMedia(query);
+        const onDprChange = () => {
+          currentCleanup?.();
+          currentCleanup = null;
+          if (stopped || runtime.disposed) return;
+          clearTextureAtlas(runtime);
+          requestAnimationFrame(() => schedule(true));
+          // Re-arm for the new devicePixelRatio so dragging back to the
+          // original monitor clears the WebGL glyph atlas again.
+          arm();
         };
-        legacy.addListener?.(onDprChange);
-        cleanup = () => legacy.removeListener?.(onDprChange);
-      }
-      return cleanup;
+
+        if (typeof media.addEventListener === "function") {
+          media.addEventListener("change", onDprChange);
+          currentCleanup = () => media.removeEventListener("change", onDprChange);
+        } else {
+          const legacy = media as MediaQueryList & {
+            addListener?: (listener: (event: MediaQueryListEvent) => void) => void;
+            removeListener?: (listener: (event: MediaQueryListEvent) => void) => void;
+          };
+          legacy.addListener?.(onDprChange);
+          currentCleanup = () => legacy.removeListener?.(onDprChange);
+        }
+      };
+      arm();
+      return () => {
+        stopped = true;
+        currentCleanup?.();
+        currentCleanup = null;
+      };
     };
     const teardownDpr = setupDprListener();
 
@@ -4178,7 +4269,9 @@ export function TerminalView({
       if (runtime.refs === 0 && runtime.exitCode != null) {
         scheduleRuntimeDispose(runtime, EXITED_RUNTIME_KEEPALIVE_MS);
       } else if (runtime.refs === 0) {
+        runtime.parkedAtMs = Date.now();
         scheduleParkedWebglRelease(runtime);
+        evictExcessParkedLiveRuntimes(runtime);
       }
     };
   }, [imagePasteMode, runtimePinIdentity, runtimeProjectRevision, runtimeProjectRoot, ptyId, sessionId]);

@@ -46,7 +46,9 @@ export function LinearInboxList({
 
   useEffect(() => {
     void load();
-    const timer = window.setInterval(() => void load(), 60_000);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void load();
+    }, 60_000);
     return () => window.clearInterval(timer);
   }, [load]);
 

@@ -4,6 +4,7 @@ import { isAdeCloudComputer, useAdeCloudLaneComputers } from "./adeCloudLaneInde
 import { refreshCloudMachines } from "../components/remoteTargets/useCloudMachines";
 import { useOptionalWebWorkspace, useWebMachines } from "../webclient/workspace/WebWorkspaceContext";
 import type { WebMachineEntry } from "../webclient/workspace/webWorkspaceModel";
+import { registerAccountOwnedCache } from "./accountOwnedCaches";
 
 /**
  * The machines of the account that are the person's own computers: every
@@ -29,6 +30,11 @@ export function useOwnWebComputers(): WebMachineEntry[] {
       const key = machine.accountMachine?.machineKey?.trim();
       if (!key || checkedMachineKeys.has(key)) continue;
       checkedMachineKeys.add(key);
+      while (checkedMachineKeys.size > MAX_CHECKED_MACHINE_KEYS) {
+        const oldest = checkedMachineKeys.values().next().value;
+        if (!oldest) break;
+        checkedMachineKeys.delete(oldest);
+      }
       unseen = true;
     }
     if (unseen) refreshCloudMachines();
@@ -37,7 +43,12 @@ export function useOwnWebComputers(): WebMachineEntry[] {
 }
 
 /** Machine keys the account's cloud computers were read again for (`useOwnWebComputers`). */
+const MAX_CHECKED_MACHINE_KEYS = 256;
 const checkedMachineKeys = new Set<string>();
+
+registerAccountOwnedCache("cloud: checked own-computer machine keys", () => {
+  checkedMachineKeys.clear();
+});
 
 /**
  * Whether the person has a computer of their own on this client: always on

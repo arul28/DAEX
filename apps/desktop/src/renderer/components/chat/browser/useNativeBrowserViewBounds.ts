@@ -53,7 +53,14 @@ const UNDERLAY_MAX_AGE_MS = 20_000;
 /** At most one re-send of a placement main lost, per this many ms (`reassertIfHidden`). */
 const REASSERT_MIN_INTERVAL_MS = 1_500;
 const OVERLAY_MOTION_EVENTS = ["animationend", "animationstart", "transitioncancel", "transitionend", "transitionrun", "transitionstart"] as const;
-const OVERLAY_CANDIDATE_SELECTOR = [
+/**
+ * Explicit overlay/portal elements (Radix popovers, menus, dialogs, tooltips,
+ * and DAEX floating notices). Keeping this narrow avoids scanning hundreds of
+ * ordinary Tailwind `.absolute`/`.fixed`/`.sticky` layout nodes on every frame;
+ * custom non-ARIA overlays that actually cover the browser are caught in O(1)
+ * via `document.elementFromPoint` hit-testing on the surface rect.
+ */
+const EXPLICIT_OVERLAY_SELECTOR = [
   '[role="alertdialog"]',
   '[role="dialog"]',
   '[role="listbox"]',
@@ -67,6 +74,10 @@ const OVERLAY_CANDIDATE_SELECTOR = [
   "[data-radix-select-content]",
   "[data-side][data-align]",
   `[${FLOATS_OVER_BROWSER_ATTR}]`,
+].join(",");
+/** Fallback selector only for environments without `document.elementFromPoint`. */
+const FALLBACK_OVERLAY_CANDIDATE_SELECTOR = [
+  EXPLICIT_OVERLAY_SELECTOR,
   ".fixed",
   ".absolute",
   ".sticky",
@@ -206,10 +217,66 @@ function overlayCandidatePaintsOverSurface(
   return points.some(([x, y]) => overlayCandidateOwnsPoint(candidate.element, x, y));
 }
 
-function collectBrowserOverlayCandidates(surface: HTMLElement): OverlayCandidateWithRect[] {
+function collectHitTestedOverlayElements(
+  surface: HTMLElement,
+  surfaceRect: BrowserViewRect,
+  seen: Set<HTMLElement>,
+): void {
+  if (typeof document.elementFromPoint !== "function") return;
+  const insetX = Math.min(4, surfaceRect.width / 4);
+  const insetY = Math.min(4, surfaceRect.height / 4);
+  const xs = [
+    surfaceRect.left + insetX,
+    surfaceRect.left + surfaceRect.width / 2,
+    surfaceRect.right - insetX,
+  ];
+  const ys = [
+    surfaceRect.top + insetY,
+    surfaceRect.top + surfaceRect.height / 2,
+    surfaceRect.bottom - insetY,
+  ];
+  for (const y of ys) {
+    for (const x of xs) {
+      const hit = document.elementFromPoint(x, y);
+      if (!(hit instanceof HTMLElement)) continue;
+      if (hit === surface || surface.contains(hit) || hit.contains(surface)) continue;
+      // Walk up from the hit leaf to the nearest positioned or overlay root
+      // without crossing an ancestor of the browser surface.
+      let cursor: HTMLElement | null = hit;
+      let matched: HTMLElement | null = null;
+      while (cursor && cursor !== document.body && cursor !== document.documentElement) {
+        if (cursor === surface || cursor.contains(surface)) break;
+        if (seen.has(cursor)) {
+          matched = null;
+          break;
+        }
+        const position = window.getComputedStyle(cursor).position;
+        if (position === "fixed" || position === "absolute" || position === "sticky") {
+          matched = cursor;
+        }
+        cursor = cursor.parentElement;
+      }
+      if (matched) seen.add(matched);
+    }
+  }
+}
+
+function collectBrowserOverlayCandidates(
+  surface: HTMLElement,
+  surfaceRect: BrowserViewRect,
+): OverlayCandidateWithRect[] {
   const result: OverlayCandidateWithRect[] = [];
-  for (const element of document.body.querySelectorAll<HTMLElement>(OVERLAY_CANDIDATE_SELECTOR)) {
+  const canHitTest = typeof document.elementFromPoint === "function";
+  const selector = canHitTest ? EXPLICIT_OVERLAY_SELECTOR : FALLBACK_OVERLAY_CANDIDATE_SELECTOR;
+  const seen = new Set<HTMLElement>();
+  for (const element of document.body.querySelectorAll<HTMLElement>(selector)) {
     if (element === surface || surface.contains(element) || element.contains(surface)) continue;
+    seen.add(element);
+  }
+  if (canHitTest) {
+    collectHitTestedOverlayElements(surface, surfaceRect, seen);
+  }
+  for (const element of seen) {
     const candidate = readBrowserOverlayCandidate(element);
     if (candidate) result.push(candidate);
   }
@@ -220,14 +287,14 @@ function inspectBrowserSurfaceOverlays(surface: HTMLElement): {
   occluded: boolean;
   candidates: HTMLElement[];
 } {
-  if (!surface.isConnected || !document.body || isInParkedSurface(surface)) {
+  if (!surface.isConnected || !document.body || document.hidden || isInParkedSurface(surface)) {
     return { occluded: false, candidates: [] };
   }
   const surfaceRect = surface.getBoundingClientRect();
   if (surfaceRect.width < 4 || surfaceRect.height < 4) {
     return { occluded: false, candidates: [] };
   }
-  const withRects = collectBrowserOverlayCandidates(surface);
+  const withRects = collectBrowserOverlayCandidates(surface, surfaceRect);
   let occluded = false;
   for (const candidate of withRects) {
     if (overlayCandidatePaintsOverSurface(candidate, surfaceRect)) {
@@ -680,7 +747,10 @@ export function useNativeBrowserViewBounds({
 
   useEffect(() => {
     const element = surfaceRef.current;
-    if (!element || typeof MutationObserver === "undefined") return undefined;
+    if (!enabled || !element || typeof MutationObserver === "undefined") {
+      browserOverlayOccludedRef.current = false;
+      return undefined;
+    }
     let animationFrame: number | null = null;
     let hideAfterPaintFrame1: number | null = null;
     let hideAfterPaintFrame2: number | null = null;
@@ -746,9 +816,9 @@ export function useNativeBrowserViewBounds({
     };
     const checkForOverlay = () => {
       animationFrame = null;
-      // Do zero global DOM overlay work while this browser panel sits inside a
-      // parked (`content-visibility: hidden`) surface.
-      if (isInParkedSurface(element)) {
+      // Do zero global DOM overlay work while the window is hidden or this
+      // browser panel sits inside a parked (`content-visibility: hidden`) surface.
+      if (document.hidden || isInParkedSurface(element)) {
         clearParkedOverlayState();
         return;
       }
@@ -757,12 +827,64 @@ export function useNativeBrowserViewBounds({
       refreshObservedOverlays(candidates);
     };
     const scheduleCheck = () => {
-      if (isInParkedSurface(element)) {
+      if (document.hidden || isInParkedSurface(element)) {
         clearParkedOverlayState();
         return;
       }
       if (animationFrame != null) return;
       animationFrame = window.requestAnimationFrame(checkForOverlay);
+    };
+    const isIgnoredSubtreeNode = (node: Node | null): boolean => {
+      if (!node) return false;
+      if (node === element || element.contains(node)) return true;
+      const el = node instanceof Element ? node : node.parentElement;
+      return el != null && el.closest("[data-ade-surface-hidden]") != null;
+    };
+    const handleMutations = (records: MutationRecord[]) => {
+      if (document.hidden || isInParkedSurface(element)) {
+        clearParkedOverlayState();
+        return;
+      }
+      for (const record of records) {
+        if (!isIgnoredSubtreeNode(record.target)) {
+          scheduleCheck();
+          return;
+        }
+      }
+    };
+    const handleScroll = (event: Event) => {
+      if (document.hidden || isInParkedSurface(element)) {
+        clearParkedOverlayState();
+        return;
+      }
+      const target = event.target;
+      // Scrolling inside a sibling scroll container (e.g. streaming chat list
+      // or terminal) is clipped to that container's scrollport and cannot move
+      // an overlay over the browser unless an overlay is already active or
+      // the container is an ancestor of the browser surface.
+      if (
+        !browserOverlayOccludedRef.current
+        && observedOverlays.size === 0
+        && target instanceof Element
+        && target !== document.documentElement
+        && target !== document.body
+        && !target.contains(element)
+      ) {
+        return;
+      }
+      scheduleCheck();
+    };
+    const handleMotionEvent = (event: Event) => {
+      if (document.hidden || isInParkedSurface(element)) return;
+      if (event.target instanceof Node && isIgnoredSubtreeNode(event.target)) return;
+      scheduleCheck();
+    };
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        cancelFrame();
+        return;
+      }
+      scheduleCheck();
     };
     const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(scheduleCheck);
     const observedOverlays = new Set<HTMLElement>();
@@ -780,7 +902,7 @@ export function useNativeBrowserViewBounds({
         observedOverlays.add(overlay);
       }
     };
-    const observer = new MutationObserver(scheduleCheck);
+    const observer = new MutationObserver(handleMutations);
     observer.observe(document.body, {
       attributes: true,
       attributeFilter: ["aria-hidden", "aria-modal", "class", "data-state", "hidden", "role", "style"],
@@ -796,24 +918,26 @@ export function useNativeBrowserViewBounds({
     });
     scheduleCheck();
     window.addEventListener("resize", scheduleCheck);
-    window.addEventListener("scroll", scheduleCheck, true);
+    window.addEventListener("scroll", handleScroll, true);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     for (const eventName of OVERLAY_MOTION_EVENTS) {
-      document.addEventListener(eventName, scheduleCheck, true);
+      document.addEventListener(eventName, handleMotionEvent, true);
     }
     return () => {
       stopUnparkObserver();
       observer.disconnect();
       resizeObserver?.disconnect();
       window.removeEventListener("resize", scheduleCheck);
-      window.removeEventListener("scroll", scheduleCheck, true);
+      window.removeEventListener("scroll", handleScroll, true);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       for (const eventName of OVERLAY_MOTION_EVENTS) {
-        document.removeEventListener(eventName, scheduleCheck, true);
+        document.removeEventListener(eventName, handleMotionEvent, true);
       }
       cancelHideAfterPaint();
       cancelFrame();
       browserOverlayOccludedRef.current = false;
     };
-  }, [hideUnderlay, reportBounds, showUnderlay, surfaceRef]);
+  }, [enabled, hideUnderlay, reportBounds, showUnderlay, surfaceRef]);
 
   useLayoutEffect(() => {
     const element = surfaceRef.current;

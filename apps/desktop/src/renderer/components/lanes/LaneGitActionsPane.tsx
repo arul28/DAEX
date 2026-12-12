@@ -867,16 +867,24 @@ function LaneGitActionsPaneOnMachine({
   // Work's tools pane there is no page gate: the pane's own `active` decides.
   useGatedReadEffect(() => {
     if (!laneId) return;
+    const syncPin = pin;
+    const syncPinRef = { current: syncPin };
+    const syncPinKey = pin?.key ?? null;
+    void syncPinKey;
     setBranchReadNonce((value) => value + 1);
     Promise.all([refreshChanges(laneId), refreshGitMeta(laneId)]).catch((err) => {
       patchLaneGitActionRuntimeState(laneGitActionScopeKey, {
         notice: null,
-        error: formatLaneGitError(err, pin),
+        error: formatLaneGitError(err, syncPinRef.current),
       });
     });
     // `refreshChanges` and `refreshGitMeta` are rebuilt each render and read the lane they are given.
-  }, [laneGitActionScopeKey, laneId, listBranchRef, listScope, pin, projectStateKey], active, Boolean(laneId));
+    // `pin?.key` carries the pin's identity so rebuilt pin objects don't re-run reads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [laneGitActionScopeKey, laneId, listBranchRef, listScope, pin?.key, projectStateKey], active, Boolean(laneId));
 
+  const syncStatusPinRef = useRef(pin);
+  syncStatusPinRef.current = pin;
   useEffect(() => {
     if (!active || !laneId) return;
     let refreshTimer: number | null = null;
@@ -884,7 +892,7 @@ function LaneGitActionsPaneOnMachine({
     const refreshSyncStatus = () => {
       const epochAtStart = laneGitListEpoch();
       void window.ade.git
-        .getSyncStatus({ laneId: effectLaneId }, pin)
+        .getSyncStatus({ laneId: effectLaneId }, syncStatusPinRef.current)
         .then((nextStatus) => {
           // A git mutation or an account change since the read began: not cached.
           if (epochAtStart === laneGitListEpoch()) {
@@ -895,9 +903,7 @@ function LaneGitActionsPaneOnMachine({
           }
         })
         .catch(() => {
-          if (isViewingLane(effectLaneId)) {
-            setSyncStatus(null);
-          }
+          // Keep last-known sync status on transient error rather than wiping to null.
         });
     };
     const scheduleRefreshSyncStatus = (delayMs = 0) => {
@@ -924,7 +930,9 @@ function LaneGitActionsPaneOnMachine({
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [active, isViewingLane, laneId, pin, projectStateKey]);
+    // `pin?.key` carries the pin's identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, isViewingLane, laneId, pin?.key, projectStateKey]);
 
   const changedFileCount = useMemo(() => {
     const paths = new Set<string>();
@@ -1139,7 +1147,7 @@ function LaneGitActionsPaneOnMachine({
         notice: null,
         error: null,
       });
-      await refreshLanes();
+      await refreshLanes({ includeStatus: true, includeSnapshots: false });
       selectLane(created.id);
       navigate(`/lanes?laneId=${encodeURIComponent(created.id)}&focus=single`);
     } catch (err) {

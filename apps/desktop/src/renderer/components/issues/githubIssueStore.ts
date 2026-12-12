@@ -9,6 +9,8 @@ import { useActiveProjectRoot } from "../../state/appStore";
 import { useActiveRepositoryReader, useActiveRepositoryTab } from "../../state/repositoryScope";
 import { cacheScopePin } from "../../lib/tabBindingKey";
 import { repoRefForTab } from "../prs/state/prsReader";
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { setBounded } from "../../../shared/boundedMap";
 
 /**
  * GitHub issues, read the way the issue viewer needs them, inside GitHub's
@@ -292,9 +294,20 @@ export async function loadGitHubIssueComments(
 
 /* ── The project's repository ──────────────────────────────────────────── */
 
+const MAX_GITHUB_ISSUE_STORE_ENTRIES = 64;
 type RepoEntry = { repo: GitHubRepo | null; promise: Promise<GitHubRepo | null> | null; checked: boolean };
 const repos = new Map<string, RepoEntry>();
 const EMPTY_REPO: RepoEntry = { repo: null, promise: null, checked: false };
+
+registerAccountOwnedCache("issues: GitHub issue store caches", () => {
+  repos.clear();
+  summaries.clear();
+  lists.clear();
+  writeAccess.clear();
+  catalogs.clear();
+  createCatalogs.clear();
+  notify();
+});
 
 function loadProjectRepo(projectRoot: string, pin: GitHubIssuePin): Promise<GitHubRepo | null> {
   const current = repos.get(projectRoot);
@@ -304,16 +317,16 @@ function loadProjectRepo(projectRoot: string, pin: GitHubIssuePin): Promise<GitH
   if (!detect || pin === null) return Promise.resolve(null);
   const promise = detect(pin)
     .then((repo) => {
-      repos.set(projectRoot, { repo: repo ? { owner: repo.owner, name: repo.name } : null, promise: null, checked: true });
+      setBounded(repos, projectRoot, { repo: repo ? { owner: repo.owner, name: repo.name } : null, promise: null, checked: true }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
       notify();
       return repo ?? null;
     })
     .catch(() => {
-      repos.set(projectRoot, { repo: null, promise: null, checked: true });
+      setBounded(repos, projectRoot, { repo: null, promise: null, checked: true }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
       notify();
       return null;
     });
-  repos.set(projectRoot, { repo: null, promise, checked: false });
+  setBounded(repos, projectRoot, { repo: null, promise, checked: false }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
   return promise;
 }
 
@@ -386,7 +399,7 @@ export function refreshGitHubIssueSummary(repo: GitHubRepo, options: { force?: b
   const promise = read({ owner: repo.owner, name: repo.name }, options.pin)
     .then((summary) => {
       const next: SummaryEntry = { summary, checkedAt: Date.now(), promise: null };
-      summaries.set(key, next);
+      setBounded(summaries, key, next, MAX_GITHUB_ISSUE_STORE_ENTRIES);
       try {
         window.localStorage.setItem(`${SUMMARY_STORAGE_PREFIX}${key}`, JSON.stringify({ summary, checkedAt: next.checkedAt }));
       } catch {
@@ -399,7 +412,7 @@ export function refreshGitHubIssueSummary(repo: GitHubRepo, options: { force?: b
       summaries.set(key, { summary: current?.summary ?? null, checkedAt: Date.now(), promise: null });
     })
     .finally(notify);
-  summaries.set(key, { summary: current?.summary ?? null, checkedAt: current?.checkedAt ?? 0, promise });
+  setBounded(summaries, key, { summary: current?.summary ?? null, checkedAt: current?.checkedAt ?? 0, promise }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
   notify();
 }
 
@@ -461,7 +474,7 @@ export function loadGitHubIssueList(
         .map((row) => normalizeGitHubIssue(repo.owner, repo.name, row))
         .filter((issue): issue is GitHubIssueDetail => issue != null && !issue.isPullRequest);
       for (const issue of issues) primeGitHubIssue(projectRoot, issue, { partial: true });
-      lists.set(key, { issues, fetchedAt: Date.now(), status: "ready", error: null, promise: null });
+      setBounded(lists, key, { issues, fetchedAt: Date.now(), status: "ready", error: null, promise: null }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
     })
     .catch((error: unknown) => {
       lists.set(key, {
@@ -473,7 +486,7 @@ export function loadGitHubIssueList(
       });
     })
     .finally(notify);
-  lists.set(key, { ...(current ?? EMPTY_LIST), status: current?.issues.length ? current.status : "loading", promise });
+  setBounded(lists, key, { ...(current ?? EMPTY_LIST), status: current?.issues.length ? current.status : "loading", promise }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
   notify();
 }
 
@@ -582,13 +595,13 @@ export function refreshGitHubIssueWriteAccess(repo: GitHubRepo, options: { force
   if (!read || !options.pin) return;
   const promise = read({ owner: repo.owner, name: repo.name, force: options.force === true }, options.pin)
     .then((access) => {
-      writeAccess.set(key, { access, checkedAt: Date.now(), promise: null });
+      setBounded(writeAccess, key, { access, checkedAt: Date.now(), promise: null }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
     })
     .catch(() => {
       writeAccess.set(key, { access: current?.access ?? null, checkedAt: Date.now(), promise: null });
     })
     .finally(notify);
-  writeAccess.set(key, { access: current?.access ?? null, checkedAt: current?.checkedAt ?? 0, promise });
+  setBounded(writeAccess, key, { access: current?.access ?? null, checkedAt: current?.checkedAt ?? 0, promise }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
 }
 
 /**
@@ -653,7 +666,7 @@ export function loadGitHubRepoCatalog(repo: GitHubRepo, pin: GitHubIssuePin): vo
       });
     })
     .finally(notify);
-  catalogs.set(key, { catalog: current?.catalog ?? null, checkedAt: current?.checkedAt ?? 0, promise });
+  setBounded(catalogs, key, { catalog: current?.catalog ?? null, checkedAt: current?.checkedAt ?? 0, promise }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
   notify();
 }
 
@@ -797,10 +810,10 @@ export function useGitHubCreateCatalog(repo: GitHubRepo | null): CreateCatalogEn
       github.listIssueTypes?.({ owner, name }, readPin).catch(() => []) ?? Promise.resolve([]),
     ])
       .then(([templates, types]) => {
-        createCatalogs.set(key, { templates, types: types ?? [], promise: null, loaded: true });
+        setBounded(createCatalogs, key, { templates, types: types ?? [], promise: null, loaded: true }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
       })
       .finally(notify);
-    createCatalogs.set(key, { ...EMPTY_CREATE_CATALOG, promise });
+    setBounded(createCatalogs, key, { ...EMPTY_CREATE_CATALOG, promise }, MAX_GITHUB_ISSUE_STORE_ENTRIES);
     notify();
   }, [key, name, owner, pinKey]);
   return entry;

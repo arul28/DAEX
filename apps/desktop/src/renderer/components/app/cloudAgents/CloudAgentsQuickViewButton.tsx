@@ -14,6 +14,8 @@ import { AI_STATUS_CACHE_INVALIDATED_EVENT, type AiStatusCacheInvalidatedEventDe
 import { cn } from "../../ui/cn";
 import { CLOUD_PROVIDER_BRANDS, type CloudProviderBrand } from "./cloudAgentsModel";
 import { createBackoffPoller } from "../../../lib/backoffPoller";
+import { registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
+import { setBounded } from "../../../../shared/boundedMap";
 
 const CloudAgentsPanel = React.lazy(() => import("./CloudAgentsPanel").then((m) => ({ default: m.CloudAgentsPanel })));
 
@@ -42,7 +44,12 @@ type VisibilityCacheEntry = {
 };
 
 /** Keyed by provider and project binding. */
+const MAX_VISIBILITY_CACHE_ENTRIES = 48;
 const visibilityCache = new Map<string, VisibilityCacheEntry>();
+
+registerAccountOwnedCache("cloud-agents: provider visibility cache", () => {
+  visibilityCache.clear();
+});
 
 /**
  * The entry point only exists while the provider is connected. Reads the
@@ -65,7 +72,7 @@ function readVisibilityCached(
   const entry = existing && existing.reader === reader
     ? existing
     : { reader, value: false, checkedAtMs: 0, inFlight: null };
-  visibilityCache.set(key, entry);
+  setBounded(visibilityCache, key, entry, MAX_VISIBILITY_CACHE_ENTRIES);
   if (entry.inFlight) {
     if (!force) return entry.inFlight;
     // A forced read follows a change (a key saved, a project switched); the

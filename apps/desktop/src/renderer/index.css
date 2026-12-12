@@ -53,6 +53,7 @@ html.caret-resting .ade-rests-when-idle {
    matched against every element on every restyle, so do not use the variant
    on a large container. The accent resolves on the root; nothing below it
    overrides --color-accent. */
+::selection,
 .ade-app-selection::selection {
   background-color: color-mix(in oklab, var(--color-accent) 30%, transparent);
 }
@@ -2780,6 +2781,18 @@ button, [role="button"] {
   container-name: ade-tool-header;
 }
 
+/* Stepped opacity pulse on the 50ms work beat for live status indicators.
+   Use instead of Tailwind's smooth `animate-pulse` (which ticks at 240Hz). */
+.ade-stepped-pulse {
+  animation: ade-status-pulse 2s step-end infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ade-stepped-pulse {
+    animation: none;
+  }
+}
+
 /* Work tools picker: placeholder status lines held for at most 300ms while the
    tool reads settle. Stepped like the other idle animations here — a smooth
    sweep costs a compositor frame per display refresh for a shimmer nobody is
@@ -2810,7 +2823,7 @@ button, [role="button"] {
     color-mix(in srgb, var(--color-muted-fg) 22%, transparent),
     transparent
   );
-  animation: ade-tool-skeleton-sweep 1.4s linear infinite;
+  animation: ade-tool-skeleton-sweep 1.4s steps(6) infinite;
 }
 
 /* Work tools tiles. Every tool is one equal tile in a grid whose rows share
@@ -4960,11 +4973,11 @@ button, [role="button"] {
 }
 
 .ade-naming-pending {
-  animation: ade-title-land 1.1s ease-in-out infinite;
+  animation: ade-title-land 1.1s steps(12) infinite;
 }
 
 .ade-lane-naming-dots > span {
-  animation: ade-lane-naming-dot 1.2s ease-in-out infinite;
+  animation: ade-lane-naming-dot 1.2s steps(6) infinite;
   animation-fill-mode: both;
 }
 

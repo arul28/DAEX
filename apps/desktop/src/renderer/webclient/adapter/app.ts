@@ -31,6 +31,10 @@ export function createAppNamespace(infra: AdapterInfra): AdeNamespace<"app"> {
     async ping() {
       return "pong";
     },
+    dropAccountOwnedReads() {
+      // The hosted web adapter holds no desktop preload read caches; keep this
+      // a synchronous no-op so account-switch cache sweeps never hit the fallback proxy.
+    },
     async getInfo(): Promise<AppInfo> {
       return {
         appVersion: "web",
