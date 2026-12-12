@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CloudPhoneCallRequest, CloudPhoneStart, CloudPhoneState } from "../../../../../account-directory/src/cloud/contract";
 import type { CloudProvider } from "./cloudProvider";
 import { createCloudPhoneService, createLazyCloudPhoneApp } from "./cloudPhoneService";
-import type { CloudPhoneHeld } from "./cloudPhoneDriver";
+import { CloudPhoneError, type CloudPhoneHeld } from "./cloudPhoneDriver";
 import { createNomacDriver, isNomacJobStillRunning, pageManifestEntries } from "./cloudPhoneNomacDriver";
 import { createRevylDriver } from "./cloudPhoneRevylDriver";
 
@@ -1344,6 +1344,25 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
 
     await lazy.cleanup();
     expect(fs.existsSync(zipFile)).toBe(false);
+
+    // A call stopped while it packed (an Expo preview closed mid-pack) goes no further, and the archive it
+    // refused is still removed.
+    const tarFile = path.join(dir, "expo-go.tar.gz");
+    let wanted = true;
+    const stopped = createLazyCloudPhoneApp(path.join(dir, "ExpoGo.app"), {
+      stillWanted: () => {
+        if (!wanted) throw new CloudPhoneError("The cloud iPhone tunnel stopped. Run the command again.", "phone_stopped");
+      },
+      packAppImpl: async () => {
+        wanted = false;
+        fs.writeFileSync(tarFile, "tar-payload");
+        return { file: tarFile, size: 11, sha256: "def456" };
+      },
+    });
+    await expect(stopped.app.pack()).rejects.toMatchObject({ code: "phone_stopped" });
+    expect(fs.existsSync(tarFile)).toBe(true);
+    await stopped.cleanup();
+    expect(fs.existsSync(tarFile)).toBe(false);
   });
 
   it("cancels in-flight slot start on concurrent stop, rejects mismatched device on same slot, and respects allowAutoExtend", async () => {
