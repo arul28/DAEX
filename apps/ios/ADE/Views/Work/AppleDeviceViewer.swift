@@ -514,26 +514,7 @@ struct AppleDeviceViewer: View {
         }
         .padding(.vertical, 2)
       } else if let blocker = model.controlBlocker {
-        HStack(alignment: .top, spacing: 10) {
-          Image(systemName: "eye.fill")
-            .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(.white.opacity(0.75))
-            .frame(width: 22)
-            .padding(.top, 2)
-          VStack(alignment: .leading, spacing: 2) {
-            Text("Watching only")
-              .font(.subheadline.weight(.medium))
-              .foregroundStyle(.white.opacity(0.92))
-            Text(blocker)
-              .font(.caption)
-              .foregroundStyle(.white.opacity(0.65))
-              .fixedSize(horizontal: false, vertical: true)
-          }
-          Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        LiveStageWatchOnlyNotice(blocker: blocker)
       } else {
         LiveStageMenuRow(
           title: "Take over",

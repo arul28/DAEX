@@ -370,6 +370,15 @@ final class LiveStage: ObservableObject {
     session = next
   }
 
+  /// Refreshes the active session's `sourceContext` (e.g. when unfolding from
+  /// the compact cover screen to a wide display where `duoPane` now exists and
+  /// can dock the full-screen stream into the tools pane).
+  func updateSourceContext(forChatSessionId chatSessionId: String, context: LiveStageSourceContext) {
+    guard var current = session, current.chatSessionId == chatSessionId else { return }
+    current.sourceContext = context
+    session = current
+  }
+
   /// Switches the active `LiveStage` stream in place while keeping its pane
   /// anchor, `fromPane` placement, and opener close closure intact — zero
   /// flicker on iPad & foldable Duo when flipping sources (Local Simulator ↔
@@ -978,17 +987,27 @@ struct LiveStagePaneSlot: View {
       .onChange(of: bindingKey) { _, _ in
         openOrBind()
       }
-      .onReceive(LiveStage.shared.$session.map(\.?.id).removeDuplicates()) { activeId in
-        guard let active = LiveStage.shared.session, active.id == activeId else {
+      .onReceive(LiveStage.shared.$session) { incoming in
+        // `@Published` emits in `willSet`, so inspect `incoming` directly
+        // rather than re-reading `LiveStage.shared.session` (which still holds
+        // the outgoing session during an in-place source replacement).
+        guard let incoming else {
           ownedSessionId = nil
           return
         }
         // Only adopt sessions that belong to this chat & pane slot's stream family
         // (including in-place source switches for the same chat).
-        if active.id == ownedSessionId
-            || (active.chatSessionId == chatSessionId && active.fromPane) {
-          ownedSessionId = active.id
-          report()
+        if incoming.id == ownedSessionId
+            || (incoming.chatSessionId == chatSessionId && incoming.fromPane) {
+          let newId = incoming.id
+          if ownedSessionId != newId {
+            ownedSessionId = newId
+          }
+          // Defer anchor reporting to the next MainActor turn so `stage.session`
+          // has already committed `incoming` before `setAnchor` validates its id.
+          Task { @MainActor in
+            report(expectedSessionId: newId)
+          }
         }
       }
       .onDisappear {
@@ -1015,9 +1034,10 @@ struct LiveStagePaneSlot: View {
     report()
   }
 
-  private func report() {
-    guard let frame = geometry.frame,
-          let id = ownedSessionId,
+  private func report(expectedSessionId: UUID? = nil) {
+    guard let id = ownedSessionId,
+          expectedSessionId == nil || id == expectedSessionId,
+          let frame = geometry.frame,
           LiveStage.shared.session?.id == id else { return }
     LiveStage.shared.setAnchor(frame, slot: slot, session: id)
   }

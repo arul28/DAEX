@@ -16,7 +16,7 @@ enum WorkDrawerTargetResolution: Equatable {
   case cloudIphone
   /// A different remote machine is explicitly chosen, but it has no remote work copy lane
   /// registered yet; render an explicit waiting/setup state instead of local video.
-  case pendingRemote(machineName: String)
+  case pendingRemote(machineKey: String, machineName: String)
   /// The chat's own computer cannot host this tool (e.g. iOS Simulator on Windows/Linux) and
   /// no remote computer or Cloud iPhone is active yet; prompt source selection cleanly.
   case unsupportedLocal(machineName: String, hasAlternatives: Bool)
@@ -41,6 +41,7 @@ func workDrawerResolveTarget(
   remoteDevices: [WorkRemoteWorkDevice],
   liveStreams: [WorkNowLiveStreamItem] = [],
   overrideLaneId: String? = nil,
+  preferLocal: Bool = false,
   syncService: SyncService
 ) -> WorkDrawerTargetResolution {
   // 1. Explicit tapped stream target (e.g. tapping the Mac Studio Now Live pill).
@@ -79,7 +80,7 @@ func workDrawerResolveTarget(
            !remoteLane.isEmpty {
           return .lane(remoteLane, machineName: matched.name, isRemote: true)
         }
-        return .pendingRemote(machineName: matched.name)
+        return .pendingRemote(machineKey: matched.key, machineName: matched.name)
       }
       if let dev = remoteDevices.first(where: { $0.machineKey.lowercased() == lowered }),
          let remoteLane = syncService.registerRemoteWorkCopyLane(dev),
@@ -88,8 +89,15 @@ func workDrawerResolveTarget(
         return .lane(remoteLane, machineName: name.isEmpty ? machineKey : name, isRemote: true)
       }
       let fallbackName = label.trimmingCharacters(in: .whitespacesAndNewlines)
-      return .pendingRemote(machineName: fallbackName.isEmpty ? machineKey : fallbackName)
+      return .pendingRemote(machineKey: machineKey, machineName: fallbackName.isEmpty ? machineKey : fallbackName)
     }
+  }
+
+  // 2b. If the user explicitly selected the local chat machine in this viewing
+  // session (wire `"here"` clears `chosen`), honor it if compatible before
+  // falling back to automatic remote-stream routing.
+  if preferLocal, let chatOpt = options.first(where: \.isChat) {
+    return .lane(chatLaneId, machineName: chatOpt.name, isRemote: false)
   }
 
   // 3. Automatic resolution: prefer an actively streaming device for this chat & kind
@@ -166,17 +174,14 @@ struct WorkUnifiedToolsDrawer: View {
   let onRefreshArtifacts: @MainActor () async -> Void
   let onLoadArtifact: WorkArtifactLoader
   let remoteDevices: [WorkRemoteWorkDevice]
-  let livePillStore: WorkNowLivePillStore
+  @ObservedObject var livePillStore: WorkNowLivePillStore
   var gridContext: WorkToolsGridContext = WorkToolsGridContext()
   var isChatTurnRunning: Bool = false
-  /// Nil opens Desktop's full-pane Bento Tool Grid; non-nil opens directly into that tool.
-  let initialTab: WorkUnifiedToolTab?
   let onOpenLiveStage: (LiveStage.Seed, String) -> Void
   let onAskAgent: (String) -> Void
   var onOpenPr: (() -> Void)? = nil
   var onOpenChatInfo: (() -> Void)? = nil
 
-  @ObservedObject private var pillStoreObserver: WorkNowLivePillStore
   @Environment(\.dismiss) private var dismiss
   @State private var activeTab: WorkUnifiedToolTab?
 
@@ -216,11 +221,9 @@ struct WorkUnifiedToolsDrawer: View {
     self.onRefreshArtifacts = onRefreshArtifacts
     self.onLoadArtifact = onLoadArtifact
     self.remoteDevices = remoteDevices
-    self.livePillStore = livePillStore
-    _pillStoreObserver = ObservedObject(wrappedValue: livePillStore)
+    _livePillStore = ObservedObject(wrappedValue: livePillStore)
     self.gridContext = gridContext
     self.isChatTurnRunning = isChatTurnRunning
-    self.initialTab = initialTab
     _activeTab = State(initialValue: initialTab)
     self.onOpenLiveStage = onOpenLiveStage
     self.onAskAgent = onAskAgent
@@ -246,7 +249,7 @@ struct WorkUnifiedToolsDrawer: View {
             laneId: laneId,
             sessionId: sessionId,
             lanes: lanes,
-            snapshot: pillStoreObserver.snapshot,
+            snapshot: livePillStore.snapshot,
             machineName: machineName,
             context: gridContext,
             remoteDevices: remoteDevices,
@@ -324,7 +327,7 @@ struct WorkUnifiedToolsDrawer: View {
         laneId: laneId,
         sessionId: sessionId,
         remoteDevices: remoteDevices,
-        liveStreams: pillStoreObserver.snapshot.streams,
+        liveStreams: livePillStore.snapshot.streams,
         isChatTurnRunning: isChatTurnRunning,
         onOpenLiveStage: { seed, targetLane in
           dismiss()
@@ -340,8 +343,7 @@ struct WorkUnifiedToolsDrawer: View {
         laneId: laneId,
         sessionId: sessionId,
         remoteDevices: remoteDevices,
-        liveStreams: pillStoreObserver.snapshot.streams,
-        isChatTurnRunning: isChatTurnRunning,
+        liveStreams: livePillStore.snapshot.streams,
         onOpenLiveStage: { seed, targetLane in
           dismiss()
           onOpenLiveStage(seed, targetLane)
@@ -356,8 +358,7 @@ struct WorkUnifiedToolsDrawer: View {
         laneId: laneId,
         sessionId: sessionId,
         remoteDevices: remoteDevices,
-        liveStreams: pillStoreObserver.snapshot.streams,
-        isChatTurnRunning: isChatTurnRunning,
+        liveStreams: livePillStore.snapshot.streams,
         onOpenLiveStage: { seed, targetLane in
           dismiss()
           onOpenLiveStage(seed, targetLane)
@@ -374,8 +375,7 @@ struct WorkUnifiedToolsDrawer: View {
         laneId: laneId,
         sessionId: sessionId,
         remoteDevices: remoteDevices,
-        liveStreams: pillStoreObserver.snapshot.streams,
-        isChatTurnRunning: isChatTurnRunning,
+        liveStreams: livePillStore.snapshot.streams,
         onOpenLiveStage: { seed, targetLane in
           dismiss()
           onOpenLiveStage(seed, targetLane)
@@ -431,6 +431,7 @@ struct WorkIosDeviceToolTabView: View {
       sessionId: sessionId,
       remoteDevices: remoteDevices,
       liveStreams: liveStreams,
+      preferLocal: sourcesStore.isExplicitLocal(for: .ios, sessionId: sessionId),
       syncService: syncService
     )
   }
@@ -442,7 +443,7 @@ struct WorkIosDeviceToolTabView: View {
     switch targetResolution {
     case .cloudIphone: return "\(sessionId)|cloud"
     case .lane(let targetLane, _, _): return "\(sessionId)|sim|\(targetLane)"
-    case .pendingRemote(let name): return "\(sessionId)|pending|\(name)"
+    case .pendingRemote(_, let name): return "\(sessionId)|pending|\(name)"
     case .unsupportedLocal(let name, _): return "\(sessionId)|unsupported|\(name)"
     }
   }
@@ -484,7 +485,7 @@ struct WorkIosDeviceToolTabView: View {
       return cloudIphoneDeviceName(cloudStatus?.phone?.device)
     case .lane(let targetLane, _, _):
       return appleDeviceRunningName(appleStatus) ?? hintMatchesTarget(targetLane)
-    case .pendingRemote(let name):
+    case .pendingRemote(_, let name):
       return name
     case .unsupportedLocal(let name, _):
       return name.isEmpty ? nil : name
@@ -509,6 +510,7 @@ struct WorkIosDeviceToolTabView: View {
         agentActivity: resolvedAgentActivity,
         deviceLabel: resolvedDeviceLabel,
         remoteDevices: remoteDevices,
+        resolvedTarget: targetResolution,
         accentColor: WorkUnifiedToolTab.ios.accentColor,
         showExpand: canExpandToLiveStage,
         onExpand: {
@@ -565,7 +567,7 @@ struct WorkIosDeviceToolTabView: View {
     switch targetResolution {
     case .cloudIphone:
       cloudIphoneStage
-    case .pendingRemote(let machineName):
+    case .pendingRemote(_, let machineName):
       WorkToolStateView(
         tab: .ios,
         title: "Ready on \(machineName)",
@@ -756,7 +758,6 @@ struct WorkAndroidDeviceToolTabView: View {
   let sessionId: String
   let remoteDevices: [WorkRemoteWorkDevice]
   var liveStreams: [WorkNowLiveStreamItem] = []
-  var isChatTurnRunning: Bool = false
   let onOpenLiveStage: (LiveStage.Seed, String) -> Void
   let onAskAgent: (String) -> Void
 
@@ -780,6 +781,7 @@ struct WorkAndroidDeviceToolTabView: View {
       sessionId: sessionId,
       remoteDevices: remoteDevices,
       liveStreams: liveStreams,
+      preferLocal: sourcesStore.isExplicitLocal(for: .android, sessionId: sessionId),
       syncService: syncService
     )
   }
@@ -806,7 +808,7 @@ struct WorkAndroidDeviceToolTabView: View {
     guard scenePhase == .active else { return "inactive" }
     switch targetResolution {
     case .lane(let targetLane, _, _): return "\(sessionId)|android|\(targetLane)"
-    case .pendingRemote(let name): return "\(sessionId)|pending|\(name)"
+    case .pendingRemote(_, let name): return "\(sessionId)|pending|\(name)"
     case .unsupportedLocal(let name, _): return "\(sessionId)|unsupported|\(name)"
     case .cloudIphone: return "\(sessionId)|none"
     }
@@ -826,7 +828,7 @@ struct WorkAndroidDeviceToolTabView: View {
         case .lane(let targetLane, _, _):
           return androidStatus.map { androidDeviceDisplayName($0) }
             ?? (hintMatchesTarget(targetLane) ? liveStreamHint?.title : nil)
-        case .pendingRemote(let name), .unsupportedLocal(let name, _):
+        case .pendingRemote(_, let name), .unsupportedLocal(let name, _):
           return name
         case .cloudIphone:
           return nil
@@ -840,6 +842,7 @@ struct WorkAndroidDeviceToolTabView: View {
         agentActivity: resolvedAgentActivity,
         deviceLabel: label,
         remoteDevices: remoteDevices,
+        resolvedTarget: targetResolution,
         accentColor: WorkUnifiedToolTab.android.accentColor,
         showExpand: expandLane != nil,
         onExpand: {
@@ -852,7 +855,7 @@ struct WorkAndroidDeviceToolTabView: View {
       )
 
       switch targetResolution {
-      case .pendingRemote(let machineName):
+      case .pendingRemote(_, let machineName):
         WorkToolStateView(
           tab: .android,
           title: "Ready on \(machineName)",
@@ -954,7 +957,6 @@ struct WorkDesktopDeviceToolTabView: View {
   let sessionId: String
   let remoteDevices: [WorkRemoteWorkDevice]
   var liveStreams: [WorkNowLiveStreamItem] = []
-  var isChatTurnRunning: Bool = false
   let onOpenLiveStage: (LiveStage.Seed, String) -> Void
   let onAskAgent: (String) -> Void
 
@@ -974,6 +976,7 @@ struct WorkDesktopDeviceToolTabView: View {
       sessionId: sessionId,
       remoteDevices: remoteDevices,
       liveStreams: liveStreams,
+      preferLocal: sourcesStore.isExplicitLocal(for: .screen, sessionId: sessionId),
       syncService: syncService
     )
   }
@@ -1006,7 +1009,7 @@ struct WorkDesktopDeviceToolTabView: View {
       }()
       let label: String = {
         switch targetResolution {
-        case .lane(_, let name, _), .pendingRemote(let name), .unsupportedLocal(let name, _):
+        case .lane(_, let name, _), .pendingRemote(_, let name), .unsupportedLocal(let name, _):
           return name
         case .cloudIphone:
           return ""
@@ -1020,6 +1023,7 @@ struct WorkDesktopDeviceToolTabView: View {
         agentActivity: resolvedAgentActivity,
         deviceLabel: label,
         remoteDevices: remoteDevices,
+        resolvedTarget: targetResolution,
         accentColor: WorkUnifiedToolTab.desktop.haloColor(platformLabel: platformLabel),
         showExpand: expandLane != nil && hintMatchesTarget(expandLane ?? ""),
         onExpand: {
@@ -1032,7 +1036,7 @@ struct WorkDesktopDeviceToolTabView: View {
       )
 
       switch targetResolution {
-      case .pendingRemote(let machineName):
+      case .pendingRemote(_, let machineName):
         WorkToolStateView(
           tab: .desktop,
           title: "Ready on \(machineName)",
@@ -1102,7 +1106,6 @@ struct WorkAppControlDeviceToolTabView: View {
   let sessionId: String
   let remoteDevices: [WorkRemoteWorkDevice]
   var liveStreams: [WorkNowLiveStreamItem] = []
-  var isChatTurnRunning: Bool = false
   let onOpenLiveStage: (LiveStage.Seed, String) -> Void
   let onAskAgent: (String) -> Void
 
@@ -1122,6 +1125,7 @@ struct WorkAppControlDeviceToolTabView: View {
       sessionId: sessionId,
       remoteDevices: remoteDevices,
       liveStreams: liveStreams,
+      preferLocal: sourcesStore.isExplicitLocal(for: .app, sessionId: sessionId),
       syncService: syncService
     )
   }
@@ -1142,7 +1146,7 @@ struct WorkAppControlDeviceToolTabView: View {
       }()
       let label: String = {
         switch targetResolution {
-        case .lane(_, let name, _), .pendingRemote(let name), .unsupportedLocal(let name, _):
+        case .lane(_, let name, _), .pendingRemote(_, let name), .unsupportedLocal(let name, _):
           return name
         case .cloudIphone:
           return ""
@@ -1156,6 +1160,7 @@ struct WorkAppControlDeviceToolTabView: View {
         agentActivity: nil,
         deviceLabel: label,
         remoteDevices: remoteDevices,
+        resolvedTarget: targetResolution,
         accentColor: WorkUnifiedToolTab.appControl.accentColor,
         showExpand: expandLane != nil,
         onExpand: {
@@ -1168,7 +1173,7 @@ struct WorkAppControlDeviceToolTabView: View {
       )
 
       switch targetResolution {
-      case .pendingRemote(let machineName):
+      case .pendingRemote(_, let machineName):
         WorkToolStateView(
           tab: .appControl,
           title: "Ready on \(machineName)",
@@ -1269,6 +1274,7 @@ struct WorkDuoResolvedDeviceHost: View {
   let remoteDevices: [WorkRemoteWorkDevice]
   @ObservedObject var livePillStore: WorkNowLivePillStore
   let overrideLaneId: String?
+  var onClearOverride: (() -> Void)? = nil
   let onAskAgent: (String) -> Void
   let onResolvedLane: (String, Bool) -> AnyView
   let onResolvedCloudIphone: () -> AnyView
@@ -1292,6 +1298,7 @@ struct WorkDuoResolvedDeviceHost: View {
       remoteDevices: remoteDevices,
       liveStreams: livePillStore.snapshot.streams,
       overrideLaneId: overrideLaneId,
+      preferLocal: sourcesStore.isExplicitLocal(for: kind, sessionId: sessionId),
       syncService: syncService
     )
   }
@@ -1303,7 +1310,7 @@ struct WorkDuoResolvedDeviceHost: View {
         onResolvedLane(targetLane, isRemote)
       case .cloudIphone:
         onResolvedCloudIphone()
-      case .pendingRemote(let machineName):
+      case .pendingRemote(_, let machineName):
         setupPane(
           title: "Ready on \(machineName)",
           subtitle: "No \(kind.noun) is running on \(machineName) for this chat yet. Ask the agent to start one and it will stream live here.",
@@ -1349,7 +1356,9 @@ struct WorkDuoResolvedDeviceHost: View {
           sessionId: sessionId,
           laneId: chatLaneId,
           remoteDevices: remoteDevices,
+          resolvedTarget: resolution,
           accentColor: tab.accentColor,
+          onSwitchSource: { _ in onClearOverride?() },
           onAskAgent: onAskAgent
         )
         .padding(.horizontal, 14)

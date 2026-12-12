@@ -77,13 +77,14 @@ enum DuoToolTab: String, CaseIterable, Identifiable, Hashable {
   }
 
   /// Shown on the live stage (`LiveStage`) rather than drawn by the pane.
-  /// The lane's screen and App Control are only while the host streams them;
-  /// otherwise the pane shows their sheet, with its header.
-  func isLiveStage(seed: DuoToolSeed) -> Bool {
+  /// The lane's screen and App Control are live when the host streams them or
+  /// when explicitly targeting a remote host stream; otherwise the pane shows
+  /// their sheet, with its header.
+  func isLiveStage(seed: DuoToolSeed, isRemoteTarget: Bool = false) -> Bool {
     switch self {
     case .simulator, .cloudIphone, .android: return true
-    case .macDesktop: return seed.macDesktopStream
-    case .appControl: return seed.appControlStream
+    case .macDesktop: return isRemoteTarget || seed.macDesktopStream
+    case .appControl: return isRemoteTarget || seed.appControlStream
     default: return false
     }
   }
@@ -127,15 +128,18 @@ struct DuoToolSeed: Equatable {
 @MainActor
 final class DuoWorkPaneModel: ObservableObject {
   @Published private(set) var isOpen = false
-  /// True when the pane is showing Desktop's full-pane Bento Card Grid home.
-  @Published private(set) var showsGrid = false
   @Published private(set) var tab: DuoToolTab?
   /// Optional explicit target lane (e.g. a remote Mac Studio simulator opened
   /// from the Now Live pill or docked from Full Screen). Nil uses unified target
   /// resolution (`workDrawerResolveTarget`).
   @Published private(set) var targetLaneId: String?
-  /// The lane tools the chat's chips can show, published by the chat's own poll.
-  @Published private(set) var toolTabs: [DuoToolTab] = []
+  /// True only when `targetLaneId` explicitly targets a remote machine lane
+  /// (distinct from an explicit local lane override).
+  @Published private(set) var targetIsRemote = false
+  #if DEBUG
+  /// Preview-only count signaling when fixture tool chips finished seeding.
+  @Published private(set) var previewToolChipCount: Int = 0
+  #endif
   @Published private(set) var seed = DuoToolSeed()
   /// Where the pane grows from: the corner nearest the pill or button that
   /// opened it, so it reads as coming out of what was tapped.
@@ -149,16 +153,19 @@ final class DuoWorkPaneModel: ObservableObject {
   /// frame where list, chat and pane all claim their full widths.
   var willChangeOpen: ((Bool) -> Void)?
 
+  /// True when the pane is open on Desktop's full-pane Bento Card Grid home.
+  var showsGrid: Bool { isOpen && tab == nil }
+
   /// Opens the pane directly onto Desktop's full-pane Bento Card Grid (always
   /// reachable from Tools, even when one or more tools/streams are running).
   func openGrid(origin: UnitPoint = .topTrailing) {
-    if showsLiveStage {
+    if showsLiveStage || LiveStage.shared.session?.fromPane == true {
       LiveStage.shared.end()
     }
     if !isOpen, self.origin != origin { self.origin = origin }
     if tab != nil { tab = nil }
     if targetLaneId != nil { targetLaneId = nil }
-    if !showsGrid { showsGrid = true }
+    if targetIsRemote { targetIsRemote = false }
     if !isOpen {
       willChangeOpen?(true)
       isOpen = true
@@ -168,16 +175,14 @@ final class DuoWorkPaneModel: ObservableObject {
   /// Returns from the currently open tool to the Bento Card Grid without closing
   /// the pane or disturbing the chat's scroll position.
   func backToGrid() {
-    if showsLiveStage {
-      LiveStage.shared.end()
-    }
-    if tab != nil { tab = nil }
+    openGrid(origin: origin)
+  }
+
+  /// Clears any pinned target lane override after the user explicitly switches
+  /// device sources so Source switches and folds honor the newly picked host.
+  func clearTargetLaneOverride() {
     if targetLaneId != nil { targetLaneId = nil }
-    if !showsGrid { showsGrid = true }
-    if !isOpen {
-      willChangeOpen?(true)
-      isOpen = true
-    }
+    if targetIsRemote { targetIsRemote = false }
   }
 
   /// Opens a tool or page directly. The pane appears if it was closed, and
@@ -186,13 +191,14 @@ final class DuoWorkPaneModel: ObservableObject {
     _ tab: DuoToolTab,
     seed: DuoToolSeed? = nil,
     targetLaneId: String? = nil,
+    targetIsRemote: Bool = false,
     origin: UnitPoint = .topTrailing
   ) {
     let next = seed ?? (tab.isTool ? chipSeed : DuoToolSeed())
     if self.seed != next { self.seed = next }
     if !isOpen, self.origin != origin { self.origin = origin }
-    if showsGrid { showsGrid = false }
     if self.targetLaneId != targetLaneId { self.targetLaneId = targetLaneId }
+    if self.targetIsRemote != targetIsRemote { self.targetIsRemote = targetIsRemote }
     if self.tab != tab { self.tab = tab }
     if !isOpen {
       willChangeOpen?(true)
@@ -202,9 +208,12 @@ final class DuoWorkPaneModel: ObservableObject {
 
   /// Opens the tool a lane tool chip stands for, seeded from the chip's poll
   /// (including remote devices like Mac Studio on a Windows chat).
+  /// Passes an explicit `targetLaneId` for both local and remote chips so a
+  /// persisted remote/Cloud preference never hijacks an explicit pill tap.
   func open(
     chip: WorkToolChip,
     tools: WorkLaneToolsModel,
+    localLaneId: String,
     macDesktopStream: Bool,
     origin: UnitPoint = .topTrailing
   ) {
@@ -221,6 +230,7 @@ final class DuoWorkPaneModel: ObservableObject {
           androidStatus: read?.android
         ),
         targetLaneId: remote.laneId,
+        targetIsRemote: true,
         origin: origin
       )
       return
@@ -232,7 +242,7 @@ final class DuoWorkPaneModel: ObservableObject {
       appControlStream: tools.appControlStream,
       macDesktopStream: macDesktopStream,
       androidStatus: tools.androidStatus
-    ), targetLaneId: nil, origin: origin)
+    ), targetLaneId: localLaneId.isEmpty ? nil : localLaneId, targetIsRemote: false, origin: origin)
   }
 
   /// True while the pane shows the Tools grid or one of the lane tools.
@@ -240,7 +250,11 @@ final class DuoWorkPaneModel: ObservableObject {
 
   /// True while the pane holds a live stream on the stage, which draws its
   /// own controls over the pane's whole height.
-  var showsLiveStage: Bool { isOpen && !showsGrid && tab?.isLiveStage(seed: seed) == true }
+  var showsLiveStage: Bool {
+    guard isOpen, let tab else { return false }
+    if tab.isLiveStage(seed: seed, isRemoteTarget: targetIsRemote) { return true }
+    return LiveStage.shared.session?.fromPane == true
+  }
 
   /// A button or pill for one surface: opens it, or puts it away when it is
   /// already up.
@@ -253,27 +267,28 @@ final class DuoWorkPaneModel: ObservableObject {
   }
 
   func close() {
-    if showsLiveStage {
+    if showsLiveStage || LiveStage.shared.session?.fromPane == true {
       LiveStage.shared.end()
     }
     if isOpen {
       willChangeOpen?(false)
       isOpen = false
     }
-    if showsGrid { showsGrid = false }
     if tab != nil { tab = nil }
     if targetLaneId != nil { targetLaneId = nil }
+    if targetIsRemote { targetIsRemote = false }
     if seed != DuoToolSeed() { seed = DuoToolSeed() }
   }
 
-  /// The chat reports what its chips currently offer, and the state they were
-  /// drawn from. Chip badges do not live here — only the tab identities, so a
-  /// 10 s poll that changes nothing about availability cannot re-render the
-  /// pane.
-  func setToolTabs(_ tabs: [DuoToolTab], seed: DuoToolSeed) {
+  /// Captures the latest polled seed from the chat's tool chips without
+  /// publishing an unused tab array on every 10s poll.
+  func setToolSeed(_ seed: DuoToolSeed, chipCount: Int) {
     chipSeed = seed
-    guard toolTabs != tabs else { return }
-    toolTabs = tabs
+    #if DEBUG
+    if previewToolChipCount != chipCount {
+      previewToolChipCount = chipCount
+    }
+    #endif
   }
 }
 
@@ -589,8 +604,8 @@ struct DuoToolsPane<GridContent: View, Content: View>: View {
   private func sideHeader(tab: DuoToolTab?, showingGrid: Bool, actions: DuoPaneHeaderActions?) -> some View {
     VStack(spacing: 0) {
       HStack(spacing: 10) {
-        if !showingGrid, let tab, let unified = WorkUnifiedToolTab(duoToolTab: tab) {
-          WorkToolBrandMarkView(tab: unified, size: 19, colored: true)
+        if !showingGrid, let tab {
+          WorkToolBrandMarkView(tab: WorkUnifiedToolTab(duoToolTab: tab), size: 19, colored: true)
         }
         DuoPaneHeaderRow(
           title: showingGrid ? "Tools" : tab?.title,

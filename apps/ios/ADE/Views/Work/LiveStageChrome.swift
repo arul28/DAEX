@@ -17,16 +17,6 @@ enum LiveStageFit {
     let height = width / aspect
     return CGRect(x: (box.width - width) / 2, y: (box.height - height) / 2, width: width, height: height)
   }
-
-  /// The pane width that holds the picture at `height`, `gap` all round.
-  static func paneWidth(aspect: CGFloat, height: CGFloat, gap: CGFloat) -> CGFloat {
-    ((height - gap * 2) * aspect + gap * 2).rounded(.up)
-  }
-
-  /// The pane height that holds the picture at `width`, `gap` all round.
-  static func paneHeight(aspect: CGFloat, width: CGFloat, gap: CGFloat) -> CGFloat {
-    ((width - gap * 2) / aspect + gap * 2).rounded(.up)
-  }
 }
 
 // MARK: - A screen viewer's frame
@@ -552,6 +542,36 @@ struct LiveStageMenuTileLabel: View {
     .frame(height: 54)
     .background(isOn ? Color.white.opacity(0.9) : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+  }
+}
+
+/// Shared high-contrast informational card shown inside device stream controls
+/// when control is unavailable (e.g., watching another lane's simulator/emulator)
+/// instead of a dim, unreadable disabled action row.
+struct LiveStageWatchOnlyNotice: View {
+  let blocker: String
+
+  var body: some View {
+    HStack(alignment: .top, spacing: 10) {
+      Image(systemName: "eye.fill")
+        .font(.system(size: 13, weight: .semibold))
+        .foregroundStyle(.white.opacity(0.62))
+        .frame(width: 22)
+        .padding(.top, 2)
+      VStack(alignment: .leading, spacing: 2) {
+        Text("Watching only")
+          .font(.subheadline.weight(.medium))
+          .foregroundStyle(.white.opacity(0.82))
+        Text(blocker)
+          .font(.caption)
+          .foregroundStyle(.white.opacity(0.62))
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      Spacer(minLength: 0)
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 8)
+    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
   }
 }
 

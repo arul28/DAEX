@@ -76,7 +76,6 @@ final class AndroidDeviceViewerModel: ObservableObject {
   }
 
   var health: AppleStreamHealth { stream.health }
-  var speed: AppleViewerSpeed { stream.speed }
   var speedStore: AppleStreamSpeedStore { stream.speedStore }
   /// The decoded picture's pixel size, published only when it changes.
   var contentPixelSize: CGSize { stream.contentPixelSize }

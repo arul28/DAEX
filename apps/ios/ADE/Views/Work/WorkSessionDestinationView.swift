@@ -519,6 +519,10 @@ struct WorkSessionDestinationView: View {
   /// Request presenting the unified Work Tools Drawer sheet on iPhone
   /// (`initialTab == nil` lands on Desktop's 2-column Bento Tool Grid).
   @State var unifiedToolsDrawerRequest: WorkUnifiedToolsDrawerRequest? = nil
+  /// Deferred destination queued when picking Pull Request or Chat Info from
+  /// the iPhone Tools drawer, opened in `.sheet`'s `onDismiss` so SwiftUI
+  /// never drops the sibling sheet while Tools is still dismissing.
+  @State private var pendingToolsDrawerDestination: WorkUnifiedToolTab? = nil
   @State var localEchoMessages: [WorkLocalEchoMessage] = []
   /// Picks held while a turn ran (`heldModelPick`).
   @ObservedObject var heldPicks = WorkHeldModelPickStore.shared
@@ -1239,11 +1243,7 @@ struct WorkSessionDestinationView: View {
     case .macDesktop:
       duoResolvedDevicePane(kind: .screen, tab: .desktop, seed: seed, overrideLaneId: targetLaneId)
     case .appControl:
-      if seed.appControlStream || syncService.supportsAppControlStream {
-        duoLiveStageSlot(.appControl(seed.appControl), targetLaneId: targetLaneId ?? duoToolLaneId)
-      } else {
-        duoLaneToolSheet(.appControl)
-      }
+      duoResolvedDevicePane(kind: .app, tab: .appControl, seed: seed, overrideLaneId: targetLaneId)
     case .browser:
       duoLaneToolSheet(.browser)
     case .pr:
@@ -1275,6 +1275,9 @@ struct WorkSessionDestinationView: View {
       remoteDevices: workRemoteWorkDevices(composerChatSummary?.remoteWork),
       livePillStore: livePillStore,
       overrideLaneId: overrideLaneId,
+      onClearOverride: { [weak pane = duoPane] in
+        pane?.clearTargetLaneOverride()
+      },
       onAskAgent: { message in
         Task { _ = await sendMessage(message) }
       },
@@ -1297,6 +1300,8 @@ struct WorkSessionDestinationView: View {
           Group {
             if kind == .screen, !isRemote, !seed.macDesktopStream, !syncService.supportsMacDesktopStream(laneId: resolvedLane) {
               WorkToolsSheet(laneId: resolvedLane, tool: .macDesktop, embedded: true)
+            } else if kind == .app, !isRemote, !seed.appControlStream, !syncService.supportsAppControlStream {
+              WorkToolsSheet(laneId: resolvedLane, tool: .appControl, embedded: true)
             } else {
               duoLiveStageSlot(resolvedSeed, targetLaneId: resolvedLane)
             }
@@ -1326,6 +1331,11 @@ struct WorkSessionDestinationView: View {
       onAskAgent: { message in
         Task { _ = await sendMessage(message) }
       },
+      onSwitchSource: { [weak pane = duoPane] _, _ in
+        // Clear any pinned remote/local override after an explicit Source
+        // switch so folds and pane re-resolves honor the user's new pick.
+        pane?.clearTargetLaneOverride()
+      },
       onRequestDock: duoPane == nil ? nil : { [weak pane = duoPane] kind, laneId, _ in
         let tab: DuoToolTab
         switch kind {
@@ -1335,7 +1345,8 @@ struct WorkSessionDestinationView: View {
         case .macDesktop: tab = .macDesktop
         case .appControl: tab = .appControl
         }
-        pane?.open(tab, targetLaneId: laneId)
+        let isRemote = !laneId.isEmpty && laneId != duoToolLaneId
+        pane?.open(tab, targetLaneId: laneId, targetIsRemote: isRemote)
       }
     )
   }
@@ -1832,8 +1843,8 @@ struct WorkSessionDestinationView: View {
         duoPane.open(tab, origin: origin)
       } else if let chip = toolsRelay.chips.first(where: { $0.duoToolTab == tab }) {
         toolsRelay.open(chip)
-      } else if let unified = WorkUnifiedToolTab(duoToolTab: tab) {
-        openUnifiedToolsDrawer(initial: unified)
+      } else {
+        openUnifiedToolsDrawer(initial: WorkUnifiedToolTab(duoToolTab: tab))
       }
     }
   }
@@ -1958,7 +1969,7 @@ struct WorkSessionDestinationView: View {
   /// DEBUG screenshots only: opens the fixture's tool tab once the chat is up.
   private var duoPanePreviewKey: String {
     #if DEBUG
-    "\(sessionId)|\(duoPaneOpen)|\(duoPane?.toolTabs.count ?? 0)"
+    "\(sessionId)|\(duoPaneOpen)|\(duoPane?.previewToolChipCount ?? 0)"
     #else
     ""
     #endif
@@ -2269,6 +2280,17 @@ struct WorkSessionDestinationView: View {
     .onAppear { syncDuoShellSidebar() }
     .onDisappear { DuoShellChrome.shared.setSidebarPreferredHidden(false) }
     .onChange(of: duoPaneOpen) { _, _ in syncDuoShellSidebar() }
+    // When unfolding from the compact cover screen onto a wide display, update
+    // any active LiveStage session for this chat with the newly available pane
+    // docking callback so Placement can offer "Beside/Above the chat".
+    .onChange(of: duoPane != nil, initial: true) { _, hasPane in
+      if hasPane {
+        LiveStage.shared.updateSourceContext(
+          forChatSessionId: sessionId,
+          context: makeLiveStageSourceContext()
+        )
+      }
+    }
     // A plain chat's ⋯ offers "Make this a scout": made on the chat's own machine.
     .environment(\.workChatMakeScout, personalChat ? { makeScoutPresented = true } : nil)
     // Its ⋯ Pin is the account pin: read the account's pins once if nothing has yet.
@@ -2394,7 +2416,15 @@ struct WorkSessionDestinationView: View {
       .sheet(item: $laneMoveSheetSource) { source in
         LaneMoveSheet(source: source)
       }
-      .sheet(item: $unifiedToolsDrawerRequest) { request in
+      .sheet(item: $unifiedToolsDrawerRequest, onDismiss: {
+        guard let next = pendingToolsDrawerDestination else { return }
+        pendingToolsDrawerDestination = nil
+        switch next {
+        case .pr: showPrDetails()
+        case .chatInfo: showChatInfo()
+        default: break
+        }
+      }) { request in
         WorkUnifiedToolsDrawer(
           laneId: duoToolLaneId,
           sessionId: sessionId,
@@ -2427,8 +2457,8 @@ struct WorkSessionDestinationView: View {
           onAskAgent: { message in
             Task { _ = await sendMessage(message) }
           },
-          onOpenPr: { showPrDetails() },
-          onOpenChatInfo: { showChatInfo() }
+          onOpenPr: { pendingToolsDrawerDestination = .pr },
+          onOpenChatInfo: { pendingToolsDrawerDestination = .chatInfo }
         )
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)

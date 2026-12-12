@@ -520,6 +520,7 @@ struct WorkLaneToolsIsolatedPoller: View {
         duoPane.open(
           chip: chip,
           tools: model ?? self.model,
+          localLaneId: laneId,
           macDesktopStream: supportsDesktopStream,
           origin: .bottomLeading
         )

@@ -25,6 +25,10 @@ struct WorkDeviceSourceBar: View {
   /// Optional device model label (e.g. "iPhone 17 Pro") shown ahead of the machine name.
   var deviceLabel: String? = nil
   var remoteDevices: [WorkRemoteWorkDevice] = []
+  /// Authoritative target resolved by `workDrawerResolveTarget`, so the pill
+  /// reflects auto-routed remote/cloud streams and leaves selection empty when
+  /// `.unsupportedLocal` (allowing the user to pick even a single Mac/Cloud option).
+  var resolvedTarget: WorkDrawerTargetResolution? = nil
   var accentColor: Color = ADEColor.accent
   /// Called after an idle source switch succeeds (or view-only pick) so the tool/stage updates in place.
   var onSwitchSource: ((WorkToolMachineOption) -> Void)? = nil
@@ -55,6 +59,29 @@ struct WorkDeviceSourceBar: View {
     if let pending = sessionState.pendingKeyByKind[kind],
        let match = options.first(where: { $0.key.lowercased() == pending.lowercased() }) {
       return match
+    }
+    if let resolvedTarget {
+      switch resolvedTarget {
+      case .cloudIphone:
+        return options.first(where: \.isCloudIphone)
+      case .unsupportedLocal:
+        return nil
+      case .pendingRemote(let machineKey, let machineName):
+        return options.first(where: { !$0.isChat && !$0.isCloudIphone && $0.key.caseInsensitiveCompare(machineKey) == .orderedSame })
+          ?? options.first(where: { !$0.isChat && !$0.isCloudIphone && $0.name.caseInsensitiveCompare(machineName) == .orderedSame })
+      case .lane(let targetLane, let machineName, let isRemote):
+        if !isRemote {
+          return options.first(where: \.isChat)
+        }
+        if let byLane = options.first(where: { $0.remoteLaneId == targetLane }) {
+          return byLane
+        }
+        if let parsed = workParseRemoteLaneId(targetLane),
+           let byKey = options.first(where: { !$0.isChat && !$0.isCloudIphone && $0.key.caseInsensitiveCompare(parsed.machineKey) == .orderedSame }) {
+          return byKey
+        }
+        return options.first(where: { !$0.isChat && !$0.isCloudIphone && $0.name.caseInsensitiveCompare(machineName) == .orderedSame })
+      }
     }
     if let chosen = chosenChoice,
        let match = options.first(where: { $0.key.lowercased() == chosen.machineKey.lowercased() }) {
@@ -384,13 +411,13 @@ struct LiveStageSourceSwitcherRow: View {
        let byMachine = options.first(where: { $0.key.lowercased() == parsed.machineKey.lowercased() }) {
       return byMachine
     }
-    if let chosen = chosenChoice,
-       let match = options.first(where: { $0.key.lowercased() == chosen.machineKey.lowercased() }) {
-      return match
-    }
     if let chatLaneId = stage.session?.sourceContext?.chatLaneId, laneId == chatLaneId,
        let chatOpt = options.first(where: \.isChat) {
       return chatOpt
+    }
+    if let chosen = chosenChoice,
+       let match = options.first(where: { $0.key.lowercased() == chosen.machineKey.lowercased() }) {
+      return match
     }
     return options.first(where: \.isChat) ?? options.first
   }

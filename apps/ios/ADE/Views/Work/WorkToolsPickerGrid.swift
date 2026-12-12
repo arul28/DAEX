@@ -82,17 +82,6 @@ enum WorkUnifiedToolTab: String, CaseIterable, Identifiable, Hashable {
     return accentColor
   }
 
-  /// Matching `WorkDeviceKind` for tabs that support Desktop-parity Source Switching.
-  var deviceKind: WorkDeviceKind? {
-    switch self {
-    case .ios: return .ios
-    case .android: return .android
-    case .desktop: return .screen
-    case .appControl: return .app
-    case .git, .files, .proof, .browser, .pr, .chatInfo: return nil
-    }
-  }
-
   var duoToolTab: DuoToolTab {
     switch self {
     case .git: return .git
@@ -108,7 +97,7 @@ enum WorkUnifiedToolTab: String, CaseIterable, Identifiable, Hashable {
     }
   }
 
-  init?(duoToolTab: DuoToolTab) {
+  init(duoToolTab: DuoToolTab) {
     switch duoToolTab {
     case .git: self = .git
     case .files: self = .files
@@ -334,6 +323,7 @@ struct WorkDrawerDeviceHeaderBar: View {
   let agentActivity: String?
   let deviceLabel: String?
   let remoteDevices: [WorkRemoteWorkDevice]
+  var resolvedTarget: WorkDrawerTargetResolution? = nil
   let accentColor: Color
   let showExpand: Bool
   let onExpand: () -> Void
@@ -350,6 +340,7 @@ struct WorkDrawerDeviceHeaderBar: View {
           agentActivity: agentActivity,
           deviceLabel: deviceLabel,
           remoteDevices: remoteDevices,
+          resolvedTarget: resolvedTarget,
           accentColor: accentColor,
           onSwitchSource: onSwitchSource,
           onAskAgent: onAskAgent
@@ -593,18 +584,19 @@ struct WorkToolsPickerGridView: View {
   }
 
   private func columnCount(for size: CGSize, itemCount: Int) -> Int {
+    let safeCount = max(1, itemCount)
     if dynamicTypeSize.isAccessibilitySize { return 1 }
     let width = size.width
     let height = size.height
     // Wide shallow spaces (e.g. Duo tabletop upper half or landscape sheet): use 3–5 columns so all cards fit cleanly!
     if width >= 540, width > height * 1.45 {
       let maxByWidth = max(2, Int((width - 24) / 148))
-      return min(itemCount, min(5, maxByWidth))
+      return min(safeCount, min(5, maxByWidth))
     }
     if width >= 620 {
-      return min(itemCount, 3)
+      return min(safeCount, 3)
     }
-    return 2
+    return min(safeCount, 2)
   }
 
   private func gridRows(
@@ -659,6 +651,18 @@ struct WorkToolsPickerGridView: View {
     }
   }
 
+  private func localChatSupports(_ kind: WorkDeviceKind) -> Bool {
+    guard let syncService = SyncService.shared else { return true }
+    let options = syncService.workToolMachineOptions(
+      for: kind,
+      sessionId: sessionId,
+      laneId: laneId,
+      remoteDevices: remoteDevices,
+      chosen: nil
+    )
+    return options.contains(where: \.isChat)
+  }
+
   private func statusLine(for tab: WorkUnifiedToolTab, stream: WorkNowLiveStreamItem?, isLive: Bool) -> String {
     if let stream {
       if stream.isAgentActive {
@@ -672,17 +676,17 @@ struct WorkToolsPickerGridView: View {
     }
     switch tab {
     case .ios:
-      if let remoteMac = remoteDevices.first(where: \.simulator) {
+      if !localChatSupports(.ios), let remoteMac = remoteDevices.first(where: \.simulator) {
         return "Ready on \(remoteMac.machineName)"
       }
       return "Simulator & \(Brand.cloudName) iPhone"
     case .android:
-      if let remoteAndroid = remoteDevices.first(where: \.android) {
+      if !localChatSupports(.android), let remoteAndroid = remoteDevices.first(where: \.android) {
         return "Ready on \(remoteAndroid.machineName)"
       }
       return "Android emulator"
     case .desktop:
-      if let remoteDesktop = remoteDevices.first(where: \.desktop) {
+      if !localChatSupports(.screen), let remoteDesktop = remoteDevices.first(where: \.desktop) {
         return "Ready on \(remoteDesktop.machineName)"
       }
       return "Lane desktop screen"
@@ -743,11 +747,11 @@ struct WorkToolsPickerGridView: View {
     }
     switch tab {
     case .ios:
-      return externalHost(remoteDevices.first(where: \.simulator)?.machineName)
+      return localChatSupports(.ios) ? nil : externalHost(remoteDevices.first(where: \.simulator)?.machineName)
     case .android:
-      return externalHost(remoteDevices.first(where: \.android)?.machineName)
+      return localChatSupports(.android) ? nil : externalHost(remoteDevices.first(where: \.android)?.machineName)
     case .desktop:
-      return externalHost(remoteDevices.first(where: \.desktop)?.machineName)
+      return localChatSupports(.screen) ? nil : externalHost(remoteDevices.first(where: \.desktop)?.machineName)
     case .pr:
       guard let rawState = context.prState else { return nil }
       let label = lanePrStateLabel(rawState)

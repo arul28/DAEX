@@ -736,12 +736,7 @@ struct WorkLaneToolsPresenter: ViewModifier {
           seed.appControlStream = true
         }
         #endif
-        var orderedTabs: [DuoToolTab] = []
-        for chip in allChips {
-          let t = chip.duoToolTab
-          if !orderedTabs.contains(t) { orderedTabs.append(t) }
-        }
-        duoPane?.setToolTabs(orderedTabs, seed: seed)
+        duoPane?.setToolSeed(seed, chipCount: allChips.count)
       }
       .sheet(isPresented: model.isPresented(.toolSheet(.browser))) {
         toolSheet(.browser)

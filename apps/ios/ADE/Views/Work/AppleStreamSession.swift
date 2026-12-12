@@ -243,13 +243,12 @@ final class AppleStreamSession {
     guard force || now.timeIntervalSince(lastSpeedPublish) >= 0.25 else { return }
     lastSpeedPublish = now
     rateMeter.trim(now: now)
-    let next = AppleViewerSpeed(
+    speed = AppleViewerSpeed(
       fps: health.phase == .streaming ? rateMeter.framesPerSecond : nil,
       kbps: health.phase == .streaming ? rateMeter.kilobitsPerSecond : nil,
       rttMs: networkStats?.rttMs,
       tapToFrameMs: latency.medianMs,
       skipped: networkStats?.skipped
     )
-    if next != speed { speed = next }
   }
 }
