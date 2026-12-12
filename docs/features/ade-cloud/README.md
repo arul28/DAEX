@@ -148,7 +148,14 @@ changing anything that depends on instance behavior
 Facts DAEX leans on: only traffic to the instance (or an exec) counts as
 activity, so the brain pings its wake URL while work runs (5-minute provider
 timer as backstop); a sleep usually keeps memory but not always; an `update`
-recreates the container (home folder stays).
+recreates the container (home folder stays). A wake is not done when the
+instance reads `running`: memory comes back as it is touched, so for about a
+minute every first touch is slow (measured 2026-12-10: a 1 GB pass took 88 s
+after a wake and 7 ms after that minute, with the provider's CPU meter near
+zero). The guest counts that wait as CPU time, so the brain's own CPU reading
+says busy; the provider's meter is `cpu_cores` (cores in use), not a percent.
+The brain holds its idle memory release and idle agent stops for two minutes
+after a wake (`brainIdleMemory.ts`).
 
 ### The DAEX Cloud Mac (behind a switch)
 
@@ -743,7 +750,10 @@ is owed, sends Gravity that chat's last message and reply.
   stay blocked. Brand-new cloud chats whose copy hasn't uploaded yet fall back
   to recent person-started `cloud_launches` rows (24 h, non-CLI) plus progressive client
   retries (`2 s, 6 s, 12 s`), and chats whose Cloud iPhone ended shortly before
-  the reply finished stay eligible for up to 2 hours via `cloud_phone_chats`.
+  the reply finished stay eligible for up to 2 hours via `cloud_phone_chats`,
+  but only for a turn that began before the phone ended (the turn's `ask:<turn>`
+  mark from its send, else the app's `turnStartedAt`): a turn sent after the
+  phone was gone has no phone minutes to discount and gets no card.
   An ask with no text is answered no card and is no proof and no notice. When
   the send's request got no card (it had only the message), the reply's end (or
   background turn-end prefetch) asks Gravity once more, for its own placement,
@@ -889,16 +899,18 @@ is owed, sends Gravity that chat's last message and reply.
     iPhone all support timed and routed cards.
   - Sidebar (`phase: "sidebar"`, desktop and web, gated by `gravity_routed_cards`
     and `sponsoredCards.sidebar`): a compact card anchored at the bottom-left
-    above the sidebar footer (`SponsoredSidebarCard`). Strictly yields to any
-    main-pane card (1 card per window max). Covers two priorities while the user
-    is active in the window: (1) awake background cloud computers or a live
-    Cloud iPhone with expiring ad coverage (writes 1 non-backing window proof
-    under `sidebar:<ms>`, excluded from `NOT_ROUTED` so it backs no messages and
-    clears no openings), or (2) recent (24 h by `last_activity_at`) unsettled
-    (`settled_at is null`) unread finished cloud chats
-    (writes zero billing proofs, never marks those chats' own reply cards as
-    shown so opening them later still hits warm D1, and shows at most one
-    unread reminder per finished turn update). Both routed and sidebar paths
+    above the sidebar footer (`SponsoredSidebarCard`), one card per window:
+    it yields to a main-pane card, but a new one, owed while the open chat's
+    own reply or timed card holds the place, takes it once that card was on
+    screen 2 minutes (at once when owed 5 minutes), never from a notice or an
+    agent's pick, and gives it back after 2 minutes, so a front cloud chat
+    showing ads never lets background work lose its price. While the user is active in the
+    window, it covers awake background cloud computers or a live Cloud iPhone
+    with expiring ad coverage: it writes 1 non-backing window proof under
+    `sidebar:<ms>` (excluded from `NOT_ROUTED`, so it backs no messages and
+    clears no openings) that renews that work's ad price. With nothing running
+    there is no price to renew and no card; a finished chat's own reply card
+    waits in that chat. Both routed and sidebar paths
     refuse with `notice` while the starts-on notice is still due, so the legal
     notice is never stamped without being visibly rendered to the user.
 - Gravity's own renderer is used when the client names one (`web1`, `psp1`); DAEX
@@ -1387,10 +1399,40 @@ the only caller of `inference.trygravity.ai`.
   asks for an ad with every turn. The account state's `freeModels.throttle`
   says `slowed` or `paused`. The daily report counts accounts slowed and
   paused (`fm_slowed`, `fm_paused`, once a stretch).
+- **Uncovered calls** (`askFreeModelCoverage` in `gravity.ts`): Gravity
+  answers 403 `gravity_turn_uncovered` to a call that no recent card request
+  in the chat's session covers. This happens to a turn that no app asked a
+  card for: a launch's first message, a message from the CLI, an agent or a
+  schedule, or a run longer than one card request covers. The server then
+  asks Gravity for a card itself, under the chat's session, with the address
+  and device of the person who watches the chat (`cloud_free_model_viewers`),
+  and sends the call to Gravity once more. A card it gets is kept as the
+  chat's `prefetch:latest`, so the next reply's end shows it and backs what
+  that reply's own request verifies. The claim on that row is the chat's
+  lock: a call that finds another call's request in flight (an agent's
+  parallel steps) waits for it instead of asking again. Only the person's
+  own text goes (the first text part of the last user message, never what
+  the agent added), and a launch's stand-in user agent (`node`) never goes.
+  These requests never start the no-cards meter over, have their own minute
+  (`free_models_cover`, 6 an account) and day (`fm_cover_request`, 200 an
+  account), and count `fm_cover_answered`, `fm_cover_fill` and
+  `fm_cover_failed`.
+- **Attachments**: both models read images and PDFs through Gravity
+  (checked live on 2026-12-10). Audio fails on both in every format (502, or
+  ignored). GLM 5.3 Flash reads video (`video_url`), DeepSeek V4.1 Flash does
+  not (502); OpenCode drops every video and audio file part anyway, so both go
+  to the agent as a path (`mediaInput` in `adeFreeModels.ts`,
+  `OPENCODE_DROPS_MEDIA`). OpenCode sends every earlier attachment again with
+  each call: a call past Gravity's 8 MiB loses its oldest attachments first,
+  each as a short note (`fitAttachments`); text alone past it is
+  `free_models_too_large`. The server reads up to 16 MiB, the desktop relay's
+  limit.
 - **Paid fallback** (`freeModelsFallback.ts`, migration `0090`): a call
-  that passed every rule above and that Gravity's capacity then refused
-  (Gravity's retry-safe `provider_rate_limited`, or the 550 a minute for every
-  account) goes to OpenRouter's OpenAI-compatible API instead, under the same
+  that passed every rule above and that Gravity then couldn't answer
+  (Gravity's retry-safe `provider_rate_limited`, the 550 a minute for every
+  account, a call still uncovered after the server's card request, Gravity
+  unreachable, or a Gravity 5xx; never a 424, where the model answered) goes
+  to OpenRouter's OpenAI-compatible API instead, under the same
   alias and with the same ads; never for the account's own minute or day, an
   account the meter slowed or paused, an account whose yes is to terms older
   than `FREE_MODELS_OTHER_PROVIDERS_VERSION` (read from the consent row the
@@ -1420,7 +1462,10 @@ the only caller of `inference.trygravity.ai`.
   `provider.data_collection: "deny"` (no host that keeps or trains on
   prompts) and a price ceiling per million tokens (`provider.max_price`).
   Only the listed request fields pass (no account identity, no Gravity
-  field); the output limit is the alias's and always sent; text only; at most
+  field); the output limit is the alias's and always sent; text only (a call
+  with an image or a PDF waits for Gravity when tried first or when Gravity
+  is only busy; after Gravity failed it, each such part goes as a short text
+  note); at most
   1 MiB sent. Money, per UTC day in integer micros (`cloud_free_model_spend`):
   every account together (`free_models_fallback_daily_usd`, default $20) and
   one account (`free_models_fallback_account_daily_usd`, default $5). One
@@ -1701,7 +1746,16 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
 - **Referrals**: one code per account (`https://ade-app.dev/invite/<CODE>`,
   `daex://invite/<CODE>`); 20 credits to both when the friend's first chat runs
   on DAEX Cloud; cap 10; refused when the two shared a computer. Redeeming is
-  user-only.
+  user-only. The same code again on the same account answers `accepted` and
+  writes nothing, so a retry after a lost answer is safe.
+- **Invite through sign-up**: every sign-in screen (desktop gate, web app,
+  iPhone sheet) has an invite box. It fills from the web app's `?invite=`, an
+  invite link on the desktop clipboard (the invite page copies it on download),
+  or `daex://invite/<CODE>` opened signed out. The code is held
+  (`pendingInvite.ts`, iOS `PendingInvite`, 30 days) and entered right after
+  sign-in (`PendingInviteRedeemer`, `redeemPendingInviteAfterSignIn`). No
+  answer or `rate_limited` keeps it for later. Opened signed in, a link only
+  fills Settings › Account's box, which asks first.
 - Abuse lines in the owner's daily report (`abuseSignals.ts`).
 
 ## Safety
@@ -2386,8 +2440,10 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   drains (held). The freeze ends when the server refuses or the ask fails (at
   once), at the wake, and with the brain (memory only). A wake is a late
   look (the 2 s watch ran over 4 s late by the monotonic clock: the Linux
-  provider pauses the VM with both clocks counting, measured 33.964 s wall =
-  33.964 s monotonic over a 34 s sleep) or the wall clock running ahead of the
+  provider has paused the VM with both clocks counting, measured 33.964 s wall =
+  33.964 s monotonic over a 34 s sleep on 2026-11-29, and with the monotonic
+  clock stopped, 170 s wall and 17 s monotonic on 2026-12-10) or the wall
+  clock running ahead of the
   monotonic one by over 2 s, each confirmed by the server's read after 10 s
   awake since its yes: a stalled event loop or a step of the wall clock alone
   (a time correction) reads `sleeping` and the freeze holds. A desktop's

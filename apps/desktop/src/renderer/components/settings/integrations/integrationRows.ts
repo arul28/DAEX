@@ -70,7 +70,7 @@ export const CATEGORY_LABELS: Record<CategoryTabId, string> = {
   popular: "Popular",
   all: "All",
   connected: "Connected",
-  mac: "Mac apps",
+  mac: "Apple apps",
   communication: "Communication",
   productivity: "Productivity",
   dev: "Developer tools",
@@ -87,10 +87,12 @@ export const PRIMARY_TABS: readonly CategoryTabId[] = ["popular", "all", "mac", 
 export const MORE_TABS: readonly CategoryTabId[] = ["google", "microsoft", "social", "design", "data", "crm", "finance"];
 export const GROUP_ORDER: readonly CategoryTabId[] = ["mac", "communication", "productivity", "dev", ...MORE_TABS];
 
-export const DESCRIPTIONS: Record<IntegrationId, string> = {
-  github: "PRs, reviews, checks, and repository issues.",
-  linear: "Issues, projects, and lane links.",
-  jira: "Jira Cloud issues tied to your projects.",
+/** Each built-in integration's row: its line, its tab, and whether it follows the open project. */
+export const BUILT_IN_ROWS: Record<IntegrationId, { description: string; category: CategoryTabId; popular: boolean; perProject: boolean }> = {
+  github: { description: "PRs, reviews, checks, and repository issues.", category: "dev", popular: true, perProject: false },
+  linear: { description: "Issues, projects, and lane links.", category: "productivity", popular: true, perProject: true },
+  jira: { description: "Jira Cloud issues tied to your projects.", category: "productivity", popular: false, perProject: true },
+  appstore: { description: "TestFlight, App Store releases, and signing.", category: "mac", popular: true, perProject: false },
 };
 
 const POPULAR_VENDOR_IDS = new Set([
@@ -259,7 +261,7 @@ export function buildUnifiedIntegrationRows({
 }: BuildUnifiedRowsArgs): UnifiedRow[] {
   const rows: UnifiedRow[] = [];
 
-  // 1. Built into DAEX (GitHub, Linear, Jira)
+  // 1. Built into DAEX (GitHub, Linear, Jira, App Store Connect)
   for (const id of integrations) {
     const summary = summaries[id];
     const statusKind: RowStatusKind = summary.tone === "warn"
@@ -267,21 +269,22 @@ export function buildUnifiedIntegrationRows({
       : summary.tone === "ok"
         ? "connected"
         : "idle";
+    const meta = BUILT_IN_ROWS[id];
     const subtitle = statusKind === "connected"
-      && id !== "github"
+      && meta.perProject
       && scopes.currentProject
       && !summary.label.toLowerCase().includes(scopes.currentProject.name.toLowerCase())
       ? `${summary.label} · ${scopes.currentProject.name}`
       : statusKind === "connected" && summary.label !== "Connected"
         ? summary.label
-        : DESCRIPTIONS[id];
+        : meta.description;
     rows.push({
       key: `builtin:${id}`,
       kind: "builtin",
       name: integrationBrand(id).label,
       description: subtitle,
-      category: id === "github" ? "dev" : "productivity",
-      popular: id === "github" || id === "linear",
+      category: meta.category,
+      popular: meta.popular,
       statusKind,
       statusLabel: statusKind === "attention" ? "Needs attention" : statusKind === "connected" ? "Connected" : undefined,
       activeHere: statusKind === "connected" || statusKind === "attention",

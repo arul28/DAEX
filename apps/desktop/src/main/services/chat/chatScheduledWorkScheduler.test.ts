@@ -3,6 +3,8 @@ import {
   type ChatScheduledWorkCheckRun,
   type ChatScheduledWorkRecord,
   type ChatScheduledWorkState,
+  MAX_RAPID_UNATTENDED_SCHEDULED_FIRES,
+  MAX_UNATTENDED_SCHEDULED_FIRES,
   createChatScheduledWorkScheduler,
   decideScheduledWorkCheck,
 } from "./chatScheduledWorkScheduler";
@@ -1749,30 +1751,86 @@ describe("unattended scheduled-work runaway cap", () => {
     await scheduler.start();
     await vi.advanceTimersByTimeAsync(3 * 60 * 60_000);
 
-    expect(fire).toHaveBeenCalledTimes(60);
+    expect(fire).toHaveBeenCalledTimes(MAX_RAPID_UNATTENDED_SCHEDULED_FIRES);
     expect(requireState(state).schedules[0]).toEqual(expect.objectContaining({
       status: "paused",
       pausedFlag: true,
       autoPauseReason: "unattended_cap",
       outcomeSummary: "Paused after consecutive unattended runs; resume or reply to continue",
     }));
-    // Run now is a person: it always goes through, and starts the streak over.
-    await expect(scheduler.runNow("cron-loop")).resolves.toEqual({ fired: true });
-    expect(fire).toHaveBeenCalledTimes(61);
+    // The person's Run now always goes through, and starts the streak over.
+    await expect(scheduler.runNow("cron-loop", { byPerson: true })).resolves.toEqual({ fired: true });
+    expect(fire).toHaveBeenCalledTimes(MAX_RAPID_UNATTENDED_SCHEDULED_FIRES + 1);
     scheduler.dispose();
 
     // A restart neither un-pauses the row nor hands the chat a fresh budget.
     const restarted = createChatScheduledWorkScheduler(options);
     await restarted.start();
     await vi.advanceTimersByTimeAsync(60 * 60_000);
-    expect(fire).toHaveBeenCalledTimes(61);
+    expect(fire).toHaveBeenCalledTimes(MAX_RAPID_UNATTENDED_SCHEDULED_FIRES + 1);
 
     await restarted.noteHumanActivity("session-1");
     expect(restarted.list()[0]).toEqual(expect.objectContaining({ status: "scheduled", pausedFlag: false }));
     expect(restarted.list()[0]?.autoPauseReason).toBeUndefined();
     await vi.advanceTimersByTimeAsync(2 * 60_000);
-    expect(fire).toHaveBeenCalledTimes(62);
+    expect(fire).toHaveBeenCalledTimes(MAX_RAPID_UNATTENDED_SCHEDULED_FIRES + 2);
     restarted.dispose();
+  });
+
+  it("holds a paused scout's wake with no retry timer until the person writes, then delivers it", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(START);
+    let state: ChatScheduledWorkState | null = storedState([wakeup()]);
+    let held = true;
+    const fire = vi.fn(async (_schedule: ChatScheduledWorkRecord, _context: { late: boolean }) =>
+      held ? { retry: true as const, holdUntilPerson: true as const } : undefined);
+    const scheduler = createChatScheduledWorkScheduler({
+      loadState: () => cloneState(state),
+      saveState: (next) => { state = structuredClone(next); },
+      isGlobalPaused: () => false,
+      sessionState: () => "active",
+      fire,
+    });
+    await scheduler.start();
+    await vi.advanceTimersByTimeAsync(6 * 60 * 60_000);
+
+    // One refused attempt, then nothing: no busy retry spinning against the pause.
+    expect(fire).toHaveBeenCalledTimes(1);
+    expect(requireState(state).schedules[0]).toEqual(expect.objectContaining({
+      status: "paused",
+      pausedFlag: true,
+      autoPauseReason: "wake_chain",
+    }));
+
+    held = false;
+    await scheduler.noteHumanActivity("session-1");
+    expect(scheduler.list()[0]?.autoPauseReason).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fire).toHaveBeenCalledTimes(2);
+    scheduler.dispose();
+  });
+
+  it("keeps a steady 5-minute cron running past the general cap, as the person scheduled it", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(START);
+    let state: ChatScheduledWorkState | null = storedState([
+      wakeup({ id: "cron-five", kind: "cron", cron: "*/5 * * * *", fireAt: START + 5 * 60_000, durable: true }),
+    ]);
+    const fire = createFireMock();
+    const scheduler = createChatScheduledWorkScheduler({
+      loadState: () => cloneState(state),
+      saveState: (next) => { state = structuredClone(next); },
+      isGlobalPaused: () => false,
+      sessionState: () => "active",
+      fire,
+    });
+    await scheduler.start();
+    await vi.advanceTimersByTimeAsync(11 * 60 * 60_000);
+
+    expect(fire.mock.calls.length).toBeGreaterThan(MAX_UNATTENDED_SCHEDULED_FIRES);
+    expect(requireState(state).schedules[0]).toEqual(expect.objectContaining({ pausedFlag: false }));
+    expect(requireState(state).schedules[0]?.autoPauseReason).toBeUndefined();
+    scheduler.dispose();
   });
 
   it("auto-pauses a native Claude cron at the unattended runaway cap and requests native provider cancellation", async () => {

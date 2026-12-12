@@ -434,11 +434,11 @@ for both Beta and Stable without waiting on GitHub CDN caching.
 | Route | Auth | What it does |
 | --- | --- | --- |
 | `GET/HEAD /updates/feed/:track/:filename` | Optional account bearer | Serves electron-updater YAML (`latest-mac.yml`, `latest.yml`, `latest-linux.yml`, `latest-linux-arm64.yml`) or JSON (`release-manifest.json`, `beta.json`) from D1 for the caller's ring (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), falling back to GitHub with absolutized asset URLs when unpinned. `503 rollout_halted` on halt, `410 release_revoked` on revocation. |
-| `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)` (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`). |
+| `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)` (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), plus ring-only `layerOffer` on `darwin` / `win32` (always `null` for `default`, signed-out callers, fallback, halts, and revocations). |
 | `GET /updates/policy` | Required account bearer | Account's canonical `track`, `ring`, `halted`, `revokedVersions`, and `effectiveTargets`. |
 | `PUT /updates/track` | Required account bearer | Sets the account's canonical `account_update_tracks` (`stable` or `beta`). |
 | `GET /updates/admin/{status,pinned-tags}` | `CLOUD_OWNER_TOKEN` | Rollout overview and distinct pinned versions/tags (for CI prune protection). |
-| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). |
+| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,set-layer-offer,clear-layer-offer,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, ring-only `darwin`/`win32` fast-layer offers (`--platform darwin\|win32 [--auto] [--only-if-auto]`), revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). |
 
 - **Caching invariant:** Authenticated responses always set
   `Cache-Control: private, no-store` + `Vary: Authorization`, and ring-resolved
@@ -614,7 +614,7 @@ account bearer. The plan rules, hours, disk and cleanups are in
 | `/cloud/instances/:id/messages…`, `/cloud/chats…`, `/cloud/sessions…`, `/cloud/git…`, `/cloud/mentions…`, `/cloud/capsules…`, `/cloud/backups…`, `/cloud/projects/overview` | [Saved copies](#saved-chats-and-other-saved-copies) and [the queue](#the-message-queue-of-an-existing-chat-or-cli) |
 | `/cloud/launches…`, `/cloud/sign-ins…`, `/cloud/models` | [Launches](#launches-from-the-web-and-the-phone) |
 | `POST /cloud/billing/{checkout,portal,extra-hours,plan-cleanup,free-unlock}` | [Payments](#payments) |
-| `GET /cloud/referrals`, `POST /cloud/referrals/redeem` | Referral summary and invite redeem |
+| `GET /cloud/referrals`, `POST /cloud/referrals/redeem` | Referral summary and invite redeem (entering the code the account already has answers `accepted` and writes nothing) |
 | `GET /cloud/lanes/without-computer`, `POST /cloud/projects/computers/delete`, `/cloud/automations…` | Kept lanes, a project's computers (with `dryRun`), automations whose home is ADE Cloud |
 
 - `cloud_computers` records each computer's owner. A call for another
@@ -774,7 +774,13 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   have no per-phone token): one call to the account's live phone, Revyl's answer
   passed back as it is. `proxy.<name>` is an allowlisted device call;
   `build.upload_url|start|status|logs|install` build the brain's packed source
-  (or a prebuilt `.app`) on Revyl's runners into the workspace's app.
+  (an Xcode project or an Expo app, `expo: true`; or a prebuilt `.app`) on
+  Revyl's runners into the workspace's app; `build.app_version|app_upload|app_register`
+  register a prebuilt `.app` by its content digest with no runner. A new
+  app counts against 50 different apps an account a UTC day
+  (`cloud_phone_app_uploads`, 429 `app_upload_limit`); the same app again
+  that day counts once (up to 3 upload sessions), a session registers only
+  its own digest, and a digest lookup never counts.
 - The phone draws from the account's credits at one a minute (`credits.ts`):
   the plan's, then earned ones, then any minute while extra credits (the
   extra-hours switch) are on. Each phone is a `cloud_phones` row (label
@@ -1174,11 +1180,12 @@ answer `free_models_off`.
 The paid fallback (`src/cloud/freeModelsFallback.ts`, migration `0090`)
 serves `deepseek-v4.1-flash` only, and only for an account whose yes is to
 terms version 2 or newer (they name other model providers); a
-`glm-5.3-flash` call Gravity's capacity refuses, or an older yes's, gets the
+`glm-5.3-flash` call Gravity refuses, or an older yes's, gets the
 answer it gets without it. Tried first (`only`, or a chat inside its
-stretch), any refusal there sends the call on to Gravity; after Gravity's
-capacity refused the call, only a refusal of the request itself (400, 413,
-422) reaches the person. A call it never answered counts nowhere. Configuration: the
+stretch), any refusal there sends the call on to Gravity; after Gravity
+couldn't answer the call (its capacity, a call still uncovered after the
+server's card request, unreachable, or a 5xx), only a refusal of the request
+itself (400, 413, 422) reaches the person. A call it never answered counts nowhere. Configuration: the
 secret `OPENROUTER_FREE_MODELS_KEY` (`wrangler secret put
 OPENROUTER_FREE_MODELS_KEY [--env production]`) and the var
 `FREE_MODELS_FALLBACK` (the highest the instant `free_models_fallback`

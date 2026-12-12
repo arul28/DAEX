@@ -91,6 +91,9 @@ export type FeatureAnalyticsAction =
   | "github_cli_removed"
   | "github_app_connected"
   | "github_app_disconnected"
+  | "app_store_connect_connected"
+  | "app_store_connect_verified"
+  | "app_store_connect_disconnected"
   | "passwords_switched"
   | "logins_imported"
   | "agent_signed_in"
@@ -358,6 +361,19 @@ export function captureGithubAppConnectionAnalytics(args: {
   outcome: "completed" | "cancelled" | "failed";
 }): void {
   captureFeatureUsedAnalytics({ ...args, feature: "connections" });
+}
+
+/**
+ * The account's App Store Connect key (feature "connections"), at the brain
+ * service that saves it: Settings, the card, the web and the phone all reach
+ * it. Never the key, its IDs, or Apple's answer.
+ */
+export function captureAppStoreConnectAnalytics(args: {
+  analytics: FeatureAnalytics | null | undefined;
+  action: "app_store_connect_connected" | "app_store_connect_verified" | "app_store_connect_disconnected";
+  outcome: "completed" | "failed";
+}): void {
+  captureFeatureUsedAnalytics({ ...args, surface: "api", feature: "connections" });
 }
 
 /**

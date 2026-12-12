@@ -13,6 +13,12 @@ import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 import type { MessagesIntegrationSettings, MessagesIntegrationStatus } from "../shared/types/messagesIntegration";
 import type { MacAppId, MacAppSettings, MacAppStatus } from "../shared/types/macAppsIntegration";
 import type {
+  AppStoreConnectConnectArgs,
+  AppStoreConnectStatus,
+  AppleIdSignInSnapshot,
+  AppleIdSignInStartArgs,
+} from "../shared/appStoreConnect";
+import type {
   ComposioApprovalDecision,
   ComposioApprovalStatus,
   ComposioProjectsScope,
@@ -2248,6 +2254,8 @@ ipcRenderer.on(IPC.appNavigationFailed, (_event: Electron.IpcRendererEvent, payl
 const projectBindingChangedCallbacks = new Set<
   (binding: OpenProjectBinding | null) => void
 >();
+/** Internal listeners that react to every `currentProjectBinding` mutation, including unpublished transitions. */
+const projectBindingMutatedCallbacks = new Set<() => void>();
 
 /**
  * How long a read that must reach its own machine waits out a project switch.
@@ -2362,6 +2370,18 @@ function rememberProjectBinding(
   }
   if (binding) {
     ensureRemoteRuntimeEventPump();
+  }
+  if (previousKey !== nextKey) {
+    for (const callback of [...projectBindingMutatedCallbacks]) {
+      try {
+        callback();
+      } catch (error) {
+        console.warn(
+          "[preload] internal project binding listener failed",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
   }
   if (options.publish !== false) publishProjectBindingChange();
 }
@@ -3371,6 +3391,15 @@ function unpinnedProviderLoginsGoHere(pin: OpenProjectBinding | null | undefined
  */
 function callPasswords<T>(action: string, args: Record<string, unknown> = {}): Promise<T> {
   return ipcRenderer.invoke(IPC.passwordsCall, { action, args: { ...args } }) as Promise<T>;
+}
+
+/**
+ * The account's App Store Connect key, always on this computer's own brain
+ * with no project (`appStoreConnect.call`): the key is the account's, so
+ * every brain shows the same one, and the Apple check runs here.
+ */
+function callAppStoreConnect<T>(action: string, args: Record<string, unknown> = {}): Promise<T> {
+  return ipcRenderer.invoke(IPC.appStoreConnectCall, { action, args: { ...args } }) as Promise<T>;
 }
 
 /**
@@ -5724,26 +5753,49 @@ function subscribePinnedBuiltInBrowserEvents<T>(
   pin?: OpenProjectBinding | null,
 ): () => void {
   if (pin?.kind !== "remote") return () => {};
-  const removePinned = subscribePinnedProjectRuntimeEvents(
-    pin,
-    (payload) => toWrappedEvent<T>(payload, eventType),
-    cb,
-    label,
-    undefined,
-    undefined,
-    { passiveKeepalive: true },
-  );
-  if (removePinned) return removePinned;
   /*
-    The pin IS the window's active binding — a remote project tab reading its
-    own runtime, which is the common case, not an edge one.
+    A remote browser listener (`remoteBrowserCallHost`, remote open requests)
+    intentionally outlives project/tab switches: the user opens a Mac Studio
+    chat, then switches to a local MacBook tab while the Mac Studio agent keeps
+    driving this desktop's browser.
 
-    `subscribePinnedProjectRuntimeEvents` returns null there rather than open a
-    second stream against a runtime the shared pump already polls. The events
-    then come from the window's remote fanout, which the pump feeds through
-    `REMOTE_RUNTIME_FANOUTS`.
+    While `pin` IS the window's active binding, listen on the shared remote
+    fanout rather than opening a second stream. The moment the window switches
+    away to any other project/machine, swap seamlessly to a passive-keepalive
+    pinned pump for `pin` so incoming `built_in_browser_remote_call` events
+    never drop when the user leaves that tab.
   */
-  return fanout.subscribe(cb);
+  let mode: "fanout" | "pinned" | null = null;
+  let removeCurrent: (() => void) | null = null;
+  const reconcile = () => {
+    const wantMode = pin.key === currentProjectBinding?.key ? "fanout" : "pinned";
+    if (wantMode === mode) return;
+    removeCurrent?.();
+    removeCurrent = null;
+    mode = wantMode;
+    removeCurrent = wantMode === "fanout"
+      ? fanout.subscribe(cb)
+      : startPinnedRuntimeEventPump({
+        pin,
+        label,
+        suppressReplay: true,
+        passiveKeepalive: true,
+        dispatch: (event) => {
+          const payload = toWrappedEvent<T>(event.payload, eventType);
+          if (!payload) return;
+          cb(payload);
+        },
+      });
+  };
+  const onBindingChanged = () => reconcile();
+  projectBindingMutatedCallbacks.add(onBindingChanged);
+  reconcile();
+  return () => {
+    projectBindingMutatedCallbacks.delete(onBindingChanged);
+    removeCurrent?.();
+    removeCurrent = null;
+    mode = null;
+  };
 }
 
 function subscribeBuiltInBrowserRemoteRequests(
@@ -6257,6 +6309,8 @@ const adeBridge = {
     // This desktop window's own replay settings; no pin (see registerSessionReplayIpc).
     getReplayConfig: async (): Promise<ProductAnalyticsReplayConfig | null> =>
       ipcRenderer.invoke(IPC.analyticsGetReplayConfig),
+    setReplaySessionId: async (sessionId: string | null): Promise<void> =>
+      ipcRenderer.invoke(IPC.analyticsSetReplaySessionId, sessionId),
     // This desktop app's own in-app survey; no pin (see registerSurveyIpc).
     surveys: {
       getEligible: () => ipcRenderer.invoke(IPC.analyticsGetEligibleSurvey),
@@ -14443,6 +14497,17 @@ const adeBridge = {
         pin,
       );
     },
+    readHarnessArtifact: async (
+      args: import("../shared/harnessArtifactPaths").FilesReadHarnessArtifactArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<import("../shared/harnessArtifactPaths").HarnessArtifactContent> => {
+      return callPinnedFileActionOr<import("../shared/harnessArtifactPaths").HarnessArtifactContent>(
+        pin,
+        "readHarnessArtifact",
+        { args },
+        () => ipcRenderer.invoke(IPC.filesReadHarnessArtifact, args),
+      );
+    },
     gitBlame: async (
       args: FilesGitBlameArgs,
       pin?: OpenProjectBinding | null,
@@ -16053,6 +16118,29 @@ const adeBridge = {
       pin
         ? callPinnedRuntimeAction<MacAppStatus>(pin, "mac_apps", "setSettings", { args: { id, patch } })
         : ipcRenderer.invoke(IPC.macAppsSetSettings, { id, patch }),
+  },
+  appStoreConnect: {
+    getStatus: (): Promise<AppStoreConnectStatus> => callAppStoreConnect("getStatus"),
+    connect: (args: AppStoreConnectConnectArgs): Promise<AppStoreConnectStatus> => callAppStoreConnect("connect", { ...args }),
+    verify: (args?: { teamId?: string }): Promise<AppStoreConnectStatus> => callAppStoreConnect("verify", args ? { ...args } : {}),
+    disconnect: (): Promise<AppStoreConnectStatus> => callAppStoreConnect("disconnect"),
+    setWhere: (where: WhereScope | null): Promise<AppStoreConnectStatus> => callAppStoreConnect("setWhere", { where }),
+    setDefaultTeam: (teamId: string): Promise<AppStoreConnectStatus> => callAppStoreConnect("setDefaultTeam", { teamId }),
+    removeTeam: (teamId: string): Promise<AppStoreConnectStatus> => callAppStoreConnect("removeTeam", { teamId }),
+    setProjectTeam: (args: { projectKey: string; teamId: string | null }): Promise<AppStoreConnectStatus> =>
+      callAppStoreConnect("setProjectTeam", { ...args }),
+    appleIdStart: (args: AppleIdSignInStartArgs): Promise<AppleIdSignInSnapshot> =>
+      callAppStoreConnect("appleIdStart", { ...args }),
+    appleIdStatus: (sessionId: string): Promise<AppleIdSignInSnapshot> =>
+      callAppStoreConnect("appleIdStatus", { sessionId }),
+    appleIdSubmitCode: (args: { sessionId: string; code: string }): Promise<AppleIdSignInSnapshot> =>
+      callAppStoreConnect("appleIdSubmitCode", { ...args }),
+    appleIdSelectTeam: (args: { sessionId: string; publicProviderId: string }): Promise<AppleIdSignInSnapshot> =>
+      callAppStoreConnect("appleIdSelectTeam", { ...args }),
+    appleIdConfirmCreate: (args: { sessionId: string; keyName?: string }): Promise<AppleIdSignInSnapshot> =>
+      callAppStoreConnect("appleIdConfirmCreate", { ...args }),
+    appleIdCancel: (sessionId: string): Promise<{ ok: true }> =>
+      callAppStoreConnect("appleIdCancel", { sessionId }),
   },
   composioApps: {
     catalog: (query?: string) => ipcRenderer.invoke(IPC.composioAppsCatalog, { query }),

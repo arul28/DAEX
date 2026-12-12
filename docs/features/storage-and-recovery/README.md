@@ -404,6 +404,11 @@ Cleanup is preview-confirmed and re-checks path, inode, size, ownership, age and
 safety before deleting; links are never followed. Node compile caches prune
 themselves outside the ledger.
 
+The brain's GitHub ETag cache (`<ade home>/cache/github-conditional-requests.db`,
+see [pull requests › rate limits](../pull-requests/README.md)) is this
+computer's only, never synced, and prunes itself (a week, 4,000 entries, 64 MB).
+Removing it costs one counted read per resource; a damaged file is recreated.
+
 ### Lane lifecycle rules
 
 Project → Disk space → Rules (`laneCleanup` in `local.yaml`,

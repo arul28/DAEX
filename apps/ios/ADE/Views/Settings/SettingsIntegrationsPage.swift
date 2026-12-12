@@ -1,12 +1,13 @@
 import AuthenticationServices
 import OSLog
 import SwiftUI
+import UniformTypeIdentifiers
 
 private let settingsIntegrationsLog = Logger(subsystem: "com.ade.ios", category: "SettingsIntegrations")
 
 /// Settings › Integrations: account-wide connected apps (Composio — works even
 /// with no computer awake) plus what the connected machine is connected to:
-/// GitHub, Linear, Jira, and Webhooks.
+/// GitHub, Linear, Jira, App Store Connect, and Webhooks.
 struct SettingsIntegrationsPage: View {
   let syncService: SyncService
   @Environment(\.openURL) private var openURL
@@ -46,13 +47,17 @@ struct SettingsIntegrationsPage: View {
   @State private var linearChecked = false
   @State private var appSearchQuery = ""
   @State private var appFilter: ConnectAppsFilter = .popular
+  /// Latched once connected so a brief WebSocket drop (e.g. while Linear OAuth
+  /// or GitHub App sign-in runs in the browser) never unmounts the sections
+  /// that own `@StateObject LinearOAuthRunner` and `ASWebAuthenticationSession`.
+  @State private var keepMachineSectionsMounted = false
 
   private var connected: Bool { syncService.connectionState == .connected }
   private var machine: String { syncService.machineDisplayName }
   private var hasProject: Bool { syncService.activeProjectId != nil }
 
   private var availableAnchors: Set<String> {
-    connected ? ["mcp", "github", "linear", "jira"] : ["mcp", "github"]
+    connected ? ["mcp", "github", "linear", "jira", "appstore"] : ["mcp", "github"]
   }
 
   private var activeScrollAnchor: String? {
@@ -81,18 +86,30 @@ struct SettingsIntegrationsPage: View {
       SettingsMcpServersSection(syncService: syncService, store: mcpStore).id("mcp")
       composioAppsSection
       githubSection.id("github")
-      if !connected {
+      if !connected && !(keepMachineSectionsMounted && syncService.hasPairedHost) {
         ADESettingsNotice(message: SettingsPageCopy.connectMachine)
       } else {
-        if !hasProject {
+        if !connected {
+          ADESettingsNotice(message: "Reconnecting to \(machine)…", tone: .neutral)
+        } else if !hasProject {
           // Said once here; the project cards below then show only a
           // quiet status row, not the same warning three times.
           ADESettingsNotice(message: "Linear and Jira follow the open project. Open a project to see them.", tone: .neutral)
         }
         linearSection.id("linear")
         jiraSection.id("jira")
+        SettingsAppStoreConnectCard(syncService: syncService).id("appstore")
         webhooksSection
       }
+    }
+    .onAppear {
+      if connected { keepMachineSectionsMounted = true }
+    }
+    .onChange(of: connected) { _, live in
+      if live { keepMachineSectionsMounted = true }
+    }
+    .onChange(of: syncService.hasPairedHost) { _, paired in
+      if !paired { keepMachineSectionsMounted = false }
     }
     // One read per card, side by side: a slow GitHub check never holds up Jira.
     .task { await composioStore.load(sync: false) }
@@ -865,6 +882,24 @@ struct IntegrationSummary: Equatable {
       self.init(label: login.isEmpty ? "Connected" : "Connected as \(login)", tone: .ok)
     } else {
       self = status.needsAttention ? .needsAttention : .notConnected
+    }
+  }
+
+  /// Team name / "2 teams" / "Key 9A8B7C6D5E", "Off on this computer", or not connected (mirrors desktop `appStoreConnectSummary`).
+  init(appStore status: SettingsAppStoreConnectStatus) {
+    if status.connected {
+      let teamCount = status.teams?.count ?? 0
+      if teamCount > 1 {
+        self.init(label: "\(teamCount) teams", tone: .ok)
+      } else if let name = status.teamName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+        self.init(label: name, tone: .ok)
+      } else {
+        self.init(label: status.keyId.map { "Key \($0)" } ?? "Connected", tone: .ok)
+      }
+    } else if status.offHere == true {
+      self.init(label: "Off on this computer", tone: .neutral)
+    } else {
+      self = .notConnected
     }
   }
 
@@ -1658,3 +1693,301 @@ struct SettingsIntegrationsPreviewHost: View {
   }
 }
 #endif
+
+/// Settings › Integrations › App Store Connect: the account's key, as the
+/// connected computer sees it. Account-wide, so it needs no open project. The
+/// phone can verify, connect or rotate (a `.p8` from Files) and disconnect;
+/// choosing computers is on a computer.
+struct SettingsAppStoreConnectCard: View {
+  let syncService: SyncService
+  /// A fixture status for `-adePreviewScreen settings-appstore` (DEBUG); nil reads the computer.
+  var previewStatus: SettingsAppStoreConnectStatus?
+
+  @State private var appStore: IntegrationSummary = .checking
+  @State private var appStoreStatus: SettingsAppStoreConnectStatus?
+  @State private var appStoreBusy = false
+  @State private var appStoreMessage: String?
+  @State private var confirmAppStoreDisconnect = false
+  @State private var appStoreFormOpen = false
+  @State private var appStorePem = ""
+  @State private var appStoreFileName: String?
+  @State private var appStoreKeyId = ""
+  @State private var appStoreIssuerId = ""
+  @State private var appStoreImporting = false
+  @Environment(\.openURL) private var openURL
+
+  private var machine: String { syncService.machineDisplayName }
+  private var supported: Bool { previewStatus != nil || syncService.supportsRemoteAction("appStoreConnect.getStatus") }
+
+  var body: some View {
+    SettingsIntegrationCard(
+      name: "App Store Connect",
+      tagline: "TestFlight, App Store releases, and signing.",
+      status: supported ? appStore : nil
+    ) {
+      ADESettingsIconTile(symbol: "applelogo", tint: .blue, size: 42)
+    } rows: {
+      if !supported {
+        SettingsInlineNotice(message: SettingsPageCopy.updateADE(on: machine))
+      }
+      if let status = appStoreStatus, status.connected {
+        let primaryTitle = trimmedNonEmpty(status.teamName)
+          ?? trimmedNonEmpty(status.keyName)
+          ?? "Key \(status.keyId ?? "")"
+        let teams = status.teams ?? []
+        if teams.count > 1 {
+          ForEach(teams) { team in
+            let title = trimmedNonEmpty(team.teamName)
+              ?? trimmedNonEmpty(team.keyName)
+              ?? "Key \(team.keyId)"
+            if team.isDefault {
+              ADESettingsRow(
+                title: "\(title) · Default",
+                hint: appStoreKeyHint(status),
+                symbol: "key",
+                tint: .green
+              ) {
+                Button(appStoreBusy ? "Verifying…" : "Verify") {
+                  Task { await verifyAppStore() }
+                }
+                .buttonStyle(ADEKitButtonStyle(prominent: false))
+                .disabled(appStoreBusy)
+              }
+            } else {
+              ADESettingsRow(
+                title,
+                hint: "Key ID \(team.keyId)",
+                symbol: "person.2",
+                tint: .blue
+              )
+            }
+          }
+        } else {
+          ADESettingsRow(
+            title: primaryTitle,
+            hint: appStoreKeyHint(status),
+            symbol: "key",
+            tint: .green
+          ) {
+            Button(appStoreBusy ? "Verifying…" : "Verify") {
+              Task { await verifyAppStore() }
+            }
+            .buttonStyle(ADEKitButtonStyle(prominent: false))
+            .disabled(appStoreBusy)
+          }
+        }
+        if status.storage == "account" {
+          ADESettingsRow("Computers", hint: status.where == nil ? "All computers" : "Selected computers · edit on your computer")
+        }
+        ADESettingsRow(title: "Rotate key", hint: "Replace with a new .p8 file.", symbol: "arrow.triangle.2.circlepath", tint: .slate) {
+          Button("Rotate") { appStoreFormOpen = true }
+            .buttonStyle(ADEKitButtonStyle(prominent: false))
+            .disabled(appStoreBusy || appStoreFormOpen)
+        }
+        ADESettingsRow(title: "Disconnect", hint: "Removes access from every computer.", symbol: "xmark.circle", tint: .slate) {
+          Button("Disconnect", role: .destructive) { confirmAppStoreDisconnect = true }
+            .buttonStyle(ADEKitButtonStyle(prominent: false))
+            .disabled(appStoreBusy)
+        }
+      } else if appStoreStatus?.offHere == true {
+        ADESettingsRow("Off on \(machine)", hint: "Turn it on in Settings › Integrations › App Store Connect on your computer.")
+      } else if appStoreStatus != nil, !appStoreFormOpen {
+        ADESettingsRow(
+          title: "Connect with .p8 key",
+          hint: "Sign in with Apple ID on your computer, or add a .p8 key here.",
+          symbol: "key",
+          tint: .blue
+        ) {
+          Button("Connect") { appStoreFormOpen = true }
+            .buttonStyle(ADEKitButtonStyle(prominent: true))
+        }
+      }
+      if appStoreFormOpen {
+        appStoreKeyForm
+      }
+      if let appStoreMessage {
+        SettingsInlineNotice(message: appStoreMessage)
+      }
+    }
+    .confirmationDialog("Remove the App Store Connect key?", isPresented: $confirmAppStoreDisconnect, titleVisibility: .visible) {
+      Button("Disconnect", role: .destructive) { Task { await disconnectAppStore() } }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text("Every computer and cloud build loses it.")
+    }
+    .task {
+      if let previewStatus { applyAppStore(previewStatus) } else { await loadAppStore() }
+    }
+  }
+
+  /// The brain writes `toISOString()`, which always has milliseconds.
+  private static let verifiedAtFormatter: ISO8601DateFormatter = {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter
+  }()
+
+  /// The key form: the `.p8` file from Files, its Key ID (filled from an
+  /// `AuthKey_<KEYID>.p8` name) and the Issuer ID. The computer checks it with Apple.
+  private var appStoreKeyForm: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Text("Add a team API key (.p8) with the Admin role.")
+        .font(.system(size: 12.5))
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+      HStack(spacing: 8) {
+        Button(appStoreFileName ?? "Choose .p8 file") { appStoreImporting = true }
+          .buttonStyle(ADEKitButtonStyle())
+        Button("Get a key") {
+          if let url = URL(string: "https://appstoreconnect.apple.com/access/integrations/api") { openURL(url) }
+        }
+        .buttonStyle(ADEKitButtonStyle())
+      }
+      VStack(alignment: .leading, spacing: 4) {
+        Text("Key ID")
+          .font(.system(size: 12, weight: .medium))
+          .foregroundStyle(ADEColor.textSecondary)
+        TextField("9A8B7C6D5E", text: $appStoreKeyId)
+          .textInputAutocapitalization(.characters)
+          .autocorrectionDisabled()
+          .font(.system(size: 14, design: .monospaced))
+          .padding(.horizontal, 10)
+          .frame(minHeight: 36)
+          .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      }
+      VStack(alignment: .leading, spacing: 4) {
+        Text("Issuer ID")
+          .font(.system(size: 12, weight: .medium))
+          .foregroundStyle(ADEColor.textSecondary)
+        TextField("69a6de7f-…-5b8c7c11a4d1", text: $appStoreIssuerId)
+          .textInputAutocapitalization(.never)
+          .autocorrectionDisabled()
+          .font(.system(size: 14, design: .monospaced))
+          .padding(.horizontal, 10)
+          .frame(minHeight: 36)
+          .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      }
+      HStack(spacing: 8) {
+        Button(appStoreBusy ? "Verifying…" : "Verify & connect") {
+          Task { await connectAppStore() }
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true))
+        .disabled(appStoreBusy || appStorePem.isEmpty || appStoreKeyId.isEmpty || appStoreIssuerId.isEmpty)
+        Button("Cancel") { resetAppStoreForm() }
+          .buttonStyle(ADEKitButtonStyle())
+          .disabled(appStoreBusy)
+      }
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 10)
+    .fileImporter(isPresented: $appStoreImporting, allowedContentTypes: [.data, .plainText], allowsMultipleSelection: false) { result in
+      importAppStoreKey(result)
+    }
+  }
+
+  private func importAppStoreKey(_ result: Result<[URL], Error>) {
+    do {
+      guard let url = try result.get().first else { return }
+      guard url.startAccessingSecurityScopedResource() else {
+        appStoreMessage = "\(Brand.name) could not open that file. Choose it again."
+        return
+      }
+      defer { url.stopAccessingSecurityScopedResource() }
+      // A .p8 is about 260 bytes; anything large is not one.
+      let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+      guard size <= 8 * 1024 else {
+        appStoreMessage = "\(url.lastPathComponent) is too large to be a key file. Pick the AuthKey_….p8 file."
+        return
+      }
+      appStorePem = try String(contentsOf: url, encoding: .utf8)
+      appStoreFileName = url.lastPathComponent
+      appStoreMessage = nil
+      let name = url.deletingPathExtension().lastPathComponent
+      if name.hasPrefix("AuthKey_"), appStoreKeyId.isEmpty {
+        appStoreKeyId = String(name.dropFirst("AuthKey_".count)).uppercased()
+      }
+    } catch {
+      appStoreMessage = "\(Brand.name) could not read that file. Pick the AuthKey_….p8 file you downloaded."
+    }
+  }
+
+  private func resetAppStoreForm() {
+    appStoreFormOpen = false
+    appStorePem = ""
+    appStoreFileName = nil
+    appStoreKeyId = ""
+    appStoreIssuerId = ""
+  }
+
+  private func connectAppStore() async {
+    appStoreBusy = true
+    appStoreMessage = nil
+    defer { appStoreBusy = false }
+    do {
+      let keyName = appStoreFileName.map { ($0 as NSString).deletingPathExtension }
+      applyAppStore(try await syncService.connectAppStoreConnect(
+        keyId: appStoreKeyId.trimmingCharacters(in: .whitespacesAndNewlines),
+        issuerId: appStoreIssuerId.trimmingCharacters(in: .whitespacesAndNewlines),
+        privateKeyPem: appStorePem,
+        keyName: keyName
+      ))
+      resetAppStoreForm()
+      appStoreMessage = "Apple accepted the key."
+    } catch {
+      appStoreMessage = error.localizedDescription
+    }
+  }
+
+  private func trimmedNonEmpty(_ value: String?) -> String? {
+    guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+    return trimmed
+  }
+
+  private func appStoreKeyHint(_ status: SettingsAppStoreConnectStatus) -> String {
+    var parts: [String] = []
+    if let keyId = status.keyId { parts.append("Key ID \(keyId)") }
+    if status.storage == "device" { parts.append("on \(machine) only") }
+    if let verified = status.verifiedAt.flatMap({ Self.verifiedAtFormatter.date(from: $0) }) {
+      parts.append("checked \(verified.formatted(.relative(presentation: .named)))")
+    }
+    return parts.joined(separator: " · ")
+  }
+
+  private func applyAppStore(_ status: SettingsAppStoreConnectStatus) {
+    appStoreStatus = status
+    appStore = IntegrationSummary(appStore: status)
+  }
+
+  private func loadAppStore() async {
+    guard previewStatus == nil, supported else { return }
+    do {
+      applyAppStore(try await syncService.fetchAppStoreConnectStatus())
+    } catch {
+      settingsIntegrationsLog.warning("App Store Connect status read failed: \(error.localizedDescription, privacy: .public)")
+      appStore = .couldNotCheck
+    }
+  }
+
+  private func verifyAppStore() async {
+    appStoreBusy = true
+    appStoreMessage = nil
+    defer { appStoreBusy = false }
+    do {
+      applyAppStore(try await syncService.verifyAppStoreConnect())
+      appStoreMessage = "Apple accepted the key."
+    } catch {
+      appStoreMessage = error.localizedDescription
+    }
+  }
+
+  private func disconnectAppStore() async {
+    appStoreBusy = true
+    appStoreMessage = nil
+    defer { appStoreBusy = false }
+    do {
+      applyAppStore(try await syncService.disconnectAppStoreConnect())
+    } catch {
+      appStoreMessage = "Couldn't disconnect on \(machine). Try again."
+    }
+  }
+}

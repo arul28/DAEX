@@ -4897,6 +4897,24 @@ final class SyncService: ObservableObject {
   @Published var settingsRequestedPage: String?
   /// Optional card id to scroll to once the target Settings page opens (for `ade://settings/<id>`).
   @Published var settingsRequestedAnchor: String?
+  /// What happened to the invite held at sign-in, once entered. The app root
+  /// shows it as a toast, and so does Settings, a sheet that covers the root
+  /// (`ADEToastMessage.inviteAtSignIn`).
+  @Published var signInInviteOutcome: CloudPhoneInviteOutcome?
+  /// A DAEX Cloud invite held for sign-in: from a `daex://invite/<CODE>` link
+  /// opened signed out, or the sign-in sheet's box. Entered right after
+  /// sign-in (`redeemPendingInviteAfterSignIn`). Kept across launches, since
+  /// signing up can take a while, for up to 30 days.
+  @Published var pendingInviteCode: String? = PendingInvite.load() {
+    didSet {
+      guard pendingInviteCode != oldValue else { return }
+      PendingInvite.save(pendingInviteCode)
+    }
+  }
+  /// A `daex://invite/<CODE>` link opened signed in: it fills Settings ›
+  /// Account's box, which asks first. Never kept past this launch, so it is
+  /// never entered on its own.
+  @Published var openedInviteCode: String?
 
   /// The tab and filter Settings › Deleted & Archived opens on. The page
   /// takes it when it shows, or at once when it already shows.
@@ -22328,7 +22346,10 @@ final class SyncService: ObservableObject {
         throw NSError(
           domain: "ADE",
           code: 14,
-          userInfo: [NSLocalizedDescriptionKey: "That machine is not paired with this phone any more."]
+          userInfo: [
+            NSLocalizedDescriptionKey: "That machine is not paired with this phone any more.",
+            "ADEErrorCode": "unpaired",
+          ]
         )
       }
       guard connection.isLive else {
@@ -22336,7 +22357,10 @@ final class SyncService: ObservableObject {
         throw NSError(
           domain: "ADE",
           code: 14,
-          userInfo: [NSLocalizedDescriptionKey: "Can’t reach \(name) right now."]
+          userInfo: [
+            NSLocalizedDescriptionKey: "Can’t reach \(name) right now.",
+            "ADEErrorCode": "not_connected",
+          ]
         )
       }
       guard connection.supportsAction(action) else {
@@ -28559,7 +28583,14 @@ final class SyncService: ObservableObject {
       throw NSError(domain: "ADE", code: 15, userInfo: [NSLocalizedDescriptionKey: "This action is not available for the current machine. Reconnect to refresh lane capabilities."])
     }
     guard policy.queueable == true, queueWhenOffline else {
-      throw NSError(domain: "ADE", code: 15, userInfo: [NSLocalizedDescriptionKey: "This action requires a live connection to the machine."])
+      throw NSError(
+        domain: "ADE",
+        code: 15,
+        userInfo: [
+          NSLocalizedDescriptionKey: "This action requires a live connection to the machine.",
+          "ADEErrorCode": "not_connected",
+        ]
+      )
     }
     let queuedCommandId = requestedCommandId ?? makeRequestId()
     try enqueueOperation(

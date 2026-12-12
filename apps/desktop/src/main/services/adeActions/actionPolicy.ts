@@ -186,6 +186,13 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   // user-only; agents may list/catalog/requestConnect (raising a user-only card)
   // and call tools via mcpCall.
   composio_apps: { only: ["connect", "update", "disconnect", "setChatPolicy", "resolveApproval"] },
+  // The App Store Connect key is the person's: an agent asks with the connect card.
+  app_store_connect: {
+    only: [
+      "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+      "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+    ],
+  },
   mac_apps: { only: ["setSettings"] },
   update: { only: ["quitAndInstall"] },
   // Linear webhook lifecycle mutates account-level state (registers/deletes a
@@ -460,6 +467,12 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   // strictly the person's call: no agent can approve its own card or widen rules.
   composio_apps: ["connect", "update", "disconnect", "setChatPolicy", "resolveApproval"],
   mac_apps: ["setSettings"],
+  // Saving, removing or moving the App Store Connect key is the person's, from
+  // Settings or the connect card; `verify` only re-asks Apple and stays open.
+  app_store_connect: [
+    "connect", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+    "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+  ],
   // Only the person's desktop saves a key or runs Claude's sign-in for new machines.
   // Entering an invite code sets the account's referrer once, forever: the
   // person enters it in Settings › Account (desktop, or the phone's own
@@ -581,6 +594,11 @@ export const ADE_ACTION_MACHINE_SCOPED = {
   // folder, `botsRegistry.call`). `deleteBot` stays the local desktop's alone.
   bots: ["list", "registryWrite", "deleteBot"],
   composio_apps: ["catalog", "list", "connect", "requestConnect", "update", "disconnect", "getChatPolicy", "setChatPolicy", "listApprovals", "resolveApproval", "mcpCall"],
+  // The account's App Store Connect key, from a window with no project (`appStoreConnect.call`).
+  app_store_connect: [
+    "getStatus", "connect", "verify", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+    "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+  ],
   mac_apps: [
     "listStatuses", "getStatus", "setSettings",
     "contactsSearch", "notesList", "notesCreate", "notesDelete",
@@ -619,6 +637,8 @@ export const ADE_ACTION_SECRET_BEARING: Partial<Record<AdeActionDomain, readonly
   mac_desktop: ["startStream"],
   android_emulator: ["startStream"],
   jira: ["connect"],
+  // Its argument is the .p8 key, Apple ID password, or 2FA code; the result is only status.
+  app_store_connect: ["connect", "appleIdStart", "appleIdSubmitCode"],
   // A token gives an outside AI app this computer.
   remote_mcp: ["createToken"],
   // The clipboard routinely holds passwords and one-time codes from a password
@@ -1515,6 +1535,11 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "catalog", "list", "connect", "requestConnect", "update", "disconnect",
     "getChatPolicy", "setChatPolicy", "listApprovals", "resolveApproval", "mcpCall",
   ],
+  // Status (never the key), Apple check, and the person's own writes.
+  app_store_connect: [
+    "getStatus", "connect", "verify", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+    "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+  ],
   // `request` raises the connect card in the caller's own chat; the person
   // types the key, and the host saves it. `status` reports connected or not,
   // never a credential. Neither is secret-bearing.
@@ -1740,6 +1765,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "quickOpen",
     "readFile",
     "readFileRange",
+    "readHarnessArtifact",
     "refreshGitDecorations",
     "rename",
     "searchText",

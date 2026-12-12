@@ -1,4 +1,7 @@
 import type { ChatLaunchService } from "../../../../desktop/src/main/services/chat/chatLaunchService";
+import { APP_STORE_CONNECT_CHECK_BUDGET_MS } from "../../../../desktop/src/shared/appStoreConnect";
+import type { AppStoreConnectService } from "../../../../desktop/src/main/services/appStoreConnect/appStoreConnectService";
+import { runClientRequest } from "../../../../desktop/src/main/services/runtime/callerScope";
 import { registerBotRemoteCommands, type BotsSyncHost } from "./botRemoteCommands";
 import { isLaneShareGuestCommand } from "./laneShareGuestPolicy";
 import { chatRowsHiddenAfterFailedRead, fallbackUnprojectedChatSession, listSessionsWithChatProjection } from "../../../../desktop/src/main/services/sessions/chatSessionProjection";
@@ -709,6 +712,8 @@ type SyncRemoteCommandServiceArgs = {
   gitService?: ReturnType<typeof createGitOperationsService>;
   githubService?: ReturnType<typeof createGithubService> | null;
   getJiraService?: () => ReturnType<typeof createJiraService> | null;
+  /** The account's App Store Connect key on this brain; the commands never return it. */
+  getAppStoreConnectService?: () => AppStoreConnectService | null;
   diffService?: ReturnType<typeof createDiffService>;
   conflictService?: ReturnType<typeof createConflictService>;
   operationService?: ReturnType<typeof createOperationService> | null;
@@ -5972,6 +5977,8 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     requireService(args.agentChatService, "Agent chat service not available.").runScheduledWorkNow({
       sessionId: requireString(payload.sessionId, "chat.runScheduledWorkNow requires sessionId."),
       scheduleId: requireString(payload.scheduleId, "chat.runScheduledWorkNow requires scheduleId."),
+      // A paired phone or web client is the person.
+      requestedBy: "person",
     }));
   register("chat.getChatEventHistory", { viewerAllowed: true, observesAbort: true }, async (payload, context): Promise<AgentChatEventHistorySnapshot> => {
     const agentChatService = requireService(args.agentChatService, "Agent chat service not available.");
@@ -8512,6 +8519,19 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     apiToken: requireString(payload.apiToken, "jira.connect requires apiToken."),
   }));
   register("jira.disconnect", { viewerAllowed: false }, async () => jira().disconnect());
+  // The account's App Store Connect key: account-wide, so no project. The
+  // .p8 key arrives once with `connect` and goes to Apple's check, then the vault.
+  const appStoreConnect = () => requireService(args.getAppStoreConnectService?.(), "App Store Connect is not available on this machine.");
+  const appStoreWrite = { viewerAllowed: false, controllerAllowed: true, queueable: false } as const;
+  const appStoreCheck = { ...appStoreWrite, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
+  register("appStoreConnect.getStatus", { viewerAllowed: true }, async () => appStoreConnect().getStatus(), "runtime");
+  register("appStoreConnect.connect", appStoreCheck, async (payload) => appStoreConnect().connect(payload), "runtime");
+  register("appStoreConnect.verify", appStoreCheck, async (payload) => appStoreConnect().verify(payload), "runtime");
+  register("appStoreConnect.disconnect", appStoreWrite, async () => appStoreConnect().disconnect(), "runtime");
+  register("appStoreConnect.setWhere", appStoreWrite, async (payload) => appStoreConnect().setWhere({ where: payload.where ?? null }), "runtime");
+  register("appStoreConnect.setDefaultTeam", appStoreWrite, async (payload) => appStoreConnect().setDefaultTeam(payload), "runtime");
+  register("appStoreConnect.removeTeam", appStoreWrite, async (payload) => appStoreConnect().removeTeam(payload), "runtime");
+  register("appStoreConnect.setProjectTeam", appStoreWrite, async (payload) => appStoreConnect().setProjectTeam(payload), "runtime");
   register("jira.listProjects", { viewerAllowed: true, observesAbort: true }, async (payload) =>
     jira().listProjects({ ...(typeof payload.query === "string" ? { query: payload.query } : {}) }));
   register("jira.listIssues", { viewerAllowed: true, observesAbort: true }, async (payload) => {
@@ -9984,7 +10004,14 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
         scope: handler.descriptor.scope,
         policy: handler.descriptor.policy,
       });
-      const run = () => handler.handler(commandArgs, context);
+      // A read stops its GitHub requests when the peer stops waiting (its
+      // budget lapsed, it disconnected): `callerScope.ts`. A write never
+      // takes the signal, so it runs to its real outcome. Either way a
+      // person's command is not background work.
+      const run = () => runClientRequest(
+        handler.observesAbort ? context.signal ?? null : null,
+        () => handler.handler(commandArgs, context),
+      );
       const result = handler.observesAbort
         ? await runWithAbortSignal(
             run,

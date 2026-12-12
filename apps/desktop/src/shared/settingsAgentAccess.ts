@@ -82,6 +82,7 @@ const OWNER_ONLY: Record<Exclude<SettingOwnerOnlyReason, "preference">, readonly
     "integrations.github",
     "integrations.linear",
     "integrations.jira",
+    "integrations.appstore",
     "integrations.ade-cloud",
     "integrations.ade-cloud-sign-ins",
     // Saved logins and secrets: the person's vault, never an agent's to change.

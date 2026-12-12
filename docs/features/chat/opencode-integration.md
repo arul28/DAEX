@@ -247,7 +247,9 @@ endpoint that cannot read them rejects every request.
 - The `question` tool arrives as `form.created` and maps to the structured
   question card (options → single choice, multiselect → multiple, `custom` →
   free text, boolean → yes/no); the answer goes to `session.form.reply` by
-  field `key`.
+  field `key`. A live turn draws no tool row for the `question` call
+  (`openCodeEventMapper.ts`): the card is its only record. History read back
+  from OpenCode has no card, so it keeps the row.
 
 ## Subagents
 

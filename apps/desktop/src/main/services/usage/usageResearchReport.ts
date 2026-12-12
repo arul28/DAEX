@@ -1,4 +1,5 @@
 import type { AdeQuotaBurnRate, AdeQuotaSample, AdeTurnUsageRecord } from "../../../shared/types";
+import { isTurnUsageSideCall } from "../../../shared/types/turnUsage";
 import {
   MAX_USAGE_RESEARCH_APP_VERSION_CHARS,
   MAX_USAGE_RESEARCH_BODY_BYTES,
@@ -23,7 +24,7 @@ import {
 import { isServedModelMismatch } from "../chat/servedModelMismatch";
 import { sha256Hex } from "../shared/utils";
 import { localDayStart } from "./localDay";
-import { sameResetInstance } from "./quotaBurnRate";
+import { sameResetInstance, quotaSampleKey } from "./quotaBurnRate";
 import { round6 } from "./turnUsageLedger";
 import { localUsageAccountId } from "./usageAccountId";
 import { isZeroTokenPrice, resolveTokenPrice, tokenPriceSource, type TokenRates } from "./usagePricing";
@@ -338,9 +339,10 @@ function compareGroups(a: GroupAccumulator, b: GroupAccumulator): number {
 // Quota, burn rates, prices
 // ---------------------------------------------------------------------------
 
-function compareByWindow<T extends { provider: string; windowType: string; accountRef: string | null }>(a: T, b: T): number {
+function compareByWindow<T extends { provider: string; windowType: string; accountRef: string | null; bucket?: string }>(a: T, b: T): number {
   return a.provider.localeCompare(b.provider)
     || a.windowType.localeCompare(b.windowType)
+    || (a.bucket ?? "").localeCompare(b.bucket ?? "")
     || (a.accountRef ?? "").localeCompare(b.accountRef ?? "");
 }
 
@@ -349,10 +351,11 @@ function summarizeQuota(samples: readonly AdeQuotaSample[], salt: string): Usage
     || a.provider.localeCompare(b.provider)
     || a.accountId.localeCompare(b.accountId)
     || a.windowType.localeCompare(b.windowType)
+    || (a.bucket ?? "").localeCompare(b.bucket ?? "")
     || a.percentUsed - b.percentUsed);
   const byWindow = new Map<string, AdeQuotaSample[]>();
   for (const sample of sorted) {
-    const key = `${sample.provider}|${sample.accountId}|${sample.windowType}`;
+    const key = quotaSampleKey(sample);
     const list = byWindow.get(key) ?? [];
     list.push(sample);
     byWindow.set(key, list);
@@ -368,6 +371,7 @@ function summarizeQuota(samples: readonly AdeQuotaSample[], salt: string): Usage
     rows.push({
       provider: researchLabel(head.provider) ?? "unknown",
       windowType: researchLabel(head.windowType) ?? "unknown",
+      ...(head.bucket ? { bucket: researchLabel(head.bucket) ?? "unknown" } : {}),
       accountRef: usageResearchAccountRef(salt, head.provider, head.accountId),
       minPercent: round2(Math.min(...percents)),
       maxPercent: round2(Math.max(...percents)),
@@ -383,6 +387,7 @@ function mapBurnRates(rates: readonly AdeQuotaBurnRate[], salt: string): UsageRe
     .map((rate) => ({
       provider: researchLabel(rate.provider) ?? "unknown",
       windowType: researchLabel(rate.windowType) ?? "unknown",
+      ...(rate.bucket ? { bucket: researchLabel(rate.bucket) ?? "unknown" } : {}),
       accountRef: usageResearchAccountRef(salt, rate.provider, rate.accountId),
       usdPerPercent: rate.usdPerPercent != null ? round6(rate.usdPerPercent) : null,
       turnsPerPercent: rate.turnsPerPercent != null ? round2(rate.turnsPerPercent) : null,
@@ -460,7 +465,8 @@ type ReportDraft = {
 
 function draftReport(input: UsageResearchReportInput): ReportDraft {
   // One fixed row order, so float sums and ties come out the same every time.
-  const rows = [...input.turns].sort((a, b) => a.at.localeCompare(b.at) || a.key.localeCompare(b.key));
+  // Helper side calls (`helperTask`) are not in the research contract.
+  const rows = input.turns.filter((row) => !isTurnUsageSideCall(row)).sort((a, b) => a.at.localeCompare(b.at) || a.key.localeCompare(b.key));
   const byKey = new Map<string, GroupAccumulator>();
   let apiEquivalentUsd = 0;
   let providerCostUsd = 0;

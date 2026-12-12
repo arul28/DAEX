@@ -508,6 +508,13 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     access: () => request<CloudAccess>("GET", CLOUD_PATHS.access),
     account: () => request<CloudAccountState>("GET", CLOUD_PATHS.account, { conditional: true }),
     /**
+     * Enter a friend's invite (a link or the code) for this account
+     * (`POST /cloud/referrals/redeem`). A refusal throws `CloudApiError` with
+     * code `invite_refused`, the server's sentence and its `reason`.
+     */
+    redeemInvite: (code: string) =>
+      request<unknown>("POST", CLOUD_PATHS.referralsRedeem, { body: { code } }),
+    /**
      * Combined cold-launch / foreground read (`GET /cloud/bootstrap`), returning
      * machines, account state, and (unless `includeInstances: false`) cloud
      * instances in one conditional Worker call. Null on HTTP 404 (older Worker)

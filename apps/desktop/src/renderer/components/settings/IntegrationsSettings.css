@@ -24,3 +24,132 @@
 .ade-linear-link > .ade-ig-chips {
   margin-top: 6px;
 }
+
+/* ── App Store Connect settings layout ── */
+.ade-asc-settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ade-asc-disclosure {
+  border-top: 1px solid color-mix(in srgb, var(--color-fg) 8%, transparent);
+  padding-top: 12px;
+}
+
+.ade-asc-disclosure-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: color-mix(in srgb, var(--color-fg) 68%, transparent);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 560;
+  cursor: pointer;
+}
+
+.ade-asc-disclosure-trigger:hover {
+  color: var(--color-fg);
+}
+
+.ade-asc-disclosure-body {
+  margin-top: 12px;
+}
+
+.ade-asc-teams-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ade-asc-project-bind {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--ig-accent, #1A7CF5) 7%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ig-accent, #1A7CF5) 20%, transparent);
+}
+
+.ade-asc-project-bind-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--color-fg);
+}
+
+.ade-asc-project-select {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 14%, transparent);
+  background: var(--color-surface);
+  color: var(--color-fg);
+  font: inherit;
+  font-size: 12px;
+  min-width: 180px;
+}
+
+.ade-asc-team-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--color-fg) 9%, transparent);
+  background: color-mix(in srgb, var(--color-fg) 2.5%, transparent);
+}
+
+.ade-asc-team-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ade-asc-team-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-fg);
+}
+
+.ade-asc-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ig-accent, #1A7CF5) 16%, transparent);
+  color: var(--ig-accent, #1A7CF5);
+  font-size: 10.5px;
+  font-weight: 620;
+}
+
+.ade-asc-team-sub {
+  font-size: 11.5px;
+  color: var(--color-muted-fg);
+}
+
+.ade-asc-team-sub code {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+}
+
+.ade-asc-team-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}

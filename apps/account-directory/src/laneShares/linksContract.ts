@@ -130,6 +130,13 @@ export type LaneShareLinkVisitResponse = {
   request: LaneShareRequestView | null;
   /** The caller's live grant of this lane, when it already has one. */
   grantId: string | null;
+  /**
+   * Only for the link's owner (`isOwner`): the lane and the computer that holds
+   * it, so the owner's own click opens the lane. Null for everyone else, so no
+   * lane or machine id ever reaches a visitor.
+   */
+  ownerLaneId?: string | null;
+  ownerMachineKey?: string | null;
 };
 
 export type LaneShareLinkJoinRequest = { note?: string | null };

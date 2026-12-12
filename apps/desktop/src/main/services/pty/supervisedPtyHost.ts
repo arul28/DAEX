@@ -8,6 +8,7 @@ import type { IPty, IWindowsPtyForkOptions } from "node-pty";
 import type * as ptyNs from "node-pty";
 import type { Logger } from "../logging/logger";
 import { isEmbeddedAdeRuntime, killWindowsProcessTreeAsync } from "../shared/processExecution";
+import { resolveVerifiedWorkerForkTarget } from "../shared/layers/workerFork";
 import { brainNodeExecutableOverride } from "../../../../../ade-cli/src/serviceManager/brainExecutable";
 import { BRAND } from "../../../shared/brand";
 
@@ -566,6 +567,13 @@ class SupervisedPtyHost {
       ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
       ADE_PTY_HOST: "1",
     };
+    const forkTarget = workerCommand
+      ? null
+      : resolveVerifiedWorkerForkTarget({
+          entryName: "ptyHostWorker.cjs",
+          fallbackWorkerPath: this.workerPath,
+          workerArgs: [],
+        });
     // fork() forwards its options to spawn(), which supports windowsHide, but
     // the installed @types/node ForkOptions declaration omits that property.
     const child = workerCommand
@@ -574,7 +582,7 @@ class SupervisedPtyHost {
           env: workerEnv,
           windowsHide: true,
         })
-      : fork(this.workerPath, [], {
+      : fork(forkTarget!.modulePath, forkTarget!.args, {
           stdio: ["ignore", "pipe", "pipe", "ipc"],
           execArgv: [],
           ...(workerNodePath ? { execPath: workerNodePath } : {}),

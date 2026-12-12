@@ -1238,6 +1238,10 @@ export function requestBrainServiceRestart(
     {
       env: {
         ...(args.env ?? process.env),
+        // This child replaces the service on purpose (an update or a requested
+        // restart), so the "do not manage a login service" hint that a
+        // supervisor or channel passes down does not apply to it.
+        ADE_DISABLE_RUNTIME_SERVICE_INSTALL: "0",
         ADE_ALLOW_RUNTIME_SERVICE_SELF_MUTATION: "1",
         ADE_FORCE_RUNTIME_SERVICE_RESTART: "1",
       },
@@ -1275,6 +1279,8 @@ export function requestBrainServiceStop(
     {
       env: {
         ...(args.env ?? process.env),
+        // An explicit stop for an update: see `requestBrainServiceRestart`.
+        ADE_DISABLE_RUNTIME_SERVICE_INSTALL: "0",
         ADE_ALLOW_RUNTIME_SERVICE_SELF_MUTATION: "1",
       },
     },

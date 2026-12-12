@@ -1757,6 +1757,16 @@ export type AgentChatEventMetadata = Record<string, unknown> & {
   /** Marks a terminal watch wake. Renders as its card, never as a user bubble. */
   terminalWatchWake?: AgentChatTerminalWatchWakeMetadata;
   /**
+   * Set only by the host: the person's answer to a card (`itemId`), sent to
+   * the agent as a message because nothing waited on the card any more (its
+   * computer slept, or the brain restarted) or because the card is answered
+   * by sending (Codex async questions). The answered card already shows the
+   * answer, so no client draws this as a bubble. Its own key, not a
+   * `hostContinuation` with reason `card_answer`: those are DAEX's words, draw
+   * a DAEX row and do not clear attention, while this is the person's answer.
+   */
+  pendingInputAnswer?: { itemId: string };
+  /**
    * Set only by the host: a person's message the CTO got while a turn was
    * running. The model was told to answer it now with `replyNow` if it asks
    * something; the bubble shows what the person typed (`displayText`).
@@ -2345,6 +2355,12 @@ export type AgentChatEvent =
        * person has it open.
        */
       subagent?: true;
+      /**
+       * Stamped by the brain on the end it writes after a restart for a turn
+       * that waited on the person's answer (an open card). Nothing finished
+       * just then, so the completion chime stays silent.
+       */
+      waitedOnPerson?: true;
     }
   | {
       type: "activity";
@@ -6354,6 +6370,12 @@ export type AgentChatCrossMachineHeldMessage = {
   displayText?: string;
   /** The message was a plain prompt (`isPlainPromptMessage`); it stays one. */
   plainPrompt?: true;
+  /**
+   * The message is the person's answer to this card (`pendingInputAnswer`);
+   * it stays hidden there. An older destination ignores it and shows the
+   * answer as a plain message, which still reaches the agent.
+   */
+  pendingInputAnswerItemId?: string;
 };
 
 export type AgentChatMarkCrossMachineHandoffArgs = {
@@ -7381,6 +7403,13 @@ export type AgentChatSetScheduledWorkItemPausedResult = {
 export type AgentChatRunScheduledWorkNowArgs = {
   sessionId: string;
   scheduleId: string;
+  /**
+   * Who asked, stamped by the host, never taken from a caller: the desktop and
+   * a paired phone are the person; anything else (an agent on its own chat, a
+   * scout, a shell) is an agent, whose Run now counts toward a scout's wake
+   * chain. Absent reads as an agent.
+   */
+  requestedBy?: "person" | "agent";
 };
 
 export type AgentChatRunScheduledWorkNowResult = {

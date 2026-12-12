@@ -172,7 +172,7 @@ export const EVENT_MINUTE_BUDGETS: Record<ProductAnalyticsEventName, number> = {
 };
 
 const STRING_PROPERTIES = new Set([
-  "screen", "feature", "action", "outcome", "app_version", "runtime_mode", "provider", "model_family",
+  "screen", "feature", "action", "outcome", "app_version", "shell_version", "runtime_mode", "provider", "model_family",
   "duration_bucket", "error_kind", "route_kind", "connection_state", "drop_reason", "source", "mode",
   "entry_point", "release_channel", "summary_kind", "reason", "last_command", "leg", "code",
   "escalation_reason", "handoff_step", "blocked_by", "install_source", "trigger", "from_version", "to_version", "user_action",
@@ -195,7 +195,7 @@ const NUMBER_PROPERTIES = new Set([
 ]);
 const BOOLEAN_PROPERTIES = new Set([
   "recoverable", "recovered", "paired", "cached_data", "is_packaged", "native_staging_completed",
-  "dev_brain_running", "replay_active",
+  "dev_brain_running", "replay_active", "layer_applied",
 ]);
 
 // Actions emitted only by daemon services (not user-mutation ledger rows) that
@@ -288,6 +288,21 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // renderer storage migration outcomes (`migrated` | `fresh_profile` |
   // `failed` | `timed_out`). Closed enums only; never keys, paths or errors.
   "ui_origin_migration",
+  // Feature "updates": Chapter 3 Wave 2A signed layer boot-shim safety
+  // outcomes (`layer_boot_fallback`: `to_previous_good` | `to_builtin` | `fallback`;
+  // `layer_quarantined`: `pre_window_boot_failure` | `boot_exception` | `native_crash` | `quarantined`).
+  // Closed enums only; never layer IDs, paths, or error messages.
+  "layer_boot_fallback",
+  "layer_quarantined",
+  // Feature "updates": Chapter 3 Wave 3 macOS fast signed-layer updates
+  // (`layer_staged` / `layer_applied`: `renderer_only` | `desktop_and_brain` |
+  // `brain_only`; `layer_fallback_to_full`: `gate_rejected` | `download_failed` |
+  // `verify_failed` | `stage_failed` | `apply_failed`; `layer_reverted`:
+  // `revoked` | `halted`). Closed enums only; never versions, layer IDs or URLs.
+  "layer_staged",
+  "layer_applied",
+  "layer_fallback_to_full",
+  "layer_reverted",
   "scope_selected",
   // A peer settle-tuple write that had to be reconciled through the chokepoint.
   "settle_remote_write_reconciled",
@@ -336,6 +351,12 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // settles it. Never the login, the account, or an error.
   "github_app_connected",
   "github_app_disconnected",
+  // The account's App Store Connect key (feature "connections"): a connect or
+  // a check with Apple (completed | failed) and a disconnect (completed).
+  // Never the Key ID, the Issuer ID, the team, or Apple's answer.
+  "app_store_connect_connected",
+  "app_store_connect_verified",
+  "app_store_connect_disconnected",
   // Passwords (feature "passwords"): turned on or off here (enabled |
   // disabled), a CSV import, and an agent's sign-in, sign-up or
   // `secrets exec` (completed | failed), and a secret or sign-in card the
@@ -649,7 +670,9 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // clicked, dismissed (outcome: which showing, prompt_first | prompt_second |
   // prompt_third). The invite link copied (outcome: where, from_pill |
   // from_settings | from_dashboard). A friend's code entered (outcome: accepted,
-  // or refused_<reason> from `CloudInviteRefusalReason`, or refused_unavailable).
+  // or refused_<reason> from `CloudInviteRefusalReason`, or refused_unavailable;
+  // the code held through sign-up and entered right after it adds `_at_sign_in`:
+  // accepted_at_sign_in, refused_at_sign_in_<reason>).
   // Never the code, the link, the friend, or an email. The reward itself is
   // counted on the server (`ade_cloud_referral`), where it is decided.
   "invite_pill_shown",
@@ -937,6 +960,13 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // One-time `file://` -> `daex-ui://app/` renderer storage migration outcomes
     // (`ui_origin_migration`, feature "updates"; `failed` is in the common set above).
     "migrated", "fresh_profile", "timed_out",
+    // Signed JS layer boot-shim fallback & quarantine (`layer_boot_fallback`,
+    // `layer_quarantined`, feature "updates"). Closed values only.
+    "to_previous_good", "to_builtin", "pre_window_boot_failure", "boot_exception", "native_crash",
+    // macOS fast signed-layer updates (`layer_staged`, `layer_applied`,
+    // `layer_fallback_to_full`, `layer_reverted`, feature "updates").
+    "renderer_only", "desktop_and_brain", "brain_only",
+    "gate_rejected", "download_failed", "verify_failed", "stage_failed", "apply_failed",
     // Repair ran and the credential store is readable, but nothing on this
     // computer can open what was set aside — the user has to sign in again.
     // Distinct from `failed`, which means the repair itself did not run: the

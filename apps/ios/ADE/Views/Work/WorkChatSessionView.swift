@@ -1439,7 +1439,7 @@ struct WorkChatSessionView: View {
     } else if case .needsPass(let need)? = adeCloudClaudeReadNow, let key = adeCloudClaudeKey {
       // ADE Cloud has no Claude pass that works: hold the send before it fails.
       shown = ("\(key):pass:\(need)", .noLogin)
-    } else if let key = providerSignedOutBeforeSendKey, key == providerSignInStatusKey {
+    } else if let key = providerSignedOutBeforeSendKey, key == providerSignInCardKey {
       shown = ("\(key):no-login", .noLogin)
     } else {
       return nil
@@ -1447,14 +1447,22 @@ struct WorkChatSessionView: View {
     return shown.key == dismissedSignInFailureId ? nil : shown
   }
 
-  /// What the before-send read depends on: the provider and the machine's
-  /// connection, so a connection that comes up after the chat opened reads
-  /// again. Nil where no card could show.
-  var providerSignInStatusKey: String? {
+  /// Stable identity of the before-send sign-in card for this machine and
+  /// provider. Does NOT include `providerAccountsConnected`, so a transient
+  /// disconnect (such as switching to Safari mid-sign-in) never changes the
+  /// card's `.id` or unmounts it and cancels the running flow.
+  var providerSignInCardKey: String? {
     // Claude on ADE Cloud asks the account (`adeCloudClaudeKey`), not the computer.
     guard providerSignInAllowed, !isPersonalChat, !usesAdeCloudPassCard, let host = providerSignInHost,
           workProviderSignInKind(chatSummaryContext.provider) != .settings else { return nil }
-    return "\(ObjectIdentifier(host)):\(chatSummaryContext.provider):\(host.providerAccountsConnected)"
+    return "\(ObjectIdentifier(host)):\(chatSummaryContext.provider)"
+  }
+
+  /// Task key that re-probes `ai.getStatus` whenever the machine connects or
+  /// reconnects.
+  var providerSignInStatusKey: String? {
+    guard let cardKey = providerSignInCardKey, let host = providerSignInHost else { return nil }
+    return "\(cardKey):\(host.providerAccountsConnected)"
   }
 
   /// Reads the agent's login on the chat's machine, once per chat and machine.
@@ -1465,10 +1473,18 @@ struct WorkChatSessionView: View {
     // skips live AI status probes AND clears any previous machine's auth state
     // so a stale "no-login" never blocks Send on a sleeping cloud chat.
     guard !answersWakeCloudComputer,
-          let key = providerSignInStatusKey,
-          let host = providerSignInHost,
-          host.providerAccountsConnected else {
+          let cardKey = providerSignInCardKey,
+          let host = providerSignInHost else {
       providerSignedOutBeforeSendKey = nil
+      return
+    }
+    guard host.providerAccountsConnected else {
+      // Clear stale state from a different machine/provider, but preserve a
+      // live card for this machine+provider while the phone temporarily
+      // disconnects (e.g. backgrounding into Safari to approve OAuth).
+      if providerSignedOutBeforeSendKey != cardKey {
+        providerSignedOutBeforeSendKey = nil
+      }
       return
     }
     let provider = chatSummaryContext.provider
@@ -1480,10 +1496,13 @@ struct WorkChatSessionView: View {
       status = try? await host.runProviderAccountsCommand("ai.getStatus", args: [:])
     }
     guard !Task.isCancelled else { return }
+    // A failed/transient probe keeps the last definite answer so a reconnect
+    // blip never drops an active sign-in card.
+    guard let status else { return }
     // The same answer carries the machine's free models; keep it for the card.
-    if let status { WorkFreeModelsStatusStore.shared.record(aiStatus: status, for: host, readAtGeneration: generation) }
-    let signedOut = status.map { workProviderSignedOutBeforeSend($0, provider: provider) } ?? false
-    providerSignedOutBeforeSendKey = signedOut ? key : nil
+    WorkFreeModelsStatusStore.shared.record(aiStatus: status, for: host, readAtGeneration: generation)
+    let signedOut = workProviderSignedOutBeforeSend(status, provider: provider)
+    providerSignedOutBeforeSendKey = signedOut ? cardKey : nil
   }
 
   /// A Claude chat on an ADE Cloud computer, where the account's Claude pass
@@ -2109,10 +2128,13 @@ struct WorkChatSessionView: View {
     // so the Accept / Decline actions are always in reach instead of scrolled
     // off the top of the transcript.
 
+    // Only a chat that reports back names its parent. A chat that does not
+    // report back (a peer) shows no parent link, the same as desktop.
     if let parentId = chatSummaryContext.orchestrationParentSessionId?
       .trimmingCharacters(in: .whitespacesAndNewlines),
        !parentId.isEmpty,
        parentId != session.id,
+       chatSummaryContext.spawnKind == .subagent,
        let onOpenParentSession {
       WorkSubagentLineageBreadcrumb(
         parentTitle: chatSummaryContext.parentTitle,
@@ -2180,6 +2202,7 @@ struct WorkChatSessionView: View {
       .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let hasBreadcrumb = !parentId.isEmpty
       && parentId != session.id
+      && chatSummaryContext.spawnKind == .subagent
       && onOpenParentSession != nil
     let hasError = errorMessageSnapshot != nil
       && !hostUnreachable
@@ -5714,7 +5737,7 @@ private struct WorkSubagentLineageBreadcrumb: View {
 
   private var sourceLabel: String {
     let trimmed = parentTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    return trimmed.isEmpty ? "another chat" : trimmed
+    return trimmed.isEmpty ? "its parent chat" : trimmed
   }
 
   var body: some View {
@@ -5725,7 +5748,7 @@ private struct WorkSubagentLineageBreadcrumb: View {
           .foregroundStyle(ADEColor.accent)
 
         VStack(alignment: .leading, spacing: 1) {
-          Text("Started by")
+          Text("Reporting to")
             .font(.caption2.weight(.semibold))
             .foregroundStyle(ADEColor.accent)
           Text(sourceLabel)
@@ -5752,8 +5775,8 @@ private struct WorkSubagentLineageBreadcrumb: View {
       .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
     .buttonStyle(.plain)
-    .accessibilityLabel("Started by \(sourceLabel)")
-    .accessibilityHint("Opens the chat that started this one.")
+    .accessibilityLabel("Reporting to \(sourceLabel)")
+    .accessibilityHint("Opens the chat this one reports to.")
   }
 }
 

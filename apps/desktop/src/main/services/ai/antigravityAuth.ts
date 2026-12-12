@@ -37,6 +37,7 @@ import {
 } from "../../../shared/types/config";
 import { getApiCredentialKey } from "./apiKeyStore";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
+import { windowsPowerShellCommand } from "../shared/processExecution";
 
 /**
  * Credential and routing variables the agent reads. ADE removes all of them
@@ -355,6 +356,39 @@ export function antigravityKeyringItemExists(
   return asked;
 }
 
+/**
+ * Delete one generic credential (`CRED_TYPE_GENERIC = 1`) from Windows
+ * Credential Manager via Win32 `CredDeleteW`. `cmdkey /delete:<target>` does
+ * not match `LegacyGeneric:target=<target>` entries created by go-keyring.
+ * Exits 0 on delete or ERROR_NOT_FOUND (1168), 5 when PowerShell P/Invoke is
+ * unavailable, 4 on any other Win32 failure.
+ */
+const WINDOWS_CRED_DELETE_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "$ProgressPreference = 'SilentlyContinue'",
+  "$source = 'using System; using System.Runtime.InteropServices; public static class AdeCredDelete { [DllImport(\"advapi32.dll\", EntryPoint = \"CredDeleteW\", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool CredDelete(string target, int type, int flags); public static int Delete(string target) { if (CredDelete(target, 1, 0)) return 0; int code = Marshal.GetLastWin32Error(); return code == 0 ? -1 : code; } }'",
+  "try { Add-Type -TypeDefinition $source -Language CSharp } catch { exit 5 }",
+  "try { $code = [AdeCredDelete]::Delete('__TARGET__') } catch { exit 4 }",
+  "if ($code -eq 0 -or $code -eq 1168) { exit 0 }",
+  "exit 4",
+  "",
+].join("\n");
+
+function deleteWindowsGenericCredential(target: string, platform: NodeJS.Platform): Promise<boolean> {
+  const powershell = windowsPowerShellCommand(platform);
+  const script = WINDOWS_CRED_DELETE_SCRIPT.replace("__TARGET__", () => target.replace(/'/g, "''"));
+  return new Promise((resolve) => {
+    const child = execFile(
+      powershell,
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"],
+      { timeout: 30_000, windowsHide: true, maxBuffer: 64 * 1024 },
+      (error) => resolve(!error),
+    );
+    child.stdin?.on("error", () => undefined);
+    child.stdin?.end(script, "utf8");
+  });
+}
+
 /** Take the CLI's sign-in out of this computer's OS keyring. Its Google login stays valid for other computers. */
 export async function removeAntigravityKeyringItem(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): Promise<void> {
   const probe = keyringPresenceProbe(platform, env);
@@ -364,8 +398,16 @@ export async function removeAntigravityKeyringItem(env: NodeJS.ProcessEnv = proc
   });
   try {
     if (platform === "darwin") await run(["delete-generic-password", ...probe.args.slice(1)]);
-    else if (platform === "win32") await run([`/delete:${ANTIGRAVITY_KEYCHAIN_SERVICE}:${ANTIGRAVITY_KEYRING_USER}`]);
-    else {
+    else if (platform === "win32") {
+      const target = `${ANTIGRAVITY_KEYCHAIN_SERVICE}:${ANTIGRAVITY_KEYRING_USER}`;
+      const deleted = await deleteWindowsGenericCredential(target, platform);
+      if (!deleted) {
+        // Fallback when PowerShell P/Invoke is blocked: go-keyring writes CRED_TYPE_GENERIC,
+        // which cmdkey exposes as `LegacyGeneric:target=<target>`.
+        await run([`/delete:LegacyGeneric:target=${target}`]).catch(() => undefined);
+        await run([`/delete:${target}`]).catch(() => undefined);
+      }
+    } else {
       for (const [, item] of (await run(probe.args)).matchAll(/'(\/org\/freedesktop\/secrets\/[^']+)'/g)) {
         await run(["call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", item!, "--method", "org.freedesktop.Secret.Item.Delete"]);
       }

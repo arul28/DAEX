@@ -38,6 +38,7 @@ import { createAppNamespace, webKeepAwakeMethods, webUpdateMethods } from "./app
 import { createFilesNamespace } from "./files";
 import { createGitNamespaces } from "./git";
 import { createJiraNamespace } from "./jira";
+import { createAppStoreConnectNamespace } from "./appStoreConnect";
 import { CommandCaller } from "./infra/commandCaller";
 import { EventBus } from "./infra/eventBus";
 import { createInvalidationScheduler } from "./infra/invalidation";
@@ -229,6 +230,7 @@ export function createAdeWebAdapter(
     // browser to api.github.com; the token stays in memory (C10).
     githubDirect: githubDirect.namespace,
     jira: createJiraNamespace(infra),
+    appStoreConnect: createAppStoreConnectNamespace(infra),
     rebase: misc.rebase,
     history: misc.history,
     zoom: misc.zoom,

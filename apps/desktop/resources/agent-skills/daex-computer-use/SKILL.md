@@ -51,9 +51,9 @@ Go down this list and stop at the first step that answers the question:
 1. **No screen.** A CLI, an API, a test, a log or the file the app writes.
    Most "does it work" questions end here.
 2. **A surface that never opens a screen.** A web page or localhost →
-   `daex browser`. An Electron app → `daex app-control`. An iOS app or an iOS
-   SwiftUI view → `daex apple`. An Android app → `daex android`. They run in the
-   background and never touch the user's
+   `daex browser`. An Electron app → `daex app-control`. An iOS or iPadOS app →
+   `daex apple` (or `daex expo preview` for Expo apps). An Android app →
+   `daex android`. They run in the background and never touch the user's
    screen, pointer or focus.
 3. **The lane's own screen** (`daex screen`, on Mac, Windows and Linux),
    only for what steps 1 and 2 cannot reach:
@@ -78,7 +78,8 @@ the screen when you are done.
 
 | What you need to drive | Surface | Skill |
 |---|---|---|
-| An iOS app or an iOS SwiftUI view (a native macOS app, SwiftUI or not, is step 3) | `daex apple` | **daex-apple** |
+| An iOS or iPadOS app (SwiftUI, UIKit, bare React Native, Flutter, etc.; a native macOS app is step 3) | `daex apple` | **daex-apple** |
+| An Expo app on iOS/iPadOS (its package.json depends on `expo`; a bare React Native app is the row above) | `daex expo preview` | **daex-expo** |
 | An Android app (any machine: the lane's emulator, never `emulator -avd`) | `daex android` | **daex-android** |
 | An Electron app — your dev build, or an installed one such as Slack — or anything whose DOM you need: labels, selectors, hover, its console | `daex app-control` (CDP, one session per lane, runs in the background, no cursor) | **daex-app-control** |
 | A web page or a localhost URL | `daex browser` | **daex-browser** |

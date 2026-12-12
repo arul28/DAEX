@@ -6,10 +6,10 @@ import {
   INVITE_PILL_SNOOZE_MESSAGES,
   captureInviteAnalytics,
   isInvitePillVisible,
+  openInviteDialog,
   updateInvitePill,
   useInvitePillPrefs,
 } from "../../../lib/invitePill";
-import { navigateToAppTarget } from "../../../lib/openExternal";
 import { useCloudAccount } from "../../../state/cloudAccountStore";
 import { useTourOpen } from "../../../onboarding/useTourOpen";
 
@@ -18,7 +18,8 @@ import { useTourOpen } from "../../../onboarding/useTourOpen";
  * place. It shows only to an account ADE Cloud lets in that has used it, and
  * never while the tour runs. When both are due it goes first (it pays the
  * person hours); the star pill waits until it is dismissed. The rules are in
- * `lib/invitePill.ts`; a click opens the invite card in Settings › ADE Cloud.
+ * `lib/invitePill.ts`; a click opens the invite window (`InviteFriendsDialogHost`)
+ * with the link to copy.
  */
 export function InviteFriendsPill() {
   const account = useCloudAccount();
@@ -37,7 +38,7 @@ export function InviteFriendsPill() {
 
   const open = useCallback(() => {
     captureInviteAnalytics({ action: "invite_pill_clicked", outcome: showing });
-    navigateToAppTarget({ kind: "settings", tab: "ade-cloud", anchor: "cloud-invite" });
+    openInviteDialog("pill");
   }, [showing]);
 
   const dismiss = useCallback(() => {

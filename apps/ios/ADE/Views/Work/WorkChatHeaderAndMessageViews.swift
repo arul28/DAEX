@@ -1998,7 +1998,10 @@ struct WorkTurnEndMarkerView: View {
   }
 
   private var completed: Bool {
-    status.isEmpty || status == "completed" || status == "complete" || status == "succeeded" || status == "success"
+    // A restart notice already says the turn was cut off: the line reads like
+    // any other turn end, not a second amber "Interrupted".
+    if marker.restartNotice, status == "interrupted" { return true }
+    return status.isEmpty || status == "completed" || status == "complete" || status == "succeeded" || status == "success"
   }
 
   private var statusTint: Color {

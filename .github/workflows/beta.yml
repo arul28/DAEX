@@ -459,6 +459,45 @@ jobs:
       sha: ${{ needs.resolve.outputs.sha }}
     secrets: inherit
 
+  # Offers this beta's signed JS layers to the `founder` ring, and only to its
+  # pins the owner marked for automatic layer offers
+  # (`rollout-rings.mjs set-layer-offer beta founder <v> --platform darwin --auto`
+  # and/or `--platform win32 --auto`).
+  # Never `default` or `friends`: Traffic Cop refuses `default`, and this job
+  # names no other ring. The CLI checks the layer-release.json signature
+  # before it offers anything. A Traffic Cop problem never fails the beta.
+  layer-offer:
+    if: ${{ !cancelled() && needs.feed.result == 'success' && needs.resolve.outputs.preview == 'false' }}
+    needs:
+      - resolve
+      - feed
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Offer the layers to founder pins marked auto
+        env:
+          CLOUD_OWNER_TOKEN: ${{ secrets.ADE_RING_PINS_TOKEN }}
+          ADE_RING_PINS_URL: ${{ vars.ADE_RING_PINS_URL }}
+          TAG_NAME: ${{ needs.resolve.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CLOUD_OWNER_TOKEN" ] || [ -z "$ADE_RING_PINS_URL" ]; then
+            echo "::notice::No Traffic Cop owner token or URL; no automatic layer offer."
+            exit 0
+          fi
+          ADE_ACCOUNT_ORIGIN="$(node -p 'new URL(process.env.ADE_RING_PINS_URL).origin')"
+          export ADE_ACCOUNT_ORIGIN
+          node scripts/release-tools/rollout-rings.mjs set-layer-offer beta founder "${TAG_NAME#v}" --only-if-auto --repo "$GH_REPO"
+
   prune:
     if: ${{ !cancelled() && needs.feed.result == 'success' }}
     needs:

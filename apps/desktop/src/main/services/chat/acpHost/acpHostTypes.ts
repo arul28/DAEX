@@ -1180,6 +1180,20 @@ export type AcpDialectBase = {
   /** Absent when the agent takes no reasoning effort through a config option. */
   readonly reasoningEffortOption?: AcpReasoningEffortOption;
 
+  /**
+   * Each model's effort levels, read from the model catalog the entry call
+   * reports (`session/new`'s `models.availableModels`), which names every
+   * model's full ids (`claude-opus-5-5-high`). The `thought_level` option
+   * describes only the current model, so without this every other model would
+   * show no effort picker until it was selected. Absent: the entry call's
+   * option is the only evidence, as for the other ACP providers.
+   */
+  readonly modelEfforts?: (args: {
+    models: readonly string[];
+    /** The entry call's `models` field, in the agent's own shape. */
+    sessionModels: unknown;
+  }) => ReadonlyMap<string, string[]>;
+
   readonly sessionIdPersistence: AcpSessionIdPersistence;
 
   readonly authProbe: AcpAuthProbe;

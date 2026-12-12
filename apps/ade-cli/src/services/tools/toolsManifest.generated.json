@@ -14,33 +14,33 @@
       "targets": {
         "darwin-arm64": {
           "package": "@openai/codex-darwin-arm64",
-          "version": "0.172.0-darwin-arm64",
-          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-darwin-arm64.tgz",
-          "integrity": "sha512-B239wE7pGeOmjylfqLymDIwuL4QgQR7pQZc5phHpZ3t8UVkno9AS3dNPEprm7AzZHw3kf2I6Uf+uOFfjGegELQ=="
+          "version": "0.177.1-darwin-arm64",
+          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.1-darwin-arm64.tgz",
+          "integrity": "sha512-fkt62/+9me24/hk4qhAR/1TZa32xDOIjk9G3kG2F1ylcopsKMnvGlKELkLk3iSJL8XAkQ/M7hZYGEvQdwAbNPA=="
         },
         "darwin-x64": {
           "package": "@openai/codex-darwin-x64",
-          "version": "0.172.0-darwin-x64",
-          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-darwin-x64.tgz",
-          "integrity": "sha512-hrL9NQwH9E0WqK8Yofqe6fipE1XDSXx/C2fwSOagXdTRcjYXOrfQ9fSCKaKZXr/xm43ATdsRSjGGAn8IJhGmhA=="
+          "version": "0.177.1-darwin-x64",
+          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.1-darwin-x64.tgz",
+          "integrity": "sha512-xlseFadMM06qv7w1YBlbgQY0Db7IFs4s6Eec7YKldioj9XiIk09nyhBIHatBVtk3nYWKzaU16e/emtLwniwQlw=="
         },
         "linux-arm64": {
           "package": "@openai/codex-linux-arm64",
-          "version": "0.172.0-linux-arm64",
-          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-linux-arm64.tgz",
-          "integrity": "sha512-qLH5VdeTkPlknWgKkU11IlGMyyxKXp9vcj65libT3Zp4P3Kt7gEbK4YDXlDBqWtA09+fGnIUpWERs6BaNo86DA=="
+          "version": "0.177.1-linux-arm64",
+          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.1-linux-arm64.tgz",
+          "integrity": "sha512-R9GrySDMC4AgfeBUp+bMJMOfxUVwXbIQukNxUbMmnM2g5A/+PxcirrrprxXmSSeWXPWET3m4DHSddtVyJMlnyw=="
         },
         "linux-x64": {
           "package": "@openai/codex-linux-x64",
-          "version": "0.172.0-linux-x64",
-          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-linux-x64.tgz",
-          "integrity": "sha512-YJq6Wz3PFXV5LZ0OQc3/o+gpM3pLmQ/8n8uM2zF/m0O/8zED+uSPT8Ln1KGRrqR8Q6eon9YdWlhueAunVTZ+eg=="
+          "version": "0.177.1-linux-x64",
+          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.1-linux-x64.tgz",
+          "integrity": "sha512-Mc+UOWLJuphmX1b19+VbfEF1nGslYIhrI5Rpn69LRFDmadZiC3GyfcV76y7VbT/7mh8/Kvkz9RRvtkceho5VGQ=="
         },
         "win32-x64": {
           "package": "@openai/codex-win32-x64",
-          "version": "0.172.0-win32-x64",
-          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-win32-x64.tgz",
-          "integrity": "sha512-48pULjlTwpBZ/TfbOnpnmloHaTQAYELbaiKHEX7qmrtLFIcnPigaNN3omyetPdAuvrRXrmNFRlKfvQme19ZmRA=="
+          "version": "0.177.1-win32-x64",
+          "tarball": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.1-win32-x64.tgz",
+          "integrity": "sha512-o/nWFQg8XjCLOZh+VU4iISUlZcosDO1kxY3e58Jr7ZCzXi5NH8num7XjAUudzPsXtXOPTl1HPmzhmGMU9VrYmg=="
         }
       }
     },
@@ -4563,6 +4563,57 @@
           "stripComponents": 1,
           "sha256": "e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f",
           "size": 37762649
+        }
+      }
+    },
+    {
+      "name": "asc",
+      "description": "App Store Connect CLI (rorkai/App-Store-Connect-CLI, MIT): one static binary per target.",
+      "entry": {
+        "kind": "binary",
+        "path": "asc",
+        "windowsPath": "asc.exe"
+      },
+      "targets": {
+        "darwin-arm64": {
+          "format": "file",
+          "package": "asc-darwin-arm64",
+          "version": "7.17.0",
+          "url": "https://github.com/rorkai/App-Store-Connect-CLI/releases/download/7.17.0/asc_7.17.0_macOS_arm64",
+          "sha256": "d4b1339903739da1c4142de8306e9c70b078b94e406124ae454eb5cdae5ffcf3",
+          "size": 52952576
+        },
+        "darwin-x64": {
+          "format": "file",
+          "package": "asc-darwin-x64",
+          "version": "7.17.0",
+          "url": "https://github.com/rorkai/App-Store-Connect-CLI/releases/download/7.17.0/asc_7.17.0_macOS_amd64",
+          "sha256": "208d730dda57b27cfcfc1f58b9cac8fdbe14194ab859bb2056b6b3cf98d967f0",
+          "size": 59782384
+        },
+        "linux-arm64": {
+          "format": "file",
+          "package": "asc-linux-arm64",
+          "version": "7.17.0",
+          "url": "https://github.com/rorkai/App-Store-Connect-CLI/releases/download/7.17.0/asc_7.17.0_linux_arm64",
+          "sha256": "d6cd2467276399a0f4175974de0d9737e824a10696a7f3ebe6b38d633f4ff3ba",
+          "size": 47579296
+        },
+        "linux-x64": {
+          "format": "file",
+          "package": "asc-linux-x64",
+          "version": "7.17.0",
+          "url": "https://github.com/rorkai/App-Store-Connect-CLI/releases/download/7.17.0/asc_7.17.0_linux_amd64",
+          "sha256": "cd7e6eaf83dbcb3b4e92fdd13b31ccbd65c044ed9b8ec9b0379d11cd013d52f9",
+          "size": 53325984
+        },
+        "win32-x64": {
+          "format": "file",
+          "package": "asc-win32-x64",
+          "version": "7.17.0",
+          "url": "https://github.com/rorkai/App-Store-Connect-CLI/releases/download/7.17.0/asc_7.17.0_windows_amd64.exe",
+          "sha256": "25ca93774c235d2f2f39d272353f7345f4d7b14c5798526224215f8e86330834",
+          "size": 54020096
         }
       }
     }

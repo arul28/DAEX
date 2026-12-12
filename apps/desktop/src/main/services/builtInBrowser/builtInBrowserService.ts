@@ -289,6 +289,21 @@ import {
   createBuiltInBrowserNetworkLog,
   type BuiltInBrowserNetworkLogStore,
 } from "./builtInBrowserCapabilities";
+import {
+  BoundedRingBuffer,
+  CDP_NETWORK_FLOOD_MAX_PER_WINDOW,
+  CONSOLE_DIAGNOSTIC_FLOOD_MAX_PER_WINDOW,
+  DIAGNOSTIC_FLOOD_WINDOW_MS,
+  DiagnosticFloodGate,
+  MAX_EVICTED_PENDING_NETWORK_REQUEST_IDS,
+  MAX_PENDING_NETWORK_REQUESTS,
+  NETWORK_DIAGNOSTIC_FLOOD_MAX_PER_WINDOW,
+  STATUS_EMIT_COALESCE_MS,
+  TAB_ACTIVITY_COALESCE_MS,
+  TAB_UNRESPONSIVE_LOG_THROTTLE_MS,
+  addBoundedSetEntry,
+  setBoundedMapEntry,
+} from "./builtInBrowserDiagnosticsGuard";
 import { devServerRegistry as sharedDevServerRegistry } from "../devServers/devServerRegistry";
 import type { DevServerRegistry } from "../devServers/devServerRegistry";
 import type {
@@ -676,12 +691,20 @@ export type BrowserTabState = {
   isolation: BrowserTabIsolation | null;
   webContents: WebContents;
   ownsWebContents: boolean;
-  consoleDiagnostics: BuiltInBrowserDiagnostics["console"];
-  networkDiagnostics: BuiltInBrowserDiagnostics["network"];
+  consoleDiagnostics: BoundedRingBuffer<BuiltInBrowserDiagnostics["console"][number]>;
+  networkDiagnostics: BoundedRingBuffer<BuiltInBrowserDiagnostics["network"][number]>;
+  consoleFloodGate: DiagnosticFloodGate;
+  consoleErrorFloodGate: DiagnosticFloodGate;
+  networkFloodGate: DiagnosticFloodGate;
+  cdpNetworkFloodGate: DiagnosticFloodGate;
+  unresponsive: boolean;
+  lastUnresponsiveLogAtMs: number;
   pendingNetworkRequests: Map<string, BrowserPendingNetworkRequest>;
+  /** Bounded set of IDs for in-flight requests evicted from `pendingNetworkRequests`. */
+  evictedPendingRequestIds: Set<string>;
   lastNetworkActivityAtMs: number;
   waiters: Set<() => void>;
-  actionTrace: BuiltInBrowserActionTraceEntry[];
+  actionTrace: BoundedRingBuffer<BuiltInBrowserActionTraceEntry>;
   groupLaneId: string | null;
   ownerLaneId: string | null;
   ownerChatSessionId: string | null;
@@ -791,6 +814,7 @@ export type BrowserTabState = {
   /** CDP owners that must keep the debugger attached between actions. */
   debuggerHolds: Set<BrowserDebuggerHoldOwner>;
   cdpListener: DebuggerMessageListener | null;
+  cdpDetachListener: DebuggerDetachListener | null;
   findRequestId: number | null;
   /**
    * In-flight `findInPage` waiters for this tab, each able to re-target itself
@@ -866,7 +890,6 @@ type BrowserPendingNetworkRequest = {
   url: string;
   method: string | null;
   resourceType: string | null;
-  startedAt: string;
   startedAtMs: number;
 };
 
@@ -1582,8 +1605,8 @@ export function createBuiltInBrowserService(args: {
     return service;
   };
 
-  const serviceForWindow = (win: BrowserWindow): WindowBrowserService =>
-    serviceForWindowCollection(win, collectionForWindow(win), { markActive: true });
+  const serviceForWindow = (win: BrowserWindow, activateSource = true): WindowBrowserService =>
+    serviceForWindowCollection(win, collectionForWindow(win), { markActive: activateSource });
 
   /**
    * The project browser a window is showing, for a call that names no project.
@@ -1593,7 +1616,7 @@ export function createBuiltInBrowserService(args: {
    * `hostWindowForProjectRoot`), that collection is the active one, and
    * re-marking the window's own would detach the view on screen.
    */
-  const serviceShownInWindow = (win: BrowserWindow): WindowBrowserService => {
+  const serviceShownInWindow = (win: BrowserWindow, activateSource = true): WindowBrowserService => {
     const activeKey = activeServiceKeyByWindow.get(win.id);
     const active = activeKey ? windowServices.get(activeKey) : null;
     if (
@@ -1603,7 +1626,7 @@ export function createBuiltInBrowserService(args: {
     ) {
       return active.service;
     }
-    return serviceForWindow(win);
+    return serviceForWindow(win, activateSource);
   };
 
   const activeService = (): WindowBrowserService => {
@@ -1668,13 +1691,18 @@ export function createBuiltInBrowserService(args: {
     const service = serviceForWindowCollection(win, collectionForProjectRoot(normalized), {
       // The window's own project, or a project no window is bound to that this
       // window's pane is showing: either way it is what is on screen.
-      markActive: projectRootsMatch(projectRootForWindow(win), normalized) || (activateSource && host.viaSource),
+      // A non-activating call (hide, stopInspect, read) must never steal active
+      // ownership and detach whichever collection is currently visible.
+      markActive: activateSource && (projectRootsMatch(projectRootForWindow(win), normalized) || host.viaSource),
     });
     service.attachToWindow(win);
     return service;
   };
 
-  const serviceForPersonalCollection = (sourceWindow?: BrowserWindow | null): WindowBrowserService => {
+  const serviceForPersonalCollection = (
+    sourceWindow?: BrowserWindow | null,
+    activateSource = true,
+  ): WindowBrowserService => {
     const activeWindow = activeWindowId == null
       ? null
       : windowClosedListeners.get(activeWindowId)?.win ?? null;
@@ -1718,10 +1746,10 @@ export function createBuiltInBrowserService(args: {
       win,
       collectionForProjectRoot(null, "personal"),
       // A renderer explicitly opening its personal browser owns the pane. A
-      // bridge action with no panel only needs a host for its parked surface;
-      // it must not switch the visible window away from the user's current
-      // project collection.
-      { markActive: isLiveWindow(sourceWindow) },
+      // bridge action with no panel, or a hide/stopInspect call, only needs a
+      // host for its parked surface and must not switch the visible window away
+      // from the user's current project collection.
+      { markActive: activateSource && isLiveWindow(sourceWindow) },
     );
     service.attachToWindow(win);
     return service;
@@ -1732,10 +1760,10 @@ export function createBuiltInBrowserService(args: {
     sourceWindow?: BrowserWindow | null,
     options: { activateSource?: boolean } = {},
   ): WindowBrowserService => {
-    if (requestsPersonalCollection(input)) return serviceForPersonalCollection(sourceWindow);
+    if (requestsPersonalCollection(input)) return serviceForPersonalCollection(sourceWindow, options.activateSource);
     const projectRoot = projectRootFromInput(input);
     if (projectRoot) return serviceForProjectRoot(projectRoot, sourceWindow, options.activateSource);
-    if (isLiveWindow(sourceWindow)) return serviceShownInWindow(sourceWindow);
+    if (isLiveWindow(sourceWindow)) return serviceShownInWindow(sourceWindow, options.activateSource);
     return activeService();
   };
 
@@ -2298,7 +2326,9 @@ export function createBuiltInBrowserService(args: {
       return serviceForInput(input, sourceWindow).showPanel(input);
     },
     setBounds(nextBounds: BuiltInBrowserBoundsArgs, sourceWindow?: BrowserWindow | null): Promise<BuiltInBrowserStatus> {
-      return serviceForInput(nextBounds, sourceWindow).setBounds(nextBounds);
+      // Hiding a collection must never mark it active or detach whichever other
+      // collection is currently visible in the window.
+      return serviceForInput(nextBounds, sourceWindow, { activateSource: nextBounds.visible }).setBounds(nextBounds);
     },
     navigate(input: BuiltInBrowserNavigateArgs, sourceWindow?: BrowserWindow | null): Promise<BuiltInBrowserStatus> {
       return serviceForInput(input, sourceWindow).navigate(input);
@@ -2456,7 +2486,7 @@ export function createBuiltInBrowserService(args: {
     ): Promise<BuiltInBrowserStatus> {
       const input = isLiveWindow(inputOrSourceWindow) ? null : inputOrSourceWindow ?? null;
       const win = sourceWindow ?? (isLiveWindow(inputOrSourceWindow) ? inputOrSourceWindow : null);
-      return serviceForInput(input, win).stopInspect(input ?? {});
+      return serviceForInput(input, win, { activateSource: false }).stopInspect(input ?? {});
     },
     captureScreenshot(inputOrSourceWindow?: BuiltInBrowserTabTargetArgs | BrowserWindow | null, sourceWindow?: BrowserWindow | null): Promise<BuiltInBrowserScreenshot> {
       const input = isLiveWindow(inputOrSourceWindow) ? {} : inputOrSourceWindow ?? {};
@@ -2975,8 +3005,11 @@ function createBuiltInBrowserWindowService(args: {
   let inspectTransition: Promise<unknown> = Promise.resolve();
   let browserSessionConfigured = false;
   let lastEmittedStatusKey: string | null = null;
+  let lastStatusEmitAtMs = Number.NEGATIVE_INFINITY;
+  let statusEmitTimer: ReturnType<typeof setTimeout> | null = null;
   let restoringTabs = false;
   let disposed = false;
+  const tabsByWebContentsId = new Map<number, BrowserTabState>();
   const configuredWebContents = new WeakSet<WebContents>();
   const renderProcessRecoveryTabs = new Set<string>();
   let configuredBrowserSession: ReturnType<typeof browserSessionForProfile> | null = null;
@@ -3012,7 +3045,15 @@ function createBuiltInBrowserWindowService(args: {
     }
   };
 
+  const cancelPendingStatusEmit = (): void => {
+    if (!statusEmitTimer) return;
+    clearTimeout(statusEmitTimer);
+    statusEmitTimer = null;
+  };
+
   const emitStatus = (): void => {
+    cancelPendingStatusEmit();
+    lastStatusEmitAtMs = Date.now();
     // Before the status is built: a claim, release or recording edge that got
     // us here may have to pin or free the tab's layout, and re-park it.
     reconcileRecordingViewports();
@@ -3045,6 +3086,31 @@ function createBuiltInBrowserWindowService(args: {
     if (key !== null && key === lastEmittedStatusKey) return;
     lastEmittedStatusKey = key;
     emit({ type: "status", status });
+  };
+
+  /**
+   * Leading + trailing throttle for page-driven passive events
+   * (`page-title-updated`, `did-navigate-in-page`, `did-start-loading`,
+   * `did-stop-loading`, `page-favicon-updated`). Normal single events still
+   * publish with 0 ms latency, while a runaway script mutating `document.title`
+   * or `history.replaceState` thousands of times a second collapses into at
+   * most one broadcast per {@link STATUS_EMIT_COALESCE_MS}.
+   */
+  const scheduleStatusEmit = (): void => {
+    if (disposed) return;
+    const elapsed = Date.now() - lastStatusEmitAtMs;
+    if (elapsed >= STATUS_EMIT_COALESCE_MS && !statusEmitTimer) {
+      emitStatus();
+      return;
+    }
+    if (statusEmitTimer) return;
+    const delayMs = Math.max(1, STATUS_EMIT_COALESCE_MS - Math.max(0, elapsed));
+    statusEmitTimer = setTimeout(() => {
+      statusEmitTimer = null;
+      if (disposed) return;
+      emitStatus();
+    }, delayMs);
+    statusEmitTimer.unref?.();
   };
 
   const emitError = (error: unknown): void => {
@@ -3246,9 +3312,46 @@ function createBuiltInBrowserWindowService(args: {
     return tab;
   };
 
+  const lookupLiveTabByWebContentsId = (id: number): BrowserTabState | null => {
+    const indexed = tabsByWebContentsId.get(id);
+    if (indexed) {
+      if (!indexed.webContents.isDestroyed()) return indexed;
+      tabsByWebContentsId.delete(id);
+      pruneDestroyedTabs();
+      return null;
+    }
+    for (const entry of tabs) {
+      if (entry.webContents.id !== id) continue;
+      if (entry.webContents.isDestroyed()) {
+        pruneDestroyedTabs();
+        return null;
+      }
+      tabsByWebContentsId.set(id, entry);
+      return entry;
+    }
+    return null;
+  };
+
   const tabForWebContents = (wc: WebContents): BrowserTabState | null => {
-    pruneDestroyedTabs();
-    return tabs.find((entry) => entry.webContents.id === wc.id) ?? null;
+    const id = wc.id;
+    if (typeof id !== "number" || !Number.isFinite(id)) return null;
+    const indexed = tabsByWebContentsId.get(id);
+    if (indexed && indexed.webContents === wc) {
+      if (!wc.isDestroyed()) return indexed;
+      tabsByWebContentsId.delete(id);
+      pruneDestroyedTabs();
+      return null;
+    }
+    for (const entry of tabs) {
+      if (entry.webContents !== wc) continue;
+      if (wc.isDestroyed()) {
+        pruneDestroyedTabs();
+        return null;
+      }
+      tabsByWebContentsId.set(id, entry);
+      return entry;
+    }
+    return null;
   };
 
   /** The pane shows this tab in a window the person can see (focused or not). */
@@ -3319,7 +3422,7 @@ function createBuiltInBrowserWindowService(args: {
     if (!tabs.includes(tab)) return;
     if (tab.faviconSourceUrl !== sourceUrl || tab.faviconUrl !== sourceUrl) return;
     tab.faviconUrl = dataUrl;
-    emitStatus();
+    scheduleStatusEmit();
   };
 
   const claimTabOwnerFromInput = (
@@ -3495,6 +3598,10 @@ function createBuiltInBrowserWindowService(args: {
     const asleep = tab.sleeping;
     if (!asleep || tab.webContents.isDestroyed()) return null;
     tab.sleeping = null;
+    // Keep the remembered URL until `did-navigate` commits it so an early
+    // `emitStatus()` (or a load that pauses on HTTP auth / fails) never
+    // persists `about:blank` or an empty URL over the tab's saved address.
+    tab.pendingRestoreUrl = asleep.url;
     const wc = tab.webContents;
     logger()?.info("built_in_browser.tab_woke", { tabId: tab.id });
     const history = (wc as unknown as {
@@ -3756,17 +3863,52 @@ function createBuiltInBrowserWindowService(args: {
     emit({ type: "selection-cleared", item: null, clearedAt: new Date().toISOString() });
   };
 
+  const tabActivityTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  const cancelPendingTabActivityNotify = (tabId: string): void => {
+    const timer = tabActivityTimers.get(tabId);
+    if (!timer) return;
+    clearTimeout(timer);
+    tabActivityTimers.delete(tabId);
+  };
+
   const notifyTabActivity = (tab: BrowserTabState | null): void => {
-    if (!tab || tab.webContents.isDestroyed() || tab.waiters.size === 0) return;
+    if (!tab) return;
+    cancelPendingTabActivityNotify(tab.id);
+    if (tab.webContents.isDestroyed() || tab.waiters.size === 0) return;
     const waiters = [...tab.waiters];
     tab.waiters.clear();
     for (const notify of waiters) notify();
   };
 
-  const noteNetworkActivity = (tab: BrowserTabState | null, happenedAtMs = Date.now()): void => {
+  /**
+   * Coalesced activity wakeup for high-frequency console/network/title streams.
+   * Prevents a runaway page firing thousands of console or fetch events per
+   * second from spinning `waitForLoadState` -> `withTemporaryDebugger` in a
+   * tight loop. Lifecycle transitions (`did-navigate`, `did-stop-loading`,
+   * `render-process-gone`) still call `notifyTabActivity` immediately.
+   */
+  const scheduleTabActivityNotify = (tab: BrowserTabState | null): void => {
+    if (disposed || !tab || tab.webContents.isDestroyed() || tab.waiters.size === 0) return;
+    if (tabActivityTimers.has(tab.id)) return;
+    const timer = setTimeout(() => {
+      tabActivityTimers.delete(tab.id);
+      if (disposed) return;
+      notifyTabActivity(tab);
+    }, TAB_ACTIVITY_COALESCE_MS);
+    timer.unref?.();
+    tabActivityTimers.set(tab.id, timer);
+  };
+
+  const noteNetworkActivity = (
+    tab: BrowserTabState | null,
+    happenedAtMs = Date.now(),
+    options: { immediate?: boolean } = {},
+  ): void => {
     if (!tab || tab.webContents.isDestroyed()) return;
     tab.lastNetworkActivityAtMs = happenedAtMs;
-    notifyTabActivity(tab);
+    if (options.immediate) notifyTabActivity(tab);
+    else scheduleTabActivityNotify(tab);
   };
 
   const waitForTabActivity = async (tab: BrowserTabState, timeoutMs: number): Promise<void> => {
@@ -3812,9 +3954,10 @@ function createBuiltInBrowserWindowService(args: {
   const diagnosticsTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   const emitTabDiagnostics = (tab: BrowserTabState): void => {
-    if (diagnosticsTimers.has(tab.id)) return;
+    if (disposed || tab.webContents.isDestroyed() || diagnosticsTimers.has(tab.id)) return;
     const timer = setTimeout(() => {
       diagnosticsTimers.delete(tab.id);
+      if (disposed || tab.webContents.isDestroyed()) return;
       publishTabDiagnostics(tab);
     }, DIAGNOSTICS_COALESCE_MS);
     timer.unref?.();
@@ -3828,8 +3971,29 @@ function createBuiltInBrowserWindowService(args: {
     diagnosticsTimers.delete(tabId);
   };
 
+  const logDiagnosticFloodSuppressed = (
+    tab: BrowserTabState,
+    channel: "console" | "network",
+    windowLimit: number,
+    suppressedTotal: number,
+  ): void => {
+    logger()?.warn("built_in_browser.diagnostic_flood_suppressed", {
+      tabId: tab.id,
+      channel,
+      windowLimit,
+      windowMs: DIAGNOSTIC_FLOOD_WINDOW_MS,
+      suppressedTotal,
+      urlOrigin: tab.webContents.isDestroyed() ? null : urlForBrowserLog(tab.webContents.getURL()),
+    });
+  };
+
   /** A navigation is a fresh page, so its predecessor's errors stop counting. */
   const resetTabDiagnosticCounts = (tab: BrowserTabState): void => {
+    tab.consoleFloodGate.reset();
+    tab.consoleErrorFloodGate.reset();
+    tab.networkFloodGate.reset();
+    tab.cdpNetworkFloodGate.reset();
+    tab.unresponsive = false;
     if (tab.consoleErrorCount === 0 && tab.failedRequestCount === 0) return;
     tab.consoleErrorCount = 0;
     tab.failedRequestCount = 0;
@@ -3839,71 +4003,179 @@ function createBuiltInBrowserWindowService(args: {
     publishTabDiagnostics(tab);
   };
 
-  const pushConsoleDiagnostic = (
+  const ingestConsoleMessage = (
     tab: BrowserTabState,
-    diagnostic: BuiltInBrowserDiagnostics["console"][number],
+    level: unknown,
+    message: unknown,
+    line: unknown,
+    sourceId: unknown,
   ): void => {
-    tab.consoleDiagnostics = [...tab.consoleDiagnostics, diagnostic].slice(-MAX_BROWSER_CONSOLE_DIAGNOSTICS);
-    if (diagnostic.level === "error") {
+    const normalizedLevel = normalizeConsoleLevel(level);
+    const nowMs = Date.now();
+    // Errors get their own independent flood gate so high-volume debug/info
+    // chatter never suppresses genuine console error diagnostics.
+    const gate = normalizedLevel === "error" ? tab.consoleErrorFloodGate : tab.consoleFloodGate;
+    const admission = gate.admit(nowMs);
+    if (!admission.allowed) {
+      if (normalizedLevel === "error") {
+        tab.consoleErrorCount += 1;
+        emitTabDiagnostics(tab);
+      }
+      if (admission.shouldLog) {
+        logDiagnosticFloodSuppressed(tab, "console", gate.limit, tab.consoleFloodGate.suppressedCount + tab.consoleErrorFloodGate.suppressedCount);
+      }
+      return;
+    }
+    tab.consoleDiagnostics.push({
+      level: normalizedLevel,
+      message: String(message ?? "").slice(0, 2_000),
+      sourceId: stringOrNull(sourceId),
+      line: optionalFiniteNumber(line),
+      column: null,
+      timestamp: new Date(nowMs).toISOString(),
+    });
+    if (normalizedLevel === "error") {
       tab.consoleErrorCount += 1;
       emitTabDiagnostics(tab);
     }
-    notifyTabActivity(tab);
+    scheduleTabActivityNotify(tab);
+  };
+
+  const recordNetworkDiagnostic = (
+    tab: BrowserTabState,
+    options: {
+      isFailure: boolean;
+      nowMs?: number;
+      build: () => BuiltInBrowserDiagnostics["network"][number];
+    },
+  ): void => {
+    const nowMs = options.nowMs ?? Date.now();
+    const admission = tab.networkFloodGate.admit(nowMs);
+    if (!admission.allowed) {
+      if (options.isFailure) {
+        tab.failedRequestCount += 1;
+        emitTabDiagnostics(tab);
+      }
+      if (admission.shouldLog) {
+        logDiagnosticFloodSuppressed(tab, "network", tab.networkFloodGate.limit, admission.suppressedTotal);
+      }
+      return;
+    }
+    tab.networkDiagnostics.push(options.build());
+    if (options.isFailure) {
+      tab.failedRequestCount += 1;
+      emitTabDiagnostics(tab);
+    }
+    scheduleTabActivityNotify(tab);
   };
 
   const pushNetworkDiagnostic = (
     tab: BrowserTabState,
     diagnostic: BuiltInBrowserDiagnostics["network"][number],
   ): void => {
-    tab.networkDiagnostics = [...tab.networkDiagnostics, diagnostic].slice(-MAX_BROWSER_NETWORK_DIAGNOSTICS);
     // A transport failure or a 4xx/5xx both read as "this page is broken" to
     // the person glancing at the corner card; a 304 or a 200 does not.
-    if (diagnostic.error != null || (diagnostic.statusCode != null && diagnostic.statusCode >= 400)) {
-      tab.failedRequestCount += 1;
-      emitTabDiagnostics(tab);
-    }
-    notifyTabActivity(tab);
+    const isFailure = diagnostic.error != null || (diagnostic.statusCode != null && diagnostic.statusCode >= 400);
+    recordNetworkDiagnostic(tab, {
+      isFailure,
+      build: () => diagnostic,
+    });
   };
 
   const tabForWebContentsId = (webContentsId: unknown): BrowserTabState | null => {
     const id = typeof webContentsId === "number" && Number.isFinite(webContentsId) ? webContentsId : null;
     if (id == null) return null;
-    pruneDestroyedTabs();
-    return tabs.find((entry) => entry.webContents.id === id) ?? null;
+    return lookupLiveTabByWebContentsId(id);
   };
 
-  const snapshotDiagnostics = (tab: BrowserTabState): BuiltInBrowserDiagnostics => ({
-    capturedAt: new Date().toISOString(),
-    pendingRequestCount: tab.pendingNetworkRequests.size,
-    console: tab.consoleDiagnostics.slice(-MAX_BROWSER_CONSOLE_DIAGNOSTICS),
-    network: tab.networkDiagnostics.slice(-MAX_BROWSER_NETWORK_DIAGNOSTICS),
-    // The full request log is opt-in, so an observation only carries it while
-    // `setNetworkLogging` is on for this tab. Keeps the default payload small.
-    ...(tab.networkLoggingEnabled
-      ? {
-          networkLog: {
-            enabled: true as const,
-            recordedCount: tab.networkLog.size,
-            droppedCount: tab.networkLog.droppedCount,
-            recent: tab.networkLog.list().slice(-BUILT_IN_BROWSER_OBSERVATION_NETWORK_LOG_LIMIT),
+  const snapshotDiagnostics = (tab: BrowserTabState): BuiltInBrowserDiagnostics => {
+    const suppressedConsole = tab.consoleFloodGate.suppressedCount + tab.consoleErrorFloodGate.suppressedCount;
+    const consoleSuppressedAtMs = Math.max(
+      tab.consoleFloodGate.suppressedAtMs ?? 0,
+      tab.consoleErrorFloodGate.suppressedAtMs ?? 0,
+    ) || Date.now();
+    const consoleEntries = suppressedConsole > 0
+      ? [
+          ...tab.consoleDiagnostics.toArray(Math.max(0, MAX_BROWSER_CONSOLE_DIAGNOSTICS - 1)),
+          {
+            level: "warning" as const,
+            message: `Suppressed ${suppressedConsole} rapid console messages from this tab.`,
+            sourceId: null,
+            line: null,
+            column: null,
+            timestamp: new Date(consoleSuppressedAtMs).toISOString(),
           },
-        }
-      : {}),
-  });
+        ]
+      : tab.consoleDiagnostics.toArray(MAX_BROWSER_CONSOLE_DIAGNOSTICS);
+
+    const suppressedNetwork = tab.networkFloodGate.suppressedCount;
+    const networkEntries = suppressedNetwork > 0
+      ? [
+          ...tab.networkDiagnostics.toArray(Math.max(0, MAX_BROWSER_NETWORK_DIAGNOSTICS - 1)),
+          {
+            url: (tab.webContents.isDestroyed() ? null : urlForBrowserLog(tab.webContents.getURL())) ?? "about:blank",
+            method: null,
+            resourceType: null,
+            statusCode: null,
+            error: `Suppressed ${suppressedNetwork} rapid network diagnostics from this tab.`,
+            startedAt: null,
+            endedAt: new Date(tab.networkFloodGate.suppressedAtMs ?? Date.now()).toISOString(),
+            durationMs: null,
+          },
+        ]
+      : tab.networkDiagnostics.toArray(MAX_BROWSER_NETWORK_DIAGNOSTICS);
+
+    return {
+      capturedAt: new Date().toISOString(),
+      pendingRequestCount: tab.pendingNetworkRequests.size,
+      console: consoleEntries,
+      network: networkEntries,
+      // The full request log is opt-in, so an observation only carries it while
+      // `setNetworkLogging` is on for this tab. Keeps the default payload small.
+      ...(tab.networkLoggingEnabled
+        ? {
+            networkLog: {
+              enabled: true as const,
+              recordedCount: tab.networkLog.size,
+              droppedCount: tab.networkLog.droppedCount,
+              recent: tab.networkLog.list().slice(-BUILT_IN_BROWSER_OBSERVATION_NETWORK_LOG_LIMIT),
+            },
+          }
+        : {}),
+    };
+  };
+
+  const inFlightNetworkRequestCount = (tab: BrowserTabState): number =>
+    tab.pendingNetworkRequests.size + tab.evictedPendingRequestIds.size;
 
   const trackNetworkRequestStart = (details: Record<string, unknown>): void => {
     const tab = tabForWebContentsId(details.webContentsId);
     if (!tab) return;
-    const requestId = requestIdFromWebRequestDetails(details) ?? randomUUID();
+    const requestId = requestIdFromWebRequestDetails(details);
     const startedAtMs = Date.now();
-    tab.pendingNetworkRequests.set(requestId, {
-      id: requestId,
-      url: stringOrNull(details.url) ?? "about:blank",
-      method: stringOrNull(details.method),
-      resourceType: stringOrNull(details.resourceType),
-      startedAt: new Date().toISOString(),
-      startedAtMs,
-    });
+    // Only track requests that carry an id we can match on completion/error;
+    // orphan UUIDs would stay stuck in `pendingNetworkRequests` until evicted.
+    if (requestId) {
+      // Electron reuses `details.id` across HTTP redirects: if an evicted
+      // request redirects, remove its evicted marker before re-inserting into
+      // the detail map so it is never counted twice.
+      tab.evictedPendingRequestIds.delete(requestId);
+      const evictedIds = setBoundedMapEntry(
+        tab.pendingNetworkRequests,
+        requestId,
+        {
+          id: requestId,
+          url: stringOrNull(details.url) ?? "about:blank",
+          method: stringOrNull(details.method),
+          resourceType: stringOrNull(details.resourceType),
+          startedAtMs,
+        },
+        MAX_PENDING_NETWORK_REQUESTS,
+      );
+      for (const evictedId of evictedIds) {
+        addBoundedSetEntry(tab.evictedPendingRequestIds, evictedId, MAX_EVICTED_PENDING_NETWORK_REQUEST_IDS);
+      }
+    }
     noteNetworkActivity(tab, startedAtMs);
   };
 
@@ -3912,20 +4184,27 @@ function createBuiltInBrowserWindowService(args: {
     if (!tab) return;
     const requestId = requestIdFromWebRequestDetails(details);
     const pending = requestId ? tab.pendingNetworkRequests.get(requestId) ?? null : null;
-    if (requestId) tab.pendingNetworkRequests.delete(requestId);
+    if (requestId) {
+      tab.pendingNetworkRequests.delete(requestId);
+      tab.evictedPendingRequestIds.delete(requestId);
+    }
     const endedAtMs = Date.now();
     const statusCode = optionalFiniteNumber(details.statusCode);
     noteNetworkActivity(tab, endedAtMs);
     if (!error && statusCode != null && statusCode < 400) return;
-    pushNetworkDiagnostic(tab, {
-      url: stringOrNull(details.url) ?? pending?.url ?? "about:blank",
-      method: stringOrNull(details.method) ?? pending?.method ?? null,
-      resourceType: stringOrNull(details.resourceType) ?? pending?.resourceType ?? null,
-      statusCode,
-      error,
-      startedAt: pending?.startedAt ?? null,
-      endedAt: new Date(endedAtMs).toISOString(),
-      durationMs: pending ? Math.max(0, endedAtMs - pending.startedAtMs) : null,
+    recordNetworkDiagnostic(tab, {
+      isFailure: true,
+      nowMs: endedAtMs,
+      build: () => ({
+        url: stringOrNull(details.url) ?? pending?.url ?? "about:blank",
+        method: stringOrNull(details.method) ?? pending?.method ?? null,
+        resourceType: stringOrNull(details.resourceType) ?? pending?.resourceType ?? null,
+        statusCode,
+        error,
+        startedAt: pending ? new Date(pending.startedAtMs).toISOString() : null,
+        endedAt: new Date(endedAtMs).toISOString(),
+        durationMs: pending ? Math.max(0, endedAtMs - pending.startedAtMs) : null,
+      }),
     });
   };
 
@@ -3964,7 +4243,7 @@ function createBuiltInBrowserWindowService(args: {
       observationId: extra.observationId ?? null,
       error: extra.error == null ? null : errorMessage(extra.error),
     };
-    tab.actionTrace = [...tab.actionTrace, entry].slice(-MAX_BROWSER_TRACE_ENTRIES);
+    tab.actionTrace.push(entry);
     // Pushed as well as buffered: surfaces that caption "what the agent just
     // did" (the Work tab's corner card) would otherwise have to poll `getTrace`
     // on a timer to notice. Agent actions are human-paced, so this is a handful
@@ -4208,7 +4487,13 @@ function createBuiltInBrowserWindowService(args: {
     const exitCode = Number.isFinite(details.exitCode) ? `, exit code ${details.exitCode}` : "";
     const exitMessage = `${BRAND.NAME} browser tab renderer exited (${reason}${exitCode}).`;
     try {
+      tab.unresponsive = false;
       tab.pendingNetworkRequests.clear();
+      tab.evictedPendingRequestIds.clear();
+      tab.networkLoggingEnabled = false;
+      tab.networkLogPending.clear();
+      tab.debuggerHolds.clear();
+      removeTabCdpListener(tab);
       pushNetworkDiagnostic(tab, {
         url: crashedUrl,
         method: null,
@@ -4253,6 +4538,10 @@ function createBuiltInBrowserWindowService(args: {
     MANAGED_BROWSER_WEB_CONTENTS.add(wc);
     wc.once("destroyed", () => {
       MANAGED_BROWSER_WEB_CONTENTS.delete(wc);
+      const indexed = tabsByWebContentsId.get(wc.id);
+      if (indexed && indexed.webContents === wc) {
+        tabsByWebContentsId.delete(wc.id);
+      }
     });
     // Media that starts while the tab is heard (on screen, so unmuted) keeps
     // playing when the person leaves the tab; a new document starts over.
@@ -4350,14 +4639,7 @@ function createBuiltInBrowserWindowService(args: {
     wc.on("console-message", (_event, level, message, line, sourceId) => {
       const tab = tabForWebContents(wc);
       if (!tab) return;
-      pushConsoleDiagnostic(tab, {
-        level: normalizeConsoleLevel(level),
-        message: String(message ?? "").slice(0, 2_000),
-        sourceId: stringOrNull(sourceId),
-        line: optionalFiniteNumber(line),
-        column: null,
-        timestamp: new Date().toISOString(),
-      });
+      ingestConsoleMessage(tab, level, message, line, sourceId);
     });
     wc.setWindowOpenHandler((details) => {
       const opener = tabForWebContents(wc) ?? activeTab();
@@ -4459,19 +4741,20 @@ function createBuiltInBrowserWindowService(args: {
       }
       noteNetworkActivity(tab);
       if (tab) demoTrackRegistry.noteLoad(builtInBrowserRecordingKey(tab.id), "start");
-      emitStatus();
+      scheduleStatusEmit();
     });
     wc.on("did-stop-loading", () => {
       const tab = tabForWebContents(wc);
-      noteNetworkActivity(tab);
+      noteNetworkActivity(tab, Date.now(), { immediate: true });
       if (tab) demoTrackRegistry.noteLoad(builtInBrowserRecordingKey(tab.id), "end");
-      emitStatus();
+      scheduleStatusEmit();
     });
     wc.on("did-navigate", (_event, url: string) => {
       const tab = tabForWebContents(wc);
       notifyTabActivity(tab);
       if (tab) {
         tab.pendingRestoreUrl = null;
+        tab.evictedPendingRequestIds.clear();
         resetTabDiagnosticCounts(tab);
         // A URL means this is a real page now, not a launchpad.
         if (tab.isLaunchpad && originOrNull(url) != null) tab.isLaunchpad = false;
@@ -4535,7 +4818,7 @@ function createBuiltInBrowserWindowService(args: {
       tab.faviconSourceUrl = next;
       tab.faviconUrl = next;
       tab.faviconOrigin = wc.isDestroyed() ? null : originOrNull(wc.getURL());
-      emitStatus();
+      scheduleStatusEmit();
       void inlineTabFavicon(tab, next);
     });
     wc.on("found-in-page", (_event, result) => {
@@ -4565,15 +4848,53 @@ function createBuiltInBrowserWindowService(args: {
     });
     wc.on("did-navigate-in-page", () => {
       const tab = tabForWebContents(wc);
-      notifyTabActivity(tab);
+      scheduleTabActivityNotify(tab);
       if (tab?.id === lastSelectedTabId) {
         clearSelectionInternal();
       }
-      emitStatus();
+      scheduleStatusEmit();
     });
     wc.on("page-title-updated", () => {
-      notifyTabActivity(tabForWebContents(wc));
-      emitStatus();
+      scheduleTabActivityNotify(tabForWebContents(wc));
+      scheduleStatusEmit();
+    });
+    wc.on("unresponsive", () => {
+      const tab = tabForWebContents(wc);
+      if (!tab || wc.isDestroyed()) return;
+      tab.unresponsive = true;
+      const nowMs = Date.now();
+      const idleDebugger =
+        tab.agentActionsInFlight === 0
+        && !temporaryDebuggerBorrows.has(wc)
+        && tab.debuggerHolds.size === 0
+        && !(inspecting && inspectListenerWebContents === wc)
+        && wc.debugger.isAttached();
+      if (idleDebugger) {
+        try {
+          wc.debugger.detach();
+        } catch {
+          // ignore debugger detach races
+        }
+      }
+      const throttledBackground = !(visible && tab.id === activeTabId) && !needsParkedSurface(tab.id);
+      if (throttledBackground) {
+        setTabBackgroundThrottling(tab, true);
+      }
+      if (nowMs - tab.lastUnresponsiveLogAtMs >= TAB_UNRESPONSIVE_LOG_THROTTLE_MS) {
+        tab.lastUnresponsiveLogAtMs = nowMs;
+        logger()?.warn("built_in_browser.tab_unresponsive", {
+          tabId: tab.id,
+          urlOrigin: urlForBrowserLog(wc.getURL()),
+          detachedIdleDebugger: idleDebugger,
+          throttledBackground,
+        });
+      }
+    });
+    wc.on("responsive", () => {
+      const tab = tabForWebContents(wc);
+      if (!tab) return;
+      tab.unresponsive = false;
+      refreshDetachedTabThrottling(tab);
     });
     wc.on("render-process-gone", (_event, details) => {
       const tab = tabForWebContents(wc);
@@ -4679,18 +5000,25 @@ function createBuiltInBrowserWindowService(args: {
 
     const wc = nextView.webContents;
     configureBrowserWebContents(wc);
-    return {
+    const tab: BrowserTabState = {
       id: restoredId ?? `tab-${randomUUID()}`,
       view: nextView,
       isolation,
       webContents: wc,
       ownsWebContents: true,
-      consoleDiagnostics: [],
-      networkDiagnostics: [],
+      consoleDiagnostics: new BoundedRingBuffer(MAX_BROWSER_CONSOLE_DIAGNOSTICS),
+      networkDiagnostics: new BoundedRingBuffer(MAX_BROWSER_NETWORK_DIAGNOSTICS),
+      consoleFloodGate: new DiagnosticFloodGate({ maxPerWindow: CONSOLE_DIAGNOSTIC_FLOOD_MAX_PER_WINDOW }),
+      consoleErrorFloodGate: new DiagnosticFloodGate({ maxPerWindow: CONSOLE_DIAGNOSTIC_FLOOD_MAX_PER_WINDOW }),
+      networkFloodGate: new DiagnosticFloodGate({ maxPerWindow: NETWORK_DIAGNOSTIC_FLOOD_MAX_PER_WINDOW }),
+      cdpNetworkFloodGate: new DiagnosticFloodGate({ maxPerWindow: CDP_NETWORK_FLOOD_MAX_PER_WINDOW }),
+      unresponsive: false,
+      lastUnresponsiveLogAtMs: Number.NEGATIVE_INFINITY,
       pendingNetworkRequests: new Map(),
+      evictedPendingRequestIds: new Set(),
       lastNetworkActivityAtMs: Date.now(),
       waiters: new Set(),
-      actionTrace: [],
+      actionTrace: new BoundedRingBuffer(MAX_BROWSER_TRACE_ENTRIES),
       groupLaneId: null,
       ownerLaneId: null,
       ownerChatSessionId: null,
@@ -4729,10 +5057,13 @@ function createBuiltInBrowserWindowService(args: {
       failedRequestCount: 0,
       debuggerHolds: new Set(),
       cdpListener: null,
+      cdpDetachListener: null,
       findRequestId: null,
       findWaiters: new Set(),
       lastPanelRect: null,
     };
+    tabsByWebContentsId.set(wc.id, tab);
+    return tab;
   };
 
   const createTabState = (
@@ -7051,6 +7382,11 @@ function createBuiltInBrowserWindowService(args: {
     assignTabGroupLane(tab, input);
     armAgentNavigationGuard(tab, input);
     const wc = tab.webContents;
+    // Clear sleep state BEFORE attaching the view so `attachViewsToCurrentWindow`
+    // never fires a racing `wakeTab(oldUrl)` right ahead of `loadUrlSafely(targetUrl)`.
+    tab.sleeping = null;
+    tab.lastUsedAtMs = Date.now();
+    setTabBackgroundThrottling(tab, false);
     attachViewsToCurrentWindow();
     void noteDemoAction(tab, input, "navigate", { label: demoUrlHost(targetUrl) });
     addSentryBreadcrumb("browser", "navigate: loading", { origin: urlForBrowserLog(targetUrl) });
@@ -7420,10 +7756,16 @@ function createBuiltInBrowserWindowService(args: {
       await sendDebuggerCommand(wc, "Runtime.removeBinding", { name: INSPECT_BINDING_NAME }).catch(() => {});
       await frameInspector.stop(wc);
       if (ownsInspectDebugger) {
-        try {
-          if (wc.debugger.isAttached()) wc.debugger.detach();
-        } catch {
-          // ignore debugger detach races
+        const held = (tabForWebContents(wc)?.debuggerHolds.size ?? 0) > 0;
+        const borrow = temporaryDebuggerBorrows.get(wc);
+        if (borrow && !held) {
+          borrow.attachedHere = true;
+        } else if (!held) {
+          try {
+            if (!wc.isDestroyed() && wc.debugger.isAttached()) wc.debugger.detach();
+          } catch {
+            // ignore debugger detach races
+          }
         }
       }
     }
@@ -7602,9 +7944,10 @@ function createBuiltInBrowserWindowService(args: {
     const tab = targetTabFromInput(input, "No active browser tab. Open a tab before reading browser trace.");
     prepareAgentReadTab(tab, input);
     const limit = normalizeTraceLimit(input.limit);
+    const allTraceEntries = tab.actionTrace.toArray();
     const entries = sessionEntry
-      ? tab.actionTrace.filter((entry) => entry.sessionId === sessionEntry.id)
-      : tab.actionTrace;
+      ? allTraceEntries.filter((entry) => entry.sessionId === sessionEntry.id)
+      : allTraceEntries;
     return {
       tabId: tab.id,
       sessionId: sessionEntry?.id ?? null,
@@ -8121,21 +8464,38 @@ function createBuiltInBrowserWindowService(args: {
   const ensureTabCdpListener = (tab: BrowserTabState): void => {
     if (tab.cdpListener) return;
     const listener = tabCdpMessageListener(tab);
+    const detachListener: DebuggerDetachListener = (_event, reason) => {
+      if (tab.cdpDetachListener !== detachListener) return;
+      const hadNetworkLogging = tab.networkLoggingEnabled;
+      tab.networkLoggingEnabled = false;
+      tab.networkLogPending.clear();
+      tab.debuggerHolds.clear();
+      removeTabCdpListener(tab);
+      logger()?.debug("built_in_browser.tab_debugger_detached", { tabId: tab.id, reason });
+      if (hadNetworkLogging && !disposed) scheduleStatusEmit();
+    };
     tab.cdpListener = listener;
+    tab.cdpDetachListener = detachListener;
     try {
       tab.webContents.debugger.on("message", listener);
+      tab.webContents.debugger.on("detach", detachListener);
     } catch (error) {
-      tab.cdpListener = null;
+      removeTabCdpListener(tab);
       throw error;
     }
   };
 
   const removeTabCdpListener = (tab: BrowserTabState): void => {
     const listener = tab.cdpListener;
-    if (!listener) return;
+    const detachListener = tab.cdpDetachListener;
     tab.cdpListener = null;
+    tab.cdpDetachListener = null;
+    if (!listener && !detachListener) return;
     try {
-      if (!tab.webContents.isDestroyed()) tab.webContents.debugger.off("message", listener);
+      if (!tab.webContents.isDestroyed()) {
+        if (listener) tab.webContents.debugger.off("message", listener);
+        if (detachListener) tab.webContents.debugger.off("detach", detachListener);
+      }
     } catch {
       // ignore listener detach races
     }
@@ -8186,8 +8546,11 @@ function createBuiltInBrowserWindowService(args: {
     // here — the single choke point for close, crash-prune and dispose — rather
     // than leaving the chat's hand raised against a tab that no longer exists.
     endHandoffForClosedTab(tab);
-    // Nothing may publish a tally for a tab that is going away.
+    // Nothing may publish a tally or activity wakeup for a tab that is going away.
     cancelPendingTabDiagnostics(tab.id);
+    cancelPendingTabActivityNotify(tab.id);
+    const indexed = tabsByWebContentsId.get(tab.webContents.id);
+    if (indexed === tab) tabsByWebContentsId.delete(tab.webContents.id);
     if (tab.recording) {
       tab.recording.abort();
       tab.recording = null;
@@ -8197,9 +8560,18 @@ function createBuiltInBrowserWindowService(args: {
     captureHoldCounts.delete(tab.id);
     resolveWarmWaiters(tab.id);
     tab.networkLoggingEnabled = false;
+    tab.pendingNetworkRequests.clear();
+    tab.evictedPendingRequestIds.clear();
     tab.networkLogPending.clear();
     tab.debuggerHolds.clear();
     removeTabCdpListener(tab);
+    try {
+      if (!tab.webContents.isDestroyed() && tab.webContents.debugger.isAttached()) {
+        tab.webContents.debugger.detach();
+      }
+    } catch {
+      // ignore debugger detach races
+    }
   };
 
   async function selectPoint(input: BuiltInBrowserSelectPointArgs): Promise<BuiltInBrowserSelectResult> {
@@ -8268,6 +8640,11 @@ function createBuiltInBrowserWindowService(args: {
 
   function dispose(): void {
     disposed = true;
+    cancelPendingStatusEmit();
+    for (const timer of diagnosticsTimers.values()) clearTimeout(timer);
+    diagnosticsTimers.clear();
+    for (const timer of tabActivityTimers.values()) clearTimeout(timer);
+    tabActivityTimers.clear();
     for (const timer of chatIdleTimers.values()) clearTimeout(timer);
     chatIdleTimers.clear();
     tabCapabilities.stopRemoteWatches();
@@ -8316,6 +8693,7 @@ function createBuiltInBrowserWindowService(args: {
     }
     win = null;
     tabs = [];
+    tabsByWebContentsId.clear();
     browserSessions = [];
     activeTabId = null;
     releaseUnusedIsolatedSessions();
@@ -8402,6 +8780,8 @@ function createBuiltInBrowserWindowService(args: {
     detachDebuggerListeners(wc);
     if (!debuggerAttachedForInspect) return;
     debuggerAttachedForInspect = false;
+    const held = (tabForWebContents(wc)?.debuggerHolds.size ?? 0) > 0;
+    if (held) return;
     const borrow = temporaryDebuggerBorrows.get(wc);
     if (borrow) {
       borrow.attachedHere = true;
@@ -8733,7 +9113,8 @@ function createBuiltInBrowserWindowService(args: {
       if (borrow.depth === 0) {
         temporaryDebuggerBorrows.delete(wc);
         const held = (tabForWebContents(wc)?.debuggerHolds.size ?? 0) > 0;
-        if (borrow.attachedHere && !inspecting && !held) {
+        const inspectedHere = inspecting && inspectListenerWebContents === wc;
+        if (borrow.attachedHere && !inspectedHere && !held) {
           try {
             if (!wc.isDestroyed() && wc.debugger.isAttached()) wc.debugger.detach();
           } catch {
@@ -8924,7 +9305,7 @@ function createBuiltInBrowserWindowService(args: {
     remainingMs: number,
   ): number => {
     const loadState = normalizeLoadState(input.loadState);
-    if (loadState === "network-idle" && !tab.webContents.isLoading() && tab.pendingNetworkRequests.size === 0) {
+    if (loadState === "network-idle" && !tab.webContents.isLoading() && inFlightNetworkRequestCount(tab) === 0) {
       const idleRemainingMs = normalizeBrowserNetworkIdleMs(input.networkIdleMs) - (Date.now() - tab.lastNetworkActivityAtMs);
       if (idleRemainingMs > 0) return Math.max(1, Math.min(remainingMs, idleRemainingMs));
     }
@@ -8945,7 +9326,7 @@ function createBuiltInBrowserWindowService(args: {
     if (loadState) {
       if (loadState === "network-idle") {
         if (tab.webContents.isLoading()) return false;
-        if (tab.pendingNetworkRequests.size > 0) return false;
+        if (inFlightNetworkRequestCount(tab) > 0) return false;
         if (Date.now() - tab.lastNetworkActivityAtMs < normalizeBrowserNetworkIdleMs(input.networkIdleMs)) return false;
       }
       const readyState = await readDocumentReadyState(tab.webContents).catch(() => null);
@@ -9167,7 +9548,9 @@ function createBuiltInBrowserWindowService(args: {
       return;
     }
     restoringTabs = true;
-    const restoredTabs = saved.map((entry) => {
+    const activeIndex = activeSaved ? saved.indexOf(activeSaved) : -1;
+    const resolvedActiveIndex = activeIndex >= 0 ? activeIndex : 0;
+    const restoredTabs = saved.map((entry, index) => {
       const id = entry.id && !seenIds.has(entry.id) && !args.isTabIdLive?.(entry.id) ? entry.id : null;
       if (id) seenIds.add(id);
       // The same id after a restart, so an id an agent saved, or one in an
@@ -9178,25 +9561,51 @@ function createBuiltInBrowserWindowService(args: {
       tab.openedByLaneId = entry.openedByLaneId ?? null;
       tab.groupLaneId = entry.groupLaneId ?? null;
       tab.keptByPerson = entry.keptByPerson === true;
-      tab.pendingRestoreUrl = entry.url ?? null;
+      const savedUrl = entry.url ?? "about:blank";
+      const isActiveRestored = index === resolvedActiveIndex;
+      // Only the active tab loads eagerly at boot; inactive http(s) tabs
+      // restore asleep so a multi-tab workspace (or a broken background tab)
+      // never spins up N renderers at startup. Switching to the tab, previewing
+      // it, or targeting it from an agent wakes it transparently.
+      if (!isActiveRestored && /^https?:\/\//i.test(savedUrl)) {
+        tab.sleeping = {
+          url: savedUrl,
+          title: null,
+          entries: [],
+          index: -1,
+        };
+        tab.pendingRestoreUrl = null;
+      } else {
+        tab.pendingRestoreUrl = savedUrl;
+      }
       return tab;
     });
     tabs = restoredTabs;
-    const activeIndex = activeSaved ? saved.indexOf(activeSaved) : -1;
-    activeTabId = restoredTabs[activeIndex]?.id ?? restoredTabs[0]?.id ?? null;
+    activeTabId = restoredTabs[resolvedActiveIndex]?.id ?? restoredTabs[0]?.id ?? null;
+    const eagerTabs = restoredTabs
+      .map((tab, index) => ({ tab, url: saved[index]?.url ?? "about:blank" }))
+      .filter(({ tab }) => tab.sleeping == null);
+    const sleepingTabCount = restoredTabs.length - eagerTabs.length;
     logger()?.info("built_in_browser.tabs_restore_started", {
       collectionKey: args.collection.key,
       tabCount: restoredTabs.length,
+      eagerTabCount: eagerTabs.length,
+      sleepingTabCount,
       droppedAgentTabCount: restored.tabs.length - saved.length,
     });
-    const results = await Promise.allSettled(restoredTabs.map((tab, index) => (
-      loadUrlSafely(tab.webContents, saved[index]?.url ?? "about:blank")
-    )));
+    const results = await Promise.allSettled(eagerTabs.map(({ tab, url }) => {
+      if (!visible && !needsParkedSurface(tab.id)) {
+        setTabBackgroundThrottling(tab, detachedTabMayThrottle(tab));
+      }
+      return loadUrlSafely(tab.webContents, url);
+    }));
     restoringTabs = false;
     if (disposed) return;
     logger()?.info("built_in_browser.tabs_restore_completed", {
       collectionKey: args.collection.key,
       tabCount: restoredTabs.length,
+      eagerTabCount: eagerTabs.length,
+      sleepingTabCount,
       failedCount: results.filter((result) => result.status === "rejected").length,
     });
     emitStatus();

@@ -1386,6 +1386,8 @@ declare global {
          * is off. Absent on the web client, which records no replay.
          */
         getReplayConfig?: () => Promise<ProductAnalyticsReplayConfig | null>;
+        /** Shares this desktop window's active PostHog replay `$session_id` with main-process events. */
+        setReplaySessionId?: (sessionId: string | null) => Promise<void>;
       };
       app: {
         /**
@@ -5101,6 +5103,10 @@ declare global {
           args: FilesReadFileRangeArgs,
           pin: OpenProjectBinding,
         ) => Promise<FilesReadFileRangeResult>;
+        readHarnessArtifact?: (
+          args: import("../shared/harnessArtifactPaths").FilesReadHarnessArtifactArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<import("../shared/harnessArtifactPaths").HarnessArtifactContent>;
         gitBlame: (
           args: FilesGitBlameArgs,
           pin: OpenProjectBinding,
@@ -5403,7 +5409,7 @@ declare global {
         signOutAccountApp?: () => Promise<GitHubAccountAppSignOutResult>;
         // Optional: an older remote runtime does not implement the budget read.
         // Callers must feature-detect and fall back to their own local backoff.
-        getRequestBudget?: (pin: OpenProjectBinding) => Promise<GitHubRequestBudget>;
+        getRequestBudget?: (pin?: OpenProjectBinding | null) => Promise<GitHubRequestBudget>;
         // Optional for the same reason: an older runtime lacks the star check.
         isRepoStarred?: (pin: OpenProjectBinding) => Promise<GitHubRepoStarState>;
         detectRepo: (pin: OpenProjectBinding) => Promise<{ owner: string; name: string } | null>;
@@ -5907,6 +5913,28 @@ declare global {
           patch: Partial<import("../shared/types/macAppsIntegration").MacAppSettings>,
           pin?: OpenProjectBinding | null,
         ) => Promise<import("../shared/types/macAppsIntegration").MacAppStatus>;
+      };
+      /**
+       * The account's App Store Connect key: status, connect (checked with
+       * Apple first), verify, disconnect, and which computers get it. No
+       * method returns the key. Absent on a client that cannot reach a brain.
+       */
+      appStoreConnect?: {
+        getStatus: () => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        connect: (args: import("../shared/appStoreConnect").AppStoreConnectConnectArgs) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        verify: (args?: { teamId?: string }) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        disconnect: () => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        setWhere: (where: import("../shared/whereScope").WhereScope | null) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        setDefaultTeam: (teamId: string) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        removeTeam: (teamId: string) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        setProjectTeam: (args: { projectKey: string; teamId: string | null }) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        /** Local-only 1-click Apple ID onboarding (absent in remote webclient mode so passwords never leave this computer). */
+        appleIdStart?: (args: import("../shared/appStoreConnect").AppleIdSignInStartArgs) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
+        appleIdStatus?: (sessionId: string) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
+        appleIdSubmitCode?: (args: { sessionId: string; code: string }) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
+        appleIdSelectTeam?: (args: { sessionId: string; publicProviderId: string }) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
+        appleIdConfirmCreate?: (args: { sessionId: string; keyName?: string }) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
+        appleIdCancel?: (sessionId: string) => Promise<{ ok: true }>;
       };
       /** Account-wide Composio Platform app connections, Where/Projects scoping, and 3-tier approvals. */
       composioApps?: {

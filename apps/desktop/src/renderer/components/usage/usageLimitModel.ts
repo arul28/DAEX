@@ -257,10 +257,12 @@ function nextRestore(segments: LimitSegment[]): LimitCard["forecast"] {
 
 /** 5-hour before Weekly before Monthly; anything else keeps provider order. */
 export function orderLimitCards<T extends { label: string }>(cards: T[]): T[] {
+  // A provider-split bucket keeps its family ("Weekly · Gemini"): the family
+  // decides the order, the group only separates two cards of one family.
   const rank = (label: string) => {
-    if (/-min$|-hour$/.test(label)) return 0;
-    if (label === "Weekly") return 1;
-    if (label === "Monthly") return 2;
+    if (/^\d+(?:\.\d+)?-(?:min|hour)(?:\s|·|$)/.test(label)) return 0;
+    if (label === "Weekly" || label.startsWith("Weekly ·")) return 1;
+    if (label === "Monthly" || label.startsWith("Monthly ·")) return 2;
     return 3;
   };
   return [...cards].sort((a, b) => rank(a.label) - rank(b.label));
@@ -277,13 +279,26 @@ export function accountTightestCell(cells: readonly AccountWindowCell[]): Accoun
   );
 }
 
-/** Pick the primary plan card (Weekly → Monthly → first) and one secondary card. */
+/**
+ * Pick the primary plan card and one secondary card.
+ *
+ * A provider with one weekly window keeps it. A provider that splits its
+ * weekly quota into named buckets (Antigravity's Gemini and Claude & GPT) has
+ * no bare "Weekly", so the tile shows the tightest weekly bucket — the one
+ * that stops a chat first.
+ */
 export function selectPrimaryAndSecondaryCards(cards: readonly LimitCard[]): {
   primary: LimitCard | null;
   secondary: LimitCard | null;
 } {
   if (cards.length === 0) return { primary: null, secondary: null };
-  const primary = cards.find((card) => card.label === "Weekly")
+  const weekly = cards.filter((card) => card.label === "Weekly" || card.label.startsWith("Weekly ·"));
+  const tightestWeekly = weekly.reduce<LimitCard | null>(
+    (tightest, card) => (!tightest || card.percentUsed > tightest.percentUsed ? card : tightest),
+    null,
+  );
+  const primary = weekly.find((card) => card.label === "Weekly")
+    ?? tightestWeekly
     ?? cards.find((card) => card.label === "Monthly")
     ?? cards[0]!;
   const secondary = cards.find((card) => card !== primary) ?? null;

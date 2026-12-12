@@ -14,6 +14,7 @@
 // ---------------------------------------------------------------------------
 
 import type { ModelDescriptor, ModelProviderGroup } from "./modelRegistry";
+import { THINKING_LEVELS } from "./types/models";
 
 export const MODEL_MANIFEST_SCHEMA_VERSION = 1;
 
@@ -201,7 +202,7 @@ const ALLOWED_FAMILIES = new Set([
   "anthropic", "openai", "google", "mistral", "deepseek", "xai", "cursor", "factory", "qwen", "moonshot", "github-copilot", "devin", "antigravity", "muse",
 ]);
 const ALLOWED_AUTH_TYPES = new Set(["cli-subscription", "api-key", "oauth"]);
-const ALLOWED_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultracode"]);
+const ALLOWED_EFFORTS = new Set<string>(THINKING_LEVELS);
 const ALLOWED_SERVICE_TIERS = new Set(["fast"]);
 const MODEL_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/;
 const COLOR_PATTERN = /^#[0-9A-Fa-f]{6}$/;

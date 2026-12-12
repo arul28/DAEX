@@ -95,17 +95,39 @@ login per machine.
 | Cursor | `cursorAuth/accessToken` in Cursor's `state.vscdb` (not refreshed) | `cursor.com/api/usage-summary` with the `WorkosCursorSessionToken` cookie |
 | Copilot | `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`, Copilot `hosts.json`, else `gh auth token` (at most every 15 min) | `api.github.com/copilot_internal/user`; the SDK's account quota as fallback |
 | Grok | bearer in `~/.grok/auth.json` (`GROK_HOME`) or `GROK_OAUTH_TOKEN` | `cli-chat-proxy.grok.com/v1/billing?format=credits` |
-| OpenCode | `OPENCODE_API_KEY` or an OpenCode/Zen key in `auth.json`, else the Go console login in `opencode.db` | `opencode.ai/zen/go/v1/usage`, or the console status with `x-org-id` |
+| OpenCode | `OPENCODE_API_KEY` or an OpenCode/Zen key in `auth.json`; else the login in `opencode.db`, from OpenCode 2.0's `credential` table (where ADE's own panel signs in) or the 1.x `account` table; a pasted Zen key there reads Zen, not the Go plan | `opencode.ai/zen/go/v1/usage`, or the console status with `x-org-id`; an expired console access token is renewed through OpenCode's own device-token endpoint and the rotated pair is written back (see below) |
 | Kimi | Kimi Code's own token file, found as Kimi does (`shared/kimiCodeLogin.ts`); keyring logins not read | `{base}/usages` and `{base}/me` |
 | Muse | none; readings arrive over MSP from a running Muse chat (`usage/read`, `usage/changed`) | none (in-process only) |
 | Antigravity | none read by DAEX; agy uses its own sign-in (`antigravityLiveQuota.ts`) | `agy -p /usage` then `agy -p /credits` (`--output-format json`), headless from the pinned copy, 20 s each with a tree kill |
+
+**OpenCode's console login.** OpenCode 2.0 keeps the opencode.ai login in its
+`credential` table (`integration_id = 'opencode'`, an oauth `access`/`refresh`
+pair with the workspace in `metadata.orgID`) and can leave the 1.x `account`
+table without a session token, so a sign-in made from DAEX's own Providers
+panel is only visible through that row. DAEX reads both: a working `credential`
+login wins, `account` answers older stores, and a pasted Zen key in
+`credential` is used only when the store has no working console login, because
+it reads different meters.
+
+The Go console access token expires every three days. DAEX renews it with
+OpenCode's own device-token endpoint
+(`opencode.ai/console/auth/device/token`, `client_id=opencode-cli`) and writes
+the rotated access and refresh tokens back to the row it read them from — the
+`account` columns, or the `credential` row's JSON `value` — the same refresh
+the CLI runs on its next start. The write is conditional on the row still
+holding the refresh token it used, so a CLI login that refreshed first is
+never overwritten. A refresh that fails shows OpenCode with "console session
+expired; run `opencode` once to renew it" instead of hiding the provider.
 
 Antigravity is read on demand only: a read starts agy twice, so it runs while
 a usage surface is on screen (the poll context's `onScreen`, from the demand
 lease) or on a Refresh, at most once per 5 min (1 min for a Refresh), one at a
 time, and never on the timer or at launch. Other polls keep the snapshot's
 reading and its age. With no reading the popover shows a line and links to
-Google's page (`USAGE_READ_ELSEWHERE`), never an error.
+Google's page (`USAGE_READ_ELSEWHERE`), never an error. agy meters model
+families separately: "Gemini Models" and "Claude and GPT models" each report
+their own weekly and 5-hour buckets, so each becomes its own labelled window
+("Weekly · Gemini", "5-hour · Claude & GPT") rather than one merged bar.
 
 Gemini, Droid, Pi and Qwen have no remaining-quota source; their spend comes
 from history. Droid session credits come from the Factory API only with an
@@ -426,6 +448,33 @@ does.
   (accepts `--provider`, `--account`, and `--limit`; the same top-usage
   attribution renders inside the top-bar Usage provider tray, desktop/web
   Settings › Usage, and iPhone Settings › Usage).
+- **Side calls**: a chat's background helper requests (titles, next-prompt
+  suggestions, turn-end checks, continuity and handoff summaries, the scout
+  memory merge, Codex thread samples) are written with `recordSideCall` as rows
+  with `helperTask` set and `sessionId` = the chat they ran for. They count
+  toward that chat's dollars and tokens but not its `turns` (`helperCalls`,
+  `helperUsd` on session rows). No turn count anywhere includes them (summary,
+  cost breakdown, burn rates' `observedTurns`/`turnsPerPercent`, router trust
+  and efficiency threads, first-turn context); burn rates and cost breakdowns
+  do count their dollars; the daily research upload leaves them out entirely.
+  Their cache split is often unknown. Lane naming
+  before a chat exists is not recorded. New rows also carry the scout's
+  `botId`.
+- **Top chats (`--group-by session`)**: ranked by `apiEquivalentUsd`, and the
+  share shown is `shareOfUsd`, so order and percent agree; tokens show split
+  into fresh (input, cache writes, output) and cached (cache reads). Each row is
+  named from its own project's database (`turnUsageSessionDirectory.ts` opens
+  each listed project's database read-only, plus the scouts' and personal
+  chats' homes; a project no longer listed or a missing database leaves the
+  title empty), with `projectName`, `role` (chat, scout, subagent, automation,
+  personal), the scout (`botId`; the renderer adds its name from the scouts
+  list), and for a subagent the chat at the top of its parent chain
+  (`rootSessionTitle`, walked through the ledger's own rows). `link` opens the
+  row where it lives: the scout's page, or an owned session link (this
+  computer's machine key and the project's id). Rows are this computer's
+  ledger; the tray says "This computer". Clicking opens a chat of the open
+  project in Work, anything else through its link; every row with a link has
+  Copy link (desktop/web hover icon, iPhone long-press).
 
 ## Spend cap
 
@@ -487,7 +536,7 @@ account server's `/account/spend`
 | Grok | provider bill (xAI ticks) | weekly or monthly | plan % only |
 | Copilot | no (premium requests) | monthly | plan % only |
 | Devin | no (Windsurf credits) | no | nothing |
-| Antigravity | estimate (Gemini key) | no | nothing |
+| Antigravity | estimate (Gemini key) | 5-hour, weekly (per model family) | plan % only |
 
 "Estimate" needs the turn's tokens and a models.dev price; a turn with
 neither counts nothing. No CLI reports a turn's cost, so CLI dollars are never

@@ -426,6 +426,9 @@ export function pickRoute(input: RouterPickInput): RouterPick {
   const candidates: RouterDecision[] = [];
   for (const route of input.routes) {
     if (route.id === ref.id) continue;
+    // Never auto-route a normal task into 24h autonomous Persistent mode, while
+    // keeping persistent routes in the catalog so `findReferenceRoute` matches them.
+    if (route.effort === "persistent") continue;
     if (!allow.has(route.billing.kind)) continue;
     if (route.quality.score == null || route.quality.score < floor) continue;
     const trusted = input.trusted.has(trustKey(route)) || trustKey(route) === refFamily || route.quality.source === "aa_agent_row";

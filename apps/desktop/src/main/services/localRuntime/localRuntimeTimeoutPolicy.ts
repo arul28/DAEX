@@ -1,4 +1,5 @@
 import { DEMO_RECORDING_STOP_TIMEOUT_MS } from "../../../shared/demoVideo/demoContract";
+import { APP_STORE_CONNECT_CHECK_BUDGET_MS } from "../../../shared/appStoreConnect";
 import { LEDGER_WORKER_TIMEOUT_MS } from "../usage/usageLedgerWorkerClient";
 import { WINDOWS_DESKTOP_TYPE_MAX_TIMEOUT_MS } from "../../../shared/types/macDesktop";
 import { GIT_PULL_ACTION_TIMEOUT_MS, LANE_GIT_WRITE_ACTION_TIMEOUT_MS } from "../git/gitTimeouts";
@@ -382,6 +383,14 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   // A login leaves only after the account has its newest copy: several passes, each with a sync.
   ["provider_logins.setOnComputer", 120_000],
   ["provider_logins.signOutEverywhere", 120_000],
+  // The first check on a computer downloads DAEX's `asc` (about 50 MB), then
+  // asks Apple (its own limit is 25 s).
+  ["app_store_connect.connect", APP_STORE_CONNECT_CHECK_BUDGET_MS],
+  ["app_store_connect.verify", APP_STORE_CONNECT_CHECK_BUDGET_MS],
+  ["app_store_connect.appleIdStart", APP_STORE_CONNECT_CHECK_BUDGET_MS],
+  ["app_store_connect.appleIdSubmitCode", APP_STORE_CONNECT_CHECK_BUDGET_MS],
+  ["app_store_connect.appleIdSelectTeam", APP_STORE_CONNECT_CHECK_BUDGET_MS],
+  ["app_store_connect.appleIdConfirmCreate", APP_STORE_CONNECT_CHECK_BUDGET_MS],
   ["chat.suggestLaneNameFromPrompt", 120_000],
   ["chat.generateAutoLaneIdentity", 120_000],
   // A `needsTools` variable runs a read-only agent task (its own limit is 3 min).
@@ -418,6 +427,8 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   // service timed out" while the daemon kept building, so the session surfaced
   // minutes later with no error to explain it.
   ["ios_simulator.launch", IOS_SIMULATOR_LAUNCH_TIMEOUT_MS],
+  // An Expo preview installs dependencies, downloads Expo Go or compiles the app first.
+  ["ios_simulator.expoPreview", IOS_SIMULATOR_LAUNCH_TIMEOUT_MS],
   // The ADE Cloud iPhone: a build uploads the project and builds it there; a
   // start may wait for a free phone (`CLOUD_PHONE_CALL_TIMEOUT_MS`, `CLOUD_PHONE_BUILD_TIMEOUT_MS`).
   ["cloud_phone.launch", CLOUD_PHONE_BUILD_TIMEOUT_MS],
@@ -426,6 +437,7 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   ["cloud_phone.installApp", CLOUD_PHONE_BUILD_TIMEOUT_MS],
   ["cloud_phone.runTests", CLOUD_PHONE_BUILD_TIMEOUT_MS],
   ["cloud_phone.build", CLOUD_PHONE_BUILD_TIMEOUT_MS],
+  ["cloud_phone.release", CLOUD_PHONE_BUILD_TIMEOUT_MS],
   ["cloud_phone.buildLog", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.start", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.look", CLOUD_PHONE_CALL_TIMEOUT_MS],
@@ -434,6 +446,8 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   ["cloud_phone.logs", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.record", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.perf", CLOUD_PHONE_CALL_TIMEOUT_MS],
+  ["cloud_phone.tunnelStart", CLOUD_PHONE_CALL_TIMEOUT_MS],
+  ["cloud_phone.expoPreview", CLOUD_PHONE_BUILD_TIMEOUT_MS],
   // Builds into the lane's DerivedData like a launch, then installs.
   ["ios_simulator.installApp", IOS_SIMULATOR_LAUNCH_TIMEOUT_MS],
   // See IOS_SIMULATOR_PREVIEW_TIMEOUT_MS.

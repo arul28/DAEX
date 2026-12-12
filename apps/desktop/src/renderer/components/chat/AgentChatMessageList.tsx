@@ -316,7 +316,7 @@ import { contextCompactMergeKey, isManualCompactCommand, providerSupportsManualC
 import { terminalReasonLabel, formatTimedOutAfter, formatGrepTotalsPrefix } from "./chatEventDisplay";
 import { peekPendingSessionAnchor, takePendingSessionAnchor } from "../terminals/pendingSessionAnchors";
 import { ChatTurnFileChangesPanel, aggregateFiles } from "./ChatFileChangesPanel";
-import { formatTurnFoldHead, formatTurnFoldJobCount, formatTurnFoldLabel } from "../../../shared/chatTurnFold";
+import { formatTurnFoldHead, formatTurnFoldJobCount, formatTurnFoldLabel, TURN_FOLD_INTERRUPTED_FALLBACK } from "../../../shared/chatTurnFold";
 import { pluralCount } from "../../../shared/formatting";
 import { sameKeyList, sameMapContents, sameSetContents, useLatestCallback, useStableIdentity } from "../../lib/stableIdentity";
 import {
@@ -5826,16 +5826,6 @@ function TurnFoldRow({
     [checkpointSummary, fileEntries],
   );
   const duration = durationMs !== null && durationMs > 0 ? formatTurnDuration(durationMs) : null;
-  const label = formatTurnFoldLabel({
-    duration,
-    status: event.status,
-    toolCount,
-    fileCount,
-    subagentCount: event.subagentCount,
-    jobCount: event.jobCount,
-    failedJobCount: event.failedJobCount,
-    sourceCount,
-  });
   const jobCount = event.jobCount ?? 0;
   const failedJobCount = event.failedJobCount ?? 0;
   // The same icons the turn-end line used for these counts, so the fold reads
@@ -5863,6 +5853,23 @@ function TurnFoldRow({
       ? { key: "sources", text: pluralCount(sourceCount, "source"), icon: <Globe size={10} weight="bold" className="shrink-0 text-cyan-300/70" aria-hidden /> }
       : null,
   ].filter((count): count is { key: string; text: string; icon: React.ReactElement; tone?: string } => count !== null);
+  // A restart notice below already says this turn was cut off: the head is the
+  // counts only, not a second "Stopped after …". With no count to carry the
+  // line (a fold over one thought row), say the bare fact once.
+  const restartNoticeShown = event.restartNotice === true;
+  const head = formatTurnFoldHead({ duration, status: event.status, restartNoticeShown })
+    || (counts.length > 0 ? "" : TURN_FOLD_INTERRUPTED_FALLBACK);
+  const label = formatTurnFoldLabel({
+    duration,
+    status: event.status,
+    toolCount,
+    fileCount,
+    subagentCount: event.subagentCount,
+    jobCount: event.jobCount,
+    failedJobCount: event.failedJobCount,
+    sourceCount,
+    restartNoticeShown,
+  });
   // The checkpoint diff stays on the turn-end line; the fold only lists the
   // entry-derived files when there is no checkpoint to show them.
   const detailFileEntries = checkpointSummary ? EMPTY_WORK_LOG_ENTRIES : fileEntries;
@@ -5880,10 +5887,10 @@ function TurnFoldRow({
         className="inline-flex max-w-full items-center gap-1.5 rounded-md px-1.5 py-0.5 font-sans text-[length:calc(var(--chat-font-size)*11/14)] tabular-nums text-fg/50 outline-none transition-colors hover:text-fg/80 focus:outline-none focus-visible:ring-1 focus-visible:ring-violet-300/35"
       >
         <span className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap">
-          <span className="shrink-0">{formatTurnFoldHead({ duration, status: event.status })}</span>
-          {counts.map((count) => (
+          {head ? <span className="shrink-0">{head}</span> : null}
+          {counts.map((count, index) => (
             <span key={count.key} className={cn("inline-flex min-w-0 items-center gap-1", count.tone)} data-testid={`turn-fold-count-${count.key}`}>
-              <span className="shrink-0 text-fg/25" aria-hidden>{" · "}</span>
+              {head || index > 0 ? <span className="shrink-0 text-fg/25" aria-hidden>{" · "}</span> : null}
               {count.icon}
               <span className="shrink-0">{count.text.split(" ")[0]}</span>
               <span className="hidden shrink-0 @[30rem]:inline">{count.text.split(" ").slice(1).join(" ")}</span>
@@ -6106,6 +6113,7 @@ const EventRow = React.memo(function EventRow({
   assistantLabel,
   sessionProvider,
   resolveSpawnedChatProvider,
+  resolveSpawnedChatTitle,
   turnActive,
   sessionTurnActive,
   sessionEnded,
@@ -6266,6 +6274,7 @@ const EventRow = React.memo(function EventRow({
             assistantLabel,
             sessionProvider,
             resolveSpawnedChatProvider,
+            resolveSpawnedChatTitle,
             turnActive,
             sessionTurnActive,
             sessionEnded,
@@ -6508,9 +6517,10 @@ export function estimateTranscriptRowHeight(
     case "plan":
     case "error":
     case "todo_update":
+      return 96;
     case "subagent_spawn_anchor":
     case "subagent_result_card":
-      return 96;
+      return 56;
     case "background_job_line":
     case "background_job_group":
     case "codex_image_view":
@@ -6530,11 +6540,11 @@ export function estimateTranscriptRowHeight(
         const rows = event.members.length - 1;
         return (workflow.queued > 0 ? 22 : 0) + 30 + blocks * 22 + rows * 60 + workflow.foreign.length * 60;
       }
-      // Cards in one grid row share its height; rows stack with an 8px gap.
+      // Cards in one grid row share its height; rows stack with a 6px gap.
       const gridRows = Math.ceil(event.members.length / subagentCardGridColumns(event.members.length, width));
       // A long run leads with the rollup line (SubagentRunHeader) above its cards.
-      const headRow = event.members.length >= SUBAGENT_RUN_HEADER_MIN ? 26 : 0;
-      return headRow + gridRows * 96 + (gridRows - 1) * 8;
+      const headRow = event.members.length >= SUBAGENT_RUN_HEADER_MIN ? 24 : 0;
+      return headRow + gridRows * 56 + (gridRows - 1) * 6;
     }
     default:
       return ESTIMATED_ROW_HEIGHT;
@@ -7012,6 +7022,7 @@ function AgentChatMessageListMain({
   sessionModelLabel = null,
   sessionProvider = null,
   resolveSpawnedChatProvider,
+  resolveSpawnedChatTitle,
   hasOlderHistory = false,
   loadingOlderHistory = false,
   olderHistoryError = null,
@@ -8322,6 +8333,7 @@ function AgentChatMessageListMain({
   // Everything below — virtualization, measured heights, scroll anchoring, the
   // minimap, jumps — works on this list, so a folded row is simply not a row
   // until revealed, and a merged Thought member answers to its merged row.
+  const previousDrawnSubagentGridRowsRef = useRef<readonly TranscriptGroupedEnvelope[]>([]);
   const groupedRows = useMemo(() => {
     const turnFolded = applyChatTranscriptTurnFolds(
       presentedRows,
@@ -8382,8 +8394,25 @@ function AgentChatMessageListMain({
     const drawn = arranged.rows.filter((row) => !transcriptEventDrawsNothing(row.event, rowDrawContext)
       && !(calmTurnId && row.event.type === "reasoning" && row.event.turnId === calmTurnId)
       && !quietCtoTurnEnd(row));
-    return drawn.length === arranged.rows.length ? arranged.rows : drawn;
+    const filtered = drawn.length === arranged.rows.length ? arranged.rows : drawn;
+    // Re-group subagent cards that ended up adjacent after turn folds or
+    // non-drawing row filters so a parallel spawn never splits into 2 + 1 rows.
+    const regrouped = groupSubagentCardGrids(filtered, previousDrawnSubagentGridRowsRef.current);
+    previousDrawnSubagentGridRowsRef.current = regrouped;
+    return regrouped;
   }, [activeTurnId, checkpointDiffTurnIds, ctoSurface, foldedTurnEndKeys, openTurnFolds, presentedRows, rowDrawContext, scheduledWorkByTurnEndKey, sessionEnded, transcriptToolActivity, turnProofByRowKey, turnProofTimeline, turnSourcesByTurnId, showStreamingIndicator, turnFolds, unreadSince, wakeChainByAnchorKey, wakeChains, wakeTurnFoldIdByTurnEndKey, wakeTurnIds]);
+  // Merge pre-fold member mappings (covers cards inside closed folds so jumps
+  // can still reveal their fold) with post-fold mappings (covers grids merged
+  // after folds/filters).
+  const effectiveSubagentGridKeyByMemberKey = useMemo(() => {
+    const drawn = subagentCardGridKeyByMemberKey(groupedRows);
+    if (drawn.size === 0) return subagentGridKeyByMemberKey;
+    if (subagentGridKeyByMemberKey.size === 0) return drawn;
+    const merged = new Map(subagentGridKeyByMemberKey);
+    for (const [memberKey, gridKey] of drawn) merged.set(memberKey, gridKey);
+    return merged;
+  }, [groupedRows, subagentGridKeyByMemberKey]);
+  subagentGridKeyByMemberKeyRef.current = effectiveSubagentGridKeyByMemberKey;
   // A Thought row merged into the row before it answers to that row: jumps,
   // highlights, event anchors, inline proof, and scroll-memory anchors that
   // name it land on the merged row.
@@ -8461,7 +8490,7 @@ function AgentChatMessageListMain({
   const backgroundJobGroupKeyByMemberKey = backgroundJobGroupKeyByMemberKeyRef.current;
   const answerKeyByDuplicateKey = answerKeyByDuplicateKeyRef.current;
   const drawnRowKeyIndex = useMemo(() => buildDrawnRowKeyIndex(groupedRows, [
-    subagentGridKeyByMemberKey,
+    effectiveSubagentGridKeyByMemberKey,
     backgroundJobGroupKeyByMemberKey,
     answerKeyByDuplicateKey,
     thoughtRunKeyByMember,
@@ -8469,9 +8498,9 @@ function AgentChatMessageListMain({
   ]), [
     answerKeyByDuplicateKey,
     backgroundJobGroupKeyByMemberKey,
+    effectiveSubagentGridKeyByMemberKey,
     foldIdByHiddenRowKey,
     groupedRows,
-    subagentGridKeyByMemberKey,
     thoughtRunKeyByMember,
   ]);
   const drawnRowKeyIndexRef = useRef(drawnRowKeyIndex);
@@ -9488,8 +9517,11 @@ function AgentChatMessageListMain({
     const anchoredKey = presentedIndex >= 0 ? (presentedRows[presentedIndex]?.key ?? null) : null;
     const presentedKey = anchoredKey ? (answerKeyByDuplicateKeyRef.current.get(anchoredKey) ?? anchoredKey) : null;
     if (presentedKey && revealTurnFoldRow(presentedKey)) return;
-    const rowIndex = presentedKey
-      ? groupedRowKeys.indexOf(thoughtRunKeyByMemberKeyRef.current.get(presentedKey) ?? presentedKey)
+    const resolvedGridKey = presentedKey
+      ? (subagentGridKeyByMemberKeyRef.current.get(presentedKey) ?? presentedKey)
+      : null;
+    const rowIndex = resolvedGridKey
+      ? groupedRowKeys.indexOf(thoughtRunKeyByMemberKeyRef.current.get(resolvedGridKey) ?? resolvedGridKey)
       : -1;
     if (rowIndex >= 0) {
       const rowKey = groupedRows[rowIndex]?.key ?? null;
@@ -10488,6 +10520,7 @@ function AgentChatMessageListMain({
           assistantLabel={rowAssistantLabel}
           sessionProvider={sessionProvider}
           resolveSpawnedChatProvider={resolveSpawnedChatProvider}
+          resolveSpawnedChatTitle={resolveSpawnedChatTitle}
           turnActive={rowTurnActive}
           sessionTurnActive={sessionTurnActive}
           sessionEnded={sessionEnded}
@@ -10577,6 +10610,7 @@ function AgentChatMessageListMain({
         assistantLabel={rowAssistantLabel}
         sessionProvider={sessionProvider}
         resolveSpawnedChatProvider={resolveSpawnedChatProvider}
+        resolveSpawnedChatTitle={resolveSpawnedChatTitle}
         turnActive={rowTurnActive}
         sessionTurnActive={sessionTurnActive}
         sessionEnded={sessionEnded}
@@ -10620,7 +10654,7 @@ function AgentChatMessageListMain({
         turnWorkInFold={turnWorkInFold}
       />
     );
-  }, [activeTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, onChooseProviderFailureModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, runtimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
+  }, [activeTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, onChooseProviderFailureModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, resolveSpawnedChatTitle, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, runtimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
 
   // Compute the bottom spacer height for virtualized mode.
   const bottomSpacerHeight = useMemo(() => {

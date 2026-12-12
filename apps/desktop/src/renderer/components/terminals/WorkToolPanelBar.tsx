@@ -89,7 +89,7 @@ export function WorkToolPanelBar({
       noun={noun}
       color={tile.color}
       hold={hold}
-      agentActivity={hold ? null : mode === "agent" ? tile.activity?.text ?? null : idleLine}
+      agentActivity={hold ? null : mode === "agent" ? tile.activity?.text ?? `using the ${noun}` : idleLine}
       agentIdle={!hold && mode === "free"}
       onTakeOver={onTakeOver}
       onHandBack={onHandBack}

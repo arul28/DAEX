@@ -30,12 +30,14 @@ import {
   isProjectSettingsTab,
   isThisComputerOnlyTab,
   legacyTabAnchor,
+  settingsTabForRoute,
 } from "../settings/settingsManifest";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useAppStore } from "../../state/appStore";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
 import { ProjectSidebarSlot, useHasProjectSidebar } from "./projectSidebar/ProjectSidebarSlot";
+import { lastSettingsRoute, projectRouteKey, rememberSettingsRoute } from "./projectSidebar/settingsReturnRoute";
 import {
   BOUND_MACHINE_ENTRY_IDS,
   STANDALONE_TAB_IDS,
@@ -45,6 +47,7 @@ import {
   settingsTabPickerKind,
 } from "../settings/settingsTabContent";
 import { isIntegrationId } from "../settings/integrations/integrationBrand";
+import { keepCardInViewWhileSettling } from "../../lib/settingsAnchorLanding";
 
 /**
  * The settings shell. Tabs, ordering, deep links, and search all resolve
@@ -150,6 +153,7 @@ export function SettingsPage({
   // means This computer. The hosted web client has no "This computer", so it
   // keeps the single bound-machine view it always had.
   const machineParam = searchParams.get("machine");
+  const linksLaneRow = searchParams.has("lane");
   const machinesEnabled = !isWebClientMode();
   // Machine-level settings are for the person's own computers; ADE Cloud has its own place.
   const { machines, thisMachineDeviceName, settled: machinesSettled, listed: machinesListed } = useProjectMachines(active && machinesEnabled, { ownOnly: true });
@@ -169,6 +173,7 @@ export function SettingsPage({
   // it reads this binding through the resolver, refreshed here because this is
   // the surface that re-renders when the binding changes.
   const machineBound = useAppStore((state) => state.projectBinding) != null;
+  const activeRouteKey = useAppStore((state) => projectRouteKey(state.projectBinding?.key, state.project?.rootPath));
   // Installed during render because `isSettingAvailable` is consulted mid-render
   // (nav, search, the palette) and an effect would install it a render too late.
   // The effect exists only to take it back down on unmount, and only if it is
@@ -236,7 +241,17 @@ export function SettingsPage({
       ? defaultTab
       : null;
 
-  const [section, setSection] = useState<SettingsTabId>(resolvedTab ?? defaultTab);
+  const isBareSettingsUrl = !location.search && !location.hash;
+  const rememberedRoute = useMemo(() => {
+    if (!isBareSettingsUrl) return null;
+    const saved = lastSettingsRoute(activeRouteKey);
+    if (!saved) return null;
+    const savedTab = settingsTabForRoute(saved);
+    return tabs.some((tab) => tab.id === savedTab) ? saved : null;
+  }, [activeRouteKey, isBareSettingsUrl, tabs]);
+  const rememberedTab = rememberedRoute ? settingsTabForRoute(rememberedRoute) : null;
+
+  const [section, setSection] = useState<SettingsTabId>(resolvedTab ?? rememberedTab ?? defaultTab);
   // The machine the open page is about. Providers and Machines follow
   // `?machine=`; This computer's own pages (General, Appearance, Browser,
   // Apple devices, Advanced) are always This computer, whatever it says.
@@ -246,6 +261,27 @@ export function SettingsPage({
     : selectedMachine;
   const contentRef = useRef<HTMLDivElement | null>(null);
   const openProvider = searchParams.get("provider")?.trim() || providerIdFromHash(location.hash);
+
+  // Opening bare `/settings` restores the last Settings page + sub-page the
+  // person visited, unless a deeplink or caller asked for a specific target.
+  useEffect(() => {
+    if (!active || !isBareSettingsUrl || !rememberedRoute) return;
+    if (rememberedTab && rememberedTab !== section) setSection(rememberedTab);
+    navigate(rememberedRoute, { replace: true });
+  }, [active, isBareSettingsUrl, navigate, rememberedRoute, rememberedTab, section]);
+
+  // Remember every Settings page + sub-page while active so leaving Settings
+  // and returning from anywhere lands on the exact same page. Never let bare
+  // `/settings` overwrite an existing remembered route while async tabs (e.g.
+  // DAEX Cloud) or standalone filters are resolving.
+  useEffect(() => {
+    if (!active || location.pathname !== "/settings") return;
+    if (isBareSettingsUrl && (rememberedRoute || lastSettingsRoute(activeRouteKey))) return;
+    const route = isBareSettingsUrl
+      ? `/settings?tab=${encodeURIComponent(section)}`
+      : `${location.pathname}${location.search}${location.hash}`;
+    rememberSettingsRoute(route, activeRouteKey);
+  }, [active, activeRouteKey, isBareSettingsUrl, location.hash, location.pathname, location.search, rememberedRoute, section]);
 
   // Follow ?tab= when it changes underneath us (deeplinks, palette, tours).
   useEffect(() => {
@@ -361,6 +397,7 @@ export function SettingsPage({
     // below), not scrolled to its own anchor under the title.
     if (openProvider && entry.anchor === `ai-provider-${openProvider}`) return;
     let flashTimer: ReturnType<typeof setTimeout> | null = null;
+    let stopSettling: (() => void) | null = null;
     let observer: MutationObserver | null = null;
     let giveUpTimer: ReturnType<typeof setTimeout> | null = null;
     const stopWaiting = () => {
@@ -377,6 +414,8 @@ export function SettingsPage({
       // like it did nothing. One flash answers both.
       card.classList.add("ade-settings-flash");
       flashTimer = setTimeout(() => card.classList.remove("ade-settings-flash"), 1_200);
+      // A link to one lane's row (`?lane=`) scrolls to the row instead (the DAEX Cloud page).
+      if (!linksLaneRow) stopSettling = keepCardInViewWhileSettling(card, contentRef.current);
     };
     const frame = window.requestAnimationFrame(() => {
       const card = document.getElementById(entry.anchor);
@@ -401,8 +440,9 @@ export function SettingsPage({
       window.cancelAnimationFrame(frame);
       stopWaiting();
       if (flashTimer) clearTimeout(flashTimer);
+      stopSettling?.();
     };
-  }, [active, section, location.hash, location.key, openProvider]);
+  }, [active, section, location.hash, location.key, openProvider, linksLaneRow]);
 
   // A new tab, or a provider's page (on any machine or on ADE Cloud), opens at
   // the top, not wherever the last view was scrolled — unless the URL hash

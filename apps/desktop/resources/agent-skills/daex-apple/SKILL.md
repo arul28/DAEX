@@ -131,6 +131,13 @@ Use these directly; you do not need `--help` for them. `A="$DAEX_CLI_PATH"`.
 - `tools.helper` (`present`, `path`, `version`) is the check when every device
   call fails at once.
 
+## Expo apps
+
+For an Expo / React Native app, read the **daex-expo** skill:
+`daex expo preview --text` opens it in Expo Go with Fast Refresh (or
+compiles it when it has custom native code), and `daex expo init <dir>`
+makes a new one offline. Do not run `apple launch` on an Expo app on a Mac.
+
 ## "Start the app on a simulator" is one command
 
 ```bash
@@ -207,12 +214,14 @@ perf, shake, rotate, pinch (the other kind); both pass launch arguments and
 env values. A command that needs one, with no phone running, starts a phone
 that has it (`control orientation landscape`, `perf`, `control shake`, a
 `pinch` step, `test`); to pick ahead, `daex apple start --needs perf,orientation`.
-On the Free plan only the first kind exists: a command that needs the other
-is refused (402) with what a paid plan does and what to try instead. `daex
-apple status` with no phone running lists what a new phone does, what it does
-"when a command needs it", and what "only a paid plan's" does. **A running
-phone never changes:** if it lacks what you need, the refusal says to `daex
-apple stop` and run the command again (its apps and their data go with it).
+On the Free plan Kind A is available (including `tunnel` for
+`daex expo preview --machine cloud` with Expo Go + Fast Refresh): a command
+that needs Kind B is refused (402) with what a paid plan does and what to try
+instead. `daex apple status` with no phone running lists what a new phone does,
+what it does "when a command needs it", and what "only a paid plan's" does. **A
+running phone never changes:** if it lacks what you need, the refusal says to
+`daex apple stop` and run the command again (its apps and their data go with
+it).
 Plan the order: do the test-runner work and the rotate work on separate
 phones. Details, limits and what to do instead: `references/cloud-iphone.md`.
 
@@ -273,14 +282,14 @@ while you edit code and read screenshots. Before you start one:
    - `daex apple appearance dark|light`, `daex apple content-size accessibility-extra-large`,
      `daex apple control location 37.77,-122.42`.
 4. **Stop between looks.** Run `daex apple stop` whenever your next look is
-   more than about 2 minutes away (editing Swift, reading screenshots,
-   thinking): a new phone starts in about 10 seconds, while one left alone
-   runs on for 2 minutes, all counted. Never keep a phone up through a build.
-   Still run `stop` yourself when you are done: the stops DAEX makes by
-   itself are a safety net, and whichever comes first ends the phone. When
-   your turn ends, it stops your phone about 30 seconds later, unless the
-   person opened its controls, on any computer or the phone app (then 2
-   minutes after their last input; 5 on a Revyl phone). A
+   a couple of minutes away (editing Swift, reading screenshots, thinking): a
+   new phone starts in seconds, while one left alone keeps spending credits
+   until its idle stop timer fires (check live idle timers and credit rates
+   with `daex apple status --text` and `daex cloud status --text`). Never keep
+   a phone up through a build. Still run `stop` yourself when you are done:
+   the stops DAEX makes by itself are a safety net, and whichever comes first
+   ends the phone. When your turn ends, it stops your phone shortly after,
+   unless the person opened its controls on any computer or the phone app. A
    stopped phone keeps no apps: the next command starts a fresh one, and
    `launch` builds again (where the phone builds on itself, from a warm
    build folder: an unchanged app builds in seconds, launches in about a
@@ -320,10 +329,29 @@ For one command, `daex apple … --machine cloud`. What differs:
   Mac and `install --app` it.
   For an app built elsewhere, install its Simulator
   `.app` instead: `daex apple install --app <path>` (`--no-launch` installs
-  without starting it). From any machine, Expo builds one in its cloud:
-  `npx eas-cli build -p ios --profile <a profile with "ios": {"simulator": true}>`,
-  then unpack the archive it gives. React Native and Flutter
-  (`--simulator`) build one only on a Mac.
+  without starting it). For an Expo app on `ios@cloud`, use
+  `daex expo preview --machine cloud` (Expo Go + Fast Refresh over tunnel, on
+  Free and paid plans) or `daex apple launch --machine cloud --configuration
+  Release` when custom native code needs a compiled build (see **daex-expo**;
+  no Expo account needed). Bare React Native and Flutter (`--simulator`)
+  build a Simulator `.app` on a Mac.
+- **Release to TestFlight with no Mac:** `daex apple release --machine
+  cloud` archives this checkout (an Xcode project, or an Expo app), signs it
+  with the account's App Store Connect key, and sends it to App Store Connect.
+  TestFlight shows it once Apple has processed it (often 5 to 30 minutes). It
+  starts no phone and spends no credits, but it needs a paid plan, and it
+  takes 10 to 30 minutes. Flags: `--build-number <n>` (else a number from the
+  UTC time, higher each time), `--team <Apple team id>` (else the project's
+  team; for Expo, `ios.appleTeamId` in app.json), `--bundle-id <id>` (a check
+  only), `--path`, `--scheme`, `--configuration` (Release by default),
+  `--xcode`, `--clean`. If the account has no key, the answer says to run
+  `daex integrations connect appstore`. Never ask for the key in chat. The key
+  needs the Admin role so Xcode can sign for the App Store. A build number
+  that App Store Connect already has fails: run again with a higher
+  `--build-number`. A failed release names its build id for `daex apple
+  build-log`. A Mac on the account releases with Xcode there instead.
+- `--project-root <dir>` names the checkout a build uploads, before `apple`
+  or after the verb.
 - **A signed-in app for later phones (saved states):** a save costs about 5
   phone-minutes, a restore about 1, so save once and restore many times;
   never save out of habit. When the work needs the app signed in again and
@@ -345,17 +373,18 @@ For one command, `daex apple … --machine cloud`. What differs:
   own. `foreground` answers from the screen text. `act` takes the same words
   as the screen. `show` opens the chat's tools pane on this machine, as it
   does for a Mac's simulator.
-- Any command but `status`, `build` and `build-log` starts the phone (a read
-  like `snapshot` too). It stops by itself about 30 seconds after your turn
-  ends (2 minutes after a person's last input when they opened its controls),
-  after 2 minutes with no input (those minutes count), when the credits run out unless extra credits are on
-  (paid plans), and after 2 hours. `daex apple status --text` lists this
+- Any command but `status`, `build`, `release` and `build-log` starts the phone (a read
+  like `snapshot` too). It stops by itself shortly after your turn ends (unless
+  a person opened its controls), after its idle timeout with no input (idle
+  minutes count; read live timers and rates from `daex apple status --text` and
+  `daex cloud status --text`), when the credits run out unless extra credits
+  are on (paid plans), and at the session cap. `daex apple status --text` lists this
   period's phones with their minutes and how each ended. `daex cloud status`
   has the credits left, what the iPhone used (`iphone`) and every plan's
   (`plans`). Only the person changes the plan or extra credits, in Settings ›
   DAEX Cloud. A full-auto chat or an automation uses the phone only when the
-  person lets agents spend (the agent limits, as for hours); `build` and
-  `build-log` spend no credits.
+  person lets agents spend (the agent limits, as for hours); `build`,
+  `release` and `build-log` spend no credits.
 
 Working fast on it (measured: `snapshot` about 1 s, a step 2–3 s, a fresh
 phone 8–13 s, an app's first launch 6–10 s, though the first launch right

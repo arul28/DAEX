@@ -132,6 +132,14 @@ describe("resolveSpawnEndedTurnId", () => {
       expected: null,
     },
     {
+      label: "reports a turn a restart closed while it waited on the person (it reported nothing)",
+      history: () => {
+        const ended = lifecycle("done", "t1");
+        return [lifecycle("status", "t1"), { ...ended, event: { ...ended.event, waitedOnPerson: true } as AgentChatEvent }];
+      },
+      expected: "t1",
+    },
+    {
       label: "reports a done turn whose delivery failed",
       history: () => [lifecycle("done", "t1"), deliveryFailed("t1")],
       expected: "t1",

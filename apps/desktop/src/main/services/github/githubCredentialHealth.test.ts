@@ -150,6 +150,35 @@ describe("githubCredentialHealth", () => {
       ?.failure.kind).toBe("rate_limited");
   });
 
+  it("parks every bucket for a secondary limit, for its short wait only; a primary limit keeps its bucket", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-01T12:00:00.000Z"));
+    const hourlyReset = "2026-08-01T12:55:00.000Z";
+    // Secondary, no Retry-After: GitHub's guidance is one minute, never the hourly reset.
+    recordGithubCredentialFailure(appCandidate, {
+      kind: "rate_limited",
+      message: "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
+      retryAt: hourlyReset,
+    }, { limit: 5000, remaining: 4200, used: 800, resetAt: hourlyReset, resource: "core" });
+
+    expect(githubCredentialRateLimitCooldown(appCandidate, Date.now(), { resource: "core" })).not.toBeNull();
+    expect(githubCredentialRateLimitCooldown(appCandidate, Date.now(), { resource: "graphql" })).not.toBeNull();
+    // What PR refresh waits on: the one-minute pause, not the hourly reset.
+    expect(githubRequestBudget(Date.now(), [appCandidate]).retryAt).toBe("2026-08-01T12:01:00.000Z");
+    vi.setSystemTime(new Date("2026-08-01T12:01:01.000Z"));
+    expect(githubCredentialRateLimitCooldown(appCandidate, Date.now(), { resource: "core" })).toBeNull();
+    expect(githubCredentialRateLimitCooldown(appCandidate, Date.now(), { resource: "graphql" })).toBeNull();
+
+    // Primary: the spent REST quota waits for its reset while GraphQL still serves.
+    recordGithubCredentialFailure(appCandidate, {
+      kind: "rate_limited",
+      message: "API rate limit exceeded for user ID 1.",
+      retryAt: hourlyReset,
+    }, { limit: 5000, remaining: 0, used: 5000, resetAt: hourlyReset, resource: "core" });
+    expect(githubCredentialRateLimitCooldown(appCandidate, Date.now(), { resource: "core" })).not.toBeNull();
+    expect(githubCredentialRateLimitCooldown(appCandidate, Date.now(), { resource: "graphql" })).toBeNull();
+  });
+
   it("keeps permission-denied cooldowns resource-scoped", () => {
     const permissionDenied = {
       kind: "permission_denied",

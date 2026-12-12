@@ -77,13 +77,13 @@ Still bundled: `@cursor/sdk` (Cursor chats; small, reached by bare `import()`),
 | `apps/ade-cli/package-lock.json` | `codex`, `claude-code`, `opencode` |
 | `apps/desktop/package-lock.json` | `copilot` (paired with `@microsoft/copilot-sdk`, a desktop dependency; an SDK bump alone fails `tools:manifest:check`) |
 | `apps/ade-cli/scripts/muse-release.json` | `muse` (generation fails when its `sdkVersion` is not the locked `@muse-code/sdk`) |
-| `apps/ade-cli/scripts/pins/<tool>.json` | `droid`, `grok`, `qwen`, `kimi`, `devin`, `antigravity`, `pi`, `copilot-cli`, `cursor-cli`, `node` |
+| `apps/ade-cli/scripts/pins/<tool>.json` | `droid`, `grok`, `qwen`, `kimi`, `devin`, `antigravity`, `pi`, `copilot-cli`, `cursor-cli`, `node`, `ffmpeg`, `asc` |
 
 Lockfile pins carry `checkoutCopy: true`: a source checkout resolves them from
 `node_modules` and never downloads them.
 
 Pin formats: `npm-tarball` (SRI-checked, optional brotli `decompress` step for
-Grok), `file` (the download is the binary: Muse), `archive` (sha256 and size
+Grok), `file` (the download is the binary: Muse, `asc`), `archive` (sha256 and size
 checked **before** unpacking), `npm-tree` (every package at its lockfile path,
 no install scripts). An entry may name extra required `files` (Qwen's and
 Cursor's `script`, Pi's `module` and `cli`); an install that lacks one is not
@@ -332,7 +332,9 @@ CLI is only a sign of use; DAEX never runs it). Being in the cache is not a
 sign. OpenCode is also fetched when no agent is set up, since its free models
 are the only chat such a person can start. `ADE_TOOLS_PREFETCH` narrows it:
 `signals` (default), `used` (recent use only, for a DAEX Cloud computer whose
-sign-ins were all copied in) or `off`.
+sign-ins were all copied in) or `off`. `ON_DEMAND_ONLY_TOOLS` (`asc`, the App
+Store Connect CLI) is never picked, even after recent use: it downloads only
+when App Store work names it (`daex tools ensure asc`).
 
 A sign-in after launch runs the same rule (`agentToolSignInFetch.ts`, 1 s
 debounce): a login change, a key saved for Muse, Devin or Antigravity, or a

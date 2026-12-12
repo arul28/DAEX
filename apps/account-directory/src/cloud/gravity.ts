@@ -464,6 +464,8 @@ export function readDevice(value: unknown): CloudSponsoredDevice | null {
 }
 
 const IOS_APP_USER_AGENT = new RegExp(String.raw`^${PRODUCT_NAME_PATTERN}-iOS\/`);
+/** A DAEX desktop app's own user agent (`DAEX/1.2.3`, `ADE/` before the rename). */
+const DESKTOP_APP_USER_AGENT = new RegExp(String.raw`^(?:${PRODUCT_NAME_PATTERN})\/`);
 
 /**
  * The account's hashed email for Gravity, when this device may send it. The
@@ -640,6 +642,8 @@ export async function ownCloudComputer(env: GravityEnv, userId: string, value: u
 export const MIN_STOPPED_TURN_MS = 2 * 60_000;
 /** How long after a Cloud iPhone ends its linked chat may still show its reply-end card. */
 const RECENT_PHONE_END_MS = 2 * 60 * 60_000;
+/** Allow up to 10s of async send-request arrival lag (or app clock drift) against this server's clock. */
+const STOPPED_SEND_SKEW_MS = 10_000;
 /** How long a brand-new cloud launch links its first chat before its copy is saved. */
 const RECENT_LAUNCH_CHAT_MS = 24 * 60 * 60_000;
 
@@ -661,14 +665,40 @@ async function phoneLinkedToChat(env: GravityEnv, userId: string, phoneId: strin
 
 type EligiblePhone = { phoneId: string; live: boolean; linked: boolean };
 
+/** The reply-end ask's turn, for an ended phone's grace: its id and the app's word on when it began (ms, null: unsaid). */
+type RecentEndedTurn = { turnId: string; startedAt: number | null };
+
+/** The app's `turnStartedAt`: a positive ms time, else null. */
+const readTurnStartedAt = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+
+/**
+ * When the turn began, as best known: the earlier of the mark its ask at the
+ * send left (`ask:<turn>`, stamped when that ask arrived, which is late for a
+ * window that opened the chat mid-turn) and the app's `turnStartedAt`. Null
+ * when neither (an older app, or a send nobody asked at): the grace then holds
+ * as before. The app's word is trusted here: an earlier start only keeps a
+ * card the account would have had before this rule. Unlike
+ * `stoppedTurnCheck`, the turn's `cloud_sponsored_turns` row is no start: a
+ * prefetch writes it at the reply's end.
+ */
+async function turnBeganAt(env: GravityEnv, userId: string, chatId: string, turn: RecentEndedTurn): Promise<number | null> {
+  const mark = await env.DB.prepare("select min(at) as at from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id = ? and kind = 'reply'")
+    .bind(userId, chatId, `ask:${turn.turnId}`).first<{ at: number | null }>();
+  const starts = [mark?.at, turn.startedAt].filter((at): at is number => typeof at === "number" && Number.isFinite(at));
+  return starts.length ? Math.min(...starts) : null;
+}
+
 /**
  * The account's Cloud iPhone eligible for a chat's ad card:
  * - A live v3 credit phone named by `value` (exact `ownLivePhone` rule).
- * - When `allowRecentEnded` is true (reply-end / prefetch), also a v3 credit
+ * - When `recentEnded` names the turn (reply-end / prefetch), also a v3 credit
  *   phone linked to `chatId` in `cloud_phone_chats` that is still live OR ended
  *   within `RECENT_PHONE_END_MS` — even if the client missed polling it before
- *   the phone stopped mid-turn ("Side chat v2"). Never opens windows on old
- *   dead phones (> 2 h) or unlinked chats.
+ *   the phone stopped mid-turn ("Side chat v2"). An ended phone backs only a
+ *   turn that began before it ended (`turnBeganAt`): a turn sent after the
+ *   phone was gone has no phone minutes to discount, so it gets no card. Never
+ *   opens windows on old dead phones (> 2 h) or unlinked chats.
  */
 async function ownEligiblePhone(
   env: GravityEnv,
@@ -676,35 +706,39 @@ async function ownEligiblePhone(
   value: unknown,
   chatId: string,
   now: number,
-  allowRecentEnded: boolean,
+  recentEnded: RecentEndedTurn | null,
 ): Promise<EligiblePhone | null> {
   const liveId = await ownLivePhone(env, userId, value);
   if (liveId) return { phoneId: liveId, live: true, linked: false };
-  if (!allowRecentEnded) return null;
+  if (!recentEnded) return null;
   const since = now - RECENT_PHONE_END_MS;
   const explicitId = shortString(value, 160);
-  if (explicitId && ROW_ID.test(explicitId)) {
-    const row = await env.DB.prepare(`
-      select p.phone_id, p.state from cloud_phones p
+  type Row = { phone_id: string; state: string; ended_at: number | null };
+  const row = explicitId && ROW_ID.test(explicitId)
+    ? await env.DB.prepare(`
+      select p.phone_id, p.state, p.ended_at from cloud_phones p
       join cloud_phone_chats c on c.phone_id = p.phone_id and c.user_id = p.user_id
       where p.user_id = ? and p.phone_id = ? and c.chat_id = ? and p.credits = 1
         and (p.state = 'live' or (p.ended_at is not null and p.ended_at >= ?))
       limit 1
-    `).bind(userId, explicitId, chatId, since).first<{ phone_id: string; state: string }>();
-    return row ? { phoneId: row.phone_id, live: row.state === "live", linked: true } : null;
+    `).bind(userId, explicitId, chatId, since).first<Row>()
+    : await env.DB.prepare(`
+      select p.phone_id, p.state, p.ended_at from cloud_phone_chats c
+      join cloud_phones p on p.phone_id = c.phone_id and p.user_id = c.user_id
+      where c.user_id = ? and c.chat_id = ? and p.credits = 1
+        and (p.state = 'live' or (p.ended_at is not null and p.ended_at >= ?))
+      order by p.created_at desc limit 1
+    `).bind(userId, chatId, since).first<Row>();
+  if (!row) return null;
+  const live = row.state === "live";
+  if (!live && row.ended_at != null) {
+    const began = await turnBeganAt(env, userId, chatId, recentEnded);
+    // The app's clock against this server's: the same allowance a stopped turn gets.
+    if (began != null && began > row.ended_at + STOPPED_SEND_SKEW_MS) return null;
   }
-  const row = await env.DB.prepare(`
-    select p.phone_id, p.state from cloud_phone_chats c
-    join cloud_phones p on p.phone_id = c.phone_id and p.user_id = c.user_id
-    where c.user_id = ? and c.chat_id = ? and p.credits = 1
-      and (p.state = 'live' or (p.ended_at is not null and p.ended_at >= ?))
-    order by p.created_at desc limit 1
-  `).bind(userId, chatId, since).first<{ phone_id: string; state: string }>();
-  return row ? { phoneId: row.phone_id, live: row.state === "live", linked: true } : null;
+  return { phoneId: row.phone_id, live, linked: true };
 }
 
-/** Allow up to 10s of async send-request arrival lag against the client's 2-minute local stopped-turn rule. */
-const STOPPED_SEND_SKEW_MS = 10_000;
 const MIN_STOPPED_TURN_SERVER_MS = MIN_STOPPED_TURN_MS - STOPPED_SEND_SKEW_MS;
 
 /**
@@ -1051,7 +1085,8 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     // before its first model call.
     freeModelAdGate(env, userId, chatId, who, now, { reportedOpen: atSend }),
     early(ownCloudComputer(env, userId, body.instanceId)),
-    early(ownEligiblePhone(env, userId, body.phoneId, chatId, now, !atSend && !timed)),
+    // A chat-level warm-up (`turnId: "latest"`) names no turn, so it can't show the turn began before an ended phone.
+    early(ownEligiblePhone(env, userId, body.phoneId, chatId, now, !atSend && !timed && !prefetchLatest ? { turnId, startedAt: readTurnStartedAt(body.turnStartedAt) } : null)),
   ]);
   // Pricing v3 (`adPrice.ts`): every plan, the notice first, a chat that holds the cloud iPhone, and the request is a proof.
   const [v3, switchesRead] = await Promise.all([v3For(env, userId, settings), early(gravitySwitches(env, settings))]);
@@ -1620,15 +1655,18 @@ export type GravityAsk = {
   /**
    * Which request this is, for the owner's counts, each in its own columns so the reply's fill rates and the
    * formats' A/B test hold only the turn's first requests: `reply`, a turn's first; `retry`, its second
-   * (`claimRetry`); `card`, a timed or routed card (its request counted as `card_request` when reserved).
+   * (`claimRetry`); `card`, a timed or routed card (its request counted as `card_request` when reserved);
+   * `cover`, the server's own request for an uncovered DAEX Free Models call (`askFreeModelCoverage`).
    */
-  kind: "reply" | "retry" | "card";
+  kind: "reply" | "retry" | "card" | "cover";
 };
 
 /** The owner's counts when a request goes (`request`) and when it got a card (`fill`). */
 function askCounts(ask: Pick<GravityAsk, "kind" | "format" | "freeModel">): { request: string[]; fill: string[] } {
   const { kind, format, freeModel } = ask;
   if (kind === "card") return { request: [], fill: ["card_fill"] };
+  // A DAEX Free Models cover request (`askFreeModelCoverage`) has its own counts.
+  if (kind === "cover") return { request: [], fill: [] };
   if (kind === "retry") return { request: [`ad_retry:${format}`], fill: ["ad_retry_fill", `ad_retry_fill:${format}`] };
   return { request: [`ad_request:${format}`], fill: ["ad_fill", `ad_fill:${format}`, ...(freeModel ? ["fm_ad_fill"] : [])] };
 }
@@ -1709,6 +1747,98 @@ async function askGravity(env: GravityEnv, request: Request, ask: GravityAsk, no
   }
   if (ad) await countLater(env, now, userId, askCounts(ask).fill, waitUntil);
   return ad ? { ad } : { ad: null, reason: "no_fill" };
+}
+
+/** The day's own count of the server's coverage requests (`askFreeModelCoverage`): never a reply's. */
+const FREE_MODEL_COVER_DAILY: DailyRequest = { kind: "fm_cover_request", limit: ACCOUNT_DAILY_FREE_MODEL_ADS / 2 };
+
+/** The person watching a DAEX Free Models chat, as `/cloud/free-models/seen` (or a launch) last recorded them. */
+type FreeModelWatcher = { ip: string; ua: string | null; os: string | null; tracking: string | null };
+
+/**
+ * A user agent Gravity may see for the watcher: a browser's, or a DAEX app's. A launch's stand-in record
+ * holds the launching process's own (`node`), which reads as a bot: none is sent then.
+ */
+const watcherUa = (ua: string | null): string | null =>
+  ua && (/Mozilla\//.test(ua) || IOS_APP_USER_AGENT.test(ua) || DESKTOP_APP_USER_AGENT.test(ua)) ? ua : null;
+
+/**
+ * A DAEX Free Models call that Gravity refused as uncovered (`gravity_turn_uncovered`): no recent card request
+ * in the chat's session covers it. This happens to a turn that no app asked a card for: a launch's first
+ * message, a message from the CLI, an agent or a schedule, or a run longer than one card request covers. The
+ * server then asks Gravity for a card itself, under the chat's session, with the address and device of the
+ * person who watches the chat. A card it gets waits as the chat's `prefetch:latest`, so the next reply's end
+ * shows it, backing what that reply's own request verifies. This never starts the no-cards meter over: only a
+ * person's app does that. The waiting card's claim is the chat's lock: a call that finds another request's
+ * claim in flight (an agent's parallel steps) waits for that request instead of asking again. True when
+ * Gravity answered a request for the chat (a card or none), which covers the call.
+ */
+export async function askFreeModelCoverage(
+  env: GravityEnv,
+  input: { userId: string; chatId: string; watcher: FreeModelWatcher; emailHash: string; text: string; live: boolean; settings: CloudSettings },
+  now: number,
+  waitUntil?: CloudWaitUntil,
+): Promise<boolean> {
+  const { userId, chatId, watcher, live } = input;
+  const os = CLOUD_SPONSORED_OSES.find((entry) => entry === watcher.os) ?? "other";
+  const device: CloudSponsoredDevice = {
+    type: os === "ios" || os === "android" ? "mobile" : "desktop",
+    os,
+    osVersion: null,
+    ua: watcherUa(watcher.ua),
+    tracking: CLOUD_SPONSORED_TRACKING.find((entry) => entry === watcher.tracking) ?? null,
+  };
+  const format = await sponsoredFormatOf(env, userId, input.settings, now, false);
+  const surface = surfaceOf(null, device);
+  const placementId = `ade-${surface}-${PLACEMENTS[format].slug}`;
+  // Cut by characters, never inside one.
+  const text = Array.from(input.text.trim()).slice(0, CLOUD_SPONSORED_MESSAGE_MAX_CHARS).join("");
+  // Only a request with the person's text may keep a card (Ads invariant 5); one without still covers the call.
+  const claimed = text ? await claimTurn(env, userId, chatId, PREFETCH_LATEST_TURN_ID, format, placementId, now) : false;
+  if (text && !claimed) {
+    const found = await readTurn(env, userId, chatId, PREFETCH_LATEST_TURN_ID, placementId, format, now);
+    if (found?.state === "pending" && now - found.claimedAt < STALE_CLAIM_MS) {
+      // Covered once that request is answered. Its no-card answer and its failure both let the row go, so the
+      // two look the same here: a failed one costs this call one refused Gravity call before the fallback.
+      // The wait counts from the call's start, so the time the first Gravity call took comes off it.
+      await turnWhenAnswered(env, userId, chatId, PREFETCH_LATEST_TURN_ID, placementId, format, now, now + ANSWER_BY_MS);
+      return true;
+    }
+  }
+  let kept = false;
+  try {
+    if (!(await reserveRequest(env, now, userId, FREE_MODEL_COVER_DAILY, live))) return false;
+    // The watcher's address and user agent, as `askGravity` reads them from a person's own request.
+    const asWatcher = new Request("https://free-models.invalid/", { headers: { "cf-connecting-ip": watcher.ip, ...(device.ua ? { "user-agent": device.ua } : {}) } });
+    const answer = await askGravity(env, asWatcher, {
+      userId,
+      sessionChatId: chatId,
+      device,
+      emailHash: input.emailHash,
+      messages: text ? [{ role: "user", content: text }] : [],
+      format,
+      placementId,
+      // Gravity's design only where the apps draw it: never for an inline card.
+      renderer: format === "inline" ? null : surface === "ios" ? "psp1" : "web1",
+      live,
+      freeModel: true,
+      usage: null,
+      kind: "cover",
+    }, now, waitUntil);
+    // No targets kept with it: the reply that shows it backs what its own request verifies (`backCard`).
+    if (claimed && answer?.ad) kept = await saveTurn(env, userId, chatId, PREFETCH_LATEST_TURN_ID, now, answer, { fromPrefetch: true }).catch(keepFailed);
+    await countLater(env, now, userId, answer ? ["fm_cover_answered", ...(answer.ad ? ["fm_cover_fill"] : [])] : ["fm_cover_failed"], waitUntil);
+    return answer !== null;
+  } finally {
+    // A claim that kept no card goes, whatever happened, so no later call waits on it.
+    if (claimed && !kept) await releaseTurn(env, userId, chatId, PREFETCH_LATEST_TURN_ID, now).catch(keepFailed);
+  }
+}
+
+/** A waiting card that couldn't be kept or let go: the call is still covered; the owner hears of it. */
+function keepFailed(error: unknown): false {
+  reportCloudFailure("cloud.free_models.cover_keep_failed", { message: error instanceof Error ? error.message : "unknown" });
+  return false;
 }
 
 /**

@@ -4252,4 +4252,100 @@ describe("preload provider API credential bridge", () => {
     expect(invoke).not.toHaveBeenCalledWith(IPC.remoteRuntimeCallAction, expect.anything());
     expect(invoke).not.toHaveBeenCalledWith(IPC.localRuntimeCallAction, expect.anything());
   });
+
+  it("keeps builtInBrowser.onRemoteCall alive via pinned pump after switching away from the remote project", async () => {
+    const remoteBinding = {
+      kind: "remote" as const,
+      key: "remote:mac-studio/repo",
+      targetId: "mac-studio",
+      rootPath: "/Users/studio/repo",
+      displayName: "Repo (Mac Studio)",
+    };
+    const localBinding = {
+      kind: "local" as const,
+      key: "local:/Users/macbook/other",
+      rootPath: "/Users/macbook/other",
+      displayName: "Other",
+    };
+    const deliveredCall = {
+      requestId: "req-after-switch",
+      method: "click",
+      input: { selector: "button" },
+      chatSessionId: "chat-studio-1",
+      laneId: "lane-studio-1",
+      targetClientId: "desktop-mbp",
+      collection: "project",
+    };
+    let pinnedStreamPolls = 0;
+    const invoke = vi.fn(async (channel: string, arg?: unknown) => {
+      if (channel === IPC.appGetWindowSession) {
+        return { windowId: 1, project: { rootPath: remoteBinding.rootPath, displayName: remoteBinding.displayName }, binding: remoteBinding };
+      }
+      if (channel === IPC.remoteRuntimeStreamEvents) {
+        const req = arg as { id?: string; projectRootPath?: string } | undefined;
+        if (req?.id === remoteBinding.targetId && req?.projectRootPath === remoteBinding.rootPath) {
+          pinnedStreamPolls += 1;
+          return { cursor: 1, nextCursor: 1, hasMore: false, eventEpoch: "epoch-1", events: [] };
+        }
+        return { cursor: 0, nextCursor: 0, hasMore: false, eventEpoch: "epoch-0", events: [] };
+      }
+      if (channel === IPC.runtimeEventsRelease) return { ok: true };
+      return null;
+    });
+    const on = vi.fn();
+    const removeListener = vi.fn();
+    vi.doMock("electron", () => ({
+      contextBridge: {
+        exposeInMainWorld: (_name: string, value: unknown) => {
+          (globalThis as any).__adeBridge = value;
+        },
+      },
+      ipcRenderer: { invoke, on, removeListener },
+      webFrame: {
+        getZoomLevel: vi.fn(() => 0),
+        setZoomLevel: vi.fn(),
+        getZoomFactor: vi.fn(() => 1),
+      },
+    }));
+
+    await import("./preload");
+    const bridge = (globalThis as any).__adeBridge;
+    const offBinding = bridge.app.onProjectBindingChanged(() => {});
+    // Settle initial active binding to remoteBinding.
+    await bridge.app.getWindowSession();
+
+    const received: unknown[] = [];
+    const unsubscribe = bridge.builtInBrowser.onRemoteCall((call: unknown) => {
+      received.push(call);
+    }, remoteBinding);
+
+    // Switch window away from Mac Studio to a local MacBook project.
+    const bindingListener = on.mock.calls.find(([channel]) => channel === IPC.appProjectBindingChanged)?.[1];
+    expect(typeof bindingListener).toBe("function");
+    bindingListener({}, localBinding);
+
+    // The listener must upgrade to a pinned pump for Mac Studio automatically.
+    await vi.waitFor(() => {
+      expect(pinnedStreamPolls).toBeGreaterThanOrEqual(1);
+    });
+
+    // Main pushes a built_in_browser_remote_call from Mac Studio while we're on the local tab.
+    const pushListener = on.mock.calls.find(([channel]) => channel === IPC.runtimeEvent)?.[1];
+    expect(typeof pushListener).toBe("function");
+    pushListener({}, {
+      bindingKey: remoteBinding.key,
+      eventEpoch: "epoch-1",
+      event: {
+        id: 2,
+        category: "runtime",
+        timestamp: new Date().toISOString(),
+        payload: { type: "built_in_browser_remote_call", event: deliveredCall },
+      },
+    });
+
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({ requestId: "req-after-switch", method: "click" });
+    unsubscribe();
+    offBinding();
+  });
 });

@@ -43,6 +43,7 @@ import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { subscribeCopyJobReady } from "../projects/projectCopyJobs";
 import { useProjectCopiesMenu } from "../projects/useProjectCopiesMenu";
 import type { ProjectIconDialogTarget } from "../projects/ProjectIconDialog";
+import { lastSettingsRoute } from "./projectSidebar/settingsReturnRoute";
 import {
   forgetRemoteProjectIcon,
   getLastKnownRemoteIcon,
@@ -3451,7 +3452,7 @@ export function TopBar({
               data-tour="project.settings"
               aria-label="Settings"
               style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
-              onClick={() => openSettings("/settings")}
+              onClick={() => openSettings(lastSettingsRoute(activeTabBindingKey) ?? "/settings")}
             >
               <GearSix size={14} weight="regular" />
             </button>

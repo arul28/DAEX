@@ -88,10 +88,11 @@ const fakes = vi.hoisted(() => {
       if (idx >= 0) list.splice(idx, 1);
     };
     emit = (event: string, ...args: unknown[]): void => {
-      for (const listener of this.listeners[event] ?? []) {
+      for (const listener of [...(this.listeners[event] ?? [])]) {
         listener(...args);
       }
     };
+    listenerCount = (event: string): number => (this.listeners[event] ?? []).length;
   }
 
   class FakeWebContents {
@@ -99,9 +100,11 @@ const fakes = vi.hoisted(() => {
     debugger = new FakeDebugger();
     session: unknown = null;
     audioMutedCalls: boolean[] = [];
+    backgroundThrottlingCalls: boolean[] = [];
     userAgentCalls: string[] = [];
     loadURLCalls: Array<{ url: string; options?: Record<string, unknown> }> = [];
     currentUrl = "";
+    currentTitle = "";
     private listeners: Record<string, Array<(...args: unknown[]) => void>> = {};
     private windowOpenHandler: WindowOpenHandler | null = null;
     loadURL = async (url: string, options?: Record<string, unknown>): Promise<void> => {
@@ -151,7 +154,12 @@ const fakes = vi.hoisted(() => {
     };
     isDestroyed = (): boolean => false;
     getURL = (): string => this.currentUrl;
-    getTitle = (): string => "";
+    getTitle = (): string => this.currentTitle;
+    isCurrentlyAudible = (): boolean => false;
+    setBackgroundThrottling = (allowed: boolean): void => {
+      this.backgroundThrottlingCalls.push(allowed);
+    };
+    close = (): void => undefined;
     setAudioMuted = (muted: boolean): void => {
       this.audioMutedCalls.push(muted);
     };
@@ -946,6 +954,53 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
       .toBe(service.getStatus({ projectRoot: "/Users/ade/project-alpha" }, browserWin).partition);
     expect(service.getStatus({ tabCollection: "personal" }, browserWin).collectionKey)
       .not.toBe(service.getStatus({ projectRoot: "/Users/ade/project-alpha" }, browserWin).collectionKey);
+  });
+
+  it("does not detach the visible browser view when another collection hides or stops inspect", async () => {
+    const projectRootByWindow = new Map<number, string>();
+    const service = createBuiltInBrowserService({
+      onEvent: collector.onEvent,
+      getProjectRootForWindow: (win) => projectRootByWindow.get(win.id) ?? null,
+    });
+    const win = fakeBrowserWindow();
+    projectRootByWindow.set(win.id, "/Users/ade/project-alpha");
+    const browserWin = win as unknown as Parameters<typeof service.attachToWindow>[0];
+
+    service.attachToWindow(browserWin);
+    await service.createTab({ projectRoot: "/Users/ade/project-alpha", url: "https://alpha.example.test", activate: true }, browserWin);
+    await service.setBounds({
+      projectRoot: "/Users/ade/project-alpha",
+      x: 10,
+      y: 20,
+      width: 800,
+      height: 600,
+      visible: true,
+    }, browserWin);
+    expect(win.contentView.children.length).toBe(1);
+    const activeView = win.contentView.children[0];
+
+    // Another project tab (or personal collection) hiding or stopping inspect in
+    // the same window must never steal active ownership and rip the visible view off.
+    await service.stopInspect({ projectRoot: "/Users/ade/project-beta" }, browserWin);
+    await service.setBounds({
+      projectRoot: "/Users/ade/project-beta",
+      x: 0,
+      y: 0,
+      width: 0,
+      height: 0,
+      visible: false,
+    }, browserWin);
+    await service.setBounds({
+      tabCollection: "personal",
+      x: 0,
+      y: 0,
+      width: 0,
+      height: 0,
+      visible: false,
+    }, browserWin);
+
+    expect(win.contentView.children).toContain(activeView);
+    expect(service.getStatus({ projectRoot: "/Users/ade/project-alpha" }, browserWin).visible).toBe(true);
   });
 
   it("restores the user's tabs with their ids, and drops an agent's tabs nobody kept", async () => {
@@ -2902,5 +2957,322 @@ describe("createBuiltInBrowserService — switchTab and navigate inspect/selecti
     expect(metadata.attributes).toMatchObject({ "data-auth-token": "[redacted]", class: "card" });
     expect(item).toMatchObject({ sourceFile: "/repo/src/auth/LoginForm.tsx", sourceLine: 42 });
     expect(metadata.frameworkSource).toMatchObject({ framework: "react", confidence: "exact", componentStack: ["LoginForm"] });
+  });
+});
+
+describe("createBuiltInBrowserService — runaway tab flood isolation & backpressure", () => {
+  let collector: ReturnType<typeof captureStatusEvents>;
+
+  beforeEach(() => {
+    vi.useRealTimers();
+    collector = captureStatusEvents();
+    fakes.resetSendCommand();
+    fakes.clearDebuggerInstances();
+    fakes.clearWebContentsInstances();
+    fakes.clearBeforeSendHeadersHandlers();
+    fakes.clearSessionEventHandlers();
+    fakes.clearPermissionHandlers();
+    fakes.openExternal.mockClear();
+    fakes.appIsReady.mockReset();
+    fakes.appIsReady.mockReturnValue(false);
+    fakes.appGetPath.mockClear();
+    fakes.appGetPath.mockImplementation((name: string) => name === "downloads" ? "/Users/test/Downloads" : "/tmp");
+  });
+
+  it("bounds memory, suppresses floods, and coalesces IPC under 10,000 console errors + 10,000 network failures", async () => {
+    vi.useFakeTimers();
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-browser-flood-"));
+    fakes.appIsReady.mockReturnValue(true);
+    fakes.appGetPath.mockImplementation((name: string) => (
+      name === "downloads" ? "/Users/test/Downloads" : tempDir
+    ));
+    const warnCalls: Array<{ event: string; meta: Record<string, unknown> | undefined }> = [];
+    const logger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn((event: string, meta?: Record<string, unknown>) => {
+        warnCalls.push({ event, meta });
+      }),
+      error: vi.fn(),
+    };
+    const service = createBuiltInBrowserService({
+      onEvent: collector.onEvent,
+      getLogger: () => logger as never,
+    });
+    try {
+      await service.createTab({ url: "http://localhost:5173/work", activate: true });
+      const wc = fakes.webContentsInstances[0]!;
+      collector.events.length = 0;
+
+      for (let i = 0; i < 10_000; i += 1) {
+        wc.emit("console-message", {}, 3, `Unhandled rejection #${i}`, i + 1, "http://localhost:5173/app.js");
+      }
+      for (let i = 0; i < 10_000; i += 1) {
+        const reqId = `req-${i}`;
+        fakes.dispatchBeforeRequest({
+          id: reqId,
+          webContentsId: wc.id,
+          url: `http://localhost:5173/api/loop/${i}`,
+          method: "GET",
+          resourceType: "xhr",
+        });
+        fakes.dispatchRequestError({
+          id: reqId,
+          webContentsId: wc.id,
+          url: `http://localhost:5173/api/loop/${i}`,
+          method: "GET",
+          resourceType: "xhr",
+          error: "net::ERR_CONNECTION_REFUSED",
+        });
+      }
+      // Also open 1,000 never-finishing requests to verify pendingNetworkRequests cap.
+      for (let i = 0; i < 1_000; i += 1) {
+        fakes.dispatchBeforeRequest({
+          id: `stuck-${i}`,
+          webContentsId: wc.id,
+          url: `http://localhost:5173/api/stream/${i}`,
+          method: "GET",
+          resourceType: "xhr",
+        });
+      }
+
+      // During the synchronous storm, diagnostics IPC has not flooded.
+      const diagnosticsBeforeTick = collector.events.filter((event) => event.type === "diagnostics");
+      expect(diagnosticsBeforeTick).toHaveLength(0);
+
+      // One trailing coalesced diagnostics publish lands after 250ms with full counts.
+      vi.advanceTimersByTime(300);
+      const diagnosticsAfterTick = collector.events.filter((event) => event.type === "diagnostics");
+      expect(diagnosticsAfterTick).toHaveLength(1);
+      expect(diagnosticsAfterTick[0]).toMatchObject({
+        type: "diagnostics",
+        consoleErrorCount: 10_000,
+        failedRequestCount: 10_000,
+      });
+
+      // Flood warnings were throttled to once per channel, never 10,000 times.
+      const floodWarnings = warnCalls.filter((entry) => entry.event === "built_in_browser.diagnostic_flood_suppressed");
+      expect(floodWarnings).toHaveLength(2);
+      expect(floodWarnings.map((entry) => entry.meta?.channel).sort()).toEqual(["console", "network"]);
+      expect(floodWarnings.every((entry) => entry.meta?.urlOrigin === "http://localhost:5173")).toBe(true);
+
+      // Observe snapshot stays strictly bounded and carries the suppressed summary lines.
+      const observeOnce = async () => {
+        const pending = service.observe({ includeDom: false });
+        await vi.advanceTimersByTimeAsync(2_000);
+        return pending;
+      };
+      const observation = await observeOnce();
+      const diagnostics = observation.diagnostics;
+      expect(diagnostics, "observation diagnostics").toBeTruthy();
+      expect(diagnostics!.console.length).toBeLessThanOrEqual(40);
+      expect(diagnostics!.network.length).toBeLessThanOrEqual(80);
+      expect(diagnostics!.pendingRequestCount).toBeLessThanOrEqual(256);
+      expect(diagnostics!.console.at(-1)?.message).toContain("Suppressed 9940 rapid console messages");
+      expect(diagnostics!.network.at(-1)?.error).toContain("Suppressed 9940 rapid network diagnostics");
+
+      // Navigating to a fresh page resets counters and flood suppression.
+      await service.navigate({ url: "http://localhost:5173/clean" });
+      // High-volume debug/info chatter must NOT suppress genuine console errors.
+      for (let i = 0; i < 100; i += 1) {
+        wc.emit("console-message", {}, 1, `Noisy info #${i}`, i + 1, "http://localhost:5173/clean.js");
+      }
+      wc.emit("console-message", {}, 3, "Critical error after chatter", 99, "http://localhost:5173/clean.js");
+      vi.advanceTimersByTime(300);
+      const afterReset = await observeOnce();
+      expect(afterReset.diagnostics?.console.some((entry) => entry.message === "Critical error after chatter")).toBe(true);
+
+      // Disposing while a diagnostics timer is pending emits nothing afterward.
+      collector.events.length = 0;
+      wc.emit("console-message", {}, 3, "Pending before dispose", 1, "http://localhost:5173/clean.js");
+      service.dispose();
+      vi.advanceTimersByTime(1_000);
+      expect(collector.events.filter((event) => event.type === "diagnostics")).toHaveLength(0);
+    } finally {
+      service.dispose();
+      fakes.appIsReady.mockReturnValue(false);
+      vi.useRealTimers();
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("coalesces rapid page-title-updated and did-navigate-in-page storms into bounded status IPC events", async () => {
+    vi.useFakeTimers();
+    const service = createBuiltInBrowserService({ onEvent: collector.onEvent });
+    try {
+      await service.createTab({ url: "http://localhost:5173/app", activate: true });
+      const wc = fakes.webContentsInstances[0]!;
+      // Advance past the initial createTab emit window so the first event exercises the leading edge.
+      vi.advanceTimersByTime(500);
+      collector.events.length = 0;
+
+      for (let i = 0; i < 5_000; i += 1) {
+        wc.currentTitle = `Spinning ${i}`;
+        wc.emit("page-title-updated", {}, wc.currentTitle);
+        wc.emit("did-navigate-in-page", {}, `http://localhost:5173/app#${i}`, true);
+        wc.emit("page-favicon-updated", {}, [i % 2 === 0 ? "http://localhost:5173/a.ico" : "http://localhost:5173/b.ico"]);
+      }
+
+      const immediateStatuses = collector.events.filter((event) => event.type === "status");
+      expect(immediateStatuses).toHaveLength(1);
+
+      vi.advanceTimersByTime(300);
+      const totalStatuses = collector.events.filter((event) => event.type === "status");
+      expect(totalStatuses).toHaveLength(2);
+      const latest = totalStatuses.at(-1);
+      expect(latest && latest.type === "status" ? latest.status.tabs[0]?.title : null).toBe("Spinning 4999");
+    } finally {
+      service.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds CDP Network.* storms, isolates temporary debugger detaches across tabs, and throttles unresponsive background tabs", async () => {
+    vi.useFakeTimers();
+    const warnCalls: Array<{ event: string; meta: Record<string, unknown> | undefined }> = [];
+    const logger = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn((event: string, meta?: Record<string, unknown>) => {
+        warnCalls.push({ event, meta });
+      }),
+      error: vi.fn(),
+    };
+    const service = createBuiltInBrowserService({
+      onEvent: collector.onEvent,
+      getLogger: () => logger as never,
+    });
+    try {
+      const tabA = await service.createTab({ url: "https://tab-a.test/", activate: true });
+      const tabB = await service.createTab({ url: "https://tab-b.test/", activate: false });
+      const wcA = fakes.webContentsInstances[0]!;
+      const wcB = fakes.webContentsInstances[1]!;
+
+      // 1. CDP Network.* storm stays bounded and cleans up on debugger detach.
+      await service.setNetworkLogging({ tabId: tabB.targetTabId, enabled: true });
+      for (let i = 0; i < 1_000; i += 1) {
+        wcB.debugger.emit("message", {}, "Network.requestWillBeSent", {
+          requestId: `cdp-req-${i}`,
+          type: "Fetch",
+          request: {
+            url: `https://tab-b.test/api?token=secret-${i}&n=${i}`,
+            method: "GET",
+            headers: { Authorization: "Bearer super-secret" },
+          },
+        });
+      }
+      const log = await service.getNetworkLog({ tabId: tabB.targetTabId, limit: 500 });
+      expect(log.recordedCount).toBeLessThanOrEqual(500);
+      expect(log.droppedCount).toBeGreaterThan(0);
+      expect(warnCalls.filter((w) => w.event === "built_in_browser.diagnostic_flood_suppressed" && w.meta?.channel === "cdp_network")).toHaveLength(1);
+
+      // External Chromium detach clears networkLogging state and tab CDP listeners.
+      wcB.debugger.emit("detach", {}, "target_closed");
+      wcB.debugger.attached = false;
+      expect(wcB.debugger.listenerCount("message")).toBe(0);
+      expect(wcB.debugger.listenerCount("detach")).toBe(0);
+      expect((await service.getNetworkLog({ tabId: tabB.targetTabId })).enabled).toBe(false);
+
+      // 2. Inspecting Tab A must NOT leak a temporary debugger borrow attached on Tab B,
+      //    and stopping inspect while a debugger hold (e.g. networkLogging) is active on Tab A
+      //    must keep the debugger attached for that hold.
+      await service.startInspect({ tabId: tabA.targetTabId });
+      expect(wcA.debugger.isAttached()).toBe(true);
+      await service.selectPoint({ tabId: tabB.targetTabId, x: 10, y: 10, includeScreenshot: false });
+      expect(wcB.debugger.isAttached()).toBe(false);
+      await service.setNetworkLogging({ tabId: tabA.targetTabId, enabled: true });
+      await service.stopInspect();
+      expect(wcA.debugger.isAttached()).toBe(true);
+      expect((await service.getNetworkLog({ tabId: tabA.targetTabId })).enabled).toBe(true);
+      await service.setNetworkLogging({ tabId: tabA.targetTabId, enabled: false });
+      expect(wcA.debugger.isAttached()).toBe(false);
+
+      // 3. Unresponsive event on a background tab detaches an idle debugger,
+      //    enforces background throttling, throttles warning logs, and restores
+      //    throttling policy on recovery (`responsive`).
+      service.claim({ tabId: tabB.targetTabId, laneId: "lane-agent", chatSessionId: "chat-agent" });
+      wcB.debugger.attach();
+      expect(wcB.debugger.isAttached()).toBe(true);
+      wcB.emit("unresponsive");
+      wcB.emit("unresponsive");
+      expect(wcB.debugger.isAttached()).toBe(false);
+      expect(wcB.backgroundThrottlingCalls.at(-1)).toBe(true);
+      expect(warnCalls.filter((w) => w.event === "built_in_browser.tab_unresponsive")).toHaveLength(1);
+      wcB.emit("responsive");
+      expect(wcB.backgroundThrottlingCalls.at(-1)).toBe(false);
+    } finally {
+      service.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("restores inactive persisted tabs asleep without eager loadURL until activated", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-browser-lazy-restore-"));
+    const stateFilePath = path.join(tempDir, "browser-state.json");
+    try {
+      fakes.appIsReady.mockReturnValue(true);
+      fakes.appGetPath.mockImplementation((name: string) => (
+        name === "downloads" ? "/Users/test/Downloads" : tempDir
+      ));
+      const projectRootByWindow = new Map<number, string>();
+      const firstWin = fakeBrowserWindow();
+      projectRootByWindow.set(firstWin.id, "/Users/ade/project-lazy");
+      const firstBrowserWin = firstWin as unknown as Parameters<ReturnType<typeof createBuiltInBrowserService>["attachToWindow"]>[0];
+      const firstService = createBuiltInBrowserService({
+        stateFilePath,
+        getProjectRootForWindow: (candidate) => projectRootByWindow.get(candidate.id) ?? null,
+      });
+      await firstService.createTab({ url: "https://bg-one.test/dashboard", activate: true }, firstBrowserWin);
+      await firstService.createTab({ url: "https://bg-two.test/runaway", activate: true }, firstBrowserWin);
+      await firstService.createTab({ url: "https://active.test/home", activate: true }, firstBrowserWin);
+      await firstService.flushStorage();
+      firstService.dispose();
+
+      fakes.clearWebContentsInstances();
+      const restoredWin = fakeBrowserWindow();
+      projectRootByWindow.set(restoredWin.id, "/Users/ade/project-lazy");
+      const restoredBrowserWin = restoredWin as unknown as Parameters<ReturnType<typeof createBuiltInBrowserService>["attachToWindow"]>[0];
+      const restoredService = createBuiltInBrowserService({
+        stateFilePath,
+        getProjectRootForWindow: (candidate) => projectRootByWindow.get(candidate.id) ?? null,
+      });
+      restoredService.attachToWindow(restoredBrowserWin);
+      await vi.waitFor(() => {
+        expect(restoredService.getStatus(restoredBrowserWin).tabs).toHaveLength(3);
+      });
+
+      const status = restoredService.getStatus(restoredBrowserWin);
+      expect(status.tabs.map((tab) => ({ url: tab.url, sleeping: tab.sleeping }))).toEqual([
+        { url: "https://bg-one.test/dashboard", sleeping: true },
+        { url: "https://bg-two.test/runaway", sleeping: true },
+        { url: "https://active.test/home", sleeping: false },
+      ]);
+      // Only the active tab eagerly loaded at boot; inactive tabs did not spin up loads.
+      expect(fakes.webContentsInstances[0]?.loadURLCalls).toHaveLength(0);
+      expect(fakes.webContentsInstances[1]?.loadURLCalls).toHaveLength(0);
+      expect(fakes.webContentsInstances[2]?.loadURLCalls.map((call) => call.url)).toEqual([
+        "https://active.test/home",
+      ]);
+
+      // Switching to a sleeping restored tab wakes and loads it on demand.
+      const firstTabId = status.tabs[0]!.id;
+      const secondTabId = status.tabs[1]!.id;
+      await restoredService.switchTab({ tabId: firstTabId }, restoredBrowserWin);
+      expect(fakes.webContentsInstances[0]?.loadURLCalls.map((call) => call.url)).toEqual([
+        "https://bg-one.test/dashboard",
+      ]);
+      expect(restoredService.getStatus(restoredBrowserWin).tabs[0]?.sleeping).toBe(false);
+
+      // Navigating a sleeping tab directly loads only the new URL without waking the old URL first.
+      await restoredService.navigate({ tabId: secondTabId, url: "https://fresh.test/page" }, restoredBrowserWin);
+      expect(fakes.webContentsInstances[1]?.loadURLCalls.map((call) => call.url)).toEqual([
+        "https://fresh.test/page",
+      ]);
+      expect(restoredService.getStatus(restoredBrowserWin).tabs[1]?.sleeping).toBe(false);
+      restoredService.dispose();
+    } finally {
+      fakes.appIsReady.mockReturnValue(false);
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

@@ -14,6 +14,7 @@ import {
   MARKETING_FEATURES,
 } from "../../lib/marketingAnalytics";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { cloudInviteLink } from "../../../../account-directory/src/cloud/inviteCode";
 
 export type PhoneKind = "ios" | "android";
 
@@ -78,7 +79,16 @@ function Choice({
  * Android phone gets the web app and this page's link to open on a computer.
  * Same shell as the install dialog (`InstallDialog.tsx`).
  */
-export function PhoneDialog({ kind, onClose }: { kind: PhoneKind; onClose: () => void }) {
+export function PhoneDialog({
+  kind,
+  inviteCode,
+  onClose,
+}: {
+  kind: PhoneKind;
+  /** The invite page's code: the web app link carries it (`?invite=`), so the web sign-up has it filled in. */
+  inviteCode?: string | null;
+  onClose: () => void;
+}) {
   const reduceMotion = useReducedMotion() ?? true;
   const panelRef = useRef<HTMLDivElement | null>(null);
   const titleId = `phone-dialog-${kind}`;
@@ -126,11 +136,13 @@ export function PhoneDialog({ kind, onClose }: { kind: PhoneKind; onClose: () =>
     [onClose],
   );
 
-  // The page to open on a computer: this site's address, never a query or fragment.
-  const pageLink = typeof window === "undefined" ? "https://daex.dev" : `${window.location.origin}/`;
+  // The page to open on a computer: the invite link, else this site's address (never a query or fragment).
+  const pageLink = inviteCode
+    ? cloudInviteLink(inviteCode)
+    : typeof window === "undefined" ? "https://daex.dev" : `${window.location.origin}/`;
   const webApp = (
     <Choice
-      href={LINKS.webClient}
+      href={inviteCode ? `${LINKS.webClient}/?invite=${encodeURIComponent(inviteCode)}` : LINKS.webClient}
       title="Open the web app"
       detail={`Use ${BRAND.NAME} in this browser, on ${BRAND.CLOUD_NAME} or your own computer.`}
       cta={MARKETING_CTA_LABELS.OPEN_WEB_CLIENT}

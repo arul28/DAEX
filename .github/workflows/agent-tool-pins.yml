@@ -2,6 +2,8 @@
 #
 # Every day it asks for the newest stable version of:
 # - each pinned tool (apps/ade-cli/scripts/pins/<tool>.json), from its vendor;
+# - each pinned skills repository (apps/desktop/src/main/services/skills/pinnedSkillRepos.json),
+#   from GitHub;
 # - each provider SDK ADE ships (apps/desktop and apps/ade-cli package.json),
 #   from npm.
 # When one is newer than main, it opens one PR for it on the branch
@@ -66,6 +68,8 @@ jobs:
           - { item: copilot-cli, kind: tool }
           - { item: cursor-cli, kind: tool }
           - { item: node, kind: tool }
+          - { item: asc, kind: tool }
+          - { item: expo-skills, kind: skills-repo }
           - { item: claude-agent-sdk, kind: sdk, package: "@anthropic-ai/claude-agent-sdk" }
           - { item: codex, kind: sdk, package: "@openai/codex" }
           - { item: opencode-cli, kind: sdk, package: "@opencode/cli" }
@@ -105,6 +109,12 @@ jobs:
           if [ "${KIND}" = "tool" ]; then
             current="$(node -p "JSON.parse(require('fs').readFileSync('apps/ade-cli/scripts/pins/${ITEM}.json', 'utf8')).version")"
             latest="$(cd apps/ade-cli && node scripts/pin-tool.mjs "${ITEM}" --latest-version)"
+          elif [ "${KIND}" = "skills-repo" ]; then
+            current="$(node -e '
+              const pins = require("./apps/desktop/src/main/services/skills/pinnedSkillRepos.json");
+              process.stdout.write(pins[process.argv[1]]?.commit ?? "");
+            ' "${ITEM}")"
+            latest="$(node scripts/pin-skills-repo.mjs "${ITEM}" --latest-version)"
           else
             # The desktop app ships every SDK; the CLI ships the same version.
             current="$(node -e '
@@ -156,6 +166,12 @@ jobs:
         env:
           LATEST: ${{ steps.check.outputs.latest }}
         run: cd apps/ade-cli && node scripts/pin-tool.mjs "${ITEM}" "${LATEST}"
+
+      - name: Pin the new skills repo commit
+        if: steps.check.outputs.needed == 'true' && matrix.kind == 'skills-repo'
+        env:
+          LATEST: ${{ steps.check.outputs.latest }}
+        run: node scripts/pin-skills-repo.mjs "${ITEM}" "${LATEST}"
 
       - name: Bump the SDK
         if: steps.check.outputs.needed == 'true' && matrix.kind == 'sdk'

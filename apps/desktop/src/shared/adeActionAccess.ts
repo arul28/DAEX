@@ -387,6 +387,17 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     read: ["catalog", "list", "getChatPolicy", "listApprovals"],
     write: ["connect", "requestConnect", "update", "disconnect", "setChatPolicy", "resolveApproval", "mcpCall"],
   },
+  // The account's App Store Connect key: the status never carries it.
+  // Apple ID onboarding runs strictly in the local desktop brain (live-only).
+  app_store_connect: {
+    read: ["getStatus", "appleIdStatus"],
+    write: [
+      "connect", "verify", "disconnect", "setWhere",
+      "setDefaultTeam", "removeTeam", "setProjectTeam",
+      "appleIdStart", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+    ],
+    live: ["appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel"],
+  },
   integration_connect: {
     read: ["status"],
     write: ["request"],
@@ -569,7 +580,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   file: {
     read: [
       "blame", "listTree", "listTreeChildren", "listWorkspaces", "quickOpen", "readFile",
-      "readFileRange", "searchText",
+      "readFileRange", "readHarnessArtifact", "searchText",
     ],
     write: [
       "createDirectory", "createFile", "deletePath", "refreshGitDecorations", "rename",
@@ -649,8 +660,8 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   // read can start a phone, which spends the account's credits, so all are writes.
   cloud_phone: {
     live: "all",
-    read: ["getStatus"],
-    write: ["stop", ...CLOUD_PHONE_SPEND_ACTIONS, ...CLOUD_PHONE_BUILD_ACTIONS, ...CLOUD_PHONE_USER_ONLY_ACTIONS],
+    read: ["getStatus", "tunnelStatus", "expoStatus"],
+    write: ["stop", "extend", "tunnelStop", "expoStop", ...CLOUD_PHONE_SPEND_ACTIONS, ...CLOUD_PHONE_BUILD_ACTIONS, ...CLOUD_PHONE_USER_ONLY_ACTIONS],
   },
   ios_simulator: {
     live: "all",
@@ -659,7 +670,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "getAppState", "getForegroundApp", "getScreenSnapshot", "getInspectorSnapshot",
       "getDeviceSettings", "getEventLog", "recordList", "recordingsTotalBytes",
       "getPreviewCapability", "listPreviewTargets", "resolvePreviewMatch", "getDeviceSession",
-      "runtimeList", "getPosture", "getDuoModel", "deviceLeaseStatus", "getAutoRecord", "derivedDataList",
+      "runtimeList", "getPosture", "getDuoModel", "deviceLeaseStatus", "getAutoRecord", "derivedDataList", "expoPreviewStatus",
     ],
     write: [
       "claim", "attachToChatSession", "deviceLease", "deviceLeaseRelease", "deviceCreate", "deviceAttach", "deviceStart",
@@ -674,7 +685,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "renderCurrentPreview", "renderPreview", "openPreviewWorkspace", "shutdown", "openDevice",
       "closeDevice", "deviceDeleteInstalled", "runtimeInstall", "runtimeInstallCancel",
       "runtimeDelete", "runtimePrune", "xcodeRunFirstLaunch", "installApp", "setAutoRecord", "windowLayout",
-      "derivedDataDelete",
+      "derivedDataDelete", "expoPreview", "expoPreviewStop", "expoSkillsSync", "scaffoldStarter",
     ],
   },
   mac_desktop: {
@@ -1246,6 +1257,12 @@ export function chatWriteDedupeId(
   const value = (args as Record<string, unknown>)[field];
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
+
+/**
+ * The `automations.*` actions that start a rule. Who asked is stamped by DAEX
+ * (the RPC server, an automation step), never taken from the caller's args.
+ */
+export const AUTOMATION_START_ACTIONS: ReadonlySet<string> = new Set(["triggerManually", "runTest", "webhookReplayDelivery"]);
 
 /**
  * The CTO identity fields only the person may set (a scout's too): the

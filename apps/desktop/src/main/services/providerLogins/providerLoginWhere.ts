@@ -254,6 +254,10 @@ export function createWhere(s: SyncShared) {
       stuck.set(memo.key, "own_settings");
       return "waiting";
     }
+    if (!(await s.clearMirroredKeyring(provider))) {
+      stuck.set(memo.key, "in_use");
+      return "waiting";
+    }
     const remove = () => removeWholeLogin(entry);
     let kept = 1;
     try {

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type {
   GitHubAccountAppStatus,
-  GitHubAppDeviceAuthPollResult,
   GitHubAppDeviceAuthStartResult,
   GitHubAppInstallationStatus,
   GitHubAppUserAuthStatus,
@@ -10,6 +9,7 @@ import type {
 import { ArrowClockwise, ArrowSquareOut, Check, CheckCircle, Copy, WarningCircle, WebhooksLogo } from "@phosphor-icons/react";
 import { openExternalUrl } from "../../lib/openExternal";
 import { IntegrationCard } from "../settings/integrations/IntegrationChrome";
+import { useActiveSignInLock, useSignInPoll } from "../settings/providers/signInTransport";
 import { Banner } from "../ui/notice";
 import { confirmDialog } from "../ui/dialog";
 import { COLORS, MONO_FONT, SANS_FONT, inlineBadge, outlineButton, primaryButton, fgTint } from "../lanes/laneDesignTokens";
@@ -247,27 +247,37 @@ export function GitHubAppInstallPanel({
     }
   }, [deviceSession]);
 
-  useEffect(() => {
-    if (!deviceSession || !window.ade?.github?.pollAppUserDeviceAuth) return;
-    let cancelled = false;
-    const timeout = window.setTimeout(async () => {
-      let result: GitHubAppDeviceAuthPollResult | null = null;
-      try {
-        result = await window.ade.github.pollAppUserDeviceAuth({ sessionId: deviceSession.sessionId }, pin);
-      } catch (error) {
-        result = {
-          status: "error",
-          intervalSec: null,
-          message: deviceAuthErrorCopy(error),
-          authStatus: appAuthRef.current,
-        };
-      }
-      if (cancelled || !result) return;
+  const deviceSessionRef = useRef(deviceSession);
+  deviceSessionRef.current = deviceSession;
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
+  useActiveSignInLock(Boolean(deviceSession));
+
+  useSignInPoll({
+    active: Boolean(deviceSession && window.ade?.github?.pollAppUserDeviceAuth),
+    intervalMs: Math.max(1, deviceSession?.intervalSec ?? 5) * 1000,
+    reconnectIntervalMs: Math.max(1_500, (deviceSession?.intervalSec ?? 5) * 1000),
+    onError: (error) => {
+      if (!mountedRef.current) return;
+      setDeviceSession(null);
+      setDeviceMessage(null);
+      setDeviceError(deviceAuthErrorCopy(error));
+    },
+    poll: async () => {
+      const currentSession = deviceSessionRef.current;
+      const pollApi = window.ade?.github?.pollAppUserDeviceAuth;
+      if (!currentSession || !pollApi) return;
+      const activePin = pinRef.current;
+      const result = await pollApi({ sessionId: currentSession.sessionId }, activePin);
+      if (!mountedRef.current || deviceSessionRef.current?.sessionId !== currentSession.sessionId) return;
       setAppAuth(result.authStatus);
       if (result.status === "pending" || result.status === "slow_down") {
         setDeviceMessage(deviceAuthMessageCopy(result.message));
-        setDeviceSession({ ...deviceSession, intervalSec: result.intervalSec ?? deviceSession.intervalSec });
-        return;
+        const nextIntervalSec = result.intervalSec ?? currentSession.intervalSec;
+        if (nextIntervalSec !== currentSession.intervalSec) {
+          setDeviceSession((prev) => (prev?.sessionId === currentSession.sessionId ? { ...prev, intervalSec: nextIntervalSec } : prev));
+        }
+        return Math.max(1, nextIntervalSec) * 1000;
       }
       if (result.status === "expired") {
         if (autoRenewCountRef.current >= 3 || !window.ade?.github?.startAppUserDeviceAuth) {
@@ -276,13 +286,13 @@ export function GitHubAppInstallPanel({
           return;
         }
         try {
-          const nextSession = await window.ade.github.startAppUserDeviceAuth(pin);
-          if (cancelled) return;
+          const nextSession = await window.ade.github.startAppUserDeviceAuth(activePin);
+          if (!mountedRef.current || deviceSessionRef.current?.sessionId !== currentSession.sessionId) return;
           autoRenewCountRef.current += 1;
           setDeviceSession(nextSession);
           setDeviceMessage("Previous code expired — use this new code.");
         } catch (error) {
-          if (cancelled) return;
+          if (!mountedRef.current) return;
           setDeviceSession(null);
           setDeviceError(deviceAuthErrorCopy(error));
         }
@@ -302,13 +312,9 @@ export function GitHubAppInstallPanel({
       // reconcile so this project's PR badges light up without a manual refresh.
       // Swallow rejections (e.g. a project transition tearing down the runtime)
       // so this fire-and-forget can never surface as an unhandled rejection.
-      if (pin) void window.ade?.prs?.reconcileNow?.(pin).catch(() => {});
-    }, Math.max(1, deviceSession.intervalSec) * 1000);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timeout);
-    };
-  }, [deviceSession, loadStatus, pin, setAppAuth]);
+      if (activePin) void window.ade?.prs?.reconcileNow?.(activePin).catch(() => {});
+    },
+  });
 
   useEffect(() => {
     setDeviceCodeCopied(false);

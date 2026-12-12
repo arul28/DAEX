@@ -13,6 +13,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { resolveVerifiedWorkerSpawnArgs } from "./layers/workerFork";
 import { terminateProcessTree } from "./processExecution";
 
 export type JsonChildProcessSet = Set<ChildProcessWithoutNullStreams>;
@@ -60,6 +61,12 @@ export function runJsonChildProcess(args: {
   timeoutMs?: number;
   /** Kills the child and fails the run when stdout grows past this. */
   maxOutputBytes?: number;
+  /**
+   * The bundled worker's file name. When set, a bundled `.cjs` worker runs
+   * through the verified layer runner in a signed layer, never as a writable
+   * file in the layer folder.
+   */
+  verifiedEntryName?: string;
 }): Promise<JsonChildOutcome> {
   const { workerPath, live } = args;
   if (!fs.existsSync(workerPath)) {
@@ -72,7 +79,7 @@ export function runJsonChildProcess(args: {
     try {
       child = spawn(
         process.execPath,
-        [...(workerPath.endsWith(".ts") ? process.execArgv : []), workerPath],
+        resolveVerifiedWorkerSpawnArgs({ entryName: args.verifiedEntryName ?? null, workerPath }),
         { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true },
       );
     } catch (error) {

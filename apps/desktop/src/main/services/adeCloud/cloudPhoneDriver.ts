@@ -44,6 +44,8 @@ export type CloudPhoneHeld = {
   panel?: { width: number; height: number } | null;
   /** This brain turned it landscape (`control orientation`). */
   rotated?: boolean;
+  /** Tester-only multi-slot identifier (`"default"` when omitted). */
+  slot?: string;
 } & (
   /** NoMac: a token for this phone alone, and NoMac's REST base it calls. */
   | { provider: "nomac"; token: string; apiBase: string }
@@ -123,6 +125,8 @@ export type CloudPhoneBuildProgress = { tool: string; startedAt: number; line: s
 
 export type CloudPhoneRunInput = {
   project: CloudPhonePacked;
+  /** Local project root when available (enables incremental delta sync and `/sync/git` fast paths). */
+  root?: string;
   /** The workspace folder the project unpacks into, the same each time. */
   name: string;
   /** A folder inside the project to build. */
@@ -133,9 +137,11 @@ export type CloudPhoneRunInput = {
   /** Env values for the app's launch: `KEY=VALUE`, several split by spaces, commas or lines. */
   env?: string;
   clean?: boolean;
-  /** Build tools the project needs (`metal`): a build before any phone goes only where a new phone would. */
+  /** Build tools the project needs (`metal`, `expo`): a build before any phone goes only where a new phone would. */
   builds?: readonly CloudPhoneBuildNeed[];
-  /** The project's lockfiles that go up (Package.resolved, Podfile.lock): its dependency caches are saved again only when one changes. */
+  /** `sub` is an Expo app: its packages are installed and its iOS project generated where it builds (`packProject`). */
+  expo?: boolean;
+  /** The project's lockfiles that go up (Package.resolved, Podfile.lock, the JS package managers'): its dependency caches are saved again only when one changes. */
   lockfiles?: string[];
   /** The project's own cache name, so two projects of one account never trade dependency folders. */
   cacheKey?: string;
@@ -143,9 +149,32 @@ export type CloudPhoneRunInput = {
   xcode?: string;
 };
 
+/**
+ * A Simulator `.app` built elsewhere, to install: packed (`pack`, a `.tar.gz`
+ * a phone or a runner unpacks; `packZip`, the `.zip` a build is registered
+ * from) and named by its contents (`digest`, `appDigest`; null when it can't
+ * be read) only when a driver asks, each at most once. `packedDigest`: its
+ * contents read again right after `packZip`, so an app rebuilt between the
+ * lookup and the pack is never registered under the digest it was looked up by.
+ */
+export type CloudPhoneApp = {
+  pack: () => Promise<CloudPhonePacked>;
+  packZip: () => Promise<CloudPhonePacked>;
+  digest: () => Promise<string | null>;
+  packedDigest: () => Promise<string | null>;
+};
+
+/** A signed release of a packed project (`releaseOnRunner`): the build number it carries, or no number for the server to pick one. */
+export type CloudPhoneReleaseInput = CloudPhoneRunInput & { buildNumber?: string; team?: string; bundleId?: string };
+
+/** A release that went up to App Store Connect (`buildNumber`, as the build carries it), or its failure's answer. `job` names it for its log. */
+export type CloudPhoneReleased =
+  | { ok: true; job: string; buildNumber: string; seconds: number }
+  | { ok: false; answer: CloudPhoneToolAnswer; job: string | null };
+
 /** A build on build runners for the account, with no phone (`buildOnRunner`). `job` names it for its log. */
 export type CloudPhoneBuilt =
-  | { ok: true; version: string; seconds: number; job: string }
+  | { ok: true; version: string; seconds: number; job: string; reusedFingerprint?: boolean }
   | { ok: false; answer: CloudPhoneToolAnswer; job: string | null };
 
 /** A build's log (`buildLog`): its steps, and its lines oldest first. `complete`: read back to its start. */
@@ -171,8 +200,8 @@ export type CloudPhoneDriver = {
   screenshot(phone: CloudPhoneHeld): Promise<{ bytes: Buffer; link: string }>;
   /** Builds the packed project there and starts it: the app's first screen as text, or the build's errors. */
   run(phone: CloudPhoneHeld, input: CloudPhoneRunInput): Promise<CloudPhoneToolAnswer>;
-  /** Installs a packed Simulator `.app` (the service launches it, `control` `launch`): the answer and the bundle id it names. */
-  install(phone: CloudPhoneHeld, input: { app: CloudPhonePacked }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
+  /** Installs a Simulator `.app` (the service launches it, `control` `launch`): the answer and the bundle id it names. */
+  install(phone: CloudPhoneHeld, input: { app: CloudPhoneApp }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
   /**
    * Apps and the phone: launch, terminate, open_url, location, push,
    * appearance, … A launch's `args` are its launch arguments, one token each
@@ -186,6 +215,14 @@ export type CloudPhoneDriver = {
   test?(phone: CloudPhoneHeld, input: CloudPhoneRunInput & { only?: string }): Promise<CloudPhoneToolAnswer>;
   /** The `perf` ability: the app's CPU, memory and frame rate, sampled over a few seconds. */
   perf?(phone: CloudPhoneHeld, input: { seconds?: number }): Promise<CloudPhoneToolAnswer>;
+  /** The `network` ability: inspect live network requests captured on the device. */
+  networkRequests?(phone: CloudPhoneHeld, input: { limit?: number; cursor?: string; grep?: string }): Promise<CloudPhoneToolAnswer>;
+  /** The `a11yAudit` ability: run a WCAG accessibility audit on the current screen. */
+  a11yAudit?(phone: CloudPhoneHeld): Promise<CloudPhoneToolAnswer>;
+  /** The `a11ySettings` ability: read, update, or reset device accessibility settings (`increase_contrast`, `bold_text`, `reduce_motion`). */
+  a11ySettings?(phone: CloudPhoneHeld, input: { action: "get" | "set" | "reset"; boldText?: boolean; reduceMotion?: boolean; increaseContrast?: boolean; displaySize?: string }): Promise<CloudPhoneToolAnswer>;
+  /** The `deviceState` ability: inspect on-device UserDefaults and read-only SQLite databases. */
+  deviceState?(phone: CloudPhoneHeld, input: { action: "list" | "snapshot" | "diff" | "userdefaults" | "sqlite"; snapshotId?: string; plistPath?: string; key?: string; dbPath?: string; sql?: string; params?: string[] }): Promise<CloudPhoneToolAnswer>;
   /**
    * Builds for the account on the provider's build runners, before any phone
    * starts, so a failed build costs no phone minutes: `phone_builds` when this
@@ -196,10 +233,24 @@ export type CloudPhoneDriver = {
    * the build runs so its idle stop doesn't come first.
    */
   buildOnRunner?(account: string | null, input: CloudPhoneRunInput & { prebuilt?: boolean }, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds">;
+  /**
+   * A Simulator `.app` built elsewhere as a build of the account's, before
+   * any phone (where `buildOnRunner` is): the same app registered before (by
+   * its `digest`) is used again with no upload, a new one goes up once, and
+   * where that can't be done (an older server) a runner hands it back.
+   * `nearlyDone` and `awake` as `buildOnRunner`'s.
+   */
+  buildApp?(account: string | null, app: CloudPhoneApp, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds">;
   /** Installs a build `buildOnRunner` made (`seconds` null: one made earlier, used again; `prebuilt`: an app built elsewhere) and, unless `launch` is false, launches it with `env`: the answer and its bundle id. */
-  installBuilt?(phone: CloudPhoneHeld, built: { version: string; seconds: number | null }, input: { env?: string; launch: boolean; prebuilt?: boolean }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
+  installBuilt?(phone: CloudPhoneHeld, built: { version: string; seconds: number | null; reusedFingerprint?: boolean }, input: { env?: string; launch: boolean; prebuilt?: boolean }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
   /** A build's log by its job (`CloudPhoneBuilt.job`), for the account. */
   buildLog?(account: string | null, job: string): Promise<CloudPhoneBuildLog>;
+  /**
+   * A signed release on the provider's build runners, with no phone: the
+   * project archived, signed with the account's App Store Connect key and sent
+   * to App Store Connect (the server holds the key; it never reaches this machine).
+   */
+  releaseOnRunner?(account: string | null, input: CloudPhoneReleaseInput): Promise<CloudPhoneReleased>;
 };
 
 /**

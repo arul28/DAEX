@@ -5,34 +5,39 @@
  * lookup that answers the inviter's first name.
  *
  * The offer, hours and days come from the account directory's own plan facts
- * (`cloudPricing.ts`). The code's shape below is a copy of the one in
- * `apps/account-directory/src/cloud/contract.ts`, named next to it. Change
- * both together.
+ * (`cloudPricing.ts`). The code's shape is the account directory's own
+ * parser (`cloud/inviteCode.ts`, a small module kept free of the contract).
  */
 import { CLOUD_SMALL_UNLIMITED_SHORT, INVITE_RULES, UNIT } from "./cloudPricing";
 import type { PricingView } from "./pricingView";
 import { accountDirectoryBase } from "./accountDirectory";
 import { BRAND } from "../../../desktop/src/shared/brand";
-
-/** `CLOUD_INVITE_CODE_LENGTH` (8) characters of `CLOUD_INVITE_ALPHABET` (no 0/O/1/I/L); `parseCloudInviteCode` reads a code the same way. */
-const INVITE_CODE = /^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{8}$/;
+import { cloudInviteLink, parseCloudInviteCode } from "../../../account-directory/src/cloud/inviteCode";
 
 const ACCOUNT_DIRECTORY = accountDirectoryBase(import.meta.env.VITE_ADE_ACCOUNT_DIRECTORY_URL as string | undefined);
 
 /** The code in the page's address, or null when it can't be one. */
 export function inviteCodeFrom(raw: string | undefined): string | null {
-  const code = (raw ?? "").replace(/[\s-]+/g, "").toUpperCase();
-  return INVITE_CODE.test(code) ? code : null;
+  return parseCloudInviteCode(raw);
 }
 
-/** What "Open in ADE" opens (`CLOUD_INVITE_DEEPLINK_BASE`): the app fills the code in Settings › Account. */
+/**
+ * Copies the invite link, so DAEX desktop's sign-in box finds it on the
+ * clipboard after a download (`SignInInviteField`). Quiet when the browser
+ * says no: the page still shows the code.
+ */
+export function copyInviteLink(code: string): void {
+  void navigator.clipboard?.writeText(cloudInviteLink(code)).catch(() => undefined);
+}
+
+/** What "Open in DAEX" opens (`CLOUD_INVITE_DEEPLINK_BASE`): the app fills the code in Settings › Account. */
 export const inviteAppLink = (code: string): string => `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://invite/${code}`;
 
 /** What every plan includes, the free one too: "Unlimited Small computers". */
 export const FREE_OFFER = CLOUD_SMALL_UNLIMITED_SHORT;
 /** What an invite adds for both people: hours (or credits) for the computers bigger than Small. */
 const INVITE_REWARD_HOURS = INVITE_RULES.rewardHours;
-/** "10 extra cloud credits for bigger computers". */
+/** "<N> extra cloud credits for bigger computers" (N from the invite rules). */
 export const INVITE_REWARD_LINE = `${INVITE_REWARD_HOURS} extra cloud ${INVITE_REWARD_HOURS === 1 ? UNIT.one : UNIT.many} for ${UNIT.spenders}`;
 /** The reward line for the visitor's prices: Pricing v3 shows its credits (ten times as many, the same hours). */
 export function inviteRewardLine(view: PricingView): string {

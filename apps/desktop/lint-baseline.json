@@ -336,6 +336,12 @@
     "apps/desktop/src/main/services/editors/editorWindowsInstall.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
+    "apps/desktop/src/main/services/expo/expoGoCache.ts": {
+      "ade-ui/no-cross-app-relative-import": 4
+    },
+    "apps/desktop/src/main/services/expo/expoNodeRuntime.ts": {
+      "ade-ui/no-cross-app-relative-import": 2
+    },
     "apps/desktop/src/main/services/externalSessions/externalSessionsService.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
@@ -449,7 +455,7 @@
     },
     "apps/desktop/src/main/services/native/nativeHelperPaths.ts": {
       "ade-ui/no-cross-app-relative-import": 2,
-      "ade-ui/no-missing-windows-hide": 4
+      "ade-ui/no-missing-windows-hide": 3
     },
     "apps/desktop/src/main/services/notch/notchHelper.ts": {
       "ade-ui/no-missing-windows-hide": 1

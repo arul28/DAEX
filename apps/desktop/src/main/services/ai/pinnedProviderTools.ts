@@ -211,6 +211,38 @@ export function pinnedToolPresence(
   return { installed: false, path: null, state: state === "ready" ? "missing" : state, blocker, fetchAllowed: status.fetchAllowed };
 }
 
+/**
+ * The path of DAEX's copy of a tool a person asked to use now (App Store
+ * Connect's `asc` on Connect or Verify): on disk, else downloaded first, past
+ * a recent failure's hold-back like a Retry. Throws the sentence to show when
+ * it cannot be had here (downloads off, no build for this machine, a failure).
+ */
+export async function ensurePinnedToolPath(tool: string, label: string): Promise<string> {
+  const have = resolvePinnedTool(tool);
+  if (have) return have.entryPath;
+  const pending = pinnedToolDownload(tool) ?? retryPinnedToolDownload(tool);
+  if (pending) {
+    const failure = await pending;
+    if (failure) throw pinnedToolNotReadyError(tool, label);
+  }
+  const after = resolvePinnedTool(tool);
+  if (after) return after.entryPath;
+  throw pinnedToolNotReadyError(tool, label);
+}
+
+/**
+ * Start the download of a tool the person is about to use (a connect card
+ * just opened), so the Connect that follows finds it on disk. Never throws,
+ * never waits; nothing when it is on disk or downloads are off here.
+ */
+export function beginPinnedToolDownload(tool: string): void {
+  try {
+    void pinnedToolDownload(tool);
+  } catch (error) {
+    warnPinnedToolFetch("tools.begin_download_failed", { tool, message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
 /** How to run ADE's pinned Cursor CLI: an entry plus the arguments before the CLI's own. */
 export type PinnedCursorAgentCli = { command: string; leadingArgs: string[]; env: Record<string, string> };
 

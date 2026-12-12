@@ -135,6 +135,57 @@ export function serviceManagerOwnsRuntimeRecovery(result: ServiceManagerResult):
   return !result.ok && result.failureStep === "replacement_responsive";
 }
 
+/**
+ * Whether this process must leave the machine's installed runtime service
+ * alone: it runs under a test runner, or it was told not to manage a login
+ * service (`ADE_DISABLE_RUNTIME_SERVICE_INSTALL=1`, which supervisors and
+ * handover probes set on their children).
+ *
+ * A restart reached from a test is never the test's own fake. On 2026-12-10
+ * `localRuntimeConnectionPool.test.ts` faked only the installer, and the pool's
+ * older-brain retirement fell through to this module's real `launchctl
+ * kickstart -k`, restarting the Mac's brain and every chat on it. Every entry
+ * point that can stop, restart, kickstart or boot out the installed service
+ * checks this before its first real spawn. An injected runner (`spawnSync` or
+ * `runAsync`) is a test's own fake and skips the check.
+ */
+export function runtimeServiceMutationsDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.ADE_DISABLE_RUNTIME_SERVICE_INSTALL === "1"
+    || runtimeServiceMutationsDisabledByTestRunner(env);
+}
+
+/**
+ * Whether this process is a test run, whatever it was told about managing the
+ * service. `ADE_DISABLE_RUNTIME_SERVICE_INSTALL=1` is also how the launchd
+ * watchdog agent is configured — it may kickstart a brain it just killed but
+ * never install or reload the service — so the one restart path the watchdog
+ * legitimately owns (`kickstartLaunchdServiceAfterExit`) checks only this.
+ */
+export function runtimeServiceMutationsDisabledByTestRunner(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(env.VITEST) || env.NODE_ENV === "test";
+}
+
+/**
+ * The clean refusal a service backend returns when
+ * {@link runtimeServiceMutationsDisabled} holds. `disabled_in_test` is the
+ * kickstart helpers' own `error` value; a {@link ServiceManagerResult} has no
+ * error field, so its message carries the same token for callers' logs.
+ */
+export function runtimeServiceMutationRefusal(args: {
+  action: "install" | "uninstall";
+  path: string | null;
+  serviceName?: string;
+}): ServiceManagerResult {
+  const verb = args.action === "install" ? "restart" : "stop";
+  return {
+    ok: false,
+    serviceName: args.serviceName ?? ADE_RUNTIME_SERVICE_NAME,
+    action: args.action,
+    path: args.path,
+    message: `disabled_in_test: refusing to ${verb} the ${BRAND.NAME} runtime service from a test run or a process with ADE_DISABLE_RUNTIME_SERVICE_INSTALL=1. Nothing was changed.`,
+  };
+}
+
 export type ServiceManagerStatusResult = {
   ok: boolean;
   serviceName: string;
@@ -378,17 +429,12 @@ export function resolveAdeServiceCommandBuildHash(command: AdeServiceCommand): s
   return null;
 }
 
-function withRuntimeBuildHash(command: AdeServiceCommand): AdeServiceCommand {
-  const buildHash = resolveAdeServiceCommandBuildHash(command);
-  if (!buildHash) return command;
-  return {
-    ...command,
-    env: withDaexEnvAliases({
-      ...(command.env ?? {}),
-      ADE_RUNTIME_BUILD_HASH: buildHash,
-    }) as Record<string, string>,
-  };
-}
+// `ADE_RUNTIME_BUILD_HASH` / `DAEX_RUNTIME_BUILD_HASH` are intentionally NOT
+// written into macOS launchd plists or Windows startup launchers: embedding a
+// per-build hash forced service-file rewrites on every update and broke
+// zero-churn layer swaps. The permanent `Resources/ade-cli/cli.cjs` Brain stub
+// sets `ADE_RUNTIME_BUILD_HASH` in-process from the active verified `brain`
+// layer (or built-in `cli-impl.cjs` digest) instead.
 
 /**
  * One Windows process, read in a single PowerShell call. `startTime` is the
@@ -1174,35 +1220,35 @@ export function resolveAdeServeCommand(): AdeServiceCommand {
   // switch picks the app, its helper or its brain copy (`brainExecutable.ts`).
   const nodeExecutable = resolveBrainNodeExecutable(process.execPath);
   if (mainCli) {
-    return withRuntimeBuildHash({
+    return {
       command: nodeExecutable,
       args: [mainCli, "serve"],
       env: runtimeEnvironment(mainCli),
-    });
+    };
   }
   const entry = typeof process.argv[1] === "string" && process.argv[1].trim()
     ? path.resolve(process.argv[1])
     : "";
   const isNodeScript = /\.(?:cjs|mjs|js|ts)$/i.test(entry) && fs.existsSync(entry);
   if (isNodeScript) {
-    return withRuntimeBuildHash({
+    return {
       command: nodeExecutable,
       args: [entry, "serve"],
       env: runtimeEnvironment(entry),
-    });
+    };
   }
   if (entry && fs.existsSync(entry)) {
-    return withRuntimeBuildHash({
+    return {
       command: entry,
       args: ["serve"],
       env: runtimeEnvironment(),
-    });
+    };
   }
-  return withRuntimeBuildHash({
+  return {
     command: nodeExecutable,
     args: ["serve"],
     env: runtimeEnvironment(),
-  });
+  };
 }
 
 export function renderCommand(command: AdeServiceCommand): string {

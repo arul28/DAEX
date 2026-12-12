@@ -137,6 +137,10 @@ export function laneShareRoleLabel(role: LaneShareRole | "custom"): string {
   return LANE_SHARE_ROLES.find((entry) => entry.role === role)?.label ?? "Custom";
 }
 
+export function laneSharePresetOf(role: LaneShareRole): LaneSharePresetName {
+  return LANE_SHARE_ROLES.find((entry) => entry.role === role)?.preset ?? "suggest";
+}
+
 /** The second line of a person: here now, last seen, or where the invite stands. */
 export function laneSharePresenceText(entry: Pick<LaneShareGivenEntry, "state" | "connectedDevices" | "lastSeenAt" | "inviteExpiresAt">, now: number): string {
   if (entry.state === "pending") {

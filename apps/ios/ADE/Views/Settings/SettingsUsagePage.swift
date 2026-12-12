@@ -1,5 +1,6 @@
 import os
 import SwiftUI
+import UIKit
 
 private let settingsUsageLog = Logger(subsystem: "com.ade.ios", category: "SettingsUsage")
 
@@ -739,71 +740,129 @@ private func adeTurnUsageShare(_ share: Double?) -> String {
   return "\(min(100, pct))%"
 }
 
+private struct SettingsUsageTopSessionDetail: Identifiable {
+  let label: String
+  let value: String
+  var warn = false
+  var id: String { label }
+}
+
 struct SettingsUsageTopSessionRowView: View {
   let row: MobileAdeTurnUsageSummaryRow
+  @State private var expanded: Bool
 
-  private var detailLine: String {
-    var parts: [String] = []
+  init(row: MobileAdeTurnUsageSummaryRow, expanded: Bool = false) {
+    self.row = row
+    _expanded = State(initialValue: expanded)
+  }
+
+  /// Mirrors desktop `turnUsageRowDetails`: the row's story in words.
+  private var details: [SettingsUsageTopSessionDetail] {
+    var lines: [SettingsUsageTopSessionDetail] = []
+    if let from = row.startedFrom { lines.append(.init(label: "Started from", value: from)) }
+    let turns = row.turns == 1 ? "1 turn" : "\(row.turns) turns"
     if row.longContextTurns > 0 {
-      parts.append("\(row.turns) turns · \(row.longContextTurns) long")
+      lines.append(.init(
+        label: "Turns",
+        value: "\(turns) · \(row.longContextTurns) ran with a context past the long-context tier, where input costs about twice as much",
+        warn: row.isLongContextHeavy
+      ))
     } else {
-      parts.append(row.turns == 1 ? "1 turn" : "\(row.turns) turns")
+      lines.append(.init(label: "Turns", value: turns))
     }
-    if let model = row.model, !model.isEmpty {
-      parts.append(model)
+    lines.append(.init(label: "Tokens", value: "\(adeUsageCompact(row.freshTokens)) new · \(adeUsageCompact(row.cacheReadTokens)) read from cache"))
+    if row.helperCalls > 0 {
+      let cost = row.helperUsd.map { " · \(adeUsageCost($0))" } ?? ""
+      lines.append(.init(label: "Helper calls", value: "\(row.helperCalls) in the background (titles, suggestions, summaries)\(cost)"))
     }
-    return parts.joined(separator: " · ")
+    if let model = row.model, !model.isEmpty { lines.append(.init(label: "Model", value: model)) }
+    return lines
   }
 
   var body: some View {
-    HStack(alignment: .center, spacing: 10) {
-      if let assetName = providerAssetName(row.provider) {
-        ADEProviderMark(assetName: assetName, size: 15)
-      }
-      VStack(alignment: .leading, spacing: 3) {
-        HStack(spacing: 5) {
-          Text(row.displayTitle)
-            .font(.system(size: 14, weight: .medium))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-          if row.identityKey == "cto" {
-            ADEKitTag(text: "CTO", keepsCase: true)
+    VStack(alignment: .leading, spacing: 8) {
+      Button {
+        withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() }
+      } label: {
+        HStack(alignment: .center, spacing: 10) {
+          if let assetName = providerAssetName(row.provider) {
+            ADEProviderMark(assetName: assetName, size: 15)
           }
-          if row.isSubagent {
-            ADEKitTag(text: "Subagent")
+          VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+              Text(row.displayTitle)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(ADEColor.textPrimary)
+                .lineLimit(1)
+              if row.isLongContextHeavy {
+                Circle()
+                  .fill(Color.orange.opacity(0.8))
+                  .frame(width: 6, height: 6)
+                  .accessibilityLabel("Ran past the long-context tier")
+              }
+            }
+            Text(row.kindLine)
+              .font(.system(size: 12))
+              .foregroundStyle(ADEColor.textMuted)
+              .lineLimit(1)
           }
-          if row.surface == "automation" {
-            ADEKitTag(text: "Automation")
-          }
-          if row.isLongContextHeavy {
-            ADEKitTag(text: "2× ctx", tone: .warn, keepsCase: true)
-          }
-        }
-        Text(detailLine)
-          .font(.system(size: 12))
-          .foregroundStyle(ADEColor.textMuted)
-          .lineLimit(1)
-      }
-      Spacer(minLength: 8)
-      VStack(alignment: .trailing, spacing: 2) {
-        HStack(spacing: 6) {
-          Text(adeTurnUsageShare(row.shareOfTokens))
+          Spacer(minLength: 8)
+          Text(adeTurnUsageShare(row.shareOfUsd ?? row.shareOfTokens))
             .font(.adeMono(11.5))
             .foregroundStyle(ADEColor.textMuted)
-          Text(adeUsageCompact(row.totalTokens))
+          Text(row.pricedTurns > 0 ? adeUsageCost(row.apiEquivalentUsd) : "—")
             .font(.adeMono(13, weight: .medium))
             .foregroundStyle(ADEColor.textPrimary)
-        }
-        if row.pricedTurns > 0 {
-          Text(adeUsageCost(row.apiEquivalentUsd))
-            .font(.adeMono(11))
+          Image(systemName: "chevron.right")
+            .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(ADEColor.textMuted)
+            .rotationEffect(.degrees(expanded ? 90 : 0))
         }
+        .frame(minHeight: 48)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityElement(children: .combine)
+      .accessibilityHint(expanded ? "Hides the details" : "Shows the details")
+
+      if expanded {
+        VStack(alignment: .leading, spacing: 6) {
+          ForEach(details) { detail in
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+              Text(detail.label)
+                .font(.system(size: 12))
+                .foregroundStyle(ADEColor.textMuted)
+                .frame(width: 92, alignment: .leading)
+              Text(detail.value)
+                .font(.system(size: 12))
+                .foregroundStyle(detail.warn ? Color.orange : ADEColor.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+          if let url = row.linkURL {
+            HStack(spacing: 8) {
+              Button {
+                DeepLinkRouter.shared.handle(url)
+              } label: {
+                Label("Open", systemImage: "arrow.up.forward.app")
+                  .font(.system(size: 12, weight: .medium))
+              }
+              .buttonStyle(.bordered)
+              Button {
+                UIPasteboard.general.string = url.absoluteString
+              } label: {
+                Label("Copy link", systemImage: "link")
+                  .font(.system(size: 12, weight: .medium))
+              }
+              .buttonStyle(.bordered)
+            }
+            .padding(.top, 2)
+          }
+        }
+        .padding(.leading, 25)
+        .padding(.bottom, 4)
       }
     }
-    .frame(minHeight: 48)
-    .contentShape(Rectangle())
-    .accessibilityElement(children: .combine)
   }
 }
 
@@ -1183,3 +1242,49 @@ struct SettingsUsageModelDetailScreen: View {
     }
   }
 }
+
+#if DEBUG
+/// `-adePreviewScreen settings-usage-top-sessions`: the Top sessions card with
+/// a scout (opened), a subagent from another project and an automation, from
+/// fixtures, so the rows can be checked on a bare simulator.
+struct SettingsUsageTopSessionsPreviewHost: View {
+  private static let fixtureJSON = """
+  [
+    {"provider":"codex","model":"openai/gpt-5.4","turns":28,"inputTokens":1600000,"outputTokens":42000,
+     "cacheReadTokens":16800000,"apiEquivalentUsd":18.42,"pricedTurns":28,"sessionId":"s-cto","sessionTitle":"ADE CTO",
+     "identityKey":"cto","longContextTurns":19,"shareOfUsd":0.58,"projectName":"ADE","projectKind":"scouts",
+     "botId":"cto","role":"scout","helperCalls":6,"helperUsd":0.41,"link":"daex://bot/cto"},
+    {"provider":"claude","model":"anthropic/claude-opus-5-5","turns":14,"inputTokens":610000,"outputTokens":18000,
+     "cacheReadTokens":5200000,"apiEquivalentUsd":8.15,"pricedTurns":14,"sessionId":"s-sub","sessionTitle":"Fix weekly quota brake",
+     "isSubagent":true,"shareOfUsd":0.25,"projectName":"acme-web","projectKind":"project","role":"subagent",
+     "rootSessionId":"s-root","rootSessionTitle":"Usage limits follow-up","link":"daex://session/s-sub"},
+    {"provider":"claude","model":"anthropic/claude-sonnet-5-5","turns":9,"inputTokens":240000,"outputTokens":9000,
+     "cacheReadTokens":2100000,"apiEquivalentUsd":5.44,"pricedTurns":9,"sessionId":"s-auto","sessionTitle":"PR review watcher",
+     "surface":"automation","shareOfUsd":0.17,"projectName":"ADE","projectKind":"project","role":"automation",
+     "link":"daex://session/s-auto"}
+  ]
+  """
+
+  private var rows: [MobileAdeTurnUsageSummaryRow] {
+    (try? JSONDecoder().decode([MobileAdeTurnUsageSummaryRow].self, from: Data(Self.fixtureJSON.utf8))) ?? []
+  }
+
+  var body: some View {
+    ScrollView {
+      ADEKitCard(
+        title: "Top sessions",
+        symbol: "flame",
+        hint: "Chats, scouts, subagents and automations on Mac Studio"
+      ) {
+        VStack(spacing: 0) {
+          ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+            SettingsUsageTopSessionRowView(row: row, expanded: index == 0)
+          }
+        }
+      }
+      .padding(16)
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
+  }
+}
+#endif

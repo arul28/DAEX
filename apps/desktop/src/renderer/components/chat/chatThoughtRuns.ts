@@ -67,6 +67,8 @@ export function transcriptEventDrawsNothing(
       // The resume after a restart: the restart notice already says the agent
       // continues. The agent still reads the message.
       if (isRestartResumeScheduleId(event.metadata?.scheduledWake?.scheduleId)) return true;
+      // A card's answer sent as a message: the answered card already shows it.
+      if (event.metadata?.pendingInputAnswer) return true;
       // The CTO's child report: its `spawn_completed` line already shows it.
       // The CTO's hidden review after a correction: only its Learned row shows.
       const continuationReason = event.metadata?.hostContinuation?.reason;

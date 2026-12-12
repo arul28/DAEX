@@ -343,9 +343,14 @@ export const PHONE_ABILITY_LABELS: Record<CloudPhoneAbility, string> = {
   orientation: "Rotate",
   pinch: "Pinch",
   foldBook: "Book Fold",
+  tunnel: "Reverse Tunnel",
+  network: "Network",
+  a11yAudit: "A11y Audit",
+  a11ySettings: "A11y Settings",
+  deviceState: "Device State",
 };
 /** The order the iPhone card names abilities in its one-line row. */
-export const PHONE_ABILITY_ORDER: readonly CloudPhoneAbility[] = ["tests", "storekit", "perf", "locale", "timezone", "statusBar", "orientation", "shake", "pinch", "foldBook", "launchEnv", "uninstall"];
+export const PHONE_ABILITY_ORDER: readonly CloudPhoneAbility[] = ["tests", "storekit", "perf", "network", "a11yAudit", "a11ySettings", "deviceState", "locale", "timezone", "statusBar", "orientation", "shake", "pinch", "foldBook", "launchEnv", "uninstall", "tunnel"];
 
 /**
  * The copyable diagnostics block: what support needs to read a machine at a

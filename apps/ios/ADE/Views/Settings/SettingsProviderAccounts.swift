@@ -117,9 +117,14 @@ struct SettingsProviderAccountsPage: View {
   }
 
   private var primaryId: String { syncService.focusedMachineKey ?? "primary" }
+  /// Machines that have already rendered `ProviderAccountsScreen` during this
+  /// visit. Keeping them mounted across a brief reconnect (such as >10 s in
+  /// Safari during OAuth) prevents tearing down an open `ProviderAccountSignInSheet`.
+  @State private var mountedMachineIds: Set<String> = []
 
   /// The primary machine, then every live machine on the phone's fleet that
-  /// can manage its accounts from here.
+  /// can manage its accounts from here (plus a pinned machine that is briefly
+  /// reconnecting so its open sign-in sheet stays alive).
   private var choices: [(option: ProviderAccountsMachineOption, host: ProviderAccountsHost)] {
     var result: [(ProviderAccountsMachineOption, ProviderAccountsHost)] = [(
       ProviderAccountsMachineOption(id: primaryId, name: syncService.hostName ?? "Connected computer"),
@@ -127,9 +132,11 @@ struct SettingsProviderAccountsPage: View {
     )]
     // DAEX Cloud's sign-ins are the account's (the DAEX Cloud sign-ins card),
     // never one cloud computer's: its computers are not choices here.
-    for machine in fleet.machines where machine.state == .live && machine.machineKey != primaryId
+    for machine in fleet.machines where machine.machineKey != primaryId
       && !syncService.isCloudFleetKey(machine.machineKey) {
-      guard let connection = fleet.connection(for: machine.machineKey), connection.supportsProviderAccounts else { continue }
+      guard let connection = fleet.connection(for: machine.machineKey) else { continue }
+      let isMountedSelection = mountedMachineIds.contains(machine.machineKey) && machine.machineKey == selectedMachineId
+      guard (machine.state == .live && connection.supportsProviderAccounts) || isMountedSelection else { continue }
       result.append((ProviderAccountsMachineOption(id: machine.machineKey, name: machine.name), connection))
     }
     return result
@@ -139,6 +146,8 @@ struct SettingsProviderAccountsPage: View {
     let choices = self.choices
     let wantedId = selectedMachineId ?? primaryId
     let selected = choices.first { $0.option.id == wantedId } ?? choices[0]
+    let canShowSelected = selected.option.id == wantedId
+      && (selected.host.supportsProviderAccounts || mountedMachineIds.contains(selected.option.id))
     Group {
       if selected.option.id != wantedId {
         // The machine picked here dropped off the fleet. Say so rather than
@@ -148,7 +157,7 @@ struct SettingsProviderAccountsPage: View {
           machineName: fleet.machine(for: wantedId)?.name ?? "That machine",
           primaryName: choices[0].option.name
         ) { selectedMachineId = nil }
-      } else if !selected.host.supportsProviderAccounts {
+      } else if !canShowSelected {
         ProviderAccountsUnavailableView(hostName: selected.option.name, connected: selected.host.providerAccountsConnected)
       } else {
         let machine = directory.machine(id: selected.option.id, name: selected.option.name, host: selected.host)
@@ -163,6 +172,11 @@ struct SettingsProviderAccountsPage: View {
             : nil
         )
         .id(machine.id)
+        .onAppear {
+          if selected.host.supportsProviderAccounts {
+            mountedMachineIds.insert(selected.option.id)
+          }
+        }
       }
     }
     .navigationTitle("AI accounts")

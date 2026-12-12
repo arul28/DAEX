@@ -305,7 +305,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     invite_redeem: {
       description: `Enter a friend's DAEX Cloud invite for this account: the invite link or its 8-character code. Once per account, never changed, within ${CLOUD_REFERRAL_ENTER_DAYS} days of making the account. Returns {ok: true, rewarded, referral} or {ok: false, reason (${CLOUD_INVITE_REFUSAL_REASONS.join(" | ")}), message}. The person's own call from the DAEX app (Settings › Account, desktop or phone): an agent, a DAEX MCP app and the CLI are refused.`,
-      input: "object { code: string (the link https://ade-app.dev/invite/<CODE>, ade://invite/<CODE>, or the bare code) }",
+      input: "object { code: string (the link https://ade-app.dev/invite/<CODE>, daex://invite/<CODE> or ade://invite/<CODE>, or the bare code) }",
       example: "App only: Settings › Account (desktop or phone). A terminal is refused.",
     },
     update: {
@@ -924,7 +924,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     setFallbackChain: {
       description: "Set or clear a chat's fallback chain. At a usage limit (and, per chain, at the other failures named in `triggers`) the chat moves to the next step that can run, keeps the conversation and continues. `triggers` absent keeps the chain's current ones; usage_limit is always on. Up to 6 steps; account rules only on Claude and Codex steps. "
         + `On the CTO, steps must be ${fallbackProviderListText(CTO_LIVE_REDIRECT_PROVIDERS)} models. `
-        + "Refused on subagents and side chats. A later model change by a person or an agent removes the chain.",
+        + "Refused on side chats. A chat that reports back to another chat carries its own chain. A later model change by a person or an agent removes the chain.",
       input: "object { sessionId: string, chain: { steps: [{ modelId: string, reasoningEffort?: string, account?: \"auto\" | <account id or email> }], end?: \"wait\" | \"stop\", returnWhenReset?: boolean, triggers?: (\"usage_limit\" | \"overloaded\" | \"model_unavailable\" | \"budget\" | \"access\" | \"cli_missing\")[] } | null }",
       example: "daex actions run chat.setFallbackChain --input-json '{\"sessionId\":\"chat-123\",\"chain\":{\"steps\":[{\"modelId\":\"openai/gpt-6.2-sol\",\"reasoningEffort\":\"high\"}],\"end\":\"wait\",\"returnWhenReset\":true}}' --json",
     },

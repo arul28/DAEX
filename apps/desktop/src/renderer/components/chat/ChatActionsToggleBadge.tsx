@@ -15,6 +15,7 @@ import { runningSubagentRowCount, useChatSubagentRows } from "./chatSubagentRost
 export function ChatActionsToggleBadge({
   proofArtifactCount,
   sessionId,
+  parentLaneId = null,
   snapshots,
   childChatStatuses,
   runtimeAlive,
@@ -22,12 +23,14 @@ export function ChatActionsToggleBadge({
 }: {
   proofArtifactCount: number;
   sessionId: string | null | undefined;
+  /** The chat's lane, so a managed chat counts like the pane lists it. */
+  parentLaneId?: string | null;
   snapshots: ChatSubagentSnapshot[];
   childChatStatuses: ReadonlyMap<string, AgentChatSessionStatus>;
   runtimeAlive: boolean | undefined;
   taskProgress: { done: number; total: number } | null | undefined;
 }) {
-  const { rows } = useChatSubagentRows(sessionId, snapshots, childChatStatuses, runtimeAlive);
+  const { rows } = useChatSubagentRows(sessionId, snapshots, childChatStatuses, runtimeAlive, parentLaneId);
   const runningCount = useMemo(() => runningSubagentRowCount(rows), [rows]);
   if (proofArtifactCount > 0) {
     return (

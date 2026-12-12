@@ -196,8 +196,11 @@ export const SPEND_CAP_PROVIDERS: readonly SpendCapProviderRow[] = [
   {
     provider: "antigravity",
     label: "Antigravity",
-    chat: { dollars: "estimate", percentWindows: [], why: "Antigravity reports no plan window." },
-    cli: { dollars: "none", percentWindows: [], why: `${CLI_NO_DOLLARS} Antigravity reports no plan window.` },
+    // agy meters model families separately ("Gemini Models", "Claude and GPT
+    // models") but both are plan windows DAEX reads; a cap measures the
+    // tightest bucket of that type (`budgetCapService.maxWindow`).
+    chat: { dollars: "estimate", percentWindows: ["five_hour", "weekly"] },
+    cli: { dollars: "none", percentWindows: ["five_hour", "weekly"], why: CLI_NO_DOLLARS },
   },
 ];
 

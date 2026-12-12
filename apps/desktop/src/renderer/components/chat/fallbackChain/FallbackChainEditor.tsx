@@ -182,15 +182,31 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
   const [settle, setSettle] = useState<{ key: string; n: number } | null>(null);
   const handleRefs = useRef(new Map<string, HTMLButtonElement>());
   const focusAfterMoveRef = useRef<string | null>(null);
+  const statusGenRef = useRef(0);
 
   const settleCard = useCallback((key: string) => {
     setSettle((current) => ({ key, n: (current?.n ?? 0) + 1 }));
+  }, []);
+
+  const refreshAvailableModels = useCallback(() => {
+    const target = pinRef.current;
+    const gen = ++statusGenRef.current;
+    void window.ade?.ai?.getStatus?.({}, target).then(
+      (status) => {
+        if (statusGenRef.current !== gen || pinRef.current?.key !== target?.key) return;
+        setAvailableModelIds(deriveConfiguredModelIds(status ?? null));
+      },
+      (error: unknown) => {
+        console.warn("[fallback-chain] couldn't refresh available models", error);
+      },
+    );
   }, []);
 
   // The chain, the models and the accounts, read once per open from the
   // chat's own machine. Keyed on the pin's key, never the pin object.
   useEffect(() => {
     let alive = true;
+    const gen = ++statusGenRef.current;
     setLoaded({ kind: "loading" });
     const target = pinRef.current;
     void withChatPin(target, (chatPin) => apiRef.current.getFallbackChain({ sessionId }, chatPin)).then(
@@ -220,9 +236,9 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
     void (async () => {
       try {
         const status = await window.ade?.ai?.getStatus?.({}, target);
-        if (alive) setAvailableModelIds(deriveConfiguredModelIds(status ?? null));
+        if (alive && statusGenRef.current === gen) setAvailableModelIds(deriveConfiguredModelIds(status ?? null));
       } catch {
-        if (alive) setAvailableModelIds([]);
+        if (alive && statusGenRef.current === gen) setAvailableModelIds([]);
       }
     })();
     setAccountsError(false);
@@ -240,7 +256,10 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
         );
       }
     }
-    return () => { alive = false; };
+    return () => {
+      alive = false;
+      statusGenRef.current += 1;
+    };
   }, [pinKey, sessionId]);
 
   useEffect(() => {
@@ -437,7 +456,8 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
             model={{ id: "fallback-chain-unsupported", tone: "info", title: "This chat can't have a fallback chain", detail: fallbackChainRefusalText(view?.unsupportedReason) ?? undefined, report: false }}
           />
         ) : (
-          <div className="fc-chain">
+          // While a save runs the draft is fixed: an edit now would be lost when the save closes the editor.
+          <fieldset className="fc-chain m-0 min-w-0 border-0 p-0" disabled={Boolean(saving)}>
             <p className="fc-lede">When a model runs out, this chat moves down the line and keeps going.</p>
             <ol className="fc-rail">
               {/* The chat's own model: the top of the chain, fixed. */}
@@ -482,7 +502,31 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
                 const missingEmail = missingAccountEmail(step);
                 // A step that already names an account keeps its picker, so a rule
                 // left with fewer than two usable accounts (one signed out) still shows.
-                const showAccounts = providerAccounts.length >= 2 || step.account != null || missingEmail != null;
+                // So does one usable account that is not the default: with the
+                // default signed out, it is the only account the step can run on.
+                const showAccounts = providerAccounts.some((instance) => !instance.isDefault)
+                  || step.account != null
+                  || missingEmail != null;
+                // The host refuses a step that repeats another's model (by its
+                // resolved id, as the host keys it) and account rule: such a
+                // choice shows greyed, naming the backup that has it.
+                const stepModelKey = (modelId: string) => resolveModelDescriptorWithRuntimeCatalog(modelId, pinKey)?.id ?? modelId;
+                const ruleTakenBy = (value: string): number | null => {
+                  if (value === accountRuleValue(step.account)) return null;
+                  const own = stepModelKey(step.modelId);
+                  const other = steps.findIndex((candidate) => candidate.key !== step.key
+                    && stepModelKey(candidate.modelId) === own
+                    && accountRuleValue(candidate.account) === value);
+                  return other >= 0 ? other + 1 : null;
+                };
+                const accountOption = (value: string, label: string) => {
+                  const takenBy = ruleTakenBy(value);
+                  return (
+                    <option key={value || "default"} value={value} disabled={takenBy != null}>
+                      {takenBy != null ? `${label} (backup ${takenBy} uses it)` : label}
+                    </option>
+                  );
+                };
                 const hasTiers = (resolveModelDescriptorWithRuntimeCatalog(step.modelId, pinKey)?.reasoningTiers?.length ?? 0) > 0;
                 const cannotContinue = Boolean(step.modelId && provider && !providerReportsUsageLimit(provider));
                 const nodeState: NodeState = step.key === activeStepKey ? "current" : spentKeys.has(step.key) ? "spent" : "waiting";
@@ -584,6 +628,7 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
                         }}
                         availableModelIds={availableModelIds}
                         constrainToAvailableModelIds={availableModelIds.length > 0}
+                        onRuntimeCatalogRefreshed={refreshAvailableModels}
                         // A step carries a model, not a preset or a stored key,
                         // so Custom picks and key-bound rows would be dropped.
                         listsHarnessPresets={false}
@@ -611,11 +656,9 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
                           onChange={(event) => updateStep(step.key, { account: accountRuleFromValue(event.target.value), accountLabel: null })}
                           data-testid="fallback-chain-step-account"
                         >
-                          <option value={DEFAULT_ACCOUNT_VALUE}>Default account</option>
-                          {providerAccounts.length >= 2 || step.account?.kind === "most_room" ? <option value={MOST_ROOM_VALUE}>Most room left</option> : null}
-                          {providerAccounts.map((instance) => (
-                            <option key={instance.id} value={instance.id}>{providerAccountDisplayName(instance)}</option>
-                          ))}
+                          {accountOption(DEFAULT_ACCOUNT_VALUE, "Default account")}
+                          {providerAccounts.length >= 2 || step.account?.kind === "most_room" ? accountOption(MOST_ROOM_VALUE, "Most room left") : null}
+                          {providerAccounts.map((instance) => accountOption(instance.id, providerAccountDisplayName(instance)))}
                           {namedAccount && !providerAccounts.some((instance) => instance.id === namedAccount) ? (
                             <option value={namedAccount}>
                               {missingEmail
@@ -735,7 +778,7 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
                 <Banner layout="inline" model={{ id: "fallback-chain-save", tone: "error", title: "The chain was not saved", detail: saveError, report: false }} />
               </div>
             ) : null}
-          </div>
+          </fieldset>
         )}
       </div>
     </Dialog>

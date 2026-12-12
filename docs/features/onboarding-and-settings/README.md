@@ -31,6 +31,8 @@ Detail docs:
 - [mcp-servers.md](./mcp-servers.md): account MCP servers.
 - [composio-connections.md](./composio-connections.md): connected third-party
   apps (Composio) and "This Mac" native apps.
+- [app-store-connect.md](./app-store-connect.md): the account's App Store
+  Connect key, `daex asc`, and the vault contract with cloud release builds.
 - [project-health.md](./project-health.md), [project-move.md](./project-move.md):
   project checks and moving a project folder.
 
@@ -85,6 +87,18 @@ Renderer components are under `renderer/components/`.
 
 **Projects and home**
 
+- `main/services/projects/templates/`: bundled offline starters
+  (`scaffoldProjectTemplate`: `blank`, `expo` (Expo SDK 58 blank TypeScript),
+  `swiftui` (a ready Xcode 16 `.xcodeproj` with a synchronized app folder and a
+  shared scheme)). Plain text compiled into the app, so a new project needs no
+  network; files that already exist are never overwritten (`skipped`).
+  `projectTemplateNames.ts` turns one typed name into a display name, slug,
+  Swift module name and placeholder bundle ID.
+  New Project in the app always makes a blank project (no starter picker).
+  `createLocalProject` writes the `expo` / `swiftui` starter only for a
+  programmatic caller that names `template`. Agents write one with
+  `daex expo init <dir>` / `daex apple scaffold --template expo|swiftui`
+  (`ios_simulator.scaffoldStarter`).
 - `main/services/onboarding/onboardingService.ts`,
   `onboardingSuggestedConfig.ts`: onboarding status, stack detection, suggested
   config from GitHub Actions.
@@ -665,8 +679,10 @@ their own value on their own line. A project's value beats a computer's, and
   quitting, and the browser's tab limit, downloads and search engine. The brain
   reaches them over the desktop bridge (`shared/desktopAppSettings.ts`).
 - **Settings holds the project sidebar open**: its toggle is disabled and
-  Mod+B does nothing; leaving restores the saved preference. A machine-scoped
-  page is never kept as a project's start page (`isMachineScopedSettingsRoute`).
+  Mod+B does nothing; leaving restores the saved preference. Leaving Settings
+  and returning restores the last Settings page and sub-page (including
+  Providers and machine-scoped pages), while explicit deeplinks still open
+  their target.
 
 **General** has Needs attention, the You and This machine cards, and the DAEX
 card (version, track, the one restart action, automatic installs, an update

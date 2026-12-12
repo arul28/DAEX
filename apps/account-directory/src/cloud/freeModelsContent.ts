@@ -1,0 +1,115 @@
+/**
+ * The messages of a DAEX Free Models call (OpenAI chat completions shape), as
+ * the account server reads and changes them: which parts are attachments
+ * (an image, a PDF), short text notes in their place, and the person's text.
+ * Gravity reads images and PDFs; the paid fallback reads text only
+ * (`freeModelsFallback.ts`), and Gravity has a size limit (`freeModels.ts`).
+ */
+
+type Row = Record<string, unknown>;
+
+const isRow = (value: unknown): value is Row => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+/** A message's content parts, or null for string or missing content. */
+const partsOf = (message: unknown): unknown[] | null => (isRow(message) && Array.isArray(message.content) ? message.content : null);
+
+/** Whether a content part is an attachment: anything but text. */
+const isAttachmentPart = (part: unknown): boolean => isRow(part) && part.type !== "text";
+
+/** Whether every message is readable and has no attachment. */
+export function textOnly(messages: unknown): boolean {
+  if (!Array.isArray(messages)) return false;
+  return messages.every((message) => {
+    if (!isRow(message)) return false;
+    if (message.content == null || typeof message.content === "string") return true;
+    return Array.isArray(message.content) && message.content.every((part) => isRow(part) && part.type === "text");
+  });
+}
+
+/** What an attachment part is, for the note that stands in for it. */
+function attachmentKind(part: unknown): string {
+  const record = isRow(part) ? part : {};
+  if (record.type === "image_url") return "image";
+  if (record.type === "video_url") return "video";
+  if (record.type === "input_audio" || record.type === "audio_url") return "audio";
+  if (record.type === "file") {
+    const file = isRow(record.file) ? record.file : {};
+    return String(file.file_data ?? "").startsWith("data:application/pdf") ? "PDF" : "file";
+  }
+  return "attachment";
+}
+
+/** A short text part in place of an attachment part, saying why it is not there. */
+const attachmentNote = (part: unknown, why: string): { type: "text"; text: string } =>
+  ({ type: "text", text: `[An attached ${attachmentKind(part)} is not shown here: ${why}.]` });
+
+/**
+ * Puts a note in place of each attachment part, oldest first, in place, until
+ * `done` says to stop (checked after each one). True when `done` was met.
+ */
+function noteAttachments(messages: unknown[], why: string, done: (replaced: { before: unknown; note: unknown }) => boolean): boolean {
+  for (const message of messages) {
+    const parts = partsOf(message);
+    if (!parts) continue;
+    for (let index = 0; index < parts.length; index += 1) {
+      if (!isAttachmentPart(parts[index])) continue;
+      const before = parts[index];
+      parts[index] = attachmentNote(before, why);
+      if (done({ before, note: parts[index] })) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * A copy of the messages with a note in place of each attachment, for the
+ * text-only fallback after Gravity failed: a chat with an image anywhere in
+ * it stays answerable. Null when a message isn't readable.
+ */
+export function withAttachmentNotes(messages: unknown): unknown[] | null {
+  if (!Array.isArray(messages) || !messages.every(isRow)) return null;
+  const copy = messages.map((message) => (Array.isArray(message.content) ? { ...message, content: [...message.content] } : message));
+  if (copy.some((message) => message.content != null && typeof message.content !== "string" && !Array.isArray(message.content))) return null;
+  noteAttachments(copy, "this answer comes from a text-only model, so tell the person you could not see it", () => false);
+  return copy;
+}
+
+/**
+ * Fits a call's body within `limitBytes`, in place. OpenCode sends every
+ * earlier image and PDF again with each call, so a chat with a few large
+ * screenshots would pass the limit on every call after them. Its attachments
+ * become notes, oldest first, until it fits. False when it can't fit: its
+ * text alone is past the limit.
+ */
+export function fitAttachments(body: Row, limitBytes: number): boolean {
+  const sizeOf = () => new TextEncoder().encode(JSON.stringify(body)).byteLength;
+  let size = sizeOf();
+  if (size <= limitBytes) return true;
+  if (!Array.isArray(body.messages)) return false;
+  const fitted = noteAttachments(body.messages, "it was left out to keep this request within the size limit", ({ before, note }) => {
+    // Base64 and the note are ASCII: a part's length is its bytes, near enough until the exact count.
+    size -= JSON.stringify(before).length - JSON.stringify(note).length;
+    if (size > limitBytes) return false;
+    size = sizeOf();
+    return size <= limitBytes;
+  });
+  // The estimate runs high for a part with other characters: the exact count has the last word.
+  return fitted || sizeOf() <= limitBytes;
+}
+
+/**
+ * What the person typed in the call's last user message: its string content,
+ * or its first text part. Never the other text parts, which hold what the
+ * agent added (file contents, reminders, notes).
+ */
+export function lastUserText(messages: unknown): string {
+  if (!Array.isArray(messages)) return "";
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (!isRow(message) || message.role !== "user") continue;
+    if (typeof message.content === "string") return message.content;
+    const first = partsOf(message)?.find((part) => isRow(part) && part.type === "text" && typeof part.text === "string");
+    return isRow(first) ? String(first.text) : "";
+  }
+  return "";
+}

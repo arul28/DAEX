@@ -17,7 +17,14 @@ import {
 
 /** `CloudPhoneView` is `cloud_phone.view`: a link that shows the live phone, for this account only. */
 export { CLOUD_PHONE_DEVICES, isCloudPhoneDevice, type CloudPhoneAbility, type CloudPhoneDevice, type CloudPhoneView };
-export { CLOUD_PHONE_FOLDS, CLOUD_PHONE_PROVIDER_FOLDS, type CloudPhoneFold } from "../../../account-directory/src/cloud/contract";
+export {
+  CLOUD_PHONE_DEFAULT_SLOT,
+  CLOUD_PHONE_FOLDS,
+  CLOUD_PHONE_PROVIDER_FOLDS,
+  CLOUD_PHONE_SLOT_PATTERN,
+  normalizeCloudPhoneSlot,
+  type CloudPhoneFold,
+} from "../../../account-directory/src/cloud/contract";
 /** A tester's pick of who runs their phones (`POST /cloud/phone/provider`): account-level, never a pin. */
 export { CLOUD_PHONE_PROVIDER_CHOICES, type CloudPhoneProviderChoice, type CloudPhoneProviderChoiceAnswer } from "../../../account-directory/src/cloud/contract";
 
@@ -43,18 +50,25 @@ export const CLOUD_PHONE_SPEND_ACTIONS = [
   "record",
   "runTests",
   "perf",
+  "networkRequests",
+  "a11yAudit",
+  "a11ySettings",
+  "deviceState",
+  "tunnelStart",
+  "expoPreview",
 ] as const;
 
 /**
- * Builds with no phone (`build`, a compile check) and their logs
- * (`buildLog`): no credits are spent (the runner's time is ADE's), so agents
- * use them without the spending guard; `build` refuses where builds need
- * the phone.
+ * Builds with no phone (`build`, a compile check; `release`, a signed App
+ * Store build sent to App Store Connect) and their logs (`buildLog`): no
+ * credits are spent (the runner's time is ADE's), so agents use them without
+ * the spending guard; `build` refuses where builds need the phone, and
+ * `release` on the Free plan.
  */
-export const CLOUD_PHONE_BUILD_ACTIONS = ["build", "buildLog"] as const;
+export const CLOUD_PHONE_BUILD_ACTIONS = ["build", "release", "buildLog"] as const;
 
 /** What an agent may call on a cloud iPhone; `getStatus().capabilities` reports it. */
-export const CLOUD_PHONE_AGENT_ACTIONS = ["getStatus", "stop", ...CLOUD_PHONE_SPEND_ACTIONS, ...CLOUD_PHONE_BUILD_ACTIONS] as const;
+export const CLOUD_PHONE_AGENT_ACTIONS = ["getStatus", "stop", "extend", "tunnelStatus", "tunnelStop", "expoStatus", "expoStop", ...CLOUD_PHONE_SPEND_ACTIONS, ...CLOUD_PHONE_BUILD_ACTIONS] as const;
 
 /**
  * A view link drives the phone from a window, and `keepAlive` is the pane's
@@ -82,8 +96,12 @@ export function cloudPhoneIdleSecondsOf(phone: { idleSeconds?: number | null } |
 export function cloudPhoneIdleMinutesOf(phone: { idleSeconds?: number | null } | null | undefined): number {
   return Math.max(1, Math.round(cloudPhoneIdleSecondsOf(phone) / 60));
 }
-/** The longest one phone runs; a new one starts after (its workspace stays). */
+/** The longest one phone runs initially; a new one starts after (its workspace stays). */
 export const CLOUD_PHONE_MAX_MINUTES = 120;
+/** The longest an actively extended phone runs (8 hours). */
+export const CLOUD_PHONE_EXTENDED_MAX_MINUTES = 480;
+/** Maximum single extension increment accepted by `POST /cloud/phone/extend` (2h base + 6h = 8h). */
+export const CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES = 360;
 
 /** Each model: its screen in points (input and `look` coordinates), its simulator name, its label. */
 export const CLOUD_PHONE_MODELS: Readonly<Record<CloudPhoneDevice, { points: { width: number; height: number }; deviceTypeName: string; label: string }>> = {
@@ -112,7 +130,14 @@ export const CLOUD_PHONE_CALL_TIMEOUT_MS = 7 * 60_000;
 
 /** The action that needs an ability, where one does (`runTests`: `tests`). */
 export function cloudPhoneActionAbility(action: string): CloudPhoneAbility | undefined {
-  return action === "runTests" ? "tests" : action === "perf" ? "perf" : undefined;
+  if (action === "tunnelStart" || action === "expoPreview") return "tunnel";
+  if (action === "runTests") return "tests";
+  if (action === "perf") return "perf";
+  if (action === "networkRequests") return "network";
+  if (action === "a11yAudit") return "a11yAudit";
+  if (action === "a11ySettings") return "a11ySettings";
+  if (action === "deviceState") return "deviceState";
+  return undefined;
 }
 
 /** Saved-state `control` actions (`daex apple state save|restore|list|delete`); a brain from before them sent them to the phone as plain controls. */

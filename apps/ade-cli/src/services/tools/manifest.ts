@@ -159,6 +159,7 @@ const VENDOR_DOWNLOAD_HOSTS: Readonly<Record<string, readonly string[]>> = {
   kimi: GITHUB_RELEASE_HOSTS,
   qwen: GITHUB_RELEASE_HOSTS,
   ffmpeg: GITHUB_RELEASE_HOSTS,
+  asc: GITHUB_RELEASE_HOSTS,
   "cursor-cli": ["downloads.cursor.com"],
   node: ["nodejs.org"],
 };

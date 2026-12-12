@@ -296,6 +296,10 @@ export const CLOUD_PATHS = {
    */
   phone: "/cloud/phone",
   phoneView: "/cloud/phone/view",
+  /** POST { phoneId, slot?, action?, relayId? }: short-lived authorization / lifecycle for that live phone's reverse tunnel. */
+  phoneTunnel: "/cloud/phone/tunnel",
+  /** POST { phoneId?, slot?, minutes? }: extends an active phone session up to 8 hours when the account has credits left. */
+  phoneExtend: "/cloud/phone/extend",
   /**
    * `POST { action, body?, query?, phoneId? }`: one call to the account's live phone at
    * a provider that has no per-phone token (Revyl). The server holds the key,
@@ -4892,14 +4896,18 @@ export type CloudPhoneProviderChoiceAnswer = { ok: true; provider: CloudPhonePro
  * can, Revyl when only it can, which a paid plan may use and Free may not;
  * the brain refuses a command the live phone can't do.
  */
-export const CLOUD_PHONE_ABILITIES = ["tests", "perf", "uninstall", "storekit", "locale", "timezone", "statusBar", "launchEnv", "shake", "orientation", "pinch", "foldBook"] as const;
+export const CLOUD_PHONE_ABILITIES = [
+  "tests", "perf", "uninstall", "storekit", "locale", "timezone", "statusBar",
+  "launchEnv", "shake", "orientation", "pinch", "foldBook", "tunnel",
+  "network", "a11yAudit", "a11ySettings", "deviceState",
+] as const;
 export type CloudPhoneAbility = (typeof CLOUD_PHONE_ABILITIES)[number];
 export const isCloudPhoneAbility = (value: unknown): value is CloudPhoneAbility => (CLOUD_PHONE_ABILITIES as readonly unknown[]).includes(value);
 
 /** Each provider's abilities. The one place that says what runs where. */
 export const CLOUD_PHONE_PROVIDER_ABILITIES: Readonly<Record<CloudPhoneProvider, readonly CloudPhoneAbility[]>> = {
-  nomac: ["tests", "uninstall", "storekit", "locale", "timezone", "statusBar", "launchEnv", "foldBook"],
-  revyl: ["perf", "shake", "orientation", "launchEnv", "uninstall", "pinch"],
+  nomac: ["tests", "uninstall", "storekit", "locale", "timezone", "statusBar", "launchEnv", "foldBook", "tunnel"],
+  revyl: ["perf", "shake", "orientation", "launchEnv", "uninstall", "pinch", "tunnel", "storekit", "network", "a11yAudit", "a11ySettings", "deviceState"],
 };
 
 /**
@@ -4942,6 +4950,11 @@ export const CLOUD_PHONE_ABILITY_WORDS: Readonly<Record<CloudPhoneAbility, strin
   orientation: "rotate",
   pinch: "pinch to zoom",
   foldBook: "fold an iPhone Duo half open (book)",
+  tunnel: "tunnel to a local development server",
+  network: "inspect live network requests",
+  a11yAudit: "run a WCAG accessibility audit",
+  a11ySettings: "read and change accessibility settings",
+  deviceState: "inspect on-device app state (UserDefaults and SQLite)",
 };
 
 /**
@@ -4962,16 +4975,19 @@ export const cloudPhoneAbilitiesOf = (value: unknown): CloudPhoneAbility[] =>
   Array.isArray(value) ? [...new Set(value.filter(isCloudPhoneAbility))] : [];
 
 /**
- * Build tools a project needs that a provider's build hosts may lack for a
- * while (unlike abilities, which never change): `metal` is Apple's Metal
- * Toolchain, a separate download since Xcode 26, for any `.metal` file in
- * the app or a Swift package. A start names the ones its project needs
- * (`builds` on `POST /cloud/phone`); a brain whose build failed for want of
- * one reports it (`missing`). The server then keeps that provider out of
- * such starts for `CLOUD_PHONE_BUILD_GAP_MS`, after which one start tries it
- * again, so a provider that added the tool gets the work back by itself.
+ * Build tools a project needs that a provider's build hosts may lack. `metal`
+ * is Apple's Metal Toolchain, a separate download since Xcode 26, for any
+ * `.metal` file in the app or a Swift package: hosts may lack it for a while.
+ * A start names the ones its project needs (`builds` on `POST /cloud/phone`);
+ * a brain whose build failed for want of one reports it (`missing`). The
+ * server then keeps that provider out of such starts for
+ * `CLOUD_PHONE_BUILD_GAP_MS`, after which one start tries it again, so a
+ * provider that added the tool gets the work back by itself. `expo` is an
+ * Expo app's build (its packages installed, its iOS project generated, then
+ * Xcode): a provider whose build only runs Xcode never does it
+ * (`CLOUD_PHONE_PROVIDER_BUILD_LACKS`), so such a start always goes elsewhere.
  */
-export const CLOUD_PHONE_BUILD_NEEDS = ["metal"] as const;
+export const CLOUD_PHONE_BUILD_NEEDS = ["metal", "expo"] as const;
 export type CloudPhoneBuildNeed = (typeof CLOUD_PHONE_BUILD_NEEDS)[number];
 export const isCloudPhoneBuildNeed = (value: unknown): value is CloudPhoneBuildNeed => (CLOUD_PHONE_BUILD_NEEDS as readonly unknown[]).includes(value);
 /** The build needs a list names (unknown names dropped, each once). */
@@ -4980,7 +4996,43 @@ export const cloudPhoneBuildNeedsOf = (value: unknown): CloudPhoneBuildNeed[] =>
 /** Each build need after "can" / "can't": "The ADE Cloud iPhone can't build apps with Metal shaders right now." */
 export const CLOUD_PHONE_BUILD_NEED_WORDS: Readonly<Record<CloudPhoneBuildNeed, string>> = {
   metal: "build apps with Metal shaders",
+  expo: "build Expo apps",
 };
+/** Build needs a provider's builds never meet (they run Xcode on the source as it went up): always a gap, never reported. */
+export const CLOUD_PHONE_PROVIDER_BUILD_LACKS: Readonly<Record<CloudPhoneProvider, readonly CloudPhoneBuildNeed[]>> = {
+  nomac: ["expo"],
+  revyl: [],
+};
+/** The providers whose builds never meet one of `needs` (`CLOUD_PHONE_PROVIDER_BUILD_LACKS`). */
+export const providersNeverBuilding = (needs: readonly CloudPhoneBuildNeed[]): CloudPhoneProvider[] =>
+  CLOUD_PHONE_PROVIDERS.filter((provider) => needs.some((need) => CLOUD_PHONE_PROVIDER_BUILD_LACKS[provider].includes(need)));
+/**
+ * The JS package managers' lockfiles, in the order an Expo build installs by
+ * the first one found (bun, pnpm, yarn, npm). The brain sends the ones that go
+ * up (`lockfiles` on `build.start`); the build's recipe picks and hashes by them.
+ */
+export const CLOUD_PHONE_NODE_LOCKFILES = ["bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock", "package-lock.json", "npm-shrinkwrap.json"] as const;
+/** The other lockfiles a build's caches follow: Swift packages' and CocoaPods'. */
+export const CLOUD_PHONE_NATIVE_LOCKFILES = ["Package.resolved", "Podfile.lock"] as const;
+/**
+ * The longest one build on build runners runs (Revyl's `timeout_seconds`) and
+ * counts toward a plan's limit there: a cold Expo build (packages, `expo
+ * prebuild`, `pod install`, React Native's compile) or a Metal Toolchain fetch
+ * before a large compile outran 15 minutes. Revyl allows 4 hours.
+ */
+export const CLOUD_PHONE_RUNNER_BUILD_MAX_SECONDS = 1800;
+
+/**
+ * What a signed App Store release (`daex apple release`) may name, checked by
+ * the brain before it packs anything and by the server before it claims a
+ * build: the build number (CFBundleVersion), the Apple team, and the bundle id
+ * the app must have. Each with the sentence a refusal says.
+ */
+export const CLOUD_RELEASE_ARGS = {
+  buildNumber: { pattern: /^\d{1,10}(?:\.\d{1,6}){0,2}$/, words: "The build number is up to three whole numbers joined by dots, such as 42 or 1.0.42." },
+  team: { pattern: /^[A-Z0-9]{10}$/, words: "The team is the Apple team id: ten capital letters and digits (App Store Connect › Membership)." },
+  bundleId: { pattern: /^[A-Za-z0-9.-]{1,155}$/, words: "The bundle id is the app's bundle id, such as com.example.app." },
+} as const;
 /** How long a reported missing build tool keeps that provider out of the starts that need it. */
 export const CLOUD_PHONE_BUILD_GAP_MS = 24 * 60 * 60_000;
 
@@ -4988,6 +5040,17 @@ export const CLOUD_PHONE_BUILD_GAP_MS = 24 * 60 * 60_000;
 export const CLOUD_PHONE_DEVICES = ["iphone", "iphone-pro-max", "iphone-duo", "ipad"] as const;
 export type CloudPhoneDevice = (typeof CLOUD_PHONE_DEVICES)[number];
 export const isCloudPhoneDevice = (value: unknown): value is CloudPhoneDevice => (CLOUD_PHONE_DEVICES as readonly unknown[]).includes(value);
+
+/** Multi-slot override for testers (`max_phones > 1`): regular accounts use `"default"` alone. */
+export const CLOUD_PHONE_DEFAULT_SLOT = "default";
+export const CLOUD_PHONE_SLOT_PATTERN = /^[a-z0-9_-]{1,16}$/;
+export function normalizeCloudPhoneSlot(value: unknown): string | null {
+  if (value === undefined || value === null || value === "") return CLOUD_PHONE_DEFAULT_SLOT;
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return CLOUD_PHONE_DEFAULT_SLOT;
+  return CLOUD_PHONE_SLOT_PATTERN.test(trimmed) ? trimmed : null;
+}
 
 /**
  * Who may use the ADE Cloud iPhone. `on`: the switch (`CLOUD_PHONE_ACCESS`)
@@ -5039,6 +5102,8 @@ export type CloudPhoneSummary = {
   personAt?: number | null;
   /** Its idle stop in seconds (NoMac 120, Revyl 300). Absent from an older server: NoMac's. */
   idleSeconds?: number;
+  /** The slot this phone occupies (`default` for regular accounts). */
+  slot?: string;
 };
 
 /** `GET /cloud/phone`. */
@@ -5177,6 +5242,8 @@ export type CloudPhoneCallRequest = {
   query?: Record<string, string>;
   /** The phone the brain holds: a 409 `phone_not_running` once another replaced it (older brains send none). A build's calls send none. */
   phoneId?: string;
+  /** Multi-slot override for testers (`default` when omitted). */
+  slot?: string;
   /**
    * For a build's calls (`build.upload_url`, `build.start`) with no phone of
    * the provider's up: the build tools the project needs and the providers
@@ -5194,6 +5261,40 @@ export type CloudPhoneCallRequest = {
  * Every surface opens it the same way, as a page.
  */
 export type CloudPhoneView = { url: string; expiresAt: number; control: boolean; provider?: CloudPhoneProvider };
+
+/** Brain-only credentials for one phone's data relay (tagged by provider). */
+export type CloudPhoneNomacTunnelAccess = { provider: "nomac"; url: string; protocol: string; token: string };
+export type CloudPhoneRevylTunnelAccess = {
+  provider: "revyl";
+  relayId: string;
+  publicUrl: string;
+  connectUrl: string;
+  connectToken: string;
+  expiresAt: string | null;
+};
+export type CloudPhoneTunnelAccess = CloudPhoneNomacTunnelAccess | CloudPhoneRevylTunnelAccess;
+
+/** `POST /cloud/phone/tunnel` heartbeat / revoke lifecycle operations for relay-backed tunnels. */
+export type CloudPhoneTunnelControlRequest = {
+  action: "heartbeat" | "revoke";
+  relayId: string;
+  phoneId?: string;
+  slot?: string;
+};
+export type CloudPhoneTunnelControlResponse = {
+  ok: true;
+  relayId: string;
+  active?: boolean;
+  expiresAt?: string | null;
+};
+
+/** `POST /cloud/phone/extend`: extends a running cloud iPhone session up to 8 hours when credits remain. */
+export type CloudPhoneExtendResponse = {
+  ok: true;
+  phoneId: string;
+  extendedMinutes: number;
+  maxEndAt: number;
+};
 
 /** `CloudAccountState.phone`. */
 export type CloudAccountPhone = {
@@ -5340,9 +5441,10 @@ export type CloudSponsoredCardRules = {
   /**
    * Present while background sidebar cards reach the account: one compact card
    * at the bottom of the left sidebar whenever active background cloud work
-   * (running cloud computers or Cloud iPhone with expiring ad coverage) or
-   * recent unread finished cloud chats owe a card and no card is visible in
-   * the main pane (`phase: "sidebar"`). Shares the account's `gapMinutes`.
+   * (running cloud computers or Cloud iPhone with expiring ad coverage) owes
+   * a card (`phase: "sidebar"`): when no card is visible in the main pane, or
+   * in place of the open chat's own reply or timed card once that was on
+   * screen a while. Shares the account's `gapMinutes`.
    */
   sidebar?: { gapMinutes: number };
 };
@@ -5553,11 +5655,10 @@ export type CloudSponsoredAdRequest = {
    * without marking `shown_by` — so opening the chat draws on frame 1 while
    * billing and viewability stay strictly gated on actual on-screen display.
    *
-   * `sidebar`: account-wide background card for the bottom-left sidebar when
-   * no card is visible in the main pane. Covers active background cloud
-   * computers / Cloud iPhones with expiring ad coverage (writing one window
-   * proof for that target) or recent unread finished cloud chats (writing no
-   * billing proof and never marking those chats' own reply cards shown).
+   * `sidebar`: account-wide background card for the bottom-left sidebar (it
+   * takes the window's one place as a routed card does). Covers active
+   * background cloud computers / Cloud iPhones with expiring ad coverage
+   * (writing one window proof for that target, which renews its ad price).
    */
   phase?: "send" | "prefetch" | "timed" | "routed" | "sidebar";
   /**
@@ -5566,10 +5667,16 @@ export type CloudSponsoredAdRequest = {
    * 2-minute duration against its own clock before accepting.
    */
   stopped?: boolean;
-  /** `sidebar` only: currently open chat/computer/phone to exclude so the sidebar only covers background work. */
+  /**
+   * Reply-end or `prefetch` only: when the turn began (ms), the time of its
+   * first message. A Cloud iPhone that ended before it backs no card for this turn
+   * (its 2-hour grace is for a turn the phone was live in). Absent (an older
+   * client): the server's own mark from the turn's send, if any.
+   */
+  turnStartedAt?: number;
+  /** `sidebar` only: the open chat's computer and phone, excluded so the sidebar only covers background work. */
   exceptInstanceId?: string | null;
   exceptPhoneId?: string | null;
-  exceptChatId?: string | null;
   /** The latest request and reply; at the send, the turn's newest message (after the previous reply, if any). */
   messages: CloudSponsoredMessage[];
   device: CloudSponsoredDevice;
@@ -5661,7 +5768,7 @@ export type CloudSponsoredHideRequest = { chatId: string; turnId: string };
 export type CloudSponsoredNoAdReason = "off" | "plan" | "country" | "consent" | "not_cloud" | "limit" | "no_fill" | "unavailable" | "notice" | "unverified"
   /** `timed`, `routed`, or `sidebar`: asked sooner than the spacing allows (`retryInMs`). */
   | "too_soon"
-  /** `routed` or `sidebar`: no background lane, phone, or unread cloud chat needs a card now. */
+  /** `routed` or `sidebar`: no background lane or phone needs a card now. */
   | "none_owed"
   /**
    * `timed`, or a `stopped` reply/prefetch: the server kept no verified turn start (or the stopped turn ran under
@@ -5682,7 +5789,7 @@ export type CloudSponsoredAdAnswer = {
   retryInMs?: number;
   /** `routed`: the lane whose computer the card is for. */
   routed?: CloudSponsoredRouted;
-  /** `sidebar`: the background cloud work or unread cloud chat(s) this sidebar card covers (also powers the "Why am I seeing this?" modal). */
+  /** `sidebar`: the background cloud work this sidebar card covers (also powers the "Why am I seeing this?" modal). */
   sidebar?: CloudSponsoredSidebarContext;
   /**
    * `routed`, once its request went: whether its proof counted for the lane's computer (it keeps that
@@ -5700,13 +5807,13 @@ export type CloudSponsoredRouted = {
   laneName: string | null;
 };
 export type CloudSponsoredSidebarContext = {
-  kind: "computer" | "phone" | "unread";
+  kind: "computer" | "phone";
   /** The chat id the card is kept under (used for hide). */
   chatId: string;
   instanceId: string | null;
   phoneId?: string | null;
   laneName: string | null;
-  /** Total background computers/phones due or unread cloud chats waiting. */
+  /** Total background computers/phones due. */
   count?: number;
 };
 

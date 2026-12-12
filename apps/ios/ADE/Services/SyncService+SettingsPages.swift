@@ -256,6 +256,41 @@ struct SettingsJiraStatus: Decodable, Equatable {
   var error: RemoteJSONValue?
 }
 
+/// `appStoreConnect.getStatus`: the account's App Store Connect teams/keys, never the key itself.
+struct SettingsAppStoreConnectStatus: Decodable, Equatable {
+  var connected: Bool
+  var keyId: String?
+  var issuerId: String?
+  var keyName: String?
+  var teamName: String?
+  var verifiedAt: String?
+  /// "account" (synced to the chosen computers) or "device" (that computer only).
+  var storage: String?
+  /// The account has a key, but the connected computer is not one that gets it.
+  var offHere: Bool?
+  /// Which computers get the key; nil is all of them.
+  var `where`: Where?
+  /// Connected Apple Developer teams (nil on older desktop runtimes).
+  var teams: [Team]?
+  /// Lightweight visible app count from the last check, when known.
+  var appsCount: Int?
+
+  struct Where: Decodable, Equatable {
+    var mode: String
+    var machines: [String]
+  }
+
+  struct Team: Decodable, Equatable, Identifiable {
+    var id: String
+    var teamName: String?
+    var keyId: String
+    var issuerId: String
+    var keyName: String?
+    var verifiedAt: String?
+    var isDefault: Bool
+  }
+}
+
 /// `machine_stats.get`, the fast system readings for Settings › Machines.
 struct SettingsMachineStats: Decodable, Equatable {
   struct Cpu: Decodable, Equatable {
@@ -434,6 +469,52 @@ extension SyncService {
       disconnectOnTimeout: false,
       timeoutNanoseconds: settingsStatusTimeout,
       as: SettingsGitHubStatus.self
+    )
+  }
+
+  func fetchAppStoreConnectStatus() async throws -> SettingsAppStoreConnectStatus {
+    try await sendDecodableCommand(
+      action: "appStoreConnect.getStatus",
+      args: [:],
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: settingsStatusTimeout,
+      as: SettingsAppStoreConnectStatus.self
+    )
+  }
+
+  /// Checks the key with Apple on the connected computer, then saves it to
+  /// the account. The `.p8` text goes to that computer once and never back.
+  func connectAppStoreConnect(keyId: String, issuerId: String, privateKeyPem: String, keyName: String?) async throws -> SettingsAppStoreConnectStatus {
+    var args: [String: Any] = ["keyId": keyId, "issuerId": issuerId, "privateKeyPem": privateKeyPem]
+    if let keyName { args["keyName"] = keyName }
+    return try await sendDecodableCommand(
+      action: "appStoreConnect.connect",
+      args: args,
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: 160_000_000_000,
+      as: SettingsAppStoreConnectStatus.self
+    )
+  }
+
+  /// Asks Apple again with the saved key. The first check on that computer
+  /// downloads asc, so it gets longer than a status read.
+  func verifyAppStoreConnect() async throws -> SettingsAppStoreConnectStatus {
+    try await sendDecodableCommand(
+      action: "appStoreConnect.verify",
+      args: [:],
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: 160_000_000_000,
+      as: SettingsAppStoreConnectStatus.self
+    )
+  }
+
+  func disconnectAppStoreConnect() async throws -> SettingsAppStoreConnectStatus {
+    try await sendDecodableCommand(
+      action: "appStoreConnect.disconnect",
+      args: [:],
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: settingsStatusTimeout,
+      as: SettingsAppStoreConnectStatus.self
     )
   }
 

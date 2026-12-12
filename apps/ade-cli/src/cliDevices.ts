@@ -67,7 +67,8 @@ import { PRODUCT_NAME_PATTERN } from "../../desktop/src/shared/brandNames";
 
 /** The kind a device command drives (any spelling of it), or null for any other command. */
 function deviceKindOfCommand(typed: string): DeviceKind | null {
-  const command = CLI_COMMAND_ALIASES[typed] ?? typed;
+  // `daex expo` drives the same simulator as `daex apple` (see expoArgsAsApple).
+  const command = typed === "expo" ? "apple" : CLI_COMMAND_ALIASES[typed] ?? typed;
   if (SCREEN_COMMAND_NAMES.has(command)) return "screen";
   return DEVICE_KINDS.find((kind) => DEVICE_KIND_COMMAND[kind] === command) ?? null;
 }
@@ -146,7 +147,7 @@ export const CLOUD_MAC_RUNS_ITS_OWN_SIMULATOR =
   `This chat's ${CLOUD_MAC_NAME} runs the simulator itself; the ${BRAND.CLOUD_NAME} iPhone would charge on top. Use \`daex apple\` as it is.`;
 
 /** Cloud iPhone verbs that start and use no phone: a read, or a stop of one already running. */
-const CLOUD_IPHONE_READ_OR_STOP = new Set(["status", "stop", "build-log"]);
+const CLOUD_IPHONE_READ_OR_STOP = new Set(["status", "stop", "build-log", "expo-status", "expo-stop"]);
 
 /**
  * Why `daex apple … --machine cloud` can't run here, or null. On a DAEX Cloud
@@ -157,6 +158,7 @@ const CLOUD_IPHONE_READ_OR_STOP = new Set(["status", "stop", "build-log"]);
 export function cloudIphoneCommandRefusal(command: readonly string[]): string | null {
   if (!isAdeCloudMac()) return null;
   const verb = (command[0] ?? "status").toLowerCase();
+  if (verb === "tunnel" && ["status", "stop"].includes(command[1]?.toLowerCase() ?? "")) return null;
   return CLOUD_IPHONE_READ_OR_STOP.has(verb) ? null : CLOUD_MAC_RUNS_ITS_OWN_SIMULATOR;
 }
 
@@ -237,6 +239,7 @@ export async function withChatDeviceChoice(parsed: ParsedCli): Promise<{ parsed:
   if (hasHelpFlag([...parsed.command])) return asTyped;
   const sub = firstStandalonePositional(parsed.command.slice(1))?.toLowerCase() ?? "";
   if (!sub || sub === "help") return asTyped;
+  if (parsed.command[0]?.toLowerCase() === "expo" && (sub === "init" || sub === "skills")) return asTyped;
   // A hand-off is the chat's, on the brain that runs it, whichever device the chat uses.
   if (sub === "handoff" || sub === "hand-off") return asTyped;
   let sources: ChatDeviceSources;

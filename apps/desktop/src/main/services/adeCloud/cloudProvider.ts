@@ -33,9 +33,13 @@ import type {
   CloudPhoneAbility,
   CloudPhoneBuildNeed,
   CloudPhoneDevice,
+  CloudPhoneExtendResponse,
   CloudPhoneStart,
   CloudPhoneProviderChoice,
   CloudPhoneState,
+  CloudPhoneTunnelAccess,
+  CloudPhoneTunnelControlRequest,
+  CloudPhoneTunnelControlResponse,
   CloudPhoneView,
   CloudPlanCleanupPick,
   CloudPlanId,
@@ -264,15 +268,20 @@ export type CloudProvider = {
   settleSavedChats(args: { machineKey: string; chatIds: string[]; settled: boolean }): Promise<{ ok: true; chatIds: string[]; settledAt: string | null }>;
   /** The ADE Cloud iPhone (`/cloud/phone`): who may use it, the plan's minutes, the live phone. */
   /** `chat`: also what that chat's phones used this period (`CloudPhoneState.chatUse`, from a server that keeps it). */
-  phoneState?(input?: { chat?: string }): Promise<CloudPhoneState>;
+  phoneState?(input?: { chat?: string; slot?: string }): Promise<CloudPhoneState>;
+  phoneTunnel?(phoneId: string, signal: AbortSignal, options?: { slot?: string }): Promise<CloudPhoneTunnelAccess>;
+  /** Heartbeats or revokes a provider relay minted for a cloud iPhone tunnel (`POST /cloud/phone/tunnel`). */
+  phoneTunnelControl?(input: CloudPhoneTunnelControlRequest, signal?: AbortSignal): Promise<CloudPhoneTunnelControlResponse>;
+  /** Extends an active cloud iPhone session up to the extended session ceiling (`POST /cloud/phone/extend`). */
+  phoneExtend?(input?: { phoneId?: string; minutes?: number; slot?: string }): Promise<CloudPhoneExtendResponse>;
   /** A chat's call drove this phone of the account (`POST /cloud/phone/chat`); a server from before answers 404. */
   phoneChat?(input: { phoneId: string; chatId: string }): Promise<void>;
   /** Starts the account's phone, or answers its live one, with a token for that phone only. */
   /** `attach`: only the live phone's token; never starts one (`phone_not_running`). */
   /** `builds`: build tools the project needs; `missing`: that phone's build just failed for want of one (the server may swap the phone). */
-  phoneStart?(input: { device?: CloudPhoneDevice; attach?: boolean; needs?: readonly CloudPhoneAbility[]; builds?: readonly CloudPhoneBuildNeed[]; missing?: { phoneId: string; need: CloudPhoneBuildNeed } }): Promise<CloudPhoneStart>;
+  phoneStart?(input: { device?: CloudPhoneDevice; attach?: boolean; needs?: readonly CloudPhoneAbility[]; builds?: readonly CloudPhoneBuildNeed[]; missing?: { phoneId: string; need: CloudPhoneBuildNeed }; slot?: string; strictProvider?: boolean }): Promise<CloudPhoneStart>;
   /** A link that shows the live phone to this account alone. */
-  phoneView?(input: { control: boolean }): Promise<CloudPhoneView>;
+  phoneView?(input: { control: boolean; phoneId?: string; slot?: string }): Promise<CloudPhoneView>;
   /**
    * A link to a running DAEX Cloud Mac's screen (`POST /cloud/instances/:id/mac-view`),
    * signed for this account: watch only unless `control`. Never starts the Mac:
@@ -282,7 +291,7 @@ export type CloudProvider = {
    */
   macView?(instanceId: string, input?: { control?: boolean }): Promise<CloudMacViewLink | null>;
   /** Stops the account's live phone; `phoneId`: only that one (a server from before this stops the live one). */
-  phoneStop?(input?: { phoneId?: string }): Promise<{ stopped: boolean }>;
+  phoneStop?(input?: { phoneId?: string; slot?: string }): Promise<{ stopped: boolean }>;
   /**
    * A tester picks who runs their phones (`POST /cloud/phone/provider`).
    * Account-level, so no pin. Anyone not on the beta list is refused

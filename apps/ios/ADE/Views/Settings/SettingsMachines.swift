@@ -1721,7 +1721,7 @@ struct SettingsCloudMachineRow: View {
   }
 
   private func hint(count: Int, awake: Int) -> String {
-    guard count > 0 else { return "No cloud lanes yet. A chat you start on \(Brand.cloudName) makes one." }
+    guard count > 0 else { return "No cloud lanes yet" }
     let lanes = count == 1 ? "1 lane computer" : "\(count) lane computers"
     return "\(lanes), \(awake) awake. A computer wakes when you send it work."
   }

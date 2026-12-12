@@ -417,7 +417,9 @@ SQLite and telemetry names stay `attention` (`AttentionItem`, `ade.attention.*`,
   `remoteConnectionService.ts` tracks status and reconnects;
   `runtimeRpcClient.ts` is the JSON-RPC client. An action that does work and
   outlives its budget keeps waiting while the brain still lists it in
-  `ade/requests/status` (`shared/runningRequests.ts`). `remoteBrainStart.ts`
+  `ade/requests/status` (`shared/runningRequests.ts`); a call it stops
+  waiting on is sent `ade/requests/cancel`, which stops the GitHub reads it
+  started (`runtime/callerScope.ts`). `remoteBrainStart.ts`
   starts a POSIX remote's brain over SSH only on a connect a person asked for.
   See [remote-runtime](./features/remote-runtime/README.md#a-remote-machine-whose-brain-is-not-running).
 

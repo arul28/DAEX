@@ -13,6 +13,7 @@
  * iOS mirrors it in `WorkFreeModels.swift`; keep the two together.
  */
 
+import type { AttachmentMediaKind } from "./attachmentMedia";
 import { BRAND } from "./brand";
 
 /** The OpenCode provider id every ADE Free Model runs under: `opencode/ade-free/<alias>`. */
@@ -35,6 +36,13 @@ export type AdeFreeModel = {
   contextWindow: number;
   maxOutputTokens: number;
   capabilities: { tools: boolean; vision: boolean; reasoning: boolean; streaming: boolean };
+  /**
+   * The attachments besides images the model reads as file parts (OpenCode's
+   * `input`). Gravity takes images and PDFs; audio fails there (a 502,
+   * checked live 2026-12-10), so audio and video go as a path the agent can
+   * open.
+   */
+  mediaInput: readonly AttachmentMediaKind[];
 };
 
 const adeFreeId = (alias: string): string => `opencode/${ADE_FREE_OPENCODE_PROVIDER_ID}/${alias}`;
@@ -46,7 +54,8 @@ export const ADE_FREE_MODELS: readonly AdeFreeModel[] = [
     displayName: "DeepSeek V4.1 Flash",
     contextWindow: 128_000,
     maxOutputTokens: 32_000,
-    capabilities: { tools: true, vision: false, reasoning: true, streaming: true },
+    capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    mediaInput: ["pdf"],
   },
   {
     alias: "glm-5.3-flash",
@@ -54,7 +63,8 @@ export const ADE_FREE_MODELS: readonly AdeFreeModel[] = [
     displayName: "GLM 5.3 Flash",
     contextWindow: 128_000,
     maxOutputTokens: 32_000,
-    capabilities: { tools: true, vision: false, reasoning: true, streaming: true },
+    capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    mediaInput: ["pdf"],
   },
 ];
 

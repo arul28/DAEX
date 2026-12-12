@@ -51,10 +51,7 @@
 .ade-ls-risk-level[data-tone="crit"] { color: var(--kit-crit); }
 .ade-ls-risk-detail { color: var(--kit-text-2); }
 
-/* ── Share sheet ──────────────────────────────────────────────────────────── */
-.ade-ls-sheet { display: flex; min-width: 0; flex-direction: column; gap: 16px; }
-.ade-ls-invite-input { width: 100%; height: 34px; font-size: 13px; }
-.ade-ls-people { display: flex; min-width: 0; flex-direction: column; gap: 8px; }
+/* ── Shared panel titles & status lines ─────────────────────────────────── */
 .ade-ls-pane-title {
   display: flex;
   align-items: baseline;
@@ -65,33 +62,7 @@
   font-weight: 500;
   color: var(--kit-text-2);
 }
-.ade-ls-person-list { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
-.ade-ls-person {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 10px;
-  padding: 7px 8px;
-  border-radius: var(--radius-md, 8px);
-  cursor: pointer;
-  width: 100%;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-}
-.ade-ls-person[aria-pressed="true"] { background: var(--kit-active); }
-.ade-ls-person:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
-.ade-ls-person-glyph { flex: none; color: var(--kit-text-3); }
-.ade-ls-person-text { min-width: 0; flex: 1 1 auto; }
-.ade-ls-person-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--color-fg); }
-.ade-ls-empty { padding: 6px 8px; font-size: 12px; color: var(--kit-text-3); }
-.ade-ls-access { display: flex; min-width: 0; flex-direction: column; gap: 12px; padding-top: 14px; border-top: 1px solid var(--kit-rule); }
-.ade-ls-access-head { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
-.ade-ls-access-who { display: flex; min-width: 0; align-items: center; gap: 8px; }
-.ade-ls-access-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; color: var(--color-fg); }
-.ade-ls-access-actions { display: flex; flex: none; gap: 6px; margin-left: auto; }
+.ade-ls-sheet-loading { padding: 14px 12px; font-size: 12px; color: var(--kit-text-3); }
 .ade-ls-line { font-size: 12px; line-height: 1.45; color: var(--kit-text-2); }
 .ade-ls-line[data-tone="crit"] { color: var(--kit-crit); }
 .ade-ls-line[data-tone="ok"] { color: var(--kit-ok); }
@@ -194,103 +165,128 @@
   box-shadow: 0 0 0 1.5px var(--color-bg);
 }
 
-.ade-ls-share-btn {
-  position: relative;
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 9px 0 7px;
-  border: 1px solid color-mix(in srgb, var(--color-fg) 10%, transparent);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--kit-text-2);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-}
-.ade-ls-share-btn:hover { background: var(--kit-hover); color: var(--color-fg); }
-.ade-ls-share-btn[data-state="open"] { background: var(--kit-active); color: var(--color-fg); }
+/* The Share button: the header's own quiet glyph (`WORK_HEADER_ICON_BUTTON_CLASS`
+ * in the chat header, `WORK_TOOL_CHROME_BUTTON` in the lane header), never a
+ * pill. Shared, it holds the faces; someone asking adds one accent dot. */
+.ade-ls-share-btn { position: relative; }
+.ade-ls-share-btn[data-variant="chat"][data-state="open"] { background: color-mix(in srgb, var(--color-fg) 12%, transparent); opacity: 1; }
 .ade-ls-share-btn:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
-.ade-ls-share-btn[data-shared] { padding-left: 4px; color: var(--color-fg); }
-.ade-ls-share-btn-lane { height: 28px; }
 .ade-ls-share-dot {
   position: absolute;
-  top: -3px;
-  right: -4px;
-  min-width: 15px;
-  height: 15px;
-  padding: 0 4px;
+  top: 1px;
+  right: 0;
+  width: 7px;
+  height: 7px;
   border-radius: 999px;
   background: var(--color-accent);
-  color: var(--color-accent-fg, #fff);
-  font-size: 9.5px;
-  font-weight: 700;
-  line-height: 15px;
-  text-align: center;
-  box-shadow: 0 0 0 2px var(--color-bg);
+  box-shadow: 0 0 0 1.5px var(--color-bg);
+  pointer-events: none;
 }
-@media (max-width: 720px) { .ade-ls-share-word { display: none; } }
 
-.ade-ls-popover { overflow: hidden; max-width: calc(100vw - 24px); }
-.ade-ls-panel { display: flex; min-width: 0; max-height: min(78vh, 640px); flex-direction: column; gap: 12px; padding: 14px 14px 0; overflow-y: auto; overscroll-behavior: contain; }
-.ade-ls-panel-head { display: flex; min-width: 0; align-items: flex-start; justify-content: space-between; gap: 10px; }
-.ade-ls-panel-title { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; letter-spacing: -0.005em; color: var(--color-fg); }
-.ade-ls-panel-sub { margin: 2px 0 0; font-size: 11.5px; color: var(--kit-text-3); }
+/* The popover: Radix's content element IS the rounded surface. No inner card
+ * and no backdrop-filter: a blur layer composites as a rectangle under the
+ * rounded corners in Chromium (worst with `zoom`), which drew a square
+ * hairline past the corners. The fill is made opaque over the app ground. */
+.ade-ls-popover {
+  box-sizing: border-box;
+  max-width: calc(100vw - 24px);
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 9%, transparent);
+  border-radius: 12px;
+  background: linear-gradient(var(--work-popover-bg), var(--work-popover-bg)), var(--color-bg);
+  background-clip: padding-box;
+  box-shadow: 0 18px 44px -14px rgb(0 0 0 / 0.6), 0 2px 6px rgb(0 0 0 / 0.2);
+  color: var(--color-fg);
+  font-family: var(--font-sans);
+  outline: none;
+  transform-origin: var(--radix-popover-content-transform-origin);
+}
+.ade-ls-popover:focus, .ade-ls-popover:focus-visible { outline: none; }
+.ade-ls-popover[data-state="open"] { animation: ade-ls-pop-in 140ms cubic-bezier(0.2, 0.7, 0.2, 1); }
+[data-theme="light"] .ade-ls-popover { box-shadow: 0 14px 36px -14px rgb(0 0 0 / 0.25), 0 1px 3px rgb(0 0 0 / 0.08); }
+@keyframes ade-ls-pop-in { from { opacity: 0; transform: translateY(-2px) scale(0.985); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .ade-ls-popover[data-state="open"] { animation: none; } }
+
+.ade-ls-panel { display: flex; min-width: 0; max-height: min(78vh, 620px); flex-direction: column; gap: 10px; padding: 10px 12px 12px; overflow-y: auto; overscroll-behavior: contain; font-size: 12px; }
+
+/* Head: one line. "Share" and the lane, a machine tag when it is elsewhere, the gear. */
+.ade-ls-head { display: flex; min-width: 0; height: 24px; align-items: center; gap: 6px; margin-right: -4px; }
+.ade-ls-title { flex: 0 1 auto; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 600; letter-spacing: -0.005em; color: var(--color-fg); }
+.ade-ls-title-lane { font-weight: 500; color: var(--kit-text-2); }
+.ade-ls-tag { flex: none; max-width: 104px; height: 16px; padding: 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-radius: 999px; background: color-mix(in srgb, var(--color-fg) 6%, transparent); color: var(--kit-text-3); font-size: 10.5px; line-height: 16px; }
+.ade-ls-head-gear { margin-left: auto; }
 .ade-ls-icon-btn {
   display: inline-flex;
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
   border: 0;
-  border-radius: 7px;
+  border-radius: 6px;
   background: transparent;
   color: var(--kit-text-3);
   cursor: pointer;
+  transition: background-color 100ms ease, color 100ms ease;
 }
-.ade-ls-icon-btn:hover, .ade-ls-icon-btn[data-state="open"] { background: var(--kit-hover); color: var(--color-fg); }
+.ade-ls-icon-btn:hover:not(:disabled), .ade-ls-icon-btn[data-state="open"] { background: var(--kit-hover); color: var(--color-fg); }
+.ade-ls-icon-btn:disabled { opacity: 0.45; cursor: default; }
 .ade-ls-icon-btn:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -1px; }
 
-/* Add people: the field and its role read as one control. */
+/* The access level first: it sets both the invite and the link. */
+.ade-ls-level { display: flex; min-width: 0; flex-direction: column; gap: 6px; }
+.ade-ls-level-seg { display: flex; width: 100%; box-sizing: border-box; }
+.ade-ls-level-seg > button { flex: 1 1 0; min-width: 0; height: 24px; padding: 0 6px; font-size: 12px; }
+.kit-seg.ade-ls-level-seg > button[aria-pressed="true"] { background: color-mix(in srgb, var(--color-fg) 12%, transparent); box-shadow: 0 1px 2px rgb(0 0 0 / 0.22); font-weight: 500; }
+[data-theme="light"] .kit-seg.ade-ls-level-seg > button[aria-pressed="true"] { background: var(--color-card, var(--color-bg)); box-shadow: 0 1px 2px rgb(0 0 0 / 0.08); }
+.ade-ls-level-seg > button:disabled { opacity: 0.5; cursor: default; }
+.ade-ls-level-line { display: flex; min-width: 0; align-items: center; gap: 6px; margin: 0; padding: 0 2px; font-size: 11px; line-height: 14px; color: var(--kit-text-3); }
+.ade-ls-level-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Invite: a plain field and its button, one row. */
 .ade-ls-add { position: relative; display: flex; min-width: 0; flex-direction: column; }
 .ade-ls-add-row { display: flex; min-width: 0; align-items: center; gap: 6px; }
-.ade-ls-add-field {
-  display: flex;
+.ade-ls-add-input {
   flex: 1 1 auto;
   min-width: 0;
-  align-items: center;
-  height: 32px;
-  padding: 0 3px 0 10px;
-  border: 1px solid color-mix(in srgb, var(--color-fg) 12%, transparent);
+  box-sizing: border-box;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 11%, transparent);
   border-radius: 8px;
   background: color-mix(in srgb, var(--color-fg) 3%, transparent);
+  color: var(--color-fg);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color 120ms ease, background-color 120ms ease;
 }
-.ade-ls-add-field:focus-within { border-color: color-mix(in srgb, var(--color-accent) 70%, transparent); }
-.ade-ls-add-input { flex: 1 1 auto; min-width: 0; height: 100%; border: 0; background: transparent; color: var(--color-fg); font-size: 12.5px; outline: none; }
+.ade-ls-add-input:focus { border-color: color-mix(in srgb, var(--color-accent) 65%, transparent); background: color-mix(in srgb, var(--color-fg) 4.5%, transparent); }
 .ade-ls-add-input::placeholder { color: var(--kit-text-3); }
-.ade-ls-add-btn { height: 32px; }
+.ade-ls-add-input:disabled { opacity: 0.55; }
+.kit-btn.ade-ls-add-btn { flex: none; height: 30px; padding: 0 12px; border-radius: 8px; font-size: 12px; }
+.kit-btn.ade-ls-add-btn:not(.kit-btn-primary) { color: var(--kit-text-2); }
 .ade-ls-suggest {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  right: 0;
-  z-index: 2;
-  margin: 0;
+  margin: 4px 0 0;
   padding: 4px;
+  max-height: 210px;
+  overflow-y: auto;
   list-style: none;
   border: 1px solid color-mix(in srgb, var(--color-fg) 9%, transparent);
   border-radius: 10px;
-  background: var(--color-popup-bg, var(--work-popover-bg));
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+  background: color-mix(in srgb, var(--color-fg) 2.5%, var(--color-bg));
+  box-shadow: 0 8px 20px -10px rgb(0 0 0 / 0.35);
 }
-.ade-ls-suggest-item { display: flex; width: 100%; min-width: 0; align-items: center; gap: 9px; padding: 6px 7px; border: 0; border-radius: 7px; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+[data-theme="light"] .ade-ls-suggest {
+  background: var(--color-card, var(--color-bg));
+  box-shadow: 0 6px 16px -8px rgb(0 0 0 / 0.12);
+}
+.ade-ls-suggest-item { display: flex; width: 100%; min-width: 0; align-items: center; gap: 8px; padding: 5px 6px; border: 0; border-radius: 7px; background: transparent; color: inherit; text-align: left; cursor: pointer; }
 .ade-ls-suggest-item[data-active] { background: var(--kit-active); }
 .ade-ls-suggest-text { display: flex; flex: 1 1 auto; min-width: 0; flex-direction: column; }
-.ade-ls-suggest-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--color-fg); }
-.ade-ls-suggest-hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--kit-text-3); }
+.ade-ls-suggest-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 16px; color: var(--color-fg); }
+.ade-ls-suggest-hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; line-height: 14px; color: var(--kit-text-3); }
 .ade-ls-suggest-glyph { flex: none; color: var(--kit-text-3); }
 
 /* A role: the word and a caret, quiet until hovered. */
@@ -298,103 +294,138 @@
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   height: 26px;
-  padding: 0 8px;
+  padding: 0 6px 0 8px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--kit-text-2);
+  font: inherit;
   font-size: 12px;
   cursor: pointer;
 }
+.ade-ls-role > svg { color: var(--kit-text-3); }
 .ade-ls-role:hover:not(:disabled), .ade-ls-role[data-state="open"] { background: var(--kit-hover); color: var(--color-fg); }
 .ade-ls-role:disabled { opacity: 0.5; cursor: default; }
 .ade-ls-role[data-busy] { opacity: 0.6; }
 .ade-ls-role:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -1px; }
-.ade-ls-role-compact { height: 24px; }
-.ade-ls-role-static { flex: none; padding: 0 8px; font-size: 12px; color: var(--kit-text-3); }
+.ade-ls-role-compact { height: 24px; font-size: 11.5px; }
+.ade-ls-role-static { flex: none; padding: 0 8px; font-size: 11.5px; color: var(--kit-text-3); }
 .ade-ls-role-menu { width: 260px; }
 .ade-ls-role-check { display: inline-flex; width: 12px; flex: none; padding-top: 2px; color: var(--color-fg); }
 
-/* Sections and rows. */
-.ade-ls-section { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
-.ade-ls-section-title { display: flex; align-items: center; gap: 6px; margin: 0 0 2px; font-size: 12px; font-weight: 500; color: var(--kit-text-2); }
+/* The link: one row under a hairline. Its mode and level, then Copy. */
+.ade-ls-linkbar { display: flex; min-width: 0; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--kit-rule); }
+.ade-ls-linkbar-row { display: flex; min-width: 0; align-items: center; gap: 4px; }
+.ade-ls-linkbar-glyph { flex: none; margin: 0 2px; color: var(--kit-text-3); }
+.ade-ls-linkmode {
+  display: inline-flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  margin-right: auto;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-fg);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.ade-ls-linkmode:hover:not(:disabled), .ade-ls-linkmode[data-state="open"] { background: var(--kit-hover); }
+.ade-ls-linkmode:disabled { opacity: 0.5; cursor: default; }
+.ade-ls-linkmode:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -1px; }
+.ade-ls-linkmode > svg { flex: none; color: var(--kit-text-3); }
+.ade-ls-linkmode-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ade-ls-linkmode-sep { margin: 0 5px; font-weight: 400; color: var(--kit-text-3); }
+.kit-btn.ade-ls-copy-btn { flex: none; min-width: 78px; gap: 4px; }
+.kit-btn.ade-ls-copy-btn[data-copied] { color: var(--kit-ok); }
+.ade-ls-note { display: flex; flex-direction: column; gap: 6px; }
+.ade-ls-note-input { width: 100%; box-sizing: border-box; resize: none; font-size: 12px; line-height: 1.4; padding: 6px 8px; }
+.ade-ls-note-actions { display: flex; justify-content: flex-end; gap: 6px; }
+
+/* Guests may wake a cloud computer: one quiet row and its switch. */
+.ade-ls-wake { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 10px; padding: 0 2px; font-size: 12px; color: var(--kit-text-2); }
+.ade-ls-wake-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ade-ls-wake-cap { margin-left: 6px; font-size: 11px; color: var(--kit-text-3); }
+.ade-ls-line[data-tone="warn"] { color: var(--kit-warn); }
+
+/* Sections and rows. Shown only when they have something in them. */
+.ade-ls-section { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
+.ade-ls-people-section { padding-top: 10px; border-top: 1px solid var(--kit-rule); }
+.ade-ls-section-title { display: flex; align-items: center; gap: 6px; margin: 0 0 2px; padding: 0 2px; font-size: 11px; font-weight: 500; color: var(--kit-text-3); }
+.ade-ls-section-meta { font-variant-numeric: tabular-nums; opacity: 0.75; }
 .ade-ls-count {
   display: inline-flex;
-  min-width: 16px;
-  height: 16px;
+  min-width: 14px;
+  height: 14px;
   align-items: center;
   justify-content: center;
   padding: 0 4px;
+  box-sizing: border-box;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--color-accent) 22%, transparent);
+  background: color-mix(in srgb, var(--color-accent) 24%, transparent);
   color: var(--color-fg);
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 600;
 }
+.ade-ls-empty { padding: 2px 2px 0; font-size: 11.5px; color: var(--kit-text-3); }
 .ade-ls-rows { display: flex; min-width: 0; flex-direction: column; gap: 1px; margin: 0 -6px; padding: 0; list-style: none; }
-.ade-ls-row { display: flex; min-width: 0; align-items: center; gap: 10px; padding: 6px; border-radius: 8px; }
+.ade-ls-row { display: flex; min-width: 0; align-items: center; gap: 8px; padding: 5px 6px; border-radius: 8px; }
 .ade-ls-row:hover { background: color-mix(in srgb, var(--color-fg) 3.5%, transparent); }
-.ade-ls-row-text { display: flex; flex: 1 1 auto; min-width: 0; flex-direction: column; gap: 1px; }
-.ade-ls-row-name { display: flex; min-width: 0; align-items: baseline; gap: 6px; overflow: hidden; white-space: nowrap; font-size: 12.5px; font-weight: 500; color: var(--color-fg); }
-.ade-ls-row-handle { overflow: hidden; text-overflow: ellipsis; font-size: 11.5px; font-weight: 400; color: var(--kit-text-3); }
-.ade-ls-row-sub { display: flex; min-width: 0; align-items: center; gap: 8px; overflow: hidden; white-space: nowrap; font-size: 11.5px; color: var(--kit-text-3); }
+.ade-ls-row-text { display: flex; flex: 1 1 0; min-width: 0; flex-direction: column; }
+.ade-ls-row-name { display: flex; min-width: 0; align-items: baseline; gap: 6px; overflow: hidden; white-space: nowrap; font-size: 12.5px; font-weight: 500; line-height: 16px; color: var(--color-fg); }
+.ade-ls-row-name-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ade-ls-row-sub { display: flex; min-width: 0; align-items: center; overflow: hidden; white-space: nowrap; font-size: 11px; line-height: 14px; color: var(--kit-text-3); }
+.ade-ls-row-status { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .ade-ls-row-sub[data-here] { color: var(--kit-ok); }
-.ade-ls-row-context { display: block; overflow: hidden; text-overflow: ellipsis; color: var(--kit-text-2); }
 .ade-ls-row-sub[data-tone="warn"] { color: var(--kit-warn); }
-.ade-ls-row-flag { color: var(--kit-text-3); }
-.ade-ls-row-flag::before { content: ""; display: inline-block; width: 3px; height: 3px; margin: 0 6px 2px 0; border-radius: 999px; background: currentColor; opacity: 0.6; vertical-align: middle; }
+.ade-ls-row-flag { flex: none; color: var(--kit-text-3); }
+.ade-ls-row-flag::before { content: ""; display: inline-block; width: 3px; height: 3px; margin: 0 5px 2px 6px; border-radius: 999px; background: currentColor; opacity: 0.6; vertical-align: middle; }
+.ade-ls-row-more { color: var(--kit-text-3); opacity: 0.75; }
+.ade-ls-row:hover .ade-ls-row-more, .ade-ls-row-more[data-state="open"], .ade-ls-row-more:focus-visible { opacity: 1; }
 
-/* A request: the ask, its note, then the answer under it on a narrow panel. */
-.ade-ls-request { flex-wrap: wrap; align-items: flex-start; background: color-mix(in srgb, var(--color-accent) 6%, transparent); }
+/* A request: the ask and its answer on one line; a note or a caution under it. */
+.ade-ls-request { flex-wrap: wrap; row-gap: 3px; background: color-mix(in srgb, var(--color-accent) 6%, transparent); }
 .ade-ls-request:hover { background: color-mix(in srgb, var(--color-accent) 9%, transparent); }
-.ade-ls-request-note { display: block; margin-top: 3px; font-size: 12px; line-height: 1.4; color: var(--kit-text-2); quotes: "\201C" "\201D"; }
-.ade-ls-request-actions { display: flex; flex: 1 1 100%; align-items: center; justify-content: flex-end; gap: 6px; padding-left: 36px; }
-/* One button with a menu on its end: joined, a hairline between. */
-.ade-ls-split { display: inline-flex; flex: none; align-items: center; }
-.ade-ls-split > .kit-btn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
-.ade-ls-split > .kit-btn.ade-ls-split-caret { width: 24px; margin-left: -1px; padding: 0; border-top-left-radius: 0; border-bottom-left-radius: 0; color: var(--kit-text-2); }
-.ade-ls-split > .kit-btn.ade-ls-split-caret:hover { color: var(--color-fg); }
-.ade-ls-empty-state { padding: 8px 0 2px; font-size: 12px; line-height: 1.45; color: var(--kit-text-3); }
+/* The words keep a little room; past that the answer wraps under them. */
+.ade-ls-request > .ade-ls-row-text { flex: 1 1 96px; }
+.ade-ls-request-actions { display: flex; flex: none; align-items: center; gap: 2px; margin-left: auto; }
+.kit-btn.ade-ls-request-approve { height: 24px; margin-left: 2px; padding: 0 9px; font-size: 11.5px; }
+.ade-ls-request-deny:hover:not(:disabled) { color: var(--kit-crit); }
+.ade-ls-request-note { display: block; flex: 1 1 100%; min-width: 0; padding-left: 32px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; line-height: 15px; color: var(--kit-text-2); quotes: "\201C" "\201D"; }
+.ade-ls-request-risk { display: flex; flex: 1 1 100%; min-width: 0; align-items: center; gap: 6px; padding-left: 32px; font-size: 11px; line-height: 14px; color: var(--kit-warn); }
 
-/* The link: the panel's floor, one line and its two buttons. */
-.ade-ls-link { display: flex; min-width: 0; flex-direction: column; gap: 8px; margin: 2px -14px 0; padding: 11px 14px 12px; border-top: 1px solid var(--kit-rule); background: color-mix(in srgb, var(--color-fg) 2%, transparent); }
-.ade-ls-link-row { display: flex; min-width: 0; align-items: center; gap: 10px; }
-.ade-ls-link-glyph { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 999px; background: var(--kit-active); color: var(--kit-text-2); }
-.ade-ls-link-text { display: flex; flex: 1 1 auto; min-width: 0; flex-direction: column; gap: 1px; }
-.ade-ls-link-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 500; color: var(--color-fg); }
-.ade-ls-link-hint { font-size: 11px; line-height: 1.35; color: var(--kit-text-3); }
-.ade-ls-note { display: flex; flex-direction: column; gap: 6px; }
-.ade-ls-note-input { width: 100%; resize: none; font-size: 12px; line-height: 1.4; padding: 6px 8px; }
-.ade-ls-note-actions { display: flex; justify-content: flex-end; gap: 6px; }
-.ade-ls-wake { display: flex; min-width: 0; align-items: center; gap: 12px; margin: 0 -14px; padding: 10px 14px 12px; border-top: 1px solid var(--kit-rule); }
-.ade-ls-line[data-tone="warn"] { color: var(--kit-warn); }
+/* A share removed a moment ago: one line, Undo on its end, and a hairline that runs out with the undo window. */
+.ade-ls-undo { position: relative; display: flex; min-width: 0; height: 34px; box-sizing: border-box; align-items: center; gap: 8px; padding: 0 4px 0 8px; overflow: hidden; border-radius: 8px; background: color-mix(in srgb, var(--color-fg) 3.5%, transparent); }
+.ade-ls-undo-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; font-size: 12px; color: var(--kit-text-2); }
+.kit-btn.ade-ls-undo-btn { flex: none; height: 24px; padding: 0 8px; font-size: 12px; color: var(--color-fg); }
+.ade-ls-undo-bar {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
+  background: color-mix(in srgb, var(--kit-warn, var(--color-accent)) 70%, transparent);
+  transform-origin: left center;
+  animation-name: ade-ls-undo-run; animation-timing-function: linear; animation-fill-mode: forwards;
+  pointer-events: none;
+}
+@keyframes ade-ls-undo-run { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+@media (prefers-reduced-motion: reduce) { .ade-ls-undo-bar { animation: none; opacity: 0.5; } }
 
-/* Customize: slides over the list from the right. */
+/* Customize: slides over the list from the right, with the panel's rhythm. */
 .ade-ls-custom { animation: ade-ls-slide-in 180ms cubic-bezier(0.2, 0.7, 0.2, 1); padding-bottom: 0; }
-.ade-ls-custom-head { position: sticky; top: -14px; z-index: 1; display: flex; min-width: 0; align-items: center; gap: 10px; margin: -14px -14px 0; padding: 14px 14px 10px; background: linear-gradient(var(--work-popover-bg), var(--work-popover-bg)), var(--color-bg); }
+.ade-ls-custom-head { position: sticky; top: -10px; z-index: 1; display: flex; min-width: 0; align-items: center; gap: 8px; margin: -10px -12px 0; padding: 10px 12px 8px; background: linear-gradient(var(--work-popover-bg), var(--work-popover-bg)), var(--color-bg); }
+.ade-ls-custom-who { display: flex; min-width: 0; flex-direction: column; }
+.ade-ls-custom-name { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 600; line-height: 16px; color: var(--color-fg); }
+.ade-ls-custom-sub { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; line-height: 14px; color: var(--kit-text-3); }
 .ade-ls-custom-scroll { display: flex; min-width: 0; flex-direction: column; }
-.ade-ls-custom-foot { box-shadow: 0 -6px 12px -8px rgb(0 0 0 / 0.35); position: sticky; bottom: 0; display: flex; justify-content: flex-end; gap: 6px; margin: 0 -14px; padding: 10px 14px 12px; border-top: 1px solid var(--kit-rule); background: linear-gradient(var(--work-popover-bg), var(--work-popover-bg)), var(--color-bg); }
+.ade-ls-custom-foot { box-shadow: 0 -6px 12px -8px rgb(0 0 0 / 0.35); position: sticky; bottom: 0; display: flex; justify-content: flex-end; gap: 6px; margin: 0 -12px; padding: 8px 12px 10px; border-top: 1px solid var(--kit-rule); background: linear-gradient(var(--work-popover-bg), var(--work-popover-bg)), var(--color-bg); }
+[data-theme="light"] .ade-ls-custom-foot { box-shadow: 0 -6px 12px -8px rgb(0 0 0 / 0.10); }
 @keyframes ade-ls-slide-in { from { transform: translateX(18px); opacity: 0; } to { transform: none; opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .ade-ls-custom { animation: none; } }
-
-/* ── Share link landing (`/shared?link=`) ────────────────────────────────── */
-.ade-ls-landing { display: flex; justify-content: center; padding: max(56px, 14vh) 20px 24px; }
-.ade-ls-landing-card { display: flex; width: 100%; max-width: 460px; flex-direction: column; gap: 16px; padding: 22px 22px 18px; border: 1px solid var(--kit-rule); border-radius: 14px; background: var(--color-card, transparent); }
-.ade-ls-landing-who { display: flex; min-width: 0; align-items: center; gap: 14px; }
-.ade-ls-landing-title { margin: 0; font-size: 17px; font-weight: 400; line-height: 1.35; letter-spacing: -0.01em; color: var(--kit-text-2); }
-.ade-ls-landing-lane { font-weight: 600; color: var(--color-fg); }
-.ade-ls-landing-sub { margin: 2px 0 0; font-size: 12.5px; line-height: 1.45; color: var(--kit-text-3); }
-.ade-ls-landing-role { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: 10px; background: color-mix(in srgb, var(--color-accent) 7%, transparent); }
-.ade-ls-landing-role-name { font-size: 13px; font-weight: 600; color: var(--color-fg); }
-.ade-ls-landing-role-hint { font-size: 12px; color: var(--kit-text-2); }
-.ade-ls-landing-note { display: flex; flex-direction: column; gap: 6px; }
-.ade-ls-landing-note textarea { width: 100%; resize: none; font-size: 12.5px; line-height: 1.45; padding: 8px 10px; }
-.ade-ls-landing-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
-.ade-ls-landing-actions .ade-ls-landing-sub { margin: 0 auto 0 0; }
-.ade-ls-landing-asked { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: 10px; background: color-mix(in srgb, var(--color-fg) 3.5%, transparent); color: var(--color-fg); }
-.ade-ls-landing-asked-title { font-size: 13px; font-weight: 500; }
 
 /* The guest's welcome: who shared it, the access, what it lets them do. */
 .ade-ls-welcome { display: flex; min-width: 0; align-items: flex-start; gap: 12px; padding: 14px 14px 14px 16px; border: 1px solid var(--kit-rule); border-radius: 12px; background: color-mix(in srgb, var(--color-accent) 5%, transparent); }
@@ -405,19 +436,3 @@
 .ade-ls-welcome-list li { display: flex; align-items: center; gap: 7px; }
 .ade-ls-welcome-list svg { flex: none; color: var(--kit-ok); }
 .ade-ls-asked-chip { display: inline-flex; flex: none; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border-radius: 999px; background: var(--kit-active); font-size: 11.5px; color: var(--kit-text-2); }
-
-/* A share removed a moment ago: Undo in place, and a bar that runs out with the undo window. */
-.ade-ls-undo { position: relative; overflow: hidden; align-items: center; gap: 8px; }
-.ade-ls-undo-bar {
-  position: absolute; left: 0; bottom: 0; height: 2px; width: 100%;
-  background: var(--kit-warn, var(--color-accent));
-  transform-origin: left center;
-  animation-name: ade-ls-undo-run; animation-timing-function: linear; animation-fill-mode: forwards;
-}
-@keyframes ade-ls-undo-run { from { transform: scaleX(1); } to { transform: scaleX(0); } }
-@media (prefers-reduced-motion: reduce) { .ade-ls-undo-bar { animation: none; opacity: 0.5; } }
-
-/* What Collaborate lets someone do, under a request for it. */
-/* The words take the room beside the face; a long line wraps there instead of dropping under it. */
-.ade-ls-request > .ade-ls-row-text { flex: 1 1 0; }
-.ade-ls-request-risk { display: block; margin-top: 3px; white-space: normal; line-height: 1.35; color: var(--kit-warn); }

@@ -2287,6 +2287,7 @@ export type SyncFileRequest =
   | { action: "refreshGitDecorations"; args: { workspaceId: string; forceFresh?: boolean } }
   | { action: "readFile"; args: { workspaceId: string; path: string } }
   | { action: "readFileRange"; args: { workspaceId: string; path: string; offset: number; length?: number } }
+  | { action: "readHarnessArtifact"; args: { path: string } }
   | { action: "gitBlame"; args: { workspaceId: string; path: string; startLine?: number; endLine?: number } }
   | { action: "writeText"; args: { workspaceId: string; path: string; text: string } }
   | { action: "createFile"; args: { workspaceId: string; path: string; content?: string } }
@@ -3541,6 +3542,14 @@ export type SyncRemoteCommandAction =
   | "jira.getConnectionStatus"
   | "jira.connect"
   | "jira.disconnect"
+  | "appStoreConnect.getStatus"
+  | "appStoreConnect.connect"
+  | "appStoreConnect.verify"
+  | "appStoreConnect.disconnect"
+  | "appStoreConnect.setWhere"
+  | "appStoreConnect.setDefaultTeam"
+  | "appStoreConnect.removeTeam"
+  | "appStoreConnect.setProjectTeam"
   | "jira.listProjects"
   | "jira.listIssues"
   | "jira.getIssue"

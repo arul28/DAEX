@@ -1,6 +1,6 @@
 import React from "react";
 import { CaretDown, GitMerge, GitPullRequest } from "@phosphor-icons/react";
-import type { PrSummary } from "../../../shared/types";
+import type { OpenProjectBinding, PrSummary } from "../../../shared/types";
 import {
   lanePrAggregateAttention,
   lanePrAttention,
@@ -11,6 +11,7 @@ import {
 } from "../../lib/lanePrBadge";
 import { GitHubStackBadge } from "../prs/shared/GitHubStackBadge";
 import { getPrCiDotColor, getPrReviewDotColor } from "../prs/shared/prVisuals";
+import { GithubRateLimitLine } from "../prs/shared/GithubRateLimitNotice";
 import { HoverCard } from "../ui/HoverCard";
 import { PaneTooltip } from "../ui/PaneTooltip";
 import { rowHoverSuppressProps } from "../ui/rowHoverSuppress";
@@ -106,12 +107,18 @@ function PrBadgeContent({
 export function LanePrBadge({
   pr,
   prs,
+  pin,
   onOpen,
   onOpenPill,
   onOpenList,
 }: {
   pr: PrSummary;
   prs?: PrSummary[];
+  /**
+   * The machine the lane's PRs live on (null: this window's), for the
+   * rate-limit line; undefined (an unreachable machine) shows none.
+   */
+  pin?: OpenProjectBinding | null;
   /** A PR row in the hover list. Opens the PRs tab. */
   onOpen: (pr: PrSummary) => void;
   /**
@@ -176,6 +183,7 @@ export function LanePrBadge({
           <span className="block px-2 pb-1.5 pt-1 text-[9px] font-semibold uppercase tracking-[0.12em] text-muted-fg/45">
             Pull requests · {allPrs.length}
           </span>
+          {pin !== undefined ? <GithubRateLimitLine pin={pin} className="block px-2 pb-1.5 text-[11px] leading-snug" /> : null}
           {allPrs.map((candidate) => {
             const attention = lanePrAttention(candidate);
             return (

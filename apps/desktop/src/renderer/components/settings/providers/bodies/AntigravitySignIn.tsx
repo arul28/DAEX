@@ -23,7 +23,8 @@ import { signInMachineWords } from "../signInSheetParts";
 import { Banner } from "../../../ui/notice";
 import { useSettingsMachineScope } from "../../SettingsMachineScope";
 import { useSettingsAction } from "../../useSettingsAction";
-import { usePolling } from "../../../../hooks/usePolling";
+import { providerActionMessage } from "../providerErrorMessage";
+import { retryTransientSignInCall, useSignInPoll } from "../signInTransport";
 import { isAntigravitySignInRunning, type AntigravityAuthMethod, type AntigravitySignInState } from "../../../../../shared/types/config";
 import type { ProvidersViewContext } from "../types";
 import { BRAND } from "../../../../../shared/brand";
@@ -74,6 +75,7 @@ export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
   const refreshStatus = ctx.actions.refreshStatus;
   const verifySignIn = ctx.actions.verifySignIn;
   const [state, setState] = useState<AntigravitySignInState | null>(null);
+  const [pollError, setPollError] = useState<string | null>(null);
   const [method, setMethod] = useState<AntigravityAuthMethod>("oauth-personal");
   const [project, setProject] = useState("");
   const [location, setLocation] = useState("");
@@ -89,6 +91,15 @@ export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
   const finishedFlowRef = useRef<string | null>(null);
   /** The flow this page watched run, so an old success read on open does not start a check. */
   const watchedFlowRef = useRef<string | null>(null);
+  const aliveRef = useRef(true);
+  const activeFlowIdRef = useRef<string | null>(null);
+  activeFlowIdRef.current = state?.flowId ?? null;
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
   const supported = Boolean(window.ade?.ai?.antigravitySignInStatus);
 
   const apply = useCallback((next: AntigravitySignInState | null) => {
@@ -128,13 +139,29 @@ export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pinKey]);
 
-  usePolling(async () => {
-    const read = window.ade?.ai?.antigravitySignInStatus;
-    if (!read) return;
-    apply(await read(pinRef.current).catch(() => null));
-  }, POLL_MS, isAntigravitySignInRunning(state));
+  useSignInPoll({
+    active: isAntigravitySignInRunning(state),
+    intervalMs: POLL_MS,
+    immediate: true,
+    onError: (err) => {
+      if (!aliveRef.current) return;
+      const message = providerActionMessage(err, "Lost track of that sign-in.");
+      setPollError(message);
+      setState((current) => (current ? { ...current, phase: "failed", message } : current));
+    },
+    poll: async () => {
+      const read = window.ade?.ai?.antigravitySignInStatus;
+      if (!read) return;
+      const next = await read(pinRef.current);
+      if (!aliveRef.current) return;
+      if (!next) return false;
+      setPollError(null);
+      apply(next);
+    },
+  });
 
   const start = useCallback(() => runAction("start", async () => {
+    setPollError(null);
     const begin = window.ade?.ai?.antigravitySignInStart;
     if (!begin) throw new Error(`${BRAND.NAME} on ${where} cannot sign in to Antigravity yet. Update ${BRAND.NAME} there and try again.`);
     apply(await begin({
@@ -157,7 +184,10 @@ export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
     const flowId = state?.flowId;
     const send = window.ade?.ai?.antigravitySignInComplete;
     if (!flowId || !send) return;
-    apply(await send({ flowId, callbackUrl: address.trim() }, pinRef.current));
+    apply(await retryTransientSignInCall(
+      () => send({ flowId, callbackUrl: address.trim() }, pinRef.current),
+      { isCancelled: () => !aliveRef.current || activeFlowIdRef.current !== flowId },
+    ));
   }), [runAction, apply, state?.flowId]);
 
   const openSheetAndStart = useCallback(() => {
@@ -197,7 +227,7 @@ export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
       : state;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 460 }}>
       {signedInLine && !busy ? (
         <div style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textSecondary }}>{signedInLine}</div>
       ) : null}
@@ -228,7 +258,7 @@ export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
             type="button"
             disabled={action.busy === "start"}
             onClick={openSheetAndStart}
-            style={outlineButton({ height: 28, padding: "0 12px", fontSize: 12 })}
+            style={{ ...outlineButton({ height: 30, padding: "0 14px", fontSize: 12 }), alignSelf: "flex-start" }}
           >
             <SignIn size={13} />{" "}
             {method === "oauth-personal" || method === "oauth-business"
@@ -277,18 +307,18 @@ export function AntigravitySignIn({ ctx }: { ctx: ProvidersViewContext }) {
           }}
         />
       ) : null}
-      {action.error && !sheet ? <Banner layout="inline" model={{ id: "antigravity-sign-in-error", tone: "error", title: action.error }} /> : null}
+      {(action.error || pollError) && !sheet ? <Banner layout="inline" model={{ id: "antigravity-sign-in-error", tone: "error", title: action.error ?? pollError! }} /> : null}
 
       {sheet ? (
         <AntigravitySignInSheetView
           state={sheetState}
-          starting={action.busy === "start" || (sheet.fresh && !sheetState && !action.error)}
+          starting={action.busy === "start" || (sheet.fresh && !sheetState && !action.error && !pollError)}
           machine={{ pin, isThisMachine, machineName }}
           submitting={action.busy === "complete"}
           onSubmitAddress={(address) => void complete(address)}
           onClose={closeSheet}
           onTryAgain={openSheetAndStart}
-          error={action.error}
+          error={action.error ?? pollError}
         />
       ) : null}
     </div>

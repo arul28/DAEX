@@ -61,9 +61,13 @@ for (const stream of [process.stdout, process.stderr]) {
 // report from a machine where no project ever opened had no main-process log at
 // all. Machine-scoped by construction (`~/.ade/runtime/desktop-main.jsonl`), so
 // a headless `ade report-issue` finds it too. See `machineLogger.ts`.
+const RELAUNCH_FOREGROUND_ARG = "--daex-relaunch-foreground";
+let relaunchForegroundPending = process.argv.includes(RELAUNCH_FOREGROUND_ARG);
+
 logMachineEvent("info", "desktop.main_started", {
   pid: process.pid,
-  version: app.getVersion(),
+  version: effectiveAppVersion(app.getVersion()),
+  ...(isLayerApplied() ? { shellVersion: shellAppVersion(app.getVersion()) } : {}),
   isPackaged: app.isPackaged,
   packageChannel: process.env.ADE_PACKAGE_CHANNEL ?? null,
   platform: process.platform,
@@ -436,7 +440,12 @@ import { registerAppImageDesktopEntry } from "./services/native/appImageDesktopE
 import { runningAppImagePath } from "./services/native/runningAppImage";
 import { compareUpdateVersions } from "../shared/updateVersions";
 import { markAppImageDowngrade } from "./services/localRuntime/appImageRuntime";
-import { checkRuntimeServiceRemovable, installRuntimeService, uninstallRuntimeService } from "../../../ade-cli/src/serviceManager";
+import {
+  checkRuntimeServiceRemovable,
+  installRuntimeService,
+  kickstartRuntimeServiceImmediateAsync,
+  uninstallRuntimeService,
+} from "../../../ade-cli/src/serviceManager";
 import {
   deferToRunningWindowsInstall,
   startWindowsInstallProgress,
@@ -554,10 +563,9 @@ import {
   blockPackagedLaunchForCrossChannelSyncConflict,
   startCrossChannelSyncHostConflictCheck,
 } from "./services/sync/packagedSyncHostLaunchGate";
-import {
-  createDesktopCrashReferee,
-  type CrashRefereeTelemetryEvent,
-  type DesktopCrashReferee,
+import type {
+  CrashRefereeTelemetryEvent,
+  DesktopCrashReferee,
 } from "./services/updates/desktopCrashReferee";
 import {
   DAEX_UI_INDEX_URL,
@@ -571,6 +579,13 @@ import {
   runLegacyOriginMigration,
   type OriginMigrationAnalyticsOutcome,
 } from "./services/uiProtocol/legacyOriginMigration";
+import type { DesktopBootHandle } from "./bootShimEntry";
+import {
+  effectiveAppVersion,
+  isLayerApplied,
+  shellAppVersion,
+} from "./services/updates/effectiveAppVersion";
+import { flushLayerBootTelemetry } from "./services/updates/layerTelemetry";
 import { createAutoUpdateService, shouldShowInstalledNotice, WINDOWS_PREPARE_WATCHDOG_MS } from "./services/updates/autoUpdateService";
 import {
   createRecentInteractionBlocker,
@@ -631,6 +646,13 @@ import { createQuitPrompt } from "./services/runtime/quitPrompt";
 import { createUpdateImpactProbe, settledWithin } from "./services/runtime/updateImpactProbe";
 import { registerBackgroundServiceControls } from "./services/runtime/backgroundServiceControls";
 import { clearBrainStopIntent, noteBrainStopIntent } from "./services/runtime/liveTurnProjects";
+import { createDesktopFastLayerHost } from "./services/updates/desktopFastLayerHost";
+import {
+  desktopShellCompatCandidates,
+  isFastLayerSupportedPlatform,
+  resolveLayerRuntime,
+  resolveLayersRootDir,
+} from "./services/shared/layers";
 import { createOpenProjectDataWatch } from "./services/runtime/openProjectDataWatch";
 import { createAutoDiagnosticsService } from "./services/diagnostics/autoDiagnosticsService";
 import { resolveAutoDiagnosticsStateFile } from "./services/diagnostics/autoDiagnosticsStore";
@@ -1285,9 +1307,9 @@ function adeWindowWebPreferences(): WebPreferences {
     additionalArguments: [
       `${PACKAGE_CHANNEL_ARGV_PREFIX}${normalizeAppPackageChannel(process.env.ADE_PACKAGE_CHANNEL)}`,
       // Same reason: the "Beta" label next to the logo is drawn at first paint.
-      `${UPDATE_TRACK_ARGV_PREFIX}${updateTrackOfVersion(app.getVersion())}`,
+      `${UPDATE_TRACK_ARGV_PREFIX}${updateTrackOfVersion(effectiveAppVersion(app.getVersion()))}`,
       // The boot splash plays its full reveal once per version, decided at first paint.
-      `${APP_VERSION_ARGV_PREFIX}${app.getVersion()}`,
+      `${APP_VERSION_ARGV_PREFIX}${effectiveAppVersion(app.getVersion())}`,
       ...(desktopLaunchGateResolved ? [LAUNCH_GATE_RESOLVED_ARGV] : []),
       ...(originMigrationPending ? [ORIGIN_MIGRATION_PENDING_ARGV] : []),
       ...(isMainSentryStarted() ? [SENTRY_ENABLED_ARGV] : []),
@@ -1424,6 +1446,19 @@ async function createWindow(args: {
       revealHardCapTimer = null;
     }
   };
+  const consumeRelaunchForeground = (): void => {
+    if (!relaunchForegroundPending) return;
+    relaunchForegroundPending = false;
+    if (process.platform === "darwin") {
+      void app.dock?.show();
+      app.focus({ steal: true });
+    } else {
+      app.focus();
+    }
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  };
   const showWindowOnce = (): void => {
     if (revealed) return;
     revealed = true;
@@ -1442,7 +1477,11 @@ async function createWindow(args: {
     } else if (shouldRestoreMaximized && process.platform === "linux") {
       win.maximize();
     }
-    if (!win.isFocused()) win.focus();
+    if (relaunchForegroundPending) {
+      consumeRelaunchForeground();
+    } else if (!win.isFocused()) {
+      win.focus();
+    }
   };
 
   if (deferRevealUntilRendererReady) {
@@ -1454,12 +1493,14 @@ async function createWindow(args: {
       pendingWindowRevealByWebContentsId.delete(wcId);
       if (win.isDestroyed()) return;
       // An external path (e.g. deeplink / capture / second-instance) showed
-      // the window before `IPC.appRendererReady`: still restore saved state.
+      // the window before `IPC.appRendererReady`: still restore saved state
+      // and foreground if this launch came from a user-initiated relaunch.
       if (shouldRestoreFullScreen) {
         win.setFullScreen(true);
       } else if (shouldRestoreMaximized) {
         win.maximize();
       }
+      consumeRelaunchForeground();
     });
     win.once("ready-to-show", () => {
       if (revealed || revealFallbackTimer) return;
@@ -2220,12 +2261,16 @@ app.whenReady().then(async () => {
       });
     }
   });
-  // Pre-window crash referee (PR #3166): evaluates evidenced pre-window crashes
-  // before creating any BrowserWindow. Rolls back cleanly to the verified external
-  // rescue fallback payload on 2 consecutive evidenced crashes of the same build.
+  // Unified pre-window crash referee (owned by bootShimEntry.ts on globalThis.__daexBoot):
+  // evaluates evidenced pre-window crashes before creating any BrowserWindow, with
+  // zero double-counting between JS layer strikes and native shell rollback.
+  const bootHandle = globalThis.__daexBoot as DesktopBootHandle | undefined;
+  const runningAppVersion = effectiveAppVersion(app.getVersion());
+  const runningShellVersion = shellAppVersion(app.getVersion());
+  const runningLayerApplied = isLayerApplied();
   const pendingCrashRefereeTelemetry: CrashRefereeTelemetryEvent[] = [];
   let desktopCrashReferee: DesktopCrashReferee | null = null;
-  if (app.isPackaged && !normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL)) {
+  if (app.isPackaged && !normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL) && bootHandle?.beginUnifiedCrashReferee) {
     const bootLogger = getMachineMainLogger();
     const earlyGlobalStatePath = path.join(app.getPath("userData"), "ade-state.json");
     let previousVersionForReferee: string | null = null;
@@ -2246,12 +2291,8 @@ app.whenReady().then(async () => {
       crashDumpsDir = null;
     }
     try {
-      desktopCrashReferee = createDesktopCrashReferee({
-        version: app.getVersion(),
+      const bootDecision = await bootHandle.beginUnifiedCrashReferee({
         previousVersion: previousVersionForReferee,
-        adeHome: resolveMachineAdeDir(),
-        channel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL),
-        execPath: process.execPath,
         crashDumpsDir,
         logger: bootLogger,
         stopService: async () => {
@@ -2262,18 +2303,16 @@ app.whenReady().then(async () => {
           pendingCrashRefereeTelemetry.push(event);
         },
       });
-      if (desktopCrashReferee) {
-        const bootDecision = await desktopCrashReferee.beginBoot(process.pid);
-        if (bootDecision.action === "rolled_back") {
-          bootLogger.warn("crashReferee.exiting_after_rollback", {
-            brokenVersion: app.getVersion(),
-            restoredVersion: bootDecision.rollbackResult?.restoredVersion ?? null,
-          });
-          await flushSentry(1_500).catch(() => undefined);
-          bootLogger.flushSync?.();
-          app.exit(0);
-          return;
-        }
+      desktopCrashReferee = bootHandle.desktopCrashReferee ?? null;
+      if (bootDecision?.action === "rolled_back") {
+        bootLogger.warn("crashReferee.exiting_after_rollback", {
+          brokenVersion: runningAppVersion,
+          restoredVersion: bootDecision.rollbackResult?.restoredVersion ?? null,
+        });
+        await flushSentry(1_500).catch(() => undefined);
+        bootLogger.flushSync?.();
+        app.exit(0);
+        return;
       }
     } catch (error) {
       bootLogger.warn("crashReferee.begin_boot_failed", {
@@ -3359,18 +3398,27 @@ app.whenReady().then(async () => {
   };
   const productAnalyticsStateFile = defaultProductAnalyticsStateFile(machineAdeLayout.adeDir);
   // As Sentry decides it: a package that did not come from a release workflow is `development`.
-  const analyticsReleaseChannel = resolveReleaseChannel({ env: process.env, packaged: reportsAsPackagedRelease(app.isPackaged), version: app.getVersion() });
+  const analyticsReleaseChannel = resolveReleaseChannel({ env: process.env, packaged: reportsAsPackagedRelease(app.isPackaged), version: runningAppVersion });
   const productAnalyticsService = getSharedProductAnalyticsService(productAnalyticsStateFile, () =>
     createProductAnalyticsService({
       stateFilePath: productAnalyticsStateFile,
       logger: localRuntimeLogger,
-      appVersion: app.getVersion(),
+      appVersion: runningAppVersion,
+      shellVersion: runningShellVersion,
+      layerApplied: runningLayerApplied,
       runtimeMode: app.isPackaged ? "desktop_packaged" : "desktop_development",
       releaseChannel: analyticsReleaseChannel,
       machineId: machineTelemetryIdReader(telemetryAdeDir),
     }));
   setSentryUserResolver(() => productAnalyticsService.getDistinctId());
   setSentryEventMirror(createExceptionAnalyticsMirror({ analytics: productAnalyticsService, surface: "desktop" }));
+  if (bootHandle) {
+    flushLayerBootTelemetry({
+      events: bootHandle.drainBootEvents(),
+      analytics: productAnalyticsService,
+      surface: "desktop",
+    });
+  }
   // Flush any pre-window crash referee telemetry recorded during early boot
   // (plus the most recent durable rollback audit so an immediate-exit rollback
   // reports on the very next launch without losing its PostHog event).
@@ -3501,7 +3549,7 @@ app.whenReady().then(async () => {
   // Set once the diagnostics service exists, which is created after the pool.
   let reportAppFallback: ((reason: string) => void) | null = null;
   let reportedAppFallbackSince: string | null = null;
-  const localRuntimePool = new LocalRuntimeConnectionPool(app.getVersion(), localRuntimeLogger, {
+  const localRuntimePool = new LocalRuntimeConnectionPool(runningAppVersion, localRuntimeLogger, {
     // A dev app's brain must never compete for the machine-wide sync host
     // lease: on 2026-09-21 a lane dev brain on a custom socket took the lease
     // from the installed ADE twice, and the agents running under that brain
@@ -4779,10 +4827,109 @@ app.whenReady().then(async () => {
     return ctx.auth;
   };
   const crashRefereeForHooks = desktopCrashReferee;
+  // macOS & Windows fast signed-layer updates (Chapter 3 Waves 3-4): only
+  // packaged builds with a release feed; dev builds have no shell-compat.json
+  // and stay off.
+  const fastLayerRuntime = isFastLayerSupportedPlatform(process.platform) && hasUpdateFeed
+    ? resolveLayerRuntime({
+        isPackaged: app.isPackaged,
+        env: process.env,
+        shellVersion: app.getVersion(),
+        resourcesDir: process.resourcesPath ?? null,
+        candidatePaths: desktopShellCompatCandidates(app.getAppPath()),
+      })
+    : null;
+  if (fastLayerRuntime && !fastLayerRuntime.builtinShellCompat) {
+    // Without the stamped contract no layer can be trusted: full updates only.
+    updateLogger.warn("autoUpdate.fast_layer_shell_compat_missing", { shellVersion: app.getVersion() });
+  }
+  const fastLayerHost = fastLayerRuntime
+    ? createDesktopFastLayerHost({
+        logger: updateLogger,
+        platform: process.platform,
+        shellVersion: app.getVersion(),
+        effectiveVersion: () => autoUpdateService.getSnapshot().currentVersion || runningAppVersion,
+        bootHandle: bootHandle ?? null,
+        layersRootDir: bootHandle?.layersRootDir ?? resolveLayersRootDir(resolveMachineAdeDir()),
+        layerRuntime: fastLayerRuntime,
+        trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl,
+        productAnalyticsService,
+        brainIsManagedService: () => shouldRepairRuntimeServiceOnFallback && localRuntimePool.getStatus().appFallback === null,
+        prepareRelaunch: async ({ resumeChats }) => {
+          await saveWindowDraftsBeforeQuit(
+            [...adeWindows(), ...BrowserWindow.getAllWindows().filter(isQuickPromptWindow)],
+            (event, meta) => logMachineEvent("warn", event, meta),
+          );
+          try {
+            session.defaultSession.flushStorageData();
+          } catch (error) {
+            updateLogger.warn("autoUpdate.storage_flush_failed", {
+              phase: "fast_layer_relaunch",
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+          // Multi-window + SSH tabs come back after the relaunch (Wave 1).
+          persistUpdateWorkspace();
+          return resumeChats
+            ? (await updateImpactProbe.liveChats()).filter((chat) => chat.resumable !== false)
+            : [];
+        },
+        noteBrainUpdateStop: () => {
+          noteBrainStopIntent("accepted_update", {
+            runtimeDir: machineAdeLayout.runtimeDir,
+            socketPath: machineAdeLayout.socketPath,
+          });
+          // A launchd Brain restarts on its own; the pool must not "repair" it meanwhile.
+          if (shouldRepairRuntimeServiceOnFallback) localRuntimePool.beginUpdateWindow("fast_layer_brain_restart", 30_000);
+        },
+        clearBrainUpdateStop: () => {
+          clearBrainStopIntent({ runtimeDir: machineAdeLayout.runtimeDir, socketPath: machineAdeLayout.socketPath });
+          localRuntimePool.endUpdateWindow("fast_layer_brain_restart_failed");
+        },
+        kickstartBrain: kickstartRuntimeServiceImmediateAsync,
+        reloadWindows: () => {
+          for (const win of adeWindows()) {
+            if (win.isDestroyed()) continue;
+            try {
+              win.webContents.reloadIgnoringCache();
+            } catch (error) {
+              updateLogger.warn("autoUpdate.fast_layer_reload_failed", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
+          }
+        },
+        hasVisibleWindow: () => adeWindows().some((win) => !win.isDestroyed() && win.isVisible() && !win.isMinimized()),
+        markRestoreWorkspaceOnLaunch: () => {
+          writeGlobalState(globalStatePath, {
+            ...readGlobalState(globalStatePath),
+            restoreUpdateWorkspaceOnLaunch: true,
+          });
+        },
+        relaunchApp: (options) => {
+          const foreground = options?.foreground ?? false;
+          bootHandle?.reportCleanQuit();
+          updateLogger.flushSync?.();
+          // Release Electron's single-instance lock before spawning the
+          // replacement process so Windows never drops the relaunch on a
+          // transient lock-holder race.
+          try {
+            app.releaseSingleInstanceLock();
+          } catch {
+            // Best-effort lock release.
+          }
+          const baseArgs = process.argv.slice(1).filter((arg) => arg !== RELAUNCH_FOREGROUND_ARG);
+          app.relaunch({ args: foreground ? [...baseArgs, RELAUNCH_FOREGROUND_ARG] : baseArgs });
+          app.exit(0);
+        },
+      })
+    : undefined;
   const autoUpdateService = createAutoUpdateService({
+    fastLayer: fastLayerHost,
     prepareWatchdogMs: process.platform === "win32" ? WINDOWS_PREPARE_WATCHDOG_MS : undefined,
     logger: updateLogger,
-    currentVersion: app.getVersion(),
+    currentVersion: runningAppVersion,
+    shellVersion: app.getVersion(),
     globalStatePath,
     manualInstallOnly: linuxManualUpdate,
     checkManualRelease: linuxManualUpdate && hasReleaseChannel ? async () => {
@@ -4827,7 +4974,7 @@ app.whenReady().then(async () => {
             syncAccountTrackPolicy({
               policy,
               auth,
-              runningVersion: app.getVersion(),
+              runningVersion: runningAppVersion,
               trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl(),
               readSavedTrack: () => readSavedUpdateTrack(),
               writeSavedTrack: (track) => writeSavedUpdateTrack(track),
@@ -4856,7 +5003,13 @@ app.whenReady().then(async () => {
     stopOwnedRuntimeCooperatively: (options) => localRuntimePool.stopOwnedRuntimeCooperatively(options),
     rollbackQuitAndInstall: rollbackAutoUpdateInstall,
     onBeforeInstallHandoff: crashRefereeForHooks
-      ? (handoff) => crashRefereeForHooks.prepareFallbackBeforeUpdate(handoff)
+      ? (handoff) => crashRefereeForHooks.prepareFallbackBeforeUpdate({
+          ...handoff,
+          // Always record the immutable shell binary's version for fallback rescue
+          // staging (not the desktop JS layer's effective version), so rescue
+          // archives match the `.app` / installer actually on disk.
+          currentVersion: app.getVersion(),
+        })
       : undefined,
     onInstallHandoff: process.platform === "win32" && app.isPackaged
       ? ({ version, installerPath, closeAfterInstall }) => startWindowsInstallProgress({
@@ -4937,7 +5090,7 @@ app.whenReady().then(async () => {
   markMainBoot("updateServiceMs");
   startupRecovery = createDesktopStartupRecovery({
     logger: getMachineMainLogger(),
-    runningVersion: app.getVersion(),
+    runningVersion: runningAppVersion,
     globalStatePath,
     releaseRepository: packagedReleaseRepository,
     install: !app.isPackaged ? "dev_build" : hasUpdateFeed ? "supported" : "unsupported",
@@ -4966,8 +5119,10 @@ app.whenReady().then(async () => {
   // Once per launch, to Sentry Logs: how many machines run a build is what
   // the beta gate reads before a beta becomes stable.
   updateLogger.info("app.started", {
-    version: app.getVersion(),
-    runningTrack: updateTrackOfVersion(app.getVersion()),
+    version: runningAppVersion,
+    shellVersion: runningShellVersion,
+    layerApplied: runningLayerApplied,
+    runningTrack: updateTrackOfVersion(runningAppVersion),
     selectedTrack: hasUpdateFeed ? readSavedUpdateTrack()?.track ?? null : null,
     packageChannel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL) ?? "stable",
     platform: process.platform,
@@ -5019,7 +5174,7 @@ app.whenReady().then(async () => {
     // "Stable / Beta" pressed on another machine runs the same guard as Settings › About.
     checkTrackSwitch: async (target) => checkTrackSwitch({
       target,
-      runningVersion: app.getVersion(),
+      runningVersion: runningAppVersion,
       deps: {
         trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl(),
         trafficCopAuth: await getTrafficCopAuthContext(),
@@ -5093,7 +5248,7 @@ app.whenReady().then(async () => {
    */
   const autoDiagnosticsService = createAutoDiagnosticsService({
     stateFilePath: resolveAutoDiagnosticsStateFile(machineAdeLayout.adeDir),
-    appVersion: app.getVersion(),
+    appVersion: runningAppVersion,
     logger: localRuntimeLogger,
     capture: (input) => productAnalyticsService.capture(input),
     devBuild: !reportsAsPackagedRelease(app.isPackaged),
@@ -5101,7 +5256,7 @@ app.whenReady().then(async () => {
       const projectRoot = request.projectRoot?.trim() || null;
       const result = await collectDiagnosticReport(
         {
-          appVersion: app.getVersion(),
+          appVersion: runningAppVersion,
           packageChannel: normalizeAppPackageChannel(process.env.ADE_PACKAGE_CHANNEL),
           releaseChannel: analyticsReleaseChannel,
           isPackaged: app.isPackaged,
@@ -5321,7 +5476,7 @@ app.whenReady().then(async () => {
     platform: process.platform,
     argv: process.argv,
     env: process.env,
-    version: app.getVersion(),
+    version: runningAppVersion,
     // Read on every packaged Windows launch, so a note never outlives the
     // install it was made during.
     launchRequested: process.platform === "win32" && app.isPackaged && takeWindowsLaunchRequest({
@@ -5349,7 +5504,7 @@ app.whenReady().then(async () => {
     // this transaction is already reinstalling and restarting.
     localRuntimePool.beginUpdateWindow("post_update_transaction");
     postUpdateTransactionDone = runUpdateTransaction({
-      installedVersion: app.getVersion(),
+      installedVersion: runningAppVersion,
       expectedVersion: expectedRuntimeVersion,
       reinstallService: async () => {
         // Read who is serving this machine BEFORE the service is replaced. A
@@ -5498,6 +5653,7 @@ app.whenReady().then(async () => {
         createProjectConfigService,
         createAutomationAdeActionLookup,
         getAdeActionDomainServices,
+        stopCloudExpoForLane,
         requestSessionAttentionForRuntime,
         createSyncService,
         openKvDb,
@@ -5657,6 +5813,7 @@ app.whenReady().then(async () => {
       resourcesPath: process.resourcesPath,
       userDataPath: app.getPath("userData"),
       appExecutablePath: process.execPath,
+      shellVersion: runningShellVersion,
       logger,
     });
     adeCliService.applyToProcessEnv();
@@ -6066,7 +6223,7 @@ app.whenReady().then(async () => {
       logger,
       projectConfigService,
       projectRoot,
-      modelManifest: { adeVersion: app.getVersion(), fetchRemote: true },
+      modelManifest: { adeVersion: runningAppVersion, fetchRemote: true },
     });
 
     const onboardingService = createOnboardingService({
@@ -7356,13 +7513,13 @@ app.whenReady().then(async () => {
       // Lane-device cleanup and idle power-off for this project.
       backgroundMaintenance: true,
     });
-    // An archived or deleted lane lets go of its Apple device session here;
-    // the device itself goes in `releaseLaneAppleDevice`.
-    if (iosSimulatorService) {
-      laneTeardownDeps.iosSimulatorService = {
-        stopForLane: (laneId: string) => iosSimulatorService.stopForLane(laneId),
-      };
-    }
+    // An archived or deleted lane lets go of its local and cloud previews.
+    // The local device itself goes in `releaseLaneAppleDevice`.
+    laneTeardownDeps.iosSimulatorService = {
+      stopForLane: async (laneId) => {
+        await Promise.all([iosSimulatorService?.stopForLane(laneId), stopCloudExpoForLane(laneId)]);
+      },
+    };
     /**
      * Brain-side video forwarder for this embedded host.
      *
@@ -8733,6 +8890,7 @@ app.whenReady().then(async () => {
       resourcesPath: process.resourcesPath,
       userDataPath: app.getPath("userData"),
       appExecutablePath: process.execPath,
+      shellVersion: runningShellVersion,
       logger,
     });
     adeCliService.applyToProcessEnv();
@@ -10447,7 +10605,8 @@ app.whenReady().then(async () => {
     mainExitRecorded = true;
     logMachineEvent("info", "desktop.main_exiting", {
       pid: process.pid,
-      version: app.getVersion(),
+      version: effectiveAppVersion(app.getVersion()),
+      ...(isLayerApplied() ? { shellVersion: shellAppVersion(app.getVersion()) } : {}),
       isPackaged: app.isPackaged,
       reason,
       exitCode,
@@ -11243,6 +11402,7 @@ app.whenReady().then(async () => {
     listConnectedPhones: collectConnectedPhones,
     readContinueAfterRestart: () => resolveContinueAfterRestart(),
     getUnsavedEditorCount: getTotalDirtyBufferCount,
+    isVoiceDictationActive: hasActiveVoiceDictation,
   });
 
   const confirmNoRunningLaneDeleteForQuit = async (ownerWindow?: BrowserWindow | null): Promise<boolean> => {
@@ -11515,7 +11675,7 @@ app.whenReady().then(async () => {
   // "Update ADE to keep working" screen from it. Dev and channel builds have
   // no minimum of their own, but still read it to judge other machines.
   const clientUpdateGate = createClientUpdateGateService({
-    currentVersion: app.isPackaged && hasReleaseChannel ? app.getVersion() : null,
+    currentVersion: app.isPackaged && hasReleaseChannel ? runningAppVersion : null,
     canSelfUpdate: hasUpdateFeed,
     platform: process.platform,
     arch: process.arch,
@@ -13006,7 +13166,7 @@ app.whenReady().then(async () => {
   registerSessionReplayIpc({
     analytics: productAnalyticsService,
     logger: getMachineMainLogger(),
-    appVersion: app.getVersion(),
+    appVersion: runningAppVersion,
     releaseChannel: analyticsReleaseChannel,
   });
   // The home page's clipboard, machine-health and weather widgets.
@@ -13473,9 +13633,10 @@ app.whenReady().then(async () => {
   });
   const initialWindow = await initialWindowLoad;
   markMainBoot("firstPageLoadedMs");
-  // Boot health (`markDaexBootHealthy` + external crash rescue GC) is deferred
-  // until the renderer sends `daex:layer-healthy` after React mounts cleanly,
-  // so a broken bundle that loads a blank window never counts as healthy.
+  // Boot health (`markDaexBootHealthy` -> `globalThis.__daexBoot.markHealthy()`
+  // + `desktopCrashReferee.markBootHealthy` + external crash rescue GC) is
+  // deferred until the renderer sends `daex:layer-healthy` after React mounts
+  // cleanly, so a broken bundle that loads a blank window never counts as healthy.
   getMachineMainLogger().info("startup.main_boot", { ...mainBootMarks });
   setTimeout(() => {
     const startedAt = Date.now();
@@ -13645,8 +13806,12 @@ app.whenReady().then(async () => {
   });
 
   app.on("before-quit", (event) => {
-    if (shutdownFinalized) return;
+    if (shutdownFinalized) {
+      bootHandle?.reportCleanQuit();
+      return;
+    }
     if (autoUpdateService.isInstallQuitArmed()) {
+      bootHandle?.reportCleanQuit();
       // This quit goes ahead with no shutdown flow; a quit the user can still
       // cancel clears the retry in `requestAppShutdown` instead.
       clearUpdateResumeRetry();

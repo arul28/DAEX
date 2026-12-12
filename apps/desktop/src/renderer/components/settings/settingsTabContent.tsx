@@ -1,10 +1,11 @@
-import React, { useCallback, useMemo } from "react";
+import React, { useCallback, useEffect, useMemo, useRef } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   CaretLeft,
   Database,
   Desktop,
   Gauge,
+  AppleLogo,
   GithubLogo,
   Plugs,
   ShieldCheck,
@@ -23,6 +24,7 @@ import { useOwnWebComputers } from "../../state/ownComputers";
 import { SettingsManagerPage } from "./primitives/SettingsManagerPage";
 import { SettingsSection } from "./primitives/SettingsRows";
 import { isSettingsProviderId } from "./providers/providerLabels";
+import { useHasActiveSignIn } from "./providers/signInTransport";
 import { GeneralPage } from "./general/GeneralPage";
 import {
   MachineUnavailableNotice,
@@ -92,6 +94,7 @@ const VendorMcpAppPageById = React.lazy(() => import("./integrations/VendorMcpAp
 const CustomMcpAppPage = React.lazy(() => import("./integrations/CustomMcpAppPage").then((m) => ({ default: m.CustomMcpAppPage })));
 const MacAppDetailPage = React.lazy(() => import("./integrations/MacAppDetailPage").then((m) => ({ default: m.MacAppDetailPage })));
 const UnifiedGitHubPage = React.lazy(() => import("./integrations/UnifiedBuiltInPages").then((m) => ({ default: m.UnifiedGitHubPage })));
+const AppStoreConnectSection = React.lazy(() => import("./AppStoreConnectSection").then((m) => ({ default: m.AppStoreConnectSection })));
 const UnifiedProjectTrackerPage = React.lazy(() => import("./integrations/UnifiedBuiltInPages").then((m) => ({ default: m.UnifiedProjectTrackerPage })));
 import { SettingsMachineScopeProvider, useProvidersPlace } from "./SettingsMachineScope";
 import { NoProjectCopyNotice, ProjectCopyBar, ProjectCopyScopeProvider, settingsCopyScope, useProjectCopyPage } from "./ProjectCopyScope";
@@ -156,7 +159,16 @@ export function providerIdFromHash(hash: string): string | null {
  */
 function useAccountProvidersInSettings(): boolean {
   const ownOn = useOwnWebComputers().some((machine) => machine.status === "live");
-  return !ownOn && isWebClientMode() && accountCloudLaunchesAvailable();
+  const computed = !ownOn && isWebClientMode() && accountCloudLaunchesAvailable();
+  const hasActiveSignIn = useHasActiveSignIn();
+  const lockedValueRef = useRef(computed);
+  // While a sign-in sheet is actively running in Hosted Web, hold the current
+  // panel branch so a brief `machine.status` reconnect flicker does not swap
+  // between WebAiAccountsPage and AccountCloudProvidersPanel and unmount it.
+  if (!hasActiveSignIn) {
+    lockedValueRef.current = computed;
+  }
+  return hasActiveSignIn ? lockedValueRef.current : computed;
 }
 
 /**
@@ -574,6 +586,12 @@ const TAB_GROUPS = {
     icon: <JiraMark size={15} />,
     tone: "blue",
   },
+  appstore: {
+    title: "App Store Connect",
+    description: "Your team's App Store Connect key, for TestFlight and App Store releases.",
+    icon: <AppleLogo size={15} weight="fill" />,
+    tone: "blue",
+  },
   cloud: {
     title: ADE_CLOUD_NAME,
     description: `Cloud computers for your lanes, made and signed in from ${BRAND.NAME}.`,
@@ -743,6 +761,8 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
     { entryIds: ["integrations.github", "integrations.github-issues-top-bar"], render: () => <UnifiedGitHubPage />, title: "GitHub", group: "github" },
     { entryIds: ["integrations.linear", "integrations.linear-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="linear" standalone={ctx?.standalone ?? false} />, title: "Linear", group: "linear" },
     { entryIds: ["integrations.jira", "integrations.jira-projects", "integrations.jira-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="jira" standalone={ctx?.standalone ?? false} />, title: "Jira", group: "jira" },
+    // Account-wide: always this computer's brain, with or without a project.
+    { entryIds: ["integrations.appstore"], render: () => <AppStoreConnectSection />, title: "App Store Connect", group: "appstore" },
     {
       entryIds: ["mcp.servers", "mcp.found"],
       render: (ctx) => (ctx?.mcp ? <McpServersSection {...ctx.mcp} /> : null),
@@ -877,14 +897,28 @@ function MachineRouted({
   page,
   domain,
   titles,
+  holdWhileActiveSignIn = false,
   children,
 }: {
   page: SettingsMachinePage;
   domain?: MachineScopeLaterDomain;
   titles: string[];
+  holdWhileActiveSignIn?: boolean;
   children: React.ReactNode;
 }) {
-  const routed = useMemo(() => routedPageFor(page, domain), [domain, page]);
+  const computedRouted = useMemo(() => routedPageFor(page, domain), [domain, page]);
+  const lastRoutedRef = useRef<ReturnType<typeof routedPageFor>>(null);
+  const holdingCurrentMachine = holdWhileActiveSignIn && lastRoutedRef.current?.machineId === page.machineId;
+  useEffect(() => {
+    if (holdingCurrentMachine) return;
+    if (computedRouted) lastRoutedRef.current = computedRouted;
+    else lastRoutedRef.current = null;
+  }, [computedRouted, holdingCurrentMachine]);
+  // While a sign-in sheet is actively running on this machine, keep the exact
+  // mounted route (and SettingsMachineScopeProvider key) so a transient drop
+  // of `machineRoute` that falls back to `page.target` never remounts the
+  // Providers subtree and cancels the open sign-in.
+  const routed = holdingCurrentMachine ? lastRoutedRef.current : computedRouted;
   if (!routed) {
     return (
       <MachineUnavailableNotice
@@ -914,6 +948,19 @@ function MachineTabContent({
   machine: SettingsMachinePage | null;
   standalone: boolean;
 }) {
+  const hasActiveSignIn = useHasActiveSignIn();
+  const machineId = machine?.machineId ?? null;
+  const machineOnline = Boolean(machine?.online);
+  const mountedOnlineMachineIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (machineOnline && machineId) mountedOnlineMachineIdRef.current = machineId;
+    else if (!machineId) mountedOnlineMachineIdRef.current = null;
+  }, [machineId, machineOnline]);
+  const holdProvidersForActiveSignIn = tab === "agents"
+    && Boolean(machineId)
+    && !machineOnline
+    && hasActiveSignIn
+    && mountedOnlineMachineIdRef.current === machineId;
   // One computer's providers are its "AI tools" everywhere else.
   const agentsTitles = [useProvidersPlace() === "computer" ? "AI tools" : "Providers"];
   // A machine's own page lists every machine, offline ones included, and says
@@ -922,7 +969,7 @@ function MachineTabContent({
   // Integrations is account-wide and routes between its home and one app's
   // page off `?integration=`. It never waits on a machine picker.
   if (tab === "integrations") return <IntegrationsTabContent standalone={standalone} />;
-  if (machine && !machine.online) {
+  if (machine && !machine.online && !holdProvidersForActiveSignIn) {
     return <MachineUnavailableNotice machine={machine} />;
   }
   // Providers is the one tab that is not a list of sections: it routes between
@@ -934,10 +981,10 @@ function MachineTabContent({
       </SettingsColumn>
     );
     if (!machine) return content;
-    if (!machineSectionAvailable(AGENTS_TAB_KIND, machine)) {
+    if (!machineSectionAvailable(AGENTS_TAB_KIND, machine) && !holdProvidersForActiveSignIn) {
       return <MachineUnavailableNotice machine={machine} unavailableTitles={agentsTitles} />;
     }
-    return <MachineRouted page={machine} titles={agentsTitles}>{content}</MachineRouted>;
+    return <MachineRouted page={machine} titles={agentsTitles} holdWhileActiveSignIn={hasActiveSignIn}>{content}</MachineRouted>;
   }
   const sections = TAB_SECTIONS[tab];
   if (!sections) return null;

@@ -23,6 +23,8 @@ struct ConnectionSettingsView: View {
   @ObservedObject private var cloudStore = AccountCloudStore.shared
   @ObservedObject private var accountProjects = AccountProjectStore.shared
   @State private var signInPresented = false
+  /// The invite result that arrived while the sign-in sheet showed.
+  @State private var heldInviteToast: ADEToastMessage?
   /// The root row whose page is open (nil: the list), when the caller does
   /// not keep it (`openPageStore`).
   @State private var ownOpenPage: String?
@@ -132,6 +134,18 @@ struct ConnectionSettingsView: View {
     }
     .animation(.spring(response: 0.35, dampingFraction: 0.86), value: syncService.accountConnectSuccessLabel)
     .adeToast($machineController.toast)
+    // Settings is a sheet over the app root, which hides the root's toast: a
+    // sign-up from Settings › Account says what happened to its invite here.
+    // Held while the sign-in sheet covers this page, so it is seen.
+    .onReceive(syncService.$signInInviteOutcome.dropFirst()) { outcome in
+      guard let outcome else { return }
+      if signInPresented { heldInviteToast = .inviteAtSignIn(outcome) } else { machineController.toast = .inviteAtSignIn(outcome) }
+    }
+    .onChange(of: signInPresented) { _, presented in
+      guard !presented, let held = heldInviteToast else { return }
+      heldInviteToast = nil
+      machineController.toast = held
+    }
     .sheet(isPresented: $signInPresented) {
       AccountSignInView(onConnect: connectToAccountMachine)
     }

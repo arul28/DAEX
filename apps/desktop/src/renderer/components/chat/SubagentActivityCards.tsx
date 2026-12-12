@@ -1,13 +1,18 @@
 import React, { useMemo, useState } from "react";
 import { useLiveDurationMs } from "../../lib/liveDuration";
-import { CaretDown, CaretRight, Check, ListChecks, Square, Stop, X } from "@phosphor-icons/react";
+import { CaretDown, CaretRight, ListChecks, Square, Stop, X } from "@phosphor-icons/react";
 import { cn } from "../ui/cn";
 import { formatSubagentDurationMs } from "../../lib/format";
 import { pluralCount } from "../../../shared/formatting";
 import { chatToolTypeForProvider } from "../../lib/sessions";
 import { ToolLogo } from "../terminals/ToolLogos";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
-import { ChatSubagentGlyph, chatSubagentColor } from "./chatSubagentIdentity";
+import {
+  ChatSubagentGlyph,
+  chatSubagentColor,
+  resolveKnownSubagentProvider,
+  subagentGlyphShowsProvider,
+} from "./chatSubagentIdentity";
 import { navigateToSpawnedChat } from "./spawnNavigation";
 import { useSpawnedChildPaneStatus, useSpawnedChildPaneStatuses } from "./chatSubagentRoster";
 import { ORPHAN_SUBAGENT_NO_REPORT_SUMMARY } from "../../../shared/chatOrphanRunReconcile";
@@ -68,81 +73,73 @@ type SubagentCardStatus =
   | SubagentResultCardRenderEvent["status"];
 
 /**
- * The agent's identicon with its state drawn on it: the spinning ring while it
- * runs, then a solid badge over the lower-right once it ends — green check for
- * finished, red X for failed, neutral square for stopped. The same mark sits in
- * the same seat on the running and the finished card, so a card that settles
- * changes its badge, not its layout.
+ * The agent's primary mark with its state drawn directly on it: provider logo
+ * for spawned chats and general workers, a crisp Phosphor role icon for
+ * role-typed native subagents, or the Scout's animal avatar when the agent is
+ * a Scout. Native 24px (no CSS scale blurriness), spinning ring while running,
+ * corner check / X / square badge once settled.
  */
-function SubagentCardGlyph({ agentKey, status }: { agentKey: string; status: SubagentCardStatus }) {
-  const running = status === "running";
-  const badge = running ? null : SUBAGENT_STATUS_BADGE[status];
+function SubagentCardGlyph({
+  agentKey,
+  status,
+  provider,
+  agentType,
+  spawnedChat = false,
+  animateSpawn = false,
+}: {
+  agentKey: string;
+  status: SubagentCardStatus;
+  provider?: string | null;
+  agentType?: string | null;
+  spawnedChat?: boolean;
+  animateSpawn?: boolean;
+}) {
   return (
     <span
-      className="relative flex h-[27px] w-[27px] shrink-0 items-center justify-center"
+      className="relative flex shrink-0 items-center justify-center"
       data-subagent-glyph-status={status}
     >
-      <span className={cn("scale-[1.5]", !running && "opacity-70")}>
-        <ChatSubagentGlyph id={agentKey} color={chatSubagentColor(agentKey)} status={running ? "running" : undefined} />
-      </span>
-      {badge ? (
-        <span
-          aria-label={badge.label}
-          role="img"
-          className={cn(
-            "absolute -bottom-1 -right-1 flex items-center justify-center rounded-full ring-2 ring-[color:var(--color-bg,#0c0b10)]",
-            status === "failed" ? "h-[16px] w-[16px]" : "h-[14px] w-[14px]",
-            badge.className,
-          )}
-        >
-          <badge.Icon size={status === "failed" ? 10 : 8} weight="bold" aria-hidden />
-        </span>
-      ) : null}
+      <ChatSubagentGlyph
+        id={agentKey}
+        color={chatSubagentColor(agentKey)}
+        status={status}
+        size={24}
+        provider={provider}
+        agentType={agentType}
+        spawnedChat={spawnedChat}
+        animateSpawn={animateSpawn}
+      />
     </span>
   );
 }
 
-const SUBAGENT_STATUS_BADGE: Record<Exclude<SubagentCardStatus, "running">, {
-  label: string;
-  className: string;
-  Icon: typeof Check;
-}> = {
-  completed: { label: "Finished", className: "bg-emerald-500 text-white", Icon: Check },
-  failed: { label: "Failed", className: "bg-rose-500 text-white", Icon: X },
-  stopped: { label: "Stopped", className: "bg-zinc-500 text-white", Icon: Square },
-};
-
 /**
- * Who is running this subagent, drawn as the same provider mark the Work
- * session rows use (bottom-right of the card, same 20px, same muted tone).
- *
- * A runtime-native subagent runs on the chat's own provider, so the mark is the
- * chat's. A spawned ADE chat can use a different provider; the caller resolves
- * that child's provider when it knows it and this only falls back for an
- * unknown/unresolved session. Renders nothing for a blank provider so a card
- * never grows an empty mark.
+ * Compact secondary provider mark shown only when the card's primary glyph is
+ * showing a role icon or Scout avatar instead of the provider logo.
  */
-function SubagentProviderMark({ provider, size = 20 }: { provider?: string | null; size?: number }) {
-  const normalized = provider?.trim();
-  if (!normalized) return null;
+function SubagentProviderMark({ provider, size = 12 }: { provider?: string | null; size?: number }) {
+  const known = resolveKnownSubagentProvider(provider);
+  if (!known) return null;
   return (
     <span
       className="inline-flex shrink-0 items-center"
-      data-subagent-provider={normalized}
-      title={providerDisplayLabel(normalized, normalized)}
+      data-subagent-provider={known}
+      title={providerDisplayLabel(known, known)}
     >
-      <ToolLogo toolType={chatToolTypeForProvider(normalized)} size={size} className="block shrink-0 opacity-75" />
+      <ToolLogo
+        toolType={chatToolTypeForProvider(known)}
+        size={size}
+        appearance="provider-mark"
+        className="block shrink-0 opacity-70"
+      />
     </span>
   );
 }
 
 /**
- * The card container every subagent card wears, running or settled: border,
- * background, radius, and padding. The running card used to take a
- * `--chat-accent` tint that some chats resolve to nothing, which left it
- * frameless beside its framed, finished siblings.
+ * The tighter card container every subagent card wears, running or settled.
  */
-const SUBAGENT_CARD_CHROME = "rounded-[calc(var(--chat-radius-card)-6px)] border border-fg/[0.07] bg-fg/[0.03] px-3.5 py-3 hover:border-fg/[0.12]";
+const SUBAGENT_CARD_CHROME = "rounded-[calc(var(--chat-radius-card)-7px)] border border-fg/[0.07] bg-fg/[0.028] px-2.5 py-2 hover:border-fg/[0.13] hover:bg-fg/[0.04]";
 
 export const CARD_META_TEXT = "font-mono text-[length:calc(var(--chat-font-size)*10/14)] tabular-nums";
 /** The card's status word and its one overview line. */
@@ -179,6 +176,25 @@ const SUBAGENT_STATUS_WORD_TONE: Record<SubagentCardStatus, string> = {
  * tooltip. Fills its grid cell (`h-full`), so cards in one grid row are
  * equally tall.
  */
+const ANIMATED_SUBAGENT_KEYS = new Set<string>();
+const MAX_ANIMATED_SUBAGENT_KEYS = 500;
+
+/**
+ * Claim the one-shot spawn entrance for `agentKey` on first running mount.
+ * Returns `false` if this card already animated (e.g. virtualizer scroll remount
+ * or collapsing/re-expanding `SubagentRunGroup`) so it never flashes invisible.
+ */
+function claimSubagentSpawnAnimation(agentKey: string, status: SubagentCardStatus): boolean {
+  if (status !== "running") return false;
+  if (ANIMATED_SUBAGENT_KEYS.has(agentKey)) return false;
+  if (ANIMATED_SUBAGENT_KEYS.size >= MAX_ANIMATED_SUBAGENT_KEYS) {
+    const oldest = ANIMATED_SUBAGENT_KEYS.values().next().value;
+    if (oldest !== undefined) ANIMATED_SUBAGENT_KEYS.delete(oldest);
+  }
+  ANIMATED_SUBAGENT_KEYS.add(agentKey);
+  return true;
+}
+
 function SubagentCardFrame({
   agentKey,
   status,
@@ -190,6 +206,8 @@ function SubagentCardFrame({
   metaTitle,
   action,
   provider,
+  agentType,
+  spawnedChat = false,
   workflowName = null,
   open,
   openLabel,
@@ -213,11 +231,24 @@ function SubagentCardFrame({
   /** A control other than open (the running card's Stop). */
   action?: React.ReactNode;
   provider?: string | null;
+  agentType?: string | null;
+  spawnedChat?: boolean;
   open: (() => void) | null;
   openLabel: string;
   openTitle: string;
   testId?: string;
 }) {
+  // Play the one-shot spawn entrance once per agentKey when born running;
+  // virtualizer remounts, group collapse/expand, and historical cards stay still.
+  const [animateEnter] = useState(() => claimSubagentSpawnAnimation(agentKey, status));
+  const normalizedOverview = overview?.trim() || null;
+  const glyphShowsProvider = !workflowName && subagentGlyphShowsProvider({
+    id: agentKey,
+    provider,
+    agentType,
+    spawnedChat,
+  });
+
   return (
     <div
       data-subagent-card={status === "running" ? "spawn" : "result"}
@@ -226,8 +257,9 @@ function SubagentCardFrame({
       onClick={open ? (event) => openOnCardClick(event, open) : undefined}
       title={metaTitle}
       className={cn(
-        "@container flex h-full w-full min-w-0 items-center gap-2.5 overflow-hidden text-left transition-colors",
+        "@container flex h-full w-full min-w-0 items-center gap-2 overflow-hidden text-left transition-colors",
         SUBAGENT_CARD_CHROME,
+        animateEnter && "ade-subagent-card-enter",
         open && "cursor-pointer",
       )}
     >
@@ -235,21 +267,28 @@ function SubagentCardFrame({
         <span
           aria-hidden
           data-subagent-workflow-mark={workflowName}
-          className="grid h-[27px] w-[27px] shrink-0 place-items-center rounded-[9px] border border-amber-200/20 bg-amber-200/[0.08] text-amber-100/85"
+          className="grid h-6 w-6 shrink-0 place-items-center rounded-[8px] border border-amber-200/20 bg-amber-200/[0.08] text-amber-100/85"
         >
-          <ListChecks size={14} weight="bold" />
+          <ListChecks size={13} weight="bold" />
         </span>
       ) : (
-        <SubagentCardGlyph agentKey={agentKey} status={status} />
+        <SubagentCardGlyph
+          agentKey={agentKey}
+          status={status}
+          provider={provider}
+          agentType={agentType}
+          spawnedChat={spawnedChat}
+          animateSpawn={animateEnter}
+        />
       )}
-      {/* Line 1 is the name, edge to edge. Line 2 is who runs it and what it
-          is doing, then the controls. State lives on the glyph (spinning ring,
-          check, cross), so no status word competes with the name. */}
+      {/* Compact single row when idle/no overview yet; expands cleanly to a
+          tight two-line layout as soon as live activity or a summary lands.
+          Metrics and controls stay consistently visible across every grid width. */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <div className="flex min-w-0 items-baseline gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
           <span
             className={cn(
-              "min-w-0 truncate font-sans text-[length:calc(var(--chat-font-size)*12/14)] font-semibold",
+              "min-w-0 flex-1 truncate font-sans text-[length:calc(var(--chat-font-size)*12/14)] font-medium leading-[1.3]",
               workflowName ? "text-amber-100/90" : "text-fg/85",
             )}
             title={name}
@@ -263,23 +302,11 @@ function SubagentCardFrame({
             </span>
           ) : null}
           <span className="sr-only">{statusWord}</span>
-        </div>
-        <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
-          <SubagentProviderMark provider={provider} size={14} />
-          <span
-            className={cn(
-              "min-w-0 flex-1 truncate",
-              SUBAGENT_OVERVIEW_TEXT,
-              overviewTone === "crit" ? "text-rose-200/85" : "text-fg/50",
-            )}
-            data-subagent-overview
-          >
-            {overview ?? ""}
-          </span>
+          {!normalizedOverview && !glyphShowsProvider ? <SubagentProviderMark provider={provider} size={12} /> : null}
           {metrics ? (
             <span
               className={cn(
-                "hidden shrink-0 whitespace-nowrap @[17rem]:inline",
+                "shrink-0 whitespace-nowrap",
                 CARD_META_TEXT,
                 status === "failed" ? "text-rose-300/85" : "text-fg/40",
               )}
@@ -294,12 +321,27 @@ function SubagentCardFrame({
               onClick={open}
               aria-label={openLabel}
               title={openTitle}
-              className="-my-1 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-fg/35 transition-colors hover:bg-fg/[0.06] hover:text-fg/75 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--chat-accent)]"
+              className="-my-1 -mr-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-fg/35 transition-colors hover:bg-fg/[0.06] hover:text-fg/75 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--chat-accent)]"
             >
               <CaretRight size={11} weight="bold" aria-hidden />
             </button>
           ) : null}
         </div>
+        {normalizedOverview ? (
+          <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
+            {!glyphShowsProvider ? <SubagentProviderMark provider={provider} size={12} /> : null}
+            <span
+              className={cn(
+                "min-w-0 flex-1 truncate leading-[1.3]",
+                SUBAGENT_OVERVIEW_TEXT,
+                overviewTone === "crit" ? "text-rose-200/85" : "text-fg/50",
+              )}
+              data-subagent-overview
+            >
+              {normalizedOverview}
+            </span>
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -347,6 +389,7 @@ export function SubagentSpawnCard({
   onOpenTranscript,
   laneId,
   provider,
+  spawnedChatTitle,
 }: {
   event: SubagentSpawnAnchorRenderEvent;
   onStop?: (taskId: string) => void;
@@ -356,6 +399,8 @@ export function SubagentSpawnCard({
   laneId?: string | null;
   /** Runtime that owns this agent; drives the quiet provider mark. */
   provider?: string | null;
+  /** Live title of the spawned child chat when resolved from the session roster. */
+  spawnedChatTitle?: string | null;
 }) {
   // A spawned chat has its own status on its machine; the spawn event alone
   // never closes for a chat that does not report back, so read the chat's.
@@ -367,9 +412,9 @@ export function SubagentSpawnCard({
   const elapsed = formatSubagentDurationMs(liveMs);
 
   const workflowName = event.workflowName?.trim() || null;
-  // A workflow card is named by the run's `meta.name`; the task description
-  // becomes its one line.
-  const name = workflowName ?? deriveSubagentCardName(event);
+  // A workflow card is named by the run's `meta.name`; a spawned chat prefers
+  // its live session title (or lane name) over the spawn-time placeholder.
+  const name = workflowName ?? (spawnedChatTitle?.trim() || deriveSubagentCardName(event));
   // Suppress activity text that just echoes the name (e.g. name
   // "Run affected suites" + status "running · Run affected suites · 27s").
   const rawActivity = event.statusLine?.trim() || event.lastToolName?.trim() || null;
@@ -425,6 +470,8 @@ export function SubagentSpawnCard({
       metaTitle={metaTitle}
       action={stopControl}
       provider={event.provider ?? provider}
+      agentType={event.agentType}
+      spawnedChat={Boolean(childSessionId)}
       open={open}
       openLabel={childSessionId ? `Open ${name}` : `View ${name} transcript`}
       openTitle={childSessionId ? "Open the spawned chat" : "View transcript"}
@@ -473,12 +520,15 @@ export function SubagentResultCard({
   laneId,
   onViewTranscript,
   provider,
+  spawnedChatTitle,
 }: {
   event: SubagentResultCardRenderEvent;
   laneId?: string | null;
   onViewTranscript?: () => void;
   /** Runtime that owns this agent; drives the quiet provider mark. */
   provider?: string | null;
+  /** Live title of the spawned child chat when resolved from the session roster. */
+  spawnedChatTitle?: string | null;
 }) {
   const childStatus = useSpawnedChildPaneStatus(event.childSessionId);
   const status = spawnedChildCardStatus(event, childStatus);
@@ -488,7 +538,7 @@ export function SubagentResultCard({
   const isFailed = status === "failed";
   const duration = formatSubagentDurationMs(event.durationMs);
   const workflowName = event.workflowName?.trim() || null;
-  const name = workflowName ?? deriveSubagentCardName(event);
+  const name = workflowName ?? (spawnedChatTitle?.trim() || deriveSubagentCardName(event));
   // A stopped card's summary is usually just the stop sentence ("Interrupted",
   // "Stopped: the ADE brain restarted"), which the status word already says.
   // Reports are markdown; the one-line preview shows them as plain prose.
@@ -555,6 +605,8 @@ export function SubagentResultCard({
       metrics={metrics || null}
       metaTitle={metaTitle}
       provider={event.provider ?? provider}
+      agentType={event.agentType}
+      spawnedChat={Boolean(childSessionId)}
       workflowName={workflowName}
       open={open}
       openLabel={childSessionId ? `Open ${name}` : `View ${name} transcript`}
@@ -566,22 +618,22 @@ export function SubagentResultCard({
 
 /**
  * Per-card span classes for the card grid. The grid has six tracks (the least
- * common multiple of 1, 2, and 3 columns), and each card spans `6 / columns`
- * of them, except in a short last row, whose cards share the full width
- * equally (`subagentCardGridSpan`). Which column count applies comes from a
- * container query on the grid's own width, at the same breakpoints as
- * `subagentCardGridColumns` (two columns from 472px, three from 712px). The
- * class strings are literal so Tailwind can see them.
+ * common multiple of 1, 2, and 3 columns): four cards form a balanced 2 × 2
+ * grid, a lone card stays half-width on wide panes, and a single trailing card
+ * keeps normal column width rather than stretching across all six tracks
+ * (`subagentCardGridSpan`). Breakpoints match `subagentCardGridColumns` (two
+ * columns from 470px, three from 708px with 232px min card width + 6px gap).
+ * Literal strings keep Tailwind happy.
  */
 const SPAN_ONE_COLUMN = "col-span-6";
 const SPAN_AT_TWO_COLUMNS: Record<number, string> = {
-  3: "@min-[472px]:col-span-3",
-  6: "@min-[472px]:col-span-6",
+  3: "@min-[406px]:col-span-3",
+  6: "@min-[406px]:col-span-6",
 };
 const SPAN_AT_THREE_COLUMNS: Record<number, string> = {
-  2: "@min-[712px]:col-span-2",
-  3: "@min-[712px]:col-span-3",
-  6: "@min-[712px]:col-span-6",
+  2: "@min-[612px]:col-span-2",
+  3: "@min-[612px]:col-span-3",
+  6: "@min-[612px]:col-span-6",
 };
 
 /** The span classes for card `index` of `count` at every column count. */
@@ -630,19 +682,22 @@ export const SUBAGENT_RUN_HEADER_TEXT = "font-sans text-[length:calc(var(--chat-
 
 /** An agent run this long earns a header; below it the cards read fine alone. */
 export const SUBAGENT_RUN_HEADER_MIN = 4;
-/** Identicons drawn in the header's stack before it stops and just counts. */
-const SUBAGENT_RUN_HEADER_GLYPHS = 4;
 
 /**
- * One quiet line over a run of agent cards: the stack of the agents' own
- * identicons, the count, and a `·`-separated tally of what each is doing —
- * the same rollup the background-job row (`BackgroundJobRunRow`) gives a run
- * of shell commands. A summary, not a control: no disclosure yet, so it never
- * promises a click it does not honour. The timeline's subagent renderer draws
- * it above a grid of `SUBAGENT_RUN_HEADER_MIN` or more agents; the grid itself
- * stays a layout primitive.
+ * One quiet status line over a run of agent cards: just the live status tally
+ * (`4 running`, `1 running · 3 done`, `4 done`) without repeating `N started`
+ * or stacking redundant mini-icons. Optionally collapsible so a long burst can
+ * tuck neatly out of the way.
  */
-export function SubagentRunHeader({ members }: { members: readonly SubagentCardGridMember[] }) {
+export function SubagentRunHeader({
+  members,
+  collapsed,
+  onToggleCollapse,
+}: {
+  members: readonly SubagentCardGridMember[];
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
+}) {
   // A spawned chat's card reads the chat's own status on its machine
   // (`spawnedChildCardStatus`), so the tally counts what the cards show.
   const spawnedChildIds = useMemo(
@@ -659,39 +714,73 @@ export function SubagentRunHeader({ members }: { members: readonly SubagentCardG
     return { event: { status: spawnedChildCardStatus(member.event, childStatuses.get(id)) } };
   }));
   const parts = subagentStatusParts(counts);
+  const hasRunning = counts.running > 0;
+  const hasFailed = counts.failed > 0;
+
+  const content = (
+    <>
+      <span
+        aria-hidden
+        className={cn(
+          "h-1.5 w-1.5 shrink-0 rounded-full",
+          hasRunning
+            ? "bg-[color:var(--color-accent-bright,#C4B5FD)] motion-safe:animate-pulse"
+            : hasFailed
+              ? "bg-rose-400/80"
+              : counts.stopped > 0 && counts.completed === 0
+                ? "bg-amber-400/70"
+                : "bg-emerald-400/70",
+        )}
+      />
+      <span className={cn("min-w-0 truncate", SUBAGENT_RUN_HEADER_TEXT)}>
+        {parts.length > 0 ? (
+          parts.map((part, index) => (
+            <span key={part.key} className={part.className}>
+              {index > 0 ? " · " : null}
+              {part.text}
+            </span>
+          ))
+        ) : (
+          <span className="text-fg/50">{pluralCount(members.length, "agent")}</span>
+        )}
+      </span>
+      {onToggleCollapse ? (
+        <span
+          aria-hidden
+          className={cn(
+            "inline-flex items-center text-fg/35 transition-opacity",
+            collapsed ? "opacity-80" : "opacity-0 group-hover/run-header:opacity-80 group-focus-visible/run-header:opacity-80",
+          )}
+        >
+          {collapsed ? <CaretRight size={10} weight="bold" /> : <CaretDown size={10} weight="bold" />}
+        </span>
+      ) : null}
+    </>
+  );
+
+  if (onToggleCollapse) {
+    return (
+      <button
+        type="button"
+        onClick={onToggleCollapse}
+        aria-expanded={!collapsed}
+        data-subagent-run-header=""
+        data-subagent-run-count={members.length}
+        title={collapsed ? `Show ${pluralCount(members.length, "subagent")}` : `Collapse ${pluralCount(members.length, "subagent")}`}
+        className="group/run-header mb-1.5 inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 -ml-1 text-left transition-colors hover:bg-fg/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-fg/20"
+      >
+        {content}
+      </button>
+    );
+  }
 
   return (
     <div
       data-subagent-run-header=""
       data-subagent-run-count={members.length}
-      className="mb-1.5 flex min-w-0 items-center gap-2"
+      className="mb-1.5 flex min-w-0 items-center gap-1.5"
     >
-      <span aria-hidden className="flex shrink-0 items-center">
-        {members.slice(0, SUBAGENT_RUN_HEADER_GLYPHS).map((member, index) => (
-          <span
-            key={member.key}
-            className={cn(
-              "inline-flex items-center justify-center rounded-[4px] ring-2 ring-[color:var(--color-bg,#0c0b10)]",
-              index > 0 && "-ml-1.5",
-            )}
-          >
-            <ChatSubagentGlyph
-              id={member.event.agentKey}
-              color={chatSubagentColor(member.event.agentKey)}
-              size={16}
-            />
-          </span>
-        ))}
-      </span>
-      {/* "started", not "agents": the strip counts every card here, also the
-          chats that do not report back, which the Subagents panel leaves out.
-          One noun for two different counts read as a contradiction. */}
-      <span className={cn("min-w-0 truncate", SUBAGENT_RUN_HEADER_TEXT)} title={`${pluralCount(members.length, "agent")} started from this chat`}>
-        <span className="text-fg/60">{members.length} started</span>
-        {parts.map((part) => (
-          <span key={part.key} className={part.className}> · {part.text}</span>
-        ))}
-      </span>
+      {content}
     </div>
   );
 }
@@ -699,14 +788,9 @@ export function SubagentRunHeader({ members }: { members: readonly SubagentCardG
 /**
  * Consecutive subagent cards, running and settled alike, side by side
  * (`subagent_card_grid`). A lone card renders through this too, with one
- * member, so a card joining it keeps the first one mounted. Rows fill left to
- * right at up to three per row; a short last row stretches its cards to the
- * full width (5 cards: 3 on top, 2 wide below; 4: 3 + 1 full width; 7: 3 + 3
- * + 1). Full rows never reflow when a card joins, so a new spawn never moves
- * an earlier card. Cells stretch, so every card in a grid row is as tall as
- * the tallest. A count change only rewrites span classes on the keyed cells;
- * no card remounts. Layout only: the run rollup above it is
- * `SubagentRunHeader`, drawn by the timeline's subagent renderer.
+ * member, so a card joining it keeps the first one mounted. Four cards form a
+ * balanced 2 × 2 grid, and single trailing cards keep normal column width
+ * instead of stretching across the whole thread.
  */
 export function SubagentCardGrid<Member extends { key: string }>({
   members,
@@ -719,7 +803,7 @@ export function SubagentCardGrid<Member extends { key: string }>({
     <div
       data-subagent-card-grid=""
       data-subagent-card-count={members.length}
-      className={cn(CHAT_CARD_WIDTH_CLASS, "@container grid grid-cols-6 items-stretch gap-2")}
+      className={cn(CHAT_CARD_WIDTH_CLASS, "@container grid grid-cols-6 items-stretch gap-1.5")}
     >
       {members.map((member, index) => (
         <div
@@ -731,6 +815,52 @@ export function SubagentCardGrid<Member extends { key: string }>({
         </div>
       ))}
     </div>
+  );
+}
+
+const COLLAPSED_SUBAGENT_RUN_KEYS = new Set<string>();
+const MAX_COLLAPSED_SUBAGENT_RUN_KEYS = 250;
+
+function setRunCollapsedMemory(runKey: string, collapsed: boolean): void {
+  if (!runKey) return;
+  if (!collapsed) {
+    COLLAPSED_SUBAGENT_RUN_KEYS.delete(runKey);
+    return;
+  }
+  if (COLLAPSED_SUBAGENT_RUN_KEYS.size >= MAX_COLLAPSED_SUBAGENT_RUN_KEYS) {
+    const oldest = COLLAPSED_SUBAGENT_RUN_KEYS.values().next().value;
+    if (oldest !== undefined) COLLAPSED_SUBAGENT_RUN_KEYS.delete(oldest);
+  }
+  COLLAPSED_SUBAGENT_RUN_KEYS.add(runKey);
+}
+
+/** Collapsible run group: status header above the grid for runs of 4+ agents. */
+export function SubagentRunGroup({
+  members,
+  renderCard,
+}: {
+  members: readonly SubagentCardGridMember[];
+  renderCard: (member: SubagentCardGridMember) => React.ReactNode;
+}) {
+  // Stable key of the run (same first-member key `groupSubagentCardGrids` uses)
+  // so collapse state survives virtualized row unmount/remount in long threads.
+  const runKey = members[0]?.key ?? "";
+  const [collapsed, setCollapsed] = useState(() => (runKey ? COLLAPSED_SUBAGENT_RUN_KEYS.has(runKey) : false));
+  return (
+    <>
+      <SubagentRunHeader
+        members={members}
+        collapsed={collapsed}
+        onToggleCollapse={() => {
+          const next = !collapsed;
+          setRunCollapsedMemory(runKey, next);
+          setCollapsed(next);
+        }}
+      />
+      {collapsed ? null : (
+        <SubagentCardGrid members={members} renderCard={renderCard} />
+      )}
+    </>
   );
 }
 

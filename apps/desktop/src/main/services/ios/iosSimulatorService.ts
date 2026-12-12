@@ -31,7 +31,12 @@ import type {
   AppleDeviceListArgs,
   AppleRunTestsArgs,
   AppleRunTestsResult,
+  AppleExpoPreviewArgs,
+  AppleExpoPreviewStopArgs,
   AppleInstallAppArgs,
+  AppleExpoPreviewStatusArgs,
+  AppleExpoSkillsArgs,
+  AppleScaffoldStarterArgs,
   AppleInstallAppResult,
   AppleWindowLayoutArgs,
   AppleWindowLayoutResult,
@@ -188,6 +193,8 @@ import { readAppleDeviceMarker } from "./appleDeviceMarker";
 
 import { appleAppOnDevice, appleLaneDerivedDataPath, healMovedDerivedData } from "./laneDeviceRelease";
 import { runXcodebuildTests } from "./appleTestRun";
+import { createExpoPreviewService, type ExpoPreviewService } from "../expo/expoPreviewService";
+import { scaffoldStarterForAgent } from "../projects/templates/scaffoldProjectTemplate";
 import { generateXcodeGenProjects, type XcodeGenOptions } from "./xcodeGenProjects";
 import type { LaneDeviceStore } from "./laneDeviceRows";
 import {
@@ -1263,6 +1270,27 @@ async function readPlistValue(plistPath: string, key: string): Promise<string | 
   } catch {
     return null;
   }
+}
+
+/**
+ * The device's copy of `bundleId` is the same build as `appBundle`: same
+ * version and build number. Any failure to read either answers no, so the
+ * caller installs.
+ */
+async function installedAppMatchesBundle(udid: string, bundleId: string, appBundle: string, logger: Logger): Promise<boolean> {
+  let container: string;
+  try {
+    container = (await run("xcrun", ["simctl", "get_app_container", udid, bundleId, "app"], { timeoutMs: 30_000 })).stdout.trim();
+  } catch (error) {
+    // Usually "not installed"; either way the caller installs.
+    logger.debug("ios_simulator.installed_build_unreadable", { udid, bundleId, error: error instanceof Error ? error.message : String(error) });
+    return false;
+  }
+  if (!container) return false;
+  const keys = ["CFBundleShortVersionString", "CFBundleVersion"];
+  const read = (bundle: string) => Promise.all(keys.map((key) => readPlistValue(path.join(bundle, "Info.plist"), key)));
+  const [installed, candidate] = await Promise.all([read(container), read(appBundle)]);
+  return installed.every((value, index) => value !== null && value === candidate[index]);
 }
 
 function targetId(parts: Array<string | null | undefined>): string {
@@ -2653,11 +2681,11 @@ const AGENT_DEVICE_DRIVING_ACTIONS = [
   "clearLocation", "setPermission", "sendPushNotification", "openUrl", "relaunchApp", "terminateApp",
   "uninstallApp", "setStatusBar", "clearStatusBar", "getAppState", "getForegroundApp", "startEventLog",
   "findElement", "tapElement", "fillElement", "waitForElement", "assertVisible", "captureProofBundle",
-  "runTests", "installApp", "windowLayout",
+  "runTests", "installApp", "windowLayout", "expoPreview",
 ] as const;
 
 /** Driving actions that give a lane with no device its own device first, instead of refusing. */
-const AGENT_DEVICE_CREATING_ACTIONS = new Set<string>(["launch", "openDevice", "runTests", "installApp"]);
+const AGENT_DEVICE_CREATING_ACTIONS = new Set<string>(["launch", "openDevice", "runTests", "installApp", "expoPreview"]);
 
 /**
  * Actions that may name a device but need none: an agent's explicit udid must
@@ -2676,7 +2704,7 @@ const AGENT_DEVICE_CHECKED_ACTIONS = [
 const AGENT_EXTRA_DEVICE_REFUSED_ACTIONS = new Set<string>([
   "launch", "runTests", "startStream", "stopStream", "closeDevice", "deviceStop",
   "recordStart", "startEventLog", "stopEventLog", "getEventLog", "selectPoint", "duoAppStoreScreenshots", "getInspectorSnapshot",
-  "frame",
+  "frame", "expoPreview",
 ]);
 
 /** A result an extra note can ride on: a plain object, not an array, a Buffer or a class instance. */
@@ -2949,6 +2977,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const offWorkCopyReleased = onRemoteWorkCopyReleased(args.projectRoot, (laneId) => {
     void releaseWorkCopyDevice(laneId).catch((error: unknown) => {
       args.logger.warn("apple.work_copy_release_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
+    });
+    // A Metro serving the released copy would keep its port for a deleted folder.
+    void expoPreviewService?.stopForLane(laneId).catch((error: unknown) => {
+      args.logger.warn("apple.expo_stop_for_lane_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
     });
   });
 
@@ -5588,8 +5620,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       currentStep = "build-app";
       // Nothing is compiled on this path, so the app that runs can be older
       // than the caller's edits. Say so instead of reporting a clean build.
-      const usedInstalledBinary = !target.shouldBuild;
-      const staleBinaryDetail = "previously installed build — current code changes are not included";
+      // An app whose code comes from a dev server (Expo) runs the current code without a build.
+      const usedInstalledBinary = !target.shouldBuild && launchArgs.codeFromDevServer !== true;
+      const buildSkippedDetail = usedInstalledBinary
+        ? "previously installed build — current code changes are not included"
+        : "code from the dev server — current changes are included";
       // buildRoot rides every build-app step as data. The stepper UI used to
       // recover it by regexing "root <tail>" back out of this detail string,
       // which broke the moment the copy changed.
@@ -5597,7 +5632,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       if (target.shouldBuild) {
         emitLaunchProgress(launchId, "build-app", "running", `Building iOS app in ${abbreviatePathTail(projectRoot)}...`, target.target.detail, buildStepExtra);
       } else {
-        emitLaunchProgress(launchId, "build-app", "skipped", "Build skipped.", staleBinaryDetail, buildStepExtra);
+        emitLaunchProgress(launchId, "build-app", "skipped", "Build skipped.", buildSkippedDetail, buildStepExtra);
       }
       const appBundle = target.shouldBuild || target.shouldInstall
         ? await buildProjectApp(target, device, projectRoot, buildConfiguration, Boolean(launchArgs.configuration?.trim()))
@@ -5609,7 +5644,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         target.shouldBuild ? `${buildConfiguration} build complete.` : "Using a previously built app.",
         target.shouldBuild
           ? [relativeToRoot(projectRoot, appBundle ?? projectRoot), `root ${abbreviatePathTail(projectRoot)}`].join(" · ")
-          : staleBinaryDetail,
+          : buildSkippedDetail,
         buildStepExtra,
       );
 
@@ -5625,7 +5660,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         throw new Error(`Could not determine the bundle identifier for ${target.target.name}. Select a built app bundle or pass --bundle-id.`);
       }
       currentStep = "install-app";
-      if (target.shouldInstall) {
+      // `reuseInstalledBuild`: the device already has this exact build, so the
+      // install would change nothing (Expo Go, warm previews).
+      const sameBuildInstalled = target.shouldInstall && launchArgs.reuseInstalledBuild === true && appBundle
+        ? await installedAppMatchesBundle(device.udid, bundleId, appBundle, args.logger)
+        : false;
+      if (target.shouldInstall && !sameBuildInstalled) {
         emitLaunchProgress(launchId, "install-app", "running", "Installing app on simulator...", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
         if (!appBundle) {
           throw new Error(`Could not find ${target.target.name}.app after building. Try launching with build=true from the project root.`);
@@ -5635,7 +5675,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         await installTracked(device.udid, bundleId, () => installAppOnSimulator(device, appBundle));
         emitLaunchProgress(launchId, "install-app", "complete", "App installed.", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
       } else {
-        emitLaunchProgress(launchId, "install-app", "skipped", "App already installed.", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
+        emitLaunchProgress(launchId, "install-app", "skipped", sameBuildInstalled ? "This build is already installed." : "App already installed.", bundleId, { deviceUdid: device.udid, targetId: target.target.id });
       }
 
       const launchEnvironment = normalizeLaunchEnvironment(launchArgs.environment);
@@ -5711,6 +5751,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         usedInstalledBinary,
         capabilities: currentCapabilities(),
         ...(target.generatedXcodeProjects ? { generatedXcodeProjects: target.generatedXcodeProjects } : {}),
+        ...(sameBuildInstalled ? { installSkippedSameBuild: true } : {}),
       };
     } catch (error) {
       emitLaunchProgress(
@@ -8121,6 +8162,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const stopForLane = async (laneId: string): Promise<void> => {
     const key = laneKey(laneId);
     if (!key) return;
+    await expoPreviewService?.stopForLane(key).catch((error: unknown) => {
+      args.logger.warn("apple.expo_stop_for_lane_failed", { laneId: key, error: error instanceof Error ? error.message : String(error) });
+    });
     const device = laneDevices.get(key);
     if (!device) return;
     await lifecycle.releaseLaneHold(device).catch((error: unknown) => {
@@ -8766,7 +8810,27 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return guarded as T;
   };
 
-  return guardAgentDeviceActions({
+  /* ───────────────────────── Expo ───────────────────────── */
+
+  /** Made on first use: a project with no Expo app never starts a Metro service. */
+  let expoPreviewService: ExpoPreviewService | null = null;
+  const expo = (): ExpoPreviewService => {
+    expoPreviewService ??= createExpoPreviewService({
+      logger: args.logger,
+      resolveRoot: resolveScopedRoot,
+      launch,
+      openUrl: (urlArgs) => api.openUrl(urlArgs),
+      waitForElement: (elementArgs) => api.waitForElement(elementArgs),
+      findElement: (elementArgs) => api.findElement(elementArgs),
+      tap: (point) => api.tap(point),
+      run: (command, commandArgs, options) => run(command, commandArgs, options),
+      // Beside the lane's own DerivedData, so a compiled Expo build never races `launch`'s.
+      derivedDataPath: (buildRoot) => path.join(path.dirname(appleLaneDerivedDataPath(buildRoot)), "ExpoDerivedData"),
+    });
+    return expoPreviewService;
+  };
+
+  const api = guardAgentDeviceActions({
     getStatus,
     getControlOwner,
     getClaimedDevice,
@@ -8864,6 +8928,23 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     derivedDataDelete: async (deleteArgs: XcodeDerivedDataDeleteArgs) => xcodeDerivedData().remove(deleteArgs),
     /** The lane is being archived or deleted: let go of its device in this process. */
     stopForLane,
+
+    /* Expo: preview in Expo Go (or a compiled build), its Metro, and the offline starters. */
+    // The preview runs the app on a simulator: macOS only, refused before any install, download or Metro.
+    expoPreview: async (previewArgs?: AppleExpoPreviewArgs) => {
+      assertDarwin();
+      const result = await expo().preview(previewArgs ?? {});
+      args.captureAnalytics?.(result.route === "expo-go" ? "expo_go_preview" : "expo_dev_build_preview");
+      return result;
+    },
+    expoPreviewStatus: async (statusArgs?: AppleExpoPreviewStatusArgs) => expoPreviewService?.status(statusArgs ?? {}) ?? { servers: [] },
+    expoPreviewStop: async (stopArgs?: AppleExpoPreviewStopArgs) => expoPreviewService?.stop(stopArgs ?? {}) ?? { stopped: [] },
+    expoSkillsSync: (skillsArgs?: AppleExpoSkillsArgs) => expo().skills(skillsArgs ?? {}),
+    scaffoldStarter: async (starterArgs: AppleScaffoldStarterArgs) => {
+      const result = await scaffoldStarterForAgent(starterArgs, resolveScopedRoot);
+      args.captureAnalytics?.("starter_scaffolded");
+      return result;
+    },
 
     /* Tests on the lane's own device, DerivedData in the lane's cache. */
     runTests,
@@ -9156,6 +9237,14 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         xcodeMcpBridge = null;
         disposeXcodeMcpBridge(bridge, new Error("iOS simulator service disposed."));
       }
+      if (expoPreviewService) {
+        const preview = expoPreviewService;
+        expoPreviewService = null;
+        void preview.dispose().catch((error: unknown) => {
+          args.logger.warn("apple.expo_dispose_failed", { error: error instanceof Error ? error.message : String(error) });
+        });
+      }
     },
   });
+  return api;
 }

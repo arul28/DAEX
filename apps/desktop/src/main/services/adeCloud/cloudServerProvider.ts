@@ -11,7 +11,7 @@
 import { bumpSharedCloudWriteEpoch, getSharedCloudApiEtagCache, getSharedCloudWriteEpoch } from "../../../shared/cloudApiClient";
 import { cloudClientHeaders } from "../../../shared/cloudClientHeaders";
 import { InFlightGetCoalescer, jwtSubjectScope, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
-import { CLOUD_COMPUTER_LIMIT_CODE, readCloudComputerLimitDetail, readCloudPlanCleanup, readCloudReferralSummary, type CloudAccountState, type CloudComputerLimitDetail, type CloudComputerStatus, type CloudFreeUnlockResult } from "../../../shared/adeCloud";
+import { CLOUD_COMPUTER_LIMIT_CODE, readCloudComputerLimitDetail, readCloudInviteRedeemResult, readCloudPlanCleanup, readCloudReferralSummary, type CloudAccountState, type CloudComputerLimitDetail, type CloudComputerStatus, type CloudFreeUnlockResult } from "../../../shared/adeCloud";
 import {
   CLOUD_COMPUTER_FEATURES,
   CLOUD_COMPUTER_HEADER,
@@ -27,9 +27,13 @@ import {
   type CloudFreeRecord,
   type CloudMoveRecord,
   type CloudPhoneCallRequest,
+  type CloudPhoneExtendResponse,
   type CloudPhoneProviderChoice,
   type CloudPhoneStart,
   type CloudPhoneState,
+  type CloudPhoneTunnelAccess,
+  type CloudPhoneTunnelControlRequest,
+  type CloudPhoneTunnelControlResponse,
   type CloudPhoneView,
   type CloudReferralSummary,
   readCloudSponsoredPick,
@@ -654,10 +658,9 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     },
 
     async redeemInvite(code: string): Promise<CloudInviteRedeemResult> {
-      const body = record(await request("POST", CLOUD_PATHS.referralsRedeem, { body: { code } }));
-      const referral = readCloudReferralSummary(body?.referral);
-      if (body?.result !== "accepted" || !referral) throw new CloudProviderError(BAD_RESPONSE, "bad_response", 200);
-      return { result: "accepted", rewarded: body.rewarded === true, referral };
+      const result = readCloudInviteRedeemResult(await request("POST", CLOUD_PATHS.referralsRedeem, { body: { code } }));
+      if (!result) throw new CloudProviderError(BAD_RESPONSE, "bad_response", 200);
+      return result;
     },
 
     async claimSurveyReward(input: CloudSurveyRewardRequest): Promise<CloudSurveyRewardResult> {
@@ -726,8 +729,52 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       }) as { ok: true; chatIds: string[]; settledAt: string | null };
     },
 
-    async phoneState(input?: { chat?: string }): Promise<CloudPhoneState> {
-      return await request("GET", input?.chat ? `${CLOUD_PATHS.phone}?chat=${encodeURIComponent(input.chat)}` : CLOUD_PATHS.phone) as CloudPhoneState;
+    async phoneState(input?: { chat?: string; slot?: string }): Promise<CloudPhoneState> {
+      const params = new URLSearchParams();
+      if (input?.chat) params.set("chat", input.chat);
+      if (input?.slot && input.slot !== "default") params.set("slot", input.slot);
+      const query = params.toString();
+      return await request("GET", query ? `${CLOUD_PATHS.phone}?${query}` : CLOUD_PATHS.phone) as CloudPhoneState;
+    },
+
+    async phoneTunnel(phoneId, signal, options?: { slot?: string }): Promise<CloudPhoneTunnelAccess> {
+      const raw = record(await request("POST", CLOUD_PATHS.phoneTunnel, {
+        body: { phoneId, ...(options?.slot && options.slot !== "default" ? { slot: options.slot } : {}) },
+        signal,
+      }));
+      if (raw?.provider === "revyl") return raw as unknown as CloudPhoneTunnelAccess;
+      // Backwards compatible with older servers that returned `{ url, protocol, token }` without a provider tag.
+      if (raw && typeof raw.url === "string" && typeof raw.token === "string") {
+        return {
+          provider: "nomac",
+          url: raw.url,
+          protocol: typeof raw.protocol === "string" ? raw.protocol : "nomac.tunnel",
+          token: raw.token,
+        };
+      }
+      throw new CloudProviderError(BAD_RESPONSE, "bad_response", 200);
+    },
+
+    async phoneTunnelControl(input: CloudPhoneTunnelControlRequest, signal?: AbortSignal): Promise<CloudPhoneTunnelControlResponse> {
+      return await request("POST", CLOUD_PATHS.phoneTunnel, {
+        body: {
+          action: input.action,
+          relayId: input.relayId,
+          ...(input.phoneId ? { phoneId: input.phoneId } : {}),
+          ...(input.slot && input.slot !== "default" ? { slot: input.slot } : {}),
+        },
+        signal,
+      }) as CloudPhoneTunnelControlResponse;
+    },
+
+    async phoneExtend(input?: { phoneId?: string; slot?: string; minutes?: number }): Promise<CloudPhoneExtendResponse> {
+      return await request("POST", CLOUD_PATHS.phoneExtend, {
+        body: {
+          ...(input?.phoneId ? { phoneId: input.phoneId } : {}),
+          ...(input?.slot && input.slot !== "default" ? { slot: input.slot } : {}),
+          ...(input?.minutes !== undefined ? { minutes: input.minutes } : {}),
+        },
+      }) as CloudPhoneExtendResponse;
     },
 
     async phoneChat(input: { phoneId: string; chatId: string }): Promise<void> {
@@ -737,7 +784,19 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     async phoneStart(input): Promise<CloudPhoneStart> {
       // `providers`: the phones this brain can drive; a server picks Revyl only for a brain that names it.
       // `launchValues`: this brain passes launch arguments and env values to every provider's launch.
-      return await request("POST", CLOUD_PATHS.phone, { body: { ...(input.device ? { device: input.device } : {}), ...(input.attach ? { attach: true } : {}), ...(input.needs?.length ? { needs: input.needs } : {}), ...(input.builds?.length ? { builds: input.builds } : {}), ...(input.missing ? { missing: input.missing } : {}), providers: CLOUD_PHONE_PROVIDERS, launchValues: true } }) as CloudPhoneStart;
+      return await request("POST", CLOUD_PATHS.phone, {
+        body: {
+          ...(input.device ? { device: input.device } : {}),
+          ...(input.attach ? { attach: true } : {}),
+          ...(input.needs?.length ? { needs: input.needs } : {}),
+          ...(input.builds?.length ? { builds: input.builds } : {}),
+          ...(input.missing ? { missing: input.missing } : {}),
+          ...(input.slot && input.slot !== "default" ? { slot: input.slot } : {}),
+          ...(input.strictProvider === true ? { strictProvider: true } : {}),
+          providers: CLOUD_PHONE_PROVIDERS,
+          launchValues: true,
+        },
+      }) as CloudPhoneStart;
     },
 
     async macView(id, input): Promise<CloudMacViewLink | null> {
@@ -755,7 +814,13 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
     },
 
     async phoneView(input): Promise<CloudPhoneView> {
-      return await request("POST", CLOUD_PATHS.phoneView, { body: { control: input.control } }) as CloudPhoneView;
+      return await request("POST", CLOUD_PATHS.phoneView, {
+        body: {
+          control: input.control,
+          ...(input.slot && input.slot !== "default" ? { slot: input.slot } : {}),
+          ...(input.phoneId ? { phoneId: input.phoneId } : {}),
+        },
+      }) as CloudPhoneView;
     },
 
     async setPhoneProvider(provider: CloudPhoneProviderChoice): Promise<{ ok: true; provider: CloudPhoneProviderChoice }> {
@@ -765,8 +830,12 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       return { ok: true, provider: picked };
     },
 
-    async phoneStop(input?: { phoneId?: string }): Promise<{ stopped: boolean }> {
-      const answer = record(await request("DELETE", input?.phoneId ? `${CLOUD_PATHS.phone}?phoneId=${encodeURIComponent(input.phoneId)}` : CLOUD_PATHS.phone));
+    async phoneStop(input?: { phoneId?: string; slot?: string }): Promise<{ stopped: boolean }> {
+      const params = new URLSearchParams();
+      if (input?.phoneId) params.set("phoneId", input.phoneId);
+      if (input?.slot && input.slot !== "default") params.set("slot", input.slot);
+      const query = params.toString();
+      const answer = record(await request("DELETE", query ? `${CLOUD_PATHS.phone}?${query}` : CLOUD_PATHS.phone));
       return { stopped: answer?.stopped === true };
     },
 

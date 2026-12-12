@@ -4752,6 +4752,12 @@ button, [role="button"] {
   max-width: min(9.5rem, 34vw);
 }
 
+/* The model picker's slot never shrinks below its trigger's own floor
+   (`min-w-[4.5rem]` on the trigger), so the next chip cannot draw over it. */
+.ade-chat-composer-model-slot {
+  min-width: 4.5rem;
+}
+
 .ade-chat-composer-footer :is(
   [data-model-picker-trigger],
   [data-reasoning-effort-picker-trigger],
@@ -4767,7 +4773,7 @@ button, [role="button"] {
   box-shadow: none;
 }
 
-.ade-chat-composer-footer .ade-chat-composer-permission-trigger > span:first-child {
+.ade-chat-composer-footer .ade-chat-composer-permission-trigger:not([data-composer-context-tier]) > span:first-child {
   width: 13px;
   height: 13px;
   border-color: transparent;
@@ -4775,7 +4781,7 @@ button, [role="button"] {
   background: transparent;
 }
 
-.ade-chat-composer-footer .ade-chat-composer-permission-trigger > span:first-child svg {
+.ade-chat-composer-footer .ade-chat-composer-permission-trigger:not([data-composer-context-tier]) > span:first-child svg {
   width: 11px;
   height: 11px;
 }
@@ -4820,6 +4826,49 @@ button, [role="button"] {
   background: rgb(255 255 255 / 5%);
 }
 
+/*
+ * A crowded control row (measured by `useComposerControlsFit`) gives up width
+ * one step at a time: `permission` shows only the permission badge; `tight`
+ * also shows only the thinking meter and the machine icon, so the model keeps
+ * its name; `logo` shows only the model's logo too. The 560px container rule below does the same
+ * for a narrow box regardless of content.
+ */
+[data-composer-fit] .ade-chat-composer-permission-trigger {
+  min-width: 1.5rem;
+  justify-content: center;
+}
+
+[data-composer-fit] :is(.ade-chat-composer-permission-label, .ade-chat-composer-permission-chevron) {
+  display: none;
+}
+
+:is([data-composer-fit="tight"], [data-composer-fit="logo"]) :is(
+  [data-reasoning-effort-picker-trigger] [data-reasoning-chip],
+  [data-reasoning-effort-picker-trigger] > svg:last-child,
+  .ade-chat-composer-machine-label
+) {
+  display: none;
+}
+
+:is([data-composer-fit="tight"], [data-composer-fit="logo"]) [data-reasoning-effort-picker-trigger] {
+  flex-shrink: 0;
+  max-width: none;
+}
+
+[data-composer-fit="logo"] .ade-chat-composer-model-label,
+[data-composer-fit="logo"] .ade-chat-composer-model-trigger > svg:last-child,
+[data-composer-fit="logo"] .ade-chat-composer-context-word {
+  display: none;
+}
+
+[data-composer-fit="logo"] .ade-chat-composer-model-trigger {
+  min-width: 0;
+}
+
+[data-composer-fit="logo"] .ade-chat-composer-model-slot {
+  min-width: min-content;
+}
+
 @container chat-composer (max-width: 560px) {
   .ade-chat-composer-permission-trigger {
     min-width: 1.5rem;
@@ -4843,14 +4892,11 @@ button, [role="button"] {
     display: none;
   }
 
-  /* Logo only: a clipped "Claud" reads worse than the mark, and the name
-     stays in the trigger's tooltip and label. */
-  .ade-chat-composer-model-label {
+  /* The model name stays while it reads: `useComposerControlsFit` drops it
+     to the logo (`[data-composer-fit="logo"]`) only when it would be cut to a
+     few letters. The machine chip gives its name up first. */
+  .ade-chat-composer-machine-label {
     display: none;
-  }
-
-  .ade-chat-composer-model-trigger {
-    min-width: 0;
   }
 
   /* Effort keeps its whole meter instead of a half-clipped one. */
@@ -4865,7 +4911,7 @@ button, [role="button"] {
 
   /* Icon-only chips drop their carets too, so the row fits without
      scrolling sideways. */
-  :is(.ade-chat-composer-model-trigger, [data-reasoning-effort-picker-trigger]) > svg:last-child {
+  [data-reasoning-effort-picker-trigger] > svg:last-child {
     display: none;
   }
 }
@@ -6021,7 +6067,7 @@ button, [role="button"] {
   height: 16px;
   flex-shrink: 0;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.12);
+  background: color-mix(in srgb, var(--color-fg) 14%, transparent);
   transition: background-color 160ms ease;
 }
 
@@ -6033,12 +6079,16 @@ button, [role="button"] {
   width: 12px;
   height: 12px;
   border-radius: 999px;
-  background: rgba(228, 228, 231, 0.85);
+  background: color-mix(in srgb, var(--color-fg) 80%, var(--color-bg));
   transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 160ms ease;
 }
 
 .ade-picker-switch[data-tone="daybreak"][data-on="true"] {
   background: linear-gradient(120deg, #f97316, #fbbf24);
+}
+
+.ade-picker-switch[data-tone="persistent"][data-on="true"] {
+  background: linear-gradient(120deg, #b45309, #d97706);
 }
 
 .ade-picker-switch[data-on="true"]::after {
@@ -7177,8 +7227,45 @@ button, [role="button"] {
   animation: ade-tool-agent-dot 1.2s infinite;
 }
 
+/* Minimal one-shot entrance for newly spawned subagent cards (compositor-only). */
+@keyframes ade-subagent-card-enter {
+  0% {
+    opacity: 0;
+    transform: translateY(5px) scale(0.975);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.ade-subagent-card-enter {
+  animation: ade-subagent-card-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes ade-subagent-spawn-ring {
+  0% {
+    opacity: 0.55;
+    transform: scale(0.9);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.48);
+  }
+}
+
+.ade-subagent-spawn-ring {
+  opacity: 0;
+  animation: ade-subagent-spawn-ring 520ms cubic-bezier(0.16, 1, 0.3, 1) 1 forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .ade-tool-agent-dot {
+  .ade-tool-agent-dot,
+  .ade-subagent-card-enter {
+    animation: none;
+  }
+  .ade-subagent-spawn-ring {
+    display: none;
     animation: none;
   }
 }

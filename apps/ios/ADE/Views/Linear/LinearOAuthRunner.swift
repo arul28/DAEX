@@ -67,11 +67,13 @@ final class LinearOAuthRunner: NSObject, ObservableObject, ASWebAuthenticationPr
     }
 
     do {
-      let status = try await sync.completeLinearMobileOAuth(
-        sessionId: session.sessionId,
-        code: code,
-        state: state
-      )
+      let status = try await retryTransientSignInTransport(host: sync) {
+        try await sync.completeLinearMobileOAuth(
+          sessionId: session.sessionId,
+          code: code,
+          state: state
+        )
+      }
       // A failed exchange can still come back `connected: true` when a prior
       // token survives (the desktop preserves it rather than wiping the UI) —
       // but with the failure reason in `message`. Treat any non-empty message

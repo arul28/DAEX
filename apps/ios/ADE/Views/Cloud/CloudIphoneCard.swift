@@ -84,6 +84,7 @@ func cloudIphoneAbilityWord(_ ability: String) -> String {
   case "orientation": return "Rotation"
   case "pinch": return "Pinch"
   case "metal": return "Metal shaders"
+  case "expo": return "Expo app builds"
   default: return ability
   }
 }

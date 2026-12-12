@@ -433,6 +433,8 @@ type MarketingAnalyticsOptions = {
   isEnabled: () => boolean;
   /** Attribution for each event: the current page and the visit's landing. */
   context?: () => Record<string, string>;
+  /** Active PostHog replay `$session_id`, when replay is recording. */
+  getReplaySessionId?: () => string | null;
   /**
    * While this answers false, events wait in memory, before any quota, dedupe
    * or storage write, with the page and time they happened on;
@@ -459,6 +461,13 @@ export const FIRST_TOUCH_STORAGE_KEY = "ade.analytics.marketing.first-touch.v1";
 /** This tab's landing (`marketingLandingProperties`), kept in sessionStorage. */
 export const LANDING_STORAGE_KEY = "ade.analytics.marketing.landing.v1";
 export const VALID_DISTINCT_ID = /^[A-Za-z0-9_-]{16,128}$/;
+const VALID_REPLAY_SESSION_ID = /^[A-Za-z0-9_-]{8,128}$/;
+
+export function normalizeMarketingReplaySessionId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return VALID_REPLAY_SESSION_ID.test(trimmed) ? trimmed : null;
+}
 
 function utcDay(date: Date): string {
   return date.toISOString().slice(0, 10);
@@ -536,6 +545,7 @@ export class MarketingAnalytics {
   private readonly now: () => Date;
   private readonly idFactory: () => string;
   private readonly context: () => Record<string, string>;
+  private readonly getReplaySessionId: () => string | null;
   private readonly heldUntil: (() => boolean) | null;
   private held: HeldEvent[] = [];
   private storageHealthy = true;
@@ -548,6 +558,7 @@ export class MarketingAnalytics {
     this.now = options.now ?? (() => new Date());
     this.idFactory = options.idFactory ?? (() => crypto.randomUUID());
     this.context = options.context ?? (() => ({}));
+    this.getReplaySessionId = options.getReplaySessionId ?? (() => null);
     this.heldUntil = options.heldUntil ?? null;
   }
 
@@ -722,6 +733,7 @@ export class MarketingAnalytics {
 
     const distinctId = this.distinctId();
     if (!distinctId) return "disabled";
+    const replaySessionId = this.safeReplaySessionId();
 
     const payload: PostHogCapturePayload = {
       api_key: this.projectToken,
@@ -730,6 +742,7 @@ export class MarketingAnalytics {
       ...(heldEvent ? { timestamp: heldEvent.at.toISOString() } : {}),
       properties: {
         ...(heldEvent?.context ?? this.safeContext()),
+        ...(replaySessionId ? { $session_id: replaySessionId } : {}),
         surface: "web",
         route_kind: "marketing",
         $process_person_profile: false,
@@ -774,6 +787,14 @@ export class MarketingAnalytics {
       return this.context();
     } catch {
       return {};
+    }
+  }
+
+  private safeReplaySessionId(): string | null {
+    try {
+      return normalizeMarketingReplaySessionId(this.getReplaySessionId());
+    } catch {
+      return null;
     }
   }
 

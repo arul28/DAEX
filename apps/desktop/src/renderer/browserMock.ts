@@ -1,4 +1,5 @@
 import { BRAND } from "../shared/brand";
+import { emptyAppStoreConnectStatus } from "../shared/appStoreConnect";
 import { projectRecordScope } from "../shared/projectRecord";
 import { DEFAULT_PROVIDER_MACHINE_SETTINGS, type ProviderMachineSettingsSnapshot, type ProviderMachineSettingsUpdate } from "../shared/providerMachineSettings";
 import { createBrowserMockMusic } from "./browserMockMusic";
@@ -1340,7 +1341,7 @@ function createMockAppControl() {
 }
 
 const DEFAULT_BROWSER_MOCK_CODEX_MODEL =
-  getDefaultModelDescriptor("codex")?.id ?? "openai/gpt-6.2-sol";
+  getDefaultModelDescriptor("codex")?.id ?? "openai/gpt-6.3-astra";
 const DEFAULT_BROWSER_MOCK_CLAUDE_MODEL =
   getDefaultModelDescriptor("claude")?.id ?? "anthropic/claude-sonnet-5";
 const BROWSER_MOCK_PREVIEW_CAPABILITY_UNSUPPORTED = {
@@ -1907,6 +1908,10 @@ function browserMockFlag(name: string): boolean {
  * the query on its first navigation, and build-box must stay listed after it.
  */
 const MOCK_CONNECTABLE_MACHINE = browserMockFlag("mockConnectableMachine");
+const MOCK_APP_STORE_CARD = browserMockFlag("mockAppStoreCard");
+const MOCK_APP_STORE_OFF = browserMockFlag("mockAppStoreOff");
+const MOCK_APP_STORE_MULTI_TEAM = browserMockFlag("mockAppStoreMultiTeam");
+let mockAppStoreCardResolved = false;
 
 /**
  * `?mockCopilotModels`: a Copilot model list with Copilot's own GPT-5.5,
@@ -4350,6 +4355,70 @@ function browserMockQuestionEvents(sessionId: string): any[] {
   return previewMode ? [...events.slice(0, 2), events[events.length - 1]] : events;
 }
 
+function browserMockAppStoreCardEvents(sessionId: string): any[] {
+  if (!MOCK_APP_STORE_CARD || !sessionId) return [];
+  const at = "2026-12-11T15:00:00.000Z";
+  const events: any[] = [
+    {
+      sessionId,
+      timestamp: at,
+      sequence: 991_001,
+      event: {
+        type: "approval_request",
+        itemId: "mock-asc-connect-card",
+        description: "Connect App Store Connect",
+        turnId: "mock-asc-turn",
+        detail: {
+          request: {
+            requestId: "mock-asc-connect-card",
+            itemId: "mock-asc-connect-card",
+            source: "claude",
+            kind: "structured_question",
+            title: "Connect App Store Connect",
+            description: "To upload this iOS build to TestFlight and check App Store submission status.",
+            blocking: true,
+            allowsFreeform: false,
+            canProceedWithoutAnswer: false,
+            turnId: "mock-asc-turn",
+            providerMetadata: {
+              integrationConnectRequest: {
+                provider: "appstore",
+                reason: "To upload this iOS build to TestFlight and check App Store submission status.",
+              },
+            },
+            questions: [
+              {
+                id: "connect_method",
+                header: "App Store Connect",
+                question: "How do you want to connect App Store Connect?",
+                allowsFreeform: false,
+                options: [
+                  { label: "Use .p8 key", value: "p8_key", description: "Connect an existing App Store Connect team API key." },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    },
+  ];
+  if (mockAppStoreCardResolved) {
+    events.push({
+      sessionId,
+      timestamp: "2026-12-11T15:00:12.000Z",
+      sequence: 991_002,
+      event: {
+        type: "pending_input_resolved",
+        itemId: "mock-asc-connect-card",
+        requestId: "mock-asc-connect-card",
+        resolution: "accepted",
+        answers: { connect_method: ["apple_id"] },
+      },
+    });
+  }
+  return events;
+}
+
 function getMockChatTranscriptEvents(sessionId: string): any[] {
   const events = ADE_DB_CHAT_TRANSCRIPTS[sessionId]?.events;
   const base = Array.isArray(events)
@@ -4358,6 +4427,7 @@ function getMockChatTranscriptEvents(sessionId: string): any[] {
   return [
     ...base,
     ...browserMockQuestionEvents(sessionId),
+    ...browserMockAppStoreCardEvents(sessionId),
     ...browserMockCodexStallEvents(sessionId),
     ...browserMockResetNoticeEvents(sessionId),
     ...browserMockSponsoredTurnEvents(sessionId),
@@ -6847,6 +6917,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       "anthropic/claude-haiku-5-5",
       "openai/gpt-6-sol",
       "openai/gpt-6-luna",
+      "openai/gpt-6.3-astra",
       "openai/gpt-6.2-sol",
       "openai/gpt-6.2-astra",
       "openai/gpt-6.1-sol",
@@ -7020,6 +7091,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       { id: "cursor:dev@example.com", label: "Default", provider: "cursor", email: "dev@example.com", plan: "Cursor Pro", machines: [{ machineKey: "studio", label: "studio-mbp", checkedAt: now }] },
       { id: "copilot:acme-labs", label: "acme-labs", provider: "copilot", plan: "Copilot Pro", machines: [{ machineKey: "studio", label: "studio-mbp", checkedAt: now }] },
       { id: "opencode:dev@example.com", label: "Default", provider: "opencode", email: "dev@example.com", plan: "OpenCode Go", machines: [{ machineKey: "studio", label: "studio-mbp", checkedAt: now }] },
+      { id: "antigravity:local", label: "Default", provider: "antigravity", email: "dev@example.com", plan: "Antigravity Starter Quota", machines: [{ machineKey: "studio", label: "studio-mbp", checkedAt: now }] },
       {
         id: "codex:dev@example.com",
         instanceId: "codex",
@@ -7116,6 +7188,12 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       { provider: "cursor", windowType: "monthly", accountId: "cursor:dev@example.com", percentUsed: 38, resetsAt: browserMockResetAt(17 * 86_400_000), resetsInMs: 17 * 86_400_000 },
       { provider: "copilot", windowType: "monthly", accountId: "copilot:acme-labs", percentUsed: 97, resetsAt: browserMockResetAt(9 * 86_400_000), resetsInMs: 9 * 86_400_000 },
       { provider: "opencode", windowType: "weekly", accountId: "opencode:dev@example.com", percentUsed: 12, resetsAt: browserMockResetAt(4 * 86_400_000), resetsInMs: 4 * 86_400_000 },
+      // Antigravity meters Gemini and Claude/GPT separately: four windows, each
+      // named by its bucket (`UsageWindow.label`), as the real reader returns.
+      { provider: "antigravity", windowType: "weekly", label: "Weekly · Gemini", accountId: "antigravity:local", percentUsed: 91, resetsAt: browserMockResetAt(1 * 86_400_000 + 4 * 3_600_000), resetsInMs: 1 * 86_400_000 + 4 * 3_600_000 },
+      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Gemini", accountId: "antigravity:local", percentUsed: 3, resetsAt: browserMockResetAt(3 * 3_600_000 + 30 * 60_000), resetsInMs: 3 * 3_600_000 + 30 * 60_000 },
+      { provider: "antigravity", windowType: "weekly", label: "Weekly · Claude & GPT", accountId: "antigravity:local", percentUsed: 58, resetsAt: browserMockResetAt(6 * 86_400_000 + 14 * 3_600_000), resetsInMs: 6 * 86_400_000 + 14 * 3_600_000 },
+      { provider: "antigravity", windowType: "five_hour", label: "5-hour · Claude & GPT", accountId: "antigravity:local", percentUsed: 16, resetsAt: browserMockResetAt(2 * 3_600_000 + 36 * 60_000), resetsInMs: 2 * 3_600_000 + 36 * 60_000 },
     ],
     pacing: browserMockPacing(48, 42, 151),
     providerStatus: {
@@ -7136,6 +7214,15 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         accountEmail: "dev@example.com",
         accountPlan: "ChatGPT Pro 20x Subscription",
         accountUrl: usageProviderAccountUrl("codex"),
+      },
+      antigravity: {
+        state: "ok",
+        lastSuccessAt: now,
+        source: "cli",
+        updatedAt: now,
+        accountEmail: "dev@example.com",
+        accountPlan: "Antigravity Starter Quota",
+        accountUrl: usageProviderAccountUrl("antigravity"),
       },
     },
     dailyUsage7d: {
@@ -9464,6 +9551,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             laneId: null,
             sessionTitle: "Project CTO",
             inProject: true,
+            projectName: "ADE",
+            projectKind: "project",
+            role: "scout",
+            helperCalls: 6,
+            helperUsd: 0.41,
             surface: "work",
             identityKey: "cto",
             isSubagent: false,
@@ -9493,7 +9585,13 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             sessionId: "mock-subagent-1",
             laneId: null,
             sessionTitle: "Fix weekly quota brake",
-            inProject: true,
+            inProject: false,
+            projectName: "acme-web",
+            projectKind: "project",
+            role: "subagent",
+            rootSessionId: "mock-acme-root",
+            rootSessionTitle: "Ship the billing page",
+            link: "ade://session/mock-subagent-1",
             surface: "work",
             identityKey: null,
             isSubagent: true,
@@ -9524,6 +9622,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             laneId: null,
             sessionTitle: "PR review watcher",
             inProject: true,
+            projectName: "ADE",
+            projectKind: "project",
+            role: "automation",
             surface: "automation",
             identityKey: null,
             isSubagent: false,
@@ -11359,13 +11460,16 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         };
       },
       approve: resolvedArg(undefined),
-      respondToInput: async () => {
+      respondToInput: async (args?: { requestId?: string }) => {
         const mode = browserMockPendingInputMode();
         if (mode === "slow") {
           await new Promise((resolve) => window.setTimeout(resolve, 4_000));
         } else if (mode === "fail") {
           await new Promise((resolve) => window.setTimeout(resolve, 600));
           throw new Error("Cloud computer failed to wake: connection timed out.");
+        }
+        if (args?.requestId === "mock-asc-connect-card") {
+          mockAppStoreCardResolved = true;
         }
         return undefined;
       },
@@ -12706,6 +12810,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       openExternalPath: async () => {
         throw new Error("External local files are not available in the browser mock.");
       },
+      readHarnessArtifact: async () => {
+        throw new Error("Harness artifact preview is not available in the browser mock.");
+      },
       readFile: async (args: any, _pin?: any) => {
         const workspaceId = String(args?.workspaceId ?? "");
         const relPath = String(args?.path ?? "");
@@ -13044,6 +13151,143 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       listRepoCollaborators: resolved([]),
       onStatusChanged: noop,
     },
+    appStoreConnect: (() => {
+      const off = emptyAppStoreConnectStatus({ canChooseComputers: true });
+      const teamA = {
+        id: "69a6de7f-1234-47e3-e053-5b8c7c11a4d1",
+        teamName: "Acme Studio LLC",
+        keyId: "9A8B7C6D5E",
+        issuerId: "69a6de7f-1234-47e3-e053-5b8c7c11a4d1",
+        keyName: "DAEX",
+        verifiedAt: new Date(Date.now() - 3 * 60_000).toISOString(),
+        isDefault: true,
+      };
+      const teamB = {
+        id: "44b2ae10-9876-41a2-b109-123456789abc",
+        teamName: "Personal Team",
+        keyId: "2F4G6H8J0K",
+        issuerId: "44b2ae10-9876-41a2-b109-123456789abc",
+        keyName: "DAEX",
+        verifiedAt: new Date(Date.now() - 45 * 60_000).toISOString(),
+        isDefault: false,
+      };
+      let current = (MOCK_APP_STORE_OFF || browserMockFlag("mockAppStoreOff"))
+        ? off
+        : emptyAppStoreConnectStatus({
+            ...off,
+            connected: true,
+            keyId: teamA.keyId,
+            issuerId: teamA.issuerId,
+            keyName: teamA.keyName,
+            teamName: teamA.teamName,
+            verifiedAt: teamA.verifiedAt,
+            storage: "account",
+            teams: (MOCK_APP_STORE_MULTI_TEAM || browserMockFlag("mockAppStoreMultiTeam")) ? [teamA, teamB] : [teamA],
+            projectTeams: {},
+            appsCount: 4,
+          });
+      let mockSessionPhase: "needs_2fa" | "needs_team" | "completed" = "needs_2fa";
+      return {
+        getStatus: async () => current,
+        connect: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          current = emptyAppStoreConnectStatus({
+            ...off,
+            connected: true,
+            keyId: teamA.keyId,
+            issuerId: teamA.issuerId,
+            keyName: teamA.keyName,
+            teamName: teamA.teamName,
+            verifiedAt: new Date().toISOString(),
+            storage: "account",
+            teams: [teamA],
+            appsCount: 4,
+          });
+          return current;
+        },
+        verify: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          current = { ...current, verifiedAt: new Date().toISOString() };
+          return current;
+        },
+        disconnect: async () => {
+          current = off;
+          return current;
+        },
+        setWhere: async (where: any) => {
+          current = { ...current, where };
+          return current;
+        },
+        setDefaultTeam: async (teamId: string) => {
+          const teams = (current.teams ?? []).map((t) => ({ ...t, isDefault: t.id === teamId }));
+          const primary = teams.find((t) => t.isDefault) ?? teams[0];
+          if (primary) {
+            current = { ...current, keyId: primary.keyId, issuerId: primary.issuerId, keyName: primary.keyName, teamName: primary.teamName, teams };
+          }
+          return current;
+        },
+        removeTeam: async (teamId: string) => {
+          const teams = (current.teams ?? []).filter((t) => t.id !== teamId);
+          if (teams.length === 0) {
+            current = off;
+          } else {
+            const hasDefault = teams.some((t) => t.isDefault);
+            const normalized = hasDefault ? teams : teams.map((t, i) => ({ ...t, isDefault: i === 0 }));
+            const primary = normalized.find((t) => t.isDefault) ?? normalized[0]!;
+            current = { ...current, keyId: primary.keyId, issuerId: primary.issuerId, keyName: primary.keyName, teamName: primary.teamName, teams: normalized };
+          }
+          return current;
+        },
+        setProjectTeam: async (args: { projectKey: string; teamId: string | null }) => {
+          const nextBindings = { ...(current.projectTeams ?? {}) };
+          if (!args.teamId) delete nextBindings[args.projectKey];
+          else nextBindings[args.projectKey] = args.teamId;
+          current = { ...current, projectTeams: nextBindings };
+          return current;
+        },
+        appleIdStart: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 350));
+          mockSessionPhase = "needs_2fa";
+          return { sessionId: "mock-apple-session", phase: "needs_2fa" as const, method: "auto" as const };
+        },
+        appleIdStatus: async (sessionId: string) => ({
+          sessionId,
+          phase: mockSessionPhase,
+          method: "auto" as const,
+          ...(mockSessionPhase === "completed" ? { status: current } : {}),
+        }),
+        appleIdSubmitCode: async ({ sessionId }: { sessionId: string; code: string }) => {
+          await new Promise((resolve) => setTimeout(resolve, 450));
+          current = emptyAppStoreConnectStatus({
+            ...off,
+            connected: true,
+            keyId: teamA.keyId,
+            issuerId: teamA.issuerId,
+            keyName: teamA.keyName,
+            teamName: teamA.teamName,
+            verifiedAt: new Date().toISOString(),
+            storage: "account",
+            teams: [teamA],
+            appsCount: 4,
+          });
+          mockSessionPhase = "completed";
+          return { sessionId, phase: "completed" as const, method: "auto" as const, status: current };
+        },
+        appleIdSelectTeam: async ({ sessionId }: { sessionId: string; publicProviderId: string }) => ({
+          sessionId,
+          phase: "completed" as const,
+          method: "auto" as const,
+          status: current,
+        }),
+        appleIdConfirmCreate: async ({ sessionId }: { sessionId: string }) => ({
+          sessionId,
+          phase: "completed" as const,
+          method: "auto" as const,
+          status: current,
+        }),
+        appleIdCancel: async () => ({ ok: true as const }),
+      };
+    })(),
     jira: {
       getConnectionStatus: async () => browserMockFlag("mockJiraOff")
         ? { connected: false, siteUrl: null, email: null, account: null, error: null, checkedAt: new Date().toISOString() }

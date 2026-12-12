@@ -432,7 +432,7 @@ function costTier(model: ModelRegistryModel): ModelSheetCostTier | null {
 function measuredVariantFor(variants: readonly ModelRegistryModel[], family: string, effort: string | null): ModelRegistryModel | null {
   if (effort == null) return variants.find((model) => model.slug === family) ?? (variants.length === 1 ? variants[0]! : null);
   if (effort === "none") return variants.find((model) => model.slug.endsWith("-non-reasoning")) ?? null;
-  const wanted = effort === "ultra" || effort === "ultracode" || effort === "thinking" ? "max" : effort;
+  const wanted = effort === "ultra" || effort === "ultracode" || effort === "persistent" || effort === "thinking" ? "max" : effort;
   return variants.find((model) => model.effort === wanted) ?? null;
 }
 

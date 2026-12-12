@@ -29,25 +29,7 @@ struct MobileAccessGateView: View {
       HubCenteredPage(maxWidth: 420) {
         VStack(spacing: 0) {
           Spacer(minLength: 24)
-        VStack(spacing: 0) {
-          // Hero: the real ADE wordmark, big and centered, over a single line of
-          // device-neutral copy. No explanatory paragraphs (M1).
-          Image("BrandMark")
-            .resizable()
-            .renderingMode(.original)
-            .interpolation(.high)
-            .aspectRatio(contentMode: .fit)
-            .frame(maxWidth: 220)
-            .frame(height: 108)
-            .frame(maxWidth: .infinity)
-            .accessibilityLabel(Brand.name)
-            .padding(.bottom, 24)
-
-          Text("Your agents, anywhere.")
-            .font(.title3.weight(.semibold))
-            .foregroundStyle(ADEColor.textSecondary)
-            .multilineTextAlignment(.center)
-        }
+        SignInHero(invited: syncService.pendingInviteCode != nil && !accountSignedIn)
           .padding(.bottom, 40)
         VStack(spacing: 14) {
           Button {
@@ -244,6 +226,42 @@ struct MobileAccessGateView: View {
         onContinue()
       } else {
         accountConnectionError = syncService.lastError ?? "\(Brand.name) could not connect to that computer. Try again."
+      }
+    }
+  }
+}
+
+/// The sign-in hero: the real wordmark, big and centered, over one line of
+/// device-neutral copy, and (an invite link opened before sign-in) that the
+/// invite was caught. The first screen and Settings › Account signed out both
+/// show it, so the two sign-ins are one design. No explanatory paragraphs (M1).
+struct SignInHero: View {
+  var invited: Bool
+  var compact = false
+
+  var body: some View {
+    VStack(spacing: 0) {
+      Image("BrandMark")
+        .resizable()
+        .renderingMode(.original)
+        .interpolation(.high)
+        .aspectRatio(contentMode: .fit)
+        .frame(maxWidth: compact ? 200 : 220)
+        .frame(height: compact ? 96 : 108)
+        .frame(maxWidth: .infinity)
+        .accessibilityLabel(Brand.name)
+        .padding(.bottom, compact ? 20 : 24)
+      Text("Your agents, anywhere.")
+        .font(.title3.weight(.semibold))
+        .foregroundStyle(ADEColor.textSecondary)
+        .multilineTextAlignment(.center)
+      if invited {
+        Label("You were invited. Sign up and your invite is added.", systemImage: "gift.fill")
+          .font(.footnote.weight(.medium))
+          .foregroundStyle(ADEColor.accent)
+          .multilineTextAlignment(.center)
+          .padding(.top, 14)
+          .accessibilityIdentifier("access-gate-invite")
       }
     }
   }

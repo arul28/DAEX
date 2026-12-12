@@ -419,9 +419,13 @@ function askedRow(
     return row([found ? heldSignIn(found, `Copied from ${inSentence(names(found))}`) : unnamed("Copied from your account", null)], null);
   }
   if (state === "os_store") {
+    const here = computerWords(computer);
+    const isThis = computer.kind === "this";
     return row([unnamed(null, provider === "antigravity"
-      ? "Only on this computer. It is copied only when you allow it there."
-      : "Only on this computer: it is in the system keychain.")], null);
+      ? (isThis
+          ? `Only on this computer. Allow ${BRAND.NAME} to copy it below to sync across computers.`
+          : `Only on ${here}. Allow syncing on ${here}, or assign another account to ${here} to replace it.`)
+      : `Only on ${here}.`)], null);
   }
   if (state === "from_saved_key") {
     return row([SAVED_KEY], null);
@@ -504,9 +508,18 @@ function usableVerifiedClaudePasses(account: ProviderLoginStatus | null) {
     !pass.unreadable && pass.state !== "ended" && pass.check === "match" && pass.email?.trim() ? [{ key: pass.key, email: pass.email.trim() }] : []));
 }
 
-export function accountTitle(held: Pick<HeldAccount, "kind" | "name">): string {
+export function accountTitle(held: Pick<HeldAccount, "kind" | "name">, onlyComputer?: SignInComputer | null): string {
   if (held.kind === "github") return held.name ? `GitHub login (${held.name})` : "GitHub login";
-  return held.name ?? "Signed in";
+  if (held.name) return held.name;
+  return onlyComputer ? `Local login on ${computerWords(onlyComputer)}` : "Signed in";
+}
+
+export function isLocalOnlyAccount(account: Pick<ProviderAccount, "kind" | "named" | "keys" | "places">): boolean {
+  return account.kind === "account"
+    && !account.named
+    && account.keys.length === 0
+    && account.places.length > 0
+    && account.places.every((place) => place.own && place.computer.kind !== "cloud");
 }
 
 /** Each account once, with the computers it is on. */
@@ -541,10 +554,23 @@ export function providerAccounts({
   };
   const accounts = new Map<string, ProviderAccount>();
   const add = (held: HeldAccount, place: AccountPlace | null) => {
-    const id = accountId(held.id, held.kind);
+    // Keep unnamed local-only logins (no vault keys, signed in on that computer)
+    // separate per computer so two machines signed in locally to different
+    // accounts are never merged, while preserving Copilot/DAEX Cloud merging.
+    const baseId = accountId(held.id, held.kind);
+    const localOnly = held.kind === "account" && held.own && !held.name && held.keys.length === 0 && place != null && place.computer.kind !== "cloud";
+    const id = localOnly ? `${baseId}|local:${place.computer.id}` : baseId;
     const known = accounts.get(id);
     if (!known) {
-      accounts.set(id, { id, kind: held.kind, title: accountTitle(held), named: held.name != null, group: held.group, keys: [...held.keys], places: place ? [place] : [] });
+      accounts.set(id, {
+        id,
+        kind: held.kind,
+        title: accountTitle(held, localOnly ? place.computer : null),
+        named: held.name != null,
+        group: held.group,
+        keys: [...held.keys],
+        places: place ? [place] : [],
+      });
       return;
     }
     if (!known.named && held.name) Object.assign(known, { kind: held.kind, title: accountTitle(held), named: true });

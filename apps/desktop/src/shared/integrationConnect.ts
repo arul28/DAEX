@@ -1,5 +1,6 @@
 import type { PendingInputRequest } from "./types/chat";
 import { BRAND } from "./brand";
+import { APP_STORE_CONNECT_KEYS_URL } from "./appStoreConnect";
 
 /**
  * The connect card: an agent that needs an integration which is not set up
@@ -20,9 +21,9 @@ import { BRAND } from "./brand";
  * is one record here plus one status/save pair in the host.
  */
 
-export type ConnectProviderId = "github" | "linear" | "jira";
+export type ConnectProviderId = "github" | "linear" | "jira" | "appstore";
 
-export const CONNECT_PROVIDER_IDS: readonly ConnectProviderId[] = ["github", "linear", "jira"];
+export const CONNECT_PROVIDER_IDS: readonly ConnectProviderId[] = ["github", "linear", "jira", "appstore"];
 
 export function isConnectProviderId(value: unknown): value is ConnectProviderId {
   return (CONNECT_PROVIDER_IDS as readonly unknown[]).includes(value);
@@ -34,7 +35,7 @@ export const INTEGRATION_CONNECT_METADATA_KEY = "integrationConnectRequest" as c
 /** Which way of connecting the person used. Always asked, so any client can answer. */
 export const CONNECT_METHOD_QUESTION_ID = "connect_method" as const;
 
-export type ConnectMethodId = "oauth" | "api_key" | "token" | "site_token" | "app";
+export type ConnectMethodId = "oauth" | "api_key" | "token" | "site_token" | "app" | "apple_id" | "p8_key";
 
 export type ConnectFieldKind = "secret" | "text" | "url" | "email";
 
@@ -44,6 +45,16 @@ export type ConnectField = {
   label: string;
   kind: ConnectFieldKind;
   placeholder: string;
+  /**
+   * The value can come from a file: the card offers a picker and takes a
+   * dropped file, and reads it on the person's computer. Pasting still works.
+   */
+  file?: {
+    accept: string;
+    label: string;
+    /** The field an `AuthKey_<KEYID>.p8` name fills while it is empty or still holds an earlier file's ID. */
+    fillsKeyIdField?: string;
+  };
 };
 
 export type ConnectMethod = {
@@ -61,8 +72,10 @@ export type ConnectMethod = {
    *   only when that is this computer.
    * - `device` is a code the person enters on the provider's site; it works
    *   from any computer.
+   * - `apple_id` runs 1-click Apple ID sign-in strictly on this local computer's
+   *   brain, mints a team API key, verifies it, and saves it to the vault.
    */
-  signIn?: "browser" | "device";
+  signIn?: "browser" | "device" | "apple_id";
 };
 
 /** Whether the card runs this method itself and answers with the method alone. */
@@ -80,6 +93,8 @@ export type ConnectProviderSpec = {
   methods: readonly ConnectMethod[];
   /** `settingsRouteFor` id of the integration's own page. */
   settingsSection: string;
+  /** The button's words while the host checks the key. Absent: "Checking…". */
+  checkingLabel?: string;
 };
 
 export const CONNECT_FIELD_IDS = {
@@ -88,6 +103,9 @@ export const CONNECT_FIELD_IDS = {
   jiraSite: "connect_jira_site",
   jiraEmail: "connect_jira_email",
   jiraToken: "connect_jira_token",
+  ascKeyId: "connect_asc_key_id",
+  ascIssuerId: "connect_asc_issuer_id",
+  ascPrivateKey: "connect_asc_private_key",
 } as const;
 
 const PROVIDERS: Record<ConnectProviderId, ConnectProviderSpec> = {
@@ -134,6 +152,40 @@ const PROVIDERS: Record<ConnectProviderId, ConnectProviderSpec> = {
       },
     ],
   },
+  appstore: {
+    id: "appstore",
+    label: "App Store Connect",
+    savedScope: "account",
+    savedWhere: "Saved to your account, for the computers you choose.",
+    settingsSection: "integrations.appstore",
+    checkingLabel: "Verifying with Apple…",
+    methods: [
+      {
+        id: "apple_id",
+        label: "Sign in with Apple ID",
+        hint: "Sign in once on this computer to create your team API key automatically.",
+        fields: [],
+        signIn: "apple_id",
+      },
+      {
+        id: "p8_key",
+        label: "Use .p8 key",
+        hint: "Connect an existing App Store Connect team API key (.p8 file, Key ID, Issuer ID).",
+        fields: [
+          {
+            id: CONNECT_FIELD_IDS.ascPrivateKey,
+            label: "Key file (.p8)",
+            kind: "secret",
+            placeholder: "Drop AuthKey_….p8 or paste text",
+            file: { accept: ".p8", label: "Choose .p8 file", fillsKeyIdField: CONNECT_FIELD_IDS.ascKeyId },
+          },
+          { id: CONNECT_FIELD_IDS.ascKeyId, label: "Key ID", kind: "text", placeholder: "9A8B7C6D5E" },
+          { id: CONNECT_FIELD_IDS.ascIssuerId, label: "Issuer ID", kind: "text", placeholder: "69a6de7f-…-5b8c7c11a4d1" },
+        ],
+        help: { label: "Get a key", url: APP_STORE_CONNECT_KEYS_URL },
+      },
+    ],
+  },
   github: {
     id: "github",
     label: "GitHub",
@@ -170,6 +222,7 @@ export const CONNECT_NEXT_STEP: Record<ConnectProviderId, string> = {
   github: "Use `daex prs` and `daex github` (see the daex-pr-workflows skill).",
   linear: "Use `daex linear` (see the daex-linear skill).",
   jira: "Use `daex jira` (run `daex help jira`).",
+  appstore: "Use `daex asc …` for every App Store Connect step (see the daex-asc skill).",
 };
 
 export function connectProviderSpec(id: ConnectProviderId): ConnectProviderSpec {

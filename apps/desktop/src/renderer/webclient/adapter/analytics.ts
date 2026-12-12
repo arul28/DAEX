@@ -4,7 +4,10 @@ import type {
   ProductAnalyticsStatus,
 } from "../../../shared/types/productAnalytics";
 import type { AdapterInfra } from "./types";
-import { notifyWebClientAnalyticsPreferenceChanged } from "../preConnectAnalytics";
+import {
+  getActiveWebReplaySessionId,
+  notifyWebClientAnalyticsPreferenceChanged,
+} from "../preConnectAnalytics";
 
 export type WebAnalyticsNamespace = {
   capture(input: Omit<ProductAnalyticsCapture, "surface">): Promise<ProductAnalyticsCaptureResult>;
@@ -129,9 +132,10 @@ export function createAnalyticsNamespace(infra: AdapterInfra): WebAnalyticsNames
   return {
     capture: async (input) => {
       if (!enabled) return DISABLED;
+      const replaySessionId = getActiveWebReplaySessionId();
       return await infra.commands.call<ProductAnalyticsCaptureResult>(
         "analytics.capture",
-        { ...input, surface: "web" },
+        { ...input, surface: "web", ...(replaySessionId ? { replaySessionId } : {}) },
         { ...mutation, requireProject: false },
       );
     },

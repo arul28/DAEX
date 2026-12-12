@@ -15,10 +15,12 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
 import { resolveTrustedWindowsTool } from "../../../../../ade-cli/src/lib/trustedWindowsTools";
-import { isPathInside } from "../shared/pathCompare";
+import { isPathInside, pathComparisonKey } from "../shared/pathCompare";
 import { isPathEscapeError, resolvePathWithinRoot } from "../shared/utils";
 import { CloudPhoneError, type CloudPhonePacked as Packed } from "./cloudPhoneDriver";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
+import { CLOUD_PHONE_NODE_LOCKFILES } from "../../../../../account-directory/src/cloud/contract";
+import { ZIP_MODE_DIRECTORY, ZIP_MODE_FILE, ZIP_MODE_SYMLINK, createZipWriter } from "./zipWriter";
 
 const UPLOAD_LIMIT_BYTES = 2 * 1024 ** 3;
 /** NoMac's own list of what never goes up (`simulator-use` sync): build output, dependencies, version control, keys. */
@@ -264,24 +266,101 @@ async function packWithMtree(noun: "project" | "app", folder: string, entries: (
 }
 
 /**
- * The folder inside the upload to build, from the files that go up. The phone
- * looks only at the folder it is given, so with no `path`, ADE finds the
- * project where a Mac's own `ade apple launch` looks (`discoverXcodeProjectPaths`
- * in `iosSimulatorService.ts`): the top, each folder at the top, and `apps/*`.
- * A `.xcodeproj`, `.xcworkspace` or XcodeGen `project.yml` marks a folder; a
- * `Package.swift` at the top leaves the choice to the phone. A named `path`
- * must be something that goes up. Throws a sentence that names `--path`.
+ * Whether `folder` (`""` for the top) holds an Expo app: a `package.json`
+ * that goes up and names `expo` among its dependencies. Its `ios/` is then
+ * generated or completed where it builds (packages installed, `expo
+ * prebuild` when `ios/` has no project, `pod install`), never built alone.
  */
-function cloudPhoneBuildFolder(files: readonly string[], requested: string | undefined, root: string): string | undefined {
+function isExpoApp(root: string, files: ReadonlySet<string>, folder: string): boolean {
+  const manifest = folder ? `${folder}/package.json` : "package.json";
+  if (!files.has(manifest)) return false;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(root, ...manifest.split("/")), "utf8")) as { dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> } | null;
+    return Boolean(parsed?.dependencies?.expo ?? parsed?.devDependencies?.expo);
+  } catch (error) {
+    // Unread, it builds as an Xcode project: the warning says why an Expo app wasn't taken as one.
+    console.warn(`[cloud_phone] ${manifest} couldn't be read as JSON, so it isn't taken as an Expo app: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+}
+
+/**
+ * The Expo app a build folder belongs to: the folder itself, or, for its
+ * `ios/` (or a workspace or project in it), the folder above, since that
+ * `ios/` builds only with the app's packages installed. Null for an Xcode
+ * project of its own.
+ */
+function expoAppOf(root: string, files: ReadonlySet<string>, folder: string): string | null {
+  if (isExpoApp(root, files, folder)) return folder;
+  const parts = folder.split("/");
+  const ios = parts.lastIndexOf("ios");
+  if (ios < 0 || ios < parts.length - 2 || (ios === parts.length - 2 && !/\.(xcodeproj|xcworkspace)$/i.test(parts[parts.length - 1]!))) return null;
+  const app = parts.slice(0, ios).join("/");
+  return isExpoApp(root, files, app) ? app : null;
+}
+
+/**
+ * The folder inside the upload to build, from the files that go up, and
+ * whether it is an Expo app (`isExpoApp`). The phone looks only at the
+ * folder it is given, so with no `path`, ADE finds the project where a Mac's
+ * own `ade apple launch` looks (`discoverXcodeProjectPaths` in
+ * `iosSimulatorService.ts`): the top, each folder at the top, and `apps/*`.
+ * A `.xcodeproj`, `.xcworkspace` or XcodeGen `project.yml` marks a folder; a
+ * `Package.swift` at the top leaves the choice to the phone; an Expo app's
+ * `package.json` marks its folder, in place of its own `ios/`. A named
+ * `path` must be something that goes up; one inside an Expo app's `ios/`
+ * builds that app. Throws a sentence that names `--path`.
+ */
+/**
+ * `folder` as the listed files spell it, where this platform's paths fold
+ * case: its longest part that is a listed folder takes the listed spelling,
+ * the rest (an Expo app's `ios/`, which may not go up) stays as typed. A
+ * folder listed exactly as typed always wins; a part that matches two listed
+ * spellings (`apps/Mobile` and `apps/mobile` on a case-sensitive volume)
+ * keeps the typed one.
+ */
+function listedSpelling(files: readonly string[], folder: string): string {
+  const typed = folder.split("/");
+  for (let depth = typed.length; depth > 0; depth -= 1) {
+    const exact = typed.slice(0, depth).join("/");
+    const key = pathComparisonKey(exact);
+    const spellings = new Set<string>();
+    for (const file of files) {
+      const parts = file.split("/");
+      if (parts.length <= depth) continue;
+      const prefix = parts.slice(0, depth).join("/");
+      if (prefix === exact) return folder;
+      if (pathComparisonKey(prefix) === key) spellings.add(prefix);
+    }
+    if (spellings.size === 1) return [...spellings][0] + (depth < typed.length ? `/${typed.slice(depth).join("/")}` : "");
+    if (spellings.size > 1) return folder;
+  }
+  return folder;
+}
+
+function cloudPhoneBuildFolder(files: readonly string[], requested: string | undefined, root: string): { sub: string | undefined; expo: boolean } {
+  const listed = new Set(files);
+  const chosen = (folder: string): { sub: string | undefined; expo: boolean } => {
+    const app = expoAppOf(root, listed, folder);
+    const sub = app ?? folder;
+    return { sub: sub || undefined, expo: app !== null };
+  };
   if (requested) {
     // `ios/.`, `./ios/` and `ios` are one folder; `..` never gets here (`projectArgs`).
-    const named = path.posix.normalize(requested.replace(/\\/g, "/")).replace(/\/+$/, "");
-    if (!named || named === ".") return undefined;
+    const typed = path.posix.normalize(requested.replace(/\\/g, "/")).replace(/\/+$/, "");
+    if (!typed || typed === ".") return chosen("");
+    // As the listed files spell it (git keeps one spelling, and the build runs on a Mac that is told that one):
+    // where paths fold case (Windows, macOS), `apps/Mobile` is the listed `apps/mobile`.
+    const named = listedSpelling(files, typed);
+    // An Expo app, or its `ios/` (a workspace or project in it): that app, whether or not `ios/` goes up (generated
+    // where it builds, it is kept out of git).
+    const app = expoAppOf(root, listed, named);
+    if (app !== null) return { sub: app || undefined, expo: true };
     // A folder, or a .xcodeproj / .xcworkspace bundle, with files under it: never a file.
     if (!files.some((file) => file.startsWith(`${named}/`))) {
       throw new CloudPhoneError(`${requested} isn't a folder that goes up from ${root}: it isn't there, it's a file, or git doesn't track it. Pass --path <folder>: the folder inside the project with the .xcodeproj or .xcworkspace.`, "bad_request");
     }
-    return named;
+    return { sub: named, expo: false };
   }
   // Each folder's build choices: its workspaces (a workspace carries its project), else its projects, else a project.yml.
   const folders = new Map<string, { workspaces: Set<string>; projects: Set<string>; spec: boolean }>();
@@ -302,21 +381,28 @@ function cloudPhoneBuildFolder(files: readonly string[], requested: string | und
     else if (/\.xcodeproj$/i.test(bundle)) entry.projects.add(bundle);
     else entry.spec = true;
   }
-  const choices: string[] = [];
+  // Expo apps where a project is looked for: each one choice, standing for its own `ios/` too.
+  const expoApps = ["", ...new Set(files.flatMap((file) => {
+    const parts = file.split("/");
+    return parts[parts.length - 1] === "package.json" && (parts.length === 2 || (parts.length === 3 && parts[0] === "apps")) ? [parts.slice(0, -1).join("/")] : [];
+  }))].filter((folder) => isExpoApp(root, listed, folder));
+  const ofExpoApp = (folder: string): boolean => expoApps.some((app) => folder === (app ? `${app}/ios` : "ios"));
+  const choices: string[] = [...expoApps];
   const within = (folder: string, bundle: string): string => (folder ? `${folder}/${bundle}` : bundle);
   for (const [folder, entry] of folders) {
+    if (ofExpoApp(folder) || expoApps.includes(folder)) continue;
     const bundles = entry.workspaces.size ? entry.workspaces : entry.projects;
     if (bundles.size > 1) choices.push(...[...bundles].map((bundle) => within(folder, bundle)));
     else choices.push(folder);
   }
   // A Swift package at the top is a choice of its own when the top has no project.
-  if (packageAtTop && !folders.has("")) choices.push("");
-  if (choices.length === 1) return choices[0] || undefined;
+  if (packageAtTop && !folders.has("") && !expoApps.includes("")) choices.push("");
+  if (choices.length === 1) return { sub: choices[0] || undefined, expo: expoApps.includes(choices[0]!) };
   if (choices.length > 1) {
     const shown = choices.sort().map((choice) => choice || ".");
     throw new CloudPhoneError(`This project has ${shown.length} things to build (${shown.slice(0, 8).join(", ")}${shown.length > 8 ? ", …" : ""}). Pass --path to pick one, e.g. --path ${shown.find((choice) => choice !== ".") ?? shown[0]}.`, "bad_request");
   }
-  throw new CloudPhoneError(`No Xcode project, workspace or XcodeGen project.yml in ${root}, its folders, or apps/*. Pass --path <folder>: the folder inside the project with the .xcodeproj or .xcworkspace.`, "no_project");
+  throw new CloudPhoneError(`No Xcode project, workspace, XcodeGen project.yml or Expo app in ${root}, its folders, or apps/*. Pass --path <folder>: the folder inside the project with the .xcodeproj or .xcworkspace, or the Expo app's.`, "no_project");
 }
 
 /** The cache name of one project build (its workspace folder and the folder inside it), as the provider's build keeps it. */
@@ -389,21 +475,259 @@ async function packProjectFiles(root: string, project: ProjectFiles): Promise<Pa
   }
 }
 
-/** A `.tar.gz` of those files, made with the system's tar (Windows 10+, macOS and Linux all ship one that reads `--null -T -`). */
-export async function packProject(root: string, requested?: string): Promise<Packed & { count: number; sub: string | undefined; metal: boolean; lockfiles: string[]; fingerprint: string }> {
+export type PackedProject = Packed & { count: number; sub: string | undefined; expo: boolean; metal: boolean; lockfiles: string[]; fingerprint: string };
+
+/**
+ * The project's files and the folder that builds (`sub`, and whether it is an
+ * Expo app), read before anything is packed: a project that can't build
+ * spends no upload and starts no phone. `pack` makes its `.tar.gz`.
+ */
+export async function planProject(root: string, requested?: string): Promise<{ sub: string | undefined; expo: boolean; pack: () => Promise<PackedProject> }> {
   const project = await projectFiles(root);
-  const { files, stats } = project;
+  const { files } = project;
   if (!files.length) throw new CloudPhoneError("The project has no files to send.", "pack_failed");
-  // Before packing: a project that can't build spends no upload and starts no phone.
-  const sub = cloudPhoneBuildFolder(files, requested, root);
+  const { sub, expo } = cloudPhoneBuildFolder(files, requested, root);
+  return { sub, expo, pack: () => packPlanned(root, project, sub, expo) };
+}
+
+export type NomacManifestEntry = {
+  path: string;
+  size: number;
+  mtime_ms: number;
+  sha256: string;
+  kind: "file" | "executable" | "symlink";
+};
+
+export type NomacProjectSyncPlan = {
+  projectId: string;
+  entries: NomacManifestEntry[];
+  packSubset: (paths: readonly string[]) => Promise<Packed>;
+};
+
+const manifestHashCache = new Map<string, { scannedMs: number; files: Map<string, { size: number; mtimeMs: number; ctimeMs: number; ino: number; lf: boolean; sha256: string; normalizedSize: number }> }>();
+const MANIFEST_CACHE_MAX_PROJECTS = 16;
+const HASH_CONCURRENCY = 8;
+const RACY_MTIME_MS = 2_000;
+
+function normalizeRemoteUrl(remote: string): string {
+  const scp = /^[\w.-]+@([^:/]+):(.+)$/.exec(remote);
+  const candidate = scp ? `ssh://${scp[1]}/${scp[2]}` : remote;
+  try {
+    const parsed = new URL(candidate);
+    return `${parsed.hostname.toLowerCase()}/${parsed.pathname.replace(/^\/+|\/+$/g, "").replace(/\.git$/, "")}`;
+  } catch {
+    return remote.replace(/^[^@]+@/, "").replace(/\.git$/, "");
+  }
+}
+
+async function hashProjectFile(full: string, lf: boolean): Promise<{ sha256: string; size: number }> {
+  const hash = createHash("sha256");
+  let size = 0;
+  if (!lf) {
+    for await (const chunk of fs.createReadStream(full)) {
+      const buf = chunk as Buffer;
+      hash.update(buf);
+      size += buf.length;
+    }
+    return { sha256: hash.digest("hex"), size };
+  }
+  let carry = false;
+  for await (const chunk of fs.createReadStream(full)) {
+    let bytes: Buffer = carry ? Buffer.concat([Buffer.from([13]), chunk as Buffer]) : (chunk as Buffer);
+    carry = bytes.length > 0 && bytes[bytes.length - 1] === 13;
+    if (carry) bytes = bytes.subarray(0, -1);
+    const out = Buffer.from(bytes.toString("latin1").replace(/\r\n/g, "\n"), "latin1");
+    hash.update(out);
+    size += out.length;
+  }
+  if (carry) {
+    hash.update(Buffer.from([13]));
+    size += 1;
+  }
+  return { sha256: hash.digest("hex"), size };
+}
+
+/**
+ * Computes NoMac's incremental sync manifest (`op: "manifest"`) and a subset
+ * packer (`packSubset`) for only the missing paths. Reuses Windows-safe
+ * `projectFiles` + `packProjectFiles` (LF normalization, git executable bits,
+ * symlinks, mtree on Windows) and an in-memory mtime/size/inode hash cache so
+ * repeat syncs hash only changed files.
+ */
+export async function prepareNomacDeltaSync(root: string): Promise<NomacProjectSyncPlan> {
+  const realRoot = fs.realpathSync(root);
+  const project = await projectFiles(root);
+  if (!project.files.length) throw new CloudPhoneError("The project has no files to send.", "pack_failed");
+  const sortedFiles = [...project.files].sort();
+
+  // Derive stable project ID matching NoMac's CLI (`prj_<sha256(remote#rel)>` or path).
+  let idKey = realRoot;
+  try {
+    const [remoteRes, topRes] = await Promise.all([
+      run("git", ["config", "--get", "remote.origin.url"], { cwd: root }),
+      run("git", ["rev-parse", "--show-toplevel"], { cwd: root }),
+    ]);
+    const remote = remoteRes.code === 0 ? remoteRes.stdout.toString("utf8").trim() : "";
+    const top = topRes.code === 0 ? topRes.stdout.toString("utf8").trim() : "";
+    if (remote && top) {
+      const rel = path.relative(fs.realpathSync(top), realRoot).split(path.sep).join("/");
+      idKey = `${normalizeRemoteUrl(remote)}#${rel}`;
+    }
+  } catch {
+    // Non-git or no origin remote: use realRoot.
+  }
+  const projectId = `prj_${createHash("sha256").update(idKey).digest("hex").slice(0, 32)}`;
+
+  const cacheKey = pathComparisonKey(realRoot);
+  const prevCache = manifestHashCache.get(cacheKey);
+  const scannedMs = Date.now();
+  const nextCache = new Map<string, { size: number; mtimeMs: number; ctimeMs: number; ino: number; lf: boolean; sha256: string; normalizedSize: number }>();
+  const entries = new Array<NomacManifestEntry>(sortedFiles.length);
+
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < sortedFiles.length) {
+      const index = cursor++;
+      const rel = sortedFiles[index]!;
+      const full = path.join(root, ...rel.split("/"));
+      const st = await fs.promises.lstat(full);
+      const isLink = st.isSymbolicLink() || (process.platform === "win32" && project.modes.get(rel) === "120000");
+      if (isLink) {
+        const target = st.isSymbolicLink()
+          ? (await fs.promises.readlink(full)).replace(/\\/g, "/")
+          : (await fs.promises.readFile(full, "utf8")).replace(/\\/g, "/");
+        entries[index] = {
+          path: rel,
+          size: Buffer.byteLength(target, "utf8"),
+          mtime_ms: Math.floor(st.mtimeMs),
+          sha256: createHash("sha256").update(target, "utf8").digest("hex"),
+          kind: "symlink",
+        };
+        continue;
+      }
+      const needsLf = project.lf.has(rel);
+      const cached = prevCache?.files.get(rel);
+      const cacheHit = Boolean(
+        cached
+        && cached.size === st.size
+        && cached.mtimeMs === st.mtimeMs
+        && cached.ctimeMs === st.ctimeMs
+        && cached.ino === st.ino
+        && cached.lf === needsLf
+        && prevCache
+        && st.mtimeMs < prevCache.scannedMs - RACY_MTIME_MS,
+      );
+      const hashed = cacheHit
+        ? { sha256: cached!.sha256, size: cached!.normalizedSize }
+        : await hashProjectFile(full, needsLf);
+      nextCache.set(rel, {
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        ctimeMs: st.ctimeMs,
+        ino: st.ino,
+        lf: needsLf,
+        sha256: hashed.sha256,
+        normalizedSize: hashed.size,
+      });
+      const executable = process.platform === "win32"
+        ? project.modes.get(rel) === "100755"
+        : Boolean(st.mode & 0o111);
+      entries[index] = {
+        path: rel,
+        size: hashed.size,
+        mtime_ms: Math.floor(st.mtimeMs),
+        sha256: hashed.sha256,
+        kind: executable ? "executable" : "file",
+      };
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(HASH_CONCURRENCY, sortedFiles.length) }, worker));
+  manifestHashCache.delete(cacheKey);
+  manifestHashCache.set(cacheKey, { scannedMs, files: nextCache });
+  while (manifestHashCache.size > MANIFEST_CACHE_MAX_PROJECTS) {
+    const oldest = manifestHashCache.keys().next().value;
+    if (oldest === undefined) break;
+    manifestHashCache.delete(oldest);
+  }
+
+  return {
+    projectId,
+    entries,
+    packSubset: async (paths: readonly string[]): Promise<Packed> => {
+      const wanted = new Set(paths);
+      const filtered: ProjectFiles = {
+        files: project.files.filter((file) => wanted.has(file)),
+        stats: project.stats,
+        lf: new Set([...project.lf].filter((file) => wanted.has(file))),
+        modes: project.modes,
+      };
+      return packProjectFiles(root, filtered);
+    },
+  };
+}
+
+/**
+ * When `root` is a clean git checkout at a commit already pushed to `origin`
+ * on GitHub/GitLab/Bitbucket (no dirty files, no untracked files, top-level
+ * repo), returns `{ url, ref }` for NoMac's zero-upload `/sync/git` fast path.
+ * Returns null otherwise (caller falls back to incremental delta sync).
+ */
+export async function detectCleanGitRemote(root: string): Promise<{ url: string; ref: string } | null> {
+  try {
+    const [topRes, statusRes, headRes, remoteRes] = await Promise.all([
+      run("git", ["rev-parse", "--show-toplevel"], { cwd: root }),
+      run("git", ["status", "--porcelain"], { cwd: root }),
+      run("git", ["rev-parse", "HEAD"], { cwd: root }),
+      run("git", ["config", "--get", "remote.origin.url"], { cwd: root }),
+    ]);
+    if (topRes.code !== 0 || statusRes.code !== 0 || headRes.code !== 0 || remoteRes.code !== 0) return null;
+    if (pathComparisonKey(fs.realpathSync(topRes.stdout.toString("utf8").trim())) !== pathComparisonKey(fs.realpathSync(root))) return null;
+    if (statusRes.stdout.toString("utf8").trim().length > 0) return null;
+    const sha = headRes.stdout.toString("utf8").trim();
+    if (!/^[0-9a-f]{40}$/i.test(sha)) return null;
+    const rawRemote = remoteRes.stdout.toString("utf8").trim();
+    const scp = /^(?:git@)?(github\.com|gitlab\.com|bitbucket\.org):(.+?)(?:\.git)?$/i.exec(rawRemote);
+    let httpsUrl: string | null = null;
+    if (scp) {
+      httpsUrl = `https://${scp[1]!.toLowerCase()}/${scp[2]!.replace(/^\/+/, "")}`;
+    } else {
+      const parsed = URL.parse(rawRemote);
+      if (parsed && (parsed.protocol === "https:" || parsed.protocol === "ssh:") && /^(github\.com|gitlab\.com|bitbucket\.org)$/i.test(parsed.hostname)) {
+        httpsUrl = `https://${parsed.hostname.toLowerCase()}${parsed.pathname.replace(/\.git$/, "")}`;
+      }
+    }
+    if (!httpsUrl) return null;
+    // Verify HEAD is actually reachable on an origin remote-tracking branch (pushed).
+    const contains = await run("git", ["branch", "-r", "--contains", sha, "origin/*"], { cwd: root });
+    if (contains.code !== 0 || !contains.stdout.toString("utf8").trim()) return null;
+    return { url: httpsUrl, ref: sha };
+  } catch {
+    return null;
+  }
+}
+
+/** A `.tar.gz` of the project's files, made with the system's tar (Windows 10+, macOS and Linux all ship one that reads `--null -T -`). */
+export async function packProject(root: string, requested?: string): Promise<PackedProject> {
+  return (await planProject(root, requested)).pack();
+}
+
+async function packPlanned(root: string, project: ProjectFiles, sub: string | undefined, expo: boolean): Promise<PackedProject> {
+  const { files, stats } = project;
   const fingerprint = sourceFingerprint(files, stats);
   const packed = await packProjectFiles(root, project);
   // The project's own shaders (a Swift package's show only when it builds: `metalProjects` keeps those).
   const inside = sub ? `${sub.replace(/\\/g, "/").replace(/\/+$/, "").replace(/\/[^/]+\.(xcodeproj|xcworkspace)$/i, "")}/` : "";
   const metal = files.some((file) => file.startsWith(inside) && /\.metal$/i.test(file));
-  // Its dependency lockfiles: the build's dependency caches are saved again only when one changes.
-  const lockfiles = files.filter((file) => file.startsWith(inside) && (/(^|\/)Package\.resolved$/.test(file) || file === `${inside}Podfile.lock`)).slice(0, 20);
-  return { ...packed, count: files.length, sub, metal, lockfiles, fingerprint };
+  // Its dependency lockfiles: the build's dependency caches are saved again only when one changes. An Expo app's
+  // first: its packages' (in its folder and each folder above, as a workspace's app installs: the build takes the
+  // nearest) and its `ios/Podfile.lock`.
+  const listed = new Set(files);
+  const above = inside.split("/").filter(Boolean).map((_, index, parts) => parts.slice(0, parts.length - index).join("/") + "/");
+  const expoLocks = expo
+    ? [...[...above, ""].flatMap((dir) => CLOUD_PHONE_NODE_LOCKFILES.map((file) => `${dir}${file}`)), `${inside}ios/Podfile.lock`].filter((file) => listed.has(file))
+    : [];
+  const lockfiles = [...new Set([...expoLocks, ...files.filter((file) => file.startsWith(inside) && (/(^|\/)Package\.resolved$/.test(file) || file === `${inside}Podfile.lock`))])].slice(0, 20);
+  return { ...packed, count: files.length, sub, expo, metal, lockfiles, fingerprint };
 }
 
 /** Sent for a `.ipa` or a device build: the cloud iPhone runs Simulator builds. */
@@ -511,6 +835,36 @@ async function runsAsProgram(file: string): Promise<boolean> {
 }
 
 /**
+ * What a `.app` is, by its contents alone: sha-256 over each entry's path in
+ * the bundle, kind, and bytes (a file's) or target (a symlink's), in path
+ * order. The same app (Expo Go of one SDK, say) has one digest on every
+ * machine and after any copy, so a registered build of it is found again
+ * (`buildApp`); a change to any file is a new app. Modes are left out: a
+ * Windows copy loses them, and what runs is decided by the bytes.
+ */
+export async function appDigest(appPath: string): Promise<string> {
+  const hash = createHash("sha256");
+  const walk = async (folder: string): Promise<void> => {
+    const items = (await fs.promises.readdir(path.join(appPath, folder), { withFileTypes: true }))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const item of items) {
+      const name = folder ? `${folder}/${item.name}` : item.name;
+      const full = path.join(appPath, ...name.split("/"));
+      if (item.isSymbolicLink()) hash.update(`l\0${name}\0${(await fs.promises.readlink(full)).replace(/\\/g, "/")}\0`);
+      else if (item.isDirectory()) {
+        hash.update(`d\0${name}\0`);
+        await walk(name);
+      } else if (item.isFile()) {
+        hash.update(`f\0${name}\0${(await fs.promises.stat(full)).size}\0`);
+        for await (const chunk of fs.createReadStream(full)) hash.update(chunk as Buffer);
+      }
+    }
+  };
+  await walk("");
+  return hash.digest("hex");
+}
+
+/**
  * A `.tar.gz` of one `.app` folder, whole: a bundle's own folders and files
  * are part of it. On Windows from an mtree list (`packWithMtree`): a bundle
  * unpacked there lost its executables' mode, so each Mach-O binary and script
@@ -534,6 +888,56 @@ export async function packApp(appPath: string): Promise<Packed> {
     await walk(path.basename(appPath));
     return entries;
   });
+}
+
+/** A file up to this size is compressed in memory on the thread pool; a larger one streams through deflate. */
+const ZIP_IN_MEMORY_BYTES = 4 * 1024 ** 2;
+
+/**
+ * A `.zip` of one Simulator `.app` the way Revyl's own CLI makes one
+ * (`ZipAppBundle` in RevylAI/revyl-cli `internal/build/artifact.go`), for
+ * registering it as a build (`build.app_upload`; Revyl takes only a `.zip`
+ * there): every entry under `<Name>.app/` at the top (never `Payload/`, which
+ * is a device `.ipa`), the bundle's folder itself left out, its subfolders
+ * and files in path order, deflated, each with its Unix mode, and each
+ * symlink as one (a framework's `Versions/Current`), its target as its bytes
+ * (`zipWriter.ts`). On Windows, where an unpacked bundle lost its modes, each
+ * Mach-O binary and script goes in executable (`runsAsProgram`). Streamed to
+ * disk, never held whole in memory. Over 2 GB or zip's plain limits it
+ * throws, and the app goes through a runner instead.
+ */
+export async function packAppZip(appPath: string): Promise<Packed> {
+  const parent = path.dirname(appPath);
+  const out = path.join(os.tmpdir(), `ade-cloud-phone-app-${randomUUID()}.zip`);
+  const zip = await createZipWriter(out, { maxBytes: UPLOAD_LIMIT_BYTES, tooLarge: () => new CloudPhoneError("The app is too large to send as one archive (2 GB or 65,535 files at most).", "pack_too_large") });
+  const walk = async (folder: string): Promise<void> => {
+    const items = (await fs.promises.readdir(path.join(parent, ...folder.split("/")), { withFileTypes: true }))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const item of items) {
+      const name = `${folder}/${item.name}`;
+      const full = path.join(parent, ...name.split("/"));
+      const stat = await fs.promises.lstat(full);
+      if (item.isSymbolicLink()) {
+        await zip.addKnown(name, ZIP_MODE_SYMLINK | 0o777, stat.mtime, Buffer.from((await fs.promises.readlink(full)).replace(/\\/g, "/"), "utf8"), false);
+      } else if (item.isDirectory()) {
+        await zip.addKnown(`${name}/`, ZIP_MODE_DIRECTORY | 0o755, stat.mtime, Buffer.alloc(0), false);
+        await walk(name);
+      } else if (item.isFile()) {
+        // Windows keeps no Unix mode: an executable is told by its bytes.
+        const permissions = process.platform === "win32" ? ((await runsAsProgram(full)) ? 0o755 : 0o644) : stat.mode & 0o777;
+        if (stat.size <= ZIP_IN_MEMORY_BYTES) await zip.addKnown(name, ZIP_MODE_FILE | permissions, stat.mtime, await fs.promises.readFile(full), true);
+        else await zip.addStreamed(name, ZIP_MODE_FILE | permissions, stat.mtime, full);
+      }
+    }
+  };
+  try {
+    await walk(path.basename(appPath));
+    return { file: out, ...(await zip.finish()) };
+  } catch (error) {
+    await zip.abort();
+    fs.rmSync(out, { force: true });
+    throw error;
+  }
 }
 
 /** Create or truncate, never through a symlink (no `O_NOFOLLOW` on Windows, where `/tmp` isn't allowed). */

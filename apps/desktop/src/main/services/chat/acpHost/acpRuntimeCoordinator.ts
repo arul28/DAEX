@@ -78,6 +78,12 @@ export type AcpRuntimeState<TSteer = unknown> = {
   slashCommands: AcpSlashCommand[];
   /** Config options the agent last reported, folded into the session snapshot. */
   configOptions: AcpSessionConfigOption[];
+  /**
+   * Each model's effort levels, from the entry call's own model catalog (see
+   * `AcpDialect.modelEfforts`). The catalog recorder uses it so every model
+   * gets its own effort picker, not only the one the session currently runs.
+   */
+  modelEfforts?: ReadonlyMap<string, string[]>;
   currentModeId: string | null;
   /** Permission request ids ADE raised as cards for the running turn. */
   openPermissionIds: Set<string>;
@@ -642,6 +648,7 @@ export async function createAcpRuntime<TSteer>(
     slashCommands: [],
     configOptions: session.initialConfigOptions,
     currentModeId: session.initialModeId,
+    ...(session.modelEfforts?.size ? { modelEfforts: session.modelEfforts } : {}),
     openPermissionIds: new Set<string>(),
   };
   const adopted = args.callbacks.onRuntimeCreated(runtime) !== false;

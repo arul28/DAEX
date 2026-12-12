@@ -28,6 +28,7 @@ import { useUsageMachineName } from "./usageMachineNames";
 import { humanizeProvider } from "./usageProviderNames";
 import { resetGroupsOf } from "./UsageResetCredits";
 import { formatCountdown, formatUpdatedAge, paceVisual } from "./usageWindowFormat";
+import { UsageWindowMarks, usageWindowFamily, usageWindowFamilyName, usageWindowShortKind } from "./usageWindowMarks";
 
 export function openProviderSettings(provider: UsageProvider, onNavigate?: () => void): void {
   onNavigate?.();
@@ -194,7 +195,7 @@ export function ProviderBentoTile({
     [provider, windows, accounts, nowMs],
   );
 
-  const { primary, secondary } = selectPrimaryAndSecondaryCards(cards);
+  const { primary } = selectPrimaryAndSecondaryCards(cards);
   const left = primary ? Math.round(primary.percentLeft) : null;
   const level = primary ? usageLeftLevel(primary.percentLeft) : undefined;
   const soonestResetMs = primary
@@ -203,6 +204,35 @@ export function ProviderBentoTile({
         Number.POSITIVE_INFINITY,
       )
     : Number.POSITIVE_INFINITY;
+
+  /**
+   * The windows the hero does not show, at a glance: the 5-hour of the hero's
+   * own family (the hourly the user asked to see without opening the tile),
+   * then another family's weekly (Antigravity's Claude & GPT beside Gemini),
+   * then a monthly. Two fit on a half-width tile; a third would wrap.
+   */
+  const secondaryWindows = useMemo(() => {
+    if (!primary) return [];
+    const others = cards.filter((card) => card !== primary);
+    const familyOf = (card: (typeof cards)[number]) => usageWindowFamily({ label: card.label });
+    const primaryFamily = familyOf(primary);
+    const tightest = (pick: (card: (typeof cards)[number]) => boolean) =>
+      others.filter(pick).sort((a, b) => a.percentLeft - b.percentLeft)[0];
+    // Select by the stored window type, not the display label: a short window
+    // with its own duration reads "1-hour" or "1.5-hour", not "5-hour".
+    const typeOf = (card: (typeof cards)[number]) => card.segments[0]?.window.windowType;
+    const isShort = (card: (typeof cards)[number]) => typeOf(card) === "five_hour";
+    const isWeekly = (card: (typeof cards)[number]) => typeOf(card) === "weekly";
+    const isMonthly = (card: (typeof cards)[number]) => typeOf(card) === "monthly";
+    const sameFamilyShort = primaryFamily ? tightest((card) => isShort(card) && familyOf(card) === primaryFamily) : undefined;
+    const short = sameFamilyShort ?? tightest(isShort);
+    const otherFamilyWeekly = primaryFamily
+      ? tightest((card) => isWeekly(card) && familyOf(card) !== primaryFamily)
+      : undefined;
+    const weekly = otherFamilyWeekly ?? tightest(isWeekly);
+    const monthly = tightest(isMonthly);
+    return [short, weekly, monthly].filter((card): card is (typeof cards)[number] => Boolean(card)).slice(0, 2);
+  }, [cards, primary]);
 
   const { totalResets, readyResets, hotPaceLabel, remoteMachineLabel } = useMemo(
     () => summarizeRows(rows, machineName),
@@ -216,9 +246,6 @@ export function ProviderBentoTile({
     footerBits.push(remoteMachineLabel);
   } else if (totalResets > 0 && readyResets === 0) {
     footerBits.push(`${totalResets} ${totalResets === 1 ? "reset" : "resets"}`);
-  }
-  if (secondary && (!hotPaceLabel || wide)) {
-    footerBits.unshift(`${secondary.label} ${Math.round(secondary.percentLeft)}%`);
   }
 
   const handleOpenSettings = useCallback(
@@ -287,7 +314,16 @@ export function ProviderBentoTile({
         onClick={onToggle}
         aria-expanded={expanded}
         aria-controls={expanded ? trayId : undefined}
-        aria-label={`${expanded ? "Collapse" : "Expand"} ${providerLabel} details${left != null ? ` · ${left}% left` : ""}`}
+        aria-label={`${expanded ? "Collapse" : "Expand"} ${providerLabel} details${left != null ? ` · ${left}% left` : ""}${
+          secondaryWindows.length > 0
+            ? ` · ${secondaryWindows
+              .map((card) => {
+                const family = usageWindowFamilyName({ label: card.label });
+                return `${usageWindowShortKind({ label: card.label })}${family ? ` ${family}` : ""} ${Math.round(card.percentLeft)}%`;
+              })
+              .join(" · ")}`
+            : ""
+        }`}
       >
         <div className="usage-bento-hero">
           <div className="usage-bento-stat">
@@ -308,6 +344,39 @@ export function ProviderBentoTile({
           </div>
           <TileHeadroomRing percentLeft={primary?.percentLeft ?? null} brandColor={brandColor} />
         </div>
+
+        {!wide || secondaryWindows.length > 0 ? (
+          <div className="usage-bento-windows">
+            {secondaryWindows.length > 0 ? (
+              secondaryWindows.map((card) => {
+                const kindLabel = usageWindowShortKind({ label: card.label });
+                const familyName = usageWindowFamilyName({ label: card.label });
+                const pct = Math.round(card.percentLeft);
+                return (
+                  <span
+                    key={card.key}
+                    className="usage-bento-window"
+                    data-level={usageLeftLevel(card.percentLeft) ?? undefined}
+                    title={`${kindLabel}${familyName ? ` · ${familyName}` : ""} · ${pct}% left`}
+                  >
+                    <UsageWindowMarks window={{ label: card.label }} size={11} />
+                    <span className="usage-bento-window-kind">{kindLabel}</span>
+                    <b>{pct}%</b>
+                  </span>
+                );
+              })
+            ) : left != null ? (
+              // Only claim a single window when it is really the only one:
+              // `cards` also holds windows the strip does not pick (another
+              // app's weekly, cowork), and the tray still lists those.
+              <span className="usage-bento-windows-quiet">
+                {cards.length === 1
+                  ? "Single window"
+                  : `${cards.length - 1} more ${cards.length === 2 ? "window" : "windows"}`}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="usage-bento-foot">
           <span className="usage-bento-meta">

@@ -947,7 +947,7 @@ export function WebClientRoot({
         setPhase({
           kind: "signed-out",
           SignIn: function SignIn() {
-            return <WebSignInScreen linkWaiting={linkWaiting} clerk={clerk} />;
+            return <WebSignInScreen linkWaiting={linkWaiting} clerk={clerk} invite />;
           },
         });
         return;
@@ -1013,7 +1013,9 @@ export function WebClientRoot({
         const settingsVisit = !restoredTarget && path === "/settings";
         // So are Scouts: the list and a resting cloud scout read from the account.
         const scoutsVisit = !restoredTarget && (path === "/bots" || path.startsWith("/bots/"));
-        const machineFreeTarget = restoredTarget?.kind === "lane-share" || restoredTarget?.kind === "bot"
+        const machineFreeTarget = restoredTarget?.kind === "lane-share"
+          || restoredTarget?.kind === "lane-share-link"
+          || restoredTarget?.kind === "bot"
           || restoredTarget?.kind === "settings"
           || (!restoredTarget && path === "/shared") || settingsVisit || scoutsVisit;
         initialPath = restored || machineFreeTarget

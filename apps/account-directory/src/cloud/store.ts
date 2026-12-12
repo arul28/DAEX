@@ -447,6 +447,11 @@ const REQUESTS_PER_MINUTE = {
   free_models: 50,
   /** Every account's ADE Free Models calls together (counted under `*`): under the partner's limit for DAEX. */
   free_models_all: 550,
+  /**
+   * The server's own card requests for DAEX Free Models calls Gravity refused as uncovered
+   * (`askFreeModelCoverage`), per account: one renews a chat's cover, so this only stops a loop.
+   */
+  free_models_cover: 6,
   /** A slowed account's ADE Free Models calls (`freeModelsMeter.ts`): no cards asked for in too long. */
   free_models_slowed: 2,
   /** ADE Free Models' answer and "this chat is open" notes: a few per open chat and minute. */
@@ -1841,6 +1846,10 @@ const TESTER_LISTS: readonly TesterList[] = [PHONE_TESTERS, MAC_TESTERS];
  * `provider` is the tester's own pick (`phones.ts`): never set here.
  */
 export function testerAddStatement(db: D1Database, list: TesterList, userId: string, email: string | null, now: number, { whilePending = false }: { whilePending?: boolean } = {}): D1PreparedStatement {
+  if (whilePending && list.table === "cloud_phone_beta") {
+    return db.prepare(`insert into cloud_phone_beta (user_id, email, added_at, max_phones) select ?, ?, ?, max_phones from cloud_phone_beta_pending where email = ? on conflict(user_id) do update set email = coalesce(excluded.email, cloud_phone_beta.email), max_phones = max(cloud_phone_beta.max_phones, excluded.max_phones)`)
+      .bind(userId, email, now, email);
+  }
   const upsert = `on conflict(user_id) do update set email = coalesce(excluded.email, ${list.table}.email)`;
   return whilePending
     ? db.prepare(`insert into ${list.table} (user_id, email, added_at) select ?, ?, ? from ${list.pendingTable} where email = ? ${upsert}`)

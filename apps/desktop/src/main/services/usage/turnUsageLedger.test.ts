@@ -19,6 +19,9 @@ import {
   type TurnUsageObservation,
   type TurnUsageSessionFacts,
 } from "./turnUsageLedger";
+import { createTurnUsageSessionDirectory } from "./turnUsageSessionDirectory";
+import { estimateQuotaBurnRates, quotaSampleKey } from "./quotaBurnRate";
+import { loadNodeSqlite } from "../projects/readOnlySqlite";
 import {
   ONE_HOUR_CACHE_WRITE_MULTIPLIER,
   resetDynamicTokenPricingForTest,
@@ -687,6 +690,50 @@ describe("quota samples", () => {
     ]);
   });
 
+  it("keeps two buckets of one window type apart in history", () => {
+    // Antigravity meters Gemini and Claude/GPT as two independent weeklies.
+    // Sharing one history made their different fills look like one window.
+    const samples = quotaSamplesFromSnapshot({
+      windows: [
+        usageWindow({ provider: "antigravity", windowType: "weekly", label: "Weekly · Gemini", percentUsed: 90, resetsAt: RESET_A }),
+        usageWindow({ provider: "antigravity", windowType: "weekly", label: "Weekly · Claude & GPT", percentUsed: 0, resetsAt: RESET_B }),
+      ],
+    }, T0);
+    expect(samples.map((sample) => sample.bucket)).toEqual(["Weekly · Gemini", "Weekly · Claude & GPT"]);
+    expect(quotaSampleKey(samples[0]!)).not.toBe(quotaSampleKey(samples[1]!));
+  });
+
+  it("attributes a split bucket only its own model family's turns", () => {
+    // Gemini and Claude/GPT move independently; counting every Antigravity
+    // turn in both histories would double the dollars-per-percent of each.
+    const at = (seconds: number) => new Date(T0 + seconds * 1000).toISOString();
+    const sample = (bucket: string, percentUsed: number, seconds: number): AdeQuotaSample => ({
+      v: 1,
+      at: at(seconds),
+      provider: "antigravity",
+      accountId: "antigravity:local",
+      windowType: "weekly",
+      bucket,
+      percentUsed,
+      resetsAt: "2026-10-01T00:00:00.000Z",
+    });
+    const samples = [
+      sample("Weekly · Gemini", 0, 0),
+      sample("Weekly · Gemini", 10, 60),
+      sample("Weekly · Claude & GPT", 0, 0),
+      sample("Weekly · Claude & GPT", 10, 60),
+    ];
+    const turns = [
+      row({ at: at(30), provider: "antigravity", accountKey: "antigravity:local", servedModel: "antigravity/gemini-4-neon", apiEquivalentUsd: 1 }),
+      row({ at: at(40), provider: "antigravity", accountKey: "antigravity:local", servedModel: "antigravity/claude-opus-5-5", apiEquivalentUsd: 9 }),
+    ];
+
+    const rates = estimateQuotaBurnRates({ samples, turns, nowMs: T0 + 120_000 });
+    const byBucket = new Map(rates.map((rate) => [rate.bucket, rate]));
+    expect(byBucket.get("Weekly · Gemini")?.usdPerPercent).toBe(0.1);
+    expect(byBucket.get("Weekly · Claude & GPT")?.usdPerPercent).toBe(0.9);
+  });
+
   it("treats a first reading, a new reset time, or a half-point move as a change", () => {
     const base = quotaSample({ percentUsed: 20 });
     expect(quotaSampleChanged(undefined, base)).toBe(true);
@@ -936,6 +983,78 @@ describe("buildTurnUsageLedgerSummary", () => {
         shareOfTokens: 0.15,
       }),
     ]);
+  });
+
+  it("files helper calls under their chat and names chats from other listed projects, tolerating a missing database", async () => {
+    const alpha = path.join(tmpRoot, "alpha");
+    const beta = path.join(tmpRoot, "beta");
+    const gamma = path.join(tmpRoot, "gamma");
+    fs.mkdirSync(alpha, { recursive: true });
+    const { DatabaseSync } = loadNodeSqlite();
+    const db = new DatabaseSync(path.join(alpha, "ade.db"));
+    db.exec("create table terminal_sessions (id text primary key, title text, lane_id text)");
+    db.prepare("insert into terminal_sessions (id, title, lane_id) values (?, ?, ?)").run("chat-a", "Fix the login bug", "lane-a");
+    db.close();
+    const { store, ledger } = newLedger();
+    store.appendTurn(row({ sessionId: "chat-a", turnId: "a1", projectRoot: alpha, inputTokens: 100, apiEquivalentUsd: 3 }));
+    store.appendTurn(row({ sessionId: "sub-1", turnId: "s1", projectRoot: alpha, parentSessionId: "chat-a", inputTokens: 50, apiEquivalentUsd: 2 }));
+    // Beta is still listed, but its database is gone; gamma is no longer listed.
+    store.appendTurn(row({ sessionId: "chat-b", turnId: "b1", projectRoot: beta, inputTokens: 40, apiEquivalentUsd: 1 }));
+    store.appendTurn(row({ sessionId: "chat-c", turnId: "c1", projectRoot: gamma, inputTokens: 30, apiEquivalentUsd: 0.5 }));
+    const side = ledger.recordSideCall({
+      session: { id: "chat-a", laneId: "lane-a", surface: "work" },
+      task: "session_title",
+      provider: "claude",
+      model: "haiku",
+      inputTokens: 20,
+      outputTokens: 5,
+      projectRoot: alpha,
+    });
+    expect(side).toMatchObject({ sessionId: "chat-a", helperTask: "session_title", inputTokens: 20, outputTokens: 5 });
+    const directory = createTurnUsageSessionDirectory({
+      listProjects: () => [
+        { projectId: "project_alpha", rootPath: alpha, name: "Alpha", kind: "project" },
+        { projectId: "project_beta", rootPath: beta, name: "Beta", kind: "project" },
+      ],
+      dbPathFor: (root) => path.join(root, "ade.db"),
+    });
+
+    const summary = await buildTurnUsageLedgerSummary(ledger, { sinceMs: T0 - 1_000, groupBy: "session" }, T0 + 1_000, { directory });
+
+    // The helper call is spend on its chat, not a turn.
+    expect(summary.turns).toBe(4);
+    const byId = new Map(summary.rows.map((entry) => [entry.sessionId, entry]));
+    expect(byId.get("chat-a")).toMatchObject({
+      sessionTitle: "Fix the login bug",
+      projectName: "Alpha",
+      projectId: "project_alpha",
+      projectKind: "project",
+      role: "chat",
+      turns: 1,
+      helperCalls: 1,
+      inputTokens: 120,
+    });
+    expect(byId.get("sub-1")).toMatchObject({ role: "subagent", rootSessionId: "chat-a", rootSessionTitle: "Fix the login bug", parentSessionTitle: "Fix the login bug" });
+    expect(byId.get("chat-b")).toMatchObject({ sessionTitle: null, projectName: "Beta", projectKind: "project" });
+    expect(byId.get("chat-c")).toMatchObject({ sessionTitle: null, projectName: "gamma", projectKind: null, projectId: null });
+    expect(summarizeTurnUsage([...(await store.readTurns()), row({ sessionId: "x", turnId: "h", helperTask: "prompt_suggestion" })], "provider"))
+      .toEqual([expect.objectContaining({ provider: "claude", turns: 4, helperCalls: 2 })]);
+  });
+
+  it("counts a helper call's dollars in a burn rate but not as a turn", async () => {
+    const resetsAt = new Date(T0 + 3_600_000).toISOString();
+    const { store, ledger } = newLedger();
+    store.appendQuotaSample(quotaSample({ at: new Date(T0 - 60_000).toISOString(), percentUsed: 10, resetsAt }));
+    store.appendQuotaSample(quotaSample({ at: new Date(T0 + 60_000).toISOString(), percentUsed: 12, resetsAt }));
+    store.appendTurn(row({ turnId: "t1", apiEquivalentUsd: 3 }));
+    store.appendTurn(row({ turnId: "helper:1", helperTask: "session_title", apiEquivalentUsd: 1 }));
+    // A span whose only activity is a helper call still counts its dollars.
+    store.appendQuotaSample(quotaSample({ at: new Date(T0 + 120_000).toISOString(), percentUsed: 13, resetsAt }));
+    store.appendTurn(row({ turnId: "helper:2", at: new Date(T0 + 90_000).toISOString(), helperTask: "prompt_suggestion", apiEquivalentUsd: 1 }));
+
+    const summary = await buildTurnUsageLedgerSummary(ledger, { sinceMs: T0 - 120_000 }, T0 + 180_000);
+    expect(summary.turns).toBe(1);
+    expect(summary.burnRates).toEqual([expect.objectContaining({ observedPercent: 3, observedUsd: 5, observedTurns: 1, usdPerPercent: 1.6667, turnsPerPercent: 0.33 })]);
   });
 
   it("clamps days and recent, falls back to the default grouping, and answers unavailable without a ledger", async () => {

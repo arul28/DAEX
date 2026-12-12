@@ -10,7 +10,6 @@ vi.mock("../../../shared/sentry/capture", () => ({
 
 import {
   createDaexUiProtocolHandler,
-  daexUiMimeType,
   markDaexBootHealthy,
   resolveDaexUiRelativePath,
   type DaexUiRejectReason,
@@ -191,14 +190,32 @@ describe("createDaexUiProtocolHandler", () => {
     expect(missRes.status).toBe(404);
   });
 
-  it("maps all required renderer asset extensions to accurate MIME types", () => {
-    expect(daexUiMimeType("index.html")).toBe("text/html; charset=utf-8");
-    expect(daexUiMimeType("worker.mjs")).toBe("text/javascript; charset=utf-8");
-    expect(daexUiMimeType("icon.svg")).toBe("image/svg+xml");
-    expect(daexUiMimeType("font.woff2")).toBe("font/woff2");
-    expect(daexUiMimeType("font.ttf")).toBe("font/ttf");
-    expect(daexUiMimeType("module.wasm")).toBe("application/wasm");
-    expect(daexUiMimeType("phone.glb")).toBe("model/gltf-binary");
+  it("serves a signed desktop layer's renderer from dist/renderer beside its dist/main entry", async () => {
+    const rendererRoot = makeTempDir("daex-ui-layer-layout-");
+    const declared = new Map<string, Buffer>([
+      ["dist/main/main.cjs", Buffer.from("module.exports = {};", "utf8")],
+      ["dist/renderer/index.html", Buffer.from("<html>desktop-layer</html>", "utf8")],
+    ]);
+    const handler = createDaexUiProtocolHandler({
+      rendererRoot,
+      getVerifiedReader: () => ({
+        manifest: { entry: "dist/main/main.cjs" },
+        hasFile: (relativePath: string) => declared.has(relativePath),
+        readFile: (relativePath: string) => {
+          const bytes = declared.get(relativePath);
+          if (!bytes) throw new Error(`File is not declared in signed layer manifest: ${relativePath}`);
+          return bytes;
+        },
+      }),
+    });
+
+    const htmlRes = await handler(new Request("daex-ui://app/index.html"));
+    expect(htmlRes.status).toBe(200);
+    expect(await htmlRes.text()).toBe("<html>desktop-layer</html>");
+    // Only renderer files are served; an undeclared asset is a 404, not a reader error.
+    expect((await handler(new Request("daex-ui://app/main/main.cjs"))).status).toBe(404);
+    expect((await handler(new Request("daex-ui://app/dist/main/main.cjs"))).status).toBe(404);
+    expect((await handler(new Request("daex-ui://app/missing.js"))).status).toBe(404);
   });
 });
 

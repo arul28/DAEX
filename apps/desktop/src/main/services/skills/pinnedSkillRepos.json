@@ -1,0 +1,28 @@
+{
+  "expo-skills": {
+    "repository": "https://github.com/expo/skills",
+    "repo": "expo/skills",
+    "branch": "main",
+    "commit": "6ec5639dbb9c75b2e5ee89ff7f0b2c1c0bae9f1f",
+    "skillsPath": "plugins/expo/skills",
+    "licensePath": "LICENSE",
+    "skills": [
+      "expo-overview",
+      "expo-project-structure",
+      "expo-router",
+      "expo-animation",
+      "expo-native-ui",
+      "expo-design-system",
+      "expo-ui",
+      "expo-data-fetching",
+      "expo-dom",
+      "expo-web-to-native",
+      "expo-module",
+      "expo-brownfield",
+      "expo-dev-client",
+      "expo-examples",
+      "expo-app-clip",
+      "expo-upgrade"
+    ]
+  }
+}

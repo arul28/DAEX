@@ -1,3 +1,5 @@
+import { createPersistedRateWindow, type RateWindowKv } from "../shared/persistedRateWindow";
+
 /**
  * Limits on chats that agents start (`chat.createSession` from an agent,
  * `daex new chat`, an orchestrated child). A person's own creates never pass
@@ -84,30 +86,20 @@ export type AgentSpawnBurstTracker = {
   clear: (callerSessionId: string) => void;
 };
 
-export function createAgentSpawnBurstTracker(): AgentSpawnBurstTracker {
-  const byParent = new Map<string, number[]>();
-  return {
-    recent: (callerSessionId, nowMs = Date.now()) => {
-      const kept = recentSpawnTimes(byParent.get(callerSessionId), nowMs);
-      if (kept.length) byParent.set(callerSessionId, kept);
-      else byParent.delete(callerSessionId);
-      return kept;
-    },
-    note: (callerSessionId, nowMs = Date.now()) => {
-      const kept = recentSpawnTimes(byParent.get(callerSessionId), nowMs);
-      kept.push(nowMs);
-      byParent.delete(callerSessionId);
-      byParent.set(callerSessionId, kept);
-      while (byParent.size > 256) {
-        const oldest = byParent.keys().next().value;
-        if (oldest === undefined) break;
-        byParent.delete(oldest);
-      }
-    },
-    clear: (callerSessionId) => {
-      byParent.delete(callerSessionId);
-    },
-  };
+/** kv key of the spawn burst tracker's times, so a restart keeps them. */
+export const AGENT_SPAWN_BURST_KV_KEY = "agent-chat:spawn-burst:v1";
+/** kv key of the agent lane guard's hourly times, so a restart keeps them. */
+export const AGENT_LANE_BURST_KV_KEY = "agent-lanes:burst:v1";
+
+/** `db`: the project kv; the times then survive a restart. */
+export function createAgentSpawnBurstTracker(options: { db?: RateWindowKv | null } = {}): AgentSpawnBurstTracker {
+  return createPersistedRateWindow({
+    db: options.db,
+    key: AGENT_SPAWN_BURST_KV_KEY,
+    windowMs: AGENT_SPAWN_WINDOW_MS,
+    maxIds: 256,
+    maxPerId: MAX_AGENT_SPAWNS_PER_HOUR * 2,
+  });
 }
 
 /**
@@ -141,12 +133,18 @@ export type AgentLaneCreateGuard = {
   }) => { ok: true; reservation: AgentLaneCreateReservation } | Extract<AgentLaneCreateCheck, { ok: false }>;
 };
 
-export function createAgentLaneCreateGuard(): AgentLaneCreateGuard {
-  const timesByCaller = new Map<string, number[]>();
+/** `db`: the project kv; the hourly lane times then survive a restart. */
+export function createAgentLaneCreateGuard(options: { db?: RateWindowKv | null } = {}): AgentLaneCreateGuard {
+  const timesByCaller = createPersistedRateWindow({
+    db: options.db,
+    key: AGENT_LANE_BURST_KV_KEY,
+    windowMs: AGENT_LANE_BURST_WINDOW_MS,
+    maxIds: 256,
+    maxPerId: MAX_AGENT_LANES_PER_HOUR * 2,
+  });
   const pendingByCaller = new Map<string, number>();
   const pendingByProject = new Map<string, number>();
-  const recentFor = (callerKey: string, nowMs: number): number[] =>
-    (timesByCaller.get(callerKey) ?? []).filter((at) => nowMs - at < AGENT_LANE_BURST_WINDOW_MS);
+  const recentFor = (callerKey: string, nowMs: number): number[] => timesByCaller.recent(callerKey, nowMs);
   const bump = (map: Map<string, number>, key: string, delta: number): void => {
     const next = (map.get(key) ?? 0) + delta;
     if (next > 0) map.set(key, next);
@@ -195,15 +193,7 @@ export function createAgentLaneCreateGuard(): AgentLaneCreateGuard {
           commit: (commitNowMs = Date.now()) => {
             if (settled) return;
             clearPending();
-            const kept = recentFor(callerKey, commitNowMs);
-            kept.push(commitNowMs);
-            timesByCaller.delete(callerKey);
-            timesByCaller.set(callerKey, kept);
-            while (timesByCaller.size > 256) {
-              const oldest = timesByCaller.keys().next().value;
-              if (oldest === undefined) break;
-              timesByCaller.delete(oldest);
-            }
+            timesByCaller.note(callerKey, commitNowMs);
           },
           release: () => {
             clearPending();

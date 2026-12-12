@@ -16,6 +16,7 @@ import { isCliMainArgv } from "./lib/cliDelegation";
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage/usageTrackingService";
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
+import { REQUEST_CANCEL_METHOD } from "../../desktop/src/shared/runningRequests";
 import { DELETED_LANE_KEEP_DAYS } from "../../desktop/src/shared/laneCleanup";
 import { normalizeLaneCreator } from "../../desktop/src/shared/laneCreator";
 import { sideChatBehindLabel } from "../../desktop/src/shared/sideChat";
@@ -104,7 +105,7 @@ import {
   type ChatLocateReport,
 } from "./cliChatLocate";
 import { cloudIphoneCommandRefusal, isDevicesCommand, runDevicesCommand, withChatDeviceChoice } from "./cliDevices";
-import { cloudIphoneHelpTail, cloudMachineAppleCommand, runCloudIphoneCommand } from "./cliCloudIphone";
+import { cloudIphoneHelpTail, cloudMachineAppleCommand, runCloudIphoneCommand, takeCloudRootFlags } from "./cliCloudIphone";
 import {
   isNoneValue,
   linearLookupNeeds,
@@ -137,6 +138,12 @@ import {
 } from "../../desktop/src/main/services/chat/sdkWorkerProcess";
 import { PROXY_HEALTH_PROBE_COMMAND, probeProxyHealthOnce } from "./services/proxy/cliProxyApiSupervisor";
 import { computeRuntimeBuildHash, computeRuntimeBuildStamp } from "./services/runtime/runtimeBuildIdentity";
+import {
+  resolveActiveBrainLayer,
+  resolveLayersRootDir,
+  brainBootLayerRuntime,
+  resolveLayerRuntime,
+} from "../../desktop/src/main/services/shared/layers";
 import YAML from "yaml";
 import {
   CURSOR_CLOUD_HELP,
@@ -217,6 +224,8 @@ import {
 import { projectRegistryDiagnosticAttachment } from "./services/projects/projectRegistryJournal";
 import { initBrainSentry } from "./sentry/initBrain";
 import { startBrainClientUpdateCheck } from "./services/runtime/brainClientUpdateCheck";
+import { callerSignal, treatUnscopedWorkAsBackground } from "../../desktop/src/main/services/runtime/callerScope";
+import { keepGithubConditionalRequestsIn } from "../../desktop/src/main/services/github/githubConditionalRequestStore";
 import { cloudChatSessionUpdate, type ApplyChatSettings } from "./services/cloudChats/queuedChatSettings";
 import { brainReportsAsRelease } from "./sentry/brainBuild";
 import { setSentryEventMirror, setSentryUserResolver } from "../../desktop/src/shared/sentry/eventFilter";
@@ -464,7 +473,14 @@ import {
   ADE_TURN_USAGE_MAX_RECENT,
   isAdeTurnUsageGroupBy,
 } from "../../desktop/src/shared/types/turnUsage";
-import { formatTurnUsageShare, turnUsageRowTokens } from "../../desktop/src/shared/turnUsagePresentation";
+import {
+  clipTurnUsageText,
+  formatTurnUsageShare,
+  turnUsageRowRole,
+  turnUsageRowTokens,
+  turnUsageSessionLabel,
+  turnUsageTokenSplit,
+} from "../../desktop/src/shared/turnUsagePresentation";
 import { PERSONAL_CHAT_ACTIONS } from "../../desktop/src/shared/types/personalChats";
 import {
   isWorkToolId,
@@ -501,6 +517,7 @@ import { parseLinearGraphQLInput } from "../../desktop/src/main/services/cto/lin
 import { longRunningLocalRuntimeActionTimeoutMs, REMOTE_MACHINE_UPDATE_TIMEOUT_MS } from "../../desktop/src/main/services/localRuntime/localRuntimeTimeoutPolicy";
 import { CARD_REQUEST_DEFAULT_TIMEOUT_MS } from "../../desktop/src/main/services/chat/chatCardRequest";
 import { CONNECT_PROVIDER_IDS, connectProviderSpec, isConnectProviderId } from "../../desktop/src/shared/integrationConnect";
+import { ASC_HELP } from "./cliAscHelp";
 import { MCP_CATALOGUE } from "../../desktop/src/shared/mcpCatalogue";
 import { isValidMcpFieldName } from "../../desktop/src/shared/mcpRegistry";
 import { browseProjectDirectories } from "../../desktop/src/main/services/projects/projectBrowserService";
@@ -1515,6 +1532,7 @@ export type CliPlan =
   | { kind: "runtime"; rest: string[] }
   | { kind: "brain"; rest: string[] }
   | { kind: "tools"; rest: string[] }
+  | { kind: "asc"; rest: string[] }
   | { kind: "setup"; rest: string[] }
   | { kind: "connect"; rest: string[] }
   | { kind: "doctor"; online: boolean }
@@ -1935,7 +1953,8 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex code --site <host>                         A site's current sign-in code
     $ daex messages recent | send                     The person's texts, on their Mac
     $ daex scouts list | show | ask | create        ${BRAND.BOTS_NAME}: the person's permanent helpers (alias: bots)
-    $ daex integrations status | connect <provider>   See and connect GitHub, Linear and Jira
+    $ daex integrations status | connect <provider>   See and connect GitHub, Linear, Jira and App Store Connect
+    $ daex asc <asc args…>                          App Store Connect (TestFlight, releases, signing) with the account's key
     $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
@@ -3817,8 +3836,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Can fall FROM: Claude, Codex, Cursor, OpenCode, Copilot, Droid, Antigravity.
   Pi, Muse, Qwen, Kimi, Grok and Devin report no usage limit: a chain can fall
   TO them, not past them. On the CTO's chat, steps must be Claude, Codex,
-  Cursor, OpenCode or Copilot models (the CTO runs only there). Not for
-  subagents, side chats, or provider CLIs in a terminal.
+  Cursor, OpenCode or Copilot models (the CTO runs only there). A chat that
+  reports back to another chat carries its own chain. Not for side chats or
+  provider CLIs in a terminal.
 `,
   "chat resolve-unprocessed": `${ADE_BANNER}
   Resolve an unprocessed chat message
@@ -3985,6 +4005,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   An attached video whose own creation time is before the chat's request is
   kept, marked older in the proof drawer, and the command prints a warning.
 `,
+  // `daex expo` is `daex apple` in Expo's words (see expoArgsAsApple).
+  "expo": IOS_SIMULATOR_SUBCOMMAND_HELP.expo!,
   "apple": `${ADE_BANNER}
   Apple Development
 
@@ -4074,6 +4096,15 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple device-cleanup --text           Delete leftover ${BRAND.NAME} devices, release ended lanes
     $ daex apple test --scheme ${BRAND.NAME} --text        xcodebuild test on the lane's device, cache in the lane
     $ daex apple install --device <id> --launch  Build once, install (and start) on an extra device
+
+  Expo and new apps:
+    $ daex apple scaffold --template expo my-app  Offline Expo starter (or swiftui), in milliseconds
+    $ daex apple expo --text                     The lane's Expo app in Expo Go (Fast Refresh), or compiled when it needs native code
+    $ daex apple expo-status --text              Metro servers this lane runs
+    $ daex apple expo-stop --text                Stop this lane's Metro
+    $ daex apple expo-skills --text              Expo's own agent skills into this project's .daex/skills/
+    $ daex expo preview --machine cloud         Expo Go and Fast Refresh on the DAEX Cloud iPhone
+    $ daex apple tunnel 3000 --machine cloud    Reach local port 3000 from the DAEX Cloud iPhone
 
   Recording:
     $ daex apple record-start --text             Start a manual recording
@@ -5610,12 +5641,15 @@ ${SCOUTS_HELP_BODY}`,
 
     $ daex location --text                           Read this Mac's current location
 `,
+  asc: `${ADE_BANNER}
+${ASC_HELP}`,
   integrations: `${ADE_BANNER}
   ${BRAND.NAME} integrations
 
-  GitHub, Linear and Jira. Status never shows a key or token.
+  GitHub, Linear, Jira and App Store Connect. Status never shows a key or token.
 
     $ daex integrations status --text                Which are connected here, and as whom
+    $ daex integrations status appstore --text       One integration
 
   Asking the person to connect one (agents: use this, never ask them to paste
   a key into chat). The chat shows a connect card with the provider's own
@@ -5624,6 +5658,7 @@ ${SCOUTS_HELP_BODY}`,
   machine that runs this chat. Only the outcome comes back:
 
     $ daex integrations connect linear --reason "To read and update the issues you mentioned"
+    $ daex integrations connect appstore --reason "To upload this build to TestFlight"
       --timeout 30m (default, 2h at most). Returns at once if it is already connected.
       GitHub counts as connected only with a token that can push and open PRs;
       ${BRAND.NAME}'s GitHub app alone only reads.
@@ -7693,6 +7728,11 @@ function parseCliArgs(argv: string[]): ParsedCli {
 
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index]!;
+    // `daex asc …`: every word after `asc` is asc's own (`--pretty`, `--output json`).
+    if (command.length === 1 && command[0]?.toLowerCase() === "asc") {
+      command.push(...argv.slice(index));
+      break;
+    }
     const inGlobalPrefix = command.length === 0;
     if (token === "--") {
       const rest = argv.slice(index + 1);
@@ -18563,6 +18603,49 @@ function readIosSimulatorElementQuery(args: string[]): JsonObject {
   return query;
 }
 
+/**
+ * `daex expo <verb>` is `daex apple <subcommand>` in Expo's words: `init`
+ * writes the offline Expo starter, `preview` (also no verb, `start`, `run`)
+ * opens the app on the lane's simulator, `status` / `stop` manage its Metro,
+ * `skills` syncs Expo's agent skills. `cliMachineTargeting` reads the same
+ * table to decide which verbs run code on another machine.
+ */
+const EXPO_VERBS_AS_APPLE: Readonly<Record<string, string>> = {
+  "": "expo",
+  preview: "expo",
+  start: "expo",
+  run: "expo",
+  open: "expo",
+  init: "scaffold",
+  create: "scaffold",
+  new: "scaffold",
+  status: "expo-status",
+  stop: "expo-stop",
+  skills: "expo-skills",
+};
+
+/** Flags of `daex expo` that take a value, so the value is never read as the verb. */
+const EXPO_EXTRA_VALUE_FLAGS = ["--template", "-t", "--dir", "--app-dir", "--bundle-id-prefix", "--bundle-prefix"];
+
+/**
+ * The `daex apple` subcommand a `daex expo …` command line runs (its words
+ * after `expo`), or null for an unknown verb. Flag values are never read as
+ * the verb; `rest` gets the words without it.
+ */
+export function expoCommandAsApple(args: readonly string[], rest: string[] = [...args]): { verb: string; apple: string | null } {
+  const verb = firstStandalonePositional(rest, new Set([...VALUE_CARRIER_FLAGS, ...EXPO_EXTRA_VALUE_FLAGS]))?.toLowerCase() ?? "";
+  return { verb, apple: Object.hasOwn(EXPO_VERBS_AS_APPLE, verb) ? EXPO_VERBS_AS_APPLE[verb]! : null };
+}
+
+function expoArgsAsApple(args: string[]): string[] {
+  const rest = [...args];
+  const { verb, apple } = expoCommandAsApple(args, rest);
+  if (verb === "help") return ["help", "expo"];
+  if (!apple) throw new CliUsageError(`Unknown expo command '${verb}'. Use init, preview, status, stop or skills (see 'daex expo help').`);
+  const namesTemplate = rest.some((arg) => arg === "--template" || arg === "-t" || arg.startsWith("--template="));
+  return apple === "scaffold" && !namesTemplate ? ["scaffold", "--template", "expo", ...rest] : [apple, ...rest];
+}
+
 function buildIosSimulatorPlan(
   args: string[],
   globalProjectRoot: string | null = null,
@@ -18586,6 +18669,9 @@ function buildIosSimulatorPlan(
   // every other subcommand the claim args are consumed once here so the lane
   // is available to the shared root defaults below without double-reading the
   // flags out of `args`.
+  const hasExplicitLaneFlag = args.some(
+    (token) => token === "--lane" || token === "--lane-id" || token.startsWith("--lane=") || token.startsWith("--lane-id="),
+  );
   const claimArgs: ToolClaimArgs = sub === "claim" ? {} : readToolClaimArgs(args);
   const laneId = asString(claimArgs.laneId);
   // `--no-record` on any input verb (tap, type, swipe, tap-element, …): this
@@ -18671,6 +18757,152 @@ function buildIosSimulatorPlan(
     return iosAction("iOS simulator launchable apps", "listLaunchTargets", {
       deviceUdid: readIosSimulatorDevice(args),
       ...rootArgs(),
+    });
+  }
+  if (sub === "expo" || sub === "expo-preview") {
+    // `daex apple expo [--path apps/mobile] [--expo-go|--build] [--install]`:
+    // the lane's Expo app on its simulator, in Expo Go when it can run there.
+    const expoGo = readFlag(args, ["--expo-go"]);
+    const build = readFlag(args, ["--build", "--dev-build"]);
+    if (expoGo && build) throw new CliUsageError("apple expo: pass --expo-go or --build, not both.");
+    const port = readNumberOption(args, ["--port"]);
+    const minTimeoutMs = longRunningLocalRuntimeActionTimeoutMs("ios_simulator.expoPreview");
+    return {
+      kind: "execute",
+      label: "Expo preview",
+      ...(minTimeoutMs != null ? { minTimeoutMs } : {}),
+      steps: [
+        iosStep("result", "expoPreview", collectGenericObjectArgs(args, {
+          deviceUdid: readIosSimulatorDevice(args),
+          ...rootArgs(),
+          chatSessionId: claimArgs.chatSessionId,
+          // `/` on the wire, as for the starter: a Mac reads `apps\\mobile` as one name.
+          path: (readValue(args, ["--path", "--app-dir"]) ?? firstPositional(args))?.split(path.sep).join("/") ?? null,
+          mode: expoGo ? "expo-go" : build ? "build" : "auto",
+          ...(port != null ? { port } : {}),
+          ...(readFlag(args, ["--install"]) ? { install: true } : {}),
+          ...(readFlag(args, ["--open-drawer", "--drawer"]) ? { openDrawer: true } : {}),
+          ...(readFlag(args, ["--force", "-f"]) ? { force: true } : {}),
+        })),
+      ],
+    };
+  }
+  if (sub === "expo-status") {
+    return iosAction("Expo Metro servers", "expoPreviewStatus");
+  }
+  if (sub === "expo-stop") {
+    // A lane stops its own Metro; `--all` (or a shell outside any lane) stops every one.
+    const all = readFlag(args, ["--all"]);
+    return iosAction("Expo Metro stop", "expoPreviewStop", all ? { all: true } : {});
+  }
+  if (sub === "expo-skills") {
+    // Expo's own agent skills (expo/skills, MIT) into this project's .daex/skills/.
+    // Accepts a positional folder path (matching `daex expo init <dir>`) as well as
+    // `--path`/`--app-dir`/`--dir`, and respects `--project-root`, `--lane`, or caller `cwd`
+    // cleanly in `--no-code` shells instead of silently falling back to a synthetic lane root.
+    const explicitRoot = readValue(args, ["--project-root", "--root"]) ?? globalProjectRoot;
+    const appPath = readValue(args, ["--path", "--app-dir", "--dir"]) ?? firstPositional(args);
+    const workspaceFromEnv = process.env.ADE_WORKSPACE_ROOT?.trim() || null;
+    const resolvedWorkspaceFromEnv = workspaceFromEnv ? path.resolve(workspaceFromEnv) : null;
+    const normalizeRelPath = (value: string): string => (path.isAbsolute(value) ? value : value.split(path.sep).join("/"));
+    const relativeInside = (candidate: string, root: string): string | null => {
+      const rel = path.relative(root, candidate);
+      if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
+      return rel.split(path.sep).join("/") || ".";
+    };
+    const realOrResolved = (target: string): string => {
+      const resolved = path.resolve(target);
+      try {
+        return fs.realpathSync(resolved);
+      } catch {
+        return resolved;
+      }
+    };
+    if (explicitRoot) {
+      const resolvedRoot = resolveCliPathArg(explicitRoot);
+      return iosAction("Expo agent skills", "expoSkillsSync", {
+        projectRoot: resolvedRoot,
+        ...(laneId ? { laneId } : {}),
+        ...(appPath ? { path: normalizeRelPath(appPath) } : {}),
+      });
+    }
+    // An explicit `--lane <id>` owns the root; never override it with a local cwd-resolved projectRoot.
+    if (hasExplicitLaneFlag && laneId) {
+      return iosAction("Expo agent skills", "expoSkillsSync", {
+        laneId,
+        ...(appPath ? { path: normalizeRelPath(appPath) } : {}),
+      });
+    }
+    const roots = rootArgs();
+    const serviceRoot = typeof roots.projectRoot === "string"
+      ? roots.projectRoot
+      : resolvedWorkspaceFromEnv;
+    if (appPath) {
+      const absoluteTarget = path.resolve(appPath);
+      const rel = serviceRoot
+        ? relativeInside(realOrResolved(absoluteTarget), realOrResolved(serviceRoot))
+        : null;
+      if (rel !== null) {
+        return iosAction("Expo agent skills", "expoSkillsSync", { ...roots, path: rel });
+      }
+      // Outside the current workspace (e.g. a `--no-code` shell or standalone folder):
+      // if the target sits inside a git monorepo, keep the git repo root as `projectRoot`
+      // and pass the nested app as `path`; otherwise the target folder itself is the root.
+      const findNearestGitRoot = (startDir: string): string | null => {
+        let cursor = path.resolve(startDir);
+        while (true) {
+          if (fs.existsSync(path.join(cursor, ".git"))) return cursor;
+          const parent = path.dirname(cursor);
+          if (parent === cursor) return null;
+          cursor = parent;
+        }
+      };
+      const gitRoot = findNearestGitRoot(absoluteTarget);
+      const nestedRel = gitRoot ? relativeInside(realOrResolved(absoluteTarget), realOrResolved(gitRoot)) : null;
+      if (gitRoot && nestedRel && nestedRel !== ".") {
+        return iosAction("Expo agent skills", "expoSkillsSync", {
+          projectRoot: gitRoot,
+          path: nestedRel,
+          ...(laneId ? { laneId } : {}),
+        });
+      }
+      return iosAction("Expo agent skills", "expoSkillsSync", {
+        projectRoot: absoluteTarget,
+        ...(laneId ? { laneId } : {}),
+      });
+    }
+    const cwd = path.resolve(process.cwd());
+    const cwdOutsideWorkspace = resolvedWorkspaceFromEnv !== null
+      && relativeInside(realOrResolved(cwd), realOrResolved(resolvedWorkspaceFromEnv)) === null;
+    if (cwdOutsideWorkspace && !hasExplicitLaneFlag) {
+      return iosAction("Expo agent skills", "expoSkillsSync", { projectRoot: cwd });
+    }
+    return iosAction("Expo agent skills", "expoSkillsSync", { ...roots });
+  }
+  if (sub === "scaffold" || sub === "starter") {
+    // `daex apple scaffold --template expo|swiftui <dir> [--name "My App"]`:
+    // a bundled offline starter, written in milliseconds with no prompts.
+    const template = requireValue(readValue(args, ["--template", "-t"]), "--template (expo or swiftui)");
+    const name = readValue(args, ["--name"]);
+    const bundleIdPrefix = readValue(args, ["--bundle-id-prefix", "--bundle-prefix"]);
+    const targetDir = requireValue(readValue(args, ["--dir", "--path"]) ?? firstPositional(args), "folder");
+    // Relative to where the command runs, as any shell path is. Inside the
+    // root the service resolves against (the one sent here, else the
+    // workspace), it travels relative to that root, so on another machine
+    // (`--machine`) it lands in that machine's copy, not at this path.
+    const roots = rootArgs();
+    const absoluteTarget = path.resolve(targetDir);
+    // With only a lane sent, its worktree is known here only from the workspace env.
+    const workspaceFromEnv = process.env.ADE_WORKSPACE_ROOT?.trim();
+    const serviceRoot = typeof roots.projectRoot === "string" ? roots.projectRoot : workspaceFromEnv ? path.resolve(workspaceFromEnv) : null;
+    const fromRoot = serviceRoot ? path.relative(serviceRoot, absoluteTarget) : "..";
+    return iosAction("Apple starter", "scaffoldStarter", {
+      ...roots,
+      template,
+      // `/` on the wire: a Mac reads `apps\\my-app` as one folder name.
+      targetDir: !fromRoot.startsWith("..") && !path.isAbsolute(fromRoot) ? fromRoot.split(path.sep).join("/") || "." : absoluteTarget,
+      ...(name ? { name } : {}),
+      ...(bundleIdPrefix ? { bundleIdPrefix } : {}),
     });
   }
   if (sub === "launch" || sub === "open") {
@@ -23810,11 +24042,15 @@ function buildIntegrationsPlan(args: string[]): CliPlan {
   }
   const sub = firstPositional(args) ?? "status";
   if (sub === "status" || sub === "list" || sub === "ls") {
+    const named = args.filter((arg) => !arg.startsWith("-") && arg !== sub)[0]?.trim().toLowerCase();
+    if (named && !isConnectProviderId(named)) {
+      throw new CliUsageError(`Unknown integration "${named}". Use one of: ${CONNECT_PROVIDER_IDS.join(", ")}.`);
+    }
     return {
       kind: "execute",
       label: "integrations status",
       formatter: "integrations",
-      steps: [actionStep("result", "integration_connect", "status", {})],
+      steps: [actionStep("result", "integration_connect", "status", named ? { provider: named } : {})],
     };
   }
   if (sub === "connect" || sub === "request" || sub === "add") {
@@ -27184,6 +27420,11 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
   if (primary === "-h" || primary === "--help") {
     return buildHelpPlan(topLevelHelpText(), null, options);
   }
+  // asc's own flags, `--help` included, are asc's: `daex help asc` is ours.
+  // (`firstPositional` took "asc" out of `args`: the rest is asc's.)
+  if (primary.toLowerCase() === "asc" && command[0]?.toLowerCase() === "asc") {
+    return { kind: "asc", rest: args };
+  }
   const primaryHelpKey = CLI_COMMAND_ALIASES[primary] ?? primary;
   // The browser grammar carries values the global table does not, and a `--`
   // that belongs to one of them must not fence `--help` out of the scan.
@@ -27629,6 +27870,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     || primary === "simulator"
   )
     return buildIosSimulatorPlan(args, options.projectRoot ?? null);
+  if (primary === "expo") return buildIosSimulatorPlan(expoArgsAsApple(args), options.projectRoot ?? null);
   // `ade desktop` is the ADE desktop-app launcher and stays that way; the Mac
   // Desktop family is `ade mac-desktop`. `ade screen` is the neutral spelling
   // the plan adds for both operating systems, and its verbs are the same ones.
@@ -28752,7 +28994,11 @@ class SocketJsonRpcClient {
   }
 
   /** `requestOptions.timeoutMs` overrides the connection's wait for this one call. */
-  request(method: string, params?: unknown, requestOptions?: { timeoutMs?: number }): Promise<unknown> {
+  /**
+   * `requestOptions.signal`: the caller stopped waiting (the stdio bridge's
+   * own client sent `ade/requests/cancel`): the brain is told to stop too.
+   */
+  request(method: string, params?: unknown, requestOptions?: { timeoutMs?: number; signal?: AbortSignal | null }): Promise<unknown> {
     if (this.closedError) return Promise.reject(this.closedError);
     const id = this.nextId;
     this.nextId += 1;
@@ -28766,11 +29012,37 @@ class SocketJsonRpcClient {
     const body = `${JSON.stringify(payload)}\n`;
     return new Promise((resolve, reject) => {
       const pendingKey = String(id);
-      const timer = setTimeout(() => {
-        this.pending.delete(pendingKey);
-        reject(new Error(`Timed out waiting for ${method}.`));
-      }, requestOptions?.timeoutMs ?? this.timeoutMs);
-      this.pending.set(pendingKey, { resolve, reject, timer });
+      const signal = requestOptions?.signal ?? null;
+      // The brain stops the GitHub reads this call started (`shared/runningRequests.ts`).
+      const giveUp = (error: unknown): void => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        if (!this.pending.delete(pendingKey)) return;
+        try {
+          this.notify(REQUEST_CANCEL_METHOD, { ids: [id] });
+        } catch {
+          // The connection is failing; its close stops the call on the brain.
+        }
+        reject(error);
+      };
+      const onAbort = (): void => giveUp(signal?.reason ?? new Error(`Stopped waiting for ${method}.`));
+      const timer = setTimeout(
+        () => giveUp(new Error(`Timed out waiting for ${method}.`)),
+        requestOptions?.timeoutMs ?? this.timeoutMs,
+      );
+      this.pending.set(pendingKey, {
+        resolve: (value: unknown) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        reject: (error: unknown) => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+        timer,
+      });
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
       this.socket.write(body, "utf8", (error) => {
         if (!error) return;
         clearTimeout(timer);
@@ -29251,6 +29523,14 @@ function installRuntimeProcessErrorBoundary(label: string): () => void {
       return;
     }
     write("fatal uncaught exception", error);
+    // Record a pre-ready startup strike for an active signed `brain` layer
+    // (automatically a no-op once the RPC socket has bound and marked healthy).
+    try {
+      (globalThis as { __daexBrainBoot?: { recordFailure?: (reason: string) => void } })
+        .__daexBrainBoot?.recordFailure?.("serve_uncaught_exception");
+    } catch {
+      // Best-effort strike recording before process exit.
+    }
     // Sentry captured this already (its handler runs first); give the report
     // a moment to leave before the process does.
     // The exit must not depend on the flush: a brain that just threw is not
@@ -30944,6 +31224,38 @@ function isMachineDefaultRuntimeSocket(socketPath: string): boolean {
   return isMachineEndpointName(candidate, resolveMachineEndpointNames().runtime);
 }
 
+function isPackagedCliScriptPath(filePath: string | null): boolean {
+  if (!filePath) return false;
+  const dir = path.dirname(path.resolve(filePath));
+  if (path.basename(dir).toLowerCase() !== "ade-cli") return false;
+  const resourcesDir = path.dirname(dir);
+  return (
+    fs.existsSync(path.join(resourcesDir, "app.asar"))
+    || fs.existsSync(path.join(resourcesDir, "app-arm64.asar"))
+    || fs.existsSync(path.join(resourcesDir, "app-x64.asar"))
+  );
+}
+
+function resolveActiveBrainLayerHashForCli(cliFilePath: string | null): string | null {
+  try {
+    const packaged = isPackagedCliScriptPath(cliFilePath);
+    const layerRuntime = brainBootLayerRuntime() ?? resolveLayerRuntime({
+      isPackaged: packaged,
+      env: process.env,
+      shellVersion: BUNDLED_VERSION || VERSION,
+      resourcesDir: packaged && cliFilePath ? path.dirname(path.dirname(path.resolve(cliFilePath))) : null,
+    });
+    const active = resolveActiveBrainLayer({
+      layersRootDir: resolveLayersRootDir(resolveMachineAdeDir(process.env)),
+      keySet: layerRuntime.keySet,
+      runtimeEnv: layerRuntime.runtimeEnv,
+    });
+    return active?.layerId ?? null;
+  } catch {
+    return null;
+  }
+}
+
 function prepareMachineRuntimeDaemonCommand(serviceCommand: AdeServiceCommand): {
   args: string[];
   buildHash: string | null;
@@ -30962,10 +31274,10 @@ function prepareMachineRuntimeDaemonCommand(serviceCommand: AdeServiceCommand): 
   ) {
     args.splice(0, 1, CLI_DIST_PATH, "serve");
     filePath = CLI_DIST_PATH;
-    buildHash = computeRuntimeBuildHash(filePath);
+    buildHash = resolveActiveBrainLayerHashForCli(filePath) ?? computeRuntimeBuildHash(filePath);
   } else if (runsThisNode && args[0]) {
     filePath = path.resolve(args[0]);
-    buildHash = computeRuntimeBuildHash(filePath);
+    buildHash = resolveActiveBrainLayerHashForCli(filePath) ?? computeRuntimeBuildHash(filePath);
   } else if (fs.existsSync(serviceCommand.command)) {
     filePath = path.resolve(serviceCommand.command);
     buildHash = computeRuntimeBuildHash(filePath);
@@ -32662,7 +32974,8 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
         throw new Error(`${BRAND.NAME} runtime is not connected.`);
       }
       try {
-        const result = await client.request(method, request.params);
+        // A cancel from the bridge's own client reaches the brain too.
+        const result = await client.request(method, request.params, { signal: callerSignal() });
         if (method === "ade/initialize" && isRecord(result) && isRecord(result.runtimeInfo)) {
           const pid = result.runtimeInfo.pid;
           if (typeof pid === "number" && Number.isInteger(pid) && pid > 0) brainPid = pid;
@@ -32697,8 +33010,13 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
         void (stop?.waitForIdle() ?? Promise.resolve()).finally(finish);
       };
       client?.onClose(finishAfterActiveDispatches);
+      // Input ending is a half-close: a piped client still reads the answers.
       process.stdin.once("end", finishAfterActiveDispatches);
       process.stdin.once("close", finishAfterActiveDispatches);
+      // Output gone means nobody reads them: finish now, and closing the
+      // brain connection below cancels the reads still running for it.
+      process.stdout.once("error", finish);
+      process.stdout.once("close", finish);
     });
   } finally {
     unsubscribeNotifications?.();
@@ -32831,6 +33149,19 @@ async function runServe(
   // A brain starts with the desktop app on a cold launch: its background
   // provider CLI work waits out the launch (`launchQuiet.ts`).
   armLaunchQuiet();
+  // Work outside any client's request is the brain's own (pollers, timers):
+  // its GitHub requests share the background ceiling (`githubRequestGate.ts`).
+  treatUnscopedWorkAsBackground();
+  // ETags outlive a brain start, so its first reads are free 304s, not a
+  // counted re-read of everything (`githubConditionalRequestStore.ts`).
+  keepGithubConditionalRequestsIn(path.join(resolveMachineAdeLayout().adeDir, "cache"), {
+    warn: (event, meta) => {
+      try {
+        process.stderr.write(`${event} ${JSON.stringify(meta ?? {})}
+`);
+      } catch {}
+    },
+  });
   // Below the owner's minimum: one stderr line, and no Sentry errors from
   // this build. Never blocks the brain (a cloud computer's account updates it).
   startBrainClientUpdateCheck({ version: BUNDLED_VERSION || null });
@@ -33073,7 +33404,7 @@ async function runServe(
   const removeRuntimeProcessErrorBoundary = installRuntimeProcessErrorBoundary(`${BRAND.NAME} brain`);
   const [
     { brainLogPath, resolveMachineAdeLayout, isSyncCapableAdeHome },
-    { ProjectRegistry },
+    { ProjectRegistry, setMachineProjectReader },
     { ProjectScopeRegistry, SYNC_HOST_ADOPT_TIMEOUT_MS, describeSyncHostBlocker, getSyncHostBlocker },
     {
       createMultiProjectRpcRequestHandler,
@@ -33466,6 +33797,9 @@ async function runServe(
   // `--profile` was read at the top of the function, before the identity notes.
   const projectRegistry = new ProjectRegistry(layout);
   projectRegistry.setFolderReadSkip((projectId) => projectOpenStrikes.blocked(projectId) !== null);
+  // Machine-wide readers (the usage list's chat titles) use this list, with
+  // refused projects left out, never a registry of their own.
+  setMachineProjectReader(() => projectRegistry.list().filter((record) => projectOpenStrikes.blocked(record.projectId) === null));
   // A refused project's folder is not read for account settings, nor counted
   // for this cloud computer's disk report.
   const refusedRoot = (rootPath: string): boolean => {
@@ -33678,6 +34012,7 @@ async function runServe(
   const cloudKeepAwakeModule = !embedded && servesMachineEndpoint
     ? await import("./services/power/cloudKeepAwake")
     : null;
+  const idleMemoryModule = cloudKeepAwakeModule ? await import("./services/runtime/brainIdleMemory") : null;
   // A DAEX Cloud Mac: the drive's scripts come to this build's, and its screen gets its grants.
   const cloudMacRuntimeRoot = process.env.ADE_RUNTIME_ROOT?.trim();
   if (!embedded && servesMachineEndpoint && isAdeCloudMac() && cloudMacRuntimeRoot) {
@@ -34358,6 +34693,9 @@ async function runServe(
           pause: (reason) => (brainSyncTunnelClient ?? syncTunnelModule?.peekSharedSyncTunnelClientService(machineCloudRelayFilePath))?.pauseForSleep(reason),
           resume: (reason) => (brainSyncTunnelClient ?? syncTunnelModule?.peekSharedSyncTunnelClientService(machineCloudRelayFilePath))?.resumeAfterSleep(reason),
         },
+        // Right after a wake, the links from before the sleep close and memory comes back slowly:
+        // no idle memory release and no stop of an idle agent for two minutes (`brainIdleMemory.ts`).
+        onWakeSign: () => idleMemoryModule?.holdIdleReleaseAfterWake(),
         // Messages queued for its chats while it slept go now. The freeze of the person's Sleep ends first.
         // Its chats' timers stopped with the machine: armed again, a check due after the timed wake fires on time.
         onWoke: () => {
@@ -37431,6 +37769,8 @@ async function runServe(
     for (const unregister of unregisterBrainDiagnostics) unregister();
     keepAwakeService?.dispose();
     cloudKeepAwake?.dispose();
+    const { disposeCloudPhoneService } = await import("../../desktop/src/main/services/adeActions/registry");
+    disposeCloudPhoneService();
     cloudMemoryGuard?.dispose();
     releaseAccountPublisherAuthoritySubscription?.();
     releaseAccountPublisherAuthoritySubscription = null;
@@ -38619,9 +38959,12 @@ async function runServe(
     });
     const freshnessMonitor = createBrainFreshnessMonitor({
       filePath: preparedServiceCommand.filePath,
+      // Compare matching file-byte hash identities (never a Brain layer ID
+      // against computeRuntimeBuildHashAsync(filePath), which would trigger
+      // spurious restarts after timestamp-only file changes).
       runningHash:
-        process.env.ADE_RUNTIME_BUILD_HASH?.trim()
-        || preparedServiceCommand.buildHash,
+        computeRuntimeBuildHash(preparedServiceCommand.filePath)
+        ?? preparedServiceCommand.buildHash,
       isIdle: isBrainIdle,
       logger: {
         warn: (event, fields) =>
@@ -38749,6 +39092,14 @@ async function runServe(
       },
     });
   })().catch(() => () => {});
+  // All fatal Brain startup initialization steps completed cleanly and the
+  // daemon is ready to serve: declare the active signed `brain` layer healthy
+  // (clears startup strikes and ratchets floor/minSeq).
+  try {
+    (globalThis as { __daexBrainBoot?: { markHealthy?: () => void } }).__daexBrainBoot?.markHealthy?.();
+  } catch {
+    // Non-fatal: floor ratchet failure must not interrupt a serving Brain.
+  }
   try {
     await new Promise<void>((resolve) => {
       if (done) {
@@ -39555,17 +39906,18 @@ export function formatUsageCostBreakdown(value: unknown): string {
   ].join("\n");
 }
 
-/** The role a `usage turns --group-by session` row ran as. */
+/** The facts of a session row the shared usage presentation reads. */
+type TurnUsageRowFacts = Parameters<typeof turnUsageSessionLabel>[0];
+
+/** The role a `usage turns --group-by session` row ran as, with the chat a subagent works for. */
 function turnUsageRoleText(row: Record<string, unknown>): string {
-  const roles: string[] = [];
-  if (row.identityKey === "cto") roles.push("cto");
-  if (row.isSubagent === true) {
-    const parent = asString(row.parentSessionTitle);
-    roles.push(parent ? `subagent (by ${parent})` : "subagent");
-  }
-  const surface = asString(row.surface);
-  if (surface && surface !== "work") roles.push(surface);
-  return roles.join(", ") || surface || "chat";
+  const role = turnUsageRowRole(row as TurnUsageRowFacts);
+  const parts: string[] = [role === "scout" ? BRAND.BOT_NOUN : role];
+  const via = asString(row.rootSessionTitle) ?? asString(row.parentSessionTitle);
+  if (role === "subagent" && via) parts.push(`via ${clipTurnUsageText(via, 32)}`);
+  const helpers = Number(row.helperCalls) || 0;
+  if (helpers > 0) parts.push(`+${helpers} helper ${helpers === 1 ? "call" : "calls"}`);
+  return parts.join(", ");
 }
 
 /** `daex usage turns --text`: the per-turn ledger grouped, with each computer's share. */
@@ -39592,18 +39944,25 @@ export function formatUsageTurns(value: unknown): string {
   lines.push("");
   if (groupBy === "session") {
     lines.push(renderTable(
-      ["session", "role", "model", "turns", "tokens", "2x ctx", "value", "share"],
+      ["session", "project", "role", "model", "turns", "fresh", "cached", "2x ctx", "value", "share"],
       rows.map((row) => {
-        const id = asString(row.sessionId) ?? "";
+        const split = turnUsageTokenSplit({
+          inputTokens: Number(row.inputTokens) || 0,
+          outputTokens: Number(row.outputTokens) || 0,
+          cacheReadTokens: Number(row.cacheReadTokens) || 0,
+          cacheWriteTokens: Number(row.cacheWriteTokens) || 0,
+        });
         return [
-          asString(row.sessionTitle) ?? (id ? `${id.slice(0, 8)}${row.inProject === true ? "" : " (other project)"}` : "?"),
+          turnUsageSessionLabel(row as TurnUsageRowFacts),
+          asString(row.projectName) ?? "-",
           turnUsageRoleText(row),
           asString(row.model) ?? "-",
           String(row.turns ?? 0),
-          tokensText(tokensOf(row)),
+          tokensText(split.fresh),
+          tokensText(split.cached),
           Number(row.longContextTurns) > 0 ? String(row.longContextTurns) : "-",
           Number(row.pricedTurns) > 0 ? usdText(row.apiEquivalentUsd) : "-",
-          shareText(row.shareOfTokens),
+          shareText(row.shareOfUsd ?? row.shareOfTokens),
         ];
       }),
       `No ${BRAND.NAME} chat turns in this range.`,
@@ -39630,7 +39989,9 @@ export function formatUsageTurns(value: unknown): string {
   if (priced.length) {
     lines.push("", ...priced.map((rate) => `${asString(rate.provider) ?? ""} ${asString(rate.windowType) ?? ""}: ${usdText(rate.usdPerPercent)} per 1% · ${asString(rate.confidence) ?? "low"} confidence`));
   }
-  lines.push("", `Value is at API list prices. Turns are this computer's ${BRAND.NAME} chats; the computer split also counts work outside ${BRAND.NAME}.`);
+  lines.push("", groupBy === "session"
+    ? `Value is at API list prices; share is of the value. Fresh is new input, cache writes and output; cached is input read back from the cache. Turns are this computer's ${BRAND.NAME} chats (helper calls count toward their chat); the computer split also counts work outside ${BRAND.NAME}. Each row's link is in --json.`
+    : `Value is at API list prices. Turns are this computer's ${BRAND.NAME} chats; the computer split also counts work outside ${BRAND.NAME}.`);
   return lines.join("\n");
 }
 
@@ -39855,6 +40216,7 @@ export function formatUsageSnapshot(value: unknown): string {
       windowType: asString(window.windowType) ?? "",
       windowDurationMs:
         typeof durationMs === "number" && Number.isFinite(durationMs) ? durationMs : null,
+      label: asString(window.label),
     });
     const resetsAt = asString(window.resetsAt);
     const accountId = asString(window.accountId);
@@ -39920,6 +40282,10 @@ export function formatUsageSnapshot(value: unknown): string {
       ["provider", "window", "left", "used", "resets", "account"],
       windowRows,
       "No quota windows were reported.",
+      // A split provider names each bucket in full ("Weekly · Claude & GPT").
+      // Two names can share their first 25 characters, so a shortened window
+      // column would print two different quotas as the same one.
+      { fullColumns: ["window"] },
     ),
   ];
   if (accountLines.length) {
@@ -47464,6 +47830,18 @@ async function connectForLink(
     { ...options, headless: false, requireSocket: true },
     { autoRegisterProject: false },
   );
+  // With `--machine`, `createMachineRemoteConnection` already scopes every
+  // `ade/actions/call` to the target project on that machine (`machines.call`),
+  // so matching local paths against the remote machine's `projects.list` would
+  // both waste a round trip and fail across differing paths/OSes.
+  if (options.machine?.trim()) {
+    const call = (name: string, args: JsonObject = {}) =>
+      connection.request("ade/actions/call", {
+        name,
+        arguments: args,
+      });
+    return { connection, call };
+  }
   // Both socket kinds can serve several projects; a legacy one without a
   // project list answers for its single project with no id.
   const listed = await connection.request("projects.list", {}).catch(() => null);
@@ -48795,18 +49173,24 @@ async function runCli(
   // Read before machine targeting, which knows no machine "cloud"; the
   // selected project (`--project-root`, an account project) applies as for
   // any command, so a build uploads that checkout.
-  const cloudCommand = cloudIphone ? chosen.command.slice(1) : cloudMachineAppleCommand(chosen.command);
-  if (cloudCommand) {
+  const cloudVerbCommand = cloudIphone || (chosen.options.machine?.trim().toLowerCase() === "cloud" && ["apple", "expo"].includes(chosen.command[0]?.toLowerCase() ?? ""))
+    ? chosen.command.slice(1)
+    : cloudMachineAppleCommand(chosen.command);
+  if (cloudVerbCommand) {
+    // `--project-root` after the verb, as the Mac's `ade apple` reads it: applied like the flag before `apple`.
+    const { command: cloudCommand, roots } = takeCloudRootFlags(cloudVerbCommand);
+    for (const [flag, value] of roots) GLOBAL_VALUE_FLAG_HANDLERS[flag](chosen.options, value);
     // Help first: `ade apple start --machine cloud --help` must not start (or stop) a phone.
     if (hasHelpFlag(cloudCommand)) {
-      const help = await runParsedCli(extractMachineTargeting({ ...chosen, command: ["apple", ...cloudCommand] }));
+      const help = await runParsedCli(extractMachineTargeting({ ...chosen, command: [chosen.command[0]!, ...cloudCommand] }));
       return { ...help, output: `${help.output}${await cloudIphoneHelpTail(chosen)}` };
     }
+    const deviceCommand = chosen.command[0]?.toLowerCase() === "expo" ? expoArgsAsApple(cloudCommand) : cloudCommand;
     // A cloud Mac runs its own simulator: `--machine cloud` would charge the cloud iPhone on top. A read or a stop still goes.
-    const refusal = cloudIphoneCommandRefusal(cloudCommand);
+    const refusal = cloudIphoneCommandRefusal(deviceCommand);
     if (refusal) throw new CliUsageError(refusal);
     await applyAccountProjectSelector(chosen.options);
-    return await withShellScopeFor(chosen.options, async () => await runCloudIphoneCommand(chosen, cloudCommand));
+    return await withShellScopeFor(chosen.options, async () => await runCloudIphoneCommand(chosen, deviceCommand));
   }
   // A `remote:<device>:<chat>` id (a cross-machine parent) goes to its device as `<chat> --machine <device>`.
   const parsed = routedFromForeignChatId(extractMachineTargeting(chosen));
@@ -49438,6 +49822,35 @@ async function runParsedCli(
         exitCode: isRecord(result) && result.ok === false ? 1 : 0,
       };
     }
+    if (plan.kind === "asc") {
+      const remoteMachine = parsed.options.machine?.trim() || null;
+      if (remoteMachine) {
+        const ascArgv = [BRAND.CLI, "asc", ...plan.rest];
+        const shellPlan = buildShellPlan(
+          ["start", "--wait", "--", ...ascArgv],
+          true,
+          { machine: remoteMachine, project: parsed.options.machineProject?.trim() || null },
+        );
+        if (shellPlan.kind !== "execute") {
+          throw new CliExecutionError(`Could not build remote shell plan for ${BRAND.CLI} asc.`, { machine: remoteMachine });
+        }
+        const remoteOptions: GlobalOptions = {
+          ...parsed.options,
+          text: true,
+          json: false,
+          machineWorkCopy: {
+            sync: null,
+            argv: ascArgv,
+            scratch: true,
+          },
+        };
+        const result = await executePlan(shellPlan, remoteOptions);
+        const exitCode = shellPlan.exitCodeFromResult ? shellPlan.exitCodeFromResult(result) : 0;
+        return { output: "", exitCode };
+      }
+      const { runAscCli } = await import("./cliAsc");
+      return await runAscCli(plan.rest);
+    }
     if (plan.kind === "tools") {
       const { ToolsUsageError, runToolsCommand } = await import("./commands/tools");
       try {
@@ -49476,7 +49889,25 @@ async function runParsedCli(
           process.stderr.write(`${BRAND.NAME}: cli.daex_alias_failed ${JSON.stringify({ binaryPath: process.execPath, error: alias.error })}\n`);
         }
       }
-      const result = await runServe(plan.rest, parsed.options);
+      let result: Awaited<ReturnType<typeof runServe>>;
+      try {
+        result = await runServe(plan.rest, parsed.options);
+      } catch (error) {
+        const errorCode = (error as { code?: unknown } | null)?.code;
+        const isExpectedRefusal =
+          error instanceof CliUsageError
+          || errorCode === "socket_owned_by_other"
+          || errorCode === "EADDRINUSE";
+        if (!isExpectedRefusal) {
+          try {
+            (globalThis as { __daexBrainBoot?: { recordFailure?: (reason: string) => void } })
+              .__daexBrainBoot?.recordFailure?.("serve_startup_failed");
+          } catch {
+            // Preserve original serve startup error.
+          }
+        }
+        throw error;
+      }
       return {
         output:
           result == null ? "" : formatOutput(result, parsed.options, undefined),

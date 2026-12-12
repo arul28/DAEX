@@ -59,6 +59,9 @@ struct WorkTurnFoldRow: View {
     let iconTint: Color
     let text: String
     var tone: Color? = nil
+    /// The "·" before this count. False only for the first count when the head
+    /// is suppressed (a restart notice already says the turn stopped).
+    var separator: Bool = true
   }
 
   private var counts: [Count] {
@@ -85,11 +88,25 @@ struct WorkTurnFoldRow: View {
     if model.sourceCount > 0 {
       result.append(Count(id: "sources", icon: "globe", iconTint: Color(red: 0.4, green: 0.91, blue: 0.98).opacity(0.7), text: workPluralCount(model.sourceCount, "source")))
     }
+    if model.head.isEmpty, !result.isEmpty { result[0].separator = false }
     return result
   }
 
   private var showsWorkLine: Bool {
     model.isExpanded && work.hasToggles
+  }
+
+  private var hasCounts: Bool {
+    model.toolCount > 0 || model.fileCount > 0 || model.subagentCount > 0
+      || model.jobCount > 0 || model.sourceCount > 0
+  }
+
+  /// The head to draw: empty when a restart notice already says the turn
+  /// stopped, but never empty with no count to carry the row (desktop
+  /// `TurnFoldRow`'s fallback).
+  private var displayHead: String {
+    if !model.head.isEmpty { return model.head }
+    return hasCounts ? "" : "Interrupted"
   }
 
   var body: some View {
@@ -98,10 +115,14 @@ struct WorkTurnFoldRow: View {
       HStack(spacing: 6) {
         Button(action: onToggle) {
           HStack(spacing: 5) {
-            Text(model.head).layoutPriority(1)
+            if !displayHead.isEmpty {
+              Text(displayHead).layoutPriority(1)
+            }
             ForEach(counts) { count in
               HStack(spacing: 3) {
-                Text("·").foregroundStyle(ADEColor.textMuted.opacity(0.5))
+                if count.separator {
+                  Text("·").foregroundStyle(ADEColor.textMuted.opacity(0.5))
+                }
                 Image(systemName: count.icon)
                   .font(.system(size: 8, weight: .bold))
                   .foregroundStyle(count.iconTint)
@@ -3486,6 +3507,9 @@ struct WorkChatInfoSectionStyle {
 
   static let tasks = WorkChatInfoSectionStyle(title: "Tasks", symbol: "checklist", tone: ADEColor.warning)
   static let subagents = WorkChatInfoSectionStyle(title: "Subagents", symbol: "point.3.filled.connected.trianglepath.dotted", tone: ADEColor.accent)
+  /// Chats in other lanes that report back here: the reverse of a child's
+  /// "Reporting to" arrow (`arrow.turn.up.left`).
+  static let managing = WorkChatInfoSectionStyle(title: "Managing", symbol: "arrow.turn.down.right", tone: ADEColor.accent)
   static let background = WorkChatInfoSectionStyle(title: "Background", symbol: "terminal", tone: ADEColor.seriesTokenCache)
   static let schedule = WorkChatInfoSectionStyle(title: "Schedule", symbol: "clock", tone: ADEColor.info)
   static let proof = WorkChatInfoSectionStyle(title: "Proof", symbol: "photo.on.rectangle", tone: ADEColor.success)
@@ -3623,6 +3647,9 @@ struct WorkChatInfoDetailsSheet: View {
   var sections: WorkChatInfoSections = .all
   let sessionId: String
   let subagentSnapshots: [WorkSubagentSnapshot]
+  /// Child chats in another lane that report back (`WorkChatChildRoster.managedIds`):
+  /// their rows go under Managing, not Subagents.
+  var managedChildIds: Set<String> = []
   let scheduledWorkSnapshots: [WorkScheduledWorkSnapshot]
   let scheduledWorkPaused: Bool
   let nextWakeAt: String?
@@ -3676,6 +3703,7 @@ struct WorkChatInfoDetailsSheet: View {
     sections: WorkChatInfoSections = .all,
     sessionId: String,
     subagentSnapshots: [WorkSubagentSnapshot],
+    managedChildIds: Set<String> = [],
     scheduledWorkSnapshots: [WorkScheduledWorkSnapshot],
     scheduledWorkPaused: Bool,
     nextWakeAt: String?,
@@ -3708,6 +3736,7 @@ struct WorkChatInfoDetailsSheet: View {
     self.sections = sections
     self.sessionId = sessionId
     self.subagentSnapshots = subagentSnapshots
+    self.managedChildIds = managedChildIds
     self.scheduledWorkSnapshots = scheduledWorkSnapshots
     self.scheduledWorkPaused = scheduledWorkPaused
     self.nextWakeAt = nextWakeAt
@@ -3730,7 +3759,7 @@ struct WorkChatInfoDetailsSheet: View {
       "ade.chat.paneUi.v1:\(sessionId)"
     )
     self._paneClearedRaw = AppStorage(
-      wrappedValue: #"{"subagents":[],"background":[],"schedule":[]}"#,
+      wrappedValue: #"{"subagents":[],"managing":[],"background":[],"schedule":[]}"#,
       "ade.chat.paneCleared.v1:\(sessionId)"
     )
   }
@@ -3741,7 +3770,18 @@ struct WorkChatInfoDetailsSheet: View {
   /// Earlier partition without reordering survivors.
   private var subagents: [WorkSubagentSnapshot] {
     guard sections.contains(.agents) else { return [] }
-    return workChatInfoSubagents(subagentSnapshots)
+    return workChatInfoSubagents(subagentSnapshots).filter { !isManaged($0) }
+  }
+
+  /// Chats in other lanes that report back to this chat, listed under Managing.
+  private var managed: [WorkSubagentSnapshot] {
+    guard sections.contains(.agents), !managedChildIds.isEmpty else { return [] }
+    return workChatInfoSubagents(subagentSnapshots).filter(isManaged)
+  }
+
+  private func isManaged(_ snapshot: WorkSubagentSnapshot) -> Bool {
+    guard let childId = workChatInfoChildSessionId(snapshot) else { return false }
+    return managedChildIds.contains(childId)
   }
 
   private var backgroundItems: [WorkScheduledWorkSnapshot] {
@@ -3755,7 +3795,7 @@ struct WorkChatInfoDetailsSheet: View {
   }
 
   private var isEmpty: Bool {
-    subagents.isEmpty && backgroundItems.isEmpty && scheduleItems.isEmpty
+    subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty && scheduleItems.isEmpty
       && sourceRefs.isEmpty && omittedSourceRefCount == 0
       && taskList == nil && proof.isEmpty
   }
@@ -3847,27 +3887,30 @@ struct WorkChatInfoDetailsSheet: View {
     object[section] = (existing + ids).reduce(into: [String]()) { result, id in
       if !id.isEmpty, !result.contains(id) { result.append(id) }
     }
-    for key in ["subagents", "background", "schedule"] where object[key] == nil {
+    for key in ["subagents", "managing", "background", "schedule"] where object[key] == nil {
       object[key] = []
     }
-    paneClearedRaw = jsonString(object, fallback: #"{"subagents":[],"background":[],"schedule":[]}"#)
+    paneClearedRaw = jsonString(object, fallback: #"{"subagents":[],"managing":[],"background":[],"schedule":[]}"#)
   }
 
   private func restore(_ section: String) {
     var object = jsonObject(paneClearedRaw)
     object[section] = []
-    for key in ["subagents", "background", "schedule"] where object[key] == nil {
+    for key in ["subagents", "managing", "background", "schedule"] where object[key] == nil {
       object[key] = []
     }
-    paneClearedRaw = jsonString(object, fallback: #"{"subagents":[],"background":[],"schedule":[]}"#)
+    paneClearedRaw = jsonString(object, fallback: #"{"subagents":[],"managing":[],"background":[],"schedule":[]}"#)
   }
 
   private func withPaneAnimation(_ changes: () -> Void) {
     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18), changes)
   }
 
-  private func partitionSubagents(_ items: [WorkSubagentSnapshot]) -> (active: [WorkSubagentSnapshot], earlier: [WorkSubagentSnapshot], clearedCount: Int) {
-    let cleared = clearedIds("subagents")
+  private func partitionSubagents(
+    _ items: [WorkSubagentSnapshot],
+    section: String = "subagents"
+  ) -> (active: [WorkSubagentSnapshot], earlier: [WorkSubagentSnapshot], clearedCount: Int) {
+    let cleared = clearedIds(section)
     let pinned = expandedTaskIds
     var active: [WorkSubagentSnapshot] = []
     var earlier: [WorkSubagentSnapshot] = []
@@ -3923,9 +3966,13 @@ struct WorkChatInfoDetailsSheet: View {
 
   var body: some View {
     let subagentPartition = partitionSubagents(subagents)
+    let managedPartition = partitionSubagents(managed, section: "managing")
     let backgroundPartition = partitionScheduled(backgroundItems, section: "background", isEarlier: workBackgroundItemIsEarlier)
     let schedulePartition = partitionScheduled(scheduleItems, section: "schedule", isEarlier: workScheduleItemIsEarlier)
     let visibleSubagents = capped(subagentPartition.active, cap: subagentsCap, showAll: showAllSections.contains("subagents")) {
+      $0.status == .failed || expandedTaskIds.contains($0.taskId)
+    }
+    let visibleManaged = capped(managedPartition.active, cap: subagentsCap, showAll: showAllSections.contains("managing")) {
       $0.status == .failed || expandedTaskIds.contains($0.taskId)
     }
     let visibleBackground = capped(backgroundPartition.active, cap: backgroundCap, showAll: showAllSections.contains("background")) {
@@ -3992,8 +4039,30 @@ struct WorkChatInfoDetailsSheet: View {
                 }
               }
             }
-            if !backgroundItems.isEmpty {
+            if !managed.isEmpty {
               infoSection(first: taskList == nil && subagents.isEmpty) {
+                section(
+                  style: .managing,
+                  foldedCount: workChatInfoFoldedCount(managedPartition),
+                  hint: sectionHint(
+                    active: managedPartition.active.count,
+                    earlier: managedPartition.earlier.count,
+                    hidden: managedPartition.clearedCount,
+                    running: managedPartition.active.count { $0.status == .running && !$0.needsInput },
+                    failed: managedPartition.active.count { $0.status == .failed }
+                  ),
+                  key: "managing",
+                  collapsible: !managedPartition.earlier.isEmpty || managedPartition.active.count > subagentsCap,
+                  clearIds: managedPartition.earlier.map(\.taskId),
+                  clearedCount: managedPartition.clearedCount,
+                  allClear: managedPartition.active.isEmpty && managedPartition.earlier.isEmpty && managedPartition.clearedCount > 0
+                ) {
+                  scalableSectionBody(title: "Managing", sectionKey: "managing", spacing: 2, partition: managedPartition, visible: visibleManaged) { snapshot, _ in subagentRow(snapshot) }
+                }
+              }
+            }
+            if !backgroundItems.isEmpty {
+              infoSection(first: taskList == nil && subagents.isEmpty && managed.isEmpty) {
                 section(
                   style: .background,
                   foldedCount: workChatInfoFoldedCount(backgroundPartition),
@@ -4023,7 +4092,7 @@ struct WorkChatInfoDetailsSheet: View {
               }
             }
             if !scheduleItems.isEmpty {
-              infoSection(first: taskList == nil && subagents.isEmpty && backgroundItems.isEmpty) {
+              infoSection(first: taskList == nil && subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty) {
                 section(
                   style: .schedule,
                   foldedCount: workChatInfoFoldedCount(schedulePartition),
@@ -4065,12 +4134,12 @@ struct WorkChatInfoDetailsSheet: View {
               }
             }
             if !proof.isEmpty {
-              infoSection(first: taskList == nil && subagents.isEmpty && backgroundItems.isEmpty && scheduleItems.isEmpty) {
+              infoSection(first: taskList == nil && subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty && scheduleItems.isEmpty) {
                 proofSection
               }
             }
             if !sourceRefs.isEmpty || omittedSourceRefCount > 0 {
-              infoSection(first: taskList == nil && subagents.isEmpty && backgroundItems.isEmpty && scheduleItems.isEmpty && proof.isEmpty) {
+              infoSection(first: taskList == nil && subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty && scheduleItems.isEmpty && proof.isEmpty) {
                 VStack(alignment: .leading, spacing: 6) {
                   plainHeader(.sources, hint: "\(sourceRefs.count + omittedSourceRefCount)")
                   ForEach(Array(visibleSourceRefs), id: \.self) { source in

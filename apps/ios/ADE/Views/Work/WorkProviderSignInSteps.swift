@@ -181,7 +181,7 @@ struct ProviderSignInStepList: View {
       }
       if controller.awaitingCode {
         HStack(spacing: 8) {
-          TextField(controller.kind == .antigravity ? "Paste the address it ends on" : "Paste the code it shows", text: $code)
+          TextField(controller.kind == .antigravity ? "Paste the code or address" : "Paste the code it shows", text: $code)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .font(.adeMono(13))
@@ -189,8 +189,25 @@ struct ProviderSignInStepList: View {
             .submitLabel(.go)
             .onSubmit { Task { await controller.submit(code: code) } }
             .adeKitField(padding: 10)
-          Button("Finish") {
+          Button {
+            if let pasted = UIPasteboard.general.string {
+              code = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            ADEHaptics.light()
+          } label: {
+            Image(systemName: "doc.on.clipboard")
+              .font(.system(size: 13, weight: .semibold))
+          }
+          .buttonStyle(ADEKitButtonStyle())
+          .accessibilityLabel("Paste from clipboard")
+          Button {
             Task { await controller.submit(code: code) }
+          } label: {
+            if controller.submitting {
+              ProgressView().controlSize(.small).tint(.white)
+            } else {
+              Text("Finish")
+            }
           }
           .buttonStyle(ADEKitButtonStyle(prominent: true))
           .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || controller.submitting)
@@ -202,6 +219,14 @@ struct ProviderSignInStepList: View {
           .font(.system(size: 12))
           .foregroundStyle(ADEColor.textMuted)
           .fixedSize(horizontal: false, vertical: true)
+      }
+      if controller.reconnecting {
+        HStack(spacing: 6) {
+          ProgressView().controlSize(.mini)
+          Text("Reconnecting to your computer…")
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textMuted)
+        }
       }
     }
   }
@@ -221,6 +246,7 @@ struct ProviderSignInSheet: View {
   let onDone: () -> Void
   @StateObject private var controller: WorkProviderSignInController
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.scenePhase) private var scenePhase
   @State private var code = ""
   @State private var signedInAs: String?
   @State private var readDone = false
@@ -305,9 +331,14 @@ struct ProviderSignInSheet: View {
         readDone = true
       }
     }
+    .onAppear { controller.setSceneActive(scenePhase == .active) }
+    .onChange(of: scenePhase) { _, next in
+      controller.setSceneActive(next == .active)
+    }
     .onDisappear {
+      let succeeded = controller.phase == .done
       controller.close()
-      if controller.phase == .done { onDone() }
+      if succeeded { onDone() }
     }
   }
 

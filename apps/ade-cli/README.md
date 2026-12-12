@@ -476,6 +476,7 @@ ade devices --text                                                 # every devic
 ade devices use ios@"Mac mini"                                      # keep this chat's iPhone on that machine; device commands follow it as --machine does (use ios@here to undo)
 ade devices current                                                # this chat's choice per kind
 ade devices use ios@cloud                                          # the ADE Cloud iPhone (any machine; when the account has it), then ade apple … drives it
+ade apple release --machine cloud [--build-number N] [--team ID] # a signed App Store build sent to App Store Connect (TestFlight) with no Mac and no phone; paid plans; the account's App Store Connect key
 ade terminal list --lane lane-id --text
 ade terminal resume --terminal session-id --text
 ade terminal write --terminal session-id --data "y" --submit   # type keys, then Enter; --data reads \n, \r, \t, \\ and \xNN (\x03 is Ctrl+C); --raw sends the text as given
@@ -571,6 +572,8 @@ The device and app commands have their own docs; `ade help <command>` lists ever
 | Commands | Doc |
 | --- | --- |
 | `ade ios-sim …`, `ade apple …` (simulators, live view, per-lane device, iPhone Duo, device log, semantic actions) | [Apple device](../../docs/features/apple-device/README.md) |
+| `daex expo …` (`init` an offline Expo starter, `preview` in Expo Go with Fast Refresh or as a compiled build, `status`, `stop`, `skills`). Preview, status, and stop accept `--machine cloud`. `daex apple scaffold --template expo\|swiftui` scaffolds either starter. | [Apple device](../../docs/features/apple-device/README.md) |
+| `daex apple tunnel <port> --machine cloud`, `tunnel status`, `tunnel stop [port]` | [Cloud iPhone reverse tunnel](../../docs/features/apple-device/ade-cloud-iphone.md#reverse-tunnel-and-expo) |
 | `ade android …` (one emulator per lane, previews, instrumentation tests, SDK images) | [Android device](../../docs/features/android-device/README.md) |
 | `ade mac-desktop …`, `ade screen …` (the lane's own desktop) | [Mac desktop](../../docs/features/mac-desktop/README.md), [Windows desktop](../../docs/features/windows-desktop/README.md) |
 | `ade app-control …` | [App Control](../../docs/features/computer-use/app-control.md) |
@@ -616,7 +619,7 @@ ade usage stats --scope account --force --text     # skip the account fan-out ra
 ade usage stats --since 2026-08-01T00:00:00Z --until 2026-08-08T00:00:00Z --text
 ade usage turns --days 14 --text                   # per-turn ledger (action usage.getTurnUsageSummary): cost and cache by provider, account, model, plus quota burn rates
 ade usage turns --group-by provider --recent 20 --text  # group by provider (default provider_account_model); add this project's 20 newest turns
-ade usage turns --group-by session --provider codex --days 7 --limit 10 --text  # top chats/scouts/subagents/automations with 2x-context flags and cross-machine split (also accepts --account)
+ade usage turns --group-by session --provider codex --days 7 --limit 10 --text  # top chats/scouts/subagents/automations by title and project, fresh vs cached tokens, helper calls, 2x-context flags and cross-machine split (also accepts --account)
 ade router routes --provider codex --limit 20 --text  # rated routes (harness × model × effort) with score, cost, and who bills it
 ade router pick "fix the parser bug" --provider codex --model gpt-6-sol --kind light_edit --text  # dry-run the route the router would pick for one task
 ade router shadow --days 7 --text                     # what the shadow router would have changed for recent subagents (changes no turn)

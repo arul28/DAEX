@@ -1,0 +1,124 @@
+import type { LayerTelemetryEvent } from "../shared/layers/types";
+import { captureError } from "../../../shared/sentry/capture";
+import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
+import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
+
+/**
+ * Maps pure SDK `LayerTelemetryEvent`s to scrubbed Sentry captures (with stable
+ * fingerprints and zero raw paths/PII) and bounded PostHog `ade_feature_used`
+ * events (`layer_boot_fallback`, `layer_quarantined`).
+ */
+
+const CLOSED_LAYER_REASON_RE = /^[a-z0-9_]{1,64}$/;
+
+function safeTagReason(reason: string): string {
+  const normalized = reason.trim().toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
+  return normalized && CLOSED_LAYER_REASON_RE.test(normalized) ? normalized : "unknown";
+}
+
+function mapLayerFallbackOutcome(event: LayerTelemetryEvent): string {
+  if (event.fallbackTarget === "previous_good") return "to_previous_good";
+  if (event.fallbackTarget === "builtin") return "to_builtin";
+  return "fallback";
+}
+
+function mapLayerQuarantineOutcome(event: LayerTelemetryEvent): string {
+  switch (safeTagReason(event.reason)) {
+    case "pre_window_boot_failure":
+      return "pre_window_boot_failure";
+    case "layer_compile_error":
+    case "pre_healthy_uncaught_exception":
+      return "boot_exception";
+    case "native_crash":
+      return "native_crash";
+    default:
+      return "quarantined";
+  }
+}
+
+export function reportLayerTelemetryToSentry(event: LayerTelemetryEvent): void {
+  const reason = safeTagReason(event.reason);
+  const component = event.component;
+  const level: "warning" | "error" = event.kind === "signature_failed"
+    || event.kind === "hash_mismatch"
+    || event.kind === "shim_relaunch"
+    ? "error"
+    : "warning";
+
+  const detail = event.detail ? scrubFreeTextThenCut(event.detail, 240) : null;
+  const message = `Layer ${event.kind} (${component}: ${reason})`;
+
+  captureError(new Error(message), {
+    handled: true,
+    level,
+    tags: {
+      area: "auto_update",
+      surface: "layer_sdk",
+      platform: process.platform,
+      component,
+      layer_event: event.kind,
+      reason,
+      ...(event.fallbackTarget ? { fallback_target: event.fallbackTarget } : {}),
+    },
+    fingerprint: ["auto_update", "layer_sdk", event.kind, component, reason],
+    extra: {
+      component,
+      reason,
+      fallbackTarget: event.fallbackTarget ?? null,
+      strikes: event.strikes ?? null,
+      ...(detail ? { detail } : {}),
+    },
+  });
+}
+
+export function reportLayerTelemetryToAnalytics(
+  analytics: Pick<ProductAnalyticsService, "captureInternal">,
+  event: LayerTelemetryEvent,
+  surface: "desktop" | "cli" = "desktop",
+): void {
+  if (event.kind === "layer_boot_fallback" || event.kind === "shim_relaunch") {
+    const outcome = mapLayerFallbackOutcome(event);
+    analytics.captureInternal({
+      event: "ade_feature_used",
+      surface,
+      properties: {
+        feature: "updates",
+        action: "layer_boot_fallback",
+        outcome,
+        mode: "automatic",
+      },
+      dedupeKey: `updates:layer_boot_fallback:${event.component}:${outcome}:${safeTagReason(event.reason)}`,
+      minimumIntervalMs: 60 * 60_000,
+    });
+    return;
+  }
+
+  if (event.kind === "layer_quarantined") {
+    const outcome = mapLayerQuarantineOutcome(event);
+    analytics.captureInternal({
+      event: "ade_feature_used",
+      surface,
+      properties: {
+        feature: "updates",
+        action: "layer_quarantined",
+        outcome,
+        mode: "automatic",
+      },
+      dedupeKey: `updates:layer_quarantined:${event.component}:${outcome}:${event.layerId ?? "unknown"}`,
+      minimumIntervalMs: 60 * 60_000,
+    });
+  }
+}
+
+export function flushLayerBootTelemetry(args: {
+  events: readonly LayerTelemetryEvent[];
+  analytics?: Pick<ProductAnalyticsService, "captureInternal"> | null;
+  surface?: "desktop" | "cli";
+}): void {
+  for (const event of args.events) {
+    reportLayerTelemetryToSentry(event);
+    if (args.analytics) {
+      reportLayerTelemetryToAnalytics(args.analytics, event, args.surface ?? "desktop");
+    }
+  }
+}

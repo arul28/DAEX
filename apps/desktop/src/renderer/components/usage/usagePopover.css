@@ -72,7 +72,9 @@
 .usage-cockpit-body {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  /* Same rhythm as the tile grid, so the section below the tiles sits exactly
+     one row-gap away instead of an almost-but-not-quite 10px. */
+  gap: 8px;
 }
 
 /* Signature DAEX Cloud dusk-tinted hero strip at the top of the cockpit. */
@@ -115,6 +117,7 @@
 .usage-bento-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
   gap: 8px;
 }
 
@@ -156,8 +159,10 @@
 }
 
 .usage-bento-tile[data-wide="true"] .usage-bento-foot {
+  margin-top: 0;
   border-top: 0;
   padding-top: 0;
+  min-height: 0;
   flex: none;
 }
 
@@ -244,16 +249,23 @@
 
 .usage-bento-hit {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: 6px;
   width: 100%;
-  padding: 4px 10px 9px;
+  padding: 4px 10px 8px;
   border: 0;
+  border-radius: 0 0 11px 11px;
   background: transparent;
   color: inherit;
   font: inherit;
   text-align: left;
   cursor: pointer;
+}
+
+.usage-bento-hit:focus-visible {
+  outline: 1.5px solid color-mix(in srgb, var(--tile-brand) 65%, var(--color-fg));
+  outline-offset: -2px;
 }
 
 .usage-bento-hero {
@@ -300,6 +312,61 @@
   text-overflow: ellipsis;
 }
 
+/* The windows the hero does not show, as compact pills on one fixed-height row:
+   a clock/calendar, the family's own mark, and its headroom. Always reserved
+   on two-column tiles so every tile in a row shares the same rhythm and footer
+   baseline, and the 5-hour allowance is never hidden behind a dropdown. */
+.usage-bento-windows {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  min-height: 20px;
+  min-width: 0;
+}
+.usage-bento-window {
+  display: inline-flex;
+  align-items: center;
+  gap: 3.5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 7%, transparent);
+  background: color-mix(in srgb, var(--color-fg) 4.5%, transparent);
+  font-size: 10.5px;
+  line-height: 1;
+  white-space: nowrap;
+  color: var(--kit-text-2);
+  font-variant-numeric: tabular-nums;
+}
+.usage-bento-window .usage-window-marks {
+  gap: 2.5px;
+}
+.usage-bento-window-kind {
+  color: var(--kit-text-3);
+  font-weight: 500;
+  text-transform: lowercase;
+}
+.usage-bento-window > b {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--color-fg);
+}
+.usage-bento-window[data-level="warn"] > b { color: var(--kit-warn); }
+.usage-bento-window[data-level="crit"] > b { color: var(--kit-crit); }
+.usage-bento-windows-quiet {
+  font-size: 10px;
+  line-height: 1;
+  color: var(--kit-text-3);
+  opacity: 0.72;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .usage-bento-empty {
   font-size: 12px;
   font-weight: 500;
@@ -319,9 +386,12 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding-top: 5px;
+  margin-top: auto;
+  min-height: 21px;
+  padding-top: 6px;
   border-top: 1px solid color-mix(in srgb, var(--color-fg) 6%, transparent);
   font-size: 10.5px;
+  line-height: 1.25;
   color: var(--kit-text-3);
 }
 
@@ -370,11 +440,11 @@
   flex-direction: column;
   gap: 2px;
   border-radius: 12px;
-  border: 1px solid color-mix(in srgb, var(--tile-brand) 32%, var(--kit-panel-edge));
-  border-top: 2px solid color-mix(in srgb, var(--tile-brand) 65%, transparent);
+  border: 1px solid color-mix(in srgb, var(--tile-brand) 30%, var(--kit-panel-edge));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--tile-brand) 28%, transparent);
   background:
-    linear-gradient(180deg, color-mix(in srgb, var(--tile-brand) 8%, transparent) 0%, transparent 48px),
-    color-mix(in srgb, var(--color-fg) 3%, var(--kit-panel-bg));
+    linear-gradient(180deg, color-mix(in srgb, var(--tile-brand) 7%, transparent) 0%, transparent 56px),
+    var(--kit-panel-bg);
   overflow: hidden;
 }
 
@@ -382,7 +452,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 10px 3px;
+  padding: 9px 10px 4px;
 }
 
 .usage-bento-tray-title {
@@ -391,7 +461,7 @@
   color: var(--color-fg);
 }
 
-.usage-provider-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 2px 4px 8px; }
+.usage-provider-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 2px 4px 10px; }
 
 /* One account: its email, then its windows. Accounts in one provider are split
    by a hairline rather than by empty space. */
@@ -430,6 +500,7 @@
 .usage-reset-row { grid-template-areas: "label value"; align-items: center; }
 .usage-reset-row .usage-limit-label { display: inline-flex; align-items: center; gap: 6px; }
 .usage-reset-row .usage-limit-value { display: inline-flex; align-items: center; gap: 3px; }
+.usage-reset-row .usage-limit-value > b { font-size: 12px; font-weight: 600; color: var(--color-fg); }
 .usage-reset-row[data-ready="true"] .usage-limit-label > svg { color: var(--kit-ok); }
 .usage-reset-row[data-ready="true"] .usage-limit-value > b { color: var(--kit-ok); }
 .usage-reset-caret { margin-left: 5px; transition: transform 140ms ease; }
@@ -602,18 +673,36 @@
 .usage-limit-row > .kit-meter { grid-area: meter; }
 .usage-limit-row:hover, .usage-limit-row[aria-expanded="true"] { background: var(--kit-hover); }
 .usage-limit-row:focus-visible { outline: 1px solid color-mix(in srgb, var(--color-fg) 40%, transparent); outline-offset: -1px; }
-.usage-limit-label { grid-area: label; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--kit-text-2); }
+.usage-limit-label { grid-area: label; display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; white-space: nowrap; font-size: 12px; color: var(--kit-text-2); }
+.usage-limit-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.usage-window-marks { display: inline-flex; align-items: center; gap: 3px; flex: none; color: var(--kit-text-3); }
+.usage-window-marks > * { display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.usage-window-marks > svg { display: block; }
+.usage-window-marks .usage-window-family { border-radius: 3px; }
 .usage-limit-value {
   grid-area: value;
   justify-self: end;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
   white-space: nowrap;
   font-size: 11px;
   color: var(--kit-text-3);
   font-variant-numeric: tabular-nums;
 }
-.usage-limit-value > b { font-size: 12px; font-weight: 600; color: var(--color-fg); }
-.usage-limit-row[data-level="warn"] .usage-limit-value > b { color: var(--kit-warn); }
-.usage-limit-row[data-level="crit"] .usage-limit-value > b { color: var(--kit-crit); }
+.usage-window-row .usage-limit-value { color: var(--kit-text-2); }
+.usage-window-row .usage-limit-value > b { font-size: 12.5px; font-weight: 650; color: var(--usage-fill); }
+.usage-limit-left { font-size: 10px; color: var(--kit-text-3); }
+.usage-limit-reset {
+  margin-left: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--kit-text-3) 12%, transparent);
+  font-size: 10px;
+  color: var(--kit-text-2);
+}
+.usage-window-row[data-level="warn"] .usage-limit-value > b { color: var(--kit-warn); }
+.usage-window-row[data-level="crit"] .usage-limit-value > b { color: var(--kit-crit); }
 .usage-limit-sep { margin: 0 5px; opacity: 0.6; }
 
 /* A window's details, floated beside the popover. */

@@ -39,7 +39,7 @@ import {
   type RenderCache,
 } from "../../lib/stableIdentity";
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowBendUpRight, ArrowLeft, CircleNotch, ClockCountdown, CloudArrowUp, Desktop, DeviceMobile, DownloadSimple, GitDiff, GitFork, Hourglass, Lightning, Plus, Terminal, Trash, TreeStructure, Warning, X } from "@phosphor-icons/react";
+import { ArrowBendUpLeft, ArrowBendUpRight, ArrowLeft, CircleNotch, ClockCountdown, CloudArrowUp, Desktop, DeviceMobile, DownloadSimple, GitDiff, GitFork, Hourglass, Lightning, Plus, Terminal, Trash, TreeStructure, Warning, X } from "@phosphor-icons/react";
 import { proofDrawerFocus, type ProofDrawerFocus } from "../../../shared/proofDrawerModel";
 import { providerSupportsPerTaskStop } from "../../../shared/chatStopModes";
 import {
@@ -517,6 +517,8 @@ const ChatHandoffDialogs = lazy(() =>
   import("./ChatHandoffDialogs").then((m) => ({ default: m.ChatHandoffDialogs })),
 );
 import { ChatSourcesPanel } from "./ChatSourcesPanel";
+import { GoalFooterRow } from "./GoalCard";
+import { chatGoalIsLive } from "../../../shared/chatGoals";
 import { deriveChatSources } from "../../../shared/chatSources";
 import {
   CrossMachineArrivalBanner,
@@ -543,6 +545,7 @@ import { settingsRouteFor } from "../settings/settingsManifest";
 import { cardShowsOwnError, readNativeInputCard } from "../../../shared/nativeInputCards";
 import { providerSettingsEntryId, providerSignInKnownBeforeSend, providerSignInSpec, type ProviderSignInNeed } from "./ProviderSignInCard";
 import { AccountSwitchRecoveryCard, ChatSignInCard } from "./ProviderLoginRecoveryCards";
+import { isTransientSignInError } from "../settings/providers/signInTransport";
 import { ComposerNoticeStack, ProviderSignInCardHolder, ProviderSignInStrip } from "./ProviderSignInSlot";
 import { CHAT_AUTH_RECOVERED_EVENT, CHAT_AUTH_RETRY_REJECTED_EVENT, CHAT_RETRY_AUTH_TURN_EVENT } from "./AgentCliAuthCard";
 import { rootAppStoreApi, selectActiveProjectRoot, selectActiveProjectStateKey, useAppStore, useRootAppStore, type WorkDraftCloudTarget } from "../../state/appStore";
@@ -851,6 +854,9 @@ import { repositoryReaderAddress, type StartOnChoice } from "../../../shared/rep
 import { recordStartOnLastMachine } from "./startOnLastMachine";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
+import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
+import { useBot } from "../../state/botsStore";
+import { scoutRoute } from "../bots/useMainScout";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 
 // Card answer timing breadcrumbs (click → closed → host accepted → first provider event) go to the debug log.
@@ -6052,8 +6058,10 @@ export function AgentChatPane({
   // The thread's "N sources" chip opens the drawer with Sources narrowed to
   // that turn; the section's "Show all" clears it.
   const [sourcesTurnFilter, setSourcesTurnFilter] = useState<string | null>(null);
+  const [sourcesRevealNonce, setSourcesRevealNonce] = useState(0);
   const openTurnSources = useCallback((turnId: string) => {
     setSourcesTurnFilter(turnId);
+    setSourcesRevealNonce((current) => current + 1);
     setChatActionsOpen(true);
   }, []);
   const clearSourcesTurnFilter = useCallback(() => setSourcesTurnFilter(null), []);
@@ -9645,20 +9653,62 @@ export function AgentChatPane({
     if (!parentId || parentId === selectedSession?.sessionId) return null;
     // The pane's list holds this lane's chats; the Work list's titles cover a
     // parent it has not loaded.
-    const parentTitle = sessions.find((s) => s.sessionId === parentId)?.title?.trim()
+    const parentSession = sessions.find((s) => s.sessionId === parentId);
+    const parentTitle = parentSession?.title?.trim()
       || sessionTitleById?.get(parentId)?.trim()
       || null;
-    return { parentId, parentTitle, spawnKind: selectedSession?.spawnKind ?? null };
-  }, [selectedSession?.orchestrationParentSessionId, selectedSession?.sessionId, selectedSession?.spawnKind, sessions, sessionTitleById]);
-  // A spawned chat's actions pane leads with its parent's roster (this chat
-  // and its siblings), the pane you clicked it in. The parent's own events
-  // add its runtime subagents when this pane still holds them; the spawned
-  // chats come from the session list either way.
-  const spawnParentEvents = spawnLineage ? eventsBySession[spawnLineage.parentId] ?? null : null;
-  const spawnParentSnapshots = useMemo(
-    () => (spawnParentEvents ? deriveChatSubagentSnapshotsIncremental(null, spawnParentEvents).snapshots : []),
-    [spawnParentEvents],
-  );
+    return { parentId, parentTitle };
+  }, [selectedSession?.orchestrationParentSessionId, selectedSession?.sessionId, sessions, sessionTitleById]);
+  // Where a chat that reports back reports: its parent chat, or the CTO (or a
+  // scout), which lives on its own page and is in no session list. A chat that
+  // does not report back (a peer) gets no parent link: its Work row's hover
+  // card says who started it.
+  const reportingParentBotId = selectedSession?.parentIdentityKey === "cto"
+    ? selectedSession.parentBotId ?? null
+    : null;
+  const reportingParentBot = useBot(reportingParentBotId);
+  const reportingTo = useMemo((): {
+    label: string;
+    title: string;
+    target: { kind: "chat"; parentId: string } | { kind: "page"; route: string };
+    unavailableReason: string | null;
+  } | null => {
+    if (!spawnLineage || selectedSession?.spawnKind !== "subagent") return null;
+    if (selectedSession.parentIdentityKey === "cto") {
+      const name = reportingParentBotId
+        ? reportingParentBot?.name ?? `the ${BRAND.BOT_NOUN}`
+        : "the CTO";
+      return {
+        label: `Reporting to ${name}`,
+        title: `This chat reports back to ${name}. Open ${name}.`,
+        target: { kind: "page", route: reportingParentBotId ? scoutRoute(reportingParentBotId) : "/cto" },
+        unavailableReason: null,
+      };
+    }
+    const name = spawnLineage.parentTitle ?? "its parent chat";
+    // The host's reachability check only knows this machine's chat service (and
+    // this project): a parent on another machine, or one the Work list still
+    // holds, is not "gone". Say the link is dead only when nothing can name it.
+    const parentKnown = Boolean(spawnLineage.parentTitle)
+      || parseForeignCallerSessionId(spawnLineage.parentId) != null;
+    const unavailableReason = selectedSession.orchestrationParentReachable === false && !parentKnown
+      ? "The chat it reports to is no longer available."
+      : null;
+    return {
+      label: `Reporting to ${name}`,
+      title: unavailableReason
+        ?? (spawnLineage.parentTitle ? `This chat reports back to "${spawnLineage.parentTitle}". Open it.` : "This chat reports back to its parent chat. Open it."),
+      target: { kind: "chat", parentId: spawnLineage.parentId },
+      unavailableReason,
+    };
+  }, [
+    reportingParentBot?.name,
+    reportingParentBotId,
+    selectedSession?.orchestrationParentReachable,
+    selectedSession?.parentIdentityKey,
+    selectedSession?.spawnKind,
+    spawnLineage,
+  ]);
 
   // Spawned chats of this chat that are working now: the Stop menu offers to
   // stop them too.
@@ -9668,14 +9718,26 @@ export function AgentChatPane({
     return sessions.filter((s) => s.orchestrationParentSessionId === parentId && s.status === "active").length;
   }, [selectedSession?.sessionId, sessions]);
 
-  // Resolve a spawned child chat's live title so the Subagents pane's spawned-chat
-  // rows read as the chat they open, not the bare runtime name.
-  const resolveSpawnedChatTitle = useCallback(
-    (id: string): string | null => sessionTitleById?.get(id)?.trim()
-      || sessions.find((s) => s.sessionId === id)?.title?.trim()
-      || null,
-    [sessionTitleById, sessions],
-  );
+  // Resolve a spawned child chat's live title so inline cards and Subagents
+  // rows read as the chat they open, not the spawn-time placeholder. Keyed on a
+  // content signature (matching `resolveSpawnedChatProvider` below) so routine
+  // session refreshes never invalidate `AgentChatMessageList` / `EventRow` memo.
+  const spawnedChatTitleSessions = lockedSingleSessionMode ? NO_SPAWNED_CHAT_SESSIONS : sessions;
+  const spawnedChatTitleSignature = spawnedChatTitleSessions
+    .map((session) => `${session.sessionId}\u0000${session.title?.trim() ?? ""}`)
+    .join("\u0001");
+  const resolveSpawnedChatTitle = useMemo(() => {
+    const fallbackTitleById = new Map<string, string>();
+    for (const session of spawnedChatTitleSessions) {
+      const title = session.title?.trim();
+      if (title) fallbackTitleById.set(session.sessionId, title);
+    }
+    return (id: string): string | null => sessionTitleById?.get(id)?.trim()
+      || fallbackTitleById.get(id)
+      || null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the signature +
+    // stabilized `sessionTitleById` are the complete key of this mapping.
+  }, [sessionTitleById, spawnedChatTitleSignature]);
 
   // A spawned child chat can run on a different provider than its parent. Its
   // inline subagent card wears the child's own mark when the session list knows
@@ -10278,10 +10340,15 @@ export function AgentChatPane({
       });
       if (isStale()) return orderAvailableModelIds(deriveConfiguredModelIds(status, { includeDroid: true }));
       return applyAiStatusSnapshot(status);
-    } catch {
+    } catch (statusError) {
       if (isStale()) return [];
-      setAiStatus(null);
-      setProviderConnections(null);
+      // Keep the existing providerConnections across a transient reconnect/
+      // timeout blip so an active in-chat sign-in card is never unmounted and
+      // cancelled mid-flow; only clear on non-transient failures.
+      if (!isTransientSignInError(statusError)) {
+        setAiStatus(null);
+        setProviderConnections(null);
+      }
       // Fall back to direct model discovery probes below.
     }
 
@@ -23475,8 +23542,8 @@ export function AgentChatPane({
   // session summary (kept live by `session_meta_updated`); the editor reads the
   // host's view only when it opens. Every call goes to the rendered chat's own
   // machine. A personal or shared-lane pane's adapter has no chain calls, and
-  // a subagent and a side chat carry no chain (the host's own rule). The CTO
-  // carries one; its settings page edits it too.
+  // a side chat carries no chain (the host's own rule). A chat that reports
+  // back carries its own. The CTO carries one; its settings page edits it too.
   const fallbackChainAvailable = !isBoundScopePane
     && !subagentView
     && Boolean(renderedSessionId && renderedSession && renderedChatRuntimePin)
@@ -23523,6 +23590,9 @@ export function AgentChatPane({
       || cloudWakingSince
       || cloudQueueWait
       || selectedSessionAwaitingInput
+      // An answer to a card is on its way (it wakes the computer): the chat
+      // goes on from it, so nothing was cut short.
+      || closingInputStartedAtMs != null
       || chatComputerGone
       || selectedChatCold
       || selectedDetachedFromTail
@@ -23542,6 +23612,7 @@ export function AgentChatPane({
     chatComputerGone,
     chatComputerResting,
     chatRuntimePin,
+    closingInputStartedAtMs,
     cloudConversationPending,
     cloudQueueWait,
     cloudWakingSince,
@@ -24306,6 +24377,7 @@ export function AgentChatPane({
     <Suspense fallback={null}>
       <ChatSubagentsPanel
       sessionId={selectedSessionId}
+      parentLaneId={selectedSession?.laneId ?? null}
       snapshots={selectedSubagentSnapshots}
       workflowPlans={selectedWorkflowPlans}
       teamCard={teamBoard.available && teamBoard.state.board ? (
@@ -24429,7 +24501,8 @@ export function AgentChatPane({
       capability={selectedSubagentCapability}
       selectedTaskId={subagentView?.taskId ?? null}
       sessionModelLabel={selectedModelDesc?.displayName ?? selectedSession?.model ?? null}
-      goalCard={selectedGoalControls && selectedSessionId ? {
+      sessionProvider={selectedSession?.provider ?? sessionProvider}
+      goalCard={selectedGoalControls && selectedSessionId && chatGoalIsLive(selectedChatGoal) ? {
         goal: selectedChatGoal,
         controls: selectedGoalControls,
         providerLabel: providerDisplayLabel(selectedSession?.provider, "The agent"),
@@ -24777,38 +24850,35 @@ export function AgentChatPane({
       onSwitched={() => void refreshSessions({ force: true }).catch(() => {})}
     />
   ) : null;
-  // Back from a spawned chat to the chat that started it. An open actions pane
-  // stays open there, the way it does when a runtime subagent's view closes.
-  const backToSpawnParent = spawnLineage
+  // Open what this chat reports to. A parent chat opens in Work, and an open
+  // actions pane stays open there, the way it does when a runtime subagent's
+  // view closes. The CTO and scouts open their own page.
+  const openReportingParent = reportingTo && !reportingTo.unavailableReason
     ? () => {
-      if (chatActionsOpen) requestChatActionsPane(spawnLineage.parentId);
-      navigateToSpawnedChat(spawnLineage.parentId, null, chatRuntimePin);
+      const target = reportingTo.target;
+      if (target.kind === "page") {
+        navigate(target.route);
+        return;
+      }
+      if (chatActionsOpen) requestChatActionsPane(target.parentId);
+      navigateToSpawnedChat(target.parentId, null, chatRuntimePin);
     }
     : null;
-  const spawnParentRosterContent = spawnLineage && backToSpawnParent ? (
-    <div data-testid="chat-actions-parent-roster">
+  // One row, not the parent's whole roster: the parent's own pane lists the
+  // chats it manages.
+  const reportingToContent = reportingTo ? (
+    <div data-testid="chat-actions-reporting-to" className="px-2 pb-1 pt-2">
       <button
         type="button"
-        onClick={backToSpawnParent}
-        className="flex w-full min-w-0 items-center gap-1.5 px-4 pb-1 pt-3 text-left font-sans text-[11px] font-medium text-fg/55 transition-colors hover:text-fg/85"
-        title={spawnLineage.parentTitle ? `Back to "${spawnLineage.parentTitle}"` : "Back to the parent chat"}
+        onClick={openReportingParent ?? undefined}
+        disabled={!openReportingParent}
+        aria-disabled={!openReportingParent}
+        className="flex w-full min-w-0 items-center gap-1.5 rounded-md px-2 py-1 text-left font-sans text-[11px] font-medium text-fg/60 transition-colors enabled:hover:bg-fg/[0.035] enabled:hover:text-fg/85 disabled:cursor-not-allowed disabled:text-fg/30"
+        title={reportingTo.title}
       >
-        <ArrowLeft size={12} weight="bold" aria-hidden className="shrink-0" />
-        <span className="min-w-0 truncate">{spawnLineage.parentTitle ?? "Parent chat"}</span>
+        <ArrowBendUpLeft size={12} weight="bold" aria-hidden className="shrink-0" />
+        <span className="min-w-0 truncate">{reportingTo.label}</span>
       </button>
-      <Suspense fallback={null}>
-        <ChatSubagentsPanel
-          sessionId={spawnLineage.parentId}
-          snapshots={spawnParentSnapshots}
-          events={spawnParentEvents ?? EMPTY_CHAT_EVENTS}
-          variant="pane"
-          childChatStatuses={knownChatStatusesById}
-          resolveSpawnedChatTitle={resolveSpawnedChatTitle}
-          selectedChildSessionId={selectedSessionId}
-          onClearSelectedSubagent={backToSpawnParent}
-          shellsPin={chatRuntimePin}
-        />
-      </Suspense>
     </div>
   ) : null;
   const fallbackChainRow = fallbackChainAvailable && selectedSession && selectedSession.sessionId === renderedSessionId ? (
@@ -24825,11 +24895,20 @@ export function AgentChatPane({
         onOpen={openSideChatFromActions}
       />
     ) : null;
+  const goalFooterRow = selectedGoalControls && selectedSession && selectedSession.sessionId === renderedSessionId && !chatGoalIsLive(selectedChatGoal) ? (
+    <GoalFooterRow
+      key={selectedSession.sessionId}
+      providerLabel={providerDisplayLabel(selectedSession.provider, "The agent")}
+      locked={selectedGoalControls.betweenTurns && turnActive}
+      pending={selectedGoalPending}
+      onSet={(objective) => { void runGoalAction(selectedSession.sessionId, "set", objective); }}
+    />
+  ) : null;
   const chatActionsPanelContent = (
     <ChatActionsDrawerPanel
-      footer={sideChatRow || fallbackChainRow || chatAccountNote ? <>{sideChatRow}{fallbackChainRow}{chatAccountNote}</> : null}
+      footer={goalFooterRow || sideChatRow || fallbackChainRow || chatAccountNote ? <>{goalFooterRow}{sideChatRow}{fallbackChainRow}{chatAccountNote}</> : null}
       sections={[
-        spawnParentRosterContent && { key: "parent", content: spawnParentRosterContent },
+        reportingToContent && { key: "parent", content: reportingToContent },
         { key: "agents", content: agentsTabContent },
         (proofArtifactCount > 0 || (proofShowRequested && renderedComputerUseSnapshot)) && { key: "proof", content: proofTabContent, priority: true },
         selectedMission && missionHasContent(selectedMission) && {
@@ -24848,8 +24927,10 @@ export function AgentChatPane({
           key: "sources",
           content: (
             <ChatSourcesPanel
+              key={selectedSessionId ?? "none"}
               sources={selectedChatSources}
               turnId={sourcesTurnFilter}
+              revealNonce={sourcesRevealNonce}
               onShowAll={clearSourcesTurnFilter}
             />
           ),
@@ -25207,6 +25288,7 @@ export function AgentChatPane({
       <ChatActionsToggleBadge
         proofArtifactCount={proofArtifactCount}
         sessionId={selectedSessionId}
+        parentLaneId={selectedSession?.laneId ?? null}
         snapshots={selectedSubagentSnapshots}
         childChatStatuses={knownChatStatusesById}
         runtimeAlive={selectedSession?.runtimeAlive}
@@ -25219,35 +25301,37 @@ export function AgentChatPane({
   // One way back from what covers the chat: a member's transcript goes back to
   // the team board it came from, a subagent's or the board itself to this
   // chat, and a spawned chat to the chat that started it.
-  const headerBack = ((): { label: string; title: string; onBack: () => void } | null => {
+  const headerBack = ((): { label: string; title: string; onBack: (() => void) | null; reporting?: boolean } | null => {
     const toMainThread = { label: "Back to main thread", title: "Back to this chat's main thread" };
     if (subagentView?.teamMember && teamBoard.open) {
       return { label: "Back to team board", title: "Back to this chat's team board", onBack: () => setSubagentView(null) };
     }
     if (subagentView) return { ...toMainThread, onBack: () => setSubagentView(null) };
     if (teamBoard.open) return { ...toMainThread, onBack: teamBoard.closeBoard };
-    if (!backToSpawnParent || !spawnLineage) return null;
-    return {
-      label: `Back to ${spawnLineage.parentTitle ?? "parent chat"}`,
-      title: spawnLineage.parentTitle ? `Back to "${spawnLineage.parentTitle}"` : "Back to the parent chat",
-      onBack: backToSpawnParent,
-    };
+    // The same words and target as the actions pane's row. Shown dimmed with
+    // the reason when the parent is gone.
+    if (!reportingTo) return null;
+    return { label: reportingTo.label, title: reportingTo.title, onBack: openReportingParent, reporting: true };
   })();
   const headerBackAction = cachedForRender(headerSlotCacheRef.current, "leading", [
     subagentView,
     teamBoard.open,
-    spawnLineage,
+    reportingTo,
     chatActionsOpen,
     chatRuntimePin,
   ], () => headerBack ? (
     <button
       type="button"
-      data-testid="chat-header-back"
-      onClick={headerBack.onBack}
-      className="inline-flex min-w-0 max-w-[260px] items-center gap-1.5 rounded-md border border-fg/[0.08] bg-fg/[0.03] px-2 py-1 font-sans text-[11px] font-medium text-fg/75 transition-colors hover:border-fg/[0.16] hover:bg-fg/[0.06] hover:text-fg"
+      data-testid={headerBack.reporting ? "chat-header-reporting-to" : "chat-header-back"}
+      onClick={headerBack.onBack ?? undefined}
+      disabled={!headerBack.onBack}
+      aria-disabled={!headerBack.onBack}
+      className="inline-flex min-w-0 max-w-[260px] items-center gap-1.5 rounded-md border border-fg/[0.08] bg-fg/[0.03] px-2 py-1 font-sans text-[11px] font-medium text-fg/75 transition-colors enabled:hover:border-fg/[0.16] enabled:hover:bg-fg/[0.06] enabled:hover:text-fg disabled:cursor-not-allowed disabled:text-fg/35"
       title={headerBack.title}
     >
-      <ArrowLeft size={12} weight="bold" aria-hidden className="shrink-0" />
+      {headerBack.reporting
+        ? <ArrowBendUpLeft size={12} weight="bold" aria-hidden className="shrink-0" />
+        : <ArrowLeft size={12} weight="bold" aria-hidden className="shrink-0" />}
       <span className="min-w-0 truncate">{headerBack.label}</span>
     </button>
   ) : null);
@@ -27064,6 +27148,7 @@ export function AgentChatPane({
                         sessionModelLabel={subagentView ? null : (selectedSession?.modelId ? getModelById(selectedSession.modelId)?.displayName : null) ?? selectedSession?.model ?? null}
                         sessionProvider={transcriptSessionProvider}
                         resolveSpawnedChatProvider={resolveSpawnedChatProvider}
+                        resolveSpawnedChatTitle={resolveSpawnedChatTitle}
                         runtimePin={chatRuntimePin}
                         className="min-h-0 border-0"
                         surfaceMode={surfaceMode}

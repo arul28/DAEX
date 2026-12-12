@@ -68,6 +68,7 @@ import {
   fetchAdeLatestRelease,
 } from "./githubService";
 import { expectedErrorKind } from "../../../shared/expectedError";
+import { forgetGithubConditionalRequestMemory } from "./githubConditionalRequestStore";
 import { GITHUB_REST_ISSUE_PR_LIST_MAX_PAGES } from "./githubRestPagination";
 import {
   clearGithubCredentialHealth,
@@ -98,6 +99,7 @@ function makeLogger() {
 
 function resetMocks() {
   clearGithubCredentialHealth();
+  forgetGithubConditionalRequestMemory();
   vi.clearAllMocks();
   mockFetch.mockReset();
   runGitMock.mockReset();
@@ -1138,23 +1140,34 @@ describe("githubService.apiRequest", () => {
   });
 
   it("keeps conditional response data isolated by credential", async () => {
+    // A credential with no ETag of its own may send another's: GitHub answers
+    // 304 only when this credential's own body would be the same. Any other
+    // answer is that credential's own, and never answers for the first.
     mockFetch
       .mockResolvedValueOnce(jsonResponse(200, { value: "first" }, { etag: '"first"' }))
       .mockResolvedValueOnce(jsonResponse(200, { value: "second" }, { etag: '"second"' }))
+      .mockResolvedValueOnce(jsonResponse(304, {}))
       .mockResolvedValueOnce(jsonResponse(304, {}));
     const service = makeService();
 
     await service.apiRequest({ method: "GET", path: "/repos/acme/ade", token: "ghp_first" });
-    await service.apiRequest({ method: "GET", path: "/repos/acme/ade", token: "ghp_second" });
+    const second = await service.apiRequest<{ value: string }>({ method: "GET", path: "/repos/acme/ade", token: "ghp_second" });
     const firstAgain = await service.apiRequest<{ value: string }>({
       method: "GET",
       path: "/repos/acme/ade",
       token: "ghp_first",
     });
+    const secondAgain = await service.apiRequest<{ value: string }>({
+      method: "GET",
+      path: "/repos/acme/ade",
+      token: "ghp_second",
+    });
 
-    expect(mockFetch.mock.calls[1]?.[1]?.headers).not.toMatchObject({ "if-none-match": '"first"' });
+    expect(second.data).toEqual({ value: "second" });
     expect(mockFetch.mock.calls[2]?.[1]?.headers).toMatchObject({ "if-none-match": '"first"' });
     expect(firstAgain.data).toEqual({ value: "first" });
+    expect(mockFetch.mock.calls[3]?.[1]?.headers).toMatchObject({ "if-none-match": '"second"' });
+    expect(secondAgain.data).toEqual({ value: "second" });
   });
 
   it("stores and clears GitHub PATs in the shared machine credential store", () => {

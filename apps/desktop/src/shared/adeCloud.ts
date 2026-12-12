@@ -205,7 +205,7 @@ export const CLOUD_APPROVED_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 
 const CLOUD_PHONE_SPEND_ACTION_SET: ReadonlySet<string> = new Set(CLOUD_PHONE_SPEND_ACTIONS);
-const MACHINE_LOCAL_CLOUD_PHONE_ACTIONS: ReadonlySet<string> = new Set(["installApp", "launch", "runTests"]);
+const MACHINE_LOCAL_CLOUD_PHONE_ACTIONS: ReadonlySet<string> = new Set(["installApp", "launch", "runTests", "tunnelStart", "expoPreview"]);
 
 /** True when a `cloud` or `cloud_phone` action runs its own cloud approval gate. */
 export function isCloudSelfApprovedAction(domain: string, action: string): boolean {
@@ -215,7 +215,7 @@ export function isCloudSelfApprovedAction(domain: string, action: string): boole
 
 /**
  * Self-approved cloud actions that act on a selected computer's own files or
- * caches (`cloud.clear_caches`, file-based `cloud_phone` builds/launches).
+ * caches and loopback services (`cloud.clear_caches`, cloud iPhone app launches and tunnels).
  * A remote scout confirms once at home via `confirmDestructive`, and the target
  * brain accepts that remote approval when called over `CTO_REMOTE_CLIENT_NAME`.
  */
@@ -1250,6 +1250,14 @@ export function readCloudReferralSummary(value: unknown): CloudReferralSummary |
     hasReferrer: raw.hasReferrer === true,
     referredState,
   };
+}
+
+/** `POST /cloud/referrals/redeem`'s answer when it took the invite, or null when the answer isn't one. */
+export function readCloudInviteRedeemResult(value: unknown): CloudInviteRedeemResult | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  const referral = readCloudReferralSummary(raw.referral);
+  return raw.result === "accepted" && referral ? { result: "accepted", rewarded: raw.rewarded === true, referral } : null;
 }
 
 /** The server's reason for refusing an invite, or null when it isn't one it gives. */

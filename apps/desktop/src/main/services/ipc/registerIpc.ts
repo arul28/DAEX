@@ -97,6 +97,8 @@ import {
 import { resolveKnownProjectRoot } from "./knownProjectRoots";
 import type { AttemptedProjectRoots } from "./knownProjectRoots";
 import { pathOutsideAllowedDirsError, resolveWithinAllowedDirs } from "./allowedRendererPath";
+import { resolveAllowedHarnessArtifactPath } from "../files/harnessArtifactAccess";
+import type { FilesReadHarnessArtifactArgs, HarnessArtifactContent } from "../../../shared/harnessArtifactPaths";
 import { resolveWithinAllowedProjectRoots } from "./allowedProjectRoot";
 import { redactIpcArgsForChannel, shouldRedactIpcKey } from "./ipcChannelRedaction";
 import type {
@@ -4149,15 +4151,26 @@ export function registerIpc({
     });
     // Pi keeps its user-owned profile outside the project roots. Permit only
     // the three known JSON config files, never arbitrary files under ~/.pi.
+    let targetToOpen = normalized;
     if (!allowed) {
       const pi = resolvePiInstallation();
       const piConfigPaths = [pi.settingsPath, pi.authPath, pi.modelsPath].map((value) => path.resolve(value));
       allowed = piConfigPaths.some((candidate) => pathsEqual(candidate, normalized));
     }
+    // Allow read-only markdown/text harness artifacts (~/.gemini/antigravity-cli/brain/<id>/*.md,
+    // ~/.claude/plans/*.md) strictly after realpath canonicalization and dotfile/symlink validation.
+    if (!allowed) {
+      const canonicalArtifact = (await resolveAllowedHarnessArtifactPath(raw))
+        ?? (await resolveAllowedHarnessArtifactPath(normalized));
+      if (canonicalArtifact) {
+        allowed = true;
+        targetToOpen = canonicalArtifact;
+      }
+    }
     if (!allowed) {
       throw pathOutsideAllowedDirsError();
     }
-    const errorMessage = await shell.openPath(normalized);
+    const errorMessage = await shell.openPath(targetToOpen);
     if (errorMessage) {
       throw new Error(`Failed to open path: ${errorMessage}`);
     }
@@ -5216,6 +5229,9 @@ export function registerIpc({
   let localProjectRegistryForAuthorization: ProjectRegistry | null = null;
   const runtimeBridge = registerRuntimeBridge({
     productAnalyticsService,
+    // Pass the shell's version so remote runtime binary selection/verification
+    // matches bundled standalone runtime binaries; bootstrapRemoteRuntime derives
+    // desktopAppVersion = effectiveAppVersion(appVersion) for RPC handshake & pairing.
     appVersion: app.getVersion(),
     authorizeLocalRuntimeRoot: (session, requestedRootPath) => {
       const binding = session?.binding;
@@ -5292,7 +5308,7 @@ export function registerIpc({
       if (!parentDir) throw new Error("Parent directory is required.");
       const ctx = getCtx();
       try {
-        return await ctx.projectScaffoldService.createLocalProject({ name, parentDir });
+        return await ctx.projectScaffoldService.createLocalProject({ name, parentDir, template: arg?.template });
       } catch (error) {
         return surfaceCodedError(error);
       }
@@ -7633,6 +7649,8 @@ export function registerIpc({
       reviewProfileOverride: arg?.reviewProfileOverride ?? null,
       verboseTrace: Boolean(arg?.verboseTrace),
       dryRun: Boolean(arg?.dryRun),
+      // The desktop's own window: a person pressed Run now.
+      requestedBy: { by: "person" },
     });
   });
 
@@ -7645,7 +7663,7 @@ export function registerIpc({
     const ctx = ensureAutomationContext();
     const mode = arg?.mode === "live" ? "live" : "safe";
     try {
-      const run = await ctx.automationService.runTest(arg);
+      const run = await ctx.automationService.runTest({ ...arg, requestedBy: { by: "person" } });
       captureAutomationTestAnalytics({ analytics: productAnalyticsService, surface: "desktop", mode, outcome: "completed" });
       return run;
     } catch (error) {
@@ -10671,7 +10689,8 @@ export function registerIpc({
     IPC.agentChatRunScheduledWorkNow,
     async (_event, arg: AgentChatRunScheduledWorkNowArgs): Promise<AgentChatRunScheduledWorkNowResult> => {
       const ctx = ensureAgentChatContext();
-      return ctx.agentChatService.runScheduledWorkNow(arg);
+      // The desktop window is the person.
+      return ctx.agentChatService.runScheduledWorkNow({ sessionId: arg.sessionId, scheduleId: arg.scheduleId, requestedBy: "person" });
     },
   );
 
@@ -12662,6 +12681,18 @@ export function registerIpc({
     );
   });
 
+  handle(IPC.filesReadHarnessArtifact, async (_event, arg: FilesReadHarnessArtifactArgs): Promise<HarnessArtifactContent> => {
+    const ctx = ensureFileContext();
+    return await withIpcTiming(
+      ctx,
+      "files.readHarnessArtifact",
+      async () => await ctx.fileService.readHarnessArtifact(arg),
+      {
+        pathLength: typeof arg?.path === "string" ? arg.path.length : 0,
+      },
+    );
+  });
+
   handle(IPC.filesGitBlame, async (_event, arg: FilesGitBlameArgs): Promise<FilesGitBlameResult> => {
     const ctx = ensureFileContext();
     return await withIpcTiming(
@@ -13755,8 +13786,8 @@ export function registerIpc({
    * route (no project bound). The time limit is the action's in the table.
    */
   const callLocalMachineDomain = async (
-    route: "providerLogins.call" | "passwords.call",
-    domain: "provider_logins" | "passwords",
+    route: "providerLogins.call" | "passwords.call" | "appStoreConnect.call",
+    domain: "provider_logins" | "passwords" | "app_store_connect",
     action: string,
     args: unknown,
   ): Promise<unknown> => {
@@ -13845,6 +13876,20 @@ export function registerIpc({
       throw new AdeExpectedError(PASSWORDS_PERSON_CHECK_DECLINED, "user");
     }
     return await callLocalMachineDomain("passwords.call", "passwords", action, args);
+  });
+
+  // Settings › Integrations › App Store Connect: always this computer's brain,
+  // through its machine route. The key goes in (`connect`), never out.
+  const APP_STORE_CONNECT_CALL_ACTIONS: ReadonlySet<string> = new Set([
+    "getStatus", "connect", "verify", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
+    "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+  ]);
+  handle(IPC.appStoreConnectCall, async (_event, arg: unknown): Promise<unknown> => {
+    const { action, args } = readActionRequest(arg);
+    if (!APP_STORE_CONNECT_CALL_ACTIONS.has(action)) {
+      throw new Error(`app_store_connect has no ${action || "?"} action.`);
+    }
+    return await callLocalMachineDomain("appStoreConnect.call", "app_store_connect", action, args);
   });
 
   // Settings › Passwords & Secrets › Reveal / Copy. The person proves it is them first;

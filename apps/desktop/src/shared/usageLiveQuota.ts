@@ -46,10 +46,13 @@ export type PooledLiveQuota = {
 export function poolLiveQuota(
   environments: readonly AdeUsageLiveEnvironment[],
   selectedMachineKeys?: ReadonlySet<string> | null,
+  nowMs?: number,
 ): PooledLiveQuota {
   const selected = selectedMachineKeys ?? null;
   const accountsByKey = new Map<string, UsageAccount>();
   const windowsByKey = new Map<string, UsageWindow>();
+  /** The named and legacy windows of each account + provider + window type. */
+  const typeGroups = new Map<string, { labelled: UsageWindow[]; plain: UsageWindow[] }>();
 
   for (const environment of environments) {
     if (selected && !selected.has(environment.machineKey)) continue;
@@ -82,10 +85,36 @@ export function poolLiveQuota(
       const dedupeKey = `${accountKey}\x00${window.provider}\x00${windowLabel(window)}`;
       if (windowsByKey.has(dedupeKey)) continue;
       windowsByKey.set(dedupeKey, window);
+      const typeKey = `${accountKey}\x00${window.provider}\x00${window.windowType}`;
+      const group = typeGroups.get(typeKey) ?? { labelled: [], plain: [] };
+      if (window.label?.trim()) group.labelled.push(window);
+      else group.plain.push(window);
+      typeGroups.set(typeKey, group);
     }
   }
 
-  return { windows: [...windowsByKey.values()], accounts: [...accountsByKey.values()] };
+  // A machine on an older build reports one aggregate `Weekly` (and `5-hour`)
+  // per login where this build reports named buckets. Pooling both would show
+  // a third, phantom card whose number is the old merged reading. The named
+  // buckets are the same quota read properly, so the aggregate is dropped —
+  // unless every named reading has already reset and only the old aggregate is
+  // still live, in which case the expired buckets are the redundant pair.
+  const suppressed = new Set<UsageWindow>();
+  const live = (window: UsageWindow): boolean => {
+    if (nowMs == null) return true;
+    const at = Date.parse(window.resetsAt);
+    return !Number.isFinite(at) || at > nowMs;
+  };
+  for (const group of typeGroups.values()) {
+    if (!group.labelled.length || !group.plain.length) continue;
+    if (!group.labelled.some(live) && group.plain.some(live)) {
+      for (const window of group.labelled) suppressed.add(window);
+      continue;
+    }
+    for (const window of group.plain) suppressed.add(window);
+  }
+
+  return { windows: [...windowsByKey.values()].filter((window) => !suppressed.has(window)), accounts: [...accountsByKey.values()] };
 }
 
 /** One peer machine's live quota, as its last account refresh reported it. */

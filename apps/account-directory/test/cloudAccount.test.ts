@@ -7,6 +7,7 @@ import { handleAccountLanesRequest } from "../src/accountLanes/routes";
 import { handleCloudBillingPublicRequest, reportExtraHours } from "../src/cloud/billing";
 import { enforcePhoneAllowance, handleNomacWebhook, runPhoneChecks } from "../src/cloud/phones";
 import { revylSpentMicros } from "../src/cloud/phoneRoute";
+import { APP_MULTIPART_BYTES, APP_UPLOAD_SESSIONS_PER_APP, APP_UPLOADS_PER_DAY } from "../src/cloud/phoneRevylBuild";
 import { deleteCloudAccount } from "../src/cloud/accountDeletion";
 import { CLOUD_BACKUP_MAX_ACCOUNT_BYTES, CLOUD_BACKUP_MAX_BYTES, CLOUD_BACKUP_MAX_PART_BYTES, CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_CAPSULE_MAX_PART_BYTES, CLOUD_CHAT_MAX_ACCOUNT_BYTES, CLOUD_CHAT_MAX_PART_BYTES, CLOUD_CHAT_MESSAGE_TTL_MS, CLOUD_CHAT_PROOF_MAX_BYTES, CLOUD_CHAT_PROOF_MAX_PER_CHAT, CLOUD_LAUNCH_MAX_DRAFT_BYTES_PER_ACCOUNT, CLOUD_LAUNCH_MAX_FILE_BYTES, CLOUD_LAUNCH_MAX_OPEN_DRAFTS, CLOUD_SESSION_MAX_BYTES, CLOUD_OUTSIDE_AGENT_FREE_MESSAGE, CLOUD_MAC_SHAPE, CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION, CLOUD_FREE_MODELS_TERMS_VERSION, type CloudAccountState, type CloudPhoneState, type CloudCopyRecord, type CloudFreeRecord, type CloudMoveRecord, type CloudIdleHeldKind, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT_KEPT, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER, CLOUD_LAUNCH_ZEN_QUERY, CLOUD_LAUNCH_CLEANUP_DELETE_REASON, CLOUD_COMPUTER_KEPT_CODE, CLOUD_LAUNCH_FAILED_COMPUTER_KEPT, CLOUD_COMPUTER_DELETE_OWED_CODE, CLOUD_LAUNCH_DELETE_OWED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_CODE_REFUSED, CLOUD_SIGN_IN_MAX_CODES, CLOUD_SIGN_IN_TOO_MANY_CODES, CLOUD_LAUNCH_COMPUTER_STOPPED, CLOUD_LAUNCH_OUT_OF_CREDITS, CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT, CLOUD_MAC_START_FAILED_SENTENCES, CLOUD_PR_WAKE_MAX_AGE_MS, type CloudModelCatalog, CLOUD_MAC_DRIVE_SAVING_SENTENCE, CLOUD_MAC_VIEW_NOT_A_MAC_SENTENCE, CLOUD_MAC_VIEW_STARTING_SENTENCE, CLOUD_MAC_VIEW_STOPPED_SENTENCE } from "../src/cloud/contract";
 import { deleteAllAccountChats } from "../src/cloud/chats";
@@ -3029,6 +3030,39 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect(harness.rows("select 1 from cloud_earned_hours")).toEqual([]);
   });
 
+  it("end to end over the routes: a friend redeems the referrer's link, and their first saved cloud chat pays both 20 hours, once", async () => {
+    harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 9).toString("base64");
+    harness.env.CLOUD_CHATS = memoryBucket();
+    seedAccount(harness, OWNER);
+    seedAccount(harness, OTHER, { created_at: NOW - DAY, updated_at: NOW - DAY });
+    seedComputer(harness, { user_id: OTHER, machine_key: "key-friend" });
+    provide(harness);
+    const summary = async (user: string) => (await (await harness.send(user, "GET", "/cloud/referrals")).json()) as Record<string, unknown>;
+
+    // The friend pastes the whole link the referrer copied, not just the code.
+    const link = String((await summary(OWNER)).link);
+    const redeemed = await harness.send(OTHER, "POST", "/cloud/referrals/redeem", { code: link });
+    expect(redeemed.status).toBe(200);
+    expect(await redeemed.json()).toMatchObject({ result: "accepted", rewarded: false, referral: { hasReferrer: true, referredState: "pending" } });
+    expect(harness.rows("select 1 from cloud_earned_hours")).toEqual([]);
+    // An app retrying after a lost answer: the same code again is the invite it has, accepted with nothing written.
+    const repeated = await harness.send(OTHER, "POST", "/cloud/referrals/redeem", { code: link });
+    expect(repeated.status).toBe(200);
+    expect(await repeated.json()).toMatchObject({ result: "accepted", rewarded: false, referral: { hasReferrer: true, referredState: "pending" } });
+
+    // A chat saved from the friend's own cloud computer is the proof it ran there; later saves pay nothing more.
+    const savePart = (seq: number) => harness.send(OTHER, "PUT", `/cloud/chats/key-friend/c1/parts/${seq}`, {
+      instanceId: INSTANCE, text: "{}\n", row: { lastSeq: seq, laneId: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", projectKey: "github.com/acme/widgets", provider: "claude", model: "claude-sonnet" },
+    });
+    expect((await savePart(1)).status).toBe(200);
+    expect((await savePart(2)).status).toBe(200);
+
+    expect(grants(OTHER)).toEqual([{ reason: "referral_friend", milli: 20_000 }]);
+    expect(grants(OWNER)).toEqual([{ reason: "referral_referrer", milli: 20_000 }]);
+    expect(await summary(OTHER)).toMatchObject({ hasReferrer: true, referredState: "rewarded", canEnterCode: false });
+    expect(await summary(OWNER)).toMatchObject({ friendsJoined: 1, rewardsPaid: 1, hoursEarnedMilli: 20_000 });
+  });
+
   /* ---- The free plan's GitHub rules (`freePlanGithub.ts`) ---- */
 
   const GH_API = "https://github-api.test";
@@ -3189,27 +3223,165 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect(githubClaims()).toEqual([{ github_user_id: 77, user_id: OWNER }]);
   });
 
-  it("GitHub down holds the hours and asks again after a wait; a revoked GitHub account means connect again", async () => {
+  it("GitHub down holds the hours and asks again after a wait (15s, 30s, 5m); a revoked GitHub account means connect again", async () => {
     withGithub();
     seedAccount(harness, OWNER);
     seedAccount(harness, OTHER);
     await connectGithub(OWNER, 77, null);
-    githubUser.push(() => new Response("busy", { status: 502 }));
+    githubUser.push(
+      () => new Response("busy", { status: 502 }),
+      () => new Response("busy", { status: 502 }),
+      () => new Response("busy", { status: 502 }),
+    );
 
+    // 1st failure -> 15s retry wait.
     expect((await stateOf()).freePlan?.github?.state).toBe("checking");
     expect(included()).toBe(0);
-    // Inside the wait, no second call to GitHub; after it, GitHub answers and the hours come back.
-    clock += 60_000;
+    clock += 10_000;
     expect((await stateOf()).freePlan?.github?.state).toBe("checking");
     expect(githubCalls).toBe(1);
-    clock += 5 * 60_000;
+    // After 15s -> 2nd failure -> 30s retry wait.
+    clock += 5_000;
+    expect((await stateOf()).freePlan?.github?.state).toBe("checking");
+    expect(githubCalls).toBe(2);
+    clock += 20_000;
+    expect((await stateOf()).freePlan?.github?.state).toBe("checking");
+    expect(githubCalls).toBe(2);
+    // After 30s -> 3rd failure -> 5m retry wait.
+    clock += 10_000;
+    expect((await stateOf()).freePlan?.github?.state).toBe("checking");
+    expect(githubCalls).toBe(3);
+    clock += 60_000;
+    expect((await stateOf()).freePlan?.github?.state).toBe("checking");
+    expect(githubCalls).toBe(3);
+    // After 5m -> GitHub answers and the hours come back.
+    clock += 4 * 60_000;
     expect((await stateOf()).freePlan?.github?.state).toBe("ok");
-    expect([githubCalls, included()]).toEqual([2, 50_000]);
+    expect([githubCalls, included()]).toEqual([4, 50_000]);
 
     // A GitHub account deleted (or the App revoked) before its age was read: connect GitHub again.
     await connectGithub(OTHER, 99, null);
     githubUser.push(() => new Response("{}", { status: 401 }));
     expect((await stateOf(OTHER)).freePlan?.github?.state).toBe("no_github");
+  });
+
+  it("Clerk verified oauth_github identity unlocks free plan via public GitHub profile without a GitHub App grant, enforcing age, uniqueness, blocklist, and verification", async () => {
+    withGithub();
+    Object.assign(harness.env, { CLERK_SECRET_KEY: "sk_test_clerk", RESEND_API_KEY: "resend-key", CLOUD_ALERT_EMAIL: "owner@example.test" });
+    seedAccount(harness, OWNER);
+    seedAccount(harness, OTHER);
+    const clerkUsers = new Map<string, () => Response>();
+    let clerkCalls = 0;
+    const publicGithubCalls: Array<{ url: string; auth: string | null; ua: string | null; accept: string | null }> = [];
+    const inner = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.startsWith("https://api.clerk.com/v1/users/")) {
+        clerkCalls += 1;
+        const userId = decodeURIComponent(url.slice("https://api.clerk.com/v1/users/".length));
+        const handler = clerkUsers.get(userId);
+        return handler ? handler() : new Response("{}", { status: 404 });
+      }
+      if (url.startsWith(`${GH_API}/user/`)) {
+        const headers = new Headers(init?.headers);
+        publicGithubCalls.push({
+          url,
+          auth: headers.get("authorization"),
+          ua: headers.get("user-agent"),
+          accept: headers.get("accept"),
+        });
+        const next = githubUser.shift();
+        return next ? next() : new Response("{}", { status: 404 });
+      }
+      return inner(input, init);
+    });
+
+    // 1. Unverified oauth_github external account is ignored -> stays no_github.
+    clerkUsers.set(OWNER, () => new Response(JSON.stringify({
+      id: OWNER,
+      external_accounts: [{ provider: "oauth_github", provider_user_id: "501", username: "unverified-gh", verification: { status: "unverified" } }],
+    }), { status: 200 }));
+    expect([(await stateOf(OWNER)).freePlan?.github?.state, included(OWNER), githubClaims()]).toEqual(["no_github", 0, []]);
+    expect(publicGithubCalls).toHaveLength(0);
+    expect(clerkCalls).toBe(1);
+
+    // 2. Verified oauth_github account younger than 30 days -> too_new with accurate oldEnoughAt & githubLogin,
+    // no Clerk token sent to GitHub, and one Clerk call reused across settle + freePlanGithubOf + freeModelsLockOf + immediate re-read.
+    clock += 31_000;
+    clerkCalls = 0;
+    clerkUsers.set(OWNER, () => new Response(JSON.stringify({
+      id: OWNER,
+      external_accounts: [{ provider: "oauth_github", provider_user_id: "502", username: "young-gh", verification: { status: "verified" } }],
+    }), { status: 200 }));
+    githubUser.push(() => new Response(JSON.stringify({ id: 502, login: "young-gh", created_at: new Date(clock - 10 * DAY).toISOString() }), { status: 200 }));
+    const tooNew = await stateOf(OWNER);
+    expect(tooNew.freePlan?.github).toMatchObject({ state: "too_new", canUnlockWithCard: true, oldEnoughAt: clock + 20 * DAY, githubLogin: "young-gh" });
+    expect(included(OWNER)).toBe(0);
+    expect(clerkCalls).toBe(1);
+    expect((await stateOf(OWNER)).freePlan?.github?.state).toBe("too_new");
+    expect(clerkCalls).toBe(1);
+    expect(publicGithubCalls).toEqual([{
+      url: `${GH_API}/user/502`,
+      auth: null,
+      ua: "DAEX-account-directory",
+      accept: "application/vnd.github+json",
+    }]);
+
+    // 3. Verified oauth_github account >= 30 days old unlocks free plan, persists age, and claims github_user_id.
+    clock += 31_000;
+    clerkUsers.set(OWNER, () => new Response(JSON.stringify({
+      id: OWNER,
+      external_accounts: [{ provider: "oauth_github", provider_user_id: "503", username: "veteran-gh", verification: { status: "verified" } }],
+    }), { status: 200 }));
+    githubUser.push(() => new Response(JSON.stringify({ id: 503, login: "veteran-gh", created_at: new Date(clock - 45 * DAY).toISOString() }), { status: 200 }));
+    expect([(await stateOf(OWNER)).freePlan?.github?.state, included(OWNER)]).toEqual(["ok", 50_000]);
+    expect(githubClaims()).toEqual([{ github_user_id: 503, user_id: OWNER }]);
+    expect(harness.row("select github_created_at from github_account_ages where github_user_id = 503")).toEqual({ github_created_at: clock - 45 * DAY });
+
+    // 4. Second DAEX account with the same Clerk-verified GitHub id is refused as used.
+    clerkUsers.set(OTHER, () => new Response(JSON.stringify({
+      id: OTHER,
+      external_accounts: [{ provider: "oauth_github", provider_user_id: "503", username: "veteran-gh", verification: { status: "verified" } }],
+    }), { status: 200 }));
+    expect([(await stateOf(OTHER)).freePlan?.github?.state, included(OTHER)]).toEqual(["used", 0]);
+
+    // 5. Transient Clerk outage fails closed (checking, 0 hours) for a new account, and is not cached.
+    seedAccount(harness, NEWCOMER);
+    clerkUsers.set(NEWCOMER, () => new Response("down", { status: 503 }));
+    expect([(await stateOf(NEWCOMER)).freePlan?.github?.state, included(NEWCOMER)]).toEqual(["checking", 0]);
+
+    // 6. Hidden/404 GitHub profile (e.g. EMU) records backoff, holds no_github without hammering GitHub or oscillating.
+    const callsBefore404 = publicGithubCalls.length;
+    clerkUsers.set(NEWCOMER, () => new Response(JSON.stringify({
+      id: NEWCOMER,
+      external_accounts: [{ provider: "oauth_github", provider_user_id: "505", username: "emu-gh", verification: { status: "verified" } }],
+    }), { status: 200 }));
+    githubUser.push(() => new Response("{}", { status: 404 }));
+    expect([(await stateOf(NEWCOMER)).freePlan?.github?.state, included(NEWCOMER)]).toEqual(["no_github", 0]);
+    expect(publicGithubCalls.length).toBe(callsBefore404 + 1);
+    clock += 5_000;
+    expect((await stateOf(NEWCOMER)).freePlan?.github?.state).toBe("no_github");
+    expect(publicGithubCalls.length).toBe(callsBefore404 + 1);
+
+    // 7. Blocked GitHub id via Clerk is refused as used and alerts owner once.
+    clock += 31_000;
+    harness.insert("cloud_blocks", { user_id: "user_bad", github_user_id: 504, reason: "abuse", created_at: clock });
+    clerkUsers.set(NEWCOMER, () => new Response(JSON.stringify({
+      id: NEWCOMER,
+      external_accounts: [{ provider: "oauth_github", provider_user_id: "504", username: "blocked-gh", verification: { status: "verified" } }],
+    }), { status: 200 }));
+    expect([(await stateOf(NEWCOMER)).freePlan?.github?.state, included(NEWCOMER)]).toEqual(["used", 0]);
+    expect(providerCalls(harness, /POST https:\/\/api\.resend\.com\/emails$/).some((call) => /blocked GitHub account/.test(String(call.body?.subject)))).toBe(true);
+
+    // 8. Grandfathered exempt account with only Clerk oauth_github still claims its GitHub id so another account can't reuse it.
+    clock += 31_000;
+    harness.exec("update cloud_accounts set free_github_exempt = 1 where user_id = ?", OTHER);
+    clerkUsers.set(OTHER, () => new Response(JSON.stringify({
+      id: OTHER,
+      external_accounts: [{ provider: "oauth_github", provider_user_id: "506", username: "exempt-gh", verification: { status: "verified" } }],
+    }), { status: 200 }));
+    expect([(await stateOf(OTHER)).freePlan?.github?.state, included(OTHER)]).toEqual(["ok", 50_000]);
+    expect(githubClaims()).toContainEqual({ github_user_id: 506, user_id: OTHER });
   });
 
   /** Stripe's signed webhook, as the billing tests send it. */
@@ -8002,12 +8174,57 @@ describe("ADE Cloud iPhone", () => {
 
   const startPhone = (needs?: string[]) => harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac", "revyl"], ...(needs ? { needs } : {}) });
 
+  it("gives tunnel-only credentials to the owner of the live tunnel-capable phone", async () => {
+    seedPhoneAccount();
+    harness.env.CLOUD_PHONE_ACCESS = "all";
+    harness.env.REVYL_PARTNER_API_KEY = "rvl_test";
+    const path = "/cloud/phone/tunnel";
+    const phoneId = "ses_tunnel";
+    const endpoint = "wss://relay.example/tunnel";
+    const inner = harness.net.fetchStub;
+    let issued = 0;
+    let includeAccountKey = false;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url !== `https://nomac.app/api/v1/simulator/sessions/${phoneId}/tunnel`) return inner(input, init);
+      expect(init?.method).toBe("POST");
+      expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${harness.env.NOMAC_API_KEY}`);
+      issued += 1;
+      return Response.json({
+        url: endpoint,
+        protocol: "relay.example",
+        token: includeAccountKey ? harness.env.NOMAC_API_KEY : "short-lived-session-ticket",
+        provider: "nomac",
+        apiKey: harness.env.NOMAC_API_KEY,
+      });
+    });
+    const open = (caller: string, id = phoneId) => harness.send(caller, "POST", path, { phoneId: id });
+    expect((await handleCloudRequest(new Request(`https://directory.test${path}`, { method: "POST" }), harness.env)).status).toBe(401);
+    expect((await open(OWNER)).status).toBe(409);
+
+    seedPhone(phoneId, 0, clock, "live");
+    expect((await open(OTHER)).status).toBeGreaterThanOrEqual(400);
+    expect((await open(OWNER, "different-phone")).status).toBe(409);
+
+    harness.exec("update cloud_phones set provider = 'nomac', ready_at = null where phone_id = ?", phoneId);
+    const response = await open(OWNER);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({ provider: "nomac", url: endpoint, protocol: "relay.example", token: "short-lived-session-ticket" });
+    includeAccountKey = true;
+    const leaked = await open(OWNER);
+    expect(leaked.status).toBe(502);
+    expect(await leaked.text()).not.toContain(harness.env.NOMAC_API_KEY);
+    expect(issued).toBe(2);
+  });
+
   it.each([
     { name: "a paid plan starts on NoMac first", pick: "auto", free: false, revyl: "on", nomac: "ok", needs: undefined, status: 200, code: null, asked: ["nomac"], phones: 1, revylSpentUsd: 0 },
     { name: "a definite NoMac refusal hands a paid start to Revyl", pick: "auto", free: false, revyl: "on", nomac: "refused", needs: undefined, status: 503, code: "phone_unavailable", asked: ["nomac", "revyl"], phones: 0, revylSpentUsd: 0 },
     { name: "a NoMac 5xx may hide a phone it made: no second start", pick: "auto", free: false, revyl: "on", nomac: "down", needs: undefined, status: 502, code: "phone_unavailable", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a NoMac timeout may hide a phone it made: no second start", pick: "auto", free: false, revyl: "on", nomac: "timeout", needs: undefined, status: 502, code: "phone_unavailable", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a free plan's phone is NoMac's alone", pick: "auto", free: true, revyl: "on", nomac: "ok", needs: undefined, status: 200, code: null, asked: ["nomac"], phones: 1, revylSpentUsd: 0 },
+    { name: "a tunnel can start on a Free phone", pick: "auto", free: true, revyl: "on", nomac: "ok", needs: ["tunnel"], status: 200, code: null, asked: ["nomac"], phones: 1, revylSpentUsd: 0 },
+    { name: "a Paid tunnel falls back to Revyl when NoMac refuses", pick: "auto", free: false, revyl: "on", nomac: "refused", needs: ["tunnel"], status: 503, code: "phone_unavailable", asked: ["nomac", "revyl"], phones: 0, revylSpentUsd: 0 },
     { name: "a free plan NoMac refuses is told it is busy, never sent to Revyl", pick: "auto", free: true, revyl: "on", nomac: "refused", needs: undefined, status: 503, code: "phone_busy", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a free plan's lost NoMac answer is not called busy", pick: "auto", free: true, revyl: "on", nomac: "down", needs: undefined, status: 502, code: "phone_unavailable", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a paid start that needs what only Revyl does goes straight to Revyl", pick: "auto", free: false, revyl: "on", nomac: "ok", needs: ["perf"], status: 503, code: "phone_unavailable", asked: ["revyl"], phones: 0, revylSpentUsd: 0 },
@@ -8016,7 +8233,7 @@ describe("ADE Cloud iPhone", () => {
     { name: "a paid plan past its Revyl limit is busy for a need only Revyl does, never on NoMac that can't", pick: "auto", free: false, revyl: "on", nomac: "ok", needs: ["orientation"], status: 503, code: "phone_busy", asked: [], phones: 1, revylSpentUsd: 20 },
     { name: "needs no one phone does start nothing", pick: "auto", free: false, revyl: "on", nomac: "ok", needs: ["tests", "perf"], status: 409, code: "phone_lacks", asked: [], phones: 0, revylSpentUsd: 0 },
     { name: "a need both do stays on NoMac first", pick: "auto", free: false, revyl: "on", nomac: "ok", needs: ["launchEnv"], status: 200, code: null, asked: ["nomac"], phones: 1, revylSpentUsd: 0 },
-    { name: "a tester's pick that can't do a need starts nothing", pick: "revyl", free: false, revyl: "on", nomac: "ok", needs: ["tests"], status: 409, code: "phone_lacks", asked: [], phones: 0, revylSpentUsd: 0 },
+    { name: "a tester's soft preference falls back to the capable provider when its preferred provider lacks a need", pick: "revyl", free: false, revyl: "on", nomac: "ok", needs: ["tests"], status: 200, code: null, asked: ["nomac"], phones: 1, revylSpentUsd: 0 },
     { name: "a fallback that can't do a need is left out", pick: "auto", free: false, revyl: "on", nomac: "refused", needs: ["tests"], status: 400, code: "phone_unavailable", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a tester's NoMac pick never falls back to Revyl", pick: "nomac", free: false, revyl: "on", nomac: "refused", needs: undefined, status: 400, code: "phone_unavailable", asked: ["nomac"], phones: 0, revylSpentUsd: 0 },
     { name: "a tester's Revyl pick goes to Revyl, on a free plan too", pick: "revyl", free: true, revyl: "on", nomac: "ok", needs: undefined, status: 503, code: "phone_unavailable", asked: ["revyl"], phones: 0, revylSpentUsd: 0 },
@@ -8039,6 +8256,248 @@ describe("ADE Cloud iPhone", () => {
     if (code === "phone_busy") expect(error?.message.includes("paid plan")).toBe(free);
     expect(calls).toEqual(asked);
     expect(harness.rows("select phone_id from cloud_phones where user_id = ?", OWNER)).toHaveLength(phones);
+  });
+
+  it("enforces strictProvider: true when a tester opts out of soft preference fallback", async () => {
+    seedPhoneTester("revyl", "on");
+    const calls = phoneStartNetwork("ok");
+    const strict = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac", "revyl"], needs: ["tests"], strictProvider: true });
+    expect(strict.status).toBe(409);
+    const body = await strict.json() as { error: { code: string; message: string } };
+    expect(body.error.code).toBe("phone_lacks");
+    expect(body.error.message).not.toMatch(/nomac|revyl/i);
+    expect(calls).toEqual([]);
+  });
+
+  it("provisions, heartbeats, and revokes Revyl relays on /cloud/phone/tunnel", async () => {
+    seedPhoneTester("revyl", "on");
+    harness.insert("cloud_phone_revyl", { user_id: OWNER, external_id: `ade-${OWNER}`, app_id: null, created_at: clock, updated_at: clock });
+    seedPhone("rev_1", 0, clock, "live", false, { provider: "revyl" });
+    const inner = harness.net.fetchStub;
+    const relayCalls: Array<{ method: string; url: string; body?: unknown }> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("/session-credentials")) {
+        return new Response(JSON.stringify({ credential: { secret: "rvs_test" } }), { status: 201 });
+      }
+      if (url.startsWith("https://backend.revyl.ai/api/v1/hotreload/relays")) {
+        const method = init?.method ?? "GET";
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        relayCalls.push({ method, url, body });
+        if (method === "POST" && url.endsWith("/hotreload/relays")) {
+          return Response.json({
+            relay_id: "rel_abc",
+            public_url: "https://relay.revyl.ai/r/rel_abc",
+            connect_url: "wss://relay.revyl.ai/connect/rel_abc",
+            connect_token: "ct_secret",
+            expires_at: new Date(clock + 600_000).toISOString(),
+          });
+        }
+        if (method === "POST" && url.endsWith("/rel_abc/heartbeat")) {
+          return Response.json({ active: true });
+        }
+        if (method === "DELETE" && url.endsWith("/rel_abc")) {
+          return new Response(null, { status: 204 });
+        }
+      }
+      return inner(input, init);
+    });
+
+    const created = await harness.send(OWNER, "POST", "/cloud/phone/tunnel", { phoneId: "rev_1" });
+    expect(created.status).toBe(200);
+    expect(await created.json()).toEqual({
+      provider: "revyl",
+      relayId: "rel_abc",
+      publicUrl: "https://relay.revyl.ai/r/rel_abc",
+      connectUrl: "wss://relay.revyl.ai/connect/rel_abc",
+      connectToken: "ct_secret",
+      expiresAt: new Date(clock + 600_000).toISOString(),
+    });
+
+    const hb = await harness.send(OWNER, "POST", "/cloud/phone/tunnel", { action: "heartbeat", phoneId: "rev_1", relayId: "rel_abc" });
+    expect(hb.status).toBe(200);
+    expect(await hb.json()).toEqual({ ok: true, active: true, relayId: "rel_abc", expiresAt: null });
+
+    const rev = await harness.send(OWNER, "POST", "/cloud/phone/tunnel", { action: "revoke", phoneId: "rev_1", relayId: "rel_abc" });
+    expect(rev.status).toBe(200);
+    expect(await rev.json()).toEqual({ ok: true, relayId: "rel_abc" });
+    expect(relayCalls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      "POST https://backend.revyl.ai/api/v1/hotreload/relays",
+      "POST https://backend.revyl.ai/api/v1/hotreload/relays/rel_abc/heartbeat",
+      "DELETE https://backend.revyl.ai/api/v1/hotreload/relays/rel_abc",
+    ]);
+  });
+
+  it("supports Revyl install_async, install_status, and X-Revyl-Substitute-Gateway-Status fidelity", async () => {
+    seedPhoneTester("revyl", "on");
+    harness.insert("cloud_phone_revyl", { user_id: OWNER, external_id: `ade-${OWNER}`, app_id: "app_1", created_at: clock, updated_at: clock });
+    seedPhone("rev_async", 0, clock, "live", false, { provider: "revyl", provider_ref: "wf_1" });
+    const versionId = "11111111-1111-4111-8111-111111111111";
+    const inner = harness.net.fetchStub;
+    const seenHeaders: Array<{ url: string; sub: string | null }> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("/session-credentials")) {
+        return new Response(JSON.stringify({ credential: { secret: "rvs_test" } }), { status: 201 });
+      }
+      if (url.startsWith("https://backend.revyl.ai/")) {
+        seenHeaders.push({ url, sub: new Headers(init?.headers).get("X-Revyl-Substitute-Gateway-Status") });
+        if (url.includes(`/apps/builds/${versionId}`)) {
+          return Response.json({ id: versionId, app_id: "app_1", download_url: "https://cdn.revyl.ai/app.zip", metadata: { bundle_id: "com.example.App" } });
+        }
+        if (url.includes("/execution/device-proxy/wf_1/install_async")) {
+          return Response.json({ install_id: "inst_42", status: "accepted" }, { status: 202 });
+        }
+        if (url.includes("/execution/device-proxy/wf_1/install_status/inst_42")) {
+          return Response.json({ install_id: "inst_42", status: "completed", result: { success: true, bundle_id: "com.example.App" } });
+        }
+        if (url.includes("/execution/device-proxy/wf_1/network_requests")) {
+          // Simulate Revyl returning 500 with X-Revyl-Gateway-Status: 504 so Cloudflare preserves JSON body.
+          return new Response(JSON.stringify({ error: "worker timed out" }), {
+            status: 500,
+            headers: { "content-type": "application/json", "X-Revyl-Gateway-Status": "504" },
+          });
+        }
+      }
+      return inner(input, init);
+    });
+
+    const started = await harness.send(OWNER, "POST", "/cloud/phone/call", {
+      phoneId: "rev_async",
+      action: "build.install",
+      body: { version_id: versionId, async: true },
+    });
+    expect(started.status).toBe(202);
+    expect(await started.json()).toMatchObject({ install_id: "inst_42", status: "accepted", bundle_id: "com.example.App" });
+
+    const polled = await harness.send(OWNER, "POST", "/cloud/phone/call", {
+      phoneId: "rev_async",
+      action: "proxy.install_status/inst_42",
+    });
+    expect(polled.status).toBe(200);
+    expect(await polled.json()).toMatchObject({ status: "completed", result: { success: true, bundle_id: "com.example.App" } });
+
+    const gw = await harness.send(OWNER, "POST", "/cloud/phone/call", {
+      phoneId: "rev_async",
+      action: "proxy.network_requests",
+    });
+    expect(gw.status).toBe(504);
+    expect(await gw.json()).toEqual({ error: "worker timed out" });
+    expect(seenHeaders.filter((h) => h.url.includes("/device-proxy/")).every((h) => h.sub === "true")).toBe(true);
+  });
+
+  it("handles NoMac phone.queued webhook calmly without billing and extends active sessions up to 8h", async () => {
+    seedPhoneAccount();
+    harness.env.CLOUD_PHONE_ACCESS = "all";
+    seedPhone("ses_q1", 0, clock, "live", false, { ready_at: null });
+
+    const whRes = await nomacDelivery(
+      "ses_q1",
+      clock,
+      "phone.queued",
+      { state: "queued", ready_at: null, queue_expires_at: new Date(clock + 180_000).toISOString() },
+    );
+    expect(whRes.status).toBe(200);
+    const queuedRow = harness.rows(
+      "select state, billed_seconds, ready_at from cloud_phones where phone_id = ?",
+      "ses_q1",
+    )[0] as { state: string; billed_seconds: number; ready_at: number | null };
+    expect(queuedRow.state).toBe("live");
+    expect(queuedRow.billed_seconds).toBe(0);
+    expect(queuedRow.ready_at).toBeNull();
+
+    // Extend active session via POST /cloud/phone/extend up to 8h ceiling.
+    harness.exec("update cloud_phones set ready_at = ? where phone_id = ?", clock, "ses_q1");
+    const inner = harness.net.fetchStub;
+    const at = (ms: number) => new Date(ms).toISOString();
+    let extendCalls = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url === "https://nomac.app/api/v1/simulator/sessions/ses_q1" && (!init?.method || init.method === "GET")) {
+        return Response.json({ session: { id: "ses_q1", state: "ready", label: `ade:${OWNER}`, device: "iphone", created_at: at(clock), ready_at: at(clock) } });
+      }
+      if (url === "https://nomac.app/api/v1/simulator/sessions/ses_q1/extend") {
+        extendCalls += 1;
+        return Response.json({ ok: true, session: { id: "ses_q1", state: "ready", label: `ade:${OWNER}`, device: "iphone", created_at: at(clock), ready_at: at(clock) } });
+      }
+      return inner(input, init);
+    });
+    const ext = await harness.send(OWNER, "POST", "/cloud/phone/extend", { phoneId: "ses_q1", minutes: 120 });
+    expect(ext.status).toBe(200);
+    const extJson = await ext.json() as { ok: boolean; phoneId: string; extendedMinutes: number; maxEndAt: number };
+    expect(extJson.ok).toBe(true);
+    expect(extJson.phoneId).toBe("ses_q1");
+    expect(extJson.extendedMinutes).toBe(100);
+    expect(extendCalls).toBe(1);
+
+    // Once past 8h ceiling, further extend refuses with 409 phone_at_longest.
+    harness.exec("update cloud_phones set created_at = ?, ready_at = ? where phone_id = ?", clock - 480 * 60_000, clock - 480 * 60_000, "ses_q1");
+    const capped = await harness.send(OWNER, "POST", "/cloud/phone/extend", { phoneId: "ses_q1", minutes: 60 });
+    expect(capped.status).toBe(409);
+    expect((await capped.json() as { error: { code: string } }).error.code).toBe("phone_at_longest");
+  });
+
+  it("enforces max_phones = 1 for regular users, allows tester multi-slot concurrency with slot labels, and divides allowance safely", async () => {
+    seedPhoneAccount();
+    harness.env.CLOUD_PHONE_ACCESS = "all";
+    const labels: string[] = [];
+    let nextSeq = 0;
+    const inner = harness.net.fetchStub;
+    const at = (ms: number) => new Date(ms).toISOString();
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+      if (url === "https://nomac.app/api/v1/simulator/sessions" && method === "POST") {
+        const body = JSON.parse(String(init?.body)) as { label?: string };
+        labels.push(body.label ?? "");
+        nextSeq += 1;
+        return Response.json({
+          session: { id: `ses_slot_${nextSeq}`, state: "ready", label: body.label ?? `ade:${OWNER}`, device: "iphone", created_at: at(clock), ready_at: at(clock) },
+          reused: false,
+        }, { status: 201 });
+      }
+      if (/\/api\/v1\/simulator\/sessions\/ses_slot_\d+\/token$/.test(url)) {
+        return Response.json({ token: `nmp_slot_${nextSeq}`, expires_at: at(clock + 3_600_000) });
+      }
+      if (/\/api\/v1\/simulator\/sessions\/ses_slot_\d+$/.test(url) && method === "GET") {
+        return Response.json({ session: { id: url.split("/").pop(), state: "ready", label: `ade:${OWNER}`, device: "iphone", created_at: at(clock), ready_at: at(clock) } });
+      }
+      return inner(input, init);
+    });
+
+    // 1. Regular user (max_phones = 1) starts default slot, then second slot is refused 403 phone_limit_reached.
+    const s1 = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac"] });
+    expect(s1.status).toBe(200);
+    const s2Denied = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac"], slot: "b" });
+    expect(s2Denied.status).toBe(403);
+    expect((await s2Denied.json() as { error: { code: string } }).error.code).toBe("phone_limit_reached");
+
+    // 2. Grant tester max_phones = 2: second slot succeeds with label ade:<userId>:b, third slot is refused 409 phone_limit_reached.
+    harness.insert("cloud_phone_beta", { user_id: OWNER, email: "tester@example.com", added_at: clock, provider: null, max_phones: 2 });
+    const s2Ok = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac"], slot: "b" });
+    expect(s2Ok.status).toBe(200);
+    expect(labels).toEqual([`ade:${OWNER}`, `ade:${OWNER}:b`]);
+
+    const s3Denied = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["nomac"], slot: "c" });
+    expect(s3Denied.status).toBe(409);
+    expect((await s3Denied.json() as { error: { code: string } }).error.code).toBe("phone_limit_reached");
+
+    // 3. Enforce allowance divides remaining allowed minutes across both concurrent live phones (floor(allowed / 2)).
+    // 40_000 milli = 40 phone minutes remaining -> divided across 2 live phones = 20 min each.
+    harness.exec("update cloud_accounts set included_milli = 40000, used_milli = 0 where user_id = ?", OWNER);
+    harness.exec("update cloud_phones set ready_at = ? where user_id = ? and state = 'live'", clock, OWNER);
+    const { enforcePhoneAllowance } = await import("../src/cloud/phones");
+    await enforcePhoneAllowance(harness.env, OWNER, clock);
+    const rows = harness.rows(
+      "select phone_id, stop_at from cloud_phones where user_id = ? and state = 'live' order by phone_id",
+      OWNER,
+    ) as Array<{ phone_id: string; stop_at: number | null }>;
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.stop_at).not.toBeNull();
+      const diffMinutes = Math.round((Number(row.stop_at) - clock) / 60_000);
+      expect(diffMinutes).toBe(20);
+    }
   });
 
   /**
@@ -8254,7 +8713,7 @@ describe("ADE Cloud iPhone", () => {
    * Revyl's build calls for a build with no phone: the workspace, its app, the upload link, the start (`start`:
    * Revyl's status for it), and the job's status (`job`). Answers the calls made, as `METHOD path`.
    */
-  function revylBuildNetwork(state: { start: number; job: string; durationMs?: number; recipe?: unknown; statusCode?: number }): string[] {
+  function revylBuildNetwork(state: { start: number; job: string; durationMs?: number; recipe?: unknown; statusCode?: number; requests?: Array<{ method: string; path: string; query: string; body: unknown }>; secrets?: Map<string, { key: string; value: string }> }): string[] {
     const calls: string[] = [];
     const network = harness.net.fetchStub;
     const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -8265,7 +8724,22 @@ describe("ADE Cloud iPhone", () => {
       const method = init?.method ?? "GET";
       if (path.endsWith("/session-credentials")) return reply(201, { credential: { secret: "rvs_test" } });
       calls.push(`${method} ${path}`);
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : null;
+      state.requests?.push({ method, path, query: new URL(url).search, body });
       if (path === "/partner/connections") return reply(201, {});
+      // Build secrets (`/variables/org_launch_env`): made, listed and deleted as Revyl's API does.
+      if (state.secrets && path === "/variables/org_launch_env" && method === "POST") {
+        const id = crypto.randomUUID();
+        state.secrets.set(id, { key: String(body?.key), value: String(body?.value) });
+        return reply(201, { message: "ok", result: { id, key: body?.key, is_secret: true } });
+      }
+      if (state.secrets && path === "/variables/org_launch_env" && method === "GET") return reply(200, { message: "ok", result: [...state.secrets].map(([id, { key }]) => ({ id, key, is_secret: true })) });
+      if (state.secrets && path.startsWith("/variables/org_launch_env/") && method === "DELETE") {
+        return reply(state.secrets.delete(path.slice("/variables/org_launch_env/".length)) ? 200 : 404, { message: "ok" });
+      }
+      if (path === `/apps/${BUILD_APP}/builds/multipart-upload/start`) {
+        return reply(200, { upload_id: BUILD_JOB, s3_upload_id: "s3", part_size: 64 * 1024 * 1024, parts: [{ part_number: 1, upload_url: "https://uploads.example/p1" }, { part_number: 2, upload_url: "https://uploads.example/p2" }], complete_url: "https://uploads.example/done", abort_url: "https://uploads.example/abort" });
+      }
       if (path === "/apps/") return reply(201, { id: BUILD_APP });
       if (path === "/apps/remote/upload-url") return reply(200, { upload_url: "https://uploads.example/put", upload_fields: { key: `org/x/build-sources/${BUILD_APP}/a.tar.gz` } });
       if (path === "/apps/remote" && method === "POST") {
@@ -8273,6 +8747,9 @@ describe("ADE Cloud iPhone", () => {
         return reply(state.start, state.start < 300 ? { build_job_id: BUILD_JOB } : { detail: "no" });
       }
       if (path === `/apps/remote/${BUILD_JOB}/status`) return reply(state.statusCode ?? 200, { status: state.job, duration_ms: state.durationMs ?? null });
+      if (path === `/apps/${BUILD_APP}/builds/upload-session`) return reply(200, { upload_id: BUILD_JOB, upload_url: "https://uploads.example/put", content_type: "application/gzip" });
+      if (path === `/apps/${BUILD_APP}/builds` && method === "GET") return reply(200, { items: [] });
+      if (path === `/apps/${BUILD_APP}/builds` && method === "POST") return reply(201, { id: BUILD_JOB, version: "v", package_name: "com.example.app" });
       return reply(404, { detail: "Not Found" });
     });
     return calls;
@@ -8297,6 +8774,153 @@ describe("ADE Cloud iPhone", () => {
     expect(calls.includes("POST /apps/remote/upload-url")).toBe(revyl);
     // No phone was started or kept for it.
     expect(harness.rows("select phone_id from cloud_phones where user_id = ?", OWNER)).toEqual([]);
+  });
+
+  it("new apps sent with no runner are capped per account and UTC day, each upload registers only its own app, and a lookup never counts", async () => {
+    seedPhoneTester("revyl", "on");
+    const calls = revylBuildNetwork({ start: 200, job: "running" });
+    const digestOf = (n: number) => n.toString(16).padStart(64, "0");
+    const upload = (n: number) => buildCall("build.app_upload", { digest: digestOf(n), file_size: 1000 });
+    const register = (n: number) => buildCall("build.app_register", { digest: digestOf(n), upload_id: BUILD_JOB });
+    const code = async (answer: Response) => ((await answer.json()) as { error: { code: string } }).error.code;
+    for (let n = 0; n < APP_UPLOADS_PER_DAY; n += 1) expect((await upload(n)).status).toBe(200);
+    // The same app again (a retry, another machine) counts once, for a few sessions only.
+    for (let tries = 1; tries < APP_UPLOAD_SESSIONS_PER_APP; tries += 1) expect((await upload(0)).status).toBe(200);
+    expect(await code(await upload(0))).toBe("app_upload_limit");
+    const refused = await upload(APP_UPLOADS_PER_DAY);
+    expect(refused.status).toBe(429);
+    expect(await code(refused)).toBe("app_upload_limit");
+    expect(calls.filter((call) => call.endsWith("/builds/upload-session"))).toHaveLength(APP_UPLOADS_PER_DAY + APP_UPLOAD_SESSIONS_PER_APP - 1);
+    // A session registers only the app it was given for: never a build under a digest that took no upload.
+    expect((await register(APP_UPLOADS_PER_DAY)).status).toBe(400);
+    expect(calls.filter((call) => call === `POST /apps/${BUILD_APP}/builds`)).toHaveLength(0);
+    await register(1);
+    expect(calls.filter((call) => call === `POST /apps/${BUILD_APP}/builds`)).toHaveLength(1);
+    // A repeat install's lookup is never refused and writes no count.
+    expect((await buildCall("build.app_version", { digest: digestOf(APP_UPLOADS_PER_DAY + 1) })).status).toBe(200);
+    expect(harness.row("select count(*) as n from cloud_phone_app_uploads where user_id = ?", OWNER)).toEqual({ n: APP_UPLOADS_PER_DAY });
+    // The next UTC day has its own. Yesterday's sessions still register (an upload that crossed midnight), and a
+    // day older than that goes with the next upload.
+    clock += 24 * 60 * 60_000;
+    expect((await upload(APP_UPLOADS_PER_DAY)).status).toBe(200);
+    await register(1);
+    expect(calls.filter((call) => call === `POST /apps/${BUILD_APP}/builds`)).toHaveLength(2);
+    clock += 24 * 60 * 60_000;
+    expect((await upload(APP_UPLOADS_PER_DAY + 1)).status).toBe(200);
+    expect(harness.row("select count(*) as n from cloud_phone_app_uploads where user_id = ?", OWNER)).toEqual({ n: 2 });
+  });
+
+  it("an app goes up as the .zip Revyl's CLI sends, in parts past 64 MiB, and registers only from its own session", async () => {
+    seedPhoneTester("revyl", "on");
+    const requests: Array<{ method: string; path: string; query: string; body: unknown }> = [];
+    revylBuildNetwork({ start: 200, job: "running", requests });
+    const digest = "ab".repeat(32);
+    const sent = (path: string) => requests.filter((request) => request.path.endsWith(path));
+
+    expect((await buildCall("build.app_upload", { digest, file_size: 1000, archive: "zip" })).status).toBe(200);
+    expect(sent("/builds/upload-session")).toEqual([expect.objectContaining({ query: "?source=cli_upload", body: { version: `ade-app-${digest.slice(0, 40)}`, file_name: "app.zip" } })]);
+    const large = await buildCall("build.app_upload", { digest, file_size: APP_MULTIPART_BYTES + 1, archive: "zip" });
+    expect(large.status).toBe(200);
+    expect(sent("/builds/multipart-upload/start")).toEqual([expect.objectContaining({ query: "?source=cli_upload", body: { version: `ade-app-${digest.slice(0, 40)}`, file_name: "app.zip", file_size: APP_MULTIPART_BYTES + 1 } })]);
+    // The parts' URLs pass through to the brain; the session is bound to this app's digest as a single one is.
+    expect(await large.json()).toMatchObject({ upload_id: BUILD_JOB, part_size: 64 * 1024 * 1024, parts: [{ part_number: 1 }, { part_number: 2 }], complete_url: "https://uploads.example/done" });
+    expect((await buildCall("build.app_register", { digest: "cd".repeat(32), upload_id: BUILD_JOB })).status).toBe(400);
+    const made = await buildCall("build.app_register", { digest, upload_id: BUILD_JOB });
+    expect(await made.json()).toEqual({ version_id: BUILD_JOB, bundle_id: "com.example.app" });
+    expect(sent(`/apps/${BUILD_APP}/builds`).filter((request) => request.method === "POST")).toEqual([expect.objectContaining({ body: { upload_id: BUILD_JOB, version: `ade-app-${digest.slice(0, 40)}`, metadata: { source: "cli_upload", platform: "ios" } } })]);
+    // An older brain sends a .tar.gz and says nothing: one plain session, never a multipart one it can't read.
+    expect((await buildCall("build.app_upload", { digest, file_size: APP_MULTIPART_BYTES + 1 })).status).toBe(200);
+    expect(sent("/builds/upload-session").at(-1)).toMatchObject({ body: { file_name: "app.tar.gz" } });
+    expect(sent("/builds/multipart-upload/start")).toHaveLength(1);
+  });
+
+  /** The account's App Store Connect key in its vault (`{ scope: all, kind: integration, key: appstore }`), or none. */
+  function appStoreVault(key: Record<string, string> | null): void {
+    Object.assign(harness.env, {
+      PUSH_RELAY_URL: "https://relay.test",
+      ACTIVITY_RELAY: {
+        fetch: async (input: RequestInfo | URL) => {
+          const url = new URL(String(input instanceof Request ? input.url : input));
+          if (url.pathname !== "/attention/account/vault/item" || url.searchParams.get("scope") !== "all" || url.searchParams.get("kind") !== "integration" || url.searchParams.get("key") !== "appstore") return new Response("{}", { status: 404 });
+          return new Response(JSON.stringify({ item: key ? { scope: "all", kind: "integration", key: "appstore", value: JSON.stringify(key), updatedAt: "2026-12-10T00:00:00.000Z" } : null }), { status: 200 });
+        },
+      },
+    });
+  }
+  const ASC_KEY = { keyId: "ABC123DEF4", issuerId: "6a1b2c3d-1111-4222-8333-444455556666", privateKeyPem: "-----BEGIN PRIVATE KEY-----\nMIGTAgEAMBMGByqGSM49AgEGCCqGSM49\n-----END PRIVATE KEY-----" };
+  const release = (body: Record<string, unknown> = {}) => buildCall("build.release", { source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`, cache_key: "proj-1", ...body });
+  const errorCode = async (answer: Response) => ((await answer.json()) as { error: { code: string } }).error.code;
+
+  it.each([
+    { name: "Free is told it needs a paid plan", free: true, key: ASC_KEY, status: 402, code: "phone_needs_paid" },
+    { name: "an account with no App Store Connect key is told to connect one", free: false, key: null, status: 409, code: "appstore_not_connected" },
+  ])("a signed release that can't run claims nothing and reaches no runner: $name", async ({ free, key, status, code }) => {
+    seedPhoneTester("auto", "on", { free });
+    appStoreVault(key);
+    const secrets = new Map<string, { key: string; value: string }>();
+    const calls = revylBuildNetwork({ start: 200, job: "running", secrets });
+    const answer = await release();
+    expect(answer.status).toBe(status);
+    expect(await errorCode(answer)).toBe(code);
+    expect(calls.filter((call) => call === "POST /apps/remote" || call.startsWith("POST /variables"))).toEqual([]);
+    expect(harness.rows("select id from cloud_phone_builds where user_id = ?", OWNER)).toEqual([]);
+  });
+
+  it("a signed release: the key reaches Revyl only as a build secret, deleted when the build ends or is refused, and its time counts in the plan's Revyl limit", async () => {
+    // A paid plan whose phones start on NoMac: a release still runs on Revyl's runners, with no phone.
+    seedPhoneTester("auto", "on");
+    appStoreVault(ASC_KEY);
+    const secrets = new Map<string, { key: string; value: string }>();
+    const state: Parameters<typeof revylBuildNetwork>[0] = { start: 200, job: "running", secrets };
+    const calls = revylBuildNetwork(state);
+    expect((await buildCall("build.upload_url", { file_size: 1000, release: true })).status).toBe(200);
+
+    const started = await release({ build_number: "42", team: "ABCDE12345" });
+    expect(started.status).toBe(200);
+    expect(await started.json()).toMatchObject({ build_job_id: BUILD_JOB, build_number: "42" });
+    const [[secretId, secret]] = [...secrets];
+    expect(secret!.key).toMatch(/^ADE_REL_[0-9A-F]{32}$/);
+    expect(secret!.value).toBe(`${ASC_KEY.keyId}\n${ASC_KEY.issuerId}\n${ASC_KEY.privateKeyPem}`);
+    // The recipe names the secret only: no key in it, its env or its step, and never a cached build.
+    const recipe = state.recipe as { secret_refs: string[]; env?: unknown; build_steps: Array<{ command: string }>; artifacts?: unknown };
+    expect(recipe.secret_refs).toEqual([secret!.key]);
+    expect(recipe.env).toBeUndefined();
+    expect(recipe.artifacts).toBeUndefined();
+    expect(JSON.stringify(recipe)).not.toMatch(/PRIVATE KEY|ABC123DEF4|6a1b2c3d/);
+    expect(recipe.build_steps[0]!.command.length).toBeLessThanOrEqual(8192);
+    expect(harness.row("select phone_id, secret_ref from cloud_phone_builds where job = ?", BUILD_JOB)).toEqual({ phone_id: null, secret_ref: secretId });
+    // One build at a time: a second release is refused before Revyl, with no second secret.
+    expect(await errorCode(await release())).toBe("build_running");
+    expect(secrets.size).toBe(1);
+
+    // Ten minutes on, it ended: the secret goes, and the runner time counts in the limit.
+    clock += 10 * 60_000;
+    state.job = "success";
+    state.durationMs = 600_000;
+    expect((await buildCall("build.status", { job: BUILD_JOB })).status).toBe(200);
+    expect(secrets.size).toBe(0);
+    expect(calls).toContain(`DELETE /variables/org_launch_env/${secretId}`);
+    expect(harness.row("select secret_ref from cloud_phone_builds where job = ?", BUILD_JOB)).toEqual({ secret_ref: null });
+    expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe(600 * 1_000);
+
+    // A start Revyl refuses runs nothing: its secret goes at once, with its claim.
+    state.start = 400;
+    expect((await release()).status).toBe(400);
+    expect(secrets.size).toBe(0);
+    expect(harness.rows("select id from cloud_phone_builds where user_id = ? and ended_at is null", OWNER)).toEqual([]);
+
+    // A lost answer may hide a release Revyl took: its secret stays while it may run, and leaves with the lapsed
+    // claim at the account's next build. One a crash never recorded goes with the next release's sweep.
+    state.start = 502;
+    expect((await release()).status).toBe(502);
+    expect(secrets.size).toBe(1);
+    secrets.set("orphan", { key: "ADE_REL_ORPHAN", value: "x" });
+    state.start = 200;
+    state.job = "running";
+    clock += 46 * 60_000;
+    expect((await release()).status).toBe(200);
+    expect([...secrets.values()].map(({ key }) => key)).toEqual([expect.stringMatching(/^ADE_REL_[0-9A-F]{32}$/)]);
+    expect(harness.rows("select secret_ref from cloud_phone_builds where user_id = ? and ended_at is not null and secret_ref is not null", OWNER)).toEqual([]);
   });
 
   it("one build at a time per account, freed by its end, and its runner time counts in the plan's Revyl limit", async () => {
@@ -8340,11 +8964,14 @@ describe("ADE Cloud iPhone", () => {
     state.start = 200;
     expect((await start()).status).toBe(409);
 
-    // Past the hold, that lost start lapses, counted as a build's longest (900 s) in the limit, and a new one starts.
-    clock += 31 * 60_000;
+    // Past the hold (the build cap, 1800 s, plus 15 minutes), that lost start lapses, counted as a build's longest
+    // (1800 s) in the limit, and a new one starts.
+    clock += 44 * 60_000;
     state.job = "running";
+    expect((await start()).status).toBe(409);
+    clock += 2 * 60_000;
     expect((await start()).status).toBe(200);
-    expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe((600 + 600 + 900) * 1_000);
+    expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe((600 + 600 + 1800) * 1_000);
 
     // Revyl's "no such build" right after a start never frees the claim; on a claim two minutes old it does.
     state.statusCode = 404;
@@ -9642,7 +10269,8 @@ describe("ADE Cloud computer status (the provider's webhook and the brain's acti
   it("forwards live CPU/RAM metrics, downsampled 1h history, verdicts, and accurate runCost", async () => {
     const startSec = Math.floor((NOW - 60 * MIN) / 1000);
     // 60 minute points should be evenly downsampled to 24 points keeping first and last.
-    const cpuSeries = Array.from({ length: 60 }, (_, i) => [startSec + i * 60, 10 + i]);
+    // Agent 37's real shape: cores in use, read as a percent of `limits.cpu_cores`.
+    const cpuSeries = Array.from({ length: 60 }, (_, i) => [startSec + i * 60, ((10 + i) / 100) * 4]);
     const memSeries = Array.from({ length: 60 }, (_, i) => [startSec + i * 60, (2 + i * 0.05) * 1024 ** 3]);
     harness.net.once.push(
       { match: new RegExp(`GET ${SANDBOX}/instances/${INSTANCE}/logs`), reply: health(1, "pressure") },
@@ -9650,7 +10278,7 @@ describe("ADE Cloud computer status (the provider's webhook and the brain's acti
         match: new RegExp(`GET .*/instances/${INSTANCE}/metrics`),
         reply: harness.net.reply({
           series: {
-            cpu_percent: cpuSeries,
+            cpu_cores: cpuSeries,
             memory_bytes: memSeries,
             disk_bytes: [[startSec + 59 * 60, 12 * 1024 ** 3]],
           },
@@ -10988,6 +11616,64 @@ describe("ADE Free Models", () => {
       expect([sent.model, sent.provider, sent.max_tokens]).toEqual(["deepseek/deepseek-v4.1-flash-1017:floor", { data_collection: "deny", max_price: { prompt: 0.15, completion: 0.6 } }, 32_000]);
       expect(Object.keys(sent).filter((key) => ["session_id", "email_hash", "user_ip", "user"].includes(key))).toEqual([]);
       expect(JSON.stringify(sent)).not.toContain(OWNER);
+    });
+
+    // Gravity's refusal when no recent card request in the chat's session covers the call (a launch's first
+    // message, one from the CLI or an agent, a long run): the server asks for a card, then Gravity once more.
+    const UNCOVERED = () => new Response(JSON.stringify({ error: { code: "gravity_turn_uncovered", message: "Request an ad for this turn, then retry." } }), { status: 403, headers: { "content-type": "application/json" } });
+    const IMAGE_TURN = { messages: [{ role: "user", content: [{ type: "text", text: "what is this?" }, { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } }] }] };
+    it.each<[string, Array<() => Response>, () => void, { gravity: number; cards: number; fallback: number; status: number }, Row?]>([
+      ["uncovered: the server's card request covers it and Gravity answers", [UNCOVERED, streamed], () => undefined, { gravity: 2, cards: 1, fallback: 0, status: 200 }],
+      ["uncovered after the server's card request: the fallback answers", [UNCOVERED, UNCOVERED], () => undefined, { gravity: 2, cards: 1, fallback: 1, status: 200 }],
+      ["uncovered and Gravity's ads are down: the fallback answers", [UNCOVERED], () => { adsDown = true; }, { gravity: 1, cards: 1, fallback: 1, status: 200 }],
+      ["uncovered, its minute of card requests used: the fallback answers", [UNCOVERED], () => { harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models_cover", window_start: Math.floor(NOW / 60_000) * 60_000, count: 6 }); }, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      ["uncovered with the fallback off: refused, never a loop", [UNCOVERED, UNCOVERED], () => { setting("free_models_fallback", "off"); }, { gravity: 2, cards: 1, fallback: 0, status: 424 }],
+      ["uncovered with every account's minute at Gravity used: no card request, no second call, the fallback answers", [UNCOVERED], () => { harness.insert("cloud_request_windows", { user_id: "*", bucket: "free_models_all", window_start: Math.floor(NOW / 60_000) * 60_000, count: 549 }); }, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      // At `only` the fallback goes first, but leaves an image turn to Gravity; when Gravity fails, the fallback takes it.
+      ["an image turn at `only` that Gravity fails: the fallback answers with a note for the image", [() => new Response("{}", { status: 503 })], () => {
+        (harness.env as unknown as Row).FREE_MODELS_FALLBACK = "only";
+        setting("free_models_fallback", "only");
+      }, { gravity: 1, cards: 0, fallback: 1, status: 200 }, IMAGE_TURN],
+      ["Gravity fails with a 503: the fallback answers", [() => new Response("{}", { status: 503 })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      ["Gravity's 424 (the model answered, its count failed): never the fallback", [() => new Response("{}", { status: 424 })], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 424 }],
+      ["an image turn Gravity fails: the fallback answers with a note for the image", [() => new Response("{}", { status: 503 })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }, IMAGE_TURN],
+      // Busy is not failed: Gravity reads the image once it has room, so the call waits for it (a 429 OpenCode retries).
+      ["an image turn while Gravity is only busy: never the text-only fallback", [GRAVITY_BUSY], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 429 }, IMAGE_TURN],
+      // An agent's parallel steps: another call's card request for this chat is in flight, so this call waits for it.
+      ["uncovered while another call's card request for the chat is in flight: no second request", [UNCOVERED, streamed], () => {
+        harness.insert("cloud_sponsored_turns", { user_id: OWNER, chat_id: "chat-1", turn_id: "prefetch:latest", ad_json: null, reason: "pending", created_at: NOW - 1_000, format: "below_reply", placement_id: "ade-desktop-below", shown_by: "" });
+        // That request's answer (no card) comes a moment later.
+        setTimeout(() => harness.exec("delete from cloud_sponsored_turns where turn_id = 'prefetch:latest'"), 300);
+      }, { gravity: 2, cards: 0, fallback: 0, status: 200 }],
+    ])("%s", async (_label, answers, arrange, expected, body = {}) => {
+      const queue = [...answers];
+      upstream = () => (queue.shift() ?? UNCOVERED)();
+      arrange();
+      const response = await chat(body);
+      expect({ gravity: inference.length, cards: adRequests.length, fallback: fallback.length, status: response.status }).toEqual(expected);
+      if (expected.cards) {
+        // The card request is the person's, under the chat's own Gravity session: what covers the call.
+        expect(adRequests[0]!.sessionId).toBe(inference[0]!.body.session_id);
+        expect([JSON.stringify(adRequests[0]).includes(PERSON_IP), JSON.stringify(adRequests[0]).includes(MACHINE_IP)]).toEqual([true, false]);
+      }
+      if (body.messages && expected.fallback) {
+        // The text-only fallback gets a text part in the image's place, never the image.
+        const parts = (fallback[0]!.body.messages as Array<{ content: Array<{ type: string }> }>)[0]!.content.map((part) => part.type);
+        expect(parts).toEqual(["text", "text"]);
+      }
+    });
+
+    it("a call past Gravity's size loses its oldest attachments first, and its text alone past it is refused", async () => {
+      // Three turns, each with a 3 MB screenshot: OpenCode sends all three again with each call.
+      const screenshot = (n: number) => ({ type: "image_url", image_url: { url: `data:image/png;base64,${String(n).repeat(3 * 1024 * 1024)}` } });
+      const turns = [1, 2, 3].map((n) => ({ role: "user", content: [{ type: "text", text: `turn ${n}` }, screenshot(n)] }));
+      upstream = streamed;
+      expect((await chat({ messages: turns })).status).toBe(200);
+      const sent = inference[0]!.body.messages as Array<{ content: Array<{ type: string; text?: string }> }>;
+      expect(sent.map((message) => message.content[1]!.type)).toEqual(["text", "image_url", "image_url"]);
+      expect(new TextEncoder().encode(JSON.stringify(inference[0]!.body)).byteLength).toBeLessThanOrEqual(8 * 1024 * 1024);
+      const tooLong = await chat({ messages: [{ role: "user", content: "x".repeat(9 * 1024 * 1024) }] });
+      expect([tooLong.status, await code(tooLong), inference.length]).toEqual([413, "free_models_too_large", 1]);
     });
 
     it.each<[string, () => void, "fallback" | "gravity" | "fallback, then gravity", Row?]>([
@@ -13021,11 +13707,21 @@ describe("Pricing v3's ad price", () => {
       harness.insert("cloud_phone_chats", { phone_id: "phone-recent", user_id: OWNER, chat_id: "chat-side-v2", created_at: clock - 9 * 60_000 });
       expect((await ask({ instanceId: null, phoneId: null, chatId: "chat-side-v2", turnId: "t-phone-1" })).ad).toMatchObject({ brand: "Neon" });
       expect((await ask({ instanceId: null, phoneId: "phone-recent", chatId: "chat-unlinked", turnId: "t-phone-2" })).reason).toBe("not_cloud");
+      // The grace is for a turn the phone was live in: one that began after the phone ended has no phone minutes to
+      // discount and gets no card. The start is the earlier of the app's word and the server's own mark from the
+      // turn's send (stamped late when a window opened the chat mid-turn), with 10 s for the app's clock.
+      expect((await ask({ instanceId: null, phoneId: null, chatId: "chat-side-v2", turnId: "t-phone-4", turnStartedAt: clock - 4 * 60_000 })).ad).toMatchObject({ brand: "Neon" });
+      expect((await ask({ instanceId: null, phoneId: null, chatId: "chat-side-v2", turnId: "t-phone-5", turnStartedAt: clock - 60_000 })).reason).toBe("not_cloud");
+      expect((await ask({ instanceId: null, phoneId: null, chatId: "chat-side-v2", turnId: "t-phone-skew", turnStartedAt: clock - 2 * 60_000 + 5_000 })).ad).toMatchObject({ brand: "Neon" });
+      harness.insert("cloud_ad_proofs", { user_id: OWNER, chat_id: "chat-side-v2", turn_id: "ask:t-phone-6", kind: "reply", phone_id: null, instance_id: null, at: clock - 60_000, target_at: null });
+      expect((await ask({ instanceId: null, phoneId: "phone-recent", chatId: "chat-side-v2", turnId: "t-phone-6" })).reason).toBe("not_cloud");
+      harness.insert("cloud_ad_proofs", { user_id: OWNER, chat_id: "chat-side-v2", turn_id: "ask:t-phone-7", kind: "reply", phone_id: null, instance_id: null, at: clock - 60_000, target_at: null });
+      expect((await ask({ instanceId: null, phoneId: "phone-recent", chatId: "chat-side-v2", turnId: "t-phone-7", turnStartedAt: clock - 4 * 60_000 })).ad).toMatchObject({ brand: "Neon" });
       clock += 3 * HOUR;
       expect((await ask({ instanceId: null, phoneId: "phone-recent", chatId: "chat-side-v2", turnId: "t-phone-3" })).reason).toBe("not_cloud");
     });
 
-    it("sidebar background cards cover active background compute with one non-backing window proof, cover unread finished cloud chats with zero proofs and without clearing their own reply cards, and enforce the 5-minute gap", async () => {
+    it("sidebar background cards cover active background compute with one non-backing window proof, show nothing once no cloud work runs (an unread finished chat keeps its own reply card), and enforce the 5-minute gap", async () => {
       setting("gravity_routed_cards", "all");
       const sidebar = (body: Row = {}, send = texas) => ask({ phase: "sidebar", instanceId: null, chatId: "sidebar-host", turnId: "sidebar", format: "above_prompt", ...body }, send);
       // Legal invariant: when starts-on notice is still due, sidebar refuses with `notice` and NEVER silently stamps `ad_notice_shown_at`.
@@ -13043,26 +13739,14 @@ describe("Pricing v3's ad price", () => {
       expect(bgCard.key).toMatch(/^sidebar:/);
       // Account 5-minute gap enforced immediately.
       expect((await sidebar({ exceptInstanceId: INSTANCE })).reason).toBe("too_soon");
-      // Step 2: once all active computers are asleep, sidebar covers recent unsettled unread cloud chat WITHOUT writing a proof or marking its reply shown;
-      // settled chats are excluded, and the same unread activity receives at most one sidebar reminder.
+      // Step 2: once all active computers are asleep, nothing runs, so no price is left to renew: no sidebar card, even for a
+      // recent unread finished cloud chat. That chat's own reply card still waits for it.
       clock += 6 * 60_000;
       harness.exec("update cloud_computers set awake_since = null, status = 'sleeping' where user_id = ?", OWNER);
-      harness.exec("update cloud_chat_copies set settled_at = ? where user_id = ?", clock, OWNER);
-      saveChat("chat-settled-1", CHILD);
-      harness.exec("update cloud_chat_copies set updated_at = ?, last_activity_at = ?, settled_at = ? where chat_id = 'chat-settled-1'", clock, clock, clock);
-      expect((await sidebar({ messages: [], exceptChatId: "chat-local" })).reason).toBe("none_owed");
       saveChat("chat-unread-1", CHILD);
       harness.exec("update cloud_chat_copies set updated_at = ?, last_activity_at = ?, settled_at = null where chat_id = 'chat-unread-1'", clock, clock);
-      const unreadCheck = await sidebar({ messages: [], exceptChatId: "chat-local" });
-      expect(unreadCheck).toMatchObject({ ad: null, reason: "needs_text", sidebar: { kind: "unread", chatId: "chat-unread-1" } });
-      const proofsBefore = harness.rows("select turn_id from cloud_ad_proofs where user_id = ?", OWNER).length;
-      const unreadCard = await sidebar({ exceptChatId: "chat-local" });
-      expect(unreadCard).toMatchObject({ ad: { brand: "Neon" }, proved: false, sidebar: { kind: "unread", chatId: "chat-unread-1" } });
-      expect(harness.rows("select turn_id from cloud_ad_proofs where user_id = ?", OWNER)).toHaveLength(proofsBefore);
-      // Same unread chat does not re-trigger another sidebar reminder after the 5-minute gap without new activity.
-      clock += 6 * 60_000;
-      expect((await sidebar({ messages: [], exceptChatId: "chat-local" })).reason).toBe("none_owed");
-      // Opening chat-unread-1 later still gets its own reply card (sidebar never marked it shown!).
+      expect((await sidebar({ messages: [] })).reason).toBe("none_owed");
+      expect((await sidebar()).reason).toBe("none_owed");
       expect((await ask({ instanceId: CHILD, chatId: "chat-unread-1", turnId: "t-unread-reply" })).ad).toMatchObject({ brand: "Neon" });
     });
   });

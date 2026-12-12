@@ -52,6 +52,10 @@ export type UpdateRingRow = {
   target_version: string;
   manifest_yml: string | null;
   manifest_json: string | null;
+  /** Unsigned layer offer envelope (JSON of `LayerOffer`); null when none. */
+  layer_offer_json?: string | null;
+  /** 1 when the release pipeline may replace this pin's layer offer. */
+  auto_layer_offer?: number | null;
   updated_at: number;
 };
 
@@ -99,6 +103,8 @@ export type PinnedTagRecord = {
   platform: string;
   targetVersion: string;
   tag: string;
+  /** Version of the signed layer release this pin offers, when any. */
+  layerOfferVersion: string | null;
   updatedAt: number;
 };
 
@@ -109,6 +115,30 @@ export type PinnedTagsSummary = {
   pins: PinnedTagRecord[];
 };
 
+/**
+ * Unsigned delivery envelope for a signed JS layer release. Traffic Cop only
+ * says where the signed `layer-release.json` (+ `.sig`) is; clients always
+ * verify the Ed25519 signature and `shellCompat` locally before using it.
+ */
+export type LayerOffer = {
+  releaseUrl: string;
+  signatureUrl: string;
+  version: string;
+  tag: string;
+  seq: number;
+  shellCompat: Record<string, unknown>;
+  kind: LayerOfferKind;
+  /** Optional hint for the client UI: the desktop layer id the release carries. */
+  layerId?: string;
+  /** Optional hint for the client UI: bytes a full download takes. */
+  downloadBytes?: number;
+  updatedAt: number;
+};
+
+export const LAYER_OFFER_KINDS = ["renderer_only", "brain_only", "desktop_and_brain"] as const;
+export type LayerOfferKind = (typeof LAYER_OFFER_KINDS)[number];
+export const MAX_LAYER_OFFER_BYTES = 16 * 1024;
+
 export type EffectiveTrackTarget = {
   version: string | null;
   ring: string;
@@ -117,6 +147,8 @@ export type EffectiveTrackTarget = {
   haltReason: string | null;
   revoked: boolean;
   revokedReason: string | null;
+  /** Ring-only signed layer offer; always null for `default`, halts and revocations. */
+  layerOffer: LayerOffer | null;
 };
 
 export type UpdatePolicyResponse = {
@@ -152,6 +184,8 @@ export type UpdateManifestResponse = {
   manifestYml: string | null;
   manifestJson: unknown;
   updatedAt: number | null;
+  /** Ring-only signed layer offer; always null for `default`, signed-out, fallback, halts and revocations. */
+  layerOffer: LayerOffer | null;
 };
 
 export class RingValidationError extends Error {
@@ -275,6 +309,80 @@ export function safeParseJson(raw: string | null | undefined): unknown {
   }
 }
 
+function httpsUrl(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 2048) return null;
+  try {
+    const url = new URL(value.trim());
+    return url.protocol === "https:" && !url.username && !url.password ? url.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Validates an admin-supplied layer offer (without `updatedAt`) and returns the
+ * envelope to store. Throws `RingValidationError` on any invalid field.
+ */
+export function normalizeLayerOffer(raw: unknown, now: number): LayerOffer {
+  if (!isPlainRecord(raw)) throw new RingValidationError("layerOffer must be an object.");
+  const releaseUrl = httpsUrl(raw.releaseUrl);
+  const signatureUrl = httpsUrl(raw.signatureUrl);
+  if (!releaseUrl || !signatureUrl) throw new RingValidationError("layerOffer releaseUrl and signatureUrl must be https URLs.");
+  const version = normalizeVersion(raw.version);
+  if (!version) throw new RingValidationError("layerOffer version is not a valid version.");
+  const tag = typeof raw.tag === "string" ? raw.tag.trim() : "";
+  if (tag !== `v${version}`) throw new RingValidationError("layerOffer tag must be v<version>.");
+  if (typeof raw.seq !== "number" || !Number.isSafeInteger(raw.seq) || raw.seq < 1) {
+    throw new RingValidationError("layerOffer seq must be a positive integer.");
+  }
+  if (!isPlainRecord(raw.shellCompat)) throw new RingValidationError("layerOffer shellCompat must be an object.");
+  const kind = LAYER_OFFER_KINDS.find((value) => value === raw.kind);
+  if (!kind) throw new RingValidationError(`layerOffer kind must be one of ${LAYER_OFFER_KINDS.join(", ")}.`);
+  let layerId: string | undefined;
+  if (raw.layerId !== undefined && raw.layerId !== null) {
+    if (typeof raw.layerId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(raw.layerId)) {
+      throw new RingValidationError("layerOffer layerId is not a valid layer id.");
+    }
+    layerId = raw.layerId;
+  }
+  let downloadBytes: number | undefined;
+  if (raw.downloadBytes !== undefined && raw.downloadBytes !== null) {
+    if (typeof raw.downloadBytes !== "number" || !Number.isSafeInteger(raw.downloadBytes) || raw.downloadBytes < 0) {
+      throw new RingValidationError("layerOffer downloadBytes must be a non-negative integer.");
+    }
+    downloadBytes = raw.downloadBytes;
+  }
+  const offer: LayerOffer = {
+    releaseUrl,
+    signatureUrl,
+    version,
+    tag,
+    seq: raw.seq,
+    shellCompat: raw.shellCompat,
+    kind,
+    ...(layerId ? { layerId } : {}),
+    ...(downloadBytes !== undefined ? { downloadBytes } : {}),
+    updatedAt: now,
+  };
+  if (new TextEncoder().encode(JSON.stringify(offer)).byteLength > MAX_LAYER_OFFER_BYTES) {
+    throw new RingValidationError("layerOffer exceeds size limit.");
+  }
+  return offer;
+}
+
+/** The stored offer, or null when absent or unreadable (`onInvalid` reports the latter). */
+export function parseStoredLayerOffer(raw: string | null | undefined, onInvalid?: () => void): LayerOffer | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainRecord(parsed) || typeof parsed.updatedAt !== "number") throw new Error("invalid");
+    return normalizeLayerOffer(parsed, parsed.updatedAt);
+  } catch {
+    onInvalid?.();
+    return null;
+  }
+}
+
 export function feedFileSpecFor(filename: string): FeedFileSpec | null {
   return FEED_FILE_SPECS.get(filename) ?? null;
 }
@@ -295,7 +403,9 @@ export type UpdateControlTelemetryAction =
   | "release_revoked"
   | "release_unrevoked"
   | "rollout_halted"
-  | "rollout_resumed";
+  | "rollout_resumed"
+  | "layer_offer_set"
+  | "layer_offer_cleared";
 
 export type UpdateControlTelemetryEvent = {
   action: UpdateControlTelemetryAction;
