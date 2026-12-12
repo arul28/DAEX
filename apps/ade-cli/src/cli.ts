@@ -7745,10 +7745,11 @@ class SessionLinearIssuesNeeded extends Error {
 
 /**
  * The session's Linear issue: $ADE_LINEAR_ISSUE_IDS, else the one issue
- * attached to this chat. Several attached is refused with their ids
- * (`optional` answers null instead, for a link that can be left out).
+ * attached to this chat. Several attached is refused with their ids and the
+ * flag that names one (`optional` answers null instead, for a link that can
+ * be left out).
  */
-function sessionLinearIssueId(options: { optional?: boolean } = {}): string | null {
+function sessionLinearIssueId(options: { optional?: boolean; flag?: string } = {}): string | null {
   const fromEnv = envLinearIssueId();
   if (fromEnv) return fromEnv;
   const chatSessionId = asString(process.env.ADE_CHAT_SESSION_ID);
@@ -7757,7 +7758,7 @@ function sessionLinearIssueId(options: { optional?: boolean } = {}): string | nu
   if (sessionLinearIssuesRead.length === 1) return sessionLinearIssuesRead[0]!;
   if (sessionLinearIssuesRead.length > 1 && !options.optional) {
     throw new CliUsageError(
-      `This chat has ${sessionLinearIssuesRead.length} Linear issues attached (${sessionLinearIssuesRead.join(", ")}). Pass --issue-id <id>.`,
+      `This chat has ${sessionLinearIssuesRead.length} Linear issues attached (${sessionLinearIssuesRead.join(", ")}). Pass ${options.flag ?? "--issue-id"} <id>.`,
     );
   }
   return null;
@@ -27195,7 +27196,7 @@ function buildLinearPlan(args: string[]): CliPlan {
     // A named relation needs its source issue; a plain "related" link can be left out.
     const sourceIssueId = readFlag(args, ["--standalone", "--no-link"])
       ? null
-      : asString(readValue(args, ["--from", "--source", "--source-issue"])) ?? sessionLinearIssueId({ optional: !relationFlag });
+      : asString(readValue(args, ["--from", "--source", "--source-issue"])) ?? sessionLinearIssueId({ optional: !relationFlag, flag: "--from" });
     if (sourceIssueId) base.sourceIssueId = sourceIssueId;
     const teamKey = asString(readValue(args, ["--team", "--team-key"]))
       ?? teamKeyFromIdentifier(sourceIssueId)
