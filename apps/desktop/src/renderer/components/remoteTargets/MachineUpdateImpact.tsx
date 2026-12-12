@@ -68,6 +68,15 @@ function impactNote(impact: UpdateImpact): string | null {
   return [cliReopen ? "CLI sessions reopen after the update." : null, closeLine].filter(Boolean).join(" ");
 }
 
+/** What the update discards or cuts off in the desktop windows: unsaved edits, dictation. */
+function windowLossLines(impact: UpdateImpact): string[] {
+  const unsaved = impact.unsavedEditors ?? 0;
+  return [
+    ...(unsaved > 0 ? [`${counted(unsaved, "file has", "files have")} unsaved edits that may be lost`] : []),
+    ...(impact.voiceDictationActive ? ["Voice dictation stops"] : []),
+  ];
+}
+
 /** Chats ADE can queue to continue after a restart: all but personal chats. */
 export function resumableChatCount(impact: UpdateImpact): number {
   return impact.chats.filter((chat) => chat.resumable !== false).length;
@@ -146,6 +155,7 @@ export function MachineUpdateRow({
   const unlisted = impact.chats.length - listed.length;
   const resumable = resumableChatCount(impact);
   const note = impactNote(impact);
+  const lossLines = windowLossLines(impact);
   const busy = impact.chats.length > 0 || impact.cliSessions + impact.terminals > 0 || impact.busyWithoutDetail || !impact.checked;
   return (
     <div className="ade-upd-row" data-testid={`update-row-${row.thisComputer ? "this-computer" : row.key}`}>
@@ -203,6 +213,7 @@ export function MachineUpdateRow({
             </div>
           ) : null}
           {note ? <div className="ade-upd-note">{note}</div> : null}
+          {lossLines.map((line) => <div key={line} className="ade-upd-note" data-tone="warning">{line}</div>)}
           {extra}
         </div>
       </div>

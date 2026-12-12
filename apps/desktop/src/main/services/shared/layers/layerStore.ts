@@ -408,6 +408,13 @@ function parseLayerState(raw: string, expectedComponent: LayerComponent, nowMs: 
   }
   const floor = parsed.floor;
   const newestAcceptedMinSeq = parsed.newestAcceptedMinSeq;
+  const activated = isPlainObject(parsed.activated)
+    && typeof parsed.activated.layerId === "string"
+    && isSafeLayerDirName(parsed.activated.layerId)
+    && typeof parsed.activated.atMs === "number"
+    && Number.isFinite(parsed.activated.atMs)
+    ? { layerId: parsed.activated.layerId, atMs: Math.trunc(parsed.activated.atMs) }
+    : null;
 
   return {
     schema: LAYER_STATE_SCHEMA_VERSION,
@@ -422,6 +429,7 @@ function parseLayerState(raw: string, expectedComponent: LayerComponent, nowMs: 
     updatedAtMs: typeof parsed.updatedAtMs === "number" && Number.isFinite(parsed.updatedAtMs)
       ? parsed.updatedAtMs
       : nowMs,
+    ...(activated ? { activated } : {}),
   };
 }
 
@@ -1009,6 +1017,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       current: layerId,
       previousGood: nextPreviousGood,
       strikes: nextStrikes,
+      activated: { layerId, atMs: Math.trunc(nowMs()) },
     });
 
     return { ok: true, layerId, manifest: verified.manifest, state: saved };

@@ -93,6 +93,37 @@ export function createDesktopFastLayerHost(deps: {
 
   // A renderer-only layer applied in place is what the windows show until relaunch.
   let appliedInPlace: { version: string; layerId: string; appliedAt: number } | null = null;
+  // The booted layer's apply time never changes during this launch, so the
+  // state file is read once per layer, not on every snapshot.
+  let bootedAppliedAt: { layerId: string; appliedAt: number | null } | null = null;
+
+  /**
+   * When the booted layer was applied: the activation the store recorded, or,
+   * for a state file written before it recorded one, the last state write
+   * while that layer was current. The layer folder's own times say when it
+   * was staged (often hours before the person applied it), so they are only
+   * the last resort.
+   */
+  const readBootedAppliedAt = (handle: DaexBootHandle, layerId: string): number | null => {
+    if (bootedAppliedAt?.layerId === layerId) return bootedAppliedAt.appliedAt;
+    let appliedAt: number | null = null;
+    try {
+      const state = handle.store.readState();
+      if (state.activated?.layerId === layerId) appliedAt = state.activated.atMs;
+      else if (state.current === layerId) appliedAt = Math.trunc(state.updatedAtMs);
+    } catch {
+      appliedAt = null;
+    }
+    if (appliedAt === null) {
+      try {
+        appliedAt = Math.trunc(fs.statSync(path.join(handle.store.componentDir, layerId)).mtimeMs);
+      } catch {
+        appliedAt = null;
+      }
+    }
+    bootedAppliedAt = { layerId, appliedAt };
+    return appliedAt;
+  };
 
   return {
     countdownMs: 5_000,
@@ -100,13 +131,7 @@ export function createDesktopFastLayerHost(deps: {
       if (appliedInPlace) return { version: appliedInPlace.version, appliedAt: appliedInPlace.appliedAt };
       const handle = deps.bootHandle;
       if (!handle || handle.isBuiltin || !handle.layerId) return null;
-      let appliedAt: number | null = null;
-      try {
-        appliedAt = fs.statSync(path.join(handle.store.componentDir, handle.layerId)).mtimeMs;
-      } catch {
-        appliedAt = null;
-      }
-      return { version: handle.effectiveVersion, appliedAt };
+      return { version: handle.effectiveVersion, appliedAt: readBootedAppliedAt(handle, handle.layerId) };
     },
     checkAndStage: async (ctx) => {
       const brain = activeBrainLayer();

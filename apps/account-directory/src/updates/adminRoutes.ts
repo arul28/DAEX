@@ -26,6 +26,7 @@ import {
   promoteRing,
   removeAccountFromRing,
   setRingLayerOffer,
+  syncAutoRingRelease,
   summarizePinnedVersions,
   unpinRingRelease,
   type PinPlatformInput,
@@ -273,6 +274,43 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
       );
     }
     return json({ ok: true, changed });
+  },
+
+  // The release pipeline: moves a ring marked for automatic layer offers to
+  // the new release (its full-update pins and its offer together). Never
+  // `default`, never a ring with no pin marked auto, never backwards.
+  "sync-auto-ring": async ({ env, appId, body, now, options }) => {
+    const track = normalizeTrack(body.track);
+    if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
+    const ringName = normalizeRingName(body.ringName);
+    if (!ringName) return fail("bad_request", "Invalid ringName.", 400);
+    const targetVersion = normalizeVersion(body.targetVersion);
+    if (!targetVersion) return fail("bad_request", "Invalid targetVersion.", 400);
+    if (body.layerOffer === undefined || body.layerOffer === null) return fail("bad_request", "layerOffer is required.", 400);
+    if (!Array.isArray(body.platforms) || body.platforms.length === 0) {
+      return fail("bad_request", "platforms must be a non-empty array.", 400);
+    }
+    const { pinned, changed } = await syncAutoRingRelease(env.DB, {
+      appId,
+      track,
+      ringName,
+      targetVersion,
+      platforms: body.platforms.map(parsePinPlatformInput),
+      offer: body.layerOffer,
+      now,
+    });
+    if (pinned.length > 0) {
+      options.onControlEvent?.(null, { action: "release_pinned", track, ring: ringName }, `${appId}:${track}:${ringName}:${targetVersion}`, now);
+    }
+    for (const change of changed) {
+      options.onControlEvent?.(
+        null,
+        { action: "layer_offer_set", track, ring: ringName, platform: change.platform },
+        `${appId}:${track}:${ringName}:${change.platform}:${change.version ?? ""}`,
+        now,
+      );
+    }
+    return json({ ok: true, pinned, changed });
   },
 
   "clear-layer-offer": async ({ env, appId, body, now, options }) => {

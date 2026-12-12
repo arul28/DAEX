@@ -164,6 +164,9 @@
 .ade-upd-note {
   color: var(--kit-text-3);
 }
+.ade-upd-note[data-tone="warning"] {
+  color: var(--kit-warn, var(--color-warning, #f59e0b));
+}
 /* A checkbox inside a row: "Update" on the name line, "Continue" under the chats. */
 .ade-upd-check {
   display: inline-flex;

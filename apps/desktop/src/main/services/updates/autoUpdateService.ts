@@ -3571,7 +3571,13 @@ export function createAutoUpdateService({
       return false;
     }
     if (rolloutHalted) return false;
-    const critical = await findBlockingCriticalSafety();
+    // Unsaved edits and dictation hold an automatic apply, and a renderer-only
+    // reload (one click, no dialog). A person who confirmed the install dialog
+    // for a relaunching layer was told unsaved edits may be lost, the same as
+    // a full update, which a manual install does not hold for them either.
+    const critical = automatic || staged.kind === "renderer_only"
+      ? await findBlockingCriticalSafety()
+      : null;
     if (critical) {
       logger.info("autoUpdate.fast_layer_apply_blocked", { version: staged.version, outcome: critical });
       if (options.automaticInstall) {

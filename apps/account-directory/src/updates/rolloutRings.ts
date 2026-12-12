@@ -245,6 +245,48 @@ function validateManifestYml(value: string | null | undefined): string | null {
   return value;
 }
 
+type ValidPinEntry = { platform: string; manifestYml: string | null; manifestJson: string | null };
+
+/**
+ * Normalizes and checks each platform's manifests for a pin of
+ * `targetVersion`: a known platform, at least one manifest, both naming the
+ * pinned version, and YAML installer URLs that are absolute.
+ */
+function validatePinEntries(targetVersion: string, platforms: readonly PinPlatformInput[]): ValidPinEntry[] {
+  return platforms.map((entry) => {
+    const platform = normalizePlatform(entry.platform, ALL_PLATFORMS);
+    if (!platform) throw new RingValidationError(`Invalid platform: ${entry.platform}`);
+    const manifestYml = validateManifestYml(entry.manifestYml);
+    const manifestJson = serializeManifestJson(entry.manifestJson);
+    if (manifestYml === null && manifestJson === null) {
+      throw new RingValidationError(`Platform '${platform}' must include manifestYml or manifestJson.`);
+    }
+    if (manifestYml !== null) {
+      const ymlVersion = extractVersionFromYml(manifestYml);
+      if (ymlVersion && ymlVersion !== targetVersion) {
+        throw new RingValidationError(
+          `manifestYml version (${ymlVersion}) does not match targetVersion (${targetVersion}) for platform '${platform}'.`,
+        );
+      }
+      const urlCheck = absolutizeElectronBuilderYml(manifestYml, null);
+      if (!urlCheck.ok) {
+        throw new RingValidationError(
+          `manifestYml for platform '${platform}' must use absolute installer URLs: ${urlCheck.reason}`,
+        );
+      }
+    }
+    if (manifestJson !== null) {
+      const jsonVersion = extractVersionFromJson(manifestJson);
+      if (jsonVersion && jsonVersion !== targetVersion) {
+        throw new RingValidationError(
+          `manifestJson version (${jsonVersion}) does not match targetVersion (${targetVersion}) for platform '${platform}'.`,
+        );
+      }
+    }
+    return { platform, manifestYml, manifestJson };
+  });
+}
+
 function upsertRingStatement(
   db: D1Database,
   row: {
@@ -328,36 +370,7 @@ export async function pinRingReleaseBatch(
 
   const statements: D1PreparedStatement[] = [];
   const summaries: RingSummary[] = [];
-  for (const entry of args.platforms) {
-    const platform = normalizePlatform(entry.platform, ALL_PLATFORMS);
-    if (!platform) throw new RingValidationError(`Invalid platform: ${entry.platform}`);
-    const manifestYml = validateManifestYml(entry.manifestYml);
-    const manifestJson = serializeManifestJson(entry.manifestJson);
-    if (manifestYml === null && manifestJson === null) {
-      throw new RingValidationError(`Platform '${platform}' must include manifestYml or manifestJson.`);
-    }
-    if (manifestYml !== null) {
-      const ymlVersion = extractVersionFromYml(manifestYml);
-      if (ymlVersion && ymlVersion !== targetVersion) {
-        throw new RingValidationError(
-          `manifestYml version (${ymlVersion}) does not match targetVersion (${targetVersion}) for platform '${platform}'.`,
-        );
-      }
-      const urlCheck = absolutizeElectronBuilderYml(manifestYml, null);
-      if (!urlCheck.ok) {
-        throw new RingValidationError(
-          `manifestYml for platform '${platform}' must use absolute installer URLs: ${urlCheck.reason}`,
-        );
-      }
-    }
-    if (manifestJson !== null) {
-      const jsonVersion = extractVersionFromJson(manifestJson);
-      if (jsonVersion && jsonVersion !== targetVersion) {
-        throw new RingValidationError(
-          `manifestJson version (${jsonVersion}) does not match targetVersion (${targetVersion}) for platform '${platform}'.`,
-        );
-      }
-    }
+  for (const { platform, manifestYml, manifestJson } of validatePinEntries(targetVersion, args.platforms)) {
     const built = upsertRingStatement(db, {
       appId,
       track,
@@ -688,6 +701,120 @@ export async function setRingLayerOffer(
       .filter((_row, index) => (results[index]?.meta?.changes ?? 0) > 0)
       .map((row) => ({ appId, track, ringName, platform: row.platform, version: offer?.version ?? null })),
   };
+}
+
+/** Platforms whose pins carry fast signed layers; their pins follow the release only when marked auto. */
+const LAYER_OFFER_PLATFORMS: ReadonlySet<string> = new Set(["darwin", "win32"]);
+const AUTO_RING_SYNC_ATTEMPTS = 3;
+
+export type AutoRingSyncResult = {
+  /** Pins whose full-update manifests moved to `targetVersion`. */
+  pinned: Array<{ appId: string; track: UpdateTrack; ringName: string; platform: string; fromVersion: string; version: string }>;
+  /** Pins whose automatic layer offer moved to the release's offer. */
+  changed: LayerOfferChange[];
+};
+
+/**
+ * What the release pipeline runs for each new build: moves a ring that the
+ * owner marked for automatic layer offers to the release, in one batch, so a
+ * machine that has to take the full update (its shell no longer matches the
+ * layer) gets the same release, not the build the ring was pinned to first.
+ *
+ * - Refuses `default`; a ring with no pin marked `auto_layer_offer` is left
+ *   exactly as it is.
+ * - Moves only pins that already exist. A darwin or win32 pin moves only when
+ *   it is marked auto itself; a `*` or Linux pin (no layers) moves with the
+ *   ring's mark.
+ * - Never moves a pin backwards: a pin moves only from an older version, and
+ *   only if it still holds the version read (a late job of an older release
+ *   changes nothing). The layer offer keeps its own seq guard.
+ * - Keeps every pin's `auto_layer_offer` mark; the offer of a pin not marked
+ *   auto is left alone.
+ */
+export async function syncAutoRingRelease(
+  db: D1Database,
+  args: {
+    appId?: string;
+    track: UpdateTrack;
+    ringName: string;
+    targetVersion: string;
+    platforms: readonly PinPlatformInput[];
+    offer: unknown;
+    now?: number;
+  },
+): Promise<AutoRingSyncResult> {
+  const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
+  const track = normalizeTrack(args.track);
+  if (!track) throw new RingValidationError(`Invalid track: ${String(args.track)}`);
+  const ringName = normalizeRingName(args.ringName);
+  if (!ringName) throw new RingValidationError(`Invalid ring name: ${args.ringName}`);
+  if (ringName === DEFAULT_RING_NAME) throw new RingValidationError("Automatic ring sync is ring-only; the default ring never moves on its own.");
+  const targetVersion = normalizeVersion(args.targetVersion);
+  if (!targetVersion) throw new RingValidationError(`Invalid version: ${args.targetVersion}`);
+  if (!args.platforms.length) throw new RingValidationError("At least one platform entry is required");
+  const now = args.now ?? Date.now();
+  const offer = normalizeLayerOffer(args.offer, now);
+  if (offer.version !== targetVersion) {
+    throw new RingValidationError(`layerOffer version (${offer.version}) does not match targetVersion (${targetVersion}).`);
+  }
+  const entries = new Map(validatePinEntries(targetVersion, args.platforms).map((entry) => [entry.platform, entry]));
+  const offerJson = JSON.stringify(offer);
+  const ringIsAuto = `exists (
+    select 1 from update_rings marked
+     where marked.app_id = update_rings.app_id and marked.track = update_rings.track
+       and marked.ring_name = update_rings.ring_name and marked.auto_layer_offer = 1
+  )`;
+
+  const pinned: AutoRingSyncResult["pinned"] = [];
+  const changed = new Map<string, LayerOfferChange>();
+  for (let attempt = 0; attempt < AUTO_RING_SYNC_ATTEMPTS; attempt += 1) {
+    const rows = (await db.prepare(`
+      select platform, target_version, auto_layer_offer from update_rings
+       where app_id = ? and track = ? and ring_name = ?
+       order by platform asc
+    `).bind(appId, track, ringName).all<{ platform: string; target_version: string; auto_layer_offer: number | null }>()).results ?? [];
+    const autoRows = rows.filter((row) => row.auto_layer_offer === 1);
+    if (autoRows.length === 0) break;
+    const behind = rows.filter((row) => {
+      if (!entries.has(row.platform)) return false;
+      if (LAYER_OFFER_PLATFORMS.has(row.platform) && row.auto_layer_offer !== 1) return false;
+      return compareUpdateVersions(targetVersion, row.target_version) > 0;
+    });
+    const pinStatements = behind.map((row) => {
+      const entry = entries.get(row.platform)!;
+      const ownMark = LAYER_OFFER_PLATFORMS.has(row.platform) ? " and auto_layer_offer = 1" : "";
+      return db.prepare(`
+        update update_rings
+           set target_version = ?, manifest_yml = ?, manifest_json = ?, updated_at = ?
+         where app_id = ? and track = ? and ring_name = ? and platform = ?
+           and target_version = ?${ownMark} and ${ringIsAuto}
+      `).bind(targetVersion, entry.manifestYml, entry.manifestJson, now, appId, track, ringName, row.platform, row.target_version);
+    });
+    const offerStatements = autoRows.map((row) => db.prepare(`
+      update update_rings
+         set layer_offer_json = ?
+       where app_id = ? and track = ? and ring_name = ? and platform = ?
+         and auto_layer_offer = 1 and coalesce(json_extract(layer_offer_json, '$.seq'), 0) < ?
+    `).bind(offerJson, appId, track, ringName, row.platform, offer.seq));
+    const results = await db.batch([...pinStatements, ...offerStatements]);
+    let lostRace = false;
+    behind.forEach((row, index) => {
+      if ((results[index]?.meta?.changes ?? 0) > 0) {
+        pinned.push({ appId, track, ringName, platform: row.platform, fromVersion: row.target_version, version: targetVersion });
+      } else {
+        lostRace = true;
+      }
+    });
+    autoRows.forEach((row, index) => {
+      if ((results[pinStatements.length + index]?.meta?.changes ?? 0) > 0) {
+        changed.set(row.platform, { appId, track, ringName, platform: row.platform, version: offer.version });
+      }
+    });
+    // A pin that changed under this job is read again: a newer release that
+    // got there first now holds it and is left alone; an older one is passed.
+    if (!lostRace) break;
+  }
+  return { pinned, changed: [...changed.values()] };
 }
 
 /** Fills `autoLayerOffer` from the stored marks: an upsert keeps an existing pin's mark. */

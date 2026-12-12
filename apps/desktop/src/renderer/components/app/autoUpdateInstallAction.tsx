@@ -2,7 +2,7 @@ import { ArrowsClockwise } from "@phosphor-icons/react";
 import { useInRouterContext } from "react-router-dom";
 import { settingsRouteFor } from "../../../shared/settingsManifest";
 import { useGoTo } from "../onboarding/spotlight/useGoTo";
-import type { AutoUpdateSnapshot, UpdateInstallImpact } from "../../../shared/types";
+import type { AutoUpdateSnapshot, UpdateImpact, UpdateInstallImpact } from "../../../shared/types";
 import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { UNKNOWN_UPDATE_IMPACT } from "../../../shared/updateImpact";
 import { updateTrackOfVersion } from "../../../shared/updateTrack";
@@ -82,7 +82,56 @@ async function updateOtherMachinesFirst(
   });
 }
 
+/** Starts this computer's install; the main process logs updater failures. */
+async function startInstall(
+  snapshot: AutoUpdateSnapshot,
+  resumeChats: boolean,
+  onAccepted?: () => void,
+): Promise<boolean> {
+  return await startInstall(snapshot, resumeChats, onAccepted);
+}
+
+function countedFiles(count: number): string {
+  return `${count} ${count === 1 ? "file" : "files"}`;
+}
+
+/** Nothing on this computer that an apply would interrupt or discard. */
+function hasNoActiveWork(impact: UpdateImpact): boolean {
+  return impact.checked
+    && impact.chats.length === 0
+    && impact.terminals === 0
+    && impact.cliSessions === 0
+    && (impact.unsavedEditors ?? 0) === 0
+    && impact.voiceDictationActive !== true
+    && impact.busyWithoutDetail !== true;
+}
+
+/**
+ * Renderer-only layer: one click, no dialog. The window reloads in place while
+ * chats, terminals and the background service keep running. A reload would
+ * discard unsaved edits and cut dictation off, so those say why it waits
+ * instead (the main process holds the reload for them too).
+ */
+async function runReloadFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => void): Promise<boolean> {
+  const impact = await Promise.resolve()
+    .then(() => window.ade.updateGetInstallImpact())
+    .catch(() => null);
+  const unsaved = impact?.unsavedEditors ?? 0;
+  if (unsaved > 0 || impact?.voiceDictationActive) {
+    showToast({
+      tone: "warning",
+      title: unsaved > 0 ? `Save ${countedFiles(unsaved)} first` : "Stop dictation first",
+      message: unsaved > 0 ? "Reloading now would discard unsaved edits." : "The reload waits for dictation to stop.",
+    });
+    captureUpdatePromptDecision(snapshot, "deferred");
+    return false;
+  }
+  return await startInstall(snapshot, true, onAccepted);
+}
+
 async function runInstallFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => void): Promise<boolean> {
+  if (snapshot.updateKind === "layer_renderer_only") return await runReloadFlow(snapshot, onAccepted);
+  const fastLayer = snapshot.updateKind === "layer_fast";
   const action = updateRestartAction(snapshot);
   const [impact, machines, colorKey] = await Promise.all([
     Promise.resolve()
@@ -94,6 +143,12 @@ async function runInstallFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => v
     readThisComputerColorKey(),
   ]);
   const { connectedPhones, ...local } = impact;
+  // A fast layer with nothing to interrupt here and no other machine to offer
+  // applies on the click: the dialog would only ask "are you sure?".
+  if (fastLayer && !action.switchTo && machines.length === 0 && hasNoActiveWork(local)) {
+    return await startInstall(snapshot, false, onAccepted);
+  }
+  const busy = !hasNoActiveWork(local);
   // No choice here: the resume follows this computer's "Continue chats after
   // restarts", and on the launch that lands the update each chat is checked
   // against the same rule a crash or reboot uses (setting, open question).
@@ -117,8 +172,10 @@ async function runInstallFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => v
   const answer = await checkboxConfirmDialog({
     title: action.switchTo
       ? `${action.label}?`
-      : `${action.label} to ${snapshot.version?.trim().replace(/^v/i, "") || "the latest version"}?`,
-    message: `${BRAND.NAME} quits and reopens on its own. Unsaved edits may be lost.`,
+      : `${fastLayer ? "Apply update" : action.label} to ${snapshot.version?.trim().replace(/^v/i, "") || "the latest version"}?`,
+    message: fastLayer && !action.switchTo
+      ? `${BRAND.NAME} closes and reopens in ~3 seconds right where you left off. Unsaved edits may be lost.`
+      : `${BRAND.NAME} quits and reopens on its own. Unsaved edits may be lost.`,
     icon: <ArrowsClockwise size={16} weight="bold" />,
     tone: "accent",
     size: "md",
@@ -148,7 +205,7 @@ async function runInstallFlow(snapshot: AutoUpdateSnapshot, onAccepted?: () => v
         ))}
       </div>
     ),
-    confirmLabel: action.label,
+    confirmLabel: fastLayer && !action.switchTo && busy ? "Apply anyway (~3 s)" : action.label,
     cancelLabel: "Not now",
     // No visible Return hint: beside the long action name it pushed the
     // button onto its own line. Return still confirms (the button has focus).
@@ -205,8 +262,11 @@ function ChangeContinueSettingLinkInRouter({ onOpen }: { onOpen: () => void }) {
 
 /**
  * Shared confirmation and install action for every manual update affordance.
- * Resolves true once the install has started; false when the person said no,
- * or it could not start. Never rejects.
+ * A renderer-only layer reloads on the click; a fast layer applies on the
+ * click when nothing here would be interrupted and no other machine is
+ * offered; everything else asks in the install dialog first. Resolves true
+ * once the install has started; false when the person said no, or it could
+ * not start. Never rejects.
  */
 export function requestDownloadedUpdateInstall(
   snapshot: AutoUpdateSnapshot,
