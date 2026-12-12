@@ -37,6 +37,7 @@ describe("account vault store", () => {
     putAccountVault: ReturnType<typeof vi.fn>;
     getAccountVault: ReturnType<typeof vi.fn>;
     deleteAccountVaultItem: ReturnType<typeof vi.fn>;
+    putAccountVaultWhere?: ReturnType<typeof vi.fn>;
   };
 
   beforeEach(() => {
@@ -872,6 +873,135 @@ describe("account vault store", () => {
       });
       await store.sync();
       expect(store.get("all", "secret", "mcp/HIGGSFIELD/oauth/token")).toBeNull();
+      // H4: Checked writes AND checked deletes against a withheld row fail as stale.
+      const withheldRev = store.list("all").find((row) => row.key === "mcp/HIGGSFIELD/oauth/token")?.revision;
+      expect(store.set("all", "secret", "mcp/HIGGSFIELD/oauth/token", "overwrite", { expectedRevision: withheldRev })).toBe(false);
+      expect(store.remove("all", "secret", "mcp/HIGGSFIELD/oauth/token", { expectedRevision: withheldRev })).toBe(false);
+
+      // H7: Queuing a checked delete while our own first insert is in flight advances its base revision so it is not resurrected.
+      let releasePut!: () => void;
+      let remoteRow: { value: string; updatedAt: string } | null = null;
+      relay.putAccountVault.mockImplementationOnce(async (items: Array<{ value: string }>) => {
+        await new Promise<void>((resolve) => {
+          releasePut = resolve;
+        });
+        remoteRow = { value: items[0]!.value, updatedAt: "2026-09-19T00:00:00.000Z" };
+        return { updatedAt: remoteRow.updatedAt, results: [{ status: "written" }] };
+      });
+      relay.deleteAccountVaultItem.mockImplementationOnce(async (_s: string, _k: string, _key: string, opts?: { ifRevision?: string }) => {
+        if (opts?.ifRevision === "absent" && remoteRow) {
+          return {
+            current: {
+              scope: "all",
+              kind: "integration",
+              key: "appstore",
+              value: remoteRow.value,
+              updatedAt: remoteRow.updatedAt,
+              writerDeviceId: "dev-1",
+              refreshOwner: null,
+            },
+          };
+        }
+        remoteRow = null;
+        return true;
+      });
+      relay.getAccountVault.mockResolvedValue({ items: [], cursor: null, truncated: false });
+      expect(store.set("all", "integration", "appstore", "first-val", { expectedRevision: "absent" })).toBe(true);
+      const firstSync = store.sync();
+      await Promise.resolve();
+      const pendingRev = store.list("all").find((row) => row.key === "appstore")?.revision;
+      expect(store.remove("all", "integration", "appstore", { expectedRevision: pendingRev })).toBe(true);
+      releasePut();
+      await firstSync;
+      await store.sync();
+      expect(remoteRow).toBeNull();
+      expect(store.get("all", "integration", "appstore")).toBeNull();
+
+      // H7 (lost acknowledgment): Relay commits first insert, transport drops before client receives response,
+      // and a checked delete was queued in flight; next sync recognizes our own committed row and deletes it cleanly.
+      let releaseLostPut!: () => void;
+      let lostRemoteRow: { value: string; updatedAt: string } | null = null;
+      relay.putAccountVault.mockImplementationOnce(async (items: Array<{ value: string }>) => {
+        lostRemoteRow = { value: items[0]!.value, updatedAt: "2026-09-19T00:01:00.000Z" };
+        await new Promise<void>((resolve) => {
+          releaseLostPut = resolve;
+        });
+        throw new Error("connection lost after server commit");
+      });
+      relay.deleteAccountVaultItem.mockImplementation(async (_s: string, _k: string, _key: string, opts?: { ifRevision?: string }) => {
+        if (opts?.ifRevision !== lostRemoteRow?.updatedAt && lostRemoteRow) {
+          return {
+            current: {
+              scope: "all",
+              kind: "integration",
+              key: "appstore",
+              value: lostRemoteRow.value,
+              updatedAt: lostRemoteRow.updatedAt,
+              writerDeviceId: "this-machine",
+              refreshOwner: null,
+            },
+          };
+        }
+        lostRemoteRow = null;
+        return true;
+      });
+      expect(store.set("all", "integration", "appstore", "lost-ack-val", { expectedRevision: store.list("all").find((row) => row.key === "appstore")?.revision ?? "absent" })).toBe(true);
+      const lostSync = store.sync();
+      await Promise.resolve();
+      const lostPendingRev = store.list("all").find((row) => row.key === "appstore")?.revision;
+      expect(store.remove("all", "integration", "appstore", { expectedRevision: lostPendingRev })).toBe(true);
+      releaseLostPut();
+      expect(await lostSync).toBe("failed");
+      expect(await store.sync()).toBe("ready");
+      expect(lostRemoteRow).toBeNull();
+      expect(store.get("all", "integration", "appstore")).toBeNull();
+
+      // H9: A stale CAS conflict against an unreadable server row (`value: null`) must NOT leave
+      // the rejected optimistic local write visible with a confirmed timestamp.
+      relay.putAccountVault.mockResolvedValueOnce({
+        updatedAt: "2026-09-19T00:02:00.000Z",
+        results: [{
+          status: "stale",
+          current: {
+            scope: "all",
+            kind: "integration",
+            key: "appstore",
+            value: null,
+            updatedAt: "2026-09-19T00:01:59.000Z",
+            writerDeviceId: "other-machine",
+            refreshOwner: null,
+          },
+        }],
+      });
+      expect(store.set("all", "integration", "appstore", "optimistic-key", { expectedRevision: store.list("all").find((row) => row.key === "appstore")?.revision ?? "absent" })).toBe(true);
+      expect(await store.sync()).toBe("ready");
+      expect(store.get("all", "integration", "appstore")).toBeNull();
+
+      // setWhere refuses when pre-sync fails so a still-pending companion cannot upload unrestricted later.
+      relay.putAccountVault.mockRejectedValueOnce(new Error("relay down"));
+      relay.putAccountVaultWhere = vi.fn().mockResolvedValue("ok");
+      expect(store.set("all", "integration", "appstore_teams", "pending-companion")).toBe(true);
+      expect(await store.setWhere([
+        { scope: "all", kind: "integration", key: "appstore" },
+        { scope: "all", kind: "integration", key: "appstore_teams" },
+      ], { where: { mode: "only", machines: ["m1"] } })).toBe("unavailable");
+      expect(relay.putAccountVaultWhere).not.toHaveBeenCalled();
+
+      // NEW-1: When `appstore` is queued before `appstore_teams` and `appstore` is rejected,
+      // `appstore_teams` is also rejected in the same pass rather than running alone next sync.
+      relay.putAccountVault.mockResolvedValueOnce({
+        updatedAt: "2026-09-19T00:03:00.000Z",
+        results: [{ status: "rejected", reason: "too_large" }],
+      });
+      const delSpy = vi.fn().mockResolvedValue(true);
+      relay.deleteAccountVaultItem = delSpy;
+      expect(store.set("all", "integration", "appstore", "new-primary")).toBe(true);
+      expect(store.remove("all", "integration", "appstore_teams")).toBe(true);
+      expect(await store.sync()).toBe("ready");
+      expect(delSpy).not.toHaveBeenCalled();
+      expect(store.parkedKeys("all", "integration")).toContain("appstore_teams");
+      expect(await store.sync()).toBe("ready");
+      expect(delSpy).not.toHaveBeenCalled();
     });
   });
 });

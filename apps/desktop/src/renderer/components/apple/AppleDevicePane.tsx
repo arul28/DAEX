@@ -10,13 +10,11 @@ import React, {
 } from "react";
 import { PaneMessage } from "./PaneMessage";
 import type {
-  AppleDeviceCleanupResult,
   AppleNewDeviceSpec,
   AppleDeviceOrientation,
   AppleDeviceStartArgs,
   AppleHardwareButtonName,
   AppleLaneDevice,
-  AppleRuntimeDeleteResult,
   AppleRuntimeSimulatorDisposition,
   IosElementContextItem,
   IosSimulatorStatus,
@@ -39,7 +37,7 @@ import {
 } from "./appleDuo";
 import { AppleDeviceLoadingCard, type AppleLoadingStage } from "./AppleDeviceLoadingCard";
 import { AppleDevicePicker } from "./AppleDevicePicker";
-import { READABLE_TOAST_DURATION_MS, showToast } from "../app/toast/toastStore";
+import { showToast } from "../app/toast/toastStore";
 import { adeCloudCloudComputersNow, adeCloudLaneComputerForMachine } from "../../state/adeCloudLaneIndex";
 import { cloudConnectionMachineKey } from "../../state/cloudSavedChats";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
@@ -75,7 +73,7 @@ import { recordingElapsedMs, useAppleRecordings } from "./appleRecording";
 import { RecordingPill } from "../shared/RecordingReceipt";
 import { useAppleDeviceInput } from "./useAppleDeviceInput";
 import { AppleRecordingSavedRow } from "./AppleRecordingSavedRow";
-import { isAppleDeviceOffError } from "./appleErrors";
+import { isAppleDeviceOffError, makeAppleWakeRefusalError } from "./appleErrors";
 import { useAppleDeviceStream } from "./useAppleDeviceStream";
 import { useAppleDeviceStartTracker, useAppleLoadingWatchdog } from "./useAppleDeviceStartTracker";
 import { useAppleLaneDeviceList } from "./useAppleLaneDeviceList";
@@ -867,14 +865,31 @@ function AppleDevicePaneOnMachine({
     onError: setError,
   });
 
+  const wakePendingRef = useRef(false);
+  const wakePinKeyRef = useRef(runtimePin.key);
+  const wakeSeqRef = useRef(0);
+  const [wakingCloud, setWakingCloud] = useState(false);
+
+  // Reset machine-scoped wake state whenever the pane switches to another runtime pin
+  // and bump the monotonic wake sequence so an A -> B -> A race never lets an older A
+  // wake response clear or overwrite a newer A wake request.
+  useEffect(() => {
+    wakeSeqRef.current += 1;
+    wakePinKeyRef.current = runtimePin.key;
+    wakePendingRef.current = false;
+    setWakingCloud(false);
+  }, [runtimePin.key]);
+
   const handleStripAction = useCallback((action: AppleErrorAction) => {
-    setError(null);
+    if (action === "wake" && wakePendingRef.current) return;
+    if (action !== "wake") setError(null);
     if (action === "start") {
       restart();
     } else if (action === "reconnect") {
       stream.reconnect();
     } else if (action === "wake") {
       const pin = runtimePinRef.current;
+      const pinKey = pin.key;
       let instanceId: string | null = null;
       if (pin.kind === "remote") {
         const ref = { targetId: pin.targetId, hostname: pin.hostname };
@@ -890,14 +905,37 @@ function AppleDevicePaneOnMachine({
       }
       const machineAction = window.ade.cloud?.machineAction;
       if (instanceId && machineAction) {
+        const seq = ++wakeSeqRef.current;
+        wakePendingRef.current = true;
+        wakePinKeyRef.current = pinKey;
+        setWakingCloud(true);
+        const isCurrentWake = () =>
+          wakeSeqRef.current === seq
+          && runtimePinRef.current.key === pinKey
+          && wakePinKeyRef.current === pinKey;
         void noteCloudPersonStart(instanceId)
           .then(() => machineAction({ instanceId, action: "wake" }))
-          .then(() => {
+          .then((result) => {
             refreshCloudMachines();
+            if (!isCurrentWake()) return;
+            if (result && !result.ok) {
+              setError(makeAppleWakeRefusalError(result.message || "Could not wake this environment."));
+              return;
+            }
+            setError(null);
             refreshList();
           })
-          .catch((cause: unknown) => setError(cause));
+          .catch((cause: unknown) => {
+            if (isCurrentWake()) setError(cause);
+          })
+          .finally(() => {
+            if (isCurrentWake()) {
+              wakePendingRef.current = false;
+              setWakingCloud(false);
+            }
+          });
       } else {
+        setError(null);
         refreshList();
       }
     }
@@ -1262,8 +1300,9 @@ function AppleDevicePaneOnMachine({
     ? (
       <AppleDeviceStatusStrip
         error={stripError}
+        busyAction={wakingCloud ? "wake" : null}
         onAction={(action) => {
-          setStreamError(null);
+          if (action !== "wake") setStreamError(null);
           handleStripAction(action);
         }}
         onDismiss={() => {

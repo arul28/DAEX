@@ -8548,7 +8548,10 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
   const appStoreWrite = { viewerAllowed: false, controllerAllowed: true, queueable: false } as const;
   const appStoreCheck = { ...appStoreWrite, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
   register("appStoreConnect.getStatus", { viewerAllowed: true }, async () => appStoreConnect().getStatus(), "runtime");
-  register("appStoreConnect.connect", appStoreCheck, async (payload) => appStoreConnect().connect(payload), "runtime");
+  register("appStoreConnect.connect", appStoreCheck, async (payload) => {
+    const { migrateDeviceKeys: _ignoreMigrate, pendingKeyId: _ignorePendingKey, ...safePayload } = payload;
+    return appStoreConnect().connect(safePayload);
+  }, "runtime");
   register("appStoreConnect.verify", appStoreCheck, async (payload) => appStoreConnect().verify(payload), "runtime");
   register("appStoreConnect.disconnect", appStoreWrite, async () => appStoreConnect().disconnect(), "runtime");
   register("appStoreConnect.setWhere", appStoreWrite, async (payload) => appStoreConnect().setWhere({ where: payload.where ?? null }), "runtime");

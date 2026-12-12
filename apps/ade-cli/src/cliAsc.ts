@@ -1,16 +1,23 @@
 import { execFileSync, spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import { APP_STORE_CONNECT_OFF_HERE } from "../../desktop/src/shared/appStoreConnect";
+import {
+  APP_STORE_CONNECT_OFF_HERE,
+  normalizeAppStoreConnectProjectKey,
+} from "../../desktop/src/shared/appStoreConnect";
 import { accountRepoScopeKey } from "../../desktop/src/shared/accountSettingsScope";
+import { normalizeLocalProjectKey } from "../../desktop/src/shared/whereScope";
 import { BRAND } from "../../desktop/src/shared/brand";
 import {
   ascArgsNeedNoKey,
   ascArgsSafeForBearerToken,
   ascChildEnv,
-  ascChildEnvWithBearerToken,
   ascIsolationEnv,
   readAppStoreConnectCredentialHere,
+  reclaimStaleAscTempDirs,
+  stripAscEnvVars,
+  terminateAndWaitChild,
+  withAscBearerTokenEnv,
   withAscConfigDir,
   type AppStoreConnectCredentialHere,
   type AppStoreConnectVaultReader,
@@ -19,6 +26,8 @@ import { syncAscProjectSkills } from "../../desktop/src/main/services/appStoreCo
 import { ensureManagedAsc } from "./services/appStoreConnect/managedAsc";
 import { getMachineAccountStores } from "./services/account/machineAccountStores";
 import { EncryptedFileCredentialStore } from "./services/credentials/credentialStore";
+import { accountProjectsOnThisComputer } from "./services/projects/accountProjectAliases";
+import { parseAccountProjectSelector } from "./services/projects/accountProjectSelector";
 import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
 
 /**
@@ -28,11 +37,12 @@ import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
  * - Supports multiple connected teams: `--team` / `DAEX_ASC_TEAM` wins, then
  *   this project's bound team (from Settings › App Store Connect), then the
  *   account default team.
- * - For standard REST API subcommands, mints a short-lived ES256 JWT via
- *   `ASC_BEARER_TOKEN_COMMAND` so the raw `.p8` key never enters the child
- *   process environment. Commands that need the raw key (`xcode`, `signing`,
- *   `publish`, `distribute`, `auth`, `web`, `--watch`/`--wait`) receive it
- *   ephemerally inside an isolated config directory that is wiped on exit.
+ * - For standard REST API subcommands, mints fresh ES256 JWTs on demand via
+ *   a loopback `ASC_BEARER_TOKEN_COMMAND` so the raw `.p8` key never enters
+ *   the child process environment and long-running commands renew cleanly.
+ *   Commands that need the raw key (`xcode`, `signing`, `publish`,
+ *   `distribute`, `auth`, `web`, `--watch`/`--wait`) receive it ephemerally
+ *   inside an isolated config directory that is wiped on exit.
  */
 
 type StoreLogger = Parameters<typeof getMachineAccountStores>[0];
@@ -61,38 +71,104 @@ function parseLeadingTeamFlag(args: readonly string[]): { teamSelector: string |
   return { teamSelector, forwardedArgs: args.slice(i) };
 }
 
-function resolveCurrentProjectKeys(cwd: string): { projectRoot: string | null; keys: string[] } {
+export function resolveAscProjectKeys(options: {
+  cwd: string;
+  projectRoot?: string | null;
+  projectSelector?: string | null;
+  accountUserId?: string | null;
+}): { projectRoot: string | null; keys: string[] } {
   const keys: string[] = [];
-  let projectRoot: string | null = null;
+  const addKey = (raw: string | null | undefined) => {
+    if (!raw) return;
+    const normalized = normalizeAppStoreConnectProjectKey(raw);
+    if (normalized && !keys.includes(normalized)) keys.push(normalized);
+  };
+
+  const allAccountProjects = options.accountUserId
+    ? accountProjectsOnThisComputer(options.accountUserId)
+    : null;
+  // Exclude removed or merged historical project records so stale aliases never hijack active team selection.
+  const accountProjects = allAccountProjects
+    ? allAccountProjects.filter((proj) => !proj.removedAt && !proj.mergedInto)
+    : null;
+
+  // If an explicit `--project-root <selector>` named an account project (e.g. `owner/repo` or `ap_...`),
+  // include its canonical repo key and aliases directly without falling back to `cwd`.
+  if (options.projectSelector && !options.projectRoot) {
+    const selector = parseAccountProjectSelector(options.projectSelector);
+    if (selector && accountProjects) {
+      const matched = accountProjects.find((proj) =>
+        selector.kind === "id"
+          ? proj.id === selector.id
+          : proj.repoKey.toLowerCase() === selector.repoKey.toLowerCase()
+            || proj.aliases.some((alias) => alias.toLowerCase() === selector.repoKey.toLowerCase()),
+      );
+      if (matched) {
+        addKey(matched.repoKey);
+        for (const alias of matched.aliases) addKey(alias);
+      } else if (selector.kind === "repo") {
+        addKey(selector.repoKey);
+      }
+      return { projectRoot: null, keys };
+    }
+  }
+
+  const explicitRoot = options.projectRoot ? path.resolve(options.projectRoot) : null;
+  const baseDir = explicitRoot ?? path.resolve(options.cwd);
+  let gitTopLevel: string | null = null;
   try {
     const topLevel = execFileSync("git", ["rev-parse", "--show-toplevel"], {
-      cwd,
+      cwd: baseDir,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 2_000,
       windowsHide: true,
     }).trim();
-    if (topLevel) projectRoot = topLevel;
+    if (topLevel) gitTopLevel = path.resolve(topLevel);
     const origin = execFileSync("git", ["remote", "get-url", "origin"], {
-      cwd: projectRoot ?? cwd,
+      cwd: gitTopLevel ?? baseDir,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 2_000,
       windowsHide: true,
     }).trim();
-    const repoKey = accountRepoScopeKey(origin)?.toLowerCase();
-    if (repoKey) keys.push(repoKey);
+    const repoKey = accountRepoScopeKey(origin)?.toLowerCase() ?? null;
+    if (repoKey) {
+      if (accountProjects) {
+        const matched = accountProjects.find((proj) =>
+          proj.repoKey.toLowerCase() === repoKey
+          || proj.aliases.some((alias) => alias.toLowerCase() === repoKey),
+        );
+        if (matched) {
+          addKey(matched.repoKey);
+          for (const alias of matched.aliases) addKey(alias);
+        }
+      }
+      addKey(repoKey);
+    }
   } catch {
     // Not inside a git repo or no origin remote — fall back to local path key.
   }
-  const normalizedPath = path.resolve(projectRoot ?? cwd).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-  if (normalizedPath) keys.push(`local:${normalizedPath}`);
-  return { projectRoot, keys };
+  // Preserve an explicitly passed nested `--project-root` ahead of the Git top-level.
+  if (explicitRoot) {
+    addKey(normalizeLocalProjectKey(explicitRoot));
+  }
+  const effectiveRoot = explicitRoot ?? gitTopLevel ?? baseDir;
+  if (gitTopLevel && gitTopLevel !== explicitRoot) {
+    addKey(normalizeLocalProjectKey(gitTopLevel));
+  }
+  if (!explicitRoot && !gitTopLevel) {
+    addKey(normalizeLocalProjectKey(baseDir));
+  }
+  return { projectRoot: explicitRoot ?? gitTopLevel, keys };
 }
 
-function readCredentialHere(options: { teamSelector: string | null; projectKeys: readonly string[] }): AppStoreConnectCredentialHere {
-  const stores = getMachineAccountStores(QUIET_LOGGER);
-  const vault: AppStoreConnectVaultReader | null = stores.accountUserId() ? stores.vault : null;
+function readCredentialHere(options: {
+  teamSelector: string | null;
+  projectKeys: readonly string[];
+  stores: ReturnType<typeof getMachineAccountStores>;
+}): AppStoreConnectCredentialHere {
+  const vault: AppStoreConnectVaultReader | null = options.stores.accountUserId() ? options.stores.vault : null;
   const device = {
     getSync: (key: string) => new EncryptedFileCredentialStore({
       secretsDir: resolveMachineAdeLayout().secretsDir,
@@ -119,19 +195,31 @@ function signalExitCode(signal: NodeJS.Signals | null): number {
   return 128 + (signal ? os.constants.signals[signal] ?? 1 : 1);
 }
 
-function forwardedSignals(): NodeJS.Signals[] {
-  if (process.platform === "win32") return [];
-  return process.stdin.isTTY ? ["SIGTERM", "SIGHUP"] : ["SIGINT", "SIGTERM", "SIGHUP"];
+function handledSignals(): NodeJS.Signals[] {
+  if (process.platform === "win32") return ["SIGINT", "SIGBREAK"];
+  return ["SIGINT", "SIGTERM", "SIGHUP"];
 }
 
-export async function runAscCli(args: readonly string[]): Promise<{ output: string; exitCode: number }> {
+export async function runAscCli(
+  args: readonly string[],
+  options?: { projectRoot?: string | null; projectSelector?: string | null },
+): Promise<{ output: string; exitCode: number }> {
+  void reclaimStaleAscTempDirs({ warn: warnToStderr });
   const { teamSelector, forwardedArgs } = parseLeadingTeamFlag(args);
   const keyless = ascArgsNeedNoKey(forwardedArgs);
-  const project = keyless ? { projectRoot: null, keys: [] } : resolveCurrentProjectKeys(process.cwd());
+  const stores = keyless ? null : getMachineAccountStores(QUIET_LOGGER);
+  const project = keyless
+    ? { projectRoot: null, keys: [] }
+    : resolveAscProjectKeys({
+        cwd: process.cwd(),
+        projectRoot: options?.projectRoot,
+        projectSelector: options?.projectSelector,
+        accountUserId: stores?.accountUserId() ?? null,
+      });
   let here: AppStoreConnectCredentialHere | null = null;
-  if (!keyless) {
+  if (!keyless && stores) {
     try {
-      here = readCredentialHere({ teamSelector, projectKeys: project.keys });
+      here = readCredentialHere({ teamSelector, projectKeys: project.keys, stores });
     } catch (error) {
       process.stderr.write(`${BRAND.NAME} could not read this computer's account items: ${error instanceof Error ? error.message : String(error)}\n`);
       return { output: "", exitCode: 1 };
@@ -145,6 +233,10 @@ export async function runAscCli(args: readonly string[]): Promise<{ output: stri
     process.stderr.write(`${APP_STORE_CONNECT_OFF_HERE}\nOr run this on a computer that has it.\n`);
     return { output: "", exitCode: 2 };
   }
+  if (here?.state === "unreadable") {
+    process.stderr.write(`Your account's App Store Connect entry could not be read on this computer. Refresh or update ${BRAND.NAME}.\n`);
+    return { output: "", exitCode: 2 };
+  }
   if (here?.state === "unknown_team") {
     const label = here.ambiguous
       ? `App Store Connect team "${here.selector}" matches multiple teams: ${here.available.join(", ")}. Pass the exact team name, Key ID, or Issuer ID.`
@@ -153,58 +245,106 @@ export async function runAscCli(args: readonly string[]): Promise<{ output: stri
     return { output: "", exitCode: 2 };
   }
 
-  // Overlap allowlisted upstream asc skills sync with `asc` execution, then
-  // give it a short grace window to finish cleanly before `cli.ts` exits so
-  // quick commands do not leave orphaned staging directories behind.
+  // Overlap upstream asc skills sync with `asc` execution. On normal exit let
+  // a cold download finish cleanly (signal handlers stay active so Ctrl-C
+  // still aborts immediately); on interrupt or prep/runtime error, abort at once.
+  const skillsAbort = new AbortController();
   const skillsSync = project.projectRoot && here?.state === "ready"
-    ? syncAscProjectSkills(project.projectRoot, { logger: QUIET_LOGGER }).catch(() => undefined)
+    ? syncAscProjectSkills(project.projectRoot, { logger: QUIET_LOGGER, signal: skillsAbort.signal }).catch(() => undefined)
     : null;
 
-  let lastPercent = -1;
-  const binaryPath = await ensureManagedAsc({
-    onProgress: (progress) => {
-      const total = progress.totalBytes ?? null;
-      const received = progress.receivedBytes ?? null;
-      if (!total || received == null) return;
-      const percent = Math.floor((received / total) * 10) * 10;
-      if (percent === lastPercent) return;
-      lastPercent = percent;
-      process.stderr.write(`Downloading asc for ${BRAND.NAME}… ${percent}%\n`);
-    },
-  });
-  return await withAscConfigDir(async (configPath) => {
-    const env = here?.state === "ready"
-      ? ascArgsSafeForBearerToken(forwardedArgs)
-        ? await ascChildEnvWithBearerToken(process.env, here.credential, configPath)
-        : ascChildEnv(process.env, here.credential, configPath)
-      // A keyless run still never reads a profile or keychain item of its own.
-      : { ...process.env, ...ascIsolationEnv(configPath) };
-    const child = spawn(binaryPath, [...forwardedArgs], { stdio: "inherit", env });
-    const signals = forwardedSignals();
-    const forward = (signal: NodeJS.Signals) => {
-      if (child.exitCode === null && child.signalCode === null) child.kill(signal);
-    };
-    for (const signal of signals) process.on(signal, forward);
-    try {
-      const exitCode = await new Promise<number>((resolve) => {
-        child.on("error", (error) => {
-          process.stderr.write(`${BRAND.NAME} could not start asc: ${error.message}\n`);
-          resolve(1);
-        });
-        child.on("close", (code, signal) => resolve(code ?? signalExitCode(signal)));
-      });
-      return { output: "", exitCode };
-    } finally {
-      for (const signal of signals) process.off(signal, forward);
-      if (skillsSync) {
-        await Promise.race([
-          skillsSync,
-          new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, 4_000);
-            timer.unref?.();
-          }),
-        ]);
-      }
+  const signals = handledSignals();
+  let activeChild: ReturnType<typeof spawn> | null = null;
+  let interrupted = false;
+  let interruptedSignal: NodeJS.Signals | null = null;
+  let pendingTermination: Promise<boolean> | null = null;
+  const onSignal = (signal: NodeJS.Signals) => {
+    interrupted = true;
+    interruptedSignal = signal;
+    skillsAbort.abort();
+    const child = activeChild;
+    if (!child || pendingTermination) return;
+    // Always arm bounded termination + SIGKILL escalation on both Windows and
+    // POSIX so a child that traps or ignores SIGTERM/SIGINT can never hang
+    // cleanup indefinitely. In an interactive POSIX TTY, the terminal already
+    // delivers SIGINT to the foreground process group, so skip the duplicate
+    // initial signal while still escalating to SIGKILL if the child does not exit.
+    const skipInitialSignal = process.platform !== "win32" && signal === "SIGINT" && Boolean(process.stdin.isTTY);
+    pendingTermination = terminateAndWaitChild(child, {
+      signal: process.platform === "win32" ? "SIGTERM" : signal,
+      skipInitialSignal,
+    });
+  };
+  for (const signal of signals) process.on(signal, onSignal);
+
+  let normalExit = false;
+  try {
+    let lastPercent = -1;
+    const binaryPath = await ensureManagedAsc({
+      onProgress: (progress) => {
+        const total = progress.totalBytes ?? null;
+        const received = progress.receivedBytes ?? null;
+        if (!total || received == null) return;
+        const percent = Math.floor((received / total) * 10) * 10;
+        if (percent === lastPercent) return;
+        lastPercent = percent;
+        process.stderr.write(`Downloading asc for ${BRAND.NAME}… ${percent}%\n`);
+      },
+    });
+    if (interrupted) {
+      return { output: "", exitCode: signalExitCode(interruptedSignal) };
     }
-  }, warnToStderr);
+
+    const runChild = async (env: NodeJS.ProcessEnv): Promise<{ output: string; exitCode: number }> => {
+      if (interrupted) {
+        return { output: "", exitCode: signalExitCode(interruptedSignal) };
+      }
+      const child = spawn(binaryPath, [...forwardedArgs], { stdio: "inherit", env, windowsHide: true });
+      activeChild = child;
+      try {
+        const exitCode = await new Promise<number>((resolve) => {
+          child.on("error", (error) => {
+            process.stderr.write(`${BRAND.NAME} could not start asc: ${error.message}\n`);
+            resolve(1);
+          });
+          child.on("close", (code, signal) => {
+            resolve(code ?? signalExitCode(signal ?? interruptedSignal));
+          });
+        });
+        if (pendingTermination) await pendingTermination;
+        await terminateAndWaitChild(child);
+        return { output: "", exitCode };
+      } finally {
+        activeChild = null;
+      }
+    };
+
+    const result = await withAscConfigDir(async (configPath) => {
+      if (interrupted) {
+        return { output: "", exitCode: signalExitCode(interruptedSignal) };
+      }
+      if (here?.state === "ready" && ascArgsSafeForBearerToken(forwardedArgs)) {
+        return await withAscBearerTokenEnv(process.env, here.credential, configPath, runChild);
+      }
+      const env = here?.state === "ready"
+        ? ascChildEnv(process.env, here.credential, configPath)
+        // A keyless run still strips ambient auth vars and never reads a profile or keychain item.
+        : stripAscEnvVars(process.env, ascIsolationEnv(configPath));
+      return await runChild(env);
+    }, warnToStderr);
+    normalExit = true;
+    return result;
+  } finally {
+    try {
+      if (skillsSync) {
+        if (interrupted || !normalExit) {
+          skillsAbort.abort();
+        }
+        await skillsSync;
+      }
+    } finally {
+      // Keep signal handlers installed until BOTH temp-dir cleanup and skills sync finish.
+      for (const signal of signals) process.off(signal, onSignal);
+    }
+  }
 }

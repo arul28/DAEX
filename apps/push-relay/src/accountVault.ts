@@ -163,6 +163,8 @@ const MAX_VALUE_CHARS = 6_000;
  */
 const MAX_VALUE_CHARS_BY_KIND: ReadonlyMap<string, number> = new Map([
   ["provider_login", 16_000],
+  // Integration payloads (e.g., multi-team App Store Connect keys + project bindings).
+  ["integration", 64_000],
   // The CTO's account copy: its notes, open work, routines and last turns,
   // gzipped (`shared/ctoAccountCopy.ts`). One per repository.
   ["cto_copy", 48_000],
@@ -848,10 +850,12 @@ async function handleWhereWrite(request: Request, env: VaultEnv, userId: string)
     const scope = isRecord(value) ? parseAccountScopeKey(value.scope) : null;
     const kind = isRecord(value) ? requiredString(value.kind, 32) : null;
     const key = isRecord(value) ? parseItemKey(value.key) : null;
-    // Provider sign-ins and MCP server secrets (`secret` under `mcp/`) support per-computer sync scope.
+    // Provider sign-ins, integrations (e.g., App Store Connect), and MCP server
+    // secrets (`secret` under `mcp/`) support per-computer sync scope.
     const isProviderLogin = kind === "provider_login";
+    const isIntegration = kind === "integration";
     const isMcpSecret = kind === "secret" && key !== null && key.startsWith("mcp/");
-    if (!scope || !key || (!isProviderLogin && !isMcpSecret)) {
+    if (!scope || !key || (!isProviderLogin && !isIntegration && !isMcpSecret)) {
       return json({ ok: false, error: "invalid item" }, { status: 400 });
     }
     if (change.kind === "end" && !isProviderLogin) {

@@ -12858,8 +12858,11 @@ app.whenReady().then(async () => {
         reason: "no-copy",
         sessionId: saved.chatId,
         laneId,
+        ...(target.event != null ? { event: target.event } : {}),
+        ...(target.offset != null ? { offset: target.offset } : {}),
         savedCopy: true,
         projectKey,
+        ...(saved.machineKey ? { accountMachineKey: saved.machineKey } : {}),
       },
     };
     host.win.webContents.send(IPC.appNavigate, adeCloudRequest);

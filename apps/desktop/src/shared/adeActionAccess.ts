@@ -876,6 +876,14 @@ export const ADE_ACTION_THIS_DESKTOP_ONLY: Readonly<Record<string, Readonly<Reco
   provider_logins: {
     allowKeychain: `Run this on that computer. ${BRAND.NAME} reads a computer's OS keyring only on the computer you are using.`,
   },
+  app_store_connect: {
+    appleIdStart: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
+    appleIdStatus: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
+    appleIdSubmitCode: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
+    appleIdSelectTeam: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
+    appleIdConfirmCreate: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
+    appleIdCancel: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
+  },
 };
 
 /** The refusal for a caller that is not this computer's own desktop app, or null when any user client may call it. */

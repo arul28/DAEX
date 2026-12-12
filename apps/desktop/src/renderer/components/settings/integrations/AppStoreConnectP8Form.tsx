@@ -4,7 +4,7 @@ import {
   APP_STORE_CONNECT_KEYS_URL,
   checkAppStoreConnectInput,
   readAppStoreConnectKeyFile,
-  type AppStoreConnectConnectArgs,
+  type AppStoreConnectP8ConnectArgs,
 } from "../../../../shared/appStoreConnect";
 import { openExternalUrl } from "../../../lib/openExternal";
 import type { ManualP8Prefill } from "./AppleIdSignInFlow";
@@ -30,7 +30,7 @@ export function AppStoreConnectP8Form({
   submitLabel?: string;
   busyLabel?: string;
   prefill?: ManualP8Prefill | null;
-  onSubmit: (args: AppStoreConnectConnectArgs) => void;
+  onSubmit: (args: AppStoreConnectP8ConnectArgs) => void;
   onCancel?: () => void;
   showTeamName?: boolean;
 }) {
@@ -75,7 +75,7 @@ export function AppStoreConnectP8Form({
 
   const submit = useCallback(() => {
     if (busy) return;
-    const args: AppStoreConnectConnectArgs = {
+    const args: AppStoreConnectP8ConnectArgs = {
       keyId,
       issuerId,
       privateKeyPem: pem,

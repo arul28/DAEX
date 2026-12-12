@@ -5937,7 +5937,7 @@ declare global {
         setWhere: (where: import("../shared/whereScope").WhereScope | null) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
         setDefaultTeam: (teamId: string) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
         removeTeam: (teamId: string) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
-        setProjectTeam: (args: { projectKey: string; teamId: string | null }) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
+        setProjectTeam: (args: { projectKey: string; projectAliases?: readonly string[]; teamId: string | null }) => Promise<import("../shared/appStoreConnect").AppStoreConnectStatus>;
         /** Local-only 1-click Apple ID onboarding (absent in remote webclient mode so passwords never leave this computer). */
         appleIdStart?: (args: import("../shared/appStoreConnect").AppleIdSignInStartArgs) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
         appleIdStatus?: (sessionId: string) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;

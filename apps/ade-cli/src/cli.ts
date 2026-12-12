@@ -49952,7 +49952,10 @@ async function runParsedCli(
         return { output: "", exitCode };
       }
       const { runAscCli } = await import("./cliAsc");
-      return await runAscCli(plan.rest);
+      return await runAscCli(plan.rest, {
+        projectRoot: parsed.options.projectRoot,
+        projectSelector: parsed.options.projectSelector,
+      });
     }
     if (plan.kind === "tools") {
       const { ToolsUsageError, runToolsCommand } = await import("./commands/tools");

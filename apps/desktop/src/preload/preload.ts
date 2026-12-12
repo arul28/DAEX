@@ -16138,7 +16138,7 @@ const adeBridge = {
     setWhere: (where: WhereScope | null): Promise<AppStoreConnectStatus> => callAppStoreConnect("setWhere", { where }),
     setDefaultTeam: (teamId: string): Promise<AppStoreConnectStatus> => callAppStoreConnect("setDefaultTeam", { teamId }),
     removeTeam: (teamId: string): Promise<AppStoreConnectStatus> => callAppStoreConnect("removeTeam", { teamId }),
-    setProjectTeam: (args: { projectKey: string; teamId: string | null }): Promise<AppStoreConnectStatus> =>
+    setProjectTeam: (args: { projectKey: string; projectAliases?: readonly string[]; teamId: string | null }): Promise<AppStoreConnectStatus> =>
       callAppStoreConnect("setProjectTeam", { ...args }),
     appleIdStart: (args: AppleIdSignInStartArgs): Promise<AppleIdSignInSnapshot> =>
       callAppStoreConnect("appleIdStart", { ...args }),

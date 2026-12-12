@@ -376,8 +376,19 @@ export function IntegrationConnectComposer({
   const method: ConnectMethod = methods.find((candidate) => candidate.id === methodId) ?? methods[0]!;
   const [values, setValues] = useState<Record<string, string>>({});
   const [appleSigningIn, setAppleSigningIn] = useState(false);
+  const [cancellingApple, setCancellingApple] = useState(false);
   const [appleCancelSignal, setAppleCancelSignal] = useState(0);
   const [p8Prefill, setP8Prefill] = useState<ManualP8Prefill | null>(null);
+  const appleCancelGenRef = useRef(0);
+  const handleAppleCancelStarted = useCallback((promise: Promise<unknown>) => {
+    const gen = ++appleCancelGenRef.current;
+    setCancellingApple(true);
+    void promise.finally(() => {
+      if (appleCancelGenRef.current === gen) {
+        setCancellingApple(false);
+      }
+    });
+  }, []);
   const files = useConnectFileFields({ fields: method.fields, setValues });
 
   const signedInWith = useCallback((id: ConnectMethodId) => {
@@ -409,11 +420,31 @@ export function IntegrationConnectComposer({
     onConnect(integrationConnectAnswers(method.id, answers));
   }, [canConnect, device, method, oauth, onConnect, values]);
 
+  const switchMethod = useCallback((nextMethodId: ConnectMethodId) => {
+    if (nextMethodId === method.id) return;
+    if (method.id === "apple_id") {
+      setAppleCancelSignal((n) => n + 1);
+      setAppleSigningIn(false);
+    }
+    setMethodId(nextMethodId);
+  }, [method.id]);
+
+  // Reset appleSigningIn whenever the Apple ID method is not mounted.
+  useEffect(() => {
+    if (method.id !== "apple_id" && appleSigningIn) {
+      setAppleSigningIn(false);
+    }
+  }, [appleSigningIn, method.id]);
+
   const cancelSignIn = useCallback(() => {
     oauth.cancel();
     device.cancel();
-    setAppleCancelSignal((n) => n + 1);
-  }, [device, oauth]);
+    if (method.id === "apple_id") {
+      setAppleCancelSignal((n) => n + 1);
+    } else {
+      setAppleSigningIn(false);
+    }
+  }, [device, method.id, oauth]);
 
   // A sign-in the host then refused ("still not connected") ends here: the
   // card is usable again, with the host's reason under it.
@@ -499,7 +530,7 @@ export function IntegrationConnectComposer({
                       disabled={responding}
                       title={candidate.hint}
                       data-testid={`integration-connect-method-${candidate.id}`}
-                      onClick={() => setMethodId(candidate.id)}
+                      onClick={() => switchMethod(candidate.id)}
                     >
                       {candidate.label}
                     </button>
@@ -514,18 +545,19 @@ export function IntegrationConnectComposer({
                 disabled={responding}
                 cancelSignal={appleCancelSignal}
                 onSigningInChange={setAppleSigningIn}
+                onCancelStarted={handleAppleCancelStarted}
                 onConnected={() => signedInWith("apple_id")}
                 onSwitchToManual={(prefill) => {
                   if (prefill) setP8Prefill(prefill);
-                  setMethodId("p8_key");
+                  switchMethod("p8_key");
                 }}
               />
             ) : (
               <AppStoreConnectP8Form
                 variant="card"
-                busy={responding}
+                busy={responding || cancellingApple}
                 submitLabel="Connect"
-                busyLabel={spec.checkingLabel ?? "Verifying with Apple…"}
+                busyLabel={cancellingApple ? "Stopping Apple sign-in…" : (spec.checkingLabel ?? "Verifying with Apple…")}
                 prefill={p8Prefill}
                 onSubmit={(args) => {
                   onConnect(integrationConnectAnswers("p8_key", {

@@ -268,6 +268,21 @@ export type AccountCacheStoreConfig<
   relayId?: () => string | null;
   /** One queue entry per key: which existing entries a new write supersedes. */
   pendingMatches(existing: TPending, write: Omit<TPending, "seq">): boolean;
+  /**
+   * When an in-flight write lands while a newer write to the same key was
+   * queued locally, advance the newer write's base revision to the server's
+   * landed stamp so the follow-up write/delete does not fail CAS against our
+   * own just-landed write.
+   */
+  advancePendingOnLanded?: (pending: TPending, landed: TPending, updatedAt: string) => TPending;
+  /**
+   * When an in-flight upload fails with an unknown server outcome (transport
+   * drop / timeout) while a newer write to the same key superseded it in
+   * `pending`, let the store record the uncertain prior write so a follow-up
+   * CAS conflict against our own lost upload can be distinguished from another
+   * machine's write.
+   */
+  noteUncertainInFlight?: (pending: TPending, inFlight: TPending) => TPending;
   /** Cache key for a queued intent, so a pull can skip keys we still owe. */
   pendingKey(entry: TPending): string;
   /** Cache key for a pulled row. */
@@ -300,9 +315,10 @@ export type AccountCacheStoreConfig<
   changedAtSameStamp?(remote: TRemote, cached: TRow): boolean;
   /**
    * Turn a pulled row into a cached one, or return `null` to keep what is
-   * already here. Only called once the row is known to be newer.
+   * already here. Only called once the row is known to be newer, or when a
+   * local write was superseded (`supersededLocalWrite: true`).
    */
-  toRow(remote: TRemote, cached: TRow | undefined): TRow | null;
+  toRow(remote: TRemote, cached: TRow | undefined, context?: { supersededLocalWrite?: boolean }): TRow | null;
   /**
    * What this ADE can read from a pull (the vault's known kinds). The pull
    * drops rows it can't read and still moves its cursor past them, so when
@@ -913,6 +929,23 @@ export function createAccountCacheStore<
         // the Worker already accepted.
         if (!persist()) return "failed";
         if (result.error !== undefined) uploadFailure = result.error;
+      } else if (config.noteUncertainInFlight) {
+        const inFlightByKey = new Map<string, TPending>();
+        for (const entry of due) {
+          if (!entry.deleted) inFlightByKey.set(config.pendingKey(entry), entry);
+        }
+        const after = readCache();
+        if (inFlightByKey.size > 0 && after.pending.length > 0) {
+          let changed = false;
+          after.pending = after.pending.map((entry) => {
+            const inFlight = inFlightByKey.get(config.pendingKey(entry));
+            if (!inFlight) return entry;
+            const next = config.noteUncertainInFlight!(entry, inFlight);
+            if (next !== entry) changed = true;
+            return next;
+          });
+          if (changed) persist();
+        }
       }
       if (uploadFailure !== undefined) {
         noteError(uploadFailure);
@@ -1078,12 +1111,23 @@ export function createAccountCacheStore<
     // account and is newer than the row it lost to; adopting that row here
     // would leave this machine showing a value the account is about to replace.
     const stillPending = new Set(after.pending.map((entry) => config.pendingKey(entry)));
+    const droppedBySeq = new Map(dropped.map((entry) => [entry.seq, entry]));
     let applied = false;
-    for (const { current } of superseded) {
-      if (!current) continue;
+    for (const { seq, current } of superseded) {
+      if (!current) {
+        const droppedEntry = droppedBySeq.get(seq);
+        if (droppedEntry && !droppedEntry.deleted) {
+          const key = config.pendingKey(droppedEntry);
+          if (!stillPending.has(key) && after.rows[key]) {
+            delete after.rows[key];
+            applied = true;
+          }
+        }
+        continue;
+      }
       const key = config.remoteKey(current);
       if (stillPending.has(key)) continue;
-      const next = config.toRow(current, after.rows[key]);
+      const next = config.toRow(current, after.rows[key], { supersededLocalWrite: true });
       if (next === null) continue;
       after.rows[key] = next;
       applied = true;
@@ -1140,10 +1184,40 @@ export function createAccountCacheStore<
     // asks from a cursor taken BEFORE this upload — would hand back the older
     // server row and revert the user's own edit.
     if (result.updatedAt) {
+      const landedByKey = new Map<string, TPending>();
       for (const entry of due) {
         if (entry.deleted || !completed.has(entry.seq)) continue;
-        const cached = after.rows[config.pendingKey(entry)];
+        const key = config.pendingKey(entry);
+        landedByKey.set(key, entry);
+        const cached = after.rows[key];
         if (cached) cached.updatedAt = result.updatedAt;
+      }
+      if (config.advancePendingOnLanded && landedByKey.size > 0 && after.pending.length > 0) {
+        const landedStamp = result.updatedAt;
+        after.pending = after.pending.map((entry) => {
+          const landed = landedByKey.get(config.pendingKey(entry));
+          return landed ? config.advancePendingOnLanded!(entry, landed, landedStamp) : entry;
+        });
+      }
+    }
+    if (config.noteUncertainInFlight && after.pending.length > 0) {
+      const uncertainByKey = new Map<string, TPending>();
+      for (const entry of due) {
+        if (
+          entry.deleted
+          || completed.has(entry.seq)
+          || rejected.has(entry.seq)
+          || finalSeqs.has(entry.seq)
+          || supersededSeqs.has(entry.seq)
+        ) continue;
+        uncertainByKey.set(config.pendingKey(entry), entry);
+      }
+      if (uncertainByKey.size > 0) {
+        after.pending = after.pending.map((entry) => {
+          const inFlight = uncertainByKey.get(config.pendingKey(entry));
+          if (!inFlight) return entry;
+          return config.noteUncertainInFlight!(entry, inFlight);
+        });
       }
     }
     if (rejected.size) {

@@ -106,6 +106,12 @@ type PendingWrite = {
   baseRevision?: string;
   /** The caller named a revision: the relay writes this only while the row still has `baseRevision`. */
   checkRevision?: true;
+  /**
+   * Exact value of an earlier in-flight write from THIS machine whose transport
+   * acknowledgment was lost after this newer checked write superseded it. Used
+   * to distinguish our own just-committed upload from another machine's edit.
+   */
+  uncertainPriorValue?: string;
   /** The computers a new sign-in is for; absent keeps the row's. */
   where?: WhereScope | null;
 };
@@ -189,6 +195,7 @@ function decodePendingWrite(value: unknown): PendingWrite | null {
     ...(baseRevision ? { baseRevision } : {}),
     // A check without a revision to check against would never pass; it goes as a plain write.
     ...(baseRevision && value.checkRevision === true ? { checkRevision: true as const } : {}),
+    ...(typeof value.uncertainPriorValue === "string" ? { uncertainPriorValue: value.uncertainPriorValue } : {}),
     ...(value.where === null ? { where: null } : readWhereScope(value.where) ? { where: readWhereScope(value.where) } : {}),
   };
 }
@@ -375,6 +382,19 @@ export function createAccountVaultStore(args: {
       existing.scope === write.scope
       && existing.kind === write.kind
       && existing.key === write.key,
+    advancePendingOnLanded: (pending, landed, updatedAt) => (
+      pending.baseRevision !== undefined && pending.baseRevision === landed.baseRevision
+        ? { ...pending, baseRevision: updatedAt, uncertainPriorValue: undefined }
+        : pending
+    ),
+    noteUncertainInFlight: (pending, inFlight) => (
+      !inFlight.deleted
+      && typeof inFlight.value === "string"
+      && (pending.seq === inFlight.seq
+        || (pending.checkRevision && pending.baseRevision !== undefined && pending.baseRevision === inFlight.baseRevision))
+        ? { ...pending, uncertainPriorValue: inFlight.value }
+        : pending
+    ),
     pendingKey: (entry) => cacheKey(entry.scope, entry.kind, entry.key),
     remoteKey: (item) => cacheKey(item.scope, item.kind, item.key),
     decodeRow: decodeCachedItem,
@@ -382,37 +402,190 @@ export function createAccountVaultStore(args: {
     async upload(pending) {
       const relay = args.relay!;
       const deviceId = args.getDeviceId?.() ?? null;
-      const allWrites = pending.filter((entry) => !entry.deleted && entry.value != null);
-      // Kinds newer than some deployed Workers go in their own batch, so an
-      // older Worker refuses only those rows, never every other credential.
-      // Within a group, one item a Worker will not take is set aside on its
-      // own, never held against the rest.
-      const result = await uploadAccountItems<PendingWrite, AccountVaultItem>({
-        groups: [
-          allWrites.filter((entry) => !NEWER_VAULT_KINDS.has(entry.kind)),
-          allWrites.filter((entry) => NEWER_VAULT_KINDS.has(entry.kind)),
-        ],
-        deletes: pending.filter((entry) => entry.deleted),
-        maxBatch: MAX_ITEMS_PER_PUT,
-        put: (batch) => relay.putAccountVault(
-          batch.map((entry) => ({
-            scope: entry.scope,
-            kind: entry.kind,
-            key: entry.key,
-            value: entry.value!,
-            refreshOwner: entry.refreshOwner,
-            ...(entry.queuedAt ? { writtenAt: entry.queuedAt } : {}),
+      let lastGatedSuperseded: { firstSeq: number; second: PendingWrite } | null = null;
+      const runUploadBatch = async (entries: PendingWrite[]) => {
+        const batchWrites = entries.filter((entry) => !entry.deleted && entry.value != null);
+        const batchDeletes = entries.filter((entry) => entry.deleted);
+        // Two-row CAS safety for App Store Connect split storage: whenever a
+        // sync batch mutates BOTH `appstore` and `appstore_teams` (with at least
+        // the earlier-queued op being a write), execute the earlier-queued row
+        // FIRST and gate the second row (write OR delete) on the first landing.
+        // - Removing the default team queues `appstore` first, then companion
+        //   PUT (if bindings survive) or DELETE: if `appstore` is stale/rejected,
+        //   `appstore_teams` is untouched (and marked superseded/rejected so it
+        //   never runs alone on the next sync), keeping all surviving teams intact.
+        // - Adding/updating teams queues `appstore_teams` first, then `appstore`:
+        //   if `appstore_teams` is stale/rejected, `appstore` is not updated.
+        const ascPrimary = entries.find(
+          (entry) => entry.scope === "all" && entry.kind === "integration" && entry.key === "appstore",
+        );
+        const ascCompanion = entries.find(
+          (entry) => entry.scope === "all" && entry.kind === "integration" && entry.key === "appstore_teams",
+        );
+        const sequencedPair = ascPrimary && ascCompanion
+          ? (!ascPrimary.deleted && ascCompanion.deleted
+              // Whenever `appstore` is being written and `appstore_teams` is being deleted,
+              // ALWAYS land `appstore` first regardless of seq so a stale primary never
+              // deletes the surviving companion team.
+              ? { first: ascPrimary, second: ascCompanion }
+              : ascPrimary.seq < ascCompanion.seq
+                ? (!ascPrimary.deleted ? { first: ascPrimary, second: ascCompanion } : null)
+                : (!ascCompanion.deleted ? { first: ascCompanion, second: ascPrimary } : null))
+          : null;
+        const initialWrites = sequencedPair
+          ? batchWrites.filter((entry) => entry.seq !== sequencedPair.second.seq)
+          : batchWrites;
+        const initialDeletes = sequencedPair
+          ? batchDeletes.filter((entry) => entry.seq !== sequencedPair.second.seq)
+          : batchDeletes;
+        const firstResult = await uploadAccountItems<PendingWrite, AccountVaultItem>({
+          groups: [
+            initialWrites.filter((entry) => !NEWER_VAULT_KINDS.has(entry.kind)),
+            initialWrites.filter((entry) => NEWER_VAULT_KINDS.has(entry.kind)),
+          ],
+          deletes: initialDeletes,
+          maxBatch: MAX_ITEMS_PER_PUT,
+          put: (batch) => relay.putAccountVault(
+            batch.map((entry) => ({
+              scope: entry.scope,
+              kind: entry.kind,
+              key: entry.key,
+              value: entry.value!,
+              refreshOwner: entry.refreshOwner,
+              ...(entry.queuedAt ? { writtenAt: entry.queuedAt } : {}),
+              ...(entry.checkRevision && entry.baseRevision ? { ifRevision: entry.baseRevision } : {}),
+              ...(entry.where !== undefined ? { where: entry.where } : {}),
+            })),
+            deviceId,
+          ),
+          del: (entry) => relay.deleteAccountVaultItem(entry.scope, entry.kind, entry.key, {
+            writtenAt: entry.queuedAt ?? null,
+            deviceId,
             ...(entry.checkRevision && entry.baseRevision ? { ifRevision: entry.baseRevision } : {}),
-            ...(entry.where !== undefined ? { where: entry.where } : {}),
-          })),
-          deviceId,
-        ),
-        del: (entry) => relay.deleteAccountVaultItem(entry.scope, entry.kind, entry.key, {
-          writtenAt: entry.queuedAt ?? null,
-          deviceId,
-          ...(entry.checkRevision && entry.baseRevision ? { ifRevision: entry.baseRevision } : {}),
-        }),
-      });
+          }),
+        });
+        if (!firstResult || !sequencedPair) return firstResult;
+        const { first: firstAsc, second: secondAsc } = sequencedPair;
+        const firstSuperseded = (firstResult.superseded ?? []).some((item) => item.seq === firstAsc.seq);
+        const firstRejectedEntry = (firstResult.rejected ?? []).find((item) => item.seq === firstAsc.seq);
+        const firstCompleted = (firstResult.completedSeqs ?? []).includes(firstAsc.seq)
+          && !firstSuperseded
+          && !firstRejectedEntry;
+        if (!firstCompleted) {
+          if (firstSuperseded) {
+            lastGatedSuperseded = { firstSeq: firstAsc.seq, second: secondAsc };
+            const latestPage = await relay.getAccountVault({ since: null }).catch(() => null);
+            const currentSecond = latestPage?.items.find(
+              (item) => item.scope === secondAsc.scope && item.kind === secondAsc.kind && item.key === secondAsc.key,
+            ) ?? null;
+            return {
+              ...firstResult,
+              superseded: [...(firstResult.superseded ?? []), { seq: secondAsc.seq, current: currentSecond }],
+            };
+          }
+          if (firstRejectedEntry) {
+            return {
+              ...firstResult,
+              rejected: [...(firstResult.rejected ?? []), { seq: secondAsc.seq, reason: firstRejectedEntry.reason }],
+            };
+          }
+          return firstResult;
+        }
+        const secondResult = await uploadAccountItems<PendingWrite, AccountVaultItem>({
+          groups: !secondAsc.deleted && secondAsc.value != null ? [[secondAsc]] : [],
+          deletes: secondAsc.deleted ? [secondAsc] : [],
+          maxBatch: MAX_ITEMS_PER_PUT,
+          put: (batch) => relay.putAccountVault(
+            batch.map((entry) => ({
+              scope: entry.scope,
+              kind: entry.kind,
+              key: entry.key,
+              value: entry.value!,
+              refreshOwner: entry.refreshOwner,
+              ...(entry.queuedAt ? { writtenAt: entry.queuedAt } : {}),
+              ...(entry.checkRevision && entry.baseRevision ? { ifRevision: entry.baseRevision } : {}),
+              ...(entry.where !== undefined ? { where: entry.where } : {}),
+            })),
+            deviceId,
+          ),
+          del: (entry) => relay.deleteAccountVaultItem(entry.scope, entry.kind, entry.key, {
+            writtenAt: entry.queuedAt ?? null,
+            deviceId,
+            ...(entry.checkRevision && entry.baseRevision ? { ifRevision: entry.baseRevision } : {}),
+          }),
+        });
+        if (!secondResult) return firstResult;
+        return {
+          ...firstResult,
+          updatedAt: secondResult.updatedAt ?? firstResult.updatedAt,
+          completedSeqs: [...new Set([
+            ...(firstResult.completedSeqs ?? []),
+            ...(secondResult.completedSeqs ?? []),
+          ])],
+          rejected: [...(firstResult.rejected ?? []), ...(secondResult.rejected ?? [])],
+          superseded: [...(firstResult.superseded ?? []), ...(secondResult.superseded ?? [])],
+          ...(secondResult.error !== undefined ? { error: secondResult.error } : {}),
+        };
+      };
+      let result = await runUploadBatch(pending);
+      // If a checked write/delete lost its prior in-flight upload's transport
+      // acknowledgment and now hits `stale` against the exact row THIS device
+      // just committed, advance its revision to that committed stamp and retry once.
+      if (result && result.superseded?.length) {
+        const gated = lastGatedSuperseded as { firstSeq: number; second: PendingWrite } | null;
+        const pendingBySeq = new Map(pending.map((entry) => [entry.seq, entry]));
+        const retryEntries: PendingWrite[] = [];
+        const retrySeqs = new Set<number>();
+        for (const item of result.superseded) {
+          // Never retry a synthetically gated companion op on its own; it may
+          // only retry if its gating primary/first op is also being retried.
+          if (gated && item.seq === gated.second.seq) continue;
+          const entry = pendingBySeq.get(item.seq);
+          const cur = item.current;
+          if (
+            entry?.uncertainPriorValue !== undefined
+            && cur
+            && !cur.deleted
+            && cur.value === entry.uncertainPriorValue
+            && (deviceId === null || cur.writerDeviceId === deviceId)
+          ) {
+            retrySeqs.add(entry.seq);
+            retryEntries.push({
+              ...entry,
+              baseRevision: cur.updatedAt,
+              uncertainPriorValue: undefined,
+            });
+          }
+        }
+        if (gated && retrySeqs.has(gated.firstSeq) && !retrySeqs.has(gated.second.seq)) {
+          retrySeqs.add(gated.second.seq);
+          retryEntries.push(gated.second);
+        }
+        if (retryEntries.length > 0) {
+          const retried = await runUploadBatch(retryEntries);
+          const keptSuperseded = result.superseded.filter((item) => !retrySeqs.has(item.seq));
+          const baseCompleted = result.completedSeqs ?? pending.map((entry) => entry.seq).filter((seq) => !retrySeqs.has(seq));
+          if (retried) {
+            const retriedCompleted = retried.completedSeqs ?? retryEntries.map((entry) => entry.seq);
+            result = {
+              ...result,
+              updatedAt: retried.updatedAt ?? result.updatedAt,
+              completedSeqs: [...new Set([...baseCompleted, ...retriedCompleted])],
+              rejected: [...(result.rejected ?? []), ...(retried.rejected ?? [])],
+              superseded: [...keptSuperseded, ...(retried.superseded ?? [])],
+              ...(retried.error !== undefined ? { error: retried.error } : {}),
+            };
+          } else {
+            // Keep retryEntries queued for the next sync rather than dropping them as superseded.
+            result = {
+              ...result,
+              completedSeqs: baseCompleted,
+              superseded: keptSuperseded,
+              error: result.error ?? new Error("Account vault retry upload unavailable."),
+            };
+          }
+        }
+      }
       noteUploadResult(pending, result);
       return result;
     },
@@ -425,7 +598,7 @@ export function createAccountVaultStore(args: {
     changedAtSameStamp: (item, cached) =>
       (item.withheld ?? false) !== (cached.withheld ?? false)
       || JSON.stringify(item.where ?? null) !== JSON.stringify(cached.where ?? null),
-    toRow: (item, cached) => {
+    toRow: (item, cached, context) => {
       const where = item.where && item.whereAt ? { where: item.where, whereAt: item.whereAt } : {};
       // A tombstone is the one row that DOES have to replace a readable local
       // value: it says the credential was deleted on another machine, and the
@@ -454,11 +627,12 @@ export function createAccountVaultStore(args: {
           ...where,
         };
       }
-      // Otherwise a row the relay could not open keeps its old value visible on
-      // the surface so it can say "ADE cannot read this"; do NOT let it
-      // overwrite a value this machine still holds, or a key rotation on the
-      // server would wipe a working local credential.
-      if (item.value === null && cached?.value != null) return null;
+      // On a regular pull, a row the relay could not open keeps an existing
+      // confirmed local credential visible so a server key rotation does not
+      // wipe a working copy. When a local write was JUST superseded by an
+      // unreadable server row, however, we MUST adopt `{ value: null }` rather
+      // than leaving the rejected optimistic write looking server-confirmed.
+      if (item.value === null && cached?.value != null && !context?.supersededLocalWrite) return null;
       return {
         value: item.value,
         updatedAt: item.updatedAt,
@@ -520,16 +694,22 @@ export function createAccountVaultStore(args: {
     let stale = false;
     const queued = cache.mutate((current, queue) => {
       const composite = cacheKey(scope, kind, key);
+      const before = current.rows[composite];
+      const priorPending = pendingFor(current, composite);
       const baseRevision = baseFor(current, composite);
       if (expectedRevision !== undefined
         && (revisionOf(current, composite) !== expectedRevision
           || baseRevision === undefined
-          || (unreadableHolds.get(composite)?.until ?? 0) > now())) {
+          || (unreadableHolds.get(composite)?.until ?? 0) > now()
+          || (before && !before.deleted && before.withheld === true))) {
         stale = true;
         return;
       }
       const check = expectedRevision !== undefined ? { checkRevision: true as const } : {};
       const revision = baseRevision !== undefined ? { baseRevision } : {};
+      const uncertain = priorPending?.uncertainPriorValue !== undefined
+        ? { uncertainPriorValue: priorPending.uncertainPriorValue }
+        : {};
       if (value === null) {
         // Keep a local tombstone rather than dropping the row. It is what stops
         // a stale page from a cursor taken before this delete from resurrecting
@@ -542,7 +722,7 @@ export function createAccountVaultStore(args: {
           refreshOwner: null,
           deleted: true,
         };
-        queue({ scope, kind, key, value: null, deleted: true, refreshOwner: null, ...revision, ...check });
+        queue({ scope, kind, key, value: null, deleted: true, refreshOwner: null, ...revision, ...check, ...uncertain });
         return;
       }
       const refreshOwner = options?.refreshOwner !== undefined
@@ -552,7 +732,6 @@ export function createAccountVaultStore(args: {
           : null;
       // Writing the key again is what un-deletes it: the tombstone goes. The
       // item keeps its where, as it does on the account, unless the write names one.
-      const before = current.rows[composite];
       const kept = before && !before.deleted && options?.where === undefined
         ? {
           ...(before.withheld ? { withheld: true as const } : {}),
@@ -569,7 +748,7 @@ export function createAccountVaultStore(args: {
         refreshOwner,
         ...kept,
       };
-      queue({ scope, kind, key, value, deleted: false, refreshOwner, ...revision, ...check, ...(where !== undefined ? { where } : {}) });
+      queue({ scope, kind, key, value, deleted: false, refreshOwner, ...revision, ...check, ...uncertain, ...(where !== undefined ? { where } : {}) });
     }, { expectedAccountUserId: options?.expectedAccountUserId });
     if (!queued) return "refused";
     return stale ? "stale" : "queued";
@@ -713,8 +892,14 @@ export function createAccountVaultStore(args: {
       change: AccountVaultWhereChange,
     ): Promise<"ok" | "unsupported" | "stale" | "unavailable"> {
       if (!args.relay?.putAccountVaultWhere) return "unsupported";
-      // A write still queued here goes first, so the account has the row the switch is about.
-      await cache.sync();
+      // A write still queued here goes first, so the account has every row the
+      // switch is about. If sync fails or any requested item is still queued
+      // locally (not yet uploaded), refuse rather than scoping only a subset
+      // and letting a later upload land unrestricted.
+      const preSync = await cache.sync();
+      const targetKeys = new Set(items.map((item) => cacheKey(item.scope, item.kind, item.key)));
+      const hasPendingTarget = cache.readCache().pending.some((entry) => targetKeys.has(cacheKey(entry.scope, entry.kind, entry.key)));
+      if (preSync !== "ready" || hasPendingTarget) return "unavailable";
       const answer = await args.relay.putAccountVaultWhere(items, change);
       if (answer === "ok") await cache.sync();
       return answer ?? "unavailable";
