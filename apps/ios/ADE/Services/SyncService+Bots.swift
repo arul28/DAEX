@@ -488,12 +488,13 @@ enum BotRegistry {
   }
 
   private static let isoFormatterLock = NSLock()
-  private static let isoFractionalFormatter: ISO8601DateFormatter = {
+  // Serialized by `isoFormatterLock`.
+  private nonisolated(unsafe) static let isoFractionalFormatter: ISO8601DateFormatter = {
     let formatter = ISO8601DateFormatter()
     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     return formatter
   }()
-  private static let isoStandardFormatter = ISO8601DateFormatter()
+  private nonisolated(unsafe) static let isoStandardFormatter = ISO8601DateFormatter()
 
   static func parseISODate(_ text: String) -> Date? {
     isoFormatterLock.lock()

@@ -17,7 +17,7 @@ struct WorkReasoningCard: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private func toggle() {
-    withAnimation(reduceMotion ? nil : ADEMotion.quick(reduceMotion: reduceMotion)) {
+    withAnimation(reduceMotion ? nil : .snappy) {
       onToggle()
     }
   }

@@ -1888,7 +1888,7 @@ struct WorkRootListScreen: View, Equatable {
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true))
       }
-      .frame(maxWidth: 540)
+      .frame(maxWidth: workChatBodyWidth)
       .padding(.horizontal, 16)
       .frame(maxWidth: .infinity)
       .adeAtmosphericBackground(.subtle)

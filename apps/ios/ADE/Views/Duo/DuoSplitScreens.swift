@@ -78,6 +78,9 @@ struct DuoSplitScaffold<ListColumn: View, DetailColumn: View>: View {
   var detailTakesBothPages = false
   /// The selected row. Picking one closes the list's overlay.
   var selection: String? = nil
+  /// Bumped on row activation so tapping the already-selected row also dismisses
+  /// the portrait overlay.
+  var selectionRevision: Int = 0
   /// Held landscape, ask the app shell to fold its sidebar away while this
   /// is true: list, detail and the edge bar need the whole display.
   var wantsWholeDisplay = false
@@ -183,6 +186,7 @@ struct DuoSplitScaffold<ListColumn: View, DetailColumn: View>: View {
     // from the toolbar button, and `hideList` below — carry their own.
     .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86), value: model.detailWantsFullWidth)
     .onChange(of: selection) { _, _ in hideList() }
+    .onChange(of: selectionRevision) { _, _ in hideList() }
     .onDisappear {
       if adaptive { DuoShellChrome.shared.setSidebarPreferredHidden(false) }
     }

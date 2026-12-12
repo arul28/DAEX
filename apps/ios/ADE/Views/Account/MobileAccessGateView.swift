@@ -280,7 +280,7 @@ private struct GateEntrance: ViewModifier {
   @Environment(\.scenePhase) private var scenePhase
 
   func body(content: Content) -> some View {
-    let animate = !reduceMotion && scenePhase == .active
+    let animate = ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase)
     let visible = appeared || !animate
     content
       .opacity(visible ? 1 : 0)
@@ -298,14 +298,7 @@ private struct SignInGlyph: View {
   var body: some View {
     let height: CGFloat = compact ? 52 : 84
     let radius = height * 1.8
-    Image("BrandGlyphHero")
-      .renderingMode(.template)
-      .resizable()
-      .interpolation(.high)
-      .scaledToFit()
-      .frame(height: height)
-      .foregroundStyle(scheme == .dark ? Color.white : ADEColor.textPrimary)
-      .accessibilityLabel(Brand.name)
+    ADEBrandGlyphHero(height: height)
       .background {
         let glow = RadialGradient(
           colors: [ADEColor.accent.opacity(scheme == .dark ? 0.24 : 0.12), ADEColor.accent.opacity(0)],
@@ -314,7 +307,7 @@ private struct SignInGlyph: View {
         .frame(width: radius * 2, height: radius * 2)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        if !compact && !reduceMotion && scenePhase == .active {
+        if !compact && ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
           glow.phaseAnimator([false, true]) { light, bright in
             light.opacity(bright ? 1 : 0.60)
           } animation: { _ in .easeInOut(duration: 3.8) }

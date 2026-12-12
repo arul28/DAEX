@@ -70,7 +70,7 @@ struct CtoSavedBadge: View {
       .font(.footnote.weight(.medium))
       .foregroundStyle(ADEColor.textSecondary)
       .opacity(showing ? 1 : 0)
-      .animation(!reduceMotion && scenePhase == .active ? .easeOut(duration: 0.2) : nil, value: showing)
+      .animation(ADEMotion.animation(.easeOut(duration: 0.2), reduceMotion: reduceMotion, scenePhase: scenePhase), value: showing)
       .onChange(of: store.savedTick) { _, tick in
         visibleTick = tick
         showing = true

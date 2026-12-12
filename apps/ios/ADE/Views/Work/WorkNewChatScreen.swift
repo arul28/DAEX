@@ -1713,14 +1713,7 @@ struct WorkNewChatScreen: View {
     let compact = scrollAreaHeight > 0 && scrollAreaHeight - bottomControlsHeight < 370
 
     return VStack(spacing: compact ? 6 : 10) {
-      Image("BrandGlyphHero")
-        .renderingMode(.template)
-        .resizable()
-        .interpolation(.high)
-        .scaledToFit()
-        .frame(height: compact ? 30 : 44)
-        .foregroundStyle(ADEColor.textPrimary)
-        .accessibilityLabel(Brand.name)
+      ADEBrandGlyphHero(height: compact ? 30 : 44, tint: ADEColor.textPrimary)
 
       Text(sessionMode == .chat ? "What would you like to work on?" : "Start a CLI session")
         .font(compact ? .headline : .title3.weight(.semibold))

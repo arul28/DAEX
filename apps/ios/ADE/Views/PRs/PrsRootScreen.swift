@@ -25,6 +25,9 @@ struct PRsTabView: View, Equatable {
   /// The PR the Duo's inner display shows in its detail column. A selection,
   /// not a push: changing it replaces the detail instead of stacking.
   @State var duoSelectedPrId: String?
+  /// Bumped on every PR row activation so tapping the already-selected PR in a
+  /// portrait overlay still dismisses the list overlay.
+  @State private var duoSelectionTapToken = 0
   @State private var prs: [PullRequestListItem] = []
   @State private var lanes: [LaneSummary] = []
   @State private var mobileSnapshot: PrMobileSnapshot?
@@ -140,23 +143,31 @@ struct PRsTabView: View, Equatable {
     syncService.accountProjectForActiveProject().map { Set(accountProjectGitHubIdentities($0)) } ?? []
   }
 
+  /// Reconciled GitHub PR catalog with remote lane links applied, before
+  /// user-selected category/scope/search filters. Used both as input to
+  /// `recomputeGitHubDerived` and for cross-tab PR navigation so a PR hidden by
+  /// the current filter still opens without changing saved filters.
+  private var unfilteredGitHubPrItems: [GitHubPrListItem] {
+    let sameRepoIdentities = activeSameRepoIdentities
+    return prApplyRemoteLaneLinks(
+      prReconcileGitHubPullRequests(
+        snapshotItems: repoScopedGitHubPullRequests(from: githubSnapshot),
+        mappedPrs: prs,
+        sameRepoIdentities: sameRepoIdentities
+      ),
+      links: remotePrs.links,
+      sameRepoIdentities: sameRepoIdentities
+    )
+  }
+
   /// Recompute the memoized GitHub-list derivations. Called from `.onChange`
   /// of the snapshot + every filter/search input, so a `body` pass never pays
   /// the filter/sort/count cost.
   private func recomputeGitHubDerived() {
-    let sameRepoIdentities = activeSameRepoIdentities
     let next = prComputeGitHubDerivedList(
       // Rows the focused machine does not link take the lane another machine
       // holds for them.
-      items: prApplyRemoteLaneLinks(
-        prReconcileGitHubPullRequests(
-          snapshotItems: repoScopedGitHubPullRequests(from: githubSnapshot),
-          mappedPrs: prs,
-          sameRepoIdentities: sameRepoIdentities
-        ),
-        links: remotePrs.links,
-        sameRepoIdentities: sameRepoIdentities
-      ),
+      items: unfilteredGitHubPrItems,
       query: searchText,
       status: .all,
       scope: selectedGitHubScopeFilter.wrappedValue,
@@ -484,6 +495,7 @@ struct PRsTabView: View, Equatable {
     DuoSplitScaffold(
       adaptive: true,
       selection: duoSelectedPrId ?? directOpened.map { "github-direct-\($0.number)" },
+      selectionRevision: duoSelectionTapToken,
       wantsWholeDisplay: duoSelectedPrId != nil || duoDirectPull != nil
     ) { _ in
       duoPrsListColumn
@@ -961,6 +973,7 @@ struct PRsTabView: View, Equatable {
     // Kept in both layouts so folding or unfolding the device keeps the PR
     // the reader was looking at.
     duoSelectedPrId = prId
+    duoSelectionTapToken &+= 1
     if duoLayout.isWide {
       return
     }
@@ -1233,24 +1246,26 @@ struct PRsTabView: View, Equatable {
     var target = prNavigationTarget(
       for: request,
       pullRequests: prs,
-      githubItems: githubDerived.repoItems + githubDerived.externalItems
+      githubItems: unfilteredGitHubPrItems
     )
     if case .unresolved = target {
       await reload(refreshRemote: false)
+      guard !Task.isCancelled, syncService.requestedPrNavigation?.id == request.id else { return }
       recomputeGitHubDerived()
       target = prNavigationTarget(
         for: request,
         pullRequests: prs,
-        githubItems: githubDerived.repoItems + githubDerived.externalItems
+        githubItems: unfilteredGitHubPrItems
       )
     }
     if case .unresolved = target, syncService.connectionState == .connected {
       await reload(refreshRemote: true)
+      guard !Task.isCancelled, syncService.requestedPrNavigation?.id == request.id else { return }
       recomputeGitHubDerived()
       target = prNavigationTarget(
         for: request,
         pullRequests: prs,
-        githubItems: githubDerived.repoItems + githubDerived.externalItems
+        githubItems: unfilteredGitHubPrItems
       )
     }
 

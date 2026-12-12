@@ -188,7 +188,7 @@ struct SettingsGeneralPage: View {
       Text("Unavailable")
         .font(.footnote)
         .foregroundStyle(ADEColor.textSecondary)
-        .accessibilityLabel("No usage yet")
+        .accessibilityLabel("Usage unavailable")
     }
   }
 

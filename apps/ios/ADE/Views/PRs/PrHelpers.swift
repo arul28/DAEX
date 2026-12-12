@@ -124,7 +124,8 @@ func prMergeLocalPullRequestSnapshot(
   )
 }
 
-private let prPatchHeaderRegex = try? NSRegularExpression(pattern: #"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@"#)
+// Immutable match-only regex initialized once.
+private nonisolated(unsafe) let prPatchHeaderRegex = try? NSRegularExpression(pattern: #"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@"#)
 
 func parsePullRequestPatch(_ patch: String) -> [PrDiffDisplayLine] {
   guard !patch.isEmpty else { return [] }

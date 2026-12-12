@@ -240,8 +240,12 @@ struct CloudHero: View {
   @ObservedObject var store: CloudPaneStore
   /// A plan that just landed ("You're on Plus"): highlight its name.
   var celebrating = false
-  /// The stacked Duo layout has neither the lanes card nor the notices below the hero.
-  var standalone = false
+  /// The hero is the whole page: no payment notice below it, so it says a
+  /// failed payment itself.
+  var showsBillingNotice = false
+  /// The hero is the whole page: the lanes card is absent, so the hero owns
+  /// the computer capacity meter.
+  var showsCapacityMeter = false
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   /// The phone's own account read carries `pricing` (the ad price) for this phone's country.
   @ObservedObject private var accountStore = AccountCloudStore.shared
@@ -328,7 +332,7 @@ struct CloudHero: View {
   private func periodLine(_ account: CloudPhoneAccount) -> (String, PeriodTone)? {
     guard let billing = account.billing else { return nil }
     let end = cloudDate(billing.periodEnd)
-    if standalone && billing.notice == "past_due" { return ("Payment failed", .crit) }
+    if showsBillingNotice && billing.notice == "past_due" { return ("Payment failed", .crit) }
     if billing.cancelAtPeriodEnd == true { return ("Ends \(end), then Free", .warn) }
     if let next = billing.nextPlanId, next != account.currentPlanId { return ("\(cloudPlanLabel(next)) from \(end)", .plain) }
     if billing.notice == "past_due" { return nil }
@@ -423,7 +427,7 @@ struct CloudHero: View {
       ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
       : AnyLayout(HStackLayout(alignment: .top, spacing: 10))
     layout {
-      if standalone || (store.machines.isEmpty && store.instancesError != nil),
+      if showsCapacityMeter || (store.machines.isEmpty && store.instancesError != nil),
          let computers = account.computers {
         // The plan's computer limit, asleep or not.
         let limit = account.computerLimit

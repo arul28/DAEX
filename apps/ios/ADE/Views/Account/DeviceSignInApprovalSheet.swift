@@ -165,14 +165,7 @@ struct DeviceSignInApprovalSheet: View {
     ScrollView {
       VStack(spacing: 22) {
         VStack(spacing: 14) {
-          Image("BrandGlyphHero")
-            .renderingMode(.template)
-            .resizable()
-            .interpolation(.high)
-            .scaledToFit()
-            .frame(height: 40)
-            .foregroundStyle(scheme == .dark ? Color.white : ADEColor.textPrimary)
-            .accessibilityLabel(Brand.name)
+          ADEBrandGlyphHero()
           if model.phase == .loading {
             ADELoadingStateView(title: title, subtitle: detail)
           } else {
@@ -195,11 +188,7 @@ struct DeviceSignInApprovalSheet: View {
     .defaultScrollAnchor(.center, for: .alignment)
     .scrollBounceBehavior(.basedOnSize)
     .background {
-      ADELandingMist()
-        .opacity(scheme == .dark ? 0.12 : 0.48)
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
+      ADELandingMistLayer()
     }
     .adeAtmosphericBackground(.sheet)
     .presentationDetents([.height(560), .large])
@@ -365,7 +354,7 @@ struct DeviceSignInApprovalSheet: View {
       Task { await model.approve(request, account: accountService) }
     } label: {
       HStack(spacing: 8) {
-        if busy && !reduceMotion && scenePhase == .active {
+        if busy && ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
           ProgressView()
             .progressViewStyle(.circular)
             .controlSize(.small)

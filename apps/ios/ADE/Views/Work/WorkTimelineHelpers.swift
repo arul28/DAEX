@@ -6769,7 +6769,8 @@ func workContextWindowFallback(modelId: String?, model: String) -> Int? {
 }
 
 private let workTokenCountFormatterLock = NSLock()
-private let workTokenCountFormatter: NumberFormatter = {
+// Serialized by `workTokenCountFormatterLock`.
+private nonisolated(unsafe) let workTokenCountFormatter: NumberFormatter = {
   let formatter = NumberFormatter()
   formatter.numberStyle = .decimal
   return formatter

@@ -898,13 +898,8 @@ struct WorkModelPickerSheet: View {
         )
         .padding(12)
       } else {
-        LazyVStack(spacing: 0) {
-          ForEach(presets) { preset in
-            customHarnessRow(preset)
-              .overlay(alignment: .top) {
-                if preset.id != presets.first?.id { ADESettingsHairline() }
-              }
-          }
+        ADEDividedLazyRows(items: presets, id: \.id) { preset in
+          customHarnessRow(preset)
         }
         .adeKitCard(padding: nil)
         .padding(12)
@@ -1556,38 +1551,33 @@ struct ModelPickerContentPane: View {
     let favoriteIds = Set(favorites)
     return ScrollView {
       // Keep each row a direct lazy child, even for a full-catalog search.
-      LazyVStack(alignment: .leading, spacing: 0) {
-        ForEach(models) { model in
-          ModelPickerListRow(
-            model: model,
-            style: rowStyle,
-            catalogGroupKey: catalogGroupKey,
-            isSelected: workModelIdsEquivalent(model.id, selectedModelId),
-            isFavorite: favoriteIds.contains(model.id),
-            isBusy: isBusy,
-            selectedReasoningEffort: selectedReasoningEffort,
-            selectedCodexFastMode: selectedCodexFastMode,
-            fastModeAllowed: fastModeAllowed,
-            onSelect: { onSelect(model) },
-            onSelectReasoning: { effort in onSelectReasoning(model, effort) },
-            onToggleFastMode: { enabled in onToggleFastMode(model, enabled) },
-            selectedCopilotContextTier: selectedCopilotContextTier,
-            selectedCopilotAutoTier: selectedCopilotAutoTier,
-            copilotAutoTierPending: copilotAutoTierPending,
-            onToggleCopilotContext: { tier in onToggleCopilotContext(model, tier) },
-            onSelectCopilotAutoTier: { tier in onSelectCopilotAutoTier(model, tier) },
-            onToggleFavorite: { onToggleFavorite(model.id) },
-            onClaudeLogin: onClaudeLogin,
-            isClaudeLoginBusy: isClaudeLoginBusy,
-            onPiLogin: onPiLogin,
-            isPiLoginBusy: isPiLoginBusy,
-            lockLine: freeModelsLockLine(model),
-            lockDimmed: freeModelsLockDimmed
-          )
-          .overlay(alignment: .top) {
-            if model.id != models.first?.id { ADESettingsHairline() }
-          }
-        }
+      ADEDividedLazyRows(items: models, id: \.id) { model in
+        ModelPickerListRow(
+          model: model,
+          style: rowStyle,
+          catalogGroupKey: catalogGroupKey,
+          isSelected: workModelIdsEquivalent(model.id, selectedModelId),
+          isFavorite: favoriteIds.contains(model.id),
+          isBusy: isBusy,
+          selectedReasoningEffort: selectedReasoningEffort,
+          selectedCodexFastMode: selectedCodexFastMode,
+          fastModeAllowed: fastModeAllowed,
+          onSelect: { onSelect(model) },
+          onSelectReasoning: { effort in onSelectReasoning(model, effort) },
+          onToggleFastMode: { enabled in onToggleFastMode(model, enabled) },
+          selectedCopilotContextTier: selectedCopilotContextTier,
+          selectedCopilotAutoTier: selectedCopilotAutoTier,
+          copilotAutoTierPending: copilotAutoTierPending,
+          onToggleCopilotContext: { tier in onToggleCopilotContext(model, tier) },
+          onSelectCopilotAutoTier: { tier in onSelectCopilotAutoTier(model, tier) },
+          onToggleFavorite: { onToggleFavorite(model.id) },
+          onClaudeLogin: onClaudeLogin,
+          isClaudeLoginBusy: isClaudeLoginBusy,
+          onPiLogin: onPiLogin,
+          isPiLoginBusy: isPiLoginBusy,
+          lockLine: freeModelsLockLine(model),
+          lockDimmed: freeModelsLockDimmed
+        )
       }
       .adeKitCard(padding: nil)
       .padding(12)

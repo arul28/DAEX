@@ -314,7 +314,7 @@ struct WorkToolsHeaderButton: View {
           )
           if hasAnyActive {
             ZStack {
-              if isTucked && !reduceMotion && scenePhase == .active {
+              if isTucked && ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
                 Circle()
                   .fill(dotColor.opacity(0.45))
                   .frame(width: 14, height: 14)
@@ -2491,7 +2491,7 @@ struct WorkChatGoalChip: View {
           .font(.caption.weight(.semibold))
           .foregroundStyle(ADEColor.textSecondary)
         let dot = Circle().fill(dotColor).frame(width: 5, height: 5).accessibilityHidden(true)
-        if !goal.paused && !reduceMotion && scenePhase == .active {
+        if !goal.paused && ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
           dot.phaseAnimator([false, true]) { mark, dimmed in
             mark.opacity(dimmed ? 0.35 : 1)
           } animation: { _ in .easeInOut(duration: 0.9) }

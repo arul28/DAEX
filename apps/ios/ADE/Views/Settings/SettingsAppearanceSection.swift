@@ -112,6 +112,14 @@ private struct SettingsThemePhone: View {
   }
 }
 
+/// The mini page draws its own small world, so Settings keeps no dependency
+/// on the Cloud palette: these are that palette's three preview colours.
+private enum SettingsThemeMiniPalette {
+  static let violetLight = Color(red: 0.769, green: 0.710, blue: 0.992) // #c4b5fd
+  static let roseLight = Color(red: 0.957, green: 0.447, blue: 0.714) // #f472b6
+  static let lampHot = Color(red: 1.0, green: 0.945, blue: 0.812) // #fff1cf
+}
+
 /// Both halves of System use the same geometry, down to the lines of the chats.
 private struct SettingsThemeMiniPage: View {
   let dark: Bool
@@ -122,11 +130,11 @@ private struct SettingsThemeMiniPage: View {
     let card = dark ? Color(red: 0.15, green: 0.13, blue: 0.26) : Color.white
     let ink = dark ? Color.white.opacity(0.72) : Color.black.opacity(0.44)
     let faint = dark ? Color.white.opacity(0.24) : Color.black.opacity(0.14)
-    let accent = dark ? CloudBrandColor.violetLight : Color(red: 0.07, green: 0.49, blue: 0.36)
+    let accent = dark ? SettingsThemeMiniPalette.violetLight : Color(red: 0.07, green: 0.49, blue: 0.36)
     ZStack {
       LinearGradient(colors: [sky, page, page], startPoint: .topLeading, endPoint: .bottom)
       RadialGradient(
-        colors: [dark ? CloudBrandColor.roseLight.opacity(0.26) : Color.white.opacity(0.9), .clear],
+        colors: [dark ? SettingsThemeMiniPalette.roseLight.opacity(0.26) : Color.white.opacity(0.9), .clear],
         center: UnitPoint(x: 0.84, y: 0.16), startRadius: 0, endRadius: 52
       )
       VStack(alignment: .leading, spacing: 7) {
@@ -148,11 +156,11 @@ private struct SettingsThemeMiniPage: View {
           Spacer(minLength: 0)
           Image(systemName: dark ? "moon.stars.fill" : "sun.max.fill")
             .font(.system(size: 13, weight: .medium))
-            .foregroundStyle(dark ? CloudBrandColor.lampHot : Color(red: 0.83, green: 0.49, blue: 0.13))
+            .foregroundStyle(dark ? SettingsThemeMiniPalette.lampHot : Color(red: 0.83, green: 0.49, blue: 0.13))
         }
         Capsule().fill(ink).frame(height: 4).padding(.trailing, 16)
         miniCard(card: card, ink: ink, faint: faint, tag: accent)
-        miniCard(card: card, ink: ink, faint: faint, tag: dark ? CloudBrandColor.roseLight : Color.orange)
+        miniCard(card: card, ink: ink, faint: faint, tag: dark ? SettingsThemeMiniPalette.roseLight : Color.orange)
         Spacer(minLength: 0)
         Capsule()
           .fill(card)

@@ -562,7 +562,7 @@ struct BotLookEditor: View {
         .font(.subheadline)
         .foregroundStyle(ADEColor.textSecondary)
         .contentTransition(.opacity)
-        .animation(!reduceMotion && scenePhase == .active ? .easeOut(duration: 0.2) : nil, value: look.animal)
+        .animation(ADEMotion.animation(.easeOut(duration: 0.2), reduceMotion: reduceMotion, scenePhase: scenePhase), value: look.animal)
     }
     .frame(maxWidth: .infinity)
     .onChange(of: look) { _, _ in playKey += 1 }
@@ -645,7 +645,7 @@ struct BotLookPicker: View {
   private func choose(_ next: BotLook) {
     guard next != look else { return }
     ADEHaptics.light()
-    withAnimation(!reduceMotion && scenePhase == .active ? .spring(response: 0.38, dampingFraction: 0.72) : nil) {
+    withAnimation(ADEMotion.animation(.spring(response: 0.38, dampingFraction: 0.72), reduceMotion: reduceMotion, scenePhase: scenePhase)) {
       look = next
     }
   }

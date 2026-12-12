@@ -599,14 +599,19 @@ struct ScoutsRoot: View {
     .onChange(of: bots.pendingScoutId) { _, id in if id != nil { listShown = true } }
   }
 
+  /// Typing in the list's own search field must keep it on screen; typing in
+  /// the chat collapses the list.
+  private var shouldCollapseTopPane: Bool {
+    duo.fold.isStacked && keyboardUp && selection != nil && listFocused != true
+  }
+
   @ViewBuilder
   private var columns: some View {
     if listShown {
       DuoTwoPages(
         flatShare: duo.isLandscape ? 0.38 : 0.45,
         sideBySideWhenUpright: true,
-        // Typing in the list's own search field must keep it on screen.
-        collapseTop: duo.fold.isStacked && keyboardUp && selection != nil && listFocused != true
+        collapseTop: shouldCollapseTopPane
       ) {
         NavigationStack {
           list(isColumn: true)
@@ -842,6 +847,7 @@ private struct DuoHomeFixtureScreen: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @Environment(\.duoLayout) private var duo
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @State private var composerExpanded = false
   @State private var rosterFilter: HubRosterFilter = .all
   @State private var chatsPresented = false
@@ -922,7 +928,7 @@ private struct DuoHomeFixtureScreen: View {
     ScrollView {
       // On the inner display the filters choose the agent list, not the
       // projects: the project list always shows every project there.
-      LazyVGrid(columns: HubProjectGridMetrics.columns, spacing: HubProjectGridMetrics.spacing) {
+      LazyVGrid(columns: HubProjectGridMetrics.columns(for: dynamicTypeSize), spacing: HubProjectGridMetrics.spacing) {
         ForEach(presentations.compactMap { hubProjectPresentation($0, matching: duo.isWide ? .all : rosterFilter) }) { presentation in
           HubProjectTile(
             presentation: presentation,

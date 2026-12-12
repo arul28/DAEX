@@ -823,7 +823,7 @@ struct SettingsEverywhereProvidersList: View {
           if let line = provider.problemLine {
             Text(line.text)
               .font(.system(size: 12, weight: .medium))
-              .foregroundStyle(line.tone.settingsTextColor)
+              .foregroundStyle(line.tone.textColor)
               .lineLimit(1)
               .truncationMode(.middle)
           }
@@ -1023,7 +1023,7 @@ private struct SettingsProviderStateLine: View {
     if let line = provider.problemLine {
       Text(line.text)
         .font(.system(size: 12.5, weight: .medium))
-        .foregroundStyle(line.tone.settingsTextColor)
+        .foregroundStyle(line.tone.textColor)
         .lineLimit(2)
         .fixedSize(horizontal: false, vertical: true)
     } else if provider.isUnset {
@@ -1555,7 +1555,7 @@ struct SettingsProviderDetailPage: View {
       }
     } label: {
       HStack(spacing: 5) {
-        if model.reprobing && !reduceMotion && scenePhase == .active {
+        if model.reprobing && ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
           ProgressView().controlSize(.mini)
         } else {
           Image(systemName: "arrow.clockwise")
@@ -1715,7 +1715,7 @@ struct SettingsProviderDetailPage: View {
         trailing: {
           if folds {
             Button(modelsExpanded ? "Show fewer" : "Show all \(models.count)") {
-              withAnimation(!reduceMotion && scenePhase == .active ? .snappy(duration: 0.22) : nil) {
+              withAnimation(ADEMotion.animation(.snappy(duration: 0.22), reduceMotion: reduceMotion, scenePhase: scenePhase)) {
                 modelsExpanded.toggle()
                 if !modelsExpanded { modelQuery = "" }
               }
@@ -1843,7 +1843,7 @@ struct SettingsProviderDetailPage: View {
           .lineLimit(1)
         Text(line.text)
           .font(.system(size: 12.5))
-          .foregroundStyle(line.tone.settingsTextColor)
+          .foregroundStyle(line.tone.textColor)
           .lineLimit(2)
           .truncationMode(.middle)
           .fixedSize(horizontal: false, vertical: true)
@@ -2195,7 +2195,7 @@ struct SettingsProviderHeroBanner: View {
           if let status {
             SettingsProviderHeroChip(light: brand.lightBanner) {
               HStack(spacing: 6) {
-                if status.checking && !reduceMotion && scenePhase == .active {
+                if status.checking && ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
                   ProgressView().controlSize(.mini).tint(brand.ink)
                 } else {
                   Circle()

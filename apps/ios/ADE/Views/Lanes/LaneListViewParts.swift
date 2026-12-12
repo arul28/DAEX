@@ -581,8 +581,7 @@ extension LanesTabView {
       ADEEmptyStateView(
         symbol: ADECloudMachine.symbol,
         title: "No lanes on \(Brand.cloudName) yet",
-        message: "A chat you start on \(Brand.cloudName) in Work makes its own lane.",
-        centered: true
+        message: "A chat you start on \(Brand.cloudName) in Work makes its own lane."
       )
       .laneStateRow()
     } else if !hasKept, !syncService.focusedMachineListsWork, remoteLanes.machines.isEmpty, machineFilter == .all {
@@ -591,8 +590,7 @@ extension LanesTabView {
         symbol: "wifi.slash",
         title: "\(focusedMachineName) is offline",
         message: "Reconnect to see this computer’s lanes.",
-        tint: ADEColor.warning,
-        centered: true
+        tint: ADEColor.warning
       ) {
         let needsPairing = syncService.activeHostProfile == nil
         Button(needsPairing ? "Open Settings" : "Reconnect") {
@@ -609,8 +607,7 @@ extension LanesTabView {
         ADEEmptyStateView(
           symbol: "plus.circle.dashed",
           title: "No lanes yet",
-          message: "Tap + to create your first lane.",
-          centered: true
+          message: "Tap + to create your first lane."
         )
         .laneStateRow()
       }
@@ -618,8 +615,7 @@ extension LanesTabView {
       ADEEmptyStateView(
         symbol: "square.stack.3d.up.slash",
         title: quickFilter.emptyTitle,
-        message: laneQuickFilterEmptyMessage,
-        centered: true
+        message: laneQuickFilterEmptyMessage
       ) {
         if !searchText.isEmpty {
           Button("Clear search") { searchText = "" }
@@ -947,7 +943,8 @@ extension LanesTabView {
   }
 
   @MainActor
-  func reload(refreshRemote: Bool = false, includeDecorations: Bool = true) async {
+  @discardableResult
+  func reload(refreshRemote: Bool = false, includeDecorations: Bool = true) async -> Bool {
     let diagnosticsStart = CACurrentMediaTime()
     defer { ScrollDiagnostics.shared.record(.lanesReload, since: diagnosticsStart) }
     do {
@@ -1002,14 +999,17 @@ extension LanesTabView {
       if errorMessage != nil {
         errorMessage = nil
       }
+      return true
     } catch is CancellationError {
       // A newer reload or a view restart took over; it reports its own result.
+      return false
     } catch {
       ADEHaptics.error()
       let message = error.localizedDescription
       if errorMessage != message {
         errorMessage = message
       }
+      return true
     }
   }
 
@@ -1059,15 +1059,31 @@ extension LanesTabView {
     }
     guard syncService.requestedLaneNavigation?.id == request.id else { return }
 
-    let rawRequestedLaneId = workParseRemoteLaneId(request.laneId)?.laneId ?? request.laneId
+    let parsedRemoteRequest = workParseRemoteLaneId(request.laneId)
+    let rawRequestedLaneId = parsedRemoteRequest?.laneId ?? request.laneId
     let findLocalSnapshot: () -> LaneListSnapshot? = {
-      laneSnapshots.first(where: { $0.lane.id == request.laneId })
-        ?? laneSnapshots.first(where: { $0.lane.id == rawRequestedLaneId })
+      if let exact = laneSnapshots.first(where: { $0.lane.id == request.laneId }) {
+        return exact
+      }
+      // Never match a remote lane request (`fleet|<otherMachine>|<id>`) against
+      // this focused computer's copy unless the request targets this computer.
+      if let parsedRemoteRequest, parsedRemoteRequest.machineKey != syncService.focusedMachineKey {
+        return nil
+      }
+      return laneSnapshots.first(where: { $0.lane.id == rawRequestedLaneId })
     }
     let findRemoteSnapshot: () -> LaneListSnapshot? = {
-      remoteLanes.machines.lazy.flatMap(\.snapshots).first { candidate in
-        candidate.lane.id == request.laneId
-          || workParseRemoteLaneId(candidate.lane.id)?.laneId == rawRequestedLaneId
+      // Always prefer the exact full lane ID first (which carries machineKey on
+      // remote requests) so another computer's synced copy of the same raw UUID
+      // never hijacks the target.
+      if let exact = remoteLanes.machines.lazy.flatMap(\.snapshots).first(where: { $0.lane.id == request.laneId }) {
+        return exact
+      }
+      // Only fall back to raw-ID matching when the request itself did not pin a
+      // specific remote computer.
+      guard parsedRemoteRequest == nil else { return nil }
+      return remoteLanes.machines.lazy.flatMap(\.snapshots).first { candidate in
+        workParseRemoteLaneId(candidate.lane.id)?.laneId == rawRequestedLaneId
       }
     }
 
@@ -1078,20 +1094,29 @@ extension LanesTabView {
       // A lane of another machine (from Work, PRs, or a link): read from that
       // machine once when missing, and wait briefly if its fleet link is still
       // coming up.
+      let remoteMachineKey = workParseRemoteLaneId(request.laneId)?.machineKey
+      let captureRemoteError: () -> Void = {
+        if let remoteMachineKey,
+           let machineError = remoteLanes.machines.first(where: { $0.machineKey == remoteMachineKey })?.error {
+          lastRefreshError = machineError
+        }
+      }
       snapshot = findRemoteSnapshot() ?? findLocalSnapshot()
       if snapshot == nil {
         _ = await syncService.readCloudForPull()
         await remoteLanes.refresh(sync: syncService, fleet: machineFleet)
         guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
+        captureRemoteError()
         snapshot = findRemoteSnapshot() ?? findLocalSnapshot()
       }
       if snapshot == nil,
-         let remote = workParseRemoteLaneId(request.laneId),
-         machineFleet.machines.contains(where: { $0.machineKey == remote.machineKey && $0.state == .connecting }) {
+         let remoteMachineKey,
+         machineFleet.machines.contains(where: { $0.machineKey == remoteMachineKey && $0.state == .connecting }) {
         try? await Task.sleep(for: .milliseconds(900))
         guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
         await remoteLanes.refresh(sync: syncService, fleet: machineFleet)
         guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
+        captureRemoteError()
         snapshot = findRemoteSnapshot() ?? findLocalSnapshot()
       }
     } else {
@@ -1101,13 +1126,24 @@ extension LanesTabView {
         // `canRunLiveActions` (`laneStatus.phase == .ready`), because tapping
         // "Go to lane" from Work before visiting Lanes arrives while Lanes is
         // still unhydrated and previously skipped the remote fetch altogether.
-        let previousError = errorMessage
-        await reload(refreshRemote: syncService.connectionState == .connected)
+        let completed = await reload(refreshRemote: syncService.connectionState == .connected)
         guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
-        if errorMessage != previousError {
-          lastRefreshError = errorMessage
-        }
+        lastRefreshError = errorMessage
         snapshot = findLocalSnapshot() ?? findRemoteSnapshot()
+        if snapshot == nil, !completed {
+          // A concurrent reload superseded ours and threw `CancellationError`
+          // inside `reload`; wait briefly and re-run once so we don't clear
+          // `requestedLaneNavigation` on stale pre-hydration data.
+          try? await Task.sleep(for: .milliseconds(250))
+          guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
+          snapshot = findLocalSnapshot() ?? findRemoteSnapshot()
+          if snapshot == nil {
+            await reload(refreshRemote: syncService.connectionState == .connected)
+            guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
+            lastRefreshError = errorMessage
+            snapshot = findLocalSnapshot() ?? findRemoteSnapshot()
+          }
+        }
       }
       if snapshot == nil {
         // Fallback: the chat's lane may live on another machine in the fleet or
@@ -1115,6 +1151,9 @@ extension LanesTabView {
         _ = await syncService.readCloudForPull()
         await remoteLanes.refresh(sync: syncService, fleet: machineFleet)
         guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
+        if lastRefreshError == nil {
+          lastRefreshError = remoteLanes.machines.compactMap(\.error).first
+        }
         snapshot = findRemoteSnapshot() ?? findLocalSnapshot()
       }
     }
@@ -1159,7 +1198,7 @@ extension LanesTabView {
 
   @MainActor
   func refreshFromPullGesture() async {
-    async let focused: Void = reload(refreshRemote: true)
+    async let focused: Bool = reload(refreshRemote: true)
     // The ADE Cloud lanes kept without a computer, from the account.
     async let kept: Void = AccountCloudStore.shared.refreshLanesWithoutComputer(using: syncService, force: true)
     // A computer made since the last look lists once the account's machines
@@ -1167,7 +1206,7 @@ extension LanesTabView {
     // read now, not on their 30-second beat.
     let cloudRead = await syncService.readCloudForPull()
     await remoteLanes.refresh(sync: syncService, fleet: machineFleet)
-    await focused
+    _ = await focused
     await kept
     if cloudReadFailed == cloudRead { cloudReadFailed = !cloudRead }
     if errorMessage == nil {

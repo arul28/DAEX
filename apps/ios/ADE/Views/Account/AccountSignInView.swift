@@ -25,7 +25,6 @@ struct AccountSignInView: View {
 
   @ObservedObject private var account = AccountService.shared
   @Environment(\.dismiss) private var dismiss
-  @Environment(\.colorScheme) private var scheme
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @Environment(\.pixelLength) private var pixel
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -55,14 +54,7 @@ struct AccountSignInView: View {
     NavigationStack {
       ScrollView {
         VStack(spacing: 14) {
-          Image("BrandGlyphHero")
-            .renderingMode(.template)
-            .resizable()
-            .interpolation(.high)
-            .scaledToFit()
-            .frame(height: 40)
-            .foregroundStyle(scheme == .dark ? Color.white : ADEColor.textPrimary)
-            .accessibilityLabel(Brand.name)
+          ADEBrandGlyphHero()
 
           VStack(spacing: 22) {
             header
@@ -88,11 +80,7 @@ struct AccountSignInView: View {
       .scrollBounceBehavior(.basedOnSize)
       .scrollDismissesKeyboard(.interactively)
       .background {
-        ADELandingMist()
-          .opacity(scheme == .dark ? 0.12 : 0.48)
-          .ignoresSafeArea()
-          .allowsHitTesting(false)
-          .accessibilityHidden(true)
+        ADELandingMistLayer()
       }
       .adeAtmosphericBackground(.sheet)
       .adeNavigationGlass()
@@ -148,11 +136,11 @@ struct AccountSignInView: View {
   // MARK: - Header
 
   private var stepAnimation: Animation? {
-    !reduceMotion && scenePhase == .active ? .snappy(duration: 0.28, extraBounce: 0) : nil
+    ADEMotion.animation(.snappy(duration: 0.28, extraBounce: 0), reduceMotion: reduceMotion, scenePhase: scenePhase)
   }
 
   private var stepTransition: AnyTransition {
-    guard !reduceMotion && scenePhase == .active else { return .identity }
+    guard ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) else { return .identity }
     return .asymmetric(
       insertion: .opacity.combined(with: .offset(y: 12)),
       removal: .opacity

@@ -197,7 +197,8 @@ func workUsageLimitShowsOptOut(_ state: AgentChatUsageLimitResumeState) -> Bool 
 // MARK: - Time formatting
 
 private let workUsageLimitClockFormatterLock = NSLock()
-private let workUsageLimitClockFormatter: DateFormatter = {
+// Serialized by `workUsageLimitClockFormatterLock`.
+private nonisolated(unsafe) let workUsageLimitClockFormatter: DateFormatter = {
   let formatter = DateFormatter()
   formatter.locale = .autoupdatingCurrent
   formatter.dateStyle = .none
@@ -211,6 +212,7 @@ private let workUsageLimitClockFormatter: DateFormatter = {
 func workUsageLimitClockLabel(_ date: Date) -> String {
   workUsageLimitClockFormatterLock.lock()
   defer { workUsageLimitClockFormatterLock.unlock() }
+  workUsageLimitClockFormatter.timeZone = .current
   return workUsageLimitClockFormatter.string(from: date)
 }
 

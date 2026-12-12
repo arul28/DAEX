@@ -65,7 +65,7 @@ struct DuoWindowPresentations: ViewModifier {
         // The column takes the curved edge, so the app beside it lays its
         // controls out in top bars instead of an edge bar it no longer reaches.
         .transformEnvironment(\.duoLayout) { layout in
-          layout.edgeBarYielded = showsInspector
+          layout.edgeBarYielded = layout.edgeBarYielded || showsInspector
         }
         .frame(width: book?.minX)
       if showsInspector {

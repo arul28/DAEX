@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import UIKit
 
@@ -190,14 +191,17 @@ struct WorkProofCitationView: View {
   private static let savedImageCache: NSCache<NSString, UIImage> = {
     let cache = NSCache<NSString, UIImage>()
     cache.countLimit = 48
+    cache.totalCostLimit = 32 * 1024 * 1024
     return cache
   }()
 
   private static func decodedImage(for proof: CloudSavedChatProof, artifactId: String) -> UIImage? {
-    let key = "\(artifactId):\(proof.data.count)" as NSString
+    let digest = SHA256.hash(data: proof.data).map { String(format: "%02x", $0) }.joined()
+    let key = "\(artifactId):\(digest)" as NSString
     if let cached = savedImageCache.object(forKey: key) { return cached }
     guard let image = UIImage(data: proof.data) else { return nil }
-    savedImageCache.setObject(image, forKey: key)
+    let cost = max(1, Int(image.size.width * image.size.height * image.scale * image.scale) * 4)
+    savedImageCache.setObject(image, forKey: key, cost: cost)
     return image
   }
 

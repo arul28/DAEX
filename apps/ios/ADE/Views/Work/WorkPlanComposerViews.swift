@@ -92,7 +92,7 @@ struct WorkPlanProviderHeader: View {
 
 struct WorkPlanComposerCopyButton: View {
   let text: String
-  var copyLabel = "Copy plan"
+  var accessibilityCopyLabel = "Copy plan"
   @State private var copied = false
 
   var body: some View {
@@ -111,7 +111,7 @@ struct WorkPlanComposerCopyButton: View {
         .contentShape(Rectangle())
     }
     .buttonStyle(ADEPressableCardStyle())
-    .accessibilityLabel(copied ? "Copied to clipboard" : copyLabel)
+    .accessibilityLabel(copied ? "Copied to clipboard" : accessibilityCopyLabel)
   }
 }
 
@@ -223,7 +223,7 @@ struct WorkPlanComposerStrip: View {
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }
-    .animation(reduceMotion ? nil : ADEMotion.quick(reduceMotion: reduceMotion), value: rejectFlowVisible)
+    .animation(reduceMotion ? nil : .snappy, value: rejectFlowVisible)
     .accessibilityElement(children: .contain)
     .accessibilityLabel("\(workChatSurfaceProviderName(resolvedProvider)) plan ready")
   }

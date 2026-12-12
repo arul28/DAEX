@@ -396,8 +396,9 @@ func githubIssueDisplayMarkdown(_ raw: String) -> String {
     .trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-private let githubIssueCodeSegmentsRegex = try? NSRegularExpression(pattern: "```[\\s\\S]*?(```|$)|`[^`\\n]+`")
-private let githubIssueHtmlRules: [(regex: NSRegularExpression, template: String)] = {
+// Immutable match-only regexes initialized once.
+private nonisolated(unsafe) let githubIssueCodeSegmentsRegex = try? NSRegularExpression(pattern: "```[\\s\\S]*?(```|$)|`[^`\\n]+`")
+private nonisolated(unsafe) let githubIssueHtmlRules: [(regex: NSRegularExpression, template: String)] = {
   let specs: [(String, String)] = [
     ("<!--.*?-->", ""),
     ("<a\\s[^>]*href=\"([^\"]*)\"[^>]*>(.*?)</a>", "[$2]($1)"),

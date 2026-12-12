@@ -1488,6 +1488,7 @@ struct WorkDiffOutputBlock: View {
 struct WorkInlineDiffPreview: View {
   var path: String? = nil
   let diff: String
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   private var viewerTitle: String {
     guard let path, !path.isEmpty else { return "Diff" }
@@ -1496,7 +1497,8 @@ struct WorkInlineDiffPreview: View {
 
   var body: some View {
     let title = viewerTitle
-    let clipped = workOutputBoxOverflows(diff, lineCapacity: workInlineDiffPreviewLineCapacity, columnCapacity: nil)
+    let clipped = dynamicTypeSize.isAccessibilitySize
+      || workOutputBoxOverflows(diff, lineCapacity: workInlineDiffPreviewLineCapacity, columnCapacity: nil)
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 8) {
         Text("Diff")
@@ -1520,15 +1522,18 @@ private struct WorkDiffLines: View {
   let height: CGFloat
   let linePadding: CGFloat
   @Environment(\.workOutputViewer) private var viewer
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   var body: some View {
     // The last slice holds the unseen suffix without copying it. A standalone
-    // activity sheet without a viewer still needs to scroll through every line.
+    // activity sheet without a viewer — or accessibility text sizes where even
+    // short diffs exceed `height` — still needs vertical scrolling.
+    let allowsVerticalScroll = viewer == nil || dynamicTypeSize.isAccessibilitySize
     let limit = viewer == nil ? Int.max : capacity
     let lines = diff.split(maxSplits: limit, omittingEmptySubsequences: false) {
       $0 == "\n" || $0 == "\r\n"
     }.prefix(limit)
-    ScrollView(viewer == nil ? [.horizontal, .vertical] : .horizontal) {
+    ScrollView(allowsVerticalScroll ? [.horizontal, .vertical] : .horizontal) {
       LazyVStack(alignment: .leading, spacing: 1) {
         ForEach(lines.indices, id: \.self) { index in
           let line = String(lines[index])
@@ -1571,7 +1576,7 @@ struct WorkFileChangeCardView: View, Equatable {
     VStack(alignment: .leading, spacing: 0) {
       Button {
         guard hasDiff else { return }
-        withAnimation(reduceMotion ? nil : ADEMotion.quick(reduceMotion: reduceMotion)) {
+        withAnimation(reduceMotion ? nil : .snappy) {
           onToggle()
         }
       } label: {
@@ -2989,7 +2994,7 @@ struct WorkPlanReviewCard: View {
       HStack(spacing: 8) {
         WorkPlanProviderHeader(plan: plan, fallbackProvider: fallbackProvider, showsChevron: false)
         Spacer(minLength: 0)
-        WorkPlanComposerCopyButton(text: plan.planText, copyLabel: "Copy plan to clipboard")
+        WorkPlanComposerCopyButton(text: plan.planText, accessibilityCopyLabel: "Copy plan to clipboard")
       }
       if !plan.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         Text(plan.title)
@@ -3040,7 +3045,7 @@ struct WorkPlanReviewCard: View {
     }
     .padding(ADEKit.inset)
     .workTranscriptSurface(stripe: ADEColor.warningText)
-    .animation(reduceMotion ? nil : ADEMotion.quick(reduceMotion: reduceMotion), value: rejectFlowVisible)
+    .animation(reduceMotion ? nil : .snappy, value: rejectFlowVisible)
     .accessibilityElement(children: .contain)
     .accessibilityLabel("\(workChatSurfaceProviderName(resolvedProvider)) · Plan ready. \(plan.title). \(plan.planText.prefix(120))")
   }

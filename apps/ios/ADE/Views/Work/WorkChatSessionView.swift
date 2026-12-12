@@ -223,7 +223,7 @@ struct WorkChatConnectingFrame: View {
         message: unavailableNotice,
         centered: true
       )
-      .frame(maxWidth: 540)
+      .frame(maxWidth: workChatBodyWidth)
       .padding(.horizontal, 16)
     } else {
       ADELoadingStateView(title: connectingText)
@@ -2107,7 +2107,7 @@ struct WorkChatSessionView: View {
 
   var maxUserBubbleWidth: CGFloat? {
     guard scrollViewportWidth > 32 else { return nil }
-    return min((scrollViewportWidth - 32) * 0.88, 540)
+    return min((scrollViewportWidth - 32) * 0.88, workChatBodyWidth)
   }
 
   @ViewBuilder
@@ -2149,7 +2149,7 @@ struct WorkChatSessionView: View {
         retryTitle: "Retry",
         retry: { Task { await onRetryLoad() } }
       )
-      .frame(maxWidth: 540)
+      .frame(maxWidth: workChatBodyWidth)
       .frame(maxWidth: .infinity, alignment: .leading)
     }
   }
@@ -2486,7 +2486,7 @@ struct WorkChatSessionView: View {
           )
           if case .entry(let item) = entry.payload, case .eventCard(let card) = item.payload, card.kind == "error" {
             content
-              .frame(maxWidth: 540)
+              .frame(maxWidth: workChatBodyWidth)
               .overlay(ADEKitRim(shape: RoundedRectangle(cornerRadius: ADEKit.radius), tint: ADEColor.warning))
               .frame(maxWidth: .infinity, alignment: .leading)
           } else {
@@ -2647,7 +2647,7 @@ struct WorkChatSessionView: View {
           .accessibilityLabel("Retry loading the transcript")
         }
       }
-      .frame(maxWidth: 540)
+      .frame(maxWidth: workChatBodyWidth)
       .frame(maxWidth: .infinity)
       .adeInspectable("Work.Chat.Transcript.LoadFailed")
     case .idle:
@@ -2672,7 +2672,7 @@ struct WorkChatSessionView: View {
             : "Reconnect to load the latest chat history from the machine.",
           centered: true
         )
-        .frame(maxWidth: 540)
+        .frame(maxWidth: workChatBodyWidth)
         .frame(maxWidth: .infinity)
       }
     }
@@ -2925,7 +2925,7 @@ struct WorkChatSessionView: View {
         .background(ADEKit.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .padding(1)
     }
-    .frame(maxWidth: 540)
+    .frame(maxWidth: workChatBodyWidth)
   }
 
   /// Single desktop-shaped composer card: text field on top, chip strip and
@@ -4407,6 +4407,10 @@ func workInlinePendingInputMaxHeight(transcriptViewportHeight: CGFloat) -> CGFlo
 /// The widest the thread and composer get: past it, lines are too long to
 /// read (desktop caps its chat column the same way).
 let workChatReadableWidth: CGFloat = 760
+
+/// The chat body's stacked column: cards, empty states and the composer's
+/// inner controls stay this wide inside the readable column.
+let workChatBodyWidth: CGFloat = 540
 
 let workChatCanvasBackground = Color(uiColor: UIColor { traits in
   traits.userInterfaceStyle == .dark

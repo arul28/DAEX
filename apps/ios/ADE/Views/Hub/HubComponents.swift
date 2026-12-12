@@ -1120,8 +1120,6 @@ enum HubProjectGridMetrics {
   /// A short screen (a phone held landscape): icon and name on one line.
   static let shortTileHeight: CGFloat = 96
 
-  static var columns: [GridItem] { columns(for: .large) }
-
   static func columns(for typeSize: DynamicTypeSize) -> [GridItem] {
     if typeSize.isAccessibilitySize { return [GridItem(.flexible(), alignment: .top)] }
     let minimum = typeSize >= .xxLarge ? 170 : minTileWidth

@@ -1464,7 +1464,7 @@ struct CtoGreetingView: View {
     .offset(y: shown ? 0 : 10)
     .onAppear {
       guard !shown else { return }
-      withAnimation(!reduceMotion && scenePhase == .active ? .easeOut(duration: 0.24) : nil) { shown = true }
+      withAnimation(ADEMotion.animation(.easeOut(duration: 0.24), reduceMotion: reduceMotion, scenePhase: scenePhase)) { shown = true }
     }
     .accessibilityIdentifier("Cto.Greeting")
   }
@@ -1721,7 +1721,7 @@ struct CtoSpawnRowsView: View {
     let facts = helpersSummary(helpers)
     return VStack(alignment: .leading, spacing: 2) {
       Button {
-        withAnimation(!reduceMotion && scenePhase == .active ? .snappy(duration: 0.2) : nil) { helpersOpen.toggle() }
+        withAnimation(ADEMotion.animation(.snappy(duration: 0.2), reduceMotion: reduceMotion, scenePhase: scenePhase)) { helpersOpen.toggle() }
       } label: {
         HStack(spacing: 7) {
           Image(systemName: facts.icon)

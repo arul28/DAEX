@@ -379,12 +379,12 @@ struct ADEKitLegendItem: View {
 // MARK: - Controls
 
 /// Press feedback for a whole card. Reduced Motion keeps the opacity cue.
-public struct ADEPressableCardStyle: ButtonStyle {
+struct ADEPressableCardStyle: ButtonStyle {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  public init() {}
+  init() {}
 
-  public func makeBody(configuration: Configuration) -> some View {
+  func makeBody(configuration: Configuration) -> some View {
     configuration.label
       .scaleEffect(configuration.isPressed && !reduceMotion ? 0.982 : 1)
       .opacity(configuration.isPressed ? 0.86 : 1)

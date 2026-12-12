@@ -400,7 +400,8 @@ struct LanesTabView: View, Equatable {
       }
       .cloudLaneActionsHost()
       // A lane's share sheet, asked from the lane page inside this sheet.
-      .laneShareSheetHost()
+      // Inset sheets always present as a sheet rather than applying root-window fold math.
+      .laneShareSheetHost(allowsColumn: false)
     }
     .sheet(isPresented: $batchManagePresented) {
       LaneBatchManageSheet(

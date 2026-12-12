@@ -464,7 +464,7 @@ private struct ProjectHostRecoveryStepRowView: View {
   let row: ProjectHostRecoveryStepRow
   @State private var pulsing = false
 
-  private var canAnimate: Bool { !reduceMotion && scenePhase == .active }
+  private var canAnimate: Bool { ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) }
 
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 10) {

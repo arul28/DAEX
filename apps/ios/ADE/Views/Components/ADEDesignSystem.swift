@@ -686,22 +686,22 @@ enum ADEColor {
 
 // MARK: - Page backgrounds
 
-public enum ADEBackdropStyle: Sendable {
+enum ADEBackdropStyle: Sendable {
   case hero, ambient, subtle, sheet
 }
 
 /// A fixed page plane. Put it behind the scroll view so the light stays at the top.
-public struct ADEAtmosphericBackdrop: View {
+struct ADEAtmosphericBackdrop: View {
   @Environment(\.colorScheme) private var scheme
   private let style: ADEBackdropStyle
   private let accent: Color
 
-  public init(style: ADEBackdropStyle = .ambient, accent: Color? = nil) {
+  init(style: ADEBackdropStyle = .ambient, accent: Color? = nil) {
     self.style = style
     self.accent = accent ?? ADEColor.accent
   }
 
-  public var body: some View {
+  var body: some View {
     ADEColor.pageBackground
       .overlay(alignment: .top) {
         switch style {
@@ -800,7 +800,7 @@ private struct ADEHeroAtmosphere: View {
         colors: [accent.opacity(dark ? 0.13 : 0.06), accent.opacity(0)],
         center: UnitPoint(x: 0.5, y: 0.3), startRadius: 0, endRadius: 360
       )
-      if !reduceMotion && scenePhase == .active {
+      if ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
         light.phaseAnimator([false, true]) { pool, lifted in
           pool.opacity(lifted ? 1 : 0.68)
         } animation: { _ in .easeInOut(duration: 9) }
@@ -833,12 +833,53 @@ private struct ADEHeroAtmosphere: View {
   }
 }
 
+/// Softened landing mist layer for sign-in and approval sheets.
+struct ADELandingMistLayer: View {
+  var darkOpacity: Double = 0.12
+  var lightOpacity: Double = 0.48
+  @Environment(\.colorScheme) private var scheme
+
+  var body: some View {
+    ADELandingMist()
+      .opacity(scheme == .dark ? darkOpacity : lightOpacity)
+      .ignoresSafeArea()
+      .allowsHitTesting(false)
+      .accessibilityHidden(true)
+  }
+}
+
+/// Plain template DAEX glyph mark sized for auth, approval, and new-chat headers.
+struct ADEBrandGlyphHero: View {
+  var height: CGFloat = 40
+  var tint: Color? = nil
+  @Environment(\.colorScheme) private var scheme
+
+  var body: some View {
+    Image("BrandGlyphHero")
+      .renderingMode(.template)
+      .resizable()
+      .interpolation(.high)
+      .scaledToFit()
+      .frame(height: height)
+      .foregroundStyle(tint ?? (scheme == .dark ? Color.white : ADEColor.textPrimary))
+      .accessibilityLabel(Brand.name)
+  }
+}
+
 enum ADEListRowMetrics {
   static let cornerRadius: CGFloat = 18
   static let padding: CGFloat = 14
 }
 
 enum ADEMotion {
+  static func allowsAnimation(reduceMotion: Bool, scenePhase: ScenePhase) -> Bool {
+    !reduceMotion && scenePhase == .active
+  }
+
+  static func animation(_ animation: Animation, reduceMotion: Bool, scenePhase: ScenePhase) -> Animation? {
+    allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) ? animation : nil
+  }
+
   static func standard(reduceMotion: Bool) -> Animation {
     reduceMotion ? .easeInOut(duration: 0.18) : .smooth
   }
@@ -867,12 +908,18 @@ final class ADEImageCache {
   private let decodedImageCache: NSCache<NSString, UIImage> = {
     let cache = NSCache<NSString, UIImage>()
     cache.countLimit = 128
+    cache.totalCostLimit = 64 * 1024 * 1024
     return cache
   }()
   private let cacheDirectory: URL
   private let fileManager: FileManager
   /// Counts the wipes. A download that started before a wipe does not save.
   private let wipeCount = OSAllocatedUnfairLock(initialState: 0)
+
+  private static func decodedCost(_ image: UIImage) -> Int {
+    let pixels = Int(image.size.width * image.size.height * image.scale * image.scale)
+    return max(1, pixels * 4)
+  }
 
   init(cacheDirectory: URL? = nil, fileManager: FileManager = .default) {
     self.fileManager = fileManager
@@ -900,7 +947,7 @@ final class ADEImageCache {
       return decoded
     }
     guard let data = cachedData(for: key), let image = UIImage(data: data) else { return nil }
-    decodedImageCache.setObject(image, forKey: nsKey)
+    decodedImageCache.setObject(image, forKey: nsKey, cost: Self.decodedCost(image))
     return image
   }
 
@@ -918,7 +965,9 @@ final class ADEImageCache {
     let nsKey = key as NSString
     memoryCache.setObject(data as NSData, forKey: nsKey)
     if let image = UIImage(data: data) {
-      decodedImageCache.setObject(image, forKey: nsKey)
+      decodedImageCache.setObject(image, forKey: nsKey, cost: Self.decodedCost(image))
+    } else {
+      decodedImageCache.removeObject(forKey: nsKey)
     }
     let url = cacheDirectory.appendingPathComponent(diskFilename(for: key))
     try? data.write(to: url, options: .atomic)
@@ -1669,7 +1718,7 @@ struct ADELoadingIndicator: View {
   var body: some View {
     ADEStateMedallion(tint: ADEColor.accent, diameter: compact ? 28 : 52)
       .overlay {
-        if !reduceMotion && scenePhase == .active {
+        if ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
           ProgressView()
             .controlSize(compact ? .small : .regular)
             .tint(ADEColor.accentText)
@@ -1684,16 +1733,16 @@ struct ADELoadingIndicator: View {
 }
 
 /// Centers in the height offered by a page or fits its contents in a scrolling card.
-public struct ADELoadingStateView: View {
+struct ADELoadingStateView: View {
   private let title: String
   private let subtitle: String?
 
-  public init(title: String, subtitle: String? = nil) {
+  init(title: String, subtitle: String? = nil) {
     self.title = title
     self.subtitle = subtitle
   }
 
-  public var body: some View {
+  var body: some View {
     VStack(spacing: 16) {
       ADELoadingIndicator()
       ADEStateText(title: title, subtitle: subtitle)
@@ -1720,7 +1769,7 @@ struct ADESkeletonView: View {
       startPoint: .leading, endPoint: .trailing
     ))
     Group {
-      if !reduceMotion && scenePhase == .active {
+      if ADEMotion.allowsAnimation(reduceMotion: reduceMotion, scenePhase: scenePhase) {
         bar.phaseAnimator([false, true]) { fill, bright in
           fill.opacity(bright ? 1 : 0.55)
         } animation: { _ in .easeInOut(duration: 1.1) }
@@ -1873,7 +1922,7 @@ extension View {
     background(ADEColor.pageBackground.ignoresSafeArea())
   }
 
-  public func adeAtmosphericBackground(_ style: ADEBackdropStyle = .ambient, accent: Color? = nil) -> some View {
+  func adeAtmosphericBackground(_ style: ADEBackdropStyle = .ambient, accent: Color? = nil) -> some View {
     background { ADEAtmosphericBackdrop(style: style, accent: accent) }
   }
 

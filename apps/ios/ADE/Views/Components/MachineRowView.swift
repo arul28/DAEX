@@ -201,12 +201,13 @@ func machineLastSeenDate(epochMilliseconds: Double?) -> Date? {
 }
 
 private let machineLastSeenFormatterLock = NSLock()
-private let machineLastSeenFractionalFormatter: ISO8601DateFormatter = {
+// Serialized by `machineLastSeenFormatterLock`.
+private nonisolated(unsafe) let machineLastSeenFractionalFormatter: ISO8601DateFormatter = {
   let formatter = ISO8601DateFormatter()
   formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
   return formatter
 }()
-private let machineLastSeenStandardFormatter = ISO8601DateFormatter()
+private nonisolated(unsafe) let machineLastSeenStandardFormatter = ISO8601DateFormatter()
 
 func machineLastSeenDate(iso8601: String?) -> Date? {
   guard let iso8601 else { return nil }
