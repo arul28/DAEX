@@ -67,6 +67,7 @@ import {
   type HomePickerSelection,
 } from "../home/homeProjectPickerModel";
 import type { HomeComposerSubmitPayload } from "../home/HomeComposer";
+import type { HomeProjectAction } from "../home/HomeProjectPicker";
 import { subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
 import {
   clearFirstRunPreferredProject,
@@ -154,8 +155,9 @@ export function ProjectWelcomePage() {
   );
   // The first recents read finished (or failed): Home's catalog read waits for it.
   const [recentsLoaded, setRecentsLoaded] = useState(false);
-  const [projectBrowserOpen, setProjectBrowserOpen] = useState(false);
-  useAddProjectRequest(useCallback(() => setProjectBrowserOpen(true), []));
+  const [projectIntent, setProjectIntent] = useState<"project-add" | HomeProjectAction | null>(null);
+  const openAddProject = useCallback(() => setProjectIntent("project-add"), []);
+  useAddProjectRequest(openAddProject);
   const [remoteSnapshot, setRemoteSnapshot] =
     useState<RemoteRuntimeConnectionSnapshot | null>(null);
   const applyRemoteSnapshot = useCallback(
@@ -1230,7 +1232,7 @@ export function ProjectWelcomePage() {
         key: "add-project",
         label: "Add project…",
         icon: Plus,
-        onSelect: () => setProjectBrowserOpen(true),
+        onSelect: openAddProject,
       },
     ];
     if (showChatWithoutProject) {
@@ -1265,7 +1267,7 @@ export function ProjectWelcomePage() {
       });
     }
     return entries;
-  }, [browserAvailable, musicAvailable, navigate, openWebChats, setEditingHome, showChatWithoutProject, webMode]);
+  }, [browserAvailable, musicAvailable, navigate, openAddProject, openWebChats, setEditingHome, showChatWithoutProject, webMode]);
   const backgroundMenu = useBackgroundContextMenu(backgroundPageEntries);
 
   return (
@@ -1314,15 +1316,6 @@ export function ProjectWelcomePage() {
       <div aria-hidden style={{ position: "absolute", inset: 0, zIndex: -1, pointerEvents: "none" }}>
         <WorkToolPickerBackdrop theme={theme} field="window" />
       </div>
-      <style>
-        {`@keyframes ade-welcome-mark {
-            from { opacity: 0; transform: translateY(8px) scale(0.985); }
-            to { opacity: 1; transform: none; }
-          }
-          @media (prefers-reduced-motion: reduce) {
-            [data-ade-welcome-motion] { animation: none !important; }
-          }`}
-      </style>
       {isDragOver ? (
         <div
           aria-hidden
@@ -1367,7 +1360,9 @@ export function ProjectWelcomePage() {
                 title={homeMode === "dashboard" ? "Switch to Focus view" : "Switch to Dashboard"}
                 onClick={() => switchChatDashboard(homeMode === "dashboard" ? "chat" : "dashboard")}
               >
-                {homeMode === "dashboard" ? <ChatCenteredText size={15} aria-hidden /> : <SquaresFour size={15} aria-hidden />}
+                <span key={homeMode} className="ade-home-toggle-icon">
+                  {homeMode === "dashboard" ? <ChatCenteredText size={16} aria-hidden /> : <SquaresFour size={16} aria-hidden />}
+                </span>
               </button>
               <button
                 type="button"
@@ -1410,7 +1405,7 @@ export function ProjectWelcomePage() {
               </div>
 
               {!editingHome ? (
-                <GithubCloudReadyCard state={getStarted} onAddProject={() => setProjectBrowserOpen(true)} />
+                <GithubCloudReadyCard state={getStarted} onAddProject={openAddProject} />
               ) : null}
               {rowError ? (
                 <Banner
@@ -1449,6 +1444,7 @@ export function ProjectWelcomePage() {
                   hasOwnComputer={hasOwnComputer}
                   showChatWithoutProject={showChatWithoutProject}
                   onAddedAccountProject={handleAddedAccountProject}
+                  onProjectAction={setProjectIntent}
                   onSubmit={handleHomeComposerSubmit}
                   draft={composerDraft}
                   onDraftChange={setComposerDraft}
@@ -1468,7 +1464,7 @@ export function ProjectWelcomePage() {
                   onClick={() => openExternalUrl(ADE_DOWNLOAD_PAGE_URL)}
                 >
                   <Laptop size={13} aria-hidden />
-                  <span>Prefer running locally? Download {BRAND.NAME} Desktop</span>
+                  <span>Download {BRAND.NAME} Desktop</span>
                   <ArrowUpRight size={12} aria-hidden />
                 </button>
               ) : null}
@@ -1496,7 +1492,7 @@ export function ProjectWelcomePage() {
                       label="Add project"
                       tour="project.welcomeAddButton"
                       onboardingAnchor="add-project"
-                      onClick={() => setProjectBrowserOpen(true)}
+                      onClick={openAddProject}
                     />
                     {showChatWithoutProject ? (
                       <HomeAction
@@ -1538,10 +1534,10 @@ export function ProjectWelcomePage() {
             )}
 
             {!editingHome ? (
-              <GithubCloudReadyCard state={getStarted} onAddProject={() => setProjectBrowserOpen(true)} />
+              <GithubCloudReadyCard state={getStarted} onAddProject={openAddProject} />
             ) : null}
             {homeMode === "dashboard" && getStarted.show && !editingHome ? (
-              <GetStartedCard state={getStarted} onAddProject={() => setProjectBrowserOpen(true)} />
+              <GetStartedCard state={getStarted} onAddProject={openAddProject} />
             ) : null}
             {homeMode === "dashboard" && webMode && !hasOwnComputer && webMachines.length === 0 && !editingHome ? <DesktopDownloadCard /> : null}
             {homeMode === "dashboard" && webMode && !hasOwnComputer && webMachines.length > 0 && getStarted.finished && !editingHome ? <InstallAdeChip /> : null}
@@ -1587,6 +1583,7 @@ export function ProjectWelcomePage() {
                     hasOwnComputer={hasOwnComputer}
                     showChatWithoutProject={showChatWithoutProject}
                     onAddedAccountProject={handleAddedAccountProject}
+                    onProjectAction={setProjectIntent}
                     onSubmit={handleHomeComposerSubmit}
                     draft={composerDraft}
                     onDraftChange={setComposerDraft}
@@ -1644,12 +1641,12 @@ export function ProjectWelcomePage() {
         </Suspense>
       ) : null}
 
-      {projectBrowserOpen ? (
+      {projectIntent ? (
         <Suspense fallback={null}>
           <CommandPalette
-            open={projectBrowserOpen}
-            onOpenChange={setProjectBrowserOpen}
-            intent="project-add"
+            open
+            onOpenChange={(open) => { if (!open) setProjectIntent(null); }}
+            intent={projectIntent}
           />
         </Suspense>
       ) : null}

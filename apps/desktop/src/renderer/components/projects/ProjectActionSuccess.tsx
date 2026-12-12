@@ -1,5 +1,5 @@
-import React from "react";
-import { CheckCircle, Warning } from "@phosphor-icons/react";
+import "./projectFlow.css";
+import { ArrowRight, CheckCircle, Warning } from "@phosphor-icons/react";
 import {
   COLORS,
   MONO_FONT,
@@ -37,6 +37,8 @@ export function ProjectActionSuccess({
       }}
     >
       <div
+        className="ade-project-success"
+        aria-hidden="true"
         style={{
           display: "flex",
           alignItems: "center",
@@ -55,21 +57,21 @@ export function ProjectActionSuccess({
       <div style={{ display: "flex", flexDirection: "column", gap: 6, alignItems: "center" }}>
         <div
           style={{
-            fontFamily: MONO_FONT,
-            fontSize: 16,
+            fontFamily: SANS_FONT,
+            overflowWrap: "anywhere",
+            fontSize: 18,
             fontWeight: 600,
-            letterSpacing: "0.04em",
+            letterSpacing: "-0.02em",
             color: COLORS.textPrimary,
           }}
         >
-          {verb}{"  "}
-          <span style={{ color: COLORS.accent }}>{displayName}</span>
+          {verb} {displayName}
         </div>
         <div
           style={{
             fontFamily: MONO_FONT,
             fontSize: 11,
-            color: COLORS.textDim,
+            color: COLORS.textMuted,
             wordBreak: "break-all",
             maxWidth: 480,
           }}
@@ -94,7 +96,7 @@ export function ProjectActionSuccess({
         ) : null}
       </div>
 
-      <div style={{ display: "flex", gap: 10, marginTop: 6 }}>
+      <div className="ade-project-actions">
         <button type="button" style={outlineButton()} onClick={onStay}>
           Stay here
         </button>
@@ -105,7 +107,7 @@ export function ProjectActionSuccess({
           autoFocus
         >
           Open project
-          <span style={{ fontFamily: SANS_FONT, marginLeft: 2 }}>→</span>
+          <ArrowRight size={14} weight="bold" aria-hidden />
         </button>
       </div>
     </div>

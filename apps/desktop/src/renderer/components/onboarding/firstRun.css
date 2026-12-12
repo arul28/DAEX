@@ -176,3 +176,16 @@
   from { background-position: 100% 0; }
   to { background-position: -100% 0; }
 }
+
+.ade-fr-head > .ade-fr-title:first-child { margin: 0; }
+.ade-fr-sub { overflow-wrap: anywhere; }
+
+@media (max-width: 560px) {
+  .ade-glass-card.ade-fr-projects { padding: 20px 12px 14px; }
+  .ade-fr-foot { gap: 6px; flex-wrap: wrap; justify-content: space-between; }
+  .ade-fr-summary { order: -1; flex-basis: 100%; text-align: center; }
+  .ade-fr-summary:empty { display: none; }
+  .ade-glass-primary.ade-fr-cta { min-width: 0; padding: 0 12px; }
+  .ade-fr-list-head { padding: 6px 8px; height: auto; gap: 6px; }
+  .ade-fr-text-btn { flex-shrink: 0; }
+}

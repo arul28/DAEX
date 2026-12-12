@@ -1,0 +1,81 @@
+/* Shared by the project views in the palette and standalone copy / publish
+   dialogs. The overlay already blurs the window, so only tint the panel. */
+.ade-project-panel {
+  border: 1px solid color-mix(in srgb, var(--color-fg) 15%, transparent);
+  border-radius: 18px;
+  background:
+    radial-gradient(100% 84% at 0% 0%, rgb(164 140 255 / 11%), transparent 65%),
+    linear-gradient(152deg, color-mix(in srgb, var(--color-fg) 3%, transparent), transparent),
+    color-mix(in srgb, var(--color-popup-bg) 96%, transparent);
+  box-shadow: inset 0 1px rgb(255 255 255 / 15%), 0 32px 90px -24px rgb(6 4 24 / 58%), 0 10px 24px -14px rgb(6 4 24 / 25%);
+}
+.ade-project-heading {
+  border-bottom: 1px solid var(--kit-rule);
+  grid-template-columns: 72px minmax(0, 1fr) 72px;
+}
+.ade-project-form {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  width: 100%;
+  min-width: 0;
+}
+.ade-project-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
+.ade-project-actions button {
+  min-height: 35px;
+}
+.ade-project-actions button:last-child:enabled {
+  box-shadow: inset 0 1px rgb(255 255 255 / 26%), 0 5px 14px -7px rgb(8 5 23 / 40%);
+}
+.ade-project-form input::placeholder {
+  color: color-mix(in srgb, var(--color-fg) 64%, transparent);
+}
+:is(.ade-project-panel, .ade-project-form) :is(button, select):focus-visible,
+.ade-project-form input:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--color-accent) 80%, var(--color-fg));
+  outline-offset: 2px;
+}
+.ade-project-repos :is(input, button):focus-visible {
+  outline-offset: -2px;
+}
+.ade-project-machine, .ade-project-folders [role="radio"] {
+  transition: background-color 150ms ease;
+}
+.ade-project-machine:has(input:checked), .ade-project-folders [aria-checked="true"] {
+  background-color: color-mix(in srgb, var(--color-accent) 10%, transparent);
+}
+.ade-project-folders [role="radio"] {
+  min-height: 40px;
+  text-align: left;
+}
+.ade-project-machine:hover, .ade-project-repos [role="option"]:hover {
+  background-color: var(--kit-hover);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion="reduced"]) {
+    :is(.ade-project-panel, .ade-project-form) button:enabled {
+      transition: scale 150ms ease, background-color 140ms ease, border-color 140ms ease, filter 140ms ease;
+    }
+    :is(.ade-project-panel, .ade-project-form) button:enabled:active { scale: .97; }
+    .ade-project-actions button:enabled:hover { filter: brightness(1.08); }
+    .ade-project-repos, .ade-project-connect, .ade-project-view > :first-child {
+      animation: project-enter 210ms cubic-bezier(.2, .9, .3, 1) backwards;
+    }
+    .ade-project-machine input:checked, .ade-project-success {
+      animation: project-check 260ms cubic-bezier(.2, .9, .3, 1) backwards;
+    }
+  }
+}
+@keyframes project-enter {
+  from { transform: translateY(5px); opacity: .5; }
+}
+@keyframes project-check {
+  from { transform: scale(.78); }
+  64% { transform: scale(1.08); }
+}

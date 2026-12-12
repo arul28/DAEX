@@ -83,8 +83,7 @@ export function FirstRunWelcome({
         <em>One</em> app that runs <span className="ade-fr-everywhere">everywhere</span>.
       </h1>
       <p className="ade-fr-lede">
-        Run Claude, Codex, Cursor and more side by side, from your computer or your phone. No subscription
-        yet? Start with a free model.
+        Run Claude, Codex and more side by side on your computer or phone. Start with a free model.
       </p>
       <ul className="ade-fr-providers" aria-label={`Coding agents ${BRAND.NAME} runs`}>
         {agents.map((agent, index) => (
@@ -198,7 +197,7 @@ export async function addFirstRunProjects(
  * Where setup lands. A first run stays directly on Chat-First Home with the
  * top imported project pre-selected in the Project Picker (no abrupt project
  * jump). A replay over an open project keeps it open and adds the new ones as
- * tabs beside it, unopened. "Open a project from GitHub" goes to Home and its
+ * tabs beside it, unopened. "Open from GitHub" goes to Home and its
  * Add project window instead.
  */
 export function showFirstRunProjects(result: FirstRunResult, options?: { landOnHome?: boolean }): void {
@@ -427,10 +426,9 @@ export function FirstRunProjects({
   return (
     <div ref={cardRef} className="ade-glass-card ade-fr-projects" data-testid="first-run-projects">
       <header className="ade-fr-head">
-        <span className="ade-fr-eyebrow">{machineName ? `Set up ${machineName}` : "Set up this computer"}</span>
-        <h1 className="ade-fr-title">Bring your projects in</h1>
+        <h1 className="ade-fr-title">Choose your projects</h1>
         <p className="ade-fr-sub">
-          {BRAND.NAME} found these on this computer. Pick the ones you want to work on. You can bring their recent chats too.
+          Add projects from {machineName || "this computer"}. Recent chats are optional.
         </p>
       </header>
 
@@ -476,7 +474,7 @@ export function FirstRunProjects({
           {discovery.phase === "ready" && !projects.length ? (
             <div className="ade-fr-empty">
               <FolderSimple size={18} />
-              <span>Choose a folder with a git repository to start.</span>
+              <span>Choose a folder with a Git repository.</span>
             </div>
           ) : null}
         </div>
@@ -484,11 +482,11 @@ export function FirstRunProjects({
         <div className="ade-fr-adds">
           <button type="button" className="ade-fr-add" onClick={() => void addFolder()} disabled={busy}>
             <Plus size={13} weight="bold" />
-            Add another folder
+            Add a folder
           </button>
           <button type="button" className="ade-fr-add" onClick={() => void finish(true)} disabled={busy}>
             <GithubLogo size={14} />
-            Open a project from GitHub
+            Open from GitHub
           </button>
         </div>
       </section>
@@ -510,11 +508,10 @@ export function FirstRunProjects({
 
       <footer className="ade-fr-foot">
         <button type="button" className="ade-glass-link" onClick={onSkip} disabled={busy}>
-          Skip
+          Skip for now
         </button>
         <span className="ade-fr-summary" aria-live="polite">
           {[
-            chosen.length ? pluralize(chosen.length, "project", "projects") : null,
             laneTotal ? pluralize(laneTotal, "lane", "lanes") : null,
             chatTotal ? `${pluralize(chatTotal, "chat", "chats")} to import` : null,
           ].filter(Boolean).join(" · ") || null}
@@ -617,7 +614,7 @@ export function ProjectRow({
       className="ade-fr-row"
       data-checked={checked ? "true" : undefined}
       data-in-ade={project.inAde ? "true" : undefined}
-      style={{ animationDelay: `${Math.min(index, 8) * 35}ms` }}
+      style={{ animationDelay: `${Math.min(index, 6) * 22}ms` }}
     >
       <button
         type="button"
@@ -692,9 +689,9 @@ export function ProjectRow({
             <span className="ade-fr-import-label">
               {importOn
                 ? narrowed
-                  ? `Importing ${included} of ${chatsLabel}`
-                  : `Importing ${chatsLabel}`
-                : `Import ${chatsLabel}?`}
+                  ? `${included} of ${chatsLabel}`
+                  : `${chatsLabel} selected`
+                : `Import ${chatsLabel}`}
             </span>
             <CaretDown size={10} weight="bold" className="ade-fr-import-caret" aria-hidden="true" />
           </button>
@@ -769,8 +766,8 @@ function DevicesStrip({ onExpandQr }: { onExpandQr: () => void }) {
           </span>
         </button>
         <span className="ade-fr-device-text">
-          <span className="ade-fr-device-title">Your phone</span>
-          <span className="ade-fr-device-sub">Scan to get {BRAND.NAME} for iPhone.</span>
+          <span className="ade-fr-device-title">{BRAND.NAME} for iPhone</span>
+          <span className="ade-fr-device-sub">Scan to install.</span>
         </span>
       </div>
       <div className="ade-fr-device">
@@ -779,7 +776,7 @@ function DevicesStrip({ onExpandQr }: { onExpandQr: () => void }) {
         </span>
         <span className="ade-fr-device-text">
           <span className="ade-fr-device-title">Another computer</span>
-          <span className="ade-fr-device-sub">Sign in to {BRAND.NAME} there. Its chats and lanes show up here.</span>
+          <span className="ade-fr-device-sub">Sign in there to see its chats and lanes here.</span>
         </span>
       </div>
     </section>

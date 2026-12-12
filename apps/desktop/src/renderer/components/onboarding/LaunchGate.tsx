@@ -164,7 +164,7 @@ function DesktopLaunchGate({ children }: LaunchGateProps) {
           <GlassSignInCard
             configured={status.configured !== false}
             subtitle={firstRun === "projects"
-              ? "Claude, Codex, Cursor, and more — on your computer or in the cloud."
+              ? "Run Claude, Codex and more on your computer or in the cloud."
               : undefined}
             // During first run, signing in moves straight to "Bring your projects in";
             // for returning users, the gate opens immediately.

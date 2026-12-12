@@ -21,6 +21,7 @@ import {
   outlineButton,
   primaryButton,
 } from "../lanes/laneDesignTokens";
+import "./projectFlow.css";
 import { RepoField, inputStyle, sectionLabelStyle } from "./AddProjectRepoField";
 import {
   copyMachines,
@@ -166,9 +167,9 @@ function addOutcomeLine(state: {
   if (state.opensProjectTab) {
     return state.tickedNames.length > 0
       ? `Opens now. ${BRAND.NAME} clones it on ${listNames(state.tickedNames)} in the background.`
-      : `Opens now with no copy. When you start work on a computer, ${BRAND.NAME} clones it there.`;
+      : `Opens now. ${BRAND.NAME} clones it when you start work on a computer.`;
   }
-  if (state.tickedNames.length === 0) return "Pick a computer to put a copy on.";
+  if (state.tickedNames.length === 0) return "Choose a computer for the clone.";
   return `Opens on ${state.tickedNames[0]} when its copy is ready.`;
 }
 
@@ -620,21 +621,21 @@ export function AddProjectForm({
   else if (opensOnly) addLabel = "Open";
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 18, width: "100%" }}>
+    <div className="ade-project-form">
       <RepoField value={urlInput} onChange={setUrlInput} valid={urlValid} />
 
       {machines.length === 0 ? (
         // No computer connected (or none at all): the project goes on the
         // account, and ADE Cloud makes its copy at the first chat.
         <p style={{ margin: 0, fontSize: 12, fontFamily: SANS_FONT, color: COLORS.textMuted }}>
-          {BRAND.CLOUD_NAME} makes a copy when you send the first chat.
+          {BRAND.CLOUD_NAME} clones the repo on your first message.
         </p>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
-            <span style={sectionLabelStyle}>{opensProjectTab ? "Also put a copy on" : "Put a copy on"}</span>
+            <span style={sectionLabelStyle}>Clone on</span>
             {opensProjectTab ? (
-              <span style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim }}>optional</span>
+              <span style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textMuted }}>Optional</span>
             ) : null}
           </div>
           <div
@@ -719,7 +720,7 @@ export function AddProjectForm({
         />
       ) : null}
 
-      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+      <div className="ade-project-actions">
         <button
           type="button"
           style={outlineButton()}
@@ -790,7 +791,7 @@ function MachineRow({
     display: "inline-flex",
     alignItems: "center",
     gap: 6,
-    width: 150,
+    width: "min(150px, 35%)",
     flexShrink: 0,
     overflow: "hidden",
     whiteSpace: "nowrap",
@@ -895,7 +896,7 @@ function MachineRow({
           disabled={locked}
           aria-label={`Put a copy on ${machine.name}`}
           onChange={(event) => onToggle(event.target.checked)}
-          style={{ width: 14, height: 14, margin: 1, flexShrink: 0, accentColor: "var(--color-accent)", cursor: locked ? "default" : "pointer" }}
+          style={{ width: 16, height: 16, margin: 0, flexShrink: 0, accentColor: "var(--color-accent)", cursor: locked ? "default" : "pointer" }}
         />
       );
       detail = state.connectError ? (
@@ -903,7 +904,7 @@ function MachineRow({
           {state.connectError}
         </span>
       ) : (
-        <span style={{ ...pathStyle, opacity: ticked ? 1 : 0.75 }} title={destination || undefined}>
+        <span style={pathStyle} title={destination || undefined}>
           {destination || "Default folder"}
         </span>
       );
@@ -913,13 +914,13 @@ function MachineRow({
 
   const name = (
     <span style={nameStyle}>
-      <Desktop size={13} weight="regular" aria-hidden style={{ flexShrink: 0, opacity: 0.7 }} />
+      <Desktop size={15} weight="duotone" aria-hidden style={{ flexShrink: 0, opacity: 0.7 }} />
       <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{machine.name}</span>
     </span>
   );
   // A row that can be ticked is one label: a click anywhere on it ticks it.
   const row = state.kind === "available" ? (
-    <label className="kit-row" style={{ ...rowStyle, borderRadius: 0, cursor: locked ? "default" : "pointer" }}>
+    <label className="kit-row ade-project-machine" style={{ ...rowStyle, borderRadius: 0, cursor: locked ? "default" : "pointer" }}>
       {lead}
       {name}
       {detail}

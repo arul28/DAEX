@@ -7,7 +7,7 @@ import { AdeWordmark } from "../ui/AdeWordmark";
 import type { ClerkSignInSetup } from "../../webclient/account/useClerkSignIn";
 import { BRAND } from "../../../shared/brand";
 
-/** The hosted client's sign-in card over the mesh backdrop. `LaunchGate` renders it inside the app shell. */
+/** The hosted client's sign-in card over the launch backdrop. `LaunchGate` renders it inside the app shell. */
 export function WebSignInGate({
   linkWaiting = false,
   clerk,
@@ -29,7 +29,7 @@ export function WebSignInGate({
             <span className="ade-glass-mark">
               <AdeWordmark draggable={false} />
             </span>
-            Checking your {BRAND.NAME} account…
+            Checking your account…
           </div>
         ) : (
           <GlassSignInCard

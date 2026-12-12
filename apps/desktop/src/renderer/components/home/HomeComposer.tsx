@@ -25,7 +25,7 @@ import { useModelRecents } from "../shared/ModelPicker/useModelRecents";
 import { familiesFromStatus, familiesWithoutRuntime } from "../shared/ModelPicker/useProviderAuthStatus";
 import { cn } from "../ui/cn";
 import { SmartTooltip } from "../ui/SmartTooltip";
-import { HomeProjectPicker } from "./HomeProjectPicker";
+import { HomeProjectPicker, type HomeProjectAction } from "./HomeProjectPicker";
 import type { HomePickerSelection, HomeProjectPickerGroups } from "./homeProjectPickerModel";
 
 export type HomeComposerSubmitPayload = {
@@ -86,6 +86,7 @@ export default function HomeComposer({
   hasOwnComputer,
   showChatWithoutProject,
   onAddedAccountProject,
+  onProjectAction,
   onSubmit,
   draft: controlledDraft,
   onDraftChange,
@@ -102,6 +103,7 @@ export default function HomeComposer({
   hasOwnComputer: boolean;
   showChatWithoutProject: boolean;
   onAddedAccountProject: (project: AccountProjectView) => void;
+  onProjectAction: (intent: HomeProjectAction) => void;
   onSubmit: (payload: HomeComposerSubmitPayload) => Promise<boolean> | boolean;
   draft?: string;
   onDraftChange?: (next: string) => void;
@@ -301,7 +303,7 @@ export default function HomeComposer({
   ]);
 
   const placeholder = selected == null
-    ? (webMode && !hasOwnComputer ? "Ask anything — pick a GitHub repo to start…" : "Ask anything — pick a project to start…")
+    ? (webMode && !hasOwnComputer ? "Pick a GitHub repo to start chatting…" : "Pick a project to start chatting…")
     : selected.kind === "personal"
       ? "Ask anything…"
       : `Ask anything about ${selected.displayName}…`;
@@ -367,6 +369,7 @@ export default function HomeComposer({
       />
       <ChatComposerShell
         mode="standard"
+        className="ade-home-prompt"
         trays={trays}
         footer={(
           <div className="flex min-h-10 flex-wrap items-center justify-between gap-2 px-2.5 py-1.5">
@@ -377,7 +380,7 @@ export default function HomeComposer({
                   aria-label="Attach files"
                   disabled={submitting || files.length >= MAX_HOME_ATTACHMENTS}
                   onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-fg/70 transition-colors hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-fg/65 transition-colors hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
                 >
                   <Paperclip size={15} aria-hidden />
                 </button>
@@ -392,6 +395,7 @@ export default function HomeComposer({
                 hasOwnComputer={hasOwnComputer}
                 showChatWithoutProject={showChatWithoutProject}
                 onAddedAccountProject={onAddedAccountProject}
+                onProjectAction={onProjectAction}
                 onClosed={() => textareaRef.current?.focus()}
               />
               <ModelPicker
@@ -425,10 +429,10 @@ export default function HomeComposer({
                 onClick={() => void triggerSend()}
                 aria-label={isCloudTarget ? "Send to DAEX Cloud" : "Send"}
                 className={cn(
-                  "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all",
+                  "ade-home-send inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full",
                   hasContent && !submitting
                     ? "bg-fg text-bg hover:bg-fg/90"
-                    : "cursor-not-allowed bg-fg/[0.06] text-muted-fg/25",
+                    : "cursor-not-allowed bg-fg/[0.06] text-fg/40",
                 )}
               >
                 {submitting ? (
@@ -462,7 +466,7 @@ export default function HomeComposer({
             event.preventDefault();
             void triggerSend();
           }}
-          className="block max-h-[200px] min-h-[44px] w-full resize-none overflow-y-auto bg-transparent px-4 pb-1.5 pt-3 [field-sizing:content] text-start [unicode-bidi:plaintext] font-sans text-[length:calc(var(--chat-font-size,14px)*13/14)] leading-[1.6] text-fg/88 outline-none transition-colors placeholder:text-muted-fg/40"
+          className="block max-h-[200px] min-h-[50px] w-full resize-none overflow-y-auto bg-transparent px-4 pb-1.5 pt-3 [field-sizing:content] text-start [unicode-bidi:plaintext] font-sans text-[length:calc(var(--chat-font-size,14px)*13/14)] leading-[1.6] text-fg/88 outline-none transition-colors placeholder:text-fg/65"
         />
       </ChatComposerShell>
     </div>

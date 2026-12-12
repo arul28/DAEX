@@ -140,7 +140,7 @@ export function GetStartedCard({
         ? undefined
         : github.phase.kind === "failed"
           ? githubSignInFailureDetail(github.phase)
-          : `Optional for public repos — connect for private repos and pull requests.`,
+          : `Connect for private repos and pull requests.`,
       state: githubDone ? "done" : connecting ? "running" : github.phase.kind === "failed" ? "failed" : "todo",
       action: githubDone ? undefined : (
         <button
@@ -161,7 +161,7 @@ export function GetStartedCard({
     {
       id: "project",
       title: projectDone && firstProject ? `Added ${firstProject.owner}/${firstProject.name}` : "Add a project",
-      hint: projectDone ? undefined : `Paste any public GitHub URL, or pick from your repositories once connected.`,
+      hint: projectDone ? undefined : `Paste a public GitHub URL or choose a connected repository.`,
       state: projectDone ? "done" : "todo",
       action: projectDone ? undefined : (
         <button type="button" className={githubDone ? "kit-btn kit-btn-primary" : "kit-btn"} data-size="sm" onClick={onAddProject}>
@@ -189,7 +189,7 @@ export function GetStartedCard({
     {
       id: "chat",
       title: "Send your first chat",
-      hint: chatDone ? undefined : `The first message starts a computer on ${BRAND.CLOUD_NAME} for it.`,
+      hint: chatDone ? undefined : `Your first message starts a ${BRAND.CLOUD_NAME} computer.`,
       state: chatDone ? "done" : "todo",
       action: chatDone || !firstProject ? undefined : (
         <button type="button" className="kit-btn kit-btn-primary" data-size="sm" onClick={() => openAccountProject(firstProject)}>
@@ -260,7 +260,7 @@ export function GithubCloudReadyCard({
   return (
     <section
       className="kit-card ade-get-started"
-      aria-label="GitHub connected — your free cloud computer is ready"
+      aria-label="GitHub connected"
       data-testid="ade-github-cloud-ready"
     >
       <div className="kit-card-body flex flex-col gap-3">
@@ -268,12 +268,12 @@ export function GithubCloudReadyCard({
           <CheckCircle size={18} weight="fill" aria-hidden style={{ color: "var(--kit-ok, #22c55e)", flex: "none", marginTop: 1 }} />
           <div className="min-w-0 flex-1">
             <div className="text-[13.5px] font-semibold" style={{ color: "var(--kit-text-1)" }}>
-              GitHub connected — your free cloud computer is ready
+              GitHub connected
             </div>
             <p className="m-0 mt-0.5 text-[12px]" style={{ color: "var(--kit-text-2)" }}>
               {firstProject
-                ? `Open ${firstProject.name} to start a free Small ${BRAND.CLOUD_NAME} computer right away.`
-                : `Pick a repository below to launch your free Small ${BRAND.CLOUD_NAME} computer right away.`}
+                ? `Open ${firstProject.name} on a free Small ${BRAND.CLOUD_NAME} computer.`
+                : `Choose a repository to start a free Small ${BRAND.CLOUD_NAME} computer.`}
             </p>
           </div>
           <button
@@ -349,7 +349,6 @@ export function DesktopDownloadCard() {
       data-testid="ade-desktop-download-card"
     >
       <Laptop size={13} aria-hidden style={{ flex: "none" }} />
-      <span>Prefer running locally?</span>
       <button
         type="button"
         className="inline-flex items-center gap-0.5 border-0 bg-transparent p-0 font-medium underline-offset-2 hover:underline"
@@ -374,7 +373,7 @@ export function InstallAdeChip() {
     <div className="kit-panel flex items-center gap-2 px-3 py-1.5" style={{ maxWidth: 520, width: "100%", flex: "none" }} data-testid="ade-install-chip">
       <Laptop size={14} aria-hidden style={{ color: "var(--kit-text-3)", flex: "none" }} />
       <span className="min-w-0 flex-1 text-[12px]" style={{ color: "var(--kit-text-2)" }}>
-        Have a computer? Install {BRAND.NAME} and it shows up here by itself.
+        Install {BRAND.NAME} to see your computer here.
       </span>
       <button
         type="button"

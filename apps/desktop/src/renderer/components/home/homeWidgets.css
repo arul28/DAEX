@@ -830,7 +830,7 @@
 /* ── home mode picker popover (Chat Focus / Prompt + Widgets / Dashboard) ── */
 
 .ade-home-mode-pop {
-  width: 380px;
+  width: min(380px, calc(100vw - 28px));
   gap: 10px;
 }
 .ade-home-mode-grid {
@@ -839,6 +839,7 @@
   gap: 8px;
 }
 .ade-home-mode-choice {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -850,7 +851,7 @@
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease, scale 150ms ease;
 }
 .ade-home-mode-choice:hover {
   border-color: color-mix(in srgb, var(--color-fg) 24%, transparent);
@@ -883,10 +884,8 @@
 }
 .ade-home-mode-art-mark {
   display: block;
-  width: 30%;
-  height: 5px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--color-fg) 38%, transparent);
+  width: auto;
+  height: 15px;
 }
 .ade-home-mode-art-prompt {
   display: block;
@@ -934,4 +933,29 @@
 .ade-home-mode-check {
   flex: none;
   color: var(--color-accent);
+}
+
+.ade-home-mode-art-prompt::after {
+  content: "";
+  display: block;
+  height: 6px;
+  width: 6px;
+  margin: 3px 3px 0 auto;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: .65;
+}
+.ade-home-mode-choice[data-active] .ade-home-mode-art-card {
+  background: color-mix(in srgb, var(--color-accent) 26%, transparent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion="reduced"]) {
+    .ade-home-mode-choice:active { scale: .96; }
+    .ade-home-mode-art > *, .ade-home-mode-art-card {
+      transition: translate 180ms cubic-bezier(.18, .9, .28, 1), background-color 150ms ease;
+    }
+    .ade-home-mode-choice:hover :is(.ade-home-mode-art-prompt, .ade-home-mode-art-card) { translate: 0 -2px; }
+    .ade-home-mode-art-card:nth-child(2) { transition-delay: 35ms; }
+    .ade-home-mode-art-card:nth-child(3) { transition-delay: 65ms; }
+  }
 }

@@ -25,6 +25,7 @@ import {
   fgTint,
 } from "../lanes/laneDesignTokens";
 import { isImeComposing } from "../../lib/imeComposition";
+import "./projectFlow.css";
 import { Banner } from "../ui/notice";
 
 export type CreateProjectFormProps = {
@@ -66,17 +67,6 @@ function validateName(rawName: string): NameValidation {
   return { ok: true };
 }
 
-function formatLocationDisplay(
-  parentDirLoading: boolean,
-  previewPath: string,
-  parentDir: string,
-): string {
-  if (parentDirLoading) return "Finding a default folder…";
-  if (previewPath) return abbreviateHome(previewPath);
-  if (parentDir) return abbreviateHome(parentDir);
-  return "Choose a folder";
-}
-
 const inputStyle: CSSProperties = {
   height: 40,
   padding: "0 12px",
@@ -86,7 +76,7 @@ const inputStyle: CSSProperties = {
   background: fgTint(4),
   border: `1px solid ${COLORS.border}`,
   borderRadius: 10,
-  outline: "none",
+  minWidth: 0,
   width: "100%",
   boxSizing: "border-box",
 };
@@ -145,11 +135,6 @@ export function CreateProjectForm({
   const previewPath = useMemo(
     () => (parentDir && trimmedName ? joinParentAndName(parentDir, trimmedName) : ""),
     [parentDir, trimmedName],
-  );
-  const locationDisplay = formatLocationDisplay(
-    parentDirLoading,
-    previewPath,
-    parentDir,
   );
 
   useEffect(() => {
@@ -239,15 +224,8 @@ export function CreateProjectForm({
   }, [create, onCreated, parentDir, pathExists, trimmedName, unavailableReason, validation.ok]);
 
   return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: 18,
-        width: "100%",
-      }}
-    >
-      <Field label="Name">
+    <div className="ade-project-form">
+      <Field label="Project name">
         <input
           autoFocus
           type="text"
@@ -264,12 +242,11 @@ export function CreateProjectForm({
           style={inputStyle}
           disabled={pending}
           aria-label="Project name"
+          aria-invalid={showNameError && !validation.ok}
         />
         {showNameError && !validation.ok ? (
           <InlineHint tone="danger">{validation.reason}</InlineHint>
-        ) : (
-          <InlineHint tone="muted">This becomes the folder name.</InlineHint>
-        )}
+        ) : null}
       </Field>
 
       {unavailableReason ? (
@@ -278,33 +255,23 @@ export function CreateProjectForm({
         <InlineHint tone="muted">Creating on {machineName}</InlineHint>
       ) : null}
 
-      <Field label="Location">
+      <Field label="Parent folder">
         <div style={{ display: "flex", gap: 8, alignItems: "stretch" }}>
-          <div
-            title={previewPath || parentDir || "Choose a folder"}
+          <input
+            type="text"
+            value={parentDir}
+            onChange={(event) => setParentDir(event.target.value)}
+            placeholder={parentDirLoading ? "Loading…" : "Parent folder"}
+            aria-label="Parent folder"
             style={{
               ...inputStyle,
               flex: 1,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "flex-start",
-              textAlign: "left",
               fontFamily: MONO_FONT,
               fontSize: 12,
               color: parentDir ? COLORS.textPrimary : COLORS.textMuted,
-              overflow: "hidden",
             }}
-          >
-            <span
-              style={{
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {locationDisplay}
-            </span>
-          </div>
+            disabled={pending || parentDirLoading}
+          />
           {pickDirectory ? (
             <button
               type="button"
@@ -323,36 +290,19 @@ export function CreateProjectForm({
               {pickerPending ? (
                 <CircleNotch size={13} weight="bold" className="animate-spin" />
               ) : (
-                <FolderOpen size={14} weight="regular" />
+                <FolderOpen size={16} weight="duotone" />
               )}
-              Change
+              Browse
             </button>
           ) : null}
         </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <input
-            type="text"
-            value={parentDir}
-            onChange={(event) => setParentDir(event.target.value)}
-            placeholder={parentDirLoading ? "Loading…" : "Parent folder"}
-            aria-label="Parent folder"
-            style={{
-              ...inputStyle,
-              height: 34,
-              fontFamily: MONO_FONT,
-              fontSize: 12,
-              color: parentDir ? COLORS.textPrimary : COLORS.textMuted,
-            }}
-            disabled={pending || parentDirLoading}
-          />
-          {pathExists ? (
-            <InlineHint tone="danger">A folder already exists at that path</InlineHint>
-          ) : (
-            <InlineHint tone="muted">
-              Default is fine — Change or edit the folder if you want it somewhere else.
-            </InlineHint>
-          )}
-        </div>
+        {pathExists ? (
+          <InlineHint tone="danger">A folder already exists at that path.</InlineHint>
+        ) : (
+          <span className="min-h-4 truncate font-mono text-xs text-muted-fg" title={previewPath}>
+            {previewPath && validation.ok ? abbreviateHome(previewPath) : null}
+          </span>
+        )}
       </Field>
 
       {error ? (
@@ -367,14 +317,7 @@ export function CreateProjectForm({
         />
       ) : null}
 
-      <div
-        style={{
-          display: "flex",
-          gap: 8,
-          justifyContent: "flex-end",
-          marginTop: 4,
-        }}
-      >
+      <div className="ade-project-actions">
         <button
           type="button"
           style={outlineButton()}
@@ -421,9 +364,9 @@ function Field({
       <span
         style={{
           ...LABEL_STYLE,
-          letterSpacing: "0.04em",
-          fontSize: 11,
-          color: COLORS.textMuted,
+          fontSize: 12.5,
+          fontWeight: 600,
+          color: COLORS.textPrimary,
         }}
       >
         {label}

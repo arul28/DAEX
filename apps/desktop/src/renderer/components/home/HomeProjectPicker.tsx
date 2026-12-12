@@ -8,6 +8,8 @@ import {
   CircleNotch,
   Folder,
   FolderOpen,
+  FolderPlus,
+  GitBranch,
   GithubLogo,
   Lock,
   MagnifyingGlass,
@@ -166,7 +168,7 @@ function InlineGithubRepoPicker({
           }}
           placeholder="owner/repo or https://github.com/…"
           aria-label="Search repositories or paste GitHub URL"
-          className="h-8 w-full rounded-md border border-fg/[0.1] bg-fg/[0.04] pl-7 pr-2.5 text-[12px] text-fg outline-none placeholder:text-muted-fg/45 focus:border-accent/60"
+          className="h-8 w-full rounded-md border border-fg/[0.1] bg-fg/[0.04] pl-7 pr-2.5 text-[12px] text-fg outline-none placeholder:text-fg/65 focus:border-accent/60"
         />
       </div>
       {error ? (
@@ -190,7 +192,7 @@ function InlineGithubRepoPicker({
           onClick={() => void submitUrl(expandedUrl, query.trim())}
         >
           {adding === query.trim() ? <CircleNotch size={13} className="shrink-0 animate-spin" /> : <Plus size={13} weight="bold" className="shrink-0 text-accent" />}
-          <span className="min-w-0 flex-1 truncate">Add {query.trim()}</span>
+          <span className="min-w-0 flex-1 truncate text-left">Add {query.trim()}</span>
         </button>
       ) : null}
       {github.connected ? (
@@ -202,7 +204,7 @@ function InlineGithubRepoPicker({
             </div>
           ) : filteredRepos.length === 0 ? (
             <div className="px-2 py-2 text-[11.5px] text-muted-fg">
-              {query.trim() ? "No matching repositories. Paste any owner/repo or URL above." : "No repositories found."}
+              {query.trim() ? "No matches. Try owner/repo or a GitHub URL." : "No repositories found."}
             </div>
           ) : (
             filteredRepos.map((repo) => (
@@ -228,7 +230,7 @@ function InlineGithubRepoPicker({
       ) : (
         <div className="flex flex-col gap-1.5 px-2 py-1.5">
           <span className="text-[11px] leading-snug text-muted-fg">
-            Paste any public GitHub URL above, or connect GitHub to browse your private repos.
+            Paste a public repo URL or connect to browse private repos.
           </span>
           <button
             type="button"
@@ -248,6 +250,8 @@ function InlineGithubRepoPicker({
   );
 }
 
+export type HomeProjectAction = "project-create" | "project-clone";
+
 export function HomeProjectPicker({
   open,
   onOpenChange,
@@ -258,6 +262,7 @@ export function HomeProjectPicker({
   hasOwnComputer,
   showChatWithoutProject,
   onAddedAccountProject,
+  onProjectAction,
   onClosed,
 }: {
   open: boolean;
@@ -269,6 +274,7 @@ export function HomeProjectPicker({
   hasOwnComputer: boolean;
   showChatWithoutProject: boolean;
   onAddedAccountProject: (project: AccountProjectView) => void;
+  onProjectAction: (intent: HomeProjectAction) => void;
   onClosed?: () => void;
 }) {
   const [filter, setFilter] = useState("");
@@ -304,6 +310,14 @@ export function HomeProjectPicker({
     [groups.cloudItems, matchesFilter],
   );
 
+  // Leave focus in the new dialog when Radix restores focus on menu close.
+  const openingDialog = useRef(false);
+  const openProjectDialog = (intent: HomeProjectAction) => {
+    openingDialog.current = true;
+    onOpenChange(false);
+    onProjectAction(intent);
+  };
+
   const handleOpenLocalFolder = useCallback(async () => {
     onOpenChange(false);
     try {
@@ -320,7 +334,7 @@ export function HomeProjectPicker({
   const machineGroupLabel = webMode
     ? "Your online machines"
     : hasRemoteMachines
-      ? "This computer & machines"
+      ? "Your computers"
       : "This computer";
 
   const placeholder = homePickerPlaceholder({ webMode, hasOwnComputer });
@@ -356,7 +370,7 @@ export function HomeProjectPicker({
           data-testid="home-project-picker-trigger"
           aria-label={`Project: ${triggerLabel}`}
           className={cn(
-            "inline-flex h-7 min-w-0 max-w-[230px] items-center gap-1.5 rounded-md border px-2 font-sans text-[11.5px] font-medium transition-colors",
+            "ade-home-picker-trigger inline-flex h-7 min-w-0 max-w-[230px] items-center gap-1.5 rounded-md border px-2 font-sans text-[11.5px] font-medium transition-colors",
             selected == null
               ? "border-accent/35 bg-accent/10 text-fg hover:bg-accent/15"
               : open
@@ -380,11 +394,12 @@ export function HomeProjectPicker({
           align="start"
           sideOffset={8}
           collisionPadding={12}
-          className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "w-[330px] max-w-[calc(100vw-24px)] p-1 font-sans text-fg/85")}
+          className={cn(POPOVER_SURFACE_CLASS, MENU_SCROLL_CLASS, "ade-home-picker w-[344px] max-w-[calc(100vw-24px)] p-1.5 font-sans text-fg/85")}
           style={{ zIndex: Z_LAYERS.popover }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
-            onClosed?.();
+            if (!openingDialog.current) onClosed?.();
+            openingDialog.current = false;
           }}
         >
           {addingRepo ? (
@@ -406,12 +421,12 @@ export function HomeProjectPicker({
                     onChange={(event) => setFilter(event.target.value)}
                     placeholder="Filter projects…"
                     aria-label="Filter projects"
-                    className="h-7 w-full rounded-md border border-fg/[0.08] bg-fg/[0.04] pl-7 pr-2 text-[11.5px] text-fg outline-none placeholder:text-muted-fg/45 focus:border-accent/50"
+                    className="h-7 w-full rounded-md border border-fg/[0.08] bg-fg/[0.04] pl-7 pr-2 text-[11.5px] text-fg outline-none placeholder:text-fg/65 focus:border-accent/50"
                   />
                 </div>
               ) : null}
 
-              <div className="max-h-[260px] overflow-y-auto">
+              <div className="ade-home-picker-list overflow-y-auto">
                 {machineItems.length > 0 ? (
                   <div className="py-0.5">
                     <div className={MENU_LABEL_CLASS}>{machineGroupLabel}</div>
@@ -421,6 +436,7 @@ export function HomeProjectPicker({
                         <button
                           key={item.id}
                           type="button"
+                          aria-pressed={isSelected}
                           className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
                           onClick={() => {
                             onSelect(item);
@@ -457,6 +473,7 @@ export function HomeProjectPicker({
                         <button
                           key={item.id}
                           type="button"
+                          aria-pressed={isSelected}
                           className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
                           onClick={() => {
                             onSelect(item);
@@ -483,31 +500,54 @@ export function HomeProjectPicker({
               {totalProjects > 0 ? <div className="my-1 h-px bg-fg/[0.07]" /> : null}
 
               <div className="flex flex-col py-0.5">
-                {!webMode ? (
+                <div className="ade-home-picker-actions">
+                  {!webMode ? (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="home-project-picker-open-folder"
+                        className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
+                        onClick={() => void handleOpenLocalFolder()}
+                      >
+                        <FolderOpen size={16} weight="duotone" className="shrink-0 text-muted-fg" aria-hidden />
+                        <span className="min-w-0 flex-1 truncate text-left">Open local folder…</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={cn(MENU_ITEM_CLASS, "text-[12px]")}
+                        onClick={() => openProjectDialog("project-create")}
+                      >
+                        <FolderPlus size={16} weight="duotone" className="shrink-0 text-muted-fg" aria-hidden />
+                        <span className="truncate">New project…</span>
+                      </button>
+                    </>
+                  ) : null}
                   <button
                     type="button"
-                    data-testid="home-project-picker-open-folder"
+                    data-testid="home-project-picker-add-github"
                     className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
-                    onClick={() => void handleOpenLocalFolder()}
+                    onClick={() => setAddingRepo(true)}
                   >
-                    <FolderOpen size={14} className="shrink-0 text-muted-fg" aria-hidden />
-                    <span className="min-w-0 flex-1 truncate text-left">Open local folder…</span>
+                    <GithubLogo size={16} weight="fill" className="shrink-0 text-muted-fg" aria-hidden />
+                    <span className="min-w-0 flex-1 truncate text-left">Add GitHub repo…</span>
                   </button>
-                ) : null}
-                <button
-                  type="button"
-                  data-testid="home-project-picker-add-github"
-                  className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
-                  onClick={() => setAddingRepo(true)}
-                >
-                  <GithubLogo size={14} className="shrink-0 text-muted-fg" aria-hidden />
-                  <span className="min-w-0 flex-1 truncate text-left">Add GitHub repo…</span>
-                </button>
+                  {!webMode ? (
+                    <button
+                      type="button"
+                      className={cn(MENU_ITEM_CLASS, "text-[12px]")}
+                      onClick={() => openProjectDialog("project-clone")}
+                    >
+                      <GitBranch size={16} weight="bold" className="shrink-0 text-muted-fg" aria-hidden />
+                      <span className="truncate">Clone repo…</span>
+                    </button>
+                  ) : null}
+                </div>
                 {showChatWithoutProject ? (
                   <>
                     <div className="my-1 h-px bg-fg/[0.07]" />
                     <button
                       type="button"
+                      aria-pressed={selected?.kind === "personal"}
                       data-testid="home-project-picker-no-project"
                       className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
                       onClick={() => {

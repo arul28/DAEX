@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { AppWindow, ArrowCounterClockwise, CaretDown, Check, Drop, FloppyDisk, PencilSimple, Plus, Rows, SquaresFour, SquareSplitVertical, Trash, type Icon } from "@phosphor-icons/react";
 import { confirmDialog, promptDialog } from "../ui/dialog";
+import { AdeWordmark } from "../ui/AdeWordmark";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { Z_LAYERS } from "../ui/zLayers";
 import { useAppStore } from "../../state/appStore";
@@ -228,8 +229,8 @@ function LayoutsPopover({ anchorRef, onClose }: HomePopoverProps) {
 }
 
 const HOME_MODE_OPTIONS: ReadonlyArray<{ id: HomeMode; label: string; icon: Icon }> = [
-  { id: "chat", label: "Chat Focus", icon: Rows },
-  { id: "hybrid", label: "Prompt + Widgets", icon: SquareSplitVertical },
+  { id: "chat", label: "Focus", icon: Rows },
+  { id: "hybrid", label: "Hybrid", icon: SquareSplitVertical },
   { id: "dashboard", label: "Dashboard", icon: SquaresFour },
 ];
 
@@ -247,7 +248,7 @@ function HomeModeArt({ mode }: { mode: HomeMode }) {
     <div className="ade-home-mode-art" data-mode={mode} aria-hidden>
       {mode === "chat" ? (
         <>
-          <span className="ade-home-mode-art-mark" />
+          <AdeWordmark alt="" className="ade-home-mode-art-mark" draggable={false} />
           {prompt}
         </>
       ) : mode === "hybrid" ? (
@@ -289,9 +290,6 @@ function HomeModePopover({ anchorRef, onClose }: HomePopoverProps) {
             </button>
           );
         })}
-      </div>
-      <div className="ade-home-look-foot">
-        <span>Switch anytime from the Chat | Dashboard toggle.</span>
       </div>
     </HomePopover>
   );

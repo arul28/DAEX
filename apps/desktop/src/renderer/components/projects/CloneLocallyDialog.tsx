@@ -1,3 +1,4 @@
+import { CopySimple } from "@phosphor-icons/react";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { Dialog as AppDialog } from "../ui/dialog/Dialog";
 import { AddProjectForm } from "./AddProjectForm";
@@ -37,10 +38,14 @@ export function CloneLocallyDialog({
       title={target ? `Add a copy of ${target.displayName}` : "Add a copy"}
       description={
         target
-          ? `${target.displayName} is on ${target.machineName}. A copy on this computer lets you work on it here too.`
+          ? `The original stays on ${target.machineName}.`
           : undefined
       }
       size="lg"
+      bodyStyle={{ paddingBottom: 20 }}
+      panelClassName="ade-project-panel"
+      material="none"
+      icon={<CopySimple size={18} weight="duotone" />}
       tone="accent"
       stopClickPropagation
     >
