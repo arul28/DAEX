@@ -1279,8 +1279,9 @@ export function lazyPackedApp(
   const cleanup = async (): Promise<void> => {
     await Promise.allSettled([archive.packed, archive.zipped].filter((packing): packing is Promise<Packed> => packing !== undefined));
     for (const file of made.splice(0)) {
-      // Windows may still hold an upload's read stream open for a moment: retried, then logged.
-      await fs.promises.rm(file, { force: true, maxRetries: 3, retryDelay: 100 }).catch((error: unknown) => {
+      // Windows may still hold an upload's read stream open for a moment: retried (Node retries only with
+      // `recursive`, harmless on one file), then logged.
+      await fs.promises.rm(file, { force: true, recursive: true, maxRetries: 3, retryDelay: 100 }).catch((error: unknown) => {
         logger?.warn?.("cloud_phone.app_archive_cleanup_failed", { error: error instanceof Error ? error.message : String(error) });
       });
     }

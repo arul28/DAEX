@@ -283,11 +283,13 @@ function answerOf(body: Record<string, unknown> | null, isJobStatus = false): Cl
 
 /** The bundle id an install answer names, when it names one. */
 function bundleIdOf(text: string): string | null {
-  // A bundle's file name (`ExpoGo-2.32.10.app`) or a version (`v1.2.3`) is never its id, and "bundle"
-  // inside a word (`com.bundlekit`) never names one.
+  // A bundle's file name (`Demo.app`, `ExpoGo-2.32.10.app`) or a version (`v1.2.3`) is never its id, and
+  // "bundle" inside a word (`com.bundlekit`) never names one. An id may end in `.app` (`com.example.app`).
   const id = (candidate: string | undefined): string | null => {
     const found = candidate?.replace(/\.$/, "");
-    return found && !/\.app$/i.test(found) && found.split(".").every((part) => /[A-Za-z]/.test(part)) ? found : null;
+    const parts = found?.split(".") ?? [];
+    const fileName = /\.app$/i.test(found ?? "") && parts.length === 2;
+    return found && !fileName && parts.every((part) => /[A-Za-z]/.test(part)) ? found : null;
   };
   return id(/(?<![\w.-])bundle(?:[\s_-]*id)?\b\s*[:=]?\s*([A-Za-z][\w-]*(?:\.[\w-]+)+)/i.exec(text)?.[1])
     // NoMac's own wording elsewhere: "installed dev.example.App." (app_run), or the id in parentheses.
