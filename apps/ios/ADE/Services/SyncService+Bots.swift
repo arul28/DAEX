@@ -487,17 +487,25 @@ enum BotRegistry {
     return date.timeIntervalSince1970
   }
 
+  private static let isoFormatterLock = NSLock()
+  private static let isoFractionalFormatter: ISO8601DateFormatter = {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter
+  }()
+  private static let isoStandardFormatter = ISO8601DateFormatter()
+
   static func parseISODate(_ text: String) -> Date? {
-    let fractional = ISO8601DateFormatter()
-    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let date = fractional.date(from: text) { return date }
-    return ISO8601DateFormatter().date(from: text)
+    isoFormatterLock.lock()
+    defer { isoFormatterLock.unlock() }
+    if let date = isoFractionalFormatter.date(from: text) { return date }
+    return isoStandardFormatter.date(from: text)
   }
 
   static func nowISO() -> String {
-    let formatter = ISO8601DateFormatter()
-    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return formatter.string(from: Date())
+    isoFormatterLock.lock()
+    defer { isoFormatterLock.unlock() }
+    return isoFractionalFormatter.string(from: Date())
   }
 
   private static func readRecord(id: String, value: Any?) -> BotRecord? {

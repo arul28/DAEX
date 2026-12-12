@@ -54,10 +54,14 @@ struct GitHubIssueListScreen: View {
     }
     .listStyle(.plain)
     .scrollContentBackground(.hidden)
-    .background(ADEColor.pageBackground.ignoresSafeArea())
     .safeAreaInset(edge: .top, spacing: 0) { stateBar }
+    .frame(maxWidth: 800)
+    .frame(maxWidth: .infinity)
+    .adeAtmosphericBackground(.sheet)
     .searchable(text: $store.query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Filter issues")
-    .refreshable { await store.reload() }
+    .refreshable {
+      if store.repo == nil { await store.start() } else { await store.reload() }
+    }
     .navigationTitle(picking ? "Attach issue" : (store.repo?.label ?? "GitHub issues"))
     .navigationBarTitleDisplayMode(.inline)
     .toolbar { toolbar }
@@ -98,13 +102,13 @@ struct GitHubIssueListScreen: View {
     }
     .padding(.horizontal, 16)
     .padding(.vertical, 8)
-    .background(ADEColor.pageBackground)
+    .background(ADEColor.pageBackground.opacity(0.94))
   }
 
   @ViewBuilder
   private var content: some View {
     switch store.phase {
-    case .idle, .loading where store.issues.isEmpty:
+    case .idle, .loading:
       ForEach(0..<6, id: \.self) { _ in
         VStack(alignment: .leading, spacing: 6) {
           ADESkeletonView(height: 12)
@@ -119,7 +123,23 @@ struct GitHubIssueListScreen: View {
         detail: "This project's origin is not on GitHub, so it has no GitHub issues."
       )
     case let .failed(error):
-      message(title: "Couldn\u{2019}t load issues", detail: error)
+      // A failed repository lookup leaves no repo for reload() to use.
+      ADEEmptyStateView(
+        symbol: "exclamationmark.triangle.fill",
+        title: "Couldn’t load issues",
+        message: error,
+        tint: ADEColor.warning,
+        centered: true
+      ) {
+        Button("Retry", systemImage: "arrow.clockwise") {
+          Task { await store.start() }
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true))
+      }
+      .frame(maxWidth: 520)
+      .frame(maxWidth: .infinity)
+      .padding(.vertical, 24)
+      .adeFlatRow(separator: .hidden)
     default:
       let rows = store.visibleIssues
       if rows.isEmpty {
@@ -149,19 +169,21 @@ struct GitHubIssueListScreen: View {
   }
 
   private func message(title: String, detail: String) -> some View {
-    VStack(spacing: 6) {
-      Text(title)
-        .font(.subheadline.weight(.semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-      Text(detail)
-        .font(.caption)
-        .foregroundStyle(ADEColor.textMuted)
-        .multilineTextAlignment(.center)
+    ADEEmptyStateView(
+      symbol: store.query.isEmpty ? "tray" : "magnifyingglass",
+      title: title,
+      message: detail,
+      centered: true
+    ) {
+      if !store.query.isEmpty {
+        Button("Clear search") { store.query = "" }
+          .buttonStyle(ADEKitButtonStyle(tone: .accent))
+      }
     }
+    .frame(maxWidth: 520)
     .frame(maxWidth: .infinity)
-    .padding(.vertical, 40)
-    .listRowBackground(Color.clear)
-    .listRowSeparator(.hidden)
+    .padding(.vertical, 24)
+    .adeFlatRow(separator: .hidden)
   }
 }
 
@@ -276,9 +298,11 @@ struct GitHubIssueDetailScreen: View {
       }
       .padding(16)
       .padding(.bottom, 32)
+      .frame(maxWidth: 800)
+      .frame(maxWidth: .infinity)
     }
     .scrollContentBackground(.hidden)
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .adeAtmosphericBackground(.sheet)
     .navigationTitle("#\(issue.number)")
     .navigationBarTitleDisplayMode(.inline)
     .toolbar { toolbar }

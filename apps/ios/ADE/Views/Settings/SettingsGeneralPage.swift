@@ -40,6 +40,7 @@ struct SettingsGeneralPage: View {
   @State private var aiStatus: SettingsAiStatus?
   @State private var aiLoading = false
   @State private var weekTotals: [Int]?
+  @State private var weekLoading = true
   /// The page an attention row opened. Set only for the rows that lead to a
   /// page; an app update opens the store instead.
   @State private var attentionTarget: SettingsAttentionTarget?
@@ -162,19 +163,33 @@ struct SettingsGeneralPage: View {
 
   @ViewBuilder
   private var weekValue: some View {
-    HStack(spacing: 10) {
-      if let weekTotals, weekTotals.count >= 2 {
-        SettingsSparkline(values: weekTotals.map(Double.init), height: 20)
-          .frame(width: 56)
-          .accessibilityHidden(true)
+    if weekLoading && connected {
+      HStack {
+        ADESkeletonView(width: 76, height: 14)
       }
-      Text(weekTotals.map { adeUsageCompact($0.reduce(0, +)) } ?? "—")
-        .font(.adeMono(13))
+      .accessibilityElement(children: .ignore)
+      .accessibilityLabel("Loading usage…")
+    } else if let weekTotals {
+      let total = adeUsageCompact(weekTotals.reduce(0, +))
+      HStack(spacing: 10) {
+        if weekTotals.count >= 2 {
+          SettingsSparkline(values: weekTotals.map(Double.init), height: 20)
+            .frame(width: 56)
+            .accessibilityHidden(true)
+        }
+        Text(total)
+          .font(.adeMono(13))
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(1)
+      }
+      .accessibilityElement(children: .ignore)
+      .accessibilityLabel("\(total) tokens")
+    } else {
+      Text("Unavailable")
+        .font(.footnote)
         .foregroundStyle(ADEColor.textSecondary)
-        .lineLimit(1)
+        .accessibilityLabel("No usage yet")
     }
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel(weekTotals.map { "\(adeUsageCompact($0.reduce(0, +))) tokens" } ?? "No usage yet")
   }
 
   // MARK: Machines
@@ -312,10 +327,11 @@ struct SettingsGeneralPage: View {
     // Another machine's numbers never stay up while this one's load.
     aiStatus = nil
     weekTotals = nil
+    weekLoading = connected && syncService.supportsRemoteAction("usage.getAdeStats")
     aiLoading = false
     guard connected else { return }
     // Tokens first: they answer at once, the provider check can take 30 s.
-    if syncService.supportsRemoteAction("usage.getAdeStats") {
+    if weekLoading {
       do {
         let week = try await syncService.fetchAdeUsageStats(preset: "7d")
         guard !Task.isCancelled else { return }
@@ -324,6 +340,7 @@ struct SettingsGeneralPage: View {
         guard !Task.isCancelled else { return }
         settingsGeneralLog.warning("This week's usage read failed: \(error.localizedDescription, privacy: .public)")
       }
+      weekLoading = false
     }
     if syncService.supportsRemoteAction("ai.getStatus") {
       aiLoading = true
@@ -580,7 +597,7 @@ struct SettingsAttentionStrip: View {
 // MARK: - ADE
 
 /// "ADE": the build on this phone over the desktop's hero wash, with its one
-/// action, then every machine's ADE version, then Advanced.
+/// action, pending machine updates, version details and Advanced.
 struct SettingsAdeHeroCard: View {
   let machines: [SettingsMachine]
   let compatibility: SyncHostCompatibilityMode
@@ -600,22 +617,7 @@ struct SettingsAdeHeroCard: View {
     VStack(alignment: .leading, spacing: 0) {
       hero
       if !machines.isEmpty {
-        VStack(alignment: .leading, spacing: 0) {
-          HStack(spacing: 8) {
-            ADEEyebrow("Every machine")
-            Spacer(minLength: 8)
-            SettingsMachineUpdateAllButton(machines: machines, origin: Self.updateOrigin)
-          }
-          .padding(.horizontal, ADEKit.inset)
-          .padding(.top, 14)
-          .padding(.bottom, 6)
-          ForEach(Array(machines.enumerated()), id: \.element.id) { index, machine in
-            if index > 0 {
-              Rectangle().fill(ADEKit.rule).frame(height: 0.75).padding(.leading, ADEKit.inset)
-            }
-            machineRow(machine)
-          }
-        }
+        machineVersions
         Rectangle().fill(ADEKit.rule).frame(height: 0.75)
       }
       if compatibility == .limited, let name = machines.first(where: \.isPrimary)?.title {
@@ -668,6 +670,49 @@ struct SettingsAdeHeroCard: View {
       .buttonStyle(ADEKitRowButtonStyle())
     }
     .adeKitCard(padding: nil)
+  }
+
+  @ViewBuilder
+  private var machineVersions: some View {
+    // Keep in-flight, remote and manual updates visible. An offline machine's
+    // version may be unknown, so don't claim that every other one is current.
+    let groups = Dictionary(grouping: machines) { machine in
+      machineUpdates.isBusy(machine) || machineUpdates.target(for: machine) != nil || status(machine)?.tone == .warn
+    }
+    if let updates = groups[true] {
+      HStack(spacing: 8) {
+        ADEEyebrow("Machine updates")
+        Spacer(minLength: 8)
+        SettingsMachineUpdateAllButton(machines: updates, origin: Self.updateOrigin)
+      }
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.top, 14)
+      .padding(.bottom, 6)
+      versionRows(updates)
+        .padding(.horizontal, ADEKit.inset)
+    }
+    if let others = groups[false] {
+      if groups[true] != nil { ADESettingsHairline() }
+      DisclosureGroup {
+        versionRows(others)
+      } label: {
+        Text(groups[true] == nil ? "Machine versions (\(others.count))" : "Other machines (\(others.count))")
+          .font(.subheadline)
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(minHeight: 46)
+      }
+      .tint(ADEColor.textMuted)
+      .padding(.horizontal, ADEKit.inset)
+    }
+  }
+
+  private func versionRows(_ rows: [SettingsMachine]) -> some View {
+    VStack(spacing: 0) {
+      ForEach(Array(rows.enumerated()), id: \.element.id) { index, machine in
+        if index > 0 { ADESettingsHairline() }
+        machineRow(machine)
+      }
+    }
   }
 
   private var hero: some View {
@@ -747,7 +792,6 @@ struct SettingsAdeHeroCard: View {
         ADESettingsStatus(text: status.text, tone: status.tone)
       }
     }
-    .padding(.horizontal, ADEKit.inset)
     .padding(.vertical, 6)
     .frame(minHeight: 46)
     .accessibilityElement(children: .contain)
@@ -756,6 +800,7 @@ struct SettingsAdeHeroCard: View {
   static let updateOrigin = "settings.general"
 
   private func status(_ machine: SettingsMachine) -> (text: String, tone: ADEKitTone)? {
+    if machine.updating != nil { return ("Updating", .warn) }
     if machine.isPrimary, compatibility == .limited { return ("Update", .warn) }
     if case .connected(.needsUpdate, _) = machine.link { return ("Update", .warn) }
     // Behind, but too old to take an update from here: say so instead of "Live".

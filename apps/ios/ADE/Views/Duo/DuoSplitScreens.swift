@@ -12,7 +12,7 @@ final class DuoSplitModel {
   /// The list is folded away and the detail's sidebar toggle brings it back
   /// as an overlay.
   var listCollapsible = false
-  /// The folded list is showing beside the detail.
+  /// The user has brought back the collapsed list.
   var listShown = false
   /// The detail asked for every column the screen has.
   var detailWantsFullWidth = false
@@ -37,6 +37,7 @@ extension EnvironmentValues {
 struct DuoSplitListToggle: ToolbarContent {
   let split: DuoSplitModel?
   @Environment(\.duoLayout) private var duo
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some ToolbarContent {
     if let split, split.listCollapsible {
@@ -47,7 +48,9 @@ struct DuoSplitListToggle: ToolbarContent {
           duo.isWide ? (split.listShown ? "Hide list" : "Show list") : "Back",
           systemImage: duo.isWide ? "sidebar.left" : "chevron.backward"
         ) {
-          withAnimation(.spring(response: 0.35, dampingFraction: 0.86)) { split.toggleList() }
+          withAnimation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86)) {
+            split.toggleList()
+          }
         }
       }
     }
@@ -61,12 +64,9 @@ struct DuoSplitListToggle: ToolbarContent {
 /// Book-folded, the column edge sits on the fold so each page keeps its own
 /// pane, and the hinge is the only divider.
 ///
-/// `adaptive` screens (PRs, Lanes) also follow the Duo's families: held
-/// portrait the list folds behind the detail's sidebar toggle and comes back
-/// beside it; a detail that needs both pages (`detailTakesBothPages`
-/// book-folded, or a detail that asks through `DuoSplitModel`) folds it the
-/// same way. The detail column keeps its identity through all of it, so its
-/// state (the open tab, the scroll) survives a fold.
+/// On adaptive screens (PRs, Lanes) the sidebar slides over the full-width
+/// detail in portrait. Wide details can also request both pages. The detail
+/// keeps its identity so the open tab and scroll position survive a fold.
 struct DuoSplitScaffold<ListColumn: View, DetailColumn: View>: View {
   /// The sidebar's width when the screen is not book-folded.
   var preferredListWidth: CGFloat = 320
@@ -116,34 +116,47 @@ struct DuoSplitScaffold<ListColumn: View, DetailColumn: View>: View {
         collapsible: collapsible,
         hidesShellSidebar: adaptive && wantsWholeDisplay && family == .wide
       )
-      let foldedListWidth: CGFloat = {
-        switch family {
-        case .tall: return min(preferredListWidth, size.width * 0.45)
-        case .compact: return size.width
-        case .wide: return metrics.listWidth
-        }
-      }()
+      let overlayShown = family == .tall && model.listShown
 
-      HStack(spacing: 0) {
-        // A folded list comes back beside the detail, pushing it over, the
-        // way an iPad sidebar does held portrait. The detail stays in the
-        // same slot either way, so it keeps its state.
-        if !collapsible || model.listShown {
-          let width = collapsible ? foldedListWidth : metrics.listWidth
+      ZStack(alignment: .leading) {
+        // Keep the detail in the same slot across folds, rotation and taps.
+        HStack(spacing: 0) {
+          if family != .tall && (!collapsible || model.listShown) {
+            let width = family == .compact ? size.width : metrics.listWidth
+            list(width)
+              .frame(width: width)
+              .frame(maxHeight: .infinity, alignment: .top)
+              .transition(.move(edge: .leading))
+            DuoSeam(axis: .vertical, foldRect: metrics.showsDividerRule ? nil : fold.frame)
+              .ignoresSafeArea(.container, edges: .bottom)
+          }
+          detail()
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .allowsHitTesting(!overlayShown)
+        .accessibilityHidden(overlayShown)
+
+        if overlayShown {
+          Button(action: hideList) {
+            Color.black.opacity(0.18).ignoresSafeArea()
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("Hide list")
+          .transition(.opacity)
+          .zIndex(1)
+
+          let width = min(preferredListWidth, size.width * 0.6)
           list(width)
             .frame(width: width)
             .frame(maxHeight: .infinity, alignment: .top)
-            .transition(.move(edge: .leading))
-          DuoSeam(
-            axis: .vertical,
-            foldRect: metrics.showsDividerRule ? nil : CGRect(x: 0, y: 0, width: metrics.gutterWidth, height: size.height)
-          )
-          // The columns scroll to the screen's bottom edge; the rule between
-          // them runs there too instead of stopping at the home-indicator inset.
-          .ignoresSafeArea(.container, edges: .bottom)
+            .background(ADEColor.pageBackground.ignoresSafeArea())
+            .overlay(alignment: .trailing) {
+              Rectangle().fill(ADEKit.edge).frame(width: 1).ignoresSafeArea()
+            }
+            .accessibilityAction(.escape, hideList)
+            .transition(reduceMotion ? .opacity : .move(edge: .leading))
+            .zIndex(2)
         }
-        detail()
-          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       .background(ADEColor.pageBackground)
@@ -155,7 +168,7 @@ struct DuoSplitScaffold<ListColumn: View, DetailColumn: View>: View {
           model.family = next.family
           if model.listCollapsible != next.collapsible {
             model.listCollapsible = next.collapsible
-            // Held portrait with nothing open, the list is the screen.
+            // Offer the list immediately when there's no selection.
             model.listShown = next.collapsible && next.family != .wide && selection == nil
           }
           if adaptive {
@@ -184,7 +197,7 @@ struct DuoSplitScaffold<ListColumn: View, DetailColumn: View>: View {
 }
 
 /// How wide each column is for one fold. A book fold hands the left page to
-/// the sidebar and starts the detail at the hinge; every other posture keeps a
+/// the sidebar and starts the detail past the hinge. Other postures keep a
 /// normal sidebar width.
 struct DuoSplitMetrics: Equatable {
   var listWidth: CGFloat
@@ -202,27 +215,17 @@ struct DuoSplitMetrics: Equatable {
     minimumDetailWidth: CGFloat = 360
   ) {
     let available = max(0, size.width)
-    var width = preferredListWidth
-    var gutter: CGFloat = 1
-    var showsRule = true
-    var detailFloor = minimumDetailWidth
     if case .sideBySide(let rect) = fold, rect.minX > 0 {
-      width = rect.minX
-      gutter = min(max(rect.width, 1), 48)
-      showsRule = false
-      // Book-folded the hinge decides: the list is the whole left page and
-      // the detail the right one, even when that page is narrower than the
-      // detail would like (a detail across the hinge is worse).
-      detailFloor = min(minimumDetailWidth, 240)
+      // The hardware owns the entire gutter, even on a narrow page.
+      listWidth = min(rect.minX, available)
+      gutterWidth = rect.width
+      showsDividerRule = false
+      return
     }
-    // A folded page is the sidebar, but never squeeze the detail below
-    // something readable and never let the sidebar take the whole screen.
-    let ceiling = max(200, available - detailFloor - gutter)
-    let floor: CGFloat = 220
-    width = min(max(width, floor), ceiling)
-    self.listWidth = min(max(width, 0), available)
-    self.gutterWidth = min(gutter, available)
-    self.showsDividerRule = showsRule
+    let ceiling = max(200, available - minimumDetailWidth - 1)
+    listWidth = min(max(preferredListWidth, 220), ceiling, available)
+    gutterWidth = min(1, available)
+    showsDividerRule = true
   }
 }
 
@@ -236,17 +239,16 @@ struct DuoSplitPlaceholder: View {
   /// Activity and Settings with the tabs; a screen whose list column's ⋯
   /// carries them leaves them off the rail.
   var includesUtilities = true
+  @Environment(\.duoSplit) private var split
 
   var body: some View {
     NavigationStack {
-      ContentUnavailableView {
-        Label(title, systemImage: symbol)
-      } description: {
-        Text(message)
-      }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .background(ADEColor.pageBackground)
-      .toolbar { DuoAppTabsToolbar(includesUtilities: includesUtilities) }
+      DuoHomeWidgetEmptyState(symbol: symbol, title: title, message: message, tint: ADEColor.accent)
+        .background(ADEColor.pageBackground.ignoresSafeArea())
+        .toolbar {
+          DuoSplitListToggle(split: split)
+          DuoAppTabsToolbar(includesUtilities: includesUtilities)
+        }
     }
   }
 }

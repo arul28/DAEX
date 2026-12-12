@@ -19,10 +19,9 @@ import UIKit
 ///
 /// Compact: the sheets the phone has always used. Inner display: Settings is a
 /// full-screen two-column window held landscape (a sheet held upright, where a
-/// split view would overlay its list); Activity is a 360pt
-/// trailing column held landscape and a sheet held upright, where a 360pt
-/// column would leave the app too narrow to use; Linear is a full-screen
-/// window in both holds.
+/// split view would overlay its list). Activity occupies the trailing page
+/// of a book, a 360pt column on a flat landscape display or a sheet held
+/// upright. Linear is a full-screen window in both holds.
 struct DuoWindowPresentations: ViewModifier {
   let syncService: SyncService
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -53,6 +52,11 @@ struct DuoWindowPresentations: ViewModifier {
   }
 
   func body(content: Content) -> some View {
+    let showsInspector = activityColumn && syncService.attentionDrawerPresented
+    let book: CGRect? = {
+      if showsInspector, case .sideBySide(let rect) = duo.fold { return rect }
+      return nil
+    }()
     // Activity's trailing column is a sibling of the app, not an overlay: the
     // app gives up the width, so its own edge bar steps aside and the column
     // (along the curved edge now) carries Done and its menu there.
@@ -61,25 +65,26 @@ struct DuoWindowPresentations: ViewModifier {
         // The column takes the curved edge, so the app beside it lays its
         // controls out in top bars instead of an edge bar it no longer reaches.
         .transformEnvironment(\.duoLayout) { layout in
-          layout.edgeBarYielded = activityColumn && syncService.attentionDrawerPresented
+          layout.edgeBarYielded = showsInspector
         }
-      if activityColumn && syncService.attentionDrawerPresented {
-        DuoSeam(axis: .vertical)
-          .ignoresSafeArea()
-        ActivityDrawerSheet(onCloseInspector: {
-          withAnimation(motion) { syncService.attentionDrawerPresented = false }
-        })
-        .environmentObject(syncService)
-        .environmentObject(syncService.attentionDrawer)
-        .frame(width: 360)
-        .transition(.move(edge: .trailing))
+        .frame(width: book?.minX)
+      if showsInspector {
+        DuoSeam(axis: .vertical, foldRect: book)
+          .ignoresSafeArea(.container, edges: .vertical)
+        ActivityDrawerSheet(onCloseInspector: { syncService.attentionDrawerPresented = false })
+          .environmentObject(syncService)
+          .environmentObject(syncService.attentionDrawer)
+          .frame(minWidth: 0, maxWidth: .infinity)
+          .frame(width: book == nil ? 360 : nil)
+          .transition(.move(edge: .trailing))
       }
     }
-    .animation(motion, value: activityColumn && syncService.attentionDrawerPresented)
+    // Only slide on a continuous display. A book changes pages in place.
+    .animation(activityColumn && duo.fold == .none ? motion : nil, value: syncService.attentionDrawerPresented)
     .onGeometryChange(for: Bool.self) { proxy in
       proxy.isLandscapeIgnoringKeyboard
     } action: { landscape in
-      isLandscape = landscape
+      adeWithoutAnimation { isLandscape = landscape }
     }
     .sheet(isPresented: shown(syncService.bindings.settingsPresented, when: !settingsWindow)) {
       settings
@@ -236,13 +241,14 @@ struct DuoSettingsSplit<Sidebar: View, Landing: View, Page: View>: View {
 
   var body: some View {
     DuoLocalFoldReader { fold, size, landscape in
-      if landscape {
+      if landscape && !fold.isStacked {
         // Two stacks side by side, not a `NavigationSplitView`: the split
         // owns its page column's pushes and keeps one on top across a new
         // stack, so a picked row could not replace a pushed page.
         HStack(spacing: 0) {
           NavigationStack {
             sidebar()
+              .duoLeadingColumnContent()
               // A small title, as a split view's list column has.
               .navigationBarTitleDisplayMode(.inline)
               .environment(\.duoSettingsSelection, selectionBinding)
@@ -255,7 +261,8 @@ struct DuoSettingsSplit<Sidebar: View, Landing: View, Page: View>: View {
           // its rows hand their pages over rather than push.
           .environment(\.settingsClose, nil)
           .frame(width: sidebarWidth(fold: fold, size: size))
-          Rectangle().fill(ADEKit.rule).frame(width: 0.75).ignoresSafeArea()
+          DuoSeam(axis: .vertical, foldRect: fold.frame)
+            .ignoresSafeArea(.container, edges: .vertical)
           // Every page in this column, and every page it pushes, carries
           // Close (`settingsPageClose`). A pick gives the stack a new
           // identity, so a page the last row pushed goes with it, even when
@@ -296,8 +303,8 @@ struct DuoSettingsSplit<Sidebar: View, Landing: View, Page: View>: View {
   }
 
   private func sidebarWidth(fold: DuoFold, size: CGSize) -> CGFloat {
-    if case .sideBySide(let rect) = fold, rect.minX > 240 {
-      return rect.minX
+    if case .sideBySide(let rect) = fold {
+      return max(0, min(rect.minX, size.width))
     }
     return min(340, size.width * 0.38)
   }
@@ -371,9 +378,9 @@ private struct SettingsPageCloseItem: ViewModifier {
 
 /// Linear on the inner display: desktop's three panes. Held landscape, the
 /// views rail and the issue list share the leading column and the selected
-/// issue fills the detail column (one page each when book-folded). Held
-/// upright, the issues are the top half and the issue the bottom half: under
-/// ~700pt a split view overlays its list rather than sitting beside it.
+/// issue fills the detail column (one page each when book-folded). A roomy
+/// portrait iPad keeps that layout. A narrow upright window or a laptop
+/// fold puts the issues above the detail.
 ///
 /// The selected issue is the first `.issue` route of the pane's own path, so
 /// deep links and the launch flow keep working unchanged: a launch pushes onto
@@ -389,10 +396,22 @@ struct DuoLinearWindow<IssueList: View, Destination: View>: View {
 
   var body: some View {
     DuoLocalFoldReader { fold, size, landscape in
-      if landscape {
+      let flatLeadingWidth = min(420, size.width * 0.44)
+      if case .sideBySide(let rect) = fold {
+        // The rail stays with the issue list. The detail stack begins at
+        // the far edge of the reserved region, even as its width changes.
+        HStack(spacing: 0) {
+          issuesColumn
+            .frame(width: max(0, min(rect.minX, size.width)))
+          DuoSeam(axis: .vertical, foldRect: rect)
+            .ignoresSafeArea(.container, edges: .vertical)
+          detailColumn
+            .frame(maxWidth: .infinity)
+        }
+      } else if !fold.isStacked && (landscape || flatLeadingWidth >= 360) {
         NavigationSplitView(columnVisibility: .constant(.all)) {
           issuesColumn
-            .navigationSplitViewColumnWidth(leadingWidth(fold: fold, size: size))
+            .navigationSplitViewColumnWidth(flatLeadingWidth)
             .toolbar(removing: .sidebarToggle)
         } detail: {
           detailColumn
@@ -468,13 +487,6 @@ struct DuoLinearWindow<IssueList: View, Destination: View>: View {
         path = (selectedIssue.map { [.issue($0)] } ?? []) + rest
       }
     )
-  }
-
-  private func leadingWidth(fold: DuoFold, size: CGSize) -> CGFloat {
-    if case .sideBySide(let rect) = fold, rect.minX > 240 {
-      return rect.minX
-    }
-    return min(420, size.width * 0.44)
   }
 }
 

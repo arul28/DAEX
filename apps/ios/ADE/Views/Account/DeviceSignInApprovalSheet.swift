@@ -156,21 +156,53 @@ struct DeviceSignInApprovalSheet: View {
 
   @EnvironmentObject private var accountService: AccountService
   @Environment(\.openURL) private var openURL
+  @Environment(\.colorScheme) private var scheme
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
   @StateObject private var model = DeviceSignInApprovalModel()
 
   var body: some View {
-    VStack(spacing: 20) {
-      header
-      content
+    ScrollView {
+      VStack(spacing: 22) {
+        VStack(spacing: 14) {
+          Image("BrandGlyphHero")
+            .renderingMode(.template)
+            .resizable()
+            .interpolation(.high)
+            .scaledToFit()
+            .frame(height: 40)
+            .foregroundStyle(scheme == .dark ? Color.white : ADEColor.textPrimary)
+            .accessibilityLabel(Brand.name)
+          if model.phase == .loading {
+            ADELoadingStateView(title: title, subtitle: detail)
+          } else {
+            header
+          }
+        }
+        switch model.phase {
+        case .ready(let name), .approving(let name):
+          computerCard(name)
+        default:
+          EmptyView()
+        }
+        VStack(spacing: 12) { actions }
+      }
+      .frame(maxWidth: 400)
+      .padding(.horizontal, 24)
+      .padding(.vertical, 36)
+      .frame(maxWidth: .infinity)
     }
-    .padding(.horizontal, 20)
-    .padding(.top, 22)
-    .padding(.bottom, 24)
-    // Fill the sheet, so the page color covers it in every state. The short
-    // states (signed in, a problem) are otherwise a band in a grey sheet.
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    .background(ADEColor.pageBackground)
-    .presentationDetents([.medium])
+    .defaultScrollAnchor(.center, for: .alignment)
+    .scrollBounceBehavior(.basedOnSize)
+    .background {
+      ADELandingMist()
+        .opacity(scheme == .dark ? 0.12 : 0.48)
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+    .adeAtmosphericBackground(.sheet)
+    .presentationDetents([.height(560), .large])
     .presentationDragIndicator(.visible)
     // While the approval is in flight the sheet stays: closing it then would
     // leave a sign-in open with nothing on screen that explains it.
@@ -193,31 +225,28 @@ struct DeviceSignInApprovalSheet: View {
   }
 
   private var header: some View {
-    VStack(spacing: 6) {
-      Image(systemName: headerSymbol)
-        .font(.system(size: 26, weight: .regular))
-        .foregroundStyle(ADEColor.textSecondary)
-        .padding(.bottom, 4)
-
-      Text(title)
-        .font(.system(.title3, design: .rounded).weight(.semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-        .multilineTextAlignment(.center)
-
+    VStack(spacing: 8) {
+      HStack(spacing: 8) {
+        if case .approved = model.phase {
+          Image(systemName: "checkmark.circle.fill")
+            .foregroundStyle(ADEColor.successText)
+            .accessibilityHidden(true)
+        } else if case .problem = model.phase {
+          Image(systemName: "exclamationmark.triangle")
+            .foregroundStyle(ADEColor.warningText)
+            .accessibilityHidden(true)
+        }
+        Text(title)
+          .foregroundStyle(ADEColor.textPrimary)
+          .accessibilityAddTraits(.isHeader)
+      }
+      .font(.title2.bold())
       Text(detail)
-        .font(.system(.footnote, design: .rounded))
+        .font(.subheadline)
         .foregroundStyle(ADEColor.textSecondary)
-        .multilineTextAlignment(.center)
-        .fixedSize(horizontal: false, vertical: true)
     }
-  }
-
-  private var headerSymbol: String {
-    switch model.phase {
-    case .approved: return "checkmark.circle"
-    case .problem: return "exclamationmark.triangle"
-    case .loading, .ready, .approving: return "desktopcomputer"
-    }
+    .multilineTextAlignment(.center)
+    .fixedSize(horizontal: false, vertical: true)
   }
 
   private var title: String {
@@ -235,7 +264,7 @@ struct DeviceSignInApprovalSheet: View {
     case .loading:
       return "Code \(request.userCode)"
     case .ready, .approving:
-      return "Approve only if this code is on the screen of a computer you are signing in. That computer gets full access to your \(Brand.name) account."
+      return "Approve only if you started this sign-in and the code matches the one on your computer. That computer gets full access to your \(Brand.name) account."
     case .approved(let machineName):
       return "\(machineName ?? "That computer") signs in to your \(Brand.name) account in a few seconds."
     case .problem(let problem):
@@ -261,20 +290,19 @@ struct DeviceSignInApprovalSheet: View {
   }
 
   @ViewBuilder
-  private var content: some View {
+  private var actions: some View {
     switch model.phase {
     case .loading:
-      ProgressView()
-        .controlSize(.regular)
-        .padding(.vertical, 8)
       closeButton("Cancel")
-    case .ready(let machineName):
-      computerCard(machineName)
-      approveButton(busy: false)
-      closeButton("Cancel")
-    case .approving(let machineName):
-      computerCard(machineName)
-      approveButton(busy: true)
+    case .ready, .approving:
+      approveButton(busy: isApproving)
+      Button(role: .cancel, action: onDismiss) {
+        Text("Deny")
+          .foregroundStyle(scheme == .dark ? ADEColor.dangerText.mix(with: .white, by: 0.22) : ADEColor.dangerText)
+      }
+      .buttonStyle(ADEKitButtonStyle(wide: true))
+      .disabled(isApproving)
+      .accessibilityHint("Closes this request without approving the sign-in.")
     case .approved:
       closeButton("Done", prominent: true)
     case .problem(let problem):
@@ -282,7 +310,7 @@ struct DeviceSignInApprovalSheet: View {
         Button("Try again") {
           Task { await model.load(request, account: accountService) }
         }
-        .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+        .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
       }
       if problem == .signedOut || problem == .unavailable,
          let browserPage = model.browserPageURL(for: request) {
@@ -290,32 +318,46 @@ struct DeviceSignInApprovalSheet: View {
           openURL(browserPage)
           onDismiss()
         }
-        .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+        .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
       }
       closeButton("Close")
     }
   }
 
   private func computerCard(_ machineName: String?) -> some View {
-    HStack(alignment: .top, spacing: 12) {
-      Image(systemName: "desktopcomputer")
-        .font(.system(size: 16, weight: .regular))
-        .foregroundStyle(ADEColor.textSecondary)
-        .frame(width: 34, height: 34)
-        .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-      VStack(alignment: .leading, spacing: 4) {
-        Text(machineName ?? "A computer")
-          .font(.system(.subheadline, design: .rounded).weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(2)
-        Text("Code \(request.userCode)")
-          .font(.system(.footnote, design: .monospaced))
-          .foregroundStyle(ADEColor.textSecondary)
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 12) {
+        ADESettingsIconTile(symbol: "desktopcomputer", tint: .slate, size: 36)
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Computer")
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+          Text(machineName ?? "A computer")
+            .font(.headline)
+            .lineLimit(2)
+            .truncationMode(.middle)
+        }
       }
-      Spacer(minLength: 0)
+      .accessibilityElement(children: .combine)
+      Divider().padding(.leading, 48)
+      HStack(spacing: 12) {
+        ADESettingsIconTile(symbol: "number", tint: .accent, size: 36)
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Code")
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+          Text(request.userCode)
+            .font(.system(.title2, design: .monospaced).weight(.semibold))
+            .tracking(1.5)
+            .lineLimit(1)
+            .minimumScaleFactor(0.6)
+        }
+      }
+      .accessibilityElement(children: .combine)
+      .accessibilityLabel("Code \(request.userCode)")
     }
-    .adeKitCard(padding: 12)
+    .foregroundStyle(ADEColor.textPrimary)
+    .adeKitCard()
   }
 
   private func approveButton(busy: Bool) -> some View {
@@ -323,16 +365,16 @@ struct DeviceSignInApprovalSheet: View {
       Task { await model.approve(request, account: accountService) }
     } label: {
       HStack(spacing: 8) {
-        if busy {
+        if busy && !reduceMotion && scenePhase == .active {
           ProgressView()
             .progressViewStyle(.circular)
             .controlSize(.small)
             .tint(.white)
         }
-        Text("Approve")
+        Text(busy ? "Approving…" : "Approve")
       }
     }
-    .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+    .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
     .disabled(busy)
   }
 
@@ -340,6 +382,6 @@ struct DeviceSignInApprovalSheet: View {
     Button(action: onDismiss) {
       Text(title)
     }
-    .buttonStyle(ADEKitButtonStyle(prominent: prominent, wide: true))
+    .buttonStyle(ADEKitButtonStyle(prominent: prominent, wide: true, brand: ADEColor.accentDeep))
   }
 }

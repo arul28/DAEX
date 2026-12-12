@@ -269,7 +269,7 @@ struct WorkToolsHeaderButton: View {
   let onOpen: () -> Void
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var glow = false
+  @Environment(\.scenePhase) private var scenePhase
 
   private var isTucked: Bool { livePillStore.isTuckedInHeader }
   private var isLive: Bool { livePillStore.snapshot.hasVisualStream }
@@ -314,17 +314,13 @@ struct WorkToolsHeaderButton: View {
           )
           if hasAnyActive {
             ZStack {
-              if isTucked && !reduceMotion {
+              if isTucked && !reduceMotion && scenePhase == .active {
                 Circle()
                   .fill(dotColor.opacity(0.45))
                   .frame(width: 14, height: 14)
-                  .scaleEffect(glow ? 1.3 : 0.8)
-                  .opacity(glow ? 0.15 : 0.75)
-                  .onAppear {
-                    withAnimation(.easeInOut(duration: 1.3).repeatForever(autoreverses: true)) {
-                      glow = true
-                    }
-                  }
+                  .phaseAnimator([false, true]) { mark, glowing in
+                    mark.scaleEffect(glowing ? 1.3 : 0.8).opacity(glowing ? 0.15 : 0.75)
+                  } animation: { _ in .easeInOut(duration: 1.3) }
               }
               Circle()
                 .fill(dotColor)
@@ -719,12 +715,11 @@ struct WorkChatMessageBubble: View, Equatable {
       || model.hasPrefix("openai/gpt-")
   }
 
-  /// Flat stand-in for the desktop bubble gradient: each branch below is that
-  /// gradient's midpoint stop, which is the colour a small mobile bubble reads
-  /// as anyway. Kept in step with `CHAT_USER_BUBBLE_GRADIENT_*` in
-  /// `apps/desktop/src/renderer/components/chat/chatSurfaceTheme.ts`.
   @Environment(\.colorScheme) private var colorScheme
 
+  /// Preserve the provider hue (including personal accents in scout chats),
+  /// kept in step with `CHAT_USER_BUBBLE_GRADIENT_*` in
+  /// `apps/desktop/src/renderer/components/chat/chatSurfaceTheme.ts`.
   private var userBubbleFill: Color {
     let base: Color
     if let accentHexOverride, let hex = ctoNormalizedHex(accentHexOverride) {
@@ -748,17 +743,19 @@ struct WorkChatMessageBubble: View, Equatable {
     return colorScheme == .light ? workEnsureWhiteTextContrast(base) : base
   }
 
-  private var userBubbleBorder: Color {
-    if let accentHexOverride, let hex = ctoNormalizedHex(accentHexOverride) {
-      return workMixColors(ctoColor(hex: hex), Color.white, 0.14).opacity(0.45)
-    }
-    // accent at ~26% over a faint white edge — matches the desktop bubble's
-    // `--chat-user-border-accent-mix`.
-    return workMixColors(accent, Color.white, 0.14).opacity(0.45)
+  // The horizontal shade stays continuous through joined transcript cells.
+  // Keep the brightest end dark enough for white text on pale provider fills.
+  private var bubbleGradient: LinearGradient {
+    let fill = userBubbleFill
+    let brightness = ADEColor.chatAccentLuminance(fill)
+    let shade = max(0, 1 - 0.39 / max(brightness, 0.01))
+    return LinearGradient(
+      colors: [fill.mix(with: .black, by: shade), fill.mix(with: .black, by: shade + 0.10)],
+      startPoint: .leading, endPoint: .trailing
+    )
   }
 
   private var workViolet: Color { Color(red: 0x7c / 255.0, green: 0x3a / 255.0, blue: 0xed / 255.0) }
-  private var workDeepViolet: Color { Color(red: 0x4c / 255.0, green: 0x1d / 255.0, blue: 0x95 / 255.0) }
 
   @Environment(\.workReplyJump) private var replyJump
 
@@ -918,20 +915,19 @@ struct WorkChatMessageBubble: View, Equatable {
             }
           }
           .padding(.horizontal, 16)
-          .padding(.top, segment?.isFirst == false ? 0 : 8)
-          .padding(.bottom, isLastPiece ? 8 : 0)
+          .padding(.top, segment?.isFirst == false ? 0 : 10)
+          .padding(.bottom, isLastPiece ? 10 : 0)
           // Every piece spans the full bubble width, so a short last
           // paragraph does not leave a ragged edge.
           .frame(maxWidth: segment == nil ? nil : .infinity, alignment: .leading)
           .background(alignment: .top) {
             // Through the row margins at a join (see `WorkUserBubbleShape`).
-            shape.fill(userBubbleFill)
+            shape.fill(bubbleGradient)
               .padding(.top, -shape.extensionAbove)
               .padding(.bottom, -shape.extensionBelow)
           }
           .overlay {
-            WorkUserBubbleOutline(segment: segment)
-              .stroke(userBubbleBorder, lineWidth: 0.8)
+            WorkUserBubbleRim(segment: segment)
               .padding(.top, -shape.extensionAbove)
               .padding(.bottom, -shape.extensionBelow)
           }
@@ -1283,6 +1279,27 @@ struct WorkUserBubbleShape: Shape {
       // A split piece uses circular corners, the same arcs its outline draws.
       style: segment == nil ? .continuous : .circular
     ).path(in: rect)
+  }
+}
+
+/// Read appearance below the equatable message. Only the two outer ends
+/// catch the light, leaving each internal join the same colour on both sides.
+private struct WorkUserBubbleRim: View {
+  @Environment(\.colorScheme) private var scheme
+  let segment: WorkUserBubbleSegment?
+
+  var body: some View {
+    let edge = Color.white.opacity(scheme == .dark ? 0.14 : 0.08)
+    let top = Color.white.opacity(scheme == .dark ? 0.42 : 0.32)
+    let bottom = Color.black.opacity(scheme == .dark ? 0.10 : 0.22)
+    let rim = LinearGradient(
+      colors: [segment?.isFirst == false ? edge : top, edge, segment?.isLast == false ? edge : bottom],
+      startPoint: .top, endPoint: .bottom
+    )
+    WorkUserBubbleOutline(segment: segment)
+      .stroke(rim, lineWidth: 0.8)
+      .allowsHitTesting(false)
+      .accessibilityHidden(true)
   }
 }
 
@@ -2237,9 +2254,14 @@ struct WorkTurnEndMarkerView: View {
 
   @ViewBuilder
   private var runtimeGlyph: some View {
-    if let asset = providerAssetName(marker.provider) {
-      ADEProviderMark(assetName: asset, size: 11)
-        .opacity(0.9)
+    if !marker.provider.isEmpty {
+      WorkProviderBareLogo(
+        provider: marker.provider,
+        fallbackSymbol: providerIcon(marker.provider),
+        tint: providerTint(marker.provider),
+        size: 11
+      )
+      .opacity(0.9)
     } else {
       Circle()
         .fill(ADEColor.chatSurfaceAccent(modelId: marker.modelId, provider: marker.provider).opacity(0.75))
@@ -2438,7 +2460,8 @@ struct WorkChatGoalChip: View {
   var onMarkOutcome: ((String) -> Void)? = nil
 
   @State private var sheetPresented = false
-  @State private var pulse = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
 
   /// Tall enough to open on every control the sheet offers (and the goal's
   /// last-check line), so Clear is never below the fold.
@@ -2467,13 +2490,14 @@ struct WorkChatGoalChip: View {
         Text("Goal")
           .font(.caption.weight(.semibold))
           .foregroundStyle(ADEColor.textSecondary)
-        Circle()
-          .fill(dotColor)
-          .frame(width: 5, height: 5)
-          .opacity(!goal.paused && pulse ? 0.35 : 1)
-          .animation(goal.paused ? nil : .easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: pulse)
-          .onAppear { pulse = true }
-          .accessibilityHidden(true)
+        let dot = Circle().fill(dotColor).frame(width: 5, height: 5).accessibilityHidden(true)
+        if !goal.paused && !reduceMotion && scenePhase == .active {
+          dot.phaseAnimator([false, true]) { mark, dimmed in
+            mark.opacity(dimmed ? 0.35 : 1)
+          } animation: { _ in .easeInOut(duration: 0.9) }
+        } else {
+          dot
+        }
       }
       .padding(.horizontal, 10)
       .padding(.vertical, 6)
@@ -3383,13 +3407,15 @@ struct WorkBotMessageRow: View {
   }
 }
 
+private let workCtoStallNudgeFooter = try? NSRegularExpression(
+  pattern: #"\r?\n\r?\nFix what is not the person's call by steering the chat[\s\S]*$"#,
+  options: [.caseInsensitive]
+)
+
 /// Strips internal scout-instruction footer from a `cto_stall_nudge` before
 /// displaying it to the person (desktop `stripCtoStallNudgeInstructions`).
 func workStripCtoStallNudgeInstructions(_ text: String) -> String {
-  let pattern = #"\r?\n\r?\nFix what is not the person's call by steering the chat[\s\S]*$"#
-  guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-    return text
-  }
+  guard let regex = workCtoStallNudgeFooter else { return text }
   let range = NSRange(text.startIndex..<text.endIndex, in: text)
   let cleaned = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
     .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3401,6 +3427,7 @@ func workStripCtoStallNudgeInstructions(_ text: String) -> String {
 /// a tap opens the words the agent read (desktop `FoldedMessageRow`, source
 /// `ade`).
 struct WorkAdeMessageRow: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   let reason: String
   /// The host's line (`metadata.hostContinuation.label`); nil from an older host.
   var hostLabel: String? = nil
@@ -3418,7 +3445,7 @@ struct WorkAdeMessageRow: View {
     let accessibilitySummary = displayOutcome.map { "\(label) · \($0)" } ?? label
     VStack(alignment: .leading, spacing: 6) {
       Button {
-        withAnimation(.easeOut(duration: 0.15)) { isExpanded.toggle() }
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { isExpanded.toggle() }
       } label: {
         HStack(spacing: 6) {
           Image(systemName: "info.circle")

@@ -93,7 +93,7 @@ struct WorkProofCitationView: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .fullScreenCover(isPresented: $viewerOpen) {
         // A saved picture opens from its own bytes: the viewer never asks the computer for it.
-        if let saved, saved.source == .image, let image = UIImage(data: saved.data) {
+        if let saved, saved.source == .image, let image = Self.decodedImage(for: saved, artifactId: artifactId) {
           WorkProofViewer(
             artifacts: [artifact],
             artifactContent: citations.content.merging([artifact.id: .image(image)]) { _, kept in kept },
@@ -150,7 +150,7 @@ struct WorkProofCitationView: View {
         }
       }
       .fullScreenCover(isPresented: $savedViewerOpen) {
-        if let saved, let image = UIImage(data: saved.data) {
+        if let saved, let image = Self.decodedImage(for: saved, artifactId: artifactId) {
           ZStack(alignment: .topTrailing) {
             Color.black.ignoresSafeArea()
             WorkProofZoomableImage(image: image).ignoresSafeArea()
@@ -187,13 +187,27 @@ struct WorkProofCitationView: View {
     saved = await ask(artifactId, fresh)
   }
 
+  private static let savedImageCache: NSCache<NSString, UIImage> = {
+    let cache = NSCache<NSString, UIImage>()
+    cache.countLimit = 48
+    return cache
+  }()
+
+  private static func decodedImage(for proof: CloudSavedChatProof, artifactId: String) -> UIImage? {
+    let key = "\(artifactId):\(proof.data.count)" as NSString
+    if let cached = savedImageCache.object(forKey: key) { return cached }
+    guard let image = UIImage(data: proof.data) else { return nil }
+    savedImageCache.setObject(image, forKey: key)
+    return image
+  }
+
   /// The saved picture where the live proof would be. A video shows its
   /// still with "Wake to play"; the video itself plays only from the computer.
   @ViewBuilder
   private func savedMedia(_ proof: CloudSavedChatProof, label: String, onOpen: (() -> Void)? = nil, retry: @escaping @MainActor () async -> Void) -> some View {
     let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
     VStack(alignment: .leading, spacing: 4) {
-      if let image = UIImage(data: proof.data) {
+      if let image = Self.decodedImage(for: proof, artifactId: artifactId) {
         ZStack {
           if proof.source == .image, let onOpen {
             Button(action: onOpen) {

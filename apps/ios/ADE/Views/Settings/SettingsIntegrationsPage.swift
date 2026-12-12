@@ -127,14 +127,26 @@ struct SettingsIntegrationsPage: View {
     appSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
   }
 
-  /// What an empty list says, for a search, the connected apps or a category.
-  private var emptyAppsMessage: String {
-    if !searchNeedle.isEmpty { return "No apps match." }
-    if appFilter == .connected { return "No apps connected yet." }
-    return "No apps in this category."
+  @ViewBuilder
+  private var emptyApps: some View {
+    if !searchNeedle.isEmpty {
+      ADEEmptyStateView(symbol: "magnifyingglass", title: "No apps match.", message: "Try another app name or keyword.") {
+        Button("Clear search") { appSearchQuery = "" }
+          .buttonStyle(ADEKitButtonStyle())
+      }
+    } else {
+      ADEEmptyStateView(
+        symbol: "square.grid.2x2",
+        title: appFilter == .connected ? "No apps connected yet." : "No apps in this category.",
+        message: "Choose an app to connect it to your \(Brand.name) account."
+      ) {
+        Button("Browse apps") { appFilter = .all }
+          .buttonStyle(ADEKitButtonStyle())
+      }
+    }
   }
 
-  private var shownApps: [ComposioCuratedAppEntry] {
+  private func shownApps(connectedApps: [ComposioCuratedAppEntry]) -> [ComposioCuratedAppEntry] {
     let needle = searchNeedle
     if !needle.isEmpty {
       // The live catalogue holds about a thousand apps: a search shows the best few.
@@ -145,43 +157,40 @@ struct SettingsIntegrationsPage: View {
     switch appFilter {
     case .popular: return ComposioCuratedAppEntry.curated.filter { $0.popular }
     case .all: return ComposioCuratedAppEntry.curated
-    case .connected: return composioStore.connectedApps
+    case .connected: return connectedApps
     case .category(let category): return ComposioCuratedAppEntry.curated.filter { $0.category == category }
     }
   }
 
   private var composioAppsSection: some View {
-    // `ADESettingsSection`, not a 20pt headline of its own: GitHub, Linear,
-    // Jira and Webhooks below all wear the section heading, and this one used
-    // to set its own type size and leading, so the page started out of step
-    // with itself.
-    ADESettingsSection(
+    let connectedApps = composioStore.connectedApps
+    let apps = shownApps(connectedApps: connectedApps)
+    return ADESettingsSection(
       "Connect apps",
       hint: "Apps your chats, scouts and devices can use.",
       symbol: "square.grid.2x2",
       tint: .orange,
-      trailing: { connectedAppsButton }
+      trailing: { connectedAppsButton(connectedApps) }
     ) {
-      appSearchField
+      SettingsConnectionSearchField(placeholder: "Search apps", text: $appSearchQuery, clearLabel: "Clear search")
       if searchNeedle.isEmpty {
         ConnectAppsFilterBar(filter: $appFilter)
       }
       if let error = composioStore.errorMessage {
-        ADESettingsNotice(message: error, actionTitle: "Retry", action: {
+        SettingsReadErrorCard(title: "Couldn't refresh connected apps", message: error) {
           Task { await composioStore.load(sync: true) }
-        })
+        }
       }
-      if shownApps.isEmpty {
-        Text(emptyAppsMessage)
-          .font(.system(size: 14))
-          .foregroundStyle(ADEColor.textMuted)
-          .frame(maxWidth: .infinity, minHeight: 72)
+      if apps.isEmpty {
+        if composioStore.loading {
+          ADELoadingStateView(title: "Loading apps…").adeKitCard(padding: nil)
+        } else if composioStore.errorMessage == nil {
+          emptyApps
+        }
       } else {
-        ADESettingsRows {
-          ForEach(shownApps) { app in
-            ConnectAppRow(app: app, connectedCount: composioStore.activeCount(for: app.slug)) {
-              SettingsComposioAppDetailPage(app: app, store: composioStore)
-            }
+        SettingsLazyRows(items: apps, id: \.id) { app in
+          ConnectAppRow(app: app, connectedCount: composioStore.activeCount(for: app.slug)) {
+            SettingsComposioAppDetailPage(app: app, store: composioStore)
           }
         }
       }
@@ -190,56 +199,34 @@ struct SettingsIntegrationsPage: View {
 
   /// The connected apps' own icons, overlapping, and how many there are.
   @ViewBuilder
-  private var connectedAppsButton: some View {
-    let apps = composioStore.connectedApps
+  private func connectedAppsButton(_ apps: [ComposioCuratedAppEntry]) -> some View {
     if apps.isEmpty {
-      if composioStore.loading { ProgressView().controlSize(.small) }
+      if composioStore.loading { ADELoadingIndicator(compact: true) }
     } else {
       Button {
         appSearchQuery = ""
         appFilter = appFilter == .connected ? .popular : .connected
       } label: {
-        HStack(spacing: 8) {
-          ADEBrandTileStack(brands: apps.prefix(4).map(\.brand), size: 24, ring: ADEColor.pageBackground)
-          Text("\(apps.count) connected")
-            .font(.system(size: 14))
-            .foregroundStyle(ADEColor.textSecondary)
-          ADESettingsChevron()
+        let count = Text("\(apps.count) connected")
+          .font(.subheadline.weight(.medium))
+          .foregroundStyle(ADEColor.successText)
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 8) {
+            ADEBrandTileStack(brands: apps.prefix(4).map(\.brand), size: 24, ring: ADEColor.pageBackground)
+            count
+            ADESettingsChevron()
+          }
+          HStack(spacing: 6) {
+            count
+            ADESettingsChevron()
+          }
         }
-        .fixedSize()
         .frame(minHeight: 44)
         .contentShape(Rectangle())
       }
-      .buttonStyle(.plain)
+      .buttonStyle(ADEPressableCardStyle())
       .accessibilityAddTraits(appFilter == .connected ? [.isSelected] : [])
     }
-  }
-
-  private var appSearchField: some View {
-    HStack(spacing: 9) {
-      Image(systemName: "magnifyingglass")
-        .font(.system(size: 15))
-        .foregroundStyle(ADEColor.textMuted)
-      TextField("Search apps", text: $appSearchQuery)
-        .font(.system(size: 16))
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled(true)
-        .submitLabel(.search)
-      if !appSearchQuery.isEmpty {
-        Button { appSearchQuery = "" } label: {
-          Image(systemName: "xmark.circle.fill")
-            .foregroundStyle(ADEColor.textMuted)
-            .frame(width: 44, height: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Clear search")
-        .padding(.trailing, -14)
-      }
-    }
-    .padding(.horizontal, 14)
-    .frame(minHeight: 44)
-    .background(ADEKit.track, in: Capsule(style: .continuous))
   }
 
   // MARK: - GitHub
@@ -256,7 +243,7 @@ struct SettingsIntegrationsPage: View {
     case .notConnected:
       return IntegrationSummary(label: "GitHub App not connected", tone: .neutral)
     case .unavailable:
-      return IntegrationSummary(label: "Couldn't check GitHub", tone: .neutral)
+      return IntegrationSummary(label: "Couldn't check GitHub", tone: .warn)
     case .unknown:
       return .checking
     default:
@@ -270,15 +257,22 @@ struct SettingsIntegrationsPage: View {
       tagline: "Open, review and merge pull requests, follow checks, and work on issues.",
       status: githubCardStatus
     ) {
-      ADEBrandTile(brand: .github, size: 42)
+      ADEBrandTile(brand: .github, size: 36)
     } rows: {
       if connected { updateNotice(readBy: "github.getStatus") }
+      if connected, hasProject, github == .couldNotCheck, syncService.supportsRemoteAction("github.getStatus") {
+        SettingsInlineNotice(message: "Couldn't check GitHub on \(machine).", actionTitle: "Retry", action: {
+          github = .checking
+          Task { await loadGitHub() }
+        })
+      }
       if connected, hasProject, let githubRepo {
-        ADESettingsValueRow(title: "Repository", value: githubRepo, mono: true)
+        SettingsIconRow("Repository", hint: githubRepo, symbol: "folder", hintFont: .adeMono(13))
+          .accessibilityElement(children: .combine)
       }
       switch accountGitHub.state {
       case .connected(let login):
-        ADESettingsRow(
+        SettingsIconRow(
           "\(Brand.name) for GitHub",
           hint: "Connected as @\(login) on your \(Brand.name) account. \(Brand.cloudName) computers use it automatically.",
           symbol: "checkmark.circle",
@@ -299,7 +293,7 @@ struct SettingsIntegrationsPage: View {
         }
       case .notConnected, .needsReauth:
         // The account's GitHub sign-in serves every cloud computer and phone directly.
-        ADESettingsRow(
+        SettingsIconRow(
           title: accountGitHub.state == .notConnected ? "Connect GitHub" : "Reconnect GitHub",
           hint: "Connect it to your \(Brand.name) account. \(Brand.cloudName) computers and this phone use it automatically.",
           symbol: "link",
@@ -312,12 +306,16 @@ struct SettingsIntegrationsPage: View {
               await loadRepoDiagnostics(force: true)
             }
           }
-          .buttonStyle(ADEKitButtonStyle(prominent: true))
+          .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
           .disabled(accountGitHub.connecting)
         }
+      case .unavailable:
+        SettingsInlineNotice(message: "Couldn't check your GitHub account.", actionTitle: "Retry", action: {
+          Task { await accountGitHub.refreshStatus(force: true) }
+        })
       default:
         if connected, hasProject, github == .notConnected {
-          ADESettingsRow("Connect on your computer", hint: "Settings › Integrations › GitHub")
+          SettingsIconRow("Connect on your computer", hint: "Settings › Integrations › GitHub", symbol: "desktopcomputer")
         }
       }
       githubSharingRows
@@ -365,7 +363,7 @@ struct SettingsIntegrationsPage: View {
       if creds.ghFromAccount == true || (creds.ghOffHere == true && creds.ghAvailableInAccount == true) {
         let isOff = creds.ghFromAccount != true && creds.ghOffHere == true
         let supportsField = creds.ghOffHere != nil && canToggle
-        ADESettingsRow(
+        SettingsIconRow(
           title: "Account GitHub CLI on \(machine)",
           hint: isOff
             ? "\(Brand.name) doesn't use your account's GitHub CLI sign-in on \(machine)."
@@ -379,7 +377,7 @@ struct SettingsIntegrationsPage: View {
             Button(isOff ? "Use here" : "Turn off") {
               Task { await toggleAccountGitHubCredential(kind: "gh", enabled: isOff) }
             }
-            .buttonStyle(ADEKitButtonStyle(prominent: isOff))
+            .buttonStyle(ADEKitButtonStyle(prominent: isOff, brand: ADEColor.accentDeep))
             .disabled(githubSharingBusy)
           }
         }
@@ -387,7 +385,7 @@ struct SettingsIntegrationsPage: View {
       if creds.patFromAccount == true || (creds.patOffHere == true && creds.patAvailableInAccount == true) {
         let isOff = creds.patFromAccount != true && creds.patOffHere == true
         let supportsField = creds.patOffHere != nil && canToggle
-        ADESettingsRow(
+        SettingsIconRow(
           title: "Account token on \(machine)",
           hint: isOff
             ? "\(Brand.name) doesn't use your account's token on \(machine)."
@@ -401,7 +399,7 @@ struct SettingsIntegrationsPage: View {
             Button(isOff ? "Use here" : "Turn off") {
               Task { await toggleAccountGitHubCredential(kind: "pat", enabled: isOff) }
             }
-            .buttonStyle(ADEKitButtonStyle(prominent: isOff))
+            .buttonStyle(ADEKitButtonStyle(prominent: isOff, brand: ADEColor.accentDeep))
             .disabled(githubSharingBusy)
           }
         }
@@ -428,7 +426,7 @@ struct SettingsIntegrationsPage: View {
           }
           return "GitHub didn't answer right now. Try again in a moment."
         }()
-        ADESettingsRow(
+        SettingsIconRow(
           title: "Couldn't check repository permissions",
           hint: detail,
           symbol: "exclamationmark.triangle",
@@ -441,7 +439,7 @@ struct SettingsIntegrationsPage: View {
           .disabled(repoDiagnosticsLoading)
         }
       } else if let diagnosis = repoDiagnostics, !diagnosis.issues.isEmpty || diagnosis.incomplete {
-        ADESettingsRow(
+        SettingsIconRow(
           title: "Repository permissions",
           hint: diagnosis.issues.count == 1
             ? "1 \(Brand.name) repository needs a GitHub permission change."
@@ -458,7 +456,7 @@ struct SettingsIntegrationsPage: View {
           .disabled(repoDiagnosticsLoading)
         }
         ForEach(diagnosis.issues) { issue in
-          ADESettingsRow(
+          SettingsIconRow(
             title: issue.fullName,
             hint: repoIssueHint(issue),
             symbol: "exclamationmark.shield",
@@ -473,7 +471,7 @@ struct SettingsIntegrationsPage: View {
           }
         }
         if diagnosis.incomplete {
-          ADESettingsRow(
+          SettingsIconRow(
             title: "Some repositories couldn't be checked",
             hint: "GitHub returned more installations or selected repositories than one check reads.",
             symbol: "info.circle",
@@ -567,20 +565,19 @@ struct SettingsIntegrationsPage: View {
       tagline: "Start lanes from Linear issues, link them to PRs, and let your team assign work to \(Brand.name).",
       status: projectStatus(linear, readBy: "cto.getLinearConnectionStatus")
     ) {
-      ADEBrandTile(brand: .linear, size: 42)
+      ADEBrandTile(brand: .linear, size: 36)
     } rows: {
       updateNotice(readBy: "cto.getLinearConnectionStatus")
       if hasProject, linearChecked {
         if canManageLinear {
-          ADESettingsLink(
-            title: linearStatus?.connected == true ? "Manage Linear" : "Connect Linear",
-            symbol: "link",
-            tint: .violet
-          ) {
+          let title = linearStatus?.connected == true ? "Manage Linear" : "Connect Linear"
+          ADESettingsPageLink(title: title) {
             SettingsLinearConnectionPage(syncService: syncService)
+          } label: { _, _ in
+            SettingsIconRow(title: title, symbol: "link", tint: .violet) { ADESettingsChevron() }
           }
         } else if linearStatus?.connected != true {
-          ADESettingsRow("Connect on your computer", hint: "Settings › Integrations › Linear")
+          SettingsIconRow("Connect on your computer", hint: "Settings › Integrations › Linear", symbol: "desktopcomputer")
         }
       }
     }
@@ -594,11 +591,17 @@ struct SettingsIntegrationsPage: View {
       tagline: "Bring a Jira Cloud site's issues into \(Brand.name) and tie them to this project.",
       status: projectStatus(jira, readBy: "jira.getConnectionStatus")
     ) {
-      ADEBrandTile(brand: .jira, size: 42)
+      ADEBrandTile(brand: .jira, size: 36)
     } rows: {
       updateNotice(readBy: "jira.getConnectionStatus")
+      if hasProject, jira == .couldNotCheck, syncService.supportsRemoteAction("jira.getConnectionStatus") {
+        SettingsInlineNotice(message: "Couldn't check Jira on \(machine).", actionTitle: "Retry", action: {
+          jira = .checking
+          Task { await loadJira() }
+        })
+      }
       if hasProject, jira == .notConnected {
-        ADESettingsRow("Connect on your computer", hint: "Settings › Integrations › Jira")
+        SettingsIconRow("Connect on your computer", hint: "Settings › Integrations › Jira", symbol: "desktopcomputer")
       }
     }
   }
@@ -611,10 +614,12 @@ struct SettingsIntegrationsPage: View {
       tagline: "Requests that reach your automations.",
       status: nil
     ) {
-      ADESettingsIconTile(symbol: "point.3.connected.trianglepath.dotted", tint: .pink, size: 42)
+      ADESettingsIconTile(symbol: "point.3.connected.trianglepath.dotted", tint: .pink, size: 36)
     } rows: {
-      ADESettingsLink(title: "Manage webhooks", symbol: "slider.horizontal.3", tint: .pink) {
+      ADESettingsPageLink(title: "Manage webhooks") {
         SettingsWebhooksPage(syncService: syncService)
+      } label: { _, _ in
+        SettingsIconRow(title: "Manage webhooks", symbol: "slider.horizontal.3", tint: .pink) { ADESettingsChevron() }
       }
     }
   }
@@ -780,6 +785,164 @@ private struct ConnectAppsFilterBar: View {
   }
 }
 
+// MARK: - Shared settings rows and states
+
+/// Defer expensive row content until it approaches the viewport. Each ID
+/// represents one child, including its separator.
+struct SettingsLazyRows<Item, ID: Hashable, Row: View>: View {
+  let items: [Item]
+  let id: KeyPath<Item, ID>
+  @ViewBuilder var row: (Item) -> Row
+
+  var body: some View {
+    let firstID = items.first?[keyPath: id]
+    LazyVStack(alignment: .leading, spacing: 0) {
+      ForEach(items, id: id) { item in
+        VStack(alignment: .leading, spacing: 0) {
+          if item[keyPath: id] != firstID { ADESettingsHairline() }
+          row(item)
+        }
+      }
+    }
+    .adeKitCard(padding: nil)
+  }
+}
+
+/// The app catalogue and model list use the same search control.
+struct SettingsConnectionSearchField: View {
+  let placeholder: String
+  @Binding var text: String
+  let clearLabel: String
+
+  var body: some View {
+    HStack(spacing: 9) {
+      Image(systemName: "magnifyingglass")
+        .font(.system(size: 15))
+        .foregroundStyle(ADEColor.textSecondary)
+        .accessibilityHidden(true)
+      TextField(placeholder, text: $text, prompt: Text(placeholder).foregroundStyle(ADEColor.textSecondary))
+        .font(.system(size: 16))
+        .foregroundStyle(ADEColor.textPrimary)
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .submitLabel(.search)
+      if !text.isEmpty {
+        Button { text = "" } label: {
+          Image(systemName: "xmark.circle.fill")
+            .foregroundStyle(ADEColor.textSecondary)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(clearLabel)
+        .padding(.trailing, -ADEKit.inset)
+      }
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .frame(minHeight: 44)
+    .background(ADEKit.track, in: Capsule(style: .continuous))
+  }
+}
+
+/// Settings rows that line up with the 36pt app and provider marks.
+struct SettingsIconRow<Control: View>: View {
+  let title: String
+  var hint: String?
+  let symbol: String
+  var tint: ADESettingsTint = .slate
+  var titleFont: Font = .subheadline.weight(.medium)
+  var titleColor: Color = ADEColor.textPrimary
+  var hintFont: Font = .footnote
+  @ViewBuilder var control: () -> Control
+
+  var body: some View {
+    HStack(spacing: 12) {
+      ADESettingsIconTile(symbol: symbol, tint: tint, size: 36)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(title)
+          .font(titleFont)
+          .foregroundStyle(titleColor)
+          .lineLimit(2)
+        if let hint, !hint.isEmpty {
+          Text(hint)
+            .font(hintFont)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      .multilineTextAlignment(.leading)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      control().layoutPriority(1)
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 11)
+  }
+}
+
+extension SettingsIconRow where Control == EmptyView {
+  init(
+    _ title: String, hint: String? = nil, symbol: String, tint: ADESettingsTint = .slate,
+    titleColor: Color = ADEColor.textPrimary, hintFont: Font = .footnote
+  ) {
+    self.init(title: title, hint: hint, symbol: symbol, tint: tint, titleColor: titleColor, hintFont: hintFont) {
+      EmptyView()
+    }
+  }
+}
+
+extension ADEKitTone {
+  var settingsTextColor: Color {
+    switch self {
+    case .neutral: return ADEColor.textSecondary
+    case .ok: return ADEColor.successText
+    case .warn: return ADEColor.warningText
+    case .crit: return ADEColor.dangerText
+    case .accent: return ADEColor.accentText
+    }
+  }
+}
+
+struct SettingsConnectionPill: View {
+  let text: String
+  let tone: ADEKitTone
+
+  var body: some View {
+    HStack(spacing: 5) {
+      if tone == .ok {
+        Image(systemName: "checkmark").accessibilityHidden(true)
+      }
+      Text(text)
+        .lineLimit(1)
+        .truncationMode(.middle)
+    }
+    .font(.caption.weight(.semibold))
+    .foregroundStyle(tone.settingsTextColor)
+    .padding(.horizontal, 9)
+    .padding(.vertical, 4)
+    .background(tone.color.opacity(tone == .crit ? 0.02 : 0.10), in: Capsule())
+  }
+}
+
+/// A failed read can be retried without replaying sign-in or a write.
+struct SettingsReadErrorCard: View {
+  let title: String
+  let message: String
+  var retryTitle = "Retry"
+  let retry: () -> Void
+
+  var body: some View {
+    ADEEmptyStateView(
+      symbol: "exclamationmark.triangle", title: title, message: message, tint: ADEColor.warning
+    ) {
+      Button(retryTitle, action: retry)
+        .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
+        .frame(maxWidth: 220)
+    }
+  }
+}
+
+// MARK: - App rows and integration cards
+
 /// One app: its icon, what agents do with it, and whether it is connected.
 private struct ConnectAppRow<Destination: View>: View {
   let app: ComposioCuratedAppEntry
@@ -788,8 +951,8 @@ private struct ConnectAppRow<Destination: View>: View {
 
   var body: some View {
     ADESettingsPageLink(title: app.name, destination: destination) { _, _ in
-      HStack(spacing: 13) {
-        ADEBrandTile(brand: app.brand, size: 40)
+      HStack(spacing: 12) {
+        ADEBrandTile(brand: app.brand, size: 36)
         VStack(alignment: .leading, spacing: 2) {
           Text(app.name)
             .font(.system(size: 16, weight: .medium))
@@ -803,16 +966,8 @@ private struct ConnectAppRow<Destination: View>: View {
         .layoutPriority(1)
         Spacer(minLength: 8)
         if connectedCount > 0 {
-          HStack(spacing: 5) {
-            Image(systemName: "checkmark")
-              .font(.system(size: 12, weight: .bold))
-              .foregroundStyle(ADEColor.success)
-            Text(connectedCount > 1 ? "\(connectedCount) accounts" : "Connected")
-              .font(.system(size: 13))
-              .foregroundStyle(ADEColor.textSecondary)
-          }
-          .fixedSize()
-          .layoutPriority(2)
+          SettingsConnectionPill(text: connectedCount > 1 ? "\(connectedCount) accounts" : "Connected", tone: .ok)
+            .layoutPriority(2)
         } else {
           ADESettingsChevron()
         }
@@ -835,18 +990,28 @@ struct SettingsIntegrationCard<Mark: View, Rows: View>: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      HStack(alignment: .top, spacing: 14) {
+      HStack(alignment: .top, spacing: 12) {
         mark()
         VStack(alignment: .leading, spacing: 4) {
           Text(name)
             .font(.system(size: 17, weight: .semibold))
             .foregroundStyle(ADEColor.textPrimary)
           if let status {
-            ADESettingsStatus(text: status.label, tone: status.tone, checking: status == .checking, truncates: true)
+            if status == .checking {
+              HStack(spacing: 6) {
+                ADESkeletonView(width: 36, height: 10)
+                Text(status.label)
+                  .font(.caption.weight(.medium))
+                  .foregroundStyle(ADEColor.textSecondary)
+              }
+              .frame(minHeight: 22)
+            } else {
+              SettingsConnectionPill(text: status.label, tone: status.tone)
+            }
           }
           Text(tagline)
             .font(.system(size: 13))
-            .foregroundStyle(ADEColor.textMuted)
+            .foregroundStyle(ADEColor.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
         }
         Spacer(minLength: 0)
@@ -873,7 +1038,7 @@ struct IntegrationSummary: Equatable {
   static let checking = IntegrationSummary(label: "Checking…", tone: .neutral)
   static let notConnected = IntegrationSummary(label: "Not connected", tone: .neutral)
   static let needsAttention = IntegrationSummary(label: "Needs attention", tone: .warn)
-  static let couldNotCheck = IntegrationSummary(label: "Couldn't check", tone: .neutral)
+  static let couldNotCheck = IntegrationSummary(label: "Couldn't check", tone: .warn)
 
   /// "Connected as arul28", or why not.
   init(github status: SettingsGitHubStatus) {
@@ -1069,6 +1234,8 @@ struct ComposioConnectionItem: Codable, Identifiable, Equatable {
   var permissions: ComposioTierPolicyDTO
   var allowedActions: [String]
 
+  var isActive: Bool { status == "active" || status == "initializing" }
+
   enum CodingKeys: String, CodingKey {
     case id, toolkitSlug, label, accountHint, status, projects, permissions, allowedActions
     case whereScope = "where"
@@ -1108,7 +1275,9 @@ final class ComposioAppsStore: ObservableObject {
   /// How many loads run now. The spinner stops when the last one ends.
   private var loadDepth = 0
 
-  var allDisplayApps: [ComposioCuratedAppEntry] {
+  var allDisplayApps: [ComposioCuratedAppEntry] { displayApps(includingCatalog: true) }
+
+  private func displayApps(includingCatalog: Bool) -> [ComposioCuratedAppEntry] {
     var seen = Set<String>()
     var list: [ComposioCuratedAppEntry] = []
     for app in ComposioCuratedAppEntry.curated {
@@ -1123,6 +1292,7 @@ final class ComposioAppsStore: ObservableObject {
         description: "Connected to your \(Brand.name) account."
       ))
     }
+    guard includingCatalog else { return list }
     for item in catalogItems where seen.insert(item.slug).inserted {
       list.append(item)
     }
@@ -1131,11 +1301,15 @@ final class ComposioAppsStore: ObservableObject {
 
   /// The apps with a working account, in the list's order.
   var connectedApps: [ComposioCuratedAppEntry] {
-    allDisplayApps.filter { activeCount(for: $0.slug) > 0 }
+    // Only the curated apps and connection records can be connected. Keep
+    // the catalogue's thousand other entries out of the header's layout.
+    let active = Set(connections.lazy.filter(\.isActive).map(\.toolkitSlug))
+    guard !active.isEmpty else { return [] }
+    return displayApps(includingCatalog: false).filter { active.contains($0.slug) }
   }
 
   func activeCount(for slug: String) -> Int {
-    connections.filter { $0.toolkitSlug == slug && ($0.status == "active" || $0.status == "initializing") }.count
+    connections.lazy.filter { $0.toolkitSlug == slug && $0.isActive }.count
   }
 
   func accounts(for slug: String) -> [ComposioConnectionItem] {
@@ -1399,8 +1573,8 @@ private struct SettingsComposioAppDetailPage: View {
   var body: some View {
     ADESettingsPage(title: app.name) {
       VStack(alignment: .leading, spacing: 18) {
-        HStack(spacing: 14) {
-          ADEBrandTile(brand: app.brand, size: 56)
+        HStack(spacing: 12) {
+          ADEBrandTile(brand: app.brand, size: 36)
           VStack(alignment: .leading, spacing: 3) {
             Text(app.description)
               .font(.system(size: 16))
@@ -1417,7 +1591,7 @@ private struct SettingsComposioAppDetailPage: View {
         Button(connectTitle) {
           Task { await store.connect(app: app, label: nil) }
         }
-        .buttonStyle(ADEKitButtonStyle(prominent: accounts.isEmpty, wide: true))
+        .buttonStyle(ADEKitButtonStyle(prominent: accounts.isEmpty, wide: true, brand: ADEColor.accentDeep))
         .disabled(store.connecting || !store.configured)
       }
       // On a surface of its own, like every other block on the page: it used
@@ -1425,10 +1599,14 @@ private struct SettingsComposioAppDetailPage: View {
       .adeKitCard()
 
       if let error = store.errorMessage {
-        ADESettingsNotice(message: error)
+        SettingsReadErrorCard(title: "Couldn't update \(app.name)", message: error, retryTitle: "Refresh accounts") {
+          Task { await store.load(sync: true) }
+        }
       }
 
-      if accounts.isEmpty {
+      if accounts.isEmpty, store.loading {
+        ADELoadingStateView(title: "Checking accounts…").adeKitCard(padding: nil)
+      } else if accounts.isEmpty {
         ADESettingsSection("What agents can do", symbol: "hand.raised", tint: .amber) {
           ADESettingsRows {
             ADESettingsValueRow(title: "Read", value: "Run automatically")
@@ -1527,21 +1705,21 @@ private struct SettingsComposioAccountCard: View {
   }
 
   private var header: some View {
-    HStack(spacing: 11) {
-      // The dot is colour only. The status reads as the name's value instead,
-      // because a Shape drops an accessibility label.
-      HStack(spacing: 11) {
-        Circle()
-          .fill(status.tone.color)
-          .frame(width: 9, height: 9)
-          .accessibilityHidden(true)
-        VStack(alignment: .leading, spacing: 2) {
+    HStack(spacing: 12) {
+      HStack(spacing: 12) {
+        ADESettingsIconTile(symbol: "person.crop.circle", tint: status.tone == .ok ? .green : .amber, size: 36)
+        VStack(alignment: .leading, spacing: 4) {
           Text(title)
             .font(.system(size: 17, weight: .semibold))
             .foregroundStyle(ADEColor.textPrimary)
-          Text(subtitle)
-            .font(.system(size: 13))
-            .foregroundStyle(ADEColor.textSecondary)
+          if subtitle != status.text {
+            Text(subtitle)
+              .font(.footnote)
+              .foregroundStyle(ADEColor.textSecondary)
+              .truncationMode(.middle)
+          }
+          SettingsConnectionPill(text: status.text, tone: status.tone)
+            .accessibilityHidden(true)
         }
         .lineLimit(1)
       }
@@ -1725,10 +1903,15 @@ struct SettingsAppStoreConnectCard: View {
       tagline: "TestFlight, App Store releases, and signing.",
       status: supported ? appStore : nil
     ) {
-      ADESettingsIconTile(symbol: "applelogo", tint: .blue, size: 42)
+      ADESettingsIconTile(symbol: "applelogo", tint: .blue, size: 36)
     } rows: {
       if !supported {
         SettingsInlineNotice(message: SettingsPageCopy.updateADE(on: machine))
+      } else if appStore == .couldNotCheck {
+        SettingsInlineNotice(message: "Couldn't check App Store Connect on \(machine).", actionTitle: "Retry", action: {
+          appStore = .checking
+          Task { await loadAppStore() }
+        })
       }
       if let status = appStoreStatus, status.connected {
         let primaryTitle = trimmedNonEmpty(status.teamName)
@@ -1741,7 +1924,7 @@ struct SettingsAppStoreConnectCard: View {
               ?? trimmedNonEmpty(team.keyName)
               ?? "Key \(team.keyId)"
             if team.isDefault {
-              ADESettingsRow(
+              SettingsIconRow(
                 title: "\(title) · Default",
                 hint: appStoreKeyHint(status),
                 symbol: "key",
@@ -1754,7 +1937,7 @@ struct SettingsAppStoreConnectCard: View {
                 .disabled(appStoreBusy)
               }
             } else {
-              ADESettingsRow(
+              SettingsIconRow(
                 title,
                 hint: "Key ID \(team.keyId)",
                 symbol: "person.2",
@@ -1763,7 +1946,7 @@ struct SettingsAppStoreConnectCard: View {
             }
           }
         } else {
-          ADESettingsRow(
+          SettingsIconRow(
             title: primaryTitle,
             hint: appStoreKeyHint(status),
             symbol: "key",
@@ -1777,29 +1960,35 @@ struct SettingsAppStoreConnectCard: View {
           }
         }
         if status.storage == "account" {
-          ADESettingsRow("Computers", hint: status.where == nil ? "All computers" : "Selected computers · edit on your computer")
+          SettingsIconRow(
+            "Computers", hint: status.where == nil ? "All computers" : "Selected computers · edit on your computer",
+            symbol: "desktopcomputer"
+          )
         }
-        ADESettingsRow(title: "Rotate key", hint: "Replace with a new .p8 file.", symbol: "arrow.triangle.2.circlepath", tint: .slate) {
+        SettingsIconRow(title: "Rotate key", hint: "Replace with a new .p8 file.", symbol: "arrow.triangle.2.circlepath", tint: .slate) {
           Button("Rotate") { appStoreFormOpen = true }
             .buttonStyle(ADEKitButtonStyle(prominent: false))
             .disabled(appStoreBusy || appStoreFormOpen)
         }
-        ADESettingsRow(title: "Disconnect", hint: "Removes access from every computer.", symbol: "xmark.circle", tint: .slate) {
+        SettingsIconRow(title: "Disconnect", hint: "Removes access from every computer.", symbol: "xmark.circle", tint: .slate) {
           Button("Disconnect", role: .destructive) { confirmAppStoreDisconnect = true }
             .buttonStyle(ADEKitButtonStyle(prominent: false))
             .disabled(appStoreBusy)
         }
       } else if appStoreStatus?.offHere == true {
-        ADESettingsRow("Off on \(machine)", hint: "Turn it on in Settings › Integrations › App Store Connect on your computer.")
+        SettingsIconRow(
+          "Off on \(machine)", hint: "Turn it on in Settings › Integrations › App Store Connect on your computer.",
+          symbol: "desktopcomputer"
+        )
       } else if appStoreStatus != nil, !appStoreFormOpen {
-        ADESettingsRow(
+        SettingsIconRow(
           title: "Connect with .p8 key",
           hint: "Sign in with Apple ID on your computer, or add a .p8 key here.",
           symbol: "key",
           tint: .blue
         ) {
           Button("Connect") { appStoreFormOpen = true }
-            .buttonStyle(ADEKitButtonStyle(prominent: true))
+            .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
         }
       }
       if appStoreFormOpen {
@@ -1831,8 +2020,9 @@ struct SettingsAppStoreConnectCard: View {
   /// `AuthKey_<KEYID>.p8` name) and the Issuer ID. The computer checks it with Apple.
   private var appStoreKeyForm: some View {
     VStack(alignment: .leading, spacing: 10) {
-      Text("Add a team API key (.p8) with the Admin role.")
-        .font(.system(size: 12.5))
+      SettingsConnectionPill(text: "API key", tone: .accent)
+      Text("Choose a team .p8 key with the Admin role.")
+        .font(.footnote)
         .foregroundStyle(ADEColor.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
       HStack(spacing: 8) {
@@ -1871,7 +2061,7 @@ struct SettingsAppStoreConnectCard: View {
         Button(appStoreBusy ? "Verifying…" : "Verify & connect") {
           Task { await connectAppStore() }
         }
-        .buttonStyle(ADEKitButtonStyle(prominent: true))
+        .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
         .disabled(appStoreBusy || appStorePem.isEmpty || appStoreKeyId.isEmpty || appStoreIssuerId.isEmpty)
         Button("Cancel") { resetAppStoreForm() }
           .buttonStyle(ADEKitButtonStyle())

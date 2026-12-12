@@ -8,33 +8,65 @@ import AVKit
 /// apps/desktop/src/renderer/components/chat/AgentChatMessageList.tsx:802.
 let workToolResultTruncateLimit = 500
 
-/// Shared status glyph for work-log rows. Desktop parity:
-/// completed = emerald check, failed = red x-circle, running = violet dot.
-///
-/// The running dot is intentionally STATIC (not a per-row `repeatForever`
-/// pulse): the lone streaming animation lives in the tail
-/// `WorkActivityIndicator`, so painting a pulsing dot on every running row
-/// would reintroduce the stacked-loop jank this overhaul removes. Reduce Motion
-/// has no extra effect because nothing here animates.
+extension View {
+  /// A solid card plane with a single pixel rim. Only active or actionable
+  /// cards need the extra leading mark.
+  func workTranscriptSurface(stripe: Color? = nil, radius: CGFloat = ADEKit.radius) -> some View {
+    let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+    return frame(maxWidth: .infinity, alignment: .leading)
+      .background(ADEKit.surface, in: shape)
+      .overlay(ADEKitRim(shape: shape, tint: stripe))
+      .overlay(alignment: .leading) {
+        if let stripe {
+          Capsule()
+            .fill(stripe)
+            .frame(width: 3)
+            .padding(.vertical, 10)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+      }
+  }
+}
+
+private extension WorkToolCardStatus {
+  var transcriptTint: Color {
+    switch self {
+    case .running: ADEColor.workingText
+    case .completed: ADEColor.successText
+    case .failed: ADEColor.dangerText
+    }
+  }
+
+  var transcriptLabel: String {
+    switch self {
+    case .running: "Running"
+    case .completed: "Done"
+    case .failed: "Failed"
+    }
+  }
+}
+
+private extension ColorToken {
+  var transcriptText: Color {
+    switch self {
+    case .accent: ADEColor.accentText
+    case .success: ADEColor.successText
+    case .warning: ADEColor.warningText
+    case .danger: ADEColor.dangerText
+    case .secondary: ADEColor.textSecondary
+    }
+  }
+}
+
+/// The tail activity indicator owns live animation. Transcript marks stay still.
 struct WorkToolStatusGlyph: View {
   let status: WorkToolCardStatus
 
   var body: some View {
-    switch status {
-    case .completed:
-      Image(systemName: "checkmark.circle.fill")
-        .font(.system(size: 11, weight: .semibold))
-        .foregroundStyle(ADEColor.success)
-    case .failed:
-      Image(systemName: "xmark.circle.fill")
-        .font(.system(size: 11, weight: .semibold))
-        .foregroundStyle(ADEColor.danger)
-    case .running:
-      Circle()
-        .fill(ADEColor.purpleAccent)
-        .frame(width: 7, height: 7)
-        .overlay(Circle().stroke(ADEColor.purpleAccent.opacity(0.35), lineWidth: 2).scaleEffect(1.5))
-    }
+    Image(systemName: icon(for: status))
+      .font(.caption.weight(.semibold))
+      .foregroundStyle(status.transcriptTint)
   }
 }
 
@@ -67,26 +99,26 @@ struct WorkTurnFoldRow: View {
   private var counts: [Count] {
     var result: [Count] = []
     if model.toolCount > 0 {
-      result.append(Count(id: "tools", icon: "wrench.fill", iconTint: Color(red: 0.49, green: 0.83, blue: 0.99).opacity(0.7), text: workPluralCount(model.toolCount, "tool")))
+      result.append(Count(id: "tools", icon: "wrench.fill", iconTint: ADEColor.workingText, text: workPluralCount(model.toolCount, "tool")))
     }
     if model.fileCount > 0 {
-      result.append(Count(id: "files", icon: "plusminus", iconTint: ADEColor.success.opacity(0.75), text: workPluralCount(model.fileCount, "file")))
+      result.append(Count(id: "files", icon: "plusminus", iconTint: ADEColor.successText, text: workPluralCount(model.fileCount, "file")))
     }
     if model.subagentCount > 0 {
-      result.append(Count(id: "subagents", icon: "cpu", iconTint: ADEColor.purpleAccent.opacity(0.7), text: workPluralCount(model.subagentCount, "subagent")))
+      result.append(Count(id: "subagents", icon: "cpu", iconTint: ADEColor.accentText, text: workPluralCount(model.subagentCount, "subagent")))
     }
     if model.jobCount > 0 {
       let failed = model.failedJobCount > 0
       result.append(Count(
         id: "jobs",
         icon: "terminal",
-        iconTint: failed ? ADEColor.danger.opacity(0.85) : ADEColor.warning.opacity(0.7),
+        iconTint: failed ? ADEColor.dangerText : ADEColor.warningText,
         text: model.jobLabel,
-        tone: failed ? ADEColor.danger.opacity(0.85) : nil
+        tone: failed ? ADEColor.dangerText : nil
       ))
     }
     if model.sourceCount > 0 {
-      result.append(Count(id: "sources", icon: "globe", iconTint: Color(red: 0.4, green: 0.91, blue: 0.98).opacity(0.7), text: workPluralCount(model.sourceCount, "source")))
+      result.append(Count(id: "sources", icon: "globe", iconTint: ADEColor.syntaxLink, text: workPluralCount(model.sourceCount, "source")))
     }
     if model.head.isEmpty, !result.isEmpty { result[0].separator = false }
     return result
@@ -177,9 +209,9 @@ struct WorkBackgroundJobLineView: View {
 
   private var tint: Color {
     switch job.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-    case "running": ADEColor.purpleAccent
-    case "failed", "error": ADEColor.warning
-    default: ADEColor.textMuted
+    case "running": ADEColor.workingText
+    case "failed", "error": ADEColor.dangerText
+    default: ADEColor.successText
     }
   }
 
@@ -190,7 +222,7 @@ struct WorkBackgroundJobLineView: View {
         .foregroundStyle(tint)
         .frame(width: 16)
       Text(job.title)
-        .font(.caption.weight(.medium))
+        .font(.caption.monospaced().weight(.medium))
         .foregroundStyle(ADEColor.textSecondary)
         .lineLimit(1)
         .truncationMode(.middle)
@@ -266,8 +298,8 @@ struct WorkScheduledWorkLineView: View {
   }
   private var tint: Color {
     switch status {
-    case "running", "fired": ADEColor.accent
-    case "failed", "cancelled", "error": ADEColor.warning
+    case "running", "fired": ADEColor.workingText
+    case "failed", "cancelled", "error": ADEColor.dangerText
     default: ADEColor.textMuted
     }
   }
@@ -316,12 +348,10 @@ struct WorkReferenceChip: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(tint.opacity(0.10), in: Capsule(style: .continuous))
-        .overlay(
-          Capsule(style: .continuous)
-            .stroke(tint.opacity(0.28), lineWidth: 1)
-        )
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(ADEPressableCardStyle())
   }
 }
 
@@ -332,7 +362,7 @@ private struct WorkWebSearchSource: Identifiable {
   let url: URL
 }
 
-struct WorkToolCardView: View, Equatable {
+struct WorkToolCardView: View, @MainActor Equatable {
   static func == (lhs: WorkToolCardView, rhs: WorkToolCardView) -> Bool {
     lhs.toolCard == rhs.toolCard && lhs.isExpanded == rhs.isExpanded
       && (lhs.onRunInBackground == nil) == (rhs.onRunInBackground == nil)
@@ -340,10 +370,6 @@ struct WorkToolCardView: View, Equatable {
   }
 
   let toolCard: WorkToolCardModel
-  /// Derived from `toolCard`, so it is deliberately absent from `==`. Computed
-  /// lazily below rather than passed in: extracting them concatenates the tool's
-  /// arguments and result, which is not work a collapsed row should ever do.
-  var references: WorkNavigationTargets { workToolCardNavigationTargets(toolCard) }
   let isExpanded: Bool
   let onToggle: () -> Void
   let onOpenFile: (String) -> Void
@@ -360,13 +386,17 @@ struct WorkToolCardView: View, Equatable {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       Button(action: onToggle) {
-        if isExpanded {
-          expandedHeader
-        } else {
-          collapsedHeader
+        Group {
+          if isExpanded {
+            expandedHeader
+          } else {
+            collapsedHeader
+          }
         }
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
       }
-      .buttonStyle(.plain)
+      .buttonStyle(ADEPressableCardStyle())
 
       if let onRunInBackground, workCanRunInBackground(toolCard) {
         WorkRunInBackgroundButton(itemId: toolCard.id, action: onRunInBackground)
@@ -378,10 +408,12 @@ struct WorkToolCardView: View, Equatable {
 
       if isExpanded {
         VStack(alignment: .leading, spacing: 10) {
+          // Extract once, only after expansion. This can join a very large result.
+          let references = workToolCardNavigationTargets(toolCard)
           if !references.filePaths.isEmpty || !references.pullRequestNumbers.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
               Text("Linked references")
-                .font(.caption2.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(ADEColor.textMuted)
               ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -399,7 +431,7 @@ struct WorkToolCardView: View, Equatable {
                     WorkReferenceChip(
                       label: "PR #\(number)",
                       systemImage: "arrow.triangle.pull",
-                      tint: ADEColor.accent,
+                      tint: ADEColor.accentText,
                       action: { onOpenPr(number) }
                     )
                     .accessibilityLabel("Open PR number \(number)")
@@ -413,27 +445,17 @@ struct WorkToolCardView: View, Equatable {
           if !webSources.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
               Text("Sources")
-                .font(.caption2.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(ADEColor.textMuted)
               ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                   ForEach(webSources) { source in
-                    Button {
-                      openURL(source.url)
-                    } label: {
-                      Label(source.label, systemImage: "safari")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(ADEColor.info)
-                        .lineLimit(1)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(ADEColor.info.opacity(0.10), in: Capsule(style: .continuous))
-                        .overlay(
-                          Capsule(style: .continuous)
-                            .stroke(ADEColor.info.opacity(0.28), lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
+                    WorkReferenceChip(
+                      label: source.label,
+                      systemImage: "safari",
+                      tint: ADEColor.workingText,
+                      action: { openURL(source.url) }
+                    )
                     .accessibilityLabel("Open \(source.title ?? source.label)")
                   }
                 }
@@ -476,12 +498,8 @@ struct WorkToolCardView: View, Equatable {
       }
     }
     .padding(.horizontal, 12)
-    .padding(.vertical, isExpanded ? 12 : 8)
-    .background(ADEColor.cardBackground.opacity(0.45), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    .overlay(
-      RoundedRectangle(cornerRadius: 14, style: .continuous)
-        .stroke(ADEColor.glassBorder, lineWidth: 1)
-    )
+    .padding(.vertical, isExpanded ? 10 : 2)
+    .workTranscriptSurface(stripe: toolCard.status == .completed ? nil : toolCard.status.transcriptTint)
     .accessibilityElement(children: .combine)
     .accessibilityLabel("\(toolDisplayName(toolCard.toolName)), \(toolCard.status.rawValue)")
     .adeInspectable(
@@ -492,7 +510,7 @@ struct WorkToolCardView: View, Equatable {
         "status": toolCard.status.rawValue
       ]
     )
-    .workCollapsedCardPeek(enabled: !isExpanded && peekText != nil, onExpand: onToggle) {
+    .workCollapsedCardPeek(enabled: !isExpanded && (toolCard.resultText?.isEmpty == false || toolCard.argsText?.isEmpty == false), onExpand: onToggle) {
       WorkStructuredOutputBlock(title: "Result", text: peekText ?? "")
     }
   }
@@ -532,8 +550,8 @@ struct WorkToolCardView: View, Equatable {
           resultExpanded = true
         } label: {
           Text("Show all (\(workToolResultByteLabel(resultText)))")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(ADEColor.accent)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.accentText)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
@@ -554,7 +572,7 @@ struct WorkToolCardView: View, Equatable {
           resultExpanded = false
         } label: {
           Text("Collapse")
-            .font(.caption2.weight(.semibold))
+            .font(.caption.weight(.semibold))
             .foregroundStyle(ADEColor.textSecondary)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
@@ -567,9 +585,7 @@ struct WorkToolCardView: View, Equatable {
     }
   }
 
-  /// Single-line compact row used once the tool completes — matches the
-  /// desktop's collapsed work-log entry. No preview line, no status pill,
-  /// no duration chip — just a status dot, the tool name, and the chevron.
+  /// Keep the result excerpt subordinate to the tool name at narrow widths.
   private var collapsedHeader: some View {
     HStack(spacing: 10) {
       WorkToolStatusGlyph(status: toolCard.status)
@@ -578,12 +594,13 @@ struct WorkToolCardView: View, Equatable {
         .foregroundStyle(ADEColor.textPrimary)
         .lineLimit(1)
         .truncationMode(.middle)
-      if let preview = workToolResultPreview(toolCard.resultText) {
+        .layoutPriority(1)
+      if let preview = workToolResultPreview(toolCard.resultText, limit: 256) {
         Text("·")
           .font(.caption2)
           .foregroundStyle(ADEColor.textMuted)
         Text(preview)
-          .font(.caption2.monospaced())
+          .font(.caption.monospaced())
           .foregroundStyle(ADEColor.textMuted)
           .lineLimit(1)
           .truncationMode(.tail)
@@ -595,48 +612,23 @@ struct WorkToolCardView: View, Equatable {
     }
   }
 
-  /// Richer header shown only while the card is expanded — the
-  /// extra status pill / duration chip / preview are welcome once the user
-  /// has opted into the detail view, but would be noise at rest.
   private var expandedHeader: some View {
     HStack(spacing: 10) {
-      Image(systemName: "hammer.fill")
-        .foregroundStyle(statusTint)
-      VStack(alignment: .leading, spacing: 4) {
+      VStack(alignment: .leading, spacing: 6) {
         Text(toolDisplayName(toolCard.toolName))
-          .font(.subheadline.weight(.semibold))
+          .font(.footnote.monospaced().weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
         HStack(spacing: 8) {
-          // Running state is surfaced globally by WorkActivityIndicator at the
-          // bottom of the chat; repeating it on every card just stacks clutter.
-          if toolCard.status != .running {
-            WorkTag(text: toolCard.status.rawValue.capitalized, icon: statusIcon, tint: statusTint)
-          }
+          WorkTag(text: toolCard.status.transcriptLabel, icon: icon(for: toolCard.status), tint: toolCard.status.transcriptTint)
           Text(formattedSessionDuration(startedAt: toolCard.startedAt, endedAt: toolCard.completedAt))
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(ADEColor.textMuted)
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(ADEColor.textSecondary)
         }
       }
-      Spacer()
+      Spacer(minLength: 4)
       Image(systemName: "chevron.up")
         .font(.caption.weight(.semibold))
         .foregroundStyle(ADEColor.textMuted)
-    }
-  }
-
-  var statusTint: Color {
-    switch toolCard.status {
-    case .running: return ADEColor.warning
-    case .completed: return ADEColor.success
-    case .failed: return ADEColor.danger
-    }
-  }
-
-  var statusIcon: String {
-    switch toolCard.status {
-    case .running: return "ellipsis.circle"
-    case .completed: return "checkmark.circle.fill"
-    case .failed: return "xmark.circle.fill"
     }
   }
 }
@@ -650,9 +642,9 @@ private func workWebSearchSources(
   // Actions render first (existing order/appearance); result hits merge in
   // afterwards, deduped by url so an openPage action and its result don't
   // double up. Cap and chip styling are unchanged.
-  let fromActions = (actions ?? []).map { (url: $0.url, title: $0.title) }
-  let fromResults = (results ?? []).map { (url: $0.url, title: $0.title) }
-  for hit in fromActions + fromResults {
+  let fromActions = (actions ?? []).lazy.map { (url: $0.url, title: $0.title) }
+  let fromResults = (results ?? []).lazy.map { (url: $0.url, title: $0.title) }
+  func append(_ hit: (url: String?, title: String?)) {
     guard let rawURL = hit.url?.trimmingCharacters(in: .whitespacesAndNewlines),
           !rawURL.isEmpty,
           let url = URL(string: rawURL),
@@ -660,7 +652,7 @@ private func workWebSearchSources(
           scheme == "http" || scheme == "https",
           seen.insert(rawURL).inserted
     else {
-      continue
+      return
     }
     sources.append(WorkWebSearchSource(
       id: rawURL,
@@ -669,13 +661,21 @@ private func workWebSearchSources(
       url: url
     ))
   }
-  return Array(sources.prefix(4))
+  for hit in fromActions {
+    append(hit)
+    if sources.count == 4 { return sources }
+  }
+  for hit in fromResults {
+    append(hit)
+    if sources.count == 4 { break }
+  }
+  return sources
 }
 
 private func workWebSearchSourceLabel(for url: URL, title: String?) -> String {
-  if let host = url.host?.replacingOccurrences(of: #"^www\."#, with: "", options: .regularExpression),
-     !host.isEmpty {
-    return host
+  if let host = url.host, !host.isEmpty {
+    if !host.hasPrefix("www.") { return host }
+    if host.count > 4 { return String(host.dropFirst(4)) }
   }
   let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
   if !trimmedTitle.isEmpty {
@@ -721,7 +721,7 @@ struct WorkRunInBackgroundButton: View {
         } label: {
           Label(moving ? "Moving…" : "Run in background", systemImage: "arrow.down.right.circle")
             .font(.caption.weight(.semibold))
-            .foregroundStyle(ADEColor.accent)
+            .foregroundStyle(ADEColor.accentText)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
@@ -876,7 +876,8 @@ struct WorkToolCallsPanelView: View {
         }
       }
       .padding(.vertical, 6)
-      .frame(minHeight: 44)
+      .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+      .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     if case .tool(let card) = member, let onRunInBackground, workCanRunInBackground(card) {
@@ -909,7 +910,7 @@ struct WorkToolCallsPanelView: View {
     switch member {
     case .tool(let card):
       return workToolArgPreview(toolName: card.toolName, argsText: card.argsText)
-        ?? workToolResultPreview(card.resultText)
+        ?? workToolResultPreview(card.resultText, limit: 256)
     case .command(let card):
       guard !card.command.isEmpty else { return nil }
       return workSummarizeInlineText(workRedactCommandLine(card.command), maxChars: 140)
@@ -943,8 +944,8 @@ struct WorkToolCallsPanelView: View {
 
   private func rowVerbColor(_ status: WorkToolCardStatus) -> Color {
     switch status {
-    case .failed: return ADEColor.danger
-    case .running: return ADEColor.textPrimary
+    case .failed: return ADEColor.dangerText
+    case .running: return ADEColor.workingText
     case .completed: return ADEColor.textMuted
     }
   }
@@ -1069,7 +1070,9 @@ struct WorkChangedFilesPanelView: View {
             Text("Undo")
               .font(.caption.weight(.semibold))
           }
-          .foregroundStyle(ADEColor.textMuted)
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(minWidth: 44, minHeight: 44)
+          .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
       }
@@ -1102,75 +1105,48 @@ struct WorkChangedFilesPanelView: View {
     Button {
       onToggleFile(file.id)
     } label: {
-      VStack(alignment: .leading, spacing: 4) {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-          Text(fileExtBadge(file.path))
-            .font(.system(size: 9, weight: .heavy, design: .monospaced))
-            .tracking(0.4)
-            .foregroundStyle(ADEColor.textMuted)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .overlay(
-              RoundedRectangle(cornerRadius: 3, style: .continuous)
-                .strokeBorder(ADEColor.glassBorder.opacity(0.6), lineWidth: 0.5)
-            )
-          Text(file.path)
-            .font(.caption.monospaced())
-            .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(1)
-            .truncationMode(.middle)
-          Spacer(minLength: 4)
-          if let kindLabel = fileKindLabel(file.kind) {
-            Text(kindLabel)
-              .font(.caption2.weight(.semibold))
-              .foregroundStyle(file.kind.lowercased() == "delete" ? ADEColor.danger.opacity(0.8) : ADEColor.textMuted)
-          }
-          if file.additions > 0 {
-            Text("+\(file.additions)")
-              .font(.caption.monospacedDigit())
-              .foregroundStyle(ADEColor.success.opacity(0.85))
-          }
-          if file.deletions > 0 {
-            Text("−\(file.deletions)")
-              .font(.caption.monospacedDigit())
-              .foregroundStyle(ADEColor.danger.opacity(0.85))
-          }
+      HStack(spacing: 8) {
+        WorkFileExtensionTag(text: fileExtBadge(file.path))
+        Text(file.path)
+          .font(.caption.monospaced())
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(1)
+          .truncationMode(.middle)
+        Spacer(minLength: 0)
+        if let kindLabel = fileKindLabel(file.kind) {
+          let deleted = ["delete", "remove"].contains(file.kind.lowercased())
+          Text(kindLabel)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(deleted ? ADEColor.dangerText : ADEColor.textSecondary)
         }
-        if expanded {
-          if file.diff.isEmpty {
-            Text("No diff payload available.")
-              .font(.caption.monospaced())
-              .foregroundStyle(ADEColor.textMuted)
-              .padding(.top, 6)
-          } else {
-            ScrollView([.horizontal, .vertical]) {
-              VStack(alignment: .leading, spacing: 1) {
-                ForEach(Array(file.diff.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) { _, line in
-                  let str = String(line)
-                  Text(str.isEmpty ? " " : str)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(diffLineTint(str))
-                }
-              }
-            }
-            .frame(maxHeight: 220)
-            .padding(.top, 6)
-          }
+        if file.additions > 0 {
+          Text("+\(file.additions)")
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(ADEColor.successText)
         }
+        if file.deletions > 0 {
+          Text("−\(file.deletions)")
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(ADEColor.dangerText)
+        }
+        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+          .font(.caption2.weight(.semibold))
+          .foregroundStyle(ADEColor.textMuted)
       }
-      .padding(.vertical, 6)
+      .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+      .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
-  }
-
-  // MARK: – Helpers
-
-  private func diffLineTint(_ line: String) -> Color {
-    if line.hasPrefix("+") && !line.hasPrefix("+++") { return ADEColor.success.opacity(0.9) }
-    if line.hasPrefix("-") && !line.hasPrefix("---") { return ADEColor.danger.opacity(0.9) }
-    if line.hasPrefix("@@") { return ADEColor.purpleAccent.opacity(0.8) }
-    return ADEColor.textSecondary
+    .buttonStyle(ADEPressableCardStyle())
+    if expanded {
+      if file.diff.isEmpty {
+        Text("No diff payload available.")
+          .font(.caption.monospaced())
+          .foregroundStyle(ADEColor.textMuted)
+      } else {
+        WorkInlineDiffPreview(path: file.path, diff: file.diff)
+          .padding(.bottom, 8)
+      }
+    }
   }
 
   private func fileExtBadge(_ path: String) -> String {
@@ -1194,17 +1170,27 @@ struct WorkChangedFilesPanelView: View {
   }
 }
 
-/// One-line summary of a tool result for the collapsed-card header. Returns
-/// the first non-empty line (trimmed) or `nil` when the result is empty.
-func workToolResultPreview(_ text: String?) -> String? {
-  guard let text, !text.isEmpty else { return nil }
-  for line in text.split(separator: "\n") {
-    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !trimmed.isEmpty {
-      return trimmed
-    }
+private struct WorkFileExtensionTag: View {
+  let text: String
+
+  var body: some View {
+    Text(text)
+      .font(.caption2.monospaced().weight(.semibold))
+      .foregroundStyle(ADEColor.textSecondary)
+      .lineLimit(1)
+      .padding(.horizontal, 6)
+      .padding(.vertical, 3)
+      .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
   }
-  return nil
+}
+
+/// A collapsed row only needs the start of the first nonempty line. Don't
+/// split a whole log or hand a single huge JSON line to the text layout engine.
+func workToolResultPreview(_ text: String?, limit: Int? = nil) -> String? {
+  guard let text, let start = text.firstIndex(where: { !$0.isWhitespace }) else { return nil }
+  let excerpt = limit.map { text[start...].prefix($0) } ?? text[start...]
+  let line = excerpt.prefix { !$0.isNewline }
+  return line.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 /// File paths and PR numbers mentioned by a tool call. Extracted from the
@@ -1219,17 +1205,12 @@ func workToolCardNavigationTargets(_ card: WorkToolCardModel) -> WorkNavigationT
 /// Returns the text to render in the result block, plus whether it was
 /// actually truncated. `expanded == true` always returns the full text.
 func workToolResultTruncate(_ text: String, expanded: Bool) -> (text: String, didTruncate: Bool) {
-  // `text.count` walks the whole string counting graphemes, and this runs on
-  // every body pass of every tool card. UTF-8 length is stored, and is always
-  // >= the character count, so a string that fits in UTF-8 bytes provably fits
-  // in characters — only the rare long result pays for the exact count.
-  guard !expanded, text.utf8.count > workToolResultTruncateLimit else {
+  // Stop as soon as the character limit is reached, including for multibyte text.
+  guard !expanded, text.utf8.count > workToolResultTruncateLimit,
+        let end = text.index(text.startIndex, offsetBy: workToolResultTruncateLimit, limitedBy: text.endIndex),
+        end < text.endIndex else {
     return (text, didTruncate: false)
   }
-  guard text.count > workToolResultTruncateLimit else {
-    return (text, didTruncate: false)
-  }
-  let end = text.index(text.startIndex, offsetBy: workToolResultTruncateLimit)
   return (String(text[..<end]) + "…", didTruncate: true)
 }
 
@@ -1284,8 +1265,9 @@ struct WorkStructuredOutputBlock: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      WorkOutputBlockHeader(title: title, copyText: fullText, showsOpen: isClipped)
+    VStack(alignment: .leading, spacing: 0) {
+      let clipped = isClipped
+      WorkOutputBlockHeader(title: title, copyText: fullText, showsOpen: clipped)
       // Clipped, not scrollable. A vertical scroll view nested inside the
       // transcript's own vertical scroll view competes for every drag that
       // starts on it, and it only ever clipped: there was no way to reach past
@@ -1299,8 +1281,8 @@ struct WorkStructuredOutputBlock: View {
         .frame(maxHeight: 180, alignment: .top)
         .clipped()
         .padding(10)
-      .background(ADEColor.recessedBackground.opacity(0.9), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-      .workOpensFullOutput(isClipped, title: title, text: fullText)
+        .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .workOpensFullOutput(clipped, title: title, text: fullText)
     }
   }
 }
@@ -1310,7 +1292,7 @@ struct WorkANSIOutputBlock: View {
   let text: String
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
+    VStack(alignment: .leading, spacing: 0) {
       WorkOutputBlockHeader(
         title: title,
         copyText: text,
@@ -1328,7 +1310,7 @@ struct WorkANSIOutputBlock: View {
       }
       .frame(maxHeight: 200)
       .padding(10)
-      .background(ADEColor.recessedBackground.opacity(0.9), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+      .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
   }
 }
@@ -1347,8 +1329,10 @@ struct WorkOutputBlockHeader: View {
   var body: some View {
     HStack(spacing: 6) {
       Text(title)
-        .font(.caption2.weight(.semibold))
-        .foregroundStyle(ADEColor.textMuted)
+        .font(.caption.monospaced().weight(.semibold))
+        .foregroundStyle(ADEColor.textSecondary)
+        .lineLimit(2)
+        .truncationMode(.middle)
       Spacer(minLength: 0)
       if showsOpen {
         WorkOpenFullOutputButton(
@@ -1370,12 +1354,12 @@ struct WorkOutputBlockHeader: View {
           Image(systemName: copied ? "checkmark" : "doc.on.doc")
           Text(copied ? "Copied" : "Copy")
         }
-        .font(.caption2.weight(.semibold))
-        .foregroundStyle(copied ? ADEColor.success : ADEColor.textSecondary)
-        .frame(minHeight: 44)
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(copied ? ADEColor.successText : ADEColor.accentText)
+        .frame(minWidth: 44, minHeight: 44)
         .contentShape(Rectangle())
       }
-      .buttonStyle(.plain)
+      .buttonStyle(ADEPressableCardStyle())
       .accessibilityLabel(copied ? "Copied to clipboard" : "Copy \(title.lowercased())")
     }
   }
@@ -1400,12 +1384,12 @@ struct WorkDiffCopyButton: View {
         Image(systemName: copied ? "checkmark" : "doc.on.doc")
         Text(copied ? "Copied" : "Copy")
       }
-      .font(.caption2.weight(.semibold))
-      .foregroundStyle(copied ? ADEColor.success : ADEColor.textSecondary)
-      .frame(minHeight: 44)
+      .font(.caption.weight(.semibold))
+      .foregroundStyle(copied ? ADEColor.successText : ADEColor.accentText)
+      .frame(minWidth: 44, minHeight: 44)
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(ADEPressableCardStyle())
     .accessibilityLabel(copied ? "Copied to clipboard" : "Copy diff for \(label)")
   }
 }
@@ -1414,7 +1398,7 @@ struct WorkCommandCardView: View, Equatable {
   /// Row-level gate: the card only redraws when its model or its expansion
   /// changes. Expansion lives in the session's central set, not in `@State`, so
   /// it has to be part of the compare.
-  static func == (lhs: WorkCommandCardView, rhs: WorkCommandCardView) -> Bool {
+  nonisolated static func == (lhs: WorkCommandCardView, rhs: WorkCommandCardView) -> Bool {
     lhs.card == rhs.card && lhs.isExpanded == rhs.isExpanded
   }
 
@@ -1423,84 +1407,67 @@ struct WorkCommandCardView: View, Equatable {
   let onToggle: () -> Void
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      Button {
-        onToggle()
-      } label: {
-        HStack(alignment: .top, spacing: 10) {
-          Image(systemName: statusIcon)
-            .foregroundStyle(statusTint)
-            .frame(width: 28, height: 28)
-            .background(statusTint.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-          VStack(alignment: .leading, spacing: 4) {
-            Text("Command")
-              .font(.subheadline.weight(.semibold))
+    let command = workRedactCommandLine(card.command)
+    let tint = card.status.transcriptTint
+    VStack(alignment: .leading, spacing: 6) {
+      Button(action: onToggle) {
+        VStack(alignment: .leading, spacing: 8) {
+          HStack(spacing: 8) {
+            Label("Command", systemImage: "terminal")
+              .font(.footnote.monospaced().weight(.semibold))
               .foregroundStyle(ADEColor.textPrimary)
-            Text(workRedactCommandLine(card.command))
-              .font(.caption.monospaced())
-              .foregroundStyle(ADEColor.textSecondary)
-              .textSelection(.enabled)
-            if !isExpanded, let preview = workToolResultPreview(card.output) {
-              Text(preview)
-                .font(.caption2.monospaced())
-                .foregroundStyle(ADEColor.textMuted)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            }
-          }
-
-          Spacer(minLength: 8)
-          VStack(alignment: .trailing, spacing: 6) {
+            Spacer(minLength: 0)
             Text(relativeTimestamp(card.timestamp))
-              .font(.caption2)
+              .font(.caption2.monospacedDigit())
               .foregroundStyle(ADEColor.textMuted)
             Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
               .font(.caption.weight(.semibold))
-              .foregroundStyle(ADEColor.textMuted)
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+          Text(command)
+            .font(.footnote.monospaced())
+            .foregroundStyle(ADEColor.textPrimary)
+            .textSelection(.enabled)
+            .multilineTextAlignment(.leading)
+          if !isExpanded, let preview = workToolResultPreview(card.output, limit: 256) {
+            Text(preview)
+              .font(.caption.monospaced())
+              .foregroundStyle(ADEColor.textSecondary)
+              .lineLimit(1)
+          }
+          if !card.cwd.isEmpty {
+            Label(card.cwd, systemImage: "folder")
+              .font(.caption.monospaced())
+              .foregroundStyle(ADEColor.textSecondary)
+              .lineLimit(1)
+              .truncationMode(.middle)
+          }
+          WorkPillWrapLayout(spacing: 6, lineSpacing: 4, wrapsBeforeCutting: true) {
+            WorkTag(text: card.status.transcriptLabel, icon: icon(for: card.status), tint: tint)
+            if let exitCode = card.exitCode {
+              WorkTag(text: "Exit \(exitCode)", icon: exitCode == 0 ? "checkmark.circle" : "xmark.circle", tint: exitCode == 0 ? ADEColor.successText : ADEColor.dangerText)
+            }
+            if let durationMs = card.durationMs {
+              WorkTag(text: formattedDuration(milliseconds: durationMs), icon: "clock", tint: ADEColor.textSecondary)
+            }
           }
         }
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
       }
-      .buttonStyle(.plain)
-
-      HStack(spacing: 8) {
-        if card.status != .running {
-          WorkTag(text: card.status.rawValue.capitalized, icon: statusIcon, tint: statusTint)
-        }
-        if !card.cwd.isEmpty {
-          WorkTag(text: card.cwd, icon: "folder", tint: ADEColor.textSecondary)
-        }
-        if let exitCode = card.exitCode {
-          WorkTag(text: "Exit \(exitCode)", icon: exitCode == 0 ? "checkmark.circle" : "xmark.circle", tint: exitCode == 0 ? ADEColor.success : ADEColor.danger)
-        }
-        if let durationMs = card.durationMs {
-          WorkTag(text: formattedDuration(milliseconds: durationMs), icon: "clock", tint: ADEColor.textSecondary)
-        }
-      }
+      .buttonStyle(ADEPressableCardStyle())
 
       if isExpanded && !card.output.isEmpty {
         WorkANSIOutputBlock(title: "Output", text: card.output)
       }
     }
-    .padding(14)
-    .background(ADEColor.cardBackground.opacity(0.45), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    .overlay(
-      RoundedRectangle(cornerRadius: 16, style: .continuous)
-        .stroke(ADEColor.glassBorder, lineWidth: 1)
-    )
+    .padding(12)
+    .workTranscriptSurface(stripe: card.status == .completed ? nil : tint)
     .accessibilityElement(children: .combine)
     .accessibilityLabel("Command, \(card.status.rawValue). Tap to \(isExpanded ? "collapse" : "expand") output.")
     .workCollapsedCardPeek(enabled: !isExpanded && !card.output.isEmpty, onExpand: onToggle) {
-      WorkANSIOutputBlock(title: workRedactCommandLine(card.command), text: card.output)
+      WorkANSIOutputBlock(title: command, text: card.output)
     }
-  }
-
-  var statusTint: Color {
-    color(for: card.status)
-  }
-
-  var statusIcon: String {
-    icon(for: card.status)
   }
 }
 
@@ -1508,52 +1475,19 @@ struct WorkDiffOutputBlock: View {
   let title: String
   let diff: String
 
-  private var isClipped: Bool {
-    workOutputBoxOverflows(diff, lineCapacity: workDiffOutputBoxLineCapacity, columnCapacity: nil)
-  }
-
   var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      WorkOutputBlockHeader(
-        title: title,
-        copyText: diff,
-        showsOpen: isClipped,
-        viewerKind: .diff
-      )
-      // Horizontal only: the vertical axis competed with the transcript's own
-      // scroll view for drags that started on the diff, and only clipped.
-      ScrollView(.horizontal) {
-        VStack(alignment: .leading, spacing: 2) {
-          ForEach(Array(diff.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
-            Text(line.isEmpty ? " " : line)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .font(.system(.caption, design: .monospaced))
-              .foregroundStyle(diffLineColor(for: line))
-              .padding(.horizontal, 8)
-              .padding(.vertical, 2)
-              .background(diffLineBackground(for: line))
-              .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-          }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-      }
-      .frame(maxHeight: 220, alignment: .top)
-      .clipped()
-      .padding(10)
-      .background(ADEColor.recessedBackground.opacity(0.9), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-      .workOpensFullOutput(isClipped, title: title, text: diff, kind: .diff)
+    let clipped = workOutputBoxOverflows(diff, lineCapacity: workDiffOutputBoxLineCapacity, columnCapacity: nil)
+    VStack(alignment: .leading, spacing: 0) {
+      WorkOutputBlockHeader(title: title, copyText: diff, showsOpen: clipped, viewerKind: .diff)
+      WorkDiffLines(diff: diff, capacity: workDiffOutputBoxLineCapacity, height: 220, linePadding: 2)
+        .workOpensFullOutput(clipped, title: title, text: diff, kind: .diff)
     }
   }
 }
 
 struct WorkInlineDiffPreview: View {
-  /// File path this diff belongs to. Titles the viewer.
   var path: String? = nil
   let diff: String
-
-  private var isClipped: Bool {
-    workOutputBoxOverflows(diff, lineCapacity: workInlineDiffPreviewLineCapacity, columnCapacity: nil)
-  }
 
   private var viewerTitle: String {
     guard let path, !path.isEmpty else { return "Diff" }
@@ -1561,53 +1495,62 @@ struct WorkInlineDiffPreview: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 4) {
-      HStack(spacing: 6) {
+    let title = viewerTitle
+    let clipped = workOutputBoxOverflows(diff, lineCapacity: workInlineDiffPreviewLineCapacity, columnCapacity: nil)
+    VStack(alignment: .leading, spacing: 0) {
+      HStack(spacing: 8) {
+        Text("Diff")
+          .font(.caption.monospaced().weight(.semibold))
+          .foregroundStyle(ADEColor.textSecondary)
         Spacer(minLength: 0)
-        if isClipped {
-          WorkOpenFullOutputButton(
-            title: viewerTitle,
-            subtitle: path,
-            text: diff,
-            kind: .diff
-          )
+        if clipped {
+          WorkOpenFullOutputButton(title: title, subtitle: path, text: diff, kind: .diff)
         }
-        WorkDiffCopyButton(diff: diff, label: viewerTitle)
+        WorkDiffCopyButton(diff: diff, label: title)
       }
-      .padding(.leading, 18)
-
-      diffBody
-        .workOpensFullOutput(isClipped, title: viewerTitle, subtitle: path, text: diff, kind: .diff)
-    }
-  }
-
-  private var diffBody: some View {
-    ScrollView(.horizontal) {
-      LazyVStack(alignment: .leading, spacing: 2) {
-        ForEach(Array(diff.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
-          Text(line.isEmpty ? " " : line)
-            .font(.system(.caption, design: .monospaced))
-            .foregroundStyle(diffLineColor(for: line))
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-      }
-      .frame(maxWidth: .infinity, alignment: .leading)
-    }
-    .frame(maxHeight: 320, alignment: .top)
-    .clipped()
-    .padding(.top, 8)
-    .padding(.leading, 18)
-    .overlay(alignment: .topLeading) {
-      Rectangle()
-        .fill(ADEColor.glassBorder.opacity(0.55))
-        .frame(height: 1)
-        .padding(.leading, 18)
+      WorkDiffLines(diff: diff, capacity: workInlineDiffPreviewLineCapacity, height: 320, linePadding: 0)
+        .workOpensFullOutput(clipped, title: title, subtitle: path, text: diff, kind: .diff)
     }
   }
 }
 
+private struct WorkDiffLines: View {
+  let diff: String
+  let capacity: Int
+  let height: CGFloat
+  let linePadding: CGFloat
+  @Environment(\.workOutputViewer) private var viewer
+
+  var body: some View {
+    // The last slice holds the unseen suffix without copying it. A standalone
+    // activity sheet without a viewer still needs to scroll through every line.
+    let limit = viewer == nil ? Int.max : capacity
+    let lines = diff.split(maxSplits: limit, omittingEmptySubsequences: false) {
+      $0 == "\n" || $0 == "\r\n"
+    }.prefix(limit)
+    ScrollView(viewer == nil ? [.horizontal, .vertical] : .horizontal) {
+      LazyVStack(alignment: .leading, spacing: 1) {
+        ForEach(lines.indices, id: \.self) { index in
+          let line = String(lines[index])
+          Text(line.isEmpty ? " " : line)
+            .font(.caption.monospaced())
+            .foregroundStyle(line.hasPrefix("@@") ? ADEColor.syntaxKeyword : diffLineColor(for: line))
+            .padding(.horizontal, 8)
+            .padding(.vertical, linePadding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(diffLineBackground(for: line))
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, maxHeight: height, alignment: .topLeading)
+    .clipped()
+    .padding(.vertical, 8)
+    .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+  }
+}
+
 struct WorkFileChangeCardView: View, Equatable {
-  static func == (lhs: WorkFileChangeCardView, rhs: WorkFileChangeCardView) -> Bool {
+  nonisolated static func == (lhs: WorkFileChangeCardView, rhs: WorkFileChangeCardView) -> Bool {
     lhs.card == rhs.card && lhs.isExpanded == rhs.isExpanded
   }
 
@@ -1616,36 +1559,19 @@ struct WorkFileChangeCardView: View, Equatable {
   let onToggle: () -> Void
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  private var diffStats: (additions: Int, deletions: Int) {
-    aggregateDiffStats(card.diff)
-  }
-
-  private var hasDiff: Bool {
-    !card.diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-  }
-
-  /// Sighted users see no `+N / -N` badges for a shortened diff because both
-  /// counts are zero. VoiceOver would otherwise read the same zeros as a fact
-  /// about the change ("0 additions, 0 deletions") instead of the absence of a
-  /// measurement, so it gets the reason instead.
-  /// A shortened diff has no trustworthy counts, so neither badge is drawn —
-  /// the delete-kind branch would otherwise still render `-0` and contradict the
-  /// VoiceOver label right beside it.
-  private var showsChangeCounts: Bool {
-    !workDiffWasShortened(card.diff)
-  }
-
-  private var changeCountDescription: String {
-    workDiffWasShortened(card.diff)
-      ? "Change counts unavailable, diff was shortened"
-      : "\(diffStats.additions) additions, \(diffStats.deletions) deletions"
-  }
-
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
+    // One pass for both labels and VoiceOver. A shortened diff has no
+    // trustworthy counts, even for a deletion that would otherwise show -0.
+    let hasDiff = card.diff.contains { !$0.isWhitespace }
+    let showsChangeCounts = !workDiffWasShortened(card.diff)
+    let diffStats = showsChangeCounts ? aggregateDiffStats(card.diff) : (additions: 0, deletions: 0)
+    let changeCountDescription = showsChangeCounts
+      ? "\(diffStats.additions) additions, \(diffStats.deletions) deletions"
+      : "Change counts unavailable, diff was shortened"
+    VStack(alignment: .leading, spacing: 0) {
       Button {
         guard hasDiff else { return }
-        withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
+        withAnimation(reduceMotion ? nil : ADEMotion.quick(reduceMotion: reduceMotion)) {
           onToggle()
         }
       } label: {
@@ -1655,15 +1581,10 @@ struct WorkFileChangeCardView: View, Equatable {
             .foregroundStyle(ADEColor.textMuted)
             .frame(width: 10)
 
-          Text(fileExtensionBadge)
-            .font(.caption2.weight(.semibold).monospaced())
-            .foregroundStyle(ADEColor.textSecondary)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 2)
-            .overlay(
-              RoundedRectangle(cornerRadius: 3, style: .continuous)
-                .stroke(ADEColor.glassBorder.opacity(0.8), lineWidth: 1)
-            )
+          if card.status != .completed {
+            WorkToolStatusGlyph(status: card.status)
+          }
+          WorkFileExtensionTag(text: fileExtensionBadge)
 
           Text(card.path)
             .font(.caption.monospaced())
@@ -1677,17 +1598,18 @@ struct WorkFileChangeCardView: View, Equatable {
           if showsChangeCounts, diffStats.additions > 0 {
             Text("+\(diffStats.additions)")
               .font(.caption.monospaced())
-              .foregroundStyle(ADEColor.success)
+              .foregroundStyle(ADEColor.successText)
           }
           if showsChangeCounts, diffStats.deletions > 0 || card.kind.lowercased() == "delete" {
             Text("-\(diffStats.deletions)")
               .font(.caption.monospaced())
-              .foregroundStyle(ADEColor.danger)
+              .foregroundStyle(ADEColor.dangerText)
           }
         }
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .contentShape(Rectangle())
       }
-      .buttonStyle(.plain)
+      .buttonStyle(ADEPressableCardStyle())
       .disabled(!hasDiff)
 
       if isExpanded {
@@ -1701,7 +1623,9 @@ struct WorkFileChangeCardView: View, Equatable {
         }
       }
     }
-    .padding(.vertical, 4)
+    .padding(.horizontal, 12)
+    .padding(.bottom, isExpanded ? 12 : 0)
+    .workTranscriptSurface(stripe: card.status == .completed ? nil : card.status.transcriptTint)
     .accessibilityElement(children: .combine)
     .accessibilityLabel("File change, \(card.path), \(changeCountDescription). \(hasDiff ? "Tap to \(isExpanded ? "collapse" : "expand") diff." : "No diff payload available.")")
     .workCollapsedCardPeek(enabled: !isExpanded && hasDiff, onExpand: onToggle) {
@@ -1717,7 +1641,7 @@ struct WorkFileChangeCardView: View, Equatable {
 }
 
 struct WorkEventCardView: View, Equatable {
-  static func == (lhs: WorkEventCardView, rhs: WorkEventCardView) -> Bool {
+  nonisolated static func == (lhs: WorkEventCardView, rhs: WorkEventCardView) -> Bool {
     lhs.card == rhs.card
   }
 
@@ -1808,7 +1732,7 @@ struct WorkEventCardView: View, Equatable {
     let normalized = card.metadata.first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
     let isFailure = normalized == "failed"
     let isInterrupted = normalized == "interrupted"
-    let tint = isFailure ? ADEColor.danger : (isInterrupted ? ADEColor.warning : ADEColor.textMuted)
+    let tint = isFailure ? ADEColor.dangerText : (isInterrupted ? ADEColor.warningText : ADEColor.textSecondary)
 
     return HStack(alignment: .center, spacing: 8) {
       Image(systemName: isFailure ? "xmark.circle.fill" : "pause.circle.fill")
@@ -1826,7 +1750,7 @@ struct WorkEventCardView: View, Equatable {
         .font(.caption2)
         .foregroundStyle(ADEColor.textMuted)
     }
-    .foregroundStyle(tint.opacity(0.9))
+    .foregroundStyle(tint)
     .padding(.horizontal, 10)
     .padding(.vertical, 6)
     .background(tint.opacity(isFailure || isInterrupted ? 0.05 : 0.0), in: Capsule(style: .continuous))
@@ -1917,7 +1841,7 @@ struct WorkEventCardView: View, Equatable {
               WorkReferenceChip(
                 label: "PR #\(number)",
                 systemImage: "arrow.triangle.pull",
-                tint: ADEColor.accent,
+                tint: ADEColor.accentText,
                 action: { onOpenPr?(number) }
               )
               .disabled(onOpenPr == nil)
@@ -1927,12 +1851,7 @@ struct WorkEventCardView: View, Equatable {
         }
       }
     }
-    .padding(12)
-    .background(ADEColor.cardBackground.opacity(0.4), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    .overlay(
-      RoundedRectangle(cornerRadius: 14, style: .continuous)
-        .stroke(ADEColor.glassBorder, lineWidth: 1)
-    )
+    .adeKitCard(padding: 12)
     .accessibilityElement(children: .combine)
     .accessibilityLabel([card.title, card.body, card.bullets.joined(separator: ", ")].compactMap { $0 }.joined(separator: ". "))
   }
@@ -2098,7 +2017,7 @@ struct WorkTurnHealthCardView: View {
       if let failureText {
         Text(failureText)
           .font(.caption)
-          .foregroundStyle(ADEColor.danger)
+          .foregroundStyle(ADEColor.dangerText)
           .fixedSize(horizontal: false, vertical: true)
           .padding(.leading, 28)
       }
@@ -2112,11 +2031,7 @@ struct WorkTurnHealthCardView: View {
     .padding(.vertical, 9)
     .padding(.leading, 12)
     .padding(.trailing, 9)
-    .background(ADEColor.cardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    .overlay(
-      RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .stroke(ADEColor.glassBorder, lineWidth: 1)
-    )
+    .workTranscriptSurface(stripe: failureText == nil ? ADEColor.warningText : ADEColor.dangerText)
     .accessibilityElement(children: .contain)
     .accessibilityLabel("\(title): \(summary)")
   }
@@ -2152,7 +2067,7 @@ struct WorkTurnHealthCardView: View {
           Image(systemName: "ellipsis")
             .font(.footnote.weight(.semibold))
             .foregroundStyle(ADEColor.textSecondary)
-            .frame(width: 34, height: 34)
+            .frame(width: 44, height: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -2190,7 +2105,7 @@ struct WorkTurnHealthCardView: View {
       }
       .foregroundStyle(primary ? primaryFill.label : ADEColor.textPrimary)
       .padding(.horizontal, 13)
-      .frame(maxWidth: fill ? .infinity : nil, minHeight: 34)
+      .frame(maxWidth: fill ? .infinity : nil, minHeight: 44)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -2304,7 +2219,7 @@ struct WorkTurnDiagnosticsDisclosureView: View {
           VStack(alignment: .leading, spacing: 2) {
             Label(warning.title, systemImage: warning.icon)
               .font(.caption.weight(.semibold))
-              .foregroundStyle(ADEColor.warning)
+              .foregroundStyle(ADEColor.warningText)
             Text(warning.message)
               .font(.caption2)
               .foregroundStyle(ADEColor.textSecondary)
@@ -2346,14 +2261,14 @@ struct WorkTurnDiagnosticsDisclosureView: View {
       HStack(spacing: 6) {
         Image(systemName: card.icon)
           .font(.caption2.weight(.semibold))
-          .foregroundStyle(card.tint == .warning ? ADEColor.warning : ADEColor.textMuted)
+          .foregroundStyle(card.tint == .warning ? ADEColor.warningText : ADEColor.textMuted)
         Text(summary)
           .font(.caption)
           .foregroundStyle(ADEColor.textSecondary)
           .lineLimit(1)
           .truncationMode(.tail)
       }
-      .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+      .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
       .contentShape(Rectangle())
     }
     .padding(.horizontal, 2)
@@ -2399,9 +2314,9 @@ struct WorkResolvedQuestionCard: View {
   /// a freeform/typed answer, a decline, or a secure-response question (a
   /// secret answer must never surface, even as a matched option label).
   private var chosenOption: WorkPendingQuestionOption? {
-    guard let model, !isDeclined else { return nil }
+    guard let model, !isDeclined, let normalized = resolution?.lowercased() else { return nil }
     for question in model.questions where !question.isSecret {
-      if let match = question.options.first(where: { isSelected($0) }) {
+      if let match = question.options.first(where: { isSelected($0, normalized: normalized) }) {
         return match
       }
     }
@@ -2434,13 +2349,13 @@ struct WorkResolvedQuestionCard: View {
   }
 
   private var collapsedTint: Color {
-    isDeclined ? ADEColor.textMuted : ADEColor.success
+    isDeclined ? ADEColor.textSecondary : ADEColor.successText
   }
 
   /// One-line summary mirroring Claude Code's resolved-question row: the chosen
   /// option, a truncated typed answer, a decline, or a bare count for multiple
   /// questions. Secret answers collapse to "Answered" and are never echoed.
-  private var collapsedText: String {
+  private func collapsedText(chosenOption: WorkPendingQuestionOption?) -> String {
     if isDeclined {
       return pendingInputResolutionLabel(for: (resolution ?? "declined").lowercased())
     }
@@ -2463,13 +2378,14 @@ struct WorkResolvedQuestionCard: View {
   }
 
   var body: some View {
+    let chosen = chosenOption
     HStack(spacing: 8) {
       Image(systemName: collapsedIcon)
         .font(.system(size: 14, weight: .semibold))
         .foregroundStyle(collapsedTint)
-      Text(collapsedText)
-        .font(.caption)
-        .foregroundStyle(ADEColor.textSecondary)
+      Text(collapsedText(chosenOption: chosen))
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(ADEColor.textPrimary)
         .lineLimit(1)
         .truncationMode(.tail)
       Spacer(minLength: 8)
@@ -2479,25 +2395,19 @@ struct WorkResolvedQuestionCard: View {
     }
     .padding(.horizontal, 12)
     .padding(.vertical, 9)
-    .background(ADEColor.cardBackground.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    .overlay(
-      RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .stroke(collapsedTint.opacity(0.20), lineWidth: 0.8)
-    )
+    .workTranscriptSurface(radius: 12)
     .accessibilityElement(children: .combine)
-    .accessibilityLabel(accessibilityText)
+    .accessibilityLabel(accessibilityText(chosenOption: chosen))
   }
 
-  private func isSelected(_ option: WorkPendingQuestionOption) -> Bool {
-    guard let resolution, !isDeclined else { return false }
-    let normalized = resolution.lowercased()
+  private func isSelected(_ option: WorkPendingQuestionOption, normalized: String) -> Bool {
     if normalized == option.value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
       return true
     }
     return normalized == option.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
   }
 
-  private var accessibilityText: String {
+  private func accessibilityText(chosenOption: WorkPendingQuestionOption?) -> String {
     var parts: [String] = ["\(workChatSurfaceProviderName(resolvedProvider)) asked."]
     if let model {
       for question in model.questions where !question.question.isEmpty {
@@ -2563,11 +2473,13 @@ struct WorkResolvedPlanCard: View {
               Image(systemName: "arrow.down.left.and.arrow.up.right")
                 .font(.system(size: 9, weight: .bold))
               Text("View full plan")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.caption.weight(.semibold))
             }
-            .foregroundStyle(accent)
+            .foregroundStyle(ADEColor.accentText)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
           }
-          .buttonStyle(.plain)
+          .buttonStyle(ADEPressableCardStyle())
           .accessibilityLabel("View full plan")
 
           Spacer(minLength: 8)
@@ -2582,12 +2494,7 @@ struct WorkResolvedPlanCard: View {
         resolutionPill
       }
     }
-    .padding(14)
-    .background(ADEColor.cardBackground.opacity(0.45), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    .overlay(
-      RoundedRectangle(cornerRadius: 14, style: .continuous)
-        .stroke(accent.opacity(0.22), lineWidth: 1)
-    )
+    .adeKitCard()
     .sheet(isPresented: $planExpanded) {
       if let plan {
         WorkPlanFullScreenView(plan: plan, fallbackProvider: fallbackProvider)
@@ -2609,11 +2516,11 @@ struct WorkResolvedPlanCard: View {
       )
       Text("\(workChatSurfaceProviderName(resolvedProvider)) · Plan")
         .font(.caption.weight(.semibold))
-        .foregroundStyle(accent)
+        .foregroundStyle(ADEColor.textSecondary)
       Spacer(minLength: 8)
       Image(systemName: "list.bullet.clipboard")
         .font(.system(size: 12, weight: .semibold))
-        .foregroundStyle(accent.opacity(0.45))
+        .foregroundStyle(ADEColor.textMuted)
     }
   }
 
@@ -2621,7 +2528,7 @@ struct WorkResolvedPlanCard: View {
   private var resolutionPill: some View {
     if let resolution {
       let key = resolution.lowercased()
-      let tint = pendingInputResolutionTint(for: key).color
+      let tint = pendingInputResolutionTint(for: key).transcriptText
       HStack(spacing: 5) {
         Image(systemName: pendingInputResolutionIcon(for: key))
           .font(.system(size: 11, weight: .semibold))
@@ -2648,7 +2555,9 @@ struct WorkResolvedPlanCard: View {
   /// A compact preview of the plan markdown for the collapsed card — the full
   /// text is available in the expand sheet.
   private func planPreviewText(_ text: String) -> String {
-    let lines = text.components(separatedBy: .newlines)
+    // A review can run to many pages. Only inspect the first six lines
+    // and enough of the seventh to tell whether there is more.
+    let lines = text.prefix(401).split(maxSplits: 6, omittingEmptySubsequences: false, whereSeparator: \.isNewline)
     var preview = lines.prefix(6).joined(separator: "\n")
     if preview.count > 400 {
       preview = String(preview.prefix(400)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
@@ -2691,15 +2600,18 @@ struct WorkResolvedApprovalChip: View {
         tint: accent,
         size: 14
       )
-      Image(systemName: isResolved ? pendingInputResolutionIcon(for: resolutionKey) : "checkmark.shield")
-        .font(.system(size: 11, weight: .bold))
-        .foregroundStyle(statusTint)
-      Text(statusLabel)
-        .font(.caption2.monospaced().weight(.medium))
-        .foregroundStyle(statusTint)
+      HStack(spacing: 4) {
+        Image(systemName: isResolved ? pendingInputResolutionIcon(for: resolutionKey) : "checkmark.shield")
+        Text(statusLabel)
+      }
+      .font(.caption2.monospaced().weight(.semibold))
+      .foregroundStyle(statusTint)
+      .padding(.horizontal, 7)
+      .padding(.vertical, 4)
+      .background(statusTint.opacity(0.08), in: Capsule())
       if let description = card.body, !description.isEmpty {
         Text(description)
-          .font(.caption2)
+          .font(.caption.monospaced())
           .foregroundStyle(ADEColor.textMuted)
           .lineLimit(1)
           .truncationMode(.tail)
@@ -2717,7 +2629,7 @@ struct WorkResolvedApprovalChip: View {
   }
 
   private var statusTint: Color {
-    isResolved ? pendingInputResolutionTint(for: resolutionKey).color : ADEColor.textMuted
+    isResolved ? pendingInputResolutionTint(for: resolutionKey).transcriptText : ADEColor.textMuted
   }
 
   private var statusLabel: String {
@@ -2741,7 +2653,7 @@ struct WorkAutoReviewRow: View {
   @State private var whyExpanded = false
   @State private var approveSent = false
 
-  private var tint: Color { review.blocked ? ADEColor.warning : ADEColor.accent.opacity(0.75) }
+  private var tint: Color { review.started ? ADEColor.workingText : (review.blocked ? ADEColor.warningText : ADEColor.successText) }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {
@@ -2757,7 +2669,7 @@ struct WorkAutoReviewRow: View {
             .accessibilityHidden(true)
         }
         Text(review.headline)
-          .font(.caption2.monospaced().weight(.medium))
+          .font(.caption.monospaced().weight(.semibold))
           .foregroundStyle(tint)
           .lineLimit(1)
           .minimumScaleFactor(0.85)
@@ -2771,16 +2683,18 @@ struct WorkAutoReviewRow: View {
           } label: {
             Text(approveSent ? "Approval sent" : "Approve anyway")
               .font(.caption2.weight(.medium))
-              .foregroundStyle(ADEColor.warning)
+              .foregroundStyle(ADEColor.warningText)
               .padding(.horizontal, 8)
               .padding(.vertical, 3)
               .overlay(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                   .stroke(ADEColor.warning.opacity(0.35), lineWidth: 0.6)
               )
-              .fixedSize()
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(minHeight: 44)
+              .contentShape(Rectangle())
           }
-          .buttonStyle(.plain)
+          .buttonStyle(ADEPressableCardStyle())
           .disabled(approveSent)
           .accessibilityHint("Approves one retry. Codex reads it in the running turn, or on its next one.")
           .accessibilityIdentifier("Work.Chat.AutoReview.ApproveAnyway")
@@ -2800,10 +2714,12 @@ struct WorkAutoReviewRow: View {
           whyExpanded.toggle()
         } label: {
           Text(whyExpanded ? "Hide why" : "Why")
-            .font(.caption2)
-            .foregroundStyle(ADEColor.textMuted)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.accentText)
+            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ADEPressableCardStyle())
         if whyExpanded {
           Text(rationale)
             .font(.caption2)
@@ -2816,14 +2732,7 @@ struct WorkAutoReviewRow: View {
     .padding(.horizontal, 10)
     .padding(.vertical, 6)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(
-      RoundedRectangle(cornerRadius: 8, style: .continuous)
-        .fill((review.blocked ? ADEColor.warning : ADEColor.accent).opacity(0.05))
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: 8, style: .continuous)
-        .stroke((review.blocked ? ADEColor.warning : ADEColor.accent).opacity(0.18), lineWidth: 0.5)
-    )
+    .workTranscriptSurface(stripe: review.blocked || review.started ? tint : nil, radius: 12)
     .accessibilityElement(children: .contain)
     .accessibilityLabel([review.headline, review.action].compactMap { $0 }.joined(separator: ". "))
     .accessibilityIdentifier("Work.Chat.AutoReview")
@@ -2853,7 +2762,7 @@ struct WorkProposedPlanCard: View {
   }
 
   private var inProgress: Int {
-    steps.filter { normalize($0.status) == .inProgress }.count
+    steps.count(where: { normalize($0.status) == .inProgress })
   }
 
   private var progressFraction: Double {
@@ -2870,14 +2779,7 @@ struct WorkProposedPlanCard: View {
         collapsedRow
       }
     }
-    .background(
-      RoundedRectangle(cornerRadius: 16, style: .continuous)
-        .fill(ADEColor.cardBackground.opacity(0.45))
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: 16, style: .continuous)
-        .stroke(ADEColor.brandClaude.opacity(0.22), lineWidth: 1)
-    )
+    .adeKitCard(padding: nil)
     .accessibilityElement(children: .combine)
     .accessibilityLabel(isExpanded ? accessibilitySummary : workPlanCardCollapsedAccessibilityLabel(card))
     .workCollapsedCardPeek(enabled: !isExpanded, onExpand: onToggle) {
@@ -2888,7 +2790,7 @@ struct WorkProposedPlanCard: View {
   private var collapsedRow: some View {
     WorkCollapsedCardRow(
       systemImage: "list.bullet.clipboard",
-      glyphTint: ADEColor.brandClaude,
+      glyphTint: ADEColor.workingText,
       summary: workPlanCardCollapsedSummary(card),
       chips: workPlanCardCollapsedProgressLabel(card).map { label in
         [
@@ -2932,9 +2834,9 @@ struct WorkProposedPlanCard: View {
     HStack(alignment: .center, spacing: 10) {
       Image(systemName: "list.bullet.clipboard")
         .font(.system(size: 13, weight: .semibold))
-        .foregroundStyle(ADEColor.brandClaude)
+        .foregroundStyle(ADEColor.workingText)
         .frame(width: 28, height: 28)
-        .background(ADEColor.brandClaude.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(ADEColor.workingText.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
       VStack(alignment: .leading, spacing: 2) {
         Text("Plan")
@@ -2950,34 +2852,21 @@ struct WorkProposedPlanCard: View {
       if !steps.isEmpty {
         Text("\(completed)/\(steps.count)")
           .font(.caption.weight(.semibold).monospacedDigit())
-          .foregroundStyle(progressFraction == 1 ? ADEColor.success : ADEColor.brandClaude)
+          .foregroundStyle(progressFraction == 1 ? ADEColor.successText : ADEColor.workingText)
       }
 
       Image(systemName: "chevron.down")
         .font(.system(size: 10, weight: .semibold))
         .foregroundStyle(ADEColor.textMuted)
     }
+    .frame(minHeight: 44)
     .contentShape(Rectangle())
     .onTapGesture { onToggle() }
   }
 
   private var progressBar: some View {
-    GeometryReader { geo in
-      ZStack(alignment: .leading) {
-        Capsule(style: .continuous)
-          .fill(ADEColor.border.opacity(0.2))
-        Capsule(style: .continuous)
-          .fill(
-            LinearGradient(
-              colors: [ADEColor.brandClaude, ADEColor.brandClaude.opacity(0.6)],
-              startPoint: .leading,
-              endPoint: .trailing
-            )
-          )
-          .frame(width: max(6, geo.size.width * progressFraction))
-      }
-    }
-    .frame(height: 4)
+    let fraction = progressFraction
+    return ADEKitMeter(fraction: fraction, color: fraction == 1 ? ADEColor.success : ADEColor.workingText)
   }
 
   @ViewBuilder
@@ -3006,7 +2895,7 @@ struct WorkProposedPlanCard: View {
 
       Text("\(index)")
         .font(.caption2.monospacedDigit())
-        .foregroundStyle(ADEColor.textMuted.opacity(0.6))
+        .foregroundStyle(ADEColor.textMuted)
     }
     .padding(.vertical, 4)
   }
@@ -3014,6 +2903,8 @@ struct WorkProposedPlanCard: View {
   private var stepSummary: String {
     if steps.isEmpty { return "Waiting for steps…" }
     var parts: [String] = ["\(steps.count) step\(steps.count == 1 ? "" : "s")"]
+    let inProgress = self.inProgress
+    let completed = self.completed
     if inProgress > 0 { parts.append("\(inProgress) running") }
     if completed > 0 && completed < steps.count { parts.append("\(completed) done") }
     if completed == steps.count { parts.append("complete") }
@@ -3045,9 +2936,9 @@ struct WorkProposedPlanCard: View {
   private func tint(for status: NormalizedStatus) -> Color {
     switch status {
     case .pending: return ADEColor.textMuted
-    case .inProgress: return ADEColor.brandClaude
-    case .completed: return ADEColor.success
-    case .failed: return ADEColor.danger
+    case .inProgress: return ADEColor.workingText
+    case .completed: return ADEColor.successText
+    case .failed: return ADEColor.dangerText
     }
   }
 
@@ -3070,15 +2961,8 @@ struct WorkProposedPlanCard: View {
   }
 }
 
-/// Plan-review card — shown when the agent enters plan mode and is waiting for
-/// the user to approve or reject the implementation plan. Mirrors the desktop
-/// `ChatProposedPlanCard` with amber/gold accent to separate it visually from
-/// regular chat messages and draw the user's attention.
-///
-/// Collapsed state: header + truncated plan preview.
-/// Expanded state: full scrollable plan text in a monospace block.
-/// Actions: "Approve & Implement" (primary, success tint) and a "Reject & Revise"
-/// flow that reveals an optional feedback text field before sending decline.
+/// An inline plan awaiting a decision. Keep the full source selectable,
+/// including when the requested revision has an optional feedback field.
 struct WorkPlanReviewCard: View {
   let plan: WorkPendingPlanApprovalModel
   let busy: Bool
@@ -3100,245 +2984,65 @@ struct WorkPlanReviewCard: View {
     workCardAskerProvider(source: plan.source, fallbackProvider: fallbackProvider)
   }
 
-  /// Per-provider accent (Claude amber, Codex warm white, Cursor/Droid violet,
-  /// OpenCode blue). Replaces the single hardcoded gold the card used to carry.
-  private var accent: Color { ADEColor.providerChatAccent(for: resolvedProvider) }
-
   var body: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      // Per-provider accent gradient line at the top — matches desktop's `border-b` gradient.
-      LinearGradient(
-        colors: [Color.clear, accent.opacity(0.55), Color.clear],
-        startPoint: .leading,
-        endPoint: .trailing
-      )
-      .frame(height: 1)
-
-      VStack(alignment: .leading, spacing: 14) {
-        planHeader
-        planBody
-        if rejectFlowVisible {
-          feedbackSection
-        }
-        actionRow
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 8) {
+        WorkPlanProviderHeader(plan: plan, fallbackProvider: fallbackProvider, showsChevron: false)
+        Spacer(minLength: 0)
+        WorkPlanComposerCopyButton(text: plan.planText, copyLabel: "Copy plan to clipboard")
       }
-      .padding(16)
-    }
-    .background(
-      RoundedRectangle(cornerRadius: 18, style: .continuous)
-        .fill(ADEColor.cardBackground.opacity(0.92))
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: 18, style: .continuous)
-        .stroke(accent.opacity(0.22), lineWidth: 0.8)
-    )
-    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-    .accessibilityElement(children: .contain)
-    .accessibilityLabel("\(workChatSurfaceProviderName(resolvedProvider)) · Plan ready. \(plan.title). \(plan.planText.prefix(120))")
-  }
-
-  // MARK: - Header
-
-  private var planHeader: some View {
-    HStack(alignment: .center, spacing: 8) {
-      // Provider-identified header: logo + "{Provider} · Plan ready". Replaces
-      // the old clock glyph + "PLAN APPROVAL" label from the desktop redesign.
-      WorkProviderBareLogo(
-        provider: resolvedProvider,
-        fallbackSymbol: providerIcon(resolvedProvider ?? ""),
-        tint: accent,
-        size: 18
-      )
-
-      Text(plan.providerHeaderVerb(fallbackProvider: fallbackProvider))
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(accent)
-
-      Spacer(minLength: 8)
-
-      Image(systemName: "list.bullet.clipboard")
-        .font(.system(size: 12, weight: .semibold))
-        .foregroundStyle(accent.opacity(0.45))
-    }
-  }
-
-  // MARK: - Plan body
-
-  @ViewBuilder
-  private var planBody: some View {
-    // The whole plan renders. It used to be cut at 400 characters behind a
-    // "View full plan" toggle and then held in a 220pt scroll box; a plan the
-    // reader is being asked to approve is never shown in part.
-    VStack(alignment: .leading, spacing: 8) {
+      if !plan.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        Text(plan.title)
+          .font(.headline)
+          .foregroundStyle(ADEColor.textPrimary)
+      }
       Text(plan.planText)
-        .font(.system(.caption, design: .monospaced))
-        .foregroundStyle(ADEColor.textPrimary.opacity(0.88))
+        .font(.footnote.monospaced())
+        .foregroundStyle(ADEColor.textPrimary)
+        .lineSpacing(3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .textSelection(.enabled)
         .padding(12)
-      .background(
-        ADEColor.recessedBackground.opacity(0.75),
-        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-      )
-      .overlay(
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
-          .stroke(accent.opacity(0.10), lineWidth: 0.5)
-      )
+        .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-      HStack {
-        Spacer(minLength: 0)
-        WorkPlanCopyButton(text: plan.planText, accent: accent)
+      if rejectFlowVisible {
+        WorkPlanRejectFeedbackSection(feedbackText: $feedbackText, busy: busy)
       }
-    }
-  }
-
-  // MARK: - Reject feedback section
-
-  @ViewBuilder
-  private var feedbackSection: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Text("Feedback (optional)")
-        .font(.caption2.weight(.semibold))
-        .foregroundStyle(ADEColor.textMuted)
-      TextField("Describe what to change…", text: $feedbackText, axis: .vertical)
-        .lineLimit(2...5)
-        .adePromptInputTraits()
-        .adeInsetField(cornerRadius: 12, padding: 10)
-        .disabled(busy)
-    }
-    .transition(.opacity.combined(with: .move(edge: .top)))
-  }
-
-  // MARK: - Action row
-
-  private var actionRow: some View {
-    HStack(spacing: 10) {
-      if !rejectFlowVisible {
-        // Primary: Approve & Implement
-        Button {
-          Task { await onDecision(.accept, nil) }
-        } label: {
-          HStack(spacing: 6) {
-            Image(systemName: "checkmark")
-              .font(.system(size: 11, weight: .bold))
-            Text("Approve & Implement")
-              .font(.caption.weight(.semibold))
+      WorkPillWrapLayout(spacing: 8, lineSpacing: 6, wrapsBeforeCutting: true) {
+        if rejectFlowVisible {
+          WorkDecisionButton(
+            title: "Send Rejection", icon: "arrow.up", tone: .decline,
+            accessibilityLabel: "Confirm plan rejection"
+          ) {
+            let feedback = feedbackText.trimmingCharacters(in: .whitespacesAndNewlines)
+            Task { await onDecision(.decline, feedback.isEmpty ? nil : feedback) }
           }
-          .foregroundStyle(.white)
-          .padding(.horizontal, 14)
-          .padding(.vertical, 9)
-          .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-              .fill(ADEColor.success.opacity(0.82))
-          )
-          .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-              .stroke(ADEColor.success.opacity(0.40), lineWidth: 0.8)
-          )
-        }
-        .buttonStyle(.plain)
-        .disabled(busy)
-        .accessibilityLabel("Approve plan and begin implementation")
-
-        // Secondary: Reject & Revise
-        Button {
-          withAnimation(.spring(duration: 0.22)) {
-            rejectFlowVisible = true
-          }
-        } label: {
-          Text("Reject & Revise")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(ADEColor.textSecondary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(
-              RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(ADEColor.surfaceBackground.opacity(0.70))
-            )
-            .overlay(
-              RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(ADEColor.border.opacity(0.22), lineWidth: 0.8)
-            )
-        }
-        .buttonStyle(.plain)
-        .disabled(busy)
-        .accessibilityLabel("Reject plan and request revisions")
-      } else {
-        // Confirm rejection
-        Button {
-          let feedback = feedbackText.trimmingCharacters(in: .whitespacesAndNewlines)
-          Task { await onDecision(.decline, feedback.isEmpty ? nil : feedback) }
-        } label: {
-          Text("Send Rejection")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
-            .background(
-              RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(ADEColor.danger.opacity(0.82))
-            )
-        }
-        .buttonStyle(.plain)
-        .disabled(busy)
-        .accessibilityLabel("Confirm plan rejection")
-
-        // Cancel rejection flow
-        Button {
-          withAnimation(.spring(duration: 0.22)) {
+          WorkDecisionButton(title: "Cancel", tone: .neutral, accessibilityLabel: "Cancel rejection") {
             rejectFlowVisible = false
             feedbackText = ""
           }
-        } label: {
-          Text("Cancel")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(ADEColor.textSecondary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(
-              RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(ADEColor.surfaceBackground.opacity(0.70))
-            )
-            .overlay(
-              RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(ADEColor.border.opacity(0.22), lineWidth: 0.8)
-            )
+        } else {
+          WorkDecisionButton(
+            title: "Approve & Implement", icon: "checkmark", tone: .accept,
+            accessibilityLabel: "Approve plan and begin implementation"
+          ) {
+            Task { await onDecision(.accept, nil) }
+          }
+          WorkDecisionButton(
+            title: "Reject & Revise", icon: "arrow.uturn.backward", tone: .neutral,
+            accessibilityLabel: "Reject plan and request revisions"
+          ) {
+            rejectFlowVisible = true
+          }
         }
-        .buttonStyle(.plain)
-        .disabled(busy)
-        .accessibilityLabel("Cancel rejection")
       }
+      .disabled(busy)
     }
-    .animation(.spring(duration: 0.22), value: rejectFlowVisible)
-  }
-}
-
-/// Compact copy-to-clipboard button used in the plan body footer.
-private struct WorkPlanCopyButton: View {
-  let text: String
-  var accent: Color = ADEColor.warning
-  @State private var copied = false
-
-  var body: some View {
-    Button {
-      UIPasteboard.general.string = text
-      copied = true
-      Task { @MainActor in
-        try? await Task.sleep(nanoseconds: 1_400_000_000)
-        copied = false
-      }
-    } label: {
-      HStack(spacing: 4) {
-        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-          .font(.system(size: 9, weight: .bold))
-        Text(copied ? "Copied" : "Copy plan")
-          .font(.system(size: 10, weight: .semibold, design: .monospaced))
-          .tracking(0.6)
-      }
-      .foregroundStyle(copied ? ADEColor.success : accent.opacity(0.55))
-    }
-    .buttonStyle(.plain)
-    .accessibilityLabel(copied ? "Copied to clipboard" : "Copy plan to clipboard")
+    .padding(ADEKit.inset)
+    .workTranscriptSurface(stripe: ADEColor.warningText)
+    .animation(reduceMotion ? nil : ADEMotion.quick(reduceMotion: reduceMotion), value: rejectFlowVisible)
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("\(workChatSurfaceProviderName(resolvedProvider)) · Plan ready. \(plan.title). \(plan.planText.prefix(120))")
   }
 }
 
@@ -3535,10 +3239,12 @@ struct WorkChatInfoSetGoalRow: View {
   @State private var draft = ""
   @FocusState private var fieldFocused: Bool
 
+  private static let lineBreaks = try! NSRegularExpression(pattern: #"\s*[\r\n]+\s*"#)
+
   private var objective: String {
-    draft
-      .replacingOccurrences(of: "\\s*[\\r\\n]+\\s*", with: " ", options: .regularExpression)
-      .trimmingCharacters(in: .whitespacesAndNewlines)
+    Self.lineBreaks.stringByReplacingMatches(
+      in: draft, range: NSRange(draft.startIndex..., in: draft), withTemplate: " "
+    ).trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
   var body: some View {
@@ -4123,7 +3829,7 @@ struct WorkChatInfoDetailsSheet: View {
                         WorkScheduledWorkRow(
                           item: item,
                           schedulesPaused: scheduledWorkPaused && !isEarlier,
-                          onCancel: onCancelScheduledWork.map { cancel in
+                          onCancel: onCancelScheduledWork.map { cancel -> @MainActor @Sendable () async -> Void in
                             { await cancel(item) }
                           }
                         )
@@ -4692,7 +4398,8 @@ private struct WorkChatInfoSubagentRow: View {
     if let attribution = workSubagentModelAttribution(snapshotModel: snapshot.model, sessionModel: sessionModel) {
       var model = Text(attribution.label)
       if attribution.inherited {
-        model = model + Text(" · inherited").foregroundStyle(ADEColor.textMuted.opacity(0.62))
+        let inherited = Text(" · inherited").foregroundStyle(ADEColor.textMuted)
+        model = Text("\(model)\(inherited)")
       }
       parts.append(model)
     }
@@ -4702,7 +4409,7 @@ private struct WorkChatInfoSubagentRow: View {
     }
     if let detailText { parts.append(Text(truncated(detailText, limit: 58))) }
     guard let first = parts.first else { return nil }
-    return parts.dropFirst().reduce(first) { $0 + Text(" · ") + $1 }
+    return parts.dropFirst().reduce(first) { Text("\($0) · \($1)") }
   }
 
   private var titleColor: Color {
@@ -4991,83 +4698,53 @@ private struct WorkSubagentGlyph: View {
   let id: String
   let status: WorkSubagentSnapshot.Status
 
-  private var color: Color {
-    let palette: [Color] = [ADEColor.accent, ADEColor.success, ADEColor.warning, ADEColor.info, ADEColor.danger]
-    return palette[Int(UInt(bitPattern: workStableSubagentHash(id)) % UInt(palette.count))]
-  }
+  private static let palette = [ADEColor.accent, ADEColor.success, ADEColor.warning, ADEColor.info, ADEColor.danger]
 
   var body: some View {
-    ZStack(alignment: .bottomTrailing) {
-      LazyVGrid(columns: Array(repeating: GridItem(.fixed(5), spacing: 1), count: 3), spacing: 1) {
-        ForEach(0..<9, id: \.self) { index in
-          RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-            .fill(workSubagentGlyphBit(id: id, index: index) ? color : color.opacity(0.22))
-            .frame(width: 5, height: 5)
-        }
+    // Hash the id once. The old nine-cell grid hashed the same prefix for
+    // every mark and again for each palette lookup.
+    let hash = id.unicodeScalars.reduce(UInt(5381)) { ($0 &* 33) &+ UInt($1.value) }
+    let color = Self.palette[Int(hash % UInt(Self.palette.count))]
+    let prefix = (hash &* 33) &+ UInt(UInt8(ascii: ":"))
+    Canvas { context, _ in
+      for index in 0..<9 {
+        let digit = UInt(UInt8(ascii: "0")) + UInt(index)
+        let filled = ((prefix &* 33) &+ digit) % 3 != 0
+        let rect = CGRect(x: index % 3 * 6, y: index / 3 * 6, width: 5, height: 5)
+        context.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(filled ? color : color.opacity(0.22)))
       }
-      .padding(5)
-      .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-
-      Circle()
-        .fill(statusColor)
-        .frame(width: 7, height: 7)
-        .overlay(Circle().stroke(workChatCanvasBackground, lineWidth: 1.5))
     }
-    .frame(width: 28, height: 28)
+    .frame(width: 17, height: 17)
+    .padding(5)
+    .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+    .overlay(alignment: .bottomTrailing) {
+      Circle()
+        .fill(workSubagentStatusTint(status))
+        .frame(width: 7, height: 7)
+        .overlay(Circle().stroke(ADEKit.surface, lineWidth: 1.5))
+    }
+    .accessibilityHidden(true)
   }
-
-  private var statusColor: Color {
-    workSubagentStatusTint(status)
-  }
-}
-
-private func workStableSubagentHash(_ value: String) -> Int {
-  var hash = 5381
-  for scalar in value.unicodeScalars {
-    hash = ((hash << 5) &+ hash) &+ Int(scalar.value)
-  }
-  return hash
-}
-
-private func workSubagentGlyphBit(id: String, index: Int) -> Bool {
-  let hash = UInt(bitPattern: workStableSubagentHash("\(id):\(index)"))
-  return hash % 3 != 0
 }
 
 private func workSubagentStatusTint(_ status: WorkSubagentSnapshot.Status) -> Color {
   switch status {
-  case .running: return ADEColor.accent
-  case .succeeded: return ADEColor.success
-  case .failed: return ADEColor.danger
-  case .stopped: return ADEColor.warning
+  case .running: return ADEColor.workingText
+  case .succeeded: return ADEColor.successText
+  case .failed: return ADEColor.dangerText
+  case .stopped: return ADEColor.warningText
   }
 }
 
 private func workSubagentElapsedLabel(_ snapshot: WorkSubagentSnapshot) -> String? {
   guard let startedAt = snapshot.startedAt,
-        let start = parseWorkTimestampForSubagent(startedAt)
+        let start = workParsedDate(startedAt)
   else { return nil }
   let end = snapshot.status == .running
     ? Date()
-    : snapshot.updatedAt.flatMap(parseWorkTimestampForSubagent) ?? Date()
-  return WorkActivityIndicator.formatElapsedSeconds(Int(max(0, end.timeIntervalSince(start))))
+    : workParsedDate(snapshot.updatedAt) ?? Date()
+  return workFormatThinkingElapsed(Int(max(0, end.timeIntervalSince(start))))
 }
-
-private func parseWorkTimestampForSubagent(_ value: String) -> Date? {
-  workSubagentIsoFormatter.date(from: value) ?? workSubagentIsoFallbackFormatter.date(from: value)
-}
-
-private let workSubagentIsoFormatter: ISO8601DateFormatter = {
-  let formatter = ISO8601DateFormatter()
-  formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  return formatter
-}()
-
-private let workSubagentIsoFallbackFormatter: ISO8601DateFormatter = {
-  let formatter = ISO8601DateFormatter()
-  formatter.formatOptions = [.withInternetDateTime]
-  return formatter
-}()
 
 // MARK: - Subagent timeline rows
 
@@ -5110,9 +4787,10 @@ struct WorkSubagentTimelineGridView: View {
   var onStop: (@MainActor (WorkSubagentSnapshot) async -> Void)? = nil
 
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+  @Environment(\.dynamicTypeSize) private var typeSize
 
   private var columnsPerRow: Int {
-    workSubagentGridColumnsPerRow(isCompactWidth: horizontalSizeClass != .regular)
+    workSubagentGridColumnsPerRow(isCompactWidth: horizontalSizeClass != .regular || typeSize.isAccessibilitySize)
   }
 
   var body: some View {
@@ -5173,17 +4851,10 @@ private struct WorkSubagentTimelineGridTile: View {
     }
   }
 
-  private var tint: Color {
-    switch snapshot.status {
-    case .running: return ADEColor.accent
-    case .succeeded: return ADEColor.success
-    case .failed: return ADEColor.warning
-    case .stopped: return ADEColor.warning
-    }
-  }
+  private var tint: Color { workSubagentStatusTint(snapshot.status) }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 5) {
+    VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 6) {
         WorkSubagentGlyph(id: snapshot.agentId ?? snapshot.taskId, status: snapshot.status)
         if let provider = workTrimmedSubagentProvider(snapshot.provider) {
@@ -5194,8 +4865,10 @@ private struct WorkSubagentTimelineGridTile: View {
           Button { Task { await onStop(snapshot) } } label: {
             Image(systemName: "stop.fill")
               .font(.system(size: 9, weight: .bold))
-              .foregroundStyle(ADEColor.warning)
+              .foregroundStyle(ADEColor.warningText)
               .frame(width: 28, height: 28)
+              .background(ADEColor.warningText.opacity(0.08), in: Circle())
+              .frame(width: 44, height: 44)
               .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
@@ -5203,34 +4876,37 @@ private struct WorkSubagentTimelineGridTile: View {
         }
       }
       Text(workSubagentMeaningfulName(snapshot))
-        .font(.caption.weight(.semibold))
+        .font(.footnote.weight(.semibold))
         .foregroundStyle(ADEColor.textPrimary)
         .lineLimit(2)
         .frame(maxWidth: .infinity, alignment: .leading)
       Text(metadata)
-        .font(.system(size: 9, weight: .medium))
+        .font(.caption2.weight(.medium))
         .foregroundStyle(ADEColor.textMuted)
         .lineLimit(1)
       HStack(spacing: 4) {
-        Text(status).foregroundStyle(tint)
+        Text(status)
+          .foregroundStyle(tint)
+          .padding(.horizontal, 7)
+          .padding(.vertical, 3)
+          .background(tint.opacity(0.08), in: Capsule())
         if let duration = workSubagentDurationLabel(snapshot) {
           Text("· \(duration)").foregroundStyle(ADEColor.textMuted)
         }
       }
-      .font(.system(size: 9, weight: .semibold))
+      .font(.caption2.monospaced().weight(.semibold))
       .lineLimit(1)
       if let summary = workSubagentResultSummaryText(row) {
         Text(summary)
-          .font(.system(size: 10))
+          .font(.caption)
           .foregroundStyle(ADEColor.textSecondary)
           .lineLimit(2)
           .frame(maxWidth: .infinity, alignment: .leading)
       }
     }
     .frame(maxWidth: .infinity, minHeight: 96, maxHeight: .infinity, alignment: .topLeading)
-    .padding(9)
-    .adeGlassCard(cornerRadius: 12, padding: 0)
-    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(tint.opacity(0.16), lineWidth: 0.8))
+    .padding(12)
+    .workTranscriptSurface(stripe: snapshot.status == .running ? tint : nil, radius: 12)
     .accessibilityElement(children: .combine)
   }
 }
@@ -5253,11 +4929,7 @@ struct WorkSubagentStoppedGroupCardView: View {
   }
 
   private var glyphTint: Color {
-    model.reason == .usageLimit ? ADEColor.textMuted : ADEColor.warning
-  }
-
-  private var borderTint: Color {
-    model.reason == .usageLimit ? ADEColor.border.opacity(0.3) : ADEColor.warning.opacity(0.16)
+    model.reason == .usageLimit ? ADEColor.textMuted : ADEColor.warningText
   }
 
   var body: some View {
@@ -5281,9 +4953,10 @@ struct WorkSubagentStoppedGroupCardView: View {
             .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(ADEColor.textMuted)
         }
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .contentShape(Rectangle())
       }
-      .buttonStyle(.plain)
+      .buttonStyle(ADEPressableCardStyle())
       .accessibilityLabel(headline)
       .accessibilityHint(isExpanded ? "Collapse list" : "Expand list")
 
@@ -5297,12 +4970,8 @@ struct WorkSubagentStoppedGroupCardView: View {
       }
     }
     .padding(.horizontal, 12)
-    .padding(.vertical, 9)
-    .adeGlassCard(cornerRadius: 12, padding: 0)
-    .overlay(
-      RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .stroke(borderTint, lineWidth: 0.8)
-    )
+    .padding(.vertical, isExpanded ? 6 : 0)
+    .workTranscriptSurface(stripe: model.reason == .usageLimit ? nil : glyphTint, radius: 12)
     .contentShape(Rectangle())
   }
 
@@ -5332,7 +5001,7 @@ struct WorkSubagentStoppedGroupCardView: View {
       Spacer(minLength: 6)
       Text(outcome)
         .font(.caption2.weight(.semibold))
-        .foregroundStyle(row.snapshot.resultLanded ? ADEColor.success : ADEColor.warning)
+        .foregroundStyle(row.snapshot.resultLanded ? ADEColor.successText : ADEColor.warningText)
     }
     .padding(.vertical, 5)
     .contentShape(Rectangle())
@@ -5360,7 +5029,7 @@ private struct WorkSubagentBackgroundChipRow: View {
   }
 
   private var tint: Color {
-    succeeded ? ADEColor.success : ADEColor.warning
+    succeeded ? ADEColor.successText : ADEColor.warningText
   }
 
   var body: some View {
@@ -5387,7 +5056,7 @@ private struct WorkSubagentBackgroundChipRow: View {
     }
     .padding(.horizontal, 10)
     .padding(.vertical, 6)
-    .adeGlassCard(cornerRadius: 10, padding: 0)
+    .workTranscriptSurface(radius: 10)
   }
 }
 
@@ -5407,13 +5076,13 @@ private func workSubagentResultSummaryText(_ row: WorkSubagentTimelineRow) -> St
 /// same start/end derivation as the drawer's elapsed label.
 func workSubagentDurationLabel(_ snapshot: WorkSubagentSnapshot) -> String? {
   guard let startedAt = snapshot.startedAt,
-        let start = parseWorkTimestampForSubagent(startedAt),
+        let start = workParsedDate(startedAt),
         let updatedAt = snapshot.updatedAt,
-        let end = parseWorkTimestampForSubagent(updatedAt)
+        let end = workParsedDate(updatedAt)
   else { return nil }
   let seconds = Int(max(0, end.timeIntervalSince(start)))
   guard seconds > 0 else { return nil }
-  return WorkActivityIndicator.formatElapsedSeconds(seconds)
+  return workFormatThinkingElapsed(seconds)
 }
 
 // MARK: - ade_card
@@ -5515,7 +5184,8 @@ private struct WorkAdeCardWakeTextDisclosure: View {
           Text(expanded ? "Hide what the agent was told" : "What the agent was told")
             .font(.caption2.weight(.medium))
         }
-        .foregroundStyle(ADEColor.textMuted)
+        .foregroundStyle(ADEColor.textSecondary)
+        .frame(minHeight: 44)
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
@@ -5536,7 +5206,7 @@ private struct WorkAdeCardWakeTextDisclosure: View {
 }
 
 struct WorkAdeCardView: View, Equatable {
-  static func == (lhs: WorkAdeCardView, rhs: WorkAdeCardView) -> Bool {
+  nonisolated static func == (lhs: WorkAdeCardView, rhs: WorkAdeCardView) -> Bool {
     lhs.card == rhs.card && lhs.isExpanded == rhs.isExpanded
   }
 
@@ -5551,11 +5221,6 @@ struct WorkAdeCardView: View, Equatable {
   var onOpenDeeplink: (URL) -> Void = { DeepLinkRouter.shared.handle($0) }
 
   private var deeplink: URL? { workAdeCardDeeplink(card.navTarget) }
-  private var availableActions: [WorkAdeCardAction] {
-    card.actions.filter { action in
-      (action.id == "open" && deeplink != nil) || onAction != nil
-    }
-  }
 
   /// Amber whenever anything on the card is in a warning tone (the contract's
   /// failure state), emerald for a settled all-good card, accent otherwise.
@@ -5605,12 +5270,7 @@ struct WorkAdeCardView: View, Equatable {
         collapsedRow
       }
     }
-    .background(ADEColor.cardBackground.opacity(0.45), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    .overlay(
-      RoundedRectangle(cornerRadius: 14, style: .continuous)
-        .stroke(accentTint.opacity(0.26), lineWidth: 1)
-    )
-    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    .adeKitCard(padding: nil)
     .accessibilityElement(children: .contain)
     .accessibilityLabel(isExpanded ? card.fallbackText : workAdeCardCollapsedAccessibilityLabel(card))
     .workCollapsedCardPeek(enabled: !isExpanded, onExpand: onToggle) {
@@ -5645,25 +5305,22 @@ struct WorkAdeCardView: View, Equatable {
   @ViewBuilder
   private var progressBar: some View {
     if let progress = card.progress, progress.total > 0 {
-      GeometryReader { geometry in
-        HStack(spacing: 0) {
-          progressSegment(progress.passed, total: progress.total, width: geometry.size.width, tint: ADEColor.success)
-          progressSegment(progress.failed, total: progress.total, width: geometry.size.width, tint: ADEColor.warning)
-          progressSegment(progress.running, total: progress.total, width: geometry.size.width, tint: ADEColor.accent)
-          progressSegment(progress.queued, total: progress.total, width: geometry.size.width, tint: ADEColor.textMuted.opacity(0.4))
+      Canvas { context, size in
+        let total = CGFloat(progress.total)
+        var x: CGFloat = 0
+        func segment(_ count: Int, _ tint: Color) {
+          guard count > 0 else { return }
+          let width = size.width * CGFloat(count) / total
+          context.fill(Path(CGRect(x: x, y: 0, width: width, height: size.height)), with: .color(tint))
+          x += width
         }
+        segment(progress.passed, ADEColor.success)
+        segment(progress.failed, ADEColor.warning)
+        segment(progress.running, ADEColor.workingText)
+        segment(progress.queued, ADEKit.fill)
       }
       .frame(height: 2)
       .accessibilityHidden(true)
-    }
-  }
-
-  @ViewBuilder
-  private func progressSegment(_ count: Int, total: Int, width: CGFloat, tint: Color) -> some View {
-    if count > 0 {
-      Rectangle()
-        .fill(tint)
-        .frame(width: width * CGFloat(count) / CGFloat(total))
     }
   }
 
@@ -5671,16 +5328,19 @@ struct WorkAdeCardView: View, Equatable {
 
   private var richBody: some View {
     VStack(alignment: .leading, spacing: 6) {
-      header
+      let target = deeplink
+      let actions = card.actions.filter { onAction != nil || ($0.id == "open" && target != nil) }
+      let rows = workAdeCardCandidateRows(card)
+      header(deeplink: target)
       if card.degradedReason != nil || card.isStale == true { degradedStatus }
       if !card.metrics.isEmpty { metricsRow }
-      if !visibleRows.isEmpty { detailRows }
-      if !availableActions.isEmpty { actionsRow }
+      if !rows.isEmpty { detailRows(rows) }
+      if !actions.isEmpty { actionsRow(actions, deeplink: target) }
     }
     .padding(.vertical, 8)
   }
 
-  private var header: some View {
+  private func header(deeplink: URL?) -> some View {
     HStack(spacing: 8) {
       statusGlyph
       Text(card.title)
@@ -5710,7 +5370,9 @@ struct WorkAdeCardView: View, Equatable {
             Image(systemName: "arrow.up.right")
           }
           .font(.caption2.weight(.semibold))
-          .foregroundStyle(ADEColor.accentBright)
+          .foregroundStyle(ADEColor.accentText)
+          .frame(minWidth: 44, minHeight: 44)
+          .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Open \(label)")
@@ -5720,6 +5382,7 @@ struct WorkAdeCardView: View, Equatable {
         .foregroundStyle(ADEColor.textMuted)
     }
     .padding(.horizontal, 12)
+    .frame(minHeight: 44)
     .contentShape(Rectangle())
     .onTapGesture { onToggle() }
   }
@@ -5732,7 +5395,7 @@ struct WorkAdeCardView: View, Equatable {
         .font(.caption2)
         .lineLimit(1)
     }
-    .foregroundStyle(ADEColor.warning)
+    .foregroundStyle(ADEColor.warningText)
     .padding(.horizontal, 12)
     .accessibilityLabel(
       card.degradedReason.map { "Card detail unavailable. \($0)" }
@@ -5743,14 +5406,15 @@ struct WorkAdeCardView: View, Equatable {
   @ViewBuilder
   private var statusGlyph: some View {
     if card.isTerminal {
-      Image(systemName: accentTone == .warning ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+      let tone = accentTone
+      Image(systemName: tone == .warning ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
         .font(.system(size: 11, weight: .semibold))
-        .foregroundStyle(accentTint)
+        .foregroundStyle(workAdeCardToneColor(tone))
     } else {
       Circle()
-        .fill(ADEColor.accent)
+        .fill(ADEColor.workingText)
         .frame(width: 7, height: 7)
-        .overlay(Circle().stroke(ADEColor.accent.opacity(0.35), lineWidth: 2).scaleEffect(1.5))
+        .overlay(Circle().stroke(ADEColor.workingText.opacity(0.35), lineWidth: 2).scaleEffect(1.5))
     }
   }
 
@@ -5774,17 +5438,12 @@ struct WorkAdeCardView: View, Equatable {
 
   /// Cap the detail list: the transcript row is a summary, and the full list
   /// lives behind the card's nav target.
-  private var visibleRows: [WorkAdeCardRow] {
-    workAdeCardVisibleRows(card)
-  }
-
-  private var hiddenRowCount: Int {
-    workAdeCardHiddenRowCount(card)
-  }
-
-  private var detailRows: some View {
-    VStack(alignment: .leading, spacing: 3) {
-      ForEach(Array(visibleRows.enumerated()), id: \.offset) { _, row in
+  private func detailRows(_ rows: [WorkAdeCardRow]) -> some View {
+    let visible = rows.prefix(workAdeCardRowLimit)
+    let hiddenRowCount = (card.rowsTruncated ?? 0) + rows.count - visible.count
+    return VStack(alignment: .leading, spacing: 3) {
+      ForEach(visible.indices, id: \.self) { index in
+        let row = visible[index]
         HStack(spacing: 6) {
           if let icon = row.icon {
             Image(systemName: workAdeCardIconSymbol(icon))
@@ -5816,9 +5475,10 @@ struct WorkAdeCardView: View, Equatable {
     .padding(.horizontal, 12)
   }
 
-  private var actionsRow: some View {
-    HStack(spacing: 6) {
-      ForEach(Array(availableActions.enumerated()), id: \.offset) { _, action in
+  private func actionsRow(_ actions: [WorkAdeCardAction], deeplink: URL?) -> some View {
+    WorkPillWrapLayout(spacing: 6, lineSpacing: 4, wrapsBeforeCutting: true) {
+      ForEach(actions.indices, id: \.self) { index in
+        let action = actions[index]
         Button {
           if action.id == "open", let deeplink {
             onOpenDeeplink(deeplink)
@@ -5828,7 +5488,7 @@ struct WorkAdeCardView: View, Equatable {
         } label: {
           Text(action.label)
             .font(.caption2.weight(.semibold))
-            .foregroundStyle(action.isPrimary ? ADEColor.accentBright : ADEColor.textSecondary)
+            .foregroundStyle(action.isPrimary ? ADEColor.accentText : ADEColor.textSecondary)
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(
@@ -5842,10 +5502,11 @@ struct WorkAdeCardView: View, Equatable {
                   lineWidth: 1
                 )
             )
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
       }
-      Spacer(minLength: 0)
     }
     .padding(.horizontal, 12)
     .padding(.top, 2)
@@ -5868,7 +5529,7 @@ struct WorkAdeCardView: View, Equatable {
         } label: {
           Text(deeplink.absoluteString)
             .font(.caption2.monospaced())
-            .foregroundStyle(ADEColor.accentBright)
+            .foregroundStyle(ADEColor.accentText)
             .underline()
             .lineLimit(2)
             .truncationMode(.middle)
@@ -5912,7 +5573,7 @@ private struct WorkPrConflictLine: View {
       HStack(spacing: 8) {
         Image(systemName: conflicted ? "exclamationmark.triangle" : "arrow.triangle.branch")
           .font(.system(size: 12, weight: .regular))
-          .foregroundStyle(conflicted ? ADEColor.warning : ADEColor.textMuted)
+          .foregroundStyle(conflicted ? ADEColor.warningText : ADEColor.textMuted)
           .frame(width: 18)
         Text(text)
           .font(.caption)
@@ -5931,7 +5592,7 @@ private struct WorkPrConflictLine: View {
         }
         Spacer(minLength: 0)
       }
-      .padding(.vertical, 3)
+      .frame(minHeight: 44)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -5988,7 +5649,7 @@ private struct WorkPrWatchWakeLine: View {
             Text(text.lead).fontWeight(.medium).foregroundStyle(ADEColor.textSecondary)
             if !text.summary.isEmpty && !checksOnly {
               Text("·").foregroundStyle(ADEColor.textMuted.opacity(0.5))
-              Text(text.summary).foregroundStyle(warning ? ADEColor.warning : ADEColor.textMuted).lineLimit(1)
+              Text(text.summary).foregroundStyle(warning ? ADEColor.warningText : ADEColor.textMuted).lineLimit(1)
             }
             if let progress = card.progress {
               Text("·").foregroundStyle(ADEColor.textMuted.opacity(0.5))
@@ -5996,6 +5657,7 @@ private struct WorkPrWatchWakeLine: View {
             }
             Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.system(size: 8, weight: .semibold))
           }
+          .frame(minHeight: 44)
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -6010,6 +5672,8 @@ private struct WorkPrWatchWakeLine: View {
               Image(systemName: "arrow.triangle.pull").font(.system(size: 10, weight: .semibold))
               Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
             }
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
           .layoutPriority(1)
@@ -6023,7 +5687,7 @@ private struct WorkPrWatchWakeLine: View {
         VStack(alignment: .leading, spacing: 3) {
           ForEach(Array(card.rows.enumerated()), id: \.offset) { _, row in
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-              Text("•").foregroundStyle(row.tone == .warning || row.icon == .fail ? ADEColor.warning : ADEColor.textMuted)
+              Text("•").foregroundStyle(row.tone == .warning || row.icon == .fail ? ADEColor.warningText : ADEColor.textMuted)
               Text(row.text).foregroundStyle(ADEColor.textSecondary).lineLimit(2)
               if let detail = row.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
                 Text(detail).foregroundStyle(ADEColor.textMuted).lineLimit(1)
@@ -6064,8 +5728,8 @@ private struct WorkPrWatchWakeLine: View {
   /// "✓ 38  ✕ 2  ◌ 1": the checks behind a checks wake, each count with its glyph.
   private func checkCounts(_ progress: WorkAdeCardProgress) -> some View {
     let parts: [(count: Int, symbol: String, tint: Color, label: String)] = [
-      (progress.passed, "checkmark.circle.fill", ADEColor.success, "passed"),
-      (progress.failed, "xmark.circle.fill", ADEColor.warning, "failed"),
+      (progress.passed, "checkmark.circle.fill", ADEColor.successText, "passed"),
+      (progress.failed, "xmark.circle.fill", ADEColor.warningText, "failed"),
       (progress.running + progress.queued, "circle.dotted", ADEColor.textMuted, "still running"),
     ].filter { $0.count > 0 }
     return HStack(spacing: 6) {
@@ -6082,13 +5746,15 @@ private struct WorkPrWatchWakeLine: View {
   }
 }
 
+private let workAdeCardRowLimit = 4
+
 func workAdeCardVisibleRows(_ card: WorkAdeCardModel) -> [WorkAdeCardRow] {
-  Array(workAdeCardCandidateRows(card).prefix(4))
+  Array(workAdeCardCandidateRows(card).prefix(workAdeCardRowLimit))
 }
 
 func workAdeCardHiddenRowCount(_ card: WorkAdeCardModel) -> Int {
   let candidates = workAdeCardCandidateRows(card)
-  return (card.rowsTruncated ?? 0) + max(0, candidates.count - workAdeCardVisibleRows(card).count)
+  return (card.rowsTruncated ?? 0) + max(0, candidates.count - workAdeCardRowLimit)
 }
 
 private func workAdeCardCandidateRows(_ card: WorkAdeCardModel) -> [WorkAdeCardRow] {
@@ -6101,10 +5767,10 @@ private func workAdeCardCandidateRows(_ card: WorkAdeCardModel) -> [WorkAdeCardR
 func workAdeCardToneColor(_ tone: WorkAdeCardTone) -> Color {
   switch tone {
   case .neutral: return ADEColor.textSecondary
-  case .accent: return ADEColor.accent
-  case .success: return ADEColor.success
+  case .accent: return ADEColor.accentText
+  case .success: return ADEColor.successText
   // No red path: a failed check is amber. See `adeCard.ts`'s tone policy.
-  case .warning: return ADEColor.warning
+  case .warning: return ADEColor.warningText
   }
 }
 

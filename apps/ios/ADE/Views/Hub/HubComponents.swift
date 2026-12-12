@@ -382,11 +382,13 @@ struct HubConnectionMenu: View {
         // count); it picks the tier, so the label does not measure itself.
         compactLabel(showsBrand: tier.showsBrand, showsCount: tier.showsMachineCount)
       } else {
-        // A narrow phone gives the machine's name the room: the wordmark goes
-        // before the name truncates ("ADE • Arul…").
+        // Drop the brand first, then switch to the glyph and count before
+        // a machine name or the word "computers" would be truncated.
         ViewThatFits(in: .horizontal) {
           labelRow(showsBrand: true)
           labelRow(showsBrand: false)
+          compactLabel(showsBrand: false, showsCount: true)
+          compactLabel(showsBrand: false, showsCount: false)
         }
       }
     }
@@ -425,6 +427,8 @@ struct HubConnectionMenu: View {
     .lineLimit(1)
     .fixedSize()
     .padding(.horizontal, showsCount ? 4 : 2)
+    .frame(minWidth: 40, minHeight: 40)
+    .contentShape(Rectangle())
   }
 
   private func labelRow(showsBrand: Bool) -> some View {
@@ -450,7 +454,8 @@ struct HubConnectionMenu: View {
         .lineLimit(1)
         .transition(.opacity)
       }
-      .padding(.horizontal, 6)
+      .fixedSize(horizontal: true, vertical: false)
+      .padding(.horizontal, 4)
       .animation(.easeInOut(duration: 0.25), value: status.switchingProjectName)
   }
 }
@@ -1027,7 +1032,7 @@ struct HubProjectCard: View, Equatable {
           .accessibilityHidden(true)
       }
 
-      HubProjectIcon(iconDataUrl: project.iconDataUrl, isActive: presentation.isActive, size: 28)
+      HubProjectIcon(iconDataUrl: project.iconDataUrl, isActive: presentation.isActive, size: 28, name: project.displayName)
 
       // Tapping the title area opens the full project tabs.
       Button(action: onOpenProject) {
@@ -1115,16 +1120,19 @@ enum HubProjectGridMetrics {
   /// A short screen (a phone held landscape): icon and name on one line.
   static let shortTileHeight: CGFloat = 96
 
-  static var columns: [GridItem] {
-    [GridItem(.adaptive(minimum: minTileWidth), spacing: spacing, alignment: .top)]
+  static var columns: [GridItem] { columns(for: .large) }
+
+  static func columns(for typeSize: DynamicTypeSize) -> [GridItem] {
+    if typeSize.isAccessibilitySize { return [GridItem(.flexible(), alignment: .top)] }
+    let minimum = typeSize >= .xxLarge ? 170 : minTileWidth
+    return [GridItem(.adaptive(minimum: minimum), spacing: spacing, alignment: .top)]
   }
 }
 
 /// One project as a grid tile, modelled on desktop's project cards: its icon,
 /// the machines it is on (a chip, when the user has more than one machine),
-/// its name (two lines at most), how its agents stand (the coloured per-state
-/// counts), its lane count, and the open chevron. Tapping the tile opens the
-/// project, the only way to its lanes and chats. Long-press for Open, the
+/// its name, agent counts by state, lane count, and the open chevron.
+/// Tapping the tile opens the project and its lanes and chats. Long-press for Open, the
 /// project's other folders, Change icon…, Move to top, Copy path, Location,
 /// Hide on this iPhone, and Remove….
 struct HubProjectTile: View, Equatable {
@@ -1176,8 +1184,9 @@ struct HubProjectTile: View, Equatable {
   /// Read off the main thread on the first open (`ADEPhotoPickerFilter`).
   @State private var iconPickerFilter: PHPickerFilter?
   @Environment(\.verticalSizeClass) private var verticalSizeClass
+  @Environment(\.dynamicTypeSize) private var typeSize
 
-  private var isShort: Bool { verticalSizeClass == .compact }
+  private var isShort: Bool { verticalSizeClass == .compact && !typeSize.isAccessibilitySize }
   private var tileHeight: CGFloat { isShort ? HubProjectGridMetrics.shortTileHeight : HubProjectGridMetrics.tileHeight }
   private var project: MobileProjectSummary { presentation.project }
   private var rootPath: String? {
@@ -1186,86 +1195,32 @@ struct HubProjectTile: View, Equatable {
   }
 
   var body: some View {
+    // One tree walk for the counts, live edge and spoken summary.
+    let counts = presentation.stateCounts
     Button(action: onOpenProject) {
       VStack(alignment: .leading, spacing: 0) {
-        if isShort {
-          // A short screen (a phone held landscape): icon and name share the
-          // first line, so two rows of tiles fit above the composer.
-          HStack(alignment: .center, spacing: 8) {
-            HubProjectIcon(iconDataUrl: project.iconDataUrl, isActive: presentation.isActive, size: 26)
-            Text(project.displayName)
-              .font(.system(size: 15, weight: .semibold))
-              .foregroundStyle(ADEColor.textPrimary)
-              .lineLimit(1)
-              .frame(maxWidth: .infinity, alignment: .leading)
-            // The computer chip sits on the bottom line here: beside the
-            // name it left a narrow tile (the tent pose) one letter.
-            if let selection { HubSelectionMark(selected: selection) }
-          }
-          // Under the row, not beside the name: the chip or the selection
-          // mark would leave the subtitle a few characters.
-          subtitleText
-            .padding(.top, 4)
-        } else {
-          HStack(alignment: .top, spacing: 6) {
-            HubProjectIcon(iconDataUrl: project.iconDataUrl, isActive: presentation.isActive, size: 34)
-            Spacer(minLength: 4)
-            trailingMark
-          }
-          // The name right under the icon and the counts pinned to the
-          // bottom: a name that wraps to two lines no longer pushes its
-          // tile's counts below its neighbours' (the content overflowed the
-          // fixed height).
-          Text(project.displayName)
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(subtitle == nil ? 2 : 1)
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 8)
-          subtitleText
-            .padding(.top, 1)
-        }
-        Spacer(minLength: 0)
-        // Bound to a local because `stateCounts` walks the whole lane tree.
-        let stateCounts = presentation.stateCounts
-        HStack(alignment: .lastTextBaseline, spacing: 6) {
-          VStack(alignment: .leading, spacing: 3) {
-            if stateCounts.isEmpty {
-              if !presentation.metaLineIsNote {
-                Text("No agents")
-                  .font(.caption2.weight(.medium))
-                  .foregroundStyle(ADEColor.textMuted)
-              }
-            } else {
-              HubStateSummary(counts: stateCounts, fitsWidth: true)
-            }
-            // An account note ("Not on a computer yet") takes the "No
-            // agents" line's room, so it wraps instead of ending in "…" in a
-            // narrow tile.
-            Text(presentation.metaLine)
-              .font(.system(size: 11))
-              .foregroundStyle(ADEColor.textMuted)
-              .lineLimit(presentation.metaLineIsNote ? 2 : 1)
-              .fixedSize(horizontal: false, vertical: presentation.metaLineIsNote)
-          }
-          .layoutPriority(1)
-          Spacer(minLength: 4)
-          // A short tile has no room for the chip and the chevron beside the
-          // lane count; the chip takes the chevron's place (the tile itself
-          // is the button).
-          let chipOnBottomLine = isShort && selection == nil && showsMachineChip
-          if chipOnBottomLine { machineChip }
-          if presentation.isSwitching {
-            ProgressView().controlSize(.small)
-          } else if selection == nil, !chipOnBottomLine {
-            ADESettingsChevron()
-          }
-        }
+        tileHeading
+        Spacer(minLength: 6)
+        tileFooter(counts: counts)
       }
       .padding(12)
-      .frame(maxWidth: .infinity, minHeight: tileHeight, maxHeight: tileHeight, alignment: .topLeading)
+      .frame(maxWidth: .infinity, minHeight: tileHeight, alignment: .topLeading)
       .adeKitCard(padding: nil)
+      .overlay {
+        // Board order gives an attention request precedence over running work.
+        if let live = counts.first(where: { $0.column == .needsYou || $0.column == .working }) {
+          let tint = activityToneColor(live.column.tone)
+          RoundedRectangle(cornerRadius: ADEKit.radius, style: .continuous)
+            .strokeBorder(
+              LinearGradient(
+                colors: [tint.opacity(0.82), tint.opacity(0)],
+                startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.24)
+              ),
+              lineWidth: 1.5
+            )
+            .allowsHitTesting(false)
+        }
+      }
       .overlay {
         // The accent marks the one selected thing: a ticked tile while the
         // list selects, else the project open on the phone.
@@ -1280,8 +1235,8 @@ struct HubProjectTile: View, Equatable {
       .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: ADEKit.radius, style: .continuous))
       .contentShape(RoundedRectangle(cornerRadius: ADEKit.radius, style: .continuous))
     }
-    .buttonStyle(.plain)
-    .accessibilityLabel(tileSpokenLabel)
+    .buttonStyle(ADEPressableCardStyle())
+    .accessibilityLabel(tileSpokenLabel(counts: counts))
     .accessibilityHint(selection == nil ? "Opens the project." : "Selects the project.")
     .accessibilityAddTraits(selection == true ? .isSelected : [])
     .adeContextMenu {
@@ -1381,14 +1336,90 @@ struct HubProjectTile: View, Equatable {
       }
   }
 
+  private var projectIcon: some View {
+    HubProjectIcon(
+      iconDataUrl: project.iconDataUrl,
+      isActive: presentation.isActive,
+      size: isShort ? 26 : 34,
+      name: project.displayName
+    )
+  }
+
+  private var projectName: some View {
+    Text(project.displayName)
+      .font(.subheadline.weight(.semibold))
+      .foregroundStyle(ADEColor.textPrimary)
+      .lineLimit(typeSize.isAccessibilitySize ? nil : (isShort ? 1 : 2))
+      .multilineTextAlignment(.leading)
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
   @ViewBuilder
-  private var subtitleText: some View {
+  private var tileHeading: some View {
+    if isShort {
+      HStack(spacing: 8) {
+        projectIcon
+        projectName
+        if let selection { HubSelectionMark(selected: selection) }
+      }
+    } else {
+      ViewThatFits(in: .horizontal) {
+        HStack(alignment: .top, spacing: 6) {
+          projectIcon
+          Spacer(minLength: 0)
+          trailingMark
+        }
+        VStack(alignment: .leading, spacing: 6) {
+          projectIcon
+          trailingMark
+        }
+      }
+      projectName.padding(.top, 8)
+    }
+
     if let subtitle {
       Text(subtitle)
-        .font(.system(size: 12))
+        .font(.caption)
         .foregroundStyle(ADEColor.textMuted)
-        .lineLimit(1)
+        .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
         .truncationMode(.middle)
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.top, isShort ? 4 : 1)
+    }
+  }
+
+  private func tileFooter(counts: [HubStateCount]) -> some View {
+    VStack(alignment: .leading, spacing: 3) {
+      if !counts.isEmpty {
+        // Keep all four states visible by wrapping whole glyph/count pairs.
+        LaneChipFlowLayout(spacing: 6, lineSpacing: 4) {
+          ForEach(counts) { entry in
+            HubStateSummary(counts: [entry])
+          }
+        }
+      } else if !presentation.metaLineIsNote {
+        Text("No agents")
+          .font(.caption2.weight(.medium))
+          .foregroundStyle(ADEColor.textMuted)
+      }
+
+      let chipOnBottomLine = isShort && selection == nil && showsMachineChip
+      HStack(alignment: .lastTextBaseline, spacing: 6) {
+        Text(presentation.metaLine)
+          .font(.caption2)
+          .foregroundStyle(ADEColor.textMuted)
+          .multilineTextAlignment(.leading)
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        if chipOnBottomLine { machineChip }
+        if presentation.isSwitching {
+          ProgressView().controlSize(.small)
+        } else if selection == nil, !chipOnBottomLine {
+          ADESettingsChevron()
+        }
+      }
     }
   }
 
@@ -1411,7 +1442,7 @@ struct HubProjectTile: View, Equatable {
     }
   }
 
-  private var tileSpokenLabel: String {
+  private func tileSpokenLabel(counts: [HubStateCount]) -> String {
     var parts = [project.displayName]
     if let subtitle { parts.append(subtitle) }
     // Spoken like the chip: a count, never a machine name.
@@ -1419,7 +1450,7 @@ struct HubProjectTile: View, Equatable {
       parts.append(machineCount == 1 ? "on 1 computer" : "on \(machineCount) computers")
     }
     if let machineLive, machineCount > 0 { parts.append("\(machineLive) of \(machineCount) online") }
-    if !presentation.stateCounts.isEmpty { parts.append(hubStateSummaryLabel(presentation.stateCounts)) }
+    if !counts.isEmpty { parts.append(hubStateSummaryLabel(counts)) }
     parts.append(presentation.metaLine)
     return parts.joined(separator: ", ")
   }
@@ -1524,14 +1555,15 @@ func hubProjectIconPNG(from data: Data) -> Data? {
 struct HubProjectIcon: View {
   let iconDataUrl: String?
   let isActive: Bool
-  // The real project logo art is already a rounded-square glyph, so we render it
-  // edge-to-edge at this size. Without one, a quiet neutral tile with a folder
-  // glyph stands in (accent only on the active project).
   var size: CGFloat = 22
+  /// Callers without a named project (such as the composer picker) keep the folder.
+  var name: String? = nil
 
   var body: some View {
     if let image = projectIconImage(from: iconDataUrl) {
       Image(uiImage: image).projectIconStyle(size: size, cornerRadius: size * 0.24)
+    } else if let name, let initial = name.first(where: { !$0.isWhitespace }) {
+      HubProjectMonogram(name: name, initial: initial, size: size)
     } else {
       RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
         .fill(ADEKit.track)
@@ -1542,6 +1574,33 @@ struct HubProjectIcon: View {
             .foregroundStyle(isActive ? ADEColor.accent : ADEColor.textMuted)
         )
     }
+  }
+}
+
+private struct HubProjectMonogram: View {
+  let name: String
+  let initial: Character
+  let size: CGFloat
+  @Environment(\.colorScheme) private var scheme
+
+  // FNV-1a keeps a project's hue stable across launches and computers.
+  private static let hues: [Double] = [199, 87, 263, 345, 30, 221, 161, 305, 9]
+
+  var body: some View {
+    let seed = name.utf8.reduce(UInt32(2_166_136_261)) { ($0 ^ UInt32($1)) &* 16_777_619 }
+    let hue = Self.hues[Int(seed) % Self.hues.count] / 360
+    let dark = scheme == .dark
+    let ink = Color(hue: hue, saturation: dark ? 0.34 : 0.58, brightness: dark ? 1 : 0.40)
+    let shape = RoundedRectangle(cornerRadius: size * 0.30, style: .continuous)
+    Text(initial.uppercased())
+      .font(.system(size: size * 0.52, weight: .semibold, design: .rounded))
+      .lineLimit(1)
+      .minimumScaleFactor(0.6)
+      .foregroundStyle(ink)
+      .frame(width: size, height: size)
+      .background(ink.opacity(dark ? 0.14 : 0.10), in: shape)
+      .overlay(ADEKitRim(shape: shape, tint: ink))
+      .accessibilityHidden(true)
   }
 }
 
@@ -1730,73 +1789,97 @@ struct HubConnectingCard: View {
 
   var body: some View {
     VStack(spacing: 16) {
-      HStack(spacing: 10) {
-        ProgressView().controlSize(.small)
-        Text("Connecting to your machine…")
-          .font(.system(size: 14))
-          .foregroundStyle(ADEColor.textSecondary)
-      }
+      ADELoadingStateView(title: "Connecting to your machine…")
+        .fixedSize(horizontal: false, vertical: true)
       if syncService.tailscaleOffHintVisible {
         ADETailscaleOffHintCard()
       }
     }
-    .frame(maxWidth: .infinity)
-    .padding(.vertical, 28)
+    .frame(maxWidth: 460)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
 }
 
 struct HubEmptyProjectsCard: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
+
   var body: some View {
-    VStack(spacing: 6) {
-      Image(systemName: "folder.badge.plus")
-        .font(.system(size: 22, weight: .regular))
-        .foregroundStyle(ADEColor.textMuted)
-      Text("No projects on \(syncService.hostName ?? "this computer")")
-        .font(.system(size: 15, weight: .semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-      Text("Add a project to start vibecoding from your phone.")
-        .font(.system(size: 12.5))
-        .foregroundStyle(ADEColor.textSecondary)
-        .multilineTextAlignment(.center)
-    }
-    .frame(maxWidth: .infinity)
-    .padding(.vertical, 28)
-    .padding(.horizontal, 16)
+    ADEEmptyStateView(
+      symbol: "folder.badge.plus",
+      title: "No projects on \(syncService.hostName ?? "this computer")",
+      message: "Add a project to start vibecoding from your phone.",
+      centered: true
+    )
   }
 }
 
 // MARK: - Centered page
 
-/// A page whose content is centered on the whole screen, not the safe area.
-/// The Duo's status and camera column sits on one side only, so centering
-/// inside the safe area pushed everything off to the other side; symmetric
-/// margins as wide as the larger inset keep content clear of both edges. The
-/// content gets at least the page's height, so `Spacer`s inside it center it
-/// vertically, and it scrolls when it does not fit.
-struct HubCenteredPage<Content: View>: View {
+/// One scrollable column while flat. When folded, each side can scroll
+/// independently so expanding details never pushes controls into the hinge.
+struct HubCenteredPage<Hero: View, Actions: View>: View {
   var maxWidth: CGFloat = 480
-  @ViewBuilder var content: () -> Content
+  var spacing: CGFloat = 24
+  var splitWhenShort = false
+  @ViewBuilder var hero: () -> Hero
+  @ViewBuilder var actions: () -> Actions
 
   var body: some View {
+    DuoLocalFoldReader { fold, size, landscape in
+      switch fold {
+      case .none where splitWhenShort && landscape && size.height < 470 && size.width >= 560:
+        // Keep the welcome button in reach on a phone held sideways, including tent mode.
+        HStack(spacing: 0) {
+          pane { hero() }
+          pane { actions() }
+        }
+      case .none:
+        pane(centerInWindow: true) {
+          VStack(spacing: spacing) {
+            hero()
+            actions()
+          }
+        }
+      case .sideBySide, .stacked:
+        // DuoTwoPages uses the local division's actual frame, including
+        // its margins, to put actions on the trailing or lower display.
+        DuoTwoPages {
+          pane { hero() }
+        } second: {
+          pane { actions() }
+        }
+      }
+    }
+    // Recovery and update gates cover live tabs. The atmospheric backdrop
+    // ignores taps, so cover the space between the scroll views as well.
+    .background { Color.clear.contentShape(Rectangle()).ignoresSafeArea() }
+  }
+
+  private func pane<Content: View>(
+    centerInWindow: Bool = false,
+    @ViewBuilder content: @escaping () -> Content
+  ) -> some View {
     GeometryReader { geometry in
-      let sideInset = max(geometry.safeAreaInsets.leading, geometry.safeAreaInsets.trailing)
+      // Balance the asymmetric camera inset when centering across a flat Duo.
+      let insets = geometry.safeAreaInsets
+      let balance = centerInWindow ? insets.leading - insets.trailing : 0
       ScrollView {
         content()
+          .fixedSize(horizontal: false, vertical: true)
           .frame(maxWidth: maxWidth)
+          .padding(.horizontal, 22)
+          .padding(.leading, max(0, -balance))
+          .padding(.trailing, max(0, balance))
+          .padding(.vertical, 24)
           .frame(maxWidth: .infinity, minHeight: geometry.size.height)
-          .padding(.horizontal, 22 + sideInset)
       }
-      .scrollIndicators(.hidden)
       .scrollBounceBehavior(.basedOnSize)
-      .ignoresSafeArea(.container, edges: .horizontal)
     }
   }
 }
 
-
-// MARK: - No-machine state (preserves the old project hub landing)
+// MARK: - No-machine state
 
 struct HubNoMachineState: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -1805,41 +1888,21 @@ struct HubNoMachineState: View {
   var onConnectSuccess: () -> Void = {}
 
   var body: some View {
-    // One column, centered on the whole screen on every display (the
-    // Duo's fold included), as the sign-in page is.
+    let failed = syncService.connectionState == .error
     HubCenteredPage {
-      VStack(spacing: 0) {
-        Spacer(minLength: 24)
-      VStack(spacing: 0) {
-        Image("BrandMark")
-          .resizable()
-          .renderingMode(.original)
-          .interpolation(.high)
-          .aspectRatio(contentMode: .fit)
-          .frame(maxWidth: 200)
-          .frame(height: 96)
-          .accessibilityLabel(Brand.name)
-
-        Text(headline)
-          .font(.title3.weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .multilineTextAlignment(.center)
-          .padding(.top, 28)
-
-        Text(message)
-          .font(.subheadline)
-          .foregroundStyle(ADEColor.textSecondary)
-          .multilineTextAlignment(.center)
-          .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: 360)
-          .padding(.top, 6)
-
+      VStack(spacing: 16) {
+        ADEEmptyStateView(
+          symbol: failed ? "wifi.exclamationmark" : "desktopcomputer",
+          title: headline,
+          message: message,
+          tint: failed ? ADEColor.warning : ADEColor.accent,
+          centered: true
+        )
         if syncService.tailscaleOffHintVisible {
           ADETailscaleOffHintCard()
-            .padding(.top, 22)
         }
       }
-        .padding(.bottom, 32)
+    } actions: {
       VStack(spacing: 24) {
         // One-tap cards for machines that are online right now — on your
         // account or previously paired — so a phone can jump back in
@@ -1872,10 +1935,16 @@ struct HubNoMachineState: View {
         }
         .frame(maxWidth: 360)
       }
-        Spacer(minLength: 24)
-      }
     }
     .toolbar {
+      ToolbarItem(placement: .topBarLeading) {
+        Image("BrandMark")
+          .resizable()
+          .scaledToFit()
+          .frame(width: 34, height: 34)
+          .accessibilityLabel(Brand.name)
+      }
+      .sharedBackgroundVisibility(.hidden)
       if let identity = account.identity {
         ToolbarItem(placement: .topBarTrailing) {
           HubAccountButton(identity: identity) {

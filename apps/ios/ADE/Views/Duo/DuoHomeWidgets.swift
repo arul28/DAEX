@@ -12,13 +12,12 @@ struct DuoAgentList: View {
   let onOpen: (DuoNeedsYouItem) -> Void
 
   var body: some View {
-    return
     Group {
       if items.isEmpty {
         DuoHomeWidgetEmptyState(
-          symbol: filter == .needsYou ? "checkmark.circle" : filter.systemImage,
-          title: filter.emptyTitle,
-          message: filter.emptyMessage,
+          symbol: filter == .needsYou ? "checkmark" : filter.systemImage,
+          title: filter == .needsYou ? "All clear" : filter.emptyTitle,
+          message: filter == .needsYou ? "No agents need your attention." : filter.emptyMessage,
           tint: filter == .needsYou ? ADEColor.success : (filter.tone.map(activityToneColor) ?? ADEColor.textMuted)
         )
       } else {
@@ -41,8 +40,7 @@ struct DuoAgentList: View {
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    .background(ADEColor.cardBackground)
-    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+    .adeKitCard(padding: nil, radius: 22)
   }
 }
 
@@ -79,7 +77,8 @@ struct DuoWidgetList<Content: View>: View {
   }
 }
 
-/// A widget with nothing to list: one calm line, centered in the card.
+/// A quiet card or an unselected detail. Keep the text measure short on iPad
+/// and let the content scroll if a keyboard or large type leaves little height.
 struct DuoHomeWidgetEmptyState: View {
   let symbol: String
   let title: String
@@ -87,22 +86,41 @@ struct DuoHomeWidgetEmptyState: View {
   var tint: Color = ADEColor.success
 
   var body: some View {
-    VStack(spacing: 6) {
-      Image(systemName: symbol)
-        .font(.title2)
-        .foregroundStyle(tint)
-      Text(title)
-        .font(.subheadline.weight(.semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-      Text(message)
-        .font(.footnote)
-        .foregroundStyle(ADEColor.textSecondary)
+    DuoLocalFoldReader { fold, size, _ in
+      // A full-height detail (Lanes or PRs) can span the horizontal fold.
+      // Center its prompt on the upper display, clear of the hinge.
+      let height = if case .stacked(let rect) = fold, rect.minY > 0 {
+        min(size.height, rect.minY)
+      } else {
+        size.height
+      }
+      ScrollView {
+        VStack(spacing: 14) {
+          Image(systemName: symbol)
+            .font(.title2.weight(.medium))
+            .foregroundStyle(tint)
+            .frame(minWidth: 54, minHeight: 54)
+            .background(tint.opacity(0.10), in: Circle())
+            .overlay(Circle().strokeBorder(tint.opacity(0.16), lineWidth: 1))
+            .accessibilityHidden(true)
+          VStack(spacing: 6) {
+            Text(title)
+              .font(.headline)
+              .foregroundStyle(ADEColor.textPrimary)
+            Text(message)
+              .font(.subheadline)
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+        }
         .multilineTextAlignment(.center)
+        .frame(maxWidth: 300)
+        .padding(20)
+        .frame(maxWidth: .infinity, minHeight: height)
+        .accessibilityElement(children: .combine)
+      }
+      .scrollBounceBehavior(.basedOnSize)
+      .frame(height: height)
     }
-    .padding(.horizontal, 20)
-    .padding(.bottom, 20)
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .accessibilityElement(children: .combine)
   }
 }
 
@@ -124,44 +142,41 @@ struct DuoTwoPages<First: View, Second: View>: View {
   /// as it is not folded laptop: upright and flat, the inner display
   /// (or an iPad) is the same two columns, just narrower.
   var sideBySideWhenUpright = false
+  /// In laptop mode the keyboard can cover the lower page. Give that page
+  /// the available height without rebuilding its navigation stack.
+  var collapseTop = false
   @ViewBuilder var first: () -> First
   @ViewBuilder var second: () -> Second
 
   var body: some View {
     DuoLocalFoldReader { fold, size, landscape in
-      let sideBySide = landscape || (sideBySideWhenUpright && !fold.isStacked)
-      switch fold {
-      case .sideBySide(let rect) where sideBySide:
-        let lead = max(0, min(rect.minX, size.width))
+      // The keyboard can leave the fold outside this reader's bounds.
+      let sideBySide = switch fold {
+      case .sideBySide: true
+      case .stacked: false
+      case .none: !collapseTop && (landscape || sideBySideWhenUpright)
+      }
+      if sideBySide {
+        let lead = fold.frame.map { max(0, min($0.minX, size.width)) } ?? floor(size.width * flatShare)
         HStack(spacing: 0) {
           first().frame(width: lead)
-          DuoSeam(axis: .vertical, foldRect: rect)
-            .ignoresSafeArea()
+          DuoSeam(axis: .vertical, foldRect: fold.frame)
+            .ignoresSafeArea(.container, edges: .vertical)
           second().frame(maxWidth: .infinity)
         }
-      case .stacked(let rect) where !sideBySide:
-        let top = max(0, min(rect.minY, size.height))
+      } else {
+        let top = fold.frame.map { max(0, min($0.minY, size.height)) } ?? floor(size.height * flatShare)
         VStack(spacing: 0) {
-          first().frame(height: top)
-          DuoSeam(axis: .horizontal, foldRect: rect)
-            .ignoresSafeArea()
+          first()
+            .frame(height: collapseTop ? 0 : top)
+            .opacity(collapseTop ? 0 : 1)
+            .allowsHitTesting(!collapseTop)
+            .accessibilityHidden(collapseTop)
+          if !collapseTop {
+            DuoSeam(axis: .horizontal, foldRect: fold.frame)
+              .ignoresSafeArea(.container, edges: .horizontal)
+          }
           second().frame(maxHeight: .infinity)
-        }
-      default:
-        if sideBySide {
-          HStack(spacing: 0) {
-            first().frame(width: floor(size.width * flatShare))
-            DuoSeam(axis: .vertical)
-              .ignoresSafeArea()
-            second().frame(maxWidth: .infinity)
-          }
-        } else {
-          VStack(spacing: 0) {
-            first().frame(height: floor(size.height * flatShare))
-            DuoSeam(axis: .horizontal)
-              .ignoresSafeArea()
-            second().frame(maxHeight: .infinity)
-          }
         }
       }
     }
@@ -245,7 +260,7 @@ struct DuoWidgetChatRow: View {
       HStack(spacing: 0) {
         HubStateGlyph(state: item.boardState, size: 12)
           .frame(width: DuoWidgetRowMetrics.textInset - 16, alignment: .center)
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: 3) {
           HStack(alignment: .firstTextBaseline, spacing: 8) {
             // Two lines before it truncates: the column is narrow beside the
             // project grid (an iPad held portrait), and one line cut most
@@ -271,11 +286,12 @@ struct DuoWidgetChatRow: View {
       }
       .padding(.leading, 16)
       .padding(.trailing, 16)
-      .padding(.vertical, 6)
+      .padding(.vertical, 9)
+      .frame(minHeight: 44)
       .contentShape(Rectangle())
     }
     .buttonStyle(DuoWidgetRowButtonStyle())
-    .accessibilityLabel("\(item.row.title), \(item.stateLabel ?? "Needs you"), \(context)")
+    .accessibilityLabel("\(item.row.title), \(item.stateLabel ?? item.boardState.accessibilityLabel), \(context)")
     .accessibilityHint("Opens the chat.")
   }
 }

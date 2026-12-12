@@ -1,6 +1,23 @@
 import SwiftUI
 import UIKit
 
+private extension View {
+  func laneStateRow(fillsList: Bool = true) -> some View {
+    ZStack {
+      // Give short states space to center without capping long errors.
+      if fillsList {
+        Color.clear
+          .containerRelativeFrame(.vertical) { height, _ in max(0, height - 40) }
+          .allowsHitTesting(false)
+      }
+      self.frame(maxWidth: 520)
+        .padding(16)
+    }
+    .adeAtmosphericBackground(.subtle)
+    .adeFlatRow(insets: EdgeInsets(), separator: .hidden)
+  }
+}
+
 /// A lane pushed on the Lanes stack.
 struct LaneRoute: Hashable {
   let laneId: String
@@ -71,20 +88,25 @@ extension LanesTabView {
           }
         } label: {
           Text("Clear")
-            .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(ADEColor.textSecondary)
         }
-        .accessibilityLabel("Clear open lanes")
+        .buttonStyle(ADEKitButtonStyle())
+        .disabled(openLaneIds.allSatisfy { pinnedLaneIds.contains($0) })
+        .accessibilityLabel("Clear unpinned lanes")
       }
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 8) {
           ForEach(openLaneSnapshots) { snapshot in
+            let pinned = pinnedLaneIds.contains(snapshot.lane.id)
+            let tint = openLaneChipTint(snapshot)
             Button {
               openLane(snapshot.lane.id)
             } label: {
-              LaneOpenChip(snapshot: snapshot, isPinned: pinnedLaneIds.contains(snapshot.lane.id))
+              LaneOpenChip(snapshot: snapshot, isPinned: pinned)
+                .overlay(Capsule().strokeBorder(tint.opacity(pinned ? 0.52 : 0.22), lineWidth: 1))
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ADEPressableCardStyle())
             .adeContextMenu {
               manageLaneButton(snapshot)
               Button {
@@ -108,6 +130,16 @@ extension LanesTabView {
       }
     }
     .padding(.horizontal, 2)
+  }
+
+  private func openLaneChipTint(_ snapshot: LaneListSnapshot) -> Color {
+    if snapshot.runtime.awaitingInputCount > 0 || snapshot.lane.status.dirty {
+      return ADEColor.warning
+    }
+    if let tag = lanePrTagsByLaneId[snapshot.id] {
+      return lanePullRequestTint(tag.state)
+    }
+    return laneSurfaceTint(forHex: snapshot.lane.color, strength: .soft).accentBar
   }
 
   var orderedSnapshots: [LaneListSnapshot] {
@@ -372,7 +404,7 @@ extension LanesTabView {
   }
 
   var laneRowInsets: EdgeInsets {
-    EdgeInsets(top: 0, leading: 2, bottom: 0, trailing: 6)
+    EdgeInsets(top: 2, leading: 2, bottom: 2, trailing: 6)
   }
 
   /// One lane as a list row: the tree row, plus pin (leading) and archive or
@@ -381,7 +413,8 @@ extension LanesTabView {
   func laneListRow(
     _ snapshot: LaneListSnapshot,
     pullRequest: LanePrTag?,
-    chips: LaneMachineChips
+    chips: LaneMachineChips,
+    isFirst: Bool
   ) -> some View {
     let laneId = snapshot.lane.id
     let pinned = pinnedLaneIds.contains(laneId)
@@ -404,10 +437,19 @@ extension LanesTabView {
       onSelectLane: { selectedLaneTransitionId = $0 },
       onOpen: { computerDeleted ? openDeletedComputerLane(laneId) : openLane(laneId) }
     )
+    // Give the footnote facts a little more weight without changing the
+    // card's explicit title, runtime badge or render signature.
+    .fontWeight(.medium)
+    .monospacedDigit()
     // The Duo's list column marks its selected row the way a desktop sidebar
     // does (a tinted rounded rectangle inset from the column's edges); the
     // phone has no selection to show.
     .background {
+      // The split owns the opaque List. Draw the subtle top wash once,
+      // behind the leading lane, and keep all other rows transparent.
+      if isFirst {
+        Color.clear.adeAtmosphericBackground(.subtle)
+      }
       if isDuoSelected {
         RoundedRectangle(cornerRadius: 12, style: .continuous)
           .fill(ADEColor.accent.opacity(0.12))
@@ -532,55 +574,71 @@ extension LanesTabView {
     let hasKept = !inputs.keptCloudLanes.isEmpty
     let keptRows = keptCloudLaneRows
     if accountHasNoLanes, !hasKept, !remoteLanes.hasRead {
-      // The first read of the cloud lanes is still out: nothing to say yet.
-      EmptyView()
+      ADELoadingStateView(title: "Loading lanes…")
+        .laneStateRow()
     } else if accountHasNoLanes, !hasKept {
       // No computer's copy, and no cloud lane yet.
       ADEEmptyStateView(
         symbol: ADECloudMachine.symbol,
         title: "No lanes on \(Brand.cloudName) yet",
-        message: "A chat you start on \(Brand.cloudName) in Work makes its own lane."
+        message: "A chat you start on \(Brand.cloudName) in Work makes its own lane.",
+        centered: true
       )
-      .padding(.top, 32)
-      .adeFlatRow(separator: .hidden)
+      .laneStateRow()
     } else if !hasKept, !syncService.focusedMachineListsWork, remoteLanes.machines.isEmpty, machineFilter == .all {
       // Nothing to list until a computer is back: say so, not "No lanes".
       ADEEmptyStateView(
         symbol: "wifi.slash",
         title: "\(focusedMachineName) is offline",
-        message: "Its lanes show here again when it is back online."
-      )
-      .padding(.top, 32)
-      .adeFlatRow(separator: .hidden)
+        message: "Reconnect to see this computer’s lanes.",
+        tint: ADEColor.warning,
+        centered: true
+      ) {
+        let needsPairing = syncService.activeHostProfile == nil
+        Button(needsPairing ? "Open Settings" : "Reconnect") {
+          handleNoticeAction(needsPairing ? .openSettings : .reconnect)
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true))
+      }
+      .laneStateRow()
     } else if !hasKept, showsFocusedMachineLanes, laneSnapshots.isEmpty, remoteLanes.machines.isEmpty {
       if let emptyStatePresentation {
         emptyStateCard(emptyStatePresentation)
-          .padding(.top, 16)
-          .adeFlatRow(insets: EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16), separator: .hidden)
+          .laneStateRow()
       } else if !showsLaneLoadingSkeletons {
         ADEEmptyStateView(
           symbol: "plus.circle.dashed",
           title: "No lanes yet",
-          message: "Tap + to create your first lane."
+          message: "Tap + to create your first lane.",
+          centered: true
         )
-        .padding(.top, 32)
-        .adeFlatRow(separator: .hidden)
+        .laneStateRow()
       }
     } else if (!showsFocusedMachineLanes || filteredSnapshots.isEmpty) && remoteSections.isEmpty && keptRows.isEmpty {
       ADEEmptyStateView(
         symbol: "square.stack.3d.up.slash",
         title: quickFilter.emptyTitle,
-        message: laneQuickFilterEmptyMessage
-      )
-      .padding(.top, 32)
-      .adeFlatRow(separator: .hidden)
+        message: laneQuickFilterEmptyMessage,
+        centered: true
+      ) {
+        if !searchText.isEmpty {
+          Button("Clear search") { searchText = "" }
+            .buttonStyle(ADEKitButtonStyle())
+        }
+      }
+      // Recently deleted lanes follow the archived filter, even when
+      // there are no archived matches.
+      .laneStateRow(fillsList: quickFilter != .archived)
     } else {
+      let firstLocalId = showsFocusedMachineLanes ? orderedSnapshots.first?.id : nil
+      let firstLaneId = firstLocalId ?? remoteSections.first?.snapshots.first?.id
       if showsFocusedMachineLanes, !orderedSnapshots.isEmpty {
         ForEach(orderedSnapshots) { snapshot in
           laneListRow(
             snapshot,
             pullRequest: lanePrTagsByLaneId[snapshot.lane.id],
-            chips: chips
+            chips: chips,
+            isFirst: snapshot.id == firstLaneId
           )
         }
       }
@@ -589,7 +647,8 @@ extension LanesTabView {
           laneListRow(
             snapshot,
             pullRequest: nil,
-            chips: chips
+            chips: chips,
+            isFirst: snapshot.id == firstLaneId
           )
         }
       }
@@ -990,40 +1049,80 @@ extension LanesTabView {
   func handleRequestedLaneNavigation() async {
     guard let request = syncService.requestedLaneNavigation else { return }
 
-    // Let the context menu dismiss and the TabView finish presenting Lanes before
-    // attaching a sheet. Without this hop, cross-tab "Go to lane" can switch
-    // tabs while SwiftUI silently drops the detail presentation.
+    // Let any originating context menu finish dismissing and the TabView settle
+    // before presenting the detail sheet. Keep the hop short so cross-tab
+    // "Go to lane" feels immediate rather than sluggish.
     do {
-      try await Task.sleep(for: .milliseconds(650))
+      try await Task.sleep(for: .milliseconds(220))
     } catch {
       return
     }
     guard syncService.requestedLaneNavigation?.id == request.id else { return }
 
+    let rawRequestedLaneId = workParseRemoteLaneId(request.laneId)?.laneId ?? request.laneId
+    let findLocalSnapshot: () -> LaneListSnapshot? = {
+      laneSnapshots.first(where: { $0.lane.id == request.laneId })
+        ?? laneSnapshots.first(where: { $0.lane.id == rawRequestedLaneId })
+    }
+    let findRemoteSnapshot: () -> LaneListSnapshot? = {
+      remoteLanes.machines.lazy.flatMap(\.snapshots).first { candidate in
+        candidate.lane.id == request.laneId
+          || workParseRemoteLaneId(candidate.lane.id)?.laneId == rawRequestedLaneId
+      }
+    }
+
     var snapshot: LaneListSnapshot?
+    var lastRefreshError: String?
+
     if isWorkRemoteLaneId(request.laneId) {
-      // A lane of another machine (from the PRs tab or a link): its row comes
-      // from that machine, read again once when this phone has not yet.
-      let remoteSnapshot = { remoteLanes.machines.lazy.flatMap(\.snapshots).first { $0.lane.id == request.laneId } }
-      snapshot = remoteSnapshot()
+      // A lane of another machine (from Work, PRs, or a link): read from that
+      // machine once when missing, and wait briefly if its fleet link is still
+      // coming up.
+      snapshot = findRemoteSnapshot() ?? findLocalSnapshot()
       if snapshot == nil {
+        _ = await syncService.readCloudForPull()
         await remoteLanes.refresh(sync: syncService, fleet: machineFleet)
         guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
-        snapshot = remoteSnapshot()
+        snapshot = findRemoteSnapshot() ?? findLocalSnapshot()
+      }
+      if snapshot == nil,
+         let remote = workParseRemoteLaneId(request.laneId),
+         machineFleet.machines.contains(where: { $0.machineKey == remote.machineKey && $0.state == .connecting }) {
+        try? await Task.sleep(for: .milliseconds(900))
+        guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
+        await remoteLanes.refresh(sync: syncService, fleet: machineFleet)
+        guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
+        snapshot = findRemoteSnapshot() ?? findLocalSnapshot()
       }
     } else {
-      snapshot = laneSnapshots.first(where: { $0.lane.id == request.laneId })
+      snapshot = findLocalSnapshot() ?? findRemoteSnapshot()
       if snapshot == nil {
-        await reload(refreshRemote: canRunLiveActions)
+        // Hydrate from the live host whenever connected — do NOT gate on
+        // `canRunLiveActions` (`laneStatus.phase == .ready`), because tapping
+        // "Go to lane" from Work before visiting Lanes arrives while Lanes is
+        // still unhydrated and previously skipped the remote fetch altogether.
+        let previousError = errorMessage
+        await reload(refreshRemote: syncService.connectionState == .connected)
         guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
-        snapshot = laneSnapshots.first(where: { $0.lane.id == request.laneId })
+        if errorMessage != previousError {
+          lastRefreshError = errorMessage
+        }
+        snapshot = findLocalSnapshot() ?? findRemoteSnapshot()
+      }
+      if snapshot == nil {
+        // Fallback: the chat's lane may live on another machine in the fleet or
+        // on a recently-started cloud computer not yet read by the Lanes tab.
+        _ = await syncService.readCloudForPull()
+        await remoteLanes.refresh(sync: syncService, fleet: machineFleet)
+        guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
+        snapshot = findRemoteSnapshot() ?? findLocalSnapshot()
       }
     }
 
     guard let resolvedSnapshot = snapshot else {
       // An ADE Cloud lane whose computer is gone (a PR's or a chat's "Go to
       // lane"): its kept page, with New computer and Delete.
-      let accountLaneId = workParseRemoteLaneId(request.laneId)?.laneId ?? request.laneId
+      let accountLaneId = rawRequestedLaneId
       let keptStore = AccountCloudStore.shared
       if !keptStore.lanesWithoutComputer.contains(where: { $0.laneId == accountLaneId }),
          AccountService.shared.phase == .signedIn {
@@ -1032,22 +1131,26 @@ extension LanesTabView {
         guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
       }
       if keptStore.lanesWithoutComputer.contains(where: { $0.laneId == accountLaneId }) {
+        errorMessage = nil
         syncService.requestedLaneNavigation = nil
         openLane(request.laneId)
         return
       }
-      errorMessage = request.projectName.map { "That lane isn't in \($0) any more." }
-        ?? "The requested lane is not cached on this phone yet. Refresh Lanes and try again."
+      errorMessage = lastRefreshError
+        ?? request.projectName.map { "That lane isn't in \($0) any more." }
+        ?? "Couldn't load that lane yet. Pull down to refresh Lanes and try again."
       syncService.requestedLaneNavigation = nil
       return
     }
 
-    if !openLaneIds.contains(request.laneId) {
-      openLaneIds.insert(request.laneId, at: 0)
+    let resolvedLaneId = resolvedSnapshot.lane.id
+    errorMessage = nil
+    if !openLaneIds.contains(resolvedLaneId) {
+      openLaneIds.insert(resolvedLaneId, at: 0)
     }
-    selectedLaneTransitionId = request.laneId
+    selectedLaneTransitionId = resolvedLaneId
     detailSheetTarget = LaneDetailSheetTarget(
-      laneId: request.laneId,
+      laneId: resolvedLaneId,
       snapshot: resolvedSnapshot,
       initialSection: .git
     )
@@ -1231,8 +1334,13 @@ struct UnavailableLaneDestination: View {
         ADEEmptyStateView(
           symbol: "square.stack.3d.up.slash",
           title: "Lane unavailable",
-          message: "This lane is no longer on this phone. Refresh Lanes and try again."
+          message: "This lane is no longer on this phone. Refresh Lanes and try again.",
+          centered: true
         )
+        .frame(maxWidth: 520)
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .adeAtmosphericBackground(.subtle)
       }
     }
     // The page can open as the computer goes, before the server has kept the

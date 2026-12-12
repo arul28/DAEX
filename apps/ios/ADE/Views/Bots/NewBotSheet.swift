@@ -18,7 +18,6 @@ struct NewBotSheet: View {
   let onMade: (String) -> Void
 
   @Environment(\.dismiss) private var dismiss
-  @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @State private var name = ""
   @State private var pickedLook: BotLook?
   @State private var lookOpen = false
@@ -29,6 +28,7 @@ struct NewBotSheet: View {
   @State private var pickedMain: Bool?
   @State private var busy = false
   @State private var errorText: String?
+  @State private var scrollPosition = ScrollPosition()
   /// Reused across retries inside this open sheet so a partial write never orphans or duplicates a scout.
   @State private var pendingId: String?
   /// Its brain, picked for one home (another home lists other models); nil leaves it to the home.
@@ -56,7 +56,9 @@ struct NewBotSheet: View {
 
   private var projects: [BotProjectChoice] { fixtureProjects ?? syncService.botProjectChoices }
 
-  private var selectedHome: BotHomeChoice? {
+  private var selectedHome: BotHomeChoice? { selection(in: homes) }
+
+  private func selection(in homes: [BotHomeChoice]) -> BotHomeChoice? {
     if let whereId, let match = homes.first(where: { $0.id == whereId }) { return match }
     return homes.first { !$0.isCloud } ?? homes.first { $0.refusal == nil }
   }
@@ -89,31 +91,45 @@ struct NewBotSheet: View {
   private var cleanName: String? { BotRegistry.normalizeName(name) }
   private var full: Bool { store.bots.count >= BotRegistry.maxPerAccount }
   private var canMake: Bool {
-    cleanName != nil && selectedHome != nil && selectedHome?.refusal == nil && !busy && !full && !waitingProjectMain
+    guard let selectedHome else { return false }
+    return cleanName != nil && selectedHome.refusal == nil && !busy && !full && !waitingProjectMain
   }
 
   var body: some View {
+    let look = look
+    let homes = homes
+    let selectedHome = selection(in: homes)
     NavigationStack {
       ScrollView {
         VStack(alignment: .leading, spacing: 0) {
-          header
+          header(look)
           CtoSectionTitle(title: "Where it lives")
-          ADESettingsRows {
-            ForEach(homes) { choice in homeRow(choice) }
+          if homes.isEmpty {
+            ADEEmptyStateView(
+              symbol: "desktopcomputer", title: "No computers connected",
+              message: "Connect a computer to choose a home for your \(Brand.botNoun).",
+              tint: look.tintColor
+            )
+          } else {
+            ADESettingsRows {
+              ForEach(homes) { choice in
+                homeRow(choice, selected: selectedHome?.id == choice.id, tint: look.tintColor)
+              }
+            }
           }
           if selectedHome != nil {
             CtoSectionTitle(title: "Brain")
             brainButton
             Text("Optional. Its home picks one if you don't.")
               .font(.footnote)
-              .foregroundStyle(ADEColor.textMuted)
+              .foregroundStyle(ADEColor.textSecondary)
               .padding(.top, 6)
           }
           CtoSectionTitle(title: "Project")
           projectPicker
           Text("Optional. It starts lanes in this project unless you say otherwise.")
             .font(.footnote)
-            .foregroundStyle(ADEColor.textMuted)
+            .foregroundStyle(ADEColor.textSecondary)
             .padding(.top, 6)
           if let project = projects.first(where: { $0.id == projectId }) {
             Toggle(isOn: Binding(get: { isMain }, set: { pickedMain = $0 })) {
@@ -122,7 +138,7 @@ struct NewBotSheet: View {
                   .foregroundStyle(ADEColor.textPrimary)
                 Text("Shows next to Chat and CLI in \(project.name) on your computers" + (projectMain.scout.map { ", in place of \($0.name)" } ?? ""))
                   .font(.footnote)
-                  .foregroundStyle(ADEColor.textMuted)
+                  .foregroundStyle(ADEColor.textSecondary)
               }
             }
             .padding(.top, 14)
@@ -134,17 +150,7 @@ struct NewBotSheet: View {
               : "Ready on \(selectedHome.name) right away. Move it to \(Brand.cloudName) or another computer anytime.")
               .font(.footnote)
               .foregroundStyle(ADEColor.textSecondary)
-              .padding(.horizontal, 12)
-              .padding(.vertical, 10)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                  .fill(look.tintColor.opacity(0.06))
-                  .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                      .strokeBorder(look.tintColor.opacity(0.22), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                  )
-              )
+              .fixedSize(horizontal: false, vertical: true)
               .padding(.top, 14)
           }
           if full {
@@ -152,17 +158,25 @@ struct NewBotSheet: View {
               .padding(.top, 16)
           }
           if let errorText {
-            ADESettingsNotice(message: errorText, tone: .crit)
-              .padding(.top, 16)
+            ADENoticeCard(
+              title: "Couldn't finish setup", message: errorText,
+              icon: "exclamationmark.triangle", tint: ADEColor.danger,
+              actionTitle: canMake ? "Try again" : nil, action: { Task { await make() } }
+            )
+            .padding(.top, 16)
           }
-          Color.clear.frame(height: 24)
         }
-        .padding(.horizontal, 20)
-        .frame(maxWidth: horizontalSizeClass == .regular ? 580 : .infinity)
+        .frame(maxWidth: ADESettingsPageLayout.readingWidth)
         .frame(maxWidth: .infinity)
+        .padding(.horizontal, 20)
+        .padding(.bottom, 44)
       }
       .scrollDismissesKeyboard(.interactively)
-      .background(ADEColor.pageBackground.ignoresSafeArea())
+      .scrollPosition($scrollPosition)
+      .onChange(of: errorText) { _, error in
+        if error != nil { scrollPosition.scrollTo(edge: .bottom) }
+      }
+      .adeAtmosphericBackground(.sheet, accent: look.tintColor)
       .navigationTitle("New \(Brand.botNoun)")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
@@ -172,7 +186,9 @@ struct NewBotSheet: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
           if busy {
-            ProgressView()
+            ADELoadingIndicator(compact: true)
+              .accessibilityElement(children: .ignore)
+              .accessibilityLabel("Creating \(Brand.botNoun)")
           } else {
             Button("Make it") { Task { await make() } }
               .fontWeight(.semibold)
@@ -197,7 +213,7 @@ struct NewBotSheet: View {
           cloudCatalog: selectedHome?.isCloud == true ? (cloudLaunches.catalog ?? .pending) : nil,
           onSelect: { option, reasoning, runtimeProvider, _ in
             pickingBrain = false
-            guard let whereId = selectedHome?.id else { return }
+            guard let whereId = self.selectedHome?.id else { return }
             brainPick = (whereId, option.id, workNormalizedChatProvider(runtimeProvider), reasoning)
           }
         )
@@ -207,7 +223,7 @@ struct NewBotSheet: View {
         if selectedHome?.isCloud == true, fixtureHomes == nil { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
       }
       .navigationDestination(isPresented: $lookOpen) {
-        NewBotLookStep(look: Binding(get: { look }, set: { pickedLook = $0 }), name: $name)
+        NewBotLookStep(look: Binding(get: { self.look }, set: { pickedLook = $0 }), name: $name)
       }
       .onAppear {
         // Once: coming back from the look step keeps the keyboard down.
@@ -219,43 +235,56 @@ struct NewBotSheet: View {
     }
   }
 
-  private var header: some View {
+  private func header(_ look: BotLook) -> some View {
     let tint = look.tintColor
     return VStack(spacing: 14) {
       VStack(spacing: 8) {
         Button {
           lookOpen = true
         } label: {
-          ZStack {
-            Circle()
-              .fill(RadialGradient(colors: [tint.opacity(0.26), tint.opacity(0)], center: .center, startRadius: 0, endRadius: 56))
-              .frame(width: 112, height: 112)
-            BotAvatarView(look: look, size: 80, state: .still, label: "\(cleanName ?? Brand.botNoun)'s look")
-          }
+          BotAvatarView(look: look, size: 96, state: .still, label: "\(cleanName ?? Brand.botNoun)'s look")
+            .background { CtoAvatarHalo(color: tint, diameter: 202) }
+            .overlay(alignment: .bottomTrailing) {
+              Image(systemName: "pencil")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(ADEColor.textPrimary)
+                .frame(width: 28, height: 28)
+                .background(ADEKit.surface, in: Circle())
+                .overlay(ADEKitRim(shape: Circle(), tint: tint))
+            }
+            .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ADEPressableCardStyle())
         .accessibilityLabel("Change its look")
         .accessibilityValue(look.animal.label)
 
-        TextField("Name it", text: $name)
-          .font(.title3.weight(.semibold))
+        TextField("Name it", text: $name, prompt: Text("Name it").foregroundStyle(ADEColor.textSecondary))
+          .font(.system(.title3, design: .rounded).weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
           .multilineTextAlignment(.center)
           .textInputAutocapitalization(.words)
           .submitLabel(.done)
           .focused($nameFocused)
           .onSubmit { Task { await make() } }
           .padding(.horizontal, 12)
-          .padding(.vertical, 6)
-          .background(ADEKit.track.opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+          .frame(minHeight: 46)
+          .background(ADEKit.surface, in: Capsule())
+          .overlay(ADEKitRim(shape: Capsule(), tint: nameFocused ? tint : nil))
           .frame(maxWidth: 260)
           .accessibilityLabel("Name")
 
         Text("\(look.animal.label) · \(look.animal.trait)")
           .font(.caption)
-          .foregroundStyle(ADEColor.textMuted)
+          .foregroundStyle(ADEColor.textSecondary)
       }
 
-      // Quick inline Animal strip so the scout's character is alive on the first screen.
+      quickLookPicker(look, tint: tint)
+    }
+    .padding(.top, 16)
+  }
+
+  private func quickLookPicker(_ look: BotLook, tint: Color) -> some View {
+    VStack(spacing: 10) {
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 8) {
           ForEach(BotAnimal.allCases) { animal in
@@ -283,9 +312,11 @@ struct NewBotSheet: View {
         }
         .padding(.horizontal, 4)
       }
+      .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+      .defaultScrollAnchor(.center, for: .alignment)
 
-      // 6 Colour swatches inline.
-      HStack(spacing: 10) {
+      Divider().padding(.horizontal, ADEKit.inset)
+      HStack(spacing: 0) {
         ForEach(BotSkinID.allCases) { skin in
           let selected = look.skin == skin
           Button {
@@ -303,41 +334,22 @@ struct NewBotSheet: View {
                   .frame(width: 40, height: 40)
               }
             }
-            .frame(width: 40, height: 40)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
           .accessibilityLabel(skin.label)
           .accessibilityAddTraits(selected ? .isSelected : [])
         }
       }
+      .frame(maxWidth: 360)
     }
-    .padding(.vertical, 16)
-    .padding(.horizontal, 14)
-    .frame(maxWidth: .infinity)
-    .background(
-      RoundedRectangle(cornerRadius: 18, style: .continuous)
-        .fill(ADEColor.surfaceBackground)
-        .overlay(
-          RadialGradient(
-            colors: [tint.opacity(0.14), tint.opacity(0)],
-            center: UnitPoint(x: 0.5, y: 0.2),
-            startRadius: 8,
-            endRadius: 170
-          )
-          .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        )
-        .overlay(
-          RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .strokeBorder(tint.opacity(0.24), lineWidth: 1)
-        )
-    )
-    .padding(.top, 12)
+    .padding(.vertical, 12)
+    .adeKitCard(padding: nil, radius: 20)
   }
 
-  private func homeRow(_ choice: BotHomeChoice) -> some View {
-    let selected = selectedHome?.id == choice.id
+  private func homeRow(_ choice: BotHomeChoice, selected: Bool, tint: Color) -> some View {
     let blocked = choice.refusal != nil
-    let tint = look.tintColor
     return Button {
       whereId = choice.id
       ADEHaptics.light()
@@ -346,7 +358,7 @@ struct NewBotSheet: View {
         ZStack {
           RoundedRectangle(cornerRadius: 8, style: .continuous)
             .fill(selected ? tint.opacity(0.16) : ADEKit.track.opacity(0.7))
-            .frame(width: 30, height: 30)
+            .frame(width: 36, height: 36)
           Image(systemName: choice.symbol)
             .font(.system(size: 14, weight: .semibold))
             .foregroundStyle(selected ? tint : ADEColor.textSecondary)
@@ -356,11 +368,11 @@ struct NewBotSheet: View {
             Text(choice.name)
               .font(.system(size: 15, weight: .medium))
               .foregroundStyle(ADEColor.textPrimary)
-              .lineLimit(1)
+              .fixedSize(horizontal: false, vertical: true)
             if choice.isCloud {
               Text("Always on")
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(selected ? tint : ADEColor.textSecondary)
+                .foregroundStyle(selected ? ADEColor.textPrimary : ADEColor.textSecondary)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background((selected ? tint.opacity(0.14) : ADEKit.track), in: Capsule())
@@ -369,23 +381,22 @@ struct NewBotSheet: View {
           if let detail = choice.refusal ?? (choice.isCloud ? "Works while your computers are off" : nil) {
             Text(detail)
               .font(.system(size: 12.5))
-              .foregroundStyle(ADEColor.textMuted)
+              .foregroundStyle(ADEColor.textSecondary)
               .fixedSize(horizontal: false, vertical: true)
           }
         }
         Spacer(minLength: 8)
         Image(systemName: selected ? "largecircle.fill.circle" : "circle")
           .font(.system(size: 18))
-          .foregroundStyle(selected ? tint : ADEColor.textMuted)
+          .foregroundStyle(selected ? tint : ADEColor.textSecondary)
       }
       .padding(.horizontal, ADEKit.inset)
       .padding(.vertical, 11)
       .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
       .background(selected ? tint.opacity(0.06) : Color.clear)
       .contentShape(Rectangle())
-      .opacity(blocked ? 0.55 : 1)
     }
-    .buttonStyle(.plain)
+    .buttonStyle(ADEKitRowButtonStyle(dimsWhenDisabled: false))
     .disabled(blocked || busy)
     .accessibilityAddTraits(selected ? .isSelected : [])
   }
@@ -396,29 +407,31 @@ struct NewBotSheet: View {
     } label: {
       HStack {
         if let brain {
-          WorkProviderBareLogo(provider: brain.provider, fallbackSymbol: providerIcon(brain.provider), tint: providerTint(brain.provider), size: 15)
+          WorkProviderBareLogo(provider: brain.provider, fallbackSymbol: providerIcon(brain.provider), tint: providerTint(brain.provider), size: 20)
+            .frame(width: 36, height: 36)
           Text(workKnownModelDisplayName(brain.modelId) ?? prettyWorkChatModelName(brain.modelId))
             .foregroundStyle(ADEColor.textPrimary)
           if let effort = brain.reasoningEffort, !effort.isEmpty {
             Text(effort.capitalized)
               .font(.footnote)
-              .foregroundStyle(ADEColor.textMuted)
+              .foregroundStyle(ADEColor.textSecondary)
           }
         } else {
+          ADESettingsIconTile(symbol: "cpu", tint: .blue, size: 36)
           Text("Its home picks")
-            .foregroundStyle(ADEColor.textMuted)
+            .foregroundStyle(ADEColor.textSecondary)
         }
         Spacer()
         Image(systemName: "chevron.right")
           .font(.system(size: 12, weight: .semibold))
-          .foregroundStyle(ADEColor.textMuted)
+          .foregroundStyle(ADEColor.textSecondary)
       }
-      .padding(.horizontal, 14)
-      .frame(minHeight: 46)
-      .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.vertical, 10)
+      .adeKitCard(padding: nil)
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(ADEPressableCardStyle())
     .disabled(busy || fixtureHomes != nil)
     .accessibilityLabel("Brain")
     .accessibilityValue(brain.map { workKnownModelDisplayName($0.modelId) ?? prettyWorkChatModelName($0.modelId) } ?? "Its home picks")
@@ -434,16 +447,17 @@ struct NewBotSheet: View {
       }
     } label: {
       HStack {
+        ADESettingsIconTile(symbol: "folder", tint: .teal, size: 36)
         Text(projects.first { $0.id == projectId }?.name ?? "None")
           .foregroundStyle(ADEColor.textPrimary)
         Spacer()
         Image(systemName: "chevron.up.chevron.down")
           .font(.system(size: 12, weight: .semibold))
-          .foregroundStyle(ADEColor.textMuted)
+          .foregroundStyle(ADEColor.textSecondary)
       }
-      .padding(.horizontal, 14)
-      .frame(minHeight: 46)
-      .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.vertical, 10)
+      .adeKitCard(padding: nil)
       .contentShape(Rectangle())
     }
     .disabled(busy)
@@ -514,6 +528,8 @@ struct BotLookEditor: View {
   /// The name field closed (return, or focus moved away).
   var onNameCommit: () -> Void = {}
 
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
   @State private var playKey = 0
   @State private var editingName = false
   @FocusState private var nameFocused: Bool
@@ -533,24 +549,20 @@ struct BotLookEditor: View {
 
   private var hero: some View {
     VStack(spacing: 2) {
-      ZStack {
-        CtoAvatarHalo(color: ADEColor.accent, diameter: 280)
-        // The signature plays once per change (never on arrival); Reduce
-        // Motion keeps the still (the avatar's own rule).
-        BotAvatarView(
-          look: look,
-          size: 140,
-          state: playKey == 0 ? .still : .signature,
-          playKey: playKey,
-          label: "\(shownName), \(look.animal.label), \(look.skin.label)")
-      }
-      .frame(height: 164)
+      BotAvatarView(
+        look: look,
+        size: 140,
+        state: playKey == 0 || reduceMotion || scenePhase != .active ? .still : .signature,
+        playKey: playKey,
+        label: "\(shownName), \(look.animal.label), \(look.skin.label)")
+        .background { CtoAvatarHalo(color: look.tintColor, diameter: 280) }
+        .frame(height: 164)
       nameRow
       Text(look.animal.label)
         .font(.subheadline)
         .foregroundStyle(ADEColor.textSecondary)
         .contentTransition(.opacity)
-        .animation(.easeOut(duration: 0.2), value: look.animal)
+        .animation(!reduceMotion && scenePhase == .active ? .easeOut(duration: 0.2) : nil, value: look.animal)
     }
     .frame(maxWidth: .infinity)
     .onChange(of: look) { _, _ in playKey += 1 }
@@ -561,7 +573,7 @@ struct BotLookEditor: View {
   @ViewBuilder
   private var nameRow: some View {
     if editingName {
-      TextField(namePlaceholder, text: $name)
+      TextField(namePlaceholder, text: $name, prompt: Text(namePlaceholder).foregroundStyle(ADEColor.textSecondary))
         .font(nameFont)
         .foregroundStyle(ADEColor.textPrimary)
         .multilineTextAlignment(.center)
@@ -573,6 +585,10 @@ struct BotLookEditor: View {
         .onChange(of: nameFocused) { _, focused in
           if !focused { finishName() }
         }
+        .padding(.horizontal, 16)
+        .frame(maxWidth: 380, minHeight: 50)
+        .background(ADEKit.surface, in: Capsule())
+        .overlay(ADEKitRim(shape: Capsule(), tint: look.tintColor))
         .accessibilityLabel("Name")
     } else {
       Button {
@@ -581,7 +597,7 @@ struct BotLookEditor: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
           Text(shownName)
             .font(nameFont)
-            .foregroundStyle(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? ADEColor.textMuted : ADEColor.textPrimary)
+            .foregroundStyle(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? ADEColor.textSecondary : ADEColor.textPrimary)
             .multilineTextAlignment(.center)
             .lineLimit(2)
           Image(systemName: "pencil")
@@ -610,6 +626,7 @@ struct BotLookPicker: View {
 
   @Environment(\.dynamicTypeSize) private var typeSize
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
   @Namespace private var selection
 
   var body: some View {
@@ -628,7 +645,7 @@ struct BotLookPicker: View {
   private func choose(_ next: BotLook) {
     guard next != look else { return }
     ADEHaptics.light()
-    withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.38, dampingFraction: 0.72)) {
+    withAnimation(!reduceMotion && scenePhase == .active ? .spring(response: 0.38, dampingFraction: 0.72) : nil) {
       look = next
     }
   }
@@ -643,15 +660,11 @@ struct BotLookPicker: View {
         } label: {
           ZStack {
             if selected {
-              ZStack {
-                Circle()
-                  .fill(RadialGradient(colors: [look.tintColor.opacity(0.30), look.tintColor.opacity(0)], center: .center, startRadius: 0, endRadius: 44))
-                  .frame(width: 88, height: 88)
-                Circle()
-                  .strokeBorder(look.tintColor.opacity(0.55), lineWidth: 1.5)
-                  .frame(width: 72, height: 72)
-              }
-              .matchedGeometryEffect(id: "animal", in: selection)
+              Circle()
+                .strokeBorder(look.tintColor.opacity(0.65), lineWidth: 1.5)
+                .frame(width: 66, height: 66)
+                .background { CtoAvatarHalo(color: look.tintColor, diameter: 88) }
+                .matchedGeometryEffect(id: "animal", in: selection)
             }
             // The animal as drawn: the colour row shows it in each skin.
             BotAvatarView(look: BotLook(animal: animal, color: look.color), size: 50, state: .still)
@@ -706,11 +719,13 @@ struct NewBotLookStep: View {
   var body: some View {
     ScrollView {
       BotLookEditor(look: $look, name: $name, namePlaceholder: "Name it")
+        .frame(maxWidth: ADESettingsPageLayout.readingWidth)
+        .frame(maxWidth: .infinity)
         .padding(.horizontal, 20)
-        .padding(.bottom, 28)
+        .padding(.bottom, 44)
     }
     .scrollDismissesKeyboard(.interactively)
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .adeAtmosphericBackground(.sheet, accent: look.tintColor)
     .navigationTitle("Look")
     .navigationBarTitleDisplayMode(.inline)
   }
@@ -749,6 +764,7 @@ struct MakeScoutFromChatSheet: View {
   @State private var pickedLook: BotLook?
   @State private var busy = false
   @State private var errorText: String?
+  @State private var scrollPosition = ScrollPosition()
 
   init(store: BotsStore, sessionId: String, chatTitle: String?, machineKey: String?, machineName: String, onMade: @escaping (String) -> Void) {
     self.store = store
@@ -807,18 +823,29 @@ struct MakeScoutFromChatSheet: View {
               ADESettingsNotice(message: blockedReason, tone: .warn)
             }
             if let errorText {
-              ADESettingsNotice(message: errorText, tone: .crit)
+              ADENoticeCard(
+                title: "Couldn't finish setup", message: errorText,
+                icon: "exclamationmark.triangle", tint: ADEColor.danger,
+                actionTitle: cleanName != nil && !full && blockedReason == nil ? "Try again" : nil,
+                action: { Task { await make() } }
+              )
             }
           }
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(.top, 10)
           BotLookEditor(look: Binding(get: { look }, set: { pickedLook = $0 }), name: $name, namePlaceholder: "Name it")
         }
+        .frame(maxWidth: ADESettingsPageLayout.readingWidth)
+        .frame(maxWidth: .infinity)
         .padding(.horizontal, 20)
-        .padding(.bottom, 28)
+        .padding(.bottom, 44)
       }
       .scrollDismissesKeyboard(.interactively)
-      .background(ADEColor.pageBackground.ignoresSafeArea())
+      .scrollPosition($scrollPosition)
+      .onChange(of: errorText) { _, error in
+        if error != nil { scrollPosition.scrollTo(edge: .top) }
+      }
+      .adeAtmosphericBackground(.sheet, accent: look.tintColor)
       .navigationTitle("Make this a \(Brand.botNoun)")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
@@ -828,7 +855,9 @@ struct MakeScoutFromChatSheet: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
           if busy {
-            ProgressView()
+            ADELoadingIndicator(compact: true)
+              .accessibilityElement(children: .ignore)
+              .accessibilityLabel("Creating \(Brand.botNoun)")
           } else {
             Button("Make it") { Task { await make() } }
               .fontWeight(.semibold)

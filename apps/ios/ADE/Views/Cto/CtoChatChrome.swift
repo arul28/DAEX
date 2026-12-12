@@ -92,12 +92,23 @@ extension EnvironmentValues {
   }
 }
 
+// MARK: - Shared layout
+
+extension View {
+  /// Keep the scroll surface edge to edge and center its contents at chat width.
+  func ctoReadingColumn(alignment: Alignment = .leading) -> some View {
+    frame(maxWidth: workChatReadableWidth, alignment: alignment)
+      .frame(maxWidth: .infinity)
+  }
+}
+
 // MARK: - Header pill
 
 /// The thread's header: the CTO's live avatar, its name and one status
 /// phrase, in the floating capsule. Tapping it opens the profile.
 struct CtoHeaderPillLabel: View {
   @ObservedObject var model: CtoLiveModel
+  @Environment(\.ctoBotAvatar) private var botAvatar
 
   var body: some View {
     Button {
@@ -105,22 +116,22 @@ struct CtoHeaderPillLabel: View {
       model.onOpenProfile?()
     } label: {
       HStack(spacing: 8) {
-        CtoAvatarView(look: model.look, state: model.avatarState, size: 26, motion: .lazy)
-        Text(model.name)
-          .font(.system(.subheadline, design: .rounded).weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
-          .layoutPriority(1)
-        Text(model.statusPhrase)
-          .font(.system(.footnote, design: .rounded).weight(.medium))
-          .foregroundStyle(model.avatarState == .waiting ? model.look.ctoAccent : ADEColor.textSecondary)
-          .lineLimit(1)
-          .truncationMode(.tail)
-          .contentTransition(.opacity)
+        CtoAvatarView(look: model.look, state: model.avatarState, size: 36, motion: .lazy)
+          .background { CtoAvatarHalo(color: botAvatar?.look.tintColor ?? model.look.ctoAccent, diameter: 54) }
+        VStack(alignment: .leading, spacing: 0) {
+          Text(model.name)
+            .font(.system(.subheadline, design: .rounded).weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(1)
+          Text(model.statusPhrase)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(model.avatarState == .waiting ? ADEColor.warningText : ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
       }
-      .padding(.leading, 6)
+      .padding(.leading, 4)
       .padding(.trailing, 14)
-      .frame(height: DuoChatHeaderCapsules.height)
+      .frame(minHeight: DuoChatHeaderCapsules.height)
       .contentShape(Capsule())
     }
     .buttonStyle(.plain)
@@ -998,17 +1009,17 @@ struct CtoQuietRunLine: View {
         Image(systemName: "checkmark.circle")
           .font(.system(size: 10, weight: .semibold))
         Text(model.summary)
-          .lineLimit(1)
+          .fixedSize(horizontal: false, vertical: true)
         Image(systemName: "chevron.right")
           .font(.system(size: 8, weight: .semibold))
       }
       .font(.caption)
-      .foregroundStyle(ADEColor.textMuted)
+      .foregroundStyle(ADEColor.textSecondary)
       .frame(minHeight: 44)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .padding(.vertical, -13)
+    .padding(.vertical, -4)
     .frame(maxWidth: .infinity, alignment: .leading)
     .accessibilityLabel(model.summary)
     .accessibilityHint("Lists each check.")
@@ -1023,16 +1034,20 @@ struct CtoQuietRunLine: View {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
               Text(workTurnSeparatorTimeLabel(turn.time))
                 .font(.caption.monospacedDigit())
-                .foregroundStyle(ADEColor.textMuted)
+                .foregroundStyle(ADEColor.textSecondary)
               Text(turn.title)
                 .font(.footnote)
                 .foregroundStyle(ADEColor.textPrimary)
             }
           }
         }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .adeKitCard(padding: 18)
+        .ctoReadingColumn()
+        .padding(.horizontal, 20)
+        .padding(.top, 26)
+        .padding(.bottom, 44)
       }
+      .adeAtmosphericBackground(.subtle)
       .presentationDetents([.medium, .large])
       .presentationDragIndicator(.visible)
       .presentationBackground(ADEColor.pageBackground)
@@ -1084,13 +1099,13 @@ struct CtoNotesLine: View {
     VStack(alignment: .leading, spacing: 4) {
       ForEach(model.failed) { chip in
         Label {
-          Text([chip.verb, chip.text].compactMap { $0 }.joined(separator: " · "))
+          Text([chip.verb, chip.full ?? chip.text, chip.fullDetail ?? chip.detail].compactMap { $0 }.joined(separator: " · "))
         } icon: {
           Image(systemName: "exclamationmark.triangle")
         }
         .font(.footnote)
-        .foregroundStyle(ADEColor.warning)
-        .lineLimit(2)
+        .foregroundStyle(ADEColor.warningText)
+        .fixedSize(horizontal: false, vertical: true)
       }
       if !model.quiet.isEmpty || !model.learned.isEmpty {
         Button {
@@ -1098,18 +1113,17 @@ struct CtoNotesLine: View {
         } label: {
           HStack(spacing: 5) {
             Text(model.summary)
-              .lineLimit(1)
-              .truncationMode(.tail)
+              .fixedSize(horizontal: false, vertical: true)
             Image(systemName: "chevron.right")
               .font(.system(size: 8, weight: .semibold))
           }
           .font(.caption)
-          .foregroundStyle(ADEColor.textMuted)
+          .foregroundStyle(ADEColor.textSecondary)
           .frame(minHeight: 44)
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.vertical, -13)
+        .padding(.vertical, -4)
         .accessibilityLabel(model.summary)
         .accessibilityHint("Shows the details.")
         .accessibilityIdentifier("Cto.Notes")
@@ -1134,11 +1148,11 @@ private struct CtoNotesSheet: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 14) {
         ForEach(model.chips) { chip in
-          HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Image(systemName: chip.failed ? "exclamationmark.triangle" : chip.kind.symbol)
-              .font(.footnote.weight(.semibold))
-              .foregroundStyle(chip.failed ? ADEColor.warning : accent)
-              .frame(width: 18)
+          HStack(alignment: .top, spacing: 12) {
+            ADESettingsIconTile(
+              symbol: chip.failed ? "exclamationmark.triangle" : chip.kind.symbol,
+              tint: chip.failed ? .amber : .accent, size: 36
+            )
             VStack(alignment: .leading, spacing: 2) {
               Text(chip.verb)
                 .font(.caption.weight(.semibold))
@@ -1156,17 +1170,20 @@ private struct CtoNotesSheet: View {
             }
             .fixedSize(horizontal: false, vertical: true)
           }
+          .adeKitCard()
           .accessibilityElement(children: .combine)
         }
         ForEach(model.learned, id: \.learnId) { learned in
           CtoLearnedList(model: learned, accent: accent, live: live)
+            .adeKitCard()
         }
       }
+      .ctoReadingColumn()
       .padding(.horizontal, 20)
       .padding(.top, 26)
-      .padding(.bottom, 16)
-      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.bottom, 44)
     }
+    .adeAtmosphericBackground(.subtle, accent: accent)
     .scrollBounceBehavior(.basedOnSize)
   }
 }
@@ -1193,8 +1210,10 @@ private struct CtoLearnedList: View {
     VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 6) {
         Image(systemName: model.tidy == nil ? "lightbulb" : "wand.and.sparkles")
-          .font(.system(size: 13, weight: .semibold))
-          .foregroundStyle(accent)
+          .font(.system(size: 16, weight: .semibold))
+          .foregroundStyle(ADEColor.accentText)
+          .frame(width: 36, height: 36)
+          .background(accent.opacity(0.10), in: Circle())
         Text(model.tidy == nil ? "Learned" : "Tidied memory")
           .font(.headline)
           .foregroundStyle(ADEColor.textPrimary)
@@ -1217,7 +1236,7 @@ private struct CtoLearnedList: View {
       if let note {
         Text(note)
           .font(.caption)
-          .foregroundStyle(ADEColor.textMuted)
+          .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
           .accessibilityAddTraits(.updatesFrequently)
       }
@@ -1233,12 +1252,12 @@ private struct CtoLearnedList: View {
         if !tidy.detail.isEmpty {
           Text(tidy.detail)
             .font(.footnote)
-            .foregroundStyle(ADEColor.textPrimary.opacity(0.85))
+            .foregroundStyle(ADEColor.textPrimary)
         }
         if let modelName = tidy.model {
           Text("Merged by \(modelName) in one pass; refused unless it came out smaller.")
             .font(.caption)
-            .foregroundStyle(ADEColor.textMuted)
+            .foregroundStyle(ADEColor.textSecondary)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -1246,7 +1265,7 @@ private struct CtoLearnedList: View {
       if allUndone {
         Text("Undone")
           .font(.caption)
-          .foregroundStyle(ADEColor.textMuted)
+          .foregroundStyle(ADEColor.textSecondary)
       } else if canUndo {
         Button {
           Task { await undo(id: ctoUndoAllChanges) }
@@ -1279,10 +1298,10 @@ private struct CtoLearnedList: View {
 
   private func line(_ change: CtoLearnedChange) -> Text {
     let main = Text(change.text)
-      .foregroundStyle(ADEColor.textPrimary.opacity(0.85))
-      .strikethrough(change.op == .removed, color: ADEColor.textMuted)
-    let lead = opWord(change.op).map { Text("\($0) · ").foregroundStyle(ADEColor.textMuted) } ?? Text("")
-    let tail = change.detail.map { Text(" · \($0)").foregroundStyle(ADEColor.textMuted) } ?? Text("")
+      .foregroundStyle(ADEColor.textPrimary)
+      .strikethrough(change.op == .removed, color: ADEColor.textSecondary)
+    let lead = opWord(change.op).map { Text("\($0) · ").foregroundStyle(ADEColor.textSecondary) } ?? Text("")
+    let tail = change.detail.map { Text(" · \($0)").foregroundStyle(ADEColor.textSecondary) } ?? Text("")
     return Text("\(lead)\(main)\(tail)")
   }
 
@@ -1296,11 +1315,11 @@ private struct CtoLearnedList: View {
         .font(.footnote)
         .frame(maxWidth: .infinity, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
-        .opacity(change.undone ? 0.5 : 1)
+        .strikethrough(change.undone, color: ADEColor.textSecondary)
       if change.undone {
         Text("Undone")
           .font(.caption)
-          .foregroundStyle(ADEColor.textMuted)
+          .foregroundStyle(ADEColor.textSecondary)
       } else if canUndo {
         Button {
           Task { await undo(change) }
@@ -1368,73 +1387,84 @@ struct CtoGreetingView: View {
   var onPick: ((String) -> Void)?
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.dynamicTypeSize) private var typeSize
+  @Environment(\.ctoBotAvatar) private var botAvatar
   @State private var shown = false
 
   private struct Starter: Hashable {
     let label: String
+    let symbol: String
     let prefill: String
   }
 
   private static let starters: [Starter] = [
-    Starter(label: "What's going on?", prefill: "What's going on in this project right now?"),
-    Starter(label: "Every morning…", prefill: "Every weekday at 9am, "),
-    Starter(label: "Remember that…", prefill: "Remember that "),
-    Starter(label: "Get a chat on it", prefill: "Start a chat to "),
+    Starter(label: "What's going on?", symbol: "text.bubble", prefill: "What's going on in this project right now?"),
+    Starter(label: "Every morning…", symbol: "sunrise", prefill: "Every weekday at 9am, "),
+    Starter(label: "Remember that…", symbol: "bookmark", prefill: "Remember that "),
+    Starter(label: "Get a chat on it", symbol: "bubble.left.and.bubble.right", prefill: "Start a chat to "),
   ]
 
   var body: some View {
-    let accent = live.look.ctoAccent
+    let accent = botAvatar?.look.tintColor ?? live.look.ctoAccent
     VStack(spacing: 0) {
-      ZStack {
-        CtoAvatarHalo(color: accent, diameter: 220)
-        CtoAvatarView(look: live.look, state: .idle, size: 96, motion: .live, label: "\(live.name), idle", blips: false)
-      }
-      .frame(height: 150)
+      CtoAvatarView(look: live.look, state: .idle, size: 108, motion: .live, label: "\(live.name), idle", blips: false)
+        .background { CtoAvatarHalo(color: accent, diameter: 240) }
+        .frame(height: 146)
       Text("Hey, I'm \(live.name)")
-        .font(.system(.title3, design: .rounded).weight(.bold))
+        .font(.system(.title2, design: .rounded).weight(.bold))
         .foregroundStyle(ADEColor.textPrimary)
-        .lineLimit(1)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
       Text("Ask me anything, or give me something to do on a schedule.")
         .font(.subheadline)
         .foregroundStyle(ADEColor.textSecondary)
         .multilineTextAlignment(.center)
-        .padding(.top, 4)
-        .padding(.horizontal, 32)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: 380)
+        .padding(.top, 6)
+        .padding(.horizontal, 24)
       if let onPick {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: typeSize.isAccessibilitySize ? 1 : 2)
+        LazyVGrid(columns: columns, spacing: 10) {
           ForEach(Self.starters, id: \.label) { starter in
             Button {
               ADEHaptics.light()
               onPick(starter.prefill)
             } label: {
-              Text(starter.label)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(ADEColor.textPrimary.opacity(0.85))
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, minHeight: 40)
-                .background(accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(accent.opacity(0.2), lineWidth: 0.5))
-                .contentShape(Rectangle())
+              HStack(spacing: 6) {
+                Image(systemName: starter.symbol)
+                  .foregroundStyle(ADEColor.accentText)
+                  .accessibilityHidden(true)
+                Text(starter.label)
+                  .foregroundStyle(ADEColor.textPrimary)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+              .font(.footnote.weight(.medium))
+              .padding(.horizontal, 10)
+              .padding(.vertical, 6)
+              .frame(maxWidth: .infinity, minHeight: 46)
+              .background(ADEKit.surface, in: Capsule())
+              .overlay(ADEKitRim(shape: Capsule(), tint: accent))
+              .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ADEPressableCardStyle())
             .accessibilityHint("Starts your message with this")
           }
         }
-        .padding(.top, 20)
-        .padding(.horizontal, 24)
+        .frame(maxWidth: 520)
+        .padding(.top, 22)
+        .padding(.horizontal, 16)
       }
     }
-    .frame(maxWidth: .infinity)
-    .padding(.top, 36)
-    .padding(.bottom, 12)
+    .ctoReadingColumn(alignment: .center)
+    .padding(.top, 24)
+    .padding(.bottom, 32)
     .opacity(shown ? 1 : 0)
     .offset(y: shown ? 0 : 10)
     .onAppear {
-      if reduceMotion {
-        shown = true
-      } else {
-        withAnimation(.spring(response: 0.45, dampingFraction: 0.82)) { shown = true }
-      }
+      guard !shown else { return }
+      withAnimation(!reduceMotion && scenePhase == .active ? .easeOut(duration: 0.24) : nil) { shown = true }
     }
     .accessibilityIdentifier("Cto.Greeting")
   }
@@ -1449,9 +1479,9 @@ struct CtoFreshContextDivider: View {
       Rectangle().fill(ADEFlat.hairline).frame(height: 0.5)
       Text("Fresh context")
         .font(.caption.weight(.medium))
-        .foregroundStyle(ADEColor.textMuted)
-        .lineLimit(1)
-        .fixedSize()
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .layoutPriority(1)
       Rectangle().fill(ADEFlat.hairline).frame(height: 0.5)
     }
     .padding(.vertical, 10)
@@ -1462,7 +1492,7 @@ struct CtoFreshContextDivider: View {
 
 // MARK: - Working line
 
-/// The live turn, in one small line: the CTO's own avatar shrunk to 28 pt,
+/// The live turn, with the CTO's own avatar,
 /// the step it is on in plain words, and how long the turn has run
 /// ("Checking Linear 3m 10s"). No card, no step count. A tap opens the steps
 /// so far, with nothing on the line advertising it (desktop `CtoWorkingLine`).
@@ -1473,7 +1503,8 @@ struct CtoWorkingLine: View {
   let startedAt: Date?
   var onOpenSteps: (() -> Void)? = nil
 
-  private var step: String { ctoWorkingLineStep(members: members, streamingText: streamingText) }
+  @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.ctoBotAvatar) private var botAvatar
 
   /// Thinking before any step or text; working once it acts or writes.
   private var avatarState: CtoAvatarState {
@@ -1481,22 +1512,22 @@ struct CtoWorkingLine: View {
   }
 
   var body: some View {
-    let row = HStack(spacing: 7) {
-      // The CTO's own avatar at work, shrunk to the smallest size that
-      // still moves (it holds still at 24 pt and under).
-      CtoAvatarView(look: look, state: avatarState, size: 28, motion: .live, blips: false)
-        .frame(width: 28, height: 28)
+    let step = ctoWorkingLineStep(members: members, streamingText: streamingText)
+    let row = HStack(spacing: 9) {
+      CtoAvatarView(look: look, state: avatarState, size: 36, motion: .live, blips: false)
+        .background { CtoAvatarHalo(color: botAvatar?.look.tintColor ?? look.ctoAccent, diameter: 56) }
       Text(step)
         .foregroundStyle(ADEColor.textSecondary)
-        .lineLimit(1)
-        .truncationMode(.tail)
-      // Only the time ticks; the rest of the line is not redrawn every second.
-      TimelineView(.periodic(from: .now, by: 1)) { context in
-        Text(WorkActivityIndicator.formatElapsedSeconds(Int(context.date.timeIntervalSince(startedAt ?? context.date))))
-          .monospacedDigit()
-          .foregroundStyle(ADEColor.textMuted)
+        .fixedSize(horizontal: false, vertical: true)
+      // Only the time ticks, and only while the scene is active.
+      if scenePhase == .active {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+          Text(WorkActivityIndicator.formatElapsedSeconds(Int(context.date.timeIntervalSince(startedAt ?? context.date))))
+            .monospacedDigit()
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+        .fixedSize()
       }
-      .fixedSize()
     }
     .font(.caption)
     .padding(.vertical, 2)
@@ -1638,60 +1669,46 @@ struct CtoSpawnRowsView: View {
   var accent: Color = ADEColor.ctoAccent
 
   @State private var helpersOpen = false
-
-  private var tasks: [WorkSubagentTimelineRow] { rows.filter { ctoIsStartedTask($0.snapshot) } }
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
 
   private func taskTitle(_ snapshot: WorkSubagentSnapshot) -> String {
     workChatInfoChildSessionId(snapshot).flatMap { childTitle?($0) } ?? workSubagentMeaningfulName(snapshot)
   }
-  private var helpers: [WorkSubagentTimelineRow] { rows.filter { !ctoIsStartedTask($0.snapshot) } }
 
   var body: some View {
+    let tasks = rows.filter { ctoIsStartedTask($0.snapshot) }
+    let helpers = rows.filter { !ctoIsStartedTask($0.snapshot) }
     VStack(alignment: .leading, spacing: 4) {
       ForEach(tasks, id: \.id) { row in
         let tracked = workChatInfoChildSessionId(row.snapshot).flatMap { trackedBySessionId[$0] }
+        let title = taskTitle(row.snapshot)
         Button {
           Task { await onOpen?(row.snapshot) }
         } label: {
-          HStack(spacing: 7) {
-            Text(ctoTaskVerb(row.snapshot))
-              .foregroundStyle(ADEColor.textSecondary)
-              .fixedSize()
-            CtoSpawnAvatar(provider: row.snapshot.provider)
-            Text(taskTitle(row.snapshot))
-              .fontWeight(.medium)
-              .foregroundStyle(ADEColor.textPrimary.opacity(0.86))
-              .lineLimit(1)
-              .truncationMode(.tail)
-            if tracked != nil {
-              CtoSpawnTrackedBadge(accent: accent)
-            }
-            Image(systemName: "chevron.right")
-              .font(.system(size: 9, weight: .semibold))
-              .foregroundStyle(ADEColor.textSecondary.opacity(0.7))
-          }
-          .font(.footnote)
-          .frame(minHeight: 30)
-          .contentShape(Rectangle())
+          CtoTaskLabel(
+            provider: row.snapshot.provider, title: title, status: ctoTaskVerb(row.snapshot),
+            tracked: tracked != nil, accent: accent, canOpen: true
+          )
         }
         .buttonStyle(.plain)
         .accessibilityLabel(
           tracked != nil
-            ? "\(ctoTaskVerb(row.snapshot)): \(taskTitle(row.snapshot)), tracking on to-do list"
-            : "\(ctoTaskVerb(row.snapshot)): \(taskTitle(row.snapshot))"
+            ? "\(ctoTaskVerb(row.snapshot)): \(title), tracking on to-do list"
+            : "\(ctoTaskVerb(row.snapshot)): \(title)"
         )
         .accessibilityHint("Opens the chat")
         .accessibilityIdentifier("Cto.StartedTask")
       }
       if !helpers.isEmpty {
-        helpersRow
+        helpersRow(helpers)
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   /// The collapsed row: running wins, then failed, then stopped, then done.
-  private var helpersSummary: (noun: String, summary: String, icon: String, tint: Color) {
+  private func helpersSummary(_ helpers: [WorkSubagentTimelineRow]) -> (noun: String, summary: String, icon: String, tint: Color) {
     let noun = helpers.count == 1 ? "1 background task" : "\(helpers.count) background tasks"
     func count(_ status: WorkSubagentSnapshot.Status) -> Int { helpers.filter { $0.snapshot.status == status }.count }
     if count(.running) > 0 { return (noun, "\(count(.running)) running", "circle.dotted", ADEColor.accent) }
@@ -1700,27 +1717,30 @@ struct CtoSpawnRowsView: View {
     return (noun, "done", "checkmark.circle", ADEColor.success)
   }
 
-  private var helpersRow: some View {
-    let facts = helpersSummary
+  private func helpersRow(_ helpers: [WorkSubagentTimelineRow]) -> some View {
+    let facts = helpersSummary(helpers)
     return VStack(alignment: .leading, spacing: 2) {
       Button {
-        withAnimation(.snappy(duration: 0.2)) { helpersOpen.toggle() }
+        withAnimation(!reduceMotion && scenePhase == .active ? .snappy(duration: 0.2) : nil) { helpersOpen.toggle() }
       } label: {
         HStack(spacing: 7) {
           Image(systemName: facts.icon)
-            .font(.system(size: 11, weight: .semibold))
+            .font(.system(size: 16, weight: .semibold))
             .foregroundStyle(facts.tint)
+            .frame(width: 36, height: 36)
+            .background(facts.tint.opacity(0.09), in: Circle())
           Text(facts.noun)
             .fontWeight(.medium)
-            .foregroundStyle(ADEColor.textPrimary.opacity(0.86))
+            .foregroundStyle(ADEColor.textPrimary)
           Text("· \(facts.summary)")
             .foregroundStyle(ADEColor.textSecondary)
           Image(systemName: helpersOpen ? "chevron.down" : "chevron.right")
             .font(.system(size: 9, weight: .semibold))
-            .foregroundStyle(ADEColor.textSecondary.opacity(0.7))
+            .foregroundStyle(ADEColor.textSecondary)
         }
         .font(.footnote)
-        .frame(minHeight: 30)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(minHeight: 44)
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
@@ -1767,17 +1787,16 @@ private struct CtoHelperLine: View {
 
   private var line: some View {
     HStack(spacing: 7) {
-      CtoSpawnAvatar(provider: snapshot.provider ?? (isChat ? nil : sessionProvider), size: 16)
+      CtoSpawnAvatar(provider: snapshot.provider ?? (isChat ? nil : sessionProvider))
       Text(name)
-        .foregroundStyle(ADEColor.textPrimary.opacity(0.78))
-        .lineLimit(1)
-        .truncationMode(.tail)
+        .foregroundStyle(ADEColor.textPrimary)
+        .fixedSize(horizontal: false, vertical: true)
       Text(statusWord)
-        .foregroundStyle(snapshot.status == .failed ? ADEColor.warning : ADEColor.textSecondary)
+        .foregroundStyle(snapshot.status == .failed ? ADEColor.warningText : ADEColor.textSecondary)
         .fixedSize()
     }
     .font(.caption)
-    .frame(minHeight: 28)
+    .frame(minHeight: 44)
   }
 
   var body: some View {
@@ -1801,8 +1820,9 @@ private struct CtoHelperLine: View {
         Button { Task { await onStop(snapshot) } } label: {
           Image(systemName: "stop.fill")
             .font(.system(size: 9, weight: .bold))
-            .foregroundStyle(ADEColor.warning)
-            .frame(width: 28, height: 28)
+            .foregroundStyle(ADEColor.warningText)
+            .frame(width: 36, height: 36)
+            .background(ADEColor.warning.opacity(0.10), in: Circle())
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1825,9 +1845,9 @@ private struct CtoSpawnTrackedBadge: View {
         .foregroundStyle(ADEColor.textSecondary)
     }
     .padding(.horizontal, 6)
-    .frame(height: 18)
-    .background(accent.opacity(0.10), in: Capsule())
-    .overlay(Capsule().strokeBorder(accent.opacity(0.22), lineWidth: 0.5))
+    .frame(minHeight: 22)
+    .background(accent.opacity(0.08), in: Capsule())
+    .overlay(ADEKitRim(shape: Capsule(), tint: accent))
     .fixedSize()
     .accessibilityIdentifier("Cto.StartedTask.Tracked")
   }
@@ -1845,31 +1865,11 @@ private struct CtoRemoteTaskRow: View {
   private var canOpen: Bool { onOpen != nil && remote.sessionId != nil }
 
   private var line: some View {
-    HStack(spacing: 7) {
-      Text("Started a new task")
-        .foregroundStyle(ADEColor.textSecondary)
-        .fixedSize()
-      CtoSpawnAvatar(provider: remote.provider)
-      Text(chip.text ?? "a chat")
-        .fontWeight(.medium)
-        .foregroundStyle(ADEColor.textPrimary.opacity(0.86))
-        .lineLimit(1)
-        .truncationMode(.tail)
-      Text("on \(remote.machineName)")
-        .foregroundStyle(ADEColor.textSecondary)
-        .lineLimit(1)
-      if tracked != nil {
-        CtoSpawnTrackedBadge(accent: accent)
-      }
-      if canOpen {
-        Image(systemName: "chevron.right")
-          .font(.system(size: 9, weight: .semibold))
-          .foregroundStyle(ADEColor.textSecondary.opacity(0.7))
-      }
-    }
-    .font(.footnote)
-    .frame(minHeight: 30)
-    .contentShape(Rectangle())
+    CtoTaskLabel(
+      provider: remote.provider, title: chip.text ?? "a chat",
+      status: "Started a new task on \(remote.machineName)",
+      tracked: tracked != nil, accent: accent, canOpen: canOpen
+    )
   }
 
   var body: some View {
@@ -1887,14 +1887,42 @@ private struct CtoRemoteTaskRow: View {
   }
 }
 
-private struct CtoSpawnAvatar: View {
+private struct CtoTaskLabel: View {
   let provider: String?
-  var size: CGFloat = 18
+  let title: String
+  let status: String
+  let tracked: Bool
+  let accent: Color
+  let canOpen: Bool
 
   var body: some View {
-    WorkProviderBareLogo(provider: provider, fallbackSymbol: "sparkle", tint: ADEColor.textSecondary, size: size - 6)
-      .frame(width: size, height: size)
-      .background(ADEColor.textPrimary.opacity(0.08), in: Circle())
-      .overlay(Circle().strokeBorder(ADEColor.textPrimary.opacity(0.1), lineWidth: 0.5))
+    HStack(spacing: 10) {
+      CtoSpawnAvatar(provider: provider)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(status)
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+        Text(title)
+          .font(.footnote.weight(.medium))
+          .foregroundStyle(ADEColor.textPrimary)
+      }
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      if tracked { CtoSpawnTrackedBadge(accent: accent) }
+      if canOpen { ADESettingsChevron() }
+    }
+    .frame(minHeight: 44)
+    .contentShape(Rectangle())
+  }
+}
+
+private struct CtoSpawnAvatar: View {
+  let provider: String?
+
+  var body: some View {
+    WorkProviderBareLogo(provider: provider, fallbackSymbol: "sparkle", tint: ADEColor.textSecondary, size: 18)
+      .frame(width: 36, height: 36)
+      .background(ADEKit.track, in: Circle())
+      .overlay(ADEKitRim(shape: Circle()))
   }
 }

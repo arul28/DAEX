@@ -22,13 +22,13 @@ struct CtoSettingsScreen: View {
           }
         }
         .navigationDestination(for: CtoSettingsRoute.self) { route in
-          CtoSettingsDestination(route: route, store: store, live: live)
+          CtoSettingsDestination(route: route, store: store, live: live, closeSettings: { dismiss() })
         }
     }
     .onAppear {
       if let initialRoute, path.isEmpty, initialRoute != .home { path = [initialRoute] }
     }
-    .tint(live.look.ctoAccent)
+    .tint(ADEColor.accentText)
     .adeAnalyticsScreen(.ctoSettings)
     .task {
       guard !store.isFixture else { return }
@@ -43,13 +43,15 @@ struct CtoSettingsDestination: View {
   @ObservedObject var store: CtoStore
   @ObservedObject var live: CtoLiveModel
 
+  var closeSettings: (() -> Void)? = nil
+
   var body: some View {
     switch route {
     case .home: CtoSettingsHome(store: store, live: live)
     case .look: CtoLookPage(store: store, live: live)
     case .brain: CtoBrainPage(store: store, live: live)
     case .memory: CtoMemoryPage(store: store, live: live)
-    case .routines: CtoRoutinesPage(store: store, live: live)
+    case .routines: CtoRoutinesPage(store: store, live: live, closeSettings: closeSettings)
     case .instructions: CtoInstructionsPage(store: store, live: live)
     }
   }
@@ -58,15 +60,17 @@ struct CtoSettingsDestination: View {
 /// "Saved" for a moment after each write.
 struct CtoSavedBadge: View {
   @ObservedObject var store: CtoStore
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.scenePhase) private var scenePhase
   @State private var visibleTick = 0
   @State private var showing = false
 
   var body: some View {
     Text("Saved")
       .font(.footnote.weight(.medium))
-      .foregroundStyle(ADEColor.textMuted)
+      .foregroundStyle(ADEColor.textSecondary)
       .opacity(showing ? 1 : 0)
-      .animation(.easeOut(duration: 0.2), value: showing)
+      .animation(!reduceMotion && scenePhase == .active ? .easeOut(duration: 0.2) : nil, value: showing)
       .onChange(of: store.savedTick) { _, tick in
         visibleTick = tick
         showing = true
@@ -84,6 +88,18 @@ struct CtoSavedBadge: View {
 extension View {
   func ctoSettingsPage(title: String, store: CtoStore) -> some View {
     self
+      .safeAreaInset(edge: .bottom, spacing: 0) {
+        if let error = store.errorText {
+          ADENoticeCard(
+            title: "Settings error", message: error, icon: "exclamationmark.triangle",
+            tint: ADEColor.danger, actionTitle: nil, action: nil,
+            onDismiss: { store.errorText = nil }
+          )
+          .ctoReadingColumn()
+          .padding(.horizontal, 20)
+          .padding(.bottom, 12)
+        }
+      }
       .navigationTitle(title)
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
@@ -102,10 +118,21 @@ struct CtoSettingsHome: View {
   var navigate: ((CtoSettingsRoute) -> Void)? = nil
 
   var body: some View {
-    ADESettingsPage(title: "Settings") {
-      ScoutIdentityCard(name: live.name, subtitle: modelLine) {
-        CtoAvatarView(look: live.look, state: live.avatarState, size: 52, motion: .lazy)
+    ADESettingsPage(title: "Settings", maxWidth: workChatReadableWidth, backdrop: .subtle) {
+      HStack(spacing: 16) {
+        CtoAvatarView(look: live.look, state: live.avatarState, size: 64, motion: .lazy)
+          .background { CtoAvatarHalo(color: live.look.ctoAccent, diameter: 140) }
+        VStack(alignment: .leading, spacing: 4) {
+          Text(live.name)
+            .font(.system(.title3, design: .rounded).weight(.bold))
+            .foregroundStyle(ADEColor.textPrimary)
+          Text(modelLine)
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+        .fixedSize(horizontal: false, vertical: true)
       }
+      .adeKitCard(padding: 18, radius: 20)
 
       VStack(alignment: .leading, spacing: 4) {
         ADESettingsSidebarGroupLabel(text: "Identity")
@@ -153,7 +180,25 @@ struct CtoSettingsHome: View {
   @ViewBuilder
   private func row(_ route: CtoSettingsRoute, section: ScoutSettingsSection, value: String?) -> some View {
     let title = section.title
-    let content = ADESettingsSidebarRow(title: title, symbol: section.symbol, tint: section.tint, value: value, showsChevron: true)
+    let content = HStack(spacing: 12) {
+      ADESettingsIconTile(symbol: section.symbol, tint: section.tint, size: 36, solid: true)
+      Text(title)
+        .font(.body.weight(.medium))
+        .foregroundStyle(ADEColor.textPrimary)
+        .layoutPriority(1)
+      Spacer(minLength: 0)
+      if let value {
+        Text(value)
+          .font(.footnote)
+          .foregroundStyle(ADEColor.textSecondary)
+          .multilineTextAlignment(.trailing)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      ADESettingsChevron()
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 10)
+    .contentShape(Rectangle())
     if let navigate {
       Button { navigate(route) } label: { content }
         .buttonStyle(ADEKitRowButtonStyle())
@@ -193,15 +238,16 @@ struct CtoLookPage: View {
       VStack(alignment: .leading, spacing: 0) {
         preview
         CtoSectionTitle(title: "Name")
-        TextField("Name", text: $nameDraft)
+        TextField("Name", text: $nameDraft, prompt: Text("Name").foregroundStyle(ADEColor.textSecondary))
           .font(.body)
+          .foregroundStyle(ADEColor.textPrimary)
           .textInputAutocapitalization(.words)
           .submitLabel(.done)
           .focused($nameFocused)
           .onSubmit { saveName() }
-          .padding(.horizontal, 14)
-          .frame(height: 46)
-          .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+          .padding(.horizontal, ADEKit.inset)
+          .frame(minHeight: 48)
+          .adeKitCard(padding: nil)
           .accessibilityLabel("Name")
 
         if let animal = ctoBot {
@@ -239,17 +285,18 @@ struct CtoLookPage: View {
           }
           HStack(spacing: 10) {
             Circle().fill(ctoColor(hex: ctoNormalizedHex(hexDraft) ?? look.hex)).frame(width: 22, height: 22)
-            TextField("#7c9cff", text: $hexDraft)
+            TextField("#7c9cff", text: $hexDraft, prompt: Text("#7c9cff").foregroundStyle(ADEColor.textSecondary))
               .font(.body.monospaced())
+              .foregroundStyle(ADEColor.textPrimary)
               .textInputAutocapitalization(.never)
               .autocorrectionDisabled()
               .submitLabel(.done)
               .onSubmit { saveHex() }
               .accessibilityLabel("Custom colour")
           }
-          .padding(.horizontal, 14)
-          .frame(height: 46)
-          .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+          .padding(.horizontal, ADEKit.inset)
+          .frame(minHeight: 48)
+          .adeKitCard(padding: nil)
           .padding(.top, 10)
 
           CtoSectionTitle(title: "Eyes")
@@ -269,18 +316,18 @@ struct CtoLookPage: View {
         }
 
         CtoSectionTitle(title: "Personality")
-        VStack(spacing: 0) {
-          ForEach(Array(CtoPersonality.allCases.enumerated()), id: \.element.id) { index, personality in
-            if index > 0 { CtoRowDivider(inset: 0) }
+        ADESettingsRows {
+          ForEach(CtoPersonality.allCases) { personality in
             personalityRow(personality)
           }
         }
-        Color.clear.frame(height: 32)
       }
+      .ctoReadingColumn()
       .padding(.horizontal, 20)
+      .padding(.bottom, 44)
     }
     .scrollDismissesKeyboard(.interactively)
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .adeAtmosphericBackground(.subtle, accent: ctoBot?.look.tintColor ?? accent)
     .ctoSettingsPage(title: "Look", store: store)
     .environment(\.ctoBotAvatar, ctoBot.map {
       CtoBotAvatarContext(look: $0.look, cloudHome: $0.home?.isCloud == true, homeOffline: SyncService.shared?.ctoHomeIsOffline == true)
@@ -295,12 +342,10 @@ struct CtoLookPage: View {
 
   private var preview: some View {
     VStack(spacing: 12) {
-      ZStack {
-        CtoAvatarHalo(color: accent, diameter: 240)
-        CtoAvatarView(look: live.look, state: previewState, size: 132, motion: .live, label: "\(live.name), \(previewState.label.lowercased())", blips: false)
-          .id(previewToken)
-      }
-      .frame(height: 170)
+      CtoAvatarView(look: live.look, state: previewState, size: 132, motion: .live, label: "\(live.name), \(previewState.label.lowercased())", blips: false)
+        .id(previewToken)
+        .background { CtoAvatarHalo(color: ctoBot?.look.tintColor ?? accent, diameter: 264) }
+        .frame(height: 170)
       ScrollView(.horizontal) {
         HStack(spacing: 6) {
           ForEach(CtoAvatarState.allCases) { state in
@@ -312,8 +357,11 @@ struct CtoLookPage: View {
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(previewState == state ? ADEColor.textPrimary : ADEColor.textSecondary)
                 .padding(.horizontal, 12)
-                .frame(height: 32)
-                .background(previewState == state ? accent.opacity(0.2) : ADEKit.track, in: Capsule())
+                .frame(minHeight: 36)
+                .background(previewState == state ? accent.opacity(0.12) : ADEKit.surface, in: Capsule())
+                .overlay(ADEKitRim(shape: Capsule(), tint: previewState == state ? accent : nil))
+                .frame(minHeight: 44)
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityAddTraits(previewState == state ? .isSelected : [])
@@ -322,6 +370,8 @@ struct CtoLookPage: View {
         .padding(.horizontal, 20)
       }
       .scrollIndicators(.hidden)
+      .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+      .defaultScrollAnchor(.center, for: .alignment)
       .padding(.horizontal, -20)
     }
     .frame(maxWidth: .infinity)
@@ -332,21 +382,23 @@ struct CtoLookPage: View {
     Button(action: action) {
       VStack(spacing: 6) {
         content()
+          .frame(width: 62, height: 62)
+          .background {
+            if selected {
+              CtoAvatarHalo(color: accent, diameter: 82)
+              Circle().strokeBorder(accent, lineWidth: 1.5)
+            }
+          }
         Text(label)
           .font(.caption.weight(.medium))
           .foregroundStyle(selected ? ADEColor.textPrimary : ADEColor.textSecondary)
-          .lineLimit(1)
+          .fixedSize(horizontal: false, vertical: true)
       }
       .frame(maxWidth: .infinity)
-      .padding(.vertical, 10)
-      .background(selected ? accent.opacity(0.16) : ADEKit.track, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-      .overlay(
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-          .strokeBorder(selected ? accent.opacity(0.7) : .clear, lineWidth: 1.5)
-      )
+      .padding(.vertical, 4)
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(ADEPressableCardStyle())
     .accessibilityLabel(label)
     .accessibilityAddTraits(selected ? .isSelected : [])
   }
@@ -378,23 +430,26 @@ struct CtoLookPage: View {
       HStack(alignment: .top, spacing: 12) {
         Image(systemName: selected ? "largecircle.fill.circle" : "circle")
           .font(.system(size: 18))
-          .foregroundStyle(selected ? accent : ADEColor.textMuted)
-          .padding(.top, 1)
+          .foregroundStyle(selected ? accent : ADEColor.textSecondary)
+          .frame(width: 36, height: 36)
+          .background(selected ? accent.opacity(0.10) : .clear, in: Circle())
         VStack(alignment: .leading, spacing: 3) {
           Text(personality.title)
             .font(.body.weight(.medium))
             .foregroundStyle(ADEColor.textPrimary)
           Text("“\(personality.example)”")
             .font(.footnote)
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(2)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
         Spacer(minLength: 0)
       }
-      .padding(.vertical, 10)
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.vertical, 12)
+      .background(selected ? accent.opacity(0.06) : Color.clear)
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(ADEKitRowButtonStyle())
     .accessibilityLabel("\(personality.title). \(personality.example)")
     .accessibilityAddTraits(selected ? .isSelected : [])
   }
@@ -455,8 +510,8 @@ struct CtoMemoryPage: View {
             CtoSectionTitle(title: "Rules") {
               Text("Yours and the CTO's, followed every turn")
                 .font(.footnote)
-                .foregroundStyle(ADEColor.textMuted)
-                .lineLimit(1)
+                .foregroundStyle(ADEColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
             CtoNotesEditor(
               store: store,
@@ -465,17 +520,19 @@ struct CtoMemoryPage: View {
               hash: memory.rulesHash,
               limit: memory.rulesLimitBytes ?? ctoRulesMaxBytes,
               placeholder: "- Ask before landing a PR — merges to main deploy at once.\n- Use opus for reviews — it catches more than the default.",
-              accent: live.look.ctoAccent
+              accent: ADEColor.accentText
             )
           }
           if store.canEditSkills || !(memory.skills ?? []).isEmpty {
             CtoSectionTitle(title: "Skills", count: memory.skills?.count) {
               Text("One how-to per kind of task")
                 .font(.footnote)
-                .foregroundStyle(ADEColor.textMuted)
-                .lineLimit(1)
+                .foregroundStyle(ADEColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            CtoSkillsList(store: store, skills: memory.skills ?? [], accent: live.look.ctoAccent)
+            CtoSkillsList(store: store, skills: memory.skills ?? [], accent: ADEColor.accentText)
+              .padding(.horizontal, ADEKit.inset)
+              .adeKitCard(padding: nil)
           }
           CtoSectionTitle(title: "Project notes")
           CtoNotesEditor(
@@ -486,7 +543,7 @@ struct CtoMemoryPage: View {
             limit: memory.memoryLimitBytes ?? 4096,
             overflowMovesOut: memory.notesOverflowArchives == true,
             placeholder: "- Deploys go through the release lane",
-            accent: live.look.ctoAccent
+            accent: ADEColor.accentText
           )
           CtoSectionTitle(title: "About you")
           CtoNotesEditor(
@@ -496,27 +553,36 @@ struct CtoMemoryPage: View {
             hash: memory.userNotesHash,
             limit: memory.userNotesLimitBytes ?? 2048,
             placeholder: "- Prefers short answers",
-            accent: live.look.ctoAccent
+            accent: ADEColor.accentText
           )
           CtoSectionTitle(title: "Open work")
-          CtoOpenWorkList(store: store, accent: live.look.ctoAccent)
+          CtoOpenWorkList(store: store, accent: ADEColor.accentText)
+            .padding(.horizontal, ADEKit.inset)
+            .adeKitCard(padding: nil)
           if store.canReadArchive {
             CtoSectionTitle(title: "Archive")
             CtoArchiveSection(store: store, accent: live.look.ctoAccent)
           }
-        } else if let error = store.memoryError {
-          CtoEmptyLine(symbol: "exclamationmark.triangle", text: error)
-          Button("Try again") { Task { await store.loadMemory() } }
-            .padding(.leading, 38)
-        } else {
-          CtoEmptyLine(symbol: "bookmark", text: "Loading…")
+        } else if store.memoryError == nil {
+          ADELoadingStateView(title: "Loading memory…")
+            .adeKitCard(padding: nil)
+            .padding(.top, 16)
         }
-        Color.clear.frame(height: 32)
+        if let error = store.memoryError {
+          ADENoticeCard(
+            title: "Couldn't load memory", message: error,
+            icon: "exclamationmark.triangle", tint: ADEColor.danger,
+            actionTitle: "Try again", action: { Task { await store.loadMemory() } }
+          )
+          .padding(.top, 16)
+        }
       }
+      .ctoReadingColumn()
       .padding(.horizontal, 20)
+      .padding(.bottom, 44)
     }
     .scrollDismissesKeyboard(.interactively)
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .adeAtmosphericBackground(.subtle)
     .ctoSettingsPage(title: "Memory", store: store)
     .task {
       guard !store.isFixture else { return }
@@ -535,21 +601,34 @@ struct CtoArchiveSection<Host: CtoMemoryHost>: View {
   @State private var expanded: [Int: String] = [:]
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 8) {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 4) {
         Image(systemName: "magnifyingglass")
-          .font(.system(size: 14))
-          .foregroundStyle(ADEColor.textMuted)
-        TextField("Search the archive", text: $store.archiveQuery)
+          .font(.body.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(width: 36, height: 36)
+          .accessibilityHidden(true)
+        TextField("Search the archive", text: $store.archiveQuery, prompt: Text("Search the archive").foregroundStyle(ADEColor.textSecondary))
           .font(.body)
+          .foregroundStyle(ADEColor.textPrimary)
           .submitLabel(.search)
           .autocorrectionDisabled()
           .textInputAutocapitalization(.never)
           .accessibilityLabel("Search the archive")
+        if !store.archiveQuery.isEmpty {
+          Button { store.archiveQuery = "" } label: {
+            Image(systemName: "xmark.circle.fill")
+              .foregroundStyle(ADEColor.textSecondary)
+              .frame(width: 44, height: 44)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("Clear search")
+        }
       }
-      .padding(.horizontal, 12)
-      .frame(minHeight: 40)
-      .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+      .padding(.horizontal, 8)
+      .frame(minHeight: 48)
+      .adeKitCard(padding: nil)
 
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 6) {
@@ -559,37 +638,37 @@ struct CtoArchiveSection<Host: CtoMemoryHost>: View {
         }
       }
 
+      .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+
       if let error = store.archiveError {
-        CtoEmptyLine(symbol: "exclamationmark.triangle", text: error)
+        ADENoticeCard(
+          title: "Couldn't update the archive", message: error,
+          icon: "exclamationmark.triangle", tint: ADEColor.danger,
+          actionTitle: "Reload", action: { Task { await store.loadArchive(more: false) } }
+        )
       }
-      if let page = store.archive {
-        if !page.available {
-          CtoEmptyLine(symbol: "archivebox", text: "No archive on this machine")
-        } else if page.entries.isEmpty {
-          CtoEmptyLine(
-            symbol: "archivebox",
-            text: store.archiveQuery.isEmpty ? "Nothing archived yet" : "No matches",
-            hint: store.archiveQuery.isEmpty ? "Full notes, past facts and story versions land here" : nil
-          )
-        } else {
-          VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(page.entries.enumerated()), id: \.element.id) { index, entry in
-              if index > 0 { CtoRowDivider(inset: 0) }
-              row(entry)
-            }
-          }
-          if page.nextBefore != nil {
-            Button(store.archiveLoadingMore ? "Loading…" : "Show older") {
-              Task { await store.loadArchive(more: true) }
-            }
-            .font(.subheadline)
-            .foregroundStyle(accent)
-            .disabled(store.archiveLoadingMore || store.archivePageKey != store.archiveRequestKey)
-            .frame(minHeight: 44)
+      if let page = store.archive, !page.entries.isEmpty && page.available {
+        ADESettingsRows {
+          ForEach(page.entries) { entry in
+            row(entry)
+              .padding(.horizontal, ADEKit.inset)
           }
         }
-      } else {
-        CtoEmptyLine(symbol: "archivebox", text: "Loading…")
+        if page.nextBefore != nil {
+          Button(store.archiveLoadingMore ? "Loading…" : "Show older") {
+            Task { await store.loadArchive(more: true) }
+          }
+          .buttonStyle(ADEKitButtonStyle())
+          .disabled(store.archiveLoadingMore || store.archivePageKey != store.archiveRequestKey)
+          .frame(maxWidth: .infinity, minHeight: 44)
+        }
+      } else if store.archiveError == nil {
+        if let page = store.archive, store.archivePageKey == store.archiveRequestKey {
+          emptyArchive(available: page.available)
+        } else {
+          ADELoadingStateView(title: "Loading archive…")
+            .adeKitCard(padding: nil)
+        }
       }
     }
     .task(id: "\(store.archiveHomeKey)|\(store.archiveFilter.rawValue)|\(store.archiveQuery)|\(store.memory?.memoryHash ?? "")|\(store.memory?.userNotesHash ?? "")") {
@@ -597,6 +676,32 @@ struct CtoArchiveSection<Host: CtoMemoryHost>: View {
       if !store.archiveQuery.isEmpty { try? await Task.sleep(nanoseconds: 250_000_000) }
       guard !Task.isCancelled else { return }
       await store.loadArchive(more: false)
+    }
+  }
+
+  @ViewBuilder
+  private func emptyArchive(available: Bool) -> some View {
+    if !available {
+      ADEEmptyStateView(
+        symbol: "archivebox", title: "No archive on this machine",
+        message: "This computer doesn't provide a memory archive.", tint: accent
+      )
+    } else if !store.archiveQuery.isEmpty || store.archiveFilter != .all {
+      ADEEmptyStateView(
+        symbol: "magnifyingglass", title: "No matches",
+        message: "Try another search or check all categories.", tint: accent
+      ) {
+        Button("Show all") {
+          store.archiveQuery = ""
+          store.archiveFilter = .all
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
+      }
+    } else {
+      ADEEmptyStateView(
+        symbol: "archivebox", title: "Nothing archived yet",
+        message: "Older notes, facts and story versions will appear here.", tint: accent
+      )
     }
   }
 
@@ -617,17 +722,17 @@ struct CtoArchiveSection<Host: CtoMemoryHost>: View {
         if total > 0 {
           Text("\(total)")
             .monospacedDigit()
-            .foregroundStyle(selected ? ADEColor.textPrimary.opacity(0.7) : ADEColor.textMuted)
+            .foregroundStyle(selected ? ADEColor.textPrimary : ADEColor.textSecondary)
         }
       }
       .font(.footnote.weight(selected ? .semibold : .regular))
       .foregroundStyle(selected ? ADEColor.textPrimary : ADEColor.textSecondary)
       .padding(.horizontal, 12)
-      .frame(minHeight: 32)
-      .background(
-        selected ? accent.opacity(0.18) : ADEKit.track,
-        in: Capsule(style: .continuous)
-      )
+      .frame(minHeight: 36)
+      .background(selected ? accent.opacity(0.10) : ADEKit.surface, in: Capsule())
+      .overlay(ADEKitRim(shape: Capsule(), tint: selected ? accent : nil))
+      .frame(minHeight: 44)
+      .contentShape(Capsule())
     }
     .buttonStyle(.plain)
     .accessibilityAddTraits(selected ? .isSelected : [])
@@ -641,7 +746,7 @@ struct CtoArchiveSection<Host: CtoMemoryHost>: View {
         Text(entry.kindLabel.uppercased())
           .font(.caption2.weight(.semibold))
           .tracking(0.6)
-          .foregroundStyle(entry.kind == "decision" ? accent : ADEColor.textMuted)
+          .foregroundStyle(entry.kind == "decision" ? ADEColor.accentText : ADEColor.textSecondary)
         Text(full ?? entry.text)
           .font(.subheadline)
           .foregroundStyle(ADEColor.textPrimary)
@@ -653,8 +758,8 @@ struct CtoArchiveSection<Host: CtoMemoryHost>: View {
         if !meta.isEmpty {
           Text(meta)
             .font(.caption)
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(1)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
       }
       Spacer(minLength: 6)
@@ -664,9 +769,10 @@ struct CtoArchiveSection<Host: CtoMemoryHost>: View {
         } label: {
           Image(systemName: "pin")
             .font(.system(size: 14, weight: .medium))
-            .foregroundStyle(accent)
+            .foregroundStyle(ADEColor.accentText)
             .frame(width: 36, height: 36)
-            .contentShape(Rectangle())
+            .background(accent.opacity(0.08), in: Circle())
+            .adeTapTarget(visual: 36)
         }
         .buttonStyle(.plain)
         .disabled(busy)
@@ -675,7 +781,6 @@ struct CtoArchiveSection<Host: CtoMemoryHost>: View {
     }
     .padding(.vertical, 10)
     .contentShape(Rectangle())
-    .opacity(busy ? 0.5 : 1)
     .accessibilityAddTraits(entry.isStory ? .isButton : [])
     .onTapGesture {
       guard entry.isStory else { return }
@@ -690,13 +795,13 @@ struct CtoArchiveSection<Host: CtoMemoryHost>: View {
 
 /// "Nov 16" (this year) or "Nov 16, 2025".
 func ctoArchiveDate(_ iso: String?) -> String {
-  guard let iso, let date = ISO8601DateFormatter.ctoArchive.date(from: iso) ?? ISO8601DateFormatter().date(from: iso) else { return "" }
+  guard let iso, let date = BotRegistry.parseISODate(iso) else { return "" }
   let sameYear = Calendar.current.isDate(date, equalTo: Date(), toGranularity: .year)
   return date.formatted(sameYear ? .dateTime.month(.abbreviated).day() : .dateTime.month(.abbreviated).day().year())
 }
 
 extension ISO8601DateFormatter {
-  static let ctoArchive: ISO8601DateFormatter = {
+  @MainActor static let ctoArchive: ISO8601DateFormatter = {
     let formatter = ISO8601DateFormatter()
     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     return formatter
@@ -798,22 +903,47 @@ enum CtoNotesFile {
 struct CtoRoutinesPage: View {
   @ObservedObject var store: CtoStore
   @ObservedObject var live: CtoLiveModel
+  var closeSettings: (() -> Void)? = nil
 
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 0) {
-        CtoSectionTitle(title: "Routines", count: store.upcomingRoutines.count) {
-          Text("Ask in chat to add one")
-            .font(.footnote)
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(1)
+        let upcoming = store.upcomingRoutines
+        if !store.routinesLoaded {
+          ADELoadingStateView(title: "Loading routines…")
+            .adeKitCard(padding: nil)
+            .padding(.top, 16)
+        } else if upcoming.isEmpty && store.finishedRoutines.isEmpty {
+          ADEEmptyStateView(
+            symbol: "calendar.badge.clock", title: "Nothing scheduled",
+            message: "Ask \(live.name) in chat to check in later or repeat a task.",
+            tint: live.look.ctoAccent
+          ) {
+            if let closeSettings, !live.asleep {
+              Button(action: closeSettings) {
+                Label("Back to chat", systemImage: "bubble.left").frame(minHeight: 44)
+              }
+              .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
+            }
+          }
+          .padding(.top, 16)
+        } else {
+          CtoSectionTitle(title: "Routines", count: upcoming.count) {
+            Text("Ask in chat to add one")
+              .font(.footnote)
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          CtoRoutineList(store: store, accent: ADEColor.accentText, detailed: true, name: live.name)
+            .padding(.horizontal, ADEKit.inset)
+            .adeKitCard(padding: nil)
         }
-        CtoRoutineList(store: store, accent: live.look.ctoAccent, detailed: true, name: live.name)
-        Color.clear.frame(height: 32)
       }
+      .ctoReadingColumn()
       .padding(.horizontal, 20)
+      .padding(.bottom, 44)
     }
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .adeAtmosphericBackground(.subtle)
     .ctoSettingsPage(title: "Routines", store: store)
     .refreshable { await store.loadRoutines(includeTerminal: true) }
     .task {
@@ -835,8 +965,8 @@ struct CtoInstructionsPage: View {
         CtoSectionTitle(title: "Standing instructions") {
           Text("Read on every turn")
             .font(.footnote)
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(1)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
         let store = store
         CtoInstructionsEditor(
@@ -848,13 +978,14 @@ struct CtoInstructionsPage: View {
           patch.systemPromptExtension = text
           return await store.updateIdentity(patch)
         }
-        .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        Color.clear.frame(height: 32)
+        .adeKitCard(padding: nil)
       }
+      .ctoReadingColumn()
       .padding(.horizontal, 20)
+      .padding(.bottom, 44)
     }
     .scrollDismissesKeyboard(.interactively)
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .adeAtmosphericBackground(.subtle)
     .ctoSettingsPage(title: "Instructions", store: store)
   }
 }
@@ -878,13 +1009,14 @@ struct CtoInstructionsEditor: View {
       if draft.isEmpty {
         Text(placeholder)
           .font(.body)
-          .foregroundStyle(ADEColor.textMuted.opacity(0.7))
+          .foregroundStyle(ADEColor.textSecondary)
           .padding(.horizontal, 13)
           .padding(.vertical, 16)
           .allowsHitTesting(false)
       }
       TextEditor(text: $draft)
         .font(.body)
+        .foregroundStyle(ADEColor.textPrimary)
         .scrollContentBackground(.hidden)
         .padding(8)
         .frame(minHeight: minHeight)

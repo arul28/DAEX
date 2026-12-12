@@ -476,19 +476,20 @@ struct ContentView: View {
 
   /// The Scouts tab: every scout, then the plain project-less chats.
   private var ctoTab: some TabContent<RootTab> {
-    Tab(value: RootTab.cto) {
-      ScoutsRoot(onClose: { syncService.showProjectHub() })
+    let badgeCount = scoutsTabBadge(bots: bots, sync: syncService)
+    return Tab(value: RootTab.cto) {
+      ScoutsRoot(isActive: selectedTab == .cto, onClose: { syncService.showProjectHub() })
       .adeRootTabBarVisibility()
     } label: {
       Label { Text(Brand.botsTabLabel) } icon: { Image(uiImage: BotsIconArt.cluster(size: 16)) }
     }
     // Scouts with "needs you" or an unread reply (mute drops only unread).
-    .badge(scoutsTabBadge(bots: bots, sync: syncService))
+    .badge(badgeCount)
     // The badge is not part of what VoiceOver reads. It counts unread
     // replies too, so it says "need attention", not "need you".
     .accessibilityLabel(
-      scoutsTabBadge(bots: bots, sync: syncService) > 0
-        ? "\(Brand.botsTabLabel), \(scoutsTabBadge(bots: bots, sync: syncService)) need attention"
+      badgeCount > 0
+        ? "\(Brand.botsTabLabel), \(badgeCount) need attention"
         : Brand.botsTabLabel
     )
   }

@@ -43,18 +43,6 @@ struct FilesDetailScreen: View {
     FilesLanguage.detect(languageId: blob?.languageId, filePath: relativePath)
   }
 
-  var isImagePreviewable: Bool {
-    filesIsImagePreviewable(
-      path: relativePath,
-      blob: blob ?? SyncFileBlob(path: relativePath, size: 0, encoding: "utf8", isBinary: false, content: "")
-    )
-  }
-
-  var imageData: Data? {
-    guard let blob else { return nil }
-    return filesImageData(from: blob)
-  }
-
   var imageCacheKey: String {
     "files-preview::\(workspace.id)::\(relativePath)"
   }
@@ -212,25 +200,17 @@ struct FilesDetailScreen: View {
         message: limit.message
       )
       .padding(16)
-    } else if blob.isBinary || filesIsImagePreviewable(path: relativePath, blob: blob) {
-      if isImagePreviewable, let data = imageData, let image = UIImage(data: data) {
-        ZoomableImageView(image: image, fillsContainer: true)
-      } else if isImagePreviewable {
-        FilesContentFallback(
-          symbol: "photo",
-          title: "Image preview pending",
-          message: "The machine returned metadata only. Reconnect to stream the full bytes."
-        )
-        .padding(16)
-      } else {
-        let binaryKind = filesBinaryKind(path: relativePath, mimeType: blob.mimeType)
-        FilesContentFallback(
-          symbol: binaryKind?.symbol ?? "doc.fill",
-          title: binaryKind.map { "\($0.label) file" } ?? "Binary file",
-          message: "iPhone cannot preview this binary inline. Use \(Brand.name) on the machine to preview it or open it with a local tool."
-        )
-        .padding(16)
-      }
+    } else if filesIsImagePreviewable(path: relativePath, blob: blob) {
+      FilesImagePreview(blob: blob, cacheKey: imageCacheKey)
+        .id(imageCacheKey)
+    } else if blob.isBinary {
+      let binaryKind = filesBinaryKind(path: relativePath, mimeType: blob.mimeType)
+      FilesContentFallback(
+        symbol: binaryKind?.symbol ?? "doc.fill",
+        title: binaryKind.map { "\($0.label) file" } ?? "Binary file",
+        message: "iPhone cannot preview this binary inline. Use \(Brand.name) on the machine to preview it or open it with a local tool."
+      )
+      .padding(16)
     } else {
       if let limit = filesPartialPreviewLimit(blob: blob, focusLine: focusLine) {
         // Takes precedence over the generic size cap: "we only got the start"
@@ -350,6 +330,33 @@ struct FilesDetailScreen: View {
         message: "Nothing cached for \(diffMode.title.lowercased()) diff. Reconnect or refresh to try again."
       )
       .padding(16)
+    }
+  }
+}
+
+/// The loader primes ADEImageCache for both cached and live file reads.
+/// A new revision can replace the bytes at the same workspace path.
+private struct FilesImagePreview: View {
+  let blob: SyncFileBlob
+  let cacheKey: String
+  @State private var image: UIImage?
+
+  var body: some View {
+    Group {
+      if let image {
+        ZoomableImageView(image: image, fillsContainer: true)
+      } else {
+        FilesContentFallback(
+          symbol: "photo",
+          title: "Image preview pending",
+          message: "The machine returned metadata only. Reconnect to stream the full bytes."
+        )
+        .padding(16)
+      }
+    }
+    .onChange(of: blob, initial: true) { _, file in
+      let hasBytes = !file.content.isEmpty || file.dataUrl?.isEmpty == false
+      image = hasBytes ? ADEImageCache.shared.cachedImage(for: cacheKey) : nil
     }
   }
 }

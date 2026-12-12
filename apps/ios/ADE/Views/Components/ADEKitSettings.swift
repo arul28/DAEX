@@ -15,6 +15,7 @@ import SwiftUI
 /// open) and centers it; pass `nil` for a page that fills the width, such as a
 /// grid. `showsBarTitle: false` keeps the title for VoiceOver and the back
 /// button but draws nothing in the bar, for a page whose hero shows the name.
+/// Pass `backdrop: nil` for the plain page colour.
 struct ADESettingsPage<Content: View>: View {
   let title: String
   var subtitle: String?
@@ -22,6 +23,7 @@ struct ADESettingsPage<Content: View>: View {
   var onScrolled: (() -> Void)? = nil
   var maxWidth: CGFloat? = ADESettingsPageLayout.readingWidth
   var showsBarTitle: Bool = true
+  var backdrop: ADEBackdropStyle? = .subtle
   @ViewBuilder var content: () -> Content
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -43,7 +45,13 @@ struct ADESettingsPage<Content: View>: View {
       .onAppear { scrollIfRequested(proxy) }
       .onChange(of: scrollToId) { _, _ in scrollIfRequested(proxy) }
     }
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .background {
+      if let backdrop {
+        ADEAtmosphericBackdrop(style: backdrop)
+      } else {
+        ADEColor.pageBackground.ignoresSafeArea()
+      }
+    }
     .adeSettingsPageTitle(title, showsBarTitle: showsBarTitle)
   }
 
@@ -111,6 +119,7 @@ extension ADESettingsPage {
     onScrolled: (() -> Void)? = nil,
     maxWidth: CGFloat? = ADESettingsPageLayout.readingWidth,
     showsBarTitle: Bool = true,
+    backdrop: ADEBackdropStyle? = .subtle,
     @ViewBuilder content: @escaping () -> Content
   ) {
     self.init(
@@ -120,6 +129,7 @@ extension ADESettingsPage {
       onScrolled: onScrolled,
       maxWidth: maxWidth,
       showsBarTitle: showsBarTitle,
+      backdrop: backdrop,
       content: content
     )
   }
@@ -294,11 +304,14 @@ struct ADESettingsRows<Content: View>: View {
 
 /// The rule between two rows of one card, inset to the rows' text.
 struct ADESettingsHairline: View {
+  @Environment(\.pixelLength) private var pixel
+
   var body: some View {
     Rectangle()
-      .fill(ADEKit.rule)
-      .frame(height: 0.75)
+      .fill(ADEKit.edge)
+      .frame(height: pixel)
       .padding(.leading, ADEKit.inset)
+      .accessibilityHidden(true)
   }
 }
 
@@ -401,7 +414,16 @@ struct ADESettingsLoadingRow: View {
   var title = "Loading…"
 
   var body: some View {
-    ADESettingsRow(title: title) { ProgressView() }
+    HStack(spacing: 12) {
+      ADELoadingIndicator(compact: true)
+      Text(title)
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 11)
+    .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
   }
 }
 
@@ -673,7 +695,7 @@ extension View {
       // stop at the Duo's edge bar.
       .duoInsetGroupedMargins(16)
       .scrollContentBackground(.hidden)
-      .background(ADEColor.pageBackground.ignoresSafeArea())
+      .adeAtmosphericBackground(.subtle)
       .listSectionSpacing(22)
       .environment(\.defaultMinListRowHeight, 48)
   }

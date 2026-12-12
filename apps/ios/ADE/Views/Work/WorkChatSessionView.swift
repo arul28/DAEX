@@ -148,14 +148,11 @@ struct WorkChatTranscriptSkeleton: View {
 
 struct WorkChatOpeningSessionPlaceholder: View {
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      WorkChatTranscriptSkeleton()
-      Spacer(minLength: 0)
-    }
-    .padding(.horizontal, 16)
-    .padding(.top, 12)
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    .adeScreenBackground()
+    WorkChatTranscriptSkeleton()
+      .padding(.horizontal, 16)
+      .frame(maxWidth: workChatReadableWidth)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .adeAtmosphericBackground(.subtle)
   }
 }
 
@@ -194,8 +191,9 @@ struct WorkChatConnectingFrame: View {
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
     }
+    .frame(maxWidth: workChatReadableWidth)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .adeScreenBackground()
+    .adeAtmosphericBackground(.subtle)
     .adeInspectable("Work.Chat.Connecting")
   }
 
@@ -218,19 +216,19 @@ struct WorkChatConnectingFrame: View {
 
   @ViewBuilder
   private var centredConnectingLine: some View {
-    Spacer(minLength: 0)
-    VStack(spacing: 10) {
-      ProgressView()
-        .controlSize(.regular)
-      Text(connectingText)
-        .font(.subheadline.weight(.medium))
-        .foregroundStyle(ADEColor.textSecondary)
-        .multilineTextAlignment(.center)
+    if let unavailableNotice {
+      ADEEmptyStateView(
+        symbol: "wifi.slash",
+        title: "Chat unavailable",
+        message: unavailableNotice,
+        centered: true
+      )
+      .frame(maxWidth: 540)
+      .padding(.horizontal, 16)
+    } else {
+      ADELoadingStateView(title: connectingText)
+        .accessibilityAddTraits(.updatesFrequently)
     }
-    .padding(.horizontal, 32)
-    .accessibilityElement(children: .combine)
-    .accessibilityAddTraits(.updatesFrequently)
-    Spacer(minLength: 0)
   }
 
   /// The composer's shape with nothing live in it: you cannot send until the
@@ -2109,7 +2107,7 @@ struct WorkChatSessionView: View {
 
   var maxUserBubbleWidth: CGFloat? {
     guard scrollViewportWidth > 32 else { return nil }
-    return (scrollViewportWidth - 32) * 0.92
+    return min((scrollViewportWidth - 32) * 0.88, 540)
   }
 
   @ViewBuilder
@@ -2151,6 +2149,8 @@ struct WorkChatSessionView: View {
         retryTitle: "Retry",
         retry: { Task { await onRetryLoad() } }
       )
+      .frame(maxWidth: 540)
+      .frame(maxWidth: .infinity, alignment: .leading)
     }
   }
 
@@ -2217,6 +2217,16 @@ struct WorkChatSessionView: View {
       + workChatBottomAnchorSpacerHeight
   }
 
+  // A self-sizing cell gets no proposed height. Reserve the visible space
+  // only when this is the sole body row. Both it and the tail have margins.
+  private var emptyTranscriptMinHeight: CGFloat {
+    guard !sessionOverviewHasContent, !olderHistoryHeaderRowVisible,
+          cloudHeld?.messages.isEmpty != false, !showsStreamingStatus, sponsoredSlotTurn == nil
+    else { return 0 }
+    let margins = 2 * WorkChatTranscriptController.rowSpacing
+    return max(0, (transcriptVisibleHeight - margins - tailGutterHeight).rounded(.down))
+  }
+
   /// The transcript, as rows. Identity here is the collection view's identity:
   /// a row keeps its cell, and therefore its measured height and the reader's
   /// place, for as long as this id is in the list.
@@ -2255,6 +2265,7 @@ struct WorkChatSessionView: View {
       if !heldIsTheFirstMessage {
         var hasher = Hasher()
         hasher.combine(transcriptLoadState)
+        hasher.combine(emptyTranscriptMinHeight)
         hasher.combine(isLive)
         hasher.combine(cloudLaneState)
         hasher.combine(cloudComputerWords)
@@ -2444,6 +2455,7 @@ struct WorkChatSessionView: View {
       olderHistoryHeaderRow
     case .emptyState:
       transcriptEmptyStateSection
+        .frame(minHeight: emptyTranscriptMinHeight)
     case .entry(let index):
       let entries = visibleTimelineRenderEntries
       if index < entries.count {
@@ -2467,11 +2479,19 @@ struct WorkChatSessionView: View {
             )
           }
         } else {
-          timelineRenderEntryView(
+          let content = timelineRenderEntryView(
             for: entry,
             streamingAssistantMessageId: streamingAssistantMessageId,
             maxUserBubbleWidth: maxUserBubbleWidth
           )
+          if case .entry(let item) = entry.payload, case .eventCard(let card) = item.payload, card.kind == "error" {
+            content
+              .frame(maxWidth: 540)
+              .overlay(ADEKitRim(shape: RoundedRectangle(cornerRadius: ADEKit.radius), tint: ADEColor.warning))
+              .frame(maxWidth: .infinity, alignment: .leading)
+          } else {
+            content
+          }
         }
       }
     case .cloudHeld(let messageId):
@@ -2614,23 +2634,21 @@ struct WorkChatSessionView: View {
       ADEEmptyStateView(
         symbol: "exclamationmark.triangle",
         title: "Couldn’t load the transcript",
-        message: workChatTranscriptFailureMessage(message)
+        message: workChatTranscriptFailureMessage(message),
+        tint: ADEColor.warning,
+        centered: true
       ) {
         if let onRetryTranscript {
-          Button {
-            onRetryTranscript()
-          } label: {
+          Button(action: onRetryTranscript) {
             Label("Retry", systemImage: "arrow.clockwise")
-              .font(.subheadline.weight(.semibold))
               .frame(minHeight: 44)
-              .padding(.horizontal, 18)
-              .contentShape(Rectangle())
           }
-          .buttonStyle(.plain)
-          .foregroundStyle(ADEColor.accent)
+          .buttonStyle(ADEKitButtonStyle(prominent: true))
           .accessibilityLabel("Retry loading the transcript")
         }
       }
+      .frame(maxWidth: 540)
+      .frame(maxWidth: .infinity)
       .adeInspectable("Work.Chat.Transcript.LoadFailed")
     case .idle:
       // Offline, the empty thread means "not loaded", not "no history": the
@@ -2648,11 +2666,14 @@ struct WorkChatSessionView: View {
       } else {
         ADEEmptyStateView(
           symbol: "bubble.left.and.bubble.right",
-          title: "No chat messages yet",
+          title: isLive ? "What would you like to work on?" : "Chat history is offline",
           message: isLive
-            ? "Send a message to start streaming the transcript."
-            : "Reconnect to load the latest chat history from the machine."
+            ? "Send a message to start this chat."
+            : "Reconnect to load the latest chat history from the machine.",
+          centered: true
         )
+        .frame(maxWidth: 540)
+        .frame(maxWidth: .infinity)
       }
     }
   }
@@ -2896,6 +2917,17 @@ struct WorkChatSessionView: View {
     }
   }
 
+  // Sign-in can grow from one button to account instructions, a QR code
+  // and a text field. Keep those reachable on a short display or at large type.
+  private func signInPanel<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+    WorkPendingInputHeightBoundedCard(maxHeight: pendingInputMaxHeight) {
+      content()
+        .background(ADEKit.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(1)
+    }
+    .frame(maxWidth: 540)
+  }
+
   /// Single desktop-shaped composer card: text field on top, chip strip and
   /// send button on the bottom, everything wrapped in one rounded container
   /// with clear contrast against the chat background.
@@ -2944,7 +2976,7 @@ struct WorkChatSessionView: View {
               await runSessionAction {
                 await dispatch(steerId)
                 steerEditDrafts.removeValue(forKey: steerId)
-                transcriptScroller.scrollToLatest(animated: true, reason: "steer-dispatched")
+                transcriptScroller.scrollToLatest(animated: !reduceMotion, reason: "steer-dispatched")
                 unreadBelowCount = 0
               }
             }
@@ -2954,7 +2986,7 @@ struct WorkChatSessionView: View {
               await runSessionAction {
                 await dispatch(steerId)
                 steerEditDrafts.removeValue(forKey: steerId)
-                transcriptScroller.scrollToLatest(animated: true, reason: "steer-dispatched")
+                transcriptScroller.scrollToLatest(animated: !reduceMotion, reason: "steer-dispatched")
                 unreadBelowCount = 0
               }
             }
@@ -3075,48 +3107,52 @@ struct WorkChatSessionView: View {
         // Claude pass, so the card points there instead of a sign-in on the
         // computer.
         let read = adeCloudClaudeReadNow
-        WorkAdeCloudClaudePassCard(
-          need: { if case .needsPass(let need)? = read { return need } else { return nil } }(),
-          reason: signIn.reason,
-          // Only a pass the account still has: a removed one runs on the "New chats" pass.
-          ownPass: workClaudePassKey(ofAccountId: providerSignInInstanceId).map { key in
-            adeCloudClaudeRead?.status.claudePasses?.contains { $0.key == key } == true
-          } ?? false,
-          passWorks: read == .passWorks,
-          onOpenPass: { adeCloudClaudePassPageShown = true },
-          onSendAgain: {
-            // The card stays until the host takes the message: a failed
-            // send can go again from here. One send at a time.
-            guard !adeCloudClaudeResending else { return }
-            adeCloudClaudeResending = true
-            resendAfterSignIn { delivered in
-              adeCloudClaudeResending = false
-              if delivered { dismissedSignInFailureId = signIn.key }
-            }
-          },
-          onDismiss: { dismissedSignInFailureId = signIn.key }
-        )
+        signInPanel {
+          WorkAdeCloudClaudePassCard(
+            need: { if case .needsPass(let need)? = read { return need } else { return nil } }(),
+            reason: signIn.reason,
+            // Only a pass the account still has: a removed one runs on the "New chats" pass.
+            ownPass: workClaudePassKey(ofAccountId: providerSignInInstanceId).map { key in
+              adeCloudClaudeRead?.status.claudePasses?.contains { $0.key == key } == true
+            } ?? false,
+            passWorks: read == .passWorks,
+            onOpenPass: { adeCloudClaudePassPageShown = true },
+            onSendAgain: {
+              // The card stays until the host takes the message: a failed
+              // send can go again from here. One send at a time.
+              guard !adeCloudClaudeResending else { return }
+              adeCloudClaudeResending = true
+              resendAfterSignIn { delivered in
+                adeCloudClaudeResending = false
+                if delivered { dismissedSignInFailureId = signIn.key }
+              }
+            },
+            onDismiss: { dismissedSignInFailureId = signIn.key }
+          )
+        }
         .id(signIn.key)
       } else if let signIn = shownProviderSignIn {
         // The chat's agent is signed out on its machine: the sign-in card
         // takes the composer's place until the machine reads the login back.
-        WorkProviderSignInCard(
-          provider: chatSummaryContext.provider,
-          machineName: providerSignInMachineName,
-          host: providerSignInHost,
-          instanceId: providerSignInInstanceId,
-          reason: signIn.reason,
-          onSignedIn: {
-            dismissedSignInFailureId = signIn.key
-            providerSignedOutBeforeSendKey = nil
-            // Nothing was sent before a no-login card, so nothing sends again.
-            if signIn.reason == .failedTurn { resendAfterSignIn() }
-          },
-          onDismiss: { dismissedSignInFailureId = signIn.key },
-          onUseFreeModel: signInFreeModelId.map { modelId in
-            { useFreeModelFromSignIn(modelId, signIn: signIn) }
-          }
-        )
+        signInPanel {
+          WorkProviderSignInCard(
+            provider: chatSummaryContext.provider,
+            machineName: providerSignInMachineName,
+            host: providerSignInHost,
+            instanceId: providerSignInInstanceId,
+            reason: signIn.reason,
+            onSignedIn: {
+              dismissedSignInFailureId = signIn.key
+              providerSignedOutBeforeSendKey = nil
+              // Nothing was sent before a no-login card, so nothing sends again.
+              if signIn.reason == .failedTurn { resendAfterSignIn() }
+            },
+            onDismiss: { dismissedSignInFailureId = signIn.key },
+            onUseFreeModel: signInFreeModelId.map { modelId in
+              { useFreeModelFromSignIn(modelId, signIn: signIn) }
+            }
+          )
+        }
         .id(signIn.key)
       } else {
         VStack(spacing: 0) {
@@ -3216,7 +3252,7 @@ struct WorkChatSessionView: View {
             onSend: onSend,
             onSendWithCompaction: onSendWithCompaction,
             onSent: {
-              transcriptScroller.scrollToLatest(animated: true, reason: "composer-sent")
+              transcriptScroller.scrollToLatest(animated: !reduceMotion, reason: "composer-sent")
             },
             hasSendableThreadComments: hasSendableThreadComments,
             sendGate: crossMachineSendGate,
@@ -3515,7 +3551,7 @@ struct WorkChatSessionView: View {
         CtoDigestSlot(
           live: ctoLive,
           open: ctoNeedsOpen,
-          onToggle: { withAnimation(.snappy(duration: 0.2)) { ctoNeedsOpen.toggle() } },
+          onToggle: { withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { ctoNeedsOpen.toggle() } },
           shown: $ctoDigestShown
         )
         // The thread's own leading edge.
@@ -3567,8 +3603,8 @@ struct WorkChatSessionView: View {
       // bottom edge rather than the home indicator's safe area.
       .padding(.bottom, compactRailAligned ? DuoEdgeBar.bottomInset - workChatComposerBottomGap : 0)
       .ignoresSafeArea(.container, edges: compactRailAligned ? .bottom : [])
-      .animation(.easeInOut(duration: 0.18), value: showsComposerBadgeChips)
-      .animation(.snappy(duration: 0.22), value: jumpToLatestVisible)
+      .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: showsComposerBadgeChips)
+      .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: jumpToLatestVisible)
       // A soft scroll edge under the floating chrome: the thread fades out
       // above the pills and is gone behind and below the prompt box, instead
       // of reading through the glass (no slab, no hard line).
@@ -3599,9 +3635,9 @@ struct WorkChatSessionView: View {
   private var jumpToLatestButton: some View {
     WorkJumpToLatestPill(count: unreadBelowCount) {
       unreadBelowCount = 0
-      transcriptScroller.scrollToLatest(animated: true, reason: "jump-to-latest-pill")
+      transcriptScroller.scrollToLatest(animated: !reduceMotion, reason: "jump-to-latest-pill")
     }
-    .transition(.scale(scale: 0.6).combined(with: .opacity))
+    .transition(reduceMotion ? .identity : .scale(scale: 0.6).combined(with: .opacity))
   }
 
   /// What the row directly above the prompt box carries.
@@ -4526,6 +4562,7 @@ private struct WorkChatComposerCard: View {
 }
 
 private struct WorkChatComposerDraftInput: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.workChatAttachIssue) private var onAttachIssue
   @Environment(\.workChatAttachGitHubIssue) private var onAttachGitHubIssue
   @Environment(\.workChatComposerMachineName) private var machineName
@@ -4810,7 +4847,7 @@ private struct WorkChatComposerDraftInput: View {
   private func applyFold(_ intent: WorkComposerFoldIntent) {
     let next = workComposerFoldTransition(foldState, intent: intent, canCompose: canCompose)
     if next.collapsed != composerCollapsed {
-      withAnimation(workComposerFoldAnimation) {
+      withAnimation(reduceMotion ? nil : workComposerFoldAnimation) {
         composerCollapsed = next.collapsed
       }
     }
@@ -5013,7 +5050,7 @@ private struct WorkChatComposerDraftInput: View {
 
           if !composerCollapsed {
             WorkComposerSuggestionStrip(controller: suggestionController)
-              .animation(.smooth(duration: 0.16), value: suggestionController.isVisible)
+              .animation(reduceMotion ? nil : .smooth(duration: 0.16), value: suggestionController.isVisible)
           }
 
           attachmentTray
@@ -5153,7 +5190,7 @@ private struct WorkChatComposerDraftInput: View {
       // (a scroll, a sheet, the swipe) folds it back to the capsule.
       let collapsed = !focused
       guard collapsed != composerCollapsed else { return }
-      withAnimation(workComposerFoldAnimation) { composerCollapsed = collapsed }
+      withAnimation(reduceMotion ? nil : workComposerFoldAnimation) { composerCollapsed = collapsed }
     }
     // Stage every ready attachment on the host the moment it lands, then persist
     // the refs. Uploading on attach is what makes the draft persistable (refs,

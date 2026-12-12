@@ -200,9 +200,18 @@ func machineLastSeenDate(epochMilliseconds: Double?) -> Date? {
   return Date(timeIntervalSince1970: epochMilliseconds / 1_000)
 }
 
+private let machineLastSeenFormatterLock = NSLock()
+private let machineLastSeenFractionalFormatter: ISO8601DateFormatter = {
+  let formatter = ISO8601DateFormatter()
+  formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+  return formatter
+}()
+private let machineLastSeenStandardFormatter = ISO8601DateFormatter()
+
 func machineLastSeenDate(iso8601: String?) -> Date? {
   guard let iso8601 else { return nil }
-  let fractional = ISO8601DateFormatter()
-  fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  return fractional.date(from: iso8601) ?? ISO8601DateFormatter().date(from: iso8601)
+  machineLastSeenFormatterLock.lock()
+  defer { machineLastSeenFormatterLock.unlock() }
+  return machineLastSeenFractionalFormatter.date(from: iso8601)
+    ?? machineLastSeenStandardFormatter.date(from: iso8601)
 }

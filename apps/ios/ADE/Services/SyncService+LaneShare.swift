@@ -421,28 +421,55 @@ final class LaneSharePresenter: ObservableObject {
 
 private struct LaneShareSheetHost: ViewModifier {
   @ObservedObject private var presenter = LaneSharePresenter.shared
+  @Environment(\.duoLayout) private var duo
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var id = UUID()
 
+  private var motion: Animation? {
+    reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86)
+  }
+
   func body(content: Content) -> some View {
-    content
-      // A pane on the right where the window is wide (iPad, the Duo's inner
-      // screen) and a sheet from the bottom where it is not (a phone, the
-      // Duo's outer screen). The inspector switches between the two by size
-      // class, so folding or unfolding the Duo keeps the sheet open.
-      .inspector(isPresented: Binding(
-        get: { presenter.target(for: id) != nil },
-        set: { if !$0 { presenter.close() } }
-      )) {
-        if let target = presenter.target(for: id) {
-          LaneShareSheet(target: target, onClose: { presenter.close() })
-            .id(target.id)
-            .inspectorColumnWidth(min: 340, ideal: 390, max: 460)
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
+    let target = presenter.target(for: id)
+    // On wide landscape displays (iPad landscape, Duo open/book) present as a
+    // sibling trailing column; elsewhere (iPhone, Duo closed, portrait) as a
+    // sheet. Avoids SwiftUI `.inspector(isPresented:)` which reserves an empty
+    // 360pt/half-screen column on iOS 27.2 iPhone Duo even when dismissed.
+    let asColumn = duo.isWide && duo.isLandscape
+    let showsColumn = asColumn && target != nil
+    let book: CGRect? = {
+      if showsColumn, case .sideBySide(let rect) = duo.fold { return rect }
+      return nil
+    }()
+
+    HStack(spacing: 0) {
+      content
+        .transformEnvironment(\.duoLayout) { layout in
+          if showsColumn { layout.edgeBarYielded = true }
         }
+        .frame(width: book?.minX)
+      if showsColumn, let target {
+        DuoSeam(axis: .vertical, foldRect: book)
+          .ignoresSafeArea(.container, edges: .vertical)
+        LaneShareSheet(target: target, onClose: { presenter.close() })
+          .id(target.id)
+          .frame(minWidth: 0, maxWidth: .infinity)
+          .frame(width: book == nil ? 390 : nil)
+          .transition(.move(edge: .trailing))
       }
-      .onAppear { presenter.attach(id) }
-      .onDisappear { presenter.detach(id) }
+    }
+    .animation(asColumn && duo.fold == .none ? motion : nil, value: target?.id)
+    .sheet(item: Binding(
+      get: { asColumn ? nil : presenter.target(for: id) },
+      set: { if $0 == nil { presenter.close() } }
+    )) { sheetTarget in
+      LaneShareSheet(target: sheetTarget, onClose: { presenter.close() })
+        .id(sheetTarget.id)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+    .onAppear { presenter.attach(id) }
+    .onDisappear { presenter.detach(id) }
   }
 }
 
