@@ -462,6 +462,7 @@ import type { createLaneTemplateService } from "../../../../desktop/src/main/ser
 import type { createPortAllocationService } from "../../../../desktop/src/main/services/lanes/portAllocationService";
 import { buildProviderInstancesDomainService, createSessionBoardMoveActions } from "../../../../desktop/src/main/services/adeActions/registry";
 import { isApplePlanPrefSlot, isAppleSpendConsentResource } from "../../../../desktop/src/shared/applePlan";
+import { revokeAppleSpendGrant } from "../../../../desktop/src/main/services/apple/appleSpendRevocation";
 import { createApplePlanPrefsStore, parseHumanWriterKind } from "../../../../desktop/src/main/services/apple/applePlanPrefs";
 import { deriveProjectId } from "../projects/projectRegistry";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
@@ -704,6 +705,8 @@ type SyncRemoteCommandServiceArgs = {
   accountSettingsStore?: AccountSettingsStore | null;
   productAnalyticsService?: ProductAnalyticsService | null;
   projectRoot?: string;
+  /** Local database project ID, which can differ from the registry alias. */
+  runtimeProjectId?: string | null;
   laneService: ReturnType<typeof createLaneService>;
   prService: ReturnType<typeof createPrService>;
   ptyService: ReturnType<typeof createPtyService>;
@@ -7682,10 +7685,11 @@ function registerAppleRemoteCommands({ args, register }: RemoteCommandRegistrati
   // so Web/remote device-picker picks persist into the synced CRR preference table.
   register("apple.clearSpendConsent", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const resource = payload.resource;
-    if (!isAppleSpendConsentResource(resource) || !args.projectRoot) throw new Error("Unknown project or cloud resource.");
+    const projectId = args.runtimeProjectId;
+    if (!isAppleSpendConsentResource(resource) || !projectId) throw new Error("Unknown project or cloud resource.");
     const laneId = payload.laneId === null ? null : requireString(payload.laneId, "Choose a lane.");
     const store = createApplePlanPrefsStore({ db: args.db ?? null });
-    return store.clearSpendConsent({ projectId: deriveProjectId(args.projectRoot), laneId, resource }, { writer: "plan-ask-card" });
+    return revokeAppleSpendGrant(store, { projectId, laneId, resource }, { writer: "plan-ask-card" });
   });
   register("apple.setPlanPreference", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
     const record = isRecord(payload) ? payload : {};
@@ -7700,7 +7704,7 @@ function registerAppleRemoteCommands({ args, register }: RemoteCommandRegistrati
     const value = requireString(record.value, "apple.setPlanPreference requires value.");
     const laneId = asTrimmedString(record.laneId) ?? null;
     const label = asTrimmedString(record.label) ?? null;
-    const projectId = args.projectRoot ? deriveProjectId(args.projectRoot) : "default";
+    const projectId = args.runtimeProjectId ?? (args.projectRoot ? deriveProjectId(args.projectRoot) : "default");
     const store = createApplePlanPrefsStore({ db: args.db ?? null });
     return store.setPreference({ projectId, laneId, slot, value, label }, { writer });
   });

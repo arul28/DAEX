@@ -1,6 +1,7 @@
 import fs, { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathsEqual } from "../shared/pathCompare";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { providerPointersFromChatRecord } from "../externalSessions/liveChatProviderRefs";
 import {
@@ -212,6 +213,11 @@ type ArtifactOwner = {
   sessionId: string;
 };
 
+// Only successful checks for an unchanged transcript are reusable. The
+// project, lane, session and the preview file itself are rechecked every time.
+const verifiedClaudePlans = new Map<string, string>();
+const MAX_VERIFIED_PLANS = 128;
+
 // Claude keeps plans in a shared directory. Only the provider's own session
 // slug is evidence of ownership. A path appearing in a message is not.
 async function ownsClaudePlan(home: string, cwd: string, thread: string, filename: string): Promise<boolean> {
@@ -219,19 +225,28 @@ async function ownsClaudePlan(home: string, cwd: string, thread: string, filenam
   const { claudeProjectSlugForCwd } = await import("../externalSessions/discoveryUtils");
   const relative = path.join(".claude", "projects", claudeProjectSlugForCwd(cwd), thread + ".jsonl");
   const log = path.join(home, relative);
-  const stat = await fsp.lstat(log);
-  if (!stat.isFile() || stat.nlink !== 1) return false;
+  const stat = await fsp.lstat(log, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n) return false;
   if (!sameCanonicalPath(await fsp.realpath(log), path.join(await fsp.realpath(home), relative), process.platform)) return false;
+
+  const slug = path.parse(filename).name;
+  const key = JSON.stringify([log, cwd, slug]);
+  const version = [stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].join(":");
+  if (verifiedClaudePlans.get(key) === version) return true;
 
   // Stream complete records with bounded memory and stop on the first match.
   // A large tool result at EOF must not hide an earlier session slug.
   const { readJsonlLines } = await import("../usage/ledgers/ledgerScanCore");
-  const slug = path.parse(filename).name;
   for await (const line of readJsonlLines(log)) {
     if (!line.includes('"slug"') || !line.includes(slug)) continue;
     try {
       const entry = JSON.parse(line);
-      if (entry?.sessionId === thread && entry.cwd === cwd && entry.slug === slug) return true;
+      if (entry?.sessionId !== thread || entry.slug !== slug || typeof entry.cwd !== "string" || !pathsEqual(entry.cwd, cwd)) continue;
+      if (verifiedClaudePlans.size >= MAX_VERIFIED_PLANS) {
+        verifiedClaudePlans.delete(verifiedClaudePlans.keys().next().value!);
+      }
+      verifiedClaudePlans.set(key, version);
+      return true;
     } catch { /* A provider can still be writing the final record. */ }
   }
   return false;
@@ -248,12 +263,17 @@ async function chatOwnsArtifact(candidate: LexicalArtifactCandidate, owner: Arti
   if (!sameCanonicalPath(await fsp.realpath(metadata), path.join(canonicalRoot, path.relative(projectRoot, metadata)), candidate.platform)) return false;
   const record = JSON.parse(await fsp.readFile(metadata, "utf8"));
   if (record?.sessionId !== sessionId || record.laneId !== laneId) return false;
-  const relative = path.relative(candidate.homeDir, candidate.expanded).split(path.sep);
+  const relative = candidate.pathImpl.relative(candidate.homeDir, candidate.expanded).split(candidate.pathImpl.sep);
+  const directory = candidate.platform === "win32" ? relative[0]?.toLowerCase() : relative[0];
   for (const { provider, externalId } of providerPointersFromChatRecord(record)) {
     if (provider !== record.provider) continue;
-    if (provider === "antigravity" && relative[0] === ".gemini" && relative[3] === externalId) return true;
-    if (provider === "claude" && relative[0] === ".claude"
-      && await ownsClaudePlan(candidate.homeDir, laneRoot, externalId, path.basename(candidate.expanded))) return true;
+    if (provider === "antigravity" && directory === ".gemini" && relative[3] === externalId) return true;
+    if (provider === "claude" && directory === ".claude") {
+      // Imported sessions may outlive their source transcript. A missing
+      // source must not prevent checking the active SDK session.
+      const verified = await ownsClaudePlan(candidate.homeDir, laneRoot, externalId, path.basename(candidate.expanded)).catch(() => false);
+      if (verified) return true;
+    }
   }
   return false;
 }

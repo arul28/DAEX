@@ -115,24 +115,34 @@ function RefreshPlan({ card, onDecline, responding }: {
 function RevokeSpend({ option, project }: { option: ApplePlanCardOption; project: boolean }) {
   const { pin, laneId } = useChatRuntimeScope();
   const [state, setState] = useState<"ready" | "busy" | "done" | "failed">("ready");
+  const [inherited, setInherited] = useState(false);
+  const revokeProject = project || inherited;
   const revoke = async () => {
     setState("busy");
     try {
-      if (!pin || (!project && !laneId)) throw new Error("Missing project");
+      if (!pin || (!revokeProject && !laneId)) throw new Error("Missing project");
       const result = await window.ade.iosSimulator.clearSpendConsent?.({
-        laneId: project ? null : laneId,
+        laneId: revokeProject ? null : laneId,
         resource: option.id.startsWith("cloud-mac:") ? "cloud_mac" : "cloud_iphone",
       }, pin);
-      setState(result?.cleared ? "done" : "failed");
+      if (result?.cleared && !revokeProject && result.inheritedProjectGrant !== false) {
+        setInherited(true);
+        setState("ready");
+      } else {
+        setState(result?.cleared ? "done" : "failed");
+      }
     } catch {
       setState("failed");
     }
   };
   return (
     <span className="ade-apple-plan-recovery" role="status">
-      {state === "done" ? "Automatic use revoked" : (
+      {inherited && state !== "done" && (
+        <span>Lane permission removed. A project permission can still allow automatic use across lanes.</span>
+      )}
+      {state === "done" ? (revokeProject ? "Project permission removed" : "Lane permission removed") : (
         <button type="button" className="ade-apple-plan-secondary-btn" disabled={state === "busy"} onClick={revoke}>
-          {state === "busy" ? "Revoking…" : "Revoke automatic use"}
+          {state === "busy" ? "Revoking…" : revokeProject ? "Revoke project permission" : "Revoke lane permission"}
         </button>
       )}
       {state === "failed" && <span role="alert">Couldn’t revoke permission. Reconnect and try again.</span>}
@@ -143,7 +153,7 @@ function RevokeSpend({ option, project }: { option: ApplePlanCardOption; project
 /** Splits `"Mac Studio · Free"` -> `"Mac Studio"` so the badge never repeats the suffix. */
 function cleanOptionTitle(label: string): string {
   const parts = label.split(/\s+·\s+/);
-  return friendly(parts[0]?.trim(), "Device");
+  return parts[0]?.trim() || "Device";
 }
 
 export function ApplePlanComposer({
@@ -303,7 +313,7 @@ export function ApplePlanComposer({
                   </select>
                   {rate > 0 && <span>≈ {Number((rate * spendCapMinutes).toFixed(2))} credits</span>}
                 </label>
-                <span>DAEX checks usage before choosing this option for the {rememberScopeValue}. Running sessions can exceed the threshold. Revoke automatic use from the chat receipt.</span>
+                <span>DAEX checks usage before choosing this option for the {rememberScopeValue}. Running sessions can exceed the threshold. Revoke permission from the chat receipt.</span>
               </>
             )}
           </div>

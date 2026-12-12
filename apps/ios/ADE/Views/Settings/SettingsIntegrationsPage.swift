@@ -85,7 +85,10 @@ struct SettingsIntegrationsPage: View {
     ) {
       SettingsMcpServersSection(syncService: syncService, store: mcpStore).id("mcp")
       composioAppsSection
-      SettingsAppStoreConnectCard(syncService: syncService).id("appstore")
+      SettingsAppStoreConnectCard(syncService: syncService)
+        // Tear down team status, pending confirmations and key material together.
+        .id(connected ? syncService.activeHostProfile?.machineIdentity ?? syncService.machineDisplayName : "offline")
+        .id("appstore")
       githubSection.id("github")
       if !connected && !(keepMachineSectionsMounted && syncService.hasPairedHost) {
         ADESettingsNotice(message: SettingsPageCopy.connectMachine)
@@ -2045,8 +2048,12 @@ struct SettingsAppStoreConnectCard: View {
   private func loadAppStore() async {
     guard previewStatus == nil, supported else { return }
     do {
-      applyAppStore(try await syncService.fetchAppStoreConnectStatus())
+      let status = try await syncService.fetchAppStoreConnectStatus()
+      guard !Task.isCancelled else { return }
+      applyAppStore(status)
     } catch {
+      guard !Task.isCancelled else { return }
+      appStoreStatus = nil
       settingsIntegrationsLog.warning("App Store Connect status read failed: \(error.localizedDescription, privacy: .public)")
       appStore = .couldNotCheck
     }

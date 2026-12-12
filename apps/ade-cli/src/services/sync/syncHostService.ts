@@ -2579,6 +2579,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     ?? (macDesktopService ? createMacDesktopSyncStreamFor(macDesktopService, args.logger) : null);
   const remoteCommandService = args.remoteCommandService ?? createSyncRemoteCommandService({
     attachmentUploads,
+    runtimeProjectId: args.projectId ?? null,
     db: args.db,
     productAnalyticsService: args.productAnalyticsService,
     projectRoot: args.projectRoot,

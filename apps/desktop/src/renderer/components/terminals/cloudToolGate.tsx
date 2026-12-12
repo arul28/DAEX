@@ -750,7 +750,8 @@ export function CloudToolGate({
         layout="inline"
         model={{
           id: "cloud-tool-resting",
-          tone: "info",
+          tone: wakeError ? "error" : "info",
+          report: wakeError ? { surface: "cloud_tool_wake" } : false,
           busy: comingUp,
           title: comingUp
             ? (isMac ? "Starting Mac…" : "Waking computer…")

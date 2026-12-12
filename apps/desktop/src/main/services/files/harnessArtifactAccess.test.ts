@@ -30,6 +30,7 @@ describe("harnessArtifactAccess security boundary", () => {
     }));
     await fsp.writeFile(path.join(chatSessionsDir, "other.json"), JSON.stringify({
       sessionId: "other", laneId: "lane", provider: "claude", sdkSessionId: "sdk-1",
+      importedFrom: { mode: "continue", provider: "claude", sessionId: "removed" },
     }));
     const dir = path.join(fakeHome, ".claude", "projects", outsideDir.replace(/[^A-Za-z0-9]/gu, "-"));
     await fsp.mkdir(dir, { recursive: true });
@@ -147,6 +148,11 @@ describe("harnessArtifactAccess security boundary", () => {
     }
     await expect(read("big.md")).resolves.toMatchObject({ content: "big.md" });
     await expect(read("unrelated.md")).rejects.toThrow(/outside allowed/);
+    // A verified plan must lose access if its transcript is replaced.
+    const log = path.join(dir, "sdk-1.jsonl");
+    await fsp.rename(log, log + ".previous");
+    await fsp.writeFile(log, JSON.stringify({ sessionId: "sdk-1", cwd: outsideDir, slug: "replacement" }));
+    await expect(read("big.md")).rejects.toThrow(/outside allowed/);
   });
 
   it("caps read size and marks truncated files", async () => {

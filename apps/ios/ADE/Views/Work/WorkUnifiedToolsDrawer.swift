@@ -416,6 +416,7 @@ struct WorkIosDeviceToolTabView: View {
   @State private var loading = true
   @State private var startingCloud = false
   @State private var openingPreviewLink: Set<WorkIosPhonePreviewLinkKind> = []
+  @State private var previewGeneration = 0
   @State private var offerExpoGo = false
   @State private var actionError: String?
 
@@ -527,14 +528,15 @@ struct WorkIosDeviceToolTabView: View {
 
   private func openPreviewLink(kind: WorkIosPhonePreviewLinkKind) {
     guard !openingPreviewLink.contains(kind), let syncService, let targetLane = activePreviewTargetLaneId else { return }
+    let generation = previewGeneration
     openingPreviewLink.insert(kind)
-    offerExpoGo = false
+    if kind == .expoGo { offerExpoGo = false }
     actionError = nil
     Task { @MainActor in
-      defer { openingPreviewLink.remove(kind) }
+      defer { if previewGeneration == generation { openingPreviewLink.remove(kind) } }
       do {
         let links = try await syncService.fetchApplePreviewLinks(laneId: targetLane)
-        guard activePreviewTargetLaneId == targetLane else { return }
+        guard previewGeneration == generation, activePreviewTargetLaneId == targetLane else { return }
         let rawUrl: String?
         let allowedSchemes: Set<String>
         switch kind {
@@ -557,7 +559,7 @@ struct WorkIosDeviceToolTabView: View {
         }
         ADEHaptics.light()
         openURL(url) { accepted in
-          guard !accepted, activePreviewTargetLaneId == targetLane else { return }
+          guard !accepted, previewGeneration == generation, activePreviewTargetLaneId == targetLane else { return }
           if kind == .expoGo {
             offerExpoGo = true
           } else {
@@ -565,6 +567,7 @@ struct WorkIosDeviceToolTabView: View {
           }
         }
       } catch {
+        guard previewGeneration == generation else { return }
         actionError = error.localizedDescription
       }
     }
@@ -602,7 +605,7 @@ struct WorkIosDeviceToolTabView: View {
       }
 
       if !isCloudSelected,
-         let targetLane = activePreviewTargetLaneId,
+         let targetLane = activePreviewTargetLaneId, appleStatusLaneId == targetLane,
          syncService?.supportsApplePreviewLinks(laneId: targetLane) == true,
          (hasActiveExpoPreview || hasAvailableAppDropShare) {
         WorkIosPhonePreviewActionsBar(
@@ -634,6 +637,10 @@ struct WorkIosDeviceToolTabView: View {
         }
       }()
       if nextLane != appleStatusLaneId {
+        previewGeneration &+= 1
+        offerExpoGo = false
+        openingPreviewLink.removeAll()
+        actionError = nil
         appleStatus = nil
         appleStatusLaneId = nextLane
         loading = !nextLane.isEmpty
@@ -858,7 +865,10 @@ private struct WorkIosPhonePreviewActionsBar: View {
     VStack(alignment: .leading, spacing: 8) {
       if let expoPreview {
         Text(expoPreview.projectName ?? "Expo preview").font(.headline)
-        if expoPreview.compatibleWithAppStoreExpoGo == false {
+        // Older hosts send false both for a mismatch and for an unavailable
+        // versions service. Leave the tunnel usable when the check is inconclusive.
+        let unverified = expoPreview.mismatchReason?.hasPrefix("Could not") == true
+        if expoPreview.compatibleWithAppStoreExpoGo == false && !unverified {
           let sdk = expoPreview.sdkMajor.map { " (SDK \($0))" } ?? ""
           Label("This project\(sdk) is incompatible with the App Store version of Expo Go. Use a development build.", systemImage: "exclamationmark.triangle")
             .font(.subheadline)
@@ -867,6 +877,11 @@ private struct WorkIosPhonePreviewActionsBar: View {
             Text(reason).font(.caption).foregroundStyle(ADEColor.textSecondary)
           }
         } else {
+          if unverified {
+            Label("Couldn’t verify Expo Go compatibility. You can still try the preview.", systemImage: "info.circle")
+              .font(.subheadline)
+              .fixedSize(horizontal: false, vertical: true)
+          }
           Button(action: onOpenExpoGo) {
             if opening.contains(.expoGo) { ProgressView().accessibilityLabel("Opening Expo Go") }
             else { Label("Open in Expo Go", systemImage: "arrow.up.forward.app.fill") }

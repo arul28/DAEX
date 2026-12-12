@@ -12490,7 +12490,7 @@ const adeBridge = {
     clearSpendConsent: (
       args: { resource: import("../shared/applePlan").AppleSpendConsentResource; laneId: string | null },
       pin: OpenProjectBinding,
-    ): Promise<{ cleared: boolean }> =>
+    ): Promise<{ cleared: boolean; inheritedProjectGrant?: boolean }> =>
       callPinnedRuntimeAction(pin, "ios_simulator", "clearSpendConsent", { args: { ...args, writer: "plan-ask-card" } }),
     setPlanPreference: (
       args: {
