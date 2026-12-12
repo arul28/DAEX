@@ -263,11 +263,27 @@ async function cachedSkillsValid(cacheDir: string, commitDir: string): Promise<b
 }
 
 async function ensureCachedSkills(cacheDir: string): Promise<string> {
-  const commitDir = path.join(cacheDir, EXPO_SKILLS_COMMIT);
-  if (await cachedSkillsValid(cacheDir, commitDir)) return commitDir;
-  // Invalidate any stale/unsafe previously populated cache before rebuilding (#35).
-  await fs.promises.rm(commitDir, { recursive: true, force: true }).catch(() => undefined);
-  const staging = path.join(cacheDir, ".staging", `${EXPO_SKILLS_COMMIT}-${process.pid}-${randomUUID()}`);
+  const absCacheDir = path.resolve(cacheDir);
+  // Validate cache root itself is not a symlink BEFORE any recursive delete or staging creation (#35).
+  const cacheStat = await fs.promises.lstat(absCacheDir).catch(() => null);
+  if (cacheStat && (cacheStat.isSymbolicLink() || !cacheStat.isDirectory())) {
+    throw new Error(`Refusing symlinked or non-directory Expo skills cache root "${absCacheDir}".`);
+  }
+  const commitDir = path.join(absCacheDir, EXPO_SKILLS_COMMIT);
+  if (await cachedSkillsValid(absCacheDir, commitDir)) return commitDir;
+  // Never rm through a symlinked commitDir entry; unlink the symlink safely instead (#35).
+  const existingCommitStat = await fs.promises.lstat(commitDir).catch(() => null);
+  if (existingCommitStat?.isSymbolicLink()) {
+    await fs.promises.unlink(commitDir).catch(() => undefined);
+  } else if (existingCommitStat) {
+    await fs.promises.rm(commitDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+  const stagingRoot = path.join(absCacheDir, ".staging");
+  const stagingRootStat = await fs.promises.lstat(stagingRoot).catch(() => null);
+  if (stagingRootStat && (stagingRootStat.isSymbolicLink() || !stagingRootStat.isDirectory())) {
+    throw new Error(`Refusing symlinked Expo skills staging directory "${stagingRoot}".`);
+  }
+  const staging = path.join(stagingRoot, `${EXPO_SKILLS_COMMIT}-${process.pid}-${randomUUID()}`);
   const repo = path.join(staging, "repo");
   const out = path.join(staging, "out");
   try {

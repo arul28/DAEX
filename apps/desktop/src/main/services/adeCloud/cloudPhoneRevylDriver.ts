@@ -620,7 +620,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     let rawErr: string | null = null;
     let hasFailure = false;
     for (const obj of containers) {
-      if (obj.success === false || obj.ok === false || obj.installed === false) hasFailure = true;
+      if (obj.success === false || obj.ok === false || obj.installed === false || obj.error === true) hasFailure = true;
       if (typeof obj.error === "string" && obj.error.trim()) {
         rawErr ??= obj.error.trim();
         hasFailure = true;
@@ -1109,10 +1109,17 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       if (!body) {
         return textAnswer("Accessibility audit failed: the cloud iPhone returned malformed JSON.", true);
       }
-      if (body.success === false) {
-        const err = typeof body.error === "string" && body.error
-          ? withoutPhoneProviderNames(body.error)
-          : "the phone reported an audit failure";
+      if (
+        body.success === false
+        || body.ok === false
+        || (typeof body.error === "string" && body.error.trim().length > 0)
+        || (body.error != null && (typeof body.error === "object" || body.error === true))
+      ) {
+        const err = typeof body.error === "string" && body.error.trim()
+          ? withoutPhoneProviderNames(body.error.trim())
+          : typeof body.message === "string" && body.message.trim()
+            ? withoutPhoneProviderNames(body.message.trim())
+            : "the phone reported an audit failure";
         return textAnswer(`Accessibility audit failed: ${err}.`, true);
       }
       const status = typeof body.status === "string" ? body.status : "";

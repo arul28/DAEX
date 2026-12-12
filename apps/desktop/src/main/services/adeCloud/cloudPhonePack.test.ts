@@ -239,8 +239,7 @@ describe("packApp: what goes up runs on the phone", () => {
     }
   }, 30_000);
 
-  it("classifies untracked real symlinks as links on Windows and rejects escaping symlink targets", async () => {
-    if (process.platform === "win32") return;
+  it.skipIf(process.platform === "win32")("classifies untracked real symlinks as links on Windows and rejects escaping symlink targets", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pack-symlink-"));
     dirs.push(dir);
     const repo = path.join(dir, "repo");

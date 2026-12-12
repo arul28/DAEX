@@ -9,6 +9,7 @@ alter table cloud_phones add column pending_extend_base_max integer;
 alter table cloud_phones add column pending_extend_target_max integer;
 alter table cloud_phones add column pending_extend_target_stop integer;
 alter table cloud_phones add column stopping_at integer;
+alter table cloud_phones add column requested_stop_at integer;
 alter table cloud_phone_slots add column nomac_label text;
 
 create index if not exists idx_cloud_phone_slots_nomac_label

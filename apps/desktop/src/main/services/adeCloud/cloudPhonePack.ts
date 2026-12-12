@@ -886,15 +886,18 @@ async function gitBlobSha1ForFile(full: string, expectedStat: fs.Stats, lf: bool
       await handle.close().catch(() => undefined);
     }
   }
-  // Streaming two-pass for LF-normalized files: first compute normalized byte length, then SHA-1 with exact header.
+  // Streaming two-pass for LF-normalized files using error-propagating `pipeline` (#29).
   const measure = async (): Promise<number> => {
     const { handle } = await openRegularFileNoFollow(full, expectedStat);
     try {
       let size = 0;
-      const tr = createCrLfToLfTransform();
-      const src = handle.createReadStream({ autoClose: false });
-      src.pipe(tr);
-      for await (const chunk of tr) size += (chunk as Buffer).length;
+      await pipeline(
+        handle.createReadStream({ autoClose: false }),
+        createCrLfToLfTransform(),
+        async function (source) {
+          for await (const chunk of source) size += (chunk as Buffer).length;
+        },
+      );
       return size;
     } finally {
       await handle.close().catch(() => undefined);
@@ -905,15 +908,18 @@ async function gitBlobSha1ForFile(full: string, expectedStat: fs.Stats, lf: bool
   try {
     const hash = createHash("sha1");
     hash.update(`blob ${normalizedSize}\0`);
-    const tr = createCrLfToLfTransform();
-    const src = handle.createReadStream({ autoClose: false });
-    src.pipe(tr);
     let readBytes = 0;
-    for await (const chunk of tr) {
-      const buf = chunk as Buffer;
-      readBytes += buf.length;
-      hash.update(buf);
-    }
+    await pipeline(
+      handle.createReadStream({ autoClose: false }),
+      createCrLfToLfTransform(),
+      async function (source) {
+        for await (const chunk of source) {
+          const buf = chunk as Buffer;
+          readBytes += buf.length;
+          hash.update(buf);
+        }
+      },
+    );
     if (readBytes !== normalizedSize) throw new Error("size changed");
     return hash.digest("hex");
   } finally {

@@ -306,11 +306,11 @@ type StartInput = Parameters<PhoneProviderServer["start"]>[1];
 
 /**
  * A start's answer that says no phone was made (refused: a bad key, no
- * credit, full, busy), so the next provider may try. A 502 or 504 (a 5xx, a
- * timeout, a throw) may hide a phone the provider made anyway; starting a
- * second one there would bill both, so that answer is final.
+ * credit, full, busy), so the next provider may try. A 502/504 (timeout/5xx)
+ * or 409 (already running/starting/conflict) may mean a phone is ALREADY running
+ * or coming up; failing over to a second provider there would bill both, so it is final.
  */
-export const definitelyRefused = (answer: Response): boolean => answer.status !== 502 && answer.status !== 504;
+export const definitelyRefused = (answer: Response): boolean => answer.status !== 502 && answer.status !== 504 && answer.status !== 409;
 
 export type StartReservationRow = {
   user_id: string;
@@ -386,8 +386,10 @@ async function startAlongRoute(
     // 1. Live account (`deleted_at is null`),
     // 2. Absence of any active StoreKit mutation lock for Revyl starts (#25 — eliminates check-then-insert TOCTOU!),
     // 3. Absence of an active cron reconciliation claim (`claim_until <= now`) (#6),
+    // 4. Never overwriting an unresolved reservation that already recorded a `provider_phone_id` (age alone must not erase billable history!),
     // and read back the persisted reservation in the SAME D1 batch as the single authoritative dispatch identity (#5).
     const isRevyl = provider === "revyl" ? 1 : 0;
+    const nextAttemptDelayMs = 6 * 60_000;
     const [resInsert, accountFence, persistedRes, activeLockRes] = await env.DB.batch([
       env.DB.prepare(`
         insert into cloud_phone_start_reservations (
@@ -398,54 +400,74 @@ async function startAlongRoute(
         where exists (select 1 from cloud_accounts where user_id = ? and deleted_at is null)
           and (? = 0 or not exists (select 1 from cloud_phone_storekit_locks where user_id = ? and locked_until > ?))
         on conflict(user_id, slot) do update set
-          provider = excluded.provider,
+          provider = case
+            when cloud_phone_start_reservations.deleted_tombstone = 0
+              and cloud_phone_start_reservations.provider_phone_id is not null
+              then cloud_phone_start_reservations.provider
+            else excluded.provider
+          end,
           device = case
-            when cloud_phone_start_reservations.provider = excluded.provider
-              and cloud_phone_start_reservations.deleted_tombstone = 0
-              and cloud_phone_start_reservations.updated_at > ?
+            when cloud_phone_start_reservations.deleted_tombstone = 0
+              and (
+                cloud_phone_start_reservations.provider_phone_id is not null
+                or (cloud_phone_start_reservations.provider = excluded.provider and cloud_phone_start_reservations.updated_at > ?)
+              )
               then coalesce(cloud_phone_start_reservations.device, excluded.device)
             else excluded.device
           end,
           idempotency_key = case
-            when cloud_phone_start_reservations.provider = excluded.provider
-              and cloud_phone_start_reservations.deleted_tombstone = 0
-              and cloud_phone_start_reservations.updated_at > ?
+            when cloud_phone_start_reservations.deleted_tombstone = 0
+              and (
+                cloud_phone_start_reservations.provider_phone_id is not null
+                or (cloud_phone_start_reservations.provider = excluded.provider and cloud_phone_start_reservations.updated_at > ?)
+              )
               then cloud_phone_start_reservations.idempotency_key
             else excluded.idempotency_key
           end,
           label = case
-            when cloud_phone_start_reservations.provider = excluded.provider
-              and cloud_phone_start_reservations.deleted_tombstone = 0
-              and cloud_phone_start_reservations.updated_at > ?
+            when cloud_phone_start_reservations.deleted_tombstone = 0
+              and (
+                cloud_phone_start_reservations.provider_phone_id is not null
+                or (cloud_phone_start_reservations.provider = excluded.provider and cloud_phone_start_reservations.updated_at > ?)
+              )
               then coalesce(cloud_phone_start_reservations.label, excluded.label)
             else excluded.label
           end,
           provider_phone_id = case
-            when cloud_phone_start_reservations.provider = excluded.provider
-              and cloud_phone_start_reservations.deleted_tombstone = 0
-              and cloud_phone_start_reservations.updated_at > ?
+            when cloud_phone_start_reservations.deleted_tombstone = 0
+              and (
+                cloud_phone_start_reservations.provider_phone_id is not null
+                or (cloud_phone_start_reservations.provider = excluded.provider and cloud_phone_start_reservations.updated_at > ?)
+              )
               then cloud_phone_start_reservations.provider_phone_id
             else null
           end,
           requested_minutes = case
-            when cloud_phone_start_reservations.provider = excluded.provider
-              and cloud_phone_start_reservations.deleted_tombstone = 0
-              and cloud_phone_start_reservations.updated_at > ?
+            when cloud_phone_start_reservations.deleted_tombstone = 0
+              and (
+                cloud_phone_start_reservations.provider_phone_id is not null
+                or (cloud_phone_start_reservations.provider = excluded.provider and cloud_phone_start_reservations.updated_at > ?)
+              )
               then coalesce(cloud_phone_start_reservations.requested_minutes, excluded.requested_minutes)
             else excluded.requested_minutes
           end,
           rate_milli = case
-            when cloud_phone_start_reservations.provider = excluded.provider
-              and cloud_phone_start_reservations.deleted_tombstone = 0
-              and cloud_phone_start_reservations.updated_at > ?
+            when cloud_phone_start_reservations.deleted_tombstone = 0
+              and (
+                cloud_phone_start_reservations.provider_phone_id is not null
+                or (cloud_phone_start_reservations.provider = excluded.provider and cloud_phone_start_reservations.updated_at > ?)
+              )
               then coalesce(cloud_phone_start_reservations.rate_milli, excluded.rate_milli)
             else excluded.rate_milli
           end,
           deleted_tombstone = 0,
+          next_attempt_at = max(cloud_phone_start_reservations.next_attempt_at, excluded.next_attempt_at),
           created_at = case
-            when cloud_phone_start_reservations.provider = excluded.provider
-              and cloud_phone_start_reservations.deleted_tombstone = 0
-              and cloud_phone_start_reservations.updated_at > ?
+            when cloud_phone_start_reservations.deleted_tombstone = 0
+              and (
+                cloud_phone_start_reservations.provider_phone_id is not null
+                or (cloud_phone_start_reservations.provider = excluded.provider and cloud_phone_start_reservations.updated_at > ?)
+              )
               then cloud_phone_start_reservations.created_at
             else excluded.created_at
           end,
@@ -454,7 +476,7 @@ async function startAlongRoute(
           and (? = 0 or not exists (select 1 from cloud_phone_storekit_locks where user_id = ? and locked_until > ?))
       `).bind(
         userId, input.slot, provider, effectiveRequestedDevice, proposedKey, provider === "nomac" ? input.label : null,
-        input.minutes, input.rateMilli ?? null, input.now + 2 * 60_000, input.now, input.now,
+        input.minutes, input.rateMilli ?? null, input.now + nextAttemptDelayMs, input.now, input.now,
         userId, isRevyl, userId, input.now,
         freshThreshold, freshThreshold, freshThreshold, freshThreshold, freshThreshold, freshThreshold, freshThreshold,
         input.now, isRevyl, userId, input.now,
@@ -463,7 +485,11 @@ async function startAlongRoute(
         update cloud_accounts set phone_start_unsure = ?, phone_start_unsure_at = ?
         where user_id = ? and deleted_at is null
           and (? = 0 or not exists (select 1 from cloud_phone_storekit_locks where user_id = ? and locked_until > ?))
-      `).bind(encodedUnsure, input.now, userId, isRevyl, userId, input.now),
+          and not exists (
+            select 1 from cloud_phone_start_reservations
+            where user_id = ? and slot = ? and claim_until is not null and claim_until > ?
+          )
+      `).bind(encodedUnsure, input.now, userId, isRevyl, userId, input.now, userId, input.slot, input.now),
       env.DB.prepare("select * from cloud_phone_start_reservations where user_id = ? and slot = ?").bind(userId, input.slot),
       env.DB.prepare("select 1 as locked from cloud_phone_storekit_locks where user_id = ? and locked_until > ?").bind(userId, input.now),
     ]);
@@ -483,10 +509,29 @@ async function startAlongRoute(
     if (!persisted || persisted.deleted_tombstone === 1) {
       return fail("not_found", "This DAEX account no longer exists.", 404);
     }
+    const effectiveProvider: CloudPhoneProvider = isCloudPhoneProvider(persisted.provider) ? persisted.provider : provider;
     const authIdempotencyKey = persisted.idempotency_key;
     const authDevice: CloudPhoneDevice = persisted.device && (["iphone", "iphone-pro-max", "iphone-duo", "ipad"] as readonly string[]).includes(persisted.device)
       ? persisted.device as CloudPhoneDevice
       : "iphone";
+    // If an unresolved reservation already recorded a provider_phone_id, resolve THAT exact session first
+    // before discovery or starting anything new so completed sessions are never discarded unbilled (#6).
+    if (persisted.provider_phone_id) {
+      const readRecorded = await PHONE_PROVIDERS[effectiveProvider].read(env, userId, persisted.provider_phone_id, {
+        provider: effectiveProvider,
+        ref: null,
+        device: authDevice,
+      }).catch(() => null);
+      if (readRecorded) {
+        return {
+          started: { session: readRecorded.session, reused: true },
+          provider: effectiveProvider,
+          reason: index === 0 ? route.reason : "failover",
+          reservation: persisted,
+        };
+      }
+      return fail("phone_unavailable", "Your previous DAEX Cloud iPhone start is still settling. Try again in a moment.", 502);
+    }
     // Prohibit mutating the device on an active in-flight reservation retry (#5).
     if (input.device && input.device !== authDevice) {
       return fail("phone_running", `A DAEX Cloud ${authDevice} start is already in progress on this slot. Try again once it settles or stop it first.`, 409);
@@ -496,7 +541,7 @@ async function startAlongRoute(
       : input.minutes;
     const reusedExisting = Boolean(existing || hadPriorUnsure || authIdempotencyKey !== proposedKey);
 
-    const started = await PHONE_PROVIDERS[provider].start(env, {
+    const started = await PHONE_PROVIDERS[effectiveProvider].start(env, {
       ...input,
       device: authDevice,
       minutes: authMinutes,
@@ -504,7 +549,7 @@ async function startAlongRoute(
       reservationDevice: reusedExisting ? authDevice : null,
       recovering: reusedExisting,
     }).catch((error: unknown) => {
-      reportCloudFailure("cloud.phone_start_threw", { userId, provider, message: error instanceof Error ? error.message : "unknown" }, "cloud-phone");
+      reportCloudFailure("cloud.phone_start_threw", { userId, provider: effectiveProvider, message: error instanceof Error ? error.message : "unknown" }, "cloud-phone");
       return fail("phone_unavailable", "The DAEX Cloud iPhone isn't answering right now. Try again in a moment.", 502);
     });
     if (!(started instanceof Response)) {
@@ -514,7 +559,7 @@ async function startAlongRoute(
         "update cloud_phone_start_reservations set provider_phone_id = coalesce(provider_phone_id, ?) where user_id = ? and slot = ? and idempotency_key = ?",
       ).bind(started.session.id, userId, input.slot, authIdempotencyKey).run().catch(() => undefined);
       // Leave the reservation + unsure marker in place until `phones.ts` atomically commits `cloud_phones` + deadline + clear.
-      return { started, provider, reason: index === 0 ? route.reason : "failover", reservation: { ...persisted, provider_phone_id: persisted.provider_phone_id ?? started.session.id } };
+      return { started, provider: effectiveProvider, reason: index === 0 ? route.reason : "failover", reservation: { ...persisted, provider_phone_id: persisted.provider_phone_id ?? started.session.id } };
     }
     refused = started;
     if (!definitelyRefused(started)) {

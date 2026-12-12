@@ -120,12 +120,17 @@ function classifyNomacJobBody(
   rawText: string,
   isJobStatus = false,
 ): { terminalState: string | null; failed: boolean } {
-  const result = body?.result as { isError?: unknown; status?: unknown } | undefined;
-  const bodyState = typeof body?.state === "string" ? body.state.toLowerCase() : "";
-  const resultStatus = typeof result?.status === "string" ? result.status.toLowerCase() : "";
+  const result = body?.result as { isError?: unknown; status?: unknown; state?: unknown } | undefined;
   const jobRecord = body?.job && typeof body.job === "object" ? body.job as Record<string, unknown> : undefined;
-  const jobState = typeof jobRecord?.state === "string" ? jobRecord.state.toLowerCase() : "";
-  const states = [bodyState, resultStatus, jobState];
+  // Normalize both `status` and `state` at every supported level (`body`, `result`, `job`) (#28).
+  const states = [
+    body?.state,
+    body?.status,
+    result?.state,
+    result?.status,
+    jobRecord?.state,
+    jobRecord?.status,
+  ].filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim().toLowerCase());
   const terminalState = states.find((s) => TERMINAL_JOB_STATES.has(s)) ?? null;
   const structuredFailed = states.some((s) => FAILED_JOB_STATES.has(s));
   let textFailed = false;
@@ -514,9 +519,12 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       const commandAccepted = answer.status === 200;
       if (commandAccepted) ctx.touched(phone);
       answer = await calledThrough(phone, answer, doing, by);
-      // Once the initial POST /tools/<name> was accepted (200), a missing /calls/<id> record or 409/401
-      // must NOT trigger automatic replay via CloudPhoneGoneError unless NoMac explicitly reports the phone stopping (#27).
-      if (isPhoneStoppingAnswer(answer) || (!commandAccepted && isGone(answer))) throw new CloudPhoneGoneError();
+      // Once the initial POST /tools/<name> was accepted (200), ANY subsequent phone-loss or stopping response
+      // (including `/calls/<id>` returning `phone_stopping`) must NOT trigger replay via CloudPhoneGoneError (#27).
+      if (commandAccepted && (isPhoneStoppingAnswer(answer) || isGone(answer))) {
+        throw new CloudPhoneError(`${doing} was interrupted because the cloud iPhone stopped while the command was running.`, "phone_ended");
+      }
+      if (!commandAccepted && isGone(answer)) throw new CloudPhoneGoneError();
       if (answer.status !== 200 || !answer.body?.result) throw failureOf(answer, doing);
       let result = answerOf(answer.body);
       const initialClassified = classifyNomacJobBody(answer.body, result.text);

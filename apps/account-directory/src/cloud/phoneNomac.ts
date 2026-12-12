@@ -261,7 +261,7 @@ export const NOMAC_PHONE: PhoneProviderServer = {
     }, idempotencyKey).catch((): NomacAnswer => ({ status: 504, body: null }));
     if (answer.status >= 200 && answer.status < 300) {
       // Require an explicit positive acknowledgment or validated matching live session; reject empty/false/mismatched 2xx bodies (#7).
-      if (!answer.body || answer.body.error != null || answer.body.ok === false || answer.body.success === false) {
+      if (!answer.body || answer.body.error != null || answer.body.ok === false || answer.body.success === false || answer.body.extended === false) {
         return { ok: false, status: 502, code: "invalid_response" };
       }
       const parsedSession = sessionOf(answer.body.session);

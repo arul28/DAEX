@@ -233,6 +233,7 @@ export async function findUntrackedRevylSession(
   const otherReservedDevices = new Set(otherReservations.map((r) => r.device).filter((d): d is string => Boolean(d)));
   const hasWildcardOtherReservation = otherReservations.some((r) => !r.device);
 
+  const matchedCandidates: RevylPhoneSession[] = [];
   let mismatchedCandidate: RevylPhoneSession | null = null;
   for (const candidate of iosSessions) {
     const candidateId = candidate.id as string;
@@ -272,13 +273,19 @@ export async function findUntrackedRevylSession(
       ...(actualDevice ? { device: actualDevice } : {}),
     };
     if (options.expectedDevice && actualDevice) {
-      if (actualDevice === options.expectedDevice) return { kind: "found", session: labeledSession };
+      if (actualDevice === options.expectedDevice) {
+        matchedCandidates.push(labeledSession);
+        continue;
+      }
       // Never adopt a mismatched-device orphan onto the requested slot (#14); surface mismatch cleanly.
       mismatchedCandidate ??= labeledSession;
       continue;
     }
-    return { kind: "found", session: labeledSession };
+    matchedCandidates.push(labeledSession);
   }
+  // Require exactly ONE unambiguous matching orphan; multiple matches fail closed (#5).
+  if (matchedCandidates.length > 1) return { kind: "error", status: 502 };
+  if (matchedCandidates.length === 1) return { kind: "found", session: matchedCandidates[0]! };
   return mismatchedCandidate ? { kind: "mismatched", session: mismatchedCandidate } : { kind: "none" };
 }
 
@@ -345,7 +352,17 @@ async function startRevylPhone(
       "update cloud_phone_start_reservations set provider_phone_id = ? where user_id = ? and slot = ? and idempotency_key = ?",
     ).bind(sessionId, userId, slot, options.idempotencyKey).run().catch(() => undefined);
   }
-  const read = await readRevylPhone(env, userId, sessionId, named, workspace);
+  const readDetailed = await readRevylPhoneDetailed(env, userId, sessionId, null, workspace);
+  // Preserve provider-reported model on fresh start (or fail closed if an unrecognized model string is returned) (#14).
+  if (readDetailed.kind === "ok" && readDetailed.hasRawDeviceField && !readDetailed.rawDevice) {
+    return fail("phone_unavailable", "The DAEX Cloud iPhone returned an unrecognized device model. Try again in a moment.", 502);
+  }
+  const read = readDetailed.kind === "ok"
+    ? { ...readDetailed.session, device: readDetailed.rawDevice ?? named }
+    : null;
+  if (read && read.device && read.device !== named) {
+    return fail("phone_running", `Your DAEX Cloud iPhone started as ${read.device} instead of ${named}. Stop it first (daex apple stop) and retry.`, 409);
+  }
   return {
     session: read ?? {
       id: sessionId,
@@ -701,7 +718,7 @@ function classifyRevylInstallPayload(body: Record<string, unknown> | null): "suc
   }
   const states: string[] = [];
   for (const obj of containers) {
-    if (obj.success === false || obj.ok === false || obj.installed === false) return "failed";
+    if (obj.success === false || obj.ok === false || obj.installed === false || obj.error === true) return "failed";
     if ((typeof obj.error === "string" && obj.error.trim().length > 0) || (obj.error != null && typeof obj.error === "object")) {
       return "failed";
     }
@@ -763,8 +780,8 @@ async function routeRevylStoreKit(
       const [otherLive, otherReserved] = await env.DB.batch([
         env.DB.prepare("select count(*) as cnt from cloud_phones where user_id = ? and provider = 'revyl' and state = 'live' and phone_id != ?")
           .bind(workspace.user_id, phoneId),
-        env.DB.prepare("select count(*) as cnt from cloud_phone_start_reservations where user_id = ? and provider = 'revyl' and deleted_tombstone = 0 and slot != ? and updated_at > ?")
-          .bind(workspace.user_id, ownSlot, now - 15 * 60_000),
+        env.DB.prepare("select count(*) as cnt from cloud_phone_start_reservations where user_id = ? and provider = 'revyl' and deleted_tombstone = 0 and slot != ?")
+          .bind(workspace.user_id, ownSlot),
       ]);
       const liveCnt = Number((otherLive?.results?.[0] as { cnt?: number } | undefined)?.cnt ?? 0);
       const reservedCnt = Number((otherReserved?.results?.[0] as { cnt?: number } | undefined)?.cnt ?? 0);

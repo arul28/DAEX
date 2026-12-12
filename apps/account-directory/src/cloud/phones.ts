@@ -170,6 +170,8 @@ export type PhoneRow = {
   extend_claim?: number | null;
   /** Monotonic version incremented on committed extensions (migration 0119). */
   extend_version?: number;
+  /** Explicit incremental deadline requested via `/cloud/phone/extend` so later allowance checks never widen past it (#8). */
+  requested_stop_at?: number | null;
 };
 
 /**
@@ -236,7 +238,11 @@ const PHONE_MERGE_SQL = `
   end_reason = coalesce(cloud_phones.end_reason, excluded.end_reason),
   free = max(cloud_phones.free, excluded.free),
   provider_ref = coalesce(cloud_phones.provider_ref, excluded.provider_ref),
-  stop_at = coalesce(cloud_phones.stop_at, excluded.stop_at),
+  stop_at = case
+    when cloud_phones.stop_at is null then excluded.stop_at
+    when excluded.stop_at is null then cloud_phones.stop_at
+    else min(cloud_phones.stop_at, excluded.stop_at)
+  end,
   max_end_at = coalesce(cloud_phones.max_end_at, excluded.max_end_at),
   provider_seen_at = max(coalesce(cloud_phones.provider_seen_at, 0), excluded.provider_seen_at),
   updated_at = max(cloud_phones.updated_at, excluded.updated_at)`;
@@ -982,8 +988,13 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
       continue;
     }
     const freshLiveIds = new Set(freshLiveRows.map((row) => row.phone_id));
-    const remainingUnreadable = liveUnreadable.filter((row) => freshLiveIds.has(row.phone_id));
-    const remainingAlive = alive.filter((entry) => freshLiveIds.has(entry.row.phone_id));
+    const freshById = new Map(freshLiveRows.map((row) => [row.phone_id, row]));
+    const remainingUnreadable = liveUnreadable
+      .filter((row) => freshLiveIds.has(row.phone_id))
+      .map((row) => freshById.get(row.phone_id) ?? row);
+    const remainingAlive = alive
+      .filter((entry) => freshLiveIds.has(entry.row.phone_id))
+      .map((entry) => ({ ...entry, row: freshById.get(entry.row.phone_id) ?? entry.row }));
     const billingPool = [...freshLiveRows].sort(compareLivePhones);
 
     const liveRates = billingPool.map((row) => row.rate_milli);
@@ -1006,15 +1017,20 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
     const canWiden = !newLiveAppeared;
 
     let survivingCount = 0;
-    let survivingRateMilli = 0;
+    // Account for still-live phones whose pre-stop failed or wasn't confirmed terminal so they consume their
+    // share of `leftMilli` in final-minute allocation (#9).
+    let survivingRateMilli = freshLiveRows
+      .filter((row) => mandatoryReasons.has(row.phone_id) || excessPhoneIds.has(row.phone_id))
+      .reduce((sum, row) => sum + (row.rate_milli ?? PHONE_CREDIT_MILLI_PER_MINUTE), 0);
     let staleWrite = !canWiden;
 
     // Enforce credits / Revyl limit on remaining unreadable rows (excluding ones already failed-to-stop above).
     for (const row of remainingUnreadable) {
       if (mandatoryReasons.has(row.phone_id) || excessPhoneIds.has(row.phone_id)) continue;
       const meta = unreadableFresh.get(row.phone_id);
-      const stopAt = meta?.stopAt ?? null;
-      const maxEndAt = meta?.maxEndAt ?? null;
+      const stopAt = row.stop_at ?? meta?.stopAt ?? null;
+      const maxEndAt = row.max_end_at ?? meta?.maxEndAt ?? null;
+      const requestedCap = row.requested_stop_at ?? Number.POSITIVE_INFINITY;
       const hardMax = phoneHardMaxAt(row.created_at, maxEndAt);
       const revylEnd = whereOfRow(row).provider === "revyl" ? revylPerPhoneEnd : null;
       const entryRate = row.rate_milli ?? PHONE_CREDIT_MILLI_PER_MINUTE;
@@ -1032,7 +1048,7 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
         survivingCount += 1;
         survivingRateMilli += entryRate;
         const shareMinutes = Math.max(1, perPhoneMinutes);
-        const nextStopAt = Math.min(stopAt ?? Number.POSITIVE_INFINITY, now + shareMinutes * 60_000, hardMax, revylEnd ?? Number.POSITIVE_INFINITY);
+        const nextStopAt = Math.min(stopAt ?? Number.POSITIVE_INFINITY, requestedCap, now + shareMinutes * 60_000, hardMax, revylEnd ?? Number.POSITIVE_INFINITY);
         if (canWiden && Number.isFinite(nextStopAt) && (stopAt == null || nextStopAt < stopAt)) {
           const updated = await env.DB.prepare(`
             update cloud_phones set stop_at = ?
@@ -1047,6 +1063,7 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
     for (const entry of remainingAlive) {
       if (mandatoryReasons.has(entry.row.phone_id) || excessPhoneIds.has(entry.row.phone_id)) continue;
       const hardMax = phoneHardMaxAt(entry.row.created_at, entry.row.max_end_at);
+      const requestedCap = entry.row.requested_stop_at ?? Number.POSITIVE_INFINITY;
       const revylEnd = entry.where.provider === "revyl" ? revylPerPhoneEnd : null;
       const entryRate = entry.row.rate_milli ?? PHONE_CREDIT_MILLI_PER_MINUTE;
       const creditsOut = !extraOn && (leftMilli < entryRate || (perPhoneMinutes <= 0 && survivingRateMilli + entryRate > leftMilli));
@@ -1064,7 +1081,7 @@ export async function enforcePhoneAllowance(env: CloudEnv, userId: string, now: 
       survivingCount += 1;
       survivingRateMilli += entryRate;
       const shareMinutes = Math.max(1, perPhoneMinutes);
-      const nextStopAt = Math.min(now + shareMinutes * 60_000, hardMax, revylEnd ?? Number.POSITIVE_INFINITY);
+      const nextStopAt = Math.min(now + shareMinutes * 60_000, hardMax, requestedCap, revylEnd ?? Number.POSITIVE_INFINITY);
       if (canWiden) {
         const updated = await env.DB.prepare(`
           update cloud_phones set stop_at = ?, updated_at = ?
@@ -1574,6 +1591,7 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
       env.DB.prepare(`
         update cloud_phones
         set max_end_at = ?,
+            requested_stop_at = ?,
             stop_at = case
               when exists (select 1 from cloud_accounts where user_id = ? and coalesce(phone_allowance_gen, 0) = ?)
                 then ?
@@ -1588,7 +1606,7 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
             updated_at = ?
         where phone_id = ? and user_id = ? and state = 'live' and stopping_at is null
           and extend_claim = ? and coalesce(extend_version, 0) = ?
-      `).bind(nextMaxEndAt, userId, snapshotGen, nextStopAt, nextStopAt, nextStopAt, now, live.session.id, userId, now, phoneRow.extend_version),
+      `).bind(nextMaxEndAt, nextStopAt, userId, snapshotGen, nextStopAt, nextStopAt, nextStopAt, now, live.session.id, userId, now, phoneRow.extend_version),
       env.DB.prepare("update cloud_accounts set phone_allowance_gen = phone_allowance_gen + 1 where user_id = ?").bind(userId),
     ]);
     if ((commitRes?.meta?.changes ?? 0) !== 1) {
@@ -1948,13 +1966,31 @@ async function startPhone(
           .bind(userId).first();
         if (stillLiveAccount) {
           // Account is still live, so the commit failed because `max_phones` was lowered concurrently during dispatch (#12):
-          // stop the overflow session (using `stopPhone` if webhook already persisted it so billing settles cleanly).
+          // stop the overflow session AND persist/settle its ended billing row BEFORE clearing recovery state so
+          // provisioning/runtime charges are never lost!
           const existingRow = await env.DB.prepare("select 1 from cloud_phones where phone_id = ? and user_id = ?").bind(orphan.id, userId).first();
-          const stopOk = existingRow
-            ? await stopPhone(env, userId, orphan.id, now, "phone_limit_reached")
-            : (await PHONE_PROVIDERS[gone].stop(env, userId, orphan.id, { provider: gone, ref: orphan.ref ?? null, device: orphan.device ?? null })
-                .catch((): { ok: false } => ({ ok: false }))).ok;
-          if (stopOk) {
+          let settledOverflow = false;
+          if (existingRow) {
+            settledOverflow = await stopPhone(env, userId, orphan.id, now, "phone_limit_reached");
+          } else {
+            const stoppedRes = await PHONE_PROVIDERS[gone].stop(env, userId, orphan.id, { provider: gone, ref: orphan.ref ?? null, device: orphan.device ?? null })
+              .catch((): { ok: false } => ({ ok: false }));
+            if (stoppedRes.ok) {
+              const endedSession: PhoneSession = "after" in stoppedRes && stoppedRes.after
+                ? stoppedRes.after.session
+                : { ...orphan, state: "stopped", ended: { reason: "stopped", at: new Date(now).toISOString() } };
+              settledOverflow = await savePhone(env, userId, endedSession, now, {
+                free: accountRules(context.account) === "free",
+                onlyLiveAccount: true,
+                enforceMaxPhones: false,
+                rateMilli,
+                slot,
+                initialStopAt: now,
+                initialMaxEndAt,
+              });
+            }
+          }
+          if (settledOverflow) {
             await env.DB.batch([
               env.DB.prepare("delete from cloud_phone_start_reservations where user_id = ? and slot = ? and idempotency_key = ?")
                 .bind(userId, slot, res.idempotency_key),
@@ -1962,7 +1998,7 @@ async function startPhone(
                 .bind(userId, clearNomac, clearRevyl),
             ]);
           }
-          logCloud("cloud.phone_start_refused", { userId, code: "phone_limit_reached", raceStopped: stopOk, slot });
+          logCloud("cloud.phone_start_refused", { userId, code: "phone_limit_reached", raceStopped: settledOverflow, slot });
           return fail("phone_limit_reached", "Your account's concurrent cloud iPhone limit was reduced while starting. Stop another cloud iPhone first (daex apple stop).", 409);
         }
         // Account was deleted while the provider started it: stop phone, disconnect Revyl, and retain durable NoMac cleanup (#1).
@@ -2424,13 +2460,19 @@ async function reconcileStartReservations(env: CloudEnv, now: number): Promise<v
         // from `/execution/device-sessions/active` are STILL recovered and billed (#6).
         let recoveredRevyl: PhoneSession | null = null;
         if (res.provider_phone_id) {
-          const direct = await readRevylPhoneDetailed(env, res.user_id, res.provider_phone_id, expectedDevice);
+          const direct = await readRevylPhoneDetailed(env, res.user_id, res.provider_phone_id, null);
           if (direct.kind === "error") {
             await bumpBackoff(res, claimToken);
             continue;
           }
           if (direct.kind === "ok") {
-            recoveredRevyl = direct.session;
+            // Validate provider-reported device model on direct-ID recovery too (#14).
+            if (direct.hasRawDeviceField && !direct.rawDevice) {
+              await bumpBackoff(res, claimToken);
+              continue;
+            }
+            const actualDevice = direct.rawDevice ?? expectedDevice;
+            recoveredRevyl = { ...direct.session, ...(actualDevice ? { device: actualDevice } : {}) };
           }
         }
         if (!recoveredRevyl) {
@@ -2446,6 +2488,15 @@ async function reconcileStartReservations(env: CloudEnv, now: number): Promise<v
         if (recoveredRevyl) {
           const orphan = recoveredRevyl;
           const isOrphanLive = LIVE_STATES.has(orphan.state);
+          // Do not adopt a live Revyl orphan onto a slot while an account StoreKit mutation lock is held (#25).
+          if (isOrphanLive && !isDeleted) {
+            const skLocked = await env.DB.prepare("select 1 from cloud_phone_storekit_locks where user_id = ? and locked_until > ?")
+              .bind(res.user_id, now).first();
+            if (skLocked) {
+              await bumpBackoff(res, claimToken);
+              continue;
+            }
+          }
           if (isDeleted) {
             const stopped = isOrphanLive
               ? await PHONE_PROVIDERS.revyl.stop(env, res.user_id, orphan.id, { provider: "revyl", ref: orphan.ref ?? null, device: orphan.device ?? null })

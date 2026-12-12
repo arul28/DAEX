@@ -284,10 +284,14 @@ export async function runLinkCommandAsync(
       ? await Promise.resolve(options.resolveOwnership(target))
       : await Promise.resolve(options.resolveOwnership(target)).catch(() => null);
     if (ownership) {
-      // In strict mode (--machine), always overwrite any existing embedded ownership (even with --no-envelope)
-      // so selecting machine B can never emit machine A's stale ownership from an input URL (#32).
-      if (!plan.noEnvelope || (options.strictResolution && target.ownership)) {
-        target = { ...target, ownership };
+      // In strict mode (--machine), always overwrite any existing embedded ownership AND clear stale
+      // top-level `accountProjectId` (even with --no-envelope) so machine B never emits machine A's owner (#32).
+      if (!plan.noEnvelope || (options.strictResolution && (target.ownership || ("accountProjectId" in target && target.accountProjectId)))) {
+        const cleaned = { ...target, ownership } as typeof target & { accountProjectId?: string };
+        if ("accountProjectId" in cleaned) {
+          cleaned.accountProjectId = ownership.accountProjectId;
+        }
+        target = cleaned;
       }
     } else if (options.strictResolution) {
       throw new Error("Could not resolve ownership on the selected machine and project.");

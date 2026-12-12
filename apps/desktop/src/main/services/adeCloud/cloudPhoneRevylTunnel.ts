@@ -118,6 +118,7 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
   private attached = false;
   private attaching = false;
   private attachDispatched = false;
+  private inFlightAttach: Promise<unknown> | null = null;
   private heartbeatInFlight = false;
   private activityInFlight = false;
   private skipWorkerStop = false;
@@ -193,8 +194,17 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
     this.handshake.reject(error);
     this.onStop?.();
     // Clean teardown: detach from session worker and revoke relay without blocking synchronous stop().
+    // When an attach call is still in flight, also serialize a post-settlement `tunnelStop` behind it (#17).
+    const pendingAttach = this.inFlightAttach;
     if (shouldStopWorker) {
-      void this.ops.tunnelStop({ tunnel_id: this.tunnelId }).catch(() => {});
+      const sendStop = () => void this.ops.tunnelStop({ tunnel_id: this.tunnelId }).catch(() => {});
+      if (pendingAttach) {
+        void pendingAttach.then(() => undefined, () => undefined).then(() => {
+          if (!this.skipWorkerStop) sendStop();
+        });
+      } else {
+        sendStop();
+      }
     }
     if (relayId) {
       void this.ops.revokeRelay(relayId).catch(() => {});
@@ -241,13 +251,16 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
       this.attaching = true;
       this.attachDispatched = true;
       let attachSettledWithAbort = false;
+      const attachPromise = this.ops.tunnelStart(this.startRequest(), this.abort.signal);
+      this.inFlightAttach = attachPromise;
       try {
-        await this.ops.tunnelStart(this.startRequest(), this.abort.signal);
+        await attachPromise;
       } catch (attachErr) {
         if (this.abort.signal.aborted) attachSettledWithAbort = true;
         throw attachErr;
       } finally {
         this.attaching = false;
+        if (this.inFlightAttach === attachPromise) this.inFlightAttach = null;
         // Compensate ANY uncertain dispatched attach (whether it resolved late OR rejected/aborted after dispatch) (#17).
         if ((this.abort.signal.aborted || attachSettledWithAbort) && !this.skipWorkerStop) {
           void this.ops.tunnelStop({ tunnel_id: this.tunnelId }).catch(() => {});
@@ -441,8 +454,10 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
       // The worker confirmed detachment: re-attach cleanly without tearing down the relay (serialized by activityInFlight).
       this.attaching = true;
       this.attachDispatched = true;
+      const reattachPromise = this.ops.tunnelStart(this.startRequest(), this.abort.signal);
+      this.inFlightAttach = reattachPromise;
       try {
-        await this.ops.tunnelStart(this.startRequest(), this.abort.signal);
+        await reattachPromise;
         this.reattachFailures = 0;
       } catch {
         if (this.abort.signal.aborted) return;
@@ -453,6 +468,7 @@ export class CloudPhoneRevylTunnel implements CloudPhoneTunnel {
         return;
       } finally {
         this.attaching = false;
+        if (this.inFlightAttach === reattachPromise) this.inFlightAttach = null;
         if (this.abort.signal.aborted && !this.skipWorkerStop) {
           void this.ops.tunnelStop({ tunnel_id: this.tunnelId }).catch(() => {});
         }
