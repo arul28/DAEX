@@ -818,6 +818,13 @@ export function resolveMobilePlan(input: {
     });
   }
 
+  const native = facts.app.stack === "swiftui-xcode";
+  const xcodeGen = native && facts.app.xcodeSource === "xcodegen";
+  if (native && facts.app.xcodeSource === "package" && intent !== "test") {
+    const message = "Select an Xcode app project or XcodeGen spec for this Swift package.";
+    return finalize({ mode: "block", why: message, options: [], rememberSlot: null, supportsSpendConsent: false,
+      block: { code: "missing_xcode_project", message, nextSteps: [] } });
+  }
   const onlineFreePeers = facts.fleet.peers.filter((p) => p.online && !p.isCloudMac && (!p.xcodeVersion || p.xcodeMeetsProject));
   const wakeableCloudMacs = facts.fleet.peers.filter((p) => p.isCloudMac && (p.online || p.wakeable));
   const localReady = isLocalMacReady(facts.host.readiness);
@@ -1158,9 +1165,10 @@ export function resolveMobilePlan(input: {
       }
     }
 
-    const needsProject = app.stack === "swiftui-xcode" && app.xcodeSource !== undefined && app.xcodeSource !== "project";
-    if (phone && needsProject) notices.push("Generate or select an Xcode project before installing directly on an iPhone.");
-    if (phone && iosApp && !needsProject) {
+    // Direct installation requires a generated container. The AppDrop
+    // builders on both Mac and cloud can generate it from project.yml.
+    if (phone && xcodeGen) notices.push("Generate the Xcode project before installing directly on an iPhone.");
+    if (phone && iosApp && !xcodeGen) {
       if (facts.physicalIphone.hint && facts.host.platform === "darwin") notices.push(facts.physicalIphone.hint);
       if (!canArchive && facts.host.platform === "darwin" && facts.host.detail) notices.push(facts.host.detail);
       const ready = canArchive ? facts.physicalIphone.devices.filter(isPhoneReady) : [];
@@ -1185,7 +1193,7 @@ export function resolveMobilePlan(input: {
     const cloudUnsigned = input.eligibility?.capabilities.unsignedIpa.eligible ?? facts.cloudIphone.available;
     // A share preview runs here. A peer-only upload could not verify its
     // builder or saved link before publishing, so never advertise one.
-    if (iosApp && !needsProject && (canArchive || cloudUnsigned)) {
+    if (iosApp && (canArchive || cloudUnsigned)) {
       const upload = ["daex", "apple", "share", ...localFlags, ...(canArchive ? [] : ["--cloud"])];
       const warnings = (Object.keys(app.capabilities) as Array<keyof typeof app.capabilities>)
         .filter((key) => app.capabilities[key]).map((key) => ENTITLEMENT_WARNING_TEMPLATES[key].detail);
@@ -1272,11 +1280,6 @@ export function resolveMobilePlan(input: {
   }
 
   // 5. SHIP intent (App Store / TestFlight release)
-  if (facts.app.stack === "swiftui-xcode" && (facts.app.xcodeSource === "xcodegen" || facts.app.xcodeSource === "package")) {
-    const message = "Generate or select an Xcode project before signing a release.";
-    return finalize({ mode: "block", why: message, options: [], rememberSlot: null, supportsSpendConsent: false,
-      block: { code: "missing_xcode_project", message, nextSteps: [] } });
-  }
   if (facts.asc.offHere) {
     return finalize({
       mode: "block",
@@ -1345,9 +1348,11 @@ export function resolveMobilePlan(input: {
   const caveats = [...capsCaveats, "Confirm the app, signing team and TestFlight upload before running release."];
   if (facts.app.existingTooling.easJson) caveats.push("Found eas.json. This release uses App Store Connect directly.");
   if (facts.app.existingTooling.matchfile) caveats.push("Found a Fastlane Matchfile in this repository.");
+  // The cloud release runner shares the XcodeGen step with the unsigned
+  // builder. A Mac release still needs an existing project or workspace.
   const destinations = [
-    ...(canArchive ? [{ id: "release-local-mac", name: facts.host.machineName || "This Mac", machine: null }] : []),
-    ...onlineFreePeers.map((peer) => ({ id: `release-peer-mac:${peer.machineKey}`, name: peer.name, machine: peer.machineKey })),
+    ...(canArchive && !xcodeGen ? [{ id: "release-local-mac", name: facts.host.machineName || "This Mac", machine: null }] : []),
+    ...(xcodeGen ? [] : onlineFreePeers).map((peer) => ({ id: `release-peer-mac:${peer.machineKey}`, name: peer.name, machine: peer.machineKey })),
     ...(cloudBuilder ? [{ id: "release-cloud", name: `${BRAND.CLOUD_NAME} release builder`, machine: "cloud" }] : []),
   ];
   const cloudNote = "Cloud release uploads the checkout and signs only with the default App Store Connect team in the account vault.";
@@ -1381,6 +1386,11 @@ export function resolveMobilePlan(input: {
     }
   }
   if (!shipOptions.length) {
+    if (xcodeGen && !cloudBuilder) {
+      const message = "Generate the Xcode project before signing a release on a Mac.";
+      return finalize({ mode: "block", why: message, options: [], rememberSlot: null, supportsSpendConsent: false,
+        block: { code: "missing_xcode_project", message, nextSteps: [] } });
+    }
     const paidRequired = facts.cloudIphone.kindB === "plan-refused";
     const message = cloudBuilder ? cloudNote : paidRequired
       ? "Shipping without a Mac requires a paid DAEX Cloud plan." : "No verified release host is available.";

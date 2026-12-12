@@ -231,6 +231,13 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect((await test()).options[0]?.steps[0]?.argv).toContain("test");
     const phone = await resolver.plan({ intent: "my-iphone", path: "app" });
     expect(phone.options.some((option) => option.id.startsWith("physical-iphone:"))).toBe(false);
+    const share = await resolver.plan({ intent: "share", path: "app" });
+    for (const plan of [phone, share]) {
+      expect(plan.options.find((option) => option.id === "appdrop")?.steps[0]?.argv).toContain("--dry-run");
+      expect(plan.fallbackOptionId).not.toBe("appdrop");
+    }
+    const facts = { ...baseFacts(), app: phone.facts.app };
+    expect(resolveMobilePlan({ intent: "ship", facts }).options.map((option) => option.id)).toEqual(["release-cloud"]);
   });
 
   it("refreshes physical readiness only for phone installs, never caches an app or reroutes a one-time choice", async () => {
