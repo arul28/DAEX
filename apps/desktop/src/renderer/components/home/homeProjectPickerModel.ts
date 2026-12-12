@@ -160,10 +160,16 @@ export function buildHomeProjectPickerGroups(args: {
   };
 }
 
+function itemRecencyMs(item: HomePickerProjectItem): number {
+  const raw = item.row.group.lastOpenedAt || item.row.rp.lastOpenedAt || "";
+  const parsed = raw ? Date.parse(raw) : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+}
+
 /**
  * Default project selection on Home:
  * - Pre-selects `preferredRootPath` (e.g. top imported project from first-run) when present.
- * - Else pre-selects the most recent project when the user has >= 1 project.
+ * - Else pre-selects the most recently opened project across all groups (machines + Cloud).
  * - Else returns `null` (NEVER defaults to `No project` / `/bots`).
  */
 export function defaultHomePickerSelection(args: {
@@ -178,7 +184,17 @@ export function defaultHomePickerSelection(args: {
     );
     if (matched) return matched;
   }
-  return allProjectItems[0] ?? null;
+  let best = allProjectItems[0]!;
+  let bestTime = itemRecencyMs(best);
+  for (let i = 1; i < allProjectItems.length; i += 1) {
+    const candidate = allProjectItems[i]!;
+    const candidateTime = itemRecencyMs(candidate);
+    if (candidateTime > bestTime) {
+      best = candidate;
+      bestTime = candidateTime;
+    }
+  }
+  return best;
 }
 
 export function homePickerPlaceholder(args: { webMode: boolean; hasOwnComputer: boolean }): string {

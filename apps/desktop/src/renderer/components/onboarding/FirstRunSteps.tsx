@@ -1,12 +1,29 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { accountCreatedAtFromUserId } from "../../../shared/announcementsSeen";
+import { fetchAccountStatus } from "../../lib/account";
 import { markPrivacyPolicyNoticeSeen } from "../../lib/privacyPolicyNotice";
 import { isWebClientMode } from "../../lib/webClientMode";
-import { markOnboardingStarted, skipOnboarding } from "../../onboarding/onboardingProgress";
+import { markOnboardingStarted, readOnboardingProgress, skipOnboarding } from "../../onboarding/onboardingProgress";
+import { onboardingReconciledFor, reconcileOnboardingProgress } from "../../onboarding/onboardingSync";
 import type { FirstRunResult } from "./FirstRunFlow";
 
 // The step screens load when setup runs, not with every launch.
 const FirstRunWelcome = lazy(() => import("./FirstRunFlow").then((module) => ({ default: module.FirstRunWelcome })));
 const FirstRunProjects = lazy(() => import("./FirstRunFlow").then((module) => ({ default: module.FirstRunProjects })));
+
+/** Accounts made from this day on start onboarding in DAEX Web; older ones already know it. */
+const WEB_WELCOME_SINCE = Date.UTC(2026, 10, 18);
+
+/** Whether DAEX Web should quietly start onboarding for a brand-new account. */
+async function webOnboardingDue(): Promise<boolean> {
+  await reconcileOnboardingProgress();
+  const status = await fetchAccountStatus().catch(() => null);
+  const userId = status?.signedIn ? status.userId?.trim() || null : null;
+  if (!onboardingReconciledFor(userId)) return false;
+  const createdAt = accountCreatedAtFromUserId(userId);
+  if (createdAt == null || createdAt < WEB_WELCOME_SINCE) return false;
+  return !readOnboardingProgress().startedAt;
+}
 
 /**
  * The first-run step machine both hosts run:
@@ -58,13 +75,25 @@ export function useFirstRunSteps({
   useEffect(() => {
     if (!enabled) return undefined;
     let cancelled = false;
-    // Web lands straight on Focus Home (no blocking first-run card);
-    // Desktop checks whether this computer has completed or dismissed setup.
-    const due = isWebClientMode()
-      ? Promise.resolve(false)
-      : Promise.resolve()
-        .then(() => window.ade.app.getWelcomeVideoState())
-        .then((state) => !state.completedAt && !state.dismissedAt);
+    // Web lands straight on Focus Home (no blocking first-run card), while
+    // quietly starting onboarding for brand-new accounts so guided help and
+    // contextual hints still appear once they open their first project.
+    if (isWebClientMode()) {
+      setPhase((current) => (current === "checking" ? "done" : current));
+      void webOnboardingDue()
+        .then((fresh) => {
+          if (cancelled || !fresh) return;
+          markPrivacyPolicyNoticeSeen();
+          markOnboardingStarted();
+        })
+        .catch(() => undefined);
+      return () => {
+        cancelled = true;
+      };
+    }
+    const due = Promise.resolve()
+      .then(() => window.ade.app.getWelcomeVideoState())
+      .then((state) => !state.completedAt && !state.dismissedAt);
     void due
       .then((fresh) => {
         if (cancelled) return;
