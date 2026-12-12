@@ -9393,6 +9393,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       configuration?: string | null;
       teamId?: string | null;
       installOnly?: boolean;
+      rememberDevice?: boolean;
       laneId?: string | null;
       agentCaller?: boolean;
     }) => {
@@ -9415,6 +9416,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         configuration: runArgs?.configuration ?? null,
         teamId: runArgs?.teamId ?? null,
         installOnly: runArgs?.installOnly ?? false,
+        rememberDevice: runArgs?.rememberDevice,
       });
     },
 

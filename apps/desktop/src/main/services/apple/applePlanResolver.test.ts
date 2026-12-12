@@ -245,7 +245,7 @@ describe("applePlanResolver topologies & safety contracts", () => {
     const phone = await resolver.plan({ ...scope, intent: "my-iphone", ask: true });
     expect(phone.chosen?.optionId).toBe("physical-iphone:wifi");
     expect(phone.options.filter((o) => o.id.startsWith("physical-iphone:")).map((o) => o.steps[0]?.argv)).toEqual(
-      ["usb", "wifi"].map((id) => ["daex", "apple", "run", "--on", id, "--lane", "lane", "--path", "app", "--text"]));
+      ["usb", "wifi"].map((id) => ["daex", "apple", "run", "--on", id, "--no-save", "--lane", "lane", "--path", "app", "--text"]));
     expect(setChatIosOverride).not.toHaveBeenCalled();
     expect(prefs.getPreferences({ projectId: "app", laneId: "lane" }).resolved).toEqual({});
     for (const intent of ["my-iphone", "share"] as const) {

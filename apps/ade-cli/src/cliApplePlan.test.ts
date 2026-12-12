@@ -119,7 +119,7 @@ describe("Apple plan execution contracts", () => {
                   const execution = buildCliPlan(target.command, target.options);
                   expect(execution.kind, step.argv.join(" ")).toBe("execute");
                   if (option.id.startsWith("physical-iphone:") && execution.kind === "execute") {
-                    expect(execution.steps[0]?.params).toMatchObject({ arguments: { action: "runOnPhysicalDevice", args: { target: "phone", path: app } } });
+                    expect(execution.steps[0]?.params).toMatchObject({ arguments: { action: "runOnPhysicalDevice", args: { target: "phone", path: app, rememberDevice: false } } });
                   }
                 }
               }

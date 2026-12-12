@@ -317,7 +317,7 @@ export function applePlanActionArgs(parsedPlan: ApplePlanParsedArgs, globalProje
     && !relativeCwd.startsWith(`..${path.sep}`) && !path.isAbsolute(relativeCwd);
   // A shell-relative --path (especially ".") must identify the same
   // folder as --project-root. Explicit --lane paths are lane-relative.
-  const appPath = parsedPlan.path && !parsedPlan.laneId && !projectRoot && (!effectiveLaneId || inWorkspace)
+  const appPath = parsedPlan.path && !parsedPlan.laneId && !projectRoot
     ? resolveCliPathArg(parsedPlan.path) : parsedPlan.path;
   const useCwd = !appPath && !parsedPlan.laneId && (!effectiveLaneId || inWorkspace);
   const chatSessionId = asString(process.env.ADE_CHAT_SESSION_ID) ?? asString(process.env.DAEX_CHAT_SESSION_ID);

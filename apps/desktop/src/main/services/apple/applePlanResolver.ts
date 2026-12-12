@@ -1163,7 +1163,7 @@ export function resolveMobilePlan(input: {
           caveats: capsCaveats, requires: ["Unlocked, trusted iPhone and Xcode signing"],
           steps: [{
             label: `Build, install and run on ${device.name}`,
-            argv: ["daex", "apple", "run", "--on", device.udid, ...localFlags, "--text"],
+            argv: ["daex", "apple", "run", "--on", device.udid, "--no-save", ...localFlags, "--text"],
           }],
           prefWrite: { slot: "physical_iphone_udid", value: device.udid, label: device.name },
         });

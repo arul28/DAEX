@@ -873,6 +873,7 @@ export type RunOnPhysicalDeviceInput = {
   teamId?: string | null;
   /** Install only, do not launch. */
   installOnly?: boolean;
+  rememberDevice?: boolean;
 };
 
 /**
@@ -1009,7 +1010,7 @@ export async function runOnPhysicalDevice(
   }
 
   // Persist preferred physical iPhone only after readiness checks pass.
-  if (selection.shouldSavePreference) {
+  if (selection.shouldSavePreference && input.rememberDevice !== false) {
     await savePreferredPhysicalDevice(
       { udid: device.udid, coreDeviceId: device.coreDeviceId, name: device.name },
       options,

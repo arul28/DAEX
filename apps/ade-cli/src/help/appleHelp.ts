@@ -34,30 +34,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     $ daex apple run --on <UDID> [--machine "<Mac>"] [--team-id <Developer-team-ID>]
   Trust the Mac, unlock the phone and enable Developer Mode. Use --project
   or --workspace and --scheme to select an Xcode container. --install-only
-  skips launch. A saved simulator choice does not change this destination.
-`,
-  share: `${ADE_BANNER}
-  Share an unsigned device IPA with Expo's AppDrop ($0).
-    $ daex apple share --dry-run [--path apps/mobile] [--cloud]
-    $ daex apple share [--path <dir> | --ipa <file>] [--cloud] [--new | --update <link>]
-    $ daex apple share crashes [link-or-id] [--out <dir>]
-    $ daex apple share revoke [link-or-id | --all] [--dry-run]
-  Review signing warnings before publishing. Anyone with the link can install.
-  First use requires Developer Mode, AppDrop's local VPN and a free Apple ID.
-  Refresh every 7 days. Push, purchases, widgets, App Groups and iCloud can
-  fail with free signing. --cloud sends source to the unsigned build runner.
-  A saved link can be updated. --new creates another. Revoke deletes the
-  remote link. --forget removes only the local reference.
-`,
-  release: `${ADE_BANNER}
-  Sign and upload to TestFlight. Confirm the app, team and upload first.
-    $ daex apple release --dry-run [--path apps/mobile]
-    $ daex apple release [--machine "<Mac>"] [--team <ASC-issuer>] [--team-id <Developer-team-ID>]
-    $ daex apple release --machine cloud [--path apps/mobile] [--team-id <Developer-team-ID>]
-  On a Mac, --dry-run checks readiness without building or uploading and
-  --export-only exports a signed IPA without uploading. A peer syncs your
-  checkout. Cloud uploads source and uses only the default account ASC key
-  on a paid plan. Cloud accepts neither --dry-run nor --export-only.
+  skips launch. --no-save leaves the preferred iPhone unchanged. A saved
+  simulator choice does not change this destination.
 `,
   "expo-init": `${ADE_BANNER}
   Create an Expo starter offline.
@@ -1530,8 +1508,12 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   share: `${ADE_BANNER}
   Apple: share (AppDrop)
 
-  Builds the lane's app (or takes an .ipa) and prints a link that installs it
-  on an iPhone. Running it again updates the same link.
+  Expo's AppDrop ($0) takes an unsigned device IPA and returns an install
+  link. Anyone with the link can install. Running it again updates that link.
+  First use requires Developer Mode, AppDrop's local VPN and a free Apple ID.
+  Refresh every 7 days. Review warnings before publishing. Push, purchases,
+  widgets, App Groups and iCloud can fail with free signing. --cloud sends
+  source to the unsigned build runner. --forget removes only the local link.
 
     $ daex apple share --dry-run --text          What it would build and publish; does neither
     $ daex apple share --text                    Build and share the lane's app
@@ -1565,6 +1547,10 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     --install              npm install first when node_modules is missing.
     --clean                Clean build first.
 
+  Confirm app, team and upload first. A peer Mac syncs your checkout. Cloud
+  uploads source and requires the default ASC key on a paid plan. Cloud
+  accepts no --dry-run or --export-only. On a Mac, --team selects an ASC
+  issuer. In cloud, --team is an alias for the Developer team ID.
   --machine cloud takes only --path, --scheme, --configuration, --xcode,
   --bundle-id, --team-id | --team, --build-number, --clean and --testflight.
 `,

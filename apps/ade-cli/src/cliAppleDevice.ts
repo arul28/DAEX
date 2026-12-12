@@ -85,6 +85,7 @@ export function tryBuildApplePhysicalDevicePlan(
         ...(scheme ? { scheme } : {}),
         ...(configuration ? { configuration } : {}),
         ...(teamId ? { teamId } : {}),
+        ...(helpers.readFlag(args, ["--no-save"]) ? { rememberDevice: false } : {}),
         ...(installOnly ? { installOnly: true } : {}),
       },
     };

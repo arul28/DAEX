@@ -98,7 +98,8 @@ when available or add a native test target first.
 - `daex apple devices --physical` reads Xcode’s connected iPhones and setup
   issues. For `daex apple run --on my-iphone`, pair over USB or Wi-Fi, trust
   the Mac, unlock the phone and enable Developer Mode. Keep a plan’s
-  `--on <UDID>` to choose exactly that phone. Use Xcode development signing.
+  `--on <UDID> --no-save` to choose exactly that phone once. Use Xcode
+  development signing.
 - `daex expo preview --phone` publishes a temporary Metro relay. With Relay
   enabled, tap **Open in Expo Go** in DAEX Mobile. Check `daex apple expo-compat`
   first. If the App Store SDK differs, use a dev build, AppDrop or the
