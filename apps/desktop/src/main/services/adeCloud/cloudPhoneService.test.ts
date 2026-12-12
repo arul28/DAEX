@@ -157,12 +157,25 @@ describe("ADE Cloud iPhone: an app registered in parts", () => {
       return new Response(null, { status: 404 });
     }) as unknown as typeof fetch;
     const service = createCloudPhoneService({ provider: async () => client, whyNoProvider: async () => null, fetch: s3 });
+    // The archives it packs go to a private temp folder, so what is left there after is this install's alone.
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-phone-parts-tmp-"));
+    const tempEnv = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
+    let leftovers: string[] = [];
 
     try {
+      process.env.TMPDIR = process.env.TEMP = process.env.TMP = temp;
       await service.installApp({ appPath: app }).catch(() => null);
+      leftovers = fs.readdirSync(temp);
     } finally {
+      for (const [key, value] of Object.entries(tempEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
       fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(temp, { recursive: true, force: true });
     }
+    // The install failed (no phone) after the .zip was packed and sent: no archive outlives it.
+    expect(leftovers).toEqual([]);
 
     const size = Number(actions.find(({ action }) => action === "build.app_upload")?.body.file_size);
     const parts = Math.ceil(size / PART);
@@ -726,6 +739,64 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     await expect(second).rejects.toMatchObject({ code: "job_cancelled" });
     expect(events).toEqual(["app_run", "cancel job-1", "app_run", "cancel job-2"]);
     expect(overlaps).toBe(0);
+  });
+
+  it("unpacks each app archive in its own folder and installs only that archive's bundle", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-nomac-install-test-"));
+    dirs.push(dir);
+    const file = path.join(dir, "app.tar.gz");
+    fs.writeFileSync(file, "packed");
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    const fetched: string[] = [];
+    let installs = 0;
+    let answerApp = (folder: string) => `/work/${folder}/Demo.app`;
+    let installedId = "com.example.demo";
+    const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "PUT") return new Response(null, { status: 200 });
+      const route = String(input).split("/sessions/phone-1")[1] ?? "";
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      if (route === "/sync/upload") return json({ upload_url: "https://upload.example/put" });
+      if (route === "/sync/fetch") {
+        fetched.push(String(body.name));
+        return json({ state: "done", root: `/work/${String(body.name)}`, app: answerApp(String(body.name)) });
+      }
+      if (route === "/tools/app_control") {
+        installs += 1;
+        return json({ result: { content: [{ type: "text", text: `Installed ${installedId}.` }] } });
+      }
+      throw new Error(`unexpected call ${init?.method ?? "GET"} ${route}`);
+    }) as typeof fetch;
+    const driver = createNomacDriver({ fetcher, touched: () => undefined, client: async () => { throw new Error("unused"); } });
+    const phone: CloudPhoneHeld = {
+      phoneId: "phone-1", provider: "nomac", token: "token", apiBase: "https://nomac.example/api/v1/simulator",
+      renewBy: Date.now() + 3_600_000, device: "iphone", minutes: { included: 100, used: 0, left: 100 }, checkedAt: Date.now(), account: "account-1", points: null,
+    };
+    const appOf = (sha256: string) => ({
+      pack: async () => ({ file, size: 6, sha256 }),
+      packZip: async () => { throw new Error("unused"); },
+      digest: async () => null,
+      packedDigest: async () => null,
+      bundleName: "Demo.app",
+      bundleId: "com.example.demo",
+    });
+
+    // Two builds never share a folder, so one's leftovers can't be the other's install.
+    expect((await driver.install(phone, { app: appOf("a".repeat(64)) })).bundleId).toBe("com.example.demo");
+    await driver.install(phone, { app: appOf("b".repeat(64)) });
+    expect(fetched).toEqual([`app-${"a".repeat(32)}`, `app-${"b".repeat(32)}`]);
+    expect(installs).toBe(2);
+
+    // A .app outside this archive's folder, a climb out of it, or another bundle is never installed.
+    for (const answer of [() => "/work/app/Demo.app", (folder: string) => `/work/${folder}/../app/Demo.app`, (folder: string) => `/work/${folder}/Old.app`]) {
+      answerApp = answer;
+      await expect(driver.install(phone, { app: appOf("c".repeat(64)) })).rejects.toMatchObject({ code: "fetch_failed" });
+    }
+    expect(installs).toBe(2);
+
+    // The phone installing another bundle id than the app's own is a failure, not a success.
+    answerApp = (folder) => `/work/${folder}/Demo.app`;
+    installedId = "com.example.stale";
+    await expect(driver.install(phone, { app: appOf("d".repeat(64)) })).rejects.toMatchObject({ code: "fetch_failed" });
   });
 
   it("enforces v0.19.4 job_status terminal-stop discipline and never re-polls a finished job", async () => {

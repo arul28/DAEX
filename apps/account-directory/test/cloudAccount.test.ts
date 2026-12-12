@@ -8575,6 +8575,35 @@ describe("ADE Cloud iPhone", () => {
     expect(stoppedIds).toContain("ses_excess");
   });
 
+  it("starts a Revyl phone with standard diagnostics, so its app data state stays readable", async () => {
+    seedPhoneAccount({ plan: "paid", paid_plan: "pro", stripe_status: "active", included_milli: 200_000 });
+    harness.env.CLOUD_PHONE_ACCESS = "all";
+    harness.env.CLOUD_PHONE_REVYL = "on";
+    harness.env.REVYL_PARTNER_API_KEY = "revyl_partner_test";
+    harness.insert("cloud_phone_beta", { user_id: OWNER, email: "revyl@example.com", added_at: clock, provider: "revyl", max_phones: 2 });
+    harness.insert("cloud_phone_revyl", { user_id: OWNER, external_id: `ade-${OWNER}`, app_id: "app_1", created_at: clock, updated_at: clock });
+    const starts: Array<Record<string, unknown>> = [];
+    const inner = harness.net.fetchStub;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("/partner/connections/") && url.includes("/session-credentials")) {
+        return Response.json({ credential: { secret: "rev_sess_secret", expires_at: new Date(clock + 3_600_000).toISOString() } }, { status: 201 });
+      }
+      if (url.endsWith("/execution/device-sessions/active")) return Response.json({ sessions: [] });
+      if (url.endsWith("/execution/start_device")) {
+        starts.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return Response.json({ session_id: "rev_new", workflow_run_id: "wf_new" }, { status: 200 });
+      }
+      return inner(input, init);
+    });
+
+    await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["revyl"] });
+
+    // Revyl's `fast` mode drops app data capture, which `device_state/*` reads: the start asks for standard.
+    expect(starts).toHaveLength(1);
+    expect(starts[0]).toMatchObject({ platform: "ios", is_simulation: true, run_config: { diagnostics_mode: "standard" } });
+  });
+
   it("fails closed on Revyl active-session discovery error, rejects malformed 202 install_async, guards StoreKit across slots, and disables Expo Release fingerprint reuse", async () => {
     seedPhoneAccount({ plan: "paid", paid_plan: "pro", stripe_status: "active", included_milli: 200_000 });
     harness.env.CLOUD_PHONE_ACCESS = "all";

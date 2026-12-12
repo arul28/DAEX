@@ -293,8 +293,42 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   let closing = false;
   let phoneStops = 0;
   const expoBySlot = new Map<string, ReturnType<typeof createCloudExpoPreview>>();
-  const expoInstalledBySlot = new Map<string, { cacheKey: string; digest: string }>();
+  const expoInstalledBySlot = new Map<string, { cacheKey: string }>();
   let expoLaunchQueue: Promise<unknown> = Promise.resolve();
+
+  /**
+   * A Simulator `.app` on this machine as a driver takes it: packed (`.tar.gz`, `.zip`) and read
+   * (`appDigest`) only when the driver asks, each once. `cleanup` removes every archive it made,
+   * after a success, a failure or a pack still running, and never throws over the call's own error.
+   */
+  function lazyApp(appPath: string, bundleId: string | null): { app: CloudPhoneApp; packed: () => Promise<CloudPhonePacked>; cleanup: () => Promise<void> } {
+    const archive: { packed?: Promise<CloudPhonePacked>; zipped?: Promise<CloudPhonePacked>; digest?: Promise<string | null>; packedDigest?: Promise<string | null> } = {};
+    const readDigest = (): Promise<string | null> => appDigest(appPath).catch((error: unknown) => {
+      deps.logger?.warn?.("cloud_phone.app_digest_failed", { error: error instanceof Error ? error.message : String(error) });
+      return null;
+    });
+    const pack = (): Promise<CloudPhonePacked> => (archive.packed ??= packApp(appPath));
+    const packZip = (): Promise<CloudPhonePacked> => (archive.zipped ??= packAppZip(appPath));
+    const app: CloudPhoneApp = {
+      pack,
+      packZip,
+      digest: () => (archive.digest ??= readDigest()),
+      packedDigest: () => (archive.packedDigest ??= packZip().then(readDigest)),
+      bundleName: path.basename(appPath),
+      bundleId,
+    };
+    const cleanup = async (): Promise<void> => {
+      for (const made of [archive.packed, archive.zipped]) {
+        const packed = made ? await made.catch(() => null) : null;
+        if (!packed) continue;
+        // Windows may still hold an upload's read stream open for a moment: retried, then logged.
+        await fs.promises.rm(packed.file, { force: true, maxRetries: 3, retryDelay: 100 }).catch((error: unknown) => {
+          deps.logger?.warn?.("cloud_phone.app_archive_cleanup_failed", { error: error instanceof Error ? error.message : String(error) });
+        });
+      }
+    };
+    return { app, packed: pack, cleanup };
+  }
 
   const slotOf = (phone: Held): string => phone.slot ?? CLOUD_PHONE_DEFAULT_SLOT;
   const slotOpt = (slot: string): { slot?: string } => (slot === CLOUD_PHONE_DEFAULT_SLOT ? {} : { slot });
@@ -367,21 +401,18 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const driver = driverOf(current);
       const installSkippedSameBuild = expoInstalledBySlot.get(slot)?.cacheKey === cacheKey;
       if (!installSkippedSameBuild) {
-        const packed = await packApp(app.appPath);
+        // Packed only as the driver asks (a `.tar.gz` for a phone that unpacks it, a `.zip` for a registered
+        // build), and every archive made is removed after, whichever way the install ends.
+        const expoGo = lazyApp(app.appPath, EXPO_GO_IOS_BUNDLE_ID);
         try {
           check();
           expoInstalledBySlot.delete(slot);
-          const installed = await driver.install(current, {
-            app: {
-              pack: async () => packed, packZip: () => packAppZip(app.appPath),
-              digest: async () => packed.sha256, packedDigest: async () => packed.sha256,
-            },
-          });
+          const installed = await driver.install(current, { app: expoGo.app });
           if (installed.answer.failed) throw new CloudPhoneError(installed.answer.text, "expo_install_failed");
           check();
-          expoInstalledBySlot.set(slot, { cacheKey, digest: packed.sha256 });
+          expoInstalledBySlot.set(slot, { cacheKey });
         } finally {
-          await fs.promises.rm(packed.file, { force: true });
+          await expoGo.cleanup();
         }
       }
       await currentAccount();
@@ -2435,7 +2466,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     /**
      * Installs a Simulator `.app` built on this machine (Expo/EAS with
      * `"simulator": true`, React Native, Flutter `--simulator`): packs the
-     * whole bundle, uploads it, has the phone unpack it as `app`, installs it,
+     * whole bundle, uploads it, has the phone unpack it in its own folder (by its contents), installs it,
      * and launches it by its bundle id unless `launch` is false. With no
      * bundle id to name, the answer says it was installed and not launched.
      */
@@ -2459,19 +2490,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const plistId = bundleIdOfApp(appPath);
       // Its contents name it, so an app installed before (Expo Go of one SDK) goes up no more. Read and packed only
       // when a driver asks, each once.
-      const archive: { packed?: Promise<CloudPhonePacked>; zipped?: Promise<CloudPhonePacked>; digest?: Promise<string | null>; packedDigest?: Promise<string | null> } = {};
-      const readDigest = (): Promise<string | null> => appDigest(appPath).catch((error: unknown) => {
-        deps.logger?.warn?.("cloud_phone.app_digest_failed", { error: error instanceof Error ? error.message : String(error) });
-        return null;
-      });
-      const pack = (): Promise<CloudPhonePacked> => (archive.packed ??= packApp(appPath));
-      const packZip = (): Promise<CloudPhonePacked> => (archive.zipped ??= packAppZip(appPath));
-      const app: CloudPhoneApp = {
-        pack,
-        packZip,
-        digest: () => (archive.digest ??= readDigest()),
-        packedDigest: () => (archive.packedDigest ??= packZip().then(readDigest)),
-      };
+      const { app, packed: pack, cleanup } = lazyApp(appPath, plistId);
       const chatSessionId = cloudPhoneCallerChat(args);
       try {
         // Where builds run before a phone, the app is registered as a build first (by its contents, with no runner where
@@ -2501,10 +2520,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           return { ...joinAnswers([installed.answer, launched]), bundleId };
         }, undefined, { slot });
       } finally {
-        for (const made of [archive.packed, archive.zipped]) {
-          const packed = made ? await made.catch(() => null) : null;
-          if (packed) fs.rmSync(packed.file, { force: true });
-        }
+        await cleanup();
       }
     },
 

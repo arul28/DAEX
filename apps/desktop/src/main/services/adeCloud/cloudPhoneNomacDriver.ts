@@ -291,6 +291,41 @@ function bundleIdOf(text: string): string | null {
   return /\(([A-Za-z][\w-]*(?:\.[\w-]+){2,})\)/.exec(text)?.[1] ?? null;
 }
 
+/** The folder an app archive unpacks into on the phone: one per archive content, never shared with another build. */
+export function nomacAppFolder(sha256: string): string {
+  const digest = sha256.toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(digest)) throw new CloudPhoneError("The packed app has no valid checksum.", "pack_failed");
+  return `app-${digest.slice(0, 32)}`;
+}
+
+/**
+ * The `.app` the phone found in an unpacked app archive, accepted only inside the folder it unpacked
+ * (`folder`, under `root`; no `..`, no other folder's leftovers) and, when the bundle's own name is
+ * known, only that bundle. Answered as the phone named it.
+ */
+export function placedAppBundle(placed: { root: string; app: string | null }, folder: string, bundleName: string | undefined): string {
+  const clean = (value: string): string => value.replace(/\\/g, "/").replace(/\/+$/, "");
+  const root = clean(placed.root);
+  const app = placed.app ? clean(placed.app) : "";
+  if (!app) throw new CloudPhoneError("The phone did not find a .app in what was uploaded.", "fetch_failed");
+  // Under the answered root, relative to it, or (a root answered through another path to the same
+  // place) after this archive's own folder: never anywhere else.
+  const marker = `/${folder}/`;
+  const inside = root && app.startsWith(`${root}/`) ? app.slice(root.length + 1)
+    : !app.startsWith("/") && !/^[A-Za-z]:\//.test(app) ? app
+      : app.includes(marker) ? app.slice(app.lastIndexOf(marker) + marker.length)
+        : null;
+  const parts = inside?.split("/") ?? [];
+  const last = parts[parts.length - 1] ?? "";
+  if (!inside || parts.some((part) => !part || part === "." || part === "..") || !/\.app$/i.test(last)) {
+    throw new CloudPhoneError("The phone answered an app outside what was uploaded. Run the install again.", "fetch_failed");
+  }
+  if (bundleName && last !== bundleName) {
+    throw new CloudPhoneError(`The phone found ${last}, not ${bundleName}, in what was uploaded. Run the install again.`, "fetch_failed");
+  }
+  return placed.app!;
+}
+
 /** That folder in the phone's unpacked copy. */
 const onPhone = (uploadedRoot: string, sub: string | undefined): string => (sub ? `${uploadedRoot}/${sub.replace(/\\/g, "/")}` : uploadedRoot);
 
@@ -920,10 +955,19 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     },
 
     async install(phone, input) {
-      const placed = await uploadPacked(phone, await input.app.pack(), "app", "the app");
-      if (!placed.app) throw new CloudPhoneError("The phone did not find a .app in what was uploaded.", "fetch_failed");
-      const answer = await tool(phone, "app_control", { action: "install", app: placed.app }, "Installing the app");
-      return { answer, bundleId: bundleIdOf(answer.text) };
+      const packed = await input.app.pack();
+      // Its own folder, named by its contents: a reused `app` folder could still hold an earlier
+      // build's files, and the phone's search for a .app could install that one instead.
+      const folder = nomacAppFolder(packed.sha256);
+      const placed = await uploadPacked(phone, packed, folder, "the app");
+      const app = placedAppBundle(placed, folder, input.app.bundleName);
+      const answer = await tool(phone, "app_control", { action: "install", app }, "Installing the app");
+      const installedId = bundleIdOf(answer.text);
+      const expectedId = input.app.bundleId ?? null;
+      if (!answer.failed && installedId && expectedId && installedId !== expectedId) {
+        throw new CloudPhoneError(`The phone installed ${installedId}, not ${expectedId}. Run the install again.`, "fetch_failed");
+      }
+      return { answer, bundleId: installedId ?? expectedId };
     },
 
     async control(phone, input) {

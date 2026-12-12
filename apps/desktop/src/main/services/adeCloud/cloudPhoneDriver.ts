@@ -156,12 +156,16 @@ export type CloudPhoneRunInput = {
  * be read) only when a driver asks, each at most once. `packedDigest`: its
  * contents read again right after `packZip`, so an app rebuilt between the
  * lookup and the pack is never registered under the digest it was looked up by.
+ * `bundleName` (`MyApp.app`) and `bundleId` (its Info.plist's, when read):
+ * what a phone that unpacks the archive itself checks it installed.
  */
 export type CloudPhoneApp = {
   pack: () => Promise<CloudPhonePacked>;
   packZip: () => Promise<CloudPhonePacked>;
   digest: () => Promise<string | null>;
   packedDigest: () => Promise<string | null>;
+  bundleName?: string;
+  bundleId?: string | null;
 };
 
 /** An unsigned ARM64 `.ipa` built on the runner with no Apple Developer account and no phone (`unsignedIpaOnRunner`). */
