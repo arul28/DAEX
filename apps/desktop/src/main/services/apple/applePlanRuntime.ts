@@ -199,7 +199,10 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
 
     let kindA: RawCloudIphoneFact["kindA"] = "unavailable";
     if (eligibility.available) {
-      if (eligibility.capabilities.expoGoPreview.reason === "out_of_credits") {
+      const creditsOut = !eligibility.extraCreditsEnabled
+        && ((eligibility.creditsLeft !== null && eligibility.creditsLeft <= 0)
+          || (phoneStatus?.minutes != null && phoneStatus.minutes.left <= 0));
+      if (creditsOut) {
         kindA = "out-of-credits";
       } else if (eligibility.activeSession?.busyByOther) {
         kindA = "busy";

@@ -1327,7 +1327,13 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     let startEntered = new Promise<void>((resolve) => { markStartEntered = resolve; });
     const stoppedIds: string[] = [];
     const phonesBySlot = new Map<string, CloudPhoneStart["phone"]>();
-    let extendCalls = 0;
+    let extendCalls: Array<{ phoneId?: string; auto?: boolean }> = [];
+    let guardCalls = 0;
+    let allowExtend = false;
+    let markGuardCalled!: () => void;
+    let guardCalled = new Promise<void>((resolve) => { markGuardCalled = resolve; });
+    let markExtendCalled!: () => void;
+    const extendCalled = new Promise<void>((resolve) => { markExtendCalled = resolve; });
 
     const client = {
       account: "acct-race",
@@ -1341,11 +1347,13 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
           markStartEntered();
           await startGate;
         }
+        // Start slot-ok / slot-allow near the 2-hour deadline so `maybeAutoExtend` actually invokes `allowAutoExtend`.
+        const nearDeadline = slot === "slot-ok" || slot === "slot-allow";
         const phone: CloudPhoneStart["phone"] = {
           id: `phone-${slot}`,
           state: "ready",
           device: input?.device ?? "iphone",
-          readyAt: Date.now(),
+          readyAt: nearDeadline ? Date.now() - 115 * 60_000 : Date.now(),
           queueUntil: null,
           endReason: null,
           stopNotice: null,
@@ -1368,19 +1376,24 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
         if (input?.slot) phonesBySlot.delete(input.slot);
         return { stopped: true };
       },
-      async phoneExtend() {
-        extendCalls += 1;
-        return { phoneId: "phone-default", extendedMinutes: 60, maxEndAt: Date.now() + 7_200_000 };
+      async phoneExtend(input?: { phoneId?: string; auto?: boolean }) {
+        extendCalls.push({ phoneId: input?.phoneId, auto: input?.auto });
+        markExtendCalled();
+        return { phoneId: input?.phoneId ?? "phone-default", extendedMinutes: 60, maxEndAt: Date.now() + 7_200_000 };
       },
       async phoneCall() {
-        return { status: 200, type: "application/json", body: Buffer.from(JSON.stringify({ elements: [], stopNotice: "10 min left" })) };
+        return { status: 200, type: "application/json", body: Buffer.from(JSON.stringify({ elements: [] })) };
       },
     } as unknown as CloudProvider;
 
     const service = createCloudPhoneService({
       provider: async () => client,
       whyNoProvider: async () => null,
-      allowAutoExtend: () => false,
+      allowAutoExtend: () => {
+        guardCalls += 1;
+        markGuardCalled();
+        return allowExtend;
+      },
     });
 
     // Race stop(slot-race) against an in-flight phoneStart: late-arriving phone must be stopped by exact ID.
@@ -1402,11 +1415,22 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     await primary;
     await expect(mismatched).rejects.toMatchObject({ code: "phone_running" });
 
-    // Verify allowAutoExtend: false suppresses background auto-extension on a live phone.
+    // Verify allowAutoExtend: false is actually reached near the deadline and suppresses phoneExtend.
+    allowExtend = false;
     await service.start({ slot: "slot-ok", device: "iphone" });
     await service.look({ slot: "slot-ok" });
-    for (let i = 0; i < 6; i += 1) await Promise.resolve();
-    expect(extendCalls).toBe(0);
+    await guardCalled;
+    expect(guardCalls).toBe(1);
+    expect(extendCalls).toEqual([]);
+
+    // Control case: allowAutoExtend: true proceeds to call phoneExtend with auto: true.
+    allowExtend = true;
+    guardCalled = new Promise<void>((resolve) => { markGuardCalled = resolve; });
+    await service.start({ slot: "slot-allow", device: "iphone" });
+    await service.look({ slot: "slot-allow" });
+    await extendCalled;
+    expect(guardCalls).toBe(2);
+    expect(extendCalls).toEqual([{ phoneId: "phone-slot-allow", auto: true }]);
     service.dispose();
   });
 });

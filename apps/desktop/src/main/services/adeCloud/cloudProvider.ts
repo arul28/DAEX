@@ -281,13 +281,13 @@ export type CloudProvider = {
     tunnelStop: (body: Record<string, unknown>) => Promise<void>;
   }>;
   /** Extends an active cloud iPhone session up to the extended session ceiling (`POST /cloud/phone/extend`). */
-  phoneExtend?(input?: { phoneId?: string; minutes?: number; slot?: string }): Promise<CloudPhoneExtendResponse>;
+  phoneExtend?(input?: { phoneId?: string; minutes?: number; slot?: string; dailyCapMinutes?: number; auto?: boolean }): Promise<CloudPhoneExtendResponse>;
   /** A chat's call drove this phone of the account (`POST /cloud/phone/chat`); a server from before answers 404. */
   phoneChat?(input: { phoneId: string; chatId: string }): Promise<void>;
   /** Starts the account's phone, or answers its live one, with a token for that phone only. */
   /** `attach`: only the live phone's token; never starts one (`phone_not_running`). */
   /** `builds`: build tools the project needs; `missing`: that phone's build just failed for want of one (the server may swap the phone). */
-  phoneStart?(input: { device?: CloudPhoneDevice; attach?: boolean; needs?: readonly CloudPhoneAbility[]; builds?: readonly CloudPhoneBuildNeed[]; missing?: { phoneId: string; need: CloudPhoneBuildNeed }; slot?: string; strictProvider?: boolean; maxMinutes?: number }): Promise<CloudPhoneStart>;
+  phoneStart?(input: { device?: CloudPhoneDevice; attach?: boolean; needs?: readonly CloudPhoneAbility[]; builds?: readonly CloudPhoneBuildNeed[]; missing?: { phoneId: string; need: CloudPhoneBuildNeed }; slot?: string; strictProvider?: boolean; maxMinutes?: number; dailyCapMinutes?: number }): Promise<CloudPhoneStart>;
   /** A link that shows the live phone to this account alone. */
   phoneView?(input: { control: boolean; phoneId?: string; slot?: string }): Promise<CloudPhoneView>;
   /**

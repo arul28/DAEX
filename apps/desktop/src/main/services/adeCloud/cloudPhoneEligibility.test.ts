@@ -136,10 +136,32 @@ describe("cloudPhoneEligibility (H7 / H10 / H11 contracts)", () => {
       prefs: makePrefs(15),
       projectId: "p1",
       laneId: null,
-      phoneStatus: makePhoneStatus({ usageTodayUtc: { seconds: 60, minutes: 1, committedSeconds: 900 } }),
+      phoneStatus: makePhoneStatus({ usageTodayUtc: { seconds: 60, minutes: 1, committedSeconds: 900, slotRemainingSeconds: 0 } }),
     });
     expect(committedFull.allowed).toBe(false);
     expect(committedFull.maxSessionMinutes).toBe(0);
+
+    // Reattaching to an already-capped live session on THIS slot does not double-count itself or shorten its deadline.
+    const reattachCapped = evaluateCloudPhoneDailySpendCap({
+      prefs: makePrefs(15),
+      projectId: "p1",
+      laneId: null,
+      reusingLiveSlot: true,
+      phoneStatus: makePhoneStatus({ usageTodayUtc: { seconds: 300, minutes: 5, committedSeconds: 900, slotRemainingSeconds: 600 } }),
+    });
+    expect(reattachCapped.allowed).toBe(true);
+    expect(reattachCapped.maxSessionMinutes).toBeNull();
+
+    // Reattaching to an uncapped 120-min live session under a 15-min cap tightens it to the remaining budget (10 min).
+    const reattachUncapped = evaluateCloudPhoneDailySpendCap({
+      prefs: makePrefs(15),
+      projectId: "p1",
+      laneId: null,
+      reusingLiveSlot: true,
+      phoneStatus: makePhoneStatus({ usageTodayUtc: { seconds: 300, minutes: 5, committedSeconds: 7200, slotRemainingSeconds: 6900 } }),
+    });
+    expect(reattachUncapped.allowed).toBe(true);
+    expect(reattachUncapped.maxSessionMinutes).toBe(10);
 
     // Extension exceeding remaining budget is refused.
     const overExtend = evaluateCloudPhoneDailySpendCap({

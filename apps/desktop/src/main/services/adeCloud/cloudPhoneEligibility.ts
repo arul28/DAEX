@@ -256,13 +256,13 @@ export function computeCloudPhoneEligibility(
   const phoneSessionGate = (): CloudPhoneCapabilityVerdict => {
     if (!available) return { eligible: false, reason: "unavailable" };
     if (humanHoldActive) return { eligible: false, reason: "human_hold" };
-    if (busyByOther) return { eligible: false, reason: "busy" };
     if (
       !extraCreditsEnabled
       && ((creditsLeft !== null && creditsLeft <= 0) || (phoneMinutesLeft !== null && phoneMinutesLeft <= 0))
     ) {
       return { eligible: false, reason: "out_of_credits" };
     }
+    if (busyByOther) return { eligible: false, reason: "busy" };
     return { eligible: true, reason: "ok" };
   };
 
@@ -453,6 +453,10 @@ export function evaluateCloudPhoneDailySpendCap(input: {
   laneId: string | null;
   phoneStatus: CloudPhoneStatusView | null;
   requestedMinutes?: number | null;
+  /** True when reattaching/reusing an already-live session on this slot (must not double-count this slot's own committed seconds). */
+  reusingLiveSlot?: boolean;
+  /** Optional stricter daily cap ceiling (e.g., minimum of project and untrusted caller lane caps). */
+  strictestCapMinutes?: number | null;
   nowMs?: number;
 }): CloudPhoneDailySpendCapResult {
   const usedMinutesTodayUtc = measureAuthoritativeCloudIphoneMinutesTodayUtc(input.phoneStatus, input.nowMs ?? Date.now());
@@ -464,7 +468,14 @@ export function evaluateCloudPhoneDailySpendCap(input: {
   });
 
   // No non-expired spend-cap consent configured for this project/lane.
-  if (!evaluated.consent || evaluated.expired) {
+  const baseCap = evaluated.consent && !evaluated.expired ? evaluated.consent.capMinutesPerDay : null;
+  const overrideCap = typeof input.strictestCapMinutes === "number" && Number.isFinite(input.strictestCapMinutes) && input.strictestCapMinutes >= 1
+    ? Math.floor(input.strictestCapMinutes)
+    : null;
+  const cap = baseCap !== null && overrideCap !== null
+    ? Math.min(baseCap, overrideCap)
+    : (baseCap ?? overrideCap);
+  if (cap === null) {
     return {
       enforced: false,
       allowed: true,
@@ -476,8 +487,6 @@ export function evaluateCloudPhoneDailySpendCap(input: {
       evaluated,
     };
   }
-
-  const cap = evaluated.consent.capMinutesPerDay;
   // Require authoritative server-reported `usageTodayUtc` when enforcing a daily spend cap so
   // older servers (which ignore `maxMinutes` and truncate `recent` at 10) always fail closed.
   const authoritative = input.phoneStatus?.usageTodayUtc;
@@ -507,6 +516,56 @@ export function evaluateCloudPhoneDailySpendCap(input: {
     && authoritative!.committedSeconds >= usedSeconds
       ? Math.floor(authoritative!.committedSeconds)
       : usedSeconds;
+
+  // Reattaching/reusing an already-live session on THIS slot: exclude this slot's own already-committed
+  // remaining seconds so a capped session can reconnect cleanly without refusing itself or shortening its stop_at.
+  if (input.reusingLiveSlot === true && input.requestedMinutes == null) {
+    const slotRemainingSeconds = typeof authoritative!.slotRemainingSeconds === "number"
+      && Number.isFinite(authoritative!.slotRemainingSeconds)
+      && authoritative!.slotRemainingSeconds > 0
+        ? Math.floor(authoritative!.slotRemainingSeconds)
+        : 0;
+    const otherCommittedSeconds = Math.max(usedSeconds, committedSeconds - slotRemainingSeconds);
+    const allowedForSlotSeconds = Math.max(0, capSeconds - otherCommittedSeconds);
+    const remainingTenths = Math.round((Math.max(0, capSeconds - committedSeconds) / 60) * 10) / 10;
+    if (slotRemainingSeconds <= allowedForSlotSeconds) {
+      // Live session already fits within the daily cap: allow reattach without shortening its deadline.
+      return {
+        enforced: true,
+        allowed: true,
+        capMinutesPerDay: cap,
+        usedMinutesTodayUtc,
+        remainingMinutesToday: remainingTenths,
+        maxSessionMinutes: null,
+        refusalReason: null,
+        evaluated,
+      };
+    }
+    if (allowedForSlotSeconds < 60) {
+      return {
+        enforced: true,
+        allowed: false,
+        capMinutesPerDay: cap,
+        usedMinutesTodayUtc,
+        remainingMinutesToday: 0,
+        maxSessionMinutes: 0,
+        refusalReason: `Today's DAEX Cloud iPhone daily spend cap (${cap} min/day) has been reached (${usedMinutesTodayUtc.toFixed(1)} min used today UTC). Increase or clear the cap in Apple Plan preferences, or start it manually.`,
+        evaluated,
+      };
+    }
+    // Live session's remaining time exceeds the daily cap (e.g., started uncapped): tighten down to remaining budget.
+    return {
+      enforced: true,
+      allowed: true,
+      capMinutesPerDay: cap,
+      usedMinutesTodayUtc,
+      remainingMinutesToday: Math.round((allowedForSlotSeconds / 60) * 10) / 10,
+      maxSessionMinutes: Math.max(1, Math.min(CLOUD_PHONE_MAX_MINUTES, Math.floor(allowedForSlotSeconds / 60))),
+      refusalReason: null,
+      evaluated,
+    };
+  }
+
   const uncommittedSeconds = Math.max(0, capSeconds - committedSeconds);
   const remainingWholeMinutes = Math.floor(uncommittedSeconds / 60);
   const remainingTenths = Math.round((uncommittedSeconds / 60) * 10) / 10;

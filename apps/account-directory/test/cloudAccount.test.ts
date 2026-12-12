@@ -8710,9 +8710,13 @@ describe("ADE Cloud iPhone", () => {
           status: "running",
           device_model: "iPhone 18 Pro",
           workflow_run_id: "wf_diag_1",
+          duration_seconds: 60,
           created_at: new Date(clock).toISOString(),
           started_at: new Date(clock).toISOString(),
         }, { status: 200 });
+      }
+      if (url.endsWith("/execution/device/sessions/rev_diag_1/stop")) {
+        return Response.json({ ok: true, status: "stopped" }, { status: 200 });
       }
       return inner(input, init);
     });
@@ -8724,16 +8728,16 @@ describe("ADE Cloud iPhone", () => {
 
     const stateRes = await harness.send(OWNER, "GET", "/cloud/phone");
     expect(stateRes.status).toBe(200);
-    const stateBody = await stateRes.json() as { recent?: unknown[]; usageTodayUtc?: { seconds: number; minutes: number; committedSeconds?: number } };
+    const stateBody = await stateRes.json() as { recent?: unknown[]; usageTodayUtc?: { seconds: number; minutes: number; committedSeconds?: number; slotRemainingSeconds?: number } };
     expect(stateBody.recent?.length).toBe(10);
-    expect(stateBody.usageTodayUtc).toEqual({ seconds: 720, minutes: 12, committedSeconds: 720 });
+    expect(stateBody.usageTodayUtc).toEqual({ seconds: 720, minutes: 12, committedSeconds: 720, slotRemainingSeconds: 0 });
 
     // Invalid maxMinutes is strictly rejected.
     const invalidCapRes = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["revyl"], maxMinutes: 0 });
     expect(invalidCapRes.status).toBe(400);
 
-    // Start Revyl phone with a 15-minute spend-cap ceiling (`maxMinutes: 15`).
-    const startRes = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["revyl"], maxMinutes: 15 });
+    // Start Revyl phone with a 15-minute spend-cap ceiling (`maxMinutes: 15`, `dailyCapMinutes: 27`).
+    const startRes = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["revyl"], maxMinutes: 15, dailyCapMinutes: 27 });
     expect(startRes.status).toBe(200);
     expect(capturedStartBody).toMatchObject({
       platform: "ios",
@@ -8743,10 +8747,26 @@ describe("ADE Cloud iPhone", () => {
     const row = harness.row("select stop_at, created_at from cloud_phones where phone_id = 'rev_diag_1'") as { stop_at: number; created_at: number };
     expect(row.stop_at - row.created_at).toBeLessThanOrEqual(15 * 60_000 + 1_000);
 
-    // Committed seconds now include the live slot's remaining capped budget (720 + 900 = 1620s).
+    // Advance 1 minute matching duration_seconds=60: 13 min elapsed + 14 min remaining = 27 min committed.
+    clock += 60_000;
     const liveStateRes = await harness.send(OWNER, "GET", "/cloud/phone");
-    const liveState = await liveStateRes.json() as { usageTodayUtc?: { seconds: number; committedSeconds?: number } };
-    expect(liveState.usageTodayUtc?.committedSeconds).toBeGreaterThanOrEqual(720 + 14 * 60);
+    const liveState = await liveStateRes.json() as { usageTodayUtc?: { seconds: number; committedSeconds?: number; slotRemainingSeconds?: number } };
+    expect(liveState.usageTodayUtc?.committedSeconds).toBe(27 * 60);
+    expect(liveState.usageTodayUtc?.slotRemainingSeconds).toBe(14 * 60);
+
+    // Reattaching to the already-capped live slot under dailyCapMinutes=27 succeeds WITHOUT shortening stop_at.
+    const reattachRes = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["revyl"], dailyCapMinutes: 27 });
+    expect(reattachRes.status).toBe(200);
+    const rowAfterReattach = harness.row("select stop_at from cloud_phones where phone_id = 'rev_diag_1'") as { stop_at: number };
+    expect(rowAfterReattach.stop_at).toBe(row.stop_at);
+
+    // Starting a second slot concurrently under dailyCapMinutes=27 is refused atomically server-side (402 spend_cap_reached).
+    const secondSlotRes = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["revyl"], slot: "slot-b", dailyCapMinutes: 27 });
+    expect(secondSlotRes.status).toBe(402);
+
+    // Background auto-extend (`auto: true`) on a spend-capped session is refused server-side with 409 phone_at_longest.
+    const autoExtendRes = await harness.send(OWNER, "POST", "/cloud/phone/extend", { phoneId: "rev_diag_1", auto: true });
+    expect(autoExtendRes.status).toBe(409);
 
     // Advancing past stop_at immediately rejects proxied Revyl calls with 409 phone_not_running.
     clock += 16 * 60_000;

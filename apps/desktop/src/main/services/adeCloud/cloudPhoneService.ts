@@ -272,6 +272,8 @@ export type CloudPhoneStartApprovalSlot = {
   release: () => void;
   /** Optional daily spend-cap ceiling in minutes for a newly started session. */
   maxMinutes?: number;
+  /** Optional authoritative daily spend cap (minutes/day UTC) enforced atomically on the server across machines. */
+  dailyCapMinutes?: number;
 };
 
 export type CloudPhoneStartGate = (args: {
@@ -443,8 +445,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           expoInstalledBySlot.delete(slot);
           const installed = await driver.install(current, { app: lazy.app });
           if (installed.answer.failed) throw new CloudPhoneError(installed.answer.text, "expo_install_failed");
-          check();
           const digest = (await lazy.resolvedDigest()) ?? cacheKey;
+          check();
           expoInstalledBySlot.set(slot, { cacheKey, digest });
         } finally {
           await lazy.cleanup();
@@ -802,7 +804,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           return;
         }
       }
-      const result = await client.phoneExtend({ phoneId: phone.phoneId, ...slotOpt(slot) });
+      const result = await client.phoneExtend({ phoneId: phone.phoneId, auto: true, ...slotOpt(slot) });
       extendedUntilByPhone.set(phone.phoneId, result.maxEndAt);
       if (extendedUntilByPhone.size > RECENT_PHONES_LIMIT) extendedUntilByPhone.delete(extendedUntilByPhone.keys().next().value as string);
       deps.logger?.info?.("cloud_phone.auto_extended", { phoneId: phone.phoneId, extendedMinutes: result.extendedMinutes, maxEndAt: result.maxEndAt });
@@ -1174,6 +1176,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
                       ...(builds.length ? { builds } : {}),
                       ...(missing ? { missing } : {}),
                       ...(typeof approval?.maxMinutes === "number" && Number.isFinite(approval.maxMinutes) && approval.maxMinutes >= 1 ? { maxMinutes: Math.floor(approval.maxMinutes) } : {}),
+                      ...(typeof approval?.dailyCapMinutes === "number" && Number.isFinite(approval.dailyCapMinutes) && approval.dailyCapMinutes >= 1 ? { dailyCapMinutes: Math.floor(approval.dailyCapMinutes) } : {}),
                       ...slotOpt(slot),
                     });
                   } catch (error) {
@@ -1204,7 +1207,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
               const previous = liveRunFor(slot);
               const phone = hold(start, client, chatSessionId, origin, slot);
               // A spend-capped session must never quietly auto-extend past its daily budget.
-              if (typeof approval?.maxMinutes === "number" && Number.isFinite(approval.maxMinutes) && approval.maxMinutes >= 1) {
+              if (
+                (typeof approval?.maxMinutes === "number" && Number.isFinite(approval.maxMinutes) && approval.maxMinutes >= 1)
+                || (typeof approval?.dailyCapMinutes === "number" && Number.isFinite(approval.dailyCapMinutes) && approval.dailyCapMinutes >= 1)
+              ) {
                 addBounded(extendExhausted, phone.phoneId, RECENT_PHONES_LIMIT);
               }
               deps.logger?.info?.("cloud_phone.held", { phoneId: phone.phoneId, slot, reused: start.reused, minutesLeft: start.minutes.left });
@@ -1523,6 +1529,20 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     if (!early.phone) return { built, reused: false, spent: heldFor(slot)?.account === account ? PHONE_STILL_UP : NO_PHONE_SPENT };
     // Packing the app failed after a phone started for it (rare): one this start made goes again.
     return { built, reused: false, spent: (await stopPhoneStartedFor(early.phone, origin, slot)) ? EARLY_PHONE_STOPPED : null };
+  }
+
+  /** True only when the live or next phone for `slot` is confirmed to install via ZIP/runner (never skips preflight on unknown route). */
+  async function confirmedZipInstallRoute(slot = CLOUD_PHONE_DEFAULT_SLOT): Promise<boolean> {
+    const heldNow = heldFor(slot);
+    if (heldNow) return heldNow.provider === "revyl";
+    const state = await (await provider()).phoneState!(slotOpt(slot)).catch((error: unknown) => {
+      deps.logger?.warn?.("cloud_phone.install_route_read_failed", { error: error instanceof Error ? error.message : String(error) });
+      return null;
+    });
+    if (!state) return false;
+    const livePhone = state.phone && state.phone.state !== "ended" ? state.phone : null;
+    if (livePhone) return livePhone.provider === "revyl";
+    return state.toolchains?.[0]?.buildsBeforePhone === true;
   }
 
   /**
@@ -1915,19 +1935,23 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     },
 
     /** Extends the active cloud iPhone session up to the 8-hour extended ceiling when credits allow. */
-    async extend(args?: { minutes?: unknown; slot?: unknown } | null): Promise<CloudPhoneExtendResponse> {
+    async extend(args?: { minutes?: unknown; slot?: unknown; dailyCapMinutes?: unknown } | null): Promise<CloudPhoneExtendResponse> {
       const slot = resolveSlot(args);
       const minutes = args?.minutes === undefined ? undefined
         : typeof args.minutes === "number" && Number.isFinite(args.minutes) && args.minutes >= 1 && args.minutes <= CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES
           ? Math.round(args.minutes)
           : null;
       if (minutes === null) throw new CloudPhoneError(`minutes must be between 1 and ${CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES}.`, "bad_request");
+      const dailyCapMinutes = typeof args?.dailyCapMinutes === "number" && Number.isFinite(args.dailyCapMinutes) && args.dailyCapMinutes >= 1
+        ? Math.floor(args.dailyCapMinutes)
+        : undefined;
       const client = await provider();
       if (!client.phoneExtend) throw new CloudPhoneError(`Update ${BRAND.NAME} to extend cloud iPhone sessions.`, "bad_request");
       const heldNow = heldFor(slot);
       const result = await client.phoneExtend({
         ...(heldNow ? { phoneId: heldNow.phoneId } : {}),
         ...(minutes !== undefined ? { minutes } : {}),
+        ...(dailyCapMinutes !== undefined ? { dailyCapMinutes } : {}),
         ...slotOpt(slot),
       });
       if (heldNow && heldNow.phoneId === result.phoneId) touched(heldNow);
@@ -2614,9 +2638,9 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         const first = await buildBeforePhone({ builds: [], startPhone: { chatSessionId, needs: [], slot }, slot }, (driver, account, nearlyDone, awake, targetSlot) => driver.buildApp(account, app, nearlyDone, awake, targetSlot));
         if (first && !first.built.ok) return { ...failedBuildAnswer(first.built, first.spent), bundleId: plistId };
         const built = first?.built.ok ? first.built : null;
-        // With no build made before the phone, eagerly pack only when the target phone builds on itself
-        // (NoMac `.tar.gz`), avoiding an unused `.tar.gz` pack when routing falls through to a zip-based provider.
-        if (!built && await nextPhoneBuildsOnItself([], slot)) await app.pack();
+        // With no build made before the phone, eagerly pack unless the target phone is confirmed to use a ZIP-based
+        // provider — keeping packaging preflight whenever the route is NoMac or unknown (failed state read).
+        if (!built && !(await confirmedZipInstallRoute(slot))) await app.pack();
         return await withPhone(chatSessionId, async (phone, driver) => {
           const installed = built && driver.installBuilt
             ? await driver.installBuilt(phone, { version: built.version, seconds: built.seconds }, { launch: false, prebuilt: true })

@@ -163,6 +163,9 @@ export type PhoneRow = {
   ad_rate_milli?: number | null;
   /** Tester-only multi-slot identifier (migration 0118; `"default"` for regular accounts). */
   slot?: string;
+  /** Pending uncertain extension target timestamps (for idempotent replay and committed-budget accounting). */
+  pending_extend_target_max?: number | null;
+  pending_extend_target_stop?: number | null;
   /** Explicit extended hard ceiling in ms (migration 0118; null until extended via `/cloud/phone/extend`). */
   max_end_at?: number | null;
   /** Timestamp of the last successful provider observation (migration 0119; never bumped by stop_at tightening). */
@@ -480,7 +483,8 @@ function usageTodayUtcOf(
   rows: readonly PhoneRow[],
   now: number,
   activeReservations: readonly Pick<StartReservationRow, "slot" | "requested_minutes">[] = [],
-): { seconds: number; minutes: number; committedSeconds: number } {
+  targetSlot = CLOUD_PHONE_DEFAULT_SLOT,
+): { seconds: number; minutes: number; committedSeconds: number; slotRemainingSeconds: number } {
   const startOfUtcDayMs = Date.UTC(
     new Date(now).getUTCFullYear(),
     new Date(now).getUTCMonth(),
@@ -488,6 +492,7 @@ function usageTodayUtcOf(
   );
   let totalSeconds = 0;
   let liveRemainingSeconds = 0;
+  let slotRemainingSeconds = 0;
   const liveSlots = new Set<string>();
   for (const row of rows) {
     const startedMs = row.created_at;
@@ -495,10 +500,17 @@ function usageTodayUtcOf(
     const endedMs = row.state === "live" ? null : (row.ended_at ?? null);
     const overlapsToday = startedMs >= startOfUtcDayMs || endedMs === null || endedMs >= startOfUtcDayMs;
     if (row.state === "live") {
-      liveSlots.add(row.slot ?? CLOUD_PHONE_DEFAULT_SLOT);
+      const rowSlot = row.slot ?? CLOUD_PHONE_DEFAULT_SLOT;
+      liveSlots.add(rowSlot);
       const hardMax = phoneHardMaxAt(row.created_at, row.max_end_at);
-      const effectiveEnd = Math.min(hardMax, row.stop_at ?? hardMax);
-      liveRemainingSeconds += Math.max(0, Math.ceil((effectiveEnd - now) / 1000));
+      const baseEnd = Math.min(hardMax, row.stop_at ?? hardMax);
+      const pendingEnd = row.pending_extend_target_stop != null && row.pending_extend_target_stop > now
+        ? row.pending_extend_target_stop
+        : 0;
+      const effectiveEnd = Math.max(baseEnd, pendingEnd);
+      const rem = Math.max(0, Math.ceil((effectiveEnd - now) / 1000));
+      liveRemainingSeconds += rem;
+      if (rowSlot === targetSlot) slotRemainingSeconds += rem;
     }
     if (!overlapsToday) continue;
     const rawSeconds = phoneSeconds(row, now);
@@ -523,6 +535,7 @@ function usageTodayUtcOf(
     seconds: totalSeconds,
     minutes: Math.round((totalSeconds / 60) * 10) / 10,
     committedSeconds: totalSeconds + liveRemainingSeconds + reservedSeconds,
+    slotRemainingSeconds,
   };
 }
 
@@ -796,7 +809,7 @@ type PhoneContext = {
   /** Account's live credit usage in milli-credits at `now`, for exact multi-rate division. */
   liveUsedMilli: number;
   /** Authoritative total Cloud iPhone usage today (UTC) across all account sessions + committed live/reserved time. */
-  usageTodayUtc: { seconds: number; minutes: number; committedSeconds: number };
+  usageTodayUtc: { seconds: number; minutes: number; committedSeconds: number; slotRemainingSeconds: number };
 };
 
 /** The account, its usage and its live phone for `slot`: one provider read, and only when a phone is live in that slot. */
@@ -893,7 +906,7 @@ async function phoneContext(
     rows,
     startRateMilli,
     liveUsedMilli: credits.liveUsedMilli,
-    usageTodayUtc: usageTodayUtcOf([...todayRowsById.values()], now, activeReservations),
+    usageTodayUtc: usageTodayUtcOf([...todayRowsById.values()], now, activeReservations, slot),
   };
 }
 
@@ -1473,6 +1486,14 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
   if (!Number.isFinite(requestedMinutes) || requestedMinutes < 1 || requestedMinutes > CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES) {
     return fail("bad_request", `minutes must be between 1 and ${CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES}.`, 400);
   }
+  let dailyCapMinutes: number | null = null;
+  if (body.dailyCapMinutes !== undefined) {
+    if (typeof body.dailyCapMinutes !== "number" || !Number.isInteger(body.dailyCapMinutes) || body.dailyCapMinutes < 1 || body.dailyCapMinutes > 24 * 60) {
+      return fail("bad_request", "dailyCapMinutes must be a whole number from 1 to 1440.", 400);
+    }
+    dailyCapMinutes = body.dailyCapMinutes;
+  }
+  const isAutoExtend = body.auto === true;
   const context = await phoneContext(env, userId, now, { slot });
   if (context instanceof Response) return context;
   const live = context.live;
@@ -1514,7 +1535,12 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
     }
   }
   try {
-    const [[rowRes, genRes, liveRowsRes], accessResult] = await Promise.all([
+    const startOfUtcDayMs = Date.UTC(
+      new Date(now).getUTCFullYear(),
+      new Date(now).getUTCMonth(),
+      new Date(now).getUTCDate(),
+    );
+    const [[rowRes, genRes, liveRowsRes, todayRowsRes, reservationsRes], accessResult] = await Promise.all([
       env.DB.batch([
         env.DB.prepare(`
           select state, created_at, stop_at, max_end_at, stopping_at,
@@ -1527,6 +1553,10 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
           .bind(userId),
         env.DB.prepare("select phone_id, provider, rate_milli, created_at from cloud_phones where user_id = ? and state = 'live' order by created_at asc, phone_id asc")
           .bind(userId),
+        env.DB.prepare("select * from cloud_phones where user_id = ? and (created_at >= ? or ended_at >= ? or state = 'live')")
+          .bind(userId, startOfUtcDayMs, startOfUtcDayMs),
+        env.DB.prepare("select slot, requested_minutes from cloud_phone_start_reservations where user_id = ? and deleted_tombstone = 0 and updated_at > ?")
+          .bind(userId, now - UNSURE_START_MS),
       ]),
       phoneAccess(env, userId),
     ]);
@@ -1547,8 +1577,38 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
     if (!phoneRow || phoneRow.state !== "live" || phoneRow.stopping_at != null) {
       return fail("phone_not_running", "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
     }
-    if (phoneRow.stop_at != null && now >= phoneRow.stop_at) {
+    const hasUnexpiredPendingReplay = Boolean(
+      phoneRow.pending_extend_key
+      && phoneRow.pending_extend_minutes != null
+      && phoneRow.pending_extend_minutes > 0
+      && phoneRow.pending_extend_target_stop != null
+      && now < phoneRow.pending_extend_target_stop,
+    );
+    if (phoneRow.stop_at != null && now >= phoneRow.stop_at && !hasUnexpiredPendingReplay) {
       return fail("phone_not_running", "Your DAEX Cloud iPhone reached its session time limit and has stopped.", 409);
+    }
+    // Never let background auto-extension widen a session whose initial deadline was capped below the standard session length.
+    if (isAutoExtend && phoneRow.max_end_at != null && phoneRow.max_end_at < phoneRow.created_at + CLOUD_PHONE_MAX_MINUTES * 60_000) {
+      return fail("phone_at_longest", "This spend-capped DAEX Cloud iPhone session cannot auto-extend.", 409);
+    }
+    if (dailyCapMinutes !== null) {
+      const freshToday = usageTodayUtcOf(
+        (todayRowsRes?.results ?? []) as PhoneRow[],
+        now,
+        (reservationsRes?.results ?? []) as Array<Pick<StartReservationRow, "slot" | "requested_minutes">>,
+        slot,
+      );
+      if (hasUnexpiredPendingReplay) {
+        // Pending replay's target stop is already included in `committedSeconds`; refuse only if it exceeds the cap.
+        if (freshToday.committedSeconds > dailyCapMinutes * 60) {
+          return fail("spend_cap_reached", `Extending would exceed today's DAEX Cloud iPhone daily spend cap (${dailyCapMinutes} min/day).`, 402);
+        }
+      } else {
+        const uncommittedSeconds = Math.max(0, dailyCapMinutes * 60 - freshToday.committedSeconds);
+        if (uncommittedSeconds < 60 || Math.round(requestedMinutes) * 60 > uncommittedSeconds) {
+          return fail("spend_cap_reached", `Extending would exceed today's DAEX Cloud iPhone daily spend cap (${dailyCapMinutes} min/day).`, 402);
+        }
+      }
     }
     const snapshotGen = Number((genRes?.results?.[0] as { gen?: number } | undefined)?.gen ?? 0);
     const liveRows = (liveRowsRes?.results ?? []) as Array<{ phone_id: string; provider: string | null; rate_milli: number | null; created_at: number }>;
@@ -1793,6 +1853,13 @@ async function startPhone(
     }
     requestedMaxMinutes = body.maxMinutes;
   }
+  let dailyCapMinutes: number | null = null;
+  if (body.dailyCapMinutes !== undefined) {
+    if (typeof body.dailyCapMinutes !== "number" || !Number.isInteger(body.dailyCapMinutes) || body.dailyCapMinutes < 1 || body.dailyCapMinutes > 24 * 60) {
+      return fail("bad_request", "dailyCapMinutes must be a whole number from 1 to 1440.", 400);
+    }
+    dailyCapMinutes = body.dailyCapMinutes;
+  }
   let device = readDevice(body.device);
   if (device === null) return fail("bad_request", `device is one of ${CLOUD_PHONE_DEVICES.join(", ")}.`, 400);
   const needs = cloudPhoneAbilitiesOf(body.needs);
@@ -1912,12 +1979,19 @@ async function startPhone(
     let priorLiveCount = 0;
     let minutes = Math.min(requestedMaxMinutes, allowedMinutes(context.usage));
     try {
-      // Read unsure-start state, durable start reservations, any racing live phone in this slot, and live phones' slots/rates atomically after claiming.
-      const [heldRes, slotLiveRes, liveRowsRes, reservationsRes] = await env.DB.batch([
+      const startOfUtcDayMs = Date.UTC(
+        new Date(now).getUTCFullYear(),
+        new Date(now).getUTCMonth(),
+        new Date(now).getUTCDate(),
+      );
+      // Read unsure-start state, durable start reservations, any racing live phone in this slot, live phones' slots/rates,
+      // and today's UTC usage rows atomically after claiming `phone_start_claim` (serializing across all machines).
+      const [heldRes, slotLiveRes, liveRowsRes, reservationsRes, todayRowsRes] = await env.DB.batch([
         env.DB.prepare("select phone_start_unsure, phone_start_unsure_at from cloud_accounts where user_id = ? and deleted_at is null").bind(userId),
         env.DB.prepare("select 1 from cloud_phones where user_id = ? and slot = ? and state = 'live' limit 1").bind(userId, slot),
         env.DB.prepare("select slot, rate_milli from cloud_phones where user_id = ? and state = 'live'").bind(userId),
         env.DB.prepare("select * from cloud_phone_start_reservations where user_id = ? and deleted_tombstone = 0").bind(userId),
+        env.DB.prepare("select * from cloud_phones where user_id = ? and (created_at >= ? or ended_at >= ? or state = 'live')").bind(userId, startOfUtcDayMs, startOfUtcDayMs),
       ]);
       const held = (heldRes?.results?.[0] as Pick<AccountRow, "phone_start_unsure" | "phone_start_unsure_at"> | undefined) ?? null;
       if (!held) return fail("not_found", "This DAEX account no longer exists.", 404);
@@ -1961,6 +2035,18 @@ async function startPhone(
         return fail("phone_credits_out", "Your remaining DAEX Cloud credits aren't enough to run another concurrent cloud iPhone right now.", 402, { minutes: minutesOf(context.usage) });
       }
       minutes = Math.min(requestedMaxMinutes, dividedAllowed);
+      // Authoritative account-wide daily spend-cap check inside the serialized `phone_start_claim` critical section
+      // so concurrent starts from multiple machines can never exceed a synced daily cap.
+      if (dailyCapMinutes !== null) {
+        const freshToday = usageTodayUtcOf((todayRowsRes?.results ?? []) as PhoneRow[], now, activeReservations, slot);
+        const otherCommittedSeconds = Math.max(freshToday.seconds, freshToday.committedSeconds - freshToday.slotRemainingSeconds);
+        const remainingDailySeconds = Math.max(0, dailyCapMinutes * 60 - otherCommittedSeconds);
+        if (remainingDailySeconds < 60) {
+          logCloud("cloud.phone_start_refused", { userId, code: "spend_cap_reached", dailyCapMinutes, committedSeconds: otherCommittedSeconds, slot });
+          return fail("spend_cap_reached", `Today's DAEX Cloud iPhone daily spend cap (${dailyCapMinutes} min/day) has been reached.`, 402);
+        }
+        minutes = Math.min(minutes, Math.floor(remainingDailySeconds / 60));
+      }
       // Record NoMac-eligible slots durably before calling the provider, conditioned on a live account,
       // without ever deleting an existing journal row if the account was deleted concurrently (#1).
       if (route.order.includes("nomac") && context.label && (slot !== CLOUD_PHONE_DEFAULT_SLOT || isHashedPhoneLabel(context.label))) {
@@ -2177,16 +2263,32 @@ async function startPhone(
       }, session.id, now);
     }
   }
-  // If reusing an already-running session under a stricter spend-cap ceiling, tighten (never widen) its deadline.
-  if (reused && session && body.maxMinutes !== undefined) {
-    const capDeadline = now + requestedMaxMinutes * 60_000;
-    await env.DB.prepare(`
-      update cloud_phones
-      set stop_at = min(coalesce(stop_at, ?), ?),
-          max_end_at = min(coalesce(max_end_at, ?), ?),
-          updated_at = ?
-      where phone_id = ? and user_id = ? and state = 'live'
-    `).bind(capDeadline, capDeadline, capDeadline, capDeadline, now, session.id, userId).run();
+  // If reusing an already-running session under a spend cap, tighten ONLY when its remaining time exceeds the
+  // allowed daily budget (never double-counting or shortening an already-capped live session on reattach).
+  if (reused && session && (body.maxMinutes !== undefined || dailyCapMinutes !== null)) {
+    let tightenMinutes: number | null = body.maxMinutes !== undefined ? requestedMaxMinutes : null;
+    if (dailyCapMinutes !== null) {
+      const today = context.usageTodayUtc;
+      const otherCommitted = Math.max(today.seconds, today.committedSeconds - today.slotRemainingSeconds);
+      const allowedForSlotSeconds = Math.max(0, dailyCapMinutes * 60 - otherCommitted);
+      if (today.slotRemainingSeconds > allowedForSlotSeconds) {
+        if (allowedForSlotSeconds < 60) {
+          return fail("spend_cap_reached", `Today's DAEX Cloud iPhone daily spend cap (${dailyCapMinutes} min/day) has been reached.`, 402);
+        }
+        const allowedMin = Math.floor(allowedForSlotSeconds / 60);
+        tightenMinutes = tightenMinutes !== null ? Math.min(tightenMinutes, allowedMin) : allowedMin;
+      }
+    }
+    if (tightenMinutes !== null) {
+      const capDeadline = now + tightenMinutes * 60_000;
+      await env.DB.prepare(`
+        update cloud_phones
+        set stop_at = min(coalesce(stop_at, ?), ?),
+            max_end_at = min(coalesce(max_end_at, ?), ?),
+            updated_at = ?
+        where phone_id = ? and user_id = ? and state = 'live'
+      `).bind(capDeadline, capDeadline, capDeadline, capDeadline, now, session.id, userId).run();
+    }
   }
   const drive = await PHONE_PROVIDERS[provider].startAnswer(env, session, userId, now);
   if (drive instanceof Response) return drive;
@@ -2252,11 +2354,23 @@ async function routePhoneCall(request: Request, env: RelayEnv, userId: string, p
     return fail("phone_not_running", typeof body.phoneId === "string" && body.phoneId ? "The cloud iPhone this command was using has stopped." : "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
   }
   // Enforce hard session deadlines immediately on proxied calls (e.g. Revyl) without waiting for the 1-minute tick.
+  // Atomically claim `stopping_at` ONLY while persisted `stop_at` is still expired so a concurrent extension wins cleanly.
   if (row.stop_at != null && now >= row.stop_at) {
-    const stopWork = stopPhone(env, userId, row.phone_id, now, "time_limit").catch(() => false);
-    if (waitUntil) waitUntil(stopWork);
-    else await stopWork;
-    return fail("phone_not_running", "Your DAEX Cloud iPhone reached its session time limit and has stopped.", 409);
+    const expiredClaim = await env.DB.prepare(`
+      update cloud_phones set stopping_at = coalesce(stopping_at, ?)
+      where phone_id = ? and user_id = ? and state = 'live' and stop_at is not null and stop_at <= ?
+    `).bind(now, row.phone_id, userId, now).run();
+    if ((expiredClaim.meta?.changes ?? 0) === 1) {
+      const stopWork = stopPhone(env, userId, row.phone_id, now, "time_limit").catch(() => false);
+      if (waitUntil) waitUntil(stopWork);
+      else await stopWork;
+      return fail("phone_not_running", "Your DAEX Cloud iPhone reached its session time limit and has stopped.", 409);
+    }
+    const recheck = await env.DB.prepare("select state, stop_at from cloud_phones where phone_id = ? and user_id = ?")
+      .bind(row.phone_id, userId).first<{ state: string; stop_at: number | null }>();
+    if (!recheck || recheck.state !== "live" || (recheck.stop_at != null && now >= recheck.stop_at)) {
+      return fail("phone_not_running", "Your DAEX Cloud iPhone reached its session time limit and has stopped.", 409);
+    }
   }
   const where = whereOfRow(row);
   const call = PHONE_PROVIDERS[where.provider].call;
