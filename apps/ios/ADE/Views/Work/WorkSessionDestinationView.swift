@@ -552,11 +552,15 @@ struct WorkSessionDestinationView: View {
   /// swept in one move when a turn ends.
   @State var cardExpansion = WorkCardExpansionState()
   @State var artifactContent: [String: WorkLoadedArtifactContent] = [:]
+  /// URI corresponding to each loaded entry in `artifactContent`, so a URI
+  /// change on an existing artifact ID (including citations loaded via DB
+  /// fallback) always invalidates stale cached content.
+  @State var artifactContentURIs: [String: String] = [:]
   @State var artifactContentRenderSignature = 0
   /// Active artifact load tasks keyed by artifact id, so a tile that reappears
   /// while a previous cancelled load is still unwinding awaits its teardown
   /// and retries cleanly instead of staying stuck on a spinner.
-  @State var artifactContentLoadTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+  @State var artifactContentLoadTasks: [String: (token: UUID, uri: String, task: Task<Void, Never>)] = [:]
   /// Ended and replaced when the chat goes away, which stops its downloads.
   @State var artifactLoadScope = WorkArtifactLoadScope()
   /// Cited proof outside this chat's list, found on its host (citations only).
@@ -661,14 +665,16 @@ struct WorkSessionDestinationView: View {
   }
 
   @MainActor
-  func setArtifactContent(_ content: WorkLoadedArtifactContent, for artifactId: String) {
+  func setArtifactContent(_ content: WorkLoadedArtifactContent, for artifactId: String, uri: String) {
     artifactContent[artifactId] = content
+    artifactContentURIs[artifactId] = uri
     refreshArtifactContentRenderSignature()
   }
 
   @MainActor
   func removeArtifactContent(for artifactId: String) {
     artifactContent.removeValue(forKey: artifactId)
+    artifactContentURIs.removeValue(forKey: artifactId)
     refreshArtifactContentRenderSignature()
   }
 
@@ -4015,6 +4021,7 @@ struct WorkSessionDestinationView: View {
     artifactLoadScope = WorkArtifactLoadScope()
     artifactContent.values.forEach { workRemoveLoadedArtifactTempFile($0) }
     artifactContent.removeAll()
+    artifactContentURIs.removeAll()
     refreshArtifactContentRenderSignature()
     artifactContentLoadTasks.values.forEach { $0.task.cancel() }
     artifactContentLoadTasks.removeAll()
@@ -4120,13 +4127,18 @@ struct WorkSessionDestinationView: View {
         workRemoveLoadedArtifactTempFile(content)
       }
       artifactContent = artifactContent.filter { validArtifactIds.contains($0.key) }
+      artifactContentURIs = artifactContentURIs.filter { validArtifactIds.contains($0.key) }
       refreshArtifactContentRenderSignature()
       for (id, entry) in artifactContentLoadTasks where !validArtifactIds.contains(id) {
         entry.task.cancel()
         artifactContentLoadTasks.removeValue(forKey: id)
       }
 
-      for artifact in refreshed where previousURIs[artifact.id] != nil && previousURIs[artifact.id] != artifact.uri {
+      for artifact in refreshed {
+        let priorURI = previousURIs[artifact.id]
+          ?? artifactContentURIs[artifact.id]
+          ?? artifactContentLoadTasks[artifact.id]?.uri
+        guard let priorURI, priorURI != artifact.uri else { continue }
         artifactContentLoadTasks.removeValue(forKey: artifact.id)?.task.cancel()
         workRemoveLoadedArtifactTempFile(artifactContent[artifact.id])
         removeArtifactContent(for: artifact.id)

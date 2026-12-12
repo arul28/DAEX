@@ -80,7 +80,7 @@ struct WorkProofCitationView: View {
             media(artifact: artifact, content: content, load: citations.load)
           }
         }
-        .task(id: artifactId) {
+        .task(id: "\(artifactId)|\(artifact.uri)") {
           // The account first; only a proof it has no picture for (or a video) is asked of the computer.
           await askSaved()
           if saved?.source != .image { await citations.load(artifact, .preview) }

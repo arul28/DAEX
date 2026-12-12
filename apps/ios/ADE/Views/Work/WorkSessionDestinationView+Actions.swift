@@ -1333,18 +1333,29 @@ extension WorkSessionDestinationView {
       default: return false
       }
     }
-    func isCurrentArtifact() -> Bool {
-      let current = artifacts.first { $0.id == artifact.id } ?? citedProofArtifacts[artifact.id]
-      return current?.uri == artifact.uri
+    func invalidateIfStaleURI() {
+      if let loadedURI = artifactContentURIs[artifact.id], loadedURI != artifact.uri {
+        workRemoveLoadedArtifactTempFile(artifactContent[artifact.id])
+        removeArtifactContent(for: artifact.id)
+      }
     }
-    guard needsLoad(), isCurrentArtifact() else { return }
+    guard isCurrentArtifact(artifact) else { return }
+    invalidateIfStaleURI()
+    guard needsLoad() else { return }
     let scope = artifactLoadScope
     // If a prior load is already running (or unwinding from cancellation),
-    // wait for it to finish and re-check so a reappearing LazyVStack tile
-    // never drops its load and strands on a spinner.
+    // supersede it on URI change, or wait for it to finish and re-check so a
+    // reappearing LazyVStack tile never drops its load and strands on a spinner.
     while let existing = artifactContentLoadTasks[artifact.id] {
+      if existing.uri != artifact.uri {
+        existing.task.cancel()
+        artifactContentLoadTasks.removeValue(forKey: artifact.id)
+        break
+      }
       await existing.task.value
-      guard scope.isActive, !Task.isCancelled, needsLoad(), isCurrentArtifact() else { return }
+      guard scope.isActive, !Task.isCancelled, isCurrentArtifact(artifact) else { return }
+      invalidateIfStaleURI()
+      guard needsLoad() else { return }
     }
     let token = UUID()
     let loadTask = Task { @MainActor in
@@ -1357,12 +1368,20 @@ extension WorkSessionDestinationView {
       }
       await runArtifactContentLoad(artifact, intent, scope: scope, token: token)
     }
-    artifactContentLoadTasks[artifact.id] = (token, loadTask)
+    artifactContentLoadTasks[artifact.id] = (token, artifact.uri, loadTask)
     await withTaskCancellationHandler {
       await loadTask.value
     } onCancel: {
       loadTask.cancel()
     }
+  }
+
+  @MainActor
+  private func isCurrentArtifact(_ artifact: ComputerUseArtifactSummary) -> Bool {
+    let current = artifacts.first { $0.id == artifact.id }
+      ?? citedProofArtifacts[artifact.id]
+      ?? syncService.fetchComputerUseArtifact(id: artifact.id)
+    return current?.uri == artifact.uri
   }
 
   @MainActor
@@ -1373,11 +1392,14 @@ extension WorkSessionDestinationView {
     token: UUID
   ) async {
     func publish(_ content: WorkLoadedArtifactContent) {
-      guard scope.isActive, artifactContentLoadTasks[artifact.id]?.token == token else {
+      guard scope.isActive,
+            artifactContentLoadTasks[artifact.id]?.token == token,
+            isCurrentArtifact(artifact)
+      else {
         workRemoveLoadedArtifactTempFile(content)
         return
       }
-      setArtifactContent(content, for: artifact.id)
+      setArtifactContent(content, for: artifact.id, uri: artifact.uri)
     }
 
     let cacheKey = "work-artifact::\(artifact.id)::\(artifact.uri)"

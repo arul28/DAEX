@@ -418,7 +418,7 @@ struct WorkProofSheet: View {
     .buttonStyle(.plain)
     .accessibilityLabel([tag, model.accessibilityLabel].compactMap { $0 }.joined(separator: ": "))
     .accessibilityAddTraits(.isButton)
-    .task(id: artifact.id) {
+    .task(id: "\(artifact.id)|\(artifact.uri)") {
       await onLoadArtifact(artifact, .preview)
     }
   }
@@ -586,7 +586,7 @@ struct WorkProofViewer: View {
             onRetry: { Task { await onLoadArtifact(artifact, .retry) } }
           )
             .tag(artifact.id)
-            .task(id: artifact.id) {
+            .task(id: "\(artifact.id)|\(artifact.uri)") {
               await onLoadArtifact(artifact, .preview)
             }
         }
