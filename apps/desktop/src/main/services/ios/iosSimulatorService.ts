@@ -2743,9 +2743,9 @@ function launchTargetByName(
     targetPathWithinRoot(projectRoot, candidate)
     && [candidate.scheme, candidate.productName, candidate.name].some((value) => value?.trim().toLowerCase() === wanted)
   ));
+  // Buildable targets only: an installed app of the same name would run old code.
   const buildable = matches.filter((candidate) => candidate.kind === "project");
-  if (buildable.length === 1) return buildable[0]!;
-  return buildable.length === 0 && matches.length === 1 ? matches[0]! : null;
+  return buildable.length === 1 ? buildable[0]! : null;
 }
 
 /**

@@ -200,8 +200,7 @@ const DUO_OPEN_POINTS = { width: 951, height: 669 };
 const isTapStep = (step: string): boolean => /^\s*(tap|double-tap|hold)\s+\S/i.test(step);
 
 /**
- * `wait "Hello v2" 5 exact`: wait for a label or value that is exactly this
- * text. The providers' own wait matches part of a label, so a Fast Refresh
+ * `wait "Hello v2" 5 exact`: wait for a label that is exactly this text. The providers' own wait matches part of a label, so a Fast Refresh
  * check passed on the old screen; DAEX polls the screen itself for it.
  */
 function exactWaitStep(step: string): { label: string; seconds: number } | null {
@@ -1373,13 +1372,16 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     const wanted = wait.label.trim();
     for (;;) {
       const seen = await driver.look(phone, {});
-      if (parseScreenText(seen.text).some((element) => element.label.trim() === wanted || element.value?.trim() === wanted)) {
+      // A read the provider refused is its own failure, not "not there yet".
+      if (seen.failed) return seen;
+      if (parseScreenText(seen.text).some((element) => element.label.trim() === wanted)) {
         return { text: `${JSON.stringify(wanted)} is on the screen.`, failed: false, links: [], images: [], stopNotice: seen.stopNotice };
       }
-      if (Date.now() >= by) {
+      const left = by - Date.now();
+      if (left <= 0) {
         return { text: `Nothing on the screen is exactly ${JSON.stringify(wanted)} after ${wait.seconds} s.`, failed: true, links: [], images: [], stopNotice: seen.stopNotice };
       }
-      await sleep(EXACT_WAIT_POLL_MS);
+      await sleep(Math.min(EXACT_WAIT_POLL_MS, left));
     }
   }
 

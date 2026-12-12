@@ -6888,12 +6888,14 @@ function readLaneId(args: string[]): string | null {
 }
 
 /**
- * The lane worktree the shell sits in, for a command that defaults to the
- * current lane when $ADE_LANE_ID is not set (a plain shell opened there).
- * Null in the project's own checkout: that is the primary lane, never a guess.
+ * The lane worktree the caller works in, for a command that defaults to the
+ * current lane when $ADE_LANE_ID is not set (a plain shell opened there): the
+ * named root, else $ADE_WORKSPACE_ROOT, else the cwd. Null in the project's
+ * own checkout: that is the primary lane, never a guess.
  */
-function callerLaneWorktreeRoot(): string | null {
-  const roots = findProjectRoots(process.cwd());
+function callerLaneWorktreeRoot(explicitRoot: string | null = null): string | null {
+  const start = explicitRoot?.trim() || process.env.ADE_WORKSPACE_ROOT?.trim() || process.cwd();
+  const roots = findProjectRoots(path.resolve(start));
   return pathsEqual(roots.workspaceRoot, roots.projectRoot) ? null : roots.workspaceRoot;
 }
 
@@ -7764,11 +7766,11 @@ function sessionLinearIssueId(options: { optional?: boolean } = {}): string | nu
 const LINEAR_ISSUE_ID_REQUIRED =
   "Linear issue id is required. Pass --issue-id <id>, or attach one to this chat: daex linear attach --this-session --issue-id <id>.";
 
-/** The identifiers of the Linear issues attached to a chat, or [] when DAEX cannot say. */
+/** The identifiers of the Linear issues attached to a chat; a read that fails says so. */
 async function readSessionLinearIssueIds(options: GlobalOptions, chatSessionId: string): Promise<string[]> {
   let connection: CliConnection | null = null;
   try {
-    connection = await createConnection({ ...options, machine: null, machineProject: null }, { autoRegisterProject: false });
+    connection = await createConnection({ ...options, machine: null, machineProject: null });
     const raw = unwrapActionEnvelope(unwrapToolResult(await connection.request("ade/actions/call", {
       name: "run_ade_action",
       arguments: { domain: LINEAR_ATTACH_ACTIONS.domain, action: LINEAR_ATTACH_ACTIONS.listSession, args: { chatSessionId } },
@@ -7778,8 +7780,10 @@ async function readSessionLinearIssueIds(options: GlobalOptions, chatSessionId: 
       .map((link) => (isRecord(link) && isRecord(link.issue) ? asString(link.issue.identifier) ?? asString(link.issue.id) : null))
       .filter((id): id is string => Boolean(id));
     return [...new Set(ids)];
-  } catch {
-    return [];
+  } catch (error) {
+    throw new CliUsageError(
+      `${BRAND.NAME} could not read this chat's Linear issues (${error instanceof Error ? error.message : String(error)}). Pass --issue-id <id>.`,
+    );
   } finally {
     await connection?.close();
   }
@@ -7795,8 +7799,14 @@ async function buildCliPlanReadingSessionLinearIssues(parsed: { command: string[
     return buildCliPlan(parsed.command, parsed.options);
   } catch (error) {
     if (!(error instanceof SessionLinearIssuesNeeded)) throw error;
+    // Held for this one rebuild only: a process that runs many commands
+    // (tests, ADE MCP) must never reuse another command's chat issues.
     sessionLinearIssuesRead = await readSessionLinearIssueIds(parsed.options, error.chatSessionId);
-    return buildCliPlan(parsed.command, parsed.options);
+    try {
+      return buildCliPlan(parsed.command, parsed.options);
+    } finally {
+      sessionLinearIssuesRead = null;
+    }
   }
 }
 
@@ -7881,7 +7891,9 @@ function resolveLinearWriteCommand(
     // remains for the value, treat that positional as the value. Otherwise the
     // first positional is the issue id, also beside a value flag
     // (`comment ENG-22 -m "…"` must not land on the session's issue).
-    const positionalIsValue = !explicitValue && positionals.length <= 1;
+    // A lone `ENG-22` is the issue, never a one-word comment on another one.
+    const positionalIsValue = !explicitValue && positionals.length <= 1
+      && !(positionals.length === 1 && /^[A-Z][A-Z0-9]*-\d+$/.test(positionals[0]!));
     const sessionId = positionalIsValue || positionals.length === 0 ? sessionLinearIssueId() : null;
     issueId = sessionId ?? asString(positionals.shift() ?? null);
   }
@@ -11929,7 +11941,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     // worktree it defaults to that lane: $ADE_LANE_ID, else the lane whose
     // worktree the shell sits in.
     const laneId = readLaneId(args) ?? envLaneIdForLaneCommand();
-    const cwdWorktree = laneId ? null : callerLaneWorktreeRoot();
+    const cwdWorktree = laneId ? null : callerLaneWorktreeRoot(explicitProjectRoot);
     if (!laneId && !cwdWorktree) {
       throw new CliUsageError("prs create needs a lane. Pass --lane <id or name>, or run it inside the lane's worktree.");
     }
@@ -27169,10 +27181,6 @@ function buildLinearPlan(args: string[]): CliPlan {
     // (`--team ADE`) is never taken for the title.
     const fields = readLinearFieldFlags(args, "create");
     const base: JsonObject = {};
-    const sourceIssueId = readFlag(args, ["--standalone", "--no-link"])
-      ? null
-      : asString(readValue(args, ["--from", "--source", "--source-issue"])) ?? sessionLinearIssueId({ optional: true });
-    if (sourceIssueId) base.sourceIssueId = sourceIssueId;
     const relationFlags: Array<[string[], string]> = [
       [["--blocks"], "blocks"],
       [["--blocked-by"], "blocked_by"],
@@ -27181,6 +27189,11 @@ function buildLinearPlan(args: string[]): CliPlan {
     ];
     const relationFlag = relationFlags.find(([flags]) => readFlag(args, flags))?.[1];
     if (relationFlag) base.relation = relationFlag;
+    // A named relation needs its source issue; a plain "related" link can be left out.
+    const sourceIssueId = readFlag(args, ["--standalone", "--no-link"])
+      ? null
+      : asString(readValue(args, ["--from", "--source", "--source-issue"])) ?? sessionLinearIssueId({ optional: !relationFlag });
+    if (sourceIssueId) base.sourceIssueId = sourceIssueId;
     const teamKey = asString(readValue(args, ["--team", "--team-key"]))
       ?? teamKeyFromIdentifier(sourceIssueId)
       ?? teamKeyFromIdentifier(fields.parent);
@@ -43654,6 +43667,7 @@ function formatProofList(value: unknown): string {
         artifact.filePath ?? artifact.path ?? artifact.uri,
       ]),
       "(no artifacts)",
+      { fullColumns: ["path"] },
     ),
   ].join("\n");
 }

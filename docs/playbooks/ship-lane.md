@@ -445,8 +445,9 @@ EXPECTED_TREE=$(git merge-tree --write-tree "$MERGE_COMMIT_OID^1" "$QUALITY_VALI
 
 When the base did not move this equals `qualityValidatedTree`; when the PR
 merged behind a base that advanced cleanly, it is the tree GitHub should have
-written, so other PRs landing meanwhile do not read as a mismatch. For a rebase
-merge, use the base commit it was rebased onto in place of `^1`.
+written, so other PRs landing meanwhile do not read as a mismatch. A rebase
+merge replays each commit, which a merge of the tips does not always
+reproduce: when the base moved, record it as `merged-unvalidated-tree`.
 
 Only then may state become `done-clean`. A head mismatch is
 `merged-unvalidated-head`; a tree mismatch, or a merge-tree that exits non-zero

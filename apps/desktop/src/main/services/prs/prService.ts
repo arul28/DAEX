@@ -6452,7 +6452,7 @@ export function createPrService({
     body: string;
     draft: boolean;
   }): Promise<{ pr: any; existing: boolean }> => {
-    type GraphqlPr = { id?: unknown; number?: unknown; url?: unknown; title?: unknown; body?: unknown; state?: unknown; isDraft?: unknown; headRepositoryOwner?: { login?: unknown } | null };
+    type GraphqlPr = { id?: unknown; number?: unknown; url?: unknown; title?: unknown; body?: unknown; state?: unknown; isDraft?: unknown; headRepository?: { id?: unknown } | null };
     const toRestShape = (node: GraphqlPr) => ({
       number: Number(node.number),
       html_url: asString(node.url),
@@ -6463,20 +6463,19 @@ export function createPrService({
       draft: node.isDraft === true,
       merged_at: null,
     });
-    const prFields = "id number url title body state isDraft headRepositoryOwner { login }";
+    const prFields = "id number url title body state isDraft headRepository { id }";
     const lookup = await graphqlRequest<{
       repository?: { id?: unknown; pullRequests?: { nodes?: GraphqlPr[] | null } | null } | null;
     }>(
-      `query($owner:String!,$name:String!,$head:String!,$base:String!){ repository(owner:$owner,name:$name){ id pullRequests(headRefName:$head, baseRefName:$base, states:[OPEN], first:10){ nodes { ${prFields} } } } }`,
+      `query($owner:String!,$name:String!,$head:String!,$base:String!){ repository(owner:$owner,name:$name){ id pullRequests(headRefName:$head, baseRefName:$base, states:[OPEN], first:100){ nodes { ${prFields} } } } }`,
       { owner: input.repo.owner, name: input.repo.name, head: input.headBranch, base: input.baseBranch },
       { repo: input.repo },
     );
     const repositoryId = asString(lookup.repository?.id).trim();
     if (!repositoryId) throw new Error(`GitHub did not return ${input.repo.owner}/${input.repo.name}.`);
     // Same repo only: a fork's branch of the same name is someone else's PR.
-    const owner = input.repo.owner.toLowerCase();
     const open = (lookup.repository?.pullRequests?.nodes ?? []).find(
-      (node) => asString(node?.headRepositoryOwner?.login).toLowerCase() === owner,
+      (node) => asString(node?.headRepository?.id) === repositoryId,
     );
     if (open) return { pr: toRestShape(open), existing: true };
     const made = await graphqlRequest<{ createPullRequest?: { pullRequest?: GraphqlPr | null } | null }>(
@@ -9325,7 +9324,17 @@ export function createPrService({
       });
     });
 
-    const refreshed = await refreshOne(prId);
+    // The PR exists on GitHub and its row is filed: a refresh refused by a
+    // spent REST quota (the GraphQL fallback above) answers with the row.
+    let refreshed: PrSummary;
+    try {
+      refreshed = await refreshOne(prId);
+    } catch (error) {
+      const row = getRow(prId);
+      if (!isGithubRateLimitFailure(error) || !row) throw error;
+      logger.warn("prs.create_refresh_rate_limited", { prId, prNumber });
+      refreshed = rowToSummary(row);
+    }
     const withStack = withGithubStackMembership(refreshed) ?? refreshed;
     if (args.source === "agent") {
       attachNewStackLayerToParentChats({ prId, laneId: lane.id });
