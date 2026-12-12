@@ -323,6 +323,12 @@ function testsCall(args: Args): Call {
 }
 
 /** Each `ade apple` verb the cloud iPhone answers, as one `cloud_phone` call. The refusal lists these keys. */
+/** `snapshot` / `look`: the screen's text and elements. */
+function readScreenCall(args: Args): Call {
+  const find = flag(args, "--find");
+  return { action: "look", args: { ...(find ? { find } : {}), ...(args.flags.has("--full") ? { full: true } : {}) }, timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS, label: "read the screen" };
+}
+
 const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
   tunnel: tunnelCall,
   expo: expoPreviewCall,
@@ -455,12 +461,9 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
       label: `device state ${mode}`,
     };
   },
-  snapshot: (args) => {
-    const find = flag(args, "--find");
-    return { action: "look", args: { ...(find ? { find } : {}), ...(args.flags.has("--full") ? { full: true } : {}) }, timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS, label: "read the screen" };
-  },
+  snapshot: readScreenCall,
   // The phone's own word for the same read.
-  look: (args, verb) => VERBS.snapshot!(args, verb),
+  look: readScreenCall,
   // Which app is in front: the screen text's first line names it.
   foreground: () => ({ action: "look", args: {}, timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS, label: "the app in front", format: foregroundText }),
   "tap-element": (args, verb) => {

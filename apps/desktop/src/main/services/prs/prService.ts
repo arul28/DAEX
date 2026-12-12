@@ -8951,6 +8951,14 @@ export function createPrService({
     return { ...lane, branchRef: checkedOut };
   };
 
+  /** GitHub's add: keeps the labels already there, so it never races another writer. */
+  const postPrLabels = (repo: GitHubRepoRef, prNumber: number, labels: string[]): Promise<unknown> =>
+    githubService.apiRequest({
+      method: "POST",
+      path: `/repos/${repo.owner}/${repo.name}/issues/${prNumber}/labels`,
+      body: { labels },
+    });
+
   const createFromLane = async (args: CreatePrFromLaneInternalArgs): Promise<PrSummary> => {
     const allLanes = await laneService.list({ includeArchived: true, includeStatus: false });
     const recorded = allLanes.find((entry) => entry.id === args.laneId);
@@ -9118,11 +9126,7 @@ export function createPrService({
     }
 
     if (args.labels?.length) {
-      await githubService.apiRequest({
-        method: "POST",
-        path: `/repos/${repo.owner}/${repo.name}/issues/${prNumber}/labels`,
-        body: { labels: args.labels }
-      }).catch((error) => {
+      await postPrLabels(repo, prNumber, args.labels).catch((error) => {
         logger.warn("prs.labels_failed", { prNumber, error: error instanceof Error ? error.message : String(error) });
       });
     }
@@ -13530,11 +13534,7 @@ export function createPrService({
       const labels = [...new Set((Array.isArray(args.labels) ? args.labels : []).map((label) => String(label).trim()).filter(Boolean))];
       if (!labels.length) throw new Error("At least one label is required.");
       const target = resolvePrTarget(args.prId);
-      await githubService.apiRequest({
-        method: "POST",
-        path: `/repos/${target.repo.owner}/${target.repo.name}/issues/${target.prNumber}/labels`,
-        body: { labels },
-      });
+      await postPrLabels(target.repo, target.prNumber, labels);
       // The labels are on GitHub now: a failed local refresh must not read as "not added".
       await refreshAfterMutation(target, { hot: false }).catch((error: unknown) => {
         logger.warn("prs.labels_refresh_failed", { prNumber: target.prNumber, error: error instanceof Error ? error.message : String(error) });

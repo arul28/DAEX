@@ -103,7 +103,7 @@ export function linearLifecycleToolBuilders(tracker: () => IssueTracker | null):
         const issues = tracker();
         if (!issues) return NOT_AVAILABLE;
         try {
-          await assertLinearCommentNotMirrored(() => issues.fetchCommentGithubSync(commentId), { allowPublic });
+          await assertLinearCommentNotMirrored(() => issues.fetchCommentGithubSync(commentId), allowPublic === true);
           await issues.updateComment(commentId, body);
           return { success: true, commentId, message: "Updated the comment. To undo, edit it again with its old text." };
         } catch (error) {

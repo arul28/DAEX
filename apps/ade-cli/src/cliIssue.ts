@@ -168,7 +168,7 @@ export function buildIssuePlan(args: string[]): CliPlan {
   if (command === "comment") {
     // A Linear issue synced to GitHub mirrors the comment there; the brain
     // refuses it unless the caller opts in.
-    const allowPublic = readConsentFlag(argv, ["--allow-public"]);
+    const allowPublic = readConsentFlag(argv, "--allow-public");
     const reference = requireValue(firstPositional(argv), "issue reference");
     const body = readTextOrFileOption(argv, ["--body", "--text", "-m"], ["--body-file"])
       ?? firstPositional(argv);

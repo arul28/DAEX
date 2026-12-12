@@ -285,7 +285,7 @@ import { memoryPressureReader } from "../machineStats/memoryPressure";
 import { readMemoryHogs, stopProcessGroup } from "../machineStats/memoryHogs";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { parseLinearGraphQLInput } from "../cto/linearGraphQLInput";
-import { assertLinearCommentNotMirrored } from "../cto/linearGithubSyncGuard";
+import { allowPublicFrom, assertLinearCommentNotMirrored } from "../cto/linearGithubSyncGuard";
 import type { CtoMemoryTags } from "../cto/ctoMemoryService";
 import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopyResult } from "../../../shared/ctoAccountCopy";
 import { launchAgentChatCli } from "../chat/agentChatCliLaunch";
@@ -4476,11 +4476,11 @@ function buildLinearIssueTrackerDomainService(runtime: AdeRuntime): OpaqueServic
     // A comment on a GitHub-synced issue posts to GitHub too: refused unless
     // the caller opts in with `{ allowPublic: true }` (`--allow-public`).
     async createComment(issueId: string, body: string, options?: unknown) {
-      await assertLinearCommentNotMirrored(() => tracker.fetchIssueGithubSync(issueId), options);
+      await assertLinearCommentNotMirrored(() => tracker.fetchIssueGithubSync(issueId), allowPublicFrom(options));
       return tracker.createComment(issueId, body);
     },
     async updateComment(commentId: string, body: string, options?: unknown) {
-      await assertLinearCommentNotMirrored(() => tracker.fetchCommentGithubSync(commentId), options);
+      await assertLinearCommentNotMirrored(() => tracker.fetchCommentGithubSync(commentId), allowPublicFrom(options));
       return tracker.updateComment(commentId, body);
     },
     async getConnectionStatus() {

@@ -206,7 +206,7 @@ export function createLinearIssueTrackerAdapter(tracker: IssueTracker): IssueTra
         const issue = await tracker.fetchIssueById(ref.identifier);
         if (!issue) throw new IssueTrackerError("linear", "comment", "not-found", `Linear issue ${ref.identifier} was not found.`);
         // The detail read already says whether Linear mirrors it to GitHub.
-        await assertLinearCommentNotMirrored(async () => issue.githubSync ?? await tracker.fetchIssueGithubSync(issue.id), options);
+        await assertLinearCommentNotMirrored(async () => issue.githubSync ?? await tracker.fetchIssueGithubSync(issue.id), options?.allowPublic === true);
         await tracker.createComment(issue.id, body);
       });
     },

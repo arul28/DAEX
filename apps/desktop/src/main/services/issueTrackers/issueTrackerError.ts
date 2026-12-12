@@ -1,5 +1,6 @@
 import type { IssueTrackerErrorReason, IssueTrackerKind } from "../../../shared/types/issueTrackers";
 import { parseJiraError } from "../../../shared/jiraErrors";
+import { carryExpected } from "../../../shared/expectedError";
 
 export class IssueTrackerError extends Error {
   readonly name = "IssueTrackerError";
@@ -59,7 +60,8 @@ export function normalizeIssueTrackerError(
     : typeof value.retryAt === "number" && Number.isFinite(value.retryAt)
       ? new Date(value.retryAt).toISOString()
       : undefined;
-  return new IssueTrackerError(tracker, operation, reason, message, retryAt, { cause: error });
+  // A refusal the caller can act on (the Linear GitHub-sync guard) stays expected.
+  return carryExpected(error, new IssueTrackerError(tracker, operation, reason, message, retryAt, { cause: error }));
 }
 
 export async function withIssueTrackerError<T>(

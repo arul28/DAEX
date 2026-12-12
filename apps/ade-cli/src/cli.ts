@@ -82,6 +82,7 @@ import {
   extractMachineTargeting,
   FREE_TEXT_VALUE_FLAGS,
   flagNamesOutsideFreeText,
+  wordIndexOutsideFreeText,
   formatMachineFanOut,
   formatMachinesRoster,
   isCloudLaneMachineSelector,
@@ -3588,20 +3589,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat rewind-files <session> --message <user-message-id> --dry-run
                                                     Preview or apply file/context rewind
     $ daex chat subagents <session> --text          List child agents for a chat
-    $ daex chat scheduled-work pause <session>       Pause this agent session's durable wakeups/cron/loops
-    $ daex chat scheduled-work resume <session>      Re-arm them
-    $ daex chat scheduled-work status <session>      Inspect pause state + next armed wake (resume to re-arm)
-    $ daex chat scheduled-work list [session]        List durable jobs (--all includes recent history)
     $ daex chat scheduled-work create --in 12m --prompt "<text>"
-                                                    Relative one-shot; supports s, m, h, d, w
-    $ daex chat scheduled-work create --at "2026-07-23T01:05:00-04:00" --prompt "<text>"
-                                                    Absolute one-shot; offset or Z is required
-    $ daex chat scheduled-work create --cron "<expr>" --prompt "<text>" [--once]
-                                                    Cron uses the brain machine's local timezone
-                                                    Optional: --reason "<text>" --session <id>
-    $ daex chat scheduled-work cancel <session> <id>  Cancel one job; Claude crons also request CronDelete
-                                                    <session> is the chat that owns the job (first), <id> the job id;
-                                                    also --session <s> --id <id>. Inside a chat, 'cancel <id>' is enough.
+                                                    Wake a chat later; also list, cancel, status, pause, resume
+                                                    (daex chat scheduled-work --help)
     $ daex new chat --mode cli --lane <lane> --provider claude --model claude-opus-5-5 --parent <session> --type subagent --reasoning-effort ultracode --prompt "fix"
                                                     Start a tracked provider CLI session
     $ daex chat attach-linear-issue <session> --issue-id ENG-431
@@ -3827,10 +3817,12 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Optional: --reason "<text>"
     $ daex chat scheduled-work list [session] [--all]
                                                     Jobs (--all adds finished ones); shows each id
-    $ daex chat scheduled-work cancel <id>           Cancel one of this chat's jobs
+    $ daex chat scheduled-work cancel <id>           Cancel one of this chat's jobs (Claude crons
+                                                    also request CronDelete)
     $ daex chat scheduled-work cancel <session> <id> Or name the chat (also --session <s> --id <id>)
-    $ daex chat scheduled-work status|pause|resume <session>
-                                                    Inspect, pause or re-arm a chat's wakeups
+    $ daex chat scheduled-work status <session>      Pause state and the next armed wake
+    $ daex chat scheduled-work pause|resume <session>
+                                                    Pause a chat's wakeups, crons and loops, or re-arm them
 `,
   "chat recover": `${ADE_BANNER}
   Chat recovery
@@ -7554,8 +7546,8 @@ function isCommandTextValue(
   return Boolean(next && next !== "--" && !next.startsWith("-"));
 }
 
-/** Label names, split on commas as `gh pr edit --add-label` does, trimmed and deduped. */
-function splitPrLabels(values: readonly string[]): string[] {
+/** `a,b` lists (as `gh pr edit --add-label` takes them), trimmed and deduped. */
+function splitCommaList(values: readonly string[]): string[] {
   return [...new Set(values.flatMap((value) => value.split(",")).map((label) => label.trim()).filter(Boolean))];
 }
 
@@ -7566,7 +7558,7 @@ function readPrLabelValues(args: string[], names: readonly string[]): string[] |
   if (swallowed >= 0) throw new CliUsageError(`${args[swallowed]} needs a label name.`);
   const values = readRepeatedValues(args, names);
   if (!values.length) return null;
-  const labels = splitPrLabels(values);
+  const labels = splitCommaList(values);
   if (!labels.length) throw new CliUsageError(`${names[0]} needs a label name.`);
   return labels;
 }
@@ -7778,10 +7770,8 @@ function resolveLinearWriteCommand(
  * A consent switch (`--allow-public`) typed as its own word: never after `--`
  * (literal text) and never as a value flag's value (`-m --allow-public`).
  */
-export function readConsentFlag(args: string[], names: readonly string[]): boolean {
-  const end = firstTerminatorIndex(args);
-  const index = args.findIndex((arg, at) =>
-    (end < 0 || at < end) && names.includes(arg) && !VALUE_CARRIER_FLAGS.has(args[at - 1] ?? ""));
+export function readConsentFlag(args: string[], name: string): boolean {
+  const index = wordIndexOutsideFreeText(args, name);
   if (index < 0) return false;
   args.splice(index, 1);
   return true;
@@ -7958,7 +7948,7 @@ const FUSED_TARGET_FLAG = /^--(machine|lane|project|project-root|workspace-root|
  */
 const PARSED_SWITCHES: ReadonlySet<string> = new Set(["--text", "--json", "--compact", "--pretty", "--headless", "--no-socket"]);
 /** The output switches `parseCliArgs` takes anywhere in the command (the rest only before it). */
-const OUTPUT_SWITCHES: ReadonlySet<string> = new Set(["--text", "--json", "--compact", "--pretty"]);
+const ANYWHERE_OUTPUT_SWITCHES: ReadonlySet<string> = new Set(["--text", "--json", "--compact", "--pretty"]);
 
 /**
  * `"--machine X --lane Y"` or `"--device iPhone 17 Pro"` quoted as one word (a
@@ -11975,8 +11965,8 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     };
   if (sub === "body" || sub === "update-body") {
     // One source of text: a second one would be dropped without a word.
-    const textFlags = ["--body", "--body-file", "--file"].filter((flag) => args.some((arg) => arg === flag || arg.startsWith(`${flag}=`)));
-    if (textFlags.length > 1 || args.filter((arg) => textFlags.some((flag) => arg === flag || arg.startsWith(`${flag}=`))).length > 1) {
+    const isTextFlag = (arg: string) => ["--body", "--body-file", "--file"].some((flag) => arg === flag || arg.startsWith(`${flag}=`));
+    if (args.filter(isTextFlag).length > 1) {
       throw new CliUsageError("prs body takes one of --body, --body-file or --file.");
     }
     // The text first, so a file path is never read as the PR.
@@ -12230,10 +12220,10 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     const extra = collectGenericObjectArgs(args);
     const id = requireValue(prId ?? firstPositional(args), "prId");
     // A typo (`--lable=x`) must not read as "no labels" and clear them all.
-    const unknown = args.find((entry) => entry !== "--" && entry.startsWith("-") && !OUTPUT_SWITCHES.has(entry));
+    const unknown = args.find((entry) => entry !== "--" && entry.startsWith("-") && !ANYWHERE_OUTPUT_SWITCHES.has(entry));
     if (unknown) throw new CliUsageError(`prs labels: unknown option ${unknown}. Labels go as words, a,b, or --label <name>.`);
     const positional = args.filter((entry) => entry !== "--" && !entry.startsWith("-"));
-    const labels = [...new Set([...flagged, ...splitPrLabels(positional)])];
+    const labels = [...new Set([...flagged, ...splitCommaList(positional)])];
     // `add` keeps every label already there; `set` replaces them, and
     // removing every label takes --clear.
     if (clear && (mode !== "set" || labels.length)) throw new CliUsageError("prs labels: --clear goes alone with set: daex prs labels set <pr> --clear.");
@@ -25054,14 +25044,13 @@ function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote
       throw new CliUsageError("secrets exec needs the command after `--`: daex secrets exec [--env NAME] -- npm run deploy");
     }
     const nameValues = readRepeatedValues(args, ["--env", "--name"]);
-    const splitNames = (value: string) => value.split(",").map((name) => name.trim()).filter(Boolean);
     // An empty selector must never widen to "every secret", or drop silently.
-    if (nameValues.some((value) => !splitNames(value).length)) throw new CliUsageError("secrets exec --env needs a secret name.");
-    const names = [...new Set(nameValues.flatMap(splitNames))];
+    if (nameValues.some((value) => !splitCommaList([value]).length)) throw new CliUsageError("secrets exec --env needs a secret name.");
+    const names = splitCommaList(nameValues);
     const timeoutValue = readValue(args, ["--timeout"]);
     // Anything else before `--` is refused: a typo such as `--only NAME` was
     // skipped and the command got every secret.
-    const leftover = args.find((arg) => arg !== "--" && !OUTPUT_SWITCHES.has(arg));
+    const leftover = args.find((arg) => arg !== "--" && !ANYWHERE_OUTPUT_SWITCHES.has(arg));
     if (leftover !== undefined) {
       throw new CliUsageError(
         leftover.startsWith("-")
@@ -26522,10 +26511,10 @@ function formatLinearIssueText(result: unknown, fallbackId: string): string {
     ? issue.githubSync
       .filter(isRecord)
       .map((sync) => {
+        // A sync Linear reports without its repo is still a mirror.
         const repo = asString(sync.repo);
-        return repo ? (typeof sync.number === "number" ? `${repo}#${sync.number}` : repo) : null;
+        return repo ? (typeof sync.number === "number" ? `${repo}#${sync.number}` : repo) : "an unknown repo";
       })
-      .filter((entry): entry is string => Boolean(entry))
     : [];
   const facts = renderKeyValues(
     `${asString(issue.identifier) ?? fallbackId}  ${asString(issue.title) ?? ""}`.trimEnd(),
@@ -26764,7 +26753,7 @@ function buildLinearPlan(args: string[]): CliPlan {
   if (sub === "comment") {
     // An issue synced to GitHub mirrors the comment there; the brain refuses
     // it unless the caller opts in.
-    const allowPublic = readConsentFlag(args, ["--allow-public"]);
+    const allowPublic = readConsentFlag(args, "--allow-public");
     const { issueId, value } = resolveLinearWriteCommand(args, ["--body", "--text", "-m", "--message"]);
     const body = requireValue(value, "comment body");
     return {
@@ -26899,7 +26888,7 @@ function buildLinearPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "comment-edit" || sub === "edit-comment") {
-    const allowPublic = readConsentFlag(args, ["--allow-public"]);
+    const allowPublic = readConsentFlag(args, "--allow-public");
     const commentId = requireValue(asString(readValue(args, ["--comment-id", "--comment"]) ?? firstPositional(args)), "comment id (`daex linear issue-comments <issue> --json` lists them)");
     let body = asString(readTextOrFileOption(args, ["--body", "-m", "--message"], ["--body-file"]) ?? null);
     if (!body) {

@@ -209,10 +209,10 @@ export type LinearIssuePullRequest = {
 
 /** A GitHub issue a Linear issue syncs with (Linear `syncedWith`): its comments post there too. */
 export type LinearIssueGithubSync = {
-  /** "owner/name". */
-  repo: string;
+  /** "owner/name"; null when Linear did not say which repository. */
+  repo: string | null;
   number: number | null;
-  url: string;
+  url: string | null;
 };
 
 export type NormalizedLinearIssue = {

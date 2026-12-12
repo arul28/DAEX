@@ -155,8 +155,8 @@ export function linearGithubSyncFrom(syncedWith: unknown): LinearIssueGithubSync
     const name = metadata ? asString(metadata.repo) : null;
     const number = metadata ? asFiniteNumber(metadata.number) : null;
     // A sync Linear reports without its repo still counts: it is still a mirror.
-    const repo = owner && name ? `${owner}/${name}` : "an unknown GitHub repository";
-    const url = owner && name ? `https://github.com/${owner}/${name}${number != null ? `/issues/${number}` : ""}` : "";
+    const repo = owner && name ? `${owner}/${name}` : null;
+    const url = repo ? `https://github.com/${repo}${number != null ? `/issues/${number}` : ""}` : null;
     const key = `${repo}#${number ?? ""}`;
     if (seen.has(key)) continue;
     seen.add(key);
