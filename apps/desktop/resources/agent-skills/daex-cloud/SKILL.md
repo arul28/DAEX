@@ -242,6 +242,13 @@ or `daex chat message` to a chat on a sleeping cloud computer wakes it and sends
 (a wake uses credits, except on a Small); a read (`daex chat read`) does not, and
 names the `daex cloud wake <id>` to run. A subagent's report to its parent on a
 sleeping cloud computer wakes it too.
+Is a computer usable? `daex cloud health <machine> --text` (read-only, wakes
+nothing, no card): state, awake since, restarts, memory and disk, whether its
+brain answers over sync, its build, and whether it resumed its memory or booted
+cold. `daex doctor --machine <name>` is the same read for any machine (exit 1
+when its brain doesn't answer). To use it now: `daex cloud wake <machine> --wait
+[--timeout 5m]` wakes it, then waits until its brain answers (exit 1 if not in
+time); don't loop on `status` yourself.
 `daex cloud work-state` lists the lanes with work not pushed yet. Freeing a computer (keeping its lane) is refused while the agent works: stop it or wait.
 With nobody there you cannot change a size: ask with `daex cloud resize --request`, as in Never.
 Out of memory on a Linux cloud computer (a DAEX note says its memory guard stopped a process; "Killed" or exit 137 alone can be a timeout): don't narrow the check; run `daex cloud resize --request --size <next size> --reason "<what ran out of memory>"` (Small → Medium; 8 GB → X-Large).

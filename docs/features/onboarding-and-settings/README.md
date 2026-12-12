@@ -162,6 +162,9 @@ Renderer components are under `renderer/components/`.
   `main/services/projects/desktopProjectRecords.ts`: one display name and icon
   per repository across the account (`repo:<origin>` rows; last writer wins).
 - `projects/CreateProjectForm.tsx`: new empty project.
+- `apps/ade-cli/src/services/projects/projectRegistry.ts`,
+  `projectRegistrationRefusal.ts`: the machine registry and the
+  `project_not_registered` refusal (see [Where state lives](#where-state-lives)).
 - Opening a project with no own computer online binds the tab to DAEX Cloud
   (`openAdeCloudProject` in `renderer/state/appStore.ts`; tab helpers in
   `renderer/state/adeCloudTabs.ts`).
@@ -371,6 +374,15 @@ Renderer components are under `renderer/components/`.
   project move all write `projects.json`. Each write
   (`ProjectRegistry.mutate`) holds `projects.json.lock`, reads fresh and
   appends to `projects.journal.jsonl`.
+- **Only a person adds a project.** Add project in the app and `daex projects
+  add <path>` (`cli-explicit`, the same settings) are the only ways. The CLI's
+  own lookup of the folder it runs in sends `projects.add` with
+  `requireRegistered: true`; the brain answers a registered folder (a lane
+  worktree folds into its project) and refuses any other with
+  `project_not_registered`, registering nothing. The CLI prints how to add it
+  and never retries on an in-process brain. With `--socket` and an inherited
+  `ADE_PROJECT_ROOT` that differs from the current folder's project, the CLI
+  warns which one it uses.
 - **Project ids** hash the folder as this machine resolves it. When that
   differs from the stored id, the stored id becomes an alias in
   `project-aliases.json`.

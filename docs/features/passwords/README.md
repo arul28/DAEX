@@ -99,7 +99,7 @@ Passkey private keys are never shown.
 | `daex browser signup [--account <u>]` | Makes a strong password sized to the field (refuses boxes under 12 characters), types and verifies it, then saves the login for the exact origin. |
 | `daex code --site <host>` | The site's current authenticator code, never the key. |
 | `daex code wait --site <host> [--from messages]` | The code now, or the next one texted to the person's Mac. |
-| `daex secrets exec [--env NAME] -- <cmd>` | Runs the command with the project's secrets, output masked. Any other option before `--` is refused, so a typo never injects every secret. |
+| `daex secrets exec [--env NAME] [--cwd <dir>] [--raw] -- <cmd>` | Runs the command with the project's secrets, output masked; `--cwd` runs it in a folder of the project or its lanes, `--raw` (`--stdout-only`) prints only the masked stdout (masked stderr to stderr, the command's exit code kept). Any other option before `--` is refused, so a typo never injects every secret. |
 
 The **secure sign-in card** (`passwords.requestLogin`) takes the login (**Save &
 sign in**) or **Enter it myself in the browser**; answers never reach the
@@ -160,7 +160,14 @@ that has its own secret of that name is refused, for a new secret too.
 `daex secrets get` is the person's; an agent is refused.
 
 `daex secrets exec` runs the command in the brain, inside the project or one of
-its lanes on this computer (a relayed call is refused); values go only into the
+its lanes on this computer (a relayed call is refused). `--cwd` (default: the
+shell's folder) is checked with links resolved on both sides
+(`secretExec.ts` `cwdWithinAllowedRoots`): a link pointing out of the project,
+a `..` step or another machine's UNC share is refused, and the command runs in
+the resolved folder (a mapped Windows drive keeps its drive spelling, since
+`cmd.exe` refuses a UNC folder). `--raw` returns stdout and stderr byte for
+byte as the brain masked them, and names on stderr any secret too short to
+mask. Values go only into the
 child's environment; output masks each value as `[secret]`, also in base64,
 base64url and URL-encoded forms (values under 8 characters are not masked). A
 timeout stops the whole process tree. Masking is best effort, which is why DAEX
