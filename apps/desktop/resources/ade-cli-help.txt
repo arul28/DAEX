@@ -1151,6 +1151,8 @@ Linear workflows
   the Linear credentials — the CLI never needs a Linear token. When DAEX launches
   an agent with an attached issue it injects $ADE_CHAT_SESSION_ID and
   $ADE_LINEAR_ISSUE_IDS, so the agent can read and write its issue with no ids.
+  Without $ADE_LINEAR_ISSUE_IDS, the chat's one attached issue is used; with
+  several attached, pass --issue-id.
 
     $ daex linear attach --this-session --issue-id ENG-431
                                                     Attach an issue to the current CLI session
@@ -1744,6 +1746,7 @@ Apple Development
     $ daex apple fill-element --identifier email --value ada@example.com
     $ daex apple wait-for-element --label Welcome --timeout-ms 8000
     $ daex apple wait-for-element --label Spinner --gone
+    $ daex apple wait-for-element --text "Hello v2" --exact  Whole text only (a Fast Refresh check)
     $ daex apple assert-visible --label "Order confirmed"
     $ daex apple proof-bundle --caption "<what>"  Screenshot plus proof metadata
 
