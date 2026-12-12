@@ -24,7 +24,7 @@ import { BRAND } from "../../../shared/brand";
 /** A machine, and what an update would stop on it. */
 export type MachineWithImpact = ConnectedMachine & { impact: UpdateImpact };
 
-function counted(count: number, one: string, many: string): string {
+export function counted(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
 }
 
@@ -75,6 +75,16 @@ function windowLossLines(impact: UpdateImpact): string[] {
     ...(unsaved > 0 ? [`${counted(unsaved, "file has", "files have")} unsaved edits that may be lost`] : []),
     ...(impact.voiceDictationActive ? ["Voice dictation stops"] : []),
   ];
+}
+
+/** Nothing on the machine that an update would interrupt or discard, as far as it could tell. */
+export function hasNoActiveWork(impact: UpdateImpact): boolean {
+  return impact.checked
+    && impact.chats.length === 0
+    && impact.cliSessions + impact.terminals === 0
+    && (impact.unsavedEditors ?? 0) === 0
+    && impact.voiceDictationActive !== true
+    && impact.busyWithoutDetail !== true;
 }
 
 /** Chats ADE can queue to continue after a restart: all but personal chats. */

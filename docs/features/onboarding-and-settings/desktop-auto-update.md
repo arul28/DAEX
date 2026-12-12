@@ -414,9 +414,14 @@ Beta is an update track of the normal install, not a separate app: same
     where you left off", This computer's row (chats and whether they
     continue, terminals, unsaved files, dictation, phones) and an `Update`
     box per outdated machine; the button says `Apply anyway (~3 s)` when work
-    is running. A person who confirms that dialog gets the apply even with
-    unsaved files or dictation, as a manual full update does; automatic
-    applies always wait for them. The top banner never shows for a fast layer.
+    is running. Unsaved files and dictation hold every fast apply in the main
+    process except one a person confirmed on this computer after being told
+    unsaved edits may be lost (`unsavedWorkConfirmed`: this dialog, the app
+    menu's install dialog, or the update-required screen), as a manual full
+    update does. Automatic applies, the one-click apply and reload, and
+    remote or CLI requests (`requestedRemotely`) keep the hold. A track
+    switch shipped as a layer installs the same way (`via` in
+    `updateRestartAction`). The top banner never shows for a fast layer.
     Settings › General shows one status line when a layer runs, for example
     `1.2.145-beta.1 · fast update · 3h ago`; the time is when the layer was
     applied (`activated` in the layer store's `state.json`, recorded by

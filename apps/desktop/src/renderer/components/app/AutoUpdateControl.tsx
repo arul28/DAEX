@@ -468,9 +468,9 @@ export function AutoUpdateControl() {
           ) : null}
           {effectiveStatus === "installing" ? (
             <span>
-              {snapshot.updateKind === "layer_renderer_only"
+              {restartAction.via === "reload"
                 ? "Reloading…"
-                : snapshot.updateKind === "layer_fast"
+                : restartAction.via === "apply"
                   ? "Applying update…"
                   : `${BRAND.NAME} will quit and reopen`}
             </span>

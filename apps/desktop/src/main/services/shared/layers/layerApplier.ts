@@ -921,7 +921,10 @@ export function activateStagedLayerRelease(options: {
   // when the second fails, so a release never half-applies.
   const before = plan.map((step) => {
     const state = step.store.readState();
-    return { step, previous: { current: state.current, previousGood: [...state.previousGood] } };
+    return {
+      step,
+      previous: { current: state.current, previousGood: [...state.previousGood], ...(state.activated ? { activated: state.activated } : {}) },
+    };
   });
   const done: typeof before = [];
   for (const entry of before) {

@@ -521,7 +521,7 @@ export type LayerStore = {
    * multi-component apply has to undo (another component failed to activate).
    * Floors, strikes and quarantine are left as they are.
    */
-  restoreActivation: (previous: { current: string | null; previousGood: readonly string[] }) => LayerState;
+  restoreActivation: (previous: { current: string | null; previousGood: readonly string[]; activated?: LayerState["activated"] }) => LayerState;
   recordStrike: (
     layerId: string,
     reason: string,
@@ -1053,12 +1053,15 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     });
   });
 
-  const restoreActivation = (previous: { current: string | null; previousGood: readonly string[] }): LayerState => withStateLock(() => {
+  const restoreActivation: LayerStore["restoreActivation"] = (previous) => withStateLock(() => {
     const { state, safetyLimitsLost } = readStateWithStatus();
     if (safetyLimitsLost) return state;
     const current = previous.current && !state.quarantined[previous.current] ? previous.current : null;
+    // The undone activation never happened: put back when `current` was applied.
+    const { activated: _undone, ...rest } = state;
     return writeState({
-      ...state,
+      ...rest,
+      ...(previous.activated ? { activated: previous.activated } : {}),
       current,
       previousGood: previous.previousGood.filter((id) => id !== current && !state.quarantined[id]).slice(0, MAX_PREVIOUS_GOOD),
     });

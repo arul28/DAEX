@@ -25,12 +25,11 @@ import {
   pinRingReleaseBatch,
   promoteRing,
   removeAccountFromRing,
-  setRingLayerOffer,
-  syncAutoRingRelease,
   summarizePinnedVersions,
   unpinRingRelease,
   type PinPlatformInput,
 } from "./rolloutRings";
+import { setRingLayerOffer, syncAutoRingRelease, type LayerOfferChange } from "./ringLayerOffers";
 import {
   ALL_PLATFORMS,
   ALL_RINGS,
@@ -47,6 +46,7 @@ import {
   normalizeRingName,
   normalizeTrack,
   normalizeVersion,
+  type UpdateTrack,
   type UpdatesTelemetryHooks,
 } from "./types";
 
@@ -136,6 +136,27 @@ function parsePinPlatformInput(entry: unknown): PinPlatformInput {
 /** An omitted platform means every pin of the ring; any other non-string is refused, never widened. */
 function layerOfferPlatformValid(value: unknown): boolean {
   return value === undefined || value === null || typeof value === "string";
+}
+
+/** One control event per changed ring pin: an offer set (keyed by its version) or cleared. */
+function emitLayerOfferChanges(
+  options: UpdatesAdminOptions,
+  action: "layer_offer_set" | "layer_offer_cleared",
+  key: { appId: string; track: UpdateTrack; ringName: string },
+  changed: readonly LayerOfferChange[],
+  now: number,
+): void {
+  const { appId, track, ringName } = key;
+  for (const change of changed) {
+    options.onControlEvent?.(
+      null,
+      { action, track, ring: ringName, platform: change.platform },
+      action === "layer_offer_set"
+        ? `${appId}:${track}:${ringName}:${change.platform}:${change.version ?? ""}`
+        : `${appId}:${track}:${ringName}:${change.platform}`,
+      now,
+    );
+  }
 }
 
 type PostAdminContext = {
@@ -265,14 +286,7 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
       onlyIfAuto: body.onlyIfAuto === true,
       now,
     });
-    for (const change of changed) {
-      options.onControlEvent?.(
-        null,
-        { action: "layer_offer_set", track, ring: ringName, platform: change.platform },
-        `${appId}:${track}:${ringName}:${change.platform}:${change.version ?? ""}`,
-        now,
-      );
-    }
+    emitLayerOfferChanges(options, "layer_offer_set", { appId, track, ringName }, changed, now);
     return json({ ok: true, changed });
   },
 
@@ -302,14 +316,7 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
     if (pinned.length > 0) {
       options.onControlEvent?.(null, { action: "release_pinned", track, ring: ringName }, `${appId}:${track}:${ringName}:${targetVersion}`, now);
     }
-    for (const change of changed) {
-      options.onControlEvent?.(
-        null,
-        { action: "layer_offer_set", track, ring: ringName, platform: change.platform },
-        `${appId}:${track}:${ringName}:${change.platform}:${change.version ?? ""}`,
-        now,
-      );
-    }
+    emitLayerOfferChanges(options, "layer_offer_set", { appId, track, ringName }, changed, now);
     return json({ ok: true, pinned, changed });
   },
 
@@ -329,14 +336,7 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
       auto: body.auto as boolean | undefined,
       now,
     });
-    for (const change of changed) {
-      options.onControlEvent?.(
-        null,
-        { action: "layer_offer_cleared", track, ring: ringName, platform: change.platform },
-        `${appId}:${track}:${ringName}:${change.platform}`,
-        now,
-      );
-    }
+    emitLayerOfferChanges(options, "layer_offer_cleared", { appId, track, ringName }, changed, now);
     return json({ ok: true, changed });
   },
 

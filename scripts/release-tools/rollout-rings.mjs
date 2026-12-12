@@ -75,8 +75,8 @@ Commands:
   set-layer-offer <stable|beta> <ring> <version> [--platform darwin|win32] [--auto] [--only-if-auto] [--repo owner/name] [--app daex]
       Offer the signed JS layers of GitHub tag v<version> to a ring's pin (never 'default'). Downloads
       layer-release.json and checks its Ed25519 signature against the baked keys first. --auto marks
-      the pin so the release pipeline may replace the offer with each new release; --only-if-auto
-      changes only pins already marked (what the pipeline runs).
+      the pin so the release pipeline (sync-auto-ring) moves it to each new release; --only-if-auto
+      changes only pins already marked.
 
   sync-auto-ring <stable|beta> <ring> <version> [--repo owner/name] [--app daex]
       What the release pipeline runs. If the ring (never 'default') has a pin marked --auto, moves it to

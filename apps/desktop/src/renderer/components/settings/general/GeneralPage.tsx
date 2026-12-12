@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowClockwise, ArrowRight, CircleNotch, Desktop, UserCircle, Wrench } from "@phosphor-icons/react";
-import { isFastLayerUpdateKind, type AppInfo } from "../../../../shared/types";
+import type { AppInfo } from "../../../../shared/types";
 import { updateTrackLabel } from "../../../../shared/updateTrack";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../../shared/machineIdentity";
 import { useAppStore } from "../../../state/appStore";
@@ -247,15 +247,15 @@ function AdeCard({ info, onOpenAdvanced }: { info: AppInfo | null; onOpenAdvance
   let state: React.ReactNode;
   if (isDev) state = "Dev build — updates are off";
   else if (ready && manual) state = `${snapshot.version} is available to download`;
-  else if (ready && isFastLayerUpdateKind(snapshot.updateKind) && !action.switchTo) state = `${snapshot.version} is ready`;
+  else if (ready && action.via !== "restart" && !action.switchTo) state = `${snapshot.version} is ready`;
   else if (ready) {
     state = action.switchTo
       ? `${updateTrackLabel(action.switchTo)} ${snapshot.version} is downloaded`
       : `${snapshot.version} is downloaded`;
   } else if (snapshot.status === "installing") {
-    state = snapshot.updateKind === "layer_renderer_only"
+    state = action.via === "reload"
       ? "Reloading to apply the update…"
-      : snapshot.updateKind === "layer_fast"
+      : action.via === "apply"
         ? "Applying update…"
         : `${BRAND.NAME} is restarting to apply the update…`;
   } else if (snapshot.status === "downloading") {
@@ -265,9 +265,9 @@ function AdeCard({ info, onOpenAdvanced }: { info: AppInfo | null; onOpenAdvance
   else if (snapshot.lastCheckedAt) state = `Up to date — checked ${formatCheckTime(snapshot.lastCheckedAt)}`;
   else state = "Up to date";
 
-  const applyingLabel = snapshot.updateKind === "layer_renderer_only"
+  const applyingLabel = action.via === "reload"
     ? "Reloading…"
-    : snapshot.updateKind === "layer_fast"
+    : action.via === "apply"
       ? "Applying update…"
       : "Restarting…";
 

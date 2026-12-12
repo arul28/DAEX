@@ -3551,8 +3551,10 @@ export function createAutoUpdateService({
   }
 
   /**
-   * Applies a staged fast layer. Unsaved editors and dictation always block (a
-   * reload or relaunch would lose them); an automatic apply re-checks True Idle.
+   * Applies a staged fast layer. Unsaved editors and dictation hold it (a
+   * reload or relaunch would lose them) unless a person on this computer
+   * confirmed that loss (`unsavedWorkConfirmed`); an automatic apply
+   * re-checks True Idle.
    * A renderer-only layer reloads the windows in place; a Brain-only layer
    * restarts the Brain; a Desktop layer writes the pending install (workspace,
    * resumed chats, `automatic`) and relaunches. Any failure falls back to the
@@ -3561,7 +3563,12 @@ export function createAutoUpdateService({
   async function applyStagedFastLayer(
     staged: StagedLayerRelease,
     resumeChats: boolean,
-    options: { requestedRemotely?: boolean; closeAfterInstall?: boolean; automaticInstall?: boolean },
+    options: {
+      requestedRemotely?: boolean;
+      closeAfterInstall?: boolean;
+      automaticInstall?: boolean;
+      unsavedWorkConfirmed?: boolean;
+    },
   ): Promise<boolean> {
     if (!fastLayer) return false;
     resetAutoApplyTracking(true);
@@ -3571,13 +3578,15 @@ export function createAutoUpdateService({
       return false;
     }
     if (rolloutHalted) return false;
-    // Unsaved edits and dictation hold an automatic apply, and a renderer-only
-    // reload (one click, no dialog). A person who confirmed the install dialog
-    // for a relaunching layer was told unsaved edits may be lost, the same as
-    // a full update, which a manual install does not hold for them either.
-    const critical = automatic || staged.kind === "renderer_only"
-      ? await findBlockingCriticalSafety()
-      : null;
+    // Unsaved edits and dictation hold every apply except one a person
+    // confirmed on this computer after being told unsaved edits may be lost
+    // (the install dialog, the app menu, the update-required screen), as a
+    // manual full update does. A remote or CLI request and the one-click
+    // apply or reload keep the hold.
+    const lossConfirmedHere = options.unsavedWorkConfirmed === true
+      && !automatic
+      && options.requestedRemotely !== true;
+    const critical = lossConfirmedHere ? null : await findBlockingCriticalSafety();
     if (critical) {
       logger.info("autoUpdate.fast_layer_apply_blocked", { version: staged.version, outcome: critical });
       if (options.automaticInstall) {
@@ -3738,6 +3747,12 @@ export function createAutoUpdateService({
        * newly opened unsaved edits or dictation are never silently wiped.
        */
       automaticInstall?: boolean;
+      /**
+       * A person on this computer confirmed that unsaved edits may be lost
+       * (the install dialog, the app menu). Only a relaunching fast layer
+       * reads it; see `applyStagedFastLayer`.
+       */
+      unsavedWorkConfirmed?: boolean;
     } = {},
   ): Promise<boolean> {
     if (manualInstallOnly || cancellingTrackSwitch) return false;
