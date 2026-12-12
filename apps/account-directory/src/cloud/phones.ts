@@ -475,6 +475,57 @@ function recentPhonesOf(rows: readonly PhoneRow[], now: number, withProvider = f
   }));
 }
 
+/** Authoritative Cloud iPhone usage today (UTC) across all account sessions overlapping the current UTC day. */
+function usageTodayUtcOf(
+  rows: readonly PhoneRow[],
+  now: number,
+  activeReservations: readonly Pick<StartReservationRow, "slot" | "requested_minutes">[] = [],
+): { seconds: number; minutes: number; committedSeconds: number } {
+  const startOfUtcDayMs = Date.UTC(
+    new Date(now).getUTCFullYear(),
+    new Date(now).getUTCMonth(),
+    new Date(now).getUTCDate(),
+  );
+  let totalSeconds = 0;
+  let liveRemainingSeconds = 0;
+  const liveSlots = new Set<string>();
+  for (const row of rows) {
+    const startedMs = row.created_at;
+    if (!Number.isFinite(startedMs)) continue;
+    const endedMs = row.state === "live" ? null : (row.ended_at ?? null);
+    const overlapsToday = startedMs >= startOfUtcDayMs || endedMs === null || endedMs >= startOfUtcDayMs;
+    if (row.state === "live") {
+      liveSlots.add(row.slot ?? CLOUD_PHONE_DEFAULT_SLOT);
+      const hardMax = phoneHardMaxAt(row.created_at, row.max_end_at);
+      const effectiveEnd = Math.min(hardMax, row.stop_at ?? hardMax);
+      liveRemainingSeconds += Math.max(0, Math.ceil((effectiveEnd - now) / 1000));
+    }
+    if (!overlapsToday) continue;
+    const rawSeconds = phoneSeconds(row, now);
+    if (rawSeconds <= 0) continue;
+    if (startedMs < startOfUtcDayMs) {
+      const effectiveEndMs = endedMs ?? now;
+      const todayOverlapSeconds = Math.max(0, Math.ceil((effectiveEndMs - startOfUtcDayMs) / 1000));
+      totalSeconds += Math.min(rawSeconds, todayOverlapSeconds);
+    } else {
+      totalSeconds += rawSeconds;
+    }
+  }
+  let reservedSeconds = 0;
+  for (const res of activeReservations) {
+    if (liveSlots.has(res.slot)) continue;
+    const mins = typeof res.requested_minutes === "number" && res.requested_minutes > 0
+      ? Math.min(CLOUD_PHONE_MAX_MINUTES, res.requested_minutes)
+      : CLOUD_PHONE_MAX_MINUTES;
+    reservedSeconds += mins * 60;
+  }
+  return {
+    seconds: totalSeconds,
+    minutes: Math.round((totalSeconds / 60) * 10) / 10,
+    committedSeconds: totalSeconds + liveRemainingSeconds + reservedSeconds,
+  };
+}
+
 /** Stops one phone at its provider and saves its end. Answers false when the provider refused (it is tried again later). */
 async function stopPhone(env: CloudEnv, userId: string, phoneId: string, now: number, why: string): Promise<boolean> {
   // Mark `stopping_at` BEFORE provider dispatch so concurrent `extendPhone` calls refuse to extend a stopping session.
@@ -744,6 +795,8 @@ type PhoneContext = {
   startRateMilli: number | null;
   /** Account's live credit usage in milli-credits at `now`, for exact multi-rate division. */
   liveUsedMilli: number;
+  /** Authoritative total Cloud iPhone usage today (UTC) across all account sessions + committed live/reserved time. */
+  usageTodayUtc: { seconds: number; minutes: number; committedSeconds: number };
 };
 
 /** The account, its usage and its live phone for `slot`: one provider read, and only when a phone is live in that slot. */
@@ -757,9 +810,14 @@ async function phoneContext(
   // Use a bounded NoMac label so long account IDs + valid slots stay usable, and defer validation to NoMac-only paths.
   const label = await resolvedPhoneLabelFor(userId, slot);
   const account = options.account ?? await loadAccount(env, userId, now);
-  // Batch period phones, any cross-period live phone for this slot, newest phone id, and live computers in ONE D1 round trip
-  // while resolving the account's phone start rate in parallel.
-  const [[periodRes, liveRes, newestRes, computersRes], startRateMilli] = await Promise.all([
+  const startOfUtcDayMs = Date.UTC(
+    new Date(now).getUTCFullYear(),
+    new Date(now).getUTCMonth(),
+    new Date(now).getUTCDate(),
+  );
+  // Batch period phones, any cross-period live phone for this slot, newest phone id, live computers, UTC-day usage rows,
+  // and active start reservations in ONE D1 round trip while resolving the account's phone start rate in parallel.
+  const [[periodRes, liveRes, newestRes, computersRes, todayRes, reservationsRes], startRateMilli] = await Promise.all([
     env.DB.batch([
       env.DB.prepare("select * from cloud_phones where user_id = ? and created_at >= ? order by created_at desc")
         .bind(userId, account.period_start),
@@ -769,10 +827,19 @@ async function phoneContext(
         .bind(userId),
       env.DB.prepare("select * from cloud_computers where user_id = ? and deleted_at is null")
         .bind(userId),
+      env.DB.prepare("select * from cloud_phones where user_id = ? and (created_at >= ? or ended_at >= ? or state = 'live')")
+        .bind(userId, startOfUtcDayMs, startOfUtcDayMs),
+      env.DB.prepare("select slot, requested_minutes, updated_at from cloud_phone_start_reservations where user_id = ? and deleted_tombstone = 0 and updated_at > ?")
+        .bind(userId, now - UNSURE_START_MS),
     ]),
     phoneStartRate(env, userId),
   ]);
+  const activeReservations = (reservationsRes?.results ?? []) as Array<Pick<StartReservationRow, "slot" | "requested_minutes">>;
   let rows = (periodRes?.results ?? []) as PhoneRow[];
+  const todayRowsById = new Map<string, PhoneRow>();
+  for (const row of (todayRes?.results ?? []) as PhoneRow[]) {
+    todayRowsById.set(row.phone_id, row);
+  }
   let live: PhoneContext["live"] = null;
   // The live phone for this slot may be from an earlier period (it ran across the turn).
   const liveRow = rows.find((row) => row.state === "live" && (row.slot ?? CLOUD_PHONE_DEFAULT_SLOT) === slot)
@@ -787,7 +854,10 @@ async function phoneContext(
       rows = await periodPhones(env, userId, account.period_start);
       // A stop saved `ended` while this read was in flight: the row's state wins over the older answer.
       const saved = rows.find((row) => row.phone_id === liveRow.phone_id)
-        ?? await env.DB.prepare("select state, stop_at, max_end_at from cloud_phones where phone_id = ?").bind(liveRow.phone_id).first<Pick<PhoneRow, "state" | "stop_at" | "max_end_at">>();
+        ?? await env.DB.prepare("select * from cloud_phones where phone_id = ?").bind(liveRow.phone_id).first<PhoneRow>();
+      if (saved) {
+        todayRowsById.set(liveRow.phone_id, saved);
+      }
       if (LIVE_STATES.has(read.session.state) && saved?.state === "live") {
         live = {
           ...read,
@@ -823,6 +893,7 @@ async function phoneContext(
     rows,
     startRateMilli,
     liveUsedMilli: credits.liveUsedMilli,
+    usageTodayUtc: usageTodayUtcOf([...todayRowsById.values()], now, activeReservations),
   };
 }
 
@@ -1258,6 +1329,7 @@ export async function routePhone(request: Request, path: string, env: RelayEnv, 
       abilities: context.live ? [...CLOUD_PHONE_PROVIDER_ABILITIES[context.live.where.provider]] : nextAbilities(env, picked),
       ...(context.live ? {} : abilitiesByRequest(env, picked, routesAsFree(context.account))),
       toolchains: await toolchainsOf(env, context, picked, now),
+      usageTodayUtc: context.usageTodayUtc,
       ...(chat && CLOUD_PHONE_CHAT_ID_PATTERN.test(chat) ? { chatUse: await chatUseOf(env, userId, chat, context.rows, now) } : {}),
     } satisfies CloudPhoneState);
   }
@@ -1474,6 +1546,9 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
     const phoneRow = rowRes?.results?.[0] as ExtendPhoneRow | undefined;
     if (!phoneRow || phoneRow.state !== "live" || phoneRow.stopping_at != null) {
       return fail("phone_not_running", "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
+    }
+    if (phoneRow.stop_at != null && now >= phoneRow.stop_at) {
+      return fail("phone_not_running", "Your DAEX Cloud iPhone reached its session time limit and has stopped.", 409);
     }
     const snapshotGen = Number((genRes?.results?.[0] as { gen?: number } | undefined)?.gen ?? 0);
     const liveRows = (liveRowsRes?.results ?? []) as Array<{ phone_id: string; provider: string | null; rate_milli: number | null; created_at: number }>;
@@ -1711,6 +1786,13 @@ async function startPhone(
   if (slot !== CLOUD_PHONE_DEFAULT_SLOT && maxPhones <= 1) {
     return fail("phone_limit_reached", "Only one DAEX Cloud iPhone can run at a time on this account.", 403);
   }
+  let requestedMaxMinutes = CLOUD_PHONE_MAX_MINUTES;
+  if (body.maxMinutes !== undefined) {
+    if (typeof body.maxMinutes !== "number" || !Number.isInteger(body.maxMinutes) || body.maxMinutes < 1 || body.maxMinutes > CLOUD_PHONE_MAX_MINUTES) {
+      return fail("bad_request", `maxMinutes must be a whole number from 1 to ${CLOUD_PHONE_MAX_MINUTES}.`, 400);
+    }
+    requestedMaxMinutes = body.maxMinutes;
+  }
   let device = readDevice(body.device);
   if (device === null) return fail("bad_request", `device is one of ${CLOUD_PHONE_DEVICES.join(", ")}.`, 400);
   const needs = cloudPhoneAbilitiesOf(body.needs);
@@ -1828,7 +1910,7 @@ async function startPhone(
     }
     let begun: Awaited<ReturnType<typeof startOnRoute>>;
     let priorLiveCount = 0;
-    let minutes = Math.min(CLOUD_PHONE_MAX_MINUTES, allowedMinutes(context.usage));
+    let minutes = Math.min(requestedMaxMinutes, allowedMinutes(context.usage));
     try {
       // Read unsure-start state, durable start reservations, any racing live phone in this slot, and live phones' slots/rates atomically after claiming.
       const [heldRes, slotLiveRes, liveRowsRes, reservationsRes] = await env.DB.batch([
@@ -1878,7 +1960,7 @@ async function startPhone(
       if (dividedAllowed <= 0) {
         return fail("phone_credits_out", "Your remaining DAEX Cloud credits aren't enough to run another concurrent cloud iPhone right now.", 402, { minutes: minutesOf(context.usage) });
       }
-      minutes = Math.min(CLOUD_PHONE_MAX_MINUTES, dividedAllowed);
+      minutes = Math.min(requestedMaxMinutes, dividedAllowed);
       // Record NoMac-eligible slots durably before calling the provider, conditioned on a live account,
       // without ever deleting an existing journal row if the account was deleted concurrently (#1).
       if (route.order.includes("nomac") && context.label && (slot !== CLOUD_PHONE_DEFAULT_SLOT || isHashedPhoneLabel(context.label))) {
@@ -1938,14 +2020,15 @@ async function startPhone(
       const effectiveMinutes = Math.min(providerMinutes, minutes);
       const rateMilli = res.rate_milli ?? context.startRateMilli;
       const phoneCreatedMs = isoMs(begun.started.session.created_at) ?? (begun.started.reused ? res.created_at : now);
-      const initialMaxEndAt = phoneCreatedMs + providerMinutes * 60_000;
+      // Bound `max_end_at` by `effectiveMinutes` too so allowance reconciliation or reservation replay can never widen a capped session.
+      const initialMaxEndAt = phoneCreatedMs + effectiveMinutes * 60_000;
       const revylInitialLimit = begun.provider === "revyl" && revylLeft != null
         ? Math.min(effectiveMinutes, Math.floor(revylLeft / (priorLiveCount + 1)))
         : effectiveMinutes;
       const initialStopAt = !PHONE_PROVIDERS[begun.provider].ownsTimeLimit
         ? Math.min(phoneCreatedMs + revylInitialLimit * 60_000, now + effectiveMinutes * 60_000)
-        : (priorLiveCount > 0 || effectiveMinutes < providerMinutes)
-          ? now + effectiveMinutes * 60_000
+        : (priorLiveCount > 0 || effectiveMinutes < providerMinutes || requestedMaxMinutes < CLOUD_PHONE_MAX_MINUTES)
+          ? Math.min(initialMaxEndAt, now + effectiveMinutes * 60_000)
           : null;
       const clearNomac = encodeUnsureStart("nomac", slot);
       const clearRevyl = encodeUnsureStart("revyl", slot);
@@ -2094,6 +2177,17 @@ async function startPhone(
       }, session.id, now);
     }
   }
+  // If reusing an already-running session under a stricter spend-cap ceiling, tighten (never widen) its deadline.
+  if (reused && session && body.maxMinutes !== undefined) {
+    const capDeadline = now + requestedMaxMinutes * 60_000;
+    await env.DB.prepare(`
+      update cloud_phones
+      set stop_at = min(coalesce(stop_at, ?), ?),
+          max_end_at = min(coalesce(max_end_at, ?), ?),
+          updated_at = ?
+      where phone_id = ? and user_id = ? and state = 'live'
+    `).bind(capDeadline, capDeadline, capDeadline, capDeadline, now, session.id, userId).run();
+  }
   const drive = await PHONE_PROVIDERS[provider].startAnswer(env, session, userId, now);
   if (drive instanceof Response) return drive;
   return json({ phone: summaryOfSession(session, null, null, slot), reused, token: drive.token, minutes: minutesOf(context.usage), apiBase: drive.apiBase, provider } satisfies CloudPhoneStart);
@@ -2115,10 +2209,10 @@ async function routePhoneCall(request: Request, env: RelayEnv, userId: string, p
   if (!slot) return fail("bad_request", "slot must be 1 to 16 lowercase letters, digits, _ or -.", 400);
   // Look up by explicit phoneId when provided (so multi-slot callers always hit their exact phone), else by slot.
   const row = typeof body.phoneId === "string" && body.phoneId
-    ? await env.DB.prepare("select phone_id, provider, provider_ref, device, ready_at, slot from cloud_phones where user_id = ? and phone_id = ? and state = 'live'")
-        .bind(userId, body.phoneId).first<Pick<PhoneRow, "phone_id" | "provider" | "provider_ref" | "device" | "ready_at" | "slot">>()
-    : await env.DB.prepare("select phone_id, provider, provider_ref, device, ready_at, slot from cloud_phones where user_id = ? and slot = ? and state = 'live' order by created_at desc limit 1")
-        .bind(userId, slot).first<Pick<PhoneRow, "phone_id" | "provider" | "provider_ref" | "device" | "ready_at" | "slot">>();
+    ? await env.DB.prepare("select phone_id, provider, provider_ref, device, ready_at, slot, stop_at from cloud_phones where user_id = ? and phone_id = ? and state = 'live'")
+        .bind(userId, body.phoneId).first<Pick<PhoneRow, "phone_id" | "provider" | "provider_ref" | "device" | "ready_at" | "slot" | "stop_at">>()
+    : await env.DB.prepare("select phone_id, provider, provider_ref, device, ready_at, slot, stop_at from cloud_phones where user_id = ? and slot = ? and state = 'live' order by created_at desc limit 1")
+        .bind(userId, slot).first<Pick<PhoneRow, "phone_id" | "provider" | "provider_ref" | "device" | "ready_at" | "slot" | "stop_at">>();
   const onEnded = (end: RevylBuildEnd, job: string) => captureBuildEnd(env, userId, end, job, now, waitUntil);
   // A signed release runs on Revyl's runners alone, with or without a phone up, held to a release's checks.
   if (body.action === "build.release") {
@@ -2156,6 +2250,13 @@ async function routePhoneCall(request: Request, env: RelayEnv, userId: string, p
   }
   if (!row || (body.slot !== undefined && (row.slot ?? CLOUD_PHONE_DEFAULT_SLOT) !== slot)) {
     return fail("phone_not_running", typeof body.phoneId === "string" && body.phoneId ? "The cloud iPhone this command was using has stopped." : "Your DAEX Cloud iPhone isn't running. Start it first.", 409);
+  }
+  // Enforce hard session deadlines immediately on proxied calls (e.g. Revyl) without waiting for the 1-minute tick.
+  if (row.stop_at != null && now >= row.stop_at) {
+    const stopWork = stopPhone(env, userId, row.phone_id, now, "time_limit").catch(() => false);
+    if (waitUntil) waitUntil(stopWork);
+    else await stopWork;
+    return fail("phone_not_running", "Your DAEX Cloud iPhone reached its session time limit and has stopped.", 409);
   }
   const where = whereOfRow(row);
   const call = PHONE_PROVIDERS[where.provider].call;

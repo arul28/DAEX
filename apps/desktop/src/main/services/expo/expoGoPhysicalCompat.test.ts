@@ -91,4 +91,78 @@ describe("expoGoPhysicalCompat contract", () => {
     expect(offline.offline).toBe(true);
     expect(offline.fromCache).toBe(true);
   });
+
+  it("short-circuits before fetching Expo versions when forceNeedsDevBuild or custom native code is present", async () => {
+    const cacheDir = await makeTempDir();
+    let networkCalls = 0;
+
+    // 1. forceNeedsDevBuild short-circuits with zero network requests.
+    const forced = await checkExpoGoPhysicalCompatibility({
+      projectSdkMajor: 54,
+      forceNeedsDevBuild: true,
+      cacheDir,
+      fetchImpl: async () => {
+        networkCalls += 1;
+        return new Response(JSON.stringify({ data: { expoGoSdkVersion: "54.0.0" } }), { status: 200 });
+      },
+    });
+    expect(forced.compatible).toBe(false);
+    expect(forced.likelyNeedsDevBuild).toBe(true);
+    expect(networkCalls).toBe(0);
+
+    // 2. Project with expo-dev-client aborts a hanging network request immediately instead of stalling 8s.
+    const projectDir = await makeTempDir();
+    await fs.promises.writeFile(
+      path.join(projectDir, "package.json"),
+      JSON.stringify({ dependencies: { expo: "~54.0.0", "expo-dev-client": "~5.0.0" } }),
+      "utf8",
+    );
+    let aborted = false;
+    const startedAt = Date.now();
+    const detected = await checkExpoGoPhysicalCompatibility({
+      projectDir,
+      cacheDir,
+      fetchImpl: (_input, init) => new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          aborted = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        }, { once: true });
+      }),
+    });
+    const elapsedMs = Date.now() - startedAt;
+    expect(detected.compatible).toBe(false);
+    expect(detected.likelyNeedsDevBuild).toBe(true);
+    expect(detected.projectSdk).toBe(54);
+    expect(aborted).toBe(true);
+    expect(elapsedMs).toBeLessThan(1_000);
+  });
+
+  it("shares one in-flight iTunes lookup across concurrent callers and respects individual caller AbortSignal", async () => {
+    const cacheDir = await makeTempDir();
+    let fetchCalls = 0;
+    let releaseFetch!: () => void;
+    const fetchGate = new Promise<void>((resolve) => { releaseFetch = resolve; });
+    const fetchImpl: typeof fetch = async () => {
+      fetchCalls += 1;
+      await fetchGate;
+      return new Response(
+        JSON.stringify({ data: { expoGoSdkVersion: "54.0.0", sdkVersions: { "54.0.0": { iosClientVersion: "54.0.9" } } } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const controllerA = new AbortController();
+    const callerA = checkExpoGoPhysicalCompatibility({ projectSdkMajor: 54, cacheDir, fetchImpl, signal: controllerA.signal });
+    const callerB = checkExpoGoPhysicalCompatibility({ projectSdkMajor: 54, cacheDir, fetchImpl });
+    // Aborting caller A must NOT abort the shared lookup for caller B or return cached true.
+    controllerA.abort();
+    const resA = await callerA;
+    expect(resA.compatible).toBe(false);
+    expect(resA.appStoreSdk).toBeNull();
+    releaseFetch();
+    const resB = await callerB;
+    expect(resB.compatible).toBe(true);
+    expect(resB.appStoreSdk).toBe(54);
+    expect(fetchCalls).toBe(1);
+  });
 });

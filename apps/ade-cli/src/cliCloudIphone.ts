@@ -172,7 +172,15 @@ function slotFromArgs(args: Args): string | null {
   return normalized;
 }
 
-const TUNNEL_IDLE_NOTE = "Tunnel traffic leaves the phone's 2-minute idle timer in effect. Use the phone's controls while you preview.";
+function tunnelIdleNote(value?: Record<string, unknown>): string {
+  const idleSeconds = typeof value?.idleSeconds === "number" && Number.isFinite(value.idleSeconds) && value.idleSeconds > 0
+    ? value.idleSeconds
+    : null;
+  const mins = idleSeconds ? Math.max(1, Math.round(idleSeconds / 60)) : null;
+  return mins
+    ? `Tunnel traffic leaves the phone's ${mins}-minute idle timer in effect. Use the phone's controls while you preview.`
+    : "Tunnel traffic leaves the phone's idle timer in effect. Use the phone's controls while you preview.";
+}
 
 function portNumber(value: string): number {
   const port = Number(value);
@@ -197,7 +205,7 @@ function tunnelCall(args: Args): Call {
       format: (value) => {
         const tunnels = Array.isArray(value.tunnels) ? value.tunnels.filter(isRecord) : [];
         return tunnels.length
-          ? `${tunnels.map((info) => `Local port ${info.localPort} · ${info.state}${info.phonePort ? ` · http://127.0.0.1:${info.phonePort}` : ""} · ${info.connections} connections`).join("\n")}\n${TUNNEL_IDLE_NOTE}\n`
+          ? `${tunnels.map((info) => `Local port ${info.localPort} · ${info.state}${info.phonePort ? ` · http://127.0.0.1:${info.phonePort}` : ""} · ${info.connections} connections`).join("\n")}\n${tunnelIdleNote(value)}\n`
           : "No cloud iPhone tunnels on this machine.\n";
       },
     };
@@ -212,7 +220,7 @@ function tunnelCall(args: Args): Call {
   return {
     action: "tunnelStart", args: { localPort: portNumber(verb), ...(localHost ? { localHost } : {}) },
     label: "open a cloud iPhone tunnel", timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS,
-    format: (value) => `Use ${value.url} from the cloud iPhone to reach local port ${value.localPort}.\n${TUNNEL_IDLE_NOTE}\n`,
+    format: (value) => `Use ${value.url} from the cloud iPhone to reach local port ${value.localPort}.\n${tunnelIdleNote(value)}\n`,
   };
 }
 
@@ -236,7 +244,7 @@ function expoPreviewCall(args: Args): Call {
       ...(port ? { port: portNumber(port) } : {}),
     },
     label: "preview Expo on the cloud iPhone", timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS,
-    format: (value) => `Expo Go opened ${value.openedUrl} on the cloud iPhone. Fast Refresh is on.${value.installSkippedSameBuild ? " Expo Go was already installed." : ""}\n${TUNNEL_IDLE_NOTE}\n`,
+    format: (value) => `Expo Go opened ${value.openedUrl} on the cloud iPhone. Fast Refresh is on.${value.installSkippedSameBuild ? " Expo Go was already installed." : ""}\n${tunnelIdleNote(value)}\n`,
   };
 }
 
@@ -322,7 +330,7 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
     format: (value) => {
       const servers = Array.isArray(value.servers) ? value.servers.filter(isRecord) : [];
       return servers.length
-        ? `${servers.map((server) => `Metro on local port ${server.port} · ${server.state}${server.phonePort ? ` · exp://127.0.0.1:${server.phonePort}` : ""}${server.needsPreview ? " · rerun daex expo preview after the phone port changed" : ""}`).join("\n")}\n${TUNNEL_IDLE_NOTE}\n`
+        ? `${servers.map((server) => `Metro on local port ${server.port} · ${server.state}${server.phonePort ? ` · exp://127.0.0.1:${server.phonePort}` : ""}${server.needsPreview ? " · rerun daex expo preview after the phone port changed" : ""}`).join("\n")}\n${tunnelIdleNote(value)}\n`
         : "No cloud Expo previews here.\n";
     },
   }),
@@ -343,7 +351,8 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
     }
     // Old scripts pass --needs: still sent (the brain refuses a phone that lacks one), never a way to pick a phone.
     const needs = (flag(args, "--needs") ?? "").split(/[,\s]+/).filter(Boolean);
-    return { action: "start", args: { ...(device ? { device } : {}), ...(needs.length ? { needs } : {}) }, timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS, label: "start the cloud iPhone" };
+    const laneId = process.env.ADE_LANE_ID?.trim() || null;
+    return { action: "start", args: { ...(device ? { device } : {}), ...(needs.length ? { needs } : {}), ...(laneId ? { laneId } : {}) }, timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS, label: "start the cloud iPhone" };
   },
   stop: () => ({ action: "stop", args: {}, timeoutMs: 30_000, label: "stop the cloud iPhone" }),
   extend: (args) => {
@@ -352,9 +361,10 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
     if (minutes !== undefined && (!Number.isFinite(minutes) || minutes < 1 || minutes > CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES)) {
       throw new CliUsageError(`daex apple extend [--minutes 1..${CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES}] extends the active cloud iPhone session up to ${CLOUD_PHONE_EXTENDED_MAX_MINUTES / 60} hours.`);
     }
+    const laneId = process.env.ADE_LANE_ID?.trim() || null;
     return {
       action: "extend",
-      args: minutes !== undefined ? { minutes: Math.round(minutes) } : {},
+      args: { ...(minutes !== undefined ? { minutes: Math.round(minutes) } : {}), ...(laneId ? { laneId } : {}) },
       timeoutMs: 20_000,
       label: "extend cloud iPhone session",
       format: (value) => {
@@ -387,20 +397,22 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
   "a11y-settings": (args) => {
     const mode = (args.words[0] ?? "").toLowerCase();
     if (mode && mode !== "get" && mode !== "set" && mode !== "reset") {
-      throw new CliUsageError("daex apple a11y-settings [get|set|reset] [--increase-contrast|--no-increase-contrast] [--bold-text|--no-bold-text] [--reduce-motion|--no-reduce-motion] [--display-size <size>]");
+      throw new CliUsageError("daex apple a11y-settings [get|set|reset] [--increase-contrast|--no-increase-contrast] [--reduce-motion|--no-reduce-motion] [--display-size <size>]");
+    }
+    const boldText = boolOption(args.flags, "--bold-text", "--no-bold-text");
+    if (boldText !== undefined) {
+      throw new CliUsageError("--bold-text is not supported on iOS simulators (Android 12+ only). Use --increase-contrast on iOS.");
     }
     const increaseContrast = boolOption(args.flags, "--increase-contrast", "--no-increase-contrast");
-    const boldText = boolOption(args.flags, "--bold-text", "--no-bold-text");
     const reduceMotion = boolOption(args.flags, "--reduce-motion", "--no-reduce-motion");
     const displaySize = flag(args, "--display-size");
-    const hasChanges = increaseContrast !== undefined || boldText !== undefined || reduceMotion !== undefined || displaySize !== null;
+    const hasChanges = increaseContrast !== undefined || reduceMotion !== undefined || displaySize !== null;
     const action = mode || (hasChanges ? "set" : "get");
     return {
       action: "a11ySettings",
       args: {
         action,
         ...(increaseContrast !== undefined ? { increaseContrast } : {}),
-        ...(boldText !== undefined ? { boldText } : {}),
         ...(reduceMotion !== undefined ? { reduceMotion } : {}),
         ...(displaySize !== null ? { displaySize } : {}),
       },
@@ -818,7 +830,7 @@ function textOf(call: Call, value: unknown): string {
     return `${BRAND.CLOUD_NAME} iPhone ${asString(phone?.state) ?? "ready"} (${asString(phone?.device) ?? "iphone"})${minutes}\n`
       + duo
       + cloudPhoneAbilityLines({ abilities: value.abilities }, true)
-      + `It counts minutes until it stops. Run daex apple stop when you are done: by itself it stops only after ${cloudPhoneIdleMinutesOf(phone as { idleSeconds?: number } | null)} minutes with no command or input (those minutes count too), or after ${CLOUD_PHONE_MAX_MINUTES / 60} hours. The next command starts a new one.\n`;
+      + `It counts minutes until it stops. Run daex apple stop when you are done: by itself it stops only after ${cloudPhoneIdleMinutesOf(phone as { idleSeconds?: number } | null)} minutes with no command or input (those minutes count too), or at its session time limit (up to ${CLOUD_PHONE_MAX_MINUTES / 60} hours). The next command starts a new one.\n`;
   }
   if (action === "stop") return `${value.stopped ? `Stopped the ${BRAND.CLOUD_NAME} iPhone.` : `The ${BRAND.CLOUD_NAME} iPhone was not running.`}\n${chatUseLine(value.chatUse)}`;
   // A recording saved on the brain's machine (Revyl's has no download link): say where.

@@ -50,6 +50,8 @@ export type ExpoGoPhysicalCompatOptions = {
   fetchImpl?: typeof fetch;
   versionsUrl?: string;
   now?: () => number;
+  /** Optional cancellation signal for callers that short-circuit before the network request finishes. */
+  signal?: AbortSignal;
 };
 
 type CachedAppStoreSdk = {
@@ -105,7 +107,7 @@ async function writeCacheAtomic(file: string, entry: CachedAppStoreSdk): Promise
  * Expo Go iOS app. Falls back to the last cached value when offline.
  */
 export async function fetchAppStoreExpoGoSdkMajor(
-  options: Pick<ExpoGoPhysicalCompatOptions, "cacheDir" | "maxAgeMs" | "fetchImpl" | "versionsUrl" | "now"> = {},
+  options: Pick<ExpoGoPhysicalCompatOptions, "cacheDir" | "maxAgeMs" | "fetchImpl" | "versionsUrl" | "now" | "signal"> = {},
 ): Promise<{ appStoreSdk: number; fromCache: boolean; offline: boolean } | null> {
   const cacheDir = path.resolve(options.cacheDir ?? defaultExpoGoCacheDir());
   const cacheFile = path.join(cacheDir, CACHE_FILENAME);
@@ -127,41 +129,76 @@ export async function fetchAppStoreExpoGoSdkMajor(
     return { appStoreSdk: validCache.appStoreSdk, fromCache: true, offline: false };
   }
 
-  const key = `${cacheFile}|${options.versionsUrl ?? EXPO_VERSIONS_URL}`;
-  const existing = inFlightByKey.get(key);
-  if (existing && !options.fetchImpl) {
-    return existing.catch(() => (validCache ? { appStoreSdk: validCache.appStoreSdk, fromCache: true, offline: true } : null));
+  if (options.signal?.aborted) {
+    return null;
   }
 
-  const fetchPromise = (async (): Promise<{ appStoreSdk: number; fromCache: boolean; offline: boolean }> => {
-    const fetchImpl = options.fetchImpl ?? fetch;
-    const response = await fetchImpl(options.versionsUrl ?? EXPO_VERSIONS_URL, {
-      headers: { accept: "application/json", "user-agent": `${BRAND.NAME} (Expo Go compat)` },
-      signal: AbortSignal.timeout(VERSIONS_FETCH_TIMEOUT_MS),
+  const raceWithSignal = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | null> => {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.resolve(null);
+    return new Promise<T | null>((resolve, reject) => {
+      const onAbort = () => resolve(null);
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (error) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+      );
     });
-    if (!response.ok) {
-      throw new Error(`Expo versions API returned HTTP ${response.status}`);
-    }
-    const parsed = parseAppStoreExpoGoSdkMajor(await response.json());
-    if (parsed === null) {
-      throw new Error("Expo versions API response did not include an App Store Expo Go SDK version.");
-    }
-    await writeCacheAtomic(cacheFile, { appStoreSdk: parsed, checkedAt: now() }).catch(() => undefined);
-    return { appStoreSdk: parsed, fromCache: false, offline: false };
-  })();
+  };
 
-  if (!options.fetchImpl) {
-    inFlightByKey.set(key, fetchPromise);
+  const key = `${cacheFile}|${options.versionsUrl ?? EXPO_VERSIONS_URL}`;
+  const shareInFlight = !options.fetchImpl;
+  let fetchPromise = shareInFlight ? inFlightByKey.get(key) : undefined;
+  const createdShared = !fetchPromise;
+  if (!fetchPromise) {
+    const timeoutSignal = AbortSignal.timeout(VERSIONS_FETCH_TIMEOUT_MS);
+    // Shared fetches use only the timeout signal so one waiter cancelling never aborts sibling waiters;
+    // injected `fetchImpl` calls compose the waiter's signal directly so hanging test mocks cancel cleanly.
+    const fetchSignal = !shareInFlight && options.signal
+      ? AbortSignal.any([timeoutSignal, options.signal])
+      : timeoutSignal;
+    fetchPromise = (async (): Promise<{ appStoreSdk: number; fromCache: boolean; offline: boolean }> => {
+      const fetchImpl = options.fetchImpl ?? fetch;
+      const response = await fetchImpl(options.versionsUrl ?? EXPO_VERSIONS_URL, {
+        headers: { accept: "application/json", "user-agent": `${BRAND.NAME} (Expo Go compat)` },
+        signal: fetchSignal,
+      });
+      if (!response.ok) {
+        throw new Error(`Expo versions API returned HTTP ${response.status}`);
+      }
+      const parsed = parseAppStoreExpoGoSdkMajor(await response.json());
+      if (parsed === null) {
+        throw new Error("Expo versions API response did not include an App Store Expo Go SDK version.");
+      }
+      await writeCacheAtomic(cacheFile, { appStoreSdk: parsed, checkedAt: now() }).catch(() => undefined);
+      return { appStoreSdk: parsed, fromCache: false, offline: false };
+    })();
+    if (shareInFlight) {
+      inFlightByKey.set(key, fetchPromise);
+      void fetchPromise.finally(() => {
+        if (inFlightByKey.get(key) === fetchPromise) {
+          inFlightByKey.delete(key);
+        }
+      }).catch(() => undefined);
+    }
   }
+
   try {
-    return await fetchPromise;
+    return await raceWithSignal(fetchPromise, options.signal);
   } catch {
+    if (options.signal?.aborted) return null;
     if (validCache) {
       return { appStoreSdk: validCache.appStoreSdk, fromCache: true, offline: true };
     }
     return null;
   } finally {
-    if (inFlightByKey.get(key) === fetchPromise) {
+    if (createdShared && !shareInFlight && inFlightByKey.get(key) === fetchPromise) {
       inFlightByKey.delete(key);
     }
   }
@@ -193,6 +230,50 @@ function buildMismatchOptions(appStoreSdk: number | null): ExpoGoCompatOption[] 
   return options;
 }
 
+function buildNonExpoResult(): ExpoGoPhysicalCompatResult {
+  return {
+    compatible: false,
+    projectSdk: null,
+    appStoreSdk: null,
+    reason: "This project is not an Expo app, so it cannot run in Expo Go.",
+    options: [
+      {
+        id: "appdrop_ipa",
+        label: "Install standalone build via AppDrop ($0)",
+        command: `${BRAND.CLI} apple share`,
+        description: "Builds an unsigned ARM64 .ipa and shares a 1-tap iPhone install link via AppDrop.",
+      },
+      {
+        id: "dev_build",
+        label: "Run directly on your iPhone (Mac)",
+        command: `${BRAND.CLI} apple run --on my-iphone`,
+        description: "Builds and installs directly onto your attached physical iPhone.",
+      },
+    ],
+    fromCache: false,
+    offline: false,
+    likelyNeedsDevBuild: true,
+  };
+}
+
+function buildDevBuildResult(
+  projectSdk: number | null,
+  appStoreSdk: number | null = null,
+  fromCache = false,
+  offline = false,
+): ExpoGoPhysicalCompatResult {
+  return {
+    compatible: false,
+    projectSdk,
+    appStoreSdk,
+    reason: "This Expo project includes custom native code or expo-dev-client, which Expo Go on a physical iPhone cannot load.",
+    options: buildMismatchOptions(null),
+    fromCache,
+    offline,
+    likelyNeedsDevBuild: true,
+  };
+}
+
 /**
  * Checks whether an Expo project can open in the App Store Expo Go app on a
  * physical iPhone. Returns structured compatibility + actionable fallback options.
@@ -203,54 +284,46 @@ export async function checkExpoGoPhysicalCompatibility(
   let projectSdk = options.projectSdkMajor ?? null;
   let likelyNeedsDevBuild = options.forceNeedsDevBuild === true;
 
+  // Short-circuit before any network fetch when the caller already knows a custom dev build is required.
+  if (likelyNeedsDevBuild) {
+    if (options.projectDir) {
+      const detected = await detectExpoProject(options.projectDir);
+      if (!detected.isExpo) return buildNonExpoResult();
+      if (projectSdk === null) projectSdk = detected.sdkMajor;
+    }
+    return buildDevBuildResult(projectSdk);
+  }
+
+  let latest: { appStoreSdk: number; fromCache: boolean; offline: boolean } | null;
   if (options.projectDir) {
-    const detected = await detectExpoProject(options.projectDir);
+    // Run local project detection and App Store SDK lookup in parallel, composing any caller signal
+    // so aborting on non-Expo or custom native code never overwrites caller cancellation.
+    const fetchAbort = new AbortController();
+    const composedSignal = options.signal ? AbortSignal.any([options.signal, fetchAbort.signal]) : fetchAbort.signal;
+    const detectPromise = detectExpoProject(options.projectDir);
+    const latestPromise = fetchAppStoreExpoGoSdkMajor({ ...options, signal: composedSignal });
+    void latestPromise.catch(() => null);
+
+    const detected = await detectPromise;
     if (!detected.isExpo) {
-      return {
-        compatible: false,
-        projectSdk: null,
-        appStoreSdk: null,
-        reason: "This project is not an Expo app, so it cannot run in Expo Go.",
-        options: [
-          {
-            id: "appdrop_ipa",
-            label: "Install standalone build via AppDrop ($0)",
-            command: `${BRAND.CLI} apple share`,
-            description: "Builds an unsigned ARM64 .ipa and shares a 1-tap iPhone install link via AppDrop.",
-          },
-          {
-            id: "dev_build",
-            label: "Run directly on your iPhone (Mac)",
-            command: `${BRAND.CLI} apple run --on my-iphone`,
-            description: "Builds and installs directly onto your attached physical iPhone.",
-          },
-        ],
-        fromCache: false,
-        offline: false,
-        likelyNeedsDevBuild: true,
-      };
+      fetchAbort.abort();
+      return buildNonExpoResult();
     }
     if (projectSdk === null) projectSdk = detected.sdkMajor;
     likelyNeedsDevBuild = likelyNeedsDevBuild || detected.likelyNeedsDevBuild;
+    if (likelyNeedsDevBuild) {
+      fetchAbort.abort();
+      return buildDevBuildResult(projectSdk);
+    }
+
+    latest = await latestPromise;
+  } else {
+    latest = await fetchAppStoreExpoGoSdkMajor(options);
   }
 
-  const latest = await fetchAppStoreExpoGoSdkMajor(options);
   const appStoreSdk = latest?.appStoreSdk ?? null;
   const fromCache = latest?.fromCache ?? false;
   const offline = latest?.offline ?? (latest === null);
-
-  if (likelyNeedsDevBuild) {
-    return {
-      compatible: false,
-      projectSdk,
-      appStoreSdk,
-      reason: "This Expo project includes custom native code or expo-dev-client, which Expo Go on a physical iPhone cannot load.",
-      options: buildMismatchOptions(null),
-      fromCache,
-      offline,
-      likelyNeedsDevBuild: true,
-    };
-  }
 
   if (projectSdk === null) {
     return {

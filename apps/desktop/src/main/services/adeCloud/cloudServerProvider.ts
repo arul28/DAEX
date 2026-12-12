@@ -793,6 +793,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
           ...(input.missing ? { missing: input.missing } : {}),
           ...(input.slot && input.slot !== "default" ? { slot: input.slot } : {}),
           ...(input.strictProvider === true ? { strictProvider: true } : {}),
+          ...(typeof input.maxMinutes === "number" && Number.isFinite(input.maxMinutes) && input.maxMinutes >= 1 ? { maxMinutes: Math.floor(input.maxMinutes) } : {}),
           providers: CLOUD_PHONE_PROVIDERS,
           launchValues: true,
         },

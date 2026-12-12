@@ -1865,7 +1865,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     const yes = await approve(args.approval, {
       action: "spend",
       title: `Start the ${BRAND.CLOUD_NAME} iPhone`,
-      body: `${BRAND.NAME} starts a ${BRAND.CLOUD_NAME} iPhone (${model.label}). It uses ${rateText}, billed by the second, and stops after 5 minutes idle.`,
+      body: `${BRAND.NAME} starts a ${BRAND.CLOUD_NAME} iPhone (${model.label}). It uses ${rateText}, billed by the second, and stops automatically when idle (2 to 5 minutes depending on the phone).`,
       confirm: "Start the iPhone",
       newMachine: true,
       phoneStart: true,
