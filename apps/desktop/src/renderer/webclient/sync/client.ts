@@ -239,7 +239,7 @@ const LONG_RUNNING_COMMAND_TIMEOUT_MS: ReadonlyMap<string, number> = new Map([
  * `apple.invoke` methods that walk tens of GB on the Mac (Settings' disk
  * sizes and cleanups). The brain gives them 15 minutes; wait a minute past it.
  */
-const LONG_RUNNING_APPLE_INVOKE_METHODS: ReadonlySet<string> = new Set(["derivedDataList", "derivedDataDelete", "deviceList", "deviceCleanup", "runtimePrune", "runtimeDelete"]);
+const LONG_RUNNING_APPLE_INVOKE_METHODS: ReadonlySet<string> = new Set(["derivedDataList", "derivedDataDelete", "deviceList", "deviceCleanup", "runtimePrune", "runtimeDelete", "release"]);
 const LONG_RUNNING_APPLE_INVOKE_TIMEOUT_MS = 16 * 60_000;
 
 function longRunningCommandTimeout(action: string, args: Record<string, unknown>): number | undefined {

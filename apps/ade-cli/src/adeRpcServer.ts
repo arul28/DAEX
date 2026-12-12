@@ -5507,6 +5507,8 @@ const APPLE_LANE_FREE_ACTIONS = new Set<string>([
   "getStreamStatus",
   // Machine-wide: Xcode's DerivedData belongs to the Mac, not a lane.
   "derivedDataList",
+  // Local/peer Mac release works both inside a lane worktree and from a standalone project root.
+  "release",
 ]);
 
 function appleMissingLaneMessage(action: string): string | null {

@@ -518,6 +518,13 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
   build: (args) => ({ action: "build", args: buildArgs(args), timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS, label: "build with no cloud iPhone" }),
   // A signed App Store build sent to App Store Connect (TestFlight), with no Mac and no phone: Release unless named.
   release: (args) => {
+    const unsupportedLocalOnly = ["--dry-run", "--export-only", "--workspace", "--project", "--out-dir", "--out"]
+      .find((name) => args.flags.has(name));
+    if (unsupportedLocalOnly) {
+      throw new CliUsageError(
+        `${BRAND.CLI} apple release ${unsupportedLocalOnly} is only supported on a local or paired Mac, not --machine cloud. Run without --machine cloud (or pass --machine "<Mac>").`,
+      );
+    }
     const buildNumber = flag(args, "--build-number");
     const team = flag(args, "--team");
     const bundleId = flag(args, "--bundle-id");
