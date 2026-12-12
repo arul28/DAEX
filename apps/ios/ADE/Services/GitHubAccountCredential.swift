@@ -474,6 +474,12 @@ final class GitHubAccountConnection: ObservableObject {
     while let existingTask = tokenTask {
       let existingRejectedSha = tokenTaskRejectedSha256
       let result = await existingTask.value
+      // Clear the finished task immediately so any waiter that resumes before
+      // the task's creator cannot re-await the same completed task in a loop.
+      if tokenTask == existingTask {
+        tokenTask = nil
+        tokenTaskRejectedSha256 = nil
+      }
       // If a concurrent refresh did not report `rejected` and returned the same
       // rejected token, loop to either coalesce onto another caller's rejection
       // task or start a single shared rejection request.

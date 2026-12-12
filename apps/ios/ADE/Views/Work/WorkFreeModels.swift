@@ -437,7 +437,8 @@ final class WorkFreeModelsStatusStore: ObservableObject {
   }
 
   func freeCatalogDidRefresh(for host: ProviderAccountsHost) {
-    generations[Self.key(for: host), default: 0] &+= 1
+    let key = Self.key(for: host)
+    generations[key] = (generations[key] ?? resetGenerationBase) &+ 1
   }
 
   /// Keeps the block of an `ai.getStatus` answer read for another reason.
@@ -445,7 +446,7 @@ final class WorkFreeModelsStatusStore: ObservableObject {
   /// a sign-in outran is not kept.
   func record(aiStatus: Any, for host: ProviderAccountsHost, readAtGeneration generation: Int) {
     let key = Self.key(for: host)
-    guard (generations[key] ?? 0) == generation else { return }
+    guard (generations[key] ?? resetGenerationBase) == generation else { return }
     entries[key] = Entry(status: WorkFreeModelsStatus(aiStatus: aiStatus), at: Date())
   }
 
@@ -459,7 +460,7 @@ final class WorkFreeModelsStatusStore: ObservableObject {
     if let entry = entries[key], Date().timeIntervalSince(entry.at) < ttl { return entry.status }
     guard host.providerAccountsConnected, host.supportsProviderAccountsAction("ai.getStatus") else { return nil }
     if let task = inFlight[key] { return await task.value.status }
-    let generation = generations[key] ?? 0
+    let generation = generations[key] ?? resetGenerationBase
     // A failed read is not kept: the next ask tries again.
     let task = Task { @MainActor () -> (status: WorkFreeModelsStatus?, read: Bool) in
       guard let raw = try? await host.runProviderAccountsCommand("ai.getStatus", args: [:]) else { return (nil, false) }
@@ -469,7 +470,7 @@ final class WorkFreeModelsStatusStore: ObservableObject {
     let result = await task.value
     if inFlight[key] == task { inFlight[key] = nil }
     // The machine changed while this read ran (a sign-in): its answer is old.
-    if result.read, generations[key] ?? 0 == generation {
+    if result.read, (generations[key] ?? resetGenerationBase) == generation {
       entries[key] = Entry(status: result.status, at: Date())
     }
     return result.status
