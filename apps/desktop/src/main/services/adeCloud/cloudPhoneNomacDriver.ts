@@ -105,24 +105,62 @@ const JOB_TOOLS = new Set(["app_run", "tests_run", "app_control"]);
 /** The tools whose job is a build: one at a time per phone, and a new one cancels the one still running (`buildSlots`). */
 const BUILD_JOB_TOOLS = new Set(["app_run", "tests_run"]);
 const STILL_RUNNING = /\bjob_status again\b|\bor job_cancel\b/i;
-const TERMINAL_JOB_TEXT = /\b(?:job\s+(?:already\s+)?(?:finished|completed|done|ended|cancelled|canceled|failed|not found)|no such job)\b/i;
+const TERMINAL_JOB_TEXT = /^(?:status:\s*)?(?:job\s+(?:already\s+)?(?:finished|completed|done|ended|cancelled|canceled|failed|not found)|no such job)\b/i;
+const FAILED_JOB_TEXT = /^(?:status:\s*)?(?:job\s+(?:already\s+)?(?:cancelled|canceled|failed|not found)|no such job)\b/i;
 const TERMINAL_JOB_STATES = new Set(["done", "completed", "finished", "succeeded", "failed", "error", "cancelled", "canceled"]);
+const FAILED_JOB_STATES = new Set(["failed", "error", "cancelled", "canceled"]);
+
+/**
+ * Shared terminal-state classifier used by `answerOf` and `isNomacJobStillRunning` (#28).
+ * Restricts textual job-state interpretation strictly to `job_status` responses (`isJobStatus = true`)
+ * so ordinary application stdout (e.g. `History: last job failed`) is preserved verbatim without false failures.
+ */
+function classifyNomacJobBody(
+  body: Record<string, unknown> | null,
+  rawText: string,
+  isJobStatus = false,
+): { terminalState: string | null; failed: boolean } {
+  const result = body?.result as { isError?: unknown; status?: unknown } | undefined;
+  const bodyState = typeof body?.state === "string" ? body.state.toLowerCase() : "";
+  const resultStatus = typeof result?.status === "string" ? result.status.toLowerCase() : "";
+  const jobRecord = body?.job && typeof body.job === "object" ? body.job as Record<string, unknown> : undefined;
+  const jobState = typeof jobRecord?.state === "string" ? jobRecord.state.toLowerCase() : "";
+  const states = [bodyState, resultStatus, jobState];
+  const terminalState = states.find((s) => TERMINAL_JOB_STATES.has(s)) ?? null;
+  const structuredFailed = states.some((s) => FAILED_JOB_STATES.has(s));
+  let textFailed = false;
+  if (isJobStatus) {
+    const tailLines = rawText.split("\n").map((line) => line.trim()).filter(Boolean).slice(-6);
+    textFailed = tailLines.some((line) => FAILED_JOB_TEXT.test(line));
+  }
+  return {
+    terminalState,
+    failed: result?.isError === true || structuredFailed || textFailed,
+  };
+}
 const FILE_LINK = /https:\/\/nomac\.app\/api\/v1\/simulator\/files\/[A-Za-z0-9_.-]+/g;
 
 // NoMac incremental manifest sync limits (matching `@nomac/cli` `phone-sync.mjs`).
 const SYNC_PAGE_ENTRIES = 1_000;
 const SYNC_PAGE_BYTES = 192 * 1024;
+const SYNC_ENVELOPE_OVERHEAD_BYTES = 512;
+const SYNC_MIN_PAGE_BYTES = 16 * 1024;
 const SYNC_MAX_PAGES = 256;
 const SYNC_INLINE_CHUNK = 256 * 1024;
 const SYNC_INLINE_MAX = 8 * 1024 * 1024;
 const FINISHED_JOBS_CAP = 256;
 
-function pageManifestEntries(entries: readonly NomacManifestEntry[]): NomacManifestEntry[][] {
+export function pageManifestEntries(
+  entries: readonly NomacManifestEntry[],
+  maxPageBytes = SYNC_PAGE_BYTES,
+): NomacManifestEntry[][] {
+  const budget = Math.max(4_096, maxPageBytes - SYNC_ENVELOPE_OVERHEAD_BYTES);
   const out: NomacManifestEntry[][] = [[]];
   let bytes = 0;
   for (const entry of entries) {
-    const size = JSON.stringify(entry).length + 1;
-    if (out.at(-1)!.length >= SYNC_PAGE_ENTRIES || (bytes + size > SYNC_PAGE_BYTES && out.at(-1)!.length > 0)) {
+    // Measure actual serialized UTF-8 bytes rather than UTF-16 code units.
+    const size = Buffer.byteLength(JSON.stringify(entry), "utf8") + 1;
+    if (out.at(-1)!.length >= SYNC_PAGE_ENTRIES || (bytes + size > budget && out.at(-1)!.length > 0)) {
       out.push([]);
       bytes = 0;
     }
@@ -140,19 +178,14 @@ function pageManifestEntries(entries: readonly NomacManifestEntry[]): NomacManif
  */
 export function isNomacJobStillRunning(answer: NomacAnswer, result: CloudPhoneToolAnswer): boolean {
   if (answer.status !== 200 || !answer.body?.result || result.failed) return false;
-  const bodyState = typeof answer.body.state === "string" ? answer.body.state.toLowerCase() : "";
-  const resultRecord = answer.body.result as Record<string, unknown>;
-  const resultStatus = typeof resultRecord.status === "string" ? resultRecord.status.toLowerCase() : "";
-  const jobRecord = answer.body.job as Record<string, unknown> | undefined;
-  const jobState = typeof jobRecord?.state === "string" ? jobRecord.state.toLowerCase() : "";
-  if (TERMINAL_JOB_STATES.has(bodyState) || TERMINAL_JOB_STATES.has(resultStatus) || TERMINAL_JOB_STATES.has(jobState)) {
+  const classified = classifyNomacJobBody(answer.body, result.text, true);
+  if (classified.terminalState || classified.failed) {
     return false;
   }
   // Inspect only the tail directive lines (last 6 non-empty lines) so build log output mentioning "job_cancel" can't false-positive.
   const tailLines = result.text.split("\n").map((line) => line.trim()).filter(Boolean).slice(-6);
-  const tail = tailLines.join("\n");
-  if (TERMINAL_JOB_TEXT.test(tail)) return false;
-  return STILL_RUNNING.test(tail);
+  if (tailLines.some((line) => TERMINAL_JOB_TEXT.test(line))) return false;
+  return STILL_RUNNING.test(tailLines.join("\n"));
 }
 
 type NomacAnswer = { status: number; body: Record<string, unknown> | null };
@@ -224,17 +257,19 @@ function withAdeToolNames(text: string): string {
   return out;
 }
 
-function answerOf(body: Record<string, unknown> | null): CloudPhoneToolAnswer {
-  const result = body?.result as { content?: unknown; isError?: unknown } | undefined;
+function answerOf(body: Record<string, unknown> | null, isJobStatus = false): CloudPhoneToolAnswer {
+  const result = body?.result as { content?: unknown; isError?: unknown; status?: unknown } | undefined;
   const content = Array.isArray(result?.content) ? result.content as Array<Record<string, unknown>> : [];
-  const text = content.filter((block) => block.type === "text" && typeof block.text === "string").map((block) => block.text as string).join("\n");
+  const rawText = content.filter((block) => block.type === "text" && typeof block.text === "string").map((block) => block.text as string).join("\n");
   const images = content.flatMap((block) => block.type === "image" && typeof block.data === "string"
     ? [{ mimeType: typeof block.mimeType === "string" ? block.mimeType : "image/jpeg", data: block.data }]
     : []);
   const notice = body?.stop_notice as { message?: unknown } | null | undefined;
+  const { terminalState, failed } = classifyNomacJobBody(body, rawText, isJobStatus);
+  const text = rawText || (failed && terminalState ? `The cloud iPhone job ${terminalState}.` : "");
   return {
     text,
-    failed: result?.isError === true,
+    failed,
     links: [...new Set(text.match(FILE_LINK) ?? [])],
     images,
     stopNotice: typeof notice?.message === "string" ? notice.message : null,
@@ -476,13 +511,19 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       const by = Date.now() + TOOL_WAIT_MS;
       let answer = await nomac(phone, "POST", `/tools/${name}`, body, newKey());
       if (isGone(answer)) throw new CloudPhoneGoneError();
-      if (answer.status === 200) ctx.touched(phone);
+      const commandAccepted = answer.status === 200;
+      if (commandAccepted) ctx.touched(phone);
       answer = await calledThrough(phone, answer, doing, by);
-      if (isGone(answer)) throw new CloudPhoneGoneError();
+      // Once the initial POST /tools/<name> was accepted (200), a missing /calls/<id> record or 409/401
+      // must NOT trigger automatic replay via CloudPhoneGoneError unless NoMac explicitly reports the phone stopping (#27).
+      if (isPhoneStoppingAnswer(answer) || (!commandAccepted && isGone(answer))) throw new CloudPhoneGoneError();
       if (answer.status !== 200 || !answer.body?.result) throw failureOf(answer, doing);
       let result = answerOf(answer.body);
-      // A long build answers with a job; job_status waits up to 40 s a call.
-      job = JOB_TOOLS.has(name) ? JOB_PATTERN.exec(result.text)?.[1] ?? null : null;
+      const initialClassified = classifyNomacJobBody(answer.body, result.text);
+      // Never follow a job_id hint after a terminal failure/completion has already been established (#28).
+      job = !result.failed && !initialClassified.terminalState && JOB_TOOLS.has(name)
+        ? JOB_PATTERN.exec(result.text)?.[1] ?? null
+        : null;
       // One deadline from the call's start (`by` is that start plus the call's wait).
       const jobBy = by - TOOL_WAIT_MS + JOB_WAIT_MS;
       const startedAt = Date.now();
@@ -529,13 +570,26 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         // Cancelled while that read waited: its answer is the cancel's, not the build's.
         if (slot?.cancelling) await slot.cancelling;
         if (replaced()) throw new CloudPhoneError(`${doing} was stopped: a newer build or a stop replaced it.`, "job_cancelled");
-        if (isGone(next)) throw new CloudPhoneGoneError();
+        // Once a command was accepted and assigned a job ID, NEVER throw CloudPhoneGoneError on ANY
+        // subsequent phone-loss/stopping/404/409/410 response so `withPhone` never replays an already-accepted
+        // side-effecting command on a fresh phone (#27).
+        if (isPhoneStoppingAnswer(next)) {
+          markJobFinished(phone, currentJob);
+          job = null;
+          if (slot && slot.job === currentJob) slot.job = null;
+          throw new CloudPhoneError(`${doing} was interrupted because the cloud iPhone stopped while the job was running.`, "phone_ended");
+        }
+        if (next.status === 404 || next.status === 410) {
+          markJobFinished(phone, currentJob);
+          job = null;
+          if (slot && slot.job === currentJob) slot.job = null;
+          throw failureOf(next, doing);
+        }
         if (next.status !== 200 || !next.body?.result) {
-          if (next.status === 404 || next.status === 410) markJobFinished(phone, currentJob);
           throw failureOf(next, doing);
         }
         ctx.touched(phone);
-        result = answerOf(next.body);
+        result = answerOf(next.body, true);
         if (isNomacJobStillRunning(next, result)) {
           if (slot) report(result.text);
         } else {
@@ -629,38 +683,55 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       return null;
     });
     if (!plan) return null;
-    const book = pageManifestEntries(plan.entries);
-    if (book.length > SYNC_MAX_PAGES) return null;
-    const syncId = `daex-${randomBytes(16).toString("hex")}`;
-    const answered: string[][] = new Array(book.length);
-    let unsupported = false;
-    let nextPage = 0;
-    const worker = async () => {
-      while (nextPage < book.length && !unsupported) {
-        const page = nextPage++;
-        const pageEntries = book[page]!;
-        const answer = await nomac(phone, "POST", "/sync", {
-          op: "manifest",
-          sync: syncId,
-          project: plan.projectId,
-          page,
-          pages: book.length,
-          entries: pageEntries,
-        });
-        // Older hosts without `/sync` manifest answer 404/405/501: fall back cleanly to full archive upload.
-        if (answer.status === 404 || answer.status === 405 || answer.status === 501) {
-          unsupported = true;
-          return;
+    let pageByteLimit = SYNC_PAGE_BYTES;
+    let syncId = "";
+    let answered: string[][] = [];
+    let synced = false;
+    while (!synced) {
+      const book = pageManifestEntries(plan.entries, pageByteLimit);
+      if (book.length > SYNC_MAX_PAGES) return null;
+      syncId = `daex-${randomBytes(16).toString("hex")}`;
+      answered = new Array<string[]>(book.length);
+      let unsupported = false;
+      let payloadTooLarge = false;
+      let nextPage = 0;
+      const worker = async () => {
+        while (nextPage < book.length && !unsupported && !payloadTooLarge) {
+          const page = nextPage++;
+          const pageEntries = book[page]!;
+          const answer = await nomac(phone, "POST", "/sync", {
+            op: "manifest",
+            sync: syncId,
+            project: plan.projectId,
+            page,
+            pages: book.length,
+            entries: pageEntries,
+          });
+          // Older hosts without `/sync` manifest answer 404/405/501: fall back cleanly to full archive upload.
+          if (answer.status === 404 || answer.status === 405 || answer.status === 501) {
+            unsupported = true;
+            return;
+          }
+          if (answer.status === 413) {
+            payloadTooLarge = true;
+            return;
+          }
+          if (isGone(answer)) throw new CloudPhoneGoneError();
+          if (answer.status !== 200) throw failureOf(answer, "Syncing the project manifest");
+          const listed = new Set(pageEntries.map((entry) => entry.path));
+          const missingList = Array.isArray(answer.body?.missing) ? answer.body.missing : [];
+          answered[page] = missingList.filter((item): item is string => typeof item === "string" && listed.has(item));
         }
-        if (isGone(answer)) throw new CloudPhoneGoneError();
-        if (answer.status !== 200) throw failureOf(answer, "Syncing the project manifest");
-        const listed = new Set(pageEntries.map((entry) => entry.path));
-        const missingList = Array.isArray(answer.body?.missing) ? answer.body.missing : [];
-        answered[page] = missingList.filter((item): item is string => typeof item === "string" && listed.has(item));
+      };
+      await Promise.all(Array.from({ length: Math.min(4, book.length) }, worker));
+      if (unsupported) return null;
+      if (payloadTooLarge) {
+        if (pageByteLimit <= SYNC_MIN_PAGE_BYTES) return null;
+        pageByteLimit = Math.max(SYNC_MIN_PAGE_BYTES, Math.floor(pageByteLimit / 2));
+        continue;
       }
-    };
-    await Promise.all(Array.from({ length: Math.min(4, book.length) }, worker));
-    if (unsupported) return null;
+      synced = true;
+    }
     const missing = answered.flat();
     let archive: unknown;
     if (missing.length > 0) {

@@ -272,6 +272,14 @@ export type CloudProvider = {
   phoneTunnel?(phoneId: string, signal: AbortSignal, options?: { slot?: string }): Promise<CloudPhoneTunnelAccess>;
   /** Heartbeats or revokes a provider relay minted for a cloud iPhone tunnel (`POST /cloud/phone/tunnel`). */
   phoneTunnelControl?(input: CloudPhoneTunnelControlRequest, signal?: AbortSignal): Promise<CloudPhoneTunnelControlResponse>;
+  /**
+   * Captures a narrowly scoped teardown capability bound to the current signed-in token for a single
+   * cloud iPhone tunnel, allowing ONLY `revoke` and `proxy.tunnel_stop` cleanup even after an account switch (#17).
+   */
+  capturePhoneTunnelTeardown?(input: { phoneId: string; slot?: string }): Promise<{
+    revokeRelay: (relayId: string) => Promise<void>;
+    tunnelStop: (body: Record<string, unknown>) => Promise<void>;
+  }>;
   /** Extends an active cloud iPhone session up to the extended session ceiling (`POST /cloud/phone/extend`). */
   phoneExtend?(input?: { phoneId?: string; minutes?: number; slot?: string }): Promise<CloudPhoneExtendResponse>;
   /** A chat's call drove this phone of the account (`POST /cloud/phone/chat`); a server from before answers 404. */
@@ -305,7 +313,7 @@ export type CloudProvider = {
    * provider's refusal; only when the server can't be reached. `phoneId`: the
    * held phone; the server refuses `phone_not_running` when it is not the live one.
    */
-  phoneCall?(input: CloudPhoneCallRequest, options?: { timeoutMs?: number }): Promise<{ status: number; type: string | null; body: Buffer }>;
+  phoneCall?(input: CloudPhoneCallRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<{ status: number; type: string | null; body: Buffer }>;
   /**
    * The account this client acts for (`cloudAccessKey`), when it knows it. A
    * client is made per call, so this, not the object, says two are the same

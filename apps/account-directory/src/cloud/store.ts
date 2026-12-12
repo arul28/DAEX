@@ -356,6 +356,8 @@ export type AccountRow = {
   /** A phone start whose answer was lost: the provider and when (migration 0057, `heldToUnsureStart`). */
   phone_start_unsure?: string | null;
   phone_start_unsure_at?: number | null;
+  /** Monotonic generation incremented on live-phone set / limit changes (migration 0119). */
+  phone_allowance_gen?: number;
   /** When the ADE account was created (Clerk), for the invite code's 30-day window. */
   account_created_at: number | null;
   /** Unused since Pricing v2 (Cloud 7's old plan terms, migration 0033): every new period writes 0. */
@@ -1845,7 +1847,18 @@ const TESTER_LISTS: readonly TesterList[] = [PHONE_TESTERS, MAC_TESTERS];
  * write, so an owner's remove during the Clerk lookup holds. The phone row's
  * `provider` is the tester's own pick (`phones.ts`): never set here.
  */
-export function testerAddStatement(db: D1Database, list: TesterList, userId: string, email: string | null, now: number, { whilePending = false }: { whilePending?: boolean } = {}): D1PreparedStatement {
+export function testerAddStatement(
+  db: D1Database,
+  list: TesterList,
+  userId: string,
+  email: string | null,
+  now: number,
+  { whilePending = false, maxPhones = null }: { whilePending?: boolean; maxPhones?: number | null } = {},
+): D1PreparedStatement {
+  if (list.table === "cloud_phone_beta" && maxPhones != null) {
+    return db.prepare(`insert into cloud_phone_beta (user_id, email, added_at, max_phones) values (?, ?, ?, ?) on conflict(user_id) do update set email = coalesce(excluded.email, cloud_phone_beta.email), max_phones = excluded.max_phones`)
+      .bind(userId, email, now, maxPhones);
+  }
   if (whilePending && list.table === "cloud_phone_beta") {
     return db.prepare(`insert into cloud_phone_beta (user_id, email, added_at, max_phones) select ?, ?, ?, max_phones from cloud_phone_beta_pending where email = ? on conflict(user_id) do update set email = coalesce(excluded.email, cloud_phone_beta.email), max_phones = max(cloud_phone_beta.max_phones, excluded.max_phones)`)
       .bind(userId, email, now, email);

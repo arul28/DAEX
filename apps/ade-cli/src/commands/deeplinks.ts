@@ -52,6 +52,8 @@ export type DeeplinkCommandOptions = {
    */
   /** This project's machine and id, for a target that is this project's (null when it is not, or unknown). */
   resolveOwnership?: (target: OwnedDeeplinkTarget) => DeeplinkOwnership | null | Promise<DeeplinkOwnership | null>;
+  /** When true (e.g. explicit `--machine`), propagate resolution failures instead of falling back to an unowned link. */
+  strictResolution?: boolean;
 };
 
 const HELP_OPEN = [
@@ -264,16 +266,32 @@ export async function runLinkCommandAsync(
   if ("result" in plan) return plan.result;
   let target = plan.target;
   if (!plan.noEnvelope && plan.envelopeContext && options.resolveEnvelope) {
-    const envelope = await Promise.resolve(options.resolveEnvelope(plan.envelopeContext)).catch(() => null);
+    const envelope = options.strictResolution
+      ? await Promise.resolve(options.resolveEnvelope(plan.envelopeContext))
+      : await Promise.resolve(options.resolveEnvelope(plan.envelopeContext)).catch(() => null);
     if (envelope) {
       if (target.kind === "lane") target = { ...target, envelope };
       if (target.kind === "session") target = { ...target, envelope };
       if (target.kind === "commit") target = { ...target, envelope };
     }
   }
-  if (!plan.noEnvelope && options.resolveOwnership && deeplinkTargetTakesOwnership(target) && !target.ownership) {
-    const ownership = await Promise.resolve(options.resolveOwnership(target)).catch(() => null);
-    if (ownership) target = { ...target, ownership };
+  if (
+    options.resolveOwnership
+    && deeplinkTargetTakesOwnership(target)
+    && (options.strictResolution || (!plan.noEnvelope && !target.ownership))
+  ) {
+    const ownership = options.strictResolution
+      ? await Promise.resolve(options.resolveOwnership(target))
+      : await Promise.resolve(options.resolveOwnership(target)).catch(() => null);
+    if (ownership) {
+      // In strict mode (--machine), always overwrite any existing embedded ownership (even with --no-envelope)
+      // so selecting machine B can never emit machine A's stale ownership from an input URL (#32).
+      if (!plan.noEnvelope || (options.strictResolution && target.ownership)) {
+        target = { ...target, ownership };
+      }
+    } else if (options.strictResolution) {
+      throw new Error("Could not resolve ownership on the selected machine and project.");
+    }
   }
   return finishLink(renderLink(target, plan), plan.skipClipboard);
 }

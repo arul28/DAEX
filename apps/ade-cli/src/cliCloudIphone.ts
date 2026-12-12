@@ -611,13 +611,24 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
     // Resolve local .storekit file paths relative to the caller's cwd (not the desktop daemon's), keeping status commands and UUID file IDs intact.
     const isStorekitReserved = (text: string): boolean => /^(?:status|get|clear|reset|delete|disable|off|none)$/i.test(text)
       || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text);
-    const value = action === "storekit" && rawValue && !isStorekitReserved(rawValue.trim())
-      ? path.resolve(rawValue.trim())
+    const isStorekitFile = action === "storekit" && Boolean(rawValue) && !isStorekitReserved(rawValue!.trim());
+    const value = isStorekitFile
+      ? path.resolve(rawValue!.trim())
       : rawValue;
     const app = flag(args, "--app") ?? flag(args, "--bundle-id");
     // A state save or restore waits up to 10 minutes on the phone, past a call's limit.
     const long = action === "save_state" || action === "restore_state" || action === "delete_state";
-    return { action: "control", args: { action, ...(value !== undefined ? { value } : {}), ...(app ? { app } : {}) }, timeoutMs: long ? CLOUD_PHONE_BUILD_TIMEOUT_MS : CLOUD_PHONE_CALL_TIMEOUT_MS, label: `control ${action}` };
+    return {
+      action: "control",
+      args: {
+        action,
+        ...(value !== undefined ? { value } : {}),
+        ...(isStorekitFile ? { root: process.cwd() } : {}),
+        ...(app ? { app } : {}),
+      },
+      timeoutMs: long ? CLOUD_PHONE_BUILD_TIMEOUT_MS : CLOUD_PHONE_CALL_TIMEOUT_MS,
+      label: `control ${action}`,
+    };
   },
   // The phone's apps, their data and sign-ins, kept for the next phone (a restore restarts it, about a minute).
   state: (args) => {

@@ -15,6 +15,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { PNG } from "pngjs";
 import { withoutPhoneProviderNames } from "../../../../../account-directory/src/cloud/contract";
+import { isPathInside } from "../shared/pathCompare";
+import { CloudProviderError } from "./cloudProvider";
 import {
   CloudPhoneError,
   CloudPhoneGoneError,
@@ -45,8 +47,105 @@ const LOG_LINES = 200;
 const ASYNC_INSTALL_TIMEOUT_MS = 10 * 60_000;
 const ASYNC_INSTALL_POLL_BASE_MS = 500;
 const ASYNC_INSTALL_POLL_MAX_MS = 2_000;
+const ASYNC_INSTALL_POLL_CALL_CAP_MS = 30_000;
+const INSTALL_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STOREKIT_MAX_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Safely reads a local `.storekit` file from a single verified handle: rejects symlinks
+ * (both on the file itself and any escaping parent link when `authorizedRoot` is provided),
+ * validates size and regular-file type on the opened handle, and reads directly from it.
+ */
+async function readVerifiedStoreKitFile(
+  rawPath: string,
+  authorizedRoot?: string,
+): Promise<{ filename: string; bytes: Buffer } | { error: string }> {
+  if (!rawPath || rawPath.includes("\0")) {
+    return { error: "storekit takes a .storekit file path, disable, clear, or status." };
+  }
+  if (!authorizedRoot) {
+    return { error: "StoreKit file upload requires an authorized workspace directory." };
+  }
+  const absRoot = path.resolve(authorizedRoot);
+  const resolved = path.resolve(absRoot, rawPath);
+  if (!resolved.toLowerCase().endsWith(".storekit")) {
+    return { error: "storekit takes a .storekit file path, disable, clear, or status." };
+  }
+  // Reject lexical escapes before touching the filesystem (`isPathInside(candidate, parent)`).
+  if (!isPathInside(resolved, absRoot)) {
+    return { error: "StoreKit configuration path escapes the authorized workspace directory." };
+  }
+  let realRoot: string;
+  try {
+    realRoot = await fs.promises.realpath(absRoot);
+  } catch {
+    return { error: "StoreKit source directory could not be verified." };
+  }
+  // Reject any intermediate symlink or Windows junction inside the authorized root BEFORE opening.
+  const relFromRoot = path.relative(absRoot, resolved);
+  if (!relFromRoot || relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
+    return { error: "StoreKit configuration path escapes the authorized workspace directory." };
+  }
+  let cur = absRoot;
+  for (const segment of relFromRoot.split(path.sep).filter(Boolean)) {
+    cur = path.join(cur, segment);
+    const segStat = await fs.promises.lstat(cur).catch(() => null);
+    if (!segStat) {
+      return { error: `Could not read ${resolved}.` };
+    }
+    if (segStat.isSymbolicLink()) {
+      return { error: "StoreKit configuration path cannot traverse symbolic links." };
+    }
+  }
+  let lstat: fs.Stats;
+  try {
+    lstat = await fs.promises.lstat(resolved);
+  } catch {
+    return { error: `Could not read ${resolved}.` };
+  }
+  if (lstat.isSymbolicLink()) {
+    return { error: "StoreKit configuration cannot be a symbolic link." };
+  }
+  if (!lstat.isFile()) {
+    return { error: "StoreKit configuration must be a regular .storekit file." };
+  }
+  let realPath: string;
+  try {
+    realPath = await fs.promises.realpath(resolved);
+  } catch {
+    return { error: `Could not read ${resolved}.` };
+  }
+  // Verify canonical containment (`isPathInside(candidate, parent)`).
+  if (!isPathInside(realPath, realRoot)) {
+    return { error: "StoreKit configuration path escapes the authorized workspace directory." };
+  }
+  const flags = fs.constants.O_RDONLY | (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0);
+  let handle: fs.promises.FileHandle;
+  try {
+    handle = await fs.promises.open(resolved, flags);
+  } catch {
+    return { error: `Could not safely open ${resolved}.` };
+  }
+  try {
+    const fdStat = await handle.stat();
+    if (!fdStat.isFile() || fdStat.size <= 0 || fdStat.size > STOREKIT_MAX_BYTES) {
+      return { error: "StoreKit configuration must be a non-empty .storekit file under 10 MB." };
+    }
+    // Verify opened handle matches lstat on ALL platforms (Windows Node 22.13 may report stat.dev === 0).
+    const devMismatch = fdStat.dev !== 0 && lstat.dev !== 0 && fdStat.dev !== lstat.dev;
+    if (fdStat.ino !== lstat.ino || devMismatch) {
+      return { error: "StoreKit configuration changed while being read." };
+    }
+    const bytes = await handle.readFile();
+    if (bytes.length <= 0 || bytes.length > STOREKIT_MAX_BYTES) {
+      return { error: "StoreKit configuration must be a non-empty .storekit file under 10 MB." };
+    }
+    return { filename: path.basename(resolved), bytes };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
 
 /**
  * `key` step names as Revyl's keys (its CLI's `ParseDeviceKey`): a bare
@@ -178,19 +277,56 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
    * that finds no live phone answers `CloudPhoneGoneError` (the service tries
    * a fresh one); a phone still connecting is waited for briefly.
    */
-  async function call(phone: CloudPhoneHeld, action: string, body?: Record<string, unknown>, options: { query?: Record<string, string>; timeoutMs?: number; cmd?: Command } = {}): Promise<Raw> {
+  async function call(
+    phone: CloudPhoneHeld,
+    action: string,
+    body?: Record<string, unknown>,
+    options: { query?: Record<string, string>; timeoutMs?: number; maxWaitMs?: number; deadlineMs?: number; cmd?: Command } = {},
+  ): Promise<Raw> {
     const first = options.cmd?.first === true;
     if (options.cmd) options.cmd.first = false;
-    const by = Date.now() + CONNECT_WAIT_MS;
+    const hardDeadline = options.deadlineMs;
+    const waitLimitMs = options.maxWaitMs !== undefined ? Math.min(CONNECT_WAIT_MS, Math.max(0, options.maxWaitMs)) : CONNECT_WAIT_MS;
+    const by = hardDeadline !== undefined ? Math.min(hardDeadline, Date.now() + waitLimitMs) : Date.now() + waitLimitMs;
     for (;;) {
+      if (hardDeadline !== undefined && Date.now() >= hardDeadline) {
+        return { status: 504, type: "application/json", body: Buffer.from(JSON.stringify({ code: "install_timeout", message: "The cloud iPhone request timed out." })) };
+      }
       // Checked before every dispatch, a retry too: the call carries the token signed in now, and
       // after a switch that is another account's, never this command's next step.
-      const client = await ctx.client();
+      // Bound provider acquisition itself by `hardDeadline` so access refresh cannot exceed the install budget (#21).
+      const client = hardDeadline !== undefined
+        ? await (async () => {
+            const rem = hardDeadline - Date.now();
+            if (rem <= 0) return null;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              return await Promise.race([
+                ctx.client(),
+                new Promise<null>((resolve) => {
+                  timer = setTimeout(() => resolve(null), rem);
+                  timer.unref?.();
+                }),
+              ]);
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
+          })()
+        : await ctx.client();
+      if (!client) {
+        return { status: 504, type: "application/json", body: Buffer.from(JSON.stringify({ code: "install_timeout", message: "The cloud iPhone request timed out." })) };
+      }
       if (!client.phoneCall) throw new CloudPhoneError(`Update ${BRAND.NAME} to drive this cloud iPhone.`, "no_account");
       if ((client.account ?? null) !== phone.account) throw new CloudPhoneError(`The ${BRAND.NAME} account changed while the cloud iPhone was in use. Try again.`, "no_account");
+      const reqTimeout = hardDeadline !== undefined
+        ? Math.min(options.timeoutMs ?? SLOW_CALL_MS, hardDeadline - Date.now())
+        : options.timeoutMs;
+      if (hardDeadline !== undefined && (reqTimeout ?? 0) <= 0) {
+        return { status: 504, type: "application/json", body: Buffer.from(JSON.stringify({ code: "install_timeout", message: "The cloud iPhone request timed out." })) };
+      }
       // `phoneId`: the held phone. A replacement (another chat stopped and started one) is refused
       // `phone_not_running`, so a command never goes on on a phone it didn't start on.
-      const raw = await client.phoneCall({ action, phoneId: phone.phoneId, ...(phone.slot ? { slot: phone.slot } : {}), ...(body ? { body } : {}), ...(options.query ? { query: options.query } : {}) }, { timeoutMs: options.timeoutMs });
+      const raw = await client.phoneCall({ action, phoneId: phone.phoneId, ...(phone.slot ? { slot: phone.slot } : {}), ...(body ? { body } : {}), ...(options.query ? { query: options.query } : {}) }, { timeoutMs: reqTimeout });
       const { code } = raw.status === 409 || raw.status >= 500 ? refusalOf(raw) : { code: "" };
       if (raw.status === 409 && code === "phone_not_running") {
         if (first) throw new CloudPhoneGoneError();
@@ -200,8 +336,9 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       // tried again only for a read: a tap or a build may have happened before the 502.
       const isSafeRead = SAFE_TO_REPEAT.has(action) || action.startsWith("proxy.install_status/");
       const connecting = (raw.status === 409 && code === "phone_starting") || (isSafeRead && (raw.status === 502 || raw.status === 503));
-      if (connecting && Date.now() < by) {
-        await sleep(1_000);
+      const sleepMs = Math.min(1_000, Math.max(0, by - Date.now()));
+      if (connecting && sleepMs > 0) {
+        await sleep(sleepMs);
         continue;
       }
       if (raw.status < 400) ctx.touched(phone);
@@ -458,53 +595,146 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     }
   }
 
+  const FAILED_INSTALL_STATES = new Set(["failed", "error", "cancelled", "canceled", "timed_out", "timeout"]);
+  const SUCCEEDED_INSTALL_STATES = new Set(["completed", "succeeded", "success", "installed", "ok", "done"]);
+  const PENDING_INSTALL_STATES = new Set(["accepted", "queued", "pending", "running", "in_progress", "installing", "started"]);
+
+  /**
+   * Single strict install-response validator matching server semantics (#20):
+   * explicit failures ALWAYS win over `bundle_id` or nested fields, and a bare `bundle_id` never proves success.
+   */
+  function classifyInstallBody(body: Record<string, unknown> | null): { verdict: "succeeded" | "failed" | "pending" | "invalid"; bundleId: string | null; error: string | null } {
+    if (!body) return { verdict: "invalid", bundleId: null, error: null };
+    const containers: Array<Record<string, unknown>> = [body];
+    for (const key of ["result", "data"] as const) {
+      const candidate = body[key];
+      if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+        containers.push(candidate as Record<string, unknown>);
+      }
+    }
+    const nested = containers[1] ?? null;
+    const bundleId = typeof nested?.bundle_id === "string"
+      ? nested.bundle_id
+      : typeof body.bundle_id === "string" ? body.bundle_id : null;
+    const states: string[] = [];
+    let rawErr: string | null = null;
+    let hasFailure = false;
+    for (const obj of containers) {
+      if (obj.success === false || obj.ok === false || obj.installed === false) hasFailure = true;
+      if (typeof obj.error === "string" && obj.error.trim()) {
+        rawErr ??= obj.error.trim();
+        hasFailure = true;
+      } else if (obj.error != null && typeof obj.error === "object") {
+        hasFailure = true;
+      }
+      for (const field of ["status", "state"] as const) {
+        if (typeof obj[field] === "string" && obj[field].trim()) {
+          const normalized = obj[field].trim().toLowerCase();
+          if (FAILED_INSTALL_STATES.has(normalized)) hasFailure = true;
+          states.push(normalized);
+        }
+      }
+    }
+    if (hasFailure) {
+      const msg = rawErr
+        ? withoutPhoneProviderNames(rawErr)
+        : states.some((s) => s === "cancelled" || s === "canceled")
+          ? "install was cancelled"
+          : "the phone refused it";
+      return { verdict: "failed", bundleId, error: msg };
+    }
+    if (states.some((s) => PENDING_INSTALL_STATES.has(s))) {
+      return { verdict: "pending", bundleId, error: null };
+    }
+    for (const obj of containers) {
+      if (obj.success === true || obj.installed === true) {
+        return { verdict: "succeeded", bundleId, error: null };
+      }
+    }
+    if (states.some((s) => SUCCEEDED_INSTALL_STATES.has(s))) {
+      return { verdict: "succeeded", bundleId, error: null };
+    }
+    return { verdict: "invalid", bundleId, error: null };
+  }
+
   /** Installs a built version into the live phone (using async install + install_status polling when available); its bundle id, or why not. */
   async function installVersion(phone: CloudPhoneHeld, version: string, cmd?: Command): Promise<{ bundleId: string | null; failure: string | null }> {
-    const raw = await call(phone, "build.install", { version_id: version, async: true }, { timeoutMs: SLOW_CALL_MS, cmd });
+    const deadline = Date.now() + ASYNC_INSTALL_TIMEOUT_MS;
+    const remainingMs = (): number => Math.max(0, deadline - Date.now());
+    const initialBudget = Math.min(SLOW_CALL_MS, remainingMs());
+    if (initialBudget <= 0) return { bundleId: null, failure: "installing the app timed out" };
+    const raw = await call(phone, "build.install", { version_id: version, async: true }, { timeoutMs: initialBudget, maxWaitMs: initialBudget, deadlineMs: deadline, cmd });
     const body = parseJson(raw);
-    const bundleId = typeof body?.bundle_id === "string" ? body.bundle_id : null;
-    if (raw.status === 202 && body?.status === "accepted" && typeof body.install_id === "string" && body.install_id) {
-      const installId = body.install_id;
-      const deadline = Date.now() + ASYNC_INSTALL_TIMEOUT_MS;
+    const classified = classifyInstallBody(body);
+    const bundleId = classified.bundleId;
+    if (raw.status >= 400) {
+      return { bundleId, failure: actionFailure(raw) ?? `the phone answered ${raw.status}` };
+    }
+    if (classified.verdict === "failed") {
+      return { bundleId, failure: classified.error ?? "the phone refused it" };
+    }
+    const installId = typeof body?.install_id === "string" ? body.install_id.trim() : "";
+    if (raw.status === 202) {
+      if (classified.verdict !== "pending" || body?.status !== "accepted" || !INSTALL_ID_PATTERN.test(installId)) {
+        return { bundleId, failure: "the cloud iPhone returned an invalid async install acknowledgment" };
+      }
       let delayMs = ASYNC_INSTALL_POLL_BASE_MS;
       let consecutiveErrors = 0;
       for (;;) {
-        if (Date.now() >= deadline) {
+        const rem = remainingMs();
+        if (rem <= 0) {
           return { bundleId, failure: "installing the app timed out" };
         }
-        const pollRaw = await call(phone, `proxy.install_status/${installId}`);
-        if (pollRaw.status >= 400) {
+        const pollBudget = Math.min(ASYNC_INSTALL_POLL_CALL_CAP_MS, rem);
+        let pollRaw: Raw | null = null;
+        let transportError: string | null = null;
+        try {
+          pollRaw = await call(phone, `proxy.install_status/${installId}`, undefined, { timeoutMs: pollBudget, maxWaitMs: pollBudget, deadlineMs: deadline });
+        } catch (error) {
+          if (error instanceof CloudPhoneGoneError) throw error;
+          if (error instanceof CloudPhoneError && (error.code === "no_account" || error.code === "phone_ended")) throw error;
+          const isTransient = error instanceof CloudProviderError && error.code === "network";
+          if (!isTransient) throw error;
+          transportError = error.message;
+        }
+        if (!pollRaw || pollRaw.status >= 400) {
           consecutiveErrors += 1;
-          if (consecutiveErrors > 5 || (pollRaw.status >= 400 && pollRaw.status < 500 && pollRaw.status !== 408 && pollRaw.status !== 429)) {
-            return { bundleId, failure: actionFailure(pollRaw) ?? `the phone answered ${pollRaw.status}` };
+          const fatalClientError = pollRaw != null && pollRaw.status >= 400 && pollRaw.status < 500 && pollRaw.status !== 408 && pollRaw.status !== 429;
+          if (fatalClientError || consecutiveErrors > 5 || remainingMs() <= 0) {
+            return {
+              bundleId,
+              failure: pollRaw ? (actionFailure(pollRaw) ?? `the phone answered ${pollRaw.status}`) : (transportError ?? "installing the app lost connection"),
+            };
           }
         } else {
           consecutiveErrors = 0;
-          const polled = parseJson(pollRaw);
-          const state = typeof polled?.status === "string" ? polled.status : "";
-          if (state === "completed" || state === "failed" || state === "cancelled") {
-            const result = polled?.result && typeof polled.result === "object" && !Array.isArray(polled.result)
-              ? polled.result as Record<string, unknown>
-              : polled ?? {};
-            const resolvedBundle = typeof result.bundle_id === "string" ? result.bundle_id : bundleId;
-            if (state === "completed" && result.success !== false) {
-              return { bundleId: resolvedBundle, failure: null };
-            }
-            const errMsg = typeof result.error === "string" && result.error
-              ? withoutPhoneProviderNames(result.error)
-              : state === "cancelled"
-                ? "install was cancelled"
-                : "the phone refused it";
-            return { bundleId: resolvedBundle, failure: errMsg };
+          const pollClassified = classifyInstallBody(parseJson(pollRaw));
+          const resolvedBundle = pollClassified.bundleId ?? bundleId;
+          if (pollClassified.verdict === "succeeded") {
+            return { bundleId: resolvedBundle, failure: null };
+          }
+          if (pollClassified.verdict === "failed") {
+            return { bundleId: resolvedBundle, failure: pollClassified.error ?? "the phone refused it" };
+          }
+          if (pollClassified.verdict === "invalid") {
+            return { bundleId: resolvedBundle, failure: "the cloud iPhone returned an invalid install status response" };
           }
         }
-        await sleep(delayMs);
+        const sleepMs = Math.min(delayMs, remainingMs());
+        if (sleepMs <= 0) {
+          return { bundleId, failure: "installing the app timed out" };
+        }
+        await sleep(sleepMs);
         delayMs = Math.min(ASYNC_INSTALL_POLL_MAX_MS, delayMs * 2);
       }
     }
+    // Synchronous 200 fallback (older workers): require explicit completion verdict (never bare bundle_id).
+    if (raw.status === 200 && classified.verdict === "succeeded") {
+      return { bundleId, failure: null };
+    }
     return {
       bundleId,
-      failure: actionFailure(raw),
+      failure: actionFailure(raw) ?? "the cloud iPhone returned an invalid install response",
     };
   }
 
@@ -597,7 +827,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
 
     async run(phone, input) {
       // A build belongs to the account: with this phone up it runs as one with none, then goes on it.
-      const built = await buildOnRunner(phone.account, input, undefined, phone);
+      const built = await buildOnRunner(phone.account, input, undefined, phone, phone.slot);
       if (built === "phone_builds") throw new CloudPhoneError("This cloud iPhone couldn't start the build. Try again.", "build_failed");
       if (!built.ok) return built.answer;
       return (await installBuilt(phone, built, { ...(input.env ? { env: input.env } : {}), launch: true })).answer;
@@ -605,7 +835,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
 
     async install(phone, input) {
       // A build belongs to the account: with this phone up the app becomes one (by its contents, else through a runner), then goes on it.
-      const built = await buildApp(phone.account, input.app, undefined, phone);
+      const built = await buildApp(phone.account, input.app, undefined, phone, phone.slot);
       if (built === "phone_builds") throw new CloudPhoneError("This cloud iPhone couldn't take the app. Try again.", "build_failed");
       if (!built.ok) return { answer: built.answer, bundleId: null };
       return installBuilt(phone, built, { launch: false, prebuilt: true });
@@ -746,22 +976,13 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
           if (UUID_PATTERN.test(rawValue)) {
             fileId = rawValue;
           } else {
-            const resolved = path.resolve(rawValue);
-            if (!resolved.toLowerCase().endsWith(".storekit")) {
-              return textAnswer("storekit takes a .storekit file path, disable, clear, or status.", true);
+            const verified = await readVerifiedStoreKitFile(rawValue, input.root);
+            if ("error" in verified) {
+              return textAnswer(verified.error, true);
             }
-            let stat: fs.Stats;
-            try {
-              stat = await fs.promises.stat(resolved);
-            } catch {
-              return textAnswer(`Could not read ${resolved}.`, true);
-            }
-            if (!stat.isFile() || stat.size <= 0 || stat.size > STOREKIT_MAX_BYTES) {
-              return textAnswer("StoreKit configuration must be a non-empty .storekit file under 10 MB.", true);
-            }
-            const filename = path.basename(resolved);
+            const { filename, bytes } = verified;
             label = filename;
-            const presign = await callJson(phone, "storekit.upload_url", { filename, file_size: stat.size }, { cmd: command() });
+            const presign = await callJson(phone, "storekit.upload_url", { filename, file_size: bytes.length }, { cmd: command() });
             const uploadUrl = typeof presign.upload_url === "string" ? presign.upload_url : "";
             const contentType = typeof presign.content_type === "string" && presign.content_type ? presign.content_type : "application/json";
             const fileObj = presign.file && typeof presign.file === "object" ? presign.file as Record<string, unknown> : null;
@@ -772,7 +993,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
             const put = await ctx.fetcher(uploadUrl, {
               method: "PUT",
               headers: { "content-type": contentType },
-              body: await fs.openAsBlob(resolved),
+              body: new Uint8Array(bytes),
               signal: AbortSignal.timeout(120_000),
             });
             if (!put.ok) throw new CloudPhoneError(`Uploading the StoreKit file failed (${put.status}).`, "upload_failed");
@@ -882,14 +1103,57 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     },
 
     async a11yAudit(phone) {
-      const body = await callJson(phone, "proxy.accessibility_audit", undefined, { cmd: command(), timeoutMs: SLOW_CALL_MS });
-      const status = typeof body.status === "string" ? body.status : "audited";
+      const raw = await call(phone, "proxy.accessibility_audit", undefined, { cmd: command(), timeoutMs: SLOW_CALL_MS });
+      if (raw.status >= 400) throw refusedError(raw);
+      const body = parseJson(raw);
+      if (!body) {
+        return textAnswer("Accessibility audit failed: the cloud iPhone returned malformed JSON.", true);
+      }
+      if (body.success === false) {
+        const err = typeof body.error === "string" && body.error
+          ? withoutPhoneProviderNames(body.error)
+          : "the phone reported an audit failure";
+        return textAnswer(`Accessibility audit failed: ${err}.`, true);
+      }
+      const status = typeof body.status === "string" ? body.status : "";
       if (status !== "audited" && status !== "ok") {
-        const reason = typeof body.not_audited_detail === "string" ? body.not_audited_detail : typeof body.not_audited_reason === "string" ? body.not_audited_reason : status;
+        const reason = typeof body.not_audited_detail === "string"
+          ? body.not_audited_detail
+          : typeof body.not_audited_reason === "string"
+            ? body.not_audited_reason
+            : status || "missing audit status";
         return textAnswer(`Accessibility audit did not run: ${withoutPhoneProviderNames(reason)}.`, true);
       }
-      const findings = Array.isArray(body.findings) ? body.findings.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object") : [];
+      if (!Array.isArray(body.findings)) {
+        return textAnswer("Accessibility audit failed: the cloud iPhone returned no findings array.", true);
+      }
+      // Reject malformed or empty finding entries instead of silently dropping them into a clean pass (#26).
+      const findings: Array<Record<string, unknown>> = [];
+      for (const item of body.findings) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          return textAnswer("Accessibility audit failed: the cloud iPhone returned malformed finding entries.", true);
+        }
+        const entry = item as Record<string, unknown>;
+        const hasFindingField = ["rule", "id", "title", "message", "description", "suggestion", "severity", "type"]
+          .some((field) => typeof entry[field] === "string" && (entry[field] as string).trim().length > 0);
+        if (!hasFindingField) {
+          return textAnswer("Accessibility audit failed: the cloud iPhone returned an incomplete finding entry.", true);
+        }
+        findings.push(entry);
+      }
+      const omittedCount = typeof body.omitted_finding_count === "number" && Number.isFinite(body.omitted_finding_count)
+        ? body.omitted_finding_count
+        : 0;
+      const reportedTotal = typeof body.total_findings === "number" && Number.isFinite(body.total_findings)
+        ? body.total_findings
+        : typeof body.finding_count === "number" && Number.isFinite(body.finding_count)
+          ? body.finding_count
+          : null;
+      const incomplete = body.truncated === true || body.incomplete === true;
       if (!findings.length) {
+        if (omittedCount > 0 || incomplete || (reportedTotal !== null && reportedTotal > 0)) {
+          return textAnswer("Accessibility audit failed: the cloud iPhone reported omitted or truncated findings with an empty findings list.", true);
+        }
         const nodes = typeof body.node_count === "number" ? ` (${body.node_count} elements checked)` : "";
         return textAnswer(`Accessibility audit passed with 0 findings${nodes}.`);
       }

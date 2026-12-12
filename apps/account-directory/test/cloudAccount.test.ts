@@ -8387,7 +8387,8 @@ describe("ADE Cloud iPhone", () => {
   });
 
   it("handles NoMac phone.queued webhook calmly without billing and extends active sessions up to 8h", async () => {
-    seedPhoneAccount();
+    // 220 credits = 120 initial minutes + 100 minutes of real extension headroom.
+    seedPhoneAccount({ included_milli: 220_000 });
     harness.env.CLOUD_PHONE_ACCESS = "all";
     seedPhone("ses_q1", 0, clock, "live", false, { ready_at: null });
 
@@ -8498,6 +8499,188 @@ describe("ADE Cloud iPhone", () => {
       const diffMinutes = Math.round((Number(row.stop_at) - clock) / 60_000);
       expect(diffMinutes).toBe(20);
     }
+  });
+
+  it("refuses extend when remaining credits do not exceed the current deadline, enforces lowered maxPhones, and blocks cross-period unreadable phones", async () => {
+    // #8: 120 remaining credit minutes on a fresh 120m phone has 0 additional headroom -> 402 phone_credits_out.
+    seedPhoneAccount({ included_milli: 120_000 });
+    harness.env.CLOUD_PHONE_ACCESS = "all";
+    seedPhone("ses_cap", 0, clock, "live");
+    const inner = harness.net.fetchStub;
+    const at = (ms: number) => new Date(ms).toISOString();
+    const stoppedIds: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("/simulator/sessions/ses_cap") && (!init?.method || init.method === "GET")) {
+        return Response.json({ session: { id: "ses_cap", state: "ready", label: `ade:${OWNER}`, device: "iphone", created_at: at(clock), ready_at: at(clock) } });
+      }
+      if (url.includes("/simulator/sessions/ses_old") && (!init?.method || init.method === "GET")) {
+        return Response.json({ error: { code: "internal" } }, { status: 500 });
+      }
+      if (init?.method === "DELETE" && url.includes("/simulator/sessions/")) {
+        const id = url.split("/").pop()!;
+        stoppedIds.push(id);
+        return Response.json({ ok: true });
+      }
+      return inner(input, init);
+    });
+    const refused = await harness.send(OWNER, "POST", "/cloud/phone/extend", { phoneId: "ses_cap", minutes: 60 });
+    expect(refused.status).toBe(402);
+
+    // #8: When stop_at is 30m away (< 120m max_end_at) and credits allow, extending by 10m advances stop_at by 10m (to 40m), NOT 120m.
+    harness.exec("update cloud_accounts set included_milli = 200000 where user_id = ?", OWNER);
+    harness.exec("update cloud_phones set stop_at = ?, max_end_at = ? where phone_id = 'ses_cap'", clock + 30 * 60_000, clock + 120 * 60_000);
+    const partialExt = await harness.send(OWNER, "POST", "/cloud/phone/extend", { phoneId: "ses_cap", minutes: 10 });
+    expect(partialExt.status).toBe(200);
+    const partialBody = await partialExt.json() as { extendedMinutes: number; maxEndAt: number };
+    expect(partialBody.extendedMinutes).toBe(10);
+    expect(partialBody.maxEndAt).toBe(clock + 40 * 60_000);
+    const updatedStopAt = harness.row("select stop_at from cloud_phones where phone_id = 'ses_cap'").stop_at;
+    expect(updatedStopAt).toBe(clock + 40 * 60_000);
+
+    // #10 & #12: Unreadable phone created before current period_start is stopped immediately by enforcePhoneAllowance
+    // AND does not consume a max_phones slot ahead of a healthy current-period phone.
+    harness.insert("cloud_phone_beta", { user_id: OWNER, email: "tester@example.com", added_at: clock, provider: null, max_phones: 1 });
+    seedPhone("ses_old", 0, clock - 60 * 60_000, "live");
+    harness.exec("update cloud_phones set slot = 'b' where phone_id = 'ses_old'");
+    harness.exec("update cloud_accounts set period_start = ? where user_id = ?", clock - 10 * 60_000, OWNER);
+    const { enforcePhoneAllowance } = await import("../src/cloud/phones");
+    await enforcePhoneAllowance(harness.env, OWNER, clock);
+    expect(stoppedIds).toContain("ses_old");
+    expect(stoppedIds).not.toContain("ses_cap");
+
+    // #12: Lowering max_phones stops excess phones and blocks extending excess slots.
+    stoppedIds.length = 0;
+    harness.exec("update cloud_phones set state = 'ended' where phone_id = 'ses_old'");
+    seedPhone("ses_excess", 0, clock + 1_000, "live");
+    harness.exec("update cloud_phones set slot = 'slot2' where phone_id = 'ses_excess'");
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("/simulator/sessions/ses_cap") && (!init?.method || init.method === "GET")) {
+        return Response.json({ session: { id: "ses_cap", state: "ready", label: `ade:${OWNER}`, device: "iphone", created_at: at(clock), ready_at: at(clock) } });
+      }
+      if (url.includes("/simulator/sessions/ses_excess") && (!init?.method || init.method === "GET")) {
+        return Response.json({ session: { id: "ses_excess", state: "ready", label: `ade:${OWNER}:slot2`, device: "iphone", created_at: at(clock + 1_000), ready_at: at(clock + 1_000) } });
+      }
+      if (init?.method === "DELETE" && url.includes("/simulator/sessions/")) {
+        stoppedIds.push(url.split("/").pop()!);
+        return Response.json({ ok: true });
+      }
+      return inner(input, init);
+    });
+    const excessExt = await harness.send(OWNER, "POST", "/cloud/phone/extend", { phoneId: "ses_excess", slot: "slot2", minutes: 30 });
+    expect(excessExt.status).toBe(409);
+    expect((await excessExt.json() as { error: { code: string } }).error.code).toBe("phone_limit_reached");
+    await enforcePhoneAllowance(harness.env, OWNER, clock + 2_000);
+    expect(stoppedIds).toContain("ses_excess");
+  });
+
+  it("fails closed on Revyl active-session discovery error, rejects malformed 202 install_async, guards StoreKit across slots, and disables Expo Release fingerprint reuse", async () => {
+    seedPhoneAccount({ plan: "paid", paid_plan: "pro", stripe_status: "active", included_milli: 200_000 });
+    harness.env.CLOUD_PHONE_ACCESS = "all";
+    harness.env.CLOUD_PHONE_REVYL = "on";
+    harness.env.REVYL_PARTNER_API_KEY = "revyl_partner_test";
+    harness.insert("cloud_phone_beta", { user_id: OWNER, email: "revyl@example.com", added_at: clock, provider: "revyl", max_phones: 2 });
+    harness.insert("cloud_phone_revyl", { user_id: OWNER, external_id: `ade-${OWNER}`, app_id: "app_1", created_at: clock, updated_at: clock });
+
+    let startDeviceCalls = 0;
+    const inner = harness.net.fetchStub;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("/partner/connections/") && url.includes("/session-credentials")) {
+        return Response.json({ credential: { secret: "rev_sess_secret", expires_at: new Date(clock + 3_600_000).toISOString() } }, { status: 201 });
+      }
+      if (url.endsWith("/execution/device-sessions/active")) {
+        return Response.json({ detail: "upstream error" }, { status: 500 });
+      }
+      if (url.endsWith("/execution/start_device")) {
+        startDeviceCalls += 1;
+        return Response.json({ session_id: "rev_dup", workflow_run_id: "wf_dup" }, { status: 200 });
+      }
+      if (url.includes("/apps/builds/11111111-1111-4111-8111-111111111111")) {
+        return Response.json({ app_id: "app_1", download_url: "https://builds.example/app.zip", metadata: { bundle_id: "com.example.app" } });
+      }
+      if (url.includes("/execution/device-proxy/wf_a/install_async")) {
+        // Malformed 202 missing install_id
+        return Response.json({ status: "accepted" }, { status: 202 });
+      }
+      if (url.includes("/execution/device-proxy/wf_a/install")) {
+        // Explicit failure with bundle_id must still fail closed.
+        return Response.json({ status: "failed", bundle_id: "com.example.app", error: "install failed" }, { status: 200 });
+      }
+      return inner(input, init);
+    });
+
+    // #5: Active-session discovery 500 must fail closed (502) without calling start_device.
+    const failedStart = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["revyl"] });
+    expect(failedStart.status).toBe(502);
+    expect(startDeviceCalls).toBe(0);
+
+    // #20: Malformed 202 install_async and failed install body with bundle_id must return 502.
+    seedPhone("rev_a", 0, clock, "live", false, { provider: "revyl", provider_ref: "wf_a" });
+    const badInstall = await harness.send(OWNER, "POST", "/cloud/phone/call", {
+      phoneId: "rev_a",
+      action: "build.install",
+      body: { version_id: "11111111-1111-4111-8111-111111111111", async: true },
+    });
+    expect(badInstall.status).toBe(502);
+    const failedSyncInstall = await harness.send(OWNER, "POST", "/cloud/phone/call", {
+      phoneId: "rev_a",
+      action: "build.install",
+      body: { version_id: "11111111-1111-4111-8111-111111111111", async: false },
+    });
+    expect(failedSyncInstall.status).toBe(502);
+
+    // #25: StoreKit mutation rejected with 409 when a second live Revyl slot exists.
+    seedPhone("rev_b", 0, clock, "live", false, { provider: "revyl", provider_ref: "wf_b" });
+    harness.exec("update cloud_phones set slot = 'b' where phone_id = 'rev_b'");
+    const skConflict = await harness.send(OWNER, "POST", "/cloud/phone/call", {
+      phoneId: "rev_a",
+      action: "storekit.set",
+      body: { mode: "disabled" },
+    });
+    expect(skConflict.status).toBe(409);
+    expect((await skConflict.json() as { error: { code: string } }).error.code).toBe("phone_storekit_conflict");
+
+    // #15: 44-char account ID with 16-char slot produces a valid bounded <= 64-char NoMac label.
+    const { resolvedPhoneLabelFor } = await import("../src/cloud/phoneNomac");
+    const longUser = "u".repeat(44);
+    const bounded = await resolvedPhoneLabelFor(longUser, "slot_12345678901");
+    expect(bounded).not.toBeNull();
+    expect(bounded!.length).toBeLessThanOrEqual(64);
+
+    // #23 & #24: Expo Release disables native fingerprint reuse; Expo Debug preserves explicit ARCHIVE_ROOT/APP_DIR boundaries.
+    const { revylRecipe } = await import("../src/cloud/phoneRevylBuild");
+    const releaseRecipe = revylRecipe("app_1", {
+      sub: "apps/mobile",
+      scheme: null,
+      configuration: "Release",
+      clean: false,
+      prebuilt: false,
+      expo: true,
+      image: "xcode-26",
+      cacheKey: "k1",
+      lockfiles: ["pnpm-lock.yaml"],
+    });
+    expect(releaseRecipe.framework).toBe("ios");
+    expect(releaseRecipe.setup_steps).toBeUndefined();
+
+    const debugRecipe = revylRecipe("app_1", {
+      sub: "apps/mobile",
+      scheme: null,
+      configuration: "Debug",
+      clean: false,
+      prebuilt: false,
+      expo: true,
+      image: "xcode-26",
+      cacheKey: "k1",
+      lockfiles: ["pnpm-lock.yaml"],
+    });
+    expect(debugRecipe.framework).toBe("expo");
+    expect(debugRecipe.source_subdir).toBe("apps/mobile");
+    const setupCmd = String((debugRecipe.setup_steps as Array<{ command: string }>)[0]?.command ?? "");
+    expect(setupCmd).toContain('ARCHIVE_ROOT="$ROOT"');
+    expect(setupCmd).toContain("APP_DIR=");
   });
 
   /**

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,7 +8,8 @@ import type { CloudPhoneCallRequest, CloudPhoneStart, CloudPhoneState } from "..
 import type { CloudProvider } from "./cloudProvider";
 import { createCloudPhoneService } from "./cloudPhoneService";
 import type { CloudPhoneHeld } from "./cloudPhoneDriver";
-import { createNomacDriver, isNomacJobStillRunning } from "./cloudPhoneNomacDriver";
+import { createNomacDriver, isNomacJobStillRunning, pageManifestEntries } from "./cloudPhoneNomacDriver";
+import { createRevylDriver } from "./cloudPhoneRevylDriver";
 
 const JOB = "33333333-3333-4333-8333-333333333333";
 
@@ -475,7 +477,8 @@ describe("ADE Cloud iPhone: the phone keeps its cloud computer awake", () => {
     expect(starts).toBe(2);
     expect(toolCalls).toBe(2);
 
-    // Also retries when NoMac returns "This phone is stopping" on a follow-up job_status call.
+    // Once a command is accepted and returns a job_id, "This phone is stopping" during job_status
+    // must NOT replay the accepted command on a fresh phone (#27).
     let jobCalls = 0;
     let controlCalls = 0;
     const jobFetch = (async (input: string | URL) => {
@@ -488,12 +491,7 @@ describe("ADE Cloud iPhone: the phone keeps its cloud computer awake", () => {
       }
       if (url.endsWith("/tools/job_status")) {
         jobCalls += 1;
-        if (jobCalls === 1) {
-          return new Response(JSON.stringify({ error: { code: "bad_request", message: "This phone is stopping" } }), { status: 400 });
-        }
-        return new Response(JSON.stringify({
-          result: { content: [{ type: "text", text: "Launched app" }], isError: false },
-        }), { status: 200 });
+        return new Response(JSON.stringify({ error: { code: "bad_request", message: "This phone is stopping" } }), { status: 400 });
       }
       return new Response(JSON.stringify({ session: { state: "ready" } }), { status: 200 });
     }) as unknown as typeof fetch;
@@ -503,10 +501,9 @@ describe("ADE Cloud iPhone: the phone keeps its cloud computer awake", () => {
       whyNoProvider: async () => null,
       fetch: jobFetch,
     });
-    const launched = await jobService.control({ action: "launch", app: "dev.example.App" });
-    expect(launched.text).toContain("Launched app");
-    expect(controlCalls).toBe(2);
-    expect(jobCalls).toBe(2);
+    await expect(jobService.control({ action: "launch", app: "dev.example.App" })).rejects.toMatchObject({ code: "phone_ended" });
+    expect(controlCalls).toBe(1);
+    expect(jobCalls).toBe(1);
   });
 
   it("never starts a phone again behind a stop that cut a command short, and answers phone_stopped", async () => {
@@ -857,5 +854,274 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     expect(aAgain.text).toContain("screen:phone-default");
     expect(startedSlots).toEqual(["default", "b"]);
     expect(lookedPhones).toEqual(["phone-default", "phone-b", "phone-default"]);
+  });
+
+  it("never replays a NoMac command on job_status 404 and marks failed terminal jobs as failed", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-nomac-job-term-"));
+    dirs.push(dir);
+    const file = path.join(dir, "proj.tar.gz");
+    fs.writeFileSync(file, "tarbuf");
+    let appRunCalls = 0;
+
+    const fetcher = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith("/sync/upload")) return Response.json({ upload_url: "https://uploads.example/u1", archive: { sha256: "b".repeat(64) } });
+      if (url === "https://uploads.example/u1") return new Response(null, { status: 200 });
+      if (url.endsWith("/sync/fetch")) return Response.json({ state: "done", root: "/workspace/demo" });
+      if (url.endsWith("/tools/app_run")) {
+        appRunCalls += 1;
+        return Response.json({ result: { content: [{ type: "text", text: 'Next: job_status {job_id: "job-404"}' }] } });
+      }
+      if (url.endsWith("/tools/job_status")) {
+        return Response.json({ error: { code: "not_found", message: "Job not found" } }, { status: 404 });
+      }
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+
+    const driver = createNomacDriver({ fetcher, touched: () => undefined, client: async () => { throw new Error("unused"); } });
+    const phone: CloudPhoneHeld = {
+      phoneId: "phone-no-replay",
+      provider: "nomac",
+      token: "token",
+      apiBase: "https://nomac.example/api/v1/simulator",
+      renewBy: Date.now() + 3_600_000,
+      device: "iphone",
+      minutes: { included: 100, used: 0, left: 100 },
+      checkedAt: Date.now(),
+      account: "account-1",
+      points: null,
+    };
+
+    // 404 on job_status must throw a non-replayable CloudPhoneError (never CloudPhoneGoneError).
+    await expect(driver.run(phone, { project: { file, size: 6, sha256: "b".repeat(64) }, name: "demo" }))
+      .rejects.toMatchObject({ name: "CloudPhoneError", code: "not_found" });
+    expect(appRunCalls).toBe(1);
+
+    // Structured terminal failure state without result.isError must still produce failed: true.
+    const failedFetcher = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith("/sync/upload")) return Response.json({ upload_url: "https://uploads.example/u2", archive: { sha256: "b".repeat(64) } });
+      if (url === "https://uploads.example/u2") return new Response(null, { status: 200 });
+      if (url.endsWith("/sync/fetch")) return Response.json({ state: "done", root: "/workspace/demo" });
+      if (url.endsWith("/tools/app_run")) {
+        return Response.json({ result: { content: [{ type: "text", text: 'Next: job_status {job_id: "job-fail"}' }] } });
+      }
+      if (url.endsWith("/tools/job_status")) {
+        return Response.json({ state: "failed", result: { content: [{ type: "text", text: "Compile failed" }] } });
+      }
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+    const failDriver = createNomacDriver({ fetcher: failedFetcher, touched: () => undefined, client: async () => { throw new Error("unused"); } });
+    const failAnswer = await failDriver.run(phone, { project: { file, size: 6, sha256: "b".repeat(64) }, name: "demo" });
+    expect(failAnswer.failed).toBe(true);
+  });
+
+  it("pages Unicode manifest entries by UTF-8 bytes within the configured request limit", () => {
+    const entries = Array.from({ length: 950 }, (_, i) => ({
+      path: `アプリ/画面/コンポーネント_${i}_日本語ファイル名.swift`,
+      size: 1234,
+      mtime_ms: 1_700_000_000_000,
+      sha256: "a".repeat(64),
+      kind: "file" as const,
+    }));
+    const pages = pageManifestEntries(entries, 192 * 1024);
+    expect(pages.length).toBeGreaterThan(1);
+    for (const page of pages) {
+      const encoded = Buffer.byteLength(JSON.stringify({ op: "manifest", sync: "daex-0123456789abcdef", project: "prj_1234", page: 0, pages: pages.length, entries: page }), "utf8");
+      expect(encoded).toBeLessThanOrEqual(192 * 1024);
+    }
+  });
+
+  it("rejects StoreKit symlinks, malformed async install 202s, and invalid accessibility audit payloads on Revyl", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-revyl-hardening-"));
+    dirs.push(dir);
+    const secretFile = path.join(dir, "secret.txt");
+    fs.writeFileSync(secretFile, "super-secret");
+    const workspace = path.join(dir, "workspace");
+    fs.mkdirSync(workspace, { recursive: true });
+    const linkStorekit = path.join(workspace, "app.storekit");
+
+    let callHandler: (req: CloudPhoneCallRequest) => { status: number; type: string | null; body: Buffer } = () => ({
+      status: 200,
+      type: "application/json",
+      body: Buffer.from("{}"),
+    });
+    const driver = createRevylDriver({
+      fetcher: (async () => new Response(null, { status: 200 })) as typeof fetch,
+      touched: () => undefined,
+      client: async () => ({
+        account: "acct-1",
+        phoneCall: async (req: CloudPhoneCallRequest) => callHandler(req),
+      } as unknown as CloudProvider),
+    });
+    const phone: CloudPhoneHeld = {
+      phoneId: "revyl-phone-1",
+      provider: "revyl",
+      renewBy: Date.now() + 3_600_000,
+      device: "iphone",
+      minutes: { included: 100, used: 0, left: 100 },
+      checkedAt: Date.now(),
+      account: "acct-1",
+      points: null,
+      slot: "slot-a",
+    };
+
+    // #3: Valid StoreKit file inside authorized root succeeds; symlink or outside path rejected before upload.
+    const validStorekit = path.join(workspace, "Valid.storekit");
+    fs.writeFileSync(validStorekit, JSON.stringify({ products: [] }));
+    let uploadCalls = 0;
+    callHandler = (req) => {
+      uploadCalls += 1;
+      if (req.action === "storekit.upload_url") {
+        return {
+          status: 200,
+          type: "application/json",
+          body: Buffer.from(JSON.stringify({
+            upload_url: "https://upload.example/valid.storekit",
+            file: { id: "22222222-2222-4222-8222-222222222222" },
+          })),
+        };
+      }
+      return { status: 200, type: "application/json", body: Buffer.from(JSON.stringify({ ok: true })) };
+    };
+    const skValid = await driver.control(phone, { action: "storekit", value: validStorekit, root: workspace });
+    expect(skValid.failed).toBe(false);
+    expect(uploadCalls).toBeGreaterThanOrEqual(2);
+
+    uploadCalls = 0;
+    const skOutside = await driver.control(phone, { action: "storekit", value: secretFile, root: workspace });
+    expect(skOutside.failed).toBe(true);
+    expect(uploadCalls).toBe(0);
+
+    if (process.platform !== "win32") {
+      fs.symlinkSync(secretFile, linkStorekit);
+      const sk = await driver.control(phone, { action: "storekit", value: linkStorekit, root: workspace });
+      expect(sk.failed).toBe(true);
+      expect(sk.text).toMatch(/symbolic link/i);
+      expect(uploadCalls).toBe(0);
+    }
+
+    // #20: Malformed 202 install_async (missing install_id) and failed body with bundle_id must report failure.
+    for (const resp of [
+      { status: 202, body: { status: "accepted" } },
+      { status: 200, body: { status: "failed", bundle_id: "com.example.app", error: "install crashed" } },
+    ]) {
+      callHandler = () => ({
+        status: resp.status,
+        type: "application/json",
+        body: Buffer.from(JSON.stringify(resp.body)),
+      });
+      const installed = await driver.installBuilt!(phone, { version: "11111111-1111-4111-8111-111111111111", seconds: 5 }, { launch: false });
+      expect(installed.answer.failed).toBe(true);
+    }
+
+    // #26: Malformed JSON / success:false / missing status / missing findings / malformed finding item must fail a11yAudit.
+    for (const payload of [
+      "not-json",
+      JSON.stringify({ success: false, error: "boom" }),
+      JSON.stringify({}),
+      JSON.stringify({ status: "audited" }),
+      JSON.stringify({ status: "audited", findings: [null] }),
+    ]) {
+      callHandler = () => ({ status: 200, type: "application/json", body: Buffer.from(payload) });
+      const audit = await driver.a11yAudit!(phone);
+      expect(audit.failed).toBe(true);
+    }
+  });
+
+  it("isolates projectWork per slot and reevaluates deferred turn-end shutdown when slot work finishes", async () => {
+    try {
+      const stoppedIds: string[] = [];
+      const phonesBySlot = new Map<string, CloudPhoneStart["phone"]>([
+        ["slot-a", { id: "phone-a", state: "ready", device: "iphone", readyAt: Date.now(), queueUntil: null, endReason: null, stopNotice: null, provider: "revyl", slot: "slot-a" }],
+        ["slot-b", { id: "phone-b", state: "ready", device: "iphone", readyAt: Date.now(), queueUntil: null, endReason: null, stopNotice: null, provider: "revyl", slot: "slot-b" }],
+      ]);
+      const client = {
+        account: "acct-slots",
+        async phoneState(opts?: { slot?: string }): Promise<CloudPhoneState> {
+          const phone = phonesBySlot.get(opts?.slot ?? "default") ?? null;
+          return {
+            access: "on",
+            minutes: { included: 100, used: 0, left: 100 },
+            phone,
+            toolchains: [{ xcode: "27.2", sdk: "iOS 27.2", buildsBeforePhone: true, lacks: [] }],
+          };
+        },
+        async phoneStart(opts?: { slot?: string }): Promise<CloudPhoneStart> {
+          const slot = opts?.slot ?? "default";
+          const phone = phonesBySlot.get(slot)!;
+          return { phone, reused: false, token: { token: "", expiresAt: Date.now() + 3_600_000 }, minutes: { included: 100, used: 0, left: 100 }, apiBase: "", provider: "revyl" };
+        },
+        async phoneStop(opts?: { phoneId?: string; slot?: string }) {
+          if (opts?.phoneId) stoppedIds.push(opts.phoneId);
+          if (opts?.slot) phonesBySlot.delete(opts.slot);
+          return { stopped: true };
+        },
+        async phoneCall(): Promise<{ status: number; type: string; body: Buffer }> {
+          return { status: 200, type: "application/json", body: Buffer.from(JSON.stringify({ ok: true })) };
+        },
+      } as unknown as CloudProvider;
+
+      let finishSlotBWork!: () => void;
+      const slotBWorkGate = new Promise<void>((resolve) => { finishSlotBWork = resolve; });
+      let notifySlotBEntered!: () => void;
+      const slotBEntered = new Promise<void>((resolve) => { notifySlotBEntered = resolve; });
+
+      const service = createCloudPhoneService({
+        provider: async () => client,
+        whyNoProvider: async () => null,
+        fetch: (async () => new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch,
+      });
+
+      await service.start({ slot: "slot-a", approval: { by: "agent", chatSessionId: "chat-same" } } as Parameters<typeof service.start>[0]);
+      await service.start({ slot: "slot-b", approval: { by: "agent", chatSessionId: "chat-same" } } as Parameters<typeof service.start>[0]);
+
+      // Hold slot-b inside withProjectWork via a launch call whose client.phoneCall waits on slotBWorkGate.
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-slot-work-"));
+      dirs.push(dir);
+      execFileSync("git", ["init"], { cwd: dir, stdio: "ignore" });
+      const proj = path.join(dir, "Demo.xcodeproj");
+      fs.mkdirSync(proj, { recursive: true });
+      fs.writeFileSync(path.join(proj, "project.pbxproj"), "// !$*UTF8*$!\n{}\n");
+      const origCall = client.phoneCall!;
+      let seenSlotB = false;
+      (client as unknown as { phoneCall: typeof origCall }).phoneCall = async (req) => {
+        if (req.slot === "slot-b") {
+          seenSlotB = true;
+          notifySlotBEntered();
+          await slotBWorkGate;
+          return { status: 400, type: "application/json", body: Buffer.from(JSON.stringify({ message: "done" })) };
+        }
+        return origCall(req);
+      };
+
+      let launchErr: unknown = null;
+      const slotBLaunch = service.launch({ slot: "slot-b", root: dir, approval: { by: "agent", chatSessionId: "chat-same" } } as Parameters<typeof service.launch>[0]).catch((err) => {
+        launchErr = err;
+        notifySlotBEntered();
+        return null;
+      });
+      // Wait for real packing to reach phoneCall (which also verifies #22 passes req.slot === "slot-b").
+      await slotBEntered;
+      if (launchErr) throw launchErr;
+      expect(seenSlotB).toBe(true);
+
+      // Now engage fake timers for deterministic turn-end shutdown checks.
+      vi.useFakeTimers();
+
+      // Same chat owns both slots: ending its turn starts slot-a's 30s timer and defers slot-b.
+      // Finishing slot-b at 28s must NOT reset slot-a's existing countdown: slot-a stops at 30s, slot-b stops ~28s later.
+      service.agentTurnEnded("chat-same");
+      await vi.advanceTimersByTimeAsync(28_000);
+      expect(stoppedIds).toEqual([]);
+      finishSlotBWork();
+      await slotBLaunch;
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(stoppedIds).toEqual(["phone-a"]);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(stoppedIds).toEqual(["phone-a", "phone-b"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

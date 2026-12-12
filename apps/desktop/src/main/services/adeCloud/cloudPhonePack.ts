@@ -208,26 +208,66 @@ const tarCanOpen = (name: string): boolean => /^[\x20-\x7e]*$/.test(name);
 type MtreeEntry = { name: string; mode: "0644" | "0755"; contents: string } | { name: string; link: string };
 
 /** Where an mtree entry's bytes come from: the source file by its path inside the folder, or a copy (LF, or a name tar can't open). */
-type MtreeFiles = { source: (relative: string) => string; stage: (from: string, lf: boolean) => Promise<string> };
+type MtreeFiles = { source: (relative: string) => string; stage: (from: string, lf: boolean, expectedStat?: fs.Stats) => Promise<string> };
 
-/**
- * A `.tar.gz` on Windows from an mtree list (bsdtar's `@-`): each entry's name,
- * type, mode and the file to read it from. Windows can't show what a Mac's
- * checkout has, so the list says it: an executable's mode from git's index
- * (bsdtar alone records `-rw-rw-rw-` for every file, and a script committed
- * executable then fails with "Permission denied"), a symlink git checked out as
- * a text file (`core.symlinks=false`) as the symlink, and files that need
- * other bytes or that tar can't open by name (`stage`: a CRLF file as LF, a
- * non-ASCII path, which Windows' tar opens by the ANSI code page) read from a
- * copy with a plain name.
- *
- * Tar runs in an empty temp folder, so no entry's name is a file there (bsdtar
- * refuses an entry whose type differs from a file at its name, as a symlink's
- * placeholder is). It reads `folder` through a junction at `.ade/root` (no
- * entry is ever under `.ade`: `cloudPhoneSkipsPath`), so a folder with any name
- * is read by a plain one. The archive goes to stdout and onto disk as it comes.
- * The junction is removed on its own before the temp folder, never followed.
- */
+function createCrLfToLfTransform(): Transform {
+  let carry = false;
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      let bytes = carry ? Buffer.concat([Buffer.from([13]), chunk]) : chunk;
+      carry = bytes.length > 0 && bytes[bytes.length - 1] === 13;
+      if (carry) bytes = bytes.subarray(0, -1);
+      callback(null, Buffer.from(bytes.toString("latin1").replace(/\r\n/g, "\n"), "latin1"));
+    },
+    flush(callback) {
+      if (carry) this.push(Buffer.from([13]));
+      callback();
+    },
+  });
+}
+
+async function openRegularFileNoFollow(full: string, expectedStat?: fs.Stats): Promise<{ handle: fs.promises.FileHandle; stat: fs.Stats }> {
+  const lst = await fs.promises.lstat(full);
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw new CloudPhoneError(`Refused to read non-regular file ${path.basename(full)}.`, "pack_failed");
+  }
+  const flags = fs.constants.O_RDONLY | (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0);
+  const handle = await fs.promises.open(full, flags);
+  try {
+    const fdStat = await handle.stat();
+    const devMismatch = fdStat.dev !== 0 && lst.dev !== 0 && fdStat.dev !== lst.dev;
+    if (!fdStat.isFile() || fdStat.ino !== lst.ino || devMismatch) {
+      throw new CloudPhoneError(`File changed while reading ${path.basename(full)}.`, "pack_failed");
+    }
+    if (expectedStat) {
+      const expectedDevMismatch = fdStat.dev !== 0 && expectedStat.dev !== 0 && fdStat.dev !== expectedStat.dev;
+      if (fdStat.ino !== expectedStat.ino || expectedDevMismatch) {
+        throw new CloudPhoneError(`File identity changed since classification for ${path.basename(full)}.`, "pack_failed");
+      }
+    }
+    return { handle, stat: fdStat };
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+/** Streams a regular file from a verified O_NOFOLLOW handle (with optional streaming LF conversion) without buffering whole files in memory. */
+async function copyRegularFileVerified(from: string, to: string, lf: boolean, expectedStat?: fs.Stats): Promise<void> {
+  const { handle } = await openRegularFileNoFollow(from, expectedStat);
+  try {
+    const readStream = handle.createReadStream({ autoClose: false });
+    const writeStream = fs.createWriteStream(to);
+    if (lf) {
+      await pipeline(readStream, createCrLfToLfTransform(), writeStream);
+    } else {
+      await pipeline(readStream, writeStream);
+    }
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
 async function packWithMtree(noun: "project" | "app", folder: string, entries: (files: MtreeFiles) => Promise<MtreeEntry[]>): Promise<Packed> {
   const work = await fs.promises.mkdtemp(path.join(os.tmpdir(), "ade-cloud-phone-pack-"));
   const junction = path.join(work, ".ade", "root");
@@ -239,10 +279,10 @@ async function packWithMtree(noun: "project" | "app", folder: string, entries: (
     let copies = 0;
     const files: MtreeFiles = {
       source: (relative) => `.ade/root/${relative}`,
-      stage: async (from, lf) => {
+      stage: async (from, lf, expectedStat) => {
+        // Open with O_NOFOLLOW and verify handle identity so a symlink/swap can never leak target contents (#4).
         const copy = `.ade/copies/f${copies++}`;
-        if (lf) await copyWithLf(from, path.join(work, copy));
-        else await fs.promises.copyFile(from, path.join(work, copy));
+        await copyRegularFileVerified(from, path.join(work, copy), lf, expectedStat);
         return copy;
       },
     };
@@ -417,58 +457,209 @@ export const cacheKeyOf = (name: string, sub: string | undefined): string =>
  * each time: its gzip header has a clock), so a build that worked is used
  * again rather than paid for twice.
  */
-function sourceFingerprint(files: readonly string[], stats: ReadonlyMap<string, { size: number; mtimeMs: number }>): string {
+/**
+ * Content-derived source fingerprint (#23): hashes every sorted file's path, kind/mode,
+ * and normalized content SHA-256 (never relying solely on size + mtime) so same-length
+ * edits with preserved timestamps always invalidate Release build reuse.
+ */
+async function sourceContentFingerprint(root: string, project: ProjectFiles): Promise<string> {
   const hash = createHash("sha256");
-  for (const file of [...files].sort()) {
-    const stat = stats.get(file);
-    hash.update(`${file}\0${stat?.size ?? -1}\0${stat?.mtimeMs ?? -1}\n`);
+  const sorted = [...project.files].sort();
+  for (const rel of sorted) {
+    const classified = await classifyProjectEntry(root, rel, project.modes.get(rel), process.platform, project.modes);
+    if (classified.kind === "symlink") {
+      hash.update(`L\0${rel}\0${classified.target}\n`);
+    } else {
+      const full = path.join(root, ...rel.split("/"));
+      await assertAncestorsNoSymlinks(root, rel);
+      const hashed = await hashProjectFile(full, project.lf.has(rel), classified.stat);
+      const execFlag = process.platform === "win32"
+        ? (project.modes.get(rel) === "100755" ? "1" : "0")
+        : ((classified.stat.mode & 0o111) ? "1" : "0");
+      hash.update(`F\0${rel}\0${execFlag}\0${hashed.sha256}\n`);
+    }
   }
   return hash.digest("hex");
+}
+
+/** Rejects any symlink or Windows directory junction in every ancestor directory segment under `root`. */
+async function assertAncestorsNoSymlinks(root: string, relative: string): Promise<void> {
+  const segments = relative.split("/").filter(Boolean);
+  let cur = path.resolve(root);
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    cur = path.join(cur, segments[i]!);
+    const st = await fs.promises.lstat(cur);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new CloudPhoneError(`Refused to traverse symlinked directory ${segments.slice(0, i + 1).join("/")}.`, "pack_failed");
+    }
+  }
+}
+
+/** Reads a git `120000` placeholder target on Windows through a verified O_NOFOLLOW handle (#4). */
+async function readPlaceholderTargetVerified(full: string, expectedStat: fs.Stats): Promise<string> {
+  const { handle } = await openRegularFileNoFollow(full, expectedStat);
+  try {
+    const bytes = await handle.readFile();
+    if (bytes.length > 4096) {
+      throw new CloudPhoneError(`Refused oversized symlink placeholder ${path.basename(full)}.`, "pack_failed");
+    }
+    return bytes.toString("utf8");
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Validates the complete reconstructed symlink graph component-by-component (including Windows
+ * `core.symlinks=false` git `120000` placeholders!) so multi-hop chains like `dir/up -> ..` and
+ * `escape -> dir/up/../outside` can never escape the project root (#4).
+ */
+async function assertSymlinkGraphInsideRoot(
+  absRoot: string,
+  startRelative: string,
+  initialRawTarget: string,
+  platform: NodeJS.Platform,
+  allModes?: ReadonlyMap<string, string>,
+): Promise<void> {
+  const MAX_LINK_HOPS = 32;
+  const checkRawTarget = (raw: string, label: string): string => {
+    const posixTarget = raw.replace(/\\/g, "/");
+    if (!posixTarget || posixTarget.startsWith("/") || /^[A-Za-z]:[\\/]/.test(raw) || path.isAbsolute(raw)) {
+      throw new CloudPhoneError(`Refused to pack symlink ${label} pointing outside the project.`, "pack_failed");
+    }
+    return posixTarget;
+  };
+
+  const parentDir = path.posix.dirname(startRelative);
+  const resolvedStack: string[] = parentDir === "." ? [] : parentDir.split("/").filter(Boolean);
+  const queue: string[] = checkRawTarget(initialRawTarget, startRelative).split("/");
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (resolvedStack.length === 0) {
+        throw new CloudPhoneError(`Refused to pack symlink chain ${startRelative} escaping the project root.`, "pack_failed");
+      }
+      resolvedStack.pop();
+      continue;
+    }
+    resolvedStack.push(seg);
+    const curRel = resolvedStack.join("/");
+    const curFull = path.join(absRoot, ...resolvedStack);
+    const curStat = await fs.promises.lstat(curFull).catch(() => null);
+    let nextRawTarget: string | null = null;
+    if (curStat?.isSymbolicLink()) {
+      nextRawTarget = await fs.promises.readlink(curFull);
+    } else if (platform === "win32" && curStat?.isFile() && allModes?.get(curRel) === "120000") {
+      nextRawTarget = await readPlaceholderTargetVerified(curFull, curStat);
+    }
+    if (nextRawTarget !== null) {
+      hops += 1;
+      if (hops > MAX_LINK_HOPS) {
+        throw new CloudPhoneError(`Refused to pack cyclic symlink chain at ${startRelative}.`, "pack_failed");
+      }
+      resolvedStack.pop();
+      const targetSegs = checkRawTarget(nextRawTarget, curRel).split("/");
+      queue.unshift(...targetSegs);
+    }
+  }
+}
+
+/**
+ * Shared filesystem-aware symlink classification used by both hashing (`prepareNomacDeltaSync`)
+ * and packing (`packProjectFiles`). Validates every ancestor directory (catching symlinks and
+ * Windows junctions), recognizes real filesystem symlinks on every OS, and rejects escaping targets
+ * or reconstructed symlink chains pointing outside `root`.
+ */
+export async function classifyProjectEntry(
+  root: string,
+  relative: string,
+  gitMode: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+  allModes?: ReadonlyMap<string, string>,
+): Promise<{ kind: "symlink"; target: string; stat: fs.Stats } | { kind: "file"; stat: fs.Stats }> {
+  await assertAncestorsNoSymlinks(root, relative);
+  const absRoot = path.resolve(root);
+  const full = path.join(absRoot, ...relative.split("/"));
+  const stat = await fs.promises.lstat(full);
+  const isLink = stat.isSymbolicLink() || (platform === "win32" && gitMode === "120000");
+  if (isLink) {
+    const rawTarget = stat.isSymbolicLink()
+      ? await fs.promises.readlink(full)
+      : await readPlaceholderTargetVerified(full, stat);
+    const target = platform === "win32" ? rawTarget.replace(/\\/g, "/") : rawTarget;
+    await assertSymlinkGraphInsideRoot(absRoot, relative, rawTarget, platform, allModes);
+    // Also verify OS-level symlink chains do not escape `realRoot` when the target exists on disk.
+    const realRoot = await fs.promises.realpath(absRoot).catch(() => absRoot);
+    const resolvedRealTarget = await fs.promises.realpath(full).catch(() => null);
+    if (resolvedRealTarget && !isPathInside(resolvedRealTarget, realRoot)) {
+      throw new CloudPhoneError(`Refused to pack symlink chain ${relative} escaping the project root.`, "pack_failed");
+    }
+    return { kind: "symlink", target, stat };
+  }
+  if (!stat.isFile()) {
+    throw new CloudPhoneError(`Refused to pack unsupported filesystem entry ${relative}.`, "pack_failed");
+  }
+  return { kind: "file", stat };
 }
 
 /**
  * A `.tar.gz` of the project's files as a Mac's checkout has them. On Windows
  * from an mtree list (`packWithMtree`): LF where git stores LF, executables
- * and symlinks from git's index, any path. On macOS and Linux the filesystem
- * already shows modes and symlinks, so the system's tar reads the files by
- * name, in one pass, as before; only a checkout with CRLF text (`lf`, rare
- * there) appends those files as LF copies to a plain tar, which Node gzips.
+ * and symlinks from filesystem + git's index, any path. On macOS and Linux the
+ * filesystem already shows modes and symlinks, so the system's tar reads the
+ * files by name, in one pass, as before; escaping symlinks and ancestor links are rejected first.
  */
 async function packProjectFiles(root: string, project: ProjectFiles): Promise<Packed> {
   const { files, lf, modes } = project;
   if (process.platform === "win32") {
-    return packWithMtree("project", root, async ({ source, stage }) => {
+    return packWithMtree("project", root, async ({ stage }) => {
       const entries: MtreeEntry[] = [];
       for (const file of files) {
-        const full = path.join(root, ...file.split("/"));
-        if (modes.get(file) === "120000") {
-          // A symlink: a real one (`core.symlinks=true`), or the text file git checked out in its place.
-          const stat = await fs.promises.lstat(full);
-          const target = stat.isSymbolicLink() ? (await fs.promises.readlink(full)).replace(/\\/g, "/") : await fs.promises.readFile(full, "utf8");
-          entries.push({ name: file, link: target });
+        const classified = await classifyProjectEntry(root, file, modes.get(file), "win32", modes);
+        if (classified.kind === "symlink") {
+          entries.push({ name: file, link: classified.target });
           continue;
         }
-        const contents = lf.has(file) || !tarCanOpen(file) ? await stage(full, lf.has(file)) : source(file);
+        const full = path.join(root, ...file.split("/"));
+        await assertAncestorsNoSymlinks(root, file);
+        // Stage regular files through the verified O_NOFOLLOW handle pinned to `classified.stat` (#4).
+        const contents = await stage(full, lf.has(file), classified.stat);
         entries.push({ name: file, mode: modes.get(file) === "100755" ? "0755" : "0644", contents });
       }
       return entries;
     });
   }
+  // Reject escaping symlinks and ancestor links on POSIX too before tar archives them.
+  const symlinkFiles = new Set<string>();
+  const classifiedRegular = new Map<string, fs.Stats>();
+  for (const file of files) {
+    const classified = await classifyProjectEntry(root, file, modes.get(file), process.platform, modes);
+    if (classified.kind === "symlink") symlinkFiles.add(file);
+    else classifiedRegular.set(file, classified.stat);
+  }
+  const lfRegularFiles = [...lf].filter((file) => !symlinkFiles.has(file));
   const list = (names: readonly string[]): Buffer => Buffer.from(`${names.join("\0")}\0`, "utf8");
-  if (!lf.size) return packWithTar("project", (out) => tarInto("project", ["--null", "-czf", out, "-T", "-"], { cwd: root, input: list(files) }));
+  if (!lfRegularFiles.length) return packWithTar("project", (out) => tarInto("project", ["--null", "-czf", out, "-T", "-"], { cwd: root, input: list(files) }));
   const work = await fs.promises.mkdtemp(path.join(os.tmpdir(), "ade-cloud-phone-lf-"));
   try {
     const staged = path.join(work, "files");
-    for (const file of lf) {
+    const lfSet = new Set(lfRegularFiles);
+    for (const file of lfRegularFiles) {
       const target = path.join(staged, ...file.split("/"));
       await fs.promises.mkdir(path.dirname(target), { recursive: true });
-      await copyWithLf(path.join(root, file), target);
-      await fs.promises.chmod(target, (await fs.promises.stat(path.join(root, file))).mode);
+      const src = path.join(root, ...file.split("/"));
+      await assertAncestorsNoSymlinks(root, file);
+      const expected = classifiedRegular.get(file);
+      await copyRegularFileVerified(src, target, true, expected);
+      if (expected) await fs.promises.chmod(target, expected.mode);
     }
     const plain = path.join(work, "project.tar");
-    const rest = files.filter((file) => !lf.has(file));
+    const rest = files.filter((file) => !lfSet.has(file));
     if (rest.length) await tarInto("project", ["--null", "-cf", plain, "-T", "-"], { cwd: root, input: list(rest) });
-    await tarInto("project", ["--null", rest.length ? "-rf" : "-cf", plain, "-T", "-"], { cwd: staged, input: list([...lf]) });
+    await tarInto("project", ["--null", rest.length ? "-rf" : "-cf", plain, "-T", "-"], { cwd: staged, input: list(lfRegularFiles) });
     return await packWithTar("project", (out) => pipeline(fs.createReadStream(plain), createGzip(), fs.createWriteStream(out)));
   } finally {
     await fs.promises.rm(work, { recursive: true, force: true });
@@ -520,31 +711,37 @@ function normalizeRemoteUrl(remote: string): string {
   }
 }
 
-async function hashProjectFile(full: string, lf: boolean): Promise<{ sha256: string; size: number }> {
-  const hash = createHash("sha256");
-  let size = 0;
-  if (!lf) {
-    for await (const chunk of fs.createReadStream(full)) {
-      const buf = chunk as Buffer;
-      hash.update(buf);
-      size += buf.length;
+async function hashProjectFile(full: string, lf: boolean, expectedStat?: fs.Stats): Promise<{ sha256: string; size: number }> {
+  const { handle } = await openRegularFileNoFollow(full, expectedStat);
+  try {
+    const hash = createHash("sha256");
+    let size = 0;
+    const stream = handle.createReadStream({ autoClose: false });
+    if (!lf) {
+      for await (const chunk of stream) {
+        const buf = chunk as Buffer;
+        hash.update(buf);
+        size += buf.length;
+      }
+      return { sha256: hash.digest("hex"), size };
+    }
+    let carry = false;
+    for await (const chunk of stream) {
+      let bytes: Buffer = carry ? Buffer.concat([Buffer.from([13]), chunk as Buffer]) : (chunk as Buffer);
+      carry = bytes.length > 0 && bytes[bytes.length - 1] === 13;
+      if (carry) bytes = bytes.subarray(0, -1);
+      const out = Buffer.from(bytes.toString("latin1").replace(/\r\n/g, "\n"), "latin1");
+      hash.update(out);
+      size += out.length;
+    }
+    if (carry) {
+      hash.update(Buffer.from([13]));
+      size += 1;
     }
     return { sha256: hash.digest("hex"), size };
+  } finally {
+    await handle.close().catch(() => undefined);
   }
-  let carry = false;
-  for await (const chunk of fs.createReadStream(full)) {
-    let bytes: Buffer = carry ? Buffer.concat([Buffer.from([13]), chunk as Buffer]) : (chunk as Buffer);
-    carry = bytes.length > 0 && bytes[bytes.length - 1] === 13;
-    if (carry) bytes = bytes.subarray(0, -1);
-    const out = Buffer.from(bytes.toString("latin1").replace(/\r\n/g, "\n"), "latin1");
-    hash.update(out);
-    size += out.length;
-  }
-  if (carry) {
-    hash.update(Buffer.from([13]));
-    size += 1;
-  }
-  return { sha256: hash.digest("hex"), size };
 }
 
 /**
@@ -590,17 +787,14 @@ export async function prepareNomacDeltaSync(root: string): Promise<NomacProjectS
       const index = cursor++;
       const rel = sortedFiles[index]!;
       const full = path.join(root, ...rel.split("/"));
-      const st = await fs.promises.lstat(full);
-      const isLink = st.isSymbolicLink() || (process.platform === "win32" && project.modes.get(rel) === "120000");
-      if (isLink) {
-        const target = st.isSymbolicLink()
-          ? (await fs.promises.readlink(full)).replace(/\\/g, "/")
-          : (await fs.promises.readFile(full, "utf8")).replace(/\\/g, "/");
+      const classified = await classifyProjectEntry(root, rel, project.modes.get(rel), process.platform, project.modes);
+      const st = classified.stat;
+      if (classified.kind === "symlink") {
         entries[index] = {
           path: rel,
-          size: Buffer.byteLength(target, "utf8"),
+          size: Buffer.byteLength(classified.target, "utf8"),
           mtime_ms: Math.floor(st.mtimeMs),
-          sha256: createHash("sha256").update(target, "utf8").digest("hex"),
+          sha256: createHash("sha256").update(classified.target, "utf8").digest("hex"),
           kind: "symlink",
         };
         continue;
@@ -617,9 +811,10 @@ export async function prepareNomacDeltaSync(root: string): Promise<NomacProjectS
         && prevCache
         && st.mtimeMs < prevCache.scannedMs - RACY_MTIME_MS,
       );
+      if (!cacheHit) await assertAncestorsNoSymlinks(root, rel);
       const hashed = cacheHit
         ? { sha256: cached!.sha256, size: cached!.normalizedSize }
-        : await hashProjectFile(full, needsLf);
+        : await hashProjectFile(full, needsLf, st);
       nextCache.set(rel, {
         size: st.size,
         mtimeMs: st.mtimeMs,
@@ -672,19 +867,142 @@ export async function prepareNomacDeltaSync(root: string): Promise<NomacProjectS
  * repo), returns `{ url, ref }` for NoMac's zero-upload `/sync/git` fast path.
  * Returns null otherwise (caller falls back to incremental delta sync).
  */
+/** Computes exact git blob SHA-1 (`sha1("blob " + len + "\0" + bytes)`) for a regular file without buffering in memory (#29). */
+async function gitBlobSha1ForFile(full: string, expectedStat: fs.Stats, lf: boolean): Promise<string> {
+  if (!lf) {
+    const { handle, stat } = await openRegularFileNoFollow(full, expectedStat);
+    try {
+      const hash = createHash("sha1");
+      hash.update(`blob ${stat.size}\0`);
+      let readBytes = 0;
+      for await (const chunk of handle.createReadStream({ autoClose: false })) {
+        const buf = chunk as Buffer;
+        readBytes += buf.length;
+        hash.update(buf);
+      }
+      if (readBytes !== stat.size) throw new Error("size changed");
+      return hash.digest("hex");
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  }
+  // Streaming two-pass for LF-normalized files: first compute normalized byte length, then SHA-1 with exact header.
+  const measure = async (): Promise<number> => {
+    const { handle } = await openRegularFileNoFollow(full, expectedStat);
+    try {
+      let size = 0;
+      const tr = createCrLfToLfTransform();
+      const src = handle.createReadStream({ autoClose: false });
+      src.pipe(tr);
+      for await (const chunk of tr) size += (chunk as Buffer).length;
+      return size;
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  };
+  const normalizedSize = await measure();
+  const { handle } = await openRegularFileNoFollow(full, expectedStat);
+  try {
+    const hash = createHash("sha1");
+    hash.update(`blob ${normalizedSize}\0`);
+    const tr = createCrLfToLfTransform();
+    const src = handle.createReadStream({ autoClose: false });
+    src.pipe(tr);
+    let readBytes = 0;
+    for await (const chunk of tr) {
+      const buf = chunk as Buffer;
+      readBytes += buf.length;
+      hash.update(buf);
+    }
+    if (readBytes !== normalizedSize) throw new Error("size changed");
+    return hash.digest("hex");
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
 export async function detectCleanGitRemote(root: string): Promise<{ url: string; ref: string } | null> {
   try {
-    const [topRes, statusRes, headRes, remoteRes] = await Promise.all([
-      run("git", ["rev-parse", "--show-toplevel"], { cwd: root }),
-      run("git", ["status", "--porcelain"], { cwd: root }),
-      run("git", ["rev-parse", "HEAD"], { cwd: root }),
-      run("git", ["config", "--get", "remote.origin.url"], { cwd: root }),
-    ]);
-    if (topRes.code !== 0 || statusRes.code !== 0 || headRes.code !== 0 || remoteRes.code !== 0) return null;
-    if (pathComparisonKey(fs.realpathSync(topRes.stdout.toString("utf8").trim())) !== pathComparisonKey(fs.realpathSync(root))) return null;
-    if (statusRes.stdout.toString("utf8").trim().length > 0) return null;
+    // Pin HEAD SHA first so tree inspection and reachability checks reference one single commit (#29).
+    const headRes = await run("git", ["rev-parse", "HEAD"], { cwd: root });
+    if (headRes.code !== 0) return null;
     const sha = headRes.stdout.toString("utf8").trim();
     if (!/^[0-9a-f]{40}$/i.test(sha)) return null;
+
+    const [topRes, statusRes, othersRes, verboseRes, treeRes, sparseRes, remoteRes] = await Promise.all([
+      run("git", ["rev-parse", "--show-toplevel"], { cwd: root }),
+      // Force full untracked-file, submodule, and fileMode reporting regardless of user git config.
+      run("git", ["-c", "status.showUntrackedFiles=all", "-c", "diff.ignoreSubmodules=none", "-c", "core.fileMode=true", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"], { cwd: root }),
+      run("git", ["ls-files", "--others", "--exclude-standard", "-z"], { cwd: root }),
+      // `-v` exposes assume-unchanged (lowercase status) and skip-worktree (`S`) entries (#29).
+      run("git", ["ls-files", "-v", "-z"], { cwd: root }),
+      run("git", ["ls-tree", "-r", "-z", sha], { cwd: root }),
+      run("git", ["config", "--bool", "--get", "core.sparseCheckout"], { cwd: root }),
+      run("git", ["config", "--get", "remote.origin.url"], { cwd: root }),
+    ]);
+    if (topRes.code !== 0 || statusRes.code !== 0 || othersRes.code !== 0 || verboseRes.code !== 0 || treeRes.code !== 0 || remoteRes.code !== 0) return null;
+    if (pathComparisonKey(fs.realpathSync(topRes.stdout.toString("utf8").trim())) !== pathComparisonKey(fs.realpathSync(root))) return null;
+    if (sparseRes.code === 0 && sparseRes.stdout.toString("utf8").trim() === "true") return null;
+    if (statusRes.stdout.toString("utf8").trim().length > 0) return null;
+    if (othersRes.stdout.length > 0) return null;
+
+    // Reject assume-unchanged, skip-worktree, or unmerged index entries.
+    const indexPaths: string[] = [];
+    for (const entry of verboseRes.stdout.toString("utf8").split("\0")) {
+      if (!entry) continue;
+      if (!entry.startsWith("H ")) return null;
+      const rel = entry.slice(2);
+      if (cloudPhoneSkipsPath(rel)) return null;
+      indexPaths.push(rel);
+    }
+
+    // Reject checkout filters (smudge/clean) that can make working bytes diverge from committed HEAD blobs.
+    if (indexPaths.length) {
+      const attrs = await run("git", ["check-attr", "--stdin", "-z", "filter"], {
+        cwd: root,
+        input: Buffer.from(`${indexPaths.join("\0")}\0`, "utf8"),
+      });
+      if (attrs.code !== 0) return null;
+      const tokens = attrs.stdout.toString("utf8").split("\0");
+      for (let i = 0; i + 2 < tokens.length; i += 3) {
+        const value = tokens[i + 2];
+        if (value && value !== "unspecified" && value !== "unset") return null;
+      }
+    }
+
+    // Verify exact committed HEAD tree + blob SHA-1 equivalence against working bytes so git configs
+    // like `core.trustctime=false` or `core.checkStat=minimal` can NEVER conceal working-tree edits (#29).
+    const headFiles = new Map<string, { mode: string; blobSha: string }>();
+    for (const line of treeRes.stdout.toString("utf8").split("\0")) {
+      if (!line) continue;
+      const match = /^(\d{6}) (\S+) ([0-9a-f]{40})\t(.*)$/s.exec(line);
+      if (!match) return null;
+      const [, mode = "", , blobSha = "", rel = ""] = match;
+      if (mode === "160000" || cloudPhoneSkipsPath(rel)) return null;
+      headFiles.set(rel, { mode, blobSha: blobSha.toLowerCase() });
+    }
+    const localProject = await projectFiles(root);
+    if (localProject.files.length !== headFiles.size) return null;
+    for (const rel of localProject.files) {
+      const headEntry = headFiles.get(rel);
+      if (!headEntry) return null;
+      const localMode = localProject.modes.get(rel) ?? "100644";
+      if (localMode !== headEntry.mode) return null;
+      const classified = await classifyProjectEntry(root, rel, localProject.modes.get(rel), process.platform, localProject.modes);
+      if (classified.kind === "symlink") {
+        if (headEntry.mode !== "120000") return null;
+        const targetBuf = Buffer.from(classified.target, "utf8");
+        const linkBlobSha = createHash("sha1").update(`blob ${targetBuf.length}\0`).update(targetBuf).digest("hex");
+        if (linkBlobSha !== headEntry.blobSha) return null;
+      } else {
+        if (headEntry.mode === "120000") return null;
+        const full = path.join(root, ...rel.split("/"));
+        await assertAncestorsNoSymlinks(root, rel);
+        const actualBlobSha = await gitBlobSha1ForFile(full, classified.stat, localProject.lf.has(rel));
+        if (actualBlobSha !== headEntry.blobSha) return null;
+      }
+    }
+
     const rawRemote = remoteRes.stdout.toString("utf8").trim();
     const scp = /^(?:git@)?(github\.com|gitlab\.com|bitbucket\.org):(.+?)(?:\.git)?$/i.exec(rawRemote);
     let httpsUrl: string | null = null;
@@ -712,9 +1030,22 @@ export async function packProject(root: string, requested?: string): Promise<Pac
 }
 
 async function packPlanned(root: string, project: ProjectFiles, sub: string | undefined, expo: boolean): Promise<PackedProject> {
-  const { files, stats } = project;
-  const fingerprint = sourceFingerprint(files, stats);
-  const packed = await packProjectFiles(root, project);
+  // Hash BEFORE and AFTER packing (never concurrently via Promise.all) so a mid-pack edit can never
+  // poison build reuse under a mismatched content digest (#23). If the tree changed during packing,
+  // re-pack once from a fresh snapshot; if still mutating, mark fingerprint volatile (non-reusable).
+  let currentProject = project;
+  let preFingerprint = await sourceContentFingerprint(root, currentProject);
+  let packed = await packProjectFiles(root, currentProject);
+  let postFingerprint = await sourceContentFingerprint(root, currentProject);
+  if (preFingerprint !== postFingerprint) {
+    fs.rmSync(packed.file, { force: true });
+    currentProject = await projectFiles(root);
+    preFingerprint = await sourceContentFingerprint(root, currentProject);
+    packed = await packProjectFiles(root, currentProject);
+    postFingerprint = await sourceContentFingerprint(root, currentProject);
+  }
+  const fingerprint = preFingerprint === postFingerprint ? postFingerprint : `volatile-${randomUUID()}`;
+  const { files } = currentProject;
   // The project's own shaders (a Swift package's show only when it builds: `metalProjects` keeps those).
   const inside = sub ? `${sub.replace(/\\/g, "/").replace(/\/+$/, "").replace(/\/[^/]+\.(xcodeproj|xcworkspace)$/i, "")}/` : "";
   const metal = files.some((file) => file.startsWith(inside) && /\.metal$/i.test(file));

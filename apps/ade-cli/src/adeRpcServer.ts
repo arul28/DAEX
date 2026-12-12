@@ -3625,15 +3625,28 @@ async function prepareRemoteWorkShell(
   const remoteWork = ptyArgs.remoteWork as Record<string, unknown>;
   const command = typeof ptyArgs.startupCommand === "string" ? ptyArgs.startupCommand.trim() : "";
   // The command's argv when the caller had one (`-- npm test`): rendered here,
-  // for this machine's shell.
-  const argv = Array.isArray(remoteWork.argv)
-    && remoteWork.argv.length > 0
-    && remoteWork.argv.length <= 1_000
-    && remoteWork.argv.every((part) => typeof part === "string")
-    ? remoteWork.argv as string[]
-    : null;
+  // for this machine's shell. Reject oversized, null, or malformed argv explicitly so
+  // an argv-based request can never downgrade silently to a POSIX shell string (#34).
+  let argv: string[] | null = null;
+  if ("argv" in remoteWork && remoteWork.argv !== undefined) {
+    if (
+      !Array.isArray(remoteWork.argv)
+      || remoteWork.argv.length === 0
+      || !remoteWork.argv.every((part) => typeof part === "string" && !part.includes("\0"))
+      || (remoteWork.argv[0] as string).trim().length === 0
+    ) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Remote command argv must be a non-empty array of NUL-free strings with a non-empty executable.", { code: "invalid_argv" });
+    }
+    if (remoteWork.argv.length > 1_000) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Remote command argv exceeds the 1,000-argument limit.", { code: "argv_too_long" });
+    }
+    if (remoteWork.exitWhenDone !== true) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Structured remoteWork.argv requires exitWhenDone: true.", { code: "invalid_argv" });
+    }
+    argv = remoteWork.argv as string[];
+  }
   let launch: Record<string, unknown> = command ? { startupCommand: command } : {};
-  if (remoteWork.exitWhenDone === true && command) {
+  if (remoteWork.exitWhenDone === true && (argv || command)) {
     let preferredShellPath: string | null = null;
     try {
       const settings = await runtime.ptyService.getShellSettings();
@@ -4504,7 +4517,7 @@ const CLOUD_PHONE_SPEND_ACTIONS: ReadonlySet<string> = new Set(CLOUD_PHONE_SPEND
  * (`build`). Stamped with the caller's chat, never taken from the arguments,
  * with no person-or-agent decision.
  */
-const CLOUD_PHONE_CHAT_ACTIONS: ReadonlySet<string> = new Set(["getStatus", "stop", "build"]);
+const CLOUD_PHONE_CHAT_ACTIONS: ReadonlySet<string> = new Set(["getStatus", "stop", "build", "release", "extend"]);
 
 /**
  * Domains whose calls can take or let go of a tool a session holds (a device
@@ -7761,6 +7774,16 @@ async function runTool(args: {
       const chatSessionId = stampedChatSessionIdOf(session, callerCtx)
         ?? asOptionalTrimmedString(trustedChatSessionId)
         ?? null;
+      const callerIsPerson = mayUseUserOnlyActions(session) && !chatSessionId;
+      // Enforce the authenticated caller's permission ceiling directly for state-mutating chat actions (`extend`, `build`, `release`).
+      if (!callerIsPerson && (action === "extend" || action === "build" || action === "release")) {
+        const ceiling = chatSessionId
+          ? runtime.agentChatService?.getPermissionCeiling?.({ actor: { kind: "agent", chatSessionId } }) ?? null
+          : null;
+        if (ceiling === "plan") {
+          throw new JsonRpcError(JsonRpcErrorCode.policyDenied, "This chat is in plan mode, so it doesn't use the DAEX Cloud iPhone.");
+        }
+      }
       scopedObjectArgs = { ...phoneArgs, ...(chatSessionId ? { approval: { chatSessionId } } : {}) };
     }
     if (domain === "chat" && CROSS_MACHINE_MOVE_ACTIONS.has(action)) {

@@ -218,8 +218,8 @@ const CHAT_PHONES_LIMIT = 200;
 /** The driver whose builds run on build runners before any phone (Revyl's). */
 type RunnerDriver = CloudPhoneDriver & Required<Pick<CloudPhoneDriver, "buildOnRunner" | "buildApp">>;
 const isRunnerDriver = (driver: CloudPhoneDriver): driver is RunnerDriver => Boolean(driver.buildOnRunner && driver.buildApp);
-/** One build `buildBeforePhone` runs on that driver: `nearlyDone` and `awake` as `buildOnRunner` takes them. */
-type RunnerBuild = (driver: RunnerDriver, account: string | null, nearlyDone: (() => void) | undefined, awake: Held | undefined) => Promise<CloudPhoneBuilt | "phone_builds">;
+/** One build `buildBeforePhone` runs on that driver: `nearlyDone`, `awake` and `slot` as `buildOnRunner` takes them. */
+type RunnerBuild = (driver: RunnerDriver, account: string | null, nearlyDone: (() => void) | undefined, awake: Held | undefined, slot: string) => Promise<CloudPhoneBuilt | "phone_builds">;
 /** An Expo app on a phone whose builds run Xcode alone (a tester's pick): it never builds there. */
 const EXPO_NEEDS_RUNNER = `This cloud iPhone builds Xcode projects only, not an Expo app. Pick auto (${BRAND.CLI} cloud phone-provider auto), or build it on a Mac (npx expo run:ios, or eas build with "simulator": true) and send it with ${BRAND.CLI} apple install --app <path to the Simulator .app>.`;
 /** Said for an Expo app's build while the account's running phone builds on itself and can't build Expo: only a new phone can. */
@@ -328,6 +328,15 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         if (entry.slot === slot && entry.phone) stopTunnel(key, entry);
       }
       expoInstalledBySlot.delete(slot);
+      // Only cancel an existing turn-end timer when replacing with a DIFFERENT phone or account,
+      // NOT when clearing `held` to `null` after a transient/uncertain `phoneState` miss (#31).
+      if (next && (next.phoneId !== prev.phoneId || next.account !== prev.account)) {
+        const pendingStop = turnEndStopsBySlot.get(slot);
+        if (pendingStop && pendingStop.phoneId === prev.phoneId) {
+          clearTimeout(pendingStop.timer);
+          turnEndStopsBySlot.delete(slot);
+        }
+      }
     }
     if (next) heldBySlot.set(slot, next);
     else heldBySlot.delete(slot);
@@ -404,6 +413,15 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           created.phone = phone;
           noteHolder(phone, chatSessionId);
           noteChatPhone(chatSessionId, phone.phoneId);
+          let boundClient: CloudProvider | null = null;
+          let teardownCap: {
+            revokeRelay: (relayId: string) => Promise<void>;
+            tunnelStop: (body: Record<string, unknown>) => Promise<void>;
+          } | null = null;
+          const captureTeardown = async (client: CloudProvider): Promise<void> => {
+            if (teardownCap || !client.capturePhoneTunnelTeardown) return;
+            teardownCap = await client.capturePhoneTunnelTeardown({ phoneId: phone.phoneId, ...slotOpt(slot) }).catch(() => null);
+          };
           const getVerifiedClient = async (): Promise<CloudProvider> => {
             const client = await provider();
             if (tunnels.get(key) !== created) throw tunnelStopped();
@@ -412,14 +430,29 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
               accountChanged(account);
               throw tunnelStopped();
             }
+            boundClient = client;
+            await captureTeardown(client);
             return client;
           };
           if (phone.provider === "revyl") {
-            const revylProxyJson = async (action: string, body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> | null }> => {
-              const client = await deps.provider();
-              if (!client?.phoneCall || accountOf(client) !== phone.account) throw tunnelStopped();
+            const revylProxyJson = async (
+              action: string,
+              body: Record<string, unknown>,
+              signal?: AbortSignal,
+              allowBound = false,
+            ): Promise<{ status: number; body: Record<string, unknown> | null }> => {
+              const current = await deps.provider().catch(() => null);
+              const client = current?.phoneCall && accountOf(current) === phone.account
+                ? current
+                : (allowBound && boundClient?.phoneCall && accountOf(boundClient) === phone.account ? boundClient : null);
+              if (!client?.phoneCall) throw tunnelStopped();
+              boundClient = client;
+              if (!allowBound) await captureTeardown(client);
               try {
-                const answer = await client.phoneCall({ phoneId: phone.phoneId, action: `proxy.${action}`, body, ...slotOpt(slot) }, { timeoutMs: 20_000 });
+                const answer = await client.phoneCall(
+                  { phoneId: phone.phoneId, action: `proxy.${action}`, body, ...slotOpt(slot) },
+                  { timeoutMs: 20_000, ...(signal ? { signal } : {}) },
+                );
                 let parsed: Record<string, unknown> | null = null;
                 if (answer.body.length) {
                   try {
@@ -441,7 +474,15 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
                 if (!client.phoneTunnel) throw new CloudPhoneError(`Update ${BRAND.NAME} to open a cloud iPhone tunnel.`, "no_account");
                 try {
                   const access = await client.phoneTunnel(phone.phoneId, signal, slotOpt(slot));
-                  if (await currentAccount() !== phone.account || tunnels.get(key) !== created) throw tunnelStopped();
+                  if (await currentAccount() !== phone.account || tunnels.get(key) !== created) {
+                    if (access.provider === "revyl") {
+                      if (teardownCap) void teardownCap.revokeRelay(access.relayId).catch(() => undefined);
+                      else if (client.phoneTunnelControl) {
+                        void client.phoneTunnelControl({ action: "revoke", phoneId: phone.phoneId, relayId: access.relayId, ...slotOpt(slot) }).catch(() => undefined);
+                      }
+                    }
+                    throw tunnelStopped();
+                  }
                   if (access.provider !== "revyl") throw new CloudPhoneError("The cloud iPhone tunnel provider did not match the live session.", "bad_response");
                   return access;
                 } catch (error) {
@@ -454,7 +495,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
                 if (!client.phoneTunnelControl) return { active: true };
                 try {
                   const res = await client.phoneTunnelControl({ action: "heartbeat", phoneId: phone.phoneId, relayId, ...slotOpt(slot) }, signal);
-                  return { active: res.active !== false };
+                  if (typeof res.active !== "boolean") {
+                    throw new CloudPhoneError("Checking cloud iPhone tunnel relay heartbeat returned an invalid response.", "tunnel_heartbeat_failed");
+                  }
+                  return { active: res.active };
                 } catch (error) {
                   if (error instanceof CloudProviderError && (error.code === "phone_not_running" || error.status === 404 || error.status === 410)) {
                     if (error.code === "phone_not_running") clearHeldIfSame(phone);
@@ -464,28 +508,57 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
                 }
               },
               revokeRelay: async (relayId) => {
-                const client = await deps.provider().catch(() => null);
-                if (!client?.phoneTunnelControl || accountOf(client) !== phone.account) return;
-                await client.phoneTunnelControl({ action: "revoke", phoneId: phone.phoneId, relayId, ...slotOpt(slot) });
+                const current = await deps.provider().catch(() => null);
+                if (current?.phoneTunnelControl && accountOf(current) === phone.account) {
+                  await current.phoneTunnelControl({ action: "revoke", phoneId: phone.phoneId, relayId, ...slotOpt(slot) });
+                  return;
+                }
+                // Account switched or signed out: use the scoped teardown capability captured before switching (#17).
+                if (teardownCap) {
+                  await teardownCap.revokeRelay(relayId);
+                  return;
+                }
+                if (boundClient?.phoneTunnelControl && accountOf(boundClient) === phone.account) {
+                  await boundClient.phoneTunnelControl({ action: "revoke", phoneId: phone.phoneId, relayId, ...slotOpt(slot) });
+                }
               },
-              tunnelStart: async (req) => {
-                const res = await revylProxyJson("tunnel_start", req);
+              tunnelStart: async (req, signal) => {
+                const res = await revylProxyJson("tunnel_start", req, signal);
                 if (res.status >= 400 || res.body?.success === false) {
                   const detail = typeof res.body?.error === "string" && res.body.error ? res.body.error : `status ${res.status}`;
                   throw new CloudPhoneError(`Opening the cloud iPhone tunnel failed (${detail}).`, "tunnel_failed");
                 }
               },
-              tunnelActivity: async (req) => {
-                const res = await revylProxyJson("tunnel_activity", req);
+              tunnelActivity: async (req, signal) => {
+                const res = await revylProxyJson("tunnel_activity", req, signal);
                 if (res.status === 404 || res.status === 405 || res.status === 501) return { active: true, unsupported: true };
-                if (res.status >= 400) return { active: false };
+                // Transient 429/5xx or unreadable responses must throw so the caller retries without falsely reattaching or advancing traffic accounting.
+                if (res.status >= 400 || !res.body) {
+                  throw new CloudPhoneError(`Checking cloud iPhone tunnel activity failed (status ${res.status}).`, "tunnel_activity_failed");
+                }
+                if (res.body.success === false) {
+                  throw new CloudPhoneError("Checking cloud iPhone tunnel activity reported failure.", "tunnel_activity_failed");
+                }
+                if (typeof res.body.active !== "boolean") {
+                  throw new CloudPhoneError("Checking cloud iPhone tunnel activity returned an invalid response.", "tunnel_activity_failed");
+                }
                 return {
-                  active: res.body?.active !== false && res.body?.success !== false,
-                  ...(typeof res.body?.tunnel_id === "string" ? { tunnel_id: res.body.tunnel_id } : {}),
+                  active: res.body.active,
+                  ...(typeof res.body.tunnel_id === "string" ? { tunnel_id: res.body.tunnel_id } : {}),
                 };
               },
               tunnelStop: async (req) => {
-                await revylProxyJson("tunnel_stop", req).catch(() => undefined);
+                const current = await deps.provider().catch(() => null);
+                if (current?.phoneCall && accountOf(current) === phone.account) {
+                  await revylProxyJson("tunnel_stop", req, undefined, true).catch(() => undefined);
+                  return;
+                }
+                // Account switched or signed out: use the scoped teardown capability captured before switching (#17).
+                if (teardownCap) {
+                  await teardownCap.tunnelStop(req).catch(() => undefined);
+                  return;
+                }
+                await revylProxyJson("tunnel_stop", req, undefined, true).catch(() => undefined);
               },
             }, () => stopTunnel(key, created));
             return phone;
@@ -576,8 +649,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   const personViewed = new Set<string>();
   /** Turns each chat started, so an after-turn stop that is mid-read sees a new turn begin. */
   const turnStarts = new Map<string, number>();
-  /** A pending stop after an agent's turn ended, per chat (`agentTurnEnded`). */
-  const turnEndStops = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Latest turn generation for which `agentTurnEnded` was observed per chat. */
+  const completedTurnGenByChat = new Map<string, number>();
+  /** A pending stop after an agent's turn ended, tracked independently per slot so one slot finishing work never postpones another slot's timer. */
+  const turnEndStopsBySlot = new Map<string, { timer: ReturnType<typeof setTimeout>; phoneId: string; chatSessionId: string; turnsBefore: number }>();
   /** Phones this brain was asked to stop: a call that then fails on one was cut short by the stop (`stoppedDuringCall`). */
   const stoppedHere = new Set<string>();
   /** `keepsComputerAwake`'s last read per live phone: one read a minute at most, however often the busy list asks. */
@@ -595,8 +670,14 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
 
   /** A chat's call reached the phone: that chat holds it now (Pricing v3's ad and proof follow it). */
   function noteHolder(phone: Held, chatSessionId: string | null): void {
-    const run = liveRunFor(slotOf(phone));
-    if (chatSessionId && run?.phoneId === phone.phoneId && run.account === phone.account) run.holderChatSessionId = chatSessionId;
+    const slot = slotOf(phone);
+    const run = liveRunFor(slot);
+    if (chatSessionId && run?.phoneId === phone.phoneId && run.account === phone.account) {
+      run.holderChatSessionId = chatSessionId;
+      if (completedTurnGenByChat.get(chatSessionId) === (turnStarts.get(chatSessionId) ?? 0)) {
+        scheduleTurnEndForSlot(slot, chatSessionId);
+      }
+    }
   }
 
   /** A call reached the run's phone: the provider's idle clock starts again. */
@@ -638,7 +719,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       if (extendedUntilByPhone.size > RECENT_PHONES_LIMIT) extendedUntilByPhone.delete(extendedUntilByPhone.keys().next().value as string);
       deps.logger?.info?.("cloud_phone.auto_extended", { phoneId: phone.phoneId, extendedMinutes: result.extendedMinutes, maxEndAt: result.maxEndAt });
     }).catch((error: unknown) => {
-      if (error instanceof CloudProviderError && (error.code === "phone_at_longest" || error.code === "phone_credits_out" || error.status === 404)) {
+      if (error instanceof CloudProviderError && (error.code === "phone_at_longest" || error.status === 404)) {
         addBounded(extendExhausted, phone.phoneId, RECENT_PHONES_LIMIT);
       }
       deps.logger?.warn?.("cloud_phone.auto_extend_failed", { phoneId: phone.phoneId, error: error instanceof Error ? error.message : String(error) });
@@ -647,19 +728,107 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
 
   /** The build or test job each phone runs now, as its driver last reported it (`getStatus`'s `build`). */
   const buildProgressByPhone = new Map<string, CloudPhoneBuildProgress>();
-  /** Launches and test runs under way here (packing and uploading come before a job reports progress). */
-  let projectWork = 0;
-  const withProjectWork = async <T,>(run: () => Promise<T>): Promise<T> => {
-    projectWork += 1;
+  /** Launches and test runs under way per slot (packing and uploading come before a job reports progress). */
+  const projectWorkBySlot = new Map<string, number>();
+  /** Chats whose after-turn shutdown was deferred while a slot's project work or build was active. */
+  const deferredTurnEndBySlot = new Map<string, Set<string>>();
+  const slotHasProjectWork = (slot: string): boolean => (projectWorkBySlot.get(slot) ?? 0) > 0;
+  const deferTurnEndForSlot = (slot: string, chatSessionId: string): void => {
+    let set = deferredTurnEndBySlot.get(slot);
+    if (!set) {
+      set = new Set();
+      deferredTurnEndBySlot.set(slot, set);
+    }
+    set.add(chatSessionId);
+  };
+  function scheduleTurnEndForSlot(slot: string, targetChatId: string): void {
+    const run = liveRunFor(slot);
+    if (!run || run.holderChatSessionId !== targetChatId || personViewed.has(run.phoneId)) return;
+    if (buildProgressByPhone.has(run.phoneId) || slotHasProjectWork(slot)) {
+      deferTurnEndForSlot(slot, targetChatId);
+      return;
+    }
+    const turnsBefore = turnStarts.get(targetChatId) ?? 0;
+    const existing = turnEndStopsBySlot.get(slot);
+    if (existing && existing.phoneId === run.phoneId && existing.chatSessionId === targetChatId && existing.turnsBefore === turnsBefore) {
+      return;
+    }
+    if (existing) {
+      clearTimeout(existing.timer);
+      turnEndStopsBySlot.delete(slot);
+    }
+    const timer = setTimeout(() => void (async () => {
+      if (turnEndStopsBySlot.get(slot)?.timer === timer) turnEndStopsBySlot.delete(slot);
+      if (liveRunFor(slot) !== run || run.holderChatSessionId !== targetChatId || personViewed.has(run.phoneId) || (turnStarts.get(targetChatId) ?? 0) !== turnsBefore) {
+        return;
+      }
+      if (buildProgressByPhone.has(run.phoneId) || slotHasProjectWork(slot)) {
+        deferTurnEndForSlot(slot, targetChatId);
+        return;
+      }
+      // A person may have opened its controls through another computer: the
+      // account's phone says so (`personAt`). A read that fails stops nothing;
+      // the provider's idle stop still ends a phone nobody uses.
+      const state = await provider().then((client) => client.phoneState!(slotOpt(slot))).catch((error: unknown) => {
+        deps.logger?.warn?.("cloud_phone.turn_end_read_failed", { error: error instanceof Error ? error.message : String(error) });
+        return null;
+      });
+      if (!state) return;
+      if (state.phone?.id === run.phoneId && state.phone.personAt != null) {
+        addBounded(personViewed, run.phoneId, RECENT_PHONES_LIMIT);
+        deps.logger?.info?.("cloud_phone.kept_for_person_elsewhere", { phoneId: run.phoneId });
+        return;
+      }
+      if (liveRunFor(slot) !== run || run.holderChatSessionId !== targetChatId || personViewed.has(run.phoneId) || (turnStarts.get(targetChatId) ?? 0) !== turnsBefore) {
+        return;
+      }
+      if (buildProgressByPhone.has(run.phoneId) || slotHasProjectWork(slot)) {
+        deferTurnEndForSlot(slot, targetChatId);
+        return;
+      }
+      deps.logger?.info?.("cloud_phone.stopped_after_agent_turn", { phoneId: run.phoneId, slot });
+      addBounded(stoppedHere, run.phoneId, RECENT_PHONES_LIMIT);
+      // stopRun logs its own failure and answers false; the phone is still up then.
+      void stopRun(run).then((stopped) => { if (!stopped) stoppedHere.delete(run.phoneId); });
+    })(), AGENT_TURN_END_STOP_MS);
+    timer.unref?.();
+    turnEndStopsBySlot.set(slot, { timer, phoneId: run.phoneId, chatSessionId: targetChatId, turnsBefore });
+  }
+  const reevaluateDeferredTurnEnd = (slot: string): void => {
+    const chats = deferredTurnEndBySlot.get(slot);
+    if (chats?.size) {
+      deferredTurnEndBySlot.delete(slot);
+      for (const deferredChatId of chats) {
+        scheduleTurnEndForSlot(slot, deferredChatId);
+      }
+    }
+    const run = liveRunFor(slot);
+    const holder = run?.holderChatSessionId;
+    if (holder && completedTurnGenByChat.get(holder) === (turnStarts.get(holder) ?? 0)) {
+      scheduleTurnEndForSlot(slot, holder);
+    }
+  };
+  const withProjectWork = async <T,>(slot: string, run: () => Promise<T>): Promise<T> => {
+    projectWorkBySlot.set(slot, (projectWorkBySlot.get(slot) ?? 0) + 1);
     try {
       return await run();
     } finally {
-      projectWork -= 1;
+      const next = (projectWorkBySlot.get(slot) ?? 1) - 1;
+      if (next <= 0) {
+        projectWorkBySlot.delete(slot);
+        reevaluateDeferredTurnEnd(slot);
+      } else {
+        projectWorkBySlot.set(slot, next);
+      }
     }
   };
   const buildProgress = (phone: Held, progress: CloudPhoneBuildProgress | null): void => {
-    if (progress) buildProgressByPhone.set(phone.phoneId, progress);
-    else buildProgressByPhone.delete(phone.phoneId);
+    if (progress) {
+      buildProgressByPhone.set(phone.phoneId, progress);
+    } else {
+      buildProgressByPhone.delete(phone.phoneId);
+      reevaluateDeferredTurnEnd(slotOf(phone));
+    }
   };
   const driverContext = { fetcher, logger: deps.logger, touched, client: provider, buildProgress };
   const drivers: Record<CloudPhoneProvider, CloudPhoneDriver> = {
@@ -690,7 +859,14 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       }
     }
     for (const [slot, run] of [...liveRunBySlot]) {
-      if (run.account !== account) liveRunBySlot.delete(slot);
+      if (run.account !== account) {
+        liveRunBySlot.delete(slot);
+        const pendingStop = turnEndStopsBySlot.get(slot);
+        if (pendingStop && pendingStop.phoneId === run.phoneId) {
+          clearTimeout(pendingStop.timer);
+          turnEndStopsBySlot.delete(slot);
+        }
+      }
     }
   }
   const stopWatchingAccount = deps.watchAccount?.(accountChanged);
@@ -725,6 +901,11 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   function announceEnd(ended: CloudPhoneRun<Held>, end: CloudPhoneRunEnd | "stopped"): void {
     const slot = slotOf(ended.phone);
     if (liveRunFor(slot) === ended) liveRunBySlot.delete(slot);
+    const pendingStop = turnEndStopsBySlot.get(slot);
+    if (pendingStop && pendingStop.phoneId === ended.phoneId) {
+      clearTimeout(pendingStop.timer);
+      turnEndStopsBySlot.delete(slot);
+    }
     clearHeldIfSame(ended.phone);
     // Its recording went with it: the chat no longer reads as recording.
     const endedTrack = recordingTracks.get(ended.phoneId);
@@ -1151,7 +1332,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   /** The driver whose builds run on build runners before any phone (Revyl's), when a provider has them. */
   const runnerDriver = (): RunnerDriver | null => Object.values(drivers).find(isRunnerDriver) ?? null;
   /** A build of a packed project on the runner (`buildBeforePhone`'s usual build). */
-  const onRunner = (input: CloudPhoneRunInput): RunnerBuild => (driver, account, nearlyDone, awake) => driver.buildOnRunner(account, input, nearlyDone, awake);
+  const onRunner = (input: CloudPhoneRunInput): RunnerBuild => (driver, account, nearlyDone, awake, slot) => driver.buildOnRunner(account, input, nearlyDone, awake, slot);
 
   /**
    * A build before any phone starts, where this account's builds run on
@@ -1185,7 +1366,9 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       ? () => {
         // The build's step passed: the phone comes up while the app is packed. A failed start is the install's to say.
         early.phone = ensure({ chatSessionId: start.chatSessionId, needs: start.needs, builds: options.builds, account, origin, slot });
-        early.phone.catch(() => undefined);
+        early.phone.then((phone) => {
+          if (start.chatSessionId) noteHolder(phone, start.chatSessionId);
+        }, () => undefined);
       }
       : undefined;
     // A Revyl phone already up is touched while the build runs, so its idle stop doesn't come first.
@@ -1193,7 +1376,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     const awake = heldNow?.provider === "revyl" && heldNow.account === account ? heldNow : undefined;
     let built: CloudPhoneBuilt | "phone_builds";
     try {
-      built = await build(driver, account, nearlyDone, awake);
+      built = await build(driver, account, nearlyDone, awake, slot);
     } catch (error) {
       // A status read failed, or the build outran its wait: a phone started alongside it goes again.
       if (early.phone) await stopPhoneStartedFor(early.phone, origin, slot);
@@ -1265,18 +1448,26 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   async function buildFirstRoute(account: string | null, builds: readonly CloudPhoneBuildNeed[], slot = CLOUD_PHONE_DEFAULT_SLOT): Promise<"runner" | "phone" | "running_lacks"> {
     const providerLacks = (provider: CloudPhoneProvider): boolean => builds.some((need) => CLOUD_PHONE_PROVIDER_BUILD_LACKS[provider].includes(need));
     const heldNow = heldFor(slot);
-    if (heldNow?.provider === "nomac" && heldNow.account === account) return providerLacks("nomac") ? "running_lacks" : "phone";
+    // Always refresh the requested slot's server state before routing or rejecting builds so a stale
+    // cached NoMac phone never blocks a named-slot Revyl build after another machine replaced it (#22).
     const state = await (await provider()).phoneState!(slotOpt(slot)).catch((error: unknown) => {
-      // Unread: the phone builds, as before (with the phone up).
+      // Unread: fall back to cached held phone or phone-builds as before.
       deps.logger?.warn?.("cloud_phone.build_first_state_failed", { error: error instanceof Error ? error.message : String(error) });
       return null;
     });
-    const toolchains = state?.toolchains;
+    if (!state) {
+      if (heldNow?.provider === "nomac" && heldNow.account === account) return providerLacks("nomac") ? "running_lacks" : "phone";
+      return "phone";
+    }
+    if (heldNow && heldNow.account === account && (state.phone?.id !== heldNow.phoneId || state.phone?.state === "ended") && heldFor(slot) === heldNow) {
+      setHeld(slot, null);
+    }
+    const toolchains = state.toolchains;
     if (!toolchains?.length) return "phone";
     const first = toolchains.find((toolchain) => !builds.some((need) => toolchain.lacks?.includes(need))) ?? toolchains[0]!;
     if (first.buildsBeforePhone === true) return "runner";
     // A live phone's toolchain is its own (the only one listed): one that lacks what the build needs can't take it.
-    const live = state?.phone && state.phone.state !== "ended" ? state.phone : null;
+    const live = state.phone && state.phone.state !== "ended" ? state.phone : null;
     if (live && (builds.some((need) => toolchains[0]!.lacks?.includes(need)) || providerLacks(live.provider ?? "nomac"))) return "running_lacks";
     return "phone";
   }
@@ -1960,8 +2151,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
      */
     async launch(args: { root?: unknown; path?: unknown; scheme?: unknown; configuration?: unknown; env?: unknown; clean?: unknown; xcode?: unknown; slot?: unknown } | null | undefined): Promise<CloudPhoneToolAnswer & { files: number; bytes: number }> {
       const slot = resolveSlot(args);
-      // The whole build, upload included, keeps an agent's phone from its after-turn stop.
-      return withProjectWork(async () => {
+      // The whole build, upload included, keeps this slot's agent phone from its after-turn stop (without blocking other slots).
+      return withProjectWork(slot, async () => {
       const chatSessionId = cloudPhoneCallerChat(args);
       const env = textArg(args?.env, "env", 8_000);
       const project = projectBuild(args, env);
@@ -2068,7 +2259,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       try {
         // Where builds run before a phone, the app is registered as a build first (by its contents, with no runner where
         // the server can; else handed back through one): the phone starts only for one that worked.
-        const first = await buildBeforePhone({ builds: [], startPhone: { chatSessionId, needs: [], slot }, slot }, (driver, account, nearlyDone, awake) => driver.buildApp(account, app, nearlyDone, awake));
+        const first = await buildBeforePhone({ builds: [], startPhone: { chatSessionId, needs: [], slot }, slot }, (driver, account, nearlyDone, awake, targetSlot) => driver.buildApp(account, app, nearlyDone, awake, targetSlot));
         if (first && !first.built.ok) return { ...failedBuildAnswer(first.built, first.spent), bundleId: plistId };
         const built = first?.built.ok ? first.built : null;
         // With no build made before the phone, the phone takes the archive itself: packed now, so a pack that fails
@@ -2105,7 +2296,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
      * appearance, … (`app_control`). A launch's `args` (one token each) and
      * `env` (`KEY=VALUE`) are its launch values for that launch only.
      */
-    async control(args: { action?: unknown; value?: unknown; app?: unknown; args?: unknown; env?: unknown; slot?: unknown } | null | undefined): Promise<CloudPhoneToolAnswer> {
+    async control(args: { action?: unknown; value?: unknown; app?: unknown; args?: unknown; env?: unknown; root?: unknown; slot?: unknown } | null | undefined): Promise<CloudPhoneToolAnswer> {
       const slot = resolveSlot(args);
       const action = textArg(args?.action, "action", 40);
       if (!action) throw new CloudPhoneError("action is required (launch, terminate, open_url, location, push, appearance, …).", "bad_request");
@@ -2118,6 +2309,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       // A provider that takes one string reads the tokens joined.
       const value = textArg(args?.value, "value") ?? (tokens.length ? tokens.join(" ") : undefined);
       const app = textArg(args?.app, "app", 300);
+      const root = textArg(args?.root, "root", 2_000);
       const changesExpoGo = action === "restore_state" || (action === "uninstall" && (!app || app === EXPO_GO_IOS_BUNDLE_ID));
       // Refused here, before a phone starts and counts minutes: a misnamed or unnamed saved
       // state, and with no phone up, an action this brain doesn't know (a live phone's provider may still take it).
@@ -2142,6 +2334,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
             ...(app ? { app } : {}),
             ...(tokens.length ? { args: tokens } : {}),
             ...(env ? { env } : {}),
+            ...(root ? { root } : {}),
           });
         } finally {
           const current = heldFor(slot);
@@ -2221,8 +2414,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
 
     async runTests(args: { root?: unknown; path?: unknown; scheme?: unknown; only?: unknown; slot?: unknown } | null | undefined): Promise<CloudPhoneToolAnswer> {
       const slot = resolveSlot(args);
-      // The whole build, upload included, keeps an agent's phone from its after-turn stop.
-      return withProjectWork(async () => {
+      // The whole build, upload included, keeps this slot's agent phone from its after-turn stop (without blocking other slots).
+      return withProjectWork(slot, async () => {
       const { root, sub } = projectArgs(args);
       const chatSessionId = cloudPhoneCallerChat(args);
       const scheme = textArg(args?.scheme, "scheme", 200);
@@ -2403,45 +2596,13 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
      * for the provider's idle clock, which counts their input.
      */
     agentTurnEnded(chatSessionId: string): void {
-      const ownedRuns = [...liveRunBySlot.entries()].filter(([, run]) =>
-        run.holderChatSessionId === chatSessionId
-        && !personViewed.has(run.phoneId)
-        && !buildProgressByPhone.has(run.phoneId));
-      if (!ownedRuns.length || projectWork > 0) return;
-      const pending = turnEndStops.get(chatSessionId);
-      if (pending) clearTimeout(pending);
-      const timer = setTimeout(() => void (async () => {
-        turnEndStops.delete(chatSessionId);
-        const turnsBefore = turnStarts.get(chatSessionId) ?? 0;
-        for (const [slot, run] of ownedRuns) {
-          // Only the same run, still this chat's, still with nobody at its controls.
-          // A build started during the grace (a CLI launch with no chat) keeps it too.
-          const stillDue = (): boolean => liveRunFor(slot) === run && run.holderChatSessionId === chatSessionId
-            && !personViewed.has(run.phoneId) && !buildProgressByPhone.has(run.phoneId) && projectWork === 0
-            && (turnStarts.get(chatSessionId) ?? 0) === turnsBefore;
-          if (!stillDue()) continue;
-          // A person may have opened its controls through another computer: the
-          // account's phone says so (`personAt`). A read that fails stops nothing;
-          // the provider's idle stop still ends a phone nobody uses.
-          const state = await provider().then((client) => client.phoneState!(slotOpt(slot))).catch((error: unknown) => {
-            deps.logger?.warn?.("cloud_phone.turn_end_read_failed", { error: error instanceof Error ? error.message : String(error) });
-            return null;
-          });
-          if (!state) continue;
-          if (state.phone?.id === run.phoneId && state.phone.personAt != null) {
-            addBounded(personViewed, run.phoneId, RECENT_PHONES_LIMIT);
-            deps.logger?.info?.("cloud_phone.kept_for_person_elsewhere", { phoneId: run.phoneId });
-            continue;
-          }
-          if (!stillDue()) continue;
-          deps.logger?.info?.("cloud_phone.stopped_after_agent_turn", { phoneId: run.phoneId, slot });
-          addBounded(stoppedHere, run.phoneId, RECENT_PHONES_LIMIT);
-          // stopRun logs its own failure and answers false; the phone is still up then.
-          void stopRun(run).then((stopped) => { if (!stopped) stoppedHere.delete(run.phoneId); });
+      completedTurnGenByChat.set(chatSessionId, turnStarts.get(chatSessionId) ?? 0);
+      if (completedTurnGenByChat.size > RECENT_PHONES_LIMIT * 4) completedTurnGenByChat.delete(completedTurnGenByChat.keys().next().value!);
+      for (const [slot, run] of liveRunBySlot) {
+        if (run.holderChatSessionId === chatSessionId && !personViewed.has(run.phoneId)) {
+          scheduleTurnEndForSlot(slot, chatSessionId);
         }
-      })(), AGENT_TURN_END_STOP_MS);
-      timer.unref?.();
-      turnEndStops.set(chatSessionId, timer);
+      }
     },
 
     /** An agent's next turn started: its phone, kept by the grace, stays up. */
@@ -2449,10 +2610,17 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       // Counted even with no stop pending: one already firing (reading the phone) sees it.
       turnStarts.set(chatSessionId, (turnStarts.get(chatSessionId) ?? 0) + 1);
       if (turnStarts.size > RECENT_PHONES_LIMIT * 4) turnStarts.delete(turnStarts.keys().next().value!);
-      const pending = turnEndStops.get(chatSessionId);
-      if (!pending) return;
-      clearTimeout(pending);
-      turnEndStops.delete(chatSessionId);
+      completedTurnGenByChat.delete(chatSessionId);
+      for (const [slot, chats] of deferredTurnEndBySlot) {
+        chats.delete(chatSessionId);
+        if (chats.size === 0) deferredTurnEndBySlot.delete(slot);
+      }
+      for (const [slot, pending] of [...turnEndStopsBySlot]) {
+        if (pending.chatSessionId === chatSessionId) {
+          clearTimeout(pending.timer);
+          turnEndStopsBySlot.delete(slot);
+        }
+      }
     },
 
     /** Runs `run` with a start approval gate active for any new phone session created inside `ensure()`. */
@@ -2463,6 +2631,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     dispose(): void {
       closing = true;
       stopWatchingAccount?.();
+      for (const pending of turnEndStopsBySlot.values()) clearTimeout(pending.timer);
+      turnEndStopsBySlot.clear();
+      deferredTurnEndBySlot.clear();
+      completedTurnGenByChat.clear();
       for (const [key, entry] of [...tunnels]) stopTunnel(key, entry);
       for (const preview of expoBySlot.values()) {
         void preview.dispose().catch(() => deps.logger?.warn?.("expo.cloud_metro_stop_failed"));

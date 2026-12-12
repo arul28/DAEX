@@ -128,7 +128,12 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
    * the command began under before every dispatch; a read is tried again on a
    * gateway error.
    */
-  async function accountCall(account: string | null, action: string, body: Record<string, unknown>, options: { query?: Record<string, string>; timeoutMs?: number; builds?: readonly CloudPhoneBuildNeed[] } = {}): Promise<Raw> {
+  async function accountCall(
+    account: string | null,
+    action: string,
+    body: Record<string, unknown>,
+    options: { query?: Record<string, string>; timeoutMs?: number; builds?: readonly CloudPhoneBuildNeed[]; slot?: string; phoneId?: string } = {},
+  ): Promise<Raw> {
     const by = Date.now() + CONNECT_WAIT_MS;
     for (;;) {
       const client = await ctx.client();
@@ -137,6 +142,8 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
       const raw = await client.phoneCall({
         action,
         body,
+        ...(options.phoneId ? { phoneId: options.phoneId } : {}),
+        ...(options.slot && options.slot !== "default" ? { slot: options.slot } : {}),
         ...(options.query ? { query: options.query } : {}),
         ...(options.builds?.length ? { builds: [...options.builds] } : {}),
         providers: CLOUD_PHONE_PROVIDERS,
@@ -159,8 +166,14 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
   const buildsOnPhone = (raw: Raw): boolean => raw.status === 409 && refusalOf(raw).code === "phone_builds_on_phone";
 
   /** Uploads the packed project as a build's source: the key Revyl stored it under, or `phone_builds`. `extra`: more of the call's body (`release: true`, a release's source, held to a release's checks). */
-  async function uploadSource(account: string | null, packed: { file: string; size: number }, builds: readonly CloudPhoneBuildNeed[] | undefined, extra: Record<string, unknown> = {}): Promise<string | "phone_builds"> {
-    const raw = await accountCall(account, "build.upload_url", { file_size: packed.size, ...extra }, { builds });
+  async function uploadSource(
+    account: string | null,
+    packed: { file: string; size: number },
+    builds: readonly CloudPhoneBuildNeed[] | undefined,
+    extra: Record<string, unknown> = {},
+    target: { slot?: string; phoneId?: string } = {},
+  ): Promise<string | "phone_builds"> {
+    const raw = await accountCall(account, "build.upload_url", { file_size: packed.size, ...extra }, { builds, ...target });
     if (buildsOnPhone(raw)) return "phone_builds";
     if (raw.status >= 400) throw refusedError(raw);
     const link = parseJson(raw) ?? {};
@@ -294,17 +307,31 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
   }
 
   /** Builds for the account on Revyl's runner, with no phone: the build's version, its errors, or `phone_builds`. */
-  async function buildOnRunner(account: string | null, input: CloudPhoneRunInput & { prebuilt?: boolean }, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds"> {
-    if (awake) return whileAwake(awake, () => buildOnRunner(account, input, nearlyDone));
-    const key = await uploadSource(account, input.project, input.builds);
-    if (key === "phone_builds") return key;
-    const raw = await accountCall(account, "build.start", { ...sourceBuildArgs(key, input), ...(input.prebuilt ? { prebuilt: true } : {}) }, { timeoutMs: SLOW_CALL_MS, builds: input.builds });
-    // Moved between the upload and the start (the route changed): the phone builds.
-    if (buildsOnPhone(raw)) return "phone_builds";
-    if (raw.status >= 400) throw refusedError(raw);
-    const job = parseJson(raw)?.build_job_id;
-    if (typeof job !== "string") throw new CloudPhoneError("The cloud iPhone didn't start the build.", "build_failed");
-    return followBuild(account, job, input.prebuilt ? "Installing the app" : "Building the app", nearlyDone);
+  async function buildOnRunner(
+    account: string | null,
+    input: CloudPhoneRunInput & { prebuilt?: boolean },
+    nearlyDone?: () => void,
+    awake?: CloudPhoneHeld,
+    slot?: string,
+  ): Promise<CloudPhoneBuilt | "phone_builds"> {
+    const target = { slot: awake?.slot ?? slot, phoneId: awake?.phoneId };
+    const run = async (): Promise<CloudPhoneBuilt | "phone_builds"> => {
+      const key = await uploadSource(account, input.project, input.builds, {}, target);
+      if (key === "phone_builds") return key;
+      const raw = await accountCall(
+        account,
+        "build.start",
+        { ...sourceBuildArgs(key, input), ...(input.prebuilt ? { prebuilt: true } : {}) },
+        { timeoutMs: SLOW_CALL_MS, builds: input.builds, ...target },
+      );
+      // Moved between the upload and the start (the route changed): the phone builds.
+      if (buildsOnPhone(raw)) return "phone_builds";
+      if (raw.status >= 400) throw refusedError(raw);
+      const job = parseJson(raw)?.build_job_id;
+      if (typeof job !== "string") throw new CloudPhoneError("The cloud iPhone didn't start the build.", "build_failed");
+      return followBuild(account, job, input.prebuilt ? "Installing the app" : "Building the app", nearlyDone);
+    };
+    return awake ? whileAwake(awake, run) : run();
   }
 
   /**
@@ -316,7 +343,12 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
    * can't be done (no digest, a server or Revyl without it, a failed upload):
    * `buildApp` hands the app back through a runner instead.
    */
-  async function registerApp(account: string | null, app: CloudPhoneApp, nearlyDone?: () => void): Promise<CloudPhoneBuilt | "phone_builds" | null> {
+  async function registerApp(
+    account: string | null,
+    app: CloudPhoneApp,
+    nearlyDone?: () => void,
+    target: { slot?: string; phoneId?: string } = {},
+  ): Promise<CloudPhoneBuilt | "phone_builds" | null> {
     const digest = await app.digest();
     if (!digest) return null;
     const started = Date.now();
@@ -327,7 +359,7 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
       ctx.logger?.warn?.("cloud_phone.app_register_skipped", { step, status: raw?.status ?? null, code: refusal?.code ?? null, detail: refusal?.message.slice(0, 300) || null });
       return null;
     };
-    const found = await accountCall(account, "build.app_version", { digest });
+    const found = await accountCall(account, "build.app_version", { digest }, target);
     if (buildsOnPhone(found)) return "phone_builds";
     if (found.status >= 400) return skipped("version", found);
     const known = parseJson(found)?.version_id;
@@ -339,7 +371,7 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     const packed = await app.packZip();
     // Rebuilt since its lookup: the archive isn't the app the digest names, so it goes through a runner instead.
     if ((await app.packedDigest()) !== digest) return skipped("changed");
-    const session = await accountCall(account, "build.app_upload", { digest, file_size: packed.size, archive: "zip" });
+    const session = await accountCall(account, "build.app_upload", { digest, file_size: packed.size, archive: "zip" }, target);
     if (buildsOnPhone(session)) return "phone_builds";
     // The account's new apps for today are used up: said as it is, never sent through a runner instead.
     if (session.status === 429 && refusalOf(session).code === APP_UPLOAD_LIMIT) throw refusedError(session);
@@ -367,14 +399,14 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     }
     // The app is up: the phone starts while it is registered.
     nearlyDone?.();
-    const made = await accountCall(account, "build.app_register", { digest, upload_id: upload }, { timeoutMs: SLOW_CALL_MS });
+    const made = await accountCall(account, "build.app_register", { digest, upload_id: upload }, { timeoutMs: SLOW_CALL_MS, ...target });
     const version = parseJson(made)?.version_id;
     if (made.status < 300 && typeof version === "string") {
       ctx.logger?.info?.("cloud_phone.app_registered", { version, seconds: done(version).seconds });
       return done(version);
     }
     // Another machine registered the same app meanwhile: its version is this one.
-    const again = await accountCall(account, "build.app_version", { digest });
+    const again = await accountCall(account, "build.app_version", { digest }, target);
     const raced = again.status < 300 ? parseJson(again)?.version_id : null;
     return typeof raced === "string" ? done(raced) : skipped("register", made);
   }
@@ -453,22 +485,39 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
    * contents where it can be (`registerApp`), else handed back through a
    * runner as the build's app. `nearlyDone` is called once either way.
    */
-  async function buildApp(account: string | null, app: CloudPhoneApp, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds"> {
-    if (awake) return whileAwake(awake, () => buildApp(account, app, nearlyDone));
-    let told = false;
-    const once = nearlyDone && ((): void => {
-      if (told) return;
-      told = true;
-      nearlyDone();
-    });
-    // A registration that fails on the way (a dropped connection, a timeout) is a shortcut missed: the runner takes
-    // the app. A switched account, or the day's new apps used up, is not: nothing more goes up.
-    const registered = await registerApp(account, app, once).catch((error: unknown) => {
-      if (error instanceof CloudPhoneError && (error.code === "no_account" || error.code === APP_UPLOAD_LIMIT)) throw error;
-      ctx.logger?.warn?.("cloud_phone.app_register_failed", { error: error instanceof Error ? error.message : String(error) });
-      return null;
-    });
-    return registered ?? buildOnRunner(account, { project: await app.pack(), name: "app", prebuilt: true }, once);
+  async function buildApp(
+    account: string | null,
+    app: CloudPhoneApp,
+    nearlyDone?: () => void,
+    awake?: CloudPhoneHeld,
+    slot?: string,
+  ): Promise<CloudPhoneBuilt | "phone_builds"> {
+    const target = { slot: awake?.slot ?? slot, phoneId: awake?.phoneId };
+    const run = async (): Promise<CloudPhoneBuilt | "phone_builds"> => {
+      let told = false;
+      const once = nearlyDone && ((): void => {
+        if (told) return;
+        told = true;
+        nearlyDone();
+      });
+      // A registration that fails on the way (a dropped connection, a timeout) is a shortcut missed: the runner takes
+      // the app. A switched account, or the day's new apps used up, is not: nothing more goes up.
+      const registered = await registerApp(account, app, once, target).catch((error: unknown) => {
+        if (error instanceof CloudPhoneError && (error.code === "no_account" || error.code === APP_UPLOAD_LIMIT)) throw error;
+        ctx.logger?.warn?.("cloud_phone.app_register_failed", { error: error instanceof Error ? error.message : String(error) });
+        return null;
+      });
+      if (registered) return registered;
+      const key = await uploadSource(account, await app.pack(), undefined, {}, target);
+      if (key === "phone_builds") return key;
+      const raw = await accountCall(account, "build.start", { source_key: key, prebuilt: true }, { timeoutMs: SLOW_CALL_MS, ...target });
+      if (buildsOnPhone(raw)) return "phone_builds";
+      if (raw.status >= 400) throw refusedError(raw);
+      const job = parseJson(raw)?.build_job_id;
+      if (typeof job !== "string") throw new CloudPhoneError("The cloud iPhone didn't start the build.", "build_failed");
+      return followBuild(account, job, "Installing the app", once);
+    };
+    return awake ? whileAwake(awake, run) : run();
   }
 
   async function buildLog(account: string | null, job: string): Promise<CloudPhoneBuildLog> {
