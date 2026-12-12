@@ -74,7 +74,7 @@ export const APP_UPLOAD_SESSIONS_PER_APP = 3;
  * A build's own steps in the account's workspace, with or without a phone up
  * (`routeRevylBuild`). `build.install` is the phone's (`routeRevylCall`).
  */
-const WORKSPACE_BUILD_ACTIONS = new Set(["build.upload_url", "build.start", "build.release", "build.status", "build.logs", ...APP_ACTIONS]);
+const WORKSPACE_BUILD_ACTIONS = new Set(["build.upload_url", "build.start", "build.release", "build.unsigned_ipa", "build.download_url", "build.status", "build.logs", ...APP_ACTIONS]);
 /** A build action that runs in the account's workspace, whether or not a phone is up. */
 export const isRevylBuildAction = (action: unknown): boolean => typeof action === "string" && WORKSPACE_BUILD_ACTIONS.has(action);
 /** Revyl's words for a build that finished, whichever way (`build.status`'s `status`). */
@@ -184,16 +184,23 @@ function xcodeFindSteps(named: string | null): string[] {
  * - `ios/.xcode.env.local` names this runner's node, so React Native's
  *   bundling phase inside Xcode finds it whatever PATH Xcode gives it.
  */
-function expoSteps(): string[] {
+/**
+ * An Expo app's package-install step, run in `setup_steps` before Revyl's
+ * native fingerprint check so `@expo/fingerprint` can evaluate the app and
+ * skip `build_steps` (`fingerprint:match` / `step:skipped`) when native inputs
+ * have not changed.
+ */
+function expoInstallSteps(): string[] {
   const lockfiles = NODE_LOCKFILES.join(" ");
   return [
     "export CI=1",
-    "APP=$(pwd)",
+    'ARCHIVE_ROOT="${ARCHIVE_ROOT:-$ROOT}"',
+    'APP="${APP_DIR:-$(pwd)}"',
     "LOCKDIR=$APP",
     "LOCK=",
-    // The nearest lockfile, from the app's folder up to the upload's top: a workspace's app installs from its root.
+    // The nearest lockfile, from the app's folder up to the archive root: a monorepo's app installs from its workspace root.
     "D=$APP",
-    `while [ -z "$LOCK" ]; do for f in ${lockfiles}; do if [ -f "$D/$f" ]; then LOCK=$f; LOCKDIR=$D; break; fi; done; if [ "$D" = "$ROOT" ] || [ "$D" = / ]; then break; fi; D=$(dirname "$D"); done`,
+    `while [ -z "$LOCK" ]; do for f in ${lockfiles}; do if [ -f "$D/$f" ]; then LOCK=$f; LOCKDIR=$D; break; fi; done; if [ "$D" = "$ARCHIVE_ROOT" ] || [ "$D" = / ]; then break; fi; D=$(dirname "$D"); done`,
     'cd "$LOCKDIR"',
     'case "$LOCK" in bun.lock|bun.lockb) PM=bun ;; pnpm-lock.yaml) PM=pnpm ;; yarn.lock) PM=yarn ;; package-lock.json|npm-shrinkwrap.json) PM=npm ;; *) PM=npm-install ;; esac',
     // A package manager the image lacks (bun, pnpm, yarn; corepack left Node in 25) runs through npx instead.
@@ -206,13 +213,29 @@ function expoSteps(): string[] {
     // npm's is `npm install` then: `npm ci` would delete the cached node_modules first.
     'if [ -n "$LOCK" ] && [ -d node_modules ] && [ -d "$APP/node_modules" ] && cmp -s "$LOCK" node_modules/.ade-lockfile; then echo "DAEX: packages from the cache match $LOCK; checking them ($PM)."; case "$PM" in npm|npm-install) npm install --no-audit --no-fund ;; *) ade_install ;; esac; else echo "DAEX: installing packages ($PM)."; ade_install; if [ -n "$LOCK" ] && [ -d node_modules ]; then cp "$LOCK" node_modules/.ade-lockfile; fi; fi',
     'cd "$APP"',
+  ];
+}
+
+/**
+ * An Expo app's native iOS preparation steps (`expo prebuild`, `.xcode.env.local`,
+ * `pod install`), run in `build_steps` after Revyl's fingerprint check.
+ */
+function expoNativeSteps(): string[] {
+  const lockfiles = NODE_LOCKFILES.join(" ");
+  return [
+    "export CI=1",
+    'ARCHIVE_ROOT="${ARCHIVE_ROOT:-$ROOT}"',
+    'APP="${APP_DIR:-$(pwd)}"',
+    "LOCKDIR=$APP",
+    "D=$APP",
+    `while true; do FOUND=; for f in ${lockfiles}; do if [ -f "$D/$f" ]; then FOUND=$f; LOCKDIR=$D; break; fi; done; if [ -n "$FOUND" ] || [ "$D" = "$ARCHIVE_ROOT" ] || [ "$D" = / ]; then break; fi; D=$(dirname "$D"); done`,
     'EXPO=./node_modules/.bin/expo',
     'if [ ! -x "$EXPO" ]; then EXPO="$LOCKDIR/node_modules/.bin/expo"; fi',
     "if [ -z \"$(find ios -maxdepth 1 -name '*.xcodeproj' 2>/dev/null | head -n 1)\" ]; then",
     '  echo "DAEX: the upload has no iOS project; generating it (expo prebuild)."',
-    '  if [ -d ios/Pods ]; then rm -rf "$ROOT/.ade-pods"; mv ios/Pods "$ROOT/.ade-pods"; fi',
+    '  if [ -d ios/Pods ]; then rm -rf "$ARCHIVE_ROOT/.ade-pods"; mv ios/Pods "$ARCHIVE_ROOT/.ade-pods"; fi',
     '  if [ -x "$EXPO" ]; then "$EXPO" prebuild --platform ios --no-install; else npx expo prebuild --platform ios --no-install; fi',
-    '  if [ -d "$ROOT/.ade-pods" ]; then rm -rf ios/Pods; mv "$ROOT/.ade-pods" ios/Pods; fi',
+    '  if [ -d "$ARCHIVE_ROOT/.ade-pods" ]; then rm -rf ios/Pods; mv "$ARCHIVE_ROOT/.ade-pods" ios/Pods; fi',
     "fi",
     // Sourced by Xcode's script phases: quoted, so a path with a space stays one.
     "printf \"export NODE_BINARY='%s'\\n\" \"$(command -v node)\" > ios/.xcode.env.local",
@@ -223,6 +246,10 @@ function expoSteps(): string[] {
     FIND_WS,
     FIND_PJ,
   ];
+}
+
+function expoSteps(): string[] {
+  return [...expoInstallSteps(), ...expoNativeSteps()];
 }
 
 /**
@@ -240,7 +267,7 @@ export function projectSteps(input: Pick<RevylBuildInput, "sub" | "scheme" | "ex
     ? "if [ -z \"$SCHEME\" ]; then if [ -n \"$WS\" ]; then SCHEME=$(basename \"$WS\" .xcworkspace); else SCHEME=$(basename \"$PJ\" .xcodeproj); fi; fi"
     : "if [ -z \"$SCHEME\" ]; then SCHEME=$(xcodebuild \"$@\" -list 2>/dev/null | awk '/Schemes:/{f=1;next} f&&NF{sub(/^ +/,\"\");print;exit}'); fi";
   return [
-    `cd ${shellQuote(folder)}`,
+    ...(input.expo ? expoDirectorySteps(folder, false) : [`cd ${shellQuote(folder)}`]),
     ...find,
     "if [ -n \"$WS\" ]; then set -- -workspace \"$WS\"; elif [ -n \"$PJ\" ]; then set -- -project \"$PJ\"; else echo 'No Xcode workspace or project found to build. Pass --path <folder>: the folder inside the project with the .xcodeproj or .xcworkspace.' >&2; exit 65; fi",
     `SCHEME=${shellQuote(input.scheme ?? "")}`,
@@ -361,23 +388,111 @@ export function buildCaches(input: Pick<RevylBuildInput, "sub" | "cacheKey" | "l
 }
 
 /**
- * The recipe Revyl builds (`POST /apps/remote`): ADE's own step on the image
- * it picked, with its path caches. One step, whatever the project: a later
- * kind of build (a signed release) is another `build_steps` entry and
- * artifact here, never a command from the brain.
+ * Resolves explicit archive-root (`ARCHIVE_ROOT`) and application-root (`APP_DIR`) paths
+ * deterministically from whether `source_subdir` was passed to Revyl (`startedInSubdir`):
+ * - When `startedInSubdir` is true (Expo Debug with `source_subdir`), check the trailing
+ *   `<root>/<folder>` suffix contract FIRST so a nested directory of the same relative name
+ *   cannot hijack cwd.
+ * - When `startedInSubdir` is false (no `source_subdir`), the runner starts at archive root,
+ *   so `ARCHIVE_ROOT="$ROOT"` and `APP_DIR="$ROOT/<folder>"` unambiguously.
  */
-function revylRecipe(app: string, input: RevylBuildInput): Record<string, unknown> {
+function expoDirectorySteps(folder: string, startedInSubdir: boolean): string[] {
+  if (folder === ".") {
+    return ['ARCHIVE_ROOT="$ROOT"', 'APP_DIR="$ROOT"', 'cd "$APP_DIR"'];
+  }
+  const parentsUp = folder.split("/").map(() => "..").join("/");
+  const quotedFolder = shellQuote(folder);
+  const quotedParentsUp = shellQuote(parentsUp);
+  if (!startedInSubdir) {
+    return [
+      'ARCHIVE_ROOT="$ROOT"',
+      `APP_DIR="$ROOT/"${quotedFolder}`,
+      `if [ ! -d "$APP_DIR" ]; then echo "Missing app folder: "${quotedFolder} >&2; exit 65; fi`,
+      'cd "$APP_DIR"',
+    ];
+  }
+  return [
+    'ARCHIVE_ROOT="$ROOT"',
+    'APP_DIR="$ROOT"',
+    `case "$ROOT" in`,
+    `  */${quotedFolder}) ARCHIVE_ROOT=$(cd ${quotedParentsUp} && pwd); APP_DIR="$ROOT" ;;`,
+    `  *)`,
+    `    if [ -d ${quotedFolder} ]; then`,
+    `      APP_DIR="$ROOT/"${quotedFolder}`,
+    `    else`,
+    `      echo "Missing app folder: "${quotedFolder} >&2; exit 65`,
+    `    fi`,
+    `    ;;`,
+    `esac`,
+    'cd "$APP_DIR"',
+  ];
+}
+
+/** `setup_steps` command for an Expo project: installs packages before Revyl's fingerprint step. */
+function expoSetupCommand(sub: string, startedInSubdir: boolean): string {
+  const { folder } = buildFolderOf(sub);
+  return [
+    ...SCRIPT_START,
+    ...expoDirectorySteps(folder, startedInSubdir),
+    ...expoInstallSteps(),
+  ].join("\n");
+}
+
+/** `build_steps` command for an Expo project after `setup_steps` and Revyl's fingerprint check. */
+function expoBuildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "configuration" | "clean">, startedInSubdir: boolean): string {
+  const { folder } = buildFolderOf(input.sub);
+  const defaultScheme = "if [ -z \"$SCHEME\" ]; then if [ -n \"$WS\" ]; then SCHEME=$(basename \"$WS\" .xcworkspace); else SCHEME=$(basename \"$PJ\" .xcodeproj); fi; fi";
+  return [
+    ...SCRIPT_START,
+    ...expoDirectorySteps(folder, startedInSubdir),
+    ...expoNativeSteps(),
+    "if [ -n \"$WS\" ]; then set -- -workspace \"$WS\"; elif [ -n \"$PJ\" ]; then set -- -project \"$PJ\"; else echo 'No Xcode workspace or project found to build. Pass --path <folder>: the folder inside the project with the .xcodeproj or .xcworkspace.' >&2; exit 65; fi",
+    `SCHEME=${shellQuote(input.scheme ?? "")}`,
+    defaultScheme,
+    "if [ -z \"$SCHEME\" ]; then echo 'No scheme found to build.' >&2; exit 65; fi",
+    "echo \"DAEX: building $SCHEME (" + input.configuration + ")\"",
+    "mkdir -p \"$ROOT/build\"",
+    "LOG=\"$ROOT/build/ade-xcodebuild.log\"",
+    "CODE_FILE=\"$ROOT/build/ade-xcodebuild.code\"",
+    `CLEAN=${input.clean ? "clean" : ""}`,
+    `ade_xcodebuild() { if xcodebuild "$@" -scheme "$SCHEME" -configuration ${input.configuration} -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$ROOT/build" ARCHS=arm64 CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES $CLEAN build; then echo 0 > "$CODE_FILE"; else echo $? > "$CODE_FILE"; fi; }`,
+    ...xcodebuildWithMetalSteps("building"),
+  ].join("\n");
+}
+
+/**
+ * The recipe Revyl builds (`POST /apps/remote`): ADE's own step(s) on the image
+ * it picked, with its path caches and native build fingerprinting.
+ *
+ * Native fingerprint reuse (`setup_steps` + `framework: "expo"` + `source_subdir`)
+ * is enabled ONLY for Expo Debug builds (which load JavaScript from Metro at runtime).
+ * Expo Release builds embed the JS bundle during `xcodebuild`, so skipping `build_steps`
+ * on a native-only fingerprint match would install stale JavaScript.
+ */
+export function revylRecipe(app: string, input: RevylBuildInput): Record<string, unknown> {
+  const { folder } = buildFolderOf(input.sub);
+  const allowNativeFingerprintReuse = !input.prebuilt && input.expo && input.configuration === "Debug";
+  const startedInSubdir = allowNativeFingerprintReuse && folder !== ".";
+  const setupSteps = allowNativeFingerprintReuse
+    ? [{ name: "Install packages", command: expoSetupCommand(input.sub, startedInSubdir), type: "run" }]
+    : undefined;
+  const buildSteps = [input.prebuilt
+    ? { name: "Hand back the app", command: "set -eu\nls -d ./*.app", type: "run" }
+    : allowNativeFingerprintReuse
+      ? { name: "Build the app", command: expoBuildCommand(input, startedInSubdir), type: "run" }
+      : { name: "Build the app", command: buildCommand(input), type: "run" }];
   return {
     app_id: app,
     artifacts: [{ name: "app", path: input.prebuilt ? "*.app" : `build/Build/Products/${input.configuration}-iphonesimulator/*.app`, type: "app" }],
-    build_steps: [input.prebuilt
-      ? { name: "Hand back the app", command: "set -eu\nls -d ./*.app", type: "run" }
-      : { name: "Build the app", command: buildCommand(input), type: "run" }],
-    framework: "ios",
+    ...(setupSteps ? { setup_steps: setupSteps } : {}),
+    build_steps: buildSteps,
+    framework: allowNativeFingerprintReuse ? "expo" : "ios",
     platform: "ios",
     profile: "ade",
     image: input.image,
-    ...(input.prebuilt ? {} : { caches: buildCaches(input) }),
+    ...(allowNativeFingerprintReuse && folder !== "." ? { source_subdir: folder } : {}),
+    // Clean builds bypass path caches and fingerprint reuse (`clean_build: true` in `startOnRunner`).
+    ...(input.prebuilt || input.clean ? {} : { caches: buildCaches(input) }),
   };
 }
 
@@ -459,18 +574,68 @@ export async function dropEndedReleaseSecrets(env: CloudEnv, workspace: Workspac
  * or grows its Revyl spend, for good. Answers the claim's id, or null while
  * another build runs.
  */
-export async function claimBuild(env: CloudEnv, workspace: WorkspaceRow, phoneId: string | null, now: number, onEnded: (end: RevylBuildEnd, job: string) => Promise<void>): Promise<string | null> {
+/**
+ * Reconciles a held active build row for `userId` (lapsing stale unknown claims
+ * or polling Revyl once for the held job's status) so a finished build whose
+ * final status poll was lost releases its reserved budget before a retry refusal.
+ * Returns true if the held build ended or lapsed.
+ */
+export async function reconcileActiveRevylBuild(
+  env: CloudEnv,
+  userId: string,
+  now: number,
+  onEnded: (end: RevylBuildEnd, job: string) => Promise<void>,
+): Promise<boolean> {
+  const held = await env.DB.prepare(
+    "select id, job, started_at from cloud_phone_builds where user_id = ? and provider = 'revyl' and ended_at is null limit 1",
+  ).bind(userId).first<{ id: string; job: string | null; started_at: number }>();
+  if (!held) return false;
+  const lapseRow = async (cutoff: number): Promise<boolean> => {
+    const res = await env.DB.prepare(`update cloud_phone_builds set ended_at = ?, status = 'lapsed',
+        seconds = min(?, max(0, ? - started_at) / 1000)
+      where id = ? and ended_at is null and started_at <= ?`)
+      .bind(now, REVYL_BUILD_MAX_SECONDS, now, held.id, cutoff).run();
+    return (res.meta?.changes ?? 0) === 1;
+  };
+  if (!held.job || held.job === "unknown") {
+    return await lapseRow(now - BUILD_UNKNOWN_HOLD_MS);
+  }
+  if (!UUID.test(held.job)) return false;
+  const workspace = await env.DB.prepare("select user_id, external_id, app_id from cloud_phone_revyl where user_id = ?")
+    .bind(userId).first<WorkspaceRow>();
+  if (!workspace) return false;
+  const status = await workspaceJson(env, workspace, "GET", `/apps/remote/${encodeURIComponent(held.job)}/status`);
+  if (buildEnded(status)) {
+    const ended = await endBuild(env, workspace, held.job, status, now);
+    if (ended) await onEnded(ended, held.job);
+    return Boolean(ended);
+  }
+  if (status.status === 200) return false;
+  const lapsed = await lapseRow(now - BUILD_JOB_HOLD_MS);
+  if (lapsed) await dropEndedReleaseSecrets(env, workspace);
+  return lapsed;
+}
+
+export async function claimBuild(
+  env: CloudEnv,
+  workspace: WorkspaceRow,
+  phoneId: string | null,
+  now: number,
+  onEnded: (end: RevylBuildEnd, job: string) => Promise<void>,
+  reservedSeconds = 0,
+): Promise<string | null> {
   const userId = workspace.user_id;
   const lapse = (where: string, ...binds: unknown[]) => env.DB.prepare(`update cloud_phone_builds set ended_at = ?, status = 'lapsed',
       seconds = min(?, max(0, ? - started_at) / 1000)
     where user_id = ? and ended_at is null and ${where}`).bind(now, REVYL_BUILD_MAX_SECONDS, now, userId, ...binds).run();
   await lapse("job = 'unknown' and started_at <= ?", now - BUILD_UNKNOWN_HOLD_MS);
   await dropEndedReleaseSecrets(env, workspace);
+  const initialSeconds = Math.max(0, Math.min(REVYL_BUILD_MAX_SECONDS, Math.floor(reservedSeconds)));
   const claim = async (): Promise<string | null> => {
     const id = crypto.randomUUID();
-    const made = await env.DB.prepare(`insert into cloud_phone_builds (id, user_id, provider, job, started_at, phone_id)
-      select ?, ?, 'revyl', 'unknown', ?, ? where not exists (select 1 from cloud_phone_builds where user_id = ? and ended_at is null)`)
-      .bind(id, userId, now, phoneId, userId).run();
+    const made = await env.DB.prepare(`insert into cloud_phone_builds (id, user_id, provider, job, started_at, seconds, phone_id)
+      select ?, ?, 'revyl', 'unknown', ?, ?, ? where not exists (select 1 from cloud_phone_builds where user_id = ? and ended_at is null)`)
+      .bind(id, userId, now, initialSeconds, phoneId, userId).run();
     return (made.meta?.changes ?? 0) === 1 ? id : null;
   };
   const claimed = await claim();
@@ -549,9 +714,20 @@ export async function startOnRunner(
   claim: string,
   recipe: Record<string, unknown>,
   sourceKey: string,
+  options: { clean?: boolean; timeoutSeconds?: number } = {},
 ): Promise<{ answer: RevylAnswer; refused: boolean }> {
+  const timeoutSeconds = typeof options.timeoutSeconds === "number" && Number.isFinite(options.timeoutSeconds)
+    ? Math.max(60, Math.min(REVYL_BUILD_MAX_SECONDS, Math.floor(options.timeoutSeconds)))
+    : REVYL_BUILD_MAX_SECONDS;
   const answer = await workspaceJson(env, workspace, "POST", "/apps/remote", {
-    body: { build_definition_hash: await sha256Hex(JSON.stringify(recipe)), git_branch_name: "ade", recipe, source: { key: sourceKey, type: "archive" }, timeout_seconds: REVYL_BUILD_MAX_SECONDS },
+    body: {
+      build_definition_hash: await sha256Hex(JSON.stringify(recipe)),
+      git_branch_name: "ade",
+      recipe,
+      source: { key: sourceKey, type: "archive" },
+      timeout_seconds: timeoutSeconds,
+      ...(options.clean ? { clean_build: true } : {}),
+    },
     timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
   });
   const buildJob = typeof answer.body?.build_job_id === "string" ? answer.body.build_job_id : null;
@@ -594,10 +770,11 @@ export async function routeRevylBuild(
   userId: string,
   body: Record<string, unknown>,
   now: number,
-  { phoneId, mayBuild, mayRelease, onEnded }: {
+  { phoneId, mayBuild, mayRelease, mayUnsignedIpa, onEnded }: {
     phoneId: string | null;
     mayBuild: () => Promise<Response | null>;
     mayRelease: () => Promise<Response | null>;
+    mayUnsignedIpa?: () => Promise<Response | null>;
     onEnded: (end: RevylBuildEnd, job: string) => Promise<void>;
   },
 ): Promise<Response> {
@@ -616,7 +793,11 @@ export async function routeRevylBuild(
     return json(answer.body ?? {}, answer.status);
   }
   if (action !== "build.upload_url" && action !== "build.start" && !APP_ACTIONS.has(action)) return fail("bad_request", `${action || "That"} isn't a cloud iPhone action.`, 400);
-  const refused = action === "build.upload_url" && args.release === true ? await mayRelease() : await mayBuild();
+  const refused = action === "build.upload_url" && args.release === true
+    ? await mayRelease()
+    : action === "build.upload_url" && args.unsigned_ipa === true && mayUnsignedIpa
+      ? await mayUnsignedIpa()
+      : await mayBuild();
   if (refused) return refused;
   const place = await revylBuildWorkspace(env, userId, now);
   if (place instanceof Response) return place;
@@ -639,7 +820,7 @@ export async function routeRevylBuild(
   });
   const claim = await claimBuild(env, workspace, phoneId, now, onEnded);
   if (!claim) return buildRunning();
-  const started = await startOnRunner(env, workspace, claim, recipe, build.sourceKey);
+  const started = await startOnRunner(env, workspace, claim, recipe, build.sourceKey, { clean: build.clean });
   if (started.refused) await unclaimBuild(env, claim);
   const { answer } = started;
   logCloud("cloud.phone_revyl_build", { userId, status: answer.status, withPhone: phoneId != null, image: build.image, expo: build.expo });

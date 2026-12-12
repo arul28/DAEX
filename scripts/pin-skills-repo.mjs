@@ -72,37 +72,69 @@ async function latestBranchCommit(repo, branch) {
   return sha;
 }
 
+const REGULAR_FILE_MODES = new Set(["100644", "100755"]);
+const SYMLINK_MODE = "120000";
+
+function isWithinTree(candidatePath, rootPath) {
+  return candidatePath === rootPath || candidatePath.startsWith(`${rootPath}/`);
+}
+
 /**
  * Verifies a commit's tree via GitHub Git Trees API:
- * - `licensePath` exists as a blob
- * - every allowlisted skill has `<skillsPath>/<skill>/SKILL.md`
+ * - `licensePath` exists as an ordinary regular-file blob (`100644` / `100755`, never symlink `120000`)
+ * - every allowlisted skill has `<skillsPath>/<skill>/SKILL.md` as an ordinary regular file
+ * - no symlink (`mode === "120000"`) exists at `licensePath`, along its parent prefixes, or anywhere inside an allowlisted skill tree
  * - returns sorted list of newly discovered upstream skills not in the allowlist
  */
 export function verifySkillsRepoTree(entry, treeEntries) {
-  const blobs = new Set();
+  const regularFiles = new Set();
+  const symlinks = [];
   for (const item of treeEntries) {
-    if (item && item.type === "blob" && typeof item.path === "string") {
-      blobs.add(item.path);
+    if (!item || typeof item.path !== "string") continue;
+    const mode = typeof item.mode === "string" ? item.mode : "";
+    if (mode === SYMLINK_MODE) {
+      symlinks.push(item.path);
+      continue;
+    }
+    if (item.type === "blob" && REGULAR_FILE_MODES.has(mode)) {
+      regularFiles.add(item.path);
     }
   }
   const licensePath = entry.licensePath.replace(/^\/+/, "");
-  if (!blobs.has(licensePath)) {
-    throw new Error(`Missing required license file "${licensePath}" at pinned commit.`);
+  const skillsRoot = entry.skillsPath.replace(/^\/+|\/+$/g, "");
+  const skillsPrefix = `${skillsRoot}/`;
+  const allowlisted = new Set(entry.skills);
+
+  // Reject any symlink on the license path, along the skillsPath prefix, or anywhere inside an allowlisted skill tree.
+  const disallowedSymlinks = symlinks.filter((linkPath) => {
+    if (linkPath === licensePath || licensePath.startsWith(`${linkPath}/`)) return true;
+    if (linkPath === skillsRoot || skillsRoot.startsWith(`${linkPath}/`)) return true;
+    for (const skill of allowlisted) {
+      if (isWithinTree(linkPath, `${skillsPrefix}${skill}`)) return true;
+    }
+    return false;
+  });
+  if (disallowedSymlinks.length > 0) {
+    throw new Error(
+      `Disallowed symlink(s) found in required skills/license paths at pinned commit: ${disallowedSymlinks.sort().join(", ")}.`,
+    );
   }
-  const skillsPrefix = `${entry.skillsPath.replace(/^\/+|\/+$/g, "")}/`;
+
+  if (!regularFiles.has(licensePath)) {
+    throw new Error(`Missing required regular license file "${licensePath}" at pinned commit.`);
+  }
   const missing = [];
   for (const skill of entry.skills) {
     const skillDoc = `${skillsPrefix}${skill}/SKILL.md`;
-    if (!blobs.has(skillDoc)) missing.push(skill);
+    if (!regularFiles.has(skillDoc)) missing.push(skill);
   }
   if (missing.length > 0) {
     throw new Error(
-      `Allowlisted skill(s) missing SKILL.md under "${entry.skillsPath}": ${missing.join(", ")}.`,
+      `Allowlisted skill(s) missing regular SKILL.md under "${entry.skillsPath}": ${missing.join(", ")}.`,
     );
   }
-  const allowlisted = new Set(entry.skills);
   const discovered = new Set();
-  for (const blobPath of blobs) {
+  for (const blobPath of regularFiles) {
     if (!blobPath.startsWith(skillsPrefix) || !blobPath.endsWith("/SKILL.md")) continue;
     const rest = blobPath.slice(skillsPrefix.length, -"/SKILL.md".length);
     if (!rest || rest.includes("/")) continue;

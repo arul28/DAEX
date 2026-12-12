@@ -388,9 +388,15 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     write: ["connect", "requestConnect", "update", "disconnect", "setChatPolicy", "resolveApproval", "mcpCall"],
   },
   // The account's App Store Connect key: the status never carries it.
+  // Apple ID onboarding runs strictly in the local desktop brain (live-only).
   app_store_connect: {
-    read: ["getStatus"],
-    write: ["connect", "verify", "disconnect", "setWhere"],
+    read: ["getStatus", "appleIdStatus"],
+    write: [
+      "connect", "verify", "disconnect", "setWhere",
+      "setDefaultTeam", "removeTeam", "setProjectTeam",
+      "appleIdStart", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+    ],
+    live: ["appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel"],
   },
   integration_connect: {
     read: ["status"],
@@ -655,7 +661,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   cloud_phone: {
     live: "all",
     read: ["getStatus", "tunnelStatus", "expoStatus"],
-    write: ["stop", "tunnelStop", "expoStop", ...CLOUD_PHONE_SPEND_ACTIONS, ...CLOUD_PHONE_BUILD_ACTIONS, ...CLOUD_PHONE_USER_ONLY_ACTIONS],
+    write: ["stop", "extend", "tunnelStop", "expoStop", ...CLOUD_PHONE_SPEND_ACTIONS, ...CLOUD_PHONE_BUILD_ACTIONS, ...CLOUD_PHONE_USER_ONLY_ACTIONS],
   },
   ios_simulator: {
     live: "all",
@@ -665,6 +671,8 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "getDeviceSettings", "getEventLog", "recordList", "recordingsTotalBytes",
       "getPreviewCapability", "listPreviewTargets", "resolvePreviewMatch", "getDeviceSession",
       "runtimeList", "getPosture", "getDuoModel", "deviceLeaseStatus", "getAutoRecord", "derivedDataList", "expoPreviewStatus",
+      "plan", "getPlanPreferences",
+      "listPhysicalDevices", "expoCheckPhysicalCompat", "shareCrashes",
     ],
     write: [
       "claim", "attachToChatSession", "deviceLease", "deviceLeaseRelease", "deviceCreate", "deviceAttach", "deviceStart",
@@ -679,7 +687,9 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "renderCurrentPreview", "renderPreview", "openPreviewWorkspace", "shutdown", "openDevice",
       "closeDevice", "deviceDeleteInstalled", "runtimeInstall", "runtimeInstallCancel",
       "runtimeDelete", "runtimePrune", "xcodeRunFirstLaunch", "installApp", "setAutoRecord", "windowLayout",
-      "derivedDataDelete", "expoPreview", "expoPreviewStop", "expoSkillsSync", "scaffoldStarter",
+      "derivedDataDelete", "expoPreview", "expoPreviewStop", "expoSkillsSync", "scaffoldStarter", "release",
+      "setPlanPreference", "clearPlanPreference", "setSpendConsent", "clearSpendConsent",
+      "runOnPhysicalDevice", "expoTunnelStart", "expoTunnelStop", "shareApp", "shareCrashesDownload",
     ],
   },
   mac_desktop: {
@@ -867,6 +877,14 @@ export const ADE_ACTION_THIS_DESKTOP_ONLY: Readonly<Record<string, Readonly<Reco
   },
   provider_logins: {
     allowKeychain: `Run this on that computer. ${BRAND.NAME} reads a computer's OS keyring only on the computer you are using.`,
+  },
+  app_store_connect: {
+    appleIdStart: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
+    appleIdStatus: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
+    appleIdSubmitCode: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
+    appleIdSelectTeam: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
+    appleIdConfirmCreate: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
+    appleIdCancel: `Apple ID sign-in runs only in ${BRAND.NAME} on the computer you are using.`,
   },
 };
 

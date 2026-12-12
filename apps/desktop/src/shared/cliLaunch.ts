@@ -2154,17 +2154,33 @@ export function piToolFlags(permissionMode: AgentChatPermissionMode | null | und
 }
 
 /**
+ * Normalize an ADE reasoning effort for a provider CLI whose effort ladder is
+ * narrower than ADE's. Returns null when the input is empty or outside
+ * `allowed` (after applying provider-specific fallback mappings).
+ */
+function resolveProviderReasoningEffort(
+  reasoningEffort: string | null | undefined,
+  allowed: readonly string[],
+  fallbacks: Readonly<Record<string, string>>,
+): string | null {
+  const effort = normalizeCliFlagValue(reasoningEffort)?.toLowerCase();
+  if (!effort) return null;
+  const mapped = fallbacks[effort] ?? effort;
+  return allowed.includes(mapped) ? mapped : null;
+}
+
+/**
  * The Pi thinking level for an ADE reasoning effort, or null for one Pi has no
  * level for (Pi then keeps its own default). The Ultra tiers read as xhigh,
  * as they do for every runtime without them. The chat worker rejects any
  * other value, so the SDK path uses this too.
  */
 export function piThinkingLevel(reasoningEffort: string | null | undefined): string | null {
-  const normalized = normalizeCliFlagValue(reasoningEffort);
-  if (!normalized) return null;
-  const lower = normalized.toLowerCase();
-  const thinking = lower === "ultra" || lower === "ultracode" ? "xhigh" : lower;
-  return (PI_THINKING_LEVELS as readonly string[]).includes(thinking) ? thinking : null;
+  return resolveProviderReasoningEffort(reasoningEffort, PI_THINKING_LEVELS, {
+    ultra: "xhigh",
+    ultracode: "xhigh",
+    persistent: "xhigh",
+  });
 }
 
 export function piThinkingFlags(reasoningEffort: string | null | undefined): string[] {
@@ -2189,10 +2205,10 @@ export function resolveMuseCliModelForLaunch(model: string | null | undefined): 
 
 /** ADE's effort as a Muse effort, or null when Muse has no such tier (Muse keeps its default). */
 export function resolveMuseReasoningEffort(reasoningEffort: string | null | undefined): string | null {
-  const effort = normalizeCliFlagValue(reasoningEffort)?.toLowerCase();
-  if (!effort) return null;
-  const mapped = effort === "ultracode" ? "ultra" : effort;
-  return (MUSE_REASONING_EFFORTS as readonly string[]).includes(mapped) ? mapped : null;
+  return resolveProviderReasoningEffort(reasoningEffort, MUSE_REASONING_EFFORTS, {
+    ultracode: "ultra",
+    persistent: "ultra",
+  });
 }
 
 export function isMusePermissionMode(value: unknown): value is AgentChatMusePermissionMode {
@@ -2353,9 +2369,9 @@ export function claudeFastModeSettingsFlags(fastMode: boolean | null | undefined
 }
 
 export function claudeRuntimeEffortFlags(reasoningEffort: string | null | undefined): string[] {
-  const effort = normalizeCliFlagValue(reasoningEffort);
+  const effort = normalizeCliFlagValue(reasoningEffort)?.toLowerCase();
   if (!effort) return [];
-  if (effort === "ultracode") return ["--effort", "xhigh"];
+  if (effort === "ultracode" || effort === "persistent") return ["--effort", "xhigh"];
   return ["--effort", effort];
 }
 
@@ -2558,10 +2574,12 @@ export function antigravityEffortFlags(
   model?: string | null,
   passthrough = false,
 ): string[] {
-  const effort = normalizeCliFlagValue(reasoningEffort)?.toLowerCase();
-  if (!effort) return [];
-  const mapped = effort === "ultracode" || effort === "ultra" ? "max" : effort;
-  if (!(ANTIGRAVITY_REASONING_EFFORTS as readonly string[]).includes(mapped)) return [];
+  const mapped = resolveProviderReasoningEffort(reasoningEffort, ANTIGRAVITY_REASONING_EFFORTS, {
+    ultra: "max",
+    ultracode: "max",
+    persistent: "max",
+  });
+  if (!mapped) return [];
   const bare = passthrough ? normalizeCliFlagValue(model) : resolveAntigravityCliModelForLaunch(model);
   const row = bare ? resolveAcpModelDescriptor("antigravity", bare) : undefined;
   if (row && !(row.reasoningTiers ?? []).includes(mapped)) return [];
@@ -2576,12 +2594,14 @@ const GROK_REASONING_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
  * values.
  */
 export function resolveGrokReasoningEffort(reasoningEffort: string | null | undefined): string | null {
-  const effort = normalizeCliFlagValue(reasoningEffort)?.toLowerCase();
-  if (!effort) return null;
-  // ADE's ladder runs past Grok's: "max" and "ultracode" have no Grok tier, so
-  // they land on its highest rather than being passed through and rejected.
-  const mapped = effort === "max" || effort === "ultracode" ? "xhigh" : effort;
-  return (GROK_REASONING_EFFORTS as readonly string[]).includes(mapped) ? mapped : null;
+  // ADE's ladder runs past Grok's: tiers above xhigh land on its highest
+  // rather than being passed through and rejected.
+  return resolveProviderReasoningEffort(reasoningEffort, GROK_REASONING_EFFORTS, {
+    max: "xhigh",
+    ultra: "xhigh",
+    ultracode: "xhigh",
+    persistent: "xhigh",
+  });
 }
 
 export function grokReasoningEffortFlags(reasoningEffort: string | null | undefined): string[] {
@@ -2642,12 +2662,14 @@ export function grokConfigOverlay(
 const COPILOT_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 export function copilotReasoningEffortFlags(reasoningEffort: string | null | undefined): string[] {
-  const effort = normalizeCliFlagValue(reasoningEffort)?.toLowerCase();
-  if (!effort) return [];
-  // Claude's `ultracode` is xhigh effort plus its own setting; Copilot has only the effort.
-  const mapped = effort === "ultracode" ? "xhigh" : effort;
-  if (!(COPILOT_REASONING_EFFORTS as readonly string[]).includes(mapped)) return [];
-  return ["--reasoning-effort", mapped];
+  // Claude's `ultracode` is xhigh effort plus its own setting; Codex's `ultra`
+  // and `persistent` clamp to Copilot's highest (`max`).
+  const mapped = resolveProviderReasoningEffort(reasoningEffort, COPILOT_REASONING_EFFORTS, {
+    ultracode: "xhigh",
+    ultra: "max",
+    persistent: "max",
+  });
+  return mapped ? ["--reasoning-effort", mapped] : [];
 }
 
 /**

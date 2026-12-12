@@ -63,11 +63,33 @@ struct SettingsAppStoreConnectPreviewHost: View {
               connected: true,
               keyId: "9A8B7C6D5E",
               issuerId: "69a6de7f-1234-47e3-e053-5b8c7c11a4d1",
-              keyName: "AuthKey_9A8B7C6D5E",
+              keyName: "DAEX",
+              teamName: "Acme Studio LLC",
               verifiedAt: "2026-12-11T06:30:00.000Z",
               storage: "account",
               offHere: false,
-              where: nil
+              where: nil,
+              teams: [
+                .init(
+                  id: "69a6de7f-1234-47e3-e053-5b8c7c11a4d1",
+                  teamName: "Acme Studio LLC",
+                  keyId: "9A8B7C6D5E",
+                  issuerId: "69a6de7f-1234-47e3-e053-5b8c7c11a4d1",
+                  keyName: "DAEX",
+                  verifiedAt: "2026-12-11T06:30:00.000Z",
+                  isDefault: true
+                ),
+                .init(
+                  id: "44b2ae10-9876-41a2-b109-123456789abc",
+                  teamName: "Personal Team",
+                  keyId: "2F4G6H8J0K",
+                  issuerId: "44b2ae10-9876-41a2-b109-123456789abc",
+                  keyName: "DAEX",
+                  verifiedAt: "2026-12-11T05:45:00.000Z",
+                  isDefault: false
+                ),
+              ],
+              appsCount: 4
             )
             : SettingsAppStoreConnectStatus(connected: false, offHere: false)
         )

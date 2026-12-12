@@ -67,6 +67,8 @@ type ExpoPreviewDeps = {
   run: RunCommand;
   /** Where a compiled Expo build keeps its DerivedData. */
   derivedDataPath: (buildRoot: string) => string;
+  /** Notified whenever a Metro process started by this service exits so ephemeral tunnels close. */
+  onMetroExit?: (info: { laneId: string; port: number; pid: number }) => void;
 };
 
 type ExpoPreviewErrorCode =
@@ -488,7 +490,14 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     }
     // Again after the start: a stop that ran while it queued removed the entry.
     metroLanes.set(key, { laneId, projectDir: appDir });
-    if (!server.reused) metroUses.set(key, 0);
+    if (!server.reused) {
+      metroUses.set(key, 0);
+      const metroPort = server.port;
+      const metroPid = server.pid;
+      void server.exited.then(() => {
+        if (laneId) deps.onMetroExit?.({ laneId, port: metroPort, pid: metroPid });
+      });
+    }
     mark("metro");
     try {
       // Disposed while Metro started: nothing will stop it later.
@@ -646,8 +655,95 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     return syncExpoProjectSkills(root, { logger: deps.logger });
   }
 
+  /**
+   * Starts or reuses a lane's headless Metro dev server without booting an iOS
+   * Simulator. Cross-platform (Windows, Linux, macOS) so physical iPhone Expo Go
+   * preview tunnels work identically from every OS.
+   */
+  async function startMetroOnly(args: {
+    laneId?: string | null;
+    projectRoot?: string | null;
+    path?: string | null;
+    port?: number | null;
+    shouldCancel?: () => boolean;
+  } = {}): Promise<{
+    laneId: string | null;
+    projectDir: string;
+    port: number;
+    pid: number;
+    url: string;
+    reused: boolean;
+    sdkMajor: number | null;
+    supportsExpoGo: boolean;
+  }> {
+    const laneId = args.laneId?.trim() || null;
+    const root = await deps.resolveRoot({ projectRoot: args.projectRoot, laneId });
+    const appDir = await resolveExpoAppDir(root, args.path);
+    const detection = await detectExpoProject(appDir);
+    const cliScript = resolveExpoCliScript(appDir);
+    if (!cliScript) throw depsMissing(appDir);
+
+    const key = metroKey(laneId, appDir);
+    assertNotDisposed();
+    if (args.shouldCancel?.()) throw new Error("Expo preview tunnel start was cancelled.");
+    metroLanes.set(key, { laneId, projectDir: appDir });
+    changeActive(key, 1);
+    let server: Awaited<ReturnType<typeof metro.start>>;
+    try {
+      server = await metro.start({
+        projectDir: appDir,
+        key,
+        ...(args.port ? { port: args.port } : {}),
+        env: LOOPBACK_HOST_ENV,
+        onLog: (line, stream) => {
+          if (stream === "stderr") deps.logger.debug("expo.metro_log", { key, line });
+        },
+      });
+    } catch (error) {
+      changeActive(key, -1);
+      if (!metro.get(key)) metroLanes.delete(key);
+      if (error instanceof ExpoMetroError) markExpected(error, METRO_ERROR_KINDS[error.code]);
+      throw error;
+    }
+    metroLanes.set(key, { laneId, projectDir: appDir });
+    if (!server.reused) {
+      metroUses.set(key, 0);
+      const metroPort = server.port;
+      const metroPid = server.pid;
+      void server.exited.then(() => {
+        if (laneId) deps.onMetroExit?.({ laneId, port: metroPort, pid: metroPid });
+      });
+    }
+    try {
+      assertNotDisposed();
+      if (args.shouldCancel?.()) throw new Error("Expo preview tunnel start was cancelled.");
+      metroUses.set(key, (metroUses.get(key) ?? 0) + 1);
+      return {
+        laneId,
+        projectDir: appDir,
+        port: server.port,
+        pid: server.pid,
+        url: server.localUrl,
+        reused: server.reused,
+        sdkMajor: detection.sdkMajor,
+        supportsExpoGo: server.open.supportsExpoGo,
+      };
+    } catch (error) {
+      const needed = (metroActive.get(key) ?? 0) > 1 || (metroUses.get(key) ?? 0) > 0;
+      if (disposed || !needed) {
+        await stopKeys([key]).catch((stopError: unknown) => {
+          deps.logger.warn("expo.metro_stop_failed", { key, error: errorMessage(stopError) });
+        });
+      }
+      throw error;
+    } finally {
+      changeActive(key, -1);
+    }
+  }
+
   return {
     preview,
+    startMetroOnly,
     skills,
     status: (args: AppleExpoPreviewStatusArgs = {}) => ({ servers: serversFor(keysFor(args.laneId)) }),
     stop,

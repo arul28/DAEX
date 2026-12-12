@@ -301,6 +301,7 @@ import { AnsweredQuestionReceipt, OpenQuestionReceipt } from "./QuestionReceipts
 import { ProjectSecretRequestReceipt } from "./ProjectSecretCard";
 import { IntegrationConnectReceipt } from "./IntegrationConnectCard";
 import { CloudLaneApprovalReceipt } from "./CloudLaneApprovalCard";
+import { ApplePlanReceipt } from "./ApplePlanCard";
 import { ComposioConnectReceipt, ConnectionApprovalReceipt } from "./ConnectionApprovalCard";
 import { McpServerRequestReceipt } from "./LazyMcpServerCard";
 import { MachineRemovalReceipt } from "./MachineRemovalCard";
@@ -4950,6 +4951,16 @@ function renderEvent(
     if (nativeCard?.kind === "cloud-lane-approval") {
       return (
         <CloudLaneApprovalReceipt
+          card={nativeCard.card}
+          resolution={isResolved ? (resolvedState ?? "cancelled") : null}
+          answers={options?.resolvedInputAnswers?.get(event.itemId)}
+        />
+      );
+    }
+
+    if (nativeCard?.kind === "apple-plan") {
+      return (
+        <ApplePlanReceipt
           card={nativeCard.card}
           resolution={isResolved ? (resolvedState ?? "cancelled") : null}
           answers={options?.resolvedInputAnswers?.get(event.itemId)}

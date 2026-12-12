@@ -4,7 +4,20 @@
 
 export type ModelProvider = "claude" | "codex" | "cursor" | "droid" | "opencode" | "muse" | (string & {});
 
-export type ThinkingLevel = "none" | "minimal" | "low" | "medium" | "high" | "max" | "xhigh" | "ultra" | "ultracode";
+export const THINKING_LEVELS = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "ultracode",
+  "persistent",
+] as const;
+
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
 export type ModelConfig = {
   /** Optional provider hint; routing is resolved from modelId via model registry. */

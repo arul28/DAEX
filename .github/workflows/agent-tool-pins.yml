@@ -70,6 +70,7 @@ jobs:
           - { item: node, kind: tool }
           - { item: asc, kind: tool }
           - { item: expo-skills, kind: skills-repo }
+          - { item: asc-skills, kind: skills-repo }
           - { item: claude-agent-sdk, kind: sdk, package: "@anthropic-ai/claude-agent-sdk" }
           - { item: codex, kind: sdk, package: "@openai/codex" }
           - { item: opencode-cli, kind: sdk, package: "@opencode/cli" }

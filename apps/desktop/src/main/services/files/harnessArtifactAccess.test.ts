@@ -84,6 +84,21 @@ describe("harnessArtifactAccess security boundary", () => {
     expect(await resolveAllowedHarnessArtifactPath("\\\\?\\UNC\\evil-host\\share\\p.md", { homeDir: fakeHome, platform: "win32" })).toBeNull();
 
     await expect(readAllowedHarnessArtifact(symlinkInPlans, { homeDir: fakeHome })).rejects.toThrow(/outside allowed/);
+
+    // H14: Reject root redirection when `~/.claude/plans` itself is a symlink (even to another folder inside home).
+    const redirectedHome = await fsp.mkdtemp(path.join(os.tmpdir(), "ade-harness-redir-"));
+    try {
+      const docsDir = path.join(redirectedHome, "Documents");
+      await fsp.mkdir(docsDir, { recursive: true });
+      await fsp.writeFile(path.join(docsDir, "private.md"), "PRIVATE DOCS", "utf8");
+      await fsp.mkdir(path.join(redirectedHome, ".claude"), { recursive: true });
+      await fsp.symlink(docsDir, path.join(redirectedHome, ".claude", "plans"));
+      const redirectedPath = path.join(redirectedHome, ".claude", "plans", "private.md");
+      expect(await resolveAllowedHarnessArtifactPath(redirectedPath, { homeDir: redirectedHome })).toBeNull();
+      await expect(readAllowedHarnessArtifact(redirectedPath, { homeDir: redirectedHome })).rejects.toThrow(/outside allowed/);
+    } finally {
+      await fsp.rm(redirectedHome, { recursive: true, force: true });
+    }
   });
 
   it("caps read size and marks truncated files", async () => {

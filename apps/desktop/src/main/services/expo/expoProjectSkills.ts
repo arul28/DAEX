@@ -28,7 +28,7 @@ const EXPO_SKILLS_REPOSITORY = EXPO_SKILLS_PIN.repository;
 /** Bump in `skills/pinnedSkillRepos.json` to take newer skills; every project updates on its next sync. */
 export const EXPO_SKILLS_COMMIT = EXPO_SKILLS_PIN.commit;
 /** The "Framework (open source)" group of the repository's `skills.sh.json`. */
-const EXPO_FRAMEWORK_SKILLS: readonly string[] = EXPO_SKILLS_PIN.skills;
+export const EXPO_FRAMEWORK_SKILLS: readonly string[] = EXPO_SKILLS_PIN.skills;
 const EXPO_SKILLS_PATH_SEGMENTS = EXPO_SKILLS_PIN.skillsPath.split("/").filter(Boolean);
 const EXPO_SKILLS_LICENSE_SEGMENTS = EXPO_SKILLS_PIN.licensePath.split("/").filter(Boolean);
 
@@ -76,10 +76,214 @@ async function git(args: string[], cwd: string): Promise<void> {
  * blob-filtered fetch). Staged and renamed into place whole, so a second
  * process racing this one keeps whichever copy landed first.
  */
+const REGULAR_FILE_MODES = new Set(["100644", "100755"]);
+const SYMLINK_MODE = "120000";
+
+async function assertNoSymlinksInGitTree(repo: string): Promise<void> {
+  const listed = await runGit(["ls-tree", "-r", "-z", "FETCH_HEAD"], {
+    cwd: repo,
+    timeoutMs: GIT_FETCH_TIMEOUT_MS,
+    maxOutputBytes: 8 * 1024 * 1024,
+  });
+  if (listed.exitCode !== 0) {
+    throw new Error(`git ls-tree failed: ${listed.stderr.trim() || `exit ${listed.exitCode}`}`);
+  }
+  if (listed.stdoutTruncated) {
+    throw new Error("Refusing pinned skills commit: git ls-tree output was truncated.");
+  }
+  const licenseRel = EXPO_SKILLS_PIN.licensePath.replace(/^\/+/, "");
+  const skillsPrefix = `${EXPO_SKILLS_PIN.skillsPath.replace(/^\/+|\/+$/g, "")}/`;
+  const allowlisted = new Set(EXPO_FRAMEWORK_SKILLS);
+  const foundSkillDocs = new Set<string>();
+  let hasRegularLicense = false;
+  for (const entry of listed.stdout.split("\0")) {
+    if (!entry) continue;
+    const match = /^(\d{6}) (\S+) [0-9a-f]+\t(.*)$/s.exec(entry);
+    if (!match) continue;
+    const [, mode = "", type = "", relPath = ""] = match;
+    if (relPath === licenseRel) {
+      if (mode === SYMLINK_MODE || type !== "blob" || !REGULAR_FILE_MODES.has(mode)) {
+        throw new Error(`Refusing pinned skills commit: license "${licenseRel}" is not a regular file (mode ${mode}).`);
+      }
+      hasRegularLicense = true;
+      continue;
+    }
+    if (!relPath.startsWith(skillsPrefix)) continue;
+    const rest = relPath.slice(skillsPrefix.length);
+    const skillName = rest.split("/")[0] ?? "";
+    if (!allowlisted.has(skillName)) continue;
+    if (mode === SYMLINK_MODE || (type === "blob" && !REGULAR_FILE_MODES.has(mode))) {
+      throw new Error(`Refusing pinned skills commit: disallowed entry "${relPath}" (mode ${mode}) inside allowlisted skill "${skillName}".`);
+    }
+    if (rest === `${skillName}/SKILL.md`) {
+      foundSkillDocs.add(skillName);
+    }
+  }
+  if (!hasRegularLicense) {
+    throw new Error(`Refusing pinned skills commit: missing regular license file "${licenseRel}".`);
+  }
+  for (const requiredSkill of EXPO_FRAMEWORK_SKILLS) {
+    if (!foundSkillDocs.has(requiredSkill)) {
+      throw new Error(`Refusing pinned skills commit: missing regular SKILL.md for allowlisted skill "${requiredSkill}".`);
+    }
+  }
+}
+
+async function readRegularFileNoFollow(filePath: string): Promise<{ bytes: Buffer; mode: number }> {
+  const st = await fs.promises.lstat(filePath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`Refusing non-regular file "${filePath}".`);
+  }
+  const flags = fs.constants.O_RDONLY | (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0);
+  const handle = await fs.promises.open(filePath, flags);
+  try {
+    const fdStat = await handle.stat();
+    const devMismatch = fdStat.dev !== 0 && st.dev !== 0 && fdStat.dev !== st.dev;
+    if (!fdStat.isFile() || fdStat.ino !== st.ino || devMismatch) {
+      throw new Error(`Refusing non-regular or modified file "${filePath}".`);
+    }
+    const mode = process.platform !== "win32" && (fdStat.mode & 0o111) ? 0o755 : 0o644;
+    return { bytes: await handle.readFile(), mode };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+async function assertDirAncestryNoSymlinks(boundaryDir: string, targetDir: string): Promise<void> {
+  const absBoundary = path.resolve(boundaryDir);
+  const absTarget = path.resolve(targetDir);
+  if (!isPathInside(absTarget, absBoundary)) {
+    throw new Error(`Refusing destination outside boundary: "${absTarget}".`);
+  }
+  const boundaryStat = await fs.promises.lstat(absBoundary).catch(() => null);
+  if (boundaryStat && (boundaryStat.isSymbolicLink() || !boundaryStat.isDirectory())) {
+    throw new Error(`Refusing symlinked directory boundary "${absBoundary}".`);
+  }
+  const rel = path.relative(absBoundary, absTarget);
+  let cur = absBoundary;
+  for (const segment of rel.split(path.sep).filter(Boolean)) {
+    cur = path.join(cur, segment);
+    const st = await fs.promises.lstat(cur).catch(() => null);
+    if (st) {
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`Refusing symlink or non-directory ancestor "${cur}".`);
+      }
+    } else {
+      await fs.promises.mkdir(cur);
+    }
+  }
+}
+
+async function writeNewFileNoFollow(destPath: string, bytes: Buffer, mode = 0o644): Promise<void> {
+  const existing = await fs.promises.lstat(destPath).catch(() => null);
+  if (existing) {
+    if (existing.isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlink destination "${destPath}".`);
+    }
+    await fs.promises.rm(destPath, { force: true });
+  }
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL
+    | (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0);
+  const handle = await fs.promises.open(destPath, flags, mode);
+  try {
+    await handle.writeFile(bytes);
+    if (process.platform !== "win32" && mode === 0o755) {
+      await handle.chmod(0o755);
+    }
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/** Recursively copies a skill directory rejecting any symlink, junction, or non-regular entry while preserving executable modes. */
+export async function copySkillTreeNoSymlinks(srcDir: string, destDir: string, destBoundary?: string): Promise<void> {
+  const srcStat = await fs.promises.lstat(srcDir);
+  if (srcStat.isSymbolicLink() || !srcStat.isDirectory()) {
+    throw new Error(`Refusing non-directory skill source "${srcDir}".`);
+  }
+  const boundary = destBoundary ?? path.dirname(path.resolve(destDir));
+  await assertDirAncestryNoSymlinks(boundary, destDir);
+  const entries = await fs.promises.readdir(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const srcPath = path.join(srcDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    const st = await fs.promises.lstat(srcPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symlink "${srcPath}" in skill directory.`);
+    }
+    if (st.isDirectory()) {
+      await copySkillTreeNoSymlinks(srcPath, destPath, boundary);
+    } else if (st.isFile()) {
+      const { bytes, mode } = await readRegularFileNoFollow(srcPath);
+      await writeNewFileNoFollow(destPath, bytes, mode);
+    } else {
+      throw new Error(`Refusing unsupported entry "${srcPath}" in skill directory.`);
+    }
+  }
+}
+
+async function validateTreeNoSymlinks(dir: string): Promise<boolean> {
+  const st = await fs.promises.lstat(dir).catch(() => null);
+  if (!st || st.isSymbolicLink() || !st.isDirectory()) return false;
+  const entries = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => null);
+  if (!entries) return false;
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    const child = await fs.promises.lstat(full).catch(() => null);
+    if (!child || child.isSymbolicLink()) return false;
+    if (child.isDirectory()) {
+      if (!(await validateTreeNoSymlinks(full))) return false;
+    } else if (!child.isFile()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function cachedSkillsValid(cacheDir: string, commitDir: string): Promise<boolean> {
+  if (!cachedSkillsComplete(commitDir)) return false;
+  // Verify cache directory ancestry contains no symlinks before trusting cached contents (#35).
+  try {
+    await assertDirAncestryNoSymlinks(path.resolve(cacheDir), path.resolve(commitDir));
+  } catch {
+    return false;
+  }
+  if (!(await validateTreeNoSymlinks(commitDir))) return false;
+  // Require EVERY allowlisted skill to exist with a regular SKILL.md AND regular LICENSE (#35).
+  for (const name of EXPO_FRAMEWORK_SKILLS) {
+    const dir = path.join(commitDir, name);
+    const dirStat = await fs.promises.lstat(dir).catch(() => null);
+    if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false;
+    const doc = await fs.promises.lstat(path.join(dir, "SKILL.md")).catch(() => null);
+    const lic = await fs.promises.lstat(path.join(dir, "LICENSE")).catch(() => null);
+    if (!doc || doc.isSymbolicLink() || !doc.isFile()) return false;
+    if (!lic || lic.isSymbolicLink() || !lic.isFile()) return false;
+  }
+  return true;
+}
+
 async function ensureCachedSkills(cacheDir: string): Promise<string> {
-  const commitDir = path.join(cacheDir, EXPO_SKILLS_COMMIT);
-  if (cachedSkillsComplete(commitDir)) return commitDir;
-  const staging = path.join(cacheDir, ".staging", `${EXPO_SKILLS_COMMIT}-${process.pid}-${randomUUID()}`);
+  const absCacheDir = path.resolve(cacheDir);
+  // Validate cache root itself is not a symlink BEFORE any recursive delete or staging creation (#35).
+  const cacheStat = await fs.promises.lstat(absCacheDir).catch(() => null);
+  if (cacheStat && (cacheStat.isSymbolicLink() || !cacheStat.isDirectory())) {
+    throw new Error(`Refusing symlinked or non-directory Expo skills cache root "${absCacheDir}".`);
+  }
+  const commitDir = path.join(absCacheDir, EXPO_SKILLS_COMMIT);
+  if (await cachedSkillsValid(absCacheDir, commitDir)) return commitDir;
+  // Never rm through a symlinked commitDir entry; unlink the symlink safely instead (#35).
+  const existingCommitStat = await fs.promises.lstat(commitDir).catch(() => null);
+  if (existingCommitStat?.isSymbolicLink()) {
+    await fs.promises.unlink(commitDir).catch(() => undefined);
+  } else if (existingCommitStat) {
+    await fs.promises.rm(commitDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+  const stagingRoot = path.join(absCacheDir, ".staging");
+  const stagingRootStat = await fs.promises.lstat(stagingRoot).catch(() => null);
+  if (stagingRootStat && (stagingRootStat.isSymbolicLink() || !stagingRootStat.isDirectory())) {
+    throw new Error(`Refusing symlinked Expo skills staging directory "${stagingRoot}".`);
+  }
+  const staging = path.join(stagingRoot, `${EXPO_SKILLS_COMMIT}-${process.pid}-${randomUUID()}`);
   const repo = path.join(staging, "repo");
   const out = path.join(staging, "out");
   try {
@@ -87,21 +291,27 @@ async function ensureCachedSkills(cacheDir: string): Promise<string> {
     await git(["init", "--quiet"], repo);
     await git(["sparse-checkout", "set", "--no-cone", `/${EXPO_SKILLS_PIN.skillsPath}/`, `/${EXPO_SKILLS_PIN.licensePath}`], repo);
     await git(["fetch", "--quiet", "--depth", "1", "--filter=blob:none", EXPO_SKILLS_REPOSITORY, EXPO_SKILLS_COMMIT], repo);
-    await git(["-c", "advice.detachedHead=false", "checkout", "--quiet", "FETCH_HEAD"], repo);
+    await assertNoSymlinksInGitTree(repo);
+    await git(["-c", "advice.detachedHead=false", "-c", "core.symlinks=false", "checkout", "--quiet", "FETCH_HEAD"], repo);
+    const { bytes: licenseBytes } = await readRegularFileNoFollow(path.join(repo, ...EXPO_SKILLS_LICENSE_SEGMENTS));
+    await fs.promises.mkdir(out, { recursive: true });
     for (const name of EXPO_FRAMEWORK_SKILLS) {
       const from = path.join(repo, ...EXPO_SKILLS_PATH_SEGMENTS, name);
-      if (!fs.existsSync(path.join(from, "SKILL.md"))) continue;
-      await fs.promises.cp(from, path.join(out, name), { recursive: true });
-      // MIT: the notice travels with each copy.
-      await fs.promises.copyFile(path.join(repo, ...EXPO_SKILLS_LICENSE_SEGMENTS), path.join(out, name, "LICENSE"));
+      const skillDocStat = await fs.promises.lstat(path.join(from, "SKILL.md")).catch(() => null);
+      if (!skillDocStat || skillDocStat.isSymbolicLink() || !skillDocStat.isFile()) {
+        throw new Error(`Refusing pinned skills commit: missing regular SKILL.md for "${name}".`);
+      }
+      const destSkillDir = path.join(out, name);
+      await copySkillTreeNoSymlinks(from, destSkillDir, out);
+      // MIT: the notice travels with each copy (written without following destination symlinks).
+      await writeNewFileNoFollow(path.join(destSkillDir, "LICENSE"), licenseBytes, 0o644);
     }
     await fs.promises.writeFile(path.join(out, COMPLETE_SENTINEL), "");
     try {
       await fs.promises.rename(out, commitDir);
     } catch {
-      // Another process placed the same commit first: keep theirs.
-      if (cachedSkillsComplete(commitDir)) return commitDir;
-      // A folder without its sentinel (a crash mid-copy) is not a copy.
+      // Another process placed the same commit first: keep theirs only if it passes safety validation.
+      if (await cachedSkillsValid(cacheDir, commitDir)) return commitDir;
       await fs.promises.rm(commitDir, { recursive: true, force: true });
       await fs.promises.rename(out, commitDir);
     }
@@ -188,9 +398,18 @@ async function syncProjectSkills(root: string, options: { cacheDir?: string; log
   const ours = (name: string) => managed.has(name) || !fs.existsSync(path.join(skillsDir, name));
   const wanted = EXPO_FRAMEWORK_SKILLS.filter(ours);
   const skipped = EXPO_FRAMEWORK_SKILLS.filter((name) => !ours(name));
-  // The last sync wrote this commit and its skills are all still there.
-  const current = manifest?.commit === EXPO_SKILLS_COMMIT
-    && [...managed].every((name) => fs.existsSync(path.join(skillsDir, name, "SKILL.md")));
+  // The last sync wrote this commit and every managed skill is still a symlink-free regular install (#35).
+  let current = manifest?.commit === EXPO_SKILLS_COMMIT && managed.size === wanted.length;
+  if (current) {
+    for (const name of managed) {
+      const skillDir = path.join(skillsDir, name);
+      const doc = await fs.promises.lstat(path.join(skillDir, "SKILL.md")).catch(() => null);
+      if (!doc || doc.isSymbolicLink() || !doc.isFile() || !(await validateTreeNoSymlinks(skillDir))) {
+        current = false;
+        break;
+      }
+    }
+  }
 
   let installed: string[] = [];
   if (!current) {
@@ -209,7 +428,7 @@ async function syncProjectSkills(root: string, options: { cacheDir?: string; log
       if (!fs.existsSync(from)) continue;
       const to = path.join(skillsDir, name);
       await fs.promises.rm(to, { recursive: true, force: true });
-      await fs.promises.cp(from, to, { recursive: true });
+      await copySkillTreeNoSymlinks(from, to, skillsDir);
       written.push(name);
     }
     // A skill DAEX wrote before and did not write now (the pinned commit or the

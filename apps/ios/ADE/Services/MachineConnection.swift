@@ -700,7 +700,14 @@ final class MachineConnection {
     lateWriteMachineName: String? = nil
   ) async throws -> Any {
     guard socket != nil, phase == .live else {
-      throw NSError(domain: "ADE", code: 14, userInfo: [NSLocalizedDescriptionKey: machineConnectionUnreachableMessage])
+      throw NSError(
+        domain: "ADE",
+        code: 14,
+        userInfo: [
+          NSLocalizedDescriptionKey: machineConnectionUnreachableMessage,
+          "ADEErrorCode": "not_connected",
+        ]
+      )
     }
     let lateWrite = lateWriteAction.map { LateWriteWaiter(action: $0, machineName: lateWriteMachineName) }
     return try await withCheckedThrowingContinuation { continuation in

@@ -461,6 +461,9 @@ import type { createLaneService } from "../../../../desktop/src/main/services/la
 import type { createLaneTemplateService } from "../../../../desktop/src/main/services/lanes/laneTemplateService";
 import type { createPortAllocationService } from "../../../../desktop/src/main/services/lanes/portAllocationService";
 import { buildProviderInstancesDomainService, createSessionBoardMoveActions } from "../../../../desktop/src/main/services/adeActions/registry";
+import { isApplePlanPrefSlot } from "../../../../desktop/src/shared/applePlan";
+import { createApplePlanPrefsStore, parseHumanWriterKind } from "../../../../desktop/src/main/services/apple/applePlanPrefs";
+import { deriveProjectId } from "../projects/projectRegistry";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import type { createPrService } from "../../../../desktop/src/main/services/prs/prService";
 import type { createPtyService } from "../../../../desktop/src/main/services/pty/ptyService";
@@ -7675,6 +7678,26 @@ function registerCloudPhoneRemoteCommands({ args, register }: RemoteCommandRegis
 }
 
 function registerAppleRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
+  // Always registered (even on Windows/Linux where `appleDeviceService` is null)
+  // so Web/remote device-picker picks persist into the synced CRR preference table.
+  register("apple.setPlanPreference", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
+    const record = isRecord(payload) ? payload : {};
+    const slot = record.slot;
+    if (!isApplePlanPrefSlot(slot)) {
+      throw new Error(`apple.setPlanPreference requires a valid slot (got ${String(slot)}).`);
+    }
+    const writer = parseHumanWriterKind(record.writer);
+    if (!writer) {
+      throw new Error("apple.setPlanPreference requires a human writer.");
+    }
+    const value = requireString(record.value, "apple.setPlanPreference requires value.");
+    const laneId = asTrimmedString(record.laneId) ?? null;
+    const label = asTrimmedString(record.label) ?? null;
+    const projectId = args.projectRoot ? deriveProjectId(args.projectRoot) : "default";
+    const store = createApplePlanPrefsStore({ db: args.db ?? null });
+    return store.setPreference({ projectId, laneId, slot, value, label }, { writer });
+  });
+
   const service = args.appleDeviceService;
   if (!service) return;
   const entries = createAppleRemoteCommandHandlers({
@@ -8525,10 +8548,16 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
   const appStoreWrite = { viewerAllowed: false, controllerAllowed: true, queueable: false } as const;
   const appStoreCheck = { ...appStoreWrite, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
   register("appStoreConnect.getStatus", { viewerAllowed: true }, async () => appStoreConnect().getStatus(), "runtime");
-  register("appStoreConnect.connect", appStoreCheck, async (payload) => appStoreConnect().connect(payload), "runtime");
-  register("appStoreConnect.verify", appStoreCheck, async () => appStoreConnect().verify(), "runtime");
+  register("appStoreConnect.connect", appStoreCheck, async (payload) => {
+    const { migrateDeviceKeys: _ignoreMigrate, pendingKeyId: _ignorePendingKey, ...safePayload } = payload;
+    return appStoreConnect().connect(safePayload);
+  }, "runtime");
+  register("appStoreConnect.verify", appStoreCheck, async (payload) => appStoreConnect().verify(payload), "runtime");
   register("appStoreConnect.disconnect", appStoreWrite, async () => appStoreConnect().disconnect(), "runtime");
   register("appStoreConnect.setWhere", appStoreWrite, async (payload) => appStoreConnect().setWhere({ where: payload.where ?? null }), "runtime");
+  register("appStoreConnect.setDefaultTeam", appStoreWrite, async (payload) => appStoreConnect().setDefaultTeam(payload), "runtime");
+  register("appStoreConnect.removeTeam", appStoreWrite, async (payload) => appStoreConnect().removeTeam(payload), "runtime");
+  register("appStoreConnect.setProjectTeam", appStoreWrite, async (payload) => appStoreConnect().setProjectTeam(payload), "runtime");
   register("jira.listProjects", { viewerAllowed: true, observesAbort: true }, async (payload) =>
     jira().listProjects({ ...(typeof payload.query === "string" ? { query: payload.query } : {}) }));
   register("jira.listIssues", { viewerAllowed: true, observesAbort: true }, async (payload) => {

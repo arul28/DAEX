@@ -1140,11 +1140,14 @@ turn with a credit posts `reset_credit_available` with **Use reset**.
 
 ## Codex models and runtime
 
-DAEX pins Codex app-server 0.172.0 (`@openai/codex` in
+DAEX pins Codex app-server 0.177.1 (`@openai/codex` in
 `apps/desktop/package.json`) for chats and terminals. New Codex chats default to
 the model the manifest names (`defaults.providers.codex` in
-`shared/model-manifest.json`). The registry records a model's maximum context;
-the running thread's reported limit is authoritative. See
+`shared/model-manifest.json`, currently GPT-6.3 Astra). Codex realtime voice
+writes the selected voice via `account/voiceSettings/write` on app-server
+0.174+ (omitting `voice` from `thread/realtime/start`) and falls back to the
+legacy `voice` parameter on older servers. The registry records a model's
+maximum context; the running thread's reported limit is authoritative. See
 [agent routing](agent-routing.md#codex-thread-behavior).
 
 ## Key concepts
@@ -1226,7 +1229,8 @@ An inline audio block also carries its path. A media file is never dropped.
 | Copilot | Copilot's own file attachment | path | path |
 | OpenCode | file part when the model lists `pdf` (or OpenCode never reported its inputs) | path hint (`OPENCODE_DROPS_MEDIA`: OpenCode 2.4.3 drops audio file parts for every provider, checked 2026-12-10) | path hint (the same, for video) |
 | Muse | path | path | `media/upload` (MP4, MOV) |
-| Codex, Cursor, Pi, other ACP agents | path | path | path |
+| Codex | path | `localAudio` on audio-capable models (e.g. GPT-6.3 Astra) for WAV, MP3, M4A, OGG and WebM up to 50 MB, else path hint | path |
+| Cursor, Pi, other ACP agents | path | path | path |
 
 ACP has a capability flag for audio only, so video and PDF go inline only for
 a dialect that lists them in `embeddedMediaKinds`. An agent that refuses a

@@ -7,6 +7,25 @@ const CLEANUP_MINUTES = Math.round(APPLE_DEVICE_CLEANUP_INTERVAL_MS / 60_000);
 
 /** Help for each `ade apple` subcommand, by name. */
 export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
+  plan: `${ADE_BANNER}
+  iOS Simulator & Mobile: plan
+
+  Deterministic capability & decision resolver for Apple/mobile work.
+  Inspects local Mac readiness, peer Macs, DAEX Cloud iPhone eligibility,
+  app stack & capabilities, App Store Connect state, saved preferences,
+  physical iPhone availability, and spend consent.
+
+    $ daex apple plan preview --ask --text
+    $ daex apple plan <preview|my-iphone|share|ship|test> [--ask] [--json|--text]
+    $ daex expo plan preview --ask --text
+
+  Flags:
+    --ask                  Post a clean non-technical question card if a decision or credit spend is needed.
+    --path <dir>           Target a specific app folder inside a monorepo.
+    --lane, --lane-id <id> Lane scope for saved defaults and simulator checks.
+    --plan <planId>        Verify a previous plan is still current (flags plan_stale if facts changed).
+    --timeout-ms <ms>      How long --ask waits for the person's pick.
+`,
   status: `${ADE_BANNER}
   iOS Simulator: status
 
@@ -1421,6 +1440,39 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Use the returned loopback URL on the phone. Tunnel traffic leaves the
   phone's two-minute idle timer in effect. A chat that chose ios@cloud can
   omit --machine cloud.
+`,
+  extend: `${ADE_BANNER}
+  Cloud iPhone: extend the active session (up to 8 hours when credits allow)
+
+    $ daex apple extend --machine cloud
+    $ daex apple extend --minutes 120 --machine cloud
+`,
+  network: `${ADE_BANNER}
+  Cloud iPhone: inspect live HTTP/HTTPS network requests
+
+    $ daex apple network --machine cloud
+    $ daex apple network --limit 50 --filter /api/ --machine cloud
+`,
+  "a11y-audit": `${ADE_BANNER}
+  Cloud iPhone: run a WCAG accessibility audit on the current screen
+
+    $ daex apple a11y-audit --machine cloud
+`,
+  "a11y-settings": `${ADE_BANNER}
+  Cloud iPhone: inspect, update, or reset device accessibility settings
+
+    $ daex apple a11y-settings --machine cloud
+    $ daex apple a11y-settings set --increase-contrast --bold-text --machine cloud
+    $ daex apple a11y-settings reset --machine cloud
+`,
+  "device-state": `${ADE_BANNER}
+  Cloud iPhone: inspect on-device UserDefaults and read-only SQLite databases
+
+    $ daex apple device-state list --machine cloud
+    $ daex apple device-state snapshot --machine cloud
+    $ daex apple device-state diff <snapshot-id> --machine cloud
+    $ daex apple device-state userdefaults --plist <path> [--key <key>] --machine cloud
+    $ daex apple device-state sqlite --db <path> --sql "SELECT * FROM items LIMIT 10" --machine cloud
 `,
   expo: `${ADE_BANNER}
   Expo: preview on the lane's simulator (also: daex expo preview)

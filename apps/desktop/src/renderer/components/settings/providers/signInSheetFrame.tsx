@@ -12,6 +12,7 @@ import type { OpenProjectBinding } from "../../../../shared/types";
 import { SignInQueueContext } from "./signInQueue";
 import { formatSignInFailureReport } from "./providerDiagnosticsReport";
 import { captureProviderSetup } from "../../../onboarding/onboardingAnalytics";
+import { useActiveSignInLock } from "./signInTransport";
 import {
   OutputDisclosure,
   SignInAccountNote,
@@ -74,6 +75,8 @@ export type SignInSheetView = {
   failure?: { title: string; detail?: string | null; stopped?: boolean; extra?: React.ReactNode } | null;
   /** A passing error that does not end the sign-in (a refused code). */
   error?: string | null;
+  /** The link to the machine is temporarily reconnecting while the sign-in stays alive. */
+  reconnecting?: boolean;
   /** The question asked before the sign-in starts. */
   form?: React.ReactNode;
 };
@@ -109,7 +112,8 @@ export function verifyingHintFor(status: { state: string; checkingCode?: boolean
   return isCheckingCode(status) ? "Checking the code…" : null;
 }
 
-function footerWords(view: SignInSheetView): string {
+function footerWords(view: SignInSheetView, machine: SignInMachine): string {
+  if (view.reconnecting) return `Reconnecting to ${signInMachineWords(machine.isThisMachine, machine.machineName)}…`;
   if (view.stage === "starting") return view.startHint ?? "Starting the sign-in…";
   if (view.stage === "verifying") return view.verifyingHint ?? "Checking the sign-in…";
   return view.approveLabel ? "Waiting for the terminal" : "Waiting for you to approve in the browser";
@@ -131,6 +135,7 @@ export function SignInSheetFrame({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const queue = useContext(SignInQueueContext);
   const running = signInRunning(view.stage);
+  useActiveSignInLock(running);
   const mismatch = view.stage === "mismatch" && view.expectedAccount && view.account;
   const pageUrl = view.stage === "waiting" ? view.url : null;
   useEnterOpensSignInPage(rootRef, pageUrl, view.deviceCode);
@@ -196,7 +201,7 @@ export function SignInSheetFrame({
       running={running}
       closeLabel={closeLabel ?? `Close ${providerLabel} sign-in`}
       onClose={onClose}
-      footerStatus={footerWords(view)}
+      footerStatus={footerWords(view, machine)}
       actions={actions}
       width={width}
       rootRef={rootRef}

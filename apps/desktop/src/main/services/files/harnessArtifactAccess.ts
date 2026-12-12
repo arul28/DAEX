@@ -1,4 +1,4 @@
-import { promises as fsp } from "node:fs";
+import fs, { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -11,10 +11,16 @@ import {
 export const HARNESS_ARTIFACT_MAX_BYTES = 2 * 1024 * 1024;
 
 type AllowlistedRoot = {
-  root: string;
-  /** Exact relative segment depth required under `root` (2 for brain/<id>/<file>, 1 for plans/<file>). */
+  /** Relative directory segments inside canonical homeDir (no symlink redirection allowed). */
+  relParts: readonly string[];
+  /** Exact relative segment depth required under the root (2 for brain/<id>/<file>, 1 for plans/<file>). */
   expectedDepth: number;
 };
+
+const ALLOWLISTED_ROOTS: readonly AllowlistedRoot[] = [
+  { relParts: [".gemini", "antigravity-cli", "brain"], expectedDepth: 2 },
+  { relParts: [".claude", "plans"], expectedDepth: 1 },
+];
 
 function hasAllowedExtension(filename: string): boolean {
   const lower = filename.toLowerCase();
@@ -22,6 +28,13 @@ function hasAllowedExtension(filename: string): boolean {
     if (lower.endsWith(ext) && lower.length > ext.length) return true;
   }
   return false;
+}
+
+function sameCanonicalPath(left: string, right: string, platform: NodeJS.Platform): boolean {
+  const pathImpl = platform === "win32" ? path.win32 : path.posix;
+  const a = pathImpl.resolve(left);
+  const b = pathImpl.resolve(right);
+  return platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
 function relativeUnderCanonicalRoot(
@@ -46,25 +59,18 @@ function relativeUnderCanonicalRoot(
   return rel;
 }
 
-/**
- * Canonicalizes and validates a candidate path against the strict read-only
- * harness artifact allowlist:
- * - `~/.gemini/antigravity-cli/brain/<conversation-id>/<file>.(md|txt)`
- * - `~/.claude/plans/<file>.(md|txt)`
- *
- * Defends against:
- * - `..` path traversal
- * - Symlink escapes (both root and target are resolved with `realpath`)
- * - Hidden dotfiles/directories (`.system_generated`, `.user_uploaded`, `.env`, etc.)
- * - Non-markdown/text extensions
- * - Non-regular files (directories, FIFOs, sockets)
- *
- * Returns the canonical `realpath` when allowed, or `null` when rejected/missing.
- */
-export async function resolveAllowedHarnessArtifactPath(
+type LexicalArtifactCandidate = {
+  expanded: string;
+  homeDir: string;
+  platform: NodeJS.Platform;
+  pathImpl: typeof path.posix | typeof path.win32;
+  lexicalRoots: Array<AllowlistedRoot & { root: string }>;
+};
+
+function precheckLexicalArtifactCandidate(
   rawPath: string,
   options?: { homeDir?: string; platform?: NodeJS.Platform },
-): Promise<string | null> {
+): LexicalArtifactCandidate | null {
   const trimmed = typeof rawPath === "string" ? rawPath.trim() : "";
   if (!trimmed || trimmed.includes("\0")) return null;
 
@@ -87,15 +93,15 @@ export async function resolveAllowedHarnessArtifactPath(
 
   if (!pathImpl.isAbsolute(expanded)) return null;
 
-  const allowlistedRoots: AllowlistedRoot[] = [
-    { root: pathImpl.join(homeDir, ".gemini", "antigravity-cli", "brain"), expectedDepth: 2 },
-    { root: pathImpl.join(homeDir, ".claude", "plans"), expectedDepth: 1 },
-  ];
+  const lexicalRoots = ALLOWLISTED_ROOTS.map((entry) => ({
+    ...entry,
+    root: pathImpl.join(homeDir, ...entry.relParts),
+  }));
 
-  // Lexical pre-check BEFORE any `realpath`/`stat` call so paths outside the
+  // Lexical pre-check BEFORE any `realpath`/`open`/`stat` call so paths outside the
   // allowlisted home subdirectories never touch the filesystem or network.
   const lexicalCandidate = pathImpl.resolve(expanded);
-  const lexicallyAllowed = allowlistedRoots.some((entry) => {
+  const lexicallyAllowed = lexicalRoots.some((entry) => {
     const rel = relativeUnderCanonicalRoot(entry.root, lexicalCandidate, platform);
     if (!rel) return false;
     const segments = rel.split(/[\\/]+/).filter((part) => part.length > 0);
@@ -105,30 +111,36 @@ export async function resolveAllowedHarnessArtifactPath(
   });
   if (!lexicallyAllowed) return null;
 
-  let canonicalTarget: string;
+  return { expanded, homeDir, platform, pathImpl, lexicalRoots };
+}
+
+function validateCanonicalTargetSync(
+  candidate: LexicalArtifactCandidate,
+  canonicalTarget: string,
+): string | null {
+  let canonicalHome: string;
   try {
-    canonicalTarget = await fsp.realpath(expanded);
+    canonicalHome = fs.realpathSync(candidate.homeDir);
   } catch {
     return null;
   }
 
-  let stat: Awaited<ReturnType<typeof fsp.stat>>;
-  try {
-    stat = await fsp.stat(canonicalTarget);
-  } catch {
-    return null;
-  }
-  if (!stat.isFile()) return null;
-
-  for (const entry of allowlistedRoots) {
+  for (const entry of candidate.lexicalRoots) {
     let canonicalRoot: string;
     try {
-      canonicalRoot = await fsp.realpath(entry.root);
+      canonicalRoot = fs.realpathSync(entry.root);
     } catch {
       continue;
     }
 
-    const rel = relativeUnderCanonicalRoot(canonicalRoot, canonicalTarget, platform);
+    // Reject any symlink redirection of the allowlisted root (whether outside
+    // `canonicalHome` or redirected to another directory inside `canonicalHome`).
+    const expectedCanonicalRoot = candidate.pathImpl.join(canonicalHome, ...entry.relParts);
+    if (!sameCanonicalPath(canonicalRoot, expectedCanonicalRoot, candidate.platform)) {
+      continue;
+    }
+
+    const rel = relativeUnderCanonicalRoot(canonicalRoot, canonicalTarget, candidate.platform);
     if (!rel) continue;
 
     const segments = rel.split(/[\\/]+/).filter((part) => part.length > 0);
@@ -144,42 +156,127 @@ export async function resolveAllowedHarnessArtifactPath(
   return null;
 }
 
+function openNoFollowReadOnly(targetPath: string): number {
+  const noFollow = typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+  const nonBlock = typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0;
+  return fs.openSync(targetPath, fs.constants.O_RDONLY | noFollow | nonBlock);
+}
+
+/**
+ * Canonicalizes and validates a candidate path against the strict read-only
+ * harness artifact allowlist:
+ * - `~/.gemini/antigravity-cli/brain/<conversation-id>/<file>.(md|txt)`
+ * - `~/.claude/plans/<file>.(md|txt)`
+ *
+ * Defends against:
+ * - `..` path traversal
+ * - Symlink escapes and root redirections (roots must remain at their exact canonical location inside canonical home)
+ * - Hidden dotfiles/directories (`.system_generated`, `.user_uploaded`, `.env`, etc.)
+ * - Non-markdown/text extensions
+ * - Non-regular files (directories, FIFOs, sockets)
+ *
+ * Returns the canonical `realpath` when allowed, or `null` when rejected/missing.
+ */
+export async function resolveAllowedHarnessArtifactPath(
+  rawPath: string,
+  options?: { homeDir?: string; platform?: NodeJS.Platform },
+): Promise<string | null> {
+  const candidate = precheckLexicalArtifactCandidate(rawPath, options);
+  if (!candidate) return null;
+
+  let canonicalTarget: string;
+  try {
+    canonicalTarget = await fsp.realpath(candidate.expanded);
+  } catch {
+    return null;
+  }
+  let stat: Awaited<ReturnType<typeof fsp.stat>>;
+  try {
+    stat = await fsp.stat(canonicalTarget);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) return null;
+  return validateCanonicalTargetSync(candidate, canonicalTarget);
+}
+
 /**
  * Reads an allowlisted harness markdown/text artifact in read-only mode,
- * capped at `maxBytes` (default 2 MiB). Throws if the path is missing or
- * outside the strict allowlist.
+ * capped at `maxBytes` (default 2 MiB), using single-open descriptor-anchored
+ * validation so the exact opened inode (`fd`) is verified against the canonical
+ * allowlisted root, depth, filename, and extension before reading a single byte
+ * (zero TOCTOU window between validation and read).
  */
 export async function readAllowedHarnessArtifact(
   rawPath: string,
   options?: { homeDir?: string; platform?: NodeJS.Platform; maxBytes?: number },
 ): Promise<HarnessArtifactContent> {
-  const canonicalPath = await resolveAllowedHarnessArtifactPath(rawPath, options);
-  if (!canonicalPath) {
-    throw new Error("That file is outside allowed harness artifact directories or does not exist.");
+  const denied = () => new Error("That file is outside allowed harness artifact directories or does not exist.");
+  const candidate = precheckLexicalArtifactCandidate(rawPath, options);
+  if (!candidate) throw denied();
+
+  let fd: number;
+  try {
+    // Open ONCE with O_NOFOLLOW | O_NONBLOCK before validating so the descriptor
+    // pins the exact file identity for the entire validation + read sequence.
+    fd = openNoFollowReadOnly(candidate.expanded);
+  } catch {
+    throw denied();
   }
 
-  const maxBytes = Math.max(1024, options?.maxBytes ?? HARNESS_ARTIFACT_MAX_BYTES);
-  const handle = await fsp.open(canonicalPath, "r");
   try {
-    const buffer = Buffer.allocUnsafe(maxBytes + 1);
-    let totalRead = 0;
-    while (totalRead < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, totalRead, buffer.length - totalRead, totalRead);
-      if (bytesRead <= 0) break;
-      totalRead += bytesRead;
+    const openStat = fs.fstatSync(fd);
+    if (!openStat.isFile()) throw denied();
+
+    let canonicalTarget: string;
+    let currentStat: fs.Stats;
+    try {
+      canonicalTarget = fs.realpathSync(candidate.expanded);
+      currentStat = fs.statSync(canonicalTarget);
+    } catch {
+      throw denied();
     }
-    const truncated = totalRead > maxBytes;
-    const content = buffer.subarray(0, truncated ? maxBytes : totalRead).toString("utf8");
-    const title = path.basename(canonicalPath);
+
+    // Verify the opened descriptor matches the exact canonical inode we are validating.
+    // Node 22.13 on Windows reports `dev` as 0 from `statSync` and volume serial from `fstatSync`.
+    const sameDevice = openStat.dev === currentStat.dev || openStat.dev === 0 || currentStat.dev === 0;
+    if (!sameDevice || openStat.ino !== currentStat.ino) {
+      throw denied();
+    }
+
+    const validatedPath = validateCanonicalTargetSync(candidate, canonicalTarget);
+    if (!validatedPath) throw denied();
+
+    const maxBytes = Math.max(1024, options?.maxBytes ?? HARNESS_ARTIFACT_MAX_BYTES);
+    const readCap = maxBytes + 1;
+    const chunks: Buffer[] = [];
+    let totalRead = 0;
+    const chunkBuf = Buffer.allocUnsafe(Math.min(64 * 1024, readCap));
+    while (totalRead < readCap) {
+      const toRead = Math.min(chunkBuf.length, readCap - totalRead);
+      const n = fs.readSync(fd, chunkBuf, 0, toRead, totalRead);
+      if (n <= 0) break;
+      chunks.push(Buffer.from(chunkBuf.subarray(0, n)));
+      totalRead += n;
+    }
+
+    const buffer = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalRead);
+    const truncated = buffer.length > maxBytes;
+    const content = buffer.subarray(0, truncated ? maxBytes : buffer.length).toString("utf8");
+    const title = path.basename(validatedPath);
     const kind: HarnessArtifactContent["kind"] = title.toLowerCase().endsWith(".md") ? "markdown" : "text";
     return {
-      path: canonicalPath,
+      path: validatedPath,
       title,
       content,
       truncated,
       kind,
     };
   } finally {
-    await handle.close();
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // Ignore close error on already-closed descriptor.
+    }
   }
 }

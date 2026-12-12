@@ -1,0 +1,417 @@
+import type { PendingInputRequest } from "./types/chat";
+
+/**
+ * Shared contract for DAEX's deterministic Apple / Mobile capability resolver
+ * (`daex apple plan <intent> [--ask]`), its synced human-only preference &
+ * spend-consent store, and its non-technical user-only question card.
+ *
+ * Zero Node or Electron imports so main, renderer, shared, and `ade-cli` all
+ * read the same types and metadata parsers.
+ */
+
+export const MOBILE_PLAN_SCHEMA_VERSION = 1 as const;
+export const MOBILE_PLAN_VALIDITY_MS = 5 * 60_000;
+
+export const MOBILE_PLAN_INTENTS = ["preview", "my-iphone", "share", "ship", "test"] as const;
+export type MobilePlanIntent = (typeof MOBILE_PLAN_INTENTS)[number];
+
+export function isMobilePlanIntent(value: unknown): value is MobilePlanIntent {
+  return typeof value === "string" && (MOBILE_PLAN_INTENTS as readonly string[]).includes(value);
+}
+
+export const APPLE_PLAN_PREF_SLOTS = [
+  "sim_target",
+  "build_host",
+  "phone_delivery",
+  "share_channel",
+  "release_host",
+  "target_app",
+  "physical_iphone_udid",
+  "apple_team_id",
+] as const;
+export type ApplePlanPrefSlot = (typeof APPLE_PLAN_PREF_SLOTS)[number];
+
+export function isApplePlanPrefSlot(value: unknown): value is ApplePlanPrefSlot {
+  return typeof value === "string" && (APPLE_PLAN_PREF_SLOTS as readonly string[]).includes(value);
+}
+
+export const APPLE_SPEND_CONSENT_RESOURCES = ["cloud_iphone", "cloud_mac"] as const;
+export type AppleSpendConsentResource = (typeof APPLE_SPEND_CONSENT_RESOURCES)[number];
+
+export function isAppleSpendConsentResource(value: unknown): value is AppleSpendConsentResource {
+  return typeof value === "string" && (APPLE_SPEND_CONSENT_RESOURCES as readonly string[]).includes(value);
+}
+
+export type ApplePlanPrefScope = "lane" | "project";
+export type ApplePlanPrefSource = "chat-override" | "lane-default" | "project-default" | "resolver-default";
+export type ApplePlanWriterKind = "plan-ask-card" | "question-card" | "device-picker";
+
+export type ApplePlanPreference = {
+  projectId: string;
+  laneId: string | null;
+  slot: ApplePlanPrefSlot;
+  value: string;
+  label: string | null;
+  updatedAt: string;
+  updatedBy: ApplePlanWriterKind;
+};
+
+export type AppleSpendConsent = {
+  projectId: string;
+  laneId: string | null;
+  resource: AppleSpendConsentResource;
+  capMinutesPerDay: number;
+  expiresAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  grantedBy: ApplePlanWriterKind;
+};
+
+export type AppleHostReadiness =
+  | "ready"
+  | "no-runtime"
+  | "license-unaccepted"
+  | "first-launch-needed"
+  | "xcode-select->CLT"
+  | "xcode-too-old"
+  | "windows"
+  | "linux"
+  | "cloud-linux"
+  | "cloud-mac";
+
+export type AppleRequesterSurfaceKind =
+  | "desktop-host"
+  | "desktop-remote"
+  | "web"
+  | "mobile"
+  | "headless";
+
+export type AppleAppStack =
+  | "expo-go-compatible"
+  | "native-expo"
+  | "swiftui-xcode"
+  | "bare-rn"
+  | "capacitor"
+  | "flutter"
+  | "monorepo-multi-target"
+  | "other";
+
+export type ApplePlatformTarget = "ios" | "ipados" | "watchos" | "tvos" | "visionos" | "macos";
+
+export type ApplePlanPeerMac = {
+  machineKey: string;
+  name: string;
+  online: boolean;
+  isCloudMac: boolean;
+  wakeable: boolean;
+  sleeping: boolean;
+  asleepPersonalMac: boolean;
+  holdsLaneSim: boolean;
+  hasWarmWorkCopy: boolean;
+  hasWarmDerivedData: boolean;
+  xcodeVersion: string | null;
+  xcodeMeetsProject: boolean;
+  sameLan: boolean;
+  pluggedInDesktop: boolean;
+  daexVersion: string | null;
+  ratePerMin: number | null;
+  billingNote: string | null;
+  rankScore: number;
+};
+
+export type ApplePlanCloudIphoneKindA = "ok" | "busy" | "out-of-credits" | "unavailable";
+export type ApplePlanCloudIphoneKindB = "ok" | "plan-refused" | "allowance-used" | "unavailable";
+
+export type ApplePlanAppCapabilities = {
+  push: boolean;
+  iap: boolean;
+  appGroups: boolean;
+  widgets: boolean;
+  icloud: boolean;
+};
+
+export type ApplePlanPhysicalIphone = {
+  udid: string;
+  name: string;
+  osVersion: string | null;
+  transport: "usb" | "wifi" | "unknown";
+  paired: boolean;
+  developerModeEnabled: boolean | null;
+};
+
+export type MobilePlanFacts = {
+  host: {
+    readiness: AppleHostReadiness;
+    platform: "darwin" | "win32" | "linux" | "unknown";
+    isCloudHost: boolean;
+    asleepCloudLinux: boolean;
+    machineKey: string | null;
+    machineName: string | null;
+    xcodeVersion: string | null;
+    iosSdkVersion: string | null;
+    hasLaneSimulator: boolean;
+    laneSimulatorUdid: string | null;
+    detail: string | null;
+  };
+  surface: {
+    kind: AppleRequesterSurfaceKind;
+    interactive: boolean;
+    chatSessionId: string | null;
+  };
+  fleet: {
+    ageMs: number;
+    stale: boolean;
+    peers: ApplePlanPeerMac[];
+  };
+  cloudIphone: {
+    ageMs: number;
+    stale: boolean;
+    available: boolean;
+    kindA: ApplePlanCloudIphoneKindA;
+    kindB: ApplePlanCloudIphoneKindB;
+    ratePerMin: number | null;
+    rateLabel: string | null;
+    creditsLeft: number | null;
+    planRulesId: "free" | "paid" | null;
+    slotHolder: {
+      chatSessionId: string | null;
+      machineName: string | null;
+      active: boolean;
+    } | null;
+    humanHoldActive: boolean;
+    reason: string | null;
+  };
+  app: {
+    root: string | null;
+    stack: AppleAppStack;
+    platformTargets: ApplePlatformTarget[];
+    bundleIdentifier: string | null;
+    expoSdkMajor: number | null;
+    dynamicConfigState: "none" | "introspected" | "unknown";
+    capabilities: ApplePlanAppCapabilities;
+    capabilityEvidence: string[];
+    existingTooling: {
+      easJson: boolean;
+      matchfile: boolean;
+    };
+    candidateTargets: Array<{
+      path: string;
+      name: string;
+      stack: AppleAppStack;
+    }>;
+    minXcodeVersion: string | null;
+    reasons: string[];
+  };
+  asc: {
+    connected: boolean;
+    offHere: boolean;
+    teamCount: number;
+    boundTeamId: string | null;
+    boundTeamName: string | null;
+    defaultTeamId: string | null;
+    defaultTeamName: string | null;
+    role: string | null;
+    multiTeamUnbound: boolean;
+  };
+  preferences: {
+    chatOverride: {
+      ios: string | null;
+    };
+    laneDefaults: Partial<Record<ApplePlanPrefSlot, ApplePlanPreference>>;
+    projectDefaults: Partial<Record<ApplePlanPrefSlot, ApplePlanPreference>>;
+    resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource }>>;
+    offlineFallbackNotice: string | null;
+  };
+  physicalIphone: {
+    available: boolean;
+    devices: ApplePlanPhysicalIphone[];
+    savedUdid: string | null;
+  };
+  spendConsent: {
+    active: boolean;
+    scope: ApplePlanPrefScope | null;
+    resource: AppleSpendConsentResource | null;
+    capMinutesPerDay: number | null;
+    usedMinutesToday: number | null;
+    withinCap: boolean;
+    expiresAt: string | null;
+    expired: boolean;
+  };
+};
+
+export type MobilePlanCost = {
+  kind: "free" | "credits";
+  label: string;
+  ratePerMin?: number | null;
+  requiresSpendConsent: boolean;
+};
+
+export type MobilePlanStep = {
+  label: string;
+  /** Portable command tokens (`["daex", "apple", ...]`) — never shell-concatenated strings. */
+  argv: string[];
+};
+
+export type MobilePlanOption = {
+  id: string;
+  label: string;
+  subtitle: string;
+  recommended: boolean;
+  cost: MobilePlanCost;
+  caveats: string[];
+  requires: string[];
+  steps: MobilePlanStep[];
+  prefWrite?: {
+    slot: ApplePlanPrefSlot;
+    value: string;
+    label?: string | null;
+    spendResource?: AppleSpendConsentResource | null;
+  } | null;
+};
+
+export type MobilePlanChosen = {
+  optionId: string;
+  source: "auto" | "saved-pref" | "user-card" | "headless-fallback";
+  remembered?: boolean;
+  spendConsentGranted?: boolean;
+  declined?: boolean;
+};
+
+export type MobilePlanBlock = {
+  code: string;
+  message: string;
+  nextSteps: string[];
+};
+
+export type MobilePlanStaleNotice = {
+  code: "plan_stale";
+  requestedPlanId: string;
+  message: string;
+};
+
+export type MobilePlan = {
+  schemaVersion: typeof MOBILE_PLAN_SCHEMA_VERSION;
+  planId: string;
+  generatedAt: string;
+  validUntil: string;
+  intent: MobilePlanIntent;
+  mode: "auto" | "ask" | "block";
+  why: string;
+  facts: MobilePlanFacts;
+  options: MobilePlanOption[];
+  chosen?: MobilePlanChosen | null;
+  /** Always a `$0` option ID or `"stop"` — headless/full-auto NEVER quietly spends. */
+  fallbackOptionId: string;
+  remember: {
+    slot: ApplePlanPrefSlot | null;
+    supportsLaneDefault: boolean;
+    supportsSpendConsent: boolean;
+    defaultScope: ApplePlanPrefScope;
+  };
+  block?: MobilePlanBlock | null;
+  stale?: MobilePlanStaleNotice | null;
+};
+
+export type ApplePlanRequestArgs = {
+  intent: MobilePlanIntent;
+  ask?: boolean;
+  path?: string | null;
+  laneId?: string | null;
+  chatSessionId?: string | null;
+  planId?: string | null;
+  surface?: AppleRequesterSurfaceKind | null;
+  timeoutMs?: number;
+};
+
+/* ───────────────────── Non-Technical Question Card Contract ───────────────────── */
+
+/**
+ * User-only consent & routing card posted by `daex apple plan <intent> --ask`.
+ * Registered in `isUserOnlyConsentCard` so agents and parent chats can never
+ * answer it or persist saved preferences / spend consent on the person's behalf.
+ */
+export const APPLE_PLAN_CARD_METADATA_KEY = "applePlanChoice" as const;
+export const APPLE_PLAN_OPTION_QUESTION_ID = "apple_plan_option" as const;
+export const APPLE_PLAN_REMEMBER_QUESTION_ID = "apple_plan_remember" as const;
+export const APPLE_PLAN_SPEND_CAP_QUESTION_ID = "apple_plan_spend_cap" as const;
+
+export const APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY = 60;
+
+export type ApplePlanCardOption = {
+  id: string;
+  label: string;
+  subtitle: string;
+  costKind: "free" | "credits";
+  costBadge: string;
+  recommended: boolean;
+  requiresSpendConsent: boolean;
+};
+
+export type ApplePlanCardMetadata = {
+  v: 1;
+  planId: string;
+  intent: MobilePlanIntent;
+  question: string;
+  /** Optional warm 1-line note, e.g. "Mac Studio is offline". */
+  notice?: string | null;
+  options: ApplePlanCardOption[];
+  canRemember: boolean;
+  rememberScopeLabel: string;
+  defaultSpendCapMinutes: number;
+};
+
+export function readApplePlanCard(
+  request: Pick<PendingInputRequest, "providerMetadata"> | null | undefined,
+): ApplePlanCardMetadata | null {
+  const raw = request?.providerMetadata?.[APPLE_PLAN_CARD_METADATA_KEY];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const entry = raw as Record<string, unknown>;
+  if (entry.v !== 1) return null;
+  const planId = typeof entry.planId === "string" ? entry.planId.trim() : "";
+  const intent = isMobilePlanIntent(entry.intent) ? entry.intent : null;
+  const question = typeof entry.question === "string" ? entry.question.trim() : "";
+  if (!planId || !intent || !question) return null;
+
+  const rawOptions = Array.isArray(entry.options) ? entry.options : [];
+  const options: ApplePlanCardOption[] = [];
+  for (const item of rawOptions) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const opt = item as Record<string, unknown>;
+    const id = typeof opt.id === "string" ? opt.id.trim() : "";
+    const label = typeof opt.label === "string" ? opt.label.trim() : "";
+    const subtitle = typeof opt.subtitle === "string" ? opt.subtitle.trim() : "";
+    const costKind = opt.costKind === "credits" ? "credits" : opt.costKind === "free" ? "free" : null;
+    const costBadge = typeof opt.costBadge === "string" ? opt.costBadge.trim() : "";
+    if (!id || !label || !costKind) continue;
+    options.push({
+      id,
+      label,
+      subtitle,
+      costKind,
+      costBadge: costBadge || (costKind === "free" ? "Free" : "Uses credits"),
+      recommended: opt.recommended === true,
+      requiresSpendConsent: opt.requiresSpendConsent === true,
+    });
+  }
+  if (options.length === 0) return null;
+
+  const notice = typeof entry.notice === "string" && entry.notice.trim() ? entry.notice.trim() : null;
+  const rememberScopeLabel = typeof entry.rememberScopeLabel === "string" && entry.rememberScopeLabel.trim()
+    ? entry.rememberScopeLabel.trim()
+    : "Remember for this lane";
+  const defaultSpendCapMinutes = typeof entry.defaultSpendCapMinutes === "number" && Number.isFinite(entry.defaultSpendCapMinutes) && entry.defaultSpendCapMinutes > 0
+    ? Math.round(entry.defaultSpendCapMinutes)
+    : APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY;
+
+  return {
+    v: 1,
+    planId,
+    intent,
+    question,
+    ...(notice ? { notice } : {}),
+    options,
+    canRemember: entry.canRemember === true,
+    rememberScopeLabel,
+    defaultSpendCapMinutes,
+  };
+}

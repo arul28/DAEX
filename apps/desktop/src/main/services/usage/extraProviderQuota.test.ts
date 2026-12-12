@@ -973,6 +973,8 @@ describe("extra provider quota polls", () => {
         readText: async () => null,
       });
       expect(result.windows.map((window) => window.percentUsed)).toEqual([4, 8, 12]);
+      expect(result.accountEmail).toBe("ada@example.com");
+      expect(result.windows[0]?.accountId).toBe("opencode:ada@example.com");
       const [url, init] = fetchImpl.mock.calls[0] ?? [];
       expect(String(url)).toBe("https://opencode.ai/zen/go/v1/usage");
       expect(JSON.stringify(init?.headers)).toContain("Bearer sk-zen-active");
@@ -1027,6 +1029,34 @@ describe("extra provider quota polls", () => {
         "https://opencode.ai/zen/go/v1/usage",
       ]);
       expect(JSON.stringify(fetchImpl.mock.calls[1]?.[1]?.headers)).toContain("Bearer sk-zen-after-reject");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves a Zen key unnamed instead of borrowing the console account's email", async () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), "ade-oc-key-no-email-"));
+    const dbDir = path.join(home, ".daex", "opencode-runtime", "xdg-v1", "data", "opencode");
+    mkdirSync(dbDir, { recursive: true });
+    const dbPath = path.join(dbDir, "opencode.db");
+    writeOpenCodeDb(dbPath, [
+      { id: "user_a", email: "console@example.com", token: "", expiry: 0, updated: 99 },
+    ], "user_a", "org_console");
+    writeOpenCodeCredentialDb(dbPath, { type: "key", key: "sk-zen-anonymous", active: 0 });
+    const fetchImpl = fetchMock({
+      usage: { rolling: { percent: 4, resetInSec: 10 }, weekly: { percent: 8 }, monthly: { percent: 12 } },
+    });
+    try {
+      const result = await pollOpenCodeQuota({ reason: "automatic" }, {
+        nowMs: NOW,
+        env: {},
+        homeDir: home,
+        platform: "darwin",
+        fetchImpl,
+        readText: async () => null,
+      });
+      expect(result.accountEmail).toBeUndefined();
+      expect(result.windows[0]?.accountId).toBe("opencode:local");
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

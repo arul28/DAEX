@@ -36,6 +36,7 @@ import { providerBrand } from "../settings/providers/providerBrand";
 import { pinnedProviderInstances } from "../settings/providers/accounts/useProviderInstances";
 import { formatSignInFailureReport } from "../settings/providers/providerDiagnosticsReport";
 import { providerActionMessage } from "../settings/providers/providerErrorMessage";
+import { retryTransientSignInCall, useSignInPoll } from "../settings/providers/signInTransport";
 import {
   SignInAccountNote,
   SignInCodePanel,
@@ -226,6 +227,8 @@ function useProviderSignInFlow(args: {
   const [flow, setFlow] = useState<Flow>(IDLE);
   /** A pasted code the machine refused; kept apart so the next poll keeps it up. */
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const aliveRef = useRef(true);
@@ -329,7 +332,7 @@ function useProviderSignInFlow(args: {
       email: null,
       message: next.phase === "failed" ? next.message ?? "The sign-in did not finish. Try again." : null,
     });
-  }, [openOnce, runsHere]);
+  }, [openOnce]);
 
   const start = useCallback((options?: { kimiRegion?: KimiLoginRegion }) => {
     stopOnHost();
@@ -337,6 +340,7 @@ function useProviderSignInFlow(args: {
     openedRef.current = null;
     attemptOpenRef.current = true;
     setSubmitError(null);
+    setReconnecting(false);
     setFlow({ ...IDLE, phase: "starting" });
     const p = pinRef.current;
     const fail = (err: unknown) => {
@@ -409,63 +413,94 @@ function useProviderSignInFlow(args: {
   // Cursor reports its sign-in page through its status: show it, and open it
   // here when the chat runs on another computer (the SDK opened it there).
   const cursorWaitingForLink = kind === "cursor" && flow.phase === "waiting" && !flow.url;
-  useEffect(() => {
-    const read = window.ade?.ai?.cursorAuthStatus;
-    if (!cursorWaitingForLink || !read) return undefined;
-    const seq = seqRef.current;
-    const timer = window.setInterval(() => {
-      void read(pinRef.current).then((status) => {
+  useSignInPoll({
+    active: cursorWaitingForLink && Boolean(window.ade?.ai?.cursorAuthStatus),
+    intervalMs: POLL_MS,
+    poll: async () => {
+      const read = window.ade?.ai?.cursorAuthStatus;
+      if (!read) return;
+      const seq = seqRef.current;
+      try {
+        const status = await read(pinRef.current);
         const url = signInPageUrl(status?.loginUrl);
         if (!url || seq !== seqRef.current || !aliveRef.current) return;
         openOnce(`cursor:${seq}`, url, true);
         setFlow((prev) => (prev.phase === "waiting" ? { ...prev, url } : prev));
-      }).catch(() => undefined);
-    }, POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [cursorWaitingForLink, openOnce]);
+      } catch {
+        return false;
+      }
+    },
+  });
 
-  // Poll the machine's sign-in while it runs.
-  useEffect(() => {
-    if (kind === "cursor" || (flow.phase !== "waiting" && flow.phase !== "verifying")) return undefined;
-    const open = loginRef.current;
-    if (!open?.live) return undefined;
-    const seq = seqRef.current;
-    const p = pinRef.current;
-    const timer = window.setTimeout(() => {
-      const read = kind === "account"
-        ? pinnedProviderInstances(p)?.loginStatus?.({ loginId: open.id }).then((next) => applyHost(seq, next, true))
-        : kind === "cli"
-          ? window.ade?.ai?.cliLoginStatus?.({ loginId: open.id }, p).then((next) => applyHost(seq, next, false))
-          : window.ade?.ai?.antigravitySignInStatus?.(p).then((next) => applyAntigravity(seq, next));
-      void read?.catch((err: unknown) => {
-        if (seq !== seqRef.current || !aliveRef.current) return;
-        loginRef.current = null;
-        setFlow({ ...IDLE, phase: "failed", message: providerActionMessage(err, "Lost track of that sign-in.") });
-      });
-    }, POLL_MS);
-    return () => window.clearTimeout(timer);
-  }, [applyAntigravity, applyHost, flow, kind]);
-
-  const submitCode = useCallback(async (code: string) => {
-    const open = loginRef.current;
-    const trimmed = code.trim();
-    if (!open?.live || !trimmed) return;
-    const seq = seqRef.current;
-    const p = pinRef.current;
-    setSubmitError(null);
-    try {
+  // Poll the machine's sign-in while it runs. Pauses while the tab is hidden
+  // (e.g. approving in another browser tab) and wakes immediately on return.
+  // Transient transport/reconnect errors keep the flow & paste box alive.
+  const pollActive = kind !== "cursor" && (flow.phase === "waiting" || flow.phase === "verifying");
+  useSignInPoll({
+    active: pollActive,
+    intervalMs: POLL_MS,
+    onReconnecting: setReconnecting,
+    onError: (err) => {
+      if (!aliveRef.current) return;
+      loginRef.current = null;
+      setFlow({ ...IDLE, phase: "failed", message: providerActionMessage(err, "Lost track of that sign-in.") });
+    },
+    poll: async () => {
+      const open = loginRef.current;
+      if (!open?.live) return;
+      const seq = seqRef.current;
+      const p = pinRef.current;
       if (kind === "account") {
-        const next = await pinnedProviderInstances(p)?.loginSubmitCode?.({ loginId: open.id, code: trimmed });
+        const next = await pinnedProviderInstances(p)?.loginStatus?.({ loginId: open.id });
         if (next) applyHost(seq, next, true);
       } else if (kind === "cli") {
-        const next = await window.ade?.ai?.cliLoginSubmitCode?.({ loginId: open.id, code: trimmed }, p);
+        const next = await window.ade?.ai?.cliLoginStatus?.({ loginId: open.id }, p);
         if (next) applyHost(seq, next, false);
       } else if (kind === "antigravity") {
-        applyAntigravity(seq, await window.ade?.ai?.antigravitySignInComplete?.({ flowId: open.id, callbackUrl: trimmed }, p) ?? null);
+        const next = await window.ade?.ai?.antigravitySignInStatus?.(p);
+        if (next) applyAntigravity(seq, next);
+        else if (seq === seqRef.current && aliveRef.current) return false;
       }
+    },
+  });
+
+  const submitCode = useCallback(async (code: string): Promise<boolean> => {
+    const open = loginRef.current;
+    const trimmed = code.trim();
+    if (!open?.live || !trimmed) return false;
+    const seq = seqRef.current;
+    const p = pinRef.current;
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      await retryTransientSignInCall(
+        async () => {
+          if (kind === "account") {
+            const next = await pinnedProviderInstances(p)?.loginSubmitCode?.({ loginId: open.id, code: trimmed });
+            if (next) applyHost(seq, next, true);
+          } else if (kind === "cli") {
+            const next = await window.ade?.ai?.cliLoginSubmitCode?.({ loginId: open.id, code: trimmed }, p);
+            if (next) applyHost(seq, next, false);
+          } else if (kind === "antigravity") {
+            applyAntigravity(seq, await window.ade?.ai?.antigravitySignInComplete?.({ flowId: open.id, callbackUrl: trimmed }, p) ?? null);
+          }
+        },
+        {
+          isCancelled: () => seq !== seqRef.current || !aliveRef.current,
+          onRetry: () => {
+            if (seq === seqRef.current && aliveRef.current) setReconnecting(true);
+          },
+        },
+      );
+      if (seq === seqRef.current && aliveRef.current) setReconnecting(false);
+      return true;
     } catch (err) {
-      if (seq !== seqRef.current || !aliveRef.current) return;
+      if (seq !== seqRef.current || !aliveRef.current) return false;
+      setReconnecting(false);
       setSubmitError(providerActionMessage(err, "That code was not accepted."));
+      return false;
+    } finally {
+      if (seq === seqRef.current && aliveRef.current) setSubmitting(false);
     }
   }, [applyAntigravity, applyHost, kind]);
 
@@ -473,11 +508,13 @@ function useProviderSignInFlow(args: {
     endAttempt("cancelled");
     stopOnHost();
     seqRef.current += 1;
+    setReconnecting(false);
+    setSubmitting(false);
     setSubmitError(null);
     setFlow(IDLE);
   }, [endAttempt, stopOnHost]);
 
-  return { flow, submitError, start, submitCode, cancel };
+  return { flow, submitError, submitting, reconnecting, start, submitCode, cancel };
 }
 
 /** The provider's flat mark: its brand logo where it has one, else ADE's. */
@@ -534,7 +571,7 @@ export function ProviderSignInComposer({
   // The machine inside a sentence or the chip: "this computer" for the local
   // one (never its stored "This computer"), else its own name.
   const where = signInMachineWords(runsHere || machineName === THIS_MACHINE_NAME, machineName);
-  const { flow, submitError, start, submitCode, cancel } = useProviderSignInFlow({
+  const { flow, submitError, submitting, reconnecting, start, submitCode, cancel } = useProviderSignInFlow({
     provider: need.provider,
     kind: spec.kind,
     pin,
@@ -594,7 +631,9 @@ export function ProviderSignInComposer({
 
   const submit = useCallback(() => {
     const value = code;
-    void submitCode(value).then(() => setCode((current) => (current === value ? "" : current)));
+    void submitCode(value).then((ok) => {
+      if (ok) setCode((current) => (current === value ? "" : current));
+    });
   }, [code, submitCode]);
 
   // Enter opens the sign-in page (and copies the code) while the card waits.
@@ -692,10 +731,11 @@ export function ProviderSignInComposer({
             {flow.awaitingCode ? (
               <SignInPasteBox
                 label={pasteLabel}
-                placeholder={spec.kind === "antigravity" ? "http://127.0.0.1:…/?state=…&code=…" : "Paste the code here"}
+                placeholder={spec.kind === "antigravity" ? "Paste the code or address" : "Paste the code here"}
                 value={code}
                 onChange={setCode}
                 onSubmit={submit}
+                submitting={submitting}
                 submitLabel={spec.kind === "antigravity" ? "Continue" : "Submit"}
                 autoFocus
                 testId="provider-sign-in-code"
@@ -754,11 +794,13 @@ export function ProviderSignInComposer({
           <div className="ade-sis-status-row">
               <span className="ade-sis-footer-status" role="status">
                 <SpinnerGap size={13} weight="bold" className="motion-safe:animate-spin" />
-                {stage === "starting"
-                  ? "Starting the sign-in…"
-                  : stage === "verifying"
-                    ? "Checking the sign-in…"
-                    : host ? `Waiting for ${host}…` : "Waiting for the browser…"}
+                {reconnecting
+                  ? `Reconnecting to ${where}…`
+                  : stage === "starting"
+                    ? "Starting the sign-in…"
+                    : stage === "verifying"
+                      ? "Checking the sign-in…"
+                      : host ? `Waiting for ${host}…` : "Waiting for the browser…"}
               </span>
               <button type="button" className="ade-icc-link ade-icc-link-dim" onClick={cancel}>Cancel</button>
           </div>

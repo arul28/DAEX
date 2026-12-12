@@ -240,7 +240,7 @@ describe("createAgentChatService", () => {
       expect(startParams?.reasoning_effort).toBeUndefined();
     });
 
-    it("routes new Codex chats to GPT-6.2 Sol with its low default", async () => {
+    it("routes new Codex chats to GPT-6.3 Astra with its medium default", async () => {
       const { service } = createService();
       const session = await service.createSession({
         laneId: "lane-1",
@@ -249,9 +249,9 @@ describe("createAgentChatService", () => {
       });
 
       expect(session).toMatchObject({
-        model: "gpt-6.2-sol",
-        modelId: "openai/gpt-6.2-sol",
-        reasoningEffort: "low",
+        model: "gpt-6.3-astra",
+        modelId: "openai/gpt-6.3-astra",
+        reasoningEffort: "medium",
       });
       await service.sendMessage({ sessionId: session.id, text: "Reply only OK." });
       await vi.waitFor(() => {
@@ -260,13 +260,13 @@ describe("createAgentChatService", () => {
 
       const threadStart = mockState.codexRequestPayloads.find((payload) => payload.method === "thread/start");
       expect(threadStart?.params).toMatchObject({
-        model: "gpt-6.2-sol",
-        config: { model_reasoning_effort: "low" },
+        model: "gpt-6.3-astra",
+        config: { model_reasoning_effort: "medium" },
       });
       const turnStart = mockState.codexRequestPayloads.find((payload) => payload.method === "turn/start");
       expect(turnStart?.params).toMatchObject({
-        model: "gpt-6.2-sol",
-        effort: "low",
+        model: "gpt-6.3-astra",
+        effort: "medium",
       });
     });
 

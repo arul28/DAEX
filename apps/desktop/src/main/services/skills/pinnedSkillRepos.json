@@ -24,5 +24,36 @@
       "expo-app-clip",
       "expo-upgrade"
     ]
+  },
+  "asc-skills": {
+    "repository": "https://github.com/rorkai/app-store-connect-cli-skills",
+    "repo": "rorkai/app-store-connect-cli-skills",
+    "branch": "main",
+    "commit": "945adb1c60371a792bf10c7fdc2c4dbae3d5795f",
+    "skillsPath": "skills",
+    "licensePath": "LICENSE",
+    "skills": [
+      "asc-ad-hoc-distribution",
+      "asc-analytics-reports",
+      "asc-aso-audit",
+      "asc-build-lifecycle",
+      "asc-crash-triage",
+      "asc-id-resolver",
+      "asc-in-app-events",
+      "asc-localize-metadata",
+      "asc-metadata-sync",
+      "asc-notarization",
+      "asc-ppp-pricing",
+      "asc-release-flow",
+      "asc-revenuecat-catalog-sync",
+      "asc-screenshot-resize",
+      "asc-shots-pipeline",
+      "asc-submission-health",
+      "asc-subscription-localization",
+      "asc-testflight-orchestration",
+      "asc-whats-new-writer",
+      "asc-workflow",
+      "asc-xcode-build"
+    ]
   }
 }

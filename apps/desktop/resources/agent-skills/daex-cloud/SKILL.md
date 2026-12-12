@@ -176,21 +176,17 @@ warnings; using the computer, or "Keep it" in Settings › DAEX Cloud, keeps it.
 
 ## 6. The DAEX Cloud iPhone
 
-`iphone` is in the status only when the account has the DAEX Cloud iPhone.
-Without it, the account has none: don't offer it. With it,
-`daex devices use ios@cloud`, then `daex apple …` (daex-apple).
-On a DAEX Cloud Mac it is no choice: that Mac runs the simulator itself (`daex apple` as it is).
+`iphone` is in `daex cloud status` only when the account has the DAEX Cloud
+iPhone. Let `daex apple plan <preview|test|ship> --ask --text` handle target
+selection and spend consent (never spend credits silently, and on a DAEX Cloud
+Mac run `daex apple` directly on that Mac's own simulator).
 
-- Free plan includes Cloud iPhone Kind A (including `tunnel` for `daex expo
-  preview --machine cloud` with Expo Go + Fast Refresh); paid plans also unlock
-  Kind B abilities (see **daex-apple**).
-- It spends the account's credits while it runs, building included — read live
-  rates and usage from `daex cloud status --text` (`credits.iphonePerMinute`,
-  `iphone.creditsUsed`, `iphone.resetsAt`) and remaining minutes / idle stop
-  timers from `daex apple status --text`. When the credits run out the phone
-  stops, unless extra credits are on (paid plans). Free never charges a card.
-- It stops automatically after its idle timeout and at the session cap (see
-  `daex apple status --text`). Always run `daex apple stop` when done.
+- Read live credit rates and usage from `daex cloud status --text`
+  (`credits.iphonePerMinute`, `iphone.creditsUsed`, `iphone.resetsAt`) and live
+  capabilities / idle stop timers from `daex apple status --text`. Free never
+  charges a card.
+- For Cloud iPhone abilities, tunnels, and spend discipline, see **daex-apple**
+  (`references/cloud-iphone.md`). Always run `daex apple stop` when done.
 
 ## 7. Recommendations (DAEX Cloud Free)
 

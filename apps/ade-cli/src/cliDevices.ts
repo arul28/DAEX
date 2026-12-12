@@ -242,6 +242,9 @@ export async function withChatDeviceChoice(parsed: ParsedCli): Promise<{ parsed:
   if (parsed.command[0]?.toLowerCase() === "expo" && (sub === "init" || sub === "skills")) return asTyped;
   // A hand-off is the chat's, on the brain that runs it, whichever device the chat uses.
   if (sub === "handoff" || sub === "hand-off") return asTyped;
+  // Signed App Store release targets this Mac unless `--machine <Mac|cloud>` is passed explicitly,
+  // so a chat's simulator choice (`ios@cloud` or a peer Mac) never hijacks a local release.
+  if (kind === "ios" && sub === "release") return asTyped;
   let sources: ChatDeviceSources;
   try {
     sources = await withTimeout(callChatDeviceAction(options, "getDeviceSources", {}, CHOICE_READ_TIMEOUT_MS), CHOICE_READ_TIMEOUT_MS + 1_000, `This machine's ${BRAND.NAME}`);

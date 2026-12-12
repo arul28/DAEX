@@ -283,6 +283,7 @@ import {
 } from "../../../shared/projectSecretRequest";
 import { IntegrationConnectComposer } from "./IntegrationConnectCard";
 import { CloudLaneApprovalComposer } from "./CloudLaneApprovalCard";
+import { ApplePlanComposer } from "./ApplePlanCard";
 import { ComposioConnectComposer, ConnectionApprovalComposer } from "./ConnectionApprovalCard";
 import { AgentCardComposer, McpServerRequestComposer } from "./LazyMcpServerCard";
 import { agentCardForRequest, type AgentCardV1 } from "../../../shared/agentCard";
@@ -11093,6 +11094,21 @@ function AgentChatComposerImpl({
         if (askQuestionRequest && nativeCard?.kind === "cloud-lane-approval") {
           return (
             <CloudLaneApprovalComposer
+              key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
+              request={askQuestionRequest}
+              card={nativeCard.card}
+              responding={approvalResponding ?? false}
+              error={pendingInputError ?? null}
+              chatProvider={sessionProvider}
+              onAnswer={(answers) => { void onApproval("accept", null, answers); }}
+              onDecline={() => { void onApproval("decline"); }}
+            />
+          );
+        }
+
+        if (askQuestionRequest && nativeCard?.kind === "apple-plan") {
+          return (
+            <ApplePlanComposer
               key={askQuestionRequest.itemId ?? askQuestionRequest.requestId}
               request={askQuestionRequest}
               card={nativeCard.card}

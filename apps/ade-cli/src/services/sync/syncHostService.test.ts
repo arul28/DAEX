@@ -6359,12 +6359,18 @@ describe("CTO-gated Linear sync commands", () => {
         "appStoreConnect.verify",
         "appStoreConnect.disconnect",
         "appStoreConnect.setWhere",
+        "appStoreConnect.setDefaultTeam",
+        "appStoreConnect.removeTeam",
+        "appStoreConnect.setProjectTeam",
       ]);
       const controllerAllowedActions = new Set<string>([
         "appStoreConnect.connect",
         "appStoreConnect.verify",
         "appStoreConnect.disconnect",
         "appStoreConnect.setWhere",
+        "appStoreConnect.setDefaultTeam",
+        "appStoreConnect.removeTeam",
+        "appStoreConnect.setProjectTeam",
         "cloud.restoreKeptLane",
         "github.setAccountCredentialOnComputer",
         "laneShare.create",

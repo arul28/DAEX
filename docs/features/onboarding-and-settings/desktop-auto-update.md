@@ -112,7 +112,12 @@ playbook](../../playbooks/update-gate.md).
 **macOS**: `electron-updater` with the ZIP target. `autoDownload` is off so
 DAEX can preflight size and free space first; differential downloads are off.
 After download, Squirrel.Mac fetches the ZIP through a loopback server and
-ShipIt replaces and relaunches the app. Volume checks: the updater cache before
+ShipIt replaces and relaunches the app. `apps/desktop/package.json` sets
+`NSAppSleepDisabled: true` in `build.mac.extendInfo` (checked by
+`validate-mac-artifacts.mjs`) so macOS App Nap does not suspend Electron's main
+runloop and wedge local IPC servers (`desktop-bridge.sock`, `gh-token-*.sock`)
+while unattended or display-locked, without blocking normal display/system
+sleep. Volume checks: the updater cache before
 download, `process.execPath` before install. The launchd plist keeps
 `ThrottleInterval` at 10 s as crash-loop protection during `.app` swaps, while
 intentional updates and takeovers use `launchctl kickstart -k`
@@ -639,6 +644,16 @@ work; this section is the wire contract it reads.
   updater to Node `http`/`https` for the rest of the launch
   (`updaterNetRecovery.ts`; logs `autoUpdate.net_wedge_detected` /
   `_recovered`).
+- **Wedged desktop bridge on remote update**: before waiting up to 90 s on
+  `app_update.install` or `app_update.switchTrack`,
+  `apps/ade-cli/src/services/runtime/desktopAppUpdateBridge.ts` runs a fast 5 s
+  `app_update.status` liveness probe on the connected socket. Any JSON-RPC error
+  reply (such as `methodNotFound` on an older app or a build without an
+  updater) proves the bridge is alive and proceeds normally. If the probe times
+  out (the OS kernel accepted `connect()` into the listen backlog while
+  Electron's event loop was wedged), the brain fails fast with a clear restart
+  message, logs `brain.desktop_bridge_unresponsive` (warn), and captures a
+  scrubbed Sentry warning (`desktop_bridge_unresponsive_on_remote_update`).
 - **Quit deadline** during handoff: a soft mark at 10 s, 15 s after Squirrel
   signals staging complete, and a hard bound of 5 min on macOS (60 s
   elsewhere). Escalation logs `autoUpdate.quit_escalated` and calls

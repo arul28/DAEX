@@ -25,12 +25,14 @@
  */
 import {
   CLOUD_PHONE_ABILITY_WORDS,
+  CLOUD_PHONE_DEFAULT_SLOT,
   CLOUD_PHONE_PROVIDER_DEVICES,
   CLOUD_PHONE_BUILD_GAP_MS,
   CLOUD_PHONE_BUILD_NEED_WORDS,
   CLOUD_PHONE_PROVIDER_ABILITIES,
   cloudPhoneLacks,
   isCloudPhoneProvider,
+  normalizeCloudPhoneSlot,
   providersNeverBuilding,
   type CloudPhoneAbility,
   type CloudPhoneBuildNeed,
@@ -166,6 +168,10 @@ const INSTEAD: Readonly<Record<CloudPhoneAbility, string>> = {
   pinch: "use the app's own zoom buttons or a double tap",
   foldBook: "fold it open (daex apple fold open) for the inner screen flat",
   tunnel: "use a development server the app can already reach",
+  network: "inspect network traffic through the app's logs or a local proxy",
+  a11yAudit: "audit accessibility on a Mac with Accessibility Inspector",
+  a11ySettings: "change accessibility settings on a Mac simulator",
+  deviceState: "inspect UserDefaults and SQLite files on a Mac simulator",
 };
 
 /** "a Mac's simulator ...; or ...": what to try instead of `lacking`, with its limits. */
@@ -185,7 +191,14 @@ function insteadWords(lacking: readonly CloudPhoneAbility[]): string {
 export function routeForNeeds(
   env: CloudEnv,
   route: PhoneRoute,
-  { needs, device, free, revylOpen, drives }: { needs: readonly CloudPhoneAbility[]; device?: CloudPhoneDevice; free: boolean; revylOpen: boolean; drives: (provider: CloudPhoneProvider) => boolean },
+  { needs, device, free, revylOpen, drives, strict = false }: {
+    needs: readonly CloudPhoneAbility[];
+    device?: CloudPhoneDevice;
+    free: boolean;
+    revylOpen: boolean;
+    drives: (provider: CloudPhoneProvider) => boolean;
+    strict?: boolean;
+  },
 ): PhoneRoute | Response {
   if (!needs.length && !device) return route;
   const what = needs.length ? abilityWords(needs) : "";
@@ -194,9 +207,14 @@ export function routeForNeeds(
   if (route.reason === "choice") {
     const picked = route.order[0]!;
     if (canDo(picked, needs, device)) return route;
-    return fail("phone_lacks", `The cloud iPhone you picked for testing can't ${asked}. Pick Auto (daex cloud phone-provider auto) to get one that can.`, 409);
+    if (strict) {
+      return fail("phone_lacks", `The cloud iPhone you picked for testing can't ${asked}. Pick Auto (daex cloud phone-provider auto) to get one that can.`, 409);
+    }
+    // Soft preference fallback: when the tester's preferred provider genuinely lacks the requested capability,
+    // fall back cleanly to another startable provider that supports it (still honoring plan gating).
+  } else if (route.order.every((provider) => canDo(provider, needs, device)) && route.order.length) {
+    return route;
   }
-  if (route.order.every((provider) => canDo(provider, needs, device)) && route.order.length) return route;
   const startable = PROVIDER_ORDER.filter((provider) => PHONE_PROVIDERS[provider].canStart(env) && drives(provider));
   const capable = startable.filter((provider) => canDo(provider, needs, device));
   if (!capable.length) {
@@ -206,7 +224,7 @@ export function routeForNeeds(
     return fail("phone_lacks", `No DAEX Cloud iPhone can ${asked} at once. Do it in two goes: leave out what needs ${abilityWords(lacking)}, and do that on its own phone (daex apple stop, then run it again). ${insteadWords(lacking)}`, 409);
   }
   if (free) {
-    if (capable.includes("nomac")) return { ...route, order: ["nomac"] };
+    if (capable.includes("nomac")) return { ...route, order: ["nomac"], reason: route.reason === "choice" ? "need" : route.reason };
     const lacking = cloudPhoneLacks("nomac", needs);
     return fail(
       "phone_needs_paid",
@@ -219,18 +237,18 @@ export function routeForNeeds(
     const lacking = cloudPhoneLacks("nomac", needs);
     return fail("phone_busy", `The DAEX Cloud iPhone that can ${asked} is busy for this account right now. Try again later. ${insteadWords(lacking)}`, 503);
   }
-  // A paid start that goes past NoMac for a need: a refusal there is the provider's own answer, never the busy one.
+  // A paid start that goes past the preferred/default provider for a need: a refusal there is the provider's own answer, never the busy one.
   return { order, reason: order[0] === route.order[0] ? route.reason : "need", busy: order.includes("nomac") ? route.busy : null };
 }
 
 /**
  * With no phone running, what a new phone can do on this plan beyond the
  * route's first when a start needs it (`onRequest`), and what only a paid
- * plan's can (`paidOnly`). A tester's pick never moves: both empty.
+ * plan's can (`paidOnly`). With soft preference fallback, even a tester's pick
+ * reaches the other provider's abilities on request.
  */
 export function abilitiesByRequest(env: CloudEnv, picked: CloudPhoneProvider | null, free: boolean): { onRequest: CloudPhoneAbility[]; paidOnly: CloudPhoneAbility[] } {
-  if (picked) return { onRequest: [], paidOnly: [] };
-  const first = nextAbilities(env, null);
+  const first = nextAbilities(env, picked);
   const startable = PROVIDER_ORDER.filter((provider) => PHONE_PROVIDERS[provider].canStart(env));
   const beyond = (providers: readonly CloudPhoneProvider[]): CloudPhoneAbility[] =>
     [...new Set(providers.flatMap((provider) => CLOUD_PHONE_PROVIDER_ABILITIES[provider]))].filter((ability) => !first.includes(ability));
@@ -252,20 +270,35 @@ export function nextAbilities(env: CloudEnv, picked: CloudPhoneProvider | null):
  * nobody drove has ended on its idle limit (a start's few minutes plus
  * `CLOUD_PHONE_IDLE_SECONDS`).
  */
-const UNSURE_START_MS = 15 * 60_000;
+export const UNSURE_START_MS = 15 * 60_000;
 
-/** The account's lost start (migration 0057): the provider and when. */
+/** The account's lost start (migration 0057): the provider (and optional `:slot`) and when. */
 type UnsureStart = { phone_start_unsure?: string | null; phone_start_unsure_at?: number | null };
 
-/** A start whose answer was lost may still have a phone coming up: the next start is its retry. */
-const unsureStartHeld = (account: UnsureStart, now: number): boolean =>
-  isCloudPhoneProvider(account.phone_start_unsure) && (account.phone_start_unsure_at ?? 0) > now - UNSURE_START_MS;
+export function encodeUnsureStart(provider: CloudPhoneProvider, slot: string): string {
+  return slot === CLOUD_PHONE_DEFAULT_SLOT ? provider : `${provider}:${slot}`;
+}
 
-/** The route held to the provider a lost start may have made a phone at, or refused when it can't go there. */
-export function heldToUnsureStart(route: PhoneRoute, account: UnsureStart, now: number): PhoneRoute | Response {
-  const unsure = account.phone_start_unsure;
-  if (!unsureStartHeld(account, now) || !isCloudPhoneProvider(unsure)) return route;
-  if (route.order.includes(unsure)) return { ...route, order: [unsure] };
+function parseUnsureStart(raw: string | null | undefined): { provider: CloudPhoneProvider; slot: string } | null {
+  if (typeof raw !== "string" || !raw) return null;
+  const colon = raw.indexOf(":");
+  if (colon === -1) return isCloudPhoneProvider(raw) ? { provider: raw, slot: CLOUD_PHONE_DEFAULT_SLOT } : null;
+  const provider = raw.slice(0, colon);
+  const slot = normalizeCloudPhoneSlot(raw.slice(colon + 1));
+  return isCloudPhoneProvider(provider) && slot ? { provider, slot } : null;
+}
+
+/** Active lost start (`provider` + `slot`) still within its recovery window, or null. */
+export function unsureStartOf(account: UnsureStart, now: number): { provider: CloudPhoneProvider; slot: string } | null {
+  if ((account.phone_start_unsure_at ?? 0) <= now - UNSURE_START_MS) return null;
+  return parseUnsureStart(account.phone_start_unsure);
+}
+
+/** The route held to the provider a lost start may have made a phone at (for the same slot), or refused when it can't go there. */
+export function heldToUnsureStart(route: PhoneRoute, account: UnsureStart, now: number, slot: string = CLOUD_PHONE_DEFAULT_SLOT): PhoneRoute | Response {
+  const unsure = unsureStartOf(account, now);
+  if (!unsure || unsure.slot !== slot) return route;
+  if (route.order.includes(unsure.provider)) return { ...route, order: [unsure.provider] };
   return fail("phone_unavailable", "Your last DAEX Cloud iPhone start didn't finish answering, and that phone may still be coming up. Try again in a few minutes.", 503);
 }
 
@@ -273,27 +306,52 @@ type StartInput = Parameters<PhoneProviderServer["start"]>[1];
 
 /**
  * A start's answer that says no phone was made (refused: a bad key, no
- * credit, full, busy), so the next provider may try. A 502 or 504 (a 5xx, a
- * timeout, a throw) may hide a phone the provider made anyway; starting a
- * second one there would bill both, so that answer is final.
+ * credit, full, busy), so the next provider may try. A 502/504 (timeout/5xx)
+ * or 409 (already running/starting/conflict) may mean a phone is ALREADY running
+ * or coming up; failing over to a second provider there would bill both, so it is final.
  */
-const definitelyRefused = (answer: Response): boolean => answer.status !== 502 && answer.status !== 504;
+export const definitelyRefused = (answer: Response): boolean => answer.status !== 502 && answer.status !== 504 && answer.status !== 409;
+
+export type StartReservationRow = {
+  user_id: string;
+  slot: string;
+  provider: string;
+  device: string | null;
+  idempotency_key: string;
+  label?: string | null;
+  provider_phone_id?: string | null;
+  requested_minutes?: number | null;
+  rate_milli?: number | null;
+  deleted_tombstone?: number;
+  attempts?: number;
+  next_attempt_at?: number;
+  claim_token?: string | null;
+  claim_until?: number | null;
+  created_at: number;
+  updated_at: number;
+};
 
 /**
  * Starts the phone on the first provider of the route that starts one. One
  * that definitely refused hands the start to the next; the last answer is
  * the reply. `reason` is `failover` when the phone started past the route's
  * first provider.
+ *
+ * Persists a durable provider-specific start reservation + `phone_start_unsure`
+ * BEFORE dispatching to the provider, reads back the persisted reservation as the
+ * single authoritative dispatch identity (provider, device, minutes, idempotency_key),
+ * and leaves it in place on success so `phones.ts` clears it atomically with `savePhone`.
  */
 export async function startOnRoute(
   env: CloudEnv,
   route: PhoneRoute,
   userId: string,
-  input: StartInput,
+  input: StartInput & { rateMilli?: number | null },
+  options: { priorUnsure?: { provider: CloudPhoneProvider; slot: string } | null; existingReservation?: StartReservationRow | null } = {},
 ): Promise<
-  { started: { session: PhoneSession; reused: boolean }; provider: CloudPhoneProvider; reason: PhoneRoute["reason"] | "failover" } | Response
+  { started: { session: PhoneSession; reused: boolean }; provider: CloudPhoneProvider; reason: PhoneRoute["reason"] | "failover"; reservation: StartReservationRow } | Response
 > {
-  const answer = await startAlongRoute(env, route, userId, input);
+  const answer = await startAlongRoute(env, route, userId, input, options);
   // A phone with no fallback left: a refusal (never a lost answer, which may hide a phone) reads as busy.
   if (answer instanceof Response && route.busy && definitelyRefused(answer)) {
     logCloud("cloud.phone_start_busy", { userId, status: answer.status, plan: route.busy });
@@ -306,26 +364,216 @@ async function startAlongRoute(
   env: CloudEnv,
   route: PhoneRoute,
   userId: string,
-  input: StartInput,
+  input: StartInput & { rateMilli?: number | null },
+  options: { priorUnsure?: { provider: CloudPhoneProvider; slot: string } | null; existingReservation?: StartReservationRow | null } = {},
 ): Promise<
-  { started: { session: PhoneSession; reused: boolean }; provider: CloudPhoneProvider; reason: PhoneRoute["reason"] | "failover" } | Response
+  { started: { session: PhoneSession; reused: boolean }; provider: CloudPhoneProvider; reason: PhoneRoute["reason"] | "failover"; reservation: StartReservationRow } | Response
 > {
   let refused: Response | null = null;
+  const freshThreshold = input.now - UNSURE_START_MS;
   for (const [index, provider] of route.order.entries()) {
-    const started = await PHONE_PROVIDERS[provider].start(env, input).catch((error: unknown) => {
-      reportCloudFailure("cloud.phone_start_threw", { userId, provider, message: error instanceof Error ? error.message : "unknown" }, "cloud-phone");
+    const existing = options.existingReservation
+      && options.existingReservation.provider === provider
+      && (options.existingReservation.deleted_tombstone ?? 0) === 0
+      && options.existingReservation.updated_at > freshThreshold
+      ? options.existingReservation
+      : null;
+    const hadPriorUnsure = options.priorUnsure?.provider === provider && options.priorUnsure.slot === input.slot;
+    const effectiveRequestedDevice: CloudPhoneDevice = input.device ?? "iphone";
+    const proposedKey = existing?.idempotency_key ?? `ade-phone-${userId}-${input.slot}-${input.lastPhoneId ?? "first"}-${crypto.randomUUID()}`;
+    const encodedUnsure = encodeUnsureStart(provider, input.slot);
+    // Persist the pending start reservation atomically fenced on:
+    // 1. Live account (`deleted_at is null`),
+    // 2. Absence of any active StoreKit mutation lock for Revyl starts (#25 — eliminates check-then-insert TOCTOU!),
+    // 3. Absence of an active cron reconciliation claim (`claim_until <= now`) (#6),
+    // 4. Never overwriting an unresolved reservation that already recorded a `provider_phone_id` (age alone must not erase billable history!),
+    // and read back the persisted reservation in the SAME D1 batch as the single authoritative dispatch identity (#5).
+    const isRevyl = provider === "revyl" ? 1 : 0;
+    const nextAttemptDelayMs = 6 * 60_000;
+    const [resInsert, accountFence, persistedRes, activeLockRes] = await env.DB.batch([
+      env.DB.prepare(`
+        insert into cloud_phone_start_reservations (
+          user_id, slot, provider, device, idempotency_key, label, provider_phone_id, requested_minutes, rate_milli,
+          deleted_tombstone, attempts, next_attempt_at, created_at, updated_at
+        )
+        select ?, ?, ?, ?, ?, ?, null, ?, ?, 0, 0, ?, ?, ?
+        where exists (select 1 from cloud_accounts where user_id = ? and deleted_at is null)
+          and (? = 0 or not exists (select 1 from cloud_phone_storekit_locks where user_id = ? and locked_until > ?))
+        on conflict(user_id, slot) do update set
+          provider = case
+            when cloud_phone_start_reservations.deleted_tombstone = 0
+              and cloud_phone_start_reservations.provider_phone_id is not null
+              then cloud_phone_start_reservations.provider
+            else excluded.provider
+          end,
+          device = case
+            when cloud_phone_start_reservations.deleted_tombstone = 0
+              and (
+                cloud_phone_start_reservations.provider_phone_id is not null
+                or (cloud_phone_start_reservations.provider = excluded.provider and cloud_phone_start_reservations.updated_at > ?)
+              )
+              then coalesce(cloud_phone_start_reservations.device, excluded.device)
+            else excluded.device
+          end,
+          idempotency_key = case
+            when cloud_phone_start_reservations.deleted_tombstone = 0
+              and (
+                cloud_phone_start_reservations.provider_phone_id is not null
+                or (cloud_phone_start_reservations.provider = excluded.provider and cloud_phone_start_reservations.updated_at > ?)
+              )
+              then cloud_phone_start_reservations.idempotency_key
+            else excluded.idempotency_key
+          end,
+          label = case
+            when cloud_phone_start_reservations.deleted_tombstone = 0
+              and (
+                cloud_phone_start_reservations.provider_phone_id is not null
+                or (cloud_phone_start_reservations.provider = excluded.provider and cloud_phone_start_reservations.updated_at > ?)
+              )
+              then coalesce(cloud_phone_start_reservations.label, excluded.label)
+            else excluded.label
+          end,
+          provider_phone_id = case
+            when cloud_phone_start_reservations.deleted_tombstone = 0
+              and (
+                cloud_phone_start_reservations.provider_phone_id is not null
+                or (cloud_phone_start_reservations.provider = excluded.provider and cloud_phone_start_reservations.updated_at > ?)
+              )
+              then cloud_phone_start_reservations.provider_phone_id
+            else null
+          end,
+          requested_minutes = case
+            when cloud_phone_start_reservations.deleted_tombstone = 0
+              and (
+                cloud_phone_start_reservations.provider_phone_id is not null
+                or (cloud_phone_start_reservations.provider = excluded.provider and cloud_phone_start_reservations.updated_at > ?)
+              )
+              then coalesce(cloud_phone_start_reservations.requested_minutes, excluded.requested_minutes)
+            else excluded.requested_minutes
+          end,
+          rate_milli = case
+            when cloud_phone_start_reservations.deleted_tombstone = 0
+              and (
+                cloud_phone_start_reservations.provider_phone_id is not null
+                or (cloud_phone_start_reservations.provider = excluded.provider and cloud_phone_start_reservations.updated_at > ?)
+              )
+              then coalesce(cloud_phone_start_reservations.rate_milli, excluded.rate_milli)
+            else excluded.rate_milli
+          end,
+          deleted_tombstone = 0,
+          next_attempt_at = max(cloud_phone_start_reservations.next_attempt_at, excluded.next_attempt_at),
+          created_at = case
+            when cloud_phone_start_reservations.deleted_tombstone = 0
+              and (
+                cloud_phone_start_reservations.provider_phone_id is not null
+                or (cloud_phone_start_reservations.provider = excluded.provider and cloud_phone_start_reservations.updated_at > ?)
+              )
+              then cloud_phone_start_reservations.created_at
+            else excluded.created_at
+          end,
+          updated_at = excluded.updated_at
+        where (cloud_phone_start_reservations.claim_until is null or cloud_phone_start_reservations.claim_until <= ?)
+          and (? = 0 or not exists (select 1 from cloud_phone_storekit_locks where user_id = ? and locked_until > ?))
+      `).bind(
+        userId, input.slot, provider, effectiveRequestedDevice, proposedKey, provider === "nomac" ? input.label : null,
+        input.minutes, input.rateMilli ?? null, input.now + nextAttemptDelayMs, input.now, input.now,
+        userId, isRevyl, userId, input.now,
+        freshThreshold, freshThreshold, freshThreshold, freshThreshold, freshThreshold, freshThreshold, freshThreshold,
+        input.now, isRevyl, userId, input.now,
+      ),
+      env.DB.prepare(`
+        update cloud_accounts set phone_start_unsure = ?, phone_start_unsure_at = ?
+        where user_id = ? and deleted_at is null
+          and (? = 0 or not exists (select 1 from cloud_phone_storekit_locks where user_id = ? and locked_until > ?))
+          and not exists (
+            select 1 from cloud_phone_start_reservations
+            where user_id = ? and slot = ? and claim_until is not null and claim_until > ?
+          )
+      `).bind(encodedUnsure, input.now, userId, isRevyl, userId, input.now, userId, input.slot, input.now),
+      env.DB.prepare("select * from cloud_phone_start_reservations where user_id = ? and slot = ?").bind(userId, input.slot),
+      env.DB.prepare("select 1 as locked from cloud_phone_storekit_locks where user_id = ? and locked_until > ?").bind(userId, input.now),
+    ]);
+    if (provider === "revyl" && (activeLockRes?.results?.length ?? 0) > 0) {
+      return fail("phone_storekit_conflict", "StoreKit configuration is currently being updated on another cloud iPhone slot. Try again in a moment.", 409);
+    }
+    const persisted = (persistedRes?.results?.[0] as StartReservationRow | undefined) ?? null;
+    if ((resInsert?.meta?.changes ?? 0) !== 1) {
+      if (persisted && persisted.claim_until != null && persisted.claim_until > input.now) {
+        return fail("phone_starting", "Your DAEX Cloud iPhone start is being reconciled. Try again in a moment.", 409);
+      }
+      if ((accountFence?.meta?.changes ?? 0) !== 1) {
+        return fail("not_found", "This DAEX account no longer exists.", 404);
+      }
+      return fail("phone_starting", "Your DAEX Cloud iPhone is already starting. Try again in a moment.", 409);
+    }
+    if (!persisted || persisted.deleted_tombstone === 1) {
+      return fail("not_found", "This DAEX account no longer exists.", 404);
+    }
+    const effectiveProvider: CloudPhoneProvider = isCloudPhoneProvider(persisted.provider) ? persisted.provider : provider;
+    const authIdempotencyKey = persisted.idempotency_key;
+    const authDevice: CloudPhoneDevice = persisted.device && (["iphone", "iphone-pro-max", "iphone-duo", "ipad"] as readonly string[]).includes(persisted.device)
+      ? persisted.device as CloudPhoneDevice
+      : "iphone";
+    // If an unresolved reservation already recorded a provider_phone_id, resolve THAT exact session first
+    // before discovery or starting anything new so completed sessions are never discarded unbilled (#6).
+    if (persisted.provider_phone_id) {
+      const readRecorded = await PHONE_PROVIDERS[effectiveProvider].read(env, userId, persisted.provider_phone_id, {
+        provider: effectiveProvider,
+        ref: null,
+        device: authDevice,
+      }).catch(() => null);
+      if (readRecorded) {
+        return {
+          started: { session: readRecorded.session, reused: true },
+          provider: effectiveProvider,
+          reason: index === 0 ? route.reason : "failover",
+          reservation: persisted,
+        };
+      }
+      return fail("phone_unavailable", "Your previous DAEX Cloud iPhone start is still settling. Try again in a moment.", 502);
+    }
+    // Prohibit mutating the device on an active in-flight reservation retry (#5).
+    if (input.device && input.device !== authDevice) {
+      return fail("phone_running", `A DAEX Cloud ${authDevice} start is already in progress on this slot. Try again once it settles or stop it first.`, 409);
+    }
+    const authMinutes = persisted.requested_minutes != null && persisted.requested_minutes > 0
+      ? persisted.requested_minutes
+      : input.minutes;
+    const reusedExisting = Boolean(existing || hadPriorUnsure || authIdempotencyKey !== proposedKey);
+
+    const started = await PHONE_PROVIDERS[effectiveProvider].start(env, {
+      ...input,
+      device: authDevice,
+      minutes: authMinutes,
+      idempotencyKey: authIdempotencyKey,
+      reservationDevice: reusedExisting ? authDevice : null,
+      recovering: reusedExisting,
+    }).catch((error: unknown) => {
+      reportCloudFailure("cloud.phone_start_threw", { userId, provider: effectiveProvider, message: error instanceof Error ? error.message : "unknown" }, "cloud-phone");
       return fail("phone_unavailable", "The DAEX Cloud iPhone isn't answering right now. Try again in a moment.", 502);
     });
     if (!(started instanceof Response)) {
-      // The phone is known now (saved by the caller): a lost start before it no longer holds the route.
-      await env.DB.prepare("update cloud_accounts set phone_start_unsure = null, phone_start_unsure_at = null where user_id = ? and phone_start_unsure is not null").bind(userId).run();
-      return { started, provider, reason: index === 0 ? route.reason : "failover" };
+      // Persist provider_phone_id immediately on the reservation so any post-start D1 failure can still
+      // read & bill the session by exact ID even after it idles out (#6).
+      await env.DB.prepare(
+        "update cloud_phone_start_reservations set provider_phone_id = coalesce(provider_phone_id, ?) where user_id = ? and slot = ? and idempotency_key = ?",
+      ).bind(started.session.id, userId, input.slot, authIdempotencyKey).run().catch(() => undefined);
+      // Leave the reservation + unsure marker in place until `phones.ts` atomically commits `cloud_phones` + deadline + clear.
+      return { started, provider: effectiveProvider, reason: index === 0 ? route.reason : "failover", reservation: { ...persisted, provider_phone_id: persisted.provider_phone_id ?? started.session.id } };
     }
     refused = started;
     if (!definitelyRefused(started)) {
-      // It may have made a phone: the next starts go there alone until one finds it (`heldToUnsureStart`).
-      await env.DB.prepare("update cloud_accounts set phone_start_unsure = ?, phone_start_unsure_at = ? where user_id = ?").bind(provider, input.now, userId).run();
+      // Unknown outcome (502/504/throw): keep the persisted reservation and unsure marker for recovery.
       break;
+    }
+    // Definite refusal: clear the reservation we freshly wrote unless an earlier uncertain start was already holding this slot.
+    if (!reusedExisting) {
+      await env.DB.batch([
+        env.DB.prepare("delete from cloud_phone_start_reservations where user_id = ? and slot = ? and provider = ? and idempotency_key = ? and deleted_tombstone = 0")
+          .bind(userId, input.slot, provider, authIdempotencyKey),
+        env.DB.prepare("update cloud_accounts set phone_start_unsure = null, phone_start_unsure_at = null where user_id = ? and phone_start_unsure = ? and phone_start_unsure_at = ?")
+          .bind(userId, encodedUnsure, input.now),
+      ]);
     }
     const next = route.order[index + 1];
     if (!next) break;
@@ -397,15 +645,29 @@ const buildWords = (needs: readonly CloudPhoneBuildNeed[]): string => needs.map(
 export function routeForBuilds(
   env: CloudEnv,
   route: PhoneRoute,
-  { builds, gapped, needs, free, drives }: { builds: readonly CloudPhoneBuildNeed[]; gapped: ReadonlySet<CloudPhoneProvider>; needs: readonly CloudPhoneAbility[]; free: boolean; drives: (provider: CloudPhoneProvider) => boolean },
+  { builds, gapped, needs, free, drives, strict = false }: {
+    builds: readonly CloudPhoneBuildNeed[];
+    gapped: ReadonlySet<CloudPhoneProvider>;
+    needs: readonly CloudPhoneAbility[];
+    free: boolean;
+    drives: (provider: CloudPhoneProvider) => boolean;
+    strict?: boolean;
+  },
 ): PhoneRoute | Response {
-  if (!builds.length || !gapped.size || route.reason === "choice") return route;
+  if (!builds.length || !gapped.size || (route.reason === "choice" && strict)) return route;
   // Abilities too: with a gap in play the order is picked by what can do the whole start, so the answer names what's missing.
   const order = route.order.filter((provider) => !gapped.has(provider) && cloudPhoneLacks(provider, needs).length === 0);
   if (order.length) return { ...route, order };
   const what = buildWords(builds);
   const elsewhere = PROVIDER_ORDER.filter((provider) => !gapped.has(provider) && PHONE_PROVIDERS[provider].canStart(env) && drives(provider));
-  if (elsewhere.length && free && elsewhere.some((provider) => cloudPhoneLacks(provider, needs).length === 0)) {
+  const elsewhereCapable = elsewhere.filter((provider) => cloudPhoneLacks(provider, needs).length === 0);
+  // Soft preference fallback: if the tester's picked provider lacks this build tool (e.g. Expo on NoMac),
+  // fall back to an available provider that can build it (honoring Free plan gating).
+  if (route.reason === "choice" && !strict && elsewhereCapable.length) {
+    if (!free) return { ...route, order: elsewhereCapable, reason: "need", busy: elsewhereCapable.includes("nomac") ? route.busy : null };
+    if (elsewhereCapable.includes("nomac")) return { ...route, order: ["nomac"], reason: "need" };
+  }
+  if (elsewhere.length && free && elsewhereCapable.length) {
     return fail("phone_needs_paid", `This app needs a cloud iPhone that can ${what}, and right now only the paid plans' iPhones can. Pick a plan in Settings › DAEX Cloud, or build the app on a Mac and send it with daex apple install --app <path to the Simulator .app>.`, 402);
   }
   const lacking = elsewhere.length && elsewhere.every((provider) => cloudPhoneLacks(provider, needs).length > 0) ? cloudPhoneLacks(elsewhere[0]!, needs) : [];

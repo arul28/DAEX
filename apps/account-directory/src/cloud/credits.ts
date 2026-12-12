@@ -16,7 +16,7 @@
  * (the limits, extra hours, earned hours, the period's end) counts them.
  */
 
-import { CLOUD_PHONE_MAX_MINUTES } from "../../../desktop/src/shared/cloudPhone";
+import { CLOUD_PHONE_EXTENDED_MAX_MINUTES, CLOUD_PHONE_MAX_MINUTES } from "../../../desktop/src/shared/cloudPhone";
 import type { PhoneRow } from "./phones";
 import { liveUsedMilli, type AccountRow, type CloudEnv, type ComputerRow } from "./store";
 
@@ -24,10 +24,10 @@ import { liveUsedMilli, type AccountRow, type CloudEnv, type ComputerRow } from 
 export const PHONE_CREDIT_MILLI_PER_MINUTE = 1000;
 
 /** A credits phone's row, as the balance reads it. */
-type CreditPhone = Pick<PhoneRow, "user_id" | "billed_seconds" | "ready_at" | "ended_at" | "provider" | "credited_milli" | "created_at" | "state" | "rate_milli" | "ad_saved_milli" | "ad_rate_milli">;
+type CreditPhone = Pick<PhoneRow, "user_id" | "billed_seconds" | "ready_at" | "ended_at" | "provider" | "credited_milli" | "created_at" | "state" | "rate_milli" | "ad_saved_milli" | "ad_rate_milli" | "max_end_at">;
 
 /** The running credits phones (the partial index on live phones keeps this a short read). */
-const LIVE_CREDIT_PHONES_SQL = "select user_id, billed_seconds, ready_at, ended_at, provider, credited_milli, created_at, state, rate_milli, ad_saved_milli, ad_rate_milli from cloud_phones where state = 'live' and credits = 1";
+const LIVE_CREDIT_PHONES_SQL = "select user_id, billed_seconds, ready_at, ended_at, provider, credited_milli, created_at, state, rate_milli, ad_saved_milli, ad_rate_milli, max_end_at from cloud_phones where state = 'live' and credits = 1";
 
 /**
  * A phone's full rate a minute: its row's (Pricing v3 phones, `adPrice.ts`:
@@ -56,11 +56,12 @@ function phoneChargeMilli(seconds: number, row: Partial<Pick<PhoneRow, "rate_mil
 export const phoneChargeSql = (seconds: string): string =>
   `max(0, ((${seconds}) * ${PHONE_RATE_SQL} + 59) / 60 - ad_saved_milli, ((${seconds}) * min(${PHONE_RATE_SQL}, coalesce(ad_rate_milli, ${PHONE_RATE_SQL})) + 59) / 60)`;
 
-/** A phone's longest time, in seconds: a row stuck as live never charges past it. */
+/** Default longest time for an unextended phone (2 hours); an extended phone uses its explicit `max_end_at` capped at 8 hours. */
 const PHONE_MAX_SECONDS = CLOUD_PHONE_MAX_MINUTES * 60;
+const PHONE_EXTENDED_MAX_SECONDS = CLOUD_PHONE_EXTENDED_MAX_MINUTES * 60;
 
 /** A credits phone's row, as its charge reads it. */
-type ChargedPhone = Pick<PhoneRow, "billed_seconds" | "ready_at" | "state"> & Partial<Pick<PhoneRow, "provider" | "ended_at" | "rate_milli" | "ad_saved_milli" | "ad_rate_milli">>;
+type ChargedPhone = Pick<PhoneRow, "billed_seconds" | "ready_at" | "state"> & Partial<Pick<PhoneRow, "provider" | "ended_at" | "rate_milli" | "ad_saved_milli" | "ad_rate_milli" | "max_end_at">>;
 
 /** `now` as an integer for SQL text (a clock reading, never input). */
 function sqlMs(now: number): string {
@@ -95,14 +96,20 @@ export const phoneBilledSecondsSql = (now: number): string =>
  * longest), whichever is more. SQL twin: `phoneSecondsSql`.
  */
 export function phoneSeconds(row: ChargedPhone, now: number): number {
+  const capSeconds = row.max_end_at != null && row.ready_at != null
+    ? Math.min(PHONE_EXTENDED_MAX_SECONDS, Math.max(PHONE_MAX_SECONDS, Math.ceil(Math.max(0, row.max_end_at - row.ready_at) / 1000)))
+    : PHONE_MAX_SECONDS;
   const running = row.state === "live" && row.ready_at != null
-    ? Math.min(PHONE_MAX_SECONDS, Math.ceil(Math.max(0, now - row.ready_at) / 1000))
+    ? Math.min(capSeconds, Math.ceil(Math.max(0, now - row.ready_at) / 1000))
     : 0;
   return Math.max(phoneBilledSeconds(row, now), running);
 }
 
 const phoneSecondsSql = (now: number): string => `max(${phoneBilledSecondsSql(now)},
-  case when state = 'live' and ready_at is not null then min(${PHONE_MAX_SECONDS}, (max(0, ${sqlMs(now)} - ready_at) + 999) / 1000) else 0 end)`;
+  case when state = 'live' and ready_at is not null then min(
+    case when max_end_at is not null then min(${PHONE_EXTENDED_MAX_SECONDS}, max(${PHONE_MAX_SECONDS}, (max(0, max_end_at - ready_at) + 999) / 1000)) else ${PHONE_MAX_SECONDS} end,
+    (max(0, ${sqlMs(now)} - ready_at) + 999) / 1000
+  ) else 0 end)`;
 
 /**
  * Charged seconds as the minutes a person reads, in the fields new since the

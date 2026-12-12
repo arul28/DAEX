@@ -188,4 +188,51 @@ final class WorkUnifiedToolsContractTests: XCTestCase {
     XCTAssertEqual(store.badge?.idleSeconds, 300)
     store.clear()
   }
+
+  func testLiveStageEffectiveArrangementMatchesActualPresentation() {
+    // Full-screen presentation must ALWAYS report .fullScreen even when the
+    // remembered preference is .beside (prevents Screenshot 1 mismatch).
+    XCTAssertEqual(LiveStagePresentation.fullScreen.effectiveArrangement(fallback: .beside), .fullScreen)
+    XCTAssertEqual(LiveStagePresentation.fullScreen.effectiveArrangement(fallback: .above), .fullScreen)
+    XCTAssertEqual(LiveStagePresentation.pane(.beside).effectiveArrangement(fallback: .fullScreen), .beside)
+    XCTAssertEqual(LiveStagePresentation.pane(.above).effectiveArrangement(fallback: .beside), .above)
+    XCTAssertEqual(LiveStagePresentation.hidden.effectiveArrangement(fallback: .beside), .beside)
+  }
+
+  @MainActor
+  func testDuoWorkPaneModelGridAndBackNavigationLifecycle() {
+    let model = DuoWorkPaneModel()
+    var openTransitions: [Bool] = []
+    model.willChangeOpen = { openTransitions.append($0) }
+
+    // Opening Tools lands on the Bento grid.
+    model.openGrid()
+    XCTAssertTrue(model.isOpen)
+    XCTAssertTrue(model.showsGrid)
+    XCTAssertNil(model.tab)
+    XCTAssertEqual(openTransitions, [true])
+
+    // Opening a remote simulator preserves targetLaneId without re-firing willChangeOpen.
+    model.open(.simulator, targetLaneId: "remote::mac-studio::lane-9")
+    XCTAssertTrue(model.isOpen)
+    XCTAssertFalse(model.showsGrid)
+    XCTAssertEqual(model.tab, .simulator)
+    XCTAssertEqual(model.targetLaneId, "remote::mac-studio::lane-9")
+    XCTAssertEqual(openTransitions, [true])
+
+    // Returning to the Bento grid keeps the pane open and clears tool/target.
+    model.backToGrid()
+    XCTAssertTrue(model.isOpen)
+    XCTAssertTrue(model.showsGrid)
+    XCTAssertNil(model.tab)
+    XCTAssertNil(model.targetLaneId)
+    XCTAssertEqual(openTransitions, [true])
+
+    // Closing resets all pane state.
+    model.close()
+    XCTAssertFalse(model.isOpen)
+    XCTAssertFalse(model.showsGrid)
+    XCTAssertNil(model.tab)
+    XCTAssertEqual(openTransitions, [true, false])
+  }
 }

@@ -26,6 +26,8 @@ export type TunnelRelayEnv = SentryEnv & {
 // A machineKey is an unguessable per-machine identifier the brain generates and
 // claims; phones learn it out-of-band (QR). 32-64 hex keeps it copy-paste safe.
 export const MACHINE_KEY_PATTERN = /^[a-f0-9]{32,64}$/i;
+/** Ephemeral CSPRNG token for an active Expo Metro preview tunnel (`/e/<machineKey>/<token>`). */
+export const EXPO_TUNNEL_TOKEN_PATTERN = /^[a-f0-9]{32,64}$/i;
 // Connection ids are minted by the relay, never trusted from a peer; keep them
 // short and hex so they round-trip cleanly through the signed pipe path.
 export const CONNECTION_ID_PATTERN = /^[a-f0-9]{8,32}$/i;
@@ -207,7 +209,9 @@ export type TunnelRoute =
   | { kind: "pipe"; machineKey: string; id: string }
   | { kind: "connect"; machineKey: string }
   | { kind: "guest"; token: string }
-  | { kind: "prewarm"; machineKey: string };
+  | { kind: "prewarm"; machineKey: string }
+  /** Ephemeral HTTPS/WSS Expo Metro preview tunnel (`/e/<machineKey>/<token>[/<subpath>]`). */
+  | { kind: "expo"; machineKey: string; token: string; path: string };
 
 /**
  * Pure path router. Returns the matched tunnel route or null; the machineKey
@@ -239,6 +243,16 @@ export function routeTunnelPath(pathname: string): TunnelRoute | null {
   }
   if (parts.length === 2 && parts[0] === "prewarm") {
     return validKey(parts[1]) ? { kind: "prewarm", machineKey: parts[1] } : null;
+  }
+  if (parts.length >= 3 && parts[0] === "e") {
+    // Parse raw pathname once so double slashes (`//`) after the token never disagree with host validation.
+    const match = /^\/e\/([a-f0-9]{32,64})\/([a-f0-9]{32,64})(\/.*)?$/i.exec(pathname);
+    if (!match) return null;
+    const machineKey = match[1]!;
+    const token = match[2]!;
+    const subPath = match[3] ?? "/";
+    if (!validKey(machineKey) || !EXPO_TUNNEL_TOKEN_PATTERN.test(token) || subPath.startsWith("//")) return null;
+    return { kind: "expo", machineKey, token, path: subPath };
   }
   return null;
 }

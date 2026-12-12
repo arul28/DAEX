@@ -161,6 +161,8 @@ export const APPLE_AGENT_ACTIONS = [
   /* Discovery. `getStatus` is the one-shot answer: platform, helper, lane
      device, stream, recording, and this list. */
   "getStatus",
+  "plan",
+  "getPlanPreferences",
   "listDevices",
   "listLaunchTargets",
   "claim",
@@ -213,6 +215,8 @@ export const APPLE_AGENT_ACTIONS = [
 
   /* Tests, on the lane's own device, with DerivedData in the lane's cache. */
   "runTests",
+  /* Signed App Store / TestFlight release on this Mac (or a peer Mac via --machine). */
+  "release",
 
   /* Expo: the app in Expo Go with Fast Refresh (a compiled build when it has
      native code Expo Go lacks), its Metro, and the offline starters an agent
@@ -308,6 +312,16 @@ export const APPLE_AGENT_ACTIONS = [
   "openDevice",
   "closeDevice",
   "getDeviceSession",
+
+  /* Physical iPhone (`devicectl`), Expo Go App Store SDK compat, ephemeral Metro tunnel, and AppDrop share. */
+  "listPhysicalDevices",
+  "runOnPhysicalDevice",
+  "expoCheckPhysicalCompat",
+  "expoTunnelStart",
+  "expoTunnelStop",
+  "shareApp",
+  "shareCrashes",
+  "shareCrashesDownload",
 ] as const;
 
 export type AppleAgentAction = (typeof APPLE_AGENT_ACTIONS)[number];
@@ -352,6 +366,11 @@ export const APPLE_USER_ONLY_ACTIONS = [
   "xcodeRunFirstLaunch",
   /* Files a 3D render the pane drew; agents render through `requestRender`. */
   "attachRenderProof",
+  /* Synced Apple routing preferences & spend consents: human-only (card or picker). */
+  "setPlanPreference",
+  "clearPlanPreference",
+  "setSpendConsent",
+  "clearSpendConsent",
 ] as const;
 
 /** The live recording, as `getStatus` reports it. */
@@ -635,6 +654,74 @@ export type AppleScaffoldStarterResult = {
   /** Files left as they were because something already existed there. */
   skipped: string[];
   elapsedMs: number;
+};
+
+export type AppleLocalReleaseArgs = {
+  laneId?: string | null;
+  projectRoot?: string | null;
+  /** Subdirectory inside projectRoot (e.g. `apps/mobile` or `apps/ios`). */
+  path?: string | null;
+  /** Explicit Xcode scheme name. */
+  scheme?: string | null;
+  /** Explicit `.xcworkspace` path (relative to project/app dir or inside projectRoot). */
+  workspace?: string | null;
+  /** Explicit `.xcodeproj` path (relative to project/app dir or inside projectRoot). */
+  project?: string | null;
+  /** Build configuration (default: `"Release"`). */
+  configuration?: string | null;
+  /** Override or verify the bundle identifier (`PRODUCT_BUNDLE_IDENTIFIER`). */
+  bundleId?: string | null;
+  /** Apple Development Team ID (`DEVELOPMENT_TEAM`). */
+  teamId?: string | null;
+  /** App Store Connect team selector (team name, Key ID, or Issuer ID; `--team`). */
+  team?: string | null;
+  /** Optional explicit build number (`CURRENT_PROJECT_VERSION`). */
+  buildNumber?: string | null;
+  /** Install JS dependencies when `node_modules` is missing. */
+  install?: boolean;
+  /** Produce a signed `.ipa` locally without uploading to App Store Connect. */
+  exportOnly?: boolean;
+  /** Upload to App Store Connect / TestFlight (default true unless `exportOnly` or `dryRun`). */
+  testflight?: boolean;
+  /** Inspect project, validate signing/team/options, and return the release plan without running xcodebuild or uploading. */
+  dryRun?: boolean;
+  /** Optional output directory for exported `.ipa` when `--export-only` is set. */
+  outDir?: string | null;
+  /** Clean before archiving. */
+  clean?: boolean;
+};
+
+export type AppleLocalReleasePlan = {
+  appDir: string;
+  needsJsInstall: boolean;
+  needsPrebuild: boolean;
+  needsPodInstall: boolean;
+  archiveArgs: string[];
+  exportMethod: "app-store-connect";
+  exportDestination: "upload" | "export";
+  teamKeyId: string;
+  teamIssuerId: string;
+  teamName: string | null;
+};
+
+export type AppleLocalReleaseResult = {
+  ok: boolean;
+  appName: string | null;
+  bundleId: string | null;
+  version: string | null;
+  buildNumber: string | null;
+  scheme: string | null;
+  configuration: string;
+  projectKind: "expo" | "xcode";
+  containerPath: string | null;
+  ipaPath?: string | null;
+  uploaded: boolean;
+  dryRun?: boolean;
+  exportOnly?: boolean;
+  warnings: string[];
+  nextSteps: string[];
+  elapsedMs: number;
+  plan?: AppleLocalReleasePlan;
 };
 
 export type IosSimulatorScreenshotArgs = {

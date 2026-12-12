@@ -437,6 +437,11 @@ final class WorkChatDeviceSourcesStore: ObservableObject {
     var loaded = false
     var unsupported = false
     var pendingKeyByKind: [WorkDeviceKind: String] = [:]
+    /// Device kinds where the user explicitly chose the local chat machine in
+    /// this viewing session (wire contract sends `"here"` which deletes the
+    /// persisted override; this prevents automatic remote-stream routing from
+    /// immediately snapping back to a remote host).
+    var explicitLocalKinds: Set<WorkDeviceKind> = []
   }
 
   @Published private(set) var states: [String: SessionState] = [:]
@@ -463,6 +468,10 @@ final class WorkChatDeviceSourcesStore: ObservableObject {
 
   func choice(for kind: WorkDeviceKind, sessionId: String) -> WorkDeviceSourceChoice? {
     states[sessionId]?.sources[kind]
+  }
+
+  func isExplicitLocal(for kind: WorkDeviceKind, sessionId: String) -> Bool {
+    states[sessionId]?.explicitLocalKinds.contains(kind) == true
   }
 
   /// Always refreshes when controls open so external changes (by the agent or
@@ -512,16 +521,21 @@ final class WorkChatDeviceSourcesStore: ObservableObject {
     let startAccountGen = accountGen
     var current = states[sessionId] ?? SessionState()
     let previousKindChoice = current.sources[kind]
+    let wasExplicitLocal = current.explicitLocalKinds.contains(kind)
 
     // Apply optimistic selection for this tool immediately.
     var optimistic = current.sources
+    var explicitLocal = current.explicitLocalKinds
     let nowIso = ISO8601DateFormatter().string(from: Date())
     if option.isCloudIphone {
       optimistic[kind] = .cloud(chosenAt: nowIso)
+      explicitLocal.remove(kind)
     } else if option.isChat {
       optimistic.removeValue(forKey: kind)
+      explicitLocal.insert(kind)
     } else {
       optimistic[kind] = .machine(machineKey: option.key, machineName: option.name, chosenAt: nowIso)
+      explicitLocal.remove(kind)
     }
 
     mutationGenBySession[sessionId] = (mutationGenBySession[sessionId] ?? 0) &+ 1
@@ -529,6 +543,7 @@ final class WorkChatDeviceSourcesStore: ObservableObject {
     // View-only fallback for older brains that cannot persist `chat.setDeviceSource`.
     guard sync.supportsChatDeviceSources(sessionId: sessionId) else {
       current.sources = optimistic
+      current.explicitLocalKinds = explicitLocal
       current.unsupported = true
       current.loaded = true
       states[sessionId] = current
@@ -539,6 +554,7 @@ final class WorkChatDeviceSourcesStore: ObservableObject {
     let seq = (writeSeqByTool[toolKey] ?? 0) &+ 1
     writeSeqByTool[toolKey] = seq
     current.sources = optimistic
+    current.explicitLocalKinds = explicitLocal
     current.pendingKeyByKind[kind] = option.key
     states[sessionId] = current
 
@@ -583,6 +599,11 @@ final class WorkChatDeviceSourcesStore: ObservableObject {
         rolledBack.sources[kind] = previousKindChoice
       } else {
         rolledBack.sources.removeValue(forKey: kind)
+      }
+      if wasExplicitLocal {
+        rolledBack.explicitLocalKinds.insert(kind)
+      } else {
+        rolledBack.explicitLocalKinds.remove(kind)
       }
       rolledBack.pendingKeyByKind.removeValue(forKey: kind)
       states[sessionId] = rolledBack

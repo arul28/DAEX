@@ -2895,3 +2895,27 @@ describe("daex secrets exec exit code", () => {
     expect(buildCliPlan(["secrets", "exec", "--timeout", "30m", "--", "npm", "test"])).not.toHaveProperty("progressNotice");
   });
 });
+
+describe("shell start option terminator isolation", () => {
+  it("does not parse --profile or --provider after -- as DAEX tracked-CLI launch flags", () => {
+    const plan = buildCliPlan(["shell", "start", "--wait", "--", "daex", "asc", "profiles", "list", "--profile", "appstore", "--provider", "codex"]);
+    expect(plan.kind).toBe("execute");
+    if (plan.kind === "execute") {
+      expect(plan.label).toBe("shell start");
+      const createStep = plan.steps[plan.steps.length - 1]!;
+      const params = typeof createStep.params === "function"
+        ? createStep.params({ lanes: [{ id: "lane-primary", laneType: "primary" }] })
+        : createStep.params;
+      expect(params).toMatchObject({
+        arguments: {
+          domain: "pty",
+          action: "create",
+          args: expect.objectContaining({
+            toolType: "shell",
+            startupCommand: "daex asc profiles list --profile appstore --provider codex",
+          }),
+        },
+      });
+    }
+  });
+});

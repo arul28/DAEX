@@ -296,8 +296,10 @@ export const CLOUD_PATHS = {
    */
   phone: "/cloud/phone",
   phoneView: "/cloud/phone/view",
-  /** POST { phoneId }: short-lived authorization for that live phone's reverse tunnel. */
+  /** POST { phoneId, slot?, action?, relayId? }: short-lived authorization / lifecycle for that live phone's reverse tunnel. */
   phoneTunnel: "/cloud/phone/tunnel",
+  /** POST { phoneId?, slot?, minutes? }: extends an active phone session up to 8 hours when the account has credits left. */
+  phoneExtend: "/cloud/phone/extend",
   /**
    * `POST { action, body?, query?, phoneId? }`: one call to the account's live phone at
    * a provider that has no per-phone token (Revyl). The server holds the key,
@@ -4894,14 +4896,18 @@ export type CloudPhoneProviderChoiceAnswer = { ok: true; provider: CloudPhonePro
  * can, Revyl when only it can, which a paid plan may use and Free may not;
  * the brain refuses a command the live phone can't do.
  */
-export const CLOUD_PHONE_ABILITIES = ["tests", "perf", "uninstall", "storekit", "locale", "timezone", "statusBar", "launchEnv", "shake", "orientation", "pinch", "foldBook", "tunnel"] as const;
+export const CLOUD_PHONE_ABILITIES = [
+  "tests", "perf", "uninstall", "storekit", "locale", "timezone", "statusBar",
+  "launchEnv", "shake", "orientation", "pinch", "foldBook", "tunnel",
+  "network", "a11yAudit", "a11ySettings", "deviceState",
+] as const;
 export type CloudPhoneAbility = (typeof CLOUD_PHONE_ABILITIES)[number];
 export const isCloudPhoneAbility = (value: unknown): value is CloudPhoneAbility => (CLOUD_PHONE_ABILITIES as readonly unknown[]).includes(value);
 
 /** Each provider's abilities. The one place that says what runs where. */
 export const CLOUD_PHONE_PROVIDER_ABILITIES: Readonly<Record<CloudPhoneProvider, readonly CloudPhoneAbility[]>> = {
   nomac: ["tests", "uninstall", "storekit", "locale", "timezone", "statusBar", "launchEnv", "foldBook", "tunnel"],
-  revyl: ["perf", "shake", "orientation", "launchEnv", "uninstall", "pinch"],
+  revyl: ["perf", "shake", "orientation", "launchEnv", "uninstall", "pinch", "tunnel", "storekit", "network", "a11yAudit", "a11ySettings", "deviceState"],
 };
 
 /**
@@ -4945,6 +4951,10 @@ export const CLOUD_PHONE_ABILITY_WORDS: Readonly<Record<CloudPhoneAbility, strin
   pinch: "pinch to zoom",
   foldBook: "fold an iPhone Duo half open (book)",
   tunnel: "tunnel to a local development server",
+  network: "inspect live network requests",
+  a11yAudit: "run a WCAG accessibility audit",
+  a11ySettings: "read and change accessibility settings",
+  deviceState: "inspect on-device app state (UserDefaults and SQLite)",
 };
 
 /**
@@ -5031,6 +5041,17 @@ export const CLOUD_PHONE_DEVICES = ["iphone", "iphone-pro-max", "iphone-duo", "i
 export type CloudPhoneDevice = (typeof CLOUD_PHONE_DEVICES)[number];
 export const isCloudPhoneDevice = (value: unknown): value is CloudPhoneDevice => (CLOUD_PHONE_DEVICES as readonly unknown[]).includes(value);
 
+/** Multi-slot override for testers (`max_phones > 1`): regular accounts use `"default"` alone. */
+export const CLOUD_PHONE_DEFAULT_SLOT = "default";
+export const CLOUD_PHONE_SLOT_PATTERN = /^[a-z0-9_-]{1,16}$/;
+export function normalizeCloudPhoneSlot(value: unknown): string | null {
+  if (value === undefined || value === null || value === "") return CLOUD_PHONE_DEFAULT_SLOT;
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return CLOUD_PHONE_DEFAULT_SLOT;
+  return CLOUD_PHONE_SLOT_PATTERN.test(trimmed) ? trimmed : null;
+}
+
 /**
  * Who may use the ADE Cloud iPhone. `on`: the switch (`CLOUD_PHONE_ACCESS`)
  * is `all`, or it is `beta` and the owner added this account (by email,
@@ -5081,6 +5102,8 @@ export type CloudPhoneSummary = {
   personAt?: number | null;
   /** Its idle stop in seconds (NoMac 120, Revyl 300). Absent from an older server: NoMac's. */
   idleSeconds?: number;
+  /** The slot this phone occupies (`default` for regular accounts). */
+  slot?: string;
 };
 
 /** `GET /cloud/phone`. */
@@ -5219,6 +5242,8 @@ export type CloudPhoneCallRequest = {
   query?: Record<string, string>;
   /** The phone the brain holds: a 409 `phone_not_running` once another replaced it (older brains send none). A build's calls send none. */
   phoneId?: string;
+  /** Multi-slot override for testers (`default` when omitted). */
+  slot?: string;
   /**
    * For a build's calls (`build.upload_url`, `build.start`) with no phone of
    * the provider's up: the build tools the project needs and the providers
@@ -5237,8 +5262,39 @@ export type CloudPhoneCallRequest = {
  */
 export type CloudPhoneView = { url: string; expiresAt: number; control: boolean; provider?: CloudPhoneProvider };
 
-/** Brain-only credentials for one phone's data relay. */
-export type CloudPhoneTunnelAccess = { url: string; protocol: string; token: string };
+/** Brain-only credentials for one phone's data relay (tagged by provider). */
+export type CloudPhoneNomacTunnelAccess = { provider: "nomac"; url: string; protocol: string; token: string };
+export type CloudPhoneRevylTunnelAccess = {
+  provider: "revyl";
+  relayId: string;
+  publicUrl: string;
+  connectUrl: string;
+  connectToken: string;
+  expiresAt: string | null;
+};
+export type CloudPhoneTunnelAccess = CloudPhoneNomacTunnelAccess | CloudPhoneRevylTunnelAccess;
+
+/** `POST /cloud/phone/tunnel` heartbeat / revoke lifecycle operations for relay-backed tunnels. */
+export type CloudPhoneTunnelControlRequest = {
+  action: "heartbeat" | "revoke";
+  relayId: string;
+  phoneId?: string;
+  slot?: string;
+};
+export type CloudPhoneTunnelControlResponse = {
+  ok: true;
+  relayId: string;
+  active?: boolean;
+  expiresAt?: string | null;
+};
+
+/** `POST /cloud/phone/extend`: extends a running cloud iPhone session up to 8 hours when credits remain. */
+export type CloudPhoneExtendResponse = {
+  ok: true;
+  phoneId: string;
+  extendedMinutes: number;
+  maxEndAt: number;
+};
 
 /** `CloudAccountState.phone`. */
 export type CloudAccountPhone = {

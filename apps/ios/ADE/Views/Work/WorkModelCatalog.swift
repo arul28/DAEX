@@ -423,7 +423,7 @@ private func workMuseReasoningEfforts() -> [AgentChatModelReasoningEffort] {
   ]
 }
 
-private func workCodex56ReasoningEfforts(includeUltra: Bool) -> [AgentChatModelReasoningEffort] {
+private func workCodex56ReasoningEfforts(includeUltra: Bool, includePersistent: Bool = false) -> [AgentChatModelReasoningEffort] {
   var efforts = [
     AgentChatModelReasoningEffort(effort: "low", description: "Fast answers with light reasoning"),
     AgentChatModelReasoningEffort(effort: "medium", description: "Balanced speed and reasoning"),
@@ -435,6 +435,12 @@ private func workCodex56ReasoningEfforts(includeUltra: Bool) -> [AgentChatModelR
     efforts.append(AgentChatModelReasoningEffort(
       effort: "ultra",
       description: "Automatic multi-agent delegation; can use limits faster"
+    ))
+  }
+  if includePersistent {
+    efforts.append(AgentChatModelReasoningEffort(
+      effort: "persistent",
+      description: "Keep working autonomously on long-running tasks (up to 24h)"
     ))
   }
   return efforts
@@ -456,6 +462,8 @@ private func workVisibleReasoningEfforts(
     return fallback
   }
   switch canonicalId {
+  case "openai/gpt-6.3-astra":
+    return workCodex56ReasoningEfforts(includeUltra: true, includePersistent: true)
   case "openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "openai/gpt-6.1-sol", "openai/gpt-6-astra", "openai/gpt-6.1-terra", "openai/gpt-6-sol", "openai/gpt-5.6-sol", "openai/gpt-5.6-terra":
     return workCodex56ReasoningEfforts(includeUltra: true)
   case "openai/gpt-6-luna", "openai/gpt-5.6-luna":
@@ -484,7 +492,7 @@ private func workVisibleDefaultReasoningEffort(
   }
   switch canonicalId {
   case "openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "openai/gpt-6.1-sol", "openai/gpt-6-astra", "openai/gpt-6.1-terra", "openai/gpt-5.6-sol": return "low"
-  case "openai/gpt-6-sol", "openai/gpt-6-luna", "openai/gpt-5.6-terra", "openai/gpt-5.6-luna": return "medium"
+  case "openai/gpt-6.3-astra", "openai/gpt-6-sol", "openai/gpt-6-luna", "openai/gpt-5.6-terra", "openai/gpt-5.6-luna": return "medium"
   default: return nil
   }
 }
@@ -514,7 +522,7 @@ func workDefaultCatalogModelId(provider: String) -> String? {
   guard let group = workCuratedModelCatalogGroups().first(where: { $0.key == family }) else {
     return nil
   }
-  // The first row is the Codex default (GPT-6.1 Sol), matching the desktop model manifest.
+  // The first row is the Codex default (GPT-6.3 Astra), matching the desktop model manifest.
   return group
     .providers
     .flatMap(\.models)
@@ -611,6 +619,16 @@ private func workCuratedModelCatalogGroups() -> [WorkModelCatalogGroup] {
         key: "openai",
         displayName: "OpenAI",
         models: [
+          WorkModelOption(
+            id: "gpt-6.3-astra",
+            displayName: "GPT-6.3 Astra",
+            tier: .flagship,
+            tagline: "Flagship · 1.05M context",
+            provider: "codex",
+            reasoningEfforts: workCodex56ReasoningEfforts(includeUltra: true, includePersistent: true),
+            defaultReasoningEffort: "medium",
+            serviceTiers: ["fast"]
+          ),
           WorkModelOption(
             id: "gpt-6.2-sol",
             displayName: "GPT-6.2 Sol",
@@ -1392,8 +1410,9 @@ private let workCodexUnrankedSortPriority = Int.max - 2
 
 private func workCodexFamilySortPriority(_ canonicalId: String?) -> Int? {
   switch canonicalId {
-  case "openai/gpt-6.2-sol": return 0
-  case "openai/gpt-6.2-astra": return 1
+  case "openai/gpt-6.3-astra": return 0
+  case "openai/gpt-6.2-sol": return 1
+  case "openai/gpt-6.2-astra": return 2
   case "openai/gpt-6.1-sol": return Int.max - 1
   case "openai/gpt-6-astra": return Int.max
   case "openai/gpt-6.1-terra": return 4
@@ -1412,7 +1431,9 @@ private func workIsCodexNamedEffortFamily(_ canonicalId: String?) -> Bool {
 
 func workCanonicalCodexRegistryId(for raw: String) -> String? {
   switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-  case "astra", "gpt-6.2-astra", "openai/gpt-6.2-astra":
+  case "astra", "gpt-6.3-astra", "openai/gpt-6.3-astra":
+    return "openai/gpt-6.3-astra"
+  case "gpt-6.2-astra", "openai/gpt-6.2-astra":
     return "openai/gpt-6.2-astra"
   case "gpt-6-astra", "openai/gpt-6-astra":
     return "openai/gpt-6-astra"
@@ -1451,7 +1472,9 @@ func workCanonicalCodexRegistryId(for raw: String) -> String? {
 
 private func workCodexRuntimeModelId(for raw: String) -> String? {
   switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-  case "astra", "gpt-6.2-astra", "openai/gpt-6.2-astra":
+  case "astra", "gpt-6.3-astra", "openai/gpt-6.3-astra":
+    return "gpt-6.3-astra"
+  case "gpt-6.2-astra", "openai/gpt-6.2-astra":
     return "gpt-6.2-astra"
   case "sol", "gpt-6.2-sol", "openai/gpt-6.2-sol":
     return "gpt-6.2-sol"
@@ -1569,7 +1592,9 @@ func workKnownModelDisplayName(_ raw: String?) -> String? {
     return "Claude Haiku 5.5"
   case "opencode/anthropic/claude-haiku-4-5":
     return "Claude Haiku 4.5"
-  case "astra", "gpt-6.2-astra", "openai/gpt-6.2-astra":
+  case "astra", "gpt-6.3-astra", "openai/gpt-6.3-astra":
+    return "GPT-6.3 Astra"
+  case "gpt-6.2-astra", "openai/gpt-6.2-astra":
     return "GPT-6.2 Astra"
   case "sol", "gpt-6.2-sol", "openai/gpt-6.2-sol":
     return "GPT-6.2 Sol"

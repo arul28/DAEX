@@ -101,9 +101,11 @@ function deferred<T>() {
 
 function nativeVoiceHarness(options: {
   planType?: string | null;
+  serverVersion?: { major: number; minor: number; patch: number } | null;
   runtimeReady?: Promise<CodexVoiceRuntime>;
   answerOnStart?: boolean;
   failRealtimeStart?: boolean;
+  failVoiceSettingsWrite?: boolean;
   maxRealtimeStarts?: number;
 } = {}) {
   const chat: CodexVoiceChat = {
@@ -120,7 +122,10 @@ function nativeVoiceHarness(options: {
   const startRequestSeen = deferred<void>();
   const sendRemoteAnswer = () => handleNotification(chat, "thread/realtime/sdp", { sdp: "remote-answer\r\n" });
   let realtimeStartCount = 0;
-  const runtimeRequest = vi.fn(async (method: string) => {
+  const runtimeRequest = vi.fn(async (method: string, _params?: unknown) => {
+    if (method === "account/voiceSettings/write" && options.failVoiceSettingsWrite) {
+      throw new Error("Voice preference service unavailable.");
+    }
     if (method === "thread/realtime/start") {
       realtimeStartCount += 1;
       startRequestSeen.resolve();
@@ -137,6 +142,7 @@ function nativeVoiceHarness(options: {
     activeTurnId: null,
     awaitingTurnStart: false,
     accountPlanType: options.planType ?? "pro",
+    ...(options.serverVersion !== undefined ? { serverVersion: options.serverVersion } : {}),
   };
   const emitChatEvent = vi.fn();
   const analytics = { captureInternal: vi.fn() };
@@ -787,6 +793,58 @@ describe("Codex voice ending on request", () => {
       expect(harness.sessions.getState({ sessionId: harness.chat.session.id, token: result.token }).status).toBe("ended");
     } finally {
       await stopHostedVoiceHarness(harness, result.token);
+    }
+  });
+
+  it("writes account voice settings and omits realtime start voice on Codex 0.174+", async () => {
+    const harness = nativeVoiceHarness({ serverVersion: { major: 0, minor: 177, patch: 1 } });
+    const result = await harness.sessions.start({
+      sessionId: "chat-1",
+      sdp: "offer\r\n",
+      preferences: { ...DEFAULT_CODEX_VOICE_PREFERENCES, voice: "juniper" },
+    });
+    try {
+      const writeCall = harness.runtimeRequest.mock.calls.find(([method]) => method === "account/voiceSettings/write");
+      const startCall = harness.runtimeRequest.mock.calls.find(([method]) => method === "thread/realtime/start");
+      expect(writeCall?.[1]).toEqual({ voice: "juniper" });
+      expect(startCall?.[1]).not.toHaveProperty("voice");
+    } finally {
+      await harness.sessions.stop({ sessionId: "chat-1", token: result.token });
+    }
+  });
+
+  it("still starts the call if account/voiceSettings/write fails on Codex 0.174+", async () => {
+    const harness = nativeVoiceHarness({
+      serverVersion: { major: 0, minor: 177, patch: 1 },
+      failVoiceSettingsWrite: true,
+    });
+    const result = await harness.sessions.start({
+      sessionId: "chat-1",
+      sdp: "offer\r\n",
+      preferences: { ...DEFAULT_CODEX_VOICE_PREFERENCES, voice: "maple" },
+    });
+    try {
+      expect(result.sdp).toBe("remote-answer\r\n");
+      const startCall = harness.runtimeRequest.mock.calls.find(([method]) => method === "thread/realtime/start");
+      expect(startCall?.[1]).not.toHaveProperty("voice");
+    } finally {
+      await harness.sessions.stop({ sessionId: "chat-1", token: result.token });
+    }
+  });
+
+  it("passes legacy voice on thread/realtime/start for Codex older than 0.174", async () => {
+    const harness = nativeVoiceHarness({ serverVersion: { major: 0, minor: 172, patch: 0 } });
+    const result = await harness.sessions.start({
+      sessionId: "chat-1",
+      sdp: "offer\r\n",
+      preferences: { ...DEFAULT_CODEX_VOICE_PREFERENCES, voice: "ember" },
+    });
+    try {
+      expect(harness.runtimeRequest.mock.calls.some(([method]) => method === "account/voiceSettings/write")).toBe(false);
+      const startCall = harness.runtimeRequest.mock.calls.find(([method]) => method === "thread/realtime/start");
+      expect((startCall?.[1] as { voice?: unknown } | undefined)?.voice).toBe("ember");
+    } finally {
+      await harness.sessions.stop({ sessionId: "chat-1", token: result.token });
     }
   });
 });

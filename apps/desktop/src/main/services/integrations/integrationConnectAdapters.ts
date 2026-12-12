@@ -233,7 +233,7 @@ function jiraAdapter(services: IntegrationConnectServices): IntegrationConnectAd
 function appStoreConnectAdapter(services: IntegrationConnectServices): IntegrationConnectAdapter | null {
   const asc = services.appStoreConnect;
   if (!asc) return null;
-  const account = (status: AppStoreConnectStatus) => (status.keyId ? `Key ${status.keyId}` : null);
+  const account = (status: AppStoreConnectStatus) => (status.teamName?.trim() || (status.keyId ? `Key ${status.keyId}` : null));
   return {
     async status() {
       const status = asc.getStatus();
@@ -244,6 +244,14 @@ function appStoreConnectAdapter(services: IntegrationConnectServices): Integrati
         storedOnThisMachine: status.storageNote,
         // A new key from here would still be kept off this computer.
         blocked: status.offHere ? APP_STORE_CONNECT_OFF_HERE : null,
+      };
+    },
+    async checkSignIn() {
+      const status = asc.getStatus();
+      return {
+        connected: status.connected,
+        account: account(status),
+        detail: status.connected ? null : status.offHere ? APP_STORE_CONNECT_OFF_HERE : "No key saved yet.",
       };
     },
     // Fetch asc while the person picks the file, so their Connect is one

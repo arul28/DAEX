@@ -224,7 +224,11 @@ extension FilesDetailScreen {
     } else if changesInMenu(duoChrome) {
       HStack(spacing: 8) {
         Button {
-          dismissViewer()
+          if let onBack {
+            onBack()
+          } else {
+            dismissViewer()
+          }
         } label: {
           Image(systemName: "chevron.left")
             .font(.system(size: 15, weight: .semibold))

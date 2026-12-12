@@ -188,6 +188,15 @@ export function isAppleDeviceOffError(error: unknown): boolean {
   return `${codeOf(error)} ${rawMessage(error)}`.includes(APPLE_DEVICE_OFF_CODE);
 }
 
+export const APPLE_WAKE_REFUSAL_CODE = "APPLE_WAKE_REFUSAL" as const;
+
+/** Structured wake refusal whose server sentence should render verbatim in the status strip. */
+export function makeAppleWakeRefusalError(message: string): Error & { code: string } {
+  const err = new Error(message) as Error & { code: string };
+  err.code = APPLE_WAKE_REFUSAL_CODE;
+  return err;
+}
+
 /**
  * One sentence for the strip, the raw text for `Details`, and the button that
  * would help. Never throws and never returns an empty sentence.
@@ -195,7 +204,11 @@ export function isAppleDeviceOffError(error: unknown): boolean {
 export function describeAppleError(error: unknown): AppleErrorDescription {
   const detail = rawMessage(error);
   const stripped = stripIpcPrefix(detail);
-  const haystack = `${codeOf(error)} ${stripped}`;
+  const code = codeOf(error);
+  if (code === APPLE_WAKE_REFUSAL_CODE && stripped) {
+    return { sentence: stripped, detail };
+  }
+  const haystack = `${code} ${stripped}`;
   for (const rule of RULES) {
     if (rule.test(haystack)) {
       return {

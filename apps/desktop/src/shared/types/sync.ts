@@ -3547,6 +3547,9 @@ export type SyncRemoteCommandAction =
   | "appStoreConnect.verify"
   | "appStoreConnect.disconnect"
   | "appStoreConnect.setWhere"
+  | "appStoreConnect.setDefaultTeam"
+  | "appStoreConnect.removeTeam"
+  | "appStoreConnect.setProjectTeam"
   | "jira.listProjects"
   | "jira.listIssues"
   | "jira.getIssue"
@@ -3801,6 +3804,7 @@ export type SyncRemoteCommandAction =
   // viewer-allowed (the phone is view-only); everything that drives or
   // provisions a device is controller-only, so a viewer role cannot tap.
   | "apple.status"
+  | "apple.previewLink"
   | "automations.webhookList"
   | "automations.webhookListDeliveries"
   | "automations.webhookGetDelivery"
@@ -3813,6 +3817,7 @@ export type SyncRemoteCommandAction =
   | "apple.streamTicket"
   | "apple.input"
   | "apple.invoke"
+  | "apple.setPlanPreference"
   | "apple.deviceList"
   | "apple.deviceCreate"
   | "apple.deviceAttach"

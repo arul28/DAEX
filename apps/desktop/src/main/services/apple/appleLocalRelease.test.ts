@@ -1,0 +1,296 @@
+import { generateKeyPairSync } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { AppStoreConnectVaultCredential } from "../../../shared/appStoreConnect";
+import {
+  buildExportOptionsPlist,
+  diagnoseAppleReleaseError,
+  resolveProjectKeysForRoot,
+  runAppleLocalRelease,
+  sanitizeReleaseChildEnv,
+  withEphemeralAscKeyDir,
+  type AppleLocalReleaseDeps,
+} from "./appleLocalRelease";
+
+// Throwaway EC P-256 PKCS#8 key generated per test run (never a static secret or real Apple key).
+const FAKE_PEM = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({
+  type: "pkcs8",
+  format: "pem",
+}) as string;
+const FAKE_PEM_BODY_SNIPPET = FAKE_PEM.split(/\r?\n/)[1]!.slice(0, 20);
+
+const SAMPLE_CREDENTIAL: AppStoreConnectVaultCredential = {
+  keyId: "KEY1234567",
+  issuerId: "11111111-2222-3333-4444-555555555555",
+  privateKeyPem: FAKE_PEM,
+  keyName: "DAEX Release Key",
+  teamName: "Acme Mobile",
+};
+
+const QUIET_LOGGER = { info: () => {}, warn: () => {}, debug: () => {} };
+
+const tempRoots: string[] = [];
+
+function makeTempDir(prefix = "daex-apple-release-test-"): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempRoots.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempRoots.length > 0) {
+    const dir = tempRoots.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeBaseDeps(root: string, overrides: Partial<AppleLocalReleaseDeps> = {}): AppleLocalReleaseDeps {
+  return {
+    logger: QUIET_LOGGER,
+    resolveRoot: async () => root,
+    derivedDataPath: (buildRoot) => path.join(buildRoot, ".ade", "cache", "ReleaseDerivedData"),
+    run: async () => ({ stdout: "", stderr: "" }),
+    readCredential: () => ({ state: "ready", credential: SAMPLE_CREDENTIAL, storage: "account" }),
+    resolveNodeRuntime: async () => ({ nodePath: "/usr/local/bin/node", version: "v24.0.0", binDir: "/usr/local/bin", source: "path" }),
+    platform: "darwin",
+    tempBaseDir: makeTempDir("daex-release-tmpbase-"),
+    ...overrides,
+  };
+}
+
+describe("withEphemeralAscKeyDir", () => {
+  it("creates 0700 dir and 0600 .p8 file and wipes them after completion", async () => {
+    const baseDir = makeTempDir();
+    let observedDir = "";
+    let observedP8 = "";
+
+    await withEphemeralAscKeyDir(
+      SAMPLE_CREDENTIAL,
+      async ({ dir, p8Path }) => {
+        observedDir = dir;
+        observedP8 = p8Path;
+        if (process.platform !== "win32") {
+          const dirMode = fs.statSync(dir).mode & 0o777;
+          const fileMode = fs.statSync(p8Path).mode & 0o777;
+          expect(dirMode).toBe(0o700);
+          expect(fileMode).toBe(0o600);
+        }
+        expect(fs.readFileSync(p8Path, "utf8")).toBe(FAKE_PEM);
+      },
+      { baseDir },
+    );
+
+    expect(observedDir).not.toBe("");
+    expect(fs.existsSync(observedP8)).toBe(false);
+    expect(fs.existsSync(observedDir)).toBe(false);
+  });
+
+  it("wipes ephemeral .p8 directory on failure and on abort", async () => {
+    const baseDir = makeTempDir();
+    let failedDir = "";
+
+    await expect(
+      withEphemeralAscKeyDir(
+        SAMPLE_CREDENTIAL,
+        async ({ dir }) => {
+          failedDir = dir;
+          expect(fs.existsSync(dir)).toBe(true);
+          throw new Error("xcodebuild crashed");
+        },
+        { baseDir },
+      ),
+    ).rejects.toThrow("xcodebuild crashed");
+    expect(fs.existsSync(failedDir)).toBe(false);
+
+    const controller = new AbortController();
+    let abortedDir = "";
+    await withEphemeralAscKeyDir(
+      SAMPLE_CREDENTIAL,
+      async ({ dir }) => {
+        abortedDir = dir;
+        expect(fs.existsSync(dir)).toBe(true);
+        controller.abort();
+        expect(fs.existsSync(dir)).toBe(false);
+      },
+      { baseDir, signal: controller.signal },
+    );
+    expect(fs.existsSync(abortedDir)).toBe(false);
+  });
+});
+
+describe("runAppleLocalRelease", () => {
+  it("refuses on non-macOS platforms with actionable --machine guidance", async () => {
+    const root = makeTempDir();
+    const deps = makeBaseDeps(root, { platform: "win32" });
+    await expect(runAppleLocalRelease({}, deps)).rejects.toMatchObject({
+      name: "AppleLocalReleaseError",
+      code: "not_macos",
+      message: expect.stringContaining("--machine"),
+    });
+  });
+
+  it("refuses cleanly when App Store Connect is missing, disabled on this computer, or unknown team", async () => {
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, "Demo.xcodeproj"), { recursive: true });
+
+    await expect(
+      runAppleLocalRelease({}, makeBaseDeps(root, { readCredential: () => ({ state: "missing" }) })),
+    ).rejects.toMatchObject({
+      code: "not_connected",
+      message: expect.stringContaining("integrations connect appstore"),
+    });
+
+    await expect(
+      runAppleLocalRelease({}, makeBaseDeps(root, { readCredential: () => ({ state: "off_here" }) })),
+    ).rejects.toMatchObject({
+      code: "off_here",
+      message: expect.stringContaining("this computer"),
+    });
+
+    await expect(
+      runAppleLocalRelease(
+        { team: "UnknownCorp" },
+        makeBaseDeps(root, {
+          readCredential: () => ({
+            state: "unknown_team",
+            selector: "UnknownCorp",
+            ambiguous: false,
+            available: ["Acme Mobile (KEY1234567)"],
+          }),
+        }),
+      ),
+    ).rejects.toMatchObject({
+      code: "unknown_team",
+      message: expect.stringContaining("Acme Mobile (KEY1234567)"),
+    });
+  });
+
+  it("preserves hand-edited Expo ios/ (never runs expo prebuild when ios/*.xcodeproj exists) and honors testflight: false", async () => {
+    const root = makeTempDir();
+    fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ dependencies: { expo: "~54.0.0" } }));
+    fs.writeFileSync(path.join(root, ".gitignore"), "ios/\n");
+    fs.writeFileSync(path.join(root, "eas.json"), "{}");
+    fs.mkdirSync(path.join(root, "node_modules", "expo", "bin"), { recursive: true });
+    fs.writeFileSync(path.join(root, "node_modules", "expo", "bin", "cli"), "#!/usr/bin/env node\n");
+    fs.mkdirSync(path.join(root, "ios", "HandEdited.xcodeproj"), { recursive: true });
+    fs.writeFileSync(path.join(root, "ios", "HandEdited.xcodeproj", "project.pbxproj"), "// hand-edited");
+
+    const commands: Array<{ command: string; args: string[]; env?: NodeJS.ProcessEnv }> = [];
+    const deps = makeBaseDeps(root, {
+      run: async (command, args, opts) => {
+        commands.push({ command, args, env: opts?.env });
+        if (command === "xcodebuild" && args.includes("-list")) {
+          return { stdout: JSON.stringify({ project: { schemes: ["HandEdited"] } }), stderr: "" };
+        }
+        if (command === "xcodebuild" && args.includes("-showBuildSettings")) {
+          return {
+            stdout: [
+              "Build settings for action build and target HelperFramework:",
+              "  WRAPPER_EXTENSION = framework",
+              "  PRODUCT_NAME = HelperFramework",
+              "  PRODUCT_BUNDLE_IDENTIFIER = com.acme.framework",
+              "  DEVELOPMENT_TEAM = WRONGTEAM",
+              "Build settings for action build and target HandEdited:",
+              "  WRAPPER_EXTENSION = app",
+              "  PRODUCT_NAME = HandEdited",
+              "  PRODUCT_BUNDLE_IDENTIFIER = com.acme.hand",
+              "  MARKETING_VERSION = 1.2.0",
+              "  CURRENT_PROJECT_VERSION = 7",
+              "  DEVELOPMENT_TEAM = APPTEAM123",
+            ].join("\n"),
+            stderr: "",
+          };
+        }
+        if (command === "xcodebuild" && args.includes("-exportArchive")) {
+          const exportPath = args[args.indexOf("-exportPath") + 1]!;
+          fs.writeFileSync(path.join(exportPath, "HandEdited.ipa"), "fake-ipa");
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    const result = await runAppleLocalRelease({ testflight: false }, deps);
+
+    expect(result.ok).toBe(true);
+    expect(result.projectKind).toBe("expo");
+    expect(result.bundleId).toBe("com.acme.hand");
+    expect(result.uploaded).toBe(false);
+    expect(result.ipaPath).toContain("HandEdited.ipa");
+    expect(result.warnings.some((w) => w.includes("eas.json"))).toBe(true);
+    // Must NEVER invoke prebuild when ios/*.xcodeproj already exists!
+    expect(commands.some((c) => c.args.includes("prebuild"))).toBe(false);
+    // Must select the .app target's DEVELOPMENT_TEAM, NOT the framework's!
+    const archiveCall = commands.find((c) => c.command === "xcodebuild" && c.args.includes("archive"));
+    expect(archiveCall?.args).toContain("DEVELOPMENT_TEAM=APPTEAM123");
+    expect(archiveCall?.args).not.toContain("DEVELOPMENT_TEAM=WRONGTEAM");
+    expect(archiveCall?.args).toContain("-allowProvisioningUpdates");
+    expect(archiveCall?.args).toContain(SAMPLE_CREDENTIAL.keyId);
+    // Ephemeral .p8 dir must be wiped after run
+    const p8Idx = archiveCall!.args.indexOf("-authenticationKeyPath");
+    const p8Path = archiveCall!.args[p8Idx + 1]!;
+    expect(fs.existsSync(p8Path)).toBe(false);
+    expect(fs.existsSync(path.dirname(p8Path))).toBe(false);
+  });
+
+  it("runs expo prebuild --platform ios --no-install when ios/ has no .xcodeproj or .xcworkspace and rejects out-of-root outDir", async () => {
+    const root = makeTempDir();
+    fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ dependencies: { expo: "~54.0.0" } }));
+    fs.writeFileSync(path.join(root, "app.json"), JSON.stringify({ expo: { ios: { bundleIdentifier: "com.acme.fresh" } } }));
+    fs.mkdirSync(path.join(root, "node_modules", "expo", "bin"), { recursive: true });
+    fs.writeFileSync(path.join(root, "node_modules", "expo", "bin", "cli"), "#!/usr/bin/env node\n");
+
+    await expect(
+      runAppleLocalRelease({ exportOnly: true, outDir: "../outside" }, makeBaseDeps(root)),
+    ).rejects.toMatchObject({ code: "path_outside_root" });
+
+    const commands: Array<{ command: string; args: string[] }> = [];
+    const deps = makeBaseDeps(root, {
+      run: async (command, args) => {
+        commands.push({ command, args });
+        if (args.includes("prebuild")) {
+          fs.mkdirSync(path.join(root, "ios", "FreshApp.xcodeproj"), { recursive: true });
+          return { stdout: "prebuild ok", stderr: "" };
+        }
+        if (command === "xcodebuild" && args.includes("-list")) {
+          return { stdout: JSON.stringify({ project: { schemes: ["FreshApp"] } }), stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    const result = await runAppleLocalRelease({}, deps);
+    expect(result.ok).toBe(true);
+    expect(result.uploaded).toBe(true);
+    const prebuildCall = commands.find((c) => c.args.includes("prebuild"));
+    expect(prebuildCall?.args).toEqual(expect.arrayContaining(["prebuild", "--platform", "ios", "--no-install"]));
+  });
+
+  it("redacts raw private key PEM in fallback diagnostics, strips ambient ASC env, and inherits lane owner project keys", () => {
+    // Fallback diagnostic path (no fixed keyword match) must still redact raw PEM material
+    const fallback = diagnoseAppleReleaseError(`Unexpected compiler error:\n${FAKE_PEM}`, "archive");
+    expect(fallback).toContain("[private key]");
+    expect(fallback).not.toContain(FAKE_PEM_BODY_SNIPPET);
+
+    const agreement = diagnoseAppleReleaseError("HTTP 403 FORBIDDEN: Apple Developer Program License Agreement expired", "export");
+    expect(agreement).toContain("Account Holder");
+
+    const sanitized = sanitizeReleaseChildEnv({
+      PATH: "/usr/bin",
+      ASC_PRIVATE_KEY: FAKE_PEM,
+      ASC_WEB_PASSWORD: "secret",
+    });
+    expect(sanitized.PATH).toBe("/usr/bin");
+    expect(sanitized.ASC_PRIVATE_KEY).toBeUndefined();
+    expect(sanitized.ASC_WEB_PASSWORD).toBeUndefined();
+
+    const keys = resolveProjectKeysForRoot("/Volumes/Dev/MyApp/.ade/worktrees/lane-123");
+    expect(keys).toContain("local:/volumes/dev/myapp");
+    expect(keys).toContain("local:/volumes/dev/myapp/.ade/worktrees/lane-123");
+
+    const plist = buildExportOptionsPlist({ destination: "upload", teamId: "TEAM123456", manageAppVersionAndBuildNumber: false });
+    expect(plist).toContain("<string>app-store-connect</string>");
+    expect(plist).toContain("<string>TEAM123456</string>");
+  });
+});

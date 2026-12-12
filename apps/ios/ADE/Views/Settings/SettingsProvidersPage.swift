@@ -23,6 +23,10 @@ struct SettingsProvidersPage: View {
   @EnvironmentObject private var fleet: MachineFleet
   @StateObject private var logins: ProviderLoginsModel
   @StateObject private var model = SettingsEverywhereProvidersModel()
+  /// Latched once this page has mounted a live machine's provider list so a
+  /// brief WebSocket reconnect (e.g. >10 s in Safari mid-sign-in) never
+  /// replaces the list or destroys an open `ProviderSignInSheet`.
+  @State private var keepLiveProvidersMounted = false
 
   /// The id the cloud place carries: the reserved id every ADE picker uses for
   /// it, so it can never collide with a machine key.
@@ -45,10 +49,23 @@ struct SettingsProvidersPage: View {
 
   var body: some View {
     let computers = self.computers
+    let canShowLiveList = connected && syncService.supportsRemoteAction("ai.getStatus")
+    let showLiveList = canShowLiveList || (keepLiveProvidersMounted && syncService.hasPairedHost)
     // Wider than a reading column: the open Duo lays the providers out two
     // cards across.
     ADESettingsPage(route: .providers, maxWidth: 860) {
-      if !connected && !syncService.accountHasOwnComputer(account.machines) && account.identity != nil {
+      if showLiveList {
+        if !connected {
+          ADESettingsNotice(message: "Reconnecting to \(machine)…", tone: .neutral)
+        }
+        SettingsEverywhereProvidersList(
+          syncService: syncService,
+          computers: computers,
+          model: model,
+          logins: logins,
+          cloudOffered: cloudOffered
+        )
+      } else if !connected && !syncService.accountHasOwnComputer(account.machines) && account.identity != nil {
         // No computer of the person's own: the providers on the cloud.
         SettingsCloudAccountProviders(syncService: syncService)
       } else if !connected {
@@ -60,17 +77,21 @@ struct SettingsProvidersPage: View {
         } else {
           ADESettingsNotice(message: SettingsPageCopy.connectMachine)
         }
-      } else if !syncService.supportsRemoteAction("ai.getStatus") {
-        ADESettingsNotice(message: SettingsPageCopy.updateADE(on: machine))
       } else {
-        SettingsEverywhereProvidersList(
-          syncService: syncService,
-          computers: computers,
-          model: model,
-          logins: logins,
-          cloudOffered: cloudOffered
-        )
+        ADESettingsNotice(message: SettingsPageCopy.updateADE(on: machine))
       }
+    }
+    .onAppear {
+      if canShowLiveList { keepLiveProvidersMounted = true }
+    }
+    .onChange(of: canShowLiveList) { _, live in
+      if live { keepLiveProvidersMounted = true }
+    }
+    .onChange(of: syncService.hasPairedHost) { _, paired in
+      if !paired { keepLiveProvidersMounted = false }
+    }
+    .onChange(of: syncService.focusedMachineKey) { _, _ in
+      keepLiveProvidersMounted = canShowLiveList
     }
     .task(id: connected) {
       guard connected else { return }

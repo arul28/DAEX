@@ -95,6 +95,8 @@ const APPLE_BUILD_VERBS: ReadonlySet<string> = new Set([
   "tests",
   "build",
   "release",
+  "run",
+  "share",
   "expo",
   "expo-preview",
   "expo-skills",
@@ -361,12 +363,15 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   let scratch = false;
   let terminatorArgs: string[] | null = null;
   // The subcommand wherever it sits (`ade shell --machine m start …`).
-  const subcommand = firstStandalonePositional(parsed.command.slice(1))?.toLowerCase() ?? "";
+  const subArgs = parsed.command.slice(1);
+  const subcommand = firstStandalonePositional(subArgs)?.toLowerCase() ?? "";
+  const secondPositional = firstStandalonePositional(subArgs)?.toLowerCase() ?? "";
+  const isAppleShareCrashes = primary === "apple" && subcommand === "share" && (secondPositional === "crashes" || secondPositional === "crash");
   // A shell start, a build, or an app launch runs your code. With --machine
   // and no --lane it runs in this chat's copy of it there: only those take
   // `--code synced|as-is|fresh` and `--no-code` (and their older spellings).
   const runsCode = (primary === "shell" && (subcommand === "start" || subcommand === "create"))
-    || (primary === "apple" && APPLE_BUILD_VERBS.has(subcommand))
+    || (primary === "apple" && APPLE_BUILD_VERBS.has(subcommand) && !isAppleShareCrashes)
     // `ade expo` verbs read as their `ade apple` subcommand: Metro runs on the
     // machine with the simulator, from this chat's synced copy there.
     || (primary === "expo" && APPLE_BUILD_VERBS.has(expoCommandAsApple(parsed.command.slice(1)).apple ?? ""))

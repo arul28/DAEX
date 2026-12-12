@@ -463,6 +463,9 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "appStoreConnect.verify",
   "appStoreConnect.disconnect",
   "appStoreConnect.setWhere",
+  "appStoreConnect.setDefaultTeam",
+  "appStoreConnect.removeTeam",
+  "appStoreConnect.setProjectTeam",
 ] as const satisfies readonly SyncRemoteCommandAction[];
 
 export const MOBILE_SYNC_REQUIRED_REMOTE_COMMAND_ACTIONS = [

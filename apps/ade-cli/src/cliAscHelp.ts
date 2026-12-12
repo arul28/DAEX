@@ -8,6 +8,7 @@ export const ASC_HELP = `  ${BRAND.NAME} App Store Connect (asc)
   its output and exit code are asc's own. The key is never printed.
 
     $ daex asc apps list --output table
+    $ daex asc --team "Acme Studio" apps list --output table
     $ daex asc builds list --app <APP_ID> --limit 5
     $ daex asc testflight --help
     $ daex asc --version

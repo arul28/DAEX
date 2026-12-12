@@ -650,12 +650,39 @@ describe("account vault", () => {
       { key: "mcp/HIGGSFIELD/oauth/token", value: null, withheld: true, refreshOwner: "released", where: { mode: "only", machines: ["mac-pro"] } },
     ]);
 
-    // Non-MCP secrets and `end: true` on MCP secrets are rejected.
+    // Non-MCP secrets and `end: true` on MCP/integration rows are rejected; integration rows accept `where`.
     expect((await call("PUT", "/attention/account/vault/where", {
       items: [{ scope: "all", kind: "secret", key: "other/secret" }],
       where: { mode: "only", machines: ["mac-pro"] },
     })).status).toBe(400);
     expect((await call("PUT", "/attention/account/vault/where", { items: refs, end: true })).status).toBe(400);
+    await put([
+      { scope: "all", kind: "integration", key: "appstore", value: "asc-primary" },
+    ]);
+    const ascRefs = [
+      { scope: "all", kind: "integration", key: "appstore" },
+      { scope: "all", kind: "integration", key: "appstore_teams" },
+    ];
+    expect((await call("PUT", "/attention/account/vault/where", {
+      items: ascRefs,
+      where: { mode: "only", machines: ["mac-pro"] },
+    })).status).toBe(200);
+    // Inserting `appstore_teams` without `where` while `appstore` is restricted inherits `appstore`'s `where` atomically.
+    await put([
+      { scope: "all", kind: "integration", key: "appstore_teams", value: "x".repeat(40_000) },
+    ]);
+    const macAirAsc = (await call("GET", "/attention/account/vault", undefined, USER, from("mac-air"))).body.items as Array<Record<string, unknown>>;
+    expect(macAirAsc.find((item) => item.key === "appstore_teams")).toMatchObject({
+      value: null,
+      withheld: true,
+      where: { mode: "only", machines: ["mac-pro"] },
+    });
+    const tooLargeAsc = await put([
+      { scope: "all", kind: "integration", key: "appstore_teams", value: "x".repeat(64_001) },
+    ]);
+    expect(tooLargeAsc.status).toBe(400);
+    expect(tooLargeAsc.body).toMatchObject({ ok: false, reason: "value too large" });
+    expect((await call("PUT", "/attention/account/vault/where", { items: ascRefs, end: true })).status).toBe(400);
 
     // Clearing the restriction (`where: null`) makes them available everywhere again.
     expect((await call("PUT", "/attention/account/vault/where", { items: refs, where: null })).status).toBe(200);

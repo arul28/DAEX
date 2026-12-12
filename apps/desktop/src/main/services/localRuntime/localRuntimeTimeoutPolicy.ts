@@ -387,6 +387,10 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   // asks Apple (its own limit is 25 s).
   ["app_store_connect.connect", APP_STORE_CONNECT_CHECK_BUDGET_MS],
   ["app_store_connect.verify", APP_STORE_CONNECT_CHECK_BUDGET_MS],
+  ["app_store_connect.appleIdStart", APP_STORE_CONNECT_CHECK_BUDGET_MS],
+  ["app_store_connect.appleIdSubmitCode", APP_STORE_CONNECT_CHECK_BUDGET_MS],
+  ["app_store_connect.appleIdSelectTeam", APP_STORE_CONNECT_CHECK_BUDGET_MS],
+  ["app_store_connect.appleIdConfirmCreate", APP_STORE_CONNECT_CHECK_BUDGET_MS],
   ["chat.suggestLaneNameFromPrompt", 120_000],
   ["chat.generateAutoLaneIdentity", 120_000],
   // A `needsTools` variable runs a read-only agent task (its own limit is 3 min).
@@ -425,6 +429,12 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   ["ios_simulator.launch", IOS_SIMULATOR_LAUNCH_TIMEOUT_MS],
   // An Expo preview installs dependencies, downloads Expo Go or compiles the app first.
   ["ios_simulator.expoPreview", IOS_SIMULATOR_LAUNCH_TIMEOUT_MS],
+  // A local/peer Mac signed App Store release runs archive + export/upload.
+  ["ios_simulator.release", IOS_SIMULATOR_LAUNCH_TIMEOUT_MS],
+  ["ios_simulator.runOnPhysicalDevice", IOS_SIMULATOR_LAUNCH_TIMEOUT_MS],
+  ["ios_simulator.expoTunnelStart", IOS_SIMULATOR_LAUNCH_TIMEOUT_MS],
+  // Cloud share runs source upload + remote ARM64 build + download + AppDrop upload sequentially.
+  ["ios_simulator.shareApp", 65 * 60_000],
   // The ADE Cloud iPhone: a build uploads the project and builds it there; a
   // start may wait for a free phone (`CLOUD_PHONE_CALL_TIMEOUT_MS`, `CLOUD_PHONE_BUILD_TIMEOUT_MS`).
   ["cloud_phone.launch", CLOUD_PHONE_BUILD_TIMEOUT_MS],
@@ -434,6 +444,7 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   ["cloud_phone.runTests", CLOUD_PHONE_BUILD_TIMEOUT_MS],
   ["cloud_phone.build", CLOUD_PHONE_BUILD_TIMEOUT_MS],
   ["cloud_phone.release", CLOUD_PHONE_BUILD_TIMEOUT_MS],
+  ["cloud_phone.buildUnsignedIpa", CLOUD_PHONE_BUILD_TIMEOUT_MS],
   ["cloud_phone.buildLog", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.start", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.look", CLOUD_PHONE_CALL_TIMEOUT_MS],

@@ -106,6 +106,7 @@ import {
 } from "./cliChatLocate";
 import { cloudIphoneCommandRefusal, isDevicesCommand, runDevicesCommand, withChatDeviceChoice } from "./cliDevices";
 import { cloudIphoneHelpTail, cloudMachineAppleCommand, runCloudIphoneCommand, takeCloudRootFlags } from "./cliCloudIphone";
+import { assertAppleReleasePlatform, formatAppleReleaseText, parseAppleReleaseFlags } from "./cliAppleRelease";
 import {
   isNoneValue,
   linearLookupNeeds,
@@ -718,6 +719,24 @@ import {
   shapeAppleLeaseAnswer,
   xcodeGenNote,
 } from "./cliAppleFormat";
+import {
+  applePlanHelpText,
+  extractApplePlanSubArgs,
+  formatApplePlanText,
+  isApplePlanCommand,
+  parseApplePlanArgs,
+  stripApplePlanMachineFlags,
+} from "./cliApplePlan";
+import {
+  formatApplePhysicalDevicesText,
+  formatApplePhysicalRunText,
+  tryBuildApplePhysicalDevicePlan,
+} from "./cliAppleDevice";
+import {
+  formatAppleShareCrashesText,
+  formatAppleShareText,
+  tryBuildAppleSharePlan,
+} from "./cliAppleShare";
 import { formatCloudStatus, withCloudStatusCredits } from "./cliCloudStatus";
 import {
   formatCloudBackups,
@@ -1202,9 +1221,15 @@ export type FormatterId =
   | "apple-device-promote"
   | "apple-derived-data"
   | "apple-tests"
+  | "apple-release"
   | "apple-lease"
   | "apple-install"
+  | "apple-physical-devices"
+  | "apple-physical-run"
+  | "apple-share"
+  | "apple-share-crashes"
   | "apple-window"
+  | "apple-plan"
   | "ios-sim-snapshot"
   | "ios-sim-selection"
   | "ios-sim-preview"
@@ -4096,6 +4121,13 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple device-cleanup --text           Delete leftover ${BRAND.NAME} devices, release ended lanes
     $ daex apple test --scheme ${BRAND.NAME} --text        xcodebuild test on the lane's device, cache in the lane
     $ daex apple install --device <id> --launch  Build once, install (and start) on an extra device
+
+  Signed App Store / TestFlight release (local Mac, peer Mac, or Cloud):
+    $ daex apple release --text                  Archive, sign (vaulted ASC key), and upload to TestFlight on this Mac
+    $ daex apple release --machine "<Mac>"       Same on a paired Mac (syncs your checkout automatically)
+    $ daex apple release --machine cloud         Same on ${BRAND.CLOUD_NAME} (no Mac needed)
+    $ daex apple release --export-only --text    Export signed .ipa locally without uploading
+    $ daex apple release --dry-run --text        Validate project, signing key, and plan without building
 
   Expo and new apps:
     $ daex apple scaffold --template expo my-app  Offline Expo starter (or swiftui), in milliseconds
@@ -12431,9 +12463,15 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
     };
   }
   if (sub === "start" || sub === "create") {
+    // Separate arguments at `--` BEFORE parsing any DAEX shell/provider flags so flags belonging to
+    // the remote/child command (e.g. `daex asc ... --profile foo`) are never parsed as DAEX options.
+    const startupCommandArgs = takeArgsAfterTerminator(args);
     const provider = readValue(args, ["--provider", "--profile"]);
     if (provider) {
-      return buildCliSessionStartPlan(args, provider);
+      return buildCliSessionStartPlan(
+        startupCommandArgs ? [...args, "--", ...startupCommandArgs] : args,
+        provider,
+      );
     }
     const laneId = readLaneId(args);
     const chatSessionId = asString(
@@ -12444,7 +12482,6 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
         "--session-id",
       ]) ?? process.env.ADE_CHAT_SESSION_ID,
     );
-    const startupCommandArgs = takeArgsAfterTerminator(args);
     const startupCommand = startupCommandArgs
       ? startupCommandArgs.map(shellEscapeToken).join(" ")
       : readValue(args, ["--command", "-c"]);
@@ -12594,6 +12631,7 @@ function buildCliSessionStartPlan(
   args: string[],
   providerArg?: string,
 ): CliPlan {
+  const promptArgs = takeArgsAfterTerminator(args);
   const laneId = requireValue(readLaneId(args), "laneId");
   const rawProvider = requireValue(
     providerArg ??
@@ -12604,7 +12642,6 @@ function buildCliSessionStartPlan(
   const launchOpts = { allowShell: true };
   const provider = requireLaunchProfile(rawProvider, launchOpts);
   if (!provider) throw new CliUsageError(`Pass ${REQUIRED_VALUE_HINTS.launchProvider}.`);
-  const promptArgs = takeArgsAfterTerminator(args);
   const initialInput = promptArgs
     ? promptArgs.join(" ").trim()
     : readValue(args, ["--message", "--prompt", "--initial-input"]);
@@ -18622,6 +18659,7 @@ const EXPO_VERBS_AS_APPLE: Readonly<Record<string, string>> = {
   status: "expo-status",
   stop: "expo-stop",
   skills: "expo-skills",
+  plan: "plan",
 };
 
 /** Flags of `daex expo` that take a value, so the value is never read as the verb. */
@@ -18649,7 +18687,44 @@ function expoArgsAsApple(args: string[]): string[] {
 function buildIosSimulatorPlan(
   args: string[],
   globalProjectRoot: string | null = null,
+  targetMachine: string | null = null,
 ): CliPlan {
+  const planSubArgs = extractApplePlanSubArgs(args);
+  if (planSubArgs !== null) {
+    let parsedPlan;
+    try {
+      parsedPlan = parseApplePlanArgs(planSubArgs);
+    } catch (error) {
+      throw new CliUsageError(error instanceof Error ? error.message : String(error));
+    }
+    if (parsedPlan.help) return { kind: "help", text: applePlanHelpText() };
+    const claimForPlan = readToolClaimArgs([]);
+    const effectiveLaneId = parsedPlan.laneId ?? asString(claimForPlan.laneId) ?? null;
+    const chatSessionId = asString(claimForPlan.chatSessionId) ?? process.env.DAEX_CHAT_SESSION_ID?.trim() ?? process.env.ADE_CHAT_SESSION_ID?.trim() ?? null;
+    return {
+      kind: "execute",
+      label: `apple plan ${parsedPlan.intent}`,
+      formatter: "apple-plan",
+      ...(parsedPlan.ask ? { minTimeoutMs: 30 * 60_000 } : {}),
+      steps: [
+        actionStep(
+          "result",
+          "ios_simulator",
+          "plan",
+          {
+            intent: parsedPlan.intent,
+            ask: parsedPlan.ask,
+            ...(parsedPlan.path ? { path: parsedPlan.path } : {}),
+            ...(effectiveLaneId ? { laneId: effectiveLaneId } : {}),
+            ...(chatSessionId ? { chatSessionId } : {}),
+            ...(parsedPlan.planId ? { planId: parsedPlan.planId } : {}),
+            ...(parsedPlan.timeoutMs ? { timeoutMs: parsedPlan.timeoutMs } : {}),
+          },
+          proofCallerRootArgs(),
+        ),
+      ],
+    };
+  }
   const sub = firstPositional(args) ?? "status";
   if (sub === "help")
     return { kind: "help", text: buildIosSimulatorHelp(args) };
@@ -18731,6 +18806,37 @@ function buildIosSimulatorPlan(
     };
   if (sub === "status")
     return iosAction("iOS simulator status", "getStatus");
+  const appleDeviceHelperPlan = tryBuildApplePhysicalDevicePlan(
+    sub,
+    args,
+    { readFlag, readValue, readNumberOption, firstPositional, rootArgs, laneId },
+    { runOnPhysicalDeviceMs: longRunningLocalRuntimeActionTimeoutMs("ios_simulator.runOnPhysicalDevice") },
+  );
+  if (appleDeviceHelperPlan) {
+    return {
+      kind: "execute",
+      label: appleDeviceHelperPlan.label,
+      ...(appleDeviceHelperPlan.formatter ? { formatter: appleDeviceHelperPlan.formatter } : {}),
+      ...(appleDeviceHelperPlan.minTimeoutMs != null ? { minTimeoutMs: appleDeviceHelperPlan.minTimeoutMs } : {}),
+      ...(appleDeviceHelperPlan.exitCodeFromResult ? { exitCodeFromResult: appleDeviceHelperPlan.exitCodeFromResult } : {}),
+      steps: [iosStep("result", appleDeviceHelperPlan.method, appleDeviceHelperPlan.payload)],
+    };
+  }
+  const appleShareHelperPlan = tryBuildAppleSharePlan(
+    sub,
+    args,
+    { readFlag, readValue, firstPositional, rootArgs, laneId },
+    { shareAppMs: longRunningLocalRuntimeActionTimeoutMs("ios_simulator.shareApp") },
+  );
+  if (appleShareHelperPlan) {
+    return {
+      kind: "execute",
+      label: appleShareHelperPlan.label,
+      formatter: appleShareHelperPlan.formatter,
+      ...(appleShareHelperPlan.minTimeoutMs != null ? { minTimeoutMs: appleShareHelperPlan.minTimeoutMs } : {}),
+      steps: [iosStep("result", appleShareHelperPlan.method, appleShareHelperPlan.payload)],
+    };
+  }
   if (sub === "devices" || sub === "list" || sub === "ls")
     return iosAction("iOS simulator devices", "listDevices");
   if (sub === "claim") {
@@ -19866,6 +19972,37 @@ function buildIosSimulatorPlan(
           ...(buildOnly ? { buildOnly: true } : {}),
           ...(timeoutMs == null ? {} : { timeoutMs }),
         })),
+      ],
+    };
+  }
+  if (sub === "release") {
+    assertAppleReleasePlatform({
+      targetMachine,
+      createUsageError: (message) => new CliUsageError(message),
+    });
+    // Consume --project-root / --root BEFORE strict release flag parsing so trailing --project-root works.
+    const scopedRoot = rootArgs();
+    const releaseArgs = parseAppleReleaseFlags(args, {
+      targetMachine,
+      createUsageError: (message) => new CliUsageError(message),
+    });
+    const minTimeoutMs = longRunningLocalRuntimeActionTimeoutMs("ios_simulator.release");
+    return {
+      kind: "execute",
+      label: "Apple release",
+      ...(minTimeoutMs != null ? { minTimeoutMs } : {}),
+      progressNotice: releaseArgs.dryRun
+        ? "apple release: inspecting project and signing plan…"
+        : releaseArgs.exportOnly
+          ? "apple release: archiving and exporting signed .ipa…"
+          : "apple release: archiving, signing, and uploading to App Store Connect…",
+      formatter: "apple-release" as const,
+      steps: [
+        iosStep("result", "release", {
+          ...(laneId ? { laneId } : {}),
+          ...scopedRoot,
+          ...releaseArgs,
+        }),
       ],
     };
   }
@@ -27869,8 +28006,8 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     || primary === "ios"
     || primary === "simulator"
   )
-    return buildIosSimulatorPlan(args, options.projectRoot ?? null);
-  if (primary === "expo") return buildIosSimulatorPlan(expoArgsAsApple(args), options.projectRoot ?? null);
+    return buildIosSimulatorPlan(args, options.projectRoot ?? null, options.machine ?? null);
+  if (primary === "expo") return buildIosSimulatorPlan(expoArgsAsApple(args), options.projectRoot ?? null, options.machine ?? null);
   // `ade desktop` is the ADE desktop-app launcher and stays that way; the Mac
   // Desktop family is `ade mac-desktop`. `ade screen` is the neutral spelling
   // the plan adds for both operating systems, and its verbs are the same ones.
@@ -35982,14 +36119,25 @@ async function runServe(
       "./services/runtime/desktopAppUpdateBridge"
     );
     const socketPath = desktopBridgeSocketPath();
-    let routing = await requestDesktopAppUpdate({ socketPath, targetVersion, requestedBy });
+    let routing = await requestDesktopAppUpdate({
+      socketPath,
+      targetVersion,
+      requestedBy,
+      logger: headlessProjectLogger,
+    });
     const closedAppPath = routing.attached ? null : hostAppPath();
     if (closedAppPath && !routing.attached) {
       headlessProjectLogger.info("brain.remote_update_opening_app", {
         appPath: closedAppPath,
         detail: routing.detail,
       });
-      routing = await requestUpdateThroughClosedApp({ appPath: closedAppPath, socketPath, targetVersion, requestedBy });
+      routing = await requestUpdateThroughClosedApp({
+        appPath: closedAppPath,
+        socketPath,
+        targetVersion,
+        requestedBy,
+        logger: headlessProjectLogger,
+      });
     }
     const requester = {
       requestedByKind: requestedBy?.clientKind ?? "unknown",
@@ -36001,6 +36149,7 @@ async function runServe(
         outcome: routing.result.outcome,
         version: routing.result.version,
         openedClosedApp: closedAppPath != null,
+        ...(routing.unresponsiveBridge ? { unresponsiveBridge: true } : {}),
         ...requester,
       }
       : { route: "standalone", detail: routing.detail, ...requester });
@@ -36069,17 +36218,33 @@ async function runServe(
           const { hostAppPath, requestDesktopAppTrackSwitch, requestTrackSwitchThroughClosedApp } =
             await import("./services/runtime/desktopAppUpdateBridge");
           const socketPath = desktopBridgeSocketPath();
-          let routing = await requestDesktopAppTrackSwitch({ socketPath, track: target, requestedBy });
+          let routing = await requestDesktopAppTrackSwitch({
+            socketPath,
+            track: target,
+            requestedBy,
+            logger: headlessProjectLogger,
+          });
           if (!routing.attached) {
             const { readInstalledDesktopApp } = await import("../../desktop/src/main/services/native/nativeHelperPaths");
             const installed = readInstalledDesktopApp();
             const appPath = hostAppPath() ?? (installed?.updatable ? installed.path : null);
             if (appPath) {
-              routing = await requestTrackSwitchThroughClosedApp({ appPath, socketPath, track: target, requestedBy });
+              routing = await requestTrackSwitchThroughClosedApp({
+                appPath,
+                socketPath,
+                track: target,
+                requestedBy,
+                logger: headlessProjectLogger,
+              });
             }
           }
           headlessProjectLogger.info("brain.remote_track_switch_route", routing.attached
-            ? { route: "desktop_app", target, outcome: routing.result.outcome }
+            ? {
+              route: "desktop_app",
+              target,
+              outcome: routing.result.outcome,
+              ...(routing.unresponsiveBridge ? { unresponsiveBridge: true } : {}),
+            }
             : { route: "standalone", target, detail: routing.detail });
           return routing;
         },
@@ -46229,12 +46394,24 @@ function formatTextOutput(
       return formatAppleDeviceDelete(value);
     case "apple-tests":
       return formatAppleTests(value);
+    case "apple-release":
+      return formatAppleReleaseText(value);
     case "apple-lease":
       return formatAppleLease(value);
     case "apple-install":
       return formatAppleInstall(value);
+    case "apple-physical-devices":
+      return formatApplePhysicalDevicesText(value);
+    case "apple-physical-run":
+      return formatApplePhysicalRunText(value);
+    case "apple-share":
+      return formatAppleShareText(value);
+    case "apple-share-crashes":
+      return formatAppleShareCrashesText(value);
     case "apple-window":
       return formatAppleWindow(value);
+    case "apple-plan":
+      return formatApplePlanText(value);
     case "apple-device-promote":
       return formatAppleDevicePromote(value);
     case "apple-derived-data":
@@ -47958,7 +48135,8 @@ function createLinkEnvelopeResolver(
       if (prNumber && prNumber > 0) envelope.prNumber = prNumber;
       if (linearIssue) envelope.linearIssue = linearIssue;
       return Object.keys(envelope).length > 0 ? envelope : null;
-    } catch {
+    } catch (error) {
+      if (options.machine?.trim()) throw error;
       return null;
     } finally {
       if (connection) await Promise.resolve(connection.close()).catch(() => undefined);
@@ -47971,6 +48149,7 @@ function createLinkOwnershipResolver(
   options: GlobalOptions,
 ): (target: OwnedDeeplinkTarget) => Promise<DeeplinkOwnership | null> {
   return async (target) => {
+    const targetedMachine = options.machine?.trim() || null;
     // A run link names this project only through its chat; the brain has no
     // other check for a run, so one without a chat stays unowned.
     if (target.kind === "automation-run" && !target.sessionId) return null;
@@ -47986,15 +48165,26 @@ function createLinkOwnershipResolver(
           : target.kind === "automation-run"
             ? { sessionId: target.sessionId ?? "" }
             : target.repoOwner && target.repoName ? { repo: `${target.repoOwner}/${target.repoName}` } : {};
-      const own = parseDeeplinkOwnership(
-        unwrapToolResult(await linked.call("get_link_ownership", subject).catch(() => null)),
-      );
+      const rawOwnership = targetedMachine
+        ? await linked.call("get_link_ownership", subject)
+        : await linked.call("get_link_ownership", subject).catch(() => null);
+      const own = parseDeeplinkOwnership(unwrapToolResult(rawOwnership));
       if (own) return own;
-    } catch {
+      if (targetedMachine) {
+        const projectHint = options.machineProject?.trim() ? ` (project "${options.machineProject.trim()}")` : "";
+        throw new CliExecutionError(
+          `Could not resolve link ownership on machine "${targetedMachine}"${projectHint}: target was not found in that project.`,
+          { machine: targetedMachine },
+        );
+      }
+    } catch (error) {
+      if (targetedMachine) throw error;
       // No brain for this folder: the chat may still be found below.
     } finally {
       if (connection) await Promise.resolve(connection.close()).catch(() => undefined);
     }
+    // Account-wide fallback is disabled when `--machine` explicitly targets a machine.
+    if (targetedMachine) return null;
     // A chat this folder's project does not hold (another project here, or
     // another machine): its machine and project from where it lives, so the
     // link opens it in the app instead of as a web page.
@@ -49164,18 +49354,30 @@ async function runCli(
 ): Promise<{ output: string; exitCode: number }> {
   const typed = parseCliArgs(argv);
   const showHere = deviceShowCommandHere(typed.command);
+  const planHere = isApplePlanCommand(typed.command);
   // A device command with no --machine and no --lane follows the chat's
-  // device choice (`ade devices use`), exactly as --machine would; `show` stays here.
+  // device choice (`ade devices use`), exactly as --machine would; `show` and `plan` stay here.
   const { parsed: chosen, cloudIphone } = showHere
     ? { parsed: { ...typed, command: showHere, options: { ...typed.options, machine: null, allMachines: false } }, cloudIphone: false }
-    : await withChatDeviceChoice(typed);
+    : planHere
+      ? {
+          parsed: {
+            ...typed,
+            command: stripApplePlanMachineFlags(typed.command),
+            options: { ...typed.options, machine: null, allMachines: false },
+          },
+          cloudIphone: false,
+        }
+      : await withChatDeviceChoice(typed);
   // The ADE Cloud iPhone: the chat's `ios@cloud` choice, or `--machine cloud` on one `ade apple` command.
   // Read before machine targeting, which knows no machine "cloud"; the
   // selected project (`--project-root`, an account project) applies as for
   // any command, so a build uploads that checkout.
-  const cloudVerbCommand = cloudIphone || (chosen.options.machine?.trim().toLowerCase() === "cloud" && ["apple", "expo"].includes(chosen.command[0]?.toLowerCase() ?? ""))
-    ? chosen.command.slice(1)
-    : cloudMachineAppleCommand(chosen.command);
+  const cloudVerbCommand = planHere
+    ? null
+    : cloudIphone || (chosen.options.machine?.trim().toLowerCase() === "cloud" && ["apple", "expo"].includes(chosen.command[0]?.toLowerCase() ?? ""))
+      ? chosen.command.slice(1)
+      : cloudMachineAppleCommand(chosen.command);
   if (cloudVerbCommand) {
     // `--project-root` after the verb, as the Mac's `ade apple` reads it: applied like the flag before `apple`.
     const { command: cloudCommand, roots } = takeCloudRootFlags(cloudVerbCommand);
@@ -49675,6 +49877,7 @@ async function runParsedCli(
         const result = await runDeeplinkCommandAsync(plan.rest, {
           resolveEnvelope: createLinkEnvelopeResolver(parsed.options),
           resolveOwnership: createLinkOwnershipResolver(parsed.options),
+          strictResolution: Boolean(parsed.options.machine?.trim()),
         });
         return { output: result.output, exitCode: result.exitCode };
       } catch (error) {
@@ -49826,6 +50029,9 @@ async function runParsedCli(
       const remoteMachine = parsed.options.machine?.trim() || null;
       if (remoteMachine) {
         const ascArgv = [BRAND.CLI, "asc", ...plan.rest];
+        if (ascArgv.length > 1_000) {
+          throw new CliUsageError(`Remote ${BRAND.CLI} asc command exceeds the 1,000-argument limit.`);
+        }
         const shellPlan = buildShellPlan(
           ["start", "--wait", "--", ...ascArgv],
           true,
@@ -49849,7 +50055,10 @@ async function runParsedCli(
         return { output: "", exitCode };
       }
       const { runAscCli } = await import("./cliAsc");
-      return await runAscCli(plan.rest);
+      return await runAscCli(plan.rest, {
+        projectRoot: parsed.options.projectRoot,
+        projectSelector: parsed.options.projectSelector,
+      });
     }
     if (plan.kind === "tools") {
       const { ToolsUsageError, runToolsCommand } = await import("./commands/tools");
