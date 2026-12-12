@@ -3749,8 +3749,8 @@ export function createAutoUpdateService({
       automaticInstall?: boolean;
       /**
        * A person on this computer confirmed that unsaved edits may be lost
-       * (the install dialog, the app menu). Only a relaunching fast layer
-       * reads it; see `applyStagedFastLayer`.
+       * (the install dialog, the app menu, the update-required screen). Only
+       * a fast layer reads it; see `applyStagedFastLayer`.
        */
       unsavedWorkConfirmed?: boolean;
     } = {},

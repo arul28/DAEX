@@ -6479,7 +6479,7 @@ declare global {
       updateGetPreferences: () => Promise<AutoUpdatePreferences>;
       updateSetPreferences: (preferences: AutoUpdatePreferences) => Promise<AutoUpdatePreferences>;
       updateGetInstallImpact: () => Promise<UpdateInstallImpact>;
-      /** `unsavedWorkConfirmed`: the person confirmed here that unsaved edits may be lost (install dialog). */
+      /** `unsavedWorkConfirmed`: the person confirmed here that unsaved edits may be lost (install dialog, update-required screen). */
       updateQuitAndInstall: (options?: { resumeChats?: boolean; unsavedWorkConfirmed?: boolean }) => Promise<boolean>;
       updateCancelAutoApply: () => Promise<boolean>;
       updateDismissInstalledNotice: () => Promise<void>;

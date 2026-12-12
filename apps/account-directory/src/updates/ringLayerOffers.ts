@@ -164,10 +164,11 @@ export type AutoRingSyncResult = {
  *   ring's mark.
  * - Never moves a pin backwards: a pin moves only from an older version, and
  *   only if it still holds the version read (a late job of an older release
- *   changes nothing). The layer offer keeps its own seq guard, and commits
- *   only once every pin this job meant to move holds the release, so an offer
- *   never lands beside pins another job left on a different build. A job that
- *   keeps losing that race (3 reads) stops; the next release moves the ring.
+ *   changes nothing). The layer offer keeps its own seq guard, skips a pin
+ *   already on a newer build, and commits only once every pin this job meant
+ *   to move holds the release, so it never lands beside a pin another job
+ *   left on a different build. A job that keeps losing that race (3 reads)
+ *   stops; the next release moves the ring.
  * - Keeps every pin's `auto_layer_offer` mark; the offer of a pin not marked
  *   auto is left alone.
  */
@@ -212,8 +213,11 @@ export async function syncAutoRingRelease(
        where app_id = ? and track = ? and ring_name = ?
        order by platform asc
     `).bind(appId, track, ringName).all<{ platform: string; target_version: string; auto_layer_offer: number | null }>()).results ?? [];
-    const autoRows = rows.filter((row) => row.auto_layer_offer === 1);
-    if (autoRows.length === 0) break;
+    if (!rows.some((row) => row.auto_layer_offer === 1)) break;
+    // A pin marked auto that already holds a newer build (an owner's manual
+    // pin) keeps its offer: an older release's layer never lands beside it.
+    const autoRows = rows.filter((row) => row.auto_layer_offer === 1
+      && compareUpdateVersions(row.target_version, targetVersion) <= 0);
     const behind = rows.filter((row) => {
       if (!entries.has(row.platform)) return false;
       if (LAYER_OFFER_PLATFORMS.has(row.platform) && row.auto_layer_offer !== 1) return false;
@@ -231,6 +235,7 @@ export async function syncAutoRingRelease(
     });
     const pinsAt = { platforms: behind.map((row) => row.platform), version: targetVersion };
     const offerStatements = autoRows.map((row) => autoOfferStatement(db, { appId, track, ringName, platform: row.platform }, offer, { pinsAt }));
+    if (pinStatements.length + offerStatements.length === 0) break;
     const results = await db.batch([...pinStatements, ...offerStatements]);
     let lostRace = false;
     behind.forEach((row, index) => {

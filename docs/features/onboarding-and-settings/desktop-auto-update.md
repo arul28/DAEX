@@ -418,10 +418,12 @@ Beta is an update track of the normal install, not a separate app: same
     process except one a person confirmed on this computer after being told
     unsaved edits may be lost (`unsavedWorkConfirmed`: this dialog, the app
     menu's install dialog, or the update-required screen), as a manual full
-    update does. Automatic applies, the one-click apply and reload, and
-    remote or CLI requests (`requestedRemotely`) keep the hold. A track
-    switch shipped as a layer installs the same way (`via` in
-    `updateRestartAction`). The top banner never shows for a fast layer.
+    update does. Automatic applies, the one-click apply and reload, remote
+    requests (`requestedRemotely`) and CLI/action requests (the action
+    passes no options) keep the hold. A track switch shipped as a layer
+    follows the layer's path (`via` in `updateRestartAction`): a
+    renderer-only switch reloads on the click, a fast-layer switch always
+    opens the dialog. The top banner never shows for a fast layer.
     Settings › General shows one status line when a layer runs, for example
     `1.2.145-beta.1 · fast update · 3h ago`; the time is when the layer was
     applied (`activated` in the layer store's `state.json`, recorded by
