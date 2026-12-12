@@ -161,4 +161,45 @@ describe("passwords relay routes", () => {
     if (resetB.body.epoch === finalKey.body.epoch) expect(resetB.body.dek).toBe(finalKey.body.dek);
     expect(resetA.body.epoch === resetB.body.epoch ? resetA.body.dek === resetB.body.dek : true).toBe(true);
   });
+
+  it("enforces the 5,000-item live cap while allowing updates and delete-and-add batches at the cap", async () => {
+    const { env, raw } = createEnv();
+    raw.exec("begin");
+    const insert = raw.prepare(
+      "insert into password_items(user_id, item_id, ciphertext, updated_at, writer_device_id, deleted) values (?, ?, ?, ?, ?, 0)",
+    );
+    for (let i = 0; i < 5_000; i += 1) {
+      insert.run("user_a" as never, `seed_${String(i).padStart(4, "0")}` as never, "ct" as never, "2026-01-01T00:00:00.000Z" as never, "dev-1" as never);
+    }
+    raw.exec("commit");
+
+    // Adding a 5,001st live item fails with 429.
+    const overCap = await call(env, "user_a", "PUT", "passwords/items", {
+      items: [{ id: "overflow_0001", ciphertext: "ct-new", ifRevision: "absent" }],
+    });
+    expect(overCap.status).toBe(429);
+    expect(overCap.body.code).toBe("password_limit_reached");
+
+    // Updating an existing live item at the cap succeeds.
+    const updateAtCap = await call(env, "user_a", "PUT", "passwords/items", {
+      items: [{ id: "seed_0000", ciphertext: "ct-updated" }],
+    });
+    expect(updateAtCap.status).toBe(200);
+    expect(updateAtCap.body.results).toEqual([expect.objectContaining({ id: "seed_0000", status: "ok" })]);
+
+    // A single delete-and-add batch (even with the add listed before the delete) succeeds at the cap.
+    const rotate = await call(env, "user_a", "PUT", "passwords/items", {
+      items: [
+        { id: "rotated_0001", ciphertext: "ct-rotated", ifRevision: "absent" },
+        { id: "seed_0000", deleted: true },
+      ],
+    });
+    expect(rotate.status).toBe(200);
+    expect(rotate.body.results).toEqual([
+      expect.objectContaining({ id: "rotated_0001", status: "ok" }),
+      expect.objectContaining({ id: "seed_0000", status: "ok" }),
+    ]);
+    const liveCount = (raw.prepare("select count(*) as n from password_items where user_id = ? and deleted = 0").get("user_a" as never) as { n: number }).n;
+    expect(liveCount).toBe(5_000);
+  });
 });

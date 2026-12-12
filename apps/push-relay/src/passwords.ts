@@ -183,6 +183,7 @@ async function handleWrite(request: Request, env: PasswordsEnv, userId: string):
     index: number;
     id: string;
     deleted: boolean;
+    ifRevision: string | null;
     sealedEpoch: number | null;
     statement: D1PreparedStatement;
   };
@@ -221,34 +222,66 @@ async function handleWrite(request: Request, env: PasswordsEnv, userId: string):
         ? [userId, sealedEpoch]
         : [userId];
 
+    // Atomic per-account live-item ceiling enforced inside SQL so concurrent
+    // writers can never push live rows past MAX_PASSWORD_ITEMS_PER_ACCOUNT while
+    // existing live rows remain updatable and delete-and-add batches succeed.
     let statement: D1PreparedStatement;
     if (ifRevision === "absent") {
+      const capGuardSql = deleted
+        ? ""
+        : " and (select count(*) from password_items where user_id = ? and deleted = 0) < ?";
+      const capGuardBinds = deleted ? [] : [userId, MAX_PASSWORD_ITEMS_PER_ACCOUNT];
       statement = env.DB.prepare(`
         insert into password_items(user_id, item_id, ciphertext, updated_at, writer_device_id, deleted)
         select ?, ?, ?, ?, ?, ?
-        where ${epochGuardSql}
+        where ${epochGuardSql}${capGuardSql}
         on conflict(user_id, item_id) do nothing
-      `).bind(userId, id, stored, now, deviceId, deleted ? 1 : 0, ...epochGuardBinds);
+      `).bind(userId, id, stored, now, deviceId, deleted ? 1 : 0, ...epochGuardBinds, ...capGuardBinds);
     } else if (ifRevision) {
+      const capGuardSql = deleted
+        ? ""
+        : " and (deleted = 0 or (select count(*) from password_items where user_id = ? and deleted = 0) < ?)";
+      const capGuardBinds = deleted ? [] : [userId, MAX_PASSWORD_ITEMS_PER_ACCOUNT];
       statement = env.DB.prepare(`
         update password_items
         set ciphertext = ?, updated_at = ${NEXT_UPDATED_AT}, writer_device_id = ?, deleted = ?
-        where user_id = ? and item_id = ? and updated_at = ? and ${epochGuardSql}
-      `).bind(stored, now, now, deviceId, deleted ? 1 : 0, userId, id, ifRevision, ...epochGuardBinds);
+        where user_id = ? and item_id = ? and updated_at = ? and ${epochGuardSql}${capGuardSql}
+      `).bind(stored, now, now, deviceId, deleted ? 1 : 0, userId, id, ifRevision, ...epochGuardBinds, ...capGuardBinds);
     } else {
+      const insertCapSql = deleted
+        ? ""
+        : " and ((select count(*) from password_items where user_id = ? and deleted = 0) < ? or exists (select 1 from password_items where user_id = ? and item_id = ? and deleted = 0))";
+      const insertCapBinds = deleted ? [] : [userId, MAX_PASSWORD_ITEMS_PER_ACCOUNT, userId, id];
+      const updateCapSql = deleted
+        ? ""
+        : " and (password_items.deleted = 0 or (select count(*) from password_items where user_id = ? and deleted = 0) < ?)";
+      const updateCapBinds = deleted ? [] : [userId, MAX_PASSWORD_ITEMS_PER_ACCOUNT];
       statement = env.DB.prepare(`
         insert into password_items(user_id, item_id, ciphertext, updated_at, writer_device_id, deleted)
         select ?, ?, ?, ?, ?, ?
-        where ${epochGuardSql}
+        where ${epochGuardSql}${insertCapSql}
         on conflict(user_id, item_id) do update set
           ciphertext = excluded.ciphertext,
           updated_at = ${NEXT_UPDATED_AT},
           writer_device_id = excluded.writer_device_id,
           deleted = excluded.deleted
-        where ${epochGuardSql}
-      `).bind(userId, id, stored, now, deviceId, deleted ? 1 : 0, ...epochGuardBinds, now, now, ...epochGuardBinds);
+        where ${epochGuardSql}${updateCapSql}
+      `).bind(
+        userId,
+        id,
+        stored,
+        now,
+        deviceId,
+        deleted ? 1 : 0,
+        ...epochGuardBinds,
+        ...insertCapBinds,
+        now,
+        now,
+        ...epochGuardBinds,
+        ...updateCapBinds,
+      );
     }
-    pending.push({ index, id, deleted, sealedEpoch, statement });
+    pending.push({ index, id, deleted, ifRevision, sealedEpoch, statement });
   }
 
   if (pending.length > 0) {
@@ -263,20 +296,29 @@ async function handleWrite(request: Request, env: PasswordsEnv, userId: string):
         extraWhere: " and deleted = 0",
       });
       if (wouldExceed) {
-        // Count how many live items are genuinely new (not updating existing live rows)
-        // so an account at its cap can still update its existing passwords.
-        const liveIds = pending.filter((entry) => !entry.deleted).map((entry) => entry.id);
+        // Compute net live delta across the batch (accounting for both updates to
+        // existing live rows and deletes of existing live rows in the same batch)
+        // so accounts at their cap can update existing passwords or rotate items
+        // in a single delete-and-add batch.
+        const finalDeletedById = new Map<string, boolean>();
+        for (const entry of pending) finalDeletedById.set(entry.id, entry.deleted);
+        const batchIds = [...finalDeletedById.keys()];
         const existingRows = await env.DB.prepare(`
           select item_id from password_items
           where user_id = ? and deleted = 0 and item_id in (select value from json_each(?))
-        `).bind(userId, JSON.stringify(liveIds)).all<{ item_id: string }>();
-        const existingSet = new Set((existingRows.results ?? []).map((row) => row.item_id));
-        const netNew = new Set(liveIds.filter((id) => !existingSet.has(id))).size;
-        if (netNew > 0 && await countAndGuard({
+        `).bind(userId, JSON.stringify(batchIds)).all<{ item_id: string }>();
+        const existingLiveSet = new Set((existingRows.results ?? []).map((row) => row.item_id));
+        let netDelta = 0;
+        for (const [id, finalDeleted] of finalDeletedById) {
+          const wasLive = existingLiveSet.has(id);
+          if (!finalDeleted && !wasLive) netDelta += 1;
+          else if (finalDeleted && wasLive) netDelta -= 1;
+        }
+        if (netDelta > 0 && await countAndGuard({
           env,
           table: "password_items",
           userId,
-          adding: netNew,
+          adding: netDelta,
           ceiling: MAX_PASSWORD_ITEMS_PER_ACCOUNT,
           extraWhere: " and deleted = 0",
         })) {
@@ -285,10 +327,26 @@ async function handleWrite(request: Request, env: PasswordsEnv, userId: string):
       }
     }
 
+    // Run independent deletes before inserts/updates in the same atomic D1 batch
+    // so a delete-and-add batch at the ceiling frees slots before inserting, while
+    // preserving relative order for any item ID touched more than once.
+    const deletesFirst: PendingWrite[] = [];
+    const rest: PendingWrite[] = [];
+    const earlierLiveIds = new Set<string>();
+    for (const entry of pending) {
+      if (entry.deleted && !earlierLiveIds.has(entry.id)) {
+        deletesFirst.push(entry);
+      } else {
+        if (!entry.deleted) earlierLiveIds.add(entry.id);
+        rest.push(entry);
+      }
+    }
+    const orderedPending = [...deletesFirst, ...rest];
+
     // Execute all writes in one D1 batch (instead of up to 400 sequential round-trips),
     // followed by one batched revision + epoch lookup.
-    const writeOutcomes = await env.DB.batch(pending.map((entry) => entry.statement));
-    const touchedIds = [...new Set(pending.map((entry) => entry.id))];
+    const writeOutcomes = await env.DB.batch(orderedPending.map((entry) => entry.statement));
+    const touchedIds = [...new Set(orderedPending.map((entry) => entry.id))];
     const [revisionRows, liveEpoch] = await Promise.all([
       env.DB.prepare(`
         select item_id, updated_at from password_items
@@ -298,15 +356,37 @@ async function handleWrite(request: Request, env: PasswordsEnv, userId: string):
     ]);
     const revisionById = new Map((revisionRows.results ?? []).map((row) => [row.item_id, row.updated_at]));
 
-    for (let i = 0; i < pending.length; i += 1) {
-      const entry = pending[i]!;
+    let changedCount = 0;
+    let nonCapFailures = 0;
+    let possibleCapFailures = 0;
+    for (let i = 0; i < orderedPending.length; i += 1) {
+      const entry = orderedPending[i]!;
       const changed = (writeOutcomes[i]?.meta?.changes ?? 0) > 0;
       if (changed) {
+        changedCount += 1;
         results[entry.index] = { id: entry.id, status: "ok", revision: revisionById.get(entry.id) ?? null };
       } else if (!entry.deleted && liveEpoch !== null && (entry.sealedEpoch === null || entry.sealedEpoch < liveEpoch)) {
+        nonCapFailures += 1;
         results[entry.index] = { id: entry.id, status: "stale_key", epoch: liveEpoch };
       } else {
+        if (!entry.deleted && (!entry.ifRevision || (entry.ifRevision === "absent" && !revisionById.has(entry.id)))) {
+          possibleCapFailures += 1;
+        } else {
+          nonCapFailures += 1;
+        }
         results[entry.index] = { id: entry.id, status: "stale", revision: revisionById.get(entry.id) ?? null };
+      }
+    }
+    if (changedCount === 0 && possibleCapFailures > 0 && nonCapFailures === 0) {
+      if (await countAndGuard({
+        env,
+        table: "password_items",
+        userId,
+        adding: 1,
+        ceiling: MAX_PASSWORD_ITEMS_PER_ACCOUNT,
+        extraWhere: " and deleted = 0",
+      })) {
+        return json({ ok: false, error: "password limit reached", code: "password_limit_reached" }, { status: 429 });
       }
     }
   }

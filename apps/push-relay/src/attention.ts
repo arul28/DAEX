@@ -120,7 +120,6 @@ const DESKTOP_ESCALATION_DELAY_SECONDS_BEFORE_V3 = 30;
 const DESKTOP_PRESENCE_WINDOW_MS = 45_000;
 /** Desktop posts presence every 30s; once older than 35s, treat `userActive` as stalled (e.g. lid close/crash) and fall back to `desktopFirstDelayMs`. */
 const DESKTOP_USER_ACTIVE_FRESH_MS = 35_000;
-const ACCOUNT_TOMBSTONE_RETENTION_MS = 90 * 24 * 60 * 60_000;
 const TOMBSTONE_RETENTION_MS = 24 * 60 * 60 * 1_000;
 const MAX_OWNERSHIP_EPOCH_FUTURE_MS = 5 * 60 * 1_000;
 /** 32 random bytes, base64url without padding: the only shape the relay mints. */
@@ -5700,7 +5699,6 @@ export async function pruneAttentionState(env: AttentionRelayEnv): Promise<void>
   const alertLogCutoff = new Date(
     now.getTime() - ATTENTION_ALERT_LOG_RETENTION_MS,
   ).toISOString();
-  const accountTombstoneCutoff = new Date(now.getTime() - ACCOUNT_TOMBSTONE_RETENTION_MS).toISOString();
   await Promise.all([
     env.DB.batch([
       env.DB.prepare(`
@@ -5718,19 +5716,6 @@ export async function pruneAttentionState(env: AttentionRelayEnv): Promise<void>
     env.DB.prepare("delete from attention_presence where observed_at <= ?")
       .bind(presenceCutoff)
       .run(),
-    // Prune aged sync tombstones (> 90 days) so delete-churn cannot grow shared D1 unboundedly.
-    env.DB.prepare("delete from account_settings where deleted = 1 and updated_at <= ?")
-      .bind(accountTombstoneCutoff)
-      .run()
-      .catch(() => {}),
-    env.DB.prepare("delete from account_vault_items where deleted = 1 and updated_at <= ?")
-      .bind(accountTombstoneCutoff)
-      .run()
-      .catch(() => {}),
-    env.DB.prepare("delete from password_items where deleted = 1 and updated_at <= ?")
-      .bind(accountTombstoneCutoff)
-      .run()
-      .catch(() => {}),
   ]);
 }
 

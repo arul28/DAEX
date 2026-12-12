@@ -1974,12 +1974,27 @@ async function startFreshPeriod(
 ): Promise<{ account: AccountRow; applied: boolean }> {
   const computers = await listComputers(env, account.user_id);
   const statements: D1PreparedStatement[] = [];
+  const planGuard = options.planChangeGuard;
+  // Every statement in this batch shares one optimistic CAS predicate so if
+  // another request changed `period_start`, `plan`, `stripe_status`, or
+  // `stripe_subscription_id`, zero settlements, earned draws, or resets commit.
+  const accountGuardSql = planGuard
+    ? "user_id = ? and period_start = ? and plan = ? and coalesce(stripe_status, '') = ? and coalesce(stripe_subscription_id, '') = ?"
+    : "user_id = ? and period_start = ?";
+  const accountGuardBinds: Array<string | number | null> = planGuard
+    ? [account.user_id, account.period_start, account.plan, account.stripe_status ?? "", account.stripe_subscription_id ?? ""]
+    : [account.user_id, account.period_start];
+  const accountExistsSql = `exists (select 1 from cloud_accounts where ${accountGuardSql})`;
   // Each held to the row as read: a stop or a price move that charged the stretch since (a request, the
   // Mac tick beside the minute tick) is never charged again, and its new stretch isn't restarted.
   // Open stretches restart at the boundary (a free update window keeps its future start); a Mac's at its last whole minute charged.
   for (const computer of computers) {
     if (computer.awake_since == null || computer.awake_since > now) continue;
-    const guard = statusGuard(computer);
+    const read = statusGuard(computer);
+    const guard: StatusGuard = {
+      sql: `${read.sql} and ${accountExistsSql}`,
+      binds: [...read.binds, ...accountGuardBinds],
+    };
     statements.push(
       ...settleStatements(env, computer, now, guard, { partial: true }),
       env.DB.prepare(`
@@ -1990,8 +2005,8 @@ async function startFreshPeriod(
   }
   // A running credits phone's minutes its provider hasn't billed yet go into the ending period, at its time
   // so far, before the earned draw reads `used_milli`; its later answers add nothing to the new period
-  // (`phoneCreditStatements` counts a phone only in the period it started). Held to the period read, so
-  // two racing rolls add them once; the phones' marks only grow.
+  // (`phoneCreditStatements` counts a phone only in the period it started). Held to the same account CAS
+  // guard as the period reset, so two racing rolls or plan changes add them once; the phones' marks only grow.
   const phonePeriod = [account.user_id, account.period_start] as const;
   const phoneMilliAt = phoneCreditMilliAtSql(now);
   statements.push(env.DB.prepare(`
@@ -1999,23 +2014,29 @@ async function startFreshPeriod(
       select sum(max(0, ${phoneMilliAt} - credited_milli)) from cloud_phones
       where user_id = ? and state = 'live' and credits = 1 and created_at >= ?
     ), 0)
-    where user_id = ? and period_start = ?
-  `).bind(...phonePeriod, ...phonePeriod));
+    where ${accountGuardSql}
+  `).bind(...phonePeriod, ...accountGuardBinds));
   statements.push(env.DB.prepare(`
     update cloud_phones set credited_milli = max(credited_milli, ${phoneMilliAt})
     where user_id = ? and state = 'live' and credits = 1 and created_at >= ?
-      and exists (select 1 from cloud_accounts where user_id = ? and period_start = ?)
-  `).bind(...phonePeriod, ...phonePeriod));
+      and ${accountExistsSql}
+  `).bind(...phonePeriod, ...accountGuardBinds));
   // After the settles above, before `used_milli` resets below; both columns read the row as it was.
   statements.push(env.DB.prepare(`
     update cloud_accounts set earned_used_milli = earned_used_milli + ${EARNED_DRAW_SQL}
       ${options.stashEarnedDraw ? `, past_due_earned_milli = ${EARNED_DRAW_SQL}` : ""}
-    where user_id = ? and period_start = ?
-  `).bind(account.user_id, account.period_start));
+    where ${accountGuardSql}
+  `).bind(...accountGuardBinds));
+  // The links of chats to phones before the new period (`cloud_phone_chats`): `chatUse` reads the current one only.
+  // Run immediately before the period reset while `accountGuardSql` still matches iff the reset will succeed.
+  statements.push(env.DB.prepare(`
+    delete from cloud_phone_chats where user_id = ?
+      and phone_id in (select phone_id from cloud_phones where user_id = ? and created_at < ?)
+      and ${accountExistsSql}
+  `).bind(account.user_id, account.user_id, next.start, ...accountGuardBinds));
   const restored = account.warned_zero_at != null ? now : account.hours_restored_at;
   // A refusal written since `account` was read still holds: the free hours are read from the row.
   const included = next.included === "free" ? `case when free_refused_at is not null or free_github_hold is not null then 0 else ${FREE_INCLUDED_MILLI} end` : "?";
-  const planGuard = options.planChangeGuard;
   const extraSetSql = planGuard
     ? [
       ...planGuard.extras.map(([column]) => `, ${column} = ?`),
@@ -2026,18 +2047,14 @@ async function startFreshPeriod(
     : "";
   const extraSetBinds = planGuard ? planGuard.extras.map(([, value]) => value) : [];
   const usedValue = planGuard?.restoreSamePeriodUsedMilli ?? 0;
-  const whereExtra = planGuard
-    ? " and period_start = ? and plan = ? and coalesce(stripe_status, '') = ? and coalesce(stripe_subscription_id, '') = ?"
-    : options.heldToPeriod ? " and period_start = ?" : "";
-  const whereExtraBinds = planGuard
-    ? [account.period_start, account.plan, account.stripe_status ?? "", account.stripe_subscription_id ?? ""]
-    : options.heldToPeriod ? [account.period_start] : [];
+  const resetWhereSql = planGuard || options.heldToPeriod ? accountGuardSql : "user_id = ?";
+  const resetWhereBinds = planGuard || options.heldToPeriod ? accountGuardBinds : [account.user_id];
   const startStmtIndex = statements.length;
   statements.push(env.DB.prepare(`
     update cloud_accounts set plan = ?, included_milli = ${included},
       used_milli = ?, period_start = ?, period_end = ?, old_plan_terms = 0,
       warned_80_at = null, warned_95_at = null, warned_zero_at = null, hours_restored_at = ?, updated_at = ?${extraSetSql}
-    where user_id = ?${whereExtra}
+    where ${resetWhereSql}
   `).bind(
     next.plan,
     ...(next.included === "free" ? [] : [next.included]),
@@ -2047,14 +2064,8 @@ async function startFreshPeriod(
     restored,
     now,
     ...extraSetBinds,
-    account.user_id,
-    ...whereExtraBinds,
+    ...resetWhereBinds,
   ));
-  // The links of chats to phones before the new period (`cloud_phone_chats`): `chatUse` reads the current one only.
-  statements.push(env.DB.prepare(`
-    delete from cloud_phone_chats where user_id = ?
-      and phone_id in (select phone_id from cloud_phones where user_id = ? and created_at < ?)
-  `).bind(account.user_id, account.user_id, next.start));
   // One batch: a retry decides from these columns, so half of a change could never be finished.
   const results = await env.DB.batch([...statements, ...alongside]);
   const applied = (results[startStmtIndex]?.meta?.changes ?? 0) > 0;

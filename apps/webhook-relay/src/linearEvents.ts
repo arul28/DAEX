@@ -69,8 +69,7 @@ async function verifyLinearSignature(secret: string, body: BufferSource, signatu
 const LINEAR_ACCOUNT_MAPPING_VERIFY_TTL_MS = 6 * 60 * 60_000;
 
 type LinearOrgAccountRow = AccountMappingRow & {
-  account_verified_at?: string | null;
-  updated_at?: string | null;
+  account_verified_at: string | null;
 };
 
 async function readLinearOrganizationAccount(
@@ -78,7 +77,7 @@ async function readLinearOrganizationAccount(
   organizationId: string,
 ): Promise<LinearOrgAccountRow | null> {
   return await env.DB
-    .prepare("select account_id, account_verified_at, updated_at from linear_organizations where org_id = ? limit 1")
+    .prepare("select account_id, account_verified_at from linear_organizations where org_id = ? limit 1")
     .bind(organizationId)
     .first<LinearOrgAccountRow>();
 }
@@ -444,13 +443,10 @@ async function authorizeLinearEventsRead(
     const orgRow = await readLinearOrganizationAccount(env, organizationId);
     if (orgRow?.account_id === accountId) {
       matchedOrgOwner = true;
-      const verifiedAtIso = orgRow.account_verified_at
-        ?? (!hasLinearAuthorization ? orgRow.updated_at : null);
-      const verifiedAtMs = typeof verifiedAtIso === "string" ? Date.parse(verifiedAtIso) : NaN;
-      if (
-        (Number.isFinite(verifiedAtMs) && Date.now() - verifiedAtMs <= LINEAR_ACCOUNT_MAPPING_VERIFY_TTL_MS)
-        || (orgRow.account_verified_at === undefined && orgRow.updated_at === undefined)
-      ) {
+      const verifiedAtMs = typeof orgRow.account_verified_at === "string"
+        ? Date.parse(orgRow.account_verified_at)
+        : NaN;
+      if (Number.isFinite(verifiedAtMs) && Date.now() - verifiedAtMs <= LINEAR_ACCOUNT_MAPPING_VERIFY_TTL_MS) {
         return { authorized: true, accountId, routedOnly: false };
       }
     } else if (!hasLinearAuthorization && allowAgentMembers && await linearAgentMemberAccountMatches(env, organizationId, accountId)) {

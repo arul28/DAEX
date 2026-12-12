@@ -13,6 +13,7 @@ type RepositoryRow = {
   last_seen_at: string;
   removed_at: string | null;
   account_id: string | null;
+  account_verified_at: string | null;
   unlinked_account_id: string | null;
 };
 
@@ -34,6 +35,7 @@ type LinearOrganizationRow = {
   registered_at: string;
   updated_at: string;
   account_id: string | null;
+  account_verified_at: string | null;
   unlinked_account_id: string | null;
 };
 
@@ -93,7 +95,9 @@ class FakeAccountD1 {
       const repositoryKey = String(values[0]);
       const row = this.repositories.find((entry) => entry.repository_key === repositoryKey);
       if (!row || (sql.includes("installed = 1") && row.installed !== 1)) return null;
-      return (sql.includes("select account_id") ? { account_id: row.account_id } : row) as T;
+      return (sql.includes("select account_id")
+        ? { account_id: row.account_id, account_verified_at: row.account_verified_at }
+        : row) as T;
     }
     if (sql.includes("select webhook_secret") && sql.includes("from linear_organizations")) {
       const row = this.linearOrganizations.find((entry) => entry.org_id === values[0]);
@@ -101,7 +105,9 @@ class FakeAccountD1 {
     }
     if (sql.includes("select account_id") && sql.includes("from linear_organizations")) {
       const row = this.linearOrganizations.find((entry) => entry.org_id === values[0]);
-      return row ? ({ account_id: row.account_id } as T) : null;
+      return row
+        ? ({ account_id: row.account_id, account_verified_at: row.account_verified_at } as T)
+        : null;
     }
     if (sql.includes("from github_events")) {
       const repositoryFullName = String(values[0]).toLowerCase();
@@ -165,7 +171,7 @@ class FakeAccountD1 {
 
   run(sql: string, values: unknown[]): void {
     if (sql.includes("insert into linear_organizations")) {
-      const [organizationId, secret, registeredAt, updatedAt, accountId] = values;
+      const [organizationId, secret, registeredAt, updatedAt, accountId, verifiedAt] = values;
       const existing = this.linearOrganizations.find((row) => row.org_id === organizationId);
       if (existing) {
         existing.webhook_secret = String(secret);
@@ -176,7 +182,10 @@ class FakeAccountD1 {
           && existing.unlinked_account_id !== String(accountId)
         ) {
           existing.account_id = String(accountId);
+          existing.account_verified_at = verifiedAt == null ? null : String(verifiedAt);
           existing.unlinked_account_id = null;
+        } else if (accountId != null && existing.account_id === String(accountId)) {
+          existing.account_verified_at = verifiedAt == null ? existing.account_verified_at : String(verifiedAt);
         }
       } else {
         this.linearOrganizations.push({
@@ -185,17 +194,36 @@ class FakeAccountD1 {
           registered_at: String(registeredAt),
           updated_at: String(updatedAt),
           account_id: accountId == null ? null : String(accountId),
+          account_verified_at: verifiedAt == null ? null : String(verifiedAt),
           unlinked_account_id: null,
         });
       }
       return;
     }
+    if (sql.includes("update github_app_repositories set account_verified_at = ?")) {
+      const [verifiedAt, repositoryKey, accountId] = values;
+      const row = this.repositories.find((entry) => entry.repository_key === String(repositoryKey));
+      if (row && row.account_id === String(accountId)) {
+        row.account_verified_at = String(verifiedAt);
+      }
+      return;
+    }
+    if (sql.includes("update linear_organizations set account_verified_at = ?")) {
+      const [verifiedAt, orgId, accountId] = values;
+      const row = this.linearOrganizations.find((entry) => entry.org_id === String(orgId));
+      if (row && row.account_id === String(accountId)) {
+        row.account_verified_at = String(verifiedAt);
+      }
+      return;
+    }
     if (sql.includes("update github_app_repositories set account_id = ?")) {
       const accountId = values[0];
+      const verifiedAt = sql.includes("account_verified_at = ?") ? String(values[1]) : null;
       const repositoryKey = sql.includes("account_verified_at = ?") ? values[2] : values[1];
       const row = this.repositories.find((entry) => entry.repository_key === repositoryKey);
       if (row && row.account_id == null && row.unlinked_account_id !== String(accountId)) {
         row.account_id = String(accountId);
+        row.account_verified_at = verifiedAt;
         row.unlinked_account_id = null;
       }
       return;
@@ -313,6 +341,7 @@ function seedRepository(db: FakeAccountD1, accountId: string | null): void {
     last_seen_at: "2026-07-15T00:00:00.000Z",
     removed_at: null,
     account_id: accountId,
+    account_verified_at: accountId ? new Date().toISOString() : null,
     unlinked_account_id: null,
   });
   db.githubEvents.push({
@@ -335,6 +364,7 @@ function seedLinear(db: FakeAccountD1, accountId: string | null): void {
     registered_at: "2026-07-15T00:00:00.000Z",
     updated_at: "2026-07-15T00:00:00.000Z",
     account_id: accountId,
+    account_verified_at: accountId ? new Date().toISOString() : null,
     unlinked_account_id: null,
   });
   db.linearEvents.push({
@@ -721,5 +751,45 @@ describe("account integration re-keying", () => {
 
     expect(response.status).toBe(401);
     expect(fetch).toHaveBeenCalledTimes(providerCallsBeforeRead);
+  });
+
+  it("requires live provider re-attestation once account_verified_at expires or is missing", async () => {
+    const env = makeEnv();
+    seedRepository(env.DB, "user_1");
+    seedLinear(env.DB, "user_1");
+    stubLegacyApis();
+    const accountToken = await mintToken("user_1");
+
+    // Expire both mappings (even if webhook-updated `last_seen_at` / `updated_at` are fresh).
+    const staleTimestamp = new Date(Date.now() - 7 * 60 * 60_000).toISOString();
+    const freshWebhookTimestamp = new Date().toISOString();
+    env.DB.repositories[0]!.account_verified_at = null;
+    env.DB.repositories[0]!.last_seen_at = freshWebhookTimestamp;
+    env.DB.linearOrganizations[0]!.account_verified_at = staleTimestamp;
+    env.DB.linearOrganizations[0]!.updated_at = freshWebhookTimestamp;
+
+    // Account-only reads must fail closed once unverified/expired.
+    expect((await handleRequest(request("/github/repos/acme/repo/events", { accountToken }), env)).status).toBe(401);
+    expect((await handleRequest(request("/linear/orgs/org-1/events", { accountToken }), env)).status).toBe(401);
+
+    // Supplying a live provider token re-attests and refreshes `account_verified_at`.
+    const reattestedGitHub = await handleRequest(request("/github/repos/acme/repo/events", {
+      authorization: "Bearer ghp_repo_token",
+      accountToken,
+    }), env);
+    const reattestedLinear = await handleRequest(request("/linear/orgs/org-1/events", {
+      authorization: "lin_admin",
+      accountToken,
+    }), env);
+    expect(reattestedGitHub.status).toBe(200);
+    expect(reattestedLinear.status).toBe(200);
+    expect(env.DB.repositories[0]!.account_verified_at).not.toBeNull();
+    expect(Date.parse(env.DB.linearOrganizations[0]!.account_verified_at!)).toBeGreaterThan(Date.parse(staleTimestamp));
+
+    // Subsequent account-only reads within the fresh TTL succeed without hitting provider APIs.
+    const callsBeforeFastPath = vi.mocked(fetch).mock.calls.length;
+    expect((await handleRequest(request("/github/repos/acme/repo/events", { accountToken }), env)).status).toBe(200);
+    expect((await handleRequest(request("/linear/orgs/org-1/events", { accountToken }), env)).status).toBe(200);
+    expect(fetch).toHaveBeenCalledTimes(callsBeforeFastPath);
   });
 });

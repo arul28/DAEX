@@ -367,8 +367,7 @@ export function resetWebhookHealCooldownForTests(): void {
 }
 
 type InstalledGitHubAccountMappingRow = AccountMappingRow & {
-  account_verified_at?: string | null;
-  last_seen_at?: string | null;
+  account_verified_at: string | null;
 };
 
 async function readInstalledGitHubRepositoryAccount(
@@ -376,7 +375,7 @@ async function readInstalledGitHubRepositoryAccount(
   repo: { owner: string; name: string },
 ): Promise<InstalledGitHubAccountMappingRow | null> {
   return await env.DB
-    .prepare("select account_id, account_verified_at, last_seen_at from github_app_repositories where repository_key = ? and installed = 1 limit 1")
+    .prepare("select account_id, account_verified_at from github_app_repositories where repository_key = ? and installed = 1 limit 1")
     .bind(`${repo.owner}/${repo.name}`.toLowerCase())
     .first<InstalledGitHubAccountMappingRow>();
 }
@@ -1710,17 +1709,15 @@ async function authorizeRepoEventRead(
   if (accountId) {
     const mapping = await readInstalledGitHubRepositoryAccount(env, repo);
     if (mapping?.account_id === accountId) {
-      const hasGitHubAuth = Boolean(readBearerToken(request));
-      const verifiedAtIso = mapping.account_verified_at
-        ?? (!hasGitHubAuth ? mapping.last_seen_at : null);
-      const verifiedAtMs = typeof verifiedAtIso === "string" ? Date.parse(verifiedAtIso) : NaN;
-      if (
-        (Number.isFinite(verifiedAtMs) && Date.now() - verifiedAtMs <= ACCOUNT_MAPPING_VERIFY_TTL_MS)
-        || (mapping.account_verified_at === undefined && mapping.last_seen_at === undefined)
-      ) {
+      // Never fall back to `last_seen_at` (which incoming GitHub webhooks keep
+      // refreshing): only an explicit provider re-attestation timestamp holds.
+      const verifiedAtMs = typeof mapping.account_verified_at === "string"
+        ? Date.parse(mapping.account_verified_at)
+        : NaN;
+      if (Number.isFinite(verifiedAtMs) && Date.now() - verifiedAtMs <= ACCOUNT_MAPPING_VERIFY_TTL_MS) {
         return { authorized: true, accountId };
       }
-      // Bounded post-offboarding TTL expired: re-attest live GitHub repository access.
+      // Bounded post-offboarding TTL expired (or unverified row): re-attest live GitHub access.
       const reauth = await assertGitHubRepoAuthorized(request, env, repo);
       if (!reauth.authorized) return { authorized: false, response: reauth.response };
       await env.DB
@@ -1991,12 +1988,14 @@ async function handleWebhookDeliveries(request: Request, env: RelayEnv, repo: { 
 async function handleRepoStatus(request: Request, env: RelayEnv, repo: { projectId: string | null; owner: string; name: string }): Promise<Response> {
   if (request.method !== "GET") return text("method not allowed", 405);
   let accountId: string | null = null;
+  let verifiedLiveGitHubAuth = false;
   if (repo.projectId) {
     const authError = await assertProjectRelayAuthorized(request, env, repo.projectId);
     if (authError) return authError;
     accountId = await authenticateAccount(request, env);
   } else {
     const auth = await assertGitHubRepoAuthorized(request, env, repo);
+    verifiedLiveGitHubAuth = auth.authorized;
     accountId = await authenticateAccount(request, env);
     if (!auth.authorized && (!accountId || !await githubRepositoryAccountMatches(env, repo, accountId))) {
       return auth.response;
@@ -2019,6 +2018,12 @@ async function handleRepoStatus(request: Request, env: RelayEnv, repo: { project
   if (accountId && row && row.account_id == null
     && await associateGitHubRepositoryWithAccount(env, key, row.repository_full_name, accountId)) {
     row = { ...row, account_id: accountId };
+  } else if (verifiedLiveGitHubAuth && accountId && row?.account_id === accountId) {
+    await env.DB
+      .prepare("update github_app_repositories set account_verified_at = ? where repository_key = ? and account_id = ?")
+      .bind(new Date().toISOString(), key, accountId)
+      .run()
+      .catch(() => {});
   }
   const checkedAt = new Date().toISOString();
   const installedFromWebhook = row?.installed === 1 && !row.removed_at;

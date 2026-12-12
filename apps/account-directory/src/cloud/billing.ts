@@ -1182,8 +1182,10 @@ export async function syncSubscription(env: CloudEnv, subscriptionId: string | n
 
   // A renewal's invoice covers the period that just ended, so it ends where the current one starts.
   const isRenewal = paidInvoice?.billing_reason === "subscription_cycle" && paidInvoice.period_end === subscription.periodStart;
-  // A Checkout whose payment was still pending, now paid: the plan starts here.
-  const starting = account.plan !== "paid" && account.stripe_status === "incomplete";
+  // A Checkout whose payment was still pending (or whose claim was interrupted
+  // before `applyAndAnnounce` completed), now paid: the plan starts here.
+  const starting = account.plan !== "paid"
+    && (account.stripe_status === "incomplete" || account.stripe_status === "checkout_claiming");
   const movesPeriod = starting || isRenewal || account.stripe_status === "past_due";
   await applyAndAnnounce(env, account, {
     ...(starting ? { plan: "paid" as const } : {}),
@@ -1240,8 +1242,9 @@ export async function applyCheckout(env: CloudEnv, userId: string, subscription:
   }
   if (subscription.status === "incomplete") {
     // Payment still pending: remember the subscription so its `active` event starts the plan.
+    // Never overwrite an active paid plan or an in-flight checkout claim.
     const pending = await loadAccount(env, userId, now);
-    if (pending.plan !== "paid") {
+    if (pending.plan !== "paid" && pending.stripe_status !== "checkout_claiming") {
       await applyAndAnnounce(env, pending, {
         stripeCustomerId: subscription.customer ?? sessionCustomer,
         stripeSubscriptionId: subscription.id,
@@ -1260,40 +1263,55 @@ export async function applyCheckout(env: CloudEnv, userId: string, subscription:
     reportCloudFailure("cloud.duplicate_subscription_cancelled", { userId, subscriptionId });
     await sendCloudEmail(env, { owner: true, subject: "DAEX Cloud double purchase to refund", text: `Subscription ${subscription.id} duplicated an existing plan and was cancelled. Refund its first invoice.` });
   };
+  const isDuplicateClaim = (row: AccountRow): boolean =>
+    (row.plan === "paid" || row.stripe_status === "checkout_claiming")
+    && row.stripe_subscription_id != null
+    && row.stripe_subscription_id !== subscription.id;
 
-  if (account.plan === "paid" && account.stripe_subscription_id && account.stripe_subscription_id !== subscription.id) {
-    await cancelDuplicate();
-    return;
-  }
-  if (account.stripe_subscription_id !== subscription.id || account.plan !== "paid") {
+  let appliedOrOwned = account.plan === "paid" && account.stripe_subscription_id === subscription.id;
+  for (let attempt = 0; attempt < 3 && !appliedOrOwned; attempt += 1) {
+    if (isDuplicateClaim(account)) {
+      await cancelDuplicate();
+      return;
+    }
     const previousSubId = account.stripe_subscription_id;
-    // Atomically claim the subscription slot before starting the plan so two
-    // concurrent Checkouts cannot both pass and leave two live paid subscriptions.
+    // Atomically claim the subscription slot with an exclusive `checkout_claiming`
+    // state before starting the plan so two concurrent Checkouts cannot both
+    // claim and leave two live paid subscriptions (while still permitting a
+    // retry of the same winning subscription if `applyAndAnnounce` fails).
     const claim = await env.DB.prepare(`
       update cloud_accounts
-      set stripe_subscription_id = ?, updated_at = ?
-      where user_id = ? and plan = ? and stripe_subscription_id is ?
-    `).bind(subscription.id, now, userId, account.plan, previousSubId).run();
+      set stripe_subscription_id = ?, stripe_status = 'checkout_claiming', updated_at = ?
+      where user_id = ?
+        and plan <> 'paid'
+        and (
+          stripe_subscription_id = ?
+          or (coalesce(stripe_status, '') <> 'checkout_claiming' and stripe_subscription_id is ?)
+        )
+    `).bind(subscription.id, now, userId, subscription.id, previousSubId).run();
     if ((claim.meta?.changes ?? 0) === 0) {
-      const current = await loadAccount(env, userId, now);
-      if (current.stripe_subscription_id && current.stripe_subscription_id !== subscription.id) {
-        await cancelDuplicate();
-        return;
-      }
-      account = current;
+      account = await loadAccount(env, userId, now);
+      appliedOrOwned = account.plan === "paid" && account.stripe_subscription_id === subscription.id;
+      continue;
     }
-    if (account.stripe_subscription_id !== subscription.id || account.plan !== "paid") {
-      await applyAndAnnounce(env, { ...account, stripe_subscription_id: subscription.id }, {
-        plan: "paid",
-        ...(subscription.paidPlan ? { paidPlan: subscription.paidPlan } : {}),
-        ...periodChange(subscription),
-        stripeCustomerId: subscription.customer ?? sessionCustomer,
-        stripeSubscriptionId: subscription.id,
-        stripeStatus: subscription.status,
-        cancelAtPeriodEnd: subscription.cancelAtPeriodEnd,
-      }, now, waitUntil, { origin });
-      await cancelSubscriptionsBeside(env, { ...account, stripe_subscription_id: previousSubId }, subscription.id, now);
+    await applyAndAnnounce(env, { ...account, stripe_subscription_id: subscription.id }, {
+      plan: "paid",
+      ...(subscription.paidPlan ? { paidPlan: subscription.paidPlan } : {}),
+      ...periodChange(subscription),
+      stripeCustomerId: subscription.customer ?? sessionCustomer,
+      stripeSubscriptionId: subscription.id,
+      stripeStatus: subscription.status,
+      cancelAtPeriodEnd: subscription.cancelAtPeriodEnd,
+    }, now, waitUntil, { origin });
+    await cancelSubscriptionsBeside(env, { ...account, stripe_subscription_id: previousSubId }, subscription.id, now);
+    appliedOrOwned = true;
+  }
+  if (!appliedOrOwned) {
+    if (isDuplicateClaim(account)) {
+      await cancelDuplicate();
+      return;
     }
+    throw new Error(`concurrent checkout claim conflict for ${userId}`);
   }
   await ensureThreshold(env, subscription);
 }
