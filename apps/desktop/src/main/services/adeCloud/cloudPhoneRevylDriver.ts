@@ -237,14 +237,12 @@ function sinceMs(value: string | undefined): number | null {
 }
 
 /**
- * A `device_state/*` refusal meaning this phone can't read app state at all: a server from before
- * the action (its own `bad_request` for an action it doesn't know), a device without the route (a
- * bare 404/405/501), or a session started without app data capture. Revyl's own refusals (an unknown
- * snapshot, a bad query) keep their words.
+ * A `device_state/*` refusal meaning this phone can't read app state at all: a device without the
+ * route (a bare 404/405/501) or a session started without app data capture. Revyl's own refusals
+ * (an unknown snapshot, a bad query) keep their words.
  */
-function deviceStateUnsupported(status: number, code: string, message: string): boolean {
+function deviceStateUnsupported(status: number, message: string): boolean {
   if (/not captured/i.test(message)) return true;
-  if (status === 400 && code === "bad_request" && /isn't a cloud iPhone action/i.test(message)) return true;
   return (status === 404 || status === 405 || status === 501) && (!message.trim() || /^(not found|method not allowed|not implemented)\.?$/i.test(message.trim()));
 }
 
@@ -1223,65 +1221,53 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
 
     async deviceState(phone, input) {
       const cmd = command();
-      const formatResult = (body: Record<string, unknown>, label: string): CloudPhoneToolAnswer => {
-        if (body.success === false) {
-          const err = typeof body.error === "string" && body.error ? withoutPhoneProviderNames(body.error) : "the phone reported a failure";
+      const asJson = (body: Record<string, unknown>): CloudPhoneToolAnswer => textAnswer(JSON.stringify(body, null, 2));
+      // One answer per call: a refusal, or the phone's own `success: false`, is this command's failed
+      // answer, never a thrown error mid-call; a phone that can't read app state says so plainly.
+      const stateCall = async (action: string, body: Record<string, unknown> | undefined, label: string, render: (body: Record<string, unknown>) => CloudPhoneToolAnswer): Promise<CloudPhoneToolAnswer> => {
+        const raw = await call(phone, action, body, { cmd });
+        if (raw.status >= 400) {
+          const { message } = refusalOf(raw);
+          if (deviceStateUnsupported(raw.status, message)) {
+            const slot = phone.slot && phone.slot !== CLOUD_PHONE_DEFAULT_SLOT ? ` --slot ${phone.slot}` : "";
+            return textAnswer(`${label} failed: this ${BRAND.CLOUD_NAME} iPhone can't read app state. Stop it (${BRAND.CLI} apple stop${slot}) and start a new one.`, true);
+          }
+          return textAnswer(`${label} failed: ${message || `the cloud iPhone answered ${raw.status}`}.`, true);
+        }
+        const answer = parseJson(raw) ?? {};
+        if (answer.success === false) {
+          const err = typeof answer.error === "string" && answer.error ? withoutPhoneProviderNames(answer.error) : "the phone reported a failure";
           return textAnswer(`${label} failed: ${err}.`, true);
         }
-        return textAnswer(JSON.stringify(body, null, 2));
-      };
-      // A refusal is this command's failed answer, never a thrown error mid-call. An older server that
-      // lacks the action, or a phone whose device can't read app state, says so plainly.
-      const stateCall = async (action: string, body: Record<string, unknown> | undefined, label: string): Promise<{ body: Record<string, unknown> } | { refused: CloudPhoneToolAnswer }> => {
-        const raw = await call(phone, action, body, { cmd });
-        if (raw.status < 400) return { body: parseJson(raw) ?? {} };
-        const { code, message } = refusalOf(raw);
-        if (deviceStateUnsupported(raw.status, code, message)) {
-          const slot = phone.slot && phone.slot !== CLOUD_PHONE_DEFAULT_SLOT ? ` --slot ${phone.slot}` : "";
-          return { refused: textAnswer(`${label} failed: this ${BRAND.CLOUD_NAME} iPhone can't read app state yet. Update ${BRAND.NAME}, or stop the phone (${BRAND.CLI} apple stop${slot}) and start a new one.`, true) };
-        }
-        return { refused: textAnswer(`${label} failed: ${message || `the cloud iPhone answered ${raw.status}`}.`, true) };
+        return render(answer);
       };
       switch (input.action) {
-        case "list": {
-          const answer = await stateCall("proxy.device_state/list", undefined, "Listing device state");
-          if ("refused" in answer) return answer.refused;
-          const { body } = answer;
-          if (body.success === false) return formatResult(body, "Listing device state");
-          const defaults = Array.isArray(body.userdefaults) ? body.userdefaults : [];
-          const sqlite = Array.isArray(body.sqlite) ? body.sqlite : [];
-          const lines: string[] = [];
-          if (defaults.length) lines.push(`UserDefaults (${defaults.length}):\n${JSON.stringify(defaults, null, 2)}`);
-          if (sqlite.length) lines.push(`SQLite (${sqlite.length}):\n${JSON.stringify(sqlite, null, 2)}`);
-          return textAnswer(lines.length ? lines.join("\n\n") : "No app UserDefaults or SQLite files found.");
-        }
-        case "snapshot": {
-          const answer = await stateCall("proxy.device_state/snapshot", {}, "Taking state snapshot");
-          if ("refused" in answer) return answer.refused;
-          const { body } = answer;
-          if (body.success === false) return formatResult(body, "Taking state snapshot");
-          const id = typeof body.snapshot_id === "string" ? body.snapshot_id : "";
-          return textAnswer(id ? `Captured device state snapshot: ${id}` : JSON.stringify(body, null, 2));
-        }
-        case "diff": {
+        case "list":
+          return stateCall("proxy.device_state/list", undefined, "Listing device state", (body) => {
+            const defaults = Array.isArray(body.userdefaults) ? body.userdefaults : [];
+            const sqlite = Array.isArray(body.sqlite) ? body.sqlite : [];
+            const lines: string[] = [];
+            if (defaults.length) lines.push(`UserDefaults (${defaults.length}):\n${JSON.stringify(defaults, null, 2)}`);
+            if (sqlite.length) lines.push(`SQLite (${sqlite.length}):\n${JSON.stringify(sqlite, null, 2)}`);
+            return textAnswer(lines.length ? lines.join("\n\n") : "No app UserDefaults or SQLite files found.");
+          });
+        case "snapshot":
+          return stateCall("proxy.device_state/snapshot", {}, "Taking state snapshot", (body) => {
+            const id = typeof body.snapshot_id === "string" ? body.snapshot_id : "";
+            return id ? textAnswer(`Captured device state snapshot: ${id}`) : asJson(body);
+          });
+        case "diff":
           if (!input.snapshotId) return textAnswer("diff requires snapshotId.", true);
-          const answer = await stateCall("proxy.device_state/diff", { snapshot_id: input.snapshotId }, "Diffing device state");
-          return "refused" in answer ? answer.refused : formatResult(answer.body, "Diffing device state");
-        }
+          return stateCall("proxy.device_state/diff", { snapshot_id: input.snapshotId }, "Diffing device state", asJson);
         case "userdefaults": {
           if (!input.plistPath) return textAnswer("userdefaults requires plistPath.", true);
           const reqBody: Record<string, unknown> = { plist_path: input.plistPath, ...(input.key ? { key: input.key } : {}) };
-          const answer = await stateCall("proxy.device_state/userdefaults", reqBody, "Reading UserDefaults");
-          if ("refused" in answer) return answer.refused;
-          const { body } = answer;
-          if (body.success === false) return formatResult(body, "Reading UserDefaults");
-          return textAnswer(JSON.stringify(body.value ?? body, null, 2));
+          return stateCall("proxy.device_state/userdefaults", reqBody, "Reading UserDefaults", (body) => textAnswer(JSON.stringify(body.value ?? body, null, 2)));
         }
         case "sqlite": {
           if (!input.dbPath || !input.sql) return textAnswer("sqlite requires dbPath and sql.", true);
           const reqBody: Record<string, unknown> = { db_path: input.dbPath, sql: input.sql, params: input.params ?? [] };
-          const answer = await stateCall("proxy.device_state/sqlite/query", reqBody, "Querying SQLite");
-          return "refused" in answer ? answer.refused : formatResult(answer.body, "Querying SQLite");
+          return stateCall("proxy.device_state/sqlite/query", reqBody, "Querying SQLite", asJson);
         }
         default:
           return textAnswer(`Unsupported device state action: ${String(input.action)}.`, true);

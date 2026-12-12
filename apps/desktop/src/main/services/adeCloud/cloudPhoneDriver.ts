@@ -164,8 +164,8 @@ export type CloudPhoneApp = {
   packZip: () => Promise<CloudPhonePacked>;
   digest: () => Promise<string | null>;
   packedDigest: () => Promise<string | null>;
-  bundleName?: string;
-  bundleId?: string | null;
+  bundleName: string;
+  bundleId: string | null;
 };
 
 /** An unsigned ARM64 `.ipa` built on the runner with no Apple Developer account and no phone (`unsignedIpaOnRunner`). */

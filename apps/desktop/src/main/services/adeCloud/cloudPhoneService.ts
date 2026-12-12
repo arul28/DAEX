@@ -70,13 +70,11 @@ import { readArtifactId } from "../ios/recording/simRecordingService";
 import { pngLooksBlank } from "./cloudPhoneBlankFrame";
 import {
   DEVICE_BUILD,
-  appDigest,
   bundleIdOfApp,
   cacheKeyOf,
   cloudPhoneProjectName,
+  lazyPackedApp,
   outputTarget,
-  packApp,
-  packAppZip,
   planProject,
   type PackedProject,
   supportedPlatformOf,
@@ -99,8 +97,6 @@ import {
   type CloudPhoneBuilt,
   type CloudPhoneDriver,
   type CloudPhoneHeld as Held,
-  type CloudPhoneApp,
-  type CloudPhonePacked,
   type CloudPhoneRead,
   type CloudPhoneRunInput,
   type CloudPhoneToolAnswer,
@@ -293,50 +289,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   let closing = false;
   let phoneStops = 0;
   const expoBySlot = new Map<string, ReturnType<typeof createCloudExpoPreview>>();
-  const expoInstalledBySlot = new Map<string, { cacheKey: string }>();
+  const expoInstalledBySlot = new Map<string, string>();
   let expoLaunchQueue: Promise<unknown> = Promise.resolve();
-
-  /**
-   * A Simulator `.app` on this machine as a driver takes it: packed (`.tar.gz`, `.zip`) and read
-   * (`appDigest`) only when the driver asks, each once. `stillWanted` runs as each pack finishes, so
-   * a call stopped while it packed goes no further (no upload, no install). `cleanup` removes every
-   * archive it made, after a success, a failure or a pack still running, and never throws over the
-   * call's own error.
-   */
-  function lazyApp(appPath: string, bundleId: string | null, stillWanted?: () => void): { app: CloudPhoneApp; packed: () => Promise<CloudPhonePacked>; cleanup: () => Promise<void> } {
-    const archive: { packed?: Promise<CloudPhonePacked>; zipped?: Promise<CloudPhonePacked>; digest?: Promise<string | null>; packedDigest?: Promise<string | null> } = {};
-    // Every archive made, known here before `stillWanted` can refuse it.
-    const made: string[] = [];
-    const tracked = (packing: Promise<CloudPhonePacked>): Promise<CloudPhonePacked> => packing.then((packed) => {
-      made.push(packed.file);
-      stillWanted?.();
-      return packed;
-    });
-    const readDigest = (): Promise<string | null> => appDigest(appPath).catch((error: unknown) => {
-      deps.logger?.warn?.("cloud_phone.app_digest_failed", { error: error instanceof Error ? error.message : String(error) });
-      return null;
-    });
-    const pack = (): Promise<CloudPhonePacked> => (archive.packed ??= tracked(packApp(appPath)));
-    const packZip = (): Promise<CloudPhonePacked> => (archive.zipped ??= tracked(packAppZip(appPath)));
-    const app: CloudPhoneApp = {
-      pack,
-      packZip,
-      digest: () => (archive.digest ??= readDigest()),
-      packedDigest: () => (archive.packedDigest ??= packZip().then(readDigest)),
-      bundleName: path.basename(appPath),
-      bundleId,
-    };
-    const cleanup = async (): Promise<void> => {
-      await Promise.allSettled([archive.packed, archive.zipped].filter((packing): packing is Promise<CloudPhonePacked> => packing !== undefined));
-      for (const file of made.splice(0)) {
-        // Windows may still hold an upload's read stream open for a moment: retried, then logged.
-        await fs.promises.rm(file, { force: true, maxRetries: 3, retryDelay: 100 }).catch((error: unknown) => {
-          deps.logger?.warn?.("cloud_phone.app_archive_cleanup_failed", { error: error instanceof Error ? error.message : String(error) });
-        });
-      }
-    };
-    return { app, packed: pack, cleanup };
-  }
 
   const slotOf = (phone: Held): string => phone.slot ?? CLOUD_PHONE_DEFAULT_SLOT;
   const slotOpt = (slot: string): { slot?: string } => (slot === CLOUD_PHONE_DEFAULT_SLOT ? {} : { slot });
@@ -407,18 +361,18 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const cacheKey = JSON.stringify([app.appPath, info.size, info.mtimeMs]);
       const current = heldFor(slot)!;
       const driver = driverOf(current);
-      const installSkippedSameBuild = expoInstalledBySlot.get(slot)?.cacheKey === cacheKey;
+      const installSkippedSameBuild = expoInstalledBySlot.get(slot) === cacheKey;
       if (!installSkippedSameBuild) {
         // Packed only as the driver asks (a `.tar.gz` for a phone that unpacks it, a `.zip` for a registered
         // build), and every archive made is removed after, whichever way the install ends.
-        const expoGo = lazyApp(app.appPath, EXPO_GO_IOS_BUNDLE_ID, check);
+        const expoGo = lazyPackedApp(app.appPath, EXPO_GO_IOS_BUNDLE_ID, { logger: deps.logger, stillWanted: check });
         try {
           check();
           expoInstalledBySlot.delete(slot);
           const installed = await driver.install(current, { app: expoGo.app });
           if (installed.answer.failed) throw new CloudPhoneError(installed.answer.text, "expo_install_failed");
           check();
-          expoInstalledBySlot.set(slot, { cacheKey });
+          expoInstalledBySlot.set(slot, cacheKey);
         } finally {
           await expoGo.cleanup();
         }
@@ -2498,7 +2452,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const plistId = bundleIdOfApp(appPath);
       // Its contents name it, so an app installed before (Expo Go of one SDK) goes up no more. Read and packed only
       // when a driver asks, each once.
-      const { app, packed: pack, cleanup } = lazyApp(appPath, plistId);
+      const { app, cleanup } = lazyPackedApp(appPath, plistId, { logger: deps.logger });
       const chatSessionId = cloudPhoneCallerChat(args);
       try {
         // Where builds run before a phone, the app is registered as a build first (by its contents, with no runner where
@@ -2508,7 +2462,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         const built = first?.built.ok ? first.built : null;
         // With no build made before the phone, the phone takes the archive itself: packed now, so a pack that fails
         // (too large, unreadable) starts no phone.
-        if (!built) await pack();
+        if (!built) await app.pack();
         return await withPhone(chatSessionId, async (phone, driver) => {
           const installed = built && driver.installBuilt
             ? await driver.installBuilt(phone, { version: built.version, seconds: built.seconds }, { launch: false, prebuilt: true })

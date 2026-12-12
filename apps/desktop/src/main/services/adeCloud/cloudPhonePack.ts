@@ -17,7 +17,7 @@ import { createGzip } from "node:zlib";
 import { resolveTrustedWindowsTool } from "../../../../../ade-cli/src/lib/trustedWindowsTools";
 import { isPathInside, pathComparisonKey, pathsEqual } from "../shared/pathCompare";
 import { isPathEscapeError, resolvePathWithinRoot } from "../shared/utils";
-import { CloudPhoneError, type CloudPhonePacked as Packed } from "./cloudPhoneDriver";
+import { CloudPhoneError, type CloudPhoneApp, type CloudPhonePacked as Packed } from "./cloudPhoneDriver";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
 import { CLOUD_PHONE_NODE_LOCKFILES } from "../../../../../account-directory/src/cloud/contract";
 import { ZIP_MODE_DIRECTORY, ZIP_MODE_FILE, ZIP_MODE_SYMLINK, createZipWriter } from "./zipWriter";
@@ -303,7 +303,11 @@ async function packWithMtree(noun: "project" | "app", folder: string, entries: (
     // The junction first, as a link: the project behind it is never touched. If that fails, the temp folder stays.
     const unlinked = !linked || await fs.promises.unlink(junction).then(() => true, () => fs.promises.rmdir(junction).then(() => true, () => false));
     // Its staging folder left behind never fails a pack that worked (and loses its archive's path): retried, then kept.
-    if (unlinked) await fs.promises.rm(work, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => undefined);
+    if (unlinked) {
+      await fs.promises.rm(work, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch((error: unknown) => {
+        console.warn(`[cloud_phone] staging folder ${work} left behind: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
   }
 }
 
@@ -1236,6 +1240,52 @@ export async function packApp(appPath: string): Promise<Packed> {
     await walk(path.basename(appPath));
     return entries;
   });
+}
+
+/**
+ * A Simulator `.app` on this machine as a driver takes it: packed (`.tar.gz`, `.zip`) and read
+ * (`appDigest`) only when the driver asks, each once. `stillWanted` runs as each pack finishes, so
+ * a call stopped while it packed goes no further (no upload, no install). `cleanup` removes every
+ * archive it made, after a success, a failure or a pack still running, and never throws over the
+ * call's own error.
+ */
+export function lazyPackedApp(
+  appPath: string,
+  bundleId: string | null,
+  options: { logger?: { warn?(event: string, meta?: Record<string, unknown>): void }; stillWanted?: () => void } = {},
+): { app: CloudPhoneApp; cleanup: () => Promise<void> } {
+  const { logger, stillWanted } = options;
+  const archive: { packed?: Promise<Packed>; zipped?: Promise<Packed>; digest?: Promise<string | null>; packedDigest?: Promise<string | null> } = {};
+  // Every archive made, known here before `stillWanted` can refuse it.
+  const made: string[] = [];
+  const tracked = (packing: Promise<Packed>): Promise<Packed> => packing.then((packed) => {
+    made.push(packed.file);
+    stillWanted?.();
+    return packed;
+  });
+  const readDigest = (): Promise<string | null> => appDigest(appPath).catch((error: unknown) => {
+    logger?.warn?.("cloud_phone.app_digest_failed", { error: error instanceof Error ? error.message : String(error) });
+    return null;
+  });
+  const packZip = (): Promise<Packed> => (archive.zipped ??= tracked(packAppZip(appPath)));
+  const app: CloudPhoneApp = {
+    pack: () => (archive.packed ??= tracked(packApp(appPath))),
+    packZip,
+    digest: () => (archive.digest ??= readDigest()),
+    packedDigest: () => (archive.packedDigest ??= packZip().then(readDigest)),
+    bundleName: path.basename(appPath),
+    bundleId,
+  };
+  const cleanup = async (): Promise<void> => {
+    await Promise.allSettled([archive.packed, archive.zipped].filter((packing): packing is Promise<Packed> => packing !== undefined));
+    for (const file of made.splice(0)) {
+      // Windows may still hold an upload's read stream open for a moment: retried, then logged.
+      await fs.promises.rm(file, { force: true, maxRetries: 3, retryDelay: 100 }).catch((error: unknown) => {
+        logger?.warn?.("cloud_phone.app_archive_cleanup_failed", { error: error instanceof Error ? error.message : String(error) });
+      });
+    }
+  };
+  return { app, cleanup };
 }
 
 /** A file up to this size is compressed in memory on the thread pool; a larger one streams through deflate. */

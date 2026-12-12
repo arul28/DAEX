@@ -771,26 +771,34 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       phoneId: "phone-1", provider: "nomac", token: "token", apiBase: "https://nomac.example/api/v1/simulator",
       renewBy: Date.now() + 3_600_000, device: "iphone", minutes: { included: 100, used: 0, left: 100 }, checkedAt: Date.now(), account: "account-1", points: null,
     };
-    const appOf = (sha256: string) => ({
-      pack: async () => ({ file, size: 6, sha256 }),
+    // Each pack's archive differs (gzip stamps its time); the app's contents name its folder.
+    let packs = 0;
+    const appOf = (contents: string) => ({
+      pack: async () => ({ file, size: 6, sha256: (packs += 1).toString(16).padStart(64, "0") }),
       packZip: async () => { throw new Error("unused"); },
-      digest: async () => null,
+      digest: async () => contents,
       packedDigest: async () => null,
       bundleName: "Demo.app",
       bundleId: "com.example.demo",
     });
 
-    // Two builds never share a folder, so one's leftovers can't be the other's install.
+    // Two builds never share a folder, so one's leftovers can't be the other's install; the same app packed
+    // again goes back into its own folder rather than a new copy.
     expect((await driver.install(phone, { app: appOf("a".repeat(64)) })).bundleId).toBe("com.example.demo");
     await driver.install(phone, { app: appOf("b".repeat(64)) });
-    expect(fetched).toEqual([`app-${"a".repeat(32)}`, `app-${"b".repeat(32)}`]);
-    expect(installs).toBe(2);
+    await driver.install(phone, { app: appOf("a".repeat(64)) });
+    expect(fetched).toEqual([`app-${"a".repeat(32)}`, `app-${"b".repeat(32)}`, `app-${"a".repeat(32)}`]);
+    expect(installs).toBe(3);
 
     // A relative answer under this archive's folder is the same bundle; an id with "bundle" inside a word is still its id.
     answerFetch = (folder) => ({ root: `/work/${folder}`, app: "Demo.app" });
     installedText = "Installed com.bundlekit.demo.ios (com.bundlekit.demo.ios).";
     await driver.install(phone, { app: { ...appOf("e".repeat(64)), bundleId: "com.bundlekit.demo.ios" } });
-    expect(installs).toBe(3);
+    expect(installs).toBe(4);
+    // A version in parentheses is not a bundle id.
+    installedText = "Installed com.example.demo (v1.2.3).";
+    await driver.install(phone, { app: appOf("f".repeat(64)) });
+    expect(installs).toBe(5);
     installedText = "Installed com.example.demo.";
 
     // A .app outside this archive's folder (an old shared `app` folder answered as root, or relative to one),
@@ -804,7 +812,7 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       answerFetch = answer;
       await expect(driver.install(phone, { app: appOf("c".repeat(64)) })).rejects.toMatchObject({ code: "fetch_failed" });
     }
-    expect(installs).toBe(3);
+    expect(installs).toBe(5);
 
     // The phone installing another bundle id than the app's own is a failure, not a success.
     answerFetch = (folder) => ({ root: `/work/${folder}`, app: `/work/${folder}/Demo.app` });
