@@ -241,10 +241,13 @@ const LONG_RUNNING_COMMAND_TIMEOUT_MS: ReadonlyMap<string, number> = new Map([
  */
 const LONG_RUNNING_APPLE_INVOKE_METHODS: ReadonlySet<string> = new Set(["derivedDataList", "derivedDataDelete", "deviceList", "deviceCleanup", "runtimePrune", "runtimeDelete"]);
 const LONG_RUNNING_APPLE_INVOKE_TIMEOUT_MS = 16 * 60_000;
+/** Local/peer Mac release builds run up to 120 min on the brain; outlive the call by 1 min. */
+const APPLE_RELEASE_INVOKE_TIMEOUT_MS = 121 * 60_000;
 
 function longRunningCommandTimeout(action: string, args: Record<string, unknown>): number | undefined {
-  if (action === "apple.invoke" && typeof args.method === "string" && LONG_RUNNING_APPLE_INVOKE_METHODS.has(args.method)) {
-    return LONG_RUNNING_APPLE_INVOKE_TIMEOUT_MS;
+  if (action === "apple.invoke" && typeof args.method === "string") {
+    if (args.method === "release") return APPLE_RELEASE_INVOKE_TIMEOUT_MS;
+    if (LONG_RUNNING_APPLE_INVOKE_METHODS.has(args.method)) return LONG_RUNNING_APPLE_INVOKE_TIMEOUT_MS;
   }
   return LONG_RUNNING_COMMAND_TIMEOUT_MS.get(action);
 }

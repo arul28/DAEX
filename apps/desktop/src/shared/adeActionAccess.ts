@@ -685,7 +685,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "renderCurrentPreview", "renderPreview", "openPreviewWorkspace", "shutdown", "openDevice",
       "closeDevice", "deviceDeleteInstalled", "runtimeInstall", "runtimeInstallCancel",
       "runtimeDelete", "runtimePrune", "xcodeRunFirstLaunch", "installApp", "setAutoRecord", "windowLayout",
-      "derivedDataDelete", "expoPreview", "expoPreviewStop", "expoSkillsSync", "scaffoldStarter",
+      "derivedDataDelete", "expoPreview", "expoPreviewStop", "expoSkillsSync", "scaffoldStarter", "release",
     ],
   },
   mac_desktop: {

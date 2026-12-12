@@ -302,6 +302,7 @@ import {
   createIosSimulatorService,
   type IosSimulatorService,
 } from "../../desktop/src/main/services/ios/iosSimulatorService";
+import { readAppStoreConnectCredentialHere } from "../../desktop/src/main/services/appStoreConnect/ascProcess";
 import {
   createAppControlService,
   type AppControlService,
@@ -2712,6 +2713,18 @@ export async function createAdeRuntime(args: {
               targetClientId: getSessionInputOrigin(event.chatSessionId, { maxAgeMs: RECENT_INPUT_ORIGIN_MS })?.clientId ?? null,
             }
             : event,
+        }),
+        readAppStoreConnectCredential: ({ teamSelector, projectKeys }) => readAppStoreConnectCredentialHere({
+          vault: accountVaultStore && accountAuthService.getStatus().signedIn === true ? accountVaultStore : null,
+          device: {
+            getSync: (key) => new EncryptedFileCredentialStore({
+              secretsDir: resolveMachineAdeLayout().secretsDir,
+              credentialChangePollIntervalMs: null,
+            }).getSync(key),
+          },
+          teamSelector,
+          projectKeys,
+          warn: (event, data) => logger.warn(event, data),
         }),
         // Lane-device cleanup and idle power-off for this project.
         backgroundMaintenance: true,

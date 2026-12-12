@@ -106,6 +106,7 @@ import {
 } from "./cliChatLocate";
 import { cloudIphoneCommandRefusal, isDevicesCommand, runDevicesCommand, withChatDeviceChoice } from "./cliDevices";
 import { cloudIphoneHelpTail, cloudMachineAppleCommand, runCloudIphoneCommand, takeCloudRootFlags } from "./cliCloudIphone";
+import { assertAppleReleasePlatform, formatAppleReleaseText, parseAppleReleaseFlags } from "./cliAppleRelease";
 import {
   isNoneValue,
   linearLookupNeeds,
@@ -1202,6 +1203,7 @@ export type FormatterId =
   | "apple-device-promote"
   | "apple-derived-data"
   | "apple-tests"
+  | "apple-release"
   | "apple-lease"
   | "apple-install"
   | "apple-window"
@@ -4096,6 +4098,13 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple device-cleanup --text           Delete leftover ${BRAND.NAME} devices, release ended lanes
     $ daex apple test --scheme ${BRAND.NAME} --text        xcodebuild test on the lane's device, cache in the lane
     $ daex apple install --device <id> --launch  Build once, install (and start) on an extra device
+
+  Signed App Store / TestFlight release (local Mac, peer Mac, or Cloud):
+    $ daex apple release --text                  Archive, sign (vaulted ASC key), and upload to TestFlight on this Mac
+    $ daex apple release --machine "<Mac>"       Same on a paired Mac (syncs your checkout automatically)
+    $ daex apple release --machine cloud         Same on ${BRAND.CLOUD_NAME} (no Mac needed)
+    $ daex apple release --export-only --text    Export signed .ipa locally without uploading
+    $ daex apple release --dry-run --text        Validate project, signing key, and plan without building
 
   Expo and new apps:
     $ daex apple scaffold --template expo my-app  Offline Expo starter (or swiftui), in milliseconds
@@ -18649,6 +18658,7 @@ function expoArgsAsApple(args: string[]): string[] {
 function buildIosSimulatorPlan(
   args: string[],
   globalProjectRoot: string | null = null,
+  targetMachine: string | null = null,
 ): CliPlan {
   const sub = firstPositional(args) ?? "status";
   if (sub === "help")
@@ -19866,6 +19876,37 @@ function buildIosSimulatorPlan(
           ...(buildOnly ? { buildOnly: true } : {}),
           ...(timeoutMs == null ? {} : { timeoutMs }),
         })),
+      ],
+    };
+  }
+  if (sub === "release") {
+    assertAppleReleasePlatform({
+      targetMachine,
+      createUsageError: (message) => new CliUsageError(message),
+    });
+    // Consume --project-root / --root BEFORE strict release flag parsing so trailing --project-root works.
+    const scopedRoot = rootArgs();
+    const releaseArgs = parseAppleReleaseFlags(args, {
+      targetMachine,
+      createUsageError: (message) => new CliUsageError(message),
+    });
+    const minTimeoutMs = longRunningLocalRuntimeActionTimeoutMs("ios_simulator.release");
+    return {
+      kind: "execute",
+      label: "Apple release",
+      ...(minTimeoutMs != null ? { minTimeoutMs } : {}),
+      progressNotice: releaseArgs.dryRun
+        ? "apple release: inspecting project and signing plan…"
+        : releaseArgs.exportOnly
+          ? "apple release: archiving and exporting signed .ipa…"
+          : "apple release: archiving, signing, and uploading to App Store Connect…",
+      formatter: "apple-release" as const,
+      steps: [
+        iosStep("result", "release", {
+          ...(laneId ? { laneId } : {}),
+          ...scopedRoot,
+          ...releaseArgs,
+        }),
       ],
     };
   }
@@ -27869,8 +27910,8 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     || primary === "ios"
     || primary === "simulator"
   )
-    return buildIosSimulatorPlan(args, options.projectRoot ?? null);
-  if (primary === "expo") return buildIosSimulatorPlan(expoArgsAsApple(args), options.projectRoot ?? null);
+    return buildIosSimulatorPlan(args, options.projectRoot ?? null, options.machine ?? null);
+  if (primary === "expo") return buildIosSimulatorPlan(expoArgsAsApple(args), options.projectRoot ?? null, options.machine ?? null);
   // `ade desktop` is the ADE desktop-app launcher and stays that way; the Mac
   // Desktop family is `ade mac-desktop`. `ade screen` is the neutral spelling
   // the plan adds for both operating systems, and its verbs are the same ones.
@@ -46229,6 +46270,8 @@ function formatTextOutput(
       return formatAppleDeviceDelete(value);
     case "apple-tests":
       return formatAppleTests(value);
+    case "apple-release":
+      return formatAppleReleaseText(value);
     case "apple-lease":
       return formatAppleLease(value);
     case "apple-install":

@@ -31,6 +31,8 @@ import type {
   AppleDeviceListArgs,
   AppleRunTestsArgs,
   AppleRunTestsResult,
+  AppleLocalReleaseArgs,
+  AppleLocalReleaseResult,
   AppleExpoPreviewArgs,
   AppleExpoPreviewStopArgs,
   AppleInstallAppArgs,
@@ -194,6 +196,8 @@ import { readAppleDeviceMarker } from "./appleDeviceMarker";
 import { appleAppOnDevice, appleLaneDerivedDataPath, healMovedDerivedData } from "./laneDeviceRelease";
 import { runXcodebuildTests } from "./appleTestRun";
 import { createExpoPreviewService, type ExpoPreviewService } from "../expo/expoPreviewService";
+import { runAppleLocalRelease } from "../apple/appleLocalRelease";
+import type { AppStoreConnectCredentialHere } from "../appStoreConnect/ascProcess";
 import { scaffoldStarterForAgent } from "../projects/templates/scaffoldProjectTemplate";
 import { generateXcodeGenProjects, type XcodeGenOptions } from "./xcodeGenProjects";
 import type { LaneDeviceStore } from "./laneDeviceRows";
@@ -565,6 +569,11 @@ type CreateIosSimulatorServiceArgs = {
    * service built for one call does not.
    */
   backgroundMaintenance?: boolean | null;
+  /** Read this computer's bound multi-team App Store Connect key for local/peer Mac releases. */
+  readAppStoreConnectCredential?: (options: {
+    teamSelector: string | null;
+    projectKeys: readonly string[];
+  }) => AppStoreConnectCredentialHere | Promise<AppStoreConnectCredentialHere>;
 };
 
 type RootScope = {
@@ -8948,6 +8957,21 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
     /* Tests on the lane's own device, DerivedData in the lane's cache. */
     runTests,
+
+    /* Signed App Store / TestFlight release on this Mac (or a peer Mac via --machine). */
+    release: async (releaseArgs: AppleLocalReleaseArgs & { agentCaller?: boolean } = {}): Promise<AppleLocalReleaseResult> => {
+      // A lane-bound agent must always sign its pinned lane's worktree, never an arbitrary caller-supplied projectRoot.
+      const effectiveArgs: AppleLocalReleaseArgs = releaseArgs.agentCaller && releaseArgs.laneId
+        ? { ...releaseArgs, projectRoot: null }
+        : releaseArgs;
+      return await runAppleLocalRelease(effectiveArgs, {
+        logger: args.logger,
+        resolveRoot: resolveScopedRoot,
+        derivedDataPath: (buildRoot) => path.join(path.dirname(appleLaneDerivedDataPath(buildRoot)), "ReleaseDerivedData"),
+        run: (command, commandArgs, options) => run(command, commandArgs, options),
+        readCredential: args.readAppStoreConnectCredential ?? (() => ({ state: "missing" })),
+      });
+    },
 
     /* Recording (unit 2C owns the implementation). */
     recordStart,

@@ -1650,6 +1650,13 @@ Apple Development
     $ daex apple test --scheme DAEX --text        xcodebuild test on the lane's device, cache in the lane
     $ daex apple install --device <id> --launch  Build once, install (and start) on an extra device
 
+  Signed App Store / TestFlight release (local Mac, peer Mac, or Cloud):
+    $ daex apple release --text                  Archive, sign (vaulted ASC key), and upload to TestFlight on this Mac
+    $ daex apple release --machine "<Mac>"       Same on a paired Mac (syncs your checkout automatically)
+    $ daex apple release --machine cloud         Same on DAEX Cloud (no Mac needed)
+    $ daex apple release --export-only --text    Export signed .ipa locally without uploading
+    $ daex apple release --dry-run --text        Validate project, signing key, and plan without building
+
   Expo and new apps:
     $ daex apple scaffold --template expo my-app  Offline Expo starter (or swiftui), in milliseconds
     $ daex apple expo --text                     The lane's Expo app in Expo Go (Fast Refresh), or compiled when it needs native code

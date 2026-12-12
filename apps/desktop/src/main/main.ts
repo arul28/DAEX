@@ -532,6 +532,12 @@ import {
 import { createArtifactMediaServer } from "./services/computerUse/artifactMediaServer";
 import { respondToSceneProtocolRequest } from "./services/scenes/sceneDocumentStore";
 import { createIosSimulatorService } from "./services/ios/iosSimulatorService";
+import { readAppStoreConnectCredentialHere } from "./services/appStoreConnect/ascProcess";
+import {
+  APP_STORE_CONNECT_VAULT_KEY,
+  APP_STORE_CONNECT_VAULT_KIND,
+  APP_STORE_CONNECT_VAULT_SCOPE,
+} from "../shared/appStoreConnect";
 import { createMacDesktopService } from "./services/macDesktop/macDesktopService";
 import { createAndroidEmulatorService } from "./services/android/androidEmulatorService";
 import { sqlAndroidLaneDeviceRepo } from "./services/android/androidLaneRelease";
@@ -7512,6 +7518,31 @@ app.whenReady().then(async () => {
         emitProjectEvent(projectRoot, IPC.iosSimulatorEvent, payload),
       // Lane-device cleanup and idle power-off for this project.
       backgroundMaintenance: true,
+      readAppStoreConnectCredential: async ({ teamSelector, projectKeys }) => {
+        const listed = await accountVaultBridge.list(APP_STORE_CONNECT_VAULT_SCOPE).catch(() => null);
+        const fetched = listed?.ok
+          ? await accountVaultBridge.get(APP_STORE_CONNECT_VAULT_SCOPE, APP_STORE_CONNECT_VAULT_KIND, APP_STORE_CONNECT_VAULT_KEY).catch(() => null)
+          : null;
+        const vault = listed?.ok
+          ? {
+            list: () => listed.value,
+            get: (_scope: string, _kind: typeof APP_STORE_CONNECT_VAULT_KIND, _key: string) =>
+              fetched?.ok ? (fetched.value ?? null) : null,
+          }
+          : null;
+        return readAppStoreConnectCredentialHere({
+          vault,
+          device: {
+            getSync: (key) => new EncryptedFileCredentialStore({
+              secretsDir: resolveMachineAdeLayout().secretsDir,
+              credentialChangePollIntervalMs: null,
+            }).getSync(key),
+          },
+          teamSelector,
+          projectKeys,
+          warn: (event, data) => logger.warn(event, data),
+        });
+      },
     });
     // An archived or deleted lane lets go of its local and cloud previews.
     // The local device itself goes in `releaseLaneAppleDevice`.
