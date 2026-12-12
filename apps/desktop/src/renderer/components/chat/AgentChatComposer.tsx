@@ -11075,8 +11075,8 @@ function AgentChatComposerImpl({
               responding={approvalResponding ?? false}
               error={pendingInputError ?? null}
               chatProvider={sessionProvider}
-              onAnswer={(answers) => { void onApproval("accept", null, answers); }}
-              onDecline={() => { void onApproval("decline"); }}
+              onAnswer={(answers) => { void onApproval("accept", null, answers, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId); }}
+              onDecline={() => onApproval("decline", null, undefined, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId)}
             />
           );
         }

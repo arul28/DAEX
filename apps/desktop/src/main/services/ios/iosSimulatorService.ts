@@ -485,15 +485,18 @@ export class IosSimulatorTargetRootMismatchError extends Error {
 
 /** What the relay and the phone are told about a published Expo preview (no secrets). */
 function phonePreviewFacts(
-  compat: { compatible: boolean; projectSdk?: number | null; reason?: string | null } | null,
+  compat: Awaited<ReturnType<typeof checkExpoGoPhysicalCompatibility>> | null,
   projectDir: string | null,
   sdkMajor: number | null,
 ) {
+  // The offline fallback can be an expired SDK. Only a current comparison
+  // or a known native build requirement should disable the phone link.
+  const verified = compat !== null && (compat.likelyNeedsDevBuild || (!compat.offline && compat.projectSdk != null && compat.appStoreSdk != null));
   return {
     projectName: projectDir ? path.basename(projectDir) : null,
     sdkMajor: sdkMajor ?? compat?.projectSdk ?? null,
-    compatibleWithAppStoreExpoGo: compat?.compatible ?? null,
-    mismatchReason: compat && !compat.compatible ? compat.reason ?? null : null,
+    compatibleWithAppStoreExpoGo: verified ? compat.compatible : null,
+    mismatchReason: verified && !compat.compatible ? compat.reason : null,
   };
 }
 

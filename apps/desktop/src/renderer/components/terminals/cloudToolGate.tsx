@@ -658,7 +658,7 @@ export function CloudToolGate({
     void noteCloudPersonStart(instanceId).then(() => machineAction({ instanceId, action: "wake" })).then(
       (result) => {
         setWaking(false);
-        if (result && !result.ok) setWakeError(result.message);
+        if (result && !result.ok) setWakeError(result.message || "Couldn’t wake the computer. Try again in a few minutes.");
         refresh();
       },
       (error: unknown) => {
@@ -746,40 +746,28 @@ export function CloudToolGate({
   }
   const comingUp = waking || box.state === "starting";
   return restingBody(
-    wakeError ? (
-      <Banner
-        layout="inline"
-        model={{
-          id: "cloud-tool-wake-failed",
-          tone: "error",
-          title: `Couldn't wake this lane's environment`,
-          detail: wakeError,
-          report: { surface: "cloud_tool_wake" },
-          actions: [{ label: "Try again", onClick: wake }],
-        }}
-      />
-    ) : (
       <Banner
         layout="inline"
         model={{
           id: "cloud-tool-resting",
-          tone: "info",
+          tone: wakeError ? "error" : "info",
+          report: wakeError ? { surface: "cloud_tool_wake" } : false,
           busy: comingUp,
           title: comingUp
             ? (isMac ? "Starting Mac…" : "Waking computer…")
             : (isMac ? "This lane's Mac is stopped" : "This lane's computer is asleep"),
-          detail: pressWakes && !comingUp
+          dismiss: wakeError ? { onDismiss: () => setWakeError(null) } : undefined,
+          detail: wakeError ?? (pressWakes && !comingUp
             ? "You're out of credits. With ads on, a Small computer still starts when you wake it."
             : !comingUp
               ? (hasRichPreview
                   ? "Showing the last saved copy from your account. Wake it to edit or run live commands."
                   : "Wake it to interact with this live tool.")
-              : undefined,
+              : undefined),
           actions: comingUp
             ? undefined
-            : [{ label: isMac ? "Start Mac" : "Wake", variant: "solid", onClick: wake }],
+            : [{ label: wakeError ? "Try again" : isMac ? "Start Mac" : "Wake", variant: "solid", onClick: wake }],
         }}
-      />
-    ),
+      />,
   );
 }

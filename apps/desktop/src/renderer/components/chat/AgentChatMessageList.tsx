@@ -8763,6 +8763,7 @@ function AgentChatMessageListMain({
   const currentLaneId = laneId ?? locationLaneId;
 
   const workspacePaths = useWorkspacePathOpener({
+    sessionId,
     laneId: currentLaneId,
     navigate,
     runtimePin,

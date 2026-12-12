@@ -3982,6 +3982,10 @@ declare global {
           pin: OpenProjectBinding,
         ) => Promise<AppleDevicePosture>;
         getDuoModel: (pin?: OpenProjectBinding | null) => Promise<AppleDuoModelResult>;
+        clearSpendConsent?: (
+          args: { resource: import("../shared/applePlan").AppleSpendConsentResource; laneId: string | null },
+          pin: OpenProjectBinding,
+        ) => Promise<{ cleared: boolean; inheritedProjectGrant?: boolean }>;
         setPlanPreference?: (
           args: {
             slot: string;

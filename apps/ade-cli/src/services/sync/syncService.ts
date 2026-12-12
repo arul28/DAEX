@@ -1149,6 +1149,7 @@ export function createSyncService(args: SyncServiceArgs) {
     : null;
 
   const remoteCommandService = createSyncRemoteCommandService({
+    runtimeProjectId: args.runtimeProjectId ?? args.projectId ?? null,
     db: args.db,
     usageTrackingService: args.usageTrackingService,
     getProxyService: args.getProxyService,

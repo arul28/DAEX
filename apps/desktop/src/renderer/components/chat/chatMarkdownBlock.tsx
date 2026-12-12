@@ -19,7 +19,7 @@ import {
 import { openUrlInAdeBrowser } from "../../lib/openExternal";
 import { cn } from "../ui/cn";
 import { useChatChromeTint } from "./chatAppearance";
-import { RTL_FOLLOWS_FIRST_BLOCK_CLASS, RTL_TABLE_FOLLOWS_FIRST_CELL_CLASS, chatMarkdownUrlTransform } from "./chatMarkdown";
+import { ChatExternalLink, RTL_FOLLOWS_FIRST_BLOCK_CLASS, RTL_TABLE_FOLLOWS_FIRST_CELL_CLASS, chatMarkdownUrlTransform } from "./chatMarkdown";
 import {
   inlineCodeWorkspacePath,
   isExternalHref,
@@ -685,7 +685,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
         return <span>{children}</span>;
       }
       return (
-        <a
+        <ChatExternalLink
           href={href}
           target="_blank"
           rel="noreferrer"
@@ -706,7 +706,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
           }
         >
           {children}
-        </a>
+        </ChatExternalLink>
       );
     },
   }), [sceneScopeKey, sceneAnswer, neu, openWorkspacePath, sceneLive, sceneStreaming, settledHasStreamingMermaid, bubble, thought, onLinkContextMenu, runnableCode, previewMarkdownFences, onOpenWorkspacePath]);

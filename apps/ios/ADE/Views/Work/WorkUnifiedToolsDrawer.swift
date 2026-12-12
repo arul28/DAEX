@@ -415,7 +415,9 @@ struct WorkIosDeviceToolTabView: View {
   @State private var cloudStatus: CloudIphoneStatus?
   @State private var loading = true
   @State private var startingCloud = false
-  @State private var openingPreviewLink = false
+  @State private var openingPreviewLink: Set<WorkIosPhonePreviewLinkKind> = []
+  @State private var previewGeneration = 0
+  @State private var offerExpoGo = false
   @State private var actionError: String?
 
   private var syncService: SyncService? { SyncService.shared }
@@ -525,13 +527,16 @@ struct WorkIosDeviceToolTabView: View {
   }
 
   private func openPreviewLink(kind: WorkIosPhonePreviewLinkKind) {
-    guard !openingPreviewLink, let syncService, let targetLane = activePreviewTargetLaneId else { return }
-    openingPreviewLink = true
+    guard !openingPreviewLink.contains(kind), let syncService, let targetLane = activePreviewTargetLaneId else { return }
+    let generation = previewGeneration
+    openingPreviewLink.insert(kind)
+    if kind == .expoGo { offerExpoGo = false }
     actionError = nil
     Task { @MainActor in
-      defer { openingPreviewLink = false }
+      defer { if previewGeneration == generation { openingPreviewLink.remove(kind) } }
       do {
         let links = try await syncService.fetchApplePreviewLinks(laneId: targetLane)
+        guard previewGeneration == generation, activePreviewTargetLaneId == targetLane else { return }
         let rawUrl: String?
         let allowedSchemes: Set<String>
         switch kind {
@@ -553,8 +558,18 @@ struct WorkIosDeviceToolTabView: View {
           return
         }
         ADEHaptics.light()
-        openURL(url)
+        // Hold this button's progress state until the system accepts or rejects the link.
+        let accepted: Bool = await withCheckedContinuation { continuation in
+          openURL(url) { continuation.resume(returning: $0) }
+        }
+        guard !accepted, previewGeneration == generation, activePreviewTargetLaneId == targetLane else { return }
+        if kind == .expoGo {
+          offerExpoGo = true
+        } else {
+          actionError = "Couldn’t open AppDrop. Check your browser settings and try again."
+        }
       } catch {
+        guard previewGeneration == generation, activePreviewTargetLaneId == targetLane else { return }
         actionError = error.localizedDescription
       }
     }
@@ -592,13 +607,14 @@ struct WorkIosDeviceToolTabView: View {
       }
 
       if !isCloudSelected,
-         let targetLane = activePreviewTargetLaneId,
+         let targetLane = activePreviewTargetLaneId, appleStatusLaneId == targetLane,
          syncService?.supportsApplePreviewLinks(laneId: targetLane) == true,
          (hasActiveExpoPreview || hasAvailableAppDropShare) {
         WorkIosPhonePreviewActionsBar(
           expoPreview: hasActiveExpoPreview ? appleStatus?.expoPreview : nil,
           appDropShare: hasAvailableAppDropShare ? appleStatus?.appDropShare : nil,
-          busy: openingPreviewLink,
+          opening: openingPreviewLink,
+          offerExpoGo: offerExpoGo,
           onOpenExpoGo: { openPreviewLink(kind: .expoGo) },
           onOpenAppDrop: { openPreviewLink(kind: .appDrop) }
         )
@@ -623,6 +639,10 @@ struct WorkIosDeviceToolTabView: View {
         }
       }()
       if nextLane != appleStatusLaneId {
+        previewGeneration &+= 1
+        offerExpoGo = false
+        openingPreviewLink.removeAll()
+        actionError = nil
         appleStatus = nil
         appleStatusLaneId = nextLane
         loading = !nextLane.isEmpty
@@ -829,61 +849,67 @@ struct WorkIosDeviceToolTabView: View {
   }
 }
 
-private enum WorkIosPhonePreviewLinkKind {
+private enum WorkIosPhonePreviewLinkKind: Hashable {
   case expoGo
   case appDrop
 }
 
-/// Clean 1-tap "Open in Expo Go" + "Open AppDrop / Install" action card surfaced
-/// inside DAEX Mobile whenever the lane has an active Expo preview tunnel or
-/// AppDrop share link — actual links are fetched on tap via controller-only
-/// `apple.previewLink`, keeping `apple.status` secret-free.
+/// Only availability is public. Fetch each link when the person opens it.
 private struct WorkIosPhonePreviewActionsBar: View {
   let expoPreview: AppleDeviceStatusExpoPreview?
   let appDropShare: AppleDeviceStatusAppDropShare?
-  let busy: Bool
+  let opening: Set<WorkIosPhonePreviewLinkKind>
+  let offerExpoGo: Bool
   let onOpenExpoGo: () -> Void
   let onOpenAppDrop: () -> Void
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 8) {
-        if let expoPreview {
-          Button {
-            onOpenExpoGo()
-          } label: {
-            Label("Open in Expo Go", systemImage: "arrow.up.forward.app.fill")
-              .font(.subheadline.weight(.semibold))
-              .frame(maxWidth: .infinity)
-              .padding(.vertical, 9)
-              .padding(.horizontal, 12)
+      if let expoPreview {
+        Text(expoPreview.projectName ?? "Expo preview").font(.headline)
+        // Older hosts send false both for a mismatch and for an unavailable
+        // versions service. Leave the tunnel usable when the check is inconclusive.
+        let unverified = expoPreview.compatibleWithAppStoreExpoGo == nil || expoPreview.mismatchReason?.hasPrefix("Could not") == true
+        if expoPreview.compatibleWithAppStoreExpoGo == false && !unverified {
+          let sdk = expoPreview.sdkMajor.map { " (SDK \($0))" } ?? ""
+          Label("This project\(sdk) is incompatible with the App Store version of Expo Go. Use a development build.", systemImage: "exclamationmark.triangle")
+            .font(.subheadline)
+            .fixedSize(horizontal: false, vertical: true)
+          if let reason = expoPreview.mismatchReason, !reason.isEmpty {
+            Text(reason).font(.caption).foregroundStyle(ADEColor.textSecondary)
           }
-          .disabled(busy)
-          .buttonStyle(ADEKitButtonStyle(tone: expoPreview.compatibleWithAppStoreExpoGo == false ? .neutral : .accent))
-          .accessibilityLabel("Open \(expoPreview.projectName ?? "this app") in Expo Go")
-        }
-
-        if let appDropShare {
-          Button {
-            onOpenAppDrop()
-          } label: {
-            Label(expoPreview == nil ? "Open AppDrop / Install" : "Install on iPhone", systemImage: "square.and.arrow.down.fill")
-              .font(.subheadline.weight(.semibold))
-              .frame(maxWidth: .infinity)
-              .padding(.vertical, 9)
-              .padding(.horizontal, 12)
+        } else {
+          if unverified {
+            Label("Couldn’t verify Expo Go compatibility. You can still try the preview.", systemImage: "info.circle")
+              .font(.subheadline)
+              .fixedSize(horizontal: false, vertical: true)
           }
-          .disabled(busy)
-          .buttonStyle(ADEKitButtonStyle(tone: expoPreview == nil || expoPreview?.compatibleWithAppStoreExpoGo == false ? .accent : .neutral))
-          .accessibilityLabel("Install \(appDropShare.appName ?? "this app") on your iPhone via AppDrop")
+          Button(action: onOpenExpoGo) {
+            if opening.contains(.expoGo) { ProgressView().accessibilityLabel("Opening Expo Go") }
+            else { Label("Open in Expo Go", systemImage: "arrow.up.forward.app.fill") }
+          }
+          .buttonStyle(ADEKitButtonStyle(tone: .accent, wide: true, adaptive: true))
+          .disabled(opening.contains(.expoGo))
+          if offerExpoGo, let store = URL(string: "https://apps.apple.com/app/id982107779") {
+            Text("Expo Go couldn’t open this preview.").font(.subheadline)
+            Link("Get Expo Go", destination: store)
+              .buttonStyle(ADEKitButtonStyle(tone: .accent, wide: true, adaptive: true))
+          }
         }
       }
-
-      if expoPreview?.compatibleWithAppStoreExpoGo == false,
-         let mismatch = expoPreview?.mismatchReason?.trimmingCharacters(in: .whitespacesAndNewlines),
-         !mismatch.isEmpty {
-        Text(mismatch)
-          .font(.caption)
+      if let share = appDropShare {
+        if expoPreview != nil { Divider() }
+        let name = share.appName ?? "iPhone build"
+        Text([name, share.version].compactMap { $0 }.joined(separator: " · ")).font(.headline)
+        Button(action: onOpenAppDrop) {
+          if opening.contains(.appDrop) { ProgressView() }
+          else { Label("Open in AppDrop", systemImage: "arrow.up.right.square") }
+        }
+        .buttonStyle(ADEKitButtonStyle(tone: .accent, wide: true, adaptive: true))
+        .disabled(opening.contains(.appDrop))
+        .accessibilityLabel(opening.contains(.appDrop) ? "Opening AppDrop" : "Open the AppDrop installation guide for \(name)")
+        Text("AppDrop guides you through setup. Enable Developer Mode, pair your phone and allow the AppDrop VPN. With a free Apple ID, refresh every 7 days.")
+          .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
       }

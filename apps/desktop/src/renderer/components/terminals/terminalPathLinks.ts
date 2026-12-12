@@ -1,5 +1,6 @@
 import type { ILink, ILinkProvider, Terminal } from "@xterm/xterm";
 import type { OpenProjectBinding } from "../../../shared/types/core";
+import { isLikelyHarnessArtifactPath } from "../../../shared/harnessArtifactPaths";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import {
   looksLikeWorkspacePath,
@@ -92,7 +93,8 @@ function isRejectedToken(token: string): boolean {
   // user's credentials to that server.
   // Either slash counts: Windows reads `/\host` as one too.
   if (/^[\\/]{2}/.test(token)) return true;
-  if (/^[-@$+~]/.test(token)) return true;
+  if (/^[-@$+]/.test(token)) return true;
+  if (token.startsWith("~")) return !isLikelyHarnessArtifactPath(token);
   // Dates and fractions (`2026/11/09`, `1/2`), not files.
   return /^[\d/\\.]+$/.test(token);
 }
@@ -220,6 +222,11 @@ type ProbeResult = { openable: boolean; path: string };
 const probeCache = new Map<string, { result: ProbeResult; expiresAt: number }>();
 
 async function probeWithCache(context: TerminalPathLinkContext, location: WorkspacePathLocation): Promise<ProbeResult> {
+  // Home artifacts are outside the workspace index. Never read them on
+  // hover. The preview checks the owning chat on the pinned host on click.
+  if (isLikelyHarnessArtifactPath(location.path)) {
+    return { openable: Boolean(context.runtimePin), path: location.path };
+  }
   const key = `${context.runtimePin?.key ?? ""}\0${context.laneId ?? ""}\0${context.cwd ?? ""}\0${location.path}`;
   const cached = probeCache.get(key);
   if (cached && cached.expiresAt > Date.now()) return cached.result;
@@ -237,7 +244,7 @@ async function probeWithCache(context: TerminalPathLinkContext, location: Worksp
   return result;
 }
 
-/** Links only what exists, checked on hover after the pointer rests on the row. */
+/** Checks workspace paths on hover and leaves artifact access checks to activation. */
 export function createTerminalPathLinkProvider(term: Terminal, context: TerminalPathLinkContext): ILinkProvider {
   let hoverGeneration = 0;
   return {

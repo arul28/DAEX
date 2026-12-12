@@ -10,6 +10,7 @@ import {
 import { applePlanWorkspace, appleWorkspacePath } from "./appleWorkspace";
 import { previewAppleShare } from "./unsignedIpaBuilder";
 import { cloudCreditScaleOf } from "../../../shared/cloudUnitWords";
+import { revokeAppleSpendGrant } from "./appleSpendRevocation";
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import {
   computeCloudPhoneEligibility,
@@ -488,7 +489,8 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
       }
       const laneId = typeof record.laneId === "string" && record.laneId.trim() ? record.laneId.trim() : null;
       resolver.invalidateCache();
-      return prefs.clearSpendConsent(
+      return revokeAppleSpendGrant(
+        prefs,
         { projectId: host.projectId, laneId, resource: resource as AppleSpendConsentResource },
         auth,
       );
