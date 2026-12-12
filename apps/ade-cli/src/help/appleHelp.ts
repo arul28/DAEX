@@ -1480,10 +1480,12 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Builds the lane's app (or takes an .ipa) and prints a link that installs it
   on an iPhone. Running it again updates the same link.
 
+    $ daex apple share --dry-run --text          What it would build and publish; does neither
     $ daex apple share --text                    Build and share the lane's app
     $ daex apple share App.ipa --text            Share an .ipa you already have
     $ daex apple share --cloud --text            Build on ${BRAND.CLOUD_NAME} (no Mac needed)
     $ daex apple share crashes [link] --text     Testers' crash reports (--out <dir> saves them)
+    $ daex apple share revoke --text             Delete the link (--all, --forget, --dry-run)
 
   Flags:
     --path <dir>           The app, relative to the lane.
@@ -1510,8 +1512,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     --install              npm install first when node_modules is missing.
     --clean                Clean build first.
 
-  --machine cloud takes only --path, --scheme, --configuration, --bundle-id,
-  --team and --build-number.
+  --machine cloud takes only --path, --scheme, --configuration, --xcode,
+  --bundle-id, --team-id | --team, --build-number, --clean and --testflight.
 `,
   expo: `${ADE_BANNER}
   Expo: preview on the lane's simulator (also: daex expo preview)
