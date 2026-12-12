@@ -26741,7 +26741,7 @@ final class SyncService: ObservableObject {
       // stops; a frame without `updating` drops it.
       if let machineKey = focusedMachineKey {
         setHostLiveUpdating(parseSyncHostLiveUpdating(payload), machineKey: machineKey)
-        if payload["goingAway"] != nil || hostLiveGoingAwayByMachineKey[machineKey] != nil {
+        if (payload as? [String: Any])?["goingAway"] != nil || hostLiveGoingAwayByMachineKey[machineKey] != nil {
           let goingAway = parseSyncHostLiveGoingAway(payload)
           setHostLiveGoingAway(goingAway, machineKey: machineKey)
           if goingAway != nil {

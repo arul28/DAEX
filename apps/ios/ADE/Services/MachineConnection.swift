@@ -666,7 +666,7 @@ final class MachineConnection {
         hostLiveUpdating = updating
         changed = true
       }
-      if payload["goingAway"] != nil || hostLiveGoingAway != nil {
+      if (payload as? [String: Any])?["goingAway"] != nil || hostLiveGoingAway != nil {
         let goingAway = parseSyncHostLiveGoingAway(payload)
         if goingAway != hostLiveGoingAway {
           hostLiveGoingAway = goingAway
