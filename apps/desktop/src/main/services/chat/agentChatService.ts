@@ -1853,7 +1853,7 @@ import {
   type DiscoveredLocalModelEntry,
   type OpenCodeAgentProfile,
 } from "../opencode/openCodeConfig";
-import { acquireOpenCodeServer, releaseUnusedOpenCodeServers } from "../opencode/openCodeServer";
+import { acquireOpenCodeServer, peekOpenCodeServerUrl, releaseUnusedOpenCodeServers } from "../opencode/openCodeServer";
 import { isOpenCodeProcessAlive, killOpenCodeShellProcessTree } from "../opencode/openCodeServerOrphans";
 import {
   createOpenCodeBackgroundShells,
@@ -24431,16 +24431,21 @@ export function createAgentChatService(args: {
   /**
    * An OpenCode client for work that needs no chat runtime (export, import):
    * the chat's own server when its runtime is live, else a short lease on the
-   * shared one.
+   * shared one. `stopIfStarted`: a server this call started stops when it is
+   * done, unless something else took a lease meanwhile (the ADE Cloud rest
+   * save, which runs just before the computer sleeps).
    */
   const withOpenCodeClient = async <T,>(
     managed: ManagedChatSession,
     fn: (client: OpenCodeSessionHandle["client"]) => Promise<T>,
+    options: { stopIfStarted?: boolean } = {},
   ): Promise<T> => {
     if (managed.runtime?.kind === "opencode") return await fn(managed.runtime.handle.client);
     const personal = isPersonalSession(managed.session);
+    const profile = personal ? PERSONAL_OPENCODE_PROFILE : sharedOpenCodeProfileFor(projectConfigService.get().effective);
+    const started = options.stopIfStarted === true && peekOpenCodeServerUrl(profile) === null;
     const lease = await acquireOpenCodeServer({
-      profile: personal ? PERSONAL_OPENCODE_PROFILE : sharedOpenCodeProfileFor(projectConfigService.get().effective),
+      profile,
       // A server this starts must have ADE's agents and providers, or a later
       // lease that only reuses it (terminal, inventory) finds none.
       config: buildOpenCodeConfig({
@@ -24456,7 +24461,7 @@ export function createAgentChatService(args: {
     try {
       return await fn(lease.client);
     } finally {
-      lease.release();
+      lease.release({ stopIfUnused: started });
     }
   };
 
@@ -24602,6 +24607,9 @@ export function createAgentChatService(args: {
         environment: openCodeSessionEnvironment(buildAgentRuntimeEnv(managed)),
         ownerKind: "chat",
         ownerId: managed.session.id,
+        // Teardown releases the relay key and closes the tool servers, so no
+        // later turn can reuse a server whose config holds them.
+        stopServerOnClose: Boolean(freeModelsRegistration) || opencodeMcpLeases.length > 0,
         logger,
       });
     } catch (error) {
@@ -37215,6 +37223,7 @@ export function createAgentChatService(args: {
       runtime.stopListening();
       // The OpenCode server outlives this runtime and would keep running an
       // execution nobody listens to, so a live one is stopped here.
+      const hadActiveTurn = Boolean(runtime.activeTurn);
       if (runtime.activeTurn) {
         void runtime.handle.client.session.interrupt({ sessionID: runtime.handle.sessionId }).catch(() => {});
         finishOpenCodeTurn(managed, runtime, { status: "interrupted" });
@@ -37225,7 +37234,9 @@ export function createAgentChatService(args: {
       // live session id and not from whatever the last persist happened to
       // hold.
       if (preserveProviderResumeState) persistChatState(managed);
-      try { runtime.handle.close(); } catch { /* ignore */ }
+      // A server that still runs the turn keeps its idle window, so the
+      // interrupt above reaches it before the process ends.
+      try { runtime.handle.close({ stopServer: !hadActiveTurn }); } catch { /* ignore */ }
       // Its relay path ends with it, and any request still in flight there.
       runtime.freeModelsRegistration?.release();
       runtime.freeModelsRegistration = null;
@@ -66511,6 +66522,7 @@ export function createAgentChatService(args: {
   const packageCrossMachineForkTransport = async (
     managed: ManagedChatSession,
     laneWorktreePath: string,
+    options: { historyOnly?: boolean } = {},
   ): Promise<AgentChatCrossMachineForkTransport> => {
     const provider = managed.session.provider;
     if (provider === "droid") {
@@ -66578,7 +66590,13 @@ export function createAgentChatService(args: {
       }
       // The export API returns the session and its messages as one object;
       // `sanitize` strips secrets such as tool environment values.
-      const exported = await withOpenCodeClient(managed, (client) => client.experimental.session.export({ sessionID: sessionId, sanitize: true }));
+      // The rest save runs just before the computer sleeps: a server it starts
+      // would sleep in memory, slow the wake, and serve no chat after it.
+      const exported = await withOpenCodeClient(
+        managed,
+        (client) => client.experimental.session.export({ sessionID: sessionId, sanitize: true }),
+        { stopIfStarted: options.historyOnly === true },
+      );
       const exportedJson = Buffer.from(JSON.stringify(exported), "utf8");
       if (exportedJson.length > CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED) {
         throw crossMachineForkOversizeError(exportedJson.length);
@@ -66770,7 +66788,7 @@ export function createAgentChatService(args: {
     // same provider group (otherwise the replay-fork path runs: transcript
     // envelopes only, materialized onto a fresh destination thread).
     const forkTransport = mode === "fork" && targetProvider === managed.session.provider
-      ? await packageCrossMachineForkTransport(managed, lane.worktreePath).catch((error) => {
+      ? await packageCrossMachineForkTransport(managed, lane.worktreePath, { historyOnly: internal.historyOnly }).catch((error) => {
           // Fall back to the replay-fork path if a native session turns out
           // not to exist on disk (same as the legacy error, but non-fatal).
           logger.warn("agent_chat.cross_machine_fork_native_transport_unavailable", {
