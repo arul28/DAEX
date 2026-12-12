@@ -69,9 +69,12 @@ describe("cliAppleRelease routing and platform contracts", () => {
     expect(() => parseAppleReleaseFlags(["--out", "--dry-run"], { createUsageError: err })).toThrow(/requires a value/);
     expect(() => parseAppleReleaseFlags(["--workspace", "A.xcworkspace", "--project", "A.xcodeproj"], { createUsageError: err })).toThrow(/not both/);
     expect(() => parseAppleReleaseFlags(["--export-only", "--testflight"], { createUsageError: err })).toThrow(/not both/);
-    // Windows absolute paths must be rejected when forwarding to a peer Mac
+    // Caller absolute paths (Windows or POSIX) must be rejected when forwarding to a peer Mac
     expect(() =>
       parseAppleReleaseFlags(["--path", "C:\\Users\\dev\\mobile"], { targetMachine: "Mac Studio", createUsageError: err }),
-    ).toThrow(/Windows absolute path/);
+    ).toThrow(/absolute path/);
+    expect(() =>
+      parseAppleReleaseFlags(["--path", "/Users/dev/mobile"], { targetMachine: "Mac Studio", createUsageError: err }),
+    ).toThrow(/absolute path/);
   });
 });

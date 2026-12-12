@@ -38,11 +38,9 @@ function toWirePath(
 ): string {
   const trimmed = value.trim();
   if (options.targetMachine && (WINDOWS_ABSOLUTE_PATH.test(trimmed) || path.posix.isAbsolute(trimmed))) {
-    if (WINDOWS_ABSOLUTE_PATH.test(trimmed)) {
-      throw options.createUsageError(
-        `apple release: ${flagName} "${trimmed}" is a Windows absolute path and cannot be forwarded to --machine "${options.targetMachine}". Pass a path relative to the project root instead.`,
-      );
-    }
+    throw options.createUsageError(
+      `apple release: ${flagName} "${trimmed}" is an absolute path on this computer and cannot be forwarded to --machine "${options.targetMachine}". Pass a path relative to the project root instead.`,
+    );
   }
   if (path.isAbsolute(trimmed)) return trimmed;
   return trimmed.split(path.sep).join("/").replace(/\\/g, "/");

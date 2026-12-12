@@ -191,7 +191,7 @@ function assertNotAborted(signal?: AbortSignal): void {
  */
 export async function withEphemeralAscKeyDir<T>(
   credential: Pick<AppStoreConnectVaultCredential, "keyId" | "privateKeyPem">,
-  run: (ctx: { dir: string; p8Path: string }) => Promise<T>,
+  run: (ctx: { dir: string; p8Path: string; signal: AbortSignal }) => Promise<T>,
   options?: {
     baseDir?: string;
     signal?: AbortSignal;
@@ -206,6 +206,7 @@ export async function withEphemeralAscKeyDir<T>(
   const safeKeyId = credential.keyId.replace(/[^A-Za-z0-9_-]/g, "") || "key";
   const p8Path = path.join(dir, `AuthKey_${safeKeyId}.p8`);
 
+  const internalAbort = new AbortController();
   let p8Removed = false;
   let dirRemoved = false;
 
@@ -259,28 +260,36 @@ export async function withEphemeralAscKeyDir<T>(
     }
   };
 
-  const onSignal = () => {
+  const makeSignalHandler = (sig: NodeJS.Signals) => () => {
+    internalAbort.abort(new Error(`Received ${sig}`));
     cleanupSync();
+    // If no other listener handles this signal, re-raise so normal termination still occurs.
+    if (process.listenerCount(sig) === 0) {
+      process.kill(process.pid, sig);
+    }
   };
+  const onSigInt = makeSignalHandler("SIGINT");
+  const onSigTerm = makeSignalHandler("SIGTERM");
   const onAbort = () => {
+    internalAbort.abort(options?.signal?.reason);
     cleanupSync();
   };
 
-  process.once("SIGINT", onSignal);
-  process.once("SIGTERM", onSignal);
+  process.once("SIGINT", onSigInt);
+  process.once("SIGTERM", onSigTerm);
   options?.signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
-    assertNotAborted(options?.signal);
+    assertNotAborted(internalAbort.signal);
     await fs.promises.writeFile(p8Path, credential.privateKeyPem, { encoding: "utf8", mode: 0o600 });
     // Explicitly chmod after write so process umask cannot loosen permissions.
     await fs.promises.chmod(p8Path, 0o600);
-    assertNotAborted(options?.signal);
-    return await run({ dir, p8Path });
+    assertNotAborted(internalAbort.signal);
+    return await run({ dir, p8Path, signal: internalAbort.signal });
   } finally {
     await cleanupAsync();
-    process.removeListener("SIGINT", onSignal);
-    process.removeListener("SIGTERM", onSignal);
+    process.removeListener("SIGINT", onSigInt);
+    process.removeListener("SIGTERM", onSigTerm);
     options?.signal?.removeEventListener("abort", onAbort);
   }
 }
@@ -744,8 +753,11 @@ async function discoverReleaseProject(
       const keyTarget = match.container?.path ?? match.appDir;
       const canonical = await fs.promises.realpath(keyTarget).catch(() => path.resolve(keyTarget));
       const existing = deduped.get(canonical);
-      // Prefer the more specific appDir (e.g. `apps/ios` over `apps`) when both point to the same container.
-      if (!existing || match.appDir.length > existing.appDir.length) {
+      // Prefer an Expo/JS app root over a nested native `ios/` folder when both point to the same container.
+      const preferCandidate = !existing
+        || (match.projectKind === "expo" && existing.projectKind !== "expo")
+        || (match.projectKind === existing.projectKind && match.appDir.length > existing.appDir.length);
+      if (preferCandidate) {
         deduped.set(canonical, match);
       }
     }
@@ -863,19 +875,26 @@ async function ensureArchivedBuildNumber(
     return;
   }
   const plistTargets: string[] = [];
-  for (const appBundle of appEntries) {
-    const appPath = path.join(appsDir, appBundle);
-    const appPlist = path.join(appPath, "Info.plist");
-    if (fs.existsSync(appPlist)) plistTargets.push(appPlist);
-    const pluginsDir = path.join(appPath, "PlugIns");
-    try {
-      for (const ext of fs.readdirSync(pluginsDir).filter((e) => e.endsWith(".appex"))) {
-        const extPlist = path.join(pluginsDir, ext, "Info.plist");
-        if (fs.existsSync(extPlist)) plistTargets.push(extPlist);
+  const collectBundlePlists = (bundlePath: string) => {
+    const infoPlist = path.join(bundlePath, "Info.plist");
+    if (fs.existsSync(infoPlist)) plistTargets.push(infoPlist);
+    for (const [subDir, extSuffix] of [
+      ["PlugIns", ".appex"],
+      ["Watch", ".app"],
+      ["AppClips", ".app"],
+    ] as const) {
+      const containerDir = path.join(bundlePath, subDir);
+      try {
+        for (const child of fs.readdirSync(containerDir).filter((e) => e.endsWith(extSuffix))) {
+          collectBundlePlists(path.join(containerDir, child));
+        }
+      } catch {
+        // Subdirectory absent.
       }
-    } catch {
-      // No PlugIns directory.
     }
+  };
+  for (const appBundle of appEntries) {
+    collectBundlePlists(path.join(appsDir, appBundle));
   }
   for (const plistPath of plistTargets) {
     try {
@@ -1300,8 +1319,8 @@ async function runAppleLocalReleaseSerialized(
 
   await withEphemeralAscKeyDir(
     credential,
-    async ({ dir, p8Path }) => {
-      assertNotAborted(deps.signal);
+    async ({ dir, p8Path, signal: runSignal }) => {
+      assertNotAborted(runSignal);
       const archivePath = path.join(dir, `${(scheme ?? "App").replace(/[^A-Za-z0-9._-]/g, "_")}.xcarchive`);
       const exportPlistPath = path.join(dir, "ExportOptions.plist");
       // Always export into a fresh staging directory inside `dir` so stale IPAs from prior runs can never be confused with this build.
@@ -1322,23 +1341,23 @@ async function runAppleLocalReleaseSerialized(
           env: childEnv,
           stallTimeoutMs: XCODEBUILD_STALL_MS,
           logPath: path.join(logDir, `release-${runId}-archive.log`),
-          signal: deps.signal,
+          signal: runSignal,
         });
       } catch (error) {
-        assertNotAborted(deps.signal);
+        assertNotAborted(runSignal);
         const stderr = (error as { stderr?: unknown })?.stderr;
         const combined = [error instanceof Error ? error.message : String(error), typeof stderr === "string" ? stderr : ""].filter(Boolean).join("\n");
         throw new AppleLocalReleaseError(diagnoseAppleReleaseError(combined, "archive"), "archive_failed");
       }
 
-      assertNotAborted(deps.signal);
+      assertNotAborted(runSignal);
 
       // Ensure explicit --build-number is applied even if Info.plist had a literal CFBundleVersion (common in Expo).
       if (explicitBuildNumber) {
-        await ensureArchivedBuildNumber(archivePath, explicitBuildNumber, deps.run, deps.signal);
+        await ensureArchivedBuildNumber(archivePath, explicitBuildNumber, deps.run, runSignal);
       }
 
-      assertNotAborted(deps.signal);
+      assertNotAborted(runSignal);
 
       // 2. Export (and upload when destination === "upload")
       const exportArgs = [
@@ -1357,10 +1376,10 @@ async function runAppleLocalReleaseSerialized(
           env: childEnv,
           stallTimeoutMs: XCODEBUILD_STALL_MS,
           logPath: path.join(logDir, `release-${runId}-export.log`),
-          signal: deps.signal,
+          signal: runSignal,
         });
       } catch (error) {
-        assertNotAborted(deps.signal);
+        assertNotAborted(runSignal);
         const stderr = (error as { stderr?: unknown })?.stderr;
         const combined = [error instanceof Error ? error.message : String(error), typeof stderr === "string" ? stderr : ""].filter(Boolean).join("\n");
         throw new AppleLocalReleaseError(diagnoseAppleReleaseError(combined, "export"), "export_failed");
