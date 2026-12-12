@@ -1,7 +1,8 @@
-import { useEffect, useReducer } from "react";
+import { useEffect, useReducer, useRef, useState } from "react";
 import type { AgentChatEventEnvelope, OpenProjectBinding } from "../../../shared/types";
 import { ctoStepWords } from "../chat/cto/ctoToolWords";
 import { useCtoHomeBridge, type CtoHomeBridge } from "./ctoHomeBridge";
+import { useGatedReadEffect } from "../app/pageReadGate";
 
 export type CtoLiveState = {
   turnActive: boolean;
@@ -131,11 +132,34 @@ export function useCtoLiveState(
   const home = bridgeOverride !== undefined ? bridgeOverride : contextHome;
   const homeKey = home?.key ?? null;
 
+  const homeRef = useRef(home);
+  homeRef.current = home;
+  const needsCatchupRef = useRef(state.turnActive || state.awaitingInput);
+  needsCatchupRef.current = state.turnActive || state.awaitingInput;
+  const [activeCatchupTick, setActiveCatchupTick] = useState(0);
+  const wasActiveRef = useRef(active);
+
+  // Reset only when the CTO target or session itself changes, not on a mere park.
   useEffect(() => {
     dispatch({ type: "reset" });
-    if (!active || !sessionId || !home) return;
+  }, [homeKey, sessionId]);
+
+  // If the CTO was mid-turn or awaiting input while parked, its event listener
+  // was detached and may have missed `done` / `pending_input_resolved` inside
+  // the 5 s fresh window. Re-read the summary on return so status never sticks.
+  useEffect(() => {
+    const returned = active && !wasActiveRef.current;
+    wasActiveRef.current = active;
+    if (returned && needsCatchupRef.current) {
+      setActiveCatchupTick((tick) => tick + 1);
+    }
+  }, [active]);
+
+  useGatedReadEffect(() => {
+    const currentHome = homeRef.current;
+    if (!sessionId || !currentHome) return undefined;
     let cancelled = false;
-    void home.getSummary({ sessionId })
+    void currentHome.getSummary({ sessionId })
       .then((summary) => {
         if (cancelled || !summary) return;
         dispatch({
@@ -146,16 +170,21 @@ export function useCtoLiveState(
         });
       })
       .catch(() => {});
-    const unsubscribe = home.onEvent((envelope) => {
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCatchupTick, homeKey, sessionId], active, Boolean(sessionId && homeKey));
+
+  useEffect(() => {
+    const currentHome = homeRef.current;
+    if (!active || !sessionId || !currentHome) return undefined;
+    const unsubscribe = currentHome.onEvent((envelope) => {
       if (envelope.sessionId !== sessionId || !LIVE_EVENT_TYPES.has(envelope.event.type)) return;
       dispatch({ type: "event", envelope });
     });
     return () => {
-      cancelled = true;
       unsubscribe?.();
     };
-    // Keyed on the pin's key, not the object (a rebuilt pin restarts nothing).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, homeKey, sessionId]);
 
   return state;

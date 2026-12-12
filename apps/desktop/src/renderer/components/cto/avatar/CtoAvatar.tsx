@@ -2,6 +2,7 @@ import React, { useEffect, useId, useMemo, useRef } from "react";
 import type { CtoAvatarEyes, CtoAvatarLook, CtoAvatarState } from "../../../../shared/types/cto";
 import type { BotAvatarState, BotLook } from "../../../../shared/types/bots";
 import { cn } from "../../ui/cn";
+import { useProjectPageShown } from "../../../lib/projectPageShown";
 import { BotAvatar } from "../../bots/avatar/BotAvatar";
 import { isBotLook, useCtoAvatarHome, type CtoDrawnLook } from "../ctoLook";
 import { CTO_AVATAR_SHAPE_SPECS, type CtoAvatarShapeSpec } from "./ctoAvatarShapes";
@@ -294,7 +295,8 @@ function CtoKitAvatar({ look, state, size, motion = "lazy", className, title }: 
   const spec = CTO_AVATAR_SHAPE_SPECS[resolved.shape];
   const ink = ctoAvatarEyeColor(resolved.color);
   const face: Face = { ...spec.eyes, ink, body: resolved.color };
-  const animated = motion !== "static" && size > CTO_AVATAR_STILL_MAX_SIZE;
+  const pageShown = useProjectPageShown();
+  const animated = pageShown && motion !== "static" && size > CTO_AVATAR_STILL_MAX_SIZE;
   const activeSet = eyeSetFor(state);
   const clipId = `cto-av-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const rootRef = useRef<HTMLDivElement | null>(null);

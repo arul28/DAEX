@@ -39,20 +39,21 @@ export function shouldSendPtyDataToWebContents(
   ptyId: string,
 ): boolean {
   const subscriptions = subscriptionsByWebContentsId.get(sender.id);
-  if (!subscriptions) return true;
   return Boolean(subscriptions?.has(ptyId));
 }
 
-function ptyDataIdsForWebContentsId(webContentsId: number): string[] | null {
+function ptyDataIdsForWebContentsId(webContentsId: number): string[] {
   const subscriptions = subscriptionsByWebContentsId.get(webContentsId);
-  return subscriptions ? [...subscriptions].sort() : null;
+  return subscriptions ? [...subscriptions].sort() : [];
 }
 
 /**
- * The terminals a window shows, as the list a brain takes (`ptyDataIds`), or
- * null while the window has not said (it gets every terminal's output).
+ * The terminals a window shows, as the list a brain takes (`ptyDataIds`).
+ * Defaults to `[]` (no terminal output) until a mounted terminal opts in via
+ * `setDataSubscriptions`, so a window showing no terminal never receives
+ * background shell output from connected machines.
  */
-export function ptyDataIdsForSender(sender: WebContents): string[] | null {
+export function ptyDataIdsForSender(sender: WebContents): string[] {
   return ptyDataIdsForWebContentsId(sender.id);
 }
 

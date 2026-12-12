@@ -174,34 +174,34 @@ export function SettingsPage({
   // the surface that re-renders when the binding changes.
   const machineBound = useAppStore((state) => state.projectBinding) != null;
   const activeRouteKey = useAppStore((state) => projectRouteKey(state.projectBinding?.key, state.project?.rootPath));
-  // Installed during render because `isSettingAvailable` is consulted mid-render
-  // (nav, search, the palette) and an effect would install it a render too late.
-  // The effect exists only to take it back down on unmount, and only if it is
-  // still ours — the module global outlives this component otherwise.
+  // Installed during render ONLY while this SettingsPage is active, so a
+  // parked project's SettingsPage never overwrites the front tab's resolver.
   const machineBoundRef = useRef(false);
   machineBoundRef.current = machineBound;
-  // One stable function identity for this component's whole life, so the
-  // unmount cleanup can tell its own resolver from the other surface's.
   const resolverRef = useRef<() => boolean>();
   if (!resolverRef.current) resolverRef.current = () => machineBoundRef.current;
-  setWebMachineBindingResolver(resolverRef.current);
+  if (active) setWebMachineBindingResolver(resolverRef.current);
   useEffect(() => {
+    if (!active) {
+      clearWebMachineBindingResolver(resolverRef.current!);
+      return undefined;
+    }
     const installed = resolverRef.current!;
+    setWebMachineBindingResolver(installed);
     return () => clearWebMachineBindingResolver(installed);
-  }, []);
+  }, [active]);
   const webMachineSectionsHidden = isWebClientMode() && !machineBound;
-  // Standalone Settings, opened from the new-project screen. Installed during
-  // render like the web resolver, because the manifest answers
-  // `isSettingAvailable` mid-render. Only the standalone page installs one, and
-  // its unmount clears only its own: the project page's unmount can land in
-  // the same commit as the standalone page's first render.
   const standaloneResolverRef = useRef<() => boolean>(() => true);
-  if (standalone) setStandaloneSettingsResolver(standaloneResolverRef.current);
+  if (standalone && active) setStandaloneSettingsResolver(standaloneResolverRef.current);
   useEffect(() => {
-    if (!standalone) return undefined;
+    if (!standalone || !active) {
+      clearStandaloneSettingsResolver(standaloneResolverRef.current);
+      return undefined;
+    }
     const installed = standaloneResolverRef.current;
+    setStandaloneSettingsResolver(installed);
     return () => clearStandaloneSettingsResolver(installed);
-  }, [standalone]);
+  }, [active, standalone]);
   // Tabs the web client cannot serve still resolve — a deeplink or palette
   // entry naming one should land somewhere real rather than on an empty page,
   // so it falls through to the first tab this renderer does serve.

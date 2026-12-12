@@ -20,6 +20,7 @@ import {
 } from "./filesTreeCache";
 import type { PinnedFilesApi } from "./pinnedFilesApi";
 import { plainErrorText } from "../../../lib/plainError";
+import { useGatedReadEffect } from "../../app/pageReadGate";
 import { BRAND } from "../../../../shared/brand";
 
 const TREE_PAGE_SIZE = 2_000;
@@ -182,18 +183,31 @@ export function useFilesTree(args: FilesTreeArgs) {
     return () => unpinCachedTree(treeKey);
   }, [projectCacheKey, workspaceId]);
 
-  // Reload explorer tree when the selected workspace changes (tabs stay open).
+  // Reset explorer tree only when the workspace or project actually changes
+  // (never on a mere park/unpark, so expanded folders and scroll survive project switches).
+  const loadedWorkspaceKeyRef = useRef<string | null>(
+    initialWorkspaceId ? filesTreeCacheKey(projectCacheKey, initialWorkspaceId) : null,
+  );
   useEffect(() => {
-    if (!active || !workspaceId) return;
-    setTree(readCachedTree(filesTreeCacheKey(projectCacheKey, workspaceId)) ?? []);
+    if (!workspaceId) return;
+    const nextKey = filesTreeCacheKey(projectCacheKey, workspaceId);
+    if (loadedWorkspaceKeyRef.current === nextKey) return;
+    loadedWorkspaceKeyRef.current = nextKey;
+    const cached = readCachedTree(nextKey);
+    setTree(cached ?? []);
     setExpanded(new Set());
     setLoadingDirs(new Set());
     setDecorationsTruncated(false);
     setError(null);
-    setRootStatus("loading");
-    void refreshRoot();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, workspaceId, refreshRoot, projectCacheKey]);
+    setRootStatus(cached ? "ready" : "loading");
+  }, [projectCacheKey, workspaceId]);
+
+  // Gated read: runs on first show, on workspace change, or when returning
+  // after PARKED_FRESH_MS (revalidates quietly without collapsing folders).
+  useGatedReadEffect(() => {
+    if (!workspaceId) return;
+    void refreshRoot({ preserveLoadedChildren: true });
+  }, [workspaceId, refreshRoot, projectCacheKey], active, Boolean(workspaceId));
 
   // Fetch a directory's children starting from the first page. Expansion asks
   // for one page (a single IPC round trip renders immediately with a

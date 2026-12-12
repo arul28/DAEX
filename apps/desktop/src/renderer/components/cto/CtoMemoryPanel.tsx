@@ -15,6 +15,7 @@ import { CtoSkillsList } from "./CtoSkillsList";
 import { AutosaveTextArea, CTO_SETTINGS_GROUP, type AutosaveHostAnswer } from "./ctoSettingsUi";
 import { useCtoMemory } from "./useCtoMemory";
 import { useCtoHomeBridge } from "./ctoHomeBridge";
+import { useProjectPageShown } from "../../lib/projectPageShown";
 
 /**
  * Settings › Memory: what the CTO keeps between conversations, all of it
@@ -36,6 +37,7 @@ export function CtoMemoryPanel({
   /** The CTO chat: its finished turns are what change the notes. */
   sessionId: string | null;
 }) {
+  const pageShown = useProjectPageShown();
   const { memory, loading, error, refresh, updateNotes, updateOpenWork, recallArchived } = useCtoMemory(pin);
   // Story folds add facts after a turn without touching the notes: re-read the archive too.
   const [archiveTick, setArchiveTick] = useState(0);
@@ -44,24 +46,26 @@ export function CtoMemoryPanel({
     setArchiveTick((tick) => tick + 1);
   }, [refresh]);
 
-  // The CTO writes notes while you are elsewhere; read them fresh on return.
+  // The CTO writes notes while you are elsewhere; read them fresh on return
+  // (only while this project page is on screen).
   useEffect(() => {
+    if (!pageShown) return undefined;
     window.addEventListener("focus", refreshAll);
     return () => window.removeEventListener("focus", refreshAll);
-  }, [refreshAll]);
+  }, [pageShown, refreshAll]);
 
   // ...and while this page is open: re-read when a CTO turn ends on its home
   // machine. The editors adopt the new text, or say it changed under them.
   const home = useCtoHomeBridge(pin);
   useEffect(() => {
-    if (!home || !sessionId) return undefined;
+    if (!pageShown || !home || !sessionId) return undefined;
     return home.onEvent((envelope) => {
       if (envelope.sessionId !== sessionId || envelope.event.type !== "done") return;
       refreshAll();
     });
     // Keyed on the home's key: a rebuilt pin for the same machine re-subscribes nothing.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [home?.key, refreshAll, sessionId]);
+  }, [home?.key, pageShown, refreshAll, sessionId]);
 
   const saveProject = useCallback(
     async (text: string, baseHash?: string): Promise<AutosaveHostAnswer> => {

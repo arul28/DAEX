@@ -21,7 +21,7 @@ import { isRelayHostOfflineError, isRemoteMachineAwayError } from "../../shared/
 import { isProjectHostTransportDrop } from "../../shared/syncHostRecoveryUi";
 import { isPersonFixConnectionFailure, type RemoteRuntimeConnectionStatus } from "../../shared/types/remoteRuntime";
 import { connectionPhaseKind, type RemoteConnectionPhase } from "../../shared/remoteConnectionPhase";
-import { connectionLinkSlow, machineReadTimeoutForConnection } from "./machineReadTimeout";
+import { connectionLinkSlow, machineReadTimeoutForConnection, type RemoteReadTier } from "./machineReadTimeout";
 import { FAR_RTT_ON_MS } from "../../shared/slowLinkMode";
 import { machineIdOfSlot, THIS_MACHINE_ID } from "../../shared/machineIdentity";
 import { readLocalSyncStatus } from "../lib/localSyncStatusReader";
@@ -601,7 +601,10 @@ export function useProjectMachines(active = true, options: { ownOnly?: boolean }
  * The name form can match the wrong one of two machines of the same name; it
  * stays until those callers pass their pin.
  */
-function machineReadTimeoutMs(machine: { targetId?: string | null; name?: string | null }): number {
+function machineReadTimeoutMs(
+  machine: { targetId?: string | null; name?: string | null },
+  tier: RemoteReadTier = "light",
+): number {
   const connections = sharedSnapshot?.connections ?? [];
   const name = machine.name?.trim().toLowerCase() || null;
   const connection = machine.targetId
@@ -609,18 +612,20 @@ function machineReadTimeoutMs(machine: { targetId?: string | null; name?: string
     : name
       ? connections.find((entry) => entry.target.name?.trim().toLowerCase() === name)
       : undefined;
-  return machineReadTimeoutForConnection(connection);
+  return machineReadTimeoutForConnection(connection, tier);
 }
 
 /**
- * Reject after `ms` (by default the machine's read timeout, longer on a slow
- * link); the underlying call is left to settle on its own.
+ * Reject after `msOrTier` (by default the machine's `light` read timeout — 8 s
+ * normal / 15 s slow link; pass `"heavy"` for 25 s git/PR/history reads, or an
+ * explicit millisecond budget); the underlying call is left to settle on its own.
  */
 export function withMachineTimeout<T>(
   promise: Promise<T>,
   machineName: string,
-  ms: number = machineReadTimeoutMs({ name: machineName }),
+  msOrTier: number | RemoteReadTier = "light",
 ): Promise<T> {
+  const ms = typeof msOrTier === "number" ? msOrTier : machineReadTimeoutMs({ name: machineName }, msOrTier);
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`${machineName} did not answer in time`)), ms);
     promise.then(
@@ -643,8 +648,9 @@ export function withMachineTimeout<T>(
 export function onMachine<T>(
   promise: Promise<T>,
   machine: { pin: OpenProjectBinding | null; machineName: string; isActiveBinding: boolean } | null | undefined,
+  tier: RemoteReadTier = "light",
 ): Promise<T> {
   if (!machine?.pin || machine.isActiveBinding) return promise;
   const targetId = machine.pin.kind === "remote" ? machine.pin.targetId : null;
-  return withMachineTimeout(promise, machine.machineName, machineReadTimeoutMs({ targetId, name: machine.machineName }));
+  return withMachineTimeout(promise, machine.machineName, machineReadTimeoutMs({ targetId, name: machine.machineName }, tier));
 }

@@ -12,6 +12,7 @@ import { Banner } from "../ui/notice";
 import { describeCloudGithubSignIn } from "./cloudDashboard/CloudSignIns";
 import { mcpServerTargetLine } from "./mcp/mcpServerStatus";
 import { SettingsToggle } from "./primitives/SettingsControls";
+import { useProjectPageShown } from "../../lib/projectPageShown";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -42,6 +43,7 @@ function readAccountSetting(key: string): Promise<{ ok: true; value: unknown } |
 
 /** One account setting, read on open and on window focus (no poll). */
 function useAccountSetting(key: string): [AccountRead<unknown>, () => void, (value: unknown) => void] {
+  const pageShown = useProjectPageShown();
   const [read, setRead] = useState<AccountRead<unknown>>({ state: "loading" });
   const load = useCallback(() => {
     void readAccountSetting(key).then((answer) => {
@@ -49,10 +51,11 @@ function useAccountSetting(key: string): [AccountRead<unknown>, () => void, (val
     });
   }, [key]);
   useEffect(() => {
+    if (!pageShown) return undefined;
     load();
     window.addEventListener("focus", load);
     return () => window.removeEventListener("focus", load);
-  }, [load]);
+  }, [load, pageShown]);
   const replace = useCallback((value: unknown) => setRead({ state: "ready", value }), []);
   return [read, load, replace];
 }

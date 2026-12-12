@@ -203,15 +203,21 @@ const prsRoute = createPreloadableRoute<{ active?: boolean }>(() =>
 );
 const PRsPage = prsRoute.Component;
 const preloadPrsPage = prsRoute.preload;
-const HistoryPage = React.lazy(() =>
+const historyRoute = createPreloadableRoute<{ active?: boolean }>(() =>
   import("../history/HistoryPage").then((m) => ({ default: m.HistoryPage }))
 );
-const AutomationsPage = React.lazy(() =>
+const HistoryPage = historyRoute.Component;
+const preloadHistoryPage = historyRoute.preload;
+const automationsRoute = createPreloadableRoute<{ active?: boolean }>(() =>
   import("../automations/AutomationsPage").then((m) => ({ default: m.AutomationsPage }))
 );
-const SettingsPage = React.lazy(() =>
+const AutomationsPage = automationsRoute.Component;
+const preloadAutomationsPage = automationsRoute.preload;
+const settingsRoute = createPreloadableRoute<{ active?: boolean; standalone?: boolean; onClose?: () => void }>(() =>
   import("./SettingsPage").then((m) => ({ default: m.SettingsPage }))
 );
+const SettingsPage = settingsRoute.Component;
+const preloadSettingsPage = settingsRoute.preload;
 const LaneShareGuestPage = React.lazy(() =>
   import("../laneShare/guest/LaneShareGuestPage").then((m) => ({ default: m.LaneShareGuestPage }))
 );
@@ -239,6 +245,9 @@ registerRoutePreload("/lanes", preloadLanesPage);
 registerRoutePreload("/files", preloadFilesTab);
 registerRoutePreload("/prs", preloadPrsPage);
 registerRoutePreload("/cto", preloadCtoPage);
+registerRoutePreload("/automations", preloadAutomationsPage);
+registerRoutePreload("/history", preloadHistoryPage);
+registerRoutePreload("/settings", preloadSettingsPage);
 /** The tabs whose code loads after launch, when the person stops for a moment. */
 const OTHER_TAB_ROUTE_PATHS = ["/lanes", "/files", "/prs", "/cto"] as const;
 /** Once per window: the quiet-time load of `OTHER_TAB_ROUTE_PATHS`. */
@@ -539,20 +548,27 @@ function ProjectTransitionVeil({ label, onCancel }: { label: string; onCancel?: 
  * `active &&` gate was added for: a hidden surface calling the front tab's
  * machine. A kept page keys its reads on `pageReadGate.tsx` (a show inside
  * `PARKED_FRESH_MS` reads nothing) and its menus and dialogs on
- * `ProjectPageShownContext`. The pages not listed stay gated and repaint from
- * their caches:
- * - Files: the workbench disposes its Monaco models when it goes inactive, and
- *   an editor kept mounted over a disposed model is unproven. Its remount
- *   already paints from the tree and file caches in its first frame.
- * - Settings, Automations, CTO, History: sections and the CTO chat keep
- *   focus listeners and chat subscriptions that do not read `active`.
+ * `ProjectPageShownContext`.
  */
-const KEPT_PARKED_PAGE_PATHS: ReadonlySet<string> = new Set(["/prs", "/lanes"]);
+const KEPT_PARKED_PAGE_PATHS: ReadonlySet<string> = new Set([
+  "/prs",
+  "/lanes",
+  "/files",
+  "/settings",
+  "/automations",
+  "/history",
+]);
+
+function isAutomationsRoutePath(pathname: string): boolean {
+  return pathname === "/automations" || pathname.startsWith("/automations/");
+}
 
 function isKeptParkedPagePath(pagePath: string | null): boolean {
   if (pagePath == null) return false;
-  // Lanes routes carry the lane (`/lanes/<id>`); the page is the same one.
-  return KEPT_PARKED_PAGE_PATHS.has(pagePath) || isLanesRoutePath(pagePath);
+  // Lanes (`/lanes/<id>`) and Automations (`/automations/templates`) share one page.
+  return KEPT_PARKED_PAGE_PATHS.has(pagePath)
+    || isLanesRoutePath(pagePath)
+    || isAutomationsRoutePath(pagePath);
 }
 
 /** The front project and the three shown most recently keep their page. */
@@ -590,8 +606,11 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
   // project shows stays mounted when it is one of the kept pages.
   const keepParkedPage = !active && keepPage && isKeptParkedPagePath(pagePath);
   const pageMounted = active || keepParkedPage;
+  const overlayMounted = (active || keepPage) && overlayOpen;
   // CTO stays mounted (parked) once opened, like Work: leaving it for a chat
-  // and pressing CTO again shows its thread where it was, with no reload.
+  // or switching to another project and coming back shows its thread where it
+  // was, with no reload. Background pre-warming (`ctoWarm`) only runs while
+  // this project is in front.
   const isCtoRoute = isCtoPathname(pathname);
   const [ctoMounted, setCtoMounted] = React.useState(isCtoRoute);
   React.useEffect(() => {
@@ -601,6 +620,8 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
   // behind that page while it is idle: the switch then only shows it. It goes
   // when the project leaves the front, so switching projects never waits for it.
   const [ctoWarm, setCtoWarm] = React.useState(false);
+  const ctoRendered = (active && (ctoMounted || ctoWarm || isCtoRoute))
+    || (!active && keepPage && (ctoMounted || isCtoRoute));
   const onNewChatPage = useAppStore((s) => {
     const key = selectActiveProjectStateKey(s);
     return key != null && s.workViewByProject[key]?.activeItemId == null;
@@ -745,10 +766,12 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
                     <TerminalsPage
                       active={workShown}
                       scoutOpen={workShown && isCtoRoute}
-                      scout={active && (ctoMounted || ctoWarm || isCtoRoute) ? (
+                      scout={ctoRendered ? (
                         <PageErrorBoundary>
                           <React.Suspense fallback={isCtoRoute ? LazyFallback : null}>
-                            <CtoPage active={isCtoRoute} warm={ctoWarm && onNewChatPage} />
+                            <ProjectPageScope shown={workShown && isCtoRoute}>
+                              <CtoPage active={workShown && isCtoRoute} warm={active && ctoWarm && onNewChatPage} />
+                            </ProjectPageScope>
                           </React.Suspense>
                         </PageErrorBoundary>
                       ) : null}
@@ -761,7 +784,7 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
         } />
       </Routes>
     </ProjectSurfaceRouterScope>
-  ) : null), [active, ctoMounted, ctoWarm, heldWork, isCtoRoute, isWorkRoute, onNewChatPage, shouldRenderWork, showHeldPage, visibleWorkRoute, workShown]);
+  ) : null), [active, ctoRendered, ctoWarm, heldWork, isCtoRoute, isWorkRoute, onNewChatPage, shouldRenderWork, showHeldPage, visibleWorkRoute, workShown]);
 
   const lanesSurface = shouldRenderLanes ? (
     <Routes location={visibleLanesRoute}>
@@ -835,16 +858,18 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
                 </ProjectSidebarHold>
               </div>
             ) : null}
-            {active && overlayOpen ? (
+            {overlayMounted ? (
               <div className="ade-project-page h-full min-h-0 w-full">
-                <Routes location={route}>
-                  <Route path="/history" element={
-                    <PageErrorBoundary>
-                      <React.Suspense fallback={LazyFallback}><HistoryPage active={active} /></React.Suspense>
-                    </PageErrorBoundary>
-                  } />
-                  <Route path="*" element={<Navigate to="/work" replace />} />
-                </Routes>
+                <ProjectPageScope shown={active && overlayOpen}>
+                  <Routes location={route}>
+                    <Route path="/history" element={
+                      <PageErrorBoundary>
+                        <React.Suspense fallback={LazyFallback}><HistoryPage active={active && overlayOpen} /></React.Suspense>
+                      </PageErrorBoundary>
+                    } />
+                    <Route path="*" element={<Navigate to="/work" replace />} />
+                  </Routes>
+                </ProjectPageScope>
               </div>
             ) : null}
           </div>

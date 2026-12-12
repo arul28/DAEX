@@ -78,6 +78,9 @@ final class MachineConnection {
   /// kept after the link drops so the restart reads "Updating…". Replaced by
   /// every hello and `host_health` frame.
   private(set) var hostLiveUpdating: SyncHostLiveUpdating?
+  /// Going-away notice announced over `host_health.goingAway` (sleep, quit,
+  /// drain, or cloud rest). Replaced by every hello and `host_health` frame.
+  private(set) var hostLiveGoingAway: SyncHostLiveGoingAway?
 
   /// Called after any change the fleet publishes (phase, roster, name).
   var onChange: (() -> Void)?
@@ -323,17 +326,26 @@ final class MachineConnection {
           result.task.cancel(with: .goingAway, reason: nil)
           return
         }
-        guard attach(result) else {
-          // Old host: closes at once and does not retry until the app restarts
-          // the fleet (a machine update changes its hello).
-          runTask = nil
-          return
+        if let goingAway = parseSyncHostLiveGoingAway(result.helloPayload["hostHealth"]),
+           goingAway.reason == .sleep || goingAway.reason == .cloudRest {
+          // Host already announced sleep/cloud rest on handshake: drop the socket
+          // immediately and fall through to backoff retry instead of holding a dying link.
+          hostLiveGoingAway = goingAway
+          result.task.cancel(with: .goingAway, reason: nil)
+          setPhase(.offline(message: nil))
+        } else {
+          guard attach(result) else {
+            // Old host: closes at once and does not retry until the app restarts
+            // the fleet (a machine update changes its hello).
+            runTask = nil
+            return
+          }
+          consecutiveFailures = 0
+          await receiveLoop(for: result.task, generation: dialGeneration)
+          guard generation == dialGeneration, !Task.isCancelled else { return }
+          closeSocket(reason: "Connection closed.")
+          setPhase(.offline(message: nil))
         }
-        consecutiveFailures = 0
-        await receiveLoop(for: result.task, generation: dialGeneration)
-        guard generation == dialGeneration, !Task.isCancelled else { return }
-        closeSocket(reason: "Connection closed.")
-        setPhase(.offline(message: nil))
       } catch is CancellationError {
         guard generation == dialGeneration, !Task.isCancelled else { return }
       } catch let requirement as SyncRelayAuthorizationRequirement {
@@ -412,6 +424,7 @@ final class MachineConnection {
     hostAppVersion = nonEmptyTrimmed((payload["brain"] as? [String: Any])?["appVersion"] as? String)
     hostUpdateFacts = HostUpdateFacts.fromHello(payload["brain"] as? [String: Any], now: Date())
     hostLiveUpdating = parseSyncHostLiveUpdating(payload["hostHealth"])
+    hostLiveGoingAway = parseSyncHostLiveGoingAway(payload["hostHealth"])
     chunkAssembler = SyncEnvelopeChunkAssembler()
     socket = result.task
     liveRouteKind = syncConnectionRouteKind(result.address)
@@ -645,10 +658,28 @@ final class MachineConnection {
       // The account's sign-ins are account-wide: a change seen on any machine reads them again.
       syncService?.noteProviderLoginsChanged()
     case "host_health":
-      // The machine announces an install in the last frame before its app stops.
+      // The machine announces an install or an intentional sleep/stop in the
+      // last frame before it stops.
+      var changed = false
       let updating = parseSyncHostLiveUpdating(payload)
       if updating != hostLiveUpdating {
         hostLiveUpdating = updating
+        changed = true
+      }
+      if (payload as? [String: Any])?["goingAway"] != nil || hostLiveGoingAway != nil {
+        let goingAway = parseSyncHostLiveGoingAway(payload)
+        if goingAway != hostLiveGoingAway {
+          hostLiveGoingAway = goingAway
+          changed = true
+        }
+        if goingAway != nil {
+          // Host announced sleep, cloud rest, quit, or drain: drop the dying
+          // socket immediately so pending reads fail fast while the run loop's
+          // backoff + wake triggers handle clean recovery.
+          socket?.cancel(with: .goingAway, reason: nil)
+        }
+      }
+      if changed {
         onChange?()
       }
     default:

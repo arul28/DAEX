@@ -2006,6 +2006,20 @@ export type SyncHostUpdating = {
   platform?: string | null;
 };
 
+/** Why a host announced it is going away (before its link drops or goes silent). */
+export type SyncHostGoingAwayReason = "sleep" | "quit" | "drain" | "cloud_rest";
+
+/**
+ * The host knows it is about to sleep, quit, drain, or rest on DAEX Cloud.
+ * Pushed on `host_health` (and `hello_ok.hostHealth`) so desktops, web clients,
+ * and phones react in one RTT instead of waiting 22-30 s on a silent link.
+ */
+export type SyncHostGoingAway = {
+  reason: SyncHostGoingAwayReason;
+  /** How long ago the host began going away, by the host's clock. */
+  startedAgoMs: number;
+};
+
 export type SyncHostHealth = {
   /** The latest freeze of 5 s or more in the last 5 minutes. */
   lastStall?: SyncHostStall | null;
@@ -2013,6 +2027,8 @@ export type SyncHostHealth = {
   storageWait?: SyncHostStorageWait | null;
   /** An update install in progress; null or absent when none. */
   updating?: SyncHostUpdating | null;
+  /** The host is going away (sleep, quit, drain, cloud rest); null or absent when awake/running. */
+  goingAway?: SyncHostGoingAway | null;
 };
 
 type SyncHelloErrorHost = {

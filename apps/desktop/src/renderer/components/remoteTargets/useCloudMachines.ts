@@ -3,7 +3,7 @@ import { cloudMachineSettling, type CloudMachine, type CloudMachinesResult } fro
 import { cloudMacPhaseOf, cloudMacPhaseSettling } from "../../../shared/cloudMac";
 import { captureError } from "../../../shared/sentry/capture";
 import { extractError, ipcErrorMessage } from "../../lib/format";
-import { accountScopeGeneration, onAccountScopeChange } from "../../state/accountScopedStorage";
+import { accountReadStamp, isAccountReadCurrent, onAccountScopeChange } from "../../state/accountScopedStorage";
 import { cloudLaneIndexFresh, noteCloudLaneMachines } from "../../state/adeCloudLaneIndex";
 import { noteCloudAccountRead, setCloudAccountFed } from "../../state/cloudAccountStore";
 import { chatLaunchStore } from "../../state/chatLaunchStore";
@@ -91,7 +91,7 @@ function load(): void {
   const listMachines = window.ade?.cloud?.listMachines;
   if (!listMachines || listeners.size === 0) return;
   const current = ++generation;
-  const account = accountScopeGeneration();
+  const account = accountReadStamp();
   lastReadAt = Date.now();
   publish({ loading: true });
   void listMachines().then(
@@ -99,7 +99,7 @@ function load(): void {
       if (current !== generation) return;
       // A read the last account started (before a sign-out or another account)
       // lands nowhere; the account signed in now is read again.
-      if (account !== accountScopeGeneration()) {
+      if (!isAccountReadCurrent(account)) {
         load();
         return;
       }
@@ -216,11 +216,11 @@ export function refreshCloudMachines(): void {
   }
   const listMachines = window.ade?.cloud?.listMachines;
   if (!listMachines) return;
-  const account = accountScopeGeneration();
+  const account = accountReadStamp();
   lastReadAt = Date.now();
   const run = listMachines().then(
     (result) => {
-      if (account !== accountScopeGeneration()) {
+      if (!isAccountReadCurrent(account)) {
         if (unsubscribedRefreshPromise === run) {
           unsubscribedRefreshPromise = null;
           unsubscribedRefreshQueued = false;
@@ -242,7 +242,7 @@ export function refreshCloudMachines(): void {
     unsubscribedRefreshPromise = null;
     const runTrailing = unsubscribedRefreshQueued;
     unsubscribedRefreshQueued = false;
-    if (account === accountScopeGeneration()) {
+    if (isAccountReadCurrent(account)) {
       lastCompletedAt = Date.now();
     }
     if (runTrailing) refreshCloudMachines();

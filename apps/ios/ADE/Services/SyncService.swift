@@ -4646,6 +4646,9 @@ final class SyncService: ObservableObject {
   /// Cleared by the next hello or health frame without it and by a manual
   /// disconnect.
   @Published private(set) var hostLiveUpdatingByMachineKey: [String: SyncHostLiveUpdating] = [:]
+  /// The going-away notice each machine last announced over `host_health`
+  /// (`sleep`, `quit`, `drain`, or `cloud_rest`), by machine key.
+  @Published private(set) var hostLiveGoingAwayByMachineKey: [String: SyncHostLiveGoingAway] = [:]
   /// The machine the project's CTO lives on (account setting
   /// `cto.homeMachine`), as a fleet key. Nil = the primary machine.
   @Published var ctoHomeMachineKey: String?
@@ -25740,6 +25743,11 @@ final class SyncService: ObservableObject {
       // A brain that answers a hello is back: only an install it still
       // reports keeps the announcement.
       setHostLiveUpdating(parseSyncHostLiveUpdating(payload["hostHealth"]), machineKey: machineKey)
+      let helloGoingAway = parseSyncHostLiveGoingAway(payload["hostHealth"])
+      setHostLiveGoingAway(helloGoingAway, machineKey: machineKey)
+      if let helloGoingAway, helloGoingAway.reason == .sleep || helloGoingAway.reason == .cloudRest {
+        socket?.cancel(with: .goingAway, reason: nil)
+      }
     }
     // A user-initiated transition records the machine it LEFT before
     // `saveProfile` retargets everything below, so prefer it. Without that
@@ -26733,6 +26741,15 @@ final class SyncService: ObservableObject {
       // stops; a frame without `updating` drops it.
       if let machineKey = focusedMachineKey {
         setHostLiveUpdating(parseSyncHostLiveUpdating(payload), machineKey: machineKey)
+        if (payload as? [String: Any])?["goingAway"] != nil || hostLiveGoingAwayByMachineKey[machineKey] != nil {
+          let goingAway = parseSyncHostLiveGoingAway(payload)
+          setHostLiveGoingAway(goingAway, machineKey: machineKey)
+          if goingAway != nil {
+            // Host announced it is sleeping, resting, or stopping: drop the
+            // dying socket now instead of waiting for silence timeouts.
+            socket?.cancel(with: .goingAway, reason: nil)
+          }
+        }
       }
     default:
       break
@@ -26742,6 +26759,11 @@ final class SyncService: ObservableObject {
   private func setHostLiveUpdating(_ updating: SyncHostLiveUpdating?, machineKey: String) {
     guard hostLiveUpdatingByMachineKey[machineKey] != updating else { return }
     hostLiveUpdatingByMachineKey[machineKey] = updating
+  }
+
+  private func setHostLiveGoingAway(_ goingAway: SyncHostLiveGoingAway?, machineKey: String) {
+    guard hostLiveGoingAwayByMachineKey[machineKey] != goingAway else { return }
+    hostLiveGoingAwayByMachineKey[machineKey] = goingAway
   }
 
   /// This phone has no network path at all, so nothing it cannot reach is

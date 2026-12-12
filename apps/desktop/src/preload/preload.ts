@@ -4582,10 +4582,8 @@ function collectPtyDataSubscriptionIds(): string[] {
 }
 
 function syncPtyDataSubscriptions(settleBindingKey?: string | null): Promise<void> {
-  // Until the active path opts into filtering, main-process delivery is
-  // intentionally unrestricted. A pinned view must not narrow that legacy
-  // stream merely by mounting; its own filter still applies in preload.
-  if (!ptyDataSubscriptionsConfigured) return Promise.resolve();
+  // Main defaults to `ptyDataIds: []` (opt-in per visible terminal), so any
+  // active or pinned terminal registration must always push the current set.
   return ipcRenderer.invoke(IPC.ptyDataSubscriptions, {
     ptyIds: collectPtyDataSubscriptionIds(),
     ...(settleBindingKey ? { settleBindingKey } : {}),

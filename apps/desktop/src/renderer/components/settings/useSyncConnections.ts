@@ -8,6 +8,7 @@ import { showToast } from "../app/toast/toastStore";
 import { plainErrorText } from "../../lib/plainError";
 import { isDegradedSyncSnapshot, readLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
+import { useProjectPageShown } from "../../lib/projectPageShown";
 import { BRAND } from "../../../shared/brand";
 
 export type SyncConnections = ReturnType<typeof useSyncConnections>;
@@ -89,7 +90,9 @@ export function useSyncConnections() {
     setError(null);
   }, []);
 
+  const pageShown = useProjectPageShown();
   useEffect(() => {
+    if (!pageShown) return undefined;
     let cancelled = false;
     void (async () => {
       try {
@@ -118,24 +121,24 @@ export function useSyncConnections() {
       window.removeEventListener("focus", refreshOnFocus);
       dispose();
     };
-  }, [refresh]);
+  }, [pageShown, refresh]);
 
   const documentVisible = useDocumentVisible();
-  const hasVisibleHydratedRef = useRef(false);
+  const prevVisibleRef = useRef(documentVisible);
   useEffect(() => {
-    if (!documentVisible) {
-      hasVisibleHydratedRef.current = true;
-      return;
-    }
-    if (hasVisibleHydratedRef.current) {
+    const becameVisible = documentVisible && !prevVisibleRef.current;
+    prevVisibleRef.current = documentVisible;
+    if (!pageShown || !documentVisible) return undefined;
+    // Only refresh immediately when the window itself returns from hidden;
+    // the pageShown effect above already issues the forced read on page show.
+    if (becameVisible) {
       void refresh().catch(() => {});
     }
-    hasVisibleHydratedRef.current = true;
     const interval = window.setInterval(() => {
       void refresh().catch(() => {});
     }, 5_000);
     return () => window.clearInterval(interval);
-  }, [documentVisible, refresh]);
+  }, [documentVisible, pageShown, refresh]);
 
   // When remote-bound, routed listDevices() describes that remote machine.
   // Derive this computer's connected devices from the local snapshot's live peers;

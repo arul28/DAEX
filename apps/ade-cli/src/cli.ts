@@ -17,6 +17,7 @@ import type { CrossMachineHandoffTransport } from "../../desktop/src/main/servic
 import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage/usageTrackingService";
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
 import { REQUEST_CANCEL_METHOD } from "../../desktop/src/shared/runningRequests";
+import { setHostGoingAwayState } from "./services/runtime/hostGoingAwayState";
 import { DELETED_LANE_KEEP_DAYS } from "../../desktop/src/shared/laneCleanup";
 import { normalizeLaneCreator } from "../../desktop/src/shared/laneCreator";
 import { sideChatBehindLabel } from "../../desktop/src/shared/sideChat";
@@ -34938,8 +34939,14 @@ async function runServe(
         // The relay link closes for the idle sleep's freeze, and opens again when it lifts (`syncTunnelClientService.ts`).
         // The machine-wide link, whichever runtime made it (keyed by its config path, as at shutdown).
         relayLink: {
-          pause: (reason) => (brainSyncTunnelClient ?? syncTunnelModule?.peekSharedSyncTunnelClientService(machineCloudRelayFilePath))?.pauseForSleep(reason),
-          resume: (reason) => (brainSyncTunnelClient ?? syncTunnelModule?.peekSharedSyncTunnelClientService(machineCloudRelayFilePath))?.resumeAfterSleep(reason),
+          pause: (reason) => {
+            if (reason === "idle_sleep") setHostGoingAwayState("cloud_rest");
+            (brainSyncTunnelClient ?? syncTunnelModule?.peekSharedSyncTunnelClientService(machineCloudRelayFilePath))?.pauseForSleep(reason);
+          },
+          resume: (reason) => {
+            setHostGoingAwayState(null);
+            (brainSyncTunnelClient ?? syncTunnelModule?.peekSharedSyncTunnelClientService(machineCloudRelayFilePath))?.resumeAfterSleep(reason);
+          },
         },
         // Right after a wake, the links from before the sleep close and memory comes back slowly:
         // no idle memory release and no stop of an idle agent for two minutes (`brainIdleMemory.ts`).
@@ -35605,6 +35612,7 @@ async function runServe(
     // "published" answer gets returned for a publish that never ran.
     const publisher = accountMachinePublisher;
     if (input.kind === "resume") {
+      setHostGoingAwayState(null);
       // A wake has all the time in the world, so it rides the publisher's own
       // subscription (which republishes "awake" at once) rather than blocking
       // the caller on a write.
@@ -35614,6 +35622,10 @@ async function runServe(
       // delivered by the desktop's next attempt.
       return publisher ? { accepted: true } : { accepted: false, reason: "unsupported" };
     }
+    // Tell every connected desktop, web client, and phone over their live link
+    // BEFORE waiting on the account directory HTTP write so they learn in one
+    // RTT instead of sitting on a half-open socket for 22-30 s.
+    setHostGoingAwayState("sleep");
     monitor.noteAnnouncedSuspend();
     if (!publisher) return { accepted: false, reason: "unsupported" };
     // The announcement above already asks the publisher for the pre-suspend
@@ -38041,6 +38053,9 @@ async function runServe(
   let serveShutdownStarted = false;
   const disposeServeResources = async () => {
     serveShutdownStarted = true;
+    // Notify connected desktops/phones/web synchronously over live `host_health`
+    // before tearing down the tunnel and sync hosts so they learn immediately.
+    setHostGoingAwayState("quit");
     // A stopped brain must not describe itself in later reports from this process.
     for (const unregister of unregisterBrainDiagnostics) unregister();
     keepAwakeService?.dispose();

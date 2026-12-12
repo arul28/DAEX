@@ -4,6 +4,7 @@ import { cloudFreezeRefusal } from "../power/cloudDeleteFreeze";
 import { REMOTE_PROJECT_ICON_UPLOAD_MAX_BYTES } from "../../../../desktop/src/shared/projectIcons";
 import { readRecentHostStall } from "../runtime/hostStallRecord";
 import { onHostUpdatingChange, readHostUpdatingState } from "../runtime/hostUpdatingState";
+import { onHostGoingAwayChange, readHostGoingAwayState } from "../runtime/hostGoingAwayState";
 import {
   onProjectRootStorageWaitChange,
   readProjectRootStorageWait,
@@ -1935,6 +1936,7 @@ export function buildSyncHostHelloOkPayload(args: {
   const recentHostStall = readRecentHostStall();
   const storageWait = readProjectRootStorageWait();
   const updating = readHostUpdatingState();
+  const goingAway = readHostGoingAwayState();
   const actionsDigest = syncCommandRoutingDigest(actions);
   const actionsUnchanged = typeof args.knownCommandRoutingDigest === "string"
     && args.knownCommandRoutingDigest === actionsDigest;
@@ -1981,12 +1983,13 @@ export function buildSyncHostHelloOkPayload(args: {
     ...(args.projectHost ? { projectHost: args.projectHost } : {}),
     // Only while there is something to say: a device that reconnects after
     // this machine froze learns why instead of blaming its network.
-    ...(recentHostStall || storageWait || updating
+    ...(recentHostStall || storageWait || updating || goingAway
       ? {
         hostHealth: {
           ...(recentHostStall ? { lastStall: recentHostStall } : {}),
           ...(storageWait ? { storageWait } : {}),
           ...(updating ? { updating } : {}),
+          ...(goingAway ? { goingAway } : {}),
         },
       }
       : {}),
@@ -6106,6 +6109,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const payload: SyncHostHealth = {
       storageWait: readProjectRootStorageWait(),
       updating: readHostUpdatingState(),
+      goingAway: readHostGoingAwayState(),
     };
     for (const peer of peers) {
       if (!peer.authenticated || peer.ws.readyState !== WebSocket.OPEN) continue;
@@ -6114,6 +6118,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   };
   const stopStorageWaitListener = onProjectRootStorageWaitChange(broadcastHostHealth);
   const stopHostUpdatingListener = onHostUpdatingChange(broadcastHostHealth);
+  const stopHostGoingAwayListener = onHostGoingAwayChange(broadcastHostHealth);
 
   /**
    * `periodic` is the 5 s timer. It paces relay peers: a frame through the
@@ -10315,6 +10320,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       terminalStreams.releaseAll();
       stopStorageWaitListener();
       stopHostUpdatingListener();
+      stopHostGoingAwayListener();
       // Never dispose a shared listener's registry: it outlives this host and
       // still serves the next project's uploads.
       if (ownsAttachmentUploadRegistry) attachmentUploads.dispose();
