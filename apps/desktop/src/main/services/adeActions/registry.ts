@@ -6606,6 +6606,10 @@ function buildIosSimulatorDomainService(
           laneId,
         }),
       ),
+      resolveLaneRoot: async (laneId) => {
+        const lane = await resolveLane(runtime, laneId).catch(() => null);
+        return lane?.worktreePath?.trim() || null;
+      },
       listAccountMachines: async () => {
         if (!runtime.accountAuthService || runtime.accountAuthService.getStatus().signedIn !== true) return [];
         try {

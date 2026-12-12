@@ -1,7 +1,5 @@
-import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { promisify } from "node:util";
 import type {
   AppleAppStack,
   ApplePlanAppCapabilities,
@@ -14,11 +12,8 @@ import {
   readJsonOrNull,
 } from "../expo/expoProjectDetect";
 import { isPathInside } from "../shared/pathCompare";
-import { getPathEnvValue, setPathEnvValue } from "../ai/cliExecutableResolver";
 
-const execFileAsync = promisify(execFile);
-
-const DYNAMIC_CONFIG_TIMEOUT_MS = 4_000;
+const MAX_DYNAMIC_CONFIG_BYTES = 256 * 1024;
 const MAX_SCAN_FILES = 120;
 const MAX_SCAN_DEPTH = 4;
 
@@ -105,62 +100,81 @@ async function hasNodeModules(appRoot: string): Promise<boolean> {
   return false;
 }
 
-/**
- * Safely introspects a dynamic `app.config.(ts|js|mjs|cjs)` via `@expo/config`
- * ONLY when `node_modules` is present. Never throws; returns null on failure
- * so callers record `dynamicConfigState: "unknown"` instead of guessing.
- */
-async function defaultIntrospectDynamicExpoConfig(appRoot: string): Promise<{
+type StaticDynamicConfigResult = {
+  isPurelyStatic: boolean;
   bundleIdentifier?: string | null;
   plugins?: string[];
   entitlements?: Record<string, unknown> | null;
   supportsTablet?: boolean | null;
-} | null> {
-  const script = [
-    "try {",
-    "  const { getConfig } = require('@expo/config');",
-    "  const { exp } = getConfig(process.cwd(), { skipSDKVersionRequirement: true, isPublicConfig: false });",
-    "  const plugins = Array.isArray(exp?.plugins) ? exp.plugins.map((p) => Array.isArray(p) ? String(p[0] ?? '') : typeof p === 'string' ? p : '').filter(Boolean) : [];",
-    "  process.stdout.write(JSON.stringify({",
-    "    bundleIdentifier: typeof exp?.ios?.bundleIdentifier === 'string' ? exp.ios.bundleIdentifier : null,",
-    "    plugins,",
-    "    entitlements: exp?.ios?.entitlements && typeof exp.ios.entitlements === 'object' ? exp.ios.entitlements : null,",
-    "    supportsTablet: typeof exp?.ios?.supportsTablet === 'boolean' ? exp.ios.supportsTablet : null,",
-    "  }));",
-    "} catch {",
-    "  process.exit(1);",
-    "}",
-  ].join("\n");
+};
+
+/**
+ * Purely static text inspection of `app.config.(ts|js|mjs|cjs)`.
+ * Read-only planning NEVER executes project code (`getConfig()`, `require()`, or
+ * child `node` processes) so an untrusted checkout cannot read local files or
+ * make network requests before the user approves anything.
+ */
+async function staticInspectDynamicExpoConfig(
+  appRoot: string,
+  dynamicConfigFile: string,
+): Promise<StaticDynamicConfigResult | null> {
+  const filePath = path.join(appRoot, dynamicConfigFile);
   try {
-    // Strip secrets/tokens from inherited env when evaluating project-owned Expo config.
-    const minimalEnv: NodeJS.ProcessEnv = {
-      CI: "1",
-      NODE_ENV: "development",
-      ...(process.env.HOME ? { HOME: process.env.HOME } : {}),
-      ...(process.env.USERPROFILE ? { USERPROFILE: process.env.USERPROFILE } : {}),
-      ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
-      ...(process.env.TEMP ? { TEMP: process.env.TEMP } : {}),
-      ...(process.env.TMP ? { TMP: process.env.TMP } : {}),
-    };
-    const pathVal = getPathEnvValue(process.env);
-    if (pathVal) setPathEnvValue(minimalEnv, pathVal);
-    const { stdout } = await execFileAsync(process.execPath, ["-e", script], {
-      cwd: appRoot,
-      env: minimalEnv,
-      timeout: DYNAMIC_CONFIG_TIMEOUT_MS,
-      maxBuffer: 512 * 1024,
-      windowsHide: true,
-    });
-    const parsed = JSON.parse(stdout) as {
-      bundleIdentifier?: string | null;
-      plugins?: string[];
-      entitlements?: Record<string, unknown> | null;
-      supportsTablet?: boolean | null;
-    };
-    return parsed && typeof parsed === "object" ? parsed : null;
+    const stat = await fs.promises.stat(filePath);
+    if (!stat.isFile() || stat.size > MAX_DYNAMIC_CONFIG_BYTES) return null;
   } catch {
     return null;
   }
+  const source = await readTextOrNull(filePath);
+  if (source === null) return null;
+
+  // Strip comments so commented-out lines do not trigger false positives.
+  const uncommented = source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "");
+
+  // Any runtime code (imports other than `import type`, require, process.env,
+  // dynamic function export, or function calls) cannot be resolved statically.
+  const hasRuntimeImport = /^\s*import\s+(?!type\b)/m.test(uncommented);
+  const hasDynamicCode = hasRuntimeImport
+    || /\brequire\s*\(/.test(uncommented)
+    || /\bprocess\s*\./.test(uncommented)
+    || /\bexport\s+default\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\b|[A-Za-z_$][\w$]*\s*=>)/.test(uncommented)
+    || /\bmodule\.exports\s*=\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\b|[A-Za-z_$][\w$]*\s*=>)/.test(uncommented);
+
+  const bundleMatch = /\bbundleIdentifier\s*:\s*(["'`])([A-Za-z0-9.-]+)\1/.exec(uncommented);
+  const tabletMatch = /\bsupportsTablet\s*:\s*(true|false)\b/.exec(uncommented);
+
+  const plugins: string[] = [];
+  const pluginsBlock = /\bplugins\s*:\s*\[([\s\S]*?)\]/.exec(uncommented);
+  if (pluginsBlock?.[1]) {
+    const strMatches = pluginsBlock[1].matchAll(/(["'])([@A-Za-z0-9._/-]+)\1/g);
+    for (const m of strMatches) {
+      if (m[2]) plugins.push(m[2]);
+    }
+  }
+
+  const entitlements: Record<string, unknown> = {};
+  if (/["']aps-environment["']/.test(uncommented)) {
+    entitlements["aps-environment"] = true;
+  }
+  if (/["']com\.apple\.security\.application-groups["']/.test(uncommented)) {
+    entitlements["com.apple.security.application-groups"] = true;
+  }
+  if (/["']com\.apple\.developer\.icloud-container-identifiers["']/.test(uncommented)) {
+    entitlements["com.apple.developer.icloud-container-identifiers"] = true;
+  }
+  if (/["']com\.apple\.developer\.icloud-services["']/.test(uncommented)) {
+    entitlements["com.apple.developer.icloud-services"] = true;
+  }
+
+  return {
+    isPurelyStatic: !hasDynamicCode,
+    bundleIdentifier: bundleMatch?.[2] ?? null,
+    plugins,
+    entitlements: Object.keys(entitlements).length > 0 ? entitlements : null,
+    supportsTablet: tabletMatch ? tabletMatch[1] === "true" : null,
+  };
 }
 
 async function listSubEntries(dir: string): Promise<fs.Dirent[]> {
@@ -234,7 +248,7 @@ async function hasXcodeContainer(dir: string): Promise<boolean> {
 
 async function classifySingleAppDir(
   dir: string,
-  introspector: DynamicExpoConfigIntrospector,
+  introspector: DynamicExpoConfigIntrospector | null,
   options: { allowDynamicIntrospect?: boolean } = {},
 ): Promise<{
   stack: AppleAppStack;
@@ -289,37 +303,57 @@ async function classifySingleAppDir(
 
     if (dynamicConfigFile) {
       const modulesPresent = await hasNodeModules(dir);
-      if (modulesPresent && options.allowDynamicIntrospect !== false) {
+      const applyConfigFields = (cfg: {
+        bundleIdentifier?: string | null;
+        plugins?: string[];
+        entitlements?: Record<string, unknown> | null;
+        supportsTablet?: boolean | null;
+      }) => {
+        if (cfg.bundleIdentifier) bundleIdentifier = cfg.bundleIdentifier;
+        if (cfg.supportsTablet) targets.add("ipados");
+        const plugins = cfg.plugins ?? [];
+        if (plugins.some((p) => /expo-notifications|onesignal|firebase\/messaging/i.test(p))) {
+          capabilities.push = true;
+          evidence.add("expo-config:push-plugin");
+        }
+        if (plugins.some((p) => /apple-targets|widget/i.test(p))) {
+          capabilities.widgets = true;
+          evidence.add("expo-config:widget-plugin");
+        }
+        const ent = cfg.entitlements ?? {};
+        if ("aps-environment" in ent) {
+          capabilities.push = true;
+          evidence.add("expo-config:aps-environment");
+        }
+        if ("com.apple.security.application-groups" in ent) {
+          capabilities.appGroups = true;
+          evidence.add("expo-config:app-groups");
+        }
+        if ("com.apple.developer.icloud-container-identifiers" in ent || "com.apple.developer.icloud-services" in ent) {
+          capabilities.icloud = true;
+          evidence.add("expo-config:icloud");
+        }
+      };
+
+      if (modulesPresent && options.allowDynamicIntrospect !== false && introspector) {
         const introspected = await introspector(dir);
         if (introspected) {
           dynamicConfigState = "introspected";
-          if (introspected.bundleIdentifier) bundleIdentifier = introspected.bundleIdentifier;
-          if (introspected.supportsTablet) targets.add("ipados");
-          const plugins = introspected.plugins ?? [];
-          if (plugins.some((p) => /expo-notifications|onesignal|firebase\/messaging/i.test(p))) {
-            capabilities.push = true;
-            evidence.add("expo-config:push-plugin");
-          }
-          if (plugins.some((p) => /apple-targets|widget/i.test(p))) {
-            capabilities.widgets = true;
-            evidence.add("expo-config:widget-plugin");
-          }
-          const ent = introspected.entitlements ?? {};
-          if ("aps-environment" in ent) {
-            capabilities.push = true;
-            evidence.add("expo-config:aps-environment");
-          }
-          if ("com.apple.security.application-groups" in ent) {
-            capabilities.appGroups = true;
-            evidence.add("expo-config:app-groups");
-          }
-          if ("com.apple.developer.icloud-container-identifiers" in ent || "com.apple.developer.icloud-services" in ent) {
-            capabilities.icloud = true;
-            evidence.add("expo-config:icloud");
-          }
+          applyConfigFields(introspected);
         } else {
           dynamicConfigState = "unknown";
           reasons.push(`${dynamicConfigFile} could not be evaluated; dynamic config capabilities remain unknown.`);
+        }
+      } else if (modulesPresent && options.allowDynamicIntrospect !== false) {
+        // Read-only planning NEVER executes untrusted project JS/TS; inspect static literals only.
+        const staticRead = await staticInspectDynamicExpoConfig(dir, dynamicConfigFile);
+        if (staticRead?.isPurelyStatic) {
+          dynamicConfigState = "introspected";
+          applyConfigFields(staticRead);
+        } else {
+          if (staticRead) applyConfigFields(staticRead);
+          dynamicConfigState = "unknown";
+          reasons.push(`${dynamicConfigFile} runs code dynamically; read-only planning will not execute project config.`);
         }
       } else {
         dynamicConfigState = "unknown";
@@ -636,7 +670,7 @@ export async function detectAppleAppFact(input: {
     };
   }
 
-  const introspector = input.introspectDynamicConfig ?? defaultIntrospectDynamicExpoConfig;
+  const introspector = input.introspectDynamicConfig ?? null;
   const rootResult = await classifySingleAppDir(targetDir, introspector, { allowDynamicIntrospect: true });
 
   // If the target itself is a concrete mobile app, or the caller pinned an explicit subpath, return it directly.

@@ -10,6 +10,7 @@ import {
 } from "../../../shared/applePlan";
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import type { CloudPhoneStatusView } from "../../../shared/cloudPhone";
+import { CLOUD_PHONE_RECENT_SHOWN } from "../../../../../account-directory/src/cloud/contract";
 import type { AppStoreConnectStatus } from "../../../shared/appStoreConnect";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../../../shared/types/deviceSources";
 import {
@@ -72,6 +73,7 @@ export type ApplePlanRuntimeHost = {
     xcodeVersion?: string | null;
   }>>;
   hasHumanCloudPhoneHold?: (input: { chatSessionId: string | null; laneId: string | null }) => boolean;
+  resolveLaneRoot?: (laneId: string) => Promise<string | null>;
   probePhysicalIphones?: PhysicalIphoneProbe;
 };
 
@@ -91,33 +93,58 @@ function asObject(value: unknown): Record<string, unknown> {
 }
 
 /**
- * Computes today's UTC Cloud iPhone usage in minutes from recent phone records.
- * Returns `null` when the status does not carry per-phone timestamps so daily
- * spend caps fail closed rather than silently reading 0 or billing-period totals.
+ * Computes today's UTC Cloud iPhone usage in minutes from `CloudPhoneStatusView.recent`.
+ *
+ * `recent` carries at most `CLOUD_PHONE_RECENT_SHOWN` (10) phones for the current period,
+ * newest first. When `recent` has fewer than 10 entries, or its oldest entry ended before
+ * the start of today UTC, the list is complete for today UTC and the sum is exact.
+ * When `recent` is absent (older server) with non-zero period usage, or when all 10 entries
+ * are from today UTC (potentially truncated), returns `null` so daily spend caps fail closed.
  */
-function measureCloudIphoneMinutesTodayUtc(
+export function measureCloudIphoneMinutesTodayUtc(
   phoneStatus: CloudPhoneStatusView | null,
   nowMs: number,
 ): number | null {
-  const rawPhones = (phoneStatus as { phones?: unknown } | null)?.phones;
-  if (!Array.isArray(rawPhones)) return null;
+  if (!phoneStatus) return null;
+  const recent = phoneStatus.recent;
+  if (!Array.isArray(recent)) {
+    // Older server without `recent`: only safe to return 0 when period usage is literally 0.
+    return phoneStatus.minutes?.used === 0 ? 0 : null;
+  }
   const startOfUtcDayMs = Date.UTC(
     new Date(nowMs).getUTCFullYear(),
     new Date(nowMs).getUTCMonth(),
     new Date(nowMs).getUTCDate(),
   );
+
+  // If `recent` hit its cap (10 entries, newest first) and even the oldest entry overlaps today UTC,
+  // earlier sessions from today may have been truncated — fail closed!
+  if (recent.length >= CLOUD_PHONE_RECENT_SHOWN) {
+    const oldest = recent[recent.length - 1];
+    if (!oldest) return null;
+    const oldestStartedMs = typeof oldest.startedAt === "number" ? oldest.startedAt : Number.NaN;
+    const oldestEndedMs = typeof oldest.endedAt === "number" ? oldest.endedAt : null;
+    if (
+      !Number.isFinite(oldestStartedMs)
+      || oldestStartedMs >= startOfUtcDayMs
+      || oldestEndedMs === null
+      || oldestEndedMs >= startOfUtcDayMs
+    ) {
+      return null;
+    }
+  }
+
   let totalSeconds = 0;
-  for (const item of rawPhones) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as { startedAt?: unknown; billedSeconds?: unknown; minutes?: unknown };
-    const startedMs = typeof rec.startedAt === "number"
-      ? rec.startedAt
-      : typeof rec.startedAt === "string"
-        ? Date.parse(rec.startedAt)
-        : Number.NaN;
-    if (!Number.isFinite(startedMs) || startedMs < startOfUtcDayMs) continue;
-    if (typeof rec.billedSeconds === "number" && Number.isFinite(rec.billedSeconds) && rec.billedSeconds > 0) {
-      totalSeconds += rec.billedSeconds;
+  for (const rec of recent) {
+    if (!rec || typeof rec !== "object") continue;
+    const startedMs = typeof rec.startedAt === "number" ? rec.startedAt : Number.NaN;
+    if (!Number.isFinite(startedMs)) continue;
+    const endedMs = typeof rec.endedAt === "number" && Number.isFinite(rec.endedAt) ? rec.endedAt : null;
+    const overlapsToday = startedMs >= startOfUtcDayMs || endedMs === null || endedMs >= startOfUtcDayMs;
+    if (!overlapsToday) continue;
+
+    if (typeof rec.seconds === "number" && Number.isFinite(rec.seconds) && rec.seconds > 0) {
+      totalSeconds += rec.seconds;
     } else if (typeof rec.minutes === "number" && Number.isFinite(rec.minutes) && rec.minutes > 0) {
       totalSeconds += rec.minutes * 60;
     }
@@ -315,6 +342,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
   const resolver: ApplePlanResolver = createApplePlanResolver({
     projectId: host.projectId,
     projectRoot: host.projectRoot,
+    resolveLaneRoot: host.resolveLaneRoot,
     prefs,
     probeHost,
     probeFleet,

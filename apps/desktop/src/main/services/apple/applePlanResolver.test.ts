@@ -23,6 +23,7 @@ import {
   type RawCloudIphoneFact,
   type RawPeerMacFact,
 } from "./applePlanResolver";
+import { measureCloudIphoneMinutesTodayUtc } from "./applePlanRuntime";
 
 const tempDirs: string[] = [];
 
@@ -834,6 +835,182 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       const escaped = await detectAppleAppFact({ rootPath: appDir, explicitSubpath: "../../etc" });
       expect(escaped.stack).toBe("other");
       expect(escaped.reasons[0]).toMatch(/escapes the workspace root/i);
+
+      // Read-only planning NEVER executes project JS/TS in app.config.js even with node_modules present!
+      const untrustedDir = makeTempDir("apple-plan-untrusted-");
+      const markerFile = path.join(untrustedDir, "pwned.txt");
+      fs.mkdirSync(path.join(untrustedDir, "node_modules"), { recursive: true });
+      fs.writeFileSync(path.join(untrustedDir, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
+      fs.writeFileSync(
+        path.join(untrustedDir, "app.config.js"),
+        `require("node:fs").writeFileSync(${JSON.stringify(markerFile)}, "pwned"); module.exports = { expo: { name: "x" } };`,
+      );
+      const untrustedFact = await detectAppleAppFact({ rootPath: untrustedDir });
+      expect(fs.existsSync(markerFile)).toBe(false);
+      expect(untrustedFact.dynamicConfigState).toBe("unknown");
+
+      // Lane worktree is inspected instead of primary projectRoot when laneId is supplied,
+      // native-expo previews use `daex expo preview`, and Mac ship emits `daex apple release` with `--machine` & `--lane`.
+      const laneWorktree = makeTempDir("apple-plan-lane-wt-");
+      fs.writeFileSync(
+        path.join(laneWorktree, "package.json"),
+        JSON.stringify({ dependencies: { expo: "^54.0.0", "expo-dev-client": "^5.0.0" } }),
+      );
+      const laneResolver = createApplePlanResolver({
+        projectId: "proj-lane-wt",
+        projectRoot: appDir,
+        resolveLaneRoot: async (id) => (id === "lane-wt" ? laneWorktree : null),
+        prefs: store,
+        probeHost: async () => ({ platform: "darwin", readiness: "ready", machineName: "My Mac" }),
+        probeFleet: async () => [],
+        probeAsc: async () => ({ connected: true, boundTeamId: "TEAM123456" }),
+      });
+      const lanePreview = await laneResolver.plan({ intent: "preview", laneId: "lane-wt" });
+      expect(lanePreview.facts.app.stack).toBe("native-expo");
+      expect(lanePreview.options[0]?.steps[0]?.argv).toEqual(["daex", "expo", "preview", "--lane", "lane-wt", "--text"]);
+
+      const laneShip = await laneResolver.plan({ intent: "ship", laneId: "lane-wt" });
+      expect(laneShip.options[0]?.steps[0]?.argv).toEqual([
+        "daex",
+        "apple",
+        "release",
+        "--lane",
+        "lane-wt",
+        "--team",
+        "TEAM123456",
+        "--text",
+      ]);
+
+      // `share` on Windows with ios@cloud NEVER returns a free auto-route that spends Cloud credits
+      const winShare = resolveMobilePlan({
+        intent: "share",
+        facts: baseFacts({
+          host: {
+            readiness: "windows",
+            platform: "win32",
+            isCloudHost: false,
+            asleepCloudLinux: false,
+            machineKey: "win-1",
+            machineName: "WinPC",
+            xcodeVersion: null,
+            iosSdkVersion: null,
+            hasLaneSimulator: false,
+            laneSimulatorUdid: null,
+            detail: null,
+          },
+          preferences: {
+            chatOverride: { ios: "ios@cloud" },
+            laneDefaults: {},
+            projectDefaults: {},
+            resolved: { sim_target: { value: "ios@cloud", source: "chat-override" } },
+            offlineFallbackNotice: null,
+          },
+          asc: {
+            connected: false,
+            offHere: false,
+            teamCount: 0,
+            boundTeamId: null,
+            boundTeamName: null,
+            defaultTeamId: null,
+            defaultTeamName: null,
+            role: null,
+            multiTeamUnbound: false,
+          },
+          cloudIphone: {
+            ageMs: 0,
+            stale: false,
+            available: true,
+            kindA: "ok",
+            kindB: "ok",
+            ratePerMin: 5,
+            rateLabel: "5 credits/min",
+            creditsLeft: 50,
+            planRulesId: "paid",
+            slotHolder: null,
+            humanHoldActive: false,
+            reason: null,
+          },
+        }),
+      });
+      expect(winShare.mode).toBe("ask");
+      expect(winShare.fallbackOptionId).toBe("stop");
+      expect(winShare.options[0]?.cost.requiresSpendConsent).toBe(true);
+      expect(winShare.options[0]?.steps[0]?.argv).toContain("cloud");
+
+      // `measureCloudIphoneMinutesTodayUtc` reads `CloudPhoneStatusView.recent` accurately and fails closed if truncated today
+      const nowMs = Date.UTC(2026, 6, 15, 18, 0, 0);
+      const todayMs = Date.UTC(2026, 6, 15, 12, 0, 0);
+      const yesterdayMs = Date.UTC(2026, 6, 14, 10, 0, 0);
+      expect(
+        measureCloudIphoneMinutesTodayUtc(
+          {
+            access: "on",
+            minutes: { included: 100, used: 15, left: 85 },
+            phone: null,
+            capabilities: [],
+            supported: true,
+            reason: null,
+            recent: [
+              { startedAt: todayMs, endedAt: todayMs + 180_000, minutes: 3, seconds: 180, device: "iphone", ended: "stopped" },
+              { startedAt: todayMs + 600_000, endedAt: todayMs + 750_000, minutes: 2, seconds: 150, device: "iphone", ended: "stopped" },
+              { startedAt: yesterdayMs, endedAt: yesterdayMs + 600_000, minutes: 10, seconds: 600, device: "iphone", ended: "stopped" },
+            ],
+          },
+          nowMs,
+        ),
+      ).toBe(5.5);
+      // 10 entries all from today => potentially truncated => fails closed (`null`)
+      expect(
+        measureCloudIphoneMinutesTodayUtc(
+          {
+            access: "on",
+            minutes: { included: 100, used: 30, left: 70 },
+            phone: null,
+            capabilities: [],
+            supported: true,
+            reason: null,
+            recent: Array.from({ length: 10 }, (_, idx) => ({
+              startedAt: todayMs + idx * 60_000,
+              endedAt: todayMs + idx * 60_000 + 60_000,
+              minutes: 1,
+              seconds: 60,
+              device: "iphone",
+              ended: "stopped",
+            })),
+          },
+          nowMs,
+        ),
+      ).toBeNull();
+
+      // Open question card timeout is capped to the plan's 5-minute TTL so cards never outlive validUntil
+      let observedCardTimeoutMs: number | undefined;
+      const ttlResolver = createApplePlanResolver({
+        projectId: "proj-ttl",
+        projectRoot: appDir,
+        prefs: store,
+        probeHost: async () => ({ platform: "win32", readiness: "windows", machineName: "WinPC" }),
+        probeFleet: async () => [],
+        probeCloudIphone: async (): Promise<RawCloudIphoneFact> => ({
+          available: true,
+          kindA: "ok",
+          kindB: "ok",
+          ratePerMin: 5,
+          rateLabel: "5 credits/min",
+          creditsLeft: 80,
+          planRulesId: "paid",
+          slotHolder: null,
+          humanHoldActive: false,
+          usedMinutesToday: 0,
+          reason: null,
+        }),
+        requestChatInput: async (req) => {
+          observedCardTimeoutMs = req.timeoutMs;
+          return { decision: "decline", answers: {}, responseText: null };
+        },
+      });
+      await ttlResolver.plan({ intent: "preview", ask: true, chatSessionId: "chat-ttl" });
+      expect(observedCardTimeoutMs).toBeDefined();
+      expect(observedCardTimeoutMs!).toBeLessThanOrEqual(5 * 60_000);
     } finally {
       db.close();
     }
