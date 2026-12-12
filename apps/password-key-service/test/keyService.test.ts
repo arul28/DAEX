@@ -51,4 +51,36 @@ describe("password key service", () => {
     const tampered = btoa(String.fromCharCode(...bytes));
     expect((await call("/v1/unwrap", { accountId: "user_a", wrappedDek: tampered })).status).toBe(422);
   });
+
+  it("supports zero-downtime master key rotation via PASSWORD_KEK_MASTER_PREVIOUS and /v1/rewrap, and rejects oversized bodies", async () => {
+    const nextMaster = btoa(String.fromCharCode(...new Uint8Array(32).map((_, i) => (i * 11 + 5) & 0xff)));
+    const created = await call("/v1/create", { accountId: "user_rot" });
+    const { dek, wrappedDek } = (await created.json()) as { dek: string; wrappedDek: string };
+
+    const rotatedEnv: KeyServiceEnv = {
+      PASSWORD_KEK_MASTER: nextMaster,
+      PASSWORD_KEK_MASTER_PREVIOUS: master,
+      KEY_SERVICE_AUTH_SECRET: "relay-shared-secret",
+    };
+    const unwrapped = await call("/v1/unwrap", { accountId: "user_rot", wrappedDek }, { env: rotatedEnv });
+    expect(unwrapped.status).toBe(200);
+    expect(((await unwrapped.json()) as { dek: string }).dek).toBe(dek);
+
+    const rewrapped = await call("/v1/rewrap", { accountId: "user_rot", wrappedDek }, { env: rotatedEnv });
+    expect(rewrapped.status).toBe(200);
+    const { wrappedDek: nextWrapped, rotated } = (await rewrapped.json()) as { wrappedDek: string; rotated: boolean };
+    expect(rotated).toBe(true);
+
+    // Once rewrapped, the new primary master alone opens it without PASSWORD_KEK_MASTER_PREVIOUS.
+    const primaryOnlyEnv: KeyServiceEnv = {
+      PASSWORD_KEK_MASTER: nextMaster,
+      KEY_SERVICE_AUTH_SECRET: "relay-shared-secret",
+    };
+    const openedNew = await call("/v1/unwrap", { accountId: "user_rot", wrappedDek: nextWrapped }, { env: primaryOnlyEnv });
+    expect(openedNew.status).toBe(200);
+    expect(((await openedNew.json()) as { dek: string }).dek).toBe(dek);
+
+    const oversized = await call("/v1/create", { accountId: "user_rot", pad: "x".repeat(5_000) });
+    expect(oversized.status).toBe(413);
+  });
 });

@@ -201,7 +201,7 @@ async function routeRequest(request: Request, env: LaneShareEnv, route: Route | 
       : fail("unauthorized", "Sign in to DAEX to share lanes.", 401);
   }
   const userId = caller.userId;
-  const signedOut = await refuseSignedOutMachine(request, userId, env);
+  const signedOut = await refuseSignedOutMachine(request, userId, env, { tokenIssuedAtMs: caller.tokenIssuedAtMs });
   if (signedOut) return signedOut;
   const now = Date.now();
   switch (route.kind) {

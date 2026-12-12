@@ -56,8 +56,9 @@ function createEnv(): { env: PasswordsEnv; raw: InstanceType<typeof DatabaseSync
   const db = {
     prepare,
     async batch(statements: Array<{ run(): Promise<unknown> }>) {
-      for (const statement of statements) await statement.run();
-      return [];
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      return results;
     },
   } as unknown as D1Database;
   // The real key service, reached the way the service binding reaches it.
@@ -142,5 +143,22 @@ describe("passwords relay routes", () => {
     expect(late.body.results.map((r: { status: string }) => r.status)).toEqual(["stale_key", "ok"]);
     const after = await call(env, "user_a", "GET", "passwords/items");
     expect(after.body.items.map((r: { id: string }) => r.id).sort()).toEqual(["item_00000001", "item_00000003"]);
+  });
+
+  it("serializes concurrent resets to strictly increasing epochs and matches the winning DEK", async () => {
+    const { env } = createEnv();
+    await call(env, "user_a", "POST", "passwords/key", releaseBody);
+    const [resetA, resetB] = await Promise.all([
+      call(env, "user_a", "POST", "passwords/reset", { deviceId: "dev-a", machineKind: "desktop", confirm: "reset" }),
+      call(env, "user_a", "POST", "passwords/reset", { deviceId: "dev-b", machineKind: "phone", confirm: "reset" }),
+    ]);
+    expect(resetA.status).toBe(200);
+    expect(resetB.status).toBe(200);
+    const finalKey = await call(env, "user_a", "POST", "passwords/key", releaseBody);
+    expect(finalKey.body.epoch).toBe(3);
+    // Neither caller can hold a wrong DEK labeled with the winning epoch.
+    if (resetA.body.epoch === finalKey.body.epoch) expect(resetA.body.dek).toBe(finalKey.body.dek);
+    if (resetB.body.epoch === finalKey.body.epoch) expect(resetB.body.dek).toBe(finalKey.body.dek);
+    expect(resetA.body.epoch === resetB.body.epoch ? resetA.body.dek === resetB.body.dek : true).toBe(true);
   });
 });

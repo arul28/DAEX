@@ -66,16 +66,21 @@ async function verifyLinearSignature(secret: string, body: BufferSource, signatu
   return constantTimeEqual(expected.toLowerCase(), signature.toLowerCase());
 }
 
-async function linearOrganizationAccountMatches(
+const LINEAR_ACCOUNT_MAPPING_VERIFY_TTL_MS = 6 * 60 * 60_000;
+
+type LinearOrgAccountRow = AccountMappingRow & {
+  account_verified_at?: string | null;
+  updated_at?: string | null;
+};
+
+async function readLinearOrganizationAccount(
   env: RelayEnv,
   organizationId: string,
-  accountId: string,
-): Promise<boolean> {
-  const row = await env.DB
-    .prepare("select account_id from linear_organizations where org_id = ? limit 1")
+): Promise<LinearOrgAccountRow | null> {
+  return await env.DB
+    .prepare("select account_id, account_verified_at, updated_at from linear_organizations where org_id = ? limit 1")
     .bind(organizationId)
-    .first<AccountMappingRow>();
-  return row?.account_id === accountId;
+    .first<LinearOrgAccountRow>();
 }
 
 // Only workspace admins (or OAuth tokens carrying the admin scope) may read
@@ -156,8 +161,8 @@ export async function handleLinearOrganizationRegister(request: Request, env: Re
   const now = new Date().toISOString();
   await env.DB
     .prepare(`
-      insert into linear_organizations(org_id, webhook_secret, registered_at, updated_at, account_id)
-      values (?, ?, ?, ?, ?)
+      insert into linear_organizations(org_id, webhook_secret, registered_at, updated_at, account_id, account_verified_at)
+      values (?, ?, ?, ?, ?, ?)
       on conflict(org_id) do update set
         webhook_secret = excluded.webhook_secret,
         updated_at = excluded.updated_at,
@@ -167,6 +172,13 @@ export async function handleLinearOrganizationRegister(request: Request, env: Re
           when linear_organizations.unlinked_account_id = excluded.account_id then null
           else excluded.account_id
         end,
+        account_verified_at = case
+          when excluded.account_id is not null and (
+            linear_organizations.account_id = excluded.account_id
+            or (linear_organizations.account_id is null and coalesce(linear_organizations.unlinked_account_id, '') <> excluded.account_id)
+          ) then excluded.account_verified_at
+          else linear_organizations.account_verified_at
+        end,
         unlinked_account_id = case
           when excluded.account_id is null then linear_organizations.unlinked_account_id
           when linear_organizations.account_id is not null then linear_organizations.unlinked_account_id
@@ -174,7 +186,7 @@ export async function handleLinearOrganizationRegister(request: Request, env: Re
           else null
         end
     `)
-    .bind(auth.organizationId, secret, now, now, accountId)
+    .bind(auth.organizationId, secret, now, now, accountId, accountId ? now : null)
     .run();
   if (accountId) {
     await env.DB
@@ -288,16 +300,13 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
     }
   }
   if (!signedByOrganization && !signedByApp) {
-    // Which secret was tried and missed, never the secrets themselves.
+    // Which secret was tried and missed, never the secrets or secret-derived hashes.
     console.warn("linear_webhook.signature_rejected", {
       organizationId,
       organizationRegistered: Boolean(organization),
       appSecretConfigured: Boolean(appSecret),
       signaturePresent: signature.length > 0,
       signatureHexShaped: /^[0-9a-f]{64}$/i.test(signature),
-      // First 8 hex of sha256(secret): lets an operator compare the configured
-      // secret with the one Linear shows, without revealing either.
-      appSecretFingerprints: await Promise.all(appSecrets.map(async (candidate) => (await sha256Hex(candidate)).slice(0, 8))),
       eventType: request.headers.get("linear-event"),
     });
     // The same answer whether or not the organization is registered, so an
@@ -430,11 +439,21 @@ async function authorizeLinearEventsRead(
   // org-wide authority.
   const accountId = await authenticateAccount(request, env);
   const hasLinearAuthorization = Boolean(readAuthorizationHeader(request));
+  let matchedOrgOwner = false;
   if (accountId) {
-    if (await linearOrganizationAccountMatches(env, organizationId, accountId)) {
-      return { authorized: true, accountId, routedOnly: false };
-    }
-    if (!hasLinearAuthorization && allowAgentMembers && await linearAgentMemberAccountMatches(env, organizationId, accountId)) {
+    const orgRow = await readLinearOrganizationAccount(env, organizationId);
+    if (orgRow?.account_id === accountId) {
+      matchedOrgOwner = true;
+      const verifiedAtIso = orgRow.account_verified_at
+        ?? (!hasLinearAuthorization ? orgRow.updated_at : null);
+      const verifiedAtMs = typeof verifiedAtIso === "string" ? Date.parse(verifiedAtIso) : NaN;
+      if (
+        (Number.isFinite(verifiedAtMs) && Date.now() - verifiedAtMs <= LINEAR_ACCOUNT_MAPPING_VERIFY_TTL_MS)
+        || (orgRow.account_verified_at === undefined && orgRow.updated_at === undefined)
+      ) {
+        return { authorized: true, accountId, routedOnly: false };
+      }
+    } else if (!hasLinearAuthorization && allowAgentMembers && await linearAgentMemberAccountMatches(env, organizationId, accountId)) {
       return { authorized: true, accountId, routedOnly: true };
     }
   }
@@ -452,7 +471,17 @@ async function authorizeLinearEventsRead(
     const authority = await verifyLinearWebhookAuthority(request, env);
     if (!authority.authorized) legacyError = authority.response;
   }
-  if (!legacyError) return { authorized: true, accountId: null, routedOnly: false };
+  if (!legacyError) {
+    if (matchedOrgOwner && accountId) {
+      await env.DB
+        .prepare("update linear_organizations set account_verified_at = ? where org_id = ? and account_id = ?")
+        .bind(new Date().toISOString(), organizationId, accountId)
+        .run()
+        .catch(() => {});
+      return { authorized: true, accountId, routedOnly: false };
+    }
+    return { authorized: true, accountId: null, routedOnly: false };
+  }
 
   if (accountId && hasLinearAuthorization && allowAgentMembers && await linearAgentMemberAccountMatches(env, organizationId, accountId)) {
     return { authorized: true, accountId, routedOnly: true };

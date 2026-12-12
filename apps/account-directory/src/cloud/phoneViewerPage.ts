@@ -39,7 +39,17 @@ canvas{touch-action:none;cursor:pointer;background:transparent}
 (function(){
   var params = new URLSearchParams(location.hash.slice(1));
   history.replaceState(null, "", location.pathname);
-  var whep = params.get("whep"), wsUrl = params.get("ws");
+  function allowedUrl(raw, protocol){
+    if (!raw) return null;
+    try {
+      var parsed = new URL(raw);
+      return parsed.protocol === protocol ? parsed.toString() : null;
+    } catch (e) {
+      return null;
+    }
+  }
+  var whep = allowedUrl(params.get("whep"), "https:");
+  var wsUrl = allowedUrl(params.get("ws"), "wss:");
   var W = Number(params.get("w")) || 440, H = Number(params.get("h")) || 956;
   var ice = []; try { ice = JSON.parse(params.get("ice") || "[]"); } catch (e) {}
   // The video shows itself; the canvas over it is clear and only takes touches (and is what hosts measure).

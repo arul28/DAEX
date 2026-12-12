@@ -31,11 +31,12 @@ export type RelayEnv = CloudEnv & {
   relayCaller?: RelayCaller;
 };
 
-/** The caller of one request: its computer's key, and whether the relay asked it to renew its token. */
-export type RelayCaller = { machineKey: string | null; tokenStale: boolean };
+/** The caller of one request: its computer's key, client IP, and whether the relay asked it to renew its token. */
+export type RelayCaller = { machineKey: string | null; clientIp?: string | null; tokenStale: boolean };
 
 export function relayCallerOf(request: Request): RelayCaller {
-  return { machineKey: requestMachineKey(request), tokenStale: false };
+  const clientIp = request.headers.get("cf-connecting-ip")?.trim() || null;
+  return { machineKey: requestMachineKey(request), clientIp, tokenStale: false };
 }
 
 /** The vault items a cloud computer's git can use (`ACCOUNT_GIT_CREDENTIAL_ITEMS` in cloudGitCredential.ts). */
@@ -90,6 +91,8 @@ export function callerRelayFetch(env: RelayEnv, authorization: string): ((path: 
   const relay = relayFetch(env);
   if (!relay) return null;
   const machineKey = env.relayCaller?.machineKey;
+  const clientIp = env.relayCaller?.clientIp;
+  const directoryAuth = env.DIRECTORY_AUTH_SECRET?.trim() || null;
   return async (path, init) => {
     const response = await relay.fetch(`${relay.base}${path}`, {
       ...init,
@@ -98,6 +101,8 @@ export function callerRelayFetch(env: RelayEnv, authorization: string): ((path: 
         authorization,
         ...(init?.body === undefined ? {} : { "content-type": "application/json" }),
         ...(machineKey ? { [MACHINE_KEY_HEADER]: machineKey } : {}),
+        ...(directoryAuth ? { "x-ade-directory-auth": directoryAuth } : {}),
+        ...(directoryAuth && clientIp ? { "x-ade-forwarded-ip": clientIp } : {}),
       },
       redirect: "manual",
       signal: AbortSignal.timeout(RELAY_TIMEOUT_MS),

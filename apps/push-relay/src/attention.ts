@@ -118,6 +118,9 @@ const DEFAULT_DESKTOP_ESCALATION_DELAY_SECONDS = 120;
  */
 const DESKTOP_ESCALATION_DELAY_SECONDS_BEFORE_V3 = 30;
 const DESKTOP_PRESENCE_WINDOW_MS = 45_000;
+/** Desktop posts presence every 30s; once older than 35s, treat `userActive` as stalled (e.g. lid close/crash) and fall back to `desktopFirstDelayMs`. */
+const DESKTOP_USER_ACTIVE_FRESH_MS = 35_000;
+const ACCOUNT_TOMBSTONE_RETENTION_MS = 90 * 24 * 60 * 60_000;
 const TOMBSTONE_RETENTION_MS = 24 * 60 * 60 * 1_000;
 const MAX_OWNERSHIP_EPOCH_FUTURE_MS = 5 * 60 * 1_000;
 /** 32 random bytes, base64url without padding: the only shape the relay mints. */
@@ -1241,16 +1244,24 @@ function stringListIncludes(value: unknown, target: string | null): boolean {
  * `userActive` and keep the timed hold.
  */
 function parseRecentDesktopAttention(
-  rows: ReadonlyArray<{ payload_json: string }>,
-): { visibleItemIds: Set<string>; attended: boolean; userActive: boolean } {
+  rows: ReadonlyArray<{ payload_json: string; observed_at?: string }>,
+  nowMs: number,
+): { visibleItemIds: Set<string>; attended: boolean; userActive: boolean; userActiveFresh: boolean } {
   const visibleItemIds = new Set<string>();
   let attended = false;
   let userActive = false;
+  let userActiveFresh = false;
   for (const row of rows) {
     const presence = readPreferences(row.payload_json);
     if (presence.platform === "iOS") continue;
     if (presence.userActive === false) continue;
-    if (presence.userActive === true) userActive = true;
+    if (presence.userActive === true) {
+      userActive = true;
+      const observedMs = typeof row.observed_at === "string" ? Date.parse(row.observed_at) : NaN;
+      if (!Number.isFinite(observedMs) || nowMs - observedMs <= DESKTOP_USER_ACTIVE_FRESH_MS) {
+        userActiveFresh = true;
+      }
+    }
     if (presence.appForeground === true) attended = true;
     if (presence.ambientSurfaceVisible !== true) continue;
     if (!Array.isArray(presence.visibleItemIds)) continue;
@@ -1258,7 +1269,7 @@ function parseRecentDesktopAttention(
       if (typeof itemId === "string" && itemId.trim()) visibleItemIds.add(itemId);
     }
   }
-  return { visibleItemIds, attended, userActive };
+  return { visibleItemIds, attended, userActive, userActiveFresh };
 }
 
 async function claimAttentionNotificationDelivery(
@@ -1385,7 +1396,7 @@ async function deliverAttentionNotifications(
       .prepare("select payload_json, updated_at from attention_preferences where user_id = ? limit 1")
       .bind(userId),
     env.DB.prepare(`
-      select payload_json
+      select payload_json, observed_at
       from attention_presence
       where user_id = ? and observed_at >= ?
     `).bind(userId, presenceCutoff),
@@ -1397,7 +1408,10 @@ async function deliverAttentionNotifications(
   const preferences = readPreferences(preferencesRow?.payload_json);
   const accountPreferences = isRecord(preferences.account) ? preferences.account : {};
   const devicePreferences = isRecord(preferences.devices) ? preferences.devices : {};
-  const desktop = parseRecentDesktopAttention((presenceBatch?.results ?? []) as Array<{ payload_json: string }>);
+  const desktop = parseRecentDesktopAttention(
+    (presenceBatch?.results ?? []) as Array<{ payload_json: string; observed_at?: string }>,
+    nowMs,
+  );
   const desktopFirstEnabled = preferenceBoolean(
     {},
     accountPreferences,
@@ -1414,18 +1428,17 @@ async function deliverAttentionNotifications(
   const candidates: Array<{ item: ParsedAttentionItem; eligibleDevices: EligibleDevice[] }> = [];
   for (const { item, alertAt } of eligibleItems) {
     // Preview updates must not turn an old ambient event into a new alert.
-    // Give the computer the first chance: while someone is using one of the
-    // user's computers, the phone waits until they stop (idle, locked,
-    // asleep). Otherwise, while ADE is in front of the user (a foreground
-    // window), or a visible Activity surface already shows this exact item,
-    // the phone waits out the desktop-first delay. The machine heartbeat
-    // republishes every 30s; an item still unseen then escalates to the phone.
+    // Give the computer the first chance: while a live heartbeat shows someone
+    // is actively using a computer, ambient alerts stay quiet on the phone.
+    // Urgent `agent_needs_you` alerts and stalled heartbeats (e.g. abrupt lid
+    // close or crash) respect `desktopFirstDelayMs` so phone escalation is never
+    // blacked out indefinitely.
     if (
       desktopFirstEnabled
       && (
-        desktop.userActive
+        (desktop.userActiveFresh && item.eventKind !== "agent_needs_you")
         || (
-          (desktop.attended || desktop.visibleItemIds.has(item.id))
+          (desktop.userActive || desktop.attended || desktop.visibleItemIds.has(item.id))
           && nowMs - alertAt < desktopFirstDelayMs
         )
       )
@@ -5381,9 +5394,13 @@ async function handleAuthorizedAttentionAccountRequest(
   const parts = url.pathname.split("/").filter(Boolean);
   if (parts[0] !== "attention" || parts[1] !== "account") return null;
   const route = parts.slice(2);
-  // A computer the account removed is signed out of the routes that hold the
-  // account's secrets and settings (`refuseSignedOutMachine`).
-  if (route[0] === "settings" || route[0] === "vault" || route[0] === "passwords") {
+  // Enforce machine-removal and stale-token revocation across ALL account
+  // routes (settings, vault, passwords, activity snapshot/ack/notify/presence,
+  // preferences, devices, and non-directory machine deletes). Only directory-
+  // provenance-authenticated `/machines/*` calls (which manage revocations and
+  // pairing restores themselves) are exempt.
+  const directoryMachineAction = route[0] === "machines" && "ok" in assertDirectoryProvenance(request, env);
+  if (!directoryMachineAction) {
     const signedOut = await refuseSignedOutMachine(request, env, userId, tokenIssuedAtMs);
     if (signedOut) return signedOut;
   }
@@ -5683,6 +5700,7 @@ export async function pruneAttentionState(env: AttentionRelayEnv): Promise<void>
   const alertLogCutoff = new Date(
     now.getTime() - ATTENTION_ALERT_LOG_RETENTION_MS,
   ).toISOString();
+  const accountTombstoneCutoff = new Date(now.getTime() - ACCOUNT_TOMBSTONE_RETENTION_MS).toISOString();
   await Promise.all([
     env.DB.batch([
       env.DB.prepare(`
@@ -5700,6 +5718,19 @@ export async function pruneAttentionState(env: AttentionRelayEnv): Promise<void>
     env.DB.prepare("delete from attention_presence where observed_at <= ?")
       .bind(presenceCutoff)
       .run(),
+    // Prune aged sync tombstones (> 90 days) so delete-churn cannot grow shared D1 unboundedly.
+    env.DB.prepare("delete from account_settings where deleted = 1 and updated_at <= ?")
+      .bind(accountTombstoneCutoff)
+      .run()
+      .catch(() => {}),
+    env.DB.prepare("delete from account_vault_items where deleted = 1 and updated_at <= ?")
+      .bind(accountTombstoneCutoff)
+      .run()
+      .catch(() => {}),
+    env.DB.prepare("delete from password_items where deleted = 1 and updated_at <= ?")
+      .bind(accountTombstoneCutoff)
+      .run()
+      .catch(() => {}),
   ]);
 }
 

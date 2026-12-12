@@ -84,7 +84,7 @@ async function proveSent(
   const userId = account.user_id;
   const who = sponsoredRequester(request);
   const free = await freeModelAdGate(env, userId, input.chatId, who, now);
-  const freeModel = free != null && !("reason" in free);
+  const freeModel = free != null && !("reason" in free) && free.verifiedChat;
   if (!freeModel) {
     const off = await adsOffHere(env, request, account, now);
     if (off) return refused(off);

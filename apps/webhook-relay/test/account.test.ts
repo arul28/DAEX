@@ -93,13 +93,13 @@ class FakeAccountD1 {
       const repositoryKey = String(values[0]);
       const row = this.repositories.find((entry) => entry.repository_key === repositoryKey);
       if (!row || (sql.includes("installed = 1") && row.installed !== 1)) return null;
-      return (sql.includes("select account_id from") ? { account_id: row.account_id } : row) as T;
+      return (sql.includes("select account_id") ? { account_id: row.account_id } : row) as T;
     }
     if (sql.includes("select webhook_secret") && sql.includes("from linear_organizations")) {
       const row = this.linearOrganizations.find((entry) => entry.org_id === values[0]);
       return row ? ({ webhook_secret: row.webhook_secret, account_id: row.account_id } as T) : null;
     }
-    if (sql.includes("select account_id from linear_organizations")) {
+    if (sql.includes("select account_id") && sql.includes("from linear_organizations")) {
       const row = this.linearOrganizations.find((entry) => entry.org_id === values[0]);
       return row ? ({ account_id: row.account_id } as T) : null;
     }
@@ -191,7 +191,8 @@ class FakeAccountD1 {
       return;
     }
     if (sql.includes("update github_app_repositories set account_id = ?")) {
-      const [accountId, repositoryKey] = values;
+      const accountId = values[0];
+      const repositoryKey = sql.includes("account_verified_at = ?") ? values[2] : values[1];
       const row = this.repositories.find((entry) => entry.repository_key === repositoryKey);
       if (row && row.account_id == null && row.unlinked_account_id !== String(accountId)) {
         row.account_id = String(accountId);

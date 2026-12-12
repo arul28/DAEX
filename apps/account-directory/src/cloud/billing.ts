@@ -1,6 +1,6 @@
 import { readBoundedBody, sha256Hex } from "../sinkUtils";
 import { scrubString } from "../sentryScrub";
-import { unsettledPhoneMilli } from "./credits";
+import { unsettledPhoneMilli, unsettledPhoneMilliByUser } from "./credits";
 import { trustedHttpsOrigin } from "../trustedOrigin";
 import { captureCloudAction, captureCloudFreePlan, type CloudActionOrigin, type CloudWaitUntil } from "./analytics";
 import { CLOUD_WEB_BILLING_RETURN_PARAM, type CloudBillingReturnOutcome, type CloudCheckoutResult, type CloudFreeUnlockResult, type CloudPlanCleanupPick } from "./contract";
@@ -800,14 +800,17 @@ export async function setExtraHours(env: CloudEnv, userId: string, enabled: bool
   // Before the switch goes on: an extra hour with nothing on the subscription to bill it would be free.
   if (enabled) await ensureExtraHoursItem(env, account, now);
   // Turning them off stops new use; what was already used is still reported.
+  // Re-enabling must never zero `extra_owed_milli`, otherwise newly redeemed
+  // referral credits could retroactively erase previously incurred extra hours.
   const owed = !enabled && extraActive(account)
     ? extraOwedMilli(account, liveUsedMilli(account, await listComputers(env, userId), now) + await unsettledPhoneMilli(env, account, now))
     : 0;
-  const recordOwed = () => env.DB.prepare("update cloud_accounts set extra_owed_milli = ?, updated_at = ? where user_id = ?").bind(owed, now, userId).run();
   // Before the switch moves: read after a failure, the switch being off would forget what's owed.
-  if (owed > 0) await recordOwed();
+  if (owed > 0) {
+    await env.DB.prepare("update cloud_accounts set extra_owed_milli = max(extra_owed_milli, ?), updated_at = ? where user_id = ? and period_start = ?")
+      .bind(owed, now, userId, account.period_start).run();
+  }
   await applyCloudPlanChange(env, userId, { extraEnabled: enabled }, now);
-  if (enabled) await recordOwed();
 }
 
 /**
@@ -1250,26 +1253,47 @@ export async function applyCheckout(env: CloudEnv, userId: string, subscription:
     return;
   }
   if (subscription.status !== "active" && subscription.status !== "trialing") return;
-  const account = await loadAccount(env, userId, now);
-
-  if (account.plan === "paid" && account.stripe_subscription_id && account.stripe_subscription_id !== subscription.id) {
+  let account = await loadAccount(env, userId, now);
+  const cancelDuplicate = async (): Promise<void> => {
     // Two Checkouts finished: keep the first plan and don't leave the person paying twice.
     await stripeRequest(env, "DELETE", `/subscriptions/${encodeURIComponent(subscription.id)}`);
     reportCloudFailure("cloud.duplicate_subscription_cancelled", { userId, subscriptionId });
     await sendCloudEmail(env, { owner: true, subject: "DAEX Cloud double purchase to refund", text: `Subscription ${subscription.id} duplicated an existing plan and was cancelled. Refund its first invoice.` });
+  };
+
+  if (account.plan === "paid" && account.stripe_subscription_id && account.stripe_subscription_id !== subscription.id) {
+    await cancelDuplicate();
     return;
   }
   if (account.stripe_subscription_id !== subscription.id || account.plan !== "paid") {
-    await applyAndAnnounce(env, account, {
-      plan: "paid",
-      ...(subscription.paidPlan ? { paidPlan: subscription.paidPlan } : {}),
-      ...periodChange(subscription),
-      stripeCustomerId: subscription.customer ?? sessionCustomer,
-      stripeSubscriptionId: subscription.id,
-      stripeStatus: subscription.status,
-      cancelAtPeriodEnd: subscription.cancelAtPeriodEnd,
-    }, now, waitUntil, { origin });
-    await cancelSubscriptionsBeside(env, account, subscription.id, now);
+    const previousSubId = account.stripe_subscription_id;
+    // Atomically claim the subscription slot before starting the plan so two
+    // concurrent Checkouts cannot both pass and leave two live paid subscriptions.
+    const claim = await env.DB.prepare(`
+      update cloud_accounts
+      set stripe_subscription_id = ?, updated_at = ?
+      where user_id = ? and plan = ? and stripe_subscription_id is ?
+    `).bind(subscription.id, now, userId, account.plan, previousSubId).run();
+    if ((claim.meta?.changes ?? 0) === 0) {
+      const current = await loadAccount(env, userId, now);
+      if (current.stripe_subscription_id && current.stripe_subscription_id !== subscription.id) {
+        await cancelDuplicate();
+        return;
+      }
+      account = current;
+    }
+    if (account.stripe_subscription_id !== subscription.id || account.plan !== "paid") {
+      await applyAndAnnounce(env, { ...account, stripe_subscription_id: subscription.id }, {
+        plan: "paid",
+        ...(subscription.paidPlan ? { paidPlan: subscription.paidPlan } : {}),
+        ...periodChange(subscription),
+        stripeCustomerId: subscription.customer ?? sessionCustomer,
+        stripeSubscriptionId: subscription.id,
+        stripeStatus: subscription.status,
+        cancelAtPeriodEnd: subscription.cancelAtPeriodEnd,
+      }, now, waitUntil, { origin });
+      await cancelSubscriptionsBeside(env, { ...account, stripe_subscription_id: previousSubId }, subscription.id, now);
+    }
   }
   await ensureThreshold(env, subscription);
 }
@@ -1522,15 +1546,21 @@ export async function reportExtraHours(env: CloudEnv, now = Date.now()): Promise
   const accounts = (rows.results ?? []).filter((account) => account.stripe_customer_id && account.stripe_subscription_id);
   if (accounts.length === 0) return;
 
-  const awake = await env.DB.prepare("select * from cloud_computers where deleted_at is null and awake_since is not null and user_id in (select value from json_each(?))")
-    .bind(JSON.stringify(accounts.map((account) => account.user_id))).all<ComputerRow>();
+  const [awake, phoneMilliByUser] = await Promise.all([
+    env.DB.prepare("select * from cloud_computers where deleted_at is null and awake_since is not null and user_id in (select value from json_each(?))")
+      .bind(JSON.stringify(accounts.map((account) => account.user_id))).all<ComputerRow>(),
+    unsettledPhoneMilliByUser(env, accounts, now),
+  ]);
   const awakeByUser = groupByUser(awake.results ?? []);
 
   for (const account of accounts) {
-    const live = liveUsedMilli(account, awakeByUser.get(account.user_id) ?? [], now);
+    const live = liveUsedMilli(account, awakeByUser.get(account.user_id) ?? [], now) + (phoneMilliByUser.get(account.user_id) ?? 0);
     // With the switch off, only what was used before it went off is billed.
+    // With the switch on, never drop below already-owed extra hours (`extra_owed_milli`).
     // Earned hours come before extra hours: only what they don't cover is billed.
-    const billable = account.extra_enabled === 1 ? extraUsedMilli(account, live) : account.extra_owed_milli;
+    const billable = account.extra_enabled === 1
+      ? Math.max(extraUsedMilli(account, live), account.extra_owed_milli)
+      : account.extra_owed_milli;
     const owedHours = Math.floor((billable - account.extra_reported_milli) / MILLI_PER_HOUR);
     let reported = account.extra_reported_milli;
     for (let sent = 0; sent < Math.min(owedHours, MAX_REPORTS_PER_ACCOUNT_TICK); sent += 1) {
@@ -1548,17 +1578,19 @@ export async function reportExtraHours(env: CloudEnv, now = Date.now()): Promise
           break;
         }
       }
-      // Compare first: a renewal may have reset this count while the report was out.
+      // Compare both `extra_reported_milli` and `period_start`: a renewal resets
+      // `extra_reported_milli` to 0, so without `period_start` a first-hour report
+      // (`reported === 0`) could overwrite the new billing period's counter.
       const next = reported + MILLI_PER_HOUR;
-      const saved = await env.DB.prepare("update cloud_accounts set extra_reported_milli = ?, updated_at = ? where user_id = ? and extra_reported_milli = ?")
-        .bind(next, now, account.user_id, reported).run();
+      const saved = await env.DB.prepare("update cloud_accounts set extra_reported_milli = ?, updated_at = ? where user_id = ? and period_start = ? and extra_reported_milli = ?")
+        .bind(next, now, account.user_id, account.period_start, reported).run();
       if (saved.meta.changes !== 1) break;
       reported = next;
     }
     // Under a whole hour left: nothing more to report, and the row stops being read each tick.
     if (account.extra_enabled !== 1 && account.extra_owed_milli > 0 && account.extra_owed_milli - reported < MILLI_PER_HOUR) {
-      await env.DB.prepare("update cloud_accounts set extra_owed_milli = 0, updated_at = ? where user_id = ? and extra_enabled = 0 and extra_owed_milli = ?")
-        .bind(now, account.user_id, account.extra_owed_milli).run();
+      await env.DB.prepare("update cloud_accounts set extra_owed_milli = 0, updated_at = ? where user_id = ? and period_start = ? and extra_enabled = 0 and extra_owed_milli = ?")
+        .bind(now, account.user_id, account.period_start, account.extra_owed_milli).run();
     }
   }
 }
