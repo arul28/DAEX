@@ -16,6 +16,7 @@ import {
 import {
   APP_STORE_CONNECT_OFF_HERE,
   appStoreConnectSummary,
+  normalizeAppStoreConnectProjectKey,
   type AppStoreConnectStatus,
   type AppStoreConnectTeamSummary,
 } from "../../../shared/appStoreConnect";
@@ -133,7 +134,18 @@ export function AppStoreConnectSection() {
   const teams = status?.teams ?? [];
   const multiTeam = teams.length > 1;
   const currentProject = scopes.currentProject;
-  const boundTeamId = currentProject ? (status?.projectTeams?.[currentProject.key] ?? "") : "";
+  const currentProjectKeys = currentProject
+    ? [...new Set([currentProject.key, ...(currentProject.aliases ?? []), ...scopes.currentProjectKeys])]
+    : scopes.currentProjectKeys;
+  const normalizedProjectTeams = new Map<string, string>();
+  for (const [key, teamId] of Object.entries(status?.projectTeams ?? {})) {
+    const normalized = normalizeAppStoreConnectProjectKey(key);
+    if (normalized && teamId) normalizedProjectTeams.set(normalized, teamId);
+  }
+  const boundTeamId = currentProjectKeys
+    .map((key) => status?.projectTeams?.[key] ?? normalizedProjectTeams.get(normalizeAppStoreConnectProjectKey(key)) ?? "")
+    .find(Boolean) ?? "";
+  const pendingKeys = status?.pendingKeys ?? [];
 
   const facts: IntegrationFact[] = connected && status ? [
     { label: "Key ID", value: status.keyId ?? "—", mono: true },
@@ -237,6 +249,28 @@ export function AppStoreConnectSection() {
       {status?.storageNote ? (
         <Banner layout="inline" model={{ id: "appstore-storage", tone: "neutral", title: "Saved on this computer only", detail: status.storageNote }} />
       ) : null}
+      {pendingKeys.map((pending) => (
+        <Banner
+          key={pending.keyId}
+          layout="inline"
+          model={{
+            id: `appstore-pending-${pending.keyId}`,
+            tone: "warning",
+            title: `Saved Apple API key ${pending.keyId} pending finish`,
+            detail: "This key was created by Apple and kept encrypted on this computer after an incomplete save.",
+            actions: [{
+              label: "Verify and save",
+              onClick: () => {
+                void run(
+                  "connect",
+                  () => api.connect({ pendingKeyId: pending.keyId, addTeam: connected }),
+                  `Saved App Store Connect key ${pending.keyId}.`,
+                );
+              },
+            }],
+          }}
+        />
+      ))}
 
       <IntegrationColumns>
         {showOnboardingCard ? (
@@ -286,7 +320,6 @@ export function AppStoreConnectSection() {
                     <>
                       <AppleIdSignInFlow
                         variant="settings"
-                        projectKey={addingTeam && currentProject ? currentProject.key : null}
                         disabled={busy != null}
                         onConnected={(nextStatus) => {
                           setStatus(nextStatus);
@@ -361,7 +394,11 @@ export function AppStoreConnectSection() {
                       const nextTeamId = event.target.value || null;
                       void run(
                         "team",
-                        () => api.setProjectTeam({ projectKey: currentProject.key, teamId: nextTeamId }),
+                        () => api.setProjectTeam({
+                          projectKey: currentProject.key,
+                          projectAliases: currentProjectKeys,
+                          teamId: nextTeamId,
+                        }),
                         nextTeamId ? `Updated team for ${currentProject.name}.` : `${currentProject.name} now uses the default team.`,
                       );
                     }}
@@ -446,7 +483,7 @@ export function AppStoreConnectSection() {
             icon={<ShieldCheck size={15} />}
             title="Computers"
             hint="Choose which computers can use your App Store Connect credentials."
-            actions={busy === "where" ? <CircleNotch size={14} className="animate-spin" /> : null}
+            actions={busy === "where" ? <CircleNotch size={14} className="motion-safe:animate-spin" /> : null}
           >
             <WhereScopePicker
               value={where}

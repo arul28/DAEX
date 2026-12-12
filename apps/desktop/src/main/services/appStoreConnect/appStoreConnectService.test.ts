@@ -6,21 +6,39 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   APP_STORE_CONNECT_DEVICE_KEY,
+  APP_STORE_CONNECT_PENDING_DEVICE_KEY,
+  APP_STORE_CONNECT_TEAMS_VAULT_KEY,
+  APP_STORE_CONNECT_VAULT_KEY,
   decodeAppStoreConnectCredential,
   decodeAppStoreConnectVaultBundle,
   emptyAppStoreConnectStatus,
+  encodeAppStoreConnectCredential,
+  encodeAppStoreConnectVaultBundle,
+  mergeAppStoreConnectVaultParts,
   resolveAppStoreConnectTeam,
   type AppStoreConnectVaultCredential,
 } from "../../../shared/appStoreConnect";
-import type { AccountVaultWhereChange } from "../../../shared/types/accountVault";
-import type { WhereScope } from "../../../shared/whereScope";
-import { createAppleIdSignInManager, type AscWebRunner } from "./appleIdSignIn";
+import { thisDesktopOnlyRefusal } from "../../../shared/adeActionAccess";
+import { ACCOUNT_VAULT_NO_REVISION, type AccountVaultWhereChange } from "../../../shared/types/accountVault";
+import { normalizeProjectsScope, projectsAllowsProject, type WhereScope } from "../../../shared/whereScope";
 import {
+  createAppleIdSignInManager,
+  inspectExistingDaexKey,
+  parseAvailableProvidersFromError,
+  parseTrustedPhoneOptions,
+  type AscWebRunner,
+} from "./appleIdSignIn";
+import {
+  ASC_TEMP_OWNER_PID_FILE,
   ascArgsSafeForBearerToken,
   ascChildEnv,
   ascChildEnvWithBearerToken,
+  ascWebIsolationEnv,
+  buildAscLoopbackHelperCommand,
   mintAppStoreConnectJwt,
+  reclaimStaleAscTempDirs,
   redactAscOutput,
+  withAscBearerTokenEnv,
 } from "./ascProcess";
 import {
   ASC_ALLOWLISTED_SKILLS,
@@ -35,27 +53,57 @@ const PEM = (generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.
 const ISSUER = "69a6de7f-1234-47e3-e053-5b8c7c11a4d1";
 const CONNECT = { keyId: "abcde12345", issuerId: ISSUER.toUpperCase(), privateKeyPem: PEM.replace(/\n/g, "\r\n"), keyName: "AuthKey_ABCDE12345" };
 
-type Row = { value: string | null; withheld?: true; deleted?: boolean; where?: WhereScope; revision?: string };
+type Row = { value: string | null; withheld?: true; deleted?: boolean; where?: WhereScope; revision: string };
 
-/** The account vault as this computer sees it, with revisions like the real store. */
-function fakeVault() {
+/** The account vault as this computer sees it, with revisions, tombstones, withheld guards, and account checks like the real store. */
+function fakeVault(options?: { currentUserId?: () => string | null }) {
   const rows = new Map<string, Row>();
-  const whereCalls: AccountVaultWhereChange[] = [];
+  const whereCalls: Array<{ keys: string[]; change: AccountVaultWhereChange }> = [];
+  let revSeq = 0;
+  const nextRev = () => `r${(revSeq += 1)}`;
+  const revOf = (row: Row | undefined): string => row?.revision ?? ACCOUNT_VAULT_NO_REVISION;
+  const checkUser = (expected?: string) => {
+    if (!expected || !options?.currentUserId) return true;
+    return options.currentUserId() === expected;
+  };
   const vault: AppStoreConnectVault = {
     get: (_scope, _kind, key) => rows.get(key)?.value ?? null,
-    list: () => [...rows.entries()].map(([key, row]) => ({ kind: "integration", key, revision: row.revision, ...(row.withheld ? { withheld: true as const } : {}), ...(row.deleted ? { deleted: true } : {}), ...(row.where ? { where: row.where } : {}) })),
-    set: (_scope, _kind, key, value, options) => {
+    list: () => [...rows.entries()].map(([key, row]) => ({
+      kind: "integration",
+      key,
+      revision: row.revision,
+      ...(row.withheld ? { withheld: true as const } : {}),
+      ...(row.deleted ? { deleted: true } : {}),
+      ...(row.where ? { where: row.where } : {}),
+    })),
+    set: (_scope, _kind, key, value, opts) => {
+      if (!checkUser(opts?.expectedAccountUserId)) return false;
       const current = rows.get(key);
-      if (options?.expectedRevision !== undefined && current?.revision !== options.expectedRevision) return false;
-      rows.set(key, { ...current, value, deleted: false, revision: `r${Number((current?.revision ?? "r0").slice(1)) + 1}` });
+      if (opts?.expectedRevision !== undefined) {
+        if (revOf(current) !== opts.expectedRevision) return false;
+        if (current && !current.deleted && current.withheld) return false;
+      }
+      rows.set(key, {
+        ...current,
+        value,
+        deleted: false,
+        revision: nextRev(),
+        ...(opts?.where !== undefined ? { where: opts.where ?? undefined } : {}),
+      });
       return true;
     },
-    remove: (_scope, _kind, key) => {
-      rows.set(key, { value: null, deleted: true });
+    remove: (_scope, _kind, key, opts) => {
+      if (!checkUser(opts?.expectedAccountUserId)) return false;
+      const current = rows.get(key);
+      if (opts?.expectedRevision !== undefined) {
+        if (revOf(current) !== opts.expectedRevision) return false;
+        if (current && !current.deleted && current.withheld) return false;
+      }
+      rows.set(key, { value: null, deleted: true, revision: nextRev() });
       return true;
     },
-    setWhere: async (_items, change) => {
-      whereCalls.push(change);
+    setWhere: async (items, change) => {
+      whereCalls.push({ keys: items.map((i) => i.key), change });
       return "ok";
     },
   };
@@ -70,6 +118,14 @@ function fakeDevice() {
       getSync: (key: string) => values.get(key) ?? null,
       setSync: (key: string, value: string) => void values.set(key, value),
       deleteSync: (key: string) => void values.delete(key),
+      updateSync: (updater: (map: Record<string, string>) => boolean | void) => {
+        const snap: Record<string, string> = Object.fromEntries(values.entries());
+        const shouldWrite = updater(snap);
+        if (shouldWrite !== false) {
+          values.clear();
+          for (const [k, v] of Object.entries(snap)) values.set(k, v);
+        }
+      },
     },
   };
 }
@@ -88,6 +144,7 @@ describe("App Store Connect key", () => {
     const recorded: string[] = [];
     const service = createAppStoreConnectService({
       vault: () => (signedIn ? vault : null),
+      accountUserId: () => (signedIn ? "user-1" : null),
       device: () => device.store,
       check: async () => {
         asked += 1;
@@ -131,7 +188,7 @@ describe("App Store Connect key", () => {
 
     // Connect signed in: the account's item, in the cloud builder's shape; the local copy goes.
     await service.connect(CONNECT);
-    const raw = rows.get("appstore")?.value ?? null;
+    const raw = rows.get(APP_STORE_CONNECT_VAULT_KEY)?.value ?? null;
     const stored = JSON.parse(raw ?? "{}") as AppStoreConnectVaultCredential;
     expect(Object.keys(stored).sort()).toEqual(["issuerId", "keyId", "keyName", "privateKeyPem", "verifiedAt"]);
     expect(stored).toMatchObject({ keyId: "ABCDE12345", issuerId: ISSUER, keyName: "AuthKey_ABCDE12345", verifiedAt: "2026-12-11T00:00:00.000Z" });
@@ -144,41 +201,63 @@ describe("App Store Connect key", () => {
     expect(JSON.stringify(status)).not.toContain(PEM.split("\n")[1]!);
 
     // Another computer rotates the key while Apple checks the old one: verify refuses.
-    duringCheck = () => rows.set("appstore", { ...rows.get("appstore")!, revision: "rotated-elsewhere" });
+    duringCheck = () => rows.set(APP_STORE_CONNECT_VAULT_KEY, { ...rows.get(APP_STORE_CONNECT_VAULT_KEY)!, revision: "rotated-elsewhere" });
     await expect(service.verify()).rejects.toThrow(/changed on another computer/);
     duringCheck = null;
 
     await service.disconnect();
-    expect(rows.get("appstore")?.deleted).toBe(true);
+    expect(rows.get(APP_STORE_CONNECT_VAULT_KEY)?.deleted).toBe(true);
     expect(service.getStatus().connected).toBe(false);
     expect(recorded).toContain("connected:completed");
     expect(recorded).toContain("connected:failed");
     expect(recorded).toContain("disconnected:completed");
   });
 
-  it("keeps the key to the computers it is for, and gives asc only this key", async () => {
+  it("keeps the key to the computers it is for, refuses writes against withheld/unreadable rows, and strips auth env case-insensitively", async () => {
     const { vault, rows, whereCalls } = fakeVault();
     const device = fakeDevice();
-    const service = createAppStoreConnectService({ vault: () => vault, device: () => device.store, check: accepted, prepare: () => {} });
+    let checkCalls = 0;
+    const service = createAppStoreConnectService({
+      vault: () => vault,
+      accountUserId: () => "user-1",
+      device: () => device.store,
+      check: async () => {
+        checkCalls += 1;
+        return { ok: true };
+      },
+      prepare: () => {},
+    });
 
-    // Kept off this computer: never a key saved here earlier, and no check.
+    // H4: Kept off this computer: never a key saved here earlier, and connect/verify refused before Apple check.
     device.values.set(APP_STORE_CONNECT_DEVICE_KEY, JSON.stringify({ keyId: "OLDKEY1234", issuerId: ISSUER, privateKeyPem: PEM }));
-    rows.set("appstore", { value: null, withheld: true, revision: "r1" });
+    rows.set(APP_STORE_CONNECT_VAULT_KEY, { value: null, withheld: true, revision: "r1" });
     expect(service.getStatus()).toMatchObject({ connected: false, offHere: true, keyId: null });
     await expect(service.verify()).rejects.toThrow(/turned off on this computer/i);
+    await expect(service.connect(CONNECT)).rejects.toThrow(/turned off on this computer/i);
+    expect(checkCalls).toBe(0);
+    expect(rows.get(APP_STORE_CONNECT_VAULT_KEY)?.withheld).toBe(true);
 
-    // The account has a key this computer cannot read: not the older local copy either.
-    rows.set("appstore", { value: "not json", revision: "r2" });
+    // H4: The account has an unreadable entry: refused before overwrite.
+    rows.set(APP_STORE_CONNECT_VAULT_KEY, { value: "not json", revision: "r2" });
     expect(service.getStatus()).toMatchObject({ connected: false, keyId: null });
+    await expect(service.connect(CONNECT)).rejects.toThrow(/cannot be read/i);
+    expect(checkCalls).toBe(0);
 
     // Computers: all of them is no restriction; a chosen list goes as is.
     await service.setWhere({ where: { mode: "everywhere", machines: [] } });
     await service.setWhere({ where: { mode: "only", machines: ["studio"] } });
-    expect(whereCalls).toEqual([{ where: null }, { where: { mode: "only", machines: ["studio"] } }]);
+    expect(whereCalls.map((w) => w.change)).toEqual([{ where: null }, { where: { mode: "only", machines: ["studio"] } }]);
 
-    // asc gets this key only: inherited profiles, key paths and tokens are dropped.
+    // H11: asc gets this key only — mixed-case Windows inherited auth vars are stripped.
     const env = ascChildEnv(
-      { PATH: "/usr/bin", ASC_PROFILE: "work", ASC_PRIVATE_KEY_PATH: "/tmp/other.p8", ASC_BEARER_TOKEN: "x", ASC_APP_ID: "123" },
+      {
+        PATH: "/usr/bin",
+        Asc_Profile: "work",
+        asc_private_key_path: "/tmp/other.p8",
+        asc_bearer_token: "leaked-token",
+        Asc_Bearer_Token_Command: "echo bad",
+        ASC_APP_ID: "123",
+      },
       { keyId: "ABCDE12345", issuerId: ISSUER, privateKeyPem: `${PEM}\n` },
       "/tmp/daex-asc-x/config.json",
     );
@@ -193,27 +272,34 @@ describe("App Store Connect key", () => {
       ASC_BYPASS_KEYCHAIN: "1",
       DO_NOT_TRACK: "1",
     });
-    expect(env.ASC_PROFILE).toBeUndefined();
-    expect(env.ASC_PRIVATE_KEY_PATH).toBeUndefined();
-    expect(env.ASC_BEARER_TOKEN).toBeUndefined();
+    expect(Object.keys(env).some((k) => k.toLowerCase() === "asc_profile")).toBe(false);
+    expect(Object.keys(env).some((k) => k.toLowerCase() === "asc_private_key_path")).toBe(false);
+    expect(Object.keys(env).some((k) => k.toLowerCase() === "asc_bearer_token")).toBe(false);
+    expect(Object.keys(env).some((k) => k.toLowerCase() === "asc_bearer_token_command")).toBe(false);
+
+    const webEnv = ascWebIsolationEnv({ asc_bearer_token: "bad", Asc_Web_Password: "old", PATH: "/usr/bin" }, "/tmp/s");
+    expect(Object.keys(webEnv).some((k) => k.toLowerCase() === "asc_bearer_token")).toBe(false);
+    expect(Object.keys(webEnv).some((k) => k.toLowerCase() === "asc_web_password")).toBe(false);
   });
 
-  it("supports multiple teams with per-project bindings while preserving legacy single-key top-level vault shape", async () => {
-    const { vault, rows } = fakeVault();
+  it("stores additional teams separately so legacy desktop Verify never erases them, and preserves project bindings across platforms", async () => {
+    const { vault, rows, whereCalls } = fakeVault();
     const device = fakeDevice();
     const issuer2 = "44b2ae10-9876-41a2-b109-123456789abc";
     const service = createAppStoreConnectService({
       vault: () => vault,
+      accountUserId: () => "user-1",
       device: () => device.store,
       check: async () => ({ ok: true, appsCount: 3 }),
       prepare: () => {},
       now: () => new Date("2026-12-11T00:00:00.000Z"),
     });
 
-    // Legacy single-key entry decodes as 1-team bundle.
+    // Legacy single-key entry decodes as 1-team bundle and creates no companion row.
     await service.connect({ ...CONNECT, teamName: "Acme Studio" });
-    const singleRaw = rows.get("appstore")?.value ?? "";
+    const singleRaw = rows.get(APP_STORE_CONNECT_VAULT_KEY)?.value ?? "";
     expect(JSON.parse(singleRaw)).not.toHaveProperty("teams");
+    expect(rows.has(APP_STORE_CONNECT_TEAMS_VAULT_KEY)).toBe(false);
     expect(decodeAppStoreConnectVaultBundle(singleRaw)?.teams).toHaveLength(1);
 
     // Add a second team and bind it to a specific project.
@@ -230,42 +316,241 @@ describe("App Store Connect key", () => {
     expect(multiStatus.keyId).toBe("ABCDE12345");
     expect(multiStatus.projectTeams).toEqual({ "repo:github.com/client/app": issuer2 });
 
-    // Top-level vault fields stay compatible with single-key readers (cloud builder).
-    const multiRaw = rows.get("appstore")?.value ?? "";
-    expect(decodeAppStoreConnectCredential(multiRaw)?.keyId).toBe("ABCDE12345");
-    const bundle = decodeAppStoreConnectVaultBundle(multiRaw)!;
-    const byProject = resolveAppStoreConnectTeam(bundle, { projectKeys: ["repo:github.com/client/app"] });
-    expect(byProject.ok && byProject.team.keyId).toBe("ZYXWV98765");
-    const byDefault = resolveAppStoreConnectTeam(bundle, { projectKeys: ["repo:github.com/acme/other"] });
-    expect(byDefault.ok && byDefault.team.keyId).toBe("ABCDE12345");
-    const byName = resolveAppStoreConnectTeam(bundle, { teamSelector: "Client Org" });
-    expect(byName.ok && byName.team.keyId).toBe("ZYXWV98765");
-    // Explicit unknown or ambiguous selector must never silently fall back to the default team.
-    expect(resolveAppStoreConnectTeam(bundle, { teamSelector: "NoSuchTeam" })).toMatchObject({ ok: false, reason: "not_found" });
-    const sharedPrefixBundle = {
-      ...bundle,
-      teams: bundle.teams.map((t, i) => ({ ...t, teamName: i === 0 ? "Acme iOS" : "Acme Enterprise" })),
-    };
-    expect(resolveAppStoreConnectTeam(sharedPrefixBundle, { teamSelector: "Acme" })).toMatchObject({ ok: false, reason: "ambiguous" });
+    // H5: Primary `appstore` remains strictly single-key while extra teams live in `appstore_teams`.
+    const primaryRaw = rows.get(APP_STORE_CONNECT_VAULT_KEY)?.value ?? "";
+    expect(JSON.parse(primaryRaw)).not.toHaveProperty("teams");
+    expect(rows.get(APP_STORE_CONNECT_TEAMS_VAULT_KEY)?.value).toBeTruthy();
 
-    // Rotating one team's key without `addTeam` (e.g. from iOS) preserves other teams and bindings.
+    // Simulate an older desktop client running Verify: decodes ONLY top-level `appstore` and writes single-key JSON back.
+    const legacyDecoded = decodeAppStoreConnectCredential(primaryRaw)!;
+    const legacyRewritten = encodeAppStoreConnectCredential({
+      keyId: legacyDecoded.keyId,
+      issuerId: legacyDecoded.issuerId,
+      privateKeyPem: legacyDecoded.privateKeyPem,
+      keyName: legacyDecoded.keyName,
+      verifiedAt: "2026-12-12T00:00:00.000Z",
+    });
+    rows.set(APP_STORE_CONNECT_VAULT_KEY, { value: legacyRewritten, revision: "legacy-verify-rev" });
+
+    // Extra team, project binding, primary teamName, AND updated verifiedAt all survive!
+    const afterLegacyVerify = service.getStatus();
+    expect(afterLegacyVerify.teams).toHaveLength(2);
+    expect(afterLegacyVerify.verifiedAt).toBe("2026-12-12T00:00:00.000Z");
+    expect(afterLegacyVerify.teamName).toBe("Acme Studio");
+    expect(afterLegacyVerify.projectTeams).toEqual({ "repo:github.com/client/app": issuer2 });
+
+    // setWhere covers both `appstore` and `appstore_teams`.
+    await service.setWhere({ where: { mode: "only", machines: ["studio"] } });
+    expect(whereCalls.at(-1)?.keys).toEqual([APP_STORE_CONNECT_VAULT_KEY, APP_STORE_CONNECT_TEAMS_VAULT_KEY]);
+
+    // H12: Windows backslash/forward-slash local project keys match seamlessly.
+    const bundle = mergeAppStoreConnectVaultParts(
+      rows.get(APP_STORE_CONNECT_VAULT_KEY)?.value,
+      rows.get(APP_STORE_CONNECT_TEAMS_VAULT_KEY)?.value,
+    )!;
+    const winBoundBundle = {
+      ...bundle,
+      projectTeams: { ...bundle.projectTeams, "local:c:\\src\\app": issuer2 },
+    };
+    const byWinPath = resolveAppStoreConnectTeam(winBoundBundle, { projectKeys: ["local:c:/src/app"] });
+    expect(byWinPath.ok && byWinPath.team.keyId).toBe("ZYXWV98765");
+    expect(resolveAppStoreConnectTeam(bundle, { teamSelector: "NoSuchTeam" })).toMatchObject({ ok: false, reason: "not_found" });
+
+    // Rotating one team's key without `addTeam` preserves other teams and bindings.
     const rotated = await service.connect({ keyId: "ROTAT12345", issuerId: ISSUER, privateKeyPem: PEM });
     expect(rotated.teams).toHaveLength(2);
     expect(rotated.keyId).toBe("ROTAT12345");
     expect(rotated.projectTeams).toEqual({ "repo:github.com/client/app": issuer2 });
 
-    // Switching default team updates top-level default; removing team cleans dangling bindings.
+    // Switching default team updates top-level default; removing team cleans dangling bindings and drops companion row.
     const switched = await service.setDefaultTeam({ teamId: issuer2 });
     expect(switched.keyId).toBe("ZYXWV98765");
-    expect(decodeAppStoreConnectCredential(rows.get("appstore")?.value)?.keyId).toBe("ZYXWV98765");
+    expect(decodeAppStoreConnectCredential(rows.get(APP_STORE_CONNECT_VAULT_KEY)?.value)?.keyId).toBe("ZYXWV98765");
 
     const afterRemove = await service.removeTeam({ teamId: issuer2 });
     expect(afterRemove.teams).toHaveLength(1);
     expect(afterRemove.keyId).toBe("ROTAT12345");
     expect(afterRemove.projectTeams).toEqual({});
+    expect(rows.get(APP_STORE_CONNECT_TEAMS_VAULT_KEY)?.deleted).toBe(true);
   });
 
-  it("mints verifiable short-lived ES256 JWTs for standard REST commands without exposing the private key", async () => {
+  it("enforces H2/H3/H6/H7: separates device vs account bundles, blocks cross-account writes, guards device verify, and checks CAS on first write & last-team removal", async () => {
+    let activeUser: string | null = null;
+    const { vault, rows } = fakeVault({ currentUserId: () => activeUser });
+    const device = fakeDevice();
+    const issuer2 = "44b2ae10-9876-41a2-b109-123456789abc";
+    let duringCheck: (() => void) | null = null;
+    const service = createAppStoreConnectService({
+      vault: () => (activeUser ? vault : null),
+      accountUserId: () => activeUser,
+      device: () => device.store,
+      check: async () => {
+        duringCheck?.();
+        return { ok: true };
+      },
+      prepare: () => {},
+      now: () => new Date("2026-12-11T00:00:00.000Z"),
+    });
+
+    // H2: Signed out -> connect Team A + project binding -> sign in -> add Team B.
+    // Team A must NOT be silently uploaded to account, and device copy stays intact!
+    await service.connect({ ...CONNECT, teamName: "Device Team A", projectKey: "repo:github.com/acme/device-app" });
+    activeUser = "user-a";
+    const statusB = await service.connect({
+      keyId: "TEAMB12345",
+      issuerId: issuer2,
+      privateKeyPem: PEM,
+      teamName: "Account Team B",
+      addTeam: true,
+    });
+    expect(statusB.storage).toBe("account");
+    expect(statusB.teams?.map((t) => t.keyId)).toEqual(["TEAMB12345"]);
+    expect(statusB.projectTeams).toEqual({});
+    expect(device.values.has(APP_STORE_CONNECT_DEVICE_KEY)).toBe(true);
+
+    // H3: Switching accounts on the SAME shared vault object during Apple check refuses to save!
+    duringCheck = () => { activeUser = "user-b"; };
+    await expect(service.connect({ ...CONNECT, addTeam: true })).rejects.toThrow(/sign-in changed/);
+    duringCheck = null;
+
+    // H7: Last-team removal checks revision — if modified concurrently, refuses!
+    activeUser = "user-a";
+    const origRemove = vault.remove;
+    let sawExpectedRevision: string | undefined;
+    vault.remove = (scope, kind, key, opts) => {
+      sawExpectedRevision = opts?.expectedRevision;
+      return origRemove(scope, kind, key, opts);
+    };
+    await service.removeTeam({ teamId: issuer2 });
+    expect(sawExpectedRevision).toBeTruthy();
+    expect(sawExpectedRevision).not.toBe(ACCOUNT_VAULT_NO_REVISION);
+
+    // H7: Re-connecting after tombstone passes tombstone revision (not undefined/absent).
+    let sawSetExpectedRevision: string | undefined;
+    const origSet = vault.set;
+    vault.set = (scope, kind, key, value, opts) => {
+      sawSetExpectedRevision = opts?.expectedRevision;
+      return origSet(scope, kind, key, value, opts);
+    };
+    await service.connect(CONNECT);
+    expect(sawSetExpectedRevision).toBeTruthy();
+    expect(sawSetExpectedRevision).not.toBe(ACCOUNT_VAULT_NO_REVISION);
+    vault.set = origSet;
+
+    // NEW-1: Failed setDefaultTeam CAS on `appstore` after writing `appstore_teams` never drops any team.
+    await service.connect({ keyId: "TEAMB12345", issuerId: issuer2, privateKeyPem: PEM, teamName: "Client Beta", addTeam: true });
+    const origSetForSwap = vault.set;
+    vault.set = (scope, kind, key, value, opts) => {
+      if (key === APP_STORE_CONNECT_VAULT_KEY) return false;
+      return origSetForSwap(scope, kind, key, value, opts);
+    };
+    await expect(service.setDefaultTeam({ teamId: issuer2 })).rejects.toThrow(/changed on another computer/);
+    vault.set = origSetForSwap;
+    expect(service.getStatus().teams?.map((t) => t.keyId).sort()).toEqual(["ABCDE12345", "TEAMB12345"]);
+
+    // NEW-1 (remove default): Removing default A from [A, B] writes primary B FIRST, so a CAS conflict
+    // on primary NEVER deletes `appstore_teams` or loses team B.
+    vault.set = (scope, kind, key, value, opts) => {
+      if (key === APP_STORE_CONNECT_VAULT_KEY) return false;
+      return origSetForSwap(scope, kind, key, value, opts);
+    };
+    await expect(service.removeTeam({ teamId: ISSUER })).rejects.toThrow(/changed on another computer/);
+    vault.set = origSetForSwap;
+    expect(rows.get(APP_STORE_CONNECT_TEAMS_VAULT_KEY)?.deleted).not.toBe(true);
+    expect(service.getStatus().teams?.map((t) => t.keyId).sort()).toEqual(["ABCDE12345", "TEAMB12345"]);
+
+    // NEW-5: Legacy disconnect + reconnect (whether unrelated issuer OR same issuer with a new keyId)
+    // ignores stale `appstore_teams`.
+    const issuer3 = "33333333-3333-4333-8333-333333333333";
+    const staleAddon = rows.get(APP_STORE_CONNECT_TEAMS_VAULT_KEY)!.value;
+    const mergedAfterLegacyReplace = mergeAppStoreConnectVaultParts(
+      encodeAppStoreConnectCredential({ keyId: "NEWLG12345", issuerId: issuer3, privateKeyPem: PEM }),
+      staleAddon,
+    );
+    expect(mergedAfterLegacyReplace?.teams.map((t) => t.keyId)).toEqual(["NEWLG12345"]);
+    const mergedAfterSameIssuerNewKey = mergeAppStoreConnectVaultParts(
+      encodeAppStoreConnectCredential({ keyId: "ROTAT99999", issuerId: issuer2, privateKeyPem: PEM }),
+      staleAddon,
+    );
+    expect(mergedAfterSameIssuerNewKey?.teams.map((t) => t.keyId)).toEqual(["ROTAT99999"]);
+
+    // H5: Pre-split legacy combined bundle auto-migrates to split `appstore` + `appstore_teams` on getStatus.
+    rows.clear();
+    rows.set(APP_STORE_CONNECT_VAULT_KEY, {
+      value: encodeAppStoreConnectVaultBundle({
+        defaultTeamId: ISSUER,
+        teams: [
+          { id: ISSUER, keyId: "ABCDE12345", issuerId: ISSUER, privateKeyPem: PEM, teamName: "Acme" },
+          { id: issuer2, keyId: "TEAMB12345", issuerId: issuer2, privateKeyPem: PEM, teamName: "Beta" },
+        ],
+        projectTeams: {},
+      }),
+      revision: "legacy-r1",
+    });
+    const migratedStatus = service.getStatus();
+    expect(migratedStatus.teams).toHaveLength(2);
+    expect(rows.get(APP_STORE_CONNECT_TEAMS_VAULT_KEY)?.value).toBeTruthy();
+    expect(JSON.parse(rows.get(APP_STORE_CONNECT_VAULT_KEY)!.value!).teams).toBeUndefined();
+
+    // H4: Withheld companion row with missing primary still blocks connect and is never deleted.
+    rows.clear();
+    rows.set(APP_STORE_CONNECT_TEAMS_VAULT_KEY, { value: null, withheld: true, revision: "r-withheld" });
+    expect(service.getStatus().offHere).toBe(true);
+    await expect(service.connect(CONNECT)).rejects.toThrow(/turned off on this computer/);
+    expect(rows.get(APP_STORE_CONNECT_TEAMS_VAULT_KEY)?.withheld).toBe(true);
+
+    // NEW-2: Same-issuer different key and account disconnect NEVER delete unrelated device-only keys.
+    rows.clear();
+    device.values.clear();
+    device.store.setSync(
+      APP_STORE_CONNECT_DEVICE_KEY,
+      encodeAppStoreConnectCredential({ keyId: "DEVKEY1234", issuerId: ISSUER, privateKeyPem: PEM }),
+    );
+    await service.connect({ keyId: "ACCTK98765", issuerId: ISSUER, privateKeyPem: PEM });
+    expect(decodeAppStoreConnectCredential(device.store.getSync(APP_STORE_CONNECT_DEVICE_KEY))?.keyId).toBe("DEVKEY1234");
+    await service.disconnect();
+    expect(decodeAppStoreConnectCredential(device.store.getSync(APP_STORE_CONNECT_DEVICE_KEY))?.keyId).toBe("DEVKEY1234");
+
+    // NEW-3: Legacy Windows `local:c:\src\app` project scopes still match normalized `local:c:/src/app` for `except` and `only`.
+    const legacyExcept = normalizeProjectsScope({ mode: "except", projects: ["local:C:\\src\\app"] });
+    expect(projectsAllowsProject(legacyExcept, ["local:c:/src/app"])).toBe(false);
+    const legacyOnly = normalizeProjectsScope({ mode: "only", projects: ["local:C:\\src\\app"] });
+    expect(projectsAllowsProject(legacyOnly, ["local:c:/src/app"])).toBe(true);
+
+    // H6: Device verification rereads atomically — preserves concurrent add AND refuses to resurrect disconnected key.
+    activeUser = null;
+    device.values.clear();
+    await service.connect(CONNECT);
+    duringCheck = () => {
+      duringCheck = null;
+      // Concurrently add Team B directly to device store while Team A is verifying.
+      void service.connect({ keyId: "CONCU98765", issuerId: issuer2, privateKeyPem: PEM, addTeam: true });
+    };
+    const verifiedDevice = await service.verify();
+    expect(verifiedDevice.teams?.map((t) => t.keyId).sort()).toEqual(["ABCDE12345", "CONCU98765"]);
+
+    duringCheck = () => {
+      device.values.clear();
+    };
+    await expect(service.verify()).rejects.toThrow(/changed on another computer/);
+    duringCheck = null;
+    expect(device.values.size).toBe(0);
+  });
+
+  it("enforces H1 local-only policy for all six Apple ID onboarding actions", () => {
+    for (const action of [
+      "appleIdStart",
+      "appleIdStatus",
+      "appleIdSubmitCode",
+      "appleIdSelectTeam",
+      "appleIdConfirmCreate",
+      "appleIdCancel",
+    ]) {
+      expect(thisDesktopOnlyRefusal("app_store_connect", action)).toEqual(expect.any(String));
+    }
+  });
+
+  it("mints fresh ES256 JWTs on demand via loopback bearer command (M2) without writing JWTs to disk", async () => {
     const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
     const privPem = pair.privateKey.export({ type: "pkcs8", format: "pem" }) as string;
     const pubKey = pair.publicKey;
@@ -302,27 +587,88 @@ describe("App Store Connect key", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-asc-bearer-test-"));
     try {
       const env = await ascChildEnvWithBearerToken(
-        { PATH: "/usr/bin", ASC_PRIVATE_KEY: "leaked", ASC_PROFILE: "other" },
+        {
+          PATH: "/usr/bin",
+          asc_private_key: "leaked",
+          Asc_Profile: "other",
+          Asc_Web_Broker_Token: "broker-secret",
+          AsC_WeB_SeSSion_Cache: "0",
+          aSc_WeB_bRoKer_Url: "https://evil.test",
+        },
         cred,
         path.join(dir, "config.json"),
       );
       expect(env.ASC_BEARER_TOKEN_COMMAND).toBeTruthy();
-      expect(env.ASC_PRIVATE_KEY).toBeUndefined();
-      expect(env.ASC_PROFILE).toBeUndefined();
+      expect(Object.keys(env).some((k) => k.toLowerCase() === "asc_private_key")).toBe(false);
+      expect(Object.keys(env).some((k) => k.toLowerCase() === "asc_profile")).toBe(false);
+      expect(Object.keys(env).some((k) => k.toLowerCase().startsWith("asc_web_"))).toBe(false);
       expect(redactAscOutput(`Bearer ${jwt} myacinfo=secretcookie`)).not.toContain(parts[2]!);
       expect(redactAscOutput(`myacinfo=secretcookie`)).not.toContain("secretcookie");
+
+      // NEW-12: Windows helper command uses quote-free PowerShell -EncodedCommand with paths in env vars.
+      const winCmd = buildAscLoopbackHelperCommand({
+        helperPath: "C:\\Users\\Jane Doe\\AppData\\Local\\Temp\\daex-asc-1\\get-bearer.cjs",
+        embedded: false,
+        envPrefix: "DAEX_ASC_BEARER",
+        platform: "win32",
+        nodeExecPath: "C:\\Program Files\\DAEX\\ADE.exe",
+      });
+      expect(winCmd.command).toMatch(/^powershell\.exe -NoProfile -NonInteractive -EncodedCommand [A-Za-z0-9+/=]+$/);
+      expect(winCmd.command).not.toContain('"');
+      expect(winCmd.env.DAEX_ASC_BEARER_BIN).toBe("C:\\Program Files\\DAEX\\ADE.exe");
+
+      // NEW-4: Stale temp dir reclamation ignores unmarked dirs and live-PID dirs even when >30m old, while reclaiming dead-PID dirs.
+      const reclaimRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daex-reclaim-test-"));
+      try {
+        const unmarked = path.join(reclaimRoot, "daex-asc-notes");
+        const liveDir = path.join(reclaimRoot, "daex-asc-live");
+        const deadDir = path.join(reclaimRoot, "daex-asc-dead");
+        fs.mkdirSync(unmarked);
+        fs.mkdirSync(liveDir);
+        fs.mkdirSync(deadDir);
+        fs.writeFileSync(path.join(liveDir, ASC_TEMP_OWNER_PID_FILE), `${process.pid}\n`);
+        fs.writeFileSync(path.join(deadDir, ASC_TEMP_OWNER_PID_FILE), "99999999\n");
+        const removed = await reclaimStaleAscTempDirs({ tempRoot: reclaimRoot, maxAgeMs: 0 });
+        expect(removed).toBe(1);
+        expect(fs.existsSync(unmarked)).toBe(true);
+        expect(fs.existsSync(liveDir)).toBe(true);
+        expect(fs.existsSync(deadDir)).toBe(false);
+      } finally {
+        fs.rmSync(reclaimRoot, { recursive: true, force: true });
+      }
+
+      // M2: Loopback renewal command produces valid verifiable JWTs on every call with no bearer.jwt file on disk.
+      const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "daex-asc-loopback-"));
+      try {
+        await withAscBearerTokenEnv(
+          { PATH: process.env.PATH, asc_bearer_token: "stale" },
+          cred,
+          path.join(dir2, "config.json"),
+          async (loopEnv) => {
+            expect(fs.existsSync(path.join(dir2, "bearer.jwt"))).toBe(false);
+            const first = await run2faHelper(loopEnv.ASC_BEARER_TOKEN_COMMAND!, loopEnv);
+            const second = await run2faHelper(loopEnv.ASC_BEARER_TOKEN_COMMAND!, loopEnv);
+            expect(first.code).toBe(0);
+            expect(second.code).toBe(0);
+            expect(first.stdout.split(".")).toHaveLength(3);
+            expect(second.stdout.split(".")).toHaveLength(3);
+          },
+        );
+      } finally {
+        fs.rmSync(dir2, { recursive: true, force: true });
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });
 
-function run2faHelper(command: string): Promise<{ code: number; stdout: string }> {
+function run2faHelper(command: string, env: NodeJS.ProcessEnv = process.env): Promise<{ code: number; stdout: string }> {
   return new Promise((resolve) => {
     const isWin = process.platform === "win32";
     const child = isWin
-      ? spawn("cmd.exe", ["/d", "/s", "/c", command], { windowsVerbatimArguments: true, windowsHide: true })
-      : spawn("/bin/sh", ["-c", command], { windowsHide: true });
+      ? spawn("cmd.exe", ["/d", "/s", "/c", command], { env, windowsHide: true })
+      : spawn("/bin/sh", ["-c", command], { env, windowsHide: true });
     let stdout = "";
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => { stdout += chunk; });
@@ -339,7 +685,7 @@ describe("Apple ID 1-click onboarding & asc project skills", () => {
 
   const TEAM_B_ISSUER = "44b2ae10-9876-41a2-b109-123456789abc";
 
-  it("isolates Apple ID session state, runs shell loopback 2FA + team pick + mint, and wipes temp dir", async () => {
+  it("enumerates providers from real asc 7.17.0 login response (B1), requires explicit team confirmation, runs 2FA + mint, and wipes temp dir", async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daex-appleid-test-"));
     tempRoots.push(tempRoot);
     const saved: AppStoreConnectVaultCredential[] = [];
@@ -361,24 +707,42 @@ describe("Apple ID 1-click onboarding & asc project skills", () => {
 
         const cmdIdx = args.indexOf("--two-factor-code-command");
         expect(cmdIdx).toBeGreaterThan(-1);
-        const helperRes = await run2faHelper(args[cmdIdx + 1]!);
+        const helperRes = await run2faHelper(args[cmdIdx + 1]!, env);
         expect(helperRes.code).toBe(0);
         observed2faCode = helperRes.stdout;
+        // Real asc 7.17.0 login response contains ONLY the active provider, never availableProviders!
         return {
           exitCode: 0,
           stdout: JSON.stringify({
+            authenticated: true,
+            passwordStored: false,
+            source: "fresh",
+            appleId: "dev@example.com",
+            providerId: 101,
             publicProviderId: ISSUER,
-            availableProviders: [
-              { publicProviderId: ISSUER, providerId: 101, name: "Acme Studio" },
-              { publicProviderId: TEAM_B_ISSUER, providerId: 202, name: "Client Org" },
-            ],
           }),
           stderr: "",
         };
       }
+      if (cmd === "web api-keys list" && args.includes("__daex_enumerate_providers__")) {
+        expect(env.ASC_READ_ONLY).toBe("1");
+        return {
+          exitCode: 2,
+          stdout: "",
+          stderr: `Error: web provider selection failed: provider selection public-provider-id "__daex_enumerate_providers__" did not match any available providers (available: 101 / ${ISSUER} / Acme, Inc., 202 / ${TEAM_B_ISSUER} / Client Org)`,
+        };
+      }
       if (cmd === "web api-keys list") {
         expect(env.ASC_WEB_PASSWORD).toBeUndefined();
-        return { exitCode: 0, stdout: JSON.stringify({ keys: [] }), stderr: "" };
+        expect(args).toContain("--public-provider-id");
+        expect(args).toContain(TEAM_B_ISSUER);
+        expect(args).toContain("--provider-id");
+        expect(args).toContain("202");
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ keys: [{ id: "OTHERKEY01", name: "CI Release", kind: "team", active: true }] }),
+          stderr: "",
+        };
       }
       if (cmd === "web api-keys create") {
         const outDir = args[args.indexOf("--output-dir") + 1]!;
@@ -415,29 +779,83 @@ describe("Apple ID 1-click onboarding & asc project skills", () => {
     const afterCode = await manager.submitCode(started.sessionId, "654321");
     expect(observed2faCode).toBe("654321");
     expect(afterCode.phase).toBe("needs_team");
-    expect(afterCode.teams).toHaveLength(2);
+    expect(afterCode.teams).toEqual([
+      { publicProviderId: ISSUER, providerId: 101, name: "Acme, Inc." },
+      { publicProviderId: TEAM_B_ISSUER, providerId: 202, name: "Client Org" },
+    ]);
 
     const done = await manager.selectTeam(started.sessionId, TEAM_B_ISSUER);
     expect(done.phase).toBe("completed");
     expect(saved).toHaveLength(1);
     expect(saved[0]).toMatchObject({ keyId: "9A8B7C6D5E", issuerId: TEAM_B_ISSUER, teamName: "Client Org" });
     expect(fs.readdirSync(tempRoot)).toEqual([]);
-    expect(seenEnvs.length).toBe(3);
+    expect(seenEnvs.length).toBe(4);
   });
 
-  it("pauses when an active DAEX key already exists instead of blindly duplicating, and wipes temp dir on error", async () => {
-    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daex-appleid-existing-"));
+  it("refuses automatic key creation when provider identity cannot be confirmed (B1) or key list is truncated (M1), and parses upstream SMS phone lists (M3)", async () => {
+    // M3: exact upstream asc 7.17.0 multi-phone SMS error fixture
+    const smsError = "2fa challenge setup failed: multiple trusted phone numbers are available; select one by ID: 1 (+1 (•••) •••-••11), 2 (+1 (•••) •••-••22); pass --two-factor-phone-id or set ASC_WEB_2FA_PHONE_ID";
+    expect(parseTrustedPhoneOptions(smsError)).toEqual([
+      { id: 1, number: "+1 (•••) •••-••11" },
+      { id: 2, number: "+1 (•••) •••-••22" },
+    ]);
+
+    // B1 & NEW-6: provider parser handles commas in team names and nameless non-UUID public identifiers
+    expect(parseAvailableProvidersFromError(`(available: 101 / ${ISSUER} / Acme, LLC, 202 / ${TEAM_B_ISSUER} / Beta, 303 / NONUUID1234)`)).toEqual([
+      { publicProviderId: ISSUER, providerId: 101, name: "Acme, LLC" },
+      { publicProviderId: TEAM_B_ISSUER, providerId: 202, name: "Beta" },
+      { publicProviderId: "NONUUID1234", providerId: 303, name: "Team 303" },
+    ]);
+
+    // M1: truncated JSON, prefix+garbage, malformed entries, and individual-only fallback all fail closed.
+    expect(inspectExistingDaexKey('{"keys":[{"keyId":"EXIST12345","name":"DAEX"')).toEqual({ ok: false, reason: "invalid_json" });
+    expect(inspectExistingDaexKey('{"keys":[]} trailing truncated')).toEqual({ ok: false, reason: "invalid_json" });
+    expect(inspectExistingDaexKey('{"keys":[{"name":"DAEX","kind":"team","active":true}]}')).toEqual({ ok: false, reason: "unexpected_shape" });
+    expect(inspectExistingDaexKey('{"keys":[{"keyId":"INDIV12345","name":"Personal","kind":"individual","active":true}]}')).toEqual({ ok: false, reason: "team_keys_unverified" });
+    // M1: Empty listing cannot distinguish zero team keys from upstream `listTeamKeys` fallback -> require explicit confirmation.
+    expect(inspectExistingDaexKey('{"keys":[]}')).toEqual({ ok: true, key: null, unverifiedEmpty: true });
+
+    // B1: unconfirmable provider refuses to create key
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daex-appleid-b1-"));
     tempRoots.push(tempRoot);
     let createCalled = false;
+    const manager = createAppleIdSignInManager({
+      resolveBinaryPath: async () => "/fake/asc",
+      tempRoot,
+      runner: async ({ args }) => {
+        const cmd = args.slice(0, 3).join(" ");
+        if (cmd === "web auth login") {
+          return { exitCode: 0, stdout: JSON.stringify({ authenticated: true, publicProviderId: ISSUER }), stderr: "" };
+        }
+        if (cmd === "web api-keys list") {
+          return { exitCode: 1, stdout: "", stderr: "unexpected error without available list" };
+        }
+        if (cmd === "web api-keys create") createCalled = true;
+        return { exitCode: 1, stdout: "", stderr: "" };
+      },
+      saveMintedCredential: async () => emptyAppStoreConnectStatus({ connected: true }),
+    });
+    const failed = await manager.start({ appleId: "dev@example.com", password: "pw" });
+    expect(failed.phase).toBe("error");
+    expect(createCalled).toBe(false);
+    expect(fs.readdirSync(tempRoot)).toEqual([]);
+  });
+
+  it("pauses when an active DAEX key already exists, cancels cleanly during verify without saving (H8), and preserves minted key in pending storage on verify failure (H9)", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daex-appleid-existing-"));
+    tempRoots.push(tempRoot);
+    const device = fakeDevice();
+    const { vault, rows } = fakeVault();
+    let releaseVerify: (() => void) | null = null;
+    let verifyShouldFail = false;
 
     const runner: AscWebRunner = async ({ args }) => {
       const cmd = args.slice(0, 3).join(" ");
       if (cmd === "web auth login") {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({ publicProviderId: ISSUER, teamName: "Acme Studio", availableProviders: [] }),
-          stderr: "",
-        };
+        return { exitCode: 0, stdout: JSON.stringify({ authenticated: true, providerId: 101, publicProviderId: ISSUER }), stderr: "" };
+      }
+      if (cmd === "web api-keys list" && args.includes("__daex_enumerate_providers__")) {
+        return { exitCode: 2, stdout: "", stderr: `(available: 101 / ${ISSUER} / Acme Studio)` };
       }
       if (cmd === "web api-keys list") {
         return {
@@ -449,33 +867,112 @@ describe("Apple ID 1-click onboarding & asc project skills", () => {
         };
       }
       if (cmd === "web api-keys create") {
-        createCalled = true;
-        return { exitCode: 1, stdout: "", stderr: "403 FORBIDDEN: Admin role required" };
+        const outDir = args[args.indexOf("--output-dir") + 1]!;
+        const p8Path = path.join(outDir, "AuthKey_MINTD12345.p8");
+        fs.writeFileSync(p8Path, `${PEM}\n`, { mode: 0o600 });
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ keyId: "MINTD12345", issuerId: ISSUER, p8Path, name: "DAEX" }),
+          stderr: "",
+        };
       }
       return { exitCode: 1, stdout: "", stderr: "" };
     };
 
+    const service = createAppStoreConnectService({
+      vault: () => vault,
+      accountUserId: () => "user-1",
+      device: () => device.store,
+      resolveBinaryPath: async () => "/fake/asc",
+      webRunner: runner,
+      check: async () => {
+        if (releaseVerify) {
+          await new Promise<void>((resolve) => {
+            const prev = releaseVerify;
+            releaseVerify = () => {
+              prev?.();
+              resolve();
+            };
+          });
+        }
+        if (verifyShouldFail) {
+          return { ok: false, failure: { kind: "timeout", message: "Apple timed out." } };
+        }
+        return { ok: true };
+      },
+      prepare: () => {},
+    });
+
+    // H9: Verify failure preserves the newly created key in encrypted pending storage and names the Key ID.
+    verifyShouldFail = true;
+    const s1 = await service.appleIdStart({ appleId: "dev@example.com", password: "pw" });
+    expect(s1.phase).toBe("needs_team");
+    const s2 = await service.appleIdSelectTeam({ sessionId: s1.sessionId, publicProviderId: ISSUER });
+    expect(s2.phase).toBe("existing_key");
+    const s3 = await service.appleIdConfirmCreate({ sessionId: s1.sessionId });
+    expect(s3.phase).toBe("error");
+    expect(s3.createdKey?.keyId).toBe("MINTD12345");
+    expect(s3.error).toContain("MINTD12345");
+    const pendingRaw = device.values.get(APP_STORE_CONNECT_PENDING_DEVICE_KEY);
+    expect(pendingRaw).toBeTruthy();
+    expect(JSON.parse(pendingRaw!).MINTD12345?.keyId).toBe("MINTD12345");
+    expect(service.getStatus().pendingKeys?.map((k) => k.keyId)).toEqual(["MINTD12345"]);
+    expect(rows.size).toBe(0);
+
+    // Cross-account isolation: another DAEX account on this computer cannot see or import account A's pending key.
+    const otherAccountService = createAppStoreConnectService({
+      vault: () => vault,
+      accountUserId: () => "user_other",
+      device: () => device.store,
+      check: async () => ({ ok: true }),
+      prepare: () => {},
+    });
+    expect(otherAccountService.getStatus().pendingKeys).toBeUndefined();
+    await expect(otherAccountService.connect({ pendingKeyId: "MINTD12345" })).rejects.toThrow(/not found/);
+
+    // H9 recovery: connect({ pendingKeyId }) verifies, saves, and clears the pending key once server revision is confirmed.
+    verifyShouldFail = false;
+    const recovered = await service.connect({ pendingKeyId: "MINTD12345" });
+    expect(recovered.connected).toBe(true);
+    expect(recovered.keyId).toBe("MINTD12345");
+    expect(device.values.get(APP_STORE_CONNECT_PENDING_DEVICE_KEY)).toBeUndefined();
+    rows.clear();
+
+    // H8: Cancel during verifying_key aborts persistence even when Apple check subsequently resolves!
+    verifyShouldFail = false;
+    device.values.clear();
+    let resolvePendingCheck!: () => void;
+    let notifyCheckStarted!: () => void;
+    const checkStarted = new Promise<void>((resolve) => {
+      notifyCheckStarted = resolve;
+    });
     const manager = createAppleIdSignInManager({
       resolveBinaryPath: async () => "/fake/asc",
       runner,
       tempRoot,
-      saveMintedCredential: async () => emptyAppStoreConnectStatus({ connected: true }),
+      saveMintedCredential: async (cred, opts) => {
+        notifyCheckStarted();
+        await new Promise<void>((resolve) => {
+          resolvePendingCheck = resolve;
+        });
+        if (opts.signal?.aborted) throw new Error("cancelled");
+        rows.set(APP_STORE_CONNECT_VAULT_KEY, { value: encodeAppStoreConnectCredential(cred), revision: "r99" });
+        return emptyAppStoreConnectStatus({ connected: true });
+      },
     });
-
-    const started = await manager.start({ appleId: "dev@example.com", password: "pw" });
-    expect(started.phase).toBe("existing_key");
-    expect(started.existingKey?.keyId).toBe("EXIST12345");
-    expect(createCalled).toBe(false);
-
-    const failed = await manager.confirmCreateKey(started.sessionId);
-    expect(createCalled).toBe(true);
-    expect(failed.phase).toBe("error");
-    expect(failed.errorKind).toBe("not_admin");
-    expect(failed.suggestManualP8).toBe(true);
+    const c1 = await manager.start({ appleId: "dev@example.com", password: "pw" });
+    const c2 = await manager.selectTeam(c1.sessionId, ISSUER);
+    expect(c2.phase).toBe("existing_key");
+    const confirmPromise = manager.confirmCreateKey(c1.sessionId);
+    await checkStarted;
+    await manager.cancel(c1.sessionId);
+    resolvePendingCheck();
+    await confirmPromise;
+    expect(rows.size).toBe(0);
     expect(fs.readdirSync(tempRoot)).toEqual([]);
   });
 
-  it("syncs allowlisted asc skills with DAEX preamble and refuses to overwrite project skills or traverse outside root", async () => {
+  it("syncs allowlisted asc skills atomically and preserves user-created and user-modified skill folders (H13)", async () => {
     const allowlist = new Set<string>(ASC_ALLOWLISTED_SKILLS);
     expect(allowlist.has("asc-cli-usage")).toBe(false);
     expect(allowlist.has("asc-signing-setup")).toBe(false);
@@ -515,5 +1012,15 @@ describe("Apple ID 1-click onboarding & asc project skills", () => {
     expect(fs.readFileSync(path.join(project, ".daex", "skills", "asc-build-lifecycle", "SKILL.md"), "utf8")).toContain(
       "DAEX routing and credentials win",
     );
+
+    // H13: If the user edits a DAEX-managed skill and a new sync runs, their modification is preserved.
+    const managedFile = path.join(project, ".daex", "skills", "asc-build-lifecycle", "SKILL.md");
+    fs.writeFileSync(managedFile, "user customized build lifecycle notes\n");
+    const manifestPath = path.join(project, ".daex", "skills", ".daex-asc-skills.json");
+    const m = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as { commit: string; skills: string[]; source: string; hashes?: Record<string, string> };
+    fs.writeFileSync(manifestPath, JSON.stringify({ ...m, commit: "older-commit" }));
+    const third = await syncAscProjectSkills(project, { cacheDir });
+    expect(third.skipped).toContain("asc-build-lifecycle");
+    expect(fs.readFileSync(managedFile, "utf8")).toBe("user customized build lifecycle notes\n");
   });
 });

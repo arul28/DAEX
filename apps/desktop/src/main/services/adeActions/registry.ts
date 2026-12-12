@@ -5232,10 +5232,15 @@ const appStoreConnectServices = new WeakMap<AccountDomainRuntime, AppStoreConnec
 export function appStoreConnectServiceFor(runtime: AccountDomainRuntime): AppStoreConnectService {
   let service = appStoreConnectServices.get(runtime);
   if (!service) {
+    const readAccountUserId = (): string | null => {
+      const status = runtime.accountAuthService?.getStatus();
+      return status?.signedIn ? status.userId?.trim() || null : null;
+    };
     service = createAppStoreConnectService({
-      vault: () => (runtime.accountVaultStore && runtime.accountAuthService?.getStatus().signedIn === true
+      vault: () => (runtime.accountVaultStore && readAccountUserId() != null
         ? runtime.accountVaultStore
         : null),
+      accountUserId: readAccountUserId,
       device: () => cloudMachineStore(),
       logger: runtime.logger,
       record: (action, outcome) => captureAppStoreConnectAnalytics({
@@ -5247,6 +5252,24 @@ export function appStoreConnectServiceFor(runtime: AccountDomainRuntime): AppSto
     appStoreConnectServices.set(runtime, service);
   }
   return service;
+}
+
+/**
+ * Project action surface for App Store Connect: strips local-only Apple ID
+ * sign-in lifecycle actions so they are exclusively reachable via the local
+ * machine account service (`appStoreConnect.call`).
+ */
+function projectAppStoreConnectServiceFor(runtime: AccountDomainRuntime): OpaqueService | null {
+  const {
+    appleIdStart: _start,
+    appleIdStatus: _status,
+    appleIdSubmitCode: _submitCode,
+    appleIdSelectTeam: _selectTeam,
+    appleIdConfirmCreate: _confirmCreate,
+    appleIdCancel: _cancel,
+    ...projectActions
+  } = appStoreConnectServiceFor(runtime);
+  return toService(projectActions);
 }
 
 /** The account vault's cloud sign-in items, or null when signed out of ADE (cloudSignInStore.ts). */
@@ -6722,7 +6745,7 @@ export function getAdeActionDomainServices(
     mac_apps: buildMacAppsDomainService(runtime),
     composio_apps: buildComposioAppsDomainService(runtime),
     integration_connect: buildIntegrationConnectDomainService(runtime),
-    app_store_connect: toService(appStoreConnectServiceFor(runtime)),
+    app_store_connect: projectAppStoreConnectServiceFor(runtime),
     ...(() => {
       const cloudBundle = buildCloudDomainBundle(runtime);
       return {

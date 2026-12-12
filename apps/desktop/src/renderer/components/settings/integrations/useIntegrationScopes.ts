@@ -263,11 +263,18 @@ export function useIntegrationScopes(): IntegrationScopesState {
       return a.name.localeCompare(b.name);
     });
 
+    const openLocalKey = openProjectRoot ? normalizeLocalProjectKey(openProjectRoot) : null;
     const keys = current
-      ? [...new Set([current.key, ...(current.aliases ?? []), ...(openRepoKey ? [openRepoKey] : [])])]
-      : openRepoKey
-        ? [openRepoKey]
-        : [];
+      ? [...new Set([
+          current.key,
+          ...(current.aliases ?? []),
+          ...(openRepoKey ? [openRepoKey] : []),
+          ...(openLocalKey ? [openLocalKey] : []),
+        ])]
+      : [...new Set([
+          ...(openRepoKey ? [openRepoKey] : []),
+          ...(openLocalKey ? [openLocalKey] : []),
+        ])];
 
     return { projects: options, currentProject: current, currentProjectKeys: keys };
   }, [accountProjectsState, openProjectName, openProjectOrigin, openProjectRoot]);

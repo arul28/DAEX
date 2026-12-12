@@ -1838,6 +1838,8 @@ export type CrossMachineMachineLanes = {
   machineName: string;
   /** Remote-runtime target id used to address the machine. */
   targetId: string | null;
+  /** Account-directory machine key when known (for explicit deeplink ownership matching). */
+  accountMachineKey?: string | null;
   /** The machine's own project id for the repo the active tab is showing. */
   projectId: string | null;
   /** Complete call-routing target for this checkout, even without a project tab. */
@@ -2143,6 +2145,7 @@ export type AppState = {
     machineId: string;
     machineName: string;
     targetId?: string | null;
+    accountMachineKey?: string | null;
     projectId?: string | null;
     binding?: OpenProjectBinding | null;
     online?: boolean;
@@ -3266,10 +3269,13 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       const priorFailedReads = reconnected ? 0 : previous?.failedReads ?? 0;
       const computerGone = entry.computerGone !== undefined ? entry.computerGone : previous?.computerGone === true;
       const heldStamps = previous ? unpublishedSyncStamps.get(machineId) : undefined;
+      const accountMachineKey =
+        entry.accountMachineKey !== undefined ? entry.accountMachineKey : previous?.accountMachineKey ?? null;
       const next: CrossMachineMachineLanes = {
         machineId,
         machineName: entry.machineName.trim() || previous?.machineName || machineId,
         targetId: entry.targetId !== undefined ? entry.targetId : previous?.targetId ?? null,
+        ...(accountMachineKey ? { accountMachineKey } : {}),
         projectId: entry.projectId !== undefined ? entry.projectId : previous?.projectId ?? null,
         binding,
         online,

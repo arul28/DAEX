@@ -884,9 +884,13 @@ export type AppNavigationTarget =
       /** With `savedCopy`: the chat to open from its saved copy once the tab is open. */
       sessionId?: string | null;
       laneId?: string | null;
+      event?: number | null;
+      offset?: number | null;
       savedCopy?: boolean;
       /** With `savedCopy`: the chat's repository (`host/owner/name`), so a tab already showing it opens the chat in place. */
       projectKey?: string | null;
+      /** With `savedCopy`: the computer that owns the saved chat, so readiness matches only that machine. */
+      accountMachineKey?: string | null;
     }
   | {
       kind: "files-external";

@@ -115,6 +115,10 @@ export async function uploadAccountItems<TPending extends AccountCachePending, T
     if (!group.length) continue;
     const outcome = await putIsolated(group, args.maxBatch, args.put);
     for (const { batch, result } of outcome.landed) {
+      if (!result.results && result.updatedAt == null) {
+        error = new Error("Account relay returned an incomplete write response.");
+        break;
+      }
       checkedConflicts = Boolean(result.results) || checkedConflicts === true;
       let wrote = false;
       batch.forEach((entry, index) => {

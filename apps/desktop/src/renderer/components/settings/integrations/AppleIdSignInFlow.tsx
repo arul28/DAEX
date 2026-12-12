@@ -71,6 +71,7 @@ export function AppleIdSignInFlow({
   onConnected,
   onSwitchToManual,
   onSigningInChange,
+  onCancelStarted,
 }: {
   variant: "card" | "settings";
   projectKey?: string | null;
@@ -80,6 +81,8 @@ export function AppleIdSignInFlow({
   onConnected: (status: AppStoreConnectStatus) => void;
   onSwitchToManual?: (prefill?: ManualP8Prefill) => void;
   onSigningInChange?: (active: boolean) => void;
+  /** Notifies the parent of the in-flight cancel promise so switching tabs cannot overlap with `.p8` submission. */
+  onCancelStarted?: (promise: Promise<unknown>) => void;
 }) {
   const api = window.ade?.appStoreConnect;
   const canUseAppleId = Boolean(api?.appleIdStart && api?.appleIdStatus && api?.appleIdSubmitCode);
@@ -94,37 +97,94 @@ export function AppleIdSignInFlow({
   const [submitting, setSubmitting] = useState(false);
 
   const completedRef = useRef(false);
+  const mountedRef = useRef(true);
+  const opGenRef = useRef(0);
   const onConnectedRef = useRef(onConnected);
   onConnectedRef.current = onConnected;
+  const onSigningInChangeRef = useRef(onSigningInChange);
+  onSigningInChangeRef.current = onSigningInChange;
+  const onCancelStartedRef = useRef(onCancelStarted);
+  onCancelStartedRef.current = onCancelStarted;
 
   const sessionId = snapshot?.sessionId ?? null;
   const phase = snapshot?.phase ?? null;
   const active = Boolean(sessionId && phase && phase !== "completed" && phase !== "cancelled" && phase !== "error");
 
   useEffect(() => {
-    onSigningInChange?.(active || submitting);
-  }, [active, onSigningInChange, submitting]);
+    onSigningInChangeRef.current?.(active || submitting);
+  }, [active, submitting]);
 
-  // Cancel any live session on unmount so temp files and child processes are wiped immediately.
+  const cancelSessionId = useCallback((id: string | null | undefined) => {
+    if (!id) return;
+    const cancelFn = window.ade?.appStoreConnect?.appleIdCancel;
+    if (!cancelFn) return;
+    const promise = cancelFn(id).catch(() => undefined);
+    onCancelStartedRef.current?.(promise);
+  }, []);
+
+  // Cancel any live or in-flight starting session on unmount so temp files and child processes are wiped immediately,
+  // and always reset parent signing-in state so switching tabs never leaves the card stuck.
   const sessionIdRef = useRef<string | null>(null);
-  sessionIdRef.current = active ? sessionId : null;
+  const startPromiseRef = useRef<Promise<AppleIdSignInSnapshot | null> | null>(null);
+  const cancelLiveOrStarting = useCallback((fallbackId?: string | null) => {
+    const liveId = sessionIdRef.current ?? fallbackId ?? null;
+    sessionIdRef.current = null;
+    if (liveId) {
+      cancelSessionId(liveId);
+    }
+    const pendingStart = startPromiseRef.current;
+    startPromiseRef.current = null;
+    if (pendingStart) {
+      const cancelFn = window.ade?.appStoreConnect?.appleIdCancel;
+      const promise = pendingStart
+        .then((started) => {
+          if (started?.sessionId && started.sessionId !== liveId && cancelFn) {
+            return cancelFn(started.sessionId).catch(() => undefined);
+          }
+          return undefined;
+        })
+        .catch(() => undefined);
+      onCancelStartedRef.current?.(promise);
+    }
+  }, [cancelSessionId]);
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      if (sessionIdRef.current) {
-        void window.ade?.appStoreConnect?.appleIdCancel?.(sessionIdRef.current).catch(() => undefined);
-      }
+      mountedRef.current = false;
+      opGenRef.current += 1;
+      onSigningInChangeRef.current?.(false);
+      cancelLiveOrStarting();
     };
+  }, [cancelLiveOrStarting]);
+
+  const clearSecrets = useCallback(() => {
+    setPassword("");
+    setShowPassword(false);
+    setCode("");
   }, []);
 
   const applySnapshot = useCallback((next: AppleIdSignInSnapshot) => {
+    const isTerminal = next.phase === "error" || next.phase === "cancelled" || next.phase === "completed";
+    sessionIdRef.current = isTerminal ? null : (next.sessionId ?? null);
     setSnapshot(next);
-    if (next.phase === "completed" && next.status && !completedRef.current) {
+    if (next.phase === "error" || next.phase === "cancelled") {
+      clearSecrets();
+    } else if (next.phase === "completed" && next.status && !completedRef.current) {
       completedRef.current = true;
-      setPassword("");
-      setCode("");
+      clearSecrets();
       onConnectedRef.current(next.status);
+    } else if (
+      next.phase === "needs_team"
+      || next.phase === "existing_key"
+      || next.phase === "checking_keys"
+      || next.phase === "creating_key"
+      || next.phase === "verifying_key"
+    ) {
+      // Login succeeded; password is never needed again in this flow.
+      setPassword("");
+      setShowPassword(false);
     }
-  }, []);
+  }, [clearSecrets]);
 
   // Poll while the local session is actively waiting on Apple or minting the key.
   const shouldPoll = Boolean(sessionId && phase && BUSY_PHASES.has(phase));
@@ -137,6 +197,8 @@ export function AppleIdSignInFlow({
         if (!cancelled) applySnapshot(next);
       } catch (err) {
         if (!cancelled) {
+          void api.appleIdCancel?.(sessionId).catch(() => undefined);
+          clearSecrets();
           setLocalError(err instanceof Error ? err.message : "Sign-in stopped unexpectedly.");
           setSnapshot(null);
         }
@@ -149,7 +211,7 @@ export function AppleIdSignInFlow({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [api, applySnapshot, sessionId, shouldPoll]);
+  }, [api, applySnapshot, clearSecrets, sessionId, shouldPoll]);
 
   const startSignIn = useCallback(async (options?: { method?: AppleIdTwoFactorMethod; phoneId?: number }) => {
     if (!api?.appleIdStart || submitting || disabled) return;
@@ -162,28 +224,56 @@ export function AppleIdSignInFlow({
       setLocalError("Enter your Apple ID password.");
       return;
     }
+    const gen = ++opGenRef.current;
     setLocalError(null);
     setSubmitting(true);
     completedRef.current = false;
+    let startPromise: Promise<AppleIdSignInSnapshot> | null = null;
     try {
-      if (sessionId) {
-        await api.appleIdCancel?.(sessionId).catch(() => undefined);
+      const prevSessionId = sessionIdRef.current ?? sessionId;
+      sessionIdRef.current = null;
+      if (prevSessionId) {
+        await api.appleIdCancel?.(prevSessionId).catch(() => undefined);
       }
-      const next = await api.appleIdStart({
+      if (!mountedRef.current || opGenRef.current !== gen) return;
+      startPromise = api.appleIdStart({
         appleId: trimmedEmail,
         password,
         method: options?.method ?? "auto",
         phoneId: options?.phoneId,
         projectKey: projectKey ?? null,
       });
+      startPromiseRef.current = startPromise;
+      const next = await startPromise;
+      const alreadyClaimedByCancel = startPromiseRef.current !== startPromise;
+      if (startPromiseRef.current === startPromise) {
+        startPromiseRef.current = null;
+      }
+      if (!mountedRef.current || opGenRef.current !== gen) {
+        if (!alreadyClaimedByCancel) {
+          cancelSessionId(next.sessionId);
+        }
+        return;
+      }
+      // Record the live sessionId synchronously BEFORE React renders so an
+      // unmount between this await and the next paint still cancels it cleanly.
+      const isTerminal = next.phase === "error" || next.phase === "cancelled" || next.phase === "completed";
+      sessionIdRef.current = isTerminal ? null : (next.sessionId ?? null);
       setCode("");
       applySnapshot(next);
     } catch (err) {
+      if (startPromise && startPromiseRef.current === startPromise) {
+        startPromiseRef.current = null;
+      }
+      if (!mountedRef.current || opGenRef.current !== gen) return;
+      clearSecrets();
       setLocalError(err instanceof Error ? err.message : "Could not start Apple sign-in.");
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current && opGenRef.current === gen) {
+        setSubmitting(false);
+      }
     }
-  }, [api, appleId, applySnapshot, disabled, password, projectKey, sessionId, submitting]);
+  }, [api, appleId, applySnapshot, cancelSessionId, clearSecrets, disabled, password, projectKey, sessionId, submitting]);
 
   const submitCode = useCallback(async () => {
     if (!api?.appleIdSubmitCode || !sessionId || submitting || disabled) return;
@@ -192,54 +282,71 @@ export function AppleIdSignInFlow({
       setLocalError("Enter all 6 digits.");
       return;
     }
+    const gen = opGenRef.current;
     setLocalError(null);
+    // Clear verification digits immediately upon submission so a later challenge starts empty.
+    setCode("");
     setSubmitting(true);
     try {
       const next = await api.appleIdSubmitCode({ sessionId, code: digits });
+      if (!mountedRef.current || opGenRef.current !== gen) return;
       applySnapshot(next);
     } catch (err) {
+      if (!mountedRef.current || opGenRef.current !== gen) return;
       setLocalError(err instanceof Error ? err.message : "Could not verify that code.");
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current && opGenRef.current === gen) {
+        setSubmitting(false);
+      }
     }
   }, [api, applySnapshot, code, disabled, sessionId, submitting]);
 
   const pickTeam = useCallback(async (publicProviderId: string) => {
     if (!api?.appleIdSelectTeam || !sessionId || submitting || disabled) return;
+    const gen = opGenRef.current;
     setLocalError(null);
     setSubmitting(true);
     try {
       const next = await api.appleIdSelectTeam({ sessionId, publicProviderId });
+      if (!mountedRef.current || opGenRef.current !== gen) return;
       applySnapshot(next);
     } catch (err) {
+      if (!mountedRef.current || opGenRef.current !== gen) return;
       setLocalError(err instanceof Error ? err.message : "Could not select that team.");
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current && opGenRef.current === gen) {
+        setSubmitting(false);
+      }
     }
   }, [api, applySnapshot, disabled, sessionId, submitting]);
 
   const confirmCreate = useCallback(async () => {
     if (!api?.appleIdConfirmCreate || !sessionId || submitting || disabled) return;
+    const gen = opGenRef.current;
     setLocalError(null);
     setSubmitting(true);
     try {
       const next = await api.appleIdConfirmCreate({ sessionId });
+      if (!mountedRef.current || opGenRef.current !== gen) return;
       applySnapshot(next);
     } catch (err) {
+      if (!mountedRef.current || opGenRef.current !== gen) return;
       setLocalError(err instanceof Error ? err.message : "Could not create a new key.");
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current && opGenRef.current === gen) {
+        setSubmitting(false);
+      }
     }
   }, [api, applySnapshot, disabled, sessionId, submitting]);
 
   const reset = useCallback(() => {
-    if (sessionId) {
-      void api?.appleIdCancel?.(sessionId).catch(() => undefined);
-    }
+    opGenRef.current += 1;
+    cancelLiveOrStarting(sessionId);
+    setSubmitting(false);
     setSnapshot(null);
-    setCode("");
+    clearSecrets();
     setLocalError(null);
-  }, [api, sessionId]);
+  }, [cancelLiveOrStarting, clearSecrets, sessionId]);
 
   const lastCancelSignalRef = useRef(cancelSignal);
   useEffect(() => {
@@ -375,15 +482,20 @@ export function AppleIdSignInFlow({
     );
   }
 
-  // Step 2c: Choose Apple Developer team (only shown when > 1 team)
+  // Step 2c: Confirm or choose Apple Developer team before creating any key
   if (phase === "needs_team" && snapshot?.teams?.length) {
+    const singleTeam = snapshot.teams.length === 1;
     return (
       <div className="ade-asc-flow" data-variant={variant} data-ph-block="true" data-testid="asc-apple-teams">
         <div className="ade-asc-step-head">
           <UsersThree size={15} weight="duotone" className="ade-asc-step-icon" aria-hidden />
           <div>
-            <div className="ade-asc-step-title">Choose your team</div>
-            <div className="ade-asc-step-sub">Select which Apple Developer team to connect.</div>
+            <div className="ade-asc-step-title">{singleTeam ? "Confirm your team" : "Choose your team"}</div>
+            <div className="ade-asc-step-sub">
+              {singleTeam
+                ? "Confirm this Apple Developer team before DAEX creates an Admin API key."
+                : "Select which Apple Developer team to connect."}
+            </div>
           </div>
         </div>
         <div className="ade-asc-choices">
@@ -408,19 +520,24 @@ export function AppleIdSignInFlow({
     );
   }
 
-  // Step 2d: Existing "DAEX" Admin key detected — never blindly duplicate
-  if (phase === "existing_key" && snapshot?.existingKey) {
-    const existing = snapshot.existingKey;
+  // Step 2d: Existing "DAEX" Admin key detected (or empty listing whose team-key
+  // check could not be confirmed) — never blindly create a duplicate key.
+  if (phase === "existing_key" && snapshot) {
+    const existing = snapshot.existingKey ?? null;
     return (
       <div className="ade-asc-flow" data-variant={variant} data-ph-block="true" data-testid="asc-apple-existing-key">
         <div className="ade-asc-step-head">
           <Key size={15} weight="duotone" className="ade-asc-step-icon" aria-hidden />
           <div>
             <div className="ade-asc-step-title">
-              This team already has a DAEX key ({existing.keyId})
+              {existing
+                ? `This team already has a DAEX key (${existing.keyId})`
+                : "Confirm creating a new Admin API key"}
             </div>
             <div className="ade-asc-step-sub">
-              Apple only lets you download a key once. Create a fresh key, or switch to .p8 if you have that file.
+              {existing
+                ? "Apple only lets you download a key once. Create a fresh key, or switch to .p8 if you have that file."
+                : "Apple returned no team keys (existing keys could not be confirmed). Create a new Admin API key, or switch to .p8 if you already have one."}
             </div>
           </div>
         </div>
@@ -442,7 +559,11 @@ export function AppleIdSignInFlow({
               disabled={submitting}
               data-testid="asc-apple-reuse-p8"
               onClick={() => {
-                const prefill = { keyId: existing.keyId, issuerId: snapshot.issuerId };
+                const prefill = existing
+                  ? { keyId: existing.keyId, issuerId: snapshot.issuerId }
+                  : snapshot.issuerId
+                    ? { issuerId: snapshot.issuerId }
+                    : undefined;
                 reset();
                 onSwitchToManual(prefill);
               }}
@@ -585,7 +706,11 @@ export function AppleIdSignInFlow({
               type="button"
               className="ade-asc-secondary ade-asc-secondary-sm"
               onClick={() => {
-                const prefill = snapshot?.issuerId ? { issuerId: snapshot.issuerId } : undefined;
+                const prefill = snapshot?.createdKey
+                  ? { keyId: snapshot.createdKey.keyId, issuerId: snapshot.createdKey.issuerId }
+                  : snapshot?.issuerId
+                    ? { issuerId: snapshot.issuerId }
+                    : undefined;
                 reset();
                 onSwitchToManual(prefill);
               }}

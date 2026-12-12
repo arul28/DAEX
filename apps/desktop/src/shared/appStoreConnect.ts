@@ -17,12 +17,24 @@ import type { WhereScope } from "./whereScope";
 export const APP_STORE_CONNECT_VAULT_SCOPE = "all" as const;
 export const APP_STORE_CONNECT_VAULT_KIND = "integration" as const;
 export const APP_STORE_CONNECT_VAULT_KEY = "appstore" as const;
+/** Matches push-relay `MAX_VALUE_CHARS_BY_KIND` for `integration` items. */
+export const APP_STORE_CONNECT_MAX_VAULT_VALUE_CHARS = 64_000;
+/**
+ * Companion vault key holding additional teams and per-project bindings.
+ * Keeping extra teams separate from `appstore` guarantees older single-key
+ * desktop versions cannot erase additional teams or bindings during Verify.
+ */
+export const APP_STORE_CONNECT_TEAMS_VAULT_KEY = "appstore_teams" as const;
 
 /**
  * Where a signed-out computer keeps the key: its own encrypted credential
  * file, never synced. Signing in and connecting again moves it to the account.
  */
 export const APP_STORE_CONNECT_DEVICE_KEY = "app-store-connect" as const;
+/** Companion device key for additional teams and per-project bindings. */
+export const APP_STORE_CONNECT_TEAMS_DEVICE_KEY = "app-store-connect-teams" as const;
+/** Encrypted pending storage for a newly minted one-time Apple `.p8` key awaiting verification/save. */
+export const APP_STORE_CONNECT_PENDING_DEVICE_KEY = "app-store-connect-pending" as const;
 
 /** The stored JSON value for a single App Store Connect team key. */
 export type AppStoreConnectVaultCredential = {
@@ -94,6 +106,13 @@ export type AppleIdExistingKeyInfo = {
   roles: string[];
 };
 
+export type AppleIdCreatedKeyInfo = {
+  keyId: string;
+  issuerId: string;
+  keyName: string;
+  teamName?: string | null;
+};
+
 export type AppleIdSignInErrorKind =
   | "not_admin"
   | "locked"
@@ -135,6 +154,8 @@ export type AppleIdSignInSnapshot = {
   teamName?: string | null;
   /** Existing active DAEX key on the team when `phase === "existing_key"`. */
   existingKey?: AppleIdExistingKeyInfo | null;
+  /** Newly created Apple key when verification/saving failed or was interrupted (for recovery/revocation). */
+  createdKey?: AppleIdCreatedKeyInfo | null;
   /** Issuer ID / public provider ID when known (lets `.p8` fallback prefill). */
   issuerId?: string | null;
   /** Plain-English error message when `phase === "error"`. */
@@ -243,7 +264,7 @@ export function keyNameFromFileName(fileName: string | null | undefined): string
   return base ? base.slice(0, 80) : null;
 }
 
-export type AppStoreConnectConnectArgs = {
+export type AppStoreConnectP8ConnectArgs = {
   keyId: string;
   issuerId: string;
   privateKeyPem: string;
@@ -253,6 +274,28 @@ export type AppStoreConnectConnectArgs = {
   addTeam?: boolean;
   /** Optional project key to bind this team to upon connecting. */
   projectKey?: string | null;
+  /** When true while signed in, explicitly migrate existing device-only teams and bindings into the account. */
+  migrateDeviceKeys?: boolean;
+  pendingKeyId?: null;
+};
+
+export type AppStoreConnectPendingConnectArgs = {
+  /** Recover and verify a previously minted pending key stored encrypted on this computer by Key ID. */
+  pendingKeyId: string;
+  addTeam?: boolean;
+  projectKey?: string | null;
+  migrateDeviceKeys?: boolean;
+};
+
+export type AppStoreConnectConnectArgs = AppStoreConnectP8ConnectArgs | AppStoreConnectPendingConnectArgs;
+
+/** Safe public summary of a newly minted key preserved encrypted on this computer pending recovery. Never includes privateKeyPem. */
+export type AppStoreConnectPendingKeySummary = {
+  keyId: string;
+  issuerId: string;
+  keyName: string | null;
+  teamName: string | null;
+  createdAt: string;
 };
 
 function text(value: unknown): string {
@@ -311,16 +354,31 @@ export function normalizeAppStoreConnectTeamId(issuerId: string): string {
   return issuerId.trim().toLowerCase();
 }
 
+/**
+ * Canonical project scope key for App Store Connect project-team bindings.
+ * Normalizes `local:` Windows backslashes and trailing slashes so Settings and
+ * `daex asc` always agree across platforms and still match legacy entries.
+ */
+export function normalizeAppStoreConnectProjectKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.toLowerCase().startsWith("local:")) {
+    const body = trimmed.slice(6).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    return body ? `local:${body}` : "";
+  }
+  return trimmed.toLowerCase();
+}
+
 function decodeCredentialRecord(record: Record<string, unknown>): AppStoreConnectVaultCredential | null {
-  const keyId = typeof record.keyId === "string" ? record.keyId.trim() : "";
-  const issuerId = typeof record.issuerId === "string" ? record.issuerId.trim() : "";
-  const privateKeyPem = typeof record.privateKeyPem === "string" ? record.privateKeyPem : "";
-  if (!keyId || !issuerId || !privateKeyPem.includes(PEM_BEGIN)) return null;
+  const keyIdCheck = normalizeAppStoreConnectKeyId(typeof record.keyId === "string" ? record.keyId : "");
+  const issuerIdCheck = normalizeAppStoreConnectIssuerId(typeof record.issuerId === "string" ? record.issuerId : "");
+  const pemCheck = normalizeAppStoreConnectPem(typeof record.privateKeyPem === "string" ? record.privateKeyPem : "");
+  if (!keyIdCheck.ok || !issuerIdCheck.ok || !pemCheck.ok) return null;
   const teamName = typeof record.teamName === "string" && record.teamName.trim() ? record.teamName.trim() : null;
   return {
-    keyId,
-    issuerId,
-    privateKeyPem,
+    keyId: keyIdCheck.value,
+    issuerId: issuerIdCheck.value,
+    privateKeyPem: pemCheck.value,
     keyName: typeof record.keyName === "string" && record.keyName.trim() ? record.keyName.trim() : null,
     ...(teamName ? { teamName } : {}),
     ...(typeof record.verifiedAt === "string" && record.verifiedAt ? { verifiedAt: record.verifiedAt } : {}),
@@ -338,6 +396,193 @@ export function encodeAppStoreConnectCredential(credential: AppStoreConnectVault
   });
 }
 
+export type AppStoreConnectTeamsAddon = {
+  version: 1;
+  primaryTeamId?: string | null;
+  primaryKeyId?: string | null;
+  primaryTeamName?: string | null;
+  teams: AppStoreConnectTeamCredential[];
+  projectTeams: Record<string, string>;
+};
+
+/**
+ * Encodes the companion `appstore_teams` payload holding all connected teams
+ * and per-project bindings. Storing all teams (including the default team)
+ * guarantees that a partial two-row update (e.g. `setDefaultTeam` failing CAS
+ * on `appstore` after writing `appstore_teams`) can NEVER drop a team, while
+ * `primaryTeamId` + team membership lets merge ignore an orphaned companion
+ * left behind after a legacy single-key disconnect + unrelated reconnect.
+ * Returns `null` when only a single team is connected with no project bindings.
+ */
+export function encodeAppStoreConnectTeamsAddon(bundle: AppStoreConnectVaultBundle): string | null {
+  const primary = bundle.teams.find((t) => t.id === bundle.defaultTeamId) ?? bundle.teams[0];
+  if (!primary) return null;
+  const orderedTeams = [primary, ...bundle.teams.filter((t) => t.id !== primary.id)];
+  const validTeamIds = new Set(orderedTeams.map((t) => t.id));
+  const cleanBindings: Record<string, string> = {};
+  for (const [projectKey, teamId] of Object.entries(bundle.projectTeams ?? {})) {
+    const k = normalizeAppStoreConnectProjectKey(projectKey);
+    const v = normalizeAppStoreConnectTeamId(teamId);
+    if (k && validTeamIds.has(v)) cleanBindings[k] = v;
+  }
+  if (orderedTeams.length <= 1 && Object.keys(cleanBindings).length === 0) return null;
+  return JSON.stringify({
+    version: 1,
+    primaryTeamId: primary.id,
+    primaryKeyId: primary.keyId,
+    ...(primary.teamName ? { primaryTeamName: primary.teamName } : {}),
+    teams: orderedTeams.map((team) => ({
+      id: team.id,
+      keyId: team.keyId,
+      issuerId: team.issuerId,
+      privateKeyPem: team.privateKeyPem,
+      keyName: team.keyName ?? null,
+      ...(team.teamName ? { teamName: team.teamName } : {}),
+      ...(team.verifiedAt ? { verifiedAt: team.verifiedAt } : {}),
+    })),
+    ...(Object.keys(cleanBindings).length > 0 ? { projectTeams: cleanBindings } : {}),
+  });
+}
+
+export function decodeAppStoreConnectTeamsAddon(raw: string | null | undefined): AppStoreConnectTeamsAddon | null {
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const record = parsed as Record<string, unknown>;
+  if (record.version !== 1) return null;
+  if (!Array.isArray(record.teams)) return null;
+  const teamsById = new Map<string, AppStoreConnectTeamCredential>();
+  for (const entry of record.teams) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+    const decoded = decodeCredentialRecord(entry as Record<string, unknown>);
+    if (!decoded) return null;
+    const id = normalizeAppStoreConnectTeamId(decoded.issuerId);
+    if (!teamsById.has(id)) teamsById.set(id, { ...decoded, id });
+  }
+  const projectTeams: Record<string, string> = {};
+  if (record.projectTeams !== undefined) {
+    if (!record.projectTeams || typeof record.projectTeams !== "object" || Array.isArray(record.projectTeams)) {
+      return null;
+    }
+    for (const [projectKey, teamId] of Object.entries(record.projectTeams as Record<string, unknown>)) {
+      if (typeof teamId !== "string" || !teamId.trim()) return null;
+      const k = normalizeAppStoreConnectProjectKey(projectKey);
+      const v = normalizeAppStoreConnectTeamId(teamId);
+      if (!k || !v) return null;
+      projectTeams[k] = v;
+    }
+  }
+  const primaryTeamId = typeof record.primaryTeamId === "string" && record.primaryTeamId.trim()
+    ? normalizeAppStoreConnectTeamId(record.primaryTeamId)
+    : null;
+  const primaryKeyId = typeof record.primaryKeyId === "string" && record.primaryKeyId.trim()
+    ? record.primaryKeyId.trim().toUpperCase()
+    : null;
+  const primaryTeamName = typeof record.primaryTeamName === "string" && record.primaryTeamName.trim()
+    ? record.primaryTeamName.trim()
+    : null;
+  return {
+    version: 1,
+    primaryTeamId,
+    primaryKeyId,
+    primaryTeamName,
+    teams: [...teamsById.values()],
+    projectTeams,
+  };
+}
+
+/** True when a primary `appstore` row still uses the pre-split combined multi-team format. */
+export function isLegacyCombinedAppStoreConnectPayload(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    const hasTeams = Array.isArray(parsed.teams) && parsed.teams.length > 1;
+    const hasBindings = Boolean(
+      parsed.projectTeams
+      && typeof parsed.projectTeams === "object"
+      && !Array.isArray(parsed.projectTeams)
+      && Object.keys(parsed.projectTeams as Record<string, unknown>).length > 0,
+    );
+    return hasTeams || hasBindings;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Merges the primary `appstore` entry (always authoritative for the default
+ * team, including any single-key Verify update from an older desktop client)
+ * with the optional companion `appstore_teams` entry.
+ *
+ * If an older desktop client disconnected `appstore` and later connected an
+ * unrelated team without clearing `appstore_teams`, the primary team is absent
+ * from `addon.primaryTeamId` and `addon.teams`, so the orphaned companion is
+ * ignored rather than resurrecting disconnected teams.
+ */
+export function mergeAppStoreConnectVaultParts(
+  primaryRaw: string | null | undefined,
+  teamsRaw: string | null | undefined,
+): AppStoreConnectVaultBundle | null {
+  const primaryBundle = decodeAppStoreConnectVaultBundle(primaryRaw);
+  if (!primaryBundle) return null;
+  const addon = decodeAppStoreConnectTeamsAddon(teamsRaw);
+  if (!addon) return primaryBundle;
+
+  const primaryTeam = primaryBundle.teams.find((t) => t.id === primaryBundle.defaultTeamId) ?? primaryBundle.teams[0]!;
+  // Verify the primary row's exact (teamId, keyId) belongs to this companion:
+  // older desktop clients running Verify only update `verifiedAt` (never `keyId`),
+  // while a legacy disconnect + reconnect to the same issuer with a new key changes
+  // `keyId` and therefore ignores the orphaned companion cleanly.
+  const addonEntryForPrimary = addon.teams.find((team) => team.id === primaryTeam.id) ?? null;
+  const primaryKeyMatchesHeader = !addon.primaryKeyId
+    || addon.primaryTeamId !== primaryTeam.id
+    || addon.primaryKeyId === primaryTeam.keyId;
+  const primaryBelongsToAddon = primaryKeyMatchesHeader && (
+    addonEntryForPrimary
+      ? addonEntryForPrimary.keyId === primaryTeam.keyId
+      : (addon.primaryTeamId === primaryTeam.id && addon.primaryKeyId === primaryTeam.keyId)
+  );
+  if (!primaryBelongsToAddon) {
+    return primaryBundle;
+  }
+
+  const teamsById = new Map<string, AppStoreConnectTeamCredential>();
+  for (const team of primaryBundle.teams) {
+    const addonSame = addon.teams.find((candidate) => candidate.id === team.id);
+    const restoredName = !team.teamName
+      ? (addonSame?.teamName
+        ?? (team.id === primaryBundle.defaultTeamId && addon.primaryTeamId === team.id ? addon.primaryTeamName : null)
+        ?? null)
+      : team.teamName;
+    teamsById.set(team.id, restoredName ? { ...team, teamName: restoredName } : team);
+  }
+  for (const extra of addon.teams) {
+    if (!teamsById.has(extra.id)) {
+      teamsById.set(extra.id, extra);
+    }
+  }
+  const projectTeams: Record<string, string> = {};
+  for (const [k, v] of Object.entries(primaryBundle.projectTeams)) {
+    const nk = normalizeAppStoreConnectProjectKey(k);
+    if (nk && teamsById.has(v)) projectTeams[nk] = v;
+  }
+  for (const [k, v] of Object.entries(addon.projectTeams)) {
+    const nk = normalizeAppStoreConnectProjectKey(k);
+    if (nk && teamsById.has(v)) projectTeams[nk] = v;
+  }
+  return {
+    defaultTeamId: primaryBundle.defaultTeamId,
+    teams: [...teamsById.values()],
+    projectTeams,
+  };
+}
+
 /**
  * Encodes a single- or multi-team vault bundle while staying 100% compatible
  * with the legacy single-key JSON shape (top-level `keyId`, `issuerId`,
@@ -350,7 +595,7 @@ export function encodeAppStoreConnectVaultBundle(bundle: AppStoreConnectVaultBun
   const validTeamIds = new Set(orderedTeams.map((t) => t.id));
   const cleanBindings: Record<string, string> = {};
   for (const [projectKey, teamId] of Object.entries(bundle.projectTeams ?? {})) {
-    const k = projectKey.trim();
+    const k = normalizeAppStoreConnectProjectKey(projectKey);
     const v = normalizeAppStoreConnectTeamId(teamId);
     if (k && validTeamIds.has(v)) cleanBindings[k] = v;
   }
@@ -429,9 +674,10 @@ export function decodeAppStoreConnectVaultBundle(raw: string | null | undefined)
   if (record.projectTeams && typeof record.projectTeams === "object" && !Array.isArray(record.projectTeams)) {
     for (const [projectKey, teamId] of Object.entries(record.projectTeams as Record<string, unknown>)) {
       if (typeof teamId !== "string") continue;
+      const normalizedKey = normalizeAppStoreConnectProjectKey(projectKey);
       const normalizedTeamId = normalizeAppStoreConnectTeamId(teamId);
-      if (projectKey.trim() && teamsById.has(normalizedTeamId)) {
-        projectTeams[projectKey.trim()] = normalizedTeamId;
+      if (normalizedKey && teamsById.has(normalizedTeamId)) {
+        projectTeams[normalizedKey] = normalizedTeamId;
       }
     }
   }
@@ -472,7 +718,17 @@ export function resolveAppStoreConnectTeam(
     return { ok: false, reason: "not_found", matches: bundle.teams };
   }
   for (const key of options?.projectKeys ?? []) {
-    const boundTeamId = bundle.projectTeams[key.trim()];
+    const trimmed = key.trim();
+    const normalized = normalizeAppStoreConnectProjectKey(trimmed);
+    let boundTeamId = bundle.projectTeams[trimmed] ?? (normalized ? bundle.projectTeams[normalized] : undefined);
+    if (!boundTeamId && normalized) {
+      for (const [storedKey, storedTeamId] of Object.entries(bundle.projectTeams)) {
+        if (normalizeAppStoreConnectProjectKey(storedKey) === normalized) {
+          boundTeamId = storedTeamId;
+          break;
+        }
+      }
+    }
     if (!boundTeamId) continue;
     const bound = bundle.teams.find((team) => team.id === boundTeamId);
     if (bound) return { ok: true, team: bound };
@@ -516,6 +772,8 @@ export type AppStoreConnectStatus = {
   projectTeams?: Record<string, string>;
   /** Lightweight count of visible apps returned by the last check, when known. */
   appsCount?: number | null;
+  /** Newly minted keys preserved encrypted on this computer after an incomplete save/verify, available for recovery. */
+  pendingKeys?: AppStoreConnectPendingKeySummary[];
 };
 
 /** Why Apple (or the network) refused a check, in words the card and Settings show. */

@@ -984,6 +984,12 @@ async function runAppleLocalReleaseSerialized(
       "off_here",
     );
   }
+  if (credHere.state === "unreadable") {
+    throw new AppleLocalReleaseError(
+      `Your account's App Store Connect entry could not be read on this computer. Refresh or update ${BRAND.NAME} before releasing.`,
+      "not_connected",
+    );
+  }
   if (credHere.state === "unknown_team") {
     const detail = credHere.ambiguous
       ? `App Store Connect team "${credHere.selector}" matches multiple teams: ${credHere.available.join(", ")}. Pass the exact team name, Key ID, or Issuer ID.`

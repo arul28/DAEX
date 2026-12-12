@@ -13239,7 +13239,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           }
           return current;
         },
-        setProjectTeam: async (args: { projectKey: string; teamId: string | null }) => {
+        setProjectTeam: async (args: { projectKey: string; projectAliases?: readonly string[]; teamId: string | null }) => {
           const nextBindings = { ...(current.projectTeams ?? {}) };
           if (!args.teamId) delete nextBindings[args.projectKey];
           else nextBindings[args.projectKey] = args.teamId;

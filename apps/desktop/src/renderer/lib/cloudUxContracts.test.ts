@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { CloudMachine } from "../../shared/adeCloud";
 import type { RemoteRuntimeConnectionStatus } from "../../shared/types/remoteRuntime";
-import { describeAppleError } from "../components/apple/appleErrors";
+import { describeAppleError, makeAppleWakeRefusalError } from "../components/apple/appleErrors";
 import { inlineCodeWorkspacePath, looksLikeWorkspacePath } from "../components/chat/chatWorkspacePaths";
 import { shouldGateCloudTool } from "../components/terminals/cloudToolGate";
 import type { AdeCloudLaneComputer } from "../state/adeCloudLaneIndex";
@@ -34,6 +34,10 @@ describe("Bug B4: sleeping cloud simulator gating and backoff error routing", ()
     const describedBackoff = describeAppleError(genericBackoff);
     expect(describedBackoff.notice).toBe(true);
     expect(describedBackoff.action).toBe("reconnect");
+
+    // M13: Structured cloud wake refusal surfaces its exact server sentence.
+    const refusal = describeAppleError(makeAppleWakeRefusalError("You have used all your cloud hours this month."));
+    expect(refusal.sentence).toBe("You have used all your cloud hours this month.");
   });
 });
 
@@ -93,9 +97,88 @@ describe("Bug B6: deeplink auto-connect for online-but-unconnected cloud machine
       },
     );
 
-    expect(result).toEqual({ kind: "connected", machineKeys: ["mk-online"] });
+    expect(result).toEqual({ kind: "connected", machineKeys: ["mk-online"], targetIds: ["t-1"] });
     expect(connectMachine).toHaveBeenCalledTimes(1);
     expect(connectMachine).toHaveBeenCalledWith("mk-online", { background: true });
+  });
+
+  it("treats explicit accountMachineKey as authoritative (M8), paginates saved chats & recovers after failed live connect (M9), and respects lane replacement selection (M10)", async () => {
+    // M8: Explicit owner + another running box sharing laneId -> ONLY explicit owner is dialed.
+    const connectExplicit = vi.fn().mockResolvedValue({
+      ok: true,
+      address: { kind: "remote", machineKey: "mk-owner", targetId: "t-owner", name: "Owner" },
+    });
+    const rExplicit = await connectOnlineUnconnectedMachinesForTarget(
+      { laneId: "shared-lane", accountMachineKey: "mk-owner", repoOrigin: "github.com/org/repo" },
+      {
+        getConnectionSnapshot: async () => ({ connections: [] } as never),
+        listCloudMachines: async () => ({
+          state: "ok",
+          machines: [
+            { instanceId: "i1", machineKey: "mk-owner", state: "running", lane: { laneId: "shared-lane", laneName: "l", projectOrigin: "github.com/org/repo" } },
+            { instanceId: "i2", machineKey: "mk-other", state: "running", lane: { laneId: "shared-lane", laneName: "l", projectOrigin: "github.com/org/other" } },
+          ],
+        } as never),
+        listAccountMachines: async () => ({ state: "ok", machines: [] } as never),
+        listSavedChats: async () => ({ chats: [], nextCursor: null } as never),
+        connectMachine: connectExplicit,
+      },
+    );
+    expect(rExplicit).toEqual({ kind: "connected", machineKeys: ["mk-owner"], targetIds: ["t-owner"] });
+    expect(connectExplicit).toHaveBeenCalledTimes(1);
+
+    // M9: Paginated saved-chat lookup reaches past page 10, and recovers saved-copy when live connect fails!
+    const connectFailing = vi.fn().mockResolvedValue({ ok: false, reason: "unreachable", machineKey: "mk-flaky", message: "down" });
+    let savedPageCall = 0;
+    const listSavedPaged = vi.fn(async () => {
+      savedPageCall += 1;
+      if (savedPageCall < 11) {
+        return { chats: [{ chatId: `other-${savedPageCall}`, machineKey: "mk-flaky", laneId: "l1" }], nextCursor: `page-${savedPageCall + 1}` };
+      }
+      return { chats: [{ chatId: "sess-page11", machineKey: "mk-flaky", laneId: "l2" }], nextCursor: null };
+    });
+    const rFallback = await connectOnlineUnconnectedMachinesForTarget(
+      { sessionId: "sess-page11", accountMachineKey: "mk-flaky" },
+      {
+        getConnectionSnapshot: async () => ({ connections: [] } as never),
+        listCloudMachines: async () => ({
+          state: "ok",
+          machines: [{ instanceId: "i3", machineKey: "mk-flaky", state: "running" }],
+        } as never),
+        listAccountMachines: async () => ({ state: "ok", machines: [] } as never),
+        listSavedChats: listSavedPaged as never,
+        connectMachine: connectFailing,
+      },
+    );
+    expect(connectFailing).toHaveBeenCalledTimes(1);
+    expect(listSavedPaged).toHaveBeenCalledTimes(11);
+    expect(rFallback).toMatchObject({ kind: "saved-copy", sessionId: "sess-page11", laneId: "l2" });
+    expect(rFallback.kind === "saved-copy" ? rFallback.savedRow?.chatId : null).toBe("sess-page11");
+
+    // M10: Cold discovery uses `laneComputersOf` so an in-progress replacement box does not hijack the active lane.
+    const connectMove = vi.fn().mockResolvedValue({
+      ok: true,
+      address: { kind: "remote", machineKey: "mk-old", targetId: "t-old", name: "Old" },
+    });
+    const rMove = await connectOnlineUnconnectedMachinesForTarget(
+      { laneId: "moving-lane", repoOrigin: "github.com/org/repo" },
+      {
+        getConnectionSnapshot: async () => ({ connections: [] } as never),
+        listCloudMachines: async () => ({
+          state: "ok",
+          machines: [
+            { instanceId: "old-box", machineKey: "mk-old", state: "running", lane: { laneId: "moving-lane", laneName: "m", projectOrigin: "github.com/org/repo" } },
+            { instanceId: "new-box", machineKey: "mk-new", state: "running", replacesInstanceId: "old-box", lane: { laneId: "moving-lane", laneName: "m", projectOrigin: "github.com/org/repo" } },
+          ],
+        } as never),
+        listAccountMachines: async () => ({ state: "ok", machines: [] } as never),
+        listSavedChats: async () => ({ chats: [], nextCursor: null } as never),
+        connectMachine: connectMove,
+        matchesRepo: (a, b) => a === b,
+      },
+    );
+    expect(rMove).toEqual({ kind: "connected", machineKeys: ["mk-old"], targetIds: ["t-old"] });
+    expect(connectMove).toHaveBeenCalledTimes(1);
   });
 
   it("never wakes a sleeping cloud machine and falls back to saved-copy when a saved chat matches", async () => {
@@ -118,7 +201,8 @@ describe("Bug B6: deeplink auto-connect for online-but-unconnected cloud machine
     );
 
     expect(connectMachine).not.toHaveBeenCalled();
-    expect(result).toEqual({ kind: "saved-copy", sessionId: "sess-asleep", laneId: "lane-9" });
+    expect(result).toMatchObject({ kind: "saved-copy", sessionId: "sess-asleep", laneId: "lane-9" });
+    expect(result.kind === "saved-copy" ? result.savedRow?.chatId : null).toBe("sess-asleep");
   });
 
   it("checks saved-copy for a sleeping cloud machine even when accountMachineKey is explicit", async () => {
@@ -142,8 +226,9 @@ describe("Bug B6: deeplink auto-connect for online-but-unconnected cloud machine
     );
 
     expect(connectMachine).not.toHaveBeenCalled();
-    expect(listSavedChats).toHaveBeenCalledWith({ machineKey: "mk-asleep", limit: 200 });
-    expect(result).toEqual({ kind: "saved-copy", sessionId: "sess-explicit-asleep", laneId: "lane-11" });
+    expect(listSavedChats).toHaveBeenCalledWith({ machineKey: "mk-asleep", limit: 500 });
+    expect(result).toMatchObject({ kind: "saved-copy", sessionId: "sess-explicit-asleep", laneId: "lane-11" });
+    expect(result.kind === "saved-copy" ? result.savedRow?.chatId : null).toBe("sess-explicit-asleep");
   });
 
   it("skips connect when the target machine is already connected", async () => {
@@ -163,7 +248,9 @@ describe("Bug B6: deeplink auto-connect for online-but-unconnected cloud machine
     );
 
     expect(connectMachine).not.toHaveBeenCalled();
-    expect(result).toEqual({ kind: "none" });
+    // M8: When explicit owner is already connected under a distinct targetId, surface that
+    // targetId so the caller checks that exact live connection before saved-copy fallback.
+    expect(result).toEqual({ kind: "connected", machineKeys: ["mk-already"], targetIds: ["t-already"] });
   });
 });
 

@@ -35,6 +35,7 @@ import {
   isSavedChatsPin,
   rememberCloudConnectionTarget,
   replaceCloudConnectionTargets,
+  registerSavedChatLocation,
   replaceSavedChatLocations,
   savedChatLane,
   savedChatLocation,
@@ -47,6 +48,7 @@ import {
 import { sendThroughAdeCloudQueue } from "./adeCloudChatQueue";
 import { startAdeCloudRestingReads } from "./adeCloudRestingReads";
 import { isSavedTerminalSession, savedTerminalSession } from "./cloudSavedTerminals";
+import { subscribeAccountStatus } from "../lib/account";
 import { BRAND } from "../../shared/brand";
 
 /** Computers a reach found off the account (contract C2 `not_in_account`): gone, whatever the lists say. */
@@ -97,11 +99,51 @@ const deletedSince = new Map<string, number>();
 const deletedLaneKey = (laneId: string) => `lane\u0000${laneId}`;
 const deletedChatKey = (chatId: string) => `chat\u0000${chatId}`;
 
+/**
+ * Saved chat rows explicitly hydrated via on-demand paginated deeplink lookup
+ * (e.g. beyond the 10-page sidebar cap or belonging to a connected machine).
+ * Retained across subsequent sidebar refreshes for the matching project scope
+ * so refreshing page 1–10 never evicts an open hydrated saved chat or its read location.
+ */
+const MAX_HYDRATED_SAVED_CHATS = 50;
+let hydratedAccountUserId: string | null | undefined = undefined;
+let hydratedAccountGeneration = 0;
+const hydratedSavedChatRows = new Map<string, {
+  pinKey: string;
+  machineId: string;
+  location: SavedChatLocation;
+  row: RoutedSavedChatRow;
+  accountGeneration: number;
+}>();
+
+// Clear explicitly hydrated saved chats on every account change or sign-out so
+// rows from a prior account can never reappear when another account opens the same repo.
+subscribeAccountStatus((status) => {
+  const nextUserId = status?.signedIn ? (status.userId ?? null) : null;
+  if (hydratedAccountUserId !== undefined && hydratedAccountUserId !== nextUserId) {
+    hydratedAccountGeneration += 1;
+    hydratedSavedChatRows.clear();
+  }
+  hydratedAccountUserId = nextUserId;
+});
+
+/** Current account generation for guarding async saved-chat hydration replies across account switches. */
+export function currentSavedChatsAccountGeneration(): number {
+  return hydratedAccountGeneration;
+}
+
 /** The server confirmed these deletes: a read that started before them can't list them again. */
 export function noteCloudSavedChatsDeleted(deleted: { laneIds?: readonly string[]; chatIds?: Iterable<string> }): void {
   const tick = ++deleteTick;
-  for (const laneId of deleted.laneIds ?? []) deletedSince.set(deletedLaneKey(laneId), tick);
-  for (const chatId of deleted.chatIds ?? []) deletedSince.set(deletedChatKey(chatId), tick);
+  const deletedLanes = new Set(deleted.laneIds ?? []);
+  const deletedChats = new Set(deleted.chatIds ?? []);
+  for (const laneId of deletedLanes) deletedSince.set(deletedLaneKey(laneId), tick);
+  for (const chatId of deletedChats) deletedSince.set(deletedChatKey(chatId), tick);
+  for (const [key, entry] of hydratedSavedChatRows) {
+    if (deletedChats.has(entry.row.chatId) || (entry.row.laneId && deletedLanes.has(entry.row.laneId))) {
+      hydratedSavedChatRows.delete(key);
+    }
+  }
 }
 
 /** Whether a read that started at `startTick` predates the delete of this lane or chat. */
@@ -271,6 +313,75 @@ async function paginateSavedChats(
     cursor = next.nextCursor;
   }
   return { chats: [...merged.values()], nextCursor: cursor };
+}
+
+/**
+ * Hydrate a single saved chat row discovered via on-demand paginated lookup
+ * into the cross-machine union under its synthetic `cloud-saved:<machineKey>`
+ * slice, and register its saved-copy read location so Work opens it cleanly
+ * even if it sat past the sidebar's 10-page sync cap or belongs to an already-
+ * connected machine whose live list does not include that archived session.
+ */
+export function hydrateSavedChatRowInUnion(
+  row: CloudSavedChatRow,
+  options?: { accountGeneration?: number },
+): void {
+  if (options?.accountGeneration !== undefined && options.accountGeneration !== hydratedAccountGeneration) {
+    return;
+  }
+  const machineKey = row.machineKey?.trim();
+  if (!machineKey) return;
+  const store = rootAppStoreApi.getState();
+  const machineId = `${SAVED_CHATS_MACHINE_PREFIX}${machineKey}`;
+  const previous = store.crossMachineLanesByMachineId[machineId] ?? null;
+  const machineName = previous?.machineName ?? ADE_CLOUD_NAME;
+  const routed: RoutedSavedChatRow = { ...row };
+  const binding = previous?.binding ?? savedBinding(machineId, routed, machineName);
+  const session = savedChatSession(routed, false, true);
+  const lane = savedChatLane(routed);
+  const existingLanes = previous?.lanes ?? [];
+  const nextLanes = existingLanes.some((entry) => entry.id === lane.id)
+    ? existingLanes
+    : [...existingLanes, lane];
+  const nextSessions = [
+    ...(previous?.sessions ?? []).filter((entry) => entry.id !== session.id),
+    session,
+  ];
+  const location: SavedChatLocation = {
+    machineKey,
+    readMachineKey: routed.savedOnMachineKey ?? machineKey,
+    chatId: row.chatId,
+    machineId,
+    computerGone: false,
+    row,
+  };
+  const hydratedKey = `${machineId}\u0000${row.chatId}`;
+  hydratedSavedChatRows.delete(hydratedKey);
+  hydratedSavedChatRows.set(hydratedKey, {
+    pinKey: binding.key,
+    machineId,
+    location,
+    row: routed,
+    accountGeneration: hydratedAccountGeneration,
+  });
+  while (hydratedSavedChatRows.size > MAX_HYDRATED_SAVED_CHATS) {
+    const oldestKey = hydratedSavedChatRows.keys().next().value;
+    if (oldestKey === undefined) break;
+    hydratedSavedChatRows.delete(oldestKey);
+  }
+  registerSavedChatLocation(binding.key, location);
+  store.mergeCrossMachineLanes({
+    machineId,
+    machineName,
+    targetId: null,
+    accountMachineKey: machineKey,
+    projectId: binding.kind === "remote" ? binding.projectId : null,
+    binding,
+    online: false,
+    lanes: nextLanes,
+    sessions: nextSessions,
+    error: null,
+  });
 }
 
 export async function refreshCloudSavedChats(context: SavedChatsContext): Promise<void> {
@@ -711,6 +822,57 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
         sessions: [...priorSessions, ...rows.map(savedTerminalSession)],
         error: null,
       });
+    }
+    for (const [hydratedKey, entry] of hydratedSavedChatRows) {
+      if (entry.accountGeneration !== hydratedAccountGeneration || deletedAfter(startTick, entry.row.laneId, entry.row.chatId)) {
+        hydratedSavedChatRows.delete(hydratedKey);
+        continue;
+      }
+      const matchesContext = context.projectKey
+        ? Boolean(entry.row.projectKey && sameRepositoryNow(entry.row.projectKey, context.projectKey))
+        : Boolean(
+            context.projectId != null
+            && entry.row.projectId === context.projectId
+            && (!context.machineKey || sameMachineKey(context.machineKey, entry.location.machineKey)),
+          );
+      if (!matchesContext) continue;
+      keptSyntheticIds.add(entry.machineId);
+      savedSliceIds.add(entry.machineId);
+      const latestStore = rootAppStoreApi.getState();
+      const existingSlice = latestStore.crossMachineLanesByMachineId[entry.machineId] ?? null;
+      const machineName = existingSlice?.machineName ?? ADE_CLOUD_NAME;
+      const binding = existingSlice?.binding ?? savedBinding(entry.machineId, entry.row, machineName);
+      const effectivePinKey = binding.key;
+      const alreadyLocated = nextLocations.some(
+        (candidate) => candidate.pinKey === effectivePinKey && candidate.location.chatId === entry.location.chatId,
+      );
+      if (!alreadyLocated) {
+        nextLocations.push({ pinKey: effectivePinKey, location: entry.location });
+      }
+      if (!existingSlice || !existingSlice.sessions.some((s) => s.id === entry.row.chatId)) {
+        const session = savedChatSession(entry.row, entry.location.computerGone, true);
+        const lane = savedChatLane(entry.row);
+        const existingLanes = existingSlice?.lanes ?? [];
+        const nextLanes = existingLanes.some((candidate) => candidate.id === lane.id)
+          ? existingLanes
+          : [...existingLanes, lane];
+        const nextSessions = [
+          ...(existingSlice?.sessions ?? []).filter((candidate) => candidate.id !== session.id),
+          session,
+        ];
+        latestStore.mergeCrossMachineLanes({
+          machineId: entry.machineId,
+          machineName,
+          targetId: existingSlice?.targetId ?? null,
+          accountMachineKey: entry.location.machineKey,
+          projectId: binding.kind === "remote" ? binding.projectId : null,
+          binding,
+          online: false,
+          lanes: nextLanes,
+          sessions: nextSessions,
+          error: existingSlice?.error ?? null,
+        });
+      }
     }
     replaceSavedChatLocations(nextLocations);
     const staleSynthetic = Object.keys(store.crossMachineLanesByMachineId)
