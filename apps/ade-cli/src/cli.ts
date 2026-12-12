@@ -104,8 +104,23 @@ import {
   restingCloudChatLocation,
   type ChatLocateReport,
 } from "./cliChatLocate";
-import { cloudIphoneCommandRefusal, isDevicesCommand, runDevicesCommand, withChatDeviceChoice } from "./cliDevices";
-import { cloudIphoneHelpTail, cloudMachineAppleCommand, runCloudIphoneCommand, takeCloudRootFlags } from "./cliCloudIphone";
+// Lazy loaders for heavy CLI-only subcommand modules so `cli.cjs serve` (DAEX Brain)
+// skips evaluating them at startup.
+let cliDevicesModPromise: Promise<typeof import("./cliDevices")> | null = null;
+function loadCliDevices(): Promise<typeof import("./cliDevices")> {
+  return (cliDevicesModPromise ??= import("./cliDevices"));
+}
+let cliCloudIphoneModPromise: Promise<typeof import("./cliCloudIphone")> | null = null;
+function loadCliCloudIphone(): Promise<typeof import("./cliCloudIphone")> {
+  return (cliCloudIphoneModPromise ??= import("./cliCloudIphone"));
+}
+let proofPublishMod: typeof import("./proofPublish") | null = null;
+let proofPublishModPromise: Promise<typeof import("./proofPublish")> | null = null;
+async function loadProofPublish(): Promise<typeof import("./proofPublish")> {
+  if (proofPublishMod) return proofPublishMod;
+  proofPublishMod = await (proofPublishModPromise ??= import("./proofPublish"));
+  return proofPublishMod;
+}
 import { assertAppleReleasePlatform, formatAppleReleaseText, parseAppleReleaseFlags } from "./cliAppleRelease";
 import {
   isNoneValue,
@@ -157,10 +172,7 @@ import {
   runDeeplinkCommandAsync,
   type LinkEnvelopeContext,
 } from "./commands/deeplinks";
-import {
-  CliSkillUsageError,
-  runSkillCommand,
-} from "./commands/skill";
+// `./commands/skill` and `./commands/reportIssue` are loaded lazily inside their command handlers.
 import {
   readInstalledDesktopVersion,
   resolveDefaultDesktopAppName,
@@ -168,15 +180,7 @@ import {
   type DoctorRow,
 } from "./commands/doctor";
 import { formatProxyStatus } from "./commands/proxy";
-import {
-  buildCliDiagnosticReport,
-  buildReportIssuePayload,
-  describeDiagnosticUpload,
-  openPublicIssue,
-  publicIssueUrlForSend,
-  saveDiagnosticReportCopy,
-  sendDiagnosticReport,
-} from "./commands/reportIssue";
+
 import {
   formatTriageText,
   parseTriageProviderName,
@@ -282,16 +286,10 @@ import { buildWebClientPairUrl, withWebSignInSurface } from "../../desktop/src/s
 import { abbreviatePathTail } from "../../desktop/src/shared/pathDisplay";
 import { isUuid } from "../../desktop/src/shared/uuid";
 import { proofCitationMarkdown } from "../../desktop/src/shared/proofCitation";
-import {
-  publishProofIntoPullRequestBody,
-  publishProofToPullRequest,
-  readPullRequestBody,
-  resolveProofUploadPlan,
-  uploadArtifactsForHostedPrProof,
-  uploadProofFileToDaexCloud,
-  type HostedPrProofUploader,
-  type ProofPublishResult,
-  type ProofUploadPlan,
+import type {
+  HostedPrProofUploader,
+  ProofPublishResult,
+  ProofUploadPlan,
 } from "./proofPublish";
 import { prBriefHints } from "../../desktop/src/shared/prBrief";
 import { PR_THREAD_CLOSEOUT_RULE } from "../../desktop/src/shared/prWatch";
@@ -11475,10 +11473,13 @@ async function createHostedPrProofUploader(): Promise<HostedPrProofUploader | nu
         return null;
       }
     })() ?? resolveTrustedAccountDirectoryBaseUrl(process.env.DAEX_ACCOUNT_DIRECTORY_URL ?? process.env.ADE_ACCOUNT_DIRECTORY_URL) ?? DEFAULT_ADE_ACCOUNT_DIRECTORY_URL;
-    return (filePath, contentType) => uploadProofFileToDaexCloud(filePath, contentType, {
-      baseUrl,
-      getAccessToken: () => getSignedInAccountAccessToken(auth),
-    });
+    return async (filePath, contentType) => {
+      const { uploadProofFileToDaexCloud } = await loadProofPublish();
+      return uploadProofFileToDaexCloud(filePath, contentType, {
+        baseUrl,
+        getAccessToken: () => getSignedInAccountAccessToken(auth),
+      });
+    };
   } catch (error) {
     // The upload still falls back to the usual "needs a gh login" refusal;
     // report the cause so a broken account sign-in doesn't look like one.
@@ -11558,6 +11559,7 @@ function proofIntoPrBodySteps(options: {
       unwrapToolResult: true,
       optional: options.optional,
       prepare: async (values) => {
+        const { resolveProofUploadPlan } = await loadProofPublish();
         const uploadHostedFile = await createHostedPrProofUploader();
         const prArg = (() => {
           try {
@@ -11577,7 +11579,7 @@ function proofIntoPrBodySteps(options: {
         let ids = options.ids ?? [];
         if (!options.ids) {
           try {
-            ids = prBodyProofIds(readPullRequestBody(options.pr(values), { cwd: roots().cwd, env: uploadPlan.env }).body);
+            ids = prBodyProofIds(proofPublishMod!.readPullRequestBody(options.pr(values), { cwd: roots().cwd, env: uploadPlan.env }).body);
           } catch (error) {
             fail(error);
           }
@@ -11599,6 +11601,7 @@ function proofIntoPrBodySteps(options: {
       // hide that; the summary reports it as a warning instead.
       optional: true,
       prepare: async (values) => {
+        const { uploadArtifactsForHostedPrProof } = await loadProofPublish();
         if (uploadPlan.mode !== "hosted") return;
         if (isRecord(values.proofList) && values.proofList.ok === false) return;
         const listed = firstArray(unwrapActionEnvelope(values.proofList) as JsonObject, ["artifacts"]);
@@ -11617,7 +11620,7 @@ function proofIntoPrBodySteps(options: {
         const listed = firstArray(unwrapActionEnvelope(values.proofList) as JsonObject, ["artifacts"]);
         let published: ProofPublishResult;
         try {
-          published = publishProofIntoPullRequestBody({
+          published = proofPublishMod!.publishProofIntoPullRequestBody({
             pr: options.pr(values),
             ...roots(),
             env: uploadPlan.env,
@@ -17826,6 +17829,7 @@ function buildProofPlan(args: string[], explicitProjectRoot: string | null = nul
           optional: true,
           prepare: async (values) => {
             try {
+              const { resolveProofUploadPlan, uploadArtifactsForHostedPrProof } = await loadProofPublish();
               const uploadHostedFile = await createHostedPrProofUploader();
               const proofRoots = findProjectRoots(process.cwd());
               uploadPlan = await resolveProofUploadPlan(process.env, {
@@ -17868,7 +17872,7 @@ function buildProofPlan(args: string[], explicitProjectRoot: string | null = nul
             const projectRoot = explicitProjectRoot ?? (process.env.ADE_PROJECT_ROOT?.trim() || roots.projectRoot);
             let published: ProofPublishResult;
             try {
-              published = publishProofToPullRequest({
+              published = proofPublishMod!.publishProofToPullRequest({
                 pr,
                 projectRoot,
                 heading,
@@ -49357,6 +49361,7 @@ async function runCli(
   const planHere = isApplePlanCommand(typed.command);
   // A device command with no --machine and no --lane follows the chat's
   // device choice (`ade devices use`), exactly as --machine would; `show` and `plan` stay here.
+  const cliDevices = await loadCliDevices();
   const { parsed: chosen, cloudIphone } = showHere
     ? { parsed: { ...typed, command: showHere, options: { ...typed.options, machine: null, allMachines: false } }, cloudIphone: false }
     : planHere
@@ -49368,17 +49373,23 @@ async function runCli(
           },
           cloudIphone: false,
         }
-      : await withChatDeviceChoice(typed);
+      : await cliDevices.withChatDeviceChoice(typed);
   // The ADE Cloud iPhone: the chat's `ios@cloud` choice, or `--machine cloud` on one `ade apple` command.
   // Read before machine targeting, which knows no machine "cloud"; the
   // selected project (`--project-root`, an account project) applies as for
   // any command, so a build uploads that checkout.
+  const chosenPrimary = (chosen.command[0] ?? "").toLowerCase();
+  const isAppleOrExpoCommand = chosenPrimary === "expo" || (CLI_COMMAND_ALIASES[chosenPrimary] ?? chosenPrimary) === "apple";
+  const cloudIphoneMod = !planHere && (cloudIphone || isAppleOrExpoCommand)
+    ? await loadCliCloudIphone()
+    : null;
   const cloudVerbCommand = planHere
     ? null
-    : cloudIphone || (chosen.options.machine?.trim().toLowerCase() === "cloud" && ["apple", "expo"].includes(chosen.command[0]?.toLowerCase() ?? ""))
+    : cloudIphone || (chosen.options.machine?.trim().toLowerCase() === "cloud" && ["apple", "expo"].includes(chosenPrimary))
       ? chosen.command.slice(1)
-      : cloudMachineAppleCommand(chosen.command);
+      : cloudIphoneMod?.cloudMachineAppleCommand(chosen.command) ?? null;
   if (cloudVerbCommand) {
+    const { cloudIphoneHelpTail, runCloudIphoneCommand, takeCloudRootFlags } = cloudIphoneMod ?? await loadCliCloudIphone();
     // `--project-root` after the verb, as the Mac's `ade apple` reads it: applied like the flag before `apple`.
     const { command: cloudCommand, roots } = takeCloudRootFlags(cloudVerbCommand);
     for (const [flag, value] of roots) GLOBAL_VALUE_FLAG_HANDLERS[flag](chosen.options, value);
@@ -49387,9 +49398,9 @@ async function runCli(
       const help = await runParsedCli(extractMachineTargeting({ ...chosen, command: [chosen.command[0]!, ...cloudCommand] }));
       return { ...help, output: `${help.output}${await cloudIphoneHelpTail(chosen)}` };
     }
-    const deviceCommand = chosen.command[0]?.toLowerCase() === "expo" ? expoArgsAsApple(cloudCommand) : cloudCommand;
+    const deviceCommand = chosenPrimary === "expo" ? expoArgsAsApple(cloudCommand) : cloudCommand;
     // A cloud Mac runs its own simulator: `--machine cloud` would charge the cloud iPhone on top. A read or a stop still goes.
-    const refusal = cloudIphoneCommandRefusal(deviceCommand);
+    const refusal = cliDevices.cloudIphoneCommandRefusal(deviceCommand);
     if (refusal) throw new CliUsageError(refusal);
     await applyAccountProjectSelector(chosen.options);
     return await withShellScopeFor(chosen.options, async () => await runCloudIphoneCommand(chosen, deviceCommand));
@@ -49399,7 +49410,7 @@ async function runCli(
   await applyAccountProjectSelector(parsed.options);
   return await withShellScopeFor(parsed.options, async () => {
     if (isChatLocateCommand(parsed.command)) return await runChatLocate(parsed);
-    if (isDevicesCommand(parsed.command)) return await runDevicesCommand(parsed);
+    if (cliDevices.isDevicesCommand(parsed.command)) return await cliDevices.runDevicesCommand(parsed);
     if (!parsed.options.machine) {
       // `parsed.command` is the argv the plan reads: machine targeting puts
       // first a read's verb that a value flag hid, so a chat found elsewhere
@@ -49888,6 +49899,7 @@ async function runParsedCli(
       }
     }
     if (plan.kind === "skill") {
+      const { CliSkillUsageError, runSkillCommand } = await import("./commands/skill");
       try {
         // The global parser folds --text/--json into parsed.options.text;
         // forward that choice to the local skill command (default = JSON).
@@ -49902,6 +49914,15 @@ async function runParsedCli(
       }
     }
     if (plan.kind === "report-issue") {
+      const {
+        buildCliDiagnosticReport,
+        buildReportIssuePayload,
+        describeDiagnosticUpload,
+        openPublicIssue,
+        publicIssueUrlForSend,
+        saveDiagnosticReportCopy,
+        sendDiagnosticReport,
+      } = await import("./commands/reportIssue");
       const { projectRoot } = resolveRoots(parsed.options);
       const built = buildCliDiagnosticReport({
         surface: "cli",

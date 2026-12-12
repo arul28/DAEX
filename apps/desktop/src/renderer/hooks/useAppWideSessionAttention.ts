@@ -4,6 +4,7 @@ import { activityBadgeCount } from "../components/activity/activityPriority";
 import { shouldRefreshSessionListForChatEvent } from "../lib/chatSessionEvents";
 import { DESK_SESSION_LIMIT, noteTabSessionsRead, notchWatching } from "../components/notch/notchWatch";
 import { isWebClientMode } from "../lib/webClientMode";
+import { isWindowFocused, subscribeWindowFocus } from "../lib/windowFocus";
 import {
   invalidateSessionListCache,
   listSessionsCached,
@@ -193,21 +194,27 @@ export function useAppWideSessionAttention(): void {
       scheduleRefresh(0);
     }, hostPin);
     // Safety net for state that changes without an event. Events drive the
-    // refreshes, so this is a slow backstop, not the primary cadence.
+    // refreshes, so this is a slow backstop, not the primary cadence. Pause
+    // while blurred/covered (macOS keeps visibilityState === "visible" when
+    // occluded) and catch up immediately when window focus returns.
     const interval = window.setInterval(() => {
-      if (document.visibilityState !== "visible") return;
+      if (document.visibilityState !== "visible" || !isWindowFocused()) return;
       scheduleRefresh();
     }, 60_000);
     const onFocus = () => scheduleRefresh(0);
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") scheduleRefresh(0);
     };
+    const unsubscribeWindowFocus = subscribeWindowFocus(() => {
+      if (isWindowFocused() && document.visibilityState === "visible") scheduleRefresh(0);
+    });
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
       cancelled = true;
       unsubscribeAttention();
+      unsubscribeWindowFocus();
       try {
         unsubscribeData();
         unsubscribeExit();

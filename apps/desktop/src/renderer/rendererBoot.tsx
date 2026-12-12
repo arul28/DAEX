@@ -19,6 +19,7 @@ import { injectFontFaces } from "./lib/fontFaces";
 import { captureError } from "../shared/sentry/capture";
 import { installAnimationPhaseAlignment } from "./lib/animationPhaseAlignment";
 import { reportRendererMemorySnapshot } from "./lib/rendererMemorySnapshot";
+import { isWindowFocused, subscribeWindowFocus } from "./lib/windowFocus";
 import { hydrateCloudTranscriptDiskCache } from "./state/cloudTranscriptDiskCache";
 
 // Every boot module has run (imports evaluate before this body).
@@ -165,21 +166,30 @@ function stopWatchdog() {
   rendererWatchdogIntervalId = null;
 }
 
-function handleVisibilityChange() {
-  if (document.visibilityState === "visible") {
+function shouldRunWatchdog(): boolean {
+  // On macOS, `document.visibilityState` stays "visible" even when another app
+  // completely covers the window; pause the 5 s watchdog while blurred so an
+  // unfocused window does not wake the renderer or ship memory snapshots.
+  return document.visibilityState === "visible" && isWindowFocused();
+}
+
+function syncWatchdogState() {
+  if (shouldRunWatchdog()) {
     startWatchdog();
   } else {
     stopWatchdog();
   }
 }
 
-document.addEventListener("visibilitychange", handleVisibilityChange);
+document.addEventListener("visibilitychange", syncWatchdogState);
+const unsubscribeWatchdogFocus = subscribeWindowFocus(syncWatchdogState);
 window.addEventListener("beforeunload", () => {
   stopWatchdog();
-  document.removeEventListener("visibilitychange", handleVisibilityChange);
+  document.removeEventListener("visibilitychange", syncWatchdogState);
+  unsubscribeWatchdogFocus();
 });
 
-if (document.visibilityState === "visible") {
+if (shouldRunWatchdog()) {
   startWatchdog();
 }
 

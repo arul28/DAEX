@@ -4209,6 +4209,8 @@ type ClaudeRuntime = {
    */
   forkResumeSessionAt?: string | null;
   query: ClaudeQuery | null;
+  /** Permission mode already applied to the live/warm Claude query (avoids redundant setPermissionMode stdio round-trips). */
+  appliedPermissionMode: AgentChatClaudePermissionMode | null;
   inputPump: ClaudeInputPump | null;
   /** In-flight query start. Concurrent ensureClaudeQuery callers latch onto
    * one start — two racing starts used to spawn twin subprocesses resuming
@@ -18436,6 +18438,7 @@ export function createAgentChatService(args: {
     // Sync ADE session state when the SDK enters plan mode mid-session so
     // the permission-mode picker in the UI stays in sync.
     if (toolName === "EnterPlanMode") {
+      runtime.appliedPermissionMode = null;
       if (managed.session.permissionMode !== "plan") {
         applyClaudePlanModeTransition(managed.session, "plan");
         persistChatState(managed);
@@ -19343,6 +19346,11 @@ export function createAgentChatService(args: {
   ): Promise<void> => {
     if (typeof control.setPermissionMode !== "function") return;
     const effective = asRecord(await control.setPermissionMode(requested))?.mode;
+    if (managed.runtime?.kind === "claude") {
+      managed.runtime.appliedPermissionMode = typeof effective === "string"
+        ? effective as AgentChatClaudePermissionMode
+        : requested;
+    }
     if (typeof effective !== "string" || effective === requested) {
       managed.claudeEffectiveModeNoticeKey = undefined;
       return;
@@ -41609,32 +41617,36 @@ export function createAgentChatService(args: {
 
       let sessionControl = getClaudeQueryControl(sessionQuery);
       if (typeof sessionControl.setPermissionMode === "function") {
-        try {
-          await setClaudeQueryPermissionMode(managed, sessionControl, turnPermissionMode);
-        } catch (permErr) {
-          // Invalidate the resumed query and immediately start a fresh
-          // one. Some Claude modes, notably bypassPermissions, must be enabled
-          // when the underlying CLI session starts; resuming the old SDK id and
-          // trying to flip it in place can be rejected forever.
-          logger.warn("agent_chat.claude_set_permission_mode_failed", {
-            sessionId: managed.session.id,
-            turnPermissionMode,
-            error: String(permErr),
-          });
-          // The resume itself failed, not the mode. A fresh query here would
-          // have none of this chat's history while the chat looks continued,
-          // so the turn fails into the missing-thread recovery instead.
-          if (runtime.sdkSessionId && isClaudeStaleSessionError(permErr)) throw permErr;
-          await resetClaudeQuerySession(managed, runtime, "session_reset", {
-            clearSdkSessionId: true,
-            preserveInitialInputDispatchGate: true,
-          });
-          sessionQuery = await ensureClaudeQuery(managed, runtime);
-          sessionControl = getClaudeQueryControl(sessionQuery);
-          if (typeof sessionControl.setPermissionMode === "function") {
+        if (runtime.appliedPermissionMode !== turnPermissionMode) {
+          try {
             await setClaudeQueryPermissionMode(managed, sessionControl, turnPermissionMode);
-          } else if (turnPermissionMode === "plan") {
-            throw new Error("Claude plan mode is not available in this Claude SDK build.");
+          } catch (permErr) {
+            // Invalidate the resumed query and immediately start a fresh
+            // one. Some Claude modes, notably bypassPermissions, must be enabled
+            // when the underlying CLI session starts; resuming the old SDK id and
+            // trying to flip it in place can be rejected forever.
+            logger.warn("agent_chat.claude_set_permission_mode_failed", {
+              sessionId: managed.session.id,
+              turnPermissionMode,
+              error: String(permErr),
+            });
+            // The resume itself failed, not the mode. A fresh query here would
+            // have none of this chat's history while the chat looks continued,
+            // so the turn fails into the missing-thread recovery instead.
+            if (runtime.sdkSessionId && isClaudeStaleSessionError(permErr)) throw permErr;
+            await resetClaudeQuerySession(managed, runtime, "session_reset", {
+              clearSdkSessionId: true,
+              preserveInitialInputDispatchGate: true,
+            });
+            sessionQuery = await ensureClaudeQuery(managed, runtime);
+            sessionControl = getClaudeQueryControl(sessionQuery);
+            if (typeof sessionControl.setPermissionMode === "function") {
+              if (runtime.appliedPermissionMode !== turnPermissionMode) {
+                await setClaudeQueryPermissionMode(managed, sessionControl, turnPermissionMode);
+              }
+            } else if (turnPermissionMode === "plan") {
+              throw new Error("Claude plan mode is not available in this Claude SDK build.");
+            }
           }
         }
       } else if (turnPermissionMode === "plan") {
@@ -41951,6 +41963,7 @@ export function createAgentChatService(args: {
             ? statusMsg.permissionMode
             : null;
           if (reportedMode) {
+            runtime.appliedPermissionMode = reportedMode as AgentChatClaudePermissionMode;
             const wasPlan = managed.session.permissionMode === "plan";
             const nowPlan = reportedMode === "plan";
             if (wasPlan !== nowPlan) {
@@ -58712,6 +58725,7 @@ export function createAgentChatService(args: {
     // (effort, fast mode, directive) reuses the stale warm query.
     try { runtime.warmQuery?.close(); } catch { /* ignore */ }
     runtime.warmQuery = null;
+    if (!runtime.query) runtime.appliedPermissionMode = null;
     // Its thread was never written, so the id it was given is not resumable.
     // Drop it the way a cancelled in-flight warmup does.
     if (runtime.unwrittenWarmSessionId && runtime.sdkSessionId === runtime.unwrittenWarmSessionId) {
@@ -58751,6 +58765,7 @@ export function createAgentChatService(args: {
     try { runtime.query?.close(); } catch { /* ignore */ }
     runtime.inputPump?.close();
     runtime.query = null;
+    runtime.appliedPermissionMode = null;
     runtime.inputPump = null;
     runtime.queryGeneration += 1;
     claudePluginUi.detach(managed.session.id);
@@ -59424,6 +59439,9 @@ export function createAgentChatService(args: {
     }
     assertCurrentStart(sessionQuery);
     runtime.query = sessionQuery;
+    if (!startsWarm) {
+      runtime.appliedPermissionMode = (options.permissionMode as AgentChatClaudePermissionMode | undefined) ?? null;
+    }
     runtime.inputPump = pump;
     runtime.warmQuery = null;
     claudePluginUi.attach(managed.session.id, sessionQuery);
@@ -59940,6 +59958,7 @@ export function createAgentChatService(args: {
           return;
         }
         runtime.warmQuery = warm;
+        runtime.appliedPermissionMode = (options.permissionMode as AgentChatClaudePermissionMode | undefined) ?? null;
 
         persistChatState(managed);
         logger.info("agent_chat.claude_prewarm_done", {
@@ -60290,6 +60309,7 @@ export function createAgentChatService(args: {
       forkFromSdkSessionId,
       forkResumeSessionAt: forkFromSdkSessionId ? persisted?.forkResumeSessionAt ?? null : null,
       query: null,
+        appliedPermissionMode: null,
         inputPump: null,
         queryStartPromise: null,
         pendingPostResultNext: null,
@@ -64994,7 +65014,7 @@ export function createAgentChatService(args: {
     // Only a person's choice moves the machine's defaults. A launch the
     // person did not configure (the onboarding tour's first chat on a cheap
     // model) opts out.
-    if (!runtimeActor && rememberAsLaunchDefaults !== false) rememberLaunchDefaults(managed.session);
+    if (!runtimeActor && rememberAsLaunchDefaults !== false) rememberLaunchDefaults(managed.session, { defer: true });
     onNewSessionCommitted?.();
     return managed.session;
   };
@@ -96118,6 +96138,7 @@ export function createAgentChatService(args: {
     // First, before anything in the drain can emit a turn's `done` event:
     // whatever the turn-settled path defers from here on must not run.
     flushAllCoalescedPersists();
+    flushPendingLaunchDefaults();
     serviceDisposed = true;
     forgetLiveTurnProject(projectRoot);
     runtimeBudget.unregister(runtimeBudgetParticipant);
@@ -98686,7 +98707,37 @@ export function createAgentChatService(args: {
     applySessionUpdate(args, { keepsChain: false, releasesLimit: true });
 
   const launchDefaults = createChatLaunchDefaultsStore(args.machineAdeHome);
-  const rememberLaunchDefaults = launchDefaults.remember;
+  let pendingLaunchDefaultsSession: AgentChatSession | null = null;
+  let pendingLaunchDefaultsTimer: ReturnType<typeof setImmediate> | null = null;
+  const flushPendingLaunchDefaults = (): void => {
+    if (pendingLaunchDefaultsTimer) {
+      clearImmediate(pendingLaunchDefaultsTimer);
+      pendingLaunchDefaultsTimer = null;
+    }
+    const pending = pendingLaunchDefaultsSession;
+    pendingLaunchDefaultsSession = null;
+    if (pending) launchDefaults.remember(pending);
+  };
+  const rememberLaunchDefaults = (session: AgentChatSession, options?: { defer?: boolean }): void => {
+    if (options?.defer && !serviceDisposed) {
+      pendingLaunchDefaultsSession = { ...session };
+      if (!pendingLaunchDefaultsTimer) {
+        pendingLaunchDefaultsTimer = setImmediate(() => {
+          pendingLaunchDefaultsTimer = null;
+          const next = pendingLaunchDefaultsSession;
+          pendingLaunchDefaultsSession = null;
+          if (next) launchDefaults.remember(next);
+        });
+      }
+      return;
+    }
+    if (pendingLaunchDefaultsTimer) {
+      clearImmediate(pendingLaunchDefaultsTimer);
+      pendingLaunchDefaultsTimer = null;
+    }
+    pendingLaunchDefaultsSession = null;
+    launchDefaults.remember(session);
+  };
 
   const LAUNCH_DEFAULT_UPDATE_FIELDS: ReadonlyArray<keyof AgentChatUpdateSessionArgs> = [
     "modelId", "reasoningEffort", "fastMode", "codexFastMode", "interactionMode", "permissionMode",
@@ -98714,6 +98765,7 @@ export function createAgentChatService(args: {
   };
 
   const getLaunchDefaults = (): AgentChatLaunchDefaults | null => {
+    flushPendingLaunchDefaults();
     const defaults = launchDefaults.get();
     if (!defaults) return null;
     // Every client that opens a new chat reads this, so the account's Fast

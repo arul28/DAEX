@@ -145,6 +145,14 @@ export function peekAiStatusCached(
   return aiStatusCache.get(key)?.value ?? null;
 }
 
+export function isAiStatusInFlight(
+  projectRoot: string | null | undefined,
+  pin?: OpenProjectBinding | null,
+): boolean {
+  const key = statusCacheKey(projectRoot, pin);
+  return Boolean(aiStatusCache.get(key)?.inFlight);
+}
+
 export function seedAiStatusCache(args: {
   projectRoot: string | null | undefined;
   pin?: OpenProjectBinding | null;
@@ -153,13 +161,12 @@ export function seedAiStatusCache(args: {
   if (!args.status || args.status.placeholder === true) return;
   const key = statusCacheKey(args.projectRoot, args.pin);
   const existing = aiStatusCache.get(key);
-  if (existing?.inFlight) return;
   aiStatusCache.set(key, {
     value: args.status,
     timestamp: Date.now(),
-    inFlight: null,
-    includesOpenCodeInventory: false,
-    inFlightIncludesOpenCodeInventory: false,
+    inFlight: existing?.inFlight ?? null,
+    includesOpenCodeInventory: existing?.includesOpenCodeInventory ?? false,
+    inFlightIncludesOpenCodeInventory: existing?.inFlightIncludesOpenCodeInventory ?? false,
   });
 }
 

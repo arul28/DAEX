@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 // A module of its own so the boot shim's crash referee can read a bundle's
 // Info.plist without `nativeHelperPaths.ts` and the CLI service manager it
@@ -55,6 +58,41 @@ export function readMacAppBundleInfo(appPath: string): MacAppBundleInfo | null {
         windowsHide: true,
       });
       info = bundleInfoFromXml(converted.status === 0 ? String(converted.stdout ?? "") : "");
+    } else {
+      info = bundleInfoFromXml(raw.toString("utf8"));
+    }
+    bundleInfoCache.set(plist, { stamp, info });
+    return info;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Async variant of {@link readMacAppBundleInfo} that avoids blocking the event
+ * loop on `plutil` when reading binary Info.plists. Shares the same inode-keyed
+ * cache as the sync helper.
+ */
+export async function readMacAppBundleInfoAsync(appPath: string): Promise<MacAppBundleInfo | null> {
+  const plist = path.join(appPath, "Contents", "Info.plist");
+  try {
+    const stat = await fs.promises.stat(plist);
+    const stamp = `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+    const cached = bundleInfoCache.get(plist);
+    if (cached && cached.stamp === stamp) return cached.info;
+    const raw = await fs.promises.readFile(plist);
+    let info: MacAppBundleInfo;
+    if (raw.subarray(0, 6).toString("latin1") === "bplist" && process.platform === "darwin") {
+      try {
+        const { stdout } = await execFileAsync("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", plist], {
+          encoding: "utf8",
+          timeout: 5_000,
+          windowsHide: true,
+        });
+        info = bundleInfoFromXml(String(stdout ?? ""));
+      } catch {
+        info = bundleInfoFromXml("");
+      }
     } else {
       info = bundleInfoFromXml(raw.toString("utf8"));
     }
