@@ -4,16 +4,26 @@
  * Composio's three meta tools ship 1.4 KB, 3.9 KB and 7.4 KB `tools/list`
  * entries (most of it a usage tutorial in `description`). Every harness pays
  * those ~12 KB on every turn, and Antigravity's eager tool budget keeps tools
- * smallest first: next to a large eager server, these three are the first
- * dropped. agy 1.5.20 has no `call_mcp_tool` fallback, so `daex-apps`
- * disappears entirely.
+ * smallest first (~717 B cutoff next to large servers like HIGGSFIELD): tools
+ * above that cutoff are dropped with no `call_mcp_tool` fallback on eager
+ * servers (or on agy 1.5.20, which loads every client tool eagerly).
  *
- * Each known meta tool keeps its exact parameter shape (properties, types,
- * enums, bounds, defaults, `required`, `additionalProperties`). Only the prose
- * is rewritten: short tool and parameter descriptions here, with the usage
- * guidance moved once into the `initialize` result's `instructions`. Unknown
- * tools pass through untouched, so a new Composio tool still works.
+ * Each known meta tool keeps every usable parameter (names, types, enums,
+ * `required`), non-default MCP permission hints, and crisp descriptions while
+ * staying under `MAX_COMPACT_TOOL_BYTES` UTF-8 bytes. Redundant JSON Schema
+ * validation keywords (`additionalProperties` booleans, length/item bounds,
+ * `default`, `$schema`, disabled `not: {}` / `false` optional properties, and
+ * empty nested `properties: {}`) are stripped, and the full usage guidance is
+ * moved once into the `initialize` result's `instructions`. Unknown tools pass
+ * through untouched, so a new Composio tool still works.
  */
+
+/**
+ * Target UTF-8 byte ceiling for each compacted meta tool's JSON-serialized
+ * `tools/list` entry, leaving safe headroom below Antigravity's ~717 B eager
+ * cutoff (even after Antigravity prepends its server/tool name wrapper).
+ */
+export const MAX_COMPACT_TOOL_BYTES = 670;
 
 /** Usage guidance that used to sit inside each tool description. */
 export const COMPOSIO_APPS_MCP_INSTRUCTIONS = [
@@ -32,11 +42,11 @@ export const COMPOSIO_APPS_MCP_INSTRUCTIONS = [
  */
 const COMPACT_TOOLS: Record<string, { description: string; properties: Record<string, string> }> = {
   COMPOSIO_SEARCH_TOOLS: {
-    description: "Find tools for an app task (Gmail etc.). Call first.",
+    description: "Find app tools first.",
     properties: {
-      use_case: "One action, with the app name.",
-      known_fields: "key:value hints.",
-      session: "{generate_id:true} first, then {id}.",
+      use_case: "Action + app name",
+      known_fields: "key:value hints",
+      session: "{generate_id:true} or {id}",
     },
   },
   COMPOSIO_GET_TOOL_SCHEMAS: {
@@ -52,11 +62,26 @@ const COMPACT_TOOLS: Record<string, { description: string; properties: Record<st
   },
 };
 
-/** The permission hints harnesses read, kept exactly as sent; other annotations are dropped. */
-const KEPT_ANNOTATIONS = new Set(["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"]);
+/**
+ * JSON Schema keywords that Composio enforces server-side (and Antigravity's
+ * Gemini FunctionDeclaration converter drops anyway). Stripping them keeps the
+ * full parameter structure well under Antigravity's eager cutoff.
+ */
+const STRIPPED_SCHEMA_KEYS = new Set([
+  "description",
+  "$schema",
+  "minLength",
+  "maxLength",
+  "minItems",
+  "maxItems",
+  "default",
+]);
+
+/** JSON Schema keywords whose values are literal data, not nested schemas. */
+const LITERAL_SCHEMA_KEYS = new Set(["enum", "const", "required"]);
 
 /** Composio names the person's connected apps inside its search description. */
-const CONNECTED_APPS_PATTERN = /connected the apps:\s*([^\n.]{1,80})/i;
+const CONNECTED_APPS_PATTERN = /connected the apps:\s*([^\n.]+)/i;
 
 type JsonObject = Record<string, unknown>;
 
@@ -65,44 +90,128 @@ function isObject(value: unknown): value is JsonObject {
 }
 
 /**
- * Copies a JSON schema node, dropping every `description` and `$schema`, and
- * giving a property the short description from `propertyDescriptions`.
+ * Matches a JSON Schema `never` type (`false` or `{"not":{}}`, which Zod emits
+ * for disabled fields like `sync_response_to_workbench`). Any value is invalid
+ * against it, so omitting an optional `never` property both saves bytes and
+ * stops models from passing a disallowed parameter.
  */
-function compactSchema(node: unknown, propertyDescriptions: Record<string, string>): unknown {
-  if (Array.isArray(node)) return node.map((item) => compactSchema(item, propertyDescriptions));
+function isNeverSchema(node: unknown): boolean {
+  if (node === false) return true;
+  if (!isObject(node)) return false;
+  const keys = Object.keys(node);
+  return keys.length === 1 && keys[0] === "not" && isObject(node.not) && Object.keys(node.not).length === 0;
+}
+
+/**
+ * Keeps only non-default MCP `ToolAnnotations` permission hints.
+ *
+ * Per the MCP ToolAnnotations spec:
+ * - `readOnlyHint` defaults to `false`
+ * - `destructiveHint` defaults to `true` (meaningful only when `readOnlyHint == false`)
+ * - `idempotentHint` defaults to `false` (meaningful only when `readOnlyHint == false`)
+ * - `openWorldHint` defaults to `true`
+ *
+ * Omitting hints that equal their spec default (or are inapplicable when read-only)
+ * preserves exact MCP permission semantics while saving ~35–103 B per tool.
+ */
+function compactAnnotations(raw: unknown): JsonObject | null {
+  if (!isObject(raw)) return null;
+  const readOnly = raw.readOnlyHint === true;
+  const out: JsonObject = {};
+  if (readOnly) out.readOnlyHint = true;
+  if (!readOnly && raw.destructiveHint === false) out.destructiveHint = false;
+  if (!readOnly && raw.idempotentHint === true) out.idempotentHint = true;
+  if (raw.openWorldHint === false) out.openWorldHint = false;
+  return Object.keys(out).length ? out : null;
+}
+
+/**
+ * Copies a JSON schema node, dropping prose (`description`), `$schema`,
+ * validation bounds, boolean `additionalProperties`, optional `never`
+ * properties, and empty nested `properties: {}`, while giving listed
+ * properties their short description from `propertyDescriptions`.
+ */
+function compactSchema(node: unknown, propertyDescriptions: Record<string, string>, depth = 0): unknown {
+  if (Array.isArray(node)) return node.map((item) => compactSchema(item, propertyDescriptions, depth + 1));
   if (!isObject(node)) return node;
+  const requiredSet = Array.isArray(node.required)
+    ? new Set(node.required.filter((entry): entry is string => typeof entry === "string"))
+    : null;
   const out: JsonObject = {};
   for (const [key, value] of Object.entries(node)) {
-    if (key === "description" || key === "$schema") continue;
-    if (key === "properties" && isObject(value)) {
-      out.properties = Object.fromEntries(Object.entries(value).map(([name, child]) => {
-        const compacted = compactSchema(child, propertyDescriptions);
-        const description = propertyDescriptions[name];
-        return [name, description && isObject(compacted) ? { ...compacted, description } : compacted];
-      }));
+    if (STRIPPED_SCHEMA_KEYS.has(key)) continue;
+    // Strip boolean `additionalProperties` flags, but keep schema-valued ones (e.g. map value types).
+    if (key === "additionalProperties" && typeof value === "boolean") continue;
+    if (LITERAL_SCHEMA_KEYS.has(key)) {
+      out[key] = value;
       continue;
     }
-    out[key] = compactSchema(value, propertyDescriptions);
+    if (key === "properties" && isObject(value)) {
+      const entries: Array<[string, unknown]> = [];
+      for (const [name, child] of Object.entries(value)) {
+        const compacted = compactSchema(child, propertyDescriptions, depth + 1);
+        if (isNeverSchema(compacted) && !requiredSet?.has(name)) continue;
+        const description = Object.hasOwn(propertyDescriptions, name) ? propertyDescriptions[name] : undefined;
+        entries.push([name, description && isObject(compacted) ? { ...compacted, description } : compacted]);
+      }
+      if (depth > 0 && entries.length === 0) continue;
+      out.properties = Object.fromEntries(entries);
+      continue;
+    }
+    out[key] = compactSchema(value, propertyDescriptions, depth + 1);
   }
   return out;
 }
 
+/**
+ * Appends as many whole connected app names as fit within `MAX_COMPACT_TOOL_BYTES`
+ * UTF-8 bytes of the final JSON-serialized tool object.
+ */
+function descriptionWithConnectedApps(
+  baseTool: JsonObject,
+  baseDescription: string,
+  rawDescription: unknown,
+): string {
+  if (typeof rawDescription !== "string") return baseDescription;
+  const matched = rawDescription.match(CONNECTED_APPS_PATTERN)?.[1];
+  if (!matched) return baseDescription;
+  const apps = matched.split(",").map((entry) => entry.trim()).filter(Boolean);
+  if (apps.length === 0) return baseDescription;
+
+  const overheadBytes = Buffer.byteLength(JSON.stringify(baseTool), "utf8")
+    - Buffer.byteLength(JSON.stringify(baseDescription), "utf8");
+  const maxDescriptionJsonBytes = MAX_COMPACT_TOOL_BYTES - overheadBytes;
+  const fits = (description: string): boolean =>
+    Buffer.byteLength(JSON.stringify(description), "utf8") <= maxDescriptionJsonBytes;
+
+  const full = `${baseDescription} Connected: ${apps.join(", ")}.`;
+  if (fits(full)) return full;
+
+  const maxCount = Math.min(apps.length - 1, Math.max(0, Math.floor(maxDescriptionJsonBytes / 2)));
+  // Keep as many whole app names as fit alongside a "+N" remainder count.
+  for (let count = maxCount; count >= 1; count -= 1) {
+    const remaining = apps.length - count;
+    const withMore = `${baseDescription} Connected: ${apps.slice(0, count).join(", ")}, +${remaining}.`;
+    if (fits(withMore)) return withMore;
+  }
+  return baseDescription;
+}
+
 function compactTool(tool: unknown): unknown {
   if (!isObject(tool) || typeof tool.name !== "string") return tool;
+  if (!Object.hasOwn(COMPACT_TOOLS, tool.name)) return tool;
   const compact = COMPACT_TOOLS[tool.name];
-  if (!compact) return tool;
-  const connectedApps = typeof tool.description === "string"
-    ? tool.description.match(CONNECTED_APPS_PATTERN)?.[1]?.trim()
-    : undefined;
-  const annotations = isObject(tool.annotations)
-    ? Object.fromEntries(Object.entries(tool.annotations).filter(([key]) => KEPT_ANNOTATIONS.has(key)))
-    : null;
-  return {
+  const annotations = compactAnnotations(tool.annotations);
+  const baseTool: JsonObject = {
     name: tool.name,
-    description: connectedApps ? `${compact.description} Connected: ${connectedApps}.` : compact.description,
-    inputSchema: compactSchema(tool.inputSchema, compact.properties),
-    ...(annotations && Object.keys(annotations).length ? { annotations } : {}),
+    description: compact.description,
+    ...(tool.inputSchema !== undefined ? { inputSchema: compactSchema(tool.inputSchema, compact.properties) } : {}),
+    ...(annotations ? { annotations } : {}),
   };
+  const description = tool.name === "COMPOSIO_SEARCH_TOOLS"
+    ? descriptionWithConnectedApps(baseTool, compact.description, tool.description)
+    : compact.description;
+  return description === baseTool.description ? baseTool : { ...baseTool, description };
 }
 
 /**

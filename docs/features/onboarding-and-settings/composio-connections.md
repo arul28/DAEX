@@ -55,13 +55,14 @@ one Mac — manages the seven **Mac apps** per Mac.
     `composio_apps` with the 45-second bounded approval wait and delayed
     wake-on-approve.
   - `main/services/composio/composioMcpCompact.ts`: `mcpCall` shrinks
-    Composio's three meta tools in `tools/list` (about 12.5 KB down to 2.3 KB,
-    each about 900 B or less) while keeping each parameter shape and
-    permission hint exactly, and moves their usage guidance into the
-    `initialize` result's `instructions`. The search tool keeps Composio's
-    list of the person's connected apps (capped at 80 characters). Unknown
-    tools pass through untouched. Every harness saves the prompt bytes, and
-    the tools fit Antigravity's smallest-first eager budget.
+    Composio's three meta tools in `tools/list` (about 12.5 KB down to ~1.7 KB,
+    each at most 670 UTF-8 bytes) while keeping every usable parameter (names,
+    types, enums, `required`) and non-default MCP permission hints, and moves
+    their usage guidance into the `initialize` result's `instructions`. The
+    search tool keeps as many whole connected app names as fit within the 670 B
+    UTF-8 budget (with a `,+N` suffix when truncated). Unknown tools pass
+    through untouched. Every harness saves the prompt bytes, and the tools stay
+    under Antigravity's smallest-first eager cutoff (~717 B).
   - `main/services/macApps/macAppsService.ts`, `macAppsDomain.ts`: all seven
     macOS native apps (Messages, Contacts, Notes, Reminders, Calendar, Mail,
     Location), reachable remotely through each Mac's `mac_apps` machine route.
