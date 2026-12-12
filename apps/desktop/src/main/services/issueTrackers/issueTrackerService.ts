@@ -279,9 +279,9 @@ export function createIssueTrackerService(args: IssueTrackerServiceArgs): IssueT
       const resolved = await resolveAndAdapter(reference);
       return await withIssueTrackerError(resolved.adapter.kind, "getComments", () => resolved.adapter.getComments(resolved.reference, cursor));
     },
-    async comment({ reference, body }) {
+    async comment({ reference, body, allowPublic }) {
       const resolved = await resolveAndAdapter(reference, ["comment"], "comment");
-      await withIssueTrackerError(resolved.adapter.kind, "comment", () => resolved.adapter.comment(resolved.reference, body));
+      await withIssueTrackerError(resolved.adapter.kind, "comment", () => resolved.adapter.comment(resolved.reference, body, { allowPublic: allowPublic === true }));
     },
     async update(input: IssueUpdateArgs) {
       const patch = {

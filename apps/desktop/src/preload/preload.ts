@@ -17408,7 +17408,8 @@ const adeBridge = {
       callPinnedOrBoundRuntimeActionOr(pin,
         "linear_issue_tracker",
         "createComment",
-        { argsList: [args.issueId, args.body] },
+        // The person writes in the issue itself: the GitHub-sync guard is for agents.
+        { argsList: [args.issueId, args.body, { allowPublic: true }] },
         () => ipcRenderer.invoke(IPC.ctoCreateLinearIssueComment, args),
       ),
     getLinearIssue: async (

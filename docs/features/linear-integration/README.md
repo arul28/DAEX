@@ -275,6 +275,16 @@ runs the command; the CTO's `getLinearIssue` takes `images: true`.
 `issueCliFields.ts` resolves names; `--assignee me` is the connected user; an
 ambiguous name is an error listing matches.
 
+GitHub-synced issues: Linear mirrors comments to a synced GitHub issue (often a
+public repo). `issue` shows `github sync` (Linear `syncedWith`), and the
+`linear_issue_tracker` action's `createComment` / `updateComment`, `issues.comment`
+on a Linear issue (`daex issue comment`), and the CTO's `commentOnLinearIssue` /
+`editLinearComment` refuse on such an issue unless the caller passes
+`allowPublic: true` (`--allow-public`; `linearGithubSyncGuard.ts`). The desktop
+issue view passes it: the person writes there knowingly. DAEX's own automated
+status comments call the client directly and are not gated, and raw
+`linear graphql` is an escape hatch the guard does not parse.
+
 ## Deeplinks and attachments
 
 `linearLaneCardService.ts` builds "Open in DAEX" attachments: portable links use

@@ -1402,6 +1402,11 @@ const TOOL_SPECS: ToolSpec[] = [
         body: { type: "string" },
         draft: { type: "boolean", default: false },
         closeLinearIssueOnMerge: { type: "boolean", default: true },
+        labels: {
+          type: "array",
+          items: { type: "string", minLength: 1 },
+          description: "Labels to add once the PR exists. The PR is made even if GitHub refuses them; `labelsError` says why.",
+        },
         sessionId: { type: "string", minLength: 1 },
         allowDirtyWorktree: {
           type: "boolean",
@@ -10686,6 +10691,9 @@ async function runTool(args: {
     const draft = asBoolean(toolArgs.draft, false);
     const allowDirtyWorktree = asBoolean(toolArgs.allowDirtyWorktree, false);
     const includeAdeLink = typeof toolArgs.includeAdeLink === "boolean" ? toolArgs.includeAdeLink : undefined;
+    const labels = [...new Set((Array.isArray(toolArgs.labels) ? toolArgs.labels : [])
+      .map((label) => (typeof label === "string" ? label.trim() : ""))
+      .filter(Boolean))];
     // The authenticated chat identity is authoritative: an agent must not be
     // able to forge `sessionId` and link this PR to an unrelated chat. Only
     // fall back to the tool argument when the caller has no chat identity.
@@ -10710,7 +10718,21 @@ async function runTool(args: {
       }
       throw error;
     });
-    return { pr, ...prLinkUrls(pr) };
+    // After the PR exists, so a refused label says so instead of a silent log
+    // line, and never costs the PR.
+    let labelsError: string | null = null;
+    if (labels.length) {
+      try {
+        await prSvc.addLabels({ prId: pr.id, labels });
+      } catch (error) {
+        labelsError = error instanceof Error ? error.message : String(error);
+      }
+    }
+    return {
+      pr,
+      ...prLinkUrls(pr),
+      ...(labels.length ? (labelsError ? { labelsError } : { labels }) : {}),
+    };
   }
 
   if (name === "pr_update_title") {

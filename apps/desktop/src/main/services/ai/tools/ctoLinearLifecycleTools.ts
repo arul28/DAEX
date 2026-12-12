@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { IssueTracker, IssueTrackerLifecycleResult } from "../../cto/issueTracker";
+import { assertLinearCommentNotMirrored } from "../../cto/linearGithubSyncGuard";
 import { getErrorMessage } from "../../shared/utils";
 import { executableTool, type ExecutableTool } from "./executableTool";
 
@@ -92,15 +93,17 @@ export function linearLifecycleToolBuilders(tracker: () => IssueTracker | null):
     }),
 
     editLinearComment: () => executableTool({
-      description: "Replace the text of a Linear comment. Comment ids come from the issue's comments.",
+      description: "Replace the text of a Linear comment. Comment ids come from the issue's comments. An issue synced to GitHub mirrors the edit there; set allowPublic only when the text is fit for that GitHub issue.",
       inputSchema: z.object({
         commentId: z.string().trim().min(1),
         body: z.string().min(1),
+        allowPublic: z.boolean().optional(),
       }),
-      execute: async ({ commentId, body }) => {
+      execute: async ({ commentId, body, allowPublic }) => {
         const issues = tracker();
         if (!issues) return NOT_AVAILABLE;
         try {
+          await assertLinearCommentNotMirrored(() => issues.fetchCommentGithubSync(commentId), allowPublic === true);
           await issues.updateComment(commentId, body);
           return { success: true, commentId, message: "Updated the comment. To undo, edit it again with its old text." };
         } catch (error) {

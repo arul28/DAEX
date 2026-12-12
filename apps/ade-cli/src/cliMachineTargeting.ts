@@ -218,18 +218,36 @@ export const FREE_TEXT_VALUE_FLAGS: ReadonlySet<string> = new Set(["--text", "--
  */
 export function flagNamesOutsideFreeText(args: readonly string[]): Set<string> {
   const flags = new Set<string>();
+  walkWordsOutsideFreeText(args, (token) => {
+    flags.add(token.split("=")[0]!);
+  });
+  return flags;
+}
+
+/** Where `name` is typed as a word of its own (not a value, not after `--`), or -1. */
+export function wordIndexOutsideFreeText(args: readonly string[], name: string): number {
+  let found = -1;
+  walkWordsOutsideFreeText(args, (token, index) => {
+    if (token !== name) return false;
+    found = index;
+    return true;
+  });
+  return found;
+}
+
+/** Each word before `--` that is not a value flag's value; `visit` returns true to stop. */
+function walkWordsOutsideFreeText(args: readonly string[], visit: (token: string, index: number) => boolean | void): void {
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index]!;
-    if (token === "--") break;
+    if (token === "--") return;
+    if (visit(token, index) === true) return;
     const name = token.split("=")[0]!;
-    flags.add(name);
     // `--flag=value` carries its value inline; only a bare flag owns the next
     // token.
     if (!token.includes("=") && (FREE_TEXT_VALUE_FLAGS.has(name) || VALUE_CARRIER_FLAGS.has(name))) {
       index += 1;
     }
   }
-  return flags;
 }
 
 /**

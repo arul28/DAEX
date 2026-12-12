@@ -8,6 +8,7 @@ import {
   derivedActionStep,
   firstPositional,
   isRecord,
+  readConsentFlag,
   readIntOption,
   readRepeatedValues,
   readTextOrFileOption,
@@ -165,6 +166,9 @@ export function buildIssuePlan(args: string[]): CliPlan {
     };
   }
   if (command === "comment") {
+    // A Linear issue synced to GitHub mirrors the comment there; the brain
+    // refuses it unless the caller opts in.
+    const allowPublic = readConsentFlag(argv, "--allow-public");
     const reference = requireValue(firstPositional(argv), "issue reference");
     const body = readTextOrFileOption(argv, ["--body", "--text", "-m"], ["--body-file"])
       ?? firstPositional(argv);
@@ -172,7 +176,7 @@ export function buildIssuePlan(args: string[]): CliPlan {
     return {
       kind: "execute",
       label: "issue comment",
-      steps: [actionStep("result", DOMAIN, "comment", { reference, body })],
+      steps: [actionStep("result", DOMAIN, "comment", { reference, body, ...(allowPublic ? { allowPublic: true } : {}) })],
       shapeResult: () => ({ reference, commented: true }),
       formatText: () => `Commented on ${reference}.`,
     };

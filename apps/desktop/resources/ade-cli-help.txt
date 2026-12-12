@@ -509,7 +509,9 @@ Pull requests
                                                     The text: "## Why", "## What changed", "## Evidence", "## Not checked".
                                                     Proof cited in it (![caption](ade-proof://<id>), or a proof-compare
                                                     block) is uploaded into the text. Prints what a reader will miss.
-    $ daex prs body <pr> --body-file pr.md          Replace the PR text; same upload and same notes
+    $ daex prs body <pr> --body-file pr.md          Replace the PR text; same upload and same notes (--file works too)
+    $ daex prs create --lane <lane> --label ready --label ship
+                                                    Add labels once it exists (repeat, or a,b)
     $ daex prs create --lane <lane> --close-linear-issue-on-merge
     $ daex prs create --lane <lane> --no-daex-link  Omit the "Open in DAEX" footer for this PR (--daex-link forces it on)
     $ daex prs create --lane <lane> --allow-dirty   Create it even with uncommitted or untracked files in the lane;
@@ -549,7 +551,8 @@ Pull requests
     $ daex prs watch-status [--chat <id>]  The chat's live watches. --chat defaults to $DAEX_CHAT_SESSION_ID
                                                       --pr takes a DAEX PR id (from 'daex prs list'), not a GitHub number or URL
     $ daex prs resolve-thread <pr> --thread <id>    Resolve a review thread
-    $ daex prs labels set <pr> ready-to-merge       Replace labels
+    $ daex prs labels add <pr> ready-to-merge       Add labels; keeps the others (daex prs labels --help)
+    $ daex prs labels set <pr> ready-to-merge       Replace every label
     $ daex prs assignees <pr> --add alice --remove bob
                                                     Add or remove assignees; anyone not named is kept
     $ daex prs reviewers request <pr> alice bob     Request reviewers
@@ -871,20 +874,9 @@ Work chats
     $ daex chat rewind-files <session> --message <user-message-id> --dry-run
                                                     Preview or apply file/context rewind
     $ daex chat subagents <session> --text          List child agents for a chat
-    $ daex chat scheduled-work pause <session>       Pause this agent session's durable wakeups/cron/loops
-    $ daex chat scheduled-work resume <session>      Re-arm them
-    $ daex chat scheduled-work status <session>      Inspect pause state + next armed wake (resume to re-arm)
-    $ daex chat scheduled-work list [session]        List durable jobs (--all includes recent history)
     $ daex chat scheduled-work create --in 12m --prompt "<text>"
-                                                    Relative one-shot; supports s, m, h, d, w
-    $ daex chat scheduled-work create --at "2026-07-23T01:05:00-04:00" --prompt "<text>"
-                                                    Absolute one-shot; offset or Z is required
-    $ daex chat scheduled-work create --cron "<expr>" --prompt "<text>" [--once]
-                                                    Cron uses the brain machine's local timezone
-                                                    Optional: --reason "<text>" --session <id>
-    $ daex chat scheduled-work cancel <session> <id>  Cancel one job; Claude crons also request CronDelete
-                                                    <session> is the chat that owns the job (first), <id> the job id;
-                                                    also --session <s> --id <id>. Inside a chat, 'cancel <id>' is enough.
+                                                    Wake a chat later; also list, cancel, status, pause, resume
+                                                    (daex chat scheduled-work --help)
     $ daex new chat --mode cli --lane <lane> --provider claude --model claude-opus-5-5 --parent <session> --type subagent --reasoning-effort ultracode --prompt "fix"
                                                     Start a tracked provider CLI session
     $ daex chat attach-linear-issue <session> --issue-id ENG-431
@@ -1169,6 +1161,8 @@ Linear workflows
     $ daex linear inbox [--all] --text              Your Linear notifications (unread unless --all)
     $ daex linear comment "Pushed a fix, running CI" Comment on the attached issue (or pass an id first)
     $ daex linear comment ENG-431 "Done"            Comment on a specific issue
+      An issue synced to GitHub mirrors comments there (`linear issue` shows
+      `github sync`): comment and comment-edit refuse unless --allow-public.
     $ daex linear set-state ENG-431 "In Progress"   Move an issue to a state (name in the issue's team, or id)
     $ daex linear assign ENG-431 me                 Assign: me, none, a name, an email, or a user id
     $ daex linear label ENG-431 "needs-review"      Add a label to an issue
@@ -2544,8 +2538,11 @@ Update
   restart for it in the DAEX app or on the phone.
 
   If the brain on this machine does not start, run `daex brain update`: it
-  updates the runtime without the brain. Agents: update a machine only when the
-  person asks, because the restart stops its running turns until they continue.
+  updates the runtime without the brain.
+
+  Agents cannot run `daex update`: it is the person's, and a chat's call is
+  refused. Ask the person to run it in their own terminal, or to press Update &
+  restart in the DAEX app.
 
   On a machine with the DAEX app open, `daex update status` also shows the
   app's updater: idle, checking, downloading (with progress), ready,

@@ -1,5 +1,6 @@
 import type { GitHubIssue, GitHubIssueComment, GithubService } from "../github/githubService";
 import type { IssueTracker } from "../cto/issueTracker";
+import { assertLinearCommentNotMirrored } from "../cto/linearGithubSyncGuard";
 import type { createJiraService } from "../jira/jiraService";
 import type { IssueRef } from "../../../shared/issueRefs";
 import type { JiraIssueDetail, JiraIssueSummary } from "../../../shared/types/jira";
@@ -199,11 +200,13 @@ export function createLinearIssueTrackerAdapter(tracker: IssueTracker): IssueTra
         })), nextCursor: null } satisfies IssueCommentsPage;
       });
     },
-    async comment(reference, body) {
+    async comment(reference, body, options) {
       const ref = reference as Extract<IssueRef, { provider: "linear" }>;
       await withIssueTrackerError("linear", "comment", async () => {
         const issue = await tracker.fetchIssueById(ref.identifier);
         if (!issue) throw new IssueTrackerError("linear", "comment", "not-found", `Linear issue ${ref.identifier} was not found.`);
+        // The detail read already says whether Linear mirrors it to GitHub.
+        await assertLinearCommentNotMirrored(async () => issue.githubSync ?? await tracker.fetchIssueGithubSync(issue.id), options?.allowPublic === true);
         await tracker.createComment(issue.id, body);
       });
     },

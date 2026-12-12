@@ -422,6 +422,7 @@ ade jira issue PROJ-123 --text
 ade jira transition PROJ-123 --to Done
 ade linear attach --this-session --issue-id ENG-431   # attach to the current CLI session ($ADE_CHAT_SESSION_ID)
 ade linear comment "Pushed a fix; CI running"          # write back through the attached runtime
+ade linear comment ENG-431 "Done" --allow-public       # needed when the issue syncs to GitHub (linear issue shows github sync)
 ade linear set-state ENG-431 <state-id>
 ade linear archive ENG-431                             # also restore, delete (Linear's trash), cancel, reopen, duplicate --of <id>
 ade linear comment-edit <comment-id> "New text"        # and comment-delete <comment-id>
@@ -451,7 +452,9 @@ ade prs create --lane lane-id --base main --title "Fix checkout flow" --text  # 
 ade prs create --lane lane-id --base main --close-linear-issue-on-merge
 ade prs create --lane lane-id --base main --allow-dirty   # open it even with uncommitted files; the PR has the lane's commits only
 ade prs create --lane lane-id --title "Fix checkout flow" --body-file pr.md --text  # uploads proof the text cites; prints what a reader will miss
-ade prs body 123 --body-file pr.md --text                                        # replace the PR text; same upload and notes
+ade prs body 123 --body-file pr.md --text                                        # replace the PR text; same upload and notes (--file too)
+ade prs create --lane lane-id --label ready --label ship                         # label the new PR once it exists
+ade prs labels add 123 ready-to-merge                                            # add labels, keep the rest (set replaces; set --clear removes all)
 ade prs list-open --text
 ade prs github-snapshot --include-external-closed --history-page-limit 4
 ade prs github-snapshot --include-state-counts --no-revalidate
@@ -588,6 +591,7 @@ ade sync web --open                                # also open the pairing link 
 ade sync web --no-clipboard                        # print only; don't copy the link to the clipboard
 ade secrets list --text
 ade secrets exec -- npm run deploy                 # run a command with the secrets in its env, output masked
+ade secrets exec --env STRIPE_API_KEY -- ./deploy.sh  # only those secrets; any other option before -- is refused
 ade secrets set STRIPE_API_KEY --value sk_...      # this project, on every computer
 ade secrets set LOCAL_TOKEN --value local-value --storage device   # this computer only
 printf %s "$TOKEN" | ade secrets set TOKEN --stdin

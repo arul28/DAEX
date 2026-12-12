@@ -83,6 +83,7 @@ import {
   extractMachineTargeting,
   FREE_TEXT_VALUE_FLAGS,
   flagNamesOutsideFreeText,
+  wordIndexOutsideFreeText,
   formatMachineFanOut,
   formatMachinesRoster,
   isCloudLaneMachineSelector,
@@ -1545,7 +1546,8 @@ export type CliPlan =
        * The text a PR command sent, and the PR it named, for the notes the
        * summary prints for the reader. `ref` is absent for a PR being made.
        */
-      prText?: { body: string; ref?: string | null };
+      /** `labels`: what `prs create --label` asked for, so a brain that ignored them is caught. */
+      prText?: { body: string; ref?: string | null; labels?: string[] };
       /**
        * Run a recovery step and re-execute the plan once, when the first result
        * says the command cannot succeed without it. Returning false leaves the
@@ -2565,6 +2567,7 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     --query <text>         Search issue titles and descriptions.
     --limit <count>        Limit list results (default 25, maximum 100).
     --body-file <path>     Read a comment or issue description from a file.
+    --allow-public         Comment on a Linear issue synced to GitHub (the comment posts there too).
 `,
   github: `${ADE_BANNER}
   ${BRAND.NAME} GitHub
@@ -3156,7 +3159,9 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
                                                     The text: "## Why", "## What changed", "## Evidence", "## Not checked".
                                                     Proof cited in it (![caption](ade-proof://<id>), or a proof-compare
                                                     block) is uploaded into the text. Prints what a reader will miss.
-    $ daex prs body <pr> --body-file pr.md          Replace the PR text; same upload and same notes
+    $ daex prs body <pr> --body-file pr.md          Replace the PR text; same upload and same notes (--file works too)
+    $ daex prs create --lane <lane> --label ready --label ship
+                                                    Add labels once it exists (repeat, or a,b)
     $ daex prs create --lane <lane> --close-linear-issue-on-merge
     $ daex prs create --lane <lane> --no-daex-link  Omit the "Open in ${BRAND.NAME}" footer for this PR (--daex-link forces it on)
     $ daex prs create --lane <lane> --allow-dirty   Create it even with uncommitted or untracked files in the lane;
@@ -3196,7 +3201,8 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex prs watch-status [--chat <id>]  The chat's live watches. --chat defaults to $DAEX_CHAT_SESSION_ID
                                                       --pr takes a ${BRAND.NAME} PR id (from 'daex prs list'), not a GitHub number or URL
     $ daex prs resolve-thread <pr> --thread <id>    Resolve a review thread
-    $ daex prs labels set <pr> ready-to-merge       Replace labels
+    $ daex prs labels add <pr> ready-to-merge       Add labels; keeps the others (daex prs labels --help)
+    $ daex prs labels set <pr> ready-to-merge       Replace every label
     $ daex prs assignees <pr> --add alice --remove bob
                                                     Add or remove assignees; anyone not named is kept
     $ daex prs reviewers request <pr> alice bob     Request reviewers
@@ -3584,20 +3590,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat rewind-files <session> --message <user-message-id> --dry-run
                                                     Preview or apply file/context rewind
     $ daex chat subagents <session> --text          List child agents for a chat
-    $ daex chat scheduled-work pause <session>       Pause this agent session's durable wakeups/cron/loops
-    $ daex chat scheduled-work resume <session>      Re-arm them
-    $ daex chat scheduled-work status <session>      Inspect pause state + next armed wake (resume to re-arm)
-    $ daex chat scheduled-work list [session]        List durable jobs (--all includes recent history)
     $ daex chat scheduled-work create --in 12m --prompt "<text>"
-                                                    Relative one-shot; supports s, m, h, d, w
-    $ daex chat scheduled-work create --at "2026-07-23T01:05:00-04:00" --prompt "<text>"
-                                                    Absolute one-shot; offset or Z is required
-    $ daex chat scheduled-work create --cron "<expr>" --prompt "<text>" [--once]
-                                                    Cron uses the brain machine's local timezone
-                                                    Optional: --reason "<text>" --session <id>
-    $ daex chat scheduled-work cancel <session> <id>  Cancel one job; Claude crons also request CronDelete
-                                                    <session> is the chat that owns the job (first), <id> the job id;
-                                                    also --session <s> --id <id>. Inside a chat, 'cancel <id>' is enough.
+                                                    Wake a chat later; also list, cancel, status, pause, resume
+                                                    (daex chat scheduled-work --help)
     $ daex new chat --mode cli --lane <lane> --provider claude --model claude-opus-5-5 --parent <session> --type subagent --reasoning-effort ultracode --prompt "fix"
                                                     Start a tracked provider CLI session
     $ daex chat attach-linear-issue <session> --issue-id ENG-431
@@ -3794,6 +3789,41 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
       pending/respond  While the CLI waits at its own permission prompt: --approve,
                        --approve-session or --deny press Claude Code's, Codex's or
                        Cursor's own key; other CLIs are answered in the terminal.
+`,
+  "prs labels": `${ADE_BANNER}
+  PR labels
+
+    $ daex prs labels add <pr> ready-to-merge       Add labels; keeps the ones already there
+    $ daex prs labels add <pr> bug,ui --label p1    Several: words, a,b, or --label (repeatable)
+    $ daex prs labels set <pr> ready-to-merge       Replace every label with these
+    $ daex prs labels set <pr> --clear              Remove every label
+    $ daex prs create --lane <lane> --label ready   Label a new PR
+
+  <pr> is a ${BRAND.NAME} PR id, a PR number, or a PR URL. Prefer add: set
+  drops labels another tool or person just added.
+`,
+  "chat scheduled-work": `${ADE_BANNER}
+  Scheduled work: wake a chat later
+
+  Durable: survives restarts and runs on the brain machine. Inside a chat the
+  session defaults to that chat ($DAEX_CHAT_SESSION_ID); outside one, pass
+  --session <id>. A chat can create or cancel only its own jobs.
+
+    $ daex chat scheduled-work create --in 12m --prompt "<text>"
+                                                    One-shot after s, m, h, d or w
+    $ daex chat scheduled-work create --at "2026-07-23T01:05:00-04:00" --prompt "<text>"
+                                                    One-shot at a time (offset or Z required)
+    $ daex chat scheduled-work create --cron "*/30 * * * *" --prompt "<text>" [--once]
+                                                    Repeats in the brain machine's timezone
+                                                    Optional: --reason "<text>"
+    $ daex chat scheduled-work list [session] [--all]
+                                                    Jobs (--all adds finished ones); shows each id
+    $ daex chat scheduled-work cancel <id>           Cancel one of this chat's jobs (Claude crons
+                                                    also request CronDelete)
+    $ daex chat scheduled-work cancel <session> <id> Or name the chat (also --session <s> --id <id>)
+    $ daex chat scheduled-work status <session>      Pause state and the next armed wake
+    $ daex chat scheduled-work pause|resume <session>
+                                                    Pause a chat's wakeups, crons and loops, or re-arm them
 `,
   "chat recover": `${ADE_BANNER}
   Chat recovery
@@ -5554,7 +5584,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   \`copy\` are the person's (or an app the person gave full ${BRAND.NAME} MCP access);
   export is in the
   ${BRAND.NAME} desktop app (Settings › Passwords & Secrets).
-  --env NAME (repeatable) passes only those; --timeout 10m (at most 60m).
+  --env NAME (repeatable or A,B) passes only those; any other option before
+  \`--\` is refused. --timeout 10m (at most 60m).
   It exits with the command's own exit code (124 if it timed out).
 
     $ daex secrets list --text                      List secret names and metadata
@@ -5898,6 +5929,8 @@ ${ASC_HELP}`,
     $ daex linear inbox [--all] --text              Your Linear notifications (unread unless --all)
     $ daex linear comment "Pushed a fix, running CI" Comment on the attached issue (or pass an id first)
     $ daex linear comment ENG-431 "Done"            Comment on a specific issue
+      An issue synced to GitHub mirrors comments there (\`linear issue\` shows
+      \`github sync\`): comment and comment-edit refuse unless --allow-public.
     $ daex linear set-state ENG-431 "In Progress"   Move an issue to a state (name in the issue's team, or id)
     $ daex linear assign ENG-431 me                 Assign: me, none, a name, an email, or a user id
     $ daex linear label ENG-431 "needs-review"      Add a label to an issue
@@ -6083,8 +6116,11 @@ ${CURSOR_CLOUD_HELP.cloud}`,
   restart for it in the ${BRAND.NAME} app or on the phone.
 
   If the brain on this machine does not start, run \`daex brain update\`: it
-  updates the runtime without the brain. Agents: update a machine only when the
-  person asks, because the restart stops its running turns until they continue.
+  updates the runtime without the brain.
+
+  Agents cannot run \`daex update\`: it is the person's, and a chat's call is
+  refused. Ask the person to run it in their own terminal, or to press Update &
+  restart in the ${BRAND.NAME} app.
 
   On a machine with the ${BRAND.NAME} app open, \`daex update status\` also shows the
   app's updater: idle, checking, downloading (with progress), ready,
@@ -7511,6 +7547,23 @@ function isCommandTextValue(
   return Boolean(next && next !== "--" && !next.startsWith("-"));
 }
 
+/** `a,b` lists (as `gh pr edit --add-label` takes them), trimmed and deduped. */
+function splitCommaList(values: readonly string[]): string[] {
+  return [...new Set(values.flatMap((value) => value.split(",")).map((label) => label.trim()).filter(Boolean))];
+}
+
+/** `--label a --label b,c`: the names, or null when the flag is absent. A flag that names nothing is refused. */
+function readPrLabelValues(args: string[], names: readonly string[]): string[] | null {
+  // `--label --draft` is a missing label, not a label named "--draft" (and no draft).
+  const swallowed = args.findIndex((arg, at) => names.includes(arg) && (args[at + 1] ?? "").startsWith("-"));
+  if (swallowed >= 0) throw new CliUsageError(`${args[swallowed]} needs a label name.`);
+  const values = readRepeatedValues(args, names);
+  if (!values.length) return null;
+  const labels = splitCommaList(values);
+  if (!labels.length) throw new CliUsageError(`${names[0]} needs a label name.`);
+  return labels;
+}
+
 function maybePut(target: JsonObject, key: string, value: unknown): void {
   if (value !== undefined && value !== null && value !== "") {
     target[key] = value;
@@ -7678,8 +7731,10 @@ function resolveLinearWriteCommand(
   args: string[],
   valueFlagNames: string[],
 ): { issueId: string; value: string | null } {
+  // Everything after `--` is the value as typed, words that look like flags included.
+  const literalTail = takeArgsAfterTerminator(args);
   const explicitIssueId = asString(readIssueIdFlag(args));
-  const explicitValue = asString(readValue(args, valueFlagNames));
+  const explicitValue = asString(readValue(args, valueFlagNames)) ?? (literalTail ? asString(literalTail.join(" ")) : null);
   const positionals: string[] = [];
   let next = firstPositional(args);
   while (next != null) {
@@ -7694,8 +7749,10 @@ function resolveLinearWriteCommand(
   if (!issueId) {
     // With no explicit id: if the session injected one and exactly one positional
     // remains for the value, treat that positional as the value. Otherwise the
-    // first positional is the issue id.
-    if (sessionId && (positionals.length <= 1 || explicitValue)) {
+    // first positional is the issue id, also beside a value flag
+    // (`comment ENG-22 -m "…"` must not land on the session's issue).
+    const positionalIsValue = !explicitValue && positionals.length <= 1;
+    if (sessionId && (positionalIsValue || positionals.length === 0)) {
       issueId = sessionId;
     } else {
       issueId = asString(positionals.shift() ?? null);
@@ -7710,6 +7767,17 @@ function resolveLinearWriteCommand(
     value = positionals.length ? positionals.join(" ").trim() : null;
   }
   return { issueId, value };
+}
+
+/**
+ * A consent switch (`--allow-public`) typed as its own word: never after `--`
+ * (literal text) and never as a value flag's value (`-m --allow-public`).
+ */
+export function readConsentFlag(args: string[], name: string): boolean {
+  const index = wordIndexOutsideFreeText(args, name);
+  if (index < 0) return false;
+  args.splice(index, 1);
+  return true;
 }
 
 /** Shared link/attachment flags (source, include-in-pr, close-on-merge, role). */
@@ -7816,6 +7884,11 @@ function parseCliArgs(argv: string[]): ParsedCli {
         ? readRootValueFlag(argv, index)
         : null;
     if (valueFlag) {
+      // `--workspace-root --env=X` must not take the next flag as its value:
+      // the flag would vanish (for `secrets exec`, every secret went in).
+      if (valueFlag.consumed === 1 && valueFlag.value?.startsWith("-")) {
+        throw new CliUsageError(`${valueFlag.flag} needs a value.`);
+      }
       GLOBAL_VALUE_FLAG_HANDLERS[valueFlag.flag](options, requireValue(valueFlag.value, valueFlag.flag));
       index += valueFlag.consumed;
       continue;
@@ -7877,6 +7950,8 @@ const FUSED_TARGET_FLAG = /^--(machine|lane|project|project-root|workspace-root|
  * with `-` is the output switch, not text.
  */
 const PARSED_SWITCHES: ReadonlySet<string> = new Set(["--text", "--json", "--compact", "--pretty", "--headless", "--no-socket"]);
+/** The output switches `parseCliArgs` takes anywhere in the command (the rest only before it). */
+const ANYWHERE_OUTPUT_SWITCHES: ReadonlySet<string> = new Set(["--text", "--json", "--compact", "--pretty"]);
 
 /**
  * `"--machine X --lane Y"` or `"--device iPhone 17 Pro"` quoted as one word (a
@@ -11741,6 +11816,8 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     maybePut(input, "title", readValue(args, ["--title"]));
     const body = readTextOrFileOption(args, ["--body"], ["--body-file"]);
     maybePut(input, "body", body);
+    const labels = readPrLabelValues(args, ["--label", "--labels"]);
+    if (labels) input.labels = labels;
     input.draft = readFlag(args, ["--draft"]);
     input.closeLinearIssueOnMerge = readFlag(args, [
       "--close-linear-issue-on-merge",
@@ -11757,7 +11834,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     return {
       kind: "execute",
       label: "PR create",
-      prText: { body: body ?? "" },
+      prText: { body: body ?? "", ...(labels ? { labels } : {}) },
       steps: [
         actionCallStep("result", "create_pr_from_lane", createArgs),
         // Proof the text cites goes up after the PR exists. A failed upload
@@ -11890,10 +11967,22 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
       ],
     };
   if (sub === "body" || sub === "update-body") {
+    // One source of text: a second one would be dropped without a word.
+    // Count the flags, not their values: `--body "--file"` is one source.
+    const textFlags = ["--body", "--body-file", "--file"];
+    let sources = 0;
+    for (let at = 0; at < args.length; at += 1) {
+      const arg = args[at]!;
+      if (textFlags.includes(arg)) { sources += 1; at += 1; } else if (textFlags.some((flag) => arg.startsWith(`${flag}=`))) sources += 1;
+    }
+    if (sources > 1) {
+      throw new CliUsageError("prs body takes one of --body, --body-file or --file.");
+    }
+    // The text first, so a file path is never read as the PR.
+    const body = readTextOrFileOption(args, ["--body"], ["--body-file", "--file"]);
     const target = prId ?? firstPositional(args);
-    const body = readTextOrFileOption(args, ["--body"], ["--body-file"]);
     // A missing flag must not replace the text with nothing. `--body ""` still clears it.
-    if (body === undefined) throw new CliUsageError("prs body needs --body <text> or --body-file <path|->.");
+    if (body === undefined) throw new CliUsageError("prs body needs --body <text> or --body-file <path|-> (--file works too).");
     const updateArgs = withPr({ prId: target, body });
     const citedProof = prBodyProofIds(body);
     return {
@@ -12129,23 +12218,39 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     };
   }
   if (sub === "labels") {
-    const mode = firstPositional(args) ?? "set";
-    if (mode !== "set") throw new CliUsageError("prs labels supports set.");
+    const mode = firstPositional(args);
+    if (mode !== "set" && mode !== "add") {
+      throw new CliUsageError("prs labels needs add or set: daex prs labels add <pr> <label>... (see daex prs labels --help).");
+    }
+    // Flags and their values first, so `--label 88 123` never reads 88 as the PR.
+    const flagged = readPrLabelValues(args, ["--label", "--labels"]) ?? [];
+    const clear = readFlag(args, ["--clear"]);
+    // `--arg key=value` too: its value is not a label.
+    const extra = collectGenericObjectArgs(args);
+    // The typed words decide the labels: a generic override could clear them without --clear.
+    if ("labels" in extra || "prId" in extra) throw new CliUsageError("prs labels: pass labels and the PR as words, not --arg/--input-json.");
     const id = requireValue(prId ?? firstPositional(args), "prId");
+    // A typo (`--lable=x`) must not read as "no labels" and clear them all.
+    const unknown = args.find((entry) => entry !== "--" && entry.startsWith("-") && !ANYWHERE_OUTPUT_SWITCHES.has(entry));
+    if (unknown) throw new CliUsageError(`prs labels: unknown option ${unknown}. Labels go as words, a,b, or --label <name>.`);
+    const positional = args.filter((entry) => entry !== "--" && !entry.startsWith("-"));
+    const labels = [...new Set([...flagged, ...splitCommaList(positional)])];
+    // `add` keeps every label already there; `set` replaces them, and
+    // removing every label takes --clear.
+    if (clear && (mode !== "set" || labels.length)) throw new CliUsageError("prs labels: --clear goes alone with set: daex prs labels set <pr> --clear.");
+    if (mode === "set" && !labels.length && !clear) throw new CliUsageError("prs labels set needs labels; to remove every label, pass --clear.");
+    if (mode === "add") {
+      if (!labels.length) throw new CliUsageError("prs labels add needs at least one label.");
+      return {
+        kind: "execute",
+        label: "PR labels add",
+        steps: [actionStep("result", "pr", "addLabels", { prId: id, labels, ...extra })],
+      };
+    }
     return {
       kind: "execute",
       label: "PR labels set",
-      steps: [
-        actionStep(
-          "result",
-          "pr",
-          "setLabels",
-          collectGenericObjectArgs(args, {
-            prId: id,
-            labels: args.filter((entry) => !entry.startsWith("-")),
-          }),
-        ),
-      ],
+      steps: [actionStep("result", "pr", "setLabels", { prId: id, labels, ...extra })],
     };
   }
   if (sub === "assignees") {
@@ -19341,7 +19446,8 @@ function buildIosSimulatorPlan(
       ...rootArgs(),
     });
   }
-  if (sub === "snapshot" || sub === "screen" || sub === "elements") {
+  // `look` is the Cloud iPhone's word for the same read.
+  if (sub === "snapshot" || sub === "look" || sub === "screen" || sub === "elements") {
     return iosAction("iOS simulator screen snapshot", "getScreenSnapshot", {
       deviceUdid: readIosSimulatorDevice(args),
       ...rootArgs(),
@@ -24948,8 +25054,21 @@ function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote
     if (!execTail?.length) {
       throw new CliUsageError("secrets exec needs the command after `--`: daex secrets exec [--env NAME] -- npm run deploy");
     }
-    const names = readRepeatedValues(args, ["--env", "--name"]);
+    const nameValues = readRepeatedValues(args, ["--env", "--name"]);
+    // An empty selector must never widen to "every secret", or drop silently.
+    if (nameValues.some((value) => !splitCommaList([value]).length)) throw new CliUsageError("secrets exec --env needs a secret name.");
+    const names = splitCommaList(nameValues);
     const timeoutValue = readValue(args, ["--timeout"]);
+    // Anything else before `--` is refused: a typo such as `--only NAME` was
+    // skipped and the command got every secret.
+    const leftover = args.find((arg) => arg !== "--" && !ANYWHERE_OUTPUT_SWITCHES.has(arg));
+    if (leftover !== undefined) {
+      throw new CliUsageError(
+        leftover.startsWith("-")
+          ? `secrets exec: unknown option ${leftover}. Pick secrets with --env NAME (or --name); the command goes after \`--\`.`
+          : `secrets exec: unexpected "${leftover}" before \`--\`. Pick secrets with --env NAME; the command goes after \`--\`.`,
+      );
+    }
     const askedTimeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue) : 10 * 60_000;
     // The brain caps a run at 60 minutes; say so rather than stop the command early in silence.
     const timeoutMs = Math.min(askedTimeoutMs, SECRETS_EXEC_MAX_TIMEOUT_MS);
@@ -26398,6 +26517,16 @@ function formatLinearIssueText(result: unknown, fallbackId: string): string {
   const comments = isRecord(issue.raw) && isRecord(issue.raw.comments) ? issue.raw.comments : null;
   const commentNodes = comments && Array.isArray(comments.nodes) ? comments.nodes.length : null;
   const moreComments = comments && isRecord(comments.pageInfo) && comments.pageInfo.hasNextPage === true;
+  // Linear mirrors comments to a synced GitHub issue: say so before anyone comments.
+  const githubSync = Array.isArray(issue.githubSync)
+    ? issue.githubSync
+      .filter(isRecord)
+      .map((sync) => {
+        // A sync Linear reports without its repo is still a mirror.
+        const repo = asString(sync.repo);
+        return repo ? (typeof sync.number === "number" ? `${repo}#${sync.number}` : repo) : "an unknown repo";
+      })
+    : [];
   const facts = renderKeyValues(
     `${asString(issue.identifier) ?? fallbackId}  ${asString(issue.title) ?? ""}`.trimEnd(),
     [
@@ -26410,8 +26539,9 @@ function formatLinearIssueText(result: unknown, fallbackId: string): string {
       ["comments", commentNodes == null ? null : moreComments ? `${commentNodes}+` : commentNodes],
       ["archived", asString(issue.archivedAt)],
       ["url", asString(issue.url)],
+      ["github sync", githubSync.length ? `${githubSync.join(", ")} (comments post there too; --allow-public to comment)` : null],
     ],
-    ["labels", "parent", "url"],
+    ["labels", "parent", "url", "github sync"],
   );
   const childLines = children.map((line) => `  ${line}`);
   const description = asString(issue.description)?.trim() ?? "";
@@ -26632,12 +26762,15 @@ function buildLinearPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "comment") {
+    // An issue synced to GitHub mirrors the comment there; the brain refuses
+    // it unless the caller opts in.
+    const allowPublic = readConsentFlag(args, "--allow-public");
     const { issueId, value } = resolveLinearWriteCommand(args, ["--body", "--text", "-m", "--message"]);
     const body = requireValue(value, "comment body");
     return {
       kind: "execute",
       label: "linear comment",
-      steps: [actionArgsListStep("result", "linear_issue_tracker", "createComment", [issueId, body])],
+      steps: [actionArgsListStep("result", "linear_issue_tracker", "createComment", [issueId, body, ...(allowPublic ? [{ allowPublic: true }] : [])])],
     };
   }
   if (sub === "set-state" || sub === "status" || sub === "state") {
@@ -26766,6 +26899,7 @@ function buildLinearPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "comment-edit" || sub === "edit-comment") {
+    const allowPublic = readConsentFlag(args, "--allow-public");
     const commentId = requireValue(asString(readValue(args, ["--comment-id", "--comment"]) ?? firstPositional(args)), "comment id (`daex linear issue-comments <issue> --json` lists them)");
     let body = asString(readTextOrFileOption(args, ["--body", "-m", "--message"], ["--body-file"]) ?? null);
     if (!body) {
@@ -26776,7 +26910,7 @@ function buildLinearPlan(args: string[]): CliPlan {
     return {
       kind: "execute",
       label: "linear comment-edit",
-      steps: [actionArgsListStep("result", LINEAR_TRACKER, "updateComment", [commentId, requireValue(body, "new comment text")])],
+      steps: [actionArgsListStep("result", LINEAR_TRACKER, "updateComment", [commentId, requireValue(body, "new comment text"), ...(allowPublic ? [{ allowPublic: true }] : [])])],
       formatText: () => `Updated comment ${commentId}.`,
     };
   }
@@ -27254,6 +27388,7 @@ const VALUE_CARRIER_FLAGS: ValueCarrierFlags = new Set([
   // after them must not be read as their value.
   "--item",
   "--item-id",
+  "--body-file",
   // `chat read --tool <n>`: a session after it is not its value.
   "--tool",
   "--tool-output",
@@ -42106,15 +42241,20 @@ function formatPrList(value: unknown): string {
 function formatPrCreate(value: unknown): string {
   const { pr, githubUrl, adeUrl } = getPrCreateLinks(value);
   const prNumber = positiveInteger(pr.githubPrNumber ?? pr.prNumber ?? pr.number);
+  const record = isRecord(value) ? value : {};
+  const labels = Array.isArray(record.labels) ? record.labels.filter((label): label is string => typeof label === "string") : [];
+  const labelsError = asString(record.labelsError);
   return renderKeyValues(`${BRAND.NAME} pull request created`, [
     ["id", pr.id],
     ["number", prNumber ? `#${prNumber}` : null],
     ["title", pr.title],
     ["state", pr.state ?? pr.status],
     ["lane", pr.laneId],
+    ["labels", labels.length ? labels.join(", ") : null],
     ["GitHub URL", githubUrl],
     [`${BRAND.NAME} URL`, adeUrl],
-  ]) + formatPrTextNotes(value, prNumber ? String(prNumber) : null);
+  ]) + (labelsError ? `\nlabels: not added (${labelsError}). Retry: daex prs labels add ${prNumber ?? "<pr>"} <label>...` : "")
+    + formatPrTextNotes(value, prNumber ? String(prNumber) : null);
 }
 
 /**
@@ -47354,9 +47494,13 @@ function summarizeExecution(args: {
 
   if (plan.label === "PR create" || plan.label === "PR update body") {
     // The body update keeps the result it always returned, with the notes added.
-    const summary = plan.label === "PR create"
+    const created = plan.label === "PR create"
       ? summarizePrCreateResult(values.result ?? values)
       : values.result;
+    // A brain from before `--label` makes the PR and drops the labels without a word.
+    const summary = isRecord(created) && plan.prText?.labels?.length && created.labels === undefined && created.labelsError === undefined
+      ? { ...created, labelsError: `this ${BRAND.NAME} brain does not apply labels at create; update it` }
+      : created;
     if (!isRecord(summary) || !plan.prText) return summary;
     const proofFailure = [values.proofList, values.proofLink]
       .map((step) => (isRecord(step) && step.ok === false ? asString(step.error) : null))

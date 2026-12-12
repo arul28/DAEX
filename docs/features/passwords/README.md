@@ -99,7 +99,7 @@ Passkey private keys are never shown.
 | `daex browser signup [--account <u>]` | Makes a strong password sized to the field (refuses boxes under 12 characters), types and verifies it, then saves the login for the exact origin. |
 | `daex code --site <host>` | The site's current authenticator code, never the key. |
 | `daex code wait --site <host> [--from messages]` | The code now, or the next one texted to the person's Mac. |
-| `daex secrets exec [--env NAME] -- <cmd>` | Runs the command with the project's secrets, output masked. |
+| `daex secrets exec [--env NAME] -- <cmd>` | Runs the command with the project's secrets, output masked. Any other option before `--` is refused, so a typo never injects every secret. |
 
 The **secure sign-in card** (`passwords.requestLogin`) takes the login (**Save &
 sign in**) or **Enter it myself in the browser**; answers never reach the
