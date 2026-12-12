@@ -315,9 +315,9 @@ export function applePlanActionArgs(parsedPlan: ApplePlanParsedArgs, globalProje
   const relativeCwd = workspace ? path.relative(workspace, process.cwd()) : null;
   const inWorkspace = relativeCwd != null && relativeCwd !== ".."
     && !relativeCwd.startsWith(`..${path.sep}`) && !path.isAbsolute(relativeCwd);
-  // A shell-relative --path (especially ".") must identify the same
-  // folder as --project-root. Explicit --lane paths are lane-relative.
-  const appPath = parsedPlan.path && !parsedPlan.laneId && !projectRoot
+  // Keep monorepo paths lane-relative even from inside an app. A leading
+  // dot segment explicitly selects the shell cwd unless a base was named.
+  const appPath = parsedPlan.path && /^\.{1,2}(?:[\\/]|$)/.test(parsedPlan.path) && !parsedPlan.laneId && !projectRoot
     ? resolveCliPathArg(parsedPlan.path) : parsedPlan.path;
   const useCwd = !appPath && !parsedPlan.laneId && (!effectiveLaneId || inWorkspace);
   const chatSessionId = asString(process.env.ADE_CHAT_SESSION_ID) ?? asString(process.env.DAEX_CHAT_SESSION_ID);

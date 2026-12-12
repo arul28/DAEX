@@ -9298,12 +9298,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // Cross-platform parity (Windows, Linux, macOS): when no simulator preview
       // started Metro yet for this target app, start a lane-scoped headless Metro
       // server directly so 1-tap Expo Go preview over the relay works on every OS.
-      if (!matched && requestedPort === null && matchingPathServers.length === 0) {
+      if (!matched && matchingPathServers.length === 0) {
         if (expoLaneCleanupGeneration(laneKey) !== cleanupGen || expoTunnelGeneration(laneKey) !== tunnelGen) {
           throw new Error("Expo preview tunnel start was cancelled.");
         }
         const started = await expo().startMetroOnly({
           laneId: laneKey,
+          port: requestedPort,
           projectRoot: scopedRoot,
           path: expectedAppDir ? path.relative(scopedRoot, expectedAppDir) || null : null,
           shouldCancel: () => expoLaneCleanupGeneration(laneKey) !== cleanupGen,

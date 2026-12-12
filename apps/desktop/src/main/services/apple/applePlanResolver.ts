@@ -113,7 +113,7 @@ export type RawAscFact = {
   teams?: Array<{ id: string; name: string | null }>;
 };
 
-type PhysicalSnapshot = Pick<MobilePlanFacts["physicalIphone"], "devices" | "hint">;
+type PhysicalSnapshot = Pick<MobilePlanFacts["physicalIphone"], "devices" | "hint"> & { preferredUdid?: string | null };
 export type PhysicalIphoneProbe = () => Promise<ApplePlanPhysicalIphone[] | PhysicalSnapshot>;
 
 export type ApplePlanResolverDeps = {
@@ -802,7 +802,7 @@ export function resolveMobilePlan(input: {
     });
   }
 
-  if (facts.app.stack === "other" && explicitSubpath) {
+  if (facts.app.stack === "other") {
     const message = "No supported Apple app found in the selected folder.";
     return finalize({
       mode: "block", why: message, options: [], rememberSlot: null, supportsSpendConsent: false,
@@ -1182,7 +1182,7 @@ export function resolveMobilePlan(input: {
       const caveats = [
         APPDROP_TRANSPARENT_NOTICE,
         "The unsigned IPA goes to Expo’s AppDrop. Anyone with the link can install it. An existing link may be updated unless you choose --new.",
-        ...(sharePeer ? [`Sync the checkout to ${sharePeer.name} for the build. Review signing warnings here first.`] : !canArchive ? ["The cloud runner receives this checkout to build the IPA. No cloud phone minutes are used."] : []),
+        ...(sharePeer ? [`The dry run syncs the checkout to ${sharePeer.name} to check signing and the saved link there.`] : !canArchive ? ["The cloud runner receives this checkout to build the IPA. No cloud phone minutes are used."] : []),
         ...warnings,
       ];
       options.push({
@@ -1191,7 +1191,7 @@ export function resolveMobilePlan(input: {
         cost: free, recommended: false, publishes: true,
         caveats, requires: ["Approve the upload after reviewing setup and signing restrictions"],
         steps: [
-          { label: "Review the build and signing warnings before publishing", argv: ["daex", "apple", "share", "--dry-run", ...flags, "--text"] },
+          { label: "Review the build and signing warnings before publishing", argv: [...upload, "--dry-run", "--text"] },
           { label: "Only after approval, upload to AppDrop", argv: [...upload, "--text"] },
         ],
         prefWrite: { slot, value: "appdrop", label: "AppDrop" },
@@ -1689,7 +1689,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         ...(physicalSnap ? { ageMs: physicalSnap.ageMs, stale: physicalSnap.stale, hint: physicalSnap.value.hint } : {}),
         available: physicalDevices.some(isPhoneReady),
         devices: physicalDevices,
-        savedUdid: prefState.resolved.physical_iphone_udid?.value ?? null,
+        savedUdid: prefState.resolved.physical_iphone_udid?.value ?? physicalSnap?.value.preferredUdid ?? null,
       },
       spendConsent: {
         active: spendEval.active,

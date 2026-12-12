@@ -143,6 +143,7 @@ function baseFacts(overrides: Partial<MobilePlanFacts> = {}): MobilePlanFacts {
 describe("applePlanResolver topologies & safety contracts", () => {
   it("quotes the live Cloud Mac price in shown credits once while preserving raw status units", async () => {
     const root = makeTempDir("apple-plan-prices-");
+    fs.mkdirSync(path.join(root, "Demo.xcodeproj"));
     const status = buildCloudAccountStatus({
       result: {
         state: "ok",
@@ -205,6 +206,23 @@ describe("applePlanResolver topologies & safety contracts", () => {
         expect(fallback?.steps.every((step) => step.argv.includes("mine"))).toBe(true);
       }
     }
+  });
+
+  it("only routes XCTest to verified XcodeGen targets within the selected app", async () => {
+    const root = makeTempDir("apple-tests-");
+    const app = path.join(root, "app");
+    fs.mkdirSync(app);
+    const resolver = createApplePlanResolver({
+      projectId: "xcodegen", projectRoot: root, prefs: createApplePlanPrefsStore({ db: null }),
+      probeHost: async () => ({ platform: "darwin", readiness: "ready" }),
+    });
+    expect((await resolver.plan({ intent: "share" })).options).toEqual([]);
+    fs.writeFileSync(path.join(app, "project.yml"), "include: [../other.yml, { path: tests.yml }]\ntargets: { Demo: { type: application, platform: iOS } }");
+    fs.writeFileSync(path.join(root, "other.yml"), "targets: { Other: { type: bundle.ui-testing } }");
+    const test = () => resolver.plan({ intent: "test", path: "app" });
+    expect((await test()).block?.code).toBe("no_xctest_target");
+    fs.writeFileSync(path.join(app, "tests.yml"), "include: project.yml\ntargets: { Tests: { type: bundle.unit-test, platform: iOS } }");
+    expect((await test()).options[0]?.steps[0]?.argv).toContain("test");
   });
 
   it("refreshes physical readiness only for phone installs, never caches an app or reroutes a one-time choice", async () => {

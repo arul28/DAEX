@@ -94,7 +94,7 @@ describe("Apple plan execution contracts", () => {
           probeHost: async () => host === "mac" ? { platform: "darwin", readiness: "ready" } : { platform: "linux", readiness: "linux" },
           probeFleet: async () => host === "cloud" ? [] : [{ machineKey: "peer", name: "Peer Mac", online: true }],
           probeCloudIphone: async () => ({
-            available: true, kindA: "ok", kindB: "ok", ratePerMin: 0.5, rateLabel: "credits", creditsLeft: 10,
+            available: host !== "peer", kindA: "ok", kindB: "ok", ratePerMin: 0.5, rateLabel: "credits", creditsLeft: 10,
             planRulesId: "paid", slotHolder: null, humanHoldActive: false, reason: null,
           }),
           probeAsc: async () => ({ connected: true, defaultTeamId: "issuer-a" }),
@@ -106,6 +106,11 @@ describe("Apple plan execution contracts", () => {
             const plan = await resolver.plan({ intent, path: app, laneId: "lane-a" });
             for (const option of plan.options) {
               seen.add(option.id);
+              if (option.id === "appdrop" && host === "peer") {
+                const [preview, upload] = option.steps;
+                expect(preview!.argv).toContain("peer");
+                expect(preview!.argv.filter((arg) => arg !== "--dry-run")).toEqual(upload!.argv);
+              }
               for (const step of option.steps) {
                 const parsed = parseCliArgs(step.argv.slice(1));
                 const cloud = cloudMachineAppleCommand(parsed.command);
@@ -151,8 +156,8 @@ describe("Apple plan execution contracts", () => {
         resolveLaneRoot: async (id) => id === "lane" ? root : null,
         probeHost: async () => ({ platform: "darwin", readiness: "ready" }),
       });
-      for (const flag of ["--path", "--project-root"]) {
-        const parsed = parseCliArgs(["apple", "plan", "preview", flag, "."]);
+      for (const [flag, value] of [["--path", "."], ["--path", "sub"], ["--project-root", "."]] as const) {
+        const parsed = parseCliArgs(["apple", "plan", "preview", flag, value]);
         const plan = buildCliPlan(parsed.command, parsed.options);
         if (plan.kind !== "execute") throw new Error("Expected a plan action");
         const call = plan.steps[0]!.params as { arguments: { args: Parameters<typeof resolver.plan>[0] } };

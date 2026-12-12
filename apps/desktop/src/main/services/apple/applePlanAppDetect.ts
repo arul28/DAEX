@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { parse as parseYaml } from "yaml";
 import type {
   AppleAppStack,
   ApplePlanAppCapabilities,
@@ -249,6 +250,43 @@ async function hasXcodeContainer(dir: string): Promise<boolean> {
     }
   }
   return false;
+}
+
+/** Read XcodeGen targets without generating a project or evaluating build scripts.
+ * Includes are relative to their spec, bounded and confined to this app. */
+async function xcodeGenHasTests(root: string, file: string, text: string): Promise<boolean> {
+  type Target = { type?: string; templates?: string[] };
+  type Spec = { targets?: Record<string, Target>; targetTemplates?: Record<string, Target>; include?: unknown };
+  const targets = new Map<string, Target>();
+  const templates = new Map<string, Target>();
+  const seen = new Set<string>();
+  async function visit(spec: string, source?: string): Promise<void> {
+    if (seen.has(spec) || seen.size >= 32) return;
+    seen.add(spec);
+    try {
+      if (!source && (await fs.promises.stat(spec)).size > MAX_DYNAMIC_CONFIG_BYTES) return;
+      const yaml = parseYaml(source ?? await fs.promises.readFile(spec, "utf8"), { maxAliasCount: 32, logLevel: "silent" }) as Spec;
+      const includes = Array.isArray(yaml?.include) ? yaml.include : [yaml?.include];
+      for (const entry of includes) {
+        const name = typeof entry === "string" ? entry : entry?.path;
+        if (typeof name !== "string" || !/\.(ya?ml|json)$/i.test(name)) continue;
+        try {
+          await visit(appleWorkspacePath(root, path.resolve(path.dirname(spec), name), "file"));
+        } catch { /* Missing optional include or outside this app. */ }
+      }
+      for (const [key, target] of Object.entries(yaml?.targets ?? {})) targets.set(key, target);
+      for (const [key, template] of Object.entries(yaml?.targetTemplates ?? {})) templates.set(key, template);
+    } catch { /* An unreadable spec is not evidence of a test target. */ }
+  }
+  await visit(file, text);
+  const visited = new Set<Target>();
+  function isTest(target?: Target): boolean {
+    if (!target || visited.has(target)) return false;
+    visited.add(target);
+    if (target.type) return target.type === "bundle.unit-test" || target.type === "bundle.ui-testing";
+    return Array.isArray(target.templates) && target.templates.some((key) => isTest(templates.get(key)));
+  }
+  return [...targets.values()].some(isTest);
 }
 
 async function classifySingleAppDir(
@@ -511,8 +549,9 @@ async function classifySingleAppDir(
     }
 
     if (base === "project.pbxproj" || base === "project.yml") {
-      if (/\bproductType\s*=\s*"?com\.apple\.product-type\.bundle\.(?:unit-test|ui-testing)\b/.test(text)
-        || /^\s*type:\s*["']?bundle\.(?:unit-test|ui-testing)\b/m.test(text)) hasXCTestTarget = true;
+      hasXCTestTarget ||= base === "project.yml"
+        ? await xcodeGenHasTests(dir, filePath, text)
+        : /\bproductType\s*=\s*"?com\.apple\.product-type\.bundle\.(?:unit-test|ui-testing)\b/.test(text);
       if (!bundleIdentifier) {
         const bid = /PRODUCT_BUNDLE_IDENTIFIER\s*[:=]\s*"?([A-Za-z0-9.-]+)"?/.exec(text);
         if (bid && !bid[1]!.includes("$(")) bundleIdentifier = bid[1]!;

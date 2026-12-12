@@ -347,6 +347,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
     probePhysicalIphones: host.probePhysicalIphones ?? (async () => {
       const result = await discoverPhysicalDevices();
       return {
+        preferredUdid: result.preferredUdid,
         hint: result.delivery?.hint ?? result.reason,
         devices: result.devices.map((device) => ({
           udid: device.udid,
