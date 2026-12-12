@@ -539,23 +539,43 @@ function vaultWriteStatement(
 ): D1PreparedStatement {
   // A write that names a where sets it. Every other write keeps the row's, but
   // a sign-in that comes back after a removal starts without one.
+  // For `all/integration/appstore_teams`, atomically inherit the current
+  // server-side `where_scope` of `all/integration/appstore` whenever `write.where`
+  // is omitted, so a stale client adding a team can never insert an unrestricted
+  // companion row while the primary key is restricted to specific computers.
+  const isAscCompanion = write.scope === "all" && write.kind === "integration" && write.key === "appstore_teams";
+  const inheritPrimaryWhere = isAscCompanion && write.where === undefined;
   const where = write.where ? JSON.stringify(write.where) : null;
   const whereAt = where ? updatedAt : null;
+  const primaryWhereScopeSql =
+    "(select where_scope from account_vault_items where user_id = ? and scope_key = 'all' and item_kind = 'integration' and item_key = 'appstore' and deleted = 0)";
+  const primaryWhereAtSql =
+    "(select where_at from account_vault_items where user_id = ? and scope_key = 'all' and item_kind = 'integration' and item_key = 'appstore' and deleted = 0)";
+  const insertWhereValuesSql = inheritPrimaryWhere
+    ? `${primaryWhereScopeSql}, ${primaryWhereAtSql}`
+    : "?, ?";
+  const insertWhereBindings = inheritPrimaryWhere ? [userId, userId] : [where, whereAt];
   const setWhere = write.where === undefined
-    ? `,
+    ? (inheritPrimaryWhere
+      ? `,
+        where_scope = coalesce(${primaryWhereScopeSql}, case when account_vault_items.deleted = 1 then null else account_vault_items.where_scope end),
+        where_at = coalesce(${primaryWhereAtSql}, case when account_vault_items.deleted = 1 then null else account_vault_items.where_at end)`
+      : `,
         where_scope = case when account_vault_items.deleted = 1 then null else account_vault_items.where_scope end,
-        where_at = case when account_vault_items.deleted = 1 then null else account_vault_items.where_at end`
+        where_at = case when account_vault_items.deleted = 1 then null else account_vault_items.where_at end`)
     : ", where_scope = ?, where_at = ?";
-  const setWhereBindings = write.where === undefined ? [] : [where, whereAt];
+  const setWhereBindings = write.where === undefined
+    ? (inheritPrimaryWhere ? [userId, userId] : [])
+    : [where, whereAt];
   if (write.ifRevision === VAULT_REVISION_ABSENT) {
     return env.DB.prepare(`
       insert into account_vault_items(
         user_id, scope_key, item_kind, item_key, ciphertext, updated_at, writer_device_id, refresh_owner, deleted,
         where_scope, where_at
       )
-      values (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+      values (?, ?, ?, ?, ?, ?, ?, ?, 0, ${insertWhereValuesSql})
       on conflict(user_id, scope_key, item_kind, item_key) do nothing
-    `).bind(userId, write.scope, write.kind, write.key, sealedValue, updatedAt, writerDeviceId, write.refreshOwner, where, whereAt);
+    `).bind(userId, write.scope, write.kind, write.key, sealedValue, updatedAt, writerDeviceId, write.refreshOwner, ...insertWhereBindings);
   }
   if (write.ifRevision !== null) {
     return env.DB.prepare(`
@@ -583,7 +603,7 @@ function vaultWriteStatement(
       user_id, scope_key, item_kind, item_key, ciphertext, updated_at, writer_device_id, refresh_owner, deleted,
       where_scope, where_at
     )
-    values (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+    values (?, ?, ?, ?, ?, ?, ?, ?, 0, ${insertWhereValuesSql})
     on conflict(user_id, scope_key, item_kind, item_key) do update set
       ciphertext = excluded.ciphertext,
       updated_at = ${NEXT_UPDATED_AT},
@@ -600,8 +620,7 @@ function vaultWriteStatement(
     updatedAt,
     writerDeviceId,
     write.refreshOwner,
-    where,
-    whereAt,
+    ...insertWhereBindings,
     updatedAt,
     updatedAt,
     ...setWhereBindings,

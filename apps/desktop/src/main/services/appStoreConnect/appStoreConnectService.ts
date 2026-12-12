@@ -563,6 +563,24 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
       );
     }
 
+    // Pre-verify BOTH local vault revisions + account owner BEFORE mutating
+    // either row so a local CAS mismatch on the second row can never leave
+    // the first row queued alone.
+    if (expectedAccountUserId !== undefined && currentAccountUserId() !== expectedAccountUserId) {
+      throw new AppStoreConnectError(SIGN_IN_CHANGED);
+    }
+    const currentRows = vault.list(APP_STORE_CONNECT_VAULT_SCOPE);
+    const currentRawPrimary = findAppStoreConnectRawVaultRow(currentRows, APP_STORE_CONNECT_VAULT_KEY);
+    const currentRawTeams = findAppStoreConnectRawVaultRow(currentRows, APP_STORE_CONNECT_TEAMS_VAULT_KEY);
+    const currentPrimaryRev = currentRawPrimary?.revision ?? ACCOUNT_VAULT_NO_REVISION;
+    const currentTeamsRev = currentRawTeams?.revision ?? ACCOUNT_VAULT_NO_REVISION;
+    if (
+      currentPrimaryRev !== primaryRevision
+      || ((addonPayload || options?.hasActiveTeamsRow) && currentTeamsRev !== teamsRevision)
+    ) {
+      throw new AppStoreConnectError(STALE);
+    }
+
     // Ordering rule (zero credential loss on partial CAS failure):
     // - When writing a companion that still contains the previous default team,
     //   write `appstore_teams` first with CAS, then write single-key `appstore`.
@@ -881,10 +899,13 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
       ? { expectedAccountUserId: dest.accountUserId }
       : {};
     if (vault && (row || teamsRow)) {
-      if (row && !vault.remove(APP_STORE_CONNECT_VAULT_SCOPE, APP_STORE_CONNECT_VAULT_KIND, APP_STORE_CONNECT_VAULT_KEY, removeOpts)) {
+      // Remove the companion row BEFORE tombstoning the primary row so a
+      // partial failure can never leave an orphaned `appstore_teams` that
+      // resurrects disconnected teams upon reconnecting the same key.
+      if (teamsRow && !vault.remove(APP_STORE_CONNECT_VAULT_SCOPE, APP_STORE_CONNECT_VAULT_KIND, APP_STORE_CONNECT_TEAMS_VAULT_KEY, removeOpts)) {
         throw new AppStoreConnectError(`${BRAND.NAME} could not remove the key from your account. Try again.`);
       }
-      if (teamsRow && !vault.remove(APP_STORE_CONNECT_VAULT_SCOPE, APP_STORE_CONNECT_VAULT_KIND, APP_STORE_CONNECT_TEAMS_VAULT_KEY, removeOpts)) {
+      if (row && !vault.remove(APP_STORE_CONNECT_VAULT_SCOPE, APP_STORE_CONNECT_VAULT_KIND, APP_STORE_CONNECT_VAULT_KEY, removeOpts)) {
         throw new AppStoreConnectError(`${BRAND.NAME} could not remove the key from your account. Try again.`);
       }
     } else if ((here.state === "ready" && here.storage === "device") || !vault) {
@@ -933,28 +954,39 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
       return await recorded("disconnected", async () => {
         if (here.storage === "account") {
           if (!vault) throw new AppStoreConnectError(SIGN_IN_CHANGED);
-          const primaryRemoved = vault.remove(
-            APP_STORE_CONNECT_VAULT_SCOPE,
-            APP_STORE_CONNECT_VAULT_KIND,
-            APP_STORE_CONNECT_VAULT_KEY,
-            {
-              expectedRevision: rawRow?.revision ?? ACCOUNT_VAULT_NO_REVISION,
-              ...(dest.accountUserId ? { expectedAccountUserId: dest.accountUserId } : {}),
-            },
-          );
-          if (!primaryRemoved) throw new AppStoreConnectError(STALE);
+          // Pre-check BOTH revisions before removing either row, and remove the
+          // companion BEFORE the primary so a failed companion removal never
+          // leaves an orphan behind a tombstoned primary.
+          const currentRows = vault.list(APP_STORE_CONNECT_VAULT_SCOPE);
+          const currentPrimaryRev = findAppStoreConnectRawVaultRow(currentRows, APP_STORE_CONNECT_VAULT_KEY)?.revision ?? ACCOUNT_VAULT_NO_REVISION;
+          const currentTeamsRev = findAppStoreConnectRawVaultRow(currentRows, APP_STORE_CONNECT_TEAMS_VAULT_KEY)?.revision ?? ACCOUNT_VAULT_NO_REVISION;
+          const expectedPrimaryRev = rawRow?.revision ?? ACCOUNT_VAULT_NO_REVISION;
+          const expectedTeamsRev = rawTeamsRow?.revision ?? ACCOUNT_VAULT_NO_REVISION;
+          if (currentPrimaryRev !== expectedPrimaryRev || (teamsRow && currentTeamsRev !== expectedTeamsRev)) {
+            throw new AppStoreConnectError(STALE);
+          }
           if (teamsRow) {
             const teamsRemoved = vault.remove(
               APP_STORE_CONNECT_VAULT_SCOPE,
               APP_STORE_CONNECT_VAULT_KIND,
               APP_STORE_CONNECT_TEAMS_VAULT_KEY,
               {
-                expectedRevision: rawTeamsRow?.revision ?? ACCOUNT_VAULT_NO_REVISION,
+                expectedRevision: expectedTeamsRev,
                 ...(dest.accountUserId ? { expectedAccountUserId: dest.accountUserId } : {}),
               },
             );
             if (!teamsRemoved) throw new AppStoreConnectError(STALE);
           }
+          const primaryRemoved = vault.remove(
+            APP_STORE_CONNECT_VAULT_SCOPE,
+            APP_STORE_CONNECT_VAULT_KIND,
+            APP_STORE_CONNECT_VAULT_KEY,
+            {
+              expectedRevision: expectedPrimaryRev,
+              ...(dest.accountUserId ? { expectedAccountUserId: dest.accountUserId } : {}),
+            },
+          );
+          if (!primaryRemoved) throw new AppStoreConnectError(STALE);
         } else {
           dropDeviceCopy();
         }
@@ -1052,10 +1084,11 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
     const scopedPending: PendingAppleIdKey = { ...pending, accountUserId: ownerAccountUserId };
     const upsert = (raw: string | null | undefined): string => {
       const map = readPendingKeyMap(raw);
+      // Never silently discard older unrecovered pending keys (a one-time `.p8`
+      // cannot be re-downloaded from Apple); preserve all unrecovered entries
+      // across accounts and let confirmation/recovery prune them cleanly.
       map[scopedPending.keyId] = scopedPending;
-      // Keep at most the 10 newest pending keys so storage stays bounded.
-      const entries = Object.entries(map).sort((a, b) => (b[1].createdAt ?? "").localeCompare(a[1].createdAt ?? ""));
-      return JSON.stringify(Object.fromEntries(entries.slice(0, 10)));
+      return JSON.stringify(map);
     };
     if (device.updateSync) {
       device.updateSync((values) => {

@@ -579,9 +579,14 @@ export function createPushRelayClient(args: {
         }).finally(() => clearTimeout(timeout));
         let parsed: Record<string, unknown> | null = null;
         try {
-          const rawText = await response.text();
-          if (rawText.trim().length > 0) {
-            const value: unknown = JSON.parse(rawText);
+          if (typeof response.text === "function") {
+            const rawText = await response.text();
+            if (rawText.trim().length > 0) {
+              const value: unknown = JSON.parse(rawText);
+              parsed = isRecord(value) ? value : null;
+            }
+          } else {
+            const value: unknown = await response.json();
             parsed = isRecord(value) ? value : null;
           }
         } catch (parseError) {

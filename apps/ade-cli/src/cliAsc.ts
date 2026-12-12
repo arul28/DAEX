@@ -76,7 +76,7 @@ export function resolveAscProjectKeys(options: {
   projectRoot?: string | null;
   projectSelector?: string | null;
   accountUserId?: string | null;
-}): { projectRoot: string | null; keys: string[] } {
+}): { projectRoot: string | null; keys: string[]; selectorError?: string } {
   const keys: string[] = [];
   const addKey = (raw: string | null | undefined) => {
     if (!raw) return;
@@ -106,11 +106,27 @@ export function resolveAscProjectKeys(options: {
       if (matched) {
         addKey(matched.repoKey);
         for (const alias of matched.aliases) addKey(alias);
-      } else if (selector.kind === "repo") {
-        addKey(selector.repoKey);
+        return { projectRoot: null, keys };
       }
+      if (selector.kind === "repo") {
+        addKey(selector.repoKey);
+        return { projectRoot: null, keys };
+      }
+      return {
+        projectRoot: null,
+        keys: [],
+        selectorError: `Project "${options.projectSelector}" was not found on this computer; pass --team <name|issuer|keyId> or a local path.`,
+      };
+    }
+    if (selector?.kind === "repo") {
+      addKey(selector.repoKey);
       return { projectRoot: null, keys };
     }
+    return {
+      projectRoot: null,
+      keys: [],
+      selectorError: `Project "${options.projectSelector}" could not be resolved on this computer; pass --team <name|issuer|keyId> or a local path.`,
+    };
   }
 
   const explicitRoot = options.projectRoot ? path.resolve(options.projectRoot) : null;
@@ -209,13 +225,17 @@ export async function runAscCli(
   const keyless = ascArgsNeedNoKey(forwardedArgs);
   const stores = keyless ? null : getMachineAccountStores(QUIET_LOGGER);
   const project = keyless
-    ? { projectRoot: null, keys: [] }
+    ? { projectRoot: null, keys: [], selectorError: undefined }
     : resolveAscProjectKeys({
         cwd: process.cwd(),
         projectRoot: options?.projectRoot,
         projectSelector: options?.projectSelector,
         accountUserId: stores?.accountUserId() ?? null,
       });
+  if (!keyless && project.selectorError && !teamSelector) {
+    process.stderr.write(`${project.selectorError}\n`);
+    return { output: "", exitCode: 2 };
+  }
   let here: AppStoreConnectCredentialHere | null = null;
   if (!keyless && stores) {
     try {

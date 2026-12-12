@@ -114,7 +114,7 @@ export type AccountCacheUploadResult<TRemote> = {
   /** Writes the relay refused for themselves: parked with the reason. */
   rejected?: ReadonlyArray<{ seq: number; reason: string }>;
   /** Writes a newer row on the account replaced: dropped, and `current` adopted. */
-  superseded?: ReadonlyArray<{ seq: number; current: TRemote | null }>;
+  superseded?: ReadonlyArray<{ seq: number; current: TRemote | null; keepCachedRow?: boolean }>;
   /**
    * Whether the relay checked each write against newer rows itself: true when
    * it answered per item, false when a batch landed without per-item answers
@@ -1101,7 +1101,7 @@ export function createAccountCacheStore<
    * because the pull will not bring it: the key was skipped while queued, and
    * the cursor has moved past it. True when a row was applied.
    */
-  function applySuperseded(superseded: ReadonlyArray<{ seq: number; current: TRemote | null }>): boolean {
+  function applySuperseded(superseded: ReadonlyArray<{ seq: number; current: TRemote | null; keepCachedRow?: boolean }>): boolean {
     if (!superseded.length) return false;
     const after = readCache();
     const seqs = new Set(superseded.map((entry) => entry.seq));
@@ -1113,8 +1113,9 @@ export function createAccountCacheStore<
     const stillPending = new Set(after.pending.map((entry) => config.pendingKey(entry)));
     const droppedBySeq = new Map(dropped.map((entry) => [entry.seq, entry]));
     let applied = false;
-    for (const { seq, current } of superseded) {
+    for (const { seq, current, keepCachedRow } of superseded) {
       if (!current) {
+        if (keepCachedRow) continue;
         const droppedEntry = droppedBySeq.get(seq);
         if (droppedEntry && !droppedEntry.deleted) {
           const key = config.pendingKey(droppedEntry);

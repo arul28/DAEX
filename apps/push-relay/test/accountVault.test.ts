@@ -658,11 +658,7 @@ describe("account vault", () => {
     expect((await call("PUT", "/attention/account/vault/where", { items: refs, end: true })).status).toBe(400);
     await put([
       { scope: "all", kind: "integration", key: "appstore", value: "asc-primary" },
-      { scope: "all", kind: "integration", key: "appstore_teams", value: "x".repeat(40_000) },
     ]);
-    expect((await put([
-      { scope: "all", kind: "integration", key: "appstore_teams", value: "x".repeat(64_001) },
-    ])).body).toMatchObject({ ok: true, written: 0 });
     const ascRefs = [
       { scope: "all", kind: "integration", key: "appstore" },
       { scope: "all", kind: "integration", key: "appstore_teams" },
@@ -671,6 +667,21 @@ describe("account vault", () => {
       items: ascRefs,
       where: { mode: "only", machines: ["mac-pro"] },
     })).status).toBe(200);
+    // Inserting `appstore_teams` without `where` while `appstore` is restricted inherits `appstore`'s `where` atomically.
+    await put([
+      { scope: "all", kind: "integration", key: "appstore_teams", value: "x".repeat(40_000) },
+    ]);
+    const macAirAsc = (await call("GET", "/attention/account/vault", undefined, USER, from("mac-air"))).body.items as Array<Record<string, unknown>>;
+    expect(macAirAsc.find((item) => item.key === "appstore_teams")).toMatchObject({
+      value: null,
+      withheld: true,
+      where: { mode: "only", machines: ["mac-pro"] },
+    });
+    const tooLargeAsc = await put([
+      { scope: "all", kind: "integration", key: "appstore_teams", value: "x".repeat(64_001) },
+    ]);
+    expect(tooLargeAsc.status).toBe(400);
+    expect(tooLargeAsc.body).toMatchObject({ ok: false, reason: "value too large" });
     expect((await call("PUT", "/attention/account/vault/where", { items: ascRefs, end: true })).status).toBe(400);
 
     // Clearing the restriction (`where: null`) makes them available everywhere again.

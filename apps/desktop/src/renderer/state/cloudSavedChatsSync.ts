@@ -48,6 +48,7 @@ import {
 import { sendThroughAdeCloudQueue } from "./adeCloudChatQueue";
 import { startAdeCloudRestingReads } from "./adeCloudRestingReads";
 import { isSavedTerminalSession, savedTerminalSession } from "./cloudSavedTerminals";
+import { subscribeAccountStatus } from "../lib/account";
 import { BRAND } from "../../shared/brand";
 
 /** Computers a reach found off the account (contract C2 `not_in_account`): gone, whatever the lists say. */
@@ -105,12 +106,31 @@ const deletedChatKey = (chatId: string) => `chat\u0000${chatId}`;
  * so refreshing page 1–10 never evicts an open hydrated saved chat or its read location.
  */
 const MAX_HYDRATED_SAVED_CHATS = 50;
+let hydratedAccountUserId: string | null | undefined = undefined;
+let hydratedAccountGeneration = 0;
 const hydratedSavedChatRows = new Map<string, {
   pinKey: string;
   machineId: string;
   location: SavedChatLocation;
   row: RoutedSavedChatRow;
+  accountGeneration: number;
 }>();
+
+// Clear explicitly hydrated saved chats on every account change or sign-out so
+// rows from a prior account can never reappear when another account opens the same repo.
+subscribeAccountStatus((status) => {
+  const nextUserId = status?.signedIn ? (status.userId ?? null) : null;
+  if (hydratedAccountUserId !== undefined && hydratedAccountUserId !== nextUserId) {
+    hydratedAccountGeneration += 1;
+    hydratedSavedChatRows.clear();
+  }
+  hydratedAccountUserId = nextUserId;
+});
+
+/** Current account generation for guarding async saved-chat hydration replies across account switches. */
+export function currentSavedChatsAccountGeneration(): number {
+  return hydratedAccountGeneration;
+}
 
 /** The server confirmed these deletes: a read that started before them can't list them again. */
 export function noteCloudSavedChatsDeleted(deleted: { laneIds?: readonly string[]; chatIds?: Iterable<string> }): void {
@@ -302,7 +322,13 @@ async function paginateSavedChats(
  * even if it sat past the sidebar's 10-page sync cap or belongs to an already-
  * connected machine whose live list does not include that archived session.
  */
-export function hydrateSavedChatRowInUnion(row: CloudSavedChatRow): void {
+export function hydrateSavedChatRowInUnion(
+  row: CloudSavedChatRow,
+  options?: { accountGeneration?: number },
+): void {
+  if (options?.accountGeneration !== undefined && options.accountGeneration !== hydratedAccountGeneration) {
+    return;
+  }
   const machineKey = row.machineKey?.trim();
   if (!machineKey) return;
   const store = rootAppStoreApi.getState();
@@ -331,7 +357,13 @@ export function hydrateSavedChatRowInUnion(row: CloudSavedChatRow): void {
   };
   const hydratedKey = `${machineId}\u0000${row.chatId}`;
   hydratedSavedChatRows.delete(hydratedKey);
-  hydratedSavedChatRows.set(hydratedKey, { pinKey: binding.key, machineId, location, row: routed });
+  hydratedSavedChatRows.set(hydratedKey, {
+    pinKey: binding.key,
+    machineId,
+    location,
+    row: routed,
+    accountGeneration: hydratedAccountGeneration,
+  });
   while (hydratedSavedChatRows.size > MAX_HYDRATED_SAVED_CHATS) {
     const oldestKey = hydratedSavedChatRows.keys().next().value;
     if (oldestKey === undefined) break;
@@ -792,7 +824,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       });
     }
     for (const [hydratedKey, entry] of hydratedSavedChatRows) {
-      if (deletedAfter(startTick, entry.row.laneId, entry.row.chatId)) {
+      if (entry.accountGeneration !== hydratedAccountGeneration || deletedAfter(startTick, entry.row.laneId, entry.row.chatId)) {
         hydratedSavedChatRows.delete(hydratedKey);
         continue;
       }

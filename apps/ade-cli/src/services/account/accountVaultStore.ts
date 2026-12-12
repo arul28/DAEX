@@ -423,14 +423,18 @@ export function createAccountVaultStore(args: {
           (entry) => entry.scope === "all" && entry.kind === "integration" && entry.key === "appstore_teams",
         );
         const sequencedPair = ascPrimary && ascCompanion
-          ? (!ascPrimary.deleted && ascCompanion.deleted
-              // Whenever `appstore` is being written and `appstore_teams` is being deleted,
-              // ALWAYS land `appstore` first regardless of seq so a stale primary never
-              // deletes the surviving companion team.
-              ? { first: ascPrimary, second: ascCompanion }
-              : ascPrimary.seq < ascCompanion.seq
-                ? (!ascPrimary.deleted ? { first: ascPrimary, second: ascCompanion } : null)
-                : (!ascCompanion.deleted ? { first: ascCompanion, second: ascPrimary } : null))
+          ? (ascPrimary.deleted && ascCompanion.deleted
+              // When disconnecting both rows, delete `appstore_teams` FIRST so a
+              // failed companion delete can never leave an orphan behind a tombstoned primary.
+              ? { first: ascCompanion, second: ascPrimary }
+              : !ascPrimary.deleted && ascCompanion.deleted
+                // Whenever `appstore` is being written and `appstore_teams` is being deleted,
+                // ALWAYS land `appstore` first regardless of seq so a stale primary never
+                // deletes the surviving companion team.
+                ? { first: ascPrimary, second: ascCompanion }
+                : ascPrimary.seq < ascCompanion.seq
+                  ? (!ascPrimary.deleted ? { first: ascPrimary, second: ascCompanion } : null)
+                  : (!ascCompanion.deleted ? { first: ascCompanion, second: ascPrimary } : null))
           : null;
         const initialWrites = sequencedPair
           ? batchWrites.filter((entry) => entry.seq !== sequencedPair.second.seq)
@@ -474,13 +478,40 @@ export function createAccountVaultStore(args: {
         if (!firstCompleted) {
           if (firstSuperseded) {
             lastGatedSuperseded = { firstSeq: firstAsc.seq, second: secondAsc };
-            const latestPage = await relay.getAccountVault({ since: null }).catch(() => null);
-            const currentSecond = latestPage?.items.find(
-              (item) => item.scope === secondAsc.scope && item.kind === secondAsc.kind && item.key === secondAsc.key,
-            ) ?? null;
+            // Paginate the scoped vault view so a companion beyond page 1 or a
+            // failed lookup never produces a false `current: null` that deletes
+            // a real local row.
+            let foundSecond: AccountVaultItem | null = null;
+            let lookupComplete = false;
+            let cursor: string | null = null;
+            for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
+              const page: Awaited<ReturnType<typeof relay.getAccountVault>> =
+                await relay.getAccountVault({ scope: secondAsc.scope, since: cursor }).catch(() => null);
+              if (!page) break;
+              const match = page.items.find(
+                (item) => item.scope === secondAsc.scope && item.kind === secondAsc.kind && item.key === secondAsc.key,
+              );
+              if (match) {
+                foundSecond = match;
+                lookupComplete = true;
+                break;
+              }
+              if (!page.truncated || !page.cursor || page.cursor === cursor) {
+                lookupComplete = !page.truncated;
+                break;
+              }
+              cursor = page.cursor;
+            }
             return {
               ...firstResult,
-              superseded: [...(firstResult.superseded ?? []), { seq: secondAsc.seq, current: currentSecond }],
+              superseded: [
+                ...(firstResult.superseded ?? []),
+                {
+                  seq: secondAsc.seq,
+                  current: foundSecond,
+                  ...(!foundSecond && !lookupComplete ? { keepCachedRow: true } : {}),
+                },
+              ],
             };
           }
           if (firstRejectedEntry) {
@@ -517,7 +548,10 @@ export function createAccountVaultStore(args: {
         if (!secondResult) return firstResult;
         return {
           ...firstResult,
-          updatedAt: secondResult.updatedAt ?? firstResult.updatedAt,
+          // Keep the earlier stamp (`firstResult.updatedAt`), matching `uploadAccountItems`:
+          // adopting a later stamp for the first row would mask a remote edit that landed
+          // between the two sequential uploads.
+          updatedAt: firstResult.updatedAt ?? secondResult.updatedAt,
           completedSeqs: [...new Set([
             ...(firstResult.completedSeqs ?? []),
             ...(secondResult.completedSeqs ?? []),
@@ -569,7 +603,7 @@ export function createAccountVaultStore(args: {
             const retriedCompleted = retried.completedSeqs ?? retryEntries.map((entry) => entry.seq);
             result = {
               ...result,
-              updatedAt: retried.updatedAt ?? result.updatedAt,
+              updatedAt: result.updatedAt ?? retried.updatedAt,
               completedSeqs: [...new Set([...baseCompleted, ...retriedCompleted])],
               rejected: [...(result.rejected ?? []), ...(retried.rejected ?? [])],
               superseded: [...keptSuperseded, ...(retried.superseded ?? [])],

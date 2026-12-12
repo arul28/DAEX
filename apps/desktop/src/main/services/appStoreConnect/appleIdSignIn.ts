@@ -143,6 +143,8 @@ type InternalSession = {
   stopped: boolean;
   dirRemoved: boolean;
   cleanupPromise?: Promise<void> | null;
+  /** Resolves once an in-flight key mint has inspected & preserved any downloaded `.p8` before `sessionDir` is wiped. */
+  mintPreservePromise?: Promise<void> | null;
   phase: AppleIdSignInPhase;
   phoneHint: string | null;
   phones: AppleIdPhoneOption[];
@@ -653,6 +655,17 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
         session.activeChild = null;
         await terminateAndWaitChild(child);
       }
+      if (session.mintPreservePromise) {
+        // Wait briefly for `mintAndVerifyKey` to inspect `keysDir` and preserve
+        // any one-time `.p8` that finished downloading before wiping `sessionDir`.
+        await Promise.race([
+          session.mintPreservePromise.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 5_000);
+            t.unref?.();
+          }),
+        ]);
+      }
       if (session.server) {
         const server = session.server;
         session.server = null;
@@ -809,6 +822,18 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
     await fs.promises.mkdir(keysDir, { recursive: true, mode: 0o700 });
     if (isStopped(session)) return;
     if (!(await revalidateDestination(session))) return;
+    let resolveMintPreserve: (() => void) | null = null;
+    session.mintPreservePromise = new Promise<void>((resolve) => {
+      resolveMintPreserve = resolve;
+    });
+    const finishMintPreserve = () => {
+      if (resolveMintPreserve) {
+        const fn = resolveMintPreserve;
+        resolveMintPreserve = null;
+        session.mintPreservePromise = null;
+        fn();
+      }
+    };
     const createArgs = [
       "web",
       "api-keys",
@@ -825,23 +850,37 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
       "json",
       ...providerArgsFor(session.selectedTeam),
     ];
-    const created = await runner({
-      binaryPath,
-      args: createArgs,
-      env: buildBaseEnv(session),
-      timeoutMs: COMMAND_TIMEOUT_MS,
-      signal: session.abortController.signal,
-      onSpawn: (child) => { session.activeChild = child; },
-    });
-    session.activeChild = null;
+    let created: AscWebRunResult;
+    let p8Path: string | null = null;
+    let pemText = "";
+    try {
+      created = await runner({
+        binaryPath,
+        args: createArgs,
+        env: buildBaseEnv(session),
+        timeoutMs: COMMAND_TIMEOUT_MS,
+        signal: session.abortController.signal,
+        onSpawn: (child) => { session.activeChild = child; },
+      });
+      session.activeChild = null;
 
-    // Even if `asc` timed out or exited non-zero after downloading the one-time
-    // `.p8`, inspect `keysDir` so an already-created Apple key is never silently lost.
+      // Even if `asc` timed out, was cancelled, or exited non-zero after
+      // downloading the one-time `.p8`, inspect `keysDir` BEFORE releasing
+      // `mintPreservePromise` so `cleanupSession` never wipes a downloaded key.
+      const parsed = created.exitCode === 0 ? asRecord(parseLooseJson(created.stdout)) : null;
+      const rawP8Path = str(parsed?.p8Path) ?? str(parsed?.privateKeyPath) ?? str(parsed?.outputPath);
+      p8Path = await findDownloadedP8(keysDir, rawP8Path);
+      if (p8Path) {
+        pemText = await fs.promises.readFile(p8Path, "utf8");
+      }
+    } catch (error) {
+      finishMintPreserve();
+      throw error;
+    }
     const parsed = created.exitCode === 0 ? asRecord(parseLooseJson(created.stdout)) : null;
-    const rawP8Path = str(parsed?.p8Path) ?? str(parsed?.privateKeyPath) ?? str(parsed?.outputPath);
-    const p8Path = await findDownloadedP8(keysDir, rawP8Path);
 
     if (!p8Path) {
+      finishMintPreserve();
       if (isStopped(session)) return;
       if (created.timedOut) {
         await failSession(session, "timeout", "Apple took too long to create the API key. Try again or connect a .p8 key.", true);
@@ -856,7 +895,6 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
       return;
     }
 
-    const pemText = await fs.promises.readFile(p8Path, "utf8");
     const rawKeyId = str(parsed?.keyId) ?? str(parsed?.key_id) ?? str(parsed?.id) ?? "";
     const rawIssuerId =
       str(parsed?.issuerId)
@@ -922,6 +960,7 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
       if (preserved.encrypted || preserved.recoveryPath) {
         await fs.promises.rm(p8Path, { force: true }).catch(() => undefined);
       }
+      finishMintPreserve();
       if (isStopped(session)) return;
       const detail = !keyIdCheck.ok
         ? keyIdCheck.error
@@ -955,6 +994,7 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
       if (preserved.encrypted || preserved.recoveryPath) {
         await fs.promises.rm(p8Path, { force: true }).catch(() => undefined);
       }
+      finishMintPreserve();
       session.createdKey = { keyId: keyIdCheck.value, issuerId: issuerCheck.value, keyName, teamName: null };
       await failSession(
         session,
@@ -989,6 +1029,7 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
     if (preserved.encrypted || preserved.recoveryPath) {
       await fs.promises.rm(p8Path, { force: true }).catch(() => undefined);
     }
+    finishMintPreserve();
 
     session.createdKey = {
       keyId: mintedCredential.keyId,
@@ -1017,14 +1058,17 @@ export function createAppleIdSignInManager(deps: AppleIdSignInManagerDeps) {
         },
       );
       if (isStopped(session)) return;
-      // Device storage clears immediately inside `saveMintedCredential`; account
-      // storage retains the encrypted pending key until the relay confirms the row.
+      // Device storage is durable immediately so both encrypted pending and
+      // disk fallback recovery files can be cleared right away. Account storage
+      // only queues a `local:<seq>` upload here, so retain BOTH the encrypted
+      // pending key AND any 0o600 recovery fallback file until server confirmation
+      // so a later CAS conflict/rejection never destroys the only copy.
       if (savedStatus.storage !== "account") {
         deps.clearPendingKey?.(mintedCredential.keyId);
-      }
-      if (preserved.recoveryPath) {
-        await fs.promises.rm(preserved.recoveryPath, { force: true }).catch(() => undefined);
-        await fs.promises.rmdir(path.dirname(preserved.recoveryPath)).catch(() => undefined);
+        if (preserved.recoveryPath) {
+          await fs.promises.rm(preserved.recoveryPath, { force: true }).catch(() => undefined);
+          await fs.promises.rmdir(path.dirname(preserved.recoveryPath)).catch(() => undefined);
+        }
       }
       session.createdKey = null;
       session.status = savedStatus;

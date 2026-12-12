@@ -301,7 +301,7 @@ import { runFirstLoadWithRetry } from "../../lib/firstLoadRetry";
 import { useHomeAppEffects } from "../home/useHomeAppEffects";
 import { BootSplashReveal, useBootSplashHold } from "./BootSplashReveal";
 import { connectOnlineUnconnectedMachinesForTarget, findOnOtherMachines, lookupSavedCopyForSession, readOtherMachines, waitForSavedCopyListing, type OtherMachines } from "../../lib/otherMachineNavigation";
-import { hydrateSavedChatRowInUnion } from "../../state/cloudSavedChatsSync";
+import { currentSavedChatsAccountGeneration, hydrateSavedChatRowInUnion } from "../../state/cloudSavedChatsSync";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { savedChatsMachineKey, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
 import { useThisMachineKey } from "../../state/accountProjectListStore";
@@ -1726,11 +1726,20 @@ function AppNavigationBridge() {
     }
   }, [location.pathname, location.search]);
   const lastProjectBindingKeyRef = React.useRef<string | null>(projectBinding?.key ?? null);
+  const expectedProgrammaticBindingKeyRef = React.useRef<string | null>(null);
   React.useEffect(() => {
     const nextBindingKey = projectBinding?.key ?? null;
     if (nextBindingKey !== lastProjectBindingKeyRef.current) {
       lastProjectBindingKeyRef.current = nextBindingKey;
-      navigationSeqRef.current += 1;
+      // Switching to a Cloud tab initiated by our own deeplink handoff is
+      // expected and must NOT cancel the in-flight saved-copy open; any other
+      // user-initiated project switch immediately bumps `navigationSeqRef`.
+      if (expectedProgrammaticBindingKeyRef.current && expectedProgrammaticBindingKeyRef.current === nextBindingKey) {
+        expectedProgrammaticBindingKeyRef.current = null;
+      } else {
+        expectedProgrammaticBindingKeyRef.current = null;
+        navigationSeqRef.current += 1;
+      }
     }
   }, [projectBinding?.key]);
 
@@ -1834,11 +1843,13 @@ function AppNavigationBridge() {
       } = {},
     ): Promise<boolean> => {
       const initialProjectKey = useAppStore.getState().projectBinding?.key ?? null;
+      const accountGeneration = currentSavedChatsAccountGeneration();
       const isAbandoned = openOptions.isAbandoned ?? (() =>
         superseded()
+        || currentSavedChatsAccountGeneration() !== accountGeneration
         || (initialProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== initialProjectKey));
       if (openOptions.savedRow) {
-        hydrateSavedChatRowInUnion(openOptions.savedRow);
+        hydrateSavedChatRowInUnion(openOptions.savedRow, { accountGeneration });
       } else {
         // Trigger a paginated single-session lookup in parallel with sidebar sync
         // so chats beyond page 10 or belonging to an already-connected machine hydrate immediately.
@@ -1847,7 +1858,7 @@ function AppNavigationBridge() {
           accountMachineKey: openOptions.ownerMachineKey ?? ownerMachineKey,
         }).then((found) => {
           if (found?.row && !isAbandoned()) {
-            hydrateSavedChatRowInUnion(found.row);
+            hydrateSavedChatRowInUnion(found.row, { accountGeneration });
           }
         }).catch(() => undefined);
       }
@@ -2192,10 +2203,14 @@ function AppNavigationBridge() {
         }
         const cloudTabKey = adeCloudBinding(tab).key;
         const cloudTabWasOpen = useAppStore.getState().openRemoteProjectTabs.some((entry) => entry.key === cloudTabKey);
+        // Mark `cloudTabKey` as our own programmatic binding switch BEFORE calling
+        // `openAdeCloudProject(tab)` so switching to an already-mounted warm Cloud tab
+        // does not increment `navigationSeqRef` and cancel its own saved-chat handoff.
+        expectedProgrammaticBindingKeyRef.current = cloudTabKey;
         const cloudOpened = await useAppStore.getState().openAdeCloudProject(tab).then(() => true, () => false);
-        // Opening `cloudTabKey` legitimately updates `projectBinding?.key`; sync our ref so
-        // the `projectBinding?.key` effect does not treat our own open as a user tab switch,
-        // while any subsequent switch away from `cloudTabKey` immediately abandons this handoff.
+        if (expectedProgrammaticBindingKeyRef.current === cloudTabKey) {
+          expectedProgrammaticBindingKeyRef.current = null;
+        }
         if (cloudOpened) {
           lastProjectBindingKeyRef.current = useAppStore.getState().projectBinding?.key ?? null;
         }
