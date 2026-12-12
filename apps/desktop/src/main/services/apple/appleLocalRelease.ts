@@ -470,10 +470,23 @@ export function hasExistingXcodeContainer(iosDir: string): boolean {
   return entries.some((entry) => entry.endsWith(".xcodeproj") || entry.endsWith(".xcworkspace"));
 }
 
-async function podsMatchLockfile(iosDir: string): Promise<boolean> {
-  const read = (file: string) => fs.promises.readFile(path.join(iosDir, file), "utf8").catch(() => null);
-  const [lock, manifest] = await Promise.all([read("Podfile.lock"), read(path.join("Pods", "Manifest.lock"))]);
-  return lock !== null && lock === manifest;
+async function podsMatchLockfile(podDir: string, appDir: string): Promise<boolean> {
+  const manifestPath = path.join(podDir, "Pods", "Manifest.lock");
+  const lockPath = path.join(podDir, "Podfile.lock");
+  const podfilePath = path.join(podDir, "Podfile");
+  const pkgPath = path.join(appDir, "package.json");
+  const [lock, manifest, manifestStat, podfileStat, pkgStat] = await Promise.all([
+    fs.promises.readFile(lockPath, "utf8").catch(() => null),
+    fs.promises.readFile(manifestPath, "utf8").catch(() => null),
+    fs.promises.stat(manifestPath).catch(() => null),
+    fs.promises.stat(podfilePath).catch(() => null),
+    fs.promises.stat(pkgPath).catch(() => null),
+  ]);
+  if (lock === null || lock !== manifest || !manifestStat) return false;
+  // If Podfile or package.json was edited after the last `pod install`, pods may be stale.
+  if (podfileStat && podfileStat.mtimeMs > manifestStat.mtimeMs) return false;
+  if (pkgStat && pkgStat.mtimeMs > manifestStat.mtimeMs) return false;
+  return true;
 }
 
 function listSchemesFromJson(listJson: string): string[] | null {
@@ -830,9 +843,11 @@ function listIpasInDir(dir: string): string[] {
 }
 
 /**
- * Apply an explicit `--build-number` to the archived `.app/Info.plist` inside
- * the ephemeral `.xcarchive` (never mutating the working tree) so Expo/native
- * apps with literal `CFBundleVersion` values still honor `--build-number`.
+ * Apply an explicit `--build-number` to the archived `.app/Info.plist`, all
+ * embedded `.appex` extensions (`PlugIns/*.appex/Info.plist`), and archive
+ * metadata inside the ephemeral `.xcarchive` (never mutating the working tree)
+ * so Expo/native apps with literal `CFBundleVersion` values honor
+ * `--build-number` without triggering Apple's extension version-mismatch rejection.
  */
 async function ensureArchivedBuildNumber(
   archivePath: string,
@@ -841,26 +856,53 @@ async function ensureArchivedBuildNumber(
   signal?: AbortSignal,
 ): Promise<void> {
   const appsDir = path.join(archivePath, "Products", "Applications");
-  let entries: string[];
+  let appEntries: string[];
   try {
-    entries = fs.readdirSync(appsDir).filter((e) => e.endsWith(".app"));
+    appEntries = fs.readdirSync(appsDir).filter((e) => e.endsWith(".app"));
   } catch {
     return;
   }
-  for (const appBundle of entries) {
-    const plistPath = path.join(appsDir, appBundle, "Info.plist");
-    if (!fs.existsSync(plistPath)) continue;
-    await run("/usr/libexec/PlistBuddy", ["-c", `Set :CFBundleVersion ${buildNumber}`, plistPath], {
-      timeoutMs: 30_000,
-      signal,
-    }).catch(() => undefined);
+  const plistTargets: string[] = [];
+  for (const appBundle of appEntries) {
+    const appPath = path.join(appsDir, appBundle);
+    const appPlist = path.join(appPath, "Info.plist");
+    if (fs.existsSync(appPlist)) plistTargets.push(appPlist);
+    const pluginsDir = path.join(appPath, "PlugIns");
+    try {
+      for (const ext of fs.readdirSync(pluginsDir).filter((e) => e.endsWith(".appex"))) {
+        const extPlist = path.join(pluginsDir, ext, "Info.plist");
+        if (fs.existsSync(extPlist)) plistTargets.push(extPlist);
+      }
+    } catch {
+      // No PlugIns directory.
+    }
+  }
+  for (const plistPath of plistTargets) {
+    try {
+      await run("/usr/libexec/PlistBuddy", ["-c", `Set :CFBundleVersion ${buildNumber}`, plistPath], {
+        timeoutMs: 30_000,
+        signal,
+      });
+    } catch (error) {
+      throw new AppleLocalReleaseError(
+        `Failed to stamp CFBundleVersion=${buildNumber} in ${path.basename(path.dirname(plistPath))}/Info.plist: ${redactAscOutput(error instanceof Error ? error.message : String(error))}`,
+        "archive_failed",
+      );
+    }
   }
   const archivePlist = path.join(archivePath, "Info.plist");
   if (fs.existsSync(archivePlist)) {
-    await run("/usr/libexec/PlistBuddy", ["-c", `Set :ApplicationProperties:CFBundleVersion ${buildNumber}`, archivePlist], {
-      timeoutMs: 30_000,
-      signal,
-    }).catch(() => undefined);
+    try {
+      await run("/usr/libexec/PlistBuddy", ["-c", `Set :ApplicationProperties:CFBundleVersion ${buildNumber}`, archivePlist], {
+        timeoutMs: 30_000,
+        signal,
+      });
+    } catch (error) {
+      throw new AppleLocalReleaseError(
+        `Failed to stamp archive Info.plist CFBundleVersion=${buildNumber}: ${redactAscOutput(error instanceof Error ? error.message : String(error))}`,
+        "archive_failed",
+      );
+    }
   }
 }
 
@@ -945,6 +987,14 @@ async function runAppleLocalReleaseSerialized(
   let needsPodInstall = false;
   let nodeRuntime: ExpoNodeRuntime | null = null;
 
+  const podDir = projectKind === "expo"
+    ? path.join(appDir, "ios")
+    : container
+      ? path.dirname(container.path)
+      : fs.existsSync(path.join(appDir, "ios", "Podfile"))
+        ? path.join(appDir, "ios")
+        : appDir;
+
   if (projectKind === "expo") {
     const iosDir = path.join(appDir, "ios");
     if (fs.existsSync(iosDir) && !(await insideProjectStrict(iosDir, root))) {
@@ -967,36 +1017,49 @@ async function runAppleLocalReleaseSerialized(
         );
       }
     }
+  } else {
+    // Non-Expo React Native / JS-backed native projects: install JS deps when --install is passed or react-native node_modules are missing.
+    const pkg = await readJsonOrNull<{ dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> }>(
+      path.join(appDir, "package.json"),
+    );
+    const hasRn = Boolean(pkg && ("react-native" in (pkg.dependencies ?? {}) || "react-native" in (pkg.devDependencies ?? {})));
+    const hasNodeModules = fs.existsSync(path.join(appDir, "node_modules"));
+    needsJsInstall = Boolean(pkg && (args.install || (hasRn && !hasNodeModules)));
+  }
 
-    const podfileExists = fs.existsSync(path.join(iosDir, "Podfile"));
-    const podsUpToDate = podfileExists ? await podsMatchLockfile(iosDir) : true;
-    const hasWorkspace = container?.flag === "-workspace" || findXcodeContainerInDir(iosDir)?.flag === "-workspace";
-    needsPodInstall = needsPrebuild || (podfileExists && (!podsUpToDate || !hasWorkspace));
+  const podfileExists = fs.existsSync(path.join(podDir, "Podfile"));
+  const podsUpToDate = podfileExists ? await podsMatchLockfile(podDir, appDir) : true;
+  const hasWorkspace = container?.flag === "-workspace" || findXcodeContainerInDir(podDir)?.flag === "-workspace";
+  needsPodInstall = needsPrebuild || (podfileExists && (needsJsInstall || !podsUpToDate || !hasWorkspace));
 
-    if (!dryRun) {
-      await fs.promises.mkdir(derivedData, { recursive: true });
-      await fs.promises.mkdir(logDir, { recursive: true });
+  if (!dryRun && (needsJsInstall || needsPrebuild || needsPodInstall || projectKind === "expo")) {
+    await fs.promises.mkdir(derivedData, { recursive: true });
+    await fs.promises.mkdir(logDir, { recursive: true });
+    if (projectKind === "expo" || needsJsInstall) {
       nodeRuntime = await (deps.resolveNodeRuntime ?? resolveExpoNodeRuntime)();
+    }
 
-      if (needsJsInstall) {
-        assertNotAborted(deps.signal);
-        const plan = detectJsInstallPlan(appDir, root);
-        try {
-          await deps.run(plan.command, plan.args, {
-            cwd: plan.dir,
-            env: sanitizeReleaseChildEnv(expoChildEnv(nodeRuntime, { CI: "1" })),
-            stallTimeoutMs: INSTALL_STALL_MS,
-            logPath: path.join(logDir, `release-${runId}-js-install.log`),
-            signal: deps.signal,
-          });
-        } catch (error) {
-          throw new AppleLocalReleaseError(
-            `Dependency install (${plan.command} ${plan.args.join(" ")}) failed: ${redactAscOutput(error instanceof Error ? error.message : String(error))}`,
-            "deps_install_failed",
-          );
-        }
+    if (needsJsInstall && nodeRuntime) {
+      assertNotAborted(deps.signal);
+      const plan = detectJsInstallPlan(appDir, root);
+      try {
+        await deps.run(plan.command, plan.args, {
+          cwd: plan.dir,
+          env: sanitizeReleaseChildEnv(expoChildEnv(nodeRuntime, { CI: "1" })),
+          stallTimeoutMs: INSTALL_STALL_MS,
+          logPath: path.join(logDir, `release-${runId}-js-install.log`),
+          signal: deps.signal,
+        });
+      } catch (error) {
+        throw new AppleLocalReleaseError(
+          `Dependency install (${plan.command} ${plan.args.join(" ")}) failed: ${redactAscOutput(error instanceof Error ? error.message : String(error))}`,
+          "deps_install_failed",
+        );
       }
+    }
 
+    if (projectKind === "expo" && nodeRuntime) {
+      const iosDir = path.join(appDir, "ios");
       // Re-check immediately before prebuild (install scripts may have created ios/*.xcodeproj!).
       const existingIosNow = hasExistingXcodeContainer(iosDir);
       if (!existingIosNow && !container) {
@@ -1034,39 +1097,45 @@ async function runAppleLocalReleaseSerialized(
         }
         await writeXcodeEnvLocal(iosDir, nodeRuntime.nodePath, root);
       }
+    }
 
-      const podfileNow = fs.existsSync(path.join(iosDir, "Podfile"));
-      const podsCurrentNow = podfileNow ? await podsMatchLockfile(iosDir) : true;
-      const workspaceNow = findXcodeContainerInDir(iosDir)?.flag === "-workspace";
-      if (podfileNow && (!podsCurrentNow || !workspaceNow)) {
-        assertNotAborted(deps.signal);
-        const hasPod = await deps.run("pod", ["--version"], { cwd: iosDir, env: cleanBaseEnv, timeoutMs: 30_000, signal: deps.signal }).then(() => true, () => false);
-        if (!hasPod) {
-          throw new AppleLocalReleaseError(
-            "This app's iOS release needs CocoaPods, which is not installed on this Mac. Install it (`brew install cocoapods`) and retry.",
-            "needs_cocoapods",
-          );
-        }
-        try {
-          await deps.run("pod", ["install"], {
-            cwd: iosDir,
-            env: sanitizeReleaseChildEnv(expoChildEnv(nodeRuntime, { LANG: "en_US.UTF-8" })),
-            stallTimeoutMs: PREBUILD_STALL_MS,
-            logPath: path.join(logDir, `release-${runId}-pod-install.log`),
-            signal: deps.signal,
-          });
-        } catch (error) {
-          throw new AppleLocalReleaseError(
-            `pod install failed: ${redactAscOutput(error instanceof Error ? error.message : String(error))}`,
-            "pod_install_failed",
-          );
-        }
+    const podfileNow = fs.existsSync(path.join(podDir, "Podfile"));
+    const podsCurrentNow = podfileNow ? await podsMatchLockfile(podDir, appDir) : true;
+    const workspaceNow = findXcodeContainerInDir(podDir)?.flag === "-workspace";
+    if (podfileNow && (needsJsInstall || !podsCurrentNow || !workspaceNow)) {
+      if (!(await insideProjectStrict(podDir, root))) {
+        throw new AppleLocalReleaseError(`CocoaPods directory ${podDir} escapes the project root.`, "path_outside_root");
       }
+      assertNotAborted(deps.signal);
+      const hasPod = await deps.run("pod", ["--version"], { cwd: podDir, env: cleanBaseEnv, timeoutMs: 30_000, signal: deps.signal }).then(() => true, () => false);
+      if (!hasPod) {
+        throw new AppleLocalReleaseError(
+          "This app's iOS release needs CocoaPods, which is not installed on this Mac. Install it (`brew install cocoapods`) and retry.",
+          "needs_cocoapods",
+        );
+      }
+      const podEnv = nodeRuntime
+        ? sanitizeReleaseChildEnv(expoChildEnv(nodeRuntime, { LANG: "en_US.UTF-8" }))
+        : sanitizeReleaseChildEnv({ ...cleanBaseEnv, LANG: "en_US.UTF-8" });
+      try {
+        await deps.run("pod", ["install"], {
+          cwd: podDir,
+          env: podEnv,
+          stallTimeoutMs: PREBUILD_STALL_MS,
+          logPath: path.join(logDir, `release-${runId}-pod-install.log`),
+          signal: deps.signal,
+        });
+      } catch (error) {
+        throw new AppleLocalReleaseError(
+          `pod install failed: ${redactAscOutput(error instanceof Error ? error.message : String(error))}`,
+          "pod_install_failed",
+        );
+      }
+    }
 
-      // Rediscover preferred container after prebuild & pod install unless caller explicitly passed --workspace/--project.
-      if (!explicitContainer) {
-        container = findXcodeContainerInDir(iosDir) ?? container;
-      }
+    // Rediscover preferred container after prebuild & pod install unless caller explicitly passed --workspace/--project.
+    if (!explicitContainer) {
+      container = findXcodeContainerInDir(podDir) ?? container;
     }
   }
 
