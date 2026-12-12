@@ -132,7 +132,7 @@ export async function appIconCheck(input: {
   const set = await findAppIcon(input.appDir, input.iconName);
   if (set?.endsWith(".icon")) return { id: "appIcon", status: "pass", detail: path.relative(input.appDir, set) };
   if (!set) {
-    return { id: "appIcon", status: "warn", detail: `No ${input.iconName}.appiconset found; App Store Connect rejects an upload without a 1024×1024 app icon.` };
+    return { id: "appIcon", status: "fail", detail: `No ${input.iconName}.appiconset found; App Store Connect rejects an upload without a 1024×1024 app icon.` };
   }
   const contents = await readJsonOrNull<{ images?: Array<{ filename?: unknown; size?: unknown; idiom?: unknown }> }>(path.join(set, "Contents.json"));
   const images = Array.isArray(contents?.images) ? contents.images : [];

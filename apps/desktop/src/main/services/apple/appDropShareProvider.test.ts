@@ -478,6 +478,8 @@ describe("appDropShareProvider: saved links across stores", () => {
     // The latest across both stores is the new app, and a refused write is not reported as removed.
     const refusingDevice: AppDropVaultStore = { get: (key) => deviceData.get(key) ?? null, set: () => false };
     const refusing = createAppDropShareProvider({ origin: "https://appdrop.test", fetchImpl, vault: account, deviceVault: refusingDevice });
+    // A dry run with --forget removes nothing and so reports no refused removal.
+    expect((await refusing.revoke!({ vaultScopeKey: scopeKey, dryRun: true, forget: true })).note).not.toMatch(/could not remove/);
     const result = await refusing.revoke!({ vaultScopeKey: scopeKey });
     expect(result.revoked).toEqual([expect.objectContaining({ dropId: "drop999999", remote: "deleted", forgotten: false })]);
     expect(result.note).toMatch(/could not remove/);

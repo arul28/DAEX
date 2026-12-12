@@ -1933,7 +1933,8 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
         // Keys are dropped only for links AppDrop no longer serves (or with --forget),
         // re-reading each place right before writing so a record saved meanwhile is kept,
         // and reported forgotten only once every write was accepted.
-        const forgetIds = new Set(revoked
+        // A dry run removes nothing, so it never reports a refused removal either.
+        const forgetIds = new Set(input.dryRun ? [] : revoked
           .filter((item) => item.remote === "deleted" || item.remote === "already-gone" || input.forget === true)
           .map((item) => item.dropId));
         const failedIds = new Set<string>();
