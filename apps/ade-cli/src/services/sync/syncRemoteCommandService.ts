@@ -6027,11 +6027,22 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     const sessionsPromise = includeSessions && typeof agentChatService.listSessions === "function"
       ? Promise.resolve().then(() => agentChatService.listSessions(laneId)).catch(() => undefined)
       : Promise.resolve(undefined);
+    const OPEN_BUNDLE_AI_STATUS_BUDGET_MS = 200;
     const aiStatusPromise = includeAiStatus && args.aiIntegrationService
-      ? runAiStatusWithTimeout(
-        () => buildAiSettingsStatus(args.aiIntegrationService, { force: false }),
-        context.signal,
-      ).catch(() => undefined)
+      ? (() => {
+        const statusRead = runAiStatusWithTimeout(
+          () => buildAiSettingsStatus(args.aiIntegrationService, { force: false }),
+          context.signal,
+        ).catch(() => undefined);
+        let budgetTimer: ReturnType<typeof setTimeout> | null = null;
+        const budget = new Promise<undefined>((resolve) => {
+          budgetTimer = setTimeout(() => resolve(undefined), OPEN_BUNDLE_AI_STATUS_BUDGET_MS);
+          budgetTimer.unref?.();
+        });
+        return Promise.race([statusRead, budget]).finally(() => {
+          if (budgetTimer) clearTimeout(budgetTimer);
+        });
+      })()
       : Promise.resolve(undefined);
     const projectConfigPromise = includeProjectConfig && args.projectConfigService
       ? Promise.resolve()

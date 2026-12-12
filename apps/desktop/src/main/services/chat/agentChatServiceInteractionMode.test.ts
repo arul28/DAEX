@@ -1663,7 +1663,9 @@ describe("createAgentChatService", () => {
         sessionId: session.id,
         text: "Confirm readiness.",
       });
-      expect(setPermissionMode).toHaveBeenCalledWith("bypassPermissions");
+      // Query already launched with bypassPermissions in buildClaudeQueryOptions;
+      // no redundant setPermissionMode stdio round-trip is needed on turn 1.
+      expect(setPermissionMode).not.toHaveBeenCalled();
 
       setPermissionMode.mockClear();
       const updated = await service.updateSession({

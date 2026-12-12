@@ -11,7 +11,7 @@ import { CHAT_TIMELINE_ROW_GAP_PX } from "./chatUserMinimap.logic";
 import { findSpawnCompletionLine } from "./spawnCompletionLines";
 
 /** Number of extra rows to render above/below the visible viewport. */
-export const CHAT_TRANSCRIPT_OVERSCAN = 10;
+export const CHAT_TRANSCRIPT_OVERSCAN = 5;
 /**
  * Rows above the viewport in a list's first painted window (a chat open). The
  * rest of the overscan mounts in the commit after that paint.

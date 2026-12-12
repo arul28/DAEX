@@ -14,7 +14,19 @@ import { focusedProjectWindow, focusedWindowExceptPopup, isProjectWindow, livePr
 import { stripInheritedProviderHomeEnv, stripParentClaudeSessionEnv } from "../shared/parentAgentEnv";
 import { createLocalPasswordsAccess, registerBrowserTabPasswordsIpc } from "./services/passwords/localPasswordsBridge";
 import { createMessagesIntegrationService } from "./services/messagesIntegration/messagesIntegrationService";
-import { readMessagesInWorker, sendMessage, terminateMessagesReadWorkers } from "./services/messages";
+// `./services/messages` is loaded lazily on first macOS Messages read/send so
+// non-Messages launches never evaluate the worker client at boot.
+let messagesMod: typeof import("./services/messages") | null = null;
+let messagesModPromise: Promise<typeof import("./services/messages")> | null = null;
+async function loadMessagesMod(): Promise<typeof import("./services/messages")> {
+  if (messagesMod) return messagesMod;
+  const pending = (messagesModPromise ??= import("./services/messages").catch((error: unknown) => {
+    messagesModPromise = null;
+    throw error;
+  }));
+  messagesMod = await pending;
+  return messagesMod;
+}
 import { startMachineWipeWatch } from "./services/account/machineWipeDesktop";
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, powerSaveBlocker, protocol, safeStorage, screen, session, type WebContents, type WebPreferences } from "electron";
 import { initMainSentry, isMainSentryStarted } from "./sentry/initMain";
@@ -228,7 +240,7 @@ import { appControlFrameEventLaneId } from "../shared/appControlFrameDemand";
 import { createProcessRegistryService } from "./services/runtime/processRegistryService";
 import { createExternalFilesWorkspaceRegistry, createFileService, type FileServiceLaneAdapter } from "./services/files/fileService";
 import type { createConflictService } from "./services/conflicts/conflictService";
-import { recoverOrphanedAdeAgentProcesses } from "./services/processes/orphanedAgentProcessReaper";
+// `./services/processes/orphanedAgentProcessReaper` is loaded lazily in deferred startup.
 import type { createTestService } from "./services/tests/testService";
 import type { createGitOperationsService } from "./services/git/gitOperationsService";
 import { readHeadShaViaFs } from "./services/git/gitHeadFs";
@@ -261,15 +273,14 @@ import {
   type ShellConfigEnv,
 } from "./services/ai/cliExecutableResolver";
 import { applyOsSpellCheckerLanguages } from "./services/window/spellCheckerLanguages";
-import { disposeAllCursorSdkConnections } from "./services/chat/cursorSdkPool";
-import { recoverCursorSdkWorkerOrphans } from "./services/chat/cursorSdkWorkerOrphans";
+// `./services/chat/cursorSdkPool` and `./services/chat/cursorSdkWorkerOrphans` are loaded lazily on shutdown / deferred startup.
 import { createChatRuntimeBudget } from "./services/chat/chatRuntimeBudget";
 import { createGithubService } from "./services/github/githubService";
 import { createProjectScaffoldService } from "./services/projects/projectScaffoldService";
 import { createProjectTabDragService } from "./services/projects/projectTabDragService";
 import { consumeFirstOpenStabilityMarker } from "./services/projects/projectLocalDatabase";
 import type { createPrService } from "./services/prs/prService";
-import { uploadHostedPrProofFile } from "./services/prs/prBodyProofStaging";
+// `./services/prs/prBodyProofStaging` is loaded lazily when a PR proof upload runs.
 import type { createPrPollingService } from "./services/prs/prPollingService";
 import { createTerminalWatchService } from "./services/pty/terminalWatchService";
 import { openExternalUrl } from "./services/shared/externalLinks";
@@ -326,7 +337,7 @@ import {
   readGitOriginUrl,
   type RecentProjectInspection,
 } from "./services/projects/recentProjectSummary";
-import { browseProjectDirectories } from "./services/projects/projectBrowserService";
+// `./services/projects/projectBrowserService` is loaded lazily when browsing directories.
 import { resolveWindowTabRoots } from "./services/projects/windowTabRootAuthorization";
 import {
   parseSavedRemoteProjectBinding as parseSavedRemoteProjectBindingWith,
@@ -534,7 +545,7 @@ import {
 import { createArtifactMediaServer } from "./services/computerUse/artifactMediaServer";
 import { respondToSceneProtocolRequest } from "./services/scenes/sceneDocumentStore";
 import { createIosSimulatorService } from "./services/ios/iosSimulatorService";
-import { readAppStoreConnectCredentialHere } from "./services/appStoreConnect/ascProcess";
+// `./services/appStoreConnect/ascProcess` is loaded lazily when reading ASC credentials.
 import {
   APP_STORE_CONNECT_VAULT_KEY,
   APP_STORE_CONNECT_VAULT_KIND,
@@ -563,7 +574,7 @@ import { createBuiltInBrowserHandoffSessionListener } from "./services/builtInBr
 import { BUILT_IN_BROWSER_DISK_CACHE_BYTES, BUILT_IN_BROWSER_PARTITION } from "./services/builtInBrowser/builtInBrowserConstants";
 import { startBuiltInBrowserDesktopBridgeServer } from "./services/builtInBrowser/desktopBridgeServer";
 import { createDesktopAppSettings } from "./services/settings/desktopAppSettings";
-import { renderScenePreview } from "./services/scenes/scenePreviewRenderer";
+// `./services/scenes/scenePreviewRenderer` is loaded lazily on `scene preview` requests.
 import { configureBuiltInBrowserWebAuthn, openBuiltInBrowserSession } from "./services/builtInBrowser/builtInBrowserWebAuthn";
 import { LocalRuntimeConnectionPool } from "./services/localRuntime/localRuntimeConnectionPool";
 import type { createSyncService } from "./services/sync/syncService";
@@ -649,7 +660,15 @@ import {
 } from "./services/projects/projectMoveController";
 import type { ProjectMoveRecord } from "../shared/types/projectMove";
 import { migrateMachineHomeAtStart } from "../../../ade-cli/src/services/projects/adeDirMigrationGuards";
-import { followRenamedProject } from "../../../ade-cli/src/services/projects/renamedFolder";
+// `renamedFolder` is loaded lazily after window creation / when opening a missing folder.
+let renamedFolderModPromise: Promise<typeof import("../../../ade-cli/src/services/projects/renamedFolder")> | null = null;
+function loadRenamedFolderModule() {
+  renamedFolderModPromise ??= import("../../../ade-cli/src/services/projects/renamedFolder").catch((error: unknown) => {
+    renamedFolderModPromise = null;
+    throw error;
+  });
+  return renamedFolderModPromise;
+}
 import { createQuitPrompt } from "./services/runtime/quitPrompt";
 import { createUpdateImpactProbe, settledWithin } from "./services/runtime/updateImpactProbe";
 import { registerBackgroundServiceControls } from "./services/runtime/backgroundServiceControls";
@@ -664,11 +683,11 @@ import {
 import { createOpenProjectDataWatch } from "./services/runtime/openProjectDataWatch";
 import { createAutoDiagnosticsService } from "./services/diagnostics/autoDiagnosticsService";
 import { resolveAutoDiagnosticsStateFile } from "./services/diagnostics/autoDiagnosticsStore";
-import { collectDiagnosticReport } from "./services/diagnostics/diagnosticReportService";
+// `./services/diagnostics/diagnosticReportService` and `./services/runtime/tempCleanupService` are loaded lazily on demand.
 import { createAgentToolsCacheService } from "./services/tools/agentToolsCacheService";
 import { enablePinnedToolFetch } from "../../../ade-cli/src/services/tools/onDemand";
 import { DEFAULT_RELEASE_REPOSITORY } from "./services/updates/autoUpdateVersions";
-import { cleanupStaleTempArtifacts } from "./services/runtime/tempCleanupService";
+
 import type { Logger } from "./services/logging/logger";
 import { resolveDesktopUserDataPath, resolveElectronAppDataPath } from "./desktopUserDataPath";
 import { currentProjectAdeDir, resolveDefaultAdeHome, resolveProjectAdeDir } from "../shared/adeDirNames";
@@ -2534,12 +2553,31 @@ app.whenReady().then(async () => {
   let saved = readGlobalState(globalStatePath);
   // A project whose folder the person renamed while the app was closed: the
   // clean-up below would drop it from the list, so its new folder goes in first.
-  for (const recent of saved.recentProjects ?? []) {
-    if (recent.remote || !recent.rootPath || fs.existsSync(recent.rootPath)) continue;
-    const renamed = await followRenamedProject(recent.rootPath).catch(() => null);
-    if (!renamed) continue;
-    saved = remapGlobalStateForMove(saved, renamed, normalizeProjectRootPath);
-    writeGlobalState(globalStatePath, saved);
+  // Keep `renamedFolder` lazy so normal launches (where every local recent path
+  // exists) never evaluate the module at startup.
+  const missingLocalRecentProjects = (saved.recentProjects ?? []).filter(
+    (recent) => !recent.remote && Boolean(recent.rootPath) && !fs.existsSync(recent.rootPath),
+  );
+  if (missingLocalRecentProjects.length > 0) {
+    try {
+      const { followRenamedProject } = await loadRenamedFolderModule();
+      for (const recent of missingLocalRecentProjects) {
+        const renamed = await followRenamedProject(recent.rootPath).catch((error: unknown) => {
+          logMachineEvent("warn", "desktop.renamed_recent_reconcile_failed", {
+            projectRoot: recent.rootPath,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return null;
+        });
+        if (!renamed) continue;
+        saved = remapGlobalStateForMove(saved, renamed, normalizeProjectRootPath);
+        writeGlobalState(globalStatePath, saved);
+      }
+    } catch (error: unknown) {
+      logMachineEvent("warn", "desktop.renamed_recent_module_load_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
   const fallbackProjectRoot = path.resolve(
     app.getPath("userData"),
@@ -2855,7 +2893,10 @@ app.whenReady().then(async () => {
   const messagesIntegration = createMessagesIntegrationService({
     userDataDir: app.getPath("userData"),
     reader: process.platform === "darwin"
-      ? { read: (request) => readMessagesInWorker(request), send: (input) => sendMessage(input) }
+      ? {
+          read: async (request) => (await loadMessagesMod()).readMessagesInWorker(request),
+          send: async (input) => (await loadMessagesMod()).sendMessage(input),
+        }
       : null,
     logger: { info: (event, data) => localRuntimeLogger.info(event, data), warn: (event, data) => localRuntimeLogger.warn(event, data) },
   });
@@ -3076,11 +3117,14 @@ app.whenReady().then(async () => {
       }),
       // `ade scene preview`: a hidden, isolated window per render. The fonts
       // come from the packaged renderer's assets, or the packages in a dev run.
-      scenePreview: (request) => renderScenePreview(request, {
-        appPath: app.getAppPath(),
-        rendererDir: path.join(__dirname, "../renderer"),
-        logger: builtInBrowserBridgeLogger,
-      }),
+      scenePreview: async (request) => {
+        const { renderScenePreview } = await import("./services/scenes/scenePreviewRenderer");
+        return renderScenePreview(request, {
+          appPath: app.getAppPath(),
+          rendererDir: path.join(__dirname, "../renderer"),
+          logger: builtInBrowserBridgeLogger,
+        });
+      },
       // Windows: an elevated desktop's pipe refuses the background service.
       // A lasting state, so the renderer docks a banner for it.
       onElevatedDesktop: () => {
@@ -4527,10 +4571,20 @@ app.whenReady().then(async () => {
   // week old, so nothing this launch creates is at stake.
   afterFirstLoadStarts.push({
     name: "temp_cleanup",
-    run: () => cleanupStaleTempArtifacts({
-      tempRoot: app.getPath("temp"),
-      logger: updateLogger,
-    }),
+    run: () => {
+      void import("./services/runtime/tempCleanupService")
+        .then(({ cleanupStaleTempArtifacts }) =>
+          cleanupStaleTempArtifacts({
+            tempRoot: app.getPath("temp"),
+            logger: updateLogger,
+          }),
+        )
+        .catch((error: unknown) => {
+          updateLogger.warn("runtime.temp_cleanup_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+    },
   });
   let runtimeServiceUninstalledForUpdate = false;
   let autoUpdateInstallRollbackReason: string | null = null;
@@ -5262,6 +5316,7 @@ app.whenReady().then(async () => {
     devBuild: !reportsAsPackagedRelease(app.isPackaged),
     buildReport: async (request) => {
       const projectRoot = request.projectRoot?.trim() || null;
+      const { collectDiagnosticReport } = await import("./services/diagnostics/diagnosticReportService");
       const result = await collectDiagnosticReport(
         {
           appVersion: runningAppVersion,
@@ -5381,6 +5436,7 @@ app.whenReady().then(async () => {
     const registry = new ProjectRegistry();
     registry.setFolderReadSkip(() => true);
     if (registry.findByRootPath(root) && fs.existsSync(root)) return null;
+    const { followRenamedProject } = await loadRenamedFolderModule();
     const renamed = await followRenamedProject(root).catch((error: unknown) => {
       localRuntimeLogger.warn("project.renamed_folder_follow_failed", { projectRoot: root, error: error instanceof Error ? error.message : String(error) });
       return null;
@@ -6356,6 +6412,7 @@ app.whenReady().then(async () => {
       uploadHostedProofFile: async (filePath, contentType) => {
         const baseUrl = getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir })?.trim() || "";
         if (!baseUrl) throw new Error("DAEX Cloud proof upload requires an account directory URL.");
+        const { uploadHostedPrProofFile } = await import("./services/prs/prBodyProofStaging");
         return await uploadHostedPrProofFile(filePath, contentType, {
           baseUrl,
           getAccessToken: () => getAccountAccessToken(),
@@ -7532,6 +7589,7 @@ app.whenReady().then(async () => {
               fetched?.ok ? (fetched.value ?? null) : null,
           }
           : null;
+        const { readAppStoreConnectCredentialHere } = await import("./services/appStoreConnect/ascProcess");
         return readAppStoreConnectCredentialHere({
           vault,
           device: {
@@ -8016,8 +8074,10 @@ app.whenReady().then(async () => {
         listProjects: listMobileSyncProjects,
         prepareProjectConnection: prepareMobileSyncProjectConnection,
         completeProjectConnection: completeMobileSyncProjectConnection,
-        browseDirectories: async (input: ProjectBrowseInput) =>
-          browseProjectDirectories(input),
+        browseDirectories: async (input: ProjectBrowseInput) => {
+          const { browseProjectDirectories } = await import("./services/projects/projectBrowserService");
+          return browseProjectDirectories(input);
+        },
         getDefaultParentDir: async () =>
           projectScaffoldService.getDefaultParentDir(readLocalRecentProjects()),
         openProject: openMobileSyncProject,
@@ -10767,7 +10827,7 @@ app.whenReady().then(async () => {
     }
     // A Messages read has its own 20 s limit; quitting cuts it short too.
     try {
-      terminateMessagesReadWorkers();
+      messagesMod?.terminateMessagesReadWorkers();
     } catch {
       // nothing running
     }
@@ -10909,7 +10969,15 @@ app.whenReady().then(async () => {
     // Chat disposal above leaves the shared Cursor one-shot workers, which
     // belong to no session. The IPC dispose goes out now; the workers also
     // exit on their own once this process is gone.
-    void disposeAllCursorSdkConnections().catch(() => {});
+    if (shouldUseInProcessProjectRuntime()) {
+      void import("./services/chat/cursorSdkPool")
+        .then(({ disposeAllCursorSdkConnections }) => disposeAllCursorSdkConnections())
+        .catch((error: unknown) => {
+          localRuntimeLogger.warn("agent_chat.cursor_sdk_dispose_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+    }
     terminateLoginImportWorkersBestEffort();
     terminateOnboardingDiscoveryWorkersBestEffort();
   };
@@ -11766,16 +11834,20 @@ app.whenReady().then(async () => {
       }
       // Cursor SDK workers a dead brain or a crashed main left behind. Only
       // workers whose owner is dead are touched.
-      void recoverCursorSdkWorkerOrphans({ logger: getActiveContext().logger }).catch((error: unknown) => {
-        getActiveContext().logger.warn("agent_chat.cursor_sdk_worker_orphan_sweep_failed", {
-          error: error instanceof Error ? error.message : String(error),
+      void import("./services/chat/cursorSdkWorkerOrphans")
+        .then(({ recoverCursorSdkWorkerOrphans }) => recoverCursorSdkWorkerOrphans({ logger: getActiveContext().logger }))
+        .catch((error: unknown) => {
+          getActiveContext().logger.warn("agent_chat.cursor_sdk_worker_orphan_sweep_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
         });
-      });
-      void recoverOrphanedAdeAgentProcesses({ logger: getActiveContext().logger }).catch((error: unknown) => {
-        getActiveContext().logger.warn("agent_process_orphan_recovery_failed", {
-          error: error instanceof Error ? error.message : String(error),
+      void import("./services/processes/orphanedAgentProcessReaper")
+        .then(({ recoverOrphanedAdeAgentProcesses }) => recoverOrphanedAdeAgentProcesses({ logger: getActiveContext().logger }))
+        .catch((error: unknown) => {
+          getActiveContext().logger.warn("agent_process_orphan_recovery_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
         });
-      });
     },
   });
   autoUpdateService.onStateChange((snapshot) => {

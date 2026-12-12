@@ -82,9 +82,6 @@ export function WorkStartSurface({
   const lanesLoading = useAppStore((s) => s.lanesLoading);
   const lanesLoadError = useAppStore(selectLanesLoadError);
   const selectLaneGlobal = useAppStore((s) => s.selectLane);
-  const crossMachineLanesByMachineId = useRootAppStore(
-    (state) => state.crossMachineLanesByMachineId,
-  );
   const boundMachineId = projectBinding?.kind === "remote"
     ? projectBinding.targetId
     : "this-mac";
@@ -93,19 +90,20 @@ export function WorkStartSurface({
   const { defaultChoice: startOnChoice } = useActiveStartOn();
   const startOnMachineId = startOnChoice?.kind === "copy" ? startOnChoice.copy.machineId : null;
   const runMachineId = draftMachineId ?? startOnMachineId;
-  const laneForMachine = useCallback((machineId: string | null, laneId: string) => {
-    const resolvedMachineId = machineId ?? boundMachineId;
-    if (resolvedMachineId === boundMachineId) {
+  const foreignMachineId = runMachineId && runMachineId !== boundMachineId ? runMachineId : null;
+  const foreignMachineLanes = useRootAppStore(
+    (state) => (foreignMachineId ? state.crossMachineLanesByMachineId[foreignMachineId]?.lanes ?? null : null),
+  );
+  const laneForRunMachine = useCallback((laneId: string) => {
+    if (!foreignMachineId) {
       return lanes.find((lane) => lane.id === laneId) ?? null;
     }
-    return crossMachineLanesByMachineId[resolvedMachineId]?.lanes.find(
-      (lane) => lane.id === laneId,
-    ) ?? null;
-  }, [boundMachineId, crossMachineLanesByMachineId, lanes]);
+    return foreignMachineLanes?.find((lane) => lane.id === laneId) ?? null;
+  }, [foreignMachineId, foreignMachineLanes, lanes]);
   const isKnownLaneId = useCallback(
     (laneId: string | null | undefined): laneId is string =>
-      typeof laneId === "string" && Boolean(laneForMachine(runMachineId, laneId)),
-    [runMachineId, laneForMachine],
+      typeof laneId === "string" && Boolean(laneForRunMachine(laneId)),
+    [laneForRunMachine],
   );
   // A tab on ADE Cloud has no lanes of its own: its draft starts a new
   // ADE Cloud lane (or picks one), so it never needs one from `lanes`.
@@ -127,10 +125,10 @@ export function WorkStartSurface({
     ? fallbackLaneId
     : selectedLaneId;
   const selectedLane = useMemo(
-    () => laneForMachine(runMachineId, launchLaneId)
+    () => laneForRunMachine(launchLaneId)
       ?? (launchLaneId ? null : lanes[0])
       ?? null,
-    [runMachineId, laneForMachine, lanes, launchLaneId],
+    [laneForRunMachine, lanes, launchLaneId],
   );
 
   const setLaneAndSync = useCallback((laneId: string) => {
