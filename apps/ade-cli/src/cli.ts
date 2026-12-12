@@ -12,6 +12,11 @@ import "../../desktop/src/shared/envAliasesInit";
 import { pendingCliDelegation } from "./lib/cliDelegationEntry";
 // Then: bootstrap is loaded only on demand, and this flag must not wait for it.
 import "./lib/packagedRuntimeFlag";
+import {
+  asString, automaticProjectRegistrationParams, isPlainStandaloneFolder, BUNDLED_VERSION, buildInitializeParams, PLACEHOLDER_VERSION,
+  proofCallerRootArgs, PROTOCOL_VERSION, resolveCliPathArg, VERSION,
+} from "./lib/cliRequest";
+export { asString, automaticProjectRegistrationParams, isPlainStandaloneFolder, proofCallerRootArgs } from "./lib/cliRequest";
 import { isCliMainArgv } from "./lib/cliDelegation";
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage/usageTrackingService";
@@ -743,6 +748,7 @@ import {
   formatApplePlanText,
   isApplePlanCommand,
   parseApplePlanArgs,
+  applePlanActionArgs,
   stripApplePlanMachineFlags,
 } from "./cliApplePlan";
 import {
@@ -984,7 +990,7 @@ import { DOCTOR_HELP, SETTINGS_HELP, STATUS_HELP, SYNC_HELP } from "./help/syste
 import { createHelpCatalog, filterHelpTextForScope } from "./help/catalog";
 import { remoteCommandAvailability } from "./services/remoteMcp/remoteMcpCommandPolicy";
 import { runMcpStdioBridge } from "./cliMcpBridge";
-import { isSyntheticCallerId, syntheticCallerId } from "../../desktop/src/shared/syntheticCallerId";
+import { isSyntheticCallerId } from "../../desktop/src/shared/syntheticCallerId";
 import { formatProofDuration, hasDrawerOwner, proofIdleCutLabel } from "../../desktop/src/shared/proofProvenance";
 import { ADE_DIR_NAMES, defaultHomeSpellings, hasAdeDirIn, resolveLaneAdeDir, resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 
@@ -1697,17 +1703,6 @@ type ReadinessCheck = {
   details?: JsonObject;
 };
 
-declare const __ADE_VERSION__: string | undefined;
-
-const BUNDLED_VERSION =
-  typeof __ADE_VERSION__ === "string" ? __ADE_VERSION__.trim() : "";
-const ENV_VERSION = process.env.ADE_CLI_VERSION?.trim() ?? "";
-const VERSION =
-  BUNDLED_VERSION && BUNDLED_VERSION !== "0.0.0"
-    ? BUNDLED_VERSION
-    : ENV_VERSION || BUNDLED_VERSION || "0.0.0";
-const PLACEHOLDER_VERSION = "0.0.0";
-const PROTOCOL_VERSION = "2025-06-18";
 const SOURCE_FALLBACK_ENV = "ADE_CLI_SOURCE_FALLBACK_ACTIVE";
 const CLI_ENTRY_PATH =
   typeof process.argv[1] === "string" ? path.resolve(process.argv[1]) : "";
@@ -4088,6 +4083,24 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   "apple": `${ADE_BANNER}
   Apple Development
 
+  Plan first. Planning never starts a phone or uploads. Save a choice only when asked.
+    $ daex apple plan <preview|my-iphone|share|ship|test> [--path <dir>] [--ask]
+    $ daex apple devices --physical              Check USB and Wi-Fi iPhones and setup hints
+    $ daex apple launch --here                   Use this Mac once without changing the chat default
+    $ daex apple run --on my-iphone              Build and install directly (--on <UDID> to choose)
+    $ daex expo preview --phone                  Publish an Expo Go relay for DAEX Mobile
+
+  Cloud iPhone tools (check apple status --machine cloud, repeat --slot <name> when used)
+    $ daex apple extend --minutes 5 --machine cloud
+    $ daex apple network --limit 20 --machine cloud
+    $ daex apple a11y-audit --machine cloud
+    $ daex apple a11y-settings get --machine cloud
+    $ daex apple device-state list --machine cloud
+    $ daex apple control storekit <file> --machine cloud
+    $ daex apple screenshot --machine cloud      Verify the app and screen first
+    $ daex apple record start --machine cloud    Begin recording the selected phone
+    $ daex apple record stop --machine cloud     Finish on the same target and slot
+
   Apple device commands build, launch, stream, inspect, and control a per-lane
   iOS simulator through ${BRAND.NAME}'s vendored helper. \`daex ios-sim\` is a deprecated
   alias for one minor release (\`daex ios\` and \`daex simulator\` still route here).
@@ -4100,7 +4113,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
   Every rooted subcommand builds and captures in the lane worktree: an explicit
   --project-root wins, else --lane/ADE_LANE_ID, else the worktree the shell is
-  in. Pass --project-root to target the primary checkout from inside a lane.
+  in. A chat stays bound to its own lane. Use --path to select the app within it.
 
   A launched simulator session belongs to one chat at a time. Run
   "apple shutdown" from the owning chat before launching it from a different
@@ -4178,7 +4191,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Signed App Store / TestFlight release (local Mac, peer Mac, or Cloud):
     $ daex apple release --text                  Archive, sign (vaulted ASC key), and upload to TestFlight on this Mac
     $ daex apple release --machine "<Mac>"       Same on a paired Mac (syncs your checkout automatically)
-    $ daex apple release --machine cloud         Same on ${BRAND.CLOUD_NAME} (no Mac needed)
+    $ daex apple release --machine cloud         Paid plan, default account ASC team only
     $ daex apple release --export-only --text    Export signed .ipa locally without uploading
     $ daex apple release --dry-run --text        Full preflight checklist (Xcode, App Store Connect, scheme, bundle id, version, team, icon, export compliance); builds nothing
 
@@ -4191,7 +4204,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Expo and new apps:
     $ daex apple scaffold my-app                 Offline SwiftUI starter (--template expo for Expo), in milliseconds
     $ daex apple expo --text                     The lane's Expo app in Expo Go (Fast Refresh), or compiled when it needs native code
-    $ daex apple expo --phone --text             Also open it on your iPhone from ${BRAND.NAME} Mobile (publishes a 4-hour relay link)
+    $ daex apple expo --phone --text             Also open it on your iPhone from ${BRAND.NAME} Mobile (publishes a temporary relay link)
     $ daex apple expo-status --text              Metro servers this lane runs
     $ daex apple expo-stop --text                Stop this lane's Metro
     $ daex apple expo-skills --text              Expo's own agent skills into this project's .daex/skills/
@@ -6151,12 +6164,6 @@ export function isRecord(value: unknown): value is JsonObject {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-export function asString(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0
-    ? value.trim()
-    : null;
-}
-
 function parseBooleanEnv(value: string | undefined): boolean {
   const normalized = value?.trim().toLowerCase();
   return normalized === "1" || normalized === "true" || normalized === "yes";
@@ -6783,6 +6790,11 @@ function buildCursorHelp(args: string[]): string {
     return `${ADE_BANNER}${CURSOR_CLOUD_HELP[aliasMap[group]]}`;
   }
   return `${ADE_BANNER}${CURSOR_CLOUD_HELP.cloud}`;
+}
+
+function buildExpoHelp(args: string[]): string {
+  const { apple } = expoCommandAsApple(args);
+  return buildIosSimulatorHelp([apple === "scaffold" ? "expo-init" : apple ?? "expo"]);
 }
 
 function buildIosSimulatorHelp(args: string[]): string {
@@ -8059,16 +8071,6 @@ function readGlobalValueFlag(
  * `path.resolve` alone turns it into `<cwd>/~/app`: a folder that does not
  * exist, or a project under the current directory picked by mistake.
  */
-function resolveCliPathArg(value: string): string {
-  // The home the shell means by `~`: Git Bash on Windows sets HOME, which can
-  // differ from the profile folder Node reads.
-  const home = process.platform === "win32" ? process.env.HOME?.trim() || os.homedir() : os.homedir();
-  if (value === "~") return home;
-  const homeRelative = process.platform === "win32" ? /^~[\\/]/ : /^~\//;
-  if (homeRelative.test(value)) return path.join(home, value.slice(2));
-  return path.resolve(value);
-}
-
 const GLOBAL_VALUE_FLAG_HANDLERS: Record<CliGlobalValueFlag, (options: GlobalOptions, value: string) => void> = {
   "--project-root": (options, value) => {
     const resolved = resolveCliPathArg(value);
@@ -17709,44 +17711,6 @@ export function readProofOwnerBase(args: string[]): JsonObject {
 }
 
 /**
- * Where `ade proof` resolves relative paths from, and the root the runtime
- * authorizes the ingest against.
- *
- * `process.cwd()` alone was wrong for agents. A coordinator that runs
- * `ade proof attach` from a shell parked outside the lane worktree still
- * carries the lane's environment, and the runtime rejected the cwd the caller
- * never meant to claim — six attaches in a row failed that way while the loop
- * read the exit status of the wrong thing. The env-provided worktree is the
- * agent's real workspace, so it wins; the runtime still validates it against
- * the lane worktree it authorized, and its rejection now names both paths.
- *
- * With only `ADE_LANE_ID` there is no path to send: a lane's worktree is
- * something only the runtime can resolve. Omitting `callerRoot` so it uses that
- * authorized root *is* the env-derived answer, not a fallback to cwd.
- */
-function proofCallerRoot(): { path: string | null; source: string } {
-  const workspaceFromEnv = process.env.ADE_WORKSPACE_ROOT?.trim();
-  if (workspaceFromEnv) {
-    return { path: path.resolve(workspaceFromEnv), source: "env DAEX_WORKSPACE_ROOT" };
-  }
-  const laneFromEnv = process.env.ADE_LANE_ID?.trim();
-  if (laneFromEnv) {
-    return { path: null, source: `env DAEX_LANE_ID=${laneFromEnv} (runtime-resolved lane worktree)` };
-  }
-  return { path: process.cwd(), source: "cwd" };
-}
-
-/** `callerRoot` + its provenance, as the ingest tool wants them. `ade
- * mac-desktop` sends the same pair on its `run_ade_action` calls. */
-export function proofCallerRootArgs(): JsonObject {
-  const callerRoot = proofCallerRoot();
-  return {
-    ...(callerRoot.path ? { callerRoot: callerRoot.path } : {}),
-    callerRootSource: callerRoot.source,
-  };
-}
-
-/**
  * Re-read step every filing command runs before reporting success.
  *
  * Ingest returning a row is not proof that the drawer has one: the record has
@@ -18816,11 +18780,11 @@ export function expoCommandAsApple(args: readonly string[], rest: string[] = [..
   return { verb, apple: Object.hasOwn(EXPO_VERBS_AS_APPLE, verb) ? EXPO_VERBS_AS_APPLE[verb]! : null };
 }
 
-function expoArgsAsApple(args: string[]): string[] {
+export function expoArgsAsApple(args: string[]): string[] {
   const rest = [...args];
   const { verb, apple } = expoCommandAsApple(args, rest);
   if (verb === "help") return ["help", "expo"];
-  if (!apple) throw new CliUsageError(`Unknown expo command '${verb}'. Use init, preview, status, stop or skills (see 'daex expo help').`);
+  if (!apple) throw new CliUsageError(`Unknown expo command '${verb}'. Use plan, init, preview, status, stop or skills (see 'daex expo help').`);
   const namesTemplate = rest.some((arg) => arg === "--template" || arg === "-t" || arg.startsWith("--template="));
   return apple === "scaffold" && !namesTemplate ? ["scaffold", "--template", "expo", ...rest] : [apple, ...rest];
 }
@@ -18861,17 +18825,6 @@ function buildIosSimulatorPlan(
       throw new CliUsageError(error instanceof Error ? error.message : String(error));
     }
     if (parsedPlan.help) return { kind: "help", text: applePlanHelpText() };
-    const claimForPlan = readToolClaimArgs([]);
-    const effectiveLaneId = parsedPlan.laneId ?? asString(claimForPlan.laneId) ?? null;
-    const projectRoot = parsedPlan.projectRoot ?? globalProjectRoot;
-    // Coordinator shells may inherit a lane while standing in a different
-    // checkout. Only use their cwd as a hint inside the inherited worktree.
-    const workspace = process.env.ADE_WORKSPACE_ROOT?.trim();
-    const relativeCwd = workspace ? path.relative(workspace, process.cwd()) : null;
-    const inWorkspace = relativeCwd != null && relativeCwd !== ".."
-      && !relativeCwd.startsWith(`..${path.sep}`) && !path.isAbsolute(relativeCwd);
-    const useCwd = !parsedPlan.path && !parsedPlan.laneId && (!effectiveLaneId || inWorkspace);
-    const chatSessionId = asString(claimForPlan.chatSessionId) ?? process.env.DAEX_CHAT_SESSION_ID?.trim() ?? process.env.ADE_CHAT_SESSION_ID?.trim() ?? null;
     return {
       kind: "execute",
       label: `apple plan ${parsedPlan.intent}`,
@@ -18882,16 +18835,7 @@ function buildIosSimulatorPlan(
           "result",
           "ios_simulator",
           "plan",
-          {
-            intent: parsedPlan.intent,
-            ask: parsedPlan.ask,
-            ...(parsedPlan.path ? { path: parsedPlan.path } : {}),
-            ...(projectRoot ? { projectRoot: resolveCliPathArg(projectRoot) } : useCwd ? { cwd: process.cwd() } : {}),
-            ...(effectiveLaneId ? { laneId: effectiveLaneId } : {}),
-            ...(chatSessionId ? { chatSessionId } : {}),
-            ...(parsedPlan.planId ? { planId: parsedPlan.planId } : {}),
-            ...(parsedPlan.timeoutMs ? { timeoutMs: parsedPlan.timeoutMs } : {}),
-          },
+          applePlanActionArgs(parsedPlan, globalProjectRoot),
           proofCallerRootArgs(),
         ),
       ],
@@ -19061,6 +19005,13 @@ function buildIosSimulatorPlan(
     const expoGo = readFlag(args, ["--expo-go"]);
     const build = readFlag(args, ["--build", "--dev-build"]);
     if (expoGo && build) throw new CliUsageError("apple expo: pass --expo-go or --build, not both.");
+    const phone = readFlag(args, ["--phone", "--physical", "--on-phone"]);
+    if (phone && process.platform !== "darwin" && !targetMachine) {
+      if (build || readFlag(args, ["--install"])) {
+        throw new CliUsageError("Install dependencies first. Phone-only Metro previews require an Expo Go compatible project.");
+      }
+      return buildIosSimulatorPlan(["expo-tunnel-start", ...(laneId ? ["--lane", laneId] : []), ...args], globalProjectRoot);
+    }
     const port = readNumberOption(args, ["--port"]);
     const minTimeoutMs = longRunningLocalRuntimeActionTimeoutMs("ios_simulator.expoPreview");
     return {
@@ -19080,7 +19031,7 @@ function buildIosSimulatorPlan(
           ...(readFlag(args, ["--open-drawer", "--drawer"]) ? { openDrawer: true } : {}),
           ...(readFlag(args, ["--force", "-f"]) ? { force: true } : {}),
           // Publish Metro on the relay for DAEX Mobile only when asked; a simulator preview stays local.
-          ...(readFlag(args, ["--phone", "--physical", "--on-phone"]) ? { physicalPreview: true } : {}),
+          ...(phone ? { physicalPreview: true } : {}),
         })),
       ],
     };
@@ -27795,6 +27746,9 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
           : VALUE_CARRIER_FLAGS;
   if (hasHelpFlag(args, helpCarriers)) {
     const helpKey = helpKeyWithSubcommand(primaryHelpKey, args);
+    if (primaryHelpKey === "expo") {
+      return buildHelpPlan(buildExpoHelp(args), helpCatalogTopic(helpKey), options);
+    }
     if (primaryHelpKey === "apple") {
       return buildHelpPlan(buildIosSimulatorHelp(args), helpCatalogTopic(helpKey), options);
     }
@@ -27816,6 +27770,9 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     const subtopic = topics[1];
     const helpKey = subtopic ? helpKeyWithSubcommand(key, [subtopic]) : key;
     const nestedHelpArgs = subtopic ? topics.slice(1) : [];
+    if (key === "expo") {
+      return buildHelpPlan(buildExpoHelp(nestedHelpArgs), helpCatalogTopic(helpKey), options);
+    }
     if (key === "apple") {
       return buildHelpPlan(
         buildIosSimulatorHelp(nestedHelpArgs),
@@ -30152,23 +30109,6 @@ function stepOnlyReads(step: InvocationStep): boolean {
 }
 
 /**
- * A folder DAEX has never used and that is in no git repository: no `.daex`,
- * no `.ade`, no `.git` here or above. A read there would register it as a
- * permanent project (a `.daex` folder the brain keeps open) for nothing.
- */
-export function isPlainStandaloneFolder(root: string): boolean {
-  const resolved = path.resolve(root);
-  if (fs.existsSync(path.join(resolved, ".daex")) || fs.existsSync(path.join(resolved, ".ade"))) return false;
-  let cursor = resolved;
-  while (true) {
-    if (fs.existsSync(path.join(cursor, ".git"))) return false;
-    const parent = path.dirname(cursor);
-    if (parent === cursor) return true;
-    cursor = parent;
-  }
-}
-
-/**
  * Whether a plan may register this folder as a project before it runs.
  * Read-only commands in a plain folder are refused instead: reading never
  * made a project, and a hidden one left behind broke later commands when its
@@ -30181,21 +30121,6 @@ export function readOnlyPlainFolderRefusal(plan: CliPlan & { kind: "execute" }, 
   if (!isPlainStandaloneFolder(projectRoot)) return null;
   return `${projectRoot} is not a ${BRAND.NAME} project and is in no git repository, so ${BRAND.NAME} did not read it or make it a project. `
     + `Run this from a project folder (or pass --project-root <folder>), or make this folder one with \`${BRAND.CLI} projects add ${projectRoot}\`.`;
-}
-
-export function automaticProjectRegistrationParams(rootPath: string): {
-  rootPath: string;
-  catalogVisibility: "system";
-  registrationSource: "runtime-auto";
-  withoutIcon: true;
-} {
-  return {
-    rootPath,
-    catalogVisibility: "system",
-    registrationSource: "runtime-auto",
-    // The CLI only wants the id; an icon costs the brain a worker process.
-    withoutIcon: true,
-  };
 }
 
 function buildMachinesPlan(args: string[]): CliPlan {
@@ -31254,43 +31179,6 @@ async function createConnection(
     restoreRole();
     throw error;
   }
-}
-
-function buildInitializeParams(
-  options: GlobalOptions,
-  clientName: string,
-): JsonObject {
-  const envChatSessionId = asString(process.env.ADE_CHAT_SESSION_ID);
-  const envRunId = asString(process.env.ADE_RUN_ID);
-  const envStepId = asString(process.env.ADE_STEP_ID);
-  const envAttemptId = asString(process.env.ADE_ATTEMPT_ID);
-  const envOwnerId = asString(process.env.ADE_OWNER_ID);
-  const envChatScope = asString(process.env.ADE_CHAT_SCOPE);
-  return {
-    protocolVersion: PROTOCOL_VERSION,
-    clientInfo: { name: clientName, version: VERSION },
-    identity: {
-      callerId:
-        envChatSessionId ?? envAttemptId ?? syntheticCallerId(clientName),
-      role: options.role,
-      // The remote MCP runner launches this CLI for an outside AI app; the
-      // browser gate has to know that even when the call has no chat.
-      ...(asString(process.env.ADE_REMOTE_MCP_CONNECTION_ID)
-        ? { remoteMcpConnectionId: asString(process.env.ADE_REMOTE_MCP_CONNECTION_ID) }
-        : {}),
-      ...(envChatSessionId ? { chatSessionId: envChatSessionId } : {}),
-      ...(envRunId ? { runId: envRunId } : {}),
-      ...(envStepId ? { stepId: envStepId } : {}),
-      ...(envAttemptId ? { attemptId: envAttemptId } : {}),
-      ...(envOwnerId ? { ownerId: envOwnerId } : {}),
-      ...(envChatScope === "personal" ? { chatScope: "personal" } : {}),
-      computerUsePolicy: {
-        mode: "auto",
-        allowLocalFallback: options.role !== "external",
-        retainArtifacts: true,
-      },
-    },
-  };
 }
 
 function parseOptionalPort(value: string | null, label: string): number | null {

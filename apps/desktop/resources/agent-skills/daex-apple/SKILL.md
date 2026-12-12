@@ -9,7 +9,7 @@ DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 Always call `"$DAEX_CLI_PATH" …` (never a bare `daex`, and do not pass `--socket`).
 Commands below written as `daex …` mean `"$DAEX_CLI_PATH" …`.
 
-This skill owns iOS/iPadOS simulator planning, driving, testing, and proof.
+Use this skill for iOS/iPadOS planning, devices, testing, proof and distribution.
 For macOS apps, Electron apps, or web pages, see **daex-computer-use**. For
 Expo starters and Fast Refresh details, see **daex-expo**. For App Store
 Connect operations, see **daex-asc**.
@@ -23,32 +23,28 @@ choosing how to share/ship, run the deterministic resolver:
 "$DAEX_CLI_PATH" apple plan preview --ask --text    # preview / build / run on simulator
 "$DAEX_CLI_PATH" apple plan test --ask --text       # run XCTest / UI tests
 "$DAEX_CLI_PATH" apple plan my-iphone --ask --text  # run on the person's physical iPhone
-"$DAEX_CLI_PATH" apple plan share --ask --text      # TestFlight or static daex proof
-"$DAEX_CLI_PATH" apple plan ship --ask --text       # archive & upload to TestFlight / App Store
+"$DAEX_CLI_PATH" apple plan share --ask --text      # Expo Go, AppDrop, TestFlight or a screenshot
+"$DAEX_CLI_PATH" apple plan ship --ask --text       # archive and upload to TestFlight
 ```
 
 (`daex expo plan <intent> --ask` is an alias for `daex apple plan`.)
 
-What `plan` does:
-- Inspects local Mac Xcode/runtime readiness, ranked peer Macs on the person's
-  DAEX network, Cloud iPhone eligibility & live credit rates, app stack &
-  capabilities (Expo Go vs native, Push, IAP/StoreKit, Widgets, App Groups,
-  iCloud), App Store Connect teams, physical iPhone hook, saved preferences,
-  and spend consent — without waking sleeping cloud computers.
-- **Obvious, free path** (e.g. ready local Mac, single online peer Mac, or
-  saved free preference): returns `mode: "auto"` with the exact commands to run.
-- **Real decision or credit cost** (multiple Macs, offline saved Mac with only
-  paid Cloud left, Cloud iPhone/Mac spend, multi-target monorepo, unbound ASC
-  team): with `--ask`, posts a clean user-only question card in chat, waits for
-  the person's pick, saves their preference/spend cap if chosen, and returns
-  the exact commands to run.
-- **Headless / full-auto:** never quietly spends credits (`fallbackOptionId` is
-  always a `$0` option or `"stop"`).
-- Pass `--plan <planId>` to detect if facts changed (`plan_stale` + fresh plan).
-- Never attempt to write saved preferences directly; only a human's card pick or
-  the desktop Apple device picker can save them.
+Planning checks Xcode, peer Macs, cloud eligibility and rates, app stack,
+capabilities, ASC teams, saved choices and spend consent without waking a
+computer. Keep `--here` for a one-time local simulator choice. Only
+my-iphone scans attached phones. Follow `auto` for a ready or
+approved route. For `ask`, use `--ask` to let the person choose and optionally
+remember a target or cap. Stop on a refusal. Without a person, follow only
+`fallbackOptionId` (non-publishing $0 or `stop`). A recommendation never
+authorizes upload. Recheck with `--plan <planId>` if facts may have changed.
 
-Check live status or capabilities anytime with `"$DAEX_CLI_PATH" apple status --text`.
+Use `--json` to inspect `target.appRoot`, `facts` and each option’s `steps`.
+Use `--path apps/mobile` to select one app or `--project-root <dir>` to discover
+apps below a folder. Check the returned root, especially in a chat lane.
+Run the chosen argv in order, replacing argv[0] (`daex`) with
+`"$DAEX_CLI_PATH"`. Keep its lane, workspace and machine flags. Planning runs
+here. A one-time destination needs no `devices use`, which changes later calls.
+A sleeping Cloud Mac bills for time awake. Read its rate from `daex cloud status`.
 
 ## 2. Four rules before your first device command
 
@@ -65,6 +61,11 @@ Check live status or capabilities anytime with `"$DAEX_CLI_PATH" apple status --
   final screen before `record-stop`.
 
 ## 3. Launch, test, and manage the lane's device
+
+New project? `daex apple scaffold --template swiftui MyApp` or
+`daex expo init my-app` writes the offline starter. Plan from that app folder.
+If the plan reports no XCTest target, use the project’s Jest or Vitest script
+when available or add a native test target first.
 
 - **Expo app:** run `"$DAEX_CLI_PATH" expo preview --text` (see **daex-expo**).
   Do not run `apple launch` on an Expo Go app on a Mac.
@@ -92,6 +93,36 @@ Check live status or capabilities anytime with `"$DAEX_CLI_PATH" apple status --
   password), run `daex apple handoff --reason "…" --text`.
 - **Stop vs shutdown:** `apple stop` powers the simulator off (and stops billing
   on Cloud iPhone); `apple shutdown` only releases this chat's session claim.
+
+## Physical iPhone, sharing and release
+
+- `daex apple devices --physical` reads Xcode’s connected iPhones and setup
+  issues. For `daex apple run --on my-iphone`, pair over USB or Wi-Fi, trust
+  the Mac, unlock the phone and enable Developer Mode. Keep a plan’s
+  `--on <UDID> --no-save` to choose exactly that phone once. Use Xcode
+  development signing.
+- `daex expo preview --phone` publishes a temporary Metro relay. With Relay
+  enabled, tap **Open in Expo Go** in DAEX Mobile. Check `daex apple expo-compat`
+  first. If the App Store SDK differs, use a dev build, AppDrop or the
+  `expo-upgrade` skill. Simulator Expo Go can use archived builds.
+- **AppDrop ($0)** works away from a Mac too. Run `daex apple share --dry-run`
+  and explain the result **before upload**. `--cloud` sends the checkout to
+  the unsigned build runner. `daex apple share` uploads an unsigned IPA to
+  Expo’s AppDrop. Anyone with the link can install it. First setup requires
+  Developer Mode, AppDrop’s local VPN and a free Apple ID. Refresh every 7
+  days. Push and purchases can fail, and Widgets, App Groups and iCloud can
+  lose functionality. Review the detected warnings with the person first.
+  A saved link can update in place. Use `--new` for a separate one.
+  `daex apple share crashes <link>` reads reports. Preview deletion with
+  `daex apple share revoke <link> --dry-run` and omit `--dry-run` to revoke.
+- **TestFlight** needs Apple Developer membership and **daex-asc**. Confirm
+  the build and upload. `daex apple release` signs and uploads on this Mac,
+  `daex apple release --machine "<Mac>"` on an enabled peer. Both accept
+  `--dry-run`, `--export-only` and `--team <ASC-issuer>`. On paid plans
+  `daex apple release --machine cloud` sends the source to the cloud builder
+  and uses only the account vault’s default team. Choose a Mac for a different
+  team. `--team-id` selects the Developer signing ID. Upload alone does not
+  submit an app for review.
 
 ## 4. Drive the app
 
@@ -123,15 +154,21 @@ Common controls:
 
 ## 5. Proof and recording
 
-Clear banners, toasts, cookie dialogs, and popups before capturing (see
-**daex-proof-artifacts**). `screenshot` and `record-stop` file proof to this
-lane and chat automatically and print a `cite:` line to paste into your reply:
+For static proof choose the screenshot in `daex apple plan share`. Launch the
+requested app first. On that same destination check `apple snapshot` for the
+expected screen. Stop on a blank phone or the wrong app. Clear transient UI.
+On Cloud iPhone use `daex apple screenshot --machine cloud --caption "Home"`
+or `daex apple record start --machine cloud` then `record stop --machine cloud`.
+On a peer keep `--machine "<Mac>"` throughout. Check the returned proof ID in
+`daex proof list` and review it before citing it (see **daex-proof-artifacts**).
+
+Mac simulator examples
 
 ```bash
 "$DAEX_CLI_PATH" apple screenshot --out shot.png --text       # files proof + prints cite:
 "$DAEX_CLI_PATH" apple screenshot --no-proof --out /abs/tmp.png --text  # scratch only
 "$DAEX_CLI_PATH" apple frame --out shot.png --text            # fast decoded frame while streaming
-"$DAEX_CLI_PATH" apple proof-bundle --caption "Home screen" --text
+"$DAEX_CLI_PATH" apple proof --caption "Home screen" --text
 "$DAEX_CLI_PATH" apple record-start --overlays on --label "flow" --text
 "$DAEX_CLI_PATH" apple record-stop --keep --text
 ```
@@ -149,7 +186,7 @@ When `daex apple plan` selects `DAEX Cloud iPhone` (`ios@cloud` / `--machine clo
   (iPhone/iPad only — watchOS/tvOS/visionOS/macOS require a Mac).
 - Always run `daex apple stop --machine cloud` when finished or between long
   edits. Read live credit rates and idle stop timers from `daex cloud status --text`
-  and `daex apple status --text` (never guess them).
+  and `daex apple status --machine cloud --text`. Keep the same `--slot` if set.
 - Deep Cloud iPhone abilities, tunnels, Duo folding, saved states, build logs,
   and cloud TestFlight releases live in `references/cloud-iphone.md`.
 

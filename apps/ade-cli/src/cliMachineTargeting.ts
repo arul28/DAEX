@@ -100,6 +100,8 @@ const APPLE_BUILD_VERBS: ReadonlySet<string> = new Set([
   "share",
   "expo",
   "expo-preview",
+  "expo-compat",
+  "expo-tunnel-start",
   "expo-skills",
   "scaffold",
   "starter",
