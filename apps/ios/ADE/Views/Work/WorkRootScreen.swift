@@ -2322,7 +2322,7 @@ struct WorkRootListScreen: View, Equatable {
             }
             .workRowHairline(true)
             .id(workCloudLaunchRouteSessionId(entry.launchId))
-            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+            .listRowInsets(workGroupedRowInsets)
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
           }
@@ -2934,9 +2934,22 @@ struct WorkRootListScreen: View, Equatable {
   /// and the 18pt gutter plus the row card's own 4pt horizontal padding (or 12pt
   /// gutter + 10pt card padding on a wide Duo/iPad sessions column row) starts
   /// grouped row text at x = 22pt — directly under the header's title
-  /// (4 + 10 + 8 = 22pt), with a 12.25pt clear gap from the 1.5pt rail.
+  /// (4 + 10 + `workSectionHeaderTitleSpacing` 8 = 22pt). Change one of these
+  /// and the header and its rows stop sharing a left edge.
   static let workLaneRailGutter: CGFloat = 18
   static let workLaneWideRailGutter: CGFloat = 12
+  static let workSectionHeaderTitleSpacing: CGFloat = 8
+
+  /// Side insets of every grouped cell (section headers, rows, drawers). A
+  /// phone keeps the platform's 16pt margins. The Duo/iPad sessions column is a
+  /// sidebar: its rows run to within a few points of the column's edge, so the
+  /// selected row reaches the divider instead of stopping 16pt short of it,
+  /// and the leading side tightens to match.
+  var workGroupedRowInsets: EdgeInsets {
+    duoLayout.isWide
+      ? EdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 6)
+      : EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
+  }
 
   private func workEffectiveRailGutter(compact: Bool) -> CGFloat {
     duoLayout.isWide && !compact ? Self.workLaneWideRailGutter : Self.workLaneRailGutter
@@ -2949,7 +2962,7 @@ struct WorkRootListScreen: View, Equatable {
 
   /// Visual opacity for lane and Workstream Group vertical rails: soft enough
   /// not to read as a table border while still carrying the group's hue.
-  static let workLaneRailOpacity: Double = 0.18
+  static let workLaneRailOpacity: Double = 0.3
 
   /// One deliberate gap between adjacent lane/status sections. Card-to-card
   /// breathing room stays inside each row; this value owns only the transition
@@ -3094,12 +3107,7 @@ struct WorkRootListScreen: View, Equatable {
       // the same token `adeScreenBackground()` paints behind the list.
       .listRowBackground(ADEColor.pageBackground)
       .listRowSeparator(.hidden)
-      .listRowInsets(EdgeInsets(
-        top: 0,
-        leading: 16,
-        bottom: 0,
-        trailing: 16
-      ))
+      .listRowInsets(workGroupedRowInsets)
     }
     // On the `Section`, not on the header row: the header is no longer a row of
     // its own, and the lane deeplink scrolls to this id.
@@ -3149,11 +3157,12 @@ struct WorkRootListScreen: View, Equatable {
             sessionIds: bucket.members.map(\.id),
             groupIds: bucket.groupIds
           )
-        }
+        },
+        wide: duoLayout.isWide
       )
       .listRowBackground(ADEColor.pageBackground)
       .listRowSeparator(.hidden)
-      .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+      .listRowInsets(workGroupedRowInsets)
     }
     .id("work-group-section:\(bucket.canonicalKey)")
   }
@@ -3192,7 +3201,7 @@ struct WorkRootListScreen: View, Equatable {
       isLast: isLastRowSegment
     )
     .id(session.id)
-    .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+    .listRowInsets(workGroupedRowInsets)
     .listRowBackground(Color.clear)
     .listRowSeparator(.hidden)
 
@@ -3229,7 +3238,7 @@ struct WorkRootListScreen: View, Equatable {
         isFirst: false,
         isLast: !showsDivider
       )
-      .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+      .listRowInsets(workGroupedRowInsets)
       .listRowBackground(Color.clear)
       .listRowSeparator(.hidden)
     } else {
@@ -3256,7 +3265,7 @@ struct WorkRootListScreen: View, Equatable {
         isFirst: false,
         isLast: !showsDivider
       )
-      .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+      .listRowInsets(workGroupedRowInsets)
       .listRowBackground(Color.clear)
       .listRowSeparator(.hidden)
     }
@@ -3468,28 +3477,20 @@ extension View {
     isLast: Bool = false
   ) -> some View {
     if let color {
-      let railWidth: CGFloat = 1.5
-      let topRadius: CGFloat = isFirst ? railWidth / 2 : 0
-      let bottomRadius: CGFloat = isLast ? railWidth / 2 : 0
+      // One point, and it starts flush with the first row's top: it reads as
+      // the header's chevron continuing down the group, not as a border drawn
+      // beside it. A 1.5pt rail inset from the header read as a second, heavier
+      // element competing with the chevron above it.
+      let railWidth: CGFloat = 1
       padding(.leading, gutter)
         .overlay(alignment: .leading) {
-          // Inset at the top of the first row and bottom of the last row so the
-          // rail frames the grouped text block without colliding with the header
-          // above or the section spacing / shelf rule below, while joining
-          // seamlessly across consecutive rows in the same group.
-          UnevenRoundedRectangle(
-            topLeadingRadius: topRadius,
-            bottomLeadingRadius: bottomRadius,
-            bottomTrailingRadius: bottomRadius,
-            topTrailingRadius: topRadius,
-            style: .continuous
-          )
-          .fill(color)
-          .frame(width: railWidth)
-          .padding(.leading, WorkRootListScreen.workLaneRailCenterX - railWidth / 2)
-          .padding(.top, isFirst ? 6 : 0)
-          .padding(.bottom, isLast ? 8 : 0)
-          .accessibilityHidden(true)
+          Capsule(style: .continuous)
+            .fill(color)
+            .frame(width: railWidth)
+            .padding(.leading, WorkRootListScreen.workLaneRailCenterX - railWidth / 2)
+            .padding(.top, isFirst ? 1 : 0)
+            .padding(.bottom, isLast ? 10 : 0)
+            .accessibilityHidden(true)
         }
     } else {
       self

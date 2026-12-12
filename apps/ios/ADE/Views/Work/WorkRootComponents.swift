@@ -365,7 +365,7 @@ struct WorkSidebarSectionHeader: View {
   private var headerRow: some View {
     HStack(spacing: isQuietRow ? 6 : 8) {
       Button(action: onToggle) {
-        HStack(spacing: 12) {
+        HStack(spacing: WorkRootListScreen.workSectionHeaderTitleSpacing) {
           Image(systemName: collapsed ? "chevron.right" : "chevron.down")
             .font(.system(size: isQuietRow ? 8 : 9, weight: .bold))
             .foregroundStyle(ADEColor.textMuted.opacity(isQuietRow ? 0.55 : 1))
@@ -484,17 +484,20 @@ struct WorkSidebarSectionHeader: View {
           if group.icon != .none {
             sectionIcon
           }
+          // Plain muted digits, no capsule: a filled pill on every header was
+          // one more surface per section, and the count is context, not a control.
           Text("\(group.displayCount)")
-            .font(.caption2.monospacedDigit().weight(.semibold))
+            .font(.caption2.monospacedDigit().weight(.medium))
             .foregroundStyle(ADEColor.textMuted)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(ADEColor.surfaceBackground.opacity(0.65), in: Capsule())
+            .frame(minWidth: 14, alignment: .trailing)
         }
         .accessibilityHidden(true)
       }
     }
-    .padding(.horizontal, 4)
+    .padding(.leading, 4)
+    // The trailing count ends where the rows' status words end: the wide
+    // column's row card pads 10pt, a phone row 4pt.
+    .padding(.trailing, minimal ? 10 : 4)
     .padding(.vertical, isQuietRow ? 3 : 8)
     .opacity(isQuietRow ? 0.72 : 1)
     .adeContextMenu {

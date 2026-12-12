@@ -50,13 +50,16 @@ struct WorkStreamGroupSectionHeader: View {
   let onToggle: () -> Void
   let onEdit: () -> Void
   let onDissolve: () -> Void
+  /// The Duo/iPad sessions column, whose row cards pad 10pt instead of 4pt;
+  /// the trailing cluster ends where the rows' status words end.
+  var wide = false
 
   private var accent: Color { WorkGroupAppearance.color(for: bucket.group.color) }
 
   var body: some View {
     HStack(alignment: .center, spacing: 0) {
       Button(action: onToggle) {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .center, spacing: WorkRootListScreen.workSectionHeaderTitleSpacing) {
           Image(systemName: collapsed ? "chevron.right" : "chevron.down")
             .font(.system(size: 9, weight: .bold))
             .foregroundStyle(accent.opacity(0.9))
@@ -96,22 +99,17 @@ struct WorkStreamGroupSectionHeader: View {
       }
     }
     .padding(.leading, 4)
-    .padding(.trailing, canEdit || canDissolve ? 0 : 4)
+    .padding(.trailing, wide ? 10 : 4)
     .padding(.top, 4)
     .padding(.bottom, collapsed ? 4 : 8)
   }
 
+  /// Plain muted digits, the same as a lane header's count: no pill.
   private var countBadge: some View {
     Text("\(bucket.displayCount)")
-      .font(.caption2.monospacedDigit().weight(.semibold))
-      .foregroundStyle(ADEColor.textSecondary)
-      .padding(.horizontal, 7)
-      .padding(.vertical, 2.5)
-      .background(ADEColor.surfaceBackground.opacity(0.75), in: Capsule())
-      .overlay(
-        Capsule()
-          .strokeBorder(ADEColor.glassBorder, lineWidth: 0.5)
-      )
+      .font(.caption2.monospacedDigit().weight(.medium))
+      .foregroundStyle(ADEColor.textMuted)
+      .frame(minWidth: 14, alignment: .trailing)
       .fixedSize()
       .accessibilityHidden(true)
   }
@@ -132,16 +130,13 @@ struct WorkStreamGroupSectionHeader: View {
         }
       }
     } label: {
+      // A bare glyph in a 44pt hit box, pinned to the box's trailing edge so it
+      // lines up with the rows' trailing status. A bordered circle here was the
+      // heaviest thing on the header and read as a second button style.
       Image(systemName: "ellipsis")
-        .font(.system(size: 11, weight: .semibold))
-        .foregroundStyle(ADEColor.textSecondary)
-        .frame(width: 28, height: 28)
-        .background(ADEColor.surfaceBackground.opacity(0.75), in: Circle())
-        .overlay(
-          Circle()
-            .strokeBorder(ADEColor.glassBorder, lineWidth: 0.75)
-        )
-        .frame(width: 44, height: 44)
+        .font(.system(size: 13, weight: .semibold))
+        .foregroundStyle(ADEColor.textMuted)
+        .frame(width: 32, height: 44, alignment: .trailing)
         .contentShape(Rectangle())
     }
     .accessibilityLabel("Workstream group actions")
