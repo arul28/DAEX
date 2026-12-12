@@ -244,6 +244,14 @@ export async function buildUnsignedIpaLocally(
       const iosDir = path.join(targetDir, "ios");
       // Preserve hand-edited ios/ when it already contains an .xcodeproj.
       if (!(await hasXcodeProject(iosDir))) {
+        const hasNodeModules = (await exists(path.join(targetDir, "node_modules")))
+          || (await exists(path.join(input.projectRoot, "node_modules")));
+        if (!hasNodeModules) {
+          throw new UnsignedIpaBuildError(
+            `Expo dependencies are not installed in ${targetDir} (missing node_modules). Run npm install (or pass --cloud to build in DAEX Cloud) before sharing.`,
+            "build_failed",
+          );
+        }
         const localExpo = path.join(targetDir, "node_modules", ".bin", "expo");
         const cmd = (await exists(localExpo)) ? localExpo : "npx";
         const args = cmd === localExpo

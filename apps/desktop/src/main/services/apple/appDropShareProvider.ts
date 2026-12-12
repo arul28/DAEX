@@ -350,11 +350,10 @@ export function stripMacMetadataFromZip(
 ): { buffer: Buffer; removed: string[] } {
   const entries = listZipEntries(buffer);
   const removed = entries.filter((e) => isMacMetadataEntry(e.name)).map((e) => e.name);
-  if (removed.length === 0) return { buffer, removed };
   const kept = entries.filter((e) => !isMacMetadataEntry(e.name));
 
-  // Validate local header bounds and reject overlapping entry data ranges
-  // (prevents a small zip with aliased entries from expanding past maxOutputBytes).
+  // Always validate local header bounds and reject overlapping entry data ranges
+  // even when no Mac metadata needs stripping (prevents zip-bomb aliasing during scans).
   const ranges: Array<{ start: number; end: number; name: string }> = [];
   let projectedPayloadBytes = 0;
   let projectedCentralBytes = 0;
@@ -392,6 +391,8 @@ export function stripMacMetadataFromZip(
       );
     }
   }
+
+  if (removed.length === 0) return { buffer, removed };
 
   const parts: Buffer[] = [];
   const centrals: Buffer[] = [];
@@ -616,11 +617,41 @@ function parseBinaryPlist(buffer: Buffer): unknown {
   return parse(top);
 }
 
+/** Linear-time XML prolog/DOCTYPE/comment stripper immune to catastrophic regex backtracking. */
+function stripXmlPrologAndComments(text: string): string {
+  const parts: string[] = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const lt = text.indexOf("<", pos);
+    if (lt < 0) {
+      parts.push(text.slice(pos));
+      break;
+    }
+    if (lt > pos) parts.push(text.slice(pos, lt));
+    if (text.startsWith("<!--", lt)) {
+      const end = text.indexOf("-->", lt + 4);
+      if (end < 0) throw new AppDropShareError("Unterminated XML comment in Info.plist.", "invalid_ipa");
+      pos = end + 3;
+    } else if (text.startsWith("<?", lt)) {
+      const end = text.indexOf("?>", lt + 2);
+      if (end < 0) throw new AppDropShareError("Unterminated XML declaration in Info.plist.", "invalid_ipa");
+      pos = end + 2;
+    } else if (text.startsWith("<!DOCTYPE", lt)) {
+      const end = text.indexOf(">", lt + 9);
+      if (end < 0) throw new AppDropShareError("Unterminated XML DOCTYPE in Info.plist.", "invalid_ipa");
+      pos = end + 1;
+    } else {
+      parts.push("<");
+      pos = lt + 1;
+    }
+  }
+  return parts.join("");
+}
+
 function parseXmlPlist(text: string): unknown {
+  const cleaned = stripXmlPrologAndComments(text);
   const tokens = [
-    ...text
-      .replace(/<\?[\s\S]*?\?>|<!DOCTYPE[\s\S]*?>|<!--[\s\S]*?-->/g, "")
-      .matchAll(/<(\/?)([A-Za-z]+)[^>]*?(\/?)>|([^<]+)/g),
+    ...cleaned.matchAll(/<(\/?)([A-Za-z]+)[^>]*?(\/?)>|([^<]+)/g),
   ];
   let at = 0;
   const unescape = (value: string): string =>

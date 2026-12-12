@@ -665,6 +665,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     projectRoot?: string | null;
     path?: string | null;
     port?: number | null;
+    shouldCancel?: () => boolean;
   } = {}): Promise<{
     laneId: string | null;
     projectDir: string;
@@ -684,6 +685,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
 
     const key = metroKey(laneId, appDir);
     assertNotDisposed();
+    if (args.shouldCancel?.()) throw new Error("Expo preview tunnel start was cancelled.");
     metroLanes.set(key, { laneId, projectDir: appDir });
     changeActive(key, 1);
     let server: Awaited<ReturnType<typeof metro.start>>;
@@ -714,6 +716,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     }
     try {
       assertNotDisposed();
+      if (args.shouldCancel?.()) throw new Error("Expo preview tunnel start was cancelled.");
       metroUses.set(key, (metroUses.get(key) ?? 0) + 1);
       return {
         laneId,

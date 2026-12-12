@@ -1177,6 +1177,21 @@ export async function runOnPhysicalDevice(
 
     if (targetBuildDir && fullProductName && fs.existsSync(path.join(targetBuildDir, fullProductName))) {
       resolvedAppPath = path.join(targetBuildDir, fullProductName);
+    } else if (schemeTargetCount !== null && (!targetBuildDir || !fullProductName)) {
+      return {
+        ok: false,
+        device,
+        bundleId: resolvedBundleId,
+        appPath: null,
+        installed: false,
+        launched: false,
+        pid: null,
+        bundleIdAutoSuffixed,
+        warnings,
+        errorCode: "build_failed",
+        message: `Scheme "${scheme}" did not report an iOS application target to install.`,
+        suggestion: "Specify an app scheme with --scheme <AppScheme>.",
+      };
     } else {
       const productsDir = path.join(derivedData, "Build", "Products", `${configuration}-iphoneos`);
       let productEntries: string[] = [];

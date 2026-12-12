@@ -3028,6 +3028,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     await (runtime ? serializeDeviceLifecycle(runtime, releaseDevice) : releaseDevice());
   };
   const offWorkCopyReleased = onRemoteWorkCopyReleased(args.projectRoot, (laneId) => {
+    bumpExpoTunnelGeneration(laneId);
+    bumpExpoLaneCleanupGeneration(laneId);
     void releaseWorkCopyDevice(laneId).catch((error: unknown) => {
       args.logger.warn("apple.work_copy_release_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
     });
@@ -3036,6 +3038,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       args.logger.warn("apple.expo_stop_for_lane_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
     });
     args.expoTunnelBridge?.closeLane(laneId);
+    ownedExpoTunnelLanes.delete(laneId);
   });
 
   const runtimeForKey = (key: string): LaneRuntime => {
@@ -9162,11 +9165,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           laneId: laneKey,
           projectRoot: scopedRoot,
           path: expectedAppDir ? path.relative(scopedRoot, expectedAppDir) || null : null,
+          shouldCancel: () => expoLaneCleanupGeneration(laneKey) !== cleanupGen,
         });
-        if (expoLaneCleanupGeneration(laneKey) !== cleanupGen) {
-          await expoPreviewService?.stopForLane(laneKey).catch(() => undefined);
-          throw new Error("Expo preview tunnel start was cancelled because the lane was cleaned up.");
-        }
         matched = {
           projectDir: started.projectDir,
           port: started.port,

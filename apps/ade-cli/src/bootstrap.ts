@@ -132,7 +132,10 @@ import { createDiskPressureMonitor } from "../../desktop/src/main/services/stora
 import { isAdeCloudComputer } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { DAEX_CLOUD_WHERE_KEY } from "../../desktop/src/shared/whereScope";
 import { fallbackCommitIdentity } from "./services/github/cloudGitIdentity";
-import { registerRemoteWorkShellCheck } from "../../desktop/src/main/services/remoteWork/remoteWorkCopyService";
+import {
+  registerRemoteWorkShellCheck,
+  withRemoteWorkLaneResolvers,
+} from "../../desktop/src/main/services/remoteWork/remoteWorkCopyService";
 import { isRemoteWorkScratchTerminal } from "../../desktop/src/main/services/remoteWork/remoteWorkScratch";
 import { createStorageInsightsService } from "../../desktop/src/main/services/storage/storageInsightsService";
 import {
@@ -2742,11 +2745,21 @@ export async function createAdeRuntime(args: {
           }
           : null,
         getAppDropAccountId: () => accountAuthService.getStatus().userId ?? null,
-        cloudUnsignedIpa: ({ laneId, ...buildArgs }) => {
-          const laneWorktree = laneId ? laneService.getLaneWorktreePath(laneId) : null;
+        cloudUnsignedIpa: async ({ laneId, ...buildArgs }) => {
+          const laneResolvers = withRemoteWorkLaneResolvers(projectRoot, {
+            resolveLaneWorktreePath: (id) => laneService.getLaneWorktreePath(id),
+          });
+          let trustedRoot = projectRoot;
+          if (laneId) {
+            const resolved = await laneResolvers.resolveLaneWorktreePath(laneId);
+            if (!resolved) {
+              throw new Error(`Lane not found for cloud unsigned .ipa build: ${laneId}`);
+            }
+            trustedRoot = resolved;
+          }
           return buildCloudUnsignedIpaForRuntime(
             {
-              projectRoot: laneWorktree ?? projectRoot,
+              projectRoot: trustedRoot,
               logger,
               accountAuthService,
               accountVaultStore,

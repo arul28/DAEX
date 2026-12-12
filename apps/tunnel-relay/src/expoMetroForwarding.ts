@@ -74,6 +74,7 @@ type PendingExpoHttp = {
   token: string;
   resolveHead: (response: Response) => void;
   headResolved: boolean;
+  cancelBodyRead: (() => void) | null;
   controller: ReadableStreamDefaultController<Uint8Array> | null;
   bytesReceived: number;
   queue: Uint8Array[];
@@ -201,6 +202,8 @@ function releasePending(fwd: ExpoMetroForwarding, rid: string): PendingExpoHttp 
   if (!pending) return null;
   fwd.pending.delete(rid);
   clearTimeout(pending.timer);
+  pending.cancelBodyRead?.();
+  pending.cancelBodyRead = null;
   return pending;
 }
 
@@ -305,11 +308,12 @@ export async function forwardExpoHttp(
     settleError(fwd, rid, 504, "Expo Metro server timed out.", true);
   }, EXPO_RESPONSE_TIMEOUT_MS);
 
-  fwd.pending.set(rid, {
+  const entry: PendingExpoHttp = {
     control,
     token: normalizedToken,
     resolveHead: resolveHeadFn,
     headResolved: false,
+    cancelBodyRead: null,
     controller: null,
     bytesReceived: 0,
     queue: [],
@@ -317,17 +321,33 @@ export async function forwardExpoHttp(
     ended: false,
     pullWaiting: false,
     timer,
-  });
+  };
+  fwd.pending.set(rid, entry);
 
   let body: string | null = null;
   if (request.method === "POST" && request.body) {
-    const bytes = await readBytesCapped(request.body, EXPO_MAX_REQUEST_BYTES).catch(() => null);
-    if (!fwd.pending.has(rid)) return responsePromise;
-    if (bytes === null) {
+    let cancelRead!: () => void;
+    const cancelled = new Promise<"cancelled">((resolve) => {
+      cancelRead = () => resolve("cancelled");
+    });
+    entry.cancelBodyRead = () => {
+      cancelRead();
+      void request.body?.cancel().catch(() => undefined);
+    };
+    const outcome = await Promise.race([
+      readBytesCapped(request.body, EXPO_MAX_REQUEST_BYTES).then(
+        (bytes) => ({ kind: "ok" as const, bytes }),
+        () => ({ kind: "err" as const }),
+      ),
+      cancelled.then(() => ({ kind: "cancelled" as const })),
+    ]);
+    entry.cancelBodyRead = null;
+    if (outcome.kind === "cancelled" || !fwd.pending.has(rid)) return responsePromise;
+    if (outcome.kind === "err" || outcome.bytes === null) {
       settleError(fwd, rid, 413, "Request too large");
       return responsePromise;
     }
-    body = textDecoder.decode(bytes);
+    body = textDecoder.decode(outcome.bytes);
     // Revalidate active token after awaiting the request body.
     if (!isExpoTunnelTokenActive(fwd, control, normalizedToken)) {
       settleError(fwd, rid, 404, "Expo preview tunnel closed.");
