@@ -108,17 +108,33 @@ import {
 // skips evaluating them at startup.
 let cliDevicesModPromise: Promise<typeof import("./cliDevices")> | null = null;
 function loadCliDevices(): Promise<typeof import("./cliDevices")> {
-  return (cliDevicesModPromise ??= import("./cliDevices"));
+  return (cliDevicesModPromise ??= import("./cliDevices").catch((error: unknown) => {
+    cliDevicesModPromise = null;
+    throw error;
+  }));
 }
 let cliCloudIphoneModPromise: Promise<typeof import("./cliCloudIphone")> | null = null;
 function loadCliCloudIphone(): Promise<typeof import("./cliCloudIphone")> {
-  return (cliCloudIphoneModPromise ??= import("./cliCloudIphone"));
+  return (cliCloudIphoneModPromise ??= import("./cliCloudIphone").catch((error: unknown) => {
+    cliCloudIphoneModPromise = null;
+    throw error;
+  }));
 }
 let proofPublishMod: typeof import("./proofPublish") | null = null;
 let proofPublishModPromise: Promise<typeof import("./proofPublish")> | null = null;
 async function loadProofPublish(): Promise<typeof import("./proofPublish")> {
   if (proofPublishMod) return proofPublishMod;
-  proofPublishMod = await (proofPublishModPromise ??= import("./proofPublish"));
+  const pending = (proofPublishModPromise ??= import("./proofPublish").catch((error: unknown) => {
+    proofPublishModPromise = null;
+    throw error;
+  }));
+  proofPublishMod = await pending;
+  return proofPublishMod;
+}
+function requireLoadedProofPublish(): typeof import("./proofPublish") {
+  if (!proofPublishMod) {
+    throw new Error("Proof publish module was not loaded before execution.");
+  }
   return proofPublishMod;
 }
 import { assertAppleReleasePlatform, formatAppleReleaseText, parseAppleReleaseFlags } from "./cliAppleRelease";
@@ -11579,7 +11595,7 @@ function proofIntoPrBodySteps(options: {
         let ids = options.ids ?? [];
         if (!options.ids) {
           try {
-            ids = prBodyProofIds(proofPublishMod!.readPullRequestBody(options.pr(values), { cwd: roots().cwd, env: uploadPlan.env }).body);
+            ids = prBodyProofIds(requireLoadedProofPublish().readPullRequestBody(options.pr(values), { cwd: roots().cwd, env: uploadPlan.env }).body);
           } catch (error) {
             fail(error);
           }
@@ -11620,7 +11636,7 @@ function proofIntoPrBodySteps(options: {
         const listed = firstArray(unwrapActionEnvelope(values.proofList) as JsonObject, ["artifacts"]);
         let published: ProofPublishResult;
         try {
-          published = proofPublishMod!.publishProofIntoPullRequestBody({
+          published = requireLoadedProofPublish().publishProofIntoPullRequestBody({
             pr: options.pr(values),
             ...roots(),
             env: uploadPlan.env,
@@ -17872,7 +17888,7 @@ function buildProofPlan(args: string[], explicitProjectRoot: string | null = nul
             const projectRoot = explicitProjectRoot ?? (process.env.ADE_PROJECT_ROOT?.trim() || roots.projectRoot);
             let published: ProofPublishResult;
             try {
-              published = proofPublishMod!.publishProofToPullRequest({
+              published = requireLoadedProofPublish().publishProofToPullRequest({
                 pr,
                 projectRoot,
                 heading,

@@ -12,6 +12,21 @@ import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
 const WATCH_INTERVAL_MS = 5_000;
 /** Debounce window for native `fs.watch` bursts on `.ade` / `.daex`. */
 const WATCH_EVENT_DEBOUNCE_MS = 150;
+/**
+ * Safety-poll backstop even when `fs.watch` is attached: catches ancestor
+ * directory renames (`mv <projectRoot>`) and unmounted drives where a watcher
+ * on `<projectRoot>/.ade` receives no events, while still cutting idle `stat`
+ * syscalls 6x on macOS/Linux.
+ */
+const SAFETY_POLL_INTERVAL_MS = 30_000;
+
+function matchesWatchedEntryName(name: string, adeDirName: string): boolean {
+  if (process.platform === "linux") {
+    return name === "ade.db" || name === adeDirName;
+  }
+  const lowered = name.toLowerCase();
+  return lowered === "ade.db" || lowered === adeDirName.toLowerCase();
+}
 
 type Known = {
   dev: bigint;
@@ -24,6 +39,7 @@ type RootWatch = {
   debounceTimer: ReturnType<typeof setTimeout> | null;
   checking: boolean;
   recheckQueued: boolean;
+  lastCheckedAtMs: number;
 };
 
 /**
@@ -54,6 +70,17 @@ export function createOpenProjectDataWatch(args: {
   let disposed = false;
   let ticking = false;
 
+  const detachWatcherHandle = (state: RootWatch): void => {
+    if (!state.watcher) return;
+    const handle = state.watcher;
+    state.watcher = null;
+    try {
+      handle.close();
+    } catch {
+      // Ignore watcher close errors during teardown.
+    }
+  };
+
   const closeRootWatch = (root: string): void => {
     const state = watches.get(root);
     if (!state) return;
@@ -62,20 +89,13 @@ export function createOpenProjectDataWatch(args: {
       clearTimeout(state.debounceTimer);
       state.debounceTimer = null;
     }
-    if (state.watcher) {
-      try {
-        state.watcher.close();
-      } catch {
-        // Ignore watcher close errors during teardown.
-      }
-      state.watcher = null;
-    }
+    detachWatcherHandle(state);
   };
 
   const ensureRootState = (root: string): RootWatch => {
     let state = watches.get(root);
     if (!state) {
-      state = { watcher: null, debounceTimer: null, checking: false, recheckQueued: false };
+      state = { watcher: null, debounceTimer: null, checking: false, recheckQueued: false, lastCheckedAtMs: 0 };
       watches.set(root, state);
     }
     return state;
@@ -95,6 +115,10 @@ export function createOpenProjectDataWatch(args: {
 
   const tryAttachWatcher = (root: string): void => {
     if (disposed) return;
+    // On Windows, holding an open `fs.watch` directory handle on `<root>/.ade`
+    // can interfere with renaming or deleting the project folder; stay on the
+    // lightweight async `stat` tick there.
+    if (process.platform === "win32") return;
     const state = ensureRootState(root);
     if (state.watcher) return;
     const adeDir = resolveProjectAdeDir(root);
@@ -109,7 +133,7 @@ export function createOpenProjectDataWatch(args: {
             : null;
         // Ignore unrelated files (e.g. ade.db-wal / ade.db-shm / transcripts)
         // so normal database writes never trigger stat churn.
-        if (name && name !== "ade.db" && name !== adeDirName) return;
+        if (name && !matchesWatchedEntryName(name, adeDirName)) return;
         scheduleDebouncedCheck(root);
       });
       watcher.on("error", () => {
@@ -151,21 +175,33 @@ export function createOpenProjectDataWatch(args: {
         current = null;
       }
       if (disposed || !watches.has(root)) return;
+      state.lastCheckedAtMs = Date.now();
       const entry = known.get(root);
       if (!entry) {
         // Nothing to compare against until the project has a database.
         if (current) {
           known.set(root, { dev: current.dev, ino: current.ino, reported: null });
           tryAttachWatcher(root);
+        } else {
+          detachWatcherHandle(state);
         }
         return;
       }
-      if (current && !state.watcher) {
+      if (!current) {
+        // The watched `.ade` folder may have been deleted or moved; close the
+        // potentially stale inode watcher so fallback polling detects recovery.
+        detachWatcherHandle(state);
+      } else if (!state.watcher) {
         tryAttachWatcher(root);
       }
       const status: ProjectDataProblem | null = !current
         ? "missing"
         : current.dev !== entry.dev || current.ino !== entry.ino ? "replaced" : null;
+      if (status === "replaced") {
+        // Re-attach cleanly in case `.ade` itself was recreated.
+        detachWatcherHandle(state);
+        tryAttachWatcher(root);
+      }
       if (status === entry.reported) return;
       entry.reported = status;
       if (status) args.onChange(root, status);
@@ -191,8 +227,9 @@ export function createOpenProjectDataWatch(args: {
       }
       for (const root of roots) {
         const state = watches.get(root);
-        // Active native watcher + established baseline: skip periodic stat.
-        if (state?.watcher && known.has(root)) continue;
+        // Active native watcher + established baseline: skip periodic stat
+        // between 30 s safety-poll backstops (catches ancestor renames / unmounts).
+        if (state?.watcher && known.has(root) && Date.now() - state.lastCheckedAtMs < SAFETY_POLL_INTERVAL_MS) continue;
         await checkRoot(root);
       }
     } finally {

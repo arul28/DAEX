@@ -18549,6 +18549,10 @@ export function createAgentChatService(args: {
             resolveSessionClaudePermissionMode(managed.session, "default"),
           );
         } catch { /* best-effort — the SDK's own restore path is the source of truth */ }
+        // The SDK's native ExitPlanMode handler runs after we return "allow"
+        // and restores prePlanMode internally; clear the cached mode so the
+        // next turn verifies the live SDK permission mode.
+        runtime.appliedPermissionMode = null;
 
         // Emit permission mode change notice for UI sync.
         emitChatEvent(managed, {
@@ -19348,7 +19352,7 @@ export function createAgentChatService(args: {
     const effective = asRecord(await control.setPermissionMode(requested))?.mode;
     if (managed.runtime?.kind === "claude") {
       managed.runtime.appliedPermissionMode = typeof effective === "string"
-        ? effective as AgentChatClaudePermissionMode
+        ? (normalizePersistedClaudePermissionMode(effective) ?? null)
         : requested;
     }
     if (typeof effective !== "string" || effective === requested) {
@@ -37191,6 +37195,7 @@ export function createAgentChatService(args: {
       settleClaudeInitialInputDispatch(runtime, new Error("Claude runtime was closed before the turn input was dispatched."));
       resetClaudeProcessBackgroundLevel(runtime);
       runtime.query = null;
+      runtime.appliedPermissionMode = null;
       runtime.inputPump = null;
       runtime.warmQuery = null;
       runtime.warmupDone = null;
@@ -41963,7 +41968,7 @@ export function createAgentChatService(args: {
             ? statusMsg.permissionMode
             : null;
           if (reportedMode) {
-            runtime.appliedPermissionMode = reportedMode as AgentChatClaudePermissionMode;
+            runtime.appliedPermissionMode = normalizePersistedClaudePermissionMode(reportedMode) ?? null;
             const wasPlan = managed.session.permissionMode === "plan";
             const nowPlan = reportedMode === "plan";
             if (wasPlan !== nowPlan) {
@@ -59425,6 +59430,7 @@ export function createAgentChatService(args: {
       assertCurrentStart();
     }
 
+    const usedWarm = Boolean(runtime.warmQuery);
     let sessionQuery: ClaudeQuery;
     try {
       sessionQuery = runtime.warmQuery
@@ -59439,8 +59445,14 @@ export function createAgentChatService(args: {
     }
     assertCurrentStart(sessionQuery);
     runtime.query = sessionQuery;
-    if (!startsWarm) {
-      runtime.appliedPermissionMode = (options.permissionMode as AgentChatClaudePermissionMode | undefined) ?? null;
+    if (!usedWarm) {
+      // A resumed Claude SDK session can retain the permission mode stored in
+      // the prior session (and `setPermissionMode` is where stale-session or
+      // bypassPermissions upgrade errors surface), so only trust
+      // `options.permissionMode` as already applied for fresh sessions.
+      runtime.appliedPermissionMode = options.resume
+        ? null
+        : (normalizePersistedClaudePermissionMode(options.permissionMode) ?? null);
     }
     runtime.inputPump = pump;
     runtime.warmQuery = null;
@@ -59958,7 +59970,9 @@ export function createAgentChatService(args: {
           return;
         }
         runtime.warmQuery = warm;
-        runtime.appliedPermissionMode = (options.permissionMode as AgentChatClaudePermissionMode | undefined) ?? null;
+        runtime.appliedPermissionMode = options.resume
+          ? null
+          : (normalizePersistedClaudePermissionMode(options.permissionMode) ?? null);
 
         persistChatState(managed);
         logger.info("agent_chat.claude_prewarm_done", {
@@ -60023,6 +60037,7 @@ export function createAgentChatService(args: {
         });
         try { runtime.warmQuery?.close(); } catch { /* ignore */ }
         runtime.warmQuery = null;
+        if (!runtime.query) runtime.appliedPermissionMode = null;
       }
     })();
 
@@ -65014,7 +65029,7 @@ export function createAgentChatService(args: {
     // Only a person's choice moves the machine's defaults. A launch the
     // person did not configure (the onboarding tour's first chat on a cheap
     // model) opts out.
-    if (!runtimeActor && rememberAsLaunchDefaults !== false) rememberLaunchDefaults(managed.session, { defer: true });
+    if (!runtimeActor && rememberAsLaunchDefaults !== false) deferLaunchDefaults(managed.session);
     onNewSessionCommitted?.();
     return managed.session;
   };
@@ -98709,33 +98724,30 @@ export function createAgentChatService(args: {
   const launchDefaults = createChatLaunchDefaultsStore(args.machineAdeHome);
   let pendingLaunchDefaultsSession: AgentChatSession | null = null;
   let pendingLaunchDefaultsTimer: ReturnType<typeof setImmediate> | null = null;
-  const flushPendingLaunchDefaults = (): void => {
+  const clearPendingLaunchDefaults = (): void => {
     if (pendingLaunchDefaultsTimer) {
       clearImmediate(pendingLaunchDefaultsTimer);
       pendingLaunchDefaultsTimer = null;
     }
-    const pending = pendingLaunchDefaultsSession;
     pendingLaunchDefaultsSession = null;
+  };
+  const flushPendingLaunchDefaults = (): void => {
+    const pending = pendingLaunchDefaultsSession;
+    clearPendingLaunchDefaults();
     if (pending) launchDefaults.remember(pending);
   };
-  const rememberLaunchDefaults = (session: AgentChatSession, options?: { defer?: boolean }): void => {
-    if (options?.defer && !serviceDisposed) {
-      pendingLaunchDefaultsSession = { ...session };
-      if (!pendingLaunchDefaultsTimer) {
-        pendingLaunchDefaultsTimer = setImmediate(() => {
-          pendingLaunchDefaultsTimer = null;
-          const next = pendingLaunchDefaultsSession;
-          pendingLaunchDefaultsSession = null;
-          if (next) launchDefaults.remember(next);
-        });
-      }
+  const deferLaunchDefaults = (session: AgentChatSession): void => {
+    if (serviceDisposed) {
+      rememberLaunchDefaults(session);
       return;
     }
-    if (pendingLaunchDefaultsTimer) {
-      clearImmediate(pendingLaunchDefaultsTimer);
-      pendingLaunchDefaultsTimer = null;
+    pendingLaunchDefaultsSession = { ...session };
+    if (!pendingLaunchDefaultsTimer) {
+      pendingLaunchDefaultsTimer = setImmediate(flushPendingLaunchDefaults);
     }
-    pendingLaunchDefaultsSession = null;
+  };
+  const rememberLaunchDefaults = (session: AgentChatSession): void => {
+    clearPendingLaunchDefaults();
     launchDefaults.remember(session);
   };
 

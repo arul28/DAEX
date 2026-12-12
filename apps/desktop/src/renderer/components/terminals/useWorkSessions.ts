@@ -34,7 +34,7 @@ import {
   type WorkViewMode,
 } from "../../state/appStore";
 import { listSessionsCached, invalidateSessionListCache } from "../../lib/sessionListCache";
-import { isWindowFocused, subscribeWindowFocus } from "../../lib/windowFocus";
+import { isWindowActive, subscribeWindowActive } from "../../lib/windowFocus";
 import { runFirstLoadWithRetry } from "../../lib/firstLoadRetry";
 import { ensureHarnessPresetOnBrain } from "../../lib/harnessPresetAccountSync";
 import { ensureRootFullAccessFor } from "../chat/rootFullAccessPrompt";
@@ -2548,7 +2548,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       // On macOS, `document.visibilityState` stays "visible" when the window is
       // covered by another app. Pause the fallback poll while blurred; push
       // listeners remain active and focus triggers an immediate catch-up.
-      if (document.visibilityState !== "visible" || !isWindowFocused()) return;
+      if (!isWindowActive()) return;
       if (!hasRunningSessionsRef.current) return;
       scheduleBackgroundRefresh(180);
     }, intervalMs);
@@ -2599,15 +2599,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       invalidateSessionListCache();
       scheduleBackgroundRefresh(hadHiddenChanges ? 20 : 120);
     };
-    const unsubscribeWindowFocus = subscribeWindowFocus(() => {
-      if (isWindowFocused()) refreshVisibleWork();
+    const unsubscribeActive = subscribeWindowActive(() => {
+      if (isWindowActive()) refreshVisibleWork();
     });
-    window.addEventListener("focus", refreshVisibleWork);
-    document.addEventListener("visibilitychange", refreshVisibleWork);
     return () => {
-      unsubscribeWindowFocus();
-      window.removeEventListener("focus", refreshVisibleWork);
-      document.removeEventListener("visibilitychange", refreshVisibleWork);
+      unsubscribeActive();
     };
   }, [isRemoteProject, listShown, scheduleBackgroundRefresh]);
 

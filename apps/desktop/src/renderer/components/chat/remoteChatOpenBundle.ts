@@ -35,35 +35,63 @@ type BundledSummarySeed = { hit: true; summary: AgentChatSessionSummary | null }
 type CachedBundledSummary = { summary: AgentChatSessionSummary | null; expiresAt: number };
 
 const BUNDLED_SUMMARY_TTL_MS = 5_000;
+const MAX_CACHED_BUNDLED_SUMMARIES = 32;
 const pendingBundledSummaryByKey = new Map<string, Promise<BundledSummarySeed>>();
 const cachedBundledSummaryByKey = new Map<string, CachedBundledSummary>();
 
 // Lightweight shared recent-history mirror + in-flight coordinator so sibling
 // consumers (such as `useChatToolActivity` in the Tools Sidebar) reuse
-// `AgentChatPane`'s already-fetched events instead of firing a duplicate
+// `AgentChatPane`'s already-fetched tail events instead of firing a duplicate
 // 256 KB `getEventHistory` RPC on chat open.
 const MAX_SHARED_HISTORY_ENTRIES = 16;
-const recentChatHistoryByKey = new Map<string, readonly AgentChatEventEnvelope[]>();
+const MAX_SHARED_HISTORY_EVENTS = 200;
+const RECENT_HISTORY_TTL_MS = 2_000;
+type RecentChatHistoryEntry = {
+  events: readonly AgentChatEventEnvelope[];
+  expiresAt: number;
+};
+const recentChatHistoryByKey = new Map<string, RecentChatHistoryEntry>();
 const pendingChatHistoryByKey = new Map<string, Promise<readonly AgentChatEventEnvelope[] | null>>();
 
 function bundledKey(pinKey: string | null | undefined, sessionId: string): string {
   return `${pinKey ?? "__local__"}::${sessionId}`;
 }
 
+export function sliceSharedChatHistoryEvents(
+  events: readonly AgentChatEventEnvelope[],
+): readonly AgentChatEventEnvelope[] {
+  return events.length > MAX_SHARED_HISTORY_EVENTS
+    ? events.slice(-MAX_SHARED_HISTORY_EVENTS)
+    : events;
+}
+
 export function publishRecentChatHistoryEvents(
   pinKey: string | null | undefined,
   sessionId: string,
   events: readonly AgentChatEventEnvelope[],
-): void {
-  if (!sessionId) return;
+): readonly AgentChatEventEnvelope[] {
+  const tail = sliceSharedChatHistoryEvents(events);
+  if (!sessionId) return tail;
   const key = bundledKey(pinKey, sessionId);
   recentChatHistoryByKey.delete(key);
-  recentChatHistoryByKey.set(key, events);
+  recentChatHistoryByKey.set(key, {
+    events: tail,
+    expiresAt: Date.now() + RECENT_HISTORY_TTL_MS,
+  });
   while (recentChatHistoryByKey.size > MAX_SHARED_HISTORY_ENTRIES) {
     const oldest = recentChatHistoryByKey.keys().next().value;
     if (oldest === undefined) break;
     recentChatHistoryByKey.delete(oldest);
   }
+  return tail;
+}
+
+export function invalidateRecentChatHistoryEvents(
+  pinKey: string | null | undefined,
+  sessionId: string,
+): void {
+  if (!sessionId) return;
+  recentChatHistoryByKey.delete(bundledKey(pinKey, sessionId));
 }
 
 export function peekRecentChatHistoryEvents(
@@ -71,7 +99,14 @@ export function peekRecentChatHistoryEvents(
   sessionId: string,
 ): readonly AgentChatEventEnvelope[] | null {
   if (!sessionId) return null;
-  return recentChatHistoryByKey.get(bundledKey(pinKey, sessionId)) ?? null;
+  const key = bundledKey(pinKey, sessionId);
+  const entry = recentChatHistoryByKey.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    recentChatHistoryByKey.delete(key);
+    return null;
+  }
+  return entry.events;
 }
 
 export function registerPendingChatHistoryRead(
@@ -119,13 +154,40 @@ export async function consumePendingOpenBundleSummary(
   return result;
 }
 
-registerAccountOwnedCache("remoteChatOpenBundle", () => {
+export function clearCachedBundledSummary(
+  sessionId: string,
+  pin: OpenProjectBinding | null | undefined,
+): void {
+  if (!sessionId || !pin) return;
+  cachedBundledSummaryByKey.delete(bundledKey(pin.key, sessionId));
+}
+
+function storeCachedBundledSummary(key: string, summary: AgentChatSessionSummary | null): void {
+  const now = Date.now();
+  for (const [existingKey, entry] of cachedBundledSummaryByKey) {
+    if (entry.expiresAt <= now) cachedBundledSummaryByKey.delete(existingKey);
+  }
+  cachedBundledSummaryByKey.delete(key);
+  cachedBundledSummaryByKey.set(key, {
+    summary,
+    expiresAt: now + BUNDLED_SUMMARY_TTL_MS,
+  });
+  while (cachedBundledSummaryByKey.size > MAX_CACHED_BUNDLED_SUMMARIES) {
+    const oldest = cachedBundledSummaryByKey.keys().next().value;
+    if (oldest === undefined) break;
+    cachedBundledSummaryByKey.delete(oldest);
+  }
+}
+
+function clearRemoteChatOpenBundleCaches(): void {
   openBundleUnsupportedPinKeys.clear();
   pendingBundledSummaryByKey.clear();
   cachedBundledSummaryByKey.clear();
   recentChatHistoryByKey.clear();
   pendingChatHistoryByKey.clear();
-});
+}
+
+registerAccountOwnedCache("remoteChatOpenBundle", clearRemoteChatOpenBundleCaches);
 
 const UNSUPPORTED_OPEN_BUNDLE_RE =
   /not callable|not exposed|not available|is unavailable|unsupported|unknown action/i;
@@ -140,11 +202,7 @@ export function isOpenBundleUnsupportedError(error: unknown): boolean {
 }
 
 export function resetOpenBundleUnsupportedPinsForTests(): void {
-  openBundleUnsupportedPinKeys.clear();
-  pendingBundledSummaryByKey.clear();
-  cachedBundledSummaryByKey.clear();
-  recentChatHistoryByKey.clear();
-  pendingChatHistoryByKey.clear();
+  clearRemoteChatOpenBundleCaches();
 }
 
 export type RemoteChatOpenBundleApi = {
@@ -246,10 +304,7 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
         if (isReadStillOwned(chatPin.key, accountStamp)) {
           if (includeSummary && bundle.summary !== undefined) {
             const summaryValue = bundle.summary ?? null;
-            cachedBundledSummaryByKey.set(summaryKey, {
-              summary: summaryValue,
-              expiresAt: Date.now() + BUNDLED_SUMMARY_TTL_MS,
-            });
+            storeCachedBundledSummary(summaryKey, summaryValue);
             args.onSummary?.(summaryValue);
             resolvePendingSummary({ hit: true, summary: summaryValue });
             summaryResolved = true;

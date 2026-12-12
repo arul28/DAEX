@@ -3,7 +3,7 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import type { AppleLaneDeviceOrigin } from "../../../shared/types/iosSimulator";
 import { applePowerFromPhase, laneDeviceBooted } from "./appleDeviceState";
 import { useDeviceMachinePin } from "./useDeviceMachinePin";
-import { isWindowFocused, subscribeWindowFocus } from "../../lib/windowFocus";
+import { isWindowActive, subscribeWindowActive } from "../../lib/windowFocus";
 
 /**
  * The tools grid card's one fact about the Apple tool: which device this lane
@@ -93,10 +93,8 @@ export function useAppleLaneDeviceCard(args: {
     }
     let cancelled = false;
     let inFlight = false;
-    const isVisibleAndFocused = () =>
-      (typeof document === "undefined" || document.visibilityState === "visible")
-      && isWindowFocused();
-    let wasPaused = !isVisibleAndFocused();
+    let lastReadAtMs = 0;
+    let wasPaused = !isWindowActive();
 
     const read = async () => {
       if (inFlight || cancelled) return;
@@ -107,6 +105,7 @@ export function useAppleLaneDeviceCard(args: {
         return;
       }
       inFlight = true;
+      lastReadAtMs = Date.now();
       try {
         const listed = await api
           .deviceList({ laneId, installed: true }, pin)
@@ -130,31 +129,27 @@ export function useAppleLaneDeviceCard(args: {
       }
     };
     void read();
-    const hasPushEvents = typeof window.ade?.iosSimulator?.onEvent === "function";
+    const hasPushEvents = typeof window.ade?.iosSimulator?.onEvent === "function" && runtimePin?.kind !== "remote";
     const pollIntervalMs = hasPushEvents ? PUSH_BACKED_POLL_MS : POLL_MS;
     const timer = window.setInterval(() => {
-      if (isVisibleAndFocused()) void read();
+      if (isWindowActive()) void read();
     }, pollIntervalMs);
     const onActiveChange = () => {
-      const activeNow = isVisibleAndFocused();
+      const activeNow = isWindowActive();
       if (activeNow && wasPaused) {
         wasPaused = false;
-        void read();
+        if (Date.now() - lastReadAtMs >= POLL_MS) {
+          void read();
+        }
       } else if (!activeNow) {
         wasPaused = true;
       }
     };
-    const unsubscribeFocus = subscribeWindowFocus(onActiveChange);
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onActiveChange);
-    }
+    const unsubscribeActive = subscribeWindowActive(onActiveChange);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
-      unsubscribeFocus();
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onActiveChange);
-      }
+      unsubscribeActive();
     };
   }, [enabled, laneId, readNonce, refreshKey, runtimePin?.key]);
 

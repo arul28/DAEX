@@ -20,7 +20,11 @@ let messagesMod: typeof import("./services/messages") | null = null;
 let messagesModPromise: Promise<typeof import("./services/messages")> | null = null;
 async function loadMessagesMod(): Promise<typeof import("./services/messages")> {
   if (messagesMod) return messagesMod;
-  messagesMod = await (messagesModPromise ??= import("./services/messages"));
+  const pending = (messagesModPromise ??= import("./services/messages").catch((error: unknown) => {
+    messagesModPromise = null;
+    throw error;
+  }));
+  messagesMod = await pending;
   return messagesMod;
 }
 import { startMachineWipeWatch } from "./services/account/machineWipeDesktop";
@@ -657,7 +661,10 @@ import { migrateMachineHomeAtStart } from "../../../ade-cli/src/services/project
 // `renamedFolder` is loaded lazily after window creation / when opening a missing folder.
 let renamedFolderModPromise: Promise<typeof import("../../../ade-cli/src/services/projects/renamedFolder")> | null = null;
 function loadRenamedFolderModule() {
-  renamedFolderModPromise ??= import("../../../ade-cli/src/services/projects/renamedFolder");
+  renamedFolderModPromise ??= import("../../../ade-cli/src/services/projects/renamedFolder").catch((error: unknown) => {
+    renamedFolderModPromise = null;
+    throw error;
+  });
   return renamedFolderModPromise;
 }
 import { createQuitPrompt } from "./services/runtime/quitPrompt";
@@ -2541,13 +2548,35 @@ app.whenReady().then(async () => {
       : "default",
   });
   const globalStatePath = path.join(app.getPath("userData"), "ade-state.json");
-  const saved = readGlobalState(globalStatePath);
-  // Capture missing local recent entries before `normalizeStartupProjectState`
-  // prunes them so we can reconcile hand-renamed project folders asynchronously
-  // after `createWindow()` starts loading HTML instead of blocking first paint.
+  let saved = readGlobalState(globalStatePath);
+  // A project whose folder the person renamed while the app was closed: the
+  // clean-up below would drop it from the list, so its new folder goes in first.
+  // Keep `renamedFolder` lazy so normal launches (where every local recent path
+  // exists) never evaluate the module at startup.
   const missingLocalRecentProjects = (saved.recentProjects ?? []).filter(
     (recent) => !recent.remote && Boolean(recent.rootPath) && !fs.existsSync(recent.rootPath),
   );
+  if (missingLocalRecentProjects.length > 0) {
+    try {
+      const { followRenamedProject } = await loadRenamedFolderModule();
+      for (const recent of missingLocalRecentProjects) {
+        const renamed = await followRenamedProject(recent.rootPath).catch((error: unknown) => {
+          logMachineEvent("warn", "desktop.renamed_recent_reconcile_failed", {
+            projectRoot: recent.rootPath,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return null;
+        });
+        if (!renamed) continue;
+        saved = remapGlobalStateForMove(saved, renamed, normalizeProjectRootPath);
+        writeGlobalState(globalStatePath, saved);
+      }
+    } catch (error: unknown) {
+      logMachineEvent("warn", "desktop.renamed_recent_module_load_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
   const fallbackProjectRoot = path.resolve(
     app.getPath("userData"),
     "ade-project",
@@ -4548,7 +4577,11 @@ app.whenReady().then(async () => {
             logger: updateLogger,
           }),
         )
-        .catch(() => {});
+        .catch((error: unknown) => {
+          updateLogger.warn("runtime.temp_cleanup_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
     },
   });
   let runtimeServiceUninstalledForUpdate = false;
@@ -10854,9 +10887,15 @@ app.whenReady().then(async () => {
     // Chat disposal above leaves the shared Cursor one-shot workers, which
     // belong to no session. The IPC dispose goes out now; the workers also
     // exit on their own once this process is gone.
-    void import("./services/chat/cursorSdkPool")
-      .then(({ disposeAllCursorSdkConnections }) => disposeAllCursorSdkConnections())
-      .catch(() => {});
+    if (shouldUseInProcessProjectRuntime()) {
+      void import("./services/chat/cursorSdkPool")
+        .then(({ disposeAllCursorSdkConnections }) => disposeAllCursorSdkConnections())
+        .catch((error: unknown) => {
+          localRuntimeLogger.warn("agent_chat.cursor_sdk_dispose_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+    }
     terminateLoginImportWorkersBestEffort();
     terminateOnboardingDiscoveryWorkersBestEffort();
   };
@@ -13698,32 +13737,6 @@ app.whenReady().then(async () => {
   setImmediate(() => {
     void fetch("data:,").catch(() => {});
   });
-  if (missingLocalRecentProjects.length > 0) {
-    // Reconcile any local recent project folders renamed while the app was
-    // closed without blocking `createWindow()` / initial HTML load.
-    void (async () => {
-      const { followRenamedProject } = await loadRenamedFolderModule();
-      for (const recent of missingLocalRecentProjects) {
-        const renamed = await followRenamedProject(recent.rootPath).catch(() => null);
-        if (!renamed) continue;
-        try {
-          const current = readGlobalStateForUpdate(globalStatePath);
-          const hasEntry = (current.recentProjects ?? []).some(
-            (entry) => !entry.remote && (pathsEqual(entry.rootPath, recent.rootPath) || pathsEqual(entry.rootPath, renamed.destinationRoot)),
-          );
-          const withOriginal = hasEntry
-            ? current
-            : { ...current, recentProjects: [...(current.recentProjects ?? []), recent] };
-          writeGlobalState(globalStatePath, remapGlobalStateForMove(withOriginal, renamed, normalizeProjectRootPath));
-        } catch (error: unknown) {
-          logMachineEvent("warn", "desktop.renamed_recent_reconcile_failed", {
-            projectRoot: recent.rootPath,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
-    })();
-  }
   const initialWindow = await initialWindowLoad;
   markMainBoot("firstPageLoadedMs");
   // Boot health (`markDaexBootHealthy` -> `globalThis.__daexBoot.markHealthy()`

@@ -25,8 +25,7 @@ const idle: IdleCanvas[] = [];
 
 /** Release every unmounted pooled canvas and its WebGL context immediately. */
 export function releaseIdleBackdropCanvases(): void {
-  while (idle.length > 0) {
-    const entry = idle.pop()!;
+  for (const entry of idle.splice(0)) {
     window.clearTimeout(entry.timer);
     releaseBackdropCanvas(entry.canvas);
   }

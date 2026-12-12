@@ -322,11 +322,6 @@ export function useChatToolActivity(
         const off = api.onEvent(onEnvelope, feedPin);
         const readHistory = api.getEventHistory;
         const canReuseSharedHistory = historyRetry.retryKey === 0;
-        const cachedEvents = canReuseSharedHistory ? peekRecentChatHistoryEvents(feedPin.key, sessionId) : null;
-        if (cachedEvents) {
-          finishSeed(cachedEvents);
-          return off;
-        }
         const readStandaloneHistory = () => {
           if (typeof readHistory !== "function") {
             finishSeed([]);
@@ -344,6 +339,8 @@ export function useChatToolActivity(
               },
             );
         };
+        // Prefer an in-flight fresh read over any cached snapshot so reopening
+        // or re-hydrating never replays stale tool activity.
         const pendingEvents = canReuseSharedHistory ? getPendingChatHistoryRead(feedPin.key, sessionId) : null;
         if (pendingEvents) {
           void pendingEvents.then(
@@ -360,9 +357,14 @@ export function useChatToolActivity(
               readStandaloneHistory();
             },
           );
-        } else {
-          readStandaloneHistory();
+          return off;
         }
+        const cachedEvents = canReuseSharedHistory ? peekRecentChatHistoryEvents(feedPin.key, sessionId) : null;
+        if (cachedEvents) {
+          finishSeed(cachedEvents);
+          return off;
+        }
+        readStandaloneHistory();
         return off;
       },
     );

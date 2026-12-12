@@ -6370,9 +6370,9 @@ const EventRow = React.memo(function EventRow({
   );
 });
 
-/** Isolates per-row layout/style without clipping popovers or tooltips. */
+/** Isolates per-row style recalculation without creating a stacking context or fixed-element containing block. */
 const VIRTUALIZED_ROW_STYLE: React.CSSProperties = {
-  contain: "layout style",
+  contain: "style",
 };
 
 /**
@@ -7460,6 +7460,7 @@ function AgentChatMessageListMain({
   /** Bumped on every `measuredHeights` write; keys the row-offset cache. */
   const measuredHeightsVersionRef = useRef(0);
   const rowOffsetsCacheRef = useRef<{
+    keys: readonly string[];
     rowHeight: (index: number) => number;
     rowCount: number;
     rowGap: number;
@@ -9648,12 +9649,14 @@ function AgentChatMessageListMain({
   // ref's own version: offsets drawn from stale heights misplace the spacers.
   const cachedRowOffsets = rowOffsetsCacheRef.current;
   const rowStartOffsets = cachedRowOffsets
+    && cachedRowOffsets.keys === groupedRowKeys
     && cachedRowOffsets.rowHeight === rowHeight
     && cachedRowOffsets.rowCount === groupedRows.length
     && cachedRowOffsets.rowGap === timelineRowGapPx
     && cachedRowOffsets.heightsVersion === measuredHeightsVersionRef.current
     ? cachedRowOffsets.offsets
     : (rowOffsetsCacheRef.current = {
+      keys: groupedRowKeys,
       rowHeight,
       rowCount: groupedRows.length,
       rowGap: timelineRowGapPx,
@@ -9895,7 +9898,8 @@ function AgentChatMessageListMain({
       } else {
         const cached = rowOffsetsCacheRef.current;
         const offsets = cached
-          && cached.rowCount === keys.length
+          && cached.keys === keys
+          && cached.rowGap === timelineRowGapPx
           && cached.heightsVersion === measuredHeightsVersionRef.current
           ? cached.offsets
           : measuredRowStartOffsets(keys);
@@ -10414,28 +10418,21 @@ function AgentChatMessageListMain({
   const rowMeasure = useLatestCallback(handleMeasure);
   const rowScrollToRowKey = useLatestCallback(scrollToRowKey);
 
-  // One shared ResizeObserver for every mounted virtualized row, batching
-  // height changes into a single animation frame instead of allocating a
-  // separate ResizeObserver instance per row.
+  // One shared ResizeObserver for every mounted virtualized row instead of
+  // allocating a separate ResizeObserver instance per row. Calling `rowMeasure`
+  // directly inside the observer callback reconciles scrolled-up heights in the
+  // same frame before paint (avoiding a 1-frame jump from an extra rAF hop).
   const sharedRowResizeObserverRef = useRef<ResizeObserver | null>(null);
   const rowKeyByElementRef = useRef<WeakMap<Element, string>>(new WeakMap());
-  const pendingRowMeasuresRef = useRef<Map<string, number>>(new Map());
-  const pendingRowMeasuresRafRef = useRef<number | null>(null);
   useEffect(() => () => {
     sharedRowResizeObserverRef.current?.disconnect();
     sharedRowResizeObserverRef.current = null;
-    if (pendingRowMeasuresRafRef.current !== null) {
-      cancelAnimationFrame(pendingRowMeasuresRafRef.current);
-      pendingRowMeasuresRafRef.current = null;
-    }
-    pendingRowMeasuresRef.current.clear();
   }, []);
   const observeRow = useCallback((rowKey: string, el: HTMLElement): (() => void) => {
     if (typeof ResizeObserver === "undefined") return () => {};
     let observer = sharedRowResizeObserverRef.current;
     if (!observer) {
       observer = new ResizeObserver((entries) => {
-        const pending = pendingRowMeasuresRef.current;
         for (const entry of entries) {
           const target = entry.target;
           if (!(target instanceof HTMLElement) || isInParkedSurface(target)) continue;
@@ -10443,21 +10440,10 @@ function AgentChatMessageListMain({
           if (!key) continue;
           const boxHeight = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
           if (boxHeight > 0) {
-            pending.set(key, boxHeight);
+            rowMeasure(key, boxHeight);
           } else if (target.getClientRects().length > 0) {
-            pending.set(key, Math.max(target.offsetHeight, toLayoutPx(target.getBoundingClientRect().height)));
+            rowMeasure(key, Math.max(target.offsetHeight, toLayoutPx(target.getBoundingClientRect().height)));
           }
-        }
-        if (pending.size > 0 && pendingRowMeasuresRafRef.current === null) {
-          pendingRowMeasuresRafRef.current = requestAnimationFrame(() => {
-            pendingRowMeasuresRafRef.current = null;
-            if (pending.size === 0) return;
-            const batch = Array.from(pending.entries());
-            pending.clear();
-            for (const [key, height] of batch) {
-              rowMeasure(key, height);
-            }
-          });
         }
       });
       sharedRowResizeObserverRef.current = observer;

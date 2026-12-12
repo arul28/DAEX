@@ -60,6 +60,26 @@ function read(): boolean {
 export const isWindowFocused = read;
 export const subscribeWindowFocus = subscribe;
 
+/**
+ * Whether the window is both visible and focused. On macOS,
+ * `document.visibilityState` stays `"visible"` even when another app covers
+ * the window, so background pollers and watchdogs gate on this combined state.
+ */
+export function isWindowActive(): boolean {
+  return (typeof document === "undefined" || document.visibilityState === "visible")
+    && isWindowFocused();
+}
+
+export function subscribeWindowActive(listener: () => void): () => void {
+  const unsubscribeFocus = subscribeWindowFocus(listener);
+  if (typeof document === "undefined") return unsubscribeFocus;
+  document.addEventListener("visibilitychange", listener);
+  return () => {
+    unsubscribeFocus();
+    document.removeEventListener("visibilitychange", listener);
+  };
+}
+
 export function useWindowFocused(): boolean {
   return useSyncExternalStore(subscribe, read, () => true);
 }

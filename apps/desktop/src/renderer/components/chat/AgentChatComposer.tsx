@@ -19,7 +19,6 @@ import { POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import { toneText } from "../lanes/laneDesignTokens";
 import { ArrowBendDownRight, ArrowUp, At, Bug, CaretDown, Check, CircleNotch, Clock, CloudArrowUp, Desktop, DesktopTower, DeviceMobile, DotsSixVertical, DotsThree, GithubLogo, Globe, Image, Lightning, LockKey, MagnifyingGlass, MicrophoneSlash, Paperclip, PencilSimple, Plus, RocketLaunch, Square, SquareSplitHorizontal, Trash, UserCircle, X } from "@phosphor-icons/react";
-import { BorderBeam } from "border-beam";
 import {
   inferAttachmentType,
   PARALLEL_CHAT_MAX_ATTACHMENTS,
@@ -3650,7 +3649,7 @@ function AgentChatComposerImpl({
     const hasBracket = draft.includes("[");
     if (!hasAngle && !hasAt && !hasBracket) return false;
     if (hasAngle && (hasChatOutputContext(draft) || hasBrowserTabMention(draft))) return true;
-    if (hasAt && draft.includes(":") && (parseChatMentions(draft).length > 0 || parseModelMentions(draft).length > 0)) return true;
+    if (hasAt && (parseChatMentions(draft).length > 0 || parseModelMentions(draft).length > 0)) return true;
     if (hasBracket) {
       // An upload's placeholder is an uploading token (or, once its upload
       // is gone, nothing); either way the rich editor turns it from text.
@@ -8846,19 +8845,6 @@ function AgentChatComposerImpl({
     if (builtInBrowserContextItems.some((item) => item.id === selectedBuiltInBrowserContextId)) return;
     setSelectedBuiltInBrowserContextId(null);
   }, [builtInBrowserContextItems, selectedBuiltInBrowserContextId]);
-  // Idle composer motion keeps the GPU busy; keep the animated beam to active
-  // turns.
-  // BorderBeam disabled — the traveling beam around the composer read as
-  // distracting chrome.
-  const composerBeamActive = false
-    && isActive
-    && layoutVariant !== "grid-tile"
-    && !iosSimulatorOpen
-    && turnActive;
-  const composerBeamVariant = turnActive ? "ocean" : "colorful";
-  const composerBeamDuration = turnActive ? 20 : 5;
-  const composerBeamStrength = turnActive ? 0.26 : 0.44;
-
   const parallelReady =
     parallelChatMode
     && parallelModelSlots.length >= 2
@@ -9311,6 +9297,47 @@ function AgentChatComposerImpl({
   // Collapses permission and thinking-level labels before the model name when
   // the row runs out of room (`data-composer-fit` in index.css).
   const composerControlsRowRef = useComposerControlsFit();
+  const modelHintBridge = useMemo(() => (
+    <ComposerModelHintBridge
+      draft={draftForModelHint}
+      draftStore={draftStore}
+      attachments={attachments}
+      laneName={modelHintLaneName}
+      chatHasHistory={chatHasMessages}
+      modelId={modelId}
+      reasoningEffort={reasoningEffort}
+      allowedModelIds={modelHintAllowedModelIds}
+      pin={modelRuntimePin}
+      ownerBinding={composerMachineBinding}
+      hidden={modelHintHidden}
+      effortPickedByHand={effortPickedByHand}
+      contextChoice={hintContextChoice}
+      contextTier={copilotContextTier}
+      onModelChange={onModelChange}
+      onReasoningEffortChange={onReasoningEffortChange}
+      onContextTierChange={handleModelHintContextTierChange}
+      recordSendRef={recordModelHintSendRef}
+      onChipVisibleChange={setModelHintVisible}
+    />
+  ), [
+    attachments,
+    chatHasMessages,
+    composerMachineBinding,
+    copilotContextTier,
+    draftForModelHint,
+    draftStore,
+    effortPickedByHand,
+    handleModelHintContextTierChange,
+    hintContextChoice,
+    modelHintAllowedModelIds,
+    modelHintHidden,
+    modelHintLaneName,
+    modelId,
+    modelRuntimePin,
+    onModelChange,
+    onReasoningEffortChange,
+    reasoningEffort,
+  ]);
   const modelControls = useMemo(() => (
     <div
       ref={composerControlsRowRef}
@@ -9523,27 +9550,7 @@ function AgentChatComposerImpl({
             copilotAutoTierPending={copilotAutoTierPending}
             {...(onCopilotAutoTierChange ? { onCopilotAutoTierChange } : {})}
           />
-          <ComposerModelHintBridge
-            draft={draftForModelHint}
-            draftStore={draftStore}
-            attachments={attachments}
-            laneName={modelHintLaneName}
-            chatHasHistory={chatHasMessages}
-            modelId={modelId}
-            reasoningEffort={reasoningEffort}
-            allowedModelIds={modelHintAllowedModelIds}
-            pin={modelRuntimePin}
-            ownerBinding={composerMachineBinding}
-            hidden={modelHintHidden}
-            effortPickedByHand={effortPickedByHand}
-            contextChoice={hintContextChoice}
-            contextTier={copilotContextTier}
-            onModelChange={onModelChange}
-            onReasoningEffortChange={onReasoningEffortChange}
-            onContextTierChange={handleModelHintContextTierChange}
-            recordSendRef={recordModelHintSendRef}
-            onChipVisibleChange={setModelHintVisible}
-          />
+          {modelHintBridge}
           {modelAccessory}
         </>
       ) : null}
@@ -9568,7 +9575,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, attachments, chatHasMessages, composerControlsRowRef, allowCliOnlyModels, availableModelIds, composerMachineBinding, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, draftForModelHint, draftStore, effectiveFastTier, effortPickedByHand, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleModelHintContextTierChange, handleReasoningEffortPickerChange, hideModelControls, hintContextChoice, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintAllowedModelIds, modelHintHidden, modelHintLaneName, modelHintVisible, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, openCodeAssumed, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, onReasoningEffortChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, openCodeAssumed, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial
@@ -11242,29 +11249,15 @@ function AgentChatComposerImpl({
           </div>
         </div>
       ) : null}
-      {composerBeamActive ? (
-        <BorderBeam
-          size="md"
-          colorVariant={composerBeamVariant}
-          duration={composerBeamDuration}
-          strength={composerBeamStrength}
-          active={composerBeamActive}
-          borderRadius={18}
-          className={composerFrameClassName}
-          style={{ overflow: "visible" }}
-        >
-          {composerShell}
-        </BorderBeam>
-      ) : (
-        <div className={composerFrameClassName}>
-          {composerShell}
-        </div>
-      )}
+      <div className={composerFrameClassName}>
+        {composerShell}
+      </div>
     </>
   );
 }
 
 const MODEL_HINT_DRAFT_DEBOUNCE_MS = 150;
+const NOOP_RECORD_SEND = () => {};
 
 type ComposerModelHintBridgeProps = Omit<ComposerModelHintArgs, "draft"> & {
   draft?: string;
@@ -11330,8 +11323,9 @@ const ComposerModelHintBridge = React.memo(function ComposerModelHintBridge({
     onChipVisibleChange(chipVisible);
   }, [chipVisible, onChipVisibleChange]);
   useEffect(() => () => {
+    recordSendRef.current = NOOP_RECORD_SEND;
     onChipVisibleChange(false);
-  }, [onChipVisibleChange]);
+  }, [onChipVisibleChange, recordSendRef]);
 
   return <ComposerModelHintChip chip={modelHint.chip} />;
 });

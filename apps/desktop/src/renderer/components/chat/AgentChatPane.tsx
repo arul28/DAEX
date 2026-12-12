@@ -712,7 +712,9 @@ import {
 } from "../../lib/aiDiscoveryCache";
 import { getProjectConfigCached, onProjectConfigChanged } from "../../lib/projectConfigCache";
 import {
+  clearCachedBundledSummary,
   consumePendingOpenBundleSummary,
+  invalidateRecentChatHistoryEvents,
   publishRecentChatHistoryEvents,
   readChatHistoryWithRemoteOpenBundle,
   registerPendingChatHistoryRead,
@@ -5972,8 +5974,11 @@ export function AgentChatPane({
   const pendingComposerDraftWriteRef = useRef<{
     storageKey: string;
     companionStateKey: string;
+    text: string;
+    editedAtMs: number;
+    keepsMachineDefaults: boolean;
     snapshot: ComposerDraftStorageSnapshot | null;
-    buildSnapshot: () => ComposerDraftStorageSnapshot;
+    buildSnapshot: (overrideText?: string, overrideUpdatedAt?: string, overrideKeepsMachineDefaults?: boolean) => ComposerDraftStorageSnapshot;
   } | null>(null);
   const inFlightHistoryBySessionRef = useRef<Map<string, { routeKey: string | null; promise: Promise<boolean> }>>(new Map());
   const latestComposerDraftSnapshotRef = useRef<{
@@ -10549,7 +10554,7 @@ export function AgentChatPane({
     return true;
   }, []);
 
-  const refreshLockedSessionSummary = useCallback(async () => {
+  const refreshLockedSessionSummary = useCallback(async (options?: { force?: boolean }) => {
     if (!lockSessionId) {
       setSessions(keepEmptyArray);
       setArchivedSessions(keepEmptyArray);
@@ -10567,14 +10572,18 @@ export function AgentChatPane({
 
     let summary: AgentChatSessionSummary | null;
     let readFailed = false;
-    if (!seededInitialSummaryRef.current && initialSessionSummary?.sessionId === lockSessionId) {
+    if (!options?.force && !seededInitialSummaryRef.current && initialSessionSummary?.sessionId === lockSessionId) {
       summary = initialSessionSummary;
       seededInitialSummaryRef.current = true;
     } else {
       try {
         summary = await withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), async (chatPin) => {
-          const bundled = await consumePendingOpenBundleSummary(lockSessionId, chatPin);
-          if (bundled.hit) return bundled.summary;
+          if (options?.force) {
+            clearCachedBundledSummary(lockSessionId, chatPin);
+          } else {
+            const bundled = await consumePendingOpenBundleSummary(lockSessionId, chatPin);
+            if (bundled.hit) return bundled.summary;
+          }
           return agentChatApiRef.current.getSummary({ sessionId: lockSessionId }, chatPin);
         });
       } catch {
@@ -10647,7 +10656,7 @@ export function AgentChatPane({
 
   const refreshSessions = useCallback(async (options?: { force?: boolean }) => {
     if (lockedSingleSessionMode && lockSessionId) {
-      await refreshLockedSessionSummary();
+      await refreshLockedSessionSummary(options);
       return;
     }
     if (!laneId) {
@@ -11097,7 +11106,7 @@ export function AgentChatPane({
 
   const loadHistory = useCallback(async (
     sessionId: string,
-    options?: { force?: boolean; pin?: OpenProjectBinding | null },
+    options?: { force?: boolean; skipIfInFlight?: boolean; pin?: OpenProjectBinding | null },
   ): Promise<boolean> => {
     // Freeze routing for this request. Reading chatRuntimePinRef after an await
     // can cross a project transition and splice the result into the wrong chat.
@@ -11105,11 +11114,12 @@ export function AgentChatPane({
       ? options.pin ?? null
       : chatRuntimePinRef.current;
     const historyRouteKey = historyPin?.key ?? activeProjectBindingKeyRef.current;
-    // Dedupe concurrent history reads (e.g. 900ms/3000ms recovery or 650ms
-    // reconcile timers firing while an openBundle / getEventHistory RPC is
-    // still in flight for the same session and machine).
+    // Dedupe concurrent non-forced history reads (and deferred mount reconcile
+    // timers via `skipIfInFlight`) while an `openBundle` / `getEventHistory`
+    // RPC is already in flight for the same session and machine. Explicit
+    // `force: true` recovery/reconnect reads always run a fresh request.
     const existingInFlight = inFlightHistoryBySessionRef.current.get(sessionId);
-    if (existingInFlight && existingInFlight.routeKey === historyRouteKey) {
+    if ((!options?.force || options?.skipIfInFlight) && existingInFlight && existingInFlight.routeKey === historyRouteKey) {
       return existingInFlight.promise;
     }
     if (options?.force) {
@@ -11152,6 +11162,7 @@ export function AgentChatPane({
     });
     const unregisterPendingEvents = registerPendingChatHistoryRead(historyRouteKey, sessionId, pendingEventsPromise);
 
+    let settled = false;
     let task: Promise<boolean> | null = null;
     task = (async (): Promise<boolean> => {
     try {
@@ -11356,8 +11367,8 @@ export function AgentChatPane({
       setOlderHistoryErrorBySession((prev) => (
         prev[sessionId] ? { ...prev, [sessionId]: null } : prev
       ));
-      publishRecentChatHistoryEvents(historyRouteKey, sessionId, merged);
-      resolvePendingEvents(merged);
+      const sharedTail = publishRecentChatHistoryEvents(historyRouteKey, sessionId, merged);
+      resolvePendingEvents(sharedTail);
       const sessionSummary = sessionsRef.current.find((entry) => entry.sessionId === sessionId)
         ?? (initialSessionSummary?.sessionId === sessionId ? initialSessionSummary : null);
       if (merged === existing) {
@@ -11407,6 +11418,7 @@ export function AgentChatPane({
       }
       return false;
     } finally {
+      settled = true;
       unregisterPendingEvents();
       resolvePendingEvents(null);
       if (inFlightHistoryBySessionRef.current.get(sessionId)?.promise === task) {
@@ -11415,7 +11427,9 @@ export function AgentChatPane({
     }
     })();
 
-    inFlightHistoryBySessionRef.current.set(sessionId, { routeKey: historyRouteKey, promise: task });
+    if (!settled) {
+      inFlightHistoryBySessionRef.current.set(sessionId, { routeKey: historyRouteKey, promise: task });
+    }
     return task;
   }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearSessionView, commitSessionViewState, initialSessionSummary, keepsSelectedResidentWindow, lockSessionId]);
 
@@ -12738,7 +12752,7 @@ export function AgentChatPane({
       }
       refreshHandle = window.setTimeout(() => {
         refreshHandle = null;
-        void loadHistory(readableSessionId, { force: true });
+        void loadHistory(readableSessionId, { force: true, skipIfInFlight: true });
       }, reconcileDelayMs);
       return () => {
         cancelled = true;
@@ -12767,7 +12781,7 @@ export function AgentChatPane({
     if (restoredFromCache && !singleForceReconcile) {
       refreshHandle = window.setTimeout(() => {
         refreshHandle = null;
-        void loadHistory(readableSessionId, { force: true });
+        void loadHistory(readableSessionId, { force: true, skipIfInFlight: true });
       }, hydrateDelayMs + reconcileDelayMs);
     }
     return () => {
@@ -13304,7 +13318,9 @@ export function AgentChatPane({
     const activePatch: Record<string, boolean> = {};
     const pendingInputPatch: Record<string, DerivedPendingInput[]> = {};
     const pendingSteerPatch: Record<string, PendingSteerEntry[]> = {};
+    const liveRouteKey = chatRuntimePinRef.current?.key ?? activeProjectBindingKeyRef.current;
     for (const sessionId of touchedSessionIds) {
+      invalidateRecentChatHistoryEvents(liveRouteKey, sessionId);
       const derivationEvents = derivationEventsBySession.get(sessionId) ?? next[sessionId] ?? [];
       const derived = deriveRuntimeState(derivationEvents);
       const sessionSummary = sessionsRef.current.find((entry) => entry.sessionId === sessionId)
@@ -15099,7 +15115,7 @@ export function AgentChatPane({
     const pending = pendingComposerDraftWriteRef.current;
     pendingComposerDraftWriteRef.current = null;
     if (!pending) return;
-    const snapshot = pending.snapshot ?? pending.buildSnapshot();
+    const snapshot = pending.snapshot ?? pending.buildSnapshot(pending.text, new Date(pending.editedAtMs).toISOString(), pending.keepsMachineDefaults);
     rememberDraftText(draftsPerSessionRef.current, pending.companionStateKey, snapshot.text, snapshot.updatedAt);
     // Two panes on one chat flush in mount order at Quit, not in edit order:
     // the one that holds the older edit does not overwrite the newer one.
@@ -15664,12 +15680,16 @@ export function AgentChatPane({
     reasoningEffort,
     submittedDraftTextEdit,
   ]);
-  const snapshotWithDraftText = useCallback((): ComposerDraftStorageSnapshot => ({
+  const snapshotWithDraftText = useCallback((
+    overrideText?: string,
+    overrideUpdatedAt?: string,
+    overrideKeepsMachineDefaults?: boolean,
+  ): ComposerDraftStorageSnapshot => ({
     ...currentComposerDraftSnapshotBase,
-    text: draftStore.get(),
+    text: overrideText ?? draftStore.get(),
     // Read at save time: ADE sets it right after its own model change.
-    ...(draftKeepsMachineDefaultsRef.current ? { keepsMachineDefaults: true as const } : {}),
-    updatedAt: new Date().toISOString(),
+    ...((overrideKeepsMachineDefaults ?? draftKeepsMachineDefaultsRef.current) ? { keepsMachineDefaults: true as const } : {}),
+    updatedAt: overrideUpdatedAt ?? new Date().toISOString(),
   }), [currentComposerDraftSnapshotBase, draftStore]);
   latestComposerDraftSnapshotRef.current = {
     storageKey: composerDraftStorageKeyValue,
@@ -15692,11 +15712,15 @@ export function AgentChatPane({
     }
     // Keep in-memory draft text current without allocating a full storage
     // snapshot or `new Date().toISOString()` on every keystroke; materialize
-    // inside the 350ms debounce timer (or synchronously on flush/unmount).
+    // inside the 350ms debounce timer (or synchronously on flush/unmount) using
+    // the exact edit-time text and timestamp so two-pane ordering stays sound.
     rememberDraftText(draftsPerSessionRef.current, companionStateKey, draft);
     pendingComposerDraftWriteRef.current = {
       storageKey: composerDraftStorageKeyValue,
       companionStateKey,
+      text: draft,
+      editedAtMs: Date.now(),
+      keepsMachineDefaults: draftKeepsMachineDefaultsRef.current,
       snapshot: null,
       buildSnapshot: snapshotWithDraftText,
     };
@@ -15708,7 +15732,7 @@ export function AgentChatPane({
       pendingComposerDraftWriteRef.current = null;
       composerDraftWriteTimerRef.current = null;
       if (pending) {
-        const snapshot = pending.snapshot ?? pending.buildSnapshot();
+        const snapshot = pending.snapshot ?? pending.buildSnapshot(pending.text, new Date(pending.editedAtMs).toISOString(), pending.keepsMachineDefaults);
         rememberDraftText(draftsPerSessionRef.current, pending.companionStateKey, snapshot.text, snapshot.updatedAt);
         writeComposerDraftSnapshot(pending.storageKey, snapshot);
       }
@@ -16392,7 +16416,7 @@ export function AgentChatPane({
       const saved = readComposerDraftSnapshot(storageKey, initialNativeControls);
       let current = saved;
       const pendingSnapshot = pending?.storageKey === storageKey
-        ? (pending.snapshot ?? pending.buildSnapshot())
+        ? (pending.snapshot ?? pending.buildSnapshot(pending.text, new Date(pending.editedAtMs).toISOString(), pending.keepsMachineDefaults))
         : null;
       if (pendingSnapshot) current = pendingSnapshot;
       if (latestDraft?.storageKey === storageKey) current = latestDraft.snapshot;
@@ -24064,34 +24088,26 @@ export function AgentChatPane({
     const knownTerminalOwners = knownTerminalOwnersRef.current;
     let baselineLoaded = false;
     let baselineRead: Promise<boolean> | null = null;
-    const load = (options?: { forBaseline?: boolean }): Promise<boolean> => {
+    const load = (options?: { forBaseline?: boolean; captureBaseline?: boolean }): Promise<boolean> => {
       if (options?.forBaseline && baselineLoaded) return Promise.resolve(true);
       if (options?.forBaseline && baselineRead) return baselineRead;
+      const shouldCaptureBaseline = Boolean(options?.captureBaseline) && !baselineLoaded && chatTerminalVisibleRef.current;
       const request = ++latest;
       const failed = beginShellsRead();
       const pin = chatRuntimePinRef.current;
+      let runSettled = false;
       let run: Promise<boolean> | null = null;
       run = (async (): Promise<boolean> => {
         try {
           const args = { chatSessionId: sessionId, limit: null };
           const listed = await listSessions(args, requireChatPin(pin), { authoritative: true });
-          if (cancelled || request !== latest) return baselineLoaded;
-          // A runtime that cannot answer this read answers with nothing; that is
-          // "no shells", not a failure (only a rejected promise is one).
-          const rows = Array.isArray(listed) ? listed : [];
-          // The shared shell rule (`attachedShellNestParentId`) is what the Work
-          // list files by: a shell is a session whose owner chat is NOT itself —
-          // a chat's own row self-references in the database — and never a chat
-          // row. Keep the two surfaces agreeing on what a shell is.
-          const shells = rows.filter((row) => (
-            !row.archivedAt
-            && !isChatToolType(row.toolType ?? null)
-            && attachedShellNestParentId(row, NO_NESTING) === sessionId
-          ));
-          shellIdsRef.current = new Set(shells.map((row) => row.id));
-          setAttachedShells((previous) => reuseStructurallyEqualArray(shells, previous));
-          setShellsLoadFailure(null);
-          if (chatTerminalVisibleRef.current && Array.isArray(listed)) {
+          if (cancelled) return false;
+          // Populate the known-terminal baseline ONLY on the initial mount/baseline
+          // read (never on a `created`-triggered reload, which would swallow the
+          // newly created terminal before `revealCreatedTerminal` can open it).
+          // Decoupled from `request !== latest` so a subsequent reload does not
+          // cancel an in-flight baseline read.
+          if (shouldCaptureBaseline && !baselineLoaded && chatTerminalVisibleRef.current && Array.isArray(listed)) {
             const listedIds = new Set<string>();
             for (const row of listed) {
               rememberKnownTerminalId(knownTerminalIds, row.id);
@@ -24109,6 +24125,22 @@ export function AgentChatPane({
             }
             baselineLoaded = true;
           }
+          if (request !== latest) return baselineLoaded;
+          // A runtime that cannot answer this read answers with nothing; that is
+          // "no shells", not a failure (only a rejected promise is one).
+          const rows = Array.isArray(listed) ? listed : [];
+          // The shared shell rule (`attachedShellNestParentId`) is what the Work
+          // list files by: a shell is a session whose owner chat is NOT itself —
+          // a chat's own row self-references in the database — and never a chat
+          // row. Keep the two surfaces agreeing on what a shell is.
+          const shells = rows.filter((row) => (
+            !row.archivedAt
+            && !isChatToolType(row.toolType ?? null)
+            && attachedShellNestParentId(row, NO_NESTING) === sessionId
+          ));
+          shellIdsRef.current = new Set(shells.map((row) => row.id));
+          setAttachedShells((previous) => reuseStructurallyEqualArray(shells, previous));
+          setShellsLoadFailure(null);
           return true;
         } catch (error) {
           // A pane that cannot read the list says so with a retry rather than
@@ -24122,10 +24154,13 @@ export function AgentChatPane({
           setShellsLoadFailure(failure);
           return false;
         } finally {
+          runSettled = true;
           if (baselineRead === run) baselineRead = null;
         }
       })();
-      if (!baselineLoaded) baselineRead = run;
+      if (shouldCaptureBaseline && !baselineLoaded && !runSettled) {
+        baselineRead = run;
+      }
       return run;
     };
     const revealCreatedTerminal = async (createdSessionId: string) => {
@@ -24140,7 +24175,7 @@ export function AgentChatPane({
         return;
       }
       // A replay can land before the baseline read does, so judge it after.
-      const baselineOk = await load({ forBaseline: true });
+      const baselineOk = await load({ forBaseline: true, captureBaseline: true });
       if (cancelled || !baselineOk || !session) return;
       if (knownTerminalIds.has(createdSessionId)) return;
       const selectedChatSessionId = selectedSessionIdRef.current;
@@ -24163,7 +24198,7 @@ export function AgentChatPane({
         });
       }
     };
-    void load();
+    void load({ captureBaseline: chatTerminalVisibleRef.current });
     const subscribe = sessionsApi?.onChanged;
     if (typeof subscribe !== "function") {
       return () => {
@@ -24202,7 +24237,7 @@ export function AgentChatPane({
     // `shellsReloadNonce` is the Retry action; `chatRuntimePinKey` re-reads and
     // re-subscribes when the chat's machine resolves or changes; `shellsRetryKey`
     // reads again once a lost link to it is back.
-  }, [selectedSessionId, chatRuntimePinKey, shellsReloadNonce, shellsRetryKey, beginShellsRead, isBoundScopePane, chatComputerAway]);
+  }, [selectedSessionId, chatRuntimePinKey, chatTerminalVisible, shellsReloadNonce, shellsRetryKey, beginShellsRead, isBoundScopePane, chatComputerAway]);
 
   // The chat's terminal watches, read on (and stopped on) the chat's machine.
   // Gated on `chatActionsOpen` since terminal watches are only rendered inside
