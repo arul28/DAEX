@@ -674,12 +674,10 @@ export function createGithubStackMerge(deps: GithubStackMergeDeps) {
     // `bypassRules` on upper layers).
     let stackPrNumbers: number[] = [prNumber];
     let coveredEntries: GitHubPrStackEntry[] = [];
-    let reconciled = false;
     try {
       const stack = await deps.githubStackStore.reconcile(repo, stackNumber);
       coveredEntries = openStackEntriesThrough(stack, prNumber);
       if (coveredEntries.length > 0) stackPrNumbers = coveredEntries.map((entry) => entry.githubPrNumber);
-      reconciled = true;
     } catch (error) {
       logger.warn("prs.stack_reconcile_before_merge_failed", { stackNumber, error: getErrorMessage(error) });
       const cachedStack = deps.githubStackStore.list?.(repo).find((entry) => entry.number === stackNumber) ?? null;
@@ -693,7 +691,6 @@ export function createGithubStackMerge(deps: GithubStackMergeDeps) {
         return { ...base, error: msg, stackPrNumbers };
       }
     }
-    void reconciled;
 
     // The head moved past what the user looked at: nothing merges, and the
     // result says what landed so the user can merge again against it.

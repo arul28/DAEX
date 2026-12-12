@@ -724,51 +724,6 @@ function bundleIdentityStamp(appPath: string): string | null {
   }
 }
 
-/**
- * A bundle's signature facts, from the cache while the bundle is unchanged.
- * `verify` also asks whether the signature is valid (`codesign --verify
- * --strict`); the team is read only from a bundle that is not known invalid.
- * A bundle with anything left to judge spends one of `budget`'s checks, and
- * none is left: its facts stay unknown (undefined), as do the ones that timed
- * out, so a later lookup tries again.
- */
-function bundleSignature(
-  appPath: string,
-  verify: boolean,
-  budget: { left: number },
-): { valid?: boolean; team?: string | null } {
-  const stamp = bundleIdentityStamp(appPath);
-  if (!stamp) return { valid: false, team: null };
-  const cached = bundleSignatureCache.get(appPath);
-  const entry: { stamp: string; valid?: boolean; team?: string | null } = cached && cached.stamp === stamp ? cached : { stamp };
-  const needsVerify = verify && entry.valid === undefined;
-  const needsTeam = entry.team === undefined && entry.valid !== false;
-  if ((needsVerify || needsTeam) && budget.left > 0) {
-    budget.left -= 1;
-    if (needsVerify) {
-      const result = spawnSync("/usr/bin/codesign", ["--verify", "--strict", appPath], {
-        timeout: SPOTLIGHT_CODESIGN_TIMEOUT_MS,
-        stdio: "ignore",
-      });
-      if (result.status !== null) entry.valid = result.status === 0;
-    }
-    if (entry.valid !== false) {
-      let timedOut = false;
-      const team = readCodeSigningTeam(appPath, {
-        timeoutMs: SPOTLIGHT_CODESIGN_TIMEOUT_MS,
-        run: (command, args, options) => {
-          const result = spawnCodeSigningCommand(command, args, options);
-          timedOut = result.status === null;
-          return result;
-        },
-      });
-      if (!timedOut) entry.team = team;
-    }
-    bundleSignatureCache.set(appPath, entry);
-  }
-  return { valid: entry.valid, team: entry.team };
-}
-
 const execFileAsync = promisify(execFile);
 const spotlightRefreshInFlight = new Set<string>();
 

@@ -205,7 +205,9 @@ describe("PR security & resilience contracts", () => {
 
   it("engages Tier 3 merge_state / unavailable when rulesets are empty and classic branch protection returns 403", async () => {
     const { createRequiredChecksResolver } = await import("./requiredChecks");
+    const calledPaths: string[] = [];
     const apiRequest = async (req: { path: string }) => {
+      calledPaths.push(req.path);
       if (req.path.includes("/rules/branches/")) return { status: 200, data: [] };
       if (req.path.includes("/protection")) {
         throw Object.assign(new Error("Forbidden"), { status: 403 });
@@ -213,11 +215,22 @@ describe("PR security & resilience contracts", () => {
       return { status: 200, data: {} };
     };
     const resolver = createRequiredChecksResolver({
-      githubService: { apiRequest } as any,
+      apiRequest: apiRequest as any,
       logger: { debug() {}, info() {}, warn() {}, error() {} } as any,
     });
     expect(await resolver.resolve(REPO, "main", true)).toEqual({ contexts: null, source: "merge_state" });
     expect(await resolver.resolve(REPO, "main", false)).toEqual({ contexts: null, source: "unavailable" });
+    expect(calledPaths.some((p) => p.includes("/rules/branches/main"))).toBe(true);
+    expect(calledPaths.some((p) => p.includes("/branches/main/protection"))).toBe(true);
+
+    const resolver404 = createRequiredChecksResolver({
+      apiRequest: (async (req: { path: string }) => {
+        if (req.path.includes("/rules/branches/")) return { status: 200, data: [] };
+        throw Object.assign(new Error("Not Found"), { status: 404 });
+      }) as any,
+      logger: { debug() {}, info() {}, warn() {}, error() {} } as any,
+    });
+    expect(await resolver404.resolve(REPO, "main", true)).toEqual({ contexts: [], source: "rulesets" });
   });
 
   it("escalates githubReadBackoff exponentially across cooldown boundaries instead of pinning at rung 1", async () => {

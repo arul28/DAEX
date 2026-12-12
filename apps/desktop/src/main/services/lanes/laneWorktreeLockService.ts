@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { markExpected } from "../../../shared/expectedError";
+import { pathKey } from "../shared/pathCompare";
 import type { AdeDb } from "../state/kvDb";
 import type { Logger } from "../logging/logger";
 import type {
@@ -63,8 +64,6 @@ export class LaneWorktreeLockedError extends Error {
 function nowIso(): string {
   return new Date().toISOString();
 }
-
-import { pathKey } from "../shared/pathCompare";
 
 function resolveCanonicalPath(targetPath: string): string {
   const absolute = path.resolve(targetPath.trim());

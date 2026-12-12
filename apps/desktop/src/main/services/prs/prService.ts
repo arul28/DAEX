@@ -10025,7 +10025,7 @@ export function createPrService({
     let mergeBaseBranch = String(row?.base_branch ?? "").trim();
     try {
       const latestPull = await fetchPr(repo, prNumber, { waitForKnownMergeability: true });
-      const liveStackNumber = githubStackStore.parseMembership(latestPull)?.stackNumber ?? null;
+      const liveStackNumber = githubStackStore.parseMembership(latestPull?.stack)?.number ?? null;
       if (liveStackNumber) {
         return await githubStackMerge.land(target, args, liveStackNumber, op.operationId);
       }
