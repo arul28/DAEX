@@ -443,7 +443,6 @@ struct WorkRootListScreen: View, Equatable {
   /// diagnostics) never invalidates the list's rows; only a change to this
   /// set does.
   @State private var mutedSessionIds: Set<String> = PushNotificationService.shared.mutedSessionIdsSnapshot
-  @State private var pagedRemoteSearchRepoKeys: Set<String> = []
   /// Deliberately NOT observed: every value the body draws from arrives in
   /// `inputs`. Imperative code (actions, reloads) reads it directly.
   let syncService: SyncService
@@ -464,8 +463,13 @@ struct WorkRootListScreen: View, Equatable {
 
   private var workRemoteSearchPageTaskKey: String? {
     guard hasActiveFilters, let projectId = inputs.activeProjectId else { return nil }
+    let fleet = syncService.machineFleet
     let reposKey = inputs.remoteMachineRepos
-      .map { "\($0.machineKey)/\($0.projectId)" }
+      .map { repo -> String in
+        let hasUnloaded = (fleet?.connection(for: repo.machineKey)?
+          .rosterProjects.first(where: { $0.projectId == repo.projectId })?.unloadedChatCount ?? 0) > 0
+        return "\(repo.machineKey)/\(repo.projectId):\(hasUnloaded ? 1 : 0)"
+      }
       .sorted()
       .joined(separator: ",")
     return "\(projectId):\(reposKey)"
@@ -491,16 +495,10 @@ struct WorkRootListScreen: View, Equatable {
     else { return }
     for repo in inputs.remoteMachineRepos {
       guard !Task.isCancelled else { return }
-      let repoKey = "\(inputs.activeProjectId ?? ""):\(repo.machineKey)/\(repo.projectId)"
-      guard !pagedRemoteSearchRepoKeys.contains(repoKey),
-            let connection = fleet.connection(for: repo.machineKey),
+      guard let connection = fleet.connection(for: repo.machineKey),
             connection.rosterProjects.first(where: { $0.projectId == repo.projectId })?.unloadedChatCount ?? 0 > 0
       else { continue }
       await connection.loadOlderRosterChats(projectId: repo.projectId, all: true)
-      if !Task.isCancelled,
-         (connection.rosterProjects.first(where: { $0.projectId == repo.projectId })?.unloadedChatCount ?? 0) == 0 {
-        pagedRemoteSearchRepoKeys.insert(repoKey)
-      }
     }
   }
 

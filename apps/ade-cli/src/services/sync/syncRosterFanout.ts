@@ -309,18 +309,20 @@ function digestRosterProject(project: SyncRosterProject): RosterProjectDigest {
 
 function computeRosterProjectDigest(project: SyncRosterProject): RosterProjectDigest {
   const chats = new Map<string, string>();
-  const activityParts: string[] = [
+  const chatActivityParts: string[] = [];
+  for (const chat of project.chats) {
+    chats.set(chat.id, sha1(JSON.stringify(chat)));
+    chatActivityParts.push(`${chat.id}:${chat.status}:${chat.awaitingInput ? 1 : 0}:${chat.archived ? 1 : 0}`);
+  }
+  chatActivityParts.sort();
+  const head = sha1(JSON.stringify(rosterProjectHead(project)));
+  const order = sha1(project.chats.map((chat) => chat.id).join("\n"));
+  const activity = sha1([
     String(project.booted ? 1 : 0),
     String(project.runningCount ?? 0),
     String(project.attentionCount ?? 0),
-  ];
-  for (const chat of project.chats) {
-    chats.set(chat.id, sha1(JSON.stringify(chat)));
-    activityParts.push(`${chat.id}:${chat.status}:${chat.awaitingInput ? 1 : 0}:${chat.archived ? 1 : 0}`);
-  }
-  const head = sha1(JSON.stringify(rosterProjectHead(project)));
-  const order = sha1(project.chats.map((chat) => chat.id).join("\n"));
-  const activity = sha1(activityParts.join("|"));
+    ...chatActivityParts,
+  ].join("|"));
   return { digest: sha1(`${head}|${order}|${[...chats.values()].join("|")}`), head, chats, order, activity };
 }
 

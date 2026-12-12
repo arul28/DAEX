@@ -106,6 +106,7 @@ struct FilesRootScreen: View {
   var filesNoWorkspaceState: some View {
     let needsPairing = syncService.activeHostProfile == nil
     let isConnecting = syncService.connectionState == .connecting
+      && syncService.relayAuthorizationRequirement == nil
     if isConnecting && !needsPairing {
       ADELoadingStateView(title: "Connecting…")
         .frame(maxWidth: 520)

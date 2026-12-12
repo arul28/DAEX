@@ -112,7 +112,7 @@ final class MachineFleet: ObservableObject {
   /// handshakes competing with the focused machine over weak 5G/LTE.
   private static let maxConcurrentCellularDials = 2
   private var activeCellularDialTokens: Set<UUID> = []
-  private var cellularDialWaiters: [(token: UUID, continuation: CheckedContinuation<Void, Never>)] = []
+  private var cellularDialWaiters: [(token: UUID, machineKey: String, continuation: CheckedContinuation<Void, Never>)] = []
 
   /// Acquires one of the `maxConcurrentCellularDials` slots on cellular/expensive
   /// paths so initial connects and backoff retries share the same cap.
@@ -129,7 +129,7 @@ final class MachineFleet: ObservableObject {
     }
     await withTaskCancellationHandler {
       await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-        cellularDialWaiters.append((token, continuation))
+        cellularDialWaiters.append((token, machineKey, continuation))
       }
     } onCancel: {
       Task { @MainActor [weak self] in
@@ -156,6 +156,14 @@ final class MachineFleet: ObservableObject {
     waiter.continuation.resume()
   }
 
+  private func wakeCellularDialWaiter(for machineKey: String) {
+    while let index = cellularDialWaiters.firstIndex(where: { $0.machineKey == machineKey }) {
+      let waiter = cellularDialWaiters.remove(at: index)
+      // Explicit Connect bypasses the cellular cap without stealing a background slot.
+      waiter.continuation.resume()
+    }
+  }
+
   private func drainNextCellularDialWaiter() {
     while activeCellularDialTokens.count < Self.maxConcurrentCellularDials,
           !cellularDialWaiters.isEmpty {
@@ -165,13 +173,19 @@ final class MachineFleet: ObservableObject {
     }
   }
 
-  private func resetCellularDialSlots() {
-    activeCellularDialTokens.removeAll()
+  /// Wakes queued waiters when leaving cellular (e.g. Wi-Fi) while keeping
+  /// in-flight `activeCellularDialTokens` accounted for until they settle.
+  private func releaseQueuedCellularDialWaiters() {
     let waiters = cellularDialWaiters
     cellularDialWaiters.removeAll()
     for waiter in waiters {
       waiter.continuation.resume()
     }
+  }
+
+  private func resetCellularDialSlots() {
+    activeCellularDialTokens.removeAll()
+    releaseQueuedCellularDialWaiters()
   }
 
   /// The machines whose work the project's lists show: live ones, ones inside
@@ -485,7 +499,7 @@ final class MachineFleet: ObservableObject {
   /// reachable now.
   func networkChanged() {
     if syncService?.isCellularOrExpensivePath != true {
-      resetCellularDialSlots()
+      releaseQueuedCellularDialWaiters()
     }
     resumeGivenUpConnections()
     reconcile()
@@ -734,6 +748,7 @@ final class MachineFleet: ObservableObject {
     keepLiveChoices += 1
     if userDisconnectedKeys.remove(machineKey) != nil { persistUserDisconnected() }
     requestedKey = machineKey
+    wakeCellularDialWaiter(for: machineKey)
     pinnedKeys.removeAll { $0 == machineKey }
     pinnedKeys.insert(machineKey, at: 0)
     // The primary machine may sit in the set (it stays connected when another

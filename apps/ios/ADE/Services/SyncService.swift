@@ -1382,6 +1382,10 @@ struct SyncProjectOpenFailure: Equatable, Identifiable {
   /// The project that failed to open, so the notice can offer Retry.
   let project: MobileProjectSummary
   let message: String
+  /// Non-nil when opening a copy on another machine failed, so Retry re-targets
+  /// that machine via `openProject(_:onMachine:)` instead of the current host.
+  var machineKey: String? = nil
+  var accountProjectId: String? = nil
 
   var projectName: String { project.displayName }
 }
@@ -6494,14 +6498,19 @@ final class SyncService: ObservableObject {
     let activeProjectId: String?
     let activeProjectRootPath: String?
     let remoteProjectCatalog: [MobileProjectSummary]
+    let addedOptimisticCatalogProjectId: String?
     let projectHubPresented: Bool
   }
 
   /// Apply the selected project locally right away so tabs open without
   /// waiting on a desktop switch or reconnect round-trip.
-  private func commitProjectOpen(_ project: MobileProjectSummary, dismissHome: Bool = true) {
+  /// Returns `true` when `project` was optimistically appended to `remoteProjectCatalog`.
+  @discardableResult
+  private func commitProjectOpen(_ project: MobileProjectSummary, dismissHome: Bool = true) -> Bool {
+    var addedOptimistic = false
     if !remoteProjectCatalog.contains(where: { isMatchingProject($0, project) }) {
       remoteProjectCatalog.append(project)
+      addedOptimistic = true
     }
     setActiveProjectId(project.id, rootPath: project.rootPath)
     refreshProjectCatalog()
@@ -6511,10 +6520,15 @@ final class SyncService: ObservableObject {
     localStateRevision += 1
     refreshActiveSessionsAndSnapshot()
     scheduleWorkspaceSnapshotWrite()
+    return addedOptimistic
   }
 
   private func restoreProjectOpenRollback(_ rollback: SyncProjectSwitchRollback) {
-    remoteProjectCatalog = rollback.remoteProjectCatalog
+    // Preserve newer host catalog updates received while the switch was in
+    // flight; undo only the optimistic catalog entry we inserted, if any.
+    if let optimisticId = rollback.addedOptimisticCatalogProjectId {
+      remoteProjectCatalog.removeAll { $0.id == optimisticId }
+    }
     setActiveProjectId(rollback.activeProjectId, rootPath: rollback.activeProjectRootPath)
     refreshProjectCatalog()
     projectHubPresented = rollback.projectHubPresented
@@ -6610,16 +6624,20 @@ final class SyncService: ObservableObject {
        canSendLiveRequests(),
        let rootPath = project.rootPath?.trimmingCharacters(in: .whitespacesAndNewlines),
        !rootPath.isEmpty {
-      let rollback = SyncProjectSwitchRollback(
-        activeProjectId: activeProjectId,
-        activeProjectRootPath: activeProjectRootPath,
-        remoteProjectCatalog: remoteProjectCatalog,
-        projectHubPresented: true
-      )
+      let previousActiveId = activeProjectId
+      let previousRootPath = activeProjectRootPath
+      let previousCatalog = remoteProjectCatalog
       // Open the project tabs immediately on cached/roster/account data instead
       // of trapping the user on the Hub behind a blocking network round-trip.
       // The desktop project switch and socket handoff complete in the background.
-      commitProjectOpen(project, dismissHome: true)
+      let addedOptimistic = commitProjectOpen(project, dismissHome: true)
+      let rollback = SyncProjectSwitchRollback(
+        activeProjectId: previousActiveId,
+        activeProjectRootPath: previousRootPath,
+        remoteProjectCatalog: previousCatalog,
+        addedOptimisticCatalogProjectId: addedOptimistic ? project.id : nil,
+        projectHubPresented: true
+      )
 
       if alreadyHostedOnFocused {
         // The focused host is already serving this exact project: skip
@@ -33560,7 +33578,9 @@ extension SyncService {
           self.projectHubPresented = true
           self.projectOpenFailure = SyncProjectOpenFailure(
             project: project,
-            message: self.lastError ?? "Could not reach the computer hosting this project."
+            message: self.lastError ?? "Could not reach the computer hosting this project.",
+            machineKey: machineKey,
+            accountProjectId: resolvedAccountId
           )
         }
         return
@@ -33571,13 +33591,17 @@ extension SyncService {
           || (root != nil && normalizedProjectRoot(candidate.rootPath) == root)
       }
       let target = match ?? project
+      let previousActiveId = self.activeProjectId
+      let previousRoot = self.activeProjectRootPath
+      let previousCatalog = self.remoteProjectCatalog
+      let addedOptimistic = self.commitProjectOpen(target, dismissHome: false)
       let rollback = SyncProjectSwitchRollback(
-        activeProjectId: self.activeProjectId,
-        activeProjectRootPath: self.activeProjectRootPath,
-        remoteProjectCatalog: self.remoteProjectCatalog,
+        activeProjectId: previousActiveId,
+        activeProjectRootPath: previousRoot,
+        remoteProjectCatalog: previousCatalog,
+        addedOptimisticCatalogProjectId: addedOptimistic ? target.id : nil,
         projectHubPresented: true
       )
-      self.commitProjectOpen(target, dismissHome: false)
 
       let alreadyHosted = self.catalogHostedProject?.machineKey == machineKey
         && self.catalogHostedProject?.projectId == target.id

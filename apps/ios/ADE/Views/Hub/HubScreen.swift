@@ -255,7 +255,13 @@ struct HubScreen: View {
         text: "Couldn’t open \(failure.projectName)",
         kind: .failure,
         action: ADEToastAction(title: "Retry") { [syncService] in
-          syncService.selectProject(project)
+          if let machineKey = failure.machineKey {
+            Task { @MainActor in
+              await syncService.openProject(project, onMachine: machineKey, accountProjectId: failure.accountProjectId)
+            }
+          } else {
+            syncService.selectProject(project, accountProjectId: failure.accountProjectId)
+          }
         },
         detail: failure.message
       )
