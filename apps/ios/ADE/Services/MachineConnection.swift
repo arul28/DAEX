@@ -326,17 +326,26 @@ final class MachineConnection {
           result.task.cancel(with: .goingAway, reason: nil)
           return
         }
-        guard attach(result) else {
-          // Old host: closes at once and does not retry until the app restarts
-          // the fleet (a machine update changes its hello).
-          runTask = nil
-          return
+        if let goingAway = parseSyncHostLiveGoingAway(result.helloPayload["hostHealth"]),
+           goingAway.reason == .sleep || goingAway.reason == .cloudRest {
+          // Host already announced sleep/cloud rest on handshake: drop the socket
+          // immediately and fall through to backoff retry instead of holding a dying link.
+          hostLiveGoingAway = goingAway
+          result.task.cancel(with: .goingAway, reason: nil)
+          setPhase(.offline(message: nil))
+        } else {
+          guard attach(result) else {
+            // Old host: closes at once and does not retry until the app restarts
+            // the fleet (a machine update changes its hello).
+            runTask = nil
+            return
+          }
+          consecutiveFailures = 0
+          await receiveLoop(for: result.task, generation: dialGeneration)
+          guard generation == dialGeneration, !Task.isCancelled else { return }
+          closeSocket(reason: "Connection closed.")
+          setPhase(.offline(message: nil))
         }
-        consecutiveFailures = 0
-        await receiveLoop(for: result.task, generation: dialGeneration)
-        guard generation == dialGeneration, !Task.isCancelled else { return }
-        closeSocket(reason: "Connection closed.")
-        setPhase(.offline(message: nil))
       } catch is CancellationError {
         guard generation == dialGeneration, !Task.isCancelled else { return }
       } catch let requirement as SyncRelayAuthorizationRequirement {
@@ -416,14 +425,6 @@ final class MachineConnection {
     hostUpdateFacts = HostUpdateFacts.fromHello(payload["brain"] as? [String: Any], now: Date())
     hostLiveUpdating = parseSyncHostLiveUpdating(payload["hostHealth"])
     hostLiveGoingAway = parseSyncHostLiveGoingAway(payload["hostHealth"])
-    if let goingAway = hostLiveGoingAway,
-       goingAway.reason == .sleep || goingAway.reason == .cloudRest {
-      // Host already announced sleep/cloud rest on handshake: drop the socket
-      // immediately so the run loop backs off cleanly instead of holding a dying link.
-      result.task.cancel(with: .goingAway, reason: nil)
-      onChange?()
-      return
-    }
     chunkAssembler = SyncEnvelopeChunkAssembler()
     socket = result.task
     liveRouteKind = syncConnectionRouteKind(result.address)
