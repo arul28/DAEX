@@ -553,7 +553,10 @@ struct WorkSessionDestinationView: View {
   @State var cardExpansion = WorkCardExpansionState()
   @State var artifactContent: [String: WorkLoadedArtifactContent] = [:]
   @State var artifactContentRenderSignature = 0
-  @State var artifactContentLoadsInFlight = Set<String>()
+  /// Active artifact load tasks keyed by artifact id, so a tile that reappears
+  /// while a previous cancelled load is still unwinding awaits its teardown
+  /// and retries cleanly instead of staying stuck on a spinner.
+  @State var artifactContentLoadTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
   /// Ended and replaced when the chat goes away, which stops its downloads.
   @State var artifactLoadScope = WorkArtifactLoadScope()
   /// Cited proof outside this chat's list, found on its host (citations only).
@@ -1331,7 +1334,20 @@ struct WorkSessionDestinationView: View {
       onAskAgent: { message in
         Task { _ = await sendMessage(message) }
       },
-      onSwitchSource: { [weak pane = duoPane] _, _ in
+      onSwitchSource: { [weak pane = duoPane] kind, option in
+        // Keep the open pane tab aligned with the selected iOS source in both
+        // directions (Mac simulator <-> Cloud iPhone) without opening a closed
+        // pane during full-screen streaming.
+        if let pane, pane.isOpen, kind == .ios {
+          if !option.isCloudIphone && pane.tab == .cloudIphone {
+            pane.open(.simulator, targetLaneId: nil)
+            return
+          }
+          if option.isCloudIphone && pane.tab == .simulator {
+            pane.open(.cloudIphone, targetLaneId: nil)
+            return
+          }
+        }
         // Clear any pinned remote/local override after an explicit Source
         // switch so folds and pane re-resolves honor the user's new pick.
         pane?.clearTargetLaneOverride()
@@ -4000,7 +4016,8 @@ struct WorkSessionDestinationView: View {
     artifactContent.values.forEach { workRemoveLoadedArtifactTempFile($0) }
     artifactContent.removeAll()
     refreshArtifactContentRenderSignature()
-    artifactContentLoadsInFlight.removeAll()
+    artifactContentLoadTasks.values.forEach { $0.task.cancel() }
+    artifactContentLoadTasks.removeAll()
   }
 
   /// Reads one of this chat's artifacts from the machine and project that hold
@@ -4104,9 +4121,13 @@ struct WorkSessionDestinationView: View {
       }
       artifactContent = artifactContent.filter { validArtifactIds.contains($0.key) }
       refreshArtifactContentRenderSignature()
-      artifactContentLoadsInFlight = Set(artifactContentLoadsInFlight.filter { validArtifactIds.contains($0) })
+      for (id, entry) in artifactContentLoadTasks where !validArtifactIds.contains(id) {
+        entry.task.cancel()
+        artifactContentLoadTasks.removeValue(forKey: id)
+      }
 
       for artifact in refreshed where previousURIs[artifact.id] != nil && previousURIs[artifact.id] != artifact.uri {
+        artifactContentLoadTasks.removeValue(forKey: artifact.id)?.task.cancel()
         workRemoveLoadedArtifactTempFile(artifactContent[artifact.id])
         removeArtifactContent(for: artifact.id)
       }

@@ -1325,21 +1325,55 @@ extension WorkSessionDestinationView {
   /// cards show a play placeholder) and downloads on `.play`.
   @MainActor
   func loadArtifactContent(_ artifact: ComputerUseArtifactSummary, _ intent: WorkArtifactLoadIntent) async {
-    switch artifactContent[artifact.id] {
-    case .none: break
-    case .videoOnDemand where intent == .play: break
-    case .error where intent == .retry: break
-    default: return
+    func needsLoad() -> Bool {
+      switch artifactContent[artifact.id] {
+      case .none: return true
+      case .videoOnDemand where intent == .play: return true
+      case .error where intent == .retry: return true
+      default: return false
+      }
     }
-    guard !artifactContentLoadsInFlight.contains(artifact.id) else { return }
+    func isCurrentArtifact() -> Bool {
+      let current = artifacts.first { $0.id == artifact.id } ?? citedProofArtifacts[artifact.id]
+      return current?.uri == artifact.uri
+    }
+    guard needsLoad(), isCurrentArtifact() else { return }
     let scope = artifactLoadScope
-    artifactContentLoadsInFlight.insert(artifact.id)
-    defer {
-      // A load that outlived its chat leaves the next chat's bookkeeping alone.
-      if scope.isActive { artifactContentLoadsInFlight.remove(artifact.id) }
+    // If a prior load is already running (or unwinding from cancellation),
+    // wait for it to finish and re-check so a reappearing LazyVStack tile
+    // never drops its load and strands on a spinner.
+    while let existing = artifactContentLoadTasks[artifact.id] {
+      await existing.task.value
+      guard scope.isActive, !Task.isCancelled, needsLoad(), isCurrentArtifact() else { return }
     }
+    let token = UUID()
+    let loadTask = Task { @MainActor in
+      defer {
+        // Clean up inside the load task before it completes so any waiter
+        // resuming from `await existing.task.value` sees cleared bookkeeping.
+        if scope.isActive, artifactContentLoadTasks[artifact.id]?.token == token {
+          artifactContentLoadTasks.removeValue(forKey: artifact.id)
+        }
+      }
+      await runArtifactContentLoad(artifact, intent, scope: scope, token: token)
+    }
+    artifactContentLoadTasks[artifact.id] = (token, loadTask)
+    await withTaskCancellationHandler {
+      await loadTask.value
+    } onCancel: {
+      loadTask.cancel()
+    }
+  }
+
+  @MainActor
+  private func runArtifactContentLoad(
+    _ artifact: ComputerUseArtifactSummary,
+    _ intent: WorkArtifactLoadIntent,
+    scope: WorkArtifactLoadScope,
+    token: UUID
+  ) async {
     func publish(_ content: WorkLoadedArtifactContent) {
-      guard scope.isActive else {
+      guard scope.isActive, artifactContentLoadTasks[artifact.id]?.token == token else {
         workRemoveLoadedArtifactTempFile(content)
         return
       }
