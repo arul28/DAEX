@@ -77,13 +77,14 @@ enum DuoToolTab: String, CaseIterable, Identifiable, Hashable {
   }
 
   /// Shown on the live stage (`LiveStage`) rather than drawn by the pane.
-  /// The lane's screen and App Control are only while the host streams them;
-  /// otherwise the pane shows their sheet, with its header.
-  func isLiveStage(seed: DuoToolSeed) -> Bool {
+  /// The lane's screen and App Control are live when the host streams them or
+  /// when explicitly targeting a remote host stream; otherwise the pane shows
+  /// their sheet, with its header.
+  func isLiveStage(seed: DuoToolSeed, isRemoteTarget: Bool = false) -> Bool {
     switch self {
     case .simulator, .cloudIphone, .android: return true
-    case .macDesktop: return seed.macDesktopStream
-    case .appControl: return seed.appControlStream
+    case .macDesktop: return isRemoteTarget || seed.macDesktopStream
+    case .appControl: return isRemoteTarget || seed.appControlStream
     default: return false
     }
   }
@@ -128,8 +129,17 @@ struct DuoToolSeed: Equatable {
 final class DuoWorkPaneModel: ObservableObject {
   @Published private(set) var isOpen = false
   @Published private(set) var tab: DuoToolTab?
-  /// The lane tools the chat's chips can show, published by the chat's own poll.
-  @Published private(set) var toolTabs: [DuoToolTab] = []
+  /// Optional explicit target lane (e.g. a remote Mac Studio simulator opened
+  /// from the Now Live pill or docked from Full Screen). Nil uses unified target
+  /// resolution (`workDrawerResolveTarget`).
+  @Published private(set) var targetLaneId: String?
+  /// True only when `targetLaneId` explicitly targets a remote machine lane
+  /// (distinct from an explicit local lane override).
+  @Published private(set) var targetIsRemote = false
+  #if DEBUG
+  /// Preview-only count signaling when fixture tool chips finished seeding.
+  @Published private(set) var previewToolChipCount: Int = 0
+  #endif
   @Published private(set) var seed = DuoToolSeed()
   /// Where the pane grows from: the corner nearest the pill or button that
   /// opened it, so it reads as coming out of what was tapped.
@@ -143,11 +153,52 @@ final class DuoWorkPaneModel: ObservableObject {
   /// frame where list, chat and pane all claim their full widths.
   var willChangeOpen: ((Bool) -> Void)?
 
-  /// Opens a tab. The pane appears if it was closed, and switches if it was not.
-  func open(_ tab: DuoToolTab, seed: DuoToolSeed? = nil, origin: UnitPoint = .topTrailing) {
+  /// True when the pane is open on Desktop's full-pane Bento Card Grid home.
+  var showsGrid: Bool { isOpen && tab == nil }
+
+  /// Opens the pane directly onto Desktop's full-pane Bento Card Grid (always
+  /// reachable from Tools, even when one or more tools/streams are running).
+  func openGrid(origin: UnitPoint = .topTrailing) {
+    if showsLiveStage || LiveStage.shared.session?.fromPane == true {
+      LiveStage.shared.end()
+    }
+    if !isOpen, self.origin != origin { self.origin = origin }
+    if tab != nil { tab = nil }
+    if targetLaneId != nil { targetLaneId = nil }
+    if targetIsRemote { targetIsRemote = false }
+    if !isOpen {
+      willChangeOpen?(true)
+      isOpen = true
+    }
+  }
+
+  /// Returns from the currently open tool to the Bento Card Grid without closing
+  /// the pane or disturbing the chat's scroll position.
+  func backToGrid() {
+    openGrid(origin: origin)
+  }
+
+  /// Clears any pinned target lane override after the user explicitly switches
+  /// device sources so Source switches and folds honor the newly picked host.
+  func clearTargetLaneOverride() {
+    if targetLaneId != nil { targetLaneId = nil }
+    if targetIsRemote { targetIsRemote = false }
+  }
+
+  /// Opens a tool or page directly. The pane appears if it was closed, and
+  /// switches cleanly if it was open or on the grid.
+  func open(
+    _ tab: DuoToolTab,
+    seed: DuoToolSeed? = nil,
+    targetLaneId: String? = nil,
+    targetIsRemote: Bool = false,
+    origin: UnitPoint = .topTrailing
+  ) {
     let next = seed ?? (tab.isTool ? chipSeed : DuoToolSeed())
     if self.seed != next { self.seed = next }
     if !isOpen, self.origin != origin { self.origin = origin }
+    if self.targetLaneId != targetLaneId { self.targetLaneId = targetLaneId }
+    if self.targetIsRemote != targetIsRemote { self.targetIsRemote = targetIsRemote }
     if self.tab != tab { self.tab = tab }
     if !isOpen {
       willChangeOpen?(true)
@@ -155,13 +206,35 @@ final class DuoWorkPaneModel: ObservableObject {
     }
   }
 
-  /// Opens the tool a lane tool chip stands for, seeded from the chip's poll.
+  /// Opens the tool a lane tool chip stands for, seeded from the chip's poll
+  /// (including remote devices like Mac Studio on a Windows chat).
+  /// Passes an explicit `targetLaneId` for both local and remote chips so a
+  /// persisted remote/Cloud preference never hijacks an explicit pill tap.
   func open(
     chip: WorkToolChip,
     tools: WorkLaneToolsModel,
+    localLaneId: String,
     macDesktopStream: Bool,
     origin: UnitPoint = .topTrailing
   ) {
+    if let remote = chip.remote {
+      let read = tools.remoteReads[remote.laneId]
+      open(
+        chip.duoToolTab,
+        seed: DuoToolSeed(
+          appleStatus: read?.apple,
+          macDesktop: read?.macDesktop,
+          appControl: nil,
+          appControlStream: false,
+          macDesktopStream: macDesktopStream,
+          androidStatus: read?.android
+        ),
+        targetLaneId: remote.laneId,
+        targetIsRemote: true,
+        origin: origin
+      )
+      return
+    }
     open(chip.duoToolTab, seed: DuoToolSeed(
       appleStatus: tools.appleStatus,
       macDesktop: tools.macDesktopState,
@@ -169,15 +242,19 @@ final class DuoWorkPaneModel: ObservableObject {
       appControlStream: tools.appControlStream,
       macDesktopStream: macDesktopStream,
       androidStatus: tools.androidStatus
-    ), origin: origin)
+    ), targetLaneId: localLaneId.isEmpty ? nil : localLaneId, targetIsRemote: false, origin: origin)
   }
 
-  /// True while the pane shows one of the lane tools (not a page).
-  var showsTool: Bool { isOpen && (tab?.isTool ?? false) }
+  /// True while the pane shows the Tools grid or one of the lane tools.
+  var showsTool: Bool { isOpen && (showsGrid || (tab?.isTool ?? false)) }
 
   /// True while the pane holds a live stream on the stage, which draws its
   /// own controls over the pane's whole height.
-  var showsLiveStage: Bool { isOpen && tab?.isLiveStage(seed: seed) == true }
+  var showsLiveStage: Bool {
+    guard isOpen, let tab else { return false }
+    if tab.isLiveStage(seed: seed, isRemoteTarget: targetIsRemote) { return true }
+    return LiveStage.shared.session?.fromPane == true
+  }
 
   /// A button or pill for one surface: opens it, or puts it away when it is
   /// already up.
@@ -190,22 +267,28 @@ final class DuoWorkPaneModel: ObservableObject {
   }
 
   func close() {
+    if showsLiveStage || LiveStage.shared.session?.fromPane == true {
+      LiveStage.shared.end()
+    }
     if isOpen {
       willChangeOpen?(false)
       isOpen = false
     }
     if tab != nil { tab = nil }
+    if targetLaneId != nil { targetLaneId = nil }
+    if targetIsRemote { targetIsRemote = false }
     if seed != DuoToolSeed() { seed = DuoToolSeed() }
   }
 
-  /// The chat reports what its chips currently offer, and the state they were
-  /// drawn from. Chip badges do not live here — only the tab identities, so a
-  /// 10 s poll that changes nothing about availability cannot re-render the
-  /// pane.
-  func setToolTabs(_ tabs: [DuoToolTab], seed: DuoToolSeed) {
+  /// Captures the latest polled seed from the chat's tool chips without
+  /// publishing an unused tab array on every 10s poll.
+  func setToolSeed(_ seed: DuoToolSeed, chipCount: Int) {
     chipSeed = seed
-    guard toolTabs != tabs else { return }
-    toolTabs = tabs
+    #if DEBUG
+    if previewToolChipCount != chipCount {
+      previewToolChipCount = chipCount
+    }
+    #endif
   }
 }
 
@@ -416,12 +499,10 @@ struct DuoPaneActionMenu<Items: View>: View {
 /// Content is supplied by the destination, which is where the chat's PR,
 /// proof artifacts and chat info live, so a page reuses those views with
 /// their own data instead of re-fetching anything at the pane level.
-struct DuoToolsPane<Content: View>: View {
+struct DuoToolsPane<GridContent: View, Content: View>: View {
   @ObservedObject var model: DuoWorkPaneModel
-  /// Optional live-pill store so the unified tab strip shows active dots.
-  var livePillStore: WorkNowLivePillStore? = nil
-  var proofCount: Int = 0
-  @ViewBuilder var content: (DuoToolTab, DuoToolSeed) -> Content
+  @ViewBuilder var gridContent: () -> GridContent
+  @ViewBuilder var content: (DuoToolTab, DuoToolSeed, String?) -> Content
   @State private var status: String?
   /// The surface draws its own controls over its whole height (the live
   /// stage), so the pane has no header row.
@@ -429,7 +510,7 @@ struct DuoToolsPane<Content: View>: View {
   @Environment(\.duoWorkFamily) private var family
   @Environment(\.duoLayout) private var duo
 
-  /// Beside the chat: Close lives on the chat's toolbar.
+  /// Beside the chat: Close & Back-to-Grid live on the Duo edge rail when present.
   private var besideChat: Bool { family != .tall }
 
   /// On the edge bar the pane's header row is drawn by the chat's bar, on
@@ -442,39 +523,54 @@ struct DuoToolsPane<Content: View>: View {
 
   var body: some View {
     let tab = model.tab
-    VStack(spacing: 0) {
-      Color.clear
-        .frame(height: headerInBar || hidesHeader ? 0 : headerHeight
-          + (status != nil && !besideChat ? statusHeight - 8 : 0))
-      if let tab, let unified = WorkUnifiedToolTab(duoToolTab: tab) {
-        DuoPaneUnifiedTabStrip(
-          selected: unified,
-          livePillStore: livePillStore,
-          proofCount: proofCount,
-          onSelect: { picked in
-            model.open(picked.duoToolTab)
-          }
-        )
+    let showingGrid = model.showsGrid || tab == nil
+    let suppressHeader = !showingGrid && hidesHeader
+
+    ZStack {
+      if showingGrid {
+        WorkToolsPickerBackdropView()
+      } else {
+        ADEColor.pageBackground.ignoresSafeArea()
       }
-      Group {
-        if let tab {
-          content(tab, model.seed)
-            // A fresh viewer per tool: two tools never share a stream.
-            .id(tab)
-            // The surface's controls are drawn in this pane's header row.
-            .environment(\.duoPaneControlsInBar, false)
-        } else {
-          Color.clear
+
+      VStack(spacing: 0) {
+        Color.clear
+          .frame(height: headerInBar || suppressHeader ? 0 : headerHeight
+            + (!showingGrid && status != nil && !besideChat ? statusHeight - 8 : 0))
+        Group {
+          if showingGrid {
+            gridContent()
+              .transition(.opacity)
+          } else if let tab {
+            content(tab, model.seed, model.targetLaneId)
+              // A fresh viewer per tool + target lane: two tools never share a stream.
+              .id("\(tab.rawValue)|\(model.targetLaneId ?? "")")
+              // The surface's controls are drawn in this pane's header row.
+              .environment(\.duoPaneControlsInBar, false)
+              .transition(.opacity)
+          }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
+      // On stacked/laptop layouts without a top rail (`!besideChat && !duo.hasEdgeBar`),
+      // keep a subtle floating Back-to-Tools button reachable when a live stream
+      // hides the pane header. When `besideChat` is true, `DuoChatRail.closeSlot`
+      // already provides the single authoritative Back-to-Tools button in the bar.
+      .overlay(alignment: .topLeading) {
+        if suppressHeader, !besideChat, !duo.hasEdgeBar {
+          backToGridButton
+            .padding(.top, 10)
+            .padding(.leading, 12)
         }
       }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+    .animation(.snappy(duration: 0.2), value: showingGrid)
     // The pane's header floats over its content like the chat's: a soft
     // edge, never the hard band iOS picks under a bar with wide items.
     .scrollEdgeEffectStyle(.soft, for: .top)
     .overlayPreferenceValue(DuoPaneHeaderActionsKey.self, alignment: .top) { actions in
-      if !headerInBar, !hidesHeader {
-        header(tab: tab, actions: actions)
+      if !headerInBar, !suppressHeader {
+        header(tab: showingGrid ? nil : tab, showingGrid: showingGrid, actions: showingGrid ? nil : actions)
       }
     }
     .onPreferenceChange(DuoPaneHeaderStatusKey.self) { next in
@@ -483,51 +579,72 @@ struct DuoToolsPane<Content: View>: View {
     .onPreferenceChange(DuoPaneHidesHeaderKey.self) { next in
       if hidesHeader != next { hidesHeader = next }
     }
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .onChange(of: showingGrid) { _, isGrid in
+      if isGrid {
+        if hidesHeader { hidesHeader = false }
+        if status != nil { status = nil }
+      }
+    }
     .accessibilityIdentifier("Duo.Work.ToolsPane")
   }
 
   @ViewBuilder
-  private func header(tab: DuoToolTab?, actions: DuoPaneHeaderActions?) -> some View {
+  private func header(tab: DuoToolTab?, showingGrid: Bool, actions: DuoPaneHeaderActions?) -> some View {
     if besideChat {
-      sideHeader(tab: tab, actions: actions)
+      sideHeader(tab: tab, showingGrid: showingGrid, actions: actions)
     } else {
-      rowHeader(tab: tab, actions: actions)
+      rowHeader(tab: tab, showingGrid: showingGrid, actions: actions)
     }
   }
 
-  /// Beside the chat: one row, the name and its status side by side, then
-  /// the surface's own controls at the trailing end.
-  private func sideHeader(tab: DuoToolTab?, actions: DuoPaneHeaderActions?) -> some View {
-    DuoPaneHeaderRow(title: tab?.title, status: status, actions: actions)
+  /// Beside the chat (iPad / Duo portrait without edge bar): unified tool-pane
+  /// header with brand icon, title, status, and tool actions. Back-to-Tools &
+  /// Close live exclusively in `DuoChatRail.closeSlot` so navigation is never
+  /// duplicated.
+  private func sideHeader(tab: DuoToolTab?, showingGrid: Bool, actions: DuoPaneHeaderActions?) -> some View {
+    VStack(spacing: 0) {
+      HStack(spacing: 10) {
+        if !showingGrid, let tab {
+          WorkToolBrandMarkView(tab: WorkUnifiedToolTab(duoToolTab: tab), size: 19, colored: true)
+        }
+        DuoPaneHeaderRow(
+          title: showingGrid ? "Tools" : tab?.title,
+          status: showingGrid ? nil : status,
+          actions: actions
+        )
+      }
       .frame(height: headerHeight)
       .padding(.horizontal, 16)
+      if !showingGrid {
+        Divider()
+          .opacity(0.35)
+      }
+    }
   }
 
   @ViewBuilder
-  private func rowHeader(tab: DuoToolTab?, actions: DuoPaneHeaderActions?) -> some View {
+  private func rowHeader(tab: DuoToolTab?, showingGrid: Bool, actions: DuoPaneHeaderActions?) -> some View {
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 8) {
-        if let tab {
-          Text(tab.title)
-            .font(.headline)
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-            .accessibilityAddTraits(.isHeader)
-          Spacer(minLength: 8)
-          if let actions {
-            HStack(spacing: 6) { actions.content }
-              .fixedSize()
-          }
+        if !showingGrid {
+          backToGridButton
+        }
+        Text(showingGrid ? "Tools" : (tab?.title ?? "Tools"))
+          .font(.headline)
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(1)
+          .accessibilityAddTraits(.isHeader)
+        Spacer(minLength: 8)
+        if let actions {
+          HStack(spacing: 6) { actions.content }
+            .fixedSize()
         }
         closeButton
       }
       .frame(height: headerHeight)
       // Tucked up under the name: the two read as one block.
-      .padding(.bottom, status != nil ? -8 : 0)
-      // The status gets the pane's whole width under the row, so a device
-      // name is never squeezed between the controls.
-      if let status {
+      .padding(.bottom, !showingGrid && status != nil ? -8 : 0)
+      if !showingGrid, let status {
         Text(status)
           .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
@@ -539,47 +656,18 @@ struct DuoToolsPane<Content: View>: View {
     .padding(.horizontal, 14)
   }
 
+  private var backToGridButton: some View {
+    DuoPaneActionButton(title: "Back to Tools", systemImage: "square.grid.2x2") {
+      model.backToGrid()
+    }
+    .accessibilityIdentifier("Duo.Work.ToolsPane.BackToGrid")
+  }
+
   private var closeButton: some View {
     DuoPaneActionButton(title: "Close", systemImage: "xmark") {
       model.close()
     }
     .accessibilityIdentifier("Duo.Work.ToolsPane.Close")
-  }
-}
-
-/// Thin observer wrapper so `DuoToolsPane` shares the exact same horizontal
-/// `WorkToolsTabStrip` as the iPhone `WorkUnifiedToolsDrawer`.
-private struct DuoPaneUnifiedTabStrip: View {
-  let selected: WorkUnifiedToolTab
-  let livePillStore: WorkNowLivePillStore?
-  let proofCount: Int
-  let onSelect: (WorkUnifiedToolTab) -> Void
-
-  var body: some View {
-    if let livePillStore {
-      ObservedStrip(selected: selected, store: livePillStore, proofCount: proofCount, onSelect: onSelect)
-    } else {
-      WorkToolsTabStrip(
-        selectedTab: Binding(get: { selected }, set: { onSelect($0) }),
-        activeTabs: [],
-        proofCount: proofCount
-      )
-    }
-  }
-
-  private struct ObservedStrip: View {
-    let selected: WorkUnifiedToolTab
-    @ObservedObject var store: WorkNowLivePillStore
-    let proofCount: Int
-    let onSelect: (WorkUnifiedToolTab) -> Void
-
-    var body: some View {
-      WorkToolsTabStrip(
-        selectedTab: Binding(get: { selected }, set: { onSelect($0) }),
-        activeTabs: store.snapshot.activeToolTabs,
-        proofCount: proofCount
-      )
-    }
   }
 }
 
@@ -717,43 +805,12 @@ struct DuoWorkChatPaneSplit<Chat: View, Tools: View, Idle: View>: View {
     }
   }
 
-  /// Beside the chat, a live stream's column is exactly as wide as its
-  /// picture at the column's full height: the chat takes every point the
-  /// picture does not need, and no bars stand beside the picture. Nil (the
-  /// hinge split) for anything else. The chat never gets narrower than its
-  /// minimum: a wide desktop then fits the column's width instead.
-  /// Above the chat, flat: the top half shrinks to a wide picture's height at
-  /// the full width (it runs up under the bar, so that band counts). Nil when
-  /// the picture fills the half anyway, or on a fold.
-  private func huggedTopHeight(width: CGFloat, half: CGFloat, topInset: CGFloat, fold: DuoFold, live: Bool) -> CGFloat? {
-    guard live, isOpen, fold == .none, let aspect = picture.aspect else { return nil }
-    let gap = LiveStagePresentation.pane(.above).pictureGap
-    let needed = LiveStageFit.paneHeight(aspect: aspect, width: width, gap: gap) - topInset
-    guard needed < half else { return nil }
-    return max(160, needed)
-  }
-
-  /// Beside the chat, flat: the pane narrows to the picture's width at full
-  /// height and the chat takes the rest. Nil on a book fold, whose pages are
-  /// the hinge's: nothing (chat or picture) runs across the crease.
-  private func huggedChatWidth(total: CGFloat, live: Bool, paneHeight: CGFloat) -> CGFloat? {
-    guard live, isOpen, let aspect = picture.aspect, windowHeight > 0,
-          LiveStageContext(layout: duo) != .book else { return nil }
-    let gap = LiveStagePresentation.pane(.beside).pictureGap
-    // Beside the edge bar the stage runs the pane to both screen edges;
-    // under a top bar it starts below it.
-    let height = duo.hasEdgeBar ? windowHeight : paneHeight
-    let paneWidth = LiveStageFit.paneWidth(aspect: aspect, height: height, gap: gap)
-    let chat = total - paneWidth - 1
-    return max(DuoWorkMetrics.minChatWidth, chat)
-  }
-
   private var paneTransition: AnyTransition {
     reduceMotion
       ? .opacity
       : .asymmetric(
-          insertion: .scale(scale: 0.12, anchor: origin).combined(with: .opacity),
-          removal: .scale(scale: 0.6, anchor: origin).combined(with: .opacity)
+          insertion: .move(edge: .trailing).combined(with: .opacity),
+          removal: .opacity
         )
   }
 
@@ -761,10 +818,9 @@ struct DuoWorkChatPaneSplit<Chat: View, Tools: View, Idle: View>: View {
   private func layout(fold: DuoFold, hingeX: CGFloat?, size: CGSize, topInset: CGFloat, stacked: Bool, live: Bool) -> some View {
     if stacked {
       let split = DuoWorkMetrics.tallSplit(height: size.height, fold: fold)
-      // A wide picture above the chat (a desktop) needs less than the half:
-      // the top shrinks to the picture and the chat gets the rest. Never on a
-      // laptop fold, whose halves are the hinge's.
-      let top = huggedTopHeight(width: size.width, half: split.top, topInset: topInset, fold: fold, live: live) ?? split.top
+      // Respect the physical fold or standard top split cleanly without shrinking
+      // the pane unpredictably around a placeholder aspect.
+      let top = split.top
       let topShown = isOpen || showsIdle
       VStack(spacing: 0) {
         ZStack {
@@ -782,7 +838,7 @@ struct DuoWorkChatPaneSplit<Chat: View, Tools: View, Idle: View>: View {
         .frame(height: topShown ? top + (live && isOpen ? topInset : 0) : 0)
         .frame(height: topShown ? top : 0, alignment: .bottom)
         .clipped(antialiased: false, when: !(live && isOpen))
-        DuoSeam(axis: .horizontal, foldRect: top == split.top ? split.fold : nil)
+        DuoSeam(axis: .horizontal, foldRect: split.fold)
           .opacity(topShown ? 1 : 0)
           .frame(height: topShown ? nil : 0)
         chat()
@@ -800,9 +856,10 @@ struct DuoWorkChatPaneSplit<Chat: View, Tools: View, Idle: View>: View {
     } else {
       // `size` is the room left of the edge bar (the bar is this area's
       // trailing safe area); the hinge is where the display folds.
+      // Tools ALWAYS receives the full trailing half from the hinge to the
+      // edge bar (never narrowed to a skinny strip around a portrait frame).
       let split = DuoWorkMetrics.wideSplit(width: size.width, fold: fold, hingeX: hingeX)
-      let hugged = huggedChatWidth(total: size.width, live: live, paneHeight: size.height)
-      let chatWidth = hugged ?? split.chat
+      let chatWidth = split.chat
       HStack(spacing: 0) {
         chat()
           // Exactly to the hinge: a flexible chat beside a flexible pane
@@ -814,86 +871,13 @@ struct DuoWorkChatPaneSplit<Chat: View, Tools: View, Idle: View>: View {
           // a thread spanning both). Work and CTO lay out the same.
           .environment(\.duoComposerLeadingInset, 0)
         if isOpen {
-          // Off the hinge when the pane fits its picture: a plain hairline.
-          DuoSeam(axis: .vertical, foldRect: hugged == nil ? split.fold : nil)
+          DuoSeam(axis: .vertical, foldRect: split.fold)
           tools()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .transition(paneTransition)
         }
       }
     }
-  }
-}
-
-/// The stacked layout's top half with nothing open: what can open there, as
-/// a quiet grid of large tiles (the running tools, Chat info, the PR). A tile
-/// opens its surface in the same half.
-struct DuoToolTiles: View {
-  struct Tile: Identifiable {
-    let tab: DuoToolTab
-    /// One quiet line under the name ("16 Pro · live", "3 tabs", "#1304").
-    let detail: String?
-    var id: DuoToolTab { tab }
-  }
-
-  let tiles: [Tile]
-  let onOpen: (DuoToolTab) -> Void
-
-  var body: some View {
-    GeometryReader { proxy in
-      // One row when the half allows it: the tiles never run into the fold.
-      let columns = max(2, min(max(tiles.count, 2), Int(proxy.size.width / 150)))
-      VStack(alignment: .leading, spacing: 12) {
-        Text(tiles.contains(where: { $0.tab.isTool }) ? "Open beside the chat" : "No tools are running")
-          .font(.subheadline.weight(.semibold))
-          .foregroundStyle(ADEColor.textSecondary)
-        LazyVGrid(
-          columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: columns),
-          spacing: 12
-        ) {
-          ForEach(tiles) { tile in
-            Button {
-              ADEHaptics.light()
-              onOpen(tile.tab)
-            } label: {
-              VStack(alignment: .leading, spacing: 10) {
-                Image(systemName: tile.tab.symbolName)
-                  .font(.system(size: 22, weight: .regular))
-                  .foregroundStyle(tile.tab.isTool ? ADEColor.accent : ADEColor.textSecondary)
-                Spacer(minLength: 0)
-                VStack(alignment: .leading, spacing: 1) {
-                  Text(tile.tab.title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(ADEColor.textPrimary)
-                  if let detail = tile.detail {
-                    Text(detail)
-                      .font(.caption)
-                      .foregroundStyle(ADEColor.textSecondary)
-                  }
-                }
-                .lineLimit(1)
-              }
-              .frame(maxWidth: .infinity, minHeight: 96, alignment: .leading)
-              .padding(14)
-              .background(ADEColor.cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-              .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel([tile.tab.title, tile.detail].compactMap { $0 }.joined(separator: ", "))
-          }
-        }
-        if !tiles.contains(where: { $0.tab.isTool }) {
-          Text("Ask the agent to start a simulator, the browser or a desktop; it shows up here.")
-            .font(.footnote)
-            .foregroundStyle(ADEColor.textMuted)
-        }
-        Spacer(minLength: 0)
-      }
-      .padding(.horizontal, 20)
-      .padding(.top, 16)
-    }
-    .background(ADEColor.pageBackground.ignoresSafeArea())
-    .accessibilityIdentifier("Duo.Work.ToolTiles")
   }
 }
 

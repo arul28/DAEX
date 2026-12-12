@@ -1137,7 +1137,7 @@ struct WorkNewChatScreen: View {
       .frame(maxWidth: .infinity)
       .padding(.horizontal, 16)
       .padding(.top, headerTier.showsBranding ? 12 : 8)
-      .padding(.bottom, 16)
+      .padding(.bottom, headerTier == .compact ? 8 : 16)
     }
     .scrollBounceBehavior(.basedOnSize)
     .scrollDismissesKeyboard(.interactively)
@@ -2228,6 +2228,9 @@ struct WorkNewChatScreen: View {
     // The chips row only renders for a concrete lane, so key off what is
     // actually drawn rather than off the tier flag alone.
     let chipsRendered = headerTier.showsActionChips && selectedConcreteLane != nil
+    if headerTier == .compact {
+      return chipsRendered ? 8 : 2
+    }
     return (headerTier.showsBranding || chipsRendered) ? 16 : 2
   }
 
@@ -2237,7 +2240,7 @@ struct WorkNewChatScreen: View {
   /// bubble. Nil until the page has been measured.
   private var usagePanelMaxHeight: CGFloat? {
     guard scrollAreaHeight > 0, bottomControlsHeight > 0 else { return nil }
-    let pagePadding: CGFloat = (headerTier.showsBranding ? 12 : 8) + 16
+    let pagePadding: CGFloat = (headerTier.showsBranding ? 12 : 8) + (headerTier == .compact ? 8 : 16)
     let remaining = scrollAreaHeight - bottomControlsHeight - headerContentHeight
       - usageCarouselTopPadding - pagePadding - 1
     return max(120, remaining)

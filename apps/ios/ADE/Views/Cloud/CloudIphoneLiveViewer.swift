@@ -255,7 +255,7 @@ struct CloudIphoneLiveViewer: View {
           storageKey: LiveStageButtonSpot.storageKey(presentation: presentation, size: proxy.size),
           symbolName: liveStore.isPersonDriving ? "hand.point.up.left.fill" : "ellipsis",
           alert: liveStore.isPersonDriving,
-          pictureAspect: drawnAspect,
+          pictureAspect: status?.isReady == true ? drawnAspect : nil,
           pictureGap: presentation.pictureGap,
           note: hintBesideButton ? hint : nil,
           isOpen: $menuOpen
@@ -263,23 +263,6 @@ struct CloudIphoneLiveViewer: View {
           menuPanel
         }
         .frame(width: proxy.size.width, height: proxy.size.height)
-
-        if menuOpen {
-          VStack {
-            LiveStageTopSourcePill(
-              kind: .ios,
-              sessionId: sessionId,
-              laneId: laneId,
-              title: "\(cloudIphoneDeviceName(status?.phone?.device)) · \(Brand.cloudName)",
-              isAgentActive: isAgentDrivingPhone,
-              onBeforePick: { menuOpen = false }
-            )
-            .padding(.top, insets.top + 10)
-            Spacer(minLength: 0)
-          }
-          .frame(width: proxy.size.width, height: proxy.size.height)
-          .transition(.opacity)
-        }
       }
       .frame(width: proxy.size.width, height: proxy.size.height)
       .animation(.easeOut(duration: 0.18), value: hint)

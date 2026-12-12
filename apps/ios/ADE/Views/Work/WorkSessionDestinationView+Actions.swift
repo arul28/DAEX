@@ -1325,25 +1325,121 @@ extension WorkSessionDestinationView {
   /// cards show a play placeholder) and downloads on `.play`.
   @MainActor
   func loadArtifactContent(_ artifact: ComputerUseArtifactSummary, _ intent: WorkArtifactLoadIntent) async {
-    switch artifactContent[artifact.id] {
-    case .none: break
-    case .videoOnDemand where intent == .play: break
-    case .error where intent == .retry: break
-    default: return
+    func needsLoad() -> Bool {
+      switch artifactContent[artifact.id] {
+      case .none: return true
+      case .videoOnDemand where intent == .play: return true
+      case .error where intent == .retry: return true
+      default: return false
+      }
     }
-    guard !artifactContentLoadsInFlight.contains(artifact.id) else { return }
+    func invalidateIfStaleURI() {
+      if let loadedURI = artifactContentURIs[artifact.id], loadedURI != artifact.uri {
+        workRemoveLoadedArtifactTempFile(artifactContent[artifact.id])
+        removeArtifactContent(for: artifact.id)
+      }
+    }
+    guard isCurrentArtifact(artifact, registerLookup: true) else { return }
+    invalidateIfStaleURI()
+    guard needsLoad() else { return }
     let scope = artifactLoadScope
-    artifactContentLoadsInFlight.insert(artifact.id)
-    defer {
-      // A load that outlived its chat leaves the next chat's bookkeeping alone.
-      if scope.isActive { artifactContentLoadsInFlight.remove(artifact.id) }
+    // If a prior load is already running (or unwinding from cancellation),
+    // supersede it on URI change, or wait for it to finish and re-check so a
+    // reappearing LazyVStack tile never drops its load and strands on a spinner.
+    while let existing = artifactContentLoadTasks[artifact.id] {
+      if existing.uri != artifact.uri {
+        existing.task.cancel()
+        artifactContentLoadTasks.removeValue(forKey: artifact.id)
+        break
+      }
+      await existing.task.value
+      guard scope.isActive, !Task.isCancelled, isCurrentArtifact(artifact, registerLookup: true) else { return }
+      invalidateIfStaleURI()
+      guard needsLoad() else { return }
     }
+    let token = UUID()
+    let loadTask = Task { @MainActor in
+      defer {
+        // Clean up inside the load task before it completes so any waiter
+        // resuming from `await existing.task.value` sees cleared bookkeeping.
+        if scope.isActive, artifactContentLoadTasks[artifact.id]?.token == token {
+          artifactContentLoadTasks.removeValue(forKey: artifact.id)
+        }
+      }
+      await runArtifactContentLoad(artifact, intent, scope: scope, token: token)
+    }
+    artifactContentLoadTasks[artifact.id] = (token, artifact.uri, loadTask)
+    await withTaskCancellationHandler {
+      await loadTask.value
+    } onCancel: {
+      loadTask.cancel()
+    }
+  }
+
+  @MainActor
+  private func isCurrentArtifact(
+    _ artifact: ComputerUseArtifactSummary,
+    registerLookup: Bool = false
+  ) -> Bool {
+    if let owned = artifacts.first(where: { $0.id == artifact.id }) {
+      return owned.uri == artifact.uri
+    }
+    let usesRemoteProofHost = readsProofFromScoutHome
+      || isCrossProject
+      || isRemoteOnlyChat
+      || isRemoteMachineChat
+      || registeredRemoteMachineKey != nil
+    if !usesRemoteProofHost {
+      if let local = syncService.fetchComputerUseArtifact(id: artifact.id) {
+        guard local.uri == artifact.uri else {
+          if citedProofArtifacts[artifact.id] != nil {
+            citedProofArtifacts[artifact.id] = local
+            localReplicaCitedProofIds.insert(artifact.id)
+          }
+          return false
+        }
+        if registerLookup {
+          // Register accepted DB-only citations so periodic `refreshArtifacts`
+          // does not prune or cancel their in-flight preview loads.
+          if citedProofArtifacts[artifact.id] != local {
+            citedProofArtifacts[artifact.id] = local
+          }
+          localReplicaCitedProofIds.insert(artifact.id)
+        } else if citedProofArtifacts[artifact.id] != nil {
+          // Record replica provenance even during `publish()` so a host-fetched
+          // citation that synced mid-load will be evicted if later deleted.
+          localReplicaCitedProofIds.insert(artifact.id)
+        }
+        return true
+      }
+      if localReplicaCitedProofIds.contains(artifact.id) {
+        // Previously replica-backed and now deleted from the local DB.
+        localReplicaCitedProofIds.remove(artifact.id)
+        citedProofArtifacts.removeValue(forKey: artifact.id)
+        return false
+      }
+      // Preserve host-fetched citations whose replica row has not synced yet.
+      return citedProofArtifacts[artifact.id]?.uri == artifact.uri
+    }
+    return citedProofArtifacts[artifact.id]?.uri == artifact.uri
+  }
+
+  @MainActor
+  private func runArtifactContentLoad(
+    _ artifact: ComputerUseArtifactSummary,
+    _ intent: WorkArtifactLoadIntent,
+    scope: WorkArtifactLoadScope,
+    token: UUID
+  ) async {
     func publish(_ content: WorkLoadedArtifactContent) {
-      guard scope.isActive else {
+      guard scope.isActive,
+            artifactContentLoadTasks[artifact.id]?.token == token,
+            isCurrentArtifact(artifact)
+      else {
         workRemoveLoadedArtifactTempFile(content)
         return
       }
-      setArtifactContent(content, for: artifact.id)
+      setArtifactContent(content, for: artifact.id, uri: artifact.uri)
     }
 
     let cacheKey = "work-artifact::\(artifact.id)::\(artifact.uri)"
@@ -1363,10 +1459,19 @@ extension WorkSessionDestinationView {
         } else {
           publish(.remoteURL(directURL))
         }
-      } else if let image = try? await ADEImageCache.shared.loadRemoteImage(from: directURL, cacheKey: cacheKey) {
-        publish(.image(image))
       } else {
-        publish(.error("The machine returned an unreadable image preview."))
+        do {
+          let image = try await ADEImageCache.shared.loadRemoteImage(from: directURL, cacheKey: cacheKey)
+          publish(.image(image))
+        } catch is CancellationError {
+          // Scrolling a LazyVStack tile off screen cancels its preview task;
+          // leave content unset so scrolling back starts a fresh load cleanly.
+          return
+        } catch {
+          guard !Task.isCancelled else { return }
+          if let urlError = error as? URLError, urlError.code == .cancelled { return }
+          publish(.error("The machine returned an unreadable image preview."))
+        }
       }
       return
     }

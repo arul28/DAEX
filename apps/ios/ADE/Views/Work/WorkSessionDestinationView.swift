@@ -519,6 +519,10 @@ struct WorkSessionDestinationView: View {
   /// Request presenting the unified Work Tools Drawer sheet on iPhone
   /// (`initialTab == nil` lands on Desktop's 2-column Bento Tool Grid).
   @State var unifiedToolsDrawerRequest: WorkUnifiedToolsDrawerRequest? = nil
+  /// Deferred destination queued when picking Pull Request or Chat Info from
+  /// the iPhone Tools drawer, opened in `.sheet`'s `onDismiss` so SwiftUI
+  /// never drops the sibling sheet while Tools is still dismissing.
+  @State private var pendingToolsDrawerDestination: WorkUnifiedToolTab? = nil
   @State var localEchoMessages: [WorkLocalEchoMessage] = []
   /// Picks held while a turn ran (`heldModelPick`).
   @ObservedObject var heldPicks = WorkHeldModelPickStore.shared
@@ -548,12 +552,22 @@ struct WorkSessionDestinationView: View {
   /// swept in one move when a turn ends.
   @State var cardExpansion = WorkCardExpansionState()
   @State var artifactContent: [String: WorkLoadedArtifactContent] = [:]
+  /// URI corresponding to each loaded entry in `artifactContent`, so a URI
+  /// change on an existing artifact ID (including citations loaded via DB
+  /// fallback) always invalidates stale cached content.
+  @State var artifactContentURIs: [String: String] = [:]
   @State var artifactContentRenderSignature = 0
-  @State var artifactContentLoadsInFlight = Set<String>()
+  /// Active artifact load tasks keyed by artifact id, so a tile that reappears
+  /// while a previous cancelled load is still unwinding awaits its teardown
+  /// and retries cleanly instead of staying stuck on a spinner.
+  @State var artifactContentLoadTasks: [String: (token: UUID, uri: String, task: Task<Void, Never>)] = [:]
   /// Ended and replaced when the chat goes away, which stops its downloads.
   @State var artifactLoadScope = WorkArtifactLoadScope()
   /// Cited proof outside this chat's list, found on its host (citations only).
   @State var citedProofArtifacts: [String: ComputerUseArtifactSummary] = [:]
+  /// Subset of `citedProofArtifacts` backed by the local active-project DB
+  /// (as opposed to host-fetched records awaiting replica sync).
+  @State var localReplicaCitedProofIds: Set<String> = []
   /// Cited ids already asked about, so a row that reappears does not ask again.
   @State var askedMissingProofIds: Set<String> = []
   @State var artifactRefreshInFlight = false
@@ -654,14 +668,16 @@ struct WorkSessionDestinationView: View {
   }
 
   @MainActor
-  func setArtifactContent(_ content: WorkLoadedArtifactContent, for artifactId: String) {
+  func setArtifactContent(_ content: WorkLoadedArtifactContent, for artifactId: String, uri: String) {
     artifactContent[artifactId] = content
+    artifactContentURIs[artifactId] = uri
     refreshArtifactContentRenderSignature()
   }
 
   @MainActor
   func removeArtifactContent(for artifactId: String) {
     artifactContent.removeValue(forKey: artifactId)
+    artifactContentURIs.removeValue(forKey: artifactId)
     refreshArtifactContentRenderSignature()
   }
 
@@ -1166,40 +1182,80 @@ struct WorkSessionDestinationView: View {
     duoPanePrTag != nil || duoPanePr != nil || duoPanePrSummary != nil
   }
 
+  private var workToolsGridContext: WorkToolsGridContext {
+    let current = session ?? initialSession
+    let isChat = current.map(isChatSession) ?? false
+    let prNumber = duoPanePrTag?.githubPrNumber ?? duoPanePr?.githubPrNumber
+    let prTitle = duoPanePrTag?.title ?? duoPanePr?.title
+    let prLabel: String? = prNumber.map { num in
+      if let t = nonEmptyTrimmed(prTitle) { return "#\(num) · \(t)" }
+      return "PR #\(num)"
+    }
+    return WorkToolsGridContext(
+      proofCount: personalChat ? 0 : artifacts.count,
+      chatInfoCount: isChat ? workChatInfoItemCount(subagents: subagentSnapshots, scheduledWork: scheduledWorkSnapshots) : 0,
+      prLabel: prLabel,
+      prState: duoPanePrTag?.state ?? duoPanePr?.state,
+      canShowPr: showsLaneActions && !personalChat,
+      canShowChatInfo: isChat,
+      canUseLaneTools: canUseWorkTools
+    )
+  }
+
+  @ViewBuilder
+  private var duoToolsGridContent: some View {
+    WorkDuoToolsGridHost(
+      laneId: duoToolLaneId,
+      sessionId: sessionId,
+      lanes: lanes,
+      livePillStore: livePillStore,
+      context: workToolsGridContext,
+      remoteDevices: workRemoteWorkDevices(composerChatSummary?.remoteWork),
+      onPickTab: { picked in
+        switch picked {
+        case .pr:
+          showPrDetails()
+        case .chatInfo:
+          showChatInfo()
+        case .proof:
+          showProof()
+        default:
+          duoPane?.open(picked.duoToolTab)
+        }
+      }
+    )
+  }
+
   @ViewBuilder
   private var duoToolsPane: some View {
     if let duoPane {
-      DuoToolsPane(model: duoPane, livePillStore: livePillStore, proofCount: artifacts.count) { tab, seed in
-        duoToolContent(tab, seed: seed)
-      }
+      DuoToolsPane(
+        model: duoPane,
+        gridContent: { duoToolsGridContent },
+        content: { tab, seed, targetLaneId in
+          duoToolContent(tab, seed: seed, targetLaneId: targetLaneId)
+        }
+      )
     }
   }
 
   @ViewBuilder
-  private func duoToolContent(_ tab: DuoToolTab, seed: DuoToolSeed) -> some View {
+  private func duoToolContent(_ tab: DuoToolTab, seed: DuoToolSeed, targetLaneId: String?) -> some View {
     switch tab {
     case .git:
       WorkDrawerGitTabView(laneId: duoToolLaneId, lanes: lanes)
     case .files:
       FilesRootScreen(isTabActive: true, preferredLaneId: duoToolLaneId.isEmpty ? nil : duoToolLaneId, embeddedInPane: true)
     case .simulator:
-      duoLiveStageSlot(.simulator(seed.appleStatus))
+      duoResolvedDevicePane(kind: .ios, tab: .ios, seed: seed, overrideLaneId: targetLaneId)
     case .cloudIphone:
-      duoLiveStageSlot(.cloudIphone(seed.cloudIphoneStatus ?? CloudIphoneLiveStore.shared.latestStatus))
+      duoLiveStageSlot(.cloudIphone(seed.cloudIphoneStatus ?? CloudIphoneLiveStore.shared.latestStatus), targetLaneId: duoToolLaneId)
     case .android:
-      duoLiveStageSlot(.android(seed.androidStatus))
+      duoResolvedDevicePane(kind: .android, tab: .android, seed: seed, overrideLaneId: targetLaneId)
     case .macDesktop:
-      if seed.macDesktopStream {
-        duoLiveStageSlot(.macDesktop(seed.macDesktop))
-      } else {
-        duoLaneToolSheet(.macDesktop)
-      }
+      duoResolvedDevicePane(kind: .screen, tab: .desktop, seed: seed, overrideLaneId: targetLaneId)
     case .appControl:
-      if seed.appControlStream {
-        duoLiveStageSlot(.appControl(seed.appControl))
-      } else {
-        duoLaneToolSheet(.appControl)
-      }
+      duoResolvedDevicePane(kind: .app, tab: .appControl, seed: seed, overrideLaneId: targetLaneId)
     case .browser:
       duoLaneToolSheet(.browser)
     case .pr:
@@ -1213,13 +1269,71 @@ struct WorkSessionDestinationView: View {
     }
   }
 
+  /// Resolves the authoritative machine & lane for a device tool inside `DuoToolsPane`
+  /// via the SAME `workDrawerResolveTarget` used on iPhone, so a Windows chat with an
+  /// active Mac Studio simulator opens Mac Studio immediately instead of hitting Windows.
+  @ViewBuilder
+  private func duoResolvedDevicePane(
+    kind: WorkDeviceKind,
+    tab: WorkUnifiedToolTab,
+    seed: DuoToolSeed,
+    overrideLaneId: String?
+  ) -> some View {
+    WorkDuoResolvedDeviceHost(
+      kind: kind,
+      tab: tab,
+      chatLaneId: duoToolLaneId,
+      sessionId: sessionId,
+      remoteDevices: workRemoteWorkDevices(composerChatSummary?.remoteWork),
+      livePillStore: livePillStore,
+      overrideLaneId: overrideLaneId,
+      onClearOverride: { [weak pane = duoPane] in
+        pane?.clearTargetLaneOverride()
+      },
+      onAskAgent: { message in
+        Task { _ = await sendMessage(message) }
+      },
+      onResolvedLane: { resolvedLane, isRemote in
+        let resolvedSeed: LiveStage.Seed
+        switch kind {
+        case .ios:
+          let status = isRemote ? toolsRelay.remoteRead?(resolvedLane)?.apple : seed.appleStatus
+          resolvedSeed = .simulator(status)
+        case .android:
+          let status = isRemote ? toolsRelay.remoteRead?(resolvedLane)?.android : seed.androidStatus
+          resolvedSeed = .android(status)
+        case .screen:
+          let desktop = isRemote ? toolsRelay.remoteRead?(resolvedLane)?.macDesktop : seed.macDesktop
+          resolvedSeed = .macDesktop(desktop)
+        case .app:
+          resolvedSeed = .appControl(seed.appControl)
+        }
+        return AnyView(
+          Group {
+            if kind == .screen, !isRemote, !seed.macDesktopStream, !syncService.supportsMacDesktopStream(laneId: resolvedLane) {
+              WorkToolsSheet(laneId: resolvedLane, tool: .macDesktop, embedded: true)
+            } else if kind == .app, !isRemote, !seed.appControlStream, !syncService.supportsAppControlStream {
+              WorkToolsSheet(laneId: resolvedLane, tool: .appControl, embedded: true)
+            } else {
+              duoLiveStageSlot(resolvedSeed, targetLaneId: resolvedLane)
+            }
+          }
+        )
+      },
+      onResolvedCloudIphone: {
+        AnyView(duoLiveStageSlot(.cloudIphone(seed.cloudIphoneStatus ?? CloudIphoneLiveStore.shared.latestStatus), targetLaneId: duoToolLaneId))
+      }
+    )
+  }
+
   /// The sheet-shaped lane tools, embedded: no Done (the pane closes), same
   /// content and same poll.
   private func duoLaneToolSheet(_ tool: WorkToolsSheet.Tool) -> some View {
     WorkToolsSheet(laneId: duoToolLaneId, tool: tool, embedded: true)
   }
 
-  /// Builds the source-switching and ask-agent context shared by `LiveStage`.
+  /// Builds the source-switching, ask-agent, and full-screen-to-pane docking context
+  /// shared by `LiveStage`.
   private func makeLiveStageSourceContext() -> LiveStageSourceContext {
     let remoteDevices = workRemoteWorkDevices(composerChatSummary?.remoteWork)
     return LiveStageSourceContext(
@@ -1228,21 +1342,51 @@ struct WorkSessionDestinationView: View {
       isAgentTurnActive: chatTurnRuns,
       onAskAgent: { message in
         Task { _ = await sendMessage(message) }
+      },
+      onSwitchSource: { [weak pane = duoPane] kind, option in
+        // Keep the open pane tab aligned with the selected iOS source in both
+        // directions (Mac simulator <-> Cloud iPhone) without opening a closed
+        // pane during full-screen streaming.
+        if let pane, pane.isOpen, kind == .ios {
+          if !option.isCloudIphone && pane.tab == .cloudIphone {
+            pane.open(.simulator, targetLaneId: nil)
+            return
+          }
+          if option.isCloudIphone && pane.tab == .simulator {
+            pane.open(.cloudIphone, targetLaneId: nil)
+            return
+          }
+        }
+        // Clear any pinned remote/local override after an explicit Source
+        // switch so folds and pane re-resolves honor the user's new pick.
+        pane?.clearTargetLaneOverride()
+      },
+      onRequestDock: duoPane == nil ? nil : { [weak pane = duoPane] kind, laneId, _ in
+        let tab: DuoToolTab
+        switch kind {
+        case .simulator: tab = .simulator
+        case .cloudIphone: tab = .cloudIphone
+        case .android: tab = .android
+        case .macDesktop: tab = .macDesktop
+        case .appControl: tab = .appControl
+        }
+        let isRemote = !laneId.isEmpty && laneId != duoToolLaneId
+        pane?.open(tab, targetLaneId: laneId, targetIsRemote: isRemote)
       }
     )
   }
 
-  /// Opens the Unified Work Tools Drawer on iPhone (defaulting to Desktop's
-  /// 2-column Bento Tool Grid when `tab == nil`, or directly to `tab`) or
-  /// toggles `DuoToolsPane` on iPad/Duo.
+  /// Opens the Unified Work Tools Bento Grid on iPhone (`initialTab == nil`) or
+  /// Duo/iPad (`duoPane.openGrid()`), or jumps straight into a named tool when
+  /// `tab != nil`.
   private func openUnifiedToolsDrawer(initial tab: WorkUnifiedToolTab? = nil) {
     guard canUseWorkTools else { return }
     if let duoPane {
-      let picked = tab
-        ?? livePillStore.snapshot.primary?.unifiedTab
-        ?? WorkUnifiedToolTab.allCases.first(where: { livePillStore.snapshot.activeToolTabs.contains($0) })
-        ?? .git
-      duoPane.open(picked.duoToolTab)
+      if let tab {
+        duoPane.open(tab.duoToolTab)
+      } else {
+        duoPane.openGrid()
+      }
     } else {
       unifiedToolsDrawerRequest = WorkUnifiedToolsDrawerRequest(initialTab: tab)
     }
@@ -1277,9 +1421,9 @@ struct WorkSessionDestinationView: View {
   /// App Control frames) puts itself on stage over the pane, seeded with the state the chip was
   /// already showing; the pane only holds its place. Watching stays the
   /// default, and Control is the viewer's own deliberate act.
-  private func duoLiveStageSlot(_ seed: LiveStage.Seed) -> some View {
+  private func duoLiveStageSlot(_ seed: LiveStage.Seed, targetLaneId: String? = nil) -> some View {
     LiveStagePaneSlot(
-      laneId: duoToolLaneId,
+      laneId: targetLaneId ?? duoToolLaneId,
       chatSessionId: sessionId,
       seed: seed,
       onClose: { [weak pane = duoPane] in pane?.close() },
@@ -1724,8 +1868,8 @@ struct WorkSessionDestinationView: View {
         duoPane.open(tab, origin: origin)
       } else if let chip = toolsRelay.chips.first(where: { $0.duoToolTab == tab }) {
         toolsRelay.open(chip)
-      } else if let unified = WorkUnifiedToolTab(duoToolTab: tab) {
-        openUnifiedToolsDrawer(initial: unified)
+      } else {
+        openUnifiedToolsDrawer(initial: WorkUnifiedToolTab(duoToolTab: tab))
       }
     }
   }
@@ -1749,21 +1893,12 @@ struct WorkSessionDestinationView: View {
     )
   }
 
-  /// The stacked layout's top half with nothing open: what can open there.
+  /// The stacked layout's top half with nothing open: the canonical Bento Card Grid.
   private var duoToolTiles: some View {
-    var tiles = toolsRelay.chips.map { DuoToolTiles.Tile(tab: $0.duoToolTab, detail: $0.displayLabel) }
-    let current = session ?? initialSession
-    if current.map(isChatSession) ?? false {
-      let count = workChatInfoItemCount(subagents: subagentSnapshots, scheduledWork: scheduledWorkSnapshots)
-      tiles.append(DuoToolTiles.Tile(tab: .chatInfo, detail: count > 0 ? "\(count) agents and jobs" : nil))
+    ZStack {
+      WorkToolsPickerBackdropView()
+      duoToolsGridContent
     }
-    if showsLaneActions && !personalChat && duoHasPullRequest {
-      tiles.append(DuoToolTiles.Tile(
-        tab: .pr,
-        detail: (duoPanePrTag?.githubPrNumber ?? duoPanePr?.githubPrNumber).map { "#\($0)" }
-      ))
-    }
-    return DuoToolTiles(tiles: tiles) { tab in openChatTool(tab) }
   }
 
   /// The wide column's subtitle: machine · lane · model, the three facts that
@@ -1821,6 +1956,7 @@ struct WorkSessionDestinationView: View {
       actions: DuoChatRailActions(
         onToggleSidebar: onDuoToggleSidebar,
         onChatInfo: { showChatInfo() },
+        onOpenToolsGrid: { openUnifiedToolsDrawer(initial: nil) },
         onOpenTool: { openChatTool($0) },
         onOpenCloudIphone: { openCloudIphoneOnLiveStage() },
         onCreatePullRequest: { presentCreateLanePr() },
@@ -1858,7 +1994,7 @@ struct WorkSessionDestinationView: View {
   /// DEBUG screenshots only: opens the fixture's tool tab once the chat is up.
   private var duoPanePreviewKey: String {
     #if DEBUG
-    "\(sessionId)|\(duoPaneOpen)|\(duoPane?.toolTabs.count ?? 0)"
+    "\(sessionId)|\(duoPaneOpen)|\(duoPane?.previewToolChipCount ?? 0)"
     #else
     ""
     #endif
@@ -1866,8 +2002,19 @@ struct WorkSessionDestinationView: View {
 
   private func openDuoPreviewTabIfNeeded() {
     #if DEBUG
-    guard WorkRootPreviewFixture.active != nil,
-          let tab = DuoWorkPreviewState.tab,
+    guard WorkRootPreviewFixture.active != nil else { return }
+    if DuoWorkPreviewState.showsGrid, DuoWorkPreviewState.openedSessions.insert(sessionId).inserted {
+      if let duoPane {
+        duoPane.openGrid()
+      } else {
+        Task { @MainActor in
+          try? await Task.sleep(for: .milliseconds(700))
+          openUnifiedToolsDrawer(initial: nil)
+        }
+      }
+      return
+    }
+    guard let tab = DuoWorkPreviewState.tab,
           DuoWorkPreviewState.openedSessions.insert(sessionId).inserted
     else { return }
     if tab == .chatInfo { refreshChatInfoSnapshots() }
@@ -2158,6 +2305,17 @@ struct WorkSessionDestinationView: View {
     .onAppear { syncDuoShellSidebar() }
     .onDisappear { DuoShellChrome.shared.setSidebarPreferredHidden(false) }
     .onChange(of: duoPaneOpen) { _, _ in syncDuoShellSidebar() }
+    // When unfolding from the compact cover screen onto a wide display, update
+    // any active LiveStage session for this chat with the newly available pane
+    // docking callback so Placement can offer "Beside/Above the chat".
+    .onChange(of: duoPane != nil, initial: true) { _, hasPane in
+      if hasPane {
+        LiveStage.shared.updateSourceContext(
+          forChatSessionId: sessionId,
+          context: makeLiveStageSourceContext()
+        )
+      }
+    }
     // A plain chat's ⋯ offers "Make this a scout": made on the chat's own machine.
     .environment(\.workChatMakeScout, personalChat ? { makeScoutPresented = true } : nil)
     // Its ⋯ Pin is the account pin: read the account's pins once if nothing has yet.
@@ -2283,7 +2441,15 @@ struct WorkSessionDestinationView: View {
       .sheet(item: $laneMoveSheetSource) { source in
         LaneMoveSheet(source: source)
       }
-      .sheet(item: $unifiedToolsDrawerRequest) { request in
+      .sheet(item: $unifiedToolsDrawerRequest, onDismiss: {
+        guard let next = pendingToolsDrawerDestination else { return }
+        pendingToolsDrawerDestination = nil
+        switch next {
+        case .pr: showPrDetails()
+        case .chatInfo: showChatInfo()
+        default: break
+        }
+      }) { request in
         WorkUnifiedToolsDrawer(
           laneId: duoToolLaneId,
           sessionId: sessionId,
@@ -2299,6 +2465,7 @@ struct WorkSessionDestinationView: View {
           },
           remoteDevices: workRemoteWorkDevices(composerChatSummary?.remoteWork),
           livePillStore: livePillStore,
+          gridContext: workToolsGridContext,
           isChatTurnRunning: chatTurnRuns,
           initialTab: request.initialTab,
           onOpenLiveStage: { seed, targetLane in
@@ -2314,7 +2481,9 @@ struct WorkSessionDestinationView: View {
           },
           onAskAgent: { message in
             Task { _ = await sendMessage(message) }
-          }
+          },
+          onOpenPr: { pendingToolsDrawerDestination = .pr },
+          onOpenChatInfo: { pendingToolsDrawerDestination = .chatInfo }
         )
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
@@ -3855,8 +4024,10 @@ struct WorkSessionDestinationView: View {
     artifactLoadScope = WorkArtifactLoadScope()
     artifactContent.values.forEach { workRemoveLoadedArtifactTempFile($0) }
     artifactContent.removeAll()
+    artifactContentURIs.removeAll()
     refreshArtifactContentRenderSignature()
-    artifactContentLoadsInFlight.removeAll()
+    artifactContentLoadTasks.values.forEach { $0.task.cancel() }
+    artifactContentLoadTasks.removeAll()
   }
 
   /// Reads one of this chat's artifacts from the machine and project that hold
@@ -3903,6 +4074,7 @@ struct WorkSessionDestinationView: View {
       }
       if let local = syncService.fetchComputerUseArtifact(id: artifactId) {
         citedProofArtifacts[artifactId] = local
+        localReplicaCitedProofIds.insert(artifactId)
         return
       }
     }
@@ -3911,7 +4083,9 @@ struct WorkSessionDestinationView: View {
         sessionId: sessionId,
         artifactId: artifactId
       ) {
+        guard !artifacts.contains(where: { $0.id == artifactId }) else { return }
         citedProofArtifacts[artifactId] = found
+        localReplicaCitedProofIds.remove(artifactId)
       } else {
         // Not there yet (filed after this answer was drawn): ask again when
         // the citation next shows. A by-id read is small.
@@ -3952,17 +4126,33 @@ struct WorkSessionDestinationView: View {
       } else {
         refreshed = try await syncService.fetchComputerUseArtifacts(ownerKind: "chat_session", ownerId: sessionId)
       }
+      // Promote any previously cited proof that now appears in this chat's own
+      // list so a later deletion from `artifacts` cannot resurrect a stale copy.
+      let refreshedIds = Set(refreshed.map(\.id))
+      for id in refreshedIds {
+        citedProofArtifacts.removeValue(forKey: id)
+        localReplicaCitedProofIds.remove(id)
+      }
       // Cited proof found outside the list keeps its loaded picture too.
-      let validArtifactIds = Set(refreshed.map(\.id)).union(citedProofArtifacts.keys)
+      let validArtifactIds = refreshedIds.union(citedProofArtifacts.keys)
 
       for (artifactId, content) in artifactContent where !validArtifactIds.contains(artifactId) {
         workRemoveLoadedArtifactTempFile(content)
       }
       artifactContent = artifactContent.filter { validArtifactIds.contains($0.key) }
+      artifactContentURIs = artifactContentURIs.filter { validArtifactIds.contains($0.key) }
       refreshArtifactContentRenderSignature()
-      artifactContentLoadsInFlight = Set(artifactContentLoadsInFlight.filter { validArtifactIds.contains($0) })
+      for (id, entry) in artifactContentLoadTasks where !validArtifactIds.contains(id) {
+        entry.task.cancel()
+        artifactContentLoadTasks.removeValue(forKey: id)
+      }
 
-      for artifact in refreshed where previousURIs[artifact.id] != nil && previousURIs[artifact.id] != artifact.uri {
+      for artifact in refreshed {
+        let priorURI = previousURIs[artifact.id]
+          ?? artifactContentURIs[artifact.id]
+          ?? artifactContentLoadTasks[artifact.id]?.uri
+        guard let priorURI, priorURI != artifact.uri else { continue }
+        artifactContentLoadTasks.removeValue(forKey: artifact.id)?.task.cancel()
         workRemoveLoadedArtifactTempFile(artifactContent[artifact.id])
         removeArtifactContent(for: artifact.id)
       }

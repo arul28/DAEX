@@ -68,7 +68,7 @@ final class AppleDeviceViewerModel: ObservableObject {
   private var lastAskedOrientation: String?
 
   var health: AppleStreamHealth { stream.health }
-  var speed: AppleViewerSpeed { stream.speed }
+  var speedStore: AppleStreamSpeedStore { stream.speedStore }
   /// The decoded picture's pixel size, published only when it changes: a
   /// rotation on the Mac or a Duo fold resizes the stage once, not per frame.
   var contentPixelSize: CGSize { stream.contentPixelSize }
