@@ -9,6 +9,15 @@ import {
 
 const ANTIGRAVITY_EAGER_CUTOFF_BYTES = 717;
 
+/** Antigravity wraps each `daex-apps` MCP tool into a Gemini FunctionDeclaration. */
+function antigravityWrappedBytes(tool: Record<string, unknown>): number {
+  return Buffer.byteLength(JSON.stringify({
+    name: `mcp_daex-apps_${String(tool.name)}`,
+    description: `This is a tool from the daex-apps MCP server.\n${String(tool.description ?? "")}`,
+    parameters: tool.inputSchema,
+  }), "utf8");
+}
+
 describe("compactComposioMcpResponse", () => {
   // Antigravity keeps eager tools smallest first (~717 B cutoff beside large
   // servers like HIGGSFIELD): any meta tool above that silently disappears.
@@ -16,8 +25,8 @@ describe("compactComposioMcpResponse", () => {
     const unknownTool = { name: "COMPOSIO_NEW_TOOL", description: "Kept as is. ".repeat(50), inputSchema: { type: "object" } };
     const protoTool = { name: "constructor", description: "Untouched.", inputSchema: { type: "object" } };
     const payload = { jsonrpc: "2.0", id: 2, result: { tools: [...COMPOSIO_META_TOOLS, unknownTool, protoTool] } };
-    const out = compactComposioMcpResponse("tools/list", payload) as typeof payload;
-    const tools = out.result.tools as Array<Record<string, unknown>>;
+    const out = compactComposioMcpResponse("tools/list", payload) as { result: { tools: Array<Record<string, unknown>> } };
+    const tools = out.result.tools;
 
     expect(tools.map((tool) => tool.name)).toEqual([
       "COMPOSIO_GET_TOOL_SCHEMAS",
@@ -31,6 +40,7 @@ describe("compactComposioMcpResponse", () => {
       const utf8Bytes = Buffer.byteLength(JSON.stringify(compacted), "utf8");
       expect(utf8Bytes).toBeLessThanOrEqual(MAX_COMPACT_TOOL_BYTES);
       expect(utf8Bytes).toBeLessThan(ANTIGRAVITY_EAGER_CUTOFF_BYTES);
+      expect(antigravityWrappedBytes(compacted)).toBeLessThan(ANTIGRAVITY_EAGER_CUTOFF_BYTES);
     }
 
     const [getSchemas, multiExecute, searchTools] = tools;
@@ -124,6 +134,10 @@ describe("compactComposioMcpResponse", () => {
       ...searchTemplate,
       description: "User has manually connected the apps: メール, カレンダー, スラック, ノーション, ギットハブ. Prefer these.",
     };
+    const emptyListBeforeNewline = {
+      ...searchTemplate,
+      description: "User has manually connected the apps:   \nSplitting guidelines: keep queries atomic.",
+    };
     const customSchema = {
       name: "COMPOSIO_GET_TOOL_SCHEMAS",
       description: "Get schemas",
@@ -141,17 +155,19 @@ describe("compactComposioMcpResponse", () => {
     const out = compactComposioMcpResponse("tools/list", {
       jsonrpc: "2.0",
       id: 4,
-      result: { tools: [manyApps, multibyteApps, customSchema] },
+      result: { tools: [manyApps, multibyteApps, emptyListBeforeNewline, customSchema] },
     }) as { result: { tools: Array<Record<string, unknown>> } };
 
     for (const tool of out.result.tools.slice(0, 2)) {
       const utf8Bytes = Buffer.byteLength(JSON.stringify(tool), "utf8");
       expect(utf8Bytes).toBeLessThanOrEqual(MAX_COMPACT_TOOL_BYTES);
       expect(utf8Bytes).toBeLessThan(ANTIGRAVITY_EAGER_CUTOFF_BYTES);
+      expect(antigravityWrappedBytes(tool)).toBeLessThan(ANTIGRAVITY_EAGER_CUTOFF_BYTES);
       expect(tool.description).toMatch(/Connected: .+, \+\d+\.$/);
     }
+    expect(out.result.tools[2].description).not.toContain("Connected:");
 
-    const customSchemaProps = (out.result.tools[2].inputSchema as { properties: Record<string, Record<string, unknown>> }).properties;
+    const customSchemaProps = (out.result.tools[3].inputSchema as { properties: Record<string, Record<string, unknown>> }).properties;
     expect(customSchemaProps.headers).toEqual({ type: "object", additionalProperties: { type: "string" } });
     expect(customSchemaProps.toString).toEqual({ type: "string" });
     expect(customSchemaProps.mode).toEqual({ type: "object", enum: [{ description: "keep literal", default: 1 }] });

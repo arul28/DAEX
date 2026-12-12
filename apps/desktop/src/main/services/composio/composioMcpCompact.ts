@@ -81,7 +81,7 @@ const STRIPPED_SCHEMA_KEYS = new Set([
 const LITERAL_SCHEMA_KEYS = new Set(["enum", "const", "required"]);
 
 /** Composio names the person's connected apps inside its search description. */
-const CONNECTED_APPS_PATTERN = /connected the apps:\s*([^\n.]+)/i;
+const CONNECTED_APPS_PATTERN = /connected the apps:[ \t]*([^\r\n.]+)/i;
 
 type JsonObject = Record<string, unknown>;
 
@@ -137,13 +137,13 @@ function compactSchema(node: unknown, propertyDescriptions: Record<string, strin
   const requiredSet = Array.isArray(node.required)
     ? new Set(node.required.filter((entry): entry is string => typeof entry === "string"))
     : null;
-  const out: JsonObject = {};
+  const outEntries: Array<[string, unknown]> = [];
   for (const [key, value] of Object.entries(node)) {
     if (STRIPPED_SCHEMA_KEYS.has(key)) continue;
     // Strip boolean `additionalProperties` flags, but keep schema-valued ones (e.g. map value types).
     if (key === "additionalProperties" && typeof value === "boolean") continue;
     if (LITERAL_SCHEMA_KEYS.has(key)) {
-      out[key] = value;
+      outEntries.push([key, value]);
       continue;
     }
     if (key === "properties" && isObject(value)) {
@@ -155,12 +155,12 @@ function compactSchema(node: unknown, propertyDescriptions: Record<string, strin
         entries.push([name, description && isObject(compacted) ? { ...compacted, description } : compacted]);
       }
       if (depth > 0 && entries.length === 0) continue;
-      out.properties = Object.fromEntries(entries);
+      outEntries.push(["properties", Object.fromEntries(entries)]);
       continue;
     }
-    out[key] = compactSchema(value, propertyDescriptions, depth + 1);
+    outEntries.push([key, compactSchema(value, propertyDescriptions, depth + 1)]);
   }
-  return out;
+  return Object.fromEntries(outEntries);
 }
 
 /**
@@ -187,14 +187,16 @@ function descriptionWithConnectedApps(
   const full = `${baseDescription} Connected: ${apps.join(", ")}.`;
   if (fits(full)) return full;
 
-  const maxCount = Math.min(apps.length - 1, Math.max(0, Math.floor(maxDescriptionJsonBytes / 2)));
   // Keep as many whole app names as fit alongside a "+N" remainder count.
-  for (let count = maxCount; count >= 1; count -= 1) {
-    const remaining = apps.length - count;
-    const withMore = `${baseDescription} Connected: ${apps.slice(0, count).join(", ")}, +${remaining}.`;
-    if (fits(withMore)) return withMore;
+  // Adding an app grows length by >= 3 B (", " + name) while decrementing
+  // remaining drops at most 1 digit byte, so size is strictly increasing.
+  let best = baseDescription;
+  for (let count = 1; count < apps.length; count += 1) {
+    const withMore = `${baseDescription} Connected: ${apps.slice(0, count).join(", ")}, +${apps.length - count}.`;
+    if (!fits(withMore)) break;
+    best = withMore;
   }
-  return baseDescription;
+  return best;
 }
 
 function compactTool(tool: unknown): unknown {
@@ -202,16 +204,16 @@ function compactTool(tool: unknown): unknown {
   if (!Object.hasOwn(COMPACT_TOOLS, tool.name)) return tool;
   const compact = COMPACT_TOOLS[tool.name];
   const annotations = compactAnnotations(tool.annotations);
-  const baseTool: JsonObject = {
+  const compacted: JsonObject = {
     name: tool.name,
     description: compact.description,
     ...(tool.inputSchema !== undefined ? { inputSchema: compactSchema(tool.inputSchema, compact.properties) } : {}),
     ...(annotations ? { annotations } : {}),
   };
-  const description = tool.name === "COMPOSIO_SEARCH_TOOLS"
-    ? descriptionWithConnectedApps(baseTool, compact.description, tool.description)
-    : compact.description;
-  return description === baseTool.description ? baseTool : { ...baseTool, description };
+  if (tool.name === "COMPOSIO_SEARCH_TOOLS") {
+    compacted.description = descriptionWithConnectedApps(compacted, compact.description, tool.description);
+  }
+  return compacted;
 }
 
 /**

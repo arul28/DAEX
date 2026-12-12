@@ -60,7 +60,7 @@ one Mac — manages the seven **Mac apps** per Mac.
     types, enums, `required`) and non-default MCP permission hints, and moves
     their usage guidance into the `initialize` result's `instructions`. The
     search tool keeps as many whole connected app names as fit within the 670 B
-    UTF-8 budget (with a `,+N` suffix when truncated). Unknown tools pass
+    UTF-8 budget (with a `, +N` suffix when truncated). Unknown tools pass
     through untouched. Every harness saves the prompt bytes, and the tools stay
     under Antigravity's smallest-first eager cutoff (~717 B).
   - `main/services/macApps/macAppsService.ts`, `macAppsDomain.ts`: all seven
