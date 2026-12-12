@@ -88,6 +88,8 @@ export type SyncRosterPeerState = {
   rosterBaseline: Map<string, RosterProjectDigest>;
   /** A partial first snapshot holds this peer's deltas until this time. */
   rosterHoldUntilMs?: number;
+  /** Optional focused project id; while set, steady-state deltas cover only that project. */
+  rosterFocusProjectId?: string | null;
 };
 
 /** Chats per project in a partial first snapshot (the rest follow). */
@@ -357,8 +359,14 @@ function takeRosterResume(sinceSeq: unknown, identity: string | null): Map<strin
   return entry.baseline;
 }
 
+function normalizeRosterFocusProjectId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 export function createSyncRosterPeerState(): SyncRosterPeerState {
-  return { rosterSubscribed: false, rosterSeq: 0, rosterBaseline: new Map() };
+  return { rosterSubscribed: false, rosterSeq: 0, rosterBaseline: new Map(), rosterFocusProjectId: null };
 }
 
 /**
@@ -537,12 +545,16 @@ export function createSyncRosterFanout<P extends SyncRosterPeerState>(args: {
    * otherwise a peer with nothing changed gets no send and keeps its seq.
    */
   function sendDelta(peer: P, projects: SyncRosterProject[], digests: Map<string, RosterProjectDigest>, always: boolean): void {
+    const focusProjectId = peer.rosterFocusProjectId ?? null;
     const changed: SyncRosterProject[] = [];
     const patched: SyncRosterProjectPatch[] = [];
     const patches = args.acceptsChatPatches?.(peer) === true;
+    const nextBaseline = focusProjectId ? new Map(peer.rosterBaseline) : digests;
     for (const project of projects) {
+      if (focusProjectId && project.projectId !== focusProjectId) continue;
       const base = peer.rosterBaseline.get(project.projectId);
       const next = digests.get(project.projectId)!;
+      if (focusProjectId) nextBaseline.set(project.projectId, next);
       if (base?.digest === next.digest) continue;
       const patch = patches && base ? rosterProjectPatch(project, base, next) : null;
       if (patch) patched.push(patch);
@@ -550,7 +562,11 @@ export function createSyncRosterFanout<P extends SyncRosterPeerState>(args: {
     }
     const removed: string[] = [];
     for (const projectId of peer.rosterBaseline.keys()) {
-      if (!digests.has(projectId)) removed.push(projectId);
+      if (focusProjectId && projectId !== focusProjectId) continue;
+      if (!digests.has(projectId)) {
+        removed.push(projectId);
+        if (focusProjectId) nextBaseline.delete(projectId);
+      }
     }
     if (changed.length === 0 && patched.length === 0 && removed.length === 0 && !always) {
       // Nothing changed for this peer: skip the send WITHOUT advancing its
@@ -578,8 +594,8 @@ export function createSyncRosterFanout<P extends SyncRosterPeerState>(args: {
       return;
     }
     peer.rosterSeq = seq;
-    peer.rosterBaseline = digests;
-    rememberRosterResume(previousSeq, seq, resumeIdentity(peer), digests);
+    peer.rosterBaseline = nextBaseline;
+    rememberRosterResume(previousSeq, seq, resumeIdentity(peer), nextBaseline);
   }
 
   async function flush(): Promise<void> {
@@ -635,18 +651,43 @@ export function createSyncRosterFanout<P extends SyncRosterPeerState>(args: {
      * A `sinceSeq` this brain still holds for the same client resumes with a
      * delta; anything else gets a full snapshot.
      */
-    async subscribe(peer: P, requestId: string | null | undefined, sinceSeq?: unknown): Promise<void> {
+    async subscribe(
+      peer: P,
+      requestId: string | null | undefined,
+      sinceSeq?: unknown,
+      focusProjectId?: unknown,
+    ): Promise<void> {
       if (!args.provider) return;
+      const nextFocusProjectId = normalizeRosterFocusProjectId(focusProjectId);
+      // Same-socket in-place resume: tolerate an in-flight delta ahead of the
+      // client's `sinceSeq` in the same epoch because TCP delivers the prior
+      // delta to the client before this reply arrives.
+      const inPlaceResume = peer.rosterSubscribed
+        && typeof sinceSeq === "number"
+        && Number.isSafeInteger(sinceSeq)
+        && sinceSeq <= peer.rosterSeq
+        && Math.floor(sinceSeq / ROSTER_SEQ_EPOCH_SPAN) === Math.floor(peer.rosterSeq / ROSTER_SEQ_EPOCH_SPAN)
+        && peer.rosterBaseline.size > 0;
       peer.rosterSubscribed = true;
-      peer.rosterBaseline = new Map();
+      peer.rosterFocusProjectId = nextFocusProjectId;
+      if (!inPlaceResume) {
+        peer.rosterBaseline = new Map();
+      }
       ensureSafetyPoll();
       // A seq another live socket still extends cannot be resumed here: both
       // would write the same next seq with different baselines.
       const seqInUse = args.subscribers().some((other) => other !== peer && other.rosterSeq === sinceSeq);
-      const resumeBaseline = seqInUse ? null : takeRosterResume(sinceSeq, resumeIdentity(peer));
+      const resumeBaseline = inPlaceResume
+        ? null
+        : (seqInUse ? null : takeRosterResume(sinceSeq, resumeIdentity(peer)));
       const projects = await buildProjects();
-      if (projects == null) return;
+      if (projects == null || !peer.rosterSubscribed) return;
       const views = rosterViews(projects);
+      if (inPlaceResume && peer.rosterBaseline.size > 0) {
+        const view = viewFor(peer, views);
+        sendDelta(peer, view.projects, view.digests, true);
+        return;
+      }
       if (resumeBaseline && resumeBaseline.size > 0) {
         const view = viewFor(peer, views);
         peer.rosterSeq = sinceSeq as number;
@@ -690,6 +731,7 @@ export function createSyncRosterFanout<P extends SyncRosterPeerState>(args: {
     unsubscribe(peer: P): void {
       peer.rosterSubscribed = false;
       peer.rosterBaseline = new Map();
+      peer.rosterFocusProjectId = null;
       if (args.subscribers().length === 0) {
         stopSafetyPoll();
         clearFlushTimers();

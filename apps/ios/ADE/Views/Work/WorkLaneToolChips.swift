@@ -474,9 +474,12 @@ final class WorkLaneToolsModel: ObservableObject {
     guard !trimmed.isEmpty else { return }
     await refresh(laneId: trimmed, syncService: syncService)
     while !Task.isCancelled {
-      try? await Task.sleep(for: Self.refreshInterval)
+      let interval: Duration = (syncService.isCellularOrExpensivePath || syncService.prefersReducedSyncLoad)
+        ? .seconds(25)
+        : Self.refreshInterval
+      try? await Task.sleep(for: interval)
       guard !Task.isCancelled else { return }
-      guard !paused else { continue }
+      guard !paused, syncService.canSendLiveRequests() else { continue }
       await refresh(laneId: trimmed, syncService: syncService)
     }
   }

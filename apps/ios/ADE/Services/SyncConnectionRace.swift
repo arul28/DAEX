@@ -2,13 +2,13 @@ import Foundation
 
 enum SyncConnectionRaceTiming {
   static let candidateStaggerNanoseconds: UInt64 = 250_000_000
-  static let overallBudgetNanoseconds: UInt64 = 10_000_000_000
+  static let overallBudgetNanoseconds: UInt64 = 14_000_000_000
   /// Overall budget when the machine being dialled is asleep.
   ///
   /// Dialling IS the wake, so this clock starts before the Mac has begun to
   /// bring its network stack back: a MacBook waking from clamshell sleep was
   /// measured at 16s of wall time from the first dial to a usable relay bridge.
-  /// Under the standard 10s budget a sleeping Mac could essentially never be
+  /// Under the standard budget a sleeping Mac could essentially never be
   /// reached on the first tap, and the attempt died blaming the relay for a
   /// bridge that was still being built.
   ///
@@ -18,21 +18,23 @@ enum SyncConnectionRaceTiming {
   static let wakeOverallBudgetNanoseconds: UInt64 = 25_000_000_000
   static let maximumCandidateCount = 3
   /// Deadline for the relay's `{t:"accepted",v:2}` frame. The Worker sends it
-  /// the moment `/connect` is served, before any host signaling, so this window
-  /// only has to cover the WebSocket upgrade itself.
-  static let relayAcceptedNegotiationNanoseconds: UInt64 = 350_000_000
+  /// the moment `/connect` is served, before any host signaling, but on weak
+  /// cellular links (two-bar 5G/LTE) a cold edge upgrade + first frame can
+  /// exceed 350ms; 2s avoids false timeouts and unnecessary legacy redials
+  /// while staying well inside the ready and overall budgets.
+  static let relayAcceptedNegotiationNanoseconds: UInt64 = 2_000_000_000
   /// Budget for `ready` once `accepted` has arrived. `accepted` already proves
   /// the relay is live and the host is registered, so the remaining wait covers
   /// a cold Durable Object waking, dialing the host pipe and the local port —
-  /// far more than the 350ms `accepted` window, which is why a cold endpoint
-  /// used to be redialed on principle.
+  /// far more than the `accepted` window, which is why a cold endpoint used to
+  /// be redialed on principle.
   ///
   /// It must stay strictly under `overallBudgetNanoseconds`: a relay that
   /// accepts and then never bridges has to fail *inside* the race, so the
   /// candidate is recorded as a failed endpoint and its concurrency slot and
   /// dial key are freed. If the race budget expired first, that endpoint would
   /// never accumulate a failure streak and would keep leading the plan.
-  static let relayReadyAfterAcceptedNanoseconds: UInt64 = 7_000_000_000
+  static let relayReadyAfterAcceptedNanoseconds: UInt64 = 11_000_000_000
   /// The same window while a machine is waking. Held under
   /// `wakeOverallBudgetNanoseconds` for exactly the reason above: the candidate
   /// must fail inside the race so its endpoint records the failure.

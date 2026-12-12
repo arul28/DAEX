@@ -105,8 +105,9 @@ struct FilesRootScreen: View {
   @ViewBuilder
   var filesNoWorkspaceState: some View {
     let needsPairing = syncService.activeHostProfile == nil
-    let isDisconnected = needsPairing || filesStatus.phase == .disconnected || syncService.connectionState.isHostUnreachable
-    let failure = errorMessage ?? filesStatus.lastError
+    let isConnecting = syncService.connectionState == .connecting
+    let isDisconnected = needsPairing || (!isConnecting && (filesStatus.phase == .disconnected || syncService.connectionState.isHostUnreachable))
+    let failure = isConnecting ? nil : (errorMessage ?? filesStatus.lastError)
     let actionTitle = needsPairing ? "Open Settings" : (isDisconnected ? "Reconnect" : "Refresh Files")
     ADEEmptyStateView(
       symbol: isDisconnected ? "wifi.slash" : (failure == nil ? "folder" : "exclamationmark.triangle.fill"),

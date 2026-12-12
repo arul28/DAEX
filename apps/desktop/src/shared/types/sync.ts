@@ -1653,6 +1653,13 @@ export type SyncRosterProjectPatch = {
 export type SyncRosterSubscribePayload = {
   /** Last seq the client holds; lets the host send a delta instead of a snapshot. */
   sinceSeq?: number | null;
+  /**
+   * Optional project id the client is currently viewing. While set, steady-state
+   * `roster_delta` updates are scoped to this project while other projects'
+   * baselines stay untouched; clearing it via `roster_subscribe { sinceSeq, focusProjectId: null }`
+   * catches up every other project in one delta. Older hosts ignore this field.
+   */
+  focusProjectId?: string | null;
 };
 
 export type SyncRosterUnsubscribePayload = Record<string, never>;

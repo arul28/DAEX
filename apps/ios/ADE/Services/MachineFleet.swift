@@ -97,8 +97,24 @@ final class MachineFleet: ObservableObject {
   }
 
   /// How long a machine that lost its link keeps its rows listed, so a short
-  /// reconnect does not make the lists flicker.
+  /// reconnect does not make the lists flicker. Longer on cellular/expensive
+  /// links where a single reconnect over 2-bar 5G+ can take 10–25 s.
   static let workListReconnectWindow: TimeInterval = 20
+  static let cellularWorkListReconnectWindow: TimeInterval = 45
+
+  /// Active reconnect window for the current network path.
+  var effectiveWorkListReconnectWindow: TimeInterval {
+    syncService?.isCellularOrExpensivePath == true
+      ? Self.cellularWorkListReconnectWindow
+      : Self.workListReconnectWindow
+  }
+
+  /// Max fleet sockets started simultaneously on cellular/expensive links so
+  /// foreground resume does not unleash 7 parallel TLS+Relay handshakes
+  /// competing with the focused machine over weak 5G/LTE.
+  private static let maxConcurrentCellularDials = 2
+  private static let cellularDialStaggerNanoseconds: UInt64 = 450_000_000
+  private var staggeredDialTask: Task<Void, Never>?
 
   /// The machines whose work the project's lists show: live ones, ones inside
   /// the reconnect window, and ADE Cloud computers the user did not disconnect.
@@ -223,7 +239,17 @@ final class MachineFleet: ObservableObject {
       .removeDuplicates()
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
-        MainActor.assumeIsolated { self?.scheduleProjectMachinesUpdate() }
+        MainActor.assumeIsolated {
+          self?.scheduleProjectMachinesUpdate()
+          self?.syncFleetRosterFocusScope()
+        }
+      }
+      .store(in: &projectCancellables)
+    syncService.$projectHubPresented
+      .removeDuplicates()
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] _ in
+        MainActor.assumeIsolated { self?.syncFleetRosterFocusScope() }
       }
       .store(in: &projectCancellables)
     AccountProjectStore.shared.objectWillChange
@@ -240,6 +266,26 @@ final class MachineFleet: ObservableObject {
         MainActor.assumeIsolated { self?.scheduleProjectMachinesUpdate() }
       }
       .store(in: &projectCancellables)
+  }
+
+  /// Scope steady-state fleet `roster_delta` pushes to the open project's copy
+  /// on each machine while inside a project, and clear the scope on the Hub so
+  /// every other project catches up in one delta.
+  func syncFleetRosterFocusScope() {
+    guard let syncService else { return }
+    if syncService.shouldShowProjectHub {
+      for connection in connections.values {
+        connection.setRosterFocusProjectId(nil)
+      }
+      return
+    }
+    let repos = syncService.remoteReposForActiveProject()
+    let focusByMachine = Dictionary(repos.map { ($0.machineKey, $0.projectId) }, uniquingKeysWith: { first, _ in first })
+    for (key, connection) in connections {
+      // Only narrow when this machine holds a known copy of the active project;
+      // machines with no matching copy keep nil or stay quiet without losing Hub state.
+      connection.setRosterFocusProjectId(focusByMachine[key])
+    }
   }
 
   /// Recomputes the open project's machines once per run-loop turn.
@@ -351,6 +397,8 @@ final class MachineFleet: ObservableObject {
       }
       presenceRefreshTask?.cancel()
       presenceRefreshTask = nil
+      staggeredDialTask?.cancel()
+      staggeredDialTask = nil
       publish()
     } else {
       // Back in front: every machine reconnects, and the rows of one that was
@@ -424,6 +472,8 @@ final class MachineFleet: ObservableObject {
     connections.removeAll()
     presenceRefreshTask?.cancel()
     presenceRefreshTask = nil
+    staggeredDialTask?.cancel()
+    staggeredDialTask = nil
     presenceWatch = AccountPresenceWatch()
     accountOnlineKeys = []
     accountAwakeKeys = []
@@ -809,6 +859,9 @@ final class MachineFleet: ObservableObject {
     let wanted = wantedKeys
     let liveKeys = Set(order.filter { wanted.contains($0) }.prefix(liveOtherMachineLimit))
     let now = Date()
+    let staggerCellular = syncService.isCellularOrExpensivePath
+    var activeCellularDials = connections.values.filter(\.isActivelyDialing).count
+    var deferredCellularStart = false
     for key in order {
       guard let connection = connections[key] else { continue }
       let wantsLive = appActive && liveKeys.contains(key) && !blocked.contains(key)
@@ -821,12 +874,35 @@ final class MachineFleet: ObservableObject {
             continue
           }
         }
+        if staggerCellular, !connection.isRunning, !connection.isLive, key != requestedKey {
+          if activeCellularDials >= Self.maxConcurrentCellularDials {
+            deferredCellularStart = true
+            continue
+          }
+          activeCellularDials += 1
+        }
         connection.start()
       } else if connection.isRunning || connection.isLive {
         connection.stop(reason: liveKeys.contains(key) ? "Machine focused." : "Over the live machine limit.")
       }
     }
+    if deferredCellularStart {
+      scheduleStaggeredCellularDialWave()
+    } else {
+      staggeredDialTask?.cancel()
+      staggeredDialTask = nil
+    }
     publish(order: order, liveKeys: liveKeys)
+  }
+
+  private func scheduleStaggeredCellularDialWave() {
+    guard staggeredDialTask == nil else { return }
+    staggeredDialTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: Self.cellularDialStaggerNanoseconds)
+      guard let self, !Task.isCancelled else { return }
+      self.staggeredDialTask = nil
+      self.reconcile()
+    }
   }
 
   /// Pinned machines first (in the user's order), then the rest in the order
@@ -851,6 +927,11 @@ final class MachineFleet: ObservableObject {
     if lastPublishedPhase[connection.machineKey] != connection.phase {
       lastPublishedPhase[connection.machineKey] = connection.phase
       syncService?.fleetConnectionPhaseChanged(machineKey: connection.machineKey)
+      // A cellular dial finished (went live or failed): free its dial slot so
+      // any deferred machine starts without waiting for the next reconcile.
+      if connection.phase == .live || !connection.isRunning {
+        scheduleReconcile()
+      }
     }
     schedulePublish()
   }
@@ -934,7 +1015,7 @@ final class MachineFleet: ObservableObject {
           isDisconnectedByUser: userDisconnectedKeys.contains(key),
           notLiveSince: notLiveSince[key],
           now: now,
-          window: Self.workListReconnectWindow
+          window: effectiveWorkListReconnectWindow
         )
       )
     }
@@ -951,7 +1032,10 @@ final class MachineFleet: ObservableObject {
         $0.machineKey == $1.machineKey && $0.rosterRevision == $1.rosterRevision
       }
       machines = next
-      if rostersChanged { scheduleProjectMachinesUpdate() }
+      if rostersChanged {
+        scheduleProjectMachinesUpdate()
+        syncFleetRosterFocusScope()
+      }
       // If the focused machine is already offline past its reconnect window
       // and a fleet machine just came live (or published its matching roster),
       // trigger automatic failover without any polling timer.
@@ -1054,10 +1138,11 @@ final class MachineFleet: ObservableObject {
   /// Republishes when the first reconnect window among the listed machines
   /// ends, so their rows leave the lists then.
   private func scheduleReconnectWindowEnd(machines next: [Machine], now: Date) {
+    let window = effectiveWorkListReconnectWindow
     let end = next.compactMap { machine -> Date? in
       guard machine.listsWork, machine.state != .live, !machine.isCloud,
             let since = notLiveSince[machine.machineKey] else { return nil }
-      return since.addingTimeInterval(Self.workListReconnectWindow)
+      return since.addingTimeInterval(window)
     }.min()
     // Roster deltas publish often; the timer stays while its end stays.
     if end == reconnectWindowEnd, reconnectWindowTask != nil || end == nil { return }
