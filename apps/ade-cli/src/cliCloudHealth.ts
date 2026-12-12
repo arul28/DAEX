@@ -72,6 +72,7 @@ const CLOCK_SLACK_MS = 5_000;
 /** The wake itself may wait for the person's yes on a card (5 minutes) and the server's start. */
 const WAKE_CALL_TIMEOUT_MS = 10 * 60_000;
 const PROBE_TIMEOUT_MS = 15_000;
+const CLOUD_READ_TIMEOUT_MS = 30_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -154,9 +155,10 @@ export async function runMachineHealth(plan: MachineHealthPlan, deps: MachineHea
   /** The cloud computer by its id once known, so a renamed one stays the same computer. */
   let cloudSelector = plan.machine;
 
-  const readCloud = async (): Promise<Record<string, unknown> | null> => {
+  const readCloud = async (budgetMs = CLOUD_READ_TIMEOUT_MS): Promise<Record<string, unknown> | null> => {
     try {
-      const value = deps.unwrap(await deps.request("cloud.call", { action: "health", args: { machine: cloudSelector } }, { timeoutMs: 30_000 }));
+      const timeoutMs = Math.max(2_000, Math.min(CLOUD_READ_TIMEOUT_MS, budgetMs));
+      const value = deps.unwrap(await deps.request("cloud.call", { action: "health", args: { machine: cloudSelector } }, { timeoutMs }));
       return isRecord(value) ? value : null;
     } catch (error) {
       // `doctor --machine` may name a paired machine of your own: no cloud facts, still a probe.
@@ -272,7 +274,8 @@ export async function runMachineHealth(plan: MachineHealthPlan, deps: MachineHea
     if (line !== lastLine) say(line);
     lastLine = line;
     await sleep(Math.min(MACHINE_HEALTH_POLL_MS, Math.max(0, deadline - now())));
-    if (cloudSource) takeCloud(await readCloud().catch(() => null));
+    // Capped by what is left, so a slow status read never runs the wait long.
+    if (cloudSource) takeCloud(await readCloud(deadline - now()).catch(() => null));
   }
 }
 
