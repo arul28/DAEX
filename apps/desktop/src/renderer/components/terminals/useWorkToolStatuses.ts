@@ -294,6 +294,12 @@ const HOST_LABEL_OPTIONS = { stripWww: false, includePath: true, fallbackToRaw: 
 
 /** How long the picker is allowed to show skeleton lines before committing. */
 const STATUS_SETTLE_MS = 300;
+/**
+ * When a single tool tab (e.g. Git) is open on a remote machine, defer
+ * non-visible secondary tool-card probes briefly so `chat.openBundle` and the
+ * visible tool paint first, while header activity dots still catch up cleanly.
+ */
+const REMOTE_SECONDARY_STATUS_DEFER_MS = 350;
 
 function pluralize(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
@@ -696,12 +702,29 @@ export function useWorkToolStatuses(args: {
     offline,
   } = useNativeToolFeeds();
 
+  // When a single tool tab is open on a remote machine (not the picker), give
+  // the remote chat + active tool a 350 ms head-start before firing secondary
+  // background probes for non-visible tool cards / header activity dots.
+  const isRemoteSingleToolView = runtimePin?.kind === "remote" && activeTool != null;
+  const [secondaryProbesReady, setSecondaryProbesReady] = useState(!isRemoteSingleToolView);
+  useEffect(() => {
+    if (!enabled || !isRemoteSingleToolView) {
+      setSecondaryProbesReady(true);
+      return undefined;
+    }
+    setSecondaryProbesReady(false);
+    const timer = window.setTimeout(() => setSecondaryProbesReady(true), REMOTE_SECONDARY_STATUS_DEFER_MS);
+    return () => window.clearTimeout(timer);
+  }, [enabled, isRemoteSingleToolView, laneId, runtimePinKey]);
+  const secondaryEnabledFor = (toolId: WorkSidebarTab): boolean =>
+    enabled && !offline && (activeTool === null || activeTool === toolId || secondaryProbesReady);
+
   // The lane's screen: one `getStatus` per lane plus the service's own events.
   // The capability answer comes from the provider's cached read, so a host that
   // cannot run a display is never asked about one.
   const desktopTool = hostDesktopTool(context);
   const macDesktop = useMacDesktopToolStatus({
-    enabled: enabled && !offline,
+    enabled: secondaryEnabledFor(desktopTool),
     laneId,
     runtimePin,
     // One read serves both desktop tools: a host offers exactly one of them.
@@ -711,7 +734,7 @@ export function useWorkToolStatuses(args: {
 
   // The lane's dev servers, read from the lane's machine, so an empty Browser
   // still says something is ready to open.
-  const devServers = useLaneDevServers(laneId, runtimePin, enabled && !offline);
+  const devServers = useLaneDevServers(laneId, runtimePin, secondaryEnabledFor("browser"));
   // The store keeps the array's identity until a port or URL changes.
   const devServerPorts = useMemo(() => devServers.map((server) => server.port), [devServers]);
 
@@ -726,11 +749,11 @@ export function useWorkToolStatuses(args: {
   const appleDevice = useAppleLaneDeviceCard({
     laneId,
     runtimePin,
-    enabled: enabled && !offline && appleHostPossible,
+    enabled: secondaryEnabledFor("ios") && appleHostPossible,
     refreshKey: appleDeviceRefreshKey,
   });
   // The lane's Android emulator: every host can run one, so no platform gate.
-  const androidDevice = useAndroidLaneDeviceCard({ laneId, runtimePin, enabled: enabled && !offline, refreshKey: androidDeviceRefreshKey });
+  const androidDevice = useAndroidLaneDeviceCard({ laneId, runtimePin, enabled: secondaryEnabledFor("android"), refreshKey: androidDeviceRefreshKey });
 
   useEffect(() => {
     if (!enabled || offline || !canBrowser) setBrowserErrors(EMPTY_WORK_TOOL_ERRORS);

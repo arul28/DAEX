@@ -1,7 +1,7 @@
 import type { AdeRuntime } from "../../bootstrap";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { holdIdleReleaseAfterWake, noteProjectsOpenedWithoutClient, noteUserClientClosed, noteUserClientOpened } from "./brainIdleMemory";
+import { holdIdleReleaseAfterWake, noteDesktopQuitting, noteProjectsOpenedWithoutClient, noteUserClientClosed, noteUserClientOpened } from "./brainIdleMemory";
 
 /**
  * The brain's unattended release (`brainIdleMemory.ts`): while no desktop
@@ -118,6 +118,44 @@ describe("unattended agent release", () => {
     expect(releaseIdleCaches).toHaveBeenCalledTimes(1);
 
     noteUserClientOpened("desktop");
+    noteUserClientClosed("desktop", null);
+  });
+
+  it("reclaims idle provider runtimes and caches immediately on explicit desktop quit only when alone", () => {
+    const releaseQuietChatHistory = vi.fn();
+    const releaseMemory = vi.fn();
+    const releaseAllDraftWarmups = vi.fn();
+    const releaseUnattendedRuntimes = vi.fn(() => ({ released: 1, kept: 0 }));
+    const runtime = {
+      agentChatService: {
+        hasActiveWorkloads: () => false,
+        releaseQuietChatHistory,
+        releaseIdleStateCaches: vi.fn(),
+        releaseAllDraftWarmups,
+        releaseUnattendedRuntimes,
+      },
+      ptyService: { list: () => [] },
+      eventBuffer: { releaseRetained: vi.fn() },
+      db: { releaseMemory },
+      fileService: { releaseIdleCaches: vi.fn() },
+    } as unknown as AdeRuntime;
+    const sources = { listRuntimes: vi.fn(() => [runtime]) };
+
+    // Two desktop windows open: quitting one must not tear down the shared Brain's idle runtimes.
+    noteUserClientOpened("desktop");
+    noteUserClientOpened("desktop");
+    expect(noteDesktopQuitting(sources)).toEqual({ releasedAgents: 0, keptAgents: 0, releasedMemory: false });
+    expect(releaseUnattendedRuntimes).not.toHaveBeenCalled();
+
+    // Close the extra window so only the quitting window remains.
+    noteUserClientClosed("desktop", null);
+    const result = noteDesktopQuitting(sources);
+    expect(result).toEqual({ releasedAgents: 1, keptAgents: 0, releasedMemory: true });
+    expect(releaseAllDraftWarmups).toHaveBeenCalledWith("desktop_quit");
+    expect(releaseUnattendedRuntimes).toHaveBeenCalledWith(0);
+    expect(releaseQuietChatHistory).toHaveBeenCalledTimes(1);
+    expect(releaseMemory).toHaveBeenCalledTimes(1);
+
     noteUserClientClosed("desktop", null);
   });
 

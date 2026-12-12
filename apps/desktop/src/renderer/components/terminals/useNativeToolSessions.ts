@@ -76,6 +76,22 @@ export function asBuiltInBrowserStatus(value: unknown): BuiltInBrowserStatus | n
   return Array.isArray((value as { tabs?: unknown }).tabs) ? (value as BuiltInBrowserStatus) : null;
 }
 
+/**
+ * On a remote machine switch, give `chat.openBundle` a short head-start on the
+ * relay/LAN link so secondary native-tool status probes (`builtInBrowser`,
+ * `iosSimulator`, `appControl`) do not compete with initial transcript paint.
+ */
+const REMOTE_NATIVE_TOOL_PROBE_DEFER_MS = 180;
+
+function scheduleProbe(delayMs: number, run: () => void): () => void {
+  if (delayMs <= 0) {
+    run();
+    return () => {};
+  }
+  const timer = setTimeout(run, delayMs);
+  return () => clearTimeout(timer);
+}
+
 export function useNativeToolSessions(args: {
   /** The surface is on screen. Every feed is torn down when it is not. */
   enabled: boolean;
@@ -157,16 +173,20 @@ export function useNativeToolSessions(args: {
     let cancelled = false;
     const scope: NativeToolFeedScope = { isActive: () => !cancelled };
     const projectScope = browserViewRoot ? { projectRoot: browserViewRoot } : {};
-    void browser.getStatus(projectScope, runtimePinRef.current)
-      .then((status) => {
-        if (cancelled) return;
-        const next = asBuiltInBrowserStatus(status);
-        setBrowserStatus(next);
-        browserSettledRef.current?.(next);
-      })
-      .catch(() => {
-        if (!cancelled) setBrowserStatus(null);
-      });
+    const probeDelayMs = runtimePinRef.current?.kind === "remote" ? REMOTE_NATIVE_TOOL_PROBE_DEFER_MS : 0;
+    const cancelProbe = scheduleProbe(probeDelayMs, () => {
+      if (cancelled) return;
+      void browser.getStatus(projectScope, runtimePinRef.current)
+        .then((status) => {
+          if (cancelled) return;
+          const next = asBuiltInBrowserStatus(status);
+          setBrowserStatus(next);
+          browserSettledRef.current?.(next);
+        })
+        .catch(() => {
+          if (!cancelled) setBrowserStatus(null);
+        });
+    });
     const unsubscribe = browser.onEvent((event) => {
       const next = asBuiltInBrowserStatus((event as { status?: unknown }).status);
       if (next) setBrowserStatus(next);
@@ -174,6 +194,7 @@ export function useNativeToolSessions(args: {
     }, runtimePinRef.current);
     return () => {
       cancelled = true;
+      cancelProbe();
       unsubscribe();
     };
   }, [browserViewRoot, canBrowser, enabled, offline, runtimePinKey]);
@@ -187,17 +208,21 @@ export function useNativeToolSessions(args: {
     if (!iosSimulator?.getStatus || !iosSimulator.onEvent) return undefined;
     let cancelled = false;
     const scope: NativeToolFeedScope = { isActive: () => !cancelled };
-    void iosSimulator.getStatus(runtimePinRef.current)
-      .then((status) => {
-        if (cancelled) return;
-        setIosSession(status?.activeSession ?? null);
-        if (typeof status?.supported === "boolean") {
-          iosSupportedRef.current?.(status.supported);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setIosSession(null);
-      });
+    const probeDelayMs = runtimePinRef.current?.kind === "remote" ? REMOTE_NATIVE_TOOL_PROBE_DEFER_MS : 0;
+    const cancelProbe = scheduleProbe(probeDelayMs, () => {
+      if (cancelled) return;
+      void iosSimulator.getStatus(runtimePinRef.current)
+        .then((status) => {
+          if (cancelled) return;
+          setIosSession(status?.activeSession ?? null);
+          if (typeof status?.supported === "boolean") {
+            iosSupportedRef.current?.(status.supported);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setIosSession(null);
+        });
+    });
     const unsubscribe = iosSimulator.onEvent((event) => {
       if (event.type === "session-started" || event.type === "session-updated") {
         setIosSession(event.session ?? null);
@@ -208,6 +233,7 @@ export function useNativeToolSessions(args: {
     }, runtimePinRef.current);
     return () => {
       cancelled = true;
+      cancelProbe();
       unsubscribe();
     };
   }, [enabled, offline, runtimePinKey]);
@@ -224,13 +250,17 @@ export function useNativeToolSessions(args: {
     let cancelled = false;
     const scope: NativeToolFeedScope = { isActive: () => !cancelled };
     setAppControlSession(null);
-    void appControl.getStatus({ laneId }, pin)
-      .then((status) => {
-        if (!cancelled) setAppControlSession(status?.activeSession ?? null);
-      })
-      .catch(() => {
-        if (!cancelled) setAppControlSession(null);
-      });
+    const probeDelayMs = pin.kind === "remote" ? REMOTE_NATIVE_TOOL_PROBE_DEFER_MS : 0;
+    const cancelProbe = scheduleProbe(probeDelayMs, () => {
+      if (cancelled) return;
+      void appControl.getStatus({ laneId }, pin)
+        .then((status) => {
+          if (!cancelled) setAppControlSession(status?.activeSession ?? null);
+        })
+        .catch(() => {
+          if (!cancelled) setAppControlSession(null);
+        });
+    });
     const unsubscribe = appControl.onEvent((event) => {
       // One stream carries every lane's events; this feed is one lane's.
       if (event.laneId !== laneId) return;
@@ -243,6 +273,7 @@ export function useNativeToolSessions(args: {
     }, pin);
     return () => {
       cancelled = true;
+      cancelProbe();
       unsubscribe();
     };
   }, [canAppControl, enabled, laneId, offline, runtimePinKey]);
