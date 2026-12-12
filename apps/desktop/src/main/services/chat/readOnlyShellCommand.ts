@@ -79,7 +79,7 @@ const READ_ONLY_GH: ReadonlySet<string> = new Set([
   "repo view", "run view", "run list", "auth status", "release list", "release view", "search issues",
   "search prs", "search repos", "search code",
 ]);
-const GH_API_WRITING_OPTIONS = /^(-[^-]*[XfF]|--method|--field|--raw-field|--in)/;
+const GH_API_WRITING_OPTIONS = /^(-[^-]*[XfF]|--method|--field|--raw-field|--input)/;
 
 /**
  * ADE CLI reads: `<group> <verb>` (`<group> <sub> <verb>` for `github`).

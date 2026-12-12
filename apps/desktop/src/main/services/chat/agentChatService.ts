@@ -35938,11 +35938,17 @@ export function createAgentChatService(args: {
     const metadata = providerMetadata && typeof providerMetadata === "object" && !Array.isArray(providerMetadata)
       ? providerMetadata as Record<string, unknown>
       : {};
+    const hasPolicySandboxRoot = Boolean(managed.session.permissionPolicy?.sandboxRoot?.trim());
     if (pending.kind === "permissions") {
       const cwd = typeof metadata.cwd === "string" && metadata.cwd.trim().length
         ? metadata.cwd
         : managed.laneWorktreePath;
-      if (!codexPermissionsStayWithinRoot(codexContainmentRoot(managed), cwd, pending.permissions)) return;
+      if (!codexPermissionsStayWithinRoot(
+        codexContainmentRoot(managed),
+        cwd,
+        pending.permissions,
+        { allowNonFileSystem: !hasPolicySandboxRoot },
+      )) return;
       runtime.sendResponse(pending.requestId, {
         permissions: pending.permissions ?? {},
         scope: "turn",
@@ -35955,7 +35961,8 @@ export function createAgentChatService(args: {
         codexContainmentRoot(managed),
         cwd,
         metadata.additionalPermissions,
-        typeof metadata.command === "string" ? metadata.command : null,
+        hasPolicySandboxRoot && typeof metadata.command === "string" ? metadata.command : null,
+        { allowNonFileSystem: !hasPolicySandboxRoot },
       )) return;
       runtime.sendResponse(pending.requestId, {
         decision: mapApprovalDecisionForCodex("accept"),
@@ -49943,6 +49950,7 @@ export function createAgentChatService(args: {
         const planReadCwd = typeof params.cwd === "string" && params.cwd.trim().length
           ? params.cwd
           : managed.laneWorktreePath;
+        const hasPolicySandboxRoot = Boolean(managed.session.permissionPolicy?.sandboxRoot?.trim());
         if (
           shellInvocationIsReadOnly(params.command, process.platform, { programs: CODEX_PLAN_ESCALATION_PROGRAMS })
           && !permissionPolicyDeniesByFallback(managed.session)
@@ -49950,7 +49958,8 @@ export function createAgentChatService(args: {
             codexContainmentRoot(managed),
             planReadCwd,
             params.additionalPermissions,
-            params.command,
+            null,
+            { allowNonFileSystem: !hasPolicySandboxRoot },
           )
         ) {
           runtime.sendResponse(id, { decision: mapApprovalDecisionForCodex("accept") });
@@ -49967,13 +49976,15 @@ export function createAgentChatService(args: {
       const commandCwd = typeof params.cwd === "string" && params.cwd.trim().length
         ? params.cwd
         : managed.laneWorktreePath;
+      const hasPolicySandboxRoot = Boolean(managed.session.permissionPolicy?.sandboxRoot?.trim());
       if (
         codexSessionAutoAccepts(managed)
         && codexCommandApprovalStaysWithinRoot(
           codexContainmentRoot(managed),
           commandCwd,
           params.additionalPermissions,
-          params.command,
+          hasPolicySandboxRoot ? params.command : null,
+          { allowNonFileSystem: !hasPolicySandboxRoot },
         )
       ) {
         runtime.sendResponse(id, { decision: mapApprovalDecisionForCodex("accept") });
@@ -50146,12 +50157,14 @@ export function createAgentChatService(args: {
         });
         return;
       }
+      const hasPolicySandboxRoot = Boolean(managed.session.permissionPolicy?.sandboxRoot?.trim());
       if (
         codexSessionAutoAccepts(managed)
         && codexPermissionsStayWithinRoot(
           codexContainmentRoot(managed),
           params.cwd,
           params.permissions,
+          { allowNonFileSystem: !hasPolicySandboxRoot },
         )
       ) {
         runtime.sendResponse(id, {

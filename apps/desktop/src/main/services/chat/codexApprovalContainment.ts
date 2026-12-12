@@ -193,15 +193,19 @@ export function codexPermissionsStayWithinRoot(
   root: string,
   cwd: string | null | undefined,
   permissions: unknown,
+  options?: { allowNonFileSystem?: boolean },
 ): boolean {
   const permissionCwd = typeof cwd === "string" && cwd.trim().length ? cwd.trim() : root;
   if (!codexApprovalPathStaysWithinRoot(root, permissionCwd)) return false;
   const permissionRecord = asRecord(permissions);
   if (!permissionRecord) return permissions == null;
   // Fail closed on any non-filesystem escalation key (e.g. `network`, macOS
-  // entitlements) rather than treating absent `fileSystem` as contained.
-  for (const [key, value] of Object.entries(permissionRecord)) {
-    if (key !== "fileSystem" && value != null) return false;
+  // entitlements) when enforcing a host `permissionPolicy.sandboxRoot`. Legacy
+  // user Full-Auto chats opt in via `allowNonFileSystem: true`.
+  if (options?.allowNonFileSystem !== true) {
+    for (const [key, value] of Object.entries(permissionRecord)) {
+      if (key !== "fileSystem" && value != null) return false;
+    }
   }
   if (permissionRecord.fileSystem == null) return true;
   const fileSystemPermissions = asRecord(permissionRecord.fileSystem);
@@ -339,12 +343,13 @@ function codexCommandTextStaysWithinRoot(root: string, cwd: string, command: str
   return true;
 }
 
-/** A command execution: its working directory, command text, and any escalation it asks for. */
+/** A command execution: its working directory, optional command text, and any escalation it asks for. */
 export function codexCommandApprovalStaysWithinRoot(
   root: string,
   cwd: string | null | undefined,
   additionalPermissions: unknown,
   command?: string | null,
+  options?: { allowNonFileSystem?: boolean },
 ): boolean {
   if (!codexApprovalPathStaysWithinRoot(root, cwd)) return false;
   if (typeof command === "string" && command.trim().length > 0) {
@@ -352,5 +357,5 @@ export function codexCommandApprovalStaysWithinRoot(
     if (!codexCommandTextStaysWithinRoot(root, resolvedCwd, command)) return false;
   }
   return additionalPermissions == null
-    || codexPermissionsStayWithinRoot(root, cwd, additionalPermissions);
+    || codexPermissionsStayWithinRoot(root, cwd, additionalPermissions, options);
 }

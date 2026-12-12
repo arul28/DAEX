@@ -223,7 +223,9 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["gh api -iX DELETE repos/owner/repo/issues/1", false],
     ["gh api -if body=hi repos/owner/repo/issues/1/comments", false],
     ["gh api -iF query='mutation {}' graphql", false],
+    ["gh api --input payload.json repos/owner/repo", false],
     ["gh api -i repos/owner/repo", true],
+    ["gh api --include repos/owner/repo", true],
     ["echo \"unterminated", false],
     ["", false],
   ])("%j is read-only: %s", (command, readOnly) => {
