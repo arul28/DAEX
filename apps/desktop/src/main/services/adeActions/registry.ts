@@ -5568,7 +5568,24 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
       ...args,
       laneId: args?.laneId ?? (typeof args?.root === "string" ? runtime.laneService?.getLaneIdForPath(args.root) : null),
     })),
-    control: guarded(service.control),
+    control: guarded((args: Parameters<CloudPhoneService["control"]>[0]) => {
+      const projectRoot = runtime.projectRoot ? path.resolve(runtime.projectRoot) : null;
+      const requestedRoot = typeof args?.root === "string" && args.root.trim() ? path.resolve(args.root.trim()) : null;
+      // Always anchor authorization at the independently trusted `runtime.projectRoot` so a caller-supplied
+      // subdir symlink (`project/link`) can never become the trusted root (#3).
+      if (projectRoot && requestedRoot && !isPathInside(requestedRoot, projectRoot)) {
+        return Promise.reject(new CloudPhoneError("StoreKit source directory escapes the authorized workspace directory.", "bad_request"));
+      }
+      const authorizedRoot = projectRoot ?? requestedRoot;
+      const rawValue = typeof args?.value === "string" ? args.value : undefined;
+      const resolvedValue = rawValue && projectRoot && requestedRoot && !path.isAbsolute(rawValue)
+        && args?.action === "storekit"
+        && !/^(?:disable|clear|status)$/i.test(rawValue.trim())
+        && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawValue.trim())
+        ? path.resolve(requestedRoot, rawValue)
+        : rawValue;
+      return service.control(args ? { ...args, ...(resolvedValue !== undefined ? { value: resolvedValue } : {}), ...(authorizedRoot ? { root: authorizedRoot } : {}) } : args);
+    }),
     logs: guarded(service.logs),
     runTests: guarded(service.runTests),
     perf: guarded(service.perf),

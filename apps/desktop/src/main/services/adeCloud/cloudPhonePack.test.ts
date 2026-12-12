@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { crc32, gunzipSync, inflateRawSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
-import { appDigest, packApp, packAppZip, packProject } from "./cloudPhonePack";
+import { appDigest, classifyProjectEntry, detectCleanGitRemote, packApp, packAppZip, packProject } from "./cloudPhonePack";
 
 /** One archive member: its type (`file` or `link`), mode bits, bytes, or a link's target. */
 type Member = { type: "file" | "link"; mode: number; data: Buffer; link: string };
@@ -238,4 +238,47 @@ describe("packApp: what goes up runs on the phone", () => {
       expect(await appDigest(path.join(out, "Demo.app"))).toBe(await appDigest(app));
     }
   }, 30_000);
+
+  it.skipIf(process.platform === "win32")("classifies untracked real symlinks as links on Windows and rejects escaping symlink targets", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pack-symlink-"));
+    dirs.push(dir);
+    const repo = path.join(dir, "repo");
+    fs.mkdirSync(path.join(repo, "sub"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "target.txt"), "inside");
+    fs.writeFileSync(path.join(dir, "outside.txt"), "secret");
+    fs.symlinkSync("../target.txt", path.join(repo, "sub", "ok-link"));
+    fs.symlinkSync("../../outside.txt", path.join(repo, "sub", "escape-link"));
+
+    // Even with no git index mode (untracked), Windows packing must classify a real symlink as link.
+    const ok = await classifyProjectEntry(repo, "sub/ok-link", undefined, "win32");
+    expect(ok.kind).toBe("symlink");
+    if (ok.kind === "symlink") expect(ok.target).toBe("../target.txt");
+
+    // Escaping symlink must be rejected on every platform.
+    await expect(classifyProjectEntry(repo, "sub/escape-link", undefined, "win32")).rejects.toThrow(/escaping|outside/i);
+  });
+
+  it("detectCleanGitRemote refuses fast sync when status.showUntrackedFiles=no hides an untracked file", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-pack-git-clean-"));
+    dirs.push(dir);
+    const repo = path.join(dir, "repo");
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    execFileSync("git", ["config", "status.showUntrackedFiles", "no"], { cwd: repo });
+    execFileSync("git", ["remote", "add", "origin", "https://github.com/example/demo.git"], { cwd: repo });
+    fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+    execFileSync("git", ["add", "README.md"], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+    const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+    // Create fake origin/main ref at HEAD so branch --contains passes.
+    execFileSync("git", ["update-ref", "refs/remotes/origin/main", sha], { cwd: repo });
+
+    expect(await detectCleanGitRemote(repo)).toEqual({ url: "https://github.com/example/demo", ref: sha });
+
+    // Adding an untracked file must disable /sync/git despite status.showUntrackedFiles=no.
+    fs.writeFileSync(path.join(repo, "NewFile.swift"), "struct NewFile {}\n");
+    expect(await detectCleanGitRemote(repo)).toBeNull();
+  });
 });

@@ -12449,9 +12449,15 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
     };
   }
   if (sub === "start" || sub === "create") {
+    // Separate arguments at `--` BEFORE parsing any DAEX shell/provider flags so flags belonging to
+    // the remote/child command (e.g. `daex asc ... --profile foo`) are never parsed as DAEX options.
+    const startupCommandArgs = takeArgsAfterTerminator(args);
     const provider = readValue(args, ["--provider", "--profile"]);
     if (provider) {
-      return buildCliSessionStartPlan(args, provider);
+      return buildCliSessionStartPlan(
+        startupCommandArgs ? [...args, "--", ...startupCommandArgs] : args,
+        provider,
+      );
     }
     const laneId = readLaneId(args);
     const chatSessionId = asString(
@@ -12462,7 +12468,6 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
         "--session-id",
       ]) ?? process.env.ADE_CHAT_SESSION_ID,
     );
-    const startupCommandArgs = takeArgsAfterTerminator(args);
     const startupCommand = startupCommandArgs
       ? startupCommandArgs.map(shellEscapeToken).join(" ")
       : readValue(args, ["--command", "-c"]);
@@ -12612,6 +12617,7 @@ function buildCliSessionStartPlan(
   args: string[],
   providerArg?: string,
 ): CliPlan {
+  const promptArgs = takeArgsAfterTerminator(args);
   const laneId = requireValue(readLaneId(args), "laneId");
   const rawProvider = requireValue(
     providerArg ??
@@ -12622,7 +12628,6 @@ function buildCliSessionStartPlan(
   const launchOpts = { allowShell: true };
   const provider = requireLaunchProfile(rawProvider, launchOpts);
   if (!provider) throw new CliUsageError(`Pass ${REQUIRED_VALUE_HINTS.launchProvider}.`);
-  const promptArgs = takeArgsAfterTerminator(args);
   const initialInput = promptArgs
     ? promptArgs.join(" ").trim()
     : readValue(args, ["--message", "--prompt", "--initial-input"]);
@@ -48049,7 +48054,8 @@ function createLinkEnvelopeResolver(
       if (prNumber && prNumber > 0) envelope.prNumber = prNumber;
       if (linearIssue) envelope.linearIssue = linearIssue;
       return Object.keys(envelope).length > 0 ? envelope : null;
-    } catch {
+    } catch (error) {
+      if (options.machine?.trim()) throw error;
       return null;
     } finally {
       if (connection) await Promise.resolve(connection.close()).catch(() => undefined);
@@ -48062,6 +48068,7 @@ function createLinkOwnershipResolver(
   options: GlobalOptions,
 ): (target: OwnedDeeplinkTarget) => Promise<DeeplinkOwnership | null> {
   return async (target) => {
+    const targetedMachine = options.machine?.trim() || null;
     // A run link names this project only through its chat; the brain has no
     // other check for a run, so one without a chat stays unowned.
     if (target.kind === "automation-run" && !target.sessionId) return null;
@@ -48077,15 +48084,26 @@ function createLinkOwnershipResolver(
           : target.kind === "automation-run"
             ? { sessionId: target.sessionId ?? "" }
             : target.repoOwner && target.repoName ? { repo: `${target.repoOwner}/${target.repoName}` } : {};
-      const own = parseDeeplinkOwnership(
-        unwrapToolResult(await linked.call("get_link_ownership", subject).catch(() => null)),
-      );
+      const rawOwnership = targetedMachine
+        ? await linked.call("get_link_ownership", subject)
+        : await linked.call("get_link_ownership", subject).catch(() => null);
+      const own = parseDeeplinkOwnership(unwrapToolResult(rawOwnership));
       if (own) return own;
-    } catch {
+      if (targetedMachine) {
+        const projectHint = options.machineProject?.trim() ? ` (project "${options.machineProject.trim()}")` : "";
+        throw new CliExecutionError(
+          `Could not resolve link ownership on machine "${targetedMachine}"${projectHint}: target was not found in that project.`,
+          { machine: targetedMachine },
+        );
+      }
+    } catch (error) {
+      if (targetedMachine) throw error;
       // No brain for this folder: the chat may still be found below.
     } finally {
       if (connection) await Promise.resolve(connection.close()).catch(() => undefined);
     }
+    // Account-wide fallback is disabled when `--machine` explicitly targets a machine.
+    if (targetedMachine) return null;
     // A chat this folder's project does not hold (another project here, or
     // another machine): its machine and project from where it lives, so the
     // link opens it in the app instead of as a web page.
@@ -49778,6 +49796,7 @@ async function runParsedCli(
         const result = await runDeeplinkCommandAsync(plan.rest, {
           resolveEnvelope: createLinkEnvelopeResolver(parsed.options),
           resolveOwnership: createLinkOwnershipResolver(parsed.options),
+          strictResolution: Boolean(parsed.options.machine?.trim()),
         });
         return { output: result.output, exitCode: result.exitCode };
       } catch (error) {
@@ -49929,6 +49948,9 @@ async function runParsedCli(
       const remoteMachine = parsed.options.machine?.trim() || null;
       if (remoteMachine) {
         const ascArgv = [BRAND.CLI, "asc", ...plan.rest];
+        if (ascArgv.length > 1_000) {
+          throw new CliUsageError(`Remote ${BRAND.CLI} asc command exceeds the 1,000-argument limit.`);
+        }
         const shellPlan = buildShellPlan(
           ["start", "--wait", "--", ...ascArgv],
           true,

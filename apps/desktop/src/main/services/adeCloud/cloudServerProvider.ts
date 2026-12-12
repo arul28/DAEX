@@ -839,22 +839,73 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       return { stopped: answer?.stopped === true };
     },
 
-    async phoneCall(input: CloudPhoneCallRequest, options?: { timeoutMs?: number }): Promise<{ status: number; type: string | null; body: Buffer }> {
+    async capturePhoneTunnelTeardown(input: { phoneId: string; slot?: string }) {
       const base = deps.baseUrl()?.replace(/\/+$/, "");
       if (!base) throw new CloudProviderError(`${BRAND.NAME}'s account service isn't set up on this computer.`, "network", 0);
       const token = await accountToken();
+      const slotOpt = input.slot && input.slot !== "default" ? { slot: input.slot } : {};
+      return {
+        revokeRelay: async (relayId: string): Promise<void> => {
+          await fetcher(`${base}${CLOUD_PATHS.phoneTunnel}`, {
+            method: "POST",
+            headers: { accept: "application/json", authorization: `Bearer ${token}`, "content-type": "application/json" },
+            body: JSON.stringify({ action: "revoke", phoneId: input.phoneId, relayId, ...slotOpt }),
+            signal: AbortSignal.timeout(15_000),
+            redirect: "error",
+          });
+        },
+        tunnelStop: async (body: Record<string, unknown>): Promise<void> => {
+          await fetcher(`${base}${CLOUD_PATHS.phoneCall}`, {
+            method: "POST",
+            headers: { accept: "*/*", authorization: `Bearer ${token}`, "content-type": "application/json" },
+            body: JSON.stringify({ phoneId: input.phoneId, action: "proxy.tunnel_stop", body, ...slotOpt }),
+            signal: AbortSignal.timeout(15_000),
+            redirect: "error",
+          });
+        },
+      };
+    },
+
+    async phoneCall(input: CloudPhoneCallRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<{ status: number; type: string | null; body: Buffer }> {
+      const base = deps.baseUrl()?.replace(/\/+$/, "");
+      if (!base) throw new CloudProviderError(`${BRAND.NAME}'s account service isn't set up on this computer.`, "network", 0);
+      const deadline = Date.now() + Math.max(1, options?.timeoutMs ?? 150_000);
+      const totalTimeoutSignal = AbortSignal.timeout(Math.max(1, deadline - Date.now()));
+      const signal = options?.signal ? AbortSignal.any([totalTimeoutSignal, options.signal]) : totalTimeoutSignal;
       let response: Response;
       try {
+        const token = await new Promise<string>((resolve, reject) => {
+          if (signal.aborted) {
+            reject(signal.reason ?? new Error("aborted"));
+            return;
+          }
+          const onAbort = () => reject(signal.reason ?? new Error("aborted"));
+          signal.addEventListener("abort", onAbort, { once: true });
+          accountToken().then(
+            (value) => {
+              signal.removeEventListener("abort", onAbort);
+              resolve(value);
+            },
+            (err) => {
+              signal.removeEventListener("abort", onAbort);
+              reject(err);
+            },
+          );
+        });
+        if (Date.now() >= deadline || signal.aborted) {
+          throw new Error("timed out");
+        }
         response = await fetcher(`${base}${CLOUD_PATHS.phoneCall}`, {
           method: "POST",
           headers: { accept: "*/*", authorization: `Bearer ${token}`, "content-type": "application/json" },
           body: JSON.stringify(input),
-          signal: AbortSignal.timeout(options?.timeoutMs ?? 150_000),
+          signal,
           redirect: "error",
         });
         // Bytes as they are: a screenshot's PNG, a recording's video, or JSON.
         return { status: response.status, type: response.headers.get("content-type"), body: Buffer.from(await response.arrayBuffer()) };
       } catch (error) {
+        if (error instanceof CloudProviderError) throw error;
         throw markExpected(
           new CloudProviderError(`Could not reach ${BRAND.CLOUD_NAME}: ${error instanceof Error ? error.message : String(error)}`, "network", 0),
           "network",

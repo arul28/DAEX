@@ -77,9 +77,23 @@ export type PhoneProviderServer = {
    * anyway: a 5xx or a timeout to the start itself, or a success it couldn't
    * read. Any other status says no phone was made (`definitelyRefused`).
    */
-  start(env: CloudEnv, input: { userId: string; label: string; slot: string; device: CloudPhoneDevice | undefined; minutes: number; lastPhoneId: string | null; now: number }): Promise<{ session: PhoneSession; reused: boolean } | Response>;
+  start(
+    env: CloudEnv,
+    input: {
+      userId: string;
+      label: string | null;
+      slot: string;
+      device: CloudPhoneDevice | undefined;
+      minutes: number;
+      lastPhoneId: string | null;
+      now: number;
+      idempotencyKey?: string;
+      reservationDevice?: CloudPhoneDevice | null;
+      recovering?: boolean;
+    },
+  ): Promise<{ session: PhoneSession; reused: boolean } | Response>;
   /** Extends a running phone session by `minutes` (NoMac's `/extend`); absent when the server owns the time limit directly. */
-  extend?(env: CloudEnv, userId: string, phoneId: string, minutes: number): Promise<{ ok: true; session?: PhoneSession | null } | { ok: false; atLongest?: boolean; status: number; code: string }>;
+  extend?(env: CloudEnv, userId: string, phoneId: string, minutes: number, idempotencyKey?: string): Promise<{ ok: true; session?: PhoneSession | null } | { ok: false; atLongest?: boolean; status: number; code: string }>;
   /** One phone as the provider answers it now, or null when it can't be read. */
   read(env: CloudEnv, userId: string, phoneId: string, where: PhoneWhere): Promise<PhoneRead | null>;
   /**
@@ -92,7 +106,7 @@ export type PhoneProviderServer = {
   /** What a brain drives the started phone with (`CloudPhoneStart`'s `token` and `apiBase`). */
   startAnswer(env: CloudEnv, session: PhoneSession, userId: string, now: number): Promise<Pick<CloudPhoneStart, "token" | "apiBase"> | Response>;
   /** A view link for the live phone. */
-  view(env: CloudEnv, input: { userId: string; phone: { id: string; ref: string | null }; label: string; control: boolean; origin: string; now: number }): Promise<CloudPhoneView | Response>;
+  view(env: CloudEnv, input: { userId: string; phone: { id: string; ref: string | null }; label: string | null; control: boolean; origin: string; now: number }): Promise<CloudPhoneView | Response>;
   /** `POST /cloud/phone/call` for a provider with no per-phone token (Revyl); absent: the phone takes its calls directly. */
   call?: (env: CloudEnv, userId: string, phone: { id: string; ref: string | null }, body: Record<string, unknown>, now: number) => Promise<Response>;
   /**

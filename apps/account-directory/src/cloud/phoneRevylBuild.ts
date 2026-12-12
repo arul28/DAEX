@@ -194,12 +194,13 @@ function expoInstallSteps(): string[] {
   const lockfiles = NODE_LOCKFILES.join(" ");
   return [
     "export CI=1",
-    "APP=$(pwd)",
+    'ARCHIVE_ROOT="${ARCHIVE_ROOT:-$ROOT}"',
+    'APP="${APP_DIR:-$(pwd)}"',
     "LOCKDIR=$APP",
     "LOCK=",
-    // The nearest lockfile, from the app's folder up to the upload's top (or parent workspace): a workspace's app installs from its root.
+    // The nearest lockfile, from the app's folder up to the archive root: a monorepo's app installs from its workspace root.
     "D=$APP",
-    `while [ -z "$LOCK" ]; do for f in ${lockfiles}; do if [ -f "$D/$f" ]; then LOCK=$f; LOCKDIR=$D; break; fi; done; if [ "$D" = "$ROOT" ] || [ "$D" = / ]; then break; fi; D=$(dirname "$D"); done`,
+    `while [ -z "$LOCK" ]; do for f in ${lockfiles}; do if [ -f "$D/$f" ]; then LOCK=$f; LOCKDIR=$D; break; fi; done; if [ "$D" = "$ARCHIVE_ROOT" ] || [ "$D" = / ]; then break; fi; D=$(dirname "$D"); done`,
     'cd "$LOCKDIR"',
     'case "$LOCK" in bun.lock|bun.lockb) PM=bun ;; pnpm-lock.yaml) PM=pnpm ;; yarn.lock) PM=yarn ;; package-lock.json|npm-shrinkwrap.json) PM=npm ;; *) PM=npm-install ;; esac',
     // A package manager the image lacks (bun, pnpm, yarn; corepack left Node in 25) runs through npx instead.
@@ -223,17 +224,18 @@ function expoNativeSteps(): string[] {
   const lockfiles = NODE_LOCKFILES.join(" ");
   return [
     "export CI=1",
-    "APP=$(pwd)",
+    'ARCHIVE_ROOT="${ARCHIVE_ROOT:-$ROOT}"',
+    'APP="${APP_DIR:-$(pwd)}"',
     "LOCKDIR=$APP",
     "D=$APP",
-    `while true; do FOUND=; for f in ${lockfiles}; do if [ -f "$D/$f" ]; then FOUND=$f; LOCKDIR=$D; break; fi; done; if [ -n "$FOUND" ] || [ "$D" = "$ROOT" ] || [ "$D" = / ]; then break; fi; D=$(dirname "$D"); done`,
+    `while true; do FOUND=; for f in ${lockfiles}; do if [ -f "$D/$f" ]; then FOUND=$f; LOCKDIR=$D; break; fi; done; if [ -n "$FOUND" ] || [ "$D" = "$ARCHIVE_ROOT" ] || [ "$D" = / ]; then break; fi; D=$(dirname "$D"); done`,
     'EXPO=./node_modules/.bin/expo',
     'if [ ! -x "$EXPO" ]; then EXPO="$LOCKDIR/node_modules/.bin/expo"; fi',
     "if [ -z \"$(find ios -maxdepth 1 -name '*.xcodeproj' 2>/dev/null | head -n 1)\" ]; then",
     '  echo "DAEX: the upload has no iOS project; generating it (expo prebuild)."',
-    '  if [ -d ios/Pods ]; then rm -rf "$ROOT/.ade-pods"; mv ios/Pods "$ROOT/.ade-pods"; fi',
+    '  if [ -d ios/Pods ]; then rm -rf "$ARCHIVE_ROOT/.ade-pods"; mv ios/Pods "$ARCHIVE_ROOT/.ade-pods"; fi',
     '  if [ -x "$EXPO" ]; then "$EXPO" prebuild --platform ios --no-install; else npx expo prebuild --platform ios --no-install; fi',
-    '  if [ -d "$ROOT/.ade-pods" ]; then rm -rf ios/Pods; mv "$ROOT/.ade-pods" ios/Pods; fi',
+    '  if [ -d "$ARCHIVE_ROOT/.ade-pods" ]; then rm -rf ios/Pods; mv "$ARCHIVE_ROOT/.ade-pods" ios/Pods; fi',
     "fi",
     // Sourced by Xcode's script phases: quoted, so a path with a space stays one.
     "printf \"export NODE_BINARY='%s'\\n\" \"$(command -v node)\" > ios/.xcode.env.local",
@@ -265,7 +267,7 @@ export function projectSteps(input: Pick<RevylBuildInput, "sub" | "scheme" | "ex
     ? "if [ -z \"$SCHEME\" ]; then if [ -n \"$WS\" ]; then SCHEME=$(basename \"$WS\" .xcworkspace); else SCHEME=$(basename \"$PJ\" .xcodeproj); fi; fi"
     : "if [ -z \"$SCHEME\" ]; then SCHEME=$(xcodebuild \"$@\" -list 2>/dev/null | awk '/Schemes:/{f=1;next} f&&NF{sub(/^ +/,\"\");print;exit}'); fi";
   return [
-    `cd ${shellQuote(folder)}`,
+    ...(input.expo ? expoDirectorySteps(folder, false) : [`cd ${shellQuote(folder)}`]),
     ...find,
     "if [ -n \"$WS\" ]; then set -- -workspace \"$WS\"; elif [ -n \"$PJ\" ]; then set -- -project \"$PJ\"; else echo 'No Xcode workspace or project found to build. Pass --path <folder>: the folder inside the project with the .xcodeproj or .xcworkspace.' >&2; exit 65; fi",
     `SCHEME=${shellQuote(input.scheme ?? "")}`,
@@ -385,24 +387,64 @@ export function buildCaches(input: Pick<RevylBuildInput, "sub" | "cacheKey" | "l
   return caches;
 }
 
+/**
+ * Resolves explicit archive-root (`ARCHIVE_ROOT`) and application-root (`APP_DIR`) paths
+ * deterministically from whether `source_subdir` was passed to Revyl (`startedInSubdir`):
+ * - When `startedInSubdir` is true (Expo Debug with `source_subdir`), check the trailing
+ *   `<root>/<folder>` suffix contract FIRST so a nested directory of the same relative name
+ *   cannot hijack cwd.
+ * - When `startedInSubdir` is false (no `source_subdir`), the runner starts at archive root,
+ *   so `ARCHIVE_ROOT="$ROOT"` and `APP_DIR="$ROOT/<folder>"` unambiguously.
+ */
+function expoDirectorySteps(folder: string, startedInSubdir: boolean): string[] {
+  if (folder === ".") {
+    return ['ARCHIVE_ROOT="$ROOT"', 'APP_DIR="$ROOT"', 'cd "$APP_DIR"'];
+  }
+  const parentsUp = folder.split("/").map(() => "..").join("/");
+  const quotedFolder = shellQuote(folder);
+  const quotedParentsUp = shellQuote(parentsUp);
+  if (!startedInSubdir) {
+    return [
+      'ARCHIVE_ROOT="$ROOT"',
+      `APP_DIR="$ROOT/"${quotedFolder}`,
+      `if [ ! -d "$APP_DIR" ]; then echo "Missing app folder: "${quotedFolder} >&2; exit 65; fi`,
+      'cd "$APP_DIR"',
+    ];
+  }
+  return [
+    'ARCHIVE_ROOT="$ROOT"',
+    'APP_DIR="$ROOT"',
+    `case "$ROOT" in`,
+    `  */${quotedFolder}) ARCHIVE_ROOT=$(cd ${quotedParentsUp} && pwd); APP_DIR="$ROOT" ;;`,
+    `  *)`,
+    `    if [ -d ${quotedFolder} ]; then`,
+    `      APP_DIR="$ROOT/"${quotedFolder}`,
+    `    else`,
+    `      echo "Missing app folder: "${quotedFolder} >&2; exit 65`,
+    `    fi`,
+    `    ;;`,
+    `esac`,
+    'cd "$APP_DIR"',
+  ];
+}
+
 /** `setup_steps` command for an Expo project: installs packages before Revyl's fingerprint step. */
-function expoSetupCommand(sub: string): string {
+function expoSetupCommand(sub: string, startedInSubdir: boolean): string {
   const { folder } = buildFolderOf(sub);
   return [
     ...SCRIPT_START,
-    // Works whether the runner starts at archive root or already inside `source_subdir`.
-    ...(folder !== "." ? [`if [ ! -f package.json ] && [ -d ${shellQuote(folder)} ]; then cd ${shellQuote(folder)}; fi`] : []),
+    ...expoDirectorySteps(folder, startedInSubdir),
     ...expoInstallSteps(),
   ].join("\n");
 }
 
 /** `build_steps` command for an Expo project after `setup_steps` and Revyl's fingerprint check. */
-function expoBuildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "configuration" | "clean">): string {
+function expoBuildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "configuration" | "clean">, startedInSubdir: boolean): string {
   const { folder } = buildFolderOf(input.sub);
   const defaultScheme = "if [ -z \"$SCHEME\" ]; then if [ -n \"$WS\" ]; then SCHEME=$(basename \"$WS\" .xcworkspace); else SCHEME=$(basename \"$PJ\" .xcodeproj); fi; fi";
   return [
     ...SCRIPT_START,
-    ...(folder !== "." ? [`if [ ! -f package.json ] && [ -d ${shellQuote(folder)} ]; then cd ${shellQuote(folder)}; fi`] : []),
+    ...expoDirectorySteps(folder, startedInSubdir),
     ...expoNativeSteps(),
     "if [ -n \"$WS\" ]; then set -- -workspace \"$WS\"; elif [ -n \"$PJ\" ]; then set -- -project \"$PJ\"; else echo 'No Xcode workspace or project found to build. Pass --path <folder>: the folder inside the project with the .xcodeproj or .xcworkspace.' >&2; exit 65; fi",
     `SCHEME=${shellQuote(input.scheme ?? "")}`,
@@ -422,31 +464,33 @@ function expoBuildCommand(input: Pick<RevylBuildInput, "sub" | "scheme" | "confi
  * The recipe Revyl builds (`POST /apps/remote`): ADE's own step(s) on the image
  * it picked, with its path caches and native build fingerprinting.
  *
- * Keeping dependency setup in `setup_steps` and Xcode compilation in `build_steps`
- * (with `framework: "expo"` for Expo apps and `source_subdir` when nested) lets
- * Revyl's runner compute a native fingerprint and skip `build_steps`
- * (`fingerprint:match` / `step:skipped`) when native inputs are unchanged.
+ * Native fingerprint reuse (`setup_steps` + `framework: "expo"` + `source_subdir`)
+ * is enabled ONLY for Expo Debug builds (which load JavaScript from Metro at runtime).
+ * Expo Release builds embed the JS bundle during `xcodebuild`, so skipping `build_steps`
+ * on a native-only fingerprint match would install stale JavaScript.
  */
 export function revylRecipe(app: string, input: RevylBuildInput): Record<string, unknown> {
   const { folder } = buildFolderOf(input.sub);
-  const setupSteps = !input.prebuilt && input.expo
-    ? [{ name: "Install packages", command: expoSetupCommand(input.sub), type: "run" }]
+  const allowNativeFingerprintReuse = !input.prebuilt && input.expo && input.configuration === "Debug";
+  const startedInSubdir = allowNativeFingerprintReuse && folder !== ".";
+  const setupSteps = allowNativeFingerprintReuse
+    ? [{ name: "Install packages", command: expoSetupCommand(input.sub, startedInSubdir), type: "run" }]
     : undefined;
   const buildSteps = [input.prebuilt
     ? { name: "Hand back the app", command: "set -eu\nls -d ./*.app", type: "run" }
-    : input.expo
-      ? { name: "Build the app", command: expoBuildCommand(input), type: "run" }
+    : allowNativeFingerprintReuse
+      ? { name: "Build the app", command: expoBuildCommand(input, startedInSubdir), type: "run" }
       : { name: "Build the app", command: buildCommand(input), type: "run" }];
   return {
     app_id: app,
     artifacts: [{ name: "app", path: input.prebuilt ? "*.app" : `build/Build/Products/${input.configuration}-iphonesimulator/*.app`, type: "app" }],
     ...(setupSteps ? { setup_steps: setupSteps } : {}),
     build_steps: buildSteps,
-    framework: input.expo ? "expo" : "ios",
+    framework: allowNativeFingerprintReuse ? "expo" : "ios",
     platform: "ios",
     profile: "ade",
     image: input.image,
-    ...(!input.prebuilt && input.expo && folder !== "." ? { source_subdir: folder } : {}),
+    ...(allowNativeFingerprintReuse && folder !== "." ? { source_subdir: folder } : {}),
     // Clean builds bypass path caches and fingerprint reuse (`clean_build: true` in `startOnRunner`).
     ...(input.prebuilt || input.clean ? {} : { caches: buildCaches(input) }),
   };

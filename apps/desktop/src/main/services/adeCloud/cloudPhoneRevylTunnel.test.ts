@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -290,5 +291,190 @@ describe("CloudPhoneRevylTunnel", () => {
       expect(startCount).toBe(2);
     });
     expect(tunnel.status().state).toBe("open");
+  });
+
+  it("does not create duplicate reconnect loops or leak WebSockets after an error-then-close reconnect failure", async () => {
+    class MockWs extends EventEmitter {
+      readyState = 0;
+      bufferedAmount = 0;
+      closed = false;
+      close(): void {
+        this.closed = true;
+        this.readyState = 3;
+      }
+      terminate(): void {
+        this.closed = true;
+        this.readyState = 3;
+      }
+      send(): void {}
+    }
+    const sockets: MockWs[] = [];
+    const tunnel = new CloudPhoneRevylTunnel(
+      9001,
+      "127.0.0.1",
+      {
+        createRelay: async () => ({
+          provider: "revyl",
+          relayId: "rel-reconnect",
+          publicUrl: "https://relay.example",
+          connectUrl: "wss://relay.example/ws",
+          connectToken: "tok",
+          expiresAt: null,
+        }),
+        heartbeatRelay: async () => ({ active: true }),
+        revokeRelay: async () => {},
+        tunnelStart: async () => {},
+        tunnelActivity: async () => ({ active: true }),
+        tunnelStop: async () => {},
+      },
+      undefined,
+      {
+        heartbeatIntervalMs: 0,
+        activityIntervalMs: 0,
+        reconnectBaseMs: 10,
+        createWebSocket: () => {
+          const ws = new MockWs();
+          sockets.push(ws);
+          queueMicrotask(() => {
+            if (sockets.length === 1) {
+              ws.readyState = 1;
+              ws.emit("open");
+            } else if (sockets.length === 2) {
+              // Error-then-close ordering during reconnect handshake.
+              ws.emit("error", new Error("handshake failed"));
+              ws.emit("close", 1006);
+            } else {
+              ws.readyState = 1;
+              ws.emit("open");
+            }
+          });
+          return ws as unknown as WebSocket;
+        },
+      },
+    );
+    cleanups.push(() => tunnel.stop());
+
+    await tunnel.ready();
+    expect(sockets.length).toBe(1);
+    sockets[0]!.emit("close", 1006);
+    await vi.waitFor(() => {
+      expect(sockets.length).toBe(3);
+      expect(tunnel.status().state).toBe("open");
+    });
+    expect(sockets.filter((ws) => !ws.closed && ws.readyState === 1)).toHaveLength(1);
+    tunnel.stop();
+    expect(sockets.filter((ws) => !ws.closed)).toHaveLength(0);
+  });
+
+  it("compensates late tunnel_start attachment when stop() cancels during attach", async () => {
+    const relay = await createMockRelay();
+    cleanups.push(() => relay.close());
+    const stops: Array<{ tunnel_id: string }> = [];
+    const revokes: string[] = [];
+    let resolveAttach!: () => void;
+    let attachStarted!: () => void;
+    const attachStartedPromise = new Promise<void>((r) => { attachStarted = r; });
+
+    const tunnel = new CloudPhoneRevylTunnel(
+      9002,
+      "127.0.0.1",
+      {
+        createRelay: async () => ({
+          provider: "revyl",
+          relayId: "rel-cancel-attach",
+          publicUrl: relay.publicUrl,
+          connectUrl: relay.url,
+          connectToken: "tok",
+          expiresAt: null,
+        }),
+        heartbeatRelay: async () => ({ active: true }),
+        revokeRelay: async (id) => { revokes.push(id); },
+        tunnelStart: async () => {
+          attachStarted();
+          await new Promise<void>((r) => { resolveAttach = r; });
+        },
+        tunnelActivity: async () => ({ active: true }),
+        tunnelStop: async (req) => { stops.push(req); },
+      },
+      undefined,
+      { heartbeatIntervalMs: 0, activityIntervalMs: 0 },
+    );
+
+    await attachStartedPromise;
+    tunnel.stop();
+    resolveAttach();
+    await vi.waitFor(() => {
+      expect(stops.length).toBeGreaterThanOrEqual(1);
+      expect(revokes).toEqual(["rel-cancel-attach"]);
+    });
+
+    // Also compensate when tunnelStart rejects after stop() aborts the HTTP request (worker may already have processed it).
+    const abortStops: Array<{ tunnel_id: string }> = [];
+    let rejectAttach!: (err: Error) => void;
+    let attach2Started!: () => void;
+    const attach2StartedPromise = new Promise<void>((r) => { attach2Started = r; });
+    const tunnel2 = new CloudPhoneRevylTunnel(
+      9004,
+      "127.0.0.1",
+      {
+        createRelay: async () => ({
+          provider: "revyl",
+          relayId: "rel-cancel-abort",
+          publicUrl: relay.publicUrl,
+          connectUrl: relay.url,
+          connectToken: "tok",
+          expiresAt: null,
+        }),
+        heartbeatRelay: async () => ({ active: true }),
+        revokeRelay: async () => {},
+        tunnelStart: async () => {
+          attach2Started();
+          await new Promise<void>((_r, reject) => { rejectAttach = reject; });
+        },
+        tunnelActivity: async () => ({ active: true }),
+        tunnelStop: async (req) => { abortStops.push(req); },
+      },
+      undefined,
+      { heartbeatIntervalMs: 0, activityIntervalMs: 0 },
+    );
+    await attach2StartedPromise;
+    tunnel2.stop();
+    rejectAttach(new Error("aborted"));
+    await vi.waitFor(() => {
+      expect(abortStops.length).toBeGreaterThanOrEqual(1);
+    });
+  });
+
+  it("stops the tunnel when heartbeat reports active: false", async () => {
+    const relay = await createMockRelay();
+    cleanups.push(() => relay.close());
+    let stopped = false;
+    const tunnel = new CloudPhoneRevylTunnel(
+      9003,
+      "127.0.0.1",
+      {
+        createRelay: async () => ({
+          provider: "revyl",
+          relayId: "rel-hb-inactive",
+          publicUrl: relay.publicUrl,
+          connectUrl: relay.url,
+          connectToken: "tok",
+          expiresAt: null,
+        }),
+        heartbeatRelay: async () => ({ active: false }),
+        revokeRelay: async () => {},
+        tunnelStart: async () => {},
+        tunnelActivity: async () => ({ active: true }),
+        tunnelStop: async () => {},
+      },
+      () => { stopped = true; },
+      { heartbeatIntervalMs: 15, activityIntervalMs: 0 },
+    );
+    cleanups.push(() => tunnel.stop());
+    await tunnel.ready();
+    await vi.waitFor(() => {
+      expect(stopped).toBe(true);
+    });
+    expect(tunnel.status().state).toBe("closed");
   });
 });

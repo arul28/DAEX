@@ -8,7 +8,7 @@
  */
 
 import { fail, json } from "./http";
-import { phoneAccessSetting, stopAccountPhones } from "./phones";
+import { enforcePhoneAllowance, phoneAccessSetting, stopAccountPhones } from "./phones";
 import { MAC_TESTERS, PHONE_TESTERS, logCloud, reportCloudFailure, testerAddStatement, type CloudEnv, type TesterList } from "./store";
 
 /** Clerk's lookups wait this long. */
@@ -110,7 +110,17 @@ export async function handleOwnerTesterList(
   list: TesterList,
   body: Record<string, unknown>,
   now: number,
-  { alongside = [], onRemoved }: { alongside?: readonly D1PreparedStatement[]; onRemoved?: (userIds: string[]) => Promise<void> } = {},
+  {
+    alongside = [],
+    maxPhones = null,
+    onAdded,
+    onRemoved,
+  }: {
+    alongside?: readonly D1PreparedStatement[];
+    maxPhones?: number | null;
+    onAdded?: (userIds: string[]) => Promise<void>;
+    onRemoved?: (userIds: string[]) => Promise<void>;
+  } = {},
 ): Promise<Response> {
   const typedEmail = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   const typedUserId = typeof body.userId === "string" ? body.userId.trim() : "";
@@ -128,7 +138,12 @@ export async function handleOwnerTesterList(
         logCloud(`cloud.${list.event}_pending_removed`);
         return json({ ok: true, removed: [], pending: true });
       }
-      await env.DB.prepare(`insert into ${list.pendingTable} (email, added_at) values (?, ?) on conflict(email) do nothing`).bind(typedEmail, now).run();
+      if (list.pendingTable === "cloud_phone_beta_pending" && maxPhones != null) {
+        await env.DB.prepare("insert into cloud_phone_beta_pending (email, added_at, max_phones) values (?, ?, ?) on conflict(email) do update set max_phones = excluded.max_phones")
+          .bind(typedEmail, now, maxPhones).run();
+      } else {
+        await env.DB.prepare(`insert into ${list.pendingTable} (email, added_at) values (?, ?) on conflict(email) do nothing`).bind(typedEmail, now).run();
+      }
       logCloud(`cloud.${list.event}_pending_added`);
       return json({ ok: true, added: [], pending: true });
     }
@@ -137,20 +152,33 @@ export async function handleOwnerTesterList(
   const pendingDelete = typedEmail ? [env.DB.prepare(`delete from ${list.pendingTable} where email = ?`).bind(typedEmail)] : [];
   if (body.enabled === false) {
     // The account exists now: no email of it needs to wait. The caller's statements (its log) land in the same write.
-    await env.DB.batch([...pendingDelete, ...userIds.map((userId) => env.DB.prepare(`delete from ${list.table} where user_id = ?`).bind(userId)), ...alongside]);
+    await env.DB.batch([
+      ...pendingDelete,
+      ...userIds.flatMap((userId) => [
+        env.DB.prepare(`delete from ${list.table} where user_id = ?`).bind(userId),
+        ...(list.table === "cloud_phone_beta"
+          ? [env.DB.prepare("update cloud_accounts set phone_allowance_gen = phone_allowance_gen + 1 where user_id = ?").bind(userId)]
+          : []),
+      ]),
+      ...alongside,
+    ]);
     if (onRemoved) await onRemoved(userIds);
     logCloud(`cloud.${list.event}_removed`, { count: userIds.length });
     return json({ ok: true, removed: userIds });
   }
-  // The grants and the waiting email's end in one write: a failed write leaves the email waiting for its retry.
+  // The grants (including explicit maxPhones) and the waiting email's end land atomically in one batch.
   await env.DB.batch([
     ...userIds.flatMap((userId) => [
-      testerAddStatement(env.DB, list, userId, typedEmail || null, now),
-      ...(typedEmail ? [testerAddStatement(env.DB, list, userId, typedEmail, now, { whilePending: true })] : []),
+      testerAddStatement(env.DB, list, userId, typedEmail || null, now, { maxPhones }),
+      ...(typedEmail && maxPhones == null ? [testerAddStatement(env.DB, list, userId, typedEmail, now, { whilePending: true })] : []),
+      ...(list.table === "cloud_phone_beta" && maxPhones != null
+        ? [env.DB.prepare("update cloud_accounts set phone_allowance_gen = phone_allowance_gen + 1 where user_id = ?").bind(userId)]
+        : []),
     ]),
     ...pendingDelete,
     ...alongside,
   ]);
+  if (onAdded) await onAdded(userIds);
   logCloud(`cloud.${list.event}_added`, { count: userIds.length });
   return json({ ok: true, added: userIds });
 }
@@ -187,27 +215,25 @@ export async function handleOwnerPhoneBeta(env: CloudEnv, body: Record<string, u
     }
     maxPhones = parsed;
   }
-  const extraAlongside = [...alongside];
-  if (maxPhones !== null && body.enabled !== false && typedUserId) {
-    extraAlongside.push(env.DB.prepare("update cloud_phone_beta set max_phones = ? where user_id = ?").bind(maxPhones, typedUserId));
-  }
   // A tester's own provider pick (the row's `provider`) stays as they set it.
-  const response = await handleOwnerTesterList(env, PHONE_TESTERS, body, now, {
-    alongside: extraAlongside,
+  // `maxPhones` is committed atomically in the original grant/pending upsert, and any lowered
+  // limit immediately reconciles live phones via `enforcePhoneAllowance`.
+  return await handleOwnerTesterList(env, PHONE_TESTERS, body, now, {
+    alongside,
+    maxPhones,
+    onAdded: async (userIds) => {
+      if (maxPhones !== null) {
+        for (const userId of userIds) await enforcePhoneAllowance(env, userId, now);
+      }
+    },
     // Off the list is off now: a running phone stops (under `all`, the list doesn't matter).
     onRemoved: async (userIds) => {
-      if (phoneAccessSetting(env) === "beta") for (const userId of userIds) await stopAccountPhones(env, userId, now, "access_removed");
+      if (phoneAccessSetting(env) === "beta") {
+        for (const userId of userIds) await stopAccountPhones(env, userId, now, "access_removed");
+      } else {
+        // Under `all`, removing from `cloud_phone_beta` drops any tester `max_phones > 1` override back to 1.
+        for (const userId of userIds) await enforcePhoneAllowance(env, userId, now);
+      }
     },
   });
-  // When adding by email with maxPhones, update resolved user rows or pending invites cleanly.
-  if (maxPhones !== null && body.enabled !== false && !typedUserId && response.ok) {
-    const cloned = await response.clone().json().catch(() => null) as { added?: unknown; pending?: unknown } | null;
-    const added = Array.isArray(cloned?.added) ? cloned.added.filter((id): id is string => typeof id === "string") : [];
-    if (added.length) {
-      await env.DB.batch(added.map((userId) => env.DB.prepare("update cloud_phone_beta set max_phones = ? where user_id = ?").bind(maxPhones, userId)));
-    } else if (cloned?.pending === true && typedEmail) {
-      await env.DB.prepare("update cloud_phone_beta_pending set max_phones = ? where email = ?").bind(maxPhones, typedEmail).run();
-    }
-  }
-  return response;
 }

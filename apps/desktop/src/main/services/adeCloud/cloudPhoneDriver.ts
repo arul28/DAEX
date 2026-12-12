@@ -207,7 +207,7 @@ export type CloudPhoneDriver = {
    * appearance, … A launch's `args` are its launch arguments, one token each
    * (a provider that takes one string gets them joined); `env`, its env values.
    */
-  control(phone: CloudPhoneHeld, input: { action: string; value?: string; app?: string; args?: string[]; env?: string }): Promise<CloudPhoneToolAnswer>;
+  control(phone: CloudPhoneHeld, input: { action: string; value?: string; app?: string; args?: string[]; env?: string; root?: string }): Promise<CloudPhoneToolAnswer>;
   logs(phone: CloudPhoneHeld, input: { app?: string; since?: string; grep?: string; waitFor?: string; crashes?: boolean }): Promise<CloudPhoneToolAnswer>;
   /** `start`, then `stop`: the stop answers the video. */
   record(phone: CloudPhoneHeld, action: "start" | "stop"): Promise<{ answer: CloudPhoneToolAnswer; video: { bytes: Buffer; extension: "mp4" | "mov" } | null }>;
@@ -232,7 +232,7 @@ export type CloudPhoneDriver = {
    * a phone can start alongside. `awake`: a phone already up, touched while
    * the build runs so its idle stop doesn't come first.
    */
-  buildOnRunner?(account: string | null, input: CloudPhoneRunInput & { prebuilt?: boolean }, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds">;
+  buildOnRunner?(account: string | null, input: CloudPhoneRunInput & { prebuilt?: boolean }, nearlyDone?: () => void, awake?: CloudPhoneHeld, slot?: string): Promise<CloudPhoneBuilt | "phone_builds">;
   /**
    * A Simulator `.app` built elsewhere as a build of the account's, before
    * any phone (where `buildOnRunner` is): the same app registered before (by
@@ -240,7 +240,7 @@ export type CloudPhoneDriver = {
    * where that can't be done (an older server) a runner hands it back.
    * `nearlyDone` and `awake` as `buildOnRunner`'s.
    */
-  buildApp?(account: string | null, app: CloudPhoneApp, nearlyDone?: () => void, awake?: CloudPhoneHeld): Promise<CloudPhoneBuilt | "phone_builds">;
+  buildApp?(account: string | null, app: CloudPhoneApp, nearlyDone?: () => void, awake?: CloudPhoneHeld, slot?: string): Promise<CloudPhoneBuilt | "phone_builds">;
   /** Installs a build `buildOnRunner` made (`seconds` null: one made earlier, used again; `prebuilt`: an app built elsewhere) and, unless `launch` is false, launches it with `env`: the answer and its bundle id. */
   installBuilt?(phone: CloudPhoneHeld, built: { version: string; seconds: number | null; reusedFingerprint?: boolean }, input: { env?: string; launch: boolean; prebuilt?: boolean }): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }>;
   /** A build's log by its job (`CloudPhoneBuilt.job`), for the account. */
