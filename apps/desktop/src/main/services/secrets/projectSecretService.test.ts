@@ -689,6 +689,25 @@ describe("runWithSecrets", () => {
     expect(result.injected).toEqual(["DEPLOY_TOKEN"]);
   });
 
+  // Symlinks need elevation on Windows; the `..` case is the same check there.
+  it.skipIf(process.platform === "win32")("refuses a --cwd that leaves the project through a symlink or `..`", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-secret-exec-"));
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "ade-secret-exec-out-"));
+    tempRoots.push(root, outside);
+    fs.symlinkSync(outside, path.join(root, "escape"));
+    fs.mkdirSync(path.join(root, "apps"));
+    const run = (cwd: string) => runWithSecrets({
+      command: [process.execPath, "-e", "process.stdout.write(process.cwd())"],
+      cwd,
+      allowedRoots: [root],
+      secrets: { DEPLOY_TOKEN: "dtk_9f8e7d6c5b4a3210" }, // gitleaks:allow (a made-up test value)
+    });
+    await expect(run(path.join(root, "escape"))).rejects.toThrow(/only inside this project/);
+    await expect(run(path.join(root, "apps", "..", "..", path.basename(outside)))).rejects.toThrow(/only inside this project/);
+    const inside = await run(path.join(root, "apps"));
+    expect(fs.realpathSync(inside.stdout)).toBe(fs.realpathSync(path.join(root, "apps")));
+  });
+
   // POSIX: the command's own process group. Windows uses `taskkill /T`
   // (`terminateProcessTree`), which its own tests cover.
   it.skipIf(process.platform === "win32")("on a timeout stops everything the command started, not only the command", async () => {

@@ -328,6 +328,11 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { preset?: \"ask\" | \"balanced\" | \"hands_off\", unattendedSpend?: boolean, machinesPerDay?: number (0-100), maxShape?: \"2x4\" | \"4x8\" | \"4x16\" | \"4x32\", allowMacStart?: boolean, alwaysAllow?: array }",
       example: "daex cloud limits balanced",
     },
+    health: {
+      description: "One DAEX Cloud computer's health, read-only: {machine {name, instanceId, machineKey}, state, computer {status, awakeSince, restarts, outOfMemory, memory, disk, readAt} | null}. Wakes nothing and spends nothing. `daex cloud health <machine>` adds whether its brain answers over sync and whether it resumed its memory or booted cold.",
+      input: "object { machine: string (name, id or machine key) }",
+      example: "daex cloud health \"android vm\" --text",
+    },
     make_status: {
       description: "A create, copy or move started with background: true: {stage, message, approvalUrl (the sign-in link to open while it waits for the person), done, result, error}.",
       input: "object { requestId: string }",

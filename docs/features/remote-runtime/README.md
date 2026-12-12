@@ -122,7 +122,8 @@ See also [internal architecture](internal-architecture.md) and
   `projectIconResolver.ts`.
 - `apps/ade-cli/src/multiProjectRpcServer.ts` — `projects.*` (list with icons,
   `inspectRemoval` / `removeCopy`, handoff storage preflight), `sync.*`,
-  `runtimeEvents.*`, `machine.updateAndRestart`.
+  `runtimeEvents.*`, `machine.updateAndRestart`, `machine.bootIdentity` (which
+  brain answers and since when, for `daex doctor --machine`).
 - `apps/ade-cli/src/backgroundActionJobs.ts`, `connectionLinkSummary.ts`,
   `lib/brainConnectionLoss.ts` — long actions by id, link summaries,
   `brain_connection_lost`.
@@ -136,8 +137,9 @@ See also [internal architecture](internal-architecture.md) and
 - `apps/desktop/src/renderer/components/remoteTargets/` — the Machines panel:
   rows (`SavedMachineRow.tsx`, `MachineIdentity.tsx`, `remoteMachineModel.ts`),
   `RemoteErrorCard.tsx`, `ConnectionRouteDetails.tsx`,
-  `ConnectionDoctorPanel`, `machineUpdateStatus.ts`, `machineUpdates.ts`,
-  `MachineUpdateImpact.tsx`.
+  `ConnectionDoctorPanel` (with `HostStallNote` and the recent-freeze list
+  from `renderer/lib/hostStallToast.ts`), `machineUpdateStatus.ts`,
+  `machineUpdates.ts`, `MachineUpdateImpact.tsx`.
 - `apps/desktop/src/renderer/components/app/projectTabGrouping.ts`,
   `apps/desktop/src/shared/projectIdentity.ts`, `machineIdentity.ts` — one tab per
   repository (joined on git origin); `THIS_MACHINE_ID`, `machineDisplayName`.
@@ -378,6 +380,14 @@ directory; nothing re-pairs on its own. Account adoption keeps its own classifie
   was too busy to answer" or "macOS is asking on Studio's screen…" instead of a
   network error. See
   [storage and recovery](../storage-and-recovery/README.md#a-folder-waiting-on-a-permission-prompt).
+- **Recent freezes.** The freeze toast says it once and goes; the Connection
+  Doctor keeps the last five of each machine from the past 24 hours in this
+  window (`renderer/lib/hostStallToast.ts` `recordHostStall` /
+  `recentHostStalls`) and lists them under **Recent freezes**, one row each:
+  time · cause (`hostStallShortCause`: `CPU 21/8`, `restarted`, `folder wait`,
+  `busy`) · length. One freeze reported again on each reconnect is one row;
+  a freeze the panel's own note (`HostStallNote`) already shows is not listed
+  again. Nothing is stored on disk.
 - **A host that knows it is going away says so.** Before OS sleep/suspend,
   graceful quit/drain, or a DAEX Cloud idle rest, the brain records the reason
   in `hostGoingAwayState.ts` and pushes `hostHealth.goingAway: { reason,

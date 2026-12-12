@@ -11,6 +11,7 @@ import { CLOUD_TIER_IDS, isCloudTierId } from "../../desktop/src/shared/cloudTie
 import { buildDeeplink, isAccountProjectId } from "../../desktop/src/shared/deeplinks";
 import { parseLaneLinearIssueValue } from "../../desktop/src/shared/laneLinearIssue";
 import { quoteShellArg } from "../../desktop/src/shared/shell";
+import { isProjectNotRegisteredError } from "./services/projects/projectRegistrationRefusal";
 import {
   asIsCodeReport,
   asIsFailureWarning,
@@ -35,6 +36,7 @@ import { displayLegacyDefaultName } from "../../desktop/src/shared/legacyDefault
 import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main/services/github/githubSshAlias";
 import { samePathOnPlatform } from "../../desktop/src/shared/pathContainment";
+import { normalizeWorkGroupId, normalizeWorkGroupName } from "../../desktop/src/shared/workGroups";
 import { PROOF_DUPLICATE_CODE } from "../../desktop/src/shared/proofProvenance";
 import { MAC_DESKTOP_PROOF_BACKEND_NAME } from "../../desktop/src/shared/types/macDesktop";
 import { APP_CONTROL_PROOF_BACKEND_NAME } from "../../desktop/src/shared/types/appControl";
@@ -150,6 +152,10 @@ const MACHINE_TARGETABLE_PRIMARIES: ReadonlySet<string> = new Set([
   // (`daex link … --machine <name>`): single-machine targets only.
   "asc",
   "link",
+  // Workstream Groups there (`daex groups … --machine`): a name that machine
+  // lacks takes this machine's group id (see `withSharedWorkGroupId`).
+  "groups",
+  "group",
 ]);
 
 /**
@@ -201,7 +207,7 @@ function assertMachineOnlyVerb(primary: string, typed: string, command: readonly
  * Commands whose own `--machine` flag means something else (the machine
  * `ade machines` acts on). They keep the flag.
  */
-const OWN_MACHINE_FLAG_PRIMARIES: ReadonlySet<string> = new Set(["machines", "help"]);
+const OWN_MACHINE_FLAG_PRIMARIES: ReadonlySet<string> = new Set(["machines", "help", "doctor"]);
 /**
  * Where `--clone` sets this repository up on that machine first (GitHub only,
  * `machines.cloneForAgent` there): a chat there, or a command, device or file
@@ -340,7 +346,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       }
       throw new CliUsageError(
         `${BRAND.CLI} ${typed} runs on this machine only; --machine and --all-machines don't apply to it. `
-        + "Commands that run on another machine: chat, lanes, shell, terminal, projects, usage, drafts, apple, expo, android, asc, link, screen (mac-desktop, windows-desktop), app-control, files push|pull, providers status, secrets list|copy.",
+        + "Commands that run on another machine: chat, lanes, groups, shell, terminal, projects, usage, drafts, apple, expo, android, asc, link, screen (mac-desktop, windows-desktop), app-control, files push|pull, providers status, secrets list|copy; daex doctor --machine reads another machine's health.",
       );
     }
     return parsed;
@@ -903,17 +909,29 @@ export async function createMachineRemoteConnection(
   };
 
   let localProjectId: string | null = null;
-  const callLocalProject = async (method: string, params: JsonObject): Promise<unknown> => {
-    if (!localProjectId) {
-      const registered = await socketClient.request(
-        "projects.add",
-        automaticProjectRegistrationParams(roots.projectRoot),
+  /**
+   * This folder's project here, where proof made there is filed. A folder
+   * that is no project here refuses with how to add it; a capture that
+   * already ran there is still answered (`fileCaptureHere` says it was not filed).
+   */
+  const ensureLocalProject = async (): Promise<string> => {
+    if (localProjectId) return localProjectId;
+    const registered = await socketClient.request(
+      "projects.add",
+      automaticProjectRegistrationParams(roots.projectRoot),
+    ).catch((error: unknown) => {
+      if (!isProjectNotRegisteredError(error)) throw error;
+      throw new CliUsageError(
+        `${roots.projectRoot} is not a ${BRAND.NAME} project on this computer, so proof made on ${machine} has nowhere to go here. `
+        + `Run this from a project folder, add it (${BRAND.CLI} projects add ${quoteShellArg(roots.projectRoot)}), or pass --no-proof.`,
       );
-      localProjectId = isRecord(registered) ? asString(registered.projectId) : null;
-      if (!localProjectId) throw new Error("This machine's brain did not register the project to file proof in.");
-    }
-    return await socketClient.request(method, withProjectId(params, localProjectId));
+    });
+    localProjectId = isRecord(registered) ? asString(registered.projectId) : null;
+    if (!localProjectId) throw new Error("This machine's brain did not register the project to file proof in.");
+    return localProjectId;
   };
+  const callLocalProject = async (method: string, params: JsonObject): Promise<unknown> =>
+    await socketClient.request(method, withProjectId(params, await ensureLocalProject()));
 
   const fetchRemoteCapture = async (remotePath: string, tempDir: string, index: number): Promise<string> => {
     // The name only (the path is the other machine's, in its own separator),
@@ -1324,6 +1342,23 @@ export async function createMachineRemoteConnection(
     return withAppleActionResult(answer, { ...record, proofArtifactId });
   };
 
+  /**
+   * A group named with no id, sent to another machine: the id that machine
+   * already uses for that name, else this machine's, so the two never mint
+   * different `grp_*` ids for one workstream. Never an id that machine uses
+   * for another group. A read that fails sends the name alone, as before
+   * (both sides then derive the same id from it).
+   */
+  const withSharedWorkGroupId = async (call: NameOnlyWorkGroupCall): Promise<JsonObject> => {
+    const listCall = { name: "run_ade_action", arguments: { domain: "session", action: "listWorkGroups", args: {} } };
+    const there = await callRemote("ade/actions/call", listCall).then(readWorkGroupRefs).catch(() => null);
+    if (!there || there.some((group) => group.key === call.key)) return call.params;
+    const here = await callLocalProject("ade/actions/call", listCall).then(readWorkGroupRefs).catch(() => null);
+    const local = here?.find((group) => group.key === call.key);
+    if (!local || there.some((group) => group.id === local.id)) return call.params;
+    return { ...call.params, arguments: { ...call.call, args: { ...call.args, group: { ...call.group, id: local.id } } } };
+  };
+
   return {
     mode: "runtime-socket",
     projectRoot: roots.projectRoot,
@@ -1420,6 +1455,8 @@ export async function createMachineRemoteConnection(
         // review reads proof from it: this one.
         return await callLocalProject(method, params);
       }
+      const groupCall = method === "ade/actions/call" && params ? nameOnlyWorkGroupCall(params) : null;
+      if (groupCall) return await callRemote(method, await withSharedWorkGroupId(groupCall));
       if (method === "ade/actions/call" && params && chatCreateCallWithoutLane(params)) {
         // Lane ids are per machine, so a chat create that names none starts
         // in the primary lane there: the project's main checkout.
@@ -1429,6 +1466,36 @@ export async function createMachineRemoteConnection(
     },
     close: () => socketClient.close(),
   };
+}
+
+type NameOnlyWorkGroupCall = { params: JsonObject; call: JsonObject; args: JsonObject; group: JsonObject; key: string };
+
+/** A group's name as groups are matched (`normalizeWorkGroupName`, any case). */
+function workGroupNameKey(name: unknown): string | null {
+  return normalizeWorkGroupName(name)?.toLowerCase() ?? null;
+}
+
+/** A `session.setWorkGroup` call that names its group by name only, with its parts; else null. */
+function nameOnlyWorkGroupCall(params: JsonObject): NameOnlyWorkGroupCall | null {
+  const call = isRecord(params.arguments) ? params.arguments : null;
+  if (params.name !== "run_ade_action" || !call || call.domain !== "session" || call.action !== "setWorkGroup") return null;
+  const args = isRecord(call.args) ? call.args : null;
+  const group = args && isRecord(args.group) ? args.group : null;
+  if (!args || !group || normalizeWorkGroupId(group.id)) return null;
+  const key = workGroupNameKey(group.name);
+  return key ? { params, call, args, group, key } : null;
+}
+
+/** Each group's id and name key in a `session.listWorkGroups` answer; throws on an error answer. */
+function readWorkGroupRefs(answer: unknown): Array<{ id: string; key: string | null }> {
+  let value = unwrapToolResult(answer);
+  if (isRecord(value) && "result" in value) value = value.result;
+  if (!Array.isArray(value)) throw new Error("listWorkGroups gave no list.");
+  return value.flatMap((entry) => {
+    const group = isRecord(entry) && isRecord(entry.group) ? entry.group : null;
+    const id = group ? normalizeWorkGroupId(group.id) : null;
+    return id ? [{ id, key: workGroupNameKey(group?.name) }] : [];
+  });
 }
 
 /**
@@ -1977,7 +2044,13 @@ async function withCloudActions<T>(
   ) => Promise<T>,
 ): Promise<T> {
   return await withMachineBrain(options, async (client) => {
-    const registered = await client.request("projects.add", automaticProjectRegistrationParams(projectRoot));
+    const registered = await client.request("projects.add", automaticProjectRegistrationParams(projectRoot)).catch((error: unknown) => {
+      if (!isProjectNotRegisteredError(error)) throw error;
+      throw new CliUsageError(
+        `${projectRoot} is not a ${BRAND.NAME} project on this computer, so ${BRAND.NAME} doesn't know which repository the lane is for. `
+        + `Run this from a project folder, or add it: ${BRAND.CLI} projects add ${quoteShellArg(projectRoot)}`,
+      );
+    });
     const projectId = isRecord(registered) ? asString(registered.projectId) : null;
     if (!projectId) throw new Error("This machine's brain did not register the project.");
     return await run(async (action, args) => {

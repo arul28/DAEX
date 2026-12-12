@@ -9,7 +9,11 @@ and hear back when a child they started finishes. The words agents see
 ## Source file map
 
 - `apps/ade-cli/src/cliMachineTargeting.ts`, `cliChatLocate.ts`,
-  `cliRemoteWork.ts` — CLI targeting, chat location, work-copy sends.
+  `cliRemoteWork.ts` — CLI targeting, chat location (and where a chat link
+  opens, `linkOwnershipForMatches`), work-copy sends.
+- `apps/ade-cli/src/cliCloudHealth.ts` — `daex doctor --machine`, `daex cloud
+  health`, `daex cloud wake --wait`: one read-only look at another machine
+  ([DAEX Cloud › Health](../ade-cloud/README.md#health-and-a-wake-that-waits)).
 - `apps/ade-cli/src/cliFlagValueVerbs.ts` — a read-only command typed with a
   value flag before its subcommand (`chat --session <id> status`) is read
   subcommand-first; targeting hands on that order, so it reaches the same
@@ -50,8 +54,16 @@ daex usage limits --all-machines --text
   projectless chats. This shell's lane is never sent.
 - An offline machine fails at once with its last-seen time; nothing queues.
   `--all-machines` reports each failing machine as a row.
-- `--machine` works only on `chat`, `lanes`, `projects`, `usage`, `apple`,
-  `mac-desktop`, `app-control` (and aliases); other commands refuse it.
+- `--machine` works on `chat`, `lanes`, `groups`, `shell`, `terminal`,
+  `projects`, `usage`, `drafts`, `apple`, `expo`, `android`, `asc`, `link`,
+  `screen`, `app-control`, `files push|pull`, `providers status` and `secrets
+  list|copy` (and aliases); other commands refuse it. `daex doctor --machine
+  <name>` reads that machine's health from here (one machine, read-only).
+- `groups … --machine` (and `chat group --machine`): a group named without an
+  id takes the id that machine already has for the name, else this machine's
+  id for it (never an id that machine uses for another group), so the two
+  machines never mint different `grp_*` ids for one workstream. A failed read
+  sends the name alone.
 - `usage limits` runs in this repo's checkout there, else the project that
   machine opened last (`anyProject`).
 

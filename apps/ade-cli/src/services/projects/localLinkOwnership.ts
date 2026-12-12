@@ -36,6 +36,15 @@ export function localLinkOwnership(
   }
 }
 
+/** This computer's account machine key, or null when it has no machine identity yet. */
+export function localAccountMachineKey(identity: () => { machineKey: string } = getOrCreateLocalAccountMachineIdentity): string | null {
+  try {
+    return identity().machineKey.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The account project that has the copy `projectId` on the machine
  * `accountMachineKey`, from the list this machine last read. A link adds it

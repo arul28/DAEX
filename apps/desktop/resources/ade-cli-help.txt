@@ -45,6 +45,7 @@ Agent-focused command-line interface for DAEX.
     $ daex sync status | devices                    Machine sync and paired devices (pair a phone: daex brain pin generate)
     $ daex status                                   Does the DAEX brain answer
     $ daex doctor [--online]                        Inspect installed app and machine-brain health
+    $ daex doctor --machine <name>                  Read-only health of another machine (cloud or paired): wakes nothing
     $ daex health --text                            This project's problems and their fixes
     $ daex report-issue [--send] [--open]           Print a redacted diagnostic report; --send hands it to DAEX privately,
                                                     --open then opens a public GitHub issue that holds only its reference
@@ -1017,6 +1018,7 @@ Agent-focused command-line interface for DAEX.
     $ daex sync status | devices                    Machine sync and paired devices (pair a phone: daex brain pin generate)
     $ daex status                                   Does the DAEX brain answer
     $ daex doctor [--online]                        Inspect installed app and machine-brain health
+    $ daex doctor --machine <name>                  Read-only health of another machine (cloud or paired): wakes nothing
     $ daex health --text                            This project's problems and their fixes
     $ daex report-issue [--send] [--open]           Print a redacted diagnostic report; --send hands it to DAEX privately,
                                                     --open then opens a public GitHub issue that holds only its reference
@@ -1346,6 +1348,7 @@ Agent-focused command-line interface for DAEX.
     $ daex sync status | devices                    Machine sync and paired devices (pair a phone: daex brain pin generate)
     $ daex status                                   Does the DAEX brain answer
     $ daex doctor [--online]                        Inspect installed app and machine-brain health
+    $ daex doctor --machine <name>                  Read-only health of another machine (cloud or paired): wakes nothing
     $ daex health --text                            This project's problems and their fixes
     $ daex report-issue [--send] [--open]           Print a redacted diagnostic report; --send hands it to DAEX privately,
                                                     --open then opens a public GitHub issue that holds only its reference
