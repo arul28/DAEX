@@ -255,13 +255,22 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
   const closeAttachment = async (attachment: Attachment): Promise<void> => {
     if (attachment.idleTimer) clearTimeout(attachment.idleTimer);
     attachment.idleTimer = null;
-    if (!attachment.client.isClosed()) {
-      await withTimeout(
-        attachment.client.send("Target.detachFromTarget", { sessionId: attachment.cdpSessionId }),
-        1_000,
-      );
+    try {
+      if (!attachment.client.isClosed()) {
+        await withTimeout(
+          attachment.client.send("Target.detachFromTarget", { sessionId: attachment.cdpSessionId }),
+          1_000,
+        );
+      }
+    } catch {
+      // Browser may already be dead or hung; always proceed to close the CDP client.
+    } finally {
+      try {
+        await withTimeout(attachment.client.close(), 1_000);
+      } catch {
+        // Best-effort socket teardown.
+      }
     }
-    await withTimeout(attachment.client.close(), 1_000);
   };
 
   /** Drop the connection but keep the record, so the next command can say why. */
@@ -273,7 +282,7 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
       browser: attachment.browser,
       reason,
     });
-    void closeAttachment(attachment);
+    void closeAttachment(attachment).catch(() => {});
   };
 
   const armIdleTimer = (attachment: Attachment): void => {

@@ -273,5 +273,30 @@ describe("JsonRpcClient", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("picks an earlier LF header boundary even when the body contains CRLF-CRLF", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-jsonrpc-"));
+    const socketPath = localTestSocketPath(tmpDir, "rpc.sock");
+    let resolveServerSocket: (socket: net.Socket) => void = () => {};
+    const serverSocketReady = new Promise<net.Socket>((resolve) => {
+      resolveServerSocket = resolve;
+    });
+    const server = net.createServer((socket) => resolveServerSocket(socket));
+    await listenRpc(server, socketPath);
+    const client = await JsonRpcClient.connect(socketPath);
+    const socket = await serverSocketReady;
+    try {
+      const pending = client.request<{ text: string }>("echo", undefined, { timeoutMs: 2_000 });
+      const body = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { text: "a\r\n\r\nb" } });
+      socket.write(`Content-Length: ${Buffer.byteLength(body, "utf8")}\n\n${body}`);
+
+      await expect(pending).resolves.toEqual({ text: "a\r\n\r\nb" });
+    } finally {
+      client.close();
+      socket.destroy();
+      await closeServer(server);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
 

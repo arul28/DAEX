@@ -10,6 +10,8 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
+import { gunzip } from "node:zlib";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import type { IPty, IWindowsPtyForkOptions } from "node-pty";
@@ -28,7 +30,7 @@ import type { ProcessRegistryService } from "../runtime/processRegistryService";
 import type { createAiIntegrationService } from "../ai/aiIntegrationService";
 import type { createProjectConfigService } from "../config/projectConfigService";
 import type { DiskPressureMonitor } from "../storage/diskPressure";
-import { readHistoryFileSync, reinflateHistoryFile } from "../storage/historyCompression";
+import { MAX_TRANSPARENT_HISTORY_BYTES, readHistoryFileSync, reinflateHistoryFile } from "../storage/historyCompression";
 import {
   resolveCodexComputerUseMcpConfig,
   type CodexComputerUseMcpConfig,
@@ -510,8 +512,52 @@ const LIVE_TRANSCRIPT_TAIL_TRIM_SLACK_CHARS = 500_000;
 // mirror or flushes first, and exit and dispose flush, so this cadence only
 // bounds how stale the file is if the brain dies. Each write serializes the
 // whole scrollback, so keep it slow.
+const gunzipAsync = promisify(gunzip);
+
+/**
+ * Read a `.gz` history file's uncompressed byte length in O(1) from its 4-byte
+ * RFC 1952 `ISIZE` trailer instead of decompressing up to 256 MB synchronously.
+ * History files are capped at 256 MB (well below ISIZE's 4 GiB modulo).
+ * Returns `null` if the header/trailer is unreadable so callers can fall back.
+ */
+function readGzipUncompressedSizeSync(gzPath: string): number | null {
+  let fd: number | null = null;
+  try {
+    const stat = fs.statSync(gzPath);
+    if (!stat.isFile() || stat.size < 18) return null;
+    fd = fs.openSync(gzPath, "r");
+    const magic = Buffer.allocUnsafe(2);
+    if (fs.readSync(fd, magic, 0, 2, 0) !== 2 || magic[0] !== 0x1f || magic[1] !== 0x8b) {
+      return null;
+    }
+    const trailer = Buffer.allocUnsafe(4);
+    if (fs.readSync(fd, trailer, 0, 4, stat.size - 4) !== 4) return null;
+    const isize = trailer.readUInt32LE(0);
+    if (isize > MAX_TRANSPARENT_HISTORY_BYTES) return null;
+    return isize;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+async function readCompressedHistoryFileAsync(gzPath: string): Promise<Buffer> {
+  const compressed = await fs.promises.readFile(gzPath);
+  if (compressed.length > MAX_TRANSPARENT_HISTORY_BYTES + 1024 * 1024) {
+    throw new Error("compressed_history_too_large");
+  }
+  return await gunzipAsync(compressed, { maxOutputLength: MAX_TRANSPARENT_HISTORY_BYTES });
+}
+
 const TERMINAL_SNAPSHOT_DEBOUNCE_MS = 5_000;
-const TERMINAL_SNAPSHOT_SCROLLBACK = 2_000;
+const TERMINAL_SNAPSHOT_SCROLLBACK = 10_000;
 const TERMINAL_SNAPSHOT_TRANSCRIPT_FALLBACK_BYTES = 220_000;
 /** Coalesce burst PTY output fed into the headless xterm mirror (full bytes stay durable in transcriptPath). */
 const TERMINAL_SNAPSHOT_FEED_BATCH_MS = 50;
@@ -4387,7 +4433,7 @@ export function createPtyService({
       if (mirror.terminal.cols === safe.cols && mirror.terminal.rows === safe.rows) return;
       drainTerminalSnapshotFeed(entry);
       mirror.terminal.resize(safe.cols, safe.rows);
-      scheduleTerminalSnapshotWrite(entry, 0);
+      scheduleTerminalSnapshotWrite(entry);
     } catch (err) {
       const now = Date.now();
       if (now - mirror.lastErrorAt > 10_000) {
@@ -13757,7 +13803,7 @@ export function createPtyService({
             ? `${transcriptPath}.gz`
             : transcriptPath;
         const retainedBytes = readablePath.endsWith(".gz")
-          ? readHistoryFileSync(readablePath).length
+          ? (readGzipUncompressedSizeSync(readablePath) ?? readHistoryFileSync(readablePath).length)
           : Math.max(0, Number(fs.statSync(readablePath).size) || 0);
         const live = liveEntryBySessionId(normalizedSessionId)?.[1] ?? null;
         const baseOffset = live?.transcriptBaseOffset
@@ -13916,7 +13962,7 @@ export function createPtyService({
             ? `${transcriptPath}.gz`
             : transcriptPath;
         if (readablePath.endsWith(".gz")) {
-          const full = readHistoryFileSync(readablePath);
+          const full = await readCompressedHistoryFileAsync(readablePath);
           const rolloverState = loadTranscriptRolloverStateSync(transcriptPath, full.length);
           const retainedStart = rolloverState.baseOffset;
           const retainedEnd = retainedStart + full.length;

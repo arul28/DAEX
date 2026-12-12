@@ -114,6 +114,7 @@ export type ResolveBinaryOptions = {
     env: NodeJS.ProcessEnv,
     platform: NodeJS.Platform,
   ) => string | null;
+  readChannelMarker?: (runtimeRoot: string) => { channel: string; checksumVerified: boolean } | null;
   resolveBundled?: (options: {
     platform: NodeJS.Platform;
     arch: string;
@@ -158,6 +159,7 @@ export async function resolveBinary(options: ResolveBinaryOptions): Promise<Reso
     fileExists = defaultFileExists,
     directoryExists = defaultDirectoryExists,
     discoverOnPath = findOnPath,
+    readChannelMarker: readCachedChannelMarker = readChannelMarker,
     resolveBundled = (bundleOptions) => resolveBundledRuntime(bundleOptions),
   } = options;
 
@@ -203,19 +205,27 @@ export async function resolveBinary(options: ResolveBinaryOptions): Promise<Reso
   const target = resolveRuntimeTarget(platform, arch);
   const cached = runtimePaths(home, target, platform);
   const cachedNodeModules = path.join(cached.runtimeRoot, "node_modules");
+  const wantedChannel = channel.trim();
   if (fileExists(cached.binaryPath) && directoryExists(cachedNodeModules)) {
-    // The verification outcome belongs to the install, so it is read back from
-    // the marker that install wrote rather than reported as false. A runtime
-    // this SDK downloaded and verified must not be indistinguishable, in
-    // doctor(), from one that was never checked.
-    return {
-      ...cached,
-      nodeModulesPath: cachedNodeModules,
-      source: "cached-download",
-      checksumVerified: readChannelMarker(cached.runtimeRoot)?.checksumVerified === true,
-    };
+    const marker = readCachedChannelMarker(cached.runtimeRoot);
+    if (marker != null && marker.channel === wantedChannel) {
+      // The verification outcome belongs to the install, so it is read back from
+      // the marker that install wrote rather than reported as false. A runtime
+      // this SDK downloaded and verified must not be indistinguishable, in
+      // doctor(), from one that was never checked.
+      return {
+        ...cached,
+        nodeModulesPath: cachedNodeModules,
+        source: "cached-download",
+        checksumVerified: marker.checksumVerified === true,
+      };
+    }
+    tried.push(
+      `cached runtime at ${cached.binaryPath} is for channel ${marker?.channel ?? "unknown"}, not ${wantedChannel}`,
+    );
+  } else {
+    tried.push(`no previous download is cached at ${cached.binaryPath}`);
   }
-  tried.push(`no previous download is cached at ${cached.binaryPath}`);
 
   if (allowPathDiscovery) {
     // `daex` first: it is the CLI's name since the DAEX rename, and `ade` stays

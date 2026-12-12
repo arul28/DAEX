@@ -138,6 +138,7 @@ const AUTOMATION_DEFAULT_PERMISSION_MODE = "full-auto" as const;
 
 type CronTask = {
   cronExpression: string;
+  timezone: string | null;
   stop: () => void;
 };
 
@@ -146,18 +147,38 @@ type CronScheduler = {
   schedule: (
     expression: string,
     callback: (scheduledAt?: Date | string) => void,
+    options?: { timezone?: string },
   ) => { stop: () => void };
 };
 
 /** node-cron as the scheduler, loaded at the first validate or schedule. */
 const lazyCronScheduler: CronScheduler = {
   validate: (expression) => loadNodeCron().validate(expression),
-  schedule: (expression, callback) => loadNodeCron().schedule(expression, callback),
+  schedule: (expression, callback, options) =>
+    options?.timezone
+      ? loadNodeCron().schedule(expression, callback, { timezone: options.timezone })
+      : loadNodeCron().schedule(expression, callback),
 };
 
-function scheduledMinuteSlot(date: Date): string {
+function normalizeValidScheduleTimeZone(timezone: string | null | undefined): string | null {
+  const trimmed = typeof timezone === "string" ? timezone.trim() : "";
+  if (!trimmed) return null;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
+function scheduledSlotForCron(date: Date, cronExpression: string): string {
   const slot = new Date(date);
-  slot.setUTCSeconds(0, 0);
+  const fields = cronExpression.trim().split(/\s+/);
+  if (fields.length >= 6) {
+    slot.setUTCMilliseconds(0);
+  } else {
+    slot.setUTCSeconds(0, 0);
+  }
   return slot.toISOString();
 }
 
@@ -1173,22 +1194,63 @@ function parseCronPart(field: string, value: number, min: number, max: number): 
   });
 }
 
-function computeNextScheduleAt(cronExpr: string, from = new Date()): string | null {
+const WEEKDAY_TO_INDEX: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+function computeNextScheduleAt(cronExpr: string, from = new Date(), timezone?: string | null): string | null {
   const expr = cronExpr.trim();
   if (!expr || !loadNodeCron().validate(expr)) return null;
   const fields = expr.split(/\s+/);
   if (fields.length !== 5) return null;
   const [minute, hour, dayOfMonth, month, dayOfWeek] = fields;
+  const zone = normalizeValidScheduleTimeZone(timezone);
+  const formatter = zone
+    ? new Intl.DateTimeFormat("en-US", {
+        timeZone: zone,
+        month: "numeric",
+        day: "numeric",
+        hour: "numeric",
+        minute: "numeric",
+        weekday: "short",
+        hourCycle: "h23",
+      })
+    : null;
   const cursor = new Date(from.getTime());
   cursor.setSeconds(0, 0);
   cursor.setMinutes(cursor.getMinutes() + 1);
   for (let i = 0; i < 60 * 24 * 366; i += 1) {
+    let curMinute: number;
+    let curHour: number;
+    let curDay: number;
+    let curMonth: number;
+    let curWeekday: number;
+    if (formatter) {
+      const parts = formatter.formatToParts(cursor);
+      curMinute = Number(parts.find((p) => p.type === "minute")?.value ?? -1);
+      curHour = Number(parts.find((p) => p.type === "hour")?.value ?? -1) % 24;
+      curDay = Number(parts.find((p) => p.type === "day")?.value ?? -1);
+      curMonth = Number(parts.find((p) => p.type === "month")?.value ?? -1);
+      curWeekday = WEEKDAY_TO_INDEX[parts.find((p) => p.type === "weekday")?.value ?? ""] ?? -1;
+    } else {
+      curMinute = cursor.getMinutes();
+      curHour = cursor.getHours();
+      curDay = cursor.getDate();
+      curMonth = cursor.getMonth() + 1;
+      curWeekday = cursor.getDay();
+    }
     const matches =
-      parseCronPart(minute, cursor.getMinutes(), 0, 59) &&
-      parseCronPart(hour, cursor.getHours(), 0, 23) &&
-      parseCronPart(dayOfMonth, cursor.getDate(), 1, 31) &&
-      parseCronPart(month, cursor.getMonth() + 1, 1, 12) &&
-      parseCronPart(dayOfWeek, cursor.getDay(), 0, 7);
+      parseCronPart(minute, curMinute, 0, 59) &&
+      parseCronPart(hour, curHour, 0, 23) &&
+      parseCronPart(dayOfMonth, curDay, 1, 31) &&
+      parseCronPart(month, curMonth, 1, 12) &&
+      parseCronPart(dayOfWeek, curWeekday, 0, 7);
     if (matches) return cursor.toISOString();
     cursor.setMinutes(cursor.getMinutes() + 1);
   }
@@ -2768,7 +2830,7 @@ export function createAutomationService({
     cronExpression: string;
     firedAt: Date;
   }): { occurrenceKey: string; scheduledSlot: string } | null => {
-    const scheduledSlot = scheduledMinuteSlot(args.firedAt);
+    const scheduledSlot = scheduledSlotForCron(args.firedAt, args.cronExpression);
     const occurrenceKey = scheduleOccurrenceKey({
       projectId,
       automationId: args.rule.id,
@@ -3335,6 +3397,7 @@ export function createAutomationService({
       cwd: args.cwd,
       env: process.env,
       stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
       windowsHide: true,
       windowsVerbatimArguments: process.platform === "win32",
     });
@@ -6009,10 +6072,14 @@ export function createAutomationService({
           if (cronExpr) logger.warn("automations.schedule.invalid_cron", { automationId: rule.id, cron: cronExpr });
           return;
         }
+        const timezone = normalizeValidScheduleTimeZone(trigger.timezone);
+        if (trigger.timezone?.trim() && !timezone) {
+          logger.warn("automations.schedule.invalid_timezone", { automationId: rule.id, timezone: trigger.timezone });
+        }
         const key = `${rule.id}:${index}`;
         desired.add(key);
         const existingTask = scheduleTasks.get(key);
-        if (existingTask?.cronExpression === cronExpr) return;
+        if (existingTask?.cronExpression === cronExpr && existingTask.timezone === timezone) return;
         if (existingTask) {
           try {
             existingTask.stop();
@@ -6022,61 +6089,66 @@ export function createAutomationService({
           scheduleTasks.delete(key);
         }
         const automationId = rule.id;
-        const task = cronScheduler.schedule(cronExpr, (scheduledAt) => {
-          const currentRule = findRule(automationId);
-          const currentTrigger = currentRule?.triggers[index];
-          if (
-            !currentRule
-            || !currentRule.enabled
-            || currentTrigger?.type !== "schedule"
-            || (currentTrigger.cron ?? "").trim() !== cronExpr
-          ) {
-            return;
-          }
-          const firedAt = scheduledAt instanceof Date && Number.isFinite(scheduledAt.getTime())
-            ? scheduledAt
-            : new Date();
-          let claim: ReturnType<typeof claimScheduledOccurrence>;
-          try {
-            claim = claimScheduledOccurrence({
-              rule: currentRule,
-              triggerIndex: index,
-              cronExpression: cronExpr,
-              firedAt,
-            });
-          } catch (error) {
-            logger.warn("automations.schedule.claim_failed", {
-              automationId,
-              triggerIndex: index,
-              cron: cronExpr,
-              error: error instanceof Error ? error.message : String(error),
-            });
-            return;
-          }
-          if (!claim) {
-            logger.info("automations.schedule.duplicate_suppressed", {
-              automationId,
-              triggerIndex: index,
-              cron: cronExpr,
-              scheduledSlot: scheduledMinuteSlot(firedAt),
-            });
-            return;
-          }
-          void runRule(currentRule, {
-            triggerType: "schedule",
-            scheduledAt: claim.scheduledSlot,
-            reason: automationId,
-            scheduleTriggerIndex: index,
-            scheduleCronExpression: cronExpr,
-          }).then((run) => {
-            if (!run) return;
-            db.run(
-              "update automation_schedule_occurrences set run_id = ? where occurrence_key = ?",
-              [run.id, claim.occurrenceKey],
-            );
-          }).catch(() => {});
-        });
-        scheduleTasks.set(key, { cronExpression: cronExpr, stop: () => task.stop() });
+        const task = cronScheduler.schedule(
+          cronExpr,
+          (scheduledAt) => {
+            const currentRule = findRule(automationId);
+            const currentTrigger = currentRule?.triggers[index];
+            if (
+              !currentRule
+              || !currentRule.enabled
+              || currentTrigger?.type !== "schedule"
+              || (currentTrigger.cron ?? "").trim() !== cronExpr
+              || normalizeValidScheduleTimeZone(currentTrigger.timezone) !== timezone
+            ) {
+              return;
+            }
+            const firedAt = scheduledAt instanceof Date && Number.isFinite(scheduledAt.getTime())
+              ? scheduledAt
+              : new Date();
+            let claim: ReturnType<typeof claimScheduledOccurrence>;
+            try {
+              claim = claimScheduledOccurrence({
+                rule: currentRule,
+                triggerIndex: index,
+                cronExpression: cronExpr,
+                firedAt,
+              });
+            } catch (error) {
+              logger.warn("automations.schedule.claim_failed", {
+                automationId,
+                triggerIndex: index,
+                cron: cronExpr,
+                error: error instanceof Error ? error.message : String(error),
+              });
+              return;
+            }
+            if (!claim) {
+              logger.info("automations.schedule.duplicate_suppressed", {
+                automationId,
+                triggerIndex: index,
+                cron: cronExpr,
+                scheduledSlot: scheduledSlotForCron(firedAt, cronExpr),
+              });
+              return;
+            }
+            void runRule(currentRule, {
+              triggerType: "schedule",
+              scheduledAt: claim.scheduledSlot,
+              reason: automationId,
+              scheduleTriggerIndex: index,
+              scheduleCronExpression: cronExpr,
+            }).then((run) => {
+              if (!run) return;
+              db.run(
+                "update automation_schedule_occurrences set run_id = ? where occurrence_key = ?",
+                [run.id, claim.occurrenceKey],
+              );
+            }).catch(() => {});
+          },
+          timezone ? { timezone } : undefined,
+        );
+        scheduleTasks.set(key, { cronExpression: cronExpr, timezone, stop: () => task.stop() });
       });
     }
     for (const [key, task] of scheduleTasks.entries()) {
@@ -6603,7 +6675,7 @@ export function createAutomationService({
           lastRunAt: runRow?.started_at ?? null,
           nextRunAt: (() => {
             const scheduleTrigger = rule.triggers.find((trigger) => trigger.type === "schedule" && trigger.cron);
-            return scheduleTrigger?.cron ? computeNextScheduleAt(scheduleTrigger.cron) : null;
+            return scheduleTrigger?.cron ? computeNextScheduleAt(scheduleTrigger.cron, new Date(), scheduleTrigger.timezone) : null;
           })(),
           lastRunStatus: runRow ? normalizeRunStatus(runRow.status, "failed") : null,
           running: (runningRow?.cnt ?? 0) > 0,

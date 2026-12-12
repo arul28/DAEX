@@ -217,6 +217,8 @@ describe("resolveBinary resolution order", () => {
     explicitNodeModules?: string;
     bundled?: boolean;
     cache?: boolean;
+    cachedChannel?: string | null;
+    channel?: string;
     onPath?: boolean;
     allowDownload?: boolean;
     allowPathDiscovery?: boolean;
@@ -244,6 +246,11 @@ describe("resolveBinary resolution order", () => {
       fileExists: (candidate) => files.has(candidate),
       directoryExists: (candidate) => directories.has(candidate),
       discoverOnPath: () => (present.onPath ? pathBinary : null),
+      readChannelMarker: () =>
+        present.cache && present.cachedChannel !== null
+          ? { channel: present.cachedChannel ?? "latest", checksumVerified: false }
+          : null,
+      ...(present.channel ? { channel: present.channel } : {}),
       resolveBundled: () =>
         present.bundled
           ? {
@@ -293,6 +300,16 @@ describe("resolveBinary resolution order", () => {
     expect(resolved.nodeModulesPath).toBe(
       path.join("/fake/home", "runtime", target, "node_modules"),
     );
+  });
+
+  it("ignores a cached download whose channel marker does not match the requested channel", async () => {
+    const resolved = await resolve({
+      cache: true,
+      cachedChannel: "latest",
+      channel: "v2.0.0",
+      allowPathDiscovery: false,
+    });
+    expect(resolved.source).toBe("downloaded");
   });
 
   it("prefers PATH over a download", async () => {

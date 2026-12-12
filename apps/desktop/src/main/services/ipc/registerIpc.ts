@@ -100,7 +100,10 @@ import { pathOutsideAllowedDirsError, resolveWithinAllowedDirs } from "./allowed
 import { resolveAllowedHarnessArtifactPath } from "../files/harnessArtifactAccess";
 import type { FilesReadHarnessArtifactArgs, HarnessArtifactContent } from "../../../shared/harnessArtifactPaths";
 import { resolveWithinAllowedProjectRoots } from "./allowedProjectRoot";
-import { redactIpcArgsForChannel, shouldRedactIpcKey } from "./ipcChannelRedaction";
+import { redactIpcArgsForChannel, redactIpcResultForChannel, shouldRedactIpcKey } from "./ipcChannelRedaction";
+import { validateAttachmentSourcePath } from "./attachmentSourcePathGuard";
+import { clearAllRemoteArtifactImageCaches } from "../computerUse/artifactMediaServer";
+import { setActiveAccountSettingsCacheOwner } from "../account/accountSettingsCacheFile";
 import type {
   AttentionItem,
   AttentionPreferences,
@@ -2429,131 +2432,6 @@ export function registerIpc({
     ...(args.length > 2 ? { arg2: summarizeIpcArg(args[2]) } : {}),
   });
 
-  const WEBHOOK_URL_RESULT_CHANNELS: ReadonlySet<string> = new Set([
-    IPC.automationsWebhookCreateEndpoint,
-    IPC.automationsWebhookGetEndpoint,
-    IPC.automationsWebhookRotateEndpoint,
-    IPC.automationsWebhookList,
-  ]);
-  const redactIpcResultForChannel = (channel: string, result: unknown): unknown => {
-    if (channel === IPC.transcriptionTranscribe) {
-      if (!result || typeof result !== "object" || Array.isArray(result)) return "[redacted]";
-      return {
-        ...(result as Record<string, unknown>),
-        raw: "[redacted]",
-        cleaned: "[redacted]",
-      };
-    }
-    // A lane share ticket opens one guest connection; it is never logged.
-    if (channel === IPC.laneShareGuestConnect) {
-      if (!result || typeof result !== "object" || Array.isArray(result)) return "[redacted]";
-      return { ...(result as Record<string, unknown>), ticket: "[redacted]" };
-    }
-    // A webhook URL carries its secret token: whoever has it can ring it.
-    if (WEBHOOK_URL_RESULT_CHANNELS.has(channel)) {
-      const hideUrl = (entry: unknown) => entry && typeof entry === "object" && !Array.isArray(entry) && "url" in entry
-        ? { ...(entry as Record<string, unknown>), url: "[redacted]" }
-        : entry;
-      return Array.isArray(result) ? result.map(hideUrl) : hideUrl(result);
-    }
-    // A signed media URL carries its own short-lived authorization: a trace
-    // that keeps it hands a private attachment to anyone who reads the log.
-    if (channel === IPC.prsResolveMedia) {
-      if (!result || typeof result !== "object" || Array.isArray(result)) return result;
-      const record = result as Record<string, unknown>;
-      return "src" in record ? { ...record, src: "[redacted]" } : record;
-    }
-    if (!result || typeof result !== "object" || Array.isArray(result)) return result;
-    const record = result as Record<string, unknown>;
-    if (channel === IPC.accountStartLogin) {
-      return {
-        ...record,
-        sessionId: "[redacted]",
-        authorizeUrl: "[redacted]",
-      };
-    }
-    if (
-      channel === IPC.accountStatus
-      || channel === IPC.accountCancelLogin
-      || channel === IPC.accountSignOut
-      || channel === IPC.accountDelete
-    ) {
-      return {
-        ...record,
-        userId: "[redacted]",
-        email: "[redacted]",
-        name: "[redacted]",
-        imageUrl: "[redacted]",
-      };
-    }
-    if (channel === IPC.accountPollLogin) {
-      const authStatus = record.authStatus;
-      return {
-        ...record,
-        authStatus: authStatus && typeof authStatus === "object" && !Array.isArray(authStatus)
-          ? {
-              ...(authStatus as Record<string, unknown>),
-              userId: "[redacted]",
-              email: "[redacted]",
-              name: "[redacted]",
-              imageUrl: "[redacted]",
-            }
-          : authStatus,
-      };
-    }
-    if (channel === IPC.accountListMachines) {
-      return {
-        ...record,
-        machines: Array.isArray(record.machines)
-          ? record.machines.map((machine) => (
-              machine && typeof machine === "object" && !Array.isArray(machine)
-                ? {
-                    ...(machine as Record<string, unknown>),
-                    machineKey: "[redacted]",
-                    deviceId: "[redacted]",
-                    name: "[redacted]",
-                    reachableEndpoints: "[redacted]",
-                  }
-                : machine
-            ))
-          : record.machines,
-      };
-    }
-    if (channel === IPC.accountPairMachine || channel === IPC.accountRenameMachine) {
-      return {
-        ...record,
-        targetId: "[redacted]",
-        machineKey: "[redacted]",
-        deviceId: "[redacted]",
-        name: "[redacted]",
-        customName: "[redacted]",
-      };
-    }
-    if (channel === IPC.attentionRenameDevice) {
-      return { ...record, customName: "[redacted]" };
-    }
-    if (channel === IPC.accountGetLocalMachineIdentity) {
-      return {
-        ...record,
-        machineKey: "[redacted]",
-        deviceId: "[redacted]",
-      };
-    }
-    if (
-      channel === IPC.accountRemoveMachine
-      || channel === IPC.accountWipeMachine
-      || channel === IPC.accountForgetMachine
-      || channel === IPC.accountUnforgetMachine
-      || channel === IPC.accountRemoveThisComputer
-    ) {
-      return {
-        ...record,
-        machineKey: "[redacted]",
-      };
-    }
-    return result;
-  };
-
   const getTraceLogger = (): Pick<Logger, "info" | "warn"> => {
     try {
       return getCtx().logger;
@@ -4117,11 +3995,16 @@ export function registerIpc({
   const copyAgentChatTempAttachmentFile = async (
     sourcePath: string,
     filename: string,
-  ): Promise<{ path: string }> => await stageAttachmentCopy({
-    sourcePath,
-    filename,
-    attachmentsDir: agentChatTempAttachmentDir(),
-  });
+  ): Promise<{ path: string }> => {
+    const validatedPath = validateAttachmentSourcePath(sourcePath, {
+      projectRoot: getCtx().project?.rootPath ?? null,
+    });
+    return await stageAttachmentCopy({
+      sourcePath: validatedPath,
+      filename,
+      attachmentsDir: agentChatTempAttachmentDir(),
+    });
+  };
 
   handle(IPC.appRevealPath, async (_event, arg: { path: string }): Promise<void> => {
     const raw = typeof arg?.path === "string" ? arg.path.trim() : "";
@@ -13454,6 +13337,13 @@ export function registerIpc({
           });
         }
         try {
+          context.jiraCredentialService?.purgeAccountCredentials?.();
+        } catch (error) {
+          getCtx().logger.warn("account.local_jira_credentials_purge_failed", {
+            error: error instanceof Error ? error.message : String(error ?? ""),
+          });
+        }
+        try {
           context.githubService?.purgeAccountPat?.();
         } catch (error) {
           getCtx().logger.warn("account.local_github_pat_purge_failed", {
@@ -13461,6 +13351,8 @@ export function registerIpc({
           });
         }
       }
+      clearAllRemoteArtifactImageCaches();
+      setActiveAccountSettingsCacheOwner(null);
       try {
         purgeClosedAccountCredentials?.();
       } catch (error) {
@@ -14439,6 +14331,7 @@ export function registerIpc({
       const result = await accountBridge.pollLogin(arg?.sessionId ?? "");
       accountSignInAnalytics.polled(arg?.sessionId, result.status, result.message);
       if (result.authStatus.signedIn) {
+        setActiveAccountSettingsCacheOwner(result.authStatus.userId ?? null);
         productAnalyticsService?.identifyAccount(result.authStatus.userId);
         cloudAccountChanged();
       }
@@ -14480,6 +14373,7 @@ export function registerIpc({
       const result = await accountBridge.pollDeviceLogin(arg?.sessionId ?? "");
       accountSignInAnalytics.polled(arg?.sessionId, result.status, result.message);
       if (result.authStatus.signedIn) {
+        setActiveAccountSettingsCacheOwner(result.authStatus.userId ?? null);
         productAnalyticsService?.identifyAccount(result.authStatus.userId);
         cloudAccountChanged();
       }
@@ -14499,6 +14393,8 @@ export function registerIpc({
 
   handle(IPC.accountSignOut, async (): Promise<AdeAccountStatus> => {
     const status = accountBridge.signOut();
+    clearAllRemoteArtifactImageCaches();
+    setActiveAccountSettingsCacheOwner(null);
     clearComposioActiveCache(harnessPresetsAdeDir);
     productAnalyticsService?.resetAccountIdentity();
     cloudAccountChanged();
@@ -14509,6 +14405,8 @@ export function registerIpc({
   // no pin. The token stays in main; the account server removes the rest.
   handle(IPC.accountDelete, async (): Promise<AdeAccountStatus> => {
     const status = await accountBridge.deleteAccount();
+    clearAllRemoteArtifactImageCaches();
+    setActiveAccountSettingsCacheOwner(null);
     clearComposioActiveCache(harnessPresetsAdeDir);
     productAnalyticsService?.resetAccountIdentity();
     cloudAccountChanged();

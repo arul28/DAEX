@@ -298,6 +298,8 @@ export function respondToArtifactProtocolRequest(
   const headers: Record<string, string> = {
     "Content-Type": artifactStreamMimeType(file.filePath),
     "Accept-Ranges": "bytes",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
   };
   const range = parseRangeHeader(request.headers.get("Range"));
   const bytes = resolveByteRange(range, file.size);

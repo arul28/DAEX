@@ -8,7 +8,6 @@ import {
   isPidAlive,
   processOutputRaw,
   readPidElapsedMs,
-  renderCommand,
   resolveAdeServeCommand,
   RUNTIME_SERVICE_HANDOVER_TIMEOUT_MS,
   runtimeServiceMutationRefusal,
@@ -83,6 +82,11 @@ function escapeSystemdQuotedValue(value: string): string {
     .replace(/%/g, "%%");
 }
 
+function renderSystemdExecStart(command: AdeServiceCommand): string {
+  const argv = [command.command, ...command.args];
+  return argv.map((part) => `"${escapeSystemdQuotedValue(part)}"`).join(" ");
+}
+
 export function renderSystemdEnvironment(key: string, value: string): string {
   return `Environment="${key}=${escapeSystemdQuotedValue(value)}"`;
 }
@@ -116,7 +120,7 @@ Description=${BRAND.NAME} runtime service
 
 [Service]
 Type=simple
-ExecStart=${renderCommand(command)}
+ExecStart=${renderSystemdExecStart(command)}
 Restart=always
 RestartSec=2${outputLines}
 ${envLines}

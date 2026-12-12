@@ -265,15 +265,25 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
     lane.windowStartedAtMs = now();
   };
 
+  const suppliedStreamToken = (request: IncomingMessage, url: URL): string => {
+    const auth = request.headers.authorization;
+    if (typeof auth === "string") {
+      const match = /^Bearer\s+(\S+)$/i.exec(auth.trim());
+      if (match?.[1]) return match[1];
+    }
+    return url.searchParams.get("token") ?? "";
+  };
+
   /**
-   * `POST /mac-desktop/input?lane=…&token=…` with a JSON body
-   * `{controllerId, chatSessionId?, command, payload}`. Same token as the
-   * stream, so only a viewer that was handed the lane's transport can drive it;
-   * the lease check inside `postRealInput` decides whether that viewer may.
+   * `POST /mac-desktop/input?lane=…` (with `Authorization: Bearer …` or query
+   * `token=…`) and a JSON body `{controllerId, chatSessionId?, command, payload}`.
+   * Same token as the stream, so only a viewer that was handed the lane's
+   * transport can drive it; the lease check inside `postRealInput` decides
+   * whether that viewer may.
    */
   const handleInput = (request: IncomingMessage, response: ServerResponse, url: URL): void => {
     const laneId = url.searchParams.get("lane")?.trim() ?? "";
-    const supplied = url.searchParams.get("token") ?? "";
+    const supplied = suppliedStreamToken(request, url);
     const lane = laneId ? lanes.get(laneId) ?? null : null;
     if (!lane || !lane.token || !supplied || !safeEqual(supplied, lane.token) || !deps.postRealInput) {
       response.writeHead(403).end();
@@ -282,28 +292,40 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
     request.socket.setNoDelay(true);
     const chunks: Buffer[] = [];
     let size = 0;
+    let settled = false;
+    const finishStatus = (status: number, headers?: Record<string, string>, body?: string): void => {
+      if (settled || response.writableEnded || response.headersSent) return;
+      settled = true;
+      if (headers) response.writeHead(status, headers).end(body);
+      else response.writeHead(status).end(body);
+    };
+    request.on("error", () => {
+      settled = true;
+    });
     request.on("data", (chunk: Buffer) => {
+      if (settled) return;
       size += chunk.length;
       if (size > MAX_INPUT_BODY_BYTES) {
-        response.writeHead(413).end();
+        finishStatus(413);
         request.destroy();
         return;
       }
       chunks.push(chunk);
     });
     request.on("end", () => {
+      if (settled) return;
       let body: Record<string, unknown>;
       try {
         body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
       } catch {
-        response.writeHead(400).end();
+        finishStatus(400);
         return;
       }
       const command = typeof body.command === "string" ? body.command : "";
       const controllerId = typeof body.controllerId === "string" ? body.controllerId.trim() : "";
       const payload = body.payload && typeof body.payload === "object" ? body.payload as Record<string, unknown> : null;
       if (!INPUT_COMMANDS.has(command) || !controllerId || !payload) {
-        response.writeHead(400).end();
+        finishStatus(400);
         return;
       }
       void deps.postRealInput!({
@@ -313,10 +335,10 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
         command: command as MacDesktopRealInputCommand,
         payload,
       }).then(
-        () => { response.writeHead(204).end(); },
+        () => { finishStatus(204); },
         (error: unknown) => {
           const err = error as { code?: unknown; message?: unknown };
-          response.writeHead(409, { "Content-Type": "application/json" }).end(JSON.stringify({
+          finishStatus(409, { "Content-Type": "application/json" }, JSON.stringify({
             code: typeof err?.code === "string" ? err.code : "MAC_DESKTOP_INPUT_FAILED",
             message: typeof err?.message === "string" ? err.message : String(error),
           }));
@@ -337,7 +359,7 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
       return;
     }
     const laneId = url.searchParams.get("lane")?.trim() ?? "";
-    const supplied = url.searchParams.get("token") ?? "";
+    const supplied = suppliedStreamToken(request, url);
     const lane = laneId ? lanes.get(laneId) ?? null : null;
     // One answer for "no such lane" and "wrong token": a 404 that distinguishes
     // them tells a local prober which lane ids exist on this Mac.

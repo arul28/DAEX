@@ -637,6 +637,7 @@ export class RemoteConnectionService {
       generation: number;
       explicit: boolean;
       background: boolean;
+      wake: boolean;
       promise: Promise<RemoteRuntimeConnectResult>;
       resetConnectingDeadline: (() => void) | null;
     }
@@ -1702,13 +1703,16 @@ export class RemoteConnectionService {
     const inFlight = this.connectsInFlightById.get(targetId);
     const explicit = options.explicit === true;
     const background = options.background === true;
+    const wake = options.wake !== false;
     const canJoinInFlight = inFlight != null
       && this.isDisconnectGenerationCurrent(targetId, inFlight.generation)
       && (
         !explicit
         || background
-        // Two explicit Connect clicks on the same machine join the one wake & dial.
-        || (inFlight.explicit && !inFlight.background)
+        // Two explicit Connect clicks on the same machine join the one wake & dial,
+        // unless the newcomer explicitly wants to wake a machine while a non-waking
+        // connect (`wake: false`) is in flight.
+        || (inFlight.explicit && !inFlight.background && (!wake || inFlight.wake))
       );
     if (canJoinInFlight) {
       if (explicit && !background) {
@@ -1723,12 +1727,14 @@ export class RemoteConnectionService {
       generation: number;
       explicit: boolean;
       background: boolean;
+      wake: boolean;
       promise: Promise<RemoteRuntimeConnectResult>;
       resetConnectingDeadline: (() => void) | null;
     } = {
       generation: this.getDisconnectGeneration(targetId),
       explicit,
       background,
+      wake,
       promise: null as unknown as Promise<RemoteRuntimeConnectResult>,
       resetConnectingDeadline: null,
     };
@@ -2406,6 +2412,7 @@ export class RemoteConnectionService {
   async uploadChatAttachment(args: {
     targetId: string;
     projectId: string;
+    projectRootPath?: string | null;
     sourcePath: string;
     filename: string;
   }): Promise<{ path: string }> {
@@ -2418,7 +2425,7 @@ export class RemoteConnectionService {
         domain: "chat",
         action: "createAttachmentUpload",
         args: { filename: args.filename },
-      });
+      }, { projectRootPath: args.projectRootPath });
       const ticket = parseRemoteAttachmentUploadTicket(minted.result);
       if (!ticket) throw new Error("This machine returned an unusable attachment upload ticket.");
       maxBytes = Math.min(maxBytes, ticket.maxBytes);
@@ -2443,7 +2450,7 @@ export class RemoteConnectionService {
       const saved = await this.callAction(args.targetId, args.projectId, {
         domain: "chat", action: "saveTempAttachment",
         args: { data: Buffer.concat(chunks).toString("base64"), filename: args.filename },
-      });
+      }, { projectRootPath: args.projectRootPath });
       const stagedPath = asRecord(saved.result).path;
       if (typeof stagedPath !== "string" || !stagedPath.trim()) {
         throw new Error("The machine did not return an attachment path.");
@@ -2464,6 +2471,7 @@ export class RemoteConnectionService {
   async uploadChatAttachmentBytes(args: {
     targetId: string;
     projectId: string;
+    projectRootPath?: string | null;
     data: string;
     filename: string;
     maxBytes: number;
@@ -2480,6 +2488,7 @@ export class RemoteConnectionService {
     return await withTempAttachmentFile(bytes, (sourcePath) => this.uploadChatAttachment({
       targetId: args.targetId,
       projectId: args.projectId,
+      projectRootPath: args.projectRootPath,
       sourcePath,
       filename: args.filename,
     }));

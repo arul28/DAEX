@@ -528,6 +528,10 @@ const MOBILE_CHANGESET_EXCLUDED_TABLES = new Set([
   // counters come from the host over `usage.getAdeStats`, which reads this
   // table locally.
   "lane_usage_tombstones",
+  // Desktop-only ingress/identity tables absent from iOS DatabaseBootstrap.sql.
+  "cursor_cloud_ingress_events",
+  "cto_identity_state",
+  "agent_identities",
 ]);
 
 // Tables the host alone is authoritative for. `sync_cluster_state` is the

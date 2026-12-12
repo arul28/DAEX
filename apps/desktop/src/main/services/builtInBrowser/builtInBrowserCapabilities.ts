@@ -13,7 +13,8 @@ import type {
   BuiltInBrowserNetworkLogEntry,
   BuiltInBrowserRecordingFps,
 } from "../../../shared/types";
-import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import { ADE_DIR_NAMES, resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import { isPathInside } from "../shared/pathCompare";
 
 /**
  * Pure helpers behind the browser capability surface (zoom, the opt-in full
@@ -394,6 +395,16 @@ export function builtInBrowserUploadRoots(args: {
  *
  * Returns the resolved real paths, which are what CDP is handed.
  */
+function isDeniedBrowserUploadPath(resolvedPath: string, normalizedRoots: readonly string[]): boolean {
+  for (const root of normalizedRoots) {
+    for (const adeDirName of ADE_DIR_NAMES) {
+      const secretsDir = path.join(root, adeDirName, "secrets");
+      if (isPathInside(resolvedPath, secretsDir)) return true;
+    }
+  }
+  return false;
+}
+
 export function resolveBuiltInBrowserUploadPaths(
   rawPaths: readonly unknown[],
   roots: readonly string[],
@@ -417,8 +428,15 @@ export function resolveBuiltInBrowserUploadPaths(
       try {
         // `allowMissing` keeps the "not a readable file" error at the caller,
         // where it names the path; a missing root just fails this root.
-        return resolvePathWithinRoot(root, candidate, { allowMissing: true });
-      } catch {
+        const resolved = resolvePathWithinRoot(root, candidate, { allowMissing: true });
+        if (isDeniedBrowserUploadPath(resolved, normalizedRoots)) {
+          throw new Error(`Browser upload path is in a protected secrets directory: ${resolved}`);
+        }
+        return resolved;
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("protected secrets directory")) {
+          throw error;
+        }
         // Outside this root (or the root does not exist) — try the next one.
       }
     }

@@ -6,7 +6,7 @@ import { createSignInRegistry } from "./signInRegistry.js";
 import { DaexError } from "./errors.js";
 import type { ApprovalDecision } from "./approvals.js";
 import { serializeAdeError } from "./electron/protocol.js";
-import type { McpServerConfig, ProviderStatus, ThreadSummary, Unsubscribe } from "./types.js";
+import type { ProviderStatus, ThreadSummary, Unsubscribe } from "./types.js";
 import { validateThreadBudget, type ThreadBudget } from "./usage.js";
 import { createDaexRemoteClient, type DaexRemoteClient, type DaexRemoteClientOptions, type DaexRemoteTransport, type DaexRemoteThread } from "./remoteClient.js";
 
@@ -50,7 +50,7 @@ const KEYED_METHODS = new Set([
   "threads.open", "threads.get", "threads.delete", "threads.archive", "threads.unarchive",
   "thread.export", "thread.update", "thread.retry", "thread.editLast", "thread.history",
   "thread.historyPage", "thread.send", "thread.steer", "thread.interrupt", "thread.setModel",
-  "thread.approve", "thread.pendingApprovals", "thread.usage", "thread.updateMcpServers", "thread.refreshMcpHeaders",
+  "thread.approve", "thread.pendingApprovals", "thread.usage", "thread.refreshMcpHeaders",
   "thread.respond", "thread.queue.list", "thread.queue.cancel", "thread.queue.edit", "thread.queue.move",
   "thread.queue.dispatch", "thread.queue.cancelDispatched", "thread.queue.restore", "thread.stopTask",
   "thread.slashCommands", "thread.recover", "thread.resolveUnprocessed", "thread.usageLimit.resumeNow",
@@ -120,11 +120,22 @@ export function createDaexServer(options: CreateDaexServerOptions): DaexServer {
   const { client } = options;
   const sockets = new Set<DaexServerSocket>();
   const cleanups = new Map<DaexServerSocket, Unsubscribe>();
+  const socketThreads = new Map<DaexServerSocket, Map<string, SocketThread>>();
   let closed = false;
+
+  const forgetThreadKeyEverywhere = (key: string): void => {
+    for (const map of socketThreads.values()) {
+      const entry = map.get(key);
+      if (!entry) continue;
+      entry.stop();
+      map.delete(key);
+    }
+  };
 
   const attach = (socket: DaexServerSocket): Unsubscribe => {
     if (closed) throw new DaexError("disposed", "This DAEX server bridge has been closed.");
     const threads = new Map<string, SocketThread>();
+    socketThreads.set(socket, threads);
     const opening = new Map<string, Promise<DaexThread>>();
     const requestIds = new Set<string | number>();
     // Sign-ins this connection started. A browser that goes away cannot finish
@@ -137,6 +148,7 @@ export function createDaexServer(options: CreateDaexServerOptions): DaexServer {
       disconnected = true;
       sockets.delete(socket);
       cleanups.delete(socket);
+      socketThreads.delete(socket);
       stopProvider();
       for (const stop of stopClientEvents) stop();
       for (const entry of threads.values()) entry.stop();
@@ -149,7 +161,25 @@ export function createDaexServer(options: CreateDaexServerOptions): DaexServer {
 
     const stopProvider = client.providers.onChange((statuses) => send({ push: "providers", statuses }));
     const stopClientEvents: Unsubscribe[] = DAEX_CLIENT_EVENTS.map((event) =>
-      client.on(event, (payload) => send({ push: "client", event, payload })),
+      client.on(event, (payload) => {
+        const key = (event === "threadLifecycle" || event === "usageLimit")
+          && payload && typeof payload === "object" && "key" in payload
+          && typeof (payload as { key?: unknown }).key === "string"
+          ? (payload as { key: string }).key
+          : null;
+        if (key && options.allowThreadKey) {
+          void Promise.resolve(
+            options.allowThreadKey(key, `event.${event}`, { key }, socket),
+          ).then(
+            (allowed) => {
+              if (allowed) send({ push: "client", event, payload });
+            },
+            () => { /* Fail closed on authorization error. */ },
+          );
+          return;
+        }
+        send({ push: "client", event, payload });
+      }),
     );
 
     const ensureThread = async (key: string, rendererOptions?: Record<string, unknown>): Promise<DaexThread> => {
@@ -164,6 +194,7 @@ export function createDaexServer(options: CreateDaexServerOptions): DaexServer {
           ? await options.openOptions(key, rendererOptions, context)
           : rendererOpenOptions(rendererOptions, context.exists);
         const thread = await client.threads.open(key, resolvedOptions as ThreadResumeOptions);
+        if (disconnected) return thread;
         const stop = thread.on("event", (envelope) => send({ push: "event", key, envelope }));
         threads.set(key, { thread, stop });
         return thread;
@@ -207,7 +238,12 @@ export function createDaexServer(options: CreateDaexServerOptions): DaexServer {
         return rows.filter((_row, index) => allowed[index]);
       },
       "threads.get": async ({ key }) => await client.threads.get(String(key ?? "")),
-      "threads.delete": async ({ key }) => { await client.threads.delete(String(key ?? "")); threads.get(String(key))?.stop(); threads.delete(String(key)); return null; },
+      "threads.delete": async ({ key }) => {
+        const normalizedKey = String(key ?? "");
+        await client.threads.delete(normalizedKey);
+        forgetThreadKeyEverywhere(normalizedKey);
+        return null;
+      },
       "threads.archive": async ({ key }) => { await client.threads.archive(String(key ?? "")); return null; },
       "threads.unarchive": async ({ key }) => { await client.threads.unarchive(String(key ?? "")); return null; },
       "thread.export": ({ key }) => client.exportThread(String(key ?? "")),
@@ -231,8 +267,10 @@ export function createDaexServer(options: CreateDaexServerOptions): DaexServer {
         await requireThread(key).approve(String(itemId ?? ""), decision as ApprovalDecision, typeof responseText === "string" ? responseText : undefined),
       "thread.pendingApprovals": async ({ key }) => await requireThread(key).pendingApprovals(),
       "thread.usage": ({ key }) => requireThread(key).usage(),
-      "thread.updateMcpServers": async ({ key, servers }) =>
-        await requireThread(key).updateMcpServers(asParams(servers) as unknown as Record<string, McpServerConfig>),
+      // NOT exposed on the untrusted WebSocket surface (`CLI-001`): MCP server
+      // configs can launch arbitrary `stdio` commands on the host, matching the
+      // boundary enforced in `electron/protocol.ts`. Only `refreshMcpHeaders`
+      // is client-callable; servers themselves remain host-owned via `openOptions`.
       "thread.refreshMcpHeaders": async ({ key }) => await requireThread(key).refreshMcpHeaders(),
       "thread.respond": async ({ key, requestId, response }) => {
         await requireThread(key).respond(requireText(requestId, "requestId"), asParams(response) as ThreadRespondOptions);

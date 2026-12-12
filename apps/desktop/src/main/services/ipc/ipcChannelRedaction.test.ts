@@ -3,6 +3,7 @@ import { IPC } from "../../../shared/ipc";
 import {
   ipcChannelRedactionMap,
   redactIpcArgsForChannel,
+  redactIpcResultForChannel,
   shouldRedactIpcKey,
 } from "./ipcChannelRedaction";
 
@@ -115,5 +116,30 @@ describe("ipc channel redaction", () => {
 
   it("does not descend into non-object arguments", () => {
     expect(redactIpcArgsForChannel(IPC.terminalWrite, ["raw", 7, null])).toEqual(["raw", 7, null]);
+  });
+
+  it("redacts passwordsReveal and syncGetPin results and credential channel args (ST-001, ST-003)", () => {
+    const revealed = redactIpcResultForChannel(IPC.passwordsReveal, { value: "super-secret-password" }) as Record<string, unknown>;
+    expect(revealed.value).toBe("[redacted]");
+    expect(JSON.stringify(revealed)).not.toContain("super-secret-password");
+
+    const pinResult = redactIpcResultForChannel(IPC.syncGetPin, { pin: "948271" }) as Record<string, unknown>;
+    expect(pinResult.pin).toBe("[redacted]");
+    expect(JSON.stringify(pinResult)).not.toContain("948271");
+    expect(shouldRedactIpcKey("pin")).toBe(true);
+
+    const [savedKey] = redactIpcArgsForChannel(IPC.cloudSignInSaveKey, [{ id: "openai", key: "sk-secret" }]) as Array<Record<string, unknown>>;
+    expect(savedKey.key).toBe("[redacted]");
+    expect(savedKey.id).toBe("openai");
+
+    const [oauthCode] = redactIpcArgsForChannel(IPC.cloudSignInClaudeCode, [{ code: "oauth-code-xyz" }]) as Array<Record<string, unknown>>;
+    expect(oauthCode.code).toBe("[redacted]");
+
+    const [mcpSecret] = redactIpcArgsForChannel(IPC.mcpRegistrySetSecret, [{ server: "linear", value: "lin_api_secret" }]) as Array<Record<string, unknown>>;
+    expect(mcpSecret.value).toBe("[redacted]");
+    expect(mcpSecret.server).toBe("linear");
+
+    const setPinArgs = redactIpcArgsForChannel(IPC.syncSetPin, ["948271"]);
+    expect(setPinArgs).toEqual(["[redacted]"]);
   });
 });

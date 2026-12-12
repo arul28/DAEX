@@ -13,7 +13,7 @@ import type { SyncTerminalBackend } from "./syncTerminalStreams";
 // it with a transcript snapshot, and the snapshot payloads. It sends nothing
 // and logs nothing; the terminal streams own the peers and the sends.
 
-const MAX_TERMINAL_SCREEN_SERIALIZED_CHARS = 256_000;
+const MAX_TERMINAL_SCREEN_SERIALIZED_CHARS = 512_000;
 
 export type TerminalTranscriptSnapshot = {
   data: string;

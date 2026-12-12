@@ -474,7 +474,10 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
         const host = payload.host ?? payload.brain;
         negotiatedOutboundCompression = payload.compression?.codec === "deflate" ? "deflate" : null;
         changesetApplyBlockedCursor = null;
-        latestRemoteDbVersion = Math.max(0, Math.floor(payload.serverDbVersion ?? 0));
+        // Do NOT advance `latestRemoteDbVersion` to `payload.serverDbVersion`
+        // before catch-up `changeset_batch` frames are actually applied, and do
+        // NOT clamp `outboundLocalDbVersion` to `getDbVersion()` (which would
+        // silently drop local edits made while disconnected).
         status.state = "connected";
         status.connectedAt = nowIso();
         status.message = `Connected to host ${host.deviceName}.`;
@@ -482,10 +485,6 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
         status.brainDeviceId = payload.brain.deviceId;
         status.hostDeviceId = host.deviceId;
         status.hostName = host.deviceName;
-        if (connectionDraft) {
-          connectionDraft.lastRemoteDbVersion = latestRemoteDbVersion;
-        }
-        outboundLocalDbVersion = Math.max(outboundLocalDbVersion, args.db.sync.getDbVersion());
         emitStatus();
         startRelay();
         scheduleHeartbeatFallback(payload.heartbeatIntervalMs);
@@ -566,15 +565,9 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
         }
         if (payload.toDbVersion < pendingOutboundChangeset.payload.toDbVersion) break;
         const recoveryLevel = outboundChangesetRecoveryLevel;
-        const acknowledgedRemoteVersion = Math.max(
-          latestRemoteDbVersion,
-          pendingOutboundChangeset.payload.toDbVersion,
-          Math.floor(payload.toDbVersion ?? 0),
-        );
-        latestRemoteDbVersion = acknowledgedRemoteVersion;
-        if (connectionDraft) {
-          connectionDraft.lastRemoteDbVersion = acknowledgedRemoteVersion;
-        }
+        // `payload.toDbVersion` echoes this peer's LOCAL db_version, never the
+        // host's remote db_version — keep the two clocks strictly separate so
+        // outbound ACKs never corrupt `latestRemoteDbVersion`.
         outboundLocalDbVersion = Math.max(outboundLocalDbVersion, pendingOutboundChangeset.payload.toDbVersion);
         pendingOutboundChangeset = null;
         outboundChangesetRecoveryLevel = 0;
