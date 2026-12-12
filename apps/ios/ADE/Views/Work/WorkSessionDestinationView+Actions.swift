@@ -1339,7 +1339,7 @@ extension WorkSessionDestinationView {
         removeArtifactContent(for: artifact.id)
       }
     }
-    guard isCurrentArtifact(artifact) else { return }
+    guard isCurrentArtifact(artifact, registerLookup: true) else { return }
     invalidateIfStaleURI()
     guard needsLoad() else { return }
     let scope = artifactLoadScope
@@ -1353,7 +1353,7 @@ extension WorkSessionDestinationView {
         break
       }
       await existing.task.value
-      guard scope.isActive, !Task.isCancelled, isCurrentArtifact(artifact) else { return }
+      guard scope.isActive, !Task.isCancelled, isCurrentArtifact(artifact, registerLookup: true) else { return }
       invalidateIfStaleURI()
       guard needsLoad() else { return }
     }
@@ -1377,11 +1377,37 @@ extension WorkSessionDestinationView {
   }
 
   @MainActor
-  private func isCurrentArtifact(_ artifact: ComputerUseArtifactSummary) -> Bool {
-    let current = artifacts.first { $0.id == artifact.id }
-      ?? citedProofArtifacts[artifact.id]
-      ?? syncService.fetchComputerUseArtifact(id: artifact.id)
-    return current?.uri == artifact.uri
+  private func isCurrentArtifact(
+    _ artifact: ComputerUseArtifactSummary,
+    registerLookup: Bool = false
+  ) -> Bool {
+    if let owned = artifacts.first(where: { $0.id == artifact.id }) {
+      return owned.uri == artifact.uri
+    }
+    let usesRemoteProofHost = readsProofFromScoutHome
+      || isCrossProject
+      || registeredRemoteMachineKey != nil
+    if !usesRemoteProofHost {
+      guard let local = syncService.fetchComputerUseArtifact(id: artifact.id) else {
+        if citedProofArtifacts[artifact.id] != nil {
+          citedProofArtifacts.removeValue(forKey: artifact.id)
+        }
+        return false
+      }
+      guard local.uri == artifact.uri else {
+        if citedProofArtifacts[artifact.id] != nil {
+          citedProofArtifacts[artifact.id] = local
+        }
+        return false
+      }
+      if registerLookup, citedProofArtifacts[artifact.id] != local {
+        // Register accepted DB-only citations so periodic `refreshArtifacts`
+        // does not prune or cancel their in-flight preview loads.
+        citedProofArtifacts[artifact.id] = local
+      }
+      return true
+    }
+    return citedProofArtifacts[artifact.id]?.uri == artifact.uri
   }
 
   @MainActor
