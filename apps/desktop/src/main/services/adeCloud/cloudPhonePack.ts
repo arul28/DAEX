@@ -15,7 +15,7 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
 import { resolveTrustedWindowsTool } from "../../../../../ade-cli/src/lib/trustedWindowsTools";
-import { isPathInside, pathComparisonKey } from "../shared/pathCompare";
+import { isPathInside, pathComparisonKey, pathsEqual } from "../shared/pathCompare";
 import { isPathEscapeError, resolvePathWithinRoot } from "../shared/utils";
 import { CloudPhoneError, type CloudPhonePacked as Packed } from "./cloudPhoneDriver";
 import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
@@ -48,6 +48,7 @@ function run(command: string, args: string[], options: { cwd: string; input?: Bu
     child.stderr.on("data", (chunk: Buffer) => { err += chunk.toString("utf8"); });
     child.on("error", reject);
     child.on("close", (code) => resolve({ code: code ?? 1, stdout: Buffer.concat(out), stderr: err.slice(-2000) }));
+    child.stdin.on("error", () => undefined);
     child.stdin.end(options.input ?? undefined);
   });
 }
@@ -752,7 +753,8 @@ async function hashProjectFile(full: string, lf: boolean, expectedStat?: fs.Stat
  * repeat syncs hash only changed files.
  */
 export async function prepareNomacDeltaSync(root: string): Promise<NomacProjectSyncPlan> {
-  const realRoot = fs.realpathSync(root);
+  const realpath = fs.realpathSync.native ?? fs.realpathSync;
+  const realRoot = realpath(root);
   const project = await projectFiles(root);
   if (!project.files.length) throw new CloudPhoneError("The project has no files to send.", "pack_failed");
   const sortedFiles = [...project.files].sort();
@@ -767,7 +769,7 @@ export async function prepareNomacDeltaSync(root: string): Promise<NomacProjectS
     const remote = remoteRes.code === 0 ? remoteRes.stdout.toString("utf8").trim() : "";
     const top = topRes.code === 0 ? topRes.stdout.toString("utf8").trim() : "";
     if (remote && top) {
-      const rel = path.relative(fs.realpathSync(top), realRoot).split(path.sep).join("/");
+      const rel = path.relative(realpath(top), realRoot).split(path.sep).join("/");
       idKey = `${normalizeRemoteUrl(remote)}#${rel}`;
     }
   } catch {
@@ -937,8 +939,14 @@ export async function detectCleanGitRemote(root: string): Promise<{ url: string;
 
     const [topRes, statusRes, othersRes, verboseRes, treeRes, sparseRes, remoteRes] = await Promise.all([
       run("git", ["rev-parse", "--show-toplevel"], { cwd: root }),
-      // Force full untracked-file, submodule, and fileMode reporting regardless of user git config.
-      run("git", ["-c", "status.showUntrackedFiles=all", "-c", "diff.ignoreSubmodules=none", "-c", "core.fileMode=true", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"], { cwd: root }),
+      // Force full untracked-file, submodule, and (on POSIX) fileMode reporting regardless of user git config.
+      // Windows NTFS has no POSIX execute bits so forcing core.fileMode=true produces spurious diffs on clean checkouts.
+      run("git", [
+        "-c", "status.showUntrackedFiles=all",
+        "-c", "diff.ignoreSubmodules=none",
+        ...(process.platform === "win32" ? [] : ["-c", "core.fileMode=true"]),
+        "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none",
+      ], { cwd: root }),
       run("git", ["ls-files", "--others", "--exclude-standard", "-z"], { cwd: root }),
       // `-v` exposes assume-unchanged (lowercase status) and skip-worktree (`S`) entries (#29).
       run("git", ["ls-files", "-v", "-z"], { cwd: root }),
@@ -947,7 +955,9 @@ export async function detectCleanGitRemote(root: string): Promise<{ url: string;
       run("git", ["config", "--get", "remote.origin.url"], { cwd: root }),
     ]);
     if (topRes.code !== 0 || statusRes.code !== 0 || othersRes.code !== 0 || verboseRes.code !== 0 || treeRes.code !== 0 || remoteRes.code !== 0) return null;
-    if (pathComparisonKey(fs.realpathSync(topRes.stdout.toString("utf8").trim())) !== pathComparisonKey(fs.realpathSync(root))) return null;
+    // Use realpathSync.native + pathsEqual so Windows 8.3 short paths (e.g. RUNNER~1) and `/` vs `\` match `git --show-toplevel`.
+    const realpath = fs.realpathSync.native ?? fs.realpathSync;
+    if (!pathsEqual(realpath(topRes.stdout.toString("utf8").trim()), realpath(root))) return null;
     if (sparseRes.code === 0 && sparseRes.stdout.toString("utf8").trim() === "true") return null;
     if (statusRes.stdout.toString("utf8").trim().length > 0) return null;
     if (othersRes.stdout.length > 0) return null;

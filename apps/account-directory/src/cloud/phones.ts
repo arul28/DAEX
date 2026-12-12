@@ -1927,6 +1927,7 @@ async function startPhone(
       const clearRevyl = encodeUnsureStart("revyl", slot);
       const shareStop = now + effectiveMinutes * 60_000;
       const savedPhoneId = begun.started.session.id;
+      const startedEnded = phoneFacts(begun.started.session, now).ended;
       const alongsideCommit: D1PreparedStatement[] = [
         env.DB.prepare(`
           update cloud_accounts
@@ -1942,7 +1943,7 @@ async function startPhone(
             and exists (select 1 from cloud_phones where phone_id = ? and user_id = ?)
         `).bind(userId, slot, res.idempotency_key, savedPhoneId, userId),
         // Tighten sibling live phones' stop_at without modifying `updated_at` or `provider_seen_at` (preserving stale-phone recovery).
-        ...(priorLiveCount > 0
+        ...(priorLiveCount > 0 && !startedEnded
           ? [env.DB.prepare(`
               update cloud_phones set stop_at = ?
               where user_id = ? and state = 'live' and phone_id != ? and (stop_at is null or stop_at > ?)
@@ -1953,7 +1954,7 @@ async function startPhone(
       const committed = await savePhone(env, userId, begun.started.session, now, {
         free: accountRules(context.account) === "free",
         onlyLiveAccount: true,
-        enforceMaxPhones: true,
+        enforceMaxPhones: !startedEnded,
         rateMilli,
         slot,
         initialStopAt,
@@ -2045,6 +2046,12 @@ async function startPhone(
     const { started, reason } = begun;
     provider = begun.provider;
     ({ session, reused } = started);
+    // If reservation recovery resolved a previously started session that has already ended, `savePhone` has now
+    // settled its billing row and cleared the reservation; return retryable 409 so the caller starts a fresh phone.
+    if (phoneFacts(session, now).ended) {
+      logCloud("cloud.phone_start_settled_ended", { userId, phoneId: session.id, provider, route: reason, slot });
+      return fail("phone_starting", "Your previous DAEX Cloud iPhone ended and was settled. Retrying will start a fresh one.", 409);
+    }
     // If orphan recovery adopted a live session with a different device model than requested, save succeeded (billed accurately)
     // and now report the device mismatch instead of returning the wrong device mislabeled.
     if (reused && device && session.device && session.device !== device) {
