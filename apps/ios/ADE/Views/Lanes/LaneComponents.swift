@@ -715,7 +715,21 @@ struct LaneDuoDetailLayout<Dashboard: View, Git: View>: View {
         stateLine
       }
       Spacer(minLength: 0)
-      if isShort {
+      if gitOnly {
+        Button {
+          ADEHaptics.light()
+          onRefresh()
+        } label: {
+          Image(systemName: "arrow.clockwise")
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(ADEColor.textSecondary)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Refresh Git status")
+        .accessibilityIdentifier("WorkTools.Git.Refresh")
+      } else if isShort {
         ADEMenu {
           pullRequestButton
           Button("Open in Files", systemImage: "folder", action: onOpenFiles)

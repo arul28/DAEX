@@ -140,20 +140,20 @@ func workDrawerResolveTarget(
   }
 
   // 5. Chat machine cannot run this tool (e.g. Windows/Linux chat for iOS):
-  //    check if this chat already has a compatible remote work copy (e.g. Mac Studio).
-  let matchingRemote: WorkRemoteWorkDevice? = remoteDevices.first { dev in
+  //    iterate compatible remote work copies until one successfully registers.
+  for dev in remoteDevices {
+    let supports: Bool
     switch kind {
-    case .ios: return dev.simulator
-    case .android: return dev.android
-    case .screen: return dev.desktop
-    case .app: return false
+    case .ios: supports = dev.simulator
+    case .android: supports = dev.android
+    case .screen: supports = dev.desktop
+    case .app: supports = false
     }
-  }
-  if let dev = matchingRemote,
-     let remoteLane = syncService.registerRemoteWorkCopyLane(dev),
-     !remoteLane.isEmpty {
-    let name = dev.machineName.isEmpty ? dev.machineKey : dev.machineName
-    return .lane(remoteLane, machineName: name, isRemote: true)
+    guard supports else { continue }
+    if let remoteLane = syncService.registerRemoteWorkCopyLane(dev), !remoteLane.isEmpty {
+      let name = dev.machineName.isEmpty ? dev.machineKey : dev.machineName
+      return .lane(remoteLane, machineName: name, isRemote: true)
+    }
   }
 
   // 6. Otherwise show a clean, actionable source chooser instead of hitting an unsupported host.
@@ -587,7 +587,8 @@ struct WorkIosDeviceToolTabView: View {
           : "This chat runs on \(machineName.isEmpty ? "a non-macOS computer" : machineName). Pair a Mac or enable \(Brand.cloudName) iPhone to stream iOS simulators."
       )
     case .lane(let targetLane, let machineName, _):
-      let isUp = appleDeviceRunningName(appleStatus) != nil || hintMatchesTarget(targetLane) != nil
+      let matchedApple = appleStatusLaneId == targetLane ? appleStatus : nil
+      let isUp = appleDeviceRunningName(matchedApple) != nil || hintMatchesTarget(targetLane) != nil
       if isUp {
         embeddedSimulatorViewer(targetLane: targetLane)
           .id(targetLane)
@@ -616,6 +617,7 @@ struct WorkIosDeviceToolTabView: View {
 
   @ViewBuilder
   private func embeddedSimulatorViewer(targetLane: String) -> some View {
+    let initial = appleStatusLaneId == targetLane ? appleStatus : nil
     #if DEBUG
     let preview: AppleDeviceViewerPreview? = {
       if case .simulator(let p)? = WorkSessionDestinationView.fixtureStagePreview(.simulator) {
@@ -626,7 +628,7 @@ struct WorkIosDeviceToolTabView: View {
     AppleDeviceViewer(
       laneId: targetLane,
       chatSessionId: sessionId,
-      initialStatus: appleStatus,
+      initialStatus: initial,
       presentation: .pane(.beside),
       chromeInsets: EdgeInsets(),
       preview: preview
@@ -635,7 +637,7 @@ struct WorkIosDeviceToolTabView: View {
     AppleDeviceViewer(
       laneId: targetLane,
       chatSessionId: sessionId,
-      initialStatus: appleStatus,
+      initialStatus: initial,
       presentation: .pane(.beside),
       chromeInsets: EdgeInsets()
     )
@@ -877,7 +879,8 @@ struct WorkAndroidDeviceToolTabView: View {
           subtitle: "Pick a connected computer from the Source menu above to run an Android emulator."
         )
       case .lane(let targetLane, let machineName, _):
-        let isUp = androidStatus.flatMap { androidDeviceState($0) } == "booted" || hintMatchesTarget(targetLane)
+        let matchedAndroid = androidStatusLaneId == targetLane ? androidStatus : nil
+        let isUp = matchedAndroid.flatMap { androidDeviceState($0) } == "booted" || hintMatchesTarget(targetLane)
         if isUp {
           #if DEBUG
           let preview: AndroidDeviceViewerPreview? = {
@@ -887,7 +890,7 @@ struct WorkAndroidDeviceToolTabView: View {
           AndroidDeviceViewer(
             laneId: targetLane,
             chatSessionId: sessionId,
-            initialStatus: androidStatus,
+            initialStatus: matchedAndroid,
             presentation: .pane(.beside),
             chromeInsets: EdgeInsets(),
             preview: preview
@@ -899,7 +902,7 @@ struct WorkAndroidDeviceToolTabView: View {
           AndroidDeviceViewer(
             laneId: targetLane,
             chatSessionId: sessionId,
-            initialStatus: androidStatus,
+            initialStatus: matchedAndroid,
             presentation: .pane(.beside),
             chromeInsets: EdgeInsets()
           )

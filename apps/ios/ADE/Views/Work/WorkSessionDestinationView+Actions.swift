@@ -1363,10 +1363,19 @@ extension WorkSessionDestinationView {
         } else {
           publish(.remoteURL(directURL))
         }
-      } else if let image = try? await ADEImageCache.shared.loadRemoteImage(from: directURL, cacheKey: cacheKey) {
-        publish(.image(image))
       } else {
-        publish(.error("The machine returned an unreadable image preview."))
+        do {
+          let image = try await ADEImageCache.shared.loadRemoteImage(from: directURL, cacheKey: cacheKey)
+          publish(.image(image))
+        } catch is CancellationError {
+          // Scrolling a LazyVStack tile off screen cancels its preview task;
+          // leave content unset so scrolling back starts a fresh load cleanly.
+          return
+        } catch {
+          guard !Task.isCancelled else { return }
+          if let urlError = error as? URLError, urlError.code == .cancelled { return }
+          publish(.error("The machine returned an unreadable image preview."))
+        }
       }
       return
     }

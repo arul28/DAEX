@@ -326,13 +326,13 @@ struct DuoChatRail: ViewModifier {
   /// the full-pane Bento Card Grid (or returns to it from a tool, or closes it
   /// if the grid is already showing).
   private var toolsMenu: some View {
-    let showingGrid = paneBesideChat && pane.showsGrid
-    let showingTool = paneBesideChat && pane.showsTool
+    let showingGrid = pane.isOpen && pane.showsGrid
+    let showingTool = pane.isOpen && pane.showsTool
     return Button {
       ADEHaptics.light()
       if showingGrid {
         pane.close()
-      } else if paneBesideChat && pane.tab != nil {
+      } else if pane.isOpen && pane.tab != nil {
         pane.backToGrid()
       } else {
         actions.onOpenToolsGrid()

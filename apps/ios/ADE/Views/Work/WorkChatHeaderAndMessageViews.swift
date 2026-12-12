@@ -380,7 +380,7 @@ struct WorkChatHeaderMenu: View, Equatable {
         Button(action: onShowChatInfo) {
           Label("Chat Info", systemImage: DuoToolTab.chatInfo.symbolName)
           if model.chatInfoCount > 0 {
-            Text("\(model.chatInfoCount) active item\(model.chatInfoCount == 1 ? "" : "s")")
+            Text("\(model.chatInfoCount) item\(model.chatInfoCount == 1 ? "" : "s")")
           }
         }
         if let status = model.sideChatStatus, let onOpenSideChat {
@@ -461,7 +461,7 @@ struct WorkChatRailButtons: View {
         Button(action: onShowChatInfo) {
           Label("Chat Info", systemImage: DuoToolTab.chatInfo.symbolName)
           if model.chatInfoCount > 0 {
-            Text("\(model.chatInfoCount) active item\(model.chatInfoCount == 1 ? "" : "s")")
+            Text("\(model.chatInfoCount) item\(model.chatInfoCount == 1 ? "" : "s")")
           }
         }
         if let status = model.sideChatStatus, let onOpenSideChat {

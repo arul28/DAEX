@@ -294,6 +294,7 @@ struct FilesRootScreen: View {
           relativePath: relativePath,
           focusLine: focusLine,
           transitionNamespace: transitionNamespace,
+          onBack: { navigationPath.removeAll() },
           navigateToDirectory: { path in
             navigationPath.removeAll()
             openDirectory(path, in: workspace)

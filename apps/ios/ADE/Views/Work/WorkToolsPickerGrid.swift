@@ -613,7 +613,7 @@ struct WorkToolsPickerGridView: View {
       ForEach(Array(chunked.enumerated()), id: \.offset) { _, rowTabs in
         HStack(spacing: gap) {
           ForEach(rowTabs) { tab in
-            let stream = snapshot.streams.first(where: { $0.unifiedTab == tab })
+            let stream = resolvedStream(for: tab)
             let isLive = stream != nil || (tab == .browser && snapshot.activeToolTabs.contains(.browser))
             let platformLabel: String? = {
               if case .macDesktop(_, _, let p) = stream?.kind { return p }
@@ -648,6 +648,26 @@ struct WorkToolsPickerGridView: View {
       return context.chatInfoCount > 0 ? "\(context.chatInfoCount)" : nil
     default:
       return nil
+    }
+  }
+
+  /// Selects the live stream matching `workDrawerResolveTarget` rules (e.g.
+  /// ignores an unrelated chat's Cloud iPhone on a Mac chat unless Cloud is
+  /// explicitly selected for this session).
+  private func resolvedStream(for tab: WorkUnifiedToolTab) -> WorkNowLiveStreamItem? {
+    let candidates = snapshot.streams.filter { $0.unifiedTab == tab }
+    guard tab == .ios else { return candidates.first }
+    let chosenCloud = WorkChatDeviceSourcesStore.shared.choice(for: .ios, sessionId: sessionId)?.isCloud == true
+    let chatCanRunIos = localChatSupports(.ios)
+    let cloudChatId = CloudIphoneLiveStore.shared.badge?.chatSessionId
+    if chosenCloud {
+      return candidates.first(where: { if case .cloudIphone = $0.kind { return true }; return false })
+    }
+    return candidates.first { item in
+      if case .cloudIphone = item.kind {
+        return cloudChatId == sessionId || !chatCanRunIos
+      }
+      return true
     }
   }
 
@@ -693,7 +713,7 @@ struct WorkToolsPickerGridView: View {
     case .appControl:
       return isLive ? "App attached" : "Desktop & Electron apps"
     case .browser:
-      return isLive ? "Active browser tabs" : "Shared browser & dev servers"
+      return isLive ? "Browser & dev servers" : "Shared browser & dev servers"
     case .git:
       return "Changes, diffs & commits"
     case .files:
@@ -709,7 +729,7 @@ struct WorkToolsPickerGridView: View {
       return "Open or create PR"
     case .chatInfo:
       return context.chatInfoCount > 0
-        ? "\(context.chatInfoCount) active item\(context.chatInfoCount == 1 ? "" : "s")"
+        ? "\(context.chatInfoCount) item\(context.chatInfoCount == 1 ? "" : "s")"
         : "Agents, tasks & sources"
     }
   }
@@ -992,9 +1012,10 @@ private struct WorkToolAgentHaloOverlay: View {
 
   @Environment(\.scenePhase) private var scenePhase
   @State private var angle: Double = 0
+  @State private var isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
 
   private var shouldAnimate: Bool {
-    scenePhase == .active && !ProcessInfo.processInfo.isLowPowerModeEnabled
+    scenePhase == .active && !isLowPowerMode
   }
 
   var body: some View {
@@ -1011,6 +1032,9 @@ private struct WorkToolAgentHaloOverlay: View {
     )
     .mask(shape.strokeBorder(lineWidth: 2))
     .allowsHitTesting(false)
+    .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+      isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+    }
     .onAppear {
       guard shouldAnimate else { return }
       withAnimation(.linear(duration: 3.2).repeatForever(autoreverses: false)) {

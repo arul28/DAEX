@@ -13,6 +13,7 @@ struct FilesDetailScreen: View {
   let relativePath: String
   let focusLine: Int?
   let transitionNamespace: Namespace.ID?
+  var onBack: (() -> Void)? = nil
   let navigateToDirectory: (String) -> Void
   /// Set by the Duo's Files window: the viewer's controls move into the system
   /// toolbar (the edge bar held landscape) and the breadcrumb becomes the
