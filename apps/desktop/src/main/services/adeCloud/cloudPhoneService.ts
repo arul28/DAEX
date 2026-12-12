@@ -19,7 +19,9 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import dns from "node:dns";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -1950,6 +1952,221 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           ...textAnswer(`Sent build ${released.buildNumber} to App Store Connect in about ${minutes} min (build ${released.job}), signed with this account's App Store Connect key. TestFlight shows it once Apple has processed it, often 5 to 30 minutes. No cloud iPhone was started. ${BRAND.CLI} apple build-log ${released.job} shows the whole log.`),
           job: released.job,
           buildNumber: released.buildNumber,
+        };
+      } finally {
+        fs.rmSync(packed.file, { force: true });
+      }
+    },
+
+    /**
+     * An unsigned ARM64 device `.ipa` built on DAEX Cloud's remote macOS runner
+     * (ZERO Apple Developer account, ZERO Cloud iPhone minutes spent). Downloads
+     * the `.ipa` to `outPath` (or a temp file) so AppDrop or other share
+     * providers can upload it directly from Windows, Linux, or macOS.
+     */
+    async buildUnsignedIpa(
+      args: { root?: unknown; path?: unknown; scheme?: unknown; configuration?: unknown; clean?: unknown; xcode?: unknown; outPath?: unknown } | null | undefined,
+      proof?: Pick<CloudPhoneProofTarget, "projectRoot"> | null,
+    ): Promise<CloudPhoneToolAnswer & { job: string | null; version: string | null; ipaPath: string | null; downloadUrl: string | null; bundleId: string | null; seconds: number | null }> {
+      const driver = Object.values(drivers).find((candidate) => candidate.unsignedIpaOnRunner);
+      if (!driver?.unsignedIpaOnRunner) {
+        throw new CloudPhoneError(`Update ${BRAND.NAME} to build unsigned .ipa files in ${BRAND.CLOUD_NAME}.`, "no_account");
+      }
+      const requestedOut = textArg(args?.outPath, "outPath", 1_000);
+      const projectRoot = proof?.projectRoot ?? null;
+      let packArgs: { root?: unknown; path?: unknown; scheme?: unknown; configuration?: unknown; clean?: unknown; xcode?: unknown } | null | undefined = args;
+      if (projectRoot) {
+        const { root: candidateRoot, sub: candidateSub } = projectArgs(args);
+        const realpathNative = fs.realpathSync.native ?? fs.realpathSync;
+        const canonicalTrusted = realpathNative(projectRoot);
+        const canonicalCandidate = realpathNative(candidateRoot);
+        const normalizePath = (p: string): string => (process.platform === "win32" ? p.toLowerCase() : p);
+        const normTrusted = normalizePath(canonicalTrusted);
+        const normCandidate = normalizePath(canonicalCandidate);
+        const withinTrusted = normCandidate === normTrusted || normCandidate.startsWith(`${normTrusted}${path.sep}`);
+        if (!withinTrusted) {
+          throw new CloudPhoneError("root must be inside the current project.", "bad_request");
+        }
+        let verifiedSub: string | undefined = candidateSub;
+        if (candidateSub) {
+          const targetSub = path.join(canonicalCandidate, candidateSub);
+          if (!fs.existsSync(targetSub)) {
+            throw new CloudPhoneError("path is a folder inside the project.", "bad_request");
+          }
+          const canonicalSub = realpathNative(targetSub);
+          const normSub = normalizePath(canonicalSub);
+          if (normSub !== normTrusted && !normSub.startsWith(`${normTrusted}${path.sep}`)) {
+            throw new CloudPhoneError("path must stay inside the current project.", "bad_request");
+          }
+          verifiedSub = path.relative(canonicalCandidate, canonicalSub) || ".";
+        }
+        // Pack from the canonical verified path so symlink + `..` segments cannot redirect Git/tar.
+        packArgs = { ...args, root: canonicalCandidate, path: verifiedSub };
+      }
+      // Snapshot account BEFORE packing so an account switch mid-pack cannot bill/upload to the wrong account.
+      const account = await currentAccount();
+      const { packed, input } = await projectBuild(packArgs).pack();
+      try {
+        const built = await driver.unsignedIpaOnRunner(account, input);
+        if (!built.ok) {
+          return { ...built.answer, job: built.job, version: null, ipaPath: null, downloadUrl: null, bundleId: null, seconds: null };
+        }
+        const MAX_UNSIGNED_IPA_BYTES = 500 * 1024 * 1024;
+        const isPrivateOrReservedIp = (rawIp: string): boolean => {
+          const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+          if (net.isIPv4(ip)) {
+            const parts = ip.split(".").map(Number);
+            const [a = 0, b = 0] = parts;
+            return (
+              a === 0
+              || a === 10
+              || a === 127
+              || (a === 169 && b === 254)
+              || (a === 172 && b >= 16 && b <= 31)
+              || (a === 192 && b === 168)
+              || (a === 100 && b >= 64 && b <= 127)
+              || a >= 224
+            );
+          }
+          if (net.isIPv6(ip)) {
+            if (ip === "::" || ip === "::1") return true;
+            const mappedV4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip)?.[1];
+            if (mappedV4) return isPrivateOrReservedIp(mappedV4);
+            const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ip);
+            if (mappedHex) {
+              const hi = parseInt(mappedHex[1]!, 16);
+              const lo = parseInt(mappedHex[2]!, 16);
+              return isPrivateOrReservedIp(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
+            }
+            const firstHextet = parseInt(ip.split(":")[0] || "0", 16);
+            if ((firstHextet & 0xfe00) === 0xfc00 || (firstHextet & 0xffc0) === 0xfe80 || (firstHextet & 0xff00) === 0xff00) {
+              return true;
+            }
+          }
+          return false;
+        };
+        const assertSafeArtifactUrl = async (rawUrl: string): Promise<URL> => {
+          let parsed: URL;
+          try {
+            parsed = new URL(rawUrl);
+          } catch {
+            throw new CloudPhoneError("The cloud build returned an invalid artifact download URL.", "download_failed");
+          }
+          if (parsed.protocol !== "https:") {
+            throw new CloudPhoneError("Refusing to download unsigned .ipa from a non-HTTPS URL.", "download_failed");
+          }
+          const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+          if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
+            throw new CloudPhoneError("Refusing to download unsigned .ipa from a private or loopback host.", "download_failed");
+          }
+          if (net.isIP(host)) {
+            if (isPrivateOrReservedIp(host)) {
+              throw new CloudPhoneError("Refusing to download unsigned .ipa from a private or loopback host.", "download_failed");
+            }
+            return parsed;
+          }
+          if (!deps.fetch) {
+            let records: dns.LookupAddress[];
+            try {
+              records = await dns.promises.lookup(host, { all: true, verbatim: true });
+            } catch {
+              throw new CloudPhoneError("Could not resolve artifact download host.", "download_failed");
+            }
+            if (records.length === 0 || records.some((entry) => isPrivateOrReservedIp(entry.address))) {
+              throw new CloudPhoneError("Refusing to download unsigned .ipa from a host resolving to a private or loopback IP.", "download_failed");
+            }
+          }
+          return parsed;
+        };
+
+        let currentUrl = (await assertSafeArtifactUrl(built.downloadUrl)).toString();
+        let downloaded: Response | null = null;
+        for (let hop = 0; hop <= 3; hop += 1) {
+          const response = await fetcher(currentUrl, {
+            redirect: "manual",
+            signal: AbortSignal.timeout(10 * 60_000),
+          });
+          if (response.status >= 300 && response.status < 400) {
+            const location = response.headers.get("location");
+            if (!location || hop === 3) {
+              throw new CloudPhoneError(`Downloading the built .ipa failed (HTTP ${response.status} redirect).`, "download_failed");
+            }
+            currentUrl = (await assertSafeArtifactUrl(new URL(location, currentUrl).toString())).toString();
+            continue;
+          }
+          downloaded = response;
+          break;
+        }
+        if (!downloaded || !downloaded.ok) {
+          throw new CloudPhoneError(`Downloading the built .ipa failed (HTTP ${downloaded?.status ?? 0}).`, "download_failed");
+        }
+        const declaredLen = Number(downloaded.headers.get("content-length") ?? "0");
+        if (Number.isFinite(declaredLen) && declaredLen > MAX_UNSIGNED_IPA_BYTES) {
+          throw new CloudPhoneError("Downloaded .ipa exceeds the 500 MiB size limit.", "download_failed");
+        }
+        let ipaBytes: Buffer;
+        if (downloaded.body && typeof downloaded.body.getReader === "function") {
+          const reader = downloaded.body.getReader();
+          const chunks: Buffer[] = [];
+          let total = 0;
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) {
+                total += value.byteLength;
+                if (total > MAX_UNSIGNED_IPA_BYTES) {
+                  await reader.cancel().catch(() => {});
+                  throw new CloudPhoneError("Downloaded .ipa exceeds the 500 MiB size limit.", "download_failed");
+                }
+                chunks.push(Buffer.from(value));
+              }
+            }
+          } finally {
+            reader.releaseLock();
+          }
+          ipaBytes = Buffer.concat(chunks, total);
+        } else {
+          const buf = Buffer.from(await downloaded.arrayBuffer());
+          if (buf.byteLength > MAX_UNSIGNED_IPA_BYTES) {
+            throw new CloudPhoneError("Downloaded .ipa exceeds the 500 MiB size limit.", "download_failed");
+          }
+          ipaBytes = buf;
+        }
+        // Verify ZIP magic bytes (`PK\x03\x04` or `PK\x05\x06`) before writing.
+        if (
+          ipaBytes.length < 4
+          || ipaBytes[0] !== 0x50
+          || ipaBytes[1] !== 0x4b
+          || (ipaBytes[2] !== 0x03 && ipaBytes[2] !== 0x05)
+          || (ipaBytes[3] !== 0x04 && ipaBytes[3] !== 0x06)
+        ) {
+          throw new CloudPhoneError("Downloaded artifact is not a valid .ipa archive.", "download_failed");
+        }
+
+        let target: string;
+        if (requestedOut) {
+          target = outputTarget(requestedOut, projectRoot, `ade-unsigned-${built.job.slice(0, 8)}.ipa`);
+          writeOutput(target, requestedOut, projectRoot, ipaBytes);
+        } else {
+          const privateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-unsigned-ipa-"));
+          try {
+            fs.chmodSync(privateDir, 0o700);
+          } catch {
+            // Windows ignores POSIX mode bits.
+          }
+          target = path.join(privateDir, "App.ipa");
+          fs.writeFileSync(target, ipaBytes, { flag: "wx", mode: 0o600 });
+        }
+        const minutes = Math.max(1, Math.round(built.seconds / 60));
+        return {
+          ...textAnswer(`Built unsigned ARM64 .ipa in about ${minutes} min (build ${built.job}, 0 cloud iPhone minutes spent). Saved to ${target}.`),
+          job: built.job,
+          version: built.version,
+          ipaPath: target,
+          downloadUrl: built.downloadUrl,
+          bundleId: built.bundleId,
+          seconds: built.seconds,
         };
       } finally {
         fs.rmSync(packed.file, { force: true });

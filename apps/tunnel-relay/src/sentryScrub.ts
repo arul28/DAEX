@@ -54,6 +54,7 @@ const URL_QUERY = /((?:[a-z][a-z0-9+.-]*:\/\/|\/)[^\s?"'<>]*)\?[^\s"'<>]*/gi;
 // `/hooks/<id>/<token>`. A Worker's own request URL, route and span names hold
 // those paths, so they are rewritten wherever they appear.
 const RELAY_KEY_PATH = /\/(host|connect|prewarm|machines)\/[^\s/?#"']+/g;
+const RELAY_EXPO_PATH = /\/e\/+[^\s/?#"']+(?:\/+[^\s/?#"']*)?/g;
 const RELAY_HOOK_PATH = /\/hooks\/(?!(?:register|events|ack|subscribe)(?:[/?#\s"']|$))[^\s/?#"']+\/[^\s/?#"']+/g;
 
 // Object keys whose values are never sent, whatever object they sit in.
@@ -62,7 +63,7 @@ const SENSITIVE_KEY = /token|secret|passw|authorization|cookie|api[_-]?key|crede
 
 export function scrubString(value: string): string {
   let out = value.replace(URL_QUERY, "$1?[redacted]");
-  out = out.replace(RELAY_KEY_PATH, "/$1/[key]").replace(RELAY_HOOK_PATH, "/hooks/[id]/[token]");
+  out = out.replace(RELAY_KEY_PATH, "/$1/[key]").replace(RELAY_EXPO_PATH, "/e/[key]/[token]").replace(RELAY_HOOK_PATH, "/hooks/[id]/[token]");
   for (const pattern of SECRET_PATTERNS) out = out.replace(pattern, REDACTED);
   return out;
 }
@@ -99,15 +100,18 @@ export function scrubEvent<T extends WorkerEvent>(event: T): T {
     delete event.request.cookies;
   }
   delete event.user;
+  // Scrub BEFORE truncating so a secret or `/e/<machineKey>/<token>` path sitting
+  // on the 200-char boundary is always redacted completely first.
+  const scrubbed = scrubValue(event);
   // JSON.parse errors quote the input around the failure, which can be a token or a body.
   // Any other message can quote what it failed on (a delivery, a frame): only a
   // short prefix is kept, enough to recognise the failure.
-  for (const exception of event.exception?.values ?? []) {
+  for (const exception of scrubbed.exception?.values ?? []) {
     if (exception.type === "SyntaxError") exception.value = REDACTED;
     else if (exception.value && exception.value.length > MESSAGE_LIMIT) exception.value = `${exception.value.slice(0, MESSAGE_LIMIT)}…`;
   }
-  if (event.message && event.message.length > MESSAGE_LIMIT) event.message = `${event.message.slice(0, MESSAGE_LIMIT)}…`;
-  return scrubValue(event);
+  if (scrubbed.message && scrubbed.message.length > MESSAGE_LIMIT) scrubbed.message = `${scrubbed.message.slice(0, MESSAGE_LIMIT)}…`;
+  return scrubbed;
 }
 
 // Console lines are free text. The Worker's structured logs already keep them.

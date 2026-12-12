@@ -198,6 +198,17 @@ import { runXcodebuildTests } from "./appleTestRun";
 import { createExpoPreviewService, type ExpoPreviewService } from "../expo/expoPreviewService";
 import { runAppleLocalRelease } from "../apple/appleLocalRelease";
 import type { AppStoreConnectCredentialHere } from "../appStoreConnect/ascProcess";
+import { checkExpoGoPhysicalCompatibility } from "../expo/expoGoPhysicalCompat";
+import {
+  discoverPhysicalDevices,
+  runOnPhysicalDevice as runPhysicalDeviceFastPath,
+} from "../apple/applePhysicalDevice";
+import { buildUnsignedIpa, type CloudUnsignedIpaFn } from "../apple/unsignedIpaBuilder";
+import {
+  buildAppDropVaultKey,
+  createAppDropShareProvider,
+  type AppDropVaultStore,
+} from "../apple/appDropShareProvider";
 import { scaffoldStarterForAgent } from "../projects/templates/scaffoldProjectTemplate";
 import { generateXcodeGenProjects, type XcodeGenOptions } from "./xcodeGenProjects";
 import type { LaneDeviceStore } from "./laneDeviceRows";
@@ -574,6 +585,39 @@ type CreateIosSimulatorServiceArgs = {
     teamSelector: string | null;
     projectKeys: readonly string[];
   }) => AppStoreConnectCredentialHere | Promise<AppStoreConnectCredentialHere>;
+  /** Encrypted vault adapter for persisting AppDrop `manageKey` per project/lane. */
+  appDropVault?: AppDropVaultStore | null;
+  /** Returns the currently signed-in account ID so async AppDrop shares never save across an account switch. */
+  getAppDropAccountId?: () => string | null;
+  /** Cloud unsigned ARM64 `.ipa` builder (used on Windows/Linux or `--cloud`). */
+  cloudUnsignedIpa?: ((args: {
+    root: string;
+    laneId?: string | null;
+    path?: string | null;
+    scheme?: string | null;
+    configuration?: string | null;
+    clean?: boolean;
+    xcode?: string | null;
+    outPath?: string | null;
+    chatSessionId?: string | null;
+  }) => ReturnType<CloudUnsignedIpaFn>) | null;
+  /** Ephemeral Expo Metro preview tunnel + AppDrop lane share publisher for DAEX Mobile. */
+  expoTunnelBridge?: {
+    openTunnel(args: {
+      laneId: string;
+      port: number;
+      metroPid?: number | null;
+      sdkMajor?: number | null;
+      projectName?: string | null;
+      compatibleWithAppStoreExpoGo?: boolean | null;
+      mismatchReason?: string | null;
+    }): { url: string; expUrl: string; token: string } | null;
+    closeLane(laneId: string): boolean;
+    closeLaneIfPid?(laneId: string, pid: number): boolean;
+    closeAll?(): void;
+    setLaneAppDropShare(laneId: string, share: { shareUrl: string; dropId: string; appName: string | null; version: string | null; updatedAt: string }): void;
+    clearLaneAppDropShare?(laneId: string): void;
+  } | null;
 };
 
 type RootScope = {
@@ -2984,6 +3028,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     await (runtime ? serializeDeviceLifecycle(runtime, releaseDevice) : releaseDevice());
   };
   const offWorkCopyReleased = onRemoteWorkCopyReleased(args.projectRoot, (laneId) => {
+    bumpExpoTunnelGeneration(laneId);
+    bumpExpoLaneCleanupGeneration(laneId);
     void releaseWorkCopyDevice(laneId).catch((error: unknown) => {
       args.logger.warn("apple.work_copy_release_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
     });
@@ -2991,6 +3037,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     void expoPreviewService?.stopForLane(laneId).catch((error: unknown) => {
       args.logger.warn("apple.expo_stop_for_lane_failed", { laneId, error: error instanceof Error ? error.message : String(error) });
     });
+    args.expoTunnelBridge?.closeLane(laneId);
+    ownedExpoTunnelLanes.delete(laneId);
   });
 
   const runtimeForKey = (key: string): LaneRuntime => {
@@ -8171,6 +8219,15 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const stopForLane = async (laneId: string): Promise<void> => {
     const key = laneKey(laneId);
     if (!key) return;
+    // Invalidate any in-flight `expoTunnelStart` / `expoPreview` tunnel opens AND
+    // mark lane cleanup so a pending `startMetroOnly` cannot leave Metro or a tunnel
+    // running after archive/delete completes.
+    bumpExpoTunnelGeneration(key);
+    bumpExpoLaneCleanupGeneration(key);
+    args.expoTunnelBridge?.closeLane(key);
+    args.expoTunnelBridge?.clearLaneAppDropShare?.(key);
+    ownedExpoTunnelLanes.delete(key);
+    ownedAppDropShareLanes.delete(key);
     await expoPreviewService?.stopForLane(key).catch((error: unknown) => {
       args.logger.warn("apple.expo_stop_for_lane_failed", { laneId: key, error: error instanceof Error ? error.message : String(error) });
     });
@@ -8688,8 +8745,15 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         return await withMemoryNotice(actionArgs, mode, () => guardedCall(actionArgs, rest));
       };
       const guardedCall = async (actionArgs: Record<string, unknown>, rest: unknown[]): Promise<unknown> => {
-        const { agentCaller: _agent, ...callArgs } = actionArgs;
-        const runtime = resolveRuntime(callArgs as { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null });
+        const { agentCaller: _agent, ...rawCallArgs } = actionArgs;
+        const runtime = resolveRuntime(rawCallArgs as { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null });
+        // Agent callers are strictly confined to their resolved lane worktree; strip
+        // caller-supplied `projectRoot` AFTER lane resolution so an agent without
+        // ADE_LANE_ID still resolves its lane, while never escaping to another project.
+        const callArgs =
+          action === "expoPreview"
+            ? { ...rawCallArgs, laneId: runtime.key ?? rawCallArgs.laneId, projectRoot: null }
+            : rawCallArgs;
         if (!runtime.key) {
           throw new Error(`ios_simulator.${action} needs a lane: run ade from a lane worktree, or pass --lane <lane-id>.`);
         }
@@ -8821,6 +8885,21 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   /* ───────────────────────── Expo ───────────────────────── */
 
+  /** Separate per-project ownership sets so stopping Expo previews never drops AppDrop badge cleanup on dispose. */
+  const ownedExpoTunnelLanes = new Set<string>();
+  const ownedAppDropShareLanes = new Set<string>();
+  /** Monotonic per-lane tokens to cancel pending tunnel opens on `expoTunnelStop` / `expoPreviewStop` / `stopForLane`. */
+  const expoTunnelGenerationByLane = new Map<string, number>();
+  const expoLaneCleanupGenerationByLane = new Map<string, number>();
+  const expoTunnelGeneration = (laneId: string): number => expoTunnelGenerationByLane.get(laneId) ?? 0;
+  const bumpExpoTunnelGeneration = (laneId: string): void => {
+    expoTunnelGenerationByLane.set(laneId, expoTunnelGeneration(laneId) + 1);
+  };
+  const expoLaneCleanupGeneration = (laneId: string): number => expoLaneCleanupGenerationByLane.get(laneId) ?? 0;
+  const bumpExpoLaneCleanupGeneration = (laneId: string): void => {
+    expoLaneCleanupGenerationByLane.set(laneId, expoLaneCleanupGeneration(laneId) + 1);
+  };
+
   /** Made on first use: a project with no Expo app never starts a Metro service. */
   let expoPreviewService: ExpoPreviewService | null = null;
   const expo = (): ExpoPreviewService => {
@@ -8835,6 +8914,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       run: (command, commandArgs, options) => run(command, commandArgs, options),
       // Beside the lane's own DerivedData, so a compiled Expo build never races `launch`'s.
       derivedDataPath: (buildRoot) => path.join(path.dirname(appleLaneDerivedDataPath(buildRoot)), "ExpoDerivedData"),
+      onMetroExit: ({ laneId: exitedLaneId, pid }) => {
+        if (args.expoTunnelBridge?.closeLaneIfPid) {
+          args.expoTunnelBridge.closeLaneIfPid(exitedLaneId, pid);
+        } else {
+          args.expoTunnelBridge?.closeLane(exitedLaneId);
+        }
+      },
     });
     return expoPreviewService;
   };
@@ -8940,15 +9026,435 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
     /* Expo: preview in Expo Go (or a compiled build), its Metro, and the offline starters. */
     // The preview runs the app on a simulator: macOS only, refused before any install, download or Metro.
-    expoPreview: async (previewArgs?: AppleExpoPreviewArgs) => {
+    expoPreview: async (previewArgs?: AppleExpoPreviewArgs & { agentCaller?: boolean }) => {
       assertDarwin();
-      const result = await expo().preview(previewArgs ?? {});
+      const safePreviewArgs: AppleExpoPreviewArgs = previewArgs?.agentCaller
+        ? { ...previewArgs, projectRoot: null }
+        : (previewArgs ?? {});
+      const result = await expo().preview(safePreviewArgs);
       args.captureAnalytics?.(result.route === "expo-go" ? "expo_go_preview" : "expo_dev_build_preview");
+      const laneKey = previewArgs?.laneId?.trim() || null;
+      if (laneKey && result.metro?.port && args.expoTunnelBridge) {
+        const expectedPid = result.metro.pid;
+        const expectedPort = result.metro.port;
+        const tunnelGen = expoTunnelGeneration(laneKey);
+        const compat = await checkExpoGoPhysicalCompatibility({
+          projectSdkMajor: result.sdkMajor ?? null,
+          projectDir: result.projectDir ?? null,
+          forceNeedsDevBuild: result.route !== "expo-go",
+        }).catch(() => null);
+        // Re-verify the exact Metro server is still alive AND no stop/cleanup ran during the async compat check.
+        const stillAlive = expoTunnelGeneration(laneKey) === tunnelGen
+          && (expoPreviewService?.status({ laneId: laneKey }).servers.some(
+            (server) => server.port === expectedPort && server.pid === expectedPid,
+          ) ?? false);
+        if (stillAlive) {
+          const tunnel = args.expoTunnelBridge.openTunnel({
+            laneId: laneKey,
+            port: expectedPort,
+            metroPid: expectedPid,
+            sdkMajor: result.sdkMajor ?? compat?.projectSdk ?? null,
+            projectName: result.projectDir ? path.basename(result.projectDir) : null,
+            compatibleWithAppStoreExpoGo: compat?.compatible ?? null,
+            mismatchReason: compat && !compat.compatible ? compat.reason : null,
+          });
+          if (tunnel) {
+            ownedExpoTunnelLanes.add(laneKey);
+            return { ...result, tunnelUrl: tunnel.url, expUrl: tunnel.expUrl, physicalCompat: compat };
+          }
+        }
+      }
       return result;
     },
     expoPreviewStatus: async (statusArgs?: AppleExpoPreviewStatusArgs) => expoPreviewService?.status(statusArgs ?? {}) ?? { servers: [] },
-    expoPreviewStop: async (stopArgs?: AppleExpoPreviewStopArgs) => expoPreviewService?.stop(stopArgs ?? {}) ?? { stopped: [] },
-    expoSkillsSync: (skillsArgs?: AppleExpoSkillsArgs) => expo().skills(skillsArgs ?? {}),
+    expoPreviewStop: async (stopArgs?: AppleExpoPreviewStopArgs) => {
+      if (stopArgs?.all) {
+        for (const key of new Set([...ownedExpoTunnelLanes, ...expoTunnelGenerationByLane.keys()])) {
+          bumpExpoTunnelGeneration(key);
+        }
+      } else if (stopArgs?.laneId) {
+        bumpExpoTunnelGeneration(stopArgs.laneId);
+      }
+      const stopped = await (expoPreviewService?.stop(stopArgs ?? {}) ?? Promise.resolve({ stopped: [] }));
+      if (stopArgs?.all) {
+        for (const laneKey of [...ownedExpoTunnelLanes]) {
+          args.expoTunnelBridge?.closeLane(laneKey);
+          ownedExpoTunnelLanes.delete(laneKey);
+        }
+      } else if (stopArgs?.laneId && ownedExpoTunnelLanes.has(stopArgs.laneId)) {
+        args.expoTunnelBridge?.closeLane(stopArgs.laneId);
+        ownedExpoTunnelLanes.delete(stopArgs.laneId);
+      } else {
+        for (const server of stopped.stopped) {
+          if (server.laneId) bumpExpoTunnelGeneration(server.laneId);
+          if (server.laneId && ownedExpoTunnelLanes.has(server.laneId)) {
+            args.expoTunnelBridge?.closeLane(server.laneId);
+            ownedExpoTunnelLanes.delete(server.laneId);
+          }
+        }
+      }
+      return stopped;
+    },
+    expoCheckPhysicalCompat: async (compatArgs?: { laneId?: string | null; projectRoot?: string | null; path?: string | null; projectSdkMajor?: number | null; agentCaller?: boolean }) => {
+      const effectiveProjectRoot = compatArgs?.agentCaller ? null : (compatArgs?.projectRoot ?? null);
+      const root = await resolveScopedRoot({ laneId: compatArgs?.laneId ?? null, projectRoot: effectiveProjectRoot });
+      const projectDir = compatArgs?.path?.trim()
+        ? resolvePathWithinRoot(root, compatArgs.path.trim(), { allowMissing: false })
+        : root;
+      return checkExpoGoPhysicalCompatibility({
+        projectSdkMajor: typeof compatArgs?.projectSdkMajor === "number" ? compatArgs.projectSdkMajor : null,
+        projectDir,
+      });
+    },
+    expoTunnelStart: async (tunnelArgs?: { laneId?: string | null; port?: number; projectRoot?: string | null; path?: string | null; agentCaller?: boolean }) => {
+      const laneKey = tunnelArgs?.laneId?.trim();
+      if (!laneKey) {
+        throw new Error("expoTunnelStart requires a laneId bound to an active Expo Metro server.");
+      }
+      if (!args.expoTunnelBridge) {
+        throw new Error("Outbound tunnel relay is not connected on this machine.");
+      }
+      const requestedPort = tunnelArgs?.port !== undefined && tunnelArgs?.port !== null ? Number(tunnelArgs.port) : null;
+      if (requestedPort !== null && (!Number.isInteger(requestedPort) || requestedPort < 1 || requestedPort > 65535)) {
+        throw new Error("expoTunnelStart requires a valid Metro port (1-65535).");
+      }
+      const tunnelGen = expoTunnelGeneration(laneKey);
+      const cleanupGen = expoLaneCleanupGeneration(laneKey);
+      const requestedPath = tunnelArgs?.path?.trim() || null;
+      const effectiveProjectRoot = tunnelArgs?.agentCaller ? null : (tunnelArgs?.projectRoot ?? null);
+      const scopedRoot = await resolveScopedRoot({ laneId: laneKey, projectRoot: effectiveProjectRoot });
+      const expectedAppDir = requestedPath
+        ? resolvePathWithinRoot(scopedRoot, requestedPath, { allowMissing: false })
+        : null;
+      const activeServers = expoPreviewService?.status({ laneId: laneKey }).servers ?? [];
+      const canonicalPathKey = (dir: string): string => {
+        const resolved = (() => {
+          try {
+            return (fs.realpathSync.native ?? fs.realpathSync)(dir);
+          } catch {
+            return path.resolve(dir);
+          }
+        })();
+        return process.platform === "win32" || process.platform === "darwin" ? resolved.toLowerCase() : resolved;
+      };
+      const scopedRootKey = canonicalPathKey(scopedRoot);
+      const isInsideCanonicalRoot = (candidateKey: string, rootKey: string): boolean => {
+        if (candidateKey === rootKey) return true;
+        const prefix = rootKey.endsWith(path.sep) ? rootKey : `${rootKey}${path.sep}`;
+        return candidateKey.startsWith(prefix);
+      };
+      const expectedAppKey = expectedAppDir ? canonicalPathKey(expectedAppDir) : null;
+      const matchingPathServers = expectedAppKey
+        ? activeServers.filter((server) => canonicalPathKey(server.projectDir) === expectedAppKey)
+        : activeServers.filter((server) => isInsideCanonicalRoot(canonicalPathKey(server.projectDir), scopedRootKey));
+      let matched: { projectDir: string; port: number; pid: number; supportsExpoGo?: boolean } | undefined =
+        requestedPort !== null
+          ? matchingPathServers.find((server) => server.port === requestedPort)
+          : matchingPathServers.length === 1
+            ? matchingPathServers[0]
+            : undefined;
+
+      // Cross-platform parity (Windows, Linux, macOS): when no simulator preview
+      // started Metro yet for this target app, start a lane-scoped headless Metro
+      // server directly so 1-tap Expo Go preview over the relay works on every OS.
+      if (!matched && requestedPort === null && matchingPathServers.length === 0) {
+        if (expoLaneCleanupGeneration(laneKey) !== cleanupGen || expoTunnelGeneration(laneKey) !== tunnelGen) {
+          throw new Error("Expo preview tunnel start was cancelled.");
+        }
+        const started = await expo().startMetroOnly({
+          laneId: laneKey,
+          projectRoot: scopedRoot,
+          path: expectedAppDir ? path.relative(scopedRoot, expectedAppDir) || null : null,
+          shouldCancel: () => expoLaneCleanupGeneration(laneKey) !== cleanupGen,
+        });
+        matched = {
+          projectDir: started.projectDir,
+          port: started.port,
+          pid: started.pid,
+          supportsExpoGo: started.supportsExpoGo,
+        };
+      }
+      if (!matched) {
+        throw new Error(
+          requestedPort !== null
+            ? `No active lane-owned Expo Metro server is running on port ${requestedPort}. Start Expo preview first (${BRAND.CLI} expo preview) before opening a tunnel.`
+            : `No active Expo Metro server is running for this lane. Start Expo preview first (${BRAND.CLI} expo preview).`,
+        );
+      }
+      const compat = await checkExpoGoPhysicalCompatibility({
+        projectDir: matched.projectDir,
+        forceNeedsDevBuild: matched.supportsExpoGo === false,
+      }).catch(() => null);
+      if (expoLaneCleanupGeneration(laneKey) !== cleanupGen || expoTunnelGeneration(laneKey) !== tunnelGen) {
+        throw new Error("Expo preview tunnel start was cancelled.");
+      }
+      const stillAlive = expoPreviewService?.status({ laneId: laneKey }).servers.some(
+        (server) => server.port === matched.port && server.pid === matched.pid,
+      ) ?? false;
+      if (!stillAlive) {
+        throw new Error("The lane's Expo Metro server stopped before the preview tunnel could open.");
+      }
+      const opened = args.expoTunnelBridge.openTunnel({
+        laneId: laneKey,
+        port: matched.port,
+        metroPid: matched.pid,
+        sdkMajor: compat?.projectSdk ?? null,
+        projectName: path.basename(matched.projectDir),
+        compatibleWithAppStoreExpoGo: compat?.compatible ?? null,
+        mismatchReason: compat && !compat.compatible ? compat.reason : null,
+      });
+      if (!opened) {
+        throw new Error(`Relay endpoint is unavailable; sign in to ${BRAND.NAME} and enable Relay to open remote Expo Go preview.`);
+      }
+      ownedExpoTunnelLanes.add(laneKey);
+      return { ...opened, laneId: laneKey, port: matched.port, physicalCompat: compat };
+    },
+    expoTunnelStop: async (tunnelArgs?: { laneId?: string | null }) => {
+      const laneKey = tunnelArgs?.laneId?.trim();
+      if (!laneKey) {
+        throw new Error("expoTunnelStop requires a laneId.");
+      }
+      // Always invalidate any in-flight `expoTunnelStart` / `expoPreview` tunnel open
+      // for this lane even if no tunnel was registered yet.
+      bumpExpoTunnelGeneration(laneKey);
+      if (!ownedExpoTunnelLanes.has(laneKey)) {
+        return { laneId: laneKey, closed: false };
+      }
+      const closed = args.expoTunnelBridge?.closeLane(laneKey) ?? false;
+      ownedExpoTunnelLanes.delete(laneKey);
+      return { laneId: laneKey, closed };
+    },
+
+    /* Physical iPhone (`devicectl`): discover, build, install & launch over USB or same Wi-Fi. */
+    listPhysicalDevices: async () => discoverPhysicalDevices(),
+    runOnPhysicalDevice: async (runArgs?: {
+      target?: string | null;
+      appPath?: string | null;
+      bundleId?: string | null;
+      projectRoot?: string | null;
+      projectPath?: string | null;
+      scheme?: string | null;
+      configuration?: string | null;
+      teamId?: string | null;
+      installOnly?: boolean;
+      laneId?: string | null;
+      agentCaller?: boolean;
+    }) => {
+      const effectiveProjectRoot = runArgs?.agentCaller ? null : (runArgs?.projectRoot ?? null);
+      const scopedRoot = await resolveScopedRoot({
+        laneId: runArgs?.laneId ?? null,
+        projectRoot: effectiveProjectRoot,
+      });
+      const safeAppPath = runArgs?.appPath?.trim()
+        ? resolvePathWithinRoot(scopedRoot, runArgs.appPath.trim(), { allowMissing: false })
+        : null;
+      const safeProjectPath = runArgs?.projectPath?.trim()
+        ? resolvePathWithinRoot(scopedRoot, runArgs.projectPath.trim(), { allowMissing: false })
+        : null;
+      return runPhysicalDeviceFastPath({
+        target: runArgs?.target ?? "my-iphone",
+        appPath: safeAppPath,
+        bundleId: runArgs?.bundleId ?? null,
+        projectRoot: scopedRoot,
+        projectPath: safeProjectPath,
+        scheme: runArgs?.scheme ?? null,
+        configuration: runArgs?.configuration ?? null,
+        teamId: runArgs?.teamId ?? null,
+        installOnly: runArgs?.installOnly ?? false,
+      });
+    },
+
+    /* AppDrop share: unsigned ARM64 .ipa (local Mac or DAEX Cloud) + native AppDrop client. */
+    shareApp: async (shareArgs?: {
+      laneId?: string | null;
+      projectRoot?: string | null;
+      ipaPath?: string | null;
+      path?: string | null;
+      scheme?: string | null;
+      configuration?: string | null;
+      clean?: boolean;
+      preferCloud?: boolean;
+      xcode?: string | null;
+      label?: string | null;
+      forceNewLink?: boolean;
+      force?: boolean;
+      updateLink?: string | null;
+      manageKey?: string | null;
+      chatSessionId?: string | null;
+      agentCaller?: boolean;
+    }) => {
+      const startAccountId = args.getAppDropAccountId?.() ?? null;
+      const isSameAccount = (): boolean => (args.getAppDropAccountId?.() ?? null) === startAccountId;
+      const effectiveProjectRoot = shareArgs?.agentCaller ? null : (shareArgs?.projectRoot ?? null);
+      const scopedRoot = await resolveScopedRoot({
+        laneId: shareArgs?.laneId ?? null,
+        projectRoot: effectiveProjectRoot,
+      });
+      const safeSubPath = shareArgs?.path?.trim()
+        ? resolvePathWithinRoot(scopedRoot, shareArgs.path.trim(), { allowMissing: false })
+        : null;
+      let ipaPath = shareArgs?.ipaPath?.trim()
+        ? resolvePathWithinRoot(scopedRoot, shareArgs.ipaPath.trim(), { allowMissing: false })
+        : null;
+      let builtOn: "prebuilt" | "local-mac" | "cloud" = "prebuilt";
+      let buildJob: string | null = null;
+      let buildSeconds: number | null = null;
+      let ownedTempIpaPath: string | null = null;
+
+      if (!ipaPath) {
+        const cloudBuildWrapped: CloudUnsignedIpaFn | undefined = args.cloudUnsignedIpa
+          ? (cloudArgs) => args.cloudUnsignedIpa!({
+            ...cloudArgs,
+            laneId: shareArgs?.laneId ?? null,
+            chatSessionId: shareArgs?.chatSessionId ?? null,
+          })
+          : undefined;
+        const built = await buildUnsignedIpa(
+          {
+            projectRoot: scopedRoot,
+            subPath: safeSubPath ? path.relative(scopedRoot, safeSubPath) || null : null,
+            scheme: shareArgs?.scheme ?? null,
+            configuration: shareArgs?.configuration ?? "Release",
+            clean: shareArgs?.clean ?? false,
+            preferCloud: shareArgs?.preferCloud ?? false,
+            xcode: shareArgs?.xcode ?? null,
+          },
+          { cloudBuild: cloudBuildWrapped },
+        );
+        ipaPath = built.ipaPath;
+        builtOn = built.builtOn;
+        buildJob = built.job ?? null;
+        buildSeconds = built.seconds;
+        ownedTempIpaPath = built.ipaPath;
+      }
+
+      try {
+        const baseVault = args.appDropVault ?? null;
+        const accountPinnedVault: AppDropVaultStore | null = baseVault
+          ? {
+            get: (key) => (isSameAccount() ? baseVault.get(key) : null),
+            set: (key, value) => (isSameAccount() ? baseVault.set(key, value) : false),
+          }
+          : null;
+        const provider = createAppDropShareProvider({ vault: accountPinnedVault });
+        // Always scope by project + lane (not label) so `share` and `share crashes`
+        // resolve the exact same vault envelope regardless of whether --label was passed.
+        const vaultScopeKey = buildAppDropVaultKey(args.projectRoot, shareArgs?.laneId ?? "default");
+        const shared = await provider.share({
+          ipaPath,
+          projectRoot: safeSubPath ?? scopedRoot,
+          allowedRoot: ownedTempIpaPath ? null : scopedRoot,
+          vaultScopeKey,
+          label: shareArgs?.label ?? null,
+          forceNewLink: shareArgs?.forceNewLink ?? false,
+          force: shareArgs?.force ?? false,
+          updateLink: shareArgs?.updateLink ?? null,
+          manageKey: shareArgs?.manageKey ?? null,
+        });
+
+        if (shareArgs?.laneId && args.expoTunnelBridge && isSameAccount()) {
+          ownedAppDropShareLanes.add(shareArgs.laneId);
+          args.expoTunnelBridge.setLaneAppDropShare(shareArgs.laneId, {
+            shareUrl: shared.shareUrl,
+            dropId: shared.dropId,
+            appName: shared.appName,
+            version: shared.shortVersion ? `${shared.shortVersion} (${shared.version})` : shared.version,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+
+        return {
+          ...shared,
+          builtOn,
+          ...(buildJob ? { buildJob } : {}),
+          ...(buildSeconds != null ? { buildSeconds } : {}),
+        };
+      } finally {
+        if (ownedTempIpaPath) {
+          try {
+            fs.rmSync(ownedTempIpaPath, { force: true, maxRetries: 3, retryDelay: 50 });
+          } catch (cleanupError) {
+            args.logger.warn("apple.share_temp_ipa_cleanup_failed", {
+              path: ownedTempIpaPath,
+              error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+            });
+          }
+          const parentDir = path.dirname(ownedTempIpaPath);
+          if (path.basename(parentDir).startsWith("ade-unsigned-ipa-")) {
+            try {
+              fs.rmSync(parentDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+            } catch (cleanupError) {
+              args.logger.warn("apple.share_temp_dir_cleanup_failed", {
+                path: parentDir,
+                error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+              });
+            }
+          }
+        }
+      }
+    },
+    shareCrashes: async (crashArgs?: {
+      laneId?: string | null;
+      projectRoot?: string | null;
+      link?: string | null;
+      manageKey?: string | null;
+    }) => {
+      // Strictly read-only: never accepts outDir or mutates the filesystem.
+      const startAccountId = args.getAppDropAccountId?.() ?? null;
+      const baseVault = args.appDropVault ?? null;
+      const accountPinnedVault: AppDropVaultStore | null = baseVault
+        ? {
+          get: (key) => ((args.getAppDropAccountId?.() ?? null) === startAccountId ? baseVault.get(key) : null),
+          set: () => false,
+        }
+        : null;
+      const provider = createAppDropShareProvider({ vault: accountPinnedVault });
+      const vaultScopeKey = buildAppDropVaultKey(args.projectRoot, crashArgs?.laneId ?? "default");
+      return provider.fetchCrashLogs!({
+        linkOrId: crashArgs?.link ?? null,
+        vaultScopeKey,
+        manageKey: crashArgs?.manageKey ?? null,
+        outDir: null,
+      });
+    },
+    shareCrashesDownload: async (crashArgs?: {
+      laneId?: string | null;
+      projectRoot?: string | null;
+      link?: string | null;
+      manageKey?: string | null;
+      outDir?: string | null;
+      agentCaller?: boolean;
+    }) => {
+      const startAccountId = args.getAppDropAccountId?.() ?? null;
+      const requestedOutDir = crashArgs?.outDir?.trim();
+      if (!requestedOutDir) {
+        throw new Error("shareCrashesDownload requires outDir.");
+      }
+      const effectiveProjectRoot = crashArgs?.agentCaller ? null : (crashArgs?.projectRoot ?? null);
+      const scopedRoot = await resolveScopedRoot({
+        laneId: crashArgs?.laneId ?? null,
+        projectRoot: effectiveProjectRoot,
+      });
+      const safeOutDir = resolvePathWithinRoot(scopedRoot, requestedOutDir, { allowMissing: true });
+      const baseVault = args.appDropVault ?? null;
+      const accountPinnedVault: AppDropVaultStore | null = baseVault
+        ? {
+          get: (key) => ((args.getAppDropAccountId?.() ?? null) === startAccountId ? baseVault.get(key) : null),
+          set: () => false,
+        }
+        : null;
+      const provider = createAppDropShareProvider({ vault: accountPinnedVault });
+      const vaultScopeKey = buildAppDropVaultKey(args.projectRoot, crashArgs?.laneId ?? "default");
+      return provider.fetchCrashLogs!({
+        linkOrId: crashArgs?.link ?? null,
+        vaultScopeKey,
+        manageKey: crashArgs?.manageKey ?? null,
+        outDir: safeOutDir,
+        allowedRoot: scopedRoot,
+      });
+    },
+    expoSkillsSync: (skillsArgs?: AppleExpoSkillsArgs & { agentCaller?: boolean }) =>
+      expo().skills(skillsArgs?.agentCaller ? { ...skillsArgs, projectRoot: null } : (skillsArgs ?? {})),
     scaffoldStarter: async (starterArgs: AppleScaffoldStarterArgs) => {
       const result = await scaffoldStarterForAgent(starterArgs, resolveScopedRoot);
       args.captureAnalytics?.("starter_scaffolded");
@@ -9267,6 +9773,16 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         void preview.dispose().catch((error: unknown) => {
           args.logger.warn("apple.expo_dispose_failed", { error: error instanceof Error ? error.message : String(error) });
         });
+      }
+      // Only tear down lanes owned by THIS project's service — never wipe another
+      // project's live Expo tunnels or AppDrop badges on the shared tunnel host.
+      for (const laneKey of [...ownedExpoTunnelLanes]) {
+        args.expoTunnelBridge?.closeLane(laneKey);
+        ownedExpoTunnelLanes.delete(laneKey);
+      }
+      for (const laneKey of [...ownedAppDropShareLanes]) {
+        args.expoTunnelBridge?.clearLaneAppDropShare?.(laneKey);
+        ownedAppDropShareLanes.delete(laneKey);
       }
     },
   });

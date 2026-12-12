@@ -727,6 +727,16 @@ import {
   parseApplePlanArgs,
   stripApplePlanMachineFlags,
 } from "./cliApplePlan";
+import {
+  formatApplePhysicalDevicesText,
+  formatApplePhysicalRunText,
+  tryBuildApplePhysicalDevicePlan,
+} from "./cliAppleDevice";
+import {
+  formatAppleShareCrashesText,
+  formatAppleShareText,
+  tryBuildAppleSharePlan,
+} from "./cliAppleShare";
 import { formatCloudStatus, withCloudStatusCredits } from "./cliCloudStatus";
 import {
   formatCloudBackups,
@@ -1214,6 +1224,10 @@ export type FormatterId =
   | "apple-release"
   | "apple-lease"
   | "apple-install"
+  | "apple-physical-devices"
+  | "apple-physical-run"
+  | "apple-share"
+  | "apple-share-crashes"
   | "apple-window"
   | "apple-plan"
   | "ios-sim-snapshot"
@@ -18792,6 +18806,37 @@ function buildIosSimulatorPlan(
     };
   if (sub === "status")
     return iosAction("iOS simulator status", "getStatus");
+  const appleDeviceHelperPlan = tryBuildApplePhysicalDevicePlan(
+    sub,
+    args,
+    { readFlag, readValue, readNumberOption, firstPositional, rootArgs, laneId },
+    { runOnPhysicalDeviceMs: longRunningLocalRuntimeActionTimeoutMs("ios_simulator.runOnPhysicalDevice") },
+  );
+  if (appleDeviceHelperPlan) {
+    return {
+      kind: "execute",
+      label: appleDeviceHelperPlan.label,
+      ...(appleDeviceHelperPlan.formatter ? { formatter: appleDeviceHelperPlan.formatter } : {}),
+      ...(appleDeviceHelperPlan.minTimeoutMs != null ? { minTimeoutMs: appleDeviceHelperPlan.minTimeoutMs } : {}),
+      ...(appleDeviceHelperPlan.exitCodeFromResult ? { exitCodeFromResult: appleDeviceHelperPlan.exitCodeFromResult } : {}),
+      steps: [iosStep("result", appleDeviceHelperPlan.method, appleDeviceHelperPlan.payload)],
+    };
+  }
+  const appleShareHelperPlan = tryBuildAppleSharePlan(
+    sub,
+    args,
+    { readFlag, readValue, firstPositional, rootArgs, laneId },
+    { shareAppMs: longRunningLocalRuntimeActionTimeoutMs("ios_simulator.shareApp") },
+  );
+  if (appleShareHelperPlan) {
+    return {
+      kind: "execute",
+      label: appleShareHelperPlan.label,
+      formatter: appleShareHelperPlan.formatter,
+      ...(appleShareHelperPlan.minTimeoutMs != null ? { minTimeoutMs: appleShareHelperPlan.minTimeoutMs } : {}),
+      steps: [iosStep("result", appleShareHelperPlan.method, appleShareHelperPlan.payload)],
+    };
+  }
   if (sub === "devices" || sub === "list" || sub === "ls")
     return iosAction("iOS simulator devices", "listDevices");
   if (sub === "claim") {
@@ -46327,6 +46372,14 @@ function formatTextOutput(
       return formatAppleLease(value);
     case "apple-install":
       return formatAppleInstall(value);
+    case "apple-physical-devices":
+      return formatApplePhysicalDevicesText(value);
+    case "apple-physical-run":
+      return formatApplePhysicalRunText(value);
+    case "apple-share":
+      return formatAppleShareText(value);
+    case "apple-share-crashes":
+      return formatAppleShareCrashesText(value);
     case "apple-window":
       return formatAppleWindow(value);
     case "apple-plan":

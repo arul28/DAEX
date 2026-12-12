@@ -65,7 +65,7 @@ export const CLOUD_PHONE_SPEND_ACTIONS = [
  * the spending guard; `build` refuses where builds need the phone, and
  * `release` on the Free plan.
  */
-export const CLOUD_PHONE_BUILD_ACTIONS = ["build", "release", "buildLog"] as const;
+export const CLOUD_PHONE_BUILD_ACTIONS = ["build", "release", "buildUnsignedIpa", "buildLog"] as const;
 
 /** What an agent may call on a cloud iPhone; `getStatus().capabilities` reports it. */
 export const CLOUD_PHONE_AGENT_ACTIONS = ["getStatus", "stop", "extend", "tunnelStatus", "tunnelStop", "expoStatus", "expoStop", ...CLOUD_PHONE_SPEND_ACTIONS, ...CLOUD_PHONE_BUILD_ACTIONS] as const;

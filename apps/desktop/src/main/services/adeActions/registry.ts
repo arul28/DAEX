@@ -5435,6 +5435,18 @@ export function cloudPhoneHolder(): { chatSessionId: string; phoneId: string; si
   return cloudPhoneServiceSingleton?.holder() ?? null;
 }
 
+/** Exposes the machine's cloud unsigned `.ipa` builder for cross-platform `apple.shareApp` fallback. */
+export function buildCloudUnsignedIpaForRuntime(
+  runtime: AccountDomainRuntime,
+  args: { root: string; path?: string | null; scheme?: string | null; configuration?: string | null; clean?: boolean; xcode?: string | null; outPath?: string | null; chatSessionId?: string | null },
+) {
+  const { chatSessionId, ...buildArgs } = args;
+  // Enforce the same plan-mode guard as `cloud_phone.buildUnsignedIpa` so a
+  // plan-mode agent calling `ios_simulator.shareApp` cannot upload source or trigger remote builds.
+  cloudPhonePlanGuard(runtime)(chatSessionId ? { approval: { chatSessionId } } : {});
+  return cloudPhoneServiceFor(runtime).buildUnsignedIpa(buildArgs, { projectRoot: runtime.projectRoot ?? args.root });
+}
+
 /**
  * A chat's turn started or ended (its `status` started or `done` event): an
  * agent's cloud iPhone with nobody at its controls stops shortly after its
@@ -5630,6 +5642,10 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
     release: async (args) => {
       planGuard(args);
       return await service.release(args);
+    },
+    buildUnsignedIpa: async (args) => {
+      planGuard(args);
+      return await service.buildUnsignedIpa(args, proof);
     },
     buildLog: (args) => service.buildLog(args, proof),
   };

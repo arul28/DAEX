@@ -22,6 +22,12 @@ import {
 import { SYNC_HOST_MAX_PAYLOAD_BYTES, SYNC_RELAY_BRIDGE_PROOF_HEADER } from "./sharedSyncListener";
 import type { RemoteMcpHttpRequest, RemoteMcpHttpResponse } from "../remoteMcp/remoteMcpHttp";
 import { REMOTE_MCP_KEY_PATTERN } from "../remoteMcp/remoteMcpAccount";
+import {
+  EXPO_METRO_PIPE_KIND,
+  type ExpoHttpCancelRequest,
+  type ExpoHttpControlRequest,
+  type TunnelExpoMetroHost,
+} from "./expoMetroTunnelHost";
 import type { MachinePowerSource } from "../power/machinePowerMonitor";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { captureProblem } from "../../../../desktop/src/shared/sentry/capture";
@@ -110,6 +116,10 @@ export type SyncTunnelClientService = {
    * requests here (`http` → `http_res`).
    */
   attachRemoteMcp(host: TunnelRemoteMcpHost | null): void;
+  /** Hand this client the machine's ephemeral Expo Metro preview tunnel host. */
+  attachExpoMetroTunnel(host: TunnelExpoMetroHost | null): void;
+  /** The relay origin and machineKey when configured, for constructing ephemeral preview URLs. */
+  getRelayEndpoint(): { relayHttpUrl: string; machineKey: string } | null;
   /** Re-probe the active shared listener without opening a Relay pipe. */
   validateCurrentBridge(): Promise<boolean>;
   /** Dial Relay exactly like a ready-v2 controller and verify bridge readiness. */
@@ -388,7 +398,7 @@ type ControlOpenMessage = {
    * listener at a ticketed path. The relay never interprets it; the path shape
    * is validated here, on the machine whose loopback is about to be dialed.
    */
-  kind?: typeof APPLE_STREAM_PIPE_KIND;
+  kind?: typeof APPLE_STREAM_PIPE_KIND | typeof EXPO_METRO_PIPE_KIND;
   path?: string;
 };
 
@@ -429,8 +439,8 @@ export type ControlHttpMessage = {
 /** An `http` frame whose request id is usable but whose request is not; it gets a 400. */
 type ControlHttpRejectedMessage = { t: "http_invalid"; rid: string };
 
-export type ControlMessage = ControlOpenMessage | ControlHttpMessage | ControlHttpRejectedMessage | {
-  t: "pong";
+export type ControlMessage = ControlOpenMessage | ControlHttpMessage | ControlHttpRejectedMessage | ExpoHttpControlRequest | ExpoHttpCancelRequest | {
+  t: "pong" | "expo_tunnel_ack";
 };
 
 const HTTP_METHODS = new Set(["GET", "POST", "DELETE", "HEAD"]);
@@ -518,11 +528,52 @@ export function parseControlMessage(raw: string): ControlMessage | null {
       ...(readyVersion === RELAY_READY_VERSION ? { readyVersion } : {}),
       ...(kind === APPLE_STREAM_PIPE_KIND && typeof path === "string"
         ? { kind: APPLE_STREAM_PIPE_KIND, path }
-        : {}),
+        : kind === EXPO_METRO_PIPE_KIND && typeof path === "string"
+          ? { kind: EXPO_METRO_PIPE_KIND, path }
+          : {}),
     };
   }
   if (t === "pong") return { t: "pong" };
   if (t === "http") return parseControlHttpMessage(parsed as Record<string, unknown>);
+  if (t === "expo_http") {
+    const rid = (parsed as { rid?: unknown }).rid;
+    const token = (parsed as { token?: unknown }).token;
+    const method = (parsed as { method?: unknown }).method;
+    const reqPath = (parsed as { path?: unknown }).path;
+    const headers = (parsed as { headers?: unknown }).headers;
+    const body = (parsed as { body?: unknown }).body;
+    if (
+      typeof rid !== "string" || !/^[a-f0-9]{8,32}$/i.test(rid)
+      || typeof token !== "string" || !/^[a-f0-9]{32,64}$/i.test(token)
+      || typeof method !== "string" || !HTTP_METHODS.has(method)
+      || typeof reqPath !== "string" || !reqPath.startsWith("/") || reqPath.startsWith("//") || reqPath.length > 4_096
+    ) return null;
+    const cleanHeaders: Record<string, string> = {};
+    if (headers && typeof headers === "object" && !Array.isArray(headers)) {
+      for (const [k, v] of Object.entries(headers as Record<string, unknown>).slice(0, MAX_HTTP_HEADERS)) {
+        if (typeof v === "string" && v.length <= 4_096) cleanHeaders[k.toLowerCase()] = v;
+      }
+    }
+    return {
+      t: "expo_http",
+      rid,
+      token: token.toLowerCase(),
+      method,
+      path: reqPath,
+      headers: cleanHeaders,
+      body: typeof body === "string" && body.length <= 512 * 1024 ? body : null,
+    };
+  }
+  if (t === "expo_http_cancel") {
+    const rid = (parsed as { rid?: unknown }).rid;
+    if (typeof rid === "string" && /^[a-f0-9]{8,32}$/i.test(rid)) {
+      return { t: "expo_http_cancel", rid };
+    }
+    return null;
+  }
+  if (t === "expo_tunnel_ack") {
+    return { t: "expo_tunnel_ack" };
+  }
   return null;
 }
 
@@ -643,6 +694,9 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
   let detachHostListener: (() => void) | null = null;
   let remoteMcp: TunnelRemoteMcpHost | null = null;
   let detachRemoteMcp: (() => void) | null = null;
+  let expoMetroTunnel: TunnelExpoMetroHost | null = null;
+  let detachExpoMetroTunnel: (() => void) | null = null;
+  let controlExpoSupported = false;
   let lastError: string | null = null;
   let lastControlError: string | null = null;
   let bridgeOpenFailure: {
@@ -1130,6 +1184,7 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
         throw error;
       }
       identityRotationPendingPublish = true;
+      expoMetroTunnel?.clearAllForDisconnect();
       log.info?.("sync_tunnel.identity_rotated", {
         previousMachineKey: initialIdentity.machineKey,
         machineKey: rotation.config.machineKey,
@@ -1338,6 +1393,7 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
           jsonKeepalive.probe(deadlineMs);
         };
         probeControl = socketProbe;
+        sendExpoMetroTokens(socket);
         log.info?.("sync_tunnel.control_open", {
           machineKey: id.machineKey,
           openedAt: lastControlOpenAt,
@@ -1401,6 +1457,18 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
         }
         if (message?.t === "http" || message?.t === "http_invalid") {
           void answerRemoteMcpHttp(socket, message);
+          return;
+        }
+        if (message?.t === "expo_http") {
+          void answerExpoMetroHttp(socket, message);
+          return;
+        }
+        if (message?.t === "expo_http_cancel") {
+          expoMetroTunnel?.cancelHttp(message.rid);
+          return;
+        }
+        if (message?.t === "expo_tunnel_ack") {
+          controlExpoSupported = true;
           return;
         }
         if (message?.t !== "open") return;
@@ -1495,6 +1563,7 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
         if (!wasCurrent) return;
 
         connected = false;
+        controlExpoSupported = false;
         controlOpenedAtMs = null;
         control = null;
         advanceControlGeneration();
@@ -1510,7 +1579,10 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
           transportMode = "epoch";
         }
         for (const tunnel of [...tunnels]) {
-          if (tunnel.controlSocket !== socket || tunnel.ready) continue;
+          // Close all unready tunnels AND any established Expo preview pipes bound to
+          // this departing control socket (their ephemeral preview tokens are revoked on
+          // control loss); established ordinary sync pipes keep their existing policy.
+          if (tunnel.controlSocket !== socket || (tunnel.ready && !tunnel.expoToken)) continue;
           tunnels.delete(tunnel);
           safeCloseWebSocket(tunnel.pipe, RELAY_CLOSE_BRIDGE_REJECTED, "relay control unavailable");
           safeCloseWebSocket(tunnel.local, RELAY_CLOSE_BRIDGE_REJECTED, "relay control unavailable");
@@ -1670,7 +1742,7 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
   ): void => {
     pruneClosedTunnels();
     const hasReadyBridge = source === "bridge-open" && [...tunnels].some(
-      (tunnel) => tunnel !== failedTunnel && tunnel.ready && tunnel.bridgeKey === bridgeKey,
+      (tunnel) => tunnel !== failedTunnel && tunnel.ready && !tunnel.expoToken && tunnel.bridgeKey === bridgeKey,
     );
     if (hasReadyBridge) {
       lastFailureAt = new Date().toISOString();
@@ -1932,6 +2004,60 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
     });
   };
 
+  const sendExpoMetroTokenState = (controlSocket: WebSocket | null, action: "open" | "close", token: string): void => {
+    if (!controlSocket || controlSocket.readyState !== WebSocket.OPEN) return;
+    try {
+      controlSocket.send(JSON.stringify({ t: "expo_tunnel", action, token }));
+    } catch {
+      // Replayed on reconnect.
+    }
+  };
+
+  const sendExpoMetroTokens = (controlSocket: WebSocket | null): void => {
+    if (!expoMetroTunnel || !controlSocket || controlSocket.readyState !== WebSocket.OPEN) return;
+    // Probe the relay when an Expo preview host is attached so `getRelayEndpoint()` only
+    // advertises preview links once the relay confirms `/e/<mk>/<token>` support.
+    try {
+      controlSocket.send(JSON.stringify({ t: "expo_tunnel_probe" }));
+    } catch {
+      // Replayed on reconnect.
+    }
+    for (const token of expoMetroTunnel.activeTokens()) {
+      sendExpoMetroTokenState(controlSocket, "open", token);
+    }
+  };
+
+  const answerExpoMetroHttp = async (
+    controlSocket: WebSocket,
+    message: ExpoHttpControlRequest,
+  ): Promise<void> => {
+    const sendFrame = (frame: Record<string, unknown>): { ok: boolean; bufferedAmount: number } => {
+      if (control !== controlSocket || controlSocket.readyState !== WebSocket.OPEN) {
+        return { ok: false, bufferedAmount: 0 };
+      }
+      try {
+        controlSocket.send(JSON.stringify(frame));
+        return { ok: true, bufferedAmount: controlSocket.bufferedAmount };
+      } catch {
+        return { ok: false, bufferedAmount: 0 };
+      }
+    };
+    if (!expoMetroTunnel) {
+      sendFrame({ t: "expo_http_err", rid: message.rid, status: 404, message: "Expo preview tunnel is not active." });
+      return;
+    }
+    try {
+      await expoMetroTunnel.handleHttp(message, sendFrame);
+    } catch (error) {
+      sendFrame({
+        t: "expo_http_err",
+        rid: message.rid,
+        status: 502,
+        message: error instanceof Error ? error.message : "Expo preview proxy failed.",
+      });
+    }
+  };
+
   const answerRemoteMcpHttp = async (
     controlSocket: WebSocket,
     message: ControlHttpMessage | ControlHttpRejectedMessage,
@@ -2144,9 +2270,31 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
       }
     };
 
-    const dialed = inProcessHost ? dialInProcessTunnel() : dialLoopbackTunnel();
+    const dialExpoMetroTunnel = (): { pipe: WebSocket; local: WebSocket; expoToken: string } | null => {
+      const target = expoMetroTunnel?.resolveWsTarget(message.path);
+      if (!target) {
+        rejectOpen(RELAY_CLOSE_BRIDGE_REJECTED, "expo preview tunnel not active");
+        return null;
+      }
+      const pipe = dialPipe();
+      if (!pipe) return null;
+      try {
+        return { pipe, local: createWebSocket(target.wsUrl), expoToken: target.token };
+      } catch (error) {
+        safeCloseWebSocket(pipe, RELAY_CLOSE_BRIDGE_REJECTED, "expo metro bridge failed");
+        rejectOpen(RELAY_CLOSE_HOST_UNAVAILABLE, "expo metro server unavailable");
+        return null;
+      }
+    };
+
+    const dialed = message.kind === EXPO_METRO_PIPE_KIND
+      ? dialExpoMetroTunnel()
+      : inProcessHost
+        ? dialInProcessTunnel()
+        : dialLoopbackTunnel();
     if (!dialed) return;
     const { pipe, local } = dialed;
+    const expoToken = "expoToken" in dialed && typeof dialed.expoToken === "string" ? dialed.expoToken : undefined;
     const tunnel: Tunnel = {
       pipe,
       local,
@@ -2154,6 +2302,7 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
       controlSocket,
       bridgeKey: validatedKey,
       ready: false,
+      ...(expoToken ? { expoToken } : {}),
     };
     pruneClosedTunnels();
     tunnels.add(tunnel);
@@ -2162,6 +2311,7 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
     let localOpen = false;
     let bridgeFailureReported = false;
     const reportBridgeFailure = (reason: string): void => {
+      if (message.kind === EXPO_METRO_PIPE_KIND) return;
       if (tunnel.ready || bridgeFailureReported) return;
       bridgeFailureReported = true;
       recordBridgeOpenFailure(reason, validatedKey, tunnel);
@@ -2199,7 +2349,9 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
     // The in-process leg is ready as soon as the pipe is; the socket leg also
     // waits for its loopback socket. Only the in-process leg has to do anything
     // when the pipe opens.
-    const leg: TunnelLeg = inProcessHost
+    // Select leg based on the actual dial result (`local === null`), NEVER just
+    // `inProcessHost`, so Expo Metro WebSocket pipes never enter `acceptRelayPipe`.
+    const leg: TunnelLeg = local === null
       ? { isOpen: () => true, open: acceptInProcessPipe }
       : { isOpen: () => localOpen, open: () => true };
     const markReady = (): void => {
@@ -2232,7 +2384,11 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
         }
       }
       tunnel.ready = true;
-      clearBridgeOpenFailure(validatedKey, "bridge-open");
+      // Expo Metro WebSockets prove only that Metro answered; only a sync tunnel
+      // reaching readiness may clear a sync bridge failure.
+      if (message.kind !== EXPO_METRO_PIPE_KIND) {
+        clearBridgeOpenFailure(validatedKey, "bridge-open");
+      }
       acceptOpen();
       log.debug?.("sync_tunnel.ready", {
         connectionId,
@@ -2370,6 +2526,7 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
     if (!nextEligibility) {
       clearReconnect();
       lastError = ineligibleMessage();
+      expoMetroTunnel?.clearAllForDisconnect();
       closeRelayConnections(relayTurnedOff() ? "relay turned off" : "account lease unavailable");
       return;
     }
@@ -2402,6 +2559,7 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
           clearBridgeValidation();
           bridgeOpenFailure = null;
           resetSelfProbeForControlGeneration();
+          expoMetroTunnel?.clearAllForDisconnect();
           closeRelayConnections(nextUserId ? "account identity changed" : "account lease unavailable");
         }
       } catch (error) {
@@ -2543,6 +2701,40 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
       sendRemoteMcpState(control, hadHost);
     },
 
+    attachExpoMetroTunnel(host: TunnelExpoMetroHost | null): void {
+      if (expoMetroTunnel === host) return;
+      detachExpoMetroTunnel?.();
+      detachExpoMetroTunnel = null;
+      expoMetroTunnel = host;
+      if (host) {
+        detachExpoMetroTunnel = host.onTokenChange((event) => {
+          sendExpoMetroTokenState(control, event.action, event.token);
+          if (event.action === "close") {
+            for (const active of [...tunnels]) {
+              if (active.expoToken === event.token) {
+                tunnels.delete(active);
+                safeCloseWebSocket(active.pipe, RELAY_CLOSE_BRIDGE_REJECTED, "expo preview tunnel closed");
+                if (active.local) {
+                  safeCloseWebSocket(active.local, RELAY_CLOSE_BRIDGE_REJECTED, "expo preview tunnel closed");
+                }
+              }
+            }
+          }
+        });
+        sendExpoMetroTokens(control);
+      }
+    },
+
+    getRelayEndpoint(): { relayHttpUrl: string; machineKey: string } | null {
+      try {
+        if (!accountSignedIn() || control?.readyState !== WebSocket.OPEN || !controlExpoSupported) return null;
+        const id = identity();
+        return id?.machineKey ? { relayHttpUrl: relayHttpUrl(), machineKey: id.machineKey } : null;
+      } catch {
+        return null;
+      }
+    },
+
     attachHostListener(listener: TunnelHostListener | null): void {
       if (hostListener === listener) return;
       const hadListener = hostListener != null;
@@ -2614,6 +2806,7 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
       }
       accountLeaseRecheckQueued = false;
       accountEligible = null;
+      expoMetroTunnel?.clearAllForDisconnect();
       closeRelayConnections("service stopped");
     },
 
@@ -2719,6 +2912,8 @@ type Tunnel = {
   controlSocket: WebSocket;
   bridgeKey: string;
   ready: boolean;
+  /** Set for ephemeral Expo Metro preview WebSocket pipes so revocation closes live pipes. */
+  expoToken?: string;
 };
 
 /**

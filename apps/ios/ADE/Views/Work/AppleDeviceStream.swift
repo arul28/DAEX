@@ -29,6 +29,35 @@ struct AppleDeviceStatus: Codable, Equatable {
   /// can be a booted simulator the host picked for a lane with none, so only a
   /// `device` whose udid matches this one is the lane's. Absent from older hosts.
   var laneDevice: AppleDeviceStatusLaneDevice?
+  /// Active ephemeral Expo Metro preview tunnel on this lane (for 1-tap "Open in Expo Go").
+  var expoPreview: AppleDeviceStatusExpoPreview?
+  /// Latest AppDrop share link for this lane (for 1-tap "Open AppDrop / Install").
+  var appDropShare: AppleDeviceStatusAppDropShare?
+}
+
+/// Printable, secret-free Expo preview availability from `apple.status`.
+/// Actual preview URLs are fetched on demand via controller-only `apple.previewLink`.
+struct AppleDeviceStatusExpoPreview: Codable, Equatable {
+  var active: Bool?
+  var sdkMajor: Int?
+  var projectName: String?
+  var compatibleWithAppStoreExpoGo: Bool?
+  var mismatchReason: String?
+}
+
+/// Printable, secret-free AppDrop availability from `apple.status`.
+struct AppleDeviceStatusAppDropShare: Codable, Equatable {
+  var available: Bool?
+  var appName: String?
+  var version: String?
+  var updatedAt: String?
+}
+
+/// Controller-only preview and install URLs returned by `apple.previewLink`.
+struct ApplePreviewLinks: Codable, Equatable {
+  var expUrl: String?
+  var tunnelUrl: String?
+  var shareUrl: String?
 }
 
 struct AppleDeviceStatusLaneDevice: Codable, Equatable {
