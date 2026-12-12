@@ -671,3 +671,32 @@ export function reloadHomeLayoutsFromStorage(): void {
         : normalizeHomeChatMode(layouts.lastChatMode),
   });
 }
+
+type HomeComposerDraftStore = {
+  ownerUserId: string | null;
+  draft: string;
+  files: File[];
+  setDraft: (next: string) => void;
+  setFiles: (updater: File[] | ((current: File[]) => File[])) => void;
+  syncOwner: (userId: string | null) => void;
+};
+
+/**
+ * Keeps an unsent Home prompt and attached files alive if Home temporarily
+ * unmounts (e.g., creating or cloning a project via the picker), while still
+ * clearing automatically when the signed-in account changes or signs out.
+ */
+export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) => ({
+  ownerUserId: null,
+  draft: "",
+  files: [],
+  setDraft: (draft) => set({ draft }),
+  setFiles: (updater) => set((state) => ({
+    files: typeof updater === "function" ? updater(state.files) : updater,
+  })),
+  syncOwner: (userId) => set((state) => {
+    if (state.ownerUserId === userId) return state;
+    if (state.ownerUserId === null) return { ownerUserId: userId };
+    return { ownerUserId: userId, draft: "", files: [] };
+  }),
+}));

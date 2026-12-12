@@ -58,7 +58,7 @@ import { BotsTabBadge } from "../bots/BotsTabBadge";
 import { HomeWidgetGrid, useHomeGridMetrics } from "../home/HomeWidgetGrid";
 import { gridMetrics } from "../home/homeGridPack";
 import { HomeDataContext, HomeRenderWidgetContext } from "../home/homeData";
-import { useHomeLayoutStore } from "../home/homeLayout";
+import { useHomeComposerDraftStore, useHomeLayoutStore } from "../home/homeLayout";
 import { useHomePageWiring } from "../home/useHomePageWiring";
 import {
   buildHomeProjectPickerGroups,
@@ -770,16 +770,21 @@ export function ProjectWelcomePage() {
   }, []);
   const [manualSelection, setManualSelection] = useState<HomePickerSelection | null>(null);
   const [pendingAddedSelection, setPendingAddedSelection] = useState<HomePickerProjectItem | null>(null);
-  const [composerDraft, setComposerDraft] = useState("");
-  const [composerFiles, setComposerFiles] = useState<File[]>([]);
+  const composerDraft = useHomeComposerDraftStore((state) => state.draft);
+  const setComposerDraft = useHomeComposerDraftStore((state) => state.setDraft);
+  const composerFiles = useHomeComposerDraftStore((state) => state.files);
+  const setComposerFiles = useHomeComposerDraftStore((state) => state.setFiles);
+  const syncComposerDraftOwner = useHomeComposerDraftStore((state) => state.syncOwner);
   const [composerSubmitting, setComposerSubmitting] = useState(false);
   const composerSubmittingRef = useRef(false);
 
   // Clear optimistic just-added Cloud selection once the account list includes it
   // (or when the signed-in account changes), so a later removal invalidates it.
+  // Also scope the persisted Home composer draft to the active account.
   useEffect(() => {
     setPendingAddedSelection(null);
-  }, [accountStatus.userId]);
+    syncComposerDraftOwner(accountStatus.userId ?? null);
+  }, [accountStatus.userId, syncComposerDraftOwner]);
   useEffect(() => {
     if (!pendingAddedSelection) return;
     const match = pickerGroups.allProjectItems.find((item) => item.id === pendingAddedSelection.id);
