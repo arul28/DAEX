@@ -104,6 +104,8 @@ function TileHeadroomRing({
   );
 }
 
+type TileStatusPill = { label: string; tone: "hot" | "warn" };
+
 function summarizeRows(
   rows: readonly AccountLimitRow[],
   machineName: (machineKey: string, label: string) => string,
@@ -112,6 +114,12 @@ function summarizeRows(
   let readyResets = 0;
   let hotPaceLabel: string | null = null;
   let remoteMachineLabel: string | null = null;
+  // Accounts with a reading that can be read as headroom, and how many of
+  // them are out. "Limit hit" is for every one of them; one exhausted login
+  // beside one with room reads "1 of 2 at limit" in amber, never a red
+  // "Limit hit" next to a pooled "50% left".
+  let activeCount = 0;
+  let atLimitCount = 0;
 
   for (const row of rows) {
     const groups = resetGroupsOf(row.account?.resetCredits);
@@ -124,19 +132,30 @@ function summarizeRows(
     }
     if (row.account?.login === "signed_out") continue;
     const tightest = accountTightestCell(row.cells);
-    const atLimit = tightest != null && tightest.segment.percentLeft <= 0;
-    if (atLimit && groups.some((group) => !group.blocked)) {
-      readyResets += 1;
-    }
+    if (!tightest) continue;
+    activeCount += 1;
+    const atLimit = tightest.segment.percentLeft <= 0;
     if (atLimit) {
-      hotPaceLabel = "Limit hit";
+      atLimitCount += 1;
+      if (groups.some((group) => !group.blocked)) readyResets += 1;
     } else if (!hotPaceLabel) {
-      const pace = paceVisual(tightest?.segment.window.pacing);
+      const pace = paceVisual(tightest.segment.window.pacing);
       if (pace?.tone === "hot") hotPaceLabel = pace.label;
     }
   }
 
-  return { totalResets, readyResets, hotPaceLabel, remoteMachineLabel };
+  let statusPill: TileStatusPill | null = null;
+  if (atLimitCount > 0 && atLimitCount >= activeCount) {
+    statusPill = { label: "Limit hit", tone: "hot" };
+  } else if (atLimitCount > 0) {
+    statusPill = { label: `${atLimitCount} of ${activeCount} at limit`, tone: "warn" };
+  } else if (hotPaceLabel) {
+    statusPill = { label: hotPaceLabel, tone: "hot" };
+  }
+
+  // The total the partial pill already names, so the footer can skip it.
+  const partialLimitCount = atLimitCount > 0 && atLimitCount < activeCount ? activeCount : 0;
+  return { totalResets, readyResets, statusPill, partialLimitCount, remoteMachineLabel };
 }
 
 function renderEmptyStat(dim: boolean, status: UsageProviderStatus | null) {
@@ -198,12 +217,18 @@ export function ProviderBentoTile({
   const { primary } = selectPrimaryAndSecondaryCards(cards);
   const left = primary ? Math.round(primary.percentLeft) : null;
   const level = primary ? usageLeftLevel(primary.percentLeft) : undefined;
-  const soonestResetMs = primary
-    ? primary.segments.reduce(
-        (min, segment) => (segment.resetsInMs > 0 && segment.resetsInMs < min ? segment.resetsInMs : min),
-        Number.POSITIVE_INFINITY,
-      )
-    : Number.POSITIVE_INFINITY;
+  // The reset that gives something back first: an unused account's 100%
+  // bucket reports a placeholder reset that would otherwise beat the
+  // exhausted account's real one. Any reset when nothing restores.
+  const forecastResetMs = primary?.forecast?.resetsInMs;
+  const soonestResetMs = forecastResetMs != null && forecastResetMs > 0
+    ? forecastResetMs
+    : primary
+      ? primary.segments.reduce(
+          (min, segment) => (segment.resetsInMs > 0 && segment.resetsInMs < min ? segment.resetsInMs : min),
+          Number.POSITIVE_INFINITY,
+        )
+      : Number.POSITIVE_INFINITY;
 
   /**
    * The windows the hero does not show, at a glance: the 5-hour of the hero's
@@ -234,14 +259,15 @@ export function ProviderBentoTile({
     return [short, weekly, monthly].filter((card): card is (typeof cards)[number] => Boolean(card)).slice(0, 2);
   }, [cards, primary]);
 
-  const { totalResets, readyResets, hotPaceLabel, remoteMachineLabel } = useMemo(
+  const { totalResets, readyResets, statusPill, partialLimitCount, remoteMachineLabel } = useMemo(
     () => summarizeRows(rows, machineName),
     [rows, machineName],
   );
 
   const footerBits: string[] = [];
   if (rows.length > 1) {
-    footerBits.push(`${rows.length} accounts`);
+    // "1 of 2 at limit" already says how many accounts there are.
+    if (partialLimitCount !== rows.length || readyResets > 0) footerBits.push(`${rows.length} accounts`);
   } else if (remoteMachineLabel) {
     footerBits.push(remoteMachineLabel);
   } else if (totalResets > 0 && readyResets === 0) {
@@ -382,15 +408,15 @@ export function ProviderBentoTile({
           <span className="usage-bento-meta">
             {readyResets > 0 ? (
               <span className="usage-bento-pill" data-tone="ok">Reset ready</span>
-            ) : hotPaceLabel ? (
-              <span className="usage-bento-pill" data-tone="hot">
+            ) : statusPill ? (
+              <span className="usage-bento-pill" data-tone={statusPill.tone}>
                 <i aria-hidden="true" />
-                {hotPaceLabel}
+                {statusPill.label}
               </span>
             ) : null}
             {footerBits.length > 0 ? (
               <span className={cn("truncate", USAGE_NUMERIC_CLASS)}>{footerBits.join(" · ")}</span>
-            ) : left != null && !hotPaceLabel && readyResets === 0 ? (
+            ) : left != null && !statusPill && readyResets === 0 ? (
               <span className="truncate">
                 {rows[0]?.account?.email ?? status?.accountEmail ?? "This machine"}
               </span>

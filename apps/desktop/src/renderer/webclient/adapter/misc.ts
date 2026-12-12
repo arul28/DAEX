@@ -1743,11 +1743,24 @@ function createUsageStubs(call: MiscCall, infra: AdapterInfra): Partial<Window["
     setModelPriceOverride: (args) => call<AdeUsagePriceOverrides>("usage.setModelPriceOverride", args, () => {
       throw new Error("This host cannot save model prices yet.");
     }, false),
+    // A usage surface is on screen: the host's adaptive poller reads the
+    // providers that are only read while someone watches (Antigravity). Best
+    // effort — an older host without the command answers null, never an error,
+    // and the snapshot it returns is a convenience, not a requirement.
+    noteDemand: async () => {
+      if (!infra.commands.hasAction("usage.noteQuotaDemand")) return null;
+      try {
+        return await call<UsageSnapshot | null>("usage.noteQuotaDemand", {}, null, false);
+      } catch (error) {
+        console.debug("[ade-web] usage demand not noted", error);
+        return null;
+      }
+    },
     // refreshHistory is deliberately NOT mapped onto usage.refreshQuota: the
     // host keeps the cost-log rescan decoupled from quota polling, so aliasing
     // them would do unrelated work and still leave the stats stale. It needs
-    // its own descriptor. noteDemand has no descriptor at all; both stay with
-    // the fallback proxy rather than faking liveness.
+    // its own descriptor and stays with the fallback proxy rather than faking
+    // liveness.
   } as Partial<Window["ade"]["usage"]>;
 }
 

@@ -148,9 +148,20 @@ function machineFreshness(machine: UsageAccountMachine): number {
   return Number.isFinite(at) ? at : 0;
 }
 
-/** Headroom, the way the card reads it: 100 − used, clamped. */
+/**
+ * Headroom, the way the card reads it: 100 − used, clamped.
+ *
+ * A window whose reset has passed is full again (`displayPercent`). A window
+ * that reports no reset time keeps its reported fill: there is no reset to
+ * have passed, and reading the empty time as one would call an exhausted
+ * account unused — on the tile and on the top-bar ring that reads these cards.
+ */
 export function percentLeft(window: UsageWindow, nowMs: number): number {
-  return Math.max(0, Math.min(100, 100 - displayPercent(window, nowMs)));
+  const resetAt = Date.parse(window.resetsAt);
+  const used = Number.isFinite(resetAt)
+    ? displayPercent(window, nowMs)
+    : Number.isFinite(window.percentUsed) ? window.percentUsed : 0;
+  return Math.max(0, Math.min(100, 100 - used));
 }
 
 export type LimitSegment = {

@@ -23,16 +23,20 @@
  */
 
 import { boundResetCreditGroups } from "../../../shared/usageResetCredit";
-import type {
-  AdeAccountMachine,
-  AdeAccountMachinesResult,
-  AdeUsageRollup,
-  AdeUsageRollupRow,
-  UsageAccount,
-  UsageResetCreditResult,
-  UsageResetCreditKind,
-  UsageResetCreditStatus,
-  UsageWindow,
+import {
+  LIVE_QUOTA_PROVIDERS,
+  type AdeAccountMachine,
+  type AdeAccountMachinesResult,
+  type AdeUsageRollup,
+  type AdeUsageRollupRow,
+  type UsageAccount,
+  type UsagePacing,
+  type UsagePacingStatus,
+  type UsageProvider,
+  type UsageResetCreditResult,
+  type UsageResetCreditKind,
+  type UsageResetCreditStatus,
+  type UsageWindow,
 } from "../../../shared/types";
 import type { PeerLiveQuota } from "../../../shared/usageLiveQuota";
 import { isPeerMissingMethodMessage } from "../../../shared/sentry/expectedFailure";
@@ -99,6 +103,13 @@ const MAX_PEER_MODEL_CAPS = 8;
 /** A credit count past this is junk; providers bank a handful at most. */
 const MAX_PEER_RESET_CREDITS = 99;
 const PEER_LOGIN_STATES = new Set<NonNullable<UsageAccount["login"]>>(["ok", "expired", "signed_out"]);
+const PEER_PACING_STATUSES = new Set<UsagePacingStatus>([
+  "far-behind", "behind", "slightly-behind", "on-track", "slightly-ahead", "ahead", "far-ahead",
+]);
+/** Bound on a pacing percent (a projection can run past 100, never to infinity). */
+const MAX_PEER_PACING_PERCENT = 10_000;
+/** Bound on a pacing hour count (a month and a bit). */
+const MAX_PEER_PACING_HOURS = 24 * 45;
 
 function boundedString(value: unknown, maxLength: number): string | null {
   return typeof value === "string" && value ? value.slice(0, maxLength) : null;
@@ -181,12 +192,50 @@ function isUsageRollup(value: unknown): value is AdeUsageRollup {
 }
 
 /**
+ * A peer window's pacing, field by field, or null. The peer computed it from
+ * its own reading, so a login read only over there still says "On pace" or
+ * "Runs out early" here. Every number is clamped; an unknown status drops it.
+ */
+function boundPeerPacing(value: unknown): UsagePacing | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const status = record.status as UsagePacingStatus;
+  if (!PEER_PACING_STATUSES.has(status) || typeof record.willLastToReset !== "boolean") return null;
+  const percent = (raw: unknown): number | null => {
+    const n = finiteNumber(raw);
+    return n === null ? null : Math.max(-MAX_PEER_PACING_PERCENT, Math.min(MAX_PEER_PACING_PERCENT, n));
+  };
+  const hours = (raw: unknown): number | null => {
+    const n = finiteNumber(raw);
+    return n === null ? null : Math.max(0, Math.min(MAX_PEER_PACING_HOURS, n));
+  };
+  const projectedWeeklyPercent = percent(record.projectedWeeklyPercent);
+  const weekElapsedPercent = percent(record.weekElapsedPercent);
+  const expectedPercent = percent(record.expectedPercent);
+  const deltaPercent = percent(record.deltaPercent);
+  const resetsInHours = hours(record.resetsInHours);
+  if (projectedWeeklyPercent === null || weekElapsedPercent === null || expectedPercent === null
+    || deltaPercent === null || resetsInHours === null) return null;
+  return {
+    status,
+    projectedWeeklyPercent,
+    weekElapsedPercent,
+    expectedPercent,
+    deltaPercent,
+    etaHours: record.etaHours === null ? null : hours(record.etaHours),
+    willLastToReset: record.willLastToReset,
+    resetsInHours,
+  };
+}
+
+/**
  * One peer live window, or null.
  *
- * The pooled limits view only reads a window's provider, label, fill and reset,
- * so those are what travel, plus up to a few per-model caps (Claude's Fable);
- * `pacing` is omitted rather than carried unbounded. `resetsInMs` is derived from `resetsAt` on the reader
- * side anyway, so a peer's value is only a fallback.
+ * The pooled limits view reads a window's provider, label, fill and reset, so
+ * those travel, plus up to a few per-model caps (Claude's Fable), its pacing
+ * (validated field by field) and when the peer read it. `resetsInMs` is
+ * derived from `resetsAt` on the reader side anyway, so a peer's value is only
+ * a fallback.
  */
 function boundPeerWindow(value: unknown): UsageWindow | null {
   if (!value || typeof value !== "object") return null;
@@ -200,6 +249,8 @@ function boundPeerWindow(value: unknown): UsageWindow | null {
   const label = boundedString(record.label, MAX_PEER_ID_LENGTH);
   const resetsInMs = finiteNumber(record.resetsInMs);
   const windowDurationMs = finiteNumber(record.windowDurationMs);
+  const readAt = boundedString(record.readAt, MAX_PEER_ID_LENGTH);
+  const pacing = boundPeerPacing(record.pacing);
   const modelBreakdown: Record<string, number> = {};
   if (record.modelBreakdown && typeof record.modelBreakdown === "object") {
     for (const [model, raw] of Object.entries(record.modelBreakdown as Record<string, unknown>).slice(0, MAX_PEER_MODEL_CAPS)) {
@@ -218,6 +269,8 @@ function boundPeerWindow(value: unknown): UsageWindow | null {
     ...(accountId ? { accountId } : {}),
     ...(windowDurationMs !== null && windowDurationMs > 0 ? { windowDurationMs } : {}),
     ...(Object.keys(modelBreakdown).length > 0 ? { modelBreakdown } : {}),
+    ...(pacing ? { pacing } : {}),
+    ...(readAt && Number.isFinite(Date.parse(readAt)) ? { readAt } : {}),
   };
 }
 
@@ -287,8 +340,32 @@ function boundPeerResetCredits(value: unknown): UsageAccount["resetCredits"] | n
   };
 }
 
-/** A peer's live windows and accounts, bounded and validated field by field. */
-function boundPeerQuota(record: { windows?: unknown; accounts?: unknown }): { windows: UsageWindow[]; accounts: UsageAccount[] } {
+const LIVE_QUOTA_PROVIDER_SET = new Set<string>(LIVE_QUOTA_PROVIDERS);
+
+/**
+ * The providers a peer started a read for and will answer on the next pull
+ * (`pending`). Only live-quota providers, each once; absent (an older peer)
+ * reads as none.
+ */
+function boundPeerPending(value: unknown): UsageProvider[] {
+  if (!Array.isArray(value)) return [];
+  const out = new Set<UsageProvider>();
+  for (const raw of value.slice(0, LIVE_QUOTA_PROVIDERS.length)) {
+    if (typeof raw === "string" && LIVE_QUOTA_PROVIDER_SET.has(raw)) out.add(raw as UsageProvider);
+  }
+  return [...out];
+}
+
+/**
+ * A peer's live windows and accounts (and the providers it is still reading),
+ * bounded and validated field by field. Also the brain's check on a quota the
+ * desktop window pushes in (`usage.applyPeerLiveQuota`).
+ */
+export function boundPeerQuota(record: { windows?: unknown; accounts?: unknown; pending?: unknown }): {
+  windows: UsageWindow[];
+  accounts: UsageAccount[];
+  pending?: UsageProvider[];
+} {
   const windows = (Array.isArray(record.windows) ? record.windows : [])
     .slice(0, MAX_LIVE_QUOTA_WINDOWS)
     .map(boundPeerWindow)
@@ -297,7 +374,8 @@ function boundPeerQuota(record: { windows?: unknown; accounts?: unknown }): { wi
     .slice(0, MAX_LIVE_QUOTA_ACCOUNTS)
     .map(boundPeerAccount)
     .filter((account): account is UsageAccount => account !== null);
-  return { windows, accounts };
+  const pending = boundPeerPending(record.pending);
+  return { windows, accounts, ...(pending.length ? { pending } : {}) };
 }
 
 /**

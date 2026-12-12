@@ -214,9 +214,10 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   ai: { only: ["setContinueAfterRestart", "setProviderMachineSettings", "harnessLaunchEnv", "testHarnessRoute", "acpProviderDiagnostics", "runAcpProviderDoctor", "verifyProviderSignIn", "museSettings", "museSettingsClose", "storeApiCredential", "removeApiCredential", "updateConfig", "storeApiKey", "deleteApiKey", "opencodeOAuthStart", "opencodeOAuthCancel", "setOpencodeProviderKey", "clearOpencodeProviderKey", "opencodeAccountActivate", "opencodeAccountRename", "opencodeAccountRemove", "opencodeCloudConnect", "refreshModelsDev", "piLoginStart", "piLoginSubmit", "piLoginCancel", "cursorAuthLogin", "cursorAuthLogout", "cursorAuthCancel", "antigravitySignInStart", "antigravitySignInComplete", "antigravitySignInCancel", ...USER_SETTING_WRITES.ai.actions] },
   budget: { only: USER_SETTING_WRITES.budget.actions },
   // `applyAccountRollups` writes another machine's history into a
-  // CRR-replicated table. The desktop app pushes it over the local socket
-  // after its own account fan-out; no agent has any reason to call it.
-  usage: { only: ["forceRefresh", "refreshHistory", "poll", "start", "stop", "applyAccountRollups", "setModelPriceOverride"] },
+  // CRR-replicated table, and `applyPeerLiveQuota` other machines' live quota
+  // into what smart balance picks from. The desktop app pushes both over the
+  // local socket after its own account fan-out; no agent has any reason to call them.
+  usage: { only: ["forceRefresh", "refreshHistory", "poll", "start", "stop", "applyAccountRollups", "applyPeerLiveQuota", "setModelPriceOverride"] },
   analytics: { only: [...USER_SETTING_WRITES.analytics.actions, "flush"] },
   storage: { only: ["cleanup", "runMaintenanceNow"] },
   // A fix edits the project's data, git links or other tools' config: the
@@ -1725,6 +1726,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   issues: ["list", "get", "resolve", "comment", "setState", "create"],
   usage: [
     "applyAccountRollups",
+    "applyPeerLiveQuota",
     "consumeResetCredit",
     "forceRefresh",
     "getAdeUsageStats",

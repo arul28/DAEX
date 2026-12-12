@@ -176,8 +176,9 @@ export function AccountPlaces({
   const openOn = useOpenOnComputer(provider);
   if (!title && !places.length && !choose) return null;
   const chips = places.length > CHIPS_SHOWN ? places.slice(0, CHIPS_SHOWN - 1) : places;
+  const hasDetails = (places.length > 0 && !choose && (!subtitle || places.length > 1)) || lines != null;
   return (
-    <div className="ade-onpc-account" data-row={title ? "true" : undefined} data-open={open || undefined} data-unused={unused ? "true" : undefined}>
+    <div className="ade-onpc-account" data-row={title ? "true" : undefined} data-open={(open && hasDetails) || undefined} data-unused={unused ? "true" : undefined}>
       <div className="ade-onpc-line">
         {title ? (
           <span className="ade-onpc-head">
@@ -207,14 +208,14 @@ export function AccountPlaces({
           })}
           {!choose && places.length > chips.length ? <span className="ade-onpc-note">+{places.length - chips.length}</span> : null}
         </span>
-        {(places.length && !choose) || lines != null ? (
+        {hasDetails ? (
           <button type="button" className="ade-onpc-more" aria-expanded={open} aria-controls={detailsId} aria-label={`${account}: details`} title="Details" onClick={() => setOpen((value) => !value)}>
             <CaretDown size={11} weight="bold" className="ade-onpc-caret" aria-hidden />
           </button>
         ) : null}
         {actions}
       </div>
-      {open ? (
+      {open && hasDetails ? (
         <div id={detailsId} className="ade-onpc-details">
           {places.map((entry) => (
             <div key={entry.computer.id} className="ade-onpc-detail">

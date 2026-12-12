@@ -154,15 +154,45 @@ final class MobileUsageQuotaStore: ObservableObject {
       let next = try await syncService.fetchUsageQuotaSnapshot(refresh: refresh)
       guard generation == loadGeneration,
             currentHostIdentity(syncService) == hostIdentity else { return }
-      snapshot = next
-      errorMessage = nil
-      if let data = try? JSONEncoder().encode(next) {
-        UserDefaults.standard.set(data, forKey: cacheKey(for: hostIdentity))
-      }
+      apply(next, hostIdentity: hostIdentity)
     } catch {
       guard generation == loadGeneration,
             currentHostIdentity(syncService) == hostIdentity else { return }
       errorMessage = error.localizedDescription
+      return
+    }
+    // A Refresh already polls every provider; a plain read is a usage surface
+    // appearing, which is what the host's demand lease is for.
+    if !refresh {
+      await noteDemand(using: syncService, hostIdentity: hostIdentity, generation: generation)
+    }
+  }
+
+  /// Tells the host a usage surface is on screen, so its adaptive poller reads
+  /// the providers it only reads while someone watches (Antigravity). Best
+  /// effort: a host that predates the command does not advertise it, and any
+  /// failure leaves the snapshot already shown in place.
+  private func noteDemand(using syncService: SyncService, hostIdentity: String, generation: Int) async {
+    let action = "usage.noteQuotaDemand"
+    guard syncService.supportsRemoteAction(action) else { return }
+    let demanded = try? await syncService.sendDecodableCommand(
+      action: action,
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: 8_000_000_000,
+      queueWhenOffline: false,
+      as: MobileUsageQuotaSnapshot.self
+    )
+    guard let next = demanded,
+          generation == loadGeneration,
+          currentHostIdentity(syncService) == hostIdentity else { return }
+    apply(next, hostIdentity: hostIdentity)
+  }
+
+  private func apply(_ next: MobileUsageQuotaSnapshot, hostIdentity: String) {
+    snapshot = next
+    errorMessage = nil
+    if let data = try? JSONEncoder().encode(next) {
+      UserDefaults.standard.set(data, forKey: cacheKey(for: hostIdentity))
     }
   }
 

@@ -182,7 +182,7 @@ import {
   type AccountUsageContribution,
 } from "./accountUsageRollup";
 import { createPeerLiveQuota, type AccountLiveQuotaFetcher } from "./peerLiveQuota";
-import type { AccountResetCreditSpender } from "./accountUsageLiveRefresh";
+import { boundPeerQuota, type AccountResetCreditSpender } from "./accountUsageLiveRefresh";
 import { buildTranscriptSource, isSameTranscriptSource, type UsageSourceFsApi } from "./accountUsageSource";
 import { addCostSplit, emptyCostSplit, finalizeCostSplit, parseCostSplit } from "../../../shared/usageCostSplit";
 import { buildCostBreakdown } from "./usageCostBreakdown";
@@ -232,7 +232,7 @@ import {
   pollOpenCodeQuota,
 } from "./extraProviderQuota";
 import { createMuseQuotaStore, type MuseQuotaStore } from "./museLiveQuota";
-import { createAntigravityQuotaReader } from "./antigravityLiveQuota";
+import { createAntigravityQuotaReader, type AntigravityQuotaReader } from "./antigravityLiveQuota";
 import { onProviderLoginChanged } from "../ai/providerLoginChanged";
 import { PROVIDER_DISPLAY_NAME } from "../../../shared/providers";
 import { localDayKey, localDayOffset, localDayStart } from "./localDay";
@@ -245,7 +245,7 @@ import {
 import type { TurnUsageSessionDirectoryReader } from "./turnUsageSessionDirectory";
 import { buildDeeplink } from "../../../shared/deeplinks";
 import type { ModelCatalogArgs, ModelRouterService, RouterPreviewArgs, RouterRoutesArgs } from "../router/modelRouterService";
-import { usageAccountId, usageAccountIdForInstance } from "./usageAccountId";
+import { localUsageAccountId, usageAccountId, usageAccountIdForInstance } from "./usageAccountId";
 import {
   EMPTY_GITHUB_STATS,
   makeEmptyGithubStats,
@@ -4156,6 +4156,12 @@ async function stampProviderAccounts(
 ): Promise<{
   accounts: UsageAccount[];
   defaultAccountIdByProvider: Map<UsageProvider, string>;
+  /**
+   * A single-login provider whose one account has an email-keyed id: windows
+   * still named `<provider>:local` (carried forward from before the email was
+   * known) move onto it, so the upgrade never splits one login into two rows.
+   */
+  singleLoginAccountIdByProvider: Map<UsageProvider, string>;
   /** Accounts left out because an earlier one holds the same login. */
   duplicateAccountIds: Set<string>;
 }> {
@@ -4164,6 +4170,7 @@ async function stampProviderAccounts(
   const accounts: UsageAccount[] = [];
   const duplicateAccountIds = new Set<string>();
   const defaultAccountIdByProvider = new Map<UsageProvider, string>();
+  const singleLoginAccountIdByProvider = new Map<UsageProvider, string>();
   for (const key of Object.keys(providerStatus) as UsageProvider[]) {
     const status = providerStatus[key];
     if (!status) continue;
@@ -4197,8 +4204,10 @@ async function stampProviderAccounts(
           ...(status.accountPlan ? { plan: status.accountPlan } : {}),
         };
       stampStatus(identity);
+      const singleId = usageAccountId({ provider: key, email: identity.email });
+      if (singleId !== localUsageAccountId(key)) singleLoginAccountIdByProvider.set(key, singleId);
       accounts.push({
-        id: usageAccountId({ provider: key, email: identity.email }),
+        id: singleId,
         provider: key,
         ...(identity.email ? { email: identity.email } : {}),
         ...(identity.plan ? { plan: identity.plan } : {}),
@@ -4281,6 +4290,7 @@ async function stampProviderAccounts(
   return {
     accounts: accounts.filter((account) => !duplicateAccountIds.has(account.id)),
     defaultAccountIdByProvider,
+    singleLoginAccountIdByProvider,
     duplicateAccountIds,
   };
 }
@@ -4515,6 +4525,8 @@ type UsageTrackingDependencies = UsageLedgerScannerOverrides & {
   pollOpenCodeUsage?: (context?: UsageProviderPollContext) => Promise<UsageProviderPollResult>;
   pollKimiUsage?: (context?: UsageProviderPollContext) => Promise<UsageProviderPollResult>;
   pollMuseUsage?: (context?: UsageProviderPollContext) => Promise<UsageProviderPollResult>;
+  /** Antigravity's on-demand reader; an injected one runs under test like any injected poller. */
+  antigravityQuota?: AntigravityQuotaReader;
   /**
    * The machine-local per-turn ledger. When present, every published snapshot
    * adds its changed quota readings to it, and `getTurnUsageSummary` reads it.
@@ -4958,8 +4970,9 @@ export function createUsageTrackingService({
   const runMuseUsagePoll = dependencies?.pollMuseUsage ?? (() => museQuota.poll());
   // Antigravity's reading is agy's own `/usage`, read only while a usage
   // surface is on screen or on a Refresh, cached 5 min (antigravityLiveQuota.ts).
-  const antigravityQuota = createAntigravityQuotaReader();
-  const runAntigravityUsagePoll = defaultExtraPoll(antigravityQuota.poll);
+  const antigravityQuota = dependencies?.antigravityQuota ?? createAntigravityQuotaReader();
+  const runAntigravityUsagePoll = dependencies?.antigravityQuota ? antigravityQuota.poll : defaultExtraPoll(antigravityQuota.poll);
+  const antigravityPollsDisabled = () => !dependencies?.antigravityQuota && extraPollsDisabled();
   const providerStrategies: UsageProviderStrategy[] = [
     { provider: "claude", poll: (context) => runClaudeUsagePoll(context) },
     { provider: "codex", poll: (context) => runCodexUsagePoll(context) },
@@ -6668,13 +6681,17 @@ export function createUsageTrackingService({
               force: reason === "user",
             })),
         ]);
-        const { accounts, defaultAccountIdByProvider, duplicateAccountIds } = await stampProviderAccounts(
+        const { accounts, defaultAccountIdByProvider, singleLoginAccountIdByProvider, duplicateAccountIds } = await stampProviderAccounts(
           providerStatus,
           readLocalMachineIdentity()?.label ?? localMachineLabel(),
           new Set(allWindows.map((window) => window.accountId).filter((id): id is string => Boolean(id))),
           readQuotaInstances,
         );
         allWindows = allWindows.map((window) => {
+          // A window carried from before this login's email was known names
+          // the unnamed `<provider>:local`; it is the same login's reading.
+          const singleId = singleLoginAccountIdByProvider.get(window.provider);
+          if (singleId && window.accountId === localUsageAccountId(window.provider)) return { ...window, accountId: singleId };
           if (window.accountId) return window;
           const accountId = defaultAccountIdByProvider.get(window.provider);
           return accountId ? { ...window, accountId } : window;
@@ -6836,7 +6853,7 @@ export function createUsageTrackingService({
     if (
       !hasCompletedPoll
       || nowMs - Date.parse(snapshot.lastPolledAt) > ACTIVE_POLL_INTERVAL_MS
-      || (!extraPollsDisabled() && antigravityQuota.wantsRead(nowMs))
+      || (!antigravityPollsDisabled() && antigravityQuota.wantsRead(nowMs))
     ) {
       void poll({ reason: "automatic" }).catch(() => {});
     }
@@ -6847,11 +6864,55 @@ export function createUsageTrackingService({
     return snapshot;
   }
 
+  /**
+   * Another machine's quota pull (`usage.getLiveQuota`) asks for this
+   * machine's live reading. Only the on-demand readers start: Antigravity runs
+   * agy, which is never on a timer, so without this a login read only here
+   * would stay as old as the last time someone looked at this machine.
+   * Claude and Codex already poll on their own cadence, so the general demand
+   * lease is not extended. Returns the providers whose read just started (the
+   * answer's `pending`); never waits for it.
+   */
+  function noteRemoteQuotaDemand(): UsageProvider[] {
+    if (antigravityPollsDisabled() || !antigravityQuota.requestRead()) return [];
+    void poll({ reason: "automatic" }).catch(() => {});
+    return ["antigravity"];
+  }
+
+  /**
+   * The desktop window's peer pull, pushed into the brain (the brain has no
+   * client for another machine; the window has no tracker). Checked field by
+   * field like a peer answer, since it crosses a process boundary.
+   */
+  function applyPeerLiveQuota(payload: unknown): { applied: number } {
+    const record = isRecord(payload) ? payload : null;
+    if (!record || !Array.isArray(record.quotas)) {
+      logger.warn("usage.account.apply_peer_live_quota_rejected");
+      return { applied: 0 };
+    }
+    const startedAtMs = typeof record.startedAtMs === "number" && Number.isFinite(record.startedAtMs)
+      ? Math.min(record.startedAtMs, Date.now())
+      : Date.now();
+    let applied = 0;
+    let changed = false;
+    for (const raw of record.quotas.slice(0, 32)) {
+      if (!isRecord(raw)) continue;
+      const machineKey = typeof raw.machineKey === "string" ? raw.machineKey.trim().slice(0, 128) : "";
+      if (!machineKey) continue;
+      const label = typeof raw.label === "string" ? raw.label.trim().slice(0, 128) : "";
+      const { windows, accounts } = boundPeerQuota(raw);
+      if (peerQuota.set({ machineKey, label: label || machineKey, windows, accounts }, startedAtMs)) changed = true;
+      applied += 1;
+    }
+    if (changed) publishSnapshot(lastSnapshot);
+    return { applied };
+  }
+
   function noteProviderTurnActivity(provider: string): void {
     if (provider !== "antigravity") return;
     const nowMs = Date.now();
     antigravityQuota.noteActivity(nowMs);
-    if (!extraPollsDisabled() && antigravityQuota.wantsRead(nowMs)) {
+    if (!antigravityPollsDisabled() && antigravityQuota.wantsRead(nowMs)) {
       void poll({ reason: "automatic" }).catch(() => {});
     }
   }
@@ -6881,6 +6942,7 @@ export function createUsageTrackingService({
     setAccountLiveQuotaFetcher: peerQuota.setFetcher,
     setAccountResetCreditSpender,
     getOwnLiveQuota,
+    applyPeerLiveQuota,
   };
 
   async function forceRefresh(
@@ -7377,13 +7439,25 @@ export function createUsageTrackingService({
    * Never the pooled view: echoing a peer's reading back would let it pass as
    * this machine's and keep a stale number alive between machines.
    */
-  function getOwnLiveQuota(): { windows: UsageWindow[]; accounts: UsageAccount[] } {
+  /**
+   * `triggerDemand`: a peer is asking (`usage.getLiveQuota`), so an on-demand
+   * reader past its cache starts a read, and `pending` names it so the peer
+   * pulls again shortly. The answer is always the reading on hand: the call
+   * never waits for agy.
+   */
+  function getOwnLiveQuota(options: { triggerDemand?: boolean } = {}): {
+    windows: UsageWindow[];
+    accounts: UsageAccount[];
+    pending?: UsageProvider[];
+  } {
+    const pending = options.triggerDemand ? noteRemoteQuotaDemand() : [];
     return {
       windows: lastSnapshot.windows.slice(0, MAX_LIVE_QUOTA_WINDOWS),
       // A Claude pass gives peers no email, as before: its own numbers reach
       // the person's computers through its status, named as the pass's.
       accounts: (lastSnapshot.accounts ?? []).slice(0, MAX_LIVE_QUOTA_ACCOUNTS)
         .map((account) => (account.email && claudePassKeyOfAccountId(account.instanceId) ? withoutEmail(account) : account)),
+      ...(pending.length ? { pending } : {}),
     };
   }
 
@@ -7693,6 +7767,7 @@ export function createUsageTrackingService({
       stopAccountPrices();
       ledgerAbortController.abort();
       autoStartScheduler.dispose();
+      peerQuota.dispose();
       stop();
     },
   };
