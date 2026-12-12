@@ -312,6 +312,16 @@ export const APPLE_AGENT_ACTIONS = [
   "openDevice",
   "closeDevice",
   "getDeviceSession",
+
+  /* Physical iPhone (`devicectl`), Expo Go App Store SDK compat, ephemeral Metro tunnel, and AppDrop share. */
+  "listPhysicalDevices",
+  "runOnPhysicalDevice",
+  "expoCheckPhysicalCompat",
+  "expoTunnelStart",
+  "expoTunnelStop",
+  "shareApp",
+  "shareCrashes",
+  "shareCrashesDownload",
 ] as const;
 
 export type AppleAgentAction = (typeof APPLE_AGENT_ACTIONS)[number];

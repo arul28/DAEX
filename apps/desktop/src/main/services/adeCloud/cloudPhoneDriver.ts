@@ -164,6 +164,11 @@ export type CloudPhoneApp = {
   packedDigest: () => Promise<string | null>;
 };
 
+/** An unsigned ARM64 `.ipa` built on the runner with no Apple Developer account and no phone (`unsignedIpaOnRunner`). */
+export type CloudPhoneUnsignedIpaBuilt =
+  | { ok: true; job: string; version: string; downloadUrl: string; bundleId: string | null; seconds: number }
+  | { ok: false; answer: CloudPhoneToolAnswer; job: string | null };
+
 /** A signed release of a packed project (`releaseOnRunner`): the build number it carries, or no number for the server to pick one. */
 export type CloudPhoneReleaseInput = CloudPhoneRunInput & { buildNumber?: string; team?: string; bundleId?: string };
 
@@ -251,6 +256,11 @@ export type CloudPhoneDriver = {
    * to App Store Connect (the server holds the key; it never reaches this machine).
    */
   releaseOnRunner?(account: string | null, input: CloudPhoneReleaseInput): Promise<CloudPhoneReleased>;
+  /**
+   * An unsigned ARM64 device `.ipa` built on the provider's remote macOS
+   * runners with zero Apple Developer account and zero Cloud iPhone minutes.
+   */
+  unsignedIpaOnRunner?(account: string | null, input: CloudPhoneRunInput): Promise<CloudPhoneUnsignedIpaBuilt>;
 };
 
 /**

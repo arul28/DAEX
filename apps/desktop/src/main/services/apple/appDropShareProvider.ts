@@ -1,0 +1,1780 @@
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+import { markExpected } from "../../../shared/expectedError";
+import { isPathInside } from "../shared/pathCompare";
+
+/**
+ * Native AppDrop (`github.com/expo/appdrop`, `appdrop@0.12.0` protocol) share
+ * provider + pluggable `ShareProvider` interface + entitlement/IAP scanner.
+ *
+ * Design guarantees:
+ * - Zero `npx` overhead: speaks AppDrop's HTTP API directly with `fetch`.
+ * - 100% cross-platform (Windows, Linux, macOS): pure Node ZIP central-directory
+ *   parsing, `__MACOSX/` & `._*` stripping, XML/binary `Info.plist` parsing,
+ *   and CgBI PNG uncrushing.
+ * - Single PUT <= 90 MB; sequential 50 MB chunks up to 500 MB hard limit.
+ * - `manageKey` is persisted in DAEX's encrypted account vault per project/lane
+ *   so every re-share updates the SAME share link via `POST /api/drops/<id>/versions`.
+ * - Always returns transparent user-facing notice, first-time iPhone setup
+ *   steps, and free-Apple-ID entitlement/IAP warnings.
+ */
+
+export const APPDROP_DEFAULT_ORIGIN = "https://appdrop.app";
+export const APPDROP_SINGLE_PUT_MAX_BYTES = 90 * 1024 * 1024;
+export const APPDROP_CHUNK_BYTES = 50 * 1024 * 1024;
+export const APPDROP_HARD_MAX_BYTES = 500 * 1024 * 1024;
+export const APPDROP_MAX_ICON_BYTES = 512 * 1024;
+export const APPDROP_VAULT_KIND = "integration" as const;
+
+export const APPDROP_TRANSPARENT_NOTICE =
+  "Using Expo's AppDrop to create your share link. First time on an iPhone requires turning on Developer Mode, installing AppDrop's local VPN profile, and signing in with a free Apple ID (refreshes every 7 days).";
+
+export const APPDROP_IPHONE_SETUP_STEPS: readonly string[] = [
+  "Open the AppDrop link on your iPhone in Safari.",
+  "If prompted on first install, turn on Developer Mode in Settings › Privacy & Security › Developer Mode (requires a quick reboot).",
+  "Follow AppDrop's guided pairing to install its local VPN profile (used only on-device for wireless signing).",
+  "Sign in with any free Apple ID when AppDrop signs the app for your iPhone (free Apple ID builds refresh every 7 days).",
+];
+
+export type EntitlementWarningKind = "push" | "iap" | "appGroups" | "widgets" | "icloud";
+
+export type EntitlementWarning = {
+  kind: EntitlementWarningKind;
+  title: string;
+  detail: string;
+  evidence: string[];
+};
+
+export type ShareIpaInput = {
+  /** Path to the `.ipa` file on disk. */
+  ipaPath: string;
+  /** Optional project root for scanning `.entitlements` & `package.json` warnings. */
+  projectRoot?: string | null;
+  /** Optional canonical containment root re-verified right before reading `ipaPath`. */
+  allowedRoot?: string | null;
+  /** Logical vault scope key (e.g. `<projectHash>:<laneOrBranch>`) for link reuse. */
+  vaultScopeKey?: string | null;
+  /** Optional build label (typically git branch name, truncated to 60 chars). */
+  label?: string | null;
+  /** Force creating a brand-new share link instead of updating the saved one. */
+  forceNewLink?: boolean;
+  /** Allow reusing a previously published build number when updating. */
+  force?: boolean;
+  /** Explicit drop id or share URL to update (overrides vault lookup). */
+  updateLink?: string | null;
+  /** Explicit manage key (only when caller supplies one outside the vault). */
+  manageKey?: string | null;
+};
+
+export type ShareIpaResult = {
+  provider: string;
+  dropId: string;
+  shareUrl: string;
+  updatedExisting: boolean;
+  revision: number;
+  appName: string;
+  bundleId: string;
+  version: string;
+  shortVersion: string | null;
+  sizeBytes: number;
+  hasIcon: boolean;
+  strippedMacMetadataCount: number;
+  transparentNotice: string;
+  iphoneSetupSteps: string[];
+  entitlementWarnings: EntitlementWarning[];
+  vaultSaveWarning?: string | null;
+  /** Populated ONLY when vault storage is unavailable or refused the write so the caller can recover the link. */
+  recoveryManageUrl?: string | null;
+};
+
+export type FetchCrashLogsInput = {
+  /** Share URL (`https://appdrop.app/d/<id>`), manage URL, or bare 10-char drop id. */
+  linkOrId?: string | null;
+  /** Vault scope key to resolve saved `{ dropId, manageKey }` when `linkOrId` is omitted. */
+  vaultScopeKey?: string | null;
+  manageKey?: string | null;
+  /** Optional directory to save raw `.ips` files into. */
+  outDir?: string | null;
+  /** Optional canonical containment root re-verified right before writing each crash report. */
+  allowedRoot?: string | null;
+};
+
+export type ShareCrashReport = {
+  id: string;
+  name: string;
+  date: string | null;
+  tester: string | null;
+  appVersion: string | null;
+  buildVersion: string | null;
+  deviceModel: string | null;
+  osVersion: string | null;
+  savedPath?: string | null;
+};
+
+export type ShareCrashLogsResult = {
+  provider: string;
+  dropId: string;
+  shareUrl: string;
+  crashes: ShareCrashReport[];
+  syncHint: string;
+};
+
+/** Pluggable share provider contract (AppDrop is the default `$0` provider). */
+export interface ShareProvider {
+  readonly id: string;
+  readonly name: string;
+  share(input: ShareIpaInput): Promise<ShareIpaResult>;
+  fetchCrashLogs?(input: FetchCrashLogsInput): Promise<ShareCrashLogsResult>;
+}
+
+/** Narrow encrypted vault storage adapter (wired to DAEX's `accountVaultStore`). */
+export type AppDropVaultStore = {
+  get(key: string): Promise<string | null> | string | null;
+  set(key: string, value: string): Promise<unknown> | unknown;
+};
+
+export type SavedAppDropVaultRecord = {
+  dropId: string;
+  manageKey: string;
+  shareUrl: string;
+  bundleId: string;
+  appName: string;
+  revision: number;
+  updatedAt: string;
+};
+
+export type AppDropProviderOptions = {
+  origin?: string;
+  fetchImpl?: typeof fetch;
+  vault?: AppDropVaultStore | null;
+  now?: () => number;
+  /** Override chunking thresholds for fast contract tests. */
+  singlePutMaxBytes?: number;
+  chunkBytes?: number;
+  hardMaxBytes?: number;
+  maxIconBytes?: number;
+};
+
+export class AppDropShareError extends Error {
+  constructor(
+    message: string,
+    readonly code:
+      | "file_not_found"
+      | "ipa_too_large"
+      | "invalid_ipa"
+      | "missing_manage_key"
+      | "upload_failed"
+      | "api_error",
+  ) {
+    super(`${code}: ${message}`);
+    this.name = "AppDropShareError";
+    markExpected(this, code === "upload_failed" || code === "api_error" ? "network" : "user");
+  }
+}
+
+// ---- Pure Node ZIP reader & macOS metadata stripper ----
+
+type ZipEntry = {
+  centralOffset: number;
+  name: string;
+  method: number;
+  compressedSize: number;
+  size: number;
+  localOffset: number;
+};
+
+function findZipSignature(buffer: Buffer, signature: number, stop: number): number {
+  for (let at = buffer.length - 22; at >= stop; at -= 1) {
+    if (buffer.readUInt32LE(at) === signature) return at;
+  }
+  return -1;
+}
+
+function readZip64Extra(buffer: Buffer, start: number, length: number, entry: ZipEntry): void {
+  for (let at = start; at + 4 <= start + length; ) {
+    const id = buffer.readUInt16LE(at);
+    const size = buffer.readUInt16LE(at + 2);
+    if (id === 0x0001) {
+      let field = at + 4;
+      for (const key of ["size", "compressedSize", "localOffset"] as const) {
+        if (entry[key] === 0xffffffff && field + 8 <= start + length) {
+          entry[key] = Number(buffer.readBigUInt64LE(field));
+          field += 8;
+        }
+      }
+    }
+    at += 4 + size;
+  }
+}
+
+const MAX_ZIP_ENTRIES = 65_535;
+const MAX_PLIST_UNCOMPRESSED_BYTES = 2 * 1024 * 1024;
+const MAX_ICON_UNCOMPRESSED_BYTES = 16 * 1024 * 1024;
+const MAX_PNG_DIMENSION = 4096;
+const MAX_PNG_PIXELS = 4_000_000;
+const MAX_BPLIST_OBJECTS = 10_000;
+const MAX_BPLIST_COLLECTION = 4_096;
+const MAX_CRASH_REPORT_BYTES = 10 * 1024 * 1024;
+const MAX_TOTAL_CRASH_BYTES = 50 * 1024 * 1024;
+const APPDROP_API_TIMEOUT_MS = 30_000;
+const APPDROP_UPLOAD_TIMEOUT_MS = 5 * 60_000;
+const APPDROP_CRASH_DOWNLOAD_TIMEOUT_MS = 60_000;
+
+/** Serializes concurrent shares per vault scope across all provider instances. */
+const shareLocksByScope = new Map<string, Promise<unknown>>();
+
+async function withScopeLock<T>(scopeKey: string | null | undefined, work: () => Promise<T>): Promise<T> {
+  if (!scopeKey) return work();
+  const previous = shareLocksByScope.get(scopeKey) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.catch(() => undefined).then(() => gate);
+  shareLocksByScope.set(scopeKey, tail);
+  await previous.catch(() => undefined);
+  try {
+    return await work();
+  } finally {
+    release();
+    if (shareLocksByScope.get(scopeKey) === tail) {
+      shareLocksByScope.delete(scopeKey);
+    }
+  }
+}
+
+export function listZipEntries(buffer: Buffer): ZipEntry[] {
+  if (buffer.length < 22) {
+    throw new AppDropShareError("This file is too small to be a valid .ipa archive.", "invalid_ipa");
+  }
+  const eocd = findZipSignature(buffer, 0x06054b50, Math.max(0, buffer.length - 0xffff - 22));
+  if (eocd < 0) {
+    throw new AppDropShareError("This file isn't a valid zip/.ipa archive.", "invalid_ipa");
+  }
+  let count = buffer.readUInt16LE(eocd + 10);
+  let offset = buffer.readUInt32LE(eocd + 16);
+  if (offset === 0xffffffff || count === 0xffff) {
+    const locator = eocd - 20;
+    if (locator < 0 || buffer.readUInt32LE(locator) !== 0x07064b50) {
+      throw new AppDropShareError("Unsupported Zip64 layout in .ipa archive.", "invalid_ipa");
+    }
+    const zip64 = Number(buffer.readBigUInt64LE(locator + 8));
+    if (zip64 < 0 || zip64 + 56 > buffer.length) {
+      throw new AppDropShareError("Corrupt Zip64 header in .ipa archive.", "invalid_ipa");
+    }
+    count = Number(buffer.readBigUInt64LE(zip64 + 32));
+    offset = Number(buffer.readBigUInt64LE(zip64 + 48));
+  }
+  if (!Number.isSafeInteger(count) || count < 0 || count > MAX_ZIP_ENTRIES) {
+    throw new AppDropShareError("Archive contains too many zip entries.", "invalid_ipa");
+  }
+  const entries: ZipEntry[] = [];
+  for (let i = 0; i < count; i += 1) {
+    if (offset < 0 || offset + 46 > buffer.length || buffer.readUInt32LE(offset) !== 0x02014b50) {
+      throw new AppDropShareError("Corrupt zip central directory in .ipa archive.", "invalid_ipa");
+    }
+    const nameLength = buffer.readUInt16LE(offset + 28);
+    const extraLength = buffer.readUInt16LE(offset + 30);
+    const commentLength = buffer.readUInt16LE(offset + 32);
+    const nextOffset = offset + 46 + nameLength + extraLength + commentLength;
+    if (nextOffset > buffer.length) {
+      throw new AppDropShareError("Truncated zip central directory entry in .ipa archive.", "invalid_ipa");
+    }
+    const entry: ZipEntry = {
+      centralOffset: offset,
+      name: buffer.toString("utf8", offset + 46, offset + 46 + nameLength),
+      method: buffer.readUInt16LE(offset + 10),
+      compressedSize: buffer.readUInt32LE(offset + 20),
+      size: buffer.readUInt32LE(offset + 24),
+      localOffset: buffer.readUInt32LE(offset + 42),
+    };
+    readZip64Extra(buffer, offset + 46 + nameLength, extraLength, entry);
+    if (
+      !Number.isSafeInteger(entry.compressedSize)
+      || entry.compressedSize < 0
+      || !Number.isSafeInteger(entry.localOffset)
+      || entry.localOffset < 0
+      || entry.localOffset + 30 > buffer.length
+    ) {
+      throw new AppDropShareError(`Invalid zip entry bounds for ${entry.name}.`, "invalid_ipa");
+    }
+    entries.push(entry);
+    offset = nextOffset;
+  }
+  return entries;
+}
+
+export function readZipEntryBytes(buffer: Buffer, entry: ZipEntry, maxOutputBytes = MAX_PLIST_UNCOMPRESSED_BYTES): Buffer {
+  const local = entry.localOffset;
+  if (local < 0 || local + 30 > buffer.length || buffer.readUInt32LE(local) !== 0x04034b50) {
+    throw new AppDropShareError(`Corrupt zip entry ${entry.name}.`, "invalid_ipa");
+  }
+  const start = local + 30 + buffer.readUInt16LE(local + 26) + buffer.readUInt16LE(local + 28);
+  const end = start + entry.compressedSize;
+  if (start < 0 || end > buffer.length) {
+    throw new AppDropShareError(`Zip entry ${entry.name} extends past archive bounds.`, "invalid_ipa");
+  }
+  const data = buffer.subarray(start, end);
+  if (entry.method === 0) {
+    if (data.length > maxOutputBytes) {
+      throw new AppDropShareError(`Zip entry ${entry.name} exceeds allowed uncompressed size.`, "invalid_ipa");
+    }
+    return data;
+  }
+  if (entry.method === 8) {
+    try {
+      return zlib.inflateRawSync(data, { maxOutputLength: maxOutputBytes });
+    } catch {
+      throw new AppDropShareError(`Failed to inflate ${entry.name} within size limit.`, "invalid_ipa");
+    }
+  }
+  throw new AppDropShareError(`Unsupported zip compression method ${entry.method} in ${entry.name}.`, "invalid_ipa");
+}
+
+/** Finder's `._*` and `__MACOSX/` entries: iOS refuses an `.ipa` that contains them. */
+export function isMacMetadataEntry(name: string): boolean {
+  return name.startsWith("__MACOSX/") || name === "__MACOSX" || /(^|\/)__MACOSX(\/|$)/.test(name) || /(^|\/)\._[^/]*$/.test(name);
+}
+
+/**
+ * Strips `__MACOSX/` and `._*` entries from an `.ipa` zip buffer without
+ * recompressing kept entries (fast pass-through when already clean).
+ * Rejects overlapping data ranges and enforces `maxOutputBytes` BEFORE
+ * allocating the reconstructed archive.
+ */
+export function stripMacMetadataFromZip(
+  buffer: Buffer,
+  maxOutputBytes = APPDROP_HARD_MAX_BYTES,
+): { buffer: Buffer; removed: string[] } {
+  const entries = listZipEntries(buffer);
+  const removed = entries.filter((e) => isMacMetadataEntry(e.name)).map((e) => e.name);
+  if (removed.length === 0) return { buffer, removed };
+  const kept = entries.filter((e) => !isMacMetadataEntry(e.name));
+
+  // Validate local header bounds and reject overlapping entry data ranges
+  // (prevents a small zip with aliased entries from expanding past maxOutputBytes).
+  const ranges: Array<{ start: number; end: number; name: string }> = [];
+  let projectedPayloadBytes = 0;
+  let projectedCentralBytes = 0;
+
+  for (const e of kept) {
+    const local = e.localOffset;
+    if (local < 0 || local + 30 > buffer.length || buffer.readUInt32LE(local) !== 0x04034b50) {
+      throw new AppDropShareError(`Corrupt zip entry ${e.name}.`, "invalid_ipa");
+    }
+    const localNameLen = buffer.readUInt16LE(local + 26);
+    const localExtraLen = buffer.readUInt16LE(local + 28);
+    const dataStart = local + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + e.compressedSize;
+    if (dataStart < 0 || dataEnd > buffer.length) {
+      throw new AppDropShareError(`Zip entry ${e.name} extends past archive bounds.`, "invalid_ipa");
+    }
+    if (e.compressedSize > 0) {
+      ranges.push({ start: dataStart, end: dataEnd, name: e.name });
+    }
+    const nameBytesLen = Buffer.byteLength(e.name, "utf8");
+    const centralExtraLen = buffer.readUInt16LE(e.centralOffset + 30);
+    projectedPayloadBytes += 30 + nameBytesLen + e.compressedSize;
+    projectedCentralBytes += 46 + nameBytesLen + centralExtraLen;
+    if (projectedPayloadBytes + projectedCentralBytes + 22 > maxOutputBytes) {
+      throw new AppDropShareError("The sanitized .ipa exceeds AppDrop's size limit.", "ipa_too_large");
+    }
+  }
+
+  ranges.sort((a, b) => a.start - b.start);
+  for (let i = 1; i < ranges.length; i += 1) {
+    if (ranges[i - 1]!.end > ranges[i]!.start) {
+      throw new AppDropShareError(
+        `Archive contains overlapping zip entries (${ranges[i - 1]!.name} and ${ranges[i]!.name}).`,
+        "invalid_ipa",
+      );
+    }
+  }
+
+  const parts: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+
+  for (const e of kept) {
+    const local = e.localOffset;
+    const dataStart = local + 30 + buffer.readUInt16LE(local + 26) + buffer.readUInt16LE(local + 28);
+    const nameBytes = Buffer.from(e.name, "utf8");
+    const central = buffer.subarray(e.centralOffset, e.centralOffset + 46);
+    const flags = central.readUInt16LE(8) & ~0x0008;
+
+    const header = Buffer.alloc(30 + nameBytes.length);
+    header.writeUInt32LE(0x04034b50, 0);
+    header.writeUInt16LE(20, 4);
+    header.writeUInt16LE(flags, 6);
+    header.writeUInt16LE(e.method, 8);
+    header.writeUInt16LE(central.readUInt16LE(12), 10);
+    header.writeUInt16LE(central.readUInt16LE(14), 12);
+    header.writeUInt32LE(central.readUInt32LE(16), 14);
+    header.writeUInt32LE(e.compressedSize, 18);
+    header.writeUInt32LE(e.size, 22);
+    header.writeUInt16LE(nameBytes.length, 26);
+    header.writeUInt16LE(0, 28);
+    nameBytes.copy(header, 30);
+
+    const centralNameLen = central.readUInt16LE(28);
+    const centralExtraLen = central.readUInt16LE(30);
+    const extra = buffer.subarray(e.centralOffset + 46 + centralNameLen, e.centralOffset + 46 + centralNameLen + centralExtraLen);
+
+    const dir = Buffer.alloc(46 + nameBytes.length + extra.length);
+    central.copy(dir, 0);
+    dir.writeUInt16LE(flags, 8);
+    dir.writeUInt16LE(nameBytes.length, 28);
+    dir.writeUInt16LE(extra.length, 30);
+    dir.writeUInt16LE(0, 32);
+    dir.writeUInt32LE(offset, 42);
+    nameBytes.copy(dir, 46);
+    extra.copy(dir, 46 + nameBytes.length);
+
+    parts.push(header, buffer.subarray(dataStart, dataStart + e.compressedSize));
+    centrals.push(dir);
+    offset += header.length + e.compressedSize;
+  }
+
+  const directory = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(kept.length, 8);
+  end.writeUInt16LE(kept.length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return { buffer: Buffer.concat([...parts, directory, end]), removed };
+}
+
+// ---- Pure Node binary & XML plist parser ----
+
+function parsePlistBytes(bytes: Buffer): Record<string, unknown> {
+  const parsed = bytes.subarray(0, 8).toString("latin1") === "bplist00"
+    ? parseBinaryPlist(bytes)
+    : parseXmlPlist(bytes.toString("utf8"));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new AppDropShareError("Could not read Info.plist dictionary from .ipa.", "invalid_ipa");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function parseBinaryPlist(buffer: Buffer): unknown {
+  if (buffer.length < 40) throw new AppDropShareError("Truncated binary Info.plist.", "invalid_ipa");
+  const trailer = buffer.length - 32;
+  const offsetSize = buffer[trailer + 6]!;
+  const refSize = buffer[trailer + 7]!;
+  const objectCount = Number(buffer.readBigUInt64BE(trailer + 8));
+  const top = Number(buffer.readBigUInt64BE(trailer + 16));
+  const table = Number(buffer.readBigUInt64BE(trailer + 24));
+  const validWidth = (size: number): boolean => size === 1 || size === 2 || size === 4 || size === 8;
+  if (
+    !validWidth(offsetSize)
+    || !validWidth(refSize)
+    || !Number.isSafeInteger(objectCount)
+    || objectCount < 1
+    || objectCount > MAX_BPLIST_OBJECTS
+    || !Number.isSafeInteger(top)
+    || top < 0
+    || top >= objectCount
+    || !Number.isSafeInteger(table)
+    || table < 8
+    || table + objectCount * offsetSize > trailer
+  ) {
+    throw new AppDropShareError("Invalid binary Info.plist trailer.", "invalid_ipa");
+  }
+
+  const readUInt = (at: number, size: number): number => {
+    if (at < 0 || size <= 0 || size > 8 || at + size > buffer.length) {
+      throw new AppDropShareError("Out-of-bounds integer read in binary Info.plist.", "invalid_ipa");
+    }
+    let value = 0;
+    for (let i = 0; i < size; i += 1) value = value * 256 + buffer[at + i]!;
+    if (!Number.isSafeInteger(value)) {
+      throw new AppDropShareError("Integer overflow in binary Info.plist.", "invalid_ipa");
+    }
+    return value;
+  };
+  const objectAt = (ref: number): number => {
+    if (!Number.isInteger(ref) || ref < 0 || ref >= objectCount) {
+      throw new AppDropShareError("Out-of-bounds object reference in binary Info.plist.", "invalid_ipa");
+    }
+    const at = readUInt(table + ref * offsetSize, offsetSize);
+    if (at < 8 || at >= table) {
+      throw new AppDropShareError("Out-of-bounds object offset in binary Info.plist.", "invalid_ipa");
+    }
+    return at;
+  };
+
+  const memo = new Map<number, unknown>();
+  const visiting = new Set<number>();
+  let visitedNodes = 0;
+
+  const parse = (ref: number, depth = 0): unknown => {
+    if (depth > 64) throw new AppDropShareError("Info.plist is nested too deeply.", "invalid_ipa");
+    if (memo.has(ref)) return memo.get(ref);
+    if (visiting.has(ref)) {
+      throw new AppDropShareError("Cyclic object reference in binary Info.plist.", "invalid_ipa");
+    }
+    visitedNodes += 1;
+    if (visitedNodes > MAX_BPLIST_OBJECTS) {
+      throw new AppDropShareError("Binary Info.plist exceeds node budget.", "invalid_ipa");
+    }
+    visiting.add(ref);
+    try {
+      const at = objectAt(ref);
+      const marker = buffer[at]!;
+      const kind = marker >> 4;
+      let info = marker & 0x0f;
+      let body = at + 1;
+      if (kind !== 0 && kind !== 1 && kind !== 2 && kind !== 3 && info === 0x0f) {
+        if (body >= table) throw new AppDropShareError("Truncated length header in binary Info.plist.", "invalid_ipa");
+        const sizeMarker = buffer[body]!;
+        if ((sizeMarker >> 4) !== 0x1) {
+          throw new AppDropShareError("Invalid length marker in binary Info.plist.", "invalid_ipa");
+        }
+        const exponent = sizeMarker & 0x0f;
+        if (exponent > 3) throw new AppDropShareError("Unsupported length width in binary Info.plist.", "invalid_ipa");
+        const bytes = 1 << exponent;
+        if (body + 1 + bytes > table) throw new AppDropShareError("Truncated length value in binary Info.plist.", "invalid_ipa");
+        info = readUInt(body + 1, bytes);
+        body += 1 + bytes;
+      }
+      let decoded: unknown;
+      switch (kind) {
+        case 0x0:
+          decoded = info === 0x09 ? true : info === 0x08 ? false : null;
+          break;
+        case 0x1: {
+          if (info > 3) throw new AppDropShareError("Unsupported integer width in binary Info.plist.", "invalid_ipa");
+          const bytes = 1 << info;
+          if (body + bytes > table) throw new AppDropShareError("Truncated integer in binary Info.plist.", "invalid_ipa");
+          decoded = bytes === 8 ? Number(buffer.readBigInt64BE(body)) : readUInt(body, bytes);
+          break;
+        }
+        case 0x2: {
+          if (info !== 2 && info !== 3) throw new AppDropShareError("Unsupported real width in binary Info.plist.", "invalid_ipa");
+          const bytes = 1 << info;
+          if (body + bytes > table) throw new AppDropShareError("Truncated real in binary Info.plist.", "invalid_ipa");
+          decoded = info === 2 ? buffer.readFloatBE(body) : buffer.readDoubleBE(body);
+          break;
+        }
+        case 0x3:
+          if (body + 8 > table) throw new AppDropShareError("Truncated date in binary Info.plist.", "invalid_ipa");
+          decoded = new Date(Date.UTC(2001, 0, 1) + buffer.readDoubleBE(body) * 1000);
+          break;
+        case 0x4:
+          if (info > MAX_PLIST_UNCOMPRESSED_BYTES || body + info > table) {
+            throw new AppDropShareError("Truncated data blob in binary Info.plist.", "invalid_ipa");
+          }
+          decoded = buffer.subarray(body, body + info);
+          break;
+        case 0x5:
+          if (info > MAX_PLIST_UNCOMPRESSED_BYTES || body + info > table) {
+            throw new AppDropShareError("Truncated ASCII string in binary Info.plist.", "invalid_ipa");
+          }
+          decoded = buffer.toString("latin1", body, body + info);
+          break;
+        case 0x6:
+          if (info > MAX_PLIST_UNCOMPRESSED_BYTES / 2 || body + info * 2 > table) {
+            throw new AppDropShareError("Truncated UTF-16 string in binary Info.plist.", "invalid_ipa");
+          }
+          decoded = Buffer.from(buffer.subarray(body, body + info * 2)).swap16().toString("utf16le");
+          break;
+        case 0xa: {
+          if (info > MAX_BPLIST_COLLECTION || body + info * refSize > table) {
+            throw new AppDropShareError("Invalid array size in binary Info.plist.", "invalid_ipa");
+          }
+          const arr: unknown[] = [];
+          for (let i = 0; i < info; i += 1) {
+            arr.push(parse(readUInt(body + i * refSize, refSize), depth + 1));
+          }
+          decoded = arr;
+          break;
+        }
+        case 0xd: {
+          if (info > MAX_BPLIST_COLLECTION || body + info * 2 * refSize > table) {
+            throw new AppDropShareError("Invalid dictionary size in binary Info.plist.", "invalid_ipa");
+          }
+          const result: Record<string, unknown> = {};
+          for (let i = 0; i < info; i += 1) {
+            const key = String(parse(readUInt(body + i * refSize, refSize), depth + 1));
+            result[key] = parse(readUInt(body + (info + i) * refSize, refSize), depth + 1);
+          }
+          decoded = result;
+          break;
+        }
+        default:
+          decoded = null;
+      }
+      memo.set(ref, decoded);
+      return decoded;
+    } finally {
+      visiting.delete(ref);
+    }
+  };
+  return parse(top);
+}
+
+function parseXmlPlist(text: string): unknown {
+  const tokens = [
+    ...text
+      .replace(/<\?[\s\S]*?\?>|<!DOCTYPE[\s\S]*?>|<!--[\s\S]*?-->/g, "")
+      .matchAll(/<(\/?)([A-Za-z]+)[^>]*?(\/?)>|([^<]+)/g),
+  ];
+  let at = 0;
+  const unescape = (value: string): string =>
+    value
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&apos;/g, "'")
+      .replace(/&amp;/g, "&");
+  const skipSpace = (): void => {
+    while (at < tokens.length && tokens[at]?.[4] !== undefined && !tokens[at]![4]!.trim()) at += 1;
+  };
+  const textUntil = (tag: string): string => {
+    let value = "";
+    while (at < tokens.length && !(tokens[at]?.[1] === "/" && tokens[at]?.[2] === tag)) {
+      value += tokens[at]?.[4] ?? "";
+      at += 1;
+    }
+    at += 1;
+    return unescape(value);
+  };
+  const parseValue = (): unknown => {
+    skipSpace();
+    const token = tokens[at++];
+    const tag = token?.[2];
+    const selfClosing = token?.[3];
+    switch (tag) {
+      case "plist": {
+        const inner = parseValue();
+        skipSpace();
+        at += 1;
+        return inner;
+      }
+      case "dict": {
+        const result: Record<string, unknown> = {};
+        if (selfClosing) return result;
+        for (skipSpace(); tokens[at] && !(tokens[at]?.[1] === "/" && tokens[at]?.[2] === "dict"); skipSpace()) {
+          at += 1;
+          const key = textUntil("key");
+          result[key] = parseValue();
+        }
+        at += 1;
+        return result;
+      }
+      case "array": {
+        const result: unknown[] = [];
+        if (selfClosing) return result;
+        for (skipSpace(); tokens[at] && !(tokens[at]?.[1] === "/" && tokens[at]?.[2] === "array"); skipSpace()) {
+          result.push(parseValue());
+        }
+        at += 1;
+        return result;
+      }
+      case "string":
+        return selfClosing ? "" : textUntil("string");
+      case "integer":
+        return Number(textUntil("integer"));
+      case "real":
+        return Number(textUntil("real"));
+      case "true":
+        return true;
+      case "false":
+        return false;
+      case "date":
+        return new Date(textUntil("date"));
+      case "data":
+        return selfClosing ? Buffer.alloc(0) : Buffer.from(textUntil("data").replace(/\s+/g, ""), "base64");
+      default:
+        throw new AppDropShareError("Could not parse XML Info.plist.", "invalid_ipa");
+    }
+  };
+  return parseValue();
+}
+
+// ---- Icon extraction (with CgBI uncrush) ----
+
+let crcTable: Uint32Array | null = null;
+function crc32(bytes: Buffer): number {
+  if (!crcTable) {
+    crcTable = Uint32Array.from({ length: 256 }, (_, n) => {
+      let c = n;
+      for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      return c >>> 0;
+    });
+  }
+  let crc = 0xffffffff;
+  for (const byte of bytes) crc = crcTable[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const typed = Buffer.concat([Buffer.from(type, "latin1"), data]);
+  const out = Buffer.alloc(12 + data.length);
+  out.writeUInt32BE(data.length, 0);
+  typed.copy(out, 4);
+  out.writeUInt32BE(crc32(typed), 8 + data.length);
+  return out;
+}
+
+function uncrushPng(png: Buffer): Buffer {
+  if (png.length < 24) return png;
+  let offset = 8;
+  let crushed = false;
+  let width = 0;
+  let height = 0;
+  const idat: Buffer[] = [];
+  let idatTotal = 0;
+  while (offset + 12 <= png.length) {
+    const length = png.readUInt32BE(offset);
+    if (offset + 12 + length > png.length) break;
+    const type = png.toString("latin1", offset + 4, offset + 8);
+    const data = png.subarray(offset + 8, offset + 8 + length);
+    if (type === "CgBI") crushed = true;
+    if (type === "IHDR" && data.length >= 13) {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      if (crushed && (data[8] !== 8 || data[9] !== 6 || data[12] !== 0)) return png;
+    }
+    if (type === "IDAT") {
+      idatTotal += data.length;
+      if (idatTotal > MAX_ICON_UNCOMPRESSED_BYTES) return png;
+      idat.push(data);
+    }
+    if (type === "IEND") break;
+    offset += 12 + length;
+  }
+  if (
+    !crushed
+    || width <= 0
+    || height <= 0
+    || width > MAX_PNG_DIMENSION
+    || height > MAX_PNG_DIMENSION
+    || width * height > MAX_PNG_PIXELS
+  ) {
+    return png;
+  }
+
+  const stride = width * 4;
+  const expectedFilteredBytes = height * (stride + 1);
+  let filtered: Buffer;
+  try {
+    filtered = zlib.inflateRawSync(Buffer.concat(idat, idatTotal), { maxOutputLength: expectedFilteredBytes });
+  } catch {
+    return png;
+  }
+  if (filtered.length !== expectedFilteredBytes) return png;
+  const out = Buffer.alloc(expectedFilteredBytes);
+  const previous = new Uint8Array(stride);
+  const row = new Uint8Array(stride);
+  for (let y = 0; y < height; y += 1) {
+    const start = y * (stride + 1);
+    const filter = filtered[start] ?? 0;
+    for (let x = 0; x < stride; x += 1) {
+      const raw = filtered[start + 1 + x] ?? 0;
+      const left = x >= 4 ? row[x - 4]! : 0;
+      const up = previous[x]!;
+      const upLeft = x >= 4 ? previous[x - 4]! : 0;
+      let val = raw;
+      if (filter === 1) val = raw + left;
+      else if (filter === 2) val = raw + up;
+      else if (filter === 3) val = raw + ((left + up) >> 1);
+      else if (filter === 4) {
+        const p = left + up - upLeft;
+        const pa = Math.abs(p - left);
+        const pb = Math.abs(p - up);
+        const pc = Math.abs(p - upLeft);
+        val = raw + (pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft);
+      }
+      row[x] = val & 0xff;
+    }
+    previous.set(row);
+    for (let x = 0; x < stride; x += 4) {
+      const alpha = row[x + 3]!;
+      const unpremultiply = (c: number): number => (alpha ? Math.min(255, Math.round((c * 255) / alpha)) : 0);
+      out[start + 1 + x] = unpremultiply(row[x + 2]!);
+      out[start + 2 + x] = unpremultiply(row[x + 1]!);
+      out[start + 3 + x] = unpremultiply(row[x]!);
+      out[start + 4 + x] = alpha;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr.set([8, 6, 0, 0, 0], 8);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", zlib.deflateSync(out)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+const APP_ROOT_FILE = /^Payload\/[^/]+\.app\/([^/]+)$/;
+
+export type IpaSummary = {
+  name: string;
+  bundleId: string;
+  version: string;
+  shortVersion: string | null;
+  icon: Buffer | null;
+  infoPlist: Record<string, unknown>;
+  entries: ZipEntry[];
+};
+
+export function summarizeIpaBuffer(buffer: Buffer, maxIconBytes = APPDROP_MAX_ICON_BYTES): IpaSummary {
+  const entries = listZipEntries(buffer);
+  const plistEntry = entries.find((entry) => /^Payload\/[^/]+\.app\/Info\.plist$/.test(entry.name));
+  if (!plistEntry) {
+    throw new AppDropShareError("This doesn't look like an iOS .ipa: no Payload/<App>.app/Info.plist found.", "invalid_ipa");
+  }
+  const info = parsePlistBytes(readZipEntryBytes(buffer, plistEntry, MAX_PLIST_UNCOMPRESSED_BYTES));
+  const bundleId = typeof info.CFBundleIdentifier === "string" && info.CFBundleIdentifier.trim()
+    ? info.CFBundleIdentifier.trim()
+    : null;
+  if (!bundleId) {
+    throw new AppDropShareError("The app's Info.plist has no CFBundleIdentifier.", "invalid_ipa");
+  }
+
+  // Pick largest readable PNG icon under maxIconBytes (512 KB).
+  const iconsObj = info.CFBundleIcons as { CFBundlePrimaryIcon?: { CFBundleIconFiles?: unknown[]; CFBundleIconName?: unknown } } | undefined;
+  const primary = iconsObj?.CFBundlePrimaryIcon;
+  const iconNames = [
+    ...(Array.isArray(primary?.CFBundleIconFiles) ? primary.CFBundleIconFiles : []),
+    ...(typeof primary?.CFBundleIconName === "string" ? [primary.CFBundleIconName] : []),
+    ...(Array.isArray(info.CFBundleIconFiles) ? info.CFBundleIconFiles : []),
+    "AppIcon",
+  ].map((name) => String(name).replace(/\.png$/i, ""));
+
+  let icon: Buffer | null = null;
+  const candidates = entries
+    .map((entry) => ({ entry, file: APP_ROOT_FILE.exec(entry.name)?.[1] ?? null }))
+    .filter(({ file }) => file !== null && file.endsWith(".png") && iconNames.some((name) => file.startsWith(name)))
+    .sort((a, b) => b.entry.size - a.entry.size);
+
+  for (const { entry } of candidates) {
+    try {
+      const png = uncrushPng(readZipEntryBytes(buffer, entry, MAX_ICON_UNCOMPRESSED_BYTES));
+      if (png.length <= maxIconBytes) {
+        icon = png;
+        break;
+      }
+    } catch {
+      // Try next icon size.
+    }
+  }
+
+  return {
+    name: String(info.CFBundleDisplayName ?? info.CFBundleName ?? "App"),
+    bundleId,
+    version: String(info.CFBundleVersion ?? "1"),
+    shortVersion: typeof info.CFBundleShortVersionString === "string" ? info.CFBundleShortVersionString : null,
+    icon,
+    infoPlist: info,
+    entries,
+  };
+}
+
+// ---- Entitlement & IAP dependency scanner (free Apple ID warnings) ----
+
+const ENTITLEMENT_WARNING_TEMPLATES: Record<EntitlementWarningKind, { title: string; detail: string }> = {
+  push: {
+    title: "Push notifications",
+    detail: "Apple Push Notification Service (aps-environment) is not available on free Apple ID signing — push notifications will not register or arrive on AppDrop installs.",
+  },
+  iap: {
+    title: "In-App Purchases (StoreKit / RevenueCat)",
+    detail: "In-App Purchases require a paid Apple Developer account capability and won't complete real purchases when signed with a free Apple ID.",
+  },
+  appGroups: {
+    title: "App Groups",
+    detail: "Shared App Groups containers are restricted on free Apple ID signing and may fail to share state across extensions.",
+  },
+  widgets: {
+    title: "Widgets / App Extensions",
+    detail: "App extensions (.appex / WidgetKit) count toward the 3-app free Apple ID limit and often require App Groups; they may not load under free Apple ID signing.",
+  },
+  icloud: {
+    title: "iCloud / CloudKit",
+    detail: "iCloud and CloudKit containers are unavailable on free Apple ID signing and will fail at runtime.",
+  },
+};
+
+function addEvidence(map: Map<EntitlementWarningKind, Set<string>>, kind: EntitlementWarningKind, source: string): void {
+  let set = map.get(kind);
+  if (!set) {
+    set = new Set<string>();
+    map.set(kind, set);
+  }
+  set.add(source);
+}
+
+function scanEntitlementText(map: Map<EntitlementWarningKind, Set<string>>, text: string, source: string): void {
+  if (/aps-environment/i.test(text)) addEvidence(map, "push", source);
+  if (/com\.apple\.security\.application-groups/i.test(text)) addEvidence(map, "appGroups", source);
+  if (/com\.apple\.developer\.icloud|com\.apple\.developer\.ubiquity/i.test(text)) addEvidence(map, "icloud", source);
+  if (/com\.apple\.developer\.in-app-payments/i.test(text)) addEvidence(map, "iap", source);
+}
+
+async function readRegularFileUtf8Bounded(filePath: string, maxBytes: number): Promise<string | null> {
+  const openFlags = fs.constants.O_RDONLY
+    | (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0)
+    | (typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0);
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = await fs.promises.open(filePath, openFlags);
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > maxBytes) return null;
+    return await handle.readFile({ encoding: "utf8" });
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+async function collectProjectEntitlementFiles(projectRoot: string, maxDepth = 4): Promise<string[]> {
+  const results: string[] = [];
+  const skip = new Set(["node_modules", ".git", "Pods", "DerivedData", "build", "dist", ".ade"]);
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (depth > maxDepth) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (skip.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full, depth + 1);
+      } else if (entry.isFile() && entry.name.endsWith(".entitlements")) {
+        results.push(full);
+      }
+    }
+  };
+  await walk(projectRoot, 0);
+  return results;
+}
+
+/**
+ * Scans both the `.ipa` archive AND optional `projectRoot` for capabilities
+ * (`push`, `iap`, `appGroups`, `widgets`, `icloud`) that won't work on a free
+ * Apple ID install.
+ */
+export async function scanEntitlementWarnings(args: {
+  ipaBuffer?: Buffer | null;
+  ipaEntries?: ZipEntry[] | null;
+  projectRoot?: string | null;
+}): Promise<EntitlementWarning[]> {
+  const evidence = new Map<EntitlementWarningKind, Set<string>>();
+
+  // 1. Scan IPA contents (PlugIns/*.appex, embedded entitlements, Frameworks)
+  if (args.ipaBuffer) {
+    const entries = args.ipaEntries ?? listZipEntries(args.ipaBuffer);
+    for (const entry of entries) {
+      if (/^Payload\/[^/]+\.app\/PlugIns\/[^/]+\.appex\/?/.test(entry.name)) {
+        const extName = /PlugIns\/([^/]+\.appex)/.exec(entry.name)?.[1] ?? "PlugIns/*.appex";
+        addEvidence(evidence, "widgets", extName);
+      }
+      if (/\.entitlements$|\.xcent$/i.test(entry.name) && entry.size <= 256 * 1024) {
+        try {
+          const text = readZipEntryBytes(args.ipaBuffer, entry).toString("utf8");
+          scanEntitlementText(evidence, text, entry.name);
+        } catch {
+          // Ignore unreadable entry.
+        }
+      }
+      if (/Frameworks\/(RevenueCat|PurchasesHybridCommon|StoreKit)/i.test(entry.name)) {
+        addEvidence(evidence, "iap", path.basename(entry.name));
+      }
+    }
+  }
+
+  // 2. Scan project files (`.entitlements`, `package.json`, `app.json`)
+  if (args.projectRoot) {
+    const root = path.resolve(args.projectRoot);
+    const entitlementFiles = await collectProjectEntitlementFiles(root);
+    for (const file of entitlementFiles) {
+      const text = await readRegularFileUtf8Bounded(file, 256 * 1024);
+      if (text) scanEntitlementText(evidence, text, path.relative(root, file));
+    }
+
+    const pkgRaw = await readRegularFileUtf8Bounded(path.join(root, "package.json"), 1024 * 1024);
+    if (pkgRaw) {
+      try {
+        const pkg = JSON.parse(pkgRaw) as { dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> };
+        const deps = Object.keys({ ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) });
+        for (const dep of deps) {
+          if (["expo-notifications", "react-native-onesignal", "@react-native-firebase/messaging"].includes(dep)) {
+            addEvidence(evidence, "push", `package.json (${dep})`);
+          }
+          if (["react-native-iap", "react-native-purchases", "expo-in-app-purchases", "react-native-adapty", "expo-iap"].includes(dep)) {
+            addEvidence(evidence, "iap", `package.json (${dep})`);
+          }
+          if (dep.includes("widget") || dep === "react-native-widget-extension") {
+            addEvidence(evidence, "widgets", `package.json (${dep})`);
+          }
+          if (dep.includes("icloud") || dep.includes("cloudkit")) {
+            addEvidence(evidence, "icloud", `package.json (${dep})`);
+          }
+        }
+      } catch {
+        // Ignore invalid package.json.
+      }
+    }
+
+    const appJsonRaw = await readRegularFileUtf8Bounded(path.join(root, "app.json"), 512 * 1024);
+    if (appJsonRaw) {
+      scanEntitlementText(evidence, appJsonRaw, "app.json");
+      if (/"usesIcloudStorage"\s*:\s*true/i.test(appJsonRaw)) {
+        addEvidence(evidence, "icloud", "app.json (usesIcloudStorage)");
+      }
+    }
+  }
+
+  const orderedKinds: EntitlementWarningKind[] = ["push", "iap", "appGroups", "widgets", "icloud"];
+  const warnings: EntitlementWarning[] = [];
+  for (const kind of orderedKinds) {
+    const sources = evidence.get(kind);
+    if (!sources || sources.size === 0) continue;
+    const template = ENTITLEMENT_WARNING_TEMPLATES[kind];
+    warnings.push({
+      kind,
+      title: template.title,
+      detail: template.detail,
+      evidence: [...sources].sort(),
+    });
+  }
+  return warnings;
+}
+
+// ---- Link & Vault helpers ----
+
+export function parseAppDropLink(linkOrId: string): { id: string; key: string | null } {
+  const match = /(?:^|\/d\/)([a-z0-9]{6,32})(?:\/manage)?\/?(?:#([A-Za-z0-9_-]+))?$/i.exec(linkOrId.trim());
+  if (!match) {
+    throw new AppDropShareError(`"${linkOrId}" is not a valid AppDrop share link or drop ID.`, "api_error");
+  }
+  return { id: match[1]!, key: match[2] ?? null };
+}
+
+export function buildAppDropVaultKey(projectRoot: string, laneOrBranch?: string | null, bundleId?: string | null): string {
+  const resolved = path.resolve(projectRoot);
+  // Preserve path case on case-sensitive POSIX filesystems (Linux); normalize on Windows.
+  const normalizedRoot = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  const projectHash = createHash("sha256").update(normalizedRoot).digest("hex").slice(0, 16);
+  const rawScope = laneOrBranch?.trim() || "default";
+  const scopeHash = createHash("sha256").update(rawScope).digest("hex").slice(0, 16);
+  const bundleSuffix = bundleId?.trim()
+    ? `:${createHash("sha256").update(bundleId.trim()).digest("hex").slice(0, 12)}`
+    : "";
+  return `appdrop:${projectHash}:${scopeHash}${bundleSuffix}`;
+}
+
+const MAX_VAULT_BUNDLE_RECORDS = 20;
+
+type SavedAppDropVaultEnvelope = {
+  version: 2;
+  latestBundleId: string;
+  records: Record<string, SavedAppDropVaultRecord>;
+};
+
+function normalizeVaultRecord(raw: unknown): SavedAppDropVaultRecord | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const parsed = raw as Partial<SavedAppDropVaultRecord>;
+  if (typeof parsed.dropId !== "string" || typeof parsed.manageKey !== "string" || typeof parsed.shareUrl !== "string") {
+    return null;
+  }
+  return {
+    dropId: parsed.dropId,
+    manageKey: parsed.manageKey,
+    shareUrl: parsed.shareUrl,
+    bundleId: typeof parsed.bundleId === "string" ? parsed.bundleId : "",
+    appName: typeof parsed.appName === "string" ? parsed.appName : "App",
+    revision: typeof parsed.revision === "number" ? parsed.revision : 1,
+    updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date(0).toISOString(),
+  };
+}
+
+type VaultReadResult =
+  | { status: "ok"; envelope: SavedAppDropVaultEnvelope }
+  | { status: "empty" }
+  | { status: "error"; detail: string };
+
+async function readVaultEnvelope(
+  vault: AppDropVaultStore | null | undefined,
+  key: string | null | undefined,
+): Promise<VaultReadResult> {
+  if (!vault || !key) return { status: "empty" };
+  let raw: string | null;
+  try {
+    raw = await vault.get(key);
+  } catch (error) {
+    return { status: "error", detail: error instanceof Error ? error.message : String(error) };
+  }
+  if (!raw) return { status: "empty" };
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    // Never include the V8 JSON.parse error message, which can echo fragments of raw vault secrets.
+    return { status: "error", detail: "Corrupt AppDrop vault record (invalid JSON)." };
+  }
+  if (parsed && parsed.version === 2 && parsed.records && typeof parsed.records === "object" && !Array.isArray(parsed.records)) {
+    const rawEntries = Object.entries(parsed.records as Record<string, unknown>);
+    const records: Record<string, SavedAppDropVaultRecord> = {};
+    for (const [bundleKey, entry] of rawEntries) {
+      const rec = normalizeVaultRecord(entry);
+      if (rec) records[bundleKey] = rec;
+    }
+    const latestBundleId = typeof parsed.latestBundleId === "string" && records[parsed.latestBundleId]
+      ? parsed.latestBundleId
+      : Object.keys(records)[0] ?? "";
+    if (Object.keys(records).length === 0) {
+      return rawEntries.length > 0
+        ? { status: "error", detail: "Corrupt AppDrop vault records." }
+        : { status: "empty" };
+    }
+    return { status: "ok", envelope: { version: 2, latestBundleId, records } };
+  }
+  const legacy = normalizeVaultRecord(parsed);
+  if (legacy) {
+    const bundleKey = legacy.bundleId || "__default__";
+    return {
+      status: "ok",
+      envelope: {
+        version: 2,
+        latestBundleId: bundleKey,
+        records: { [bundleKey]: legacy },
+      },
+    };
+  }
+  return { status: "error", detail: "Unrecognized AppDrop vault record format." };
+}
+
+function mergeVaultEnvelope(
+  existing: SavedAppDropVaultEnvelope | null,
+  record: SavedAppDropVaultRecord,
+): { ok: true; envelope: SavedAppDropVaultEnvelope } | { ok: false; capacityReached: true } {
+  const bundleKey = record.bundleId || "__default__";
+  const existingRecords = existing?.records ?? {};
+  // Never silently evict another bundle's saved manageKey when capacity is reached;
+  // leave existing records untouched and let the caller return a recoveryManageUrl.
+  if (!(bundleKey in existingRecords) && Object.keys(existingRecords).length >= MAX_VAULT_BUNDLE_RECORDS) {
+    return { ok: false, capacityReached: true };
+  }
+  const nextRecords: Record<string, SavedAppDropVaultRecord> = {
+    ...existingRecords,
+    [bundleKey]: record,
+  };
+  return { ok: true, envelope: { version: 2, latestBundleId: bundleKey, records: nextRecords } };
+}
+
+async function assertCanonicalWithinAllowedRoot(
+  targetPath: string,
+  allowedRoot: string | null | undefined,
+  label: string,
+): Promise<string> {
+  const realpathFn = fs.promises.realpath;
+  const canonicalTarget = await realpathFn(targetPath);
+  if (!allowedRoot) return canonicalTarget;
+  const canonicalRoot = await realpathFn(allowedRoot);
+  if (canonicalTarget !== canonicalRoot && !isPathInside(canonicalTarget, canonicalRoot)) {
+    throw new AppDropShareError(`${label} escapes the allowed project directory.`, "invalid_ipa");
+  }
+  return canonicalTarget;
+}
+
+/** Validates the nearest existing ancestor of a not-yet-created directory BEFORE calling `mkdir`. */
+async function assertNearestAncestorWithinAllowedRoot(
+  dirPath: string,
+  allowedRoot: string | null | undefined,
+  label: string,
+): Promise<void> {
+  if (!allowedRoot) return;
+  const canonicalRoot = await fs.promises.realpath(allowedRoot);
+  let cursor = path.resolve(dirPath);
+  while (true) {
+    try {
+      const canonical = await fs.promises.realpath(cursor);
+      if (canonical !== canonicalRoot && !isPathInside(canonical, canonicalRoot)) {
+        throw new AppDropShareError(`${label} escapes the allowed project directory.`, "invalid_ipa");
+      }
+      return;
+    } catch (error) {
+      if (error instanceof AppDropShareError) throw error;
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        throw new AppDropShareError(`${label} escapes the allowed project directory.`, "invalid_ipa");
+      }
+      cursor = parent;
+    }
+  }
+}
+
+async function readResponseBytesCapped(
+  response: Response,
+  maxBytes: number,
+  remainingTotalBytes: number,
+): Promise<Buffer> {
+  const cap = Math.min(maxBytes, remainingTotalBytes);
+  const declared = Number(response.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declared) && declared > cap) {
+    throw new AppDropShareError("Crash report download exceeds allowed size budget.", "api_error");
+  }
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > cap) {
+            await reader.cancel().catch(() => undefined);
+            throw new AppDropShareError("Crash report download exceeds allowed size budget.", "api_error");
+          }
+          chunks.push(Buffer.from(value));
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, total);
+  }
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (bytes.byteLength > cap) {
+    throw new AppDropShareError("Crash report download exceeds allowed size budget.", "api_error");
+  }
+  return bytes;
+}
+
+async function writeCrashReportAtomically(
+  outDir: string,
+  filename: string,
+  bytes: Buffer,
+  allowedRoot: string | null | undefined,
+): Promise<string> {
+  const canonicalOutDir = await assertCanonicalWithinAllowedRoot(outDir, allowedRoot, "Crash output directory");
+  const target = path.join(canonicalOutDir, filename);
+  const existing = await fs.promises.lstat(target).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  });
+  if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
+    throw new AppDropShareError(`Refusing to overwrite non-regular crash file ${filename}.`, "api_error");
+  }
+  const tmpPath = path.join(canonicalOutDir, `.${filename}.${randomUUID()}.tmp`);
+  await fs.promises.writeFile(tmpPath, bytes, { flag: "wx", mode: 0o600 });
+  try {
+    const checkBeforeRename = await fs.promises.lstat(target).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") return null;
+      throw err;
+    });
+    if (checkBeforeRename && (checkBeforeRename.isSymbolicLink() || !checkBeforeRename.isFile())) {
+      throw new AppDropShareError(`Refusing to overwrite non-regular crash file ${filename}.`, "api_error");
+    }
+    try {
+      await fs.promises.rename(tmpPath, target);
+    } catch (renameErr) {
+      const code = (renameErr as NodeJS.ErrnoException).code;
+      if (process.platform === "win32" && (code === "EEXIST" || code === "EPERM")) {
+        // Preserve the existing file safely on Windows by moving it to a backup
+        // before replacing, restoring it if the replacement rename fails.
+        const backupPath = path.join(canonicalOutDir, `.${filename}.${randomUUID()}.bak`);
+        await fs.promises.rename(target, backupPath);
+        try {
+          await fs.promises.rename(tmpPath, target);
+          await fs.promises.rm(backupPath, { force: true }).catch(() => undefined);
+        } catch (replaceErr) {
+          await fs.promises.rename(backupPath, target).catch(() => undefined);
+          throw replaceErr;
+        }
+      } else {
+        throw renameErr;
+      }
+    }
+    return target;
+  } catch (error) {
+    await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function readHttpFailure(response: Response, action: string): Promise<AppDropShareError> {
+  let detail = "";
+  try {
+    const body = await response.text();
+    try {
+      const parsed = JSON.parse(body) as { error?: unknown; message?: unknown };
+      detail = String(parsed.error ?? parsed.message ?? body).trim();
+    } catch {
+      detail = body.trim();
+    }
+  } catch {
+    detail = "";
+  }
+  return new AppDropShareError(
+    `${action} failed (HTTP ${response.status})${detail ? `: ${detail}` : ""}`,
+    action.toLowerCase().includes("upload") ? "upload_failed" : "api_error",
+  );
+}
+
+/**
+ * Uploads an `.ipa` buffer to AppDrop: single PUT when `<= singlePutMaxBytes`
+ * (90 MB), or sequential 50 MB chunks (`?part=1&parts=N&size=TOTAL`) up to the
+ * 500 MB hard limit.
+ */
+async function uploadIpaBytes(args: {
+  origin: string;
+  dropId: string;
+  uploadToken: string;
+  buffer: Buffer;
+  fetchImpl: typeof fetch;
+  singlePutMaxBytes: number;
+  chunkBytes: number;
+}): Promise<{ name?: string; size?: number; hasIcon?: boolean }> {
+  const { origin, dropId, uploadToken, buffer, fetchImpl, singlePutMaxBytes, chunkBytes } = args;
+  const baseUrl = `${origin}/api/drops/${encodeURIComponent(dropId)}/ipa`;
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${uploadToken}`,
+    "content-type": "application/octet-stream",
+  };
+
+  if (buffer.length <= singlePutMaxBytes) {
+    const response = await fetchImpl(baseUrl, {
+      method: "PUT",
+      headers,
+      body: new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength) as unknown as BodyInit,
+      signal: AbortSignal.timeout(APPDROP_UPLOAD_TIMEOUT_MS),
+    });
+    if (!response.ok) throw await readHttpFailure(response, "Uploading .ipa to AppDrop");
+    return (await response.json().catch(() => ({}))) as { name?: string; size?: number; hasIcon?: boolean };
+  }
+
+  const parts = Math.ceil(buffer.length / chunkBytes);
+  for (let part = 1; part <= parts; part += 1) {
+    const slice = buffer.subarray((part - 1) * chunkBytes, Math.min(buffer.length, part * chunkBytes));
+    const response = await fetchImpl(`${baseUrl}?part=${part}&parts=${parts}&size=${buffer.length}`, {
+      method: "PUT",
+      headers,
+      body: new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength) as unknown as BodyInit,
+      signal: AbortSignal.timeout(APPDROP_UPLOAD_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      throw await readHttpFailure(response, `Uploading .ipa to AppDrop (chunk ${part} of ${parts})`);
+    }
+    if (part === parts) {
+      return (await response.json().catch(() => ({}))) as { name?: string; size?: number; hasIcon?: boolean };
+    }
+  }
+  return {};
+}
+
+/**
+ * Creates a native AppDrop `ShareProvider` speaking `appdrop@0.12.0` directly.
+ */
+export function createAppDropShareProvider(options: AppDropProviderOptions = {}): ShareProvider {
+  const origin = (options.origin ?? APPDROP_DEFAULT_ORIGIN).replace(/\/+$/, "");
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const vault = options.vault ?? null;
+  const now = options.now ?? Date.now;
+  const singlePutMaxBytes = options.singlePutMaxBytes ?? APPDROP_SINGLE_PUT_MAX_BYTES;
+  const chunkBytes = options.chunkBytes ?? APPDROP_CHUNK_BYTES;
+  const hardMaxBytes = options.hardMaxBytes ?? APPDROP_HARD_MAX_BYTES;
+  const maxIconBytes = options.maxIconBytes ?? APPDROP_MAX_ICON_BYTES;
+
+  return {
+    id: "appdrop",
+    name: "AppDrop",
+
+    async share(input: ShareIpaInput): Promise<ShareIpaResult> {
+      return withScopeLock(input.vaultScopeKey, async () => {
+        const ipaPath = path.resolve(input.ipaPath);
+        const canonicalIpaPath = await assertCanonicalWithinAllowedRoot(
+          ipaPath,
+          input.allowedRoot,
+          "The .ipa file path",
+        ).catch((error: NodeJS.ErrnoException) => {
+          if (error instanceof AppDropShareError) throw error;
+          if (error.code === "ENOENT") {
+            throw new AppDropShareError(`Cannot find .ipa file at ${ipaPath}.`, "file_not_found");
+          }
+          throw error;
+        });
+
+        const openFlags = fs.constants.O_RDONLY
+          | (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0)
+          | (typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0);
+        let rawBuffer: Buffer;
+        const handle = await fs.promises.open(canonicalIpaPath, openFlags).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") {
+            throw new AppDropShareError(`Cannot find .ipa file at ${ipaPath}.`, "file_not_found");
+          }
+          if (error.code === "ELOOP") {
+            throw new AppDropShareError("Refusing to follow symlink while reading .ipa archive.", "invalid_ipa");
+          }
+          if (error.code === "ENXIO" || error.code === "EAGAIN" || error.code === "EWOULDBLOCK") {
+            throw new AppDropShareError(`${ipaPath} is not a regular file.`, "invalid_ipa");
+          }
+          throw error;
+        });
+        try {
+          const fileStat = await handle.stat();
+          if (!fileStat.isFile()) {
+            throw new AppDropShareError(`${ipaPath} is not a file.`, "invalid_ipa");
+          }
+          if (fileStat.size > hardMaxBytes) {
+            const mb = (fileStat.size / (1024 * 1024)).toFixed(1);
+            const limitMb = Math.round(hardMaxBytes / (1024 * 1024));
+            throw new AppDropShareError(
+              `${path.basename(ipaPath)} is ${mb} MB, which exceeds AppDrop's ${limitMb} MB hard limit.`,
+              "ipa_too_large",
+            );
+          }
+          rawBuffer = await handle.readFile();
+        } finally {
+          await handle.close().catch(() => undefined);
+        }
+        const cleaned = stripMacMetadataFromZip(rawBuffer, hardMaxBytes);
+        const buffer = cleaned.buffer;
+        if (buffer.length > hardMaxBytes) {
+          throw new AppDropShareError("The sanitized .ipa exceeds AppDrop's 500 MB hard limit.", "ipa_too_large");
+        }
+
+        const summary = summarizeIpaBuffer(buffer, maxIconBytes);
+        const entitlementWarnings = await scanEntitlementWarnings({
+          ipaBuffer: buffer,
+          ipaEntries: summary.entries,
+          projectRoot: input.projectRoot,
+        });
+
+        const label = input.label?.trim() ? input.label.trim().slice(0, 60) : null;
+        const metadataPayload = JSON.stringify({
+          ...(label ? { label } : {}),
+          name: summary.name,
+          bundleId: summary.bundleId,
+          version: summary.version,
+          shortVersion: summary.shortVersion,
+          icon: summary.icon ? summary.icon.toString("base64") : null,
+          ...(input.force ? { force: true } : {}),
+        });
+
+        // Resolve existing drop + manageKey from explicit link or DAEX encrypted vault
+        // (keyed per bundleId inside the lane scope so multi-app lanes never clobber keys).
+        const explicitUpdateLink = !input.forceNewLink && Boolean(input.updateLink?.trim());
+        let existingDropId: string | null = null;
+        let existingManageKey: string | null = input.manageKey?.trim() || null;
+        let existingShareUrl: string | null = null;
+
+        // Parse explicit updateLink BEFORE checking vault availability so a self-contained
+        // manage URL (`https://appdrop.app/d/<id>/manage#<key>`) still works during vault outages.
+        if (!input.forceNewLink && input.updateLink?.trim()) {
+          const parsed = parseAppDropLink(input.updateLink);
+          existingDropId = parsed.id;
+          existingManageKey = existingManageKey ?? parsed.key;
+        }
+
+        const vaultRead = await readVaultEnvelope(vault, input.vaultScopeKey);
+        if (vaultRead.status === "error" && !input.forceNewLink && !(explicitUpdateLink && existingManageKey)) {
+          throw new AppDropShareError(
+            `Could not read saved AppDrop links from the vault (${vaultRead.detail}). Retry once the vault is available, or pass --new-link to create a fresh share link.`,
+            "api_error",
+          );
+        }
+        const vaultEnvelope = vaultRead.status === "ok" ? vaultRead.envelope : null;
+
+        if (!input.forceNewLink) {
+          if (!existingDropId && vaultEnvelope) {
+            const matchedByBundle =
+              vaultEnvelope.records[summary.bundleId]
+              ?? Object.values(vaultEnvelope.records).find((rec) => !rec.bundleId || rec.bundleId === summary.bundleId)
+              ?? null;
+            if (matchedByBundle) {
+              existingDropId = matchedByBundle.dropId;
+              existingManageKey = existingManageKey ?? matchedByBundle.manageKey;
+              existingShareUrl = matchedByBundle.shareUrl;
+            }
+          } else if (existingDropId && !existingManageKey && vaultEnvelope) {
+            const matchedByDropId = Object.values(vaultEnvelope.records).find((rec) => rec.dropId === existingDropId) ?? null;
+            if (matchedByDropId) {
+              existingManageKey = matchedByDropId.manageKey;
+              existingShareUrl = matchedByDropId.shareUrl;
+            }
+          }
+        }
+
+        if (explicitUpdateLink && (!existingDropId || !existingManageKey)) {
+          throw new AppDropShareError(
+            "Updating an explicit AppDrop link requires its manage key (--key or #manageKey in the manage URL). Pass --new-link to create a fresh share link instead.",
+            "missing_manage_key",
+          );
+        }
+
+        let dropId: string;
+        let shareUrl: string;
+        let manageKey: string | null = existingManageKey;
+        let uploadToken: string;
+        let revision = 1;
+        let updatedExisting = false;
+
+        if (existingDropId && existingManageKey) {
+          const started = await fetchImpl(`${origin}/api/drops/${encodeURIComponent(existingDropId)}/versions`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${existingManageKey}`,
+            },
+            body: metadataPayload,
+            signal: AbortSignal.timeout(APPDROP_API_TIMEOUT_MS),
+          });
+          if (started.ok) {
+            const body = (await started.json()) as {
+              uploadToken?: unknown;
+              revision?: unknown;
+              url?: unknown;
+            };
+            if (typeof body.uploadToken !== "string" || !body.uploadToken) {
+              throw new AppDropShareError("AppDrop version update returned no uploadToken.", "api_error");
+            }
+            dropId = existingDropId;
+            uploadToken = body.uploadToken;
+            revision = typeof body.revision === "number" && Number.isFinite(body.revision) ? body.revision : 2;
+            shareUrl = typeof body.url === "string" && body.url ? body.url : (existingShareUrl ?? `${origin}/d/${dropId}`);
+            updatedExisting = true;
+          } else if ((started.status === 404 || started.status === 410) && !explicitUpdateLink) {
+            // Saved vault link expired or was removed — fall back cleanly to creating a new drop.
+            existingDropId = null;
+            dropId = "";
+            uploadToken = "";
+            shareUrl = "";
+          } else if (started.status === 404 || started.status === 410) {
+            throw new AppDropShareError(
+              "The specified AppDrop link has expired or was removed. Pass --new-link to create a fresh share link.",
+              "api_error",
+            );
+          } else {
+            throw await readHttpFailure(started, "Starting AppDrop version update");
+          }
+        } else {
+          dropId = "";
+          uploadToken = "";
+          shareUrl = "";
+        }
+
+        if (!updatedExisting) {
+          const created = await fetchImpl(`${origin}/api/drops`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: metadataPayload,
+            signal: AbortSignal.timeout(APPDROP_API_TIMEOUT_MS),
+          });
+          if (!created.ok) throw await readHttpFailure(created, "Creating AppDrop share");
+          const body = (await created.json()) as {
+            id?: unknown;
+            uploadToken?: unknown;
+            manageKey?: unknown;
+            url?: unknown;
+          };
+          if (typeof body.id !== "string" || typeof body.uploadToken !== "string" || typeof body.url !== "string") {
+            throw new AppDropShareError("AppDrop returned an incomplete create response.", "api_error");
+          }
+          dropId = body.id;
+          uploadToken = body.uploadToken;
+          manageKey = typeof body.manageKey === "string" ? body.manageKey : manageKey;
+          shareUrl = body.url;
+          revision = 1;
+        }
+
+        const uploaded = await uploadIpaBytes({
+          origin,
+          dropId,
+          uploadToken,
+          buffer,
+          fetchImpl,
+          singlePutMaxBytes,
+          chunkBytes,
+        });
+
+        // Persist manageKey safely in DAEX's encrypted vault so future shares update the same link.
+        let vaultSaveWarning: string | null = null;
+        let recoveryManageUrl: string | null = null;
+        const makeRecoveryManageUrl = (): string | null =>
+          manageKey ? `${shareUrl.replace(/\/+$/, "")}/manage#${manageKey}` : null;
+        if (!vault && input.vaultScopeKey && manageKey) {
+          vaultSaveWarning = "AppDrop upload succeeded, but no DAEX account vault is connected (for example --no-sync), so the management key was not saved. Save recoveryManageUrl to update this share or fetch crashes later.";
+          recoveryManageUrl = makeRecoveryManageUrl();
+        } else if (vault && input.vaultScopeKey && manageKey) {
+          const record: SavedAppDropVaultRecord = {
+            dropId,
+            manageKey,
+            shareUrl,
+            bundleId: summary.bundleId,
+            appName: uploaded.name ?? summary.name,
+            revision,
+            updatedAt: new Date(now()).toISOString(),
+          };
+          try {
+            const latestRead = await readVaultEnvelope(vault, input.vaultScopeKey);
+            if (latestRead.status === "error") {
+              vaultSaveWarning = `AppDrop upload succeeded, but reading existing vault keys failed (${latestRead.detail}); skipped writing so other saved links are not overwritten. Save recoveryManageUrl to update this share later.`;
+              recoveryManageUrl = makeRecoveryManageUrl();
+            } else {
+              const merged = mergeVaultEnvelope(latestRead.status === "ok" ? latestRead.envelope : vaultEnvelope, record);
+              if (!merged.ok) {
+                vaultSaveWarning = `AppDrop upload succeeded, but this lane's vault already stores ${MAX_VAULT_BUNDLE_RECORDS} distinct bundle keys; skipped saving so existing keys are not evicted. Save recoveryManageUrl to update this share or fetch crashes later.`;
+                recoveryManageUrl = makeRecoveryManageUrl();
+              } else {
+                const persisted = await Promise.resolve(vault.set(input.vaultScopeKey, JSON.stringify(merged.envelope)));
+                if (persisted === false) {
+                  vaultSaveWarning = "AppDrop upload succeeded, but the vault refused to save the management key. Save recoveryManageUrl to update this share or fetch crashes later.";
+                  recoveryManageUrl = makeRecoveryManageUrl();
+                }
+              }
+            }
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            vaultSaveWarning = `AppDrop upload succeeded, but saving the management key to the vault failed (${detail}). Save recoveryManageUrl to update this share or fetch crashes later.`;
+            recoveryManageUrl = makeRecoveryManageUrl();
+          }
+        }
+
+        return {
+          provider: "appdrop",
+          dropId,
+          shareUrl,
+          updatedExisting,
+          revision,
+          appName: uploaded.name ?? summary.name,
+          bundleId: summary.bundleId,
+          version: summary.version,
+          shortVersion: summary.shortVersion,
+          sizeBytes: uploaded.size ?? buffer.length,
+          hasIcon: uploaded.hasIcon ?? Boolean(summary.icon),
+          strippedMacMetadataCount: cleaned.removed.length,
+          transparentNotice: APPDROP_TRANSPARENT_NOTICE,
+          iphoneSetupSteps: [...APPDROP_IPHONE_SETUP_STEPS],
+          entitlementWarnings,
+          ...(vaultSaveWarning ? { vaultSaveWarning } : {}),
+          ...(recoveryManageUrl ? { recoveryManageUrl } : {}),
+        };
+      });
+    },
+
+    async fetchCrashLogs(input: FetchCrashLogsInput): Promise<ShareCrashLogsResult> {
+      let dropId: string | null = null;
+      let manageKey: string | null = input.manageKey?.trim() || null;
+      let shareUrl: string | null = null;
+
+      if (input.linkOrId?.trim()) {
+        const parsed = parseAppDropLink(input.linkOrId);
+        dropId = parsed.id;
+        manageKey = manageKey ?? parsed.key;
+      }
+      const vaultRead = await readVaultEnvelope(vault, input.vaultScopeKey);
+      if (vaultRead.status === "error" && (!dropId || !manageKey)) {
+        throw new AppDropShareError(
+          `Could not read saved AppDrop management keys from the vault (${vaultRead.detail}).`,
+          "api_error",
+        );
+      }
+      const vaultEnvelope = vaultRead.status === "ok" ? vaultRead.envelope : null;
+      if (!dropId && vaultEnvelope) {
+        const latest = vaultEnvelope.records[vaultEnvelope.latestBundleId] ?? Object.values(vaultEnvelope.records)[0] ?? null;
+        if (latest) {
+          dropId = latest.dropId;
+          manageKey = manageKey ?? latest.manageKey;
+          shareUrl = latest.shareUrl;
+        }
+      } else if (dropId && !manageKey && vaultEnvelope) {
+        const matched = Object.values(vaultEnvelope.records).find((rec) => rec.dropId === dropId) ?? null;
+        if (matched) {
+          manageKey = matched.manageKey;
+          shareUrl = matched.shareUrl;
+        }
+      }
+
+      if (!dropId || !manageKey) {
+        throw new AppDropShareError(
+          "No AppDrop manage key found for this project/lane. Share the app first with `daex apple share`, or pass the AppDrop manage link.",
+          "missing_manage_key",
+        );
+      }
+
+      const listRes = await fetchImpl(`${origin}/api/drops/${encodeURIComponent(dropId)}/crashes`, {
+        headers: { authorization: `Bearer ${manageKey}` },
+        signal: AbortSignal.timeout(APPDROP_API_TIMEOUT_MS),
+      });
+      if (!listRes.ok) throw await readHttpFailure(listRes, "Fetching AppDrop crash reports");
+      const body = (await listRes.json()) as { crashes?: Array<Record<string, unknown>> };
+      const rawCrashes = Array.isArray(body.crashes) ? body.crashes : [];
+
+      const crashes: ShareCrashReport[] = [];
+      const resolvedOutDir = input.outDir ? path.resolve(input.outDir) : null;
+      if (resolvedOutDir) {
+        await assertNearestAncestorWithinAllowedRoot(resolvedOutDir, input.allowedRoot, "Crash output directory");
+        await fs.promises.mkdir(resolvedOutDir, { recursive: true });
+        await assertCanonicalWithinAllowedRoot(resolvedOutDir, input.allowedRoot, "Crash output directory");
+      }
+      let downloadedBytesTotal = 0;
+
+      for (const item of rawCrashes) {
+        const id = typeof item.id === "string" ? item.id : null;
+        const name = typeof item.name === "string" ? item.name : null;
+        if (!id || !name) continue;
+        const tester = typeof item.tester === "string" ? item.tester : null;
+        let savedPath: string | null = null;
+        if (resolvedOutDir) {
+          const dlRes = await fetchImpl(`${origin}/api/drops/${encodeURIComponent(dropId)}/crashes/${encodeURIComponent(id)}`, {
+            headers: { authorization: `Bearer ${manageKey}` },
+            signal: AbortSignal.timeout(APPDROP_CRASH_DOWNLOAD_TIMEOUT_MS),
+          });
+          if (dlRes.ok) {
+            const bytes = await readResponseBytesCapped(
+              dlRes,
+              MAX_CRASH_REPORT_BYTES,
+              MAX_TOTAL_CRASH_BYTES - downloadedBytesTotal,
+            );
+            downloadedBytesTotal += bytes.byteLength;
+            const idToken = /^[A-Za-z0-9_-]{1,64}$/.test(id)
+              ? id
+              : createHash("sha256").update(id).digest("hex").slice(0, 24);
+            savedPath = await writeCrashReportAtomically(
+              resolvedOutDir,
+              `crash-${idToken}.ips`,
+              bytes,
+              input.allowedRoot,
+            );
+          }
+        }
+        crashes.push({
+          id,
+          name,
+          date: typeof item.date === "string" ? item.date : null,
+          tester,
+          appVersion: typeof item.appVersion === "string" ? item.appVersion : null,
+          buildVersion: typeof item.buildVersion === "string" ? item.buildVersion : null,
+          deviceModel: typeof item.deviceModel === "string" ? item.deviceModel : null,
+          osVersion: typeof item.osVersion === "string" ? item.osVersion : null,
+          ...(savedPath ? { savedPath } : {}),
+        });
+      }
+
+      return {
+        provider: "appdrop",
+        dropId,
+        shareUrl: shareUrl ?? `${origin}/d/${dropId}`,
+        crashes,
+        syncHint: "Testers who opt in sync crash logs every 15 minutes on Wi-Fi with AppDrop VPN, or immediately by tapping Sync crash reports at appdrop.app/account.",
+      };
+    },
+  };
+}

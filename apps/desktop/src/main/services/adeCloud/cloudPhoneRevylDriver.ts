@@ -845,6 +845,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     buildApp,
     buildLog: builds.buildLog,
     releaseOnRunner: builds.releaseOnRunner,
+    unsignedIpaOnRunner: builds.unsignedIpaOnRunner,
     installBuilt,
 
     async control(phone, input) {

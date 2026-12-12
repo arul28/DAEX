@@ -9106,6 +9106,33 @@ describe("ADE Cloud iPhone", () => {
     expect(harness.rows("select secret_ref from cloud_phone_builds where user_id = ? and ended_at is not null and secret_ref is not null", OWNER)).toEqual([]);
   });
 
+  it("build.unsigned_ipa honors the owner's monthly free-use cap for free accounts but never blocks paid accounts", async () => {
+    seedPhoneTester("auto", "on", { free: true });
+    harness.insert("cloud_settings", { key: "owner_cost_limit_usd", value: "10", updated_at: clock });
+    harness.insert("cloud_settings", { key: "free_cost_mtd_micros", value: "10000000", updated_at: clock });
+    const calls = revylBuildNetwork({ start: 200, job: "running" });
+
+    const uploadBlocked = await buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true });
+    expect(uploadBlocked.status).toBe(503);
+    expect(await errorCode(uploadBlocked)).toBe("phone_unavailable");
+
+    const buildBlocked = await buildCall("build.unsigned_ipa", {
+      source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`,
+      cache_key: "proj-1",
+    });
+    expect(buildBlocked.status).toBe(503);
+    expect(await errorCode(buildBlocked)).toBe("phone_unavailable");
+    expect(calls).toHaveLength(0);
+
+    // Paid accounts bypass the monthly free-use cap.
+    harness.exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus', stripe_status = 'active' where user_id = ?", OWNER);
+    expect((await buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true })).status).toBe(200);
+    expect((await buildCall("build.unsigned_ipa", {
+      source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`,
+      cache_key: "proj-1",
+    })).status).toBe(200);
+  });
+
   it("one build at a time per account, freed by its end, and its runner time counts in the plan's Revyl limit", async () => {
     seedPhoneTester("revyl", "on");
     const state: { start: number; job: string; durationMs?: number; recipe?: unknown; statusCode?: number } = { start: 200, job: "running" };

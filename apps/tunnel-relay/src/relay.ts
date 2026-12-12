@@ -506,6 +506,6 @@ async function routeRequest(request: Request, env: TunnelRelayEnv, ctx?: WaitUnt
   return await fetchDurableObject(
     () => (locationHint ? env.TUNNEL.get(id, { locationHint }) : env.TUNNEL.get(id)),
     request,
-    route.kind === "claim" ? { retry: "replayable" } : {},
+    route.kind === "claim" ? { retry: "replayable" } : route.kind === "expo" ? { retry: "never" } : {},
   );
 }

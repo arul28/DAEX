@@ -4517,7 +4517,7 @@ const CLOUD_PHONE_SPEND_ACTIONS: ReadonlySet<string> = new Set(CLOUD_PHONE_SPEND
  * (`build`). Stamped with the caller's chat, never taken from the arguments,
  * with no person-or-agent decision.
  */
-const CLOUD_PHONE_CHAT_ACTIONS: ReadonlySet<string> = new Set(["getStatus", "stop", "build", "release", "extend"]);
+const CLOUD_PHONE_CHAT_ACTIONS: ReadonlySet<string> = new Set(["getStatus", "stop", "build", "release", "extend", "buildUnsignedIpa"]);
 
 /**
  * Domains whose calls can take or let go of a tool a session holds (a device
@@ -5517,6 +5517,9 @@ const APPLE_LANE_FREE_ACTIONS = new Set<string>([
   "plan",
   "getPlanPreferences",
   "listDevices",
+  "listPhysicalDevices",
+  "expoCheckPhysicalCompat",
+  "shareCrashes",
   "listLaunchTargets",
   "deviceList",
   "getStreamStatus",

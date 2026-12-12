@@ -408,12 +408,14 @@ struct WorkIosDeviceToolTabView: View {
   @ObservedObject private var sourcesStore = WorkChatDeviceSourcesStore.shared
   @ObservedObject private var accountStore = AccountCloudStore.shared
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.openURL) private var openURL
 
   @State private var appleStatus: AppleDeviceStatus?
   @State private var appleStatusLaneId: String = ""
   @State private var cloudStatus: CloudIphoneStatus?
   @State private var loading = true
   @State private var startingCloud = false
+  @State private var openingPreviewLink = false
   @State private var actionError: String?
 
   private var syncService: SyncService? { SyncService.shared }
@@ -501,6 +503,63 @@ struct WorkIosDeviceToolTabView: View {
     }
   }
 
+  private var activePreviewTargetLaneId: String? {
+    switch targetResolution {
+    case .lane(let targetLane, _, _):
+      return targetLane
+    case .unsupportedLocal:
+      // Windows/Linux hosts cannot run a local iOS Simulator, but they DO run headless
+      // Expo preview tunnels and DAEX Cloud AppDrop shares for this lane.
+      return laneId.isEmpty ? nil : laneId
+    case .cloudIphone, .pendingRemote:
+      return nil
+    }
+  }
+
+  private var hasActiveExpoPreview: Bool {
+    appleStatus?.expoPreview?.active == true
+  }
+
+  private var hasAvailableAppDropShare: Bool {
+    appleStatus?.appDropShare?.available == true
+  }
+
+  private func openPreviewLink(kind: WorkIosPhonePreviewLinkKind) {
+    guard !openingPreviewLink, let syncService, let targetLane = activePreviewTargetLaneId else { return }
+    openingPreviewLink = true
+    actionError = nil
+    Task { @MainActor in
+      defer { openingPreviewLink = false }
+      do {
+        let links = try await syncService.fetchApplePreviewLinks(laneId: targetLane)
+        let rawUrl: String?
+        let allowedSchemes: Set<String>
+        switch kind {
+        case .expoGo:
+          rawUrl = links.expUrl
+          allowedSchemes = ["exps", "exp"]
+        case .appDrop:
+          rawUrl = links.shareUrl
+          allowedSchemes = ["https"]
+        }
+        guard let trimmed = rawUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              allowedSchemes.contains(scheme) else {
+          actionError = kind == .expoGo
+            ? "Expo Go preview tunnel is no longer active."
+            : "AppDrop install link is no longer available."
+          return
+        }
+        ADEHaptics.light()
+        openURL(url)
+      } catch {
+        actionError = error.localizedDescription
+      }
+    }
+  }
+
   var body: some View {
     VStack(spacing: 0) {
       WorkDrawerDeviceHeaderBar(
@@ -532,6 +591,21 @@ struct WorkIosDeviceToolTabView: View {
           .padding(.bottom, 6)
       }
 
+      if !isCloudSelected,
+         let targetLane = activePreviewTargetLaneId,
+         syncService?.supportsApplePreviewLinks(laneId: targetLane) == true,
+         (hasActiveExpoPreview || hasAvailableAppDropShare) {
+        WorkIosPhonePreviewActionsBar(
+          expoPreview: hasActiveExpoPreview ? appleStatus?.expoPreview : nil,
+          appDropShare: hasAvailableAppDropShare ? appleStatus?.appDropShare : nil,
+          busy: openingPreviewLink,
+          onOpenExpoGo: { openPreviewLink(kind: .expoGo) },
+          onOpenAppDrop: { openPreviewLink(kind: .appDrop) }
+        )
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+      }
+
       if isCloudSelected {
         cloudIphoneStage
       } else {
@@ -544,7 +618,8 @@ struct WorkIosDeviceToolTabView: View {
         switch targetResolution {
         case .cloudIphone: return "cloud"
         case .lane(let targetLane, _, _): return targetLane
-        case .pendingRemote, .unsupportedLocal: return ""
+        case .unsupportedLocal: return laneId
+        case .pendingRemote: return ""
         }
       }()
       if nextLane != appleStatusLaneId {
@@ -721,7 +796,7 @@ struct WorkIosDeviceToolTabView: View {
         guard !Task.isCancelled, isCloudSelected else { return }
         loading = false
       }
-    } else if case .lane(let targetLane, _, _) = targetResolution, !targetLane.isEmpty {
+    } else if let targetLane = activePreviewTargetLaneId, !targetLane.isEmpty {
       do {
         let next = try await syncService.fetchAppleDeviceStatus(laneId: targetLane)
         guard !Task.isCancelled, !isCloudSelected, appleStatusLaneId == targetLane else { return }
@@ -751,6 +826,74 @@ struct WorkIosDeviceToolTabView: View {
     } catch {
       actionError = error.localizedDescription
     }
+  }
+}
+
+private enum WorkIosPhonePreviewLinkKind {
+  case expoGo
+  case appDrop
+}
+
+/// Clean 1-tap "Open in Expo Go" + "Open AppDrop / Install" action card surfaced
+/// inside DAEX Mobile whenever the lane has an active Expo preview tunnel or
+/// AppDrop share link — actual links are fetched on tap via controller-only
+/// `apple.previewLink`, keeping `apple.status` secret-free.
+private struct WorkIosPhonePreviewActionsBar: View {
+  let expoPreview: AppleDeviceStatusExpoPreview?
+  let appDropShare: AppleDeviceStatusAppDropShare?
+  let busy: Bool
+  let onOpenExpoGo: () -> Void
+  let onOpenAppDrop: () -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 8) {
+        if let expoPreview {
+          Button {
+            onOpenExpoGo()
+          } label: {
+            Label("Open in Expo Go", systemImage: "arrow.up.forward.app.fill")
+              .font(.subheadline.weight(.semibold))
+              .frame(maxWidth: .infinity)
+              .padding(.vertical, 9)
+              .padding(.horizontal, 12)
+          }
+          .disabled(busy)
+          .buttonStyle(ADEKitButtonStyle(tone: expoPreview.compatibleWithAppStoreExpoGo == false ? .neutral : .accent))
+          .accessibilityLabel("Open \(expoPreview.projectName ?? "this app") in Expo Go")
+        }
+
+        if let appDropShare {
+          Button {
+            onOpenAppDrop()
+          } label: {
+            Label(expoPreview == nil ? "Open AppDrop / Install" : "Install on iPhone", systemImage: "square.and.arrow.down.fill")
+              .font(.subheadline.weight(.semibold))
+              .frame(maxWidth: .infinity)
+              .padding(.vertical, 9)
+              .padding(.horizontal, 12)
+          }
+          .disabled(busy)
+          .buttonStyle(ADEKitButtonStyle(tone: expoPreview == nil || expoPreview?.compatibleWithAppStoreExpoGo == false ? .accent : .neutral))
+          .accessibilityLabel("Install \(appDropShare.appName ?? "this app") on your iPhone via AppDrop")
+        }
+      }
+
+      if expoPreview?.compatibleWithAppStoreExpoGo == false,
+         let mismatch = expoPreview?.mismatchReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+         !mismatch.isEmpty {
+        Text(mismatch)
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .padding(10)
+    .background(ADEColor.cardBackground.opacity(0.92), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .strokeBorder(ADEColor.border.opacity(0.65), lineWidth: 0.75)
+    )
   }
 }
 

@@ -303,6 +303,9 @@ import {
   type IosSimulatorService,
 } from "../../desktop/src/main/services/ios/iosSimulatorService";
 import { readAppStoreConnectCredentialHere } from "../../desktop/src/main/services/appStoreConnect/ascProcess";
+import { APPDROP_VAULT_KIND } from "../../desktop/src/main/services/apple/appDropShareProvider";
+import { buildCloudUnsignedIpaForRuntime } from "../../desktop/src/main/services/adeActions/registry";
+import { getSharedExpoMetroTunnelHost } from "./services/sync/expoMetroTunnelHost";
 import {
   createAppControlService,
   type AppControlService,
@@ -2651,6 +2654,10 @@ export async function createAdeRuntime(args: {
       const own = deviceKey ? accountSettingsStore?.get(ACCOUNT_SCOPE_ALL, deviceKey) : undefined;
       return own ?? accountSettingsStore?.get(ACCOUNT_SCOPE_ALL, key);
     };
+    // Late-bound chat session lookup. agentChatService is created after
+    // iosSimulatorService & appControlService below, so closures read this
+    // holder at call time (including plan-mode checks for cloud unsigned .ipa).
+    const agentChatServiceHolder: { current: ReturnType<typeof createAgentChatService> | null } = { current: null };
     const iosSimulatorService = chatOnlyRuntime
       ? null
       : createIosSimulatorService({
@@ -2728,6 +2735,28 @@ export async function createAdeRuntime(args: {
         }),
         // Lane-device cleanup and idle power-off for this project.
         backgroundMaintenance: true,
+        appDropVault: accountVaultStore
+          ? {
+            get: (key) => accountVaultStore.get(ACCOUNT_SCOPE_ALL, APPDROP_VAULT_KIND, key) ?? null,
+            set: (key, value) => accountVaultStore.set(ACCOUNT_SCOPE_ALL, APPDROP_VAULT_KIND, key, value),
+          }
+          : null,
+        getAppDropAccountId: () => accountAuthService.getStatus().userId ?? null,
+        cloudUnsignedIpa: ({ laneId, ...buildArgs }) => {
+          const laneWorktree = laneId ? laneService.getLaneWorktreePath(laneId) : null;
+          return buildCloudUnsignedIpaForRuntime(
+            {
+              projectRoot: laneWorktree ?? projectRoot,
+              logger,
+              accountAuthService,
+              accountVaultStore,
+              accountSettingsStore,
+              agentChatService: agentChatServiceHolder.current,
+            },
+            buildArgs,
+          );
+        },
+        expoTunnelBridge: getSharedExpoMetroTunnelHost(),
       });
     teardown.push(() => iosSimulatorService?.dispose());
     // An archived or deleted lane lets go of its local and cloud previews.
@@ -2770,11 +2799,6 @@ export async function createAdeRuntime(args: {
         appleStreamRelay.dispose();
       });
     }
-    // Late-bound chat session lookup. agentChatService is created after
-    // appControlService below, so we capture a holder that the resolveLaneId
-    // closure reads at call time. The chat session store lives in agentChatService
-    // (getSessionSummary), not in sessionService (which holds terminal sessions).
-    const agentChatServiceHolder: { current: ReturnType<typeof createAgentChatService> | null } = { current: null };
     // `built_in_browser` is hosted by the desktop's Electron main process (the
     // browser pane owns a WebContentsView). The runtime daemon proxies calls
     // through `<adeHome>/sock/desktop-bridge.sock`; if no desktop is running,

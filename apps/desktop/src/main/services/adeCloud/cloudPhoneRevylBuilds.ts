@@ -23,6 +23,7 @@ import {
   type CloudPhoneReleaseInput,
   type CloudPhoneRunInput,
   type CloudPhoneToolAnswer,
+  type CloudPhoneUnsignedIpaBuilt,
 } from "./cloudPhoneDriver";
 import { BRAND } from "../../../shared/brand";
 
@@ -558,5 +559,34 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
     return { ok: true, job, buildNumber, seconds: ended.seconds };
   }
 
-  return { buildOnRunner, buildApp, buildLog, releaseOnRunner };
+  /**
+   * An unsigned ARM64 device `.ipa` built on Revyl's remote macOS runner with
+   * ZERO Apple Developer account and ZERO Cloud iPhone minutes spent. Returns
+   * the signed artifact download URL from `build.download_url`.
+   */
+  async function unsignedIpaOnRunner(account: string | null, input: CloudPhoneRunInput): Promise<CloudPhoneUnsignedIpaBuilt> {
+    const key = await uploadSource(account, input.project, undefined, { unsigned_ipa: true });
+    if (key === "phone_builds") throw new CloudPhoneError("The cloud unsigned .ipa build couldn't start. Try again.", "build_failed");
+    const raw = await accountCall(account, "build.unsigned_ipa", {
+      ...sourceBuildArgs(key, input),
+    }, { timeoutMs: SLOW_CALL_MS });
+    if (raw.status >= 400) throw refusedError(raw);
+    const started = parseJson(raw) ?? {};
+    const job = started.build_job_id;
+    if (typeof job !== "string") throw new CloudPhoneError("The cloud unsigned .ipa build didn't start.", "build_failed");
+    ctx.logger?.info?.("cloud_phone.unsigned_ipa_started", { job });
+    const ended = await waitForJob(account, job, "Building unsigned .ipa");
+    if (!ended.ok) return { ok: false, job, answer: ended.answer };
+    const version = typeof ended.status.version_id === "string" ? ended.status.version_id : null;
+    if (!version) return { ok: false, job, answer: textAnswer("The unsigned .ipa build finished but produced no downloadable artifact.", true) };
+    const dlRaw = await accountCall(account, "build.download_url", { version_id: version }, { timeoutMs: SLOW_CALL_MS });
+    if (dlRaw.status >= 400) throw refusedError(dlRaw);
+    const dlBody = parseJson(dlRaw) ?? {};
+    const downloadUrl = typeof dlBody.download_url === "string" && dlBody.download_url.startsWith("https://") ? dlBody.download_url : null;
+    if (!downloadUrl) return { ok: false, job, answer: textAnswer("The unsigned .ipa build finished but returned no download URL.", true) };
+    const bundleId = typeof dlBody.bundle_id === "string" ? dlBody.bundle_id : null;
+    return { ok: true, job, version, downloadUrl, bundleId, seconds: ended.seconds };
+  }
+
+  return { buildOnRunner, buildApp, buildLog, releaseOnRunner, unsignedIpaOnRunner };
 }

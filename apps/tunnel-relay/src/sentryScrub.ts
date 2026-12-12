@@ -54,6 +54,7 @@ const URL_QUERY = /((?:[a-z][a-z0-9+.-]*:\/\/|\/)[^\s?"'<>]*)\?[^\s"'<>]*/gi;
 // `/hooks/<id>/<token>`. A Worker's own request URL, route and span names hold
 // those paths, so they are rewritten wherever they appear.
 const RELAY_KEY_PATH = /\/(host|connect|prewarm|machines)\/[^\s/?#"']+/g;
+const RELAY_EXPO_PATH = /\/e\/[^\s/?#"']+\/[^\s/?#"']+/g;
 const RELAY_HOOK_PATH = /\/hooks\/(?!(?:register|events|ack|subscribe)(?:[/?#\s"']|$))[^\s/?#"']+\/[^\s/?#"']+/g;
 
 // Object keys whose values are never sent, whatever object they sit in.
@@ -62,7 +63,7 @@ const SENSITIVE_KEY = /token|secret|passw|authorization|cookie|api[_-]?key|crede
 
 export function scrubString(value: string): string {
   let out = value.replace(URL_QUERY, "$1?[redacted]");
-  out = out.replace(RELAY_KEY_PATH, "/$1/[key]").replace(RELAY_HOOK_PATH, "/hooks/[id]/[token]");
+  out = out.replace(RELAY_KEY_PATH, "/$1/[key]").replace(RELAY_EXPO_PATH, "/e/[key]/[token]").replace(RELAY_HOOK_PATH, "/hooks/[id]/[token]");
   for (const pattern of SECRET_PATTERNS) out = out.replace(pattern, REDACTED);
   return out;
 }

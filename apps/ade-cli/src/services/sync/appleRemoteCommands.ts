@@ -7,6 +7,7 @@ import {
   parseForeignCallerSessionId,
   remoteAgentHolderLabel,
 } from "../../../../desktop/src/shared/runtimeClientNames";
+import { getSharedExpoMetroTunnelHost } from "./expoMetroTunnelHost";
 
 /**
  * `apple.*` remote commands — the Apple device environment, as a phone or a
@@ -228,6 +229,21 @@ export type AppleStatusPayload = {
    * installed-simulator list, which the phone would pay for on cellular and
    * never read.
    */
+  /** Printable, secret-free Expo preview availability on this lane (actual URLs come from controller-only `apple.previewLink`). */
+  expoPreview?: {
+    active: boolean;
+    sdkMajor: number | null;
+    projectName: string | null;
+    compatibleWithAppStoreExpoGo: boolean | null;
+    mismatchReason: string | null;
+  } | null;
+  /** Printable, secret-free AppDrop share availability on this lane (actual URL comes from controller-only `apple.previewLink`). */
+  appDropShare?: {
+    available: boolean;
+    appName: string | null;
+    version: string | null;
+    updatedAt: string;
+  } | null;
   raw?: unknown;
 };
 
@@ -332,6 +348,8 @@ export function buildAppleStatusPayload(laneId: string, status: unknown): AppleS
     owner: ownerSessionId
       ? { chatSessionId: ownerSessionId, chatTitle: null }
       : null,
+    expoPreview: getSharedExpoMetroTunnelHost().getLanePreviewStatus(laneId),
+    appDropShare: getSharedExpoMetroTunnelHost().getLaneAppDropShareStatus(laneId),
   };
 }
 
@@ -382,6 +400,9 @@ const APPLE_UNGUARDED_METHODS: ReadonlySet<string> = new Set([
   "getDuoModel",
   "getStatus",
   "listDevices",
+  "listPhysicalDevices",
+  "expoCheckPhysicalCompat",
+  "shareCrashes",
   "listLaunchTargets",
   "getStreamStatus",
   "getDeviceSession",
@@ -490,6 +511,16 @@ export function createAppleRemoteCommandHandlers(deps: {
         const raw = await service.getStatus({ laneId });
         const status = await withOwnerTitle(buildAppleStatusPayload(laneId, raw));
         return payload.full === true ? { ...status, raw } : status;
+      },
+    },
+    {
+      // Controller-only: returns bearer-bearing ephemeral Expo Metro preview
+      // URLs and private AppDrop install links when the phone user taps Open.
+      action: "apple.previewLink" as SyncRemoteCommandAction,
+      policy: { viewerAllowed: false, controllerAllowed: true },
+      handler: async (payload) => {
+        const laneId = laneOf(payload, "apple.previewLink");
+        return getSharedExpoMetroTunnelHost().getLanePreviewLinks(laneId);
       },
     },
     {
@@ -742,6 +773,7 @@ export function createAppleRemoteCommandHandlers(deps: {
 
 export const APPLE_REMOTE_COMMAND_ACTIONS = [
   "apple.status",
+  "apple.previewLink",
   "apple.streamTicket",
   "apple.input",
   "apple.invoke",

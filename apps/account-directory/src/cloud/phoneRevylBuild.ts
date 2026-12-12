@@ -74,7 +74,7 @@ export const APP_UPLOAD_SESSIONS_PER_APP = 3;
  * A build's own steps in the account's workspace, with or without a phone up
  * (`routeRevylBuild`). `build.install` is the phone's (`routeRevylCall`).
  */
-const WORKSPACE_BUILD_ACTIONS = new Set(["build.upload_url", "build.start", "build.release", "build.status", "build.logs", ...APP_ACTIONS]);
+const WORKSPACE_BUILD_ACTIONS = new Set(["build.upload_url", "build.start", "build.release", "build.unsigned_ipa", "build.download_url", "build.status", "build.logs", ...APP_ACTIONS]);
 /** A build action that runs in the account's workspace, whether or not a phone is up. */
 export const isRevylBuildAction = (action: unknown): boolean => typeof action === "string" && WORKSPACE_BUILD_ACTIONS.has(action);
 /** Revyl's words for a build that finished, whichever way (`build.status`'s `status`). */
@@ -574,18 +574,26 @@ export async function dropEndedReleaseSecrets(env: CloudEnv, workspace: Workspac
  * or grows its Revyl spend, for good. Answers the claim's id, or null while
  * another build runs.
  */
-export async function claimBuild(env: CloudEnv, workspace: WorkspaceRow, phoneId: string | null, now: number, onEnded: (end: RevylBuildEnd, job: string) => Promise<void>): Promise<string | null> {
+export async function claimBuild(
+  env: CloudEnv,
+  workspace: WorkspaceRow,
+  phoneId: string | null,
+  now: number,
+  onEnded: (end: RevylBuildEnd, job: string) => Promise<void>,
+  reservedSeconds = 0,
+): Promise<string | null> {
   const userId = workspace.user_id;
   const lapse = (where: string, ...binds: unknown[]) => env.DB.prepare(`update cloud_phone_builds set ended_at = ?, status = 'lapsed',
       seconds = min(?, max(0, ? - started_at) / 1000)
     where user_id = ? and ended_at is null and ${where}`).bind(now, REVYL_BUILD_MAX_SECONDS, now, userId, ...binds).run();
   await lapse("job = 'unknown' and started_at <= ?", now - BUILD_UNKNOWN_HOLD_MS);
   await dropEndedReleaseSecrets(env, workspace);
+  const initialSeconds = Math.max(0, Math.min(REVYL_BUILD_MAX_SECONDS, Math.floor(reservedSeconds)));
   const claim = async (): Promise<string | null> => {
     const id = crypto.randomUUID();
-    const made = await env.DB.prepare(`insert into cloud_phone_builds (id, user_id, provider, job, started_at, phone_id)
-      select ?, ?, 'revyl', 'unknown', ?, ? where not exists (select 1 from cloud_phone_builds where user_id = ? and ended_at is null)`)
-      .bind(id, userId, now, phoneId, userId).run();
+    const made = await env.DB.prepare(`insert into cloud_phone_builds (id, user_id, provider, job, started_at, seconds, phone_id)
+      select ?, ?, 'revyl', 'unknown', ?, ?, ? where not exists (select 1 from cloud_phone_builds where user_id = ? and ended_at is null)`)
+      .bind(id, userId, now, initialSeconds, phoneId, userId).run();
     return (made.meta?.changes ?? 0) === 1 ? id : null;
   };
   const claimed = await claim();
@@ -664,15 +672,18 @@ export async function startOnRunner(
   claim: string,
   recipe: Record<string, unknown>,
   sourceKey: string,
-  options: { clean?: boolean } = {},
+  options: { clean?: boolean; timeoutSeconds?: number } = {},
 ): Promise<{ answer: RevylAnswer; refused: boolean }> {
+  const timeoutSeconds = typeof options.timeoutSeconds === "number" && Number.isFinite(options.timeoutSeconds)
+    ? Math.max(60, Math.min(REVYL_BUILD_MAX_SECONDS, Math.floor(options.timeoutSeconds)))
+    : REVYL_BUILD_MAX_SECONDS;
   const answer = await workspaceJson(env, workspace, "POST", "/apps/remote", {
     body: {
       build_definition_hash: await sha256Hex(JSON.stringify(recipe)),
       git_branch_name: "ade",
       recipe,
       source: { key: sourceKey, type: "archive" },
-      timeout_seconds: REVYL_BUILD_MAX_SECONDS,
+      timeout_seconds: timeoutSeconds,
       ...(options.clean ? { clean_build: true } : {}),
     },
     timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
@@ -717,10 +728,11 @@ export async function routeRevylBuild(
   userId: string,
   body: Record<string, unknown>,
   now: number,
-  { phoneId, mayBuild, mayRelease, onEnded }: {
+  { phoneId, mayBuild, mayRelease, mayUnsignedIpa, onEnded }: {
     phoneId: string | null;
     mayBuild: () => Promise<Response | null>;
     mayRelease: () => Promise<Response | null>;
+    mayUnsignedIpa?: () => Promise<Response | null>;
     onEnded: (end: RevylBuildEnd, job: string) => Promise<void>;
   },
 ): Promise<Response> {
@@ -739,7 +751,11 @@ export async function routeRevylBuild(
     return json(answer.body ?? {}, answer.status);
   }
   if (action !== "build.upload_url" && action !== "build.start" && !APP_ACTIONS.has(action)) return fail("bad_request", `${action || "That"} isn't a cloud iPhone action.`, 400);
-  const refused = action === "build.upload_url" && args.release === true ? await mayRelease() : await mayBuild();
+  const refused = action === "build.upload_url" && args.release === true
+    ? await mayRelease()
+    : action === "build.upload_url" && args.unsigned_ipa === true && mayUnsignedIpa
+      ? await mayUnsignedIpa()
+      : await mayBuild();
   if (refused) return refused;
   const place = await revylBuildWorkspace(env, userId, now);
   if (place instanceof Response) return place;

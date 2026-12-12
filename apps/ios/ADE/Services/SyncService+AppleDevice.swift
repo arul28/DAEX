@@ -63,6 +63,29 @@ extension SyncService {
     }
   }
 
+  /// Whether the lane's machine supports fetching controller-only Expo/AppDrop preview links.
+  func supportsApplePreviewLinks(laneId: String) -> Bool {
+    appleCommandDescriptor("apple.previewLink", laneId: laneId)?.policy.allowsPhone == true
+  }
+
+  /// Fetches the lane's live Expo Go preview URL and AppDrop install link on demand
+  /// (controller-only so bearer URLs never appear in viewer-readable `apple.status`).
+  func fetchApplePreviewLinks(laneId: String) async throws -> ApplePreviewLinks {
+    let trimmed = laneId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard supportsApplePreviewLinks(laneId: trimmed) else {
+      throw appleUnsupportedError("Opening phone preview links requires a newer \(Brand.name) on the Mac.")
+    }
+    return try decode(
+      try await sendCommand(
+        action: "apple.previewLink",
+        args: ["laneId": trimmed],
+        disconnectOnTimeout: false,
+        timeoutNanoseconds: Self.workToolsRequestTimeoutNanoseconds
+      ),
+      as: ApplePreviewLinks.self
+    )
+  }
+
   /// The lane's device, app, stream, recording and owner, as one snapshot.
   ///
   /// `disconnectOnTimeout: false` for the same reason `fetchWorkToolsLaneState`
