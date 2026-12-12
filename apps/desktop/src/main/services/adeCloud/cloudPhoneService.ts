@@ -338,6 +338,7 @@ export function createLazyCloudPhoneApp(
       packedTarDigest: () => (archive.packedTarDigest ??= pack().then(readDigest)),
       bundleName: path.basename(appPath),
       bundleId: options.bundleId ?? null,
+      ...(options.stillWanted ? { stillWanted: options.stillWanted } : {}),
     },
     resolvedDigest: async () =>
       (await archive.digest?.catch(() => null))

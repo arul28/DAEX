@@ -987,8 +987,11 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       const packed = await input.app.pack();
       const after = before ? await input.app.packedTarDigest() : null;
       const folder = nomacAppFolder(before && before === after ? before : packed.sha256);
+      // A call stopped meanwhile (an Expo preview closed) sends nothing more: checked before each step.
+      input.app.stillWanted?.();
       const placed = await uploadPacked(phone, packed, folder, "the app");
       const app = placedAppBundle(placed, folder, input.app.bundleName);
+      input.app.stillWanted?.();
       const answer = await tool(phone, "app_control", { action: "install", app }, "Installing the app");
       const installedId = bundleIdOf(answer.text);
       const expectedId = input.app.bundleId;

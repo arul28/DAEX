@@ -779,6 +779,11 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     await driver.install(phone, { app: { ...appOf("a".repeat(64)), packedTarDigest: async () => "b".repeat(64) } });
     expect(fetched).toEqual([`app-${"a".repeat(32)}`, `app-${"b".repeat(32)}`, `app-${"a".repeat(32)}`, `app-${"0".repeat(32)}`]);
     expect(installs).toBe(4);
+    // A call stopped after its pack (an Expo preview closed while its contents were read) sends nothing.
+    const stop = new Error("stopped");
+    await expect(driver.install(phone, { app: { ...appOf("8".repeat(64)), stillWanted: () => { throw stop; } } })).rejects.toBe(stop);
+    expect(fetched).toHaveLength(4);
+    expect(installs).toBe(4);
 
     // A relative answer under this archive's folder is the same bundle; an id with "bundle" inside a word is still its id.
     answerFetch = (folder) => ({ root: `/work/${folder}`, app: "Demo.app" });
