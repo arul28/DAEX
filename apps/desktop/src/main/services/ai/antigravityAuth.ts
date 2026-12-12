@@ -278,7 +278,7 @@ const KEYRING_CACHE_MS = 30_000;
  */
 const KEYRING_TIMEOUT_CACHE_MS = 10 * 60_000;
 /** `present: null`: the check itself failed (timeout, missing command), so nobody knows. */
-let keyringCache: { at: number; ttlMs: number; present: boolean | null } | null = null;
+let keyringCache: { at: number; ttlMs: number; present: boolean | null; createdAtMs: number | null } | null = null;
 let keyringInFlight: Promise<boolean> | null = null;
 /** Bumped when the cache is dropped: a check started before then must not refill it. */
 let keyringGeneration = 0;
@@ -288,7 +288,46 @@ let keyringGeneration = 0;
  * exits 44, errSecItemNotFound). Any other failure is unknown, never absent:
  * an absent answer can let ADE drop a copied login from the account.
  */
-type PresenceProbe = { command: string; args: string[]; present: (stdout: string) => boolean; notFoundExit?: number };
+type PresenceProbe = {
+  command: string;
+  args: string[];
+  present: (stdout: string) => boolean;
+  notFoundExit?: number;
+  /** When the item was created, from the same attribute-only answer (macOS `cdat`); null when it does not say. */
+  createdAtMs?: (stdout: string) => number | null;
+};
+
+/**
+ * The `cdat` attribute of a `security find-generic-password` answer (no `-w`,
+ * so attributes only and no prompt): `"cdat"<timedate>=0x… "20261212093350Z\000"`.
+ * UTC; null when absent or malformed.
+ *
+ * Uses `cdat` (creation time) rather than `mdat` (modification time): agy's
+ * go-keyring saves refreshed hourly access tokens via `security add-generic-password -U`,
+ * which moves `mdat` every hour on the same account while preserving `cdat`.
+ * Signing out and signing in again deletes and recreates the item, advancing `cdat`.
+ */
+export function parseKeychainCreatedAtMs(stdout: string): number | null {
+  const match = /"cdat"<timedate>=(?:0x[0-9A-Fa-f]+\s+)?"(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})Z/.exec(stdout);
+  if (!match) return null;
+  const [, y, mo, d, h, mi, sec] = match.map(Number) as [number, number, number, number, number, number, number];
+  const at = Date.UTC(y, mo - 1, d, h, mi, sec);
+  return Number.isFinite(at) ? at : null;
+}
+
+/**
+ * Parse `cmdkey /list` output for a specific target name.
+ *
+ * `cmdkey /list:<target>` echoes `<target>` in its header even when `* NONE *`
+ * is returned, so we query `/list` without a filter and match actual credential
+ * target lines (both `LegacyGeneric:target=<target>` from go-keyring and plain
+ * `<target>` across any Windows UI language).
+ */
+export function hasWindowsCmdkeyTarget(stdout: string, target: string): boolean {
+  const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const linePattern = new RegExp(`^\\s*[^:]+:\\s*(?:LegacyGeneric:target=)?${escaped}\\s*$`, "i");
+  return stdout.split(/\r?\n/).some((line) => linePattern.test(line));
+}
 
 /** How to ask this OS whether the item exists, without reading its secret. */
 function keyringPresenceProbe(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): PresenceProbe | null {
@@ -299,16 +338,18 @@ function keyringPresenceProbe(platform: NodeJS.Platform, env: NodeJS.ProcessEnv)
       args: ["find-generic-password", "-s", ANTIGRAVITY_KEYCHAIN_SERVICE, "-a", ANTIGRAVITY_KEYRING_USER],
       present: () => true,
       notFoundExit: 44,
+      createdAtMs: parseKeychainCreatedAtMs,
     };
   }
   if (platform === "win32") {
     const systemRoot = env.SystemRoot ?? env.SYSTEMROOT ?? "C:\\Windows";
-    // `cmdkey` lists the matching credential's target and type, not its
-    // secret. Its words are localized; the target name is not.
+    // `cmdkey /list` lists credential targets without reading secrets. Never
+    // pass `/list:<target>`: cmdkey echoes `<target>` in its header even when
+    // `* NONE *` is returned.
     return {
       command: path.join(systemRoot, "System32", "cmdkey.exe"),
-      args: [`/list:${target}`],
-      present: (stdout) => stdout.toLowerCase().includes(target),
+      args: ["/list"],
+      present: (stdout) => hasWindowsCmdkeyTarget(stdout, target),
     };
   }
   if (platform === "linux") {
@@ -340,13 +381,14 @@ export function antigravityKeyringItemExists(
   if (!probe) return Promise.resolve(false);
   const generation = keyringGeneration;
   const asked = new Promise<boolean>((resolve) => {
-    execFile(probe.command, probe.args, { timeout: 2_000, windowsHide: true, maxBuffer: 64 * 1024 }, (error, stdout) => {
+    execFile(probe.command, probe.args, { timeout: 2_000, windowsHide: true, maxBuffer: 512 * 1024 }, (error, stdout) => {
       const present = !error ? probe.present(String(stdout ?? ""))
         : probe.notFoundExit !== undefined && error.code === probe.notFoundExit ? false
           : null;
       const ttlMs = error?.killed ? KEYRING_TIMEOUT_CACHE_MS : KEYRING_CACHE_MS;
+      const createdAtMs = present === true ? probe.createdAtMs?.(String(stdout ?? "")) ?? null : null;
       if (generation === keyringGeneration) {
-        keyringCache = { at: Date.now(), ttlMs, present };
+        keyringCache = { at: Date.now(), ttlMs, present, createdAtMs };
         keyringInFlight = null;
       }
       resolve(present === true);
@@ -419,6 +461,14 @@ export async function removeAntigravityKeyringItem(env: NodeJS.ProcessEnv = proc
   if (await antigravityKeyringItemExists(env, platform)) throw new Error("Antigravity's sign-in is still in the keyring.");
 }
 
+/**
+ * When the keyring item was created, from the last attribute-only check
+ * (macOS only; null elsewhere, before the first check, and when it failed).
+ */
+export function peekAntigravityKeyringCreatedAtMs(): number | null {
+  return keyringCache?.present === true ? keyringCache.createdAtMs : null;
+}
+
 /** The last keyring answer, without asking again: null before the first, and when the check failed. */
 export function peekAntigravityKeyringPresent(): boolean | null {
   return keyringCache ? keyringCache.present : null;
@@ -474,12 +524,65 @@ export function pointAntigravitySettingsAtGoogle(): "unchanged" | "switched" | "
   return "switched";
 }
 
+/** The email in the CLI's token file, kept per (mtime, size); never the token itself. */
+let tokenFileEmailCache: { file: string; mtimeMs: number; size: number; email: string | null } | null = null;
+
+/** The `email` claim of a JWT's payload, without checking its signature (a label, not a credential). */
+function jwtEmail(token: unknown): string | null {
+  const payload = typeof token === "string" ? token.split(".")[1] : undefined;
+  if (!payload) return null;
+  try {
+    const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as { email?: unknown } | null;
+    return typeof claims?.email === "string" && claims.email.trim() ? claims.email.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The Google address of the CLI's file-store sign-in (`{ exists, email }`):
+ * `id_token_email` (agy on Windows), else the `email` claim of its `id_token`
+ * (macOS and Linux). A single plain file stat/read, never the keyring. Only
+ * the address is kept, cached on the file's mtime and size; the parsed token
+ * goes out of scope here and is never logged.
+ */
+export function readAntigravityTokenFileEmail(): { exists: boolean; email: string | null } {
+  const file = path.join(antigravityCliDir(), ANTIGRAVITY_TOKEN_FILE);
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(file);
+  } catch {
+    tokenFileEmailCache = null;
+    return { exists: false, email: null };
+  }
+  if (tokenFileEmailCache && tokenFileEmailCache.file === file
+    && tokenFileEmailCache.mtimeMs === stat.mtimeMs && tokenFileEmailCache.size === stat.size) {
+    return { exists: true, email: tokenFileEmailCache.email };
+  }
+  let email: string | null = null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { id_token_email?: unknown; id_token?: unknown } | null;
+    const direct = typeof parsed?.id_token_email === "string" ? parsed.id_token_email.trim() : "";
+    email = direct || jwtEmail(parsed?.id_token);
+  } catch {
+    email = null;
+  }
+  tokenFileEmailCache = { file, mtimeMs: stat.mtimeMs, size: stat.size, email };
+  return { exists: true, email };
+}
+
+/** Drop the cached token-file address (an account switch: the next read parses the file again). */
+export function clearAntigravityTokenFileEmailCache(): void {
+  tokenFileEmailCache = null;
+}
+
 /** Forget the cached answers so the next status read after a sign-in is fresh. */
 export function invalidateAntigravityAuthCache(): void {
   keyringCache = null;
   keyringInFlight = null;
   keyringGeneration += 1;
   settingsCache = null;
+  tokenFileEmailCache = null;
 }
 
 export type AntigravityCredentialState = {

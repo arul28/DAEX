@@ -6,7 +6,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CloudPhoneCallRequest, CloudPhoneStart, CloudPhoneState } from "../../../../../account-directory/src/cloud/contract";
 import type { CloudProvider } from "./cloudProvider";
-import { createCloudPhoneService } from "./cloudPhoneService";
+import { createCloudPhoneService, createLazyCloudPhoneApp } from "./cloudPhoneService";
 import type { CloudPhoneHeld } from "./cloudPhoneDriver";
 import { createNomacDriver, isNomacJobStillRunning, pageManifestEntries } from "./cloudPhoneNomacDriver";
 import { createRevylDriver } from "./cloudPhoneRevylDriver";
@@ -157,25 +157,12 @@ describe("ADE Cloud iPhone: an app registered in parts", () => {
       return new Response(null, { status: 404 });
     }) as unknown as typeof fetch;
     const service = createCloudPhoneService({ provider: async () => client, whyNoProvider: async () => null, fetch: s3 });
-    // The archives it packs go to a private temp folder, so what is left there after is this install's alone.
-    const temp = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-phone-parts-tmp-"));
-    const tempEnv = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
-    let leftovers: string[] = [];
 
     try {
-      process.env.TMPDIR = process.env.TEMP = process.env.TMP = temp;
       await service.installApp({ appPath: app }).catch(() => null);
-      leftovers = fs.readdirSync(temp);
     } finally {
-      for (const [key, value] of Object.entries(tempEnv)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
       fs.rmSync(dir, { recursive: true, force: true });
-      fs.rmSync(temp, { recursive: true, force: true });
     }
-    // The install failed (no phone) after the .zip was packed and sent: no archive outlives it.
-    expect(leftovers).toEqual([]);
 
     const size = Number(actions.find(({ action }) => action === "build.app_upload")?.body.file_size);
     const parts = Math.ceil(size / PART);
@@ -1219,5 +1206,257 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("Revyl control launch skips settledScreen hierarchy polling when skipSettle is true", async () => {
+    const calledActions: string[] = [];
+    const driver = createRevylDriver({
+      fetcher: (async () => new Response(null, { status: 204 })) as typeof fetch,
+      touched: () => {},
+      client: async () => ({
+        account: "acct",
+        phoneCall: async (req: CloudPhoneCallRequest) => {
+          calledActions.push(req.action);
+          if (req.action === "proxy.launch") {
+            return { status: 200, type: "application/json", body: Buffer.from(JSON.stringify({ success: true })) };
+          }
+          return { status: 200, type: "application/json", body: Buffer.from(JSON.stringify({ elements: [] })) };
+        },
+      }) as unknown as CloudProvider,
+    });
+    const phone: CloudPhoneHeld = {
+      provider: "revyl",
+      phoneId: "rev_1",
+      renewBy: Date.now() + 60_000,
+      device: "iphone",
+      minutes: { included: 60, used: 0, left: 60 },
+      checkedAt: Date.now(),
+      account: "acct",
+      points: null,
+    };
+
+    const answer = await driver.control(phone, { action: "launch", app: "host.exp.Exponent", args: ["--initialUrl", "exp://127.0.0.1:8081"], skipSettle: true });
+    expect(answer.failed).toBe(false);
+    expect(calledActions).toEqual(["proxy.launch"]);
+  });
+
+  it("per-slot isolation: stopping slot A does not abort slot B operations, and holders() reports every active slot", async () => {
+    let releaseSlotAStop!: () => void;
+    const slotAStopGate = new Promise<void>((resolve) => { releaseSlotAStop = resolve; });
+    const phonesBySlot = new Map<string, CloudPhoneStart["phone"]>();
+    const startTimes = new Map<string, number>();
+
+    const client = {
+      account: "acct-slot-iso",
+      async phoneState(input?: { slot?: string }): Promise<CloudPhoneState> {
+        const slot = input?.slot ?? "default";
+        return {
+          access: "on",
+          minutes: { included: 100, used: 0, left: 100 },
+          phone: phonesBySlot.get(slot) ?? null,
+        };
+      },
+      async phoneStart(input?: { slot?: string; maxMinutes?: number }): Promise<CloudPhoneStart> {
+        const slot = input?.slot ?? "default";
+        if (input?.maxMinutes !== undefined) startTimes.set(slot, input.maxMinutes);
+        const phone: CloudPhoneStart["phone"] = {
+          id: `phone-${slot}`,
+          state: "ready",
+          device: "iphone",
+          readyAt: Date.now(),
+          queueUntil: null,
+          endReason: null,
+          stopNotice: null,
+          provider: "revyl",
+          slot,
+          idleSeconds: 300,
+        };
+        phonesBySlot.set(slot, phone);
+        return { phone, reused: false, token: { token: "", expiresAt: Date.now() + 3_600_000 }, minutes: { included: 100, used: 0, left: 100 }, apiBase: "", provider: "revyl" };
+      },
+      async phoneStop(input?: { slot?: string }) {
+        const slot = input?.slot ?? "default";
+        if (slot === "slot-a") await slotAStopGate;
+        phonesBySlot.delete(slot);
+        return { stopped: true };
+      },
+    } as unknown as CloudProvider;
+
+    const service = createCloudPhoneService({
+      provider: async () => client,
+      whyNoProvider: async () => null,
+      fetch: (async () => new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch,
+    });
+
+    await service.withStartApproval(
+      async () => ({ counted: () => {}, release: () => {}, maxMinutes: 12 }),
+      () => service.start({ slot: "slot-a", approval: { by: "agent", chatSessionId: "chat-a" } } as Parameters<typeof service.start>[0]),
+    );
+    await service.start({ slot: "slot-b", approval: { by: "agent", chatSessionId: "chat-b" } } as Parameters<typeof service.start>[0]);
+
+    // Spend-cap maxMinutes was forwarded to phoneStart on slot-a.
+    expect(startTimes.get("slot-a")).toBe(12);
+    // holders() returns both active slots, and holder(slot) scopes strictly.
+    expect(service.holders().map((h) => [h.slot, h.chatSessionId]).sort()).toEqual([
+      ["slot-a", "chat-a"],
+      ["slot-b", "chat-b"],
+    ]);
+    expect(service.holder("slot-b")?.chatSessionId).toBe("chat-b");
+
+    // Stopping slot-a (in-flight!) must NOT block or fail slot-b's expoPreview preflight with phone_stopped.
+    const stoppingA = service.stop({ slot: "slot-a" });
+    await expect(service.expoPreview({ slot: "slot-b", root: "/nonexistent-path-for-preflight" })).rejects.toMatchObject({ code: "bad_request" });
+    // Meanwhile slot-a itself IS rejected with phone_stopped while stopping!
+    await expect(service.expoPreview({ slot: "slot-a", root: os.tmpdir() })).rejects.toMatchObject({ code: "phone_stopped" });
+    releaseSlotAStop();
+    await stoppingA;
+    service.dispose();
+  });
+
+  it("createLazyCloudPhoneApp avoids double-packing and removes temp .zip archives on cleanup", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-lazy-pack-"));
+    dirs.push(dir);
+    const zipFile = path.join(dir, "expo-go.zip");
+    let tarCalls = 0;
+    let zipCalls = 0;
+
+    const lazy = createLazyCloudPhoneApp(path.join(dir, "ExpoGo.app"), {
+      packAppImpl: async () => {
+        tarCalls += 1;
+        throw new Error("should not pack .tar.gz for Revyl");
+      },
+      packAppZipImpl: async () => {
+        zipCalls += 1;
+        fs.writeFileSync(zipFile, "zip-payload");
+        return { file: zipFile, size: 11, sha256: "abc123" };
+      },
+      appDigestImpl: async () => "digest-expo-58",
+    });
+
+    // Revyl path reads digest and packs .zip only — never touches .tar.gz.
+    expect(await lazy.app.digest()).toBe("digest-expo-58");
+    const zipped = await lazy.app.packZip();
+    expect(zipped.file).toBe(zipFile);
+    expect(fs.existsSync(zipFile)).toBe(true);
+    expect(await lazy.app.packedDigest()).toBe("digest-expo-58");
+    expect(tarCalls).toBe(0);
+    expect(zipCalls).toBe(1);
+
+    await lazy.cleanup();
+    expect(fs.existsSync(zipFile)).toBe(false);
+  });
+
+  it("cancels in-flight slot start on concurrent stop, rejects mismatched device on same slot, and respects allowAutoExtend", async () => {
+    let releaseStart!: () => void;
+    let markStartEntered!: () => void;
+    let startGate = new Promise<void>((resolve) => { releaseStart = resolve; });
+    let startEntered = new Promise<void>((resolve) => { markStartEntered = resolve; });
+    const stoppedIds: string[] = [];
+    const phonesBySlot = new Map<string, CloudPhoneStart["phone"]>();
+    let extendCalls: Array<{ phoneId?: string; auto?: boolean }> = [];
+    let guardCalls = 0;
+    let allowExtend = false;
+    let markGuardCalled!: () => void;
+    let guardCalled = new Promise<void>((resolve) => { markGuardCalled = resolve; });
+    let markExtendCalled!: () => void;
+    const extendCalled = new Promise<void>((resolve) => { markExtendCalled = resolve; });
+
+    const client = {
+      account: "acct-race",
+      async phoneState(input?: { slot?: string }): Promise<CloudPhoneState> {
+        const slot = input?.slot ?? "default";
+        return { access: "on", minutes: { included: 100, used: 0, left: 100 }, phone: phonesBySlot.get(slot) ?? null };
+      },
+      async phoneStart(input?: { slot?: string; device?: string }): Promise<CloudPhoneStart> {
+        const slot = input?.slot ?? "default";
+        if (slot === "slot-race" || slot === "slot-mismatch") {
+          markStartEntered();
+          await startGate;
+        }
+        // Start slot-ok / slot-allow near the 2-hour deadline so `maybeAutoExtend` actually invokes `allowAutoExtend`.
+        const nearDeadline = slot === "slot-ok" || slot === "slot-allow";
+        const phone: CloudPhoneStart["phone"] = {
+          id: `phone-${slot}`,
+          state: "ready",
+          device: input?.device ?? "iphone",
+          readyAt: nearDeadline ? Date.now() - 115 * 60_000 : Date.now(),
+          queueUntil: null,
+          endReason: null,
+          stopNotice: null,
+          provider: "revyl",
+          slot,
+          idleSeconds: 300,
+        };
+        phonesBySlot.set(slot, phone);
+        return {
+          phone,
+          reused: false,
+          token: { token: "", expiresAt: Date.now() + 3_600_000 },
+          minutes: { included: 100, used: 0, left: 100 },
+          apiBase: "",
+          provider: "revyl",
+        };
+      },
+      async phoneStop(input?: { phoneId?: string; slot?: string }) {
+        if (input?.phoneId) stoppedIds.push(input.phoneId);
+        if (input?.slot) phonesBySlot.delete(input.slot);
+        return { stopped: true };
+      },
+      async phoneExtend(input?: { phoneId?: string; auto?: boolean }) {
+        extendCalls.push({ phoneId: input?.phoneId, auto: input?.auto });
+        markExtendCalled();
+        return { phoneId: input?.phoneId ?? "phone-default", extendedMinutes: 60, maxEndAt: Date.now() + 7_200_000 };
+      },
+      async phoneCall() {
+        return { status: 200, type: "application/json", body: Buffer.from(JSON.stringify({ elements: [] })) };
+      },
+    } as unknown as CloudProvider;
+
+    const service = createCloudPhoneService({
+      provider: async () => client,
+      whyNoProvider: async () => null,
+      allowAutoExtend: () => {
+        guardCalls += 1;
+        markGuardCalled();
+        return allowExtend;
+      },
+    });
+
+    // Race stop(slot-race) against an in-flight phoneStart: late-arriving phone must be stopped by exact ID.
+    const starting = service.start({ slot: "slot-race", device: "iphone" });
+    await startEntered;
+    const stopPromise = service.stop({ slot: "slot-race" });
+    releaseStart();
+    await expect(starting).rejects.toMatchObject({ code: "phone_stopped" });
+    await stopPromise;
+    expect(stoppedIds).toContain("phone-slot-race");
+
+    // Concurrent start on the same slot requesting a different device rejects with phone_running.
+    startGate = new Promise<void>((resolve) => { releaseStart = resolve; });
+    startEntered = new Promise<void>((resolve) => { markStartEntered = resolve; });
+    const primary = service.start({ slot: "slot-mismatch", device: "iphone" });
+    await startEntered;
+    const mismatched = service.start({ slot: "slot-mismatch", device: "iphone-duo" });
+    releaseStart();
+    await primary;
+    await expect(mismatched).rejects.toMatchObject({ code: "phone_running" });
+
+    // Verify allowAutoExtend: false is actually reached near the deadline and suppresses phoneExtend.
+    allowExtend = false;
+    await service.start({ slot: "slot-ok", device: "iphone" });
+    await service.look({ slot: "slot-ok" });
+    await guardCalled;
+    expect(guardCalls).toBe(1);
+    expect(extendCalls).toEqual([]);
+
+    // Control case: allowAutoExtend: true proceeds to call phoneExtend with auto: true.
+    allowExtend = true;
+    guardCalled = new Promise<void>((resolve) => { markGuardCalled = resolve; });
+    await service.start({ slot: "slot-allow", device: "iphone" });
+    await service.look({ slot: "slot-allow" });
+    await extendCalled;
+    expect(guardCalls).toBe(2);
+    expect(extendCalls).toEqual([{ phoneId: "phone-slot-allow", auto: true }]);
+    service.dispose();
   });
 });

@@ -11,7 +11,7 @@
  * choice. Shared between the main process's account-scope merge and the
  * renderer's environment filter so the two never disagree about one number.
  */
-import type { UsageAccount, UsageWindow } from "./types";
+import type { UsageAccount, UsageProvider, UsageWindow } from "./types";
 import type { AdeUsageLiveEnvironment, UsageAccountMachine } from "./types/usage";
 import { windowLabel } from "./usageWindowPresentation";
 
@@ -123,6 +123,12 @@ export type PeerLiveQuota = {
   label: string;
   windows: UsageWindow[];
   accounts: UsageAccount[];
+  /**
+   * Providers the peer started a read for on this request and will answer on
+   * the next pull (Antigravity runs agy, which takes seconds). Absent from an
+   * older peer, which reads as none.
+   */
+  pending?: UsageProvider[];
 };
 
 /** Whether the machine that took a reading could still read the login. */

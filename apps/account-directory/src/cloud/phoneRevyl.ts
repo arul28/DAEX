@@ -50,8 +50,6 @@ import { accountRules, logCloud, reportCloudFailure, type CloudEnv } from "./sto
 export const REVYL_MICROS_PER_SECOND = 1_000;
 /** Revyl's idle stop takes 300 to 900 seconds. */
 const MIN_IDLE_SECONDS = CLOUD_PHONE_PROVIDER_IDLE_SECONDS.revyl;
-/** `start_device`'s `run_config.diagnostics_mode` (Revyl's CLI: `fast` or `standard`, absent means standard). */
-const REVYL_DIAGNOSTICS_MODE = "standard";
 
 /** ADE's phone names as Revyl's models (`GET /execution/device-targets`). */
 const REVYL_DEVICES: Record<CloudPhoneDevice, { model: string; os: string }> = {
@@ -334,10 +332,10 @@ async function startRevylPhone(
       idle_timeout_seconds: Math.max(MIN_IDLE_SECONDS, idleSeconds),
       device_model: target.model,
       os_version: target.os,
-      // Standard capture keeps the app data state `device_state/*` reads (Revyl's `fast` mode drops it).
-      // Said explicitly so a changed provider default never silently turns those reads off; an older
-      // Revyl backend accepts the field and ignores it.
-      run_config: { diagnostics_mode: REVYL_DIAGNOSTICS_MODE },
+      // Request standard diagnostics capture so live network, perf, and `device_state` samplers are enabled.
+      run_config: {
+        diagnostics_mode: "standard",
+      },
     },
     idempotencyKey: options.idempotencyKey,
     timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
@@ -630,6 +628,7 @@ const PROXY_ACTIONS: Record<string, "GET" | "POST"> = {
   network_requests: "GET",
   accessibility_audit: "GET",
   accessibility_settings: "GET",
+  device_state: "GET",
   "device_state/list": "GET",
   tap: "POST",
   double_tap: "POST",

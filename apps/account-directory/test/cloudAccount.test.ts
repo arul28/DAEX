@@ -8575,35 +8575,6 @@ describe("ADE Cloud iPhone", () => {
     expect(stoppedIds).toContain("ses_excess");
   });
 
-  it("starts a Revyl phone with standard diagnostics, so its app data state stays readable", async () => {
-    seedPhoneAccount({ plan: "paid", paid_plan: "pro", stripe_status: "active", included_milli: 200_000 });
-    harness.env.CLOUD_PHONE_ACCESS = "all";
-    harness.env.CLOUD_PHONE_REVYL = "on";
-    harness.env.REVYL_PARTNER_API_KEY = "revyl_partner_test";
-    harness.insert("cloud_phone_beta", { user_id: OWNER, email: "revyl@example.com", added_at: clock, provider: "revyl", max_phones: 2 });
-    harness.insert("cloud_phone_revyl", { user_id: OWNER, external_id: `ade-${OWNER}`, app_id: "app_1", created_at: clock, updated_at: clock });
-    const starts: Array<Record<string, unknown>> = [];
-    const inner = harness.net.fetchStub;
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input instanceof Request ? input.url : input);
-      if (url.includes("/partner/connections/") && url.includes("/session-credentials")) {
-        return Response.json({ credential: { secret: "rev_sess_secret", expires_at: new Date(clock + 3_600_000).toISOString() } }, { status: 201 });
-      }
-      if (url.endsWith("/execution/device-sessions/active")) return Response.json({ sessions: [] });
-      if (url.endsWith("/execution/start_device")) {
-        starts.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-        return Response.json({ session_id: "rev_new", workflow_run_id: "wf_new" }, { status: 200 });
-      }
-      return inner(input, init);
-    });
-
-    await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["revyl"] });
-
-    // Revyl's `fast` mode drops app data capture, which `device_state/*` reads: the start asks for standard.
-    expect(starts).toHaveLength(1);
-    expect(starts[0]).toMatchObject({ platform: "ios", is_simulation: true, run_config: { diagnostics_mode: "standard" } });
-  });
-
   it("fails closed on Revyl active-session discovery error, rejects malformed 202 install_async, guards StoreKit across slots, and disables Expo Release fingerprint reuse", async () => {
     seedPhoneAccount({ plan: "paid", paid_plan: "pro", stripe_status: "active", included_milli: 200_000 });
     harness.env.CLOUD_PHONE_ACCESS = "all";
@@ -8710,6 +8681,100 @@ describe("ADE Cloud iPhone", () => {
     const setupCmd = String((debugRecipe.setup_steps as Array<{ command: string }>)[0]?.command ?? "");
     expect(setupCmd).toContain('ARCHIVE_ROOT="$ROOT"');
     expect(setupCmd).toContain("APP_DIR=");
+  });
+
+  it("Revyl start_device enables standard diagnostics, GET /cloud/phone reports authoritative usageTodayUtc past 10 sessions, and POST /cloud/phone honors maxMinutes cap", async () => {
+    harness.env.CLOUD_PHONE_ACCESS = "all";
+    harness.env.CLOUD_PHONE_REVYL = "on";
+    harness.env.REVYL_PARTNER_API_KEY = "revyl_partner_test";
+    harness.insert("cloud_phone_beta", { user_id: OWNER, email: "revyl@example.com", added_at: clock, provider: "revyl", max_phones: 2 });
+    harness.insert("cloud_phone_revyl", { user_id: OWNER, external_id: `ade-${OWNER}`, app_id: "app_1", created_at: clock, updated_at: clock });
+
+    let capturedStartBody: Record<string, unknown> | null = null;
+    const inner = harness.net.fetchStub;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("/partner/connections/") && url.includes("/session-credentials")) {
+        return Response.json({ credential: { secret: "rev_sess_secret", expires_at: new Date(clock + 3_600_000).toISOString() } }, { status: 201 });
+      }
+      if (url.endsWith("/execution/device-sessions/active")) {
+        return Response.json({ sessions: [] }, { status: 200 });
+      }
+      if (url.endsWith("/execution/start_device")) {
+        capturedStartBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return Response.json({ session_id: "rev_diag_1", workflow_run_id: "wf_diag_1" }, { status: 200 });
+      }
+      if (url.endsWith("/execution/device-sessions/rev_diag_1")) {
+        return Response.json({
+          id: "rev_diag_1",
+          status: "running",
+          device_model: "iPhone 18 Pro",
+          workflow_run_id: "wf_diag_1",
+          duration_seconds: 60,
+          created_at: new Date(clock).toISOString(),
+          started_at: new Date(clock).toISOString(),
+        }, { status: 200 });
+      }
+      if (url.endsWith("/execution/device/sessions/rev_diag_1/stop")) {
+        return Response.json({ ok: true, status: "stopped" }, { status: 200 });
+      }
+      return inner(input, init);
+    });
+
+    // Seed 12 ended sessions today UTC (1 min each = 12 min total) to prove usageTodayUtc isn't truncated at 10.
+    for (let i = 0; i < 12; i += 1) {
+      seedPhone(`past_${i}`, 1, clock - (i + 2) * 60_000, "ended", false);
+    }
+
+    const stateRes = await harness.send(OWNER, "GET", "/cloud/phone");
+    expect(stateRes.status).toBe(200);
+    const stateBody = await stateRes.json() as { recent?: unknown[]; usageTodayUtc?: { seconds: number; minutes: number; committedSeconds?: number; slotRemainingSeconds?: number } };
+    expect(stateBody.recent?.length).toBe(10);
+    expect(stateBody.usageTodayUtc).toEqual({ seconds: 720, minutes: 12, committedSeconds: 720, slotRemainingSeconds: 0 });
+
+    // Invalid maxMinutes is strictly rejected.
+    const invalidCapRes = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["revyl"], maxMinutes: 0 });
+    expect(invalidCapRes.status).toBe(400);
+
+    // Start Revyl phone with a 15-minute spend-cap ceiling (`maxMinutes: 15`, `dailyCapMinutes: 27`).
+    const startRes = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["revyl"], maxMinutes: 15, dailyCapMinutes: 27 });
+    expect(startRes.status).toBe(200);
+    expect(capturedStartBody).toMatchObject({
+      platform: "ios",
+      is_simulation: true,
+      run_config: { diagnostics_mode: "standard" },
+    });
+    const row = harness.row("select stop_at, created_at from cloud_phones where phone_id = 'rev_diag_1'") as { stop_at: number; created_at: number };
+    expect(row.stop_at - row.created_at).toBeLessThanOrEqual(15 * 60_000 + 1_000);
+
+    // Advance 1 minute matching duration_seconds=60: 13 min elapsed + 14 min remaining = 27 min committed.
+    clock += 60_000;
+    const liveStateRes = await harness.send(OWNER, "GET", "/cloud/phone");
+    const liveState = await liveStateRes.json() as { usageTodayUtc?: { seconds: number; committedSeconds?: number; slotRemainingSeconds?: number } };
+    expect(liveState.usageTodayUtc?.committedSeconds).toBe(27 * 60);
+    expect(liveState.usageTodayUtc?.slotRemainingSeconds).toBe(14 * 60);
+
+    // Reattaching to the already-capped live slot under dailyCapMinutes=27 succeeds WITHOUT shortening stop_at.
+    const reattachRes = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["revyl"], dailyCapMinutes: 27 });
+    expect(reattachRes.status).toBe(200);
+    const rowAfterReattach = harness.row("select stop_at from cloud_phones where phone_id = 'rev_diag_1'") as { stop_at: number };
+    expect(rowAfterReattach.stop_at).toBe(row.stop_at);
+
+    // Starting a second slot concurrently under dailyCapMinutes=27 is refused atomically server-side (402 spend_cap_reached).
+    const secondSlotRes = await harness.send(OWNER, "POST", "/cloud/phone", { providers: ["revyl"], slot: "slot-b", dailyCapMinutes: 27 });
+    expect(secondSlotRes.status).toBe(402);
+
+    // Background auto-extend (`auto: true`) on a spend-capped session is refused server-side with 409 phone_at_longest.
+    const autoExtendRes = await harness.send(OWNER, "POST", "/cloud/phone/extend", { phoneId: "rev_diag_1", auto: true });
+    expect(autoExtendRes.status).toBe(409);
+
+    // Advancing past stop_at immediately rejects proxied Revyl calls with 409 phone_not_running.
+    clock += 16 * 60_000;
+    const expiredCallRes = await harness.send(OWNER, "POST", "/cloud/phone/call", {
+      phoneId: "rev_diag_1",
+      action: "proxy.device_state",
+    });
+    expect(expiredCallRes.status).toBe(409);
   });
 
   /**

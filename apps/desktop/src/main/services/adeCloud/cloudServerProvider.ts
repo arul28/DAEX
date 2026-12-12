@@ -767,12 +767,14 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       }) as CloudPhoneTunnelControlResponse;
     },
 
-    async phoneExtend(input?: { phoneId?: string; slot?: string; minutes?: number }): Promise<CloudPhoneExtendResponse> {
+    async phoneExtend(input?: { phoneId?: string; slot?: string; minutes?: number; dailyCapMinutes?: number; auto?: boolean }): Promise<CloudPhoneExtendResponse> {
       return await request("POST", CLOUD_PATHS.phoneExtend, {
         body: {
           ...(input?.phoneId ? { phoneId: input.phoneId } : {}),
           ...(input?.slot && input.slot !== "default" ? { slot: input.slot } : {}),
           ...(input?.minutes !== undefined ? { minutes: input.minutes } : {}),
+          ...(typeof input?.dailyCapMinutes === "number" && Number.isFinite(input.dailyCapMinutes) && input.dailyCapMinutes >= 1 ? { dailyCapMinutes: Math.floor(input.dailyCapMinutes) } : {}),
+          ...(input?.auto === true ? { auto: true } : {}),
         },
       }) as CloudPhoneExtendResponse;
     },
@@ -793,6 +795,8 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
           ...(input.missing ? { missing: input.missing } : {}),
           ...(input.slot && input.slot !== "default" ? { slot: input.slot } : {}),
           ...(input.strictProvider === true ? { strictProvider: true } : {}),
+          ...(typeof input.maxMinutes === "number" && Number.isFinite(input.maxMinutes) && input.maxMinutes >= 1 ? { maxMinutes: Math.floor(input.maxMinutes) } : {}),
+          ...(typeof input.dailyCapMinutes === "number" && Number.isFinite(input.dailyCapMinutes) && input.dailyCapMinutes >= 1 ? { dailyCapMinutes: Math.floor(input.dailyCapMinutes) } : {}),
           providers: CLOUD_PHONE_PROVIDERS,
           launchValues: true,
         },

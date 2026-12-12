@@ -274,8 +274,12 @@ Cost is an estimate, but the same estimate everywhere (`usagePricing.ts`).
 index; no-op upserts skipped; 400 days kept) and the CRR pump replicates it.
 That durable copy is the floor. On top, `accountUsageLiveRefresh.ts` asks up to
 12 reachable machines (online, paired, already connected; never dials) for
-`usage.getUsageRollup` and `usage.getLiveQuota`. The brain has its own fan-out
-over the agents' connections (`cli.ts`). A machine without the methods is "too
+`usage.getUsageRollup` and `usage.getLiveQuota`. Both the brain (`cli.ts`) and
+the desktop window (`registerIpc.ts` → `main.ts` pushing into
+`usage.applyPeerLiveQuota`) run this fan-out. When a peer starts an on-demand
+Antigravity read, `usage.getLiveQuota` returns immediately with
+`pending: ["antigravity"]`, and the caller schedules bounded ~8 s follow-up
+pulls to collect the fresh reading. A machine without the methods is "too
 old to share usage". Failures are per machine and never empty the page. Both
 tables are in `MOBILE_CHANGESET_EXCLUDED_TABLES`.
 
@@ -622,8 +626,11 @@ directory (`POST /usage-research/daily`; contract
   `--machine` / `--all-machines` read others. `daex usage refresh [--history]`,
   `daex usage stats [--by …] [--provider P --model M]`, `daex usage prices`.
   The DAEX MCP tool `usage_limits` runs the same read.
-- **iOS** reads `usage.getQuotaSnapshot` and refreshes with `usage.refreshQuota`
-  (bounded, no Keychain prompts), caches per host, and never receives
-  credentials. Older hosts show update guidance.
+- **iOS** reads `usage.getQuotaSnapshot`, notifies demand with
+  `usage.noteQuotaDemand` (with a bounded follow-up read), and refreshes with
+  `usage.refreshQuota` (bounded, no Keychain prompts), caches per host, and
+  never receives credentials. Older hosts show update guidance.
 - **Web**: `usage.liveReadings()` is false when no computer answers; the band
-  says limits show while a computer is on.
+  says limits show while a computer is on. Opening usage sends
+  `usage.noteQuotaDemand` with a bounded follow-up read so on-demand providers
+  refresh without a push stream.

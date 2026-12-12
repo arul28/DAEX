@@ -787,11 +787,29 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       try {
         if (subset.size <= SYNC_INLINE_MAX) {
           const data = await fs.promises.readFile(subset.file);
-          for (let offset = 0; offset < data.length; offset += SYNC_INLINE_CHUNK) {
-            const put = await nomacPutBlob(phone, subset.sha256, data.length, offset, data.subarray(offset, Math.min(offset + SYNC_INLINE_CHUNK, data.length)));
-            if (isGone(put)) throw new CloudPhoneGoneError();
-            if (put.status < 200 || put.status >= 300) throw failureOf(put, "Uploading changed project files");
-          }
+          const offsets: number[] = [];
+          for (let offset = 0; offset < data.length; offset += SYNC_INLINE_CHUNK) offsets.push(offset);
+          let nextChunk = 0;
+          let goneError: CloudPhoneGoneError | null = null;
+          let firstError: unknown = null;
+          const uploadWorker = async () => {
+            while (nextChunk < offsets.length && !goneError && !firstError) {
+              const offset = offsets[nextChunk++]!;
+              try {
+                const put = await nomacPutBlob(phone, subset.sha256, data.length, offset, data.subarray(offset, Math.min(offset + SYNC_INLINE_CHUNK, data.length)));
+                if (isGone(put)) throw new CloudPhoneGoneError();
+                if (put.status < 200 || put.status >= 300) throw failureOf(put, "Uploading changed project files");
+              } catch (error) {
+                if (error instanceof CloudPhoneGoneError) goneError ??= error;
+                else firstError ??= error;
+                return;
+              }
+            }
+          };
+          await Promise.all(Array.from({ length: Math.min(4, offsets.length) }, uploadWorker));
+          // Always prioritize CloudPhoneGoneError deterministically so fresh-phone recovery is never masked by a concurrent 5xx.
+          if (goneError) throw goneError;
+          if (firstError) throw firstError;
           archive = { blob: subset.sha256 };
         } else {
           const link = await nomac(phone, "POST", "/sync/upload", { size: subset.size, sha256: subset.sha256 });

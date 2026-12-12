@@ -5145,6 +5145,16 @@ export type CloudPhoneState = {
    * from an older server.
    */
   chatUse?: CloudPhoneChatUse;
+  /**
+   * Authoritative total Cloud iPhone usage today (UTC) across ALL sessions of
+   * this account (never truncated to `CLOUD_PHONE_RECENT_SHOWN`).
+   * `committedSeconds` adds remaining allotted time of all currently live slots
+   * and pending start reservations so daily spend caps cannot be exceeded by
+   * extensions or concurrent starts. `slotRemainingSeconds` is the remaining
+   * allotted time of the requested slot's live phone (so reattaching to an
+   * already-committed slot does not double-count itself). Absent from an older server.
+   */
+  usageTodayUtc?: { seconds: number; minutes: number; committedSeconds?: number; slotRemainingSeconds?: number };
 };
 
 /**

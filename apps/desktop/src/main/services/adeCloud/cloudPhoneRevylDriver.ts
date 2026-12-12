@@ -14,7 +14,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { PNG } from "pngjs";
-import { CLOUD_PHONE_DEFAULT_SLOT, withoutPhoneProviderNames } from "../../../../../account-directory/src/cloud/contract";
+import { withoutPhoneProviderNames } from "../../../../../account-directory/src/cloud/contract";
 import { isPathInside } from "../shared/pathCompare";
 import { CloudProviderError } from "./cloudProvider";
 import {
@@ -234,16 +234,6 @@ function sinceMs(value: string | undefined): number | null {
   const match = value ? /^(\d+)\s*([smh])$/i.exec(value.trim()) : null;
   if (!match) return null;
   return Number(match[1]) * ({ s: 1_000, m: 60_000, h: 3_600_000 } as const)[match[2]!.toLowerCase() as "s" | "m" | "h"];
-}
-
-/**
- * A `device_state/*` refusal meaning this phone can't read app state at all: a device without the
- * route (a bare 404/405/501) or a session started without app data capture. Revyl's own refusals
- * (an unknown snapshot, a bad query) keep their words.
- */
-function deviceStateUnsupported(status: number, message: string): boolean {
-  if (/not captured/i.test(message)) return true;
-  return (status === 404 || status === 405 || status === 501) && (!message.trim() || /^(not found|method not allowed|not implemented)\.?$/i.test(message.trim()));
 }
 
 /** The samples' summary: average and peak CPU, memory, and the frame rate. */
@@ -873,6 +863,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
           // Its launch arguments and env values are for this launch only: the app restarts with them.
           const failure = await act(phone, "launch", { bundle_id: id, ...launchValues(input) }, command());
           if (failure) return done(failure, `Launching ${id}`);
+          if (input.skipSettle) return textAnswer(`Launched ${id}.`);
           return textAnswer(`Launched ${id}.\n\n${await settledScreen(phone)}`);
         }
         case "terminate": {
@@ -1140,7 +1131,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
           : typeof body.not_audited_reason === "string"
             ? body.not_audited_reason
             : status || "missing audit status";
-        return textAnswer(`Accessibility audit did not run: ${withoutPhoneProviderNames(reason)}.`, true);
+        return textAnswer(`Accessibility audit did not run: ${withoutPhoneProviderNames(reason).replace(/\.+$/, "")}.`, true);
       }
       if (!Array.isArray(body.findings)) {
         return textAnswer("Accessibility audit failed: the cloud iPhone returned no findings array.", true);
@@ -1221,53 +1212,98 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
 
     async deviceState(phone, input) {
       const cmd = command();
-      const asJson = (body: Record<string, unknown>): CloudPhoneToolAnswer => textAnswer(JSON.stringify(body, null, 2));
-      // One answer per call: a refusal, or the phone's own `success: false`, is this command's failed
-      // answer, never a thrown error mid-call; a phone that can't read app state says so plainly.
-      const stateCall = async (action: string, body: Record<string, unknown> | undefined, label: string, render: (body: Record<string, unknown>) => CloudPhoneToolAnswer): Promise<CloudPhoneToolAnswer> => {
-        const raw = await call(phone, action, body, { cmd });
-        if (raw.status >= 400) {
-          const { message } = refusalOf(raw);
-          if (deviceStateUnsupported(raw.status, message)) {
-            const slot = phone.slot && phone.slot !== CLOUD_PHONE_DEFAULT_SLOT ? ` --slot ${phone.slot}` : "";
-            return textAnswer(`${label} failed: this ${BRAND.CLOUD_NAME} iPhone can't read app state. Stop it (${BRAND.CLI} apple stop${slot}) and start a new one.`, true);
+      const failureReasonOf = (body: Record<string, unknown>): string => {
+        const direct = [body.error, body.detail, body.message]
+          .find((value): value is string => typeof value === "string" && value.trim().length > 0);
+        if (direct) return withoutPhoneProviderNames(direct.trim()).replace(/\.+$/, "");
+        if (body.error && typeof body.error === "object" && !Array.isArray(body.error)) {
+          const nested = (body.error as { message?: unknown; detail?: unknown }).message ?? (body.error as { detail?: unknown }).detail;
+          if (typeof nested === "string" && nested.trim().length > 0) {
+            return withoutPhoneProviderNames(nested.trim()).replace(/\.+$/, "");
           }
-          return textAnswer(`${label} failed: ${message || `the cloud iPhone answered ${raw.status}`}.`, true);
         }
-        const answer = parseJson(raw) ?? {};
-        if (answer.success === false) {
-          const err = typeof answer.error === "string" && answer.error ? withoutPhoneProviderNames(answer.error) : "the phone reported a failure";
-          return textAnswer(`${label} failed: ${err}.`, true);
+        if (Array.isArray(body.detail)) {
+          const msgs = body.detail
+            .map((item) => (item && typeof item === "object" ? (item as { msg?: unknown }).msg : item))
+            .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+            .map((item) => withoutPhoneProviderNames(item.trim()));
+          if (msgs.length) return msgs.join("; ").replace(/\.+$/, "");
         }
-        return render(answer);
+        if (Array.isArray(body.errors)) {
+          const joined = body.errors
+            .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+            .map((item) => withoutPhoneProviderNames(item.trim()))
+            .join("; ");
+          if (joined) return joined.replace(/\.+$/, "");
+        }
+        return "the phone reported a failure";
+      };
+      const samplerHint = (err: string): string =>
+        /sampler not running/i.test(err)
+          ? " Install and launch an app on the cloud iPhone first (or restart the session if it was started before diagnostics were enabled)."
+          : "";
+      const formatResult = (body: Record<string, unknown>, label: string): CloudPhoneToolAnswer => {
+        if (body.success === false) {
+          const err = failureReasonOf(body);
+          return textAnswer(`${label} failed: ${err}.${samplerHint(err)}`, true);
+        }
+        return textAnswer(JSON.stringify(body, null, 2));
+      };
+      const runDeviceState = async (fn: () => Promise<CloudPhoneToolAnswer>, label: string): Promise<CloudPhoneToolAnswer> => {
+        try {
+          return await fn();
+        } catch (error) {
+          if (error instanceof CloudPhoneError && /sampler not running/i.test(error.message)) {
+            const cleaned = withoutPhoneProviderNames(error.message).replace(/\.+$/, "");
+            return textAnswer(`${label} failed: ${cleaned}.${samplerHint(cleaned)}`, true);
+          }
+          throw error;
+        }
       };
       switch (input.action) {
-        case "list":
-          return stateCall("proxy.device_state/list", undefined, "Listing device state", (body) => {
+        case "list": {
+          return runDeviceState(async () => {
+            const body = await callJson(phone, "proxy.device_state/list", undefined, { cmd });
+            if (body.success === false) return formatResult(body, "Listing device state");
             const defaults = Array.isArray(body.userdefaults) ? body.userdefaults : [];
             const sqlite = Array.isArray(body.sqlite) ? body.sqlite : [];
             const lines: string[] = [];
             if (defaults.length) lines.push(`UserDefaults (${defaults.length}):\n${JSON.stringify(defaults, null, 2)}`);
             if (sqlite.length) lines.push(`SQLite (${sqlite.length}):\n${JSON.stringify(sqlite, null, 2)}`);
             return textAnswer(lines.length ? lines.join("\n\n") : "No app UserDefaults or SQLite files found.");
-          });
-        case "snapshot":
-          return stateCall("proxy.device_state/snapshot", {}, "Taking state snapshot", (body) => {
+          }, "Listing device state");
+        }
+        case "snapshot": {
+          return runDeviceState(async () => {
+            const body = await callJson(phone, "proxy.device_state/snapshot", {}, { cmd });
+            if (body.success === false) return formatResult(body, "Taking state snapshot");
             const id = typeof body.snapshot_id === "string" ? body.snapshot_id : "";
-            return id ? textAnswer(`Captured device state snapshot: ${id}`) : asJson(body);
-          });
-        case "diff":
+            return textAnswer(id ? `Captured device state snapshot: ${id}` : JSON.stringify(body, null, 2));
+          }, "Taking state snapshot");
+        }
+        case "diff": {
           if (!input.snapshotId) return textAnswer("diff requires snapshotId.", true);
-          return stateCall("proxy.device_state/diff", { snapshot_id: input.snapshotId }, "Diffing device state", asJson);
+          return runDeviceState(async () => {
+            const body = await callJson(phone, "proxy.device_state/diff", { snapshot_id: input.snapshotId }, { cmd });
+            return formatResult(body, "Diffing device state");
+          }, "Diffing device state");
+        }
         case "userdefaults": {
           if (!input.plistPath) return textAnswer("userdefaults requires plistPath.", true);
           const reqBody: Record<string, unknown> = { plist_path: input.plistPath, ...(input.key ? { key: input.key } : {}) };
-          return stateCall("proxy.device_state/userdefaults", reqBody, "Reading UserDefaults", (body) => textAnswer(JSON.stringify(body.value ?? body, null, 2)));
+          return runDeviceState(async () => {
+            const body = await callJson(phone, "proxy.device_state/userdefaults", reqBody, { cmd });
+            if (body.success === false) return formatResult(body, "Reading UserDefaults");
+            return textAnswer(JSON.stringify(body.value ?? body, null, 2));
+          }, "Reading UserDefaults");
         }
         case "sqlite": {
           if (!input.dbPath || !input.sql) return textAnswer("sqlite requires dbPath and sql.", true);
           const reqBody: Record<string, unknown> = { db_path: input.dbPath, sql: input.sql, params: input.params ?? [] };
-          return stateCall("proxy.device_state/sqlite/query", reqBody, "Querying SQLite", asJson);
+          return runDeviceState(async () => {
+            const body = await callJson(phone, "proxy.device_state/sqlite/query", reqBody, { cmd });
+            return formatResult(body, "Querying SQLite");
+          }, "Querying SQLite");
         }
         default:
           return textAnswer(`Unsupported device state action: ${String(input.action)}.`, true);
