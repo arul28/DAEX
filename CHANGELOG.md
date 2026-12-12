@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.144] - 2026-12-11
+
+GPT-6.3 Astra with Persistent reasoning mode and native audio on Codex 0.177.1, signed fast-layer updates on macOS and Windows, App Store Connect 1-click sign-in, DAEX Cloud iPhone v2 with Expo Go previews, and redesigned lane sharing.
+
+### Desktop and web
+
+- Codex and GPT-6.3 Astra: bumped Codex to 0.177.1, added GPT-6.3 Astra as top and default Codex model with Persistent reasoning mode toggle, native audio attachments, and Codex 0.174+ realtime voice preferences (#3253).
+- Signed fast-layer updates: privileged daex-ui origin, locked Electron fuses, permanent Brain stub, signed JS layers in CI, macOS and Windows fast-layer appliers, origin storage migration, and 410 relaunch fixes (#3194, #3205, #3211, #3215, #3220, #3221, #3226, #3229, #3242, #3246).
+- App Store Connect and Cloud iPhone: 1-click Apple ID sign-in, multi-team binding, daex asc integration, Revyl and NoMac v2 engine, reverse tunnels, Expo Go Fast Refresh previews, offline starters, and signed Mac-less releases (#3217, #3218, #3219, #3228, #3230, #3231, #3235, #3243, #3248, #3251).
+- Lane sharing, chat, usage and reliability: share links and join requests, runaway tab isolation, live sign-in persistence across app switches, Antigravity quota families, OpenCode Go and Zen usage fixes, GitHub rate-limit and ETag hardening, managed chat links, and Free Models fixes (#3189, #3192, #3197, #3198, #3200, #3201, #3202, #3203, #3204, #3206, #3207, #3208, #3209, #3212, #3213, #3214, #3216, #3222, #3224, #3227, #3232, #3233, #3241, #3244, #3245, #3247, #3249, #3250, #3252, #3254).
+
+### iOS
+
+- Added GPT-6.3 Astra as top Codex model with Persistent reasoning mode toggle, iOS sign-in recovery, and mobile skill and machine-targeting parity (#3198, #3243, #3253, #3254).
+
 ## [1.2.143] - 2026-12-10
 
 A team board for agent swarms and teams, audio, video and PDF attachments for every agent, one-click agent features, safer and quieter updates, and DAEX Cloud computers that wake only for real work.
@@ -3080,7 +3095,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.143...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.144...HEAD
+[1.2.144]: https://github.com/arul28/DAEX/compare/v1.2.143...v1.2.144
 [1.2.143]: https://github.com/arul28/DAEX/compare/v1.2.142...v1.2.143
 [1.2.142]: https://github.com/arul28/DAEX/compare/v1.2.141...v1.2.142
 [1.2.141]: https://github.com/arul28/DAEX/compare/v1.2.140...v1.2.141

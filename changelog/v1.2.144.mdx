@@ -1,0 +1,40 @@
+---
+title: "v1.2.144"
+description: "Release notes for DAEX v1.2.144, December 11, 2026"
+---
+
+DAEX 1.2.144 adds GPT-6.3 Astra with Persistent reasoning mode and native audio attachments on Codex 0.177.1, introduces signed fast-layer updates on macOS and Windows, upgrades DAEX Cloud iPhone and App Store Connect, and redesigns lane sharing.
+
+## New
+
+- GPT-6.3 Astra is now the top and default Codex model on Codex app-server 0.177.1, with a dedicated Persistent reasoning mode switch under the effort slider, native audio attachments, and updated Codex realtime voice preferences (#3253).
+- Signed fast JS layers update macOS and Windows builds quickly without a full shell reinstall, backed by locked Electron fuses and a privileged daex-ui origin (#3194, #3205, #3211, #3220, #3221, #3246).
+- First-class App Store Connect integration adds 1-click Apple ID sign-in, multi-team binding, Settings management, and the daex asc CLI and skill (#3230, #3248, #3218).
+- DAEX Cloud iPhone runs on the Revyl and NoMac v2 engine with reverse tunnels for local services, Expo Go Fast Refresh previews, offline Expo and SwiftUI starters, debug tools, and signed App Store releases without a Mac (#3217, #3219, #3228, #3231, #3235, #3251).
+- Lane sharing adds share links, join requests, GitHub invites, guest wake, and a redesigned Share UI (#3189, #3213).
+
+## Improved
+
+- Managed chats appear under Managing with a single Reporting-to link on child chats, batched subagent cards show live titles, and sidebar rows use a tighter two-line layout (#3207, #3222, #3232).
+- Antigravity shows both quota families and per-model effort pickers, and fallback models and Settings page memory persist across computers (#3233, #3244).
+- Usage popover tiles, strips, and OpenCode Go and Zen meters are aligned, refreshed, and show saved key emails cleanly (#3241, #3247, #3250, #3252).
+- GitHub API reads cancel abandoned work, reuse ETags across brain restarts, and pause briefly on secondary rate limits (#3204, #3212).
+- Mobile skills, CLI machine targeting, and managed asc and expo-skills pins are aligned across desktop and mobile (#3243).
+
+## Fixed
+
+- In-progress sign-ins stay alive across app switches and reconnects, and device sign-ins end cleanly with their Clerk session (#3201, #3254).
+- Runaway browser tabs are isolated from freezing DAEX desktop, and browser viewports stay steady during remote driving (#3214, #3249).
+- Answering a card after a DAEX Cloud sleep behaves like a normal reply, woken computers keep agents ready, and cloud lanes auto-attach cleanly (#3209, #3216, #3245).
+- Prompt composer boxes stop overlapping, runaway agents are blocked, and Free Models cover images, PDFs, and wider fallbacks without wasted ad slots (#3203, #3208, #3224).
+- Fast-layer updates migrate origin storage cleanly, run workers from dist outputs, retry patch downloads, and handle 410 relaunches (#3215, #3226, #3229, #3242).
+- CTO state no longer outlives its home, test runs can no longer restart the host DAEX service, invite pills open a dialog, and onboarding and analytics tracking are fixed (#3192, #3197, #3198, #3200, #3202, #3206, #3227).
+
+## Windows
+
+- Signed fast-layer JS updates are supported on Windows alongside macOS (#3246).
+
+## iOS
+
+- Added GPT-6.3 Astra as the top Codex model with the Persistent reasoning mode toggle and updated Codex model defaults (#3253).
+- Updated iOS sign-in recovery, auth persistence across app switches, and mobile skill and machine-targeting parity (#3198, #3243, #3254).
