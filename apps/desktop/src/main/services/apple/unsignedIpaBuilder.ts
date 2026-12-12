@@ -7,6 +7,8 @@ import { promisify } from "node:util";
 import { BRAND } from "../../../shared/brand";
 import { markExpected } from "../../../shared/expectedError";
 import { detectExpoProject } from "../expo/expoProjectDetect";
+import { appleWorkspacePath } from "./appleWorkspace";
+import { parseAppDropLink } from "./appDropShareProvider";
 import { parseApplicationBuildSettings } from "./applePhysicalDevice";
 
 const execFileAsync = promisify(execFile);
@@ -426,6 +428,35 @@ export async function buildUnsignedIpaLocally(
   };
 }
 
+function unsignedIpaRoute(preferCloud: boolean, platform: NodeJS.Platform) {
+  return platform === "darwin" && !preferCloud ? "local-mac" : "cloud";
+}
+
+/** A read-only preview. Automatic link reuse depends on the built bundle ID. */
+export function previewAppleShare(projectRoot: string, args: {
+  path?: string | null;
+  ipaPath?: string | null;
+  scheme?: string | null;
+  configuration?: string | null;
+  preferCloud?: boolean;
+  forceNewLink?: boolean;
+  updateLink?: string | null;
+}) {
+  const appRoot = appleWorkspacePath(projectRoot, args.path ?? ".");
+  const ipaPath = args.ipaPath != null ? appleWorkspacePath(projectRoot, args.ipaPath, "file") : null;
+  const dropId = args.updateLink ? parseAppDropLink(args.updateLink).id : null;
+  return {
+    dryRun: true,
+    machine: os.hostname(),
+    projectRoot,
+    appRoot,
+    ipaPath,
+    route: ipaPath ? "prebuilt" : unsignedIpaRoute(args.preferCloud === true, process.platform),
+    target: args.forceNewLink ? "new link" : dropId ? `update ${dropId}` : "reuse by bundle ID or create",
+    ...(!ipaPath ? { scheme: args.scheme ?? null, configuration: args.configuration ?? "Release" } : {}),
+  };
+}
+
 /**
  * Builds an unsigned ARM64 device `.ipa`: runs locally on macOS (0 cloud
  * credits) unless `preferCloud` is set, and delegates to DAEX Cloud's Revyl
@@ -436,7 +467,7 @@ export async function buildUnsignedIpa(
   options: UnsignedIpaBuilderOptions = {},
 ): Promise<UnsignedIpaBuildResult> {
   const platform = options.platform ?? process.platform;
-  if (platform === "darwin" && !input.preferCloud) {
+  if (unsignedIpaRoute(input.preferCloud === true, platform) === "local-mac") {
     return buildUnsignedIpaLocally(input, options);
   }
   if (!options.cloudBuild) {

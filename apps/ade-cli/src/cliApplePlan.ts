@@ -17,6 +17,7 @@ export type ApplePlanParsedArgs = {
   intent: MobilePlanIntent;
   ask: boolean;
   path: string | null;
+  projectRoot?: string;
   laneId: string | null;
   planId: string | null;
   timeoutMs: number | null;
@@ -29,7 +30,10 @@ const PLAN_LEADING_VALUE_FLAGS = new Set([
   "--path",
   "--plan",
   "--project-root",
+  "--root",
   "--machine",
+  "-m",
+  "--machine-project",
   "--timeout-ms",
 ]);
 
@@ -44,6 +48,7 @@ export function applePlanHelpText(): string {
     "Options:",
     "  --ask             If a real choice or credit cost is involved, post a clean question card and wait for the pick",
     "  --path <dir>      Target a specific app subfolder in a monorepo",
+    "  --project-root <dir>  Plan from this project folder",
     "  --lane <id>       Lane ID (defaults to current chat/worktree lane)",
     "  --plan <planId>   Check whether a previous plan is still fresh (`plan_stale` + fresh plan if facts changed)",
     "  --timeout-ms <ms> How long `--ask` waits for an answer",
@@ -71,7 +76,13 @@ export function isApplePlanCommand(command: readonly string[]): boolean {
       }
       continue;
     }
-    return token.toLowerCase() === "plan";
+    const verb = token.toLowerCase();
+    // A share preview is a read-only plan as well. Refuse explicit machine
+    // selection before device routing can strip it or wake a remote host.
+    if (verb !== "plan" && !(verb === "share" && rest.includes("--dry-run"))) return false;
+    const override = rest.find((arg) => /^(?:--machine(?:-project)?|-m|--all-machines)(?:=|$)/.test(arg));
+    if (override) throw new Error(`Apple ${verb === "plan" ? "plan" : "share preview"} runs here. Omit ${override.split("=")[0]}.`);
+    return true;
   }
   return false;
 }
@@ -129,6 +140,8 @@ export function parseApplePlanArgs(
   let intent: MobilePlanIntent | null = null;
   let ask = false;
   let appPath: string | null = null;
+  let projectRoot: string | undefined;
+  let explicitLane = false;
   let laneId: string | null = defaults.laneId ?? null;
   let planId: string | null = null;
   let timeoutMs: number | null = null;
@@ -138,11 +151,11 @@ export function parseApplePlanArgs(
     const eq = flag.indexOf("=");
     if (eq >= 0) {
       const val = flag.slice(eq + 1);
-      if (!val) throw new Error(`${flag.slice(0, eq)} requires a non-empty value.`);
+      if (!val.trim()) throw new Error(`${flag.slice(0, eq)} requires a non-empty value.`);
       return { value: val, nextIdx: idx };
     }
     const next = args[idx + 1];
-    if (next === undefined || next.startsWith("-")) {
+    if (!next?.trim() || next.startsWith("-")) {
       throw new Error(`${flag} requires a value.`);
     }
     return { value: next, nextIdx: idx + 1 };
@@ -158,7 +171,15 @@ export function parseApplePlanArgs(
       ask = true;
       continue;
     }
+    if (/^--(?:root|project-root)(?:=|$)/.test(token)) {
+      if (projectRoot) throw new Error("Pass one --project-root.");
+      const taken = takeValue(rawArgs, i, token);
+      projectRoot = taken.value.trim();
+      i = taken.nextIdx;
+      continue;
+    }
     if (token === "--path" || token.startsWith("--path=")) {
+      if (appPath) throw new Error("Pass one --path.");
       const taken = takeValue(rawArgs, i, token);
       appPath = taken.value.trim() || null;
       i = taken.nextIdx;
@@ -166,7 +187,9 @@ export function parseApplePlanArgs(
     }
     if (token === "--lane" || token === "--lane-id" || token.startsWith("--lane=") || token.startsWith("--lane-id=")) {
       const taken = takeValue(rawArgs, i, token);
-      laneId = taken.value.trim() || null;
+      if (explicitLane) throw new Error("Pass one --lane.");
+      explicitLane = true;
+      laneId = taken.value.trim();
       i = taken.nextIdx;
       continue;
     }
@@ -204,6 +227,7 @@ export function parseApplePlanArgs(
     intent: intent ?? "preview",
     ask,
     path: appPath,
+    ...(projectRoot ? { projectRoot } : {}),
     laneId,
     planId,
     timeoutMs,
@@ -228,6 +252,10 @@ export function formatApplePlanText(raw: unknown): string {
 
   const modeTag = plan.mode ? plan.mode.toUpperCase() : "PLAN";
   lines.push(`[${modeTag}] ${plan.intent ?? "preview"} (${plan.planId ?? "unknown"})`);
+  if (plan.facts) {
+    const { host, app } = plan.facts;
+    lines.push(`Planning on ${host.machineName || host.machineKey || "this machine"} · ${app.root ?? "No project"}`);
+  }
   if (plan.why) lines.push(plan.why);
 
   if (plan.block) {

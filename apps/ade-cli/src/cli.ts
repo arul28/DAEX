@@ -18693,6 +18693,7 @@ function buildIosSimulatorPlan(
   if (planSubArgs !== null) {
     let parsedPlan;
     try {
+      if (targetMachine) throw new CliUsageError("Apple plan runs here. Omit --machine.");
       parsedPlan = parseApplePlanArgs(planSubArgs);
     } catch (error) {
       throw new CliUsageError(error instanceof Error ? error.message : String(error));
@@ -18715,6 +18716,9 @@ function buildIosSimulatorPlan(
             intent: parsedPlan.intent,
             ask: parsedPlan.ask,
             ...(parsedPlan.path ? { path: parsedPlan.path } : {}),
+            ...(parsedPlan.projectRoot || globalProjectRoot
+              ? { projectRoot: resolveCliPathArg(parsedPlan.projectRoot ?? globalProjectRoot!) }
+              : !parsedPlan.laneId && !parsedPlan.path ? { cwd: process.cwd() } : {}),
             ...(effectiveLaneId ? { laneId: effectiveLaneId } : {}),
             ...(chatSessionId ? { chatSessionId } : {}),
             ...(parsedPlan.planId ? { planId: parsedPlan.planId } : {}),
@@ -18747,6 +18751,13 @@ function buildIosSimulatorPlan(
   const hasExplicitLaneFlag = args.some(
     (token) => token === "--lane" || token === "--lane-id" || token.startsWith("--lane=") || token.startsWith("--lane-id="),
   );
+  if (sub === "share") {
+    for (const [index, token] of args.entries()) {
+      if (!/^--(?:lane|(?:chat-)?session)(?:-id)?(?:=|$)/.test(token)) continue;
+      const value = token.includes("=") ? token.slice(token.indexOf("=") + 1) : args[index + 1];
+      if (!value?.trim() || value.startsWith("-")) throw new CliUsageError(`${token.split("=")[0]} requires a value.`);
+    }
+  }
   const claimArgs: ToolClaimArgs = sub === "claim" ? {} : readToolClaimArgs(args);
   const laneId = asString(claimArgs.laneId);
   // `--no-record` on any input verb (tap, type, swipe, tap-element, …): this

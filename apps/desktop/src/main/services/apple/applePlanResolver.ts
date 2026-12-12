@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import os from "node:os";
+import path from "node:path";
+import { applePlanWorkspace, appleWorkspacePath } from "./appleWorkspace";
 import { promisify } from "node:util";
 import {
   APPLE_PLAN_CARD_METADATA_KEY,
@@ -1689,7 +1691,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     reason: null,
   };
 
-  const plan = async (rawArgs: ApplePlanRequestArgs): Promise<MobilePlan> => {
+  const plan = async (rawArgs: ApplePlanRequestArgs & { cwd?: string; projectRoot?: string }): Promise<MobilePlan> => {
     const laneId = typeof rawArgs.laneId === "string" && rawArgs.laneId.trim() ? rawArgs.laneId.trim() : null;
     const chatSessionId = typeof rawArgs.chatSessionId === "string" && rawArgs.chatSessionId.trim()
       ? rawArgs.chatSessionId.trim()
@@ -1704,19 +1706,26 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       laneId,
       chatIosOverride,
     });
-    const explicitSubpath = (typeof rawArgs.path === "string" && rawArgs.path.trim() ? rawArgs.path.trim() : null)
-      ?? prefState.resolved.target_app?.value
-      ?? null;
-
-    // 2. Resolve lane worktree (if a laneId was supplied) before detecting app stack & capabilities!
-    const effectiveRoot = (laneId && deps.resolveLaneRoot
-      ? await deps.resolveLaneRoot(laneId).catch(() => null)
-      : null) ?? deps.projectRoot;
+    // Resolve the selected lane first. Even an explicit root must stay in it.
+    const workspace = await applePlanWorkspace(deps, laneId);
+    const effectiveRoot = appleWorkspacePath(workspace, ".");
+    const base = rawArgs.projectRoot != null ? appleWorkspacePath(workspace, rawArgs.projectRoot) : effectiveRoot;
+    const cwd = !rawArgs.path && !rawArgs.projectRoot && rawArgs.cwd != null
+      ? appleWorkspacePath(workspace, rawArgs.cwd) : null;
+    const requested = rawArgs.path ?? (cwd && cwd !== effectiveRoot ? cwd : null)
+      ?? (rawArgs.projectRoot ? null : prefState.resolved.target_app?.value) ?? null;
     const appFact = await detectAppleAppFact({
-      rootPath: effectiveRoot,
-      explicitSubpath,
+      rootPath: base,
+      explicitSubpath: requested,
       introspectDynamicConfig: deps.introspectDynamicConfig,
     });
+    // Keep generated steps portable to peers and scoped to the same checkout.
+    const relative = (dir: string) => path.relative(effectiveRoot, dir).split(path.sep).join("/") || ".";
+    const explicitSubpath = appFact.stack === "monorepo-multi-target" || !appFact.root
+      ? null : requested || appFact.root !== effectiveRoot ? relative(appFact.root) : null;
+    if (base !== effectiveRoot) {
+      for (const candidate of appFact.candidateTargets) candidate.path = relative(path.join(base, candidate.path));
+    }
 
     // 3. Gather remaining live facts in parallel (cached fleet/credit snapshots, NEVER wakes sleeping boxes)
     const [hostRaw, fleetSnap, cloudSnap, ascRaw, physicalDevices] = await Promise.all([
@@ -1782,7 +1791,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         isCloudHost: hostRaw.isCloudHost === true,
         asleepCloudLinux: hostRaw.asleepCloudLinux === true,
         machineKey: hostRaw.machineKey ?? null,
-        machineName: hostRaw.machineName ?? null,
+        machineName: hostRaw.machineName ?? os.hostname(),
         xcodeVersion: hostRaw.xcodeVersion ?? null,
         iosSdkVersion: hostRaw.iosSdkVersion ?? null,
         hasLaneSimulator: hostRaw.hasLaneSimulator === true,

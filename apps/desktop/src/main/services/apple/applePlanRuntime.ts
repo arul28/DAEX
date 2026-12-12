@@ -6,8 +6,10 @@ import {
   type ApplePlanRequestArgs,
   type AppleRequesterSurfaceKind,
   type AppleSpendConsentResource,
-  type MobilePlan,
 } from "../../../shared/applePlan";
+import { applePlanWorkspace, appleWorkspacePath } from "./appleWorkspace";
+import { previewAppleShare } from "./unsignedIpaBuilder";
+import { cloudCreditScaleOf } from "../../../shared/cloudUnitWords";
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import {
   computeCloudPhoneEligibility,
@@ -106,6 +108,12 @@ export function measureCloudIphoneMinutesTodayUtc(
   return measureAuthoritativeCloudIphoneMinutesTodayUtc(phoneStatus, nowMs);
 }
 
+/** Older status payloads only have raw Medium-hour units. */
+function shownCredits(status: CloudAccountStatus | null, units: number | undefined): number | null {
+  return units != null && Number.isFinite(units)
+    ? Math.round(units * cloudCreditScaleOf(status) * 1000) / 1000 : null;
+}
+
 export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
   const prefs = createApplePlanPrefsStore({ db: host.db });
 
@@ -153,20 +161,24 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
     }
 
     // Merge DAEX Cloud Macs from cloud.status (NEVER wakes them!)
+    const prices = new Map(cloudStatus?.pricing?.computers?.map((price) => [price.instanceId, price]));
     for (const box of cloudStatus?.lanes ?? []) {
       if (!box.mac) continue;
       const key = (box.machineKey || box.instanceId || "").trim();
       if (!key) continue;
       const running = box.state === "running" || box.mac.phase === "running";
       const existing = peers.get(key);
+      const price = prices.get(box.instanceId);
+      const offer = cloudStatus?.mac;
       peers.set(key, {
         machineKey: key,
         name: (box.name || existing?.name || "DAEX Cloud Mac").trim(),
         online: running,
         isCloudMac: true,
         sleeping: !running,
-        ratePerMin: typeof box.ratePerMinute === "number" ? box.ratePerMinute : (cloudStatus?.mac?.ratePerMinute ?? null),
-        billingNote: cloudStatus?.mac?.rate ?? null,
+        ratePerMin: price?.creditsPerMinute ?? offer?.creditsPerMinute
+          ?? shownCredits(cloudStatus, box.ratePerMinute ?? offer?.ratePerMinute),
+        billingNote: price?.price ?? offer?.rate ?? null,
         xcodeVersion: existing?.xcodeVersion ?? null,
         daexVersion: existing?.daexVersion ?? null,
       });
@@ -221,13 +233,21 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
       }
     }
 
+    // Eligibility uses raw account units. Present the balance and rates in shown credits.
+    const creditsLeft = shownCredits(cloudStatus, cloudStatus?.hours?.left);
+    const ratePerMin = cloudStatus?.pricing?.iphone?.creditsPerMinute ?? shownCredits(cloudStatus, cloudStatus?.credits?.iphonePerMinute);
+    const rateLabel = cloudStatus?.pricing?.iphone?.price
+      ?? (typeof ratePerMin === "number" && Number.isFinite(ratePerMin)
+        ? `${ratePerMin} credit${ratePerMin === 1 ? "" : "s"}/min`
+        : null);
+
     return {
       available: eligibility.available,
       kindA,
       kindB,
-      ratePerMin: eligibility.ratePerMin,
-      rateLabel: eligibility.rateLabel,
-      creditsLeft: eligibility.creditsLeft,
+      ratePerMin,
+      rateLabel,
+      creditsLeft,
       planRulesId: eligibility.planRulesId,
       slotHolder: eligibility.activeSession
         ? {
@@ -316,7 +336,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
   };
 
   return {
-    plan: async (rawArgs?: unknown): Promise<MobilePlan> => {
+    plan: async (rawArgs?: unknown) => {
       const record = asObject(rawArgs);
       const intent = isMobilePlanIntent(record.intent) ? record.intent : "preview";
       const surface = (
@@ -338,7 +358,20 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
         surface,
         ...(typeof record.timeoutMs === "number" ? { timeoutMs: record.timeoutMs } : {}),
       };
-      return await resolver.plan(args);
+      const projectRoot = typeof record.projectRoot === "string" ? record.projectRoot : undefined;
+      if (intent === "share" && record.dryRun === true) {
+        const workspace = await applePlanWorkspace(host, args.laneId ?? null);
+        return previewAppleShare(appleWorkspacePath(workspace, projectRoot ?? "."), {
+          path: args.path,
+          ipaPath: typeof record.ipaPath === "string" ? record.ipaPath : null,
+          scheme: typeof record.scheme === "string" ? record.scheme : null,
+          configuration: typeof record.configuration === "string" ? record.configuration : null,
+          preferCloud: record.preferCloud === true,
+          forceNewLink: record.forceNewLink === true,
+          updateLink: typeof record.updateLink === "string" ? record.updateLink : null,
+        });
+      }
+      return resolver.plan({ ...args, projectRoot, cwd: typeof record.cwd === "string" ? record.cwd : undefined });
     },
 
     getPlanPreferences: (rawArgs?: unknown) => {

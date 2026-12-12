@@ -133,7 +133,7 @@ export type CloudStatusComputer = {
     driveNow?: { text: string; filling: boolean; next: string | null } | null;
     unsupported: CloudComputerAction[];
   };
-  /** Credits a minute while a Mac runs (absent on Linux: `hoursRate` is per hour). */
+  /** Full price in Medium-hour units per minute. See pricing.computers for the live rate. */
   ratePerMinute?: number;
   /** The server can't wake it or send to it now (`computer_unavailable`): its sentence. */
   unavailable?: string;
@@ -217,7 +217,10 @@ export type CloudAccountStatus = {
   mac?: {
     label: string;
     shape: string;
+    /** Full price in Medium-hour units per minute, retained for older clients. */
     ratePerMinute: number;
+    /** Shown credits, at the first price in `rate` (including an applicable ad price). */
+    creditsPerMinute?: number;
     rate: string;
     timeLeft: string | null;
     startsIn: string;
@@ -283,9 +286,9 @@ export type CloudStatusPricing = {
   /** Each size's price a hour: "8 credits an hour with ads · 10 with no ads". */
   sizes: Array<{ id: CloudTierId; price: string }>;
   /** Each computer's price now, and why it has the full price while ads are on. */
-  computers: Array<{ instanceId: string; now: "ad" | "full"; price: string; reason: string | null; adUntil: string | null }>;
+  computers: Array<{ instanceId: string; now: "ad" | "full"; price: string; creditsPerMinute?: number; reason: string | null; adUntil: string | null }>;
   /** The live iPhone's price now, or null when none runs. */
-  iphone: { price: string; reason: string | null; adUntil: string | null } | null;
+  iphone: { price: string; creditsPerMinute?: number; reason: string | null; adUntil: string | null } | null;
 };
 
 function pricingStatusOf(account: CloudAccountState | null, tiers: readonly CloudTier[], words: CloudUnitWords, macIds: ReadonlySet<string> = new Set()): CloudStatusPricing | null {
@@ -294,7 +297,7 @@ function pricingStatusOf(account: CloudAccountState | null, tiers: readonly Clou
   if (!pricing || !view) return null;
   const until = (ms: number | null) => (ms != null ? new Date(ms).toISOString() : null);
   return {
-    creditScale: pricing.creditScale,
+    creditScale: words.scale,
     ads: {
       available: view.available,
       on: view.on,
@@ -307,12 +310,13 @@ function pricingStatusOf(account: CloudAccountState | null, tiers: readonly Clou
       instanceId: price.instanceId,
       now: price.now,
       // A Mac's rate comes an hour; it reads a minute.
+      ...(macIds.has(price.instanceId) ? { creditsPerMinute: cloudMacPricePerMinute(price).rateMilli * words.scale / 1000 } : {}),
       price: macIds.has(price.instanceId) ? cloudPriceNowText(cloudMacPricePerMinute(price), view, words, "minute") : cloudPriceNowText(price, view, words),
       reason: cloudFullPriceReasonLine(price, view),
       adUntil: until(price.adUntil),
     })),
     iphone: pricing.phone
-      ? { price: cloudPriceNowText(pricing.phone, view, words, "minute"), reason: cloudFullPriceReasonLine(pricing.phone, view), adUntil: until(pricing.phone.adUntil) }
+      ? { creditsPerMinute: pricing.phone.rateMilli * words.scale / 1000, price: cloudPriceNowText(pricing.phone, view, words, "minute"), reason: cloudFullPriceReasonLine(pricing.phone, view), adUntil: until(pricing.phone.adUntil) }
       : null,
   };
 }
@@ -432,6 +436,8 @@ export function buildCloudAccountStatus(input: {
   // The ADE Cloud iPhone shows only to an account that has it.
   const phone = part.phone?.access === "on" ? part.phone : null;
   const words = cloudUnitWords(account);
+  const ads = cloudAdsViewOf(account);
+  const macMilli = ads?.available && ads.on ? macOffer?.adCreditMilliPerMinute ?? macOffer?.creditMilliPerMinute : macOffer?.creditMilliPerMinute;
   return {
     canStartLane,
     credits: account ? { iphonePerMinute: words.phoneMilliPerMinute / 1000 } : null,
@@ -478,8 +484,9 @@ export function buildCloudAccountStatus(input: {
             label: macOffer.label,
             shape: cloudMacShapeText(macOffer),
             ratePerMinute: macOffer.creditMilliPerMinute / 1000,
-            rate: cloudMacRateText(macOffer, words, cloudAdsViewOf(account)),
-            timeLeft: account ? cloudMacTimeAt(macOffer, cloudHoursLeftMilli(account), cloudAdsViewOf(account)) : null,
+            creditsPerMinute: (macMilli ?? macOffer.creditMilliPerMinute) * words.scale / 1000,
+            rate: cloudMacRateText(macOffer, words, ads),
+            timeLeft: account ? cloudMacTimeAt(macOffer, cloudHoursLeftMilli(account), ads) : null,
             startsIn: CLOUD_MAC_START_WORDS,
             summary: macOffer.summary,
             keeps: macOffer.keeps,
