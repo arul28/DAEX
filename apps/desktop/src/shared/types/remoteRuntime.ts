@@ -157,6 +157,8 @@ export type RemoteRuntimeConnectResult = {
   /** What kept the machine's last update from installing (from its handshake). */
   hostUpdateBlock?: RemoteRuntimeUpdateBlock | null;
   updateInstallMode?: RemoteRuntimeUpdateInstallMode;
+  /** Whether automatic update installation is enabled on this machine. Absent from older brains or headless hosts. */
+  automaticInstall?: boolean;
   downloadUrl?: string | null;
   route?: RemoteRuntimeConnectionRoute;
   capabilities?: RemoteRuntimeCapabilities;
@@ -409,6 +411,8 @@ export type RemoteRuntimeConnectionStatus = {
   /** See `RemoteRuntimeConnectResult.hostUpdateBlock`. Live while connected; not persisted. */
   hostUpdateBlock?: RemoteRuntimeUpdateBlock | null;
   updateInstallMode?: RemoteRuntimeUpdateInstallMode;
+  /** Whether automatic update installation is enabled on this machine. Absent from older brains or headless hosts. */
+  automaticInstall?: boolean;
   downloadUrl?: string | null;
   route?: RemoteRuntimeConnectionRoute;
   capabilities?: RemoteRuntimeCapabilities;

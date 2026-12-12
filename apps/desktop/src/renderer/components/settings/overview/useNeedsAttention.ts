@@ -18,12 +18,18 @@ import { ACCOUNT_SCOPE_ALL } from "../../../../shared/accountSettingsScope";
 import { MCP_SERVERS_SETTING_KEY, normalizeMcpRegistry } from "../../../../shared/mcpRegistry";
 import { humanizeProvider } from "../../usage/usageProviderNames";
 import {
-  connectedMachinesFromSnapshot,
+  driftedRemoteMachines,
   knownAdeVersions,
-  machinesBehindOnTheirTrack,
 } from "../../remoteTargets/remoteMachineModel";
 import { cloudBoxForMachine } from "../../remoteTargets/cloudMachineModel";
-import { readSelfUpdatingCloudKeys, withoutSelfUpdatingCloud } from "../../remoteTargets/machineUpdates";
+import {
+  canUpdateOtherMachines,
+  isMachineUpdateBusy,
+  machineUpdateIsManual,
+  machineUpdatesNow,
+  readSelfUpdatingCloudKeys,
+  requestMachineUpdates,
+} from "../../remoteTargets/machineUpdates";
 import { watchedCloudMachines } from "../../remoteTargets/useCloudMachines";
 import { machineUpdatingVerdictNow } from "../../remoteTargets/useMachineUpdatingState";
 import { missingMcpSecrets } from "../mcp/useMcpRegistry";
@@ -509,21 +515,51 @@ async function restingCloudItemIds(snapshot: ConnectionSnapshot | null): Promise
 }
 
 /**
- * "N machines run an older ADE", on each machine's own track only (a Stable
- * machine is not "older" than this computer's Beta). A cloud computer that
- * updates itself (`selfUpdating`, its machine key) is never in it.
+ * Quiet drift notice for connected remote machines that have updates available
+ * on their own track (`driftedRemoteMachines`), excluding actively updating
+ * machines and self-updating cloud boxes. Auto-updating machines 1 release
+ * behind stay quiet so they can catch up on their own; manual-update machines
+ * and machines >1 release behind surface right away with clean copy.
  */
 function machinesBehindItem(snapshot: ConnectionSnapshot | null, update: AutoUpdateSnapshot | null, selfUpdating: ReadonlySet<string>): AttentionItem | null {
   if (!snapshot) return null;
-  const behind = withoutSelfUpdatingCloud(machinesBehindOnTheirTrack(connectedMachinesFromSnapshot(snapshot), knownAdeVersions(update)), selfUpdating);
-  if (behind.length === 0) return null;
+  const updates = machineUpdatesNow();
+  const nowMs = Date.now();
+  const drifted = driftedRemoteMachines(snapshot, knownAdeVersions(update), {
+    selfUpdatingCloudKeys: selfUpdating,
+    nowMs,
+    isUpdating: (machine, connection) =>
+      isMachineUpdateBusy(updates, machine, nowMs) || machineUpdatingVerdictNow(connection).updating,
+  });
+  if (drifted.length === 0) return null;
+  const updatable = canUpdateOtherMachines()
+    ? drifted.filter((machine) => !machineUpdateIsManual(machine, updates.attempts[machine.id]))
+    : [];
+  const single = drifted.length === 1 ? drifted[0]! : null;
   return {
     id: MACHINES_BEHIND_ITEM_ID,
     severity: "note",
-    title: behind.length === 1 ? `${behind[0]!.name} runs an older ${BRAND.NAME}` : `${behind.length} machines run an older ${BRAND.NAME}`,
-    detail: behind.map((machine) => `${machine.name}: ${machine.versionLabel ?? machine.version ?? "unknown"}`).join(", "),
-    where: behind.length === 1 ? behind[0]!.name : "Your computers",
+    title: single
+      ? `Update available on ${single.name}`
+      : `${drifted.length} computers have updates`,
+    detail: single
+      ? (single.automaticInstall === false || machineUpdateIsManual(single, updates.attempts[single.id])
+          ? "Automatic updates are off on this computer."
+          : "Ready to update in Every machine.")
+      : drifted.map((machine) => machine.name).join(", "),
+    where: single ? single.name : "Your computers",
     route: settingsRouteFor("general.update-other-machines"),
+    ...(updatable.length > 0
+      ? {
+          fix: {
+            label: updatable.length === 1 ? "Update" : "Update all",
+            run: async () => {
+              const started = await requestMachineUpdates(updatable);
+              if (!started) return "superseded";
+            },
+          },
+        }
+      : {}),
   };
 }
 

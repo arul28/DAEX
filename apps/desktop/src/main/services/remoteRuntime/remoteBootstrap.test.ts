@@ -308,6 +308,7 @@ describe("validateRemoteRuntimeInitializeResult", () => {
       const info = read({
         uptimeMs: 1_000,
         startedAgoMs: 90_000,
+        automaticInstall: false,
         lastUpdateBlock: {
           ageMs: 20_000,
           targetVersion: " 1.2.132 ",
@@ -315,6 +316,7 @@ describe("validateRemoteRuntimeInitializeResult", () => {
         },
       });
       expect(info.hostStartedAt).toBe(5_000_000 - 90_000);
+      expect(info.automaticInstall).toBe(false);
       expect(info.hostUpdateBlock).toEqual({
         at: 5_000_000 - 20_000,
         targetVersion: "1.2.132",
@@ -325,6 +327,7 @@ describe("validateRemoteRuntimeInitializeResult", () => {
       const older = read({ uptimeMs: 1_000, lastUpdateBlock: { targetVersion: "1.2.132", holders: [] } });
       expect(older.hostStartedAt).toBeNull();
       expect(older.hostUpdateBlock).toBeNull();
+      expect(older.automaticInstall).toBeUndefined();
     } finally {
       vi.useRealTimers();
     }

@@ -26,7 +26,7 @@ import {
 } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
 import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
-import { readGlobalState, readGlobalStateForUpdate, writeGlobalState, type GlobalState } from "../state/globalState";
+import { readGlobalState, readGlobalStateForUpdate, writeGlobalState, writeGlobalStateStrict, type GlobalState } from "../state/globalState";
 import {
   classifyUpdateError,
   downloadedUpdateArchivePresent,
@@ -1234,6 +1234,79 @@ export function createAutoUpdateService({
       logger.warn("autoUpdate.went_back_clear_failed", { message: formatErrorMessage(error) });
     }
   }
+
+  // One-time migration to default-ON automatic updates (per-machine).
+  // Runs once per machine (`autoUpdateDefaultOnMigratedV1`): respects an active
+  // `wentBackFrom` rollback pause (deferring enablement until a newer build
+  // passes `wentBackFrom.version`), enables `automaticInstall` for machines
+  // still on the legacy default, and preserves any subsequent user opt-out
+  // permanently across restarts and future updates.
+  if (!initialState.state.autoUpdateDefaultOnMigratedV1) {
+    const activeWentBack = initialState.state.wentBackFrom;
+    const rollbackPauseActive = Boolean(
+      activeWentBack
+      && typeof activeWentBack.version === "string"
+      && compareUpdateVersions(currentVersion, activeWentBack.version) <= 0,
+    );
+    const preservedOnlyWhenIdle = typeof initialState.state.autoUpdatePreferences?.onlyWhenIdle === "boolean"
+      ? initialState.state.autoUpdatePreferences.onlyWhenIdle
+      : DEFAULT_AUTO_UPDATE_PREFERENCES.onlyWhenIdle;
+    const previousAutomaticInstall = initialState.state.autoUpdatePreferences?.automaticInstall;
+    const buildMigratedState = (base: GlobalState): GlobalState => (
+      rollbackPauseActive && activeWentBack
+        ? {
+            ...base,
+            autoUpdateDefaultOnMigratedV1: true,
+            autoUpdatePreferences: {
+              automaticInstall: false,
+              onlyWhenIdle: preservedOnlyWhenIdle,
+            },
+            wentBackFrom: {
+              ...activeWentBack,
+              pausedAutomaticInstall: true,
+            },
+          }
+        : {
+            ...base,
+            autoUpdateDefaultOnMigratedV1: true,
+            autoUpdatePreferences: {
+              automaticInstall: true,
+              onlyWhenIdle: preservedOnlyWhenIdle,
+            },
+          }
+    );
+    initialState.state = buildMigratedState(initialState.state);
+    try {
+      // Read-modify-write via `readGlobalStateForUpdate` so a transiently
+      // locked or corrupt state file throws instead of being wiped by `{}`.
+      const liveState = readGlobalStateForUpdate(globalStatePath);
+      if (liveState.autoUpdateDefaultOnMigratedV1) {
+        initialState.state = {
+          ...initialState.state,
+          autoUpdateDefaultOnMigratedV1: true,
+          ...(liveState.autoUpdatePreferences ? { autoUpdatePreferences: liveState.autoUpdatePreferences } : {}),
+        };
+      } else {
+        const persistedState = buildMigratedState({
+          ...liveState,
+          ...initialState.state,
+        });
+        writeGlobalStateStrict(globalStatePath, persistedState);
+        initialState.state = persistedState;
+        logger.info("autoUpdate.default_on_migrated", {
+          previousAutomaticInstall: typeof previousAutomaticInstall === "boolean" ? previousAutomaticInstall : null,
+          deferredForRollback: rollbackPauseActive,
+          onlyWhenIdle: preservedOnlyWhenIdle,
+          manualInstallOnly,
+        });
+      }
+    } catch (error) {
+      logger.warn("autoUpdate.default_on_migration_failed", {
+        message: scrubFreeTextThenCut(formatErrorMessage(error), 300),
+      });
+    }
+  }
+  const effectiveAutoApplyEnabled = autoApplyEnabled && !manualInstallOnly;
   let autoUpdatePreferences = normalizeAutoUpdatePreferences(
     initialState.state.autoUpdatePreferences,
   );
@@ -1305,6 +1378,7 @@ export function createAutoUpdateService({
   let snapshot: AutoUpdateSnapshot = {
     ...createEmptyAutoUpdateSnapshot(currentVersion),
     installMode: manualInstallOnly ? "manual" : "automatic",
+    automaticInstall: manualInstallOnly ? false : autoUpdatePreferences.automaticInstall,
     downloadUrl: manualInstallOnly ? `https://github.com/${releaseRepository}/releases/latest` : null,
     recentlyInstalled: initialState.recentlyInstalled,
     lastInstallFailed: initialState.failedInstall
@@ -2721,7 +2795,7 @@ export function createAutoUpdateService({
     blockers: allIdleBlockers,
     onSuspendOrResume: (event) => {
       if (disposed) return;
-      const hadPendingOrReady = autoApplyEnabled
+      const hadPendingOrReady = effectiveAutoApplyEnabled
         && autoUpdatePreferences.automaticInstall
         && snapshot.status === "ready";
       clearAutoApplySchedule();
@@ -2754,7 +2828,7 @@ export function createAutoUpdateService({
   function canAutoApply(mode: "idle" | "immediate"): boolean {
     if (
       disposed
-      || !autoApplyEnabled
+      || !effectiveAutoApplyEnabled
       || !autoUpdatePreferences.automaticInstall
       || snapshot.status !== "ready"
       || quitAndInstallPromise != null
@@ -2879,7 +2953,7 @@ export function createAutoUpdateService({
   async function applyAutoUpdateAtDeadline(deadlineAt: number): Promise<void> {
     if (
       disposed
-      || !autoApplyEnabled
+      || !effectiveAutoApplyEnabled
       || !autoUpdatePreferences.automaticInstall
       || snapshot.status !== "ready"
       || snapshot.autoApplyPending?.deadlineAt !== deadlineAt
@@ -2915,7 +2989,7 @@ export function createAutoUpdateService({
       }
       if (
         disposed
-        || !autoApplyEnabled
+        || !effectiveAutoApplyEnabled
         || !autoUpdatePreferences.automaticInstall
         || snapshot.status !== "ready"
         || snapshot.autoApplyPending?.deadlineAt !== deadlineAt
@@ -4249,7 +4323,11 @@ export function createAutoUpdateService({
       const currentState = readGlobalState(globalStatePath);
       writeGlobalState(globalStatePath, {
         ...currentState,
+        autoUpdateDefaultOnMigratedV1: true,
         autoUpdatePreferences,
+      });
+      patchSnapshot({
+        automaticInstall: manualInstallOnly ? false : autoUpdatePreferences.automaticInstall,
       });
       logger.info("autoUpdate.preferences_updated", autoUpdatePreferences);
       productAnalyticsService?.captureInternal({
@@ -4315,7 +4393,7 @@ export function createAutoUpdateService({
      */
     installOnQuitVersion(): string | null {
       if (
-        !autoApplyEnabled
+        !effectiveAutoApplyEnabled
         || !autoUpdatePreferences.automaticInstall
         || snapshot.status !== "ready"
         || !snapshot.version

@@ -181,6 +181,11 @@ import { AdeWordmark } from "../ui/AdeWordmark";
 import { isAdeCloudComputer, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { connectedPersonRemoteCount } from "../../state/laneMachineRouting";
 import { ADE_CLOUD_MACHINE_ID, isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { selfUpdatingCloudMachineKeys } from "../../../shared/adeCloud";
+import { driftedRemoteMachines } from "../remoteTargets/remoteMachineModel";
+import { isMachineUpdateBusy, useKnownAdeVersions, useMachineUpdates } from "../remoteTargets/machineUpdates";
+import { machineUpdatingVerdictNow } from "../remoteTargets/useMachineUpdatingState";
+import { watchedCloudMachines } from "../remoteTargets/useCloudMachines";
 import { BRAND } from "../../../shared/brand";
 import { BotsTabBadge } from "../bots/BotsTabBadge";
 import { BotsCluster } from "../bots/BotsCluster";
@@ -359,6 +364,7 @@ function ShellConnectionChip({
   layout = "chip",
   onboardingAnchor,
   idle = false,
+  attentionTitle = null,
 }: {
   label: string;
   icon: React.ReactNode;
@@ -372,21 +378,25 @@ function ShellConnectionChip({
   layout?: "chip" | "menu-row";
   /** Marks the control for the onboarding tour (`data-onboarding-anchor`). */
   onboardingAnchor?: string;
+  /** Subtle indicator when a connected remote computer has drifted behind and has an update available. */
+  attentionTitle?: string | null;
 }) {
+  const effectiveTitle = attentionTitle ?? title;
+  const baseAriaLabel = idle ? label : `${label}, ${connected ? "connected" : "not connected"}`;
   return (
     <button
       type="button"
       className={cn(
         layout === "menu-row"
           ? HEADER_STATUS_MENU_ROW_CLASS
-          : "ade-shell-control shrink-0 inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium text-muted-fg/75 transition-colors duration-150 hover:text-fg/90",
+          : "ade-shell-control relative shrink-0 inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium text-muted-fg/75 transition-colors duration-150 hover:text-fg/90",
       )}
       data-onboarding-anchor={onboardingAnchor}
       data-variant={layout === "chip" ? "ghost" : undefined}
       role={layout === "menu-row" ? "menuitem" : undefined}
       style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
-      title={title}
-      aria-label={idle ? label : `${label}, ${connected ? "connected" : "not connected"}`}
+      title={effectiveTitle}
+      aria-label={attentionTitle ? `${baseAriaLabel}, ${attentionTitle}` : baseAriaLabel}
       aria-expanded={ariaExpanded}
       onClick={onClick}
     >
@@ -406,6 +416,16 @@ function ShellConnectionChip({
         />
       )}
       {trailing}
+      {attentionTitle ? (
+        <span
+          className={cn(
+            "h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400",
+            layout === "chip" ? "absolute -right-0.5 -top-0.5 ring-1 ring-black/40" : undefined,
+          )}
+          data-testid="connections-update-dot"
+          aria-hidden
+        />
+      ) : null}
     </button>
   );
 }
@@ -415,11 +435,13 @@ function HeaderStatusMenu({
   remoteConnected,
   syncConnected,
   showSyncControl,
+  attentionTitle = null,
   children,
 }: {
   remoteConnected: boolean;
   syncConnected: boolean;
   showSyncControl: boolean;
+  attentionTitle?: string | null;
   children: (close: () => void) => React.ReactNode;
 }) {
   const compact = useHeaderStatusCompactLayout();
@@ -465,10 +487,10 @@ function HeaderStatusMenu({
           "transition-[background-color,color,border-color,box-shadow] duration-150",
         )}
         data-variant="ghost"
-        aria-label="Connections and usage"
+        aria-label={attentionTitle ? `Connections and usage, ${attentionTitle}` : "Connections and usage"}
         aria-haspopup="dialog"
         aria-expanded={open}
-        title="Connections and usage"
+        title={attentionTitle ?? "Connections and usage"}
         onClick={() => (open ? close() : openMenu())}
         style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
       >
@@ -476,7 +498,7 @@ function HeaderStatusMenu({
         <span
           className={cn(
             "absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full border border-black/40",
-            anyConnected ? "bg-emerald-400" : "bg-red-400",
+            attentionTitle ? "bg-amber-400" : anyConnected ? "bg-emerald-400" : "bg-red-400",
           )}
           aria-hidden
         />
@@ -2710,6 +2732,29 @@ export function TopBar({
     [],
   );
 
+  const knownAdeVersionsList = useKnownAdeVersions();
+  const machineUpdates = useMachineUpdates();
+  const driftedRemoteAttentionTitle = useMemo(() => {
+    if (!remoteSnapshot || knownAdeVersionsList.length === 0) return null;
+    const selfUpdatingKeys = selfUpdatingCloudMachineKeys(watchedCloudMachines());
+    const drifted = driftedRemoteMachines(remoteSnapshot, knownAdeVersionsList, {
+      selfUpdatingCloudKeys: selfUpdatingKeys,
+      nowMs: machineUpdates.nowMs,
+      isUpdating: (machine, connection) =>
+        isMachineUpdateBusy(machineUpdates, machine, machineUpdates.nowMs)
+        || machineUpdatingVerdictNow(connection).updating
+        || isAdeCloudComputer({
+          hostname: connection.target.hostname,
+          machineKey: connection.target.pairedMachine?.machineKey ?? null,
+          targetId: connection.target.id,
+        }, cloudIndex),
+    });
+    if (drifted.length === 0) return null;
+    return drifted.length === 1
+      ? `Update available on ${drifted[0]!.name}`
+      : `${drifted.length} computers have updates`;
+  }, [cloudIndex, knownAdeVersionsList, machineUpdates, remoteSnapshot]);
+
   const anyConnectionActive = remoteConnected || syncConnected || webConnected;
   // A person on ADE Web with no computer of their own has nothing to connect: no red dot.
   const connectionsIdle = !hasOwnComputer && !anyConnectionActive;
@@ -2739,6 +2784,7 @@ export function TopBar({
         connected={anyConnectionActive}
         idle={connectionsIdle}
         title="Machines, mobile, and web clients"
+        attentionTitle={driftedRemoteAttentionTitle}
         ariaExpanded={connectionsOpen}
         onClick={() => (connectionsOpen ? closeConnections() : openConnections("machines"))}
         icon={<Plugs size={12} weight="regular" className="shrink-0 opacity-85" />}
@@ -2781,6 +2827,7 @@ export function TopBar({
         connected={anyConnectionActive}
         idle={connectionsIdle}
         title="Machines, mobile, and web clients"
+        attentionTitle={driftedRemoteAttentionTitle}
         ariaExpanded={connectionsOpen}
         onClick={() => {
           openConnections("machines");
@@ -3467,6 +3514,7 @@ export function TopBar({
           remoteConnected={remoteConnected}
           syncConnected={syncConnected || (!webMode && webConnected)}
           showSyncControl={showSyncControl}
+          attentionTitle={driftedRemoteAttentionTitle}
         >
           {renderCompactStatusMenu}
         </HeaderStatusMenu>

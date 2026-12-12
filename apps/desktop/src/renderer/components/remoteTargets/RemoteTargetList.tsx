@@ -739,6 +739,7 @@ export function RemoteTargetList({
             hostStartedAt: result.hostStartedAt ?? null,
             hostUpdateBlock: result.hostUpdateBlock ?? null,
             updateInstallMode: result.updateInstallMode,
+            automaticInstall: result.automaticInstall,
             downloadUrl: result.downloadUrl,
             route: result.route,
             capabilities: result.capabilities,
@@ -1397,7 +1398,7 @@ export function RemoteTargetList({
               // A cloud computer updates itself; its card shows that line instead.
               : row.connected && !extras.selfUpdating
                 ? machineUpdateTargetVersion(
-                    { version: row.version, canUpdate: row.status?.capabilities?.remoteUpdate !== false },
+                    { version: row.version, track: row.track, canUpdate: row.status?.capabilities?.remoteUpdate !== false },
                     knownVersions,
                   )
                 : null
@@ -1536,7 +1537,9 @@ export function RemoteTargetList({
                   name: row.target.name,
                   version: row.version,
                   versionLabel: row.versionLabel,
+                  track: row.track,
                   updateInstallMode: row.status?.updateInstallMode,
+                  automaticInstall: row.status?.automaticInstall,
                   canUpdate: row.status?.capabilities?.remoteUpdate !== false,
                 }]
               : []),

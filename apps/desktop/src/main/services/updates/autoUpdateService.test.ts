@@ -304,7 +304,7 @@ describe("createAutoUpdateService", () => {
     service.dispose();
   });
 
-  it("keeps automatic installation off by default", async () => {
+  it("enables automatic installation by default while respecting idle gating and explicit opt-out", async () => {
     vi.useFakeTimers();
     const updater = new FakeAutoUpdater();
     const service = createAutoUpdateService({
@@ -315,24 +315,37 @@ describe("createAutoUpdateService", () => {
       autoApplyEnabled: true,
       autoApplyIdleMs: 1_000,
       autoApplyCountdownMs: 1_000,
-      getRuntimeActivitySummary: vi.fn(async () => ({ idle: true })),
+      getRuntimeActivitySummary: vi.fn(async () => ({ idle: false })),
       updater,
     });
 
-    updater.emit("update-downloaded", { version: "1.2.3" });
-    await vi.advanceTimersByTimeAsync(10_000);
-
     expect(service.getPreferences()).toEqual({
-      automaticInstall: false,
+      automaticInstall: true,
       onlyWhenIdle: true,
     });
+    expect(service.getSnapshot().automaticInstall).toBe(true);
+    // Non-boolean inputs fall back to defaults (`true` / `true`).
     expect(service.setPreferences({
       automaticInstall: "yes",
       onlyWhenIdle: 0,
     })).toEqual({
+      automaticInstall: true,
+      onlyWhenIdle: true,
+    });
+
+    // Explicit opt-out turns automatic install off and blocks auto-apply even when idle.
+    expect(service.setPreferences({
+      automaticInstall: false,
+      onlyWhenIdle: true,
+    })).toEqual({
       automaticInstall: false,
       onlyWhenIdle: true,
     });
+    expect(service.getSnapshot().automaticInstall).toBe(false);
+
+    updater.emit("update-downloaded", { version: "1.2.3" });
+    await vi.advanceTimersByTimeAsync(10_000);
+
     expect(service.getSnapshot().autoApplyPending).toBeNull();
     expect(updater.quitAndInstall).not.toHaveBeenCalled();
     service.dispose();
@@ -360,7 +373,7 @@ describe("createAutoUpdateService", () => {
     );
     expect(records).toHaveLength(expected);
     if (expected > 0) {
-      expect(records[0][1]).toMatchObject({ version: "1.2.61", currentVersion: "1.2.60", automaticInstall: false });
+      expect(records[0][1]).toMatchObject({ version: "1.2.61", currentVersion: "1.2.60", automaticInstall: true });
       expect(logger.flushSync).toHaveBeenCalled();
     }
   });
@@ -377,7 +390,9 @@ describe("createAutoUpdateService", () => {
     const globalStatePath = makeStatePath();
     const onInstallHandoff = vi.fn(() => null);
     const { service, updater } = stageReadyUpdate({ globalStatePath, autoApplyEnabled: true, onInstallHandoff });
-    // Automatic install is off by default, and then a quit never installs.
+    // Automatic install is on by default, so a quit installs unless turned off.
+    expect(service.installOnQuitVersion()).toBe("1.2.61");
+    service.setPreferences({ automaticInstall: false, onlyWhenIdle: true });
     expect(service.installOnQuitVersion()).toBeNull();
     service.setPreferences({ automaticInstall: true, onlyWhenIdle: true });
     expect(service.installOnQuitVersion()).toBe("1.2.61");
@@ -495,6 +510,8 @@ describe("createAutoUpdateService", () => {
     });
 
     expect(JSON.parse(fs.readFileSync(globalStatePath, "utf8"))).toEqual({
+      autoUpdateDefaultOnMigratedV1: true,
+      autoUpdatePreferences: { automaticInstall: true, onlyWhenIdle: true },
       recentlyInstalledUpdate: {
         version: "1.2.3",
         installedAt: "2026-04-06T15:21:00.000Z",
@@ -575,6 +592,8 @@ describe("createAutoUpdateService", () => {
     });
 
     expect(readState(globalStatePath)).toEqual({
+      autoUpdateDefaultOnMigratedV1: true,
+      autoUpdatePreferences: { automaticInstall: true, onlyWhenIdle: true },
       failedInstallAttempts: {
         targetVersion: "1.2.3",
         count: 1,
@@ -986,6 +1005,8 @@ describe("createAutoUpdateService", () => {
     expect(updater.quitAndInstall).toHaveBeenCalledWith(true, true);
 
     expect(readState(globalStatePath)).toEqual({
+      autoUpdateDefaultOnMigratedV1: true,
+      autoUpdatePreferences: { automaticInstall: true, onlyWhenIdle: true },
       pendingInstallUpdate: {
         fromVersion: "1.2.2",
         targetVersion: "1.2.3",
@@ -1501,6 +1522,8 @@ describe("createAutoUpdateService", () => {
     expect(updater.checkForUpdates).toHaveBeenCalledTimes(1);
     expect(updater.quitAndInstall).toHaveBeenCalledWith(true, true);
     expect(readState(globalStatePath)).toEqual({
+      autoUpdateDefaultOnMigratedV1: true,
+      autoUpdatePreferences: { automaticInstall: true, onlyWhenIdle: true },
       pendingInstallUpdate: {
         fromVersion: "1.2.2",
         targetVersion: "1.2.4",
@@ -1765,7 +1788,10 @@ describe("createAutoUpdateService", () => {
     await expect(service.quitAndInstall()).resolves.toBe(false);
 
     expect(updater.quitAndInstall).not.toHaveBeenCalled();
-    expect(readState(globalStatePath)).toEqual({});
+    expect(readState(globalStatePath)).toEqual({
+      autoUpdateDefaultOnMigratedV1: true,
+      autoUpdatePreferences: { automaticInstall: true, onlyWhenIdle: true },
+    });
     expect(service.getSnapshot()).toMatchObject({
       status: "ready",
       parked: { reason: "refresh_failed" },
@@ -1984,7 +2010,10 @@ describe("createAutoUpdateService", () => {
     });
     // ADE stays open, so the update window it started must go away.
     expect(cancelHandoff).toHaveBeenCalledTimes(1);
-    expect(readState(globalStatePath)).toEqual({});
+    expect(readState(globalStatePath)).toEqual({
+      autoUpdateDefaultOnMigratedV1: true,
+      autoUpdatePreferences: { automaticInstall: true, onlyWhenIdle: true },
+    });
     expect(fs.readdirSync(updaterCacheDir).sort()).toEqual(["pending", "update.zip"]);
     expect(logger.warn).toHaveBeenCalledWith(
       "autoUpdate.quit_and_install_failed",
@@ -2092,7 +2121,10 @@ describe("createAutoUpdateService", () => {
 
     await expect(service.quitAndInstall()).resolves.toBe(false);
     expect(updater.quitAndInstall).not.toHaveBeenCalled();
-    expect(readState(globalStatePath)).toEqual({});
+    expect(readState(globalStatePath)).toEqual({
+      autoUpdateDefaultOnMigratedV1: true,
+      autoUpdatePreferences: { automaticInstall: true, onlyWhenIdle: true },
+    });
     expect(service.getSnapshot()).toMatchObject({
       status: "ready",
       version: "1.2.3",
@@ -2152,7 +2184,10 @@ describe("createAutoUpdateService", () => {
         parked: { reason: "handoff_failed" },
       });
     });
-    expect(readState(globalStatePath)).toEqual({});
+    expect(readState(globalStatePath)).toEqual({
+      autoUpdateDefaultOnMigratedV1: true,
+      autoUpdatePreferences: { automaticInstall: true, onlyWhenIdle: true },
+    });
     expect(fs.readdirSync(updaterCacheDir).sort()).toEqual(["pending", "update.zip"]);
 
     service.dispose();
@@ -3771,22 +3806,154 @@ describe("update transaction on the snapshot", () => {
     service.dispose();
   });
 
-  it("keeps updates ask-first: automaticInstall defaults to false", () => {
-    const logger = makeLogger();
-    const globalStatePath = makeStatePath();
-    const service = createAutoUpdateService({
-      logger,
-      currentVersion: "1.2.4",
-      globalStatePath,
+  it("defaults automaticInstall to true and runs one-time migration safely across legacy false, rollback pause, opt-out, manual-only, and write errors", async () => {
+    // 1. Fresh install defaults to ON with onlyWhenIdle: true and sets the migration marker.
+    const freshPath = makeStatePath();
+    const freshLogger = makeLogger();
+    const fresh = createAutoUpdateService({
+      logger: freshLogger,
+      currentVersion: "1.2.145",
+      globalStatePath: freshPath,
       startupDelayMs: 60_000,
       periodicCheckMs: 60_000,
       updater: new FakeAutoUpdater(),
     });
+    expect(DEFAULT_AUTO_UPDATE_PREFERENCES).toEqual({ automaticInstall: true, onlyWhenIdle: true });
+    expect(fresh.getPreferences()).toEqual({ automaticInstall: true, onlyWhenIdle: true });
+    expect(fresh.getSnapshot().automaticInstall).toBe(true);
+    expect(readGlobalState(freshPath).autoUpdateDefaultOnMigratedV1).toBe(true);
+    expect(freshLogger.info).toHaveBeenCalledWith(
+      "autoUpdate.default_on_migrated",
+      expect.objectContaining({ previousAutomaticInstall: null, deferredForRollback: false }),
+    );
+    fresh.dispose();
 
-    expect(DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall).toBe(false);
-    expect(service.getPreferences()).toEqual({ automaticInstall: false, onlyWhenIdle: true });
+    // 2. Existing machine with legacy `automaticInstall: false` migrates once, then honors subsequent opt-out permanently.
+    const legacyPath = makeStatePath();
+    writeGlobalState(legacyPath, {
+      autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: false },
+    });
+    const legacyLogger = makeLogger();
+    const migrated = createAutoUpdateService({
+      logger: legacyLogger,
+      currentVersion: "1.2.145",
+      globalStatePath: legacyPath,
+      startupDelayMs: 60_000,
+      periodicCheckMs: 60_000,
+      updater: new FakeAutoUpdater(),
+    });
+    expect(migrated.getPreferences()).toEqual({ automaticInstall: true, onlyWhenIdle: false });
+    expect(readGlobalState(legacyPath).autoUpdateDefaultOnMigratedV1).toBe(true);
+    expect(legacyLogger.info).toHaveBeenCalledWith(
+      "autoUpdate.default_on_migrated",
+      expect.objectContaining({ previousAutomaticInstall: false, deferredForRollback: false, onlyWhenIdle: false }),
+    );
+    // User explicitly opts out: stays OFF across restarts and future versions.
+    migrated.setPreferences({ automaticInstall: false, onlyWhenIdle: false });
+    migrated.dispose();
 
-    service.dispose();
+    const afterOptOut = createAutoUpdateService({
+      logger: makeLogger(),
+      currentVersion: "1.2.146",
+      globalStatePath: legacyPath,
+      startupDelayMs: 60_000,
+      periodicCheckMs: 60_000,
+      updater: new FakeAutoUpdater(),
+    });
+    expect(afterOptOut.getPreferences()).toEqual({ automaticInstall: false, onlyWhenIdle: false });
+    expect(afterOptOut.getSnapshot().automaticInstall).toBe(false);
+    afterOptOut.dispose();
+
+    // 3. Active `wentBackFrom` rollback pause (`currentVersion <= wentBackFrom.version`):
+    // does NOT flip ON yet, sets `pausedAutomaticInstall: true`, and resumes ON once a newer version lands.
+    const rollbackPath = makeStatePath();
+    writeGlobalState(rollbackPath, {
+      autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: true },
+      wentBackFrom: {
+        version: "1.2.145",
+        toVersion: "1.2.144",
+        at: new Date().toISOString(),
+        pausedAutomaticInstall: false,
+      },
+    });
+    const rollbackLogger = makeLogger();
+    const rolledBack = createAutoUpdateService({
+      logger: rollbackLogger,
+      currentVersion: "1.2.144",
+      globalStatePath: rollbackPath,
+      startupDelayMs: 60_000,
+      periodicCheckMs: 60_000,
+      updater: new FakeAutoUpdater(),
+    });
+    expect(rolledBack.getPreferences().automaticInstall).toBe(false);
+    expect(readGlobalState(rollbackPath)).toMatchObject({
+      autoUpdateDefaultOnMigratedV1: true,
+      autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: true },
+      wentBackFrom: { version: "1.2.145", pausedAutomaticInstall: true },
+    });
+    expect(rollbackLogger.info).toHaveBeenCalledWith(
+      "autoUpdate.default_on_migrated",
+      expect.objectContaining({ deferredForRollback: true }),
+    );
+    rolledBack.dispose();
+
+    const pastRollback = createAutoUpdateService({
+      logger: makeLogger(),
+      currentVersion: "1.2.146",
+      globalStatePath: rollbackPath,
+      startupDelayMs: 60_000,
+      periodicCheckMs: 60_000,
+      updater: new FakeAutoUpdater(),
+    });
+    expect(pastRollback.getPreferences().automaticInstall).toBe(true);
+    expect(readGlobalState(rollbackPath).wentBackFrom).toBeUndefined();
+    pastRollback.dispose();
+
+    // 4. `manualInstallOnly` builds never auto-apply or install-on-quit even when default-ON migrates.
+    vi.useFakeTimers();
+    const manualUpdater = new FakeAutoUpdater();
+    const manualService = createAutoUpdateService({
+      logger: makeLogger(),
+      currentVersion: "1.2.145",
+      globalStatePath: makeStatePath(),
+      manualInstallOnly: true,
+      autoCheckEnabled: false,
+      autoApplyEnabled: true,
+      autoApplyIdleMs: 500,
+      autoApplyCountdownMs: 500,
+      getRuntimeActivitySummary: vi.fn(async () => ({ idle: true })),
+      updater: manualUpdater,
+    });
+    manualUpdater.emit("update-downloaded", { version: "1.2.146" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(manualService.getSnapshot().automaticInstall).toBe(false);
+    expect(manualService.getSnapshot().autoApplyPending).toBeNull();
+    expect(manualService.installOnQuitVersion()).toBeNull();
+    expect(manualUpdater.quitAndInstall).not.toHaveBeenCalled();
+    manualService.dispose();
+    vi.useRealTimers();
+
+    // 5. Unwritable globalStatePath logs a scrubbed warning without crashing startup.
+    const dirAsStateFile = fs.mkdtempSync(path.join(os.tmpdir(), "ade-unwritable-state-"));
+    try {
+      const errLogger = makeLogger();
+      const resilient = createAutoUpdateService({
+        logger: errLogger,
+        currentVersion: "1.2.145",
+        globalStatePath: dirAsStateFile,
+        startupDelayMs: 60_000,
+        periodicCheckMs: 60_000,
+        updater: new FakeAutoUpdater(),
+      });
+      expect(resilient.getPreferences()).toEqual({ automaticInstall: true, onlyWhenIdle: true });
+      expect(errLogger.warn).toHaveBeenCalledWith(
+        "autoUpdate.default_on_migration_failed",
+        expect.objectContaining({ message: expect.any(String) }),
+      );
+      resilient.dispose();
+    } finally {
+      fs.rmSync(dirAsStateFile, { recursive: true, force: true });
+    }
   });
 });
 

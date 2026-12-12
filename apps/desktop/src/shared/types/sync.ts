@@ -245,6 +245,8 @@ export type SyncPeerMetadata = {
   startedAgoMs?: number;
   /** Host only: what kept its last update from installing (Windows). */
   lastUpdateBlock?: SyncHostUpdateBlock;
+  /** Host only: whether automatic update installation is enabled on this machine. Absent on older hosts. */
+  automaticInstall?: boolean;
   /**
    * `"roster"` marks a light socket that carries only the machine-wide roster,
    * cross-project chats and routed commands. Hosts never replicate CRDT

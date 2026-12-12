@@ -44,6 +44,7 @@ import {
   type AccountMachineRefusalCode,
 } from "../../../shared/accountMachineRefusal";
 import { BRAND } from "../../../shared/brand";
+import { resolveMachineUpdatingState } from "../../../shared/machineUpdating";
 import { accountMachinePresence } from "../../../shared/machinePresence";
 import { isAdeCloudComputer, type AdeCloudIndexState } from "../../state/adeCloudLaneIndex";
 import { REMOTE_SERVICE_PATTERN } from "../../../shared/runtimeErrors";
@@ -782,11 +783,15 @@ export type ConnectedMachine = {
   colorKey?: string;
   arch?: string | null;
   updateInstallMode?: RemoteRuntimeConnectionStatus["updateInstallMode"];
+  /** Whether automatic update installation is enabled on that machine; undefined on older brains or headless hosts. */
+  automaticInstall?: boolean;
   downloadUrl?: string | null;
   /** See `RemoteRuntimeConnectionStatus.hostStartedAt`. */
   hostStartedAt?: number | null;
   /** See `RemoteRuntimeConnectionStatus.hostUpdateBlock`. */
   hostUpdateBlock?: RemoteRuntimeUpdateBlock | null;
+  /** True when the connection reported non-version-skew compatibility warnings (e.g. missing capabilities). */
+  hasCompatibilityWarning?: boolean;
   /** False when this client cannot ask it to update (`RemoteRuntimeCapabilities.remoteUpdate`). */
   canUpdate?: boolean;
 };
@@ -805,9 +810,13 @@ export function connectedMachinesFromSnapshot(
         colorKey: machineColorKey(connection.target),
         arch: connection.arch ?? connection.target.lastSeenArch ?? null,
         updateInstallMode: connection.updateInstallMode,
+        automaticInstall: connection.automaticInstall,
         downloadUrl: connection.downloadUrl,
         hostStartedAt: connection.hostStartedAt ?? null,
         hostUpdateBlock: connection.hostUpdateBlock ?? null,
+        hasCompatibilityWarning: (connection.compatibilityWarnings ?? []).some(
+          (warning) => !isVersionSkewWarning(warning),
+        ),
         canUpdate: connection.capabilities?.remoteUpdate !== false,
       };
     });
@@ -892,6 +901,115 @@ export function machinesBehindOnTheirTrack<T extends ConnectedMachine>(
   return machines.flatMap((machine) => {
     const targetVersion = machineUpdateTargetVersion(machine, known);
     return targetVersion ? [{ ...machine, targetVersion }] : [];
+  });
+}
+
+type ParsedReleaseParts = { major: number; minor: number; patch: number; beta: number | null };
+
+function parseReleaseParts(version: string | null | undefined): ParsedReleaseParts | null {
+  const comparable = comparableVersion(version);
+  if (!comparable) return null;
+  const [core, pre] = comparable.split("-", 2);
+  const nums = (core ?? "").split(".").map(Number);
+  if (nums.length < 3 || nums.some((n) => !Number.isInteger(n) || n < 0)) return null;
+  let beta: number | null = null;
+  if (pre) {
+    const match = /^beta\.(\d+)$/i.exec(pre);
+    if (match) beta = Number(match[1]);
+  }
+  return { major: nums[0]!, minor: nums[1]!, patch: nums[2]!, beta };
+}
+
+/**
+ * True when `currentVersion` is strictly more than one release behind
+ * `targetVersion` on its track (e.g. `1.2.143` vs `1.2.145`, `1.2.145-beta.1`
+ * vs `1.2.145-beta.3`, or any minor/major bump). Returns false when only a
+ * single release behind so auto-updating machines get room to catch up quietly.
+ */
+export function isMoreThanOneReleaseBehind(
+  currentVersion: string | null | undefined,
+  targetVersion: string | null | undefined,
+): boolean {
+  if (!isMachineVersionOutdated(currentVersion, targetVersion)) return false;
+  const current = parseReleaseParts(currentVersion);
+  const target = parseReleaseParts(targetVersion);
+  if (!current || !target) return false;
+  if (target.major !== current.major || target.minor !== current.minor) return true;
+  const patchDiff = target.patch - current.patch;
+  if (current.beta == null && target.beta == null) {
+    return patchDiff > 1;
+  }
+  if (current.beta != null && target.beta != null) {
+    if (patchDiff > 1) return true;
+    if (patchDiff === 1) return target.beta > 1;
+    return target.beta - current.beta > 1;
+  }
+  return patchDiff > 0;
+}
+
+/**
+ * True when an outdated connected machine should surface quietly for attention
+ * (Settings › General "Needs attention" and the top-bar Connections indicator).
+ *
+ * - Manual-update machines (`automaticInstall === false` or
+ *   `updateInstallMode === "manual_download"`) and older machines that omit
+ *   `automaticInstall` (`undefined`, legacy default OFF) surface immediately
+ *   when behind on their track.
+ * - Auto-updating machines (`automaticInstall === true`) stay quiet when only
+ *   one release behind with no compatibility warning and no blocked install,
+ *   avoiding nag right after a release while they self-update at idle. They
+ *   surface once >1 release behind, blocked, or carrying a compatibility warning.
+ */
+export function isRemoteMachineDrifted(
+  machine: Pick<
+    ConnectedMachine,
+    "version" | "automaticInstall" | "updateInstallMode" | "hostUpdateBlock" | "hasCompatibilityWarning"
+  >,
+  targetVersion: string,
+): boolean {
+  if (!isMachineVersionOutdated(machine.version, targetVersion)) return false;
+  if (machine.automaticInstall !== true) return true;
+  if (machine.updateInstallMode === "manual_download") return true;
+  if (machine.hostUpdateBlock != null) return true;
+  if (machine.hasCompatibilityWarning === true) return true;
+  return isMoreThanOneReleaseBehind(machine.version, targetVersion);
+}
+
+/**
+ * Connected remote machines that are outdated on their own track, not actively
+ * updating, not self-updating cloud boxes, and meet `isRemoteMachineDrifted`.
+ */
+export function driftedRemoteMachines(
+  snapshot: RemoteRuntimeConnectionSnapshot | null | undefined,
+  known: readonly string[],
+  options: {
+    selfUpdatingCloudKeys?: ReadonlySet<string>;
+    isUpdating?: (machine: ConnectedMachine, connection: RemoteRuntimeConnectionStatus) => boolean;
+    nowMs?: number;
+  } = {},
+): Array<ConnectedMachine & { targetVersion: string }> {
+  if (!snapshot || known.length === 0) return [];
+  const nowMs = options.nowMs ?? Date.now();
+  const selfUpdating = options.selfUpdatingCloudKeys;
+  const connectionById = new Map(snapshot.connections.map((connection) => [connection.target.id, connection]));
+  const behind = machinesBehindOnTheirTrack(connectedMachinesFromSnapshot(snapshot), known);
+  return behind.filter((machine) => {
+    if (selfUpdating && selfUpdating.has(machine.colorKey ?? machine.id)) return false;
+    const connection = connectionById.get(machine.id);
+    if (connection) {
+      if (resolveMachineUpdatingState({
+        nowMs,
+        platform: connection.arch ?? connection.target.lastSeenArch ?? null,
+        connected: connection.state === "connected" && connection.reconnectingSinceMs == null,
+        currentVersion: connection.version ?? null,
+        hostStartedAt: connection.hostStartedAt ?? null,
+        hostLive: connection.hostUpdating ?? null,
+      }).updating) {
+        return false;
+      }
+      if (options.isUpdating?.(machine, connection)) return false;
+    }
+    return isRemoteMachineDrifted(machine, machine.targetVersion);
   });
 }
 

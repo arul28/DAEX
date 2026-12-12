@@ -1,11 +1,12 @@
 # Desktop auto-update
 
-Packaged builds check for and download updates on their own; installing is
-manual unless the person turns on automatic installs. One `quitAndInstall()`
-path serves the top-bar control, the restart banner, Settings, `daex update`
-(through the brain's "Update & restart"), remote "Update & restart", idle
-auto-apply and install-on-quit. `daex update status` reads this app's
-`AutoUpdateSnapshot` over the desktop bridge (`app_update.status`).
+Packaged builds check for, download, and install updates automatically when
+idle by default (per-machine, opt-out in Settings › General). One
+`quitAndInstall()` path serves the top-bar control, the restart banner,
+Settings, `daex update` (through the brain's "Update & restart"), remote
+"Update & restart", idle auto-apply and install-on-quit. `daex update status`
+reads this app's `AutoUpdateSnapshot` over the desktop bridge
+(`app_update.status`).
 
 ## Source file map
 
@@ -799,15 +800,34 @@ writes the `accepted_update` stop intent and saves its work
 ## Automatic installation
 
 `AutoUpdatePreferences` (Settings › General, saved in `ade-state.json`):
-`automaticInstall` (default false) and `onlyWhenIdle` (default true).
+`automaticInstall` (default `true`, per-machine) and `onlyWhenIdle` (default
+`true`). A one-time migration (`autoUpdateDefaultOnMigratedV1` in
+`ade-state.json`) upgrades existing machines from the legacy `false` default on
+launch while respecting an active `wentBackFrom` rollback pause (keeping
+`automaticInstall: false` and setting `pausedAutomaticInstall: true` so a newer
+build later restores it cleanly), preserving any subsequent user opt-out
+permanently, and never scheduling automatic installs on `manualInstallOnly`
+builds (such as Linux `.deb`).
 
 - With idle-only on, the service polls `RuntimeActivitySummary` and starts the
   `autoApplyPending` countdown after a continuous idle grace period; activity
   clears it. Without idle-only, a ready update starts the countdown at once.
 - The toast "DAEX will update in Ns" offers **Cancel**, which sets
   `autoApplySuppressedUntil`.
-- `ADE_DISABLE_AUTO_UPDATE_APPLY=1` is the kill switch; dev launches never
-  auto-apply.
+- `ADE_DISABLE_AUTO_UPDATE_APPLY=1` is the kill switch; dev launches and
+  `manualInstallOnly` builds never auto-apply.
+- **Remote machine drift visibility**: each brain reports its non-blocking
+  `automaticInstall` preference (`hostUpdateFacts.ts` → `runtimeInfo` /
+  `SyncPeerMetadata`, omitted by older brains and headless hosts) and Desktop
+  exposes `AutoUpdateSnapshot.automaticInstall`. Connected remote machines that
+  have drifted behind on their own track (`driftedRemoteMachines` in
+  `remoteMachineModel.ts` — immediately for `automaticInstall === false` /
+  `manual_download` / older hosts / blocked installs / compatibility warnings,
+  or once >1 release behind for auto-updating hosts, excluding self-updating
+  cloud boxes and actively updating hosts) surface quietly in Settings › General
+  (`Needs attention`), the top-bar `Connections` indicator + popover (`Manual
+  updates` hint), and Settings › General › `Every machine` (`Manual updates`
+  tag).
 
 **Installing on quit**: with automatic install on, quitting installs a
 downloaded update only when that stops nothing (`decideInstallOnQuit`,

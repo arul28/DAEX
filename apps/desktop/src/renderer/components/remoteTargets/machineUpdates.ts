@@ -399,10 +399,10 @@ export async function runMachineUpdates<T extends MachineUpdateTarget>(
  * "Update & restart" from a machine row or "Update all": names what is
  * running on each machine and waits for a yes before anything restarts.
  */
-export async function requestMachineUpdates(machines: readonly MachineUpdateTarget[]): Promise<void> {
+export async function requestMachineUpdates(machines: readonly MachineUpdateTarget[]): Promise<boolean> {
   // A machine already being asked or updated is not asked a second time.
   const idle = machines.filter((machine) => !machineUpdateIsManual(machine, state.attempts[machine.id]) && !isMachineUpdateBusy(state, machine));
-  if (idle.length === 0 || !canUpdateOtherMachines()) return;
+  if (idle.length === 0 || !canUpdateOtherMachines()) return false;
   const ids = idle.map((machine) => machine.id);
   setState({ checkingIds: withIds(state.checkingIds, ids, true) });
   let confirmed = false;
@@ -411,7 +411,9 @@ export async function requestMachineUpdates(machines: readonly MachineUpdateTarg
   } finally {
     setState({ checkingIds: withIds(state.checkingIds, ids, false) });
   }
-  if (confirmed) await runMachineUpdates(idle);
+  if (!confirmed) return false;
+  await runMachineUpdates(idle);
+  return true;
 }
 
 /**

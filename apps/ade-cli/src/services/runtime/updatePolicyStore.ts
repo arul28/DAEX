@@ -5,6 +5,7 @@ import path from "node:path";
 
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { updateTrackOfVersion, type UpdateTrack } from "../../../../desktop/src/shared/updateTrack";
+import { DEFAULT_AUTO_UPDATE_PREFERENCES } from "../../../../desktop/src/shared/types/core";
 import { compareUpdateVersions } from "../../../../desktop/src/shared/updateVersions";
 import {
   readJsonWithRecovery,
@@ -651,7 +652,9 @@ function syncSkippedVersionToDesktopState(args: {
     state = {};
   }
   const existingPrefs = isRecord(state.autoUpdatePreferences) ? state.autoUpdatePreferences : {};
-  const wasAutomaticInstallOn = existingPrefs.automaticInstall === true;
+  const wasAutomaticInstallOn = typeof existingPrefs.automaticInstall === "boolean"
+    ? existingPrefs.automaticInstall
+    : DEFAULT_AUTO_UPDATE_PREFERENCES.automaticInstall;
   const previouslyPaused = isRecord(state.wentBackFrom) && state.wentBackFrom.pausedAutomaticInstall === true;
   const onlyWhenIdle = typeof existingPrefs.onlyWhenIdle === "boolean" ? existingPrefs.onlyWhenIdle : true;
   const nextState: Record<string, unknown> = {
