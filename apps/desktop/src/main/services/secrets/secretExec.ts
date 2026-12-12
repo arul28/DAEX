@@ -88,6 +88,25 @@ function isInside(child: string, parent: string): boolean {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
+function realpathOrSelf(target: string): string {
+  try {
+    return fs.realpathSync.native(target);
+  } catch {
+    return target;
+  }
+}
+
+/**
+ * Whether `cwd` is inside one of `allowedRoots` with symlinks resolved on both
+ * sides: a link inside the project that points outside it (or `..` steps)
+ * never lets a command run elsewhere with the secrets, and a project reached
+ * through a link (`/tmp` → `/private/tmp`) still matches.
+ */
+export function secretExecCwdAllowed(cwd: string, allowedRoots: readonly string[]): boolean {
+  const real = realpathOrSelf(path.resolve(cwd));
+  return allowedRoots.some((root) => isInside(real, realpathOrSelf(path.resolve(root))));
+}
+
 export async function runWithSecrets(input: {
   command: string[];
   cwd: string;
@@ -100,7 +119,7 @@ export async function runWithSecrets(input: {
   const [file, ...args] = input.command;
   if (!file) throw new AdeExpectedError("Give the command to run after `--`, e.g. `ade secrets exec -- npm run deploy`.", "user");
   const cwd = path.resolve(input.cwd);
-  if (!input.allowedRoots.some((root) => isInside(cwd, path.resolve(root)))) {
+  if (!secretExecCwdAllowed(cwd, input.allowedRoots)) {
     // Where the caller ran it (ADE-BRAIN-92): the answer says where it works.
     throw new AdeExpectedError("`ade secrets exec` runs only inside this project or one of its lanes.", "user");
   }

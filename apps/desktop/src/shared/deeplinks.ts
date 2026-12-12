@@ -177,6 +177,13 @@ export type DeeplinkSessionTarget = {
   ownership?: DeeplinkOwnership;
   /** The account project (`accountProjectId=ap_…`). It may come without the pair. */
   accountProjectId?: string;
+  /**
+   * The computer that holds a chat no project owns (a personal chat, a
+   * scout's): `accountMachineKey` alone, without `projectId`. The phone has
+   * always read it so (its Activity and push links); only a link with no
+   * ownership pair carries it.
+   */
+  accountMachineKey?: string;
 };
 /**
  * One automation run (`ade://automation-run/<ruleId>/<runId>`): the desktop
@@ -446,6 +453,7 @@ const MAX_DEEPLINK_PROJECT_ROOT_LENGTH = 4_096;
 function readOwnershipParams(
   searchParams: URLSearchParams,
   rawUrl: string,
+  options: { machineHintAllowed?: boolean } = {},
 ):
   | { ok: true; ownership?: DeeplinkOwnership; accountProjectId?: string }
   | { ok: false; error: ParseError; rawUrl: string } {
@@ -454,20 +462,40 @@ function readOwnershipParams(
   if (rawAccountProjectId != null && !isAccountProjectId(accountProjectId)) {
     return { ok: false, error: { kind: "malformed", reason: "invalid account project id" }, rawUrl };
   }
-  const pair = readOwnershipPair(searchParams, rawUrl);
+  const pair = readOwnershipPair(searchParams, rawUrl, options);
   if (!pair.ok || !accountProjectId) return pair;
   return { ...pair, accountProjectId };
+}
+
+/** A session link's lone `accountMachineKey` (no `projectId`): the computer that holds a chat no project owns. */
+function appendSessionMachineHint(params: URLSearchParams, target: DeeplinkSessionTarget): void {
+  const key = target.accountMachineKey?.trim();
+  if (!key || target.ownership || params.has("accountMachineKey") || !isValidOpaqueId(key) || key.length > 128) return;
+  params.set("accountMachineKey", key);
+}
+
+/**
+ * A lone `accountMachineKey` (no `projectId` at all) on a session link: the
+ * computer that holds it, as the phone reads it. Null for anything else.
+ */
+function readSessionMachineHint(searchParams: URLSearchParams): string | null {
+  if (searchParams.has("projectId")) return null;
+  const key = searchParams.get("accountMachineKey")?.trim() ?? "";
+  return key && key.length <= 128 && isValidOpaqueId(key) ? key : null;
 }
 
 function readOwnershipPair(
   searchParams: URLSearchParams,
   rawUrl: string,
+  options: { machineHintAllowed?: boolean } = {},
 ):
   | { ok: true; ownership?: DeeplinkOwnership }
   | { ok: false; error: ParseError; rawUrl: string } {
   const accountMachineKey = searchParams.get("accountMachineKey")?.trim() ?? "";
   const projectId = searchParams.get("projectId")?.trim() ?? "";
   if (!accountMachineKey && !projectId) return { ok: true };
+  // A session link may name only its computer (a personal or scout chat).
+  if (options.machineHintAllowed && readSessionMachineHint(searchParams)) return { ok: true };
   if (!accountMachineKey || !projectId) {
     return {
       ok: false,
@@ -600,6 +628,7 @@ function buildAdeUrl(target: DeeplinkTarget): string {
       if (target.offset != null) params.set("offset", String(target.offset));
       appendEnvelopeParams(params, target.envelope);
       appendOwnershipParams(params, target.ownership, target.accountProjectId);
+      appendSessionMachineHint(params, target);
       const qs = params.toString();
       const base = `${ADE_DEEPLINK_SCHEME}://session/${encodeURIComponent(target.sessionId)}`;
       return qs ? `${base}?${qs}` : base;
@@ -687,6 +716,7 @@ function buildHttpsUrl(target: Exclude<DeeplinkTarget, DeeplinkOpenPlaceTarget |
       if (target.offset != null) params.set("offset", String(target.offset));
       appendEnvelopeParams(params, target.envelope);
       appendOwnershipParams(params, target.ownership, target.accountProjectId);
+      appendSessionMachineHint(params, target);
       break;
     case "automation-run":
       params.set("type", "automation-run");
@@ -1135,8 +1165,9 @@ function buildSessionTarget(sessionId: string, searchParams: URLSearchParams, ra
   const offset = parseNonNegativeIntParam(searchParams.get("offset"));
   if (offset === null) return { ok: false, error: { kind: "malformed", reason: "invalid offset anchor" }, rawUrl };
   const envelope = readEnvelopeParams(searchParams);
-  const ownershipResult = readOwnershipParams(searchParams, rawUrl);
+  const ownershipResult = readOwnershipParams(searchParams, rawUrl, { machineHintAllowed: true });
   if (!ownershipResult.ok) return ownershipResult;
+  const machineHint = ownershipResult.ownership ? null : readSessionMachineHint(searchParams);
   return {
     ok: true,
     target: {
@@ -1148,6 +1179,7 @@ function buildSessionTarget(sessionId: string, searchParams: URLSearchParams, ra
       ...(envelope ? { envelope } : {}),
       ...(ownershipResult.ownership ? { ownership: ownershipResult.ownership } : {}),
       ...(ownershipResult.accountProjectId ? { accountProjectId: ownershipResult.accountProjectId } : {}),
+      ...(machineHint ? { accountMachineKey: machineHint } : {}),
     },
     rawUrl,
   };

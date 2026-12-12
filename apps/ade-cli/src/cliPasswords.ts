@@ -151,6 +151,16 @@ export function secretsExecExitCode(value: unknown): number {
   return typeof signalNumber === "number" ? 128 + signalNumber : 1;
 }
 
+/**
+ * `ade secrets exec --raw`: the command's stdout and stderr as the brain sent
+ * them back, already masked there. Nothing else: no status line, no JSON.
+ */
+export function secretsExecRawOutput(value: unknown): { stdout: string; stderr: string } {
+  const result = unwrapActionEnvelope(value);
+  if (!isRecord(result)) return { stdout: "", stderr: "" };
+  return { stdout: asString(result.stdout) ?? "", stderr: asString(result.stderr) ?? "" };
+}
+
 /** `ade secrets exec` in text: the command's own output (already masked), then one status line. */
 export function formatSecretsExec(value: unknown): string {
   const result = unwrapActionEnvelope(value);

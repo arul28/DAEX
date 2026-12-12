@@ -35,6 +35,8 @@ type OpenTarget =
       offset?: number;
       envelope?: OpenEnvelope;
       ownership?: OpenOwnership;
+      /** A chat no project owns (personal, a scout's): its computer alone, as the phone reads it. */
+      accountMachineKey?: string;
     }
   | { kind: "file"; path: string; line?: number; laneId?: string }
   | { kind: "commit"; sha: string; laneId?: string; envelope?: OpenEnvelope }
@@ -115,10 +117,18 @@ function readOwnership(params: URLSearchParams): OpenOwnership | undefined | nul
     : { accountMachineKey, projectId };
 }
 
+/** A session link's lone `accountMachineKey` (no `projectId` at all): the computer that holds the chat. */
+function readSessionMachineHint(params: URLSearchParams): string | null {
+  if (params.has("projectId")) return null;
+  const key = (params.get("accountMachineKey") ?? "").trim();
+  return key && key.length <= 128 && !MACHINE_ID_BAD_RE.test(key) ? key : null;
+}
+
 function parseQuery(search: string): OpenTarget {
   const params = new URLSearchParams(search);
   const type = (params.get("type") ?? "").toLowerCase();
-  const read = readOwnership(params);
+  const machineHint = type === "session" ? readSessionMachineHint(params) : null;
+  const read = machineHint ? undefined : readOwnership(params);
   if (read === null && (type === "lane" || type === "session" || type === "pr")) return { kind: "unknown" };
   const ownership = read ?? undefined;
   if (type === "lane") {
@@ -139,6 +149,7 @@ function parseQuery(search: string): OpenTarget {
         ...(offset != null ? { offset } : {}),
         envelope: readEnvelope(params),
         ownership,
+        ...(machineHint ? { accountMachineKey: machineHint } : {}),
       };
     }
   }
@@ -252,6 +263,7 @@ function buildAdeUrl(target: OpenTarget): string | null {
         ["offset", target.offset],
         ...envelopeEntries(target.envelope),
         ...ownershipEntries(target.ownership),
+        ["accountMachineKey", target.ownership ? undefined : target.accountMachineKey],
       ]);
     }
     case "file": {

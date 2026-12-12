@@ -35,6 +35,7 @@ import { displayLegacyDefaultName } from "../../desktop/src/shared/legacyDefault
 import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main/services/github/githubSshAlias";
 import { samePathOnPlatform } from "../../desktop/src/shared/pathContainment";
+import { normalizeWorkGroupId, normalizeWorkGroupName } from "../../desktop/src/shared/workGroups";
 import { PROOF_DUPLICATE_CODE } from "../../desktop/src/shared/proofProvenance";
 import { MAC_DESKTOP_PROOF_BACKEND_NAME } from "../../desktop/src/shared/types/macDesktop";
 import { APP_CONTROL_PROOF_BACKEND_NAME } from "../../desktop/src/shared/types/appControl";
@@ -150,6 +151,10 @@ const MACHINE_TARGETABLE_PRIMARIES: ReadonlySet<string> = new Set([
   // (`daex link … --machine <name>`): single-machine targets only.
   "asc",
   "link",
+  // Workstream Groups there (`daex groups … --machine`): a name that machine
+  // lacks takes this machine's group id (see `withSharedWorkGroupId`).
+  "groups",
+  "group",
 ]);
 
 /**
@@ -201,7 +206,7 @@ function assertMachineOnlyVerb(primary: string, typed: string, command: readonly
  * Commands whose own `--machine` flag means something else (the machine
  * `ade machines` acts on). They keep the flag.
  */
-const OWN_MACHINE_FLAG_PRIMARIES: ReadonlySet<string> = new Set(["machines", "help"]);
+const OWN_MACHINE_FLAG_PRIMARIES: ReadonlySet<string> = new Set(["machines", "help", "doctor"]);
 /**
  * Where `--clone` sets this repository up on that machine first (GitHub only,
  * `machines.cloneForAgent` there): a chat there, or a command, device or file
@@ -340,7 +345,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       }
       throw new CliUsageError(
         `${BRAND.CLI} ${typed} runs on this machine only; --machine and --all-machines don't apply to it. `
-        + "Commands that run on another machine: chat, lanes, shell, terminal, projects, usage, drafts, apple, expo, android, asc, link, screen (mac-desktop, windows-desktop), app-control, files push|pull, providers status, secrets list|copy.",
+        + "Commands that run on another machine: chat, lanes, groups, shell, terminal, projects, usage, drafts, apple, expo, android, asc, link, screen (mac-desktop, windows-desktop), app-control, files push|pull, providers status, secrets list|copy; daex doctor --machine reads another machine's health.",
       );
     }
     return parsed;
@@ -1324,6 +1329,21 @@ export async function createMachineRemoteConnection(
     return withAppleActionResult(answer, { ...record, proofArtifactId });
   };
 
+  /**
+   * A group named with no id, sent to another machine: the id that machine
+   * already uses for that name, else this machine's, so the two never mint
+   * different `grp_*` ids for one workstream. Best effort: a read that fails
+   * leaves the name alone (both sides then derive the same id from it).
+   */
+  const withSharedWorkGroupId = async (params: JsonObject, name: string): Promise<JsonObject> => {
+    const listCall = { name: "run_ade_action", arguments: { domain: "session", action: "listWorkGroups", args: {} } };
+    const there = await callRemote("ade/actions/call", listCall).catch(() => null);
+    if (workGroupIdNamed(there, name)) return params;
+    const here = await callLocalProject("ade/actions/call", listCall).catch(() => null);
+    const id = workGroupIdNamed(here, name);
+    return id ? withWorkGroupId(params, id) : params;
+  };
+
   return {
     mode: "runtime-socket",
     projectRoot: roots.projectRoot,
@@ -1420,6 +1440,10 @@ export async function createMachineRemoteConnection(
         // review reads proof from it: this one.
         return await callLocalProject(method, params);
       }
+      const groupName = method === "ade/actions/call" && params ? nameOnlyWorkGroup(params) : null;
+      if (groupName && params) {
+        return await callRemote(method, await withSharedWorkGroupId(params, groupName));
+      }
       if (method === "ade/actions/call" && params && chatCreateCallWithoutLane(params)) {
         // Lane ids are per machine, so a chat create that names none starts
         // in the primary lane there: the project's main checkout.
@@ -1429,6 +1453,35 @@ export async function createMachineRemoteConnection(
     },
     close: () => socketClient.close(),
   };
+}
+
+/** The group name of a `session.setWorkGroup` call that names a group by name only, else null. */
+function nameOnlyWorkGroup(params: JsonObject): string | null {
+  const call = isRecord(params.arguments) ? params.arguments : null;
+  if (params.name !== "run_ade_action" || !call || call.domain !== "session" || call.action !== "setWorkGroup") return null;
+  const group = isRecord(call.args) ? call.args.group : null;
+  if (!isRecord(group) || normalizeWorkGroupId(group.id)) return null;
+  return normalizeWorkGroupName(group.name);
+}
+
+/** The id of the group called `name` in a `session.listWorkGroups` answer, or null. */
+export function workGroupIdNamed(answer: unknown, name: string): string | null {
+  let value = unwrapToolResult(answer);
+  if (isRecord(value) && "result" in value) value = value.result;
+  const wanted = normalizeWorkGroupName(name)?.toLowerCase();
+  if (!wanted || !Array.isArray(value)) return null;
+  for (const entry of value) {
+    const group = isRecord(entry) && isRecord(entry.group) ? entry.group : null;
+    const id = group ? normalizeWorkGroupId(group.id) : null;
+    if (id && normalizeWorkGroupName(group?.name)?.toLowerCase() === wanted) return id;
+  }
+  return null;
+}
+
+function withWorkGroupId(params: JsonObject, id: string): JsonObject {
+  const call = params.arguments as JsonObject;
+  const args = call.args as JsonObject;
+  return { ...params, arguments: { ...call, args: { ...args, group: { ...(args.group as JsonObject), id } } } };
 }
 
 /**

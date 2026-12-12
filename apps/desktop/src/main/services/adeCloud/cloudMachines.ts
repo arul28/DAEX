@@ -15,6 +15,7 @@ import {
   cloudCatalogOf,
   cloudStatusAwake,
   type CloudAccountState,
+  type CloudComputerStatus,
   type CloudMachineActionArgs,
   type CloudMachineActionResult,
   type CloudMachinesResult,
@@ -615,6 +616,14 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
   return {
     list,
     run,
+    /**
+     * One computer's live status (`GET .../status`): never a wake. Null when
+     * the account can't be read or an older server has no status read.
+     */
+    computerStatus: async (instanceId: string): Promise<CloudComputerStatus | null> => {
+      const client = await deps.client().catch(() => null);
+      return client?.computerStatus ? await client.computerStatus(instanceId) : null;
+    },
     /**
      * Runs `ade cloud push-work` on the computer over exec (a check reads
      * only), for the person's own Delete or Free. It wakes a resting computer,

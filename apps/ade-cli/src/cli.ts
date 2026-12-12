@@ -110,6 +110,7 @@ import {
   routedToScout,
   restingCloudChatLocation,
   type ChatLocateReport,
+  type ChatLocation,
 } from "./cliChatLocate";
 // Lazy loaders for heavy CLI-only subcommand modules so `cli.cjs serve` (DAEX Brain)
 // skips evaluating them at startup.
@@ -162,7 +163,7 @@ import { buildGithubIssuePlan } from "./cliGithubIssue";
 import { buildJiraPlan } from "./cliJira";
 import { decodeTerminalInputEscapes } from "./terminalInputEscapes";
 import { buildIssuePlan } from "./cliIssue";
-import { SECRETS_EXEC_MAX_TIMEOUT_MS, buildCodePlan, buildMessagesPlan, buildPasswordsPlan, formatPasswords, formatPasswordsCode, formatSecretsExec, secretsExecExitCode } from "./cliPasswords";
+import { SECRETS_EXEC_MAX_TIMEOUT_MS, buildCodePlan, buildMessagesPlan, buildPasswordsPlan, formatPasswords, formatPasswordsCode, formatSecretsExec, secretsExecExitCode, secretsExecRawOutput } from "./cliPasswords";
 import { buildAppsPlan, buildMacAppPlan, runAppsMcpStdio } from "./cliApps";
 import { flagValueVerbRepair, withFlagValueVerbsMoved } from "./cliFlagValueVerbs";
 import fs from "node:fs";
@@ -193,6 +194,7 @@ import {
   CliDeeplinkUsageError,
   openUrlViaOs,
   runDeeplinkCommandAsync,
+  type DeeplinkOwnershipHint,
   type LinkEnvelopeContext,
 } from "./commands/deeplinks";
 // `./commands/skill` and `./commands/reportIssue` are loaded lazily inside their command handlers.
@@ -225,6 +227,8 @@ import {
 import { DEMO_STEP_MAX_CHARS, parseDemoStepFocus } from "../../desktop/src/shared/demoVideo/demoContract";
 import { SCENE_PREVIEW_WIDTH } from "../../desktop/src/shared/scenePreview";
 import { quoteShellArg } from "../../desktop/src/shared/shell";
+import { isProjectNotRegisteredError } from "./services/projects/projectRegistrationRefusal";
+import type { MachineHealthPlan, MachineHealthSource } from "./cliCloudHealth";
 import type { MachineWorkCopy } from "./cliRemoteWork";
 import { machineVersionsDrift } from "../../desktop/src/shared/machineVersions";
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
@@ -1520,6 +1524,13 @@ export type CliPlan =
        */
       exitCodeFromResult?: (result: unknown) => number;
       /**
+       * Print the result as plain streams in every output mode: `stdout` on
+       * stdout as is (no JSON, no added newline), `stderr` on stderr
+       * (`ade secrets exec --raw`). The exit code still comes from
+       * `exitCodeFromResult`.
+       */
+      rawOutput?: (result: unknown) => { stdout: string; stderr: string };
+      /**
        * After the call, run `plan` every `intervalMs` until `done` says the
        * result is final, and print each new `progress` line to stderr
        * (`ade android sdk install --wait`). The last result is the command's.
@@ -1592,6 +1603,7 @@ export type CliPlan =
   | { kind: "setup"; rest: string[] }
   | { kind: "connect"; rest: string[] }
   | { kind: "doctor"; online: boolean }
+  | MachineHealthPlan
   | { kind: "report-issue"; open: boolean; send: boolean }
   | {
     kind: "reset";
@@ -1931,6 +1943,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex sync status | devices                    Machine sync and paired devices (pair a phone: daex brain pin generate)
     $ daex status                                   Does the ${BRAND.NAME} brain answer
     $ daex doctor [--online]                        Inspect installed app and machine-brain health
+    $ daex doctor --machine <name>                  Read-only health of another machine (cloud or paired): wakes nothing
     $ daex health --text                            This project's problems and their fixes
     $ daex report-issue [--send] [--open]           Print a redacted diagnostic report; --send hands it to ${BRAND.NAME} privately,
                                                     --open then opens a public GitHub issue that holds only its reference
@@ -4001,6 +4014,11 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat group "<group-name-or-id>" [--session <id>] [--icon <icon>] [--color <color>]
     $ daex chat group --clear [--session <id>]
 
+  On another machine: add --machine <name> to any groups command (or chat group).
+  A name that machine lacks reuses this machine's group id, so both stay one group.
+    $ daex groups list --machine <name> --text
+    $ daex groups add "<group-name>" <session-id> --machine <name>
+
   Colors: ${WORK_GROUP_COLOR_KEYS.join(", ")} (or #rrggbb)
   Icons:  ${WORK_GROUP_ICON_KEYS.join(", ")}
 `,
@@ -5612,12 +5630,15 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   export is in the
   ${BRAND.NAME} desktop app (Settings › Passwords & Secrets).
   --env NAME (repeatable or A,B) passes only those; any other option before
-  \`--\` is refused. --timeout 10m (at most 60m).
+  \`--\` is refused. --timeout 10m (at most 60m). --cwd <dir> runs it there
+  (inside this project or a lane only). --raw prints just its masked stdout
+  (stderr to stderr), no JSON.
   It exits with the command's own exit code (124 if it timed out).
 
     $ daex secrets list --text                      List secret names and metadata
     $ daex secrets exec -- npm run deploy           Run a command with the secrets in its env
     $ daex secrets exec --env STRIPE_API_KEY -- sh -c 'stripe login --api-key "$STRIPE_API_KEY"'
+    $ daex secrets exec --raw --cwd apps/web -- npm run print-config   Masked stdout only, run in apps/web
     $ daex secrets set STRIPE_API_KEY --value sk_... Save for this project, on every computer
     $ daex secrets set TOKEN --value local --storage device  This computer only
     $ printf %s "$TOKEN" | daex secrets set TOKEN --stdin
@@ -5826,6 +5847,11 @@ ${ASC_HELP}`,
                                                     Agents start a lane with the size it needs (--machine cloud --size).
     $ daex cloud sleep <machine>                  Sleep now (uses no credits)
     $ daex cloud wake <machine>                   Wake (at 0 credits the server refuses it, except a Small one)
+    $ daex cloud wake <machine> --wait [--timeout 5m]
+                                                    Wake, then wait until its brain answers over sync; says
+                                                    resumed memory or cold boot. Exit 1 if it doesn't in time
+    $ daex cloud health <machine> --text          Read-only: state, awake since, restarts, brain build, sync
+                                                    answer, resumed or cold boot. Wakes nothing (agents may run it)
     $ daex cloud resize <machine> --shape large   Same kind, new size; it restarts
     $ daex cloud resize --request --size large --reason "Android needs it"
                                                     An agent asks the person (a card in its chat); nothing changes until they confirm
@@ -24573,8 +24599,17 @@ function buildCloudPlan(args: string[]): CliPlan {
     case "sleep":
       return cloudStep("sleep", "sleep", { machine: target() });
     case "wake":
-    case "start":
+    case "start": {
+      // `--wait`: wake, then read until its brain answers over sync (`cliCloudHealth.ts`).
+      const waitRaw = readValue(args, ["--timeout"]);
+      const wait = readFlag(args, ["--wait"]);
+      if (waitRaw != null && !wait) throw new CliUsageError("daex cloud wake <machine> --wait --timeout 5m (--timeout goes with --wait).");
+      if (wait) return machineHealthPlan(target(), "cloud-wake", waitRaw);
       return cloudStep("wake", "wake", { machine: target() }, "cloud-result", true);
+    }
+    case "health":
+    case "doctor":
+      return machineHealthPlan(target(), "cloud-health", null);
     // An agent's Index search on ADE Cloud Free: a Sponsored card in its chat, nothing installed.
     case "recommend": {
       const need = readValue(args, ["--need"]) ?? firstPositional(args);
@@ -24729,8 +24764,19 @@ function buildCloudPlan(args: string[]): CliPlan {
       // Ready machines are gone: a new lane gets its own computer when it starts.
       throw new CliUsageError(`daex cloud ready no longer exists: ${BRAND.NAME} makes a computer for each new lane. Use daex chat create --machine cloud --provider <p> --model <id> --prompt \"…\".`);
     default:
-      throw new CliUsageError(`Unknown cloud command "${sub}". Use: status, lanes, chats, sessions, backups, snapshots, jobs, project, list, create, sleep, wake, resize, update, copy, move, delete, limits, hours, phone-provider, prepare-stop, push-work, work-state.`);
+      throw new CliUsageError(`Unknown cloud command "${sub}". Use: status, lanes, chats, sessions, backups, snapshots, jobs, project, list, health, create, sleep, wake, resize, update, copy, move, delete, limits, hours, phone-provider, prepare-stop, push-work, work-state.`);
   }
+}
+
+/** `cloud health`, `cloud wake --wait` and `doctor --machine`: one read of another computer, waiting up to `--timeout` for a wake. */
+function machineHealthPlan(machine: string, source: MachineHealthSource, timeout: string | null): MachineHealthPlan {
+  let waitMs = 0;
+  if (source === "cloud-wake") {
+    waitMs = timeout == null ? 5 * 60_000 : parseSnoozeDurationMs(timeout);
+    if (!Number.isFinite(waitMs) || waitMs <= 0) throw new CliUsageError("daex cloud wake <machine> --wait --timeout <duration> (e.g. 90s, 5m; at most 30m).");
+    waitMs = Math.min(waitMs, 30 * 60_000);
+  }
+  return { kind: "machine-health", machine, source, waitMs };
 }
 
 /** The lane verbs: `ade cloud lanes` lists; `show|delete|free|start|keep|git <lane>`; a lane alone is `show`. */
@@ -25030,6 +25076,13 @@ function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote
     if (nameValues.some((value) => !splitCommaList([value]).length)) throw new CliUsageError("secrets exec --env needs a secret name.");
     const names = splitCommaList(nameValues);
     const timeoutValue = readValue(args, ["--timeout"]);
+    // `--cwd <dir>`: where the command runs (relative to here). The brain still
+    // refuses any folder outside this project and its lanes, symlinks resolved.
+    const cwdValue = readValue(args, ["--cwd"]);
+    if (cwdValue != null && !cwdValue.trim()) throw new CliUsageError("secrets exec --cwd needs a folder.");
+    // `--raw`: print only the command's own stdout (masked as always), its
+    // stderr to stderr, and exit with its code: no JSON or status line to unwrap.
+    const rawOutput = readFlag(args, ["--raw", "--stdout-only"]);
     // Anything else before `--` is refused: a typo such as `--only NAME` was
     // skipped and the command got every secret.
     const leftover = args.find((arg) => arg !== "--" && !ANYWHERE_OUTPUT_SWITCHES.has(arg));
@@ -25049,10 +25102,11 @@ function buildSecretsPlan(args: string[], target: { remote: boolean } = { remote
       formatter: "secrets-exec",
       steps: [actionStep("result", "project_secret", "exec", {
         command: execTail,
-        cwd: process.cwd(),
+        cwd: cwdValue != null ? resolveCliPathArg(cwdValue.trim()) : process.cwd(),
         ...(names.length ? { names } : {}),
         timeoutMs,
       })],
+      ...(rawOutput ? { rawOutput: secretsExecRawOutput } : {}),
       minTimeoutMs: timeoutMs + 30_000,
       ...(askedTimeoutMs > timeoutMs
         ? { progressNotice: `secrets exec: --timeout ${timeoutValue} is over the 60-minute limit; the command stops after 60 minutes.` }
@@ -28026,6 +28080,9 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     };
   }
   if (primary === "doctor") {
+    // `--machine <name>`: another computer's health, read-only (`cliCloudHealth.ts`).
+    const machine = readValue(args, ["--machine"])?.trim();
+    if (machine) return machineHealthPlan(machine, "doctor", null);
     return {
       kind: "doctor",
       online: readFlag(args, ["--online"]),
@@ -30123,6 +30180,41 @@ export function readOnlyPlainFolderRefusal(plan: CliPlan & { kind: "execute" }, 
     + `Run this from a project folder (or pass --project-root <folder>), or make this folder one with \`${BRAND.CLI} projects add ${projectRoot}\`.`;
 }
 
+/**
+ * The refusal for a folder the brain does not have as a project: how to add
+ * it, by hand's same steps. When the folder came from an inherited
+ * `ADE_PROJECT_ROOT` and the caller named another brain (`--socket`), says
+ * that too: the usual cause is a lane shell pointed at a dev brain.
+ */
+export function projectNotRegisteredMessage(input: {
+  projectRoot: string;
+  endpoint: string | null;
+  inheritedRoot: boolean;
+}): string {
+  const socketArg = input.endpoint ? ` --socket ${quoteShellArg(input.endpoint)}` : "";
+  const add = `${BRAND.CLI}${socketArg} projects add ${quoteShellArg(input.projectRoot)}`;
+  if (input.inheritedRoot && input.endpoint) {
+    return `ADE_PROJECT_ROOT (inherited from this shell) names ${input.projectRoot}, which the ${BRAND.NAME} brain at ${input.endpoint} does not have as a project, so ${BRAND.NAME} did not register it there. `
+      + `Run from the project you mean (or pass --project-root <folder>), or add it there on purpose: ${add}`;
+  }
+  return `${input.projectRoot} is not a ${BRAND.NAME} project yet, and ${BRAND.NAME} only adds a project when you ask. `
+    + `Add it (the same steps as in the app): ${add}, or run this from a project folder (--project-root <folder>).`;
+}
+
+/**
+ * `ADE_PROJECT_ROOT` this shell inherited, when the folder the command runs
+ * in belongs to a different project: the command uses the inherited one,
+ * which a caller pointing `--socket` at another brain rarely means.
+ */
+export function inheritedProjectRootConflict(options: Pick<GlobalOptions, "projectRoot">, cwd = process.cwd()): { inherited: string; here: string } | null {
+  if (options.projectRoot != null) return null;
+  const envRoot = process.env.ADE_PROJECT_ROOT?.trim();
+  if (!envRoot) return null;
+  const inherited = path.resolve(envRoot);
+  const here = findProjectRoots(cwd).projectRoot;
+  return pathsEqual(realpathIfExists(here), realpathIfExists(inherited)) ? null : { inherited, here };
+}
+
 function buildMachinesPlan(args: string[]): CliPlan {
   const sub = firstPositional(args) ?? "list";
   if (sub === "list" || sub === "ls") {
@@ -30889,6 +30981,9 @@ async function resolveDesktopSocketProjectId(
     );
     return isRecord(registered) ? asString(registered.projectId) : null;
   } catch (error) {
+    if (isProjectNotRegisteredError(error)) {
+      throw new CliUsageError(projectNotRegisteredMessage({ projectRoot, endpoint: connection.socketPath ?? null, inheritedRoot: false }));
+    }
     // A genuinely legacy desktop socket has no `projects.add` at all, and
     // staying a pass-through is correct there. Anything else — a permission
     // refusal, a stale registry, a disk error — means `activeProjectId` is
@@ -30983,10 +31078,26 @@ async function createConnection(
         close: () => socketClient?.close(),
       };
       if (autoRegisterProject) {
+        // `--socket` at another brain with an inherited root that is not this
+        // folder's project: say which one the command uses.
+        const conflict = explicitEndpoint ? inheritedProjectRootConflict(options) : null;
+        if (conflict) {
+          process.stderr.write(
+            `daex: using ADE_PROJECT_ROOT=${conflict.inherited} (inherited), not this folder's ${conflict.here}. `
+            + `Pass --project-root ${quoteShellArg(conflict.here)} to use this folder.\n`,
+          );
+        }
         const registered = await connection.request(
           "projects.add",
           automaticProjectRegistrationParams(roots.projectRoot),
-        );
+        ).catch((error: unknown) => {
+          if (!isProjectNotRegisteredError(error)) throw error;
+          throw new CliUsageError(projectNotRegisteredMessage({
+            projectRoot: roots.projectRoot,
+            endpoint: explicitEndpoint ? machineSocketPath : null,
+            inheritedRoot: options.projectRoot == null && Boolean(process.env.ADE_PROJECT_ROOT?.trim()),
+          }));
+        });
         const registeredProjectId = isRecord(registered)
           ? asString(registered.projectId)
           : null;
@@ -31002,6 +31113,9 @@ async function createConnection(
       try {
         socketClient?.close();
       } catch {}
+      // The brain does not have this folder as a project: running it on an
+      // in-process runtime instead would make the folder a project anyway.
+      if (error instanceof CliUsageError) throw error;
       if (args.machineRuntimeOnly) throw error;
       // A brain answered and was refused (a newer or foreign build, a role it
       // cannot serve, a repair blocked from inside it). Running this command
@@ -48333,7 +48447,7 @@ function createLinkEnvelopeResolver(
 /** This computer's account machine key and the project's id, from the brain that serves the project. */
 function createLinkOwnershipResolver(
   options: GlobalOptions,
-): (target: OwnedDeeplinkTarget) => Promise<DeeplinkOwnership | null> {
+): (target: OwnedDeeplinkTarget) => Promise<DeeplinkOwnership | DeeplinkOwnershipHint | null> {
   return async (target) => {
     const targetedMachine = options.machine?.trim() || null;
     // A run link names this project only through its chat; the brain has no
@@ -48380,23 +48494,49 @@ function createLinkOwnershipResolver(
   };
 }
 
-/** The ownership of a chat found on the account (`chats.locate`), or null for a chat no project holds. */
-async function chatLinkOwnershipFromAccount(options: GlobalOptions, sessionId: string): Promise<DeeplinkOwnership | null> {
+/**
+ * Where a link to a chat found on the account (`chats.locate`) opens:
+ * - one place in a project: that computer and project (and its account project);
+ * - one place outside any project (a personal or scout chat): its computer
+ *   alone, which the app routes to;
+ * - copies in one account project on several computers: that account project,
+ *   whose copy the app picks;
+ * - else (not found, or really in two places) nothing, and the link opens wherever it is clicked.
+ */
+async function chatLinkOwnershipFromAccount(options: GlobalOptions, sessionId: string): Promise<DeeplinkOwnership | DeeplinkOwnershipHint | null> {
   const report = await locateChatOnAccount(options, sessionId);
-  if (report.matches.length !== 1) return null;
-  const match = report.matches[0]!;
-  if (match.scope.kind !== "project") return null;
-  const { localLinkOwnership, accountProjectIdForCopy } = await import("./services/projects/localLinkOwnership");
-  if (match.isThisMachine) {
-    return match.scope.rootPath ? localLinkOwnership(match.scope.rootPath) : null;
+  const { localLinkOwnership, accountProjectIdForCopy, localAccountMachineKey } = await import("./services/projects/localLinkOwnership");
+  const machineKeyOf = (match: ChatLocation): string | null => (match.isThisMachine ? localAccountMachineKey() : match.machineKey);
+  // The same place answered twice (this brain and the account's remembered copy) is one place.
+  const places = new Map<string, ChatLocation>();
+  for (const match of report.matches) {
+    const where = machineKeyOf(match) ?? (match.isThisMachine ? "here" : match.machineName);
+    const scope = match.scope.kind === "project" ? `project:${match.scope.projectId}` : match.scope.kind === "bots" ? `bots:${match.scope.botId ?? ""}` : "personal";
+    if (!places.has(`${where}|${scope}`)) places.set(`${where}|${scope}`, match);
   }
-  if (!match.machineKey) return null;
-  const accountProjectId = accountProjectIdForCopy(match.machineKey, match.scope.projectId);
-  return {
-    accountMachineKey: match.machineKey,
-    projectId: match.scope.projectId,
-    ...(accountProjectId ? { accountProjectId } : {}),
-  };
+  const unique = [...places.values()];
+  if (unique.length === 1) {
+    const match = unique[0]!;
+    if (match.scope.kind !== "project") {
+      const accountMachineKey = machineKeyOf(match);
+      return accountMachineKey ? { kind: "machine", accountMachineKey } : null;
+    }
+    if (match.isThisMachine) return match.scope.rootPath ? localLinkOwnership(match.scope.rootPath) : null;
+    if (!match.machineKey) return null;
+    const accountProjectId = accountProjectIdForCopy(match.machineKey, match.scope.projectId);
+    return {
+      accountMachineKey: match.machineKey,
+      projectId: match.scope.projectId,
+      ...(accountProjectId ? { accountProjectId } : {}),
+    };
+  }
+  // Copies on several computers: one account project names them all.
+  const accountProjects = new Set(unique.map((match) => {
+    const key = machineKeyOf(match);
+    return match.scope.kind === "project" && key ? accountProjectIdForCopy(key, match.scope.projectId) : null;
+  }));
+  const [only] = [...accountProjects];
+  return accountProjects.size === 1 && only ? { kind: "account-project", accountProjectId: only } : null;
 }
 
 /** The first `runtimeOwnedElsewhere` / `ownedElsewhere` record in a result, two levels deep. */
@@ -48831,7 +48971,7 @@ async function executePlan(
       ...(plan.needsLiveRuntime ? { needsLiveRuntime: plan.needsLiveRuntime } : {}),
     });
   } catch (error) {
-    if (error instanceof CliToolError) throw error;
+    if (error instanceof CliToolError || error instanceof CliUsageError) throw error;
     const roots = resolveRoots(options);
     let socketPath = path.join(resolveProjectAdeDir(roots.projectRoot), "ade.sock");
     try {
@@ -50200,6 +50340,24 @@ async function runParsedCli(
         exitCode,
       };
     }
+    if (plan.kind === "machine-health") {
+      const { formatMachineHealth, runMachineHealth } = await import("./cliCloudHealth");
+      const client = await connectMachineRuntimeDaemon(parsed.options, parsed.options.socketPath?.trim() || null);
+      try {
+        const report = await runMachineHealth(plan, {
+          request: (method, params, requestOptions) => client.request(method, params, requestOptions),
+          unwrap: (value) => unwrapActionEnvelope(unwrapToolResult(value)),
+          progress: parsed.options.json ? null : (line) => process.stderr.write(`${line}\n`),
+        });
+        return {
+          output: parsed.options.text ? `${formatMachineHealth(report)}\n` : formatOutput(report, parsed.options, undefined),
+          // A read answers 0 whatever it found; a wait or a doctor check fails when the brain doesn't answer.
+          exitCode: plan.source === "cloud-health" || report.ready ? 0 : 1,
+        };
+      } finally {
+        client.close();
+      }
+    }
     if (plan.kind === "doctor") {
       const result = await runDoctorCommand(plan.online, parsed.options, {
         resolveMachineRuntimeSocketPath,
@@ -50397,6 +50555,14 @@ async function runParsedCli(
           ])}\n${saved.warning ? `warning: ${saved.warning}\n` : ""}`
           : formatOutput(saved, parsed.options, undefined),
         exitCode: 0,
+      };
+    }
+    if (plan.rawOutput && !isMachineFanOutResult(result)) {
+      const streams = plan.rawOutput(result);
+      if (streams.stderr) process.stderr.write(streams.stderr);
+      return {
+        output: streams.stdout,
+        exitCode: plan.exitCodeFromResult ? plan.exitCodeFromResult(result) : 0,
       };
     }
     const formatter = inferFormatter(plan);

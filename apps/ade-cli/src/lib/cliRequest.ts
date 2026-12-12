@@ -70,11 +70,19 @@ export function proofCallerRootArgs() {
   };
 }
 
+/**
+ * The CLI's lookup of the project it runs in. `requireRegistered`: the brain
+ * answers a project a person already added (a lane or worktree folds into
+ * it) and refuses any other folder (`PROJECT_NOT_REGISTERED_CODE`) instead of
+ * registering it. `daex projects add` is the explicit way, with the same
+ * settings as adding a project by hand. An older brain ignores the flag.
+ */
 export function automaticProjectRegistrationParams(rootPath: string): {
   rootPath: string;
   catalogVisibility: "system";
   registrationSource: "runtime-auto";
   withoutIcon: true;
+  requireRegistered: true;
 } {
   return {
     rootPath,
@@ -82,6 +90,7 @@ export function automaticProjectRegistrationParams(rootPath: string): {
     registrationSource: "runtime-auto",
     // The CLI only wants the id; an icon costs the brain a worker process.
     withoutIcon: true,
+    requireRegistered: true,
   };
 }
 

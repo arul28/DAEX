@@ -7,6 +7,51 @@ import { machineLabelForMachine } from "../state/adeCloudLaneIndex";
 const ANNOUNCE_WINDOW_MS = 5 * 60_000;
 const announced = new Set<string>();
 
+/** One past freeze of a machine, for the Connection Doctor's short history. */
+export type HostStallHistoryEntry = {
+  endedAt: number;
+  durationMs: number;
+  /** Two words or a figure: "CPU 21/8", "restarted", "folder", "busy". */
+  cause: string;
+};
+
+/** The freezes kept per machine, newest first, and for how long. */
+const HISTORY_LIMIT = 5;
+const HISTORY_WINDOW_MS = 24 * 60 * 60_000;
+const history = new Map<string, HostStallHistoryEntry[]>();
+
+function stallCause(stall: RemoteRuntimeHostStall): string {
+  if (stall.blockedPath) return "folder";
+  if (stall.restarted) return "restarted";
+  const load = stall.loadAverage1m;
+  const cores = stall.cpuCount;
+  return typeof load === "number" && typeof cores === "number" && load > cores ? `CPU ${Math.round(load)}/${cores}` : "busy";
+}
+
+/**
+ * Keeps a freeze in this window's short history under each of the machine's
+ * ids (its account key and saved target id), once per freeze: the toast says
+ * it once and goes, the Connection Doctor lists the last few.
+ */
+export function recordHostStall(ids: ReadonlyArray<string | null | undefined>, stall: RemoteRuntimeHostStall | null | undefined, now = Date.now()): void {
+  if (!stall || now - stall.endedAt > HISTORY_WINDOW_MS) return;
+  const entry: HostStallHistoryEntry = { endedAt: stall.endedAt, durationMs: stall.durationMs, cause: stallCause(stall) };
+  for (const id of new Set(ids.map((value) => value?.trim()).filter((value): value is string => Boolean(value)))) {
+    const kept = (history.get(id) ?? []).filter((past) => now - past.endedAt <= HISTORY_WINDOW_MS);
+    // The same freeze comes back with every reconnect, its end rounded through two clocks.
+    if (kept.some((past) => Math.abs(past.endedAt - stall.endedAt) < 30_000)) continue;
+    history.set(id, [entry, ...kept].sort((a, b) => b.endedAt - a.endedAt).slice(0, HISTORY_LIMIT));
+    if (history.size > 64) history.delete(history.keys().next().value as string);
+  }
+}
+
+/** The machine's last few freezes in this window, newest first. */
+export function recentHostStalls(id: string | null | undefined, now = Date.now()): HostStallHistoryEntry[] {
+  const key = id?.trim();
+  if (!key) return [];
+  return (history.get(key) ?? []).filter((entry) => now - entry.endedAt <= HISTORY_WINDOW_MS);
+}
+
 function resolveHostToastMachineName(args: {
   machineKey: string | null | undefined;
   targetId?: string | null;
@@ -41,6 +86,7 @@ export function announceHostStall(args: {
   const { stall } = args;
   if (!stall || !args.machineKey) return;
   const now = args.now ?? Date.now();
+  recordHostStall([args.machineKey, args.targetId], stall, now);
   if (now - stall.endedAt > ANNOUNCE_WINDOW_MS) return;
   // The age travels rounded through two clocks; 30 s buckets keep one freeze
   // one toast across the reconnects that follow it.
