@@ -118,7 +118,8 @@ Notes:
   lists the states and users.
 - An issue synced to a GitHub issue (`daex linear issue` shows `github sync`)
   mirrors every comment and comment edit to GitHub, often a public repo.
-  `comment` and `comment-edit` refuse there unless you pass `--allow-public`;
+  `comment`, `comment-edit` and `daex issue comment` refuse there unless you
+  pass `--allow-public`;
   pass it only when the text is fit for that GitHub issue (no private notes,
   internal links, or customer details).
 - `comment`, `set-state`, `assign`, and `label` all accept the value via a flag
