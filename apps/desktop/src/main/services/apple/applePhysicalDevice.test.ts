@@ -11,6 +11,7 @@ import {
   runOnPhysicalDevice,
   savePreferredPhysicalDevice,
   selectPhysicalDevice,
+  summarizePhysicalDeliveryReadiness,
   type ExecCommandFn,
 } from "./applePhysicalDevice";
 
@@ -267,5 +268,23 @@ describe("applePhysicalDevice contract", () => {
     expect(result.launched).toBe(false);
     expect(result.errorCode).toBe("launch_failed");
     expect(launchCalls).toBe(0);
+  });
+});
+
+describe("physical delivery readiness (shared by status and plan)", () => {
+  it("never counts a phone with no USB or Wi-Fi link as ready, and says how to connect it", () => {
+    const paired = parseDevicectlListJson(sampleDevicectlList([
+      makeDeviceRecord({ udid: "00008140-CCC3", name: "Desk iPhone", transport: "", tunnelState: "unavailable" }),
+    ]));
+    const summary = summarizePhysicalDeliveryReadiness({ supported: true, devices: paired, preferredUdid: null });
+    expect(paired[0]?.connectionType).toBe("unknown");
+    expect(paired[0]?.readiness).toBe("disconnected");
+    expect(summary.state).toBe("needs_attention");
+    expect(summary.readyDevices).toEqual([]);
+    expect(summary.hint).toContain("Desk iPhone");
+
+    const wired = parseDevicectlListJson(sampleDevicectlList([makeDeviceRecord({ udid: "00008140-DDD4", name: "Work iPhone" })]));
+    expect(summarizePhysicalDeliveryReadiness({ supported: true, devices: [...paired, ...wired], preferredUdid: null }).state).toBe("ready");
+    expect(summarizePhysicalDeliveryReadiness({ supported: false, reason: "macOS only", devices: [], preferredUdid: null }).state).toBe("unsupported");
   });
 });

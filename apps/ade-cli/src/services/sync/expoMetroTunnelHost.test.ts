@@ -56,6 +56,7 @@ describe("expoMetroTunnelHost & CLI apple helpers contract", () => {
       firstPositional,
       rootArgs: () => ({}),
       laneId: "lane-1",
+      createUsageError: (message: string) => new Error(message),
     });
 
     const schemePlan = tryBuildAppleSharePlan("share", ["--scheme", "Demo"], makeHelpers());

@@ -435,6 +435,8 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   ["ios_simulator.expoTunnelStart", IOS_SIMULATOR_LAUNCH_TIMEOUT_MS],
   // Cloud share runs source upload + remote ARM64 build + download + AppDrop upload sequentially.
   ["ios_simulator.shareApp", 65 * 60_000],
+  // Revoke waits behind a share's upload on the same scope lock, then sends one DELETE per link: the share's budget.
+  ["ios_simulator.shareRevoke", 65 * 60_000],
   // The ADE Cloud iPhone: a build uploads the project and builds it there; a
   // start may wait for a free phone (`CLOUD_PHONE_CALL_TIMEOUT_MS`, `CLOUD_PHONE_BUILD_TIMEOUT_MS`).
   ["cloud_phone.launch", CLOUD_PHONE_BUILD_TIMEOUT_MS],

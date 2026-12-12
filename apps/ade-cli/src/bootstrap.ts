@@ -2744,6 +2744,24 @@ export async function createAdeRuntime(args: {
             set: (key, value) => accountVaultStore.set(ACCOUNT_SCOPE_ALL, APPDROP_VAULT_KIND, key, value),
           }
           : null,
+        // Where a manage key goes when the account vault can't take it: this
+        // computer's encrypted store, never the share's output.
+        appDropDeviceVault: (() => {
+          let store: EncryptedFileCredentialStore | null = null;
+          const open = () => (store ??= new EncryptedFileCredentialStore({
+            secretsDir: resolveMachineAdeLayout().secretsDir,
+            credentialChangePollIntervalMs: null,
+          }));
+          return {
+            // An unreadable store is an error, never "no saved link": that would make a duplicate public link.
+            get: async (key: string) => {
+              const read = await open().getWithReadState(key);
+              if (read.state === "unreadable") throw new Error("this computer's encrypted DAEX store could not be read");
+              return read.value;
+            },
+            set: (key: string, value: string) => open().set(key, value),
+          };
+        })(),
         getAppDropAccountId: () => accountAuthService.getStatus().userId ?? null,
         cloudUnsignedIpa: async ({ laneId, ...buildArgs }) => {
           const laneResolvers = withRemoteWorkLaneResolvers(projectRoot, {

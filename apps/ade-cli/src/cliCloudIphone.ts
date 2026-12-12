@@ -20,6 +20,8 @@ import {
   type ParsedCli,
 } from "./cli";
 import { BRAND } from "../../desktop/src/shared/brand";
+import { resolveProjectKeysForRoot } from "../../desktop/src/main/services/apple/appleLocalRelease";
+import { cloudReleaseTeamRefusal, parseCloudAppleReleaseFlags } from "./cliAppleRelease";
 
 /* ──────────────────────────────────────────────────────────────────────────
    `ade apple …` on the ADE Cloud iPhone (`ios@cloud`).
@@ -529,23 +531,9 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
   // A compile check with no phone: the build alone, where builds run before the phone (status says).
   build: (args) => ({ action: "build", args: buildArgs(args), timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS, label: "build with no cloud iPhone" }),
   // A signed App Store build sent to App Store Connect (TestFlight), with no Mac and no phone: Release unless named.
-  release: (args) => {
-    const unsupportedLocalOnly = ["--dry-run", "--export-only", "--workspace", "--project", "--out-dir", "--out"]
-      .find((name) => args.flags.has(name));
-    if (unsupportedLocalOnly) {
-      throw new CliUsageError(
-        `${BRAND.CLI} apple release ${unsupportedLocalOnly} is only supported on a local or paired Mac, not --machine cloud. Run without --machine cloud (or pass --machine "<Mac>").`,
-      );
-    }
-    const buildNumber = flag(args, "--build-number");
-    const team = flag(args, "--team");
-    const bundleId = flag(args, "--bundle-id");
-    return {
-      action: "release",
-      args: { ...buildArgs(args), ...(buildNumber ? { buildNumber } : {}), ...(team ? { team } : {}), ...(bundleId ? { bundleId } : {}) },
-      timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS,
-      label: "signed App Store release",
-    };
+  // `callFor` sends `release` through `releaseCall` (strict parse) before this table; listed for help and verb lists only.
+  release: () => {
+    throw new CliToolError("Internal error: apple release --machine cloud must go through its strict parser.", { verb: "release" });
   },
   "build-log": (args) => {
     const job = args.words[0];
@@ -777,6 +765,20 @@ const SLOT_ACTIONS: ReadonlySet<string> = new Set([
   "runTests", "perf", "networkRequests", "a11yAudit", "a11ySettings", "deviceState",
 ]);
 
+/** `apple release --machine cloud`: a signed App Store build sent to App Store Connect, with no Mac and no phone. */
+function releaseCall(tokens: readonly string[], root: () => string): Call {
+  const { path: sub, ...rest } = parseCloudAppleReleaseFlags(tokens, {
+    createUsageError: (message) => new CliUsageError(message),
+    ownLaneId: process.env.ADE_LANE_ID?.trim() || null,
+  });
+  return {
+    action: "release",
+    args: { root: root(), ...(sub ? { path: sub } : {}), ...rest },
+    timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS,
+    label: "signed App Store release",
+  };
+}
+
 /** One `ade apple` verb as a `cloud_phone` call. */
 function callFor(verb: string, tokens: string[], root: () => string): Call {
   const handler = Object.hasOwn(VERBS, verb) ? VERBS[verb] : undefined;
@@ -786,6 +788,8 @@ function callFor(verb: string, tokens: string[], root: () => string): Call {
       { verb },
     );
   }
+  // A release publishes: its own strict parser, so a typo never becomes an upload.
+  if (verb === "release") return releaseCall(tokens, root);
   const parsedArgs = readArgs(tokens, VALUE_FLAG_SET, root);
   const slot = slotFromArgs(parsedArgs);
   const call = handler(parsedArgs, verb);
@@ -910,13 +914,26 @@ export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]
   const controlAction = call.action === "control" ? asString(call.args.action) : null;
   if (controlAction && (CLOUD_PHONE_STATE_ACTIONS as readonly string[]).includes(controlAction)) {
     // Unread (a dropped link, a slow brain): refused too, since sending it could start a phone an older brain can't use.
-    const status = await readCloudPhoneStatus(parsed).catch(() => null);
+    const status = await readCloudPhoneStatus(parsed).catch((error: unknown) => {
+      if (error instanceof CliUsageError) throw error;
+      return null;
+    });
     if (!isRecord(status)) {
       throw new CliToolError(`Couldn't check this computer's ${BRAND.NAME}, so no phone was started. Try again.`, { verb });
     }
     if (status.access === "on" && !brainKnowsControl(status, controlAction)) {
       throw new CliToolError(`This computer runs an older ${BRAND.NAME} that can't keep cloud iPhone states, so no phone was started. Update ${BRAND.NAME}, then try again.`, { verb });
     }
+  }
+  if (call.action === "release") {
+    // The cloud signs with the default App Store Connect key: refuse when this project is bound to another team.
+    // A usage refusal (a plain folder, a bad flag) is the answer; any other read failure is "unconfirmed".
+    const ascStatus = await readAppStoreConnectStatus(parsed).catch((error: unknown) => {
+      if (error instanceof CliUsageError) throw error;
+      return null;
+    });
+    const refusal = cloudReleaseTeamRefusal(ascStatus, resolveProjectKeysForRoot(asString(call.args.root) ?? buildRoot(parsed.options)));
+    if (refusal) throw new CliToolError(refusal, { verb });
   }
   const plan: CliPlan & { kind: "execute" } = {
     kind: "execute",
@@ -933,6 +950,18 @@ export async function runCloudIphoneCommand(parsed: ParsedCli, command: string[]
   const failed = isRecord(value) && value.failed === true;
   if (!options.text) return { output: formatOutput(value, options, undefined), exitCode: failed ? 1 : 0 };
   return { output: `${textOf(call, value)}${filed ? `${filed}\n` : ""}`, exitCode: failed ? 1 : 0 };
+}
+
+/** The brain's `app_store_connect.getStatus` (teams, default and project bindings; never the key). */
+async function readAppStoreConnectStatus(parsed: ParsedCli): Promise<unknown> {
+  const options: GlobalOptions = { ...parsed.options, machine: null, allMachines: false, machineProject: null, machineWorkCopy: null, timeoutMs: 20_000 };
+  const plan: CliPlan & { kind: "execute" } = {
+    kind: "execute",
+    label: "App Store Connect status",
+    steps: [actionStep("result", "app_store_connect", "getStatus", {})],
+    shapeResult: (values) => values.result,
+  };
+  return executePlan(plan, options).then(unwrapActionEnvelope);
 }
 
 /** The brain's `cloud_phone.getStatus` (never starts a phone); rejects when it can't be read. */

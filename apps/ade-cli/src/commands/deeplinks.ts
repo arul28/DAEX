@@ -351,6 +351,15 @@ function buildLinkPlan(args: string[]): LinkPlan {
   }
 
   const verb = positional[0];
+  // A word past the verb's own arguments is a mistake (a misplaced flag value,
+  // a second id): refused, never dropped while a link for the first is printed.
+  const expectedPositionals: Readonly<Record<string, number>> = {
+    lane: 2, session: 2, file: 2, commit: 2, artifact: 2, branch: 3, pr: 3, "linear-issue": 2,
+  };
+  const expected = verb ? expectedPositionals[verb] : undefined;
+  if (expected !== undefined && positional.length > expected) {
+    throw new CliDeeplinkUsageError(`daex link ${verb}: unexpected argument "${positional[expected]}".`);
+  }
   if (verb === "lane") {
     const laneId = positional[1];
     if (!laneId) {

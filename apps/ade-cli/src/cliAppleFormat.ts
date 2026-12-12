@@ -365,3 +365,41 @@ export function appleElementMissExitCode(result: unknown): number {
   const value = unwrapActionEnvelope(result);
   return isRecord(value) && value.ok === false ? 1 : 0;
 }
+
+// ---- `daex apple scaffold` / `daex expo init` and `daex expo skills` --text: every name, untruncated ----
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
+/** `--text` for `daex apple scaffold` / `daex expo init`: every file, untruncated. */
+export function formatAppleScaffoldText(value: unknown): string {
+  const rec = isRecord(value) ? value : null;
+  if (!rec) return String(value ?? "");
+  const written = stringList(rec.written);
+  const skipped = stringList(rec.skipped);
+  const lines = [
+    `${String(rec.template ?? "starter") === "expo" ? "Expo" : "SwiftUI"} starter "${String(rec.displayName ?? "")}" in ${String(rec.targetDir ?? "")}`,
+    ...(rec.bundleIdentifier ? [`  Bundle ID: ${String(rec.bundleIdentifier)}`] : []),
+  ];
+  if (written.length) lines.push(`  Wrote ${written.length} file${written.length === 1 ? "" : "s"}:`, ...written.map((file) => `    ${file}`));
+  if (skipped.length) lines.push(`  Kept ${skipped.length} existing file${skipped.length === 1 ? "" : "s"}:`, ...skipped.map((file) => `    ${file}`));
+  return lines.join("\n");
+}
+
+/** `--text` for `daex expo skills`: every skill name, untruncated. */
+export function formatExpoSkillsText(value: unknown): string {
+  const rec = isRecord(value) ? value : null;
+  if (!rec) return String(value ?? "");
+  const installed = stringList(rec.installed);
+  const skipped = stringList(rec.skipped);
+  const lines = [
+    rec.alreadyCurrent === true
+      ? `Expo skills already current in ${String(rec.skillsDir ?? "")} (${String(rec.commit ?? "").slice(0, 12)}).`
+      : `Expo skills in ${String(rec.skillsDir ?? "")} (${String(rec.commit ?? "").slice(0, 12)}).`,
+  ];
+  if (installed.length) lines.push(`  Installed ${installed.length}: ${installed.join(", ")}`);
+  if (skipped.length) lines.push(`  Left the project's own ${skipped.length}: ${skipped.join(", ")}`);
+  lines.push(rec.gitExcluded === true ? "  Listed in .git/info/exclude (not committed)." : "  Not in a git repository: nothing excluded.");
+  return lines.join("\n");
+}

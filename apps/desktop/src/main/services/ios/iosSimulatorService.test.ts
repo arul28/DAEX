@@ -667,7 +667,13 @@ describe("iosSimulatorService lane-correct build root", () => {
       expect((await service.expoSkillsSync(scope)).skillsDir).toBe(fs.realpathSync(skills));
       expect(fs.existsSync(path.join(lane, ".daex"))).toBe(false);
       const preview = await service.shareApp({ ...scope, dryRun: true, preferCloud: true, updateLink: "abcdef#private" });
-      expect(preview).toMatchObject({ dryRun: true, route: "cloud", appRoot: fs.realpathSync(app), target: "update abcdef" });
+      expect(preview).toMatchObject({
+        dryRun: true,
+        ipaSource: "build",
+        linkAction: "update",
+        existingShareUrl: expect.stringContaining("/d/abcdef"),
+        build: { buildsOn: "cloud", appDir: "." },
+      });
       expect(JSON.stringify(preview)).not.toContain("private");
       createTestDirectoryLink(projectRoot, path.join(lane, "outside"));
       for (const projectRoot of ["..", "outside", "..\\outside"]) {
@@ -1966,6 +1972,34 @@ describe("iosSimulatorService boot contract", () => {
       expect(calls).not.toContain("xcrun simctl shutdown device-1");
     } finally {
       dispose();
+    }
+  });
+});
+
+describe("expo skills for an agent naming a folder", () => {
+  it("uses a standalone folder or the agent's own lane, never another lane of the project", async () => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "daex-expo-skills-")));
+    const project = path.join(base, "project");
+    const ownLane = path.join(project, ".ade", "worktrees", "lane-own");
+    const otherLane = path.join(project, ".ade", "worktrees", "lane-other");
+    const standalone = path.join(base, "standalone-app");
+    for (const dir of [ownLane, otherLane, standalone]) fs.mkdirSync(dir, { recursive: true });
+    const service = createIosSimulatorService({
+      projectRoot: project,
+      logger: noopLogger,
+      resolveLaneWorktreePath: (laneId) => (laneId === "lane-own" ? ownLane : otherLane),
+    });
+    try {
+      // Before: the folder was dropped for agents, so the lane root was checked instead.
+      await expect(service.expoSkillsSync({ agentCaller: true, laneId: "lane-own", projectRoot: standalone }))
+        .rejects.toThrow(new RegExp(`No Expo app in ${standalone.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+      await expect(service.expoSkillsSync({ agentCaller: true, laneId: "lane-own", projectRoot: otherLane }))
+        .rejects.toThrow(/not your lane's worktree/);
+      await expect(service.expoSkillsSync({ agentCaller: true, laneId: "lane-own", projectRoot: ownLane }))
+        .rejects.toThrow(new RegExp(`No Expo app in ${ownLane.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+    } finally {
+      await service.dispose?.();
+      fs.rmSync(base, { recursive: true, force: true });
     }
   });
 });
