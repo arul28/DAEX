@@ -838,6 +838,8 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       const built = await buildApp(phone.account, input.app, undefined, phone, phone.slot);
       if (built === "phone_builds") throw new CloudPhoneError("This cloud iPhone couldn't take the app. Try again.", "build_failed");
       if (!built.ok) return { answer: built.answer, bundleId: null };
+      // A call stopped meanwhile (an Expo preview closed) installs nothing.
+      input.app.stillWanted?.();
       return installBuilt(phone, built, { launch: false, prebuilt: true });
     },
 
