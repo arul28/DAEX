@@ -622,6 +622,10 @@ private func workRootSessionPresentationRenderSignature(
     hasher.combine(bucket.group.icon)
     hasher.combine(bucket.group.color)
     hasher.combine(bucket.members.map(\.id))
+    // A chat settling moves it from its lane cluster to the settled tail
+    // without changing membership, so the split is part of the signature.
+    hasher.combine(bucket.snoozedMembers.map(\.id))
+    hasher.combine(bucket.settledMembers.map(\.id))
     hasher.combine(bucket.needsYouCount)
     hasher.combine(bucket.workingCount)
     hasher.combine(bucket.failedCount)

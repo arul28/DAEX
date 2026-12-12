@@ -763,7 +763,12 @@ device. Sections receive plain snapshots from
   chat-carried `work_group_json` record, so it spans lanes and machines with no
   table to replicate. The group header carries the glyph and colour, the
   attention/working roll-up while folded and the member count; its "…" menu
-  edits or dissolves it. A row's long-press menu assigns, creates or removes a
+  edits or dissolves it. Inside a group, a lane with several chats becomes a
+  recessed lane cluster with its own small heading, while a one-chat lane stays
+  a plain row with its lane chip. Snoozed and settled members fold into the
+  group's own Snoozed/Settled tails, which start closed
+  (`buildWorkStreamGroupItems` in `WorkStreamGroupUi.swift`, matching desktop's
+  `renderWorkGroups`). A row's long-press menu assigns, creates or removes a
   group (`session.setWorkGroup`, `session.updateWorkGroup`,
   `session.dissolveWorkGroup`), written locally first for instant feedback.
 - **New session** (`WorkNewChatScreen`): Chat or CLI; the lane picker with an

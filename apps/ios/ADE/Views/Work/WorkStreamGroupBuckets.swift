@@ -15,7 +15,17 @@ struct WorkStreamGroupBucket: Identifiable, Equatable {
   let group: SessionWorkGroup
   /// Every raw group id merged into this bucket (legacy cross-machine splits).
   let groupIds: [String]
+  /// Every chat carrying the group, live or quiet. Edit, dissolve and the
+  /// lift out of the lane folders all act on this full set.
   let members: [TerminalSessionSummary]
+  /// The awake members, clustered by lane in first-seen order: a lane with one
+  /// chat in the group is a plain row, a lane with several shares a recessed
+  /// lane cluster (desktop's `laneClusters` in `renderWorkGroups`).
+  let laneClusters: [WorkStreamLaneCluster]
+  /// Quiet members, folded into the group's own Snoozed / Settled tails instead
+  /// of sitting between its live chats.
+  let snoozedMembers: [TerminalSessionSummary]
+  let settledMembers: [TerminalSessionSummary]
   let needsYouCount: Int
   let workingCount: Int
   let failedCount: Int
@@ -25,7 +35,10 @@ struct WorkStreamGroupBucket: Identifiable, Equatable {
   let isQuiet: Bool
 
   var id: String { canonicalKey }
-  var displayCount: Int { members.count }
+  var liveMemberCount: Int { laneClusters.reduce(0) { $0 + $1.sessions.count } }
+  /// Desktop's header count: the live chats, or the quiet ones once nothing
+  /// in the group is awake.
+  var displayCount: Int { liveMemberCount > 0 ? liveMemberCount : members.count }
 
   /// One line of context for a collapsed header: what is in there that wants a
   /// person, without opening the group.
@@ -48,11 +61,31 @@ struct WorkStreamGroupBucket: Identifiable, Equatable {
       && lhs.group == rhs.group
       && lhs.groupIds == rhs.groupIds
       && lhs.members.map(\.id) == rhs.members.map(\.id)
+      && lhs.laneClusters == rhs.laneClusters
+      && lhs.snoozedMembers.map(\.id) == rhs.snoozedMembers.map(\.id)
+      && lhs.settledMembers.map(\.id) == rhs.settledMembers.map(\.id)
       && lhs.needsYouCount == rhs.needsYouCount
       && lhs.workingCount == rhs.workingCount
       && lhs.failedCount == rhs.failedCount
       && lhs.latestActivityAt == rhs.latestActivityAt
       && lhs.isQuiet == rhs.isQuiet
+  }
+}
+
+/// One lane's awake chats inside a Workstream Group.
+struct WorkStreamLaneCluster: Identifiable, Equatable {
+  let laneId: String
+  let laneName: String
+  let sessions: [TerminalSessionSummary]
+
+  var id: String { laneId }
+  /// A lane with one chat here renders as a plain row carrying its lane chip;
+  /// only a lane with several gets its own nested header.
+  var isNested: Bool { sessions.count > 1 }
+
+  static func == (lhs: WorkStreamLaneCluster, rhs: WorkStreamLaneCluster) -> Bool {
+    lhs.laneId == rhs.laneId && lhs.laneName == rhs.laneName
+      && lhs.sessions.map(\.id) == rhs.sessions.map(\.id)
   }
 }
 
@@ -72,6 +105,9 @@ func buildWorkStreamGroupBuckets(
     var group: SessionWorkGroup
     var groupIds: Set<String> = []
     var members: [TerminalSessionSummary] = []
+    var live: [TerminalSessionSummary] = []
+    var snoozed: [TerminalSessionSummary] = []
+    var settled: [TerminalSessionSummary] = []
     var needsYouCount = 0
     var workingCount = 0
     var failedCount = 0
@@ -108,6 +144,19 @@ func buildWorkStreamGroupBuckets(
       keepsSettledInLane: false,
       now: now
     )
+    switch quietShelf {
+    case .snoozed:
+      builder.snoozed.append(session)
+    case .settled:
+      builder.settled.append(session)
+    case nil:
+      // Archived rows are not awake either; they ride with the settled tail.
+      if archived {
+        builder.settled.append(session)
+      } else {
+        builder.live.append(session)
+      }
+    }
     if quietShelf == nil {
       builder.sawLiveMember = true
     }
@@ -144,6 +193,9 @@ func buildWorkStreamGroupBuckets(
         group: builder.group,
         groupIds: builder.groupIds.sorted(),
         members: builder.members,
+        laneClusters: workStreamLaneClusters(builder.live),
+        snoozedMembers: builder.snoozed,
+        settledMembers: builder.settled,
         needsYouCount: builder.needsYouCount,
         workingCount: builder.workingCount,
         failedCount: builder.failedCount,
@@ -160,6 +212,23 @@ func buildWorkStreamGroupBuckets(
       if lhsTime != rhsTime { return lhsTime > rhsTime }
       return lhs.group.name.localizedCaseInsensitiveCompare(rhs.group.name) == .orderedAscending
     }
+}
+
+/// Cluster a group's live members by lane, keeping first-seen order for both
+/// the lanes and the chats inside each.
+func workStreamLaneClusters(_ sessions: [TerminalSessionSummary]) -> [WorkStreamLaneCluster] {
+  var order: [String] = []
+  var byLane: [String: (name: String, sessions: [TerminalSessionSummary])] = [:]
+  for session in sessions {
+    if byLane[session.laneId] == nil {
+      order.append(session.laneId)
+      byLane[session.laneId] = (session.laneName, [])
+    }
+    byLane[session.laneId]?.sessions.append(session)
+  }
+  return order.compactMap { laneId in
+    byLane[laneId].map { WorkStreamLaneCluster(laneId: laneId, laneName: $0.name, sessions: $0.sessions) }
+  }
 }
 
 // MARK: - Display

@@ -263,12 +263,19 @@ private enum WorkPreviewData {
     color: "emerald"
   )
 
+  /// "Ship the mobile grouping" holds one Main checkout chat, three chats from
+  /// the ios sim editor lane (a nested lane cluster), two settled chats and
+  /// one snoozed one (the group's quiet tails). "Sync reliability" is a single
+  /// row.
   static var groupedRootSessions: [TerminalSessionSummary] {
     rootSessions.enumerated().map { index, session in
       var next = session
       switch index {
-      case 0, 4:
+      case 0, 3, 4, 5, 9:
         next.workGroup = shipGroup
+      case 6, 7:
+        next.workGroup = shipGroup
+        next.settledAt = "2026-12-11T18:00:00.000Z"
       case 1:
         next.workGroup = syncGroup
       default:
@@ -1324,10 +1331,13 @@ private struct WorkStreamGroupsPreviewHost: View {
 
   private func row(
     _ session: TerminalSessionSummary,
+    compact: Bool = false,
     showsLaneIdentity: Bool = true,
     railColor: Color?,
     isFirst: Bool,
-    isLast: Bool
+    isLast: Bool,
+    showsDivider: Bool? = nil,
+    cluster: WorkStreamClusterPosition? = nil
   ) -> some View {
     WorkSessionListRow(
       session: session,
@@ -1335,7 +1345,7 @@ private struct WorkStreamGroupsPreviewHost: View {
       chatSummary: WorkPreviewData.rootChatSummaries[session.id],
       isArchived: false,
       transitionNamespace: nil,
-      compact: false,
+      compact: compact,
       showsLaneIdentity: showsLaneIdentity,
       selectedSessionId: $selectedSessionId,
       isSelecting: false,
@@ -1351,7 +1361,8 @@ private struct WorkStreamGroupsPreviewHost: View {
       onCopyDeepLink: { _ in },
       onGoToLane: { _ in }
     )
-    .workRowHairline(!isLast)
+    .workRowHairline(showsDivider ?? !isLast)
+    .workStreamClusterSurface(cluster)
     .workLaneAccentRail(
       railColor,
       gutter: WorkRootListScreen.workLaneRailGutter,
@@ -1360,23 +1371,71 @@ private struct WorkStreamGroupsPreviewHost: View {
     )
   }
 
+  @ViewBuilder
+  private func groupItem(
+    _ item: WorkStreamGroupItem,
+    bucket: WorkStreamGroupBucket,
+    railColor: Color,
+    isFirst: Bool,
+    isLast: Bool,
+    nextIsRow: Bool
+  ) -> some View {
+    switch item {
+    case .row(let session, let compact, let showsLane, let cluster):
+      row(
+        session,
+        compact: compact,
+        showsLaneIdentity: showsLane,
+        railColor: railColor,
+        isFirst: isFirst,
+        isLast: isLast,
+        showsDivider: nextIsRow && cluster != .last,
+        cluster: cluster
+      )
+    case .laneHeader(_, let name, let colorHex, let count):
+      WorkStreamLaneClusterHeader(
+        name: name,
+        color: LaneColorPalette.displayColor(forHex: colorHex),
+        count: count,
+        cardPadding: 4
+      )
+      .workStreamClusterSurface(.top)
+      .workLaneAccentRail(railColor, gutter: WorkRootListScreen.workLaneRailGutter, isFirst: isFirst)
+    case .tail(let kind, let count, let open):
+      WorkStreamGroupTailHeader(kind: kind, count: count, open: open) {
+        let marker = workStreamTailOpenMarker(kind, groupKey: bucket.canonicalKey)
+        if collapsedSectionIds.contains(marker) {
+          collapsedSectionIds.remove(marker)
+        } else {
+          collapsedSectionIds.insert(marker)
+        }
+      }
+      .workLaneAccentRail(railColor, gutter: WorkRootListScreen.workLaneRailGutter, isFirst: isFirst, isLast: isLast)
+    }
+  }
+
   var body: some View {
     NavigationStack {
       List {
         ForEach(presentation.workStreamGroups) { bucket in
-          let rows = bucket.members.filter {
-            presentation.topLevelDisplaySessionIds.contains($0.id)
-          }
+          let rail = WorkGroupAppearance.color(for: bucket.group.color)
+            .opacity(WorkRootListScreen.workLaneRailOpacity)
+          let items = buildWorkStreamGroupItems(
+            bucket,
+            shownSessionIds: presentation.topLevelDisplaySessionIds,
+            openMarkers: collapsedSectionIds,
+            lanesById: Dictionary(uniqueKeysWithValues: WorkPreviewData.rootLanes.map { ($0.id, $0) })
+          )
           Section {
             if !collapsed(bucket) {
-              ForEach(rows) { session in
-                row(
-                  session,
-                  showsLaneIdentity: true,
-                  railColor: WorkGroupAppearance.color(for: bucket.group.color)
-                    .opacity(WorkRootListScreen.workLaneRailOpacity),
-                  isFirst: session.id == rows.first?.id,
-                  isLast: session.id == rows.last?.id
+              ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                groupItem(
+                  item,
+                  bucket: bucket,
+                  railColor: rail,
+                  isFirst: index == 0,
+                  isLast: index == items.count - 1,
+                  nextIsRow: index + 1 < items.count && items[index + 1].isRow
                 )
                 .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
                 .listRowBackground(Color.clear)
@@ -1484,6 +1543,12 @@ private struct WorkStreamGroupsPreviewHost: View {
       .navigationTitle("Work")
       .navigationBarTitleDisplayMode(.large)
       .onAppear {
+        // `-adePreviewOpenGroupTails`: the first group's Settled tail starts
+        // open, so one capture shows a nested lane and an opened tail.
+        if ProcessInfo.processInfo.arguments.contains("-adePreviewOpenGroupTails"),
+           let bucket = presentation.workStreamGroups.first {
+          collapsedSectionIds.insert(workStreamTailOpenMarker(.settled, groupKey: bucket.canonicalKey))
+        }
         if ProcessInfo.processInfo.arguments.contains("-adePreviewOpenGroupEditor"),
            editorTarget == nil,
            let bucket = presentation.workStreamGroups.first {

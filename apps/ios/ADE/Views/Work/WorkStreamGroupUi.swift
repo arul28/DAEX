@@ -365,3 +365,206 @@ struct WorkStreamGroupEditorSheet: View {
     )
   }
 }
+
+// MARK: - Inside a group
+
+/// Where a cell sits inside a nested lane cluster. The lane heading is the top.
+enum WorkStreamClusterPosition: Equatable {
+  case top
+  case middle
+  case last
+}
+
+/// One cell of an expanded Workstream Group's body.
+enum WorkStreamGroupItem: Identifiable {
+  case row(TerminalSessionSummary, compact: Bool, showsLane: Bool, cluster: WorkStreamClusterPosition?)
+  case laneHeader(laneId: String, name: String, colorHex: String?, count: Int)
+  case tail(kind: WorkQuietShelf, count: Int, open: Bool)
+
+  var id: String {
+    switch self {
+    case .row(let session, _, _, _): return session.id
+    case .laneHeader(let laneId, _, _, _): return "lane:\(laneId)"
+    case .tail(let kind, _, _): return kind == .snoozed ? "tail:snoozed" : "tail:settled"
+    }
+  }
+
+  var isRow: Bool {
+    if case .row = self { return true }
+    return false
+  }
+}
+
+/// The persisted "open" marker for a group's Snoozed or Settled tail. Tails
+/// start folded, so only an explicit open is recorded.
+func workStreamTailOpenMarker(_ kind: WorkQuietShelf, groupKey: String) -> String {
+  switch kind {
+  case .snoozed: return "snoozed-open:work-group:\(groupKey)"
+  case .settled: return "settled-open:work-group:\(groupKey)"
+  }
+}
+
+/// A group's expanded body as one flat run of list cells, so the rail knows
+/// its first and last segment across lane clusters and tails alike.
+func buildWorkStreamGroupItems(
+  _ bucket: WorkStreamGroupBucket,
+  shownSessionIds: Set<String>,
+  openMarkers: Set<String>,
+  lanesById: [String: LaneSummary]
+) -> [WorkStreamGroupItem] {
+  var items: [WorkStreamGroupItem] = []
+
+  // Nothing awake: no tails, the quiet chats are the body (desktop's
+  // `renderQuietWorkGroups`), compact like a quiet lane's rows.
+  if bucket.liveMemberCount == 0 {
+    for session in bucket.snoozedMembers + bucket.settledMembers where shownSessionIds.contains(session.id) {
+      items.append(.row(session, compact: true, showsLane: true, cluster: nil))
+    }
+    return items
+  }
+
+  for cluster in bucket.laneClusters {
+    let sessions = cluster.sessions.filter { shownSessionIds.contains($0.id) }
+    guard !sessions.isEmpty else { continue }
+    if sessions.count == 1 {
+      items.append(.row(sessions[0], compact: false, showsLane: true, cluster: nil))
+      continue
+    }
+    let lane = lanesById[cluster.laneId]
+    items.append(.laneHeader(
+      laneId: cluster.laneId,
+      name: lane?.name ?? cluster.laneName,
+      colorHex: lane?.color,
+      count: sessions.count
+    ))
+    for (index, session) in sessions.enumerated() {
+      items.append(.row(
+        session,
+        compact: false,
+        showsLane: false,
+        cluster: index == sessions.count - 1 ? .last : .middle
+      ))
+    }
+  }
+
+  for kind in [WorkQuietShelf.snoozed, .settled] {
+    let members = (kind == .snoozed ? bucket.snoozedMembers : bucket.settledMembers)
+      .filter { shownSessionIds.contains($0.id) }
+    guard !members.isEmpty else { continue }
+    let open = openMarkers.contains(workStreamTailOpenMarker(kind, groupKey: bucket.canonicalKey))
+    items.append(.tail(kind: kind, count: members.count, open: open))
+    if open {
+      for session in members {
+        items.append(.row(session, compact: true, showsLane: true, cluster: nil))
+      }
+    }
+  }
+  return items
+}
+/// Horizontal inset of a lane cluster's contents from its recessed surface.
+let workStreamClusterInset: CGFloat = 6
+
+extension View {
+  /// The recessed surface a multi-chat lane gets inside a group (desktop's
+  /// `bg-fg/[0.028]` cluster): one soft rounded block across the heading and
+  /// its rows, drawn a cell at a time. Nil leaves the cell untouched.
+  @ViewBuilder
+  func workStreamClusterSurface(_ position: WorkStreamClusterPosition?) -> some View {
+    if let position {
+      let radius: CGFloat = 12
+      let top: CGFloat = position == .top ? radius : 0
+      let bottom: CGFloat = position == .last ? radius : 0
+      padding(.horizontal, workStreamClusterInset)
+        .padding(.bottom, position == .last ? 4 : 0)
+        .background(
+          UnevenRoundedRectangle(
+            topLeadingRadius: top,
+            bottomLeadingRadius: bottom,
+            bottomTrailingRadius: bottom,
+            topTrailingRadius: top,
+            style: .continuous
+          )
+          .fill(ADEColor.textPrimary.opacity(0.035))
+        )
+        .padding(.top, position == .top ? 4 : 0)
+        .padding(.bottom, position == .last ? 6 : 0)
+    } else {
+      self
+    }
+  }
+}
+
+/// A multi-chat lane's heading inside a Workstream Group: the lane's branch
+/// glyph in its colour, its name and how many of its chats are here. Quieter
+/// than the group header above it, because it is one level down.
+struct WorkStreamLaneClusterHeader: View {
+  let name: String
+  let color: Color
+  let count: Int
+  /// The row card's own horizontal padding, so the heading's glyph starts
+  /// where the rows' text does.
+  let cardPadding: CGFloat
+
+  var body: some View {
+    HStack(spacing: 6) {
+      Image(systemName: "arrow.triangle.branch")
+        .font(.system(size: 10, weight: .semibold))
+        .foregroundStyle(color)
+        .accessibilityHidden(true)
+      Text(name)
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(ADEColor.textSecondary)
+        .lineLimit(1)
+        .truncationMode(.middle)
+      Spacer(minLength: 6)
+      Text("\(count)")
+        .font(.caption2.monospacedDigit().weight(.medium))
+        .foregroundStyle(ADEColor.textMuted)
+        .accessibilityHidden(true)
+    }
+    .padding(.horizontal, cardPadding)
+    .padding(.top, 9)
+    .padding(.bottom, 1)
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel("\(name), \(count) chats")
+    .accessibilityAddTraits(.isHeader)
+  }
+}
+
+/// The Snoozed or Settled fold at the bottom of a group: a muted caps label
+/// and count that opens the quiet chats in place. Folded by default, like
+/// desktop's quiet tails, so finished work does not push live chats apart.
+struct WorkStreamGroupTailHeader: View {
+  let kind: WorkQuietShelf
+  let count: Int
+  let open: Bool
+  let onToggle: () -> Void
+
+  private var label: String { kind == .snoozed ? "Snoozed" : "Settled" }
+  private var symbol: String { kind == .snoozed ? "moon.zzz" : "checkmark.circle" }
+
+  var body: some View {
+    Button(action: onToggle) {
+      HStack(spacing: 6) {
+        Image(systemName: open ? "chevron.down" : "chevron.right")
+          .font(.system(size: 8, weight: .bold))
+          .frame(width: 10)
+        Image(systemName: symbol)
+          .font(.system(size: 10, weight: .medium))
+        Text(label.uppercased())
+          .font(.system(size: 10, weight: .semibold))
+          .tracking(0.8)
+        Spacer(minLength: 6)
+        Text("\(count)")
+          .font(.caption2.monospacedDigit().weight(.medium))
+      }
+      .foregroundStyle(ADEColor.textMuted.opacity(0.8))
+      .padding(.horizontal, 4)
+      .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("\(label), \(count) chat\(count == 1 ? "" : "s")")
+    .accessibilityHint(open ? "Double tap to collapse." : "Double tap to expand.")
+  }
+}

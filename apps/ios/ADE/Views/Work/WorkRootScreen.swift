@@ -3115,24 +3115,27 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   /// One Workstream Group: its header, then its chats lifted out of every lane.
-  /// Members render as ordinary rows with the lane chip, because a group is
-  /// cross-lane by nature; the group's colour is the rail down the section.
+  /// Laid out the way desktop's `renderWorkGroups` does it: a lane with one
+  /// chat here is a plain row carrying its lane chip; a lane with several is a
+  /// recessed lane cluster with its own small heading; snoozed and settled
+  /// members fold into the group's own tails at the bottom. The group's colour
+  /// is the rail down the whole section.
   @ViewBuilder
   private func workStreamGroupSection(_ bucket: WorkStreamGroupBucket) -> some View {
     let collapsed = workStreamGroupIsCollapsed(bucket)
-    let rows = bucket.members.filter {
-      sessionPresentation.topLevelDisplaySessionIds.contains($0.id)
-    }
     let accent = WorkGroupAppearance.color(for: bucket.group.color)
+    let railColor = accent.opacity(Self.workLaneRailOpacity)
     Section {
       if !collapsed {
-        ForEach(rows) { session in
-          workSessionRows(
-            session,
-            showsLaneIdentity: true,
-            railColor: accent.opacity(Self.workLaneRailOpacity),
-            isFirstInGroup: session.id == rows.first?.id,
-            showsDivider: session.id != rows.last?.id
+        let items = workStreamGroupItems(bucket)
+        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+          workStreamGroupItemView(
+            item,
+            bucket: bucket,
+            railColor: railColor,
+            isFirst: index == 0,
+            isLast: index == items.count - 1,
+            nextIsRow: index + 1 < items.count && items[index + 1].isRow
           )
         }
       }
@@ -3167,6 +3170,74 @@ struct WorkRootListScreen: View, Equatable {
     .id("work-group-section:\(bucket.canonicalKey)")
   }
 
+  private func workStreamGroupItems(_ bucket: WorkStreamGroupBucket) -> [WorkStreamGroupItem] {
+    buildWorkStreamGroupItems(
+      bucket,
+      shownSessionIds: sessionPresentation.topLevelDisplaySessionIds,
+      openMarkers: collapsedSectionIds,
+      lanesById: laneById
+    )
+  }
+
+  @ViewBuilder
+  private func workStreamGroupItemView(
+    _ item: WorkStreamGroupItem,
+    bucket: WorkStreamGroupBucket,
+    railColor: Color,
+    isFirst: Bool,
+    isLast: Bool,
+    nextIsRow: Bool
+  ) -> some View {
+    switch item {
+    case .row(let session, let compact, let showsLane, let cluster):
+      workSessionRows(
+        session,
+        compact: compact,
+        showsLaneIdentity: showsLane,
+        railColor: railColor,
+        isFirstInGroup: isFirst,
+        // Hairlines only between siblings: never under a cluster's last row
+        // (the cluster's own edge ends it) or above a tail heading.
+        showsDivider: nextIsRow && cluster != .last,
+        clusterPosition: cluster,
+        isLastInGroup: isLast
+      )
+    case .laneHeader(let laneId, let name, let colorHex, let count):
+      WorkStreamLaneClusterHeader(
+        name: name,
+        color: LaneColorPalette.displayColor(forHex: colorHex),
+        count: count,
+        cardPadding: duoLayout.isWide ? 10 : 4
+      )
+      .workStreamClusterSurface(.top)
+      .workLaneAccentRail(
+        railColor,
+        gutter: workEffectiveRailGutter(compact: false),
+        isFirst: isFirst,
+        isLast: false
+      )
+      .id("work-group-lane:\(bucket.canonicalKey):\(laneId)")
+      .listRowInsets(workGroupedRowInsets)
+      .listRowBackground(Color.clear)
+      .listRowSeparator(.hidden)
+    case .tail(let kind, let count, let open):
+      WorkStreamGroupTailHeader(kind: kind, count: count, open: open) {
+        withAnimation(ADEMotion.quick(reduceMotion: reduceMotion)) {
+          toggleCollapsed(workStreamTailOpenMarker(kind, groupKey: bucket.canonicalKey))
+        }
+      }
+      .workLaneAccentRail(
+        railColor,
+        gutter: Self.workLaneRailGutter,
+        isFirst: isFirst,
+        isLast: isLast
+      )
+      .listRowInsets(workGroupedRowInsets)
+      .listRowBackground(Color.clear)
+      .listRowSeparator(.hidden)
+    }
+  }
+
   @ViewBuilder
   private func workSessionRows(
     _ session: TerminalSessionSummary,
@@ -3174,12 +3245,19 @@ struct WorkRootListScreen: View, Equatable {
     showsLaneIdentity: Bool = true,
     railColor: Color? = nil,
     isFirstInGroup: Bool = false,
-    showsDivider: Bool = false
+    showsDivider: Bool = false,
+    clusterPosition: WorkStreamClusterPosition? = nil,
+    isLastInGroup: Bool? = nil
   ) -> some View {
     // Only the shell drawer renders under a row. Nested subagents live in the
     // parent's Chat Info; the row itself carries their mark.
     let shellDrawer = sessionPresentation.shellDrawerByParentId[session.id]
-    let isLastRowSegment = !showsDivider && shellDrawer == nil
+    let isLastRowSegment = (isLastInGroup ?? !showsDivider) && shellDrawer == nil
+    // A drawer under the last row of a lane cluster carries the cluster's
+    // rounded bottom; the row above it stays square.
+    let rowClusterPosition: WorkStreamClusterPosition? = shellDrawer != nil && clusterPosition == .last
+      ? .middle
+      : clusterPosition
     sessionListRow(
       session,
       compact: compact,
@@ -3194,6 +3272,7 @@ struct WorkRootListScreen: View, Equatable {
     // under the shell drawer instead when there is one, so the drawer reads
     // as part of its parent.
     .workRowHairline(showsDivider && shellDrawer == nil)
+    .workStreamClusterSurface(rowClusterPosition)
     .workLaneAccentRail(
       railColor,
       gutter: workEffectiveRailGutter(compact: compact),
@@ -3209,7 +3288,9 @@ struct WorkRootListScreen: View, Equatable {
       nestedChildDrawer(
         group: shellDrawer,
         railColor: railColor,
-        showsDivider: showsDivider
+        showsDivider: showsDivider,
+        clusterPosition: clusterPosition,
+        isLastInGroup: isLastInGroup
       )
     }
   }
@@ -3221,9 +3302,12 @@ struct WorkRootListScreen: View, Equatable {
   private func nestedChildDrawer(
     group: WorkShellDrawer,
     railColor: Color?,
-    showsDivider: Bool
+    showsDivider: Bool,
+    clusterPosition: WorkStreamClusterPosition? = nil,
+    isLastInGroup: Bool? = nil
   ) -> some View {
     let railGutter = workEffectiveRailGutter(compact: false)
+    let isLastSegment = isLastInGroup ?? !showsDivider
     let leadingInset = Self.workChildShellIndent - 16 - (railColor == nil ? 0 : railGutter)
     if workIsNestedDrawerCollapsed(sectionId: group.collapsedSectionId, collapsedSectionIds: collapsedSectionIds) {
       WorkNestedDrawerMark(group: group) {
@@ -3232,11 +3316,12 @@ struct WorkRootListScreen: View, Equatable {
       .padding(.leading, leadingInset)
       .padding(.bottom, 4)
       .workRowHairline(showsDivider)
+      .workStreamClusterSurface(clusterPosition)
       .workLaneAccentRail(
         railColor,
         gutter: railGutter,
         isFirst: false,
-        isLast: !showsDivider
+        isLast: isLastSegment
       )
       .listRowInsets(workGroupedRowInsets)
       .listRowBackground(Color.clear)
@@ -3259,11 +3344,12 @@ struct WorkRootListScreen: View, Equatable {
       .padding(.leading, leadingInset)
       .padding(.bottom, 6)
       .workRowHairline(showsDivider)
+      .workStreamClusterSurface(clusterPosition)
       .workLaneAccentRail(
         railColor,
         gutter: railGutter,
         isFirst: false,
-        isLast: !showsDivider
+        isLast: isLastSegment
       )
       .listRowInsets(workGroupedRowInsets)
       .listRowBackground(Color.clear)
@@ -3487,7 +3573,10 @@ extension View {
           Capsule(style: .continuous)
             .fill(color)
             .frame(width: railWidth)
-            .padding(.leading, WorkRootListScreen.workLaneRailCenterX - railWidth / 2)
+            // Whole points: an 8.5pt offset straddles a pixel, and each list
+            // cell rounded it its own way, so the rail stepped sideways a
+            // pixel between rows.
+            .padding(.leading, (WorkRootListScreen.workLaneRailCenterX - railWidth / 2).rounded(.down))
             .padding(.top, isFirst ? 1 : 0)
             .padding(.bottom, isLast ? 10 : 0)
             .accessibilityHidden(true)
