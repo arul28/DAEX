@@ -605,7 +605,7 @@ import {
   shellAppVersion,
 } from "./services/updates/effectiveAppVersion";
 import { flushLayerBootTelemetry } from "./services/updates/layerTelemetry";
-import { createAutoUpdateService, shouldShowInstalledNotice, WINDOWS_PREPARE_WATCHDOG_MS } from "./services/updates/autoUpdateService";
+import { createAutoUpdateService, shouldShowInstalledNotice, updateHasRunningAgents, WINDOWS_PREPARE_WATCHDOG_MS } from "./services/updates/autoUpdateService";
 import {
   createRecentInteractionBlocker,
   type PowerSuspendResumeSource,
@@ -4683,7 +4683,7 @@ app.whenReady().then(async () => {
       updateLogger.warn("autoUpdate.activity_before_stop_failed", { error: error instanceof Error ? error.message : String(error) });
       return null;
     });
-    if (!activity || activity.activeAgentTurns !== 0 || (activity.activeAgentCliSessions ?? 0) > 0) {
+    if (!activity || updateHasRunningAgents(activity)) {
       throw new InstallOnQuitDeferredError({
         action: "defer",
         version: autoUpdateService.getSnapshot().version ?? "",
@@ -4927,6 +4927,25 @@ app.whenReady().then(async () => {
     // Without the stamped contract no layer can be trusted: full updates only.
     updateLogger.warn("autoUpdate.fast_layer_shell_compat_missing", { shellVersion: app.getVersion() });
   }
+  const prepareFastLayerRelaunch = async ({ resumeChats }: { resumeChats: boolean }) => {
+    await saveWindowDraftsBeforeQuit(
+      [...adeWindows(), ...BrowserWindow.getAllWindows().filter(isQuickPromptWindow)],
+      (event, meta) => logMachineEvent("warn", event, meta),
+    );
+    try {
+      session.defaultSession.flushStorageData();
+    } catch (error) {
+      updateLogger.warn("autoUpdate.storage_flush_failed", {
+        phase: "fast_layer_relaunch",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    // Multi-window + SSH tabs come back after the relaunch (Wave 1).
+    persistUpdateWorkspace();
+    return resumeChats
+      ? (await updateImpactProbe.liveChats()).filter((chat) => chat.resumable !== false)
+      : [];
+  };
   const fastLayerHost = fastLayerRuntime
     ? createDesktopFastLayerHost({
         logger: updateLogger,
@@ -4939,25 +4958,9 @@ app.whenReady().then(async () => {
         trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl,
         productAnalyticsService,
         brainIsManagedService: () => shouldRepairRuntimeServiceOnFallback && localRuntimePool.getStatus().appFallback === null,
-        prepareRelaunch: async ({ resumeChats }) => {
-          await saveWindowDraftsBeforeQuit(
-            [...adeWindows(), ...BrowserWindow.getAllWindows().filter(isQuickPromptWindow)],
-            (event, meta) => logMachineEvent("warn", event, meta),
-          );
-          try {
-            session.defaultSession.flushStorageData();
-          } catch (error) {
-            updateLogger.warn("autoUpdate.storage_flush_failed", {
-              phase: "fast_layer_relaunch",
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }
-          // Multi-window + SSH tabs come back after the relaunch (Wave 1).
-          persistUpdateWorkspace();
-          return resumeChats
-            ? (await updateImpactProbe.liveChats()).filter((chat) => chat.resumable !== false)
-            : [];
-        },
+        // The updater saves drafts for both apply and rollback before its
+        // last activity check. Don't open another await on draft saves here.
+        prepareRelaunch: async () => [],
         noteBrainUpdateStop: () => {
           noteBrainStopIntent("accepted_update", {
             runtimeDir: machineAdeLayout.runtimeDir,
@@ -5009,7 +5012,7 @@ app.whenReady().then(async () => {
       })
     : undefined;
   const autoUpdateService = createAutoUpdateService({
-    fastLayer: fastLayerHost,
+    fastLayer: fastLayerHost ? { ...fastLayerHost, prepare: prepareFastLayerRelaunch } : undefined,
     prepareWatchdogMs: process.platform === "win32" ? WINDOWS_PREPARE_WATCHDOG_MS : undefined,
     logger: updateLogger,
     currentVersion: runningAppVersion,

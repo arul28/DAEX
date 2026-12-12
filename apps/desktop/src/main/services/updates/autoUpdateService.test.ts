@@ -4740,6 +4740,7 @@ describe("Traffic Cop credential isolation & kill-switch contracts", () => {
 
 
 describe("autoUpdateService fast signed layers", () => {
+  afterEach(() => { vi.useRealTimers(); });
   const policy = {
     appId: "daex",
     userId: "user_1",
@@ -4899,25 +4900,30 @@ describe("autoUpdateService fast signed layers", () => {
     failing.service.dispose();
   });
 
-  it("reverts and relaunches on the very first check when Traffic Cop revokes the running fast layer (410)", async () => {
+  it.each([
+    { components: ["desktop", "brain"], busy: false },
+    { components: ["brain"], busy: true },
+  ] as const)("reverts a revoked $components layer once the agents are idle (busy=$busy)", async ({ components, busy }) => {
+    vi.useFakeTimers();
+    let activeAgentTurns = busy ? 1 : 0;
     const revertRunningLayer = vi.fn(async () => undefined);
     const { service, updater } = makeService({
-      checkAndStage: async () => ({
-        kind: "running_layer_reverted",
-        reason: "revoked",
-        components: ["desktop", "brain"],
-      }),
+      checkAndStage: async () => ({ kind: "running_layer_reverted", reason: "revoked", components: [...components] }),
       apply: vi.fn(async () => ({ ok: true })),
       revertRunningLayer,
+    }, {
+      activityCheckMs: 5000,
+      getRuntimeActivitySummary: async () => ({ idle: false, activeAgentTurns }),
     });
 
     await service.checkForUpdates({ userInitiated: true });
+    if (busy) {
+      expect(revertRunningLayer).not.toHaveBeenCalled();
+      activeAgentTurns = 0;
+      await vi.advanceTimersByTimeAsync(5000);
+    }
     expect(revertRunningLayer).toHaveBeenCalledTimes(1);
-    expect(revertRunningLayer).toHaveBeenCalledWith({
-      components: ["desktop", "brain"],
-      reason: "revoked",
-      userInitiated: true,
-    });
+    expect(revertRunningLayer).toHaveBeenCalledWith({ components, reason: "revoked", userInitiated: true });
     expect(updater.checkForUpdates).not.toHaveBeenCalled();
     expect(service.getSnapshot()).toMatchObject({ status: "idle", version: null });
     service.dispose();

@@ -1021,6 +1021,17 @@ function applyUpdateInfo(
   };
 }
 
+/** A terminal or a private console seat by itself is not a running agent.
+ * Brains predating the separate counts must positively confirm idle. */
+export function updateHasRunningAgents(activity: {
+  idle: boolean;
+  activeAgentTurns?: number;
+  activeAgentCliSessions?: number;
+}): boolean {
+  return (activity.activeAgentTurns ?? (activity.idle ? 0 : 1)) !== 0
+    || (activity.activeAgentCliSessions ?? 0) !== 0;
+}
+
 export function createAutoUpdateService({
   logger,
   currentVersion,
@@ -2751,17 +2762,12 @@ export function createAutoUpdateService({
     }
   }
 
-  // Even immediate installs leave running turns alone. A terminal, private
-  // desktop or console seat alone need not hold them. Older brains only
-  // reporting aggregate activity must positively confirm idle.
   const runningAgents: IdleBlocker | null = getRuntimeActivitySummary
     ? {
         id: "runtime_activity",
         async check() {
-          const activity = await getRuntimeActivitySummary();
-          const busy = (activity.activeAgentTurns ?? (activity.idle ? 0 : 1)) > 0
-            || (activity.activeAgentCliSessions ?? 0) > 0;
-          return busy ? { blocked: true, reason: "runtime_busy" } : { blocked: false };
+          return updateHasRunningAgents(await getRuntimeActivitySummary())
+            ? { blocked: true, reason: "runtime_busy" } : { blocked: false };
         },
       }
     : null;
@@ -2770,7 +2776,7 @@ export function createAutoUpdateService({
         id: "runtime_activity",
         async check() {
           const activity = await getRuntimeActivitySummary();
-          if (!activity.idle) return { blocked: true, reason: "runtime_busy" };
+          if (!activity.idle || updateHasRunningAgents(activity)) return { blocked: true, reason: "runtime_busy" };
           const remoteCheck = await createRecentInteractionBlocker({
             id: "recent_remote_interaction",
             windowMs: remoteInteractionWindowMs,
@@ -3502,6 +3508,38 @@ export function createAutoUpdateService({
     }
   }
 
+  // A revoked layer is already quarantined on disk. A second feed check
+  // might never mention it again, so own the restart until it is safe.
+  type LayerRollback = Parameters<NonNullable<FastLayerHost["revertRunningLayer"]>>[0];
+  let pendingRollback: LayerRollback | null = null;
+  let rollbackTimer: ReturnType<typeof setTimeout> | null = null;
+  async function finishLayerRollback(rollback: LayerRollback): Promise<void> {
+    if (disposed || !fastLayer?.revertRunningLayer || pendingRollback !== rollback) return;
+    try {
+      let blocker = await findBlockingCriticalSafety();
+      if (!blocker && rollback.components.includes("desktop") && fastLayer.prepare) {
+        await fastLayer.prepare({ resumeChats: false, automatic: true });
+        blocker = await findBlockingCriticalSafety();
+      }
+      if (disposed || pendingRollback !== rollback) return;
+      if (blocker || quitAndInstallPromise) return;
+      pendingRollback = null;
+      await fastLayer.revertRunningLayer(rollback);
+    } catch (error) {
+      logger.warn("autoUpdate.fast_layer_revert_failed", {
+        error: scrubFreeTextThenCut(formatErrorMessage(error), 300),
+      });
+    } finally {
+      if (!disposed && pendingRollback === rollback && !rollbackTimer) {
+        rollbackTimer = setTimeout(() => {
+          rollbackTimer = null;
+          void finishLayerRollback(rollback);
+        }, activityCheckMs);
+        rollbackTimer.unref?.();
+      }
+    }
+  }
+
   /**
    * Asks Traffic Cop for a signed fast layer and stages it. True when a layer
    * is ready (the full `electron-updater` download is skipped); false sends the
@@ -3600,29 +3638,14 @@ export function createAutoUpdateService({
         checkFailure: null,
       });
       if (fastLayer.revertRunningLayer) {
-        // Checking for updates is not consent to restart. A brain-only
-        // rollback can interrupt turns too.
-        if (outcome.components.includes("desktop") || outcome.components.includes("brain")) {
-          const critical = await findBlockingCriticalSafety();
-          if (critical) {
-            logger.warn("autoUpdate.fast_layer_revert_deferred", {
-              reason: outcome.reason,
-              outcome: critical,
-            });
-            return true;
-          }
-        }
-        try {
-          await fastLayer.revertRunningLayer({
-            components: outcome.components,
-            reason: outcome.reason,
-            userInitiated,
-          });
-        } catch (error) {
-          logger.warn("autoUpdate.fast_layer_revert_failed", {
-            error: scrubFreeTextThenCut(formatErrorMessage(error), 300),
-          });
-        }
+        pendingRollback = {
+          components: [...new Set([...(pendingRollback?.components ?? []), ...outcome.components])],
+          reason: outcome.reason,
+          userInitiated,
+        };
+        if (rollbackTimer) clearTimeout(rollbackTimer);
+        rollbackTimer = null;
+        await finishLayerRollback(pendingRollback);
       }
       return true;
     }
@@ -4496,6 +4519,8 @@ export function createAutoUpdateService({
           logger.flushSync?.();
         }
       }
+      if (rollbackTimer) clearTimeout(rollbackTimer);
+      pendingRollback = null;
       if (startupTimer) clearTimeout(startupTimer);
       if (periodicTimer) clearInterval(periodicTimer);
       clearQuitDeadline();

@@ -901,11 +901,17 @@ describe("createAgentChatService", () => {
         await waitForEvent(events, (event): event is AgentChatEventEnvelope =>
           event.sessionId === sessionId && event.event.type === "status" && event.event.turnStatus === "started" && event.event.turnId === `turn-${index + 2}`);
         mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: `turn-${index + 2}`, status: "completed" } } });
-        await vi.waitFor(() => expect(messages()[index + 2]).toMatchObject({ text: expect.stringContaining(text), metadata: note.metadata }));
+        await vi.waitFor(() => expect(messages()[index + 2]).toMatchObject({
+          text: expect.stringContaining(text), metadata: note.metadata, clientSendId: expect.stringMatching(/^child-note:/),
+        }));
       }
       await vi.waitFor(() => expect(readPersistedChatState(sessionId).deferredChildNotes).toBeUndefined());
-      expect(messages()).toHaveLength(4);
       restarted.forceDisposeAll();
+      await flushAllQueuedTranscriptWrites();
+      const again = createService({ onEvent, sessionService: first.sessionService, laneService: first.laneService }).service;
+      await expect(again.messageSession(note)).resolves.toMatchObject({ delivery: "sent" });
+      expect(messages()).toHaveLength(4);
+      again.forceDisposeAll();
     });
 
     it("rejects normal chat sends while a pending input request is waiting", async () => {
