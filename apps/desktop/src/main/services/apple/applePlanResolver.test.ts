@@ -941,11 +941,13 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       const nowMs = Date.UTC(2026, 6, 15, 18, 0, 0);
       const todayMs = Date.UTC(2026, 6, 15, 12, 0, 0);
       const yesterdayMs = Date.UTC(2026, 6, 14, 10, 0, 0);
+      const midnightSpanStartMs = Date.UTC(2026, 6, 14, 23, 30, 0);
+      const midnightSpanEndMs = Date.UTC(2026, 6, 15, 0, 5, 0);
       expect(
         measureCloudIphoneMinutesTodayUtc(
           {
             access: "on",
-            minutes: { included: 100, used: 15, left: 85 },
+            minutes: { included: 100, used: 50, left: 50 },
             phone: null,
             capabilities: [],
             supported: true,
@@ -953,12 +955,14 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
             recent: [
               { startedAt: todayMs, endedAt: todayMs + 180_000, minutes: 3, seconds: 180, device: "iphone", ended: "stopped" },
               { startedAt: todayMs + 600_000, endedAt: todayMs + 750_000, minutes: 2, seconds: 150, device: "iphone", ended: "stopped" },
+              // 23:30 -> 00:05 UTC spans midnight: counts only 5 min today, NOT 35 min!
+              { startedAt: midnightSpanStartMs, endedAt: midnightSpanEndMs, minutes: 35, seconds: 2100, device: "iphone", ended: "stopped" },
               { startedAt: yesterdayMs, endedAt: yesterdayMs + 600_000, minutes: 10, seconds: 600, device: "iphone", ended: "stopped" },
             ],
           },
           nowMs,
         ),
-      ).toBe(5.5);
+      ).toBe(10.5);
       // 10 entries all from today => potentially truncated => fails closed (`null`)
       expect(
         measureCloudIphoneMinutesTodayUtc(

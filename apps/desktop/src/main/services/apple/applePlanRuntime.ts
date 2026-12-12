@@ -143,10 +143,19 @@ export function measureCloudIphoneMinutesTodayUtc(
     const overlapsToday = startedMs >= startOfUtcDayMs || endedMs === null || endedMs >= startOfUtcDayMs;
     if (!overlapsToday) continue;
 
-    if (typeof rec.seconds === "number" && Number.isFinite(rec.seconds) && rec.seconds > 0) {
-      totalSeconds += rec.seconds;
-    } else if (typeof rec.minutes === "number" && Number.isFinite(rec.minutes) && rec.minutes > 0) {
-      totalSeconds += rec.minutes * 60;
+    const rawSeconds = typeof rec.seconds === "number" && Number.isFinite(rec.seconds) && rec.seconds > 0
+      ? rec.seconds
+      : typeof rec.minutes === "number" && Number.isFinite(rec.minutes) && rec.minutes > 0
+        ? rec.minutes * 60
+        : 0;
+    if (rawSeconds <= 0) continue;
+    if (startedMs < startOfUtcDayMs) {
+      // Session crossed UTC midnight: count only today's elapsed portion, bounded by total billed seconds.
+      const effectiveEndMs = endedMs ?? nowMs;
+      const todayOverlapSeconds = Math.max(0, Math.round((effectiveEndMs - startOfUtcDayMs) / 1000));
+      totalSeconds += Math.min(rawSeconds, todayOverlapSeconds);
+    } else {
+      totalSeconds += rawSeconds;
     }
   }
   return Math.round((totalSeconds / 60) * 10) / 10;
