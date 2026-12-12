@@ -7,6 +7,7 @@ import { writeFileAtomicAsync } from "../state/durableFile";
 import type { Logger } from "../logging/logger";
 import { defaultExpoGoCacheDir } from "../expo/expoGoCache";
 import { readJsonOrNull } from "../expo/expoProjectDetect";
+import pinnedSkillRepos from "../skills/pinnedSkillRepos.json";
 
 /**
  * Upstream App Store Connect CLI agent skills
@@ -26,39 +27,20 @@ import { readJsonOrNull } from "../expo/expoProjectDetect";
  *   project root.
  */
 
-const ASC_SKILLS_REPOSITORY = "https://github.com/rorkai/app-store-connect-cli-skills";
+const ASC_SKILLS_PIN = pinnedSkillRepos["asc-skills"];
+const ASC_SKILLS_REPOSITORY = ASC_SKILLS_PIN.repository;
 
-/** Bump to adopt newer upstream asc skills; projects refresh on their next sync. */
-export const ASC_SKILLS_COMMIT = "945adb1c60371a792bf10c7fdc2c4dbae3d5795f";
+/** Bump in `skills/pinnedSkillRepos.json` to adopt newer upstream asc skills; projects refresh on their next sync. */
+export const ASC_SKILLS_COMMIT = ASC_SKILLS_PIN.commit;
 
 /**
  * Non-conflicting upstream skills. Deliberately excludes `asc-cli-usage`,
  * `asc-signing-setup`, `asc-app-create-ui` (superseded by `asc web apps create`),
  * and `asc-wall-submit`.
  */
-export const ASC_ALLOWLISTED_SKILLS = [
-  "asc-ad-hoc-distribution",
-  "asc-analytics-reports",
-  "asc-aso-audit",
-  "asc-build-lifecycle",
-  "asc-crash-triage",
-  "asc-id-resolver",
-  "asc-in-app-events",
-  "asc-localize-metadata",
-  "asc-metadata-sync",
-  "asc-notarization",
-  "asc-ppp-pricing",
-  "asc-release-flow",
-  "asc-revenuecat-catalog-sync",
-  "asc-screenshot-resize",
-  "asc-shots-pipeline",
-  "asc-submission-health",
-  "asc-subscription-localization",
-  "asc-testflight-orchestration",
-  "asc-whats-new-writer",
-  "asc-workflow",
-  "asc-xcode-build",
-] as const;
+export const ASC_ALLOWLISTED_SKILLS: readonly string[] = ASC_SKILLS_PIN.skills;
+const ASC_SKILLS_PATH_SEGMENTS = ASC_SKILLS_PIN.skillsPath.split("/").filter(Boolean);
+const ASC_SKILLS_LICENSE_SEGMENTS = ASC_SKILLS_PIN.licensePath.split("/").filter(Boolean);
 
 export const ASC_SKILL_PREAMBLE = [
   "> DAEX routing and credentials win; use `daex asc` instead of raw `asc`.",
@@ -127,13 +109,13 @@ async function ensureCachedSkills(cacheDir: string): Promise<string> {
   try {
     await fs.promises.mkdir(repo, { recursive: true });
     await git(["init", "--quiet"], repo);
-    await git(["sparse-checkout", "set", "--no-cone", "/skills/", "/LICENSE"], repo);
+    await git(["sparse-checkout", "set", "--no-cone", `/${ASC_SKILLS_PIN.skillsPath}/`, `/${ASC_SKILLS_PIN.licensePath}`], repo);
     await git(["fetch", "--quiet", "--depth", "1", "--filter=blob:none", ASC_SKILLS_REPOSITORY, ASC_SKILLS_COMMIT], repo);
     await git(["-c", "advice.detachedHead=false", "checkout", "--quiet", "FETCH_HEAD"], repo);
-    const licenseSrc = path.join(repo, "LICENSE");
+    const licenseSrc = path.join(repo, ...ASC_SKILLS_LICENSE_SEGMENTS);
     const hasLicense = fs.existsSync(licenseSrc);
     for (const name of ASC_ALLOWLISTED_SKILLS) {
-      const from = path.join(repo, "skills", name);
+      const from = path.join(repo, ...ASC_SKILLS_PATH_SEGMENTS, name);
       const skillFile = path.join(from, "SKILL.md");
       if (!fs.existsSync(skillFile)) continue;
       const targetDir = path.join(out, name);

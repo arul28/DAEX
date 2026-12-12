@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import {
   checkAgentSkillFreshness,
+  checkSkillAppleExpoCliVerbs,
   checkDestructiveKvDbMigrationsDiff,
   checkIosMinimumConsistency,
   checkLinuxBrowserLists,
@@ -241,6 +242,42 @@ describe("check-repo-invariants", () => {
       assert.equal(errors.length, 2);
       assert.match(errors[0], /SKILL\.md:2:.*cr\/min/);
       assert.match(errors[1], /SKILL\.md:3:.*idle stop timer/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flags unknown daex apple / daex expo verbs in bundled skills", () => {
+    const dir = makeTempDir();
+    try {
+      const cliDir = path.join(dir, "apps", "ade-cli", "src");
+      const skillDir = path.join(dir, "apps", "desktop", "resources", "agent-skills", "daex-apple");
+      fs.mkdirSync(cliDir, { recursive: true });
+      fs.mkdirSync(skillDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(cliDir, "cli.ts"),
+        [
+          'const EXPO_VERBS_AS_APPLE = { preview: "expo", plan: "plan" };',
+          'function buildIosSimulatorPlan() { if (sub === "plan") {} if (sub === "launch") {} }',
+          'function nextFn() {}',
+        ].join("\n"),
+      );
+      fs.writeFileSync(
+        path.join(cliDir, "cliCloudIphone.ts"),
+        'const VERBS: Record<string, unknown> = {\n  release: () => {},\n};\n',
+      );
+      fs.writeFileSync(
+        path.join(skillDir, "SKILL.md"),
+        [
+          "Run `daex apple plan preview --ask` and `daex apple release --machine cloud`.",
+          "Run `daex expo plan ship --ask`.",
+          "Bogus `daex apple hallucinated-verb --text` and `daex expo bogus-expo --text`.",
+        ].join("\n"),
+      );
+      const errors = checkSkillAppleExpoCliVerbs(dir);
+      assert.equal(errors.length, 2);
+      assert.match(errors[0], /hallucinated-verb/);
+      assert.match(errors[1], /bogus-expo/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

@@ -20,6 +20,7 @@ import { readMachineRemovalRequestCard, type MachineRemovalRequestCard } from ".
 import { readMcpServerRequestCard, type McpServerRequestCard } from "./mcpServerRequest";
 import { readPasswordLoginRequestCard, type PasswordLoginRequestCard } from "./passwordLoginRequest";
 import { readProjectSecretRequestCard, type ProjectSecretRequestCard } from "./projectSecretRequest";
+import { readApplePlanCard, type ApplePlanCardMetadata } from "./applePlan";
 import type { PendingInputRequest } from "./types/chat";
 
 export type NativeInputCard =
@@ -30,7 +31,8 @@ export type NativeInputCard =
   | { kind: "login"; card: PasswordLoginRequestCard }
   | { kind: "connection-approval"; card: ConnectionApprovalCardMetadata }
   | { kind: "composio-connect"; card: ComposioConnectCardMetadata }
-  | { kind: "cloud-lane-approval"; card: CloudLaneApprovalCardMetadata };
+  | { kind: "cloud-lane-approval"; card: CloudLaneApprovalCardMetadata }
+  | { kind: "apple-plan"; card: ApplePlanCardMetadata };
 
 export function readNativeInputCard(
   request: Pick<PendingInputRequest, "providerMetadata"> | null | undefined,
@@ -52,6 +54,8 @@ export function readNativeInputCard(
   if (composioConnect) return { kind: "composio-connect", card: composioConnect };
   const cloudLaneApproval = readCloudLaneApprovalCard(request);
   if (cloudLaneApproval) return { kind: "cloud-lane-approval", card: cloudLaneApproval };
+  const applePlan = readApplePlanCard(request);
+  if (applePlan) return { kind: "apple-plan", card: applePlan };
   return null;
 }
 
@@ -67,5 +71,6 @@ export function cardShowsOwnError(card: NativeInputCard | null): boolean {
     || card?.kind === "login"
     || card?.kind === "connection-approval"
     || card?.kind === "composio-connect"
-    || card?.kind === "cloud-lane-approval";
+    || card?.kind === "cloud-lane-approval"
+    || card?.kind === "apple-plan";
 }

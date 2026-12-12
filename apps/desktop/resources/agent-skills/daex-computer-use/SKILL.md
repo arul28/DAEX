@@ -78,8 +78,8 @@ the screen when you are done.
 
 | What you need to drive | Surface | Skill |
 |---|---|---|
-| An iOS or iPadOS app (SwiftUI, UIKit, bare React Native, Flutter, etc.; a native macOS app is step 3) | `daex apple` | **daex-apple** |
-| An Expo app on iOS/iPadOS (its package.json depends on `expo`; a bare React Native app is the row above) | `daex expo preview` | **daex-expo** |
+| An iOS or iPadOS app (SwiftUI, UIKit, bare React Native, Flutter, etc.; a native macOS app is step 3) | `daex apple plan preview --ask` then `daex apple` | **daex-apple** |
+| An Expo app on iOS/iPadOS (its package.json depends on `expo`; a bare React Native app is the row above) | `daex expo plan preview --ask` then `daex expo preview` | **daex-expo** |
 | An Android app (any machine: the lane's emulator, never `emulator -avd`) | `daex android` | **daex-android** |
 | An Electron app — your dev build, or an installed one such as Slack — or anything whose DOM you need: labels, selectors, hover, its console | `daex app-control` (CDP, one session per lane, runs in the background, no cursor) | **daex-app-control** |
 | A web page or a localhost URL | `daex browser` | **daex-browser** |

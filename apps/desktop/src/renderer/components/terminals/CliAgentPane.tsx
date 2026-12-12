@@ -23,6 +23,7 @@ import {
 } from "../chat/ProjectSecretCard";
 import { IntegrationConnectComposer } from "../chat/IntegrationConnectCard";
 import { CloudLaneApprovalComposer } from "../chat/CloudLaneApprovalCard";
+import { ApplePlanComposer } from "../chat/ApplePlanCard";
 import { ComposioConnectComposer, ConnectionApprovalComposer } from "../chat/ConnectionApprovalCard";
 import { McpServerRequestComposer } from "../chat/LazyMcpServerCard";
 import { MachineRemovalComposer } from "../chat/MachineRemovalCard";
@@ -618,6 +619,19 @@ function CliCard({
   if (nativeCard?.kind === "cloud-lane-approval") {
     return (
       <CloudLaneApprovalComposer
+        request={request}
+        card={nativeCard.card}
+        responding={responding}
+        error={null}
+        chatProvider={provider}
+        onAnswer={(answers) => { void onAnswer(request, "accept", answers); }}
+        onDecline={decline}
+      />
+    );
+  }
+  if (nativeCard?.kind === "apple-plan") {
+    return (
+      <ApplePlanComposer
         request={request}
         card={nativeCard.card}
         responding={responding}

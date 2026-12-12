@@ -376,6 +376,8 @@ import { buildMacAppsDomain } from "../macApps/macAppsDomain";
 import { getOrCreateLocalAccountMachineIdentity } from "../account/localMachineIdentity";
 import { buildIntegrationConnectAdapters } from "../integrations/integrationConnectAdapters";
 import { createAppStoreConnectService, type AppStoreConnectService } from "../appStoreConnect/appStoreConnectService";
+import { buildApplePlanDomainMethods } from "../apple/applePlanRuntime";
+import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import { buildProviderLoginsDomainService } from "../providerLogins/providerLoginActions";
 import { noteCloudComputerMade, observeCloudComputerLists, observeCloudComputerMakes } from "../providerLogins/providerLoginCloudComputers";
 import { ADE_CLOUD_HOME_UNAVAILABLE } from "../../../shared/automationCloud";
@@ -6544,6 +6546,115 @@ function buildProjectHealthDomainService(runtime: AdeRuntime): OpaqueService | n
   };
 }
 
+const applePlanMethodsByRuntime = new WeakMap<AdeRuntime, ReturnType<typeof buildApplePlanDomainMethods>>();
+
+function buildIosSimulatorDomainService(
+  runtime: AdeRuntime,
+  cloudService: OpaqueService,
+): Record<string, unknown> {
+  let planMethods = applePlanMethodsByRuntime.get(runtime);
+  if (!planMethods) {
+    const cloudApprovals = buildCloudChatApprovals(runtime);
+    planMethods = buildApplePlanDomainMethods({
+      projectId: runtime.projectId ?? (runtime.projectRoot ? deriveProjectId(runtime.projectRoot) : "default"),
+      projectRoot: runtime.projectRoot ?? null,
+      db: runtime.db ?? null,
+      iosSimulatorService: runtime.iosSimulatorService ?? null,
+      agentChatService: runtime.agentChatService || cloudApprovals
+        ? {
+            getDeviceSources: (args) => runtime.agentChatService?.getDeviceSources(args) ?? null,
+            setDeviceSource: (args) => runtime.agentChatService?.setDeviceSource(args),
+            // Route `--ask` cards through the cross-project owning-chat locator when available.
+            requestChatInput: cloudApprovals
+              ? async (input) => {
+                  const res = await cloudApprovals.requestChatInput(input);
+                  return { ...res, responseText: null };
+                }
+              : runtime.agentChatService
+                ? (input) => runtime.agentChatService!.requestChatInput(input)
+                : undefined,
+          }
+        : null,
+      getAppStoreConnectStatus: () => {
+        try {
+          return appStoreConnectServiceFor(runtime).getStatus();
+        } catch {
+          return null;
+        }
+      },
+      getCloudPhoneStatus: async (args) => {
+        try {
+          return await cloudPhoneServiceFor(runtime).getStatus(args);
+        } catch {
+          return null;
+        }
+      },
+      getCloudAccountStatus: async () => {
+        const statusFn = (cloudService as Record<string, unknown> | null)?.status;
+        if (typeof statusFn !== "function") return null;
+        try {
+          return (await (statusFn as () => Promise<CloudAccountStatus>)()) ?? null;
+        } catch {
+          return null;
+        }
+      },
+      hasHumanCloudPhoneHold: ({ chatSessionId, laneId }) => Boolean(
+        runtime.workToolsStateService?.blockingToolHold({
+          domain: "cloud_phone",
+          action: "start",
+          chatSessionId,
+          laneId,
+        }),
+      ),
+      resolveLaneRoot: async (laneId) => {
+        const lane = await resolveLane(runtime, laneId).catch(() => null);
+        return lane?.worktreePath?.trim() || null;
+      },
+      listAccountMachines: async () => {
+        if (!runtime.accountAuthService || runtime.accountAuthService.getStatus().signedIn !== true) return [];
+        try {
+          const result = await new AccountMachineDirectoryService(runtime.accountAuthService, {
+            appVersion: process.env.ADE_CLI_VERSION?.trim() || "0.0.0",
+            directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => (runtime.projectRoot ? [runtime.projectRoot] : []) }),
+          }).listMachines();
+          if (result.state !== "ok") return [];
+          const selfId = getOrCreateLocalAccountMachineIdentity().machineKey;
+          const cloudKeys = new Set<string>();
+          try {
+            const instances = await (await getCloudProvider(cloudAccessDeps(runtime)))?.listInstances() ?? [];
+            for (const inst of instances) {
+              const key = inst.metadata?.[CLOUD_MACHINE_KEY_METADATA];
+              if (typeof key === "string" && key.trim()) cloudKeys.add(key.trim());
+            }
+          } catch {
+            // Fall back to cloudStatus merge + hostname heuristics when cloud instances cannot be listed.
+          }
+          return result.machines.map((m) => ({
+            machineKey: m.machineKey,
+            deviceId: m.deviceId ?? undefined,
+            name: m.customName ?? m.name,
+            hostname: m.name,
+            platform: m.platform,
+            online: m.online,
+            isSelf: m.machineKey === selfId,
+            isCloud: cloudKeys.has(m.machineKey),
+            sameLan: m.reachableEndpoints.some((ep) => ep.kind === "lan"),
+            modelName: m.deviceType ?? m.customName ?? m.name,
+            adeVersion: null,
+          }));
+        } catch {
+          return [];
+        }
+      },
+    });
+    applePlanMethodsByRuntime.set(runtime, planMethods);
+  }
+  return {
+    ...(runtime.iosSimulatorService ?? {}),
+    ...planMethods,
+  };
+}
+
 export function getAdeActionDomainServices(
   runtime: AdeRuntime,
 ): Partial<Record<AdeActionDomain, OpaqueService | null | undefined>> {
@@ -6600,6 +6711,7 @@ export function getAdeActionDomainServices(
       return {
         cloud: cloudBundle.service,
         cloud_phone: toService(cloudPhoneDomainFor(runtime, cloudBundle.approvePhoneStart)),
+        ios_simulator: toService(buildIosSimulatorDomainService(runtime, cloudBundle.service)),
       };
     })(),
     mcp_registry: buildMcpRegistryDomainService(runtime),
@@ -6635,7 +6747,6 @@ export function getAdeActionDomainServices(
     machine_stats: toService(buildMachineStatsDomainService(runtime)),
     work_tools: toService(runtime.workToolsStateService),
     computer_use_artifacts: toService(buildComputerUseArtifactsDomainService(runtime)),
-    ios_simulator: toService(runtime.iosSimulatorService),
     // One private macOS screen per lane. The domain's own readers and its
     // platform gate live beside the service in `macDesktopActionDomain.ts`.
     mac_desktop: toService(buildMacDesktopDomainService(runtime)),

@@ -3816,6 +3816,7 @@ export type SyncRemoteCommandAction =
   | "apple.streamTicket"
   | "apple.input"
   | "apple.invoke"
+  | "apple.setPlanPreference"
   | "apple.deviceList"
   | "apple.deviceCreate"
   | "apple.deviceAttach"

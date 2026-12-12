@@ -3982,6 +3982,16 @@ declare global {
           pin: OpenProjectBinding,
         ) => Promise<AppleDevicePosture>;
         getDuoModel: (pin?: OpenProjectBinding | null) => Promise<AppleDuoModelResult>;
+        setPlanPreference?: (
+          args: {
+            slot: string;
+            value: string;
+            laneId?: string | null;
+            label?: string | null;
+            writer?: "device-picker" | "question-card" | "plan-ask-card";
+          },
+          pin?: OpenProjectBinding | null,
+        ) => Promise<unknown>;
         renderAck: (args: { requestId: string }, pin: OpenProjectBinding) => Promise<{ ok: boolean }>;
         renderComplete: (
           args: { requestId: string; filed: number; error: string | null; proofArtifactIds?: string[] },

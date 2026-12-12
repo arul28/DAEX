@@ -31,6 +31,7 @@ import { MCP_APP_TOOL_CALL_METADATA_KEY } from "../mcpApp";
 import { ADE_CLOUD_APPROVAL_METADATA_KEY } from "../adeCloud";
 import { MACHINE_REMOVAL_REQUEST_METADATA_KEY } from "../machineRemovalRequest";
 import { SETTING_CHANGE_REQUEST_METADATA_KEY } from "../settingChangeRequest";
+import { APPLE_PLAN_CARD_METADATA_KEY } from "../applePlan";
 import { BRAND } from "../brand";
 
 /**
@@ -2045,7 +2046,8 @@ export function isUserOnlyConsentCard(providerMetadata: Record<string, unknown> 
     || isNonNullRecord(providerMetadata?.[MCP_SERVER_REQUEST_METADATA_KEY])
     || isNonNullRecord(providerMetadata?.[MCP_SERVER_REMOVE_METADATA_KEY])
     || isNonNullRecord(providerMetadata?.[MACHINE_REMOVAL_REQUEST_METADATA_KEY])
-    || isNonNullRecord(providerMetadata?.[SETTING_CHANGE_REQUEST_METADATA_KEY]);
+    || isNonNullRecord(providerMetadata?.[SETTING_CHANGE_REQUEST_METADATA_KEY])
+    || isNonNullRecord(providerMetadata?.[APPLE_PLAN_CARD_METADATA_KEY]);
 }
 
 function isNonNullRecord(value: unknown): boolean {

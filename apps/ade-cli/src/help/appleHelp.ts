@@ -7,6 +7,25 @@ const CLEANUP_MINUTES = Math.round(APPLE_DEVICE_CLEANUP_INTERVAL_MS / 60_000);
 
 /** Help for each `ade apple` subcommand, by name. */
 export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
+  plan: `${ADE_BANNER}
+  iOS Simulator & Mobile: plan
+
+  Deterministic capability & decision resolver for Apple/mobile work.
+  Inspects local Mac readiness, peer Macs, DAEX Cloud iPhone eligibility,
+  app stack & capabilities, App Store Connect state, saved preferences,
+  physical iPhone availability, and spend consent.
+
+    $ daex apple plan preview --ask --text
+    $ daex apple plan <preview|my-iphone|share|ship|test> [--ask] [--json|--text]
+    $ daex expo plan preview --ask --text
+
+  Flags:
+    --ask                  Post a clean non-technical question card if a decision or credit spend is needed.
+    --path <dir>           Target a specific app folder inside a monorepo.
+    --lane, --lane-id <id> Lane scope for saved defaults and simulator checks.
+    --plan <planId>        Verify a previous plan is still current (flags plan_stale if facts changed).
+    --timeout-ms <ms>      How long --ask waits for the person's pick.
+`,
   status: `${ADE_BANNER}
   iOS Simulator: status
 

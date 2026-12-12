@@ -21,7 +21,10 @@
  *      `apps/desktop/src/shared/releaseCompat.ts`.
  *   8. Bundled agent skills under `apps/desktop/resources/agent-skills/` never
  *      hard-code `cr/min` credit rates or conflicting Cloud iPhone idle-minute
- *      timers (agents read live values from `daex apple status` / `daex cloud status`).
+ *      timers (agents read live values from `daex apple status` / `daex cloud status`),
+ *      and every `daex apple <verb>` / `daex expo <verb>` command referenced in
+ *      bundled skills matches a real CLI verb in `apps/ade-cli/src/cli.ts` or
+ *      `apps/ade-cli/src/cliCloudIphone.ts`.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -512,6 +515,131 @@ export function checkAgentSkillFreshness(root = DEFAULT_ROOT) {
   return errors;
 }
 
+const ADE_CLI_REL = "apps/ade-cli/src/cli.ts";
+const ADE_CLI_CLOUD_IPHONE_REL = "apps/ade-cli/src/cliCloudIphone.ts";
+
+/**
+ * Extracts real `daex apple` and `daex expo` subcommand verbs directly from
+ * `apps/ade-cli/src/cli.ts` (`EXPO_VERBS_AS_APPLE`, `buildIosSimulatorPlan`,
+ * shared handoff verbs) and `apps/ade-cli/src/cliCloudIphone.ts` (`VERBS`).
+ */
+export function extractAppleAndExpoCliVerbs(root = DEFAULT_ROOT) {
+  const cliPath = path.join(root, ADE_CLI_REL);
+  const cloudPath = path.join(root, ADE_CLI_CLOUD_IPHONE_REL);
+  if (!fs.existsSync(cliPath)) return null;
+
+  const cliSource = fs.readFileSync(cliPath, "utf8");
+  const cloudSource = fs.existsSync(cloudPath) ? fs.readFileSync(cloudPath, "utf8") : "";
+
+  const expoVerbs = new Set(["help"]);
+  const expoBlock = /const EXPO_VERBS_AS_APPLE[^=]*=\s*\{([\s\S]*?)\};/.exec(cliSource)?.[1] ?? "";
+  for (const match of expoBlock.matchAll(/(?:^|[\n,{])\s*(?:"([a-z0-9-]+)"|([a-z][a-z0-9-]*))\s*:/g)) {
+    const key = match[1] ?? match[2];
+    if (key) expoVerbs.add(key.toLowerCase());
+  }
+
+  const appleVerbs = new Set(["help", "handoff", "hand-off"]);
+  const simStart = cliSource.indexOf("function buildIosSimulatorPlan(");
+  if (simStart >= 0) {
+    const nextTopFn = cliSource.indexOf("\nfunction ", simStart + 32);
+    const simSlice = nextTopFn > simStart ? cliSource.slice(simStart, nextTopFn) : cliSource.slice(simStart);
+    if (simSlice.includes("extractApplePlanSubArgs(")) {
+      appleVerbs.add("plan");
+    }
+    for (const match of simSlice.matchAll(/\bsub\s*===\s*"([a-z0-9-]+)"/g)) {
+      appleVerbs.add(match[1].toLowerCase());
+    }
+    for (const match of simSlice.matchAll(/\[([^\]]+)\]\.includes\(sub\)/g)) {
+      for (const item of match[1].matchAll(/"([a-z0-9-]+)"/g)) {
+        appleVerbs.add(item[1].toLowerCase());
+      }
+    }
+  }
+
+  const verbsStart = cloudSource.indexOf("const VERBS:");
+  if (verbsStart >= 0) {
+    const verbsSlice = cloudSource.slice(verbsStart);
+    const endIdx = verbsSlice.indexOf("\n};");
+    const body = endIdx > 0 ? verbsSlice.slice(0, endIdx) : verbsSlice;
+    for (const match of body.matchAll(/^  (?:"([a-z0-9-]+)"|([a-z][a-z0-9-]*))\s*:/gm)) {
+      const key = match[1] ?? match[2];
+      if (key) appleVerbs.add(key.toLowerCase());
+    }
+  }
+
+  return { appleVerbs, expoVerbs };
+}
+
+/**
+ * Verifies that every concrete `daex apple <verb>` and `daex expo <verb>`
+ * invocation in bundled skills matches a real verb in the CLI, catching
+ * documentation/skill drift before it misleads agents.
+ */
+export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT) {
+  const skillsRoot = path.join(root, AGENT_SKILLS_REL);
+  if (!fs.existsSync(skillsRoot)) return [];
+  const extracted = extractAppleAndExpoCliVerbs(root);
+  if (!extracted) return [];
+  const { appleVerbs, expoVerbs } = extracted;
+  const errors = [];
+
+  // Match concrete `daex|ade|"$DAEX_CLI_PATH"|"$A" apple|expo [flags...] <verb>` across single or wrapped lines.
+  const CMD_RE = /(?:(?:\$\s+|"\$(?:DAEX_CLI_PATH|ADE_CLI_PATH|A)"\s+|\b(?:daex|ade)\s+))(apple|expo)(?:(?:\s+--[a-z0-9-]+(?:=[^\s`"'\\]+|\s+(?:[^\s`"'-][^\s`"'\\]*))?)*)\s+([a-z][a-z0-9-]*)(?=\s|$|`|"|'|\)|,|;|\.)/g;
+  const PROSE_AFTER_COMMAND = new Set([
+    "command",
+    "commands",
+    "capture",
+    "captures",
+    "action",
+    "actions",
+    "as",
+    "on",
+    "is",
+    "and",
+    "or",
+    "to",
+    "takes",
+    "uses",
+    "runs",
+    "for",
+    "in",
+    "with",
+    "instead",
+    "directly",
+    "automatically",
+    "first",
+    "only",
+    "when",
+  ]);
+
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(abs);
+      } else if (entry.isFile() && entry.name.endsWith(".md")) {
+        const rel = path.relative(root, abs).split(path.sep).join("/");
+        const text = fs.readFileSync(abs, "utf8");
+        CMD_RE.lastIndex = 0;
+        for (const match of text.matchAll(CMD_RE)) {
+          const group = match[1];
+          const verb = match[2];
+          if (PROSE_AFTER_COMMAND.has(verb)) continue;
+          const valid = group === "apple" ? appleVerbs : expoVerbs;
+          if (!valid.has(verb)) {
+            const lineNumber = text.slice(0, match.index ?? 0).split(/\r?\n/).length;
+            errors.push(
+              `${rel}:${lineNumber}: unknown CLI verb \`daex ${group} ${verb}\` (not defined in ${ADE_CLI_REL} / ${ADE_CLI_CLOUD_IPHONE_REL}).`,
+            );
+          }
+        }
+      }
+    }
+  };
+  walk(skillsRoot);
+  return errors;
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   return [
     ...checkNoSubAppSelfInstall(root),
@@ -522,6 +650,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkIosMinimumConsistency(root),
     ...checkDestructiveKvDbMigrations(root, { baseRef: options.baseRef ?? null }),
     ...checkAgentSkillFreshness(root),
+    ...checkSkillAppleExpoCliVerbs(root),
   ];
 }
 

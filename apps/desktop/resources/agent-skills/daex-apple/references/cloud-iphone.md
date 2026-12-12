@@ -148,3 +148,38 @@ Expo Go. See **daex-expo** for setup and cleanup.
   Mac's names (`accessibility-large`); no numeric scale.
 - Screenshots and recordings are filed to the proof drawer; a link from Kind
   A lasts 7 days.
+
+## Spend discipline & working fast
+
+The phone bills for active run time from start to stop, idle time included
+(check live rates, usage, and idle stop timers with `daex cloud status --text`
+and `daex apple status --text`).
+
+1. **Budget first.** Decide how many minutes the check needs (usually 2–5) and
+   report minutes used at the end (`daex apple stop` prints them).
+2. **Build before starting a phone.** Where `daex apple status` reports builds
+   run before the phone starts, use `daex apple build` to fix compile errors
+   at zero phone minutes; `launch` installs the unchanged build without
+   rebuilding. A failed build prints first errors; `daex apple build-log <id>
+   --out <file>` (or `--grep <pattern>`) reads the full log with no phone.
+3. **One visit for every look.** Drive every state in one session via launch
+   arguments (`daex apple relaunch --bundle-id <id> -- -Flag YES`), deep links
+   (`daex apple open-url`), `appearance`, `content-size`, and `control location`,
+   then run `daex apple stop` immediately.
+4. **Stop between looks.** Run `daex apple stop` while editing code or reading
+   screenshots. A stopped phone drops its installed apps; `daex apple state
+   save <name>` / `restore <name>` / `list` / `delete <name>` persists signed-in
+   app state across phones (only worth saving when restoring many times).
+5. **Read with `snapshot`, batch with `act`.** Prefer `snapshot` (text) over
+   screenshots except for visual checks/proof, and chain steps in one `act`
+   call (`act 'tap "Sign In"' 'fill #email a@b.c' 'tap "Continue"'`).
+6. **Metal shaders & prebuilt `.app`s.** Projects with `.metal` shaders may
+   automatically route to a build host with the Metal Toolchain; `test` does not
+   move — build on a Mac and send `daex apple install --app <path>`.
+7. **Cloud TestFlight release (paid plan, no Mac):**
+   `daex apple release --machine cloud` archives an Xcode or Expo app, signs
+   with the account's App Store Connect key (`daex integrations connect appstore`,
+   Admin role), and uploads to TestFlight without starting a phone. Flags:
+   `--build-number <n>`, `--team <id>`, `--bundle-id <id>`, `--path`,
+   `--scheme`, `--configuration`, `--xcode`, `--clean`. Never change
+   `daex cloud phone-provider` (testers only).
