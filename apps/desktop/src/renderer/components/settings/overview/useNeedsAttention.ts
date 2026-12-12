@@ -26,9 +26,10 @@ import {
   canUpdateOtherMachines,
   isMachineUpdateBusy,
   machineUpdateIsManual,
-  machineUpdatesNow,
   readSelfUpdatingCloudKeys,
   requestMachineUpdates,
+  useMachineUpdates,
+  type MachineUpdatesState,
 } from "../../remoteTargets/machineUpdates";
 import { watchedCloudMachines } from "../../remoteTargets/useCloudMachines";
 import { machineUpdatingVerdictNow } from "../../remoteTargets/useMachineUpdatingState";
@@ -521,10 +522,14 @@ async function restingCloudItemIds(snapshot: ConnectionSnapshot | null): Promise
  * behind stay quiet so they can catch up on their own; manual-update machines
  * and machines >1 release behind surface right away with clean copy.
  */
-function machinesBehindItem(snapshot: ConnectionSnapshot | null, update: AutoUpdateSnapshot | null, selfUpdating: ReadonlySet<string>): AttentionItem | null {
+function machinesBehindItem(
+  snapshot: ConnectionSnapshot | null,
+  update: AutoUpdateSnapshot | null,
+  selfUpdating: ReadonlySet<string>,
+  updates: MachineUpdatesState & { nowMs: number },
+): AttentionItem | null {
   if (!snapshot) return null;
-  const updates = machineUpdatesNow();
-  const nowMs = Date.now();
+  const nowMs = updates.nowMs;
   const drifted = driftedRemoteMachines(snapshot, knownAdeVersions(update), {
     selfUpdatingCloudKeys: selfUpdating,
     nowMs,
@@ -554,8 +559,15 @@ function machinesBehindItem(snapshot: ConnectionSnapshot | null, update: AutoUpd
           fix: {
             label: updatable.length === 1 ? "Update" : "Update all",
             run: async () => {
-              const started = await requestMachineUpdates(updatable);
-              if (!started) return "superseded";
+              const results = await requestMachineUpdates(updatable);
+              if (!results || results.length === 0) return "superseded";
+              const failed = results.filter((entry) => !entry.attempt.ok);
+              if (failed.length > 0) {
+                const detail = failed.length === 1
+                  ? failed[0]!.attempt.message
+                  : `${failed.length} of ${results.length} updates failed: ${failed.map((entry) => entry.machine.name).join(", ")}.`;
+                throw new Error(detail);
+              }
             },
           },
         }
@@ -565,18 +577,12 @@ function machinesBehindItem(snapshot: ConnectionSnapshot | null, update: AutoUpd
 
 const MACHINES_BEHIND_ITEM_ID = "machines-behind";
 
-/**
- * The behind item again once the account's cloud list says which computers
- * update themselves. Undefined when nothing changes (no item, or no cloud
- * computer among the behind ones). Never rejects.
- */
-async function machinesBehindWithCloud(snapshot: ConnectionSnapshot | null, update: AutoUpdateSnapshot | null): Promise<AttentionItem | null | undefined> {
-  if (!machinesBehindItem(snapshot, update, new Set())) return undefined;
-  const keys = await readSelfUpdatingCloudKeys();
-  return keys.size === 0 ? undefined : machinesBehindItem(snapshot, update, keys);
-}
-
-function machineItems(snapshot: ConnectionSnapshot | null, update: AutoUpdateSnapshot | null): AttentionItem[] {
+function machineItems(
+  snapshot: ConnectionSnapshot | null,
+  update: AutoUpdateSnapshot | null,
+  selfUpdating: ReadonlySet<string>,
+  updates: MachineUpdatesState & { nowMs: number },
+): AttentionItem[] {
   if (!snapshot) return [];
   const items: AttentionItem[] = [];
   for (const connection of unreachableConnections(snapshot)) {
@@ -591,9 +597,7 @@ function machineItems(snapshot: ConnectionSnapshot | null, update: AutoUpdateSna
       route: settingsRouteFor("account.computers"),
     });
   }
-  // The cloud list already in memory, if a surface read it; the full read
-  // after the list is on screen corrects it (`machinesBehindWithCloud`).
-  const behind = machinesBehindItem(snapshot, update, selfUpdatingCloudMachineKeys(watchedCloudMachines()));
+  const behind = machinesBehindItem(snapshot, update, selfUpdating, updates);
   if (behind) items.push(behind);
   return items;
 }
@@ -796,8 +800,9 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
   const [reads, setReads] = React.useState<Reads>(INITIAL_READS);
   /** The cloud boxes resting among the "Can't reach" rows, once the box list answers. */
   const [resting, setResting] = React.useState<ReadonlySet<string>>(() => new Set());
-  /** The behind row again once the cloud list says who updates itself; undefined keeps the first one. */
-  const [behind, setBehind] = React.useState<AttentionItem | null | undefined>(undefined);
+  /** Self-updating cloud machine keys once the account box list answers; null falls back to in-memory watched list. */
+  const [selfUpdatingKeys, setSelfUpdatingKeys] = React.useState<ReadonlySet<string> | null>(null);
+  const machineUpdates = useMachineUpdates();
   /** The copy GitHub, Linear and Jira were read from: their hides belong to it. */
   const [copyKey, setCopyKey] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(true);
@@ -935,14 +940,17 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
   React.useEffect(() => {
     let stale = false;
     setResting(new Set());
-    setBehind(undefined);
+    setSelfUpdatingKeys(null);
     void restingCloudItemIds(machinesSnapshot).then((ids) => {
       if (!stale && ids.size > 0) setResting(ids);
     });
-    // A cloud computer that updates itself never counts as behind.
-    void machinesBehindWithCloud(machinesSnapshot, updateSnapshot).then((item) => {
-      if (!stale && item !== undefined) setBehind(item);
-    });
+    // A cloud computer that updates itself never counts as behind: fetch the
+    // full account list only when at least one connected machine is drifted.
+    if (machinesSnapshot && driftedRemoteMachines(machinesSnapshot, knownAdeVersions(updateSnapshot)).length > 0) {
+      void readSelfUpdatingCloudKeys().then((keys) => {
+        if (!stale && keys.size > 0) setSelfUpdatingKeys(keys);
+      });
+    }
     return () => {
       stale = true;
     };
@@ -983,6 +991,7 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
     // A provider row reads four answers together; one alone could list a provider you switched off.
     const providerReads: ReadKey[] = ["ai", "projectConfig", "usage", "providerAccounts"];
     const providersIn = providerReads.every((key) => status[key] !== "pending");
+    const effectiveSelfUpdating = selfUpdatingKeys ?? selfUpdatingCloudMachineKeys(watchedCloudMachines());
     const rows = [
       ...projectItems(values.report),
       ...serviceItems(values.info, values.runtimeHealth),
@@ -992,17 +1001,14 @@ export function useNeedsAttention({ hasProject }: { hasProject: boolean }) {
       ...(providersIn ? providerItems(connectedProviders(values.ai), values.projectConfig?.effective.ai, values.usage, values.providerAccounts ?? []) : []),
       ...usageItems(values.usage),
       ...scoped(githubItems(values.github)),
-      ...machineItems(values.machines, values.update).filter((item) => !resting.has(item.id)),
+      ...machineItems(values.machines, values.update, effectiveSelfUpdating, machineUpdates).filter((item) => !resting.has(item.id)),
       ...syncItems(values.sync),
       ...(values.mcp ?? []),
       ...scoped([...linearItems(values.linear), ...jiraItems(values.jira)]),
     ];
-    const withBehind = behind === undefined
-      ? rows
-      : [...rows.filter((item) => item.id !== MACHINES_BEHIND_ITEM_ID), ...(behind ? [behind] : [])];
     const failed = READ_KEYS.flatMap((key) => (reads.failed[key] ? [reads.failed[key]!] : []));
-    return sortAttention([...withBehind, ...readFailureItem(failed, () => load({ force: true }))]);
-  }, [behind, copyKey, load, reads, resting]);
+    return sortAttention([...rows, ...readFailureItem(failed, () => load({ force: true }))]);
+  }, [copyKey, load, machineUpdates, reads, resting, selfUpdatingKeys]);
 
   const [hidden, setHidden] = React.useState<HiddenAttention[]>(readHidden);
   // A hidden row that now reads differently shows again, and its entry goes.

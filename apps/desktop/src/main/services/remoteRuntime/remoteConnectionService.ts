@@ -2904,6 +2904,13 @@ export class RemoteConnectionService {
           // Only other traffic proved the link: no round trip to sample.
           if (verdict.rttMs == null) return;
           const pong = verdict.reply;
+          const pongAutomaticInstall = (pong as { automaticInstall?: unknown } | null | undefined)?.automaticInstall;
+          if (
+            typeof pongAutomaticInstall === "boolean"
+            && this.statusById.get(target.id)?.automaticInstall !== pongAutomaticInstall
+          ) {
+            this.mergeStatus(target.id, { automaticInstall: pongAutomaticInstall });
+          }
           // A machine whose ADE froze answers late, and says so: that round
           // trip measured the freeze, not the network, so it is not a sample.
           const hostFrozenMs = Number((pong as Partial<RuntimePingReply> | null | undefined)?.hostFrozenMs);

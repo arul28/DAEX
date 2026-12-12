@@ -940,8 +940,10 @@ export function isMoreThanOneReleaseBehind(
     return patchDiff > 1;
   }
   if (current.beta != null && target.beta != null) {
-    if (patchDiff > 1) return true;
-    if (patchDiff === 1) return target.beta > 1;
+    // Crossing a patch boundary on beta (e.g. `1.2.144-beta.1` -> `1.2.145-beta.1`)
+    // always crosses at least one intermediate release, so only a +1 beta bump
+    // on the same patch counts as a single release behind.
+    if (patchDiff > 0) return true;
     return target.beta - current.beta > 1;
   }
   return patchDiff > 0;

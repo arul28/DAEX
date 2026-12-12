@@ -3909,6 +3909,43 @@ describe("update transaction on the snapshot", () => {
     expect(readGlobalState(rollbackPath).wentBackFrom).toBeUndefined();
     pastRollback.dispose();
 
+    // 3b. Explicit opt-out while rolled back clears `pausedAutomaticInstall` so a
+    // newer build never turns automatic installs back on over the user's choice.
+    const rollbackOptOutPath = makeStatePath();
+    writeGlobalState(rollbackOptOutPath, {
+      autoUpdatePreferences: { automaticInstall: false, onlyWhenIdle: true },
+      wentBackFrom: {
+        version: "1.2.145",
+        toVersion: "1.2.144",
+        at: new Date().toISOString(),
+        pausedAutomaticInstall: false,
+      },
+    });
+    const rolledBackOptOut = createAutoUpdateService({
+      logger: makeLogger(),
+      currentVersion: "1.2.144",
+      globalStatePath: rollbackOptOutPath,
+      startupDelayMs: 60_000,
+      periodicCheckMs: 60_000,
+      updater: new FakeAutoUpdater(),
+    });
+    expect(readGlobalState(rollbackOptOutPath).wentBackFrom?.pausedAutomaticInstall).toBe(true);
+    rolledBackOptOut.setPreferences({ automaticInstall: false, onlyWhenIdle: true });
+    expect(readGlobalState(rollbackOptOutPath).wentBackFrom?.pausedAutomaticInstall).toBe(false);
+    rolledBackOptOut.dispose();
+
+    const pastRollbackOptOut = createAutoUpdateService({
+      logger: makeLogger(),
+      currentVersion: "1.2.146",
+      globalStatePath: rollbackOptOutPath,
+      startupDelayMs: 60_000,
+      periodicCheckMs: 60_000,
+      updater: new FakeAutoUpdater(),
+    });
+    expect(pastRollbackOptOut.getPreferences().automaticInstall).toBe(false);
+    expect(readGlobalState(rollbackOptOutPath).wentBackFrom).toBeUndefined();
+    pastRollbackOptOut.dispose();
+
     // 4. `manualInstallOnly` builds never auto-apply or install-on-quit even when default-ON migrates.
     vi.useFakeTimers();
     const manualUpdater = new FakeAutoUpdater();

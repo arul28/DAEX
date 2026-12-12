@@ -48,6 +48,7 @@ describe("remote machine drift visibility", () => {
     expect(isMoreThanOneReleaseBehind("1.2.143", "1.2.145")).toBe(true);
     expect(isMoreThanOneReleaseBehind("1.2.145-beta.1", "1.2.145-beta.2")).toBe(false);
     expect(isMoreThanOneReleaseBehind("1.2.145-beta.1", "1.2.145-beta.3")).toBe(true);
+    expect(isMoreThanOneReleaseBehind("1.2.144-beta.1", "1.2.145-beta.1")).toBe(true);
     expect(isMoreThanOneReleaseBehind("1.2.144", "1.3.0")).toBe(true);
 
     expect(isRemoteMachineDrifted({ version: "1.2.144", automaticInstall: true }, "1.2.145")).toBe(false);

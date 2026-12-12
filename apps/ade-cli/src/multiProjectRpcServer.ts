@@ -3864,7 +3864,11 @@ export function createMultiProjectRpcRequestHandler(
 
     if (method === "ping") {
       // A freeze here is not the network: the reply says so (`hostFrozenMs`).
-      return brainPingReply(new Date().toISOString());
+      const automaticInstall = readMachineAutomaticInstall();
+      return {
+        ...brainPingReply(new Date().toISOString()),
+        ...(typeof automaticInstall === "boolean" ? { automaticInstall } : {}),
+      };
     }
 
     // Another machine's agents reach projects, `projects.list` and personal

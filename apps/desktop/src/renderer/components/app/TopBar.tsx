@@ -185,7 +185,8 @@ import { selfUpdatingCloudMachineKeys } from "../../../shared/adeCloud";
 import { driftedRemoteMachines } from "../remoteTargets/remoteMachineModel";
 import { isMachineUpdateBusy, useKnownAdeVersions, useMachineUpdates } from "../remoteTargets/machineUpdates";
 import { machineUpdatingVerdictNow } from "../remoteTargets/useMachineUpdatingState";
-import { watchedCloudMachines } from "../remoteTargets/useCloudMachines";
+import { useCloudMachines } from "../remoteTargets/useCloudMachines";
+import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { BRAND } from "../../../shared/brand";
 import { BotsTabBadge } from "../bots/BotsTabBadge";
 import { BotsCluster } from "../bots/BotsCluster";
@@ -2734,26 +2735,43 @@ export function TopBar({
 
   const knownAdeVersionsList = useKnownAdeVersions();
   const machineUpdates = useMachineUpdates();
-  const driftedRemoteAttentionTitle = useMemo(() => {
-    if (!remoteSnapshot || knownAdeVersionsList.length === 0) return null;
-    const selfUpdatingKeys = selfUpdatingCloudMachineKeys(watchedCloudMachines());
-    const drifted = driftedRemoteMachines(remoteSnapshot, knownAdeVersionsList, {
-      selfUpdatingCloudKeys: selfUpdatingKeys,
+  const cloudAccessEnabled = useAdeCloudEnabled();
+  const rawDriftedRemoteMachines = useMemo(() => {
+    if (!remoteSnapshot || knownAdeVersionsList.length === 0) return [];
+    return driftedRemoteMachines(remoteSnapshot, knownAdeVersionsList, {
       nowMs: machineUpdates.nowMs,
       isUpdating: (machine, connection) =>
         isMachineUpdateBusy(machineUpdates, machine, machineUpdates.nowMs)
-        || machineUpdatingVerdictNow(connection).updating
-        || isAdeCloudComputer({
-          hostname: connection.target.hostname,
-          machineKey: connection.target.pairedMachine?.machineKey ?? null,
-          targetId: connection.target.id,
-        }, cloudIndex),
+        || machineUpdatingVerdictNow(connection).updating,
     });
+  }, [knownAdeVersionsList, machineUpdates, remoteSnapshot]);
+  const hasDriftedCloudCandidate = useMemo(() => {
+    if (rawDriftedRemoteMachines.length === 0 || !remoteSnapshot) return false;
+    const byId = new Map(remoteSnapshot.connections.map((connection) => [connection.target.id, connection]));
+    return rawDriftedRemoteMachines.some((machine) => {
+      const connection = byId.get(machine.id);
+      return connection != null && isAdeCloudComputer({
+        hostname: connection.target.hostname,
+        machineKey: connection.target.pairedMachine?.machineKey ?? null,
+        targetId: connection.target.id,
+      }, cloudIndex);
+    });
+  }, [cloudIndex, rawDriftedRemoteMachines, remoteSnapshot]);
+  const cloudMachinesForDrift = useCloudMachines(
+    hasDriftedCloudCandidate && cloudAccessEnabled && isAdeAvailable(window.ade?.cloud?.listMachines),
+    { settle: false },
+  );
+  const driftedRemoteAttentionTitle = useMemo(() => {
+    if (rawDriftedRemoteMachines.length === 0) return null;
+    const selfUpdatingKeys = selfUpdatingCloudMachineKeys(cloudMachinesForDrift.result);
+    const drifted = selfUpdatingKeys.size === 0
+      ? rawDriftedRemoteMachines
+      : rawDriftedRemoteMachines.filter((machine) => !selfUpdatingKeys.has(machine.colorKey ?? machine.id));
     if (drifted.length === 0) return null;
     return drifted.length === 1
       ? `Update available on ${drifted[0]!.name}`
       : `${drifted.length} computers have updates`;
-  }, [cloudIndex, knownAdeVersionsList, machineUpdates, remoteSnapshot]);
+  }, [cloudMachinesForDrift.result, rawDriftedRemoteMachines]);
 
   const anyConnectionActive = remoteConnected || syncConnected || webConnected;
   // A person on ADE Web with no computer of their own has nothing to connect: no red dot.

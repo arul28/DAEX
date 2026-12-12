@@ -4321,8 +4321,15 @@ export function createAutoUpdateService({
     setPreferences(next: unknown): AutoUpdatePreferences {
       autoUpdatePreferences = normalizeAutoUpdatePreferences(next);
       const currentState = readGlobalState(globalStatePath);
+      // An explicit opt-out overrides any earlier rollback pause so a later
+      // version passing `wentBackFrom.version` never turns auto-updates back on.
+      const nextWentBackFrom =
+        !autoUpdatePreferences.automaticInstall && currentState.wentBackFrom?.pausedAutomaticInstall === true
+          ? { ...currentState.wentBackFrom, pausedAutomaticInstall: false }
+          : currentState.wentBackFrom;
       writeGlobalState(globalStatePath, {
         ...currentState,
+        ...(nextWentBackFrom ? { wentBackFrom: nextWentBackFrom } : {}),
         autoUpdateDefaultOnMigratedV1: true,
         autoUpdatePreferences,
       });
