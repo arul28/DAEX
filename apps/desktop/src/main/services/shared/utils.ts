@@ -286,7 +286,7 @@ export function isForeignUncPath(root: string, candidate: string): boolean {
   const resolved = path.win32.resolve(root, candidate);
   if (!isWindowsUncLikePath(resolved)) return false;
   const rel = path.win32.relative(path.win32.resolve(root).toLowerCase(), resolved.toLowerCase());
-  return rel.startsWith("..") || path.win32.isAbsolute(rel);
+  return rel === ".." || rel.startsWith("..\\") || path.win32.isAbsolute(rel);
 }
 
 /** The message `resolvePathWithinRoot` uses for a containment failure. */

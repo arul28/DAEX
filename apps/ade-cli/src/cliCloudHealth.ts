@@ -257,7 +257,8 @@ export async function runMachineHealth(plan: MachineHealthPlan, deps: MachineHea
     const state = stateOf(cloud);
     // A cloud computer that is not running yet has no brain to ask; a paired machine is always asked.
     const asked = !cloudSource || cloud === null || state === "running" || plan.source === "cloud-wake";
-    const probed = asked ? await probe(deadline - now()) : { ready: false, identity: null, error: null };
+    // A one-time read gives the brain the whole probe budget; a wait, what is left of it.
+    const probed = asked ? await probe(plan.waitMs > 0 ? deadline - now() : PROBE_TIMEOUT_MS) : { ready: false, identity: null, error: null };
     if (probed.ready) {
       const done = report({ phase: "ready", route: { ready: true, error: null }, current: probed.identity });
       if (plan.source === "cloud-wake") say(`${label}: ready (${bootKindWords(done.boot.kind)}) in ${Math.round(done.waitedMs / 1000)}s`);

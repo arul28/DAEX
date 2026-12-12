@@ -5,7 +5,7 @@ import { AdeExpectedError } from "../../../shared/expectedError";
 import { augmentProcessPathWithShellAndKnownCliDirs, setPathEnvValue } from "../ai/cliExecutableResolver";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { resolveWindowsCmdInvocation, shouldUseWindowsCmdWrapper } from "../shared/processExecution";
-import { destroyChildProcessStreams, resolvePathWithinRoot, signalChildProcessTree, signalProcessGroup } from "../shared/utils";
+import { destroyChildProcessStreams, isWindowsUncLikePath, resolvePathWithinRoot, signalChildProcessTree, signalProcessGroup } from "../shared/utils";
 
 /**
  * `ade secrets exec -- <command>`: run a command with the project's secrets in
@@ -112,9 +112,13 @@ export async function runWithSecrets(input: {
 }): Promise<SecretExecResult> {
   const [file, ...args] = input.command;
   if (!file) throw new AdeExpectedError("Give the command to run after `--`, e.g. `ade secrets exec -- npm run deploy`.", "user");
-  // The command runs in the folder the check resolved (links followed), never
-  // the spelling it was given, so a link swapped after the check can't move it.
-  const cwd = cwdWithinAllowedRoots(path.resolve(input.cwd), input.allowedRoots);
+  // The command runs in the folder the check resolved (links followed), so a
+  // link swapped after the check can't move it. Except a mapped drive that
+  // resolves to a UNC share: cmd.exe refuses a UNC folder and would run the
+  // command in C:\Windows, so it keeps the drive spelling the check passed.
+  const requested = path.resolve(input.cwd);
+  const resolved = cwdWithinAllowedRoots(requested, input.allowedRoots);
+  const cwd = resolved && isWindowsUncLikePath(resolved) && !isWindowsUncLikePath(requested) ? requested : resolved;
   if (!cwd) {
     // Where the caller ran it (ADE-BRAIN-92): the answer says where it works.
     throw new AdeExpectedError("`ade secrets exec` runs only inside this project or one of its lanes.", "user");

@@ -910,9 +910,9 @@ export async function createMachineRemoteConnection(
 
   let localProjectId: string | null = null;
   /**
-   * This folder's project here, where proof made there is filed. Asked before
-   * the capture runs there, so a folder that is no project here refuses
-   * before anything ran instead of after.
+   * This folder's project here, where proof made there is filed. A folder
+   * that is no project here refuses with how to add it; a capture that
+   * already ran there is still answered (`fileCaptureHere` says it was not filed).
    */
   const ensureLocalProject = async (): Promise<string> => {
     if (localProjectId) return localProjectId;
@@ -923,7 +923,7 @@ export async function createMachineRemoteConnection(
       if (!isProjectNotRegisteredError(error)) throw error;
       throw new CliUsageError(
         `${roots.projectRoot} is not a ${BRAND.NAME} project on this computer, so proof made on ${machine} has nowhere to go here. `
-        + `Run this from a project folder, or add it: ${BRAND.CLI} projects add ${quoteShellArg(roots.projectRoot)}`,
+        + `Run this from a project folder, add it (${BRAND.CLI} projects add ${quoteShellArg(roots.projectRoot)}), or pass --no-proof.`,
       );
     });
     localProjectId = isRecord(registered) ? asString(registered.projectId) : null;
@@ -1373,7 +1373,6 @@ export async function createMachineRemoteConnection(
       if (method === "ade/actions/call" && params?.name === "ingest_computer_use_artifacts") {
         return await fileRemoteCapturesHere(params);
       }
-      if (method === "ade/actions/call" && params && filesProofHere(params)) await ensureLocalProject();
       if (method === "ade/actions/call" && params && isAppControlCaptureProof(params)) {
         // Observed in this chat's work copy's session there.
         return await fileRemoteAppControlProofHere(withRemoteAppControlArgs(params, roots.workspaceRoot, null));
@@ -1467,17 +1466,6 @@ export async function createMachineRemoteConnection(
     },
     close: () => socketClient.close(),
   };
-}
-
-/** A call whose capture there is filed as proof here (each branch below that files one). */
-function filesProofHere(params: JsonObject): boolean {
-  if (isAppControlCaptureProof(params)) return true;
-  if (params.name !== "run_ade_action" || !isRecord(params.arguments)) return false;
-  const domain = params.arguments.domain;
-  if (domain === "ios_simulator") return appleActionFiledAsProof(params) != null;
-  if (domain === "android_emulator") return androidActionFiledAsProof(params) != null;
-  if (domain === "mac_desktop" || domain === "app_control") return recordingStopFiledAsProof("ade/actions/call", params);
-  return false;
 }
 
 type NameOnlyWorkGroupCall = { params: JsonObject; call: JsonObject; args: JsonObject; group: JsonObject; key: string };
