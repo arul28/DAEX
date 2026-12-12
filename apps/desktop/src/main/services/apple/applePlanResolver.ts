@@ -518,7 +518,7 @@ function previewOrTestSteps(input: {
   explicitSubpath: string | null;
   laneId?: string | null;
   needsResetChatOverride: boolean;
-  target: { kind: "local" } | { kind: "peer"; machineTarget: string; label: string } | { kind: "cloud-iphone" } | { kind: "cloud-mac"; machineTarget: string; label: string };
+  target: { kind: "local" } | { kind: "cloud-iphone" } | { kind: "peer" | "cloud-mac"; machineTarget: string; label: string; cli: string[] };
 }): MobilePlanOption["steps"] {
   const lFlags = laneFlags(input.laneId);
   const pFlags = pathFlags(input.explicitSubpath);
@@ -546,8 +546,7 @@ function previewOrTestSteps(input: {
   }
 
   if (input.target.kind === "peer" || input.target.kind === "cloud-mac") {
-    const machine = input.target.machineTarget;
-    const label = input.target.label;
+    const { machineTarget: machine, label, cli } = input.target;
     // A peer receives a work copy, with its own lane and absolute paths.
     // A trailing slash distinguishes an app folder from an Xcode container.
     const peerProject = input.explicitSubpath ? ["--project", `${input.explicitSubpath}/`] : [];
@@ -555,7 +554,7 @@ function previewOrTestSteps(input: {
     if (input.intent === "test") {
       return [
         routeStep,
-        { label: `Run tests on ${label}`, argv: ["daex", "apple", "test", "--machine", machine, ...peerProject, "--text"] },
+        { label: `Run tests on ${label}`, argv: [...cli, "apple", "test", "--machine", machine, ...peerProject, "--text"] },
       ];
     }
     if (isExpo) {
@@ -563,13 +562,13 @@ function previewOrTestSteps(input: {
         routeStep,
         {
           label: isExpoGo ? `Preview in Expo Go on ${label}` : `Build and preview Expo dev client on ${label}`,
-          argv: ["daex", "expo", "preview", "--machine", machine, ...pFlags, "--text"],
+          argv: [...cli, "expo", "preview", "--machine", machine, ...pFlags, "--text"],
         },
       ];
     }
     return [
       routeStep,
-      { label: `Build and launch on ${label}`, argv: ["daex", "apple", "launch", "--machine", machine, ...peerProject, "--open-drawer", "--text"] },
+      { label: `Build and launch on ${label}`, argv: [...cli, "apple", "launch", "--machine", machine, ...peerProject, "--open-drawer", "--text"] },
     ];
   }
 
@@ -665,6 +664,7 @@ export function resolveMobilePlan(input: {
   intent: MobilePlanIntent;
   facts: MobilePlanFacts;
   explicitSubpath?: string | null;
+  workspaceRoot?: string;
   requestedPlanId?: string | null;
   laneId?: string | null;
   cloudSupportsTests?: boolean;
@@ -679,6 +679,9 @@ export function resolveMobilePlan(input: {
   const explicitSubpath = input.explicitSubpath === undefined
     ? facts.preferences.resolved.target_app?.value ?? null : input.explicitSubpath?.trim() || null;
   const laneId = input.laneId?.trim() || null;
+  // --workspace-root selects the checkout to copy here. --lane would name
+  // a lane on the peer and suppress copying the inspected source entirely.
+  const peerCli = input.workspaceRoot ? ["daex", "--workspace-root", input.workspaceRoot] : ["daex"];
   const hasLaneScope = Boolean(laneId);
   const defaultScope: "lane" | "project" = hasLaneScope ? "lane" : "project";
   const hasChatIosOverride = Boolean(facts.preferences.chatOverride.ios && facts.preferences.chatOverride.ios.trim());
@@ -858,7 +861,7 @@ export function resolveMobilePlan(input: {
           explicitSubpath,
           laneId,
           needsResetChatOverride: false,
-          target: { kind: "peer", machineTarget, label: peer.name },
+          target: { kind: "peer", cli: peerCli, machineTarget, label: peer.name },
         }),
         prefWrite: { slot: "sim_target", value: `peer-mac:${peer.machineKey}`, label: peer.name },
       });
@@ -931,7 +934,7 @@ export function resolveMobilePlan(input: {
           explicitSubpath,
           laneId,
           needsResetChatOverride: false,
-          target: { kind: "cloud-mac", machineTarget, label: cloudMac.name },
+          target: { kind: "cloud-mac", cli: peerCli, machineTarget, label: cloudMac.name },
         }),
         prefWrite: {
           slot: "sim_target",
@@ -1263,7 +1266,7 @@ export function resolveMobilePlan(input: {
         caveats: [],
         requires: [],
         steps: [
-          { label: `Capture screenshot proof on ${topFreePeer.name}`, argv: ["daex", "apple", "screenshot", "--machine", peerTarget, ...lFlags, "--text"] },
+          { label: `Capture screenshot proof on ${topFreePeer.name}`, argv: [...peerCli, "apple", "screenshot", "--machine", peerTarget, "--text"] },
           { label: "Check attached proof", argv: ["daex", "proof", "list", "--text"] },
         ],
         prefWrite: { slot: "share_channel", value: "static-proof", label: "Static proof" },
@@ -1463,7 +1466,7 @@ export function resolveMobilePlan(input: {
     const machineFlags = machineTarget ? ["--machine", machineTarget] : shipLaneFlags;
     return [{
       label: machineTarget ? `Archive, sign, and upload to TestFlight on ${displayName}` : "Archive, sign, and upload to TestFlight on this Mac",
-      argv: ["daex", "apple", "release", ...machineFlags, ...shipPathFlags, ...teamFlags, "--text"],
+      argv: [...(machineTarget ? peerCli : ["daex"]), "apple", "release", ...machineFlags, ...shipPathFlags, ...teamFlags, "--text"],
     }];
   };
 
@@ -1890,6 +1893,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       intent: rawArgs.intent,
       facts,
       explicitSubpath,
+      workspaceRoot: effectiveRoot,
       requestedPlanId: rawArgs.planId ?? null,
       laneId,
       cloudSupportsTests: cloudSnap.value.supportsTests,

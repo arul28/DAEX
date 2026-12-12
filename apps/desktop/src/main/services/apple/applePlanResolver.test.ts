@@ -895,7 +895,7 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
         resolveLaneRoot: async (id) => (id === "lane-wt" ? laneWorktree : null),
         prefs: store,
         probeHost: async () => ({ platform: "darwin", readiness: "ready", machineName: "My Mac" }),
-        probeFleet: async () => [],
+        probeFleet: async () => [{ machineKey: "peer", name: "Peer Mac", online: true }],
         probeAsc: async () => ({ connected: true, boundTeamId: "TEAM123456" }),
       });
       await expect(laneResolver.plan({ intent: "preview", laneId: "unknown" })).rejects.toThrow();
@@ -908,6 +908,10 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       const fromCwd = await laneResolver.plan({ intent: "preview", laneId: "lane-wt", cwd: sourceFolder });
       expect(fromCwd.target).toMatchObject({ machine: "My Mac", projectRoot: fs.realpathSync(laneWorktree), appRoot: fs.realpathSync(nested) });
       expect(fromCwd.options[0]?.steps[0]?.argv).toContain("nested");
+      const peerArgs = fromCwd.options.find((option) => option.id === "peer-mac:peer")?.steps.at(-1)?.argv ?? [];
+      expect(peerArgs.slice(0, 3)).toEqual(["daex", "--workspace-root", fs.realpathSync(laneWorktree)]);
+      expect(peerArgs).not.toContain("--lane");
+      expect(peerArgs).toContain("nested");
       const lanePreview = await laneResolver.plan({ intent: "preview", laneId: "lane-wt" });
       expect(lanePreview.facts.app.stack).toBe("native-expo");
       expect(lanePreview.options[0]?.steps[0]?.argv).toEqual(["daex", "expo", "preview", "--lane", "lane-wt", "--text"]);
