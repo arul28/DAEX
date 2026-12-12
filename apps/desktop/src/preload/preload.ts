@@ -17717,7 +17717,7 @@ const adeBridge = {
     ipcRenderer.invoke(IPC.updateSetPreferences, preferences),
   updateGetInstallImpact: (): Promise<UpdateInstallImpact> =>
     ipcRenderer.invoke(IPC.updateGetInstallImpact),
-  updateQuitAndInstall: (options?: { resumeChats?: boolean }): Promise<boolean> =>
+  updateQuitAndInstall: (options?: { resumeChats?: boolean; unsavedWorkConfirmed?: boolean }): Promise<boolean> =>
     ipcRenderer.invoke(IPC.updateQuitAndInstall, options),
   updateCancelAutoApply: (): Promise<boolean> =>
     ipcRenderer.invoke(IPC.updateCancelAutoApply),

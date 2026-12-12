@@ -15975,8 +15975,11 @@ export function registerIpc({
 
   handle(
     IPC.updateQuitAndInstall,
-    (_event, args?: { resumeChats?: boolean }) => {
-      return getCtx().autoUpdateService?.quitAndInstall(args?.resumeChats === true) ?? false;
+    (_event, args?: { resumeChats?: boolean; unsavedWorkConfirmed?: boolean }) => {
+      return getCtx().autoUpdateService?.quitAndInstall(
+        args?.resumeChats === true,
+        args?.unsavedWorkConfirmed === true ? { unsavedWorkConfirmed: true } : {},
+      ) ?? false;
     },
   );
 

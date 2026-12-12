@@ -516,8 +516,9 @@ account (so retries dedupe):
   `UpdateControlAction` (`src/cloud/analytics.ts`), with `track`, `ring` and
   `platform` when they apply. `layer_offer_set` and `layer_offer_cleared` count
   ring-only signed JS layer offers (`POST /updates/admin/set-layer-offer`,
-  `clear-layer-offer`, or `pin-release` with `layerOffer`), one per changed
-  ring pin. One event per action, key and minute; never versions in free
+  `clear-layer-offer`, `sync-auto-ring`, or `pin-release` with `layerOffer`),
+  one per changed ring pin; `sync-auto-ring` also sends `release_pinned` when
+  it moved a pin. One event per action, key and minute; never versions in free
   text, URLs, emails or notes.
 
 `scripts/analytics/reconcile-signups.mjs` compares Clerk accounts with

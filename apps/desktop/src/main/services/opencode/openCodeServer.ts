@@ -111,7 +111,12 @@ export type OpenCodeServerLease = {
   listen(listener: OpenCodeEventListener): () => void;
   /** Rewrite the server's config file; OpenCode hot-reloads it. */
   updateConfig(config: OpenCodeServerConfig): void;
-  release(): void;
+  /**
+   * `stopIfUnused`: when no other lease holds the server, stop it now instead
+   * of after its idle window. For a server no later acquire can reuse (its
+   * config holds this runtime's own keys) or one a one-off task started.
+   */
+  release(options?: { stopIfUnused?: boolean }): void;
 };
 
 export type OpenCodeRuntimeDiagnosticsEntry = {
@@ -934,7 +939,7 @@ function buildLease(
       entry.configJson = json;
       logServerEvent(logger, "opencode.server_config_updated", entry);
     },
-    release() {
+    release(options) {
       if (released) return;
       released = true;
       for (const listener of ownListeners) entry.listeners.delete(listener);
@@ -947,6 +952,10 @@ function buildLease(
         ownerKind: owner?.kind ?? null,
         ownerId: owner?.id ?? null,
       });
+      if (options?.stopIfUnused && entry.refCount === 0) {
+        closeEntry(entry, "released_unused", logger);
+        return;
+      }
       scheduleIdleShutdown(entry, logger);
     },
   };

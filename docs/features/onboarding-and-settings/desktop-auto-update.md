@@ -59,9 +59,9 @@ Paths are relative to `apps/desktop/src/` unless they start with `apps/`.
 - `apps/desktop/src/main/services/shared/layers/` (`shellCompatFile.ts`,
   `layerRuntimeConfig.ts`, `zstdPatch.ts`, `layerApplier.ts`),
   `fastLayerUpdate.ts`, `desktopFastLayerHost.ts`,
-  `renderer/components/app/fastLayerPill.ts`: macOS fast signed-layer
+  `renderer/components/app/updateRestartAction.ts`: macOS fast signed-layer
   updates (Wave 3) — built-in `shell-compat.json`, `zstd` dictionary delta
-  patches, the six local gates, staging, apply paths and the 2-gear pill.
+  patches, the six local gates, staging, apply paths and the one-button UX.
 - `updateTransaction.ts`, `runtimeRestartVerification.ts`: the post-update
   transaction (including `verifyRegisteredDatabasesHealth`).
 - `installOnQuit.ts`, `windowsInstallProgress.ts`, `remoteUpdateInstall.ts`,
@@ -399,16 +399,35 @@ Beta is an update track of the normal install, not a separate app: same
     run. No compatible offer falls back to the full closed-app update.
   - **2-gear UX**: Gear 1 (True Idle) uses a 5 s cancelable countdown for a
     fast layer and installs with `automatic: true` (quiet "Updated to" pill).
-    Gear 2 (`fastLayerPill.ts`) labels the pill "Reload to update"
-    (renderer-only), "Apply update (~3 s)", or a dimmed reason ("Waits for 2
-    running chats · terminals restart" with a secondary "Apply anyway", "Save N
-    files first", "Waits for dictation"). Unsaved editors and dictation block
-    every fast apply. The top banner never shows for a fast layer. Settings ›
-    General's hero card button uses the same `fastLayerPillState` copy and
-    actions (`Reload to update`, `Apply update (~3 s)`, or the waiting state +
-    `Apply anyway`) as the top-bar pill.
+    Gear 2 is one button, the same in the top bar and Settings › General's
+    hero card (label from `updateRestartAction.ts`), never a dimmed "Waits
+    for…" button beside a second one. Nothing polls in the background; the
+    click reads what is running. `Reload to update` (renderer-only) reloads on
+    the click while chats, terminals and the Brain keep running; with unsaved
+    files or dictation it shows a toast ("Save N files first") instead, and the
+    main process holds the reload for them too. `Apply update (~3 s)`
+    (`layer_fast`) applies on the click when nothing is running here (no
+    chats, terminals, CLI sessions, unsaved files, dictation), the impact read
+    succeeded and no other connected machine is outdated. Otherwise it opens
+    the same install dialog as a full update (`requestDownloadedUpdateInstall`):
+    title `Apply update to <version>?`, "closes and reopens in ~3 seconds right
+    where you left off", This computer's row (chats and whether they
+    continue, terminals, unsaved files, dictation, phones) and an `Update`
+    box per outdated machine; the button says `Apply anyway (~3 s)` when work
+    is running. Unsaved files and dictation hold every fast apply in the main
+    process except one a person confirmed on this computer after being told
+    unsaved edits may be lost (`unsavedWorkConfirmed`: this dialog, the app
+    menu's install dialog, or the update-required screen), as a manual full
+    update does. Automatic applies, the one-click apply and reload, remote
+    requests (`requestedRemotely`) and CLI/action requests (the action
+    passes no options) keep the hold. A track switch shipped as a layer
+    follows the layer's path (`via` in `updateRestartAction`): a
+    renderer-only switch reloads on the click, a fast-layer switch always
+    opens the dialog. The top banner never shows for a fast layer.
     Settings › General shows one status line when a layer runs, for example
-    `1.2.145-beta.1 · fast update · 3h ago`. No new setting.
+    `1.2.145-beta.1 · fast update · 3h ago`; the time is when the layer was
+    applied (`activated` in the layer store's `state.json`, recorded by
+    `activate`), not when it was staged. No new setting.
   - **Telemetry**: Sentry release and heartbeat `runningVersion` use the
     effective version; Sentry tags, PostHog common properties and the machine
     heartbeat carry `platform`, `shell_version` / `shellVersion` and
@@ -599,7 +618,16 @@ work; this section is the wire contract it reads.
   [--platform darwin] [--auto]` downloads `layer-release.json` and checks its
   signature before it offers anything; `clear-layer-offer` removes it.
   `--auto` marks a pin that `beta.yml`'s `layer-offer` job may move to each new
-  beta (`--only-if-auto`, `founder` only). `GET /updates/admin/pinned-tags`
+  beta (`founder` only). That job runs `sync-auto-ring beta founder <version>`
+  (`POST /updates/admin/sync-auto-ring`): in one D1 batch it moves the ring's
+  existing full-update pins (`*`, Linux, and `darwin`/`win32` pins marked
+  auto) to the beta's absolutized manifests and replaces the auto pins' layer
+  offer. So a founder machine whose shell no longer matches the layer gets this
+  beta's full update, not the build first pinned. It refuses `default`,
+  changes nothing on a ring with no pin marked auto, keeps every auto mark, and
+  never moves a pin back: a pin moves only from an older version it still
+  holds, and the offer keeps its seq guard. Against a server without the route
+  the CLI falls back to `set-layer-offer --only-if-auto`. `GET /updates/admin/pinned-tags`
   also lists every offered layer version, so `prune.mjs` keeps its release.
 - **Sentry**: both populations of a beta (full install, and layers on an older
   shell) report release `ade@<version>`, so `beta-gate.mjs` checks both; its
