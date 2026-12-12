@@ -106,33 +106,40 @@ struct FilesRootScreen: View {
   var filesNoWorkspaceState: some View {
     let needsPairing = syncService.activeHostProfile == nil
     let isConnecting = syncService.connectionState == .connecting
-    let isDisconnected = needsPairing || (!isConnecting && (filesStatus.phase == .disconnected || syncService.connectionState.isHostUnreachable))
-    let failure = isConnecting ? nil : (errorMessage ?? filesStatus.lastError)
-    let actionTitle = needsPairing ? "Open Settings" : (isDisconnected ? "Reconnect" : "Refresh Files")
-    ADEEmptyStateView(
-      symbol: isDisconnected ? "wifi.slash" : (failure == nil ? "folder" : "exclamationmark.triangle.fill"),
-      title: isDisconnected ? "Files unavailable" : (failure == nil ? "No workspaces" : "Couldn’t load workspaces"),
-      message: isDisconnected
-        ? "Reconnect or pair a computer in Settings to browse its files."
-        : (failure ?? "This computer has no lane workspaces to browse yet."),
-      tint: isDisconnected || failure != nil ? ADEColor.warning : ADEColor.accent,
-      centered: true
-    ) {
-      Button(actionTitle) {
-        if needsPairing {
-          syncService.settingsPresented = true
-        } else {
-          Task {
-            if isDisconnected { await syncService.reconnectIfPossible(userInitiated: true) }
-            await reload(refreshRemote: true)
+    if isConnecting && !needsPairing {
+      ADELoadingStateView(title: "Connecting…")
+        .frame(maxWidth: 520)
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    } else {
+      let isDisconnected = needsPairing || filesStatus.phase == .disconnected || syncService.connectionState.isHostUnreachable
+      let failure = errorMessage ?? filesStatus.lastError
+      let actionTitle = needsPairing ? "Open Settings" : (isDisconnected ? "Reconnect" : "Refresh Files")
+      ADEEmptyStateView(
+        symbol: isDisconnected ? "wifi.slash" : (failure == nil ? "folder" : "exclamationmark.triangle.fill"),
+        title: isDisconnected ? "Files unavailable" : (failure == nil ? "No workspaces" : "Couldn’t load workspaces"),
+        message: isDisconnected
+          ? "Reconnect or pair a computer in Settings to browse its files."
+          : (failure ?? "This computer has no lane workspaces to browse yet."),
+        tint: isDisconnected || failure != nil ? ADEColor.warning : ADEColor.accent,
+        centered: true
+      ) {
+        Button(actionTitle) {
+          if needsPairing {
+            syncService.settingsPresented = true
+          } else {
+            Task {
+              if isDisconnected { await syncService.reconnectIfPossible(userInitiated: true) }
+              await reload(refreshRemote: true)
+            }
           }
         }
+        .buttonStyle(ADEKitButtonStyle(prominent: true))
       }
-      .buttonStyle(ADEKitButtonStyle(prominent: true))
+      .frame(maxWidth: 520)
+      .padding(24)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
-    .frame(maxWidth: 520)
-    .padding(24)
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
 
   @ViewBuilder

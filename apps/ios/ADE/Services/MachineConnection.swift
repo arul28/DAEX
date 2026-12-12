@@ -71,8 +71,10 @@ final class MachineConnection {
   /// reconnect hellos so unchanged descriptor lists return `actionsUnchanged`.
   private var commandRoutingDigest: String?
   /// Optional project id this phone is currently viewing on this machine;
-  /// while set, steady-state `roster_delta` frames scope to that project.
+  /// while set, steady-state `roster_delta` frames suppress preview churn for other projects.
   private var rosterFocusProjectId: String?
+  /// True when the connected host advertised `features.rosterFocusV1`.
+  private var supportsRosterFocus = false
   /// Host display name from the last hello.
   private(set) var hostName: String?
   /// The machine's ADE version from the last hello (`brain.appVersion`). Nil
@@ -199,8 +201,6 @@ final class MachineConnection {
     return BotChatLink(machineKey: machineKey, generation: generation, chatStreaming: supportsChatStreaming, chatLogV2: supportsChatLogV2)
   }
   var isRunning: Bool { runTask != nil }
-  /// True only while a dial handshake is actively in flight (not sleeping in backoff).
-  var isActivelyDialing: Bool { phase == .connecting && runTask != nil && !waitingToRetry }
 
   func updateProfile(_ profile: HostConnectionProfile) {
     if self.profile.port != profile.port {
@@ -321,22 +321,35 @@ final class MachineConnection {
       }
       if phase != .live { setPhase(.connecting) }
       let dialGeneration = generation
+      let fleet = syncService.machineFleet
+      let dialSlotToken = await fleet?.acquireCellularDialSlot(for: machineKey)
+      guard generation == dialGeneration, !Task.isCancelled else {
+        if let dialSlotToken { fleet?.releaseCellularDialSlot(dialSlotToken) }
+        return
+      }
       do {
         let dialedFocusProjectId = rosterFocusProjectId
         let pipelinedRoster: [[String: Any]] = [[
           "type": "roster_subscribe",
           "payload": rosterSubscribePayload(),
         ]]
-        let result = try await syncService.dialFleetConnection(
-          profile: profile,
-          token: token,
-          commandRoutingDigest: commandDescriptors.isEmpty ? nil : commandRoutingDigest,
-          pipelined: pipelinedRoster,
-          isCurrent: { [weak self] in
-            guard let self, let service = self.syncService else { return false }
-            return self.generation == dialGeneration && self.mayDial(service)
-          }
-        )
+        let result: SyncFleetDialResult
+        do {
+          result = try await syncService.dialFleetConnection(
+            profile: profile,
+            token: token,
+            commandRoutingDigest: commandDescriptors.isEmpty ? nil : commandRoutingDigest,
+            pipelined: pipelinedRoster,
+            isCurrent: { [weak self] in
+              guard let self, let service = self.syncService else { return false }
+              return self.generation == dialGeneration && self.mayDial(service)
+            }
+          )
+        } catch {
+          if let dialSlotToken { fleet?.releaseCellularDialSlot(dialSlotToken) }
+          throw error
+        }
+        if let dialSlotToken { fleet?.releaseCellularDialSlot(dialSlotToken) }
         guard generation == dialGeneration, !Task.isCancelled else {
           result.task.cancel(with: .goingAway, reason: nil)
           return
@@ -414,6 +427,7 @@ final class MachineConnection {
     supportsChatHistoryPageBySequence = featureEnabled("chatHistoryPageBySequence", "chat_history_page_by_sequence")
     supportsProjectIcon = featureEnabled("projectIcon", "project_icon")
     supportsRosterTerminal = featureEnabled("rosterTerminal", "roster_terminal")
+    supportsRosterFocus = featureEnabled("rosterFocusV1", "roster_focus_v1")
     applyTerminalInputAckFeature(
       enabled: featureEnabled("terminalInputAck", "terminal_input_ack"),
       config: features?["terminalInputAck"] as? [String: Any]
@@ -422,33 +436,13 @@ final class MachineConnection {
     maxFrameBytes = negotiation.chunkedMaxFrameBytes ?? syncDefaultMaxFrameBytes
     compressionCodec = negotiation.deflateThresholdBytes != nil ? .deflate : nil
     compressionThresholdBytes = negotiation.deflateThresholdBytes ?? syncApplicationCompressionThresholdBytes
-    if let routing = features?["commandRouting"] as? [String: Any] {
-      let digest = nonEmptyTrimmed(routing["actionsDigest"] as? String)
-      if routing["actionsUnchanged"] as? Bool == true,
-         let digest,
-         digest == commandRoutingDigest,
-         !commandDescriptors.isEmpty {
-        // Unchanged descriptor set: keep cached descriptors with zero decode work.
-      } else if let groups = routing["actionGroups"],
-                let data = try? JSONSerialization.data(withJSONObject: groups),
-                let decoded = try? JSONDecoder().decode([SyncRemoteCommandActionGroup].self, from: data) {
-        commandDescriptors = decoded.flatMap { group in
-          group.actions.map { SyncRemoteCommandDescriptor(action: $0, scope: group.scope, policy: group.policy) }
-        }
-        commandRoutingDigest = digest
-      } else if let actions = routing["actions"],
-                let data = try? JSONSerialization.data(withJSONObject: actions),
-                let descriptors = try? JSONDecoder().decode([SyncRemoteCommandDescriptor].self, from: data) {
-        commandDescriptors = descriptors
-        commandRoutingDigest = digest
-      } else {
-        commandDescriptors = []
-        commandRoutingDigest = nil
-      }
-    } else {
-      commandDescriptors = []
-      commandRoutingDigest = nil
-    }
+    let decodedCommandRouting = syncDecodeCommandRoutingFeature(
+      features?["commandRouting"] as? [String: Any],
+      cachedDescriptors: commandDescriptors,
+      cachedDigest: commandRoutingDigest
+    )
+    commandDescriptors = decodedCommandRouting.descriptors
+    commandRoutingDigest = decodedCommandRouting.digest
     if let brain = payload["brain"] as? [String: Any],
        let name = nonEmptyTrimmed(brain["deviceName"] as? String) {
       hostName = name
@@ -472,7 +466,7 @@ final class MachineConnection {
       generation: generation
     )
     let pipelinedAccepted = ((features?["pipelinedHello"] as? [String: Any])?["accepted"] as? NSNumber)?.intValue ?? 0
-    if pipelinedAccepted < 1 || rosterFocusProjectId != dialedFocusProjectId {
+    if pipelinedAccepted < 1 || (supportsRosterFocus && rosterFocusProjectId != dialedFocusProjectId) {
       subscribeRoster()
     }
     restoreChatSubscriptions()
@@ -1113,7 +1107,7 @@ final class MachineConnection {
     let normalized = nonEmptyTrimmed(projectId)
     guard normalized != rosterFocusProjectId else { return }
     rosterFocusProjectId = normalized
-    guard isLive else { return }
+    guard isLive, supportsRosterFocus else { return }
     subscribeRoster()
   }
 

@@ -1079,6 +1079,12 @@ export type SyncFeatureFlags = {
    */
   prsStackLayeredBypass?: true;
   /**
+   * The host honors `roster_subscribe.focusProjectId` and same-socket in-place
+   * `sinceSeq` focus updates so clients only send focus switches to hosts that
+   * support them without risking an accidental full snapshot.
+   */
+  rosterFocusV1?: true;
+  /**
    * The host serves `macDesktop.takeControl` and its siblings, so the hosted
    * web client may take the lane's input lease over the sync socket. Advertised
    * only when the control commands are registered, exactly like

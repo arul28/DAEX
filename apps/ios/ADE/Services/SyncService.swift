@@ -1126,6 +1126,40 @@ func syncCommandDescriptorIndex(_ descriptors: [SyncRemoteCommandDescriptor]) ->
   return index
 }
 
+/// Decodes `hello_ok.features.commandRouting` identically for the focused and
+/// fleet sockets: keeps cached descriptors on `actionsUnchanged`, expands
+/// grouped descriptors (`commandRoutingGroupsV1`), or falls back to `actions`.
+func syncDecodeCommandRoutingFeature(
+  _ routing: [String: Any]?,
+  cachedDescriptors: [SyncRemoteCommandDescriptor],
+  cachedDigest: String?
+) -> (descriptors: [SyncRemoteCommandDescriptor], digest: String?) {
+  guard let routing else { return ([], nil) }
+  let rawDigest = (routing["actionsDigest"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+  let digest = (rawDigest?.isEmpty == false) ? rawDigest : nil
+  if routing["actionsUnchanged"] as? Bool == true,
+     let digest,
+     digest == cachedDigest,
+     !cachedDescriptors.isEmpty {
+    return (cachedDescriptors, digest)
+  }
+  let decoder = JSONDecoder()
+  if let groups = routing["actionGroups"],
+     let data = try? JSONSerialization.data(withJSONObject: groups),
+     let decoded = try? decoder.decode([SyncRemoteCommandActionGroup].self, from: data) {
+    let descriptors = decoded.flatMap { group in
+      group.actions.map { SyncRemoteCommandDescriptor(action: $0, scope: group.scope, policy: group.policy) }
+    }
+    return (descriptors, digest)
+  }
+  if let actions = routing["actions"],
+     let data = try? JSONSerialization.data(withJSONObject: actions),
+     let descriptors = try? decoder.decode([SyncRemoteCommandDescriptor].self, from: data) {
+    return (descriptors, digest)
+  }
+  return ([], nil)
+}
+
 /// The terminal buffer kept per session, in UTF-8 bytes. Over the cap it is
 /// cut back to `syncTerminalBufferTrimmedBytes`, so steady output trims once
 /// per 40 KB rather than on every chunk.
@@ -5649,6 +5683,9 @@ final class SyncService: ObservableObject {
   /// bottom of a GitHub stack merges layer by layer. Older hosts send one
   /// bypass merge that GitHub refuses, so the override stays on the bottom PR.
   private(set) var supportsStackLayeredBypass = false
+  /// The host honors `roster_subscribe.focusProjectId` and same-socket in-place
+  /// `sinceSeq` focus switches (`features.rosterFocusV1`).
+  private(set) var supportsRosterFocus = false
   private let chatSnapshotRequestCoalescingInterval: TimeInterval = 5
   private let chatEventUnsubscribeRetentionLimit = 4
   /// When this phone last told a cloud chat's computer someone is typing
@@ -5716,6 +5753,10 @@ final class SyncService: ObservableObject {
   private var workListRemoteChats: [String: SyncRemoteMachineChat] = [:]
   private var projectSelectionTask: Task<Void, Never>?
   private var projectSelectionGeneration: UInt64 = 0
+  /// Selection generation of an in-flight cross-machine `openProject(_:onMachine:)`
+  /// so `applyHelloPayload` does not bounce the user back to the Hub when the
+  /// target machine answers with a different host identity.
+  private var pendingCrossMachineOpenSelectionGeneration: UInt64?
   /// Tracks whether the user has visited the PRs tab for the current project so
   /// cellular connects can defer heavy PR list / merged-PR downloads until needed.
   private var prsTabVisitedProjectId: String?
@@ -6449,6 +6490,90 @@ final class SyncService: ObservableObject {
     await reconnectIfPossible(userInitiated: true)
   }
 
+  private struct SyncProjectSwitchRollback {
+    let activeProjectId: String?
+    let activeProjectRootPath: String?
+    let remoteProjectCatalog: [MobileProjectSummary]
+    let projectHubPresented: Bool
+  }
+
+  /// Apply the selected project locally right away so tabs open without
+  /// waiting on a desktop switch or reconnect round-trip.
+  private func commitProjectOpen(_ project: MobileProjectSummary, dismissHome: Bool = true) {
+    if !remoteProjectCatalog.contains(where: { isMatchingProject($0, project) }) {
+      remoteProjectCatalog.append(project)
+    }
+    setActiveProjectId(project.id, rootPath: project.rootPath)
+    refreshProjectCatalog()
+    if dismissHome {
+      projectHubPresented = false
+    }
+    localStateRevision += 1
+    refreshActiveSessionsAndSnapshot()
+    scheduleWorkspaceSnapshotWrite()
+  }
+
+  private func restoreProjectOpenRollback(_ rollback: SyncProjectSwitchRollback) {
+    remoteProjectCatalog = rollback.remoteProjectCatalog
+    setActiveProjectId(rollback.activeProjectId, rootPath: rollback.activeProjectRootPath)
+    refreshProjectCatalog()
+    projectHubPresented = rollback.projectHubPresented
+    localStateRevision += 1
+    refreshActiveSessionsAndSnapshot()
+    scheduleWorkspaceSnapshotWrite()
+  }
+
+  private func runBackgroundDesktopProjectSwitch(
+    _ project: MobileProjectSummary,
+    rootPath: String,
+    selectionGeneration: UInt64,
+    rollback: SyncProjectSwitchRollback?
+  ) async {
+    let normalizedSwitchRoot = normalizedProjectRoot(rootPath) ?? rootPath
+    projectSwitchInFlightRootPath = normalizedSwitchRoot
+    var shouldReconcileHostedProject = false
+    do {
+      try await switchToDesktopProject(
+        project,
+        rootPath: rootPath,
+        selectionGeneration: selectionGeneration,
+        dismissHome: false,
+        rollback: rollback
+      )
+    } catch is CancellationError {
+      // Superseded by a newer selection or navigation.
+    } catch {
+      guard isCurrentProjectSelection(selectionGeneration) else { return }
+      syncConnectLog.notice("ADE_SYNC_TRACE project_switch failure=\(syncLogErrorSummary(error), privacy: .public)")
+      logProjectSwitchPhase("failed", completed: true)
+      let failureMessage = SyncUserFacingError.message(for: error)
+      if canSendLiveRequests() {
+        // The socket stayed connected, so the desktop explicitly refused or
+        // could not open this project (for example a missing path). Roll back
+        // so the phone does not sit inside a project the host is not serving.
+        if let rollback {
+          restoreProjectOpenRollback(rollback)
+        } else {
+          projectHubPresented = true
+        }
+        lastError = failureMessage
+        projectOpenFailure = SyncProjectOpenFailure(project: project, message: failureMessage)
+      } else {
+        // Transient weak-network drop during handoff: stay in the project and
+        // let reconnect + hosted-project reconcile finish switching.
+        shouldReconcileHostedProject = true
+        if connectionState == .error || connectionState == .disconnected {
+          lastError = failureMessage
+        }
+      }
+    }
+    guard isCurrentProjectSelection(selectionGeneration) else { return }
+    projectSwitchInFlightRootPath = nil
+    if shouldReconcileHostedProject {
+      scheduleHostedProjectReconcile(trigger: .catalog)
+    }
+  }
+
   /// `accountProjectId`: the account project the Hub matched this card to,
   /// kept for a folder that cannot name it itself (`hubAccountProjectId`).
   func selectProject(_ project: MobileProjectSummary, accountProjectId: String? = nil) {
@@ -6456,7 +6581,16 @@ final class SyncService: ObservableObject {
     unhideProject(project)
     noteHubAccountProject(accountProjectId, forCheckout: project.id, onMachine: focusedMachineKey)
 
-    if isActiveProject(project) {
+    let alreadyHostedOnFocused = catalogHostedProject?.machineKey == focusedMachineKey
+      && catalogHostedProject?.projectId == project.id
+    let hostKnownServingOtherProject = catalogHostedProject?.machineKey == focusedMachineKey
+      && catalogHostedProject?.projectId != project.id
+    let needsDesktopProjectSwitch = supportsProjectCatalog
+      && canSendLiveRequests()
+      && hostKnownServingOtherProject
+      && (project.rootPath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+
+    if isActiveProject(project), !needsDesktopProjectSwitch {
       projectHubPresented = false
       // An in-place hub activation can leave a project marked active while its
       // work domain never finished hydrating (or landed in a failed/dropped
@@ -6476,20 +6610,16 @@ final class SyncService: ObservableObject {
        canSendLiveRequests(),
        let rootPath = project.rootPath?.trimmingCharacters(in: .whitespacesAndNewlines),
        !rootPath.isEmpty {
-      let alreadyHostedOnFocused = catalogHostedProject?.machineKey == focusedMachineKey
-        && catalogHostedProject?.projectId == project.id
+      let rollback = SyncProjectSwitchRollback(
+        activeProjectId: activeProjectId,
+        activeProjectRootPath: activeProjectRootPath,
+        remoteProjectCatalog: remoteProjectCatalog,
+        projectHubPresented: true
+      )
       // Open the project tabs immediately on cached/roster/account data instead
       // of trapping the user on the Hub behind a blocking network round-trip.
       // The desktop project switch and socket handoff complete in the background.
-      if !remoteProjectCatalog.contains(where: { isMatchingProject($0, project) }) {
-        remoteProjectCatalog.append(project)
-      }
-      setActiveProjectId(project.id, rootPath: project.rootPath)
-      refreshProjectCatalog()
-      projectHubPresented = false
-      localStateRevision += 1
-      refreshActiveSessionsAndSnapshot()
-      scheduleWorkspaceSnapshotWrite()
+      commitProjectOpen(project, dismissHome: true)
 
       if alreadyHostedOnFocused {
         // The focused host is already serving this exact project: skip
@@ -6498,31 +6628,17 @@ final class SyncService: ObservableObject {
         return
       }
 
-      let normalizedSwitchRoot = normalizedProjectRoot(rootPath) ?? rootPath
-      projectSwitchInFlightRootPath = normalizedSwitchRoot
       projectSelectionTask = Task { @MainActor [weak self] in
         guard let self else { return }
-        do {
-          try await self.switchToDesktopProject(
-            project,
-            rootPath: rootPath,
-            selectionGeneration: selectionGeneration,
-            dismissHome: false
-          )
-        } catch {
-          guard self.isCurrentProjectSelection(selectionGeneration) else { return }
-          syncConnectLog.notice("ADE_SYNC_TRACE project_switch failure=\(syncLogErrorSummary(error), privacy: .public)")
-          self.logProjectSwitchPhase("failed", completed: true)
-          // Only surface a blocking failure if the connection itself is no
-          // longer trying; transient weak-network errors recover via reconnect
-          // and `scheduleHostedProjectReconcile` without kicking the user out.
-          if self.connectionState == .error || self.connectionState == .disconnected {
-            self.lastError = SyncUserFacingError.message(for: error)
-          }
+        await self.runBackgroundDesktopProjectSwitch(
+          project,
+          rootPath: rootPath,
+          selectionGeneration: selectionGeneration,
+          rollback: rollback
+        )
+        if self.isCurrentProjectSelection(selectionGeneration) {
+          self.projectSelectionTask = nil
         }
-        guard self.isCurrentProjectSelection(selectionGeneration) else { return }
-        self.projectSwitchInFlightRootPath = nil
-        self.projectSelectionTask = nil
       }
       return
     }
@@ -6545,15 +6661,7 @@ final class SyncService: ObservableObject {
       return
     }
 
-    if !remoteProjectCatalog.contains(where: { isMatchingProject($0, project) }) {
-      remoteProjectCatalog.append(project)
-    }
-    setActiveProjectId(project.id, rootPath: project.rootPath)
-    refreshProjectCatalog()
-    projectHubPresented = false
-    localStateRevision += 1
-    refreshActiveSessionsAndSnapshot()
-    scheduleWorkspaceSnapshotWrite()
+    commitProjectOpen(project, dismissHome: true)
     if connectionState == .connected {
       startInitialHydrationTask(for: connectionGeneration)
     } else if connectionState == .disconnected, canReconnectToSavedHost, !autoReconnectPausedByUser, !reconnectConnectInFlight {
@@ -7476,7 +7584,8 @@ final class SyncService: ObservableObject {
     _ project: MobileProjectSummary,
     rootPath: String,
     selectionGeneration: UInt64,
-    dismissHome: Bool = true
+    dismissHome: Bool = true,
+    rollback: SyncProjectSwitchRollback? = nil
   ) async throws {
     beginProjectSwitchTiming()
     let switchMachineKey = focusedMachineKey
@@ -7512,14 +7621,14 @@ final class SyncService: ObservableObject {
     logProjectSwitchPhase("target_prepared")
 
     let targetProject = result.project ?? project
-    let previousActiveProjectId = activeProjectId
-    let previousActiveProjectRootPath = activeProjectRootPath
+    let previousActiveProjectId = rollback?.activeProjectId ?? activeProjectId
+    let previousActiveProjectRootPath = rollback?.activeProjectRootPath ?? activeProjectRootPath
     // The project being left keeps its latest cursor in the carried map.
     persistPendingRemoteDbCursorProfile()
     let previousProfile = loadProfile()
     let previousToken = tokenForProfile(previousProfile)
     let previousLatestRemoteDbVersion = latestRemoteDbVersion
-    let previousRemoteProjectCatalog = remoteProjectCatalog
+    let previousRemoteProjectCatalog = rollback?.remoteProjectCatalog ?? remoteProjectCatalog
     remoteProjectCatalog.removeAll { existing in
       existing.id == targetProject.id
         || (normalizedProjectRoot(existing.rootPath) != nil
@@ -7813,7 +7922,7 @@ final class SyncService: ObservableObject {
     if projectId != nil { clearAccountProjectScope() }
     if scopeChanged {
       bumpProjectionRevisions(for: Set())
-      if previousProjectId != nextProjectId && !shouldShowProjectHub {
+      if previousProjectId != nextProjectId {
         updateRosterFocusScopeIfLive()
       }
     }
@@ -24189,6 +24298,10 @@ final class SyncService: ObservableObject {
     clearConnectTimingMetrics()
     connectionState = .error
     setDomainStatus(SyncDomain.allCases, phase: .failed, error: lastError)
+    // Fast automatic reconnect retries have exhausted: allow failover to
+    // another live machine holding this project now instead of waiting on a
+    // later fleet publish.
+    attemptOfflineFailoverIfNeeded()
     // The message names Tailscale only when this phone is off the tailnet;
     // say it again once the scan above has the current answer.
     Task { @MainActor [weak self] in
@@ -25886,7 +25999,8 @@ final class SyncService: ObservableObject {
       ?? syncNormalizedCommandScopeValue(activeHostProfile?.hostIdentity)
       ?? syncNormalizedCommandScopeValue(activeHostProfile?.lastHostDeviceId)
     pendingHubTransitionBaselineHostIdentity = nil
-    if syncHubTransitionIsOwed(
+    if pendingCrossMachineOpenSelectionGeneration != projectSelectionGeneration,
+       syncHubTransitionIsOwed(
       baselineHostIdentity: hubTransitionBaseline,
       incomingHostIdentity: incomingHostIdentity,
       hasActiveProject: activeProjectId != nil
@@ -25941,6 +26055,7 @@ final class SyncService: ObservableObject {
     advertisesMacDesktopControl = featureEnabled("macDesktopControl", "mac_desktop_control")
     supportsOpenCodeInboxSteer = featureEnabled("openCodeInboxSteer", "open_code_inbox_steer")
     supportsStackLayeredBypass = featureEnabled("prsStackLayeredBypass", "prs_stack_layered_bypass")
+    supportsRosterFocus = featureEnabled("rosterFocusV1", "roster_focus_v1")
     supportsChangesetAck = featureEnabled("changesetAck", "changeset_ack")
     terminalStream.acknowledgementsEnabled = featureEnabled("terminalInputAck", "terminal_input_ack")
     supportsChunkedEnvelopes = negotiation.chunkedMaxFrameBytes != nil
@@ -25962,27 +26077,13 @@ final class SyncService: ObservableObject {
       connectAttemptGeneration: connectAttemptGeneration
     )
     let commandRouting = features?["commandRouting"] as? [String: Any]
-    let commandRoutingDigest = commandRouting?["actionsDigest"] as? String
-    let commandDescriptors: [SyncRemoteCommandDescriptor] = {
-      // The host left the list out because this hello named the saved one.
-      if commandRouting?["actionsUnchanged"] as? Bool == true,
-         commandRoutingDigest != nil,
-         commandRoutingDigest == commandRoutingDigestForHello() {
-        return remoteCommandDescriptors
-      }
-      // `commandRoutingGroupsV1`: the same descriptors, grouped by scope and
-      // policy. `actionsDigest` still names the full list.
-      if let groups = commandRouting?["actionGroups"],
-         let decoded = try? decode(groups, as: [SyncRemoteCommandActionGroup].self) {
-        return decoded.flatMap { group in
-          group.actions.map { SyncRemoteCommandDescriptor(action: $0, scope: group.scope, policy: group.policy) }
-        }
-      }
-      guard let actions = commandRouting?["actions"] else {
-        return []
-      }
-      return (try? decode(actions, as: [SyncRemoteCommandDescriptor].self)) ?? []
-    }()
+    let decodedCommandRouting = syncDecodeCommandRoutingFeature(
+      commandRouting,
+      cachedDescriptors: remoteCommandDescriptors,
+      cachedDigest: commandRoutingDigestForHello()
+    )
+    let commandRoutingDigest = decodedCommandRouting.digest
+    let commandDescriptors = decodedCommandRouting.descriptors
     // iOS reaches this surface exclusively through runtime commands. A feature
     // bit without the list command would open a dead Hub destination, so the
     // actionable descriptor is the compatibility source of truth.
@@ -31015,6 +31116,8 @@ struct SyncPipelinedHelloPlan {
   let commandRequestIds: Set<String>
   var chatSessionIds: Set<String>
   var includesRosterSubscribe: Bool
+  /// The `focusProjectId` captured when `pipelined` `roster_subscribe` was built.
+  let rosterFocusProjectId: String?
   /// The tool-use tick when the hello was built: a pipelined `work.listSessions`
   /// is as old as the hello, not as the later moment its answer is read.
   let toolUseStamp: Int
@@ -31101,7 +31204,9 @@ extension SyncService {
     // worktree (seconds on a project with many lanes), so it goes last.
     addCommand("work.listSessions", workListRequest(projectId: projectId).args)
     var includesRoster = false
+    var pipelinedRosterFocusProjectId: String?
     if !rosterSubscribed {
+      pipelinedRosterFocusProjectId = currentRosterFocusProjectId
       let rosterPayload = focusedRosterSubscribePayload(includeSinceSeq: true)
       envelopes.append(["type": "roster_subscribe", "projectId": projectId, "payload": rosterPayload])
       includesRoster = true
@@ -31121,6 +31226,7 @@ extension SyncService {
       commandRequestIds: Set(requestIdByKey.values),
       chatSessionIds: chatSessionIds,
       includesRosterSubscribe: includesRoster,
+      rosterFocusProjectId: pipelinedRosterFocusProjectId,
       toolUseStamp: nextSessionToolUseTick()
     )
     pipelinedHelloPlan = plan
@@ -31162,10 +31268,11 @@ extension SyncService {
     return plan.toolUseStamp
   }
 
-  func consumePipelinedHelloRosterSubscribe() -> Bool {
-    guard acceptedPipelinedHello?.includesRosterSubscribe == true else { return false }
+  func consumePipelinedHelloRosterSubscribe() -> (consumed: Bool, focusProjectId: String?) {
+    guard acceptedPipelinedHello?.includesRosterSubscribe == true else { return (false, nil) }
+    let focus = acceptedPipelinedHello?.rosterFocusProjectId
     acceptedPipelinedHello?.includesRosterSubscribe = false
-    return true
+    return (true, focus)
   }
 
   func consumePipelinedHelloChatSubscribe(sessionId: String) -> Bool {
@@ -31188,6 +31295,10 @@ extension SyncService {
     syncRosterCacheKey(host: activeHostStorageKey() ?? "unpaired")
   }
 
+  private var currentRosterFocusProjectId: String? {
+    shouldShowProjectHub ? nil : normalizedProjectId(activeProjectId)
+  }
+
   /// Payload for `roster_subscribe`: carries `sinceSeq` when known and scopes
   /// steady-state deltas to `activeProjectId` while the user is inside a project.
   private func focusedRosterSubscribePayload(includeSinceSeq: Bool) -> [String: Any] {
@@ -31195,17 +31306,19 @@ extension SyncService {
     if includeSinceSeq, let rosterSeq {
       payload["sinceSeq"] = rosterSeq
     }
-    if !shouldShowProjectHub, let projectId = normalizedProjectId(activeProjectId) {
+    if let projectId = currentRosterFocusProjectId {
       payload["focusProjectId"] = projectId
     }
     return payload
   }
 
   /// Notify the brain when the phone moves between the Hub and a single project
-  /// so steady-state `roster_delta` pushes stay quiet while inside a project
-  /// and catch up in one delta on return to the Hub.
+  /// so steady-state `roster_delta` pushes suppress background preview churn
+  /// while inside a project and catch up in one delta on return to the Hub.
+  /// Gated on `features.rosterFocusV1` so older hosts never receive extra
+  /// mid-session re-subscribes.
   private func updateRosterFocusScopeIfLive() {
-    guard canSendLiveRequests(), rosterSubscribed else { return }
+    guard supportsRosterFocus, canSendLiveRequests(), rosterSubscribed else { return }
     sendEnvelope(
       type: "roster_subscribe",
       requestId: nil,
@@ -31219,8 +31332,15 @@ extension SyncService {
   func subscribeRosterIfNeeded() {
     guard canSendLiveRequests(), !rosterSubscribed else { return }
     rosterSubscribed = true
-    // The hello carried this subscribe and the host ran it.
-    if consumePipelinedHelloRosterSubscribe() { return }
+    // The hello carried this subscribe and the host ran it. If the user moved
+    // between Hub and a project while the hello was in flight, update focus now.
+    let pipelined = consumePipelinedHelloRosterSubscribe()
+    if pipelined.consumed {
+      if supportsRosterFocus, pipelined.focusProjectId != currentRosterFocusProjectId {
+        updateRosterFocusScopeIfLive()
+      }
+      return
+    }
     sendEnvelope(
       type: "roster_subscribe",
       requestId: nil,
@@ -33389,9 +33509,10 @@ extension SyncService {
   }
 
   /// Open a project that lives on another machine immediately: enter the
-  /// project tabs right away on cached/roster/account data while focusing that
-  /// machine and switching its hosted project in the background. Never traps
-  /// the user on the Hub behind a "Connecting to <machine>…" wait.
+  /// project tabs right away on a machine-agnostic account/roster scope while
+  /// focusing that machine and switching its hosted project in the background.
+  /// Never writes a foreign machine's `projectId` onto the previous focused
+  /// machine, and never traps the user on the Hub behind a connecting wait.
   func openProject(_ project: MobileProjectSummary, onMachine machineKey: String, accountProjectId: String? = nil) async {
     if machineKey == focusedMachineKey {
       selectProject(project, accountProjectId: accountProjectId)
@@ -33399,59 +33520,87 @@ extension SyncService {
     }
     let selectionGeneration = beginProjectSelection()
     unhideProject(project)
-    noteHubAccountProject(accountProjectId, forCheckout: project.id, onMachine: machineKey)
-    if !remoteProjectCatalog.contains(where: { isMatchingProject($0, project) }) {
-      remoteProjectCatalog.append(project)
-    }
-    setActiveProjectId(project.id, rootPath: project.rootPath)
-    refreshProjectCatalog()
-    projectHubPresented = false
-    localStateRevision += 1
-    refreshActiveSessionsAndSnapshot()
-    scheduleWorkspaceSnapshotWrite()
+    let resolvedAccountId = accountProjectId ?? project.accountProjectId
+    noteHubAccountProject(resolvedAccountId, forCheckout: project.id, onMachine: machineKey)
+    let previousProjectId = activeProjectId
+    let previousRootPath = activeProjectRootPath
 
-    // Focus the target machine in the background without leaving the project.
-    let reached = await switchFocusKeepingPrevious(toMachineKey: machineKey, returnToHub: false)
-    guard isCurrentProjectSelection(selectionGeneration), !shouldShowProjectHub else { return }
-    guard reached else { return }
-    let root = normalizedProjectRoot(project.rootPath)
-    let match = projects.first { candidate in
-      candidate.id == project.id
-        || (root != nil && normalizedProjectRoot(candidate.rootPath) == root)
+    // Enter the project immediately without assigning a foreign projectId to
+    // the still-focused machine.
+    if let resolvedAccountId {
+      openAccountProjectScope(resolvedAccountId)
+    } else {
+      openRestingCloudProjectScope(project)
     }
-    let target = match ?? project
-    let alreadyHosted = catalogHostedProject?.machineKey == machineKey
-      && catalogHostedProject?.projectId == target.id
-    if alreadyHosted {
-      setActiveProjectId(target.id, rootPath: target.rootPath)
-      startInitialHydrationTask(for: connectionGeneration)
-      return
-    }
-    // The new host is connected on another project: switch it in the background
-    // without letting `selectProject`'s `isActiveProject` early-return skip the switch.
-    if supportsProjectCatalog,
-       canSendLiveRequests(),
-       let switchRoot = target.rootPath?.trimmingCharacters(in: .whitespacesAndNewlines),
-       !switchRoot.isEmpty {
-      let normalizedSwitchRoot = normalizedProjectRoot(switchRoot) ?? switchRoot
-      projectSwitchInFlightRootPath = normalizedSwitchRoot
-      do {
-        try await switchToDesktopProject(
+
+    // Run the background focus switch and desktop handoff inside
+    // `projectSelectionTask` so a newer `beginProjectSelection()` (returning to
+    // the Hub or picking another project) cancels this open cleanly.
+    let task = Task { @MainActor [weak self] in
+      guard let self else { return }
+      self.pendingCrossMachineOpenSelectionGeneration = selectionGeneration
+      defer {
+        if self.pendingCrossMachineOpenSelectionGeneration == selectionGeneration {
+          self.pendingCrossMachineOpenSelectionGeneration = nil
+        }
+        if self.isCurrentProjectSelection(selectionGeneration) {
+          self.projectSelectionTask = nil
+        }
+      }
+      let reached = await self.switchFocusKeepingPrevious(toMachineKey: machineKey, returnToHub: false)
+      guard !Task.isCancelled, self.isCurrentProjectSelection(selectionGeneration), !self.shouldShowProjectHub else { return }
+      guard reached else {
+        if resolvedAccountId == nil {
+          // No account-wide project scope to fall back on: restore the prior
+          // focused scope and Hub cleanly rather than stranding on a temporary view.
+          self.clearAccountProjectScope()
+          if let previousProjectId {
+            self.setActiveProjectId(previousProjectId, rootPath: previousRootPath)
+          }
+          self.projectHubPresented = true
+          self.projectOpenFailure = SyncProjectOpenFailure(
+            project: project,
+            message: self.lastError ?? "Could not reach the computer hosting this project."
+          )
+        }
+        return
+      }
+      let root = normalizedProjectRoot(project.rootPath)
+      let match = self.projects.first { candidate in
+        candidate.id == project.id
+          || (root != nil && normalizedProjectRoot(candidate.rootPath) == root)
+      }
+      let target = match ?? project
+      let rollback = SyncProjectSwitchRollback(
+        activeProjectId: self.activeProjectId,
+        activeProjectRootPath: self.activeProjectRootPath,
+        remoteProjectCatalog: self.remoteProjectCatalog,
+        projectHubPresented: true
+      )
+      self.commitProjectOpen(target, dismissHome: false)
+
+      let alreadyHosted = self.catalogHostedProject?.machineKey == machineKey
+        && self.catalogHostedProject?.projectId == target.id
+      if alreadyHosted {
+        self.startInitialHydrationTask(for: self.connectionGeneration)
+        return
+      }
+      // The new host is connected on another project: switch it in the background
+      // without letting `selectProject`'s `isActiveProject` early-return skip the switch.
+      if self.supportsProjectCatalog,
+         self.canSendLiveRequests(),
+         let switchRoot = target.rootPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+         !switchRoot.isEmpty {
+        await self.runBackgroundDesktopProjectSwitch(
           target,
           rootPath: switchRoot,
           selectionGeneration: selectionGeneration,
-          dismissHome: false
+          rollback: rollback
         )
-      } catch {
-        if isCurrentProjectSelection(selectionGeneration) {
-          syncConnectLog.notice("ADE_SYNC_TRACE project_switch failure=\(syncLogErrorSummary(error), privacy: .public)")
-          logProjectSwitchPhase("failed", completed: true)
-        }
-      }
-      if isCurrentProjectSelection(selectionGeneration) {
-        projectSwitchInFlightRootPath = nil
       }
     }
+    projectSelectionTask = task
+    await task.value
   }
 
   /// Focus another machine, open a project there, and wait until it is ready

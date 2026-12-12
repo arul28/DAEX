@@ -387,7 +387,7 @@ affected projection revision bumps.
 2. **One race** (`SyncConnectionRace.swift`): `lan` < `tailnet` < `relay`, Relay
    ~300 ms behind the lead (t=0 when it is this network's proven route), 250 ms
    stagger, three sockets, 14 s budget; only `hello_ok` wins. Relay URLs use
-   `ready=2` (2 s for `accepted`, 11 s for `ready` — tolerant of two-bar 5G/LTE).
+   `ready=2` (2 s for `accepted`, 10 s for `ready` — tolerant of two-bar 5G/LTE).
    Socket open uses 10 s on cellular/expensive links (5 s on Wi-Fi). A
    single-flight registry refuses a second `/connect` for one machine.
 3. **Wire options**: `chunkedEnvelopes`, `binaryEnvelopes` (because
@@ -455,13 +455,16 @@ host was reached.
   back (at most once per 10 minutes per machine). Personal chats subscribe with
   `chatScope: "personal"` and call `personalChats.*`.
 - **Roster.** `roster_snapshot` then `roster_delta`; `toolType` routes chats to
-  the chat view and CLI rows to the terminal. While inside a single project,
-  `roster_subscribe` carries `focusProjectId` so steady-state `roster_delta`
-  pushes scope to that project without dropping other projects' baselines;
-  returning to the Hub clears `focusProjectId` with `sinceSeq` to catch up in
-  one delta. Fleet sockets declare `commandRoutingGroupsV1`, send
-  `commandRoutingDigest`, pipeline `roster_subscribe`, and stagger cellular
-  dials (2 concurrent) so foreground resume does not starve the focused link.
+  the chat view and CLI rows to the terminal. When the host advertises
+  `features.rosterFocusV1`, `roster_subscribe` carries `focusProjectId` while
+  inside a single project so steady-state `roster_delta` pushes suppress
+  background preview/timestamp churn while still delivering turn-state and
+  attention transitions for Activity and widgets; returning to the Hub clears
+  `focusProjectId` with `sinceSeq` to catch up in one delta. Fleet sockets
+  declare `commandRoutingGroupsV1`, send `commandRoutingDigest`, pipeline
+  `roster_subscribe`, and cap concurrent cellular dials (2 concurrent, across
+  initial connects and retries) so foreground resume does not starve the focused
+  link.
 
 ### Offline behavior
 
@@ -549,7 +552,7 @@ A screen hides the tab bar with `.adeRootTabBarHidden()`.
   machine's rows stay 20 s on Wi-Fi and 45 s on cellular/expensive links, and
   automatic failover waits until fast reconnect retries exhaust. DAEX Cloud rows
   always list and never wake. Older remote roster chats load on demand when
-  searching instead of downloading all historical chats on open.
+  searching or filtering instead of downloading all historical chats on open.
 - **Safety.** Chat commands go to the chat's machine and fail while it is
   offline; they never queue or fall back to the focused machine. Profiles never
   merge across device identities. Bonjour matches a saved machine by device id

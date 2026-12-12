@@ -2922,44 +2922,5 @@ extension SyncRecoveryPolicyTests {
       focusedMachineKey: "machine:macbook",
       isFleetMachineLive: { $0 == "machine:studio" }
     ))
-
-    // Transient reconnect must stay on the debounced `.retry` notice instead of
-    // flashing "Cached lanes shown" while the focused machine is actively redialing.
-    let reconnectingNotice = laneLiveActionNotice(
-      connectionState: .connecting,
-      laneStatus: disconnected,
-      hasHostProfile: true,
-      hasLiveFleetMachines: false
-    )
-    XCTAssertEqual(reconnectingNotice?.action, .retry)
-  }
-
-  func testHubAccountNoticeSuppressesConnectingCardWhenProjectsAreVisible() {
-    let inputs = HubAccountStatusInputs(
-      governedByAccount: true,
-      listPhase: .ready,
-      listHasSavedCopy: true,
-      focusedState: .connecting,
-      focusedDisconnectedByUser: false,
-      focusedMachineName: "Mac Studio",
-      focusedLastSeen: nil,
-      focusedIsCloud: false,
-      anyFleetMachineLive: false,
-      anyFleetMachineConnecting: true,
-      hasPairedComputer: true,
-      accountHasComputers: true,
-      hasCards: true,
-      canAddProject: true
-    )
-    XCTAssertNil(hubAccountNotice(inputs))
-    var failed = inputs
-    failed.focusedState = .error
-    failed.anyFleetMachineConnecting = false
-    if case .noComputerOnline(let machineName, _, let didFail, _, _) = hubAccountNotice(failed) {
-      XCTAssertEqual(machineName, "Mac Studio")
-      XCTAssertTrue(didFail)
-    } else {
-      XCTFail("Expected .noComputerOnline notice only after connection actually fails")
-    }
   }
 }

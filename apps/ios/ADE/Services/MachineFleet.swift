@@ -104,17 +104,75 @@ final class MachineFleet: ObservableObject {
 
   /// Active reconnect window for the current network path.
   var effectiveWorkListReconnectWindow: TimeInterval {
-    syncService?.isCellularOrExpensivePath == true
-      ? Self.cellularWorkListReconnectWindow
-      : Self.workListReconnectWindow
+    syncService?.effectiveWorkListReconnectWindow ?? Self.workListReconnectWindow
   }
 
-  /// Max fleet sockets started simultaneously on cellular/expensive links so
-  /// foreground resume does not unleash 7 parallel TLS+Relay handshakes
-  /// competing with the focused machine over weak 5G/LTE.
+  /// Max fleet sockets dialing concurrently on cellular/expensive links so
+  /// foreground resume and backoff retries do not unleash parallel TLS+Relay
+  /// handshakes competing with the focused machine over weak 5G/LTE.
   private static let maxConcurrentCellularDials = 2
-  private static let cellularDialStaggerNanoseconds: UInt64 = 450_000_000
-  private var staggeredDialTask: Task<Void, Never>?
+  private var activeCellularDialTokens: Set<UUID> = []
+  private var cellularDialWaiters: [(token: UUID, continuation: CheckedContinuation<Void, Never>)] = []
+
+  /// Acquires one of the `maxConcurrentCellularDials` slots on cellular/expensive
+  /// paths so initial connects and backoff retries share the same cap.
+  /// Returns a unique token when a slot was acquired and must be released.
+  func acquireCellularDialSlot(for machineKey: String) async -> UUID? {
+    guard !Task.isCancelled,
+          syncService?.isCellularOrExpensivePath == true,
+          machineKey != requestedKey
+    else { return nil }
+    let token = UUID()
+    if activeCellularDialTokens.count < Self.maxConcurrentCellularDials {
+      activeCellularDialTokens.insert(token)
+      return token
+    }
+    await withTaskCancellationHandler {
+      await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        cellularDialWaiters.append((token, continuation))
+      }
+    } onCancel: {
+      Task { @MainActor [weak self] in
+        self?.cancelCellularDialWaiter(token: token)
+      }
+    }
+    if Task.isCancelled {
+      if activeCellularDialTokens.contains(token) {
+        releaseCellularDialSlot(token)
+      }
+      return nil
+    }
+    return activeCellularDialTokens.contains(token) ? token : nil
+  }
+
+  func releaseCellularDialSlot(_ token: UUID) {
+    guard activeCellularDialTokens.remove(token) != nil else { return }
+    drainNextCellularDialWaiter()
+  }
+
+  private func cancelCellularDialWaiter(token: UUID) {
+    guard let index = cellularDialWaiters.firstIndex(where: { $0.token == token }) else { return }
+    let waiter = cellularDialWaiters.remove(at: index)
+    waiter.continuation.resume()
+  }
+
+  private func drainNextCellularDialWaiter() {
+    while activeCellularDialTokens.count < Self.maxConcurrentCellularDials,
+          !cellularDialWaiters.isEmpty {
+      let waiter = cellularDialWaiters.removeFirst()
+      activeCellularDialTokens.insert(waiter.token)
+      waiter.continuation.resume()
+    }
+  }
+
+  private func resetCellularDialSlots() {
+    activeCellularDialTokens.removeAll()
+    let waiters = cellularDialWaiters
+    cellularDialWaiters.removeAll()
+    for waiter in waiters {
+      waiter.continuation.resume()
+    }
+  }
 
   /// The machines whose work the project's lists show: live ones, ones inside
   /// the reconnect window, and ADE Cloud computers the user did not disconnect.
@@ -255,7 +313,10 @@ final class MachineFleet: ObservableObject {
     AccountProjectStore.shared.objectWillChange
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
-        MainActor.assumeIsolated { self?.scheduleProjectMachinesUpdate() }
+        MainActor.assumeIsolated {
+          self?.scheduleProjectMachinesUpdate()
+          self?.syncFleetRosterFocusScope()
+        }
       }
       .store(in: &projectCancellables)
     // A copy's computer maps to a paired machine, and comes online, through
@@ -263,7 +324,10 @@ final class MachineFleet: ObservableObject {
     AccountService.shared.$machines
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in
-        MainActor.assumeIsolated { self?.scheduleProjectMachinesUpdate() }
+        MainActor.assumeIsolated {
+          self?.scheduleProjectMachinesUpdate()
+          self?.syncFleetRosterFocusScope()
+        }
       }
       .store(in: &projectCancellables)
   }
@@ -397,8 +461,7 @@ final class MachineFleet: ObservableObject {
       }
       presenceRefreshTask?.cancel()
       presenceRefreshTask = nil
-      staggeredDialTask?.cancel()
-      staggeredDialTask = nil
+      resetCellularDialSlots()
       publish()
     } else {
       // Back in front: every machine reconnects, and the rows of one that was
@@ -421,6 +484,9 @@ final class MachineFleet: ObservableObject {
   /// The phone's network changed: machines that ran out of retries may be
   /// reachable now.
   func networkChanged() {
+    if syncService?.isCellularOrExpensivePath != true {
+      resetCellularDialSlots()
+    }
     resumeGivenUpConnections()
     reconcile()
   }
@@ -472,8 +538,7 @@ final class MachineFleet: ObservableObject {
     connections.removeAll()
     presenceRefreshTask?.cancel()
     presenceRefreshTask = nil
-    staggeredDialTask?.cancel()
-    staggeredDialTask = nil
+    resetCellularDialSlots()
     presenceWatch = AccountPresenceWatch()
     accountOnlineKeys = []
     accountAwakeKeys = []
@@ -859,9 +924,6 @@ final class MachineFleet: ObservableObject {
     let wanted = wantedKeys
     let liveKeys = Set(order.filter { wanted.contains($0) }.prefix(liveOtherMachineLimit))
     let now = Date()
-    let staggerCellular = syncService.isCellularOrExpensivePath
-    var activeCellularDials = connections.values.filter(\.isActivelyDialing).count
-    var deferredCellularStart = false
     for key in order {
       guard let connection = connections[key] else { continue }
       let wantsLive = appActive && liveKeys.contains(key) && !blocked.contains(key)
@@ -874,35 +936,12 @@ final class MachineFleet: ObservableObject {
             continue
           }
         }
-        if staggerCellular, !connection.isRunning, !connection.isLive, key != requestedKey {
-          if activeCellularDials >= Self.maxConcurrentCellularDials {
-            deferredCellularStart = true
-            continue
-          }
-          activeCellularDials += 1
-        }
         connection.start()
       } else if connection.isRunning || connection.isLive {
         connection.stop(reason: liveKeys.contains(key) ? "Machine focused." : "Over the live machine limit.")
       }
     }
-    if deferredCellularStart {
-      scheduleStaggeredCellularDialWave()
-    } else {
-      staggeredDialTask?.cancel()
-      staggeredDialTask = nil
-    }
     publish(order: order, liveKeys: liveKeys)
-  }
-
-  private func scheduleStaggeredCellularDialWave() {
-    guard staggeredDialTask == nil else { return }
-    staggeredDialTask = Task { @MainActor [weak self] in
-      try? await Task.sleep(nanoseconds: Self.cellularDialStaggerNanoseconds)
-      guard let self, !Task.isCancelled else { return }
-      self.staggeredDialTask = nil
-      self.reconcile()
-    }
   }
 
   /// Pinned machines first (in the user's order), then the rest in the order
@@ -927,11 +966,6 @@ final class MachineFleet: ObservableObject {
     if lastPublishedPhase[connection.machineKey] != connection.phase {
       lastPublishedPhase[connection.machineKey] = connection.phase
       syncService?.fleetConnectionPhaseChanged(machineKey: connection.machineKey)
-      // A cellular dial finished (went live or failed): free its dial slot so
-      // any deferred machine starts without waiting for the next reconcile.
-      if connection.phase == .live || !connection.isRunning {
-        scheduleReconcile()
-      }
     }
     schedulePublish()
   }

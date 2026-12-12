@@ -479,7 +479,7 @@ final class WorkLaneToolsModel: ObservableObject {
         : Self.refreshInterval
       try? await Task.sleep(for: interval)
       guard !Task.isCancelled else { return }
-      guard !paused, syncService.canSendLiveRequests() else { continue }
+      guard !paused else { continue }
       await refresh(laneId: trimmed, syncService: syncService)
     }
   }

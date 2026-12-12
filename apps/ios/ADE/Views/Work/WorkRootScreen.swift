@@ -443,6 +443,7 @@ struct WorkRootListScreen: View, Equatable {
   /// diagnostics) never invalidates the list's rows; only a change to this
   /// set does.
   @State private var mutedSessionIds: Set<String> = PushNotificationService.shared.mutedSessionIdsSnapshot
+  @State private var pagedRemoteSearchRepoKeys: Set<String> = []
   /// Deliberately NOT observed: every value the body draws from arrives in
   /// `inputs`. Imperative code (actions, reloads) reads it directly.
   let syncService: SyncService
@@ -462,11 +463,20 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   private var workRemoteSearchPageTaskKey: String? {
-    workSearchIsActive ? inputs.activeProjectId : nil
+    guard hasActiveFilters, let projectId = inputs.activeProjectId else { return nil }
+    let reposKey = inputs.remoteMachineRepos
+      .map { "\($0.machineKey)/\($0.projectId)" }
+      .sorted()
+      .joined(separator: ",")
+    return "\(projectId):\(reposKey)"
   }
 
   private func refreshWorkIntegrations() async {
-    guard inputs.isAttached else { return }
+    guard inputs.isAttached else {
+      // Preserve detached Cursor-status reset (local state only, zero network).
+      await syncService.refreshCursorCloudConnection()
+      return
+    }
     async let linear: Void = syncService.refreshLinearConnection()
     async let cursor: Void = syncService.refreshCursorCloudConnection()
     async let cloud: Void = syncService.refreshCloudAvailability()
@@ -475,15 +485,22 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   private func loadOlderRemoteChatsForSearch() async {
-    guard workSearchIsActive,
+    guard hasActiveFilters,
           !inputs.remoteMachineRepos.isEmpty,
           let fleet = syncService.machineFleet
     else { return }
     for repo in inputs.remoteMachineRepos {
-      guard let connection = fleet.connection(for: repo.machineKey),
+      guard !Task.isCancelled else { return }
+      let repoKey = "\(inputs.activeProjectId ?? ""):\(repo.machineKey)/\(repo.projectId)"
+      guard !pagedRemoteSearchRepoKeys.contains(repoKey),
+            let connection = fleet.connection(for: repo.machineKey),
             connection.rosterProjects.first(where: { $0.projectId == repo.projectId })?.unloadedChatCount ?? 0 > 0
       else { continue }
-      await connection.loadOlderRosterChats(projectId: repo.projectId, all: false)
+      await connection.loadOlderRosterChats(projectId: repo.projectId, all: true)
+      if !Task.isCancelled,
+         (connection.rosterProjects.first(where: { $0.projectId == repo.projectId })?.unloadedChatCount ?? 0) == 0 {
+        pagedRemoteSearchRepoKeys.insert(repoKey)
+      }
     }
   }
 

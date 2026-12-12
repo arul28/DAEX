@@ -10826,10 +10826,12 @@ describe("chatLogV2 durable chat log", () => {
 });
 
 describe("syncRosterFanout focusProjectId scoping", () => {
-  it("suppresses non-focused project deltas and catches them up in one delta on Hub return", async () => {
+  it("suppresses non-focused preview churn, still pushes turn-state/attention changes, and catches up in one delta on Hub return", async () => {
     vi.useFakeTimers();
     try {
       let tick = 0;
+      let bgStatus: "running" | "idle" = "running";
+      let bgAwaitingInput = false;
       const makeSnapshot = () => [
         {
           projectId: "proj-open",
@@ -10850,10 +10852,10 @@ describe("syncRosterFanout focusProjectId scoping", () => {
           repoOriginUrl: null,
           lastOpenedAt: "2026-12-12T10:00:00.000Z",
           booted: true,
-          runningCount: tick > 0 ? 1 : 0,
-          attentionCount: 0,
+          runningCount: bgStatus === "running" ? 1 : 0,
+          attentionCount: bgAwaitingInput ? 1 : 0,
           lanes: [],
-          chats: [{ id: "c-bg", laneId: "l2", title: "BG", toolType: "agent_chat" as const, status: tick > 0 ? ("running" as const) : ("idle" as const), lastActivityAt: `2026-12-12T10:00:0${tick}.000Z`, preview: `step-${tick}` }],
+          chats: [{ id: "c-bg", laneId: "l2", title: "BG", toolType: "agent_chat" as const, status: bgStatus, awaitingInput: bgAwaitingInput, lastActivityAt: `2026-12-12T10:00:0${tick}.000Z`, preview: `step-${tick}` }],
         },
       ];
       type Peer = SyncRosterPeerState & { id: string };
@@ -10878,7 +10880,7 @@ describe("syncRosterFanout focusProjectId scoping", () => {
       expect(sent.map((m) => m.type)).toEqual(["roster_snapshot"]);
       sent.length = 0;
 
-      // Background project churns while phone is inside proj-open: zero deltas pushed.
+      // Preview & lastActivityAt churn on proj-bg while focused on proj-open: 0 deltas pushed.
       tick = 1;
       fanout.markDirty();
       await vi.advanceTimersByTimeAsync(300);
@@ -10887,8 +10889,25 @@ describe("syncRosterFanout focusProjectId scoping", () => {
       await vi.advanceTimersByTimeAsync(300);
       expect(sent).toHaveLength(0);
 
-      // Phone returns to Hub (sinceSeq + focusProjectId: null): catches up proj-bg in one delta, no full snapshot.
-      await fanout.subscribe(peer, null, peer.rosterSeq, null);
+      // Turn-state / awaitingInput transition on proj-bg: DOES push immediately for Activity/widgets.
+      const seqBeforeAttention = peer.rosterSeq;
+      bgAwaitingInput = true;
+      bgStatus = "idle";
+      tick = 3;
+      fanout.markDirty();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.type).toBe("roster_delta");
+      sent.length = 0;
+
+      // Further preview churn after attention stays suppressed.
+      tick = 4;
+      fanout.markDirty();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(sent).toHaveLength(0);
+
+      // Phone returns to Hub (even with an in-flight sinceSeq 1 behind peer.rosterSeq): catches up in one delta, no snapshot.
+      await fanout.subscribe(peer, null, seqBeforeAttention, null);
       expect(sent).toHaveLength(1);
       expect(sent[0]!.type).toBe("roster_delta");
       const patched = (sent[0]!.payload.patched as Array<{ projectId: string }>) ?? [];

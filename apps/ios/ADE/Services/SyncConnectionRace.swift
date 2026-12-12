@@ -34,7 +34,7 @@ enum SyncConnectionRaceTiming {
   /// candidate is recorded as a failed endpoint and its concurrency slot and
   /// dial key are freed. If the race budget expired first, that endpoint would
   /// never accumulate a failure streak and would keep leading the plan.
-  static let relayReadyAfterAcceptedNanoseconds: UInt64 = 11_000_000_000
+  static let relayReadyAfterAcceptedNanoseconds: UInt64 = 10_000_000_000
   /// The same window while a machine is waking. Held under
   /// `wakeOverallBudgetNanoseconds` for exactly the reason above: the candidate
   /// must fail inside the race so its endpoint records the failure.

@@ -2049,6 +2049,7 @@ export function buildSyncHostHelloOkPayload(args: {
         : {}),
       openCodeInboxSteer: true as const,
       prsStackLayeredBypass: true as const,
+      rosterFocusV1: true as const,
       ...(args.macDesktopStreamEnabled
         ? {
             macDesktopStream: true as const,
