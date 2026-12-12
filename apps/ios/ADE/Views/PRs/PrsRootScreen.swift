@@ -4,6 +4,7 @@ import UIKit
 struct PRsTabView: View, Equatable {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.duoLayout) private var duoLayout
+  @Environment(\.scenePhase) private var scenePhase
   /// Deliberately not observed: what the body draws arrives in `inputs`.
   let syncService: SyncService
   let machineFleet: MachineFleet
@@ -247,7 +248,9 @@ struct PRsTabView: View, Equatable {
   }
 
   private var remotePrsPollKey: String? {
-    guard isActive, let projectId = inputs.activeProjectId else { return nil }
+    guard isActive,
+          scenePhase == .active,
+          let projectId = inputs.activeProjectId ?? syncService.activeAccountProjectId else { return nil }
     return "\(projectId)|\(inputs.liveMachineKeys.joined(separator: ","))"
   }
 

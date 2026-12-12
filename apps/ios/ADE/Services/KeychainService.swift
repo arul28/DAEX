@@ -92,13 +92,15 @@ final class KeychainService {
     return "\(tokenAccount).\(trimmed)"
   }
 
-  /// Returns whether the Keychain stored the value. `accessible` applies when
-  /// the item is new.
+  /// Returns whether the Keychain stored the value. `accessible` defaults to
+  /// `AfterFirstUnlockThisDeviceOnly` (matching `DpopKeyService`) so paired
+  /// secrets and device identity never migrate across hardware via backups, and
+  /// updates existing items in place when tightening accessibility.
   @discardableResult
   private func saveString(
     _ value: String,
     account: String,
-    accessible: CFString = kSecAttrAccessibleAfterFirstUnlock
+    accessible: CFString = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
   ) -> Bool {
     let cacheKey = self.cacheKey(account)
     // After the write, so a read racing it cannot cache the old value.
@@ -109,13 +111,27 @@ final class KeychainService {
       kSecAttrService as String: service,
       kSecAttrAccount as String: account,
     ]
-    let updateFields: [String: Any] = [kSecValueData as String: data]
+    let updateFields: [String: Any] = [
+      kSecValueData as String: data,
+      kSecAttrAccessible as String: accessible,
+    ]
     let updateStatus = backend.update(query, fields: updateFields)
     if updateStatus == errSecItemNotFound {
       var addQuery = query
       addQuery[kSecAttrAccessible as String] = accessible
       addQuery[kSecValueData as String] = data
       return backend.add(addQuery) == errSecSuccess
+    }
+    if updateStatus == errSecParam || updateStatus == errSecDuplicateItem {
+      // If securityd refuses an in-place accessibility class change, replace
+      // the item cleanly without losing the secret.
+      let deleteStatus = backend.delete(query)
+      if deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound {
+        var addQuery = query
+        addQuery[kSecAttrAccessible as String] = accessible
+        addQuery[kSecValueData as String] = data
+        return backend.add(addQuery) == errSecSuccess
+      }
     }
     return updateStatus == errSecSuccess
   }

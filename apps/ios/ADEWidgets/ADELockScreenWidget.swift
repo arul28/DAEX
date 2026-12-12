@@ -91,6 +91,7 @@ struct ADEStatusTimelineProvider: TimelineProvider {
         let now = Date()
         let first = Self.entry(at: now)
         var entries = [first]
+        var nextReload = now.addingTimeInterval(15 * 60)
         if let attention = first.attentionSnapshot {
             let anchor = max(
                 attention.generatedAt,
@@ -99,9 +100,14 @@ struct ADEStatusTimelineProvider: TimelineProvider {
             let agesAt = anchor.addingTimeInterval(ActivityWidgetPresentation.agingThreshold)
             if agesAt > now.addingTimeInterval(60) {
                 entries.append(Self.entry(at: agesAt, reusing: first))
+                nextReload = max(nextReload, agesAt)
             }
         }
-        completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(60))))
+        // Avoid burning WidgetKit's daily refresh budget (~40-70 reloads/day)
+        // with a 60s reload cadence; live updates arrive via push/foreground
+        // `reloadAllTimelines()`, and the pre-dated `agesAt` entry flips stale
+        // copy locally without consuming a reload.
+        completion(Timeline(entries: entries, policy: .after(nextReload)))
     }
 
     private static func entry(at date: Date) -> ADEStatusEntry {

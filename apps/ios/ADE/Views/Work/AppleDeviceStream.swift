@@ -698,9 +698,13 @@ func appleStreamSocketURL(
     items.append(URLQueryItem(name: "kind", value: appleStreamPipeKind))
     // The token rides inside the forwarded path, because the relay's own query
     // belongs to the pipe and is not passed through to the brain's socket.
-    let forwarded = (token?.isEmpty == false) && !localPath.contains("token=")
-      ? "\(localPath)?token=\(token!)"
-      : localPath
+    let forwarded: String
+    if let token, !token.isEmpty, !localPath.contains("token=") {
+      let separator = localPath.contains("?") ? "&" : "?"
+      forwarded = "\(localPath)\(separator)token=\(token)"
+    } else {
+      forwarded = localPath
+    }
     items.append(URLQueryItem(name: "path", value: forwarded))
     base.queryItems = items
     return base.url

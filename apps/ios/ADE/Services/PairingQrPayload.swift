@@ -59,7 +59,9 @@ struct PairingQrPayload: Equatable {
 
     var encoded = trimmed
     if trimmed.range(of: "^https?://", options: [.regularExpression, .caseInsensitive]) != nil {
-      guard let components = URLComponents(string: trimmed) else { return nil }
+      guard let components = URLComponents(string: trimmed),
+            components.scheme?.lowercased() == "https",
+            Self.isTrustedPairingWebHost(components.host) else { return nil }
       let path = components.path
       guard path == "/pair" || path.hasSuffix("/pair") else { return nil }
       // The payload rides the URL fragment so it never reaches a web server.
@@ -106,6 +108,23 @@ struct PairingQrPayload: Equatable {
 
   private static let addressCandidateKinds: Set<String> = ["lan", "saved", "tailscale", "loopback", "relay"]
 
+  /// Official DAEX web hosts allowed to wrap a pairing fragment URL. Mirrors
+  /// `ADEDeepLinkURLParsing` while staying self-contained for the App Clip target.
+  private static let trustedPairingWebHosts: Set<String> = [
+    "ade-app.dev",
+    "app.ade-app.dev",
+    "ade.app",
+    "daex.dev",
+    "app.daex.dev",
+  ]
+
+  static func isTrustedPairingWebHost(_ rawHost: String?) -> Bool {
+    guard let host = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+          !host.isEmpty else { return false }
+    let normalized = host.hasSuffix(".") ? String(host.dropLast()) : host
+    return trustedPairingWebHosts.contains(normalized)
+  }
+
   private static func parseHostIdentity(_ value: Any?) -> PairingQrHostIdentity? {
     guard let object = value as? [String: Any] else { return nil }
     let deviceId = readString(object, "deviceId")
@@ -134,6 +153,10 @@ struct PairingQrPayload: Equatable {
       guard !host.isEmpty, !seen.contains(host) else { continue }
       let kindRaw = readString(object, "kind")
       let kind = addressCandidateKinds.contains(kindRaw) ? kindRaw : "lan"
+      if kind == "relay",
+         host.range(of: "^wss://", options: [.regularExpression, .caseInsensitive]) == nil {
+        continue
+      }
       seen.insert(host)
       candidates.append(PairingQrAddressCandidate(host: host, kind: kind))
     }

@@ -850,6 +850,7 @@ final class CloudPaneStore: ObservableObject {
       guard let current = moves[moveId], !current.isFinished else { return }
       try? await Task.sleep(for: .seconds(5))
       if Task.isCancelled { return }
+      guard UIApplication.shared.applicationState == .active else { continue }
       if let last = moveReadAt[moveId], Date().timeIntervalSince(last) < 4 { continue }
       moveReadAt[moveId] = Date()
       guard let client = await syncService.cloudServerClient() else { continue }

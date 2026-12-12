@@ -35,6 +35,7 @@ struct ConnectionSettingsView: View {
   @State private var presentedSheet: SettingsPairSheetRoute?
   @State private var pinPreset: PinPreset?
   @State private var pinSetupRoute: PinSetupRoute?
+  @State private var pendingPairingConfirmation: PendingPairingQrConfirmation?
 
   init(syncService: SyncService, pairingOnly: Bool = false, openPage: Binding<String?>? = nil) {
     self.syncService = syncService
@@ -174,19 +175,38 @@ struct ConnectionSettingsView: View {
       guard syncService.connectionState == .connected else { return }
       await syncService.refreshCloudAvailability()
     }
+    .confirmationDialog(
+      pendingPairingConfirmation?.title ?? "",
+      isPresented: Binding(
+        get: { pendingPairingConfirmation != nil },
+        set: { if !$0 { pendingPairingConfirmation = nil } }
+      ),
+      titleVisibility: .visible,
+      presenting: pendingPairingConfirmation
+    ) { pending in
+      Button(pending.confirmLabel) {
+        pendingPairingConfirmation = nil
+        routePairingQr(pending.payload, isFromDeepLink: pending.isFromDeepLink, userConfirmed: true)
+      }
+      Button("Cancel", role: .cancel) {
+        pendingPairingConfirmation = nil
+      }
+    } message: { pending in
+      Text(pending.message)
+    }
     .onAppear {
       machineController.bind(syncService: syncService, fleet: machineFleet)
       MachineUpdateStore.shared.bind(syncService: syncService, fleet: machineFleet)
       presentationModel.bind(to: syncService)
       if let request = syncService.requestedPairingQrNavigation {
         syncService.requestedPairingQrNavigation = nil
-        handleScannedPairingCode(request.raw)
+        handleScannedPairingCode(request.raw, isFromDeepLink: request.isFromDeepLink)
       }
     }
     .onChange(of: syncService.requestedPairingQrNavigation?.id) { _, _ in
       guard let request = syncService.requestedPairingQrNavigation else { return }
       syncService.requestedPairingQrNavigation = nil
-      handleScannedPairingCode(request.raw)
+      handleScannedPairingCode(request.raw, isFromDeepLink: request.isFromDeepLink)
     }
   }
 
@@ -569,7 +589,7 @@ struct ConnectionSettingsView: View {
     case .scan:
       SettingsPairingScannerSheet { payload in
         presentedSheet = nil
-        routePairingQr(payload)
+        routePairingQr(payload, isFromDeepLink: false)
       }
 
     case .ssh:
@@ -613,22 +633,40 @@ struct ConnectionSettingsView: View {
 
   /// Parses a scanned/deep-linked pairing code and dispatches it. Unparseable
   /// strings (e.g. an unrelated deep link) are ignored.
-  private func handleScannedPairingCode(_ raw: String) {
+  private func handleScannedPairingCode(_ raw: String, isFromDeepLink: Bool) {
     guard let payload = PairingQrPayload.parse(raw) else { return }
-    routePairingQr(payload)
+    routePairingQr(payload, isFromDeepLink: isFromDeepLink)
   }
 
-  /// Already paired → refresh routes and reconnect silently. New machine → open
-  /// PIN entry pre-filled from the payload (the user only types the PIN).
-  private func routePairingQr(_ payload: PairingQrPayload) {
+  /// Already paired → refresh routes and reconnect (with explicit confirmation
+  /// when arriving from an external link or carrying a non-DAEX relay URL).
+  /// New machine → open PIN entry pre-filled from the payload.
+  private func routePairingQr(
+    _ payload: PairingQrPayload,
+    isFromDeepLink: Bool,
+    userConfirmed: Bool = false
+  ) {
+    let trustedRelayCandidates = payload.relayCandidateHosts.filter(syncIsTrustedRelayRoute)
+    let untrustedRelayHosts: [String] = payload.relayCandidateHosts
+      .filter { !syncIsTrustedRelayRoute($0) }
+      .compactMap { URLComponents(string: $0)?.host ?? $0 }
+    let isKnownMachine = syncService.hasSavedProfileForPairingQr(hostIdentity: payload.hostIdentity.deviceId)
+    if !userConfirmed && (!untrustedRelayHosts.isEmpty || (isFromDeepLink && isKnownMachine)) {
+      pendingPairingConfirmation = PendingPairingQrConfirmation(
+        payload: payload,
+        isFromDeepLink: isFromDeepLink,
+        isKnownMachine: isKnownMachine,
+        untrustedRelayHosts: Array(Set(untrustedRelayHosts)).sorted()
+      )
+      return
+    }
     let directCandidates = payload.directCandidateHosts
-    let relayCandidates = payload.relayCandidateHosts
     Task { @MainActor in
       let reconnected = await syncService.reconnectUsingPairingQr(
         hostIdentity: payload.hostIdentity.deviceId,
         port: payload.port,
         directCandidates: directCandidates,
-        relayCandidates: relayCandidates
+        relayCandidates: trustedRelayCandidates
       )
       if reconnected {
         ADEHaptics.medium()
@@ -636,6 +674,33 @@ struct ConnectionSettingsView: View {
         pinPreset = .qr(payload)
       }
     }
+  }
+}
+
+private struct PendingPairingQrConfirmation {
+  let payload: PairingQrPayload
+  let isFromDeepLink: Bool
+  let isKnownMachine: Bool
+  let untrustedRelayHosts: [String]
+
+  var title: String {
+    if !untrustedRelayHosts.isEmpty {
+      return "Unverified relay in pairing code"
+    }
+    return "Reconnect to \(payload.hostIdentity.name)?"
+  }
+
+  var confirmLabel: String {
+    if isKnownMachine { return "Update routes & reconnect" }
+    return "Continue to PIN entry"
+  }
+
+  var message: String {
+    if !untrustedRelayHosts.isEmpty {
+      let hosts = untrustedRelayHosts.joined(separator: ", ")
+      return "This pairing code for \(payload.hostIdentity.name) includes a custom relay (\(hosts)) that is not an official \(Brand.name) relay. \(Brand.name) will not send your account token to it."
+    }
+    return "An external link asked to update connection addresses for your paired computer \(payload.hostIdentity.name)."
   }
 }
 

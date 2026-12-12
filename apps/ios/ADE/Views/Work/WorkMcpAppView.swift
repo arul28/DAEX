@@ -102,7 +102,7 @@ struct WorkMcpAppRefusal: Error {
 /// Apps this phone already has, by chat and tool call: a row comes back every
 /// time it scrolls on screen, and a page is up to a megabyte. In memory only.
 @MainActor
-private enum WorkMcpAppCache {
+enum WorkMcpAppCache {
   private final class Box { let app: WorkMcpApp; init(_ app: WorkMcpApp) { self.app = app } }
   private static let apps: NSCache<NSString, Box> = {
     let cache = NSCache<NSString, Box>()
@@ -118,6 +118,10 @@ private enum WorkMcpAppCache {
   static func remember(height: CGFloat, for key: String) {
     if heights.count > 256 { heights.removeAll(keepingCapacity: true) }
     heights[key] = height
+  }
+  static func reset() {
+    apps.removeAllObjects()
+    heights.removeAll()
   }
 }
 
@@ -527,6 +531,8 @@ final class WorkMcpAppController: NSObject, ObservableObject {
       return
     }
     lastMessageAt = now
+    // One draft for one tap.
+    lastTapAt = 0
     bridge.reply(text)
     post(["id": id, "result": [String: Any]()])
   }
@@ -537,8 +543,12 @@ final class WorkMcpAppController: NSObject, ObservableObject {
       return
     }
     // Read NOW, as the request arrives: the Mac runs a tool that may change
-    // data only when this is true. Only a tool call can use it.
+    // data only when this is true. Only a tool call can use it, and each real
+    // tap grants at most one user-activated tool call.
     let userActivated = method == "tools/call" && tappedJustNow
+    if userActivated {
+      lastTapAt = 0
+    }
     let sentGeneration = generation
     forwarded += 1
     Task { [weak self] in

@@ -1298,6 +1298,48 @@ final class PairingAndDpopTests: XCTestCase {
     XCTAssertNil(payload.relayUrl)
   }
 
+  func testRejectsUntrustedPairingWebUrlHostAndHttpScheme() throws {
+    let fragment = try XCTUnwrap(canonicalPairingUrl.split(separator: "#").last).description
+    XCTAssertNil(PairingQrPayload.parse("http://ade-app.dev/pair#\(fragment)"))
+    XCTAssertNil(PairingQrPayload.parse("https://attacker.example/pair#\(fragment)"))
+    XCTAssertNotNil(PairingQrPayload.parse("https://daex.dev/pair#\(fragment)"))
+  }
+
+  func testDropsNonWssRelayAddressCandidate() throws {
+    let json = #"{"version":3,"hostIdentity":{"deviceId":"d1","name":"Box"},"port":8787,"addressCandidates":[{"host":"ws://relay.ade-app.dev/connect/m1","kind":"relay"},{"host":"wss://relay.ade-app.dev/connect/m1","kind":"relay"}]}"#
+    let payload = try XCTUnwrap(PairingQrPayload.parse(json))
+    XCTAssertEqual(payload.relayCandidateHosts, ["wss://relay.ade-app.dev/connect/m1"])
+  }
+
+  func testTrustedRelayRouteAllowlistAndTokenGate() {
+    XCTAssertTrue(syncIsTrustedRelayRoute("wss://relay.ade-app.dev/connect/m1"))
+    XCTAssertTrue(syncIsTrustedRelayRoute("wss://relay.daex.dev/connect/m1"))
+    XCTAssertTrue(syncIsTrustedRelayRoute("wss://ade-tunnel-relay.arulsharma1028.workers.dev/connect/m1"))
+    XCTAssertFalse(syncIsTrustedRelayRoute("ws://relay.ade-app.dev/connect/m1"))
+    XCTAssertFalse(syncIsTrustedRelayRoute("wss://attacker.example/connect/m1"))
+    XCTAssertFalse(syncIsTrustedRelayRoute("wss://user@relay.ade-app.dev/connect/m1"))
+
+    XCTAssertEqual(
+      syncRelayAccountTokenForPairedHello(
+        host: "wss://relay.ade-app.dev/connect/m1",
+        accountToken: "jwt-token"
+      ),
+      "jwt-token"
+    )
+    XCTAssertNil(
+      syncRelayAccountTokenForPairedHello(
+        host: "wss://attacker.example/connect/m1",
+        accountToken: "jwt-token"
+      )
+    )
+    XCTAssertNil(
+      syncRelayAccountTokenForPairedHello(
+        host: "ws://relay.ade-app.dev/connect/m1",
+        accountToken: "jwt-token"
+      )
+    )
+  }
+
   func testParsesOptionalLiteralPinConfiguredHint() throws {
     let configured = #"{"version":3,"hostIdentity":{"deviceId":"d1","name":"Box"},"port":8787,"addressCandidates":[],"pinConfigured":true}"#
     let notConfigured = #"{"version":3,"hostIdentity":{"deviceId":"d1","name":"Box"},"port":8787,"addressCandidates":[],"pinConfigured":false}"#

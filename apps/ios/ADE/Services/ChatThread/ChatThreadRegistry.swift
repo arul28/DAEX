@@ -217,18 +217,33 @@ final class ChatThreadRegistry {
 
   /// Forget/unpair: drop every warm chat of that machine and its disk cache.
   func purgeMachine(_ machineKey: String) {
-    for key in Array(models.keys) where key.machineKey == machineKey {
+    let matchingKeys = Array(models.keys.filter { $0.machineKey == machineKey })
+    let engines = matchingKeys.compactMap { models[$0]?.engine }
+    for key in matchingKeys {
       evict(key)
     }
     guard let store else { return }
-    Task { await store.purgeMachine(machineKey) }
+    Task {
+      for engine in engines {
+        engine.persistContinuation.finish()
+        await engine.persistTask.value
+      }
+      await store.purgeMachine(machineKey)
+    }
   }
 
   /// Sign-out / account switch.
   func purgeAll() {
+    let engines = models.values.map(\.engine)
     for key in Array(models.keys) { evict(key) }
     guard let store else { return }
-    Task { await store.purgeAll() }
+    Task {
+      for engine in engines {
+        engine.persistContinuation.finish()
+        await engine.persistTask.value
+      }
+      await store.purgeAll()
+    }
   }
 
   /// `purgeAll()` that returns once the store has closed and deleted its
@@ -463,7 +478,9 @@ final class ChatThreadRegistry {
   private func evict(_ key: ChatThreadKey) {
     endCatchUp(key)
     ingestQueues.removeValue(forKey: key)?.finish()
-    models.removeValue(forKey: key)
+    if let entry = models.removeValue(forKey: key) {
+      entry.engine.persistContinuation.finish()
+    }
     touchedAt.removeValue(forKey: key)
     resumePoints.removeValue(forKey: key)
     liveBatches.removeValue(forKey: key)

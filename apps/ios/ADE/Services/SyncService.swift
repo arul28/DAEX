@@ -1646,7 +1646,7 @@ func syncEligibleRelayCandidates(
 ) -> [String] {
   var seen = Set<String>()
   let candidates = (profile.savedRelayCandidates ?? []).filter { route in
-    syncIsFullWebSocketRoute(route) && seen.insert(route).inserted
+    syncIsTrustedRelayRoute(route) && seen.insert(route).inserted
   }
   guard syncRelayAuthorizationState(
     hasRelayCandidates: !candidates.isEmpty,
@@ -1664,7 +1664,7 @@ func syncAddressesAllowedByRelayPolicy(
   currentAccountOwnerId: String?
 ) -> [String] {
   let state = syncRelayAuthorizationState(
-    hasRelayCandidates: !(profile.savedRelayCandidates ?? []).filter(syncIsFullWebSocketRoute).isEmpty,
+    hasRelayCandidates: !(profile.savedRelayCandidates ?? []).filter(syncIsTrustedRelayRoute).isEmpty,
     relayAccountOwnerId: profile.relayAccountOwnerId,
     currentAccountOwnerId: currentAccountOwnerId
   )
@@ -1684,7 +1684,7 @@ func syncRelayAccountTokenForPairedHello(
   host: String,
   accountToken: String?
 ) -> String? {
-  guard syncIsFullWebSocketRoute(host),
+  guard syncIsTrustedRelayRoute(host),
         let token = accountToken?.trimmingCharacters(in: .whitespacesAndNewlines),
         !token.isEmpty else { return nil }
   return token
@@ -2072,6 +2072,48 @@ func syncIsFullWebSocketRoute(_ address: String) -> Bool {
   address
     .trimmingCharacters(in: .whitespacesAndNewlines)
     .range(of: "^wss?://", options: [.regularExpression, .caseInsensitive]) != nil
+}
+
+/// Official DAEX relay hosts eligible to receive `relayAccountToken` (live
+/// Clerk account JWT) and to be persisted automatically from QR/host messages.
+private let syncTrustedRelayHosts: Set<String> = [
+  "ade-tunnel-relay.arulsharma1028.workers.dev",
+  "relay.ade-app.dev",
+  "relay.daex.dev",
+  "relay.ade.app",
+  "relay.ade.dev",
+]
+
+/// True only for encrypted `wss://` relay routes on an official DAEX relay host
+/// (or build-configured account/relay host). Plaintext `ws://`, URLs carrying
+/// userinfo, and third-party hosts return false so account tokens never leak.
+func syncIsTrustedRelayRoute(_ address: String) -> Bool {
+  let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard let components = URLComponents(string: trimmed),
+        components.scheme?.lowercased() == "wss",
+        components.user == nil,
+        components.password == nil,
+        let rawHost = components.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        !rawHost.isEmpty else {
+    return false
+  }
+  let host = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
+  if syncTrustedRelayHosts.contains(host)
+    || host.hasSuffix(".relay.ade-app.dev")
+    || host.hasSuffix(".relay.daex.dev") {
+    return true
+  }
+  if let configuredRelayHost = AccountConfig.attentionRelayBaseURL?.host?.lowercased(),
+     !configuredRelayHost.isEmpty,
+     host == configuredRelayHost {
+    return true
+  }
+  if let configuredDirectoryHost = AccountConfig.directoryBaseURL?.host?.lowercased(),
+     !configuredDirectoryHost.isEmpty,
+     host == configuredDirectoryHost {
+    return true
+  }
+  return false
 }
 
 func syncWebSocketURLString(host rawHost: String, port defaultPort: Int) -> String? {
@@ -3913,10 +3955,12 @@ struct LinearIssueNavigationRequest: Equatable, Identifiable {
 struct PairingQrNavigationRequest: Equatable, Identifiable {
   let id: String
   let raw: String
+  let isFromDeepLink: Bool
 
-  init(raw: String) {
+  init(raw: String, isFromDeepLink: Bool = true) {
     self.id = UUID().uuidString
     self.raw = raw
+    self.isFromDeepLink = isFromDeepLink
   }
 }
 
@@ -9189,6 +9233,10 @@ final class SyncService: ObservableObject {
     }
   }
 
+  func hasSavedProfileForPairingQr(hostIdentity: String) -> Bool {
+    savedProfileForPairingQr(hostIdentity: hostIdentity) != nil
+  }
+
   /// Refreshes a known machine's saved routes from a scanned QR (direct hosts,
   /// relay URLs, port) and reconnects without a PIN. Returns false when no
   /// matching credentialed profile exists — the caller presents PIN entry.
@@ -9206,7 +9254,11 @@ final class SyncService: ObservableObject {
       machineIdentity: profile.hostIdentity ?? profile.lastHostDeviceId
     )
     let directHosts = directCandidates.compactMap { syncEndpointHost($0) }
-    let relayHosts = deduplicatedAddresses(relayCandidates.filter(syncIsFullWebSocketRoute))
+    // Only trusted official DAEX `wss://` relay routes are merged automatically.
+    // Account-owned machines get relay routes from the authenticated directory.
+    let relayHosts = profile.relayAccountOwnerId == nil
+      ? deduplicatedAddresses(relayCandidates.filter(syncIsTrustedRelayRoute))
+      : []
     profile.savedAddressCandidates = deduplicatedAddresses(profile.savedAddressCandidates + directHosts)
     profile.discoveredLanAddresses = deduplicatedAddresses(
       profile.discoveredLanAddresses
@@ -12352,6 +12404,7 @@ final class SyncService: ObservableObject {
     WorkChatToolHoldsStore.shared.clearAll()
     // The Hub composer's kept destination names them too.
     HubComposerLiveSelection.shared.reset()
+    clearCloudServerCache()
     remoteCursorProfilePersistTask?.cancel()
     remoteCursorProfilePersistTask = nil
     pendingRemoteProfileDbVersion = nil
@@ -16290,15 +16343,18 @@ final class SyncService: ObservableObject {
   /// while a client is looking at this chat; webhooks are not available yet.
   func watchCursorCloudMirror(sessionId: String, watching: Bool) async {
     let action = "ai.watchCursorCloudMirror"
-    guard canInvokeRemoteAction(action) else { return }
     let trimmedSessionId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmedSessionId.isEmpty else { return }
+    guard !trimmedSessionId.isEmpty,
+          canInvokeChatRemoteAction(action, sessionId: trimmedSessionId) else { return }
+    let scope = chatCommandScope(for: trimmedSessionId)
     _ = try? await sendCommand(
       action: action,
       args: [
         "sessionId": trimmedSessionId,
         "watching": watching
-      ]
+      ],
+      targetProjectId: scope.projectId,
+      targetProjectRootPath: scope.rootPath
     )
   }
 
@@ -18315,8 +18371,8 @@ final class SyncService: ObservableObject {
   /// has no such command, and an older machine does not advertise it.
   func supportsMcpApps(sessionId: String) -> Bool {
     !isPersonalChatScope(sessionId: sessionId)
-      && supportsRemoteAction("chat.getMcpApp")
-      && supportsRemoteAction("chat.mcpAppRequest")
+      && supportsChatRemoteAction("chat.getMcpApp", sessionId: sessionId)
+      && supportsChatRemoteAction("chat.mcpAppRequest", sessionId: sessionId)
   }
 
   /// The app a tool call produced: its page, already bounded by the machine,
@@ -19168,7 +19224,7 @@ final class SyncService: ObservableObject {
   ) async throws -> AgentChatCodexGoal? {
     let scope = chatCommandScope(for: sessionId)
     let action = chatActionName(projectAction, sessionId: sessionId)
-    try requireInvokableRemoteAction(action)
+    try requireInvokableRemoteAction(action, targetProjectId: scope.projectId)
     var args = extra
     args["sessionId"] = sessionId
     let raw = try await sendCommand(
@@ -19188,7 +19244,7 @@ final class SyncService: ObservableObject {
   ) async throws -> AgentChatRestoreCancelledQueueResult {
     let scope = chatCommandScope(for: sessionId)
     let action = chatActionName("chat.restoreCancelledQueue", sessionId: sessionId)
-    try requireInvokableRemoteAction(action)
+    try requireInvokableRemoteAction(action, targetProjectId: scope.projectId)
     return try await sendDecodableChatCommand(
       action: action,
       payload: AgentChatRestoreCancelledQueueRequest(
@@ -19224,8 +19280,8 @@ final class SyncService: ObservableObject {
     let neutralActionName = chatActionName("chat.recoverTurn", sessionId: sessionId)
     let legacyActionName = chatActionName("chat.recoverCodexTurn", sessionId: sessionId)
     guard let selectedActionName = syncPreferredRecoveryActionName(
-      supportsProviderNeutral: supportsRemoteAction(neutralActionName),
-      supportsLegacyCodex: supportsRemoteAction(legacyActionName),
+      supportsProviderNeutral: supportsChatRemoteAction("chat.recoverTurn", sessionId: sessionId),
+      supportsLegacyCodex: supportsChatRemoteAction("chat.recoverCodexTurn", sessionId: sessionId),
       providerNeutralActionName: neutralActionName,
       legacyCodexActionName: legacyActionName
     ) else {
@@ -19303,7 +19359,7 @@ final class SyncService: ObservableObject {
       )
     }
     let actionName = chatActionName("chat.resolveUnprocessedMessage", sessionId: sessionId)
-    guard supportsRemoteAction(actionName) else {
+    guard supportsChatRemoteAction("chat.resolveUnprocessedMessage", sessionId: sessionId) else {
       throw NSError(
         domain: "ADE",
         code: 17,
@@ -22335,6 +22391,25 @@ final class SyncService: ObservableObject {
     return canSendLiveRequests() || isRemoteActionQueueable(action)
   }
 
+  /// Machine-aware variant of `canInvokeRemoteAction`: checks the target fleet
+  /// machine when `targetProjectId` or `laneId` names a remote machine, falling
+  /// back to the focused machine for local targets.
+  func canInvokeRemoteAction(
+    _ action: String,
+    targetProjectId: String?,
+    laneId: String? = nil
+  ) -> Bool {
+    if let machineKey = syncFleetTargetMachineKey(
+      targetProjectId: targetProjectId,
+      laneId: laneId,
+      focusedMachineKey: focusedMachineKey
+    ) {
+      guard let connection = machineFleet?.connection(for: machineKey) else { return false }
+      return connection.isLive && connection.commandDescriptor(for: action)?.policy.allowsPhone == true
+    }
+    return canInvokeRemoteAction(action)
+  }
+
   func requireInvokableRemoteAction(
     _ action: String,
     targetProjectId: String? = nil,
@@ -22593,10 +22668,10 @@ final class SyncService: ObservableObject {
   /// deduplicated, freshest first, capped at 3. Nil/invalid `advertised` keeps
   /// the existing list (filtered), so an older host never wipes saved routes.
   func syncMergedRelayCandidates(advertised: String?, existing: [String]?) -> [String] {
-    let validAdvertised = advertised.flatMap { syncIsFullWebSocketRoute($0) ? $0 : nil }
+    let validAdvertised = advertised.flatMap { syncIsTrustedRelayRoute($0) ? $0 : nil }
     return Array(
       deduplicatedAddresses((validAdvertised.map { [$0] } ?? []) + (existing ?? []))
-        .filter(syncIsFullWebSocketRoute)
+        .filter(syncIsTrustedRelayRoute)
         .prefix(3)
     )
   }
@@ -23613,6 +23688,13 @@ final class SyncService: ObservableObject {
           ]
           if let proof { auth["dpop"] = proof }
           if isRelay {
+            guard syncIsTrustedRelayRoute(candidate.endpoint.address) else {
+              throw NSError(
+                domain: "ADE",
+                code: 32,
+                userInfo: [NSLocalizedDescriptionKey: "Refusing to send account credentials to an untrusted relay host."]
+              )
+            }
             guard let relaySession = try await pendingRelaySession else {
               throw SyncRelayAuthorizationRequirement.signInRequired
             }
@@ -23621,7 +23703,8 @@ final class SyncService: ObservableObject {
               || profile.relayAccountOwnerId == relaySession.authorization.ownerId else {
               throw SyncRelayAuthorizationRequirement.sameAccountRequired
             }
-            // The bearer is added only after the pinned device-key proof exists.
+            // The bearer is added only after the pinned device-key proof exists
+            // and the relay host is verified as a trusted DAEX relay.
             auth["relayAccountToken"] = relaySession.token
           }
         } else {
@@ -24828,7 +24911,7 @@ final class SyncService: ObservableObject {
     refreshImmediately: Bool = false
   ) {
     guard let scheduledSocket = socket,
-          syncIsFullWebSocketRoute(currentAddress ?? "") else { return }
+          syncIsTrustedRelayRoute(currentAddress ?? "") else { return }
     let scheduledGeneration = connectionGeneration
     let scheduledSocketIdentifier = ObjectIdentifier(scheduledSocket)
     let taskId = UUID()
@@ -26473,7 +26556,7 @@ final class SyncService: ObservableObject {
         // JSON null when it was turned off. Track both so an already-paired
         // phone gains the relay the moment the host enables it, and drops it
         // the moment it goes away. Key absent = older host → leave as-is.
-        if let url = dict["cloudRelayWssUrl"] as? String, syncIsFullWebSocketRoute(url) {
+        if let url = dict["cloudRelayWssUrl"] as? String, syncIsTrustedRelayRoute(url) {
           updateProfile { profile in
             let merged = syncMergedRelayCandidates(advertised: url, existing: profile.savedRelayCandidates)
             profile.savedRelayCandidates = merged.isEmpty ? nil : merged
@@ -27979,9 +28062,11 @@ final class SyncService: ObservableObject {
   /// its next reset is now another kind. An older host ignores it.
   func consumeUsageResetCredit(
     accountId: String,
-    kind: MobileUsageResetCreditGroup.Kind? = nil
+    kind: MobileUsageResetCreditGroup.Kind? = nil,
+    sessionId: String? = nil
   ) async throws -> UsageConsumeResetCreditResponse {
-    try requireInvokableRemoteAction("usage.consumeResetCredit")
+    let scope = sessionId.map { chatCommandScope(for: $0) }
+    try requireInvokableRemoteAction("usage.consumeResetCredit", targetProjectId: scope?.projectId)
     var args: [String: Any] = ["accountId": accountId]
     if let kind { args["kind"] = kind.rawValue }
     return try await sendDecodableCommand(
@@ -27989,6 +28074,8 @@ final class SyncService: ObservableObject {
       args: args,
       disconnectOnTimeout: false,
       timeoutNanoseconds: 25_000_000_000,
+      targetProjectId: scope?.projectId,
+      targetProjectRootPath: scope?.rootPath,
       as: UsageConsumeResetCreditResponse.self
     )
   }

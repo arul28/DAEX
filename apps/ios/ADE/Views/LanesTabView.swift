@@ -95,6 +95,7 @@ struct LanesTabShell: View {
 struct LanesTabView: View, Equatable {
   @Environment(\.accessibilityReduceMotion) var reduceMotion
   @Environment(\.duoLayout) var duoLayout
+  @Environment(\.scenePhase) private var scenePhase
   /// Deliberately not observed: what the body draws arrives in `inputs`.
   let syncService: SyncService
   let machineFleet: MachineFleet
@@ -199,10 +200,13 @@ struct LanesTabView: View, Equatable {
     return "\(primaryLane?.id ?? "none")-\(canRunLiveActions)"
   }
 
-  /// Re-read the other machines while the tab is visible, for the focused
-  /// project, and again when a machine's live link comes or goes.
+  /// Re-read the other machines while the tab is visible and active in the
+  /// foreground, for the focused or account-scoped project, and again when a
+  /// machine's live link comes or goes.
   var remoteLanesPollKey: String? {
-    guard isActive, let projectId = inputs.activeProjectId else { return nil }
+    guard isActive,
+          scenePhase == .active,
+          let projectId = inputs.activeProjectId ?? syncService.activeAccountProjectId else { return nil }
     return "\(projectId)|\(inputs.machineStateKeys.joined(separator: ","))"
   }
 

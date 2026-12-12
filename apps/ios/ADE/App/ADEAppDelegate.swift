@@ -214,6 +214,11 @@ final class ADEAppDelegate: NSObject, UIApplicationDelegate {
         didReceiveRemoteNotification userInfo: [AnyHashable: Any]
     ) async -> UIBackgroundFetchResult {
         await MainActor.run { PushNotificationService.shared.notePushReceived() }
+        // A cold background push wake has no active scene, so the root view's
+        // bootstrap task may not have run yet. Bootstrap AccountService first
+        // (idempotent when already configured) so `refreshAttentionSnapshot`
+        // sees the signed-in session instead of returning early.
+        await AccountService.shared.bootstrap()
         let previousRevision = await MainActor.run {
             AccountService.shared.attentionSnapshotRevision
         }

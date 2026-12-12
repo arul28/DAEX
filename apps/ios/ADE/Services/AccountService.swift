@@ -1143,11 +1143,14 @@ final class AccountService: ObservableObject {
         accountRegistrationQueue.discardPending()
         accountPreferencesQueue.discardPending()
         cancelAttentionRefresh()
+        machines = []
+        machineWipes = []
+        forgottenMachines = []
+        removedMachines = []
+        machinesState = .idle
+        purgeOwnerSessionData(previousOwnerId)
         LiveActivityService.shared.prepareForAccountSignOut()
-        // Cached chat logs belong to the previous account (edge case 19).
-        SyncService.shared?.chatThreadRegistry.purgeAll()
-        // Other machines' roster connections belong to that account too.
-        SyncService.shared?.machineFleet?.reset()
+        PushNotificationService.shared.handleAccountSignOut()
       }
       deviceOwnershipStore.transition(to: nextIdentity.userId)
       // The data on disk is another account's (a sign-out that never
@@ -1301,6 +1304,18 @@ final class AccountService: ObservableObject {
     UserDefaults.standard.removeObject(forKey: Self.fleetKeyMapDefaultsKey(ownerId: ownerId))
     SyncService.shared?.chatThreadRegistry.purgeAll()
     SyncService.shared?.machineFleet?.reset()
+    // Reset account-owned caches directly even if `machineFleet` is not yet
+    // attached (e.g., cold-launch race) or `SyncService.shared` is nil.
+    SyncService.shared?.clearCloudServerCache()
+    AccountCloudLaunchStore.shared.reset()
+    AccountCloudStore.shared.reset()
+    CloudAtRestStore.shared.reset()
+    AccountLinearCache.shared.reset()
+    BotsStore.shared.reset()
+    LaneMoveRuns.shared.reset()
+    WorkMcpAppCache.reset()
+    WorkFreeModelsStatusStore.shared.reset()
+    HubPhoneHiddenList.shared.clear(scope: ownerId)
     UserDefaults.standard.removeObject(forKey: CloudLaneComputerLabels.defaultsKey)
     UserDefaults.standard.removeObject(forKey: StartOnMemory.defaultsKey)
     ADESharedContainer.defaults.removeObject(forKey: HubInlineComposer.lastDestinationKey)

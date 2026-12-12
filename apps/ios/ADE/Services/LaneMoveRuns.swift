@@ -181,6 +181,16 @@ final class LaneMoveRuns: ObservableObject {
     }
   }
 
+  /// Sign-out / account switch: cancel timers and drop persisted move runs so
+  /// they never resume polling or deleting across account boundaries.
+  func reset() {
+    for task in timers.values { task.cancel() }
+    timers.removeAll()
+    runs = []
+    resumed = false
+    UserDefaults.standard.removeObject(forKey: Self.storageKey)
+  }
+
   func run(id: String?) -> LaneMoveRun? {
     guard let id else { return nil }
     return runs.first { $0.id == id }

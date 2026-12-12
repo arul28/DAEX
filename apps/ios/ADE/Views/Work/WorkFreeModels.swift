@@ -423,6 +423,14 @@ final class WorkFreeModelsStatusStore: ObservableObject {
     generations[key, default: 0] &+= 1
   }
 
+  /// Account sign-out / switch: drops cached status across all hosts.
+  func reset() {
+    for task in inFlight.values { task.cancel() }
+    inFlight.removeAll()
+    entries.removeAll()
+    generations.removeAll()
+  }
+
   func freeCatalogDidRefresh(for host: ProviderAccountsHost) {
     generations[Self.key(for: host), default: 0] &+= 1
   }

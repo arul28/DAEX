@@ -63,6 +63,18 @@ final class HubPhoneHiddenList: ObservableObject {
     save()
   }
 
+  /// Removes an account's phone-hidden project list on sign-out / switch.
+  func clear(scope ownerScope: String) {
+    guard !ownerScope.isEmpty else { return }
+    UserDefaults.standard.removeObject(forKey: Self.defaultsPrefix + ownerScope)
+    UserDefaults.standard.removeObject(forKey: Self.groupsPrefix + ownerScope)
+    if scope == ownerScope {
+      keys = []
+      groups = []
+      scope = nil
+    }
+  }
+
   private func save() {
     guard let scope else { return }
     let key = Self.defaultsPrefix + scope

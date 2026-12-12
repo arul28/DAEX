@@ -24,10 +24,12 @@ final class AccountLinearCache {
   static let shared = AccountLinearCache()
   private static let ttl: TimeInterval = 60
 
+  private var generation: UInt64 = 0
   private var answers: [String: (at: Date, data: [String: Any])] = [:]
   private var inFlight: [String: Task<[String: Any], Error>] = [:]
 
   func reset() {
+    generation &+= 1
     answers = [:]
     for task in inFlight.values { task.cancel() }
     inFlight = [:]
@@ -36,12 +38,22 @@ final class AccountLinearCache {
   /// One shared answer per origin and op for a minute (`identity`, `teams`, `projects`).
   func shared(_ op: String, origin: String, read: @escaping () async throws -> [String: Any]) async throws -> [String: Any] {
     let key = "\(origin)\n\(op)"
+    let startedGeneration = generation
     if let cached = answers[key], Date().timeIntervalSince(cached.at) < Self.ttl { return cached.data }
-    if let task = inFlight[key] { return try await task.value }
+    if let task = inFlight[key] {
+      let data = try await task.value
+      guard generation == startedGeneration else { throw CancellationError() }
+      return data
+    }
     let task = Task { try await read() }
     inFlight[key] = task
-    defer { inFlight[key] = nil }
+    defer {
+      if generation == startedGeneration {
+        inFlight[key] = nil
+      }
+    }
     let data = try await task.value
+    guard generation == startedGeneration else { throw CancellationError() }
     answers[key] = (Date(), data)
     return data
   }

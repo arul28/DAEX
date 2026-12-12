@@ -262,7 +262,9 @@ final class DeepLinkRouter {
       // unknown or deleted id opens the list, with no error.
       routedCount += 1
       let botId = pathComponents.first
-      let target: BotsStore.OpenTarget = SyncService.shared?.activeProjectId != nil ? .projectTab : .hub
+      let hasOpenProject = SyncService.shared?.activeProjectId != nil
+        || SyncService.shared?.isAccountProjectScope == true
+      let target: BotsStore.OpenTarget = hasOpenProject ? .projectTab : .hub
       BotsStore.shared.requestOpen(botId: botId, target: target)
     case "lane-share-request":
       // `daex://lane-share-request/<id>`: a tap on a request's push (Approve
@@ -725,14 +727,32 @@ final class DeepLinkRouter {
       )
     }
     if case .malformed = accountProject { return landOnBrokenLink() }
+    let targetMachineKey = ownership.owner?.accountMachineKey ?? scope.accountMachineKey
+    if ownership != .malformed,
+       let machineKey = targetMachineKey,
+       let sync = SyncService.shared,
+       sync.fleetChatTarget(for: WorkSessionNavigationRequest(
+         sessionId: sessionId,
+         accountMachineKey: machineKey,
+         origin: .external
+       )) != nil {
+      // A chat another live machine already streams opens through that
+      // machine's roster connection without forcing a focus or project switch.
+      ownedLinkTask?.cancel()
+      postSession(machineKey, nil)
+      return
+    }
     if case .id(let id) = accountProject, ownership != .malformed {
       // A session id names one chat on one machine: a link that names that
       // machine keeps the session route below, after the removed check.
+      // Pass `savedChat` so resting/deleted cloud copies open at rest without
+      // waking an asleep cloud computer.
       routeAccountProject(
         id,
         owner: ownership.owner,
         machineHint: scope.accountMachineKey,
-        itemMachine: ownership.owner?.accountMachineKey ?? scope.accountMachineKey,
+        itemMachine: targetMachineKey,
+        savedChat: (sessionId: sessionId, laneId: scope.laneId),
         open: { owner, project in postSession(owner.accountMachineKey, project.displayName) },
         fallback: { [weak self] in
           self?.routeSession(sessionId: sessionId, scope: scope, ownership: ownership, attentionItemId: attentionItemId)
@@ -886,6 +906,7 @@ final class DeepLinkRouter {
     machineHint: String?,
     itemMachine: String? = nil,
     itemCopy: ADEDeeplinkOwnership? = nil,
+    savedChat: (sessionId: String, laneId: String?)? = nil,
     open: @escaping @MainActor (ADEDeeplinkOwnership, MobileProjectSummary) -> Void,
     fallback: @escaping @MainActor () -> Void
   ) {
@@ -953,7 +974,7 @@ final class DeepLinkRouter {
         sync.landOnHub(notice: "No computer that is online has a copy of \(name).")
       case .copy(let machineKey, let checkoutId):
         let ownership = ADEDeeplinkOwnership(accountMachineKey: machineKey, projectId: checkoutId, accountProjectId: id)
-        await self.performOwnedRoute(ownership) { project in open(ownership, project) }
+        await self.performOwnedRoute(ownership, savedChat: savedChat) { project in open(ownership, project) }
       }
     }
   }
@@ -1391,7 +1412,7 @@ final class DeepLinkRouter {
   /// (the global Linear pane searches Linear by identifier); otherwise it bounces
   /// to the paired Mac, which owns the workspace's lane↔issue mapping.
   private func routeLinearIssue(identifier: String, url: URL) {
-    if SyncService.shared?.activeProjectId != nil {
+    if SyncService.shared?.activeProjectId != nil || SyncService.shared?.isAccountProjectScope == true {
       routedCount += 1
       ProductAnalytics.shared.captureFeature(
         .deepLink,

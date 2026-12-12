@@ -796,6 +796,22 @@ final class SyncRecoveryPolicyTests: XCTestCase {
     )
   }
 
+  func testConnectionRaceTextMailboxDoesNotHangWhenAlreadyCancelled() async {
+    let mailbox = SyncConnectionRaceTextMailbox()
+    let task = Task<String, Error> {
+      try await mailbox.next()
+    }
+    task.cancel()
+    do {
+      _ = try await task.value
+      XCTFail("Expected CancellationError for cancelled mailbox waiter")
+    } catch is CancellationError {
+      // Expected: cancelled task must resume promptly without hanging.
+    } catch {
+      XCTFail("Unexpected error: \(error)")
+    }
+  }
+
   @MainActor
   func testTerminalSnapshotTimeoutIsScopedToRequest() async throws {
     let baseURL = FileManager.default.temporaryDirectory
