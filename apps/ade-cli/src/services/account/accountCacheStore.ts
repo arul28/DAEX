@@ -976,12 +976,13 @@ export function createAccountCacheStore<
     // would upload this machine's older copies of keys that still live on
     // later pages.
     try {
-      const fullPullFromStart = readCache().cursor === null;
+      const initialCache = readCache();
+      const hasUnconfirmedRows = Object.values(initialCache.rows).some((row) => row.unconfirmed === true);
+      const fullPullFromStart = hasUnconfirmedRows || initialCache.cursor === null;
       const seenFullPullKeys = fullPullFromStart ? new Set<string>() : null;
+      let cursorAtPull: string | null = fullPullFromStart ? null : initialCache.cursor;
       for (let pageIndex = 0; pageIndex < MAX_PULL_PAGES; pageIndex += 1) {
         if (abandoned()) return "unavailable";
-        const before = readCache();
-        const cursorAtPull = before.cursor;
         const page = await config.pull(cursorAtPull);
         if (!page) return "unavailable";
         if (abandoned()) return "unavailable";
@@ -1039,7 +1040,9 @@ export function createAccountCacheStore<
             }
           }
         }
-        if (page.cursor && page.cursor !== after.cursor) {
+        // Only persist the advanced cursor once a full reconciliation pull finishes
+        // (or during normal incremental pulls), so a mid-pull failure restarts cleanly.
+        if (page.cursor && page.cursor !== after.cursor && (!hasUnconfirmedRows || !page.truncated)) {
           after.cursor = page.cursor;
           pageChanged = true;
         }
@@ -1050,8 +1053,9 @@ export function createAccountCacheStore<
           lastError = null;
           return "ready";
         }
-        log.info(config.events.pullTruncated, { cursor: after.cursor, page: pageIndex + 1 });
+        log.info(config.events.pullTruncated, { cursor: page.cursor ?? after.cursor, page: pageIndex + 1 });
         if ((page.cursor ?? null) === (cursorAtPull ?? null)) return "unavailable";
+        cursorAtPull = page.cursor;
       }
       return "unavailable";
     } catch (error) {
