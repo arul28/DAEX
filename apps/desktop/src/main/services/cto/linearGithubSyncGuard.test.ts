@@ -19,10 +19,8 @@ describe("Linear comment on a GitHub-synced issue", () => {
     // Opted in: no lookup, so a Linear outage never blocks the person's own comment.
     await expect(assertLinearCommentNotMirrored(() => Promise.reject(new Error("Linear down")), true)).resolves.toBeUndefined();
     await expect(assertLinearCommentNotMirrored(async () => linearGithubSyncFrom([syncedWith[1]]), false)).resolves.toBeUndefined();
-  });
-
-  it("still refuses a GitHub sync Linear reports without its repo", async () => {
-    const synced = linearGithubSyncFrom([{ service: "github", metadata: {} }]);
-    await expect(assertLinearCommentNotMirrored(async () => synced, false)).rejects.toThrow(/syncs to GitHub/);
+    // A GitHub sync Linear reports without its repo is still a mirror.
+    const unnamed = linearGithubSyncFrom([{ service: "github", metadata: {} }]);
+    await expect(assertLinearCommentNotMirrored(async () => unnamed, false)).rejects.toThrow(/syncs to GitHub/);
   });
 });

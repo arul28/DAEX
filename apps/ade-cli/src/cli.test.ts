@@ -2916,7 +2916,7 @@ describe("daex secrets exec exit code", () => {
 });
 
 describe("write commands that publish or destroy", () => {
-  it("posts a Linear comment to the issue named, with consent only as its own word before --", () => {
+  it("lands on the issue or PR named, and never reads text, a typo or a missing value as consent or \"remove every label\"", () => {
     const saved = process.env.ADE_LINEAR_ISSUE_IDS;
     process.env.ADE_LINEAR_ISSUE_IDS = "ENG-11";
     try {
@@ -2929,9 +2929,6 @@ describe("write commands that publish or destroy", () => {
     } finally {
       if (saved === undefined) delete process.env.ADE_LINEAR_ISSUE_IDS; else process.env.ADE_LINEAR_ISSUE_IDS = saved;
     }
-  });
-
-  it("never reads a typo or a missing label as \"remove every label\"", () => {
     expect(() => buildCliPlan(["prs", "labels", "set", "123", "--lable=feature"])).toThrow(/unknown option --lable=feature/);
     expect(() => buildCliPlan(["prs", "labels", "set", "123"])).toThrow(/--clear/);
     expect(() => buildCliPlan(["prs", "create", "--lane", "l1", "--label", "--draft"])).toThrow(/--label needs a label name/);
