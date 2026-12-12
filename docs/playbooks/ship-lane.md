@@ -435,9 +435,22 @@ canonical revalidation procedure (via Phase 3a first when it conflicts).
 
 This is the only clean-merge confirmation. Require the PR's final `headRefOid`
 to equal `qualityValidatedSha`, resolve `mergeCommit.oid`, read that commit's
-tree through the GitHub API, and require it to equal `qualityValidatedTree`.
+tree through the GitHub API, and require it to equal the deterministic merge of
+the merge commit's real base parent with the validated head:
+
+```bash
+git fetch origin "$MERGE_COMMIT_OID"
+EXPECTED_TREE=$(git merge-tree --write-tree "$MERGE_COMMIT_OID^1" "$QUALITY_VALIDATED_SHA")
+```
+
+When the base did not move this equals `qualityValidatedTree`; when the PR
+merged behind a base that advanced cleanly, it is the tree GitHub should have
+written, so other PRs landing meanwhile do not read as a mismatch. For a rebase
+merge, use the base commit it was rebased onto in place of `^1`.
+
 Only then may state become `done-clean`. A head mismatch is
-`merged-unvalidated-head`; a tree mismatch is `merged-unvalidated-tree`.
+`merged-unvalidated-head`; a tree mismatch, or a merge-tree that exits non-zero
+(a conflict), is `merged-unvalidated-tree`.
 
 ---
 

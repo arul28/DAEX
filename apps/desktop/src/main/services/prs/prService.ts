@@ -6438,6 +6438,57 @@ export function createPrService({
     return open ?? candidates[0] ?? null;
   };
 
+  /**
+   * `createFromLane`'s one retry when the REST quota is spent: GraphQL has its
+   * own budget. An open PR GitHub already has for the branch is returned
+   * (`existing`) instead of making a second one. The PR comes back in the
+   * REST shape the caller reads.
+   */
+  const createPullRequestViaGraphql = async (input: {
+    repo: GitHubRepoRef;
+    headBranch: string;
+    baseBranch: string;
+    title: string;
+    body: string;
+    draft: boolean;
+  }): Promise<{ pr: any; existing: boolean }> => {
+    type GraphqlPr = { id?: unknown; number?: unknown; url?: unknown; title?: unknown; body?: unknown; state?: unknown; isDraft?: unknown; headRepositoryOwner?: { login?: unknown } | null };
+    const toRestShape = (node: GraphqlPr) => ({
+      number: Number(node.number),
+      html_url: asString(node.url),
+      node_id: asString(node.id),
+      title: asString(node.title),
+      body: typeof node.body === "string" ? node.body : "",
+      state: asString(node.state).toLowerCase() || "open",
+      draft: node.isDraft === true,
+      merged_at: null,
+    });
+    const prFields = "id number url title body state isDraft headRepositoryOwner { login }";
+    const lookup = await graphqlRequest<{
+      repository?: { id?: unknown; pullRequests?: { nodes?: GraphqlPr[] | null } | null } | null;
+    }>(
+      `query($owner:String!,$name:String!,$head:String!,$base:String!){ repository(owner:$owner,name:$name){ id pullRequests(headRefName:$head, baseRefName:$base, states:[OPEN], first:10){ nodes { ${prFields} } } } }`,
+      { owner: input.repo.owner, name: input.repo.name, head: input.headBranch, base: input.baseBranch },
+      { repo: input.repo },
+    );
+    const repositoryId = asString(lookup.repository?.id).trim();
+    if (!repositoryId) throw new Error(`GitHub did not return ${input.repo.owner}/${input.repo.name}.`);
+    // Same repo only: a fork's branch of the same name is someone else's PR.
+    const owner = input.repo.owner.toLowerCase();
+    const open = (lookup.repository?.pullRequests?.nodes ?? []).find(
+      (node) => asString(node?.headRepositoryOwner?.login).toLowerCase() === owner,
+    );
+    if (open) return { pr: toRestShape(open), existing: true };
+    const made = await graphqlRequest<{ createPullRequest?: { pullRequest?: GraphqlPr | null } | null }>(
+      `mutation($repositoryId:ID!,$head:String!,$base:String!,$title:String!,$body:String!,$draft:Boolean!){ createPullRequest(input:{ repositoryId:$repositoryId, headRefName:$head, baseRefName:$base, title:$title, body:$body, draft:$draft }){ pullRequest { ${prFields} } } }`,
+      { repositoryId, head: input.headBranch, base: input.baseBranch, title: input.title, body: input.body, draft: input.draft },
+      { repo: input.repo },
+    );
+    const pr = made.createPullRequest?.pullRequest;
+    if (!pr) throw new Error("GitHub did not return the new pull request.");
+    return { pr: toRestShape(pr), existing: false };
+  };
+
   const fetchReviews = async (repo: GitHubRepoRef, prNumber: number): Promise<PrReview[]> => {
     const reviews = await readCache.shared(repo, `reviews:${prNumber}`, () => fetchReviewsUncached(repo, prNumber));
     return reviews.map((review) => ({ ...review }));
@@ -9018,6 +9069,45 @@ export function createPrService({
         })
       : linearAdjustedBody;
     const createdAt = nowIso();
+    /**
+     * Adopt a PR GitHub already has for this branch: give its body the Linear
+     * `Refs`/`Fixes` reference (so close-on-merge / linkage works) and the
+     * branded "Open in DAEX" deeplink footer.
+     */
+    const adoptExistingPr = async (existingPr: any): Promise<{ data: any; response: Response | null }> => {
+      logger.info("prs.create_existing_mapped", { headBranch, baseBranch, prNumber: Number(existingPr?.number) || null });
+      const existingPrNumber = Number(existingPr?.number);
+      if (Number.isFinite(existingPrNumber) && existingPrNumber > 0) {
+        const existingBody = typeof existingPr?.body === "string" ? existingPr.body : "";
+        let patchedBody = applyIssuePrLinkage(existingBody, lane, closeLinearIssueOnMerge);
+        // An adopted PR keeps a per-PR footer opt-out it already recorded.
+        const adoptedFooterRow = getLiveRowForRepoPr(repo.owner, repo.name, existingPrNumber);
+        const includeAdoptedLink = args.includeAdeLink
+          ?? (adoptedFooterRow?.deeplink_footer_opted_out != null
+            ? adoptedFooterRow.deeplink_footer_opted_out === 0
+            : includeAdeLink);
+        if (includeAdoptedLink) {
+          patchedBody = ensureAdeDeeplinkFooter(patchedBody, {
+            repoOwner: repo.owner,
+            repoName: repo.name,
+            branch: headBranch,
+            prNumber: existingPrNumber,
+          });
+        }
+        if (patchedBody !== existingBody) {
+          try {
+            await patchPullRequestText({ repo, prNumber: existingPrNumber }, { body: patchedBody });
+            existingPr.body = patchedBody;
+          } catch (patchError) {
+            logger.warn("prs.adopt_body_patch_failed", {
+              prNumber: existingPrNumber,
+              error: patchError instanceof Error ? patchError.message : String(patchError),
+            });
+          }
+        }
+      }
+      return { data: existingPr, response: null };
+    };
     let created: { data: any; response: Response | null };
     try {
       created = await githubService.apiRequest<any>({
@@ -9049,45 +9139,38 @@ export function createPrService({
           })
         : null;
       if (existingPr) {
-        logger.info("prs.create_existing_mapped", { headBranch, baseBranch, prNumber: Number(existingPr?.number) || null });
-        // When we adopt an already-existing PR, ensure its body carries the
-        // Linear `Refs`/`Fixes` reference (so close-on-merge / linkage works)
-        // and the branded "Open in ADE" deeplink footer.
-        const existingPrNumber = Number(existingPr?.number);
-        if (Number.isFinite(existingPrNumber) && existingPrNumber > 0) {
-          const existingBody = typeof existingPr?.body === "string" ? existingPr.body : "";
-          let patchedBody = applyIssuePrLinkage(existingBody, lane, closeLinearIssueOnMerge);
-          // An adopted PR keeps a per-PR footer opt-out it already recorded.
-          const adoptedFooterRow = getLiveRowForRepoPr(repo.owner, repo.name, existingPrNumber);
-          const includeAdoptedLink = args.includeAdeLink
-            ?? (adoptedFooterRow?.deeplink_footer_opted_out != null
-              ? adoptedFooterRow.deeplink_footer_opted_out === 0
-              : includeAdeLink);
-          if (includeAdoptedLink) {
-            patchedBody = ensureAdeDeeplinkFooter(patchedBody, {
-              repoOwner: repo.owner,
-              repoName: repo.name,
-              branch: headBranch,
-              prNumber: existingPrNumber,
-            });
+        created = await adoptExistingPr(existingPr);
+      } else if (isGithubRateLimitFailure(err) && isGithubPrimaryRateLimitError(err)) {
+        // A spent PRIMARY REST quota (it can take most of an hour to reset):
+        // try once on GraphQL, which has its own budget. An open PR for the
+        // branch is looked up first, so the retry never makes a second one.
+        // A secondary limit is shared with GraphQL, so it is not retried.
+        try {
+          const fallback = await createPullRequestViaGraphql({
+            repo,
+            headBranch,
+            baseBranch,
+            title,
+            body: prBody,
+            draft: Boolean(args.draft),
+          });
+          created = fallback.existing ? await adoptExistingPr(fallback.pr) : { data: fallback.pr, response: null };
+          logger.info("prs.create_graphql_fallback", {
+            headBranch,
+            baseBranch,
+            prNumber: Number(fallback.pr?.number) || null,
+            adopted: fallback.existing,
+          });
+        } catch (graphqlError) {
+          const graphqlMessage = graphqlError instanceof Error ? graphqlError.message : String(graphqlError);
+          // A spent quota keeps its type: callers read the reset time from it,
+          // and it stays an expected failure rather than a defect.
+          if (err instanceof Error) {
+            err.message = `Failed to create pull request for "${headBranch}" → "${baseBranch}": ${msg} The GraphQL fallback failed too: ${graphqlMessage}`;
+            throw err;
           }
-          if (patchedBody !== existingBody) {
-            try {
-              await githubService.apiRequest({
-                method: "PATCH",
-                path: `/repos/${repo.owner}/${repo.name}/pulls/${existingPrNumber}`,
-                body: { body: patchedBody },
-              });
-              existingPr.body = patchedBody;
-            } catch (patchError) {
-              logger.warn("prs.adopt_body_patch_failed", {
-                prNumber: existingPrNumber,
-                error: patchError instanceof Error ? patchError.message : String(patchError),
-              });
-            }
-          }
+          throw new Error(`Failed to create pull request for "${headBranch}" → "${baseBranch}": ${msg}`);
         }
-        created = { data: existingPr, response: null };
       } else {
         const failure = `Failed to create pull request for "${headBranch}" → "${baseBranch}": ${msg}`;
         // A spent quota keeps its type: callers read the reset time from it,
@@ -9125,11 +9208,7 @@ export function createPrService({
       : linkedBody;
     if (enrichedBody !== currentBody) {
       try {
-        await githubService.apiRequest({
-          method: "PATCH",
-          path: `/repos/${repo.owner}/${repo.name}/pulls/${prNumber}`,
-          body: { body: enrichedBody },
-        });
+        await patchPullRequestText({ repo, prNumber }, { body: enrichedBody });
         if (pr) pr.body = enrichedBody;
       } catch (patchError) {
         logger.warn("prs.deeplink_footer_patch_failed", {

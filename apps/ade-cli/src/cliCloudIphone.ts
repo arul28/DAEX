@@ -511,7 +511,9 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
   },
   "wait-for-element": (args, verb) => {
     const seconds = Math.min(30, Math.max(1, Math.round(Number(flag(args, "--timeout-ms") ?? 5000) / 1000) || 5));
-    return act([`wait ${target(args, verb)} ${seconds}`], "wait");
+    // `--exact`: the whole label or value, not a part of it, so a Fast Refresh
+    // check does not pass on the old text ("Hello" inside "Hello world").
+    return act([`wait ${target(args, verb)} ${seconds}${args.flags.has("--exact") ? " exact" : ""}`], "wait");
   },
   screenshot: (args) => {
     const out = flag(args, "--out");

@@ -457,6 +457,8 @@ import {
   IOS_SIMULATOR_NO_BUILDABLE_TARGET_CODE,
   IOS_SIMULATOR_OUT_PATH_OUTSIDE_ROOT_CODE,
   APPLE_DEVICE_ALREADY_RECORDING_CODE,
+  APPLE_NO_INSTALLED_SIMULATORS_CODE,
+  APPLE_RUNTIME_NOT_INSTALLED_CODE,
   IOS_SIMULATOR_OWNED_BY_OTHER_SESSION_CODE,
   IOS_SIMULATOR_PRIVACY_SERVICES,
   IOS_SIMULATOR_TARGET_ROOT_MISMATCH_CODE,
@@ -1679,10 +1681,13 @@ export function asCliUsageError(error: unknown): CliUsageError {
 
 export class CliToolError extends Error {
   details: unknown;
+  /** The details go to stdout, not stderr: a caller that captures only stdout still reads the failure. */
+  detailsOnStdout: boolean;
 
-  constructor(message: string, details: unknown) {
+  constructor(message: string, details: unknown, options: { detailsOnStdout?: boolean } = {}) {
     super(message);
     this.details = details;
+    this.detailsOnStdout = options.detailsOnStdout === true;
   }
 }
 
@@ -4270,6 +4275,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple fill-element --identifier email --value ada@example.com
     $ daex apple wait-for-element --label Welcome --timeout-ms 8000
     $ daex apple wait-for-element --label Spinner --gone
+    $ daex apple wait-for-element --text "Hello v2" --exact  Whole text only (a Fast Refresh check)
     $ daex apple assert-visible --label "Order confirmed"
     $ daex apple proof-bundle --caption "<what>"  Screenshot plus proof metadata
 
@@ -5946,6 +5952,8 @@ ${ASC_HELP}`,
   the Linear credentials — the CLI never needs a Linear token. When ${BRAND.NAME} launches
   an agent with an attached issue it injects \$ADE_CHAT_SESSION_ID and
   \$ADE_LINEAR_ISSUE_IDS, so the agent can read and write its issue with no ids.
+  Without \$ADE_LINEAR_ISSUE_IDS, the chat's one attached issue is used; with
+  several attached, pass --issue-id.
 
     $ daex linear attach --this-session --issue-id ENG-431
                                                     Attach an issue to the current CLI session
@@ -6879,6 +6887,32 @@ function readLaneId(args: string[]): string | null {
   return readValue(args, ["--lane", "--lane-id"]) ?? null;
 }
 
+/**
+ * The lane worktree the shell sits in, for a command that defaults to the
+ * current lane when $ADE_LANE_ID is not set (a plain shell opened there).
+ * Null in the project's own checkout: that is the primary lane, never a guess.
+ */
+function callerLaneWorktreeRoot(): string | null {
+  const roots = findProjectRoots(process.cwd());
+  return pathsEqual(roots.workspaceRoot, roots.projectRoot) ? null : roots.workspaceRoot;
+}
+
+/** The id of the one non-primary lane whose worktree is `worktree`, from a `list_lanes` answer. */
+function laneIdForWorktree(lanesResult: unknown, worktree: string): string {
+  const value = unwrapActionEnvelope(lanesResult);
+  const lanes = firstArray(isRecord(value) ? value : {}, ["lanes"]);
+  const target = realpathIfExists(worktree);
+  const matches = lanes.filter((lane) => {
+    const lanePath = asString(lane.worktreePath);
+    return lane.laneType !== "primary" && lanePath != null && pathsEqual(realpathIfExists(lanePath), target);
+  });
+  const id = matches.length === 1 ? asString(matches[0]!.id) : null;
+  if (!id) {
+    throw new CliUsageError(`No single ${BRAND.NAME} lane owns ${worktree}. Pass --lane <id or name> (\`daex lanes list --text\`).`);
+  }
+  return id;
+}
+
 function normalizeChatStopMode(value: unknown): AgentChatStopMode {
   if (isAgentChatStopMode(value)) return value;
   throw new CliUsageError(
@@ -7682,8 +7716,8 @@ function parseLinearIssuesInput(args: string[], label = "--linear-issue-json"): 
   return issues;
 }
 
-/** First Linear issue id ADE injected into the session via $ADE_LINEAR_ISSUE_IDS. */
-function sessionLinearIssueId(): string | null {
+/** First Linear issue id DAEX injected into the session via $ADE_LINEAR_ISSUE_IDS. */
+function envLinearIssueId(): string | null {
   const envIds = asString(process.env.ADE_LINEAR_ISSUE_IDS);
   return (
     envIds
@@ -7691,6 +7725,79 @@ function sessionLinearIssueId(): string | null {
       .map((entry) => entry.trim())
       .find(Boolean) ?? null
   );
+}
+
+/**
+ * The issues attached to this chat, read from DAEX when the command needed
+ * one and $ADE_LINEAR_ISSUE_IDS was not set. Null until read
+ * (`buildCliPlanReadingSessionLinearIssues`).
+ */
+let sessionLinearIssuesRead: string[] | null = null;
+
+/** A plan needs this chat's attached Linear issue, and only DAEX knows it. */
+class SessionLinearIssuesNeeded extends Error {
+  constructor(readonly chatSessionId: string) {
+    super("This chat's Linear issues have not been read yet.");
+  }
+}
+
+/**
+ * The session's Linear issue: $ADE_LINEAR_ISSUE_IDS, else the one issue
+ * attached to this chat. Several attached is refused with their ids
+ * (`optional` answers null instead, for a link that can be left out).
+ */
+function sessionLinearIssueId(options: { optional?: boolean } = {}): string | null {
+  const fromEnv = envLinearIssueId();
+  if (fromEnv) return fromEnv;
+  const chatSessionId = asString(process.env.ADE_CHAT_SESSION_ID);
+  if (!chatSessionId) return null;
+  if (sessionLinearIssuesRead == null) throw new SessionLinearIssuesNeeded(chatSessionId);
+  if (sessionLinearIssuesRead.length === 1) return sessionLinearIssuesRead[0]!;
+  if (sessionLinearIssuesRead.length > 1 && !options.optional) {
+    throw new CliUsageError(
+      `This chat has ${sessionLinearIssuesRead.length} Linear issues attached (${sessionLinearIssuesRead.join(", ")}). Pass --issue-id <id>.`,
+    );
+  }
+  return null;
+}
+
+const LINEAR_ISSUE_ID_REQUIRED =
+  "Linear issue id is required. Pass --issue-id <id>, or attach one to this chat: daex linear attach --this-session --issue-id <id>.";
+
+/** The identifiers of the Linear issues attached to a chat, or [] when DAEX cannot say. */
+async function readSessionLinearIssueIds(options: GlobalOptions, chatSessionId: string): Promise<string[]> {
+  let connection: CliConnection | null = null;
+  try {
+    connection = await createConnection({ ...options, machine: null, machineProject: null }, { autoRegisterProject: false });
+    const raw = unwrapActionEnvelope(unwrapToolResult(await connection.request("ade/actions/call", {
+      name: "run_ade_action",
+      arguments: { domain: LINEAR_ATTACH_ACTIONS.domain, action: LINEAR_ATTACH_ACTIONS.listSession, args: { chatSessionId } },
+    })));
+    const links = Array.isArray(raw) ? raw : firstArray(isRecord(raw) ? raw : {}, ["links", "issues"]);
+    const ids = links
+      .map((link) => (isRecord(link) && isRecord(link.issue) ? asString(link.issue.identifier) ?? asString(link.issue.id) : null))
+      .filter((id): id is string => Boolean(id));
+    return [...new Set(ids)];
+  } catch {
+    return [];
+  } finally {
+    await connection?.close();
+  }
+}
+
+/**
+ * `buildCliPlan`, reading this chat's attached Linear issues first when a
+ * Linear command needs one and $ADE_LINEAR_ISSUE_IDS was not set. Every other
+ * command builds once, with no extra request.
+ */
+async function buildCliPlanReadingSessionLinearIssues(parsed: { command: string[]; options: GlobalOptions }): Promise<CliPlan> {
+  try {
+    return buildCliPlan(parsed.command, parsed.options);
+  } catch (error) {
+    if (!(error instanceof SessionLinearIssuesNeeded)) throw error;
+    sessionLinearIssuesRead = await readSessionLinearIssueIds(parsed.options, error.chatSessionId);
+    return buildCliPlan(parsed.command, parsed.options);
+  }
 }
 
 /** Consume the single-issue-id flag (`--issue-id`/`--linear-issue-id`/`--issue`) from args. */
@@ -7740,9 +7847,7 @@ function requireLinearIssueId(args: string[]): string {
   if (positional) return positional;
   const fromSession = sessionLinearIssueId();
   if (fromSession) return fromSession;
-  throw new CliUsageError(
-    `Linear issue id is required. Pass --issue-id <id> or run inside a session with an attached issue (${BRAND.NAME} sets $ADE_LINEAR_ISSUE_IDS).`,
-  );
+  throw new CliUsageError(LINEAR_ISSUE_ID_REQUIRED);
 }
 
 /**
@@ -7767,28 +7872,20 @@ function resolveLinearWriteCommand(
     positionals.push(next);
     next = firstPositional(args);
   }
-  const sessionId = sessionLinearIssueId();
 
   let issueId = explicitIssueId;
   let value = explicitValue;
 
   if (!issueId) {
-    // With no explicit id: if the session injected one and exactly one positional
+    // With no explicit id: if the session has one and exactly one positional
     // remains for the value, treat that positional as the value. Otherwise the
     // first positional is the issue id, also beside a value flag
     // (`comment ENG-22 -m "…"` must not land on the session's issue).
     const positionalIsValue = !explicitValue && positionals.length <= 1;
-    if (sessionId && (positionalIsValue || positionals.length === 0)) {
-      issueId = sessionId;
-    } else {
-      issueId = asString(positionals.shift() ?? null);
-    }
+    const sessionId = positionalIsValue || positionals.length === 0 ? sessionLinearIssueId() : null;
+    issueId = sessionId ?? asString(positionals.shift() ?? null);
   }
-  if (!issueId) {
-    throw new CliUsageError(
-      `Linear issue id is required. Pass --issue-id <id> or run inside a session with an attached issue (${BRAND.NAME} sets $ADE_LINEAR_ISSUE_IDS).`,
-    );
-  }
+  if (!issueId) throw new CliUsageError(LINEAR_ISSUE_ID_REQUIRED);
   if (!value) {
     value = positionals.length ? positionals.join(" ").trim() : null;
   }
@@ -11829,10 +11926,15 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     };
   if (sub === "create") {
     // --lane takes an id or a name (the host resolves names); inside a lane's
-    // worktree it defaults to that lane.
+    // worktree it defaults to that lane: $ADE_LANE_ID, else the lane whose
+    // worktree the shell sits in.
     const laneId = readLaneId(args) ?? envLaneIdForLaneCommand();
+    const cwdWorktree = laneId ? null : callerLaneWorktreeRoot();
+    if (!laneId && !cwdWorktree) {
+      throw new CliUsageError("prs create needs a lane. Pass --lane <id or name>, or run it inside the lane's worktree.");
+    }
     const input: JsonObject = {};
-    input.laneId = requireValue(laneId, "laneId");
+    if (laneId) input.laneId = laneId;
     maybePut(input, "baseBranch", readValue(args, ["--base", "--base-branch"]));
     maybePut(input, "title", readValue(args, ["--title"]));
     const body = readTextOrFileOption(args, ["--body"], ["--body-file"]);
@@ -11857,7 +11959,19 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
       label: "PR create",
       prText: { body: body ?? "", ...(labels ? { labels } : {}) },
       steps: [
-        actionCallStep("result", "create_pr_from_lane", createArgs),
+        ...(cwdWorktree
+          ? [
+            actionCallStep("lanes", "list_lanes", { includeArchived: false }),
+            {
+              ...actionCallStep("result", "create_pr_from_lane", createArgs),
+              calls: { name: "create_pr_from_lane" },
+              params: (values: JsonObject) => ({
+                name: "create_pr_from_lane",
+                arguments: { ...createArgs, laneId: laneIdForWorktree(values.lanes, cwdWorktree) },
+              }),
+            },
+          ]
+          : [actionCallStep("result", "create_pr_from_lane", createArgs)]),
         // Proof the text cites goes up after the PR exists. A failed upload
         // leaves a made PR; the summary says how to run the upload again.
         ...(citedProof.length
@@ -18579,6 +18693,9 @@ function iosSimulatorErrorHint(
   if (message.includes(APPLE_DEVICE_ALREADY_RECORDING_CODE)) {
     return "Another lane is recording this device — stop it there with: daex apple record-stop --lane <lane named above>";
   }
+  if (message.includes(APPLE_RUNTIME_NOT_INSTALLED_CODE) || message.includes(APPLE_NO_INSTALLED_SIMULATORS_CODE)) {
+    return "See runtimes: daex apple runtimes · install one (a large download; ask the person first): daex apple runtimes install [--version <v>]";
+  }
   return null;
 }
 
@@ -20002,7 +20119,15 @@ function buildIosSimulatorPlan(
   if (sub === "wait-for-element" || sub === "wait-for") {
     const timeoutMs = readNumberOption(args, ["--timeout-ms"]);
     const gone = readFlag(args, ["--gone", "--hidden"]);
+    // `--label` is already the whole label here; `--exact` makes `--text` one
+    // too, so the Cloud iPhone's spelling of the check works on this Mac.
+    const exact = readFlag(args, ["--exact"]);
     const target = elementTargetArgs();
+    const query = isRecord(target.query) ? target.query : null;
+    if (exact && query && typeof query.text === "string" && query.label == null) {
+      query.label = query.text;
+      delete query.text;
+    }
     // A miss (`ok: false`: it never appeared, or never went) exits 1, so
     // `wait-for-element … && tap-element …` stops there.
     return {
@@ -26694,7 +26819,7 @@ function buildLinearPlan(args: string[]): CliPlan {
     // Omitting an issue id detaches every issue from the session; default a
     // positional / the session's injected issue when one is available.
     const issueId = asString(
-      readIssueIdFlag(args) ?? firstPositional(args) ?? sessionLinearIssueId(),
+      readIssueIdFlag(args) ?? firstPositional(args) ?? envLinearIssueId(),
     );
     const input: JsonObject = { chatSessionId };
     maybePut(input, "issueId", issueId);
@@ -26799,12 +26924,13 @@ function buildLinearPlan(args: string[]): CliPlan {
       formatText: formatLinearIssueWrite("Updated", issueId),
     };
   }
-  if (sub === "edit" || sub === "update") {
+  if (sub === "edit" || sub === "update" || sub === "issue-update" || sub === "update-issue" || sub === "issue-edit" || sub === "edit-issue") {
     const input = readLinearFieldFlags(args, "update");
     const issueId = requireLinearIssueId(args);
     if (!hasLinearFieldInput(input)) {
       throw new CliUsageError(
-        "linear edit needs at least one field to change, like --title, --description, --state, or --priority.",
+        "linear edit needs a field to change, like --title, --description, --state, or --priority. "
+          + "To move the state: daex linear set-state <id> \"<state>\".",
       );
     }
     return {
@@ -26904,6 +27030,11 @@ function buildLinearPlan(args: string[]): CliPlan {
     // `--images` downloads the issue's Linear-hosted pictures into this
     // project's cache. Off by default: a plain read stays one request.
     const withImages = readFlag(args, ["--images", "--with-images"]);
+    // `linear issue update ENG-1 --state Done` reads an issue named "update".
+    const verb = peekFirstPositional(args);
+    if (verb === "update" || verb === "edit" || verb === "set-state") {
+      throw new CliUsageError(`'linear issue' only reads. Change an issue: daex linear set-state <id> "<state>", or daex linear edit <id> --title … --state ….`);
+    }
     const issueId = requireLinearIssueId(args);
     return {
       kind: "execute",
@@ -27040,7 +27171,7 @@ function buildLinearPlan(args: string[]): CliPlan {
     const base: JsonObject = {};
     const sourceIssueId = readFlag(args, ["--standalone", "--no-link"])
       ? null
-      : asString(readValue(args, ["--from", "--source", "--source-issue"])) ?? sessionLinearIssueId();
+      : asString(readValue(args, ["--from", "--source", "--source-issue"])) ?? sessionLinearIssueId({ optional: true });
     if (sourceIssueId) base.sourceIssueId = sourceIssueId;
     const relationFlags: Array<[string[], string]> = [
       [["--blocks"], "blocks"],
@@ -27121,7 +27252,7 @@ function buildLinearPlan(args: string[]): CliPlan {
   }
   throw new CliUsageError(
     `Unknown linear command '${sub}'. Supported: quick-view, picker-data, issues, my-issues, `
-      + `search-issues, issue, comments, attach, detach, create, edit, comment, assign, label, unlabel, set-state, `
+      + `search-issues, issue, comments, attach, detach, create, edit (issue-update), comment, assign, label, unlabel, set-state, `
       + `set-priority, set-estimate, set-cycle, set-project, set-milestone, set-due, set-parent, relate, inbox, `
       + `archive, restore, delete, cancel, reopen, duplicate, comment-edit, comment-delete, project-update, graphql.`,
   );
@@ -39843,20 +39974,15 @@ function renderLaneGraph(result: unknown): string {
     isRecord(result) && Array.isArray(result.lanes) ? result.lanes : [];
   const lanes = lanesRaw.filter(isRecord);
   if (lanes.length === 0) return `${BRAND.NAME} lanes\n(no lanes)`;
-  if (lanes.some((lane) => MACHINE_ROW_KEY in lane)) {
-    // `--all-machines`: lanes on different machines have no shared graph.
-    const table = withMachineColumns(["lane", "name", "branch"], lanes, (lane) => [
-      lane.id,
-      lane.name,
-      lane.branchRef ?? lane.branch,
-    ]);
-    return renderTable(table.headers, table.rows, `${BRAND.NAME} lanes\n(no lanes)`, { fullColumns: ["lane"] });
-  }
-
-  return [`${BRAND.NAME} lanes`, ...lanes.map((lane) => {
-    const issues = linearIssueIdentifiers(lane);
-    return `${asString(lane.name) ?? asString(lane.id) ?? "(unknown)"} (id: ${asString(lane.id) ?? ""}) [${asString(lane.branchRef) ?? ""}]${issues.length > 0 ? ` {${issues.join(", ")}}` : ""}`;
-  })].join("\n");
+  // One table for this machine and `--all-machines`: the full lane id is its
+  // own column, so `grep`/`awk` find it the same way in both.
+  const table = withMachineColumns(["lane", "name", "branch", "issues"], lanes, (lane) => [
+    lane.id,
+    lane.name,
+    lane.branchRef ?? lane.branch,
+    linearIssueIdentifiers(lane).join(", "),
+  ]);
+  return renderTable(table.headers, table.rows, `${BRAND.NAME} lanes\n(no lanes)`, { fullColumns: ["lane"] });
 }
 
 /**
@@ -42143,6 +42269,7 @@ function formatPrList(value: unknown): string {
       pr.title,
     ]),
     `${BRAND.NAME} pull requests\n(no PRs)`,
+    { fullColumns: ["PR", "lane"] },
   );
 }
 
@@ -43524,7 +43651,7 @@ function formatProofList(value: unknown): string {
         artifact.createdAt,
         proofArtifactOwnerCell(artifact),
         artifact.title ?? artifact.name,
-        artifact.path ?? artifact.uri,
+        artifact.filePath ?? artifact.path ?? artifact.uri,
       ]),
       "(no artifacts)",
     ),
@@ -47161,7 +47288,7 @@ function summarizeProofFiling(
       command: spec.command,
       result: raw ?? null,
       error: `${spec.command} failed — ${reason}`,
-    });
+    }, { detailsOnStdout: true });
   };
   if (!artifacts.length) {
     const note = asString(record.note);
@@ -48959,7 +49086,7 @@ async function executePlan(
               command: plan.proofFiling.command,
               step: step.key,
               error: failure,
-            });
+            }, { detailsOnStdout: true });
           }
           throw error;
         }
@@ -49865,7 +49992,7 @@ async function runParsedCli(
     warnDeprecatedIosSimAlias();
   }
   await resolveCliCloudEnabled(parsed);
-  const plan = buildCliPlan(parsed.command, parsed.options);
+  const plan = await buildCliPlanReadingSessionLinearIssues(parsed);
   if (plan.kind === "help") {
     let output: string;
     if (parsed.options.json && plan.catalogTopic !== undefined) {
@@ -50608,7 +50735,7 @@ async function main(): Promise<void> {
       if (systemHint) await writeProcessOutput(process.stderr, `${systemHint}\n`);
       if (error.details !== undefined) {
         await writeProcessOutput(
-          process.stderr,
+          error.detailsOnStdout ? process.stdout : process.stderr,
           `${JSON.stringify(error.details, null, 2)}\n`,
         );
       }

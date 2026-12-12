@@ -2729,6 +2729,26 @@ function recoverStaleLaunchTarget(
 }
 
 /**
+ * `--target MyApp`: a scheme, product or target name instead of an id, when
+ * exactly one buildable target under the root answers to it.
+ */
+function launchTargetByName(
+  name: string,
+  targets: IosSimulatorLaunchTarget[],
+  projectRoot: string,
+): IosSimulatorLaunchTarget | null {
+  const wanted = name.trim().toLowerCase();
+  if (!wanted) return null;
+  const matches = targets.filter((candidate) => (
+    targetPathWithinRoot(projectRoot, candidate)
+    && [candidate.scheme, candidate.productName, candidate.name].some((value) => value?.trim().toLowerCase() === wanted)
+  ));
+  const buildable = matches.filter((candidate) => candidate.kind === "project");
+  if (buildable.length === 1) return buildable[0]!;
+  return buildable.length === 0 && matches.length === 1 ? matches[0]! : null;
+}
+
+/**
  * Target ids are stable across roots by design (project ids carry a relative
  * path), so a drawer id from another checkout looks valid here. Reject the two
  * shapes that provably point outside the resolved root before any build runs.
@@ -5338,12 +5358,16 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       assertTargetIdWithinRoot(launchArgs.targetId, projectRoot);
       target = targets.find((candidate) => candidate.id === launchArgs.targetId) ?? null;
       target ??= recoverStaleLaunchTarget(launchArgs.targetId, targets, projectRoot);
+      target ??= launchTargetByName(launchArgs.targetId, targets, projectRoot);
       if (!target) {
         const decoded = decodeTargetId(launchArgs.targetId);
         if (decoded[0] === "project" && decoded[1]) {
           throw new IosSimulatorTargetRootMismatchError(`no Xcode project ${decoded[1]} exists under the build root ${projectRoot}.`);
         }
-        throw new Error(`Launch target ${launchArgs.targetId} was not found. Refresh launchable iOS apps and try again.`);
+        throw new AdeExpectedError(
+          `Launch target ${launchArgs.targetId} was not found. Pass a target id or a scheme name from \`daex apple apps\`.`,
+          "user",
+        );
       }
       if (!targetPathWithinRoot(projectRoot, target)) {
         throw new IosSimulatorTargetRootMismatchError(`launch target ${target.name} resolves outside the build root ${projectRoot}.`);

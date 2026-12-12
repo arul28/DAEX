@@ -199,6 +199,23 @@ const DUO_OPEN_POINTS = { width: 951, height: 669 };
 /** A step that presses one point: `tap`, `double-tap` or `hold` with its element. */
 const isTapStep = (step: string): boolean => /^\s*(tap|double-tap|hold)\s+\S/i.test(step);
 
+/**
+ * `wait "Hello v2" 5 exact`: wait for a label or value that is exactly this
+ * text. The providers' own wait matches part of a label, so a Fast Refresh
+ * check passed on the old screen; DAEX polls the screen itself for it.
+ */
+function exactWaitStep(step: string): { label: string; seconds: number } | null {
+  const words = stepWords(step.trim());
+  const last = words.at(-1);
+  if (words[0]?.word.toLowerCase() !== "wait" || words.length < 3 || last?.quoted || last?.word.toLowerCase() !== "exact") return null;
+  const target = readTarget(words[1]!);
+  if (target.by !== "label") return null;
+  const seconds = words.length > 3 ? Number(words[2]!.word) : 10;
+  return { label: target.label, seconds: Number.isFinite(seconds) ? Math.min(30, Math.max(0.5, seconds)) : 10 };
+}
+
+const EXACT_WAIT_POLL_MS = 700;
+
 
 /** The line a build that moved to another phone for its Metal shaders starts with. */
 const METAL_MOVED = "Moved to another cloud iPhone: the first one's Xcode has no Metal Toolchain, which this project's Metal shaders need.";
@@ -1335,6 +1352,35 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     }
     const answer = last!;
     return { ...answer, text: answer.failed ? [...lines, answer.text].join("\n") : `${lines.join("\n")}\n${answer.text}` };
+  }
+
+  /** Steps one at a time, an exact wait polled here (`exactWaitStep`), the others sent to the provider. */
+  async function actWithExactWaits(phone: Held, driver: CloudPhoneDriver, steps: string[]): Promise<CloudPhoneToolAnswer> {
+    const lines: string[] = [];
+    let last: CloudPhoneToolAnswer | null = null;
+    for (const step of steps) {
+      const wait = exactWaitStep(step);
+      last = wait ? await waitForExactLabel(phone, driver, wait) : await driver.act(phone, [step]);
+      if (last.failed) break;
+      lines.push(`✓ ${step}`);
+    }
+    const answer = last!;
+    return { ...answer, text: answer.failed ? [...lines, answer.text].join("\n") : `${lines.join("\n")}\n${answer.text}` };
+  }
+
+  async function waitForExactLabel(phone: Held, driver: CloudPhoneDriver, wait: { label: string; seconds: number }): Promise<CloudPhoneToolAnswer> {
+    const by = Date.now() + wait.seconds * 1_000;
+    const wanted = wait.label.trim();
+    for (;;) {
+      const seen = await driver.look(phone, {});
+      if (parseScreenText(seen.text).some((element) => element.label.trim() === wanted || element.value?.trim() === wanted)) {
+        return { text: `${JSON.stringify(wanted)} is on the screen.`, failed: false, links: [], images: [], stopNotice: seen.stopNotice };
+      }
+      if (Date.now() >= by) {
+        return { text: `Nothing on the screen is exactly ${JSON.stringify(wanted)} after ${wait.seconds} s.`, failed: true, links: [], images: [], stopNotice: seen.stopNotice };
+      }
+      await sleep(EXACT_WAIT_POLL_MS);
+    }
   }
 
   /** A tap step's point on the screen now, normalized to it; null when it can't be told. */
@@ -2495,7 +2541,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       return withPhone(cloudPhoneCallerChat(args), (phone, driver) => driver.look(phone, { ...(find ? { find } : {}), screenshot: args?.screenshot === true, ...(args?.full === true ? { full: true } : {}) }), undefined, { slot });
     },
 
-    /** Steps in `look`'s words: `tap "Sign In"`, `fill #email a@b.c`, `swipe up`, `wait "Welcome" 10`, `home`. */
+    /** Steps in `look`'s words: `tap "Sign In"`, `fill #email a@b.c`, `swipe up`, `wait "Welcome" 10` (`… exact`: the whole label), `home`. */
     async act(args: { steps?: unknown; slot?: unknown } | null | undefined): Promise<CloudPhoneToolAnswer> {
       const slot = resolveSlot(args);
       const steps = Array.isArray(args?.steps) ? args.steps.filter((step): step is string => typeof step === "string" && step.trim().length > 0) : [];
@@ -2503,6 +2549,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       // A pinch needs a phone that does multi-touch.
       const need = steps.some((step) => /^\s*pinch\b/i.test(step)) ? "pinch" as const : undefined;
       return withPhone(cloudPhoneCallerChat(args), (phone, driver) => {
+        if (steps.some((step) => exactWaitStep(step))) return actWithExactWaits(phone, driver, steps);
         const track = recordingTracks.get(phone.phoneId);
         return track && steps.some(isTapStep)
           ? actWithRings(phone, driver, steps, track.key)
