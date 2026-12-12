@@ -260,7 +260,8 @@ export function createAcpSessionPool(): AcpSessionPool {
         loginGeneration: args.loginGeneration ?? 0,
       });
 
-      for (;;) {
+      const STALE_INIT_RETRY_LIMIT = 2;
+      for (let staleInitRetries = 0; ; staleInitRetries += 1) {
         const existing = entries.get(poolKey);
         if (existing?.connection.isAlive()) return lease(poolKey, existing);
         if (existing) dropEntry(poolKey, existing, "connection is not alive");
@@ -273,8 +274,12 @@ export function createAcpSessionPool(): AcpSessionPool {
         const built = await inFlight;
         const current = entries.get(poolKey);
         // The connection may have died, or been evicted, while it was building.
-        // Loop and rebuild rather than hand out a corpse.
+        // Retry briefly rather than handing out a corpse, capped so a process
+        // that exits immediately after initialize cannot spin forever.
         if (current === built && built.connection.isAlive()) return lease(poolKey, built);
+        if (staleInitRetries >= STALE_INIT_RETRY_LIMIT) {
+          throw new Error(`${args.dialect.displayName} ACP connection exited immediately after initialization.`);
+        }
       }
     },
     size: () => entries.size,

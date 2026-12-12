@@ -1,14 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
+  antigravityOscTurnSignal,
   claudeHookGoalChange,
   claudeHookPayloadSummary,
   claudeHookSubtitle,
   cliTurnQuietEndAllowed,
   copilotHookTurnSignalFor,
   createCliTurnState,
+  oscTurnSignalFor,
   reduceCliGoal,
   reduceCliTurn,
   vendorFirstRunPromptOnScreen,
+  withClaudeTurnHookArgs,
   type CliGoalState,
   type CliTurnState,
 } from "./cliTurnSignals";
@@ -46,6 +49,38 @@ describe("Copilot hook turn state around an approved tool", () => {
     const state = createCliTurnState("copilot-hooks");
     runCopilotHooks(state, [["userPromptSubmitted", 0], ["agentStop", 5_000]]);
     expect(state.phase).toBe("idle");
+  });
+
+  it("clears a prior denied-approval hold when a new prompt starts", () => {
+    const state = createCliTurnState("copilot-hooks");
+    runCopilotHooks(state, [["userPromptSubmitted", 0], ["permissionRequest", 100]]);
+    reduceCliTurn(state, { kind: "working" }, "copilot-hooks", 200);
+    state.approvedToolSince = 200;
+    // Denied approval: agentStop held, no postToolUse ever arrives.
+    runCopilotHooks(state, [["agentStop", 300]]);
+    // Next user turn starts and finishes normally without being stuck on the old hold.
+    runCopilotHooks(state, [["userPromptSubmitted", 1_000], ["agentStop", 2_000]]);
+    expect(state.phase).toBe("idle");
+    expect(state.approvedToolSince).toBeNull();
+  });
+
+  it("merges Claude turn hooks into the LAST --settings flag", () => {
+    const args = ["--settings", '{"first":true}', "--model", "opus", "--settings", '{"second":true}'];
+    const merged = withClaudeTurnHookArgs(args, { hooks: { Stop: [{ hooks: [{ type: "command", command: "ade-hook" }] }] } });
+    expect(merged).not.toBeNull();
+    expect(JSON.parse(merged![1]!)).toEqual({ first: true });
+    expect(JSON.parse(merged![5]!)).toMatchObject({ second: true, hooks: { Stop: expect.any(Array) } });
+  });
+
+  it("preserves Antigravity OSC 7501 blocked kind for approval and question prompts", () => {
+    expect(antigravityOscTurnSignal({ state: "blocked", kind: "permission" })).toMatchObject({
+      kind: "needs-input",
+      prompt: "approval",
+    });
+    expect(oscTurnSignalFor("antigravity", { state: "blocked", kind: "question" })?.signal).toMatchObject({
+      kind: "needs-input",
+      prompt: "question",
+    });
   });
 });
 

@@ -84,8 +84,10 @@ export function pickedOptionsAllow(
   request: PendingInputRequest,
   answers: Readonly<Record<string, string | string[]>> | null | undefined,
 ): boolean {
+  const pickedValues = Object.values(answers ?? {}).flat();
+  if (pickedValues.length === 0) return false;
   const options = [...(request.options ?? []), ...(request.questions ?? []).flatMap((question) => question.options ?? [])];
-  return Object.values(answers ?? {}).flat().every((picked) => {
+  return pickedValues.every((picked) => {
     const option = options.find((candidate) => candidate.value === picked || candidate.label === picked);
     return /^(always )?(allow|accept|approve|proceed|yes)/i.test(option?.label ?? "");
   });

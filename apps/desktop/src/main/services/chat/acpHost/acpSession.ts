@@ -886,7 +886,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     entrySessionModels = response.models ?? null;
     initialConfigOptions = normalizeAcpConfigOptions(response.configOptions ?? []);
     initialModeId = response.modes?.currentModeId ?? null;
-    for (const notification of dialect.postSessionNewNotifications({ sessionId })) {
+    for (const notification of dialect.postSessionNewNotifications({ sessionId, permissionMode: args.permissionMode })) {
       connection.notify(notification.method, { sessionId, ...notification.params });
     }
   };
@@ -1138,7 +1138,20 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
           if (cancelRequested) {
             interrupted = true;
           } else {
-            response = await midTurn.followSteers(await sendPromptWithMediaFallback());
+            try {
+              response = await midTurn.followSteers(await sendPromptWithMediaFallback());
+            } catch (primaryError) {
+              // If a concurrent prompt-style steer is still running on the agent,
+              // cancel and wait for it to settle before clearing turn state so it
+              // cannot keep streaming orphaned chunks into the next turn.
+              if (midTurn.hasPendingSteers()) {
+                cancelRequested = true;
+                permissionBridge.cancelAll("the primary prompt failed");
+                await sendSessionCancel().catch(() => undefined);
+                await midTurn.drainSteers();
+              }
+              throw primaryError;
+            }
             turnPhase = "answered";
             // The verdict, taken once, the moment the agent answered. Client-side
             // accounting: an agent can report `end_turn` for a turn ADE cancelled,
@@ -1169,13 +1182,29 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
           && isInterrupted?.() !== true
         ) {
           try {
+            // Re-snapshot the session log baseline before sending the 404
+            // `continue` prompt so we do not re-read the first prompt's error step.
+            const resumedOutcomeCheck = dialect.turnOutcome
+              ? await dialect.turnOutcome({ sessionId, env: args.spawnPlan.env }).catch(() => null)
+              : null;
             permissionBridge.setTurnId(turnId);
             turnPhase = "prompting";
-            const resumed = await midTurn.followSteers(await connection.request<AcpPromptResponse>(
-              ACP_METHOD.sessionPrompt,
-              { sessionId, prompt: [textPromptBlock(failure.resumeWith)] },
-              { timeoutMs: ACP_PROMPT_NO_TIMEOUT },
-            ));
+            let resumed: AcpPromptResponse;
+            try {
+              resumed = await midTurn.followSteers(await connection.request<AcpPromptResponse>(
+                ACP_METHOD.sessionPrompt,
+                { sessionId, prompt: [textPromptBlock(failure.resumeWith)] },
+                { timeoutMs: ACP_PROMPT_NO_TIMEOUT },
+              ));
+            } catch (resumeError) {
+              if (midTurn.hasPendingSteers()) {
+                cancelRequested = true;
+                permissionBridge.cancelAll("the resumed prompt failed");
+                await sendSessionCancel().catch(() => undefined);
+                await midTurn.drainSteers();
+              }
+              throw resumeError;
+            }
             turnPhase = "answered";
             interrupted = cancelRequested || resumed?.stopReason === "cancelled" || isInterrupted?.() === true;
             // The resumed prompt's tokens belong to the same turn.
@@ -1183,8 +1212,8 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
               ...resumed,
               usage: mergeAcpPromptUsage(response?.usage, resumed?.usage),
             };
-            failure = outcomeCheck && !interrupted
-              ? await outcomeCheck(resumed).catch(() => null)
+            failure = resumedOutcomeCheck && !interrupted
+              ? await resumedOutcomeCheck(resumed).catch(() => null)
               : null;
           } finally {
             if (turnPhase === "prompting") turnPhase = "idle";
@@ -1297,6 +1326,10 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         return;
       }
       permissionBridge.cancelAll(reason);
+      if (turnPhase === "prompting" && !cancelRequested) {
+        cancelRequested = true;
+        await sendSessionCancel().catch(() => undefined);
+      }
       const closeBehavior = hasAcpSessionCapability(agentCapabilities, "close")
         ? behaviorOf(dialect.closeSession)
         : null;

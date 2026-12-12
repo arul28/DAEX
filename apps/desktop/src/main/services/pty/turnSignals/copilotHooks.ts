@@ -100,6 +100,12 @@ export function copilotHookTurnSignalFor(
   payload: Record<string, unknown>,
   now: number,
 ): CliTurnSignal | null {
+  if (event === "userPromptSubmitted" || event === "permissionRequest") {
+    // A new prompt or a new permission ask supersedes any earlier denied-approval
+    // hold so stale `approvedToolSince` cannot stick later turns in "Working".
+    state.approvedToolSince = null;
+    state.heldStopAt = null;
+  }
   if (event === "postToolUse") {
     if (state.approvedToolSince == null) return null;
     const heldStopAt = state.heldStopAt;

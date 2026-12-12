@@ -198,6 +198,11 @@ export function codexPermissionsStayWithinRoot(
   if (!codexApprovalPathStaysWithinRoot(root, permissionCwd)) return false;
   const permissionRecord = asRecord(permissions);
   if (!permissionRecord) return permissions == null;
+  // Fail closed on any non-filesystem escalation key (e.g. `network`, macOS
+  // entitlements) rather than treating absent `fileSystem` as contained.
+  for (const [key, value] of Object.entries(permissionRecord)) {
+    if (key !== "fileSystem" && value != null) return false;
+  }
   if (permissionRecord.fileSystem == null) return true;
   const fileSystemPermissions = asRecord(permissionRecord.fileSystem);
   return fileSystemPermissions
@@ -205,13 +210,147 @@ export function codexPermissionsStayWithinRoot(
     : false;
 }
 
-/** A command execution: its working directory plus any escalation it asks for. */
+const TRUSTED_SYSTEM_BIN_PREFIX = /^(\/(?:usr\/)?(?:local\/)?bin\/|\/opt\/homebrew\/bin\/|[a-z]:[\\/](?:windows|program files(?: \(x86\))?)[\\/])/i;
+const SHELL_WRAPPERS = new Set(["sh", "bash", "zsh", "dash", "pwsh", "powershell", "powershell.exe", "cmd", "cmd.exe"]);
+
+/** Split a shell command string into rough words while preserving quote concatenation. */
+function tokenizeCommandWords(command: string): { words: string[]; hasUnsafeExpansion: boolean } {
+  const words: string[] = [];
+  let current = "";
+  let inWord = false;
+  let quote: "'" | '"' | null = null;
+  let hasUnsafeExpansion = false;
+  const flush = () => {
+    if (!inWord) return;
+    words.push(current);
+    current = "";
+    inWord = false;
+  };
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else current += ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < command.length) {
+      inWord = true;
+      current += command[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (ch === "`" || (ch === "$" && command[i + 1] === "(")) {
+      hasUnsafeExpansion = true;
+    }
+    if (ch === "$" && i + 1 < command.length && /[A-Za-z_{]/.test(command[i + 1]!)) {
+      hasUnsafeExpansion = true;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      else current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inWord = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flush();
+      continue;
+    }
+    if (ch === ";" || ch === "|" || ch === "&" || ch === ">" || ch === "<") {
+      flush();
+      words.push(ch);
+      continue;
+    }
+    inWord = true;
+    current += ch;
+  }
+  flush();
+  return { words, hasUnsafeExpansion };
+}
+
+/**
+ * Inspect a shell command string for obvious escapes outside `root`:
+ * home-directory expansion (`~`), dynamic `$VAR`/`$(...)`/backtick expansion,
+ * parent-traversal (`..`) climbing outside `root`, or absolute paths outside `root`.
+ */
+function codexCommandTextStaysWithinRoot(root: string, cwd: string, command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed.length) return true;
+  const { words, hasUnsafeExpansion } = tokenizeCommandWords(trimmed);
+  if (hasUnsafeExpansion) return false;
+  let atCommandHead = true;
+  let currentCwd = cwd;
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i]!;
+    if (word === ";" || word === "|" || word === "&") {
+      atCommandHead = true;
+      continue;
+    }
+    if (word === ">" || word === "<") continue;
+    // Unwrap `bash -lc "<inner>"` / `/bin/zsh -lc "<inner>"` and inspect the inner script.
+    if (atCommandHead) {
+      const base = path.basename(word).toLowerCase();
+      if (SHELL_WRAPPERS.has(base)) {
+        const nextFlag = words[i + 1] ?? "";
+        const script = words[i + 2];
+        if (/^-[a-z]*c$/i.test(nextFlag) && typeof script === "string" && i + 3 === words.length) {
+          return codexCommandTextStaysWithinRoot(root, currentCwd, script);
+        }
+      }
+      if (base === "cd") {
+        const next = words[i + 1];
+        // Bare `cd` (or `cd -`) jumps to $HOME / OLDPWD outside the sandbox.
+        if (!next || next === ";" || next === "|" || next === "&" || next === "-") return false;
+        if (next === "~" || /^~[^/\\]*([/\\]|$)/.test(next)) return false;
+        const resolvedNext = path.isAbsolute(next) ? next : path.resolve(currentCwd, next);
+        if (!codexApprovalPathStaysWithinRoot(root, resolvedNext)) return false;
+        currentCwd = resolvedNext;
+        atCommandHead = false;
+        i += 1;
+        continue;
+      }
+    }
+    const isHead = atCommandHead;
+    atCommandHead = false;
+    // Strip leading `KEY=` or `--flag=` so paths in option values are inspected too.
+    const eqIndex = word.indexOf("=");
+    const candidate = eqIndex > 0 && !word.startsWith("/") && !word.startsWith(".")
+      ? word.slice(eqIndex + 1)
+      : word;
+    if (!candidate) continue;
+    // Home directory shorthand (`~`, `~/...`, `~user/...`) always escapes a sandbox root.
+    if (candidate === "~" || /^~[^/\\]*([/\\]|$)/.test(candidate)) return false;
+    // Relative parent traversal (`..`, `../...`, `a/../../...`).
+    if (candidate === ".." || /(^|[/\\])\.\.([/\\]|$)/.test(candidate)) {
+      if (!codexPermissionPathStaysWithinRoot(root, currentCwd, candidate)) return false;
+      continue;
+    }
+    // Absolute POSIX or Windows paths.
+    const isAbsolutePath = candidate.startsWith("/") || /^[A-Za-z]:[/\\]/.test(candidate) || candidate.startsWith("\\\\");
+    if (isAbsolutePath) {
+      if (candidate === "/dev/null") continue;
+      if (isHead && TRUSTED_SYSTEM_BIN_PREFIX.test(candidate)) continue;
+      if (!codexApprovalPathStaysWithinRoot(root, candidate)) return false;
+    }
+  }
+  return true;
+}
+
+/** A command execution: its working directory, command text, and any escalation it asks for. */
 export function codexCommandApprovalStaysWithinRoot(
   root: string,
   cwd: string | null | undefined,
   additionalPermissions: unknown,
+  command?: string | null,
 ): boolean {
   if (!codexApprovalPathStaysWithinRoot(root, cwd)) return false;
+  if (typeof command === "string" && command.trim().length > 0) {
+    const resolvedCwd = typeof cwd === "string" && cwd.trim().length ? cwd.trim() : root;
+    if (!codexCommandTextStaysWithinRoot(root, resolvedCwd, command)) return false;
+  }
   return additionalPermissions == null
     || codexPermissionsStayWithinRoot(root, cwd, additionalPermissions);
 }

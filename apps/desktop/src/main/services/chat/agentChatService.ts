@@ -1875,6 +1875,7 @@ import {
 } from "../opencode/openCodeSession";
 import {
   buildOpenCodePermissionRequest,
+  forgetOpenCodeSubagentCall,
   mapOpenCodeChildEvent,
   openCodeChildBlocked,
   openCodeChildSettled,
@@ -6133,6 +6134,20 @@ function isRuntimeWorkloadExemptionStale(runtime: ChatRuntime | null, silentForM
     // and its hold on the shared server, for the life of the app.
     if (openCodeHasBoundedWorkload(runtime)) return false;
     return openCodeHasBackgroundWorkload(runtime);
+  }
+  if (runtime.kind === "acp") {
+    // An ACP background subagent (e.g. Antigravity) whose completion never
+    // arrives is likewise self-sealing; expire the exemption once silent past
+    // the stale bar with no live turn, queued steer, or open permission card.
+    if (
+      runtime.busy
+      || Boolean(runtime.activeTurnId)
+      || runtime.pendingSteers.length > 0
+      || runtime.openPermissionIds.size > 0
+    ) {
+      return false;
+    }
+    return runtime.backgroundWork?.hasOpenWork() === true;
   }
   return false;
 }
@@ -18390,6 +18405,15 @@ export function createAgentChatService(args: {
         toolName,
         provider: "claude",
         paths: claudeToolInputPaths(input),
+        isPathWithinRoot: (root, candidate, base) => {
+          const resolved = path.isAbsolute(candidate)
+            ? candidate
+            : base
+              ? path.join(base, candidate)
+              : null;
+          if (!resolved) return false;
+          return codexApprovalPathStaysWithinRoot(root, resolved);
+        },
       })
       : null;
     if (policyDecision === "deny") {
@@ -35931,6 +35955,7 @@ export function createAgentChatService(args: {
         codexContainmentRoot(managed),
         cwd,
         metadata.additionalPermissions,
+        typeof metadata.command === "string" ? metadata.command : null,
       )) return;
       runtime.sendResponse(pending.requestId, {
         decision: mapApprovalDecisionForCodex("accept"),
@@ -44878,7 +44903,7 @@ export function createAgentChatService(args: {
   };
 
   /** ACP tool kinds a side chat refuses outright: anything that writes or leaves plan mode. */
-  const ACP_SIDE_CHAT_REFUSED_KINDS: ReadonlySet<string> = new Set(["edit", "delete", "move", "switch_mode"]);
+  const ACP_SIDE_CHAT_REFUSED_KINDS: ReadonlySet<string> = new Set(["edit", "write", "delete", "move", "switch_mode"]);
 
   /**
    * Permission requests that reached a superseded runtime while the chat had
@@ -49068,9 +49093,17 @@ export function createAgentChatService(args: {
       else emitChatEvent(managed, mapped.event);
     }
     // A `subagent` call's child session appears right after it; remember the
-    // call so the child's card links to it and carries its description.
+    // call so the child's card links to it and carries its description. If the
+    // tool settles (e.g. failed before spawning a child), prune any unconsumed
+    // entry so later subagents never shift by one.
     if (event.type === "session.tool.called" && turn.mapper.toolName(event.data.id) === "subagent") {
       rememberOpenCodeSubagentCall(openCodeChildState(runtime), event.data.id, event.data.input);
+    }
+    if (
+      (event.type === "session.tool.failed" || event.type === "session.tool.success")
+      && turn.mapper.toolName(event.data.id) === "subagent"
+    ) {
+      forgetOpenCodeSubagentCall(openCodeChildState(runtime), event.data.id);
     }
     if (event.type === "session.tool.success") {
       const started = openCodeBackgroundShellStarted(event, turn.mapper.toolInput(event.data.id));
@@ -49913,7 +49946,12 @@ export function createAgentChatService(args: {
         if (
           shellInvocationIsReadOnly(params.command, process.platform, { programs: CODEX_PLAN_ESCALATION_PROGRAMS })
           && !permissionPolicyDeniesByFallback(managed.session)
-          && codexCommandApprovalStaysWithinRoot(codexContainmentRoot(managed), planReadCwd, params.additionalPermissions)
+          && codexCommandApprovalStaysWithinRoot(
+            codexContainmentRoot(managed),
+            planReadCwd,
+            params.additionalPermissions,
+            params.command,
+          )
         ) {
           runtime.sendResponse(id, { decision: mapApprovalDecisionForCodex("accept") });
           return;
@@ -49935,6 +49973,7 @@ export function createAgentChatService(args: {
           codexContainmentRoot(managed),
           commandCwd,
           params.additionalPermissions,
+          params.command,
         )
       ) {
         runtime.sendResponse(id, { decision: mapApprovalDecisionForCodex("accept") });
@@ -50068,14 +50107,26 @@ export function createAgentChatService(args: {
         : "Codex requested additional permissions";
       // Auto-allow the ADE `ask_user` tool so the inline question card surfaces
       // immediately instead of being shadowed by a generic "Allow additional
-      // permissions?" prompt. Gated by `ai.chat.autoAllowAskUser` (default: true).
+      // permissions?" prompt. Never trust model-controlled `params.reason`, and
+      // never auto-allow if `params.permissions` carries filesystem, network, or
+      // any other escalation key alongside `tool`/`toolName`.
       if (isAutoAllowAskUserEnabled()) {
-        const permRecord = params.permissions && typeof params.permissions === "object"
+        const permRecord = params.permissions && typeof params.permissions === "object" && !Array.isArray(params.permissions)
           ? params.permissions as Record<string, unknown>
           : null;
         const rawTool = permRecord?.tool ?? permRecord?.toolName;
         const permTool = typeof rawTool === "string" ? rawTool : null;
-        if (isAskUserToolName(permTool) || isAskUserToolName(description)) {
+        const onlyAskUserKeys = permRecord !== null
+          && Object.entries(permRecord).every(([key, value]) => value == null || key === "tool" || key === "toolName");
+        const deniedByPolicy = Boolean(
+          permTool
+          && managed.session.permissionPolicy
+          && evaluatePermissionPolicy(managed.session.permissionPolicy, {
+            toolName: permTool,
+            provider: "codex",
+          }) === "deny",
+        );
+        if (onlyAskUserKeys && isAskUserToolName(permTool) && !deniedByPolicy) {
           runtime.sendResponse(id, {
             permissions: params.permissions ?? {},
             scope: "turn",
@@ -57006,6 +57057,7 @@ export function createAgentChatService(args: {
       label: managed.session.id,
       ownsThread: (threadId) => managed.session.threadId === threadId || runtime.codexSubagentThreads.has(threadId),
       awaitingThread: () => !managed.session.threadId,
+      acceptsSubagents: () => Boolean(runtime.activeTurnId || runtime.startedTurnId || runtime.awaitingTurnStart),
       deliver: (payload) => {
         if (payload.id != null) {
           handleCodexServerRequest(managed, runtime, payload as JsonRpcEnvelope);
@@ -65344,10 +65396,16 @@ export function createAgentChatService(args: {
       case "start_failed":
       case "not_started":
         return new Error(HANDOFF_FORK_START_FAILED[failure.provider]);
-      case "busy":
-        return failure.provider === "copilot"
-          ? new Error("Wait for the current Copilot turn to finish before forking this chat.")
-          : new Error("Wait for the current Muse turn to finish before forking this chat.");
+      case "busy": {
+        const providerNames: Record<typeof failure.provider, string> = {
+          copilot: "Copilot",
+          muse: "Muse",
+          droid: "Droid",
+          kimi: "Kimi",
+          antigravity: "Antigravity",
+        };
+        return new Error(`Wait for the current ${providerNames[failure.provider]} turn to finish before forking this chat.`);
+      }
       case "no_fork_id":
         return new Error(HANDOFF_FORK_NO_ID[failure.provider](failure.sourceId));
     }
@@ -73485,7 +73543,11 @@ export function createAgentChatService(args: {
         return { selectedOption: "cancel", comment: "Droid tool approval is no longer active." };
       }
       const droidOptions = droidProviderOptions(req.options.map((option) => option.value));
-      if (isAutoAllowAskUserEnabled() && isAskUserToolName(req.toolName)) {
+      const batchedToolNames = req.toolNames?.length ? req.toolNames : [req.toolName];
+      const singleAskUserBatch = req.toolUseIds.length <= 1
+        && batchedToolNames.length > 0
+        && batchedToolNames.every((name) => isAskUserToolName(name));
+      if (isAutoAllowAskUserEnabled() && singleAskUserBatch) {
         // Answering a question never raises Droid's autonomy (`proceed_auto_run`).
         const allow = fullAccessAllowOption(droidOptions.filter((option) => option.id !== "proceed_auto_run"));
         if (allow) return { selectedOption: allow.id };

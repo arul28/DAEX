@@ -123,6 +123,16 @@ describe("codexCommandApprovalStaysWithinRoot", () => {
     expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, {
       fileSystem: { write: [path.join(SANDBOX, "x.txt")] },
     })).toBe(true);
+    // Network escalation or commands targeting paths outside sandboxRoot: refused.
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, {
+      network: { enabled: true },
+    })).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "ls")).toBe(true);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cat ~/.ssh/id_rsa")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, `rm -rf ${OUTSIDE}`)).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, "cat ../elsewhere/secret.txt")).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, SANDBOX, null, `echo x >${path.join(OUTSIDE, "pwn")}`)).toBe(false);
+    expect(codexCommandApprovalStaysWithinRoot(SANDBOX, path.join(SANDBOX, "app"), null, "cd .. && cd .. && ls")).toBe(false);
   });
 });
 
@@ -174,8 +184,9 @@ describe("codexPermissionsStayWithinRoot", () => {
     })).toBe(false);
   });
 
-  it("accepts an absent permissions payload and refuses a malformed one", () => {
+  it("accepts an absent permissions payload and refuses a malformed or non-filesystem one", () => {
     expect(codexPermissionsStayWithinRoot(SANDBOX, SANDBOX, null)).toBe(true);
     expect(codexPermissionsStayWithinRoot(SANDBOX, SANDBOX, "nonsense")).toBe(false);
+    expect(codexPermissionsStayWithinRoot(SANDBOX, SANDBOX, { network: { enabled: true } })).toBe(false);
   });
 });

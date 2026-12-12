@@ -20,7 +20,9 @@ export type OscTurnReport = { state: string; kind: string | null };
  * not yet checked live, so any other word is ignored and the heuristic stays.
  * A `blocked` report may be a question or an approval, so it names neither.
  */
-export function antigravityOscTurnSignal(state: string): CliTurnSignal | null {
+export function antigravityOscTurnSignal(stateOrReport: string | OscTurnReport): CliTurnSignal | null {
+  const state = typeof stateOrReport === "string" ? stateOrReport : stateOrReport.state;
+  const kind = typeof stateOrReport === "string" ? null : stateOrReport.kind;
   switch (state) {
     case "working":
       return { kind: "working" };
@@ -32,6 +34,9 @@ export function antigravityOscTurnSignal(state: string): CliTurnSignal | null {
     case "idle":
       return { kind: "ended", reason: "interrupted" };
     case "blocked":
+      if (kind === "permission") return { kind: "needs-input", message: "Antigravity is waiting for your approval", prompt: "approval" };
+      if (kind === "question") return { kind: "needs-input", message: "Antigravity is asking you a question", prompt: "question" };
+      if (kind === "auth") return { kind: "needs-input", message: "Antigravity needs you to sign in" };
       return { kind: "needs-input", message: "Antigravity is waiting for you" };
     default:
       return null;
@@ -103,7 +108,7 @@ type OscTurnMapper = {
 /** The three OSC 7501 readers, by the source each reports as. */
 const OSC_TURN_MAPPERS: Readonly<Record<"codex" | "antigravity" | "vendor", OscTurnMapper>> = {
   codex: { source: "codex-osc", map: (report) => codexOscTurnSignal(report.state) },
-  antigravity: { source: "antigravity-osc", map: (report) => antigravityOscTurnSignal(report.state) },
+  antigravity: { source: "antigravity-osc", map: (report) => antigravityOscTurnSignal(report) },
   vendor: { source: "vendor-osc", map: (report, toolType) => vendorOscTurnSignal(report, VENDOR_OSC_TURN_CLIS[toolType]!) },
 };
 

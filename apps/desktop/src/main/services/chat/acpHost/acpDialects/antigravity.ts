@@ -403,7 +403,12 @@ export const antigravityDialect = defineAcpDialect({
   // `default`, which asks: never a broader posture than the user picked.
   // Plan is the exception: `default` lets edits through once approved, so a
   // refused Plan stops the chat instead of falling back.
-  modeSetupRequired: (nativeMode) => nativeMode === "plan",
+  // Plan is required because `default` lets edits through once approved; on a
+  // resumed/loaded session, `default` is also required because the stored
+  // session may have previously run in `auto` or `accept-edits`, so failing
+  // to downgrade back to `default` must never fail open.
+  modeSetupRequired: (nativeMode, context) =>
+    nativeMode === "plan" || (nativeMode === "default" && context?.entryMode !== "new"),
   nativeModeValue: (mode) => {
     switch (mode) {
       case "plan":

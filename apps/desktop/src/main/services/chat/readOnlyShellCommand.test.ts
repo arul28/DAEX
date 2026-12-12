@@ -217,6 +217,13 @@ describe("shellCommandIsReadOnly (bash)", () => {
     ["strings -as .", false],
     ["strings /s .", false],
     ["strings -n 8 build/app.bin", true],
+    // Clustered short flags must not bypass git -O (command execution) or gh api mutations.
+    ["git grep -nOsh pattern file.txt", false],
+    ["git grep -lObash pattern file.txt", false],
+    ["gh api -iX DELETE repos/owner/repo/issues/1", false],
+    ["gh api -if body=hi repos/owner/repo/issues/1/comments", false],
+    ["gh api -iF query='mutation {}' graphql", false],
+    ["gh api -i repos/owner/repo", true],
     ["echo \"unterminated", false],
     ["", false],
   ])("%j is read-only: %s", (command, readOnly) => {

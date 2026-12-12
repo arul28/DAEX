@@ -9005,21 +9005,13 @@ export function AgentChatPane({
       || activeProviderConnection.provider === "muse"
     ),
   );
-  const cliRuntimeTitle = activeProviderConnection?.provider === "claude"
-    ? "Claude runtime"
-    : activeProviderConnection?.provider === "cursor"
-      ? "Cursor runtime"
-      : activeProviderConnection?.provider === "droid"
-        ? "Droid runtime"
-      : activeProviderConnection?.provider === "muse"
-        ? "Muse runtime"
-      : "Codex runtime";
+  const activeProviderId = activeProviderConnection?.provider;
+  const cliRuntimeTitle = activeProviderId && activeProviderId in PROVIDER_DISPLAY_NAME
+    ? `${PROVIDER_DISPLAY_NAME[activeProviderId as keyof typeof PROVIDER_DISPLAY_NAME]} runtime`
+    : "Codex runtime";
   // The same provider split as the title, as a ProviderLogo family.
-  const cliRuntimeLogoFamily = activeProviderConnection?.provider === "claude"
-    || activeProviderConnection?.provider === "cursor"
-    || activeProviderConnection?.provider === "droid"
-    || activeProviderConnection?.provider === "muse"
-    ? activeProviderConnection.provider
+  const cliRuntimeLogoFamily = activeProviderId && activeProviderId in PROVIDER_DISPLAY_NAME
+    ? activeProviderId
     : "codex";
   const cliRuntimeBody = activeProviderConnection?.blocker
     ?? (activeProviderConnection?.provider === "droid"

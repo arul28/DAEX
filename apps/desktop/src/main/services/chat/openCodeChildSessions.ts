@@ -81,6 +81,12 @@ export function rememberOpenCodeSubagentCall(state: OpenCodeChildSessions, callI
   state.pendingSubagentCalls.push({ callId, description });
 }
 
+/** Remove a pending `subagent` call that settled without creating a child session. */
+export function forgetOpenCodeSubagentCall(state: OpenCodeChildSessions, callId: string): void {
+  const index = state.pendingSubagentCalls.findIndex((entry) => entry.callId === callId);
+  if (index >= 0) state.pendingSubagentCalls.splice(index, 1);
+}
+
 /** Track a new child session. Null when it is already tracked. */
 export function openCodeChildStarted(
   state: OpenCodeChildSessions,
@@ -88,7 +94,19 @@ export function openCodeChildStarted(
   turnId: string,
 ): Extract<AgentChatEvent, { type: "subagent_started" }> | null {
   if (state.subagents.has(child.sessionID)) return null;
-  const call = child.parentID === state.parentSessionId ? state.pendingSubagentCalls.shift() : undefined;
+  const knownCallId = state.callForChild(child.sessionID);
+  let call: OpenCodeSubagentCall | undefined;
+  if (child.parentID === state.parentSessionId) {
+    if (knownCallId) {
+      const matchIndex = state.pendingSubagentCalls.findIndex((entry) => entry.callId === knownCallId);
+      if (matchIndex >= 0) {
+        call = state.pendingSubagentCalls.splice(matchIndex, 1)[0];
+      }
+    }
+    if (!call && !knownCallId) {
+      call = state.pendingSubagentCalls.shift();
+    }
+  }
   const model = child.model?.providerID && child.model.id ? `${child.model.providerID}/${child.model.id}` : null;
   const description = call?.description ?? (child.agent ? `${child.agent} subagent` : "Subagent");
   state.subagents.set(child.sessionID, {
@@ -103,7 +121,7 @@ export function openCodeChildStarted(
   return {
     type: "subagent_started",
     taskId: child.sessionID,
-    parentToolUseId: call?.callId ?? null,
+    parentToolUseId: knownCallId ?? call?.callId ?? null,
     description,
     turnId,
     ...(model ? { model } : {}),

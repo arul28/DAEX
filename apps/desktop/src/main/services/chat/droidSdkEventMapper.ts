@@ -32,6 +32,8 @@ export type DroidSdkEventMapperState = {
   servedModelId?: string;
   /** Inputs of web tools (WebSearch/FetchUrl) by tool-use id, read when their result lands. */
   webToolInputsByUseId?: Map<string, unknown>;
+  /** Running shell command metadata by tool-use id so progress/results update the `command` row. */
+  runningCommandsByUseId?: Map<string, { command: string; cwd: string }>;
 };
 
 export function createDroidSdkEventMapperState(): DroidSdkEventMapperState {
@@ -401,10 +403,12 @@ export function mapDroidSdkMessageToChatEvents(
       }
       const command = extractCommand(input);
       if (command) {
+        const cwd = extractCwd(input, meta.cwd);
+        (meta.state.runningCommandsByUseId ??= new Map()).set(toolUseId, { command, cwd });
         return [{
           type: "command",
           command,
-          cwd: extractCwd(input, meta.cwd),
+          cwd,
           output: "",
           itemId: toolUseId,
           turnId,
@@ -424,6 +428,18 @@ export function mapDroidSdkMessageToChatEvents(
       const toolUseId = readString(record.toolUseId) ?? `droid-tool-${Date.now()}`;
       const tool = readString(record.toolName) ?? meta.state.toolNamesByUseId.get(toolUseId) ?? "tool";
       const content = readString(record.content) ?? summarize(record.update);
+      const runningCommand = meta.state.runningCommandsByUseId?.get(toolUseId);
+      if (runningCommand) {
+        return [{
+          type: "command",
+          command: runningCommand.command,
+          cwd: runningCommand.cwd,
+          output: content,
+          itemId: toolUseId,
+          turnId,
+          status: "running",
+        }];
+      }
       return [{
         type: "tool_result",
         tool,
@@ -438,6 +454,19 @@ export function mapDroidSdkMessageToChatEvents(
       const toolUseId = readString(record.toolUseId) ?? `droid-tool-${Date.now()}`;
       const tool = readString(record.toolName) ?? meta.state.toolNamesByUseId.get(toolUseId) ?? "tool";
       const status = toolResultStatus(record);
+      const runningCommand = meta.state.runningCommandsByUseId?.get(toolUseId);
+      if (runningCommand) {
+        meta.state.runningCommandsByUseId?.delete(toolUseId);
+        return [{
+          type: "command",
+          command: runningCommand.command,
+          cwd: runningCommand.cwd,
+          output: readString(record.content) ?? summarize(record.content),
+          itemId: toolUseId,
+          turnId,
+          status,
+        }];
+      }
       const webInput = meta.state.webToolInputsByUseId?.get(toolUseId);
       meta.state.webToolInputsByUseId?.delete(toolUseId);
       const sources = status === "completed" && (isWebSearchToolName(tool) || isWebFetchToolName(tool))

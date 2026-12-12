@@ -861,7 +861,9 @@ export type AcpDialectBase = {
    * or only for the native modes this names (a mode whose fallback would be
    * broader than the one picked).
    */
-  readonly modeSetupRequired?: boolean | ((nativeModeValue: string) => boolean);
+  readonly modeSetupRequired?:
+    | boolean
+    | ((nativeModeValue: string, context?: { entryMode: "new" | "resume" | "load"; initialModeId: string | null }) => boolean);
 
   /**
    * True when the agent has no full-access mode of its own: ADE's Full access
@@ -1092,6 +1094,7 @@ export type AcpDialectBase = {
    */
   readonly postSessionNewNotifications: (args: {
     sessionId: AcpSessionId;
+    permissionMode?: string;
   }) => AcpOutboundNotification[];
 
   /**
