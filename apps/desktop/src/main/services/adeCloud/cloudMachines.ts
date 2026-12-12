@@ -621,7 +621,10 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
      * the account can't be read or an older server has no status read.
      */
     computerStatus: async (instanceId: string): Promise<CloudComputerStatus | null> => {
-      const client = await deps.client().catch(() => null);
+      const client = await deps.client().catch((error: unknown) => {
+        logger.warn?.("cloud.computer_status_client_failed", { error: getErrorMessage(error) });
+        return null;
+      });
       return client?.computerStatus ? await client.computerStatus(instanceId) : null;
     },
     /**

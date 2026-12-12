@@ -26,7 +26,7 @@ import { MARKETING_FEATURES } from "../../lib/marketingAnalytics";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 type OpenTarget =
-  | { kind: "lane"; laneId: string; envelope?: OpenEnvelope; ownership?: OpenOwnership }
+  | { kind: "lane"; laneId: string; envelope?: OpenEnvelope; ownership?: OpenOwnership; accountProjectId?: string }
   | {
       kind: "session";
       sessionId: string;
@@ -35,15 +35,16 @@ type OpenTarget =
       offset?: number;
       envelope?: OpenEnvelope;
       ownership?: OpenOwnership;
+      accountProjectId?: string;
       /** A chat no project owns (personal, a scout's): its computer alone, as the phone reads it. */
       accountMachineKey?: string;
     }
   | { kind: "file"; path: string; line?: number; laneId?: string }
   | { kind: "commit"; sha: string; laneId?: string; envelope?: OpenEnvelope }
   | { kind: "artifact"; artifactId: string; envelope?: OpenEnvelope }
-  | { kind: "automation-run"; ruleId: string; runId: string; sessionId?: string; ownership?: OpenOwnership }
+  | { kind: "automation-run"; ruleId: string; runId: string; sessionId?: string; ownership?: OpenOwnership; accountProjectId?: string }
   | { kind: "branch"; repo: string; branch: string; pr?: number }
-  | { kind: "pr"; repo?: string; number: number; tab?: string; ownership?: OpenOwnership }
+  | { kind: "pr"; repo?: string; number: number; tab?: string; ownership?: OpenOwnership; accountProjectId?: string }
   | { kind: "linear-issue"; issueIdentifier: string; branch?: string }
   | { kind: "settings"; entryId: string; machineId?: string }
   | { kind: "lane-share"; grantId: string }
@@ -124,16 +125,31 @@ function readSessionMachineHint(params: URLSearchParams): string | null {
   return key && key.length <= 128 && !MACHINE_ID_BAD_RE.test(key) ? key : null;
 }
 
+/**
+ * The account project a link names (`ap_` and 32 hex), with or without the
+ * pair; the app picks that project's copy. `null` for a bad value (a broken
+ * link, as ADE reads it), undefined for none.
+ */
+function readAccountProjectId(params: URLSearchParams): string | undefined | null {
+  const raw = params.get("accountProjectId");
+  if (raw == null) return undefined;
+  return /^ap_[0-9a-f]{32}$/.test(raw.trim()) ? raw.trim() : null;
+}
+
 function parseQuery(search: string): OpenTarget {
   const params = new URLSearchParams(search);
   const type = (params.get("type") ?? "").toLowerCase();
   const machineHint = type === "session" ? readSessionMachineHint(params) : null;
   const read = machineHint ? undefined : readOwnership(params);
-  if (read === null && (type === "lane" || type === "session" || type === "pr")) return { kind: "unknown" };
+  const accountProject = readAccountProjectId(params);
+  const owned = type === "lane" || type === "session" || type === "pr" || type === "automation-run";
+  if ((read === null && type !== "automation-run" && owned) || (accountProject === null && owned)) return { kind: "unknown" };
   const ownership = read ?? undefined;
+  const accountProjectId = accountProject ?? undefined;
+  const withAccountProject = accountProjectId ? { accountProjectId } : {};
   if (type === "lane") {
     const laneId = params.get("id") ?? "";
-    if (laneId) return { kind: "lane", laneId, envelope: readEnvelope(params), ownership };
+    if (laneId) return { kind: "lane", laneId, envelope: readEnvelope(params), ownership, ...withAccountProject };
   }
   if (type === "session") {
     const sessionId = params.get("id") ?? "";
@@ -149,6 +165,7 @@ function parseQuery(search: string): OpenTarget {
         ...(offset != null ? { offset } : {}),
         envelope: readEnvelope(params),
         ownership,
+        ...withAccountProject,
         ...(machineHint ? { accountMachineKey: machineHint } : {}),
       };
     }
@@ -184,6 +201,7 @@ function parseQuery(search: string): OpenTarget {
         runId,
         ...(sessionId ? { sessionId } : {}),
         ...(ownership ? { ownership } : {}),
+        ...withAccountProject,
       };
     }
   }
@@ -201,13 +219,14 @@ function parseQuery(search: string): OpenTarget {
     const repo = params.get("repo") ?? "";
     const number = positiveInteger(params.get("number"));
     const tab = (params.get("tab") ?? "").trim();
-    if (number && (repo.includes("/") || ownership)) {
+    if (number && (repo.includes("/") || ownership || accountProjectId)) {
       return {
         kind: "pr",
         ...(repo.includes("/") ? { repo } : {}),
         number,
         ...(tab ? { tab } : {}),
         ...(ownership ? { ownership } : {}),
+        ...withAccountProject,
       };
     }
   }
@@ -253,7 +272,7 @@ function buildAdeUrl(target: OpenTarget): string | null {
   switch (target.kind) {
     case "lane": {
       const base = `${LINK_SCHEME}://lane/${encodeURIComponent(target.laneId)}`;
-      return appendQuery(base, [...envelopeEntries(target.envelope), ...ownershipEntries(target.ownership)]);
+      return appendQuery(base, [...envelopeEntries(target.envelope), ...ownershipEntries(target.ownership, target.accountProjectId)]);
     }
     case "session": {
       const base = `${LINK_SCHEME}://session/${encodeURIComponent(target.sessionId)}`;
@@ -262,7 +281,7 @@ function buildAdeUrl(target: OpenTarget): string | null {
         ["event", target.event],
         ["offset", target.offset],
         ...envelopeEntries(target.envelope),
-        ...ownershipEntries(target.ownership),
+        ...ownershipEntries(target.ownership, target.accountProjectId),
         ["accountMachineKey", target.ownership ? undefined : target.accountMachineKey],
       ]);
     }
@@ -286,7 +305,7 @@ function buildAdeUrl(target: OpenTarget): string | null {
     }
     case "automation-run": {
       const base = `${LINK_SCHEME}://automation-run/${encodeURIComponent(target.ruleId)}/${encodeURIComponent(target.runId)}`;
-      return appendQuery(base, [["session", target.sessionId], ...ownershipEntries(target.ownership)]);
+      return appendQuery(base, [["session", target.sessionId], ...ownershipEntries(target.ownership, target.accountProjectId)]);
     }
     case "branch": {
       const [owner, name] = target.repo.split("/");
@@ -299,7 +318,7 @@ function buildAdeUrl(target: OpenTarget): string | null {
       const base = owner && name
         ? `${LINK_SCHEME}://pr/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${target.number}`
         : `${LINK_SCHEME}://pr/${target.number}`;
-      return appendQuery(base, [["tab", target.tab], ...ownershipEntries(target.ownership)]);
+      return appendQuery(base, [["tab", target.tab], ...ownershipEntries(target.ownership, target.accountProjectId)]);
     }
     case "linear-issue": {
       const base = `${LINK_SCHEME}://linear-issue/${encodeURIComponent(target.issueIdentifier)}`;
@@ -330,14 +349,17 @@ function envelopeEntries(envelope: OpenEnvelope | undefined): Array<[string, str
   ];
 }
 
-function ownershipEntries(ownership: OpenOwnership | undefined): Array<[string, string | undefined]> {
-  return ownership
-    ? [
-        ["accountMachineKey", ownership.accountMachineKey],
-        ["projectId", ownership.projectId],
-        ["projectRoot", ownership.projectRoot],
-      ]
-    : [];
+function ownershipEntries(ownership: OpenOwnership | undefined, accountProjectId?: string): Array<[string, string | undefined]> {
+  return [
+    ...(ownership
+      ? [
+          ["accountMachineKey", ownership.accountMachineKey],
+          ["projectId", ownership.projectId],
+          ["projectRoot", ownership.projectRoot],
+        ] satisfies Array<[string, string | undefined]>
+      : []),
+    ["accountProjectId", accountProjectId],
+  ];
 }
 
 function appendQuery(base: string, entries: Array<[string, string | number | undefined]>): string {

@@ -109,8 +109,8 @@ import {
   routedToLocation,
   routedToScout,
   restingCloudChatLocation,
+  linkOwnershipForMatches,
   type ChatLocateReport,
-  type ChatLocation,
 } from "./cliChatLocate";
 // Lazy loaders for heavy CLI-only subcommand modules so `cli.cjs serve` (DAEX Brain)
 // skips evaluating them at startup.
@@ -228,7 +228,7 @@ import { DEMO_STEP_MAX_CHARS, parseDemoStepFocus } from "../../desktop/src/share
 import { SCENE_PREVIEW_WIDTH } from "../../desktop/src/shared/scenePreview";
 import { quoteShellArg } from "../../desktop/src/shared/shell";
 import { isProjectNotRegisteredError } from "./services/projects/projectRegistrationRefusal";
-import type { MachineHealthPlan, MachineHealthSource } from "./cliCloudHealth";
+import { MACHINE_HEALTH_DEFAULT_WAIT_MS, MACHINE_HEALTH_MAX_WAIT_MS, type MachineHealthPlan, type MachineHealthSource } from "./cliCloudHealth";
 import type { MachineWorkCopy } from "./cliRemoteWork";
 import { machineVersionsDrift } from "../../desktop/src/shared/machineVersions";
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
@@ -1676,6 +1676,13 @@ export type CliConnection = {
 };
 
 export class CliUsageError extends Error {}
+
+/**
+ * The brain does not have this folder as a project and was asked only to look
+ * it up (`requireRegistered`). Never retried on an in-process runtime, which
+ * would make the folder a project anyway.
+ */
+export class CliProjectNotRegisteredError extends CliUsageError {}
 
 /**
  * Re-dress an error a shared validator threw as the usage error the CLI answers
@@ -8100,7 +8107,8 @@ function readGlobalValueFlag(
 const GLOBAL_VALUE_FLAG_HANDLERS: Record<CliGlobalValueFlag, (options: GlobalOptions, value: string) => void> = {
   "--project-root": (options, value) => {
     const resolved = resolveCliPathArg(value);
-    // A folder always wins, so `--project-root src/app` keeps working; an
+    // A folder always wins (it must be a project here: the brain never adds
+    // one on its own), so `--project-root src/app` names that folder; an
     // account project id or `owner/name` with no such folder names the
     // account's project, and a local id (`project_<24 hex>`) a project of the
     // machine's registry (both resolved in `applyAccountProjectSelector`).
@@ -18381,7 +18389,9 @@ async function runChatHereThenElsewhere(
     try {
       local = await runParsedCli(parsed);
     } catch (error) {
-      if (!isChatNotFoundError(error)) {
+      // A folder that is no project here (a clone with a committed `.ade`) may
+      // still name a chat that lives elsewhere: look it up before refusing.
+      if (!isChatNotFoundError(error) && !(error instanceof CliProjectNotRegisteredError)) {
         chatLookupPending = false;
         throw error;
       }
@@ -24604,12 +24614,14 @@ function buildCloudPlan(args: string[]): CliPlan {
       const waitRaw = readValue(args, ["--timeout"]);
       const wait = readFlag(args, ["--wait"]);
       if (waitRaw != null && !wait) throw new CliUsageError("daex cloud wake <machine> --wait --timeout 5m (--timeout goes with --wait).");
-      if (wait) return machineHealthPlan(target(), "cloud-wake", waitRaw);
-      return cloudStep("wake", "wake", { machine: target() }, "cloud-result", true);
+      if (!wait) return cloudStep("wake", "wake", { machine: target() }, "cloud-result", true);
+      const waitMs = waitRaw == null ? MACHINE_HEALTH_DEFAULT_WAIT_MS : parseSnoozeDurationMs(waitRaw);
+      if (!Number.isFinite(waitMs) || waitMs <= 0) throw new CliUsageError("daex cloud wake <machine> --wait --timeout <duration> (e.g. 90s, 5m; at most 30m).");
+      return machineHealthPlan(target(), "cloud-wake", Math.min(waitMs, MACHINE_HEALTH_MAX_WAIT_MS));
     }
     case "health":
     case "doctor":
-      return machineHealthPlan(target(), "cloud-health", null);
+      return machineHealthPlan(target(), "cloud-health");
     // An agent's Index search on ADE Cloud Free: a Sponsored card in its chat, nothing installed.
     case "recommend": {
       const need = readValue(args, ["--need"]) ?? firstPositional(args);
@@ -24768,14 +24780,8 @@ function buildCloudPlan(args: string[]): CliPlan {
   }
 }
 
-/** `cloud health`, `cloud wake --wait` and `doctor --machine`: one read of another computer, waiting up to `--timeout` for a wake. */
-function machineHealthPlan(machine: string, source: MachineHealthSource, timeout: string | null): MachineHealthPlan {
-  let waitMs = 0;
-  if (source === "cloud-wake") {
-    waitMs = timeout == null ? 5 * 60_000 : parseSnoozeDurationMs(timeout);
-    if (!Number.isFinite(waitMs) || waitMs <= 0) throw new CliUsageError("daex cloud wake <machine> --wait --timeout <duration> (e.g. 90s, 5m; at most 30m).");
-    waitMs = Math.min(waitMs, 30 * 60_000);
-  }
+/** `cloud health`, `cloud wake --wait` and `doctor --machine`: one read of another computer; `waitMs` only for a wake. */
+function machineHealthPlan(machine: string, source: MachineHealthSource, waitMs = 0): MachineHealthPlan {
   return { kind: "machine-health", machine, source, waitMs };
 }
 
@@ -28080,9 +28086,13 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     };
   }
   if (primary === "doctor") {
-    // `--machine <name>`: another computer's health, read-only (`cliCloudHealth.ts`).
-    const machine = readValue(args, ["--machine"])?.trim();
-    if (machine) return machineHealthPlan(machine, "doctor", null);
+    // `--machine <name>`: another computer's health, read-only (`cliCloudHealth.ts`). One machine at a time.
+    if (readFlag(args, ["--all-machines"])) throw new CliUsageError("daex doctor reads one other machine: daex doctor --machine <name>.");
+    const machine = readValue(args, ["--machine"]);
+    if (machine != null) {
+      if (!machine.trim() || machine.includes(",")) throw new CliUsageError("daex doctor --machine <name> (one machine, as daex machines list names it).");
+      return machineHealthPlan(machine.trim(), "doctor");
+    }
     return {
       kind: "doctor",
       online: readFlag(args, ["--online"]),
@@ -30166,11 +30176,10 @@ function stepOnlyReads(step: InvocationStep): boolean {
 }
 
 /**
- * Whether a plan may register this folder as a project before it runs.
- * Read-only commands in a plain folder are refused instead: reading never
- * made a project, and a hidden one left behind broke later commands when its
- * `.daex` was deleted. Commands that make something (`expo init`, `chat new`)
- * still register the folder, as before.
+ * A read-only command in a plain folder, refused before any brain is asked
+ * (the brain refuses every folder no person added anyway: `requireRegistered`).
+ * Reading never made a project, and a hidden one left behind broke later
+ * commands when its `.daex` was deleted.
  */
 export function readOnlyPlainFolderRefusal(plan: CliPlan & { kind: "execute" }, projectRoot: string): string | null {
   if (!shouldAutoRegisterProjectForPlan(plan)) return null;
@@ -30186,16 +30195,21 @@ export function readOnlyPlainFolderRefusal(plan: CliPlan & { kind: "execute" }, 
  * `ADE_PROJECT_ROOT` and the caller named another brain (`--socket`), says
  * that too: the usual cause is a lane shell pointed at a dev brain.
  */
-export function projectNotRegisteredMessage(input: {
+function projectNotRegisteredMessage(input: {
   projectRoot: string;
   endpoint: string | null;
   inheritedRoot: boolean;
 }): string {
-  const socketArg = input.endpoint ? ` --socket ${quoteShellArg(input.endpoint)}` : "";
-  const add = `${BRAND.CLI}${socketArg} projects add ${quoteShellArg(input.projectRoot)}`;
-  if (input.inheritedRoot && input.endpoint) {
-    return `ADE_PROJECT_ROOT (inherited from this shell) names ${input.projectRoot}, which the ${BRAND.NAME} brain at ${input.endpoint} does not have as a project, so ${BRAND.NAME} did not register it there. `
+  // A `tcp://…?token=…` endpoint carries its bearer token: never print it.
+  const endpoint = input.endpoint?.replace(/[?#].*$/, "").replace(/\/\/[^/@]*@/, "//") || null;
+  const add = `${BRAND.CLI}${endpoint ? ` --socket ${quoteShellArg(endpoint)}` : ""} projects add ${quoteShellArg(input.projectRoot)}`;
+  if (input.inheritedRoot && endpoint) {
+    return `ADE_PROJECT_ROOT (inherited from this shell) names ${input.projectRoot}, which the ${BRAND.NAME} brain at ${endpoint} does not have as a project, so ${BRAND.NAME} did not register it there. `
       + `Run from the project you mean (or pass --project-root <folder>), or add it there on purpose: ${add}`;
+  }
+  // The home folder is never a project: there is nothing to add.
+  if (pathsEqual(input.projectRoot, os.homedir())) {
+    return `${input.projectRoot} is your home folder, not a ${BRAND.NAME} project. Run this from a project folder (or pass --project-root <folder>).`;
   }
   return `${input.projectRoot} is not a ${BRAND.NAME} project yet, and ${BRAND.NAME} only adds a project when you ask. `
     + `Add it (the same steps as in the app): ${add}, or run this from a project folder (--project-root <folder>).`;
@@ -30206,7 +30220,7 @@ export function projectNotRegisteredMessage(input: {
  * in belongs to a different project: the command uses the inherited one,
  * which a caller pointing `--socket` at another brain rarely means.
  */
-export function inheritedProjectRootConflict(options: Pick<GlobalOptions, "projectRoot">, cwd = process.cwd()): { inherited: string; here: string } | null {
+function inheritedProjectRootConflict(options: Pick<GlobalOptions, "projectRoot">, cwd = process.cwd()): { inherited: string; here: string } | null {
   if (options.projectRoot != null) return null;
   const envRoot = process.env.ADE_PROJECT_ROOT?.trim();
   if (!envRoot) return null;
@@ -30982,7 +30996,7 @@ async function resolveDesktopSocketProjectId(
     return isRecord(registered) ? asString(registered.projectId) : null;
   } catch (error) {
     if (isProjectNotRegisteredError(error)) {
-      throw new CliUsageError(projectNotRegisteredMessage({ projectRoot, endpoint: connection.socketPath ?? null, inheritedRoot: false }));
+      throw new CliProjectNotRegisteredError(projectNotRegisteredMessage({ projectRoot, endpoint: connection.socketPath ?? null, inheritedRoot: false }));
     }
     // A genuinely legacy desktop socket has no `projects.add` at all, and
     // staying a pass-through is correct there. Anything else — a permission
@@ -31092,7 +31106,7 @@ async function createConnection(
           automaticProjectRegistrationParams(roots.projectRoot),
         ).catch((error: unknown) => {
           if (!isProjectNotRegisteredError(error)) throw error;
-          throw new CliUsageError(projectNotRegisteredMessage({
+          throw new CliProjectNotRegisteredError(projectNotRegisteredMessage({
             projectRoot: roots.projectRoot,
             endpoint: explicitEndpoint ? machineSocketPath : null,
             inheritedRoot: options.projectRoot == null && Boolean(process.env.ADE_PROJECT_ROOT?.trim()),
@@ -31115,7 +31129,7 @@ async function createConnection(
       } catch {}
       // The brain does not have this folder as a project: running it on an
       // in-process runtime instead would make the folder a project anyway.
-      if (error instanceof CliUsageError) throw error;
+      if (error instanceof CliProjectNotRegisteredError) throw error;
       if (args.machineRuntimeOnly) throw error;
       // A brain answered and was refused (a newer or foreign build, a role it
       // cannot serve, a repair blocked from inside it). Running this command
@@ -31170,11 +31184,15 @@ async function createConnection(
         activeProjectId = await resolveDesktopSocketProjectId(
           connection,
           roots.projectRoot,
-        );
+        ).catch((error: unknown) => {
+          connection.close();
+          throw error;
+        });
       }
       return connection;
     } catch (error) {
-      if (options.requireSocket) throw error;
+      // A brain that refused this folder: an in-process runtime must not open it instead.
+      if (options.requireSocket || error instanceof CliProjectNotRegisteredError) throw error;
     }
   }
 
@@ -48494,49 +48512,11 @@ function createLinkOwnershipResolver(
   };
 }
 
-/**
- * Where a link to a chat found on the account (`chats.locate`) opens:
- * - one place in a project: that computer and project (and its account project);
- * - one place outside any project (a personal or scout chat): its computer
- *   alone, which the app routes to;
- * - copies in one account project on several computers: that account project,
- *   whose copy the app picks;
- * - else (not found, or really in two places) nothing, and the link opens wherever it is clicked.
- */
+/** Where a link to a chat found on the account opens (`linkOwnershipForMatches`). */
 async function chatLinkOwnershipFromAccount(options: GlobalOptions, sessionId: string): Promise<DeeplinkOwnership | DeeplinkOwnershipHint | null> {
   const report = await locateChatOnAccount(options, sessionId);
   const { localLinkOwnership, accountProjectIdForCopy, localAccountMachineKey } = await import("./services/projects/localLinkOwnership");
-  const machineKeyOf = (match: ChatLocation): string | null => (match.isThisMachine ? localAccountMachineKey() : match.machineKey);
-  // The same place answered twice (this brain and the account's remembered copy) is one place.
-  const places = new Map<string, ChatLocation>();
-  for (const match of report.matches) {
-    const where = machineKeyOf(match) ?? (match.isThisMachine ? "here" : match.machineName);
-    const scope = match.scope.kind === "project" ? `project:${match.scope.projectId}` : match.scope.kind === "bots" ? `bots:${match.scope.botId ?? ""}` : "personal";
-    if (!places.has(`${where}|${scope}`)) places.set(`${where}|${scope}`, match);
-  }
-  const unique = [...places.values()];
-  if (unique.length === 1) {
-    const match = unique[0]!;
-    if (match.scope.kind !== "project") {
-      const accountMachineKey = machineKeyOf(match);
-      return accountMachineKey ? { kind: "machine", accountMachineKey } : null;
-    }
-    if (match.isThisMachine) return match.scope.rootPath ? localLinkOwnership(match.scope.rootPath) : null;
-    if (!match.machineKey) return null;
-    const accountProjectId = accountProjectIdForCopy(match.machineKey, match.scope.projectId);
-    return {
-      accountMachineKey: match.machineKey,
-      projectId: match.scope.projectId,
-      ...(accountProjectId ? { accountProjectId } : {}),
-    };
-  }
-  // Copies on several computers: one account project names them all.
-  const accountProjects = new Set(unique.map((match) => {
-    const key = machineKeyOf(match);
-    return match.scope.kind === "project" && key ? accountProjectIdForCopy(key, match.scope.projectId) : null;
-  }));
-  const [only] = [...accountProjects];
-  return accountProjects.size === 1 && only ? { kind: "account-project", accountProjectId: only } : null;
+  return linkOwnershipForMatches(report.matches, { localMachineKey: localAccountMachineKey, accountProjectIdForCopy, localLinkOwnership });
 }
 
 /** The first `runtimeOwnedElsewhere` / `ownedElsewhere` record in a result, two levels deep. */
@@ -48971,7 +48951,7 @@ async function executePlan(
       ...(plan.needsLiveRuntime ? { needsLiveRuntime: plan.needsLiveRuntime } : {}),
     });
   } catch (error) {
-    if (error instanceof CliToolError || error instanceof CliUsageError) throw error;
+    if (error instanceof CliToolError || error instanceof CliProjectNotRegisteredError) throw error;
     const roots = resolveRoots(options);
     let socketPath = path.join(resolveProjectAdeDir(roots.projectRoot), "ade.sock");
     try {
@@ -50342,6 +50322,10 @@ async function runParsedCli(
     }
     if (plan.kind === "machine-health") {
       const { formatMachineHealth, runMachineHealth } = await import("./cliCloudHealth");
+      // A wake may wait for the person's yes on a card: an agent keeps the command running.
+      if (plan.source === "cloud-wake" && process.env.ADE_CHAT_SESSION_ID?.trim() && !parsed.options.json) {
+        process.stderr.write(`${CLOUD_PERSON_WAIT_NOTICE}\n`);
+      }
       const client = await connectMachineRuntimeDaemon(parsed.options, parsed.options.socketPath?.trim() || null);
       try {
         const report = await runMachineHealth(plan, {

@@ -4521,10 +4521,8 @@ export function createMultiProjectRpcRequestHandler(
 
     // The server runs this over exec before stopping a computer at 0 hours. Not
     // a `cloud.call`: this machine may not have the account access `cloud` needs.
-    // `cloud.workState` only reads which lanes have work not on GitHub, so an
-    // agent may ask it (a health check before a sleep); the rest change things.
     if (
-      method === "cloud.prepareStop" || method === "cloud.unfreeze" || method === "cloud.pushWork"
+      method === "cloud.prepareStop" || method === "cloud.unfreeze" || method === "cloud.pushWork" || method === "cloud.workState"
       || method === "cloud.saveForRest" || method === "cloud.drainMessages"
     ) {
       if (callerIdentityIsAgent(callerIdentity())) {

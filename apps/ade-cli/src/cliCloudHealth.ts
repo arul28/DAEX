@@ -14,6 +14,8 @@
    except that one wake.
    ────────────────────────────────────────────────────────────────────────── */
 
+import type { CloudMachineState } from "../../desktop/src/shared/adeCloud";
+
 export type MachineHealthSource = "cloud-health" | "cloud-wake" | "doctor";
 
 export type MachineHealthPlan = {
@@ -40,8 +42,8 @@ export type MachineHealthReport = {
   machine: { name: string | null; instanceId: string | null; machineKey: string | null; selector: string };
   ready: boolean;
   phase: MachineHealthPhase;
-  /** The provider's state word for a cloud computer (`running`, `sleeping`, …); null for a paired machine. */
-  state: string | null;
+  /** A cloud computer's state (`running`, `asleep`, `starting`, …); null for a paired machine. */
+  state: CloudMachineState | null;
   computer: Record<string, unknown> | null;
   route: { ready: boolean; error: string | null };
   boot: { kind: BootKind; previous: BootIdentity | null; current: BootIdentity | null };
@@ -61,7 +63,7 @@ export type MachineHealthDeps = {
 };
 
 /** How often `--wait` reads again. */
-export const MACHINE_HEALTH_POLL_MS = 3_000;
+const MACHINE_HEALTH_POLL_MS = 3_000;
 /** The longest `--wait` may ask for. */
 export const MACHINE_HEALTH_MAX_WAIT_MS = 30 * 60_000;
 export const MACHINE_HEALTH_DEFAULT_WAIT_MS = 5 * 60_000;
@@ -87,7 +89,7 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function readBootIdentity(value: unknown): BootIdentity | null {
+function readBootIdentity(value: unknown): BootIdentity | null {
   if (!isRecord(value)) return null;
   const identity: BootIdentity = {
     version: text(value.version),
@@ -105,7 +107,7 @@ export function readBootIdentity(value: unknown): BootIdentity | null {
  * against the moment the computer woke (`since`): before it, the memory
  * survived the sleep; after it, the computer booted cold.
  */
-export function bootKindOf(input: { previous: BootIdentity | null; current: BootIdentity | null; since: number | null }): BootKind {
+function bootKindOf(input: { previous: BootIdentity | null; current: BootIdentity | null; since: number | null }): BootKind {
   const { previous, current, since } = input;
   if (!current) return "unknown";
   if (previous?.pid != null && previous.brainStartedAt != null && current.pid != null && current.brainStartedAt != null) {
@@ -116,17 +118,31 @@ export function bootKindOf(input: { previous: BootIdentity | null; current: Boot
   return current.brainStartedAt < since - CLOCK_SLACK_MS ? "resumed" : "cold";
 }
 
-/** An older brain there has no `machine.bootIdentity`: it answered, so the route works. */
-function isUnknownMethodAnswer(message: string): boolean {
-  return /method not found|unknown method|unexpected method|unsupported method/i.test(message);
+/**
+ * A brain there that predates `machine.bootIdentity` still answered, so the
+ * route works: it calls the method unknown, asks for a project id (an older
+ * router), or keeps it from another machine's agents (an older allow-list).
+ */
+function isOlderBrainAnswer(message: string): boolean {
+  return /method not found|unknown method|unexpected method|unsupported method|machine\.bootIdentity (?:requires params\.projectId|isn.t available to agents on another machine)/i.test(message);
 }
 
-function stateIsAwake(state: string | null): boolean {
-  return state === "running";
+const CLOUD_MACHINE_STATES: ReadonlySet<string> = new Set<CloudMachineState>(["running", "asleep", "starting", "stopping", "stopped", "deleting", "error"]);
+
+function readState(value: unknown): CloudMachineState | null {
+  return typeof value === "string" && CLOUD_MACHINE_STATES.has(value) ? value as CloudMachineState : null;
 }
 
-function stateIsStarting(state: string | null): boolean {
-  return state === "starting" || state === "waking" || state === "resuming" || state === "updating" || state === "pending";
+/**
+ * Where a computer that has not answered yet stands: a cloud computer by its
+ * state (one this command woke reads as starting until it answers), a paired
+ * machine as unreachable.
+ */
+function phaseOf(cloud: Record<string, unknown> | null, state: CloudMachineState | null, source: MachineHealthSource): MachineHealthPhase {
+  if (!cloud) return "unreachable";
+  if (state === "running") return "running";
+  if (state === "starting" || source === "cloud-wake") return "starting";
+  return "asleep";
 }
 
 export async function runMachineHealth(plan: MachineHealthPlan, deps: MachineHealthDeps): Promise<MachineHealthReport> {
@@ -135,49 +151,59 @@ export async function runMachineHealth(plan: MachineHealthPlan, deps: MachineHea
   const say = (line: string) => deps.progress?.(line);
   const startedAt = now();
   const cloudSource = plan.source !== "doctor";
+  /** The cloud computer by its id once known, so a renamed one stays the same computer. */
+  let cloudSelector = plan.machine;
 
   const readCloud = async (): Promise<Record<string, unknown> | null> => {
     try {
-      const value = deps.unwrap(await deps.request("cloud.call", { action: "health", args: { machine: plan.machine } }, { timeoutMs: 30_000 }));
+      const value = deps.unwrap(await deps.request("cloud.call", { action: "health", args: { machine: cloudSelector } }, { timeoutMs: 30_000 }));
       return isRecord(value) ? value : null;
     } catch (error) {
       // `doctor --machine` may name a paired machine of your own: no cloud facts, still a probe.
-      if (cloudSource) throw error;
+      // A wake still waits on a brain here that predates `cloud.health`: it only reads less.
+      if (cloudSource && !(plan.source === "cloud-wake" && /cloud\.health/.test(errorText(error)))) throw error;
       return null;
     }
   };
 
-  let cloud = await readCloud();
-  const machineInfo = isRecord(cloud?.machine) ? cloud.machine : {};
-  const machine = {
-    name: text(machineInfo.name),
-    instanceId: text(machineInfo.instanceId),
-    machineKey: text(machineInfo.machineKey),
-    selector: plan.machine,
+  const machine: MachineHealthReport["machine"] = { name: null, instanceId: null, machineKey: null, selector: plan.machine };
+  let cloud: Record<string, unknown> | null = null;
+  /** Keeps the newest cloud read and what it says about the computer's ids. */
+  const takeCloud = (next: Record<string, unknown> | null): void => {
+    if (!next) return;
+    cloud = next;
+    const info = isRecord(next.machine) ? next.machine : {};
+    machine.name = text(info.name) ?? machine.name;
+    machine.instanceId = text(info.instanceId) ?? machine.instanceId;
+    // The directory knows a cloud computer by its machine key, which a new one may get only later.
+    machine.machineKey = text(info.machineKey) ?? machine.machineKey;
+    if (machine.instanceId) cloudSelector = machine.instanceId;
   };
-  // The directory knows a cloud computer by its machine key; a paired machine by what was typed.
-  const target = machine.machineKey ?? plan.machine;
+  takeCloud(await readCloud());
   const label = machine.name ?? plan.machine;
 
-  const probe = async (): Promise<{ ready: boolean; identity: BootIdentity | null; error: string | null }> => {
+  /** Asks the brain there which it is, over sync and with no wake; `budgetMs` caps the wait. */
+  const probe = async (budgetMs: number): Promise<{ ready: boolean; identity: BootIdentity | null; error: string | null }> => {
+    const timeoutMs = Math.max(2_000, Math.min(PROBE_TIMEOUT_MS, budgetMs));
     try {
       const answer = await deps.request("machines.call", {
-        machine: target,
+        // A paired machine by what was typed.
+        machine: machine.machineKey ?? plan.machine,
         scope: { kind: "machine" },
         request: { method: "machine.bootIdentity", params: {} },
-        timeoutMs: PROBE_TIMEOUT_MS,
+        timeoutMs,
         wake: false,
-      }, { timeoutMs: PROBE_TIMEOUT_MS + 10_000 });
+      }, { timeoutMs: timeoutMs + 5_000 });
       const result = isRecord(answer) && "result" in answer ? answer.result : answer;
       return { ready: true, identity: readBootIdentity(result), error: null };
     } catch (error) {
       const message = errorText(error);
-      if (isUnknownMethodAnswer(message)) return { ready: true, identity: null, error: null };
+      if (isOlderBrainAnswer(message)) return { ready: true, identity: null, error: null };
       return { ready: false, identity: null, error: message };
     }
   };
 
-  const stateOf = (value: Record<string, unknown> | null): string | null => text(value?.state);
+  const stateOf = (value: Record<string, unknown> | null): CloudMachineState | null => readState(value?.state);
   const computerOf = (value: Record<string, unknown> | null): Record<string, unknown> | null =>
     isRecord(value?.computer) ? value.computer : null;
   const awakeSinceOf = (value: Record<string, unknown> | null): number | null => finite(computerOf(value)?.awakeSince);
@@ -186,7 +212,8 @@ export async function runMachineHealth(plan: MachineHealthPlan, deps: MachineHea
   // Read before the wake when it already runs: the same brain after it means its memory was kept.
   let previous: BootIdentity | null = null;
   let wake: MachineHealthReport["wake"] = null;
-  let wokeAt: number | null = null;
+  /** When this command asked for the wake; the provider's own `awakeSince` wins when it has one. */
+  let wakeAskedAt: number | null = null;
 
   const report = (input: { phase: MachineHealthPhase; route: { ready: boolean; error: string | null }; current: BootIdentity | null }): MachineHealthReport => ({
     machine,
@@ -196,7 +223,7 @@ export async function runMachineHealth(plan: MachineHealthPlan, deps: MachineHea
     computer: computerOf(cloud),
     route: input.route,
     boot: {
-      kind: bootKindOf({ previous, current: input.current, since: wokeAt ?? awakeSinceOf(cloud) }),
+      kind: bootKindOf({ previous, current: input.current, since: awakeSinceOf(cloud) ?? wakeAskedAt }),
       previous,
       current: input.current,
     },
@@ -205,45 +232,46 @@ export async function runMachineHealth(plan: MachineHealthPlan, deps: MachineHea
   });
 
   if (plan.source === "cloud-wake") {
-    if (stateIsAwake(stateBefore)) previous = (await probe()).identity;
-    say(`${label}: asking ${stateIsAwake(stateBefore) ? "(already awake)" : "for the wake"}…`);
-    const asked = deps.unwrap(await deps.request("cloud.call", { action: "wake", args: { machine: plan.machine } }, { timeoutMs: WAKE_CALL_TIMEOUT_MS }));
-    const answer = isRecord(asked) ? asked : {};
-    wake = { message: text(answer.message) };
-    if (answer.ok === false) {
+    if (stateBefore === "running") previous = (await probe(PROBE_TIMEOUT_MS)).identity;
+    say(`${label}: ${stateBefore === "running" ? "already awake, checking" : "asking for the wake"}…`);
+    if (stateBefore !== "running") wakeAskedAt = now();
+    let answer: Record<string, unknown>;
+    try {
+      const asked = deps.unwrap(await deps.request("cloud.call", { action: "wake", args: { machine: cloudSelector } }, { timeoutMs: WAKE_CALL_TIMEOUT_MS }));
+      answer = isRecord(asked) ? asked : {};
+    } catch (error) {
+      // Declined, out of credits, plan mode: the wake's own sentence, in the same report.
+      wake = { message: errorText(error) };
       return report({ phase: "refused", route: { ready: false, error: wake.message }, current: null });
     }
-    if (!stateIsAwake(stateBefore)) wokeAt = now();
+    wake = { message: text(answer.message) };
+    if (answer.ok === false) return report({ phase: "refused", route: { ready: false, error: wake.message }, current: null });
     if (wake.message) say(`${label}: ${wake.message}`);
+    takeCloud(await readCloud().catch(() => null));
   }
 
-  const deadline = startedAt + Math.min(Math.max(plan.waitMs, 0), MACHINE_HEALTH_MAX_WAIT_MS);
+  // The wait starts once the wake is asked: the person's yes on a card is not the computer's start.
+  const deadline = now() + Math.min(Math.max(plan.waitMs, 0), MACHINE_HEALTH_MAX_WAIT_MS);
   let lastLine: string | null = null;
   for (;;) {
     const state = stateOf(cloud);
     // A cloud computer that is not running yet has no brain to ask; a paired machine is always asked.
-    const asked = !cloudSource || cloud === null || stateIsAwake(state) || plan.source === "cloud-wake";
-    const probed = asked ? await probe() : { ready: false, identity: null, error: null };
+    const asked = !cloudSource || cloud === null || state === "running" || plan.source === "cloud-wake";
+    const probed = asked ? await probe(deadline - now()) : { ready: false, identity: null, error: null };
     if (probed.ready) {
       const done = report({ phase: "ready", route: { ready: true, error: null }, current: probed.identity });
       if (plan.source === "cloud-wake") say(`${label}: ready (${bootKindWords(done.boot.kind)}) in ${Math.round(done.waitedMs / 1000)}s`);
       return done;
     }
-    const phase: MachineHealthPhase = cloud && !stateIsAwake(state)
-      ? (stateIsStarting(state) || plan.source === "cloud-wake" ? "starting" : "asleep")
-      : cloud ? "running" : "unreachable";
+    const phase = phaseOf(cloud, state, plan.source);
     if (now() >= deadline) {
-      return report({
-        phase: plan.waitMs > 0 ? "timed_out" : phase,
-        route: { ready: false, error: probed.error },
-        current: null,
-      });
+      return report({ phase: plan.waitMs > 0 ? "timed_out" : phase, route: { ready: false, error: probed.error }, current: null });
     }
     const line = phase === "running" ? `${label}: running, waiting for its brain to answer over sync…` : `${label}: ${state ?? phase}…`;
     if (line !== lastLine) say(line);
     lastLine = line;
     await sleep(Math.min(MACHINE_HEALTH_POLL_MS, Math.max(0, deadline - now())));
-    if (cloudSource) cloud = await readCloud().catch(() => cloud);
+    if (cloudSource) takeCloud(await readCloud().catch(() => null));
   }
 }
 

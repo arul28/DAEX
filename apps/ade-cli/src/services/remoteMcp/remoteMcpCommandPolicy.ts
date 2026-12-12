@@ -94,7 +94,7 @@ const READ_ONLY_COMMANDS: ReadonlyMap<string, ReadonlySet<string> | true> = new 
   ["location", true],
   // cloud machines: names, states, prices, never the key.
   // Nothing that spends money or deletes is reachable from here.
-  ["cloud", new Set(["status", "list", "ls", "machines", "hours", "limits"])],
+  ["cloud", new Set(["status", "list", "ls", "machines", "hours", "limits", "health"])],
   ["machines", new Set(["list", "show"])],
   // The devices on this computer, and a chat's choice (an app has none). `use`
   // is refused for every scope above.

@@ -5,7 +5,7 @@ import { AdeExpectedError } from "../../../shared/expectedError";
 import { augmentProcessPathWithShellAndKnownCliDirs, setPathEnvValue } from "../ai/cliExecutableResolver";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { resolveWindowsCmdInvocation, shouldUseWindowsCmdWrapper } from "../shared/processExecution";
-import { destroyChildProcessStreams, signalChildProcessTree, signalProcessGroup } from "../shared/utils";
+import { destroyChildProcessStreams, resolvePathWithinRoot, signalChildProcessTree, signalProcessGroup } from "../shared/utils";
 
 /**
  * `ade secrets exec -- <command>`: run a command with the project's secrets in
@@ -83,28 +83,22 @@ function userCommandEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-function isInside(child: string, parent: string): boolean {
-  const relative = path.relative(parent, child);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-}
-
-function realpathOrSelf(target: string): string {
-  try {
-    return fs.realpathSync.native(target);
-  } catch {
-    return target;
-  }
-}
-
 /**
- * Whether `cwd` is inside one of `allowedRoots` with symlinks resolved on both
- * sides: a link inside the project that points outside it (or `..` steps)
- * never lets a command run elsewhere with the secrets, and a project reached
- * through a link (`/tmp` → `/private/tmp`) still matches.
+ * Where `cwd` is inside one of `allowedRoots`, with links resolved on both
+ * sides (`resolvePathWithinRoot`): a link inside the project that points out
+ * of it, `..` steps or another machine's UNC share never let a command run
+ * elsewhere with the secrets. Answers the resolved folder, or null outside.
+ * A folder since deleted is still checked, so the caller hears that it is gone.
  */
-export function secretExecCwdAllowed(cwd: string, allowedRoots: readonly string[]): boolean {
-  const real = realpathOrSelf(path.resolve(cwd));
-  return allowedRoots.some((root) => isInside(real, realpathOrSelf(path.resolve(root))));
+function cwdWithinAllowedRoots(cwd: string, allowedRoots: readonly string[]): string | null {
+  for (const root of allowedRoots) {
+    try {
+      return resolvePathWithinRoot(root, cwd, { allowMissing: true });
+    } catch {
+      // Not inside this root; try the next.
+    }
+  }
+  return null;
 }
 
 export async function runWithSecrets(input: {
@@ -118,8 +112,10 @@ export async function runWithSecrets(input: {
 }): Promise<SecretExecResult> {
   const [file, ...args] = input.command;
   if (!file) throw new AdeExpectedError("Give the command to run after `--`, e.g. `ade secrets exec -- npm run deploy`.", "user");
-  const cwd = path.resolve(input.cwd);
-  if (!secretExecCwdAllowed(cwd, input.allowedRoots)) {
+  // The command runs in the folder the check resolved (links followed), never
+  // the spelling it was given, so a link swapped after the check can't move it.
+  const cwd = cwdWithinAllowedRoots(path.resolve(input.cwd), input.allowedRoots);
+  if (!cwd) {
     // Where the caller ran it (ADE-BRAIN-92): the answer says where it works.
     throw new AdeExpectedError("`ade secrets exec` runs only inside this project or one of its lanes.", "user");
   }

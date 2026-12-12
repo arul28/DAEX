@@ -1,5 +1,5 @@
 import { READABLE_TOAST_DURATION_MS, showToast } from "../components/app/toast/toastStore";
-import { describeHostStall, describeHostStorageWait } from "../../shared/connectionDiagnosis";
+import { describeHostStall, describeHostStorageWait, hostStallShortCause } from "../../shared/connectionDiagnosis";
 import type { RemoteRuntimeHostStall, RemoteRuntimeHostStorageWait } from "../../shared/types";
 import { machineLabelForMachine } from "../state/adeCloudLaneIndex";
 
@@ -11,7 +11,7 @@ const announced = new Set<string>();
 export type HostStallHistoryEntry = {
   endedAt: number;
   durationMs: number;
-  /** Two words or a figure: "CPU 21/8", "restarted", "folder", "busy". */
+  /** A word or two (`hostStallShortCause`): "CPU 21/8", "restarted", "folder wait", "busy". */
   cause: string;
 };
 
@@ -20,12 +20,16 @@ const HISTORY_LIMIT = 5;
 const HISTORY_WINDOW_MS = 24 * 60 * 60_000;
 const history = new Map<string, HostStallHistoryEntry[]>();
 
-function stallCause(stall: RemoteRuntimeHostStall): string {
-  if (stall.blockedPath) return "folder";
-  if (stall.restarted) return "restarted";
-  const load = stall.loadAverage1m;
-  const cores = stall.cpuCount;
-  return typeof load === "number" && typeof cores === "number" && load > cores ? `CPU ${Math.round(load)}/${cores}` : "busy";
+/**
+ * One freeze reported twice: its end travels as an age through two clocks,
+ * so every reconnect after it gives a slightly different time, but the same
+ * length. Two freezes close together keep their own rows.
+ */
+const SAME_STALL_END_MS = 30_000;
+const SAME_STALL_LENGTH_MS = 2_000;
+type StallTimes = Pick<HostStallHistoryEntry, "endedAt" | "durationMs">;
+export function isSameHostStall(a: StallTimes, b: StallTimes): boolean {
+  return Math.abs(a.endedAt - b.endedAt) < SAME_STALL_END_MS && Math.abs(a.durationMs - b.durationMs) < SAME_STALL_LENGTH_MS;
 }
 
 /**
@@ -35,21 +39,25 @@ function stallCause(stall: RemoteRuntimeHostStall): string {
  */
 export function recordHostStall(ids: ReadonlyArray<string | null | undefined>, stall: RemoteRuntimeHostStall | null | undefined, now = Date.now()): void {
   if (!stall || now - stall.endedAt > HISTORY_WINDOW_MS) return;
-  const entry: HostStallHistoryEntry = { endedAt: stall.endedAt, durationMs: stall.durationMs, cause: stallCause(stall) };
+  const entry: HostStallHistoryEntry = { endedAt: stall.endedAt, durationMs: stall.durationMs, cause: hostStallShortCause(stall) };
   for (const id of new Set(ids.map((value) => value?.trim()).filter((value): value is string => Boolean(value)))) {
     const kept = (history.get(id) ?? []).filter((past) => now - past.endedAt <= HISTORY_WINDOW_MS);
-    // The same freeze comes back with every reconnect, its end rounded through two clocks.
-    if (kept.some((past) => Math.abs(past.endedAt - stall.endedAt) < 30_000)) continue;
+    if (kept.some((past) => isSameHostStall(past, stall))) continue;
     history.set(id, [entry, ...kept].sort((a, b) => b.endedAt - a.endedAt).slice(0, HISTORY_LIMIT));
     if (history.size > 64) history.delete(history.keys().next().value as string);
   }
 }
 
-/** The machine's last few freezes in this window, newest first. */
-export function recentHostStalls(id: string | null | undefined, now = Date.now()): HostStallHistoryEntry[] {
+/** The machine's last few freezes in this window, newest first, without `except` (one shown elsewhere). */
+export function recentHostStalls(
+  id: string | null | undefined,
+  options: { except?: StallTimes | null; now?: number } = {},
+): HostStallHistoryEntry[] {
   const key = id?.trim();
   if (!key) return [];
-  return (history.get(key) ?? []).filter((entry) => now - entry.endedAt <= HISTORY_WINDOW_MS);
+  const now = options.now ?? Date.now();
+  const except = options.except ?? null;
+  return (history.get(key) ?? []).filter((entry) => now - entry.endedAt <= HISTORY_WINDOW_MS && !(except && isSameHostStall(entry, except)));
 }
 
 function resolveHostToastMachineName(args: {

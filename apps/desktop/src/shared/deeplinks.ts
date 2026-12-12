@@ -455,7 +455,7 @@ function readOwnershipParams(
   rawUrl: string,
   options: { machineHintAllowed?: boolean } = {},
 ):
-  | { ok: true; ownership?: DeeplinkOwnership; accountProjectId?: string }
+  | { ok: true; ownership?: DeeplinkOwnership; accountProjectId?: string; accountMachineKey?: string }
   | { ok: false; error: ParseError; rawUrl: string } {
   const rawAccountProjectId = searchParams.get("accountProjectId");
   const accountProjectId = rawAccountProjectId?.trim() ?? "";
@@ -467,21 +467,15 @@ function readOwnershipParams(
   return { ...pair, accountProjectId };
 }
 
-/** A session link's lone `accountMachineKey` (no `projectId`): the computer that holds a chat no project owns. */
-function appendSessionMachineHint(params: URLSearchParams, target: DeeplinkSessionTarget): void {
-  const key = target.accountMachineKey?.trim();
-  if (!key || target.ownership || params.has("accountMachineKey") || !isValidOpaqueId(key) || key.length > 128) return;
-  params.set("accountMachineKey", key);
+function isAccountMachineKey(value: string): boolean {
+  return value.length > 0 && value.length <= 128 && isValidOpaqueId(value);
 }
 
-/**
- * A lone `accountMachineKey` (no `projectId` at all) on a session link: the
- * computer that holds it, as the phone reads it. Null for anything else.
- */
-function readSessionMachineHint(searchParams: URLSearchParams): string | null {
-  if (searchParams.has("projectId")) return null;
-  const key = searchParams.get("accountMachineKey")?.trim() ?? "";
-  return key && key.length <= 128 && isValidOpaqueId(key) ? key : null;
+/** A session link's lone `accountMachineKey` (no `projectId`): the computer that holds a chat no project owns. */
+function appendSessionMachineHint(params: URLSearchParams, target: DeeplinkSessionTarget): void {
+  const key = target.accountMachineKey?.trim() ?? "";
+  if (target.ownership || params.has("accountMachineKey") || !isAccountMachineKey(key)) return;
+  params.set("accountMachineKey", key);
 }
 
 function readOwnershipPair(
@@ -489,13 +483,15 @@ function readOwnershipPair(
   rawUrl: string,
   options: { machineHintAllowed?: boolean } = {},
 ):
-  | { ok: true; ownership?: DeeplinkOwnership }
+  | { ok: true; ownership?: DeeplinkOwnership; accountMachineKey?: string }
   | { ok: false; error: ParseError; rawUrl: string } {
   const accountMachineKey = searchParams.get("accountMachineKey")?.trim() ?? "";
   const projectId = searchParams.get("projectId")?.trim() ?? "";
   if (!accountMachineKey && !projectId) return { ok: true };
-  // A session link may name only its computer (a personal or scout chat).
-  if (options.machineHintAllowed && readSessionMachineHint(searchParams)) return { ok: true };
+  // A session link may name only its computer (a personal or scout chat), as the phone reads it.
+  if (options.machineHintAllowed && !searchParams.has("projectId") && isAccountMachineKey(accountMachineKey)) {
+    return { ok: true, accountMachineKey };
+  }
   if (!accountMachineKey || !projectId) {
     return {
       ok: false,
@@ -1167,7 +1163,7 @@ function buildSessionTarget(sessionId: string, searchParams: URLSearchParams, ra
   const envelope = readEnvelopeParams(searchParams);
   const ownershipResult = readOwnershipParams(searchParams, rawUrl, { machineHintAllowed: true });
   if (!ownershipResult.ok) return ownershipResult;
-  const machineHint = ownershipResult.ownership ? null : readSessionMachineHint(searchParams);
+  const machineHint = ownershipResult.accountMachineKey ?? null;
   return {
     ok: true,
     target: {

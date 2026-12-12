@@ -167,7 +167,8 @@ export function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T
 /** Returns true if `candidate` is equal to or nested inside `root`. */
 export function isWithinDir(root: string, candidate: string): boolean {
   const rel = path.relative(root, candidate);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  // Only a `..` segment leaves the root: a folder named `..tools` stays inside.
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 /**

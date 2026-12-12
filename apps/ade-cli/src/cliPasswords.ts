@@ -152,13 +152,17 @@ export function secretsExecExitCode(value: unknown): number {
 }
 
 /**
- * `ade secrets exec --raw`: the command's stdout and stderr as the brain sent
- * them back, already masked there. Nothing else: no status line, no JSON.
+ * `ade secrets exec --raw`: the command's stdout and stderr byte for byte as
+ * the brain sent them back, already masked there. No status line, no JSON;
+ * secrets too short to mask are still named, on stderr.
  */
 export function secretsExecRawOutput(value: unknown): { stdout: string; stderr: string } {
   const result = unwrapActionEnvelope(value);
   if (!isRecord(result)) return { stdout: "", stderr: "" };
-  return { stdout: asString(result.stdout) ?? "", stderr: asString(result.stderr) ?? "" };
+  const text = (field: unknown) => (typeof field === "string" ? field : "");
+  const unmasked = Array.isArray(result.unmasked) ? result.unmasked.filter((name): name is string => typeof name === "string") : [];
+  const warning = unmasked.length ? `[daex secrets exec: too short to mask in output: ${unmasked.join(", ")}]\n` : "";
+  return { stdout: text(result.stdout), stderr: `${text(result.stderr)}${warning}` };
 }
 
 /** `ade secrets exec` in text: the command's own output (already masked), then one status line. */

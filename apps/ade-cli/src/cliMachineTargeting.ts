@@ -11,6 +11,7 @@ import { CLOUD_TIER_IDS, isCloudTierId } from "../../desktop/src/shared/cloudTie
 import { buildDeeplink, isAccountProjectId } from "../../desktop/src/shared/deeplinks";
 import { parseLaneLinearIssueValue } from "../../desktop/src/shared/laneLinearIssue";
 import { quoteShellArg } from "../../desktop/src/shared/shell";
+import { isProjectNotRegisteredError } from "./services/projects/projectRegistrationRefusal";
 import {
   asIsCodeReport,
   asIsFailureWarning,
@@ -908,17 +909,29 @@ export async function createMachineRemoteConnection(
   };
 
   let localProjectId: string | null = null;
-  const callLocalProject = async (method: string, params: JsonObject): Promise<unknown> => {
-    if (!localProjectId) {
-      const registered = await socketClient.request(
-        "projects.add",
-        automaticProjectRegistrationParams(roots.projectRoot),
+  /**
+   * This folder's project here, where proof made there is filed. Asked before
+   * the capture runs there, so a folder that is no project here refuses
+   * before anything ran instead of after.
+   */
+  const ensureLocalProject = async (): Promise<string> => {
+    if (localProjectId) return localProjectId;
+    const registered = await socketClient.request(
+      "projects.add",
+      automaticProjectRegistrationParams(roots.projectRoot),
+    ).catch((error: unknown) => {
+      if (!isProjectNotRegisteredError(error)) throw error;
+      throw new CliUsageError(
+        `${roots.projectRoot} is not a ${BRAND.NAME} project on this computer, so proof made on ${machine} has nowhere to go here. `
+        + `Run this from a project folder, or add it: ${BRAND.CLI} projects add ${quoteShellArg(roots.projectRoot)}`,
       );
-      localProjectId = isRecord(registered) ? asString(registered.projectId) : null;
-      if (!localProjectId) throw new Error("This machine's brain did not register the project to file proof in.");
-    }
-    return await socketClient.request(method, withProjectId(params, localProjectId));
+    });
+    localProjectId = isRecord(registered) ? asString(registered.projectId) : null;
+    if (!localProjectId) throw new Error("This machine's brain did not register the project to file proof in.");
+    return localProjectId;
   };
+  const callLocalProject = async (method: string, params: JsonObject): Promise<unknown> =>
+    await socketClient.request(method, withProjectId(params, await ensureLocalProject()));
 
   const fetchRemoteCapture = async (remotePath: string, tempDir: string, index: number): Promise<string> => {
     // The name only (the path is the other machine's, in its own separator),
@@ -1332,16 +1345,18 @@ export async function createMachineRemoteConnection(
   /**
    * A group named with no id, sent to another machine: the id that machine
    * already uses for that name, else this machine's, so the two never mint
-   * different `grp_*` ids for one workstream. Best effort: a read that fails
-   * leaves the name alone (both sides then derive the same id from it).
+   * different `grp_*` ids for one workstream. Never an id that machine uses
+   * for another group. A read that fails sends the name alone, as before
+   * (both sides then derive the same id from it).
    */
-  const withSharedWorkGroupId = async (params: JsonObject, name: string): Promise<JsonObject> => {
+  const withSharedWorkGroupId = async (call: NameOnlyWorkGroupCall): Promise<JsonObject> => {
     const listCall = { name: "run_ade_action", arguments: { domain: "session", action: "listWorkGroups", args: {} } };
-    const there = await callRemote("ade/actions/call", listCall).catch(() => null);
-    if (workGroupIdNamed(there, name)) return params;
-    const here = await callLocalProject("ade/actions/call", listCall).catch(() => null);
-    const id = workGroupIdNamed(here, name);
-    return id ? withWorkGroupId(params, id) : params;
+    const there = await callRemote("ade/actions/call", listCall).then(readWorkGroupRefs).catch(() => null);
+    if (!there || there.some((group) => group.key === call.key)) return call.params;
+    const here = await callLocalProject("ade/actions/call", listCall).then(readWorkGroupRefs).catch(() => null);
+    const local = here?.find((group) => group.key === call.key);
+    if (!local || there.some((group) => group.id === local.id)) return call.params;
+    return { ...call.params, arguments: { ...call.call, args: { ...call.args, group: { ...call.group, id: local.id } } } };
   };
 
   return {
@@ -1358,6 +1373,7 @@ export async function createMachineRemoteConnection(
       if (method === "ade/actions/call" && params?.name === "ingest_computer_use_artifacts") {
         return await fileRemoteCapturesHere(params);
       }
+      if (method === "ade/actions/call" && params && filesProofHere(params)) await ensureLocalProject();
       if (method === "ade/actions/call" && params && isAppControlCaptureProof(params)) {
         // Observed in this chat's work copy's session there.
         return await fileRemoteAppControlProofHere(withRemoteAppControlArgs(params, roots.workspaceRoot, null));
@@ -1440,10 +1456,8 @@ export async function createMachineRemoteConnection(
         // review reads proof from it: this one.
         return await callLocalProject(method, params);
       }
-      const groupName = method === "ade/actions/call" && params ? nameOnlyWorkGroup(params) : null;
-      if (groupName && params) {
-        return await callRemote(method, await withSharedWorkGroupId(params, groupName));
-      }
+      const groupCall = method === "ade/actions/call" && params ? nameOnlyWorkGroupCall(params) : null;
+      if (groupCall) return await callRemote(method, await withSharedWorkGroupId(groupCall));
       if (method === "ade/actions/call" && params && chatCreateCallWithoutLane(params)) {
         // Lane ids are per machine, so a chat create that names none starts
         // in the primary lane there: the project's main checkout.
@@ -1455,33 +1469,45 @@ export async function createMachineRemoteConnection(
   };
 }
 
-/** The group name of a `session.setWorkGroup` call that names a group by name only, else null. */
-function nameOnlyWorkGroup(params: JsonObject): string | null {
+/** A call whose capture there is filed as proof here (each branch below that files one). */
+function filesProofHere(params: JsonObject): boolean {
+  if (isAppControlCaptureProof(params)) return true;
+  if (params.name !== "run_ade_action" || !isRecord(params.arguments)) return false;
+  const domain = params.arguments.domain;
+  if (domain === "ios_simulator") return appleActionFiledAsProof(params) != null;
+  if (domain === "android_emulator") return androidActionFiledAsProof(params) != null;
+  if (domain === "mac_desktop" || domain === "app_control") return recordingStopFiledAsProof("ade/actions/call", params);
+  return false;
+}
+
+type NameOnlyWorkGroupCall = { params: JsonObject; call: JsonObject; args: JsonObject; group: JsonObject; key: string };
+
+/** A group's name as groups are matched (`normalizeWorkGroupName`, any case). */
+function workGroupNameKey(name: unknown): string | null {
+  return normalizeWorkGroupName(name)?.toLowerCase() ?? null;
+}
+
+/** A `session.setWorkGroup` call that names its group by name only, with its parts; else null. */
+function nameOnlyWorkGroupCall(params: JsonObject): NameOnlyWorkGroupCall | null {
   const call = isRecord(params.arguments) ? params.arguments : null;
   if (params.name !== "run_ade_action" || !call || call.domain !== "session" || call.action !== "setWorkGroup") return null;
-  const group = isRecord(call.args) ? call.args.group : null;
-  if (!isRecord(group) || normalizeWorkGroupId(group.id)) return null;
-  return normalizeWorkGroupName(group.name);
+  const args = isRecord(call.args) ? call.args : null;
+  const group = args && isRecord(args.group) ? args.group : null;
+  if (!args || !group || normalizeWorkGroupId(group.id)) return null;
+  const key = workGroupNameKey(group.name);
+  return key ? { params, call, args, group, key } : null;
 }
 
-/** The id of the group called `name` in a `session.listWorkGroups` answer, or null. */
-export function workGroupIdNamed(answer: unknown, name: string): string | null {
+/** Each group's id and name key in a `session.listWorkGroups` answer; throws on an error answer. */
+function readWorkGroupRefs(answer: unknown): Array<{ id: string; key: string | null }> {
   let value = unwrapToolResult(answer);
   if (isRecord(value) && "result" in value) value = value.result;
-  const wanted = normalizeWorkGroupName(name)?.toLowerCase();
-  if (!wanted || !Array.isArray(value)) return null;
-  for (const entry of value) {
+  if (!Array.isArray(value)) throw new Error("listWorkGroups gave no list.");
+  return value.flatMap((entry) => {
     const group = isRecord(entry) && isRecord(entry.group) ? entry.group : null;
     const id = group ? normalizeWorkGroupId(group.id) : null;
-    if (id && normalizeWorkGroupName(group?.name)?.toLowerCase() === wanted) return id;
-  }
-  return null;
-}
-
-function withWorkGroupId(params: JsonObject, id: string): JsonObject {
-  const call = params.arguments as JsonObject;
-  const args = call.args as JsonObject;
-  return { ...params, arguments: { ...call, args: { ...args, group: { ...(args.group as JsonObject), id } } } };
+    return id ? [{ id, key: workGroupNameKey(group?.name) }] : [];
+  });
 }
 
 /**
@@ -2030,7 +2056,13 @@ async function withCloudActions<T>(
   ) => Promise<T>,
 ): Promise<T> {
   return await withMachineBrain(options, async (client) => {
-    const registered = await client.request("projects.add", automaticProjectRegistrationParams(projectRoot));
+    const registered = await client.request("projects.add", automaticProjectRegistrationParams(projectRoot)).catch((error: unknown) => {
+      if (!isProjectNotRegisteredError(error)) throw error;
+      throw new CliUsageError(
+        `${projectRoot} is not a ${BRAND.NAME} project on this computer, so ${BRAND.NAME} doesn't know which repository the lane is for. `
+        + `Run this from a project folder, or add it: ${BRAND.CLI} projects add ${quoteShellArg(projectRoot)}`,
+      );
+    });
     const projectId = isRecord(registered) ? asString(registered.projectId) : null;
     if (!projectId) throw new Error("This machine's brain did not register the project.");
     return await run(async (action, args) => {

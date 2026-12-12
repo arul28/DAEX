@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import { CircleNotch } from "@phosphor-icons/react";
 import { SANS_FONT } from "../lanes/laneDesignTokens";
 import { machineErrorText } from "../../lib/machineErrorText";
+import { formatSubagentDurationMs } from "../../lib/format";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import type {
   RemoteRuntimeDoctorCheck,
@@ -70,11 +71,6 @@ function formatStallTime(endedAt: number): string {
   return at.toLocaleString(undefined, sameDay ? { hour: "numeric", minute: "2-digit" } : { weekday: "short", hour: "numeric", minute: "2-digit" });
 }
 
-function formatStallDuration(ms: number): string {
-  const seconds = Math.max(1, Math.round(ms / 1000));
-  return seconds < 120 ? `${seconds}s` : `${Math.round(seconds / 60)}m`;
-}
-
 const DIAGNOSIS_STATE: Record<NonNullable<RemoteRuntimeDoctorResult["diagnosis"]>["tone"], DiagnosisState> = {
   success: "ok",
   warning: "warning",
@@ -139,7 +135,7 @@ export function ConnectionDoctorPanel({ machineId, machineName = null, connected
 
   // The freeze the note above already tells is not listed again.
   const noted = result?.hostStall && Date.now() - result.hostStall.endedAt <= HOST_STALL_NOTE_WINDOW_MS ? result.hostStall : null;
-  const pastStalls = recentHostStalls(machineId).filter((stall) => !noted || Math.abs(stall.endedAt - noted.endedAt) >= 30_000);
+  const pastStalls = recentHostStalls(machineId, { except: noted });
   const checks = result?.checks ?? null;
   const sortedChecks = checks
     ? [...checks].sort((left, right) => Number(right.ok) - Number(left.ok))
@@ -176,7 +172,7 @@ export function ConnectionDoctorPanel({ machineId, machineName = null, connected
                 state="warning"
                 label={formatStallTime(stall.endedAt)}
                 detail={stall.cause}
-                meta={formatStallDuration(stall.durationMs)}
+                meta={formatSubagentDurationMs(stall.durationMs)}
                 tooltip={new Date(stall.endedAt).toLocaleString()}
               />
             ))}
