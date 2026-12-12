@@ -1386,26 +1386,40 @@ extension WorkSessionDestinationView {
     }
     let usesRemoteProofHost = readsProofFromScoutHome
       || isCrossProject
+      || isRemoteOnlyChat
+      || isRemoteMachineChat
       || registeredRemoteMachineKey != nil
     if !usesRemoteProofHost {
-      guard let local = syncService.fetchComputerUseArtifact(id: artifact.id) else {
-        if citedProofArtifacts[artifact.id] != nil {
-          citedProofArtifacts.removeValue(forKey: artifact.id)
+      if let local = syncService.fetchComputerUseArtifact(id: artifact.id) {
+        guard local.uri == artifact.uri else {
+          if citedProofArtifacts[artifact.id] != nil {
+            citedProofArtifacts[artifact.id] = local
+            localReplicaCitedProofIds.insert(artifact.id)
+          }
+          return false
         }
+        if registerLookup {
+          // Register accepted DB-only citations so periodic `refreshArtifacts`
+          // does not prune or cancel their in-flight preview loads.
+          if citedProofArtifacts[artifact.id] != local {
+            citedProofArtifacts[artifact.id] = local
+          }
+          localReplicaCitedProofIds.insert(artifact.id)
+        } else if citedProofArtifacts[artifact.id] != nil {
+          // Record replica provenance even during `publish()` so a host-fetched
+          // citation that synced mid-load will be evicted if later deleted.
+          localReplicaCitedProofIds.insert(artifact.id)
+        }
+        return true
+      }
+      if localReplicaCitedProofIds.contains(artifact.id) {
+        // Previously replica-backed and now deleted from the local DB.
+        localReplicaCitedProofIds.remove(artifact.id)
+        citedProofArtifacts.removeValue(forKey: artifact.id)
         return false
       }
-      guard local.uri == artifact.uri else {
-        if citedProofArtifacts[artifact.id] != nil {
-          citedProofArtifacts[artifact.id] = local
-        }
-        return false
-      }
-      if registerLookup, citedProofArtifacts[artifact.id] != local {
-        // Register accepted DB-only citations so periodic `refreshArtifacts`
-        // does not prune or cancel their in-flight preview loads.
-        citedProofArtifacts[artifact.id] = local
-      }
-      return true
+      // Preserve host-fetched citations whose replica row has not synced yet.
+      return citedProofArtifacts[artifact.id]?.uri == artifact.uri
     }
     return citedProofArtifacts[artifact.id]?.uri == artifact.uri
   }

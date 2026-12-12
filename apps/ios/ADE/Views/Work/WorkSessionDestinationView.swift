@@ -565,6 +565,9 @@ struct WorkSessionDestinationView: View {
   @State var artifactLoadScope = WorkArtifactLoadScope()
   /// Cited proof outside this chat's list, found on its host (citations only).
   @State var citedProofArtifacts: [String: ComputerUseArtifactSummary] = [:]
+  /// Subset of `citedProofArtifacts` backed by the local active-project DB
+  /// (as opposed to host-fetched records awaiting replica sync).
+  @State var localReplicaCitedProofIds: Set<String> = []
   /// Cited ids already asked about, so a row that reappears does not ask again.
   @State var askedMissingProofIds: Set<String> = []
   @State var artifactRefreshInFlight = false
@@ -4071,6 +4074,7 @@ struct WorkSessionDestinationView: View {
       }
       if let local = syncService.fetchComputerUseArtifact(id: artifactId) {
         citedProofArtifacts[artifactId] = local
+        localReplicaCitedProofIds.insert(artifactId)
         return
       }
     }
@@ -4079,7 +4083,9 @@ struct WorkSessionDestinationView: View {
         sessionId: sessionId,
         artifactId: artifactId
       ) {
+        guard !artifacts.contains(where: { $0.id == artifactId }) else { return }
         citedProofArtifacts[artifactId] = found
+        localReplicaCitedProofIds.remove(artifactId)
       } else {
         // Not there yet (filed after this answer was drawn): ask again when
         // the citation next shows. A by-id read is small.
@@ -4120,8 +4126,15 @@ struct WorkSessionDestinationView: View {
       } else {
         refreshed = try await syncService.fetchComputerUseArtifacts(ownerKind: "chat_session", ownerId: sessionId)
       }
+      // Promote any previously cited proof that now appears in this chat's own
+      // list so a later deletion from `artifacts` cannot resurrect a stale copy.
+      let refreshedIds = Set(refreshed.map(\.id))
+      for id in refreshedIds {
+        citedProofArtifacts.removeValue(forKey: id)
+        localReplicaCitedProofIds.remove(id)
+      }
       // Cited proof found outside the list keeps its loaded picture too.
-      let validArtifactIds = Set(refreshed.map(\.id)).union(citedProofArtifacts.keys)
+      let validArtifactIds = refreshedIds.union(citedProofArtifacts.keys)
 
       for (artifactId, content) in artifactContent where !validArtifactIds.contains(artifactId) {
         workRemoveLoadedArtifactTempFile(content)
