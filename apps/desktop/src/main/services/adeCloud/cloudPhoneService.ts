@@ -1332,34 +1332,26 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   }
 
   /**
-   * While a recording runs, the steps go one at a time, and each tap's point is
-   * read from the screen just before it (about a second a tap): the provider
-   * acts on a label without saying where, and the demo draws a ring there.
-   * A step whose point can't be found still runs, with no ring.
+   * Steps one at a time, when DAEX has to act between them: while a recording
+   * runs, each tap's point is read from the screen just before it (about a
+   * second a tap; the provider acts on a label without saying where, and the
+   * demo draws a ring there; a step whose point can't be found still runs,
+   * with no ring); an exact wait (`exactWaitStep`) is polled here.
    */
-  async function actWithRings(phone: Held, driver: CloudPhoneDriver, steps: string[], key: string): Promise<CloudPhoneToolAnswer> {
-    const lines: string[] = [];
-    let last: CloudPhoneToolAnswer | null = null;
-    for (const step of steps) {
-      if (isTapStep(step)) {
-        const at = await tapPointOf(phone, driver, step).catch(() => null);
-        if (at) demoTrackRegistry.note(key, { kind: "tap", by: "agent", x: at.x, y: at.y, ...(at.label ? { label: at.label } : {}) });
-      }
-      last = await driver.act(phone, [step]);
-      if (last.failed) break;
-      lines.push(`✓ ${step}`);
-    }
-    const answer = last!;
-    return { ...answer, text: answer.failed ? [...lines, answer.text].join("\n") : `${lines.join("\n")}\n${answer.text}` };
-  }
-
-  /** Steps one at a time, an exact wait polled here (`exactWaitStep`), the others sent to the provider. */
-  async function actWithExactWaits(phone: Held, driver: CloudPhoneDriver, steps: string[]): Promise<CloudPhoneToolAnswer> {
+  async function actStepByStep(phone: Held, driver: CloudPhoneDriver, steps: string[], ringKey: string | null): Promise<CloudPhoneToolAnswer> {
     const lines: string[] = [];
     let last: CloudPhoneToolAnswer | null = null;
     for (const step of steps) {
       const wait = exactWaitStep(step);
-      last = wait ? await waitForExactLabel(phone, driver, wait) : await driver.act(phone, [step]);
+      if (wait) {
+        last = await waitForExactLabel(phone, driver, wait);
+      } else {
+        if (ringKey && isTapStep(step)) {
+          const at = await tapPointOf(phone, driver, step).catch(() => null);
+          if (at) demoTrackRegistry.note(ringKey, { kind: "tap", by: "agent", x: at.x, y: at.y, ...(at.label ? { label: at.label } : {}) });
+        }
+        last = await driver.act(phone, [step]);
+      }
       if (last.failed) break;
       lines.push(`✓ ${step}`);
     }
@@ -2551,10 +2543,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       // A pinch needs a phone that does multi-touch.
       const need = steps.some((step) => /^\s*pinch\b/i.test(step)) ? "pinch" as const : undefined;
       return withPhone(cloudPhoneCallerChat(args), (phone, driver) => {
-        if (steps.some((step) => exactWaitStep(step))) return actWithExactWaits(phone, driver, steps);
         const track = recordingTracks.get(phone.phoneId);
-        return track && steps.some(isTapStep)
-          ? actWithRings(phone, driver, steps, track.key)
+        const ringKey = track && steps.some(isTapStep) ? track.key : null;
+        return ringKey || steps.some((step) => exactWaitStep(step))
+          ? actStepByStep(phone, driver, steps, ringKey)
           : driver.act(phone, steps);
       }, need, { slot });
     },

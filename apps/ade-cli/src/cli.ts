@@ -26758,6 +26758,9 @@ function formatLinearImagesText(result: unknown, options: { hintCommand: string 
   return count > 0 ? `\n${count} Linear picture${count === 1 ? "" : "s"} in the description: \`${options.hintCommand}\` saves them here.` : null;
 }
 
+/** `daex linear edit` and the names agents guess for it (`issue-update`). */
+const LINEAR_EDIT_VERBS = new Set(["edit", "update", "issue-update", "update-issue", "issue-edit", "edit-issue"]);
+
 /** `ade linear set-<field> <id> <value>`: the field each shorthand edits. */
 const LINEAR_SET_FIELD_COMMANDS: Record<string, { field: keyof LinearFieldInput; flags: string[]; noun: string }> = {
   "set-priority": { field: "priority", flags: ["--priority"], noun: "priority" },
@@ -26936,7 +26939,7 @@ function buildLinearPlan(args: string[]): CliPlan {
       formatText: formatLinearIssueWrite("Updated", issueId),
     };
   }
-  if (sub === "edit" || sub === "update" || sub === "issue-update" || sub === "update-issue" || sub === "issue-edit" || sub === "edit-issue") {
+  if (LINEAR_EDIT_VERBS.has(sub)) {
     const input = readLinearFieldFlags(args, "update");
     const issueId = requireLinearIssueId(args);
     if (!hasLinearFieldInput(input)) {
