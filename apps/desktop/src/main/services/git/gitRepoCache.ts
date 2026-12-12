@@ -54,6 +54,8 @@ type RepoCache = {
   epoch: number;
 };
 
+const MAX_CACHED_REPOS = 64;
+const MAX_ENTRIES_PER_REPO = 512;
 const repos = new Map<string, RepoCache>();
 
 /**
@@ -155,11 +157,42 @@ export function isRefAffectingGitCommand(args: readonly string[]): boolean {
 function repoFor(commonGitDir: string): RepoCache {
   const key = repoKey(commonGitDir);
   let repo = repos.get(key);
-  if (!repo) {
-    repo = { entries: new Map(), inFlight: new Map(), epoch: 0 };
+  if (repo) {
+    // Refresh LRU order.
+    repos.delete(key);
     repos.set(key, repo);
+    return repo;
+  }
+  repo = { entries: new Map(), inFlight: new Map(), epoch: 0 };
+  repos.set(key, repo);
+  while (repos.size > MAX_CACHED_REPOS) {
+    let evicted = false;
+    for (const [candidateKey, candidateRepo] of repos) {
+      if (candidateRepo.inFlight.size === 0) {
+        repos.delete(candidateKey);
+        evicted = true;
+        break;
+      }
+    }
+    if (!evicted) break;
   }
   return repo;
+}
+
+function setRepoEntry(repo: RepoCache, key: string, entry: CacheEntry, nowMs: number): void {
+  repo.entries.delete(key);
+  repo.entries.set(key, entry);
+  if (repo.entries.size <= MAX_ENTRIES_PER_REPO) return;
+  for (const [existingKey, existing] of repo.entries) {
+    if (existing.expiresAt <= nowMs) {
+      repo.entries.delete(existingKey);
+    }
+  }
+  while (repo.entries.size > MAX_ENTRIES_PER_REPO) {
+    const oldestKey = repo.entries.keys().next().value;
+    if (oldestKey === undefined) break;
+    repo.entries.delete(oldestKey);
+  }
 }
 
 /**
@@ -226,10 +259,15 @@ export async function cachedGitRepoValue<T>(args: {
         // through runGit), so pinning it for five minutes would leave the
         // publish affordances wrong for five minutes.
         const failed = isFailedGitResult(value);
-        repo.entries.set(key, {
-          value,
-          expiresAt: nowMs + ttlFor(failed ? "volatile" : cacheClass),
-        });
+        setRepoEntry(
+          repo,
+          key,
+          {
+            value,
+            expiresAt: nowMs + ttlFor(failed ? "volatile" : cacheClass),
+          },
+          nowMs,
+        );
       }
       return value;
     },
@@ -270,11 +308,12 @@ export function rememberGitRepoValue<T>(args: {
   if (!args.commonGitDir) return;
   const repo = repoFor(args.commonGitDir);
   if (repo.epoch !== args.epoch) return;
+  const nowMs = args.nowMs ?? Date.now();
   const expiresAt = args.askedAtMs + ttlFor(args.cacheClass);
-  if (expiresAt <= (args.nowMs ?? Date.now())) return;
+  if (expiresAt <= nowMs) return;
   const entry = repo.entries.get(args.key);
   if (entry && entry.expiresAt >= expiresAt) return;
-  repo.entries.set(args.key, { value: args.value, expiresAt });
+  setRepoEntry(repo, args.key, { value: args.value, expiresAt }, nowMs);
 }
 
 /**

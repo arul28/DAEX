@@ -814,21 +814,57 @@ export function secureCopyFileIntoRoot(root: string, candidate: string, sourcePa
  * after another on purpose: parallel clones on one APFS volume serialize on its
  * catalog lock and measured slower than serial.
  */
-export async function secureCopyPathIntoRoot(root: string, candidate: string, sourcePath: string): Promise<string> {
-  const stat = await nonAsarFs.promises.stat(sourcePath);
-  if (stat.isDirectory()) {
+export async function secureCopyPathIntoRoot(
+  root: string,
+  candidate: string,
+  sourcePath: string,
+  options: { sourceRoot?: string; visitedDirs?: Set<string> } = {},
+): Promise<string> {
+  const lstat = await nonAsarFs.promises.lstat(sourcePath);
+  let effectiveSourcePath = sourcePath;
+  let effectiveStat = lstat;
+  if (lstat.isSymbolicLink()) {
+    // Reject symlinks that resolve outside `sourceRoot` (when provided) so a
+    // symlink inside a copied directory cannot exfiltrate files from outside
+    // the project root into the lane.
+    if (options.sourceRoot) {
+      effectiveSourcePath = resolvePathWithinRoot(options.sourceRoot, sourcePath, { allowMissing: false });
+    }
+    effectiveStat = await nonAsarFs.promises.stat(effectiveSourcePath);
+  }
+  if (effectiveStat.isDirectory()) {
+    const dirIdentity = `${effectiveStat.dev}:${effectiveStat.ino}`;
+    const visitedDirs = options.visitedDirs ?? new Set<string>();
+    if (visitedDirs.has(dirIdentity)) {
+      // Break symlink cycles instead of overflowing the call stack.
+      return secureMkdirWithinRoot(root, candidate);
+    }
     const targetPath = secureMkdirWithinRoot(root, candidate);
-    for (const entry of await nonAsarFs.promises.readdir(sourcePath, { withFileTypes: true })) {
-      await secureCopyPathIntoRoot(root, path.join(candidate, entry.name), path.join(sourcePath, entry.name));
+    visitedDirs.add(dirIdentity);
+    try {
+      for (const entry of await nonAsarFs.promises.readdir(effectiveSourcePath, { withFileTypes: true })) {
+        await secureCopyPathIntoRoot(
+          root,
+          path.join(candidate, entry.name),
+          path.join(effectiveSourcePath, entry.name),
+          { sourceRoot: options.sourceRoot, visitedDirs },
+        );
+      }
+    } finally {
+      visitedDirs.delete(dirIdentity);
     }
     return targetPath;
+  }
+  if (!effectiveStat.isFile()) {
+    // Skip sockets/FIFOs/devices rather than failing the copy.
+    return prepareMutationTargetWithinRoot(root, candidate).targetPath;
   }
   const initialTarget = prepareMutationTargetWithinRoot(root, candidate);
   const tmpPath = path.join(
     initialTarget.parentPath,
     `.${path.basename(initialTarget.targetPath) || "tmp"}.${randomUUID()}.tmp`,
   );
-  await nonAsarFs.promises.copyFile(sourcePath, tmpPath, nonAsarFs.constants.COPYFILE_FICLONE);
+  await nonAsarFs.promises.copyFile(effectiveSourcePath, tmpPath, nonAsarFs.constants.COPYFILE_FICLONE);
   try {
     // Checked again after the await: the parent chain may have changed meanwhile.
     const { targetPath } = prepareMutationTargetWithinRoot(root, candidate);

@@ -4156,9 +4156,10 @@ export function createLaneService({
             baseRef = originSha;
             compareBaseName = branchNameFromLaneRef(row.branch_ref);
           } else {
-            const originRes = await runGit(
+            const originRes = await runGitRepoCached(
               ["rev-parse", "--verify", `origin/${row.branch_ref}`],
-              { cwd: row.worktree_path, timeoutMs: 5_000 }
+              { cwd: row.worktree_path, timeoutMs: 5_000 },
+              { key: `rev-parse:${row.worktree_path}:origin/${row.branch_ref}`, cacheClass: "volatile" },
             );
             if (originRes.exitCode === 0 && originRes.stdout.trim()) {
               baseRef = originRes.stdout.trim();
@@ -7995,9 +7996,14 @@ export function createLaneService({
       },
       runtimeOptions: Pick<LaneCreateRuntimeOptions, "laneId" | "origin"> = {},
     ): Promise<LaneSummary> {
+      const assertSafeGitRef = (ref: string, fieldName: string): void => {
+        if (!ref || ref.includes("\0") || ref.startsWith("-") || /\s/.test(ref) || ref.includes("..") || /[\x00-\x1f\x7f]/.test(ref)) {
+          throw new Error(`Invalid ${fieldName}: '${ref}'`);
+        }
+      };
       const rawRef = (args.branchRef ?? "").trim();
       if (!rawRef) throw new Error("branchRef is required");
-      if (rawRef.includes("\0")) throw new Error("Invalid branchRef");
+      assertSafeGitRef(rawRef, "branchRef");
       // Before any git work. A restore counts too: it brings its lane back
       // only when the computer holds no other lane (`cloudComputerOwnLanes`
       // skips the restored lane's own row).
@@ -8069,7 +8075,7 @@ export function createLaneService({
         // Attaching an existing branch: do NOT create a new branch, just add a worktree checkout.
         const noHooksDir = args.disableGitHooks ? fs.mkdtempSync(path.join(os.tmpdir(), "ade-no-hooks-")) : null;
         const noHooksArgs = noHooksDir
-          ? ["-c", `core.hooksPath=${noHooksDir}`, "-c", "submodule.recurse=false"]
+          ? ["-c", `core.hooksPath=${noHooksDir}`, "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false"]
           : [];
         const gitWrite = beginLaneGitWrite(args.operationId);
         let gitStarted = false;
@@ -8355,167 +8361,201 @@ export function createLaneService({
         const mode = args.mode ?? "existing";
         const rawBranchName = args.branchName.trim();
         if (!rawBranchName) throw new Error("Branch name is required.");
-
-        const preview = await previewBranchSwitch(args);
-        if (preview.dirty) {
-          throw new AdeExpectedError("This lane has uncommitted changes. Commit or stash them before switching branches.", "user");
-        }
-        if (preview.duplicateLaneId) {
-          throw new Error(`Branch '${preview.targetBranchRef}' is already active in lane '${preview.duplicateLaneName ?? preview.duplicateLaneId}'.`);
-        }
-        if (preview.activeWork.length > 0 && !args.acknowledgeActiveWork) {
-          throw new Error("This lane has active sessions. Confirm the branch switch to continue.");
+        if (rawBranchName.includes("\0") || rawBranchName.startsWith("-") || /\s/.test(rawBranchName) || rawBranchName.includes("..")) {
+          throw new Error(`Invalid branch name: '${rawBranchName}'`);
         }
 
-        const previousBranchRef = row.branch_ref;
-        upsertBranchProfileForRow(row);
+        const switchLock = acquireStorageLifecycleLock({
+          laneId: row.id,
+          worktreePath: row.worktree_path,
+          ownerLabel: `switching branch on ${row.name}`,
+        });
+        try {
+          const preview = await previewBranchSwitch(args);
+          if (preview.dirty) {
+            throw new AdeExpectedError("This lane has uncommitted changes. Commit or stash them before switching branches.", "user");
+          }
+          if (preview.duplicateLaneId) {
+            throw new Error(`Branch '${preview.targetBranchRef}' is already active in lane '${preview.duplicateLaneName ?? preview.duplicateLaneId}'.`);
+          }
+          if (preview.activeWork.length > 0 && !args.acknowledgeActiveWork) {
+            throw new Error("This lane has active sessions. Confirm the branch switch to continue.");
+          }
 
-        let targetBranchRef = preview.targetBranchRef;
-        let targetProfileRow = getBranchProfileRow(row.id, targetBranchRef);
-        const now = new Date().toISOString();
-        let pendingProfileUpsert: {
-          branchRef: string;
-          baseRef: string;
-          sourceBranchRef: string | null;
-          lastCheckedOutAt: string;
-        } | null = null;
+          const previousBranchRef = row.branch_ref;
+          upsertBranchProfileForRow(row);
 
-        if (mode === "create") {
-          const baseRef = args.baseRef?.trim();
-          if (!baseRef) {
-            throw new Error("Base branch is required when creating a branch inside a lane.");
-          }
-          const baseRefRes = await runGit(["rev-parse", "--verify", baseRef], {
-            cwd: row.worktree_path,
-            timeoutMs: 10_000,
-          });
-          if (baseRefRes.exitCode !== 0 || !baseRefRes.stdout.trim()) {
-            throw new Error(`Base branch '${baseRef}' was not found.`);
-          }
-          const branchExists = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${targetBranchRef}`], {
-            cwd: row.worktree_path,
-            timeoutMs: 8_000,
-          }).then((res) => res.exitCode === 0);
-          if (branchExists) {
-            throw new Error(`Branch '${targetBranchRef}' already exists. Switch to it instead of creating it.`);
-          }
-          const startPoint = args.startPoint?.trim() || row.branch_ref;
-          const startPointRes = await runGit(["rev-parse", "--verify", startPoint], {
-            cwd: row.worktree_path,
-            timeoutMs: 10_000,
-          });
-          if (startPointRes.exitCode !== 0 || !startPointRes.stdout.trim()) {
-            throw new Error(`Start point '${startPoint}' was not found.`);
-          }
-          throwIfSwitchStopped();
-          await runGitOrThrow(["checkout", "--progress", "-b", targetBranchRef, startPoint], {
-            cwd: row.worktree_path,
-            ...TREE_WRITE_GIT_LIMITS,
-            timeoutMessage: CHECKOUT_TIMEOUT_MESSAGE,
-            signal: gitWrite.signal,
-            cancelMessage: CHECKOUT_CANCEL_MESSAGE,
-          });
-          gitWrite.setStoppable(false);
-          targetProfileRow = null;
-          pendingProfileUpsert = {
-            branchRef: targetBranchRef,
-            baseRef,
-            sourceBranchRef: startPoint,
-            lastCheckedOutAt: now,
+          let targetBranchRef = preview.targetBranchRef;
+          let targetProfileRow = getBranchProfileRow(row.id, targetBranchRef);
+          const now = new Date().toISOString();
+          let pendingProfileUpsert: {
+            branchRef: string;
+            baseRef: string;
+            sourceBranchRef: string | null;
+            lastCheckedOutAt: string;
+          } | null = null;
+
+          const assertCleanWorktreeBeforeCheckout = async (): Promise<void> => {
+            const dirtyCheck = await runGit(["status", "--porcelain"], {
+              cwd: row.worktree_path,
+              timeoutMs: 10_000,
+            });
+            if (dirtyCheck.exitCode === 0 && dirtyCheck.stdout.trim().length > 0) {
+              throw new AdeExpectedError("This lane has uncommitted changes. Commit or stash them before switching branches.", "user");
+            }
           };
-        } else {
-          const localExists = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${rawBranchName}`], {
-            cwd: row.worktree_path,
-            timeoutMs: 8_000,
-          }).then((res) => res.exitCode === 0);
-          let remoteRef: string | null = null;
-          if (!localExists) {
-            const remoteExists = await runGit(["show-ref", "--verify", "--quiet", `refs/remotes/${rawBranchName}`], {
+
+          if (mode === "create") {
+            const baseRef = args.baseRef?.trim();
+            if (!baseRef) {
+              throw new Error("Base branch is required when creating a branch inside a lane.");
+            }
+            if (baseRef.includes("\0") || baseRef.startsWith("-") || /\s/.test(baseRef) || baseRef.includes("..")) {
+              throw new Error(`Invalid base branch: '${baseRef}'`);
+            }
+            const baseRefRes = await runGit(["rev-parse", "--verify", baseRef], {
+              cwd: row.worktree_path,
+              timeoutMs: 10_000,
+            });
+            if (baseRefRes.exitCode !== 0 || !baseRefRes.stdout.trim()) {
+              throw new Error(`Base branch '${baseRef}' was not found.`);
+            }
+            const branchExists = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${targetBranchRef}`], {
               cwd: row.worktree_path,
               timeoutMs: 8_000,
             }).then((res) => res.exitCode === 0);
-            if (remoteExists) {
-              remoteRef = rawBranchName;
-              targetBranchRef = localBranchNameFromRemoteRef(rawBranchName);
-            } else {
-              const resolved = await resolveImportBranchTarget({ projectRoot, rawRef: rawBranchName });
-              remoteRef = resolved.remoteRef;
-              targetBranchRef = resolved.localBranchName;
+            if (branchExists) {
+              throw new Error(`Branch '${targetBranchRef}' already exists. Switch to it instead of creating it.`);
             }
-          }
-
-          throwIfSwitchStopped();
-          const checkoutCmd = remoteRef
-            ? ["checkout", "--progress", "--track", "--ignore-other-worktrees", remoteRef]
-            : ["checkout", "--progress", "--ignore-other-worktrees", targetBranchRef];
-          await runGitOrThrow(checkoutCmd, {
-            cwd: row.worktree_path,
-            ...TREE_WRITE_GIT_LIMITS,
-            timeoutMessage: CHECKOUT_TIMEOUT_MESSAGE,
-            signal: gitWrite.signal,
-            cancelMessage: CHECKOUT_CANCEL_MESSAGE,
-          });
-          gitWrite.setStoppable(false);
-
-          const existingProfile = targetProfileRow ? toLaneBranchProfile(targetProfileRow) : null;
-          pendingProfileUpsert = {
-            branchRef: targetBranchRef,
-            baseRef: args.baseRef?.trim() || existingProfile?.baseRef || defaultBaseRef,
-            sourceBranchRef: existingProfile?.sourceBranchRef ?? null,
-            lastCheckedOutAt: now,
-          };
-        }
-
-        // Wrap the profile upsert + lanes update in a single transaction so a
-        // partial failure can't leave the lane row referencing the new branch
-        // while the profile still points at the old one.
-        db.run("begin");
-        try {
-          if (pendingProfileUpsert) {
-            upsertBranchProfileForRow(row, pendingProfileUpsert);
-          }
-          const targetProfile = getBranchProfileRow(row.id, targetBranchRef);
-          const baseRef = targetProfile?.base_ref ?? args.baseRef?.trim() ?? defaultBaseRef;
-          db.run(
-            `
-              update lanes
-              set branch_ref = ?,
-                  base_ref = ?
-              where id = ?
-                and project_id = ?
-            `,
-            [targetBranchRef, baseRef, row.id, projectId],
-          );
-          db.run("commit");
-        } catch (err) {
-          try { db.run("rollback"); } catch { /* swallow rollback failures */ }
-          if (previousBranchRef && previousBranchRef !== targetBranchRef) {
-            try {
-              await runGitOrThrow(["checkout", "--progress", "--ignore-other-worktrees", previousBranchRef], {
+            const startPoint = args.startPoint?.trim() || row.branch_ref;
+            if (startPoint.includes("\0") || startPoint.startsWith("-") || /\s/.test(startPoint) || startPoint.includes("..")) {
+              throw new Error(`Invalid start point: '${startPoint}'`);
+            }
+            const startPointRes = await runGit(["rev-parse", "--verify", startPoint], {
+              cwd: row.worktree_path,
+              timeoutMs: 10_000,
+            });
+            if (startPointRes.exitCode !== 0 || !startPointRes.stdout.trim()) {
+              throw new Error(`Start point '${startPoint}' was not found.`);
+            }
+            await runGitWorktreeMutation(async () => {
+              throwIfSwitchStopped();
+              await assertCleanWorktreeBeforeCheckout();
+              await runGitOrThrow(["checkout", "--progress", "-b", targetBranchRef, startPoint], {
                 cwd: row.worktree_path,
                 ...TREE_WRITE_GIT_LIMITS,
                 timeoutMessage: CHECKOUT_TIMEOUT_MESSAGE,
+                signal: gitWrite.signal,
+                cancelMessage: CHECKOUT_CANCEL_MESSAGE,
               });
-            } catch (rollbackErr) {
-              logger.warn("laneService.switchBranch_git_rollback_failed", {
-                laneId: row.id,
-                previousBranchRef,
-                targetBranchRef,
-                error: rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr),
-              });
+              gitWrite.setStoppable(false);
+            }, { signal: gitWrite.signal, message: CHECKOUT_CANCEL_MESSAGE });
+            targetProfileRow = null;
+            pendingProfileUpsert = {
+              branchRef: targetBranchRef,
+              baseRef,
+              sourceBranchRef: startPoint,
+              lastCheckedOutAt: now,
+            };
+          } else {
+            const localExists = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${rawBranchName}`], {
+              cwd: row.worktree_path,
+              timeoutMs: 8_000,
+            }).then((res) => res.exitCode === 0);
+            let remoteRef: string | null = null;
+            if (!localExists) {
+              const remoteExists = await runGit(["show-ref", "--verify", "--quiet", `refs/remotes/${rawBranchName}`], {
+                cwd: row.worktree_path,
+                timeoutMs: 8_000,
+              }).then((res) => res.exitCode === 0);
+              if (remoteExists) {
+                remoteRef = rawBranchName;
+                targetBranchRef = localBranchNameFromRemoteRef(rawBranchName);
+              } else {
+                const resolved = await resolveImportBranchTarget({ projectRoot, rawRef: rawBranchName });
+                remoteRef = resolved.remoteRef;
+                targetBranchRef = resolved.localBranchName;
+              }
             }
-          }
-          throw err;
-        }
-        invalidateLaneListCache();
 
-        const refreshed = (await listLanes({ includeArchived: false, includeStatus: true })).find((lane) => lane.id === row.id);
-        if (!refreshed) throw new Error(`Lane not found after branch switch: ${row.id}`);
-        return {
-          lane: refreshed,
-          previousBranchRef,
-          activeWork: preview.activeWork,
-        };
+            const checkoutCmd = remoteRef
+              ? ["checkout", "--progress", "--track", "--ignore-other-worktrees", remoteRef]
+              : ["checkout", "--progress", "--ignore-other-worktrees", targetBranchRef];
+            await runGitWorktreeMutation(async () => {
+              throwIfSwitchStopped();
+              await assertCleanWorktreeBeforeCheckout();
+              await runGitOrThrow(checkoutCmd, {
+                cwd: row.worktree_path,
+                ...TREE_WRITE_GIT_LIMITS,
+                timeoutMessage: CHECKOUT_TIMEOUT_MESSAGE,
+                signal: gitWrite.signal,
+                cancelMessage: CHECKOUT_CANCEL_MESSAGE,
+              });
+              gitWrite.setStoppable(false);
+            }, { signal: gitWrite.signal, message: CHECKOUT_CANCEL_MESSAGE });
+
+            const existingProfile = targetProfileRow ? toLaneBranchProfile(targetProfileRow) : null;
+            pendingProfileUpsert = {
+              branchRef: targetBranchRef,
+              baseRef: args.baseRef?.trim() || existingProfile?.baseRef || defaultBaseRef,
+              sourceBranchRef: existingProfile?.sourceBranchRef ?? null,
+              lastCheckedOutAt: now,
+            };
+          }
+
+          // Wrap the profile upsert + lanes update in a single transaction so a
+          // partial failure can't leave the lane row referencing the new branch
+          // while the profile still points at the old one.
+          db.run("begin");
+          try {
+            if (pendingProfileUpsert) {
+              upsertBranchProfileForRow(row, pendingProfileUpsert);
+            }
+            const targetProfile = getBranchProfileRow(row.id, targetBranchRef);
+            const baseRef = targetProfile?.base_ref ?? args.baseRef?.trim() ?? defaultBaseRef;
+            db.run(
+              `
+                update lanes
+                set branch_ref = ?,
+                    base_ref = ?
+                where id = ?
+                  and project_id = ?
+              `,
+              [targetBranchRef, baseRef, row.id, projectId],
+            );
+            db.run("commit");
+          } catch (err) {
+            try { db.run("rollback"); } catch { /* swallow rollback failures */ }
+            if (previousBranchRef && previousBranchRef !== targetBranchRef) {
+              try {
+                await runGitOrThrow(["checkout", "--progress", "--ignore-other-worktrees", previousBranchRef], {
+                  cwd: row.worktree_path,
+                  ...TREE_WRITE_GIT_LIMITS,
+                  timeoutMessage: CHECKOUT_TIMEOUT_MESSAGE,
+                });
+              } catch (rollbackErr) {
+                logger.warn("laneService.switchBranch_git_rollback_failed", {
+                  laneId: row.id,
+                  previousBranchRef,
+                  targetBranchRef,
+                  error: rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr),
+                });
+              }
+            }
+            throw err;
+          }
+          invalidateLaneListCache();
+
+          const refreshed = (await listLanes({ includeArchived: false, includeStatus: true })).find((lane) => lane.id === row.id);
+          if (!refreshed) throw new Error(`Lane not found after branch switch: ${row.id}`);
+          return {
+            lane: refreshed,
+            previousBranchRef,
+            activeWork: preview.activeWork,
+          };
+        } finally {
+          switchLock.release();
+        }
       } finally {
         gitWrite.end();
       }
@@ -9025,7 +9065,11 @@ export function createLaneService({
         const lane = getLaneRow(laneId);
         if (!lane) continue;
 
-        await runGitPushOrThrow(["push", "--force-with-lease"], {
+        const remoteBranchName = branchNameFromLaneRef(lane.branch_ref);
+        const leaseArg = laneItem.preHeadSha && remoteBranchName
+          ? `--force-with-lease=refs/heads/${remoteBranchName}:${laneItem.preHeadSha}`
+          : "--force-with-lease";
+        await runGitPushOrThrow(["push", leaseArg], {
           cwd: lane.worktree_path,
           timeoutMs: 120_000,
           branch: lane.branch_ref,

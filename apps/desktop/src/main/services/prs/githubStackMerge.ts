@@ -132,7 +132,10 @@ export type GithubStackMergeDeps = {
       query?: Record<string, string | number | boolean | undefined | null>;
     }) => Promise<{ data: T }>;
   };
-  githubStackStore: { reconcile: (repo: GitHubRepoRef, stackNumber: number) => Promise<GitHubPrStack> };
+  githubStackStore: {
+    reconcile: (repo: GitHubRepoRef, stackNumber: number) => Promise<GitHubPrStack>;
+    list?: (repo: GitHubRepoRef) => GitHubPrStack[];
+  };
   operationService: {
     finish: (args: { operationId: string; status: "succeeded" | "failed"; metadataPatch?: Record<string, unknown> }) => void;
   };
@@ -156,6 +159,8 @@ export type GithubStackMergeDeps = {
 
 export function createGithubStackMerge(deps: GithubStackMergeDeps) {
   const { githubService, logger } = deps;
+  /** Deduplicates background pollers when a 409 attaches to an already-running merge. */
+  const activeBackgroundPolls = new Map<string, Promise<void>>();
 
   /**
    * Clean up after a stack merge. Lighter than a single-PR merge's cleanup:
@@ -362,10 +367,35 @@ export function createGithubStackMerge(deps: GithubStackMergeDeps) {
   };
 
   /**
+   * Normalize a unified diff patch into its added/removed content lines (dropping
+   * `@@ -a,b +c,d @@` line-number headers that shift legitimately when GitHub
+   * restacks an upper layer onto a newly merged lower layer).
+   */
+  const normalizedPatchHunks = (patch: string): string =>
+    patch
+      .split(/\r?\n/)
+      .filter((line) => !line.startsWith("@@ "))
+      .join("\n");
+
+  const layerFileSignature = (file: unknown): string => {
+    if (!isRecord(file)) return "";
+    const filename = asString(file.filename);
+    const status = asString(file.status);
+    const previousFilename = asString(file.previous_filename);
+    const patch = typeof file.patch === "string" ? file.patch : "";
+    if (patch) {
+      return `${filename}:${status}:${previousFilename}:patch:${normalizedPatchHunks(patch)}`;
+    }
+    // Binary or patchless files have no hunk text: fall back to blob SHA.
+    return `${filename}:${status}:${previousFilename}:sha:${asString(file.sha)}`;
+  };
+
+  /**
    * A fingerprint of a layer's own changes: the commits in `head` that `base`
-   * lacks, and the files they leave behind (name and content). `tooLarge` when
-   * GitHub's compare result is truncated and so proves nothing; null when
-   * GitHub cannot say.
+   * lacks, and the per-file patches they introduce (rather than full-file blob
+   * SHAs, which legitimately change when GitHub squash-merges Layer 1 and
+   * restacks Layer 2 on the same file). `tooLarge` when GitHub's compare result
+   * is truncated and so proves nothing; null when GitHub cannot say.
    */
   const layerContentBetween = async (
     repo: GitHubRepoRef,
@@ -380,7 +410,7 @@ export function createGithubStackMerge(deps: GithubStackMergeDeps) {
     return JSON.stringify({
       messages: data.commits.map((commit) => asString(isRecord(commit) && isRecord(commit.commit) ? commit.commit.message : "").trim()),
       files: data.files
-        .map((file) => (isRecord(file) ? `${asString(file.filename)}:${asString(file.status)}:${asString(file.sha)}` : ""))
+        .map((file) => layerFileSignature(file))
         .sort(),
     });
   };
@@ -638,16 +668,32 @@ export function createGithubStackMerge(deps: GithubStackMergeDeps) {
     };
 
     // The stack decides which PRs this merge covers. Read it fresh, because a
-    // lower layer may have merged already.
+    // lower layer may have merged already. On transient reconcile failure, fall
+    // back to cached stack entries (never silently collapsing a multi-layer
+    // stack to `[prNumber]`, which would skip lower-layer cleanup or break
+    // `bypassRules` on upper layers).
     let stackPrNumbers: number[] = [prNumber];
     let coveredEntries: GitHubPrStackEntry[] = [];
+    let reconciled = false;
     try {
       const stack = await deps.githubStackStore.reconcile(repo, stackNumber);
       coveredEntries = openStackEntriesThrough(stack, prNumber);
       if (coveredEntries.length > 0) stackPrNumbers = coveredEntries.map((entry) => entry.githubPrNumber);
+      reconciled = true;
     } catch (error) {
       logger.warn("prs.stack_reconcile_before_merge_failed", { stackNumber, error: getErrorMessage(error) });
+      const cachedStack = deps.githubStackStore.list?.(repo).find((entry) => entry.number === stackNumber) ?? null;
+      if (cachedStack) {
+        coveredEntries = openStackEntriesThrough(cachedStack, prNumber);
+        if (coveredEntries.length > 0) stackPrNumbers = coveredEntries.map((entry) => entry.githubPrNumber);
+      }
+      if (args.bypassRules && (!cachedStack || coveredEntries.length === 0)) {
+        const msg = `Could not verify Stack #${stackNumber} membership on GitHub before bypass-merging. Refresh the stack and try again.`;
+        finishOperation("failed", { error: msg, stackNumber });
+        return { ...base, error: msg, stackPrNumbers };
+      }
     }
+    void reconciled;
 
     // The head moved past what the user looked at: nothing merges, and the
     // result says what landed so the user can merge again against it.
@@ -722,27 +768,38 @@ export function createGithubStackMerge(deps: GithubStackMergeDeps) {
     if (first.status !== "pending") return await settle(first);
 
     // Still running. Answer now, and keep polling so the cleanup still runs.
-    // If the app quits first, the operation stays open and the PR poller shows
-    // the merged state; only the optional lane and branch cleanup is lost.
-    void pollMerge(repo, prNumber, first, Date.now() + BACKGROUND_WAIT_MS)
-      .then(async (final) => {
-        if (final.status !== "pending") {
-          await settle(final);
-          return;
-        }
-        // The outcome is unknown, so this is not a failure. GitHub can still
-        // finish the merge after ADE stops polling; leave the operation open
-        // (as the app-quit path above does) and let the PR poller show the
-        // merged or unmerged state when GitHub settles.
-        logger.warn("prs.stack_merge_background_wait_exhausted", {
-          stackNumber,
-          stackPrNumbers,
-          asyncMergeUuid: final.uuid,
+    // Deduplicate by repo+stack+uuid so attaching via 409 to an already-running
+    // merge never spawns a second concurrent `pollMerge` / `finishMerge`.
+    const pollKey = first.uuid
+      ? `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}#${stackNumber}:${first.uuid}`
+      : null;
+    if (!pollKey || !activeBackgroundPolls.has(pollKey)) {
+      const bgPoll = pollMerge(repo, prNumber, first, Date.now() + BACKGROUND_WAIT_MS)
+        .then(async (final) => {
+          if (final.status !== "pending") {
+            await settle(final);
+            return;
+          }
+          // The outcome is unknown, so this is not a failure. GitHub can still
+          // finish the merge after ADE stops polling; leave the operation open
+          // (as the app-quit path above does) and let the PR poller show the
+          // merged or unmerged state when GitHub settles.
+          logger.warn("prs.stack_merge_background_wait_exhausted", {
+            stackNumber,
+            stackPrNumbers,
+            asyncMergeUuid: final.uuid,
+          });
+        })
+        .catch((error) => {
+          logger.warn("prs.stack_merge_background_poll_failed", { stackNumber, error: getErrorMessage(error) });
+        })
+        .finally(() => {
+          if (pollKey && activeBackgroundPolls.get(pollKey) === bgPoll) {
+            activeBackgroundPolls.delete(pollKey);
+          }
         });
-      })
-      .catch((error) => {
-        logger.warn("prs.stack_merge_background_poll_failed", { stackNumber, error: getErrorMessage(error) });
-      });
+      if (pollKey) activeBackgroundPolls.set(pollKey, bgPoll);
+    }
     return await settle(first);
   };
 

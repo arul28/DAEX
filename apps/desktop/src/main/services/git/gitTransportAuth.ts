@@ -192,6 +192,65 @@ function statusFor(state: GitHubGitTransportStatus["state"], via: GitHubGitTrans
   return { state, via, adeCredentialTried, checkedAt: new Date().toISOString() };
 }
 
+const GIT_GLOBAL_OPTIONS_WITH_VALUE = new Set([
+  "-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix",
+]);
+
+const SUBCOMMAND_OPTIONS_WITH_VALUE = new Set([
+  "-o", "--push-option", "--receive-pack", "--exec", "--repo", "--signed",
+  "--upload-pack", "--depth", "--deepen", "--shallow-since", "--shallow-exclude",
+  "--negotiation-tip", "--filter", "--refmap", "--server-option", "-j", "--jobs",
+  "--recurse-submodules", "--submodule-prefix",
+]);
+
+function parseGitSubcommand(args: string[]): { subcommand: string; subcommandIndex: number } {
+  let index = 0;
+  while (index < args.length) {
+    const token = args[index] ?? "";
+    if (!token.startsWith("-")) {
+      return { subcommand: token, subcommandIndex: index };
+    }
+    index += GIT_GLOBAL_OPTIONS_WITH_VALUE.has(token) ? 2 : 1;
+  }
+  return { subcommand: "", subcommandIndex: -1 };
+}
+
+function commandDirection(args: string[]): "push" | "fetch" {
+  const { subcommand } = parseGitSubcommand(args);
+  return subcommand === "push" ? "push" : "fetch";
+}
+
+/**
+ * Extract the explicit remote name or direct URL from git transport args
+ * (`push`/`fetch`/`pull`/`ls-remote`), falling back to `"origin"`.
+ */
+function targetRemoteSpec(args: string[]): string {
+  const { subcommand, subcommandIndex } = parseGitSubcommand(args);
+  if (subcommandIndex < 0) return "origin";
+  if (subcommand !== "push" && subcommand !== "fetch" && subcommand !== "pull" && subcommand !== "ls-remote") {
+    return "origin";
+  }
+  for (let i = subcommandIndex + 1; i < args.length; i += 1) {
+    const token = args[i] ?? "";
+    if (token === "--") {
+      return args[i + 1]?.trim() || "origin";
+    }
+    if (token.startsWith("-")) {
+      if (SUBCOMMAND_OPTIONS_WITH_VALUE.has(token)) {
+        i += 1;
+      }
+      continue;
+    }
+    return token.trim() || "origin";
+  }
+  return "origin";
+}
+
+type ResolvedRemoteInfo = {
+  isGithubHttps: boolean;
+  owner: string | null;
+};
+
 /**
  * Whether `origin` talks to https GitHub for this command, cached per
  * repository. A push uses origin's push URL and everything else its fetch URL:
@@ -224,14 +283,32 @@ async function originIsGithubHttps(key: string, cwd: string, direction: "push" |
   return direction === "push" ? githubOrigin : githubFetchOrigin;
 }
 
-function commandDirection(args: string[]): "push" | "fetch" {
-  return args[0] === "push" ? "push" : "fetch";
-}
-
 /** The remote owner recorded for this repository and direction, or null. */
 function remoteOwner(key: string, direction: "push" | "fetch"): string | null {
   const cached = records.get(key);
   return (direction === "push" ? cached?.githubPushOwner : cached?.githubFetchOwner) ?? null;
+}
+
+async function resolveTargetRemoteInfo(
+  key: string,
+  cwd: string,
+  direction: "push" | "fetch",
+  remoteSpec: string,
+): Promise<ResolvedRemoteInfo> {
+  if (remoteSpec === "origin") {
+    const isGithubHttps = await originIsGithubHttps(key, cwd, direction);
+    return { isGithubHttps, owner: isGithubHttps ? remoteOwner(key, direction) : null };
+  }
+  // Direct URL passed on the command line (e.g. `git fetch https://github.com/fork/repo.git ...`).
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(remoteSpec) || /^[^/]+@[^:]+:/.test(remoteSpec)) {
+    const isGithubHttps = isGithubHttpsRemote(remoteSpec);
+    return { isGithubHttps, owner: isGithubHttps ? githubHttpsRemoteOwner(remoteSpec) : null };
+  }
+  const urlRes = direction === "push"
+    ? await runGit(["remote", "get-url", "--push", "--", remoteSpec], { cwd, timeoutMs: 5_000 })
+    : await runGit(["ls-remote", "--get-url", "--", remoteSpec], { cwd, timeoutMs: 5_000 });
+  const isGithubHttps = urlRes.exitCode === 0 && isGithubHttpsRemote(urlRes.stdout);
+  return { isGithubHttps, owner: isGithubHttps ? githubHttpsRemoteOwner(urlRes.stdout) : null };
 }
 
 async function readTokenSafely(readToken: GitTransportTokenReader, owner: string | null = null): Promise<string> {
@@ -255,7 +332,7 @@ function withTokenEnv(opts: GitRunOptions, token: string): GitRunOptions {
  * failure (or an access denial, which ADE's credential may get past) the
  * command runs once more with ADE's GitHub token, and after a sign-in failure
  * the next ten minutes go straight to the token. Only for an https GitHub
- * origin; anything else runs as plain `runGit`. Other failures are returned
+ * remote; anything else runs as plain `runGit`. Other failures are returned
  * untouched. The caller treats the result exactly like `runGit`'s.
  */
 export async function runGitWithGithubAuthFallback(
@@ -267,7 +344,10 @@ export async function runGitWithGithubAuthFallback(
   const readToken = explicitReader === undefined ? registeredTokenReader : explicitReader;
   if (!readToken) return await runGit(args, runOpts);
   const key = await repoKey(runOpts.cwd);
-  if (!(await originIsGithubHttps(key, runOpts.cwd, commandDirection(args)))) return await runGit(args, runOpts);
+  const direction = commandDirection(args);
+  const remoteSpec = targetRemoteSpec(args);
+  const targetRemote = await resolveTargetRemoteInfo(key, runOpts.cwd, direction, remoteSpec);
+  if (!targetRemote.isGithubHttps) return await runGit(args, runOpts);
 
   // One deadline for the whole call: a retry gets only the time the earlier
   // try left, so the caller's own budget still covers every attempt.
@@ -282,7 +362,7 @@ export async function runGitWithGithubAuthFallback(
   // not run a second time below.
   let refusedTokenResult: GitRunResult | null = null;
   const systemFailedAtMs = records.get(key)?.systemFailedAtMs ?? null;
-  const owner = remoteOwner(key, commandDirection(args));
+  const owner = targetRemote.owner;
   if (systemFailedAtMs != null && Date.now() - systemFailedAtMs < SYSTEM_CREDENTIAL_FAILED_TTL_MS) {
     const token = await readTokenSafely(readToken, owner);
     if (token) {

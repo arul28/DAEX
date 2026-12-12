@@ -211,27 +211,57 @@ export async function describeWorkInOtherRepos(worktreePath: string, timeoutMs =
  * delete stops and says which one; a force delete still removes it unless
  * `mode` is "found" and the work is there for certain.
  */
+/**
+ * Enumerate gitlink paths (mode `160000`) recorded in the index via
+ * `git ls-files -z --stage`. Catches unregistered/uninitialized gitlinks that
+ * are absent from `.gitmodules`, whose directories `git status` ignores and
+ * `git worktree remove` would otherwise wipe silently.
+ */
+async function listGitlinkPaths(repoPath: string, timeoutMs: number): Promise<string[]> {
+  const staged = await runGit(["ls-files", "-z", "--stage"], { cwd: repoPath, timeoutMs });
+  if (staged.exitCode !== 0 || !staged.stdout) return [];
+  const paths: string[] = [];
+  for (const record of staged.stdout.split("\0")) {
+    if (!record.startsWith("160000 ")) continue;
+    const tab = record.indexOf("\t");
+    if (tab < 0) continue;
+    const relPath = record.slice(tab + 1).trim();
+    if (relPath) paths.push(relPath);
+  }
+  return paths;
+}
+
 async function describeUnsavedSubmoduleWork(
   repoPath: string,
   timeoutMs = 8_000,
   depth = 0,
   mode: RepoWorkMode = "any-doubt",
 ): Promise<string | null> {
-  if (!fs.existsSync(path.join(repoPath, ".gitmodules"))) return null;
-  const listed = await runGit(
-    ["config", "-z", "--file", ".gitmodules", "--get-regexp", "^submodule\\..*\\.path$"],
-    { cwd: repoPath, timeoutMs },
-  );
-  // Exit 1 means no submodule path is configured.
-  if (listed.exitCode === 1) return null;
-  if (listed.exitCode !== 0) {
-    return mode === "found" ? null : `${BRAND.NAME} could not read the submodule list in ${repoPath}: ${listed.stderr.trim() || `git exited ${listed.exitCode}`}`;
+  const candidateRelPaths = new Set<string>();
+  if (fs.existsSync(path.join(repoPath, ".gitmodules"))) {
+    const listed = await runGit(
+      ["config", "-z", "--file", ".gitmodules", "--get-regexp", "^submodule\\..*\\.path$"],
+      { cwd: repoPath, timeoutMs },
+    );
+    // Exit 1 means no submodule path is configured.
+    if (listed.exitCode !== 0 && listed.exitCode !== 1) {
+      return mode === "found" ? null : `${BRAND.NAME} could not read the submodule list in ${repoPath}: ${listed.stderr.trim() || `git exited ${listed.exitCode}`}`;
+    }
+    if (listed.exitCode === 0) {
+      for (const record of listed.stdout.split("\0")) {
+        const newline = record.indexOf("\n");
+        const relPath = newline >= 0 ? record.slice(newline + 1) : "";
+        if (relPath) candidateRelPaths.add(relPath);
+      }
+    }
   }
+  for (const gitlinkPath of await listGitlinkPaths(repoPath, timeoutMs)) {
+    candidateRelPaths.add(gitlinkPath);
+  }
+  if (candidateRelPaths.size === 0) return null;
+
   const realRepoPath = realPathOrNull(repoPath) ?? repoPath;
-  for (const record of listed.stdout.split("\0")) {
-    const newline = record.indexOf("\n");
-    const relPath = newline >= 0 ? record.slice(newline + 1) : "";
-    if (!relPath) continue;
+  for (const relPath of candidateRelPaths) {
     const submodulePath = path.resolve(repoPath, relPath);
     // `path = .` names the lane itself, and a path outside it is not a
     // submodule of this lane.

@@ -17,7 +17,8 @@ import { readMacAppBundleInfo } from "./macAppBundleInfo";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
 import { resolveAssociatedAppBundleId } from "../../../../../ade-cli/src/serviceManager/common";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { BRAND } from "../../../shared/brand";
@@ -768,41 +769,112 @@ function bundleSignature(
   return { valid: entry.valid, team: entry.team };
 }
 
-/**
- * An app Spotlight finds by bundle id can be any copy on the disk: a mounted
- * disk image, the Trash, Downloads. ADE spawns its helpers, so a hit counts
- * only when its signature verifies and its team is the installed ADE app's
- * (ADE's own team when no app is installed). An unsigned dev build never
- * passes: it keeps its explicit paths.
- */
-function spotlightAppPath(bundleId: string, env: NodeJS.ProcessEnv): string | null {
-  const cached = spotlightAppByBundleId.get(bundleId);
-  if (cached && (cached.path !== null || Date.now() - cached.at < SPOTLIGHT_MISS_TTL_MS)) return cached.path;
+const execFileAsync = promisify(execFile);
+const spotlightRefreshInFlight = new Set<string>();
+
+async function bundleSignatureAsync(
+  appPath: string,
+  verify: boolean,
+  budget: { left: number },
+): Promise<{ valid?: boolean; team?: string | null }> {
+  const stamp = bundleIdentityStamp(appPath);
+  if (!stamp) return { valid: false, team: null };
+  const cached = bundleSignatureCache.get(appPath);
+  const entry: { stamp: string; valid?: boolean; team?: string | null } = cached && cached.stamp === stamp ? cached : { stamp };
+  const needsVerify = verify && entry.valid === undefined;
+  const needsTeam = entry.team === undefined && entry.valid !== false;
+  if ((needsVerify || needsTeam) && budget.left > 0) {
+    budget.left -= 1;
+    if (needsVerify) {
+      try {
+        await execFileAsync("/usr/bin/codesign", ["--verify", "--strict", appPath], {
+          timeout: SPOTLIGHT_CODESIGN_TIMEOUT_MS,
+          windowsHide: true,
+        });
+        entry.valid = true;
+      } catch (error) {
+        const err = error as { killed?: boolean; code?: number | string };
+        if (!err.killed && typeof err.code === "number") {
+          entry.valid = false;
+        }
+      }
+    }
+    if (entry.valid !== false) {
+      try {
+        const { stdout, stderr } = await execFileAsync("/usr/bin/codesign", ["-dv", "--verbose=2", appPath], {
+          encoding: "utf8",
+          timeout: SPOTLIGHT_CODESIGN_TIMEOUT_MS,
+          windowsHide: true,
+        });
+        const output = `${stderr ?? ""}\n${stdout ?? ""}`;
+        const match = output.match(/TeamIdentifier=([^\s\r\n]+)/);
+        entry.team = match && match[1] && match[1] !== "not" ? match[1] : null;
+      } catch (error) {
+        const err = error as { killed?: boolean; stderr?: string; stdout?: string };
+        if (!err.killed) {
+          const output = `${err.stderr ?? ""}\n${err.stdout ?? ""}`;
+          const match = output.match(/TeamIdentifier=([^\s\r\n]+)/);
+          entry.team = match && match[1] && match[1] !== "not" ? match[1] : null;
+        }
+      }
+    }
+    bundleSignatureCache.set(appPath, entry);
+  }
+  return { valid: entry.valid, team: entry.team };
+}
+
+async function refreshSpotlightAppPathAsync(bundleId: string, env: NodeJS.ProcessEnv): Promise<string | null> {
   let found: string | null = null;
   try {
-    const result = spawnSync("/usr/bin/mdfind", [`kMDItemCFBundleIdentifier == '${bundleId}'`], {
+    const { stdout } = await execFileAsync("/usr/bin/mdfind", [`kMDItemCFBundleIdentifier == '${bundleId}'`], {
       encoding: "utf8",
       timeout: 1_500,
-      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
     });
-    const hits = String(result.stdout ?? "")
+    const hits = String(stdout ?? "")
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter((line) => line.endsWith(".app") && readBundleIdentifier(line) === bundleId);
     if (hits.length > 0) {
       const installed = readInstalledDesktopApp({ platform: "darwin", env });
-      const expectedTeam = (installed ? bundleSignature(installed.path, false, { left: 1 }).team : null) ?? ADE_DEVELOPER_TEAM_ID;
+      const expectedTeam = (installed ? (await bundleSignatureAsync(installed.path, false, { left: 1 })).team : null) ?? ADE_DEVELOPER_TEAM_ID;
       const budget = { left: SPOTLIGHT_MAX_CHECKS_PER_LOOKUP };
-      found = hits.find((hit) => {
-        const signature = bundleSignature(hit, true, budget);
-        return signature.valid === true && signature.team === expectedTeam;
-      }) ?? null;
+      for (const hit of hits) {
+        const signature = await bundleSignatureAsync(hit, true, budget);
+        if (signature.valid === true && signature.team === expectedTeam) {
+          found = hit;
+          break;
+        }
+      }
     }
   } catch {
     found = null;
   }
   spotlightAppByBundleId.set(bundleId, { path: found, at: Date.now() });
   return found;
+}
+
+/**
+ * An app Spotlight finds by bundle id can be any copy on the disk: a mounted
+ * disk image, the Trash, Downloads. ADE spawns its helpers, so a hit counts
+ * only when its signature verifies and its team is the installed ADE app's
+ * (ADE's own team when no app is installed). An unsigned dev build never
+ * passes: it keeps its explicit paths.
+ *
+ * Non-blocking: returns the cached result immediately and primes Spotlight +
+ * `codesign` discovery asynchronously off the event loop so callers never stall
+ * for up to 61.5 s on synchronous `mdfind` / `codesign --verify --strict`.
+ */
+function spotlightAppPath(bundleId: string, env: NodeJS.ProcessEnv): string | null {
+  const cached = spotlightAppByBundleId.get(bundleId);
+  if (cached && (cached.path !== null || Date.now() - cached.at < SPOTLIGHT_MISS_TTL_MS)) return cached.path;
+  if (!spotlightRefreshInFlight.has(bundleId)) {
+    spotlightRefreshInFlight.add(bundleId);
+    void refreshSpotlightAppPathAsync(bundleId, env).finally(() => {
+      spotlightRefreshInFlight.delete(bundleId);
+    });
+  }
+  return cached?.path ?? null;
 }
 
 /**

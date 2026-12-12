@@ -142,3 +142,105 @@ describe("createPrGithubReadCache quiet reuse", () => {
     expect(answers[1]).toEqual(["a.ts"]);
   });
 });
+
+describe("PR security & resilience contracts", () => {
+  it("redacts secrets and local host paths before publishing a PR transcript gist", async () => {
+    const os = await import("node:os");
+    const { formatPrTranscriptGistMarkdown, transcriptGistDescription } = await import("./prTranscriptGists");
+    const home = os.homedir();
+    const projectRoot = `${home}/secret-workspace/my-repo`;
+    const worktreePath = `${projectRoot}/.ade/worktrees/lane-1`;
+    const ghToken = ["ghp", "1234567890abcdefghijklmnopqrstuvwxyz"].join("_");
+    const openaiKey = ["sk", "proj", "abcdefghijklmnopqrstuvwxyz1234567890"].join("-");
+
+    const context = {
+      repoOwner: "acme",
+      repoName: "app",
+      prNumber: 42,
+      githubUrl: "https://github.com/acme/app/pull/42",
+      laneId: "lane-1",
+      laneName: "lane-1",
+      projectRoot,
+      worktreePath,
+      exportedAt: "2026-12-12T00:00:00.000Z",
+      session: {
+        sessionId: "sess-1",
+        title: `Fix auth token ${ghToken}`,
+        provider: "codex",
+        model: "gpt-5",
+      } as any,
+      entries: [
+        {
+          id: "e1",
+          kind: "message",
+          role: "user",
+          text: `Read ${worktreePath}/src/app.ts with Authorization: Bearer ${openaiKey}`,
+          timestamp: "2026-12-12T00:00:00.000Z",
+        },
+        {
+          id: "e2",
+          kind: "message",
+          role: "assistant",
+          text: `Checked ${projectRoot}/.env and ${home}/.ssh/config using ${ghToken}`,
+          timestamp: "2026-12-12T00:00:01.000Z",
+        },
+      ] as any[],
+    };
+
+    const md = formatPrTranscriptGistMarkdown(context);
+
+    expect(md).not.toContain(ghToken);
+    expect(md).not.toContain(openaiKey);
+    expect(md).not.toContain(worktreePath);
+    expect(md).not.toContain(projectRoot);
+    expect(md).not.toContain(home);
+    expect(md).toContain("<workspace>/src/app.ts");
+    expect(md).toContain("<workspace>/.env");
+    expect(md).toContain("~/.ssh/config");
+
+    const desc = transcriptGistDescription(context);
+    expect(desc).not.toContain(ghToken);
+    expect(desc).not.toContain(openaiKey);
+  });
+
+  it("engages Tier 3 merge_state / unavailable when rulesets are empty and classic branch protection returns 403", async () => {
+    const { createRequiredChecksResolver } = await import("./requiredChecks");
+    const apiRequest = async (req: { path: string }) => {
+      if (req.path.includes("/rules/branches/")) return { status: 200, data: [] };
+      if (req.path.includes("/protection")) {
+        throw Object.assign(new Error("Forbidden"), { status: 403 });
+      }
+      return { status: 200, data: {} };
+    };
+    const resolver = createRequiredChecksResolver({
+      githubService: { apiRequest } as any,
+      logger: { debug() {}, info() {}, warn() {}, error() {} } as any,
+    });
+    expect(await resolver.resolve(REPO, "main", true)).toEqual({ contexts: null, source: "merge_state" });
+    expect(await resolver.resolve(REPO, "main", false)).toEqual({ contexts: null, source: "unavailable" });
+  });
+
+  it("escalates githubReadBackoff exponentially across cooldown boundaries instead of pinning at rung 1", async () => {
+    const { createGithubReadBackoff } = await import("./githubReadBackoff");
+    const backoff = createGithubReadBackoff();
+    const baseMs = 10_000;
+    const t0 = 1_000_000;
+    const err = new Error("transient 502");
+
+    const first = backoff.record("pr:1", err, baseMs, t0);
+    expect(first.attempts).toBe(1);
+    expect(first.cooldownMs).toBeGreaterThanOrEqual(baseMs);
+    // Cooldown expires; consecutive failures shortly after must climb the ladder instead of resetting to rung 1.
+    const t1 = t0 + first.cooldownMs + 5_000;
+    expect(backoff.isBackedOff("pr:1", t1)).toBe(false);
+    const second = backoff.record("pr:1", err, baseMs, t1);
+    expect(second.attempts).toBe(2);
+    expect(second.cooldownMs).toBeGreaterThan(first.cooldownMs);
+
+    const t2 = t1 + second.cooldownMs + 5_000;
+    expect(backoff.isBackedOff("pr:1", t2)).toBe(false);
+    const third = backoff.record("pr:1", err, baseMs, t2);
+    expect(third.attempts).toBe(3);
+    expect(third.cooldownMs).toBeGreaterThan(second.cooldownMs);
+  });
+});

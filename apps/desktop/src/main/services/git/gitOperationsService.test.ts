@@ -864,4 +864,16 @@ describe("gitOperationsService.getSyncStatuses batched for-each-ref", () => {
     const missingShaErr = await service.getCommit({ laneId: "lane-1", commitSha: undefined as never }).catch((e: unknown) => e);
     expect(expectedErrorKind(missingShaErr)).toBe("user");
   });
+
+  it.each(["a/..", "a/./b", "C:foo.txt", ":(top)secret.txt", ":!excluded"])(
+    "rejects traversal, dot-segment, drive-relative, and pathspec-magic path %s",
+    async (badPath) => {
+      const { repo } = makeRepoWithWorktrees();
+      const laneMap = new Map([
+        ["lane-1", { baseRef: "main", branchRef: "main", worktreePath: repo, laneType: "primary" as const }],
+      ]);
+      const service = createBatchSyncService(laneMap);
+      await expect(service.stageFile({ laneId: "lane-1", path: badPath })).rejects.toThrow();
+    },
+  );
 });

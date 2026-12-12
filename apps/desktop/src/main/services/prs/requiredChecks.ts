@@ -1,6 +1,7 @@
 import type { GitHubRepoRef } from "../../../shared/types/git";
 import type { RequiredContextSource } from "../../../shared/prChecksRollup";
 import { createKeyedPromiseCache } from "../../../shared/expiringPromiseCache";
+import { githubApiFailure } from "../github/githubApiFailure";
 import { joinKeyedGithubRead, type GithubWatchedRead } from "../github/githubReadWatch";
 
 /**
@@ -143,17 +144,23 @@ export function createRequiredChecksResolver(args: {
     }
   };
 
-  const readProtection = async (repo: GitHubRepoRef, baseBranch: string): Promise<string[] | null> => {
+  const readProtection = async (
+    repo: GitHubRepoRef,
+    baseBranch: string,
+  ): Promise<{ contexts: string[] | null; confirmedAbsent: boolean }> => {
     try {
       const { data } = await args.apiRequest<unknown>({
         method: "GET",
         path: `/repos/${repo.owner}/${repo.name}/branches/${encodeURIComponent(baseBranch)}/protection`,
       });
-      return contextsFromProtection(data);
-    } catch {
-      // 403 for non-admins is the expected case, not an incident. The rules
-      // tier above already logged if it also failed, so stay quiet here.
-      return null;
+      return { contexts: contextsFromProtection(data), confirmedAbsent: false };
+    } catch (error) {
+      // 404 means the branch genuinely has no classic branch protection.
+      // 403 (non-admin), 429, or 5xx means classic protection is unreadable —
+      // never treat unreadable classic protection as "zero required checks".
+      const status = githubApiFailure(error)?.status
+        ?? (typeof (error as { status?: unknown })?.status === "number" ? (error as { status: number }).status : null);
+      return { contexts: null, confirmedAbsent: status === 404 };
     }
   };
 
@@ -183,13 +190,16 @@ export function createRequiredChecksResolver(args: {
     if (fromRules && fromRules.length > 0) {
       result = { contexts: fromRules, source: "rulesets" };
     } else {
-      const fromProtection = await readProtection(repo, branch);
+      const protection = await readProtection(repo, branch);
+      const fromProtection = protection.contexts;
       if (fromProtection && fromProtection.length > 0) {
         result = { contexts: fromProtection, source: "branch_protection" };
-      } else if (fromRules !== null || fromProtection !== null) {
-        // A readable source that lists no required checks is a real answer:
-        // this branch requires nothing. Distinct from "we could not look".
-        result = { contexts: [], source: fromRules !== null ? "rulesets" : "branch_protection" };
+      } else if (fromProtection !== null || (fromRules !== null && protection.confirmedAbsent)) {
+        // Only assert "zero required checks" when classic branch protection was
+        // actually readable (or confirmed absent via 404) alongside empty rulesets.
+        // Non-admins get 200 [] from `/rules/branches` and 403 from `/protection`
+        // on classic-protected repos; treating that as `[]` would skip Tier 3.
+        result = { contexts: [], source: fromProtection !== null ? "branch_protection" : "rulesets" };
       } else {
         result = { contexts: null, source: "unavailable" };
       }

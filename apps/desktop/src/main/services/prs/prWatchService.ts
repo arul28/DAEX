@@ -37,6 +37,9 @@ const PR_WATCH_DELIVERY_FAILURE_LOG_EVERY = 5;
  */
 const PR_WATCH_REST_DEADLINE_FAILURE_LIMIT = 10;
 
+/** Maximum number of active watches evaluated concurrently per tick. */
+const PR_WATCH_CONCURRENCY = 3;
+
 type PrWatchChatState = {
   archived: boolean;
 };
@@ -45,7 +48,7 @@ export type PrWatchServiceDeps = {
   logger: Logger;
   prService: {
     listAll: () => PrSummary[];
-    refresh: (args: { prIds: string[] }) => Promise<PrSummary[]>;
+    refresh: (args: { prIds: string[]; background?: boolean; invalidateCache?: boolean }) => Promise<PrSummary[]>;
     getChecks: (prId: string) => Promise<PrCheck[]>;
     getComments: (prId: string) => Promise<PrComment[]>;
     getReviews: (prId: string) => Promise<PrReview[]>;
@@ -356,7 +359,12 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     emitWatchChanged(record, stopped, pr);
   };
 
-  const runPass = async (record: PrChatWatchRecord, prs: Map<string, PrSummary>, force: boolean): Promise<void> => {
+  const runPass = async (
+    record: PrChatWatchRecord,
+    prs: Map<string, PrSummary>,
+    force: boolean,
+    prsAlreadyRefreshed = false,
+  ): Promise<void> => {
     const chat = chatStateFor(record.sessionId);
     let pr = prs.get(record.prId) ?? null;
     if (!chat || chat.archived) {
@@ -375,9 +383,9 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     memory.set(record.id, mem);
     const nowMs = now();
 
-    if (pr.state === "open" || pr.state === "draft") {
+    if ((pr.state === "open" || pr.state === "draft") && !prsAlreadyRefreshed) {
       try {
-        const refreshed = await prService.refresh({ prIds: [pr.id] });
+        const refreshed = await prService.refresh({ prIds: [pr.id], invalidateCache: false });
         pr = refreshed.find((entry) => entry.id === pr!.id) ?? pr;
       } catch (error) {
         logger.debug("prs.watch_refresh_failed", { prId: pr.id, error: getErrorMessage(error) });
@@ -598,21 +606,45 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     if (records.length === 0) return;
     const prs = new Map(prService.listAll().map((pr) => [pr.id, pr] as const));
     const unreadable = await readUnmappedPrs(records, prs);
-    await Promise.all(records.map(async (record) => {
-      if (unreadable.has(record.prId)) return;
-      if (inFlight.has(record.id)) {
-        if (options.force) rerun.add(record.id);
-        return;
-      }
-      inFlight.add(record.id);
+    // Batch-refresh open/draft watched PRs once with `invalidateCache: false` so
+    // background watch ticks preserve the repo's GraphQL `quietReuse` cache.
+    const openBatchPrIds = [...new Set(
+      records
+        .map((record) => prs.get(record.prId))
+        .filter((pr): pr is PrSummary => Boolean(pr && !pr.unmapped && (pr.state === "open" || pr.state === "draft")))
+        .map((pr) => pr.id),
+    )];
+    let batchRefreshed = false;
+    if (openBatchPrIds.length > 0) {
       try {
-        await runPass(record, prs, options.force === true);
+        const refreshed = await prService.refresh({ prIds: openBatchPrIds, invalidateCache: false });
+        for (const entry of refreshed) prs.set(entry.id, entry);
+        batchRefreshed = true;
       } catch (error) {
-        logger.warn("prs.watch_pass_failed", { watchId: record.id, error: getErrorMessage(error) });
-      } finally {
-        inFlight.delete(record.id);
+        logger.debug("prs.watch_refresh_failed", { prIds: openBatchPrIds, error: getErrorMessage(error) });
       }
-      if (rerun.delete(record.id)) evaluateInBackground({ prIds: [record.prId], force: true });
+    }
+    const queue = records.slice();
+    const workerCount = Math.min(PR_WATCH_CONCURRENCY, queue.length);
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (queue.length > 0) {
+        const record = queue.shift();
+        if (!record) return;
+        if (unreadable.has(record.prId)) continue;
+        if (inFlight.has(record.id)) {
+          if (options.force) rerun.add(record.id);
+          continue;
+        }
+        inFlight.add(record.id);
+        try {
+          await runPass(record, prs, options.force === true, batchRefreshed);
+        } catch (error) {
+          logger.warn("prs.watch_pass_failed", { watchId: record.id, error: getErrorMessage(error) });
+        } finally {
+          inFlight.delete(record.id);
+        }
+        if (rerun.delete(record.id)) evaluateInBackground({ prIds: [record.prId], force: true });
+      }
     }));
   };
 

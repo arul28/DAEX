@@ -1420,7 +1420,13 @@ function backgroundRefreshStaleMs(state: string | null | undefined): number {
 }
 
 function isBackgroundRefreshCandidate(row: PullRequestRow, nowMs: number): boolean {
+  const normalizedState = String(row.state ?? "").toLowerCase();
   const lastSyncedAtMs = parseIsoMs(row.last_synced_at);
+  // A merged PR on GitHub is permanently immutable (cannot be reopened); once
+  // synced with `merged_at`, background sweeps never need to re-poll it.
+  if (normalizedState === "merged" && row.merged_at && lastSyncedAtMs > 0) {
+    return false;
+  }
   if (lastSyncedAtMs <= 0) return true;
   return nowMs - lastSyncedAtMs >= backgroundRefreshStaleMs(row.state);
 }
@@ -2151,6 +2157,8 @@ export function createPrService({
           githubUrl: args.githubUrl,
           laneId: args.lane.id,
           laneName: args.lane.name,
+          projectRoot,
+          worktreePath: args.lane.worktreePath,
           exportedAt,
           session,
           entries,
@@ -6879,15 +6887,25 @@ export function createPrService({
     }
   };
 
-  const refreshOne = async (prId: string): Promise<PrSummary> => {
+  const refreshOne = async (
+    prId: string,
+    options: { background?: boolean; invalidateCache?: boolean } = {},
+  ): Promise<PrSummary> => {
     const row = getRow(prId);
     if (!row) throw new Error(`PR not found: ${prId}`);
     const repo = { owner: row.repo_owner, name: row.repo_name };
 
-    // Every mutation path lands here. Drop the short-lived read memos so nothing
-    // downstream can answer from data captured before the mutation.
-    forgetActivityInputs(repo, Number(row.github_pr_number));
-    const pr = await fetchPr(repo, Number(row.github_pr_number), { waitForKnownMergeability: true });
+    // Mutation and explicit refresh paths drop the short-lived read memos so
+    // nothing downstream can answer from data captured before a mutation.
+    // Automated background/hot/watch refreshes pass `invalidateCache: false`
+    // (or `background: true`), preserving `readCache`'s GraphQL `quietReuse`
+    // whenever the PR's pull record has not moved.
+    if (options.invalidateCache !== false && options.background !== true) {
+      forgetActivityInputs(repo, Number(row.github_pr_number));
+    }
+    const pr = await fetchPr(repo, Number(row.github_pr_number), {
+      waitForKnownMergeability: !options.background,
+    });
     const headSha = asString(pr?.head?.sha);
     const baseSha = asString(pr?.base?.sha);
     const state = toPrState({
@@ -7062,7 +7080,7 @@ export function createPrService({
 
   const refreshPrIds = async (
     prIds: string[],
-    options: { recordFailures?: boolean } = {},
+    options: { recordFailures?: boolean; background?: boolean; invalidateCache?: boolean } = {},
   ): Promise<PrSummary[]> => {
     const uniquePrIds = [...new Set(prIds.map((prId) => String(prId ?? "").trim()).filter(Boolean))];
     const refreshed: PrSummary[] = [];
@@ -7075,7 +7093,12 @@ export function createPrService({
       : null;
     for (let i = 0; i < uniquePrIds.length; i += REFRESH_CONCURRENCY) {
       const batchPrIds = uniquePrIds.slice(i, i + REFRESH_CONCURRENCY);
-      const results = await Promise.allSettled(batchPrIds.map((prId) => refreshOne(prId)));
+      const results = await Promise.allSettled(
+        batchPrIds.map((prId) => refreshOne(prId, {
+          background: options.background,
+          invalidateCache: options.invalidateCache,
+        })),
+      );
       results.forEach((result, index) => {
         const prId = batchPrIds[index] ?? "";
         if (result.status === "fulfilled") {
@@ -7616,11 +7639,25 @@ export function createPrService({
     const repo: GitHubRepoRef = { owner: coords.repoOwner, name: coords.repoName };
     const prNumber = Number(coords.githubPrNumber);
 
-    const [issueComments, reviewComments] = await Promise.all(
-      strict
-        ? [fetchIssueComments(repo, prNumber), fetchReviewComments(repo, prNumber)]
-        : [fetchIssueComments(repo, prNumber).catch(() => []), fetchReviewComments(repo, prNumber).catch(() => [])]
-    );
+    let issueError: unknown = null;
+    let reviewError: unknown = null;
+    const [issueComments, reviewComments] = await Promise.all([
+      fetchIssueComments(repo, prNumber).catch((error: unknown) => {
+        issueError = error;
+        return [] as PrComment[];
+      }),
+      fetchReviewComments(repo, prNumber).catch((error: unknown) => {
+        reviewError = error;
+        return [] as PrComment[];
+      }),
+    ]);
+
+    if (strict && (issueError || reviewError)) {
+      throw issueError ?? reviewError;
+    }
+    if (issueError && reviewError) {
+      throw issueError;
+    }
 
     const merged = [...issueComments, ...reviewComments].sort((a, b) => {
       const aTs = a.createdAt ? Date.parse(a.createdAt) : Number.NaN;
@@ -7628,12 +7665,11 @@ export function createPrService({
       if (!Number.isNaN(aTs) && !Number.isNaN(bTs) && aTs !== bTs) return bTs - aTs;
       return a.id.localeCompare(b.id);
     });
-    return rememberActivityInput(
-      "comments",
-      repo,
-      prNumber,
-      await applyHydratedReactions<PrComment>(merged, repo),
-    );
+    const hydrated = await applyHydratedReactions<PrComment>(merged, repo);
+    if (issueError || reviewError) {
+      return hydrated;
+    }
+    return rememberActivityInput("comments", repo, prNumber, hydrated);
   };
 
   const getComments = async (prId: string): Promise<PrComment[]> => {
@@ -9989,6 +10025,10 @@ export function createPrService({
     let mergeBaseBranch = String(row?.base_branch ?? "").trim();
     try {
       const latestPull = await fetchPr(repo, prNumber, { waitForKnownMergeability: true });
+      const liveStackNumber = githubStackStore.parseMembership(latestPull)?.stackNumber ?? null;
+      if (liveStackNumber) {
+        return await githubStackMerge.land(target, args, liveStackNumber, op.operationId);
+      }
       mergeBaseBranch = asString(latestPull?.base?.ref).trim() || mergeBaseBranch;
       const latestState = toPrState({
         state: asString(latestPull?.state) || row?.state || "open",
@@ -10203,6 +10243,26 @@ export function createPrService({
       });
     }
     const liveBase = asString(livePr?.base?.ref).trim() || String(row.base_branch ?? "").trim();
+    // Fail closed if the local lane checkout does not match the live PR head on
+    // GitHub: rebasing an older local HEAD and force-pushing would silently
+    // overwrite commits pushed on GitHub or by another machine.
+    const laneWorktreePath = typeof laneService.getLaneWorktreePath === "function"
+      ? laneService.getLaneWorktreePath(laneId)
+      : null;
+    if (laneWorktreePath) {
+      const localHeadRes = await runGit(["rev-parse", "HEAD"], { cwd: laneWorktreePath, timeoutMs: 8_000 });
+      const localHead = localHeadRes.exitCode === 0 ? localHeadRes.stdout.trim() : "";
+      if (!localHead) {
+        return baseResult(false, {
+          error: "Couldn't read the local lane HEAD before rebasing; try again.",
+        });
+      }
+      if (localHead !== liveHead) {
+        return baseResult(false, {
+          error: `Local branch (${localHead.slice(0, 7)}) does not match the PR head on GitHub (${liveHead.slice(0, 7)}). Pull or sync the lane first so remote commits are not overwritten.`,
+        });
+      }
+    }
 
     let runResult: Awaited<ReturnType<typeof laneService.rebaseStart>>;
     try {
@@ -10250,9 +10310,25 @@ export function createPrService({
       await refreshOne(args.prId).catch(() => null);
       return baseResult(true, { headSha: pushedLane?.postHeadSha ?? laneItem?.postHeadSha ?? null });
     } catch (error) {
+      let rolledBack = false;
+      if (typeof laneService.rebaseRollback === "function") {
+        try {
+          await laneService.rebaseRollback({ runId: run.runId });
+          rolledBack = true;
+        } catch (rollbackError) {
+          logger.warn("prs.update_branch_rebase_rollback_failed", {
+            prId: args.prId,
+            laneId,
+            runId: run.runId,
+            error: getErrorMessage(rollbackError),
+          });
+        }
+      }
       return baseResult(false, {
-        headSha: laneItem?.postHeadSha ?? null,
-        error: `Rebase succeeded but the force-push failed: ${getErrorMessage(error)}`,
+        headSha: rolledBack ? (laneItem?.preHeadSha ?? liveHead) : (laneItem?.postHeadSha ?? null),
+        error: rolledBack
+          ? `Force-push failed and the local rebase was rolled back: ${getErrorMessage(error)}`
+          : `Rebase succeeded but the force-push failed: ${getErrorMessage(error)}`,
       });
     }
   };
@@ -12366,30 +12442,35 @@ export function createPrService({
 
     getReviewSnapshot,
 
-    async refresh(args: { prId?: string; prIds?: string[]; background?: boolean } = {}): Promise<PrSummary[]> {
+    async refresh(args: { prId?: string; prIds?: string[]; background?: boolean; invalidateCache?: boolean } = {}): Promise<PrSummary[]> {
       const requestedPrIds = [
         ...(args.prId ? [args.prId] : []),
         ...((args.prIds ?? []).map((prId) => String(prId ?? "").trim()).filter(Boolean)),
       ];
       if (requestedPrIds.length > 0) {
-        // Asked for by name (a Refresh, a mutation's follow-up): the shared,
-        // quiet-kept and saved answers of these PRs' repositories go, so the
-        // reads that follow ask GitHub and a refusal reaches the caller. An
-        // unmapped PR (`gh:` id) has no row to refresh; its repository is
-        // still forgotten.
+        // Explicit user/mutation refreshes invalidate the repo cache so the
+        // reads that follow ask GitHub fresh. Automated background/hot/watch
+        // passes pass `invalidateCache: false` (or `background: true`) so they
+        // preserve the repo's GraphQL `quietReuse` cache when PRs have not moved.
+        const shouldInvalidateCache = args.invalidateCache !== false && args.background !== true;
         const rowPrIds: string[] = [];
         for (const prId of requestedPrIds) {
           const synthetic = parseSyntheticGithubPrId(prId);
           if (synthetic) {
-            readCache.forgetRepo({ owner: synthetic.repoOwner, name: synthetic.repoName });
+            if (shouldInvalidateCache) {
+              readCache.forgetRepo({ owner: synthetic.repoOwner, name: synthetic.repoName });
+            }
             continue;
           }
           const row = getRow(prId);
-          if (row) readCache.forgetRepo(repoFromRow(row));
+          if (row && shouldInvalidateCache) readCache.forgetRepo(repoFromRow(row));
           rowPrIds.push(prId);
         }
         if (rowPrIds.length === 0) return [];
-        const refreshed = await refreshPrIds(rowPrIds);
+        const refreshed = await refreshPrIds(rowPrIds, {
+          background: args.background === true,
+          invalidateCache: shouldInvalidateCache,
+        });
         // A requested read that succeeds restores the background sweep.
         for (const pr of refreshed) githubReadBackoff.clear(backgroundPrReadKey(pr.id));
         return withGithubStackMemberships(refreshed);
@@ -12423,7 +12504,7 @@ export function createPrService({
       try {
         await refreshPrIds(
           candidates.map((row) => row.id),
-          args.background ? { recordFailures: true } : {},
+          args.background ? { recordFailures: true, background: true } : {},
         );
       } catch (error) {
         if (isGithubWideFailure(error)) throw error;
@@ -13048,6 +13129,7 @@ export function createPrService({
       const target = resolvePrTarget(prId);
       const repoKey = `${target.repo.owner.toLowerCase()}/${target.repo.name.toLowerCase()}`;
       if (mergeQueueUnsupportedRepos.has(repoKey)) return null;
+      if (mergeStateGraphqlBrake.isCooling(repoKey)) return null;
       type MergeQueueGraphqlData = {
         repository?: {
           pullRequest?: {
@@ -13056,10 +13138,11 @@ export function createPrService({
           } | null;
         } | null;
       };
-      let data: MergeQueueGraphqlData;
-      try {
-        data = await graphqlRequest<MergeQueueGraphqlData>(
-          `query($owner:String!,$name:String!,$number:Int!){
+      const fetchUncached = async (): Promise<PrMergeQueueRemoval | null> => {
+        let data: MergeQueueGraphqlData;
+        try {
+          data = await graphqlRequest<MergeQueueGraphqlData>(
+            `query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
       mergeQueueEntry { enqueuedAt }
@@ -13069,23 +13152,37 @@ export function createPrService({
     }
   }
 }`,
-          { owner: target.repo.owner, name: target.repo.name, number: target.prNumber },
-        );
-      } catch (error) {
-        if (isGraphqlUndefinedFieldError(error) || /REMOVED_FROM_MERGE_QUEUE_EVENT|mergeQueueEntry|invalid value/i.test(getErrorMessage(error))) {
-          mergeQueueUnsupportedRepos.add(repoKey);
-          logger.info("prs.merge_queue_unsupported", { repo: repoKey, error: getErrorMessage(error) });
-          return null;
+            { owner: target.repo.owner, name: target.repo.name, number: target.prNumber },
+          );
+        } catch (error) {
+          if (isGithubRateLimitFailure(error)) {
+            mergeStateGraphqlBrake.armRateLimitCooldown(repoKey, githubRateLimitResetAtMsOf(error));
+          }
+          if (isGraphqlUndefinedFieldError(error) || /REMOVED_FROM_MERGE_QUEUE_EVENT|mergeQueueEntry|invalid value/i.test(getErrorMessage(error))) {
+            mergeQueueUnsupportedRepos.add(repoKey);
+            logger.info("prs.merge_queue_unsupported", { repo: repoKey, error: getErrorMessage(error) });
+            return null;
+          }
+          throw error;
         }
-        throw error;
-      }
-      const pull = data?.repository?.pullRequest ?? null;
-      const node = pull?.timelineItems?.nodes?.find((entry) => entry && asString(entry.id).trim()) ?? null;
-      if (!node) return null;
-      const createdAt = asString(node.createdAt).trim() || null;
-      const enqueuedAt = asString(pull?.mergeQueueEntry?.enqueuedAt).trim();
-      if (enqueuedAt && createdAt && Date.parse(enqueuedAt) > Date.parse(createdAt)) return null;
-      return { id: asString(node.id).trim(), createdAt, reason: asString(node.reason).trim() || null };
+        const pull = data?.repository?.pullRequest ?? null;
+        const node = pull?.timelineItems?.nodes?.find((entry) => entry && asString(entry.id).trim()) ?? null;
+        if (!node) return null;
+        const createdAt = asString(node.createdAt).trim() || null;
+        const enqueuedAt = asString(pull?.mergeQueueEntry?.enqueuedAt).trim();
+        if (enqueuedAt && createdAt && Date.parse(enqueuedAt) > Date.parse(createdAt)) return null;
+        return { id: asString(node.id).trim(), createdAt, reason: asString(node.reason).trim() || null };
+      };
+      const what = `mergeQueueRemoval:${target.prNumber}`;
+      const pull = await fetchPr(target.repo, target.prNumber).catch(() => null);
+      // Wrap the result in a non-null box because `whileQuiet` treats a bare
+      // `null` as "nothing to cache", whereas "never removed from merge queue"
+      // is the common answer and must be cached while the PR is quiet.
+      const boxed = await readCache.shared(target.repo, what, () =>
+        pull
+          ? readCache.whileQuiet(target.repo, what, pull, async () => ({ removal: await fetchUncached() }))
+          : fetchUncached().then((removal) => ({ removal })));
+      return boxed.removal;
     },
 
     async getActionRunsByGithub(input: PrGithubCoords): Promise<PrActionRun[]> {
@@ -13311,6 +13408,7 @@ export function createPrService({
         throw new Error("GitHub did not return the review-thread reply.");
       }
       forgetActivityInputsForPr(args.prId);
+      readCache.forgetRepo(repo);
       // ADE posted it for an agent: a PR watch must not wake that agent with
       // its own reply.
       recordAdeCommentForPr(args.prId, asString(comment.id));
@@ -13382,6 +13480,7 @@ export function createPrService({
         throw new Error("GitHub did not return the review-thread reply.");
       }
       forgetActivityInputsForPr(args.prId);
+      readCache.forgetRepo(repo);
       // ADE posted it for an agent: a PR watch must not wake that agent with
       // its own reply.
       recordAdeCommentForPr(args.prId, asString(comment.id));
@@ -13462,6 +13561,9 @@ export function createPrService({
         { subjectId, content: contentEnum },
         { repo },
       );
+      // Reactions do not bump a pull request's `updated_at`, so invalidate the
+      // quiet-reuse cache so the new reaction is visible immediately.
+      readCache.forgetRepo(repo);
     },
 
     async getDeployments(prId: string): Promise<PrDeployment[]> {

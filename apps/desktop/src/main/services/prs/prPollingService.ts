@@ -230,6 +230,7 @@ export function createPrPollingService({
   onPullRequestsSnapshot,
   onPullRequestsChanged,
   isGithubRelayHealthy,
+  hasActiveListeners,
   getGithubBackgroundPauseUntilMs,
   db,
 }: {
@@ -259,6 +260,12 @@ export function createPrPollingService({
   }) => void | Promise<void>;
   /** True while the hosted webhook relay is delivering repository events. */
   isGithubRelayHealthy?: () => boolean;
+  /**
+   * Optional presence predicate (`CMP1-016`): when explicitly `false` (zero
+   * connected desktop/web/mobile clients and zero active watches/automations),
+   * unattended background polling slows down to save GitHub quota and battery.
+   */
+  hasActiveListeners?: () => boolean;
   /** Restricts quota protection to credentials available to this project. */
   getGithubBackgroundPauseUntilMs?: () => number | null | Promise<number | null>;
   /** Optional database handle used to persist `last_polled_at` per PR for delta polling. */
@@ -267,6 +274,7 @@ export function createPrPollingService({
   const DEFAULT_INTERVAL_MS = 60_000;
   const MIN_INTERVAL_MS = 5_000;
   const MAX_INTERVAL_MS = 5 * 60_000;
+  const UNATTENDED_INTERVAL_MS = 5 * 60_000;
   const DISCOVERY_MIN_INTERVAL_MS = 10 * 60_000;
   const RELAY_DISCOVERY_MIN_INTERVAL_MS = 30 * 60_000;
   const RELAY_SAFETY_SWEEP_INTERVAL_MS = 15 * 60_000;
@@ -463,7 +471,7 @@ export function createPrPollingService({
           lastRelaySafetySweepAtMs = Date.now();
         }
       } else if (hotPrIds.length > 0) {
-        await prService.refresh({ prIds: hotPrIds });
+        await prService.refresh({ prIds: hotPrIds, invalidateCache: false });
       } else {
         await prService.refresh({ background: true });
       }
@@ -477,11 +485,20 @@ export function createPrPollingService({
         });
       }
       const fingerprintPrs = [...prs].sort((left, right) => left.id.localeCompare(right.id));
+      const fingerprintByPrId = new Map<string, string>();
+      const prFingerprints = new Array<string>(fingerprintPrs.length);
+      for (let i = 0; i < fingerprintPrs.length; i += 1) {
+        const pr = fingerprintPrs[i]!;
+        const fp = getPrFingerprint(pr);
+        fingerprintByPrId.set(pr.id, fp);
+        prFingerprints[i] = fp;
+      }
 
       // Only notify the renderer when PR data actually changed —
       // avoids unnecessary re-render cascades on every poll tick.
-      const fingerprint = JSON.stringify(fingerprintPrs.map((p) => getPrFingerprint(p)));
-      if (fingerprint !== lastPrFingerprint) {
+      const fingerprint = JSON.stringify(prFingerprints);
+      const fingerprintUnchanged = fingerprint === lastPrFingerprint;
+      if (!fingerprintUnchanged) {
         onEvent({ type: "prs-updated", polledAt, prs });
         lastPrFingerprint = fingerprint;
       }
@@ -504,9 +521,30 @@ export function createPrPollingService({
             reviewAnnouncedStatus: review.memory.announcedStatus,
             syncedAtMs: Date.parse(pr.lastSyncedAt ?? "") || 0,
           });
-          lastFingerprintByPrId.set(pr.id, getPrFingerprint(pr));
+          lastFingerprintByPrId.set(pr.id, fingerprintByPrId.get(pr.id) ?? getPrFingerprint(pr));
         }
         initialized = true;
+        consecutiveFailures = 0;
+        return;
+      }
+
+      // Fast path: when the whole-list fingerprint matches AND no tracked PR
+      // is awaiting a deferred second-poll red-head announcement, nothing in
+      // the diff/notification loop can fire.
+      let hasPendingDeferredFailureAnnouncement = false;
+      if (fingerprintUnchanged) {
+        for (const pr of prs) {
+          const prev = lastByPrId.get(pr.id);
+          if (!prev || (pr.checksStatus === "failing" && !prev.checksFailureAnnounced)) {
+            hasPendingDeferredFailureAnnouncement = true;
+            break;
+          }
+        }
+      }
+      if (fingerprintUnchanged && !hasPendingDeferredFailureAnnouncement && lastByPrId.size === prs.length) {
+        for (const pr of prs) {
+          setLastPolledAt(pr.id, polledAt);
+        }
         consecutiveFailures = 0;
         return;
       }
@@ -525,7 +563,7 @@ export function createPrPollingService({
       for (const pr of prs) {
         const prev = lastByPrId.get(pr.id) ?? null;
         const prevFingerprint = lastFingerprintByPrId.get(pr.id) ?? null;
-        const nextFingerprint = getPrFingerprint(pr);
+        const nextFingerprint = fingerprintByPrId.get(pr.id) ?? getPrFingerprint(pr);
         const mergeReady = isMergeReady(pr);
         const failure = rememberChecksFailure(
           prev
@@ -673,13 +711,17 @@ export function createPrPollingService({
         schedule(0);
       } else {
         const relayHealthy = isGithubRelayHealthy?.() === true;
+        const unattended = hasActiveListeners?.() === false;
         const hotDelay = relayHealthy ? null : prService.getHotRefreshDelayMs();
         const relaySafetyDelay = relayHealthy
           ? Math.max(1_000, RELAY_SAFETY_SWEEP_INTERVAL_MS - (Date.now() - lastRelaySafetySweepAtMs))
           : null;
+        const unattendedDelay = !relayHealthy && unattended && hotDelay == null
+          ? Math.max(readIntervalMs(), UNATTENDED_INTERVAL_MS)
+          : null;
         const base = consecutiveFailures > 0
           ? computeBackoffMs()
-          : hotDelay ?? relaySafetyDelay ?? computeBackoffMs();
+          : hotDelay ?? relaySafetyDelay ?? unattendedDelay ?? computeBackoffMs();
         const delay = jitterMs(Math.max(base, nextDelayOverrideMs ?? 0));
         nextDelayOverrideMs = null;
         if (rateLimitResumeAtMs > 0 && Date.now() >= rateLimitResumeAtMs) {
