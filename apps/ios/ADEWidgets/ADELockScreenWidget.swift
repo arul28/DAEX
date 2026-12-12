@@ -98,7 +98,7 @@ struct ADEStatusTimelineProvider: TimelineProvider {
                 first.snapshotFetchedAt ?? attention.generatedAt
             )
             let agesAt = anchor.addingTimeInterval(ActivityWidgetPresentation.agingThreshold)
-            if agesAt > now.addingTimeInterval(60) {
+            if agesAt > now {
                 entries.append(Self.entry(at: agesAt, reusing: first))
                 nextReload = max(nextReload, agesAt)
             }

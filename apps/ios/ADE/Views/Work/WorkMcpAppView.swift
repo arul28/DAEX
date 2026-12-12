@@ -110,7 +110,9 @@ enum WorkMcpAppCache {
     return cache
   }()
   private static var heights: [String: CGFloat] = [:]
+  private static var generation: UInt64 = 0
 
+  static var currentGeneration: UInt64 { generation }
   static func app(_ key: String) -> WorkMcpApp? { apps.object(forKey: key as NSString)?.app }
   static func remember(_ app: WorkMcpApp, for key: String) { apps.setObject(Box(app), forKey: key as NSString) }
   static func forget(_ key: String) { apps.removeObject(forKey: key as NSString) }
@@ -120,6 +122,7 @@ enum WorkMcpAppCache {
     heights[key] = height
   }
   static func reset() {
+    generation &+= 1
     apps.removeAllObjects()
     heights.removeAll()
   }
@@ -271,11 +274,13 @@ final class WorkMcpAppController: NSObject, ObservableObject {
       return
     }
     guard fetchTask == nil else { return }
+    let fetchCacheGeneration = WorkMcpAppCache.currentGeneration
     phase = .loading
     fetchTask = Task { [weak self] in
       guard let self else { return }
       let fetched = await self.backend.fetch(self.sessionId, self.itemId)
       self.fetchTask = nil
+      guard WorkMcpAppCache.currentGeneration == fetchCacheGeneration, !Task.isCancelled else { return }
       switch fetched {
       case .unavailable(let reason):
         self.phase = .unavailable(reason)

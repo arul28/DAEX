@@ -378,6 +378,26 @@ actor ChatLogStore {
     checkpointTruncate()
   }
 
+  /// Removes every persisted chat for `machineKey` except keys reopened after
+  /// the purge began (so neither cold persisted logs nor freshly opened logs
+  /// are mishandled during async drain).
+  func purgeMachine(_ machineKey: String, keeping keysToKeep: Set<ChatLogKey>) {
+    guard !keysToKeep.isEmpty else {
+      purgeMachine(machineKey)
+      return
+    }
+    for key in pending.keys where key.machineKey == machineKey && !keysToKeep.contains(key) {
+      removePending(key)
+    }
+    guard ensureOpen() else { return }
+    let staleKeys = persistedKeys(machineKey: machineKey).filter { !keysToKeep.contains($0) }
+    guard !staleKeys.isEmpty else { return }
+    transaction("purgeMachineKeeping") {
+      for key in staleKeys { deleteChat(key) }
+    }
+    checkpointTruncate()
+  }
+
   /// Sign-out / account change: deletes the database files outright.
   func purgeAll() {
     flushTask?.cancel()
@@ -388,6 +408,51 @@ actor ChatLogStore {
     deleteFiles()
     openRetryAfter = nil
     needsReset = false
+  }
+
+  /// Removes every persisted chat except keys opened after the purge began
+  /// (covering both warm and cold on-disk logs without wiping a new account's
+  /// freshly opened threads).
+  func purgeAll(keeping keysToKeep: Set<ChatLogKey>) {
+    guard !keysToKeep.isEmpty else {
+      purgeAll()
+      return
+    }
+    for key in Array(pending.keys) where !keysToKeep.contains(key) {
+      removePending(key)
+    }
+    guard ensureOpen() else { return }
+    let staleKeys = persistedKeys(machineKey: nil).filter { !keysToKeep.contains($0) }
+    guard !staleKeys.isEmpty else { return }
+    transaction("purgeAllKeeping") {
+      for key in staleKeys { deleteChat(key) }
+    }
+    checkpointTruncate()
+  }
+
+  private func persistedKeys(machineKey: String?) -> Set<ChatLogKey> {
+    var keys = Set<ChatLogKey>()
+    for table in ["chat_log_sessions", "chat_log_events"] {
+      let sql = machineKey == nil
+        ? "select distinct machine_key, session_id, scope_key from \(table)"
+        : "select distinct machine_key, session_id, scope_key from \(table) where machine_key = ?"
+      _ = run(
+        sql,
+        bind: { stmt in
+          if let machineKey { self.bindText(stmt, 1, machineKey) }
+        },
+        row: { stmt in
+          let mk = self.columnText(stmt, 0)
+          let sid = self.columnText(stmt, 1)
+          let sk = self.columnText(stmt, 2)
+          if !mk.isEmpty, !sid.isEmpty, !sk.isEmpty {
+            keys.insert(ChatLogKey(machineKey: mk, sessionId: sid, scopeKey: sk))
+          }
+          return true
+        }
+      )
+    }
+    return keys
   }
 
   /// Writes buffered events now (call on background transition).

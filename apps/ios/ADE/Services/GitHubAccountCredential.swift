@@ -462,7 +462,8 @@ final class GitHubAccountConnection: ObservableObject {
   /// token GitHub answered 401 to: the server then checks it and answers a
   /// renewed one, or says the sign-in ended.
   func token(afterRejected rejected: String? = nil) async -> Result<String, GitHubAccountTokenFailure> {
-    guard userId != nil else { return .failure(.signedOut) }
+    guard let initiatingUserId = userId else { return .failure(.signedOut) }
+    let initiatingGeneration = grantGeneration
     let now = Date()
     if rejected == nil, let record, record.useUntil > now.timeIntervalSince1970 {
       return .success(record.accessToken)
@@ -480,6 +481,9 @@ final class GitHubAccountConnection: ObservableObject {
         tokenTask = nil
         tokenTaskRejectedSha256 = nil
       }
+      guard userId == initiatingUserId, grantGeneration == initiatingGeneration else {
+        return .failure(userId == nil ? .signedOut : .accountChanged)
+      }
       // If a concurrent refresh did not report `rejected` and returned the same
       // rejected token, loop to either coalesce onto another caller's rejection
       // task or start a single shared rejection request.
@@ -487,12 +491,13 @@ final class GitHubAccountConnection: ObservableObject {
          existingRejectedSha != rejectedSha,
          case .success(let returned) = result,
          returned == rejected {
-        guard userId != nil else { return .failure(.signedOut) }
         continue
       }
       return result
     }
-    guard userId != nil else { return .failure(.signedOut) }
+    guard userId == initiatingUserId, grantGeneration == initiatingGeneration else {
+      return .failure(userId == nil ? .signedOut : .accountChanged)
+    }
     let task = Task { @MainActor [weak self] () -> Result<String, GitHubAccountTokenFailure> in
       guard let self else { return .failure(.signedOut) }
       return await self.requestToken(rejected: rejected)

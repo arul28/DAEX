@@ -223,6 +223,7 @@ final class ChatThreadRegistry {
       evict(key)
     }
     for engine in engines {
+      engine.persistTask.cancel()
       engine.persistContinuation.finish()
     }
     guard let store else { return }
@@ -230,16 +231,10 @@ final class ChatThreadRegistry {
       for engine in engines {
         await engine.persistTask.value
       }
-      // If the machine was re-paired and opened new chats while old writes
-      // drained, drop only the evicted logs that were not reopened.
-      if let self, self.models.keys.contains(where: { $0.machineKey == machineKey }) {
-        let activeKeys = Set(self.models.keys)
-        for engine in engines where !activeKeys.contains(engine.key) {
-          await store.drop(engine.key.logKey)
-        }
-        return
-      }
-      await store.purgeMachine(machineKey)
+      let activeLogKeys = Set(
+        (self?.models.keys.filter { $0.machineKey == machineKey } ?? []).map(\.logKey)
+      )
+      await store.purgeMachine(machineKey, keeping: activeLogKeys)
     }
   }
 
@@ -248,6 +243,7 @@ final class ChatThreadRegistry {
     let engines = models.values.map(\.engine)
     for key in Array(models.keys) { evict(key) }
     for engine in engines {
+      engine.persistTask.cancel()
       engine.persistContinuation.finish()
     }
     guard let store else { return }
@@ -255,16 +251,8 @@ final class ChatThreadRegistry {
       for engine in engines {
         await engine.persistTask.value
       }
-      // If a new account signed in and opened chats before old writes finished
-      // draining, drop only the evicted chats so the new account's logs stay intact.
-      if let self, !self.models.isEmpty {
-        let activeKeys = Set(self.models.keys)
-        for engine in engines where !activeKeys.contains(engine.key) {
-          await store.drop(engine.key.logKey)
-        }
-        return
-      }
-      await store.purgeAll()
+      let activeLogKeys = Set((self?.models.keys ?? []).map(\.logKey))
+      await store.purgeAll(keeping: activeLogKeys)
     }
   }
 

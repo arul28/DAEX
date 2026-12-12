@@ -180,6 +180,7 @@ actor ChatThreadEngine {
     // One consumer, so store writes land in the order the engine issued them.
     self.persistTask = Task.detached(priority: .utility) {
       for await op in stream {
+        if Task.isCancelled { break }
         switch op {
         case .barrier(let continuation):
           if let store { await store.flush() }
