@@ -8959,6 +8959,20 @@ export function createPrService({
       body: { labels },
     });
 
+  /**
+   * After GitHub took a label change. A label-only change is not a material
+   * summary change, so the list snapshot is dropped and listeners told here
+   * (without a hot refresh's 15-second polling). The write is on GitHub, so
+   * a failed local refresh must not read as "not applied".
+   */
+  const afterLabelWrite = async (target: ReturnType<typeof resolvePrTarget>): Promise<void> => {
+    await refreshAfterMutation(target, { hot: false }).catch((error: unknown) => {
+      logger.warn("prs.labels_refresh_failed", { prNumber: target.prNumber, error: error instanceof Error ? error.message : String(error) });
+    });
+    invalidateGithubSnapshotCache();
+    emitPrsUpdated();
+  };
+
   const createFromLane = async (args: CreatePrFromLaneInternalArgs): Promise<PrSummary> => {
     const allLanes = await laneService.list({ includeArchived: true, includeStatus: false });
     const recorded = allLanes.find((entry) => entry.id === args.laneId);
@@ -13526,7 +13540,7 @@ export function createPrService({
         path: `/repos/${target.repo.owner}/${target.repo.name}/issues/${target.prNumber}/labels`,
         body: { labels: args.labels }
       });
-      await refreshAfterMutation(target, { hot: false });
+      await afterLabelWrite(target);
     },
 
     /** Adds labels and keeps the ones already there (GitHub's add, not a read-then-replace). */
@@ -13535,10 +13549,7 @@ export function createPrService({
       if (!labels.length) throw new Error("At least one label is required.");
       const target = resolvePrTarget(args.prId);
       await postPrLabels(target.repo, target.prNumber, labels);
-      // The labels are on GitHub now: a failed local refresh must not read as "not added".
-      await refreshAfterMutation(target, { hot: false }).catch((error: unknown) => {
-        logger.warn("prs.labels_refresh_failed", { prNumber: target.prNumber, error: error instanceof Error ? error.message : String(error) });
-      });
+      await afterLabelWrite(target);
     },
 
     async requestReviewers(args: RequestPrReviewersArgs): Promise<void> {

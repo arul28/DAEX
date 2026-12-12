@@ -2925,7 +2925,7 @@ describe("write commands that publish or destroy", () => {
       expect(argsList(["linear", "comment", "ENG-22", "--message", "body", "--allow-public"])).toEqual(["ENG-22", "body", { allowPublic: true }]);
       expect(argsList(["linear", "comment", "done"])).toEqual(["ENG-11", "done"]);
       // After `--` it is text, never consent.
-      expect(argsList(["linear", "comment", "--issue-id", "ENG-22", "--", "--allow-public", "is", "a", "flag"])).toHaveLength(2);
+      expect(argsList(["linear", "comment", "--issue-id", "ENG-22", "--", "--allow-public", "is", "a", "flag"])).toEqual(["ENG-22", "--allow-public is a flag"]);
     } finally {
       if (saved === undefined) delete process.env.ADE_LINEAR_ISSUE_IDS; else process.env.ADE_LINEAR_ISSUE_IDS = saved;
     }
@@ -2939,6 +2939,7 @@ describe("write commands that publish or destroy", () => {
       (expectExecutePlan(buildCliPlan(argv)).steps[0] as { params: { arguments: { args: Record<string, unknown> } } }).params.arguments.args;
     expect(labelArgs(["prs", "labels", "add", "--label", "88", "123"])).toMatchObject({ prId: "123", labels: ["88"] });
     expect(labelArgs(["prs", "labels", "set", "123", "--clear"])).toMatchObject({ prId: "123", labels: [] });
+    expect(() => buildCliPlan(["prs", "labels", "set", "123", "ready", "--arg-json", "labels=[]"])).toThrow(/not --arg/);
   });
 });
 

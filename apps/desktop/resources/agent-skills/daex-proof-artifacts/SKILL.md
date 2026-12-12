@@ -203,8 +203,8 @@ worktree, `.ade/artifacts`, `.ade/cache`, `.ade/tmp`, the OS temp dir
 (`$TMPDIR`, which on macOS resolves under `/var/folders`), the conventional temp
 dir `/tmp` (`/private/tmp` on macOS), and `~/.agent-browser`. Anywhere else —
 `~/Desktop`, `~/Downloads`, a scratch folder such as `/Volumes/Dev/scratch` — is
-rejected. Save captures straight into `.ade/cache` (or `$TMPDIR`) so they never
-need copying. `.ade/secrets` is denied even though it sits inside the project root, and
+rejected. Save captures straight into `.ade/cache` (or the OS temp dir:
+`$TMPDIR`, or `%TEMP%` / `$env:TEMP` on Windows) so they never need copying. `.ade/secrets` is denied even though it sits inside the project root, and
 both sides of that check are resolved through symlinks, so a link pointing into
 it is refused too.
 

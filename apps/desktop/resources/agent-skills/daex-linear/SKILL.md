@@ -121,7 +121,8 @@ Notes:
   `comment`, `comment-edit` and `daex issue comment` refuse there unless you
   pass `--allow-public`;
   pass it only when the text is fit for that GitHub issue (no private notes,
-  internal links, or customer details).
+  internal links, or customer details). A DAEX brain older than this check
+  posts without refusing, so read `daex linear issue` for `github sync` first.
 - `comment`, `set-state`, `assign`, and `label` all accept the value via a flag
   too (`--message/-m`, `--state-id`, `--assignee`, `--label`) if a positional is
   ambiguous.

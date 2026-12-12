@@ -7730,8 +7730,10 @@ function resolveLinearWriteCommand(
   args: string[],
   valueFlagNames: string[],
 ): { issueId: string; value: string | null } {
+  // Everything after `--` is the value as typed, words that look like flags included.
+  const literalTail = takeArgsAfterTerminator(args);
   const explicitIssueId = asString(readIssueIdFlag(args));
-  const explicitValue = asString(readValue(args, valueFlagNames));
+  const explicitValue = asString(readValue(args, valueFlagNames)) ?? (literalTail ? asString(literalTail.join(" ")) : null);
   const positionals: string[] = [];
   let next = firstPositional(args);
   while (next != null) {
@@ -11965,8 +11967,14 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     };
   if (sub === "body" || sub === "update-body") {
     // One source of text: a second one would be dropped without a word.
-    const isTextFlag = (arg: string) => ["--body", "--body-file", "--file"].some((flag) => arg === flag || arg.startsWith(`${flag}=`));
-    if (args.filter(isTextFlag).length > 1) {
+    // Count the flags, not their values: `--body "--file"` is one source.
+    const textFlags = ["--body", "--body-file", "--file"];
+    let sources = 0;
+    for (let at = 0; at < args.length; at += 1) {
+      const arg = args[at]!;
+      if (textFlags.includes(arg)) { sources += 1; at += 1; } else if (textFlags.some((flag) => arg.startsWith(`${flag}=`))) sources += 1;
+    }
+    if (sources > 1) {
       throw new CliUsageError("prs body takes one of --body, --body-file or --file.");
     }
     // The text first, so a file path is never read as the PR.
@@ -12218,6 +12226,8 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     const clear = readFlag(args, ["--clear"]);
     // `--arg key=value` too: its value is not a label.
     const extra = collectGenericObjectArgs(args);
+    // The typed words decide the labels: a generic override could clear them without --clear.
+    if ("labels" in extra || "prId" in extra) throw new CliUsageError("prs labels: pass labels and the PR as words, not --arg/--input-json.");
     const id = requireValue(prId ?? firstPositional(args), "prId");
     // A typo (`--lable=x`) must not read as "no labels" and clear them all.
     const unknown = args.find((entry) => entry !== "--" && entry.startsWith("-") && !ANYWHERE_OUTPUT_SWITCHES.has(entry));
@@ -27377,6 +27387,7 @@ const VALUE_CARRIER_FLAGS: ValueCarrierFlags = new Set([
   // after them must not be read as their value.
   "--item",
   "--item-id",
+  "--body-file",
   // `chat read --tool <n>`: a session after it is not its value.
   "--tool",
   "--tool-output",

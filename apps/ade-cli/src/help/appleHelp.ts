@@ -1711,7 +1711,6 @@ export const IOS_SIMULATOR_HELP_ALIASES: Record<string, string> = {
   screen: "snapshot",
   elements: "snapshot",
   look: "snapshot",
-  shares: "share",
   "hit-test": "inspect",
   hover: "inspect",
   "preview-doctor": "preview-status",
