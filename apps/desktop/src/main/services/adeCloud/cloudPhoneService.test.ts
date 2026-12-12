@@ -765,6 +765,7 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       packZip: async () => { throw new Error("unused"); },
       digest: async () => contents,
       packedDigest: async () => null,
+      packedTarDigest: async () => contents,
       bundleName: "Demo.app",
       bundleId: "com.example.demo",
     });
@@ -774,22 +775,24 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     expect((await driver.install(phone, { app: appOf("a".repeat(64)) })).bundleId).toBe("com.example.demo");
     await driver.install(phone, { app: appOf("b".repeat(64)) });
     await driver.install(phone, { app: appOf("a".repeat(64)) });
-    expect(fetched).toEqual([`app-${"a".repeat(32)}`, `app-${"b".repeat(32)}`, `app-${"a".repeat(32)}`]);
-    expect(installs).toBe(3);
+    // An app rebuilt between its lookup and its pack never unpacks into the folder its old contents name.
+    await driver.install(phone, { app: { ...appOf("a".repeat(64)), packedTarDigest: async () => "b".repeat(64) } });
+    expect(fetched).toEqual([`app-${"a".repeat(32)}`, `app-${"b".repeat(32)}`, `app-${"a".repeat(32)}`, `app-${"0".repeat(32)}`]);
+    expect(installs).toBe(4);
 
     // A relative answer under this archive's folder is the same bundle; an id with "bundle" inside a word is still its id.
     answerFetch = (folder) => ({ root: `/work/${folder}`, app: "Demo.app" });
     installedText = "Installed com.bundlekit.demo.ios (com.bundlekit.demo.ios).";
     await driver.install(phone, { app: { ...appOf("e".repeat(64)), bundleId: "com.bundlekit.demo.ios" } });
-    expect(installs).toBe(4);
+    expect(installs).toBe(5);
     // A version in parentheses is not a bundle id.
     installedText = "Installed com.example.demo (v1.2.3).";
     await driver.install(phone, { app: appOf("f".repeat(64)) });
-    expect(installs).toBe(5);
+    expect(installs).toBe(6);
     // An id ending in `.app` is still an id: another app's is a failure, never hidden as a file name.
     installedText = "Installed com.example.app.";
     await expect(driver.install(phone, { app: appOf("9".repeat(64)) })).rejects.toMatchObject({ code: "fetch_failed" });
-    expect(installs).toBe(6);
+    expect(installs).toBe(7);
     installedText = "Installed com.example.demo.";
 
     // A .app outside this archive's folder (an old shared `app` folder answered as root, or relative to one),
@@ -803,7 +806,7 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       answerFetch = answer;
       await expect(driver.install(phone, { app: appOf("c".repeat(64)) })).rejects.toMatchObject({ code: "fetch_failed" });
     }
-    expect(installs).toBe(6);
+    expect(installs).toBe(7);
 
     // The phone installing another bundle id than the app's own is a failure, not a success.
     answerFetch = (folder) => ({ root: `/work/${folder}`, app: `/work/${folder}/Demo.app` });

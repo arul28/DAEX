@@ -608,9 +608,10 @@ daex apple launch --machine cloud   # one command on the phone
   never sent through a runner instead. A lookup of an app sent before adds
   no D1 work at all. Registered apps are kept, not deleted after install, so
   a hot app (Expo Go of one SDK) stays a one-call install. On NoMac the
-  `.tar.gz` unpacks into its own folder, `app-<appDigest>` (NoMac's fetch
-  writes only what changed, so a shared folder kept an earlier build's
-  files). The `.app` the phone answers is used only inside that folder and
+  `.tar.gz` unpacks into its own folder, `app-<appDigest>`, read before and
+  right after the pack; an app rebuilt in between gets its archive's own
+  folder. (NoMac's fetch writes only what changed, so a shared folder kept an
+  earlier build's files.) The `.app` the phone answers is used only inside that folder and
   under the bundle's own name, and an install that reports another bundle id
   fails. Archives are packed only when a driver asks and removed after,
   whichever way the install ends; an Expo preview stopped mid-pack sends nothing.

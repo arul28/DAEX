@@ -164,6 +164,8 @@ export type CloudPhoneApp = {
   packZip: () => Promise<CloudPhonePacked>;
   digest: () => Promise<string | null>;
   packedDigest: () => Promise<string | null>;
+  /** Its contents read again right after `pack`: equal to `digest` only when the `.tar.gz` holds that app. */
+  packedTarDigest: () => Promise<string | null>;
   bundleName: string;
   bundleId: string | null;
 };

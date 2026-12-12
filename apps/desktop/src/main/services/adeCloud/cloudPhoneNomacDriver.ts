@@ -978,12 +978,15 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     },
 
     async install(phone, input) {
-      const packed = await input.app.pack();
       // Its own folder, named by the app's contents: a reused `app` folder could still hold an earlier
       // build's files (the phone writes only what changed), and its search for a .app could install
       // that one instead. By contents, not by the archive (whose gzip header carries the time), so the
-      // same app unpacks into the same folder again instead of a new copy each time.
-      const folder = nomacAppFolder((await input.app.digest()) ?? packed.sha256);
+      // same app unpacks into the same folder again instead of a new copy each time. Read before and
+      // right after the pack: an app rebuilt in between gets a folder of its archive's own instead.
+      const before = await input.app.digest();
+      const packed = await input.app.pack();
+      const after = before ? await input.app.packedTarDigest() : null;
+      const folder = nomacAppFolder(before && before === after ? before : packed.sha256);
       const placed = await uploadPacked(phone, packed, folder, "the app");
       const app = placedAppBundle(placed, folder, input.app.bundleName);
       const answer = await tool(phone, "app_control", { action: "install", app }, "Installing the app");

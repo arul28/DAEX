@@ -314,6 +314,7 @@ export function createLazyCloudPhoneApp(
     zipped?: Promise<CloudPhonePacked>;
     digest?: Promise<string | null>;
     packedDigest?: Promise<string | null>;
+    packedTarDigest?: Promise<string | null>;
   } = {};
   // Every archive made, known here before `stillWanted` can refuse it.
   const made: string[] = [];
@@ -334,6 +335,7 @@ export function createLazyCloudPhoneApp(
       packZip,
       digest: () => (archive.digest ??= readDigest()),
       packedDigest: () => (archive.packedDigest ??= packZip().then(readDigest)),
+      packedTarDigest: () => (archive.packedTarDigest ??= pack().then(readDigest)),
       bundleName: path.basename(appPath),
       bundleId: options.bundleId ?? null,
     },
