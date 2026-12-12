@@ -9026,6 +9026,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     getAccountId: () => args.getAppDropAccountId?.() ?? null,
     cloudUnsignedIpa: args.cloudUnsignedIpa ?? null,
     badges: args.expoTunnelBridge ?? null,
+    captureAnalytics: (outcome) => args.captureAnalytics?.(outcome),
   });
   /** Monotonic per-lane tokens to cancel pending tunnel opens on `expoTunnelStop` / `expoPreviewStop` / `stopForLane`. */
   const expoTunnelGenerationByLane = new Map<string, number>();

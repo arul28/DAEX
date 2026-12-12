@@ -354,6 +354,9 @@ export const APPLE_DEVICE_ANALYTICS_OUTCOMES = [
   "expo_go_preview",
   "expo_dev_build_preview",
   "starter_scaffolded",
+  /* AppDrop: a share link was published or updated, or a link was deleted on AppDrop by `share revoke`. */
+  "appdrop_shared",
+  "appdrop_revoked",
 ] as const;
 export type AppleDeviceAnalyticsOutcome = (typeof APPLE_DEVICE_ANALYTICS_OUTCOMES)[number];
 

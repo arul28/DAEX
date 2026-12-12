@@ -49,6 +49,8 @@ export type AppDropShareServiceDeps = {
   deviceVault?: AppDropVaultStore | null;
   getAccountId?: () => string | null;
   cloudUnsignedIpa?: ((args: Parameters<CloudUnsignedIpaFn>[0] & { laneId?: string | null; chatSessionId?: string | null }) => ReturnType<CloudUnsignedIpaFn>) | null;
+  /** One closed product fact per outcome (`APPLE_DEVICE_ANALYTICS_OUTCOMES`); deduplicated by the caller. */
+  captureAnalytics?: (outcome: "appdrop_shared" | "appdrop_revoked") => void;
   /** DAEX Mobile's per-lane AppDrop badge. */
   badges?: {
     setLaneAppDropShare(laneId: string, share: { shareUrl: string; dropId: string; appName: string | null; version: string | null; updatedAt: string }): void;
@@ -214,6 +216,7 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
           updatedAt: new Date().toISOString(),
         });
       }
+      deps.captureAnalytics?.("appdrop_shared");
       return {
         ...shared,
         builtOn,
@@ -235,6 +238,7 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
       forget: revokeArgs.forget === true,
       dryRun: revokeArgs.dryRun === true,
     });
+    if (result.revoked.some((item) => item.remote === "deleted")) deps.captureAnalytics?.("appdrop_revoked");
     // The badge goes only when the link it shows is the one revoked.
     const laneKey = revokeArgs.laneId?.trim() || null;
     const badgeDrop = laneKey ? badgeDropByLane.get(laneKey) : undefined;
