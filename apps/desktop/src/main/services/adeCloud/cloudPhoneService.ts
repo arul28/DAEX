@@ -298,17 +298,26 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
 
   /**
    * A Simulator `.app` on this machine as a driver takes it: packed (`.tar.gz`, `.zip`) and read
-   * (`appDigest`) only when the driver asks, each once. `cleanup` removes every archive it made,
-   * after a success, a failure or a pack still running, and never throws over the call's own error.
+   * (`appDigest`) only when the driver asks, each once. `stillWanted` runs as each pack finishes, so
+   * a call stopped while it packed goes no further (no upload, no install). `cleanup` removes every
+   * archive it made, after a success, a failure or a pack still running, and never throws over the
+   * call's own error.
    */
-  function lazyApp(appPath: string, bundleId: string | null): { app: CloudPhoneApp; packed: () => Promise<CloudPhonePacked>; cleanup: () => Promise<void> } {
+  function lazyApp(appPath: string, bundleId: string | null, stillWanted?: () => void): { app: CloudPhoneApp; packed: () => Promise<CloudPhonePacked>; cleanup: () => Promise<void> } {
     const archive: { packed?: Promise<CloudPhonePacked>; zipped?: Promise<CloudPhonePacked>; digest?: Promise<string | null>; packedDigest?: Promise<string | null> } = {};
+    // Every archive made, known here before `stillWanted` can refuse it.
+    const made: string[] = [];
+    const tracked = (packing: Promise<CloudPhonePacked>): Promise<CloudPhonePacked> => packing.then((packed) => {
+      made.push(packed.file);
+      stillWanted?.();
+      return packed;
+    });
     const readDigest = (): Promise<string | null> => appDigest(appPath).catch((error: unknown) => {
       deps.logger?.warn?.("cloud_phone.app_digest_failed", { error: error instanceof Error ? error.message : String(error) });
       return null;
     });
-    const pack = (): Promise<CloudPhonePacked> => (archive.packed ??= packApp(appPath));
-    const packZip = (): Promise<CloudPhonePacked> => (archive.zipped ??= packAppZip(appPath));
+    const pack = (): Promise<CloudPhonePacked> => (archive.packed ??= tracked(packApp(appPath)));
+    const packZip = (): Promise<CloudPhonePacked> => (archive.zipped ??= tracked(packAppZip(appPath)));
     const app: CloudPhoneApp = {
       pack,
       packZip,
@@ -318,11 +327,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       bundleId,
     };
     const cleanup = async (): Promise<void> => {
-      for (const made of [archive.packed, archive.zipped]) {
-        const packed = made ? await made.catch(() => null) : null;
-        if (!packed) continue;
+      await Promise.allSettled([archive.packed, archive.zipped].filter((packing): packing is Promise<CloudPhonePacked> => packing !== undefined));
+      for (const file of made.splice(0)) {
         // Windows may still hold an upload's read stream open for a moment: retried, then logged.
-        await fs.promises.rm(packed.file, { force: true, maxRetries: 3, retryDelay: 100 }).catch((error: unknown) => {
+        await fs.promises.rm(file, { force: true, maxRetries: 3, retryDelay: 100 }).catch((error: unknown) => {
           deps.logger?.warn?.("cloud_phone.app_archive_cleanup_failed", { error: error instanceof Error ? error.message : String(error) });
         });
       }
@@ -403,7 +411,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       if (!installSkippedSameBuild) {
         // Packed only as the driver asks (a `.tar.gz` for a phone that unpacks it, a `.zip` for a registered
         // build), and every archive made is removed after, whichever way the install ends.
-        const expoGo = lazyApp(app.appPath, EXPO_GO_IOS_BUNDLE_ID);
+        const expoGo = lazyApp(app.appPath, EXPO_GO_IOS_BUNDLE_ID, check);
         try {
           check();
           expoInstalledBySlot.delete(slot);

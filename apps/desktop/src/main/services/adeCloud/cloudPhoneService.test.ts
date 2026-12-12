@@ -749,8 +749,8 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
     const fetched: string[] = [];
     let installs = 0;
-    let answerApp = (folder: string) => `/work/${folder}/Demo.app`;
-    let installedId = "com.example.demo";
+    let answerFetch = (folder: string): { root: string; app: string } => ({ root: `/work/${folder}`, app: `/work/${folder}/Demo.app` });
+    let installedText = "Installed com.example.demo.";
     const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
       if (init?.method === "PUT") return new Response(null, { status: 200 });
       const route = String(input).split("/sessions/phone-1")[1] ?? "";
@@ -758,11 +758,11 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       if (route === "/sync/upload") return json({ upload_url: "https://upload.example/put" });
       if (route === "/sync/fetch") {
         fetched.push(String(body.name));
-        return json({ state: "done", root: `/work/${String(body.name)}`, app: answerApp(String(body.name)) });
+        return json({ state: "done", ...answerFetch(String(body.name)) });
       }
       if (route === "/tools/app_control") {
         installs += 1;
-        return json({ result: { content: [{ type: "text", text: `Installed ${installedId}.` }] } });
+        return json({ result: { content: [{ type: "text", text: installedText }] } });
       }
       throw new Error(`unexpected call ${init?.method ?? "GET"} ${route}`);
     }) as typeof fetch;
@@ -786,16 +786,29 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
     expect(fetched).toEqual([`app-${"a".repeat(32)}`, `app-${"b".repeat(32)}`]);
     expect(installs).toBe(2);
 
-    // A .app outside this archive's folder, a climb out of it, or another bundle is never installed.
-    for (const answer of [() => "/work/app/Demo.app", (folder: string) => `/work/${folder}/../app/Demo.app`, (folder: string) => `/work/${folder}/Old.app`]) {
-      answerApp = answer;
+    // A relative answer under this archive's folder is the same bundle; an id with "bundle" inside a word is still its id.
+    answerFetch = (folder) => ({ root: `/work/${folder}`, app: "Demo.app" });
+    installedText = "Installed com.bundlekit.demo.ios (com.bundlekit.demo.ios).";
+    await driver.install(phone, { app: { ...appOf("e".repeat(64)), bundleId: "com.bundlekit.demo.ios" } });
+    expect(installs).toBe(3);
+    installedText = "Installed com.example.demo.";
+
+    // A .app outside this archive's folder (an old shared `app` folder answered as root, or relative to one),
+    // a climb out of it, or another bundle is never installed.
+    for (const answer of [
+      () => ({ root: "/work/app", app: "/work/app/Demo.app" }),
+      () => ({ root: "/work/app", app: "Demo.app" }),
+      (folder: string) => ({ root: `/work/${folder}`, app: `/work/${folder}/../app/Demo.app` }),
+      (folder: string) => ({ root: `/work/${folder}`, app: `/work/${folder}/Old.app` }),
+    ]) {
+      answerFetch = answer;
       await expect(driver.install(phone, { app: appOf("c".repeat(64)) })).rejects.toMatchObject({ code: "fetch_failed" });
     }
-    expect(installs).toBe(2);
+    expect(installs).toBe(3);
 
     // The phone installing another bundle id than the app's own is a failure, not a success.
-    answerApp = (folder) => `/work/${folder}/Demo.app`;
-    installedId = "com.example.stale";
+    answerFetch = (folder) => ({ root: `/work/${folder}`, app: `/work/${folder}/Demo.app` });
+    installedText = "Installed com.example.stale.";
     await expect(driver.install(phone, { app: appOf("d".repeat(64)) })).rejects.toMatchObject({ code: "fetch_failed" });
   });
 

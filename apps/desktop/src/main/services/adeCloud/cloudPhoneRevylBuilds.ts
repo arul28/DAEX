@@ -502,9 +502,9 @@ export function createRevylBuilds(ctx: CloudPhoneDriverContext, touch: (phone: C
         nearlyDone();
       });
       // A registration that fails on the way (a dropped connection, a timeout) is a shortcut missed: the runner takes
-      // the app. A switched account, or the day's new apps used up, is not: nothing more goes up.
+      // the app. A switched account, the day's new apps used up, or the command stopped is not: nothing more goes up.
       const registered = await registerApp(account, app, once, target).catch((error: unknown) => {
-        if (error instanceof CloudPhoneError && (error.code === "no_account" || error.code === APP_UPLOAD_LIMIT)) throw error;
+        if (error instanceof CloudPhoneError && (error.code === "no_account" || error.code === APP_UPLOAD_LIMIT || error.code === "phone_stopped")) throw error;
         ctx.logger?.warn?.("cloud_phone.app_register_failed", { error: error instanceof Error ? error.message : String(error) });
         return null;
       });

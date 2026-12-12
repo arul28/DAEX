@@ -302,7 +302,8 @@ async function packWithMtree(noun: "project" | "app", folder: string, entries: (
   } finally {
     // The junction first, as a link: the project behind it is never touched. If that fails, the temp folder stays.
     const unlinked = !linked || await fs.promises.unlink(junction).then(() => true, () => fs.promises.rmdir(junction).then(() => true, () => false));
-    if (unlinked) await fs.promises.rm(work, { recursive: true, force: true });
+    // Its staging folder left behind never fails a pack that worked (and loses its archive's path): retried, then kept.
+    if (unlinked) await fs.promises.rm(work, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => undefined);
   }
 }
 

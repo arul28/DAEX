@@ -14,7 +14,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { PNG } from "pngjs";
-import { withoutPhoneProviderNames } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_PHONE_DEFAULT_SLOT, withoutPhoneProviderNames } from "../../../../../account-directory/src/cloud/contract";
 import { isPathInside } from "../shared/pathCompare";
 import { CloudProviderError } from "./cloudProvider";
 import {
@@ -1237,7 +1237,8 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         if (raw.status < 400) return { body: parseJson(raw) ?? {} };
         const { code, message } = refusalOf(raw);
         if (deviceStateUnsupported(raw.status, code, message)) {
-          return { refused: textAnswer(`${label} failed: this ${BRAND.CLOUD_NAME} iPhone can't read app state yet. Update ${BRAND.NAME}, or stop the phone (${BRAND.CLI} apple stop) and start a new one.`, true) };
+          const slot = phone.slot && phone.slot !== CLOUD_PHONE_DEFAULT_SLOT ? ` --slot ${phone.slot}` : "";
+          return { refused: textAnswer(`${label} failed: this ${BRAND.CLOUD_NAME} iPhone can't read app state yet. Update ${BRAND.NAME}, or stop the phone (${BRAND.CLI} apple stop${slot}) and start a new one.`, true) };
         }
         return { refused: textAnswer(`${label} failed: ${message || `the cloud iPhone answered ${raw.status}`}.`, true) };
       };
